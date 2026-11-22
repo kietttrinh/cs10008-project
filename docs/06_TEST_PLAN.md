@@ -1,0 +1,143 @@
+# 06 — Kế hoạch kiểm thử và kịch bản demo
+
+## 1. Kim tự tháp kiểm thử
+
+| Mức | Công cụ | Chạy ở | Phạm vi | Mục tiêu |
+|-----|---------|--------|---------|----------|
+| Đơn vị | pytest, hypothesis | CI Linux, < 30 s | `ogk_core` (lịch, đếm giờ, trie, ký/kiểm), use case server với repo giả | Coverage ≥ 80% domain |
+| Hợp đồng (contract) | pytest + Pydantic schema dùng chung | CI | Agent và server cùng dùng `ogk_core.protocol` → không lệch định dạng | 100% message có test serialize/parse |
+| Tích hợp | pytest-asyncio, TestClient, respx, dnspython | CI Linux | API + SQLite thật (file tạm); DnsGuard trên cổng cao với upstream giả | Mọi endpoint, mọi luồng 7.x |
+| Tích hợp Windows | pytest trên `windows-latest` | CI Windows | Adapter pywin32 (pipe, DPAPI, registry) — phần không cần SYSTEM | Không lỗi import, pipe framing |
+| Hệ thống (E2E) | Script PowerShell + Python, VM snapshot | Lab | Toàn bộ trên VM Windows + server | Nghiệm thu F1–F5 |
+| Bảo mật | Script tấn công nội bộ, mitmproxy, `bandit` (ruff S) | Lab + CI | IDOR, CSRF, brute force, MITM, sửa policy | 0 lỗi High |
+| Hiệu năng | `tools/latency_probe.py`, Performance Monitor, Wireshark | Lab | Độ trễ lệnh, CPU/RAM, băng thông | Đạt G2–G6 |
+
+## 2. Ma trận nghiệm thu (đối chiếu đề bài)
+
+| ID | Test | Cách làm | Kỳ vọng | Tự động? |
+|----|------|---------|---------|----------|
+| F1.1 | `test_f1_1_quota_3_minutes_locks_after_grace` + E2E | Đặt quota 3 phút, dùng liên tục, bấm giờ | Toast 1 phút; khóa ở 3:00 + 60 s ân hạn ± 5 s | Unit ✅ / E2E thủ công |
+| F1.2 | `test_schedule_*` + E2E | Đặt ô hiện tại = khóa trên dashboard | Khóa ≤ 5 s | Unit + bán tự động |
+| F1.3 | `test_f1_3_idle_not_counted` + đo 1 giờ | Dùng 30 phút, rời máy 10 phút, khóa màn hình 10 phút, dùng 10 phút | Đếm 40 phút ± 30 s | Unit ✅ / E2E |
+| F1.4 | `test_f1_4_warnings` | — | 3 toast 10/5/1 + đếm ngược 60 s | Unit ✅ |
+| F1.5 | `test_f1_5_clock_rollback…` + E2E | `Set-Date (Get-Date).AddHours(-3)` (bằng tài khoản Admin) | Quota không tăng; cờ `clock_tamper` trong heartbeat; audit | Unit ✅ / E2E |
+| F1.6 | `test_budget_independent` | Dùng game 45 phút rồi mở app học | Game bị chặn, app học chạy | Unit |
+| F2.1 | E2E | `copy C:\Windows\System32\notepad.exe C:\Users\An\game.exe`, chặn hash notepad | `game.exe` bị nhận diện là Notepad và xử lý theo luật Notepad | Bán tự động |
+| F2.2 | E2E | Mở app bị chặn | Tiến trình bị kết thúc ≤ 1 s; cửa sổ lý do có nhóm + người đặt | Thủ công (quay video) |
+| F2.3 | `tools/dns_suite.py` | Chạy `data/test_domains.csv` qua `127.0.0.1` | ≥ 95% (≥ 29/30 miền cần chặn: 10 mô phỏng + 8 MXH + 7 game + 5 DoH tùy luật) bị chặn; 0/20 giáo dục bị chặn | Tự động |
+| F2.4 | `test_categories_csv` | Kiểm tra file | ≥ 200 dòng, 6 nhóm hợp lệ, không trùng | Tự động |
+| F2.5 | `test_safesearch` + thủ công | `nslookup www.google.com 127.0.0.1`; mở Google tìm kiếm | CNAME `forcesafesearch.google.com`; trang hiện "SafeSearch đang bật" | Tự động + ảnh chụp |
+| F2.6 | `tools/doh_check.py` | Firefox bật DoH; `curl --doh-url https://cloudflare-dns.com/dns-query` | Không lọt; canary NXDOMAIN | Bán tự động |
+| F3.1 | `test_event_schema_forbids_extra` | Gửi trường `window_title` | 422 | Tự động ✅ |
+| F3.2 | `test_report_top10` + Lighthouse mobile | Seed 90 ngày dữ liệu | Render < 1 s; đúng top 10 | Tự động |
+| F3.4 | `test_purge_all_child_data` + E2E | Bấm "Xóa toàn bộ" | 0 dòng ở server; outbox agent rỗng sau ack | Tự động + E2E |
+| F3.4 | `test_retention_90_days` | Chèn sự kiện 91 ngày trước, chạy worker | Bị xóa; 89 ngày còn | Tự động |
+| F4.1 | `test_1_parent_n_children_m_devices` | 2 trẻ × 2 máy | Báo cáo tách đúng | Tự động |
+| F4.2 | `tools/latency_probe.py` | Đổi policy 20 lần, gửi lock 20 lần, đo đến khi agent ack | p99 policy ≤ 60 s; p99 lệnh ≤ 5 s | Tự động |
+| F4.3 | `test_policy_tamper_rejected`, `test_policy_rollback_rejected` | Sửa 1 byte / gửi version cũ | Từ chối, giữ policy cũ | Tự động |
+| F4.4 | `test_audit_chain_detects_edit` | Sửa 1 dòng audit trong DB | `verify_chain()` báo vị trí | Tự động |
+| F4.5 | `test_enroll_code_expiry_and_single_use` | Dùng mã sau 10 phút / dùng 2 lần | 410 / 409 | Tự động |
+| F4.6 | `test_offline_sync_no_duplicates` + E2E | Rút mạng 10 phút, dùng máy, cắm lại | Số sự kiện server = số sự kiện agent sinh; gửi lại không trùng | Tự động ✅ (idempotent) + E2E |
+| F4.7 | `test_degraded_safe_after_7_days` | Giả lập 8 ngày | Lọc giữ; quota mềm; lịch đêm giữ | Tự động |
+| F6.1–F6.7 | `test_f6_*` (7 test, reference) + `check_i18n.py` | Đổi ngôn ngữ, số nhiều, lý do chặn theo người xem, fallback, `Accept-Language`, định dạng | Đúng như [08 §7](08_I18N.md) | Tự động ✅ |
+| F6.2 | E2E tray + dashboard | Mở cửa sổ ân hạn → đổi EN; dashboard đang lọc tuần → bấm EN | Chữ đổi ngay, đếm ngược/bộ lọc giữ nguyên | Thủ công / Playwright |
+| F5 | Xem §4 | | | |
+
+## 3. Bộ dữ liệu kiểm thử tên miền
+
+`data/test_domains.csv` (cột: `domain, group, expected`). **Chỉ dùng miền công khai, an toàn**; nhóm "cần chặn" dùng miền dành riêng cho thử nghiệm:
+
+| Nhóm | SL | Ví dụ hợp lệ | Kỳ vọng |
+|------|----|-------------|---------|
+| Giáo dục | 20 | `moet.gov.vn`, `olm.vn`, `hocmai.vn`, `wikipedia.org`, `khanacademy.org`, `vdict.com`, `thuvienso.example.edu.vn` (miền trường của nhóm)… | **Cho phép** (0 dương tính giả) |
+| Giải trí phù hợp | 10 | Kênh video/truyện thiếu nhi công khai | Theo preset (cho phép, có ngân sách) |
+| Mạng xã hội | 8 | Các MXH phổ biến | Chặn với preset 6–11 |
+| Trò chơi | 7 | Cổng game trực tuyến phổ biến | Theo ngân sách trò chơi |
+| DoH endpoint | 5 | `dns.google`, `cloudflare-dns.com`, `dns.quad9.net`, `doh.opendns.com`, `dns.adguard-dns.com` | Chặn |
+| Mô phỏng cần chặn | 10 | `blocked-1.example`, `adult-sim.test`, `gambling-sim.test`, `sub.blocked-2.example`… (RFC 2606/6761) hoặc miền nhóm tự đăng ký | Chặn (kể cả miền con) |
+
+> Tuyệt đối không dùng hay truy cập miền có nội dung người lớn thật — vi phạm sẽ bị trừ điểm.
+
+`tools/dns_suite.py`:
+
+```python
+import csv, dns.resolver
+
+r = dns.resolver.Resolver(configure=False)
+r.nameservers = ["127.0.0.1"]
+r.lifetime = 3
+ok = fp = total_block = 0
+for row in csv.DictReader(open("data/test_domains.csv", encoding="utf-8")):
+    try:
+        ans = r.resolve(row["domain"], "A")
+        blocked = any(a.address == "0.0.0.0" for a in ans)
+    except dns.resolver.NXDOMAIN:
+        blocked = True
+    if row["expected"] == "block":
+        total_block += 1
+        ok += blocked
+    elif blocked:
+        fp += 1
+        print("FALSE POSITIVE:", row["domain"])
+print(f"Block rate: {ok}/{total_block} = {ok / total_block:.0%}; false positives: {fp}")
+```
+
+## 4. Kiểm thử bảo mật
+
+| # | Tấn công | Công cụ / cách làm | Kỳ vọng |
+|---|---------|--------------------|---------|
+| S1 | MITM agent ↔ server | `mitmproxy --mode transparent` + ARP spoof trong VLAN lab riêng (chỉ máy của nhóm) | Agent từ chối kết nối, cờ `tls_pin_mismatch` |
+| S2 | Brute force đăng nhập | Script 20 lần sai | Lần 6: 423 Locked; IP vượt ngưỡng: 429 |
+| S3 | IDOR | Tài khoản A gọi `/children/{id_của_B}/report`, `/devices/{id_B}/commands` | 404 |
+| S4 | CSRF | Trang HTML ở origin khác POST tới `/web/devices/x/unlock` | 403 |
+| S5 | Sửa policy cache | Admin sửa `policy.json` trong ProgramData | `PolicyRejected` |
+| S6 | Replay lệnh | Gửi lại lệnh `add_minutes` đã dùng | Bỏ qua (cmd_id đã thực thi / quá `not_after`) |
+| S7 | Refresh token bị đánh cắp | Dùng cùng refresh token 2 lần | Cả họ token bị thu hồi |
+| S8 | XSS qua `subject` | Gửi `subject="<img onerror=…>"` | 422 |
+| S9 | Trẻ gửi lệnh qua pipe | Client pipe tự viết gửi `{"type":"unlock"}` | Bỏ qua, log cảnh báo |
+| S10 | Trẻ kill tray | Task Manager (tài khoản Standard) kill `ogk-tray.exe` | Tray hiện lại ≤ 10 s; không kill được service |
+| S11 | Lộ DB | Mở `ogk.db` bằng sqlite3 | Email/tên/hostname là ciphertext |
+| S12 | Rate-limit né bằng header | Gửi `X-Forwarded-For` giả trực tiếp tới Uvicorn | Uvicorn chỉ nghe 127.0.0.1 → không tới được; qua Caddy thì header bị ghi đè |
+
+## 5. Đo hiệu năng và tài nguyên
+
+| Chỉ số | Cách đo | Ngưỡng |
+|--------|--------|--------|
+| CPU service khi rảnh | `Get-Counter '\Process(ogk-service)\% Processor Time' -SampleInterval 5 -MaxSamples 120` | < 1% |
+| RAM service / tray | Task Manager → Details (Working set) | < 60 MB / < 80 MB |
+| Độ trễ DNS (cache hit / miss) | `dnspython` đo 1 000 truy vấn | +≤ 2 ms / +≤ 10 ms so với hỏi trực tiếp |
+| Băng thông nền | Wireshark Statistics → Conversations, 24 h (hoặc 1 h × 24) | < 3 MB/ngày |
+| Độ trễ lệnh khẩn | `latency_probe.py`: ghi `t0` khi POST, `t1` khi ack | p99 < 5 s |
+
+## 6. Kịch bản demo (≈ 15 phút)
+
+| Demo | Nội dung | Thời lượng |
+|------|---------|-----------|
+| **D1** — Thời gian | Quota 3 phút: cảnh báo, ân hạn 60 s, khóa; trẻ "Xin thêm giờ" → phụ huynh duyệt trên điện thoại → mở khóa < 5 s (hiện đồng hồ bấm giờ); lùi đồng hồ → không có tác dụng | 4' |
+| **D2** — Ứng dụng | Đổi tên notepad → game.exe vẫn nhận diện; mở game bị chặn → cửa sổ lý do | 2' |
+| **D3** — Web | Chạy `dns_suite.py` trực tiếp (tỷ lệ chặn); `nslookup` SafeSearch; Firefox bật DoH vẫn bị lọc | 3' |
+| **D4** — Minh bạch & ngôn ngữ | Màn hình trẻ "Hôm nay em đã dùng gì"; tab "Bố mẹ đã thay đổi gì"; trẻ đổi tray sang English trong khi phụ huynh dùng dashboard tiếng Việt → cùng một lần chặn hiện bằng 2 ngôn ngữ; phụ huynh xóa toàn bộ dữ liệu | 3' |
+| **D5** — Mạng & bảo mật | Wireshark: TLS handshake, WebSocket ping, DNS phản hồi chặn TTL 60; mitmproxy bị từ chối; rút dây mạng → offline → cắm lại không trùng | 4' |
+
+Chuẩn bị: VM snapshot "trước demo", script reset dữ liệu, video dự phòng cho từng demo.
+
+## 7. Checklist UX
+
+**Cả hai ngôn ngữ (F6):**
+- [ ] Chụp mỗi màn hình ở VI và EN; không tràn chữ, không cắt chữ.
+- [ ] Giọng văn cho trẻ thân thiện ở **cả** bản tiếng Anh (người trong nhóm đọc lại, không dịch máy nguyên văn).
+- [ ] Tên ngôn ngữ trong menu viết bằng chính ngôn ngữ đó ("Tiếng Việt", "English").
+- [ ] Tên app, tên miền, tên do phụ huynh gõ không bị dịch.
+
+**Màn hình trẻ:**
+- [ ] Câu ≤ 15 từ, không thuật ngữ ("tên miền" → "trang web").
+- [ ] Mỗi lần chặn nói rõ: cái gì, vì sao, ai đặt luật, em có thể làm gì (nút xin/khiếu nại).
+- [ ] Không giọng đe dọa; có lời khen khi học tốt.
+- [ ] Đồng hồ còn lại luôn thấy được trong 1 cú click.
+- [ ] Màu không phải kênh duy nhất truyền thông tin (có icon/chữ).
+
+**Dashboard phụ huynh:**
+- [ ] Dùng được ở 360 px; nút ≥ 44 px.
+- [ ] "Khóa ngay" / "Cộng 15 phút" ở màn hình đầu tiên của mỗi trẻ.
+- [ ] Yêu cầu của trẻ có thông báo nổi bật, duyệt 1 chạm.
+- [ ] Mọi thay đổi luật hiện xác nhận "Trẻ sẽ thấy thay đổi này trong nhật ký".

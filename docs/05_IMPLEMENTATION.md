@@ -1,0 +1,688 @@
+# 05 — Hướng dẫn triển khai chi tiết
+
+> Từ máy trắng đến bản demo. Mỗi bước có lệnh cụ thể, code khung và "Definition of Done". Phần lõi đã được chuyển vào `packages/` và `apps/` và **đã chạy test** (bản gốc vẫn giữ ở [`reference/`](../reference/)) (pytest, Linux) cho phần lõi: domain (lịch, đếm giờ, chống chỉnh đồng hồ), DnsGuard (UDP+TCP, pipeline, SafeSearch, cache) và server (ingest idempotent, chống IDOR, ký lệnh, WebSocket). Phần gọi API Windows (service, WMI, DPAPI, firewall, tray) là khung **phải chạy thử trên Windows** khi triển khai.
+
+---
+
+## 0. Phân vai nhóm 3 người
+
+| Vai | Phụ trách | Mục trong tài liệu này |
+|-----|-----------|------------------------|
+| **SV-Client** | Agent service trên máy trẻ + `ogk_core/domain` | §2 (lõi domain), §4.1–4.11 (service, AppGuard, DNS, firewall, SyncClient, WS, outbox, IPC phía service), §4.13 (đóng gói) |
+| **SV-Server** | Backend, DB, bảo mật, hạ tầng | §1.3 (Caddy), §3.1–3.6 (server, use case, ingest, audit, retention, WS hub), §7 (vận hành) |
+| **SV-UI** | Tray + dashboard + i18n | §3.7 (dashboard HTMX), §4.12–4.12b (tray, đa ngôn ngữ) |
+
+Phân công thư mục, công việc và kế hoạch tuần: [`10_ASSIGNMENTS.md`](10_ASSIGNMENTS.md). Khung code đã dựng sẵn trong `packages/` và `apps/`, mỗi file ghi `Owner: … · Task: …`.
+
+## 1. Chuẩn bị môi trường
+
+### 1.1 Máy dev (Windows/Linux/macOS)
+
+```bash
+# Cài uv (quản lý Python + gói)
+curl -LsSf https://astral.sh/uv/install.sh | sh        # Windows: powershell -c "irm https://astral.sh/uv/install.ps1 | iex"
+uv python install 3.12
+
+git init ogk && cd ogk
+uv init --lib packages/ogk_core
+uv init --app apps/server
+uv init --app apps/agent
+```
+
+`pyproject.toml` gốc:
+
+```toml
+[project]
+name = "ogk"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+
+[tool.uv.workspace]
+members = ["packages/*", "apps/*"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S", "ASYNC", "RUF"]   # S = bandit (bảo mật)
+
+[tool.mypy]
+strict = true
+packages = ["ogk_core"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+
+[tool.importlinter]
+root_packages = ["ogk_core", "ogk_server", "ogk_agent"]
+[[tool.importlinter.contracts]]
+name = "Core độc lập framework/OS"
+type = "forbidden"
+source_modules = ["ogk_core"]
+forbidden_modules = ["fastapi", "sqlalchemy", "win32api", "win32service", "PySide6", "httpx"]
+```
+
+Phụ thuộc:
+
+```bash
+uv add --package ogk-core pydantic cryptography tldextract babel
+uv add --package ogk-server fastapi "uvicorn[standard]" "sqlalchemy[asyncio]" aiosqlite alembic \
+       argon2-cffi pyjwt pyotp jinja2 pydantic-settings structlog python-multipart
+uv add --package ogk-agent httpx[http2] websockets dnslib psutil structlog pydantic-settings
+uv add --package ogk-agent "pywin32; sys_platform == 'win32'" "PySide6; sys_platform == 'win32'" "wmi; sys_platform == 'win32'"
+uv add --dev pytest pytest-asyncio hypothesis respx dnspython ruff mypy import-linter pre-commit detect-secrets
+```
+
+### 1.2 Máy lab
+
+| Máy | Vai trò | Cấu hình |
+|-----|---------|----------|
+| VM Windows 11 "child-pc" | Agent | 2 tài khoản: `ParentAdmin` (Administrators), `An` (**Standard**). Snapshot trước khi cài |
+| Linux VM / máy thật / VPS | Server | Ubuntu 24.04, Caddy, Python 3.12, IP cố định (DHCP reservation) `192.168.1.10`, tên `ogk.lan` |
+| Điện thoại | Dashboard | Cùng Wi-Fi hoặc qua Internet nếu VPS |
+
+Đặt tên `ogk.lan`: thêm bản ghi DNS tĩnh ở router, **hoặc** để agent cấu hình `server_host = 192.168.1.10` và chứng chỉ có SAN IP.
+
+### 1.3 Caddy + chứng chỉ lab
+
+```caddy
+# /etc/caddy/Caddyfile
+{
+  # CA nội bộ của Caddy — xuất root CA để nhúng vào bộ cài agent
+  local_certs
+}
+ogk.lan, 192.168.1.10 {
+  tls internal {
+    protocols tls1.3
+  }
+  encode zstd gzip
+  request_body { max_size 256KB }
+  reverse_proxy 127.0.0.1:8000 {
+    header_up X-Real-IP {remote_host}
+  }
+  import security_headers   # xem 04_SECURITY_CIA §5.7
+}
+```
+
+```bash
+sudo caddy trust                               # tạo/ghi root CA
+sudo cp /var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt apps/agent/installer/ogk_ca.crt
+# Tính SPKI pin của chứng chỉ lá để nhúng vào agent:
+openssl s_client -connect ogk.lan:443 -servername ogk.lan </dev/null 2>/dev/null \
+ | openssl x509 -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64
+```
+
+> Caddy tự gia hạn chứng chỉ lá `tls internal` (mặc định ~12 giờ) và **có thể đổi khóa**. Vì vậy agent mặc định **ghim CA OGK** (chỉ tin CA này, không tin kho hệ thống); ghim SPKI lá là lớp bổ sung chỉ bật khi nhóm tự cấp chứng chỉ lá dài hạn với khóa cố định (`tls /etc/ogk/leaf.crt /etc/ogk/leaf.key` tạo bằng `mkcert`/`step-ca`).
+
+## 2. Lõi domain `ogk_core` (tuần 1–2)
+
+Code đầy đủ và test: [`reference/core.py`](../reference/core.py), [`reference/test_core.py`](../reference/test_core.py).
+
+### 2.1 Lịch 7×48 bằng bitmask
+
+```python
+class Schedule:
+    """336 bit = 42 byte. bit i = ô (weekday*48 + slot), slot = giờ*2 + (phút >= 30)."""
+
+    def is_open(self, weekday: int, slot: int) -> bool:
+        i = weekday * 48 + slot
+        return bool(self._bits[i // 8] >> (7 - i % 8) & 1)
+```
+
+Test property-based (hypothesis): đặt ô bất kỳ → đọc lại đúng; mã hóa base64 → giải mã → bằng nhau.
+
+### 2.2 Giờ tin cậy và chống chỉnh đồng hồ
+
+Ý tưởng: **không bao giờ dùng `datetime.now()` để đếm**. Đếm bằng `time.monotonic()` (Windows: `QueryPerformanceCounter`/`GetTickCount64` — không bị người dùng chỉnh). Ngày hiện tại = *mốc giờ server* (nhận ở mỗi heartbeat) + thời gian đơn điệu trôi qua.
+
+```python
+class TrustedTime:
+    def now(self) -> datetime:
+        t = self._anchor_wall + timedelta(seconds=self.clock.monotonic() - self._anchor_mono)
+        self._high_water = max(self._high_water, t)  # thời gian không đi lùi
+        return self._high_water
+
+    def tampered(self) -> bool:  # lệch > 2 phút so với giờ tin cậy
+        return abs((self.clock.wall() - self.now()).total_seconds()) > 120
+```
+
+Vấn đề còn lại và cách xử lý:
+
+| Tình huống | Xử lý |
+|-----------|-------|
+| Reboot (monotonic reset) | Lưu `(last_trusted_time, used_today, boot_id)` mỗi 30 s; khi khởi động offline: `trusted = max(last_trusted_time, wall_clock)` → chỉnh lùi không có tác dụng; chỉnh tiến chỉ làm *mất* quota của chính trẻ (sang ngày mới sớm thì được reset!) → chặn bằng quy tắc: **reset ngày chỉ khi online xác nhận** hoặc khi đã trôi qua ≥ 20 giờ đơn điệu kể từ lần reset trước |
+| Máy ngủ/hibernate | `dt` mỗi tick bị kẹp ≤ 5 s → thời gian ngủ không được tính; thêm sự kiện `PBT_APMSUSPEND/RESUME` từ SCM |
+| Lệch nhẹ do NTP | Ngưỡng tamper 120 s, chỉ cảnh báo |
+
+### 2.3 UsageMeter (State machine)
+
+Xem `reference/core.py` — đã kiểm thử: quota 3 phút khóa sau ân hạn 60 s (F1.1), cảnh báo đúng 10/5/1 phút (F1.4), không tính idle > 300 s hay màn hình khóa (F1.3), lùi đồng hồ 3 giờ không tăng quota (F1.5), ngủ máy không tính, cộng giờ mở khóa.
+
+**Sai số ±30 s/giờ**: tick 1 Hz, mỗi tick cộng `dt` thực đo từ monotonic (không cộng cố định 1 s) → sai số chỉ do độ trễ phát hiện idle (≤ 1 tick). Kiểm chứng bằng `tools/accuracy_test.py` chạy 1 giờ so với đồng hồ bấm tay.
+
+### 2.4 Ngân sách theo nhóm (F1.6)
+
+`UsageMeter` tổng + `dict[Category, UsageMeter]` cho nhóm có giới hạn. App đang ở **foreground** quyết định nhóm nào được trừ (tray báo `GetForegroundWindow → PID → exe`). Chỉ gửi tên exe, không gửi tiêu đề cửa sổ (NT2).
+
+## 3. Server (tuần 1–4)
+
+Code tham chiếu: [`reference/server.py`](../reference/server.py) + test.
+
+### 3.1 Composition root
+
+```python
+# apps/server/ogk_server/main.py
+from contextlib import asynccontextmanager
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings = Settings()  # pydantic-settings, đọc env
+    engine = create_async_engine(settings.db_url, connect_args={"check_same_thread": False})
+    async with engine.begin() as c:  # SQLite: bật WAL + khóa ngoại
+        await c.exec_driver_sql("PRAGMA journal_mode=WAL")
+        await c.exec_driver_sql("PRAGMA foreign_keys=ON")
+    app.state.container = Container(settings, engine)  # DI: repos, signer, hub, rate limiter
+    tasks = [asyncio.create_task(w.run()) for w in app.state.container.workers()]  # retention, rollup
+    yield
+    for t in tasks:
+        t.cancel()
+    await engine.dispose()
+
+
+app = FastAPI(lifespan=lifespan, docs_url=None if os.getenv("OGK_ENV") == "prod" else "/docs")
+app.include_router(auth.router, prefix="/api/v1")
+app.include_router(agent_api.router, prefix="/api/v1")
+app.include_router(parent_api.router, prefix="/api/v1")
+app.include_router(web.router)  # dashboard HTMX
+app.add_middleware(RateLimitMiddleware)
+app.add_middleware(CSRFMiddleware, exempt_prefixes=("/api/v1/heartbeat", "/api/v1/events", "/ws"))
+```
+
+Chạy: `uv run uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1 --ws-ping-interval 25 --ws-ping-timeout 20`
+
+### 3.2 Use case mẫu: phát hành chính sách
+
+```python
+class PublishPolicy:
+    """Application service: 1 transaction = tăng version + ký + audit + tạo nudge."""
+
+    def __init__(self, uow: UnitOfWork, signer: PolicySigner, hub: CommandHub, clock: Clock): ...
+
+    async def __call__(self, actor: Actor, child_id: UUID, change: PolicyChange, ip: str) -> SignedPolicy:
+        async with self.uow as u:
+            child = await u.children.get_owned(child_id, actor)  # chống IDOR
+            old = await u.policies.latest(child.id)
+            body = old.apply(change).bump_version(
+                issued_at=self.clock.now(), expires_in=timedelta(days=7), set_by=actor.display
+            )
+            signed = self.signer.sign(body)
+            await u.policies.add(signed)
+            await u.audit.append(
+                actor, ip, "policy.update", target=str(child.id), old=old.diff_view(), new=body.diff_view()
+            )
+            await u.commit()
+        for d in await self.uow.devices.of_child(child.id):
+            await self.hub.nudge(d.id, "refresh_policy")  # WS, không chờ
+        return signed
+```
+
+### 3.3 Ingest sự kiện idempotent
+
+```python
+stmt = sqlite_insert(EventRow).values(**e.model_dump()).on_conflict_do_nothing(index_elements=["eid"])
+# PostgreSQL: from sqlalchemy.dialects.postgresql import insert → cú pháp giống hệt
+```
+
+Server **ghi đè** `device_id`/`child_id` theo token (hoặc từ chối nếu khác) — agent không được tự khai mình là thiết bị khác.
+
+### 3.4 Audit hash chain
+
+```python
+async def append(self, actor, ip, action, target, old, new):
+    prev = await self.s.scalar(select(AuditRow.hash).order_by(AuditRow.seq.desc()).limit(1)) or b"\0" * 32
+    row = dict(
+        ts=now_utc(),
+        actor_id=actor.id,
+        actor_role=actor.role,
+        ip=ip,
+        action=action,
+        target=target,
+        old_value=old,
+        new_value=new,
+    )
+    h = hashlib.sha256(prev + jcs(jsonable(row))).digest()
+    self.s.add(AuditRow(**row, prev_hash=prev, hash=h))
+```
+
+`verify_chain()` duyệt từ đầu, tính lại — dùng trong test và nút "Kiểm tra toàn vẹn nhật ký" trên dashboard admin.
+
+### 3.5 Retention 90 ngày
+
+```python
+class RetentionWorker:
+    async def run(self) -> None:
+        while True:
+            cutoff = now_utc() - timedelta(days=90)
+            while True:  # xóa theo lô, không khóa DB lâu
+                async with self.session() as s:
+                    ids = (await s.scalars(select(EventRow.eid).where(EventRow.ts < cutoff).limit(5000))).all()
+                    if not ids:
+                        break
+                    await s.execute(delete(EventRow).where(EventRow.eid.in_(ids)))
+                    await s.commit()
+                await asyncio.sleep(0.1)
+            await asyncio.sleep(3600)
+```
+
+### 3.6 WebSocket hub
+
+- 1 worker Uvicorn → `dict[device_id, WebSocket]` trong RAM là đủ (≤ vài trăm thiết bị).
+- Muốn nhiều worker / nhiều server: thay `InMemoryHub` bằng `RedisHub` (pub/sub) — cùng interface `CommandHub`.
+- Xác thực WS: agent gửi access token trong header `Authorization` lúc handshake (thư viện `websockets` hỗ trợ `additional_headers`); server kiểm **trước** `accept()`; token hết hạn trong lúc kết nối → server gửi close code `4401`, agent refresh rồi nối lại.
+
+### 3.7 Dashboard (HTMX)
+
+> Mọi chuỗi qua `t()`; đổi VI/EN bằng `POST /web/prefs/locale` rồi HTMX thay `body`, giữ URL. Chi tiết [08 §5](08_I18N.md).
+
+```html
+<!-- templates/child_report.html -->
+<section hx-get="/web/children/{{ child.id }}/today" hx-trigger="load, every 60s" hx-swap="innerHTML">
+  {{ t('common.loading') }}
+</section>
+<button hx-post="/web/devices/{{ d.id }}/lock" hx-confirm="{{ t('dash.confirm.lock', name=child.name) }}"
+        hx-headers='{"X-CSRF-Token": "{{ csrf }}"}'>🔒 {{ t('dash.lock_now') }}</button>
+<canvas id="week" data-series='{{ week_json | tojson }}'></canvas>
+<script src="/static/chart.umd.min.js"></script>  <!-- tự host, không CDN -->
+```
+
+Mobile-first: một cột, nút ≥ 44 px, biểu đồ cuộn ngang. Danh sách yêu cầu của trẻ có nút Duyệt/Từ chối ngay trên thẻ.
+
+## 4. Agent Windows (tuần 2–5)
+
+### 4.1 Service host (pywin32)
+
+```python
+# apps/agent/ogk_agent/service/host.py
+import asyncio, threading, win32serviceutil, win32service, win32event, servicemanager
+
+
+class OGKService(win32serviceutil.ServiceFramework):
+    _svc_name_ = "OGKService"
+    _svc_display_name_ = "OGK – Hỗ trợ quản lý thời gian dùng máy (hiển thị công khai)"
+    _svc_description_ = (
+        "Áp dụng luật do phụ huynh đặt. Biểu tượng khay luôn hiển thị. Xem C:\\ProgramData\\OGK\\README.txt"
+    )
+
+    def __init__(self, args):
+        super().__init__(args)
+        self.stop_evt = win32event.CreateEvent(None, 0, 0, None)
+        self.loop = asyncio.new_event_loop()
+        self.agent = None
+
+    def GetAcceptedControls(self):  # nhận đổi phiên (lock/unlock/logon) và nguồn điện
+        return (
+            super().GetAcceptedControls()
+            | win32service.SERVICE_ACCEPT_SESSIONCHANGE
+            | win32service.SERVICE_ACCEPT_POWEREVENT
+        )
+
+    def SvcOtherEx(self, control, event_type, data):
+        if control == win32service.SERVICE_CONTROL_SESSIONCHANGE:
+            self.loop.call_soon_threadsafe(self.agent.bus.publish_nowait, SessionChanged(event_type, data))
+        elif control == win32service.SERVICE_CONTROL_POWEREVENT:
+            self.loop.call_soon_threadsafe(self.agent.bus.publish_nowait, PowerEvent(event_type))
+
+    def SvcDoRun(self):
+        servicemanager.LogInfoMsg("OGK started")
+        self.agent = build_agent(platform=WindowsPlatform())  # composition root
+        t = threading.Thread(target=self.loop.run_until_complete, args=(self.agent.run(),), daemon=True)
+        t.start()
+        win32event.WaitForSingleObject(self.stop_evt, win32event.INFINITE)
+        self.loop.call_soon_threadsafe(self.agent.request_stop)
+        t.join(timeout=10)
+
+    def SvcStop(self):
+        self.ReportServiceStatus(win32service.SERVICE_STOP_PENDING)
+        win32event.SetEvent(self.stop_evt)
+```
+
+Mã sự kiện session: `WTS_SESSION_LOCK = 7`, `WTS_SESSION_UNLOCK = 8`, `WTS_SESSION_LOGON = 5`, `WTS_SESSION_LOGOFF = 6`.
+
+### 4.2 Supervisor
+
+```python
+class Supervisor:
+    def __init__(self, modules: list[Module]):
+        self.modules = modules
+
+    async def run(self) -> None:
+        async with asyncio.TaskGroup() as tg:
+            for m in self.modules:
+                tg.create_task(self._keep_alive(m))
+
+    async def _keep_alive(self, m: Module) -> None:
+        attempt = 0
+        while True:
+            try:
+                await m.start()
+                attempt = 0
+                while (await m.health()).ok:
+                    await asyncio.sleep(5)
+                raise RuntimeError(f"{m.name} unhealthy")
+            except asyncio.CancelledError:
+                await m.stop()
+                raise
+            except Exception:
+                log.exception("module_crashed", module=m.name)
+                with suppress(Exception):
+                    await m.stop()
+                await asyncio.sleep(backoff(attempt, base=0.5, cap=30))
+                attempt += 1
+```
+
+### 4.3 AppGuard — WMI event + SHA-256 có cache
+
+```python
+# platform/windows/process_monitor.py — chạy trong 1 thread riêng, đẩy vào asyncio queue
+import pythoncom, wmi
+
+
+class WmiProcessMonitor(ProcessMonitor):
+    def _thread(self, loop, q):
+        pythoncom.CoInitialize()
+        c = wmi.WMI()
+        watcher = c.Win32_ProcessStartTrace.watch_for()  # cần SYSTEM/Admin
+        while not self._stop.is_set():
+            try:
+                e = watcher(timeout_ms=1000)
+            except wmi.x_wmi_timed_out:
+                continue
+            loop.call_soon_threadsafe(q.put_nowait, (int(e.ProcessID), e.ProcessName))
+```
+
+```python
+class AppGuard(Module):
+    async def on_process(self, pid: int, name: str) -> None:
+        path = await self.platform.exe_path(pid)  # psutil.Process(pid).exe()
+        if not path or self.policy.is_system_path(path):  # không động vào C:\Windows\System32 (an toàn)
+            return
+        digest = await self.hasher.sha256(path)  # cache theo (path, size, mtime_ns)
+        decision = self.policy.evaluate_app(ProcessInfo(name=name, path=path, sha256=digest))
+        if decision.verdict is Verdict.BLOCK:
+            self.platform.terminate(pid)
+            await self.bus.publish(BlockedApp(subject=name_from_hash(digest) or name, decision=decision))
+```
+
+- Băm file trong `asyncio.to_thread` (đọc 1 MB/lần) để không chặn event loop.
+- `psutil` polling 2 s là **fallback** nếu WMI lỗi (Supervisor tự chọn).
+- **Phương án mạnh hơn (ghi trong báo cáo):** Windows **AppLocker/WDAC** chặn *trước khi* chạy theo hash/publisher — OGK có thể sinh chính sách AppLocker từ policy; nhưng cần Windows Pro/Enterprise.
+
+### 4.4 Cấu hình DNS hệ thống
+
+```python
+class WindowsDnsConfigurator(SystemDnsConfigurator):
+    def point_all_adapters_to_loopback(self) -> None:
+        # Lưu cấu hình cũ để khôi phục khi gỡ
+        self.store.save("dns_backup", self._snapshot())
+        ps = (
+            "Get-NetAdapter | Where-Object Status -eq 'Up' | ForEach-Object { "
+            "Set-DnsClientServerAddress -InterfaceIndex $_.ifIndex -ServerAddresses ('127.0.0.1','::1') }"
+        )
+        run_powershell(ps)
+        ctypes.windll.dnsapi.DnsFlushResolverCache()
+
+    def upstreams(self) -> list[str]:
+        """DNS gốc do DHCP cấp — dùng làm upstream cho DnsGuard."""
+        return [s for s in self._dhcp_dns_servers() if s not in ("127.0.0.1", "::1")] or ["192.168.1.1"]
+```
+
+Theo dõi adapter mới (cắm USB Wi-Fi, VPN) bằng `NotifyIpInterfaceChange` → áp lại cấu hình.
+
+### 4.5 DnsGuard
+
+Code tham chiếu đã test: [`reference/dnsguard.py`](../reference/dnsguard.py) — UDP + TCP :53, pipeline `Validate → AlwaysAllow(NT6) → DoHCanary → SafeSearch → Policy → Cache → Upstream`, ID/cổng nguồn ngẫu nhiên, EDNS0 1232, TC→TCP, trả 0.0.0.0/`::` TTL 60.
+
+Khởi tạo trong agent:
+
+```python
+upstream = UdpUpstream([(ip, 53) for ip in dns_cfg.upstreams()])
+pipeline = Pipeline(
+    [
+        ValidateFilter(),
+        AlwaysAllowFilter(nt6_allowlist + [settings.server_host]),
+        DohCanaryFilter(),
+        SafeSearchFilter(upstream),
+        PolicyFilter(policy.domain_trie(), on_block=tray_notifier.blocked_domain),
+        CacheFilter(max_items=5000),
+    ],
+    terminal=upstream,
+)
+await DnsServer(pipeline, "127.0.0.1", 53).start()
+await DnsServer(pipeline, "::1", 53).start()
+```
+
+Policy mới → `PolicyFilter.rules` được thay **nguyên khối** (gán tham chiếu mới — atomic trong asyncio) + xóa `CacheFilter` + `DnsFlushResolverCache()`.
+
+### 4.6 Firewall (installer, chạy quyền Admin)
+
+```powershell
+# Cách đơn giản (xem cảnh báo bên dưới): chặn DNS/DoT trực tiếp cho các chương trình phổ biến
+$apps = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
+        "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
+        "$env:ProgramFiles\Mozilla Firefox\firefox.exe",
+        "$env:SystemRoot\System32\nslookup.exe"
+foreach ($a in $apps) {
+  New-NetFirewallRule -DisplayName "OGK block direct DNS $(Split-Path $a -Leaf)" -Direction Outbound `
+    -Program $a -Protocol UDP -RemotePort 53,853 -Action Block
+  New-NetFirewallRule -DisplayName "OGK block direct DNS TCP $(Split-Path $a -Leaf)" -Direction Outbound `
+    -Program $a -Protocol TCP -RemotePort 53,853 -Action Block
+}
+# Chặn DoH endpoint đã biết theo IP (danh sách trong data/doh_endpoints.csv)
+New-NetFirewallRule -DisplayName "OGK block DoH" -Direction Outbound -Protocol TCP -RemotePort 443 -RemoteAddress 1.1.1.1,1.0.0.1,8.8.8.8,8.8.4.4,9.9.9.9 -Action Block
+# Policy trình duyệt: tắt DoH
+reg add "HKLM\SOFTWARE\Policies\Google\Chrome" /v DnsOverHttpsMode /t REG_SZ /d off /f
+reg add "HKLM\SOFTWARE\Policies\Microsoft\Edge" /v DnsOverHttpsMode /t REG_SZ /d off /f
+reg add "HKLM\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS" /v Enabled /t REG_DWORD /d 0 /f
+```
+
+> ⚠ Windows Firewall: **Block thắng Allow** khi cả hai cùng khớp (trừ trường hợp "override block rules" chỉ dùng với IPsec). Vì vậy **không** viết được "Allow service + Block mọi thứ khác" bằng 2 luật thường. Script trên là cách đơn giản (chặn theo từng chương trình). Cách toàn diện là WFP trực tiếp (sub-layer riêng, filter PERMIT có trọng số cao cho `FWPM_CONDITION_ALE_APP_ID = ogk-service.exe`, filter BLOCK trọng số thấp cho cổng 53/853) — điểm cộng nếu làm được. Xem [03 §8.6](03_NETWORK_ANALYSIS.md). Nhóm phải **kiểm chứng trên VM** bằng `nslookup example.com 8.8.8.8` (phải thất bại) và DnsGuard vẫn hỏi upstream được. Ghi kết quả vào báo cáo.
+
+### 4.7 SyncClient — httpx keep-alive, HTTP/2, ghim CA
+
+```python
+def make_client(s: Settings) -> httpx.AsyncClient:
+    ctx = ssl.create_default_context(cafile=s.ca_path)  # CHỈ tin CA OGK (CA pinning)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    if s.dev and (p := os.getenv("SSLKEYLOGFILE")):
+        ctx.keylog_filename = p  # lab Wireshark — tắt ở release
+    return httpx.AsyncClient(
+        base_url=f"https://{s.server_host}",
+        http2=True,
+        verify=ctx,
+        timeout=httpx.Timeout(connect=5, read=10, write=10, pool=5),
+        limits=httpx.Limits(max_connections=2, max_keepalive_connections=1, keepalive_expiry=300),
+        headers={"X-OGK-Agent": __version__},
+        event_hooks={"response": [check_leaf_spki(s.spki_pins)] if s.spki_pins else []},
+    )
+
+
+def check_leaf_spki(pins: set[str]):
+    async def hook(resp: httpx.Response) -> None:
+        stream = resp.extensions.get("network_stream")
+        ssl_obj = stream.get_extra_info("ssl_object") if stream else None
+        if ssl_obj is None:
+            return
+        der = ssl_obj.getpeercert(binary_form=True)
+        spki = (
+            x509.load_der_x509_certificate(der)
+            .public_key()
+            .public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+        )
+        if base64.b64encode(hashlib.sha256(spki).digest()).decode() not in pins:
+            raise PinMismatch()  # supervisor → offline mode + cờ
+
+    return hook
+```
+
+Vòng heartbeat:
+
+```python
+async def heartbeat_loop(self) -> None:
+    while True:
+        try:
+            r = await self.api.post("/api/v1/heartbeat", json=self.status().model_dump(mode="json"))
+            if r.status_code == 401:
+                await self.refresh_tokens()
+                continue
+            r.raise_for_status()
+            hb = HeartbeatResponse.model_validate(r.json())
+            self.trusted_time.sync(hb.server_time)
+            if hb.latest_policy_version != self.policy.version:
+                await self.fetch_policy()  # GET /policy + If-None-Match
+            for cmd in hb.pending_commands:
+                await self.bus.publish(CommandReceived(cmd))
+            await self.flush_outbox()
+            self.fails = 0
+        except (httpx.TransportError, httpx.HTTPStatusError) as e:
+            self.fails += 1
+            log.warning("heartbeat_failed", err=type(e).__name__)
+        interval = 10 if not self.ws_connected else random.uniform(50, 60)
+        await asyncio.sleep(interval if self.fails == 0 else backoff(self.fails, cap=60))
+```
+
+### 4.8 CommandChannel — WebSocket
+
+```python
+async def run(self) -> None:
+    attempt = 0
+    while True:
+        try:
+            async with websockets.connect(
+                f"wss://{s.server_host}/ws/agent",
+                ssl=self.ssl_ctx,
+                additional_headers={"Authorization": f"Bearer {await self.tokens.access()}"},
+                ping_interval=25,
+                ping_timeout=20,
+                max_size=64 * 1024,
+                open_timeout=10,
+            ) as ws:
+                self.state.ws_connected, attempt = True, 0
+                async for raw in ws:
+                    cmd = self.verifier.verify_command(json.loads(raw))  # Ed25519, device_id, not_after, cmd_id mới
+                    await self.bus.publish(CommandReceived(cmd))
+        except InvalidCommand as e:
+            log.warning("command_rejected", reason=str(e))
+        except (OSError, websockets.ConnectionClosed, TimeoutError):
+            pass
+        finally:
+            self.state.ws_connected = False
+        await asyncio.sleep(backoff(attempt))
+        attempt += 1
+```
+
+### 4.9 Outbox (SQLite cục bộ)
+
+```sql
+CREATE TABLE outbox (
+  eid TEXT PRIMARY KEY,            -- UUIDv7, tăng theo thời gian
+  body TEXT NOT NULL,              -- JSON 7 trường (+eid)
+  created_mono REAL NOT NULL
+);
+PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;
+```
+
+`flush_outbox()`: `SELECT … ORDER BY eid LIMIT 500` → gzip → POST → `DELETE WHERE eid IN (accepted ∪ duplicate)`. Lỗi giữa chừng → lần sau gửi lại, server bỏ qua trùng.
+
+### 4.10 IPC named pipe + framing
+
+```python
+# Khung tin: 4 byte độ dài big-endian + JSON UTF-8 (giống TCP DNS dùng 2 byte độ dài)
+def frame(msg: BaseModel) -> bytes:
+    b = msg.model_dump_json().encode()
+    if len(b) > 64 * 1024:
+        raise ValueError("message too large")
+    return struct.pack("!I", len(b)) + b
+```
+
+Thông điệp service → tray: `StatusUpdate`, `Warn(minutes)`, `ShowBlocked(decision)`, `LockNow(decision)`, `ShowNotice`. Tray → service: `InputActivity(idle_sec)`, `ChildRequest(kind, subject, minutes, note)`, `ForegroundApp(exe)`, `Hello(session_id)`.
+
+Tạo pipe với ACL (pywin32): `win32pipe.CreateNamedPipe(r"\\.\pipe\ogk", PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, …, sa)` với `sa` là SECURITY_ATTRIBUTES từ SDDL `D:(A;;GA;;;SY)(A;;GRGW;;;IU)` (SYSTEM full, Interactive Users đọc/ghi).
+
+### 4.11 Khởi chạy và giám sát tray (NT1)
+
+```python
+class TrayLauncher(Module):
+    async def ensure_tray(self, session_id: int) -> None:
+        for attempt in range(3):
+            if await self.ipc.wait_hello(session_id, timeout=10):
+                self.state.tray_ok = True
+                return
+            self.platform.launch_in_session(session_id, TRAY_EXE)  # WTSQueryUserToken + CreateProcessAsUser
+        self.state.tray_ok = False
+        await self.bus.publish(EnforcementSuspended(reason="tray_unavailable"))  # NT1: không UI → không cưỡng chế
+```
+
+### 4.12 Tray UI (PySide6)
+
+- `QSystemTrayIcon` với tooltip "Còn 42 phút hôm nay"; menu: *Hôm nay em đã dùng gì*, *Luật của bố mẹ*, *Bố mẹ đã thay đổi gì*, *Xin thêm giờ*, *Con nghĩ trang bị chặn nhầm*.
+- Cảnh báo: toast `showMessage()`; 1 phút cuối: cửa sổ nhỏ góc phải luôn-trên-cùng có đếm ngược và nút "Em lưu bài xong rồi".
+- Khóa: `ctypes.windll.user32.LockWorkStation()` + cửa sổ lý do hiển thị sau khi mở lại. Nếu trẻ mở khóa trong thời gian bị khóa → service phát `LockRequested` lại ngay (≤ 1 s).
+- Đo idle: `GetLastInputInfo` mỗi 5 s → gửi `InputActivity`.
+- Ngôn ngữ trẻ em: câu ngắn, tích cực ("Hôm nay em đã học 45 phút, giỏi quá!"), icon minh họa cho 6 nhóm.
+
+### 4.12b Đa ngôn ngữ trong tray (F6)
+
+- Khởi động: `locale = prefs.get("locale") or windows_ui_language() or "vi"`, với `windows_ui_language()` = `locale.windows_locale[ctypes.windll.kernel32.GetUserDefaultUILanguage()]`.
+- Menu "Ngôn ngữ / Language" (tiêu đề song ngữ để ai cũng tìm được) gồm *Tiếng Việt* / *English*.
+- `Translator.on_change` → `retranslate()` mọi widget và cửa sổ đang mở; cửa sổ giữ Decision dạng mã nên dịch lại không mất trạng thái (đếm ngược ân hạn vẫn chạy).
+- Lưu vào `%APPDATA%\OGK\prefs.json` của tài khoản trẻ; không gửi lên service/server.
+- Code mẫu và test: [`reference/i18n.py`](../reference/i18n.py); thiết kế: [`08_I18N.md`](08_I18N.md).
+
+### 4.13 Đóng gói và cài đặt
+
+```bash
+uv run pyinstaller --noconfirm --onedir --name ogk-service apps/agent/ogk_agent/service/__main__.py \
+   --hidden-import win32timezone
+uv run pyinstaller --noconfirm --onedir --windowed --name ogk-tray apps/agent/tray/__main__.py \
+   --add-data "packages/ogk_core/ogk_core/locales:ogk_core/locales" --collect-data babel
+iscc apps/agent/installer/ogk.iss         # Inno Setup → OGK-Setup-1.0.0.exe
+```
+
+Installer (chạy Admin) làm theo thứ tự: kiểm tra tài khoản trẻ không phải Admin → màn hình đồng ý → copy file → ACL `ProgramData\OGK` → nhúng CA → `ogk-service.exe install` + recovery → firewall + registry policy → nhập mã ghép đôi → start service → tray tự hiện. Gỡ cài đặt: dừng service, **khôi phục DNS**, xóa luật firewall/registry, xóa dữ liệu cục bộ.
+
+## 5. Kế hoạch 7 tuần
+
+Kế hoạch theo từng vai (Client / Server / UI) và mốc demo cuối tuần: [`10_ASSIGNMENTS.md §4`](10_ASSIGNMENTS.md).
+
+**Definition of Done cho mỗi story:** code + test (đơn vị hoặc tích hợp) + cập nhật tài liệu liên quan + review bởi 1 thành viên khác + chạy được trên VM Windows (nếu là agent) + ghi ID yêu cầu trong commit.
+
+## 6. Quy trình Git & GitHub
+
+Toàn bộ quy trình (issue → nhánh → PR → review → squash merge → release, 3 máy, xử lý xung đột) nằm ở [`09_TEAM_WORKFLOW.md`](09_TEAM_WORKFLOW.md). Tóm tắt: không commit thẳng `main`; nhánh `feat/T-xxx-…` tạo từ issue; Conventional Commits có ID; PR nhỏ có `Closes #N`; CI `python tools/dev.py check` trên ubuntu + windows; 1 approve CODEOWNER; tag `v0.<tuần>.0` mỗi cuối tuần.
+
+## 7. Vận hành server
+
+```bash
+# systemd unit
+sudo tee /etc/systemd/system/ogk.service >/dev/null <<'EOF'
+[Unit]
+Description=OGK server
+After=network.target
+[Service]
+User=ogk
+WorkingDirectory=/opt/ogk
+EnvironmentFile=/etc/ogk/env          # OGK_SIGNING_KEY_PATH, OGK_DATA_KEY, OGK_DB_URL (chmod 600)
+ExecStart=/opt/ogk/.venv/bin/uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1 --ws-ping-interval 25 --ws-ping-timeout 20
+Restart=always
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/ogk
+[Install]
+WantedBy=multi-user.target
+EOF
+# Backup hằng ngày (an toàn khi đang chạy nhờ API backup của SQLite)
+echo '15 2 * * * ogk sqlite3 /var/lib/ogk/ogk.db ".backup /var/backups/ogk/ogk-$(date +\%F).db"' | sudo tee /etc/cron.d/ogk-backup
+```
+
+Firewall server: `ufw allow 443/tcp; ufw allow 443/udp; ufw deny 8000`.

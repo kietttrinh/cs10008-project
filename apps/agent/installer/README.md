@@ -1,0 +1,1 @@
+Inno Setup `ogk.iss` + PowerShell scripts: install the service, recovery, ProgramData ACL, firewall, browser policy disabling DoH, clean uninstall (restore DNS). Owner: SV-Client · Task: T-060. See docs/05 §4.6, §4.13.

@@ -1,0 +1,102 @@
+[
+  {
+    "name": "type:story",
+    "color": "1d76db",
+    "description": "Story/task from the BACKLOG"
+  },
+  {
+    "name": "type:bug",
+    "color": "d73a4a",
+    "description": "Bug"
+  },
+  {
+    "name": "type:spike",
+    "color": "c5def5",
+    "description": "Time-boxed research"
+  },
+  {
+    "name": "status:todo",
+    "color": "ededed",
+    "description": "Not picked up yet"
+  },
+  {
+    "name": "status:blocked",
+    "color": "b60205",
+    "description": "Blocked by other work"
+  },
+  {
+    "name": "prio:must",
+    "color": "b60205",
+    "description": "REQUIRED by the assignment brief"
+  },
+  {
+    "name": "prio:should",
+    "color": "fbca04",
+    "description": "SHOULD have"
+  },
+  {
+    "name": "prio:could",
+    "color": "0e8a16",
+    "description": "NICE to have"
+  },
+  {
+    "name": "area:network",
+    "color": "5319e7",
+    "description": "Network analysis/testing"
+  },
+  {
+    "name": "area:security",
+    "color": "5319e7",
+    "description": "Security"
+  },
+  {
+    "name": "area:i18n",
+    "color": "5319e7",
+    "description": "VI/EN bilingual"
+  },
+  {
+    "name": "area:docs",
+    "color": "5319e7",
+    "description": "Documentation"
+  },
+  {
+    "name": "area:infra",
+    "color": "5319e7",
+    "description": "CI, tools, agent configs"
+  },
+  {
+    "name": "privacy",
+    "color": "e99695",
+    "description": "Affects collected data"
+  },
+  {
+    "name": "needs-vm-test",
+    "color": "f9d0c4",
+    "description": "Must be tested on a Windows VM"
+  },
+  {
+    "name": "deps",
+    "color": "0366d6",
+    "description": "Dependency update"
+  },
+  {
+    "name": "owner:client",
+    "color": "1d76db",
+    "description": "SV-Client — agent service on the child's PC"
+  },
+  {
+    "name": "owner:server",
+    "color": "0e8a16",
+    "description": "SV-Server — backend, DB, security"
+  },
+  {
+    "name": "owner:ui",
+    "color": "d93f0b",
+    "description": "SV-UI — tray + web dashboard"
+  },
+  {
+    "name": "contract",
+    "color": "e99695",
+    "description": "Changes a contract between roles — both sides must approve"
+  }
+]

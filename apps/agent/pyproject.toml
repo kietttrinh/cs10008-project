@@ -1,0 +1,26 @@
+[project]
+name = "ogk-agent"
+version = "0.1.0"
+description = "Child-PC agent: ogk_agent = service (SV-Client), tray = tray UI (SV-UI)"
+requires-python = ">=3.12"
+dependencies = [
+  "ogk-core",
+  "dnslib>=0.9.24",
+  "httpx[http2]>=0.27",
+  "websockets>=13",
+  "psutil>=6",
+  "structlog>=24",
+  "pywin32>=306; sys_platform == 'win32'",
+  "wmi>=1.5; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+tray = ["PySide6>=6.7"]
+build = ["pyinstaller>=6.10"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["ogk_agent", "tray"]

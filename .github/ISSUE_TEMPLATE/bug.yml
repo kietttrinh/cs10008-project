@@ -1,0 +1,23 @@
+name: "🐞 Bug"
+description: A reproducible bug
+title: "bug: <symptom>"
+labels: ["type:bug", "status:todo"]
+body:
+  - type: textarea
+    id: what
+    attributes: { label: "Symptom", description: "What did you see? What did you expect?" }
+    validations: { required: true }
+  - type: textarea
+    id: repro
+    attributes: { label: "Steps to reproduce", value: "1.\n2.\n3." }
+    validations: { required: true }
+  - type: dropdown
+    id: where
+    attributes: { label: "Where", options: ["agent (Windows VM)", "tray", "server", "dashboard", "CI", "other"] }
+    validations: { required: true }
+  - type: textarea
+    id: env
+    attributes: { label: "Environment", description: "Commit (git rev-parse --short HEAD), OS, coding agent used" }
+  - type: textarea
+    id: logs
+    attributes: { label: "Logs (token/PII removed)", render: text }

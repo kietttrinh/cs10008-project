@@ -1,0 +1,5 @@
+domain_or_exe,category,age_preset_6_11
+# Owner: SV-UI (Client duyệt). >= 200 mục, 6 nhóm: education,entertainment,social,games,adult,uncategorized
+olm.vn,education,allow
+wikipedia.org,education,allow
+example-game.test,games,limit

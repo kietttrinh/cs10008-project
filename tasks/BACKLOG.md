@@ -1,0 +1,66 @@
+# BACKLOG — phân công theo vai
+
+> **Vai:** `Client` = agent service trên máy trẻ · `Server` = backend, DB, bảo mật · `UI` = tray + dashboard web.
+> `A+B` = việc giáp ranh, hai vai cùng làm và cùng duyệt. Phân công thư mục: [`docs/10_ASSIGNMENTS.md`](../docs/10_ASSIGNMENTS.md).
+>
+> File này là **danh sách gốc** để sinh GitHub Issues (`python tools/github/backlog_to_issues.py`). Sau khi tạo issue, trạng thái theo dõi trên **GitHub Project** — không sửa trạng thái ở đây.
+> ✅ = đã có code chạy được + test trong repo (port từ `reference/`), còn lại là việc hoàn thiện.
+
+| Task | Req | Tuần | Vai | Mô tả | Phụ thuộc |
+|------|-----|------|-----|-------|-----------|
+| T-000 | — | 1 | Server | Thiết lập GitHub: `tools/github/setup_repo.sh` (repo, ruleset, nhãn, milestone, Project, issue); cả 3 máy chạy `dev.py doctor/setup/check` | — |
+| T-001 | — | 1 | Server | Xác nhận workspace uv + ruff/mypy/import-linter/pytest đã dựng sẵn chạy xanh trên cả 3 máy | T-000 |
+| T-002 | — | 1 | Server | Bật CI (`ci.yml`, `pr-checks.yml`) làm required checks, Dependabot | T-000 |
+| T-003 | F1.2 | 1 | Client | `Schedule` ✅ — thêm property test (hypothesis) và `next_change()` | T-001 |
+| T-004 | F1.1,F1.3,F1.4 | 1 | Client | `UsageMeter` ✅ — tách mỗi Phase thành lớp `SessionState` (State pattern) | T-001 |
+| T-005 | F2.3 | 1 | Client | DnsGuard pipeline ✅ — bọc thành `Module` (start/stop/health) | T-001 |
+| T-006 | F4.1 | 1 | Server | Model SQLAlchemy + migration Alembic đầu tiên theo ERD (CHECK, UNIQUE, CASCADE, chỉ mục) | T-001 |
+| T-007 | NT1,NT3,NT4 | 1 | Client+UI | Chốt **hợp đồng A** `ogk_core/protocol/ipc.py` ✅ (bản nháp có test) — rà soát, bổ sung thông điệp còn thiếu | — |
+| T-008 | F3.2 | 1 | Server+UI | Chốt **hợp đồng B** `web/viewmodels.py` ✅ — thêm view model + fixture cho mọi trang dashboard | — |
+| T-009 | F3.2,F3.3 | 1 | UI | Wireframe tray (5 cửa sổ) và dashboard (7 trang), mobile-first 360 px | — |
+| T-010 | F2.1,F4.3 | 2 | Client | `AppRule`, `DomainRule`, `Policy.evaluate_*`, `PolicyEngine` kiểm chữ ký (dùng `ogk_core.crypto` ✅) + chống rollback | T-012 |
+| T-011 | F4.5 | 2 | Server | `POST /enroll-codes`, `POST /enroll`, token thiết bị (JWT EdDSA + refresh xoay vòng) | T-006 |
+| T-012 | F4.6 | 2 | Server | `POST /heartbeat`, `GET /policy` (ETag/304), hoàn thiện `protocol/messages.py` + test vector | T-006 |
+| T-013 | F4.6 | 2 | Client | Service host pywin32 + `Supervisor` + `Module` base (EventBus ✅) | — |
+| T-014 | F4.6 | 2 | Client | `SyncClient` (httpx HTTP/2, CA pinning, heartbeat 55±5 s) + outbox SQLite + policy cache | T-012 |
+| T-015 | NT1 | 2 | Client+UI | Named pipe: Client làm phía service (ACL, FIRST_PIPE_INSTANCE), UI làm `tray/bridge.py` | T-007 |
+| T-016 | NT1 | 2 | UI | Tray khung PySide6 chạy với `FakeServiceBridge` ✅: icon, tooltip "Còn X phút", menu | T-007 |
+| T-070 | F6.1,F6.5,F6.6 | 2 | UI | i18n ✅ — tích hợp `Translator` vào tray, đưa `check_i18n.py` vào CI | T-016 |
+| T-020 | F1.1,F1.2 | 3 | Server | Use case `PublishPolicy` + API sửa quota/lịch (tăng version, ký, audit, nudge WS) | T-012 |
+| T-025 | F1.1,F1.2 | 3 | UI | Dashboard: đăng nhập, form quota ngày thường/cuối tuần, **lưới lịch 7×48** | T-008 |
+| T-021 | F1.3 | 3 | Client | Session events (lock/unlock/logon) + PowerEvent → EventBus | T-013 |
+| T-022 | F1.3 | 3 | UI | Tray: đo idle (`GetLastInputInfo`), báo foreground exe, gọi `LockWorkStation` khi nhận `LockNow` | T-015 |
+| T-023 | F1.4 | 3 | UI | Toast 10/5/1 phút + cửa sổ ân hạn 60 s | T-016 |
+| T-024 | F1.5 | 3 | Client | Lưu trạng thái đếm giờ qua reboot, quy tắc reset ngày, cờ `clock_tamper` | T-004 |
+| T-071 | F6.2,F6.4,F6.7 | 3 | UI | Tray: menu Ngôn ngữ/Language, `retranslate()` mọi cửa sổ, đoán theo Windows UI language | T-070 |
+| T-030 | F2.1,F2.2 | 4 | Client | AppGuard: WMI/ETW, SHA-256 có cache, kill, phát `ShowBlocked` | T-013 |
+| T-031 | F2.3 | 4 | Client | Cấu hình DNS adapter IPv4+IPv6, upstream từ DHCP, khôi phục khi gỡ | T-005 |
+| T-032 | F2.4 | 4 | Server | Import `categories.csv` vào policy, API quản lý danh sách app/miền | T-020 |
+| T-033 | F2.5 | 4 | Client | SafeSearch ✅ — kiểm chứng trên Windows bằng `nslookup` và trình duyệt | T-031 |
+| T-034 | F2.3,F2.4 | 4 | UI | `data/categories.csv` (≥ 200 mục) + `data/test_domains.csv` (50 + 20) — Client duyệt | — |
+| T-035 | F2.2,NT4 | 4 | UI | Cửa sổ lý do chặn (tray) + trang quản lý danh sách app/miền (dashboard) | T-016, T-032 |
+| T-040 | F3.1 | 5 | Server | `POST /events:batch` idempotent, gzip, ghi đè device/child theo token | T-012 |
+| T-041 | F3.2 | 5 | Server | Rollup worker + use case báo cáo ngày/tuần, top 10 → view model | T-040 |
+| T-042 | F3.3,NT5 | 5 | UI | Tray "Hôm nay em đã dùng gì" (từ `TodayReport`) | T-016 |
+| T-043 | F3.2 | 5 | UI | Dashboard: biểu đồ Chart.js, top 10, số lần chặn, danh sách yêu cầu | T-041 |
+| T-044 | F4.2 | 5 | Server | WS hub, `POST /devices/{id}/commands`, ký lệnh, nudge `refresh_policy` | T-012 |
+| T-045 | F4.2 | 5 | Client | `CommandChannel` WS: verify lệnh (chữ ký, device_id, not_after, cmd_id), ack | T-044 |
+| T-046 | F3.4 | 5 | Server | Retention 90 ngày + `DELETE /children/{id}/data` + lệnh `purge` (Client xử lý purge trong T-045) | T-040 |
+| T-047 | F4.4,NT5 | 5 | Server+UI | Audit hash chain + API (Server); trang audit dashboard + tray "Bố mẹ đã thay đổi gì" (UI) | T-006 |
+| T-048 | NT3 | 5 | Server | Use case xin giờ / báo chặn nhầm: tạo, duyệt, từ chối → `override_granted` | T-044 |
+| T-049 | NT3 | 5 | UI | Hộp thoại xin giờ (tray) + nút Duyệt/Từ chối (dashboard) + hiển thị kết quả cho trẻ | T-048, T-015 |
+| T-050 | F5 | 6 | Server | Argon2id, khóa tạm, rate limit, cookie phiên, CSRF, TOTP | T-006 |
+| T-051 | F5 | 6 | Server | AES-GCM trường nhạy cảm + HMAC tra cứu email | T-006 |
+| T-052 | F2.6 | 6 | Client | Chặn DoH: canary ✅, registry policy trình duyệt, firewall/WFP | T-031 |
+| T-053 | F5 | 6 | Client | DPAPI cho khóa thiết bị/refresh token; ACL ProgramData; ghim SPKI | T-014 |
+| T-054 | F1.6 | 6 | Client | Ngân sách theo nhóm ứng dụng | T-030 |
+| T-055 | F4.7 | 6 | Client | `OfflinePolicyStrategy` Degraded-safe sau 7 ngày | T-010 |
+| T-072 | F6.2,F6.3 | 6 | Server+UI | Dashboard VI/EN: `Accept-Language`, `parent.locale`, cookie `ogk_lang` (Server); mọi template qua `t()` + nút VI/EN (UI) | T-025 |
+| T-073 | F6.1 | 6 | UI | Bản tiếng Anh đầy đủ, đọc lại giọng văn cho trẻ; checklist UX + accessibility | T-071, T-072 |
+| T-056 | — | 6 | Client | Lab Wireshark L1–L3, L8, L9 (DNS, SafeSearch, ARP, DoH) | T-031 |
+| T-057 | — | 6 | Server | Lab Wireshark L4–L7, L10 (TCP/TLS, giải mã, WebSocket, keep-alive, offline) | T-044 |
+| T-058 | — | 6 | UI | Lab content negotiation (`Accept-Language`, `Vary`) + HTMX request/response | T-072 |
+| T-060 | — | 7 | Client | Đóng gói PyInstaller onedir + installer Inno Setup + gỡ sạch | all |
+| T-061 | — | 7 | Server | Pen-test nội bộ S1–S12, backup, đo độ trễ (`latency_probe.py`) | all |
+| T-062 | — | 7 | UI | Chạy toàn bộ test plan, ảnh VI/EN 360 px, dàn dựng và quay video demo D1–D5 | all |
+| T-063 | F1.7 | 7 | Server+UI | (Có thì tốt) Thưởng giờ theo nhiệm vụ | T-044 |

@@ -1,0 +1,5 @@
+domain,group,expected
+# Owner: SV-UI (Client duyệt). 20 giáo dục + 10 giải trí + 8 MXH + 7 game + 5 DoH + 10 mô phỏng — xem docs/06 §3
+blocked-1.example,simulated,block
+sub.blocked-1.example,simulated,block
+wikipedia.org,education,allow

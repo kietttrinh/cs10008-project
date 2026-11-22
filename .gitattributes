@@ -1,0 +1,12 @@
+# Chuẩn hóa xuống dòng giữa Windows / macOS / Linux — tránh diff "toàn file" và xung đột giả
+* text=auto eol=lf
+*.ps1   text eol=crlf
+*.bat   text eol=crlf
+*.cmd   text eol=crlf
+*.iss   text eol=crlf
+*.png   binary
+*.ico   binary
+*.pcapng binary
+*.db    binary
+# uv.lock: khi xung đột, đừng merge tay — chạy `uv lock` (xem docs/09 §7)
+uv.lock merge=binary linguist-generated=true

@@ -1,0 +1,5 @@
+host,ip,note
+# Owner: SV-Client. Endpoint DoH cần chặn (DNS + firewall)
+dns.google,8.8.8.8,
+cloudflare-dns.com,1.1.1.1,
+dns.quad9.net,9.9.9.9,

@@ -1,0 +1,238 @@
+<!-- source: docs/04_SECURITY_CIA.md sha256: ab49b010e453b9da8192bc437fceb3b841de608783237e7c105ad15d1e4ce1d5 — update this file whenever the source changes -->
+# 04 — Security through the CIA model and the threat model
+
+> **C**onfidentiality · **I**ntegrity · **A**vailability. Each measure below states which letter it protects, which threat it counters, and how it is tested. Lecture Chapter 1 `[1-60]`…`[1-64]` introduces the "bad guys": eavesdropping, identity spoofing, denial of service — we use them as the frame.
+
+---
+
+## 1. Assets to protect
+
+| Asset | C | I | A | Why |
+|--------|---|---|---|--------|
+| The child's usage data (events, reports) | ★★★ | ★★ | ★ | Sensitive personal data of a child (Decree 13/2023) |
+| Policies (rules) | ★ | ★★★ | ★★ | Tampered = the child bypasses the rules or is locked out unfairly |
+| Urgent commands | ★ | ★★★ | ★★★ | Forged unlock command / command not delivered |
+| Parent account | ★★★ | ★★★ | ★★ | Account takeover = control over everything |
+| Server signing key (Ed25519 private) | ★★★ | ★★★ | ★★ | Leaked = every policy can be forged |
+| Audit log | ★★ | ★★★ | ★★ | Evidence of transparency (NT5) |
+| The child's PC (ability to study) | — | ★★ | ★★★ | OGK must not break the PC |
+
+## 2. Trust boundaries
+
+```mermaid
+flowchart LR
+  subgraph TB1["Child's PC — the child is a Standard user"]
+    T[Tray<br/>NOT trusted<br/>the child can kill/modify it]
+    SV[SYSTEM service<br/>partially trusted]
+  end
+  subgraph TB2["Network — NOT trusted"]
+    N((LAN / Wi-Fi / Internet))
+  end
+  subgraph TB3["Server — trusted"]
+    C[Caddy] --> API[API] --> DB[(DB)]
+  end
+  P["Parent's browser<br/>trusted after authentication"]
+  T <-->|"① pipe ACL + session token"| SV
+  SV <-->|"② TLS + pin + device token"| N <--> C
+  P <-->|"③ TLS + cookie + CSRF + TOTP"| C
+```
+
+Every arrow that crosses a boundary = must have authentication + input validation.
+
+## 3. STRIDE threat model
+
+| STRIDE | Concrete threat | Attacker | CIA | Countermeasure | Test |
+|--------|------------------|------------|-----|-----------|---------|
+| **S**poofing | Fake server (rogue Wi-Fi, ARP spoofing) | Someone on the LAN | C, I | TLS 1.3 + **SPKI pinning** | Run mitmproxy → the agent refuses |
+| S | Fake agent sending false events | Someone holding an old token | I | 15-minute access, rotating refresh, **reuse detection** → revoke the whole token family | Use a refresh twice → both are revoked |
+| S | Guessing the parent's password | Anyone | C, I | Argon2id, ≥ 10 characters, 15-minute lock after 5 attempts, IP rate limit, TOTP | Brute-force script → 423/429 |
+| S | The child fakes the tray to send "unlock" over the pipe | Child | I | The pipe only accepts **requests** (asking for time), not commands; every unlock must be a command **signed by the server** | Send `{"cmd":"unlock"}` over the pipe → ignored |
+| **T**ampering | Modifying the policy cache in `C:\ProgramData\OGK` | Child (if they have the rights) | I | ACL: only SYSTEM/Admins can write + **Ed25519 signature** + version anti-rollback | Change 1 byte → `PolicyRejected` |
+| T | Turning the clock back to extend time | Child (needs Admin to change the time — but guarded anyway) | I | Count with `monotonic`; the day is determined by server time; time "high-water mark" | Go back 3 h → the quota does not grow |
+| T | Renaming game.exe → notepad.exe | Child | I | Compare the **SHA-256** of the executable | Acceptance test F2.1 |
+| T | Modifying the server DB to fake the audit | Someone with server access | I | Append-only audit + **hash chain** + periodic export | Change 1 row → `verify_chain()` reports the position |
+| **R**epudiation | A parent denies having changed the rules | Parent | I | Audit: who, when, IP, old/new; visible to the child | — |
+| **I**nformation disclosure | Eavesdropping on the wire | Someone on the LAN/ISP | C | TLS 1.3; upstream DNS over DoT (optional) | Wireshark lab L2/L4 |
+| I | **IDOR**: parent A reads the report of B's child by changing `child_id` | Another parent | C | The repository always filters `WHERE child.parent_id = :current_user` at the **query layer**; returns 404 | Automated test with 2 accounts |
+| I | Server DB leak | Someone with server access | C | AES-256-GCM for email/name/hostname; key in env; session/refresh tokens hashed | Read the DB file → no clear-text data |
+| I | Logs containing personal data | Admin | C | structlog `redact_pii` with a key allowlist | Test that the log contains no email |
+| I | XSS on the dashboard | Someone injecting a malicious domain into `subject` | C, I | Jinja2 autoescape; CSP `default-src 'self'`; `subject` only allows valid domain-name characters | Send subject `<script>` → 422 |
+| **D**enial of service | API spam | Anyone | A | Token-bucket rate limit per IP and per device; 256 KB body limit; pagination | `hey`/`locust` 1 000 rps |
+| D | The agent cuts the child's network when DnsGuard fails | — (software bug) | A | Supervisor restart < 5 s; the installer restores DNS on uninstall | Kill the module → Internet back in < 5 s |
+| D | Server down → the child is locked forever | — | A | Degraded-safe mode after 7 days (PDD §7) | Simulate 8 days offline |
+| **E**levation of privilege | The child has Admin rights | Misconfiguration | all | The installer checks: the child's account is **not** in Administrators, warns the parent | — |
+| E | Tray commands execute arbitrary actions | Child | I | IPC only has a predefined message set (Pydantic, `extra=forbid`), no `eval`, no file paths from the tray | Fuzz the pipe |
+| E | CSRF: a malicious page makes the parent's browser send "unlock" | Malicious website | I | SameSite=Lax + **CSRF token** (synchronizer) for every POST/PUT/DELETE + `Origin` check | Form from another origin → 403 |
+
+## 4. Mapping measures → CIA (summary for the oral defense)
+
+### 4.1 Confidentiality
+
+| Measure | At which layer | Details |
+|----------|-----------|----------|
+| TLS 1.3 + pinning | 5/6 | Content cannot be read on the wire |
+| Data minimization (NT2) | Design | Not collected = cannot leak. eTLD+1 instead of URLs |
+| AES-256-GCM for sensitive fields | Storage | Random 96-bit nonce every time; AAD = `table:column:row_id` so ciphertext cannot be "moved" to another row |
+| Email lookup via HMAC | Storage | `email_hash = HMAC(k_lookup, lower(email))` to log in without decrypting the whole table |
+| Anti-IDOR at the query layer | Application | Not just hiding buttons |
+| 90-day retention + deletion on request | Lifecycle | Data that does not exist cannot leak |
+| Agent: DPAPI (machine scope) for the device private key + refresh token | Host | Copying the file to another PC does not allow decryption |
+
+### 4.2 Integrity
+
+| Measure | Details |
+|----------|----------|
+| **Ed25519** signing of policies and commands | The agent only has the public key → even if the child's PC is reverse-engineered, rules cannot be forged. With HMAC the *secret key sits on the child's PC* → anyone who extracts the key can forge — this is why we switched to digital signatures ([ADR-0002](adr/0002-ed25519-policy-signing.md)) |
+| JCS (RFC 8785) | Canonicalizes JSON before signing → no "same content, different bytes" |
+| Increasing version + `not_after` for commands | Prevents **rollback** and **replay** |
+| SHA-256 of executables | Identifies applications by content, not by name |
+| Audit hash chain | Detects modified/deleted rows |
+| AEAD (GCM) | Tampered ciphertext → decryption fails |
+| `eid` idempotency | No double counting on resend |
+| Monotonic clock + server time | Integrity of *time* |
+
+### 4.3 Availability
+
+| Measure | Details |
+|----------|----------|
+| Offline-first agent | Policy cache, outbox, keeps enforcing |
+| Supervisor + SCM Recovery | Module dies → restart; process dies → SCM restart (5 s, 5 s, 30 s) |
+| Backoff + jitter | No stampede on the server after an incident |
+| Rate limit + size limits | Prevents application-layer DoS |
+| SQLite WAL + backup | Reads do not block writes; recovery on corruption |
+| NT6 allowlist | Emergency services always reachable |
+| Degraded-safe | A broken server does not turn into a "broken PC" |
+
+## 5. Implementation details of the key mechanisms
+
+### 5.1 Password hashing
+
+```python
+from argon2 import PasswordHasher
+from argon2.exceptions import VerifyMismatchError
+
+# OWASP 2024+: Argon2id, m=19 MiB, t=2, p=1 is the minimum; the lab uses m=64 MiB, t=3
+ph = PasswordHasher(time_cost=3, memory_cost=64 * 1024, parallelism=1)
+
+
+def verify(stored: str, password: str) -> tuple[bool, str | None]:
+    try:
+        ph.verify(stored, password)
+    except VerifyMismatchError:
+        return False, None
+    return True, (ph.hash(password) if ph.check_needs_rehash(stored) else None)
+```
+
+When the email does not exist, `ph.verify` still runs against a dummy hash → identical response time (prevents account enumeration through timing).
+
+### 5.2 Temporary lockout and rate limiting
+
+- Per **account**: `failed_logins ≥ 5` → `locked_until = now + 15 minutes` → 423 Locked.
+- Per **IP**: token bucket of 10 requests/minute for `/auth/*`, 60/minute for the parent API; `/enroll` 5/minute.
+- Per **device**: heartbeat 2/minute, events 10/minute.
+- Note behind a reverse proxy: the real IP is taken from `X-Forwarded-For` **only when** the request comes from Caddy (127.0.0.1) — otherwise an attacker sets the header themselves to dodge the rate limit.
+
+### 5.3 Device tokens
+
+| Token | Lifetime | Stored on the agent | Stored on the server |
+|-------|-----|-------------|--------------|
+| Access (JWT EdDSA: `sub=device_id`, `aud=ogk-agent`, `exp`, `jti`) | 15 minutes | RAM | No (stateless) + revocation list `device.status` checked on every request (cheap, 30 s cache) |
+| Refresh (256 random bits) | 30 days, rotated on every use | DPAPI | `SHA256(token)`, `family_id`, `used` |
+
+Reuse detection: a refresh already `used=true` is sent again → the thief and the real owner are using it in parallel → **revoke the whole `family_id`**, mark the device as needing re-pairing, notify the parent.
+
+### 5.4 Signing and verifying policies
+
+```python
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from ogk_core.protocol.canonical import jcs  # RFC 8785
+
+
+def sign_policy(sk: Ed25519PrivateKey, body: dict, kid: str) -> dict:
+    return {"body": body, "alg": "Ed25519", "kid": kid, "sig": b64e(sk.sign(jcs(body)))}
+
+
+def verify_policy(pinned: dict[str, Ed25519PublicKey], doc: dict, current_version: int, child_id: str) -> dict:
+    pk = pinned.get(doc["kid"]) or raise_(PolicyRejected("unknown_kid"))
+    pk.verify(b64d(doc["sig"]), jcs(doc["body"]))  # raises InvalidSignature
+    b = doc["body"]
+    if b["child_id"] != child_id:
+        raise PolicyRejected("wrong_child")
+    if b["version"] <= current_version:
+        raise PolicyRejected("rollback")
+    return b
+```
+
+Server private key: a `0600` file or an environment variable, never committed (pre-commit `detect-secrets`). Key rotation: publish a new `kid` in the policy (the agent pins at most 2 keys).
+
+### 5.5 Anti-IDOR at the query layer
+
+```python
+class ChildRepository:
+    async def get_owned(self, child_id: UUID, actor: Actor) -> Child:
+        stmt = select(ChildRow).where(ChildRow.id == child_id)
+        if actor.role == "parent":
+            stmt = stmt.where(ChildRow.parent_id == actor.id)
+        elif actor.role == "child-view":
+            stmt = stmt.where(ChildRow.id == actor.child_id)
+        elif actor.role != "admin":
+            raise NotFound()
+        row = (await self.s.execute(stmt)).scalar_one_or_none()
+        if row is None:
+            raise NotFound()  # 404, not 403 — does not reveal that child_id exists
+        return row.to_domain()
+```
+
+There is **no** `get(child_id)` function without an `actor` → developers (and coding agents) cannot forget the check. This is "secure by construction".
+
+### 5.6 CSRF
+
+Synchronizer token: each session has a `csrf_secret`; templates embed `<meta name="csrf-token">`; HTMX sends the `X-CSRF-Token` header via `hx-headers`; middleware does a constant-time comparison for every method ≠ GET/HEAD/OPTIONS + checks that `Origin`/`Referer` match the host.
+
+### 5.7 Security headers (Caddy)
+
+```caddy
+header {
+  Strict-Transport-Security "max-age=31536000"
+  Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'"
+  X-Content-Type-Options nosniff
+  Referrer-Policy no-referrer
+  Permissions-Policy "camera=(), microphone=(), geolocation=()"
+  -Server
+}
+```
+
+Self-host HTMX/Alpine/Chart.js (no CDN) → matches the CSP and the "no data sent to third parties" principle (a CDN also sees the parent's IP and Referer).
+
+### 5.8 Local protection on the child's PC
+
+```powershell
+# installer: data folder ACL — only SYSTEM and Administrators can write, Users can only read public files
+icacls "C:\ProgramData\OGK" /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "Users:(OI)(CI)RX"
+icacls "C:\ProgramData\OGK\secrets" /inheritance:r /grant:r "SYSTEM:(OI)(CI)F"
+# Service recovery
+sc.exe failure OGKService reset= 86400 actions= restart/5000/restart/5000/restart/30000
+```
+
+The named pipe is created with a security descriptor: SYSTEM full, `INTERACTIVE` read/write only (cannot create instances) → no other process can "grab the pipe name" before the service (pipe squatting). The service checks that the client PID (`GetNamedPipeClientProcessId`) belongs to the active session.
+
+### 5.9 Abuse prevention (the product could be misused to monitor adults)
+
+- No hidden mode: tray missing → the service stops enforcing and sends the `tray_unavailable` flag.
+- The "What my parents changed" screen is always available.
+- The installer shows the computer's user an explanation screen + a checkbox "I am the parent/legal guardian of this device's user".
+- `README`/`PRIVACY.md` state the lawful scope of use clearly.
+
+## 6. Security review checklist (used by the `security-auditor` agent)
+
+- [ ] Every write endpoint has CSRF (dashboard) or Bearer (agent), never both on the same route.
+- [ ] Every query by `child_id`/`device_id` goes through a repository with an `actor`.
+- [ ] No logging of tokens, passwords, emails, or `subject` at INFO level.
+- [ ] Every input Pydantic model has `extra="forbid"` and length limits.
+- [ ] No `verify=False`, no `ssl._create_unverified_context`.
+- [ ] No comparing secrets with `==` (use `hmac.compare_digest`).
+- [ ] No `random` for secrets (use `secrets`).
+- [ ] No string-concatenated SQL.
+- [ ] No new fields in the event schema.
+- [ ] No calls to external services (telemetry, CDN, Google fonts…).
+- [ ] No secrets in the repo (`detect-secrets` clean).

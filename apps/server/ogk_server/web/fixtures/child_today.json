@@ -1,0 +1,24 @@
+{
+  "child_id": "0192f0c4-7a1e-7c3b-9a55-1f2e3d4c5b6a",
+  "name": "An",
+  "used_sec": 3120,
+  "quota_sec": 5400,
+  "top_apps": [
+    {"subject": "minecraft.exe", "category": "games", "seconds": 1800},
+    {"subject": "msedge.exe", "category": "uncategorized", "seconds": 900},
+    {"subject": "winword.exe", "category": "education", "seconds": 420}
+  ],
+  "top_domains": [
+    {"subject": "olm.vn", "category": "education", "seconds": 1260},
+    {"subject": "wikipedia.org", "category": "education", "seconds": 600},
+    {"subject": "example-game.test", "category": "games", "seconds": 300}
+  ],
+  "blocked_count": 4,
+  "pending_requests": [
+    {"id": "r1", "kind": "more_time", "subject": "", "minutes": 15, "note": "Con làm nốt bài tập toán",
+     "created_at": "2026-10-27T19:40:00+07:00", "status": "pending"}
+  ],
+  "devices": [
+    {"id": "d1", "hostname": "Laptop của An", "online": true, "last_seen": "2026-10-27T19:41:00+07:00"}
+  ]
+}

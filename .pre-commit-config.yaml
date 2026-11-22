@@ -1,0 +1,61 @@
+# Install: python tools/dev.py setup  (installs both the pre-commit and commit-msg hooks)
+# Hooks run at the GIT level → they apply to humans and Claude Code alike.
+default_install_hook_types: [pre-commit, commit-msg]
+repos:
+# OGK guards run BEFORE ruff --fix so they check exactly what the author/agent wrote
+  - repo: local
+    hooks:
+      - id: ogk-privacy
+        name: OGK privacy guard
+        entry: python tools/guards/check_privacy.py
+        language: system
+        pass_filenames: false
+      - id: ogk-i18n
+        name: OGK i18n guard (VI/EN)
+        entry: python tools/guards/check_i18n.py
+        language: system
+        pass_filenames: false
+      - id: ogk-docs-sync
+        name: OGK docs VI/EN mirror sync (docs/en)
+        entry: python tools/guards/check_docs_sync.py
+        language: system
+        pass_filenames: false
+        files: ^(docs/|PRIVACY\.md$)
+      - id: ogk-forbidden-code
+        name: OGK forbidden-code guard
+        entry: python tools/guards/scan_files.py
+        language: system
+        types: [python]
+      - id: ruff
+        name: ruff (version pinned by uv.lock)
+        entry: uv run --frozen ruff check --fix --force-exclude
+        language: system
+        types: [python]
+      - id: ruff-format
+        name: ruff format (version pinned by uv.lock)
+        entry: uv run --frozen ruff format --force-exclude
+        language: system
+        types: [python]
+      - id: ogk-commit-msg
+        name: OGK commit message (Conventional Commits + ID)
+        entry: python tools/guards/check_commit_msg.py
+        language: system
+        stages: [commit-msg]
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v4.6.0
+    hooks:
+      - id: check-added-large-files
+        args: [--maxkb=1024]
+      - id: check-merge-conflict
+      - id: check-yaml
+      - id: check-json
+      - id: check-toml
+      - id: mixed-line-ending
+        args: [--fix=no]
+      - id: no-commit-to-branch
+        args: [--branch, main]
+  - repo: https://github.com/Yelp/detect-secrets
+    rev: v1.5.0
+    hooks:
+      - id: detect-secrets
+        args: [--baseline, .secrets.baseline]

@@ -1,0 +1,667 @@
+<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: bddba2dde8fc788b059d6f0e443f7414f7191c896e5464e5ba455b9947ac5e30 — update this file whenever the source changes -->
+# 03 — Analysing the project from a Computer Networks perspective
+
+> This is the **main grading focus** ("systems and network programming techniques"). Each OGK feature is dissected along the layered model, with real byte counts and references to the lecture slides of **Kurose & Ross, *Computer Networking: A Top-Down Approach*, v9.0** in the form `[Ch-slide]`, e.g. `[2-76]` = Chapter 2, slide 76.
+>
+> How to study effectively: read a section → open the matching slide → capture packets with Wireshark following the labs in §11 → explain every field yourself.
+
+---
+
+## Table of contents
+
+1. [The layered model and where OGK's components sit](#1-the-layered-model-and-where-ogks-components-sit)
+2. [Encapsulation: one heartbeat through every layer](#2-encapsulation-one-heartbeat-through-every-layer)
+3. [Application layer I — HTTP, HTTP/2, cookies, conditional GET](#3-application-layer-i--http-http2-cookies-conditional-get)
+4. [Application layer II — WebSocket for urgent commands](#4-application-layer-ii--websocket-for-urgent-commands)
+5. [Application layer III — DNS proxy for web filtering (the most important part)](#5-application-layer-iii--dns-proxy-for-web-filtering)
+6. [Channel security — TLS 1.3 and certificate pinning](#6-channel-security--tls-13-and-certificate-pinning)
+7. [Transport layer — UDP, TCP, sockets, demultiplexing](#7-transport-layer--udp-tcp-sockets-demultiplexing)
+8. [Network layer — IP, NAT, DHCP, IPv6, firewall](#8-network-layer--ip-nat-dhcp-ipv6-firewall)
+9. [Link and physical layers — Ethernet, ARP, Wi-Fi](#9-link-and-physical-layers--ethernet-arp-wi-fi)
+10. ["A day in the life" of OGK + latency and bandwidth budgets](#10-a-day-in-the-life-of-ogk--latency-and-bandwidth-budgets)
+11. [Wireshark labs](#11-wireshark-labs)
+12. [Summary table of features ↔ layers ↔ slides](#12-summary-table)
+
+---
+
+## 1. The layered model and where OGK's components sit
+
+The Internet uses a 5-layer protocol stack; the ISO/OSI reference model has 7 layers, adding **Presentation** and **Session**, which on the Internet are "left to the application" `[1-71]`, `[1-86]`. Layering lets us replace one layer without affecting the others `[1-70]` — exactly the spirit of the Hexagonal architecture in software.
+
+| OSI | TCP/IP (5 layers) | OGK component / protocol | PDU |
+|-----|-----------------|----------------------------------|-----|
+| 7 Application | Application | REST API (HTTP), Dashboard (HTML/HTMX), urgent-command WebSocket, **DNS proxy**, named-pipe IPC protocol | message |
+| 6 Presentation | *(inside Application)* | JSON + **JCS canonicalization**, gzip, base64 of the 7×48 schedule, UTF-8, **VI/EN translation + locale-aware date/number formatting**, **TLS** (encryption — usually placed here or "between" 4 and 7) | — |
+| 5 Session | *(inside Application)* | Parent login session (cookie), WebSocket session, access/refresh tokens, TLS session resumption | — |
+| 4 Transport | Transport | **TCP** (HTTPS/WSS to :443), **UDP** (DNS :53), TCP (DNS when TC=1) | segment / datagram |
+| 3 Network | Network | IPv4/IPv6, NAT on the home router, ICMP, Windows Defender Firewall (filters by IP/port/program) | datagram (packet) |
+| 2 Data link | Link | Ethernet II / IEEE 802.11 (Wi-Fi), ARP, VLAN (optional in the lab) | frame |
+| 1 Physical | Physical | Cat5e/6 twisted pair, 2.4/5 GHz radio | bit |
+
+**Good point for the oral defense:** OGK is a *layer 7* application but it **deliberately intervenes in another application's layer 7** (the browser's DNS) and **relies on layers 3–4** (the firewall blocks ports 53/853) so it cannot be bypassed. This is an example of a "middlebox" running right on the host `[4-88]`.
+
+## 2. Encapsulation: one heartbeat through every layer
+
+Slides `[1-72]`…`[1-76]` illustrate encapsulation like Matryoshka dolls: message → segment → datagram → frame. We do it **with real numbers** for 1 heartbeat (agent → server, connection already open, HTTP/2 over TLS 1.3, Wi-Fi WPA2).
+
+```
+ ┌──────────────────────────── 802.11 frame ─────────────────────────────────────────────┐
+ │MAC hdr 24-30B│CCMP 8B│LLC/SNAP 8B│┌────────────── IPv4 datagram ──────────────────┐│MIC 8B│FCS 4B│
+ │              │       │           ││IP hdr 20B│┌────────── TCP segment ──────────┐ ││      │      │
+ │              │       │           ││          ││TCP hdr 20B│┌─ TLS record ──────┐│ ││      │      │
+ │              │       │           ││          ││(Windows    ││hdr 5B│ ciphertext ││ ││      │      │
+ │              │       │           ││          ││ does not   ││      │ = HTTP/2   ││ ││      │      │
+ │              │       │           ││          ││ enable     ││      │ frames +1B ││ ││      │      │
+ │              │       │           ││          ││ timestamps)││      │ +tag 16B   ││ ││      │      │
+ └──────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+| Layer | Component | Bytes | Notes |
+|------|-----------|------|---------|
+| Application | Heartbeat JSON body | ~250 | see the payload in [02 §6.1](02_ARCHITECTURE.md) |
+| Application | HTTP/2 HEADERS frame (9 B header + HPACK) | ~9 + 25 | From the 2nd request on, HPACK uses the **dynamic table** → `:method POST`, `:path /api/v1/heartbeat`, `authorization` shrink to a few index bytes |
+| Application | HTTP/2 DATA frame header | 9 | |
+| Security | TLS 1.3 record: header 5 + content-type 1 + AEAD tag 16 | 22 | AES-128-GCM / ChaCha20-Poly1305 |
+| Transport | TCP header | 20 | Plus 12 B if timestamps are enabled (on by default on Linux, off by default on Windows) |
+| Network | IPv4 header | 20 | Protocol = 6 (TCP), TTL = 128 (Windows) |
+| Link | Ethernet II: 14 header + 4 FCS | 18 | Wi-Fi: ~24–30 MAC + 8 LLC/SNAP + 16 CCMP + 4 FCS ≈ 54 |
+| **Total** | | **≈ 375 (Ethernet) / ≈ 410 (Wi-Fi)** | "Useful payload" efficiency ≈ 250/375 ≈ **67%** |
+
+**Comparison with HTTP/1.1 without keep-alive** (the naive approach with `requests.post()` every minute):
+
+| | HTTP/2 keep-alive (chosen) | HTTP/1.1 opening a new connection each time |
+|--|--------------------------|--------------------------------|
+| Handshake | 0 RTT (connection already exists) | TCP 3-way handshake **1 RTT** `[3-104]` + TLS 1.3 **1 RTT** `[2-56]` |
+| Handshake bytes | 0 | SYN/SYN-ACK/ACK ~ 3 × 66 B + ClientHello ~ 300 B + ServerHello+Certificate+Verify+Finished ~ 1.5–4 KB + closing FIN ×4 |
+| HTTP headers | ~25 B (HPACK) | ~250–400 B of text repeated every time |
+| Per heartbeat | ≈ 0.9 KB (req + resp + ACK) | ≈ 4–6 KB |
+| One day (1 440 times) | **≈ 1.3 MB** | ≈ 6–9 MB |
+| CPU | Symmetric encryption only | Plus ECDHE + certificate signature verification every minute |
+| TIME_WAIT on the server | None | 1 440 sockets/day/agent in TIME_WAIT `[3-106]` |
+
+→ This is the technical reason behind the "fast, resource-frugal" requirement: **connection reuse** (persistent HTTP `[2-25]`).
+
+## 3. Application layer I — HTTP, HTTP/2, cookies, conditional GET
+
+### 3.1 Client–server architecture and who the "client" is
+
+OGK follows the **client–server** model `[2-5]`. The key point: *the child's PC is always the client*, even when the server needs to "push" commands down. The reason lies in the network layer (NAT, §8.2): the server cannot open a connection into the child's PC.
+
+### 3.2 HTTP messages and status codes
+
+Requests/responses have a start line, headers and a body `[2-26]`…`[2-30]`. OGK uses meaningful status codes (does not return 200 for everything):
+
+| Code | Used when | Agent behaviour |
+|----|---------|---------------|
+| 200 / 201 / 202 / 204 | Success | — |
+| **304 Not Modified** | `GET /policy` with a matching `If-None-Match` | Keep the cached policy, do not download again |
+| 401 | Access token expired | Call `/token/refresh` and retry once |
+| 404 | Resource not owned (instead of 403) | — (anti ID-probing) |
+| 409 / 410 | Pairing code already used / expired | Show a message to the parent |
+| 413 | Event batch too large | Split the batch in half |
+| 422 | Schema error (unknown field) | Log the error, drop the broken event |
+| 429 | Rate limit exceeded | Respect the `Retry-After` header |
+| 5xx | Server error | Exponential backoff + jitter, keep the outbox |
+
+### 3.3 Conditional GET for policies
+
+Slide `[2-48]` describes *conditional GET*: the client sends `If-Modified-Since`, the server returns `304` if nothing changed. OGK uses the stronger variant, **ETag**:
+
+```http
+GET /api/v1/policy HTTP/2
+authorization: Bearer eyJ…
+if-none-match: "c0ffee-v41"
+
+HTTP/2 304
+etag: "c0ffee-v41"
+```
+
+Combined with `policy_version` in the heartbeat, the agent almost **never downloads a policy unnecessarily** (policy ~2–8 KB).
+
+### 3.4 Cookies and the parent session state
+
+HTTP is stateless; cookies create a "session" `[2-32]`…`[2-35]`. The OGK dashboard uses the session cookie **for authentication only**, never for tracking (quite unlike the third-party advertising cookies in `[2-36]`…`[2-40]` — related to GDPR `[2-41]`):
+
+```
+Set-Cookie: ogk_sid=<256-bit random>; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=43200
+```
+
+| Attribute | Protects against |
+|-----------|---------|
+| `HttpOnly` | JavaScript (XSS) cannot read the cookie |
+| `Secure` | Never sent over plain HTTP |
+| `SameSite=Lax` | The browser does not send the cookie on POSTs from other sites → reduces CSRF (a CSRF token is still used too) |
+| `Max-Age=43200` | 12 hours; the server also stores `expires_at` and destroys it on logout |
+
+The server only stores the **hash** of the session id → a leaked DB still cannot be used to hijack sessions.
+
+### 3.4b Multilingual support from an HTTP perspective (content negotiation)
+
+- The browser sends `Accept-Language: en-US,en;q=0.9,vi;q=0.8`; the server picks a language by `q` weight when the parent has not chosen one → **content negotiation** via request headers `[2-26]`, `[2-27]`.
+- The response carries `Content-Language: en` and `Vary: Accept-Language, Cookie` → **web caches** `[2-42]`…`[2-48]` know the same URL has several variants and do not serve the Vietnamese version to an English user by mistake.
+- Block notifications travel on the wire as **codes** (`"reason_code":"budget_exhausted"`, 18 B) instead of translated sentences (~100 B of UTF-8; accented characters such as "ữ" = `e1 bb af` take 3 bytes) → smaller, and each viewer translates into their own language.
+- Character encoding and language-specific date/number formatting belong to the **Presentation layer (OSI 6)**, done by the application on the Internet `[1-86]`. Details: [`08_I18N.md`](08_I18N.md).
+
+### 3.5 HTTP/2 and why HTTP/3 is not used for the agent yet
+
+- **HTTP/2** `[2-49]`…`[2-52]`: many streams over 1 TCP connection, framing, HPACK header compression, less HOL blocking at the HTTP layer. The agent sends heartbeats, events and token refreshes *in parallel* over 1 connection.
+- **Limitation**: losing 1 TCP segment still blocks every stream (HOL at the TCP layer) `[2-53]`.
+- **HTTP/3 / QUIC** `[2-54]`…`[2-57]`, `[3-143]`…`[3-145]`: runs over UDP, merges the transport + TLS handshake into 1 RTT (0-RTT on resumption), no HOL between streams.
+  - **Dashboard** (phones on lossy 4G): enable HTTP/3 in Caddy — browsers upgrade automatically via the `Alt-Svc` header.
+  - **Agent**: keep HTTP/2 because (1) school networks often block UDP/443, (2) the Python QUIC library (`aioquic`) is less mature, (3) agent traffic is tiny so HOL rarely happens. This is a "good enough" decision that can be changed later thanks to the `HttpTransport` Port.
+
+## 4. Application layer II — WebSocket for urgent commands
+
+### 4.1 The problem
+
+Requirement: urgent commands take effect **≤ 5 s**. HTTP is *pull* (the client asks, the server answers). The options:
+
+| Technique | Latency | Resource cost | Remarks |
+|---------|--------|---------------|----------|
+| Polling every 5 s | ≤ 5 s | 17 280 requests/day | Wasteful, and still right at the threshold |
+| Long-polling | ~RTT | 1 pending request, reopened after every command/timeout | OK, complicated on the proxy side |
+| Server-Sent Events | ~RTT | 1 open HTTP connection | One-way server→client only; fine if nothing needs to go back |
+| **WebSocket** (chosen) | ~½ RTT | 1 TCP connection, ping ~6 B | Bidirectional, small frames, standard RFC 6455 |
+
+### 4.2 The Upgrade handshake — over HTTP/1.1
+
+```http
+GET /ws/agent HTTP/1.1
+Host: ogk.lan
+Upgrade: websocket
+Connection: Upgrade
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
+Sec-WebSocket-Version: 13
+Authorization: Bearer eyJ…
+
+HTTP/1.1 101 Switching Protocols
+Upgrade: websocket
+Connection: Upgrade
+Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+```
+
+`Accept = base64(SHA1(Key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))` — proves the server really understands WebSocket (and is not a cache replying by mistake). After the `101` line, **that same TCP connection** switches to WebSocket frames: a nice example of the application layer "changing protocols" without the transport layer knowing anything.
+
+### 4.3 WebSocket frames
+
+```
+ 0               1               2               3
+ 0 1 2 3 4 5 6 7 0 1 2 3 4 5 6 7 0 1 2 3 4 5 6 7 0 1 2 3 4 5 6 7
++-+-+-+-+-------+-+-------------+-------------------------------+
+|F|R|R|R| opcode|M| Payload len |    Extended payload length    |
+|I|S|S|S|  (4)  |A|     (7)     |      (16/64 bit if 126/127)   |
+|N|V|V|V|       |S|             |                               |
++-+-+-+-+-------+-+-------------+-------------------------------+
+|  Masking key (32 bit, client→server only) |  Payload ...       |
++-------------------------------------------+-------------------+
+opcode: 0x1 text · 0x2 binary · 0x8 close · 0x9 ping · 0xA pong
+```
+
+- An `add_minutes` command ~ 300 B of JSON → 4 B header (len 126 + 16 bit) on the server side.
+- A client→server **ping**: 2 B header + 4 B mask = **6 B** (+22 TLS +20 TCP +20 IP +18 Ethernet ≈ 86 B on the wire).
+- Why must the client *mask*? So that an attacker cannot inject bytes that look like an HTTP request into an intermediate proxy (cache poisoning attack) — a lesson about *middleboxes* `[4-88]`.
+
+### 4.4 Keeping the connection alive: 25 s ping
+
+Windows TCP keepalive defaults to **2 hours** → far too slow to (a) detect a dead server, (b) keep the NAT mapping (home routers may drop idle TCP mappings after a few minutes; carrier CGNAT is even shorter). So an application-layer ping runs every **25 s**, with a **20 s** pong timeout → a broken connection is detected in ≤ 45 s, reconnect backoff 1→30 s.
+
+Cost: 3 456 pings/day × (86 + 82 + ACK 54) B ≈ **0.75 MB/day**.
+
+### 4.5 Application-layer acks
+
+TCP guarantees the bytes reach the agent's *socket*, **not** that the agent has *executed* the command (the agent could crash right after receiving it). So every command has a `cmd_id`, and the agent sends `POST /commands/{id}/ack` after executing it; until it is acked, the command stays in the heartbeat's `pending_commands` → the **end-to-end argument**: reliability must be guaranteed at the endpoints, not only at lower layers (related to rdt `[3-40]`…`[3-67]`: the sender keeps a copy until it receives the ACK).
+
+## 5. Application layer III — DNS proxy for web filtering
+
+### 5.1 What DNS is and where OGK sits
+
+DNS is a distributed, hierarchical database: root → TLD → authoritative `[2-71]`…`[2-74]`. Hosts send queries to a **local DNS server** `[2-75]`, which queries recursively/iteratively `[2-76]`, `[2-77]` and caches results by TTL `[2-78]`.
+
+OGK inserts a **filtering DNS forwarder** right on the child's PC:
+
+```mermaid
+flowchart LR
+  B["Browser / app"] -->|"UDP 127.0.0.1:53"| W["Windows DNS Client<br/>(Dnscache, cached)"]
+  W -->|"UDP 127.0.0.1:53 / [::1]:53"| P["OGK DnsGuard<br/>(forwarder + filter + cache)"]
+  P -->|"allowed: UDP 53 / DoT 853"| R["Local DNS server<br/>(router or school resolver)"]
+  R -->|"iterative"| Root["Root / TLD / Authoritative"]
+  P -. "blocked: return 0.0.0.0 TTL 60<br/>+ tell the tray why" .-> W
+```
+
+### 5.2 DNS message format at the byte level
+
+Query and reply messages share the same format `[2-80]`, `[2-81]`: 12-byte header + question + answer + authority + additional.
+
+**Type A query for `www.example.com`** (33 bytes, verified with `dnslib`):
+
+```
+1a 2b             ID = 0x1a2b (random, to match query and reply)
+01 00             Flags: QR=0 (query) OPCODE=0 RD=1 (recursion desired)
+00 01             QDCOUNT = 1
+00 00 00 00 00 00 ANCOUNT = NSCOUNT = ARCOUNT = 0
+03 77 77 77       label "www"     (length 3)
+07 65 78 61 6d 70 6c 65   label "example" (length 7)
+03 63 6f 6d       label "com"
+00                root label (end of name)
+00 01             QTYPE  = A
+00 01             QCLASS = IN
+```
+
+**"Blocked" reply with 0.0.0.0** (49 bytes):
+
+```
+1a 2b 81 80  00 01 00 01 00 00 00 00      QR=1 RD=1 RA=1 RCODE=0, ANCOUNT=1
+…(same question as above)…
+c0 0c             NAME = compression pointer → offset 12 (the name in the question)
+00 01 00 01       TYPE A, CLASS IN
+00 00 00 3c       TTL = 60 seconds
+00 04 00 00 00 00 RDLENGTH = 4, RDATA = 0.0.0.0
+```
+
+The compression pointer `0xC00C` (first 2 bits = 11) saves bytes: instead of repeating the 17-byte domain name.
+
+For **NXDOMAIN** the flags are `81 83` (RCODE = 3) and ANCOUNT = 0.
+
+### 5.3 Choosing how to reply when blocking — a multi-layer analysis
+
+| Approach | What the browser shows | Pros | Cons |
+|------|--------------------|----|-------|
+| NXDOMAIN | "Site not found" | Standards-compliant | Looks like a network error → **violates NT4** unless accompanied by a notification; Windows caches negative answers per the SOA |
+| Return the IP of a local block page (e.g. 127.0.0.2 serving a "page blocked" site) | Over HTTP: an explanation page. Over **HTTPS**: certificate error (name mismatch); for **HSTS-preloaded** domains: cannot be bypassed | Nice for HTTP | >95% of the web is HTTPS → almost useless; making it "nice" requires installing a fake CA → **MITM, violates the forbidden-list item on reading content** |
+| **0.0.0.0 / `::` TTL 60 + tray notification** (chosen) | The connection fails immediately (no waiting for a timeout) | Fast, no MITM needed; the tray shows *"example-game.test is blocked because it is in the Games group, set by Mom"* | The notification is in the tray, not in the browser tab |
+
+**Why TTL = 60 s?** The Windows DNS Client caches records by TTL. If we returned a 1-day TTL, when the parent *unblocks*, the child's PC would keep using the old result all day → violates F4.2 (≤ 60 s). Moreover, when the policy changes the agent calls `DnsFlushResolverCache()` (dnsapi.dll) to clear the cache immediately.
+
+**Notification anti-spam:** one web page calls dozens of subdomains → DnsGuard groups notifications by eTLD+1, at most 1 toast / domain / 5 minutes.
+
+### 5.4 Matching a domain and all its subdomains
+
+Requirement: blocking `example-game.test` also blocks `a.b.example-game.test`. Data structure: a **reversed-label trie** `test → example-game → *`.
+
+```python
+class SuffixTrie:
+    """O(number of labels) ≈ O(1) lookup; 100 000 domains cost ~10–20 MB."""
+
+    def __init__(self) -> None:
+        self.root: dict = {}
+
+    def add(self, domain: str, value: "DomainRule") -> None:
+        node = self.root
+        for label in reversed(domain.lower().rstrip(".").split(".")):
+            node = node.setdefault(label, {})
+        node["$"] = value
+
+    def longest_match(self, qname: str) -> "DomainRule | None":
+        node, best = self.root, None
+        for label in reversed(qname.lower().rstrip(".").split(".")):
+            node = node.get(label)
+            if node is None:
+                break
+            best = node.get("$", best)
+        return best  # the most specific rule wins: allow "school.example" beats block "example"
+```
+
+**Link to the lectures:** this is exactly the **longest prefix matching** of a router's forwarding table `[4-18]`…`[4-20]`, except that it matches *domain-name suffixes* (right to left) instead of *IP address prefixes* (left to right). Routers use TCAM to look up in 1 cycle; we use a trie in RAM.
+
+**The event's `subject`** is the **eTLD+1** (registrable domain) according to the Public Suffix List — e.g. `bai-tap.hoc.edu.vn` → `hoc.edu.vn` (because `edu.vn` is a public suffix). Use `tldextract` with a bundled PSL snapshot (no network download at runtime).
+
+### 5.5 SafeSearch via DNS
+
+Search engines provide "safe" domain names — all it takes is returning a **CNAME**:
+
+| Query | Synthesized answer |
+|---------|-----------------|
+| `www.google.com`, `www.google.com.vn` | `CNAME forcesafesearch.google.com` + its A/AAAA records |
+| `www.bing.com` | `CNAME strict.bing.com` |
+| `www.youtube.com`, `m.youtube.com`, `youtubei.googleapis.com` | `CNAME restrict.youtube.com` (or `restrictmoderate`) |
+| `duckduckgo.com` | `CNAME safe.duckduckgo.com` |
+
+DnsGuard resolves the target itself (no hard-coded IPs because they can change) and builds a response with **2 RRs** (CNAME + A) in the ANSWER section. Verification: `nslookup www.google.com 127.0.0.1` → shows `forcesafesearch.google.com`.
+
+### 5.6 UDP, TCP, EDNS0 and fragmentation
+
+- DNS uses **UDP** because queries are small, 1 RTT, no handshake needed `[2-14]`, `[3-28]`.
+- Response > the UDP limit → the server sets the **TC=1** flag and the client asks again over **TCP** (framing = 2-byte length + message). **DnsGuard must listen on both UDP and TCP port 53**, and when the upstream returns TC it switches to TCP.
+- **EDNS0**: advertise a UDP buffer of **1 232 bytes** (DNS Flag Day 2020 recommendation) to avoid **IP fragmentation** — IP fragments are often dropped by firewalls and are a cache-poisoning vector.
+- Reliability at the application layer: UDP has no ACK, so DnsGuard does its own **timeout + retry** (800 ms → 1.6 s → switch to the backup resolver) — exactly the idea of rdt 3.0 with a timer `[3-67]`.
+
+### 5.7 DNS security
+
+| Threat | Layer | DnsGuard countermeasure |
+|-----------|------|----------------------|
+| Response spoofing/poisoning (guessing the 16-bit ID + port) | 7/4 | **Random ID** (`secrets.randbits(16)`) + **random source port** for every upstream query; check that the question in the reply matches the query |
+| Leaking the child's queries on the wire (Confidentiality) | 7 | Optional **DoT 853** to a trusted resolver chosen by the family (e.g. the router's resolver) |
+| DDoS against DNS `[2-83]` | — | The proxy listens only on loopback, not on the LAN → cannot become an open resolver/amplifier |
+| The child changes DNS | 3 | A Standard account cannot change adapter configuration |
+| DNS hard-coded in an app (e.g. `8.8.8.8`) | 3/4 | The firewall blocks outbound UDP/TCP 53 and 853 for **every program except** `ogk-service.exe` |
+| **DoH** (DNS inside HTTPS 443 — cannot be told apart by port) | 7 | (1) canary `use-application-dns.net` → NXDOMAIN (Firefox turns DoH off by itself); (2) registry policy Chrome/Edge `DnsOverHttpsMode=off`, Firefox `DNSOverHTTPS.Enabled=false`; (3) block known DoH endpoint domains via DNS (`dns.google`, `cloudflare-dns.com`, `dns.quad9.net`…); (4) the firewall blocks these endpoints' IPs on 443 |
+| IPv6 bypasses filtering (DNS learned via RA/RDNSS, DHCPv6) | 3 | Set the IPv6 DNS of every adapter = `::1`; DnsGuard listens on `[::1]:53`; blocked AAAA answers return `::` |
+| Windows "Smart multi-homed name resolution" queries every adapter in parallel | 7 | Set loopback DNS on **all** adapters; enable the `DisableSmartNameResolution` policy |
+| VPN/proxy | 3/7 | AppGuard "VPN/Proxy" group; block VPN provider domains |
+| Direct access by IP | 3 | Out of scope (stated clearly in the report); firewall rules by IP range can be added |
+
+### 5.7b What if DnsGuard dies?
+
+Windows points DNS at 127.0.0.1 with nobody listening → every query fails → no Internet (fail-closed). The Supervisor restarts the module in < 5 s; the SCM restarts the whole service if the process dies. On **uninstall**, the installer restores the previous DNS (DHCP) — otherwise the PC "loses the network" after uninstalling: a classic bug of DNS filtering software.
+
+### 5.8 Aggregating `domain_query` events (frugal + data-minimal)
+
+Opening one news page can generate 50–150 DNS queries. Sending each one is wasteful and exposes more than necessary (NT2). DnsGuard groups them by `(eTLD+1, hour)`:
+
+```
+domain_query  subject=vnexpress.net  ts=09:00  duration_sec=1260  (= number of minutes with ≥1 query × 60)
+```
+
+`duration_sec` here is an *estimate of active time* (the number of 1-minute intervals with queries) — its meaning is stated in `PRIVACY.md`. This reduces thousands of events per day to a few dozen.
+
+## 6. Channel security — TLS 1.3 and certificate pinning
+
+"Bare" TCP/UDP is not encrypted — passwords travel in clear text `[2-16]`. TLS provides **confidentiality (C), integrity (I) and server authentication** on top of TCP.
+
+### 6.1 The TLS 1.3 handshake (1-RTT)
+
+```mermaid
+sequenceDiagram
+  participant A as Agent
+  participant S as Caddy (server)
+  Note over A,S: After the TCP 3-way handshake (1 RTT)
+  A->>S: ClientHello (SNI=ogk.lan, ALPN=h2,http/1.1, key_share X25519, cipher suites)
+  S->>A: ServerHello (key_share) + {EncryptedExtensions, Certificate, CertificateVerify, Finished}
+  Note over A: Verify the certificate chain + SPKI pin
+  A->>S: {Finished} + {HTTP/2 preface + first request}
+  Note over A,S: Total: 1 RTT TCP + 1 RTT TLS before the first data byte — versus only 1 RTT for QUIC [2-56]
+```
+
+- **ALPN** selects `h2` for REST; the WebSocket connection selects `http/1.1`.
+- **SNI** travels in clear text → an eavesdropper still knows the agent is talking to `ogk.lan` (but not the content) — ECH is the future direction.
+- **0-RTT (early data)**: disabled for the agent because 0-RTT data can be **replayed** — dangerous for `POST /commands/...`.
+
+### 6.2 Certificate pinning
+
+The lab uses a self-signed CA (Caddy `tls internal` or `mkcert`). The agent:
+
+1. Trusts **only** the OGK CA (does not use the system CA store) — the CA key is embedded in the installer.
+2. **Pins the SPKI**: compares `SHA256(SubjectPublicKeyInfo)` of the leaf certificate against a list of 2 values (current key + backup key for rotation). Pinning the *public key* rather than the whole certificate → renewing the certificate with the same key does not "kill" the agent.
+3. Mismatch → **reject**, set the `tls_pin_mismatch` flag in the next heartbeat, continue in offline mode.
+
+Protects against: ARP spoofing / rogue Wi-Fi / school proxies injecting certificates (MITM) — see §9.2.
+
+## 7. Transport layer — UDP, TCP, sockets, demultiplexing
+
+### 7.1 The system's sockets
+
+Applications communicate via **sockets** — the "door" between the process and the transport layer `[2-9]`, `[2-100]`…`[2-116]`.
+
+| Process | Socket | Type | Demux identifier |
+|-----------|--------|------|-----------------|
+| ogk-service (DnsGuard) | `127.0.0.1:53`, `[::1]:53` | UDP listen | 2-tuple (dest IP, dest port) `[3-21]` |
+| ogk-service (DnsGuard) | `127.0.0.1:53`, `[::1]:53` | TCP listen | 4-tuple per connection `[3-23]` |
+| ogk-service (DnsGuard → upstream) | `0.0.0.0:<random>` → `192.168.1.1:53` | UDP, new socket per query | random source port = anti-spoofing |
+| ogk-service (REST) | `192.168.1.23:5xxxx` → `192.168.1.10:443` | TCP (HTTP/2) | 4-tuple |
+| ogk-service (WS) | `192.168.1.23:5yyyy` → `192.168.1.10:443` | TCP (HTTP/1.1→WS) | 4-tuple with a different source port |
+| Caddy | `*:443` | TCP listen (+ UDP 443 for HTTP/3) | One listening socket, **many connection sockets** — 2 sockets per agent |
+| Uvicorn | `127.0.0.1:8000` | TCP listen | Only Caddy can connect |
+| ogk-tray ↔ service | `\\.\pipe\ogk` | Named pipe (not over TCP/IP) | Cheap, protected by Windows ACLs |
+
+Oral-defense question: *"The server has 200 agents on the same port 443 — how does it tell them apart?"* → TCP demultiplexes by the **4-tuple** (source IP, source port, dest IP, dest port) `[3-23]`, `[3-24]`.
+
+### 7.2 Why DNS uses UDP while the API uses TCP
+
+| Criterion `[2-12]`…`[2-14]` | DNS (UDP) | API/WS (TCP) |
+|---------------------------|-----------|--------------|
+| Size | 30–500 B | 0.3–60 KB |
+| Reliability needed | Lost → ask again, cheap | A lost lock command/event is a business error |
+| Ordering | Unimportant | Important (HTTP/2 streams) |
+| Latency | 1 RTT, no handshake | One handshake, then reused |
+| Checksum | 16-bit UDP checksum `[3-33]`…`[3-37]` (weak) | TCP checksum + **TLS AEAD tag** (strong) |
+
+### 7.3 TCP details applied to OGK
+
+- **3-way handshake** `[3-104]` + **connection teardown** `[3-106]`: only happen at startup/after network loss thanks to keep-alive.
+- **Flow control** `[3-93]`…`[3-98]`: if the server is slow, `rwnd` shrinks and the agent slows down by itself — nothing extra to do. But the **application** also needs "flow control": a 500-event batch limit, split in half on 413.
+- **Congestion control** `[3-119]`…`[3-122]`: a 500-record event batch ≈ 60 KB of JSON → gzip ≈ 8–10 KB → **fits within the initial window** IW10 (10 × 1 460 B = 14.6 KB) → sent in **1 RTT**, no need to wait for slow start to grow the window. This is why the 500 threshold and gzip were chosen.
+- **Nagle + delayed ACK**: consecutive small writes can be delayed ~40–200 ms. For the urgent-command WS, set `TCP_NODELAY` (websockets/uvicorn already enable it by default).
+- **RTT and timeout** `[3-86]`: `TimeoutInterval = EstimatedRTT + 4·DevRTT`. OGK sets fixed, generous application timeouts: connect 5 s, read 10 s, and a *heartbeat is considered late* if > 3 × average RTT → recorded as a metric.
+- **Fairness** `[3-138]`…: the agent uses standard TCP with tiny traffic → no impact on the home network.
+
+### 7.4 Retrying correctly — exponential backoff with jitter
+
+```python
+def backoff(attempt: int, base: float = 1.0, cap: float = 30.0) -> float:
+    """Full jitter: keeps every agent from reconnecting at once after a server incident (thundering herd)."""
+    return random.uniform(0, min(cap, base * 2**attempt))
+```
+
+Connection: same spirit as **AIMD**/congestion avoidance `[3-122]` and the random backoff of CSMA `[7-62]` — reduce collisions through randomization.
+
+## 8. Network layer — IP, NAT, DHCP, IPv6, firewall
+
+### 8.1 Addressing in the lab
+
+```
+Home/lab network: 192.168.1.0/24   (RFC 1918 private addresses) [4-44]…[4-50]
+  192.168.1.1    Router (gateway, DHCP server, DNS forwarder, NAT)
+  192.168.1.10   OGK server (DHCP reservation by MAC → fixed IP)
+  192.168.1.23   Child's laptop (DHCP)
+  192.168.1.40   Parent's phone (Wi-Fi) — or over 4G from the Internet if the server is on a VPS
+```
+
+`/24` subnet: the 3 devices are on **the same subnet** `[4-47]` → agent→server packets **do not go through the router** (sent directly to the server's MAC after ARP). If the server is on a VPS: through the home router → ISP → several ASes (inter-domain BGP routing, intra-domain OSPF — Chapter 5), RTT 20–80 ms.
+
+### 8.2 NAT — why the agent must initiate the connection
+
+The home router uses **NAT** `[4-64]`…`[4-68]`: every device in the house reaches the Internet through 1 public IP.
+
+```
+NAT translation table (when the server is on a VPS at 203.0.113.50)
+WAN side                          LAN side
+113.161.x.y : 62001   ←→   192.168.1.23 : 51544   (REST connection)
+113.161.x.y : 62002   ←→   192.168.1.23 : 51545   (WebSocket connection)
+```
+
+- Inbound packets only get through if **a mapping already exists** (created from inside). The server cannot "call" into the laptop → **the agent must open the connection first and keep it** (WebSocket) → the server pushes commands over that connection. This "outbound-only" pattern is used by every real device-management system (MDM, push notifications).
+- Mappings expire when idle → **25 s ping** (§4.4).
+- NAT is controversial because it touches port numbers (layer 4) despite being a layer-3 device `[4-68]` — a real-world example of a "layering violation".
+
+### 8.3 DHCP and DNS configuration
+
+When the laptop joins the network, **DHCP DORA** (Discover → Offer → Request → ACK) `[4-52]`…`[4-57]` hands out: IP, mask, gateway **and DNS server** (option 6). By default DNS = the router → the child goes straight out. OGK:
+
+- Sets **static** DNS = `127.0.0.1` / `::1` on every adapter (keeping the dynamic IP from DHCP): `Set-DnsClientServerAddress -InterfaceIndex N -ServerAddresses 127.0.0.1,::1`.
+- Reads back the DNS handed out by DHCP (`GetAdaptersAddresses`) as the **upstream** for DnsGuard → no manual configuration, works both at home and at school.
+- The server should have a **DHCP reservation** so its IP does not change; the agent reaches it by name (`ogk.lan`) — DnsGuard always allows the server name (an NT6-like allowlist).
+
+### 8.4 IPv6
+
+Many Vietnamese ISPs already hand out IPv6. A dual-stack machine learns IPv6 DNS via RA (RDNSS) or DHCPv6 → **completely bypasses** the filter if only IPv4 is configured. Handled in §5.7. The IPv6 datagram `[4-70]` has a fixed 40 B header and no fragmentation at routers → PMTUD matters even more.
+
+### 8.5 The IPv4 format and relevant fields
+
+`[4-43]`: OGK cares about **Protocol** (6 = TCP, 17 = UDP — the firewall relies on it), **TTL** (traceroute to diagnose the path to the VPS), **Total length / DF** (avoid DNS fragmentation), **Header checksum** (protects only the header; the data is handled by TCP/TLS).
+
+### 8.6 Host firewall — "match + action"
+
+Windows Defender Firewall (built on the Windows Filtering Platform) works on a **match + action** model similar to *generalized forwarding* `[4-80]`…`[4-87]` (OpenFlow: match header fields → action, with statistics counters). OGK needs these rules:
+
+| # | Match | Action | Purpose |
+|---|-------|--------|---------|
+| 1 | Outbound, UDP/TCP remote port 53 + 853, **app ≠ ogk-service.exe** | Block | Block apps with hard-coded DNS (`8.8.8.8`) and DNS-over-TLS |
+| 2 | Outbound, TCP 443 to known DoH endpoint IPs | Block | Block DoH |
+| 3 | Inbound, every port to ogk-service | Block | The service listens on nothing towards the LAN (loopback only) |
+
+**Common trap:** in Windows Defender Firewall, when a packet matches both an *Allow* and a *Block* rule, **Block wins** (unlike a router's "first match" ACL or OpenFlow's "highest priority wins" `[4-81]`). So you cannot write "Allow for the service + Block for everything" with 2 ordinary rules. Two correct approaches:
+
+- **WFP (Windows Filtering Platform) directly**: create an OGK sub-layer with 2 *weighted* filters — `PERMIT` when `FWPM_CONDITION_ALE_APP_ID = ogk-service.exe` (high weight) and `BLOCK` when remote port ∈ {53, 853} (low weight). This is exactly match+action with priorities.
+- **Simpler for the project**: Block rules with `-Program` for each common browser/app (chrome.exe, msedge.exe, firefox.exe, nslookup.exe…) — less complete, and the limitation must be stated clearly in the report.
+
+Verification on the VM: `nslookup example.com 8.8.8.8` must fail, while `nslookup example.com 127.0.0.1` succeeds.
+
+### 8.7 ICMP and diagnostics
+
+`ping`, `tracert`, `Test-NetConnection ogk.lan -Port 443` are the first tools to reach for when the agent reports offline. The report should include a `tracert` screenshot to the VPS with an explanation of every hop (TTL expired → ICMP Time Exceeded).
+
+### 8.8 Network management
+
+Chapter 5 covers SNMP/NETCONF `[5-107]`…`[5-109]` — network device management protocols. OGK has an "application version" of the idea: **heartbeat** ≈ SNMP *trap/poll* of status, `/metrics` ≈ a MIB of readable counters, **versioned signed policy** ≈ NETCONF/YANG-style declarative configuration (push the desired configuration, the device converges by itself). This comparison scores very well in the oral defense.
+
+## 9. Link and physical layers — Ethernet, ARP, Wi-Fi
+
+### 9.1 Ethernet and ARP
+
+The Ethernet frame `[6-57]`, `[6-58]`: preamble 8 B, destination MAC 6, source MAC 6, EtherType 2 (0x0800 IPv4, 0x86DD IPv6, 0x0806 ARP), payload 46–1 500, CRC 4.
+
+The first time the agent sends to `192.168.1.10`, it needs the server's MAC → **ARP** `[6-44]`…`[6-47]`:
+
+```
+Who has 192.168.1.10? Tell 192.168.1.23     (broadcast ff:ff:ff:ff:ff:ff)
+192.168.1.10 is at 3c:52:82:aa:bb:cc        (unicast)
+```
+
+If the server is on a VPS: the agent ARPs for the **gateway** 192.168.1.1, not the server — because the destination is outside the subnet.
+
+Switches self-learn MAC → port, no configuration needed `[6-66]`…`[6-68]`. In the lab, the child's PC can be put on its own **VLAN** `[6-75]`…`[6-80]` to simulate a school network.
+
+### 9.2 ARP spoofing and why TLS pinning matters
+
+ARP has no authentication → another machine on the LAN (e.g. an older brother's laptop) can "poison ARP", claim to be 192.168.1.10 and sit in the middle (MITM) — exactly the "packet interception/sniffing" and "IP spoofing" of `[1-62]`, `[1-63]`. Layer 2 cannot protect itself; **TLS + SPKI pinning at the upper layer** means the attacker can neither read (C) nor modify (I) anything; at worst they only break the connection (A) → the agent switches to controlled offline mode.
+
+### 9.3 Wi-Fi 802.11
+
+- **CSMA/CA** `[7-59]`…`[7-62]`: collisions cannot be detected as on Ethernet, so it uses random backoff + link-layer ACKs; RTS/CTS addresses the "hidden terminal". Consequence for OGK: Wi-Fi latency **fluctuates** (jitter) by a few to a few dozen ms; still far below the 5 s threshold.
+- **802.11 frames have 3–4 addresses** `[7-71]`, `[7-72]`: the AP converts wireless frames into Ethernet frames towards the router.
+- **Association / scanning** `[7-100]`: when the laptop changes AP or wakes up, it may get a new IP → the old TCP connection "dies" without a FIN → only the application-layer ping detects it → reconnect. The agent listens for network-change events (`NotifyIpInterfaceChange`) to reconnect immediately instead of waiting for a timeout.
+- **WPA2/WPA3** encrypts *per hop* (laptop ↔ AP). Beyond the AP it is clear text → *end-to-end* TLS is still needed. Two independent layers of protection — "defense in depth".
+
+### 9.4 Error detection at each layer
+
+| Layer | Mechanism | Detects | Does not protect against |
+|------|--------|---------------|------------------|
+| Link | CRC-32 (FCS) | Random bit errors on 1 hop | Deliberate modification (an attacker recomputes the CRC) |
+| Network | IPv4 header checksum | Header errors | Payload |
+| Transport | 16-bit Internet checksum `[3-36]` | Some errors | Multiple errors cancelling each other out `[3-37]` — "weak protection!" |
+| TLS | 128-bit AEAD tag (GCM/Poly1305) | **Any change**, including deliberate ones | — |
+| Application | **Ed25519 signature** on policies/commands | Modification on a server with a compromised DB, cache files on the child's PC | — |
+
+→ Lesson: *checksums* protect against **errors**, *MACs/signatures* protect against **attackers**. This is the bridge between the Networks course and the **I** in CIA.
+
+## 10. "A day in the life" of OGK + latency and bandwidth budgets
+
+Inspired by `[6-100]`…`[6-107]` and `[7-74]`.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant L as Child's laptop
+  participant R as Router 192.168.1.1
+  participant S as Server 192.168.1.10
+  L->>R: DHCP Discover/Request (UDP 68→67, broadcast)
+  R-->>L: DHCP Offer/ACK: IP .23, GW .1, DNS .1
+  Note over L: ogk-service starts: adapter DNS = 127.0.0.1, upstream = .1
+  L->>L: Resolve "ogk.lan" via DnsGuard (loopback, never on the wire)
+  L->>R: DnsGuard → UDP 53 query ogk.lan
+  R-->>L: A 192.168.1.10
+  L->>S: ARP who-has .10 (broadcast) → reply MAC
+  L->>S: TCP SYN :443 → SYN-ACK → ACK (1 RTT)
+  L->>S: TLS 1.3 ClientHello → ServerHello… Finished (1 RTT), pin SPKI OK
+  L->>S: HTTP/2 POST /heartbeat
+  S-->>L: 200 {latest_policy_version}
+  L->>S: TCP + TLS (ALPN http/1.1) + GET /ws/agent Upgrade
+  S-->>L: 101 Switching Protocols
+  loop every 25 s
+    L->>S: WS ping (6 B)
+    S-->>L: WS pong
+  end
+  Note over S: The parent taps "Lock now"
+  S-->>L: WS text frame {kind: lock, sig}
+  L->>L: verify Ed25519 → IPC → tray LockWorkStation()
+  L->>S: HTTP/2 POST /commands/{id}/ack
+```
+
+### 10.1 Urgent-command latency budget (requirement ≤ 5 s)
+
+Nodal delay = processing + queuing + transmission + propagation `[1-47]`…`[1-49]`.
+
+| Leg | LAN estimate | VPS estimate | Notes |
+|-------|-------------|--------------|---------|
+| Phone → server (POST, existing connection) | 5–30 ms (Wi-Fi) | 30–100 ms (4G) | |
+| Server processing: auth, CSRF, DB write + audit, Ed25519 signing | 2–10 ms | 2–10 ms | Ed25519 signing ~ 50 µs |
+| Server → agent over WS | ½ RTT ≈ 1–5 ms | 10–40 ms | No handshake, existing connection |
+| Agent: signature verification, named-pipe IPC | < 2 ms | < 2 ms | |
+| Tray: `LockWorkStation()` | 50–300 ms | 50–300 ms | Windows animation |
+| **Typical total** | **≈ 0.1–0.4 s** | **≈ 0.2–0.5 s** | ≪ 5 s |
+| Bad case: WS currently broken | ≤ 10 s (fast 10 s heartbeat) | | Reported honestly in the report; probability reduced by the 25 s ping + fast reconnect on network change |
+
+**Worked example (for the oral defense):** a 400 B packet on 100 Mbps Wi-Fi: d_trans = 400 × 8 / 10⁸ = **32 µs**; over 10 m: d_prop = 10 / (2×10⁸) = **0.05 µs** → on a LAN, **software processing** accounts for almost all the delay, not the link.
+
+### 10.2 Policy budget (≤ 60 s)
+
+1. The parent saves → the server pushes WS `refresh_policy` (nudge) → the agent does `GET /policy` immediately → **usually < 1 s**.
+2. Fallback when the WS is broken: heartbeat every **55 s ± 5 s** (nominally "60 s" but always ≤ 60) → worst-case delay ≤ 60 s + 1 RTT.
+
+### 10.3 Daily bandwidth budget (PC used 24 h, worst case)
+
+| Item | Calculation | MB/day |
+|---------|------|---------|
+| Heartbeat | 1 440–1 570 × ~0.9 KB | 1.3–1.4 |
+| WS ping/pong | 3 456 × ~0.22 KB | 0.75 |
+| Events (aggregated) | ~300 events × ~120 B, gzip | < 0.05 |
+| Policy (when changed) | a few times × 5 KB | < 0.05 |
+| Upstream DNS | Same with or without OGK (the cache even reduces it) | — |
+| **Total** | | **≈ 2.2 MB** (< 3 MB, goal G6) |
+
+To reduce further: raise the ping to 45 s if the router allows it, or open the WS only while someone is using the PC.
+
+### 10.4 Child PC resources
+
+| Technique | Savings |
+|---------|-----------|
+| WMI events instead of scanning processes every second | Idle CPU ≈ 0 |
+| SHA-256 cache keyed by `(path, size, mtime)` | No rehashing a 100 MB file every time a game starts |
+| TTL DNS cache in DnsGuard | 60–80% fewer upstream queries |
+| asyncio on one main thread + 1 WMI thread | Few threads, little RAM |
+| SQLite WAL, batched writes every 5 s | Little disk I/O |
+| 1 Hz time-counting tick using `monotonic()` | No CPU cost, immune to clock changes |
+
+## 11. Wireshark labs
+
+> Only perform these on the team's own machines in the lab. Do not capture packets on other people's networks.
+
+| Lab | Capture on | Filter | Questions to answer |
+|-----|-----------|--------|----------------------|
+| L1 DNS loopback | Npcap Loopback Adapter | `udp.port == 53 && ip.addr == 127.0.0.1` | Point out the ID, RD/RA flags, the `c0 0c` compression pointer, the TTL 60 of the block reply |
+| L2 DNS upstream | Wi-Fi/Ethernet | `dns && !(ip.addr == 127.0.0.1)` | Is the source port random? Can you see the child's queries leaving in clear text (→ the reason for DoT) |
+| L3 SafeSearch | Loopback | `dns.qry.name contains "google"` | Do you see the CNAME `forcesafesearch.google.com`? |
+| L4 TCP + TLS | Ethernet | `tcp.port == 443 && ip.addr == 192.168.1.10` | Measure the SYN/SYN-ACK RTT; find the ClientHello: SNI, ALPN, key_share |
+| L5 TLS decryption (lab only) | Ethernet | same as L4 | Set `SSLKEYLOGFILE` for the dev build of the agent → Wireshark *(Preferences → TLS → (Pre)-Master-Secret log)* → see HTTP/2 HEADERS/DATA, HPACK |
+| L6 WebSocket | Ethernet | `websocket` (after decryption) | Find the `101` frame, ping opcode 0x9/pong 0xA, the MASK bit |
+| L7 Keep-alive vs not | Ethernet | `tcp.flags.syn == 1` | Run 10 minutes in both modes, compare the number of SYNs and total bytes (Statistics → Conversations) |
+| L8 ARP | Ethernet | `arp` | Clear the ARP cache (`arp -d *`), observe the broadcast request/reply |
+| L9 DoH blocked | Ethernet | `tls.handshake.extensions_server_name contains "dns"` | Does any ClientHello to `cloudflare-dns.com` get through? |
+| L10 Offline/online | Ethernet | `http2 && frame contains "events"` | Unplug the network for 5 minutes, plug back in: how many requests does the event batch take, what size, any duplicates? |
+
+Code that enables the keylog **only when** the environment variable `OGK_DEV=1` is set (and is stripped from release builds):
+
+```python
+ctx = ssl.create_default_context(cafile=OGK_CA_PATH)
+if settings.dev and (path := os.getenv("SSLKEYLOGFILE")):
+    ctx.keylog_filename = path
+```
+
+## 12. Summary table
+
+| Feature | Main layer | Protocol / mechanism | Slide references |
+|-----------|-----------|--------------------|------------------|
+| F1 Time counting, schedule | Application (host) | Monotonic clock, server time via heartbeat | `[1-47]` (delay), `[3-86]` (timeout) |
+| F2.1–2 App blocking | Host (no network) | WMI, SHA-256 | — |
+| F2.3 Web filtering | 7 + 4 + 3 | DNS forwarder, UDP/TCP 53, firewall | `[2-68]`…`[2-83]`, `[3-21]`, `[3-27]`…`[3-37]` |
+| F2.5 SafeSearch | 7 | Synthesized CNAME | `[2-79]` (RR types) |
+| F2.6 Anti-DoH | 7 + 3 | Canary, policy, firewall | `[2-16]`, `[4-88]` |
+| F3 Events | 7 + 4 | HTTP/2 POST gzip batch, idempotency | `[2-49]`, `[3-119]` (IW) |
+| F4 Heartbeat | 7 + 4 | Persistent HTTP, ETag/304 | `[2-25]`, `[2-48]` |
+| F4 Urgent commands | 7 + 4 + 3 | WebSocket, ping, NAT traversal | `[4-64]`…`[4-68]`, `[3-104]` |
+| F4 Pairing | 7 | REST + token | `[2-32]` |
+| F5 Transport channel | 5/6 (TLS) | TLS 1.3, ALPN, SNI, pinning | `[2-16]`, `[2-56]`, `[1-60]`…`[1-64]` |
+| F5 Session | 7 | Cookie HttpOnly/Secure/SameSite | `[2-32]`…`[2-41]` |
+| Lab network | 3 + 2 | DHCP, ARP, subnet, IPv6 | `[4-44]`…`[4-57]`, `[4-70]`, `[6-44]`…`[6-47]` |
+| Wi-Fi | 2 + 1 | CSMA/CA, association | `[7-59]`…`[7-74]`, `[7-100]` |
+| Management | 7 | heartbeat/metrics ~ SNMP | `[5-107]`…`[5-109]` |
