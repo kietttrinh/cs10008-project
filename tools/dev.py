@@ -31,7 +31,7 @@ def run(name: str, cmd: list[str], *, needs: list[str] | None = None, cwd: Path 
     if needs and not any((ROOT / n).exists() for n in needs):
         results.append((name, "SKIP (missing " + ", ".join(needs) + ")"))
         return True
-    print(f"\n▶ {name}: {' '.join(cmd)}", flush=True)
+    print(f"\n> {name}: {' '.join(cmd)}", flush=True)
     code = subprocess.call(cmd, cwd=cwd)
     results.append((name, "OK" if code == 0 else f"FAIL ({code})"))
     return code == 0
@@ -47,7 +47,7 @@ def summary() -> int:
     for n, r in results:
         print(f"  {n:<{width}}  {r}")
     failed = [n for n, r in results if r.startswith("FAIL")]
-    print("=" * 60 + ("\nRESULT: FAIL — " + ", ".join(failed) if failed else "\nRESULT: OK"))
+    print("=" * 60 + ("\nRESULT: FAIL - " + ", ".join(failed) if failed else "\nRESULT: OK"))
     return 1 if failed else 0
 
 
@@ -60,10 +60,11 @@ def cmd_doctor(_: argparse.Namespace) -> int:
         ("pre-commit", "or run it through uv"),
     ]:
         path = shutil.which(tool)
-        print(f"  {tool:<11} {'✔ ' + path if path else '✘ not installed'}  ({why})")
+        print(f"  {tool:<11} {'OK ' + path if path else 'MISSING'}  ({why})")
         ok &= bool(path) or tool in ("pre-commit",)
     print(
-        f"  python      ✔ {sys.version.split()[0]} ({PY})" + ("" if sys.version_info >= (3, 12) else "  ⚠ needs ≥ 3.12")
+        f"  python      OK {sys.version.split()[0]} ({PY})"
+        + ("" if sys.version_info >= (3, 12) else "  WARN needs >= 3.12")
     )
 
     def git_cfg(key: str) -> str:
@@ -71,16 +72,16 @@ def cmd_doctor(_: argparse.Namespace) -> int:
 
     for key in ("user.name", "user.email"):
         v = git_cfg(key)
-        print(f"  git {key:<9} {v or '✘ not set'}")
+        print(f"  git {key:<9} {v or 'MISSING'}")
         ok &= bool(v)
     print(
-        f"  core.autocrlf {git_cfg('core.autocrlf') or '(default)'} — the repo uses .gitattributes, so any value is safe"
+        f"  core.autocrlf {git_cfg('core.autocrlf') or '(default)'} - the repo uses .gitattributes, so any value is safe"
     )
     hooks = (ROOT / ".git" / "hooks" / "pre-commit").exists()
-    print(f"  pre-commit hook {'✔ installed' if hooks else '✘ not installed → python tools/dev.py setup'}")
+    print(f"  pre-commit hook {'OK installed' if hooks else 'MISSING - python tools/dev.py setup'}")
     if shutil.which("gh"):
         auth = subprocess.run(["gh", "auth", "status"], capture_output=True, text=True).returncode == 0
-        print(f"  gh auth     {'✔' if auth else '✘ run: gh auth login'}")
+        print(f"  gh auth     {'OK' if auth else 'MISSING - run: gh auth login'}")
     return 0 if ok else 1
 
 

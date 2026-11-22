@@ -31,7 +31,7 @@ jobs:
         if: github.event_name == 'pull_request'
         run: python tools/guards/check_privacy.py --base origin/${{ github.base_ref }}
       - name: Secrets scan
-        run: pipx run detect-secrets-hook --baseline .secrets.baseline $(git ls-files)
+        run: pipx run --spec detect-secrets detect-secrets-hook --baseline .secrets.baseline $(git ls-files)
 
   check-windows:
     name: check (windows)
