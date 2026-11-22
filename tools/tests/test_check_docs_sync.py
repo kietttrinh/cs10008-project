@@ -88,9 +88,12 @@ def test_missing_or_wrong_header_fails(repo, capsys):
 
 
 def test_crlf_source_has_same_hash(repo):
-    lf = cds.source_hash(repo / "PRIVACY.md")
-    (repo / "PRIVACY.md").write_bytes((repo / "PRIVACY.md").read_bytes().replace(b"\n", b"\r\n"))
-    assert cds.source_hash(repo / "PRIVACY.md") == lf
+    # write bytes explicitly: write_text() would already emit CRLF on Windows
+    src = repo / "PRIVACY.md"
+    src.write_bytes(b"# PRIVACY\nline\n")
+    lf = cds.source_hash(src)
+    src.write_bytes(b"# PRIVACY\r\nline\r\n")
+    assert cds.source_hash(src) == lf
 
 
 def test_fix_hash_rejects_unknown_path(repo):
