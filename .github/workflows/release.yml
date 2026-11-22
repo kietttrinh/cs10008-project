@@ -8,7 +8,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@v7
       - run: uv sync --all-packages
       - run: uv run pyinstaller --noconfirm --onedir --name ogk-service apps/agent/ogk_agent/service/__main__.py --hidden-import win32timezone
       - run: uv run pyinstaller --noconfirm --onedir --windowed --name ogk-tray apps/agent/tray/__main__.py --add-data "packages/ogk_core/ogk_core/locales;ogk_core/locales" --collect-data babel
