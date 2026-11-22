@@ -1,0 +1,136 @@
+"""CONTRACT A — messages between ogk-tray (SV-UI) and ogk-service (SV-Client) over a named pipe.
+
+Owner: SV-Client + SV-UI (both must approve every change).
+Framing: 4-byte big-endian length + UTF-8 JSON, at most 64 KB.
+Principle: the tray has NO decision rights — it only sends requests/observations;
+every unlock comes from a server-signed command.
+"""
+
+from __future__ import annotations
+
+import struct
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+
+MAX_FRAME = 64 * 1024
+
+
+class _Msg(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+# ---------- service → tray ----------
+class StatusUpdate(_Msg):
+    type: Literal["status"] = "status"
+    phase: Literal["IDLE", "ACTIVE", "WARNING", "GRACE", "LOCKED", "SUSPENDED_NO_UI"]
+    remaining_sec: int = Field(ge=0)
+    quota_sec: int = Field(ge=0)
+    budgets: dict[str, int] = {}  # category → seconds left
+    policy_version: int = 0
+
+
+class Warn(_Msg):
+    type: Literal["warn"] = "warn"
+    minutes_left: int = Field(ge=0, le=60)
+
+
+class DecisionView(_Msg):
+    """A Decision as CODES so the tray translates it itself with i18n.render_decision()."""
+
+    kind: Literal["app", "domain", "schedule", "quota"]
+    subject: str = Field(max_length=253)
+    reason_code: str = Field(max_length=64)
+    category: str = Field(max_length=32)
+    set_by: str = Field(max_length=64)
+    minutes: int | None = None
+
+
+class ShowBlocked(_Msg):
+    type: Literal["blocked"] = "blocked"
+    decision: DecisionView
+
+
+class GraceStart(_Msg):
+    type: Literal["grace"] = "grace"
+    seconds: int = Field(ge=0, le=300)
+    decision: DecisionView
+
+
+class LockNow(_Msg):
+    type: Literal["lock"] = "lock"
+    decision: DecisionView
+
+
+class TodayItem(_Msg):
+    subject: str = Field(max_length=253)
+    category: str = Field(max_length=32)
+    seconds: int = Field(ge=0)
+
+
+class TodayReport(_Msg):
+    type: Literal["today"] = "today"
+    items: list[TodayItem] = Field(max_length=200)
+
+
+class RequestUpdate(_Msg):
+    type: Literal["request_update"] = "request_update"
+    request_id: str = Field(max_length=64)
+    status: Literal["pending", "approved", "denied"]
+    minutes: int | None = None
+
+
+# ---------- tray → service ----------
+class Hello(_Msg):
+    type: Literal["hello"] = "hello"
+    session_id: int = Field(ge=0)
+    tray_version: str = Field(max_length=32)
+
+
+class InputActivity(_Msg):
+    type: Literal["input"] = "input"
+    idle_sec: int = Field(ge=0)
+
+
+class ForegroundApp(_Msg):
+    type: Literal["foreground"] = "foreground"
+    exe: str = Field(max_length=260, pattern=r"^[^\\/:*?\"<>|]+\.exe$")  # exe name ONLY (NT2)
+
+
+class ChildRequest(_Msg):
+    type: Literal["child_request"] = "child_request"
+    kind: Literal["more_time", "wrong_block"]
+    subject: str = Field(default="", max_length=253)
+    minutes: int = Field(default=0, ge=0, le=120)
+    note: str = Field(default="", max_length=140)
+
+
+ServiceToTray = Annotated[
+    StatusUpdate | Warn | ShowBlocked | GraceStart | LockNow | TodayReport | RequestUpdate, Field(discriminator="type")
+]
+TrayToService = Annotated[Hello | InputActivity | ForegroundApp | ChildRequest, Field(discriminator="type")]
+_S2T: TypeAdapter[ServiceToTray] = TypeAdapter(ServiceToTray)
+_T2S: TypeAdapter[TrayToService] = TypeAdapter(TrayToService)
+
+
+def frame(msg: _Msg) -> bytes:
+    body = msg.model_dump_json().encode("utf-8")
+    if len(body) > MAX_FRAME:
+        raise ValueError("IPC message too large")
+    return struct.pack("!I", len(body)) + body
+
+
+def read_length(header: bytes) -> int:
+    n = int(struct.unpack("!I", header)[0])
+    if n > MAX_FRAME:
+        raise ValueError("IPC frame too large")
+    return n
+
+
+def parse_from_service(body: bytes) -> ServiceToTray:
+    return _S2T.validate_json(body)
+
+
+def parse_from_tray(body: bytes) -> TrayToService:
+    """Used by the service: unknown message / extra field → ValidationError → ignore and log."""
+    return _T2S.validate_json(body)

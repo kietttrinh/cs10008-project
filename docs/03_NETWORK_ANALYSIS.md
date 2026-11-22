@@ -1,0 +1,666 @@
+# 03 — Phân tích dự án dưới góc độ Mạng máy tính
+
+> Đây là **trọng tâm chấm điểm** ("kỹ thuật lập trình hệ thống và mạng"). Mỗi tính năng của OGK được mổ xẻ theo mô hình phân tầng, kèm số liệu byte thực tế và tham chiếu slide bài giảng **Kurose & Ross, *Computer Networking: A Top-Down Approach*, v9.0** theo dạng `[Ch-slide]`, ví dụ `[2-76]` = Chương 2, slide 76.
+>
+> Cách học hiệu quả: đọc một mục → mở slide tương ứng → bắt gói tin bằng Wireshark theo bài lab ở §11 → tự giải thích từng trường.
+
+---
+
+## Mục lục
+
+1. [Mô hình phân tầng và vị trí các thành phần OGK](#1-mô-hình-phân-tầng-và-vị-trí-các-thành-phần-ogk)
+2. [Đóng gói (encapsulation): một heartbeat đi qua từng tầng](#2-đóng-gói-encapsulation-một-heartbeat-đi-qua-từng-tầng)
+3. [Tầng ứng dụng I — HTTP, HTTP/2, cookie, conditional GET](#3-tầng-ứng-dụng-i--http-http2-cookie-conditional-get)
+4. [Tầng ứng dụng II — WebSocket cho lệnh khẩn](#4-tầng-ứng-dụng-ii--websocket-cho-lệnh-khẩn)
+5. [Tầng ứng dụng III — DNS proxy lọc web (phần quan trọng nhất)](#5-tầng-ứng-dụng-iii--dns-proxy-lọc-web)
+6. [Bảo mật kênh — TLS 1.3 và certificate pinning](#6-bảo-mật-kênh--tls-13-và-certificate-pinning)
+7. [Tầng giao vận — UDP, TCP, socket, demultiplexing](#7-tầng-giao-vận--udp-tcp-socket-demultiplexing)
+8. [Tầng mạng — IP, NAT, DHCP, IPv6, firewall](#8-tầng-mạng--ip-nat-dhcp-ipv6-firewall)
+9. [Tầng liên kết và vật lý — Ethernet, ARP, Wi-Fi](#9-tầng-liên-kết-và-vật-lý--ethernet-arp-wi-fi)
+10. ["A day in the life" của OGK + ngân sách độ trễ, băng thông](#10-a-day-in-the-life-của-ogk--ngân-sách-độ-trễ-băng-thông)
+11. [Bài lab Wireshark](#11-bài-lab-wireshark)
+12. [Bảng tổng hợp tính năng ↔ tầng ↔ slide](#12-bảng-tổng-hợp)
+
+---
+
+## 1. Mô hình phân tầng và vị trí các thành phần OGK
+
+Internet dùng chồng giao thức 5 tầng; mô hình tham chiếu ISO/OSI có 7 tầng, thêm **Presentation** và **Session** mà trong Internet "do ứng dụng tự lo" `[1-71]`, `[1-86]`. Phân tầng giúp ta thay một tầng mà không ảnh hưởng tầng khác `[1-70]` — đúng tinh thần kiến trúc Hexagonal ở phần mềm.
+
+| OSI | TCP/IP (5 tầng) | Thành phần / giao thức trong OGK | PDU |
+|-----|-----------------|----------------------------------|-----|
+| 7 Application | Application | REST API (HTTP), Dashboard (HTML/HTMX), WebSocket lệnh khẩn, **DNS proxy**, giao thức IPC named pipe | message |
+| 6 Presentation | *(trong Application)* | JSON + **JCS canonicalization**, gzip, base64 lịch 7×48, UTF-8, **dịch VI/EN + định dạng ngày/số theo locale**, **TLS** (mã hóa — thường được xếp ở đây hoặc "giữa" 4 và 7) | — |
+| 5 Session | *(trong Application)* | Phiên đăng nhập phụ huynh (cookie), phiên WebSocket, access/refresh token, TLS session resumption | — |
+| 4 Transport | Transport | **TCP** (HTTPS/WSS tới :443), **UDP** (DNS :53), TCP (DNS khi TC=1) | segment / datagram |
+| 3 Network | Network | IPv4/IPv6, NAT ở router nhà, ICMP, Windows Defender Firewall (lọc theo IP/port/chương trình) | datagram (packet) |
+| 2 Data link | Link | Ethernet II / IEEE 802.11 (Wi-Fi), ARP, VLAN (tùy chọn ở lab) | frame |
+| 1 Physical | Physical | Cáp xoắn đôi Cat5e/6, sóng 2.4/5 GHz | bit |
+
+**Điểm hay để vấn đáp:** OGK là một ứng dụng *tầng 7* nhưng **can thiệp có chủ đích vào tầng 7 của ứng dụng khác** (DNS của trình duyệt) và **dựa vào tầng 3–4** (firewall chặn cổng 53/853) để không bị vượt qua. Đây là ví dụ về "middlebox" chạy ngay trên host `[4-88]`.
+
+## 2. Đóng gói (encapsulation): một heartbeat đi qua từng tầng
+
+Slide `[1-72]`…`[1-76]` minh họa đóng gói như búp bê Matryoshka: message → segment → datagram → frame. Ta làm điều đó **bằng số thật** cho 1 heartbeat (agent → server, kết nối đã mở sẵn, HTTP/2 qua TLS 1.3, Wi-Fi WPA2).
+
+```
+ ┌──────────────────────────── 802.11 frame ─────────────────────────────────────────────┐
+ │MAC hdr 24-30B│CCMP 8B│LLC/SNAP 8B│┌────────────── IPv4 datagram ──────────────────┐│MIC 8B│FCS 4B│
+ │              │       │           ││IP hdr 20B│┌────────── TCP segment ──────────┐ ││      │      │
+ │              │       │           ││          ││TCP hdr 20B│┌─ TLS record ──────┐│ ││      │      │
+ │              │       │           ││          ││(Windows    ││hdr 5B│ ciphertext ││ ││      │      │
+ │              │       │           ││          ││ không bật  ││      │ = HTTP/2   ││ ││      │      │
+ │              │       │           ││          ││ timestamps)││      │ frames +1B ││ ││      │      │
+ │              │       │           ││          ││            ││      │ +tag 16B   ││ ││      │      │
+ └──────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+| Tầng | Thành phần | Byte | Ghi chú |
+|------|-----------|------|---------|
+| Ứng dụng | JSON body heartbeat | ~250 | xem payload ở [02 §6.1](02_ARCHITECTURE.md) |
+| Ứng dụng | HTTP/2 HEADERS frame (9 B header + HPACK) | ~9 + 25 | Từ request thứ 2, HPACK dùng **bảng động** → `:method POST`, `:path /api/v1/heartbeat`, `authorization` chỉ còn vài byte chỉ mục |
+| Ứng dụng | HTTP/2 DATA frame header | 9 | |
+| Bảo mật | TLS 1.3 record: header 5 + content-type 1 + AEAD tag 16 | 22 | AES-128-GCM / ChaCha20-Poly1305 |
+| Giao vận | TCP header | 20 | Thêm 12 B nếu bật timestamps (Linux mặc định bật, Windows mặc định tắt) |
+| Mạng | IPv4 header | 20 | Protocol = 6 (TCP), TTL = 128 (Windows) |
+| Liên kết | Ethernet II: 14 header + 4 FCS | 18 | Wi-Fi: ~24–30 MAC + 8 LLC/SNAP + 16 CCMP + 4 FCS ≈ 54 |
+| **Tổng** | | **≈ 375 (Ethernet) / ≈ 410 (Wi-Fi)** | Hiệu suất "payload hữu ích" ≈ 250/375 ≈ **67%** |
+
+**So sánh với HTTP/1.1 không keep-alive** (cách làm ngây thơ với `requests.post()` mỗi phút):
+
+| | HTTP/2 keep-alive (chọn) | HTTP/1.1 mở kết nối mới mỗi lần |
+|--|--------------------------|--------------------------------|
+| Bắt tay | 0 RTT (đã có kết nối) | TCP 3-way handshake **1 RTT** `[3-104]` + TLS 1.3 **1 RTT** `[2-56]` |
+| Byte bắt tay | 0 | SYN/SYN-ACK/ACK ~ 3 × 66 B + ClientHello ~ 300 B + ServerHello+Certificate+Verify+Finished ~ 1.5–4 KB + đóng FIN ×4 |
+| Header HTTP | ~25 B (HPACK) | ~250–400 B text lặp lại mỗi lần |
+| Mỗi heartbeat | ≈ 0.9 KB (req + resp + ACK) | ≈ 4–6 KB |
+| Một ngày (1 440 lần) | **≈ 1.3 MB** | ≈ 6–9 MB |
+| CPU | Chỉ mã hóa đối xứng | Thêm ECDHE + kiểm chữ ký chứng chỉ mỗi phút |
+| TIME_WAIT ở server | Không | 1 440 socket/ngày/agent ở trạng thái TIME_WAIT `[3-106]` |
+
+→ Đây là lý do kỹ thuật cho yêu cầu "nhanh chóng, tiết kiệm tài nguyên": **tái sử dụng kết nối** (persistent HTTP `[2-25]`).
+
+## 3. Tầng ứng dụng I — HTTP, HTTP/2, cookie, conditional GET
+
+### 3.1 Kiến trúc client–server và ai là "client"
+
+OGK theo mô hình **client–server** `[2-5]`. Điều quan trọng: *máy trẻ luôn là client*, kể cả khi server cần "đẩy" lệnh xuống. Lý do nằm ở tầng mạng (NAT, §8.2): server không thể mở kết nối vào máy trẻ.
+
+### 3.2 Thông điệp HTTP và mã trạng thái
+
+Request/response có dòng khởi đầu, header, body `[2-26]`…`[2-30]`. OGK dùng mã trạng thái có nghĩa (không trả 200 cho mọi thứ):
+
+| Mã | Dùng khi | Hành vi agent |
+|----|---------|---------------|
+| 200 / 201 / 202 / 204 | Thành công | — |
+| **304 Not Modified** | `GET /policy` với `If-None-Match` trùng | Giữ policy cache, không tải lại |
+| 401 | Access token hết hạn | Gọi `/token/refresh` rồi thử lại 1 lần |
+| 404 | Không sở hữu tài nguyên (thay vì 403) | — (chống dò ID) |
+| 409 / 410 | Mã ghép đôi đã dùng / hết hạn | Hiện thông báo cho phụ huynh |
+| 413 | Lô sự kiện quá lớn | Chia đôi lô |
+| 422 | Sai lược đồ (trường lạ) | Ghi log lỗi, bỏ sự kiện hỏng |
+| 429 | Vượt rate limit | Tôn trọng header `Retry-After` |
+| 5xx | Lỗi server | Backoff lũy thừa + jitter, giữ outbox |
+
+### 3.3 Conditional GET cho chính sách
+
+Slide `[2-48]` mô tả *conditional GET*: client gửi `If-Modified-Since`, server trả `304` nếu không đổi. OGK dùng biến thể mạnh hơn là **ETag**:
+
+```http
+GET /api/v1/policy HTTP/2
+authorization: Bearer eyJ…
+if-none-match: "c0ffee-v41"
+
+HTTP/2 304
+etag: "c0ffee-v41"
+```
+
+Kết hợp với `policy_version` trong heartbeat, agent gần như **không bao giờ tải policy thừa** (policy ~2–8 KB).
+
+### 3.4 Cookie và trạng thái phiên phụ huynh
+
+HTTP không lưu trạng thái; cookie tạo "phiên" `[2-32]`…`[2-35]`. Dashboard OGK dùng cookie phiên **chỉ để xác thực**, không theo dõi (khác hẳn cookie bên thứ ba quảng cáo ở `[2-36]`…`[2-40]` — liên hệ GDPR `[2-41]`):
+
+```
+Set-Cookie: ogk_sid=<256-bit ngẫu nhiên>; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=43200
+```
+
+| Thuộc tính | Chống gì |
+|-----------|---------|
+| `HttpOnly` | JavaScript (XSS) không đọc được cookie |
+| `Secure` | Không bao giờ gửi qua HTTP thường |
+| `SameSite=Lax` | Trình duyệt không gửi cookie trong POST từ site khác → giảm CSRF (vẫn dùng thêm CSRF token) |
+| `Max-Age=43200` | 12 giờ; server cũng lưu `expires_at` và hủy khi logout |
+
+Server chỉ lưu **băm** của session id → lộ DB cũng không chiếm được phiên.
+
+### 3.4b Đa ngôn ngữ dưới góc độ HTTP (content negotiation)
+
+- Trình duyệt gửi `Accept-Language: en-US,en;q=0.9,vi;q=0.8`; server chọn ngôn ngữ theo trọng số `q` khi phụ huynh chưa chọn → **thương lượng nội dung** bằng header request `[2-26]`, `[2-27]`.
+- Response ghi `Content-Language: en` và `Vary: Accept-Language, Cookie` → **web cache** `[2-42]`…`[2-48]` biết cùng URL có nhiều bản, không trả nhầm bản tiếng Việt cho người dùng tiếng Anh.
+- Thông báo chặn đi trên dây dưới dạng **mã** (`"reason_code":"budget_exhausted"`, 18 B) thay vì câu đã dịch (~100 B UTF-8, ký tự có dấu như "ữ" = `e1 bb af` chiếm 3 byte) → nhỏ hơn và mỗi người xem tự dịch theo ngôn ngữ của mình.
+- Mã hóa ký tự, định dạng ngày/số theo ngôn ngữ là việc của **tầng Trình diễn (OSI 6)**, trong Internet do ứng dụng làm `[1-86]`. Chi tiết: [`08_I18N.md`](08_I18N.md).
+
+### 3.5 HTTP/2 và vì sao chưa dùng HTTP/3 cho agent
+
+- **HTTP/2** `[2-49]`…`[2-52]`: nhiều stream trên 1 kết nối TCP, chia khung (frame), nén header HPACK, giảm HOL blocking ở tầng HTTP. Agent gửi heartbeat, events, refresh token *song song* trên 1 kết nối.
+- **Hạn chế**: mất 1 segment TCP vẫn chặn mọi stream (HOL ở tầng TCP) `[2-53]`.
+- **HTTP/3 / QUIC** `[2-54]`…`[2-57]`, `[3-143]`…`[3-145]`: chạy trên UDP, bắt tay transport + TLS gộp 1 RTT (0-RTT khi nối lại), không HOL giữa stream.
+  - **Dashboard** (điện thoại 4G hay mất gói): bật HTTP/3 ở Caddy — trình duyệt tự nâng cấp qua header `Alt-Svc`.
+  - **Agent**: giữ HTTP/2 vì (1) mạng trường học thường chặn UDP/443, (2) thư viện QUIC Python (`aioquic`) kém trưởng thành hơn, (3) traffic agent rất nhỏ nên HOL hiếm khi xảy ra. Đây là quyết định "đủ tốt", có thể thay sau nhờ Port `HttpTransport`.
+
+## 4. Tầng ứng dụng II — WebSocket cho lệnh khẩn
+
+### 4.1 Bài toán
+
+Yêu cầu: lệnh khẩn hiệu lực **≤ 5 s**. HTTP là *pull* (client hỏi, server trả lời). Các lựa chọn:
+
+| Kỹ thuật | Độ trễ | Tốn tài nguyên | Nhận xét |
+|---------|--------|---------------|----------|
+| Polling 5 s | ≤ 5 s | 17 280 request/ngày | Lãng phí, vẫn sát ngưỡng |
+| Long-polling | ~RTT | 1 request treo, mở lại sau mỗi lệnh/timeout | Ổn, phức tạp phía proxy |
+| Server-Sent Events | ~RTT | 1 kết nối HTTP mở | Chỉ một chiều server→client; tốt nếu không cần gửi ngược |
+| **WebSocket** (chọn) | ~½ RTT | 1 kết nối TCP, ping ~6 B | Hai chiều, frame nhỏ, chuẩn RFC 6455 |
+
+### 4.2 Bắt tay nâng cấp (Upgrade) — chạy trên HTTP/1.1
+
+```http
+GET /ws/agent HTTP/1.1
+Host: ogk.lan
+Upgrade: websocket
+Connection: Upgrade
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
+Sec-WebSocket-Version: 13
+Authorization: Bearer eyJ…
+
+HTTP/1.1 101 Switching Protocols
+Upgrade: websocket
+Connection: Upgrade
+Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+```
+
+`Accept = base64(SHA1(Key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))` — chứng minh server thực sự hiểu WebSocket (không phải cache trả nhầm). Sau dòng `101`, **cùng kết nối TCP đó** chuyển sang khung WebSocket: đây là ví dụ đẹp về việc tầng ứng dụng "đổi giao thức" mà tầng giao vận không hề biết.
+
+### 4.3 Khung WebSocket
+
+```
+ 0               1               2               3
+ 0 1 2 3 4 5 6 7 0 1 2 3 4 5 6 7 0 1 2 3 4 5 6 7 0 1 2 3 4 5 6 7
++-+-+-+-+-------+-+-------------+-------------------------------+
+|F|R|R|R| opcode|M| Payload len |    Extended payload length    |
+|I|S|S|S|  (4)  |A|     (7)     |       (16/64 bit nếu 126/127) |
+|N|V|V|V|       |S|             |                               |
++-+-+-+-+-------+-+-------------+-------------------------------+
+|  Masking key (32 bit, chỉ client→server)  |  Payload ...       |
++-------------------------------------------+-------------------+
+opcode: 0x1 text · 0x2 binary · 0x8 close · 0x9 ping · 0xA pong
+```
+
+- Lệnh `add_minutes` ~ 300 B JSON → header 4 B (len 126 + 16 bit) phía server.
+- **Ping** client→server: 2 B header + 4 B mask = **6 B** (+22 TLS +20 TCP +20 IP +18 Ethernet ≈ 86 B trên dây).
+- Vì sao client phải *mask*? Để kẻ tấn công không chèn được byte trông như HTTP request vào proxy trung gian (tấn công cache poisoning) — một bài học về *middlebox* `[4-88]`.
+
+### 4.4 Giữ kết nối sống: ping 25 s
+
+TCP keepalive của Windows mặc định **2 giờ** → quá chậm để (a) phát hiện server chết, (b) giữ ánh xạ NAT (router gia đình có thể xóa ánh xạ TCP nhàn rỗi sau vài phút; CGNAT của nhà mạng còn ngắn hơn). Do đó dùng ping tầng ứng dụng mỗi **25 s**, timeout pong **20 s** → phát hiện đứt trong ≤ 45 s, reconnect backoff 1→30 s.
+
+Chi phí: 3 456 ping/ngày × (86 + 82 + ACK 54) B ≈ **0.75 MB/ngày**.
+
+### 4.5 Ack ở tầng ứng dụng
+
+TCP đảm bảo byte tới *socket* của agent, **không** đảm bảo agent đã *thực thi* lệnh (agent có thể crash ngay sau khi nhận). Vì vậy mỗi lệnh có `cmd_id`, agent `POST /commands/{id}/ack` sau khi thực thi; chưa ack thì lệnh vẫn nằm trong `pending_commands` của heartbeat → **end-to-end argument**: độ tin cậy phải đảm bảo ở đầu cuối, không chỉ ở tầng dưới (liên hệ rdt `[3-40]`…`[3-67]`: sender giữ bản sao cho tới khi nhận ACK).
+
+## 5. Tầng ứng dụng III — DNS proxy lọc web
+
+### 5.1 DNS là gì và OGK đứng ở đâu
+
+DNS là cơ sở dữ liệu phân tán, phân cấp: root → TLD → authoritative `[2-71]`…`[2-74]`. Host gửi truy vấn tới **local DNS server** `[2-75]`, máy này hỏi đệ quy/lặp `[2-76]`, `[2-77]` và cache kết quả theo TTL `[2-78]`.
+
+OGK chèn một **DNS forwarder có lọc** ngay trên máy trẻ:
+
+```mermaid
+flowchart LR
+  B["Trình duyệt / app"] -->|"UDP 127.0.0.1:53"| W["Windows DNS Client<br/>(Dnscache, có cache)"]
+  W -->|"UDP 127.0.0.1:53 / [::1]:53"| P["OGK DnsGuard<br/>(forwarder + filter + cache)"]
+  P -->|"được phép: UDP 53 / DoT 853"| R["Local DNS server<br/>(router hoặc resolver nhà trường)"]
+  R -->|"iterative"| Root["Root / TLD / Authoritative"]
+  P -. "bị chặn: trả 0.0.0.0 TTL 60<br/>+ báo tray lý do" .-> W
+```
+
+### 5.2 Định dạng thông điệp DNS ở mức byte
+
+Thông điệp truy vấn và trả lời cùng định dạng `[2-80]`, `[2-81]`: header 12 byte + question + answer + authority + additional.
+
+**Truy vấn `www.example.com` kiểu A** (33 byte, đã kiểm chứng bằng `dnslib`):
+
+```
+1a 2b             ID = 0x1a2b (ngẫu nhiên, để ghép cặp hỏi–đáp)
+01 00             Flags: QR=0 (query) OPCODE=0 RD=1 (yêu cầu đệ quy)
+00 01             QDCOUNT = 1
+00 00 00 00 00 00 ANCOUNT = NSCOUNT = ARCOUNT = 0
+03 77 77 77       nhãn "www"     (độ dài 3)
+07 65 78 61 6d 70 6c 65   nhãn "example" (độ dài 7)
+03 63 6f 6d       nhãn "com"
+00                nhãn gốc (kết thúc tên)
+00 01             QTYPE  = A
+00 01             QCLASS = IN
+```
+
+**Trả lời "bị chặn" bằng 0.0.0.0** (49 byte):
+
+```
+1a 2b 81 80  00 01 00 01 00 00 00 00      QR=1 RD=1 RA=1 RCODE=0, ANCOUNT=1
+…(question giống trên)…
+c0 0c             NAME = con trỏ nén → offset 12 (tên trong question)
+00 01 00 01       TYPE A, CLASS IN
+00 00 00 3c       TTL = 60 giây
+00 04 00 00 00 00 RDLENGTH = 4, RDATA = 0.0.0.0
+```
+
+Con trỏ nén `0xC00C` (2 bit đầu = 11) là kỹ thuật tiết kiệm byte: thay vì lặp lại 17 byte tên miền.
+
+**NXDOMAIN** thì flags = `81 83` (RCODE = 3) và ANCOUNT = 0.
+
+### 5.3 Chọn cách trả lời khi chặn — phân tích dưới góc độ nhiều tầng
+
+| Cách | Trình duyệt thấy gì | Ưu | Nhược |
+|------|--------------------|----|-------|
+| NXDOMAIN | "Không tìm thấy trang" | Đúng chuẩn | Giống lỗi mạng → **vi phạm NT4** nếu không kèm thông báo; Windows cache âm theo SOA |
+| Trả IP trang chặn nội bộ (vd 127.0.0.2 chạy web "trang bị chặn") | Với HTTP: trang giải thích. Với **HTTPS**: lỗi chứng chỉ (tên không khớp), với miền **HSTS preload**: không cho bỏ qua | Đẹp với HTTP | >95% web là HTTPS → gần như vô dụng; muốn "đẹp" phải cài CA giả → **MITM, phạm danh mục cấm về đọc nội dung** |
+| **0.0.0.0 / `::` TTL 60 + thông báo tray** (chọn) | Kết nối thất bại ngay lập tức (không chờ timeout) | Nhanh, không cần MITM; tray hiện *"Trang example-game.test bị chặn vì thuộc nhóm Trò chơi, do Mẹ đặt"* | Thông báo nằm ở tray, không trong tab trình duyệt |
+
+**Vì sao TTL = 60 s?** Windows DNS Client cache bản ghi theo TTL. Nếu trả TTL 1 ngày, khi phụ huynh *mở chặn*, máy trẻ vẫn dùng kết quả cũ cả ngày → vi phạm F4.2 (≤ 60 s). Thêm nữa, khi policy đổi, agent gọi `DnsFlushResolverCache()` (dnsapi.dll) để xóa cache ngay.
+
+**Chống spam thông báo:** một trang web gọi hàng chục miền con → DnsGuard gom thông báo theo eTLD+1, tối đa 1 toast / miền / 5 phút.
+
+### 5.4 Khớp tên miền và mọi miền con
+
+Yêu cầu: chặn `example-game.test` thì chặn cả `a.b.example-game.test`. Cấu trúc dữ liệu: **trie nhãn đảo ngược** `test → example-game → *`.
+
+```python
+class SuffixTrie:
+    """Tra cứu O(số nhãn) ≈ O(1); 100 000 miền tốn ~10–20 MB."""
+
+    def __init__(self) -> None:
+        self.root: dict = {}
+
+    def add(self, domain: str, value: "DomainRule") -> None:
+        node = self.root
+        for label in reversed(domain.lower().rstrip(".").split(".")):
+            node = node.setdefault(label, {})
+        node["$"] = value
+
+    def longest_match(self, qname: str) -> "DomainRule | None":
+        node, best = self.root, None
+        for label in reversed(qname.lower().rstrip(".").split(".")):
+            node = node.get(label)
+            if node is None:
+                break
+            best = node.get("$", best)
+        return best  # luật cụ thể nhất thắng: allow "school.example" thắng block "example"
+```
+
+**Liên hệ bài giảng:** đây chính là **longest prefix matching** của bảng chuyển tiếp router `[4-18]`…`[4-20]`, chỉ khác là khớp *hậu tố tên miền* (từ phải sang trái) thay vì *tiền tố địa chỉ IP* (từ trái sang phải). Router dùng TCAM để tra trong 1 chu kỳ; ta dùng trie trong RAM.
+
+**`subject` của sự kiện** là **eTLD+1** (registrable domain) theo Public Suffix List — ví dụ `bai-tap.hoc.edu.vn` → `hoc.edu.vn` (vì `edu.vn` là public suffix). Dùng `tldextract` với snapshot PSL đóng gói sẵn (không tải mạng lúc chạy).
+
+### 5.5 SafeSearch bằng DNS
+
+Các công cụ tìm kiếm cung cấp tên miền "an toàn" — chỉ cần trả về **CNAME**:
+
+| Truy vấn | Trả lời tổng hợp |
+|---------|-----------------|
+| `www.google.com`, `www.google.com.vn` | `CNAME forcesafesearch.google.com` + bản ghi A/AAAA của nó |
+| `www.bing.com` | `CNAME strict.bing.com` |
+| `www.youtube.com`, `m.youtube.com`, `youtubei.googleapis.com` | `CNAME restrict.youtube.com` (hoặc `restrictmoderate`) |
+| `duckduckgo.com` | `CNAME safe.duckduckgo.com` |
+
+DnsGuard tự phân giải đích (không hard-code IP vì có thể thay đổi), dựng phản hồi gồm **2 RR** (CNAME + A) trong ANSWER. Kiểm chứng: `nslookup www.google.com 127.0.0.1` → thấy `forcesafesearch.google.com`.
+
+### 5.6 UDP, TCP, EDNS0 và phân mảnh
+
+- DNS dùng **UDP** vì truy vấn nhỏ, 1 RTT, không cần bắt tay `[2-14]`, `[3-28]`.
+- Phản hồi > giới hạn UDP → server đặt cờ **TC=1**, client hỏi lại qua **TCP** (khung tin = 2 byte độ dài + thông điệp). **DnsGuard phải nghe cả UDP và TCP cổng 53**, và khi upstream trả TC thì chuyển sang TCP.
+- **EDNS0**: quảng bá bộ đệm UDP **1 232 byte** (khuyến nghị DNS Flag Day 2020) để tránh **phân mảnh IP** — mảnh IP hay bị firewall loại bỏ và là vector đầu độc cache.
+- Độ tin cậy ở tầng ứng dụng: UDP không có ACK, DnsGuard tự **timeout + retry** (800 ms → 1.6 s → chuyển resolver dự phòng) — chính là ý tưởng rdt 3.0 với timer `[3-67]`.
+
+### 5.7 Bảo mật DNS
+
+| Mối đe dọa | Tầng | Biện pháp của DnsGuard |
+|-----------|------|----------------------|
+| Giả mạo/đầu độc phản hồi (đoán ID 16 bit + cổng) | 7/4 | **ID ngẫu nhiên** (`secrets.randbits(16)`) + **cổng nguồn ngẫu nhiên** cho mỗi truy vấn upstream; kiểm tra question trong phản hồi khớp truy vấn |
+| Rò rỉ truy vấn của trẻ trên đường truyền (Confidentiality) | 7 | Tùy chọn **DoT 853** tới resolver tin cậy do gia đình chọn (vd resolver của router) |
+| DDoS vào DNS `[2-83]` | — | Proxy chỉ nghe loopback, không mở ra LAN → không thành open resolver/khuếch đại |
+| Trẻ tự đổi DNS | 3 | Tài khoản Standard không đổi được cấu hình adapter |
+| DNS hard-code trong app (vd `8.8.8.8`) | 3/4 | Firewall chặn UDP/TCP 53 và 853 ra ngoài cho **mọi chương trình trừ** `ogk-service.exe` |
+| **DoH** (DNS trong HTTPS 443 — không thể phân biệt bằng cổng) | 7 | (1) canary `use-application-dns.net` → NXDOMAIN (Firefox tự tắt DoH); (2) registry policy Chrome/Edge `DnsOverHttpsMode=off`, Firefox `DNSOverHTTPS.Enabled=false`; (3) chặn qua DNS các miền endpoint DoH đã biết (`dns.google`, `cloudflare-dns.com`, `dns.quad9.net`…); (4) firewall chặn IP của các endpoint này ở 443 |
+| IPv6 bỏ qua lọc (DNS nhận qua RA/RDNSS, DHCPv6) | 3 | Đặt DNS IPv6 của mọi adapter = `::1`; DnsGuard nghe `[::1]:53`; chặn trả `::` cho AAAA |
+| "Smart multi-homed name resolution" của Windows hỏi song song mọi adapter | 7 | Đặt DNS loopback trên **tất cả** adapter; bật policy `DisableSmartNameResolution` |
+| VPN/proxy | 3/7 | AppGuard nhóm "VPN/Proxy"; chặn miền nhà cung cấp VPN |
+| Truy cập trực tiếp bằng IP | 3 | Ngoài phạm vi (ghi rõ trong báo cáo); có thể bổ sung firewall theo dải IP |
+
+### 5.7b Khi DnsGuard chết thì sao?
+
+Windows trỏ DNS về 127.0.0.1 mà không có ai nghe → mọi truy vấn lỗi → mất Internet (fail-closed). Supervisor khởi động lại module trong < 5 s; SCM khởi động lại cả service nếu tiến trình chết. Khi **gỡ cài đặt**, installer khôi phục DNS cũ (DHCP) — nếu không làm, máy sẽ "mất mạng" sau gỡ: lỗi kinh điển của các phần mềm lọc DNS.
+
+### 5.8 Tổng hợp sự kiện `domain_query` (tiết kiệm + tối thiểu dữ liệu)
+
+Một lần mở trang báo có thể sinh 50–150 truy vấn DNS. Gửi từng cái là lãng phí và lộ nhiều hơn mức cần (NT2). DnsGuard gom theo `(eTLD+1, khung giờ)`:
+
+```
+domain_query  subject=vnexpress.net  ts=09:00  duration_sec=1260  (= số phút có ≥1 truy vấn × 60)
+```
+
+`duration_sec` ở đây là *ước lượng thời gian hoạt động* (số khoảng 1 phút có truy vấn) — ghi rõ ý nghĩa trong `PRIVACY.md`. Giảm hàng nghìn sự kiện/ngày xuống vài chục.
+
+## 6. Bảo mật kênh — TLS 1.3 và certificate pinning
+
+TCP/UDP "trần" không mã hóa — mật khẩu đi dạng rõ `[2-16]`. TLS cung cấp **bảo mật (C), toàn vẹn (I), xác thực server** trên TCP.
+
+### 6.1 Bắt tay TLS 1.3 (1-RTT)
+
+```mermaid
+sequenceDiagram
+  participant A as Agent
+  participant S as Caddy (server)
+  Note over A,S: Sau TCP 3-way handshake (1 RTT)
+  A->>S: ClientHello (SNI=ogk.lan, ALPN=h2,http/1.1, key_share X25519, cipher suites)
+  S->>A: ServerHello (key_share) + {EncryptedExtensions, Certificate, CertificateVerify, Finished}
+  Note over A: Kiểm tra chuỗi chứng chỉ + ghim SPKI
+  A->>S: {Finished} + {HTTP/2 preface + request đầu tiên}
+  Note over A,S: Tổng: 1 RTT TCP + 1 RTT TLS trước byte dữ liệu đầu tiên — so với QUIC chỉ 1 RTT [2-56]
+```
+
+- **ALPN** chọn `h2` cho REST; kết nối WebSocket chọn `http/1.1`.
+- **SNI** đi dạng rõ → ai nghe lén vẫn biết agent đang nói với `ogk.lan` (nhưng không biết nội dung) — ECH là hướng tương lai.
+- **0-RTT (early data)**: tắt cho agent vì dữ liệu 0-RTT có thể bị **phát lại** (replay) — nguy hiểm với `POST /commands/...`.
+
+### 6.2 Certificate pinning
+
+Trong lab dùng CA tự ký (Caddy `tls internal` hoặc `mkcert`). Agent:
+
+1. Tin **chỉ** CA của OGK (không dùng kho CA hệ thống) — khóa CA nhúng trong bộ cài.
+2. **Ghim SPKI**: so `SHA256(SubjectPublicKeyInfo)` của chứng chỉ lá với danh sách 2 giá trị (khóa hiện tại + khóa dự phòng để xoay vòng). Ghim *public key* chứ không ghim cả chứng chỉ → gia hạn chứng chỉ cùng khóa không làm agent "chết".
+3. Không khớp → **từ chối**, ghi cờ `tls_pin_mismatch` vào heartbeat lần sau, tiếp tục chế độ offline.
+
+Chống được: ARP spoofing / Wi-Fi giả mạo / proxy trường học chèn chứng chỉ (MITM) — xem §9.2.
+
+## 7. Tầng giao vận — UDP, TCP, socket, demultiplexing
+
+### 7.1 Các socket của hệ thống
+
+Ứng dụng giao tiếp qua **socket** — "cánh cửa" giữa tiến trình và tầng giao vận `[2-9]`, `[2-100]`…`[2-116]`.
+
+| Tiến trình | Socket | Loại | Định danh demux |
+|-----------|--------|------|-----------------|
+| ogk-service (DnsGuard) | `127.0.0.1:53`, `[::1]:53` | UDP listen | 2-tuple (IP đích, cổng đích) `[3-21]` |
+| ogk-service (DnsGuard) | `127.0.0.1:53`, `[::1]:53` | TCP listen | 4-tuple cho từng kết nối `[3-23]` |
+| ogk-service (DnsGuard → upstream) | `0.0.0.0:<ngẫu nhiên>` → `192.168.1.1:53` | UDP, socket mới mỗi truy vấn | cổng nguồn ngẫu nhiên = chống giả mạo |
+| ogk-service (REST) | `192.168.1.23:5xxxx` → `192.168.1.10:443` | TCP (HTTP/2) | 4-tuple |
+| ogk-service (WS) | `192.168.1.23:5yyyy` → `192.168.1.10:443` | TCP (HTTP/1.1→WS) | 4-tuple khác cổng nguồn |
+| Caddy | `*:443` | TCP listen (+ UDP 443 cho HTTP/3) | Một socket nghe, **nhiều socket kết nối** — mỗi agent 2 socket |
+| Uvicorn | `127.0.0.1:8000` | TCP listen | Chỉ Caddy kết nối được |
+| ogk-tray ↔ service | `\\.\pipe\ogk` | Named pipe (không qua TCP/IP) | Tiết kiệm, có ACL Windows |
+
+Câu hỏi vấn đáp: *"Server có 200 agent, cùng cổng 443, làm sao phân biệt?"* → TCP demultiplex theo **4-tuple** (IP nguồn, cổng nguồn, IP đích, cổng đích) `[3-23]`, `[3-24]`.
+
+### 7.2 Vì sao DNS dùng UDP còn API dùng TCP
+
+| Tiêu chí `[2-12]`…`[2-14]` | DNS (UDP) | API/WS (TCP) |
+|---------------------------|-----------|--------------|
+| Kích thước | 30–500 B | 0.3–60 KB |
+| Cần tin cậy | Mất thì hỏi lại, rẻ | Mất lệnh khóa/sự kiện là sai nghiệp vụ |
+| Thứ tự | Không quan trọng | Quan trọng (stream HTTP/2) |
+| Độ trễ | 1 RTT, không bắt tay | Bắt tay 1 lần, sau đó dùng lại |
+| Checksum | UDP checksum 16 bit `[3-33]`…`[3-37]` (yếu) | TCP checksum + **TLS AEAD tag** (mạnh) |
+
+### 7.3 TCP chi tiết áp dụng vào OGK
+
+- **3-way handshake** `[3-104]` + **đóng kết nối** `[3-106]`: chỉ xảy ra khi khởi động/mất mạng nhờ keep-alive.
+- **Flow control** `[3-93]`…`[3-98]`: nếu server chậm, `rwnd` nhỏ lại, agent tự chậm — không làm gì thêm. Nhưng **ứng dụng** cũng phải có "flow control": giới hạn lô 500 sự kiện, 413 thì chia đôi.
+- **Congestion control** `[3-119]`…`[3-122]`: lô sự kiện 500 bản ghi ≈ 60 KB JSON → gzip ≈ 8–10 KB → **lọt trong cửa sổ khởi đầu** IW10 (10 × 1 460 B = 14.6 KB) → gửi trong **1 RTT**, không cần đợi slow start tăng cửa sổ. Đây là lý do chọn ngưỡng 500 và nén gzip.
+- **Nagle + delayed ACK**: ghi nhỏ liên tiếp có thể bị trễ ~40–200 ms. Với WS lệnh khẩn đặt `TCP_NODELAY` (websockets/uvicorn mặc định đã bật).
+- **RTT và timeout** `[3-86]`: `TimeoutInterval = EstimatedRTT + 4·DevRTT`. OGK đặt timeout ứng dụng cố định đủ rộng: connect 5 s, read 10 s, và *heartbeat bị coi là trễ* nếu > 3 × RTT trung bình → ghi metric.
+- **Fairness** `[3-138]`…: agent dùng TCP chuẩn, lưu lượng nhỏ → không ảnh hưởng mạng gia đình.
+
+### 7.4 Retry đúng cách — backoff lũy thừa có jitter
+
+```python
+def backoff(attempt: int, base: float = 1.0, cap: float = 30.0) -> float:
+    """Full jitter: tránh mọi agent reconnect cùng lúc sau sự cố server (thundering herd)."""
+    return random.uniform(0, min(cap, base * 2**attempt))
+```
+
+Liên hệ: giống tinh thần **AIMD**/tránh tắc nghẽn `[3-122]` và backoff ngẫu nhiên của CSMA `[7-62]` — giảm va chạm bằng ngẫu nhiên hóa.
+
+## 8. Tầng mạng — IP, NAT, DHCP, IPv6, firewall
+
+### 8.1 Địa chỉ hóa trong lab
+
+```
+Mạng gia đình/lab: 192.168.1.0/24   (địa chỉ private RFC 1918) [4-44]…[4-50]
+  192.168.1.1    Router (gateway, DHCP server, DNS forwarder, NAT)
+  192.168.1.10   OGK server (DHCP reservation theo MAC → IP cố định)
+  192.168.1.23   Laptop của trẻ (DHCP)
+  192.168.1.40   Điện thoại phụ huynh (Wi-Fi) — hoặc qua 4G từ Internet nếu server ở VPS
+```
+
+Subnet `/24`: 3 thiết bị cùng **một subnet** `[4-47]` → gói tin agent→server **không qua router** (gửi trực tiếp tới MAC server sau ARP). Nếu server ở VPS: đi qua router nhà → ISP → nhiều AS (định tuyến BGP liên miền, OSPF trong miền — Chương 5), RTT 20–80 ms.
+
+### 8.2 NAT — vì sao agent phải chủ động kết nối
+
+Router nhà dùng **NAT** `[4-64]`…`[4-68]`: mọi máy trong nhà ra Internet bằng 1 IP công cộng.
+
+```
+Bảng dịch NAT (khi server ở VPS 203.0.113.50)
+WAN side                          LAN side
+113.161.x.y : 62001   ←→   192.168.1.23 : 51544   (kết nối REST)
+113.161.x.y : 62002   ←→   192.168.1.23 : 51545   (kết nối WebSocket)
+```
+
+- Gói từ ngoài vào chỉ đi được nếu **đã có ánh xạ** (do bên trong tạo ra). Server không thể "gọi" vào laptop → **agent phải mở kết nối trước và giữ nó** (WebSocket) → server đẩy lệnh qua kết nối đó. Đây là pattern "outbound-only" dùng trong mọi hệ thống quản lý thiết bị thật (MDM, push notification).
+- Ánh xạ hết hạn khi nhàn rỗi → **ping 25 s** (§4.4).
+- NAT gây tranh cãi vì can thiệp số hiệu cổng (tầng 4) dù là thiết bị tầng 3 `[4-68]` — một ví dụ "vi phạm phân tầng" thực tế.
+
+### 8.3 DHCP và cấu hình DNS
+
+Khi laptop vào mạng, **DHCP DORA** (Discover → Offer → Request → ACK) `[4-52]`…`[4-57]` cấp: IP, mask, gateway **và DNS server** (option 6). Mặc định DNS = router → trẻ đi thẳng ra ngoài. OGK:
+
+- Đặt DNS **tĩnh** = `127.0.0.1` / `::1` trên mọi adapter (giữ IP động từ DHCP): `Set-DnsClientServerAddress -InterfaceIndex N -ServerAddresses 127.0.0.1,::1`.
+- Đọc lại DNS do DHCP cấp (`GetAdaptersAddresses`) làm **upstream** cho DnsGuard → không cần cấu hình tay, hoạt động ở cả nhà lẫn trường.
+- Server nên có **DHCP reservation** để IP không đổi; agent truy cập bằng tên (`ogk.lan`) — DnsGuard luôn cho phép tên server (NT6-like allowlist).
+
+### 8.4 IPv6
+
+Nhiều nhà mạng Việt Nam đã cấp IPv6. Máy dual-stack nhận DNS IPv6 qua RA (RDNSS) hoặc DHCPv6 → **bỏ qua hoàn toàn** bộ lọc nếu chỉ cấu hình IPv4. Đã xử lý ở §5.7. Datagram IPv6 `[4-70]` header cố định 40 B, không phân mảnh tại router → PMTUD càng quan trọng.
+
+### 8.5 Định dạng IPv4 và các trường liên quan
+
+`[4-43]`: OGK quan tâm **Protocol** (6 = TCP, 17 = UDP — firewall dựa vào đây), **TTL** (traceroute để chẩn đoán đường tới VPS), **Total length / DF** (tránh phân mảnh DNS), **Header checksum** (chỉ bảo vệ header; dữ liệu do TCP/TLS lo).
+
+### 8.6 Firewall host — "match + action"
+
+Windows Defender Firewall (dựa trên Windows Filtering Platform) hoạt động theo mô hình **match + action** giống *generalized forwarding* `[4-80]`…`[4-87]` (OpenFlow: khớp trường header → hành động, có bộ đếm thống kê). OGK cần các luật:
+
+| # | Match | Action | Mục đích |
+|---|-------|--------|---------|
+| 1 | Outbound, UDP/TCP remote port 53 + 853, **app ≠ ogk-service.exe** | Block | Chặn app hard-code DNS (`8.8.8.8`) và DNS-over-TLS |
+| 2 | Outbound, TCP 443 tới IP endpoint DoH đã biết | Block | Chặn DoH |
+| 3 | Inbound mọi cổng tới ogk-service | Block | Service không nghe gì ra LAN (chỉ loopback) |
+
+**Bẫy thường gặp:** trong Windows Defender Firewall, khi một gói khớp cả luật *Allow* lẫn *Block* thì **Block thắng** (khác với ACL "khớp đầu tiên" của router hay OpenFlow "ưu tiên cao nhất thắng" `[4-81]`). Vì vậy không thể viết "Allow cho service + Block cho tất cả" bằng 2 luật thường. Hai cách làm đúng:
+
+- **WFP (Windows Filtering Platform) trực tiếp**: tạo sub-layer riêng của OGK với 2 filter có *trọng số* — `PERMIT` khi `FWPM_CONDITION_ALE_APP_ID = ogk-service.exe` (trọng số cao) và `BLOCK` khi remote port ∈ {53, 853} (trọng số thấp). Đây chính là match+action có độ ưu tiên.
+- **Đơn giản hơn cho đồ án**: luật Block với `-Program` cho từng trình duyệt/ứng dụng phổ biến (chrome.exe, msedge.exe, firefox.exe, nslookup.exe…) — kém toàn diện hơn, phải ghi rõ hạn chế trong báo cáo.
+
+Kiểm chứng trên VM: `nslookup example.com 8.8.8.8` phải thất bại, còn `nslookup example.com 127.0.0.1` thành công.
+
+### 8.7 ICMP và chẩn đoán
+
+`ping`, `tracert`, `Test-NetConnection ogk.lan -Port 443` là bộ công cụ đầu tiên khi agent báo offline. Trong báo cáo nên có ảnh `tracert` tới VPS và giải thích từng hop (TTL hết hạn → ICMP Time Exceeded).
+
+### 8.8 Quản lý mạng
+
+Chương 5 nói về SNMP/NETCONF `[5-107]`…`[5-109]` — giao thức quản lý thiết bị mạng. OGK có "phiên bản ứng dụng" của ý tưởng này: **heartbeat** ≈ SNMP *trap/poll* trạng thái, `/metrics` ≈ MIB đọc chỉ số, **policy đã ký có version** ≈ cấu hình khai báo kiểu NETCONF/YANG (đẩy cấu hình mong muốn, thiết bị tự hội tụ). Đây là cách so sánh rất "ăn điểm" khi vấn đáp.
+
+## 9. Tầng liên kết và vật lý — Ethernet, ARP, Wi-Fi
+
+### 9.1 Ethernet và ARP
+
+Khung Ethernet `[6-57]`, `[6-58]`: preamble 8 B, MAC đích 6, MAC nguồn 6, EtherType 2 (0x0800 IPv4, 0x86DD IPv6, 0x0806 ARP), payload 46–1 500, CRC 4.
+
+Lần đầu agent gửi tới `192.168.1.10`, nó cần MAC của server → **ARP** `[6-44]`…`[6-47]`:
+
+```
+Who has 192.168.1.10? Tell 192.168.1.23     (broadcast ff:ff:ff:ff:ff:ff)
+192.168.1.10 is at 3c:52:82:aa:bb:cc        (unicast)
+```
+
+Nếu server ở VPS: agent ARP **gateway** 192.168.1.1, không phải server — vì đích nằm ngoài subnet.
+
+Switch tự học MAC → cổng, không cần cấu hình `[6-66]`…`[6-68]`. Ở phòng lab có thể đặt máy trẻ vào **VLAN** riêng `[6-75]`…`[6-80]` để mô phỏng mạng trường.
+
+### 9.2 ARP spoofing và vì sao TLS pinning quan trọng
+
+ARP không xác thực → máy khác trong LAN (vd laptop anh trai) có thể "đầu độc ARP", tự nhận là 192.168.1.10 và chặn giữa (MITM) — chính là "packet interception/sniffing" và "IP spoofing" ở `[1-62]`, `[1-63]`. Tầng 2 không tự bảo vệ được; **TLS + ghim SPKI ở tầng trên** làm kẻ tấn công không đọc (C) và không sửa (I) được gì; tệ nhất chỉ làm mất kết nối (A) → agent chuyển sang offline có kiểm soát.
+
+### 9.3 Wi-Fi 802.11
+
+- **CSMA/CA** `[7-59]`…`[7-62]`: không phát hiện va chạm được như Ethernet, dùng backoff ngẫu nhiên + ACK tầng liên kết; RTS/CTS giải quyết "hidden terminal". Hệ quả cho OGK: độ trễ Wi-Fi **dao động** (jitter) vài–vài chục ms; vẫn rất xa ngưỡng 5 s.
+- **Khung 802.11 có 3–4 địa chỉ** `[7-71]`, `[7-72]`: AP chuyển khung không dây thành khung Ethernet ra router.
+- **Association / scanning** `[7-100]`: khi laptop chuyển AP hoặc ngủ dậy, có thể nhận IP mới → kết nối TCP cũ "chết" mà không có FIN → chỉ ping tầng ứng dụng mới phát hiện → reconnect. Agent lắng nghe sự kiện đổi mạng (`NotifyIpInterfaceChange`) để reconnect ngay thay vì chờ timeout.
+- **WPA2/WPA3** mã hóa *từng chặng* (laptop ↔ AP). Từ AP trở đi là dạng rõ → vẫn cần TLS *đầu-cuối*. Hai lớp bảo vệ độc lập — "defense in depth".
+
+### 9.4 Phát hiện lỗi ở mỗi tầng
+
+| Tầng | Cơ chế | Phát hiện được | Không chống được |
+|------|--------|---------------|------------------|
+| Liên kết | CRC-32 (FCS) | Lỗi bit ngẫu nhiên trên 1 chặng | Sửa có chủ đích (kẻ tấn công tính lại CRC) |
+| Mạng | IPv4 header checksum | Lỗi header | Payload |
+| Giao vận | Internet checksum 16 bit `[3-36]` | Một số lỗi | Nhiều lỗi bù trừ nhau `[3-37]` — "weak protection!" |
+| TLS | AEAD tag 128 bit (GCM/Poly1305) | **Mọi thay đổi**, kể cả cố ý | — |
+| Ứng dụng | **Chữ ký Ed25519** trên policy/lệnh | Sửa đổi ở server bị xâm nhập DB, file cache trên máy trẻ | — |
+
+→ Bài học: *checksum* chống **lỗi**, *MAC/chữ ký* chống **kẻ tấn công**. Đây là cầu nối giữa môn Mạng và chữ **I** trong CIA.
+
+## 10. "A day in the life" của OGK + ngân sách độ trễ, băng thông
+
+Lấy cảm hứng từ `[6-100]`…`[6-107]` và `[7-74]`.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant L as Laptop trẻ
+  participant R as Router 192.168.1.1
+  participant S as Server 192.168.1.10
+  L->>R: DHCP Discover/Request (UDP 68→67, broadcast)
+  R-->>L: DHCP Offer/ACK: IP .23, GW .1, DNS .1
+  Note over L: ogk-service khởi động: DNS adapter = 127.0.0.1, upstream = .1
+  L->>L: Resolve "ogk.lan" qua DnsGuard (loopback, không ra dây)
+  L->>R: DnsGuard → UDP 53 query ogk.lan
+  R-->>L: A 192.168.1.10
+  L->>S: ARP who-has .10 (broadcast) → reply MAC
+  L->>S: TCP SYN :443 → SYN-ACK → ACK (1 RTT)
+  L->>S: TLS 1.3 ClientHello → ServerHello… Finished (1 RTT), pin SPKI OK
+  L->>S: HTTP/2 POST /heartbeat
+  S-->>L: 200 {latest_policy_version}
+  L->>S: TCP + TLS (ALPN http/1.1) + GET /ws/agent Upgrade
+  S-->>L: 101 Switching Protocols
+  loop mỗi 25 s
+    L->>S: WS ping (6 B)
+    S-->>L: WS pong
+  end
+  Note over S: Phụ huynh bấm "Khóa ngay"
+  S-->>L: WS text frame {kind: lock, sig}
+  L->>L: verify Ed25519 → IPC → tray LockWorkStation()
+  L->>S: HTTP/2 POST /commands/{id}/ack
+```
+
+### 10.1 Ngân sách độ trễ lệnh khẩn (yêu cầu ≤ 5 s)
+
+Độ trễ nút = xử lý + hàng đợi + truyền + lan truyền `[1-47]`…`[1-49]`.
+
+| Chặng | Ước tính LAN | Ước tính VPS | Ghi chú |
+|-------|-------------|--------------|---------|
+| Điện thoại → server (POST, kết nối có sẵn) | 5–30 ms (Wi-Fi) | 30–100 ms (4G) | |
+| Server xử lý: auth, CSRF, ghi DB + audit, ký Ed25519 | 2–10 ms | 2–10 ms | Ký Ed25519 ~ 50 µs |
+| Server → agent qua WS | ½ RTT ≈ 1–5 ms | 10–40 ms | Không bắt tay, kết nối sẵn |
+| Agent: verify chữ ký, IPC named pipe | < 2 ms | < 2 ms | |
+| Tray: `LockWorkStation()` | 50–300 ms | 50–300 ms | Hiệu ứng của Windows |
+| **Tổng điển hình** | **≈ 0.1–0.4 s** | **≈ 0.2–0.5 s** | ≪ 5 s |
+| Trường hợp xấu: WS đang đứt | ≤ 10 s (heartbeat nhanh 10 s) | | Ghi nhận trung thực trong báo cáo; giảm xác suất bằng ping 25 s + reconnect nhanh khi đổi mạng |
+
+**Tính thử (để vấn đáp):** gói 400 B trên Wi-Fi 100 Mbps: d_trans = 400 × 8 / 10⁸ = **32 µs**; khoảng cách 10 m: d_prop = 10 / (2×10⁸) = **0.05 µs** → trong LAN, độ trễ do **xử lý phần mềm** chiếm gần hết, không phải đường truyền.
+
+### 10.2 Ngân sách chính sách (≤ 60 s)
+
+1. Phụ huynh lưu → server đẩy WS `refresh_policy` (nudge) → agent `GET /policy` ngay → **thường < 1 s**.
+2. Dự phòng khi WS đứt: heartbeat với chu kỳ **55 s ± 5 s** (danh nghĩa "60 s" nhưng luôn ≤ 60) → độ trễ tệ nhất ≤ 60 s + 1 RTT.
+
+### 10.3 Ngân sách băng thông một ngày (máy dùng 24 h, trường hợp xấu nhất)
+
+| Hạng mục | Tính | MB/ngày |
+|---------|------|---------|
+| Heartbeat | 1 440–1 570 × ~0.9 KB | 1.3–1.4 |
+| WS ping/pong | 3 456 × ~0.22 KB | 0.75 |
+| Events (đã gom) | ~300 sự kiện × ~120 B, gzip | < 0.05 |
+| Policy (khi đổi) | vài lần × 5 KB | < 0.05 |
+| DNS upstream | Có cũng như không có OGK (cache còn giảm bớt) | — |
+| **Tổng** | | **≈ 2.2 MB** (< 3 MB mục tiêu G6) |
+
+Muốn giảm thêm: tăng ping lên 45 s nếu router cho phép, hoặc chỉ mở WS khi máy có người dùng.
+
+### 10.4 Tài nguyên máy trẻ
+
+| Kỹ thuật | Tiết kiệm |
+|---------|-----------|
+| WMI event thay vì quét tiến trình mỗi giây | CPU rảnh ≈ 0 |
+| Cache SHA-256 theo `(path, size, mtime)` | Không băm lại file 100 MB mỗi lần mở game |
+| DNS cache TTL trong DnsGuard | Giảm truy vấn upstream 60–80% |
+| asyncio một luồng chính + 1 luồng WMI | Ít luồng, ít RAM |
+| SQLite WAL, ghi theo lô mỗi 5 s | Ít I/O ổ đĩa |
+| Tick đếm giờ 1 Hz bằng `monotonic()` | Không tốn CPU, không bị chỉnh giờ |
+
+## 11. Bài lab Wireshark
+
+> Chỉ thực hiện trên máy của nhóm trong phòng lab. Không bắt gói trên mạng của người khác.
+
+| Lab | Bắt ở đâu | Filter | Câu hỏi phải trả lời |
+|-----|-----------|--------|----------------------|
+| L1 DNS loopback | Npcap Loopback Adapter | `udp.port == 53 && ip.addr == 127.0.0.1` | Chỉ ra ID, cờ RD/RA, con trỏ nén `c0 0c`, TTL 60 của phản hồi chặn |
+| L2 DNS upstream | Wi-Fi/Ethernet | `dns && !(ip.addr == 127.0.0.1)` | Cổng nguồn có ngẫu nhiên không? Có thấy truy vấn của trẻ ra ngoài dạng rõ không (→ lý do DoT) |
+| L3 SafeSearch | Loopback | `dns.qry.name contains "google"` | Thấy CNAME `forcesafesearch.google.com`? |
+| L4 TCP + TLS | Ethernet | `tcp.port == 443 && ip.addr == 192.168.1.10` | Đếm RTT của SYN/SYN-ACK; tìm ClientHello: SNI, ALPN, key_share |
+| L5 Giải mã TLS (chỉ lab) | Ethernet | như L4 | Đặt `SSLKEYLOGFILE` cho agent bản dev → Wireshark *(Preferences → TLS → (Pre)-Master-Secret log)* → thấy HTTP/2 HEADERS/DATA, HPACK |
+| L6 WebSocket | Ethernet | `websocket` (sau khi giải mã) | Tìm frame `101`, opcode ping 0x9/pong 0xA, bit MASK |
+| L7 Keep-alive vs không | Ethernet | `tcp.flags.syn == 1` | Chạy 10 phút ở 2 chế độ, so số SYN và tổng byte (Statistics → Conversations) |
+| L8 ARP | Ethernet | `arp` | Xóa ARP cache (`arp -d *`), quan sát request broadcast/reply |
+| L9 DoH bị chặn | Ethernet | `tls.handshake.extensions_server_name contains "dns"` | Có ClientHello tới `cloudflare-dns.com` nào lọt không? |
+| L10 Offline/online | Ethernet | `http2 && frame contains "events"` | Rút mạng 5 phút, cắm lại: lô sự kiện gửi mấy request, kích thước, có gửi trùng không |
+
+Code bật keylog **chỉ khi** biến môi trường `OGK_DEV=1` (và bản release bị build loại bỏ):
+
+```python
+ctx = ssl.create_default_context(cafile=OGK_CA_PATH)
+if settings.dev and (path := os.getenv("SSLKEYLOGFILE")):
+    ctx.keylog_filename = path
+```
+
+## 12. Bảng tổng hợp
+
+| Tính năng | Tầng chính | Giao thức / cơ chế | Slide tham chiếu |
+|-----------|-----------|--------------------|------------------|
+| F1 Đếm giờ, lịch | Ứng dụng (host) | Đồng hồ đơn điệu, giờ server qua heartbeat | `[1-47]` (độ trễ), `[3-86]` (timeout) |
+| F2.1–2 Chặn ứng dụng | Host (không mạng) | WMI, SHA-256 | — |
+| F2.3 Lọc web | 7 + 4 + 3 | DNS forwarder, UDP/TCP 53, firewall | `[2-68]`…`[2-83]`, `[3-21]`, `[3-27]`…`[3-37]` |
+| F2.5 SafeSearch | 7 | CNAME tổng hợp | `[2-79]` (RR types) |
+| F2.6 Chống DoH | 7 + 3 | Canary, policy, firewall | `[2-16]`, `[4-88]` |
+| F3 Sự kiện | 7 + 4 | HTTP/2 POST lô gzip, idempotency | `[2-49]`, `[3-119]` (IW) |
+| F4 Heartbeat | 7 + 4 | Persistent HTTP, ETag/304 | `[2-25]`, `[2-48]` |
+| F4 Lệnh khẩn | 7 + 4 + 3 | WebSocket, ping, NAT traversal | `[4-64]`…`[4-68]`, `[3-104]` |
+| F4 Ghép đôi | 7 | REST + token | `[2-32]` |
+| F5 Kênh truyền | 5/6 (TLS) | TLS 1.3, ALPN, SNI, pinning | `[2-16]`, `[2-56]`, `[1-60]`…`[1-64]` |
+| F5 Phiên | 7 | Cookie HttpOnly/Secure/SameSite | `[2-32]`…`[2-41]` |
+| Mạng lab | 3 + 2 | DHCP, ARP, subnet, IPv6 | `[4-44]`…`[4-57]`, `[4-70]`, `[6-44]`…`[6-47]` |
+| Wi-Fi | 2 + 1 | CSMA/CA, association | `[7-59]`…`[7-74]`, `[7-100]` |
+| Quản lý | 7 | heartbeat/metrics ~ SNMP | `[5-107]`…`[5-109]` |

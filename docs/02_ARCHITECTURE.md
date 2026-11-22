@@ -1,0 +1,578 @@
+# 02 — Kiến trúc phần mềm
+
+> Tài liệu trả lời **"xây như thế nào"**. Mỗi lựa chọn lớn có ADR trong [`adr/`](adr/). Nguyên tắc chủ đạo: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** để (1) test được toàn bộ logic trên Linux/CI mà không cần Windows, (2) thay module (DB, UI, cơ chế chặn) không đụng tới nghiệp vụ, (3) thêm tính năng bằng cách *thêm lớp mới* thay vì *sửa lớp cũ*.
+
+---
+
+## 1. Bức tranh tổng thể (C4 – mức Container)
+
+```mermaid
+flowchart LR
+  subgraph Child["Máy của trẻ — Windows 10/11"]
+    direction TB
+    SVC["ogk-service<br/>(Windows Service, LocalSystem, Session 0)<br/>Python 3.12 + asyncio"]
+    TRAY["ogk-tray<br/>(PySide6, phiên người dùng)"]
+    DB1[("agent.db<br/>SQLite WAL<br/>C:\ProgramData\OGK")]
+    SVC <-- "Named pipe \\.\pipe\ogk<br/>JSON + length-prefix" --> TRAY
+    SVC --- DB1
+  end
+  subgraph Server["Máy chủ — LAN/VPS"]
+    direction TB
+    CADDY["Caddy :443<br/>TLS 1.3, HTTP/2, HSTS"]
+    API["ogk-server<br/>FastAPI + Uvicorn :8000 (127.0.0.1)"]
+    WRK["Workers (asyncio tasks)<br/>retention, rollup"]
+    DB2[("ogk.db SQLite WAL<br/>→ PostgreSQL khi scale")]
+    CADDY --> API --> DB2
+    WRK --> DB2
+  end
+  Parent["Trình duyệt phụ huynh<br/>(Dashboard HTMX)"] -- "HTTPS" --> CADDY
+  SVC -- "HTTPS (REST) keep-alive<br/>heartbeat 60 s, events batch" --> CADDY
+  SVC -- "WSS /ws/agent<br/>lệnh khẩn, ping 25 s" --> CADDY
+  SVC -- "DNS UDP/TCP 53<br/>(chỉ service được phép)" --> UP["DNS resolver upstream<br/>(router / ISP)"]
+```
+
+**Vì sao chia thành 2 tiến trình ở máy trẻ?** Windows tách dịch vụ vào **Session 0** (Session 0 Isolation từ Vista): service *không thể* hiện cửa sổ, không gọi được `GetLastInputInfo` của người dùng, không gọi `LockWorkStation` thay người dùng. Vì vậy:
+
+| Việc | Ai làm | Lý do |
+|------|--------|-------|
+| Đếm giờ, quyết định khóa, chặn app, DNS, đồng bộ server | **Service** (SYSTEM) | Trẻ không kill được (không phải Admin) |
+| Hiện đồng hồ, toast, cửa sổ lý do, nút xin giờ, đo idle, gọi `LockWorkStation` | **Tray** (quyền user) | Chỉ tiến trình trong phiên người dùng mới làm được |
+| Trẻ kill tray? | Service phát hiện mất kết nối pipe → khởi động lại tray bằng `CreateProcessAsUser` (token từ `WTSQueryUserToken`) → 3 lần thất bại → `SUSPENDED_NO_UI` (NT1: không có icon thì không cưỡng chế) và báo phụ huynh | Minh bạch, không "ẩn" |
+
+## 2. Lựa chọn công nghệ (giữ, thay thế, lý do)
+
+| Thành phần | Bản gốc | **Chọn** | Phương án khác | Lý do chọn |
+|-----------|---------|----------|---------------|-----------|
+| Ngôn ngữ | Python 3.11+ | **Python 3.12** | 3.13 | 3.12 ổn định với pywin32/PySide6/PyInstaller; asyncio TaskGroup |
+| Quản lý gói | pip | **uv** (workspace) | Poetry | Nhanh, lockfile, monorepo nhiều package |
+| Web framework | FastAPI | **FastAPI** + Pydantic v2 | Litestar | Chuẩn OpenAPI, WebSocket sẵn, async |
+| ASGI server | Uvicorn | **Uvicorn** (`--workers 1`, `uvloop`, `httptools`) | Granian | Đơn giản; 1 worker vì WebSocket registry nằm trong RAM (xem §6.4) |
+| TLS / reverse proxy | Uvicorn TLS | **Caddy 2** | nginx | TLS 1.3 mặc định, HTTP/2 + HTTP/3, CA nội bộ `tls internal`, cấu hình 10 dòng |
+| ORM | SQLAlchemy | **SQLAlchemy 2.0 (async) + Alembic** | SQLModel | Migrations; đổi sang PostgreSQL chỉ đổi URL |
+| CSDL | SQLite | **SQLite WAL** (lab) → PostgreSQL (prod) | — | WAL cho phép đọc song song khi ghi |
+| Băm mật khẩu | passlib | **argon2-cffi** (Argon2id) | pwdlib | passlib bỏ bảo trì, lỗi với bcrypt ≥ 4.1 / Python 3.13 |
+| Ký chính sách | HMAC | **Ed25519** (`cryptography`) | HMAC-SHA256 | Agent chỉ có public key → không giả được ([ADR-0002](adr/0002-ed25519-policy-signing.md)) |
+| Token | JWT | **PASETO v4.local** hoặc JWT EdDSA (`pyjwt`) | — | Dùng JWT EdDSA cho quen thuộc; `aud`, `exp`, `jti` bắt buộc |
+| Mã hóa trường | AES-GCM | **AES-256-GCM** (`cryptography`) | — | AEAD: vừa bảo mật vừa toàn vẹn |
+| Rate limit | — | **Token bucket tự viết** trong middleware (hoặc `slowapi`) | Caddy rate-limit plugin | Không phụ thuộc Redis |
+| TOTP | — | **pyotp** | — | Điểm cộng F5 |
+| HTTP client (agent) | requests | **httpx** (HTTP/2, keep-alive, pinning qua `ssl.SSLContext`) | aiohttp | Async, HTTP/2, timeout chi tiết |
+| WebSocket client | — | **websockets** ≥ 13 | — | Ping/pong tự động, backoff |
+| DNS | — | **dnslib** (parse/build) + asyncio UDP/TCP server | dnspython | dnslib nhẹ, có sẵn cấu trúc RR để dựng phản hồi |
+| Theo dõi tiến trình | psutil | **WMI `Win32_ProcessStartTrace`** (pywin32 COM) + psutil fallback | ETW (`pywintrace`) | Event-driven, CPU ≈ 0; ETW mạnh hơn nhưng phức tạp |
+| Windows service | pywin32 | **pywin32** `win32serviceutil` | NSSM | Nhận `SESSIONCHANGE`, `POWEREVENT` từ SCM |
+| Tray UI | — | **PySide6** (`QSystemTrayIcon`, QML nhẹ) | pystray + Tk (nhẹ hơn ~50 MB) | UI thân thiện trẻ em, animation, i18n |
+| Dashboard | Jinja2 + HTMX | **Jinja2 + HTMX + Alpine.js + Chart.js**, CSS Pico/Tailwind CDN | React | Không build step, nhẹ trên điện thoại |
+| Log | logging | **structlog** (JSON) | loguru | Log có cấu trúc, lọc PII tập trung |
+| Đa ngôn ngữ | — | **Catalog JSON dùng chung + Babel (CLDR)** | gettext `.po` + Qt `.ts` | Một nguồn chuỗi cho tray + dashboard, đổi lúc chạy ([ADR-0005](adr/0005-i18n-json-catalog-babel.md), [08](08_I18N.md)) |
+| Đóng gói agent | — | **PyInstaller** onedir + **Inno Setup** installer | Nuitka | Installer tạo service, ACL, firewall rule |
+| Test | — | **pytest, pytest-asyncio, hypothesis, respx, dnspython (client test)** | — | Property-based test cho lịch 7×48 |
+| Chất lượng | — | **ruff, mypy --strict (domain), pre-commit, GitHub Actions** | — | CI chạy cả `ubuntu-latest` và `windows-latest` |
+
+## 3. Cấu trúc kho mã (monorepo, uv workspace)
+
+```
+ogk/
+├── pyproject.toml                  # [tool.uv.workspace] members = ["packages/*", "apps/*"]
+├── CLAUDE.md, .claude/             # Cấu hình Claude Code
+├── packages/
+│   └── ogk_core/                   # ★ Thuần Python, KHÔNG import Windows/FastAPI
+│       ├── domain/                 # Entity, Value Object, quy tắc nghiệp vụ
+│       │   ├── policy.py           # Policy, AppRule, DomainRule, Schedule(7x48), Budget
+│       │   ├── events.py           # UsageEvent (7 trường), EventType (enum)
+│       │   ├── screen_time.py      # UsageMeter, SessionState (State pattern)
+│       │   ├── domain_matcher.py   # Trie hậu tố cho *.example.com
+│       │   └── clock.py            # Port Clock (monotonic + trusted wall time)
+│       ├── protocol/               # DTO dùng chung agent ↔ server (Pydantic, extra="forbid")
+│       │   ├── messages.py         # Heartbeat, EventBatch, Command, Ack
+│       │   └── canonical.py        # RFC 8785 JSON canonicalization
+│       ├── crypto/                 # sign/verify Ed25519, AES-GCM helpers
+│       ├── i18n/                   # Translator (Observer), negotiate(), render_decision(), Babel formatting
+│       └── locales/                # vi.json (nguồn chuẩn), en.json
+├── apps/
+│   ├── server/
+│   │   ├── ogk_server/
+│   │   │   ├── api/                # FastAPI routers (adapter "driving")
+│   │   │   ├── web/                # Dashboard (Jinja2 templates, HTMX partials)
+│   │   │   ├── application/        # Use cases: PublishPolicy, IngestEvents, ApproveRequest…
+│   │   │   ├── infra/              # SQLAlchemy repos, WS hub, rate limiter, mailer(off)
+│   │   │   ├── workers/            # retention purge, daily rollup
+│   │   │   └── main.py             # composition root (DI)
+│   │   ├── migrations/             # Alembic
+│   │   └── tests/
+│   └── agent/
+│       ├── ogk_agent/
+│       │   ├── service/            # Windows service host, supervisor
+│       │   ├── modules/            # Mỗi module = 1 lớp Module (xem §4.3)
+│       │   │   ├── policy_engine.py
+│       │   │   ├── screen_time.py
+│       │   │   ├── app_guard.py
+│       │   │   ├── dns_guard/      # server.py, pipeline.py, filters/*.py, upstream.py
+│       │   │   ├── sync_client.py  # REST + outbox
+│       │   │   └── command_channel.py  # WebSocket
+│       │   ├── platform/           # ★ Adapter Windows (win32, WMI, DPAPI, firewall)
+│       │   │   ├── windows/…
+│       │   │   └── fake/…          # Adapter giả để test trên Linux
+│       │   ├── ipc/                # named pipe server/client, framing
+│       │   └── store/              # SQLite local (policy cache, outbox)
+│       ├── tray/                   # PySide6 app (chỉ UI + IPC client)
+│       ├── installer/              # Inno Setup script, firewall/ACL scripts
+│       └── tests/
+├── data/
+│   ├── categories.csv              # ≥ 200 mục, 6 nhóm
+│   ├── test_domains.csv            # 50 + 20 miền theo phụ lục
+│   └── nt6_allowlist.json          # Miễn chặn vĩnh viễn (ký cùng bản phát hành)
+├── tools/                          # latency_probe.py, clock_tamper_test.ps1, pcap labs
+├── docs/                           # Tài liệu này
+└── .github/workflows/ci.yml
+```
+
+**Ai giữ thư mục nào:** xem [`10_ASSIGNMENTS.md §1`](10_ASSIGNMENTS.md) (Client / Server / UI). Cây thư mục thực tế trong repo có thêm `web/viewmodels.py` (hợp đồng B) và `protocol/ipc.py` (hợp đồng A).
+
+**Luật phụ thuộc (Dependency Rule):** `domain ← application ← adapters (api, infra, platform, ui)`. Mũi tên chỉ chiều *được phép import*. `ogk_core` không biết FastAPI, SQLAlchemy hay pywin32 tồn tại. Luật này được kiểm tra tự động bằng `import-linter` trong CI.
+
+## 4. Thiết kế OOP
+
+### 4.1 Domain model (dùng chung)
+
+```mermaid
+classDiagram
+  direction LR
+  class Policy {
+    +UUID policy_id
+    +int version
+    +datetime issued_at
+    +datetime expires_at
+    +Schedule weekday_schedule
+    +Schedule weekend_schedule
+    +Quota daily_quota
+    +list~Budget~ category_budgets
+    +list~AppRule~ app_rules
+    +list~DomainRule~ domain_rules
+    +SafeSearchMode safesearch
+    +evaluate_app(ProcessInfo) Decision
+    +evaluate_domain(str) Decision
+    +is_allowed_now(TrustedTime) bool
+  }
+  class Schedule {
+    -bytes bits  "336 bit = 42 byte"
+    +is_open(weekday, slot) bool
+    +next_change(TrustedTime) datetime
+  }
+  class Rule {
+    <<abstract>>
+    +str rule_id
+    +str set_by
+    +matches(subject) bool
+    +decision() Decision
+  }
+  class AppRule { +str exe_name +str sha256 +Category category }
+  class DomainRule { +str suffix +Category category }
+  class Decision {
+    <<value object>>
+    +Verdict verdict  "ALLOW|BLOCK|LIMIT"
+    +str reason_code
+    +str set_by
+    +str policy_id
+  }
+  class UsageEvent {
+    <<value object>>
+    +datetime ts
+    +UUID device_id
+    +UUID child_id
+    +EventType type
+    +str subject
+    +int duration_sec
+    +UUID policy_id
+  }
+  Rule <|-- AppRule
+  Rule <|-- DomainRule
+  Policy *-- Schedule
+  Policy *-- Rule
+  Policy ..> Decision
+```
+
+`Decision` luôn mang `reason_code` + `set_by` → đáp ứng **NT4** ngay ở tầng domain: *không thể* tạo quyết định chặn mà thiếu lý do.
+
+`Decision` **không chứa câu văn**, chỉ mã + tham số (`reason_code`, `category`, `minutes`). Tray/dashboard dịch tại chỗ theo ngôn ngữ của người xem bằng `render_decision()` — xem [08 §2](08_I18N.md). Nhờ vậy cùng một lần chặn hiển thị tiếng Việt cho trẻ và tiếng Anh cho phụ huynh (F6.3, F6.4).
+
+### 4.2 Bộ đếm giờ — State pattern
+
+```mermaid
+stateDiagram-v2
+  [*] --> Idle
+  Idle --> Active: có input & phiên mở khóa
+  Active --> Idle: không input > 300 s / khóa màn hình / sleep
+  Active --> Warning: còn ≤ 10/5/1 phút
+  Warning --> Grace: quota = 0
+  Grace --> Locked: sau 60 s
+  Locked --> Active: override_granted / sang ô lịch mở / ngày mới
+  Active --> Locked: lệnh khẩn "lock" / ô lịch đóng
+  Warning --> Active: được cộng giờ
+  Locked --> Locked: người dùng mở khóa → khóa lại ≤ 1 s
+```
+
+Mỗi trạng thái là một lớp con `SessionState` với `on_tick()`, `on_input()`, `on_command()`. Thêm trạng thái mới (vd `Homework` — chỉ mở app học tập) = thêm 1 lớp, không sửa `if/else` khổng lồ.
+
+### 4.3 Agent — Module + Event Bus (Observer) + Supervisor
+
+```python
+# ogk_agent/modules/base.py
+class Module(ABC):
+    """Mỗi chức năng của agent là một Module độc lập, giao tiếp qua EventBus."""
+
+    name: ClassVar[str]
+
+    def __init__(self, bus: EventBus, ctx: AgentContext) -> None: ...
+    @abstractmethod
+    async def start(self) -> None: ...  # đăng ký subscriber, mở socket…
+    @abstractmethod
+    async def stop(self) -> None: ...
+    async def health(self) -> HealthReport: ...  # supervisor gọi mỗi 5 s
+```
+
+| Module | Subscribe | Publish |
+|--------|-----------|---------|
+| `PolicyEngine` | `PolicyReceived` | `PolicyActivated`, `PolicyRejected` |
+| `ScreenTimeMeter` | `UserInput`, `SessionChanged`, `PowerEvent`, `CommandReceived`, `PolicyActivated` | `QuotaWarning`, `LockRequested`, `UsageEvent` |
+| `AppGuard` | `ProcessStarted`, `PolicyActivated` | `BlockedApp`, `UsageEvent` |
+| `DnsGuard` | `PolicyActivated` | `BlockedDomain`, `DomainSeen` |
+| `SyncClient` | `UsageEvent` (→ outbox) | `PolicyReceived`, `CommandReceived` |
+| `CommandChannel` (WS) | — | `CommandReceived` |
+| `TrayBridge` (IPC) | `QuotaWarning`, `Blocked*`, `LockRequested` | `UserInput`, `ChildRequest` |
+
+`Supervisor` khởi động module theo thứ tự phụ thuộc, gọi `health()` định kỳ, restart module chết với backoff — một module lỗi (vd WS) **không** kéo sập module khác (DNS vẫn chạy). Đây là cách đạt "ổn định" ở mức thiết kế.
+
+### 4.4 DNS — Chain of Responsibility
+
+```mermaid
+flowchart LR
+  Q[DNS query] --> V[ValidateFilter<br/>QDCOUNT=1, tên hợp lệ] --> N6[NT6AllowFilter<br/>miễn chặn tuyệt đối] --> DOH[DoHCanaryFilter<br/>use-application-dns.net → NXDOMAIN] --> SS[SafeSearchRewrite<br/>CNAME forcesafesearch] --> BL[PolicyDomainFilter<br/>trie hậu tố + nhóm] --> C[CacheFilter<br/>TTL] --> U[UpstreamResolver<br/>UDP→TCP khi TC=1]
+```
+
+```python
+class DnsFilter(ABC):
+    @abstractmethod
+    async def handle(self, q: DnsQuery, nxt: Callable[[DnsQuery], Awaitable[DnsAnswer]]) -> DnsAnswer: ...
+```
+
+Thêm bộ lọc (vd "giờ làm bài: chỉ miền giáo dục") = viết 1 lớp `HomeworkFilter` và đăng ký vào pipeline bằng cấu hình — **Open/Closed Principle**.
+
+### 4.5 Các pattern khác và vị trí sử dụng
+
+| Pattern | Ở đâu | Lợi ích |
+|---------|-------|---------|
+| **Repository** | `PolicyRepo`, `EventRepo`, `AuditRepo` (server); `OutboxRepo` (agent) | Đổi SQLite ↔ PostgreSQL; repo luôn nhận `owner_id` → chống IDOR ở tầng truy vấn |
+| **Command** | Lệnh từ xa `LockNow`, `Unlock`, `AddMinutes(15)`, `PurgeData`, `RefreshPolicy` | Mỗi lệnh có `cmd_id`, ký, ack, idempotent, audit |
+| **Strategy** | `OfflinePolicyStrategy` (Degraded-safe / FailOpen / FailClosed); `BlockResponseStrategy` (NXDOMAIN / 0.0.0.0) | Đổi quyết định §7 PDD bằng cấu hình |
+| **Adapter** | `platform/windows/*` vs `platform/fake/*` | Test toàn bộ agent trên Linux CI |
+| **Outbox** | Agent ghi sự kiện vào SQLite trước, gửi sau | Không mất dữ liệu khi offline |
+| **Unit of Work** | `async with uow:` ở server | Ghi policy + audit trong 1 transaction |
+| **Factory / Registry** | `RuleRegistry`, `CommandRegistry` | Thêm loại luật/lệnh không sửa switch-case |
+| **Facade** | `TrayBridge` che named pipe | UI không biết IPC |
+| **Observer (i18n)** | `Translator.on_change` → `retranslate()` của mọi cửa sổ tray; HTMX swap ở dashboard | Đổi ngôn ngữ lúc chạy không khởi động lại (F6.2) |
+| **Dependency Injection** | `main.py` composition root (thủ công hoặc `svcs`) | Mọi phụ thuộc truyền qua constructor → mock dễ |
+
+### 4.6 Ports (interface) quan trọng
+
+```python
+class Clock(Protocol):
+    def monotonic(self) -> float: ...  # không bị chỉnh, reset khi reboot
+    def trusted_now(self) -> datetime: ...  # giờ đã hiệu chỉnh theo server
+
+
+class ProcessMonitor(Protocol):
+    def events(self) -> AsyncIterator[ProcessInfo]: ...
+    def terminate(self, pid: int) -> bool: ...
+
+
+class SessionController(Protocol):  # do tray thực thi
+    async def lock(self, reason: Decision) -> None: ...
+    async def notify(self, msg: ChildMessage) -> None: ...
+
+
+class SystemDnsConfigurator(Protocol):
+    def point_all_adapters_to_loopback(self) -> None: ...  # IPv4 127.0.0.1 + IPv6 ::1
+    def restore(self) -> None: ...  # khi gỡ cài đặt
+
+
+class SecretStore(Protocol):  # DPAPI (agent) / env (server)
+    def get(self, key: str) -> bytes: ...
+```
+
+## 5. Mô hình dữ liệu (server)
+
+```mermaid
+erDiagram
+  PARENT ||--o{ CHILD : "có"
+  CHILD ||--o{ DEVICE : "dùng"
+  CHILD ||--o{ POLICY : "áp dụng"
+  DEVICE ||--o{ USAGE_EVENT : "gửi"
+  CHILD ||--o{ CHILD_REQUEST : "gửi"
+  DEVICE ||--o{ COMMAND : "nhận"
+  PARENT ||--o{ AUDIT_LOG : "thực hiện"
+  PARENT ||--o{ SESSION : "đăng nhập"
+  DEVICE ||--o{ REFRESH_TOKEN : "sở hữu"
+  CHILD ||--o{ DAILY_ROLLUP : "tổng hợp"
+
+  PARENT {
+    uuid id PK
+    text locale "vi|en"
+    text email_enc "AES-GCM"
+    text email_hash "HMAC tra cứu"
+    text pw_hash "argon2id"
+    text totp_secret_enc
+    int failed_logins
+    ts locked_until
+    text role
+  }
+  CHILD {
+    uuid id PK
+    uuid parent_id FK
+    text display_name_enc
+    int birth_year
+    text age_preset
+  }
+  DEVICE {
+    uuid id PK
+    uuid child_id FK
+    text fingerprint_hash
+    bytes agent_pubkey
+    text hostname_enc
+    ts last_seen
+    text status "active|revoked"
+  }
+  POLICY {
+    uuid id PK
+    uuid child_id FK
+    int version
+    json body
+    bytes signature
+    ts issued_at
+    ts expires_at
+    uuid created_by
+  }
+  USAGE_EVENT {
+    uuid eid PK "idempotency"
+    ts ts
+    uuid device_id FK
+    uuid child_id FK
+    text type
+    text subject
+    int duration_sec
+    uuid policy_id
+  }
+  CHILD_REQUEST {
+    uuid id PK
+    uuid child_id FK
+    text kind "more_time|wrong_block"
+    text subject
+    int minutes
+    text note
+    text status
+    ts created_at
+    ts decided_at
+  }
+  COMMAND {
+    uuid id PK
+    uuid device_id FK
+    text kind
+    json args
+    ts created_at
+    ts acked_at
+    text status
+  }
+  AUDIT_LOG {
+    int seq PK
+    ts ts
+    uuid actor_id
+    text actor_role
+    text ip
+    text action
+    text target
+    json old_value
+    json new_value
+    bytes prev_hash
+    bytes hash
+  }
+  SESSION {
+    text id_hash PK
+    uuid parent_id FK
+    ts expires_at
+    text csrf_secret
+  }
+  REFRESH_TOKEN {
+    text token_hash PK
+    uuid device_id FK
+    uuid family_id
+    ts expires_at
+    bool used
+  }
+  DAILY_ROLLUP {
+    uuid child_id
+    date day
+    text subject
+    text type
+    int total_sec
+    int count
+  }
+```
+
+Ghi chú thiết kế:
+
+- **`usage_event.eid`** là khóa idempotency (UUIDv7 do agent sinh, có thứ tự thời gian) với `UNIQUE` → `INSERT … ON CONFLICT DO NOTHING`. Đây là metadata vận chuyển, không phải dữ liệu cá nhân — giải thích trong `PRIVACY.md`.
+- **Chỉ mục:** `usage_event(child_id, ts)`, `daily_rollup(child_id, day)`; dashboard đọc từ `daily_rollup` (tính sẵn mỗi 5 phút) → nhanh, tiết kiệm.
+- **Audit append-only + hash chain:** `hash = SHA256(prev_hash || canonical(row))` — sửa 1 dòng giữa chừng sẽ làm đứt chuỗi → phát hiện (Integrity).
+- **Retention:** `DELETE FROM usage_event WHERE ts < now() - 90 days` chạy mỗi giờ theo lô 5 000 dòng (không khóa DB lâu); `daily_rollup` cũng 90 ngày.
+- **Xóa theo yêu cầu:** transaction xóa mọi bảng theo `child_id` + tạo `COMMAND(kind=purge)` cho mọi thiết bị của trẻ.
+
+## 6. Hợp đồng API (v1)
+
+Tiền tố `/api/v1`. Lỗi trả theo **RFC 9457 Problem Details** (`application/problem+json`). Mọi request agent mang `Authorization: Bearer <access>` và header `X-OGK-Agent: 1.0.0`.
+
+| Method | Path | Ai gọi | Mô tả | Mã trả |
+|--------|------|--------|-------|--------|
+| POST | `/auth/login` | Phụ huynh | Đăng nhập (+TOTP) → set cookie phiên | 200 / 401 / 423 (đang khóa) / 429 |
+| POST | `/auth/logout` | Phụ huynh | Hủy phiên server-side | 204 |
+| POST | `/enroll-codes` | Phụ huynh | Tạo mã 8 ký tự (Crockford Base32), hạn 10 phút | 201 |
+| POST | `/enroll` | Agent | Đổi mã lấy `device_id` + token | 201 / 410 (hết hạn) / 409 (đã dùng) |
+| POST | `/token/refresh` | Agent | Xoay vòng refresh token (phát hiện tái sử dụng → thu hồi cả họ) | 200 / 401 |
+| POST | `/heartbeat` | Agent | Trạng thái + `policy_version` → `latest_version`, `pending_commands`, `server_time` | 200 |
+| GET | `/policy` | Agent | Policy đã ký; hỗ trợ `If-None-Match` | 200 / 304 |
+| POST | `/events:batch` | Agent | ≤ 500 sự kiện, gzip; trả danh sách `eid` đã nhận | 200 / 413 / 422 |
+| POST | `/commands/{id}/ack` | Agent | Xác nhận đã thực thi | 204 |
+| POST | `/requests` | Agent (thay trẻ) | Xin giờ / báo chặn nhầm | 201 |
+| GET | `/children/{cid}/report?range=week` | Phụ huynh, child-view | Báo cáo (kiểm tra sở hữu) | 200 / 404 (không phải 403 — tránh lộ tồn tại) |
+| PUT | `/children/{cid}/policy` | Phụ huynh | Sửa → server tăng version, ký, audit, đẩy WS `refresh_policy` | 200 |
+| POST | `/devices/{did}/commands` | Phụ huynh | Lệnh khẩn | 202 |
+| GET | `/children/{cid}/audit` | Phụ huynh, child-view | Nhật ký thay đổi luật | 200 |
+| DELETE | `/children/{cid}/data` | Phụ huynh | Xóa toàn bộ dữ liệu của con | 202 |
+| WS | `/ws/agent` | Agent | Kênh lệnh khẩn (auth bằng access token trong subprotocol/header) | 101 |
+
+### 6.1 Ví dụ payload
+
+**Heartbeat request** (≈ 250 byte JSON):
+
+```json
+{
+  "device_id": "0192f0c4-7a1e-7c3b-9a55-1f2e3d4c5b6a",
+  "agent_version": "1.0.0",
+  "policy_version": 41,
+  "state": "ACTIVE",
+  "used_today_sec": 3120,
+  "budget_used": {"games": 1800},
+  "outbox_len": 0,
+  "mono_uptime_sec": 18234,
+  "wall_clock_skew_sec": -2,
+  "flags": []
+}
+```
+
+**Heartbeat response:**
+
+```json
+{"server_time": "2026-10-27T09:15:02Z", "latest_policy_version": 42,
+ "pending_commands": [], "next_heartbeat_sec": 60}
+```
+
+**Command (đẩy qua WS, có chữ ký):**
+
+```json
+{"cmd_id": "0192f0d1-…", "kind": "add_minutes", "args": {"minutes": 15},
+ "device_id": "0192f0c4-…", "issued_at": "2026-10-27T09:16:10Z",
+ "not_after": "2026-10-27T09:21:10Z", "sig": "base64(Ed25519)"}
+```
+
+Agent kiểm tra: chữ ký đúng, `device_id` của mình, `not_after` chưa qua (chống replay), `cmd_id` chưa thực thi (idempotent) → thực thi → `POST /commands/{id}/ack`.
+
+### 6.2 Định dạng chính sách đã ký
+
+```json
+{
+  "body": {
+    "policy_id": "0192…", "child_id": "0192…", "version": 42,
+    "issued_at": "2026-10-27T09:00:00Z", "expires_at": "2026-11-03T09:00:00Z",
+    "tz": "Asia/Ho_Chi_Minh",
+    "quota_min": {"weekday": 90, "weekend": 150},
+    "schedule": {"weekday": "base64(42 byte)", "weekend": "base64(42 byte)"},
+    "budgets": [{"category": "games", "minutes": 45}, {"category": "education", "minutes": null}],
+    "apps": [{"sha256": "ab12…", "name": "notepad.exe", "category": "tools", "verdict": "allow"}],
+    "domains": [{"suffix": "example-game.test", "category": "games", "verdict": "limit"}],
+    "category_verdicts": {"social": "block", "adult": "block", "uncategorized": "allow"},
+    "safesearch": "strict",
+    "set_by": {"display": "Mẹ", "at": "2026-10-12T20:31:00Z"}
+  },
+  "alg": "Ed25519",
+  "kid": "srv-2026-10",
+  "sig": "base64(sign(JCS(body)))"
+}
+```
+
+- **JCS (RFC 8785)** chuẩn hóa JSON trước khi ký → cùng nội dung = cùng byte, bất kể thứ tự khóa/khoảng trắng.
+- Agent từ chối nếu: chữ ký sai, `kid` không có trong bộ khóa ghim, `version ≤ version_hiện_tại` (chống **rollback**), `child_id` khác.
+- **Lịch 7×48 = 336 bit = 42 byte** — nhỏ, so sánh bằng phép bit, base64 chỉ 56 ký tự.
+
+## 7. Các luồng giao thức (đặc tả bắt buộc trong báo cáo)
+
+### 7.1 Ghép đôi
+
+1. Phụ huynh tạo mã: server sinh 40 bit ngẫu nhiên (`secrets`) → 8 ký tự Crockford Base32 (không nhầm 0/O, 1/I), lưu **băm** của mã, hạn 10 phút, 1 lần.
+2. Agent lần đầu: sinh cặp khóa Ed25519 của thiết bị (private key bảo vệ bằng DPAPI machine scope), gửi `{code, fingerprint_hash, agent_pubkey}`. Fingerprint = `SHA256(MachineGuid || salt_cài_đặt)` — không gửi MAC/serial thô (NT2).
+3. Server: kiểm tra mã (so sánh hằng thời gian), rate-limit 5 lần/phút/IP, tạo `device`, trả `device_id`, `access` (15 phút), `refresh` (30 ngày, xoay vòng), policy hiện hành, public key server. Ghi audit `consent_recorded`.
+
+### 7.2 Heartbeat 60 s và đồng bộ chính sách
+
+```mermaid
+sequenceDiagram
+  participant A as Agent
+  participant S as Server
+  loop mỗi 55 s ± 5 s (luôn ≤ 60 s)
+    A->>S: POST /heartbeat {policy_version: 41, …}
+    S-->>A: {latest_policy_version: 42, pending_commands: [...], server_time}
+    alt lệch version
+      A->>S: GET /policy  (If-None-Match: "v41")
+      S-->>A: 200 policy v42 (đã ký)
+      A->>A: verify → activate → publish PolicyActivated
+    end
+    opt outbox không rỗng
+      A->>S: POST /events:batch (gzip, ≤ 500)
+      S-->>A: {accepted: [eid…], duplicate: [eid…]}
+      A->>A: xóa các eid đã nhận khỏi outbox
+    end
+  end
+```
+
+Chu kỳ danh nghĩa "60 s" nhưng thực tế **55 ± 5 s** để độ trễ tệ nhất vẫn ≤ 60 s (F4.2). *Jitter* để nhiều thiết bị không gửi đồng loạt (tránh "thundering herd" — liên hệ congestion, slide 3-108).
+
+### 7.3 Lệnh khẩn qua WebSocket (≤ 5 s)
+
+Agent **chủ động** mở kết nối WSS tới server và giữ mở (server không thể chủ động kết nối vào máy trẻ vì máy trẻ nằm sau NAT — xem phân tích ở [`03 §6`](03_NETWORK_ANALYSIS.md)). Ping 25 s giữ ánh xạ NAT. Mất kết nối → reconnect backoff lũy thừa có jitter (1, 2, 4, … tối đa 30 s), đồng thời heartbeat giảm xuống 10 s cho tới khi WS lên lại → vẫn đảm bảo lệnh tới trong thời gian chấp nhận được.
+
+### 7.4 Ngoại tuyến và đồng bộ lô
+
+- Mọi sự kiện ghi vào `outbox` (SQLite, `synchronous=NORMAL` trong WAL) **trước** khi xử lý tiếp.
+- Khi có mạng: gửi theo lô theo thứ tự `eid` (UUIDv7 tăng dần). Server `ON CONFLICT(eid) DO NOTHING` → gửi lại bao nhiêu lần cũng không đếm trùng.
+- Giới hạn outbox 50 000 sự kiện (~ 5 MB); vượt → gộp `domain_query` theo giờ trước khi bỏ.
+
+### 7.5 Xóa dữ liệu
+
+`DELETE /children/{cid}/data` → server xóa trong 1 transaction, ghi audit (audit không chứa dữ liệu sử dụng), tạo lệnh `purge` cho từng thiết bị → agent xóa outbox + cache rollup cục bộ → ack. Thiết bị offline nhận lệnh ở heartbeat kế tiếp.
+
+## 8. Hướng dẫn mở rộng (dành cho dev sau này)
+
+| Muốn thêm | Làm gì | Không cần sửa |
+|-----------|--------|---------------|
+| Loại luật mới (vd "chỉ cho dùng app học tập 19h–21h") | Lớp `HomeworkRule(Rule)` + đăng ký `RuleRegistry` + trường mới trong policy body (tăng `schema_version`) + form dashboard | `PolicyEngine`, `AppGuard` |
+| Lệnh khẩn mới | Lớp `Command` + handler phía agent + nút dashboard | `CommandChannel` |
+| Bộ lọc DNS mới | Lớp `DnsFilter` + thêm vào pipeline config | `DnsServer`, upstream |
+| Màn hình tray mới | Trang QML + view-model lắng nghe `TrayBridge`; chuỗi thêm vào `vi.json` + `en.json` | Service |
+| Ngôn ngữ thứ ba | Thêm `locales/xx.json`, thêm mã vào `SUPPORTED`, quy tắc số nhiều trong `check_i18n.py` | Mọi code gọi `t()` |
+| Đổi CSDL | URL SQLAlchemy + chạy Alembic | Use cases |
+| Thêm nền tảng (Linux agent) | `platform/linux/*` cài đặt các Port | `ogk_core`, modules |
+
+## 9. Cấu hình, log và quan sát
+
+- **Cấu hình:** `pydantic-settings`, nguồn: biến môi trường > `config.toml`. Bí mật server (`OGK_SIGNING_KEY`, `OGK_DATA_KEY`) chỉ qua env/secret file quyền 600.
+- **Log:** structlog JSON; processor `redact_pii` xóa mọi khóa nằm ngoài danh sách cho phép; agent log tại `C:\ProgramData\OGK\logs` (xoay vòng 5 × 2 MB).
+- **Chỉ số:** endpoint `/metrics` (Prometheus text, chỉ localhost) — số kết nối WS, độ trễ lệnh, kích thước outbox trung bình.
+- **Health:** `/healthz` (sống), `/readyz` (DB ok, khóa ký đã nạp).

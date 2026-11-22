@@ -1,0 +1,691 @@
+<!-- source: docs/05_IMPLEMENTATION.md sha256: b0394b2b5b9e16fbe205a02638f5ef9dd1a4aedece1e7539d9c10843e860c300 — update this file whenever the source changes -->
+# 05 — Detailed implementation guide
+
+> From a blank machine to the demo. Each step has concrete commands, skeleton code and a "Definition of Done". The core has been moved into `packages/` and `apps/` and **its tests already pass** (the originals are still kept in [`reference/`](../../reference/)) (pytest, Linux) for the core: domain (schedule, time counting, clock-tamper protection), DnsGuard (UDP+TCP, pipeline, SafeSearch, cache) and server (idempotent ingest, anti-IDOR, command signing, WebSocket). The parts that call Windows APIs (service, WMI, DPAPI, firewall, tray) are skeletons that **must be tried out on Windows** during implementation.
+
+---
+
+## 0. Role split for the 3-person team
+
+| Role | Responsible for | Sections in this document |
+|-----|-----------|------------------------|
+| **SV-Client** | Agent service on the child's PC + `ogk_core/domain` | §2 (domain core), §4.1–4.11 (service, AppGuard, DNS, firewall, SyncClient, WS, outbox, service-side IPC), §4.13 (packaging) |
+| **SV-Server** | Backend, DB, security, infrastructure | §1.3 (Caddy), §3.1–3.6 (server, use cases, ingest, audit, retention, WS hub), §7 (operations) |
+| **SV-UI** | Tray + dashboard + i18n | §3.7 (HTMX dashboard), §4.12–4.12b (tray, multilingual support) |
+
+Folder ownership, tasks and the weekly plan: [`10_ASSIGNMENTS.md`](10_ASSIGNMENTS.md). The code skeleton is already set up in `packages/` and `apps/`; each file states `Owner: … · Task: …`.
+
+## 1. Environment setup
+
+### 1.1 Dev machine (Windows/Linux/macOS)
+
+```bash
+# Install uv (Python + package manager)
+curl -LsSf https://astral.sh/uv/install.sh | sh        # Windows: powershell -c "irm https://astral.sh/uv/install.ps1 | iex"
+uv python install 3.12
+
+git init ogk && cd ogk
+uv init --lib packages/ogk_core
+uv init --app apps/server
+uv init --app apps/agent
+```
+
+Root `pyproject.toml`:
+
+```toml
+[project]
+name = "ogk"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+
+[tool.uv.workspace]
+members = ["packages/*", "apps/*"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S", "ASYNC", "RUF"]   # S = bandit (security)
+
+[tool.mypy]
+strict = true
+packages = ["ogk_core"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+
+[tool.importlinter]
+root_packages = ["ogk_core", "ogk_server", "ogk_agent"]
+[[tool.importlinter.contracts]]
+name = "Core independent of framework/OS"
+type = "forbidden"
+source_modules = ["ogk_core"]
+forbidden_modules = ["fastapi", "sqlalchemy", "win32api", "win32service", "PySide6", "httpx"]
+```
+
+Dependencies:
+
+```bash
+uv add --package ogk-core pydantic cryptography tldextract babel
+uv add --package ogk-server fastapi "uvicorn[standard]" "sqlalchemy[asyncio]" aiosqlite alembic \
+       argon2-cffi pyjwt pyotp jinja2 pydantic-settings structlog python-multipart
+uv add --package ogk-agent httpx[http2] websockets dnslib psutil structlog pydantic-settings
+uv add --package ogk-agent "pywin32; sys_platform == 'win32'" "PySide6; sys_platform == 'win32'" "wmi; sys_platform == 'win32'"
+uv add --dev pytest pytest-asyncio hypothesis respx dnspython ruff mypy import-linter pre-commit detect-secrets
+```
+
+### 1.2 Lab machines
+
+| Machine | Role | Configuration |
+|-----|---------|----------|
+| Windows 11 VM "child-pc" | Agent | 2 accounts: `ParentAdmin` (Administrators), `An` (**Standard**). Snapshot before installing |
+| Linux VM / physical machine / VPS | Server | Ubuntu 24.04, Caddy, Python 3.12, fixed IP (DHCP reservation) `192.168.1.10`, name `ogk.lan` |
+| Phone | Dashboard | Same Wi-Fi, or over the Internet if on a VPS |
+
+Naming `ogk.lan`: add a static DNS record on the router, **or** configure the agent with `server_host = 192.168.1.10` and a certificate with an IP SAN.
+
+### 1.3 Caddy + lab certificates
+
+```caddy
+# /etc/caddy/Caddyfile
+{
+  # Caddy's internal CA — export the root CA to embed in the agent installer
+  local_certs
+}
+ogk.lan, 192.168.1.10 {
+  tls internal {
+    protocols tls1.3
+  }
+  encode zstd gzip
+  request_body { max_size 256KB }
+  reverse_proxy 127.0.0.1:8000 {
+    header_up X-Real-IP {remote_host}
+  }
+  import security_headers   # see 04_SECURITY_CIA §5.7
+}
+```
+
+```bash
+sudo caddy trust                               # create/write the root CA
+sudo cp /var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt apps/agent/installer/ogk_ca.crt
+# Compute the leaf certificate's SPKI pin to embed in the agent:
+openssl s_client -connect ogk.lan:443 -servername ogk.lan </dev/null 2>/dev/null \
+ | openssl x509 -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64
+```
+
+> Caddy renews `tls internal` leaf certificates automatically (default ~12 hours) and **may change the key**. So by default the agent **pins the OGK CA** (trusts only this CA, not the system store); leaf SPKI pinning is an extra layer enabled only when the team issues its own long-lived leaf certificate with a fixed key (`tls /etc/ogk/leaf.crt /etc/ogk/leaf.key`, created with `mkcert`/`step-ca`).
+
+## 2. Domain core `ogk_core` (weeks 1–2)
+
+Full code and tests: [`reference/core.py`](../../reference/core.py), [`reference/test_core.py`](../../reference/test_core.py).
+
+### 2.1 7×48 schedule as a bitmask
+
+```python
+class Schedule:
+    """336 bits = 42 bytes. bit i = cell (weekday*48 + slot), slot = hour*2 + (minute >= 30)."""
+
+    def is_open(self, weekday: int, slot: int) -> bool:
+        i = weekday * 48 + slot
+        return bool(self._bits[i // 8] >> (7 - i % 8) & 1)
+```
+
+Property-based test (hypothesis): set any cell → reads back correctly; base64 encode → decode → equal.
+
+### 2.2 Trusted time and clock-tamper protection
+
+Idea: **never use `datetime.now()` for counting**. Count with `time.monotonic()` (Windows: `QueryPerformanceCounter`/`GetTickCount64` — cannot be changed by the user). The current day = *server time anchor* (received with every heartbeat) + elapsed monotonic time.
+
+```python
+class TrustedTime:
+    def now(self) -> datetime:
+        t = self._anchor_wall + timedelta(seconds=self.clock.monotonic() - self._anchor_mono)
+        self._high_water = max(self._high_water, t)  # time never goes backwards
+        return self._high_water
+
+    def tampered(self) -> bool:  # off by > 2 minutes from trusted time
+        return abs((self.clock.wall() - self.now()).total_seconds()) > 120
+```
+
+Remaining problems and how they are handled:
+
+| Situation | Handling |
+|-----------|-------|
+| Reboot (monotonic reset) | Save `(last_trusted_time, used_today, boot_id)` every 30 s; when starting offline: `trusted = max(last_trusted_time, wall_clock)` → moving the clock back has no effect; moving it forward only makes the child *lose* their own quota (but reaching a new day early would reset it!) → blocked by the rule: **reset the day only when confirmed online**, or once ≥ 20 monotonic hours have passed since the previous reset |
+| Sleep/hibernate | Each tick's `dt` is clamped to ≤ 5 s → sleep time is not counted; plus `PBT_APMSUSPEND/RESUME` events from the SCM |
+| Slight drift from NTP | 120 s tamper threshold, warning only |
+
+### 2.3 UsageMeter (State machine)
+
+See `reference/core.py` — already tested: a 3-minute quota locks after a 60 s grace period (F1.1), warnings at exactly 10/5/1 minutes (F1.4), idle > 300 s or a locked screen is not counted (F1.3), turning the clock back 3 hours does not increase the quota (F1.5), sleep is not counted, adding time unlocks.
+
+**±30 s/hour accuracy**: 1 Hz tick, each tick adds the real `dt` measured from monotonic (not a fixed 1 s) → the error comes only from idle-detection latency (≤ 1 tick). Verified with `tools/accuracy_test.py` running 1 hour against a stopwatch.
+
+### 2.4 Per-category budgets (F1.6)
+
+A total `UsageMeter` + `dict[Category, UsageMeter]` for categories with limits. The app in the **foreground** decides which category is charged (the tray reports `GetForegroundWindow → PID → exe`). Only the exe name is sent, never the window title (NT2).
+
+## 3. Server (weeks 1–4)
+
+Reference code: [`reference/server.py`](../../reference/server.py) + tests.
+
+### 3.1 Composition root
+
+```python
+# apps/server/ogk_server/main.py
+from contextlib import asynccontextmanager
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    settings = Settings()  # pydantic-settings, reads env
+    engine = create_async_engine(settings.db_url, connect_args={"check_same_thread": False})
+    async with engine.begin() as c:  # SQLite: enable WAL + foreign keys
+        await c.exec_driver_sql("PRAGMA journal_mode=WAL")
+        await c.exec_driver_sql("PRAGMA foreign_keys=ON")
+    app.state.container = Container(settings, engine)  # DI: repos, signer, hub, rate limiter
+    tasks = [asyncio.create_task(w.run()) for w in app.state.container.workers()]  # retention, rollup
+    yield
+    for t in tasks:
+        t.cancel()
+    await engine.dispose()
+
+
+app = FastAPI(lifespan=lifespan, docs_url=None if os.getenv("OGK_ENV") == "prod" else "/docs")
+app.include_router(auth.router, prefix="/api/v1")
+app.include_router(agent_api.router, prefix="/api/v1")
+app.include_router(parent_api.router, prefix="/api/v1")
+app.include_router(web.router)  # HTMX dashboard
+app.add_middleware(RateLimitMiddleware)
+app.add_middleware(CSRFMiddleware, exempt_prefixes=("/api/v1/heartbeat", "/api/v1/events", "/ws"))
+```
+
+Run: `uv run uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1 --ws-ping-interval 25 --ws-ping-timeout 20`
+
+### 3.2 Sample use case: publishing a policy
+
+```python
+class PublishPolicy:
+    """Application service: 1 transaction = bump version + sign + audit + create nudge."""
+
+    def __init__(self, uow: UnitOfWork, signer: PolicySigner, hub: CommandHub, clock: Clock): ...
+
+    async def __call__(self, actor: Actor, child_id: UUID, change: PolicyChange, ip: str) -> SignedPolicy:
+        async with self.uow as u:
+            child = await u.children.get_owned(child_id, actor)  # anti-IDOR
+            old = await u.policies.latest(child.id)
+            body = old.apply(change).bump_version(
+                issued_at=self.clock.now(), expires_in=timedelta(days=7), set_by=actor.display
+            )
+            signed = self.signer.sign(body)
+            await u.policies.add(signed)
+            await u.audit.append(
+                actor, ip, "policy.update", target=str(child.id), old=old.diff_view(), new=body.diff_view()
+            )
+            await u.commit()
+        for d in await self.uow.devices.of_child(child.id):
+            await self.hub.nudge(d.id, "refresh_policy")  # WS, fire and forget
+        return signed
+```
+
+### 3.3 Idempotent event ingest
+
+```python
+stmt = sqlite_insert(EventRow).values(**e.model_dump()).on_conflict_do_nothing(index_elements=["eid"])
+# PostgreSQL: from sqlalchemy.dialects.postgresql import insert → identical syntax
+```
+
+The server **overrides** `device_id`/`child_id` from the token (or rejects the request if they differ) — an agent may not claim to be another device.
+
+### 3.4 Audit hash chain
+
+```python
+async def append(self, actor, ip, action, target, old, new):
+    prev = await self.s.scalar(select(AuditRow.hash).order_by(AuditRow.seq.desc()).limit(1)) or b"\0" * 32
+    row = dict(
+        ts=now_utc(),
+        actor_id=actor.id,
+        actor_role=actor.role,
+        ip=ip,
+        action=action,
+        target=target,
+        old_value=old,
+        new_value=new,
+    )
+    h = hashlib.sha256(prev + jcs(jsonable(row))).digest()
+    self.s.add(AuditRow(**row, prev_hash=prev, hash=h))
+```
+
+`verify_chain()` walks from the start and recomputes — used in tests and by the "Check log integrity" button on the admin dashboard.
+
+### 3.5 90-day retention
+
+```python
+class RetentionWorker:
+    async def run(self) -> None:
+        while True:
+            cutoff = now_utc() - timedelta(days=90)
+            while True:  # delete in batches, never lock the DB for long
+                async with self.session() as s:
+                    ids = (await s.scalars(select(EventRow.eid).where(EventRow.ts < cutoff).limit(5000))).all()
+                    if not ids:
+                        break
+                    await s.execute(delete(EventRow).where(EventRow.eid.in_(ids)))
+                    await s.commit()
+                await asyncio.sleep(0.1)
+            await asyncio.sleep(3600)
+```
+
+### 3.6 WebSocket hub
+
+- 1 Uvicorn worker → an in-RAM `dict[device_id, WebSocket]` is enough (≤ a few hundred devices).
+- For several workers / several servers: replace `InMemoryHub` with `RedisHub` (pub/sub) — same `CommandHub` interface.
+- WS authentication: the agent sends the access token in the `Authorization` header during the handshake (the `websockets` library supports `additional_headers`); the server checks it **before** `accept()`; if the token expires while connected → the server sends close code `4401`, the agent refreshes and reconnects.
+
+### 3.7 Dashboard (HTMX)
+
+> Every string goes through `t()`; switching VI/EN is `POST /web/prefs/locale`, then HTMX swaps `body` and keeps the URL. Details in [08 §5](08_I18N.md).
+
+```html
+<!-- templates/child_report.html -->
+<section hx-get="/web/children/{{ child.id }}/today" hx-trigger="load, every 60s" hx-swap="innerHTML">
+  {{ t('common.loading') }}
+</section>
+<button hx-post="/web/devices/{{ d.id }}/lock" hx-confirm="{{ t('dash.confirm.lock', name=child.name) }}"
+        hx-headers='{"X-CSRF-Token": "{{ csrf }}"}'>🔒 {{ t('dash.lock_now') }}</button>
+<canvas id="week" data-series='{{ week_json | tojson }}'></canvas>
+<script src="/static/chart.umd.min.js"></script>  <!-- self-hosted, no CDN -->
+```
+
+Mobile-first: one column, buttons ≥ 44 px, charts scroll horizontally. The child's request list has Approve/Reject buttons right on the card.
+
+## 4. Windows agent (weeks 2–5)
+
+### 4.1 Service host (pywin32)
+
+```python
+# apps/agent/ogk_agent/service/host.py
+import asyncio, threading, win32serviceutil, win32service, win32event, servicemanager
+
+
+class OGKService(win32serviceutil.ServiceFramework):
+    _svc_name_ = "OGKService"
+    _svc_display_name_ = "OGK – Hỗ trợ quản lý thời gian dùng máy (hiển thị công khai)"
+    _svc_description_ = (
+        "Áp dụng luật do phụ huynh đặt. Biểu tượng khay luôn hiển thị. Xem C:\\ProgramData\\OGK\\README.txt"
+    )
+
+    def __init__(self, args):
+        super().__init__(args)
+        self.stop_evt = win32event.CreateEvent(None, 0, 0, None)
+        self.loop = asyncio.new_event_loop()
+        self.agent = None
+
+    def GetAcceptedControls(self):  # accept session changes (lock/unlock/logon) and power events
+        return (
+            super().GetAcceptedControls()
+            | win32service.SERVICE_ACCEPT_SESSIONCHANGE
+            | win32service.SERVICE_ACCEPT_POWEREVENT
+        )
+
+    def SvcOtherEx(self, control, event_type, data):
+        if control == win32service.SERVICE_CONTROL_SESSIONCHANGE:
+            self.loop.call_soon_threadsafe(self.agent.bus.publish_nowait, SessionChanged(event_type, data))
+        elif control == win32service.SERVICE_CONTROL_POWEREVENT:
+            self.loop.call_soon_threadsafe(self.agent.bus.publish_nowait, PowerEvent(event_type))
+
+    def SvcDoRun(self):
+        servicemanager.LogInfoMsg("OGK started")
+        self.agent = build_agent(platform=WindowsPlatform())  # composition root
+        t = threading.Thread(target=self.loop.run_until_complete, args=(self.agent.run(),), daemon=True)
+        t.start()
+        win32event.WaitForSingleObject(self.stop_evt, win32event.INFINITE)
+        self.loop.call_soon_threadsafe(self.agent.request_stop)
+        t.join(timeout=10)
+
+    def SvcStop(self):
+        self.ReportServiceStatus(win32service.SERVICE_STOP_PENDING)
+        win32event.SetEvent(self.stop_evt)
+```
+
+(The service display name and description are the product's Vietnamese strings: "OGK – Computer-time management support (publicly visible)" / "Applies the rules set by the parents. The tray icon is always visible. See C:\ProgramData\OGK\README.txt".)
+
+Session event codes: `WTS_SESSION_LOCK = 7`, `WTS_SESSION_UNLOCK = 8`, `WTS_SESSION_LOGON = 5`, `WTS_SESSION_LOGOFF = 6`.
+
+### 4.2 Supervisor
+
+```python
+class Supervisor:
+    def __init__(self, modules: list[Module]):
+        self.modules = modules
+
+    async def run(self) -> None:
+        async with asyncio.TaskGroup() as tg:
+            for m in self.modules:
+                tg.create_task(self._keep_alive(m))
+
+    async def _keep_alive(self, m: Module) -> None:
+        attempt = 0
+        while True:
+            try:
+                await m.start()
+                attempt = 0
+                while (await m.health()).ok:
+                    await asyncio.sleep(5)
+                raise RuntimeError(f"{m.name} unhealthy")
+            except asyncio.CancelledError:
+                await m.stop()
+                raise
+            except Exception:
+                log.exception("module_crashed", module=m.name)
+                with suppress(Exception):
+                    await m.stop()
+                await asyncio.sleep(backoff(attempt, base=0.5, cap=30))
+                attempt += 1
+```
+
+### 4.3 AppGuard — WMI events + cached SHA-256
+
+```python
+# platform/windows/process_monitor.py — runs in its own thread, pushes into an asyncio queue
+import pythoncom, wmi
+
+
+class WmiProcessMonitor(ProcessMonitor):
+    def _thread(self, loop, q):
+        pythoncom.CoInitialize()
+        c = wmi.WMI()
+        watcher = c.Win32_ProcessStartTrace.watch_for()  # requires SYSTEM/Admin
+        while not self._stop.is_set():
+            try:
+                e = watcher(timeout_ms=1000)
+            except wmi.x_wmi_timed_out:
+                continue
+            loop.call_soon_threadsafe(q.put_nowait, (int(e.ProcessID), e.ProcessName))
+```
+
+```python
+class AppGuard(Module):
+    async def on_process(self, pid: int, name: str) -> None:
+        path = await self.platform.exe_path(pid)  # psutil.Process(pid).exe()
+        if not path or self.policy.is_system_path(path):  # never touch C:\Windows\System32 (safety)
+            return
+        digest = await self.hasher.sha256(path)  # cached by (path, size, mtime_ns)
+        decision = self.policy.evaluate_app(ProcessInfo(name=name, path=path, sha256=digest))
+        if decision.verdict is Verdict.BLOCK:
+            self.platform.terminate(pid)
+            await self.bus.publish(BlockedApp(subject=name_from_hash(digest) or name, decision=decision))
+```
+
+- Hash files in `asyncio.to_thread` (reading 1 MB at a time) so the event loop is not blocked.
+- `psutil` polling every 2 s is the **fallback** if WMI fails (the Supervisor picks it automatically).
+- **Stronger option (mention in the report):** Windows **AppLocker/WDAC** blocks *before* execution by hash/publisher — OGK could generate an AppLocker policy from its policy; but it requires Windows Pro/Enterprise.
+
+### 4.4 System DNS configuration
+
+```python
+class WindowsDnsConfigurator(SystemDnsConfigurator):
+    def point_all_adapters_to_loopback(self) -> None:
+        # Save the old configuration to restore on uninstall
+        self.store.save("dns_backup", self._snapshot())
+        ps = (
+            "Get-NetAdapter | Where-Object Status -eq 'Up' | ForEach-Object { "
+            "Set-DnsClientServerAddress -InterfaceIndex $_.ifIndex -ServerAddresses ('127.0.0.1','::1') }"
+        )
+        run_powershell(ps)
+        ctypes.windll.dnsapi.DnsFlushResolverCache()
+
+    def upstreams(self) -> list[str]:
+        """The original DNS handed out by DHCP — used as DnsGuard's upstream."""
+        return [s for s in self._dhcp_dns_servers() if s not in ("127.0.0.1", "::1")] or ["192.168.1.1"]
+```
+
+Watch for new adapters (plugging in USB Wi-Fi, VPN) with `NotifyIpInterfaceChange` → reapply the configuration.
+
+### 4.5 DnsGuard
+
+Tested reference code: [`reference/dnsguard.py`](../../reference/dnsguard.py) — UDP + TCP :53, pipeline `Validate → AlwaysAllow(NT6) → DoHCanary → SafeSearch → Policy → Cache → Upstream`, random ID/source port, EDNS0 1232, TC→TCP, returns 0.0.0.0/`::` TTL 60.
+
+Wiring inside the agent:
+
+```python
+upstream = UdpUpstream([(ip, 53) for ip in dns_cfg.upstreams()])
+pipeline = Pipeline(
+    [
+        ValidateFilter(),
+        AlwaysAllowFilter(nt6_allowlist + [settings.server_host]),
+        DohCanaryFilter(),
+        SafeSearchFilter(upstream),
+        PolicyFilter(policy.domain_trie(), on_block=tray_notifier.blocked_domain),
+        CacheFilter(max_items=5000),
+    ],
+    terminal=upstream,
+)
+await DnsServer(pipeline, "127.0.0.1", 53).start()
+await DnsServer(pipeline, "::1", 53).start()
+```
+
+New policy → `PolicyFilter.rules` is replaced **as a whole** (assigning a new reference — atomic in asyncio) + `CacheFilter` cleared + `DnsFlushResolverCache()`.
+
+### 4.6 Firewall (installer, runs as Admin)
+
+```powershell
+# Simple approach (see the warning below): block direct DNS/DoT for common programs
+$apps = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
+        "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
+        "$env:ProgramFiles\Mozilla Firefox\firefox.exe",
+        "$env:SystemRoot\System32\nslookup.exe"
+foreach ($a in $apps) {
+  New-NetFirewallRule -DisplayName "OGK block direct DNS $(Split-Path $a -Leaf)" -Direction Outbound `
+    -Program $a -Protocol UDP -RemotePort 53,853 -Action Block
+  New-NetFirewallRule -DisplayName "OGK block direct DNS TCP $(Split-Path $a -Leaf)" -Direction Outbound `
+    -Program $a -Protocol TCP -RemotePort 53,853 -Action Block
+}
+# Block known DoH endpoints by IP (list in data/doh_endpoints.csv)
+New-NetFirewallRule -DisplayName "OGK block DoH" -Direction Outbound -Protocol TCP -RemotePort 443 -RemoteAddress 1.1.1.1,1.0.0.1,8.8.8.8,8.8.4.4,9.9.9.9 -Action Block
+# Browser policy: disable DoH
+reg add "HKLM\SOFTWARE\Policies\Google\Chrome" /v DnsOverHttpsMode /t REG_SZ /d off /f
+reg add "HKLM\SOFTWARE\Policies\Microsoft\Edge" /v DnsOverHttpsMode /t REG_SZ /d off /f
+reg add "HKLM\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS" /v Enabled /t REG_DWORD /d 0 /f
+```
+
+> ⚠ Windows Firewall: **Block wins over Allow** when both match (except for "override block rules", which only works with IPsec). So you **cannot** write "Allow the service + Block everything else" with 2 ordinary rules. The script above is the simple approach (blocking per program). The comprehensive approach is WFP directly (own sub-layer, a high-weight PERMIT filter for `FWPM_CONDITION_ALE_APP_ID = ogk-service.exe`, a low-weight BLOCK filter for ports 53/853) — bonus points if achieved. See [03 §8.6](03_NETWORK_ANALYSIS.md). The team must **verify on the VM** with `nslookup example.com 8.8.8.8` (must fail) and that DnsGuard can still query upstream. Record the result in the report.
+
+### 4.7 SyncClient — httpx keep-alive, HTTP/2, CA pinning
+
+```python
+def make_client(s: Settings) -> httpx.AsyncClient:
+    ctx = ssl.create_default_context(cafile=s.ca_path)  # trust ONLY the OGK CA (CA pinning)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    if s.dev and (p := os.getenv("SSLKEYLOGFILE")):
+        ctx.keylog_filename = p  # Wireshark lab — disabled in release
+    return httpx.AsyncClient(
+        base_url=f"https://{s.server_host}",
+        http2=True,
+        verify=ctx,
+        timeout=httpx.Timeout(connect=5, read=10, write=10, pool=5),
+        limits=httpx.Limits(max_connections=2, max_keepalive_connections=1, keepalive_expiry=300),
+        headers={"X-OGK-Agent": __version__},
+        event_hooks={"response": [check_leaf_spki(s.spki_pins)] if s.spki_pins else []},
+    )
+
+
+def check_leaf_spki(pins: set[str]):
+    async def hook(resp: httpx.Response) -> None:
+        stream = resp.extensions.get("network_stream")
+        ssl_obj = stream.get_extra_info("ssl_object") if stream else None
+        if ssl_obj is None:
+            return
+        der = ssl_obj.getpeercert(binary_form=True)
+        spki = (
+            x509.load_der_x509_certificate(der)
+            .public_key()
+            .public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+        )
+        if base64.b64encode(hashlib.sha256(spki).digest()).decode() not in pins:
+            raise PinMismatch()  # supervisor → offline mode + flag
+
+    return hook
+```
+
+Heartbeat loop:
+
+```python
+async def heartbeat_loop(self) -> None:
+    while True:
+        try:
+            r = await self.api.post("/api/v1/heartbeat", json=self.status().model_dump(mode="json"))
+            if r.status_code == 401:
+                await self.refresh_tokens()
+                continue
+            r.raise_for_status()
+            hb = HeartbeatResponse.model_validate(r.json())
+            self.trusted_time.sync(hb.server_time)
+            if hb.latest_policy_version != self.policy.version:
+                await self.fetch_policy()  # GET /policy + If-None-Match
+            for cmd in hb.pending_commands:
+                await self.bus.publish(CommandReceived(cmd))
+            await self.flush_outbox()
+            self.fails = 0
+        except (httpx.TransportError, httpx.HTTPStatusError) as e:
+            self.fails += 1
+            log.warning("heartbeat_failed", err=type(e).__name__)
+        interval = 10 if not self.ws_connected else random.uniform(50, 60)
+        await asyncio.sleep(interval if self.fails == 0 else backoff(self.fails, cap=60))
+```
+
+### 4.8 CommandChannel — WebSocket
+
+```python
+async def run(self) -> None:
+    attempt = 0
+    while True:
+        try:
+            async with websockets.connect(
+                f"wss://{s.server_host}/ws/agent",
+                ssl=self.ssl_ctx,
+                additional_headers={"Authorization": f"Bearer {await self.tokens.access()}"},
+                ping_interval=25,
+                ping_timeout=20,
+                max_size=64 * 1024,
+                open_timeout=10,
+            ) as ws:
+                self.state.ws_connected, attempt = True, 0
+                async for raw in ws:
+                    cmd = self.verifier.verify_command(json.loads(raw))  # Ed25519, device_id, not_after, new cmd_id
+                    await self.bus.publish(CommandReceived(cmd))
+        except InvalidCommand as e:
+            log.warning("command_rejected", reason=str(e))
+        except (OSError, websockets.ConnectionClosed, TimeoutError):
+            pass
+        finally:
+            self.state.ws_connected = False
+        await asyncio.sleep(backoff(attempt))
+        attempt += 1
+```
+
+### 4.9 Outbox (local SQLite)
+
+```sql
+CREATE TABLE outbox (
+  eid TEXT PRIMARY KEY,            -- UUIDv7, increases with time
+  body TEXT NOT NULL,              -- 7-field JSON (+eid)
+  created_mono REAL NOT NULL
+);
+PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;
+```
+
+`flush_outbox()`: `SELECT … ORDER BY eid LIMIT 500` → gzip → POST → `DELETE WHERE eid IN (accepted ∪ duplicate)`. Failure midway → resent next time, the server ignores duplicates.
+
+### 4.10 Named-pipe IPC + framing
+
+```python
+# Frame: 4-byte big-endian length + UTF-8 JSON (like DNS over TCP using a 2-byte length)
+def frame(msg: BaseModel) -> bytes:
+    b = msg.model_dump_json().encode()
+    if len(b) > 64 * 1024:
+        raise ValueError("message too large")
+    return struct.pack("!I", len(b)) + b
+```
+
+Service → tray messages: `StatusUpdate`, `Warn(minutes)`, `ShowBlocked(decision)`, `LockNow(decision)`, `ShowNotice`. Tray → service: `InputActivity(idle_sec)`, `ChildRequest(kind, subject, minutes, note)`, `ForegroundApp(exe)`, `Hello(session_id)`.
+
+Create the pipe with an ACL (pywin32): `win32pipe.CreateNamedPipe(r"\\.\pipe\ogk", PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, …, sa)` where `sa` is a SECURITY_ATTRIBUTES built from the SDDL `D:(A;;GA;;;SY)(A;;GRGW;;;IU)` (SYSTEM full, Interactive Users read/write).
+
+### 4.11 Launching and supervising the tray (NT1)
+
+```python
+class TrayLauncher(Module):
+    async def ensure_tray(self, session_id: int) -> None:
+        for attempt in range(3):
+            if await self.ipc.wait_hello(session_id, timeout=10):
+                self.state.tray_ok = True
+                return
+            self.platform.launch_in_session(session_id, TRAY_EXE)  # WTSQueryUserToken + CreateProcessAsUser
+        self.state.tray_ok = False
+        await self.bus.publish(EnforcementSuspended(reason="tray_unavailable"))  # NT1: no UI → no enforcement
+```
+
+### 4.12 Tray UI (PySide6)
+
+- `QSystemTrayIcon` with the tooltip "42 minutes left today"; menu: *What I used today*, *My parents' rules*, *What my parents changed*, *Ask for more time*, *I think this site was blocked by mistake*.
+- Warnings: `showMessage()` toast; in the last minute: a small always-on-top window in the right corner with a countdown and an "I've saved my work" button.
+- Locking: `ctypes.windll.user32.LockWorkStation()` + a reason window shown after unlocking. If the child unlocks during the locked period → the service emits `LockRequested` again immediately (≤ 1 s).
+- Idle measurement: `GetLastInputInfo` every 5 s → send `InputActivity`.
+- Child-friendly language: short, positive sentences ("You studied for 45 minutes today, great job!"), illustrative icons for the 6 categories.
+
+### 4.12b Multilingual tray (F6)
+
+- Startup: `locale = prefs.get("locale") or windows_ui_language() or "vi"`, with `windows_ui_language()` = `locale.windows_locale[ctypes.windll.kernel32.GetUserDefaultUILanguage()]`.
+- The "Ngôn ngữ / Language" menu (bilingual title so anyone can find it) contains *Tiếng Việt* / *English*.
+- `Translator.on_change` → `retranslate()` every widget and open window; windows keep the Decision as codes, so retranslating loses no state (the grace-period countdown keeps running).
+- Saved to `%APPDATA%\OGK\prefs.json` of the child's account; never sent to the service/server.
+- Sample code and tests: [`reference/i18n.py`](../../reference/i18n.py); design: [`08_I18N.md`](08_I18N.md).
+
+### 4.13 Packaging and installation
+
+```bash
+uv run pyinstaller --noconfirm --onedir --name ogk-service apps/agent/ogk_agent/service/__main__.py \
+   --hidden-import win32timezone
+uv run pyinstaller --noconfirm --onedir --windowed --name ogk-tray apps/agent/tray/__main__.py \
+   --add-data "packages/ogk_core/ogk_core/locales:ogk_core/locales" --collect-data babel
+iscc apps/agent/installer/ogk.iss         # Inno Setup → OGK-Setup-1.0.0.exe
+```
+
+The installer (run as Admin) works in this order: check that the child's account is not an Admin → consent screen → copy files → ACL on `ProgramData\OGK` → embed the CA → `ogk-service.exe install` + recovery → firewall + registry policy → enter the pairing code → start the service → the tray appears on its own. Uninstall: stop the service, **restore DNS**, remove firewall/registry rules, delete local data.
+
+## 5. The 7-week plan
+
+Plan per role (Client / Server / UI) and end-of-week demo milestones: [`10_ASSIGNMENTS.md §4`](10_ASSIGNMENTS.md).
+
+**Definition of Done for each story:** code + tests (unit or integration) + related documentation updated + reviewed by 1 other member + runs on the Windows VM (if agent) + requirement ID in the commit.
+
+## 6. Git & GitHub workflow
+
+The whole workflow (issue → branch → PR → review → squash merge → release, 3 machines, conflict handling) is in [`09_TEAM_WORKFLOW.md`](09_TEAM_WORKFLOW.md). Summary: never commit directly to `main`; `feat/T-xxx-…` branches created from issues; Conventional Commits with IDs; small PRs with `Closes #N`; CI `python tools/dev.py check` on ubuntu + windows; 1 CODEOWNER approval; tag `v0.<week>.0` at the end of every week.
+
+## 7. Server operations
+
+```bash
+# systemd unit
+sudo tee /etc/systemd/system/ogk.service >/dev/null <<'EOF'
+[Unit]
+Description=OGK server
+After=network.target
+[Service]
+User=ogk
+WorkingDirectory=/opt/ogk
+EnvironmentFile=/etc/ogk/env          # OGK_SIGNING_KEY_PATH, OGK_DATA_KEY, OGK_DB_URL (chmod 600)
+ExecStart=/opt/ogk/.venv/bin/uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1 --ws-ping-interval 25 --ws-ping-timeout 20
+Restart=always
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/ogk
+[Install]
+WantedBy=multi-user.target
+EOF
+# Daily backup (safe while running thanks to SQLite's backup API)
+echo '15 2 * * * ogk sqlite3 /var/lib/ogk/ogk.db ".backup /var/backups/ogk/ogk-$(date +\%F).db"' | sudo tee /etc/cron.d/ogk-backup
+```
+
+Server firewall: `ufw allow 443/tcp; ufw allow 443/udp; ufw deny 8000`.

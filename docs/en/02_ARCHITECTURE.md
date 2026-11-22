@@ -1,0 +1,579 @@
+<!-- source: docs/02_ARCHITECTURE.md sha256: cc58173b44d1ffddb3c0077da09f45792aefe84abb4d67657c75aff12ab66b9c — update this file whenever the source changes -->
+# 02 — Software architecture
+
+> This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
+
+---
+
+## 1. Big picture (C4 – Container level)
+
+```mermaid
+flowchart LR
+  subgraph Child["Child's PC — Windows 10/11"]
+    direction TB
+    SVC["ogk-service<br/>(Windows Service, LocalSystem, Session 0)<br/>Python 3.12 + asyncio"]
+    TRAY["ogk-tray<br/>(PySide6, user session)"]
+    DB1[("agent.db<br/>SQLite WAL<br/>C:\ProgramData\OGK")]
+    SVC <-- "Named pipe \\.\pipe\ogk<br/>JSON + length-prefix" --> TRAY
+    SVC --- DB1
+  end
+  subgraph Server["Server — LAN/VPS"]
+    direction TB
+    CADDY["Caddy :443<br/>TLS 1.3, HTTP/2, HSTS"]
+    API["ogk-server<br/>FastAPI + Uvicorn :8000 (127.0.0.1)"]
+    WRK["Workers (asyncio tasks)<br/>retention, rollup"]
+    DB2[("ogk.db SQLite WAL<br/>→ PostgreSQL when scaling")]
+    CADDY --> API --> DB2
+    WRK --> DB2
+  end
+  Parent["Parent's browser<br/>(HTMX dashboard)"] -- "HTTPS" --> CADDY
+  SVC -- "HTTPS (REST) keep-alive<br/>heartbeat 60 s, events batch" --> CADDY
+  SVC -- "WSS /ws/agent<br/>urgent commands, ping 25 s" --> CADDY
+  SVC -- "DNS UDP/TCP 53<br/>(only the service is allowed)" --> UP["Upstream DNS resolver<br/>(router / ISP)"]
+```
+
+**Why split the child's PC into 2 processes?** Windows isolates services in **Session 0** (Session 0 Isolation since Vista): a service *cannot* show windows, cannot call the user's `GetLastInputInfo`, and cannot call `LockWorkStation` on behalf of the user. Therefore:
+
+| Task | Who does it | Reason |
+|------|--------|-------|
+| Count time, decide to lock, block apps, DNS, sync with the server | **Service** (SYSTEM) | The child cannot kill it (not an Admin) |
+| Show the clock, toasts, reason windows, the "ask for time" button, measure idle, call `LockWorkStation` | **Tray** (user rights) | Only a process in the user session can do this |
+| The child kills the tray? | The service detects the lost pipe connection → restarts the tray with `CreateProcessAsUser` (token from `WTSQueryUserToken`) → 3 failures → `SUSPENDED_NO_UI` (NT1: no icon means no enforcement) and notifies the parent | Transparent, nothing "hidden" |
+
+## 2. Technology choices (keep, replace, rationale)
+
+| Component | Original | **Chosen** | Alternative | Rationale |
+|-----------|---------|----------|---------------|-----------|
+| Language | Python 3.11+ | **Python 3.12** | 3.13 | 3.12 is stable with pywin32/PySide6/PyInstaller; asyncio TaskGroup |
+| Package management | pip | **uv** (workspace) | Poetry | Fast, lockfile, monorepo with several packages |
+| Web framework | FastAPI | **FastAPI** + Pydantic v2 | Litestar | Standard OpenAPI, built-in WebSocket, async |
+| ASGI server | Uvicorn | **Uvicorn** (`--workers 1`, `uvloop`, `httptools`) | Granian | Simple; 1 worker because the WebSocket registry lives in RAM (see §6.4) |
+| TLS / reverse proxy | Uvicorn TLS | **Caddy 2** | nginx | TLS 1.3 by default, HTTP/2 + HTTP/3, internal CA `tls internal`, 10-line config |
+| ORM | SQLAlchemy | **SQLAlchemy 2.0 (async) + Alembic** | SQLModel | Migrations; switching to PostgreSQL only changes the URL |
+| Database | SQLite | **SQLite WAL** (lab) → PostgreSQL (prod) | — | WAL allows concurrent reads while writing |
+| Password hashing | passlib | **argon2-cffi** (Argon2id) | pwdlib | passlib is unmaintained and breaks with bcrypt ≥ 4.1 / Python 3.13 |
+| Policy signing | HMAC | **Ed25519** (`cryptography`) | HMAC-SHA256 | The agent only has the public key → cannot forge ([ADR-0002](adr/0002-ed25519-policy-signing.md)) |
+| Token | JWT | **PASETO v4.local** or JWT EdDSA (`pyjwt`) | — | Use JWT EdDSA for familiarity; `aud`, `exp`, `jti` mandatory |
+| Field encryption | AES-GCM | **AES-256-GCM** (`cryptography`) | — | AEAD: confidentiality and integrity together |
+| Rate limit | — | **Hand-written token bucket** in middleware (or `slowapi`) | Caddy rate-limit plugin | No Redis dependency |
+| TOTP | — | **pyotp** | — | F5 bonus |
+| HTTP client (agent) | requests | **httpx** (HTTP/2, keep-alive, pinning via `ssl.SSLContext`) | aiohttp | Async, HTTP/2, fine-grained timeouts |
+| WebSocket client | — | **websockets** ≥ 13 | — | Automatic ping/pong, backoff |
+| DNS | — | **dnslib** (parse/build) + asyncio UDP/TCP server | dnspython | dnslib is light and has RR structures ready for building responses |
+| Process monitoring | psutil | **WMI `Win32_ProcessStartTrace`** (pywin32 COM) + psutil fallback | ETW (`pywintrace`) | Event-driven, CPU ≈ 0; ETW is more powerful but complex |
+| Windows service | pywin32 | **pywin32** `win32serviceutil` | NSSM | Receives `SESSIONCHANGE`, `POWEREVENT` from the SCM |
+| Tray UI | — | **PySide6** (`QSystemTrayIcon`, light QML) | pystray + Tk (~50 MB lighter) | Child-friendly UI, animation, i18n |
+| Dashboard | Jinja2 + HTMX | **Jinja2 + HTMX + Alpine.js + Chart.js**, CSS Pico/Tailwind CDN | React | No build step, light on phones |
+| Logging | logging | **structlog** (JSON) | loguru | Structured logs, centralized PII filtering |
+| Multilingual | — | **Shared JSON catalog + Babel (CLDR)** | gettext `.po` + Qt `.ts` | One string source for tray + dashboard, switchable at runtime ([ADR-0005](adr/0005-i18n-json-catalog-babel.md), [08](08_I18N.md)) |
+| Agent packaging | — | **PyInstaller** onedir + **Inno Setup** installer | Nuitka | The installer creates the service, ACLs, firewall rules |
+| Testing | — | **pytest, pytest-asyncio, hypothesis, respx, dnspython (test client)** | — | Property-based tests for the 7×48 schedule |
+| Quality | — | **ruff, mypy --strict (domain), pre-commit, GitHub Actions** | — | CI runs on both `ubuntu-latest` and `windows-latest` |
+
+## 3. Repository structure (monorepo, uv workspace)
+
+```
+ogk/
+├── pyproject.toml                  # [tool.uv.workspace] members = ["packages/*", "apps/*"]
+├── CLAUDE.md, .claude/             # Claude Code configuration
+├── packages/
+│   └── ogk_core/                   # ★ Pure Python, does NOT import Windows/FastAPI
+│       ├── domain/                 # Entities, Value Objects, business rules
+│       │   ├── policy.py           # Policy, AppRule, DomainRule, Schedule(7x48), Budget
+│       │   ├── events.py           # UsageEvent (7 fields), EventType (enum)
+│       │   ├── screen_time.py      # UsageMeter, SessionState (State pattern)
+│       │   ├── domain_matcher.py   # Suffix trie for *.example.com
+│       │   └── clock.py            # Clock port (monotonic + trusted wall time)
+│       ├── protocol/               # DTOs shared by agent ↔ server (Pydantic, extra="forbid")
+│       │   ├── messages.py         # Heartbeat, EventBatch, Command, Ack
+│       │   └── canonical.py        # RFC 8785 JSON canonicalization
+│       ├── crypto/                 # sign/verify Ed25519, AES-GCM helpers
+│       ├── i18n/                   # Translator (Observer), negotiate(), render_decision(), Babel formatting
+│       └── locales/                # vi.json (canonical source), en.json
+├── apps/
+│   ├── server/
+│   │   ├── ogk_server/
+│   │   │   ├── api/                # FastAPI routers ("driving" adapter)
+│   │   │   ├── web/                # Dashboard (Jinja2 templates, HTMX partials)
+│   │   │   ├── application/        # Use cases: PublishPolicy, IngestEvents, ApproveRequest…
+│   │   │   ├── infra/              # SQLAlchemy repos, WS hub, rate limiter, mailer(off)
+│   │   │   ├── workers/            # retention purge, daily rollup
+│   │   │   └── main.py             # composition root (DI)
+│   │   ├── migrations/             # Alembic
+│   │   └── tests/
+│   └── agent/
+│       ├── ogk_agent/
+│       │   ├── service/            # Windows service host, supervisor
+│       │   ├── modules/            # Each module = 1 Module class (see §4.3)
+│       │   │   ├── policy_engine.py
+│       │   │   ├── screen_time.py
+│       │   │   ├── app_guard.py
+│       │   │   ├── dns_guard/      # server.py, pipeline.py, filters/*.py, upstream.py
+│       │   │   ├── sync_client.py  # REST + outbox
+│       │   │   └── command_channel.py  # WebSocket
+│       │   ├── platform/           # ★ Windows adapters (win32, WMI, DPAPI, firewall)
+│       │   │   ├── windows/…
+│       │   │   └── fake/…          # Fake adapters for testing on Linux
+│       │   ├── ipc/                # named pipe server/client, framing
+│       │   └── store/              # local SQLite (policy cache, outbox)
+│       ├── tray/                   # PySide6 app (UI + IPC client only)
+│       ├── installer/              # Inno Setup script, firewall/ACL scripts
+│       └── tests/
+├── data/
+│   ├── categories.csv              # ≥ 200 entries, 6 categories
+│   ├── test_domains.csv            # 50 + 20 domains per the appendix
+│   └── nt6_allowlist.json          # Permanent exemptions (signed with the release)
+├── tools/                          # latency_probe.py, clock_tamper_test.ps1, pcap labs
+├── docs/                           # This documentation
+└── .github/workflows/ci.yml
+```
+
+**Who owns which folder:** see [`10_ASSIGNMENTS.md §1`](10_ASSIGNMENTS.md) (Client / Server / UI). The actual tree in the repo also has `web/viewmodels.py` (contract B) and `protocol/ipc.py` (contract A).
+
+**Dependency Rule:** `domain ← application ← adapters (api, infra, platform, ui)`. Arrows point in the direction *allowed to import*. `ogk_core` does not know FastAPI, SQLAlchemy or pywin32 exist. This rule is checked automatically by `import-linter` in CI.
+
+## 4. OOP design
+
+### 4.1 Domain model (shared)
+
+```mermaid
+classDiagram
+  direction LR
+  class Policy {
+    +UUID policy_id
+    +int version
+    +datetime issued_at
+    +datetime expires_at
+    +Schedule weekday_schedule
+    +Schedule weekend_schedule
+    +Quota daily_quota
+    +list~Budget~ category_budgets
+    +list~AppRule~ app_rules
+    +list~DomainRule~ domain_rules
+    +SafeSearchMode safesearch
+    +evaluate_app(ProcessInfo) Decision
+    +evaluate_domain(str) Decision
+    +is_allowed_now(TrustedTime) bool
+  }
+  class Schedule {
+    -bytes bits  "336 bit = 42 byte"
+    +is_open(weekday, slot) bool
+    +next_change(TrustedTime) datetime
+  }
+  class Rule {
+    <<abstract>>
+    +str rule_id
+    +str set_by
+    +matches(subject) bool
+    +decision() Decision
+  }
+  class AppRule { +str exe_name +str sha256 +Category category }
+  class DomainRule { +str suffix +Category category }
+  class Decision {
+    <<value object>>
+    +Verdict verdict  "ALLOW|BLOCK|LIMIT"
+    +str reason_code
+    +str set_by
+    +str policy_id
+  }
+  class UsageEvent {
+    <<value object>>
+    +datetime ts
+    +UUID device_id
+    +UUID child_id
+    +EventType type
+    +str subject
+    +int duration_sec
+    +UUID policy_id
+  }
+  Rule <|-- AppRule
+  Rule <|-- DomainRule
+  Policy *-- Schedule
+  Policy *-- Rule
+  Policy ..> Decision
+```
+
+`Decision` always carries `reason_code` + `set_by` → satisfies **NT4** right at the domain layer: it is *impossible* to create a block decision without a reason.
+
+`Decision` **contains no sentences**, only codes + parameters (`reason_code`, `category`, `minutes`). The tray/dashboard translates on the spot into the viewer's language with `render_decision()` — see [08 §2](08_I18N.md). That way the same block shows Vietnamese to the child and English to the parent (F6.3, F6.4).
+
+### 4.2 Usage meter — State pattern
+
+```mermaid
+stateDiagram-v2
+  [*] --> Idle
+  Idle --> Active: input & session unlocked
+  Active --> Idle: no input > 300 s / screen locked / sleep
+  Active --> Warning: ≤ 10/5/1 minutes left
+  Warning --> Grace: quota = 0
+  Grace --> Locked: after 60 s
+  Locked --> Active: override_granted / open schedule slot / new day
+  Active --> Locked: urgent command "lock" / closed schedule slot
+  Warning --> Active: time added
+  Locked --> Locked: user unlocks → relocked ≤ 1 s
+```
+
+Each state is a `SessionState` subclass with `on_tick()`, `on_input()`, `on_command()`. Adding a new state (e.g. `Homework` — only learning apps open) = adding 1 class, no giant `if/else` to edit.
+
+### 4.3 Agent — Module + Event Bus (Observer) + Supervisor
+
+```python
+# ogk_agent/modules/base.py
+class Module(ABC):
+    """Each agent feature is an independent Module that communicates via the EventBus."""
+
+    name: ClassVar[str]
+
+    def __init__(self, bus: EventBus, ctx: AgentContext) -> None: ...
+    @abstractmethod
+    async def start(self) -> None: ...  # register subscribers, open sockets…
+    @abstractmethod
+    async def stop(self) -> None: ...
+    async def health(self) -> HealthReport: ...  # the supervisor calls this every 5 s
+```
+
+| Module | Subscribe | Publish |
+|--------|-----------|---------|
+| `PolicyEngine` | `PolicyReceived` | `PolicyActivated`, `PolicyRejected` |
+| `ScreenTimeMeter` | `UserInput`, `SessionChanged`, `PowerEvent`, `CommandReceived`, `PolicyActivated` | `QuotaWarning`, `LockRequested`, `UsageEvent` |
+| `AppGuard` | `ProcessStarted`, `PolicyActivated` | `BlockedApp`, `UsageEvent` |
+| `DnsGuard` | `PolicyActivated` | `BlockedDomain`, `DomainSeen` |
+| `SyncClient` | `UsageEvent` (→ outbox) | `PolicyReceived`, `CommandReceived` |
+| `CommandChannel` (WS) | — | `CommandReceived` |
+| `TrayBridge` (IPC) | `QuotaWarning`, `Blocked*`, `LockRequested` | `UserInput`, `ChildRequest` |
+
+The `Supervisor` starts modules in dependency order, calls `health()` periodically and restarts dead modules with backoff — one failing module (e.g. WS) does **not** bring down the others (DNS keeps running). This is how "stability" is achieved at the design level.
+
+### 4.4 DNS — Chain of Responsibility
+
+```mermaid
+flowchart LR
+  Q[DNS query] --> V[ValidateFilter<br/>QDCOUNT=1, valid name] --> N6[NT6AllowFilter<br/>absolute exemption] --> DOH[DoHCanaryFilter<br/>use-application-dns.net → NXDOMAIN] --> SS[SafeSearchRewrite<br/>CNAME forcesafesearch] --> BL[PolicyDomainFilter<br/>suffix trie + category] --> C[CacheFilter<br/>TTL] --> U[UpstreamResolver<br/>UDP→TCP when TC=1]
+```
+
+```python
+class DnsFilter(ABC):
+    @abstractmethod
+    async def handle(self, q: DnsQuery, nxt: Callable[[DnsQuery], Awaitable[DnsAnswer]]) -> DnsAnswer: ...
+```
+
+Adding a filter (e.g. "homework time: education domains only") = writing 1 `HomeworkFilter` class and registering it in the pipeline through configuration — the **Open/Closed Principle**.
+
+### 4.5 Other patterns and where they are used
+
+| Pattern | Where | Benefit |
+|---------|-------|---------|
+| **Repository** | `PolicyRepo`, `EventRepo`, `AuditRepo` (server); `OutboxRepo` (agent) | Swap SQLite ↔ PostgreSQL; repos always take `owner_id` → anti-IDOR at the query layer |
+| **Command** | Remote commands `LockNow`, `Unlock`, `AddMinutes(15)`, `PurgeData`, `RefreshPolicy` | Every command has `cmd_id`, signature, ack, idempotency, audit |
+| **Strategy** | `OfflinePolicyStrategy` (Degraded-safe / FailOpen / FailClosed); `BlockResponseStrategy` (NXDOMAIN / 0.0.0.0) | Change the PDD §7 decision via configuration |
+| **Adapter** | `platform/windows/*` vs `platform/fake/*` | Test the whole agent on Linux CI |
+| **Outbox** | The agent writes events to SQLite first, sends later | No data loss while offline |
+| **Unit of Work** | `async with uow:` on the server | Write policy + audit in 1 transaction |
+| **Factory / Registry** | `RuleRegistry`, `CommandRegistry` | Add rule/command types without editing a switch-case |
+| **Facade** | `TrayBridge` hides the named pipe | The UI knows nothing about IPC |
+| **Observer (i18n)** | `Translator.on_change` → `retranslate()` of every tray window; HTMX swap on the dashboard | Switch language at runtime without restarting (F6.2) |
+| **Dependency Injection** | `main.py` composition root (manual or `svcs`) | Every dependency passed through the constructor → easy to mock |
+
+### 4.6 Important ports (interfaces)
+
+```python
+class Clock(Protocol):
+    def monotonic(self) -> float: ...  # cannot be adjusted, resets on reboot
+    def trusted_now(self) -> datetime: ...  # time corrected against the server
+
+
+class ProcessMonitor(Protocol):
+    def events(self) -> AsyncIterator[ProcessInfo]: ...
+    def terminate(self, pid: int) -> bool: ...
+
+
+class SessionController(Protocol):  # implemented by the tray
+    async def lock(self, reason: Decision) -> None: ...
+    async def notify(self, msg: ChildMessage) -> None: ...
+
+
+class SystemDnsConfigurator(Protocol):
+    def point_all_adapters_to_loopback(self) -> None: ...  # IPv4 127.0.0.1 + IPv6 ::1
+    def restore(self) -> None: ...  # on uninstall
+
+
+class SecretStore(Protocol):  # DPAPI (agent) / env (server)
+    def get(self, key: str) -> bytes: ...
+```
+
+## 5. Data model (server)
+
+```mermaid
+erDiagram
+  PARENT ||--o{ CHILD : "has"
+  CHILD ||--o{ DEVICE : "uses"
+  CHILD ||--o{ POLICY : "applies"
+  DEVICE ||--o{ USAGE_EVENT : "sends"
+  CHILD ||--o{ CHILD_REQUEST : "sends"
+  DEVICE ||--o{ COMMAND : "receives"
+  PARENT ||--o{ AUDIT_LOG : "performs"
+  PARENT ||--o{ SESSION : "logs in"
+  DEVICE ||--o{ REFRESH_TOKEN : "owns"
+  CHILD ||--o{ DAILY_ROLLUP : "aggregates"
+
+  PARENT {
+    uuid id PK
+    text locale "vi|en"
+    text email_enc "AES-GCM"
+    text email_hash "HMAC lookup"
+    text pw_hash "argon2id"
+    text totp_secret_enc
+    int failed_logins
+    ts locked_until
+    text role
+  }
+  CHILD {
+    uuid id PK
+    uuid parent_id FK
+    text display_name_enc
+    int birth_year
+    text age_preset
+  }
+  DEVICE {
+    uuid id PK
+    uuid child_id FK
+    text fingerprint_hash
+    bytes agent_pubkey
+    text hostname_enc
+    ts last_seen
+    text status "active|revoked"
+  }
+  POLICY {
+    uuid id PK
+    uuid child_id FK
+    int version
+    json body
+    bytes signature
+    ts issued_at
+    ts expires_at
+    uuid created_by
+  }
+  USAGE_EVENT {
+    uuid eid PK "idempotency"
+    ts ts
+    uuid device_id FK
+    uuid child_id FK
+    text type
+    text subject
+    int duration_sec
+    uuid policy_id
+  }
+  CHILD_REQUEST {
+    uuid id PK
+    uuid child_id FK
+    text kind "more_time|wrong_block"
+    text subject
+    int minutes
+    text note
+    text status
+    ts created_at
+    ts decided_at
+  }
+  COMMAND {
+    uuid id PK
+    uuid device_id FK
+    text kind
+    json args
+    ts created_at
+    ts acked_at
+    text status
+  }
+  AUDIT_LOG {
+    int seq PK
+    ts ts
+    uuid actor_id
+    text actor_role
+    text ip
+    text action
+    text target
+    json old_value
+    json new_value
+    bytes prev_hash
+    bytes hash
+  }
+  SESSION {
+    text id_hash PK
+    uuid parent_id FK
+    ts expires_at
+    text csrf_secret
+  }
+  REFRESH_TOKEN {
+    text token_hash PK
+    uuid device_id FK
+    uuid family_id
+    ts expires_at
+    bool used
+  }
+  DAILY_ROLLUP {
+    uuid child_id
+    date day
+    text subject
+    text type
+    int total_sec
+    int count
+  }
+```
+
+Design notes:
+
+- **`usage_event.eid`** is the idempotency key (UUIDv7 generated by the agent, time-ordered) with `UNIQUE` → `INSERT … ON CONFLICT DO NOTHING`. It is transport metadata, not personal data — explained in `PRIVACY.md`.
+- **Indexes:** `usage_event(child_id, ts)`, `daily_rollup(child_id, day)`; the dashboard reads from `daily_rollup` (precomputed every 5 minutes) → fast and cheap.
+- **Append-only audit + hash chain:** `hash = SHA256(prev_hash || canonical(row))` — modifying one row in the middle breaks the chain → detected (Integrity).
+- **Retention:** `DELETE FROM usage_event WHERE ts < now() - 90 days` runs every hour in batches of 5 000 rows (does not lock the DB for long); `daily_rollup` is also kept 90 days.
+- **Deletion on request:** a transaction deletes every table by `child_id` + creates a `COMMAND(kind=purge)` for every device of the child.
+
+## 6. API contract (v1)
+
+Prefix `/api/v1`. Errors follow **RFC 9457 Problem Details** (`application/problem+json`). Every agent request carries `Authorization: Bearer <access>` and the header `X-OGK-Agent: 1.0.0`.
+
+| Method | Path | Caller | Description | Status codes |
+|--------|------|--------|-------|--------|
+| POST | `/auth/login` | Parent | Log in (+TOTP) → set session cookie | 200 / 401 / 423 (locked) / 429 |
+| POST | `/auth/logout` | Parent | Destroy the session server-side | 204 |
+| POST | `/enroll-codes` | Parent | Create an 8-character code (Crockford Base32), valid 10 minutes | 201 |
+| POST | `/enroll` | Agent | Exchange the code for `device_id` + tokens | 201 / 410 (expired) / 409 (already used) |
+| POST | `/token/refresh` | Agent | Rotate the refresh token (reuse detected → revoke the whole family) | 200 / 401 |
+| POST | `/heartbeat` | Agent | Status + `policy_version` → `latest_version`, `pending_commands`, `server_time` | 200 |
+| GET | `/policy` | Agent | Signed policy; supports `If-None-Match` | 200 / 304 |
+| POST | `/events:batch` | Agent | ≤ 500 events, gzip; returns the list of accepted `eid`s | 200 / 413 / 422 |
+| POST | `/commands/{id}/ack` | Agent | Confirm execution | 204 |
+| POST | `/requests` | Agent (on behalf of the child) | Ask for time / report a wrong block | 201 |
+| GET | `/children/{cid}/report?range=week` | Parent, child-view | Report (ownership checked) | 200 / 404 (not 403 — avoids revealing existence) |
+| PUT | `/children/{cid}/policy` | Parent | Edit → server bumps the version, signs, audits, pushes WS `refresh_policy` | 200 |
+| POST | `/devices/{did}/commands` | Parent | Urgent command | 202 |
+| GET | `/children/{cid}/audit` | Parent, child-view | Rule change log | 200 |
+| DELETE | `/children/{cid}/data` | Parent | Delete all of the child's data | 202 |
+| WS | `/ws/agent` | Agent | Urgent command channel (auth with the access token in the subprotocol/header) | 101 |
+
+### 6.1 Example payloads
+
+**Heartbeat request** (≈ 250 bytes of JSON):
+
+```json
+{
+  "device_id": "0192f0c4-7a1e-7c3b-9a55-1f2e3d4c5b6a",
+  "agent_version": "1.0.0",
+  "policy_version": 41,
+  "state": "ACTIVE",
+  "used_today_sec": 3120,
+  "budget_used": {"games": 1800},
+  "outbox_len": 0,
+  "mono_uptime_sec": 18234,
+  "wall_clock_skew_sec": -2,
+  "flags": []
+}
+```
+
+**Heartbeat response:**
+
+```json
+{"server_time": "2026-10-27T09:15:02Z", "latest_policy_version": 42,
+ "pending_commands": [], "next_heartbeat_sec": 60}
+```
+
+**Command (pushed over WS, signed):**
+
+```json
+{"cmd_id": "0192f0d1-…", "kind": "add_minutes", "args": {"minutes": 15},
+ "device_id": "0192f0c4-…", "issued_at": "2026-10-27T09:16:10Z",
+ "not_after": "2026-10-27T09:21:10Z", "sig": "base64(Ed25519)"}
+```
+
+The agent checks: valid signature, its own `device_id`, `not_after` not passed (anti-replay), `cmd_id` not yet executed (idempotent) → execute → `POST /commands/{id}/ack`.
+
+### 6.2 Signed policy format
+
+```json
+{
+  "body": {
+    "policy_id": "0192…", "child_id": "0192…", "version": 42,
+    "issued_at": "2026-10-27T09:00:00Z", "expires_at": "2026-11-03T09:00:00Z",
+    "tz": "Asia/Ho_Chi_Minh",
+    "quota_min": {"weekday": 90, "weekend": 150},
+    "schedule": {"weekday": "base64(42 byte)", "weekend": "base64(42 byte)"},
+    "budgets": [{"category": "games", "minutes": 45}, {"category": "education", "minutes": null}],
+    "apps": [{"sha256": "ab12…", "name": "notepad.exe", "category": "tools", "verdict": "allow"}],
+    "domains": [{"suffix": "example-game.test", "category": "games", "verdict": "limit"}],
+    "category_verdicts": {"social": "block", "adult": "block", "uncategorized": "allow"},
+    "safesearch": "strict",
+    "set_by": {"display": "Mẹ", "at": "2026-10-12T20:31:00Z"}
+  },
+  "alg": "Ed25519",
+  "kid": "srv-2026-10",
+  "sig": "base64(sign(JCS(body)))"
+}
+```
+
+- **JCS (RFC 8785)** canonicalizes the JSON before signing → same content = same bytes, regardless of key order/whitespace.
+- The agent rejects it if: the signature is wrong, `kid` is not in the pinned key set, `version ≤ current_version` (anti-**rollback**), or `child_id` differs.
+- **The 7×48 schedule = 336 bits = 42 bytes** — small, compared with bit operations, only 56 characters in base64.
+
+## 7. Protocol flows (mandatory specification in the report)
+
+### 7.1 Pairing
+
+1. The parent creates a code: the server generates 40 random bits (`secrets`) → 8 Crockford Base32 characters (no 0/O, 1/I confusion), stores the **hash** of the code, valid 10 minutes, single use.
+2. Agent on first run: generates the device's Ed25519 key pair (private key protected by DPAPI machine scope), sends `{code, fingerprint_hash, agent_pubkey}`. Fingerprint = `SHA256(MachineGuid || install_salt)` — the raw MAC/serial is never sent (NT2).
+3. Server: checks the code (constant-time comparison), rate limit 5/minute/IP, creates the `device`, returns `device_id`, `access` (15 minutes), `refresh` (30 days, rotating), the current policy, and the server public key. Records the audit entry `consent_recorded`.
+
+### 7.2 60 s heartbeat and policy sync
+
+```mermaid
+sequenceDiagram
+  participant A as Agent
+  participant S as Server
+  loop every 55 s ± 5 s (always ≤ 60 s)
+    A->>S: POST /heartbeat {policy_version: 41, …}
+    S-->>A: {latest_policy_version: 42, pending_commands: [...], server_time}
+    alt version mismatch
+      A->>S: GET /policy  (If-None-Match: "v41")
+      S-->>A: 200 policy v42 (signed)
+      A->>A: verify → activate → publish PolicyActivated
+    end
+    opt outbox not empty
+      A->>S: POST /events:batch (gzip, ≤ 500)
+      S-->>A: {accepted: [eid…], duplicate: [eid…]}
+      A->>A: remove accepted eids from the outbox
+    end
+  end
+```
+
+The nominal period is "60 s" but in practice it is **55 ± 5 s** so that the worst-case delay is still ≤ 60 s (F4.2). *Jitter* keeps many devices from sending at the same time (avoids the "thundering herd" — related to congestion, slide 3-108).
+
+### 7.3 Urgent commands over WebSocket (≤ 5 s)
+
+The agent **actively** opens a WSS connection to the server and keeps it open (the server cannot initiate a connection to the child's PC because it sits behind NAT — see the analysis in [`03 §6`](03_NETWORK_ANALYSIS.md)). A 25 s ping keeps the NAT mapping alive. On disconnect → reconnect with exponential backoff and jitter (1, 2, 4, … up to 30 s), while the heartbeat drops to 10 s until the WS is back up → commands still arrive within an acceptable time.
+
+### 7.4 Offline mode and batch sync
+
+- Every event is written to the `outbox` (SQLite, `synchronous=NORMAL` in WAL) **before** any further processing.
+- When the network is back: send in batches ordered by `eid` (increasing UUIDv7). The server does `ON CONFLICT(eid) DO NOTHING` → resending any number of times never double-counts.
+- Outbox limit of 50 000 events (~ 5 MB); when exceeded → aggregate `domain_query` per hour before dropping anything.
+
+### 7.5 Data deletion
+
+`DELETE /children/{cid}/data` → the server deletes in 1 transaction, records an audit entry (the audit contains no usage data), creates a `purge` command for each device → the agent clears the outbox + local rollup cache → ack. Offline devices receive the command at the next heartbeat.
+
+## 8. Extension guide (for future developers)
+
+| Want to add | What to do | No need to modify |
+|-----------|--------|---------------|
+| A new rule type (e.g. "only learning apps 19:00–21:00") | `HomeworkRule(Rule)` class + register in `RuleRegistry` + new field in the policy body (bump `schema_version`) + dashboard form | `PolicyEngine`, `AppGuard` |
+| A new urgent command | `Command` class + agent-side handler + dashboard button | `CommandChannel` |
+| A new DNS filter | `DnsFilter` class + add to the pipeline config | `DnsServer`, upstream |
+| A new tray screen | QML page + view-model listening to `TrayBridge`; strings added to `vi.json` + `en.json` | Service |
+| A third language | Add `locales/xx.json`, add the code to `SUPPORTED`, plural rules in `check_i18n.py` | All code calling `t()` |
+| Change the database | SQLAlchemy URL + run Alembic | Use cases |
+| Another platform (Linux agent) | `platform/linux/*` implementing the Ports | `ogk_core`, modules |
+
+## 9. Configuration, logging and observability
+
+- **Configuration:** `pydantic-settings`, sources: environment variables > `config.toml`. Server secrets (`OGK_SIGNING_KEY`, `OGK_DATA_KEY`) only via env/secret file with mode 600.
+- **Logging:** structlog JSON; a `redact_pii` processor removes every key outside the allowlist; agent logs in `C:\ProgramData\OGK\logs` (rotating 5 × 2 MB).
+- **Metrics:** `/metrics` endpoint (Prometheus text, localhost only) — number of WS connections, command latency, average outbox size.
+- **Health:** `/healthz` (alive), `/readyz` (DB ok, signing key loaded).

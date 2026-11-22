@@ -1,0 +1,40 @@
+{
+  "app.name": "OGK",
+  "tray.tooltip.remaining": {
+    "other": "Còn {count} phút hôm nay"
+  },
+  "tray.menu.today": "Hôm nay em đã dùng gì",
+  "tray.menu.rules": "Luật của bố mẹ",
+  "tray.menu.changes": "Bố mẹ đã thay đổi gì",
+  "tray.menu.more_time": "Xin thêm giờ",
+  "tray.menu.wrong_block": "Con nghĩ trang này bị chặn nhầm",
+  "tray.menu.language": "Ngôn ngữ / Language",
+  "tray.started": "OGK đang bật. Bố mẹ đã đặt {quota} phút mỗi ngày.",
+  "warn.minutes_left": {
+    "other": "Còn {count} phút nữa là hết giờ hôm nay."
+  },
+  "grace.title": "Lưu bài nhé!",
+  "grace.body": "Máy sẽ khóa sau {seconds} giây.",
+  "grace.done": "Em lưu bài xong rồi",
+  "blocked.app.title": "Ứng dụng {subject} tạm dừng",
+  "blocked.domain.title": "Trang {subject} bị chặn",
+  "reason.category_blocked": "Trang này thuộc nhóm {category}. Luật do {set_by} đặt.",
+  "reason.budget_exhausted": {
+    "other": "Nhóm {category} đã dùng hết {count} phút hôm nay. Luật do {set_by} đặt."
+  },
+  "reason.schedule_closed": "Bây giờ là giờ nghỉ theo lịch. Luật do {set_by} đặt.",
+  "category.education": "Học tập",
+  "category.entertainment": "Giải trí",
+  "category.social": "Mạng xã hội",
+  "category.games": "Trò chơi",
+  "category.adult": "Không phù hợp lứa tuổi",
+  "category.uncategorized": "Chưa phân loại",
+  "dash.lock_now": "Khóa ngay",
+  "dash.add_15": "Cộng 15 phút",
+  "dash.requests.pending": {
+    "other": "{count} yêu cầu đang chờ"
+  },
+  "dash.confirm.visible_to_child": "Con sẽ thấy thay đổi này trong nhật ký.",
+  "dash.confirm.lock": "Khóa máy của {name} ngay?",
+  "common.loading": "Đang tải…"
+}

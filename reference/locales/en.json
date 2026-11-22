@@ -1,0 +1,44 @@
+{
+  "app.name": "OGK",
+  "tray.tooltip.remaining": {
+    "one": "{count} minute left today",
+    "other": "{count} minutes left today"
+  },
+  "tray.menu.today": "What I used today",
+  "tray.menu.rules": "My parents' rules",
+  "tray.menu.changes": "What my parents changed",
+  "tray.menu.more_time": "Ask for more time",
+  "tray.menu.wrong_block": "I think this was blocked by mistake",
+  "tray.menu.language": "Ngôn ngữ / Language",
+  "tray.started": "OGK is on. Your parents set {quota} minutes per day.",
+  "warn.minutes_left": {
+    "one": "{count} minute left for today.",
+    "other": "{count} minutes left for today."
+  },
+  "grace.title": "Save your work!",
+  "grace.body": "The computer will lock in {seconds} seconds.",
+  "grace.done": "I've saved my work",
+  "blocked.app.title": "{subject} is paused",
+  "blocked.domain.title": "{subject} is blocked",
+  "reason.category_blocked": "This site is in the {category} group. Rule set by {set_by}.",
+  "reason.budget_exhausted": {
+    "one": "{category} has used its {count} minute today. Rule set by {set_by}.",
+    "other": "{category} has used all {count} minutes today. Rule set by {set_by}."
+  },
+  "reason.schedule_closed": "It's a break time on your schedule. Rule set by {set_by}.",
+  "category.education": "Learning",
+  "category.entertainment": "Entertainment",
+  "category.social": "Social media",
+  "category.games": "Games",
+  "category.adult": "Not suitable for your age",
+  "category.uncategorized": "Uncategorized",
+  "dash.lock_now": "Lock now",
+  "dash.add_15": "Add 15 minutes",
+  "dash.requests.pending": {
+    "one": "{count} pending request",
+    "other": "{count} pending requests"
+  },
+  "dash.confirm.visible_to_child": "Your child will see this change in the log.",
+  "dash.confirm.lock": "Lock {name}'s computer now?",
+  "common.loading": "Loading…"
+}

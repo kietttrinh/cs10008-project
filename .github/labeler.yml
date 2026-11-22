@@ -1,0 +1,8 @@
+# actions/labeler v5: auto-labels PRs by changed folders (matches the assignments in docs/10_ASSIGNMENTS.md)
+"owner:client": [{ changed-files: [{ any-glob-to-any-file: ["apps/agent/ogk_agent/**", "apps/agent/installer/**", "packages/ogk_core/ogk_core/domain/**"] }] }]
+"owner:server": [{ changed-files: [{ any-glob-to-any-file: ["apps/server/ogk_server/api/**", "apps/server/ogk_server/application/**", "apps/server/ogk_server/auth/**", "apps/server/ogk_server/infra/**", "apps/server/ogk_server/workers/**", "apps/server/migrations/**", "packages/ogk_core/ogk_core/crypto/**"] }] }]
+"owner:ui":     [{ changed-files: [{ any-glob-to-any-file: ["apps/agent/tray/**", "apps/server/ogk_server/web/templates/**", "apps/server/ogk_server/web/static/**", "packages/ogk_core/ogk_core/i18n/**", "packages/ogk_core/ogk_core/locales/**"] }] }]
+"contract":     [{ changed-files: [{ any-glob-to-any-file: ["packages/ogk_core/ogk_core/protocol/**", "apps/server/ogk_server/web/viewmodels.py", "packages/ogk_core/ogk_core/domain/events.py"] }] }]
+"privacy":      [{ changed-files: [{ any-glob-to-any-file: ["PRIVACY.md", "packages/ogk_core/ogk_core/domain/events.py"] }] }]
+"area:docs":    [{ changed-files: [{ any-glob-to-any-file: ["docs/**", "*.md"] }] }]
+"area:infra":   [{ changed-files: [{ any-glob-to-any-file: [".github/**", "tools/**", ".claude/**", "pyproject.toml", "**/pyproject.toml", "uv.lock"] }] }]

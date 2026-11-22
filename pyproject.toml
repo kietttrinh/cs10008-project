@@ -1,0 +1,64 @@
+[project]
+name = "ogk"
+version = "0.1.0"
+description = "OGK — hỗ trợ quản lý việc dùng máy tính của trẻ em (đồ án Mạng máy tính)"
+requires-python = ">=3.12"
+dependencies = []
+
+[tool.uv]
+package = false
+
+[tool.uv.workspace]
+members = ["packages/ogk_core", "apps/agent", "apps/server"]
+
+[tool.uv.sources]
+ogk-core = { workspace = true }
+ogk-agent = { workspace = true }
+ogk-server = { workspace = true }
+
+[dependency-groups]
+dev = [
+  "ogk-core", "ogk-agent", "ogk-server",
+  "pytest>=8", "pytest-asyncio>=0.24", "hypothesis>=6", "dnspython>=2.6", "httpx>=0.27",
+  "ruff>=0.6", "mypy>=1.11", "import-linter>=2.0", "pre-commit>=3.8",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+extend-exclude = ["reference", "*.md"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S", "ASYNC", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003", "S101"]   # cho phép chữ tiếng Việt và assert trong test
+
+[tool.ruff.lint.per-file-ignores]
+"**/tests/**" = ["S"]
+"tools/**" = ["S603", "S607", "E501", "RUF017", "RUF059", "E741"]
+
+[tool.mypy]
+strict = true
+files = ["packages/ogk_core/ogk_core"]
+plugins = ["pydantic.mypy"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["packages/ogk_core/tests", "apps/agent/tests", "apps/server/tests", "tools/tests"]
+markers = ["windows: chỉ chạy trên Windows", "slow: test chậm"]
+addopts = "--import-mode=importlib"
+
+[tool.importlinter]
+root_packages = ["ogk_core", "ogk_agent", "ogk_server"]
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "Lõi ogk_core độc lập framework/OS"
+type = "forbidden"
+source_modules = ["ogk_core"]
+forbidden_modules = ["ogk_agent", "ogk_server", "fastapi", "sqlalchemy", "httpx", "websockets", "dnslib", "PySide6", "win32api", "win32service"]
+
+[[tool.importlinter.contracts]]
+name = "Agent và server không import lẫn nhau"
+type = "independence"
+modules = ["ogk_agent", "ogk_server"]

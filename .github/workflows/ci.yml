@@ -1,0 +1,49 @@
+name: CI
+# CI runs EXACTLY the command every human/agent runs locally: python tools/dev.py check
+on:
+  push: { branches: [main] }
+  pull_request:
+  merge_group:            # if the merge queue is enabled
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+env:
+  PYTHONUTF8: "1"         # Windows runners default to cp1252 for piped output; tools print non-ASCII (e.g. lint-imports contract names)
+
+jobs:
+  check-linux:
+    name: check (ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: astral-sh/setup-uv@v5
+        with: { enable-cache: true }
+      - uses: actions/setup-python@v5
+        with: { python-version-file: ".python-version" }
+      - name: Install reference deps
+        run: pip install -r reference/requirements.txt
+      - name: Setup (uv sync if pyproject exists)
+        run: python tools/dev.py setup
+      - name: Check (same as local)
+        run: python tools/dev.py check
+      - name: Privacy guard vs base (PRIVACY.md must change together with the data model)
+        if: github.event_name == 'pull_request'
+        run: python tools/guards/check_privacy.py --base origin/${{ github.base_ref }}
+      - name: Secrets scan
+        run: uvx --from detect-secrets==1.5.0 detect-secrets-hook --baseline .secrets.baseline $(git ls-files)  # pragma: allowlist secret
+
+  check-windows:
+    name: check (windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with: { enable-cache: true }
+      - uses: actions/setup-python@v5
+        with: { python-version-file: ".python-version" }
+      - run: pip install -r reference/requirements.txt
+      - run: python tools/dev.py setup
+      - run: python tools/dev.py check

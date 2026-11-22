@@ -1,0 +1,18 @@
+name: Release (installer)
+on:
+  push: { tags: ["v*"] }
+permissions:
+  contents: write
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync --all-packages
+      - run: uv run pyinstaller --noconfirm --onedir --name ogk-service apps/agent/ogk_agent/service/__main__.py --hidden-import win32timezone
+      - run: uv run pyinstaller --noconfirm --onedir --windowed --name ogk-tray apps/agent/tray/__main__.py --add-data "packages/ogk_core/ogk_core/locales;ogk_core/locales" --collect-data babel
+      - run: choco install innosetup -y && iscc apps/agent/installer/ogk.iss
+      - name: GitHub Release
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: gh release create "${{ github.ref_name }}" apps/agent/installer/Output/*.exe --generate-notes

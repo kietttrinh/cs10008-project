@@ -1,0 +1,54 @@
+# Folder assignments — see docs/10_ASSIGNMENTS.md
+# tools/github/setup_repo.sh replaces @sv-client @sv-server @sv-ui with the real usernames.
+# GitHub applies the LAST MATCHING LINE → shared-boundary and team-wide lines must stay at the bottom.
+
+*                                              @sv-client @sv-server @sv-ui
+
+# ── SV-Client: agent service on the child's PC ────────────────────────
+/packages/ogk_core/ogk_core/domain/            @sv-client
+/apps/agent/ogk_agent/                         @sv-client
+/apps/agent/installer/                         @sv-client
+/apps/agent/tests/service/                     @sv-client
+/data/doh_endpoints.csv                        @sv-client
+
+# ── SV-Server: backend, DB, security, infrastructure ─────────────────
+/apps/server/                                  @sv-server
+/packages/ogk_core/ogk_core/crypto/            @sv-server
+/packages/ogk_core/ogk_core/protocol/messages.py  @sv-server @sv-client
+/packages/ogk_core/ogk_core/protocol/canonical.py @sv-server @sv-client
+/tools/                                        @sv-server
+/.github/                                      @sv-server
+/pyproject.toml                                @sv-server
+/docs/04_SECURITY_CIA.md                       @sv-server
+/docs/09_TEAM_WORKFLOW.md                      @sv-server
+
+# ── SV-UI: tray + web dashboard + i18n ────────────────────────────────
+/apps/agent/tray/                              @sv-ui
+/apps/agent/tests/tray/                        @sv-ui
+/apps/server/ogk_server/web/templates/         @sv-ui
+/apps/server/ogk_server/web/static/            @sv-ui
+/apps/server/ogk_server/web/fixtures/          @sv-ui
+/apps/server/tests/web/                        @sv-ui @sv-server
+/packages/ogk_core/ogk_core/i18n/              @sv-ui
+/packages/ogk_core/ogk_core/locales/           @sv-ui
+/data/categories.csv                           @sv-ui @sv-client
+/data/test_domains.csv                         @sv-ui @sv-client
+/docs/06_TEST_PLAN.md                          @sv-ui
+/docs/08_I18N.md                               @sv-ui
+
+# ── Shared boundary: both sides must approve ─────────────────────────
+/packages/ogk_core/ogk_core/protocol/ipc.py    @sv-client @sv-ui
+/apps/server/ogk_server/web/viewmodels.py      @sv-server @sv-ui
+/apps/server/ogk_server/web/routes.py          @sv-server @sv-ui
+/apps/agent/ogk_agent/ipc/                     @sv-client @sv-ui
+/apps/agent/tray/bridge.py                     @sv-ui @sv-client
+
+# ── Shared: whole team ────────────────────────────────────────────────
+/packages/ogk_core/ogk_core/domain/events.py   @sv-client @sv-server @sv-ui
+/PRIVACY.md                                    @sv-client @sv-server @sv-ui
+/CLAUDE.md                                     @sv-client @sv-server @sv-ui
+/.claude/                                      @sv-client @sv-server @sv-ui
+/data/nt6_allowlist.json                       @sv-client @sv-server @sv-ui
+/docs/01_PDD.md                                @sv-client @sv-server @sv-ui
+/docs/02_ARCHITECTURE.md                       @sv-client @sv-server @sv-ui
+/docs/10_ASSIGNMENTS.md                        @sv-client @sv-server @sv-ui
