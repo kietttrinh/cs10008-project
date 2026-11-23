@@ -1,3 +1,8 @@
+"""SQLAlchemy models following the ERD in docs/02 §5 (CHECK, UNIQUE, CASCADE, indexes).
+
+Owner: SV-Server · Task: T-006
+"""
+
 """Model SQLAlchemy 2.0 cho OGK-Server, theo ERD ở docs/02_ARCHITECTURE.md §5.
 
 Quy ước dùng chung cho mọi bảng
