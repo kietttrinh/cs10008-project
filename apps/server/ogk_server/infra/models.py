@@ -70,6 +70,7 @@ REQUEST_STATUSES = ("pending", "approved", "rejected")
 COMMAND_KINDS = ("lock", "unlock", "add_minutes", "purge", "refresh_policy")  # 02 §4.5
 COMMAND_STATUSES = ("pending", "acked", "expired")
 AUDIT_ACTOR_ROLES = ("parent", "admin", "system")  # system = worker tự động
+REQUEST_REASONS = ("homework", "unfinished", "other")
 
 
 def _in(column: str, values: tuple[str, ...]) -> str:
@@ -288,7 +289,7 @@ class ChildRequest(Base):
     kind: Mapped[str] = mapped_column(String(16), nullable=False)
     subject: Mapped[str | None] = mapped_column(String(255))  # app/miền bị chặn nhầm
     minutes: Mapped[int | None] = mapped_column(Integer)  # số phút xin thêm
-    note: Mapped[str | None] = mapped_column(String(500))  # lý do trẻ tự gõ
+    reason: Mapped[str | None] = mapped_column(String(16))
     status: Mapped[str] = mapped_column(
         String(10), nullable=False, default="pending", server_default="pending"
     )
@@ -298,6 +299,7 @@ class ChildRequest(Base):
     decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     __table_args__ = (
+        CheckConstraint(_in("reason", REQUEST_REASONS), name="reason"),
         CheckConstraint(_in("kind", REQUEST_KINDS), name="kind"),
         CheckConstraint(_in("status", REQUEST_STATUSES), name="status"),
         # Xin giờ thì phải có số phút hợp lý; báo chặn nhầm thì phải nói rõ cái gì.
@@ -307,6 +309,7 @@ class ChildRequest(Base):
             name="more_time_minutes",
         ),
         CheckConstraint("kind <> 'wrong_block' OR subject IS NOT NULL", name="wrong_block_subject"),
+        CheckConstraint("kind = 'more_time' OR reason IS NULL", name="reason_only_more_time"),
         # Đang chờ ⇔ chưa có thời điểm quyết định
         CheckConstraint(
             "(status = 'pending' AND decided_at IS NULL)"
@@ -317,6 +320,7 @@ class ChildRequest(Base):
             "decided_at IS NULL OR decided_at >= created_at", name="decided_after_created"
         ),
         Index("ix_child_request_child_id_status", "child_id", "status"),
+        Index("ix_child_request_created_at", "created_at"),
     )
 
 
