@@ -1,9 +1,8 @@
 """SQLAlchemy models following the ERD in docs/02 §5 (CHECK, UNIQUE, CASCADE, indexes).
 
 Owner: SV-Server · Task: T-006
-"""
 
-"""Model SQLAlchemy 2.0 cho OGK-Server, theo ERD ở docs/02_ARCHITECTURE.md §5.
+Model SQLAlchemy 2.0 cho OGK-Server, theo ERD ở docs/02_ARCHITECTURE.md §5.
 
 Quy ước dùng chung cho mọi bảng
 -------------------------------
@@ -110,20 +109,14 @@ class Parent(Base):
     __tablename__ = "parent"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
-    locale: Mapped[str] = mapped_column(
-        String(2), nullable=False, default="vi", server_default="vi"
-    )
+    locale: Mapped[str] = mapped_column(String(2), nullable=False, default="vi", server_default="vi")
     email_enc: Mapped[str] = mapped_column(String(400), nullable=False)  # email ≤ 254 B → 376
     email_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
     pw_hash: Mapped[str] = mapped_column(String(255), nullable=False)  # argon2id ≈ 97 ký tự
     totp_secret_enc: Mapped[str | None] = mapped_column(String(128))  # NULL = chưa bật TOTP
-    failed_logins: Mapped[int] = mapped_column(
-        Integer, nullable=False, default=0, server_default=text("0")
-    )
+    failed_logins: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
     locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    role: Mapped[str] = mapped_column(
-        String(10), nullable=False, default="parent", server_default="parent"
-    )
+    role: Mapped[str] = mapped_column(String(10), nullable=False, default="parent", server_default="parent")
 
     __table_args__ = (
         CheckConstraint(_in("locale", LOCALES), name="locale"),
@@ -145,9 +138,7 @@ class Child(Base):
     )
     display_name_enc: Mapped[str] = mapped_column(String(400), nullable=False)
     birth_year: Mapped[int] = mapped_column(Integer, nullable=False)  # mục đích ghi ở PRIVACY.md
-    age_preset: Mapped[str] = mapped_column(
-        String(10), nullable=False, default="6-11", server_default="6-11"
-    )
+    age_preset: Mapped[str] = mapped_column(String(10), nullable=False, default="6-11", server_default="6-11")
 
     __table_args__ = (
         # Khoảng cố định; kiểm tra tuổi chính xác (so với năm hiện tại) làm ở Pydantic
@@ -163,17 +154,13 @@ class Device(Base):
     __tablename__ = "device"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
-    child_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("child.id", ondelete="CASCADE"), nullable=False, index=True
-    )
+    child_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("child.id", ondelete="CASCADE"), nullable=False, index=True)
     # SHA256(MachineGuid || salt_cài_đặt): không lưu MAC/serial thô (NT2, 02 §7.1)
     fingerprint_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     agent_pubkey: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)  # Ed25519
     hostname_enc: Mapped[str | None] = mapped_column(String(128))  # /enroll không gửi hostname
     last_seen: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    status: Mapped[str] = mapped_column(
-        String(10), nullable=False, default="active", server_default="active"
-    )
+    status: Mapped[str] = mapped_column(String(10), nullable=False, default="active", server_default="active")
 
     __table_args__ = (
         CheckConstraint(_in("status", DEVICE_STATUSES), name="status"),
@@ -199,12 +186,8 @@ class EnrollCode(Base):
     __tablename__ = "enroll_code"
 
     code_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
-    child_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("child.id", ondelete="CASCADE"), nullable=False, index=True
-    )
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, default=_utcnow
-    )
+    child_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("child.id", ondelete="CASCADE"), nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # có → 409
 
@@ -223,9 +206,7 @@ class Policy(Base):
     __tablename__ = "policy"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
-    child_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("child.id", ondelete="CASCADE"), nullable=False
-    )
+    child_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("child.id", ondelete="CASCADE"), nullable=False)
     version: Mapped[int] = mapped_column(Integer, nullable=False)
     body: Mapped[dict[str, Any]] = mapped_column(JsonType, nullable=False)
     signature: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)  # Ed25519(JCS(body))
@@ -256,17 +237,11 @@ class UsageEvent(Base):
 
     eid: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)  # không default: agent sinh
     ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    device_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("device.id", ondelete="CASCADE"), nullable=False
-    )
-    child_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("child.id", ondelete="CASCADE"), nullable=False
-    )
+    device_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("device.id", ondelete="CASCADE"), nullable=False)
+    child_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("child.id", ondelete="CASCADE"), nullable=False)
     type: Mapped[str] = mapped_column(String(20), nullable=False)
     subject: Mapped[str] = mapped_column(String(255), nullable=False)  # tên app hoặc eTLD+1
-    duration_sec: Mapped[int] = mapped_column(
-        Integer, nullable=False, default=0, server_default=text("0")
-    )
+    duration_sec: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
     policy_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
 
     __table_args__ = (
@@ -288,19 +263,13 @@ class ChildRequest(Base):
     __tablename__ = "child_request"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
-    child_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("child.id", ondelete="CASCADE"), nullable=False
-    )
+    child_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("child.id", ondelete="CASCADE"), nullable=False)
     kind: Mapped[str] = mapped_column(String(16), nullable=False)
     subject: Mapped[str | None] = mapped_column(String(255))  # app/miền bị chặn nhầm
     minutes: Mapped[int | None] = mapped_column(Integer)  # số phút xin thêm
     reason: Mapped[str | None] = mapped_column(String(16))
-    status: Mapped[str] = mapped_column(
-        String(10), nullable=False, default="pending", server_default="pending"
-    )
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, default=_utcnow
-    )
+    status: Mapped[str] = mapped_column(String(10), nullable=False, default="pending", server_default="pending")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
     decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     __table_args__ = (
@@ -317,13 +286,10 @@ class ChildRequest(Base):
         CheckConstraint("kind = 'more_time' OR reason IS NULL", name="reason_only_more_time"),
         # Đang chờ ⇔ chưa có thời điểm quyết định
         CheckConstraint(
-            "(status = 'pending' AND decided_at IS NULL)"
-            " OR (status <> 'pending' AND decided_at IS NOT NULL)",
+            "(status = 'pending' AND decided_at IS NULL) OR (status <> 'pending' AND decided_at IS NOT NULL)",
             name="decided_consistent",
         ),
-        CheckConstraint(
-            "decided_at IS NULL OR decided_at >= created_at", name="decided_after_created"
-        ),
+        CheckConstraint("decided_at IS NULL OR decided_at >= created_at", name="decided_after_created"),
         Index("ix_child_request_child_id_status", "child_id", "status"),
         Index("ix_child_request_created_at", "created_at"),
     )
@@ -338,25 +304,18 @@ class Command(Base):
     __tablename__ = "command"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
-    device_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("device.id", ondelete="CASCADE"), nullable=False
-    )
+    device_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("device.id", ondelete="CASCADE"), nullable=False)
     kind: Mapped[str] = mapped_column(String(20), nullable=False)
     args: Mapped[dict[str, Any]] = mapped_column(JsonType, nullable=False, default=dict)
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, default=_utcnow
-    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
     acked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    status: Mapped[str] = mapped_column(
-        String(10), nullable=False, default="pending", server_default="pending"
-    )
+    status: Mapped[str] = mapped_column(String(10), nullable=False, default="pending", server_default="pending")
 
     __table_args__ = (
         CheckConstraint(_in("kind", COMMAND_KINDS), name="kind"),
         CheckConstraint(_in("status", COMMAND_STATUSES), name="status"),
         CheckConstraint(
-            "(status = 'acked' AND acked_at IS NOT NULL)"
-            " OR (status <> 'acked' AND acked_at IS NULL)",
+            "(status = 'acked' AND acked_at IS NOT NULL) OR (status <> 'acked' AND acked_at IS NULL)",
             name="acked_consistent",
         ),
         Index("ix_command_device_id_status", "device_id", "status"),  # lệnh chờ ở heartbeat
@@ -378,9 +337,7 @@ class AuditLog(Base):
     __tablename__ = "audit_log"
 
     # BIGINT trên PostgreSQL; SQLite chỉ tự tăng với đúng "INTEGER PRIMARY KEY"
-    seq: Mapped[int] = mapped_column(
-        BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True
-    )
+    seq: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
     # Gán trong Python (không server_default) vì ts nằm trong dữ liệu được băm
     ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     actor_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)  # không FK; None khi role=system
@@ -441,9 +398,7 @@ class RefreshToken(Base):
     )
     family_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    used: Mapped[bool] = mapped_column(
-        Boolean, nullable=False, default=False, server_default=false()
-    )
+    used: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
 
     __table_args__ = (CheckConstraint("length(token_hash) = 64", name="token_hash_len"),)
 
@@ -456,15 +411,11 @@ class DailyRollup(Base):
 
     __tablename__ = "daily_rollup"
 
-    child_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("child.id", ondelete="CASCADE"), nullable=False
-    )
+    child_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("child.id", ondelete="CASCADE"), nullable=False)
     day: Mapped[date] = mapped_column(Date, nullable=False)
     type: Mapped[str] = mapped_column(String(20), nullable=False)
     subject: Mapped[str] = mapped_column(String(255), nullable=False)
-    total_sec: Mapped[int] = mapped_column(
-        Integer, nullable=False, default=0, server_default=text("0")
-    )
+    total_sec: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
     count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
 
     __table_args__ = (
