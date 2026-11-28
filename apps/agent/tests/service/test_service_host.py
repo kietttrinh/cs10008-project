@@ -18,10 +18,14 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
+from ogk_agent.modules.base import AgentContext, Module
 from ogk_agent.platform.fake.clock import FakeClock
 from ogk_agent.platform.fake.service_control import FakeServiceControl
-from ogk_agent.service.agent import build_agent
+from ogk_agent.service.agent import Agent, build_agent
+from ogk_agent.service.event_bus import EventBus
 from ogk_agent.service.host import ServiceHost, ServiceState
+from ogk_agent.service.supervisor import SupervisorConfig
+from ogk_core.domain.clock import TrustedTime
 
 TICK = 0.01  # the host's checkpoint interval in these tests (production: 0.5 s)
 LIMIT = 5.0  # generous upper bound for any wait; only reached when something is broken
@@ -92,6 +96,9 @@ class FakeAgent:
     def request_stop(self) -> None:
         self.stop_requests += 1
         self._stop.set()
+
+    def shutdown_budget(self) -> float:
+        return 5.0
 
 
 def make_host(factory: Callable[[], object]) -> tuple[ServiceHost, FakeServiceControl]:
@@ -277,8 +284,8 @@ def test_f4_6_running_is_never_reported_after_stop_pending() -> None:
 
     control.on_stop_pending = launch_now
     starter, started = in_thread(host.start)
-    # The hook runs while stop() holds the host's lock, so the agent must already be
-    # inside run(): building it needs that lock too, and would wait for the hook.
+    # The agent must already be inside run(), so the launch can happen while the
+    # hook holds up the STOP_PENDING report.
     assert agent.running.wait(LIMIT)
     assert host.stop(LIMIT) is True
     starter.join(LIMIT)
@@ -393,3 +400,163 @@ def test_f4_6_host_request_stop_from_another_thread_wakes_wait(tmp_path: Path) -
     stopper.join(LIMIT)
     assert host.stop(LIMIT) is True
     assert control.reports()[-1] == (S.STOPPED, 0, 0, 0)
+
+
+# --------------------------------------------------------------------------- request_stop is the stop path
+
+
+class BlockingControl(FakeServiceControl):
+    """Holds ONE chosen report (state + checkpoint) until `release` is set."""
+
+    def __init__(self, state: ServiceState, checkpoint: int) -> None:
+        super().__init__()
+        self.target = (state, checkpoint)
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def report(self, state: ServiceState, checkpoint: int = 0, wait_hint_ms: int = 0, exit_code: int = 0) -> None:
+        if (state, checkpoint) == self.target and not self.entered.is_set():
+            self.entered.set()
+            self.release.wait(LIMIT)
+        super().report(state, checkpoint, wait_hint_ms, exit_code)
+
+
+def test_f4_6_request_stop_reports_stop_pending_itself(tmp_path: Path) -> None:
+    # SvcStop only calls request_stop(), so request_stop() must be what tells the SCM
+    # "stopping"; stop() must not report STOP_PENDING a second time.
+    host, control = make_host(lambda: build_agent(data_dir=tmp_path, clock=FakeClock()))
+    assert host.start() is True
+    caller, _ = in_thread(host.request_stop)
+    caller.join(LIMIT)
+    assert control.states()[-1] is S.STOP_PENDING
+    assert host.stop(LIMIT) is True
+    assert collapse(control.states()) == [S.START_PENDING, S.RUNNING, S.STOP_PENDING, S.STOPPED]
+    assert control.states().count(S.STOP_PENDING) == 1
+
+
+def test_f4_6_slow_start_report_does_not_delay_request_stop() -> None:
+    control = BlockingControl(S.START_PENDING, 1)
+    host = ServiceHost(FakeAgent, control, tick=TICK)
+    starter, started = in_thread(host.start)
+    assert control.entered.wait(LIMIT)  # start() is stuck inside its first report
+    try:
+        began = time.monotonic()
+        host.request_stop()
+        assert time.monotonic() - began < 0.5
+    finally:
+        control.release.set()
+    starter.join(LIMIT)
+    assert started == [False]
+    assert host.stop(LIMIT) is True
+    assert collapse(control.states()) == [S.START_PENDING, S.STOP_PENDING, S.STOPPED]
+
+
+def test_f4_6_stop_request_during_a_slow_running_report_comes_after_it() -> None:
+    control = BlockingControl(S.RUNNING, 0)
+    host = ServiceHost(FakeAgent, control, tick=TICK)
+    starter, _ = in_thread(host.start)
+    assert control.entered.wait(LIMIT)
+    try:
+        began = time.monotonic()
+        host.request_stop()
+        assert time.monotonic() - began < 0.5
+    finally:
+        control.release.set()
+    starter.join(LIMIT)
+    assert host.stop(LIMIT) is True
+    # never STOP_PENDING -> RUNNING: the late RUNNING report is followed by STOP_PENDING
+    assert collapse(control.states()) == [S.START_PENDING, S.RUNNING, S.STOP_PENDING, S.STOPPED]
+
+
+def test_f4_6_stopped_waits_for_a_report_still_in_flight() -> None:
+    # stop() on another thread while start() is stuck reporting RUNNING: STOPPED must
+    # come last, after RUNNING and the STOP_PENDING owed after it.
+    control = BlockingControl(S.RUNNING, 0)
+    host = ServiceHost(FakeAgent, control, tick=TICK)
+    starter, _ = in_thread(host.start)
+    assert control.entered.wait(LIMIT)
+    stopper, stopped = in_thread(lambda: host.stop(LIMIT))
+    time.sleep(0.2)  # let stop() reach its wait for the report in flight
+    control.release.set()
+    starter.join(LIMIT)
+    stopper.join(LIMIT)
+    assert stopped == [True]
+    assert collapse(control.states()) == [S.START_PENDING, S.RUNNING, S.STOP_PENDING, S.STOPPED]
+
+
+# --------------------------------------------------------------------------- start deadline
+
+
+def test_f4_6_start_deadline_ends_a_factory_that_never_returns() -> None:
+    gate = threading.Event()
+
+    def stuck_factory() -> FakeAgent:
+        gate.wait(LIMIT)  # "never" returns, within this test
+        return FakeAgent()
+
+    control = FakeServiceControl()
+    host = ServiceHost(stuck_factory, control, tick=TICK, start_deadline_s=0.2)
+    try:
+        began = time.monotonic()
+        assert host.start() is False
+        assert time.monotonic() - began < 2.0
+        assert host.wait(0) is True  # SvcDoRun goes on to stop() by itself
+        assert host.exit_code == 1
+        assert host.stop(0.1) is False  # the factory still hangs
+    finally:
+        gate.set()
+    assert host.finished.wait(LIMIT)
+    assert collapse(control.states()) == [S.START_PENDING, S.STOP_PENDING, S.STOPPED]
+    assert control.reports()[-1] == (S.STOPPED, 0, 0, 1)
+    assert control.errors() == ["agent_failed:start_timeout", "agent_stop_timeout"]
+
+
+def test_f4_6_start_deadline_ends_an_agent_that_never_launches() -> None:
+    agent = FakeAgent(launch_gate=threading.Event())
+    control = FakeServiceControl()
+    host = ServiceHost(lambda: agent, control, tick=TICK, start_deadline_s=0.2)
+    assert host.start() is False
+    assert host.stop(LIMIT) is True  # this agent does obey the stop request
+    assert agent.stop_requests >= 1
+    assert control.reports()[-1] == (S.STOPPED, 0, 0, 1)
+    assert control.errors() == ["agent_failed:start_timeout"]
+
+
+# --------------------------------------------------------------------------- stop budget
+
+
+class SlowStop(Module):
+    """A module whose stop() takes a while, like closing sockets."""
+
+    def __init__(self, bus: EventBus, ctx: AgentContext, name: str, stopped: list[str]) -> None:
+        super().__init__(bus, ctx)
+        self.name = name  # type: ignore[misc]
+        self.stopped = stopped
+
+    async def start(self) -> None:
+        return None
+
+    async def stop(self) -> None:
+        await asyncio.sleep(0.2)
+        self.stopped.append(self.name)
+
+
+def test_f4_6_stop_budget_lets_slow_stopping_modules_finish(tmp_path: Path) -> None:
+    stopped: list[str] = []
+
+    def factory() -> Agent:
+        clock = FakeClock()
+        ctx = AgentContext(clock=clock, trusted_time=TrustedTime(clock), data_dir=tmp_path)
+        bus = EventBus()
+        modules = [SlowStop(bus, ctx, f"m{i}", stopped) for i in range(3)]
+        return Agent(bus, ctx, modules, config=SupervisorConfig(stop_timeout=0.3))
+
+    host, control = make_host(factory)
+    assert host.stop_budget(0.1) == 0.1  # no agent yet: the caller's value
+    assert host.start() is True
+    budget = host.stop_budget(0.1)  # 3 x 0.3 + 2 = 2.9, but at least 5 s
+    assert budget == 5.0
+    assert host.stop(budget) is True  # 3 x 0.2 s of stops: far more than 0.1 s
+    assert stopped == ["m2", "m1", "m0"]
+    assert host.exit_code == 0
+    assert control.errors() == []  # in particular no agent_stop_timeout

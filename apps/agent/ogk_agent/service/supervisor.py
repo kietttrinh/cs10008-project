@@ -92,7 +92,10 @@ def worst_case_detection(config: SupervisorConfig) -> float:
 
 @dataclass(slots=True)
 class _Slot:
-    """Mutable book-keeping of one supervised module (private to the Supervisor)."""
+    """Mutable book-keeping of one supervised module (private to the Supervisor).
+
+    Owner: SV-Client · Task: T-013
+    """
 
     module: Module
     state: str = "starting"
@@ -145,27 +148,36 @@ class Supervisor:
         watchers: list[asyncio.Task[None]] = []
         launched: list[_Slot] = []
         try:
-            errors: list[str] = []
             for slot in self._slots:
                 launched.append(slot)  # before the await: a cancel mid-start still stops it
-                errors.append(await self._start(slot))
+                error = await self._start(slot)
+                # Supervise THIS module now: the first one (DNS) must not wait,
+                # unwatched, for the slower modules after it to finish starting.
+                watchers.append(asyncio.create_task(self._watch(slot, error), name=f"watch-{slot.module.name}"))
             self.launched.set()
-            watchers = [
-                asyncio.create_task(self._watch(slot, error), name=f"watch-{slot.module.name}")
-                for slot, error in zip(self._slots, errors, strict=True)
-            ]
             await asyncio.Event().wait()  # nothing to return: only cancellation ends run()
         finally:
             await self._shutdown(watchers, launched)
 
     async def _shutdown(self, watchers: list[asyncio.Task[None]], launched: list[_Slot]) -> None:
+        """Cancel the watchers, then stop every launched module in reverse order.
+
+        An impatient second cancel must not leave earlier modules running (DNS would
+        stay pointed at a dead listener), so each step finishes even when cancelled
+        again, and the cancellation is raised once everything had its chance.
+        """
         for watcher in watchers:
             watcher.cancel()
-        await asyncio.gather(*watchers, return_exceptions=True)
+        cancelled = await _wait_all(watchers)
         for slot in reversed(launched):
-            await self._stop(slot)
+            try:
+                await self._stop(slot)
+            except asyncio.CancelledError:
+                cancelled = True
         for slot in self._slots:
             slot.state = "stopped"
+        if cancelled:
+            raise asyncio.CancelledError
 
     async def _watch(self, slot: _Slot, error: str) -> None:
         """Supervision loop of ONE module. `error` is the result of its first start."""
@@ -209,31 +221,60 @@ class Supervisor:
     async def _start(self, slot: _Slot) -> str:
         """Start the module under its timeout; return "" or the error type."""
         slot.state = "starting"
-        _, error = await self._guarded(slot.module.start(), self._config.start_timeout)
+        _, error = await self._guarded(slot.module.start, self._config.start_timeout)
         if not error:
             slot.state = "running"
         return error
 
     async def _stop(self, slot: _Slot) -> None:
         """Stop the module under its timeout; every error is suppressed on purpose."""
-        await self._guarded(slot.module.stop(), self._config.stop_timeout)
+        await self._guarded(slot.module.stop, self._config.stop_timeout)
 
     async def _check(self, slot: _Slot) -> str:
         """Health check under its timeout; a raise, a hang or ok=False is a failure."""
-        report, error = await self._guarded(slot.module.health(), self._config.health_timeout)
+        report, error = await self._guarded(slot.module.health, self._config.health_timeout)
         if error:
             return error
         return "" if report is not None and report.ok else "unhealthy"
 
     @staticmethod
-    async def _guarded(awaitable: Awaitable[T], limit: float) -> tuple[T | None, str]:
-        """Await `awaitable` for at most `limit` s; turn any Exception into its type name.
+    async def _guarded(call: Callable[[], Awaitable[T]], limit: float) -> tuple[T | None, str]:
+        """Call the module method and await it for at most `limit` s; turn any failure
+        into an error type name instead of letting it escape.
 
-        Only `Exception` is caught: `CancelledError` is a BaseException and must keep
-        travelling up, otherwise the Supervisor could not be cancelled.
+        `call` is the method itself, not its result, so the call happens INSIDE the
+        try: a module method that raises synchronously is caught too.
+
+        A `CancelledError` has two possible origins. If THIS task is being cancelled
+        (`cancelling() > 0`), the Supervisor is shutting down: re-raise, or it could
+        never be stopped. Otherwise it came from inside the module (for example it
+        awaited a child task that somebody cancelled): that is a module failure.
         """
         try:
             async with asyncio.timeout(limit):
-                return await awaitable, ""
+                return await call(), ""
+        except asyncio.CancelledError:
+            task = asyncio.current_task()
+            if task is not None and task.cancelling() > 0:
+                raise
+            return None, "cancelled"
         except Exception as exc:
             return None, type(exc).__name__
+
+
+async def _wait_all(tasks: Sequence[asyncio.Task[None]]) -> bool:
+    """Wait until every task has ended, even through new cancellations.
+
+    Returns True if this coroutine was cancelled meanwhile. `asyncio.wait` (unlike
+    `gather`) never cancels the tasks it waits for, so retrying is safe.
+
+    Owner: SV-Client · Task: T-013
+    """
+    cancelled = False
+    pending = set(tasks)
+    while pending:
+        try:
+            _, pending = await asyncio.wait(pending)
+        except asyncio.CancelledError:
+            cancelled = True
+    return cancelled

@@ -190,3 +190,37 @@ async def test_f4_6_agent_run_raises_when_the_supervisor_dies(tmp_path: Path, mo
     agent = make_agent(tmp_path)
     with pytest.raises(LookupError):
         await asyncio.wait_for(agent.run(), timeout=5.0)
+
+
+# --------------------------------------------------------------------------- shutdown
+
+
+async def test_f4_6_agent_closes_the_bus_before_any_module_stops(tmp_path: Path) -> None:
+    # A handler still busy with an old event must be cancelled BEFORE the modules it
+    # might touch are stopped.
+    journal: list[str] = []
+    agent = make_agent(tmp_path, ("a",), journal)
+
+    async def held(event: object) -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            journal.append("handler cancelled")
+            raise
+
+    agent.bus.subscribe(int, held)
+    task = asyncio.create_task(agent.run())
+    assert await asyncio.to_thread(agent.launched.wait, 5.0)
+    agent.bus.publish_nowait(1)
+    await asyncio.sleep(0)  # the handler is now waiting
+    agent.request_stop()
+    await asyncio.wait_for(task, timeout=5.0)
+    assert journal == ["start a", "handler cancelled", "stop a"]
+
+
+@pytest.mark.parametrize(("count", "expected"), [(0, 5.0), (1, 5.0), (3, 11.0), (5, 17.0)])
+def test_f4_6_agent_shutdown_budget_covers_the_sequential_stops(tmp_path: Path, count: int, expected: float) -> None:
+    # The Supervisor stops modules ONE AFTER THE OTHER, each up to stop_timeout (3 s
+    # by default), so the host must wait at least that long, plus a margin.
+    names = tuple(f"m{i}" for i in range(count))
+    assert make_agent(tmp_path, names).shutdown_budget() == expected

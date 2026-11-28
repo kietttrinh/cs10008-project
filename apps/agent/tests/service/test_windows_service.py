@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -36,9 +37,11 @@ win32service = service_framework.win32service
 class StubHost:
     """Records what the service asks of the host."""
 
-    def __init__(self, exit_code: int = 0) -> None:
+    def __init__(self, exit_code: int = 0, budget: float = 0.0) -> None:
         self.calls: list[str] = []
         self.exit_code = exit_code
+        self.budget = budget
+        self.stop_timeouts: list[float] = []
 
     def start(self) -> bool:
         self.calls.append("start")
@@ -50,7 +53,11 @@ class StubHost:
 
     def stop(self, timeout: float = 10.0) -> bool:
         self.calls.append("stop")
+        self.stop_timeouts.append(timeout)
         return True
+
+    def stop_budget(self, default: float) -> float:
+        return max(default, self.budget)
 
     def request_stop(self) -> None:
         self.calls.append("request_stop")
@@ -82,8 +89,10 @@ def test_f4_6_windows_svcstop_only_signals() -> None:
     host = StubHost()
     service, reported = bare_service(host)
     service.SvcStop()
-    assert reported == [win32service.SERVICE_STOP_PENDING]
-    assert host.calls == ["request_stop"]  # no stop(), no join in the control handler
+    # STOP_PENDING is reported by host.request_stop() itself, in the right order
+    # with the other reports; SvcStop adds nothing and never joins.
+    assert reported == []
+    assert host.calls == ["request_stop"]
 
 
 def test_f4_6_windows_svcrun_starts_waits_stops_and_raises_on_failure() -> None:
@@ -108,3 +117,21 @@ def test_f4_6_windows_control_maps_states_and_leaves_stopped_to_pywin32() -> Non
         win32service.SERVICE_RUNNING,
         win32service.SERVICE_STOP_PENDING,
     ]
+
+
+def test_f4_6_windows_svcdorun_waits_for_the_agent_shutdown_budget() -> None:
+    host = StubHost(budget=20.0)  # e.g. six modules with a 3 s stop each
+    bare_service(host)[0].SvcDoRun()
+    assert host.stop_timeouts == [20.0]
+    small = StubHost(budget=1.0)
+    bare_service(small)[0].SvcDoRun()
+    assert small.stop_timeouts == [8.0]  # never below the service's own minimum
+
+
+def test_f4_6_windows_production_agent_has_no_enforcing_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # NT1 gate on the builder the service REALLY uses, not only on build_agent().
+    monkeypatch.setenv("PROGRAMDATA", str(tmp_path))
+    agent = service_framework._build_production_agent()
+    assert agent.modules == ()
+    assert agent.ctx.data_dir == tmp_path / "OGK"
+    assert agent.ctx.data_dir.is_dir()

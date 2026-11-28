@@ -25,12 +25,16 @@ from ogk_core.domain.clock import Clock, TrustedTime
 from ogk_agent.modules.base import AgentContext, Module
 from ogk_agent.platform.system_clock import SystemClock
 from ogk_agent.service.event_bus import EventBus
+from ogk_agent.service.paths import service_data_dir
 from ogk_agent.service.supervisor import Supervisor, SupervisorConfig
 
 # A module cannot be built before the bus and the context exist, so the composition
 # root receives "how to build it" (a factory) instead of a finished module. A Module
 # subclass whose constructor is (bus, ctx) is itself a valid factory.
 ModuleFactory = Callable[[EventBus, AgentContext], Module]
+
+_SHUTDOWN_MARGIN_S = 2.0  # for cancelling the watchers and closing the loop
+_MIN_SHUTDOWN_S = 5.0
 
 
 class Agent:
@@ -85,6 +89,9 @@ class Agent:
         try:
             await asyncio.wait((supervising, stopping), return_when=asyncio.FIRST_COMPLETED)
         finally:
+            # First silence the bus: handlers still busy with old events are
+            # cancelled before any module they could touch is stopped.
+            self.bus.close()
             # Cancelling the Supervisor is its normal shutdown path: it stops the
             # modules in reverse start order before the task ends.
             for task in tasks:
@@ -93,6 +100,14 @@ class Agent:
         if not stopping.done() or stopping.cancelled():
             supervising.result()  # re-raises the Supervisor's own error, if any
             raise RuntimeError("supervisor_ended")
+
+    def shutdown_budget(self) -> float:
+        """Seconds a clean stop may take: the Supervisor stops the modules one after
+        the other, each for up to `stop_timeout`, plus 2 s of margin (at least 5 s).
+
+        The service host waits this long before giving up on the agent's thread.
+        """
+        return max(_MIN_SHUTDOWN_S, len(self.modules) * self._config.stop_timeout + _SHUTDOWN_MARGIN_S)
 
     async def _announce_launch(self, supervisor: Supervisor) -> None:
         await supervisor.launched.wait()
@@ -149,3 +164,13 @@ def build_agent(
     bus = EventBus()
     ctx = AgentContext(clock=real_clock, trusted_time=TrustedTime(real_clock), data_dir=data_dir)
     return Agent(bus, ctx, [make(bus, ctx) for make in modules])
+
+
+def build_production_agent() -> Agent:
+    """The agent the service (and the console debug mode) really runs.
+
+    NT1 gate: like `build_agent()`, it starts no enforcing module yet.
+
+    Owner: SV-Client · Task: T-013
+    """
+    return build_agent(data_dir=service_data_dir())

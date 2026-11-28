@@ -6,13 +6,22 @@ The Windows half (`servicemanager`, `HandleCommandLine`) is replaced by
 
 from __future__ import annotations
 
+import _thread
+import io
 import json
 import sys
+import threading
+from pathlib import Path
 
+import ogk_core.i18n
 import pytest
+from ogk_agent.platform.fake.clock import FakeClock
 from ogk_agent.platform.fake.service_entry import FakeServiceEntry
 from ogk_agent.service.__main__ import main
-from ogk_agent.service.identity import SERVICE_NAME, service_texts
+from ogk_agent.service.agent import build_agent
+from ogk_agent.service.console import run_console
+from ogk_agent.service.identity import SERVICE_NAME, safe_service_texts, service_texts
+from ogk_agent.service.paths import service_data_dir
 from ogk_core.i18n.translator import LOCALES_DIR
 
 
@@ -39,7 +48,7 @@ def test_f4_6_entry_without_arguments_hands_over_to_the_scm() -> None:
     assert entry.calls == [("run_under_scm",)]
 
 
-@pytest.mark.parametrize("command", ["install", "remove", "start", "stop", "debug"])
+@pytest.mark.parametrize("command", ["start", "stop", "restart"])
 def test_f4_6_entry_with_arguments_runs_the_standard_command_line(command: str) -> None:
     entry = FakeServiceEntry(command_line_result=7)
     argv = ["ogk-service", command]
@@ -80,3 +89,113 @@ def test_f4_6_service_texts_come_from_the_catalog_in_the_install_language(enviro
     assert description == catalog["service.description"]
     assert name.startswith("OGK")
     assert SERVICE_NAME == "OGKService"
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError, OSError, ValueError])
+def test_f4_6_safe_service_texts_fall_back_when_the_catalog_is_missing(
+    monkeypatch: pytest.MonkeyPatch, error: type[Exception]
+) -> None:
+    # A frozen build without the locale data must still reach the SCM: the class
+    # attributes are read at import, before the service can report anything.
+    def broken(*args: object, **kwargs: object) -> None:
+        raise error("C:\\Program Files\\OGK\\locales\\vi.json")
+
+    monkeypatch.setattr(ogk_core.i18n, "Translator", broken)
+    assert safe_service_texts({}) == ("OGK computer-time service", "Applies the rules set by the parents.")
+
+
+def test_f4_6_safe_service_texts_use_the_catalog_when_present() -> None:
+    assert safe_service_texts({"OGK_INSTALL_LANG": "en"}) == service_texts({"OGK_INSTALL_LANG": "en"})
+
+
+# --------------------------------------------------------------------------- install/remove and debug
+
+
+def _no_entry() -> FakeServiceEntry:
+    raise AssertionError("the Windows entry must not be loaded")
+
+
+@pytest.mark.parametrize("command", ["install", "remove"])
+def test_f4_6_install_and_remove_point_to_the_dev_scripts(command: str, capsys: pytest.CaptureFixture[str]) -> None:
+    # pywin32's own install registers pythonservice.exe, which fails (error 1053)
+    # inside a uv virtual environment; the scripts register python.exe instead.
+    assert main(["ogk-service", command], platform="win32", load_entry=_no_entry) == 2
+    err = capsys.readouterr().err
+    assert "Install-OgkService.ps1" in err and "Remove-OgkService.ps1" in err
+
+
+@pytest.mark.parametrize("platform", ["win32", "darwin", "linux"])
+def test_f4_6_debug_runs_in_the_console_on_any_os(platform: str) -> None:
+    calls: list[str] = []
+
+    def fake_debug() -> int:
+        calls.append("debug")
+        return 7
+
+    assert main(["ogk-service", "debug"], platform=platform, load_entry=_no_entry, run_debug=fake_debug) == 7
+    assert calls == ["debug"]
+
+
+class SelfStoppingAgent:
+    """Launches, then ends on its own (as if it crashed cleanly)."""
+
+    def __init__(self) -> None:
+        self.launched = threading.Event()
+
+    async def run(self) -> None:
+        self.launched.set()
+
+    def request_stop(self) -> None:
+        return None
+
+    def shutdown_budget(self) -> float:
+        return 5.0
+
+
+def test_f4_6_console_debug_reports_an_agent_that_stops_itself_as_failed() -> None:
+    out = io.StringIO()
+    assert run_console(SelfStoppingAgent, out=out, wait_slice=0.01) == 1
+    lines = out.getvalue().splitlines()
+    assert "state=running checkpoint=0 exit_code=0" in lines
+    assert "error=agent_failed:agent_ended" in lines
+    assert lines[-2:] == ["state=stopped checkpoint=0 exit_code=1", "info=service_stopped"]
+
+
+def test_f4_6_console_debug_stops_cleanly_on_ctrl_c(tmp_path: Path) -> None:
+    agent = build_agent(data_dir=tmp_path, clock=FakeClock())
+
+    def press_ctrl_c() -> None:
+        if agent.launched.wait(5.0):
+            _thread.interrupt_main()  # what Ctrl+C does to the main thread
+
+    presser = threading.Thread(target=press_ctrl_c, name="test-ctrl-c")
+    presser.start()
+    out = io.StringIO()
+    code = run_console(lambda: agent, out=out, wait_slice=0.01)
+    presser.join(5.0)
+    assert code == 0
+    lines = out.getvalue().splitlines()
+    assert "info=ctrl_c" in lines
+    assert lines[-2:] == ["state=stopped checkpoint=0 exit_code=0", "info=service_stopped"]
+    for line in lines:  # codes only: "key=value" with no paths or other data
+        assert str(tmp_path) not in line and line.split("=")[0] in {"state", "info", "error"}
+
+
+def test_f4_6_service_data_dir_is_programdata_on_windows(tmp_path: Path) -> None:
+    folder = service_data_dir(platform="win32", environ={"PROGRAMDATA": str(tmp_path)})
+    assert folder == tmp_path / "OGK"
+    assert folder.is_dir()
+
+
+def test_f4_6_service_data_dir_is_a_temp_folder_elsewhere(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
+    folder = service_data_dir(platform="darwin", environ={})
+    assert folder == tmp_path / "ogk-debug"
+    assert folder.is_dir()
+
+
+def test_f4_6_safe_service_texts_survive_a_missing_i18n_stack(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A frozen build may lack Babel itself: then even IMPORTING the translator fails.
+    # That must happen inside safe_service_texts(), not when identity is imported.
+    monkeypatch.setitem(sys.modules, "ogk_core.i18n", None)  # "import ogk_core.i18n" now raises
+    assert safe_service_texts({}) == ("OGK computer-time service", "Applies the rules set by the parents.")

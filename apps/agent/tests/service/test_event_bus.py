@@ -184,6 +184,44 @@ async def test_f4_6_bus_publish_nowait_works_from_another_thread() -> None:
     assert seen == [(9, threading.current_thread().name)]
 
 
+async def test_f4_6_bus_close_cancels_pending_publish_tasks() -> None:
+    bus = EventBus()
+    seen: list[str] = []
+
+    async def held(event: Ping) -> None:
+        try:
+            await asyncio.Event().wait()  # a handler that would block shutdown
+        except asyncio.CancelledError:
+            seen.append("cancelled")
+            raise
+
+    bus.subscribe(Ping, held)
+    bus.publish_nowait(Ping())
+    await asyncio.sleep(0)  # the handler is now running
+    bus.close()
+    await _drain(bus)
+    assert seen == ["cancelled"]
+
+
+async def test_f4_6_bus_ignores_publish_nowait_after_close_and_logs_once_by_code() -> None:
+    bus = EventBus()
+    seen: list[int] = []
+
+    async def handler(event: Ping) -> None:
+        seen.append(event.n)
+
+    bus.subscribe(Ping, handler)
+    bus.close()
+    with capture_logs() as logs:
+        bus.publish_nowait(Ping(n=1))
+        bus.publish_nowait(Ping(n=2))
+        await asyncio.sleep(0)
+    assert seen == []
+    assert bus._tasks == set()
+    assert logs == [{"event": "bus_closed_publish_ignored", "log_level": "warning"}]
+    bus.close()  # closing twice is harmless
+
+
 async def _drain(bus: EventBus) -> None:
     """Wait until every publish_nowait task has finished."""
     for _ in range(100):

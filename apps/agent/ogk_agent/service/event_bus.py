@@ -32,6 +32,8 @@ class EventBus:
         # asyncio keeps only a WEAK reference to a running task, so a task created by
         # publish_nowait() could be garbage-collected mid-way. We hold it here until done.
         self._tasks: set[asyncio.Task[None]] = set()
+        self._closed = False
+        self._closed_logged = False
 
     def subscribe(self, event_type: type, handler: Handler) -> None:
         self._subs[event_type].append(handler)
@@ -61,9 +63,26 @@ class EventBus:
         `loop.call_soon_threadsafe(bus.publish_nowait, event)`: asyncio objects are not
         thread-safe, so only that one scheduling call may cross threads.
         """
+        if self._closed:
+            if not self._closed_logged:  # once, so a chatty source cannot flood the log
+                self._closed_logged = True
+                log.warning("bus_closed_publish_ignored")
+            return
         task = asyncio.get_running_loop().create_task(self._publish_logged(event))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+
+    def close(self) -> None:
+        """Stop accepting `publish_nowait` and cancel the handlers still running.
+
+        Called at the very start of shutdown: a handler still busy with an old event
+        must not act on a module that is about to be stopped. Must run on the loop
+        thread. `publish()` (awaited by its caller) is not affected. Calling it twice
+        is harmless.
+        """
+        self._closed = True
+        for task in list(self._tasks):
+            task.cancel()
 
     async def _publish_logged(self, event: Any) -> None:
         """Run `publish` and log a failure instead of leaving an unretrieved exception."""

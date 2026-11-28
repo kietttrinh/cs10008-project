@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import enum
 import threading
+import time
 from collections.abc import Callable, Sequence
 from typing import Protocol
 
@@ -60,6 +61,7 @@ class AgentLike(Protocol):
     def launched(self) -> threading.Event: ...
     async def run(self) -> None: ...
     def request_stop(self) -> None: ...
+    def shutdown_budget(self) -> float: ...
 
 
 class ServiceEntry(Protocol):
@@ -79,12 +81,23 @@ class ServiceEntry(Protocol):
         ...
 
 
+# The SCM gives up on a service that stays in START_PENDING for about 30 s; give up
+# a little earlier ourselves so the failure is ours, recorded and restartable.
+START_DEADLINE_S = 25.0
+
+
 class ServiceHost:
     """Owns the agent's loop thread and the order of the reported states.
 
-    The reports only move forward (START_PENDING -> RUNNING -> STOP_PENDING ->
-    STOPPED): once a stop has begun, `start()` never reports again, so the SCM can
-    never see RUNNING after STOP_PENDING.
+    Reporting rules, so the SCM never sees an impossible order such as RUNNING after
+    STOP_PENDING:
+    - A report is sent OUTSIDE the lock (a slow call must never hold up the control
+      handler), but it is counted "in flight" under the lock.
+    - Once a stop is requested, `start()` begins no new report.
+    - `request_stop()` reports STOP_PENDING itself. If another report is in flight at
+      that moment, it leaves a note instead, and that report's sender sends
+      STOP_PENDING right after its own. `stop()` waits for in-flight reports before
+      it reports STOPPED.
 
     Owner: SV-Client · Task: T-013
     """
@@ -96,59 +109,81 @@ class ServiceHost:
         *,
         tick: float = 0.5,
         start_wait_hint_ms: int = 5000,
+        stop_wait_hint_ms: int = 30000,
+        start_deadline_s: float = START_DEADLINE_S,
     ) -> None:
         self._factory = agent_factory
         self._control = control
         self._tick = tick  # how often START_PENDING is repeated while waiting
         self._start_hint_ms = start_wait_hint_ms  # must stay above `tick`
+        self._stop_hint_ms = stop_wait_hint_ms
+        self._start_deadline_s = start_deadline_s
         self.finished = threading.Event()  # set when the loop thread has ended
         self._stop_requested = threading.Event()
         self._wake = threading.Event()  # "stop requested OR finished": what wait() sleeps on
         # "the agent object exists now, or start() has nothing left to wait for":
         # wakes start() at once when the loop thread has built the agent.
         self._progress = threading.Event()
-        self._lock = threading.Lock()  # guards the fields below and the order of reports
+        self._lock = threading.Lock()  # held only to read or change the fields below
+        self._idle = threading.Condition(self._lock)  # "no report in flight"
+        self._in_flight = 0
+        self._stop_report_owed = False
         self._agent: AgentLike | None = None
         self._thread: threading.Thread | None = None
-        self._stopping = False
         self._exit_code = 0
         self._stop_lock = threading.Lock()  # makes stop() run once
         self._stop_result: bool | None = None
 
     @property
     def exit_code(self) -> int:
-        """0 after a normal life, 1 after the agent failed or ended by itself."""
+        """0 after a normal life, 1 after the agent failed, ended by itself or was too slow to start."""
         return self._exit_code
 
     def start(self) -> bool:
         """Start the loop thread; return True once the agent launched and RUNNING was
-        reported. Return False (no RUNNING) if it failed or a stop came first."""
+        reported. Return False (no RUNNING) if it failed, timed out or a stop came first."""
         with self._lock:
-            if self._thread is not None or self._stopping:
+            if self._thread is not None or self._stop_requested.is_set():
                 return False
-            self._control.log_info("service_starting")
-            self._control.report(ServiceState.START_PENDING, checkpoint=1, wait_hint_ms=self._start_hint_ms)
             # daemon: if the agent ever hangs past stop(), the process can still exit.
             self._thread = threading.Thread(target=self._work, name="ogk-agent-loop", daemon=True)
             self._thread.start()
+        self._control.log_info("service_starting")
+        if not self._report_unless_stopping(ServiceState.START_PENDING, checkpoint=1):
+            return False
         if not self._wait_for_launch() or not self._report_unless_stopping(ServiceState.RUNNING):
             return False
         self._control.log_info("service_running")
         return True
 
     def request_stop(self) -> None:
-        """Signal a stop and return at once. Never joins: the SCM control handler calls it."""
-        self._stop_requested.set()
+        """Signal a stop and report STOP_PENDING; return at once. Never joins: the SCM
+        control handler calls it. Later calls only signal again."""
+        with self._lock:
+            first = not self._stop_requested.is_set()
+            self._stop_requested.set()
+            report_now = first and self._in_flight == 0
+            if first and not report_now:
+                self._stop_report_owed = True  # the report in flight sends it after itself
+            if report_now:
+                self._in_flight += 1
+            agent = self._agent
         self._wake.set()
         self._progress.set()
-        with self._lock:
-            agent = self._agent
         if agent is not None:
             agent.request_stop()  # thread-safe and non-blocking by contract
+        if report_now:
+            self._send(ServiceState.STOP_PENDING, 1, self._stop_hint_ms)
 
     def wait(self, timeout: float | None = None) -> bool:
         """Sleep until a stop was requested or the loop thread ended; False on timeout."""
         return self._wake.wait(timeout)
+
+    def stop_budget(self, default: float) -> float:
+        """How long `stop()` should wait: `default`, or more if the agent needs it."""
+        with self._lock:
+            agent = self._agent
+        return default if agent is None else max(default, agent.shutdown_budget())
 
     def stop(self, timeout: float = 10.0) -> bool:
         """Stop the agent, join its thread, report STOPPED. Return False if the thread
@@ -159,31 +194,38 @@ class ServiceHost:
             return self._stop_result
 
     def _stop_once(self, timeout: float) -> bool:
+        self._control.log_info("service_stopping")
+        self.request_stop()  # reports STOP_PENDING unless that already happened
         with self._lock:
-            self._stopping = True  # from here on start() reports nothing
             thread = self._thread
-            self._control.log_info("service_stopping")
-            hint = int(timeout * 1000) + 2000
-            self._control.report(ServiceState.STOP_PENDING, checkpoint=1, wait_hint_ms=hint)
-        self.request_stop()
         if thread is not None:
             thread.join(timeout)
         in_time = thread is None or not thread.is_alive()
         if not in_time:
             self._control.log_error("agent_stop_timeout")
         with self._lock:
-            self._control.report(ServiceState.STOPPED, exit_code=self._exit_code)
+            # A late START_PENDING/RUNNING and the STOP_PENDING owed after it must land
+            # first. No new report can begin now: a stop was requested.
+            self._idle.wait_for(lambda: self._in_flight == 0, timeout=timeout)
+            exit_code = self._exit_code
+        self._control.report(ServiceState.STOPPED, exit_code=exit_code)
         self._control.log_info("service_stopped")
         return in_time
 
     def _wait_for_launch(self) -> bool:
-        """Block until the agent launched (True) or failed / was stopped (False),
-        repeating START_PENDING with a growing checkpoint every `tick`."""
+        """Block until the agent launched (True) or failed / was stopped / missed the
+        start deadline (False), repeating START_PENDING with a growing checkpoint."""
+        deadline = time.monotonic() + self._start_deadline_s
         checkpoint = 1
         while (outcome := self._launch_outcome()) is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self._record_failure("start_timeout")
+                self.request_stop()  # wakes SvcDoRun, which then runs the normal stop
+                return False
             agent = self._agent
             signal = agent.launched if agent is not None else self._progress
-            if signal.wait(self._tick):
+            if signal.wait(min(self._tick, remaining)):
                 continue  # something happened: look again before reporting
             checkpoint += 1
             if not self._report_unless_stopping(ServiceState.START_PENDING, checkpoint):
@@ -199,12 +241,29 @@ class ServiceHost:
         return None
 
     def _report_unless_stopping(self, state: ServiceState, checkpoint: int = 0) -> bool:
+        """Send a start-side report, unless a stop was requested (then send nothing)."""
         with self._lock:
-            if self._stopping:
+            if self._stop_requested.is_set():
                 return False
-            hint = self._start_hint_ms if state is ServiceState.START_PENDING else 0
-            self._control.report(state, checkpoint=checkpoint, wait_hint_ms=hint)
-            return True
+            self._in_flight += 1
+        hint = self._start_hint_ms if state is ServiceState.START_PENDING else 0
+        self._send(state, checkpoint, hint)
+        return True
+
+    def _send(self, state: ServiceState, checkpoint: int, wait_hint_ms: int) -> None:
+        """Send one report outside the lock (the caller counted it in flight), then
+        send the STOP_PENDING that a stop request left for us, if any."""
+        owed = False
+        try:
+            self._control.report(state, checkpoint=checkpoint, wait_hint_ms=wait_hint_ms)
+        finally:
+            with self._lock:
+                owed, self._stop_report_owed = self._stop_report_owed, False
+                if not owed:
+                    self._in_flight -= 1
+                    self._idle.notify_all()
+        if owed:  # still counted in flight, so stop() keeps waiting for it
+            self._send(ServiceState.STOP_PENDING, 1, self._stop_hint_ms)
 
     def _work(self) -> None:
         """Body of the loop thread: build the agent, run it, record how it ended."""

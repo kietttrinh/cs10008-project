@@ -10,32 +10,33 @@ Who calls what (three threads):
   thread. `SvcDoRun` runs `ServiceHost.start()`, sleeps in `ServiceHost.wait()`, then
   does the slow `ServiceHost.stop()` (stop the agent, join its thread).
 - The SCM calls `SvcStop` on a separate control-handler thread. It must return at
-  once, so it only reports STOP_PENDING and signals (`request_stop`), never joins.
+  once, so it only calls `ServiceHost.request_stop()` (which reports STOP_PENDING in
+  the right order with the other reports) and never joins.
 - The agent itself runs on the host's own event-loop thread.
 
 How a failure reaches the SCM recovery actions: see `SvcRun`.
 
 Session and power events (`SvcOtherEx`, extra `GetAcceptedControls` flags) are T-021.
-The account is LocalSystem, pywin32's default when no `--username` is given.
+The service is registered as `python.exe -m ogk_agent.service` by
+`apps/agent/installer/dev/Install-OgkService.ps1` (LocalSystem account); pywin32's own
+`install` (pythonservice.exe) fails with error 1053 inside a uv virtual environment.
 
 Owner: SV-Client · Task: T-013
 """
 
 from __future__ import annotations
 
-import os
 from collections.abc import Sequence
-from pathlib import Path
 
 import servicemanager
 import win32service
 import win32serviceutil
 
-from ogk_agent.service.agent import Agent, build_agent
+from ogk_agent.service.agent import Agent, build_production_agent
 from ogk_agent.service.host import ServiceHost, ServiceState
-from ogk_agent.service.identity import SERVICE_NAME, service_texts
+from ogk_agent.service.identity import SERVICE_NAME, safe_service_texts
 
-# The whole stop must fit well inside the time `sc stop` and Windows shutdown wait.
+# Minimum wait for a clean stop; the agent's own shutdown budget wins if larger.
 _STOP_TIMEOUT_S = 8.0
 # SvcDoRun wakes this often even without news, so it never blocks forever in one call.
 _WAIT_SLICE_S = 1.0
@@ -54,18 +55,12 @@ class AgentFailedError(RuntimeError):
     """
 
 
-def data_dir() -> Path:
-    """`%ProgramData%\\OGK`, created if missing. Its ACL is hardened later (T-060/T-053).
+def _build_production_agent() -> Agent:
+    """%ProgramData%\\OGK (service/paths.py). NT1: no enforcing module yet.
 
     Owner: SV-Client · Task: T-013
     """
-    folder = Path(os.environ.get("PROGRAMDATA", r"C:\ProgramData")) / "OGK"
-    folder.mkdir(parents=True, exist_ok=True)
-    return folder
-
-
-def _build_production_agent() -> Agent:
-    return build_agent(data_dir=data_dir())  # NT1: no enforcing module yet
+    return build_production_agent()
 
 
 class WindowsServiceControl:
@@ -103,8 +98,10 @@ class OGKService(win32serviceutil.ServiceFramework):
     """
 
     _svc_name_ = SERVICE_NAME
-    # Read from the catalog once, when this module is imported by `install`.
-    _svc_display_name_, _svc_description_ = service_texts()
+    # Read from the catalog once, at import. `safe_` because this runs BEFORE the
+    # service can talk to the SCM: a frozen build missing the locale data must
+    # still start (with plain English names) instead of dying here.
+    _svc_display_name_, _svc_description_ = safe_service_texts()
 
     def __init__(self, args: Sequence[str]) -> None:
         super().__init__(args)
@@ -133,11 +130,12 @@ class OGKService(win32serviceutil.ServiceFramework):
         self._host.start()
         while not self._host.wait(_WAIT_SLICE_S):
             pass
-        self._host.stop(_STOP_TIMEOUT_S)
+        # The Supervisor stops the modules one after the other: wait for all of them.
+        self._host.stop(self._host.stop_budget(_STOP_TIMEOUT_S))
 
     def SvcStop(self) -> None:
-        """Control-handler thread: report, signal, return. The join happens in SvcDoRun."""
-        self.ReportServiceStatus(win32service.SERVICE_STOP_PENDING)
+        """Control-handler thread: signal and return at once. The host reports
+        STOP_PENDING; the join happens in SvcDoRun."""
         self._host.request_stop()
 
 
@@ -148,13 +146,14 @@ class WindowsServiceEntry:
     """
 
     def run_under_scm(self) -> None:
-        # Used when the process itself is the service program (the packaged
-        # ogk-service.exe, T-060). In development, `install` registers pywin32's
-        # pythonservice.exe as the host instead, which loads OGKService directly.
+        # The SCM started this process (`python.exe -m ogk_agent.service`, or later
+        # the packaged ogk-service.exe, T-060): connect to it and host OGKService.
         servicemanager.Initialize()
         servicemanager.PrepareToHostSingle(OGKService)
         servicemanager.StartServiceCtrlDispatcher()
 
     def handle_command_line(self, argv: Sequence[str]) -> int:
+        # Only start/stop/restart and friends come here (`__main__` refuses install
+        # and remove). Frozen builds are registered by the installer (T-060).
         result = win32serviceutil.HandleCommandLine(OGKService, argv=list(argv))
         return int(result or 0)

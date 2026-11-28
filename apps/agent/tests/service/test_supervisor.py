@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import random
 from collections import deque
-from collections.abc import Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from typing import Any
 
 import pytest
@@ -80,7 +80,9 @@ class Probe(Module):
     """A scripted fake module.
 
     Each of start/health/stop pops its next outcome from a script (default "ok"):
-    "ok", "fail" (health: ok=False; start: raises), "raise" and "hang" (never returns).
+    "ok", "fail" (health: ok=False; start: raises), "raise", "hang" (never returns),
+    "cancel" (CancelledError from inside the call) and "sync" (raises synchronously,
+    before any coroutine exists).
     It also records what the Supervisor does so the tests can check the rules.
     """
 
@@ -112,7 +114,10 @@ class Probe(Module):
         script = self.scripts[kind]
         return script.popleft() if script else "ok"
 
-    async def start(self) -> None:
+    # start/stop/health are plain `def`s that RETURN a coroutine, so the "sync" outcome
+    # can raise before any coroutine exists (a module written without `async`).
+
+    def start(self) -> Awaitable[None]:  # type: ignore[override]
         self._record("start")
         self.start_times.append(asyncio.get_running_loop().time())
         if self.active:
@@ -120,34 +125,52 @@ class Probe(Module):
         if self.needs_stop:
             self.violations.append("start without a stop first")
         self.needs_stop = True
+        outcome = self._next("start")
+        if outcome == "sync":
+            raise RuntimeError("secret.example/sync-start")
+        return self._start_body(outcome)
+
+    async def _start_body(self, outcome: str) -> None:
         if self.start_delay:
             await asyncio.sleep(self.start_delay)
-        outcome = self._next("start")
-        if outcome == "hang":
-            await asyncio.Event().wait()
-        if outcome in ("fail", "raise"):
-            raise RuntimeError("secret.example/boom")
+        await _play(outcome, "start")
         self.active = True
 
-    async def stop(self) -> None:
+    def stop(self) -> Awaitable[None]:  # type: ignore[override]
         self._record("stop")
         self.stop_times.append(asyncio.get_running_loop().time())
         self.active = False  # first, so a raising or hanging stop is still a stop
         self.needs_stop = False
         outcome = self._next("stop")
-        if outcome == "hang":
-            await asyncio.Event().wait()
-        if outcome in ("fail", "raise"):
-            raise RuntimeError("secret.example/stop-boom")
+        if outcome == "sync":
+            raise RuntimeError("secret.example/sync-stop")
+        return _play(outcome, "stop")
 
-    async def health(self) -> HealthReport:
+    def health(self) -> Awaitable[HealthReport]:  # type: ignore[override]
         self._record("health")
         outcome = self._next("health")
-        if outcome == "hang":
-            await asyncio.Event().wait()
-        if outcome == "raise":
-            raise RuntimeError("secret.example/health-boom")
+        if outcome == "sync":
+            raise RuntimeError("secret.example/sync-health")
+        return self._health_body(outcome)
+
+    async def _health_body(self, outcome: str) -> HealthReport:
+        if outcome != "fail":  # for health, "fail" means "answers ok=False"
+            await _play(outcome, "health")
         return HealthReport(ok=outcome != "fail", code="fake")
+
+
+async def _play(outcome: str, call: str) -> None:
+    """Act out one scripted outcome inside a module call.
+
+    "cancel" raises CancelledError from INSIDE the call, as when the module awaits a
+    child task that somebody else cancelled; the Supervisor itself is not cancelled.
+    """
+    if outcome == "hang":
+        await asyncio.Event().wait()
+    if outcome in ("fail", "raise"):
+        raise RuntimeError(f"secret.example/{call}-boom")
+    if outcome == "cancel":
+        raise asyncio.CancelledError
 
 
 def make_supervisor(modules: list[Probe], **config: float) -> Supervisor:
@@ -168,6 +191,7 @@ async def run_for(supervisor: Supervisor, seconds: float, while_running: Callabl
     loop = asyncio.get_running_loop()
     task = asyncio.create_task(supervisor.run())
     await asyncio.sleep(seconds)
+    assert not task.done(), "run() ended before it was cancelled"
     if while_running is not None:
         while_running()
     cancelled_at = loop.time()
@@ -233,8 +257,10 @@ def test_f4_6_start_order_and_failing_start_does_not_block_next() -> None:
         b = Probe("b", events, start_delay=1.0)
         c = Probe("c", events)
         await run_for(make_supervisor([a, b, c]), 2.5)
-        order = [(name, what) for _, name, what in events if what == "start"]
-        assert order[:3] == [("a", "start"), ("b", "start"), ("c", "start")]
+        # The FIRST start of each module comes in the given order. (a's watcher may
+        # already retry a while b starts: each module is supervised from its own start.)
+        first_starts = list(dict.fromkeys(name for _, name, what in events if what == "start"))
+        assert first_starts == ["a", "b", "c"]
         # one after the other: b begins only after a's start() has ended (1 s later)
         assert a.start_times[0] == 0.0
         assert b.start_times[0] == pytest.approx(1.0)
@@ -528,6 +554,79 @@ def test_f4_6_no_task_is_leaked_after_run_ends() -> None:
     run_virtual(scenario())
 
 
+# --------------------------------------------------------------------------- odd module failures
+
+
+@pytest.mark.parametrize("call", ["start", "health", "stop"])
+@pytest.mark.parametrize("outcome", ["cancel", "sync"])
+def test_f4_6_child_cancel_or_sync_raise_inside_a_module_is_a_failure(call: str, outcome: str) -> None:
+    # A CancelledError raised INSIDE a module call (the Supervisor itself is not being
+    # cancelled) and a synchronous raise are module failures like any other: the
+    # module is restarted and run() keeps going. This includes the INITIAL start.
+    async def scenario() -> None:
+        events: list[tuple[float, str, str]] = []
+        script: dict[str, tuple[str, ...]] = {call: (outcome,)}
+        if call == "stop":
+            script["health"] = ("fail",)  # a failed check makes the Supervisor call stop()
+        mod = Probe("a", events, **script)
+        other = Probe("b", events)
+        await run_for(make_supervisor([mod, other]), 5.5, lambda: _up(other))
+        assert len(mod.start_times) >= 2  # restarted
+        assert mod.violations == []
+
+    run_virtual(scenario())
+
+
+def test_f4_6_child_cancel_is_reported_as_cancelled() -> None:
+    async def scenario() -> None:
+        events: list[tuple[float, str, str]] = []
+        mod = Probe("a", events, health=("cancel",))
+        sup = make_supervisor([mod], backoff_base=1000.0, backoff_cap=1000.0)
+        await run_for(sup, 0.5, lambda: None)
+        assert sup.status()["a"].last_error_type == "cancelled"
+
+    run_virtual(scenario())
+
+
+def test_f4_6_early_module_is_supervised_while_later_ones_still_start() -> None:
+    # DnsGuard starts first; a slow module after it must not delay its supervision.
+    async def scenario() -> None:
+        events: list[tuple[float, str, str]] = []
+        early = Probe("early", events, health=("fail",))
+        slow = Probe("slow", events, start_delay=5.0)
+        sup = make_supervisor([early, slow])
+        task = asyncio.create_task(sup.run())
+        await asyncio.sleep(4.0)  # slow is still inside its first start()
+        assert len(early.start_times) == 2  # early was checked AND restarted already
+        assert not sup.launched.is_set()  # launched still waits for the last first start
+        await asyncio.sleep(1.5)
+        assert sup.launched.is_set()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    run_virtual(scenario())
+
+
+def test_f4_6_second_cancel_during_shutdown_still_stops_every_module() -> None:
+    async def scenario() -> None:
+        events: list[tuple[float, str, str]] = []
+        a, b = Probe("a", events), Probe("b", events)
+        c = Probe("c", events, stop=("hang",))  # the last one hangs in stop()
+        task = asyncio.create_task(make_supervisor([a, b, c]).run())
+        await asyncio.sleep(1.5)
+        task.cancel()
+        await asyncio.sleep(1.0)  # shutdown is now inside c's hanging stop()
+        assert c.stop_times and not b.stop_times
+        task.cancel()  # impatient second cancel
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert b.stop_times and a.stop_times  # their stop was still attempted
+        assert [n for _, n, w in events if w == "stop"] == ["c", "b", "a"]
+
+    run_virtual(scenario())
+
+
 # --------------------------------------------------------------------------- construction, status
 
 
@@ -615,7 +714,7 @@ def test_f4_6_one_log_line_per_failure() -> None:
 
 # --------------------------------------------------------------------------- property
 
-OUTCOMES = st.lists(st.sampled_from(["ok", "fail", "raise", "hang"]), max_size=12)
+OUTCOMES = st.lists(st.sampled_from(["ok", "fail", "raise", "hang", "cancel", "sync"]), max_size=12)
 
 
 @settings(
