@@ -6,6 +6,7 @@ Owner: SV-Client. Design: docs/02 §4.4, network analysis: docs/03 §5.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import secrets
 import struct
 import time
@@ -32,8 +33,6 @@ class Ctx:
     qtype: str
     verdict: Verdict
 
-
-_TASKS: set[asyncio.Task[None]] = set()  # keep references to UDP handler tasks so they are not GC'd
 
 Next = Callable[[Ctx], Awaitable[DNSRecord]]
 
@@ -193,14 +192,20 @@ class UdpUpstream:
         r.header.rcode = RCODE.SERVFAIL
         return r
 
-    async def _tcp(self, host, port, q) -> DNSRecord:
+    async def _tcp(self, host: str, port: int, q: DNSRecord) -> DNSRecord:
         rd, wr = await asyncio.wait_for(asyncio.open_connection(host, port), 2)
-        b = q.pack()
-        wr.write(struct.pack("!H", len(b)) + b)
-        await wr.drain()
-        n = struct.unpack("!H", await rd.readexactly(2))[0]
-        data = await rd.readexactly(n)
-        wr.close()
+        try:
+            b = q.pack()
+            wr.write(struct.pack("!H", len(b)) + b)
+            await wr.drain()
+            n = struct.unpack("!H", await rd.readexactly(2))[0]
+            data = await rd.readexactly(n)
+        finally:
+            # Close on success, on error and on cancellation: otherwise a flaky
+            # upstream would leak one socket per failed query.
+            wr.close()
+            with contextlib.suppress(Exception):
+                await wr.wait_closed()
         return DNSRecord.parse(data)
 
 
@@ -220,50 +225,154 @@ class Pipeline:
 
 
 class DnsServer:
-    def __init__(self, pipeline: Pipeline, host="127.0.0.1", port=53):
+    """UDP + TCP listener on one address that feeds queries into a Pipeline.
+
+    Lifecycle rules (so a Supervisor can restart it safely):
+    - start() either fully succeeds or leaves nothing open (also when cancelled);
+    - aclose() waits until the sockets are really gone and every handler task has
+      ended, so the same port can be bound again immediately;
+    - every handler task belongs to ONE server instance (no module-level state), so
+      stopping one server never cancels another one's work.
+
+    Owner: SV-Client · Task: T-005
+    """
+
+    class _Udp(asyncio.DatagramProtocol):
+        """Hands every datagram to the server and reports when the socket is really closed."""
+
+        def __init__(self, server: DnsServer) -> None:
+            self.server = server
+            self.transport: asyncio.DatagramTransport | None = None
+            # Completed in connection_lost(): only then is the OS socket released.
+            self.closed: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+        def connection_made(self, transport: asyncio.BaseTransport) -> None:
+            self.transport = transport  # type: ignore[assignment]
+
+        def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+            if self.transport is not None:
+                self.server._track(self.server._handle_udp(self.transport, data, addr))
+
+        def connection_lost(self, exc: Exception | None) -> None:
+            if not self.closed.done():
+                self.closed.set_result(None)
+
+    def __init__(self, pipeline: Pipeline, host: str = "127.0.0.1", port: int = 53) -> None:
         self.p, self.host, self.port = pipeline, host, port
+        self.udp: asyncio.DatagramTransport | None = None
+        self.tcp: asyncio.Server | None = None
+        self._tasks: set[asyncio.Task[None]] = set()  # UDP and TCP handler tasks of THIS server
+        self._writers: set[asyncio.StreamWriter] = set()  # open TCP client connections
+        self._udp_closed: asyncio.Future[None] | None = None
+        self._closing = False  # set while aclose() runs, so a late TCP client is turned away
 
-    async def start(self):
-        loop = asyncio.get_running_loop()
-        srv = self
+    async def start(self) -> None:
+        """Open UDP then TCP on the same port; on any failure close what was opened."""
+        if self.udp is not None or self.tcp is not None:
+            raise RuntimeError("DnsServer is already started")
+        try:
+            proto = DnsServer._Udp(self)
+            loop = asyncio.get_running_loop()
+            self.udp, _ = await loop.create_datagram_endpoint(lambda: proto, local_addr=(self.host, self.port))
+            self._udp_closed = proto.closed
+            if self.port == 0:  # let TCP reuse the port the OS gave to UDP
+                self.port = self.udp.get_extra_info("sockname")[1]
+            self.tcp = await asyncio.start_server(self._on_tcp_client, self.host, self.port)
+        except BaseException:  # BaseException on purpose: a cancelled start must clean up too
+            await self.aclose()
+            raise
 
-        class Udp(asyncio.DatagramProtocol):
-            def connection_made(s, t):
-                s.t = t
+    def _track(self, coro: Awaitable[None]) -> None:
+        """Run a handler as a task that this server remembers (keeps it from being GC'd and cancellable)."""
+        task = asyncio.ensure_future(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
 
-            def datagram_received(s, data, addr):
-                task = asyncio.ensure_future(s._h(data, addr))
-                _TASKS.add(task)
-                task.add_done_callback(_TASKS.discard)
+    async def _handle_udp(self, transport: asyncio.DatagramTransport, data: bytes, addr: tuple[str, int]) -> None:
+        try:
+            req = DNSRecord.parse(data)
+        except Exception:
+            return  # garbage → ignore
+        resp = (await self.p.run(req)).pack()
+        if len(resp) > 1232:  # too large for UDP → truncate, set TC
+            r = req.reply()
+            r.header.tc = 1
+            resp = r.pack()
+        transport.sendto(resp, addr)
 
-            async def _h(s, data, addr):
-                try:
-                    req = DNSRecord.parse(data)
-                except Exception:
-                    return  # garbage → ignore
-                resp = (await srv.p.run(req)).pack()
-                if len(resp) > 1232:  # too large for UDP → truncate, set TC
-                    r = req.reply()
-                    r.header.tc = 1
-                    resp = r.pack()
-                s.t.sendto(resp, addr)
+    async def _on_tcp_client(self, rd: asyncio.StreamReader, wr: asyncio.StreamWriter) -> None:
+        task = asyncio.current_task()
+        if self._closing:  # connected while we were shutting down: turn it away
+            wr.close()
+            return
+        if task is not None:
+            self._tasks.add(task)
+        self._writers.add(wr)
+        try:
+            while True:
+                n = struct.unpack("!H", await rd.readexactly(2))[0]
+                resp = (await self.p.run(DNSRecord.parse(await rd.readexactly(n)))).pack()
+                wr.write(struct.pack("!H", len(resp)) + resp)
+                await wr.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            self._writers.discard(wr)
+            if task is not None:
+                self._tasks.discard(task)
+            wr.close()
 
-        self.udp, _ = await loop.create_datagram_endpoint(Udp, local_addr=(self.host, self.port))
+    def status(self) -> tuple[bool, bool]:
+        """(udp_ok, tcp_ok): is each listener really open right now? Used by health checks.
 
-        async def tcp(rd, wr):
-            try:
-                while True:
-                    n = struct.unpack("!H", await rd.readexactly(2))[0]
-                    resp = (await self.p.run(DNSRecord.parse(await rd.readexactly(n)))).pack()
-                    wr.write(struct.pack("!H", len(resp)) + resp)
-                    await wr.drain()
-            except (asyncio.IncompleteReadError, ConnectionError):
-                pass
-            finally:
+        Owner: SV-Client · Task: T-005
+        """
+        udp_ok = self.udp is not None and not self.udp.is_closing()
+        tcp_ok = self.tcp is not None and self.tcp.is_serving()
+        return udp_ok, tcp_ok
+
+    async def aclose(self, timeout: float = 3.0) -> None:  # noqa: ASYNC109 — a shutdown budget, passed to wait_for
+        """Stop for good and wait until sockets and handler tasks are gone. Safe to repeat.
+
+        Order matters: Server.wait_closed() waits for every open TCP connection, so an
+        idle client would block it forever. We therefore stop accepting first, then
+        close the client connections and cancel the handlers, and only then wait.
+
+        Owner: SV-Client · Task: T-005
+        """
+        self._closing = True
+        try:
+            udp, tcp, udp_closed = self.udp, self.tcp, self._udp_closed
+            if udp is not None:
+                udp.close()  # 1. stop accepting
+            if tcp is not None:
+                tcp.close()
+            for wr in list(self._writers):  # 2. drop clients, cancel handlers
                 wr.close()
+            tasks = list(self._tasks)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)  # 3. let them finish
+            waits: list[Awaitable[object]] = []
+            if udp_closed is not None:
+                waits.append(udp_closed)
+            if tcp is not None:
+                waits.append(tcp.wait_closed())
+            if waits:  # 4. sockets really released; a bug must not hang the caller
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(asyncio.gather(*waits), timeout)
+        finally:  # 5. back to the "not started" state
+            self.udp = self.tcp = self._udp_closed = None
+            self._tasks.clear()
+            self._writers.clear()
+            self._closing = False
 
-        self.tcp = await asyncio.start_server(tcp, self.host, self.port)
+    def close(self) -> None:
+        """Synchronous, non-waiting close of the listeners (kept for simple callers; prefer aclose()).
 
-    def close(self):
-        self.udp.close()
-        self.tcp.close()
+        Owner: SV-Client · Task: T-005
+        """
+        if self.udp is not None:
+            self.udp.close()
+        if self.tcp is not None:
+            self.tcp.close()
