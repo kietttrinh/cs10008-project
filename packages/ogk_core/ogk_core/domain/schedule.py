@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import base64
+from collections.abc import Iterable
 from datetime import datetime, timedelta
 
 SLOT_MINUTES = 30
 MINUTES_PER_DAY = 1440
+NIGHT_START_MIN = 22 * 60  # night lock starts at 22:00 ...
+NIGHT_END_MIN = 6 * 60  # ... and ends at 06:00 the next morning
 
 
 def snap_range(start_min: int, end_min: int, *, open_: bool) -> tuple[int, int]:
@@ -72,6 +75,34 @@ class Schedule:
         """
         return hash(self._bits)
 
+    @classmethod
+    def all_open(cls) -> Schedule:
+        """Schedule with every one of the 336 cells open.
+
+        Owner: SV-Client · Task: T-003
+        """
+        return cls(b"\xff" * 42)
+
+    @classmethod
+    def all_closed(cls) -> Schedule:
+        """Schedule with every one of the 336 cells closed.
+
+        Owner: SV-Client · Task: T-003
+        """
+        return cls(b"\x00" * 42)
+
+    @classmethod
+    def night_lock(cls) -> Schedule:
+        """Open all day except 22:00-06:00, on every day of the week.
+
+        Owner: SV-Client · Task: T-003
+        """
+        sched = cls.all_open()
+        for weekday in range(7):
+            sched = sched.with_range(weekday, NIGHT_START_MIN, MINUTES_PER_DAY, False)
+            sched = sched.with_range(weekday, 0, NIGHT_END_MIN, False)
+        return sched
+
     def to_b64(self) -> str:
         return base64.b64encode(self._bits).decode()
 
@@ -117,6 +148,44 @@ class Schedule:
         result = self
         for slot in range(start // SLOT_MINUTES, end // SLOT_MINUTES):
             result = result.with_slot(weekday, slot, open_)
+        return result
+
+    def open_ranges(self, weekday: int) -> list[tuple[int, int]]:
+        """Maximal runs of open cells of ``weekday`` as ``(start_min, end_min)``.
+
+        Sorted by start, never overlapping or touching (a closed cell lies
+        between two runs), boundaries are multiples of 30, never past midnight.
+
+        Owner: SV-Client · Task: T-003
+        """
+        self._idx(weekday, 0)  # validates the weekday
+        ranges: list[tuple[int, int]] = []
+        run_start: int | None = None
+        for slot in range(self.SLOTS + 1):  # one extra step closes a run that ends at midnight
+            is_open = slot < self.SLOTS and self.is_open(weekday, slot)
+            if is_open and run_start is None:
+                run_start = slot
+            elif not is_open and run_start is not None:
+                ranges.append((run_start * SLOT_MINUTES, slot * SLOT_MINUTES))
+                run_start = None
+        return ranges
+
+    def copy_day(self, source: int, targets: Iterable[int]) -> Schedule:
+        """Return a copy where every target day equals the ``source`` day.
+
+        All weekdays are validated before anything is applied. Duplicate
+        targets and ``source`` among the targets are harmless.
+
+        Owner: SV-Client · Task: T-003
+        """
+        self._idx(source, 0)
+        target_days = set(targets)  # also consumes one-shot iterables
+        for weekday in target_days:
+            self._idx(weekday, 0)
+        result = self
+        for weekday in sorted(target_days):
+            for slot in range(self.SLOTS):
+                result = result.with_slot(weekday, slot, self.is_open(source, slot))
         return result
 
     def is_open_at(self, t: datetime) -> bool:

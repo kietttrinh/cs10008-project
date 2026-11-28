@@ -6,6 +6,7 @@ Owner: SV-Client · Task: T-003
 from __future__ import annotations
 
 import base64
+import itertools
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -310,3 +311,94 @@ def test_schedule_f1_2_with_range_is_immutable_and_idempotent(
     once = sched.with_range(weekday, start, end, open_)
     assert sched == before
     assert once.with_range(weekday, start, end, open_) == once
+
+
+# --- open_ranges, copy_day and presets (T-003 step 4) ------------------------
+
+
+def _day(sched: Schedule, weekday: int) -> list[bool]:
+    return [sched.is_open(weekday, slot) for slot in range(48)]
+
+
+def test_schedule_f1_2_open_ranges_examples() -> None:
+    day_06_22 = Schedule.all_closed().with_range(2, 360, 1320, True)
+    assert day_06_22.open_ranges(2) == [(360, 1320)]
+    assert Schedule.all_closed().open_ranges(0) == []
+    assert Schedule.all_open().open_ranges(6) == [(0, 1440)]
+    two = Schedule.all_closed().with_range(1, 480, 540, True).with_range(1, 960, 1110, True)
+    assert two.open_ranges(1) == [(480, 540), (960, 1110)]
+    assert two.open_ranges(0) == []  # other days are not affected
+    for bad in (-1, 7):
+        with pytest.raises(ValueError):
+            Schedule.all_open().open_ranges(bad)
+
+
+@given(SCHEDULES)
+def test_schedule_f1_2_open_ranges_roundtrip(sched: Schedule) -> None:
+    rebuilt = Schedule.all_closed()
+    for d in range(7):
+        for start, end in sched.open_ranges(d):
+            rebuilt = rebuilt.with_range(d, start, end, True)
+    assert rebuilt == sched
+
+
+@given(SCHEDULES, WEEKDAY)
+def test_schedule_f1_2_open_ranges_are_maximal_sorted_aligned(sched: Schedule, weekday: int) -> None:
+    ranges = sched.open_ranges(weekday)
+    covered: set[int] = set()
+    for start, end in ranges:
+        assert start % 30 == 0 and end % 30 == 0
+        assert 0 <= start < end <= 1440
+        first, last = start // 30, end // 30  # cells first .. last - 1
+        assert all(sched.is_open(weekday, c) for c in range(first, last))
+        if first > 0:
+            assert not sched.is_open(weekday, first - 1)
+        if last < 48:
+            assert not sched.is_open(weekday, last)
+        covered.update(range(first, last))
+    for (_, end_a), (start_b, _) in itertools.pairwise(ranges):
+        assert end_a < start_b  # sorted, never overlapping, never touching
+    assert covered == {c for c in range(48) if sched.is_open(weekday, c)}
+
+
+@given(SCHEDULES, WEEKDAY, st.lists(WEEKDAY, max_size=7))
+def test_schedule_f1_2_copy_day_property(sched: Schedule, source: int, targets: list[int]) -> None:
+    before = Schedule.from_b64(sched.to_b64())
+    result = sched.copy_day(source, targets)
+    assert sched == before
+    for d in range(7):
+        expected = _day(sched, source) if d in targets else _day(sched, d)
+        assert _day(result, d) == expected, d
+
+
+def test_schedule_f1_2_copy_day() -> None:
+    base = Schedule.all_closed().with_range(0, 480, 1020, True).with_range(3, 0, 60, True)
+    monday = _day(base, 0)
+
+    def check(result: Schedule, targets: set[int]) -> None:
+        for d in range(7):
+            assert _day(result, d) == (monday if d in targets else _day(base, d)), d
+
+    check(base.copy_day(0, (d for d in range(1, 3))), {0, 1, 2})  # generator
+    check(base.copy_day(0, {4, 5, 6}), {0, 4, 5, 6})  # set
+    check(base.copy_day(0, range(1, 5)), {0, 1, 2, 3, 4})  # range overwrites Thursday's own hours
+    check(base.copy_day(0, [0, 1, 1, 1]), {0, 1})  # source in targets, duplicates
+    assert base.copy_day(0, []) == base  # empty targets
+    assert base.copy_day(0, ()) == base
+
+    snapshot = base.to_b64()
+    for source, targets in ((-1, [1]), (7, [1]), (0, [7]), (0, [-1]), (0, [1, 2, 7]), (0, iter([1, -1]))):
+        with pytest.raises(ValueError):
+            base.copy_day(source, targets)
+        assert base.to_b64() == snapshot  # original untouched after a failing call
+
+
+def test_schedule_f1_2_presets() -> None:
+    assert Schedule.all_open() == Schedule(b"\xff" * 42)
+    assert Schedule.all_closed() == Schedule(b"\x00" * 42)
+    night = Schedule.night_lock()
+    for d in range(7):
+        for slot in range(48):
+            assert night.is_open(d, slot) is (12 <= slot <= 43), (d, slot)
+        assert night.open_ranges(d) == [(360, 1320)]
+    assert len(night.to_b64()) == 56
