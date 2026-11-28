@@ -228,7 +228,7 @@ class Module(ABC):
     async def start(self) -> None: ...  # đăng ký subscriber, mở socket…
     @abstractmethod
     async def stop(self) -> None: ...
-    async def health(self) -> HealthReport: ...  # supervisor gọi mỗi 5 s
+    async def health(self) -> HealthReport: ...  # supervisor gọi mỗi 2 s (quá hạn 1 s)
 ```
 
 | Module | Subscribe | Publish |

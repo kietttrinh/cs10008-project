@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: f18a43a06f24c0bd4e3dd225db8d5f9471e496b26244a347be02018a3e144a2a — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: 7a5ea4415db8e8ec546027e41692838261989cbc04d892a1ea3c1340819b8948 — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -229,7 +229,7 @@ class Module(ABC):
     async def start(self) -> None: ...  # register subscribers, open sockets…
     @abstractmethod
     async def stop(self) -> None: ...
-    async def health(self) -> HealthReport: ...  # the supervisor calls this every 5 s
+    async def health(self) -> HealthReport: ...  # the supervisor calls this every 2 s (timeout 1 s)
 ```
 
 | Module | Subscribe | Publish |
