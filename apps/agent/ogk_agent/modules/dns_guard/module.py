@@ -10,17 +10,20 @@ Owner: SV-Client · Task: T-005
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import errno
 import ipaddress
 from collections.abc import Callable, Sequence
 
+from dnslib import DNSRecord
 from ogk_core.domain.domain_matcher import SuffixTrie
 
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
 from ogk_agent.modules.dns_guard.pipeline import (
     AlwaysAllowFilter,
     CacheFilter,
+    Ctx,
     DnsFilter,
     DnsServer,
     DohCanaryFilter,
@@ -43,22 +46,47 @@ def _ignore_block(name: str, verdict: Verdict) -> None:
 
 
 def _check_loopback(listen: Sequence[tuple[str, int]]) -> None:
-    """Refuse any address that is not a loopback IP literal.
+    """Refuse any address that is not a loopback IP literal, and require an IPv4 one.
 
     A DNS filter listening on a LAN address would become an open resolver that other
-    machines could use (and abuse for amplification attacks).
+    machines could use (and abuse for amplification attacks). IPv4 loopback is required
+    because it is the address the system DNS setting points at: a guard without it
+    would "start" but serve nobody. IPv6 is optional (some PCs have none).
     """
+    has_ipv4 = False
     for host, _port in listen:
         try:
-            is_loopback = ipaddress.ip_address(host).is_loopback
+            address = ipaddress.ip_address(host)
         except ValueError:  # not an IP literal, for example a host name
-            is_loopback = False
-        if not is_loopback:
+            raise ValueError(f"DnsGuard only binds loopback IP addresses, got {host!r}") from None
+        if not address.is_loopback:
             raise ValueError(f"DnsGuard only binds loopback IP addresses, got {host!r}")
+        has_ipv4 = has_ipv4 or address.version == 4
+    if not has_ipv4:
+        raise ValueError("DnsGuard needs at least one IPv4 loopback address in `listen`")
 
 
 def _is_ipv6(host: str) -> bool:
     return ipaddress.ip_address(host).version == 6
+
+
+class _SkipForNt6(DnsFilter):
+    """Wraps an extra filter so it never sees an NT6 name.
+
+    The NT6 allowlist (the OGK server, always reachable) must win over everything. An
+    extra filter could block such a name or overwrite `ctx.verdict` and erase the "nt6"
+    mark, so for those names the wrapper passes the query straight on.
+
+    Owner: SV-Client · Task: T-005
+    """
+
+    def __init__(self, inner: DnsFilter) -> None:
+        self._inner = inner
+
+    async def handle(self, ctx: Ctx, nxt: Next) -> DNSRecord:
+        if ctx.verdict.reason == "nt6":
+            return await nxt(ctx)
+        return await self._inner.handle(ctx, nxt)
 
 
 class DnsGuard(Module):
@@ -86,68 +114,78 @@ class DnsGuard(Module):
         self._listen = tuple(listen)
         self._policy = PolicyFilter(rules or SuffixTrie(), on_block)
         self._cache = CacheFilter()
-        # Order matters: validate first (garbage never reaches other filters), then the
-        # NT6 allowlist (sets verdict.reason == "nt6" so later filters leave the name
-        # alone), and only then anything a caller adds.
+        # Order matters. Validate first (garbage never reaches other filters). Then the NT6
+        # allowlist (sets verdict.reason == "nt6"; later filters leave the name alone).
+        # Then caller extras (wrapped, so they cannot touch NT6 names) and the DoH canary.
+        # The policy comes BEFORE SafeSearch: a name the parent blocked must be answered
+        # with the block, not with a SafeSearch CNAME (otherwise "www.site" would escape a
+        # block on "site"). The cache is last, so only final answers are stored.
         self._pipeline = Pipeline(
             [
                 ValidateFilter(),
                 AlwaysAllowFilter(allowlist),
-                *extra_filters,
+                *(_SkipForNt6(extra) for extra in extra_filters),
                 DohCanaryFilter(),
-                SafeSearchFilter(upstream),
                 self._policy,
+                SafeSearchFilter(upstream),
                 self._cache,
             ],
             terminal=upstream,
         )
         self._servers: list[DnsServer] = []
-        self._starting = False
+        # start() and stop() take turns: one can never run in the middle of the other.
+        self._lock = asyncio.Lock()
         self._ipv6_unavailable = False
 
     async def start(self) -> None:
         """Open every listener; if any required one fails, close what was opened and raise."""
-        if self._starting or self._servers:
-            raise RuntimeError("DnsGuard is already started")
-        self._starting = True
-        self._ipv6_unavailable = False
-        started: list[DnsServer] = []
-        try:
-            for host, port in self._listen:
-                srv = DnsServer(self._pipeline, host, port)
-                try:
-                    await srv.start()
-                except OSError as exc:
-                    if not (_is_ipv6(host) and exc.errno in _IPV6_ABSENT):
-                        raise
-                    self._ipv6_unavailable = True  # no IPv6 stack: nothing to leak through
-                    continue
-                started.append(srv)
-            self._servers = started
-        except BaseException:  # BaseException on purpose: a cancelled start must clean up too
-            for srv in started:
-                with contextlib.suppress(Exception):  # keep the ORIGINAL error visible
-                    await srv.aclose()
-            raise
-        finally:
-            self._starting = False
+        async with self._lock:
+            if self._servers:
+                raise RuntimeError("DnsGuard is already started")
+            self._ipv6_unavailable = False
+            started: list[DnsServer] = []
+            try:
+                for host, port in self._listen:
+                    srv = DnsServer(self._pipeline, host, port)
+                    try:
+                        await srv.start()
+                    except OSError as exc:
+                        if not (_is_ipv6(host) and exc.errno in _IPV6_ABSENT):
+                            raise
+                        self._ipv6_unavailable = True  # no IPv6 stack: nothing to leak through
+                        continue
+                    started.append(srv)
+                if not started:  # cannot happen (IPv4 is required), but never "start" with nothing open
+                    raise RuntimeError("DnsGuard started no listener")
+                self._servers = started
+            except BaseException:  # BaseException on purpose: a cancelled start must clean up too
+                for srv in started:
+                    with contextlib.suppress(Exception):  # keep the ORIGINAL error visible
+                        await srv.aclose()
+                raise
 
     async def stop(self) -> None:
-        """Close every listener and wait until its sockets and tasks are gone. Safe to repeat."""
-        servers, self._servers = self._servers, []
-        self._ipv6_unavailable = False
-        first_error: Exception | None = None
-        for i, srv in enumerate(servers):
+        """Close every listener and wait until its sockets and tasks are gone. Safe to repeat.
+
+        All servers are closed at the same time, so one slow or failing close cannot delay
+        the others. The list is emptied only after they are closed, so a start() that
+        waited for this stop() never finds a half-closed guard.
+        """
+        async with self._lock:
+            servers = list(self._servers)
+            self._ipv6_unavailable = False
             try:
-                await srv.aclose()
-            except Exception as exc:  # keep closing the others, report the first problem after
-                first_error = first_error or exc
-            except BaseException:  # cancelled: still release the rest without waiting
-                for rest in servers[i + 1 :]:
-                    rest.close()
+                results = await asyncio.gather(*(srv.aclose() for srv in servers), return_exceptions=True)
+            except asyncio.CancelledError:
+                # Cancelled before some closers even ran: release those sockets synchronously.
+                for srv in servers:
+                    srv.close()
+                self._servers = []
                 raise
-        if first_error is not None:
-            raise first_error
+            self._servers = []
+            for result in results:
+                if isinstance(result, Exception):
+                    raise result  # the first problem, reported after everything was closed
 
     async def health(self) -> HealthReport:
         """Report from the real sockets, not from a flag, so a dead listener is noticed."""
@@ -177,4 +215,4 @@ class DnsGuard(Module):
         Flushing the Windows resolver cache is a platform call and belongs to T-031.
         """
         self._policy.rules = rules
-        self._cache.c.clear()
+        self._cache.clear()  # also invalidates queries that are still waiting for the upstream

@@ -14,11 +14,13 @@ from pathlib import Path
 
 import dns.asyncquery
 import dns.message
+import dns.rdatatype
 import pytest
 from dnslib import QTYPE, RCODE, RR, A, DNSQuestion, DNSRecord
 from ogk_agent.modules.base import AgentContext, HealthReport
+from ogk_agent.modules.dns_guard import module as guard_module
 from ogk_agent.modules.dns_guard.module import DnsGuard
-from ogk_agent.modules.dns_guard.pipeline import Ctx, DnsFilter, DnsServer, Next
+from ogk_agent.modules.dns_guard.pipeline import Ctx, DnsFilter, DnsServer, Next, SafeSearchFilter, Verdict
 from ogk_agent.platform.fake.clock import FakeClock
 from ogk_agent.service.event_bus import EventBus
 from ogk_core.domain.clock import TrustedTime
@@ -178,6 +180,50 @@ def fail_start_for(monkeypatch: pytest.MonkeyPatch, host: str, code: int) -> Non
         await original(self)
 
     monkeypatch.setattr(DnsServer, "start", start)
+
+
+class NxdomainFilter(DnsFilter):
+    """Extra filter that answers NXDOMAIN for every name (a stand-in for an over-eager filter)."""
+
+    async def handle(self, ctx: Ctx, nxt: Next) -> DNSRecord:
+        r = ctx.req.reply()
+        r.header.rcode = RCODE.NXDOMAIN
+        return r
+
+
+class ResetVerdictFilter(DnsFilter):
+    """Extra filter that wipes the verdict (it would erase the NT6 mark if it were allowed to run)."""
+
+    async def handle(self, ctx: Ctx, nxt: Next) -> DNSRecord:
+        ctx.verdict = Verdict()
+        return await nxt(ctx)
+
+
+def has_cname(msg: dns.message.Message) -> bool:
+    return any(rrset.rdtype == dns.rdatatype.CNAME for rrset in msg.answer)
+
+
+def ipv6_loopback_available() -> bool:
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s:
+            s.bind(("::1", 0))
+    except OSError:
+        return False
+    return True
+
+
+def free_port_v6() -> int:
+    """A port that is free for TCP and UDP on ::1 right now."""
+    while True:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as tcp:
+            tcp.bind(("::1", 0))
+            port = tcp.getsockname()[1]
+            try:
+                with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as udp:
+                    udp.bind(("::1", port))
+            except OSError:
+                continue
+            return port
 
 
 # ---------------------------------------------------------------- lifecycle
@@ -381,7 +427,7 @@ async def test_f2_3_nt6_allowlist_wins_over_block_rule(tmp_path: Path) -> None:
         assert answer_of(await ask(port, "other.example")) == BLOCK
 
 
-async def test_f2_3_extra_filters_run_after_validation_and_nt6(tmp_path: Path) -> None:
+async def test_f2_3_extra_filters_skip_nt6_and_run_after_validation(tmp_path: Path) -> None:
     seen = RecordFilter()
     guard = make_guard(tmp_path, extra_filters=[seen], allowlist=["ogk.lan"])
     async with running(guard) as port:
@@ -396,7 +442,8 @@ async def test_f2_3_extra_filters_run_after_validation_and_nt6(tmp_path: Path) -
             await loop.sock_sendto(sock, bad.pack(), (HOST, port))
             wire, _ = await asyncio.wait_for(loop.sock_recvfrom(sock, 4096), 5)
         assert DNSRecord.parse(wire).header.rcode == RCODE.FORMERR
-    assert seen.seen == [("ogk.lan.", "nt6"), ("a.example.", "")]  # NT6 set before; the bad query never arrived
+    # The NT6 name never reaches an extra filter, and the malformed query never arrived.
+    assert seen.seen == [("a.example.", "")]
 
 
 # ---------------------------------------------------------------- shutdown and stress
@@ -446,3 +493,187 @@ async def test_f2_3_queries_during_rule_flips_get_whole_answers(tmp_path: Path) 
         results = await asyncio.gather(flip(), *(ask(port, "a.example") for _ in range(200)))
     answers = {answer_of(msg) for msg in results[1:]}  # type: ignore[arg-type]
     assert answers <= {ALLOW, BLOCK}  # never a half-and-half answer
+
+
+# ---------------------------------------------------------------- review fixes (T-005)
+
+
+async def test_f2_3_block_rule_beats_safe_search_rewrite(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A parent blocks the whole site; its "www." name must be blocked too, not answered
+    # with a SafeSearch CNAME before the policy filter ever sees it.
+    monkeypatch.setitem(SafeSearchFilter.MAP, "www.video.example.test", "restrict.video.example.test")
+    monkeypatch.setitem(SafeSearchFilter.MAP, "www.other.example.test", "restrict.other.example.test")
+    monkeypatch.setitem(SafeSearchFilter.MAP, "www.nt6.example.test", "restrict.nt6.example.test")
+    guard = make_guard(tmp_path, rules=block_rules("video.example.test"), allowlist=["nt6.example.test"])
+    async with running(guard) as port:
+        blocked = await ask(port, "www.video.example.test")
+        assert answer_of(blocked) == BLOCK and not has_cname(blocked)
+        assert has_cname(await ask(port, "www.other.example.test"))  # not blocked: still rewritten
+        nt6 = await ask(port, "www.nt6.example.test")
+        assert not has_cname(nt6) and answer_of(nt6) == ALLOW  # NT6 names are never rewritten
+
+
+async def test_f2_3_extra_filter_cannot_block_an_nt6_name(tmp_path: Path) -> None:
+    guard = make_guard(tmp_path, extra_filters=[NxdomainFilter()], allowlist=["ogk.lan"])
+    async with running(guard) as port:
+        assert answer_of(await ask(port, "ogk.lan")) == ALLOW  # the extra filter is skipped
+        assert (await ask(port, "a.example")).rcode() == RCODE.NXDOMAIN  # but it still works for others
+
+
+async def test_f2_3_extra_filter_cannot_erase_the_nt6_mark(tmp_path: Path) -> None:
+    guard = make_guard(
+        tmp_path, rules=block_rules("ogk.lan"), extra_filters=[ResetVerdictFilter()], allowlist=["ogk.lan"]
+    )
+    async with running(guard) as port:
+        assert answer_of(await ask(port, "ogk.lan")) == ALLOW
+
+
+async def test_f2_3_late_old_answer_does_not_refill_the_cache_after_apply_rules(tmp_path: Path) -> None:
+    calls: list[str] = []
+    first_entered, release_first = asyncio.Event(), asyncio.Event()
+
+    async def upstream(ctx: Ctx) -> DNSRecord:
+        calls.append(ctx.qname)
+        address = f"10.0.0.{len(calls)}"
+        if len(calls) == 1:  # only the first query is paused
+            first_entered.set()
+            await release_first.wait()
+        r = ctx.req.reply()
+        r.add_answer(RR(ctx.qname, QTYPE.A, rdata=A(address), ttl=120))
+        return r
+
+    guard = make_guard(tmp_path, upstream=upstream)  # type: ignore[arg-type]
+    async with running(guard) as port:
+        old = asyncio.create_task(ask(port, "a.example"))
+        await asyncio.wait_for(first_entered.wait(), 2)
+        guard.apply_rules(SuffixTrie())  # rules changed while the old query is in flight
+        assert answer_of(await ask(port, "a.example"))[0] == "10.0.0.2"  # fills the cache
+        release_first.set()
+        assert answer_of(await old)[0] == "10.0.0.1"
+        cached = DNSRecord.parse(guard._cache.c[("a.example.", "A")][1])
+        assert str(cached.rr[0].rdata) == "10.0.0.2"  # the late OLD answer did not overwrite it
+
+
+async def test_f2_3_stop_waits_for_a_start_in_progress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    original = DnsServer.start
+    entered, release = asyncio.Event(), asyncio.Event()
+    first, second = free_port(), free_port()
+
+    async def start(self: DnsServer) -> None:
+        if self.port == second:
+            entered.set()
+            await release.wait()
+        await original(self)
+
+    monkeypatch.setattr(DnsServer, "start", start)
+    guard = make_guard(tmp_path, listen=((HOST, first), (HOST, second)))
+    starting = asyncio.create_task(guard.start())
+    await asyncio.wait_for(entered.wait(), 2)
+    stopping = asyncio.create_task(guard.stop())
+    await asyncio.sleep(0.05)
+    assert not stopping.done()  # stop() must wait, not return while start() is half done
+    release.set()
+    await starting
+    await asyncio.wait_for(stopping, 5)
+    assert guard.endpoints() == []
+    assert_both_free(first)
+    assert_both_free(second)
+
+
+async def test_f2_3_start_waits_for_a_stop_in_progress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    original = DnsServer.aclose
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_aclose(self: DnsServer, timeout: float = 3.0) -> None:  # noqa: ASYNC109 - mirrors DnsServer.aclose
+        entered.set()
+        await release.wait()
+        await original(self, timeout)
+
+    port = free_port()
+    guard = make_guard(tmp_path, listen=((HOST, port),))
+    await guard.start()
+    monkeypatch.setattr(DnsServer, "aclose", slow_aclose)
+    stopping = asyncio.create_task(guard.stop())
+    await asyncio.wait_for(entered.wait(), 2)
+    starting = asyncio.create_task(guard.start())
+    await asyncio.sleep(0.05)
+    assert not starting.done()  # the ports are still held: start() must wait
+    release.set()
+    await asyncio.wait_for(stopping, 5)
+    await asyncio.wait_for(starting, 5)  # same ports, no "address in use"
+    assert answer_of(await ask(port, "a.example")) == ALLOW
+    monkeypatch.undo()
+    await guard.stop()
+
+
+@pytest.mark.parametrize("delay", [0.0, 0.05])
+async def test_f2_3_cancelled_stop_still_closes_every_server(tmp_path: Path, delay: float) -> None:
+    if not ipv6_loopback_available():
+        pytest.skip("::1 cannot be bound on this machine")
+    v4, v6 = free_port(), free_port_v6()
+    guard = make_guard(tmp_path, listen=((HOST, v4), ("::1", v6)))
+    await guard.start()
+    stopping = asyncio.create_task(guard.stop())
+    await asyncio.sleep(delay)  # 0: cancel before the closers even started; 0.05: during/after
+    stopping.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await stopping
+    assert_both_free(v4)
+    with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as s6:
+        s6.bind(("::1", v6))
+    with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as u6:
+        u6.bind(("::1", v6))
+    assert guard.endpoints() == []
+
+
+async def test_f2_3_stop_reports_a_close_timeout_after_closing_everything(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = DnsServer.aclose
+    first, second = free_port(), free_port()
+
+    async def aclose(self: DnsServer, timeout: float = 3.0) -> None:  # noqa: ASYNC109 - mirrors DnsServer.aclose
+        await original(self, timeout)
+        if self.port == first:
+            raise TimeoutError("simulated slow close")
+
+    guard = make_guard(tmp_path, listen=((HOST, first), (HOST, second)))
+    await guard.start()
+    monkeypatch.setattr(DnsServer, "aclose", aclose)
+    with pytest.raises(TimeoutError):
+        await guard.stop()
+    assert_both_free(first)
+    assert_both_free(second)  # the failure of one server did not stop the others from closing
+    assert guard.endpoints() == []
+
+
+@pytest.mark.parametrize("listen", [(), (("::1", 0),), (("::1", 0), ("::1", 1))])
+def test_f2_3_guard_requires_an_ipv4_loopback_listener(tmp_path: Path, listen: tuple) -> None:
+    with pytest.raises(ValueError, match="IPv4"):
+        make_guard(tmp_path, listen=listen)
+
+
+async def test_f2_3_start_fails_when_no_listener_was_started(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Defensive check: pretend every address is IPv6 and every start says "no IPv6 here".
+    monkeypatch.setattr(guard_module, "_is_ipv6", lambda host: True)
+    fail_start_for(monkeypatch, HOST, errno.EAFNOSUPPORT)
+    guard = make_guard(tmp_path)
+    with pytest.raises(RuntimeError, match="no listener"):
+        await guard.start()
+    assert guard.endpoints() == []
+
+
+async def test_f2_3_really_busy_ipv6_port_fails_start_and_frees_ipv4(tmp_path: Path) -> None:
+    if not ipv6_loopback_available():
+        pytest.skip("::1 cannot be bound on this machine")
+    v4 = free_port()
+    with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as holder:
+        holder.bind(("::1", 0))
+        holder.listen()
+        v6 = holder.getsockname()[1]  # a port that is really in use on [::1]
+        guard = make_guard(tmp_path, listen=((HOST, v4), ("::1", v6)))
+        with pytest.raises(OSError) as info:
+            await guard.start()
+        assert info.value.errno == errno.EADDRINUSE  # the errno survives asyncio's wrapping
+    assert_both_free(v4)  # the IPv4 listener was rolled back
+    assert guard.endpoints() == []
