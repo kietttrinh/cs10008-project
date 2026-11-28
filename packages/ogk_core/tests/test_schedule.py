@@ -6,7 +6,7 @@ Owner: SV-Client · Task: T-003
 from __future__ import annotations
 
 import base64
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from hypothesis import given
@@ -84,3 +84,116 @@ def test_schedule_f1_2_slot_boundaries_are_half_open() -> None:
     assert s.is_open_at(datetime(*monday, 1, 57, 0))
     assert s.is_open_at(datetime(*monday, 1, 59, 59))
     assert not s.is_open_at(datetime(*monday, 2, 0, 0))
+
+
+# --- next_change (T-003 step 2) ---------------------------------------------
+
+UTC7 = timezone(timedelta(hours=7))
+ALL_OPEN = b"\xff" * 42
+ALL_CLOSED = b"\x00" * 42
+
+DENSE = st.binary(min_size=42, max_size=42).map(Schedule)
+
+
+@st.composite
+def _sparse(draw: st.DrawFn) -> Schedule:
+    """All-open or all-closed base with 0..3 flipped cells (reaches None and long horizons)."""
+    sched = Schedule(draw(st.sampled_from([ALL_OPEN, ALL_CLOSED])))
+    for weekday, slot, open_ in draw(st.lists(st.tuples(WEEKDAY, SLOT, st.booleans()), max_size=3)):
+        sched = sched.with_slot(weekday, slot, open_)
+    return sched
+
+
+SCHEDULES = st.one_of(DENSE, _sparse())
+NOWS = st.datetimes(
+    min_value=datetime(2000, 1, 1),
+    max_value=datetime(2100, 1, 1),
+    timezones=st.one_of(st.none(), st.just(UTC7)),
+)
+
+
+def _floor_slot(t: datetime) -> datetime:
+    return t.replace(minute=t.minute // 30 * 30, second=0, microsecond=0)
+
+
+def _oracle(sched: Schedule, now: datetime) -> datetime | None:
+    """Brute force: step slot starts upward from floor(now) + 30 min, at most 336 steps."""
+    state = sched.is_open_at(now)
+    start = _floor_slot(now)
+    for _ in range(336):
+        start += timedelta(minutes=30)
+        if sched.is_open_at(start) != state:
+            return start
+    return None
+
+
+@given(SCHEDULES, NOWS)
+def test_schedule_f1_2_next_change_none_iff_uniform(sched: Schedule, now: datetime) -> None:
+    cells = {sched.is_open(d, s) for d in range(7) for s in range(48)}
+    assert (sched.next_change(now) is None) == (len(cells) == 1)
+
+
+@given(SCHEDULES, NOWS)
+def test_schedule_f1_2_next_change_invariants(sched: Schedule, now: datetime) -> None:
+    result = sched.next_change(now)
+    assert result == _oracle(sched, now)
+    if result is None:
+        return
+    assert result > now
+    assert result - now <= timedelta(days=7)
+    assert result.minute in (0, 30)
+    assert result.second == 0 and result.microsecond == 0
+    assert result.tzinfo is now.tzinfo
+    assert sched.is_open_at(result) != sched.is_open_at(now)
+    probe = _floor_slot(now) + timedelta(minutes=30)
+    while probe < result:
+        assert sched.is_open_at(probe) == sched.is_open_at(now)
+        probe += timedelta(minutes=30)
+
+
+def test_schedule_f1_2_next_change_all_open_and_all_closed() -> None:
+    samples = [
+        datetime(2026, 11, 23, 0, 0),
+        datetime(2026, 11, 28, 13, 37, 12),
+        datetime(2026, 11, 29, 23, 59, 59, 999999),
+        datetime(2026, 11, 30, 8, 5, tzinfo=UTC7),
+    ]
+    for bits in (ALL_OPEN, ALL_CLOSED):
+        for now in samples:
+            assert Schedule(bits).next_change(now) is None
+
+
+def test_schedule_f1_2_next_change_wraps_sunday_to_monday() -> None:
+    only_monday_open = Schedule(ALL_CLOSED).with_slot(0, 0, True)  # Monday 00:00-00:30
+    assert only_monday_open.next_change(datetime(2026, 11, 29, 23, 45)) == datetime(2026, 11, 30, 0, 0)
+
+    sunday_last_closed = Schedule(ALL_OPEN).with_slot(6, 47, False)  # Sunday 23:30-24:00
+    assert sunday_last_closed.next_change(datetime(2026, 11, 29, 23, 10)) == datetime(2026, 11, 29, 23, 30)
+    assert sunday_last_closed.next_change(datetime(2026, 11, 29, 23, 45)) == datetime(2026, 11, 30, 0, 0)
+
+
+def test_schedule_f1_2_next_change_long_horizon() -> None:
+    sunday_noon_open = Schedule(ALL_CLOSED).with_slot(6, 24, True)  # Sunday 12:00-12:30
+    assert sunday_noon_open.next_change(datetime(2026, 11, 23, 0, 10)) == datetime(2026, 11, 29, 12, 0)
+    assert sunday_noon_open.next_change(datetime(2026, 11, 29, 12, 10)) == datetime(2026, 11, 29, 12, 30)
+
+
+def test_schedule_f1_2_next_change_single_cell_at_every_distance() -> None:
+    """A lone differing cell is found at every distance 1..335 (a scan one step short must fail)."""
+    monday = datetime(2026, 11, 23)  # a Monday: cell j starts at monday + 30*j minutes
+    for c in range(336):
+        sched = Schedule(ALL_CLOSED).with_slot(c // 48, c % 48, True)
+        for distance in (1, 335):  # the ends of the range are the off-by-one candidates
+            j = (c - distance) % 336
+            now = monday + timedelta(minutes=30 * j + 10)
+            assert sched.next_change(now) == monday + timedelta(minutes=30 * j + 30 * distance)
+
+
+def test_schedule_f1_2_next_change_keeps_tzinfo() -> None:
+    sched = Schedule(ALL_OPEN).with_slot(0, 44, False)  # Monday 22:00-22:30 closed
+    result = sched.next_change(datetime(2026, 11, 23, 21, 45, 10, tzinfo=UTC7))
+    assert result == datetime(2026, 11, 23, 22, 0, tzinfo=UTC7)
+    assert result is not None
+    assert result.tzinfo is UTC7
+    assert result.utcoffset() == timedelta(hours=7)
+    assert (result.hour, result.minute) == (22, 0)

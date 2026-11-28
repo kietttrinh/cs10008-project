@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import base64
-from datetime import datetime
+from datetime import datetime, timedelta
 
 
 class Schedule:
@@ -60,9 +60,15 @@ class Schedule:
             raise ValueError(f"cell out of range: weekday={weekday} (0-6), slot={slot} (0-47)")
         return weekday * 48 + slot
 
-    def is_open(self, weekday: int, slot: int) -> bool:
-        i = self._idx(weekday, slot)
+    def _bit(self, i: int) -> bool:
+        """Return the state of bit ``i`` (0-335, MSB-first within each byte).
+
+        Owner: SV-Client · Task: T-003
+        """
         return bool(self._bits[i // 8] >> (7 - i % 8) & 1)
+
+    def is_open(self, weekday: int, slot: int) -> bool:
+        return self._bit(self._idx(weekday, slot))
 
     def with_slot(self, weekday: int, slot: int, open_: bool) -> Schedule:
         i = self._idx(weekday, slot)
@@ -75,3 +81,28 @@ class Schedule:
 
     def is_open_at(self, t: datetime) -> bool:
         return self.is_open(t.weekday(), t.hour * 2 + t.minute // 30)
+
+    @staticmethod
+    def _floor_to_slot(t: datetime) -> datetime:
+        """Return the start of the half-hour cell containing ``t`` (tzinfo kept).
+
+        Owner: SV-Client · Task: T-003
+        """
+        return t.replace(minute=t.minute // 30 * 30, second=0, microsecond=0)
+
+    def next_change(self, now: datetime) -> datetime | None:
+        """Start of the first slot after ``now`` whose open state differs from now's.
+
+        ``now`` must already be in the policy time zone (the caller converts
+        ``TrustedTime.now()``); this method never calls ``datetime.now()``.
+        Returns ``None`` when all 336 cells are equal. The result is within
+        7 days of ``now`` and keeps ``now.tzinfo`` (wall-clock arithmetic).
+
+        Owner: SV-Client · Task: T-003
+        """
+        i = now.weekday() * 48 + now.hour * 2 + now.minute // 30
+        state = self._bit(i)
+        for k in range(1, 336):
+            if self._bit((i + k) % 336) != state:
+                return self._floor_to_slot(now) + timedelta(minutes=30 * k)
+        return None
