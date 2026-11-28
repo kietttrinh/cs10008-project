@@ -5,6 +5,31 @@ from __future__ import annotations
 import base64
 from datetime import datetime, timedelta
 
+SLOT_MINUTES = 30
+MINUTES_PER_DAY = 1440
+
+
+def snap_range(start_min: int, end_min: int, *, open_: bool) -> tuple[int, int]:
+    """Snap a typed range ``[start_min, end_min)`` (minutes since midnight) to cell boundaries.
+
+    Conservative for the child: an opening range shrinks inward (start up, end
+    down) so it never grants more time than typed; a closing range grows
+    outward (start down, end up) so the lock is never smaller than typed.
+    Raises ``ValueError`` for an invalid range, or for an opening range that
+    contains no whole 30-minute cell.
+
+    Owner: SV-Client · Task: T-003
+    """
+    if not 0 <= start_min < end_min <= MINUTES_PER_DAY:
+        raise ValueError(f"invalid range: start_min={start_min}, end_min={end_min} (need 0 <= start < end <= 1440)")
+    if open_:
+        start = -(-start_min // SLOT_MINUTES) * SLOT_MINUTES  # ceil
+        end = end_min // SLOT_MINUTES * SLOT_MINUTES  # floor
+        if start >= end:
+            raise ValueError(f"range contains no whole 30-minute cell: {start_min}-{end_min}")
+        return start, end
+    return start_min // SLOT_MINUTES * SLOT_MINUTES, -(-end_min // SLOT_MINUTES) * SLOT_MINUTES
+
 
 class Schedule:
     """Immutable weekly grid of 7x48 half-hour cells, compared and hashed by value.
@@ -78,6 +103,21 @@ class Schedule:
         else:
             b[i // 8] &= ~(1 << (7 - i % 8)) & 0xFF
         return Schedule(bytes(b))
+
+    def with_range(self, weekday: int, start_min: int, end_min: int, open_: bool) -> Schedule:
+        """Return a copy with the snapped cells of ``weekday`` set to ``open_``.
+
+        The range is snapped by ``snap_range`` (conservative rounding); every
+        other cell and the original schedule stay unchanged.
+
+        Owner: SV-Client · Task: T-003
+        """
+        self._idx(weekday, 0)  # validates the weekday
+        start, end = snap_range(start_min, end_min, open_=open_)
+        result = self
+        for slot in range(start // SLOT_MINUTES, end // SLOT_MINUTES):
+            result = result.with_slot(weekday, slot, open_)
+        return result
 
     def is_open_at(self, t: datetime) -> bool:
         return self.is_open(t.weekday(), t.hour * 2 + t.minute // 30)

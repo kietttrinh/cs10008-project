@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
-from ogk_core.domain.schedule import Schedule
+from ogk_core.domain.schedule import Schedule, snap_range
 
 BITS = st.binary(min_size=42, max_size=42)
 WEEKDAY = st.integers(min_value=0, max_value=6)
@@ -197,3 +197,116 @@ def test_schedule_f1_2_next_change_keeps_tzinfo() -> None:
     assert result.tzinfo is UTC7
     assert result.utcoffset() == timedelta(hours=7)
     assert (result.hour, result.minute) == (22, 0)
+
+
+# --- snap_range and with_range (T-003 step 3) -------------------------------
+
+
+@st.composite
+def _ranges(draw: st.DrawFn) -> tuple[int, int]:
+    """A valid typed range: 0 <= start < end <= 1440."""
+    start = draw(st.integers(min_value=0, max_value=1439))
+    end = draw(st.integers(min_value=start + 1, max_value=1440))
+    return start, end
+
+
+RANGES = _ranges()
+
+
+def _has_whole_cell(start: int, end: int) -> bool:
+    """Independent check: does an aligned 30-minute cell fit inside [start, end)?"""
+    return any(start <= 30 * k and 30 * (k + 1) <= end for k in range(48))
+
+
+def test_schedule_f1_2_snap_examples() -> None:
+    assert snap_range(970, 1305, open_=True) == (990, 1290)  # open 16:10-21:45 -> 16:30-21:30
+    assert snap_range(1305, 1330, open_=False) == (1290, 1350)  # close 21:45-22:10 -> 21:30-22:30
+    assert snap_range(960, 1290, open_=True) == (960, 1290)  # aligned, unchanged
+    assert snap_range(960, 1290, open_=False) == (960, 1290)
+    assert snap_range(30, 60, open_=True) == (30, 60)  # exactly one cell
+    assert snap_range(0, 1440, open_=True) == (0, 1440)  # full day
+    assert snap_range(0, 1440, open_=False) == (0, 1440)
+    assert snap_range(1, 29, open_=False) == (0, 30)  # a tiny lock grows to a whole cell
+
+
+@given(RANGES, st.booleans())
+def test_schedule_f1_2_snap_range_never_grants_extra_open_time(rng: tuple[int, int], open_: bool) -> None:
+    start, end = rng
+    if open_ and not _has_whole_cell(start, end):
+        with pytest.raises(ValueError):
+            snap_range(start, end, open_=True)
+        return
+    s, e = snap_range(start, end, open_=open_)
+    assert s % 30 == 0 and e % 30 == 0
+    assert 0 <= s < e <= 1440
+    if open_:  # tightest aligned cover inside the typed range
+        assert start <= s and e <= end
+        assert s - start < 30 and end - e < 30
+    else:  # tightest aligned cover around the typed range
+        assert s <= start and e >= end
+        assert start - s < 30 and e - end < 30
+
+
+def test_schedule_f1_2_open_range_without_full_cell_rejected() -> None:
+    for start, end in ((970, 980), (970, 1000), (1, 29)):
+        with pytest.raises(ValueError):
+            snap_range(start, end, open_=True)
+        with pytest.raises(ValueError):
+            Schedule(ALL_CLOSED).with_range(0, start, end, True)
+        lo, hi = snap_range(start, end, open_=False)  # the same range is fine for closing
+        assert lo < hi
+        Schedule(ALL_OPEN).with_range(0, start, end, False)
+
+
+def test_schedule_f1_2_range_inputs_rejected() -> None:
+    bad = [(-1, 60), (-30, -10), (60, 60), (90, 60), (0, 1441), (1440, 1441), (0, 0), (1440, 1440), (0, 2000)]
+    sched = Schedule()
+    for open_ in (True, False):
+        for start, end in bad:
+            with pytest.raises(ValueError):
+                snap_range(start, end, open_=open_)
+            with pytest.raises(ValueError):
+                sched.with_range(0, start, end, open_)
+        for weekday in (-1, 7):
+            with pytest.raises(ValueError):
+                sched.with_range(weekday, 0, 60, open_)
+
+
+@given(SCHEDULES, WEEKDAY, RANGES, st.booleans())
+def test_schedule_f1_2_with_range_changes_only_snapped_cells(
+    sched: Schedule, weekday: int, rng: tuple[int, int], open_: bool
+) -> None:
+    start, end = rng
+    if open_ and not _has_whole_cell(start, end):
+        with pytest.raises(ValueError):
+            sched.with_range(weekday, start, end, open_)
+        return
+    result = sched.with_range(weekday, start, end, open_)
+    for d in range(7):
+        for slot in range(48):
+            cell_start, cell_end = 30 * slot, 30 * slot + 30
+            if d != weekday:
+                expected = sched.is_open(d, slot)
+            elif open_ and cell_start >= start and cell_end <= end:
+                expected = True  # opening: only cells wholly inside the typed range
+            elif not open_ and cell_start < end and start < cell_end:
+                expected = False  # closing: every cell the typed range touches
+            else:
+                expected = sched.is_open(d, slot)
+            assert result.is_open(d, slot) is expected, (d, slot)
+
+
+@given(SCHEDULES, WEEKDAY, RANGES, st.booleans())
+def test_schedule_f1_2_with_range_is_immutable_and_idempotent(
+    sched: Schedule, weekday: int, rng: tuple[int, int], open_: bool
+) -> None:
+    start, end = rng
+    before = Schedule.from_b64(sched.to_b64())  # independent copy taken before the call
+    if open_ and not _has_whole_cell(start, end):
+        with pytest.raises(ValueError):
+            sched.with_range(weekday, start, end, open_)
+        assert sched == before
+        return
+    once = sched.with_range(weekday, start, end, open_)
+    assert sched == before
+    assert once.with_range(weekday, start, end, open_) == once
