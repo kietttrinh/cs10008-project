@@ -247,7 +247,7 @@ class Module(ABC):
 
 ```mermaid
 flowchart LR
-  Q[DNS query] --> V[ValidateFilter<br/>QDCOUNT=1, tên hợp lệ] --> N6[NT6AllowFilter<br/>miễn chặn tuyệt đối] --> DOH[DoHCanaryFilter<br/>use-application-dns.net → NXDOMAIN] --> SS[SafeSearchRewrite<br/>CNAME forcesafesearch] --> BL[PolicyDomainFilter<br/>trie hậu tố + nhóm] --> C[CacheFilter<br/>TTL] --> U[UpstreamResolver<br/>UDP→TCP khi TC=1]
+  Q[DNS query] --> V[ValidateFilter<br/>QDCOUNT=1, tên hợp lệ] --> N6[NT6AllowFilter<br/>miễn chặn tuyệt đối] --> DOH[DoHCanaryFilter<br/>use-application-dns.net → NXDOMAIN] --> BL[PolicyDomainFilter<br/>trie hậu tố + nhóm] --> SS[SafeSearchRewrite<br/>CNAME forcesafesearch] --> C[CacheFilter<br/>TTL] --> U[UpstreamResolver<br/>UDP→TCP khi TC=1]
 ```
 
 ```python
