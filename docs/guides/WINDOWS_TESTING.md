@@ -74,7 +74,22 @@ Usual holders: Internet Connection Sharing (`SharedAccess`), Hyper-V/WSL host ne
 Observed on the test machine (Windows 10, Python 3.12): with the guard running, `netstat` shows one process listening on `127.0.0.1:53` and `[::1]:53` for both UDP and TCP, queries are answered on both families over both transports, and after `stop()` nothing listens. While the guard holds the port, a second socket (plain, `SO_REUSEADDR` or `SO_EXCLUSIVEADDRUSE`) is refused on UDP and TCP, so another local process cannot co-bind and take over DNS. Connections left in `TIME_WAIT` after TCP queries do not stop a restart, because the server sets `SO_REUSEADDR` (a plain test socket on POSIX must set it too; on Windows that option has a different meaning and is not used).
 
 ### T-013 service host and Supervisor
-Checklist is added with that task.
+Run everything in an **elevated** PowerShell (Run as administrator), from the repository folder, after `uv sync --all-packages --python 3.12`. The service runs as SYSTEM from the repository path, so use these scripts on a **test machine only** (the production installer is T-060).
+
+1. **Console mode first (no service, no admin needed):**
+   `.\.venv\Scripts\python.exe -I -m ogk_agent.service debug`
+   Expected output: `info=service_starting`, `state=start_pending ...`, `state=running ...`, `info=service_running`. Press Ctrl+C: `state=stop_pending`, `state=stopped`, exit code 0.
+2. **Install:** `.\apps\agent\installer\dev\Install-OgkService.ps1 -Lang vi` (or `-Lang en`).
+   Expected: `Installed OGKService (vi)`; `Get-Service OGKService` shows the Vietnamese display name; `sc.exe qfailure OGKService` shows three RESTART actions (5000, 5000, 30000 ms). The script refuses to install if standard users can write the repository or `.venv`; read its message.
+3. **Start and stop:** `Start-Service OGKService`, then `Get-Service OGKService` (Running within 1-2 s), then `Stop-Service OGKService` (Stopped at once, no leftover `python.exe` of the venv).
+4. **Crash recovery:** with the service running, find its PID (`sc.exe queryex OGKService`) and run `taskkill /F /PID <pid>`. Expected: Running again with a **new PID after about 6 s** (5 s SCM delay plus start).
+5. **Recovery after an error stop:** stop the service, rename `C:\ProgramData\OGK` to `OGK.bak`, create a **file** called `C:\ProgramData\OGK` (any text), run `Start-Service OGKService`. Expected: the service stops with an error and the SCM starts it again about every 6 s; Event Viewer, Windows Logs, Application shows `OGK agent_failed:FileExistsError` several times; `sc.exe queryex OGKService` shows `WIN32_EXIT_CODE 1066` and `SERVICE_EXIT_CODE 536870913` between attempts. Undo: stop the service, delete the file, rename `OGK.bak` back.
+6. **Who may control it:** `sc.exe sdshow OGKService` should show full control only for `SY` (SYSTEM) and `BA` (Administrators); interactive users only get query rights. A standard user must be refused by `sc.exe stop OGKService` ("Access is denied").
+7. **Remove:** `.\apps\agent\installer\dev\Remove-OgkService.ps1`. Expected: `OGKService removed.` and `sc.exe query OGKService` says error 1060 (does not exist).
+
+Results measured on the test machine (Windows 10, Python 3.12): start to Running 0.3 s; stop immediate; kill to Running again 6 s; an error stop returns `1066 / 0x20000001` and is restarted by the SCM (it needs `sc failureflag`, which the script sets); the service SDDL gives control only to SYSTEM and Administrators.
+
+Known limits to report honestly: `python -m ogk_agent.service install` (pywin32's own route) fails here with error 1053 because `pythonservice.exe` cannot find `python312.dll` for a Python managed by uv, so the scripts register `python.exe -I -m ogk_agent.service` instead. The service has no module yet, so it enforces nothing (NT1); the DNS guard and the other modules are attached by later tasks. The `%ProgramData%\OGK` folder is created without a restrictive ACL (T-053/T-060). The Application log shows a Python traceback with file paths when the agent fails.
 
 ## 5. Known traps
 
