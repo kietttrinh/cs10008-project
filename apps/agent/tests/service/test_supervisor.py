@@ -243,6 +243,26 @@ def test_f4_6_start_order_and_failing_start_does_not_block_next() -> None:
     run_virtual(scenario())
 
 
+def test_f4_6_launched_is_set_once_every_module_had_its_first_start() -> None:
+    # The service host reports RUNNING on this signal, so it must come after the LAST
+    # first start() (even a failing one), and never before.
+    async def scenario() -> None:
+        events: list[tuple[float, str, str]] = []
+        a = Probe("a", events, start=("fail",), start_delay=1.0)
+        b = Probe("b", events, start_delay=1.0)
+        supervisor = make_supervisor([a, b])
+        task = asyncio.create_task(supervisor.run())
+        await asyncio.sleep(1.5)  # a has failed, b is still starting
+        assert not supervisor.launched.is_set()
+        await asyncio.wait_for(supervisor.launched.wait(), timeout=5.0)
+        assert asyncio.get_running_loop().time() == pytest.approx(2.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    run_virtual(scenario())
+
+
 def test_f4_6_failing_module_does_not_stop_others() -> None:
     async def scenario() -> None:
         events: list[tuple[float, str, str]] = []

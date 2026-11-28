@@ -126,6 +126,10 @@ class Supervisor:
         self._sleep = sleep
         self._clock = clock
         self._rng = rng if rng is not None else random.Random()  # noqa: S311
+        # Set once every module has had its first start() (failed or not). The service
+        # host waits for it before telling Windows "RUNNING". It does NOT mean "all
+        # healthy": a slow or broken module must not hold the whole service back.
+        self.launched = asyncio.Event()
 
     def status(self) -> Mapping[str, ModuleStatus]:
         """Snapshot of every module: state, restart count, last error type."""
@@ -145,6 +149,7 @@ class Supervisor:
             for slot in self._slots:
                 launched.append(slot)  # before the await: a cancel mid-start still stops it
                 errors.append(await self._start(slot))
+            self.launched.set()
             watchers = [
                 asyncio.create_task(self._watch(slot, error), name=f"watch-{slot.module.name}")
                 for slot, error in zip(self._slots, errors, strict=True)
