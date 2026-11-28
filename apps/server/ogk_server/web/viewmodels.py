@@ -15,6 +15,9 @@ from typing import Literal
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
+DevicePhase = Literal["IDLE", "ACTIVE", "WARNING", "GRACE", "LOCKED", "SUSPENDED_NO_UI"]
+
+
 @dataclass(frozen=True)
 class UsageItem:
     subject: str  # app name or eTLD+1
@@ -39,6 +42,32 @@ class DeviceVM:
     hostname: str
     online: bool
     last_seen: str
+    phase: DevicePhase = "ACTIVE"
+    policy_version: int = 0
+    flags: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class EnrollCodeVM:
+    child_id: str
+    code: str
+    expires_at: str
+
+
+@dataclass(frozen=True)
+class ChildSummaryVM:
+    id: str
+    name: str
+    age_preset: str
+    pending_request_count: int = 0
+    online_device_count: int = 0
+
+
+@dataclass(frozen=True)
+class LayoutVM:
+    children: list[ChildSummaryVM] = field(default_factory=list)
+    active_child_id: str | None = None
+    locale: str = "vi"
 
 
 @dataclass(frozen=True)
@@ -69,6 +98,77 @@ class ScheduleVM:
     weekend_b64: str
     quota_weekday_min: int
     quota_weekend_min: int
+    tz: str = "Asia/Ho_Chi_Minh"
+    policy_version: int = 0
+    category_budgets: dict[str, int | None] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class CategoryRuleVM:
+    category: str
+    verdict: Literal["allow", "block", "limit"]
+    budget_min: int | None = None
+
+
+@dataclass(frozen=True)
+class AppRuleVM:
+    id: str
+    exe_name: str
+    sha256: str
+    category: str
+    verdict: Literal["allow", "block"]
+
+
+@dataclass(frozen=True)
+class DomainRuleVM:
+    id: str
+    suffix: str
+    category: str
+    verdict: Literal["allow", "block", "limit"]
+
+
+@dataclass(frozen=True)
+class RulesPageVM:
+    child_id: str
+    policy_version: int
+    safesearch: Literal["strict", "moderate", "off"] = "strict"
+    categories: list[CategoryRuleVM] = field(default_factory=list)
+    apps: list[AppRuleVM] = field(default_factory=list)
+    domains: list[DomainRuleVM] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class AuditEntryVM:
+    seq: int
+    ts: str
+    actor_display: str
+    actor_role: str
+    action_code: str
+    target: str = ""
+    ip: str | None = None  # None when rendered for child-view
+    old_summary: dict[str, str | int | bool | None] = field(default_factory=dict)
+    new_summary: dict[str, str | int | bool | None] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class AuditPageVM:
+    child_id: str
+    entries: list[AuditEntryVM] = field(default_factory=list)
+    chain_valid: bool = True
+
+
+@dataclass(frozen=True)
+class LoginVM:
+    error_code: str | None = None
+    locked_until: str | None = None
+    require_totp: bool = False
+
+
+@dataclass(frozen=True)
+class ToastVM:
+    level: Literal["info", "success", "warning", "error"]
+    message_key: str
+    params: dict[str, str | int] = field(default_factory=dict)
 
 
 def load_child_today(name: str = "child_today.json") -> ChildTodayVM:
@@ -79,4 +179,35 @@ def load_child_today(name: str = "child_today.json") -> ChildTodayVM:
         top_domains=[UsageItem(**x) for x in d["top_domains"]],
         pending_requests=[RequestVM(**x) for x in d["pending_requests"]],
         devices=[DeviceVM(**x) for x in d["devices"]],
+    )
+
+
+def load_week(name: str = "week.json") -> WeekVM:
+    d = json.loads((FIXTURES / name).read_text(encoding="utf-8"))
+    return WeekVM(**d)
+
+
+def load_schedule(name: str = "schedule.json") -> ScheduleVM:
+    d = json.loads((FIXTURES / name).read_text(encoding="utf-8"))
+    return ScheduleVM(**d)
+
+
+def load_rules(name: str = "rules.json") -> RulesPageVM:
+    d = json.loads((FIXTURES / name).read_text(encoding="utf-8"))
+    return RulesPageVM(
+        child_id=d["child_id"],
+        policy_version=d["policy_version"],
+        safesearch=d.get("safesearch", "strict"),
+        categories=[CategoryRuleVM(**x) for x in d.get("categories", [])],
+        apps=[AppRuleVM(**x) for x in d.get("apps", [])],
+        domains=[DomainRuleVM(**x) for x in d.get("domains", [])],
+    )
+
+
+def load_audit(name: str = "audit.json") -> AuditPageVM:
+    d = json.loads((FIXTURES / name).read_text(encoding="utf-8"))
+    return AuditPageVM(
+        child_id=d["child_id"],
+        entries=[AuditEntryVM(**x) for x in d.get("entries", [])],
+        chain_valid=d.get("chain_valid", True),
     )

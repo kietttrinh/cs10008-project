@@ -1,0 +1,34 @@
+{
+  "child_id": "0192f0c4-7a1e-7c3b-9a55-1f2e3d4c5b6a",
+  "policy_version": 42,
+  "safesearch": "strict",
+  "categories": [
+    {"category": "education", "verdict": "allow", "budget_min": null},
+    {"category": "games", "verdict": "limit", "budget_min": 45},
+    {"category": "entertainment", "verdict": "limit", "budget_min": 60},
+    {"category": "social", "verdict": "block", "budget_min": null},
+    {"category": "adult", "verdict": "block", "budget_min": null},
+    {"category": "uncategorized", "verdict": "allow", "budget_min": null}
+  ],
+  "apps": [
+    {
+      "id": "app-1",
+      "exe_name": "minecraft.exe",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000001",
+      "category": "games",
+      "verdict": "allow"
+    },
+    {
+      "id": "app-2",
+      "exe_name": "vpn-sample.exe",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000002",
+      "category": "uncategorized",
+      "verdict": "block"
+    }
+  ],
+  "domains": [
+    {"id": "dom-1", "suffix": "olm.vn", "category": "education", "verdict": "allow"},
+    {"id": "dom-2", "suffix": "example-game.test", "category": "games", "verdict": "limit"},
+    {"id": "dom-3", "suffix": "social-demo.example", "category": "social", "verdict": "block"}
+  ]
+}

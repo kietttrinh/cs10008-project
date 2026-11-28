@@ -1,0 +1,28 @@
+{
+  "child_id": "0192f0c4-7a1e-7c3b-9a55-1f2e3d4c5b6a",
+  "chain_valid": true,
+  "entries": [
+    {
+      "seq": 12,
+      "ts": "2026-10-27T19:42:00+07:00",
+      "actor_display": "Mẹ",
+      "actor_role": "parent",
+      "action_code": "policy.quota_updated",
+      "target": "An",
+      "ip": "192.168.1.25",
+      "old_summary": {"quota_weekday_min": 60},
+      "new_summary": {"quota_weekday_min": 90}
+    },
+    {
+      "seq": 11,
+      "ts": "2026-10-26T20:10:00+07:00",
+      "actor_display": "Mẹ",
+      "actor_role": "parent",
+      "action_code": "command.add_minutes",
+      "target": "Laptop của An",
+      "ip": "192.168.1.25",
+      "old_summary": {},
+      "new_summary": {"minutes": 15}
+    }
+  ]
+}
