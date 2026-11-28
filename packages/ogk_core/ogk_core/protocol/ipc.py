@@ -28,6 +28,7 @@ class StatusUpdate(_Msg):
     quota_sec: int = Field(ge=0)
     budgets: dict[str, int] = {}  # category → seconds left
     policy_version: int = 0
+    mode: Literal["normal", "offline", "degraded_safe"] = "normal"
 
 
 class Warn(_Msg):
@@ -77,7 +78,36 @@ class RequestUpdate(_Msg):
     type: Literal["request_update"] = "request_update"
     request_id: str = Field(max_length=64)
     status: Literal["pending", "approved", "denied"]
+    kind: Literal["more_time", "wrong_block"] | None = None
+    subject: str = Field(default="", max_length=253)
     minutes: int | None = None
+    reason_code: str = Field(default="", max_length=64)
+
+
+class RulesSummary(_Msg):
+    type: Literal["rules"] = "rules"
+    quota_weekday_min: int = Field(ge=0, le=1440)
+    quota_weekend_min: int = Field(ge=0, le=1440)
+    weekday_b64: str = Field(min_length=56, max_length=56)
+    weekend_b64: str = Field(min_length=56, max_length=56)
+    category_budgets: dict[str, int | None] = {}
+    category_verdicts: dict[str, Literal["allow", "block", "limit"]] = {}
+    safesearch: Literal["strict", "moderate", "off"] = "strict"
+    set_by: str = Field(max_length=64)
+    updated_at: str = Field(max_length=64)
+
+
+class AuditItemView(_Msg):
+    ts: str = Field(max_length=64)
+    actor_display: str = Field(max_length=64)
+    action_code: str = Field(max_length=64)
+    target: str = Field(default="", max_length=253)
+    params: dict[str, str | int | bool | None] = {}
+
+
+class PolicyChanges(_Msg):
+    type: Literal["changes"] = "changes"
+    items: list[AuditItemView] = Field(default_factory=list, max_length=100)
 
 
 # ---------- tray → service ----------
@@ -105,10 +135,27 @@ class ChildRequest(_Msg):
     note: str = Field(default="", max_length=140)
 
 
+class QueryView(_Msg):
+    type: Literal["query"] = "query"
+    view: Literal["today", "rules", "changes"]
+
+
 ServiceToTray = Annotated[
-    StatusUpdate | Warn | ShowBlocked | GraceStart | LockNow | TodayReport | RequestUpdate, Field(discriminator="type")
+    StatusUpdate
+    | Warn
+    | ShowBlocked
+    | GraceStart
+    | LockNow
+    | TodayReport
+    | RequestUpdate
+    | RulesSummary
+    | PolicyChanges,
+    Field(discriminator="type"),
 ]
-TrayToService = Annotated[Hello | InputActivity | ForegroundApp | ChildRequest, Field(discriminator="type")]
+TrayToService = Annotated[
+    Hello | InputActivity | ForegroundApp | ChildRequest | QueryView,
+    Field(discriminator="type"),
+]
 _S2T: TypeAdapter[ServiceToTray] = TypeAdapter(ServiceToTray)
 _T2S: TypeAdapter[TrayToService] = TypeAdapter(TrayToService)
 
