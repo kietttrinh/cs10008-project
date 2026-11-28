@@ -17,8 +17,9 @@ This module uses the **State pattern** (docs/en/02_ARCHITECTURE.md section 4.2) 
 - the rules for leaving a phase live INSIDE that phase's class, so the state decides what comes next and the meter
   never has to know. A new state is one new class; `UsageMeter.tick()` does not change (open/closed principle).
 
-The behaviour is identical to the old single-method meter. A differential test in
-`packages/ogk_core/tests/test_screen_time_states.py` proves it on random event streams.
+The behaviour is identical to the old single-method meter, with one deliberate exception: a grace period that
+starts at monotonic 0.0 now expires (the old `_grace_start or mono` treated 0.0 as "not set"). A differential test
+in `packages/ogk_core/tests/test_screen_time_states.py` proves the rest on random event streams.
 
 This is pure domain code: no I/O, no Windows API, no `datetime.now()`. Time comes from the injected `TrustedTime`.
 """
@@ -34,7 +35,10 @@ from ogk_core.domain.clock import TrustedTime
 
 
 class Phase(StrEnum):
-    """The five phases a meter can report. The names are part of the IPC contract: do not rename them."""
+    """The five phases a meter can report. The names are part of the IPC contract: do not rename them.
+
+    Owner: SV-Client · Task: T-004.
+    """
 
     IDLE = "IDLE"
     ACTIVE = "ACTIVE"
@@ -45,7 +49,10 @@ class Phase(StrEnum):
 
 @dataclass
 class MeterOutput:
-    """What one `tick()` tells the caller: warnings to show, whether to lock, and the phase now."""
+    """What one `tick()` tells the caller: warnings to show, whether to lock, and the phase now.
+
+    Owner: SV-Client · Task: T-004.
+    """
 
     warnings: list[int] = field(default_factory=list)  # minutes left: 10, 5, 1
     lock: bool = False
@@ -63,7 +70,15 @@ class Tick:
     dt: float  # seconds since the previous tick, already clamped to 0..5
     idle_sec: float
     session_locked: bool
-    counts: bool  # True if this tick is real use: session not locked and idle below the limit
+    idle_limit: float  # seconds without input after which the child counts as away
+
+    @property
+    def counts(self) -> bool:
+        """True if this tick is real use: session not locked and input seen recently.
+
+        Computed only when a counting state asks, so GRACE and LOCKED never look at `idle_sec`.
+        """
+        return (not self.session_locked) and self.idle_sec < self.idle_limit
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,6 +122,8 @@ def _add_minutes(meter: UsageMeter, cmd: AddMinutes) -> None:
     """Raise the quota, then keep only the warning marks that are still at or below the time left.
 
     A mark that is again in the future (more than `remaining()` away) is forgotten, so it can fire once more.
+
+    Owner: SV-Client · Task: T-004.
     """
     meter.quota += cmd.minutes * 60
     meter._warned = {w for w in meter._warned if w * 60 >= meter.remaining()}
@@ -117,6 +134,8 @@ def _count(meter: UsageMeter, tick: Tick) -> MeterOutput:
 
     A mark fires only while time is left (`remaining() > 0`), so the tick that uses the last second adds no
     warning and goes straight to GRACE.
+
+    Owner: SV-Client · Task: T-004.
     """
     meter.used += tick.dt
     out = MeterOutput()
@@ -180,6 +199,8 @@ class _BlockedState(SessionState):
     """Shared exits of GRACE and LOCKED: extra minutes or a new day free the child.
 
     Still abstract (no `on_tick`), so it is not a state of its own.
+
+    Owner: SV-Client · Task: T-004.
     """
 
     def on_command(self, meter: UsageMeter, cmd: MeterCommand) -> None:
@@ -207,7 +228,7 @@ class GraceState(_BlockedState):
 
     def on_tick(self, meter: UsageMeter, tick: Tick) -> MeterOutput:
         """After the grace period, switch to LOCKED and ask the caller to lock the session."""
-        if tick.mono - self.started_at >= UsageMeter.GRACE:
+        if tick.mono - self.started_at >= meter.GRACE:  # read from the meter so an override still works
             meter._enter(LockedState())
             return MeterOutput(lock=True, phase=Phase.LOCKED)
         return MeterOutput(phase=Phase.GRACE)
@@ -270,6 +291,5 @@ class UsageMeter:
         if today != self.day:  # new day according to TRUSTED time
             self.day, self.used, self._warned = today, 0.0, set()
             self._state.on_new_day(self)
-        counts = (not session_locked) and idle_sec < self.IDLE_LIMIT
-        tick = Tick(mono, dt, idle_sec, session_locked, counts)
+        tick = Tick(mono, dt, idle_sec, session_locked, self.IDLE_LIMIT)
         return self._state.on_tick(self, tick)

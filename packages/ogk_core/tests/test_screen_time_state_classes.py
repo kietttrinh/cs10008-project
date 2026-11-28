@@ -17,6 +17,7 @@ import pytest
 from ogk_agent.platform.fake.clock import FakeClock
 from ogk_core.domain.clock import TrustedTime
 from ogk_core.domain.screen_time import MeterOutput, Phase, SessionState, UsageMeter
+from ogk_core.protocol.ipc import StatusUpdate
 
 
 def make(quota):
@@ -132,25 +133,25 @@ def test_t004_one_state_class_per_phase():
 # --- 2. Transition table ------------------------------------------------------------------------------------
 
 TRANSITIONS = [
-    # (start, input, next phase, lock flag, change in `used`)
-    pytest.param("idle", ACTIVE_TICK, Phase.ACTIVE, False, 1.0, id="idle+active->active"),
-    pytest.param("idle", IDLE_TICK, Phase.IDLE, False, 0.0, id="idle+idle->idle"),
-    pytest.param("idle", LOCKED_SESSION_TICK, Phase.IDLE, False, 0.0, id="idle+session-locked->idle"),
-    pytest.param("active", IDLE_TICK, Phase.IDLE, False, 0.0, id="active+idle->idle"),
-    pytest.param("active", ACTIVE_TICK, Phase.ACTIVE, False, 1.0, id="active+active->active"),
-    pytest.param("active_near_quota", ACTIVE_TICK, Phase.GRACE, False, 1.0, id="active+quota-reached->grace"),
-    pytest.param("active_near_mark", ACTIVE_TICK, Phase.WARNING, False, 1.0, id="active+mark-reached->warning"),
-    pytest.param("warning", ACTIVE_TICK, Phase.ACTIVE, False, 1.0, id="warning+active->active"),
-    pytest.param("warning", IDLE_TICK, Phase.IDLE, False, 0.0, id="warning+idle->idle"),
-    pytest.param("warning_near_quota", ACTIVE_TICK, Phase.GRACE, False, 1.0, id="warning+quota-reached->grace"),
-    pytest.param("grace", BEFORE_GRACE_ENDS, Phase.GRACE, False, 0.0, id="grace+before-60s->grace"),
-    pytest.param("grace", WHEN_GRACE_ENDS, Phase.LOCKED, True, 0.0, id="grace+at-60s->locked"),
-    pytest.param("locked", ACTIVE_TICK, Phase.LOCKED, True, 0.0, id="locked+tick->locked"),
+    # (start, input, next phase, lock flag, change in `used`, warnings returned by the tick)
+    pytest.param("idle", ACTIVE_TICK, Phase.ACTIVE, False, 1.0, [], id="idle+active->active"),
+    pytest.param("idle", IDLE_TICK, Phase.IDLE, False, 0.0, [], id="idle+idle->idle"),
+    pytest.param("idle", LOCKED_SESSION_TICK, Phase.IDLE, False, 0.0, [], id="idle+session-locked->idle"),
+    pytest.param("active", IDLE_TICK, Phase.IDLE, False, 0.0, [], id="active+idle->idle"),
+    pytest.param("active", ACTIVE_TICK, Phase.ACTIVE, False, 1.0, [], id="active+active->active"),
+    pytest.param("active_near_quota", ACTIVE_TICK, Phase.GRACE, False, 1.0, [], id="active+quota-reached->grace"),
+    pytest.param("active_near_mark", ACTIVE_TICK, Phase.WARNING, False, 1.0, [10], id="active+mark-reached->warning"),
+    pytest.param("warning", ACTIVE_TICK, Phase.ACTIVE, False, 1.0, [], id="warning+active->active"),
+    pytest.param("warning", IDLE_TICK, Phase.IDLE, False, 0.0, [], id="warning+idle->idle"),
+    pytest.param("warning_near_quota", ACTIVE_TICK, Phase.GRACE, False, 1.0, [], id="warning+quota-reached->grace"),
+    pytest.param("grace", BEFORE_GRACE_ENDS, Phase.GRACE, False, 0.0, [], id="grace+before-60s->grace"),
+    pytest.param("grace", WHEN_GRACE_ENDS, Phase.LOCKED, True, 0.0, [], id="grace+at-60s->locked"),
+    pytest.param("locked", ACTIVE_TICK, Phase.LOCKED, True, 0.0, [], id="locked+tick->locked"),
 ]
 
 
-@pytest.mark.parametrize(("start", "tick_input", "phase", "lock", "used_delta"), TRANSITIONS)
-def test_t004_transition_table(start, tick_input, phase, lock, used_delta):
+@pytest.mark.parametrize(("start", "tick_input", "phase", "lock", "used_delta", "warnings"), TRANSITIONS)
+def test_t004_transition_table(start, tick_input, phase, lock, used_delta, warnings):
     """From each start phase and input, the meter ends in the expected phase with the expected lock and time."""
     build, start_phase = BUILDERS[start]
     m, clk, _ = build()
@@ -161,6 +162,7 @@ def test_t004_transition_table(start, tick_input, phase, lock, used_delta):
     out = m.tick(idle_sec, session_locked)
     assert out.phase == phase and m.phase == phase
     assert out.lock is lock
+    assert out.warnings == warnings
     assert m.used - used_before == used_delta
 
 
@@ -223,5 +225,25 @@ def test_t004_new_state_needs_no_change_in_meter():
 def test_t004_tick_has_no_phase_branching():
     """`UsageMeter.tick()` only delegates: its source never looks at the phase."""
     source = inspect.getsource(UsageMeter.tick)
-    assert "Phase." not in source
-    assert "self.phase" not in source
+    # No look at the phase in any spelling: enum members, the property, a type test, a concrete state class.
+    for forbidden in (
+        "Phase",
+        "phase",
+        "isinstance",
+        "IdleState",
+        "ActiveState",
+        "WarningState",
+        "GraceState",
+        "LockedState",
+    ):
+        assert forbidden not in source, forbidden
+
+
+def test_t004_phase_values_match_contract_a():
+    """The five phase names are wire values of Contract A (`StatusUpdate.phase`): renaming one breaks the tray.
+
+    Both meters share the `Phase` enum, so the equivalence test cannot notice a rename; this test pins it.
+    """
+    assert [p.value for p in Phase] == ["IDLE", "ACTIVE", "WARNING", "GRACE", "LOCKED"]
+    for phase in Phase:
+        StatusUpdate(phase=phase.value, remaining_sec=0, quota_sec=0)  # raises if the tray would reject it
