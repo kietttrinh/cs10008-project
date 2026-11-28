@@ -5,9 +5,11 @@ Owner: SV-Client · Task: T-003
 
 from __future__ import annotations
 
+import array
 import base64
 import itertools
 from datetime import datetime, timedelta, timezone
+from unittest import mock
 
 import pytest
 from hypothesis import given
@@ -74,6 +76,189 @@ def test_schedule_f1_2_from_b64_rejects_non_strict_base64() -> None:
     for text in bad:
         with pytest.raises(ValueError):
             Schedule.from_b64(text)
+
+
+def test_schedule_f1_2_from_b64_rejects_non_canonical_and_non_str() -> None:
+    """Extra padding and non-str input are rejected on every Python 3.12.x.
+
+    CPython up to 3.12.3 decodes ``VALID + "="`` even with ``validate=True``, so the
+    canonical form is enforced by re-encoding (42 bytes <-> exactly 56 characters).
+    """
+    bad_text = [VALID_B64 + "=", VALID_B64 + "==", VALID_B64[:-1], "", "đ" * 56]
+    for text in bad_text:
+        with pytest.raises(ValueError):
+            Schedule.from_b64(text)
+    for not_a_str in (None, VALID_B64.encode(), bytearray(VALID_B64.encode()), 56):
+        with pytest.raises(ValueError):
+            Schedule.from_b64(not_a_str)  # type: ignore[arg-type]
+
+
+def test_schedule_f1_2_from_b64_checks_length_before_decoding() -> None:
+    """A huge or oversized string is refused without allocating a decoded copy (availability)."""
+    with mock.patch("ogk_core.domain.schedule.base64.b64decode", side_effect=AssertionError("decoded")):
+        for text in ("A" * 57, "A" * 55, "A" * 10_000_000):
+            with pytest.raises(ValueError):
+                Schedule.from_b64(text)
+
+
+class _LyingBytes(bytes):
+    def __len__(self) -> int:
+        return 42
+
+
+def test_schedule_f1_2_constructor_keeps_the_42_byte_invariant() -> None:
+    """The length is checked on the stored copy, never on the argument."""
+    wide = memoryview(array.array("I", [0xFFFFFFFF] * 42))  # 42 items but 168 bytes
+    for bad in (wide, _LyingBytes(), 42, "x" * 42, None):
+        with pytest.raises(ValueError):
+            Schedule(bad)  # type: ignore[arg-type]
+    source = bytearray(b"\xff" * 42)
+    s = Schedule(source)
+    source[0] = 0  # a later change of the caller's buffer must not leak in
+    assert s.is_open(0, 0) and len(s.to_b64()) == 56
+
+
+def test_schedule_f1_2_rejects_non_bool_open_flag() -> None:
+    """A truthy string such as "false" must never open time (fail closed)."""
+    for bad in ("false", "0", "", 1, 0, None):
+        with pytest.raises(ValueError):
+            Schedule.all_closed().with_slot(0, 0, bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            Schedule.all_closed().with_range(0, 0, 60, bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            snap_range(0, 60, open_=bad)  # type: ignore[arg-type]
+
+
+def test_schedule_f1_2_rejects_non_int_weekday_slot_and_minutes() -> None:
+    """One failure type (ValueError) for floats, bool, None and str, so callers need one except."""
+    s = Schedule.all_closed()
+    for bad in (1.5, 30.0, True, None, "1"):
+        with pytest.raises(ValueError):
+            s.is_open(bad, 0)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            s.is_open(0, bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            s.with_slot(bad, 0, True)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            s.open_ranges(bad)  # type: ignore[arg-type]
+        for open_ in (True, False):
+            with pytest.raises(ValueError):
+                snap_range(bad, 120, open_=open_)  # type: ignore[arg-type]
+            with pytest.raises(ValueError):
+                snap_range(0, bad, open_=open_)  # type: ignore[arg-type]
+            with pytest.raises(ValueError):
+                s.with_range(0, bad, 120, open_)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            s.copy_day(bad, [1])  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            s.copy_day(0, [bad])  # type: ignore[arg-type]
+
+
+def _guarded(items: object, limit: int = 8) -> object:
+    """Yield from ``items`` but fail the test promptly if more than ``limit`` items are pulled."""
+    for n, item in enumerate(items, start=1):  # type: ignore[call-overload]
+        if n > limit:
+            raise AssertionError("copy_day pulled more items than its bound allows")
+        yield item
+
+
+def test_schedule_f1_2_copy_day_bounds_the_number_of_targets() -> None:
+    """At most 7 entries are accepted (duplicates count); an 8th is read only to detect the excess."""
+    s = Schedule.all_open()
+    assert s.copy_day(0, [0, 0, 1, 1, 2, 2, 3]) == s  # 7 entries, duplicates allowed
+    for too_many in (itertools.repeat(0), itertools.count(), range(8), [0] * 8):
+        with pytest.raises(ValueError):
+            s.copy_day(0, _guarded(too_many))  # type: ignore[arg-type]
+
+
+def test_schedule_f1_2_copy_day_validates_each_target_before_deduplicating() -> None:
+    """``True`` and ``1.0`` hash like ``1``: a set must not hide them (order must not matter)."""
+    s = Schedule.all_open()
+    for bad in ([1, True], [True, 1], [1.0, 1], [[]], [None], ["1"]):
+        with pytest.raises(ValueError):
+            s.copy_day(0, bad)  # type: ignore[arg-type]
+    for not_iterable in (None, 1, 1.5):
+        with pytest.raises(ValueError):
+            s.copy_day(0, not_iterable)  # type: ignore[arg-type]
+
+
+def test_schedule_f1_2_wire_format_is_msb_first() -> None:
+    """Pin the bit order: a consistent but reversed order would still pass every round-trip test."""
+    s = Schedule(b"\x80" + b"\x00" * 41)  # the very first bit set
+    assert [(d, c) for d in range(7) for c in range(48) if s.is_open(d, c)] == [(0, 0)]
+    assert Schedule.all_closed().with_slot(0, 0, True) == s
+    tuesday_0930 = bytearray(42)  # index 1*48 + 19 = 67 -> byte 8, bit mask 0x10
+    tuesday_0930[8] = 0x10
+    assert Schedule.all_closed().with_slot(1, 19, True) == Schedule(bytes(tuesday_0930))
+    assert Schedule.all_closed().with_slot(6, 47, True) == Schedule(b"\x00" * 41 + b"\x01")  # the last bit
+
+
+def test_schedule_f1_2_decodes_the_shared_ui_fixture() -> None:
+    """Same value as ``weekday_b64`` in the Server/UI ``schedule.json`` fixture (PR #11): 06:00-22:00 open daily."""
+    s = Schedule.from_b64("AA/////w" * 7)
+    assert s == Schedule.night_lock()
+    assert all(s.open_ranges(d) == [(360, 1320)] for d in range(7))
+
+
+class _SneakyBytes(bytes):
+    def __bytes__(self) -> bytes:
+        return _LyingBytes()
+
+
+class _LyingInt(int):
+    def __neg__(self) -> int:
+        return 0
+
+
+class _FakeBool:
+    @property
+    def __class__(self) -> type:  # type: ignore[override]
+        return bool
+
+
+class _LongStr(str):
+    def __len__(self) -> int:
+        return 56
+
+
+def test_schedule_f1_2_buffers_are_snapshotted_by_content_not_by_claims() -> None:
+    """Any real byte buffer of 42 bytes works; objects that lie about their length or bytes do not."""
+    assert Schedule(array.array("B", [0] * 42)) == Schedule.all_closed()
+    assert Schedule(memoryview(bytes(42))) == Schedule.all_closed()
+    with pytest.raises(ValueError):
+        Schedule(_SneakyBytes())
+
+
+def test_schedule_f1_2_validated_values_are_plain_builtins() -> None:
+    """The checked value is the one used, so an int subclass cannot change the arithmetic."""
+    assert snap_range(_LyingInt(31), 90, open_=True) == (60, 90)
+    assert Schedule.all_closed().with_range(0, _LyingInt(31), 90, True).open_ranges(0) == [(60, 90)]
+    with pytest.raises(ValueError):
+        Schedule.all_closed().with_slot(0, 0, _FakeBool())  # type: ignore[arg-type]
+
+
+def test_schedule_f1_2_from_b64_accepts_only_an_exact_str() -> None:
+    """A str subclass cannot lie about its length to get past the pre-decode size guard."""
+    with mock.patch("ogk_core.domain.schedule.base64.b64decode", side_effect=AssertionError("decoded")):
+        with pytest.raises(ValueError):
+            Schedule.from_b64(_LongStr("A" * 60))
+
+
+def test_schedule_f1_2_from_b64_rejects_text_the_decoder_does_not_reproduce() -> None:
+    """Defence in depth: even if a lax decoder returned other bytes, the text must re-encode identically."""
+    other_text = base64.b64encode(b"\x5a" * 42).decode()
+    with mock.patch("ogk_core.domain.schedule.base64.b64decode", return_value=b"\xa5" * 42):
+        with pytest.raises(ValueError):
+            Schedule.from_b64(other_text)
+
+
+def test_schedule_f1_2_time_arguments_must_be_datetime() -> None:
+    s = Schedule()
+    for bad in (None, "2026-11-28T12:00", datetime(2026, 11, 28).date(), 1_700_000_000):
+        with pytest.raises(ValueError):
+            s.is_open_at(bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            s.next_change(bad)  # type: ignore[arg-type]
 
 
 def test_schedule_f1_2_slot_boundaries_are_half_open() -> None:
@@ -180,11 +365,13 @@ def test_schedule_f1_2_next_change_long_horizon() -> None:
 
 
 def test_schedule_f1_2_next_change_single_cell_at_every_distance() -> None:
-    """A lone differing cell is found at every distance 1..335 (a scan one step short must fail)."""
+    """A lone differing cell is found at the extreme distances (1 and 335) for all 336 cells,
+    and at every distance 1..335 for a few representative cells (a scan one step short must fail)."""
     monday = datetime(2026, 11, 23)  # a Monday: cell j starts at monday + 30*j minutes
     for c in range(336):
         sched = Schedule(ALL_CLOSED).with_slot(c // 48, c % 48, True)
-        for distance in (1, 335):  # the ends of the range are the off-by-one candidates
+        distances = range(1, 336) if c in (0, 47, 167, 335) else (1, 335)
+        for distance in distances:
             j = (c - distance) % 336
             now = monday + timedelta(minutes=30 * j + 10)
             assert sched.next_change(now) == monday + timedelta(minutes=30 * j + 30 * distance)
