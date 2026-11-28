@@ -7,6 +7,11 @@ from datetime import datetime
 
 
 class Schedule:
+    """Immutable weekly grid of 7x48 half-hour cells, compared and hashed by value.
+
+    Owner: SV-Client · Task: T-003
+    """
+
     SLOTS = 48
 
     def __init__(self, bits: bytes = b"\xff" * 42) -> None:
@@ -16,15 +21,43 @@ class Schedule:
 
     @classmethod
     def from_b64(cls, s: str) -> Schedule:
-        return cls(base64.b64decode(s))
+        """Decode strict base64 (no stray characters) into a Schedule.
+
+        Owner: SV-Client · Task: T-003
+        """
+        try:
+            raw = base64.b64decode(s, validate=True)
+        except ValueError as exc:  # binascii.Error is a ValueError subclass
+            raise ValueError("schedule is not valid strict base64") from exc
+        return cls(raw)
+
+    def __eq__(self, other: object) -> bool:
+        """Two schedules are equal when all 42 bytes match.
+
+        Owner: SV-Client · Task: T-003
+        """
+        if not isinstance(other, Schedule):
+            return NotImplemented
+        return self._bits == other._bits
+
+    def __hash__(self) -> int:
+        """Hash of the 42 bytes, consistent with ``__eq__``.
+
+        Owner: SV-Client · Task: T-003
+        """
+        return hash(self._bits)
 
     def to_b64(self) -> str:
         return base64.b64encode(self._bits).decode()
 
     @staticmethod
     def _idx(weekday: int, slot: int) -> int:
+        """Map (weekday, slot) to a bit index, rejecting out-of-range cells.
+
+        Owner: SV-Client · Task: T-003
+        """
         if not (0 <= weekday < 7 and 0 <= slot < 48):
-            raise ValueError
+            raise ValueError(f"cell out of range: weekday={weekday} (0-6), slot={slot} (0-47)")
         return weekday * 48 + slot
 
     def is_open(self, weekday: int, slot: int) -> bool:
