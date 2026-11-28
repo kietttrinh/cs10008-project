@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import secrets
 import struct
 import time
@@ -257,6 +258,8 @@ class DnsServer:
             if not self.closed.done():
                 self.closed.set_result(None)
 
+    _PORT_ZERO_TRIES = 5
+
     def __init__(self, pipeline: Pipeline, host: str = "127.0.0.1", port: int = 53) -> None:
         self.p, self.host, self.port = pipeline, host, port
         self.udp: asyncio.DatagramTransport | None = None
@@ -264,12 +267,33 @@ class DnsServer:
         self._tasks: set[asyncio.Task[None]] = set()  # UDP and TCP handler tasks of THIS server
         self._writers: set[asyncio.StreamWriter] = set()  # open TCP client connections
         self._udp_closed: asyncio.Future[None] | None = None
-        self._closing = False  # set while aclose() runs, so a late TCP client is turned away
+        # True only while the listeners are open. A TCP client that the kernel accepted just before aclose() reaches
+        # its handler AFTER aclose() finished; the handler checks this flag and turns that client away.
+        self._running = False
 
     async def start(self) -> None:
-        """Open UDP then TCP on the same port; on any failure close what was opened."""
+        """Open UDP then TCP on the same port; on any failure close what was opened.
+
+        Asked for port 0 ("any free port"), the OS picks the UDP number and TCP must reuse it. That number can be
+        unusable for TCP (for example a leftover connection in TIME_WAIT), so up to `_PORT_ZERO_TRIES` numbers are
+        tried. A specific port is never replaced: the caller gets that port or an error.
+
+        Owner: SV-Client · Task: T-005
+        """
         if self.udp is not None or self.tcp is not None:
             raise RuntimeError("DnsServer is already started")
+        any_port = self.port == 0
+        for attempt in range(self._PORT_ZERO_TRIES if any_port else 1):
+            try:
+                await self._open()
+                return
+            except OSError as exc:
+                if not any_port or exc.errno != errno.EADDRINUSE or attempt == self._PORT_ZERO_TRIES - 1:
+                    raise
+                self.port = 0  # forget the unusable number and let the OS pick another one
+
+    async def _open(self) -> None:
+        """One attempt: UDP, then TCP on the same port. Any failure (even a cancel) closes what was opened."""
         try:
             proto = DnsServer._Udp(self)
             loop = asyncio.get_running_loop()
@@ -278,6 +302,7 @@ class DnsServer:
             if self.port == 0:  # let TCP reuse the port the OS gave to UDP
                 self.port = self.udp.get_extra_info("sockname")[1]
             self.tcp = await asyncio.start_server(self._on_tcp_client, self.host, self.port)
+            self._running = True
         except BaseException:  # BaseException on purpose: a cancelled start must clean up too
             await self.aclose()
             raise
@@ -302,7 +327,7 @@ class DnsServer:
 
     async def _on_tcp_client(self, rd: asyncio.StreamReader, wr: asyncio.StreamWriter) -> None:
         task = asyncio.current_task()
-        if self._closing:  # connected while we were shutting down: turn it away
+        if not self._running:  # accepted while (or after) we shut down: turn it away
             wr.close()
             return
         if task is not None:
@@ -340,7 +365,7 @@ class DnsServer:
 
         Owner: SV-Client · Task: T-005
         """
-        self._closing = True
+        self._running = False  # from now on late TCP clients are turned away
         try:
             udp, tcp, udp_closed = self.udp, self.tcp, self._udp_closed
             if udp is not None:
@@ -365,7 +390,6 @@ class DnsServer:
             self.udp = self.tcp = self._udp_closed = None
             self._tasks.clear()
             self._writers.clear()
-            self._closing = False
 
     def close(self) -> None:
         """Synchronous, non-waiting close of the listeners (kept for simple callers; prefer aclose()).

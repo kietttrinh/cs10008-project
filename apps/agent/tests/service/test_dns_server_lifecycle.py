@@ -6,7 +6,9 @@ so they never touch port 53 and never collide with each other.
 
 import asyncio
 import contextlib
+import errno
 import socket
+import sys
 from collections.abc import Iterator
 
 import dns.asyncquery
@@ -42,7 +44,15 @@ def assert_udp_port_free(port: int) -> None:
 
 
 def assert_tcp_port_free(port: int) -> None:
+    """Bind a plain TCP socket: it fails while a LISTENING socket still holds the port.
+
+    On Linux/macOS a connection left in TIME_WAIT (for example from an earlier test whose client happened to use
+    this number) must not count as "port busy", so SO_REUSEADDR is set, exactly as asyncio does for the server.
+    On Windows that option means something else (it would allow stealing a live port), so it is not set there.
+    """
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        if sys.platform != "win32":
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s.bind((HOST, port))
 
 
@@ -217,3 +227,86 @@ async def test_f2_3_status_reports_closed_listener() -> None:
         assert srv.status() == (False, False)
     finally:
         await srv.aclose()
+
+
+async def test_f2_3_port_zero_start_retries_when_tcp_cannot_use_the_udp_number(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With port 0 the OS picks the UDP port and TCP must reuse that number.
+
+    The number can be unusable for TCP (for example a leftover connection in TIME_WAIT), which made restarts flaky
+    about once in thirty runs. A server that was asked for "any port" must simply try another one.
+    """
+    real_start_server = asyncio.start_server
+    calls: list[int] = []
+
+    async def flaky_start_server(*args, **kwargs):
+        calls.append(1)
+        if len(calls) <= 2:  # the first two numbers are "busy" for TCP
+            raise OSError(errno.EADDRINUSE, "simulated: TCP port busy")
+        return await real_start_server(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "start_server", flaky_start_server)
+    srv = make_server(0)
+    await srv.start()
+    try:
+        assert len(calls) == 3
+        assert srv.port != 0 and srv.status() == (True, True)
+    finally:
+        await srv.aclose()
+    assert_udp_port_free(srv.port)  # nothing from the failed attempts was left open
+
+
+async def test_f2_3_port_zero_start_gives_up_after_five_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The retry is bounded: a permanently broken TCP stack must fail the start, not loop for ever."""
+    calls: list[int] = []
+
+    async def always_busy(*args, **kwargs):
+        calls.append(1)
+        raise OSError(errno.EADDRINUSE, "simulated: TCP port busy")
+
+    monkeypatch.setattr(asyncio, "start_server", always_busy)
+    srv = make_server(0)
+    with pytest.raises(OSError):
+        await srv.start()
+    assert len(calls) == 5
+    assert srv.status() == (False, False)
+
+
+async def test_f2_3_fixed_port_start_does_not_retry(busy_tcp_port: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A caller that asked for a specific port must get that port or an error, never a different port."""
+    real_start_server = asyncio.start_server
+    calls: list[int] = []
+
+    async def counting(*args, **kwargs):
+        calls.append(1)
+        return await real_start_server(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "start_server", counting)
+    with pytest.raises(OSError):
+        await make_server(busy_tcp_port).start()
+    assert len(calls) <= 1  # at most the one TCP attempt (the UDP bind can fail first); never a second port
+
+
+class _SpyWriter:
+    """Stands in for an asyncio StreamWriter: remembers that it was closed."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    def close(self) -> None:
+        self.closed = True
+
+
+async def test_f2_3_client_accepted_just_before_aclose_is_turned_away() -> None:
+    """A connection the kernel accepted right before aclose() reaches the handler only AFTER aclose() finished.
+
+    That late handler must close the connection at once instead of serving it for ever (the listener it came from
+    no longer exists). This is the race that made `stop()` tests fail about once in fifty runs.
+    """
+    srv = make_server()
+    await srv.start()
+    await srv.aclose()
+    writer = _SpyWriter()
+    reader = asyncio.StreamReader()  # never receives data: a served connection would wait for ever
+    await asyncio.wait_for(srv._on_tcp_client(reader, writer), 1)  # type: ignore[arg-type]
+    assert writer.closed
+    assert not srv._tasks and not srv._writers
