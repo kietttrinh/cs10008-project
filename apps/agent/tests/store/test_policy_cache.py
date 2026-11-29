@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -154,8 +155,15 @@ def test_concurrent_saves_publish_complete_envelopes(tmp_path: Path, monkeypatch
     both_ready = Barrier(2)
     replace = os.replace
 
+    waited: set[int] = set()
+
     def replace_together(source: Path, destination: Path) -> None:
-        both_ready.wait(timeout=5)
+        # Meet at the barrier only on each thread's FIRST attempt: a retry after the
+        # Windows "access denied" must not wait for a partner that already went through.
+        thread = threading.get_ident()
+        if thread not in waited:
+            waited.add(thread)
+            both_ready.wait(timeout=5)
         replace(source, destination)
 
     monkeypatch.setattr(os, "replace", replace_together)
@@ -181,3 +189,36 @@ def test_missing_or_corrupt_floor_loads_as_zero(tmp_path: Path, raw: bytes | Non
     if raw is not None:
         (tmp_path / "policy.floor").write_bytes(raw)
     assert PolicyCache(tmp_path / "policy.json").load_floor() == 0
+
+
+def test_replace_retries_a_transient_permission_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows answers "access denied" while another writer is replacing the same file: retry, then succeed."""
+    cache = PolicyCache(tmp_path / "policy.json")
+    real_replace = os.replace
+    failures = {"left": 2}
+
+    def flaky_replace(source: Path, destination: Path) -> None:
+        if failures["left"]:
+            failures["left"] -= 1
+            raise PermissionError(13, "Access is denied")
+        real_replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", flaky_replace)
+    cache.save(_envelope(5))
+    assert failures["left"] == 0
+    assert cache.load() == _envelope(5)
+
+
+def test_replace_gives_up_and_cleans_up_on_a_permanent_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = PolicyCache(tmp_path / "policy.json")
+
+    def denied(source: Path, destination: Path) -> None:
+        raise PermissionError(13, "Access is denied")
+
+    monkeypatch.setattr(os, "replace", denied)
+    monkeypatch.setattr("ogk_agent.store.policy_cache.time.sleep", lambda _s: None)
+    with pytest.raises(PermissionError):
+        cache.save(_envelope(5))
+    assert list(tmp_path.iterdir()) == []
