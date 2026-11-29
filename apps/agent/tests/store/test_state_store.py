@@ -7,11 +7,10 @@ import json
 import math
 import os
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, date, datetime
 from pathlib import Path
-from threading import Event
+from threading import Barrier
 
 import pytest
 from ogk_agent.store.state_store import AgentState, InMemoryStateStore, LoadedState, StateStore, StateStoreLike
@@ -32,10 +31,11 @@ def test_state_round_trip(tmp_path: Path) -> None:
     path = tmp_path / "state.json"
     store = StateStore(path)
 
-    store.save(STATE)
+    state = replace(STATE, warned_minutes=(10, 5), extra_minutes_today=10)
+    store.save(state)
 
-    assert json.loads(path.read_bytes()) == WIRE_STATE
-    assert store.load() == LoadedState(STATE, corrupt=False, clamped=False)
+    assert json.loads(path.read_bytes()) == {**WIRE_STATE, "warned_minutes": [10, 5], "extra_minutes_today": 10}
+    assert store.load() == LoadedState(state, corrupt=False, clamped=False)
 
 
 def test_state_missing(tmp_path: Path) -> None:
@@ -52,13 +52,14 @@ def test_state_save_creates_parent_folder(tmp_path: Path) -> None:
 
 def test_state_atomic_when_replace_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "state.json"
-    temp = tmp_path / "state.json.tmp"
     store = StateStore(path)
     store.save(STATE)
     original = path.read_bytes()
 
     def fail_replace(source: Path, destination: Path) -> None:
-        assert source == temp
+        assert source.parent == path.parent
+        assert source != path
+        assert source != path.with_suffix(".json.tmp")
         assert destination == path
         assert json.loads(source.read_bytes())["used_today_sec"] == 180
         assert destination.read_bytes() == original
@@ -70,7 +71,7 @@ def test_state_atomic_when_replace_fails(tmp_path: Path, monkeypatch: pytest.Mon
         store.save(replace(STATE, used_today_sec=180))
 
     assert path.read_bytes() == original
-    assert not temp.exists()
+    assert list(tmp_path.iterdir()) == [path]
 
 
 def test_state_atomic_when_sync_is_interrupted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -87,7 +88,7 @@ def test_state_atomic_when_sync_is_interrupted(tmp_path: Path, monkeypatch: pyte
         store.save(replace(STATE, used_today_sec=180))
 
     assert store.load() == LoadedState(STATE, corrupt=False, clamped=False)
-    assert not path.with_suffix(".json.tmp").exists()
+    assert list(tmp_path.iterdir()) == [path]
 
 
 def test_f1_5_reboot_resumes_counter(tmp_path: Path) -> None:
@@ -102,43 +103,36 @@ def test_f1_5_reboot_resumes_counter(tmp_path: Path) -> None:
     updated = replace(STATE, used_today_sec=180)
     restarted.save(updated)
     assert restarted.load() == LoadedState(updated, corrupt=False, clamped=False)
-    assert not path.with_suffix(".json.tmp").exists()
+    assert path.with_suffix(".json.tmp").read_text(encoding="utf-8") == '{"version":'
 
 
-def test_concurrent_saves_share_the_temporary_path_safely(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_two_writers_can_replace_the_state_independently(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "state.json"
-    first_ready = Event()
-    finish_first = Event()
-    second_started = Event()
-    real_replace = os.replace
+    first_store, second_store = StateStore(path), StateStore(path)
     second_state = replace(STATE, used_today_sec=180)
+    first_store.save(STATE)
+    ready = Barrier(2)
+    real_replace = os.replace
 
-    def pause_first_replace(source: Path, destination: Path) -> None:
-        if not first_ready.is_set():
-            first_ready.set()
-            assert finish_first.wait(timeout=5)
+    def overlap_replaces(source: Path, destination: Path) -> None:
+        # Both files must be complete before either writer publishes its version.
+        ready.wait(timeout=2)
+        state = StateStore(path).load()
+        assert not state.corrupt and state.state in (STATE, second_state)
+        assert json.loads(source.read_bytes())["used_today_sec"] in (120, 180)
+        ready.wait(timeout=2)
         real_replace(source, destination)
 
-    def save_second() -> None:
-        second_started.set()
-        StateStore(path).save(second_state)
-
-    monkeypatch.setattr(os, "replace", pause_first_replace)
+    monkeypatch.setattr(os, "replace", overlap_replaces)
     with ThreadPoolExecutor(max_workers=2) as executor:
-        first = executor.submit(StateStore(path).save, STATE)
-        try:
-            assert first_ready.wait(timeout=5)
-            second = executor.submit(save_second)
-            assert second_started.wait(timeout=5)
-            # Give the second writer a chance to claim the shared file while the first is paused.
-            with suppress(TimeoutError):
-                second.result(timeout=0.1)
-        finally:
-            finish_first.set()
+        first = executor.submit(first_store.save, STATE)
+        second = executor.submit(second_store.save, second_state)
         first.result(timeout=5)
         second.result(timeout=5)
 
-    assert StateStore(path).load() == LoadedState(second_state, corrupt=False, clamped=False)
+    loaded = StateStore(path).load()
+    assert not loaded.corrupt and loaded.state in (STATE, second_state)
+    assert list(tmp_path.iterdir()) == [path]
 
 
 @pytest.mark.parametrize(
@@ -267,3 +261,54 @@ def test_memory_store_keeps_a_snapshot_of_budgets() -> None:
     first_load.budgets_used["games"] = 3
 
     assert store.load().state == replace(state, budgets_used={"games": 1})
+
+
+def test_legacy_state_defaults_to_no_warnings_or_extra_time(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps(WIRE_STATE), encoding="utf-8")
+
+    loaded = StateStore(path).load()
+    assert loaded.state is not None and not loaded.corrupt and not loaded.clamped
+    assert loaded.state.warned_minutes == ()
+    assert loaded.state.extra_minutes_today == 0
+
+
+@pytest.mark.parametrize(("raw", "expected"), [(1441, 1440), (-1, 0), (True, 0), (1.5, 0), ("1", 0)])
+def test_state_clamps_or_drops_bad_extra_minutes(tmp_path: Path, raw: object, expected: int) -> None:
+    path = tmp_path / "state.json"
+    path.write_text(
+        json.dumps({**WIRE_STATE, "warned_minutes": [10, 5, 99, True, "1", 10], "extra_minutes_today": raw}),
+        encoding="utf-8",
+    )
+
+    loaded = StateStore(path).load()
+    assert loaded.state is not None and loaded.clamped and not loaded.corrupt
+    assert loaded.state.warned_minutes == (10, 5)
+    assert loaded.state.extra_minutes_today == expected
+
+
+@pytest.mark.parametrize(
+    ("field", "invalid"),
+    [
+        ("day", "2019-12-31"),
+        ("day", "9999-12-31"),
+        ("last_trusted_time", "2019-12-31T23:59:59+00:00"),
+        ("last_trusted_time", "9999-12-31T23:59:59+00:00"),
+    ],
+)
+def test_state_rejects_implausible_dates(tmp_path: Path, field: str, invalid: str) -> None:
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps({**WIRE_STATE, field: invalid}), encoding="utf-8")
+
+    assert StateStore(path).load() == LoadedState(None, corrupt=True)
+
+
+def test_save_and_load_share_the_64_entry_budget_limit(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    store = StateStore(path)
+    budgets = {f"group_{i}": i for i in range(64)}
+    state = replace(STATE, budgets_used=budgets)
+    store.save(replace(state, budgets_used={**budgets, "overflow": 5}))
+
+    assert json.loads(path.read_bytes())["budgets_used"] == budgets
+    assert store.load() == LoadedState(state, corrupt=False)
