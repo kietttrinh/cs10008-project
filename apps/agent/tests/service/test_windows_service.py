@@ -128,7 +128,7 @@ def test_f4_6_windows_production_agent_starts_runtime_without_dev_tray(
     # The SCM uses the runtime builder without the interactive test option.
     monkeypatch.setenv("PROGRAMDATA", str(tmp_path))
     agent = service_framework._build_production_agent()
-    assert [module.name for module in agent.modules] == ["screen_time", "policy_engine"]
+    assert [module.name for module in agent.modules] == ["screen_time", "policy_engine", "dns_guard", "dns_config"]
     assert agent.ctx.data_dir == tmp_path / "OGK"
     assert agent.ctx.data_dir.is_dir()
 

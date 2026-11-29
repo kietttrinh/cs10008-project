@@ -241,10 +241,10 @@ def production_builder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Itera
     from ogk_agent.service.logging_setup import _remove_managed_handlers
 
     clock = FakeClock()
-    monkeypatch.setattr(agent_module, "service_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(agent_module, "service_data_dir", lambda **_: tmp_path)
     monkeypatch.setattr(agent_module, "SystemClock", lambda: clock)
     monkeypatch.setattr(agent_module, "sys", SimpleNamespace(platform="fake"))
-    monkeypatch.setattr(agent_module, "_production_session_info", lambda: FakeSessionInfo(active=1), raising=False)
+    monkeypatch.setattr(agent_module, "_production_session_info", lambda _platform: FakeSessionInfo(active=1))
     root = logging.getLogger()
     old_level = root.level
     old_config = structlog.get_config()

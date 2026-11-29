@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import subprocess
 import sys
 import threading
 from collections.abc import Callable, Sequence
@@ -27,11 +28,16 @@ from ogk_core.domain.clock import Clock, TrustedTime
 from ogk_core.domain.offline import OfflinePolicyStrategy, get_strategy
 
 from ogk_agent.modules.base import AgentContext, Module
+from ogk_agent.modules.dns_config import BACKUP_FILENAME, DnsBackup, DnsConfigModule, select_upstreams
+from ogk_agent.modules.dns_guard.module import DnsGuard
+from ogk_agent.modules.dns_guard.pipeline import UdpUpstream
 from ogk_agent.modules.policy_engine import PolicyEngine
 from ogk_agent.modules.policy_verifier import PolicyVerifier
 from ogk_agent.modules.screen_time import ScreenTimeMeter
+from ogk_agent.platform.ports import SystemDnsConfigurator
 from ogk_agent.platform.session_signals import SessionInfo
 from ogk_agent.platform.system_clock import SystemClock
+from ogk_agent.service.bus_messages import PolicyActivated, SessionChanged, TrayConnected, TrayLost
 from ogk_agent.service.config import AgentConfig, ConfigError, load_config
 from ogk_agent.service.event_bus import EventBus
 from ogk_agent.service.gate import EnforcementGate
@@ -206,27 +212,42 @@ def _build_context(data_dir: Path, clock: Clock) -> tuple[EventBus, AgentContext
     return EventBus(), AgentContext(clock=clock, trusted_time=TrustedTime(clock), data_dir=data_dir)
 
 
-def build_production_agent(*, dev_tray: bool = False) -> Agent:
+def build_production_agent(
+    *, dev_tray: bool = False, platform: str | None = None, dns_configurator: SystemDnsConfigurator | None = None
+) -> Agent:
     """Share the gate, session lookup and verified policy across the production runtime."""
-    data_dir = service_data_dir()
+    platform = sys.platform if platform is None else platform
+    data_dir = service_data_dir(platform=platform)
     configure_logging(data_dir)
-    config, strategy = _runtime_config(data_dir)
-    verifier = _policy_verifier(data_dir, config.child_id)
     exempt_domains = find_nt6_allowlist(data_dir)
-    sessions = _production_session_info()
+    sessions = _production_session_info(platform)
     gate = EnforcementGate(session_info=sessions)
 
     bus, ctx = _build_context(data_dir, SystemClock())
     gate.attach(bus)
+    modules = _build_policy_modules(bus, ctx, gate, sessions, exempt_domains)
+    if platform == "win32":
+        modules.extend(_build_dns_modules(bus, ctx, gate, exempt_domains, dns_configurator))
+    if dev_tray and dev_tray_available():
+        modules.insert(0, _make_dev_tray(bus, ctx, sessions, platform))
+    return Agent(bus, ctx, modules)
+
+
+def _build_policy_modules(
+    bus: EventBus, ctx: AgentContext, gate: EnforcementGate, sessions: SessionInfo, exempt_domains: Sequence[str]
+) -> list[Module]:
+    data_dir = ctx.data_dir
+    config, strategy = _runtime_config(data_dir)
     engine = PolicyEngine(
         bus,
         ctx,
-        verifier=verifier,
+        verifier=_policy_verifier(data_dir, config.child_id),
         child_id=config.child_id,
         cache=PolicyCache(data_dir / "policy.json"),
         strategy=strategy,
         standalone=config.standalone,
         exempt_domains=exempt_domains,
+        fallback_block_suffixes=(),  # TODO(T-034): Load the fallback category catalog.
     )
     meter = ScreenTimeMeter(
         bus,
@@ -239,10 +260,59 @@ def build_production_agent(*, dev_tray: bool = False) -> Agent:
         status_writer=StatusWriter(data_dir / "status.json"),
     )
     # The meter must be listening before the engine announces the cached policy.
-    modules: list[Module] = [meter, engine]
-    if dev_tray and dev_tray_available():
-        modules.insert(0, _make_dev_tray(bus, ctx, sessions))
-    return Agent(bus, ctx, modules)
+    return [meter, engine]
+
+
+def _build_dns_modules(
+    bus: EventBus,
+    ctx: AgentContext,
+    gate: EnforcementGate,
+    exempt_domains: Sequence[str],
+    configurator: SystemDnsConfigurator | None,
+) -> tuple[DnsGuard, DnsConfigModule]:
+    if configurator is None:
+        from ogk_agent.platform.windows.dns_config import WindowsDnsConfigurator
+
+        configurator = WindowsDnsConfigurator()
+    try:
+        servers = select_upstreams(configurator)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        # The first adapter pass can retry discovery. Until then, forwarding returns SERVFAIL.
+        log.warning("dns_upstream_discovery_failed")
+        servers = []
+    upstream = UdpUpstream([(server, 53) for server in servers])
+
+    def set_upstreams(servers: list[str]) -> None:
+        # Replace the list so a query in progress can finish walking its old list.
+        upstream.servers = [(server, 53) for server in servers]
+
+    guard = DnsGuard(bus, ctx, upstream=upstream, allowlist=exempt_domains)
+    _bind_dns_gate(bus, gate, guard)
+    dns_config = DnsConfigModule(
+        bus,
+        ctx,
+        configurator=configurator,
+        backup=DnsBackup(ctx.data_dir / BACKUP_FILENAME),
+        guard_health=guard.health,
+        upstream_setter=set_upstreams,
+    )
+    return guard, dns_config
+
+
+def _bind_dns_gate(bus: EventBus, gate: EnforcementGate, guard: DnsGuard) -> None:
+    """Follow the same tray and session signals as the shared gate."""
+    policy_active = False
+    guard.set_enforcing(False)
+
+    async def sync(event: object) -> None:
+        nonlocal policy_active
+        if isinstance(event, PolicyActivated):
+            policy_active = True
+        guard.set_enforcing(gate.is_open and policy_active)
+
+    # The gate and guard register first, so the state and saved trie are ready here.
+    for event_type in (TrayConnected, TrayLost, SessionChanged, PolicyActivated):
+        bus.subscribe(event_type, sync)
 
 
 def _runtime_config(data_dir: Path) -> tuple[AgentConfig, OfflinePolicyStrategy]:
@@ -268,9 +338,9 @@ def _policy_verifier(data_dir: Path, child_id: str | None) -> PolicyVerifier | N
     return PolicyVerifier(keys, child_id) if child_id and keys else None
 
 
-def _production_session_info() -> SessionInfo:
+def _production_session_info(platform: str) -> SessionInfo:
     """Load Windows APIs only on the OS that supplies them."""
-    if sys.platform == "win32":
+    if platform == "win32":
         from ogk_agent.platform.windows.session import WtsSessionInfo
 
         return WtsSessionInfo()
@@ -279,12 +349,12 @@ def _production_session_info() -> SessionInfo:
     return FakeSessionInfo(active=None)
 
 
-def _make_dev_tray(bus: EventBus, ctx: AgentContext, sessions: SessionInfo) -> Module:
+def _make_dev_tray(bus: EventBus, ctx: AgentContext, sessions: SessionInfo, platform: str) -> Module:
     """Keep the lock adapter outside the regular service startup path."""
     # A runtime import keeps the stand-in out of the frozen service import graph.
     tray_module = import_module("ogk_agent.service.dev_tray")
 
-    if sys.platform == "win32":
+    if platform == "win32":
         from ogk_agent.platform.windows.lock import WindowsLocker
 
         locker = WindowsLocker()

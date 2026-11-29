@@ -94,6 +94,20 @@ class _SkipForNt6(DnsFilter):
         return await self._inner.handle(ctx, nxt)
 
 
+class _SwitchablePipeline(Pipeline):
+    """Choose the forwarding path once per query so a gate change cannot reorder filters."""
+
+    def __init__(self, common: list[DnsFilter], enforcement: list[DnsFilter], upstream: Next) -> None:
+        super().__init__([*common, *enforcement], terminal=upstream)
+        self.enforcing = True
+        self._forwarder = Pipeline(common, terminal=upstream)
+
+    async def run(self, req: DNSRecord) -> DNSRecord:
+        if self.enforcing:
+            return await super().run(req)
+        return await self._forwarder.run(req)
+
+
 class DnsGuard(Module):
     """Web-filtering DNS proxy on loopback, started and watched like every other Module.
 
@@ -117,7 +131,8 @@ class DnsGuard(Module):
         super().__init__(bus, ctx)
         _check_loopback(listen)
         self._listen = tuple(listen)
-        self._policy = PolicyFilter(rules or SuffixTrie(), on_block)
+        self._rules = rules or SuffixTrie()
+        self._policy = PolicyFilter(self._rules, on_block)
         self._cache = CacheFilter()
         # Order matters. Validate first (garbage never reaches other filters). Then the NT6
         # allowlist (sets verdict.reason == "nt6"; later filters leave the name alone).
@@ -125,17 +140,16 @@ class DnsGuard(Module):
         # The policy comes BEFORE SafeSearch: a name the parent blocked must be answered
         # with the block, not with a SafeSearch CNAME (otherwise "www.site" would escape a
         # block on "site"). The cache is last, so only final answers are stored.
-        self._pipeline = Pipeline(
+        self._pipeline = _SwitchablePipeline(
+            [ValidateFilter(), AlwaysAllowFilter(allowlist)],
             [
-                ValidateFilter(),
-                AlwaysAllowFilter(allowlist),
                 *(_SkipForNt6(extra) for extra in extra_filters),
                 DohCanaryFilter(),
                 self._policy,
                 SafeSearchFilter(upstream),
                 self._cache,
             ],
-            terminal=upstream,
+            upstream,
         )
         self._servers: list[DnsServer] = []
         # start() and stop() take turns: one can never run in the middle of the other.
@@ -246,5 +260,15 @@ class DnsGuard(Module):
         cached answer from the old rules cannot outlive them (docs/en/05 section 4.5).
         Flushing the Windows resolver cache is a platform call and belongs to T-031.
         """
-        self._policy.rules = rules
+        self._rules = rules
+        if self._pipeline.enforcing:
+            self._policy.rules = rules
         self._cache.clear()  # also invalidates queries that are still waiting for the upstream
+
+    def set_enforcing(self, enforcing: bool) -> None:
+        """Keep DNS available while the tray is absent, and reuse the latest rules when it returns."""
+        if self._pipeline.enforcing == enforcing:
+            return
+        self._pipeline.enforcing = enforcing
+        self._policy.rules = self._rules if enforcing else SuffixTrie()
+        self._cache.clear()
