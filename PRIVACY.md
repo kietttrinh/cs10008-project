@@ -22,6 +22,8 @@
 | Trường | Mục đích | Bảo vệ | Thời hạn | Ai xem |
 |--------|---------|--------|----------|--------|
 | Email phụ huynh | Đăng nhập | AES-256-GCM + HMAC để tra cứu | Đến khi xóa tài khoản | Chính phụ huynh; admin (chỉ khi hỗ trợ) |
+| Tên hiển thị của phụ huynh (`parent.account_name_enc`, ví dụ "Mẹ") | Cho trẻ biết ai đặt luật / ai khóa máy (NT4: "Luật do **Mẹ** đặt") **mà không lộ email hay id** | AES-256-GCM | Đến khi xóa tài khoản | Phụ huynh; trẻ |
+| Người gửi lệnh (`command.created_by`) | Biết ai đã gửi lệnh khóa / thêm giờ (NT4, kiểm toán) | Id nội bộ của tài khoản (không phải email); NULL khi tài khoản bị xóa | Cùng lệnh | Không hiển thị (trẻ chỉ thấy tên hiển thị ở trên) |
 | Băm mật khẩu | Xác thực | Argon2id (không đảo ngược) | Đến khi xóa tài khoản | Không ai |
 | Bí mật TOTP | Xác thực 2 yếu tố | AES-256-GCM | Đến khi tắt 2FA | Không ai |
 | Tên hiển thị của trẻ | Hiển thị trên dashboard | AES-256-GCM | Đến khi xóa trẻ | Phụ huynh; trẻ |

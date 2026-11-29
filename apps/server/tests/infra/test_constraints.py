@@ -72,7 +72,7 @@ def migrated_engine(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Engine
 @pytest.fixture(scope="module")
 def ctx(migrated_engine: Engine) -> Ctx:
     with Session(migrated_engine) as s:
-        p = Parent(email_enc="e", email_hash=_h64(), pw_hash="h")
+        p = Parent(email_enc="e", email_hash=_h64(), pw_hash="h", account_name_enc="enc")
         s.add(p)
         s.flush()
         c = Child(parent_id=p.id, display_name_enc="e", birth_year=2016)
@@ -93,7 +93,7 @@ def _h64() -> str:
 
 
 def _parent(ctx: Ctx, **kw: Any) -> Parent:
-    return Parent(**{"email_enc": "e", "email_hash": _h64(), "pw_hash": "h", **kw})
+    return Parent(**{"email_enc": "e", "email_hash": _h64(), "pw_hash": "h", "account_name_enc": "enc", **kw})
 
 
 def _child(ctx: Ctx, **kw: Any) -> Child:
@@ -177,6 +177,12 @@ CASES: list[tuple[str, Factory, dict[str, Any], str]] = [
     ("parent.role child-view is not an account role", _parent, {"role": "child-view"}, "ck_parent_role"),
     ("parent.failed_logins", _parent, {"failed_logins": -1}, "ck_parent_failed_logins_nonneg"),
     ("parent.email_hash length", _parent, {"email_hash": "a" * 63}, "ck_parent_email_hash_len"),
+    (
+        "parent.display name required",
+        _parent,
+        {"account_name_enc": None},
+        r"NOT NULL constraint failed: parent\.account_name_enc",
+    ),
     # child
     ("child.birth_year", _child, {"birth_year": 1999}, "ck_child_birth_year_range"),
     ("child.age_preset", _child, {"age_preset": "16-18"}, "ck_child_age_preset"),

@@ -23,6 +23,7 @@ Additions to the ERD (required by the docs but not drawn in the diagram)
 - ``enroll_code``: 8-character pairing code, stored hashed, valid 10 minutes, single use (02 §7.1, 410/409).
 - ``policy.kid``: signing key id, so the agent picks the right key during key rotation (04 §5.4).
 - ``command.created_by``: who sent the command, so the child is told who decided (NT4).
+- ``parent.account_name_enc``: the parent's display name shown to the child for NT4 (never the email/id).
 """
 
 import uuid
@@ -155,6 +156,10 @@ class Parent(Base):
     locale: Mapped[str] = mapped_column(String(2), nullable=False, default="vi", server_default="vi")
     email_enc: Mapped[str] = mapped_column(String(400), nullable=False)  # email ≤ 254 B → 376 chars
     email_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    # Display name the parent chooses (e.g. "Mẹ"), AES-256-GCM like child.display_name_enc. It is what the
+    # child sees for NT4 ("Rule set by Mẹ": policy set_by.display, issuer of a command) — the email or the
+    # id is never shown. Plaintext length is limited in Pydantic at registration (T-050).
+    account_name_enc: Mapped[str] = mapped_column(String(400), nullable=False)
     pw_hash: Mapped[str] = mapped_column(String(255), nullable=False)  # argon2id ≈ 97 characters
     totp_secret_enc: Mapped[str | None] = mapped_column(String(128))  # NULL = TOTP not enabled
     failed_logins: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))

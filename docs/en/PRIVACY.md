@@ -1,4 +1,4 @@
-<!-- source: PRIVACY.md sha256: 13137d53af65f7a760c514c4a03ad5862de45aaabd7733546f10e866e264ac1c — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: 9c68b123a57219066c59d0d5321f9390192353a072971cff7e9443e44f9e32a6 — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
@@ -23,6 +23,8 @@
 | Field | Purpose | Protection | Retention | Who can see it |
 |--------|---------|--------|----------|--------|
 | Parent email | Login | AES-256-GCM + HMAC for lookup | Until the account is deleted | The parent themselves; admin (only when providing support) |
+| Parent's display name (`parent.account_name_enc`, e.g. "Mẹ") | Tell the child who set a rule / locked the PC (NT4: "Rule set by **Mom**") **without revealing the email or the id** | AES-256-GCM | Until the account is deleted | Parent; child |
+| Command issuer (`command.created_by`) | Know who sent a lock / add-time command (NT4, accountability) | Internal account id (not the email); NULL once the account is deleted | Same as the command | Not displayed (the child only sees the display name above) |
 | Password hash | Authentication | Argon2id (irreversible) | Until the account is deleted | Nobody |
 | TOTP secret | Two-factor authentication | AES-256-GCM | Until 2FA is turned off | Nobody |
 | Child's display name | Shown on the dashboard | AES-256-GCM | Until the child is deleted | Parent; child |

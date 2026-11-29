@@ -42,7 +42,7 @@ def engine() -> Iterator[Engine]:
 
 
 def _parent() -> Parent:
-    return Parent(email_enc="enc", email_hash="a" * 64, pw_hash="argon2id$x")
+    return Parent(email_enc="enc", email_hash="a" * 64, pw_hash="argon2id$x", account_name_enc="enc")
 
 
 def _device(s: Session) -> Device:
@@ -234,7 +234,7 @@ def test_nt4_command_records_its_issuer_and_survives_issuer_deletion(engine: Eng
     """An admin outside the family sends 'lock'; deleting that admin keeps the command (issuer = NULL)."""
     with Session(engine) as s:
         dev = _device(s)
-        admin = Parent(email_enc="enc", email_hash="b" * 64, pw_hash="argon2id$x", role="admin")
+        admin = Parent(email_enc="enc", email_hash="b" * 64, pw_hash="argon2id$x", account_name_enc="enc", role="admin")
         s.add(admin)
         s.flush()
         cmd = Command(device_id=dev.id, kind="lock", created_by=admin.id)

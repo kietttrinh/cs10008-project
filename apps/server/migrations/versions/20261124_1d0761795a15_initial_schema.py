@@ -57,6 +57,7 @@ def upgrade() -> None:
         sa.Column("locale", sa.String(length=2), server_default="vi", nullable=False),
         sa.Column("email_enc", sa.String(length=400), nullable=False),
         sa.Column("email_hash", sa.String(length=64), nullable=False),
+        sa.Column("account_name_enc", sa.String(length=400), nullable=False),
         sa.Column("pw_hash", sa.String(length=255), nullable=False),
         sa.Column("totp_secret_enc", sa.String(length=128), nullable=True),
         sa.Column("failed_logins", sa.Integer(), server_default=sa.text("0"), nullable=False),

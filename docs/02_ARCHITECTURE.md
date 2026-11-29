@@ -312,6 +312,7 @@ erDiagram
   DEVICE ||--o{ CHILD_REQUEST : "chuyển"
   CHILD ||--o{ ENROLL_CODE : "ghép đôi"
   DEVICE ||--o{ COMMAND : "nhận"
+  PARENT ||--o{ COMMAND : "gửi"
   PARENT ||--o{ AUDIT_LOG : "thực hiện"
   PARENT ||--o{ SESSION : "đăng nhập"
   DEVICE ||--o{ REFRESH_TOKEN : "sở hữu"
@@ -322,6 +323,7 @@ erDiagram
     text locale "vi|en"
     text email_enc "AES-GCM"
     text email_hash "HMAC tra cứu"
+    text account_name_enc "AES-GCM, tên hiển thị cho trẻ (NT4)"
     text pw_hash "argon2id"
     text totp_secret_enc
     int failed_logins
@@ -389,6 +391,7 @@ erDiagram
     uuid device_id FK
     text kind
     json args
+    uuid created_by FK "người gửi (NT4)"
     ts created_at
     ts acked_at
     text status
@@ -435,6 +438,7 @@ Ghi chú thiết kế:
 - **`child_request.eid`** cũng do agent sinh (UUIDv7): mạng chập chờn khiến agent gửi lại `POST /requests` thì trùng khóa chính → không tạo yêu cầu thứ hai. `device_id` cho biết gửi lệnh `add_minutes` tới máy nào khi phụ huynh duyệt; `child_id`/`device_id` lấy từ access token, không tin body.
 - **Thời gian:** mọi cột thời gian lưu UTC (kiểu `UTCDateTime`: SQLite không lưu múi giờ nên khi ghi luôn đổi về UTC, khi đọc luôn có `tzinfo=UTC`, datetime không có múi giờ bị từ chối).
 - **Bảng ngoài sơ đồ ban đầu:** `enroll_code` (mã ghép đôi, chỉ lưu băm, hạn 10 phút, dùng 1 lần — §7.1) và `policy.kid` (định danh khóa ký, để agent chọn đúng khóa khi xoay khóa).
+- **Ai đặt luật / ai gửi lệnh (NT4):** `command.created_by` ghi người gửi lệnh (NULL = hệ thống, hoặc tài khoản đã bị xóa). Trẻ chỉ thấy **tên hiển thị** do phụ huynh tự đặt (`parent.account_name_enc`, ví dụ "Mẹ", mã hóa AES-GCM như `child.display_name_enc`) — không bao giờ thấy email hay id. Tên này cũng là nguồn của `set_by.display` trong policy (§6.2).
 - **Chỉ mục:** `usage_event(child_id, ts)`, `daily_rollup(child_id, day)`; dashboard đọc từ `daily_rollup` (tính sẵn mỗi 5 phút) → nhanh, tiết kiệm.
 - **Audit append-only + hash chain:** `hash = SHA256(prev_hash || canonical(row))` — sửa 1 dòng giữa chừng sẽ làm đứt chuỗi → phát hiện (Integrity).
 - **Retention:** `DELETE FROM usage_event WHERE ts < now() - 90 days` chạy mỗi giờ theo lô 5 000 dòng (không khóa DB lâu); `daily_rollup` cũng 90 ngày.
