@@ -241,7 +241,7 @@ def build_production_agent(*, dev_tray: bool = False) -> Agent:
     # The meter must be listening before the engine announces the cached policy. AppGuard
     # also subscribes at construction, so it learns the policy whichever way the order falls.
     modules: list[Module] = [meter]
-    app_guard = _app_guard_module(bus, ctx, gate)
+    app_guard = _app_guard_module(bus, ctx, gate, sessions)
     if app_guard is not None:
         modules.append(app_guard)
     modules.append(engine)
@@ -250,11 +250,13 @@ def build_production_agent(*, dev_tray: bool = False) -> Agent:
     return Agent(bus, ctx, modules)
 
 
-def _app_guard_module(bus: EventBus, ctx: AgentContext, gate: EnforcementGate) -> Module | None:
+def _app_guard_module(bus: EventBus, ctx: AgentContext, gate: EnforcementGate, sessions: SessionInfo) -> Module | None:
     """AppGuard needs Windows process APIs, so other systems run without it.
 
     WMI (event driven) is tried first; if it fails, the Supervisor restarts the module and the
-    factory hands out the polling monitor (see `AppGuard.start`).
+    factory hands out the polling monitor (see `AppGuard.start`). The session lookup is what lets
+    AppGuard end only the child's own processes. If the Windows folder cannot be found, the
+    system-file protection would be empty, so AppGuard is not built at all (and says why).
     """
     if sys.platform != "win32":
         return None
@@ -266,7 +268,20 @@ def _app_guard_module(bus: EventBus, ctx: AgentContext, gate: EnforcementGate) -
     def monitor_for(kind: str) -> ProcessMonitor:
         return WmiProcessMonitor() if kind == "wmi" else PollingProcessMonitor()
 
-    return AppGuard(bus, ctx, monitor_factory=monitor_for, hasher=FileHasher(), gate=gate, path_guard=SystemPathGuard())
+    try:
+        path_guard = SystemPathGuard()
+    except ValueError as error:
+        log.warning("app_guard_unavailable", code=str(error))  # "system_root_unknown", no path
+        return None
+    return AppGuard(
+        bus,
+        ctx,
+        monitor_factory=monitor_for,
+        hasher=FileHasher(),
+        gate=gate,
+        path_guard=path_guard,
+        session_info=sessions,
+    )
 
 
 def _runtime_config(data_dir: Path) -> tuple[AgentConfig, OfflinePolicyStrategy]:
