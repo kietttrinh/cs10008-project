@@ -36,6 +36,24 @@ class Locker(Protocol):
     def lock(self) -> None: ...
 
 
+_MAX_LOCKS_ENV = "OGK_DEV_MAX_LOCKS"
+
+
+def max_locks_from_environment() -> int | None:
+    """Read the demo's lock limit (1 to 100) from the environment; anything else means "no limit".
+
+    A tester who runs a short quota would otherwise be locked out again and again with no way
+    to press Ctrl+C. The demo script sets this to 2: one lock, one relock, then the PC is left
+    alone so the tester can unlock and stop the agent.
+    """
+    import os
+
+    raw = os.environ.get(_MAX_LOCKS_ENV, "")
+    if raw.isdigit() and 1 <= int(raw) <= 100:
+        return int(raw)
+    return None
+
+
 class DevTrayStandIn:
     """Open the gate from a visible console and print operational codes for the tester."""
 
@@ -46,11 +64,14 @@ class DevTrayStandIn:
         locker: Locker,
         *,
         activity: Activity | None = None,
+        max_locks: int | None = None,
     ) -> None:
         self._bus = bus
         self._session_info = session_info
         self._locker = locker
         self._activity = activity
+        self._max_locks = max_locks
+        self._locks = 0
         self._poller: asyncio.Task[None] | None = None
         self._desktop_ready = True
         self._sleep_sec: int | None = None
@@ -138,6 +159,10 @@ class DevTrayStandIn:
         match event:
             case LockRequested(reason_code=reason):
                 if self._session_id is not None and self._session_id == self._session_info.active_console_session():
+                    if self._max_locks is not None and self._locks >= self._max_locks:
+                        self._print("lock_skipped reason=demo_limit")
+                        return
+                    self._locks += 1
                     line = f"lock reason={reason}"
                     try:
                         self._locker.lock()

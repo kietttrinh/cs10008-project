@@ -70,10 +70,11 @@ $child = (Get-Content -Raw (Join-Path $data 'policy.json') | ConvertFrom-Json).b
 "child_id = `"$child`"" | Set-Content -Encoding ascii (Join-Path $data 'config.toml')
 
 $env:ProgramData = $root   # the agent reads and writes its data here
+$env:OGK_DEV_MAX_LOCKS = '2'   # demo only: lock once, relock once, then leave the PC alone so you can press Ctrl+C
 Write-Host ''
 Write-Host '=== OGK demo is ready ===' -ForegroundColor Cyan
 Write-Host "Data folder : $data"
-Write-Host "Quota       : $QuotaMinutes min, then 60 s grace, then the screen locks (unlock with your password)"
+Write-Host "Quota       : $QuotaMinutes min, then 60 s grace, then the screen locks; after unlocking it locks ONE more time (demo limit), then you can press Ctrl+C"
 Write-Host "Blocked name: $BlockDomain      -> in ANOTHER window: nslookup $BlockDomain 127.0.0.1   (expect 0.0.0.0)"
 Write-Host "Blocked app : $copy (a renamed ping.exe) -> in ANOTHER window: & `"$copy`" -n 40 127.0.0.1   (ends in about a second)"
 Write-Host 'Status      : in ANOTHER window set $env:ProgramData to the same folder and run: python -m ogk_agent.service status'

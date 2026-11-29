@@ -135,3 +135,36 @@ async def test_dev_tray_reports_a_failed_lock_on_one_line(capsys: pytest.Capture
         ]
     finally:
         await tray.stop()
+
+
+async def test_demo_lock_limit_lets_the_tester_get_back_in(capsys: pytest.CaptureFixture[str]) -> None:
+    """With a limit of 2, the third lock request is skipped and says so: the tester can unlock and press Ctrl+C."""
+    from ogk_agent.platform.fake.lock import FakeLocker
+    from ogk_agent.service.dev_tray import DevTrayStandIn
+
+    bus = EventBus()
+    sessions = FakeSessionInfo(active=1)
+    EnforcementGate(sessions).attach(bus)
+    locker = FakeLocker()
+    tray = DevTrayStandIn(bus, sessions, locker, max_locks=2)
+    await tray.start()
+    capsys.readouterr()
+    for _ in range(4):
+        await bus.publish(LockRequested("quota_exhausted", "x"))
+    assert locker.calls == 2
+    lines = capsys.readouterr().out.splitlines()
+    assert lines.count("dev_tray: lock reason=quota_exhausted") == 2
+    assert lines.count("dev_tray: lock_skipped reason=demo_limit") == 2
+    await tray.stop()
+
+
+def test_the_demo_lock_limit_comes_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ogk_agent.service.dev_tray import max_locks_from_environment
+
+    monkeypatch.delenv("OGK_DEV_MAX_LOCKS", raising=False)
+    assert max_locks_from_environment() is None
+    monkeypatch.setenv("OGK_DEV_MAX_LOCKS", "2")
+    assert max_locks_from_environment() == 2
+    for bad in ("", "x", "-1", "0", "1000000"):
+        monkeypatch.setenv("OGK_DEV_MAX_LOCKS", bad)
+        assert max_locks_from_environment() is None

@@ -405,9 +405,15 @@ def _make_dev_tray(bus: EventBus, ctx: AgentContext, sessions: SessionInfo, plat
         from ogk_agent.platform.windows.lock import WindowsLocker
 
         locker = WindowsLocker()
-        tray = tray_module.DevTrayStandIn(bus, sessions, locker, activity=locker.sample_activity)
+        tray = tray_module.DevTrayStandIn(
+            bus,
+            sessions,
+            locker,
+            activity=locker.sample_activity,
+            max_locks=tray_module.max_locks_from_environment(),
+        )
         return tray_module.DevTrayModule(bus, ctx, tray)
     from ogk_agent.platform.fake.lock import FakeLocker
 
-    tray = tray_module.DevTrayStandIn(bus, sessions, FakeLocker())
+    tray = tray_module.DevTrayStandIn(bus, sessions, FakeLocker(), max_locks=tray_module.max_locks_from_environment())
     return tray_module.DevTrayModule(bus, ctx, tray)
