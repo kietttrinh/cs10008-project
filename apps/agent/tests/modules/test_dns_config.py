@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import threading
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -149,7 +150,6 @@ async def test_f2_3_reapply_restores_loopback(tmp_path: Path) -> None:
         assert await asyncio.wait_for(entered.get(), 1) == 30
         fake.reset_to_dhcp(1, "ipv4")
         fake.add_adapter(STATIC)
-        assert (await module.health()).code == "adapter_drift"
         fake.upstreams = ["198.51.100.53"]
         advance.set()
         assert await asyncio.wait_for(entered.get(), 1) == 30
@@ -203,6 +203,7 @@ async def test_f2_3_stop_does_not_restore(tmp_path: Path) -> None:
     fake = FakeDnsConfigurator([DHCP])
     module = module_for(tmp_path, fake)
     await module.start()
+    await module.wait_first_pass()  # the adapters are on loopback now
     await module.stop()
     await module.stop()
     assert fake.adapters()[0].servers == LOOPBACK
@@ -340,3 +341,66 @@ async def test_f2_3_adapter_already_in_the_backup_is_not_touched_again(tmp_path:
     fake.add_adapter(replace(DHCP, servers=("192.0.2.99",)))
     await module.reconcile_once()
     assert (tmp_path / "dns_backup.json").read_bytes() == first
+
+
+async def test_health_never_asks_the_operating_system(tmp_path: Path) -> None:
+    """On Windows every adapter query is a PowerShell call of several seconds; the Supervisor allows 1 s.
+
+    Found on the Windows 10 machine: a health check that queried the adapters timed out every
+    time and the Supervisor restarted the module in a loop. Health must only read what the
+    last pass already learned.
+    """
+    fake = FakeDnsConfigurator([DHCP])
+    module = module_for(tmp_path, fake)
+    await module.start()
+    await module.wait_first_pass()
+    fake.calls.clear()
+    assert (await module.health()).ok
+    assert fake.calls == []
+    await module.stop()
+
+
+async def test_start_does_not_wait_for_the_first_adapter_pass(tmp_path: Path) -> None:
+    """The first pass takes seconds on Windows; start() must return at once so startup stays short."""
+    release = threading.Event()
+
+    class SlowConfigurator(FakeDnsConfigurator):
+        def adapters(self):  # type: ignore[no-untyped-def]
+            release.wait(5)
+            return super().adapters()
+
+    module = module_for(tmp_path, SlowConfigurator([DHCP]))
+    await asyncio.wait_for(module.start(), 1)
+    release.set()
+    await asyncio.wait_for(module.wait_first_pass(), 5)
+    await module.stop()
+
+
+async def test_a_failed_pass_is_reported_by_health_and_retried(tmp_path: Path) -> None:
+    """A transient failure of one pass must not end the loop: the next pass tries again."""
+    attempts: list[int] = []
+
+    class Flaky(FakeDnsConfigurator):
+        def set_servers(self, index, family, servers):  # type: ignore[no-untyped-def]
+            attempts.append(index)
+            if len(attempts) == 1:
+                raise OSError("transient")
+            super().set_servers(index, family, servers)
+
+    advance = asyncio.Event()
+
+    async def wait_interval(_seconds: float) -> None:
+        await advance.wait()
+        advance.clear()
+
+    module = module_for(tmp_path, Flaky([DHCP]), wait_interval=wait_interval)
+    await module.start()
+    await module.wait_first_pass()
+    assert (await module.health()).code == "adapter_drift"
+    advance.set()
+    for _ in range(100):
+        if (await module.health()).ok:
+            break
+        await asyncio.sleep(0.01)
+    assert (await module.health()).ok
+    await module.stop()

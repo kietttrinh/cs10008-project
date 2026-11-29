@@ -236,18 +236,38 @@ class DnsConfigModule(Module):
         self._wait_interval = wait_interval
         self._loop_task: asyncio.Task[None] | None = None
         self._write_task: asyncio.Task[None] | None = None
+        # What the last pass learned. `health()` only reads this: asking Windows for the adapters
+        # is a PowerShell call of several seconds, far more than the Supervisor's health timeout.
+        self._drift = False
+        self._first_pass = asyncio.Event()
 
     async def start(self) -> None:
-        """Run the first check now so adapter setup need not wait a full interval."""
+        """Start the loop and return at once; the first pass runs in the background.
+
+        On Windows the first pass takes several seconds (one PowerShell call per question).
+        Waiting for it here would make every service start that much slower and could exceed the
+        Supervisor's start timeout.
+        """
         if self._loop_task is not None:
             raise RuntimeError("dns_config_already_started")
-        await self.reconcile_once()
         self._loop_task = asyncio.create_task(self._run(), name="dns-config")
+
+    async def wait_first_pass(self) -> None:
+        """Wait until the first adapter pass has finished (tests and diagnostics)."""
+        await self._first_pass.wait()
 
     async def _run(self) -> None:
         while True:
+            try:
+                await self.reconcile_once()
+            except DnsBackupError:
+                raise  # an unsafe backup file must stay visible in health: do not keep changing adapters
+            except Exception:
+                # One failed pass (a PowerShell hiccup, an adapter vanishing) must not end the loop.
+                self._drift = True
+                log.warning("dns_reconcile_failed")
+            self._first_pass.set()
             await self._wait_interval(self._interval_sec)
-            await self.reconcile_once()
 
     async def stop(self) -> None:
         """Stop checking without restoring DNS, so a stopped guard fails closed."""
@@ -258,17 +278,14 @@ class DnsConfigModule(Module):
         await self._wait_for_write()
 
     async def health(self) -> HealthReport:
-        """Report drift so callers can see when an up adapter escaped loopback."""
+        """Report what the last pass found, without touching the operating system."""
         if self._loop_task is not None and self._loop_task.done():
             if not self._loop_task.cancelled():
                 error = self._loop_task.exception()
                 if isinstance(error, DnsBackupError):
                     return HealthReport(False, str(error))
             return HealthReport(False, "dns_config_failed")
-        adapters = await asyncio.to_thread(self.configurator.adapters)
-        if self._changes(adapters):
-            return HealthReport(False, "adapter_drift")
-        return HealthReport(True)
+        return HealthReport(False, "adapter_drift") if self._drift else HealthReport(True)
 
     async def reconcile_once(self) -> None:
         """Back up settings before any write and check the guard again after reading them."""
@@ -283,9 +300,12 @@ class DnsConfigModule(Module):
         if not (await self.guard_health()).ok:
             return
         if changes:
+            # Not fixed until the write below succeeds (a failed write raises and leaves this True).
+            self._drift = True
             # Cancellation stops the next pass but cannot interrupt an OS write already in progress.
             self._write_task = asyncio.create_task(asyncio.to_thread(self._apply, changes))
             await self._wait_for_write()
+        self._drift = False
         self.upstream_setter(servers)
         log.info("dns_upstreams", count=len(servers))
 
