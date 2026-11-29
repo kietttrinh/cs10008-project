@@ -3,6 +3,7 @@
     python -m ogk_agent.service debug            run in the console, any OS (Ctrl+C stops)
     python -m ogk_agent.service debug --dev-tray  use the visible tray stand-in from a checkout
     python -m ogk_agent.service start | stop     standard pywin32 commands (Windows)
+    dns-restore | doh-restore | diagnose         DNS maintenance commands (Windows)
     install / remove                             use the scripts in apps/agent/installer/dev/
 
 With no argument the process expects to have been started BY the Service Control
@@ -21,7 +22,11 @@ from __future__ import annotations
 import sys
 from collections.abc import Callable, Sequence
 
+from ogk_agent.modules.dns_config import BACKUP_FILENAME, DnsBackup, DnsBackupError
+from ogk_agent.platform.ports import DohBlocker, PortOwnerProbe, SystemDnsConfigurator
+from ogk_agent.service.dns_tools import diagnose, dns_restore, doh_restore
 from ogk_agent.service.host import ServiceEntry
+from ogk_agent.service.paths import service_data_dir
 
 # A developer message for someone who runs the service on the wrong OS; the product's
 # user-visible strings (service name and description) are in the catalogs.
@@ -71,12 +76,84 @@ def _run_status() -> int:
     return 0
 
 
+def _load_dns_configurator(platform: str) -> SystemDnsConfigurator:
+    if platform == "win32":
+        from ogk_agent.platform.windows.dns_config import WindowsDnsConfigurator
+
+        return WindowsDnsConfigurator()
+    from ogk_agent.platform.fake.dns_config import FakeDnsConfigurator
+
+    return FakeDnsConfigurator()
+
+
+def _load_doh_blocker(platform: str) -> DohBlocker:
+    if platform == "win32":
+        from ogk_agent.platform.windows.firewall import WindowsDohBlocker
+
+        return WindowsDohBlocker(data_dir=service_data_dir(platform=platform))
+    from ogk_agent.platform.fake.firewall import FakeDohBlocker
+
+    return FakeDohBlocker()
+
+
+def _load_port_probe(platform: str) -> PortOwnerProbe:
+    if platform == "win32":
+        from ogk_agent.platform.windows.diagnose import WindowsPortOwnerProbe
+
+        return WindowsPortOwnerProbe()
+    from ogk_agent.platform.fake.diagnose import FakePortOwnerProbe
+
+    return FakePortOwnerProbe()
+
+
+def _run_dns_command(
+    command: str,
+    platform: str,
+    *,
+    dns_configurator: SystemDnsConfigurator | None,
+    dns_backup: DnsBackup | None,
+    doh_blocker: DohBlocker | None,
+    port_probe: PortOwnerProbe | None,
+) -> int:
+    """Keep unsupported machines on empty fakes and return a short code on errors."""
+    if platform != "win32":
+        if command == "diagnose":
+            diagnose(_load_port_probe(platform))
+        elif command == "doh-restore":
+            doh_restore(_load_doh_blocker(platform))
+        else:
+            _load_dns_configurator(platform).adapters()
+        print(f"{command}: Windows only", file=sys.stderr)
+        return 2
+    try:
+        if command == "dns-restore":
+            backup = dns_backup or DnsBackup(service_data_dir(platform=platform) / BACKUP_FILENAME)
+            restored = dns_restore(dns_configurator or _load_dns_configurator(platform), backup)
+            print(f"restored={restored}")
+        elif command == "doh-restore":
+            restored = doh_restore(doh_blocker or _load_doh_blocker(platform))
+            print(f"restored={restored}")
+        else:
+            print(*diagnose(port_probe or _load_port_probe(platform)), sep="\n")
+    except DnsBackupError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except Exception:  # Adapter errors can include paths or addresses in their messages.
+        print(f"{command.replace('-', '_')}_failed", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
     platform: str = sys.platform,
     load_entry: Callable[[], ServiceEntry] = _load_windows_entry,
     run_debug: Callable[[], int] = _run_debug,
+    dns_configurator: SystemDnsConfigurator | None = None,
+    dns_backup: DnsBackup | None = None,
+    doh_blocker: DohBlocker | None = None,
+    port_probe: PortOwnerProbe | None = None,
 ) -> int:
     """Choose the branch and return the process exit code (2 = refused).
 
@@ -95,6 +172,15 @@ def main(
         return run_debug()
     if command == "status":  # reads status.json directly: works on every OS
         return _run_status()
+    if command in ("dns-restore", "doh-restore", "diagnose"):
+        return _run_dns_command(
+            command,
+            platform,
+            dns_configurator=dns_configurator,
+            dns_backup=dns_backup,
+            doh_blocker=doh_blocker,
+            port_probe=port_probe,
+        )
     if platform != "win32":
         print(NOT_WINDOWS, file=sys.stderr)
         return 2
