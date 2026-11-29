@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -154,8 +155,15 @@ def test_concurrent_saves_publish_complete_envelopes(tmp_path: Path, monkeypatch
     both_ready = Barrier(2)
     replace = os.replace
 
+    waited: set[int] = set()
+
     def replace_together(source: Path, destination: Path) -> None:
-        both_ready.wait(timeout=5)
+        # Meet at the barrier only on each thread's FIRST attempt: a retry after the
+        # Windows "access denied" must not wait for a partner that already went through.
+        thread = threading.get_ident()
+        if thread not in waited:
+            waited.add(thread)
+            both_ready.wait(timeout=5)
         replace(source, destination)
 
     monkeypatch.setattr(os, "replace", replace_together)
