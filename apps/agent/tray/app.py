@@ -1,8 +1,101 @@
-"""TrayApp: QSystemTrayIcon, tooltip 'X minutes left', menu, language switching (retranslate). See docs/08 §4.
+"""TrayApp: QSystemTrayIcon, left-click Toolbox flyout, right-click menu, runtime retranslate. See docs/08 §4.
 
-Owner: SV-UI · Task: T-016, T-071
+Owner: SV-UI · Task: T-016, T-070, T-071
 """
 
 from __future__ import annotations
 
-# TODO(T-016): implement — see docs/05_IMPLEMENTATION.md and docs/specs/<task>.md
+from ogk_core.i18n.translator import Translator
+from PySide6.QtCore import QObject, Signal
+from PySide6.QtGui import QAction, QActionGroup
+from PySide6.QtWidgets import QApplication, QMenu, QStyle, QSystemTrayIcon
+
+from tray.popup import TrayPopup
+from tray.prefs import PrefsStore
+from tray.presenter import TrayPresenter
+
+VIEW_ACTIONS = ("today", "rules", "changes")
+REQUEST_ACTIONS = ("more_time", "wrong_block")
+LANGS = ("vi", "en")
+
+
+class TrayApp(QObject):
+    """Thin Qt adapter: displays presenter output and emits signals; never decides. Owner: SV-UI · Task: T-016"""
+
+    open_view = Signal(str)
+    child_request = Signal(str)
+
+    def __init__(
+        self, tr: Translator, presenter: TrayPresenter, prefs: PrefsStore, parent: QObject | None = None
+    ) -> None:
+        super().__init__(parent)
+        self.tr, self.presenter, self.prefs = tr, presenter, prefs
+        self.icon = QSystemTrayIcon(QApplication.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon), self)
+        self.menu = QMenu()
+        self.actions: dict[str, QAction] = {}
+        self.lang_actions: dict[str, QAction] = {}
+        self._build_menu()
+        self.icon.setContextMenu(self.menu)
+        self.popup = TrayPopup(
+            on_view=self.open_view.emit,
+            on_request=self.child_request.emit,
+            on_switch_lang=self.switch,
+        )
+        self.icon.activated.connect(self._on_activated)
+        tr.on_change(lambda _loc: self.retranslate())
+        self.retranslate()
+
+    def _build_menu(self) -> None:
+        for name in VIEW_ACTIONS:
+            act = self.menu.addAction("")
+            act.triggered.connect(lambda _checked=False, n=name: self.open_view.emit(n))
+            self.actions[name] = act
+        self.menu.addSeparator()
+        for name in REQUEST_ACTIONS:
+            act = self.menu.addAction("")
+            act.triggered.connect(lambda _checked=False, n=name: self.child_request.emit(n))
+            self.actions[name] = act
+        self.menu.addSeparator()
+        self.lang_menu = self.menu.addMenu("")
+        self.lang_group = QActionGroup(self.lang_menu)
+        for code in LANGS:
+            act = self.lang_menu.addAction("")
+            act.setCheckable(True)
+            self.lang_group.addAction(act)
+            act.triggered.connect(lambda _checked=False, c=code: self.switch(c))
+            self.lang_actions[code] = act
+
+    def _on_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
+            self.toggle_popup()
+
+    def toggle_popup(self) -> None:
+        self.popup.toggle_near(self.icon.geometry())
+
+    def retranslate(self) -> None:
+        labels = self.presenter.menu_labels()
+        for name, act in self.actions.items():
+            act.setText(labels[name])
+        self.lang_menu.setTitle(labels["language"])
+        for code, act in self.lang_actions.items():
+            act.setText(labels[f"lang_{code}"])
+            act.setChecked(code == self.tr.locale)
+        self.icon.setToolTip(self.presenter.tooltip())
+        self.popup.refresh(self.presenter.popup_snapshot())
+
+    def switch(self, code: str) -> None:
+        self.tr.set_locale(code)
+        self.prefs.save_locale(code)
+
+    def handle(self, msg: object) -> None:
+        effect = self.presenter.handle(msg)
+        if effect is None:
+            return
+        if effect.tooltip is not None:
+            self.icon.setToolTip(effect.tooltip)
+        self.popup.refresh(self.presenter.popup_snapshot())
+        if effect.toast is not None:
+            self.icon.showMessage(*effect.toast)
+
+    def show(self) -> None:
+        self.icon.show()

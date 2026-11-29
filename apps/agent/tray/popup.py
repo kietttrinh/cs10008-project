@@ -1,0 +1,266 @@
+"""TrayPopup: child-friendly JetBrains-Toolbox-style flyout card opened on tray left-click.
+
+Owner: SV-UI · Task: T-016
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+
+from PySide6.QtCore import QRect, Qt
+from PySide6.QtGui import QCursor, QGuiApplication, QHideEvent
+from PySide6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QProgressBar,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from tray.presenter import PopupSnapshot
+
+_STYLESHEET = """
+QFrame#card {
+    background-color: #FFFFFF;
+    border: 1px solid #CBD5E1;
+    border-radius: 14px;
+    font-family: "Segoe UI", sans-serif;
+}
+QLabel#titleLabel { font-size: 13pt; font-weight: 700; color: #0F172A; }
+QLabel#phasePill {
+    background-color: #EFF6FF;
+    color: #1E40AF;
+    border-radius: 10px;
+    padding: 3px 10px;
+    font-size: 9pt;
+    font-weight: 600;
+}
+QPushButton#langPill {
+    background-color: #F1F5F9;
+    color: #475569;
+    border: 1px solid #CBD5E1;
+    border-radius: 8px;
+    padding: 3px 8px;
+    font-size: 9pt;
+    font-weight: 600;
+}
+QPushButton#langPill:checked { background-color: #2563EB; color: #FFFFFF; border-color: #2563EB; }
+QFrame#heroCard { background-color: #F0F7FF; border: 1px solid #DBEAFE; border-radius: 10px; }
+QLabel#headlineLabel { font-size: 14pt; font-weight: 700; color: #0F172A; }
+QLabel#subtextLabel { font-size: 10pt; color: #475569; }
+QProgressBar#timeBar { background-color: #E2E8F0; border: none; border-radius: 5px; }
+QPushButton#primaryBtn {
+    background-color: #2563EB;
+    color: #FFFFFF;
+    border: none;
+    border-radius: 9px;
+    padding: 8px 12px;
+    font-size: 10pt;
+    font-weight: 600;
+    text-align: left;
+}
+QPushButton#primaryBtn:hover { background-color: #1D4ED8; }
+QPushButton#secondaryBtn {
+    background-color: #F1F5F9;
+    color: #0F172A;
+    border: 1px solid #E2E8F0;
+    border-radius: 9px;
+    padding: 8px 12px;
+    font-size: 10pt;
+    font-weight: 600;
+    text-align: left;
+}
+QPushButton#secondaryBtn:hover { background-color: #E2E8F0; }
+QPushButton#navRow {
+    background-color: transparent;
+    color: #1E293B;
+    border: none;
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-size: 10pt;
+    text-align: left;
+}
+QPushButton#navRow:hover { background-color: #F1F5F9; }
+QFrame#divider { background-color: #E2E8F0; max-height: 1px; }
+"""
+
+_VIEW_ICONS = {"today": "📊", "rules": "📜", "changes": "🔔"}
+_REQ_ICONS = {"more_time": "⏰", "wrong_block": "🙋"}
+
+
+def _bar_color(phase: str, pct: int) -> str:
+    if phase in ("WARNING", "GRACE", "LOCKED") or pct <= 15:
+        return "#DC2626" if phase in ("GRACE", "LOCKED") else "#D97706"
+    return "#16A34A"
+
+
+class TrayPopup(QWidget):
+    """Flyout card shown on tray left-click; display + signal emission only. Owner: SV-UI · Task: T-016"""
+
+    def __init__(
+        self,
+        on_view: Callable[[str], object],
+        on_request: Callable[[str], object],
+        on_switch_lang: Callable[[str], object],
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._on_view, self._on_request, self._on_switch_lang = on_view, on_request, on_switch_lang
+        self._closed_mono = -1.0
+        self.setWindowFlags(
+            Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setStyleSheet(_STYLESHEET)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(6, 6, 6, 6)
+        self.card = QFrame(self)
+        self.card.setObjectName("card")
+        self.card.setMinimumWidth(348)
+        outer.addWidget(self.card)
+
+        body = QVBoxLayout(self.card)
+        body.setContentsMargins(16, 14, 16, 14)
+        body.setSpacing(10)
+        self.lang_buttons: dict[str, QPushButton] = {}
+        self.request_buttons: dict[str, QPushButton] = {}
+        self.view_buttons: dict[str, QPushButton] = {}
+        body.addLayout(self._build_header())
+        body.addWidget(self._build_time_card())
+        body.addLayout(self._build_actions())
+        div = QFrame(self.card)
+        div.setObjectName("divider")
+        body.addWidget(div)
+        body.addLayout(self._build_nav_list())
+
+    def _build_header(self) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.title_label = QLabel("🛡️ OGK", self.card)
+        self.title_label.setObjectName("titleLabel")
+        self.phase_label = QLabel(self.card)
+        self.phase_label.setObjectName("phasePill")
+        row.addWidget(self.title_label)
+        row.addWidget(self.phase_label)
+        row.addStretch()
+        for code in ("vi", "en"):
+            btn = QPushButton(code.upper(), self.card)
+            btn.setObjectName("langPill")
+            btn.setCheckable(True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _c=False, k=code: self._on_switch_lang(k))
+            self.lang_buttons[code] = btn
+            row.addWidget(btn)
+        return row
+
+    def _build_time_card(self) -> QFrame:
+        box = QFrame(self.card)
+        box.setObjectName("heroCard")
+        col = QVBoxLayout(box)
+        col.setContentsMargins(14, 12, 14, 12)
+        col.setSpacing(8)
+        self.headline_label = QLabel(box)
+        self.headline_label.setObjectName("headlineLabel")
+        self.headline_label.setWordWrap(True)
+        self.progress_bar = QProgressBar(box)
+        self.progress_bar.setObjectName("timeBar")
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setFixedHeight(10)
+        self.subtext_label = QLabel(box)
+        self.subtext_label.setObjectName("subtextLabel")
+        self.subtext_label.setWordWrap(True)
+        col.addWidget(self.headline_label)
+        col.addWidget(self.progress_bar)
+        col.addWidget(self.subtext_label)
+        return box
+
+    def _build_actions(self) -> QVBoxLayout:
+        col = QVBoxLayout()
+        col.setSpacing(6)
+        for name, obj in (("more_time", "primaryBtn"), ("wrong_block", "secondaryBtn")):
+            btn = QPushButton(self.card)
+            btn.setObjectName(obj)
+            btn.setMinimumHeight(42)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _c=False, n=name: self._trigger_request(n))
+            self.request_buttons[name] = btn
+            col.addWidget(btn)
+        return col
+
+    def _build_nav_list(self) -> QVBoxLayout:
+        col = QVBoxLayout()
+        col.setSpacing(2)
+        for name in ("today", "rules", "changes"):
+            btn = QPushButton(self.card)
+            btn.setObjectName("navRow")
+            btn.setMinimumHeight(40)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _c=False, n=name: self._trigger_view(n))
+            self.view_buttons[name] = btn
+            col.addWidget(btn)
+        return col
+
+    def _trigger_request(self, name: str) -> None:
+        self.hide()
+        self._on_request(name)
+
+    def _trigger_view(self, name: str) -> None:
+        self.hide()
+        self._on_view(name)
+
+    def refresh(self, snap: PopupSnapshot) -> None:
+        self.title_label.setText(f"🛡️ {snap.app_name}")
+        self.phase_label.setText(snap.phase_badge)
+        self.headline_label.setText(snap.headline)
+        self.subtext_label.setText(snap.subtext)
+        self.progress_bar.setValue(snap.remaining_pct)
+        color = _bar_color(snap.phase, snap.remaining_pct)
+        self.progress_bar.setStyleSheet(f"QProgressBar#timeBar::chunk {{ background: {color}; border-radius: 5px; }}")
+        for name, btn in self.request_buttons.items():
+            btn.setText(f"{_REQ_ICONS[name]}  {snap.labels[name]}")
+        for name, btn in self.view_buttons.items():
+            btn.setText(f"{_VIEW_ICONS[name]}  {snap.labels[name]}")
+        for code, btn in self.lang_buttons.items():
+            btn.setChecked(code == snap.locale)
+        self.adjustSize()
+
+    def hideEvent(self, event: QHideEvent) -> None:
+        self._closed_mono = time.monotonic()
+        super().hideEvent(event)
+
+    def toggle_near(self, icon_rect: QRect) -> None:
+        if self.isVisible():
+            self.hide()
+            return
+        if 0 <= (time.monotonic() - self._closed_mono) < 0.15:
+            return
+        self._place_near(icon_rect)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def _place_near(self, icon_rect: QRect) -> None:
+        self.adjustSize()
+        screen = (
+            QGuiApplication.screenAt(icon_rect.center())
+            or QGuiApplication.screenAt(QCursor.pos())
+            or QApplication.primaryScreen()
+        )
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        w, h = self.sizeHint().width(), self.sizeHint().height()
+        anchor_x = icon_rect.center().x() - w // 2 if icon_rect.width() > 0 else avail.right() - w - 12
+        x = max(avail.left() + 12, min(anchor_x, avail.right() - w - 12))
+        y = (
+            avail.top() + 8
+            if icon_rect.height() > 0 and icon_rect.bottom() <= avail.top() + 8
+            else avail.bottom() - h - 8
+        )
+        self.move(x, y)

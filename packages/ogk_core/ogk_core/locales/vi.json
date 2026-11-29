@@ -9,7 +9,16 @@
   "tray.menu.more_time": "Xin thêm giờ",
   "tray.menu.wrong_block": "Con nghĩ trang này bị chặn nhầm",
   "tray.menu.language": "Ngôn ngữ / Language",
+  "lang.vi": "Tiếng Việt",
+  "lang.en": "English",
   "tray.started": "OGK đang bật. Bố mẹ đã đặt {quota} phút mỗi ngày.",
+  "tray.popup.used_of_quota": "Đã dùng {used} / {quota} phút hôm nay",
+  "tray.phase.idle": "Đang nghỉ",
+  "tray.phase.active": "Đang dùng máy",
+  "tray.phase.warning": "Sắp hết giờ",
+  "tray.phase.grace": "Lưu bài nhé!",
+  "tray.phase.locked": "Giờ nghỉ ngơi",
+  "tray.phase.suspended_no_ui": "Tạm dừng",
   "warn.minutes_left": {
     "other": "Còn {count} phút nữa là hết giờ hôm nay."
   },

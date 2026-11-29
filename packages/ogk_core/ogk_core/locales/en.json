@@ -10,7 +10,16 @@
   "tray.menu.more_time": "Ask for more time",
   "tray.menu.wrong_block": "I think this was blocked by mistake",
   "tray.menu.language": "Ngôn ngữ / Language",
+  "lang.vi": "Tiếng Việt",
+  "lang.en": "English",
   "tray.started": "OGK is on. Your parents set {quota} minutes per day.",
+  "tray.popup.used_of_quota": "Used {used} of {quota} minutes today",
+  "tray.phase.idle": "Idle",
+  "tray.phase.active": "Ready to use",
+  "tray.phase.warning": "Almost time",
+  "tray.phase.grace": "Save your work!",
+  "tray.phase.locked": "Break time",
+  "tray.phase.suspended_no_ui": "Paused",
   "warn.minutes_left": {
     "one": "{count} minute left for today.",
     "other": "{count} minutes left for today."
