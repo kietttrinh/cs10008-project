@@ -2,9 +2,10 @@
 
 from datetime import UTC, date, datetime, timedelta
 
-from ogk_agent.platform.fake.clock import FakeClock
 from ogk_core.domain.clock import TrustedTime
 from ogk_core.domain.screen_time import UsageMeter
+
+from ._fake_clock import FakeClock
 
 
 def test_today_hook_owns_initial_day_and_reset() -> None:

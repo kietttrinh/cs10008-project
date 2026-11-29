@@ -285,3 +285,21 @@ def test_t004_midnight_re_arms_the_warning_marks():
     second = m.tick(0, False)
     assert second.warnings == [10, 5, 1] and second.phase == Phase.WARNING
     assert m.used == 1.0 and m.quota == 61
+
+
+def test_restore_exhausted_progress_locks_without_grace() -> None:
+    meter, clock, _ = make(60)
+    meter.restore_progress(60.0, (10, 5, 1))
+    assert meter.phase is Phase.LOCKED
+    assert meter.used == 60
+    output = run(meter, clock, 1)[0]
+    assert output.lock and output.phase is Phase.LOCKED and output.warnings == []
+
+
+def test_restore_replaces_warning_marks_and_returns_to_idle() -> None:
+    meter, clock, _ = make(660)
+    assert warnings_of(run(meter, clock, 60)) == [10]
+    meter.restore_progress(400.0, iter((5, 123)))
+    assert meter.phase is Phase.IDLE
+    assert meter.remaining() == 260
+    assert warnings_of(run(meter, clock, 1)) == [10]
