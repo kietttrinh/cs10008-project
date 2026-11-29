@@ -118,3 +118,71 @@ def test_f4_5_enroll_request_never_shows_the_code_in_logs() -> None:
     req = m.EnrollRequest(**VALID)
     assert "K7QM" not in repr(req)
     assert "K7QM" not in str(req)
+
+
+# --- EnrollResponse --------------------------------------------------------------------------
+
+JWT = "eyJhbGciOiJFZERTQSIsImtpZCI6InRvay0xIn0.eyJzdWIiOiJ4In0.c2lnbmF0dXJl"  # header.payload.signature
+REFRESH = "r" * 43  # secrets.token_urlsafe(32) → 43 URL-safe characters
+RESPONSE = {
+    "device_id": "0192f0c4-7a1e-7c3b-9a55-1f2e3d4c5b6a",
+    "child_id": "0192f0c4-0000-7000-8000-000000000001",
+    "access_token": JWT,
+    "access_expires_in": 900,
+    "refresh_token": REFRESH,
+    "refresh_expires_in": 2_592_000,
+    "server_pubkey": base64.b64encode(os.urandom(32)).decode(),
+    "kid": "srv-2026-11",
+    "server_time": "2026-11-29T09:15:02Z",
+}
+
+
+def test_f4_5_enroll_response_round_trip() -> None:
+    resp = m.EnrollResponse.model_validate(RESPONSE)
+    assert m.EnrollResponse.model_validate_json(resp.model_dump_json()) == resp
+    assert resp.server_time.utcoffset() is not None and resp.server_time.utcoffset().total_seconds() == 0
+
+
+def test_f4_5_old_agent_parses_a_newer_enroll_response() -> None:
+    """The agent tolerates fields a newer server adds (e.g. the policy itself, a new lifetime)."""
+    newer = {**RESPONSE, "policy": {"body": {}, "kid": "srv-2026-11", "sig": "x"}, "next_heartbeat_sec": 55}
+    assert m.EnrollResponse.model_validate(newer) == m.EnrollResponse.model_validate(RESPONSE)
+
+
+@pytest.mark.parametrize("missing", ["device_id", "access_token", "refresh_token", "server_pubkey", "kid"])
+def test_f4_5_enroll_response_requires_every_field(missing: str) -> None:
+    with pytest.raises(ValidationError, match="missing"):
+        m.EnrollResponse.model_validate({k: v for k, v in RESPONSE.items() if k != missing})
+
+
+@pytest.mark.parametrize(
+    ("field", "bad"),
+    [
+        ("access_token", "not-a-jwt"),  # a JWT has exactly 3 base64url parts
+        ("access_token", "a.b.c.d"),
+        ("access_token", "x" * 5000 + ".y.z"),  # far above any EdDSA JWT
+        ("refresh_token", "r" * 42),
+        ("refresh_token", "r" * 42 + "="),  # token_urlsafe() never pads
+        ("server_pubkey", base64.b64encode(os.urandom(31)).decode()),
+        ("kid", ""),
+        ("kid", "k" * 33),  # policy.kid column is String(32)
+        ("kid", "srv 2026"),
+        ("access_expires_in", 0),
+        ("refresh_expires_in", -1),
+        ("server_time", "2026-11-29T09:15:02"),  # no time zone: the agent's trusted clock needs UTC
+    ],
+)
+def test_f4_5_enroll_response_rejects_malformed_values(field: str, bad: object) -> None:
+    with pytest.raises(ValidationError):
+        m.EnrollResponse.model_validate({**RESPONSE, field: bad})
+
+
+def test_f4_5_enroll_response_never_shows_tokens_in_logs() -> None:
+    resp = m.EnrollResponse.model_validate(RESPONSE)
+    assert JWT not in repr(resp) and REFRESH not in repr(resp)
+    assert JWT not in str(resp) and REFRESH not in str(resp)
+
+
+def test_f4_5_enroll_response_exposes_the_server_public_key_bytes() -> None:
+    resp = m.EnrollResponse.model_validate(RESPONSE)
+    assert len(resp.server_pubkey_bytes()) == 32

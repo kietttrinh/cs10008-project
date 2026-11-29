@@ -10,7 +10,7 @@ import uuid
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 
 from ogk_core.domain.events import UsageEvent
 
@@ -57,6 +57,8 @@ CROCKFORD_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"  # Base32 without I, L, 
 ENROLL_CODE_LEN = 8  # 40 random bits, shown to the parent as XXXX-XXXX
 _CROCKFORD_LOOK_ALIKES = str.maketrans({"O": "0", "I": "1", "L": "1"})
 ED25519_PUBKEY_B64 = r"^[A-Za-z0-9+/]{43}=$"  # standard base64 of exactly 32 bytes
+JWT_PATTERN = r"^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$"  # header.payload.signature (base64url)
+REFRESH_PATTERN = r"^[A-Za-z0-9_-]{43}$"  # secrets.token_urlsafe(32): 256 bits, never padded
 
 
 def normalize_enroll_code(typed: str) -> str:
@@ -97,5 +99,40 @@ class EnrollRequest(BaseModel):
         return base64.b64decode(self.agent_pubkey, validate=True)
 
 
-# TODO(T-011): EnrollResponse, TokenRefreshRequest, TokenPair
+class TokenPair(BaseModel):
+    """Device credentials returned by ``/enroll`` and ``/token/refresh`` (04 §5.3).
+
+    Read by the agent → ``extra="ignore"``: an old agent tolerates fields a newer server adds.
+    Both tokens are bearer secrets: excluded from ``repr()`` so they never end up in a log line.
+    Lifetimes are integer seconds (no floats in the protocol).
+    """
+
+    model_config = ConfigDict(extra="ignore")
+    access_token: str = Field(max_length=2048, pattern=JWT_PATTERN, repr=False)  # EdDSA JWT ≈ 330 B
+    access_expires_in: int = Field(ge=1)  # 900 s
+    refresh_token: str = Field(pattern=REFRESH_PATTERN, repr=False)
+    refresh_expires_in: int = Field(ge=1)  # 30 days
+
+
+class EnrollResponse(TokenPair):
+    """``201`` reply to ``POST /api/v1/enroll``: who this device is, its tokens, and the key to pin.
+
+    ``server_pubkey``/``kid`` verify signed policies and commands (Ed25519, ADR-0002); the agent
+    pins them. ``server_time`` seeds the agent's trusted clock (days are counted by server time).
+    The policy itself is fetched right after with ``GET /policy`` (T-012); adding it here later
+    as an optional field stays backward compatible.
+    """
+
+    device_id: uuid.UUID
+    child_id: uuid.UUID
+    server_pubkey: str = Field(pattern=ED25519_PUBKEY_B64)
+    kid: str = Field(pattern=r"^[A-Za-z0-9._-]{1,32}$")  # e.g. "srv-2026-11"; policy.kid is String(32)
+    server_time: AwareDatetime
+
+    def server_pubkey_bytes(self) -> bytes:
+        """The raw 32-byte Ed25519 public key of the server (the pattern guarantees 32 bytes)."""
+        return base64.b64decode(self.server_pubkey, validate=True)
+
+
+# TODO(T-011): TokenRefreshRequest
 # TODO(T-012): Ack, PolicyBody (schema_version), CommandBody
