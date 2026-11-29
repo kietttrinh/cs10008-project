@@ -98,6 +98,7 @@ if ($AnySession -or $mySession -ne $consoleSession) {
     Write-Host 'This window is not in the console session (Remote Desktop?): the demo treats THIS session as the console.' -ForegroundColor Yellow
 }
 $env:ProgramData = $root   # the agent reads and writes its data here
+$env:OGK_DEV_TIMESTAMPS = '1'   # demo only: local time in front of every dev_tray line
 $env:OGK_DEV_MAX_LOCKS = '2'   # demo only: lock once, relock once, then leave the PC alone so you can press Ctrl+C
 Write-Host ''
 Write-Host '=== OGK demo is ready ===' -ForegroundColor Cyan

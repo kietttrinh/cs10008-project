@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 from collections.abc import Callable
 from typing import Protocol
 
@@ -103,6 +104,21 @@ class ConsoleLines:
 _CONSOLE = ConsoleLines(lambda line: print(line, flush=True))
 
 
+def stamp(line: str) -> str:
+    """Put the local time (HH:MM:SS.mmm) before a line when the demo asks for it (OGK_DEV_TIMESTAMPS=1).
+
+    The tester compares these times with `status` (its `updated_at` is UTC) to see whether a delay
+    comes from the agent or from the console.
+    """
+    import os
+    import time
+
+    if os.environ.get("OGK_DEV_TIMESTAMPS") != "1":
+        return line
+    now = time.time()
+    return f"{time.strftime('%H:%M:%S', time.localtime(now))}.{int(now * 1000) % 1000:03d} {line}"
+
+
 def flush_console_lines(timeout: float = 5.0) -> bool:
     """Wait for the dev tray's pending console lines (tests read the captured output after this)."""
     return _CONSOLE.flush(timeout)
@@ -198,9 +214,18 @@ class DevTrayStandIn:
 
     async def _poll_activity(self) -> None:
         """Keep the meter supplied with fresh input while the Windows console runs."""
+        last = time.monotonic()
         while self._session_id is not None:
             await asyncio.sleep(1)
+            now = time.monotonic()
+            self.note_loop_gap(now - last)
+            last = now
             await self.sample_activity()
+
+    def note_loop_gap(self, gap_sec: float) -> None:
+        """Report when a one-second poll came back much later: the agent's event loop was blocked."""
+        if gap_sec > 2.5:
+            self._print(f"event_loop_stall seconds={gap_sec - 1:.1f}")
 
     async def sample_activity(self) -> None:
         """Report desktop changes and forward only an idle duration to the meter."""
@@ -263,7 +288,7 @@ class DevTrayStandIn:
 
     @staticmethod
     def _print(line: str) -> None:
-        _CONSOLE.write(f"dev_tray: {line}")
+        _CONSOLE.write(stamp(f"dev_tray: {line}"))
 
 
 class DevTrayModule(Module):

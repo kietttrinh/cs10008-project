@@ -293,3 +293,28 @@ async def test_the_dev_tray_prints_through_the_queue_so_a_paused_console_cannot_
     assert dev_tray_module._CONSOLE.flush(5)
     assert written == ["dev_tray: quota_warning minutes_left=1"] * 5
     await tray.stop()
+
+
+async def test_a_stalled_event_loop_is_reported_with_its_length(capsys: pytest.CaptureFixture[str]) -> None:
+    """The demo must show WHERE a delay comes from: the agent's own loop, or the console and the person."""
+    from ogk_agent.platform.fake.lock import FakeLocker
+    from ogk_agent.service.dev_tray import DevTrayStandIn
+
+    sessions = FakeSessionInfo(active=1)
+    tray = DevTrayStandIn(EventBus(), sessions, FakeLocker())
+    capsys.readouterr()
+    tray.note_loop_gap(1.1)  # the normal one-second poll: silent
+    tray.note_loop_gap(4.2)  # something blocked the agent's event loop for about three seconds
+    flush_console_lines()
+    assert capsys.readouterr().out.splitlines() == ["dev_tray: event_loop_stall seconds=3.2"]
+
+
+def test_console_lines_carry_a_time_stamp_only_when_asked(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ogk_agent.service.dev_tray import stamp
+
+    monkeypatch.delenv("OGK_DEV_TIMESTAMPS", raising=False)
+    assert stamp("dev_tray: lock") == "dev_tray: lock"
+    monkeypatch.setenv("OGK_DEV_TIMESTAMPS", "1")
+    stamped = stamp("dev_tray: lock")
+    assert stamped.endswith(" dev_tray: lock")
+    assert stamped[2] == ":" and stamped[5] == ":" and stamped[8] == "."  # HH:MM:SS.mmm
