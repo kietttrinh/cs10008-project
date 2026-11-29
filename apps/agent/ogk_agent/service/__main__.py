@@ -134,6 +134,15 @@ def _run_dns_command(
         return 1
     except Exception:  # Adapter errors can include paths or addresses in their messages.
         print(f"{command.replace('-', '_')}_failed", file=sys.stderr)
+        if command == "dns-restore":
+            # The way out that needs no OGK code, so a machine is never left without DNS.
+            print(
+                "manual fix, for each adapter shown by 'netsh interface ip show dnsservers':\n"
+                '  netsh interface ipv4 delete dnsservers name="<adapter>" address=all\n'
+                '  netsh interface ipv6 delete dnsservers name="<adapter>" address=all\n'
+                '  (for a DHCP adapter use: netsh interface ipv4 set dnsservers name="<adapter>" source=dhcp)',
+                file=sys.stderr,
+            )
         return 1
     return 0
 

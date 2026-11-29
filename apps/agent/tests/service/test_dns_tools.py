@@ -141,3 +141,48 @@ def test_doh_restore_loads_the_windows_blocker_with_the_data_dir(
     assert entry.main(["ogk-service", "doh-restore"], platform="win32", load_entry=no_service) == 0
     assert capsys.readouterr().out == "restored=0\n"
     assert ("restore",) in blocker.calls
+
+
+class _FlakyConfigurator(FakeDnsConfigurator):
+    """Windows sometimes answers "Call cancelled" to a CIM query for a moment (seen on the test machine)."""
+
+    def __init__(self, adapters: list[AdapterDns], *, failures: int) -> None:
+        super().__init__(adapters)
+        self.failures = failures
+
+    def adapters(self) -> list[AdapterDns]:
+        if self.failures:
+            self.failures -= 1
+            raise OSError("Call cancelled")
+        return super().adapters()
+
+
+def test_dns_restore_retries_a_transient_failure(tmp_path: Path) -> None:
+    from ogk_agent.service.dns_tools import dns_restore
+
+    original = AdapterDns(1, "Ethernet", "ipv4", True, True, ("192.0.2.1",))
+    backup = DnsBackup(tmp_path / "dns_backup.json")
+    backup.save_if_absent([original])
+    configurator = _FlakyConfigurator([original], failures=2)
+    configurator.set_servers(1, "ipv4", ("127.0.0.1",))
+    sleeps: list[float] = []
+    assert dns_restore(configurator, backup, sleep=sleeps.append) == 1
+    assert sleeps == [2.0, 2.0]  # two failures, two short pauses, then it worked
+    assert configurator.adapters()[0].servers == ("192.0.2.1",)
+
+
+def test_dns_restore_gives_up_after_four_attempts_and_the_command_explains_the_manual_fix(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ogk_agent.service.dns_tools.time.sleep", lambda _seconds: None)
+    original = AdapterDns(1, "Ethernet", "ipv4", True, True, ("192.0.2.1",))
+    backup = DnsBackup(tmp_path / "dns_backup.json")
+    backup.save_if_absent([original])
+    configurator = _FlakyConfigurator([original], failures=99)
+    code = entry._run_dns_command(
+        "dns-restore", "win32", dns_configurator=configurator, dns_backup=backup, doh_blocker=None, port_probe=None
+    )
+    assert code == 1
+    err = capsys.readouterr().err
+    assert "dns_restore_failed" in err
+    assert "netsh interface ipv4 delete dnsservers" in err  # the way out that needs no OGK code
