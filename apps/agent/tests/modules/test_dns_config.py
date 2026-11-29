@@ -11,7 +11,7 @@ from threading import Barrier
 import pytest
 from ogk_agent.modules import dns_config
 from ogk_agent.modules.base import HealthReport
-from ogk_agent.modules.dns_config import DnsBackup, DnsBackupError, DnsConfigModule, select_upstreams
+from ogk_agent.modules.dns_config import DnsBackup, DnsBackupError, DnsConfigModule, restore_adapters, select_upstreams
 from ogk_agent.platform.fake.dns_config import FakeDnsConfigurator
 from ogk_agent.platform.ports import AdapterDns
 from ogk_agent.service.event_bus import EventBus
@@ -157,7 +157,9 @@ async def test_f2_3_reapply_restores_loopback(tmp_path: Path) -> None:
         assert (await module.health()).ok
         assert upstream == [["192.0.2.53"], ["198.51.100.53"]]
         assert fake.calls.count(("flush",)) == 2
-        assert len(json.loads((tmp_path / "dns_backup.json").read_bytes())) == 1
+        # The adapter that appeared later is backed up too, with its ORIGINAL settings.
+        saved = json.loads((tmp_path / "dns_backup.json").read_bytes())
+        assert [(entry["index"], entry["servers"]) for entry in saved] == [(1, ["192.0.2.53"]), (2, ["198.51.100.53"])]
     finally:
         await module.stop()
 
@@ -215,3 +217,126 @@ async def test_f2_3_down_adapter_untouched(tmp_path: Path) -> None:
     assert fake.adapters()[1] == down
     assert (await module.health()).ok
     assert not any(call[:2] == ("set_servers", 2) for call in fake.calls)
+
+
+def saved_file(path: Path) -> list[dict[str, object]]:
+    return json.loads((path / "dns_backup.json").read_bytes())
+
+
+@pytest.mark.parametrize(
+    ("family", "servers"),
+    [
+        ("ipv4", ("127.0.0.1",)),
+        ("ipv4", ("127.0.0.53",)),
+        ("ipv6", ("::1",)),
+        ("ipv6", ("::ffff:127.0.0.1",)),
+        ("ipv4", ("127.0.0.1", "::1")),
+    ],
+)
+def test_f2_3_backup_never_stores_loopback_as_the_original(
+    tmp_path: Path, family: str, servers: tuple[str, ...]
+) -> None:
+    """An adapter already on loopback must come back from DHCP, never go back to loopback."""
+    poisoned = AdapterDns(4, "Left on loopback", family, True, False, servers)  # type: ignore[arg-type]
+    DnsBackup(tmp_path / "dns_backup.json").save_if_absent([poisoned])
+    assert saved_file(tmp_path) == [
+        {"index": 4, "alias": "Left on loopback", "family": family, "dhcp": True, "servers": []}
+    ]
+
+
+def test_f2_3_backup_keeps_real_servers_next_to_a_loopback_one(tmp_path: Path) -> None:
+    mixed = AdapterDns(4, "Mixed", "ipv4", True, False, ("127.0.0.1", "198.51.100.53"))
+    DnsBackup(tmp_path / "dns_backup.json").save_if_absent([mixed])
+    assert saved_file(tmp_path)[0]["servers"] == ["198.51.100.53"]
+    assert saved_file(tmp_path)[0]["dhcp"] is False
+
+
+def test_f2_3_restore_resets_a_poisoned_backup_entry_instead_of_setting_loopback(tmp_path: Path) -> None:
+    """A backup file written by an older build may already hold loopback: do not copy it back."""
+    path = tmp_path / "dns_backup.json"
+    path.write_text(
+        '[{"index":1,"alias":"LAN","family":"ipv4","dhcp":false,"servers":["127.0.0.1"]},'
+        '{"index":1,"alias":"LAN","family":"ipv6","dhcp":false,"servers":["::1"]}]',
+        encoding="utf-8",
+    )
+    fake = FakeDnsConfigurator([DHCP, replace(IPV6, servers=("::1",))])
+    fake.set_servers(1, "ipv4", LOOPBACK)
+    fake.calls.clear()
+    assert restore_adapters(fake, DnsBackup(path)) == 2
+    assert not [call for call in fake.calls if call[0] == "set_servers"]
+    assert ("reset_to_dhcp", 1, "ipv4") in fake.calls
+    assert ("reset_to_dhcp", 1, "ipv6") in fake.calls
+    assert all(adapter.servers not in (LOOPBACK, ("::1",)) for adapter in fake.adapters())
+
+
+def test_f2_3_add_missing_appends_only_new_adapters_and_never_edits_old_ones(tmp_path: Path) -> None:
+    backup = DnsBackup(tmp_path / "dns_backup.json")
+    backup.save_if_absent([DHCP])
+    first = saved_file(tmp_path)
+    changed_dhcp = replace(DHCP, dhcp=False, servers=("127.0.0.1",))  # same key, different content
+    assert backup.add_missing([changed_dhcp, STATIC]) == 1
+    assert saved_file(tmp_path) == [
+        *first,
+        {"index": 2, "alias": "Wi-Fi", "family": "ipv4", "dhcp": False, "servers": ["198.51.100.53"]},
+    ]
+    before = backup.path.read_bytes()
+    assert backup.add_missing([DHCP, STATIC]) == 0
+    assert backup.path.read_bytes() == before
+
+
+def test_f2_3_add_missing_applies_the_loopback_rule(tmp_path: Path) -> None:
+    backup = DnsBackup(tmp_path / "dns_backup.json")
+    backup.save_if_absent([DHCP])
+    backup.add_missing([replace(STATIC, servers=("127.0.0.1",))])
+    assert saved_file(tmp_path)[1]["dhcp"] is True
+    assert saved_file(tmp_path)[1]["servers"] == []
+
+
+def test_f2_3_add_missing_refuses_a_corrupt_file_and_leaves_it_alone(tmp_path: Path) -> None:
+    path = tmp_path / "dns_backup.json"
+    path.write_bytes(b"[{}]")
+    with pytest.raises(DnsBackupError, match="dns_backup_corrupt"):
+        DnsBackup(path).add_missing([STATIC])
+    assert path.read_bytes() == b"[{}]"
+
+
+def test_f2_3_add_missing_keeps_the_old_file_when_the_write_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backup = DnsBackup(tmp_path / "dns_backup.json")
+    backup.save_if_absent([DHCP])
+    before = backup.path.read_bytes()
+
+    def fail(_source: Path, _destination: Path) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(dns_config, "replace_with_retry", fail)
+    with pytest.raises(OSError, match="disk full"):
+        backup.add_missing([STATIC])
+    assert backup.path.read_bytes() == before
+    assert [item.name for item in tmp_path.iterdir()] == ["dns_backup.json"]
+
+
+async def test_f2_3_adapter_added_later_is_backed_up_with_its_original_settings_and_restored(tmp_path: Path) -> None:
+    """A VPN or USB adapter that appears after the first snapshot must not stay on loopback forever."""
+    fake = FakeDnsConfigurator([DHCP])
+    module = module_for(tmp_path, fake)
+    await module.reconcile_once()
+    vpn = AdapterDns(9, "VPN", "ipv4", True, False, ("203.0.113.9",))
+    fake.add_adapter(vpn)
+    await module.reconcile_once()
+    assert fake.adapters()[1].servers == LOOPBACK
+    assert [(e["index"], e["servers"]) for e in saved_file(tmp_path)] == [(1, ["192.0.2.53"]), (9, ["203.0.113.9"])]
+    assert module.restore() == 2
+    assert fake.adapters() == [DHCP, vpn]
+
+
+async def test_f2_3_adapter_already_in_the_backup_is_not_touched_again(tmp_path: Path) -> None:
+    fake = FakeDnsConfigurator([DHCP])
+    module = module_for(tmp_path, fake)
+    await module.reconcile_once()
+    first = (tmp_path / "dns_backup.json").read_bytes()
+    fake.reset_to_dhcp(1, "ipv4")  # a DHCP renewal puts the adapter back on a changed lease
+    fake.add_adapter(replace(DHCP, servers=("192.0.2.99",)))
+    await module.reconcile_once()
+    assert (tmp_path / "dns_backup.json").read_bytes() == first

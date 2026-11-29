@@ -47,6 +47,41 @@ class _SavedAdapter(BaseModel):
 _BACKUP_FORMAT = TypeAdapter(list[_SavedAdapter])
 
 
+def _ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """Compare IPv6 addresses without a zone ID and unwrap mapped IPv4 addresses."""
+    address = ipaddress.ip_address(value.partition("%")[0])
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return address.ipv4_mapped
+    return address
+
+
+def _is_loopback(value: str) -> bool:
+    """Say whether a server is our own proxy address (127.x, ::1); unreadable text is not."""
+    try:
+        return _ip(value).is_loopback
+    except ValueError:
+        return False
+
+
+def _original_of(adapter: AdapterDns) -> _SavedAdapter:
+    """Describe what restore must give back, never loopback.
+
+    Loopback is what OGK itself writes. If it ever ended up in the backup, a restore would
+    copy it back and leave the machine pointing at a proxy that is not running. An adapter
+    that shows only loopback is therefore stored as "back to DHCP", which a reset can always
+    do. Real servers listed next to a loopback one are kept.
+    """
+    real = tuple(server for server in adapter.servers if not _is_loopback(server))
+    only_loopback = bool(adapter.servers) and not real
+    return _SavedAdapter(
+        index=adapter.index,
+        alias=adapter.alias,
+        family=adapter.family,
+        dhcp=adapter.dhcp or only_loopback,
+        servers=real,
+    )
+
+
 class DnsBackup:
     """Publish the whole backup at once so restore can never read a partial file."""
 
@@ -57,23 +92,46 @@ class DnsBackup:
         """Keep the first snapshot, including when another writer wins the race."""
         if self.load() is not None:
             return
-        saved = [
-            _SavedAdapter(index=a.index, alias=a.alias, family=a.family, dhcp=a.dhcp, servers=a.servers)
-            for a in adapters
-        ]
+        saved = [_original_of(adapter) for adapter in adapters]
         with TemporaryDirectory(prefix=".dns-backup-", dir=self.path.parent) as directory:
-            staging = Path(directory) / "staging"
-            ready = Path(directory) / "ready"
-            with staging.open("wb") as file:
-                file.write(_BACKUP_FORMAT.dump_json(saved))
-                file.flush()
-                os.fsync(file.fileno())
-            replace_with_retry(staging, ready)
+            ready = self._stage(saved, Path(directory))
             # A hard link publishes the finished file only if the destination is still free.
             try:
                 self.path.hardlink_to(ready)
             except FileExistsError:
                 self.load()
+
+    def add_missing(self, adapters: Sequence[AdapterDns]) -> int:
+        """Append adapters that appeared after the first snapshot; return how many were added.
+
+        An adapter plugged in later (USB network card, VPN) is about to be pointed at loopback
+        like the others, so its original settings must be saved first, or "restore" would
+        skip it and leave it on loopback. Entries already in the file are never changed: the
+        first snapshot is the truth about the machine before OGK touched it. Only one writer
+        (the DNS module) calls this, so a plain atomic replace is enough here.
+        """
+        saved = self.load() or []
+        known = {(entry.index, entry.alias, entry.family) for entry in saved}
+        added = [
+            _original_of(adapter) for adapter in adapters if (adapter.index, adapter.alias, adapter.family) not in known
+        ]
+        if not added:
+            return 0
+        with TemporaryDirectory(prefix=".dns-backup-", dir=self.path.parent) as directory:
+            replace_with_retry(self._stage([*saved, *added], Path(directory)), self.path)
+        return len(added)
+
+    @staticmethod
+    def _stage(saved: Sequence[_SavedAdapter], directory: Path) -> Path:
+        """Write the whole file somewhere private first, so readers never see half of it."""
+        staging = directory / "staging"
+        ready = directory / "ready"
+        with staging.open("wb") as file:
+            file.write(_BACKUP_FORMAT.dump_json(list(saved)))
+            file.flush()
+            os.fsync(file.fileno())
+        replace_with_retry(staging, ready)
+        return ready
 
     def load(self) -> list[_SavedAdapter] | None:
         """Treat a missing file as no backup and report malformed or unreadable data."""
@@ -103,13 +161,15 @@ def restore_adapters(configurator: SystemDnsConfigurator, backup: DnsBackup) -> 
             if (entry.index, entry.alias, entry.family) not in current:
                 skipped += 1
                 continue
-            if entry.dhcp or not entry.servers:
+            # A saved loopback address (an older build or a damaged file) is never copied back.
+            usable = tuple(server for server in entry.servers if not _is_loopback(server))
+            if entry.dhcp or not usable:
                 # "Nothing configured" (an empty list set by hand, typical for a VPN adapter) is
                 # restored by a reset too: setting an empty list is not possible, and skipping it
                 # would leave the adapter on loopback with no guard behind it (seen on Windows 10).
                 configurator.reset_to_dhcp(entry.index, entry.family)
             else:
-                configurator.set_servers(entry.index, entry.family, entry.servers)
+                configurator.set_servers(entry.index, entry.family, usable)
             restored += 1
     finally:
         configurator.flush()
@@ -126,14 +186,6 @@ def _local_addresses() -> list[str]:
         for address in addresses
         if address.family in (socket.AF_INET, socket.AF_INET6)
     ]
-
-
-def _ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
-    """Compare IPv6 addresses without a zone ID and unwrap mapped IPv4 addresses."""
-    address = ipaddress.ip_address(value.partition("%")[0])
-    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
-        return address.ipv4_mapped
-    return address
 
 
 def _remote_addresses(values: Iterable[str], own_addresses: Iterable[str]) -> list[str]:
@@ -256,6 +308,8 @@ class DnsConfigModule(Module):
         changes = self._changes(adapters)
         if changes:
             self.backup.save_if_absent(adapters)
+            # Also covers an adapter that appeared after the first snapshot (VPN, USB card).
+            self.backup.add_missing(changes)
         else:
             self.backup.load()
         return changes, select_upstreams(self.configurator)
