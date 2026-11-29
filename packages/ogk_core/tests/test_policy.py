@@ -1,11 +1,15 @@
-from dataclasses import FrozenInstanceError, replace
+from collections.abc import Callable
+from dataclasses import FrozenInstanceError, asdict, replace
 from datetime import UTC, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 from ogk_core.domain import policy
 from ogk_core.domain.policy import Decision, Rule, Verdict
 from ogk_core.domain.schedule import Schedule
+from ogk_core.i18n.translator import Translator, render_decision
 
 
 @pytest.mark.parametrize("reason", ["", " \t"])
@@ -41,15 +45,22 @@ def test_f2_1_renamed_exe_matched_by_hash():
     assert app_rule(sha256="A" * 64).matches(process)
 
 
-def test_f2_1_name_rule_used_when_hash_unknown():
-    process = policy.ProcessInfo("NOTES.EXE", None)
-    assert app_rule().matches(process)
-    assert not app_rule(sha256="a" * 64).matches(process)
-
-
-def test_f2_1_rule_with_hash_ignores_name_when_hash_differs():
-    process = policy.ProcessInfo("notes.exe", "b" * 64)
-    assert not app_rule(sha256="a" * 64).matches(process)
+@pytest.mark.parametrize("verdict", [Verdict.BLOCK, Verdict.LIMIT, Verdict.ALLOW])
+def test_f2_1_hash_rule_uses_name_only_for_restrictions_when_hash_unknown(
+    make_policy: Callable[..., policy.Policy], verdict: Verdict
+) -> None:
+    """A missing hash can trigger a restriction by name but cannot grant an exception."""
+    rule = app_rule(sha256="a" * 64, verdict=verdict)
+    configured = make_policy(app_rules=(rule,))
+    unmatched = Decision(Verdict.ALLOW, "no_rule", "Policy parent", "policy-1")
+    pending = configured.evaluate_app(policy.ProcessInfo("NOTES.EXE", None))
+    assert configured.evaluate_app(policy.ProcessInfo("notes.exe", "b" * 64)) == unmatched
+    assert configured.evaluate_app(policy.ProcessInfo("other.exe", None)) == unmatched
+    if verdict is Verdict.ALLOW:
+        assert pending == unmatched
+    else:
+        reason = "app_blocked" if verdict is Verdict.BLOCK else "budget_limited"
+        assert pending == Decision(verdict, reason, "Rule parent", "policy-1", "tools")
 
 
 def test_f2_3_domain_rule_matches_subdomain_not_lookalike():
@@ -202,7 +213,7 @@ def test_f1_6_budget_exhausted_blocks_only_that_category(make_policy):
         domain_rules=(domain_rule("game.example", verdict=Verdict.LIMIT),),
     )
     budgets = Budgets(games=0, education=None)
-    expected = Decision(Verdict.BLOCK, "budget_exhausted", "Policy parent", "policy-1", "games")
+    expected = Decision(Verdict.BLOCK, "budget_exhausted", "Policy parent", "policy-1", "games", minutes=45)
     assert configured.evaluate_app(policy.ProcessInfo("game.exe", None), budgets) == expected
     assert configured.evaluate_domain("game.example", budgets) == expected
     assert configured.evaluate_app(policy.ProcessInfo("learn.exe", None), budgets).verdict is Verdict.ALLOW
@@ -334,3 +345,155 @@ def test_safe_default_policy_keeps_content_settings_without_time_locks(tz: ZoneI
         local = default.local(datetime(2028, 2, day, 12, tzinfo=UTC))
         assert default.schedule_for(local) == Schedule.all_open()
         assert default.quota_sec_for(local) == 86400
+
+
+def test_safe_default_blocks_only_valid_catalog_suffixes() -> None:
+    """A bad catalog entry should never prevent the valid entries from protecting the child."""
+    default = policy.safe_default_policy(
+        child_id="child-1",
+        now=datetime(2026, 11, 29, tzinfo=UTC),
+        block_suffixes=[
+            "adult-site.example",
+            "https://bad.example",
+            "UPPER.example",
+            "empty..example",
+            "-bad.example",
+            "trailing.example.",
+            "line-break.example\n",
+            "a" * 64 + ".example",
+            ("a" * 63 + ".") * 4 + "example",
+        ],
+    )
+    assert default.domain_rules == (
+        policy.DomainRule("domain:adult-site.example", "adult", Verdict.BLOCK, "OGK", "adult-site.example"),
+    )
+    trie = default.domain_trie()
+    for name in ("adult-site.example", "www.adult-site.example"):
+        assert trie.longest_match(name) == {
+            "verdict": "block",
+            "category": "adult",
+            "set_by": "OGK",
+            "reason_code": "domain_blocked",
+        }
+    assert trie.longest_match("other.example") is None
+
+
+def test_f1_6_limit_is_an_allow_exception_until_exhausted(make_policy: Callable[..., policy.Policy]) -> None:
+    """A more specific limited site stays open while its own budget has time."""
+    configured = make_policy(
+        domain_rules=(
+            domain_rule("game.example"),
+            domain_rule("club.game.example", verdict=Verdict.LIMIT),
+        ),
+    )
+    query = "www.club.game.example"
+    assert configured.domain_trie().longest_match(query)["verdict"] == "allow"
+    assert configured.domain_trie(frozenset({"games"})).longest_match(query)["reason_code"] == "budget_exhausted"
+
+
+_CATEGORIES = ("games", "education", "social")
+
+
+@st.composite
+def nested_rules(draw: st.DrawFn) -> list[tuple[str, Verdict, str]]:
+    """Generate a parent and two descendants that can receive repeated, conflicting rules."""
+    labels = draw(st.lists(st.text("abcd", min_size=1, max_size=6), min_size=3, max_size=3))
+    # Add labels on the left so that the earlier domains are parents of the later ones.
+    suffixes = [".".join([*reversed(labels[:depth]), "example"]) for depth in range(1, 4)]
+    verdicts = st.sampled_from(list(Verdict))
+    categories = st.sampled_from(_CATEGORIES)
+    rules = [(suffix, draw(verdicts), draw(categories)) for suffix in suffixes]
+    rules += draw(st.lists(st.tuples(st.sampled_from(suffixes), verdicts, categories), min_size=1, max_size=5))
+    return list(draw(st.permutations(rules)))
+
+
+@given(
+    rules=nested_rules(),
+    exhausted=st.frozensets(st.sampled_from(_CATEGORIES)),
+    blocked=st.frozensets(st.sampled_from(_CATEGORIES)),
+)
+@example(
+    rules=[("base.example", Verdict.BLOCK, "social"), ("club.base.example", Verdict.LIMIT, "games")],
+    exhausted=frozenset(),
+    blocked=frozenset(),
+)
+def test_dns_trie_and_domain_evaluation_agree(
+    rules: list[tuple[str, Verdict, str]], exhausted: frozenset[str], blocked: frozenset[str]
+) -> None:
+    """Compare DNS answers with policy decisions for the same rules and exhausted categories."""
+    configured = replace(
+        policy.safe_default_policy(child_id="child-1", now=datetime(2026, 11, 29, tzinfo=UTC)),
+        domain_rules=tuple(
+            domain_rule(suffix, verdict=verdict, category=category) for suffix, verdict, category in rules
+        ),
+        budgets=dict.fromkeys(_CATEGORIES, 45),
+        category_verdicts=dict.fromkeys(blocked, Verdict.BLOCK),
+    )
+    budgets = Budgets(**dict.fromkeys(exhausted, 0))
+    trie = configured.domain_trie(exhausted)
+    for suffix in {suffix for suffix, _, _ in rules} | {"unrelated.example"}:
+        for query in (suffix, "WWW." + suffix.upper() + "."):
+            entry = trie.longest_match(query)
+            assert (entry is not None and entry["verdict"] == "block") == (
+                configured.evaluate_domain(query, budgets).verdict is Verdict.BLOCK
+            )
+
+
+def test_limit_app_and_domain_follow_category_block(make_policy: Callable[..., policy.Policy]) -> None:
+    """A category block takes effect even when a limited app or site still has time."""
+    configured = make_policy(
+        app_rules=(app_rule(verdict=Verdict.LIMIT, category="games"),),
+        domain_rules=(domain_rule("game.example", verdict=Verdict.LIMIT),),
+        category_verdicts={"games": Verdict.BLOCK},
+    )
+    budgets = Budgets(games=24)
+    expected = Decision(Verdict.BLOCK, "category_blocked", "Policy parent", "policy-1", "games")
+    assert configured.evaluate_app(policy.ProcessInfo("notes.exe", None), budgets) == expected
+    assert configured.evaluate_domain("game.example", budgets) == expected
+
+
+@pytest.mark.parametrize("locale", ["en", "vi"])
+@pytest.mark.parametrize(
+    ("reason", "kind", "subject"),
+    [
+        ("app_blocked", "app", "blocked.exe"),
+        ("app_allowed", "app", "allowed.exe"),
+        ("domain_blocked", "domain", "blocked.example"),
+        ("domain_allowed", "domain", "allowed.example"),
+        ("budget_limited", "app", "limited.exe"),
+        ("budget_exhausted", "app", "exhausted.exe"),
+        ("category_blocked", "domain", "category.example"),
+        ("no_rule", "domain", "unknown.example"),
+    ],
+)
+def test_nt4_policy_reasons_render_in_both_locales(
+    make_policy: Callable[..., policy.Policy], locale: str, reason: str, kind: str, subject: str
+) -> None:
+    """Render actual policy decisions so missing keys and missing parameters both fail."""
+    configured = make_policy(
+        app_rules=(
+            app_rule(exe_name="blocked.exe", category="games"),
+            app_rule(exe_name="allowed.exe", verdict=Verdict.ALLOW, category="education"),
+            app_rule(exe_name="limited.exe", verdict=Verdict.LIMIT, category="games"),
+            app_rule(exe_name="exhausted.exe", verdict=Verdict.LIMIT, category="social"),
+        ),
+        domain_rules=(
+            domain_rule("blocked.example"),
+            domain_rule("allowed.example", verdict=Verdict.ALLOW),
+            domain_rule("category.example", verdict=Verdict.LIMIT, category="adult"),
+        ),
+        budgets={"games": 45, "social": 30},
+        category_verdicts={"adult": Verdict.BLOCK},
+    )
+    budgets = Budgets(games=24, social=0)
+    if kind == "app":
+        decision = configured.evaluate_app(policy.ProcessInfo(subject, None), budgets)
+    else:
+        decision = configured.evaluate_domain(subject, budgets)
+    assert decision.reason_code == reason
+    translator = Translator(locale=locale)
+    title, body = render_decision(translator, {"kind": kind, "subject": subject, **asdict(decision)})
+    assert subject in title
+    assert body and not translator.missing
+    if reason == "budget_exhausted":
+        assert "30" in body

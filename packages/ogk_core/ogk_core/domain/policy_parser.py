@@ -10,7 +10,16 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
 
-from ogk_core.domain.policy import DEFAULT_RULE_REGISTRY, AppRule, DomainRule, Policy, ProcessInfo, Verdict
+from ogk_core.domain.policy import (
+    DEFAULT_RULE_REGISTRY,
+    HOSTNAME_MAX_LENGTH,
+    HOSTNAME_PATTERN,
+    AppRule,
+    DomainRule,
+    Policy,
+    ProcessInfo,
+    Verdict,
+)
 from ogk_core.domain.schedule import B64_LENGTH, MINUTES_PER_DAY, Schedule
 from ogk_core.protocol import canonical
 
@@ -21,8 +30,7 @@ Quota = Annotated[int, Field(ge=0, le=MINUTES_PER_DAY)]
 EncodedSchedule = Annotated[str, Field(min_length=B64_LENGTH, max_length=B64_LENGTH)]
 Hash = Annotated[str, Field(pattern=r"^[0-9a-fA-F]{64}$"), AfterValidator(str.lower)]
 VerdictText = Literal["allow", "block", "limit"]
-HOST_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
-Hostname = Annotated[str, Field(min_length=1, max_length=253, pattern=rf"^{HOST_LABEL}(?:\.{HOST_LABEL})*$")]
+Hostname = Annotated[str, Field(min_length=1, max_length=HOSTNAME_MAX_LENGTH, pattern=HOSTNAME_PATTERN)]
 
 
 class _WireModel(BaseModel):
@@ -42,7 +50,7 @@ class _ScheduleData(_WireModel):
 
 class _BudgetData(_WireModel):
     category: Category
-    minutes: int | None
+    minutes: Quota | None
 
 
 class _AppData(_WireModel):
@@ -93,6 +101,14 @@ class _PolicyBody(_WireModel):
     category_verdicts: dict[Category, VerdictText]
     safesearch: Literal["off", "moderate", "strict"]
     set_by: _SetByData
+
+    @field_validator("budgets")
+    @classmethod
+    def _unique_budget_categories(cls, budgets: list[_BudgetData]) -> list[_BudgetData]:
+        """Reject competing limits so the order of entries cannot decide a child's allowance."""
+        if len({budget.category for budget in budgets}) != len(budgets):
+            raise ValueError("each category must have at most one budget")
+        return budgets
 
 
 class PolicyParseError(ValueError):

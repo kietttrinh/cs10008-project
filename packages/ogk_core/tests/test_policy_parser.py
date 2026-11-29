@@ -1,11 +1,12 @@
 from base64 import b64encode
 from datetime import UTC, datetime
+from typing import Any
 
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 from ogk_core.domain import policy_parser as parser
-from ogk_core.domain.policy import Decision, ProcessInfo, Verdict
+from ogk_core.domain.policy import Decision, Policy, ProcessInfo, Verdict
 from ogk_core.domain.schedule import Schedule
 
 
@@ -129,6 +130,10 @@ def test_f4_3_parse_rejects_unknown_key():
         ),
         pytest.param(("budgets", 0, "category"), "1games", id="invalid-budget-category"),
         pytest.param(("budgets", 0, "minutes"), 45.0, id="float-budget"),
+        pytest.param(("budgets", 0, "minutes"), True, id="boolean-budget"),
+        pytest.param(("budgets", 0, "minutes"), -1, id="negative-budget"),
+        pytest.param(("budgets", 0, "minutes"), 1441, id="budget-exceeds-day"),
+        pytest.param(("budgets", 1, "category"), "games", id="duplicate-budget-category"),
         pytest.param(("apps", 0, "category"), "Tools", id="uppercase-category"),
         pytest.param(("apps", 0, "name"), "bin/notes.exe", id="executable-path"),
         pytest.param(("domains", 0, "category"), "a" * 33, id="long-category"),
@@ -140,6 +145,7 @@ def test_f4_3_parse_rejects_unknown_key():
         pytest.param(("domains", 0, "suffix"), "GAME.example", id="uppercase-suffix"),
         pytest.param(("domains", 0, "suffix"), ".game.example", id="leading-dot"),
         pytest.param(("domains", 0, "suffix"), "game.example.", id="trailing-dot"),
+        pytest.param(("domains", 0, "suffix"), "game.example\n", id="trailing-newline"),
         pytest.param(("domains", 0, "suffix"), "game..example", id="empty-label"),
         pytest.param(("domains", 0, "suffix"), "-game.example", id="leading-hyphen"),
         pytest.param(("domains", 0, "suffix"), "game-.example", id="trailing-hyphen"),
@@ -239,3 +245,24 @@ def test_valid_policies_always_explain_restrictive_decisions(body):
             if decision.verdict in (Verdict.BLOCK, Verdict.LIMIT):
                 assert decision.reason_code.strip()
                 assert decision.set_by.strip()
+
+
+_json_values = st.recursive(
+    st.none() | st.booleans() | st.integers() | st.floats(allow_nan=False, allow_infinity=False) | st.text(),
+    lambda items: st.lists(items, max_size=5) | st.dictionaries(st.text(), items, max_size=5),
+    max_leaves=20,
+)
+
+
+@given(
+    body=st.dictionaries(st.text(), _json_values, max_size=20)
+    | st.tuples(st.sampled_from(tuple(policy_body())), _json_values).map(lambda field: policy_body() | dict([field]))
+)
+def test_arbitrary_json_policy_bodies_only_raise_parse_errors(body: dict[str, Any]) -> None:
+    """Include almost-valid bodies so validation also reaches individual policy fields."""
+    try:
+        result = parser.parse_policy_body(body)
+    except parser.PolicyParseError as exc:
+        assert exc.code == "malformed"
+    else:
+        assert isinstance(result, Policy)
