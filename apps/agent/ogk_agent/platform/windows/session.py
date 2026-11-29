@@ -12,7 +12,7 @@ from __future__ import annotations
 import pywintypes
 import win32ts
 
-from ogk_agent.platform.session_events import SessionInfo, normalise_session_id
+from ogk_agent.platform.session_signals import SessionInfo, normalise_session_id
 
 __all__ = ["SessionInfo", "WtsSessionInfo"]
 

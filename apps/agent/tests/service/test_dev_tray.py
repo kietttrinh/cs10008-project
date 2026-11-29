@@ -2,7 +2,7 @@
 
 import pytest
 from ogk_agent.platform.fake.session import FakeSessionInfo
-from ogk_agent.service.bus_events import (
+from ogk_agent.service.bus_messages import (
     GraceStarted,
     LockRequested,
     OfflineModeChanged,
@@ -58,7 +58,7 @@ async def test_console_activity_reports_idle_and_desktop_transitions() -> None:
     import os
 
     from ogk_agent.platform.fake.lock import FakeLocker
-    from ogk_agent.service.bus_events import PowerEvent, SessionChanged, UserInput
+    from ogk_agent.service.bus_messages import PowerEvent, SessionChanged, UserInput
     from ogk_agent.service.dev_tray import DevTrayStandIn
 
     bus = EventBus()

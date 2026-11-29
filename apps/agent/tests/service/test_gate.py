@@ -7,7 +7,7 @@ again whenever the tray disconnects.
 
 from __future__ import annotations
 
-from ogk_agent.service.bus_events import TrayConnected, TrayLost
+from ogk_agent.service.bus_messages import TrayConnected, TrayLost
 from ogk_agent.service.event_bus import EventBus
 from ogk_agent.service.gate import EnforcementGate
 
@@ -122,7 +122,7 @@ async def test_nt1_old_tray_cannot_enforce_after_console_switch() -> None:
 async def test_nt1_gate_closes_only_when_the_tray_session_leaves() -> None:
     """A logoff of ANOTHER account must not close the gate; the tray's own session leaving must."""
     from ogk_agent.platform.fake.session import FakeSessionInfo
-    from ogk_agent.service.bus_events import SessionChanged
+    from ogk_agent.service.bus_messages import SessionChanged
 
     bus = EventBus()
     gate = EnforcementGate(session_info=FakeSessionInfo(active=1))

@@ -134,8 +134,8 @@ def test_f4_6_windows_production_agent_starts_runtime_without_dev_tray(
 
 
 def test_f4_6_windows_svcotherex_acknowledges_power_when_host_is_stopping() -> None:
-    from ogk_agent.platform.session_events import PBT_APMSUSPEND
-    from ogk_agent.service.bus_events import PowerEvent
+    from ogk_agent.platform.session_signals import PBT_APMSUSPEND
+    from ogk_agent.service.bus_messages import PowerEvent
 
     events: list[object] = []
 

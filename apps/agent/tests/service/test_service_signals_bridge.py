@@ -20,11 +20,11 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
-from ogk_agent.platform import session_events as se
+from ogk_agent.platform import session_signals as se
 from ogk_agent.platform.fake.clock import FakeClock
 from ogk_agent.platform.fake.service_control import FakeServiceControl
 from ogk_agent.service.agent import build_agent
-from ogk_agent.service.bus_events import PowerEvent, SessionChanged
+from ogk_agent.service.bus_messages import PowerEvent, SessionChanged
 from ogk_agent.service.host import ServiceHost
 
 LIMIT = 5.0

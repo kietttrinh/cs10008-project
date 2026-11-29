@@ -8,8 +8,8 @@ from collections.abc import Callable
 from typing import Protocol
 
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
-from ogk_agent.platform.session_events import SessionInfo
-from ogk_agent.service.bus_events import (
+from ogk_agent.platform.session_signals import SessionInfo
+from ogk_agent.service.bus_messages import (
     GraceStarted,
     LockRequested,
     OfflineModeChanged,

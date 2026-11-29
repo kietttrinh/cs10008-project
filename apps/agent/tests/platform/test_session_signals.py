@@ -12,9 +12,9 @@ import os
 import sys
 
 import pytest
-from ogk_agent.platform import session_events as se
+from ogk_agent.platform import session_signals as se
 from ogk_agent.platform.fake.session import FakeSessionInfo
-from ogk_agent.service.bus_events import PowerEvent, SessionChanged
+from ogk_agent.service.bus_messages import PowerEvent, SessionChanged
 
 # ---------------------------------------------------------------- map_session_change
 

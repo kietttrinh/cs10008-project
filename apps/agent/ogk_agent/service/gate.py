@@ -12,8 +12,8 @@ from __future__ import annotations
 
 import weakref
 
-from ogk_agent.platform.session_events import SessionInfo
-from ogk_agent.service.bus_events import SessionChanged, TrayConnected, TrayLost
+from ogk_agent.platform.session_signals import SessionInfo
+from ogk_agent.service.bus_messages import SessionChanged, TrayConnected, TrayLost
 from ogk_agent.service.event_bus import EventBus
 
 

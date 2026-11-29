@@ -18,7 +18,7 @@ How a failure reaches the SCM recovery actions: see `SvcRun`.
 
 Session and power events (T-021): `GetAcceptedControls` asks the SCM for them and
 `SvcOtherEx` receives them on the control-handler thread. All the decisions (which
-number means what, how to read the session id) are in `platform/session_events.py`.
+number means what, how to read the session id) are in `platform/session_signals.py`.
 The service is registered as `python.exe -m ogk_agent.service` by
 `apps/agent/installer/dev/Install-OgkService.ps1` (LocalSystem account); pywin32's own
 `install` (pythonservice.exe) fails with error 1053 inside a uv virtual environment.
@@ -34,7 +34,7 @@ import servicemanager
 import win32service
 import win32serviceutil
 
-from ogk_agent.platform.session_events import event_from_control
+from ogk_agent.platform.session_signals import event_from_control
 from ogk_agent.service.agent import Agent, build_production_agent
 from ogk_agent.service.host import ServiceHost, ServiceState
 from ogk_agent.service.identity import SERVICE_NAME, safe_service_texts

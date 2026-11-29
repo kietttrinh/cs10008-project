@@ -30,7 +30,7 @@ from ogk_agent.modules.base import AgentContext, Module
 from ogk_agent.modules.policy_engine import PolicyEngine
 from ogk_agent.modules.policy_verifier import PolicyVerifier
 from ogk_agent.modules.screen_time import ScreenTimeMeter
-from ogk_agent.platform.session_events import SessionInfo
+from ogk_agent.platform.session_signals import SessionInfo
 from ogk_agent.platform.system_clock import SystemClock
 from ogk_agent.service.config import AgentConfig, ConfigError, load_config
 from ogk_agent.service.event_bus import EventBus

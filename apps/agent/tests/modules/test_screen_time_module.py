@@ -13,7 +13,7 @@ from ogk_agent.modules import screen_time
 from ogk_agent.modules.base import AgentContext
 from ogk_agent.platform.fake.clock import FakeClock
 from ogk_agent.platform.fake.session import FakeSessionInfo
-from ogk_agent.service.bus_events import (
+from ogk_agent.service.bus_messages import (
     BudgetExhausted,
     BudgetsChanged,
     ClockTamperDetected,

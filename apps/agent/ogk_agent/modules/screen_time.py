@@ -19,8 +19,8 @@ from ogk_core.domain.policy import Policy
 from ogk_core.domain.screen_time import MeterOutput, Phase, UsageMeter
 
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
-from ogk_agent.platform.session_events import ActiveSessionFilter, SessionInfo
-from ogk_agent.service.bus_events import (
+from ogk_agent.platform.session_signals import ActiveSessionFilter, SessionInfo
+from ogk_agent.service.bus_messages import (
     BudgetExhausted,
     BudgetsChanged,
     ClockTamperDetected,

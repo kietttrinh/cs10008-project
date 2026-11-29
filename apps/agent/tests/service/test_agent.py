@@ -27,7 +27,7 @@ from ogk_agent.platform.fake.clock import FakeClock
 from ogk_agent.platform.fake.session import FakeSessionInfo
 from ogk_agent.platform.system_clock import SystemClock
 from ogk_agent.service.agent import Agent, ModuleFactory, build_agent
-from ogk_agent.service.bus_events import LockRequested, PolicyActivated, SessionChanged, TrayConnected, UserInput
+from ogk_agent.service.bus_messages import LockRequested, PolicyActivated, SessionChanged, TrayConnected, UserInput
 from ogk_agent.service.event_bus import EventBus
 from ogk_agent.service.status import read_status
 

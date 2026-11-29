@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from typing import Literal, Protocol
 
-from ogk_agent.service.bus_events import PowerEvent, SessionChanged
+from ogk_agent.service.bus_messages import PowerEvent, SessionChanged
 
 # ---- WTS_SESSION_* : the `event_type` of SERVICE_CONTROL_SESSIONCHANGE (wtsapi32.h)
 WTS_CONSOLE_CONNECT = 0x1
