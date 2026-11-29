@@ -7,13 +7,14 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
 from dnslib import DNSRecord
 from ogk_agent.modules.dns_guard.module import DnsGuard
 from ogk_agent.modules.dns_guard.pipeline import Verdict
 from ogk_agent.platform.fake.clock import FakeClock
 from ogk_agent.service.bus_events import BudgetsChanged, PolicyActivated
 from ogk_agent.service.event_bus import EventBus
-from ogk_core.domain.policy import DomainRule, Policy
+from ogk_core.domain.policy import DomainRule, Policy, safe_default_policy
 from ogk_core.domain.policy import Verdict as RuleVerdict
 from ogk_core.domain.policy_parser import parse_policy_body
 
@@ -46,6 +47,13 @@ def make_guard(tmp_path: Path, bus: EventBus, on_block: Callable[[str, Verdict],
         allowlist=("school.example",),
         on_block=on_block,
     )
+
+
+async def pipeline_answer(guard: DnsGuard, name: str) -> str:
+    """Send a DNS query through the whole filter chain without binding a socket."""
+    reply = await guard._pipeline.run(DNSRecord.question(name))
+    assert len(reply.rr) == 1
+    return str(reply.rr[0].rdata)
 
 
 async def test_f2_3_new_policy_blocks_domain_on_next_query(tmp_path: Path) -> None:
@@ -114,17 +122,12 @@ async def test_f1_6_budget_events_update_dns_answers_and_reason_without_socket(t
     guard = make_guard(tmp_path, bus, record)
     policy = make_policy(DomainRule("game", "games", RuleVerdict.LIMIT, "Parent", suffix="games.example"))
 
-    async def address(name: str) -> str:
-        reply = await guard._pipeline.run(DNSRecord.question(name))
-        assert len(reply.rr) == 1
-        return str(reply.rr[0].rdata)
-
     await bus.publish(BudgetsChanged(frozenset({"games"})))
     await bus.publish(PolicyActivated(policy))
-    assert await address("www.games.example") == BLOCK[0]
+    assert await pipeline_answer(guard, "www.games.example") == BLOCK[0]
     assert blocks == [Verdict(True, "budget_exhausted", "Parent")]
     await bus.publish(BudgetsChanged(frozenset()))
-    assert await address("www.games.example") == ALLOW[0]
+    assert await pipeline_answer(guard, "www.games.example") == ALLOW[0]
 
 
 async def test_f2_3_legacy_dns_trie_still_reports_its_category(tmp_path: Path) -> None:
@@ -138,3 +141,59 @@ async def test_f2_3_legacy_dns_trie_still_reports_its_category(tmp_path: Path) -
     reply = await guard._pipeline.run(DNSRecord.question("legacy.example"))
     assert [str(record.rdata) for record in reply.rr] == [BLOCK[0]]
     assert blocks == [Verdict(True, "games", "parent")]
+
+
+@pytest.mark.parametrize("unlimited", [{}, {"games": None}], ids=["removed-budget", "unlimited-budget"])
+async def test_f1_6_new_policy_ignores_old_exhaustion(tmp_path: Path, unlimited: dict[str, int | None]) -> None:
+    """Removing the daily limit must reopen the site even if an old event arrives again."""
+    bus = EventBus()
+    guard = make_guard(tmp_path, bus, lambda name, verdict: None)
+    limited = replace(
+        make_policy(DomainRule("game", "games", RuleVerdict.LIMIT, "Parent", suffix="games.example")),
+        version=41,
+    )
+    unrestricted = replace(limited, version=42, budgets=unlimited)
+    exhausted = BudgetsChanged(frozenset({"games"}))
+
+    await bus.publish(PolicyActivated(limited))
+    await bus.publish(exhausted)
+    assert await pipeline_answer(guard, "games.example") == BLOCK[0]
+
+    await bus.publish(PolicyActivated(unrestricted))
+    assert await pipeline_answer(guard, "games.example") == ALLOW[0]
+    await bus.publish(exhausted)
+    assert await pipeline_answer(guard, "games.example") == ALLOW[0]
+
+
+async def test_f2_3_out_of_order_activation_keeps_new_policy(tmp_path: Path) -> None:
+    """A late activation must leave the newest rules in place for future budget updates."""
+    bus = EventBus()
+    guard = make_guard(tmp_path, bus, lambda name, verdict: None)
+    rule = DomainRule("game", "games", RuleVerdict.LIMIT, "Parent", suffix="games.example")
+    newer = replace(make_policy(rule), version=43)
+    older = replace(newer, version=42, domain_rules=(replace(rule, verdict=RuleVerdict.BLOCK),))
+
+    await bus.publish(PolicyActivated(newer))
+    assert await pipeline_answer(guard, "games.example") == ALLOW[0]
+    await bus.publish(PolicyActivated(older))
+    assert await pipeline_answer(guard, "games.example") == ALLOW[0]
+    await bus.publish(BudgetsChanged(frozenset({"games"})))
+    assert await pipeline_answer(guard, "games.example") == BLOCK[0]
+    await bus.publish(BudgetsChanged(frozenset()))
+    assert await pipeline_answer(guard, "games.example") == ALLOW[0]
+
+    await bus.publish(PolicyActivated(replace(older, version=43)))
+    assert await pipeline_answer(guard, "games.example") == BLOCK[0]
+
+
+async def test_f2_3_late_safe_default_keeps_real_policy(tmp_path: Path) -> None:
+    """The start-up fallback must never replace a real policy that already reached DNS."""
+    bus = EventBus()
+    guard = make_guard(tmp_path, bus, lambda name, verdict: None)
+    real = make_policy(DomainRule("game", "games", RuleVerdict.BLOCK, "Parent", suffix="games.example"))
+    default = safe_default_policy(child_id=real.child_id, now=real.issued_at)
+
+    await bus.publish(PolicyActivated(real))
+    assert await pipeline_answer(guard, "games.example") == BLOCK[0]
+    await bus.publish(PolicyActivated(default))
+    assert await pipeline_answer(guard, "games.example") == BLOCK[0]

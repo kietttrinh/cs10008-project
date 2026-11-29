@@ -142,28 +142,32 @@ class DnsGuard(Module):
         self._lock = asyncio.Lock()
         self._ipv6_unavailable = False
         self._current_policy: Policy | None = None
+        self._applied_version = -1
         self._exhausted: frozenset[str] = frozenset()
         # The engine can publish the cached policy before the DNS listeners start.
         bus.subscribe(PolicyActivated, self._on_policy_activated)
         bus.subscribe(BudgetsChanged, self._on_budgets_changed)
 
     async def _on_policy_activated(self, event: PolicyActivated) -> None:
-        self._current_policy = event.policy
-        self._apply_current_policy()
+        # A slow subscriber can delay an older activation until after a newer one.
+        if event.policy.version >= self._applied_version:
+            self._apply_policy(event.policy)
 
     async def _on_budgets_changed(self, event: BudgetsChanged) -> None:
         # Remember this even if the policy has not arrived yet.
         self._exhausted = event.exhausted
-        self._apply_current_policy()
+        if self._current_policy is not None:
+            self._apply_policy(self._current_policy)
 
-    def _apply_current_policy(self) -> None:
+    def _apply_policy(self, policy: Policy) -> None:
         """Build a complete trie before swapping it in so a failed rebuild keeps DNS working."""
-        if self._current_policy is None:
-            return
         try:
-            self.apply_rules(self._current_policy.domain_trie(self._exhausted))
+            self.apply_rules(policy.domain_trie(self._exhausted))
         except Exception:
             log.error("dns_policy_update_failed")
+        else:
+            self._current_policy = policy
+            self._applied_version = policy.version
 
     async def start(self) -> None:
         """Open every listener; if any required one fails, close what was opened and raise."""
