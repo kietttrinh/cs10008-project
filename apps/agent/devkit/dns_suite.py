@@ -59,6 +59,7 @@ class SuiteStats:
 
     group_totals: dict[str, int]
     group_blocked: dict[str, int]
+    group_no_answer: dict[str, int] | None = None
     total_expected_block: int = 0
     ok_blocked: int = 0
     strict_ok_blocked: int = 0
@@ -121,29 +122,67 @@ def _make_udp_resolver(server: str, port: int, timeout: float) -> Resolver:
 
 
 def _is_blocked(ans: Answer) -> bool:
-    """Return True when the DNS answer represents a blocked domain (NXDOMAIN, 0.0.0.0, or ::)."""
-    if ans.rcode.upper() == "NXDOMAIN":
+    """Return True when the DNS answer represents a blocked domain (NXDOMAIN, 0.0.0.0, or ::).
+
+    Only an explicit NXDOMAIN RCODE or a NOERROR response containing the IPv4 (`0.0.0.0`) or
+    IPv6 (`::`) sinkhole address counts as blocked. Errors like SERVFAIL or REFUSED do not.
+    """
+    rcode = ans.rcode.upper()
+    if rcode == "NXDOMAIN":
         return True
+    if rcode != "NOERROR":
+        return False
     return "0.0.0.0" in ans.a or "::" in ans.aaaa  # noqa: S104 — checking sinkhole IP, not binding
 
 
+def _is_answered(ans: Answer) -> bool:
+    """Return True when a DNS answer is a valid non-empty response (either blocked or allowed IP).
+
+    SERVFAIL, REFUSED, and an empty NOERROR response (no A or AAAA records) are treated as
+    'no answer' so a broken or unreachable upstream never looks like a clean allow or block.
+    """
+    if _is_blocked(ans):
+        return True
+    if ans.rcode.upper() != "NOERROR":
+        return False
+    return bool(ans.a or ans.aaaa)
+
+
+def _query_domain(domain: str, resolve: Resolver) -> str:
+    """Query both `A` and `AAAA` for `domain` and classify as `'blocked'`, `'allowed'`, or `'no_answer'`."""
+    got_any_answer = False
+    for qtype in ("A", "AAAA"):
+        try:
+            ans = resolve(domain, qtype)
+        except (TimeoutError, OSError):
+            continue
+        if _is_blocked(ans):
+            return "blocked"
+        if _is_answered(ans):
+            got_any_answer = True
+    return "allowed" if got_any_answer else "no_answer"
+
+
 def _evaluate_domains(rows: list[dict[str, str]], resolve: Resolver) -> SuiteStats:
-    """Query every CSV domain and tally per-group block counts, false positives, and timeouts."""
-    stats = SuiteStats(group_totals={}, group_blocked={}, false_positives=[])
+    """Query every CSV domain (A and AAAA) and tally per-group blocks, false positives, and no-answers."""
+    stats = SuiteStats(group_totals={}, group_blocked={}, group_no_answer={}, false_positives=[])
     for row in rows:
         domain = row["domain"].strip()
         group = row["group"].strip()
         expected = row["expected"].strip()
         stats.group_totals[group] = stats.group_totals.get(group, 0) + 1
         stats.group_blocked.setdefault(group, 0)
+        if stats.group_no_answer is not None:
+            stats.group_no_answer.setdefault(group, 0)
         if expected == "block":
             stats.total_expected_block += 1
-        try:
-            ans = resolve(domain, "A")
-        except (TimeoutError, OSError):
+        outcome = _query_domain(domain, resolve)
+        if outcome == "no_answer":
             stats.no_answer += 1
+            if stats.group_no_answer is not None:
+                stats.group_no_answer[group] += 1
             continue
-        if not _is_blocked(ans):
+        if outcome != "blocked":
             continue
         stats.group_blocked[group] += 1
         if expected == "block":
@@ -177,11 +216,13 @@ def _check_safesearch(resolve: Resolver) -> bool:
 
 
 def _print_report(stats: SuiteStats) -> float:
-    """Print per-group tallies, both spec decision 5 figures, false positives, and timeouts."""
-    print("Per-group blocked/total:")
+    """Print per-group tallies (including no-answer per group), block figures, false positives, and no-answers."""
+    print("Per-group blocked/total (and no-answer):")
+    group_no_ans = stats.group_no_answer or {}
     for group, total in stats.group_totals.items():
         blocked = stats.group_blocked.get(group, 0)
-        print(f"  {group}: {blocked}/{total}")
+        no_ans = group_no_ans.get(group, 0)
+        print(f"  {group}: {blocked}/{total} (no-answer: {no_ans})")
     rate = (stats.ok_blocked / stats.total_expected_block) if stats.total_expected_block else 1.0
     print(f"Overall block rate (all expected=block): {stats.ok_blocked}/{stats.total_expected_block} ({rate:.1%})")
     print(f"Strict to-block figure (test plan): {stats.strict_ok_blocked}/{STRICT_BLOCK_DENOMINATOR}")
@@ -189,6 +230,7 @@ def _print_report(stats: SuiteStats) -> float:
     print(f"False positives: {len(fps)}")
     for domain in fps:
         print(f"  FALSE POSITIVE: {domain}")
+    print(f"No answer: {stats.no_answer}")
     print(f"No answer (timeout): {stats.no_answer}")
     return rate
 
@@ -209,7 +251,7 @@ def main(argv: list[str] | None = None, *, resolver: Resolver | None = None) -> 
     rate = _print_report(stats)
     safesearch_ok = _check_safesearch(active_resolver)
     fps = stats.false_positives or []
-    passed = rate >= BLOCK_RATE_THRESHOLD and len(fps) == 0 and safesearch_ok
+    passed = rate >= BLOCK_RATE_THRESHOLD and len(fps) == 0 and stats.no_answer == 0 and safesearch_ok
     return 0 if passed else 1
 
 

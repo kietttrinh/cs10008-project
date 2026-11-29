@@ -30,27 +30,46 @@ def _make_resolver(
     blocked_aaaa: set[str] | None = None,
     timeouts: set[str] | None = None,
     cnames: dict[str, str] | None = None,
+    overrides: dict[tuple[str, str], Answer | Exception] | None = None,
 ) -> Resolver:
-    """Build a fake resolver that answers from in-memory sets instead of the network."""
+    """Build a fake resolver that answers from in-memory sets instead of the network.
+
+    For type `A` queries, domains not in any special set return an allowed IPv4 address.
+    For type `AAAA` queries, domains not in `blocked_aaaa` or `nxdomain` return an allowed IPv6
+    address so that both `A` and `AAAA` have valid non-empty NOERROR answers unless overridden.
+    """
     blocked_a_set = blocked_a or set()
     nxdomain_set = nxdomain or set()
     blocked_aaaa_set = blocked_aaaa or set()
     timeout_set = timeouts or set()
     cname_map = dict(SAFESEARCH_TARGETS) if cnames is None else dict(cnames)
+    override_map = overrides or {}
 
     def _resolve(name: str, qtype: str) -> Answer:
         key = name.rstrip(".").lower()
+        q = qtype.upper()
+        if (key, q) in override_map:
+            val = override_map[(key, q)]
+            if isinstance(val, Exception):
+                raise val
+            return val
         if key in timeout_set:
             raise TimeoutError(f"simulated timeout for {key}")
         if key in cname_map:
             target = cname_map[key]
+            if q == "AAAA":
+                return Answer(rcode="NOERROR", aaaa=("2606:2800:220:1:248:1893:25c8:1946",), cname=(target,))
             return Answer(rcode="NOERROR", a=("93.184.216.34",), aaaa=(), cname=(target,))
         if key in nxdomain_set:
             return Answer(rcode="NXDOMAIN")
-        if key in blocked_a_set:
-            return Answer(rcode="NOERROR", a=("0.0.0.0",))
-        if key in blocked_aaaa_set:
-            return Answer(rcode="NOERROR", aaaa=("::",))
+        if q == "A":
+            if key in blocked_a_set:
+                return Answer(rcode="NOERROR", a=("0.0.0.0",))
+            return Answer(rcode="NOERROR", a=("93.184.216.34",))
+        if q == "AAAA":
+            if key in blocked_aaaa_set:
+                return Answer(rcode="NOERROR", aaaa=("::",))
+            return Answer(rcode="NOERROR", aaaa=("2606:2800:220:1:248:1893:25c8:1946",))
         return Answer(rcode="NOERROR", a=("93.184.216.34",))
 
     return _resolve
@@ -192,3 +211,122 @@ def test_print_sign_args_outputs_block_domain_flags_without_network(
     assert "--block-domain blocked-1.example" in out
     assert "--block-domain social-sim-1.test" in out
     assert "wikipedia.org" not in out
+
+
+def test_servfail_and_refused_are_no_answer_not_blocked(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """SERVFAIL and REFUSED must count as no-answer (never as blocked or allowed) and fail the run."""
+    csv_path = _write_csv(
+        tmp_path / "domains.csv",
+        [
+            ("servfail.example", "simulated", "block"),
+            ("refused.example", "social", "block"),
+            ("edu-fail.example", "education", "allow"),
+        ],
+    )
+    resolver = _make_resolver(
+        overrides={
+            ("servfail.example", "A"): Answer(rcode="SERVFAIL"),
+            ("servfail.example", "AAAA"): Answer(rcode="SERVFAIL"),
+            ("refused.example", "A"): Answer(rcode="REFUSED"),
+            ("refused.example", "AAAA"): Answer(rcode="REFUSED"),
+            ("edu-fail.example", "A"): Answer(rcode="SERVFAIL"),
+            ("edu-fail.example", "AAAA"): Answer(rcode="SERVFAIL"),
+        }
+    )
+    code = main(["--csv", str(csv_path)], resolver=resolver)
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "simulated: 0/1 (no-answer: 1)" in out
+    assert "social: 0/1 (no-answer: 1)" in out
+    assert "education: 0/1 (no-answer: 1)" in out
+    assert "False positives: 0" in out
+    assert "No answer: 3" in out
+
+
+def test_empty_noerror_is_no_answer_not_blocked(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """An empty NOERROR answer (no A or AAAA records) is treated as no-answer, never as blocked."""
+    csv_path = _write_csv(
+        tmp_path / "domains.csv",
+        [
+            ("empty.example", "simulated", "block"),
+            ("allow-empty.example", "education", "allow"),
+        ],
+    )
+    resolver = _make_resolver(
+        overrides={
+            ("empty.example", "A"): Answer(rcode="NOERROR", a=(), aaaa=()),
+            ("empty.example", "AAAA"): Answer(rcode="NOERROR", a=(), aaaa=()),
+            ("allow-empty.example", "A"): Answer(rcode="NOERROR", a=(), aaaa=()),
+            ("allow-empty.example", "AAAA"): Answer(rcode="NOERROR", a=(), aaaa=()),
+        }
+    )
+    code = main(["--csv", str(csv_path)], resolver=resolver)
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "simulated: 0/1 (no-answer: 1)" in out
+    assert "education: 0/1 (no-answer: 1)" in out
+    assert "False positives: 0" in out
+    assert "No answer: 2" in out
+
+
+def test_aaaa_zero_sinkhole_and_mixed_a_aaaa_queries(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Both A and AAAA are queried for every row; blocked if either returns NXDOMAIN, 0.0.0.0, or ::."""
+    csv_path = _write_csv(
+        tmp_path / "domains.csv",
+        [
+            ("v6-only-block.example", "simulated", "block"),
+            ("v4-block-v6-empty.example", "games", "block"),
+            ("v4-empty-v6-block.example", "social", "block"),
+            ("v4-allow-v6-empty.example", "education", "allow"),
+        ],
+    )
+    queried: list[tuple[str, str]] = []
+    base_resolver = _make_resolver(
+        overrides={
+            ("v6-only-block.example", "A"): Answer(rcode="NOERROR", a=("93.184.216.34",)),
+            ("v6-only-block.example", "AAAA"): Answer(rcode="NOERROR", aaaa=("::",)),
+            ("v4-block-v6-empty.example", "A"): Answer(rcode="NOERROR", a=("0.0.0.0",)),
+            ("v4-block-v6-empty.example", "AAAA"): Answer(rcode="NOERROR"),
+            ("v4-empty-v6-block.example", "A"): Answer(rcode="SERVFAIL"),
+            ("v4-empty-v6-block.example", "AAAA"): Answer(rcode="NOERROR", aaaa=("::",)),
+            ("v4-allow-v6-empty.example", "A"): Answer(rcode="NOERROR", a=("93.184.216.34",)),
+            ("v4-allow-v6-empty.example", "AAAA"): Answer(rcode="NOERROR"),
+        }
+    )
+
+    def _tracking_resolver(name: str, qtype: str) -> Answer:
+        queried.append((name, qtype))
+        return base_resolver(name, qtype)
+
+    code = main(["--csv", str(csv_path)], resolver=_tracking_resolver)
+    out = capsys.readouterr().out
+    assert code == 0
+    assert ("v6-only-block.example", "A") in queried
+    assert ("v6-only-block.example", "AAAA") in queried
+    assert ("v4-allow-v6-empty.example", "A") in queried
+    assert ("v4-allow-v6-empty.example", "AAAA") in queried
+    assert "3/3" in out and "100.0%" in out
+    assert "False positives: 0" in out
+    assert "No answer: 0" in out
+
+
+def test_no_answer_row_makes_exit_code_1_even_when_block_rate_is_100_percent(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Any no-answer row (even on an expected=allow domain with 100% block rate) forces exit code 1."""
+    csv_path = _write_csv(
+        tmp_path / "domains.csv",
+        [
+            ("blocked-1.example", "simulated", "block"),
+            ("dead-allow.example", "education", "allow"),
+        ],
+    )
+    resolver = _make_resolver(
+        blocked_a={"blocked-1.example"},
+        timeouts={"dead-allow.example"},
+    )
+    code = main(["--csv", str(csv_path)], resolver=resolver)
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "1/1" in out and "100.0%" in out
+    assert "no_answer=1" in out or "no answer: 1" in out.lower()
