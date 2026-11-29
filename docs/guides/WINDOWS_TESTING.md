@@ -225,11 +225,12 @@ AppGuard recognises a program by the SHA-256 of its file, so a renamed copy is s
    python -m ogk_agent.service debug --dev-tray
    ```
 
-3. In a **second** PowerShell window run the renamed copy (it pings for 40 s unless it is ended): `& "$env:TEMP\game.exe" -n 40 127.0.0.1`. Expect it to stop within about a second and the first window to print `dev_tray: app_blocked name=ping.exe reason=app_blocked category=tools`. Record the time with `Measure-Command { & "$env:TEMP\game.exe" -n 40 127.0.0.1 | Out-Null }`. Measured by the lead on the test machine: 0.20 s with the WMI monitor, 1.05 s with the polling fallback.
+3. In a **second** PowerShell window run the renamed copy (it pings for 40 s unless it is ended): `& "$env:TEMP\game.exe" -n 40 127.0.0.1`. Expect it to stop within about a second and the first window to print `dev_tray: app_blocked name=ping.exe reason=app_blocked category=tools`. Record the time with `Measure-Command { & "$env:TEMP\game.exe" -n 40 127.0.0.1 | Out-Null }`. Measured by the lead on the test machine: 0.45 to 1.5 s with the WMI monitor (the delay is WMI's delivery time, the agent itself needs under 5 ms) and 1.0 to 1.6 s with the polling fallback; run it five times and paste all the times.
 4. Run the original: `& "$env:SystemRoot\System32\ping.exe" -n 5 127.0.0.1`. Expect it to run to the end (system folder is never touched).
 5. Stop the agent (Ctrl+C), start `game.exe -n 40 127.0.0.1` in the second window, then start the agent again: the running copy is ended right after the policy is activated (scan of running programs).
 6. Idle cost: with the agent running and no blocked app, measure the CPU of its Python process for 10 minutes: `Get-Counter '\Process(python*)\% Processor Time' -SampleInterval 5 -MaxSamples 120 | ForEach-Object { $_.CounterSamples.CookedValue } | Measure-Object -Average`. Expect an average well below 1 % (the WMI monitor is event driven). Paste the number.
-7. Clean up: `Remove-Item -Recurse -Force $root; Remove-Item "$env:TEMP\game.exe"`.
+7. Scoping checks (at the VM console, not over RDP): start `game.exe` as a second local user (fast user switching, or `runas /user:<other> "cmd /c %TEMP%\game.exe -n 40 127.0.0.1"` after copying it to a shared folder): it must NOT be ended; the child's own copy is. Start a service-owned process whose name matches a name rule: it must not be ended.
+8. Clean up: `Remove-Item -Recurse -Force $root; Remove-Item "$env:TEMP\game.exe"`.
 
 What to paste back: the lines of steps 3 to 6 and anything that behaved differently.
 
