@@ -6,6 +6,7 @@ Owner: SV-Client · Task: T-010
 from __future__ import annotations
 
 import asyncio
+import contextvars
 from collections.abc import Iterable
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -29,6 +30,12 @@ from ogk_agent.service.event_bus import EventBus
 from ogk_agent.store.policy_cache import MAX_CACHE_BYTES, PolicyCache, PolicyCacheCorrupt
 
 log = structlog.get_logger()
+
+# True while this task is inside the update lock. A subscriber that publishes a new
+# PolicyReceived from INSIDE an activation or rejection handler would otherwise wait for
+# a lock that its own task holds (asyncio locks are not re-entrant), so such an event is
+# queued as a separate task instead.
+_IN_UPDATE: contextvars.ContextVar[bool] = contextvars.ContextVar("policy_engine_in_update", default=False)
 
 
 class PolicyEngine(Module):
@@ -73,6 +80,8 @@ class PolicyEngine(Module):
         self._subscribed = False
         self._ticker: asyncio.Task[None] | None = None
         self._cache_error = False
+        self._version_floor = 0  # highest version this process has accepted; never lowered
+        self._late_updates: set[asyncio.Task[None]] = set()
         self.active_policy: Policy | None = None
         self.last_policy_error: str | None = None
         self.offline_mode: ModeName = "normal"
@@ -96,6 +105,10 @@ class PolicyEngine(Module):
             self._subscribed = True
 
         cached = self._load_cached_policy()
+        if isinstance(cached, Policy):
+            # A policy placed on disk by hand or by the dev signer has no floor file yet:
+            # write it now so a later older copy cannot roll the agent back.
+            self._remember_floor(cached.version)
         policy = cached if isinstance(cached, Policy) else self._fallback_policy()
         self.active_policy = policy
         self._running = True
@@ -153,7 +166,7 @@ class PolicyEngine(Module):
             envelope = self._cache.load()
         except PolicyCacheCorrupt:
             return Rejected("malformed", None)
-        return None if envelope is None else self._check_policy(envelope, current_version=self._cache.load_floor() - 1)
+        return None if envelope is None else self._check_policy(envelope, current_version=self._floor() - 1)
 
     def _check_policy(self, envelope: SignedEnvelope, current_version: int) -> Policy | Rejected:
         """Read settings only after verification so unsigned values cannot affect enforcement."""
@@ -179,33 +192,66 @@ class PolicyEngine(Module):
 
     async def _on_policy_received(self, event: PolicyReceived) -> None:
         """Finish publishing one update before the next can reach any subscriber."""
+        if _IN_UPDATE.get():
+            # Published from inside one of our own notifications: handle it after the lock is free.
+            # A fresh context: a copy of ours would still say "inside the lock" and defer forever.
+            task = asyncio.create_task(self._on_policy_received(event), context=contextvars.Context())
+            self._late_updates.add(task)
+            task.add_done_callback(self._late_updates.discard)
+            return
         async with self._update_lock:
-            if not self._running or self.active_policy is None:
-                return
+            token = _IN_UPDATE.set(True)
             try:
-                current_version = self.active_policy.version or (self._cache.load_floor() - 1)
-                incoming = self._check_policy(event.envelope, current_version)
-                if isinstance(incoming, Rejected):
-                    await self._reject(incoming)
-                    return
-                if event.source != "cache":
-                    self._save(event.envelope, incoming.version)
-                self.active_policy = incoming
-                self.last_policy_error = None
-                await self._announce_activation(incoming)
-            except Exception:
-                log.error("policy_event_failed")
+                await self._apply_received(event)
+            finally:
+                _IN_UPDATE.reset(token)
+
+    async def _apply_received(self, event: PolicyReceived) -> None:
+        """Verify, store and announce one update. Runs under the update lock."""
+        if not self._running or self.active_policy is None:
+            return
+        try:
+            current_version = max(self.active_policy.version, self._floor() - 1)
+            incoming = self._check_policy(event.envelope, current_version)
+            if isinstance(incoming, Rejected):
+                await self._reject(incoming)
+                return
+            if event.source != "cache":
+                self._save(event.envelope, incoming.version)
+            else:
+                self._remember_floor(incoming.version)
+            self.active_policy = incoming
+            self.last_policy_error = None
+            await self._announce_activation(incoming)
+        except Exception:
+            log.error("policy_event_failed")
 
     def _save(self, envelope: SignedEnvelope, version: int) -> None:
         """Try to persist a verified policy while allowing enforcement if the disk is unavailable."""
         try:
             self._cache.save(envelope)
-            self._cache.save_floor(max(version, self._cache.load_floor()))
+            self._cache.save_floor(max(version, self._floor()))
         except OSError:
             self._cache_error = True
             log.warning("policy_cache_write_failed")
         else:
             self._cache_error = False
+        self._version_floor = max(self._version_floor, version)
+
+    def _floor(self) -> int:
+        """The version floor: the larger of the file and what this process already accepted."""
+        return max(self._version_floor, self._cache.load_floor())
+
+    def _remember_floor(self, version: int) -> None:
+        """Keep the floor in memory and try to persist it (a failed write only sets the flag)."""
+        self._version_floor = max(self._version_floor, version)
+        if self._cache.load_floor() >= version:
+            return
+        try:
+            self._cache.save_floor(version)
+        except OSError:
+            self._cache_error = True
+            log.warning("policy_cache_write_failed")
 
     async def _reject(self, rejected: Rejected) -> None:
         self.last_policy_error = rejected.code

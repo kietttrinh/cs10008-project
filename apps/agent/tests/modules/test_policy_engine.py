@@ -549,3 +549,52 @@ async def test_policy_event_logs_only_code_and_version(setup: EngineSetup) -> No
         {"event": "policy_activated", "version": 42, "log_level": "info"},
         {"event": "policy_rejected", "code": "rollback", "version": 41, "log_level": "warning"},
     ]
+
+
+async def test_f4_3_policy_loaded_from_disk_writes_the_floor(tmp_path: Path) -> None:
+    """A policy put on disk by hand (or by the dev signer) has no floor file: start-up must create it."""
+    path = tmp_path / "policy.json"
+    seed = EngineSetup(path)
+    seed.cache.save(seed.envelope(5))
+    assert seed.cache.load_floor() == 0
+    async with EngineSetup(path).running():
+        pass
+    assert seed.cache.load_floor() == 5
+    # An older but validly signed copy dropped in afterwards is now refused at the next start.
+    seed.cache.save(seed.envelope(1))
+    restarted = EngineSetup(path)
+    async with restarted.running():
+        assert restarted.rejected == [PolicyRejected("rollback", 1)]
+        assert restarted.version() == 0
+
+
+async def test_f4_3_floor_is_kept_in_memory_when_the_floor_file_vanishes(setup: EngineSetup) -> None:
+    """The same engine object restarts on a broken cache and a lost floor file: it still remembers version 7."""
+    await setup.receive(setup.envelope(7))
+    await setup.engine.stop()
+    setup.path.write_text("not json", encoding="utf-8")
+    setup.cache._floor_path.unlink()
+    await setup.engine.start()  # safe default (version 0) is active now
+    assert setup.version() == 0
+    await setup.receive(setup.envelope(3))
+    assert setup.version() == 0
+    assert setup.rejected[-1] == PolicyRejected("rollback", 3)
+
+
+async def test_f4_3_subscriber_publishing_a_policy_from_a_handler_does_not_deadlock(setup: EngineSetup) -> None:
+    """A rejection handler that answers with a replacement policy must not wait on the engine's own lock."""
+    replaced = asyncio.Event()
+
+    async def retry_with_valid_policy(event: PolicyRejected) -> None:
+        if event.code == "bad_signature" and not replaced.is_set():
+            replaced.set()
+            await setup.receive(setup.envelope(50))
+
+    setup.bus.subscribe(PolicyRejected, retry_with_valid_policy)
+    broken = setup.envelope(49).model_copy(update={"sig": "AAAA" + setup.envelope(49).sig[4:]})
+    await asyncio.wait_for(setup.receive(broken), timeout=2)
+    for _ in range(50):
+        if setup.version() == 50:
+            break
+        await asyncio.sleep(0.01)
+    assert setup.version() == 50
