@@ -54,6 +54,60 @@ def max_locks_from_environment() -> int | None:
     return None
 
 
+class ConsoleLines:
+    """Print lines from a helper thread so a paused console can never freeze the agent.
+
+    On Windows a console pauses every program that writes to it while the user has clicked into
+    the window (QuickEdit selection). The agent used to print from its event loop, so one click
+    stopped the quota clock and the lock until Enter was pressed. `write` only puts the line on a
+    queue; a daemon thread does the (possibly blocking) printing. If the queue is full the
+    newest line is dropped, because losing a demo message is better than stopping enforcement.
+    """
+
+    def __init__(self, sink: Callable[[str], None], capacity: int = 1000) -> None:
+        import queue
+        import threading
+
+        self._queue: queue.Queue[str | threading.Event] = queue.Queue(maxsize=capacity)
+        self._sink = sink
+        self._thread = threading.Thread(target=self._run, name="ogk-console-lines", daemon=True)
+        self._thread.start()
+
+    def write(self, line: str) -> None:
+        import queue
+
+        try:
+            self._queue.put_nowait(line)
+        except queue.Full:
+            pass
+
+    def flush(self, timeout: float = 5.0) -> bool:
+        """Wait until everything written so far was printed (tests and a clean exit)."""
+        import threading
+
+        marker = threading.Event()
+        self._queue.put(marker)
+        return marker.wait(timeout)
+
+    def _run(self) -> None:
+        import threading
+
+        while True:
+            item = self._queue.get()
+            if isinstance(item, threading.Event):
+                item.set()
+            else:
+                self._sink(item)
+
+
+_CONSOLE = ConsoleLines(lambda line: print(line, flush=True))
+
+
+def flush_console_lines(timeout: float = 5.0) -> bool:
+    """Wait for the dev tray's pending console lines (tests read the captured output after this)."""
+    return _CONSOLE.flush(timeout)
+
+
 class CurrentSessionAsConsole:
     """DEMO ONLY: pretend the session that runs this process is the console session.
 
@@ -209,7 +263,7 @@ class DevTrayStandIn:
 
     @staticmethod
     def _print(line: str) -> None:
-        print(f"dev_tray: {line}", flush=True)
+        _CONSOLE.write(f"dev_tray: {line}")
 
 
 class DevTrayModule(Module):

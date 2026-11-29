@@ -109,12 +109,29 @@ Write-Host 'Status      : in ANOTHER window set $env:ProgramData to the same fol
 Write-Host 'Stop        : press Ctrl+C in THIS window (DNS is restored automatically).'
 Write-Host ''
 
+# Windows pauses every program that writes to a console while you have clicked into it
+# (QuickEdit selection: it ends when you press Enter or Esc). Switch QuickEdit off for this
+# window so a stray click cannot freeze the demo; it is switched back on when the demo ends.
+Add-Type -Namespace OgkDemo -Name Console -MemberDefinition @'
+[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern System.IntPtr GetStdHandle(int handle);
+[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern bool GetConsoleMode(System.IntPtr handle, out uint mode);
+[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern bool SetConsoleMode(System.IntPtr handle, uint mode);
+'@
+$stdin = [OgkDemo.Console]::GetStdHandle(-10)
+[uint32]$oldMode = 0
+$quickEditChanged = $false
+if ([OgkDemo.Console]::GetConsoleMode($stdin, [ref]$oldMode)) {
+    $newMode = ($oldMode -band (-bnot [uint32]0x40)) -bor [uint32]0x80   # clear QUICK_EDIT, set EXTENDED_FLAGS
+    $quickEditChanged = [OgkDemo.Console]::SetConsoleMode($stdin, $newMode)
+}
+
 $agent = $null
 try {
     $agent = Start-Process -FilePath $py -ArgumentList '-m', 'ogk_agent.service', 'debug', '--dev-tray' -NoNewWindow -PassThru
     if ($AutoStopSeconds -gt 0) { Start-Sleep -Seconds $AutoStopSeconds } else { $agent.WaitForExit() }
 }
 finally {
+    if ($quickEditChanged) { [void][OgkDemo.Console]::SetConsoleMode($stdin, $oldMode) }
     if ($agent -and -not $agent.HasExited) { Stop-Process -Id $agent.Id -Force -ErrorAction SilentlyContinue }
     Start-Sleep -Seconds 1
     Write-Host '=== restoring the DNS settings ===' -ForegroundColor Cyan
