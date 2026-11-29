@@ -35,7 +35,7 @@
   Treat THIS Windows session as the console session. Needed over Remote Desktop (or a Hyper-V
   "enhanced session"), where you sit in a different session from the physical console and the
   agent would otherwise enforce nothing (the demo prints `dev_tray: console_session_required`).
-  It is switched on automatically when the session name starts with RDP. Demo only.
+  It is switched on automatically when the session of this window differs from the console session. Demo only.
 
 .PARAMETER AutoStopSeconds
   Stop by itself after this many seconds (used for automatic checks). 0 = run until Ctrl+C.
@@ -86,9 +86,16 @@ else {
     "child_id = `"$child`"" | Set-Content -Encoding ascii (Join-Path $data 'config.toml')
 }
 
-if ($AnySession -or $env:SESSIONNAME -like 'RDP*') {
+# Which Windows session is this window in, and which one is the physical console? Over Remote
+# Desktop they differ, and the agent (NT1) enforces only for the console session. The numbers are
+# compared directly: the SESSIONNAME variable is not reliable in an elevated window.
+Add-Type -Namespace OgkDemo -Name Native -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern uint WTSGetActiveConsoleSessionId();'
+$consoleSession = [OgkDemo.Native]::WTSGetActiveConsoleSessionId()
+$mySession = (Get-Process -Id $PID).SessionId
+Write-Host "Windows session of this window: $mySession   physical console session: $consoleSession"
+if ($AnySession -or $mySession -ne $consoleSession) {
     $env:OGK_DEV_ANY_SESSION = '1'
-    Write-Host "Remote Desktop detected (session '$($env:SESSIONNAME)'): this session is treated as the console for the demo." -ForegroundColor Yellow
+    Write-Host 'This window is not in the console session (Remote Desktop?): the demo treats THIS session as the console.' -ForegroundColor Yellow
 }
 $env:ProgramData = $root   # the agent reads and writes its data here
 $env:OGK_DEV_MAX_LOCKS = '2'   # demo only: lock once, relock once, then leave the PC alone so you can press Ctrl+C
