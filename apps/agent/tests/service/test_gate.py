@@ -117,3 +117,22 @@ async def test_nt1_old_tray_cannot_enforce_after_console_switch() -> None:
     assert not gate.is_open
     await bus.publish(TrayConnected(session_id=1))
     assert gate.is_open
+
+
+async def test_nt1_gate_closes_only_when_the_tray_session_leaves() -> None:
+    """A logoff of ANOTHER account must not close the gate; the tray's own session leaving must."""
+    from ogk_agent.platform.fake.session import FakeSessionInfo
+    from ogk_agent.service.bus_events import SessionChanged
+
+    bus = EventBus()
+    gate = EnforcementGate(session_info=FakeSessionInfo(active=1))
+    gate.attach(bus)
+    await bus.publish(TrayConnected(1))
+    assert gate.is_open is True
+
+    await bus.publish(SessionChanged("logoff", 2))  # a second account signs out
+    assert gate.is_open is True
+    await bus.publish(SessionChanged("lock", 1))  # locking is not leaving
+    assert gate.is_open is True
+    await bus.publish(SessionChanged("logoff", 1))  # the tray's own session is gone
+    assert gate.is_open is False
