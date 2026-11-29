@@ -6,6 +6,7 @@ Owner: SV-Client · Task: T-024
 import json
 import math
 import os
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, date, datetime
@@ -114,7 +115,15 @@ def test_two_writers_can_replace_the_state_independently(tmp_path: Path, monkeyp
     ready = Barrier(2)
     real_replace = os.replace
 
+    first_attempt: set[int] = set()
+
     def overlap_replaces(source: Path, destination: Path) -> None:
+        # A retry after the Windows "access denied" must not wait for a partner that already passed.
+        thread = threading.get_ident()
+        if thread in first_attempt:
+            real_replace(source, destination)
+            return
+        first_attempt.add(thread)
         # Both files must be complete before either writer publishes its version.
         ready.wait(timeout=2)
         state = StateStore(path).load()
