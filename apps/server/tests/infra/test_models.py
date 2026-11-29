@@ -10,8 +10,21 @@ from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
-from ogk_server.infra.models import Base, Child, ChildRequest, Device, Parent, enable_sqlite_foreign_keys
-from sqlalchemy import Engine, create_engine, select
+from ogk_server.infra.models import (
+    Base,
+    Child,
+    ChildRequest,
+    Command,
+    DailyRollup,
+    Device,
+    EnrollCode,
+    Parent,
+    Policy,
+    RefreshToken,
+    UsageEvent,
+    enable_sqlite_foreign_keys,
+)
+from sqlalchemy import Engine, create_engine, func, select
 from sqlalchemy.exc import IntegrityError, StatementError
 from sqlalchemy.orm import Session
 
@@ -133,3 +146,81 @@ def test_deleting_a_device_deletes_its_child_requests(engine: Engine) -> None:
         s.delete(dev)
         s.commit()
         assert s.scalars(select(ChildRequest)).all() == []
+
+
+# --- F4.1: 1 parent : n children : m devices -----------------------------------------------
+
+
+def _fill_child(s: Session, parent: Parent, tag: str) -> Child:
+    """One child with 2 devices, and one row in every table that hangs off a child or device."""
+    now = datetime.now(UTC)
+    child = Child(parent_id=parent.id, display_name_enc=f"enc-{tag}", birth_year=2016)
+    s.add(child)
+    s.flush()
+    policy = Policy(
+        child_id=child.id, version=1, body={}, signature=b"s" * 64, kid="srv-test",
+        issued_at=now, expires_at=now + timedelta(days=7), created_by=parent.id,
+    )  # fmt: skip
+    s.add_all([
+        policy,
+        EnrollCode(code_hash=(tag + "c" * 64)[:64], child_id=child.id, expires_at=now + timedelta(minutes=10)),
+        DailyRollup(child_id=child.id, day=now.date(), type="app_start", subject="notepad.exe", total_sec=60, count=1),
+    ])  # fmt: skip
+    s.flush()
+    for n in range(2):
+        dev = Device(child_id=child.id, fingerprint_hash=(f"{tag}{n}" + "f" * 64)[:64], agent_pubkey=b"k" * 32)
+        s.add(dev)
+        s.flush()
+        s.add_all([
+            UsageEvent(eid=uuid.uuid4(), ts=now, device_id=dev.id, child_id=child.id, type="app_start",
+                       subject="notepad.exe", policy_id=policy.id),
+            Command(device_id=dev.id, kind="lock"),
+            RefreshToken(token_hash=(f"{tag}{n}" + "t" * 64)[:64], device_id=dev.id, family_id=uuid.uuid4(),
+                         expires_at=now + timedelta(days=30)),
+            _request(dev),
+        ])  # fmt: skip
+    s.flush()
+    return child
+
+
+def _rows_of(s: Session, child_id: uuid.UUID) -> dict[str, int]:
+    """Number of rows per table that belong to one child (directly or through its devices)."""
+    device_ids = select(Device.id).where(Device.child_id == child_id)
+    counts = {
+        "device": s.scalar(select(func.count()).where(Device.child_id == child_id)),
+        "policy": s.scalar(select(func.count()).where(Policy.child_id == child_id)),
+        "enroll_code": s.scalar(select(func.count()).where(EnrollCode.child_id == child_id)),
+        "daily_rollup": s.scalar(select(func.count()).where(DailyRollup.child_id == child_id)),
+        "usage_event": s.scalar(select(func.count()).where(UsageEvent.device_id.in_(device_ids))),
+        "command": s.scalar(select(func.count()).where(Command.device_id.in_(device_ids))),
+        "refresh_token": s.scalar(select(func.count()).where(RefreshToken.device_id.in_(device_ids))),
+        "child_request": s.scalar(select(func.count()).where(ChildRequest.device_id.in_(device_ids))),
+    }
+    return {table: n or 0 for table, n in counts.items()}
+
+
+FULL_CHILD = {
+    "device": 2, "policy": 1, "enroll_code": 1, "daily_rollup": 1,
+    "usage_event": 2, "command": 2, "refresh_token": 2, "child_request": 2,
+}  # fmt: skip
+
+
+def test_f4_1_two_children_two_devices_each(engine: Engine) -> None:
+    with Session(engine) as s:
+        parent = _parent()
+        s.add(parent)
+        s.flush()
+        a, b = _fill_child(s, parent, "a"), _fill_child(s, parent, "b")
+        s.commit()
+
+        assert s.scalar(select(func.count()).where(Child.parent_id == parent.id)) == 2
+        assert _rows_of(s, a.id) == FULL_CHILD
+        assert _rows_of(s, b.id) == FULL_CHILD
+
+        a_id = a.id
+        s.delete(a)
+        s.commit()
+
+        assert s.get(Child, a_id) is None
+        assert set(_rows_of(s, a_id).values()) == {0}  # nothing of child A is left (F3.4)
+        assert _rows_of(s, b.id) == FULL_CHILD  # child B is untouched

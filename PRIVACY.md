@@ -31,6 +31,7 @@
 | Tên máy (hostname) | Phụ huynh nhận ra "Laptop của An" | AES-256-GCM | Đến khi gỡ thiết bị | Phụ huynh |
 | Public key thiết bị | Xác thực thiết bị | Công khai theo bản chất | Đến khi gỡ thiết bị | Không hiển thị |
 | Băm refresh token | Phiên thiết bị | SHA-256 | 30 ngày | Không ai |
+| Băm mã ghép đôi (`enroll_code`) | Ghép đôi máy mới với đúng trẻ | SHA-256 (không lưu mã gốc) | Hiệu lực 10 phút, dùng 1 lần; xóa cùng trẻ | Không ai |
 
 Cookie `ogk_lang` (`vi`/`en`, 1 năm) chỉ lưu lựa chọn ngôn ngữ ở trang đăng nhập; không dùng để theo dõi.
 
@@ -41,7 +42,9 @@ Cookie `ogk_lang` (`vi`/`en`, 1 năm) chỉ lưu lựa chọn ngôn ngữ ở tr
 | `kind` (`more_time` / `wrong_block`) | NT3 — trẻ có tiếng nói | 90 ngày | Phụ huynh; trẻ |
 | `subject` (miền/ứng dụng bị chặn) | Phụ huynh biết trẻ khiếu nại cái gì | 90 ngày | Phụ huynh; trẻ |
 | `minutes` | Số phút xin thêm | 90 ngày | Phụ huynh; trẻ |
-| `note` (≤ 140 ký tự, trẻ tự gõ) | Lý do ("làm nốt bài tập") | 90 ngày | Phụ huynh; trẻ |
+| `reason` (một trong `homework` / `unfinished` / `other`, chỉ với `more_time`) | Lý do xin thêm giờ — **trẻ chọn từ danh sách, không tự gõ chữ**, nên không thu văn bản tự do | 90 ngày | Phụ huynh; trẻ |
+| `device_id` | Biết gửi thêm giờ tới máy nào khi phụ huynh duyệt | 90 ngày | Không hiển thị |
+| `eid` *(metadata vận chuyển)* | UUIDv7 do agent sinh — chống tạo trùng yêu cầu khi gửi lại sau mất mạng; **không chứa thông tin cá nhân** | Cùng yêu cầu | Không hiển thị |
 | `status`, `decided_at` | Phản hồi cho trẻ | 90 ngày | Phụ huynh; trẻ |
 
 ## 4. Nhật ký kiểm toán (bảng `audit_log`)

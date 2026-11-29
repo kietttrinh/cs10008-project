@@ -309,6 +309,8 @@ erDiagram
   CHILD ||--o{ POLICY : "áp dụng"
   DEVICE ||--o{ USAGE_EVENT : "gửi"
   CHILD ||--o{ CHILD_REQUEST : "gửi"
+  DEVICE ||--o{ CHILD_REQUEST : "chuyển"
+  CHILD ||--o{ ENROLL_CODE : "ghép đôi"
   DEVICE ||--o{ COMMAND : "nhận"
   PARENT ||--o{ AUDIT_LOG : "thực hiện"
   PARENT ||--o{ SESSION : "đăng nhập"
@@ -342,12 +344,20 @@ erDiagram
     ts last_seen
     text status "active|revoked"
   }
+  ENROLL_CODE {
+    text code_hash PK "SHA-256"
+    uuid child_id FK
+    ts created_at
+    ts expires_at "10 min"
+    ts used_at "single use"
+  }
   POLICY {
     uuid id PK
     uuid child_id FK
     int version
     json body
     bytes signature
+    text kid "signing key id"
     ts issued_at
     ts expires_at
     uuid created_by
@@ -363,12 +373,13 @@ erDiagram
     uuid policy_id
   }
   CHILD_REQUEST {
-    uuid id PK
+    uuid eid PK "idempotency"
     uuid child_id FK
+    uuid device_id FK
     text kind "more_time|wrong_block"
     text subject
     int minutes
-    text note
+    text reason "homework|unfinished|other"
     text status
     ts created_at
     ts decided_at
@@ -421,6 +432,9 @@ erDiagram
 Ghi chú thiết kế:
 
 - **`usage_event.eid`** là khóa idempotency (UUIDv7 do agent sinh, có thứ tự thời gian) với `UNIQUE` → `INSERT … ON CONFLICT DO NOTHING`. Đây là metadata vận chuyển, không phải dữ liệu cá nhân — giải thích trong `PRIVACY.md`.
+- **`child_request.eid`** cũng do agent sinh (UUIDv7): mạng chập chờn khiến agent gửi lại `POST /requests` thì trùng khóa chính → không tạo yêu cầu thứ hai. `device_id` cho biết gửi lệnh `add_minutes` tới máy nào khi phụ huynh duyệt; `child_id`/`device_id` lấy từ access token, không tin body.
+- **Thời gian:** mọi cột thời gian lưu UTC (kiểu `UTCDateTime`: SQLite không lưu múi giờ nên khi ghi luôn đổi về UTC, khi đọc luôn có `tzinfo=UTC`, datetime không có múi giờ bị từ chối).
+- **Bảng ngoài sơ đồ ban đầu:** `enroll_code` (mã ghép đôi, chỉ lưu băm, hạn 10 phút, dùng 1 lần — §7.1) và `policy.kid` (định danh khóa ký, để agent chọn đúng khóa khi xoay khóa).
 - **Chỉ mục:** `usage_event(child_id, ts)`, `daily_rollup(child_id, day)`; dashboard đọc từ `daily_rollup` (tính sẵn mỗi 5 phút) → nhanh, tiết kiệm.
 - **Audit append-only + hash chain:** `hash = SHA256(prev_hash || canonical(row))` — sửa 1 dòng giữa chừng sẽ làm đứt chuỗi → phát hiện (Integrity).
 - **Retention:** `DELETE FROM usage_event WHERE ts < now() - 90 days` chạy mỗi giờ theo lô 5 000 dòng (không khóa DB lâu); `daily_rollup` cũng 90 ngày.
