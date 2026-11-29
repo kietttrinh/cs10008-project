@@ -404,3 +404,22 @@ async def test_a_failed_pass_is_reported_by_health_and_retried(tmp_path: Path) -
         await asyncio.sleep(0.01)
     assert (await module.health()).ok
     await module.stop()
+
+
+async def test_health_is_ok_while_the_first_pass_is_still_running(tmp_path: Path) -> None:
+    """A pass that is working on the adapters is not drift: the Supervisor must not restart the module for it."""
+    release = threading.Event()
+
+    class SlowWrite(FakeDnsConfigurator):
+        def set_servers(self, index, family, servers):  # type: ignore[no-untyped-def]
+            release.wait(5)
+            super().set_servers(index, family, servers)
+
+    module = module_for(tmp_path, SlowWrite([DHCP]))
+    await module.start()
+    await asyncio.sleep(0.2)  # the pass is inside the slow write now
+    assert (await module.health()).ok
+    release.set()
+    await asyncio.wait_for(module.wait_first_pass(), 5)
+    assert (await module.health()).ok
+    await module.stop()

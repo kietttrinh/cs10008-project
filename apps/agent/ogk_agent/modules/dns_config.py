@@ -300,8 +300,6 @@ class DnsConfigModule(Module):
         if not (await self.guard_health()).ok:
             return
         if changes:
-            # Not fixed until the write below succeeds (a failed write raises and leaves this True).
-            self._drift = True
             # Cancellation stops the next pass but cannot interrupt an OS write already in progress.
             self._write_task = asyncio.create_task(asyncio.to_thread(self._apply, changes))
             await self._wait_for_write()
