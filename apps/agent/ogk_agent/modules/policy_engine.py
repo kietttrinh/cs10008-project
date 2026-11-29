@@ -113,17 +113,13 @@ class PolicyEngine(Module):
             raise
 
     def _fallback_policy(self) -> Policy:
-        """Keep startup working with the domain package that predates configurable blocks."""
-        child_id = self._child_id or ""
-        now = self.ctx.trusted_time.now()
-        try:
-            return safe_default_policy(
-                child_id=child_id, now=now, tz=self._default_tz, block_suffixes=self._fallback_block_suffixes
-            )
-        except TypeError as exc:
-            if "unexpected keyword argument 'block_suffixes'" not in str(exc):
-                raise
-            return safe_default_policy(child_id=child_id, now=now, tz=self._default_tz)
+        """The built-in policy used when no valid one exists (first start, refused cache)."""
+        return safe_default_policy(
+            child_id=self._child_id or "",
+            now=self.ctx.trusted_time.now(),
+            tz=self._default_tz,
+            block_suffixes=self._fallback_block_suffixes,
+        )
 
     async def stop(self) -> None:
         """Pause the subscribers and wait for the timer to finish cancelling."""
