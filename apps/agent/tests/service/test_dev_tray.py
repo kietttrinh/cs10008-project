@@ -168,3 +168,44 @@ def test_the_demo_lock_limit_comes_from_the_environment(monkeypatch: pytest.Monk
     for bad in ("", "x", "-1", "0", "1000000"):
         monkeypatch.setenv("OGK_DEV_MAX_LOCKS", bad)
         assert max_locks_from_environment() is None
+
+
+def test_current_session_as_console_answers_with_the_session_of_this_process() -> None:
+    """Over Remote Desktop the person sits in session 1 while the physical console is session 2."""
+    import os
+
+    from ogk_agent.service.dev_tray import CurrentSessionAsConsole
+
+    real = FakeSessionInfo(active=2, pids={os.getpid(): 1, 4242: 2})
+    wrapped = CurrentSessionAsConsole(real)
+    assert wrapped.active_console_session() == 1  # the "console" is wherever this demo runs
+    assert wrapped.session_of_pid(4242) == 2  # every other question still goes to Windows
+    assert real.active_console_session() == 2
+
+
+async def test_dev_tray_connects_over_remote_desktop_only_when_asked(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import os
+
+    from ogk_agent.platform.fake.lock import FakeLocker
+    from ogk_agent.service.dev_tray import CurrentSessionAsConsole, DevTrayStandIn
+
+    real = FakeSessionInfo(active=2, pids={os.getpid(): 1})
+    # Without the switch the stand-in refuses (the console belongs to someone else): the NT1 gate stays closed.
+    bus = EventBus()
+    gate = EnforcementGate(real)
+    gate.attach(bus)
+    activity = lambda: (0, None)  # noqa: E731 - a stand-in for the Windows idle reading
+    await DevTrayStandIn(bus, real, FakeLocker(), activity=activity).start()
+    assert not gate.is_open
+    assert "console_session_required" in capsys.readouterr().out
+    # With the switch the same machine behaves as if this session were the console.
+    wrapped = CurrentSessionAsConsole(real)
+    bus2 = EventBus()
+    gate2 = EnforcementGate(wrapped)
+    gate2.attach(bus2)
+    tray = DevTrayStandIn(bus2, wrapped, FakeLocker(), activity=activity)
+    await tray.start()
+    assert gate2.is_open
+    await tray.stop()

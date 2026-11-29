@@ -54,6 +54,30 @@ def max_locks_from_environment() -> int | None:
     return None
 
 
+class CurrentSessionAsConsole:
+    """DEMO ONLY: pretend the session that runs this process is the console session.
+
+    The agent only enforces for the person at the machine's console: the gate, AppGuard and the
+    meter all compare session ids with `active_console_session()`. Over Remote Desktop (or a
+    Hyper-V "enhanced session") the person sits in a different session from the physical
+    console, so nothing would ever be enforced and the demo would show nothing. This wrapper
+    answers "the console is where I run" and passes every other question to Windows. It is only
+    built when the demo switch `OGK_DEV_ANY_SESSION=1` is set together with `--dev-tray`; the
+    real service never builds it.
+    """
+
+    def __init__(self, real: SessionInfo) -> None:
+        self._real = real
+
+    def active_console_session(self) -> int | None:
+        import os
+
+        return self._real.session_of_pid(os.getpid())
+
+    def session_of_pid(self, pid: int) -> int | None:
+        return self._real.session_of_pid(pid)
+
+
 class DevTrayStandIn:
     """Open the gate from a visible console and print operational codes for the tester."""
 

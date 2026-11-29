@@ -31,6 +31,12 @@
   Reuse the data folder of the previous run (counter, policy, backup) instead of making a new one.
   Use it after a reboot to see that the counter resumes where it was.
 
+.PARAMETER AnySession
+  Treat THIS Windows session as the console session. Needed over Remote Desktop (or a Hyper-V
+  "enhanced session"), where you sit in a different session from the physical console and the
+  agent would otherwise enforce nothing (the demo prints `dev_tray: console_session_required`).
+  It is switched on automatically when the session name starts with RDP. Demo only.
+
 .PARAMETER AutoStopSeconds
   Stop by itself after this many seconds (used for automatic checks). 0 = run until Ctrl+C.
 
@@ -40,7 +46,8 @@ param(
     [int]$QuotaMinutes = 3,
     [string]$BlockDomain = 'blocked-1.example',
     [int]$AutoStopSeconds = 0,
-    [switch]$Resume
+    [switch]$Resume,
+    [switch]$AnySession
 )
 
 $ErrorActionPreference = 'Stop'
@@ -79,6 +86,10 @@ else {
     "child_id = `"$child`"" | Set-Content -Encoding ascii (Join-Path $data 'config.toml')
 }
 
+if ($AnySession -or $env:SESSIONNAME -like 'RDP*') {
+    $env:OGK_DEV_ANY_SESSION = '1'
+    Write-Host "Remote Desktop detected (session '$($env:SESSIONNAME)'): this session is treated as the console for the demo." -ForegroundColor Yellow
+}
 $env:ProgramData = $root   # the agent reads and writes its data here
 $env:OGK_DEV_MAX_LOCKS = '2'   # demo only: lock once, relock once, then leave the PC alone so you can press Ctrl+C
 Write-Host ''

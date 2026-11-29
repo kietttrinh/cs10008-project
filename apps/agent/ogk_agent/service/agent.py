@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 import subprocess
 import sys
 import threading
@@ -221,6 +222,10 @@ def build_production_agent(
     configure_logging(data_dir)
     exempt_domains = find_nt6_allowlist(data_dir)
     sessions = _production_session_info(platform)
+    if dev_tray and dev_tray_available() and os.environ.get("OGK_DEV_ANY_SESSION") == "1":
+        # Demo only (Remote Desktop): this session counts as the console. See the class docstring.
+        sessions = import_module("ogk_agent.service.dev_tray").CurrentSessionAsConsole(sessions)
+        print("DEV: OGK_DEV_ANY_SESSION is set, this session is treated as the console session", flush=True)
     gate = EnforcementGate(session_info=sessions)
 
     bus, ctx = _build_context(data_dir, SystemClock())

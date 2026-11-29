@@ -386,6 +386,39 @@ async def test_production_dev_tray_starts_before_the_engine(
         )
 
 
+async def test_production_dev_tray_over_remote_desktop_needs_the_demo_switch(
+    tmp_path: Path,
+    production_builder: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The person is in session 1 (Remote Desktop), the console is session 2: the demo switch moves the "console"."""
+    import os
+
+    monkeypatch.setattr(
+        agent_module, "_production_session_info", lambda _platform: FakeSessionInfo(active=2, pids={os.getpid(): 1})
+    )
+    # Without the switch the tray connects for the real console session (2): nothing for session 1.
+    monkeypatch.delenv("OGK_DEV_ANY_SESSION", raising=False)
+    agent = agent_module.build_production_agent(dev_tray=True)
+    seen: list[object] = []
+    agent.bus.subscribe(TrayConnected, record_into(seen))
+    async with running_agent(agent):
+        assert seen == [TrayConnected(2)]
+    # With the switch this session (1) is treated as the console and the banner says so.
+    monkeypatch.setenv("OGK_DEV_ANY_SESSION", "1")
+    agent = agent_module.build_production_agent(dev_tray=True)
+    seen.clear()
+    agent.bus.subscribe(TrayConnected, record_into(seen))
+    async with running_agent(agent):
+        assert seen == [TrayConnected(1)]
+    assert "OGK_DEV_ANY_SESSION is set" in capsys.readouterr().out
+    # The switch alone (no dev tray, as under the service) changes nothing.
+    agent = agent_module.build_production_agent(dev_tray=False)
+    assert next(module.name for module in agent.modules) == "screen_time"
+    assert "OGK_DEV_ANY_SESSION" not in capsys.readouterr().out
+
+
 async def test_production_logs_missing_nt6_list(
     tmp_path: Path,
     production_builder: FakeClock,
