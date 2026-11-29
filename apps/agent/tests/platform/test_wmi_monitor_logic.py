@@ -19,6 +19,20 @@ from ogk_agent.platform.ports import ProcessStart
 from ogk_agent.platform.windows import process_monitor as wmi_monitor
 
 
+@pytest.fixture(autouse=True)
+def unknown_session_for_fake_pids(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The logic tests use invented PIDs: on Windows the real session lookup would answer 0 for them.
+
+    `default_session_lookup` reads this module-level object, so replacing it keeps the tests
+    identical on every OS (found when the suite first ran on the Windows 10 machine).
+    """
+    from types import SimpleNamespace
+
+    from ogk_agent.platform.windows import process_identity
+
+    monkeypatch.setattr(process_identity, "_wts", SimpleNamespace(session_of_pid=lambda _pid: None))
+
+
 class FakeWmiSource:
     """Wait for instructions so tests can decide exactly when the worker receives an event."""
 

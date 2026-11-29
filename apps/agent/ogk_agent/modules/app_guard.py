@@ -137,11 +137,15 @@ class FileHasher:
                 if remaining < 0:
                     return None
                 digest.update(chunk)
-            current = os.fstat(file.fileno())
-            same_file = (current.st_ino, current.st_mtime_ns, current.st_ctime_ns) == (
+            # Ask the PATH again, exactly as the first stat did. `os.fstat` on the open handle
+            # reports a different "ctime" than `path.stat()` on Windows (change time versus
+            # creation time), which made every hash fail there (found on the Windows 10 machine).
+            current = path.stat()
+            same_file = (current.st_ino, current.st_mtime_ns, current.st_ctime_ns, current.st_size) == (
                 metadata.st_ino,
                 metadata.st_mtime_ns,
                 metadata.st_ctime_ns,
+                metadata.st_size,
             )
             if remaining or not same_file:
                 return None
