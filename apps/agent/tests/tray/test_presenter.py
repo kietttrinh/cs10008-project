@@ -88,3 +88,36 @@ def test_nt1_popup_snapshot_before_and_after_status():
         assert snap.subtext == expected_used
         assert snap.remaining_pct == 47
         assert not tr.missing, (loc, tr.missing)
+
+
+def test_f3_3_popup_segments_split_study_play_other():
+    tr = Translator(locale="vi")
+    p = TrayPresenter(tr)
+    p.handle(ipc.StatusUpdate(phase="ACTIVE", remaining_sec=660, quota_sec=5400, budgets={"games": 900}))
+    assert [s.minutes for s in p.popup_snapshot().segments] == [0, 0, 79]
+
+    p.handle(
+        ipc.TodayReport(
+            items=[
+                ipc.TodayItem(subject="olm.vn", category="education", seconds=2400),
+                ipc.TodayItem(subject="minecraft.exe", category="games", seconds=1800),
+                ipc.TodayItem(subject="msedge.exe", category="uncategorized", seconds=540),
+            ]
+        )
+    )
+    snap = p.popup_snapshot()
+    assert [(s.kind, s.minutes, s.limit_minutes, s.permille) for s in snap.segments] == [
+        ("study", 40, None, 444),
+        ("play", 30, 45, 333),
+        ("other", 9, None, 100),
+    ]
+    assert snap.segments[0].label == "📚 Học tập: 40p"
+    assert snap.segments[1].label == "🎮 Chơi: 30/45p"
+    assert snap.remaining_label == "⚪ Còn lại: 11p"
+
+    tr.set_locale("en")
+    en_snap = p.popup_snapshot()
+    assert en_snap.segments[0].label == "📚 Study: 40m"
+    assert en_snap.segments[1].label == "🎮 Play: 30/45m"
+    assert en_snap.remaining_label == "⚪ Remaining: 11m"
+    assert not tr.missing

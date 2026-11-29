@@ -8,20 +8,30 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 
-from PySide6.QtCore import QRect, Qt
-from PySide6.QtGui import QCursor, QGuiApplication, QHideEvent, QIcon
+from PySide6.QtCore import QRect, QRectF, Qt
+from PySide6.QtGui import (
+    QColor,
+    QCursor,
+    QGuiApplication,
+    QHideEvent,
+    QIcon,
+    QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPaintEvent,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
-    QProgressBar,
     QPushButton,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
 
-from tray.presenter import PopupSnapshot
+from tray.presenter import BarSegment, PopupSnapshot
 
 _STYLESHEET = """
 QFrame#card {
@@ -49,10 +59,18 @@ QPushButton#langPill {
     font-weight: 600;
 }
 QPushButton#langPill:checked { background-color: #2563EB; color: #FFFFFF; border-color: #2563EB; }
-QFrame#heroCard { background-color: #F0F7FF; border: 1px solid #DBEAFE; border-radius: 10px; }
+QFrame#heroCard { background-color: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 10px; }
 QLabel#headlineLabel { font-size: 14pt; font-weight: 700; color: #0F172A; }
-QLabel#subtextLabel { font-size: 10pt; color: #475569; }
-QProgressBar#timeBar { background-color: #E2E8F0; border: none; border-radius: 5px; }
+QLabel#subtextLabel { font-size: 9.5pt; color: #475569; }
+QLabel#legendStudy {
+    background-color: #DBEAFE; color: #1E40AF; border-radius: 7px; padding: 2px 7px; font-size: 8.5pt; font-weight: 600;
+}
+QLabel#legendPlay {
+    background-color: #FEF3C7; color: #92400E; border-radius: 7px; padding: 2px 7px; font-size: 8.5pt; font-weight: 600;
+}
+QLabel#legendOther {
+    background-color: #EDE9FE; color: #5B21B6; border-radius: 7px; padding: 2px 7px; font-size: 8.5pt; font-weight: 600;
+}
 QPushButton#primaryBtn {
     background-color: #2563EB;
     color: #FFFFFF;
@@ -90,12 +108,67 @@ QFrame#divider { background-color: #E2E8F0; max-height: 1px; }
 
 _VIEW_ICONS = {"today": "📊", "rules": "📜", "changes": "🔔"}
 _REQ_ICONS = {"more_time": "⏰", "wrong_block": "🙋"}
+_SEGMENT_COLORS = {"study": "#2563EB", "play": "#F59E0B", "other": "#8B5CF6"}
+_LEGEND_NAMES = {"study": "legendStudy", "play": "legendPlay", "other": "legendOther"}
 
 
-def _bar_color(phase: str, pct: int) -> str:
-    if phase in ("WARNING", "GRACE", "LOCKED") or pct <= 15:
-        return "#DC2626" if phase in ("GRACE", "LOCKED") else "#D97706"
-    return "#16A34A"
+class SegmentedTimeBar(QWidget):
+    """Multi-color rounded bar (study/play/other + remaining track). Owner: SV-UI · Task: T-016"""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.segments: tuple[BarSegment, ...] = ()
+        self.remaining_label = ""
+        self.setFixedHeight(12)
+        self.setMouseTracking(True)
+
+    def set_segments(self, segments: tuple[BarSegment, ...], remaining_label: str = "") -> None:
+        self.segments = segments
+        self.remaining_label = remaining_label
+        self.update()
+
+    def _segment_spans(self, width: float) -> list[tuple[float, float, BarSegment]]:
+        spans: list[tuple[float, float, BarSegment]] = []
+        x = 0.0
+        for seg in self.segments:
+            if seg.permille <= 0 or x >= width:
+                continue
+            seg_w = min(width - x, max(4.0, width * seg.permille / 1000.0))
+            spans.append((x, x + seg_w, seg))
+            x += seg_w + 1.5
+        return spans
+
+    def tooltip_at(self, pos_x: float) -> str:
+        w = float(self.width())
+        if w <= 0:
+            return ""
+        for start, end, seg in self._segment_spans(w):
+            if start <= pos_x <= end:
+                return seg.label
+        return self.remaining_label
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        tip = self.tooltip_at(event.position().x())
+        if tip:
+            QToolTip.showText(event.globalPosition().toPoint(), tip, self)
+        else:
+            QToolTip.hideText()
+        super().mouseMoveEvent(event)
+
+    def paintEvent(self, _event: QPaintEvent) -> None:
+        w, h = self.width(), self.height()
+        if w <= 0 or h <= 0:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        clip = QPainterPath()
+        clip.addRoundedRect(QRectF(0, 0, w, h), h / 2, h / 2)
+        painter.setClipPath(clip)
+        painter.fillRect(0, 0, w, h, QColor("#E2E8F0"))
+
+        for start, end, seg in self._segment_spans(float(w)):
+            painter.fillRect(QRectF(start, 0, end - start, h), QColor(_SEGMENT_COLORS.get(seg.kind, "#64748B")))
+        painter.end()
 
 
 class TrayPopup(QWidget):
@@ -123,13 +196,14 @@ class TrayPopup(QWidget):
         outer.setContentsMargins(6, 6, 6, 6)
         self.card = QFrame(self)
         self.card.setObjectName("card")
-        self.card.setMinimumWidth(348)
+        self.card.setMinimumWidth(356)
         outer.addWidget(self.card)
 
         body = QVBoxLayout(self.card)
         body.setContentsMargins(16, 14, 16, 14)
         body.setSpacing(10)
         self.lang_buttons: dict[str, QPushButton] = {}
+        self.segment_labels: dict[str, QLabel] = {}
         self.request_buttons: dict[str, QPushButton] = {}
         self.view_buttons: dict[str, QPushButton] = {}
         body.addLayout(self._build_header())
@@ -173,16 +247,21 @@ class TrayPopup(QWidget):
         self.headline_label = QLabel(box)
         self.headline_label.setObjectName("headlineLabel")
         self.headline_label.setWordWrap(True)
-        self.progress_bar = QProgressBar(box)
-        self.progress_bar.setObjectName("timeBar")
-        self.progress_bar.setRange(0, 100)
-        self.progress_bar.setTextVisible(False)
-        self.progress_bar.setFixedHeight(10)
+        self.time_bar = SegmentedTimeBar(box)
+        legend = QHBoxLayout()
+        legend.setSpacing(6)
+        for kind, obj_name in _LEGEND_NAMES.items():
+            chip = QLabel(box)
+            chip.setObjectName(obj_name)
+            self.segment_labels[kind] = chip
+            legend.addWidget(chip)
+        legend.addStretch()
         self.subtext_label = QLabel(box)
         self.subtext_label.setObjectName("subtextLabel")
         self.subtext_label.setWordWrap(True)
         col.addWidget(self.headline_label)
-        col.addWidget(self.progress_bar)
+        col.addWidget(self.time_bar)
+        col.addLayout(legend)
         col.addWidget(self.subtext_label)
         return box
 
@@ -225,9 +304,10 @@ class TrayPopup(QWidget):
         self.phase_label.setText(snap.phase_badge)
         self.headline_label.setText(snap.headline)
         self.subtext_label.setText(snap.subtext)
-        self.progress_bar.setValue(snap.remaining_pct)
-        color = _bar_color(snap.phase, snap.remaining_pct)
-        self.progress_bar.setStyleSheet(f"QProgressBar#timeBar::chunk {{ background: {color}; border-radius: 5px; }}")
+        self.time_bar.set_segments(snap.segments, snap.remaining_label)
+        for seg in snap.segments:
+            if seg.kind in self.segment_labels:
+                self.segment_labels[seg.kind].setText(seg.label)
         for name, btn in self.request_buttons.items():
             btn.setText(f"{_REQ_ICONS[name]}  {snap.labels[name]}")
         for name, btn in self.view_buttons.items():
