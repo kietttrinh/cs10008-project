@@ -19,7 +19,7 @@ def dns_restore(
     *,
     attempts: int = RESTORE_ATTEMPTS,
     pause_sec: float = RESTORE_PAUSE_SEC,
-    sleep: Callable[[float], None] = time.sleep,
+    sleep: Callable[[float], None] | None = None,
 ) -> int:
     """Return the number of adapter families restored from the saved settings.
 
@@ -36,7 +36,7 @@ def dns_restore(
         except Exception:
             if attempt == attempts - 1:
                 raise
-            sleep(pause_sec)
+            (sleep or time.sleep)(pause_sec)  # looked up late so tests can replace it
     return 0  # unreachable: the loop returns or raises
 
 
