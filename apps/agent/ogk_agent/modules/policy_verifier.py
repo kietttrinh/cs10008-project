@@ -32,7 +32,7 @@ class Verified:
 
 @dataclass(frozen=True, slots=True)
 class Rejected:
-    """Refused. `code` is one of the codes of `bus_events.PolicyRejected`.
+    """Refused. `code` is one of the codes of `bus_messages.PolicyRejected`.
 
     `version` is filled only when the signature was good (so the number is trustworthy). For
     `bad_signature` and `unknown_kid` it is None: the body is unproven, so nothing inside it

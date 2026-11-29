@@ -13,7 +13,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from hypothesis import given
 from hypothesis import strategies as st
 from ogk_agent.modules.policy_verifier import PolicyVerifier, Rejected, Verified
-from ogk_agent.service.bus_events import PolicyRejected
+from ogk_agent.service.bus_messages import PolicyRejected
 from ogk_core.crypto.signing import sign
 from ogk_core.protocol.messages import SignedEnvelope
 

@@ -36,7 +36,7 @@ from ogk_agent.modules.dns_guard.pipeline import (
     ValidateFilter,
     Verdict,
 )
-from ogk_agent.service.bus_events import BudgetsChanged, PolicyActivated
+from ogk_agent.service.bus_messages import BudgetsChanged, PolicyActivated
 from ogk_agent.service.event_bus import EventBus
 
 log = structlog.get_logger()

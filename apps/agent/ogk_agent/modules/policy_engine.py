@@ -19,7 +19,7 @@ from ogk_core.protocol.messages import SignedEnvelope
 
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
 from ogk_agent.modules.policy_verifier import PolicyVerifier, Rejected
-from ogk_agent.service.bus_events import (
+from ogk_agent.service.bus_messages import (
     OfflineModeChanged,
     PolicyActivated,
     PolicyReceived,

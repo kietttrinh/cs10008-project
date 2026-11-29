@@ -110,7 +110,7 @@ Observed on the test machine (Windows 10, Python 3.12): with the guard running, 
    from ogk_agent.modules.policy_engine import PolicyEngine
    from ogk_agent.modules.policy_verifier import PolicyVerifier
    from ogk_agent.platform.fake.clock import FakeClock
-   from ogk_agent.service.bus_events import PolicyReceived
+   from ogk_agent.service.bus_messages import PolicyReceived
    from ogk_agent.service.event_bus import EventBus
    from ogk_agent.store.pinned_keys import load_pinned_keys
    from ogk_agent.store.policy_cache import PolicyCache
