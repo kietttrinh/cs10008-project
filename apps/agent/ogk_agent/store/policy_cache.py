@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import time
 from pathlib import Path
 from uuid import uuid4
 
@@ -20,6 +21,25 @@ from ogk_core.protocol.messages import SignedEnvelope
 MAX_CACHE_BYTES = 8 * 1024 * 1024
 _MAX_FLOOR_BYTES = 128  # The file only needs room for a single version number.
 _MAX_FLOOR_VERSION = 2**31
+
+
+def _replace_with_retry(source: Path, destination: Path, *, attempts: int = 8, pause_s: float = 0.02) -> None:
+    """`os.replace`, retried a few times when Windows says "access denied".
+
+    On Windows a replace fails with `PermissionError` while another thread or process (a
+    second writer, a reader, an antivirus scan) has the destination open or is replacing
+    it at that very moment. The condition clears within milliseconds, so a short retry is
+    the standard remedy. On POSIX the first attempt always works. The last failure is
+    raised so a real permission problem (a read-only folder) is still reported.
+    """
+    for attempt in range(attempts):
+        try:
+            os.replace(source, destination)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(pause_s * (attempt + 1))
 
 
 class PolicyCacheCorrupt(Exception):
@@ -76,7 +96,7 @@ class PolicyCache:
                 handle.write(raw)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(tmp, path)
+            _replace_with_retry(tmp, path)
         except BaseException:
             with contextlib.suppress(OSError):
                 tmp.unlink(missing_ok=True)
