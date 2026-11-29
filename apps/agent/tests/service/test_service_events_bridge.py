@@ -262,3 +262,27 @@ def test_f4_6_windows_svcotherex_publishes_mapped_events_and_returns_none() -> N
     assert service.SvcOtherEx(win32service.SERVICE_CONTROL_POWEREVENT, se.PBT_APMSUSPEND, None) is None
     assert service.SvcOtherEx(win32service.SERVICE_CONTROL_STOP, 0, None) is None  # not ours: ignored
     assert host.events == [SessionChanged(kind="lock", session_id=3), PowerEvent(kind="suspend")]
+
+
+@pytest.mark.windows
+@windows_only
+def test_f4_6_windows_svcotherex_logs_publish_exception_and_returns_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import servicemanager
+    from ogk_agent.platform.windows.service_framework import OGKService
+
+    events: list[object] = []
+
+    class FailingHost:
+        def publish(self, event: object) -> bool:
+            events.append(event)
+            raise RuntimeError("private.example")
+
+    errors: list[str] = []
+    monkeypatch.setattr(servicemanager, "LogErrorMsg", errors.append)
+    service = OGKService.__new__(OGKService)
+    service._host = FailingHost()  # type: ignore[assignment]
+    assert service.SvcOtherEx(SESSION, se.WTS_SESSION_LOCK, (3,)) is None
+    assert events == [SessionChanged(kind="lock", session_id=3)]
+    assert errors == ["OGK control_failed"]
