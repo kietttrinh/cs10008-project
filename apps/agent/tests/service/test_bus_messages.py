@@ -26,6 +26,7 @@ def test_the_list_is_not_empty_and_covers_the_main_flows() -> None:
     names = {cls.__name__ for cls in EVENT_CLASSES}
     assert {"PolicyReceived", "PolicyActivated", "PolicyRejected", "OfflineModeChanged"} <= names
     assert {"SessionChanged", "PowerEvent", "TrayConnected", "TrayLost", "UserInput"} <= names
+    assert {"ForegroundReported", "ForegroundChanged"} <= names
     assert {"QuotaWarning", "GraceStarted", "LockRequested", "BudgetsChanged"} <= names
     assert {"AppBlocked", "DomainBlocked", "CommandReceived", "StatusChanged"} <= names
 

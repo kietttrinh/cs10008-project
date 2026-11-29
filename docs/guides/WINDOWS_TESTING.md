@@ -199,6 +199,40 @@ Observed on the test machine (Windows 10, Python 3.12): with the guard running, 
    Remove-Item Env:OGK_POLICY_TEST_DIR
    ```
 
+### T-030 AppGuard
+
+AppGuard recognises a program by the SHA-256 of its file, so a renamed copy is still found. The check below uses `ping.exe` instead of `notepad.exe` on purpose: on Windows 10 a copy of `notepad.exe` cannot start without its language files and exits by itself within 0.1 s, which would look like a kill. `ping.exe` is self-contained. Everything runs in a **normal** PowerShell window on the VM desktop (the dev tray opens the NT1 gate for the console session).
+
+1. From the repository root, make the renamed copy, get the hash and sign a policy that blocks that hash. The signer writes `keys.json` and `policy.json`; the second command prints the child id used in `config.toml`.
+
+   ```powershell
+   uv sync --all-packages --python 3.12
+   $root = Join-Path $env:LOCALAPPDATA "OGK-T030-test"
+   if (Test-Path $root) { throw "Remove $root before a new run." }
+   $data = Join-Path $root "OGK"
+   Copy-Item "$env:SystemRoot\System32\ping.exe" "$env:TEMP\game.exe"
+   $hash = (Get-FileHash "$env:SystemRoot\System32\ping.exe" -Algorithm SHA256).Hash.ToLower()
+   uv run python apps/agent/devkit/sign_policy.py --now --version 1 --block-app "ping.exe:$hash" --out "$data"
+   $child = (Get-Content -Raw (Join-Path $data "policy.json") | ConvertFrom-Json).body.child_id
+   "child_id = `"$child`"" | Set-Content -Encoding ascii (Join-Path $data "config.toml")
+   ```
+
+2. Start the agent with the test tray in this window and leave it open. Expect the `DEV TRAY STAND-IN` banner and `state=running`.
+
+   ```powershell
+   $env:Path = "$(Join-Path (Resolve-Path .venv).Path 'Scripts');$env:Path"
+   $env:ProgramData = $root
+   python -m ogk_agent.service debug --dev-tray
+   ```
+
+3. In a **second** PowerShell window run the renamed copy (it pings for 40 s unless it is ended): `& "$env:TEMP\game.exe" -n 40 127.0.0.1`. Expect it to stop within about a second and the first window to print `dev_tray: app_blocked name=ping.exe reason=app_blocked category=tools`. Record the time with `Measure-Command { & "$env:TEMP\game.exe" -n 40 127.0.0.1 | Out-Null }`. Measured by the lead on the test machine: 0.20 s with the WMI monitor, 1.05 s with the polling fallback.
+4. Run the original: `& "$env:SystemRoot\System32\ping.exe" -n 5 127.0.0.1`. Expect it to run to the end (system folder is never touched).
+5. Stop the agent (Ctrl+C), start `game.exe -n 40 127.0.0.1` in the second window, then start the agent again: the running copy is ended right after the policy is activated (scan of running programs).
+6. Idle cost: with the agent running and no blocked app, measure the CPU of its Python process for 10 minutes: `Get-Counter '\Process(python*)\% Processor Time' -SampleInterval 5 -MaxSamples 120 | ForEach-Object { $_.CounterSamples.CookedValue } | Measure-Object -Average`. Expect an average well below 1 % (the WMI monitor is event driven). Paste the number.
+7. Clean up: `Remove-Item -Recurse -Force $root; Remove-Item "$env:TEMP\game.exe"`.
+
+What to paste back: the lines of steps 3 to 6 and anything that behaved differently.
+
 ### T-013 service host and Supervisor
 Run everything in an **elevated** PowerShell (Run as administrator), from the repository folder, after `uv sync --all-packages --python 3.12`. The service runs as SYSTEM from the repository path, so use these scripts on a **test machine only** (the production installer is T-060).
 

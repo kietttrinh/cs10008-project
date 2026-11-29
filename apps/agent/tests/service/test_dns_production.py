@@ -30,7 +30,7 @@ def test_production_dns_module_order(platform: str, configure_builder: None) -> 
     agent = agent_module.build_production_agent(platform=platform, dns_configurator=FakeDnsConfigurator())
     expected = ["screen_time", "policy_engine"]
     if platform == "win32":
-        expected += ["dns_guard", "dns_config"]
+        expected = ["screen_time", "app_guard", "policy_engine", "dns_guard", "dns_config"]
         assert agent.modules[-2]._listen == (("127.0.0.1", 53), ("::1", 53))
     assert [module.name for module in agent.modules] == expected
 

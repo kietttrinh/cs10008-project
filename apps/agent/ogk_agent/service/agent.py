@@ -225,7 +225,7 @@ def build_production_agent(
 
     bus, ctx = _build_context(data_dir, SystemClock())
     gate.attach(bus)
-    modules = _build_policy_modules(bus, ctx, gate, sessions, exempt_domains)
+    modules = _build_policy_modules(bus, ctx, gate, sessions, exempt_domains, platform)
     if platform == "win32":
         modules.extend(_build_dns_modules(bus, ctx, gate, exempt_domains, dns_configurator))
     if dev_tray and dev_tray_available():
@@ -234,7 +234,12 @@ def build_production_agent(
 
 
 def _build_policy_modules(
-    bus: EventBus, ctx: AgentContext, gate: EnforcementGate, sessions: SessionInfo, exempt_domains: Sequence[str]
+    bus: EventBus,
+    ctx: AgentContext,
+    gate: EnforcementGate,
+    sessions: SessionInfo,
+    exempt_domains: Sequence[str],
+    platform: str,
 ) -> list[Module]:
     data_dir = ctx.data_dir
     config, strategy = _runtime_config(data_dir)
@@ -259,8 +264,14 @@ def _build_policy_modules(
         session_info=sessions,
         status_writer=StatusWriter(data_dir / "status.json"),
     )
-    # The meter must be listening before the engine announces the cached policy.
-    return [meter, engine]
+    # The meter must be listening before the engine announces the cached policy. AppGuard
+    # also subscribes at construction, so it learns the policy whichever way the order falls.
+    modules: list[Module] = [meter]
+    app_guard = _app_guard_module(bus, ctx, gate, platform)
+    if app_guard is not None:
+        modules.append(app_guard)
+    modules.append(engine)
+    return modules
 
 
 def _build_dns_modules(
@@ -313,6 +324,25 @@ def _bind_dns_gate(bus: EventBus, gate: EnforcementGate, guard: DnsGuard) -> Non
     # The gate and guard register first, so the state and saved trie are ready here.
     for event_type in (TrayConnected, TrayLost, SessionChanged, PolicyActivated):
         bus.subscribe(event_type, sync)
+
+
+def _app_guard_module(bus: EventBus, ctx: AgentContext, gate: EnforcementGate, platform: str) -> Module | None:
+    """AppGuard needs Windows process APIs, so other systems run without it.
+
+    WMI (event driven) is tried first; if it fails, the Supervisor restarts the module and the
+    factory hands out the polling monitor (see `AppGuard.start`).
+    """
+    if platform != "win32":
+        return None
+    from ogk_agent.modules.app_guard import AppGuard, FileHasher, SystemPathGuard
+    from ogk_agent.platform.polling_monitor import PollingProcessMonitor
+    from ogk_agent.platform.ports import ProcessMonitor
+    from ogk_agent.platform.windows.process_monitor import WmiProcessMonitor
+
+    def monitor_for(kind: str) -> ProcessMonitor:
+        return WmiProcessMonitor() if kind == "wmi" else PollingProcessMonitor()
+
+    return AppGuard(bus, ctx, monitor_factory=monitor_for, hasher=FileHasher(), gate=gate, path_guard=SystemPathGuard())
 
 
 def _runtime_config(data_dir: Path) -> tuple[AgentConfig, OfflinePolicyStrategy]:

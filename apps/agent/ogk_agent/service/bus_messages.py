@@ -105,6 +105,13 @@ class UserInput:
 
 
 @dataclass(frozen=True, slots=True)
+class ForegroundReported:
+    """Forward only the executable name so AppGuard can look up its category."""
+
+    exe_name: str
+
+
+@dataclass(frozen=True, slots=True)
 class ForegroundChanged:
     """The tray reported the foreground exe name only (NT2); `category` comes from the policy."""
 
