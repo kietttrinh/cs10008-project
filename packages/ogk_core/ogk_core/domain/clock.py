@@ -26,6 +26,10 @@ class TrustedTime:
     def sync(self, server_time: datetime) -> None:
         self._anchor_wall, self._anchor_mono = server_time, self.clock.monotonic()
 
+    def raise_floor(self, t: datetime) -> None:
+        """Restore an aware timestamp so rebooting cannot move trusted time backwards."""
+        self._high_water = max(self._high_water, t)
+
     def now(self) -> datetime:
         t = self._anchor_wall + timedelta(seconds=self.clock.monotonic() - self._anchor_mono)
         self._high_water = max(self._high_water, t)  # time never goes backwards
