@@ -274,3 +274,38 @@ class Policy:
         if decision.verdict == Verdict.LIMIT:
             return replace(decision, minutes=budgets.minutes_left(decision.category))
         return decision
+
+
+def safe_default_policy(*, child_id: str, now: datetime, tz: ZoneInfo | None = None) -> Policy:
+    """Keep basic content settings in force while the agent waits for a trusted policy.
+
+    The schedules and quotas leave the computer usable, and the distant expiry keeps
+    offline time from causing a lock. Version zero leaves room for the first signed policy.
+    """
+    try:
+        expires_at = now.replace(year=now.year + 100)
+    except ValueError:
+        if (now.month, now.day) != (2, 29):
+            raise
+        # Some century years have no February 29, so use the last day of the month.
+        expires_at = now.replace(year=now.year + 100, day=28)
+    schedule = Schedule.all_open()
+    return Policy(
+        policy_id="safe-default",
+        child_id=child_id,
+        version=0,
+        issued_at=now,
+        expires_at=expires_at,
+        tz=tz or ZoneInfo("UTC"),
+        quota_min_weekday=1440,
+        quota_min_weekend=1440,
+        schedule_weekday=schedule,
+        schedule_weekend=schedule,
+        budgets={},
+        app_rules=(),
+        domain_rules=(),
+        category_verdicts={"adult": Verdict.BLOCK},
+        safesearch="strict",
+        set_by_display="OGK",
+        set_by_at=now,
+    )

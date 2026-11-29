@@ -313,3 +313,24 @@ def test_policy_copies_collections_and_normalizes_timestamps(make_policy):
         configured.budgets["games"] = 99
     with pytest.raises(FrozenInstanceError):
         configured.version = 2
+
+
+@pytest.mark.parametrize("tz", [None, ZoneInfo("Asia/Ho_Chi_Minh")])
+def test_safe_default_policy_keeps_content_settings_without_time_locks(tz: ZoneInfo | None) -> None:
+    now = datetime(2028, 2, 29, 18, tzinfo=UTC)
+    default = policy.safe_default_policy(child_id="child-1", now=now, tz=tz)
+
+    assert (default.policy_id, default.child_id, default.version) == ("safe-default", "child-1", 0)
+    assert (default.issued_at, default.set_by_at, default.set_by_display) == (now, now, "OGK")
+    assert default.expires_at == datetime(2128, 2, 29, 18, tzinfo=UTC)
+    assert default.tz == (tz or ZoneInfo("UTC"))
+    assert default.safesearch == "strict"
+    assert default.category_verdicts == {"adult": Verdict.BLOCK}
+    assert not default.budgets
+    assert not default.app_rules
+    assert not default.domain_rules
+    assert not default.domain_trie().root
+    for day in (26, 28):  # Saturday and Monday in the policy's time zone.
+        local = default.local(datetime(2028, 2, day, 12, tzinfo=UTC))
+        assert default.schedule_for(local) == Schedule.all_open()
+        assert default.quota_sec_for(local) == 86400
