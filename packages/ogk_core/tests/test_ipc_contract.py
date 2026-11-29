@@ -67,3 +67,19 @@ def test_rules_changes_and_query_roundtrip():
 
     t2s = ipc.QueryView(view="rules")
     assert ipc.parse_from_tray(ipc.frame(t2s)[4:]) == t2s
+
+    req = ipc.ChildRequest(kind="more_time", minutes=15, reason="homework")
+    assert ipc.parse_from_tray(ipc.frame(req)[4:]) == req
+
+    with pytest.raises(ValidationError):
+        ipc.ChildRequest(kind="wrong_block", subject="example.test", reason="homework")
+    with pytest.raises(ValidationError):
+        ipc.RulesSummary(
+            quota_weekday_min=90,
+            quota_weekend_min=150,
+            weekday_b64=b64,
+            weekend_b64=b64,
+            category_budgets={"Invalid-Key": 10},
+            set_by="Mẹ",
+            updated_at="2026-10-27T19:42:00",  # missing timezone
+        )

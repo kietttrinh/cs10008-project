@@ -31,7 +31,7 @@ class RequestVM:
     kind: Literal["more_time", "wrong_block"]
     subject: str
     minutes: int
-    note: str
+    reason: Literal["homework", "unfinished", "other"] | None
     created_at: str  # ISO 8601; the template formats it with fmt.dt()
     status: Literal["pending", "approved", "denied"]
 

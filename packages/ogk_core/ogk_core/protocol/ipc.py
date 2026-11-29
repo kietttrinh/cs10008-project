@@ -11,9 +11,11 @@ from __future__ import annotations
 import struct
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 MAX_FRAME = 64 * 1024
+CategoryKey = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,31}$")]
+RequestReason = Literal["homework", "unfinished", "other"]
 
 
 class _Msg(BaseModel):
@@ -90,11 +92,15 @@ class RulesSummary(_Msg):
     quota_weekend_min: int = Field(ge=0, le=1440)
     weekday_b64: str = Field(min_length=56, max_length=56)
     weekend_b64: str = Field(min_length=56, max_length=56)
-    category_budgets: dict[str, int | None] = {}
-    category_verdicts: dict[str, Literal["allow", "block", "limit"]] = {}
+    category_budgets: dict[CategoryKey, Annotated[int, Field(ge=0, le=1440)] | None] = Field(
+        default_factory=dict, max_length=64
+    )
+    category_verdicts: dict[CategoryKey, Literal["allow", "block", "limit"]] = Field(
+        default_factory=dict, max_length=64
+    )
     safesearch: Literal["strict", "moderate", "off"] = "strict"
     set_by: str = Field(max_length=64)
-    updated_at: str = Field(max_length=64)
+    updated_at: AwareDatetime
 
 
 class AuditItemView(_Msg):
@@ -106,6 +112,8 @@ class AuditItemView(_Msg):
 
 
 class PolicyChanges(_Msg):
+    """Locally computed from consecutive signed policy diffs and signed commands (max 100 items)."""
+
     type: Literal["changes"] = "changes"
     items: list[AuditItemView] = Field(default_factory=list, max_length=100)
 
@@ -131,8 +139,14 @@ class ChildRequest(_Msg):
     type: Literal["child_request"] = "child_request"
     kind: Literal["more_time", "wrong_block"]
     subject: str = Field(default="", max_length=253)
-    minutes: int = Field(default=0, ge=0, le=120)
-    note: str = Field(default="", max_length=140)
+    minutes: int = Field(default=0, ge=0, le=240)
+    reason: RequestReason | None = None
+
+    @model_validator(mode="after")
+    def _reason_only_for_more_time(self) -> ChildRequest:
+        if self.kind == "wrong_block" and self.reason is not None:
+            raise ValueError("reason is only allowed for more_time requests")
+        return self
 
 
 class QueryView(_Msg):
