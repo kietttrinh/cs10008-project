@@ -42,6 +42,21 @@ class WmiSource(Protocol):
         ...
 
 
+_WBEM_E_TIMED_OUT = -2147209215  # 0x80043001: "no event arrived in time", not a failure
+
+
+def is_wmi_timeout(error: object) -> bool:
+    """True when a COM error from `NextEvent` only means "nothing happened yet".
+
+    The scripting API wraps the WMI status in an `excepinfo` tuple whose sixth item is the
+    real status code; the outer `hresult` is only a generic "exception occurred".
+    """
+    info = getattr(error, "excepinfo", None)
+    if isinstance(info, tuple) and len(info) >= 6 and info[5] == _WBEM_E_TIMED_OUT:
+        return True
+    return getattr(error, "hresult", None) == _WBEM_E_TIMED_OUT
+
+
 class _WindowsWmiSource:
     """Keep COM initialization and cleanup on the worker that reads the events."""
 
@@ -50,21 +65,27 @@ class _WindowsWmiSource:
 
     def watch(self, stop: Event, ready: Callable[[], None]) -> Iterator[WmiStart]:
         import pythoncom
+        import pywintypes
+        import win32com.client
 
         pythoncom.CoInitialize()
         self._com_initialized = True
 
-        import wmi
-
-        # Subscribe to the start trace directly so WMI does not poll the process list.
-        watcher = wmi.WMI().watch_for(raw_wql="SELECT * FROM Win32_ProcessStartTrace")
+        # Subscribe to the start trace directly through the WMI scripting objects. The `wmi`
+        # convenience package cannot be used here: its watcher expects a `TargetInstance`
+        # property that the event class Win32_ProcessStartTrace does not have (measured on
+        # the Windows 10 test machine).
+        service = win32com.client.GetObject(r"winmgmts:\\.\root\cimv2")
+        source = service.ExecNotificationQuery("SELECT * FROM Win32_ProcessStartTrace")
         ready()
         while not stop.is_set():
             try:
-                event = watcher(timeout_ms=1000)
-            except wmi.x_wmi_timed_out:
-                continue  # Wake periodically so an idle watcher can still stop.
-            yield {"pid": int(event.ProcessID), "name": event.ProcessName}
+                event = source.NextEvent(1000)
+            except pywintypes.com_error as error:
+                if is_wmi_timeout(error):
+                    continue  # Wake periodically so an idle watcher can still stop.
+                raise
+            yield {"pid": int(event.ProcessID), "name": str(event.ProcessName)}
 
     def close(self) -> None:
         if self._com_initialized:

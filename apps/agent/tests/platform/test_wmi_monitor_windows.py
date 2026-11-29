@@ -21,7 +21,6 @@ async def test_wmi_observes_and_terminates_its_own_notepad_process() -> None:
     """Use the launched PID so the test leaves other Notepad windows alone."""
 
     import_module("pythoncom")
-    import_module("wmi")
     import psutil
     from ogk_agent.platform.windows.process_monitor import WmiProcessMonitor
 

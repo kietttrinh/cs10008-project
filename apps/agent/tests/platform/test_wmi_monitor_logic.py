@@ -231,3 +231,29 @@ def test_exe_path_is_discarded_if_pid_changes_during_lookup(monkeypatch: pytest.
     monkeypatch.setattr(psutil, "Process", Mock(return_value=process))
 
     assert wmi_monitor.WmiProcessMonitor().exe_path(101, 10.0) is None
+
+
+class _FakeComError:
+    """Same attributes as `pywintypes.com_error`, so the check runs on every OS."""
+
+    def __init__(self, hresult: int, excepinfo: object) -> None:
+        self.hresult = hresult
+        self.excepinfo = excepinfo
+
+
+def test_a_wmi_timeout_is_recognised_inside_the_excepinfo_tuple() -> None:
+    """Measured on Windows 10: NextEvent reports "no event yet" as a generic hresult plus a WMI status in excepinfo."""
+    from ogk_agent.platform.windows.process_monitor import is_wmi_timeout
+
+    timeout = _FakeComError(-2147352567, (0, "SWbemEventSource", "Timed out ", None, 0, -2147209215))
+    assert is_wmi_timeout(timeout)
+    assert is_wmi_timeout(_FakeComError(-2147209215, None))
+
+
+def test_other_com_errors_are_not_timeouts() -> None:
+    from ogk_agent.platform.windows.process_monitor import is_wmi_timeout
+
+    assert not is_wmi_timeout(_FakeComError(-2147352567, (0, "SWbemPropertySet", "Not found ", None, 0, -2147217406)))
+    assert not is_wmi_timeout(_FakeComError(-2147352567, None))
+    assert not is_wmi_timeout(_FakeComError(-2147352567, (0, "short")))
+    assert not is_wmi_timeout(object())
