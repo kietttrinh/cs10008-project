@@ -10,6 +10,7 @@ from typing import Protocol
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
 from ogk_agent.platform.session_signals import SessionInfo
 from ogk_agent.service.bus_messages import (
+    AppBlocked,
     GraceStarted,
     LockRequested,
     OfflineModeChanged,
@@ -26,7 +27,7 @@ from ogk_agent.service.event_bus import EventBus
 
 BANNER = "DEV TRAY STAND-IN: this console window is the visible tray (NT1); developer use only"
 Activity = Callable[[], tuple[int | None, int | None]]
-Notice = GraceStarted | LockRequested | OfflineModeChanged | PolicyRejected | QuotaWarning | UnlockGranted
+Notice = AppBlocked | GraceStarted | LockRequested | OfflineModeChanged | PolicyRejected | QuotaWarning | UnlockGranted
 
 
 class Locker(Protocol):
@@ -57,6 +58,7 @@ class DevTrayStandIn:
         self._session_id: int | None = None
         # Subscribe once so repeated starts cannot handle a single request twice.
         for event_type in (
+            AppBlocked,
             LockRequested,
             GraceStarted,
             QuotaWarning,
@@ -152,6 +154,9 @@ class DevTrayStandIn:
                 self._print(f"policy_rejected code={code}")
             case OfflineModeChanged(mode=mode):
                 self._print(f"offline_mode_changed mode={mode}")
+            case AppBlocked(exe_name=name, reason_code=reason, category=category):
+                # What the real tray would explain to the child (NT4): which app, why, which group.
+                self._print(f"app_blocked name={name} reason={reason} category={category}")
 
     @staticmethod
     def _print(line: str) -> None:
