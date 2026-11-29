@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import re
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime, time
+from datetime import UTC, datetime, time, timedelta
 from typing import Literal
 
 import structlog
@@ -92,6 +92,7 @@ class ScreenTimeMeter(Module):
         self._task: asyncio.Task[None] | None = None
         self._started = False
         self._last_contact_mono: float | None = None
+        self._last_server_time: datetime | None = None
         self._session_locked = self._suspended = False
         self._pending_parent_lock: str | None = None
         self._input: tuple[float, int] | None = None
@@ -257,11 +258,18 @@ class ScreenTimeMeter(Module):
 
     def _reset_day(self, local_now: datetime, tampered: bool, mono: float) -> bool:
         last_contact = self._last_contact_mono
+        online = last_contact is not None and 0 <= mono - last_contact <= _CONTACT_VALID_SEC
+        trusted_day = local_now.date()
+        if online and last_contact is not None and self._last_server_time is not None:
+            # A confirmed day comes from the SERVER's clock (its time at the contact plus the monotonic
+            # time since), never from a wall clock the child may have moved forward before booting.
+            server_now = self._last_server_time + timedelta(seconds=mono - last_contact)
+            trusted_day = server_now.astimezone(local_now.tzinfo).date()
         decision = should_reset(
             DayInputs(
                 saved_day=self._day,
-                trusted_day=local_now.date(),
-                online_confirmed=last_contact is not None and 0 <= mono - last_contact <= _CONTACT_VALID_SEC,
+                trusted_day=trusted_day,
+                online_confirmed=online,
                 mono_since_reset_sec=self._mono_since_reset,
                 standalone=self._standalone,
                 clock_tamper=tampered,
@@ -269,7 +277,7 @@ class ScreenTimeMeter(Module):
         )
         if not decision.reset:
             return False
-        self._day = local_now.date()
+        self._day = trusted_day
         self._mono_since_reset = 0.0
         self._clear_daily_events()
         self._meter.quota = self._quota_for_day()
@@ -476,8 +484,12 @@ class ScreenTimeMeter(Module):
         self._policy = policy
         self._meter.quota = self._quota_for_day()
         if self._awaiting_restore_quota:
+            # Apply the saved progress to this quota. Only a verified policy (version > 0) ends the
+            # wait: the engine may announce its built-in default (version 0, a larger quota) first,
+            # and the real policy that follows must still find the spent quota LOCKED, not IDLE.
             self._meter.restore_progress(self._meter.used, self._sent_warnings)
-            self._awaiting_restore_quota = False
+            if policy.version > 0:
+                self._awaiting_restore_quota = False
         elif self._meter.remaining() > 0 and self._meter.phase in (Phase.GRACE, Phase.LOCKED):
             self._meter.add_minutes(0)
             self._grace_sent = False
@@ -552,3 +564,4 @@ class ScreenTimeMeter(Module):
         if event.server_time.utcoffset() is not None:
             self.ctx.trusted_time.sync(event.server_time)
             self._last_contact_mono = self.ctx.clock.monotonic()
+            self._last_server_time = event.server_time

@@ -882,3 +882,44 @@ async def test_immediate_unlock_tick_does_not_charge_the_locked_interval(runtime
     assert module.snapshot()["used_sec"] == 1
     await runtime.tick()
     assert module.snapshot()["used_sec"] == 2
+
+
+async def test_restore_survives_the_built_in_fallback_policy_arriving_first(runtime: Runtime) -> None:
+    """After a reboot the engine may announce the safe default (bigger quota) before the real policy.
+
+    The spent quota of the saved state must still end up LOCKED once the real policy arrives:
+    no second grace period just because a fallback policy came first.
+    """
+    module = await runtime.boot()
+    await runtime.activate(1)
+    runtime.gate.open()
+    await runtime.use(120)
+    assert module.snapshot()["phase"] == "LOCKED"
+    await module.stop()
+
+    runtime.events.clear()
+    restarted = await runtime.boot()
+    await runtime.activate(120, version=0)  # the safe default: a large quota, version 0
+    assert restarted.snapshot()["phase"] == "IDLE"
+    await runtime.activate(1, version=1)  # the real policy arrives later
+    assert restarted.snapshot()["phase"] == "LOCKED"
+    await runtime.tick()
+    assert not runtime.seen(GraceStarted)
+
+
+async def test_a_server_day_older_than_the_wall_clock_does_not_reset_the_counter(runtime: Runtime) -> None:
+    """The PC boots with the wall clock moved a day forward, then the server says it is still the old day."""
+    runtime.standalone = False
+    now = runtime.clock.wall()
+    runtime.store.save(AgentState(1, now, now.date(), 120, {}, 100.0))
+    runtime.clock.w += timedelta(days=1)  # the child sets the clock to tomorrow before boot
+    runtime.ctx = AgentContext(runtime.clock, TrustedTime(runtime.clock), runtime.ctx.data_dir)
+    module = await runtime.boot()
+    await runtime.activate()
+    await runtime.bus.publish(ServerContact(now))  # the server still reports the saved day
+    await runtime.tick()
+    assert module.snapshot()["used_sec"] >= 120  # not wiped
+
+    await runtime.bus.publish(ServerContact(now + timedelta(days=1)))  # a real new day on the server
+    await runtime.tick()
+    assert module.snapshot()["used_sec"] < 10
