@@ -158,3 +158,42 @@ def test_f4_6_windows_wts_session_of_unknown_pid_is_none() -> None:
     from ogk_agent.platform.windows.session import WtsSessionInfo
 
     assert WtsSessionInfo().session_of_pid(0x7FFFFFF0) is None  # no such process: error -> None
+
+
+@pytest.mark.parametrize("new_active", [None, 2])
+@pytest.mark.parametrize("kind", ["logoff", "console_disconnect"])
+def test_f4_6_filter_accepts_departure_after_windows_changes_console(
+    new_active: int | None,
+    kind: str,
+) -> None:
+    fake = FakeSessionInfo(active=1)
+    flt = se.ActiveSessionFilter(fake)
+    assert flt.accept(SessionChanged(kind="logon", session_id=1))
+    fake.set_active(new_active)
+    assert flt.accept(SessionChanged(kind="lock", session_id=1)) is False
+    assert flt.accept(SessionChanged(kind=kind, session_id=1))  # type: ignore[arg-type]
+
+
+def test_f4_6_filter_accepts_first_event_when_it_is_a_queued_disconnect() -> None:
+    fake = FakeSessionInfo(active=1)
+    flt = se.ActiveSessionFilter(fake)
+    fake.set_active(None)
+    assert flt.accept(SessionChanged(kind="console_disconnect", session_id=1))
+
+
+def test_f4_6_filter_remembers_first_console_lookup_even_during_an_unrelated_event() -> None:
+    fake = FakeSessionInfo()
+    flt = se.ActiveSessionFilter(fake)
+    fake.set_active(1)
+    assert not flt.accept(SessionChanged(kind="unlock", session_id=2))
+    fake.set_active(None)
+    assert flt.accept(SessionChanged(kind="console_disconnect", session_id=1))
+
+
+def test_f4_6_filter_tracks_new_console_after_accepting_departure() -> None:
+    fake = FakeSessionInfo(active=1)
+    flt = se.ActiveSessionFilter(fake)
+    fake.set_active(2)
+    assert flt.accept(SessionChanged(kind="console_disconnect", session_id=1))
+    fake.set_active(None)
+    assert flt.accept(SessionChanged(kind="logoff", session_id=2))
