@@ -23,6 +23,7 @@ from ogk_agent.service.bus_events import (
     LockRequested,
     OfflineModeChanged,
     PolicyActivated,
+    PolicyRejected,
     PowerEvent,
     QuotaWarning,
     ServerContact,
@@ -41,6 +42,7 @@ from ogk_core.domain.clock import TrustedTime
 from ogk_core.domain.offline import NORMAL_RULES, EffectiveRules
 from ogk_core.domain.policy import Policy
 from ogk_core.domain.schedule import Schedule
+from structlog.testing import capture_logs
 
 DEGRADED = EffectiveRules("degraded_safe", True, False, "night_only")
 ENFORCEMENT = (QuotaWarning, GraceStarted, LockRequested)
@@ -70,17 +72,17 @@ class Runtime:
     async def record(self, event: object) -> None:
         self.events.append((self.clock.monotonic(), event))
 
-    async def boot(self, store: StateStore | None = None) -> screen_time.ScreenTimeMeter:
+    async def boot(self, *, interval: float = 3600) -> screen_time.ScreenTimeMeter:
         module = screen_time.ScreenTimeMeter(
             self.bus,
             self.ctx,
             gate=self.gate,
-            store=store or self.store,
+            store=self.store,
             standalone=self.standalone,
             effective_rules=lambda: self.rules,
             session_info=self.session_info,
             status_writer=StatusWriter(self.status_path),
-            tick_interval_sec=3600,
+            tick_interval_sec=interval,
         )
         self.modules.append(module)
         await module.start()
@@ -173,8 +175,8 @@ async def test_f1_1_relock_within_1s(runtime: Runtime) -> None:
     assert len(runtime.seen(LockRequested)) == 1
     await runtime.tick()
     assert len(runtime.seen(LockRequested)) == 2
+    await runtime.bus.publish(SessionChanged("lock", 1))
     await runtime.bus.publish(SessionChanged("unlock", 1))
-    await runtime.tick()
     assert runtime.seen(LockRequested) == [LockRequested("quota_exhausted", "Parent")] * 3
 
 
@@ -351,10 +353,10 @@ async def test_f1_5_corrupt_state_is_safe(runtime: Runtime) -> None:
     runtime.state_path.write_text("{", encoding="utf-8")
     module = await runtime.boot()
     await runtime.activate()
-    assert module.snapshot()["used_sec"] == 0
     assert runtime.seen(StatusChanged) == [StatusChanged(frozenset({"state_corrupt"}), None)]
     await runtime.tick()
-    assert module.snapshot()["used_sec"] == 1
+    assert module.snapshot()["remaining_sec"] == 0
+    assert module.snapshot()["phase"] == "LOCKED"
 
 
 async def test_f1_5_tampered_state_flagged_and_clamped(runtime: Runtime) -> None:
@@ -447,7 +449,7 @@ async def test_f4_6_session_codes_drive_counting(runtime: Runtime) -> None:
     await runtime.bus.publish(SessionChanged("lock", 2))
     await runtime.tick()
     assert module.snapshot()["used_sec"] == 1
-    for locked, unlocked in (("lock", "unlock"), ("logoff", "logon"), ("console_disconnect", "console_connect")):
+    for locked, unlocked in (("lock", "unlock"), ("logoff", "logon"), ("console_disconnect", "logon")):
         before = module.snapshot()["used_sec"]
         await runtime.bus.publish(SessionChanged(locked, 1))
         await runtime.tick()
@@ -610,12 +612,16 @@ async def test_zero_budget_remains_exhausted_after_reset(runtime: Runtime) -> No
     ]
 
 
-async def test_health_detects_a_stopped_ticker(runtime: Runtime) -> None:
-    checked = asyncio.Event()
+async def test_ticker_survives_a_tick_exception(runtime: Runtime) -> None:
+    first_tick = asyncio.Event()
+    next_tick = asyncio.Event()
 
-    def failing_rules() -> EffectiveRules:
-        checked.set()
-        raise RuntimeError("Rules unavailable")
+    def rules() -> EffectiveRules:
+        if not first_tick.is_set():
+            first_tick.set()
+            raise RuntimeError("Private rule details")
+        next_tick.set()
+        return NORMAL_RULES
 
     module = screen_time.ScreenTimeMeter(
         runtime.bus,
@@ -623,13 +629,256 @@ async def test_health_detects_a_stopped_ticker(runtime: Runtime) -> None:
         gate=runtime.gate,
         store=runtime.store,
         standalone=True,
-        effective_rules=failing_rules,
+        effective_rules=rules,
         tick_interval_sec=0,
     )
     runtime.modules.append(module)
+    with capture_logs() as logs:
+        await module.start()
+        async with asyncio.timeout(1):
+            await first_tick.wait()
+            assert (await module.health()).ok
+            await next_tick.wait()
+        assert (await module.health()).ok
+    assert logs == [{"event": "screen_time_tick_failed", "log_level": "error"}]
+
+
+async def test_ticker_continues_after_save_and_bus_handler_failures(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    save_failed = asyncio.Event()
+
+    def fail_save(_state: AgentState) -> None:
+        save_failed.set()
+        raise OSError("Private file details")
+
+    async def fail_lock_handler(_event: LockRequested) -> None:
+        raise RuntimeError("Private handler details")
+
+    observed: asyncio.Queue[LockRequested] = asyncio.Queue()
+    runtime.bus.subscribe(LockRequested, fail_lock_handler)
+    runtime.bus.subscribe(LockRequested, observed.put)
+    monkeypatch.setattr(runtime.store, "save", fail_save)
+
+    with capture_logs() as logs:
+        module = await runtime.boot(interval=0)
+        await runtime.activate(schedule=Schedule.all_closed())
+        runtime.gate.open()
+        runtime.clock.advance(30)
+        async with asyncio.timeout(1):
+            await save_failed.wait()
+            assert await observed.get() == LockRequested("schedule_closed", "Parent")
+        runtime.clock.advance(2)
+        async with asyncio.timeout(1):
+            assert await observed.get() == LockRequested("schedule_closed", "Parent")
+        assert (await module.health()).ok
+    assert [log["event"] for log in logs] == ["bus_handler_failed", "state_save_failed", "bus_handler_failed"]
+    assert "Private" not in repr(logs)
+
+
+async def test_restart_preserves_lock_without_new_grace(runtime: Runtime) -> None:
+    module = await runtime.boot()
+    await runtime.activate(1)
+    runtime.gate.open()
+    await runtime.use(120)
+    assert runtime.seen(LockRequested) == [LockRequested("quota_exhausted", "Parent")]
+    await module.stop()
     await module.start()
-    assert (await module.health()).ok
-    async with asyncio.timeout(1):
-        await checked.wait()
-    report = await module.health()
-    assert not report.ok and report.code == "tick_stopped"
+    assert module.snapshot()["phase"] == "LOCKED"
+    await module.stop()
+
+    runtime.events.clear()
+    restarted = await runtime.boot()
+    await runtime.activate(1)
+    assert restarted.snapshot()["phase"] == "LOCKED"
+    await runtime.tick()
+    assert runtime.seen(LockRequested) == [LockRequested("quota_exhausted", "Parent")]
+    assert not runtime.seen(GraceStarted)
+    assert not runtime.seen(QuotaWarning)
+
+
+async def test_restart_keeps_prior_warnings_while_quota_remains(runtime: Runtime) -> None:
+    module = await runtime.boot()
+    await runtime.activate(11)
+    runtime.gate.open()
+    await runtime.use(70)
+    assert runtime.seen(QuotaWarning) == [QuotaWarning(10)]
+    await module.stop()
+
+    await runtime.boot()
+    await runtime.activate(11)
+    await runtime.use(300)
+    assert runtime.seen(QuotaWarning) == [QuotaWarning(10), QuotaWarning(5)]
+
+
+async def test_restart_keeps_granted_minutes_until_day_reset(runtime: Runtime) -> None:
+    module = await runtime.boot()
+    await runtime.activate(1)
+    runtime.gate.open()
+    await runtime.use(120)
+    await runtime.bus.publish(CommandReceived("extra", "add_time", {"minutes": 10}))
+    await runtime.use(5)
+    await module.stop()
+
+    restarted = await runtime.boot()
+    await runtime.activate(1)
+    assert restarted.snapshot()["remaining_sec"] == 595
+    await runtime.bus.publish(ServerContact(runtime.clock.wall() + timedelta(days=1)))
+    await runtime.tick()
+    assert restarted.snapshot()["quota_sec"] == 60
+    assert restarted.snapshot()["used_sec"] == 1
+
+
+@pytest.mark.parametrize(("minutes_before_midnight", "expected_used"), [(11, 11), (1, 1)])
+async def test_only_recent_server_contact_confirms_midnight(
+    runtime: Runtime, minutes_before_midnight: int, expected_used: int
+) -> None:
+    runtime.standalone = False
+    midnight = datetime(2026, 10, 31, tzinfo=UTC)
+    runtime.clock.w = midnight - timedelta(minutes=minutes_before_midnight, seconds=10)
+    runtime.ctx.trusted_time.sync(runtime.clock.wall())
+    module = await runtime.boot()
+    await runtime.activate()
+    await runtime.use(10)
+    await runtime.bus.publish(ServerContact(runtime.clock.wall()))
+    await runtime.tick(minutes_before_midnight * 60 - 1, idle=None)
+    await runtime.tick()
+    assert module.snapshot()["used_sec"] == expected_used
+    await module.stop()
+    saved = runtime.store.load().state
+    expected_day = midnight.date() if expected_used == 1 else (midnight - timedelta(days=1)).date()
+    assert saved is not None and saved.day == expected_day
+
+
+async def test_offline_friday_quota_survives_saturday_policy_activation_and_restore(runtime: Runtime) -> None:
+    runtime.standalone = False
+    runtime.clock.w = datetime(2026, 10, 30, 16, 59, 59, tzinfo=UTC)
+    runtime.ctx.trusted_time.sync(runtime.clock.wall())
+    module = await runtime.boot()
+    await runtime.activate(1, weekend_quota=10, tz="Asia/Ho_Chi_Minh")
+    await runtime.tick()
+    await runtime.activate(
+        2,
+        weekend_quota=10,
+        tz="Asia/Ho_Chi_Minh",
+        schedule=Schedule.all_open().with_slot(5, 0, False),
+        version=2,
+    )
+    assert module.snapshot()["quota_sec"] == 120
+    runtime.gate.open()
+    await runtime.tick()
+    assert runtime.seen(LockRequested) == [LockRequested("schedule_closed", "Parent")]
+    await module.stop()
+    await module.start()
+    assert module.snapshot()["quota_sec"] == 120
+
+
+async def test_policy_rejection_and_activation_update_status(runtime: Runtime) -> None:
+    module = await runtime.boot()
+    await runtime.activate()
+    await runtime.bus.publish(PolicyRejected("bad_signature", 2))
+    assert module.snapshot()["last_policy_error"] == "bad_signature"
+    await runtime.tick(5)
+    assert read_status(runtime.status_path)["last_policy_error"] == "bad_signature"
+    assert runtime.seen(StatusChanged) == [StatusChanged(frozenset(), "bad_signature")]
+    await runtime.activate(version=3)
+    assert module.snapshot()["last_policy_error"] is None
+    await runtime.tick(5)
+    assert read_status(runtime.status_path)["last_policy_error"] is None
+    assert runtime.seen(StatusChanged)[-1] == StatusChanged(frozenset(), None)
+
+
+async def test_suspend_defers_grace_and_due_quota_lock(runtime: Runtime) -> None:
+    await runtime.boot()
+    await runtime.activate(1)
+    await runtime.use(60)
+    await runtime.bus.publish(PowerEvent("suspend"))
+    runtime.gate.open()
+    await runtime.tick(idle=None)
+    assert not runtime.seen(GraceStarted)
+    await runtime.tick(60, idle=None)
+    assert not runtime.seen(LockRequested)
+    await runtime.bus.publish(PowerEvent("resume"))
+    await runtime.tick(idle=None)
+    assert runtime.seen(LockRequested) == [LockRequested("quota_exhausted", "Parent")]
+
+
+async def test_parent_lock_command_waits_for_resume(runtime: Runtime) -> None:
+    await runtime.boot()
+    await runtime.activate()
+    runtime.gate.open()
+    await runtime.bus.publish(PowerEvent("suspend"))
+    await runtime.bus.publish(CommandReceived("lock", "lock_now", {}))
+    assert not runtime.seen(LockRequested)
+    await runtime.bus.publish(PowerEvent("resume"))
+    await runtime.tick(idle=None)
+    assert runtime.seen(LockRequested) == [LockRequested("parent_lock", "Parent")]
+
+
+async def test_console_connect_does_not_unlock_session(runtime: Runtime) -> None:
+    module = await runtime.boot()
+    await runtime.activate()
+    await runtime.bus.publish(SessionChanged("lock", 1))
+    await runtime.bus.publish(SessionChanged("console_connect", 1))
+    await runtime.tick()
+    assert module.snapshot()["used_sec"] == 0
+    await runtime.bus.publish(SessionChanged("unlock", 1))
+    await runtime.tick()
+    assert module.snapshot()["used_sec"] == 1
+
+
+async def test_all_64_configured_budget_counters_survive_restart(runtime: Runtime) -> None:
+    module = await runtime.boot()
+    budgets = {f"group_{i}": 1 for i in range(64)}
+    await runtime.activate(budgets=budgets)
+    await runtime.bus.publish(ForegroundChanged("sample.exe", "group_9"))
+    await runtime.use(60)
+    await runtime.bus.publish(ForegroundChanged("sample.exe", "aaa"))
+    await runtime.tick()
+    await runtime.bus.publish(ForegroundChanged("sample.exe", "bbb"))
+    await runtime.tick()
+    await module.stop()
+
+    loaded = runtime.store.load()
+    assert loaded.state is not None and not loaded.clamped
+    assert loaded.state.budgets_used == {**dict.fromkeys(budgets, 0), "group_9": 60}
+    restarted = await runtime.boot()
+    await runtime.activate(budgets=budgets)
+    assert "group_9" in runtime.seen(BudgetsChanged)[-1].exhausted
+    assert restarted.snapshot()["used_sec"] == 62
+
+
+async def test_implausible_saved_dates_do_not_break_policy_activation(runtime: Runtime) -> None:
+    saved = datetime(9999, 12, 31, 23, 59, tzinfo=UTC)
+    runtime.store.save(AgentState(1, saved, saved.date(), 0, {}, 0))
+    module = await runtime.boot()
+    await runtime.activate(tz="Asia/Ho_Chi_Minh")
+    assert module.snapshot()["policy_version"] == 1
+    assert module.snapshot()["flags"] == ["state_corrupt"]
+    assert module.snapshot()["remaining_sec"] == 0
+    assert module.snapshot()["phase"] == "LOCKED"
+
+
+async def test_total_extra_minutes_keep_the_same_limit_before_and_after_restart(runtime: Runtime) -> None:
+    module = await runtime.boot()
+    await runtime.activate(1)
+    for number in range(7):
+        await runtime.bus.publish(CommandReceived(str(number), "add_time", {"minutes": 240}))
+    assert module.snapshot()["quota_sec"] == 60 + 1440 * 60
+    await module.stop()
+
+    restarted = await runtime.boot()
+    await runtime.activate(1)
+    assert restarted.snapshot()["quota_sec"] == 60 + 1440 * 60
+
+
+async def test_immediate_unlock_tick_does_not_charge_the_locked_interval(runtime: Runtime) -> None:
+    module = await runtime.boot()
+    await runtime.activate()
+    await runtime.tick()
+    await runtime.bus.publish(SessionChanged("lock", 1))
+    runtime.clock.advance(4)
+    await runtime.bus.publish(SessionChanged("unlock", 1))
+    assert module.snapshot()["used_sec"] == 1
+    await runtime.tick()
+    assert module.snapshot()["used_sec"] == 2
