@@ -2,9 +2,11 @@ import asyncio
 import hashlib
 import re
 import shutil
+import threading
 from collections.abc import AsyncIterator, Callable
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 from hypothesis import given
@@ -14,6 +16,7 @@ from ogk_agent.modules.app_guard import AppGuard, FileHasher, SystemPathGuard, s
 from ogk_agent.modules.base import AgentContext, HealthReport
 from ogk_agent.platform.fake.clock import FakeClock
 from ogk_agent.platform.fake.process_monitor import FakeProcessMonitor
+from ogk_agent.platform.fake.session import FakeSessionInfo
 from ogk_agent.platform.ports import ProcessMonitor, ProcessStart
 from ogk_agent.service.bus_messages import (
     AppBlocked,
@@ -29,6 +32,9 @@ from ogk_agent.service.gate import EnforcementGate
 from ogk_core.domain.clock import TrustedTime
 from ogk_core.domain.policy import AppRule, Decision, Policy, Verdict, safe_default_policy
 from structlog.testing import capture_logs
+
+CHILD_SESSION = 1
+CHILD_USER = r"PC\kid"
 
 
 class ObservedMonitor(FakeProcessMonitor):
@@ -67,6 +73,7 @@ class Runtime:
         self.gate.open()
         clock = FakeClock()
         self.ctx = AgentContext(clock, TrustedTime(clock), root)
+        self.sessions = FakeSessionInfo(active=CHILD_SESSION)
         self.guard = self.build(lambda _kind: monitor)
         self.blocked: asyncio.Queue[AppBlocked] = asyncio.Queue()
         self.foreground: list[ForegroundChanged] = []
@@ -78,7 +85,9 @@ class Runtime:
         factory: Callable[[str], ProcessMonitor],
         provider: Callable[[], Policy | None] | None = None,
         hasher: FileHasher | None = None,
+        **options: Any,
     ) -> AppGuard:
+        options.setdefault("session_info", self.sessions)
         return AppGuard(
             self.bus,
             self.ctx,
@@ -87,6 +96,7 @@ class Runtime:
             hasher=hasher or FileHasher(),
             path_guard=SystemPathGuard(self.root / "Windows", (self.root / "OGK",)),
             policy_provider=provider,
+            **options,
         )
 
     async def on_blocked(self, event: AppBlocked) -> None:
@@ -105,14 +115,27 @@ class Runtime:
         await self.bus.publish(PolicyActivated(self.policy(*rules, unknown_verdict=unknown_verdict)))
         await asyncio.wait_for(self.monitor.scans.get(), 3)
 
-    def process(self, path: Path, *, pid: int = 100, started: float = 1.0, emit: bool = True) -> ProcessStart:
-        start = ProcessStart(pid, path.name, started)
+    def process(
+        self,
+        path: Path,
+        *,
+        pid: int = 100,
+        started: float = 1.0,
+        emit: bool = True,
+        session_id: int | None = CHILD_SESSION,
+        user: str | None = CHILD_USER,
+    ) -> ProcessStart:
+        start = ProcessStart(pid, path.name, started, session_id, user)
         self.monitor.paths[(pid, started)] = path
         if emit:
             self.monitor.emit(start)
         else:
             self.monitor.processes[pid] = start
         return start
+
+    async def next_blocked(self) -> AppBlocked:
+        """AppBlocked is published after the lock is released, so wait for it instead of peeking."""
+        return await asyncio.wait_for(self.blocked.get(), 3)
 
     async def consumed(self, start: ProcessStart) -> None:
         assert await asyncio.wait_for(self.monitor.finished.get(), 3) == start
@@ -140,7 +163,7 @@ async def test_f2_1_renamed_exe_matched_by_hash(runtime: Runtime) -> None:
     start = runtime.process(renamed)
     await runtime.consumed(start)
     assert runtime.monitor.terminated == [(start.pid, start.create_time)]
-    assert runtime.blocked.get_nowait() == AppBlocked("notepad.exe", "games", "app_blocked", "Parent")
+    assert await runtime.next_blocked() == AppBlocked("notepad.exe", "games", "app_blocked", "Parent")
 
 
 async def test_f2_2_never_kills_system_path(runtime: Runtime) -> None:
@@ -178,7 +201,7 @@ async def test_f2_2_pid_reuse_not_killed(tmp_path: Path) -> None:
         await runtime.activate(rule("game.exe"))
         start = runtime.process(path)
         await runtime.consumed(start)
-        await runtime.consumed(ProcessStart(start.pid, "new.exe", 2.0))
+        await runtime.consumed(ProcessStart(start.pid, "new.exe", 2.0, CHILD_SESSION, CHILD_USER))
         assert monitor.terminated == []
         assert runtime.blocked.empty()
     finally:
@@ -192,7 +215,7 @@ async def test_nt4_every_kill_is_explained(runtime: Runtime) -> None:
     await runtime.consumed(first)
     await runtime.consumed(second)
     assert runtime.monitor.terminated == [(first.pid, first.create_time), (second.pid, second.create_time)]
-    assert [runtime.blocked.get_nowait() for _ in range(2)] == [
+    assert [await runtime.next_blocked() for _ in range(2)] == [
         AppBlocked("game.exe", "games", "app_blocked", "Parent"),
         AppBlocked("friend.exe", "games", "app_blocked", "Parent"),
     ]
@@ -234,7 +257,7 @@ async def test_f2_2_blocked_app_event_and_subject_sanitised(runtime: Runtime) ->
     await runtime.activate(unknown_verdict=Verdict.BLOCK)
     start = runtime.process(runtime.root / "gâmé! one.exe")
     await runtime.consumed(start)
-    assert runtime.blocked.get_nowait() == AppBlocked("gm one.exe", "uncategorized", "category_blocked", "OGK")
+    assert await runtime.next_blocked() == AppBlocked("gm one.exe", "uncategorized", "category_blocked", "OGK")
 
 
 async def test_f2_2_scan_running_on_policy(runtime: Runtime) -> None:
@@ -263,7 +286,7 @@ async def test_f2_2_large_file_by_name(runtime: Runtime, monkeypatch: pytest.Mon
     path.write_bytes(b"oversize")
     await runtime.activate(rule("game.exe", "a" * 64))
     await runtime.consumed(runtime.process(path))
-    assert runtime.blocked.get_nowait() == AppBlocked("game.exe", "games", "app_blocked", "Parent")
+    assert await runtime.next_blocked() == AppBlocked("game.exe", "games", "app_blocked", "Parent")
 
 
 @pytest.mark.parametrize("fails_at_start", [True, False])
@@ -385,9 +408,12 @@ async def test_coalesces_policy_and_budget_updates(tmp_path: Path) -> None:
         await runtime.bus.publish(PolicyActivated(runtime.policy(rule("game.exe", verdict=Verdict.LIMIT))))
         assert monitor.scans.empty()
         resume.set()
+        # The first scan decided with the policy it started with (the app is only limited), so it
+        # ends nothing. The three updates that arrived meanwhile produce exactly ONE follow-up scan.
         assert (await asyncio.wait_for(runtime.blocked.get(), 3)).reason_code == "budget_exhausted"
-        assert await asyncio.wait_for(monitor.scans.get(), 3) == []
+        assert await asyncio.wait_for(monitor.scans.get(), 3) == [ProcessStart(100, "game.exe", 1.0, 1, CHILD_USER)]
         assert monitor.terminated == [(100, 1.0)]
+        await asyncio.sleep(0.05)
         assert monitor.scans.empty()
     finally:
         await guard.stop()
@@ -406,3 +432,252 @@ async def test_stop_can_be_called_by_a_block_subscriber(runtime: Runtime) -> Non
     await asyncio.wait_for(stopped.wait(), 1)
     assert not (await runtime.guard.health()).ok
     assert not runtime.monitor.healthy()
+
+
+async def test_f2_1_blocked_game_renamed_to_a_critical_name_is_still_ended(runtime: Runtime) -> None:
+    """The critical-name list protects Windows files only, not a user's copy called explorer.exe."""
+    original = runtime.root / "notepad.exe"
+    original.write_bytes(b"an executable image")
+    decoy = runtime.root / "Users" / "kid" / "explorer.exe"
+    decoy.parent.mkdir(parents=True)
+    shutil.copyfile(original, decoy)
+    await runtime.activate(rule("notepad.exe", hashlib.sha256(original.read_bytes()).hexdigest()))
+    start = runtime.process(decoy)
+    await runtime.consumed(start)
+    assert runtime.monitor.terminated == [(start.pid, start.create_time)]
+    assert (await asyncio.wait_for(runtime.blocked.get(), 3)).set_by == "Parent"
+
+
+@pytest.mark.parametrize(
+    ("session_id", "user"),
+    [
+        pytest.param(2, CHILD_USER, id="other-session"),
+        pytest.param(0, CHILD_USER, id="session-zero"),
+        pytest.param(CHILD_SESSION, r"NT AUTHORITY\SYSTEM", id="system"),
+        pytest.param(CHILD_SESSION, "system", id="system-without-prefix"),
+        pytest.param(CHILD_SESSION, r"nt authority\local service", id="local-service-lowercase"),
+        pytest.param(CHILD_SESSION, "NETWORK SERVICE", id="network-service-without-prefix"),
+        pytest.param(None, CHILD_USER, id="unknown-session"),
+        pytest.param(CHILD_SESSION, None, id="unknown-user"),
+    ],
+)
+async def test_b2_only_the_childs_own_processes_are_ended(
+    runtime: Runtime, session_id: int | None, user: str | None
+) -> None:
+    await runtime.activate(rule("game.exe"))
+    with capture_logs() as logs:
+        start = runtime.process(runtime.root / "game.exe", session_id=session_id, user=user)
+        await runtime.consumed(start)
+    assert runtime.monitor.terminated == []
+    assert runtime.blocked.empty()
+    # The decision is still made and recorded, as codes only (the user name is personal data).
+    assert any(log.get("reason_code") == "app_blocked" and log["log_level"] == "debug" for log in logs)
+    assert all(user is None or user not in str(log) for log in logs)
+
+
+async def test_b2_a_child_process_is_ended_and_a_decoy_in_another_session_is_not(runtime: Runtime) -> None:
+    await runtime.activate(rule("game.exe"))
+    parent = runtime.process(runtime.root / "game.exe", pid=100, session_id=2, user=r"PC\parent")
+    await runtime.consumed(parent)
+    child = runtime.process(runtime.root / "game.exe", pid=101)
+    await runtime.consumed(child)
+    assert runtime.monitor.terminated == [(child.pid, child.create_time)]
+
+
+async def test_b2_nothing_is_ended_when_nobody_is_at_the_console(runtime: Runtime) -> None:
+    await runtime.activate(rule("game.exe"))
+    runtime.sessions.set_active(None)
+    start = runtime.process(runtime.root / "game.exe")
+    await runtime.consumed(start)
+    assert runtime.monitor.terminated == []
+
+
+async def test_b2_the_console_session_is_read_when_the_process_is_ended(runtime: Runtime) -> None:
+    """Fast user switching: the child's session is no longer the active one, so nothing is ended."""
+    await runtime.activate(rule("game.exe"))
+    runtime.sessions.set_active(3)
+    start = runtime.process(runtime.root / "game.exe", session_id=CHILD_SESSION)
+    await runtime.consumed(start)
+    assert runtime.monitor.terminated == []
+    runtime.sessions.set_active(CHILD_SESSION)
+    await runtime.bus.publish(BudgetsChanged(frozenset()))
+    assert await asyncio.wait_for(runtime.blocked.get(), 3) == AppBlocked("game.exe", "games", "app_blocked", "Parent")
+
+
+async def test_b2_without_session_information_scoping_is_off(tmp_path: Path) -> None:
+    """Unit-test convenience only: production always passes the session lookup (see test_agent)."""
+    monitor = ObservedMonitor()
+    runtime = Runtime(tmp_path, monitor)
+    guard = runtime.build(lambda _kind: monitor, session_info=None)
+    await guard.start()
+    try:
+        await runtime.activate(rule("game.exe"))
+        start = runtime.process(tmp_path / "game.exe", session_id=None, user=None)
+        await runtime.consumed(start)
+        assert monitor.terminated == [(start.pid, start.create_time)]
+    finally:
+        await guard.stop()
+
+
+async def test_s5_a_process_the_monitor_never_reported_is_ended_by_the_periodic_scan(tmp_path: Path) -> None:
+    """A lost or flooded WMI event must not leave a blocked app alive until the next policy change."""
+    monitor = ObservedMonitor()
+    runtime = Runtime(tmp_path, monitor)
+    guard = runtime.build(lambda _kind: monitor, rescan_interval_sec=0.05)
+    await guard.start()
+    try:
+        await runtime.activate(rule("game.exe"))
+        start = runtime.process(tmp_path / "game.exe", emit=False)  # the monitor never tells the guard
+        assert await asyncio.wait_for(runtime.blocked.get(), 3) == AppBlocked(
+            "game.exe", "games", "app_blocked", "Parent"
+        )
+        assert monitor.terminated == [(start.pid, start.create_time)]
+    finally:
+        await guard.stop()
+
+
+async def test_s5_without_the_periodic_scan_a_lost_start_stays_alive(runtime: Runtime) -> None:
+    """Control for the test above: with the default 60 s interval nothing happens within the test."""
+    await runtime.activate(rule("game.exe"))
+    runtime.process(runtime.root / "game.exe", emit=False)
+    await asyncio.sleep(0.2)
+    assert runtime.monitor.terminated == []
+
+
+@pytest.mark.parametrize("interval", [0, -1, float("inf"), float("nan")])
+def test_s5_the_rescan_interval_must_be_positive_and_finite(tmp_path: Path, interval: float) -> None:
+    with pytest.raises(ValueError, match="rescan_interval_sec"):
+        Runtime(tmp_path, ObservedMonitor()).build(lambda _kind: FakeProcessMonitor(), rescan_interval_sec=interval)
+
+
+class HangingHasher(FileHasher):
+    """A hasher whose read of `slow.exe` never returns until released (a dead network share)."""
+
+    def __init__(self, **options: Any) -> None:
+        super().__init__(**options)
+        self.release = threading.Event()
+
+    def _hash_file(self, path: Path) -> str | None:
+        if path.name == "slow.exe":
+            self.release.wait(10)
+        return super()._hash_file(path)
+
+
+async def test_s6_one_hung_file_does_not_stop_the_next_start_from_being_ended(tmp_path: Path) -> None:
+    monitor = ObservedMonitor()
+    runtime = Runtime(tmp_path, monitor)
+    hasher = HangingHasher(hash_timeout_sec=0.05)
+    guard = runtime.build(lambda _kind: monitor, hasher=hasher)
+    await guard.start()
+    try:
+        await runtime.activate(rule("game.exe"))
+        with capture_logs() as logs:
+            slow = runtime.process(tmp_path / "slow.exe", pid=100)
+            await runtime.consumed(slow)
+        assert any(log["event"] == "hash_timeout" for log in logs)
+        game = runtime.process(tmp_path / "game.exe", pid=101)
+        await runtime.consumed(game)
+        assert monitor.terminated == [(game.pid, game.create_time)]
+    finally:
+        hasher.release.set()
+        await guard.stop()
+
+
+async def test_s6_a_scan_can_end_a_process_while_another_start_is_stuck_in_a_hash(tmp_path: Path) -> None:
+    """The evaluation lock is not held while a file is being read, so a second path is not starved."""
+    monitor = ObservedMonitor()
+    runtime = Runtime(tmp_path, monitor)
+    hasher = HangingHasher(hash_timeout_sec=5)
+    guard = runtime.build(lambda _kind: monitor, hasher=hasher)
+    await guard.start()
+    try:
+        await runtime.activate(rule("game.exe"))
+        game = runtime.process(tmp_path / "game.exe", pid=101, emit=False)
+        runtime.process(tmp_path / "slow.exe", pid=100)  # the event consumer is now stuck on this file
+        await asyncio.sleep(0.05)
+        await runtime.bus.publish(BudgetsChanged(frozenset()))  # a scan: game.exe is listed first
+        assert await asyncio.wait_for(runtime.blocked.get(), 2) == AppBlocked(
+            "game.exe", "games", "app_blocked", "Parent"
+        )
+        assert monitor.terminated == [(game.pid, game.create_time)]
+    finally:
+        hasher.release.set()
+        await guard.stop()
+
+
+async def test_s6_a_slow_subscriber_does_not_hold_up_the_next_block(runtime: Runtime) -> None:
+    """The evaluation lock is released before AppBlocked is published."""
+    release = asyncio.Event()
+    delivered: list[str] = []
+
+    async def slow_subscriber(event: AppBlocked) -> None:
+        await release.wait()
+        delivered.append(event.exe_name)
+
+    runtime.bus.subscribe(AppBlocked, slow_subscriber)
+    await runtime.activate(rule("game.exe"), rule("friend.exe"))
+    first = runtime.process(runtime.root / "game.exe")
+    second = runtime.process(runtime.root / "friend.exe", pid=101)
+    await runtime.consumed(first)
+    await runtime.consumed(second)
+    assert runtime.monitor.terminated == [(first.pid, first.create_time), (second.pid, second.create_time)]
+    assert delivered == []
+    release.set()
+    for _ in range(2):
+        await asyncio.wait_for(runtime.blocked.get(), 3)
+    await asyncio.sleep(0)
+    assert sorted(delivered) == ["friend.exe", "game.exe"]
+
+
+@pytest.mark.parametrize("change", ["policy", "budget"])
+async def test_s9_a_change_between_hashing_and_ending_cancels_the_kill(tmp_path: Path, change: str) -> None:
+    """The policy or the budgets can change while the file is read: the old decision must not be acted on."""
+    monitor = ObservedMonitor()
+    runtime = Runtime(tmp_path, monitor)
+
+    class ChangingHasher(FileHasher):
+        changed = False
+
+        async def sha256(self, path: Path) -> str | None:
+            digest = await super().sha256(path)
+            if not self.changed:
+                self.changed = True
+                if change == "policy":
+                    await runtime.bus.publish(PolicyActivated(runtime.policy(rule("game.exe", verdict=Verdict.ALLOW))))
+                else:
+                    await runtime.bus.publish(BudgetsChanged(frozenset()))  # the budget is topped up
+            return digest
+
+    guard = runtime.build(lambda _kind: monitor, hasher=ChangingHasher())
+    await guard.start()
+    try:
+        await runtime.activate(rule("game.exe", verdict=Verdict.BLOCK if change == "policy" else Verdict.LIMIT))
+        if change == "budget":
+            await runtime.bus.publish(BudgetsChanged(frozenset({"games"})))  # exhausted: the app is blocked
+        start = runtime.process(tmp_path / "game.exe")
+        await runtime.consumed(start)
+        await asyncio.sleep(0.1)
+        assert monitor.terminated == []
+        assert runtime.blocked.empty()
+    finally:
+        await guard.stop()
+
+
+async def test_s9_the_gate_closing_while_the_image_is_read_again_cancels_the_kill(runtime: Runtime) -> None:
+    """NT1: the second look at the process image is the last moment the gate is consulted."""
+    await runtime.activate(rule("game.exe"))
+    calls = 0
+    real_exe_path = runtime.monitor.exe_path
+
+    def closing_exe_path(pid: int, create_time: float) -> Path | None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            runtime.gate.close()
+        return real_exe_path(pid, create_time)
+
+    runtime.monitor.exe_path = closing_exe_path  # type: ignore[method-assign]
+    start = runtime.process(runtime.root / "game.exe")
+    await runtime.consumed(start)
+    assert calls == 2
+    assert runtime.monitor.terminated == []
