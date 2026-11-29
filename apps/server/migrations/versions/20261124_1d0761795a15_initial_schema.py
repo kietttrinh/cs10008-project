@@ -111,6 +111,10 @@ def upgrade() -> None:
         sa.Column("total_sec", sa.Integer(), server_default=sa.text("0"), nullable=False),
         sa.Column("count", sa.Integer(), server_default=sa.text("0"), nullable=False),
         sa.CheckConstraint(
+            "length(subject) BETWEEN 1 AND 253 AND subject NOT LIKE '%/%' AND subject NOT LIKE '%?%' AND subject NOT LIKE '%#%' AND subject NOT LIKE '%:%'",
+            name=op.f("ck_daily_rollup_subject_format"),
+        ),
+        sa.CheckConstraint(
             "type IN ('app_start', 'app_stop', 'domain_query', 'blocked_app', 'blocked_domain', 'quota_warning', 'locked', 'unlock_request', 'override_granted')",
             name=op.f("ck_daily_rollup_type"),
         ),
@@ -158,6 +162,7 @@ def upgrade() -> None:
         sa.Column("used_at", sa.DateTime(timezone=True), nullable=True),
         sa.CheckConstraint("expires_at > created_at", name=op.f("ck_enroll_code_expires_after_created")),
         sa.CheckConstraint("length(code_hash) = 64", name=op.f("ck_enroll_code_code_hash_len")),
+        sa.CheckConstraint("used_at IS NULL OR used_at >= created_at", name=op.f("ck_enroll_code_used_after_created")),
         sa.ForeignKeyConstraint(
             ["child_id"], ["child.id"], name=op.f("fk_enroll_code_child_id_child"), ondelete="CASCADE"
         ),
@@ -209,10 +214,17 @@ def upgrade() -> None:
         sa.CheckConstraint(
             "kind <> 'wrong_block' OR subject IS NOT NULL", name=op.f("ck_child_request_wrong_block_subject")
         ),
+        sa.CheckConstraint(
+            "kind = 'more_time' OR minutes IS NULL", name=op.f("ck_child_request_minutes_only_more_time")
+        ),
         sa.CheckConstraint("kind = 'more_time' OR reason IS NULL", name=op.f("ck_child_request_reason_only_more_time")),
         sa.CheckConstraint("kind IN ('more_time', 'wrong_block')", name=op.f("ck_child_request_kind")),
         sa.CheckConstraint("reason IN ('homework', 'unfinished', 'other')", name=op.f("ck_child_request_reason")),
         sa.CheckConstraint("status IN ('pending', 'approved', 'rejected')", name=op.f("ck_child_request_status")),
+        sa.CheckConstraint(
+            "subject IS NULL OR (length(subject) BETWEEN 1 AND 253 AND subject NOT LIKE '%/%' AND subject NOT LIKE '%?%' AND subject NOT LIKE '%#%' AND subject NOT LIKE '%:%')",
+            name=op.f("ck_child_request_subject_format"),
+        ),
         sa.CheckConstraint(
             "decided_at IS NULL OR decided_at >= created_at", name=op.f("ck_child_request_decided_after_created")
         ),
@@ -237,6 +249,7 @@ def upgrade() -> None:
         sa.Column(
             "args", sa.JSON().with_variant(postgresql.JSONB(astext_type=sa.Text()), "postgresql"), nullable=False
         ),
+        sa.Column("created_by", sa.Uuid(), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.Column("acked_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("status", sa.String(length=10), server_default="pending", nullable=False),
@@ -249,11 +262,15 @@ def upgrade() -> None:
         ),
         sa.CheckConstraint("status IN ('pending', 'acked', 'expired')", name=op.f("ck_command_status")),
         sa.ForeignKeyConstraint(
+            ["created_by"], ["parent.id"], name=op.f("fk_command_created_by_parent"), ondelete="SET NULL"
+        ),
+        sa.ForeignKeyConstraint(
             ["device_id"], ["device.id"], name=op.f("fk_command_device_id_device"), ondelete="CASCADE"
         ),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_command")),
     )
     with op.batch_alter_table("command", schema=None) as batch_op:
+        batch_op.create_index(batch_op.f("ix_command_created_by"), ["created_by"], unique=False)
         batch_op.create_index("ix_command_device_id_status", ["device_id", "status"], unique=False)
 
     op.create_table(
@@ -262,7 +279,9 @@ def upgrade() -> None:
         sa.Column("device_id", sa.Uuid(), nullable=False),
         sa.Column("family_id", sa.Uuid(), nullable=False),
         sa.Column("expires_at", sa.DateTime(timezone=True), nullable=False),
-        sa.Column("used", sa.Boolean(), server_default=sa.text("0"), nullable=False),
+        sa.Column(
+            "used", sa.Boolean(), server_default=sa.false(), nullable=False
+        ),  # not text('0'): invalid on PostgreSQL
         sa.CheckConstraint("length(token_hash) = 64", name=op.f("ck_refresh_token_token_hash_len")),
         sa.ForeignKeyConstraint(
             ["device_id"], ["device.id"], name=op.f("fk_refresh_token_device_id_device"), ondelete="CASCADE"
@@ -284,11 +303,14 @@ def upgrade() -> None:
         sa.Column("duration_sec", sa.Integer(), server_default=sa.text("0"), nullable=False),
         sa.Column("policy_id", sa.Uuid(), nullable=False),
         sa.CheckConstraint(
+            "length(subject) BETWEEN 1 AND 253 AND subject NOT LIKE '%/%' AND subject NOT LIKE '%?%' AND subject NOT LIKE '%#%' AND subject NOT LIKE '%:%'",
+            name=op.f("ck_usage_event_subject_format"),
+        ),
+        sa.CheckConstraint(
             "type IN ('app_start', 'app_stop', 'domain_query', 'blocked_app', 'blocked_domain', 'quota_warning', 'locked', 'unlock_request', 'override_granted')",
             name=op.f("ck_usage_event_type"),
         ),
         sa.CheckConstraint("duration_sec BETWEEN 0 AND 86400", name=op.f("ck_usage_event_duration_range")),
-        sa.CheckConstraint("length(subject) <= 255", name=op.f("ck_usage_event_subject_len")),
         sa.ForeignKeyConstraint(
             ["child_id"], ["child.id"], name=op.f("fk_usage_event_child_id_child"), ondelete="CASCADE"
         ),
@@ -320,6 +342,7 @@ def downgrade() -> None:
     op.drop_table("refresh_token")
     with op.batch_alter_table("command", schema=None) as batch_op:
         batch_op.drop_index("ix_command_device_id_status")
+        batch_op.drop_index(batch_op.f("ix_command_created_by"))
 
     op.drop_table("command")
     with op.batch_alter_table("child_request", schema=None) as batch_op:

@@ -10,6 +10,7 @@ from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
+from ogk_core.protocol.canonical import jcs
 from ogk_server.infra.models import (
     Base,
     Child,
@@ -224,3 +225,51 @@ def test_f4_1_two_children_two_devices_each(engine: Engine) -> None:
         assert s.get(Child, a_id) is None
         assert set(_rows_of(s, a_id).values()) == {0}  # nothing of child A is left (F3.4)
         assert _rows_of(s, b.id) == FULL_CHILD  # child B is untouched
+
+
+# --- Command issuer (NT4: who set the rule / sent the command) -------------------------------
+
+
+def test_nt4_command_records_its_issuer_and_survives_issuer_deletion(engine: Engine) -> None:
+    """An admin outside the family sends 'lock'; deleting that admin keeps the command (issuer = NULL)."""
+    with Session(engine) as s:
+        dev = _device(s)
+        admin = Parent(email_enc="enc", email_hash="b" * 64, pw_hash="argon2id$x", role="admin")
+        s.add(admin)
+        s.flush()
+        cmd = Command(device_id=dev.id, kind="lock", created_by=admin.id)
+        s.add(cmd)
+        s.commit()
+        assert cmd.created_by == admin.id
+
+        s.delete(admin)
+        s.commit()
+        s.refresh(cmd)
+        assert cmd.created_by is None
+
+
+# --- Signed policy body survives storage byte-for-byte ----------------------------------------
+
+
+def test_f4_3_policy_body_round_trip_keeps_the_signed_jcs_bytes(engine: Engine) -> None:
+    """The signature covers JCS(body); reading the JSON column back must give the same bytes."""
+    body = {
+        "version": 42, "tz": "Asia/Ho_Chi_Minh", "quota_min": {"weekday": 90, "weekend": 150},
+        "apps": [{"name": "notepad.exe", "verdict": "allow", "sha256": "ab" * 32}],
+        "category_verdicts": {"social": "block", "uncategorized": "allow"},
+        "set_by": {"display": "Mẹ", "at": "2026-10-12T20:31:00Z"}, "budgets": [], "safesearch": "strict",
+        "flags": {"degraded": False}, "note": None,
+    }  # fmt: skip
+    now = datetime.now(UTC)
+    with Session(engine) as s:
+        dev = _device(s)
+        pol = Policy(
+            child_id=dev.child_id, version=1, body=body, signature=b"s" * 64, kid="srv-test",
+            issued_at=now, expires_at=now + timedelta(days=7), created_by=uuid.uuid4(),
+        )  # fmt: skip
+        s.add(pol)
+        s.commit()
+        pid = pol.id
+    with Session(engine) as s:
+        stored = s.scalars(select(Policy.body).where(Policy.id == pid)).one()
+    assert jcs(stored) == jcs(body)

@@ -5,6 +5,7 @@ Owner: SV-Server · Task: T-006
 
 from __future__ import annotations
 
+import io
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -71,10 +72,34 @@ def test_downgrade_base_removes_everything_and_upgrade_again(alembic_cfg: Config
     assert _tables(engine) == set(Base.metadata.tables)
 
 
-def test_check_constraints_are_in_the_migrated_schema(alembic_cfg: Config, engine: Engine) -> None:
-    """Autogenerate can miss CHECKs; the DB must still reject an unknown event type."""
-    command.upgrade(alembic_cfg, "head")
+def _ddl(engine: Engine) -> dict[str, list[str]]:
+    """Schema as SQLite stores it: one sorted list of DDL lines per table/index (order-insensitive)."""
     with engine.connect() as conn:
-        sql = conn.execute(text("SELECT sql FROM sqlite_master WHERE name = 'usage_event'")).scalar_one()
-    assert "app_start" in sql
-    assert "CHECK" in sql
+        rows = conn.execute(
+            text("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name <> 'alembic_version'")
+        ).all()
+    return {name: sorted(line.strip().rstrip(",") for line in sql.splitlines()) for name, sql in rows}
+
+
+def test_migration_ddl_equals_models_ddl(alembic_cfg: Config, engine: Engine, tmp_path: Path) -> None:
+    """Catches what autogenerate cannot see (CHECK constraints, partial-index WHERE, server defaults)."""
+    command.upgrade(alembic_cfg, "head")
+    models_engine = create_engine(f"sqlite:///{tmp_path / 'models.db'}")
+    Base.metadata.create_all(models_engine)
+    try:
+        assert _ddl(engine) == _ddl(models_engine)
+    finally:
+        models_engine.dispose()
+
+
+def test_migration_renders_valid_postgresql(monkeypatch: pytest.MonkeyPatch) -> None:
+    """docs/02 §2 plans PostgreSQL for production: the offline SQL must be valid there too."""
+    monkeypatch.setenv("OGK_DATABASE_URL", "postgresql://ogk@localhost/ogk")
+    out = io.StringIO()
+    cfg = Config(str(SERVER_DIR / "alembic.ini"), output_buffer=out)
+    cfg.attributes["configure_logger"] = False
+    command.upgrade(cfg, "head", sql=True)
+    sql = out.getvalue()
+    assert "used BOOLEAN DEFAULT false NOT NULL" in sql  # not "DEFAULT 0" (rejected by PostgreSQL)
+    assert "JSONB" in sql
+    assert "WHERE status = 'active'" in sql  # partial unique index on device
