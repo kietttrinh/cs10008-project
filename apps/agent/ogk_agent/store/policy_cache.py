@@ -10,13 +10,16 @@ Owner: SV-Client · Task: T-010
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 from pathlib import Path
+from uuid import uuid4
 
 from ogk_core.protocol.messages import SignedEnvelope
-from pydantic import ValidationError
 
-MAX_CACHE_BYTES = 2 * 1024 * 1024  # a real policy is a few KB; 2 MB stops a junk file from eating memory
+MAX_CACHE_BYTES = 8 * 1024 * 1024
+_MAX_FLOOR_BYTES = 128  # The file only needs room for a single version number.
+_MAX_FLOOR_VERSION = 2**31
 
 
 class PolicyCacheCorrupt(Exception):
@@ -34,49 +37,63 @@ class PolicyCache:
 
     def __init__(self, path: Path) -> None:
         self._path = path
+        self._floor_path = path.with_name("policy.floor")
 
     def save(self, envelope: SignedEnvelope) -> None:
-        """Write the envelope atomically: temp file, flush to disk, then rename over the old file.
+        """Keep the old envelope if the new one is too large to read back."""
+        raw = envelope.model_dump_json().encode("utf-8")
+        if len(raw) > MAX_CACHE_BYTES:
+            raise ValueError("policy envelope exceeds the cache size limit")
+        self._write(self._path, raw)
 
-        Why not just `open(path, "w")`: that truncates the old file first, so a power cut in the
-        middle leaves a half-written policy. `os.replace` is atomic on the same volume, so after
-        a crash the file is either the old policy or the new one, never a mix.
+    def save_floor(self, version: int) -> None:
+        """Store the minimum accepted version separately so replacing the envelope leaves it intact."""
+        clamped = min(max(version, 0), _MAX_FLOOR_VERSION)
+        self._write(self._floor_path, json.dumps({"version": clamped}).encode("utf-8"))
 
-        Owner: SV-Client · Task: T-010
-        """
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self._path.with_name(self._path.name + ".tmp")  # same folder = same volume, so replace is atomic
+    def load_floor(self) -> int:
+        """Use zero if the floor is missing or unreadable so older installations can start."""
+        try:
+            with self._floor_path.open("rb") as handle:
+                raw = handle.read(_MAX_FLOOR_BYTES + 1)
+            if len(raw) > _MAX_FLOOR_BYTES:
+                return 0
+            data = json.loads(raw)
+        except (OSError, ValueError, RecursionError):
+            return 0
+        if not isinstance(data, dict) or set(data) != {"version"} or type(data["version"]) is not int:
+            return 0
+        return min(max(data["version"], 0), _MAX_FLOOR_VERSION)
+
+    @staticmethod
+    def _write(path: Path, raw: bytes) -> None:
+        """Flush all bytes before replacing the file so readers never see a partial write."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Each writer needs its own file, on the same volume so the replacement is atomic.
+        tmp = path.with_name(f"{path.name}.{uuid4().hex}.tmp")
         try:
             with tmp.open("wb") as handle:
-                handle.write(envelope.model_dump_json().encode("utf-8"))
+                handle.write(raw)
                 handle.flush()
-                os.fsync(handle.fileno())  # force the bytes onto the disk before the rename
-            os.replace(tmp, self._path)
+                os.fsync(handle.fileno())
+            os.replace(tmp, path)
         except BaseException:
             with contextlib.suppress(OSError):
                 tmp.unlink(missing_ok=True)
             raise
 
     def load(self) -> SignedEnvelope | None:
-        """Return the stored envelope, None if there is no file, or raise PolicyCacheCorrupt.
-
-        It never returns a partly valid object: the file is parsed with the same strict model
-        (`extra="forbid"`) that wraps every signed message.
-
-        Owner: SV-Client · Task: T-010
-        """
+        """Bound the read itself so a growing file cannot exceed the memory limit."""
         try:
-            size = self._path.stat().st_size
+            with self._path.open("rb") as handle:
+                raw = handle.read(MAX_CACHE_BYTES + 1)
         except FileNotFoundError:
             return None
         except OSError as exc:
             raise PolicyCacheCorrupt("unreadable") from exc
-        if size > MAX_CACHE_BYTES:
+        if len(raw) > MAX_CACHE_BYTES:
             raise PolicyCacheCorrupt("too big")
         try:
-            raw = self._path.read_bytes()
             return SignedEnvelope.model_validate_json(raw)
-        except OSError as exc:
-            raise PolicyCacheCorrupt("unreadable") from exc
-        except (ValidationError, ValueError) as exc:  # bad JSON, bad UTF-8 and wrong shape all end up here
+        except ValueError as exc:
             raise PolicyCacheCorrupt("not a valid envelope") from exc

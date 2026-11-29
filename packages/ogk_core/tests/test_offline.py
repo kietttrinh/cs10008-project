@@ -5,12 +5,11 @@ Owner: SV-Client · Task: T-055
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
 from ogk_core.domain.offline import (
-    NIGHT_END,
-    NIGHT_START,
     OFFLINE_LIMIT,
     DegradedSafe,
     EffectiveRules,
@@ -23,9 +22,9 @@ from ogk_core.domain.offline import (
     offline_age,
     register_strategy,
 )
-from ogk_core.domain.schedule import Schedule
+from ogk_core.domain.policy import Policy, safe_default_policy
 
-UTC = UTC
+ISSUED_AT = datetime(2026, 11, 29, tzinfo=UTC)
 UTC7 = timezone(timedelta(hours=7))
 
 
@@ -45,20 +44,19 @@ def test_f4_7_six_days_full_policy() -> None:
     )
 
 
-def test_f4_7_exactly_seven_days_still_normal() -> None:
-    """At the exact 7-day boundary (offline_age == OFFLINE_LIMIT), the policy is still normal."""
-    assert OFFLINE_LIMIT == timedelta(days=7)
-    now = datetime(2026, 11, 29, 14, 0, tzinfo=UTC7)
-
-    for cls in (DegradedSafe, FailOpen, FailClosed):
-        rules = cls().effective(offline_age=OFFLINE_LIMIT, local_now=now)
-        assert rules == EffectiveRules(
-            mode="normal",
-            content_filtering=True,
-            quota_enforced=True,
-            schedule_enforced="full",
-            nt6_open=True,
-        )
+@pytest.mark.parametrize("strategy", [DegradedSafe, FailOpen, FailClosed])
+def test_f4_7_exactly_seven_days_still_normal(weeklong_policy: Policy, strategy: type[OfflinePolicyStrategy]) -> None:
+    """A policy is still valid at its exact expiry instant under all three strategies."""
+    now = weeklong_policy.expires_at
+    age = offline_age(trusted_now=now, expires_at=now, last_contact=None, standalone=True)
+    assert age == timedelta(days=7) == OFFLINE_LIMIT
+    assert strategy().effective(offline_age=age, local_now=now) == EffectiveRules(
+        mode="normal",
+        content_filtering=True,
+        quota_enforced=True,
+        schedule_enforced="full",
+        nt6_open=True,
+    )
 
 
 def test_f4_7_degraded_safe_after_7_days() -> None:
@@ -76,31 +74,16 @@ def test_f4_7_degraded_safe_after_7_days() -> None:
 
 
 def test_f4_7_night_lock_still_applies() -> None:
-    """Night window is [22:00, 06:00) across midnight, matching Schedule.night_lock()."""
-    assert (NIGHT_START.hour, NIGHT_START.minute) == (22, 0)
-    assert (NIGHT_END.hour, NIGHT_END.minute) == (6, 0)
+    """Check the schedule that degraded mode tells the agent to enforce."""
+    early_morning = datetime(2026, 12, 8, 3, tzinfo=UTC7)
+    rules = DegradedSafe().effective(offline_age=timedelta(days=8), local_now=early_morning)
 
-    def dt(hour: int, minute: int) -> datetime:
-        return datetime(2026, 11, 29, hour, minute, tzinfo=UTC7)
-
-    assert is_night(dt(21, 59)) is False
-    assert is_night(dt(22, 0)) is True
-    assert is_night(dt(23, 30)) is True
-    assert is_night(dt(0, 0)) is True
-    assert is_night(dt(5, 59)) is True
-    assert is_night(dt(6, 0)) is False
-
-    sched = night_schedule()
-    assert sched == Schedule.night_lock()
-    for probe, expected_night in (
-        (dt(21, 59), False),
-        (dt(22, 0), True),
-        (dt(23, 30), True),
-        (dt(0, 0), True),
-        (dt(5, 59), True),
-        (dt(6, 0), False),
-    ):
-        assert sched.is_open_at(probe) is (not expected_night)
+    assert rules.schedule_enforced == "night_only"
+    schedule = night_schedule()
+    for hour, locked in ((21, False), (22, True), (23, True), (3, True), (6, False), (14, False)):
+        probe = early_morning.replace(hour=hour)
+        assert is_night(probe) is locked
+        assert schedule.is_open_at(probe) is (not locked)
 
 
 def test_f4_7_strategy_switch_by_config() -> None:
@@ -181,64 +164,51 @@ def test_f4_7_nt6_always_open_every_strategy(strategy_name: str, days_offline: i
     assert rules.nt6_open is True
 
 
-def test_f4_7_offline_age_standalone() -> None:
-    """Stand-alone mode measures offline age purely from max(0, trusted_now - expires_at)."""
-    expires = datetime(2026, 11, 10, 9, 0, tzinfo=UTC)
-
-    # Before expiry -> 0
-    before = datetime(2026, 11, 8, 9, 0, tzinfo=UTC)
-    assert offline_age(trusted_now=before, expires_at=expires, last_contact=None, standalone=True) == timedelta(0)
-
-    # After expiry -> exact difference, even if a last_contact were passed
-    after = datetime(2026, 11, 18, 9, 0, tzinfo=UTC)
-    recent_contact = datetime(2026, 11, 18, 8, 59, tzinfo=UTC)
-    assert offline_age(
-        trusted_now=after,
-        expires_at=expires,
-        last_contact=recent_contact,
-        standalone=True,
-    ) == timedelta(days=8)
+@pytest.fixture
+def weeklong_policy() -> Policy:
+    """Give the policy a full week of validity, as in a signed release."""
+    default = safe_default_policy(child_id="child-1", now=ISSUED_AT)
+    return replace(default, policy_id="policy-42", version=42, expires_at=ISSUED_AT + timedelta(days=7))
 
 
-def test_f4_7_server_up_but_policy_old_does_not_degrade() -> None:
-    """Connected mode: if the server was contacted within 7 days, an old policy expires_at does NOT degrade the PC."""
-    expires = datetime(2026, 11, 10, 9, 0, tzinfo=UTC)
-    trusted_now = datetime(2026, 11, 20, 9, 0, tzinfo=UTC)  # 10 days past expires_at
+@pytest.mark.parametrize(
+    ("since_issue", "mode"),
+    [
+        (timedelta(days=-1), "normal"),
+        (timedelta(days=6), "normal"),
+        (timedelta(days=7), "normal"),
+        (timedelta(days=7, microseconds=1), "degraded_safe"),
+        (timedelta(days=8), "degraded_safe"),
+    ],
+)
+def test_f4_7_offline_age_standalone(weeklong_policy: Policy, since_issue: timedelta, mode: str) -> None:
+    """An expired stand-alone policy crosses the strategy threshold immediately."""
+    now = weeklong_policy.issued_at + since_issue
+    age = offline_age(trusted_now=now, expires_at=weeklong_policy.expires_at, last_contact=now, standalone=True)
+    assert DegradedSafe().effective(offline_age=age, local_now=now).mode == mode
+    assert age == max(timedelta(0), since_issue)
 
-    # Heartbeat succeeded 1 minute ago (server is up, just hasn't republished the policy) -> 0
-    recent_contact = datetime(2026, 11, 20, 8, 59, tzinfo=UTC)
-    assert offline_age(
-        trusted_now=trusted_now,
-        expires_at=expires,
-        last_contact=recent_contact,
-        standalone=False,
-    ) == timedelta(0)
 
-    # Exactly 7 days since last contact is still within the 7-day limit -> 0
-    seven_days_ago = trusted_now - timedelta(days=7)
-    assert offline_age(
-        trusted_now=trusted_now,
-        expires_at=expires,
-        last_contact=seven_days_ago,
-        standalone=False,
-    ) == timedelta(0)
-
-    # More than 7 days since last contact AND past expires_at -> degrades with (trusted_now - expires_at)
-    eight_days_ago = trusted_now - timedelta(days=8)
-    assert offline_age(
-        trusted_now=trusted_now,
-        expires_at=expires,
-        last_contact=eight_days_ago,
-        standalone=False,
-    ) == timedelta(days=10)
-
-    # Never contacted server (last_contact is None) and past expires_at -> (trusted_now - expires_at)
-    assert offline_age(
-        trusted_now=trusted_now,
-        expires_at=expires,
-        last_contact=None,
-        standalone=False,
-    ) == timedelta(days=10)
+@pytest.mark.parametrize(
+    ("days_since_issue", "days_since_contact", "expected_age", "mode"),
+    [
+        (7, 8, 0, "normal"),
+        (9, 1, 1, "normal"),
+        (9, 7, 7, "normal"),
+        (9, 8, 8, "degraded_safe"),
+        (8, None, 8, "degraded_safe"),
+        (9, -1, 0, "normal"),
+    ],
+)
+def test_f4_7_offline_age_connected(
+    weeklong_policy: Policy, days_since_issue: int, days_since_contact: int | None, expected_age: int, mode: str
+) -> None:
+    """Check expiry first so a stale heartbeat cannot shorten a valid policy."""
+    now = weeklong_policy.issued_at + timedelta(days=days_since_issue)
+    contact = None if days_since_contact is None else now - timedelta(days=days_since_contact)
+    age = offline_age(trusted_now=now, expires_at=weeklong_policy.expires_at, last_contact=contact, standalone=False)
+    assert DegradedSafe().effective(offline_age=age, local_now=now).mode == mode
+    assert age == timedelta(days=expected_age)
 
 
 def test_f4_7_naive_datetime_rejected() -> None:

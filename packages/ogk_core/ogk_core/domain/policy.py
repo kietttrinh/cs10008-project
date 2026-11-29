@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -14,6 +15,10 @@ from zoneinfo import ZoneInfo
 
 from ogk_core.domain.domain_matcher import SuffixTrie
 from ogk_core.domain.schedule import Schedule
+
+HOST_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+HOSTNAME_PATTERN = rf"^{HOST_LABEL}(?:\.{HOST_LABEL})*$"
+HOSTNAME_MAX_LENGTH = 253
 
 
 class Verdict(StrEnum):
@@ -75,9 +80,16 @@ class AppRule(Rule):
     exe_name: str
 
     def matches(self, subject: ProcessInfo) -> bool:
-        """Use a known hash so renaming an executable cannot change its rule."""
+        """Keep rules tied to the executable even when someone renames the file.
+
+        A name can preserve a restriction while the agent waits for a hash. Granting
+        an exception requires the hash because a different file can have the same name.
+        """
         if self.sha256 is not None:
-            return self.sha256.lower() == subject.sha256
+            if subject.sha256 is not None:
+                return self.sha256.lower() == subject.sha256
+            if self.verdict == Verdict.ALLOW:
+                return False
         return self.exe_name.casefold() == subject.exe_name.casefold()
 
 
@@ -206,7 +218,7 @@ class Policy:
         for rule in self.app_rules:
             if not rule.matches(proc):
                 continue
-            if rule.sha256 is not None:
+            if rule.sha256 is not None and proc.sha256 is not None:
                 match = rule
                 break
             if match is None:
@@ -216,15 +228,20 @@ class Policy:
             verdict = self.category_verdicts.get("uncategorized", Verdict.ALLOW)
             decision = self._decision(verdict, "category_blocked", "no_rule", self.set_by_display, "uncategorized")
         else:
-            decision = self._decision(match.verdict, "app_blocked", "app_allowed", match.set_by, match.category)
+            decision = self._rule_decision(match, "app_blocked", "app_allowed")
         return self._with_budget(decision, budgets)
 
     def evaluate_domain(self, name: str, budgets: BudgetView | None = None) -> Decision:
-        """Use the most specific matching suffix to decide what applies."""
+        """Use the most specific matching suffix to decide what applies.
+
+        Foreground apps spend budget time. A domain only follows the budget of its
+        matching rule's category, so exhausting the uncategorized budget cannot
+        block every website without a rule.
+        """
         rule = self._domain_index.longest_match(name)
         if rule is None:
             return Decision(Verdict.ALLOW, "no_rule", self.set_by_display, self.policy_id)
-        return self._with_budget(self._domain_decision(rule), budgets)
+        return self._with_budget(self._rule_decision(rule, "domain_blocked", "domain_allowed"), budgets)
 
     def domain_trie(self, exhausted: frozenset[str] = frozenset()) -> SuffixTrie:
         """Build a fresh DNS rule set, including exceptions to parent blocks."""
@@ -232,20 +249,23 @@ class Policy:
         # The last rule for a suffix wins, just as it does in the evaluation index.
         rules = {rule.suffix.lower().rstrip("."): rule for rule in self.domain_rules}
         for suffix in sorted(rules, key=len):
-            decision = self._domain_decision(rules[suffix])
-            if decision.verdict != Verdict.BLOCK and decision.category in exhausted:
+            decision = self._rule_decision(rules[suffix], "domain_blocked", "domain_allowed")
+            if (
+                decision.verdict != Verdict.BLOCK
+                and decision.category in exhausted
+                and self.budgets.get(decision.category) is not None
+            ):
                 decision = self._budget_block(decision.category)
-            if decision.verdict == Verdict.ALLOW:
+            blocking = decision.verdict == Verdict.BLOCK
+            if not blocking:
                 # Shorter parent suffixes are already in the trie, so only store needed exceptions.
                 parent = trie.longest_match(suffix)
                 if parent is None or parent["verdict"] != "block":
                     continue
-            elif decision.verdict != Verdict.BLOCK:
-                continue
             trie.add(
                 suffix,
                 {
-                    "verdict": decision.verdict.value,
+                    "verdict": "block" if blocking else "allow",
                     "category": decision.category,
                     "set_by": decision.set_by,
                     "reason_code": decision.reason_code,
@@ -253,18 +273,20 @@ class Policy:
             )
         return trie
 
-    def _domain_decision(self, rule: DomainRule) -> Decision:
-        # An explicit allow is an exception. A limited domain still follows a category block.
+    def _rule_decision(self, rule: Rule, blocked: str, allowed: str) -> Decision:
+        """Apply a category block to limited rules while preserving explicit exceptions."""
         if rule.verdict == Verdict.LIMIT and self.category_verdicts.get(rule.category) == Verdict.BLOCK:
             return Decision(Verdict.BLOCK, "category_blocked", self.set_by_display, self.policy_id, rule.category)
-        return self._decision(rule.verdict, "domain_blocked", "domain_allowed", rule.set_by, rule.category)
+        return self._decision(rule.verdict, blocked, allowed, rule.set_by, rule.category)
 
     def _decision(self, verdict: Verdict, blocked: str, allowed: str, set_by: str, category: str) -> Decision:
         reasons = {Verdict.BLOCK: blocked, Verdict.ALLOW: allowed, Verdict.LIMIT: "budget_limited"}
         return Decision(verdict, reasons[verdict], set_by, self.policy_id, category)
 
     def _budget_block(self, category: str) -> Decision:
-        return Decision(Verdict.BLOCK, "budget_exhausted", self.set_by_display, self.policy_id, category)
+        return Decision(
+            Verdict.BLOCK, "budget_exhausted", self.set_by_display, self.policy_id, category, self.budgets.get(category)
+        )
 
     def _with_budget(self, decision: Decision, budgets: BudgetView | None) -> Decision:
         if budgets is None or decision.verdict == Verdict.BLOCK:
@@ -274,3 +296,46 @@ class Policy:
         if decision.verdict == Verdict.LIMIT:
             return replace(decision, minutes=budgets.minutes_left(decision.category))
         return decision
+
+
+def safe_default_policy(
+    *, child_id: str, now: datetime, tz: ZoneInfo | None = None, block_suffixes: Iterable[str] = ()
+) -> Policy:
+    """Keep basic content settings in force while the agent waits for a trusted policy.
+
+    The schedules and quotas leave the computer usable, and the distant expiry keeps
+    offline time from causing a lock. Version zero leaves room for the first signed policy.
+    The adult catalog supplies the domains to block. Without catalog suffixes, the
+    DNS trie is empty. Skip invalid entries so one bad hostname cannot prevent filtering.
+    """
+    try:
+        expires_at = now.replace(year=now.year + 100)
+    except ValueError:
+        if (now.month, now.day) != (2, 29):
+            raise
+        # Some century years have no February 29, so use the last day of the month.
+        expires_at = now.replace(year=now.year + 100, day=28)
+    schedule = Schedule.all_open()
+    return Policy(
+        policy_id="safe-default",
+        child_id=child_id,
+        version=0,
+        issued_at=now,
+        expires_at=expires_at,
+        tz=tz or ZoneInfo("UTC"),
+        quota_min_weekday=1440,
+        quota_min_weekend=1440,
+        schedule_weekday=schedule,
+        schedule_weekend=schedule,
+        budgets={},
+        app_rules=(),
+        domain_rules=tuple(
+            DomainRule(f"domain:{suffix}", "adult", Verdict.BLOCK, "OGK", suffix)
+            for suffix in block_suffixes
+            if isinstance(suffix, str) and len(suffix) <= HOSTNAME_MAX_LENGTH and re.fullmatch(HOSTNAME_PATTERN, suffix)
+        ),
+        category_verdicts={"adult": Verdict.BLOCK},
+        safesearch="strict",
+        set_by_display="OGK",
+        set_by_at=now,
+    )

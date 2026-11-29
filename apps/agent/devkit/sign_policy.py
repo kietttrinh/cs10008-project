@@ -4,9 +4,8 @@ This is a development tool, not part of the installer. The real signer lives in 
 (SV-Server, T-012); until it exists, this stand-in lets the agent be run and demonstrated
 stand-alone. A key made here is a DEVELOPMENT key and must never be trusted on a real PC.
 
-Example (Windows VM, as Administrator):
-    uv run python apps/agent/devkit/sign_policy.py --version 1 --block-domain blocked-1.example \
-        --out C:\\ProgramData\\OGK
+Example (PowerShell on a test VM):
+    uv run python apps/agent/devkit/sign_policy.py --version 1 --block-domain blocked-1.example --out "$env:TEMP/ogk"
 
 Owner: SV-Client · Task: T-010
 """
@@ -27,12 +26,13 @@ from typing import Any
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
-from ogk_agent.store.pinned_keys import dump_public_key
+from ogk_agent.store.pinned_keys import PinnedKeysError, dump_public_key, load_pinned_keys
 from ogk_core.crypto.signing import sign
+from ogk_core.domain.policy_parser import PolicyParseError, parse_policy_body
 from ogk_core.domain.schedule import Schedule
 
 DEV_CHILD_ID = "00000000-0000-4000-8000-0000000000c1"
-DEFAULT_ISSUED_AT = "2026-01-01T00:00:00Z"  # fixed on purpose: same arguments give byte-identical output
+_KID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 _SHA256_RE = re.compile(r"[0-9a-fA-F]{64}")
 _TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
@@ -91,37 +91,49 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--quota-weekend", type=_non_negative, default=150, metavar="MIN")
     p.add_argument("--budget", action="append", default=[], type=_budget, metavar="CATEGORY:MIN", help="repeatable")
     p.add_argument("--expires-in-days", type=_positive, default=7)
-    p.add_argument("--issued-at", type=_iso, default=_iso(DEFAULT_ISSUED_AT), metavar="ISO")
-    p.add_argument("--now", action="store_true", help="use the PC clock as issued-at (output is then not reproducible)")
+    p.add_argument("--issued-at", type=_iso, metavar="ISO", help="fixed UTC timestamp for reproducible output")
+    p.add_argument("--now", action="store_true", help="use the current UTC time (default if --issued-at is omitted)")
     p.add_argument("--tz", default="Asia/Ho_Chi_Minh")
     p.add_argument("--set-by", default="Parent")
     p.add_argument("--night-lock", action="store_true", help="schedule closed 22:00-06:00 instead of always open")
     p.add_argument("--key-file", type=Path, help="reuse (or create) a development private key at this path")
+    p.add_argument("--force", action="store_true", help="allow replacing keys.json if it contains a different key")
     p.add_argument("--tamper", action="store_true", help="change one character of the body AFTER signing")
     return p
 
 
-def _load_or_create_key(path: Path | None) -> Ed25519PrivateKey:
-    """No path: a throw-away key. A path: reuse it, or create it (mode 0600, never overwrite): one identity."""
-    if path is None:
-        return Ed25519PrivateKey.generate()
-    if path.exists():
-        try:
-            return Ed25519PrivateKey.from_private_bytes(base64.b64decode(path.read_text(encoding="ascii").strip()))
-        except (ValueError, binascii.Error) as exc:
-            raise SystemExit(f"error: {path} is not a development key file") from exc
-    key = Ed25519PrivateKey.generate()
+def _load_key(path: Path) -> Ed25519PrivateKey:
+    """Reuse the saved key so a new policy can be verified with the same pinned key."""
+    try:
+        return Ed25519PrivateKey.from_private_bytes(base64.b64decode(path.read_text(encoding="ascii").strip()))
+    except (ValueError, binascii.Error) as exc:
+        raise SystemExit(f"error: {path} is not a development key file") from exc
+
+
+def _save_new_key(path: Path, key: Ed25519PrivateKey) -> None:
+    """Create a key file without overwriting one another run may have created."""
+    path.parent.mkdir(parents=True, exist_ok=True)
     seed = key.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "w", encoding="ascii") as handle:
         handle.write(base64.b64encode(seed).decode("ascii") + "\n")
     print(f"WARNING: created a development key at {path}. It is for tests only; never use it on a real PC.")
-    return key
+
+
+def _can_replace_keys(path: Path, public_key: str) -> bool:
+    """Require explicit permission to replace pins that belong to another key."""
+    if not path.exists() and not path.is_symlink():
+        return True
+    try:
+        pinned = load_pinned_keys(path)
+    except PinnedKeysError:
+        return False
+    return all(dump_public_key(key) == public_key for key in pinned.values())
 
 
 def _build_body(args: argparse.Namespace) -> dict[str, Any]:
     """Build the policy body exactly as docs/en/02_ARCHITECTURE.md section 6.2 shows it."""
-    issued = datetime.now(UTC).replace(microsecond=0) if args.now else args.issued_at
+    issued = datetime.now(UTC).replace(microsecond=0) if args.now or args.issued_at is None else args.issued_at
     schedule = (Schedule.night_lock() if args.night_lock else Schedule.all_open()).to_b64()
     apps = [
         {"sha256": digest, "name": name, "category": "uncategorized", "verdict": "block"}
@@ -162,13 +174,31 @@ def main(argv: list[str] | None = None) -> int:
     if args.out.exists() and not args.out.is_dir():
         print(f"error: --out {args.out} exists and is not a folder", file=sys.stderr)
         return 2
-    key = _load_or_create_key(args.key_file)
-    envelope = sign(key, _build_body(args), args.kid).model_dump(mode="json")
+    if not _KID_RE.fullmatch(args.kid):
+        print("error: --kid must contain 1–64 letters, digits, dots, underscores or hyphens", file=sys.stderr)
+        return 2
+    try:
+        body = _build_body(args)
+        parse_policy_body(body)
+    except (PolicyParseError, OverflowError) as exc:
+        print(f"error: invalid policy ({exc})", file=sys.stderr)
+        return 2
+    key_path: Path | None = args.key_file
+    reuse_key = key_path is not None and key_path.exists()
+    key = _load_key(key_path) if key_path is not None and reuse_key else Ed25519PrivateKey.generate()
+    public_key = dump_public_key(key.public_key())
+    keys_path = args.out / "keys.json"
+    if not args.force and not _can_replace_keys(keys_path, public_key):
+        print("error: existing keys.json differs or cannot be read; use --force to replace it", file=sys.stderr)
+        return 2
+    envelope = sign(key, body, args.kid).model_dump(mode="json")
     if args.tamper:
         _tamper(envelope)
+    if key_path is not None and not reuse_key:
+        _save_new_key(key_path, key)
     args.out.mkdir(parents=True, exist_ok=True)
-    keys_path, policy_path = args.out / "keys.json", args.out / "policy.json"
-    keys_doc = {"keys": [{"kid": args.kid, "public_key": dump_public_key(key.public_key())}]}
+    policy_path = args.out / "policy.json"
+    keys_doc = {"keys": [{"kid": args.kid, "public_key": public_key}]}
     keys_path.write_text(json.dumps(keys_doc, indent=2) + "\n", encoding="utf-8")
     policy_path.write_text(json.dumps(envelope, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"wrote {keys_path}")

@@ -73,6 +73,132 @@ Usual holders: Internet Connection Sharing (`SharedAccess`), Hyper-V/WSL host ne
 
 Observed on the test machine (Windows 10, Python 3.12): with the guard running, `netstat` shows one process listening on `127.0.0.1:53` and `[::1]:53` for both UDP and TCP, queries are answered on both families over both transports, and after `stop()` nothing listens. While the guard holds the port, a second socket (plain, `SO_REUSEADDR` or `SO_EXCLUSIVEADDRUSE`) is refused on UDP and TCP, so another local process cannot co-bind and take over DNS. Connections left in `TIME_WAIT` after TCP queries do not stop a restart, because the server sets `SO_REUSEADDR` (a plain test socket on POSIX must set it too; on Windows that option has a different meaning and is not used).
 
+### T-010 policy core
+
+1. From the repository folder in PowerShell, prepare the venv and check that it can load the policy time zone.
+
+   ```powershell
+   uv sync --all-packages --python 3.12
+   .\.venv\Scripts\python.exe -c "import tzdata; from zoneinfo import ZoneInfo; print(tzdata.__version__, ZoneInfo('Asia/Ho_Chi_Minh'))"
+   ```
+
+2. Sign two versions with the same development key in a fresh temp folder. Keep all signer outputs and the test cache out of `C:\ProgramData\OGK` on an installed agent. Change one letter in the v2 domain to make a third file with the original signature.
+
+   ```powershell
+   $env:OGK_POLICY_TEST_DIR = Join-Path $env:TEMP ("ogk-t010-" + [guid]::NewGuid())
+   $key = Join-Path $env:OGK_POLICY_TEST_DIR "private\dev.key"
+   $v1 = Join-Path $env:OGK_POLICY_TEST_DIR "v1"
+   $v2 = Join-Path $env:OGK_POLICY_TEST_DIR "v2"
+   uv run python apps/agent/devkit/sign_policy.py --now --version 1 --block-domain blocked-1.example --key-file "$key" --out "$v1"
+   uv run python apps/agent/devkit/sign_policy.py --now --version 2 --block-domain blocked-2.example --key-file "$key" --out "$v2"
+   $original = Get-Content -Raw (Join-Path $v2 "policy.json")
+   $original -creplace 'blocked-2\.example', 'blocker-2.example' |
+       Set-Content -Encoding ascii (Join-Path $env:OGK_POLICY_TEST_DIR "tampered.json")
+   ```
+
+3. Run the following in the same PowerShell window. It runs the policy engine directly with a temporary cache, an event bus, and a test clock. It starts an engine, activates v2, sends the tampered and older envelopes, then stops and starts a fresh engine after replacing the cache with signed v1.
+
+   ```powershell
+   @'
+   import asyncio
+   import os
+   from pathlib import Path
+   from shutil import copyfile
+
+   from apps.agent.devkit.sign_policy import DEV_CHILD_ID
+   from ogk_agent.modules.base import AgentContext
+   from ogk_agent.modules.policy_engine import PolicyEngine
+   from ogk_agent.modules.policy_verifier import PolicyVerifier
+   from ogk_agent.platform.fake.clock import FakeClock
+   from ogk_agent.service.bus_events import PolicyReceived
+   from ogk_agent.service.event_bus import EventBus
+   from ogk_agent.store.pinned_keys import load_pinned_keys
+   from ogk_agent.store.policy_cache import PolicyCache
+   from ogk_core.domain.clock import TrustedTime
+   from ogk_core.domain.offline import DegradedSafe
+   from ogk_core.protocol.messages import SignedEnvelope
+
+   folder = Path(os.environ["OGK_POLICY_TEST_DIR"])
+   cache_path = folder / "cache" / "policy.json"
+   keys = load_pinned_keys(folder / "v2" / "keys.json")
+   older = folder / "v1" / "policy.json"
+
+   def make_engine() -> PolicyEngine:
+       clock = FakeClock()
+       return PolicyEngine(
+           EventBus(), AgentContext(clock, TrustedTime(clock), cache_path.parent),
+           verifier=PolicyVerifier(keys, DEV_CHILD_ID), child_id=DEV_CHILD_ID,
+           cache=PolicyCache(cache_path), strategy=DegradedSafe(),
+           standalone=True, exempt_domains=(),
+       )
+
+   async def deliver(engine: PolicyEngine, path: Path) -> None:
+       envelope = SignedEnvelope.model_validate_json(path.read_bytes())
+       await engine.bus.publish(PolicyReceived(envelope, "server"))
+
+   async def main() -> None:
+       engine = make_engine()
+       await engine.start()
+       try:
+           await deliver(engine, folder / "v2" / "policy.json")
+           assert engine.active_policy.version == 2
+           original_cache = cache_path.read_bytes()
+           await deliver(engine, folder / "tampered.json")
+           assert engine.last_policy_error == "bad_signature"
+           await deliver(engine, older)
+           assert engine.last_policy_error == "rollback"
+           assert engine.active_policy.version == 2
+           assert cache_path.read_bytes() == original_cache
+       finally:
+           await engine.stop()
+
+       copyfile(older, cache_path)
+       restarted = make_engine()
+       await restarted.start()
+       try:
+           assert restarted.last_policy_error == "rollback"
+           assert restarted.active_policy.version == 0
+           floor = PolicyCache(cache_path).load_floor()
+           assert floor == 2
+       finally:
+           await restarted.stop()
+       print(f"T-010 policy checks passed (floor={floor})")
+
+   asyncio.run(main())
+   '@ | uv run python -
+   ```
+
+   Expected output includes `policy_activated version=2`, `policy_rejected code=bad_signature` after the letter change, and two `policy_rejected code=rollback version=1` lines, one live and one at restart. The restart uses the safe default (`policy_activated version=0`) and keeps floor 2.
+
+4. **Manual ACL check on the installer test VM.** In a separate PowerShell signed in as a Standard user, try opening the provisioned `keys.json` with write access and creating a disposable file in the data folder. Opening the key file this way leaves its contents intact.
+
+   ```powershell
+   $data = Join-Path $env:ProgramData "OGK"
+   $keys = Join-Path $data "keys.json"
+   $probe = Join-Path $data ("acl-probe-" + [guid]::NewGuid().ToString() + ".tmp")
+   try {
+       $handle = [System.IO.File]::Open($keys, "Open", "Write")
+       $handle.Dispose()
+       "keys.json opened for writing"
+   } catch { $_.Exception.GetBaseException().Message }
+   try {
+       New-Item -ItemType File -Path $probe -ErrorAction Stop | Out-Null
+       "data folder allowed file creation"
+       Remove-Item -LiteralPath $probe
+   } catch { $_.Exception.GetBaseException().Message }
+   ```
+
+   The installer should make both operations fail with access denied. This check is expected to fail until T-053/T-060 set the ACL. If the folder or key file is missing, report that separately. If removing the probe fails, remove that file as an administrator.
+
+5. Paste the Windows and Python versions, the time zone check, the activation and rejection log lines, the floor check result, and both ACL outcomes back to the lead. Keep keys and signed files on the test machine.
+
+6. In the original PowerShell, delete the temporary policies, key, and cache.
+
+   ```powershell
+   Remove-Item -LiteralPath $env:OGK_POLICY_TEST_DIR -Recurse
+   Remove-Item Env:OGK_POLICY_TEST_DIR
+   ```
+
 ### T-013 service host and Supervisor
 Run everything in an **elevated** PowerShell (Run as administrator), from the repository folder, after `uv sync --all-packages --python 3.12`. The service runs as SYSTEM from the repository path, so use these scripts on a **test machine only** (the production installer is T-060).
 

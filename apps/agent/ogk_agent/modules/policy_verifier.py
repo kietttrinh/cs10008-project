@@ -59,6 +59,11 @@ class PolicyVerifier:
         self._pinned = pinned
         self._child_id = child_id
 
+    @property
+    def child_id(self) -> str:
+        """Expose the verified child so the engine can check that both use the same ID."""
+        return self._child_id
+
     def check(self, envelope: SignedEnvelope, current_version: int) -> Verified | Rejected:
         """Never raises: any unexpected failure on hostile input becomes Rejected("malformed").
 

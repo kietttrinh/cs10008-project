@@ -16,8 +16,10 @@ import errno
 import ipaddress
 from collections.abc import Callable, Sequence
 
+import structlog
 from dnslib import DNSRecord
 from ogk_core.domain.domain_matcher import SuffixTrie
+from ogk_core.domain.policy import Policy
 
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
 from ogk_agent.modules.dns_guard.pipeline import (
@@ -34,7 +36,10 @@ from ogk_agent.modules.dns_guard.pipeline import (
     ValidateFilter,
     Verdict,
 )
+from ogk_agent.service.bus_events import BudgetsChanged, PolicyActivated
 from ogk_agent.service.event_bus import EventBus
+
+log = structlog.get_logger()
 
 # "IPv6 is not present on this PC" errnos. Anything else (above all EADDRINUSE) is a
 # real failure: another process on [::1]:53 would answer the child's IPv6 queries.
@@ -136,6 +141,33 @@ class DnsGuard(Module):
         # start() and stop() take turns: one can never run in the middle of the other.
         self._lock = asyncio.Lock()
         self._ipv6_unavailable = False
+        self._current_policy: Policy | None = None
+        self._applied_version = -1
+        self._exhausted: frozenset[str] = frozenset()
+        # The engine can publish the cached policy before the DNS listeners start.
+        bus.subscribe(PolicyActivated, self._on_policy_activated)
+        bus.subscribe(BudgetsChanged, self._on_budgets_changed)
+
+    async def _on_policy_activated(self, event: PolicyActivated) -> None:
+        # A slow subscriber can delay an older activation until after a newer one.
+        if event.policy.version >= self._applied_version:
+            self._apply_policy(event.policy)
+
+    async def _on_budgets_changed(self, event: BudgetsChanged) -> None:
+        # Remember this even if the policy has not arrived yet.
+        self._exhausted = event.exhausted
+        if self._current_policy is not None:
+            self._apply_policy(self._current_policy)
+
+    def _apply_policy(self, policy: Policy) -> None:
+        """Build a complete trie before swapping it in so a failed rebuild keeps DNS working."""
+        try:
+            self.apply_rules(policy.domain_trie(self._exhausted))
+        except Exception:
+            log.error("dns_policy_update_failed")
+        else:
+            self._current_policy = policy
+            self._applied_version = policy.version
 
     async def start(self) -> None:
         """Open every listener; if any required one fails, close what was opened and raise."""
