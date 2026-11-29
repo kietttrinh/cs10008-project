@@ -267,6 +267,7 @@ class DnsGuard(Module):
 
     def set_enforcing(self, enforcing: bool) -> None:
         """Keep DNS available while the tray is absent, and reuse the latest rules when it returns."""
+        # `extra_filters` is empty in production; if one is ever added it must also check `enforcing`.
         if self._pipeline.enforcing == enforcing:
             return
         self._pipeline.enforcing = enforcing

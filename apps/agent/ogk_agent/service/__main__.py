@@ -115,14 +115,8 @@ def _run_dns_command(
     doh_blocker: DohBlocker | None,
     port_probe: PortOwnerProbe | None,
 ) -> int:
-    """Keep unsupported machines on empty fakes and return a short code on errors."""
+    """Refuse these commands off Windows without touching anything, and return a short code on errors."""
     if platform != "win32":
-        if command == "diagnose":
-            diagnose(_load_port_probe(platform))
-        elif command == "doh-restore":
-            doh_restore(_load_doh_blocker(platform))
-        else:
-            _load_dns_configurator(platform).adapters()
         print(f"{command}: Windows only", file=sys.stderr)
         return 2
     try:

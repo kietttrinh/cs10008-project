@@ -64,8 +64,9 @@ def test_dns_restore_reports_corruption(tmp_path: Path, capsys: pytest.CaptureFi
     assert path.read_text(encoding="utf-8") == "{"
 
 
-def test_f2_6_restore_removes_only_ogk_items(capsys: pytest.CaptureFixture[str]) -> None:
-    blocker = FakeDohBlocker(foreign_rules={"Local policy", "OGK unrelated"})
+def test_f2_6_doh_restore_command_reports_the_removed_rules(capsys: pytest.CaptureFixture[str]) -> None:
+    """The command prints what the blocker removed. Which rules are removed is tested on the real blocker."""
+    blocker = FakeDohBlocker()
     endpoint = DohEndpoint("resolver.test", ("192.0.2.53",))
     blocker.apply([endpoint])
     blocker.apply([endpoint])
@@ -82,17 +83,39 @@ def test_f2_6_restore_removes_only_ogk_items(capsys: pytest.CaptureFixture[str])
         == 0
     )
     assert capsys.readouterr().out == f"restored={removed}\n"
-    assert blocker.foreign_rules == {"Local policy", "OGK unrelated"}
     assert blocker.status().browser_policies == ()
     assert doh_restore(blocker) == 0
 
 
 @pytest.mark.parametrize("command", ["dns-restore", "doh-restore", "diagnose"])
-def test_dns_commands_are_windows_only(command: str, capsys: pytest.CaptureFixture[str]) -> None:
+def test_dns_commands_are_windows_only(
+    command: str, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Off Windows the command is refused before anything is loaded, not run against a fake."""
+
+    def must_not_load(_platform: str) -> None:
+        pytest.fail("a refused command must not load any adapter, blocker or probe")
+
+    for loader in ("_load_dns_configurator", "_load_doh_blocker", "_load_port_probe"):
+        monkeypatch.setattr(entry, loader, must_not_load)
     assert entry.main(["ogk-service", command], platform="darwin", load_entry=no_service) == 2
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == f"{command}: Windows only\n"
+
+
+def test_loaders_give_fakes_off_windows_and_windows_classes_on_windows(tmp_path: Path) -> None:
+    """The loaders are plain factories: test both branches directly instead of through a CLI path."""
+    from ogk_agent.platform.windows.diagnose import WindowsPortOwnerProbe
+    from ogk_agent.platform.windows.dns_config import WindowsDnsConfigurator
+    from ogk_agent.platform.windows.firewall import WindowsDohBlocker
+
+    assert isinstance(entry._load_dns_configurator("linux"), FakeDnsConfigurator)
+    assert isinstance(entry._load_doh_blocker("linux"), FakeDohBlocker)
+    assert isinstance(entry._load_port_probe("linux"), FakePortOwnerProbe)
+    assert isinstance(entry._load_dns_configurator("win32"), WindowsDnsConfigurator)
+    assert isinstance(entry._load_doh_blocker("win32"), WindowsDohBlocker)
+    assert isinstance(entry._load_port_probe("win32"), WindowsPortOwnerProbe)
 
 
 def test_unknown_command_is_still_refused() -> None:
