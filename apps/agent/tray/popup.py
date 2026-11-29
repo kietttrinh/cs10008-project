@@ -9,7 +9,7 @@ import time
 from collections.abc import Callable
 
 from PySide6.QtCore import QRect, Qt
-from PySide6.QtGui import QCursor, QGuiApplication, QHideEvent
+from PySide6.QtGui import QCursor, QGuiApplication, QHideEvent, QIcon
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -106,10 +106,12 @@ class TrayPopup(QWidget):
         on_view: Callable[[str], object],
         on_request: Callable[[str], object],
         on_switch_lang: Callable[[str], object],
+        app_icon: QIcon | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._on_view, self._on_request, self._on_switch_lang = on_view, on_request, on_switch_lang
+        self._app_icon = app_icon if app_icon is not None and not app_icon.isNull() else None
         self._closed_mono = -1.0
         self.setWindowFlags(
             Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint
@@ -141,7 +143,11 @@ class TrayPopup(QWidget):
     def _build_header(self) -> QHBoxLayout:
         row = QHBoxLayout()
         row.setSpacing(8)
-        self.title_label = QLabel("🛡️ OGK", self.card)
+        if self._app_icon is not None:
+            icon_lbl = QLabel(self.card)
+            icon_lbl.setPixmap(self._app_icon.pixmap(22, 22))
+            row.addWidget(icon_lbl)
+        self.title_label = QLabel("OGK" if self._app_icon is not None else "🛡️ OGK", self.card)
         self.title_label.setObjectName("titleLabel")
         self.phase_label = QLabel(self.card)
         self.phase_label.setObjectName("phasePill")
@@ -215,7 +221,7 @@ class TrayPopup(QWidget):
         self._on_view(name)
 
     def refresh(self, snap: PopupSnapshot) -> None:
-        self.title_label.setText(f"🛡️ {snap.app_name}")
+        self.title_label.setText(snap.app_name if self._app_icon is not None else f"🛡️ {snap.app_name}")
         self.phase_label.setText(snap.phase_badge)
         self.headline_label.setText(snap.headline)
         self.subtext_label.setText(snap.subtext)

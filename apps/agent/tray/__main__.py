@@ -13,7 +13,7 @@ from ogk_core.i18n.translator import Translator
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
-from tray.app import TrayApp
+from tray.app import TrayApp, _load_tray_icon
 from tray.fake_bridge import demo_script
 from tray.prefs import PrefsStore, default_prefs_path, initial_locale
 from tray.presenter import TrayPresenter
@@ -21,9 +21,24 @@ from tray.presenter import TrayPresenter
 DEMO_INTERVAL_MS = 3000
 
 
+def _set_windows_app_id() -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("OGK.Tray.1")
+    except (AttributeError, OSError):
+        pass
+
+
 def main() -> int:
     signal.signal(signal.SIGINT, signal.SIG_DFL)  # Ctrl+C stops the dev demo
+    _set_windows_app_id()
     app = QApplication(sys.argv)
+    app.setApplicationName("OGK")
+    app.setApplicationDisplayName("OGK")
+    app.setWindowIcon(_load_tray_icon())
     app.setQuitOnLastWindowClosed(False)
     if not QSystemTrayIcon.isSystemTrayAvailable():
         print("System tray is not available", file=sys.stderr)

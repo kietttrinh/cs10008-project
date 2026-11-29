@@ -69,3 +69,11 @@ def test_f6_2_popup_retranslates_live_and_emits_signals(qapp, tmp_path):
     app.toggle_popup()
     app.popup.view_buttons["today"].click()
     assert views == ["today"] and not app.popup.isVisible()
+
+
+def test_nt1_tray_loads_ogk_logo_asset(qapp, tmp_path):
+    from tray.app import LOGO_PATH
+
+    _tr, _prefs, app = _make(tmp_path)
+    assert LOGO_PATH.is_file()
+    assert not app.icon.icon().isNull()

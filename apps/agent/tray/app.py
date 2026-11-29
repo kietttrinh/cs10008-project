@@ -5,9 +5,11 @@ Owner: SV-UI · Task: T-016, T-070, T-071
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from ogk_core.i18n.translator import Translator
 from PySide6.QtCore import QObject, Signal
-from PySide6.QtGui import QAction, QActionGroup
+from PySide6.QtGui import QAction, QActionGroup, QIcon
 from PySide6.QtWidgets import QApplication, QMenu, QStyle, QSystemTrayIcon
 
 from tray.popup import TrayPopup
@@ -17,6 +19,15 @@ from tray.presenter import TrayPresenter
 VIEW_ACTIONS = ("today", "rules", "changes")
 REQUEST_ACTIONS = ("more_time", "wrong_block")
 LANGS = ("vi", "en")
+LOGO_PATH = Path(__file__).resolve().parent / "assets" / "ogk.png"
+
+
+def _load_tray_icon() -> QIcon:
+    if LOGO_PATH.is_file():
+        icon = QIcon(str(LOGO_PATH))
+        if not icon.isNull():
+            return icon
+    return QApplication.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon)
 
 
 class TrayApp(QObject):
@@ -30,7 +41,8 @@ class TrayApp(QObject):
     ) -> None:
         super().__init__(parent)
         self.tr, self.presenter, self.prefs = tr, presenter, prefs
-        self.icon = QSystemTrayIcon(QApplication.style().standardIcon(QStyle.StandardPixmap.SP_ComputerIcon), self)
+        tray_icon = _load_tray_icon()
+        self.icon = QSystemTrayIcon(tray_icon, self)
         self.menu = QMenu()
         self.actions: dict[str, QAction] = {}
         self.lang_actions: dict[str, QAction] = {}
@@ -40,6 +52,7 @@ class TrayApp(QObject):
             on_view=self.open_view.emit,
             on_request=self.child_request.emit,
             on_switch_lang=self.switch,
+            app_icon=tray_icon,
         )
         self.icon.activated.connect(self._on_activated)
         tr.on_change(lambda _loc: self.retranslate())
@@ -95,7 +108,7 @@ class TrayApp(QObject):
             self.icon.setToolTip(effect.tooltip)
         self.popup.refresh(self.presenter.popup_snapshot())
         if effect.toast is not None:
-            self.icon.showMessage(*effect.toast)
+            self.icon.showMessage(*effect.toast, self.icon.icon())
 
     def show(self) -> None:
         self.icon.show()
