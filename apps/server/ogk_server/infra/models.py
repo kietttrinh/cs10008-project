@@ -7,7 +7,8 @@ Model SQLAlchemy 2.0 cho OGK-Server, theo ERD ở docs/02_ARCHITECTURE.md §5.
 Quy ước dùng chung cho mọi bảng
 -------------------------------
 - Mọi bảng kế thừa ``Base``. ``naming_convention`` giúp tên ràng buộc ổn định cho Alembic.
-- Thời gian luôn lưu theo UTC, kiểu ``DateTime(timezone=True)``.
+- Thời gian: mọi cột dùng ``UTCDateTime`` — ghi luôn đổi về UTC, đọc ra luôn aware UTC,
+  datetime naive bị từ chối (SQLite không lưu múi giờ).
 - Cột ``*_enc``: AES-256-GCM, lưu ``base64(nonce 12 B + bản mã + tag 16 B)``,
   AAD = ``"table:column:row_id"`` (04_SECURITY_CIA §4.1).
   Độ dài = 4 * ceil((28 + n_byte) / 3), với n tính theo BYTE UTF-8, không phải ký tự.
@@ -48,14 +49,15 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Dialect, Engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.types import TypeDecorator
 
 # ---------------------------------------------------------------------------
 # Giá trị hợp lệ: một nguồn duy nhất, dùng cho CHECK ở đây và cho Pydantic ở tầng API
 # ---------------------------------------------------------------------------
 LOCALES = ("vi", "en")
-PARENT_ROLES = ("parent", "admin")  # child-view là quyền của phiên xem, không phải tài khoản
+PARENT_ROLES = ("parent", "admin")  # the child views its data on the tray (device token), not via a web session
 AGE_PRESETS = ("6-11", "12-15", "custom")  # đề bài chỉ bắt buộc 6-11
 DEVICE_STATUSES = ("active", "revoked")
 EVENT_TYPES = (  # đúng 9 loại theo đề bài, mục F3
@@ -90,6 +92,30 @@ def _utcnow() -> datetime:
 JsonType = JSON().with_variant(JSONB(), "postgresql")
 
 
+class UTCDateTime(TypeDecorator[datetime]):
+    """Timezone-safe timestamp: stored as UTC, always read back as an aware UTC datetime.
+
+    SQLite has no time zone type: plain ``DateTime(timezone=True)`` silently drops the offset
+    (10:00+07:00 would be stored as 10:00) and returns naive values. Naive input is rejected
+    so a forgotten ``tzinfo`` fails loudly instead of shifting data by hours.
+    """
+
+    impl = DateTime(timezone=True)
+    cache_ok = True
+
+    def process_bind_param(self, value: datetime | None, dialect: Dialect) -> datetime | None:
+        if value is None:
+            return None
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("naive datetime rejected: pass an aware datetime (UTC)")
+        return value.astimezone(UTC)
+
+    def process_result_value(self, value: datetime | None, dialect: Dialect) -> datetime | None:
+        if value is None:
+            return None
+        return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
 class Base(DeclarativeBase):
     metadata = MetaData(
         naming_convention={
@@ -115,7 +141,7 @@ class Parent(Base):
     pw_hash: Mapped[str] = mapped_column(String(255), nullable=False)  # argon2id ≈ 97 ký tự
     totp_secret_enc: Mapped[str | None] = mapped_column(String(128))  # NULL = chưa bật TOTP
     failed_logins: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
-    locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    locked_until: Mapped[datetime | None] = mapped_column(UTCDateTime())
     role: Mapped[str] = mapped_column(String(10), nullable=False, default="parent", server_default="parent")
 
     __table_args__ = (
@@ -159,7 +185,7 @@ class Device(Base):
     fingerprint_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     agent_pubkey: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)  # Ed25519
     hostname_enc: Mapped[str | None] = mapped_column(String(128))  # /enroll không gửi hostname
-    last_seen: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_seen: Mapped[datetime | None] = mapped_column(UTCDateTime())
     status: Mapped[str] = mapped_column(String(10), nullable=False, default="active", server_default="active")
 
     __table_args__ = (
@@ -187,9 +213,9 @@ class EnrollCode(Base):
 
     code_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
     child_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("child.id", ondelete="CASCADE"), nullable=False, index=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))  # có → 409
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=_utcnow)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(UTCDateTime())  # có → 409
 
     __table_args__ = (
         CheckConstraint("length(code_hash) = 64", name="code_hash_len"),
@@ -211,8 +237,8 @@ class Policy(Base):
     body: Mapped[dict[str, Any]] = mapped_column(JsonType, nullable=False)
     signature: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)  # Ed25519(JCS(body))
     kid: Mapped[str] = mapped_column(String(32), nullable=False)  # bổ sung: "srv-2026-10"
-    issued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    issued_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
     created_by: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)  # parent/admin id
 
     __table_args__ = (
@@ -236,7 +262,7 @@ class UsageEvent(Base):
     __tablename__ = "usage_event"
 
     eid: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)  # không default: agent sinh
-    ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    ts: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
     device_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("device.id", ondelete="CASCADE"), nullable=False)
     child_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("child.id", ondelete="CASCADE"), nullable=False)
     type: Mapped[str] = mapped_column(String(20), nullable=False)
@@ -258,19 +284,28 @@ class UsageEvent(Base):
 # CHILD_REQUEST
 # ---------------------------------------------------------------------------
 class ChildRequest(Base):
-    """Nút 'Xin thêm giờ' và 'Con nghĩ trang này bị chặn nhầm' (NT3)."""
+    """Nút 'Xin thêm giờ' và 'Con nghĩ trang này bị chặn nhầm' (NT3).
+
+    ``eid`` is generated by the agent (UUIDv7), like ``usage_event.eid``: a retried POST /requests
+    hits the primary key instead of creating a second request (idempotency).
+    ``device_id``/``child_id`` come from the access token, never from the request body.
+    ``device_id`` says which device receives the ``add_minutes`` command when approved.
+    """
 
     __tablename__ = "child_request"
 
-    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    eid: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)  # no default: the agent generates it
     child_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("child.id", ondelete="CASCADE"), nullable=False)
+    device_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("device.id", ondelete="CASCADE"), nullable=False, index=True
+    )
     kind: Mapped[str] = mapped_column(String(16), nullable=False)
     subject: Mapped[str | None] = mapped_column(String(255))  # app/miền bị chặn nhầm
     minutes: Mapped[int | None] = mapped_column(Integer)  # số phút xin thêm
     reason: Mapped[str | None] = mapped_column(String(16))
     status: Mapped[str] = mapped_column(String(10), nullable=False, default="pending", server_default="pending")
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
-    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=_utcnow)
+    decided_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
 
     __table_args__ = (
         CheckConstraint(_in("reason", REQUEST_REASONS), name="reason"),
@@ -307,8 +342,8 @@ class Command(Base):
     device_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("device.id", ondelete="CASCADE"), nullable=False)
     kind: Mapped[str] = mapped_column(String(20), nullable=False)
     args: Mapped[dict[str, Any]] = mapped_column(JsonType, nullable=False, default=dict)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
-    acked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=_utcnow)
+    acked_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     status: Mapped[str] = mapped_column(String(10), nullable=False, default="pending", server_default="pending")
 
     __table_args__ = (
@@ -339,7 +374,7 @@ class AuditLog(Base):
     # BIGINT trên PostgreSQL; SQLite chỉ tự tăng với đúng "INTEGER PRIMARY KEY"
     seq: Mapped[int] = mapped_column(BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True)
     # Gán trong Python (không server_default) vì ts nằm trong dữ liệu được băm
-    ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    ts: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
     actor_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)  # không FK; None khi role=system
     actor_role: Mapped[str] = mapped_column(String(16), nullable=False)
     ip: Mapped[str | None] = mapped_column(String(45))  # IPv6 dài nhất 45 ký tự
@@ -375,7 +410,7 @@ class ParentSession(Base):
         ForeignKey("parent.id", ondelete="CASCADE"), nullable=False, index=True
     )
     expires_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
+        UTCDateTime(),
         nullable=False,
         index=True,  # dọn phiên hết hạn
     )
@@ -397,7 +432,7 @@ class RefreshToken(Base):
         ForeignKey("device.id", ondelete="CASCADE"), nullable=False, index=True
     )
     family_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)
-    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
     used: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
 
     __table_args__ = (CheckConstraint("length(token_hash) = 64", name="token_hash_len"),)

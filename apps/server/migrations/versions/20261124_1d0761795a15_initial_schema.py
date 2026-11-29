@@ -1,8 +1,8 @@
 """Initial schema: all tables from the ERD (docs/02 §5).
 
-Revision ID: 0ff6da47eca4
+Revision ID: 1d0761795a15
 Revises:
-Create Date: 2026-11-23 23:39:25.253666
+Create Date: 2026-11-24 00:22:17.138122
 
 Owner: SV-Server · Task: T-006
 """
@@ -14,7 +14,7 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision: str = "0ff6da47eca4"
+revision: str = "1d0761795a15"
 down_revision: str | Sequence[str] | None = None
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
@@ -103,44 +103,6 @@ def upgrade() -> None:
         batch_op.create_index(batch_op.f("ix_session_parent_id"), ["parent_id"], unique=False)
 
     op.create_table(
-        "child_request",
-        sa.Column("id", sa.Uuid(), nullable=False),
-        sa.Column("child_id", sa.Uuid(), nullable=False),
-        sa.Column("kind", sa.String(length=16), nullable=False),
-        sa.Column("subject", sa.String(length=255), nullable=True),
-        sa.Column("minutes", sa.Integer(), nullable=True),
-        sa.Column("reason", sa.String(length=16), nullable=True),
-        sa.Column("status", sa.String(length=10), server_default="pending", nullable=False),
-        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
-        sa.Column("decided_at", sa.DateTime(timezone=True), nullable=True),
-        sa.CheckConstraint(
-            "(status = 'pending' AND decided_at IS NULL) OR (status <> 'pending' AND decided_at IS NOT NULL)",
-            name=op.f("ck_child_request_decided_consistent"),
-        ),
-        sa.CheckConstraint(
-            "kind <> 'more_time' OR (minutes IS NOT NULL AND minutes BETWEEN 1 AND 240)",
-            name=op.f("ck_child_request_more_time_minutes"),
-        ),
-        sa.CheckConstraint(
-            "kind <> 'wrong_block' OR subject IS NOT NULL", name=op.f("ck_child_request_wrong_block_subject")
-        ),
-        sa.CheckConstraint("kind = 'more_time' OR reason IS NULL", name=op.f("ck_child_request_reason_only_more_time")),
-        sa.CheckConstraint("kind IN ('more_time', 'wrong_block')", name=op.f("ck_child_request_kind")),
-        sa.CheckConstraint("reason IN ('homework', 'unfinished', 'other')", name=op.f("ck_child_request_reason")),
-        sa.CheckConstraint("status IN ('pending', 'approved', 'rejected')", name=op.f("ck_child_request_status")),
-        sa.CheckConstraint(
-            "decided_at IS NULL OR decided_at >= created_at", name=op.f("ck_child_request_decided_after_created")
-        ),
-        sa.ForeignKeyConstraint(
-            ["child_id"], ["child.id"], name=op.f("fk_child_request_child_id_child"), ondelete="CASCADE"
-        ),
-        sa.PrimaryKeyConstraint("id", name=op.f("pk_child_request")),
-    )
-    with op.batch_alter_table("child_request", schema=None) as batch_op:
-        batch_op.create_index("ix_child_request_child_id_status", ["child_id", "status"], unique=False)
-        batch_op.create_index("ix_child_request_created_at", ["created_at"], unique=False)
-
-    op.create_table(
         "daily_rollup",
         sa.Column("child_id", sa.Uuid(), nullable=False),
         sa.Column("day", sa.Date(), nullable=False),
@@ -224,6 +186,49 @@ def upgrade() -> None:
         sa.PrimaryKeyConstraint("id", name=op.f("pk_policy")),
         sa.UniqueConstraint("child_id", "version", name=op.f("uq_policy_child_id_version")),
     )
+    op.create_table(
+        "child_request",
+        sa.Column("eid", sa.Uuid(), nullable=False),
+        sa.Column("child_id", sa.Uuid(), nullable=False),
+        sa.Column("device_id", sa.Uuid(), nullable=False),
+        sa.Column("kind", sa.String(length=16), nullable=False),
+        sa.Column("subject", sa.String(length=255), nullable=True),
+        sa.Column("minutes", sa.Integer(), nullable=True),
+        sa.Column("reason", sa.String(length=16), nullable=True),
+        sa.Column("status", sa.String(length=10), server_default="pending", nullable=False),
+        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("decided_at", sa.DateTime(timezone=True), nullable=True),
+        sa.CheckConstraint(
+            "(status = 'pending' AND decided_at IS NULL) OR (status <> 'pending' AND decided_at IS NOT NULL)",
+            name=op.f("ck_child_request_decided_consistent"),
+        ),
+        sa.CheckConstraint(
+            "kind <> 'more_time' OR (minutes IS NOT NULL AND minutes BETWEEN 1 AND 240)",
+            name=op.f("ck_child_request_more_time_minutes"),
+        ),
+        sa.CheckConstraint(
+            "kind <> 'wrong_block' OR subject IS NOT NULL", name=op.f("ck_child_request_wrong_block_subject")
+        ),
+        sa.CheckConstraint("kind = 'more_time' OR reason IS NULL", name=op.f("ck_child_request_reason_only_more_time")),
+        sa.CheckConstraint("kind IN ('more_time', 'wrong_block')", name=op.f("ck_child_request_kind")),
+        sa.CheckConstraint("reason IN ('homework', 'unfinished', 'other')", name=op.f("ck_child_request_reason")),
+        sa.CheckConstraint("status IN ('pending', 'approved', 'rejected')", name=op.f("ck_child_request_status")),
+        sa.CheckConstraint(
+            "decided_at IS NULL OR decided_at >= created_at", name=op.f("ck_child_request_decided_after_created")
+        ),
+        sa.ForeignKeyConstraint(
+            ["child_id"], ["child.id"], name=op.f("fk_child_request_child_id_child"), ondelete="CASCADE"
+        ),
+        sa.ForeignKeyConstraint(
+            ["device_id"], ["device.id"], name=op.f("fk_child_request_device_id_device"), ondelete="CASCADE"
+        ),
+        sa.PrimaryKeyConstraint("eid", name=op.f("pk_child_request")),
+    )
+    with op.batch_alter_table("child_request", schema=None) as batch_op:
+        batch_op.create_index("ix_child_request_child_id_status", ["child_id", "status"], unique=False)
+        batch_op.create_index("ix_child_request_created_at", ["created_at"], unique=False)
+        batch_op.create_index(batch_op.f("ix_child_request_device_id"), ["device_id"], unique=False)
+
     op.create_table(
         "command",
         sa.Column("id", sa.Uuid(), nullable=False),
@@ -317,6 +322,12 @@ def downgrade() -> None:
         batch_op.drop_index("ix_command_device_id_status")
 
     op.drop_table("command")
+    with op.batch_alter_table("child_request", schema=None) as batch_op:
+        batch_op.drop_index(batch_op.f("ix_child_request_device_id"))
+        batch_op.drop_index("ix_child_request_created_at")
+        batch_op.drop_index("ix_child_request_child_id_status")
+
+    op.drop_table("child_request")
     op.drop_table("policy")
     with op.batch_alter_table("enroll_code", schema=None) as batch_op:
         batch_op.drop_index(batch_op.f("ix_enroll_code_child_id"))
@@ -335,11 +346,6 @@ def downgrade() -> None:
         batch_op.drop_index("ix_daily_rollup_day")
 
     op.drop_table("daily_rollup")
-    with op.batch_alter_table("child_request", schema=None) as batch_op:
-        batch_op.drop_index("ix_child_request_created_at")
-        batch_op.drop_index("ix_child_request_child_id_status")
-
-    op.drop_table("child_request")
     with op.batch_alter_table("session", schema=None) as batch_op:
         batch_op.drop_index(batch_op.f("ix_session_parent_id"))
         batch_op.drop_index(batch_op.f("ix_session_expires_at"))
