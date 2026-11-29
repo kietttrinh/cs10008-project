@@ -5,11 +5,12 @@ Changing this file → use the ogk-protocol-change skill, label `protocol`.
 
 from __future__ import annotations
 
+import base64
 import uuid
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ogk_core.domain.events import UsageEvent
 
@@ -51,4 +52,50 @@ class SignedEnvelope(BaseModel):
     sig: str  # base64
 
 
-# TODO(T-012): EnrollRequest/Response, TokenRefresh, Ack, PolicyBody (schema_version), CommandBody
+# ---------- pairing (F4.5, T-011) ----------
+CROCKFORD_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"  # Base32 without I, L, O, U
+ENROLL_CODE_LEN = 8  # 40 random bits, shown to the parent as XXXX-XXXX
+_CROCKFORD_LOOK_ALIKES = str.maketrans({"O": "0", "I": "1", "L": "1"})
+ED25519_PUBKEY_B64 = r"^[A-Za-z0-9+/]{43}=$"  # standard base64 of exactly 32 bytes
+
+
+def normalize_enroll_code(typed: str) -> str:
+    """Canonical form of a pairing code as typed by a parent: ``"k7qm-2xpa"`` → ``"K7QM2XPA"``.
+
+    Accepts any case, surrounding whitespace, one hyphen in the middle, and the Crockford
+    look-alikes O→0, I/L→1. The server hashes this canonical form; the agent installer uses
+    the same function, so both sides always agree. Raises ``ValueError("invalid_enroll_code")``.
+    """
+    code = typed.strip().upper()
+    if len(code) == ENROLL_CODE_LEN + 1 and code[ENROLL_CODE_LEN // 2] == "-":
+        code = code[: ENROLL_CODE_LEN // 2] + code[ENROLL_CODE_LEN // 2 + 1 :]
+    code = code.translate(_CROCKFORD_LOOK_ALIKES)
+    if len(code) != ENROLL_CODE_LEN or any(ch not in CROCKFORD_ALPHABET for ch in code):
+        raise ValueError("invalid_enroll_code")
+    return code
+
+
+class EnrollRequest(BaseModel):
+    """``POST /api/v1/enroll`` — sent once by the agent to pair this PC (account) with a child.
+
+    ``code`` is a secret until it is used: it is excluded from ``repr()`` so loggers never print it.
+    No hostname, MAC or serial is sent (NT2); the device is identified by ``fingerprint_hash`` only.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    code: str = Field(max_length=16, repr=False)  # normalized to the canonical 8 characters
+    fingerprint_hash: str = Field(pattern=r"^[0-9a-f]{64}$")  # SHA-256 hexdigest computed by the agent
+    agent_pubkey: str = Field(pattern=ED25519_PUBKEY_B64)  # the agent's own Ed25519 public key
+
+    @field_validator("code")
+    @classmethod
+    def _canonical_code(cls, value: str) -> str:
+        return normalize_enroll_code(value)
+
+    def agent_pubkey_bytes(self) -> bytes:
+        """The raw 32-byte Ed25519 public key (the pattern guarantees exactly 32 bytes)."""
+        return base64.b64decode(self.agent_pubkey, validate=True)
+
+
+# TODO(T-011): EnrollResponse, TokenRefreshRequest, TokenPair
+# TODO(T-012): Ack, PolicyBody (schema_version), CommandBody
