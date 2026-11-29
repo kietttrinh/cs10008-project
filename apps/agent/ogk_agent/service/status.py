@@ -19,7 +19,7 @@ import os
 import re
 import tempfile
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +41,7 @@ REQUIRED_KEYS: frozenset[str] = frozenset(
 )
 
 _CODE_RE = re.compile(r"^[a-z_]{1,32}$")
+_CATEGORY_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 _MAX_FLAGS = 16
 _MAX_BUDGETS = 64
 _MAX_STATUS_BYTES = 64 * 1024
@@ -68,10 +69,8 @@ class StatusWriter:
 
     def write(self, status: Mapping[str, object], *, updated_at: datetime) -> None:
         """Validate `status`, attach `updated_at` as ISO text, and write atomically."""
-        if not isinstance(updated_at, datetime):
-            raise ValueError("invalid_updated_at")
         validated = _validate_status_fields(status)
-        validated["updated_at"] = updated_at.isoformat()
+        validated["updated_at"] = _normalise_timestamp(updated_at)
         encoded = (json.dumps(validated, sort_keys=True) + "\n").encode("utf-8")
         _atomic_write_bytes(self._path, encoded)
 
@@ -82,27 +81,36 @@ def read_status(path: Path) -> dict[str, Any]:
     Owner: SV-Client · Task: T-021
     """
     try:
-        raw = path.read_bytes()
+        with path.open("rb") as handle:
+            raw = handle.read(_MAX_STATUS_BYTES)
+            oversized = os.fstat(handle.fileno()).st_size > _MAX_STATUS_BYTES
     except OSError as exc:
         raise StatusUnavailable("status_unreadable") from exc
-    if len(raw) > _MAX_STATUS_BYTES:
+    if oversized:
         raise StatusUnavailable("status_unreadable")
     try:
         data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (ValueError, OverflowError, RecursionError) as exc:
         raise StatusUnavailable("status_malformed") from exc
     if not isinstance(data, dict) or set(data.keys()) != (REQUIRED_KEYS | {"updated_at"}):
         raise StatusUnavailable("status_invalid_schema")
     updated_at = data.get("updated_at")
-    if not isinstance(updated_at, str) or not updated_at:
+    if not isinstance(updated_at, str):
         raise StatusUnavailable("status_invalid_schema")
     body = {k: v for k, v in data.items() if k != "updated_at"}
     try:
         validated = _validate_status_fields(body)
-    except ValueError as exc:
+        validated["updated_at"] = _normalise_timestamp(datetime.fromisoformat(updated_at))
+    except (ValueError, OverflowError) as exc:
         raise StatusUnavailable("status_invalid_schema") from exc
-    validated["updated_at"] = updated_at
     return validated
+
+
+def _normalise_timestamp(value: datetime) -> str:
+    """Use UTC so a timestamp means the same thing wherever the status is read."""
+    if not isinstance(value, datetime) or value.utcoffset() is None:
+        raise ValueError("invalid_updated_at")
+    return value.astimezone(UTC).isoformat()
 
 
 def format_status(status: Mapping[str, object]) -> str:
@@ -151,7 +159,7 @@ def _validate_status_fields(status: Mapping[str, object]) -> dict[str, Any]:
     flags = _validate_flags(status["flags"])
 
     last_error = status["last_policy_error"]
-    if last_error is not None and (not isinstance(last_error, str) or not _CODE_RE.match(last_error)):
+    if last_error is not None and (not isinstance(last_error, str) or not _CODE_RE.fullmatch(last_error)):
         raise ValueError("invalid_last_policy_error")
 
     offline_mode = status["offline_mode"]
@@ -190,7 +198,7 @@ def _validate_flags(value: object) -> list[str]:
         raise ValueError("invalid_flags")
     result: list[str] = []
     for item in value:
-        if not isinstance(item, str) or not _CODE_RE.match(item):
+        if not isinstance(item, str) or not _CODE_RE.fullmatch(item):
             raise ValueError("invalid_flag_code")
         result.append(item)
     return result
@@ -201,7 +209,7 @@ def _validate_budgets(value: object) -> dict[str, int]:
         raise ValueError("invalid_budgets_left")
     result: dict[str, int] = {}
     for category, seconds in value.items():
-        if not isinstance(category, str) or not _CODE_RE.match(category):
+        if not isinstance(category, str) or not _CATEGORY_RE.fullmatch(category):
             raise ValueError("invalid_budget_category")
         result[category] = _require_non_negative_int("budget_sec", seconds)
     return result

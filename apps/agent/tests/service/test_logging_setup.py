@@ -57,6 +57,16 @@ def test_drop_private_keys_removes_all_denied_keys_and_keeps_allowed_ones() -> N
         "qname",
         "text",
         "content",
+        "token",
+        "access_token",
+        "refresh_token",
+        "password",
+        "secret",
+        "client_secret",
+        "authorization",
+        "api_key",
+        "exc_info",
+        "stack_info",
     }
     assert DENYLIST_KEYS == expected_denied
 
@@ -143,3 +153,45 @@ def test_log_line_omits_denied_keys_and_keeps_allowed_keys_as_json(tmp_path: Pat
     assert payload["policy_version"] == 7
     for denied in DENYLIST_KEYS:
         assert denied not in payload
+
+
+def test_file_handler_redacts_structured_and_stdlib_records(tmp_path: Path) -> None:
+    configure_logging(tmp_path)
+    structlog.get_logger().info(
+        "check",
+        token="private-token",
+        details=[{"exe_name": "private.exe", "code": "ok"}, {"password": "private-pass"}],
+    )
+    log = logging.getLogger("dependency")
+    log.info({"event": "dependency_check", "details": {"Authorization": "private-header", "code": "ok"}})
+    log.info("download failed for %s", "https://private.example/secret")
+    log.info(
+        "finished",
+        extra={"secret": "private-secret", "details": {"token": "private-other", "attempt": 1}},
+    )
+
+    lines = (tmp_path / "logs" / "agent.log").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 4
+    assert all("private" not in line for line in lines)
+    assert json.loads(lines[0])["details"] == [{"code": "ok"}, {}]
+    assert json.loads(lines[1])["details"] == {"code": "ok"}
+    assert json.loads(lines[2])["event"] == "url_redacted"
+    assert json.loads(lines[3])["details"] == {"attempt": 1}
+
+
+def test_log_formatter_cleans_logging_arguments_and_exception_details(tmp_path: Path) -> None:
+    configure_logging(tmp_path)
+    log = logging.getLogger("dependency")
+    try:
+        raise RuntimeError("private-exception")
+    except RuntimeError:
+        log.exception("operation_failed")
+    log.info("params=%s", [{"password": "private-password", "attempt": 2}])
+    log.info("result=%(result)s", {"result": {"Authorization": "private-header", "code": "ok"}})
+
+    lines = (tmp_path / "logs" / "agent.log").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 3
+    assert all("private" not in line for line in lines)
+    assert json.loads(lines[0])["event"] == "operation_failed"
+    assert "attempt" in json.loads(lines[1])["event"]
+    assert "ok" in json.loads(lines[2])["event"]

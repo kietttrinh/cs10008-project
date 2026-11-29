@@ -3,7 +3,7 @@
 Tests follow strict TDD: every error code (`config_unreadable`, `config_malformed`,
 `config_unknown_key`, `config_bad_value`), the 64 KB size limit, UUID and URL rules,
 and stand-alone mode when `server_url` is absent or empty. Error messages must carry
-only the code and the key name, never the offending value (NT2).
+only a fixed code to protect the input (NT2).
 """
 
 from __future__ import annotations
@@ -69,7 +69,6 @@ def test_local_http_allowed_only_when_allow_insecure_dev_is_true(tmp_path: Path)
         with pytest.raises(ConfigError) as exc_info:
             load_config(path)
         assert exc_info.value.code == "config_bad_value"
-        assert exc_info.value.key == "server_url"
         assert url not in str(exc_info.value)
 
 
@@ -111,7 +110,7 @@ def test_config_unknown_key_rejected_and_data_dir_is_not_configurable(tmp_path: 
         with pytest.raises(ConfigError) as exc_info:
             load_config(path)
         assert exc_info.value.code == "config_unknown_key"
-        assert exc_info.value.key == key
+        assert str(exc_info.value) == "config_unknown_key"
         assert "secret-value" not in str(exc_info.value)
 
 
@@ -145,6 +144,26 @@ def test_config_bad_value_for_invalid_types_or_formats(tmp_path: Path, toml_text
         load_config(path)
     err = exc_info.value
     assert err.code == "config_bad_value"
-    assert err.key == expected_key
-    # Message must never leak the value from the file.
-    assert str(err) == f"config_bad_value:{expected_key}"
+    assert str(err) == "config_bad_value"
+    assert expected_key not in str(err)
+
+
+@pytest.mark.parametrize(
+    ("entry", "code"),
+    [
+        ('"private.example" = 1', "config_unknown_key"),
+        ('server_url = "https://[private.example]"', "config_bad_value"),
+        ('server_url = "https://private.example:xyz"', "config_bad_value"),
+        ('server_url = "https://private.example:0"', "config_bad_value"),
+        ('server_url = "https://private.example:65536"', "config_bad_value"),
+        ('server_url = "https://private.example:"', "config_bad_value"),
+        ('server_url = "https://name:password@private.example"', "config_bad_value"),
+        ('server_url = "https://@private.example"', "config_bad_value"),
+    ],
+)
+def test_config_diagnostics_are_fixed_codes(tmp_path: Path, entry: str, code: str) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(entry, encoding="utf-8")
+    with pytest.raises(ConfigError) as error:
+        load_config(path)
+    assert str(error.value) == code

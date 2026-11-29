@@ -1,9 +1,7 @@
 """Structured JSON logging setup with privacy-key filtering (NT2).
 
-Why a denylist processor before rendering: even though modules are written to log only
-codes and counters, a processor that drops keys like `domain`, `url`, `path`, `title`
-or `exe_name` guarantees at a single choke-point that what the child did never reaches
-`logs/agent.log` (see docs/en/02_ARCHITECTURE.md §9).
+The formatter cleans records at the output because dependencies can log through
+Python logging without running any of our structlog processors.
 
 Owner: SV-Client · Task: T-021
 """
@@ -11,7 +9,7 @@ Owner: SV-Client · Task: T-021
 from __future__ import annotations
 
 import logging
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
@@ -35,6 +33,16 @@ DENYLIST_KEYS: frozenset[str] = frozenset(
         "qname",
         "text",
         "content",
+        "token",
+        "access_token",
+        "refresh_token",
+        "password",
+        "secret",
+        "client_secret",
+        "authorization",
+        "api_key",
+        "exc_info",
+        "stack_info",
     }
 )
 
@@ -46,9 +54,66 @@ def drop_private_keys(
 
     Owner: SV-Client · Task: T-021
     """
-    for key in DENYLIST_KEYS:
-        event_dict.pop(key, None)
+    return _clean_fields(event_dict)
+
+
+def _clean_fields(fields: Mapping[object, Any]) -> dict[str, Any]:
+    return {
+        key: _clean_value(value)
+        for key, value in fields.items()
+        if isinstance(key, str) and key.casefold() not in DENYLIST_KEYS and "://" not in key
+    }
+
+
+def _clean_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return _clean_fields(value)
+    if isinstance(value, (list, tuple)):
+        return [_clean_value(item) for item in value]
+    if isinstance(value, str) and "://" in value:
+        return "url_redacted"
+    return value
+
+
+def _foreign_fields(_logger: Any, _method_name: str, event_dict: dict[str, Any]) -> dict[str, Any]:
+    """Keep dictionary messages structured so their private keys can be removed."""
+    event_dict.pop("message", None)
+    args = event_dict.pop("positional_args")
+    record = event_dict["_record"]
+    if isinstance(record.msg, Mapping):
+        event_dict.update(_clean_fields(record.msg))
+        if "event" not in record.msg:
+            event_dict["event"] = "structured_log"
+    elif args:
+        # Keep top-level string arguments intact so a URL hides the whole formatted message.
+        safe_args = (
+            _clean_fields(args)
+            if isinstance(args, Mapping)
+            else tuple(arg if isinstance(arg, str) else _clean_value(arg) for arg in args)
+        )
+        try:
+            event_dict["event"] = str(record.msg) % safe_args
+        except (KeyError, TypeError, ValueError):
+            event_dict["event"] = "log_arguments_redacted"
     return event_dict
+
+
+def _output_formatter() -> logging.Formatter:
+    return structlog.stdlib.ProcessorFormatter(
+        use_get_message=False,
+        pass_foreign_args=True,
+        foreign_pre_chain=[
+            structlog.stdlib.ExtraAdder(),
+            _foreign_fields,
+            structlog.stdlib.add_log_level,
+            structlog.processors.TimeStamper(fmt="iso", utc=True),
+        ],
+        processors=[
+            structlog.stdlib.ProcessorFormatter.remove_processors_meta,
+            drop_private_keys,
+            structlog.processors.JSONRenderer(),
+        ],
+    )
 
 
 def configure_logging(data_dir: Path, *, level: str = "INFO", console: bool = False) -> None:
@@ -74,13 +139,13 @@ def configure_logging(data_dir: Path, *, level: str = "INFO", console: bool = Fa
         backupCount=LOG_BACKUP_COUNT,
         encoding="utf-8",
     )
-    file_handler.setFormatter(logging.Formatter("%(message)s"))
+    file_handler.setFormatter(_output_formatter())
     file_handler._ogk_managed = True  # type: ignore[attr-defined]
     root.addHandler(file_handler)
 
     if console:
         stream_handler = logging.StreamHandler()
-        stream_handler.setFormatter(logging.Formatter("%(message)s"))
+        stream_handler.setFormatter(_output_formatter())
         stream_handler._ogk_managed = True  # type: ignore[attr-defined]
         root.addHandler(stream_handler)
 
@@ -89,8 +154,7 @@ def configure_logging(data_dir: Path, *, level: str = "INFO", console: bool = Fa
             structlog.contextvars.merge_contextvars,
             structlog.stdlib.add_log_level,
             structlog.processors.TimeStamper(fmt="iso", utc=True),
-            drop_private_keys,
-            structlog.processors.JSONRenderer(),
+            structlog.stdlib.ProcessorFormatter.wrap_for_formatter,
         ],
         logger_factory=structlog.stdlib.LoggerFactory(),
         wrapper_class=structlog.stdlib.BoundLogger,
