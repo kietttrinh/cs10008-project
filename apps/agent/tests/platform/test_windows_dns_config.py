@@ -101,6 +101,22 @@ def test_reset_reapplies_static_dns_even_when_ip_dhcp_is_enabled() -> None:
     ]
 
 
+def test_reset_reapplies_a_static_ipv4_list_when_ipv6_is_reset() -> None:
+    """The mirror case: the other family is IPv4, static and up, and must survive the reset."""
+    runner = FakeRunner(UP_ADAPTER, IPV4, IPV4_DHCP, IPV6, '{"InterfaceIndex":7,"Dhcp":true}', "", "")
+    config = WindowsDnsConfigurator(
+        runner,
+        read_registry=lambda path, name: "192.0.2.1" if path.endswith("Tcpip\\Parameters\\Interfaces\\{a}") else None,
+    )
+
+    config.reset_to_dhcp(7, "ipv6")
+
+    assert [call[7:] for call in runner.calls[-2:]] == [
+        ("Set-DnsClientServerAddress", "-InterfaceIndex", "7", "-ResetServerAddresses"),
+        ("Set-DnsClientServerAddress", "-InterfaceIndex", "7", "-ServerAddresses", "('192.0.2.1')"),
+    ]
+
+
 def test_reset_leaves_other_dhcp_family_alone() -> None:
     runner = FakeRunner(UP_ADAPTER, IPV4, IPV4_DHCP, IPV6, IPV6_DHCP, "")
     config = WindowsDnsConfigurator(runner, read_registry=lambda _path, _name: None)

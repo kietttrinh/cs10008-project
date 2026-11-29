@@ -11,7 +11,13 @@ from tempfile import NamedTemporaryFile
 from typing import Protocol, TypedDict
 
 from ogk_agent.platform.ports import DohBlocker, DohEndpoint, DohStatus
-from ogk_agent.platform.windows.commandrun import CommandRunner, PowerShell, address_list, checked_address
+from ogk_agent.platform.windows.commandrun import (
+    CommandRunner,
+    PowerShell,
+    address_list,
+    checked_address,
+    checked_name,
+)
 from ogk_agent.service.paths import service_data_dir
 from ogk_agent.store.atomic import replace_with_retry
 
@@ -201,7 +207,26 @@ def _decode_value(old: SavedValue) -> RegistryValue:
 
 
 def _display_name_filter(operator: str, name: str) -> tuple[str, ...]:
+    """Build the lookup of rules by name; the name is checked because it ends up inside quotes.
+
+    `-like` may end with one `*` (a prefix match). With `-eq` a `*` is not a wildcard, so it
+    is refused instead of silently matching nothing.
+    """
+    if operator not in ("-eq", "-like"):
+        raise ValueError("Unknown comparison operator")
+    checked_name(name[:-1] if operator == "-like" and name.endswith("*") else name)
     return ("Get-NetFirewallRule", "|", "Where-Object", "DisplayName", operator, f"'{name}'")
+
+
+def _rule_plan(groups: dict[str, list[str]]) -> list[tuple[str, str, str, str]]:
+    """List (name, protocol, port, remotes) for every rule, checking all names before any change."""
+    plan = []
+    for host, addresses in groups.items():
+        remotes = address_list(list(dict.fromkeys(addresses)))
+        for protocol in ("TCP", "UDP"):
+            for port in ("443", "853"):
+                plan.append((checked_name(f"{_RULE_PREFIX} {host} {protocol} {port}"), protocol, port, remotes))
+    return plan
 
 
 class WindowsDohBlocker(DohBlocker):
@@ -239,29 +264,30 @@ class WindowsDohBlocker(DohBlocker):
         )
 
     def apply(self, endpoints: Sequence[DohEndpoint]) -> None:
-        groups = _group_addresses(endpoints)
+        """Validate everything, save the original policy values, then change the machine.
+
+        The snapshot of every registry value is written (atomically) before the first firewall
+        or registry change, so an error halfway can always be undone exactly by `restore()`.
+        """
+        plan = _rule_plan(_group_addresses(endpoints))
         self._save_policies()
-        for host, addresses in groups.items():
-            remotes = address_list(list(dict.fromkeys(addresses)))
-            for protocol in ("TCP", "UDP"):
-                for port in ("443", "853"):
-                    name = f"{_RULE_PREFIX} {host} {protocol} {port}"
-                    self._remove_rules("-eq", name)
-                    self._shell.run(
-                        "New-NetFirewallRule",
-                        "-DisplayName",
-                        f"'{name}'",
-                        "-Direction",
-                        "Outbound",
-                        "-Action",
-                        "Block",
-                        "-Protocol",
-                        protocol,
-                        "-RemotePort",
-                        port,
-                        "-RemoteAddress",
-                        remotes,
-                    )
+        for name, protocol, port, remotes in plan:
+            self._remove_rules("-eq", name)
+            self._shell.run(
+                "New-NetFirewallRule",
+                "-DisplayName",
+                f"'{checked_name(name)}'",
+                "-Direction",
+                "Outbound",
+                "-Action",
+                "Block",
+                "-Protocol",
+                protocol,
+                "-RemotePort",
+                port,
+                "-RemoteAddress",
+                remotes,
+            )
         for path, name, value in _POLICIES:
             self._registry.write(path, name, value)
 

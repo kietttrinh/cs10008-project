@@ -1,18 +1,20 @@
-"""Model firewall rule ownership so tests can check what restore removes.
+"""Count DoH rules and browser policies in memory so tests never touch the firewall.
+
+The fake only models what OGK itself created. Whether restore leaves other rules alone is a
+property of the real blocker's name filter, tested in `test_windows_doh_blocker.py`.
 
 Owner: SV-Client · Task: T-052
 """
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 
 from ogk_agent.platform.ports import DohEndpoint, DohStatus
 
 
 class FakeDohBlocker:
-    """Keep foreign rules separate from the endpoints written by this blocker."""
+    """Remember the endpoints written by this blocker."""
 
-    def __init__(self, *, foreign_rules: Iterable[str] = ()) -> None:
-        self.foreign_rules = set(foreign_rules)
+    def __init__(self) -> None:
         self.endpoints: list[DohEndpoint] = []
         self.calls: list[tuple[object, ...]] = []
         self._browser_policies: tuple[str, ...] = ()

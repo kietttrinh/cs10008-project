@@ -45,6 +45,7 @@ class WindowsPortOwnerProbe(PortOwnerProbe):
 
     def _names(self, pid: int) -> tuple[str | None, str | None]:
         """Handle a process that exits while its endpoint is being inspected."""
+        pid = checked_int(pid)  # the number is pasted into the -Filter text below
         processes = self._shell.rows(
             *allow_missing("Get-Process", "-Id", str(pid)), "|", "Select-Object", "ProcessName"
         )

@@ -91,3 +91,11 @@ def test_real_windows_port_53_owners() -> None:
     owners = WindowsPortOwnerProbe().owners_of(53)
     assert isinstance(owners, list)
     assert all(isinstance(owner, PortOwner) for owner in owners)
+
+
+@pytest.mark.parametrize("pid", ["1; calc", "1' -or $true", True, -1, 2**40, None, 1.5])
+def test_names_refuse_a_pid_that_is_not_a_plain_number(pid: object) -> None:
+    runner = FakeRunner()
+    with pytest.raises(ValueError):
+        WindowsPortOwnerProbe(runner)._names(pid)  # type: ignore[arg-type]
+    assert runner.calls == []

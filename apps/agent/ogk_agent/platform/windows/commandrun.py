@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -91,6 +92,22 @@ def checked_int(value: int, *, minimum: int = 0, maximum: int = 2**32 - 1) -> in
     value = int(value)
     if not minimum <= value <= maximum:
         raise ValueError("Integer out of range")
+    return value
+
+
+# Letters, digits, space, dot, underscore, hyphen: no quote, backtick, dollar, semicolon or newline.
+_SAFE_NAME = re.compile(r"[A-Za-z0-9 ._-]{1,128}")
+
+
+def checked_name(value: str) -> str:
+    """Allow only plain text in a name that is placed between quotes in a PowerShell command.
+
+    PowerShell reads every token after -Command as script text, so a quote or a `$(...)` in a
+    name could end the string and run something else. A whitelist is safer than escaping.
+    `fullmatch` is used because `$` in a pattern would let a trailing newline through.
+    """
+    if not isinstance(value, str) or _SAFE_NAME.fullmatch(value) is None:
+        raise ValueError("Unsafe name for a PowerShell command")
     return value
 
 
