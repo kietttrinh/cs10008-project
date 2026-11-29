@@ -2,15 +2,19 @@
 
 How it works, for a beginner
 ----------------------------
-What should the agent do when the child's computer cannot reach the server for more than a week?
+The seven-day threshold means the policy has expired. In stand-alone mode, expiry is enough
+to cross it. In connected mode, a policy must also be expired and the last successful contact
+must be more than seven days old. A recent heartbeat keeps the full policy active because the
+server may still be reachable even when the parent has not published new rules. If the agent
+has never reached the server, it uses expiry alone.
 
-1. **Full Fail-Open (`FailOpen`)**: turn off rules after 7 days. The problem: unplugging the network
+1. **Full Fail-Open (`FailOpen`)**: turn off rules after the threshold. The problem: unplugging the network
    cable or blocking the server IP becomes an easy way to bypass parental rules.
 2. **Full Fail-Closed (`FailClosed`)**: keep locking the computer strictly forever. The problem: if the
    home server breaks while parents are away, a hard quota lock stops the child from doing schoolwork.
 3. **Degraded-Safe (`DegradedSafe`, the default chosen in PDD §7)**:
-   - Up to 7 days offline (`offline_age <= 7 days`): apply the full cached policy as normal.
-   - More than 7 days offline (`offline_age > 7 days`):
+   - Through the threshold (`offline_age <= 7 days`): apply the full cached policy.
+   - After the threshold (`offline_age > 7 days`):
      * **Content filtering stays ON** (fail-closed for websites and blocked apps, because blocking games
        or adult sites does not stop homework).
      * **Daily quota becomes SOFT** (`quota_enforced=False`: still warn the child, never hard-lock the PC).
@@ -124,7 +128,7 @@ class OfflinePolicyStrategy(ABC):
 
 
 class DegradedSafe(OfflinePolicyStrategy):
-    """Default PDD §7 strategy: fail-closed for content, soft for quota, night-only schedule after 7 days.
+    """Keep content protection and bedtime locks after the offline threshold.
 
     Owner: SV-Client · Task: T-055.
     """
@@ -147,7 +151,7 @@ class DegradedSafe(OfflinePolicyStrategy):
 
 
 class FailOpen(OfflinePolicyStrategy):
-    """Alternative strategy: stop enforcing content, quota, and schedule after 7 days offline.
+    """Restore access to the computer by lifting all restrictions after the offline threshold.
 
     Owner: SV-Client · Task: T-055.
     """
@@ -170,7 +174,7 @@ class FailOpen(OfflinePolicyStrategy):
 
 
 class FailClosed(OfflinePolicyStrategy):
-    """Alternative strategy: keep content filtering, hard quota, and full schedule enforced after 7 days.
+    """Keep every restriction in force after the offline threshold.
 
     Owner: SV-Client · Task: T-055.
     """
@@ -223,16 +227,12 @@ def offline_age(
     last_contact: datetime | None,
     standalone: bool,
 ) -> timedelta:
-    """Calculate how long the policy has been overdue while offline (T-010 §7 Q3).
+    """Give the strategy a nonnegative age that crosses seven days only when it may degrade.
 
-    Why two modes:
-    - **Stand-alone mode (`standalone=True`)**: there is no server at all, so the only clock is
-      `max(0, trusted_now - expires_at)`.
-    - **Connected mode (`standalone=False`)**: when the server is reachable (`last_contact` is within
-      7 days), the parent may simply not have edited the policy for weeks. An old `expires_at` must
-      NOT degrade the child's PC while heartbeats are succeeding. Therefore, connected mode returns
-      `max(0, trusted_now - expires_at)` ONLY when `last_contact is None` or
-      `trusted_now - last_contact > OFFLINE_LIMIT` (7 days); otherwise it returns `timedelta(0)`.
+    A connected policy that is still valid has age zero. Once it expires, measure from the
+    last successful contact so that recent heartbeats keep full enforcement. For stand-alone
+    mode or an expired policy without a contact, count from seven days before expiry. This
+    puts the age at exactly seven days at expiry and avoids adding another week of grace.
     """
     now = _require_aware_datetime("trusted_now", trusted_now)
     exp = _require_aware_datetime("expires_at", expires_at)
@@ -240,9 +240,9 @@ def offline_age(
         raise ValueError(f"standalone must be a bool, got {type(standalone).__name__}")
     contact = _require_aware_datetime("last_contact", last_contact) if last_contact is not None else None
 
-    overdue = max(timedelta(0), now - exp)
-    if standalone:
-        return overdue
-    if contact is None or (now - contact) > OFFLINE_LIMIT:
-        return overdue
-    return timedelta(0)
+    if not standalone and now <= exp:
+        return timedelta(0)
+    if standalone or contact is None:
+        deadline = exp - OFFLINE_LIMIT
+        return max(timedelta(0), now - deadline)
+    return max(timedelta(0), now - contact)
