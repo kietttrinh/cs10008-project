@@ -7,6 +7,7 @@ verification. It must only hold the exact 10 operational keys (+ `updated_at` in
 
 from __future__ import annotations
 
+import json
 import os
 from datetime import UTC, datetime
 from pathlib import Path
@@ -203,3 +204,57 @@ def test_cli_status_returns_1_with_one_line_message_when_file_missing(
     msg = (captured.err or captured.out).strip()
     assert msg
     assert "\n" not in msg
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [b"\xff", b"{", b'{"used_sec":' + b"9" * 5000 + b"}", b"[" * 4000 + b"]" * 4000],
+)
+def test_status_normalises_decoder_failures(tmp_path: Path, raw: bytes) -> None:
+    path = tmp_path / "status.json"
+    path.write_bytes(raw)
+    with pytest.raises(StatusUnavailable, match=r"^status_(malformed|invalid_schema)$"):
+        read_status(path)
+
+
+def test_status_bounds_the_file_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "status.json"
+    path.write_bytes(b" " * (64 * 1024) + b"{}")
+
+    def reject_unbounded_read(_path: Path) -> bytes:
+        pytest.fail("status must bound the read before allocating bytes")
+
+    monkeypatch.setattr(Path, "read_bytes", reject_unbounded_read)
+    with pytest.raises(StatusUnavailable, match=r"^status_unreadable$"):
+        read_status(path)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"updated_at": "private.example"},
+        {"updated_at": "2026-01-01T00:00:00"},
+        {"updated_at": "0001-01-01T00:00:00+01:00"},
+        {"flags": ["clock_tamper\n"]},
+        {"last_policy_error": "malformed\n"},
+        {"budgets_left": {"_games": 10}},
+    ],
+)
+def test_status_refuses_invalid_disk_fields(tmp_path: Path, overrides: dict[str, object]) -> None:
+    path = tmp_path / "status.json"
+    snapshot = {"updated_at": FIXED_NOW.isoformat(), **_valid_status(), **overrides}
+    path.write_text(json.dumps(snapshot), encoding="utf-8")
+    with pytest.raises(StatusUnavailable):
+        read_status(path)
+
+
+def test_status_normalises_aware_timestamps_and_preserves_numbered_categories(tmp_path: Path) -> None:
+    path = tmp_path / "status.json"
+    offset_time = datetime.fromisoformat("2026-01-01T07:00:00+07:00")
+    payload = _valid_status(budgets_left={"games2": 120})
+    with pytest.raises(ValueError, match="invalid_updated_at"):
+        StatusWriter(path).write(payload, updated_at=offset_time.replace(tzinfo=None))
+    StatusWriter(path).write(payload, updated_at=offset_time)
+    assert json.loads(path.read_text(encoding="utf-8"))["updated_at"] == "2026-01-01T00:00:00+00:00"
+    path.write_text(json.dumps({**payload, "updated_at": "2026-01-01T00:00:00Z"}), encoding="utf-8")
+    assert read_status(path) == {**payload, "updated_at": "2026-01-01T00:00:00+00:00"}

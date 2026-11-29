@@ -217,6 +217,116 @@ Results measured on the test machine (Windows 10, Python 3.12): start to Running
 
 Known limits to report honestly: `python -m ogk_agent.service install` (pywin32's own route) fails here with error 1053 because `pythonservice.exe` cannot find `python312.dll` for a Python managed by uv, so the scripts register `python.exe -I -m ogk_agent.service` instead. The service has no module yet, so it enforces nothing (NT1); the DNS guard and the other modules are attached by later tasks. The `%ProgramData%\OGK` folder is created without a restrictive ACL (T-053/T-060). The Application log shows a Python traceback with file paths when the agent fails.
 
+### WP-B runtime
+
+Use the VM's local console with a Windows Standard account. Start the stand-in in a normal PowerShell window and keep that window visible. Use an Administrator window for the clock and service checks. The foreground test uses a separate data folder under your profile, so you can repeat it without sharing state with the Windows service.
+
+1. From the repository root, create fresh test folders and sign the open schedules. The signer reports the output paths. The next commands print the child ID from its signed policy and use it to create each `config.toml`. Each signer run also writes the matching `keys.json`.
+
+   ```powershell
+   uv sync --all-packages --python 3.12
+   $root = Join-Path $env:LOCALAPPDATA "OGK-WPB-test"
+   if (Test-Path $root) { throw "Remove the previous WP-B test folder before starting a new run." }
+   $quota = Join-Path $root "quota\OGK"
+   $observe = Join-Path $root "observations\OGK"
+   uv run python apps/agent/devkit/sign_policy.py --now --version 1 --quota-weekday 3 --quota-weekend 3 --out "$quota"
+   uv run python apps/agent/devkit/sign_policy.py --now --version 2 --quota-weekday 30 --quota-weekend 30 --out "$observe"
+   foreach ($folder in @($quota, $observe)) {
+       $child = (Get-Content -Raw (Join-Path $folder "policy.json") | ConvertFrom-Json).body.child_id
+       "child_id = `"$child`""
+       "child_id = `"$child`"" | Set-Content -Encoding ascii (Join-Path $folder "config.toml")
+   }
+   ```
+
+2. In the normal PowerShell window, select the three-minute policy and start the runtime. Expect the `DEV TRAY STAND-IN` banner.
+
+   ```powershell
+   $env:Path = "$(Join-Path (Resolve-Path .venv).Path 'Scripts');$env:Path"
+   $env:ProgramData = Join-Path $env:LOCALAPPDATA "OGK-WPB-test\quota"
+   python -m ogk_agent.service debug --dev-tray
+   ```
+
+   Start a stopwatch when you begin using the PC and keep moving the mouse or typing. Record the warning marks and times, the 60-second grace at about **3:00**, and the lock at **4:00 ± 5 s**. The 10- and 5-minute marks can arrive together on the first active tick with such a short quota. Unlock and record the relock delay. Press Ctrl+C at the console as soon as you finish the relock check.
+
+   Open a second normal PowerShell from the repository root for status checks. Define the command in this window to use the source checkout. The first snapshot can take about five seconds. Record the phase, used and remaining seconds, flags, gate state, and policy version.
+
+   ```powershell
+   $env:Path = "$(Join-Path (Resolve-Path .venv).Path 'Scripts');$env:Path"
+   $env:ProgramData = Join-Path $env:LOCALAPPDATA "OGK-WPB-test\quota"
+   function ogk-service { python -m ogk_agent.service @args }
+   ogk-service status
+   ```
+
+3. In **both** normal PowerShell windows, select the 30-minute observation policy with the first command below. Run the second command in the first window and use `ogk-service status` in the second window before and after each check.
+
+   ```powershell
+   $env:ProgramData = Join-Path $env:LOCALAPPDATA "OGK-WPB-test\observations"
+   python -m ogk_agent.service debug --dev-tray
+   ```
+
+   - **Idle.** Keep the test VM awake and unlocked while you leave the keyboard and mouse alone for six minutes. The meter counts the first five minutes since the last input. After that, expect `IDLE` and a stable counter. Let the next status snapshot update before making input again.
+   - **Win+L.** Record usage, lock for two minutes with Win+L, unlock, and check how much the counter changed. Allow for time spent at the desktop before locking and after signing back in.
+   - **Sleep and resume.** In the status window, run the command below before and after about five minutes of sleep (Start → Power → Sleep). Record the stopwatch time, the change in `time.monotonic()`, whether the counter paused, and whether `clock_tamper` appeared. Record whether counting resumes with input. The console stand-in estimates a resume from Windows uptime clocks. The separate service check below uses SCM notifications.
+
+     ```powershell
+     python -c "import time; print(time.monotonic())"
+     powercfg /a
+     ```
+
+   - **Clock back three hours.** While the observation run is active, use the commands below in a separate Administrator PowerShell. Check status from the normal window after the next snapshot. Expect `clock_tamper`, no decrease in used time, and no increase in remaining time. Restore the clock using the final command in the same Administrator window.
+
+     ```powershell
+     $correctTime = Get-Date
+     $elapsed = [System.Diagnostics.Stopwatch]::StartNew()
+     Set-Date -Date ($correctTime.AddHours(-3))
+     # Check status, then restore the clock before continuing.
+     Set-Date -Date ($correctTime.AddSeconds($elapsed.Elapsed.TotalSeconds))
+     ```
+
+   - **Restart.** Record used time after at least one 30-second save, then use Start → Power → Restart while the console is running. After signing in, reapply the observation `ProgramData` and `Path` commands, run the same debug command, and check status. Compare the restored count with the previous snapshot (expected within 30 seconds). If the full run reached its quota, repeat from fresh observation data.
+
+4. Test the **closed slot** in fresh data. Run these commands just before the test so the policy's local time lands at about 23:00. The signer's `--night-lock` closes slots from 22:00 to 06:00. Expect `dev_tray: lock reason=schedule_closed` within five seconds of startup and record the relock delay after unlocking. Press Ctrl+C in the console to stop.
+
+   ```powershell
+   $root = Join-Path $env:LOCALAPPDATA "OGK-WPB-test"
+   $closed = Join-Path $root "closed\OGK"
+   $closedTz = uv run python -c "from datetime import UTC, datetime; offset = (23 - datetime.now(UTC).hour + 12) % 24 - 12; print(f'Etc/GMT{-offset:+d}' if offset else 'UTC')"
+   uv run python apps/agent/devkit/sign_policy.py --now --version 3 --quota-weekday 3 --quota-weekend 3 --night-lock --tz "$closedTz" --out "$closed"
+   $child = (Get-Content -Raw (Join-Path $closed "policy.json") | ConvertFrom-Json).body.child_id
+   "child_id = `"$child`"" | Set-Content -Encoding ascii (Join-Path $closed "config.toml")
+   $env:ProgramData = Join-Path $root "closed"
+   python -m ogk_agent.service debug --dev-tray
+   ```
+
+   If the PC relocks before you can press Ctrl+C, use a separate Administrator management session on the test VM to stop only the developer console process. The stop is abrupt, so leave the restart accounting check for step 3.
+
+   ```powershell
+   Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" |
+       Where-Object { $_.CommandLine -match ' -m ogk_agent\.service debug --dev-tray$' } |
+       ForEach-Object { Stop-Process -Id $_.ProcessId }
+   ```
+
+5. On a disposable VM with the T-013 developer service installed, use Administrator PowerShell to start the service and make it start at boot for this check.
+
+   ```powershell
+   Set-Service OGKService -StartupType Automatic
+   Start-Service OGKService
+   sc.exe queryex OGKService
+   powercfg /a
+   ```
+
+   - Check Win+L, unlock, Switch user, sign-out, and sleep/resume. In a debugger attached to the test service, inspect `control`, `event_type` and the shape of `data` at `OGKService.SvcOtherEx`. Confirm whether session controls carry a one-item tuple and whether automatic resume arrives with code `0x12`. Do this separately from timing tests because a breakpoint delays the callback.
+   - If `powercfg /a` lists S0 Low Power Idle (Modern Standby), record which SCM callbacks arrive. Run the foreground sleep test on that machine as well and check whether counting pauses and resumes. If the VM only exposes another sleep state, record that limitation.
+   - With Fast Startup enabled, compare Start → Power → Shut down followed by power on against Start → Power → Restart. Run `sc.exe queryex OGKService` before and after each, and record PID changes, the control codes you observe, and the monotonic readings. Record whether the runtime loaded saved state in each case.
+
+6. Paste back the Windows and Python versions, sleep mode, warning/grace/lock and relock times, before/after status values for idle, lock, sleep, clock change and restart, and the service callback codes and tuple shape. Include the Fast Startup comparison. Keep policy files, key files, account names and session IDs on the VM.
+
+7. Stop the foreground agent with Ctrl+C and close both normal PowerShell windows after removing the test folder. If the developer service was installed for this check, stop and remove it using the T-013 steps. Verify the clock is correct before leaving the VM.
+
+   ```powershell
+   Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA "OGK-WPB-test") -Recurse
+   ```
+
 ## 5. Known traps
 
 | Trap | What you see | What to do |

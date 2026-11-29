@@ -11,6 +11,7 @@ import io
 import json
 import sys
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
 import ogk_core.i18n
@@ -199,3 +200,68 @@ def test_f4_6_safe_service_texts_survive_a_missing_i18n_stack(monkeypatch: pytes
     # That must happen inside safe_service_texts(), not when identity is imported.
     monkeypatch.setitem(sys.modules, "ogk_core.i18n", None)  # "import ogk_core.i18n" now raises
     assert safe_service_texts({}) == ("OGK computer-time service", "Applies the rules set by the parents.")
+
+
+def test_debug_dev_tray_dispatches_to_opted_in_console(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ogk_agent.service.agent as agent_module
+    import ogk_agent.service.console as console
+
+    calls: list[bool] = []
+
+    def build(*, dev_tray: bool = False) -> SelfStoppingAgent:
+        calls.append(dev_tray)
+        return SelfStoppingAgent()
+
+    def fake_console(factory: Callable[[], SelfStoppingAgent]) -> int:
+        assert isinstance(factory(), SelfStoppingAgent)
+        return 7
+
+    monkeypatch.setattr(agent_module, "build_production_agent", build)
+    monkeypatch.setattr(console, "run_console", fake_console)
+    assert main(["ogk-service", "debug", "--dev-tray"], platform="win32", load_entry=_no_entry) == 7
+    assert calls == [True]
+
+
+@pytest.mark.parametrize("args", [["--dev-tray"], ["status", "--dev-tray"], ["start", "--dev-tray"]])
+def test_dev_tray_flag_is_refused_outside_debug(
+    args: list[str],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert main(["ogk-service", *args], platform="win32", load_entry=_no_entry) == 2
+    assert "debug" in capsys.readouterr().err
+
+
+def test_dev_tray_flag_exits_with_code_two_in_a_process() -> None:
+    import subprocess
+
+    result = subprocess.run(
+        [sys.executable, "-m", "ogk_agent.service", "status", "--dev-tray"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 2
+    assert "--dev-tray" in result.stderr
+
+
+def test_dev_tray_is_refused_in_a_frozen_service(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    assert main(["ogk-service", "debug", "--dev-tray"], platform="win32", load_entry=_no_entry) == 2
+    assert "--dev-tray" in capsys.readouterr().err
+
+
+def test_dev_tray_is_refused_outside_a_source_checkout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from ogk_agent.service import console, resources
+
+    monkeypatch.setattr(console, "run_console", lambda _factory: pytest.fail("debug should not start"))
+
+    monkeypatch.setattr(resources, "__file__", str(tmp_path / "ogk_agent" / "service" / "resources.py"))
+    assert main(["ogk-service", "debug", "--dev-tray"], platform="win32", load_entry=_no_entry) == 2
+    assert "--dev-tray" in capsys.readouterr().err

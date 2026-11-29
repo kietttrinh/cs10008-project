@@ -130,15 +130,23 @@ class ActiveSessionFilter:
     """Lets a `SessionChanged` through only when it concerns the active console session.
 
     Why: with two accounts logged in, the other account's lock and unlock must not start
-    or stop the child's counter. The active session is asked on every call, never cached,
-    because fast user switching changes it at any moment.
+    or stop the child's counter. A departure can arrive after Windows has already
+    moved the console, so keep the previous session until a departure or a matching
+    event for the new session reaches us.
 
     Owner: SV-Client - Task: T-021
     """
 
     def __init__(self, session_info: SessionInfo) -> None:
         self._session_info = session_info
+        self._last_active = session_info.active_console_session()
 
     def accept(self, event: SessionChanged) -> bool:
         active = self._session_info.active_console_session()
-        return active is not None and event.session_id == active
+        matches_active = event.session_id == active
+        if event.kind in ("logoff", "console_disconnect") and (matches_active or event.session_id == self._last_active):
+            self._last_active = None if matches_active else active
+            return True
+        if matches_active or self._last_active is None:
+            self._last_active = active
+        return matches_active

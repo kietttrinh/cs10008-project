@@ -84,3 +84,36 @@ async def test_nt1_gate_attach_twice_does_not_double_subscribe() -> None:
     await second_bus.publish(TrayLost())
     assert gate.is_open is False
     assert gate.generation == 2
+
+
+async def test_nt1_gate_ignores_other_sessions_and_closes_on_tray_loss() -> None:
+    from ogk_agent.platform.fake.session import FakeSessionInfo
+
+    bus = EventBus()
+    gate = EnforcementGate(session_info=FakeSessionInfo(active=1))
+    gate.attach(bus)
+    await bus.publish(TrayConnected(session_id=2))
+    assert not gate.is_open
+    await bus.publish(TrayLost())
+    assert gate.generation == 0
+    await bus.publish(TrayConnected(session_id=1))
+    assert gate.is_open
+    await bus.publish(TrayLost())
+    assert not gate.is_open
+    assert gate.generation == 2
+
+
+async def test_nt1_old_tray_cannot_enforce_after_console_switch() -> None:
+    from ogk_agent.platform.fake.session import FakeSessionInfo
+
+    bus = EventBus()
+    sessions = FakeSessionInfo(active=1)
+    gate = EnforcementGate(session_info=sessions)
+    gate.attach(bus)
+    await bus.publish(TrayConnected(session_id=1))
+    sessions.set_active(2)
+    assert not gate.is_open
+    sessions.set_active(1)
+    assert not gate.is_open
+    await bus.publish(TrayConnected(session_id=1))
+    assert gate.is_open

@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import weakref
 
-from ogk_agent.service.bus_events import TrayConnected, TrayLost
+from ogk_agent.platform.session_events import SessionInfo
+from ogk_agent.service.bus_events import SessionChanged, TrayConnected, TrayLost
 from ogk_agent.service.event_bus import EventBus
 
 
@@ -25,7 +26,9 @@ class EnforcementGate:
     Owner: SV-Client · Task: T-021
     """
 
-    def __init__(self) -> None:
+    def __init__(self, session_info: SessionInfo | None = None) -> None:
+        self._session_info = session_info
+        self._session_id: int | None = None
         self._is_open = False
         self._generation = 0
         # Keep weak references to attached buses so calling attach(bus) twice on the
@@ -36,6 +39,9 @@ class EnforcementGate:
     @property
     def is_open(self) -> bool:
         """True only while a tray process is connected; False at startup and on tray loss."""
+        if self._session_info is not None and self._session_id is not None:
+            if self._session_id != self._session_info.active_console_session():
+                self.close()
         return self._is_open
 
     @property
@@ -51,6 +57,7 @@ class EnforcementGate:
 
     def close(self) -> None:
         """Close the gate. Calling `close()` when already closed does nothing."""
+        self._session_id = None
         if self._is_open:
             self._is_open = False
             self._generation += 1
@@ -62,9 +69,19 @@ class EnforcementGate:
         self._attached_buses.add(bus)
         bus.subscribe(TrayConnected, self._on_tray_connected)
         bus.subscribe(TrayLost, self._on_tray_lost)
+        bus.subscribe(SessionChanged, self._on_session_changed)
 
-    async def _on_tray_connected(self, _event: TrayConnected) -> None:
+    async def _on_tray_connected(self, event: TrayConnected) -> None:
+        if self._session_info is not None and event.session_id != self._session_info.active_console_session():
+            return
+        self._session_id = event.session_id
         self.open()
 
     async def _on_tray_lost(self, _event: TrayLost) -> None:
-        self.close()
+        # TrayLost has no session ID, so it refers to whichever tray opened the gate.
+        if self._is_open:
+            self.close()
+
+    async def _on_session_changed(self, event: SessionChanged) -> None:
+        if event.session_id == self._session_id and event.kind in ("logoff", "console_disconnect"):
+            self.close()
