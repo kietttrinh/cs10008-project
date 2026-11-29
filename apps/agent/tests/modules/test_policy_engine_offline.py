@@ -7,7 +7,7 @@ import asyncio
 from datetime import timedelta
 from pathlib import Path
 
-from ogk_agent.service.bus_events import OfflineModeChanged, ServerContact
+from ogk_agent.service.bus_messages import OfflineModeChanged, ServerContact
 from ogk_agent.service.event_bus import EventBus
 from ogk_core.domain.offline import NORMAL_RULES, EffectiveRules
 from structlog.testing import capture_logs

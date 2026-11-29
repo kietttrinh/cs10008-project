@@ -9,13 +9,13 @@ import dataclasses
 import inspect
 
 import pytest
-from ogk_agent.service import bus_events
+from ogk_agent.service import bus_messages
 from ogk_agent.service.event_bus import EventBus
 
 EVENT_CLASSES = [
     cls
-    for _, cls in inspect.getmembers(bus_events, inspect.isclass)
-    if cls.__module__ == bus_events.__name__ and dataclasses.is_dataclass(cls)
+    for _, cls in inspect.getmembers(bus_messages, inspect.isclass)
+    if cls.__module__ == bus_messages.__name__ and dataclasses.is_dataclass(cls)
 ]
 
 # NT2: the agent must never keep a window title, a file path or a full URL in anything it passes around.
@@ -44,19 +44,19 @@ def test_nt2_no_event_field_can_hold_a_title_path_or_url(cls: type) -> None:
 
 
 def test_assignment_to_a_published_event_is_refused() -> None:
-    event = bus_events.QuotaWarning(minutes_left=5)
+    event = bus_messages.QuotaWarning(minutes_left=5)
     with pytest.raises(dataclasses.FrozenInstanceError):
         event.minutes_left = 99  # type: ignore[misc]
 
 
 async def test_an_event_travels_through_the_bus_by_its_type() -> None:
     bus = EventBus()
-    seen: list[bus_events.LockRequested] = []
+    seen: list[bus_messages.LockRequested] = []
 
-    async def handler(event: bus_events.LockRequested) -> None:
+    async def handler(event: bus_messages.LockRequested) -> None:
         seen.append(event)
 
-    bus.subscribe(bus_events.LockRequested, handler)
-    await bus.publish(bus_events.LockRequested(reason_code="quota_exhausted", set_by="Mom"))
-    await bus.publish(bus_events.QuotaWarning(minutes_left=1))  # other types must not reach the handler
-    assert seen == [bus_events.LockRequested(reason_code="quota_exhausted", set_by="Mom")]
+    bus.subscribe(bus_messages.LockRequested, handler)
+    await bus.publish(bus_messages.LockRequested(reason_code="quota_exhausted", set_by="Mom"))
+    await bus.publish(bus_messages.QuotaWarning(minutes_left=1))  # other types must not reach the handler
+    assert seen == [bus_messages.LockRequested(reason_code="quota_exhausted", set_by="Mom")]

@@ -12,7 +12,7 @@ from dnslib import DNSRecord
 from ogk_agent.modules.dns_guard.module import DnsGuard
 from ogk_agent.modules.dns_guard.pipeline import Verdict
 from ogk_agent.platform.fake.clock import FakeClock
-from ogk_agent.service.bus_events import BudgetsChanged, PolicyActivated
+from ogk_agent.service.bus_messages import BudgetsChanged, PolicyActivated
 from ogk_agent.service.event_bus import EventBus
 from ogk_core.domain.policy import DomainRule, Policy, safe_default_policy
 from ogk_core.domain.policy import Verdict as RuleVerdict
