@@ -5,11 +5,17 @@ Owner: SV-Client · Task: T-010
 
 from __future__ import annotations
 
+import json
 import os
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
+from threading import Barrier
+from unittest.mock import Mock
 
 import pytest
-from ogk_agent.store.policy_cache import PolicyCache, PolicyCacheCorrupt
+from ogk_agent.store.policy_cache import MAX_CACHE_BYTES, PolicyCache, PolicyCacheCorrupt
 from ogk_core.protocol.messages import SignedEnvelope
 
 
@@ -100,8 +106,78 @@ def test_wrong_shape_is_reported(tmp_path: Path, text: str) -> None:
         PolicyCache(path).load()
 
 
-def test_a_file_bigger_than_2_mb_is_refused_without_parsing_it(tmp_path: Path) -> None:
+def test_a_file_bigger_than_8_mib_is_refused_without_parsing_it(tmp_path: Path) -> None:
     path = tmp_path / "policy.json"
-    path.write_bytes(b" " * (2 * 1024 * 1024 + 1))
+    path.write_bytes(b" " * (8 * 1024 * 1024 + 1))
     with pytest.raises(PolicyCacheCorrupt, match="too big"):
         PolicyCache(path).load()
+
+
+def test_load_bounds_the_read_even_if_the_file_grows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "policy.json"
+    cache = PolicyCache(path)
+    envelope = _envelope()
+    cache.save(envelope)
+    open_file = Path.open
+    reader = Mock()
+
+    @contextmanager
+    def record_reads(self: Path, mode: str) -> Iterator[Mock]:
+        with open_file(self, mode) as handle:
+            reader.read.side_effect = handle.read
+            yield reader
+
+    monkeypatch.setattr(Path, "open", record_reads)
+    assert cache.load() == envelope
+    reader.read.assert_called_once_with(MAX_CACHE_BYTES + 1)
+
+
+def test_oversize_save_leaves_previous_file_intact(tmp_path: Path) -> None:
+    path = tmp_path / "policy.json"
+    cache = PolicyCache(path)
+    cache.save(_envelope(5))
+    original = path.read_bytes()
+    oversize = _envelope(6)
+    oversize.body["padding"] = "x" * (8 * 1024 * 1024)
+
+    with pytest.raises(ValueError):
+        cache.save(oversize)
+
+    assert path.read_bytes() == original
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["policy.json"]
+
+
+def test_concurrent_saves_publish_complete_envelopes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "policy.json"
+    cache = PolicyCache(path)
+    first, second = _envelope(5), _envelope(6)
+    both_ready = Barrier(2)
+    replace = os.replace
+
+    def replace_together(source: Path, destination: Path) -> None:
+        both_ready.wait(timeout=5)
+        replace(source, destination)
+
+    monkeypatch.setattr(os, "replace", replace_together)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        writes = [workers.submit(cache.save, envelope) for envelope in (first, second)]
+        for write in writes:
+            write.result(timeout=5)
+
+    assert cache.load() in (first, second)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["policy.json"]
+
+
+@pytest.mark.parametrize(("version", "expected"), [(-3, 0), (5, 5), (2**31 + 1, 2**31)])
+def test_floor_roundtrips_clamped_version(tmp_path: Path, version: int, expected: int) -> None:
+    path = tmp_path / "policy.json"
+    PolicyCache(path).save_floor(version)
+    assert json.loads((tmp_path / "policy.floor").read_bytes()) == {"version": expected}
+    assert PolicyCache(path).load_floor() == expected
+
+
+@pytest.mark.parametrize("raw", [None, b"{", b"[]", b'{"version":true}', b'{"version":"5"}'])
+def test_missing_or_corrupt_floor_loads_as_zero(tmp_path: Path, raw: bytes | None) -> None:
+    if raw is not None:
+        (tmp_path / "policy.floor").write_bytes(raw)
+    assert PolicyCache(tmp_path / "policy.json").load_floor() == 0

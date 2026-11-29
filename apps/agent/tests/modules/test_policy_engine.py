@@ -3,11 +3,15 @@
 Owner: SV-Client · Task: T-010
 """
 
-from collections.abc import AsyncIterator
+import asyncio
+import json
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 from ogk_agent.modules import policy_engine
@@ -19,6 +23,8 @@ from ogk_agent.service.event_bus import EventBus
 from ogk_agent.store.policy_cache import PolicyCache
 from ogk_core.domain.clock import TrustedTime
 from ogk_core.domain.offline import DegradedSafe
+from ogk_core.domain.policy import DomainRule, Policy, Verdict, safe_default_policy
+from ogk_core.domain.policy_parser import ParseResult
 from ogk_core.domain.schedule import Schedule
 from ogk_core.protocol.messages import SignedEnvelope
 from structlog.testing import capture_logs
@@ -57,6 +63,7 @@ class EngineSetup:
         standalone: bool = False,
         interval: float = 60.0,
         pinned: bool = True,
+        fallback_block_suffixes: Iterable[str] = (),
     ) -> None:
         self.path = path
         self.cache = PolicyCache(path)
@@ -73,6 +80,7 @@ class EngineSetup:
             standalone=standalone,
             exempt_domains=iter(("school.example",)),
             offline_check_interval_sec=interval,
+            fallback_block_suffixes=fallback_block_suffixes,
         )
         self.activated: list[PolicyActivated] = []
         self.rejected: list[PolicyRejected] = []
@@ -155,9 +163,13 @@ async def test_f4_3_wrong_child(setup: EngineSetup) -> None:
 
 async def test_f4_3_activated_once_and_cached_atomically(setup: EngineSetup) -> None:
     cached_when_activated: list[SignedEnvelope | None] = []
+    floors_when_activated: list[int] = []
 
     async def record_at_activation(event: PolicyActivated) -> None:
         cached_when_activated.append(setup.cache.load())
+        floor = setup.path.with_name("policy.floor")
+        if floor.exists():
+            floors_when_activated.append(json.loads(floor.read_bytes())["version"])
 
     setup.bus.subscribe(PolicyActivated, record_at_activation)
     await setup.receive(setup.envelope(kid="unpinned"))
@@ -167,6 +179,7 @@ async def test_f4_3_activated_once_and_cached_atomically(setup: EngineSetup) -> 
     assert setup.activated == [PolicyActivated(setup.engine.active_policy)]
     assert setup.version() == 42
     assert cached_when_activated == [envelope]
+    assert floors_when_activated == [42]
     assert setup.cache.load() == envelope
     assert not list(setup.path.parent.glob("*.tmp"))
     assert setup.engine.last_policy_error is None
@@ -192,6 +205,7 @@ async def test_f4_3_startup_reverifies_cache(tmp_path: Path) -> None:
     refused = EngineSetup(path)
     async with refused.running():
         assert refused.rejected == [PolicyRejected("bad_signature", None)]
+        assert refused.engine.last_policy_error == "bad_signature"
         assert refused.version() == 0
         assert refused.activated == [PolicyActivated(refused.engine.active_policy)]
         assert refused.engine.flags() == frozenset({"policy_invalid"})
@@ -217,6 +231,7 @@ async def test_f4_3_unreadable_envelope_uses_safe_default(tmp_path: Path) -> Non
     setup = EngineSetup(path)
     async with setup.running():
         assert setup.rejected == [PolicyRejected("malformed", None)]
+        assert setup.engine.last_policy_error == "malformed"
         assert setup.version() == 0
         assert setup.engine.flags() == frozenset({"policy_invalid"})
 
@@ -315,3 +330,222 @@ async def test_f4_3_replacement_during_startup_rejection_does_not_announce_stale
         assert setup.version() == 42
         assert setup.activated == [PolicyActivated(setup.engine.active_policy)]
         assert setup.engine.last_policy_error is None
+
+
+async def test_f4_3_old_cache_rejected_after_restart(tmp_path: Path) -> None:
+    path = tmp_path / "policy.json"
+    first_run = EngineSetup(path)
+    async with first_run.running():
+        await first_run.receive(first_run.envelope(5))
+        assert first_run.version() == 5
+
+    old = first_run.envelope(1)
+    first_run.cache.save(old)
+    restarted = EngineSetup(path)
+    async with restarted.running():
+        assert restarted.rejected == [PolicyRejected("rollback", 1)]
+        assert restarted.engine.last_policy_error == "rollback"
+        assert restarted.version() == 0
+        assert restarted.cache.load() == old
+        assert restarted.cache.load_floor() == 5
+
+
+async def test_f4_3_rollback_after_safe_default(tmp_path: Path) -> None:
+    path = tmp_path / "policy.json"
+    first_run = EngineSetup(path)
+    async with first_run.running():
+        await first_run.receive(first_run.envelope(5))
+    path.write_bytes(b"{")
+    restarted = EngineSetup(path)
+
+    async with restarted.running():
+        assert restarted.version() == 0
+        await restarted.receive(restarted.envelope(3))
+        assert restarted.rejected[-1] == PolicyRejected("rollback", 3)
+        assert restarted.version() == 0
+        assert path.read_bytes() == b"{"
+        for version in (5, 6):
+            envelope = restarted.envelope(version)
+            await restarted.receive(envelope)
+            assert restarted.version() == version
+            assert restarted.cache.load() == envelope
+            assert restarted.cache.load_floor() == version
+
+    replay = EngineSetup(path)
+    async with replay.running():
+        assert replay.version() == 6
+        assert replay.rejected == []
+
+
+async def test_f4_3_max_size_policy_roundtrips_through_cache(tmp_path: Path) -> None:
+    path = tmp_path / "policy.json"
+    setup = EngineSetup(path)
+    tail = ".".join(["a" * 63, "b" * 63, "c" * 63, "example"])
+    domains = [{"suffix": f"rule-{i}.{tail}", "category": "games", "verdict": "block"} for i in range(20_000)]
+    envelope = setup.envelope(domains=domains)
+    assert len(envelope.model_dump_json().encode("utf-8")) > 2 * 1024 * 1024
+
+    async with setup.running():
+        await setup.receive(envelope)
+        assert setup.version() == 42
+        assert setup.cache.load() == envelope
+
+    restarted = EngineSetup(path)
+    async with restarted.running():
+        assert restarted.version() == 42
+        assert restarted.rejected == []
+        active = restarted.engine.active_policy
+        assert active is not None
+        assert len(active.domain_rules) == 20_000
+
+
+async def test_f4_3_oversize_envelope_refused(setup: EngineSetup, monkeypatch: pytest.MonkeyPatch) -> None:
+    await setup.receive(setup.envelope(41))
+    original = setup.path.read_bytes()
+    parsed_versions: list[int] = []
+    parse = policy_engine.parse_policy_body_with_report
+
+    def record_parse(body: dict[str, Any], *, exempt_domains: Iterable[str]) -> ParseResult:
+        parsed_versions.append(body["version"])
+        return parse(body, exempt_domains=exempt_domains)
+
+    monkeypatch.setattr(policy_engine, "parse_policy_body_with_report", record_parse)
+    # The text fits by character count but exceeds the cache limit in UTF-8 bytes.
+    oversize = setup.envelope(padding="é" * (4 * 1024 * 1024))
+    await setup.receive(oversize.model_copy(update={"sig": "c2ln"}))
+    await setup.receive(oversize)
+
+    assert setup.rejected == [PolicyRejected("bad_signature", None), PolicyRejected("malformed", 42)]
+    assert parsed_versions == []
+    assert setup.version() == 41
+    assert setup.path.read_bytes() == original
+
+
+async def test_f4_3_subscribers_see_concurrent_updates_in_arrival_order(setup: EngineSetup) -> None:
+    first_entered, release_first, second_entered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    versions: list[int] = []
+
+    async def hold_first(event: PolicyActivated) -> None:
+        if event.policy.version == 42:
+            first_entered.set()
+            await release_first.wait()
+
+    async def record_later(event: PolicyActivated) -> None:
+        versions.append(event.policy.version)
+
+    async def receive_second() -> None:
+        second_entered.set()
+        await setup.receive(setup.envelope(43))
+
+    setup.bus.subscribe(PolicyActivated, hold_first)
+    setup.bus.subscribe(PolicyActivated, record_later)
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(setup.receive(setup.envelope(42)))
+        try:
+            await asyncio.wait_for(first_entered.wait(), timeout=2)
+            tasks.create_task(receive_second())
+            await asyncio.wait_for(second_entered.wait(), timeout=2)
+        finally:
+            release_first.set()
+
+    assert versions == [42, 43]
+    assert setup.version() == 43
+    assert setup.cache.load() == setup.envelope(43)
+
+
+async def test_interleaved_start_stop_start_leaves_one_ticker(tmp_path: Path) -> None:
+    setup = EngineSetup(tmp_path / "policy.json")
+    start_entered, release_start = asyncio.Event(), asyncio.Event()
+    completions: list[str] = []
+    existing_tasks = asyncio.all_tasks()
+
+    async def hold_first_start(event: PolicyActivated) -> None:
+        if not start_entered.is_set():
+            start_entered.set()
+            await release_start.wait()
+
+    async def run_call(label: str, call: Callable[[], Awaitable[None]], entered: asyncio.Event | None = None) -> None:
+        if entered is not None:
+            entered.set()
+        await call()
+        completions.append(label)
+
+    setup.bus.subscribe(PolicyActivated, hold_first_start)
+    try:
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(run_call("first start", setup.engine.start))
+            try:
+                await asyncio.wait_for(start_entered.wait(), timeout=2)
+                for label, call in (
+                    ("duplicate start", setup.engine.start),
+                    ("stop", setup.engine.stop),
+                    ("restart", setup.engine.start),
+                ):
+                    entered = asyncio.Event()
+                    tasks.create_task(run_call(label, call, entered))
+                    await asyncio.wait_for(entered.wait(), timeout=2)
+            finally:
+                release_start.set()
+        assert completions == ["first start", "duplicate start", "stop", "restart"]
+        assert len(setup.activated) == 2
+        assert await setup.engine.health() == HealthReport(True)
+        assert setup.engine._ticker is not None
+        assert asyncio.all_tasks() - existing_tasks == {setup.engine._ticker}
+    finally:
+        await setup.engine.stop()
+
+
+def test_constructor_requires_exempt_domains(tmp_path: Path) -> None:
+    setup = EngineSetup(tmp_path / "policy.json")
+    with pytest.raises(TypeError, match="exempt_domains"):
+        policy_engine.PolicyEngine(
+            setup.bus,
+            setup.ctx,
+            verifier=_verifier(),
+            child_id=CHILD,
+            cache=setup.cache,
+            strategy=DegradedSafe(),
+            standalone=True,
+        )
+
+
+def test_constructor_rejects_a_verifier_for_another_child(tmp_path: Path) -> None:
+    setup = EngineSetup(tmp_path / "policy.json")
+    with pytest.raises(ValueError, match="child"):
+        policy_engine.PolicyEngine(
+            setup.bus,
+            setup.ctx,
+            verifier=_verifier(),
+            child_id="other-child",
+            cache=setup.cache,
+            strategy=DegradedSafe(),
+            standalone=True,
+            exempt_domains=(),
+        )
+
+
+async def test_safe_default_uses_configured_block_suffixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def default_with_suffixes(*, child_id: str, now: datetime, tz: ZoneInfo, block_suffixes: Iterable[str]) -> Policy:
+        # Use the upcoming domain interface so the engine can be tested before it is merged.
+        policy = safe_default_policy(child_id=child_id, now=now, tz=tz)
+        rules = tuple(DomainRule(suffix, "adult", Verdict.BLOCK, "OGK", suffix=suffix) for suffix in block_suffixes)
+        return replace(policy, domain_rules=rules)
+
+    monkeypatch.setattr(policy_engine, "safe_default_policy", default_with_suffixes)
+    setup = EngineSetup(tmp_path / "policy.json", fallback_block_suffixes=iter(("restricted.example",)))
+    for _ in range(2):
+        async with setup.running():
+            active = setup.engine.active_policy
+            assert active is not None
+            assert active.domain_trie().longest_match("www.restricted.example")["verdict"] == "block"
+
+
+async def test_policy_event_logs_only_code_and_version(setup: EngineSetup) -> None:
+    with capture_logs() as logs:
+        await setup.receive(setup.envelope(42))
+        await setup.receive(setup.envelope(41))
+
+    assert logs == [
+        {"event": "policy_activated", "version": 42, "log_level": "info"},
+        {"event": "policy_rejected", "code": "rollback", "version": 41, "log_level": "warning"},
+    ]
