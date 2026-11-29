@@ -1,0 +1,93 @@
+<#
+.SYNOPSIS
+  One-command demo of the OGK agent on a Windows TEST machine (development tool, never packaged).
+
+.DESCRIPTION
+  Run it from an ELEVATED (Administrator) PowerShell window on the machine's own screen:
+
+      cd <repository root>
+      .\apps\agent\devkit\demo_run.ps1
+
+  It prepares a throw-away data folder, signs a demo policy, starts the agent in this window
+  with the developer tray stand-in (this window IS the visible tray, NT1) and, when you stop it
+  with Ctrl+C, puts the DNS settings of every adapter back exactly as they were.
+
+  What the demo policy does:
+    * daily quota of -QuotaMinutes minutes (default 3), 60 s grace, then the screen locks;
+    * blocks the domain -BlockDomain (default blocked-1.example) through the local DNS proxy;
+    * blocks the program ping.exe BY ITS SHA-256: a renamed copy %TEMP%\game.exe is ended.
+
+  WARNING: while it runs, every network adapter that is Up points its DNS at 127.0.0.1 / ::1
+  (the OGK proxy). If the window is closed without Ctrl+C, run:
+      python -m ogk_agent.service dns-restore        (with the same ProgramData value, see below)
+
+.PARAMETER QuotaMinutes
+  Daily quota in minutes (weekday and weekend). Small values make the lock easy to see.
+
+.PARAMETER BlockDomain
+  A test domain to block. Use only *.example or *.test names.
+
+.PARAMETER AutoStopSeconds
+  Stop by itself after this many seconds (used for automatic checks). 0 = run until Ctrl+C.
+
+Owner: SV-Client · Tasks: T-021, T-030, T-031
+#>
+param(
+    [int]$QuotaMinutes = 3,
+    [string]$BlockDomain = 'blocked-1.example',
+    [int]$AutoStopSeconds = 0
+)
+
+$ErrorActionPreference = 'Stop'
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+    [Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) { throw 'Run this script from an elevated (Administrator) PowerShell window.' }
+if ($BlockDomain -notmatch '^[a-z0-9.-]+\.(example|test)$') { throw 'BlockDomain must end with .example or .test' }
+
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path
+Set-Location $repo
+$env:Path = "$env:USERPROFILE\.local\bin;" + $env:Path
+$env:PYTHONUTF8 = '1'
+$py = Join-Path $repo '.venv\Scripts\python.exe'
+if (-not (Test-Path $py)) { uv sync --all-packages --python 3.12; if ($LASTEXITCODE -ne 0) { throw 'uv sync failed' } }
+
+# 1. A fresh data folder (the real %ProgramData%\OGK is never touched by the demo).
+$root = Join-Path $env:LOCALAPPDATA 'OGK-demo'
+if (Test-Path $root) { Remove-Item -Recurse -Force $root }
+$data = Join-Path $root 'OGK'
+
+# 2. The renamed program and its hash.
+$ping = Join-Path $env:SystemRoot 'System32\ping.exe'
+$copy = Join-Path $env:TEMP 'game.exe'
+Copy-Item $ping $copy -Force
+$hash = (Get-FileHash $ping -Algorithm SHA256).Hash.ToLower()
+
+# 3. Sign the demo policy (development key) and write the config.
+& $py apps\agent\devkit\sign_policy.py --now --version 1 --quota-weekday $QuotaMinutes --quota-weekend $QuotaMinutes `
+    --block-domain $BlockDomain --block-app "ping.exe:$hash" --out $data
+if ($LASTEXITCODE -ne 0) { throw 'sign_policy failed' }
+$child = (Get-Content -Raw (Join-Path $data 'policy.json') | ConvertFrom-Json).body.child_id
+"child_id = `"$child`"" | Set-Content -Encoding ascii (Join-Path $data 'config.toml')
+
+$env:ProgramData = $root   # the agent reads and writes its data here
+Write-Host ''
+Write-Host '=== OGK demo is ready ===' -ForegroundColor Cyan
+Write-Host "Data folder : $data"
+Write-Host "Quota       : $QuotaMinutes min, then 60 s grace, then the screen locks (unlock with your password)"
+Write-Host "Blocked name: $BlockDomain      -> in ANOTHER window: nslookup $BlockDomain 127.0.0.1   (expect 0.0.0.0)"
+Write-Host "Blocked app : $copy (a renamed ping.exe) -> in ANOTHER window: & `"$copy`" -n 40 127.0.0.1   (ends in about a second)"
+Write-Host 'Status      : in ANOTHER window set $env:ProgramData to the same folder and run: python -m ogk_agent.service status'
+Write-Host 'Stop        : press Ctrl+C in THIS window (DNS is restored automatically).'
+Write-Host ''
+
+$agent = $null
+try {
+    $agent = Start-Process -FilePath $py -ArgumentList '-m', 'ogk_agent.service', 'debug', '--dev-tray' -NoNewWindow -PassThru
+    if ($AutoStopSeconds -gt 0) { Start-Sleep -Seconds $AutoStopSeconds } else { $agent.WaitForExit() }
+}
+finally {
+    if ($agent -and -not $agent.HasExited) { Stop-Process -Id $agent.Id -Force -ErrorAction SilentlyContinue }
+    Start-Sleep -Seconds 1
+    Write-Host '=== restoring the DNS settings ===' -ForegroundColor Cyan
+    & $py -m ogk_agent.service dns-restore
+}
