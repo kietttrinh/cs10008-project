@@ -23,6 +23,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from ogk_agent.store.atomic import replace_with_retry
+
 ALLOWED_PHASES: frozenset[str] = frozenset({"IDLE", "ACTIVE", "WARNING", "GRACE", "LOCKED", "SUSPENDED_NO_UI"})
 ALLOWED_OFFLINE_MODES: frozenset[str | None] = frozenset({"normal", "degraded_safe", None})
 REQUIRED_KEYS: frozenset[str] = frozenset(
@@ -225,7 +227,7 @@ def _atomic_write_bytes(target: Path, data: bytes) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, target)
+        replace_with_retry(Path(tmp_path), target)
     except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise

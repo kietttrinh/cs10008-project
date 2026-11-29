@@ -218,7 +218,7 @@ def test_replace_gives_up_and_cleans_up_on_a_permanent_permission_error(
         raise PermissionError(13, "Access is denied")
 
     monkeypatch.setattr(os, "replace", denied)
-    monkeypatch.setattr("ogk_agent.store.policy_cache.time.sleep", lambda _s: None)
+    monkeypatch.setattr("ogk_agent.store.atomic.time.sleep", lambda _s: None)
     with pytest.raises(PermissionError):
         cache.save(_envelope(5))
     assert list(tmp_path.iterdir()) == []

@@ -16,6 +16,8 @@ from typing import Protocol
 
 from ogk_core.domain.screen_time import UsageMeter
 
+from ogk_agent.store.atomic import replace_with_retry
+
 _VERSION = 1
 _MAX_FILE_BYTES = 256 * 1024
 _MAX_DAILY_SECONDS = 86_400
@@ -84,7 +86,7 @@ class StateStore:
                 json.dump(payload, temp_file, allow_nan=False)
                 temp_file.flush()
                 os.fsync(temp_file.fileno())
-            os.replace(temp_path, self._path)
+            replace_with_retry(temp_path, self._path)
         finally:
             # A failed or interrupted save must not leave a partial file behind.
             temp_path.unlink(missing_ok=True)
