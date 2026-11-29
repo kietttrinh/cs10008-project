@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import re
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time
 from typing import Literal
 
 import structlog
@@ -30,6 +30,7 @@ from ogk_agent.service.bus_events import (
     LockRequested,
     OfflineModeChanged,
     PolicyActivated,
+    PolicyRejected,
     PowerEvent,
     QuotaWarning,
     ServerContact,
@@ -41,11 +42,12 @@ from ogk_agent.service.bus_events import (
 from ogk_agent.service.event_bus import EventBus
 from ogk_agent.service.gate import EnforcementGate
 from ogk_agent.service.status import StatusWriter
-from ogk_agent.store.state_store import AgentState, StateStoreLike
+from ogk_agent.store.state_store import MAX_EXTRA_MINUTES, AgentState, StateStoreLike
 
 log = structlog.get_logger()
 _NO_QUOTA = 10**9  # Far more seconds than can be used in one day.
 _MAX_DAILY_SECONDS = 86_400
+_CONTACT_VALID_SEC = 600
 _CATEGORY_CODE = re.compile(r"[a-z][a-z0-9_]{0,31}")
 _STATUS_CODE = re.compile(r"[a-z_]{1,32}")
 _NIGHT_SCHEDULE = night_schedule()
@@ -89,8 +91,9 @@ class ScreenTimeMeter(Module):
         )
         self._task: asyncio.Task[None] | None = None
         self._started = False
-        self._online_confirmed = False
+        self._last_contact_mono: float | None = None
         self._session_locked = self._suspended = False
+        self._pending_parent_lock: str | None = None
         self._input: tuple[float, int] | None = None
         self._category: str | None = None
         self._init_accounting()
@@ -100,8 +103,10 @@ class ScreenTimeMeter(Module):
         self._policy: Policy | None = None
         self._state_flags: frozenset[str] = frozenset()
         self._flags: frozenset[str] = frozenset()
+        self._last_policy_error: str | None = None
         self._day = self.ctx.trusted_time.now().astimezone(UTC).date()
         self._day_known = False
+        self._awaiting_restore_quota = False
         self._meter = UsageMeter(self.ctx.trusted_time, _NO_QUOTA, today=lambda: self._day)
         self._budgets = CategoryBudgets()
         self._mono_since_reset = 0.0
@@ -115,6 +120,7 @@ class ScreenTimeMeter(Module):
     def _subscribe(self) -> None:
         # The supervisor restarts this same object, so register handlers only at construction.
         self._listen(PolicyActivated, self._on_policy)
+        self._listen(PolicyRejected, self._on_policy_rejected)
         self._listen(UserInput, self._on_input)
         self._listen(SessionChanged, self._on_session)
         self._listen(PowerEvent, self._on_power)
@@ -162,19 +168,28 @@ class ScreenTimeMeter(Module):
             self.ctx.trusted_time.raise_floor(state.last_trusted_time)
         now = self.ctx.trusted_time.now().astimezone(UTC)
         local_now = self._policy.local(now) if self._policy is not None else now
-        day = state.day if state is not None else local_now.date()
-        if day != self._day or state is None:
-            self._clear_daily_events()
-        self._day = day
+        self._day = state.day if state is not None else local_now.date()
         self._day_known = state is not None or self._policy is not None
         self._mono_since_reset = state.mono_since_reset_sec if state is not None else 0.0
-        self._meter = UsageMeter(self.ctx.trusted_time, self._quota_for(local_now), today=lambda: self._day)
-        self._meter.used = float(state.used_today_sec) if state is not None else 0.0
+        self._restore_progress(state, loaded.corrupt)
         used = state.budgets_used if state is not None else {}
         # Keep saved categories available until the first policy gives them their real limits.
         limits = self._policy.budgets if self._policy is not None else dict.fromkeys(used)
         self._budgets = CategoryBudgets(limits)
         self._budgets.restore(used)
+
+    def _restore_progress(self, state: AgentState | None, corrupt: bool) -> None:
+        """Restore today's allowance and warnings before deciding whether its quota is spent."""
+        self._clear_daily_events()
+        if state is not None and state.day == self._day:
+            self._extra_minutes = state.extra_minutes_today
+            self._sent_warnings.update(state.warned_minutes)
+        # A corrupt save cannot prove any time was left. Start with today's quota spent.
+        used = float(state.used_today_sec) if state is not None else float(_MAX_DAILY_SECONDS if corrupt else 0)
+        self._meter = UsageMeter(self.ctx.trusted_time, self._quota_for_day(), today=lambda: self._day)
+        self._meter.restore_progress(used, self._sent_warnings)
+        # On a fresh process the first verified policy supplies the quota for the saved day.
+        self._awaiting_restore_quota = self._policy is None and (state is not None or corrupt)
 
     async def stop(self) -> None:
         """Stop accepting events, then save once after the ticker has stopped."""
@@ -198,12 +213,12 @@ class ScreenTimeMeter(Module):
         return HealthReport(ok=False, code="tick_stopped")
 
     async def _run_ticks(self) -> None:
-        try:
-            while self._started:
-                await asyncio.sleep(self._tick_interval)
+        while self._started:
+            await asyncio.sleep(self._tick_interval)
+            try:
                 await self.tick_once()
-        except Exception:
-            log.error("screen_time_tick_failed")
+            except Exception:
+                log.error("screen_time_tick_failed")
 
     async def tick_once(self) -> None:
         """Measure one tick with the injected clocks so tests can drive it directly."""
@@ -218,7 +233,7 @@ class ScreenTimeMeter(Module):
         policy = self._policy
         if policy is not None:
             local_now = policy.local(now)
-            reset = self._reset_day(local_now, tampered)
+            reset = self._reset_day(local_now, tampered, mono)
             scheduled_lock = self._scheduled_lock(policy, local_now, rules)
         else:
             reset, scheduled_lock = False, None
@@ -227,6 +242,7 @@ class ScreenTimeMeter(Module):
         output = self._tick_meter(self._idle_seconds(mono), blocked, rules, elapsed)
         await self._charge_budget(self._meter.used - used_before, reset)
         if policy is not None:
+            await self._publish_parent_lock()
             await self._publish_enforcement(output, rules, scheduled_lock, mono, policy.set_by_display)
         await self._report_flags(tampered)
         if self._started:
@@ -239,12 +255,13 @@ class ScreenTimeMeter(Module):
             self._mono_since_reset += elapsed
         return elapsed
 
-    def _reset_day(self, local_now: datetime, tampered: bool) -> bool:
+    def _reset_day(self, local_now: datetime, tampered: bool, mono: float) -> bool:
+        last_contact = self._last_contact_mono
         decision = should_reset(
             DayInputs(
                 saved_day=self._day,
                 trusted_day=local_now.date(),
-                online_confirmed=self._online_confirmed,
+                online_confirmed=last_contact is not None and 0 <= mono - last_contact <= _CONTACT_VALID_SEC,
                 mono_since_reset_sec=self._mono_since_reset,
                 standalone=self._standalone,
                 clock_tamper=tampered,
@@ -255,7 +272,7 @@ class ScreenTimeMeter(Module):
         self._day = local_now.date()
         self._mono_since_reset = 0.0
         self._clear_daily_events()
-        self._meter.quota = self._quota_for(local_now)
+        self._meter.quota = self._quota_for_day()
         self._budgets.reset()
         return True
 
@@ -265,8 +282,13 @@ class ScreenTimeMeter(Module):
         self._extra_minutes = 0
         self._grace_sent = False
 
-    def _quota_for(self, local_now: datetime) -> int:
-        return _NO_QUOTA if self._policy is None else self._policy.quota_sec_for(local_now) + self._extra_minutes * 60
+    def _quota_for_day(self) -> int:
+        """Use the accounting day because the current local date may still be unconfirmed."""
+        policy = self._policy
+        if policy is None:
+            return _NO_QUOTA
+        accounting_date = datetime.combine(self._day, time.min, tzinfo=policy.tz)
+        return policy.quota_sec_for(accounting_date) + self._extra_minutes * 60
 
     def _idle_seconds(self, mono: float) -> float:
         if self._input is None:
@@ -341,13 +363,23 @@ class ScreenTimeMeter(Module):
             self._pending_warnings.discard(minutes)
             self._sent_warnings.add(minutes)
             await self.bus.publish(QuotaWarning(minutes))
-        if not self._started or not self._gate.is_open:
+        if not self._can_lock():
             return
         if in_grace and not self._grace_sent:
             self._grace_sent = True
             await self.bus.publish(GraceStarted(UsageMeter.GRACE, "quota_exhausted"))
-        if reason is not None and self._started and self._gate.is_open:
+        if reason is not None and self._can_lock():
             await self._request_periodic_lock(reason, mono, set_by)
+
+    def _can_lock(self) -> bool:
+        """Wait for a visible tray and a resumed session before sending lock or grace events."""
+        return self._started and self._gate.is_open and not self._suspended
+
+    async def _publish_parent_lock(self) -> None:
+        set_by = self._pending_parent_lock
+        if set_by is not None and self._can_lock():
+            self._pending_parent_lock = None
+            await self.bus.publish(LockRequested("parent_lock", set_by))
 
     async def _request_periodic_lock(self, reason: TickLock, mono: float, set_by: str) -> None:
         generation = self._gate.generation
@@ -366,7 +398,7 @@ class ScreenTimeMeter(Module):
         self._flags = flags
         if new_episode:
             await self.bus.publish(ClockTamperDetected(int(self.ctx.trusted_time.skew_seconds())))
-        await self.bus.publish(StatusChanged(flags, last_policy_error=None))
+        await self.bus.publish(StatusChanged(flags, self._last_policy_error))
 
     def _write_due_files(self, mono: float, now: datetime, rules: EffectiveRules) -> None:
         if mono - self._last_save >= self._save_interval:
@@ -387,12 +419,22 @@ class ScreenTimeMeter(Module):
                     last_trusted_time=self.ctx.trusted_time.now().astimezone(UTC),
                     day=self._day,
                     used_today_sec=max(0, min(int(self._meter.used), _MAX_DAILY_SECONDS)),
-                    budgets_used=self._budgets.snapshot(),
+                    budgets_used=self._budgets_for_save(),
                     mono_since_reset_sec=self._mono_since_reset,
+                    warned_minutes=tuple(mark for mark in UsageMeter.WARN_AT if mark in self._sent_warnings),
+                    extra_minutes_today=self._extra_minutes,
                 )
             )
         except Exception:
             log.warning("state_save_failed")
+
+    def _budgets_for_save(self) -> dict[str, int]:
+        """Put policy counters first so the store's entry limit keeps them across restarts."""
+        used = self._budgets.snapshot()
+        if self._policy is None:
+            return used
+        configured = self._policy.budgets
+        return {category: used[category] for category in sorted(used, key=lambda category: category not in configured)}
 
     def snapshot(self) -> dict[str, object]:
         """Return only the operational fields accepted by the status writer."""
@@ -416,7 +458,7 @@ class ScreenTimeMeter(Module):
             "quota_sec": self._meter.quota,
             "flags": sorted(self._flags),
             "policy_version": policy.version if policy is not None else 0,
-            "last_policy_error": None,
+            "last_policy_error": self._last_policy_error,
             "offline_mode": rules.mode if policy is not None else None,
             "gate_open": self._gate.is_open,
             "budgets_left": budgets_left,
@@ -432,13 +474,25 @@ class ScreenTimeMeter(Module):
         old_exhausted = self._budgets.exhausted()
         self._budgets = self._budgets.with_limits(policy.budgets)
         self._policy = policy
-        self._meter.quota = self._quota_for(local_now)
-        if self._meter.remaining() > 0 and self._meter.phase in (Phase.GRACE, Phase.LOCKED):
+        self._meter.quota = self._quota_for_day()
+        if self._awaiting_restore_quota:
+            self._meter.restore_progress(self._meter.used, self._sent_warnings)
+            self._awaiting_restore_quota = False
+        elif self._meter.remaining() > 0 and self._meter.phase in (Phase.GRACE, Phase.LOCKED):
             self._meter.add_minutes(0)
             self._grace_sent = False
         exhausted = self._budgets.exhausted()
+        await self._set_policy_error(None)
         if exhausted != old_exhausted:
             await self.bus.publish(BudgetsChanged(exhausted))
+
+    async def _on_policy_rejected(self, event: PolicyRejected) -> None:
+        await self._set_policy_error(event.code)
+
+    async def _set_policy_error(self, code: str | None) -> None:
+        if code != self._last_policy_error:
+            self._last_policy_error = code
+            await self.bus.publish(StatusChanged(self._flags, code))
 
     async def _on_input(self, event: UserInput) -> None:
         if type(event.idle_sec) is int and event.idle_sec >= 0:
@@ -449,10 +503,13 @@ class ScreenTimeMeter(Module):
             return
         if event.kind in ("lock", "logoff", "console_disconnect"):
             self._session_locked = True
-        elif event.kind in ("unlock", "logon", "console_connect"):
+        elif event.kind in ("unlock", "logon"):
             self._session_locked = False
         if event.kind == "unlock":
+            # Input from before the unlock cannot prove the locked interval was active.
+            self._input = None
             self._last_lock = None
+            await self.tick_once()
 
     async def _on_power(self, event: PowerEvent) -> None:
         if event.kind == "suspend" and not self._suspended:
@@ -473,13 +530,16 @@ class ScreenTimeMeter(Module):
         if self._policy is None:
             return
         if event.kind == "lock_now" and self._gate.is_open:
-            await self.bus.publish(LockRequested("parent_lock", self._policy.set_by_display))
+            self._pending_parent_lock = self._policy.set_by_display
+            await self._publish_parent_lock()
         if event.kind in ("add_time", "unlock"):
             minutes = event.params.get("minutes", 15 if event.kind == "unlock" else None)
             if type(minutes) is not int or not 1 <= minutes <= 240:
                 return
-            self._extra_minutes += minutes
-            self._meter.add_minutes(minutes)
+            granted = min(minutes, MAX_EXTRA_MINUTES - self._extra_minutes)
+            if granted:
+                self._extra_minutes += granted
+                self._meter.add_minutes(granted)
             self._grace_sent = False
             if event.kind == "unlock":
                 await self.bus.publish(UnlockGranted(event.cmd_id))
@@ -491,4 +551,4 @@ class ScreenTimeMeter(Module):
     async def _on_server_contact(self, event: ServerContact) -> None:
         if event.server_time.utcoffset() is not None:
             self.ctx.trusted_time.sync(event.server_time)
-            self._online_confirmed = True
+            self._last_contact_mono = self.ctx.clock.monotonic()

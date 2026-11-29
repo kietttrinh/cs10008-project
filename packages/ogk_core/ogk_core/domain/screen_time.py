@@ -27,7 +27,7 @@ This is pure domain code: no I/O, no Windows API, no `datetime.now()`. Time come
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import date
 from enum import StrEnum
@@ -285,6 +285,12 @@ class UsageMeter:
     def add_minutes(self, m: int) -> None:
         """Give extra minutes; the current state decides what else changes (GRACE and LOCKED become ACTIVE)."""
         self._state.on_command(self, AddMinutes(m))
+
+    def restore_progress(self, used_sec: float, warned: Iterable[int]) -> None:
+        """Resume saved usage and warnings so a restart cannot grant another grace period."""
+        self.used = used_sec
+        self._warned = {mark for mark in warned if mark in self.WARN_AT}
+        self._enter(LockedState() if self.remaining() <= 0 else IdleState())
 
     def tick(self, idle_sec: float, session_locked: bool) -> MeterOutput:
         """Measure the time since the last tick, handle a new day, then let the current state decide."""

@@ -7,21 +7,25 @@ import json
 import math
 import os
 import re
+import tempfile
 from dataclasses import dataclass, fields, replace
 from datetime import date, datetime, timedelta
+from itertools import islice
 from pathlib import Path
-from threading import Lock
 from typing import Protocol
+
+from ogk_core.domain.screen_time import UsageMeter
 
 _VERSION = 1
 _MAX_FILE_BYTES = 256 * 1024
 _MAX_DAILY_SECONDS = 86_400
+MAX_EXTRA_MINUTES = 1440
 _MAX_MONO_SECONDS = 30 * _MAX_DAILY_SECONDS
 _MAX_BUDGETS = 64
 _MAX_INTEGER = 2**63 - 1
+_EARLIEST_DAY = date(2020, 1, 1)
+_LATEST_DAY = date(2100, 1, 1)
 _CATEGORY_NAME = re.compile(r"[a-z][a-z0-9_]{0,31}")
-# Separate store instances in the agent process can use the same temporary file.
-_SAVE_LOCK = Lock()
 
 
 @dataclass(frozen=True)
@@ -34,6 +38,8 @@ class AgentState:
     used_today_sec: int
     budgets_used: dict[str, int]
     mono_since_reset_sec: float
+    warned_minutes: tuple[int, ...] = ()
+    extra_minutes_today: int = 0
 
 
 @dataclass(frozen=True)
@@ -57,30 +63,31 @@ class StateStore:
 
     def __init__(self, path: Path | str) -> None:
         self._path = Path(path)
-        self._temp_path = self._path.with_name(self._path.name + ".tmp")
 
     def save(self, state: AgentState) -> None:
-        """Sync the temporary file before replacing the previous save."""
+        """Write a complete sibling file so readers always see one complete save."""
         payload = {
             "version": state.version,
             "last_trusted_time": state.last_trusted_time.isoformat(),
             "day": state.day.isoformat(),
             "used_today_sec": state.used_today_sec,
-            "budgets_used": state.budgets_used,
+            "budgets_used": dict(islice(state.budgets_used.items(), _MAX_BUDGETS)),
             "mono_since_reset_sec": state.mono_since_reset_sec,
+            "warned_minutes": state.warned_minutes,
+            "extra_minutes_today": state.extra_minutes_today,
         }
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        with _SAVE_LOCK:
-            try:
-                with self._temp_path.open("w", encoding="utf-8") as temp_file:
-                    json.dump(payload, temp_file, allow_nan=False)
-                    temp_file.flush()
-                    os.fsync(temp_file.fileno())
-                os.replace(self._temp_path, self._path)
-            except BaseException:
-                # Ctrl-C can also interrupt a write, so clean up even on KeyboardInterrupt.
-                self._temp_path.unlink(missing_ok=True)
-                raise
+        fd, name = tempfile.mkstemp(prefix=f".{self._path.name}-", suffix=".tmp", dir=self._path.parent)
+        temp_path = Path(name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as temp_file:
+                json.dump(payload, temp_file, allow_nan=False)
+                temp_file.flush()
+                os.fsync(temp_file.fileno())
+            os.replace(temp_path, self._path)
+        finally:
+            # A failed or interrupted save must not leave a partial file behind.
+            temp_path.unlink(missing_ok=True)
 
     def load(self) -> LoadedState:
         """Bound the read so even a large edited file cannot use excessive memory."""
@@ -162,7 +169,9 @@ def _decode_budgets(raw: object) -> tuple[dict[str, int], bool]:
 
 def _decode_state(raw: object) -> LoadedState:
     """Check the file shape before reading and correcting individual counters."""
-    if not isinstance(raw, dict) or raw.keys() != {field.name for field in fields(AgentState)}:
+    optional = {"warned_minutes", "extra_minutes_today"}
+    known = {field.name for field in fields(AgentState)}
+    if not isinstance(raw, dict) or not (known - optional <= raw.keys() <= known):
         raise ValueError("Unexpected state fields")
     if type(raw["version"]) is not int or raw["version"] != _VERSION:
         raise ValueError("Unknown state version")
@@ -174,10 +183,14 @@ def _decode_state(raw: object) -> LoadedState:
     if timestamp.utcoffset() != timedelta(0):
         raise ValueError("Expected an aware UTC timestamp")
     day = date.fromisoformat(day_text)
+    if not (_EARLIEST_DAY <= timestamp.date() <= _LATEST_DAY and _EARLIEST_DAY <= day <= _LATEST_DAY):
+        raise ValueError("State dates are outside the supported range")
 
     used, used_adjusted = _bounded_seconds(raw["used_today_sec"], _MAX_DAILY_SECONDS)
     mono, mono_adjusted = _bounded_seconds(raw["mono_since_reset_sec"], _MAX_MONO_SECONDS, whole=False)
     budgets, budgets_adjusted = _decode_budgets(raw["budgets_used"])
+    warned, warned_adjusted = _decode_warnings(raw.get("warned_minutes", []))
+    extra, extra_adjusted = _decode_extra_minutes(raw.get("extra_minutes_today", 0))
     # Without usable evidence, assume the daily time was spent and grant no reset credit.
     state = AgentState(
         version=_VERSION,
@@ -186,5 +199,24 @@ def _decode_state(raw: object) -> LoadedState:
         used_today_sec=_MAX_DAILY_SECONDS if used is None else int(used),
         budgets_used=budgets,
         mono_since_reset_sec=0.0 if mono is None else float(mono),
+        warned_minutes=warned,
+        extra_minutes_today=extra,
     )
-    return LoadedState(state, corrupt=False, clamped=used_adjusted or mono_adjusted or budgets_adjusted)
+    adjusted = used_adjusted or mono_adjusted or budgets_adjusted or warned_adjusted or extra_adjusted
+    return LoadedState(state, corrupt=False, clamped=adjusted)
+
+
+def _decode_warnings(raw: object) -> tuple[tuple[int, ...], bool]:
+    """Keep known warning marks so damaged entries cannot silence other warnings."""
+    if not isinstance(raw, list):
+        return (), True
+    marks = {mark for mark in raw if type(mark) is int and mark in UsageMeter.WARN_AT}
+    return tuple(mark for mark in UsageMeter.WARN_AT if mark in marks), len(marks) != len(raw)
+
+
+def _decode_extra_minutes(raw: object) -> tuple[int, bool]:
+    """Grant whole minutes only so a damaged value cannot increase today's allowance."""
+    if type(raw) is not int:
+        return 0, True
+    minutes = max(0, min(raw, MAX_EXTRA_MINUTES))
+    return minutes, minutes != raw
