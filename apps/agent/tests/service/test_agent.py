@@ -398,3 +398,30 @@ async def test_production_logs_missing_nt6_list(
     async with running_agent(agent):
         entries = (tmp_path / "logs" / "agent.log").read_text(encoding="utf-8").splitlines()
         assert "nt6_list_missing" in {json.loads(line).get("code") for line in entries}
+
+
+class _Marker(Module):
+    """A stand-in module that only marks where AppGuard would sit."""
+
+    name = "marker"
+
+    async def start(self) -> None:
+        return None
+
+    async def stop(self) -> None:
+        return None
+
+
+def test_app_guard_is_only_built_on_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Process monitoring needs Windows APIs: elsewhere the production agent simply has no AppGuard."""
+    monkeypatch.setattr(agent_module.sys, "platform", "darwin")
+    assert agent_module._app_guard_module(EventBus(), None, None) is None  # type: ignore[arg-type]
+
+
+async def test_production_agent_places_app_guard_between_meter_and_engine(
+    tmp_path: Path, production_builder: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = _Marker(EventBus(), None)  # type: ignore[arg-type]
+    monkeypatch.setattr(agent_module, "_app_guard_module", lambda bus, ctx, gate: marker)
+    agent = agent_module.build_production_agent()
+    assert [type(module).__name__ for module in agent.modules] == ["ScreenTimeMeter", "_Marker", "PolicyEngine"]

@@ -238,11 +238,35 @@ def build_production_agent(*, dev_tray: bool = False) -> Agent:
         session_info=sessions,
         status_writer=StatusWriter(data_dir / "status.json"),
     )
-    # The meter must be listening before the engine announces the cached policy.
-    modules: list[Module] = [meter, engine]
+    # The meter must be listening before the engine announces the cached policy. AppGuard
+    # also subscribes at construction, so it learns the policy whichever way the order falls.
+    modules: list[Module] = [meter]
+    app_guard = _app_guard_module(bus, ctx, gate)
+    if app_guard is not None:
+        modules.append(app_guard)
+    modules.append(engine)
     if dev_tray and dev_tray_available():
         modules.insert(0, _make_dev_tray(bus, ctx, sessions))
     return Agent(bus, ctx, modules)
+
+
+def _app_guard_module(bus: EventBus, ctx: AgentContext, gate: EnforcementGate) -> Module | None:
+    """AppGuard needs Windows process APIs, so other systems run without it.
+
+    WMI (event driven) is tried first; if it fails, the Supervisor restarts the module and the
+    factory hands out the polling monitor (see `AppGuard.start`).
+    """
+    if sys.platform != "win32":
+        return None
+    from ogk_agent.modules.app_guard import AppGuard, FileHasher, SystemPathGuard
+    from ogk_agent.platform.polling_monitor import PollingProcessMonitor
+    from ogk_agent.platform.ports import ProcessMonitor
+    from ogk_agent.platform.windows.process_monitor import WmiProcessMonitor
+
+    def monitor_for(kind: str) -> ProcessMonitor:
+        return WmiProcessMonitor() if kind == "wmi" else PollingProcessMonitor()
+
+    return AppGuard(bus, ctx, monitor_factory=monitor_for, hasher=FileHasher(), gate=gate, path_guard=SystemPathGuard())
 
 
 def _runtime_config(data_dir: Path) -> tuple[AgentConfig, OfflinePolicyStrategy]:
