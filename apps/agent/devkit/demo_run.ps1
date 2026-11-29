@@ -27,6 +27,10 @@
 .PARAMETER BlockDomain
   A test domain to block. Use only *.example or *.test names.
 
+.PARAMETER Resume
+  Reuse the data folder of the previous run (counter, policy, backup) instead of making a new one.
+  Use it after a reboot to see that the counter resumes where it was.
+
 .PARAMETER AutoStopSeconds
   Stop by itself after this many seconds (used for automatic checks). 0 = run until Ctrl+C.
 
@@ -35,7 +39,8 @@ Owner: SV-Client · Tasks: T-021, T-030, T-031
 param(
     [int]$QuotaMinutes = 3,
     [string]$BlockDomain = 'blocked-1.example',
-    [int]$AutoStopSeconds = 0
+    [int]$AutoStopSeconds = 0,
+    [switch]$Resume
 )
 
 $ErrorActionPreference = 'Stop'
@@ -53,21 +58,26 @@ if (-not (Test-Path $py)) { uv sync --all-packages --python 3.12; if ($LASTEXITC
 
 # 1. A fresh data folder (the real %ProgramData%\OGK is never touched by the demo).
 $root = Join-Path $env:LOCALAPPDATA 'OGK-demo'
-if (Test-Path $root) { Remove-Item -Recurse -Force $root }
 $data = Join-Path $root 'OGK'
-
-# 2. The renamed program and its hash.
-$ping = Join-Path $env:SystemRoot 'System32\ping.exe'
 $copy = Join-Path $env:TEMP 'game.exe'
-Copy-Item $ping $copy -Force
-$hash = (Get-FileHash $ping -Algorithm SHA256).Hash.ToLower()
+if ($Resume) {
+    if (-not (Test-Path (Join-Path $data 'policy.json'))) { throw 'Nothing to resume: run the script once without -Resume first.' }
+}
+else {
+    if (Test-Path $root) { Remove-Item -Recurse -Force $root }
 
-# 3. Sign the demo policy (development key) and write the config.
-& $py apps\agent\devkit\sign_policy.py --now --version 1 --quota-weekday $QuotaMinutes --quota-weekend $QuotaMinutes `
-    --block-domain $BlockDomain --block-app "ping.exe:$hash" --out $data
-if ($LASTEXITCODE -ne 0) { throw 'sign_policy failed' }
-$child = (Get-Content -Raw (Join-Path $data 'policy.json') | ConvertFrom-Json).body.child_id
-"child_id = `"$child`"" | Set-Content -Encoding ascii (Join-Path $data 'config.toml')
+    # 2. The renamed program and its hash.
+    $ping = Join-Path $env:SystemRoot 'System32\ping.exe'
+    Copy-Item $ping $copy -Force
+    $hash = (Get-FileHash $ping -Algorithm SHA256).Hash.ToLower()
+
+    # 3. Sign the demo policy (development key) and write the config.
+    & $py apps\agent\devkit\sign_policy.py --now --version 1 --quota-weekday $QuotaMinutes --quota-weekend $QuotaMinutes `
+        --block-domain $BlockDomain --block-app "ping.exe:$hash" --out $data
+    if ($LASTEXITCODE -ne 0) { throw 'sign_policy failed' }
+    $child = (Get-Content -Raw (Join-Path $data 'policy.json') | ConvertFrom-Json).body.child_id
+    "child_id = `"$child`"" | Set-Content -Encoding ascii (Join-Path $data 'config.toml')
+}
 
 $env:ProgramData = $root   # the agent reads and writes its data here
 $env:OGK_DEV_MAX_LOCKS = '2'   # demo only: lock once, relock once, then leave the PC alone so you can press Ctrl+C
