@@ -181,6 +181,22 @@ async def test_f2_3_restore_from_backup_dhcp_and_static(tmp_path: Path) -> None:
     assert path.exists()
 
 
+async def test_f2_3_restore_resets_an_adapter_that_had_no_dns_configured(tmp_path: Path) -> None:
+    """Found on a real Windows machine: an adapter set by hand to an EMPTY list (a VPN adapter) was skipped.
+
+    Skipping left it on 127.0.0.1 after "restore" with no guard behind it. Empty means "nothing
+    configured", which is what a reset gives back.
+    """
+    empty = replace(STATIC, index=5, alias="Virtual", servers=())
+    DnsBackup(tmp_path / "dns_backup.json").save_if_absent([empty])
+    fake = FakeDnsConfigurator([empty])
+    fake.set_servers(5, "ipv4", LOOPBACK)
+    fake.calls.clear()
+    assert module_for(tmp_path, fake).restore() == 1
+    assert ("reset_to_dhcp", 5, "ipv4") in fake.calls
+    assert fake.adapters()[0].servers != LOOPBACK
+
+
 async def test_f2_3_stop_does_not_restore(tmp_path: Path) -> None:
     fake = FakeDnsConfigurator([DHCP])
     module = module_for(tmp_path, fake)

@@ -100,10 +100,13 @@ def restore_adapters(configurator: SystemDnsConfigurator, backup: DnsBackup) -> 
     try:
         for entry in saved:
             # An index can be reused for a different adapter after removal.
-            if (entry.index, entry.alias, entry.family) not in current or not (entry.dhcp or entry.servers):
+            if (entry.index, entry.alias, entry.family) not in current:
                 skipped += 1
                 continue
-            if entry.dhcp:
+            if entry.dhcp or not entry.servers:
+                # "Nothing configured" (an empty list set by hand, typical for a VPN adapter) is
+                # restored by a reset too: setting an empty list is not possible, and skipping it
+                # would leave the adapter on loopback with no guard behind it (seen on Windows 10).
                 configurator.reset_to_dhcp(entry.index, entry.family)
             else:
                 configurator.set_servers(entry.index, entry.family, entry.servers)
