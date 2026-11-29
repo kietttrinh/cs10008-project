@@ -27,7 +27,9 @@ This is pure domain code: no I/O, no Windows API, no `datetime.now()`. Time come
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import date
 from enum import StrEnum
 from typing import ClassVar
 
@@ -257,13 +259,15 @@ class UsageMeter:
     GRACE = 60
     WARN_AT = (10, 5, 1)
 
-    def __init__(self, tt: TrustedTime, quota_sec: int) -> None:
+    def __init__(self, tt: TrustedTime, quota_sec: int, today: Callable[[], date] | None = None) -> None:
         self.tt, self.quota = tt, quota_sec
         self.used = 0.0
         self._state: SessionState = IdleState()
         self._last_mono = tt.clock.monotonic()
         self._warned: set[int] = set()
-        self.day = tt.now().date()
+        # A caller can hold the accounting day until it has enough evidence to reset usage.
+        self._today = today if today is not None else lambda: self.tt.now().date()
+        self.day = self._today()
 
     @property
     def phase(self) -> Phase:
@@ -287,8 +291,8 @@ class UsageMeter:
         mono = self.tt.clock.monotonic()
         dt = max(0.0, min(mono - self._last_mono, 5.0))  # sleep/hang: never credit more than 5 s
         self._last_mono = mono
-        today = self.tt.now().date()
-        if today != self.day:  # new day according to TRUSTED time
+        today = self._today()
+        if today != self.day:
             self.day, self.used, self._warned = today, 0.0, set()
             self._state.on_new_day(self)
         tick = Tick(mono, dt, idle_sec, session_locked, self.IDLE_LIMIT)
