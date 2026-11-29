@@ -11,6 +11,8 @@ from threading import Lock
 import psutil
 
 from ogk_agent.platform.ports import ProcessMonitor, ProcessStart
+from ogk_agent.platform.start_queue import MAX_PENDING_STARTS, StartQueue
+from ogk_agent.platform.windows.process_identity import SessionLookup, default_session_lookup, owner_name
 
 _PROCESS_SCAN_LOCK = Lock()
 
@@ -20,11 +22,18 @@ class PollingProcessMonitor(ProcessMonitor):
 
     kind = "poll"
 
-    def __init__(self, interval: float = 2.0) -> None:
+    def __init__(
+        self,
+        interval: float = 2.0,
+        session_lookup: SessionLookup = default_session_lookup,
+        max_pending: int = MAX_PENDING_STARTS,
+    ) -> None:
         if not math.isfinite(interval) or interval <= 0:
             raise ValueError("polling interval must be positive and finite")
         self._interval = interval
-        self._events: asyncio.Queue[ProcessStart | None] = asyncio.Queue()
+        self._session_lookup = session_lookup
+        self._max_pending = max_pending
+        self._events = StartQueue(max_pending)
         self._task: asyncio.Task[None] | None = None
 
     async def start(self) -> None:
@@ -37,12 +46,12 @@ class PollingProcessMonitor(ProcessMonitor):
         """Wake the listener and discard queued starts from the old run."""
         task, self._task = self._task, None
         if task is not None:
-            queue, self._events = self._events, asyncio.Queue()
-            queue.put_nowait(None)
+            queue, self._events = self._events, StartQueue(self._max_pending)
+            queue.close()
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-    async def _poll(self, baseline: list[ProcessStart], queue: asyncio.Queue[ProcessStart | None]) -> None:
+    async def _poll(self, baseline: list[ProcessStart], queue: StartQueue) -> None:
         previous = {(start.pid, start.create_time) for start in baseline}
         try:
             while True:
@@ -50,10 +59,15 @@ class PollingProcessMonitor(ProcessMonitor):
                 snapshot = await asyncio.to_thread(self.running)
                 for start in snapshot:
                     if (start.pid, start.create_time) not in previous:
-                        queue.put_nowait(start)
+                        queue.offer(start)
                 previous = {(start.pid, start.create_time) for start in snapshot}
         finally:
-            queue.put_nowait(None)
+            queue.close()
+
+    @property
+    def dropped_events(self) -> int:
+        """Starts dropped because the consumer fell behind (the periodic scan covers them)."""
+        return self._events.dropped
 
     async def events(self) -> AsyncIterator[ProcessStart]:
         queue = self._events
@@ -67,10 +81,11 @@ class PollingProcessMonitor(ProcessMonitor):
         result = []
         with _PROCESS_SCAN_LOCK:
             psutil.process_iter.cache_clear()
-            for proc in psutil.process_iter(["pid", "name", "create_time"]):
+            for proc in psutil.process_iter(["pid", "name", "create_time", "username"]):
                 pid, name, create_time = (proc.info[field] for field in ("pid", "name", "create_time"))
                 if pid is not None and name and create_time is not None:
-                    result.append(ProcessStart(pid, name, create_time))
+                    owner = owner_name(proc.info["username"])
+                    result.append(ProcessStart(pid, name, create_time, self._session_lookup(pid), owner))
         return result
 
     def exe_path(self, pid: int, create_time: float) -> Path | None:

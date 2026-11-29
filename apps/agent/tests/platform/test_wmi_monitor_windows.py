@@ -50,3 +50,36 @@ async def test_wmi_observes_and_terminates_its_own_notepad_process() -> None:
         await monitor.stop()
     assert not monitor.healthy()
     assert worker is not None and not worker.is_alive()
+
+
+@pytest.mark.windows
+@pytest.mark.skipif(sys.platform != "win32", reason="needs Windows session and token APIs")
+async def test_a_started_process_carries_its_session_and_owner() -> None:
+    """The session id and the user name are what lets AppGuard tell the child's process from a service."""
+
+    import getpass
+
+    import win32ts
+    from ogk_agent.platform.windows.process_monitor import WmiProcessMonitor
+
+    monitor = WmiProcessMonitor()
+    await monitor.start()
+    child = None
+    try:
+        notepad = Path(os.environ["SystemRoot"]) / "System32" / "notepad.exe"
+        child = await asyncio.to_thread(subprocess.Popen, [str(notepad)])
+        async with asyncio.timeout(5):
+            async for event in monitor.events():
+                if event.pid == child.pid:
+                    break
+            else:
+                pytest.fail("The WMI event stream ended before Notepad started")
+        assert event.session_id == win32ts.ProcessIdToSessionId(os.getpid())  # the child shares our session
+        assert event.user is not None and event.user.casefold().endswith(getpass.getuser().casefold())
+        listed = next(start for start in monitor.running() if start.pid == child.pid)
+        assert (listed.session_id, listed.user) == (event.session_id, event.user)
+    finally:
+        if child is not None:
+            child.kill()
+            await asyncio.to_thread(child.wait)
+        await monitor.stop()

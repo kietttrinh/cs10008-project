@@ -43,3 +43,14 @@ async def test_reusing_a_pid_leaves_only_the_new_process(tmp_path: Path) -> None
     assert monitor.running() == [replacement]
     assert monitor.exe_path(100, 1.0) is None
     assert monitor.exe_path(100, 2.0) == tmp_path / replacement.name
+
+
+async def test_scripted_session_and_owner_are_reported_unchanged(tmp_path: Path) -> None:
+    """AppGuard tests rely on the fake handing back exactly the session and user they scripted."""
+    monitor = FakeProcessMonitor()
+    child = ProcessStart(100, "game.exe", 1.0, 1, r"PC\kid")
+    unknown = ProcessStart(101, "odd.exe", 2.0)
+    monitor.emit(child)
+    monitor.emit(unknown)
+    assert monitor.running() == [child, unknown]
+    assert (unknown.session_id, unknown.user) == (None, None)
