@@ -129,6 +129,25 @@ class Agent:
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(stop.set)
 
+    def publish_threadsafe(self, event: object) -> bool:
+        """Publish an event on the bus from ANY thread (the SCM control handler).
+
+        `EventBus.publish_nowait` must run on the loop thread, so this only schedules
+        it there with `loop.call_soon_threadsafe` and returns at once. False means the
+        event was dropped: `run()` has not started yet or the loop is closed. If the
+        loop is alive but the bus is already closed, `publish_nowait` ignores it later.
+        Never raises (same pattern as `request_stop`).
+        """
+        with self._lock:
+            loop = self._loop
+            if loop is None:
+                return False
+            try:
+                loop.call_soon_threadsafe(self.bus.publish_nowait, event)
+            except RuntimeError:  # the loop has just closed
+                return False
+            return True
+
     def _attach_to_loop(self) -> asyncio.Event:
         stop = asyncio.Event()
         with self._lock:

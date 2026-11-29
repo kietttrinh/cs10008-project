@@ -79,12 +79,6 @@ def test_f4_6_windows_service_names_come_from_the_catalog() -> None:
     assert (OGKService._svc_display_name_, OGKService._svc_description_) == (name, description)
 
 
-def test_f4_6_windows_service_accepts_only_stop_for_now() -> None:
-    # Session and power events belong to T-021; until then only STOP is accepted.
-    service, _ = bare_service(StubHost())
-    assert service.GetAcceptedControls() == win32service.SERVICE_ACCEPT_STOP
-
-
 def test_f4_6_windows_svcstop_only_signals() -> None:
     host = StubHost()
     service, reported = bare_service(host)
