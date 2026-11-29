@@ -13,11 +13,14 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event, Thread
-from typing import Protocol, TypedDict
+from typing import Literal, Protocol, TypedDict
 
 import psutil
 
-from ogk_agent.platform.ports import ProcessMonitor, ProcessStart
+from ogk_agent.platform.ports import ProcessHandleApi, ProcessMonitor, ProcessStart
+from ogk_agent.platform.start_queue import MAX_PENDING_STARTS, StartQueue
+from ogk_agent.platform.windows.process_handles import available_handle_api, terminate_by_handle
+from ogk_agent.platform.windows.process_identity import SessionLookup, default_session_lookup, owner_name
 
 _START_TIMEOUT_SECONDS = 5
 _JOIN_TIMEOUT_SECONDS = 2
@@ -102,7 +105,7 @@ class _WatchRun:
     loop: asyncio.AbstractEventLoop
     ready: asyncio.Future[bool]
     stop: Event = field(default_factory=Event)
-    queue: asyncio.Queue[ProcessStart | None] = field(default_factory=asyncio.Queue)
+    queue: StartQueue = field(default_factory=StartQueue)
     finished: bool = False
 
     def mark_ready(self) -> None:
@@ -114,7 +117,7 @@ class _WatchRun:
             self.finished = True
             if not self.ready.done():
                 self.ready.set_result(False)
-            self.queue.put_nowait(None)  # Wake a consumer even when no starts arrived.
+            self.queue.close()  # Wake a consumer even when no starts arrived.
 
 
 class WmiProcessMonitor(ProcessMonitor):
@@ -122,8 +125,18 @@ class WmiProcessMonitor(ProcessMonitor):
 
     kind = "wmi"
 
-    def __init__(self, source: WmiSource | None = None) -> None:
+    def __init__(
+        self,
+        source: WmiSource | None = None,
+        session_lookup: SessionLookup = default_session_lookup,
+        max_pending: int = MAX_PENDING_STARTS,
+        handle_api: ProcessHandleApi | Literal["auto"] | None = "auto",
+    ) -> None:
+        # "auto": the real handle API on Windows, None elsewhere. None: always use psutil.
+        self._handles = available_handle_api() if handle_api == "auto" else handle_api
         self._source = _WindowsWmiSource() if source is None else source
+        self._session_lookup = session_lookup
+        self._max_pending = max_pending
         self._run: _WatchRun | None = None
         self._thread: Thread | None = None
         self._lifecycle = asyncio.Lock()
@@ -137,7 +150,7 @@ class WmiProcessMonitor(ProcessMonitor):
                 raise RuntimeError("wmi_unavailable")
 
             loop = asyncio.get_running_loop()
-            run = _WatchRun(loop, loop.create_future())
+            run = _WatchRun(loop, loop.create_future(), queue=StartQueue(self._max_pending))
             thread = Thread(target=self._watch, args=(run,), name="ogk-wmi-monitor", daemon=True)
             self._run, self._thread = run, thread
             try:
@@ -176,6 +189,11 @@ class WmiProcessMonitor(ProcessMonitor):
             and thread.is_alive()
         )
 
+    @property
+    def dropped_events(self) -> int:
+        """Starts dropped because the consumer fell behind (the periodic scan covers them)."""
+        return self._run.queue.dropped if self._run is not None else 0
+
     async def events(self) -> AsyncIterator[ProcessStart]:
         """Yield queued starts in order and wake up if the worker stops or fails."""
         run = self._run
@@ -184,7 +202,7 @@ class WmiProcessMonitor(ProcessMonitor):
         while not run.stop.is_set():
             event = await run.queue.get()
             if event is None:
-                run.queue.put_nowait(None)  # A later reader also needs to see the end.
+                run.queue.close()  # A later reader also needs to see the end.
                 return
             if not run.stop.is_set():
                 yield event
@@ -192,10 +210,12 @@ class WmiProcessMonitor(ProcessMonitor):
     def running(self) -> list[ProcessStart]:
         """Read a snapshot for callers that also need to check apps already running."""
         result = []
-        for process in psutil.process_iter(["pid", "name", "create_time"]):
+        for process in psutil.process_iter(["pid", "name", "create_time", "username"]):
             info = process.info
             if info["name"] is not None and info["create_time"] is not None:
-                result.append(ProcessStart(info["pid"], ntpath.basename(info["name"]), info["create_time"]))
+                pid, name = info["pid"], ntpath.basename(info["name"])
+                owner = owner_name(info["username"])
+                result.append(ProcessStart(pid, name, info["create_time"], self._session_lookup(pid), owner))
         return result
 
     def exe_path(self, pid: int, create_time: float) -> Path | None:
@@ -212,9 +232,15 @@ class WmiProcessMonitor(ProcessMonitor):
         return None
 
     def terminate(self, pid: int, create_time: float) -> bool:
-        """Protect system and agent PIDs, then verify that the requested process exited."""
+        """Protect system and agent PIDs, then end exactly the process that was checked.
+
+        With a handle API the identity check and the kill use one handle (no PID-reuse gap).
+        A refused handle is a failure; it never falls back to the weaker PID-based path.
+        """
         if pid <= 0 or pid in (4, os.getpid()):
             return False
+        if self._handles is not None:
+            return terminate_by_handle(self._handles, pid, create_time)
         try:
             process = self._same_process(pid, create_time)
             if process is None:
@@ -228,6 +254,14 @@ class WmiProcessMonitor(ProcessMonitor):
         except psutil.Error:
             return False
         return True
+
+    @staticmethod
+    def _owner_of(process: psutil.Process) -> str | None:
+        """The owner may be refused by Windows: then it stays unknown (None), never guessed."""
+        try:
+            return owner_name(process.username())
+        except psutil.Error:
+            return None
 
     @staticmethod
     def _same_process(pid: int, create_time: float) -> psutil.Process | None:
@@ -253,11 +287,15 @@ class WmiProcessMonitor(ProcessMonitor):
                         break
                     pid = raw["pid"]
                     try:
-                        create_time = psutil.Process(pid).create_time()
+                        process = psutil.Process(pid)
+                        create_time = process.create_time()
                     except psutil.Error:
                         continue  # A short-lived or inaccessible process cannot be identified safely.
-                    event = ProcessStart(pid, ntpath.basename(raw["name"]), create_time)
-                    run.loop.call_soon_threadsafe(run.queue.put_nowait, event)
+                    owner = self._owner_of(process)
+                    event = ProcessStart(
+                        pid, ntpath.basename(raw["name"]), create_time, self._session_lookup(pid), owner
+                    )
+                    run.loop.call_soon_threadsafe(run.queue.offer, event)
         finally:
             try:
                 with suppress(Exception):

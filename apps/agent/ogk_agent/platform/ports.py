@@ -30,11 +30,18 @@ class ProcessStart:
     `name` is the executable FILE NAME only, never a path or a command line (NT2).
     `create_time` (seconds, from the OS) together with `pid` identifies the process:
     Windows reuses PIDs, so a kill must always check both.
+
+    `session_id` (the Windows session the process runs in) and `user` (its owner, as the OS
+    prints it, for example `DOMAIN\\kid` or `NT AUTHORITY\\SYSTEM`) tell AppGuard WHOSE process
+    this is. Both are optional: None means "could not be read" and the guard then leaves the
+    process alone. The user name is never logged or sent anywhere (NT2).
     """
 
     pid: int
     name: str
     create_time: float
+    session_id: int | None = None
+    user: str | None = None
 
 
 class ProcessMonitor(Protocol):
@@ -67,6 +74,31 @@ class ProcessMonitor(Protocol):
 
     def healthy(self) -> bool:
         """False when the watching thread or subscription has died."""
+
+
+class ProcessHandleError(Exception):
+    """A process handle could not be opened, queried or used (gone, access denied ...)."""
+
+
+class ProcessHandleApi(Protocol):
+    """Thin view of the Windows process-handle calls used to end a process safely.
+
+    A handle is bound to ONE process from the moment it is opened, so checking the creation
+    time on the handle and then ending that same handle leaves no window for PID reuse.
+    Every method raises `ProcessHandleError` on failure.
+    """
+
+    def open(self, pid: int) -> object:
+        """Open the process for ending and for reading its creation time."""
+
+    def creation_time(self, handle: object) -> float:
+        """Creation time of the process behind the handle, in epoch seconds."""
+
+    def terminate(self, handle: object) -> None:
+        """End the process behind the handle."""
+
+    def close(self, handle: object) -> None:
+        """Release the handle."""
 
 
 # ---------------------------------------------------------------- DNS settings (T-031)

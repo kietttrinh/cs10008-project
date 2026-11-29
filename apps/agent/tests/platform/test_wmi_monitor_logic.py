@@ -50,12 +50,12 @@ class FakeWmiSource:
 
 async def test_wmi_events_keep_order_and_use_psutil_creation_times(monkeypatch: pytest.MonkeyPatch) -> None:
     source = FakeWmiSource()
-    monitor = wmi_monitor.WmiProcessMonitor(source=source)
+    monitor = wmi_monitor.WmiProcessMonitor(source=source, session_lookup=lambda pid: pid - 100)
 
     def process(pid: int) -> Mock:
         if pid == 102:
             raise psutil.NoSuchProcess(pid)
-        return Mock(**{"create_time.return_value": 10.25 + pid})
+        return Mock(**{"create_time.return_value": 10.25 + pid, "username.return_value": rf"PC\user{pid}"})
 
     monkeypatch.setattr(psutil, "Process", process)
     await monitor.start()
@@ -68,8 +68,8 @@ async def test_wmi_events_keep_order_and_use_psutil_creation_times(monkeypatch: 
         source.messages.put({"pid": 101, "name": "second.exe"})
         stream = monitor.events()
         async with asyncio.timeout(1):
-            assert await anext(stream) == ProcessStart(103, "first.exe", 113.25)
-            assert await anext(stream) == ProcessStart(101, "second.exe", 111.25)
+            assert await anext(stream) == ProcessStart(103, "first.exe", 113.25, 3, r"PC\user103")
+            assert await anext(stream) == ProcessStart(101, "second.exe", 111.25, 1, r"PC\user101")
     finally:
         await monitor.stop()
 
@@ -161,7 +161,7 @@ async def test_restart_uses_a_fresh_stream_after_stop(monkeypatch: pytest.Monkey
 def test_pid_reuse_refuses_path_and_termination(monkeypatch: pytest.MonkeyPatch) -> None:
     process = Mock(**{"create_time.return_value": 1_700_000_000.0})
     monkeypatch.setattr(psutil, "Process", Mock(return_value=process))
-    monitor = wmi_monitor.WmiProcessMonitor()
+    monitor = wmi_monitor.WmiProcessMonitor(handle_api=None)  # the psutil path, also on a Windows machine
 
     assert monitor.exe_path(101, 1_700_000_000.002) is None
     assert not monitor.terminate(101, 1_700_000_000.002)
@@ -175,7 +175,7 @@ def test_protected_pid_is_refused_before_lookup(monkeypatch: pytest.MonkeyPatch,
     process = Mock()
     monkeypatch.setattr(psutil, "Process", process)
 
-    assert not wmi_monitor.WmiProcessMonitor().terminate(pid, 1.0)
+    assert not wmi_monitor.WmiProcessMonitor(handle_api=None).terminate(pid, 1.0)
     process.assert_not_called()
 
 
@@ -193,7 +193,7 @@ def test_terminate_kills_after_timeout_and_checks_exit(monkeypatch: pytest.Monke
     process.wait.side_effect = [psutil.TimeoutExpired(1), 0]
     monkeypatch.setattr(psutil, "Process", Mock(return_value=process))
 
-    assert wmi_monitor.WmiProcessMonitor().terminate(101, 10.0)
+    assert wmi_monitor.WmiProcessMonitor(handle_api=None).terminate(101, 10.0)
     assert [call[0] for call in process.method_calls] == ["create_time", "terminate", "wait", "kill", "wait"]
     assert all(call.kwargs == {"timeout": 1} for call in process.wait.call_args_list)
 
@@ -202,22 +202,23 @@ def test_terminate_reports_psutil_errors_as_failure(monkeypatch: pytest.MonkeyPa
     process = Mock(**{"create_time.return_value": 10.0, "terminate.side_effect": psutil.AccessDenied(101)})
     monkeypatch.setattr(psutil, "Process", Mock(return_value=process))
 
-    assert not wmi_monitor.WmiProcessMonitor().terminate(101, 10.0)
+    assert not wmi_monitor.WmiProcessMonitor(handle_api=None).terminate(101, 10.0)
     process.kill.assert_not_called()
 
 
 def test_running_uses_only_pid_name_and_creation_time(monkeypatch: pytest.MonkeyPatch) -> None:
     process_iter = Mock(
         return_value=[
-            Mock(info={"pid": 101, "name": r"C:\Apps\game.exe", "create_time": 1.25}),
-            Mock(info={"pid": 102, "name": "unknown-time.exe", "create_time": None}),
-            Mock(info={"pid": 103, "name": None, "create_time": 1.5}),
+            Mock(info={"pid": 101, "name": r"C:\Apps\game.exe", "create_time": 1.25, "username": r"PC\kid"}),
+            Mock(info={"pid": 102, "name": "unknown-time.exe", "create_time": None, "username": None}),
+            Mock(info={"pid": 103, "name": None, "create_time": 1.5, "username": None}),
         ],
     )
     monkeypatch.setattr(psutil, "process_iter", process_iter)
 
-    assert wmi_monitor.WmiProcessMonitor().running() == [ProcessStart(101, "game.exe", 1.25)]
-    process_iter.assert_called_once_with(["pid", "name", "create_time"])
+    monitor = wmi_monitor.WmiProcessMonitor(session_lookup=lambda pid: 1)
+    assert monitor.running() == [ProcessStart(101, "game.exe", 1.25, 1, r"PC\kid")]
+    process_iter.assert_called_once_with(["pid", "name", "create_time", "username"])
 
 
 def test_exe_path_is_discarded_if_pid_changes_during_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -257,3 +258,51 @@ def test_other_com_errors_are_not_timeouts() -> None:
     assert not is_wmi_timeout(_FakeComError(-2147352567, None))
     assert not is_wmi_timeout(_FakeComError(-2147352567, (0, "short")))
     assert not is_wmi_timeout(object())
+
+
+async def test_b2_an_unreadable_owner_or_session_stays_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The owner can be refused (protected process) or odd: None, so AppGuard keeps the process."""
+    source = FakeWmiSource()
+    monitor = wmi_monitor.WmiProcessMonitor(source=source, session_lookup=lambda pid: None)
+
+    def process(pid: int) -> Mock:
+        if pid == 101:
+            return Mock(**{"create_time.return_value": 5.0, "username.side_effect": psutil.AccessDenied(pid)})
+        return Mock(**{"create_time.return_value": 6.0, "username.return_value": Mock()})  # not a string
+
+    monkeypatch.setattr(psutil, "Process", process)
+    await monitor.start()
+    try:
+        source.messages.put({"pid": 101, "name": "a.exe"})
+        source.messages.put({"pid": 102, "name": "b.exe"})
+        stream = monitor.events()
+        async with asyncio.timeout(1):
+            assert await anext(stream) == ProcessStart(101, "a.exe", 5.0, None, None)
+            assert await anext(stream) == ProcessStart(102, "b.exe", 6.0, None, None)
+    finally:
+        await monitor.stop()
+
+
+async def test_a_flood_of_wmi_events_is_bounded_and_the_overflow_is_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The WMI thread must never grow an unbounded queue while AppGuard is busy; a drop is only counted."""
+    from structlog.testing import capture_logs
+
+    monkeypatch.setattr(psutil, "Process", lambda pid: Mock(**{"create_time.return_value": float(pid)}))
+    source = FakeWmiSource()
+    monitor = wmi_monitor.WmiProcessMonitor(source=source, session_lookup=lambda _pid: None, max_pending=2)
+    await monitor.start()
+    try:
+        with capture_logs() as logs:
+            for pid in range(1, 6):
+                source.messages.put({"pid": pid, "name": f"p{pid}.exe"})
+            for _ in range(300):  # wait up to 3 s for the overflow to be counted
+                if monitor.dropped_events >= 3:
+                    break
+                await asyncio.sleep(0.01)
+            assert monitor.dropped_events == 3
+        assert [log["event"] for log in logs] == ["process_events_dropped"]
+        stream = monitor.events()
+        assert [(await anext(stream)).pid for _ in range(2)] == [1, 2]
+    finally:
+        await monitor.stop()
+        assert [event async for event in monitor.events()] == []
