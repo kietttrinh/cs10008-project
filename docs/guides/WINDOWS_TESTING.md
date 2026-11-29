@@ -362,6 +362,36 @@ Use the VM's local console with a Windows Standard account. Start the stand-in i
    Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA "OGK-WPB-test") -Recurse
    ```
 
+### Scripted demo scenarios
+
+When testing over Remote Desktop, you can run `demo_run.ps1` in one window and let `apps/agent/devkit/demo_auto.py` drive the verification checks in a second window without manual typing or watching a stopwatch by hand. Every status sample and the final `NAME | PASS/FAIL | detail` table are printed to the console and appended to `%LOCALAPPDATA%\OGK-demo\OGK\auto_report.txt`.
+
+1. **Window 1 (Administrator PowerShell, repository root):** start the demo agent and developer tray stand-in. For the `idle` or `clock` scenarios, pass a larger quota such as `-QuotaMinutes 30` so the daily quota does not expire in the middle of the observation.
+
+   ```powershell
+   .\apps\agent\devkit\demo_run.ps1 -QuotaMinutes 3
+   ```
+
+2. **Window 2 (Administrator PowerShell, same repository root):** run one of the four scripted scenarios while window 1 stays open.
+
+   ```powershell
+   .\.venv\Scripts\python.exe apps\agent\devkit\demo_auto.py --scenario dns
+   .\.venv\Scripts\python.exe apps\agent\devkit\demo_auto.py --scenario quota --interval 10 --quota-minutes 3
+   .\.venv\Scripts\python.exe apps\agent\devkit\demo_auto.py --scenario idle --interval 10
+   .\.venv\Scripts\python.exe apps\agent\devkit\demo_auto.py --scenario clock
+   ```
+
+What each scenario proves:
+- **`dns` (~10 s):** sends UDP queries with `dnslib` to `127.0.0.1:53` and verifies that `blocked-1.example` and `sub.blocked-1.example` answer `0.0.0.0`, `www.google.com` returns `CNAME forcesafesearch.google.com`, `use-application-dns.net` answers `NXDOMAIN`, and `example.com` answers with a non-zero address. It also starts `%TEMP%\game.exe -n 40 127.0.0.1` (the renamed `ping.exe` prepared by `demo_run.ps1`) and checks that AppGuard terminates it within 3 seconds.
+- **`quota`:** runs all `dns` and renamed-app checks first, then samples `status.json` every `--interval` seconds until `LOCKED` (or `quota + 60 s grace + 90 s`). It records the first time each phase is seen relative to the first sample with `used_sec > 0` and verifies that `GRACE` arrives at `quota` seconds (±8 s) and `LOCKED` arrives at `quota + 60 s` (±8 s).
+- **`idle` (up to 7 min):** tells you not to touch the mouse or keyboard, samples `status.json`, and checks that `IDLE` is reached after about 5 minutes (±30 s) and that `used_sec` stops growing while `IDLE` (at most +2 s).
+- **`clock` (needs Administrator):** reads `status.json`, moves the Windows clock back 3 hours with `Set-Date`, waits 10 seconds, reads `status.json` again, and always restores the clock in a `finally:` block by adding the monotonic elapsed time (`time.monotonic()`) to the original timestamp. It checks that `clock_tamper` is in `flags`, `used_sec` did not decrease, and `remaining_sec` did not increase.
+
+What still needs hands:
+- **Unlocking after lock / Win+L:** when `quota` reaches `LOCKED`, Windows locks the Remote Desktop session; you must unlock the screen by hand to observe the relock or press Ctrl+C in window 1. Manual `Win+L` lock/unlock accounting also requires interactive sign-in.
+- **Sleep and resume:** putting the machine to sleep (`Start → Power → Sleep`) and waking it up to compare `time.monotonic()` and SCM power callbacks.
+- **Reboot / Fast Startup:** restarting Windows (`Start → Power → Restart`) and re-running `demo_run.ps1 -Resume` to confirm that the saved counter resumes within 30 seconds.
+
 ## 5. Known traps
 
 | Trap | What you see | What to do |
