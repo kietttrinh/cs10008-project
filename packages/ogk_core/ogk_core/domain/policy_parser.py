@@ -92,7 +92,10 @@ class _PolicyBody(_WireModel):
     version: Annotated[int, Field(ge=1)]
     issued_at: Timestamp
     expires_at: Timestamp
-    tz: Annotated[str, Field(min_length=1, max_length=255)]
+    # An IANA name only (letters, digits, "_", "+", "-", up to three "/" parts). The pattern also keeps
+    # hostile text out of `ZoneInfo`, which on Windows turns it into a file path and can fail with
+    # PermissionError or OSError instead of a "not found" error (found by the fuzz test on Windows).
+    tz: Annotated[str, Field(pattern=r"^[A-Za-z][A-Za-z0-9_+\-]*(/[A-Za-z0-9_+\-]+){0,2}$", max_length=64)]
     quota_min: _QuotaData
     schedule: _ScheduleData
     budgets: Annotated[list[_BudgetData], Field(max_length=64)]
@@ -145,7 +148,7 @@ def parse_policy_body_with_report(body: dict[str, Any], *, exempt_domains: Itera
         tz = ZoneInfo(data.tz)
         schedule_weekday = Schedule.from_b64(data.schedule.weekday)
         schedule_weekend = Schedule.from_b64(data.schedule.weekend)
-    except (ValueError, TypeError, OverflowError, ZoneInfoNotFoundError):
+    except (ValueError, TypeError, OverflowError, OSError, ZoneInfoNotFoundError):
         # Validation errors can contain raw settings, so expose only the public error code.
         raise PolicyParseError("malformed") from None
 

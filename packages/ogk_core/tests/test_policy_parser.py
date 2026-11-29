@@ -111,6 +111,12 @@ def test_f4_3_parse_rejects_unknown_key():
         pytest.param(("expires_at",), "2026-11-26T00:00:00Z", id="expiry-before-issue"),
         pytest.param(("issued_at",), "0001-01-01T00:00:00+01:00", id="datetime-utc-overflow"),
         pytest.param(("tz",), "Unknown/Zone", id="unknown-timezone"),
+        # On Windows these made ZoneInfo fail with PermissionError/OSError instead of "not found".
+        pytest.param(("tz",), " ", id="timezone-blank"),
+        pytest.param(("tz",), '"', id="timezone-quote"),
+        pytest.param(("tz",), "..\\..\\secret", id="timezone-backslash-path"),
+        pytest.param(("tz",), "../etc/passwd", id="timezone-dotdot-path"),
+        pytest.param(("tz",), "A/B/C/D", id="timezone-too-many-parts"),
         pytest.param(("quota_min", "weekday"), -1, id="negative-quota"),
         pytest.param(("quota_min", "weekend"), 1441, id="large-quota"),
         pytest.param(("quota_min", "weekday"), 90.0, id="float-quota"),
@@ -266,3 +272,18 @@ def test_arbitrary_json_policy_bodies_only_raise_parse_errors(body: dict[str, An
         assert exc.code == "malformed"
     else:
         assert isinstance(result, Policy)
+
+
+@pytest.mark.parametrize("error", [PermissionError(13, "denied"), OSError(22, "invalid argument")])
+def test_a_filesystem_error_from_the_zone_database_is_a_parse_error(
+    error: OSError, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows resolves a zone name like a file path; whatever it raises must stay a PolicyParseError."""
+
+    def failing_zone(_name: str) -> None:
+        raise error
+
+    monkeypatch.setattr(parser, "ZoneInfo", failing_zone)
+    with pytest.raises(parser.PolicyParseError) as raised:
+        parser.parse_policy_body(policy_body())
+    assert raised.value.code == "malformed"
