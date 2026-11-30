@@ -319,6 +319,8 @@ async def test_nt1_three_relaunch_failures_then_give_up_no_fallback(h: Harness) 
     assert h.unavailable == [TrayUnavailable("tray_unavailable")]
     assert h.coordinator.state is LockState.UNLOCKED
     assert h.presenter.cleared == [0, 1]
+    assert (await h.coordinator.health()).ok is True
+    assert (await h.coordinator.health()).code == "tray_unavailable"
 
     # Further ticks do not publish TrayUnavailable again.
     h.clock.advance(2.0)
@@ -330,11 +332,137 @@ async def test_nt1_three_relaunch_failures_then_give_up_no_fallback(h: Harness) 
     assert h.coordinator.state is LockState.UNLOCKED
     assert len(h.presenter.shown) == 1
 
-    # Once TrayConnected arrives, locking works again.
+    # Once TrayConnected arrives, locking works again, and the cleared periodic overlay is NOT restored from memory.
     await h.bus.publish(TrayConnected(CHILD_SESSION))
+    assert (await h.coordinator.health()).code == "ok"
+    assert h.coordinator.state is LockState.UNLOCKED
+    assert len(h.presenter.shown) == 1
+
     await h.bus.publish(LockRequested("quota_exhausted", "Parent"))
     assert h.coordinator.state is LockState.LOCK_PENDING
     assert len(h.presenter.shown) == 2
+
+
+async def test_nt1_tray_lost_while_unlocked_relaunches_gives_up_and_recovers(h: Harness) -> None:
+    """When unlocked, TrayLost still triggers the fast phase, publishes TrayUnavailable, and enters 30 s recovery."""
+    await h.bus.publish(TrayConnected(CHILD_SESSION))
+    assert h.coordinator.state is LockState.UNLOCKED
+
+    # Fast phase: 3 launches at t=0, 2, 4.
+    await h.bus.publish(TrayLost())
+    assert h.launcher.launched_sessions == [CHILD_SESSION]
+    for _ in range(2):
+        h.clock.advance(2.0)
+        await h.coordinator.tick()
+    assert len(h.launcher.launched_sessions) == 3
+    assert h.unavailable == []
+
+    # 2 s after the 3rd launch (t=6.0): publish TrayUnavailable once; no overlay was active.
+    h.clock.advance(2.0)
+    await h.coordinator.tick()
+    assert h.unavailable == [TrayUnavailable("tray_unavailable")]
+    assert (await h.coordinator.health()).code == "tray_unavailable"
+
+    # Recovery phase: one launch every 30 s after the 3rd launch (at t=34.0 and t=64.0), no second TrayUnavailable.
+    h.clock.advance(27.9)  # t=33.9 -> not yet 30 s since 3rd launch at t=4.0
+    await h.coordinator.tick()
+    assert len(h.launcher.launched_sessions) == 3
+
+    h.clock.advance(0.1)  # t=34.0 -> 4th launch
+    await h.coordinator.tick()
+    assert len(h.launcher.launched_sessions) == 4
+    assert len(h.unavailable) == 1
+
+    h.clock.advance(29.9)  # t=63.9
+    await h.coordinator.tick()
+    assert len(h.launcher.launched_sessions) == 4
+
+    h.clock.advance(0.1)  # t=64.0 -> 5th launch
+    await h.coordinator.tick()
+    assert len(h.launcher.launched_sessions) == 5
+    assert len(h.unavailable) == 1
+
+
+async def test_nt1_recovery_phase_stops_when_session_is_forgotten(h: Harness) -> None:
+    """During the 30 s recovery phase, if the child session ends, no further launches happen."""
+    await h.bus.publish(TrayConnected(CHILD_SESSION))
+    await h.bus.publish(TrayLost())
+    for _ in range(3):
+        h.clock.advance(2.0)
+        await h.coordinator.tick()
+    assert len(h.unavailable) == 1
+    assert len(h.launcher.launched_sessions) == 3
+
+    await h.bus.publish(SessionChanged("logoff", CHILD_SESSION))
+    h.clock.advance(30.0)
+    await h.coordinator.tick()
+    assert len(h.launcher.launched_sessions) == 3
+
+
+async def test_nt1_reconnect_after_outage_resets_for_later_fast_phase(h: Harness) -> None:
+    """After a tray connects during recovery, a later loss starts a fresh fast phase with its own TrayUnavailable."""
+    await h.bus.publish(TrayConnected(CHILD_SESSION))
+    await h.bus.publish(TrayLost())
+    for _ in range(3):
+        h.clock.advance(2.0)
+        await h.coordinator.tick()
+    assert len(h.unavailable) == 1
+    assert len(h.launcher.launched_sessions) == 3
+
+    # Reconnect right away (still within 30 s of the 3 previous launches) resets the outage and history.
+    h.clock.advance(1.0)
+    await h.bus.publish(TrayConnected(CHILD_SESSION))
+    assert (await h.coordinator.health()).code == "ok"
+
+    # A second loss immediately after starts a fresh fast phase of 3 launches and publishes a second TrayUnavailable.
+    await h.bus.publish(TrayLost())
+    assert len(h.launcher.launched_sessions) == 4
+    for _ in range(2):
+        h.clock.advance(2.0)
+        await h.coordinator.tick()
+    assert len(h.launcher.launched_sessions) == 6
+    assert len(h.unavailable) == 1
+
+    h.clock.advance(2.0)
+    await h.coordinator.tick()
+    assert len(h.unavailable) == 2
+
+
+async def test_nt1_parent_lock_remembered_across_outage_and_shown_on_reconnect(h: Harness) -> None:
+    """A parent_lock cleared on give-up is remembered across the outage and shown again when the tray reconnects."""
+    await h.lock("parent_lock")
+    await h.bus.publish(LockShown(generation=1, session_id=CHILD_SESSION))
+
+    await h.bus.publish(TrayLost())
+    for _ in range(3):
+        h.clock.advance(2.0)
+        await h.coordinator.tick()
+    assert len(h.unavailable) == 1
+    assert h.coordinator.state is LockState.UNLOCKED
+    assert h.presenter.cleared == [0, 1]
+
+    # When the tray reconnects later, the parent_lock is shown again with a new generation.
+    h.clock.advance(30.0)
+    await h.coordinator.tick()
+    await h.bus.publish(TrayConnected(CHILD_SESSION))
+    assert h.coordinator.state is LockState.LOCK_PENDING
+    assert h.shown_generations() == [1, 2]
+    assert h.presenter.shown[-1] == LockScreenRequest(2, "parent_lock", "Parent")
+
+
+async def test_nt3_unlock_granted_during_outage_forgets_remembered_parent_lock(h: Harness) -> None:
+    """If UnlockGranted arrives during a tray outage, the remembered parent_lock is not restored on reconnect."""
+    await h.lock("parent_lock")
+    await h.bus.publish(TrayLost())
+    for _ in range(3):
+        h.clock.advance(2.0)
+        await h.coordinator.tick()
+    assert h.coordinator.state is LockState.UNLOCKED
+
+    await h.bus.publish(UnlockGranted("cmd-outage-unlock"))
+    await h.bus.publish(TrayConnected(CHILD_SESSION))
+    assert h.coordinator.state is LockState.UNLOCKED
+    assert h.shown_generations() == [1]
 
 
 async def test_nt1_sliding_window_allows_fourth_launch_after_thirty_seconds(h: Harness) -> None:
