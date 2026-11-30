@@ -85,3 +85,21 @@ async def test_production_dns_uses_dhcp_and_updates_upstream(configure_builder: 
     assert reply.header.rcode == RCODE.SERVFAIL
     module.upstream_setter(["198.51.100.53"])
     assert upstream.servers == [("198.51.100.53", 53)]
+
+
+async def test_f2_6_production_guard_blocks_the_provisioned_doh_hosts(
+    tmp_path: Path, configure_builder: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A name that only the data folder knows proves the guard reads the same folder as the NT6 list.
+    (tmp_path / "doh_endpoints.csv").write_text("host,ip,note\nresolver.test,192.0.2.53,n\n", encoding="utf-8")
+    upstream = Upstream()
+    monkeypatch.setattr(agent_module, "UdpUpstream", lambda _servers: upstream)
+    agent = agent_module.build_production_agent(platform="win32", dns_configurator=FakeDnsConfigurator())
+    guard = agent.modules[-2]
+    assert isinstance(guard, DnsGuard)
+    assert await pipeline_answer(guard, "resolver.test") == ALLOW[0]  # the NT1 gate is still closed
+    await agent.bus.publish(TrayConnected(1))
+    await agent.bus.publish(PolicyActivated(make_policy()))
+    assert await pipeline_answer(guard, "resolver.test") == BLOCK[0]
+    assert await pipeline_answer(guard, "www.resolver.test") == BLOCK[0]
+    assert await pipeline_answer(guard, "other.test") == ALLOW[0]

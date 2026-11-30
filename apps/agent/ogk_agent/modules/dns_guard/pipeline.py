@@ -12,7 +12,7 @@ import secrets
 import struct
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import ClassVar
 
@@ -76,12 +76,37 @@ class AlwaysAllowFilter(DnsFilter):  # NT6 + the OGK server name
 
 
 class DohCanaryFilter(DnsFilter):
-    async def handle(self, ctx, nxt):
-        if ctx.verdict.reason != "nt6" and ctx.qname.rstrip(".") == "use-application-dns.net":
+    async def handle(self, ctx: Ctx, nxt: Next) -> DNSRecord:
+        # DNS names are case-insensitive: compare in lower case so a mixed-case canary query cannot bypass NXDOMAIN.
+        if ctx.verdict.reason != "nt6" and ctx.qname.rstrip(".").lower() == "use-application-dns.net":
             r = ctx.req.reply()
             r.header.rcode = RCODE.NXDOMAIN
             return r
         return await nxt(ctx)
+
+
+class DohHostFilter(DnsFilter):
+    """Sinkholes the host names of known DNS-over-HTTPS providers and their sub-domains (F2.6).
+
+    A browser first resolves its DoH server's name through this proxy; without an address it
+    cannot open the encrypted side channel. The list is separate from the parent's rules, so
+    an "allow" rule cannot open it again. NT6 names are left alone.
+
+    Owner: SV-Client · Task: T-052
+    """
+
+    def __init__(self, hosts: Iterable[str], on_block: Callable[[str, Verdict], None]) -> None:
+        self.hosts = SuffixTrie()
+        for host in hosts:
+            self.hosts.add(host, True)
+        self.on_block = on_block
+
+    async def handle(self, ctx: Ctx, nxt: Next) -> DNSRecord:
+        if ctx.verdict.reason == "nt6" or not self.hosts.longest_match(ctx.qname):
+            return await nxt(ctx)
+        ctx.verdict = Verdict(True, "domain_blocked", "OGK")  # NT4: why, and who set it
+        self.on_block(ctx.qname, ctx.verdict)
+        return blocked_reply(ctx.req)
 
 
 class SafeSearchFilter(DnsFilter):

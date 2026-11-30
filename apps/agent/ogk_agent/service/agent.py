@@ -45,7 +45,7 @@ from ogk_agent.service.event_bus import EventBus
 from ogk_agent.service.gate import EnforcementGate
 from ogk_agent.service.logging_setup import configure_logging
 from ogk_agent.service.paths import service_data_dir
-from ogk_agent.service.resources import dev_tray_available, find_nt6_allowlist
+from ogk_agent.service.resources import dev_tray_available, find_doh_endpoints, find_nt6_allowlist
 from ogk_agent.service.status import StatusWriter
 from ogk_agent.service.supervisor import Supervisor, SupervisorConfig
 from ogk_agent.store.pinned_keys import PinnedKeysError, load_pinned_keys
@@ -305,7 +305,8 @@ def _build_dns_modules(
         # Replace the list so a query in progress can finish walking its old list.
         upstream.servers = [(server, 53) for server in servers]
 
-    guard = DnsGuard(bus, ctx, upstream=upstream, allowlist=exempt_domains)
+    doh_hosts = [endpoint.host for endpoint in find_doh_endpoints(ctx.data_dir)]
+    guard = DnsGuard(bus, ctx, upstream=upstream, allowlist=exempt_domains, doh_hosts=doh_hosts)
     _bind_dns_gate(bus, gate, guard)
     dns_config = DnsConfigModule(
         bus,
