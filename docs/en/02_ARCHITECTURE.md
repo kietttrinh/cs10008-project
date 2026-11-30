@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: b6959f9230d57e38932b294c88e9dfcb41942f871f00d38ca067015ccccf69e6 — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: f8592dc75970abf0d93b5959d49e4e153f624dd84dcac95441c3ec416cc98c91 — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -158,7 +158,10 @@ classDiagram
   class Schedule {
     -bytes bits  "336 bit = 42 byte"
     +is_open(weekday, slot) bool
-    +next_change(TrustedTime) datetime
+    +next_change(datetime) Optional~datetime~
+    +with_range(weekday, start_min, end_min, open_) Schedule
+    +open_ranges(weekday) list
+    +copy_day(source, targets) Schedule
   }
   class Rule {
     <<abstract>>
