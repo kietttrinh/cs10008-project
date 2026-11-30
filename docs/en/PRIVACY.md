@@ -1,4 +1,4 @@
-<!-- source: PRIVACY.md sha256: 45e818e495076948f878cd7ff6c410a8234f0a33ebd124761fd890922be46252 — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: b0583c33d25a8e3efe3c4e1567d732746ff3de65dfb4e6e641367a2db3b83557 — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
@@ -64,6 +64,7 @@ The `ogk_lang` cookie (`vi`/`en`, 1 year) only stores the language choice on the
 | DNS cache (RAM) | Speed | Per TTL, lost on shutdown |
 | Technical logs (no `subject`) | Debugging | 5 files × 2 MB, rotated |
 | The child's tray language (`%APPDATA%\OGK\prefs.json`) | Show the language the child chose; **never sent to the server**, the parent cannot force it | Until uninstall |
+| Rule change log (`rule_changes.jsonl`): rule codes, numbers, blocked domain and app names, the parent's display name, policy issue times, and a rule snapshot for comparison (including executable hashes) | Let the child see what their parents changed, even while offline | Keep up to 100 newest entries. The `purge` command keeps this file because it holds rules. Removed at uninstall |
 
 ## 6. What OGK **NEVER** collects
 
