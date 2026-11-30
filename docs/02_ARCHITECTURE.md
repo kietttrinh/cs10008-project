@@ -157,7 +157,10 @@ classDiagram
   class Schedule {
     -bytes bits  "336 bit = 42 byte"
     +is_open(weekday, slot) bool
-    +next_change(TrustedTime) datetime
+    +next_change(datetime) Optional~datetime~
+    +with_range(weekday, start_min, end_min, open_) Schedule
+    +open_ranges(weekday) list
+    +copy_day(source, targets) Schedule
   }
   class Rule {
     <<abstract>>
@@ -228,7 +231,7 @@ class Module(ABC):
     async def start(self) -> None: ...  # đăng ký subscriber, mở socket…
     @abstractmethod
     async def stop(self) -> None: ...
-    async def health(self) -> HealthReport: ...  # supervisor gọi mỗi 5 s
+    async def health(self) -> HealthReport: ...  # supervisor gọi mỗi 2 s (quá hạn 1 s)
 ```
 
 | Module | Subscribe | Publish |
@@ -247,7 +250,7 @@ class Module(ABC):
 
 ```mermaid
 flowchart LR
-  Q[DNS query] --> V[ValidateFilter<br/>QDCOUNT=1, tên hợp lệ] --> N6[NT6AllowFilter<br/>miễn chặn tuyệt đối] --> DOH[DoHCanaryFilter<br/>use-application-dns.net → NXDOMAIN] --> SS[SafeSearchRewrite<br/>CNAME forcesafesearch] --> BL[PolicyDomainFilter<br/>trie hậu tố + nhóm] --> C[CacheFilter<br/>TTL] --> U[UpstreamResolver<br/>UDP→TCP khi TC=1]
+  Q[DNS query] --> V[ValidateFilter<br/>QDCOUNT=1, tên hợp lệ] --> N6[NT6AllowFilter<br/>miễn chặn tuyệt đối] --> DOH[DoHCanaryFilter<br/>use-application-dns.net → NXDOMAIN] --> BL[PolicyDomainFilter<br/>trie hậu tố + nhóm] --> SS[SafeSearchRewrite<br/>CNAME forcesafesearch] --> C[CacheFilter<br/>TTL] --> U[UpstreamResolver<br/>UDP→TCP khi TC=1]
 ```
 
 ```python

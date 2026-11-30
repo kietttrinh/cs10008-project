@@ -26,8 +26,17 @@ class TrustedTime:
     def sync(self, server_time: datetime) -> None:
         self._anchor_wall, self._anchor_mono = server_time, self.clock.monotonic()
 
+    def raise_floor(self, t: datetime) -> None:
+        """Start counting from the restored floor so time keeps moving after a reboot."""
+        mono = self.clock.monotonic()
+        self._high_water = max(self._now_at(mono), t)
+        self._anchor_wall, self._anchor_mono = self._high_water, mono
+
     def now(self) -> datetime:
-        t = self._anchor_wall + timedelta(seconds=self.clock.monotonic() - self._anchor_mono)
+        return self._now_at(self.clock.monotonic())
+
+    def _now_at(self, mono: float) -> datetime:
+        t = self._anchor_wall + timedelta(seconds=mono - self._anchor_mono)
         self._high_water = max(self._high_water, t)  # time never goes backwards
         return self._high_water
 

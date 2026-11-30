@@ -1,0 +1,116 @@
+"""Checks for `data/test_domains.csv` and `data/doh_endpoints.csv`.
+
+These CSV files feed the web-filtering test suite (F2.3) and the DoH blocker (F2.6).
+Checking them in unit tests catches typos, duplicate domains, accidental real adult
+domains, or malformed IP addresses before the suite runs on the Windows test machine.
+
+Owner: SV-Client · Task: T-031
+"""
+
+from __future__ import annotations
+
+import csv
+import ipaddress
+from collections import Counter
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[4]
+TEST_DOMAINS_CSV = ROOT / "data" / "test_domains.csv"
+DOH_ENDPOINTS_CSV = ROOT / "data" / "doh_endpoints.csv"
+
+EXPECTED_DOH_HOSTS = {
+    "dns.google",
+    "cloudflare-dns.com",
+    "dns.quad9.net",
+    "doh.opendns.com",
+    "dns.adguard-dns.com",
+}
+
+EXPECTED_GROUP_COUNTS = {
+    "education": 20,
+    "entertainment": 10,
+    "social": 8,
+    "games": 7,
+    "doh": 5,
+    "simulated": 10,
+}
+
+
+def _read_csv_with_header(path: Path) -> tuple[list[str], list[dict[str, str]]]:
+    """Read a CSV file while skipping `#` comment lines that appear after the header."""
+    lines = [
+        line
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    reader = csv.DictReader(lines)
+    assert reader.fieldnames is not None
+    return list(reader.fieldnames), list(reader)
+
+
+def test_test_domains_csv_header_and_row_counts() -> None:
+    """The domain test set must have the exact header, 60 data rows and group distribution."""
+    header, rows = _read_csv_with_header(TEST_DOMAINS_CSV)
+    assert header == ["domain", "group", "expected"]
+    assert len(rows) == sum(EXPECTED_GROUP_COUNTS.values())
+    counts = Counter(row["group"] for row in rows)
+    assert dict(counts) == EXPECTED_GROUP_COUNTS
+
+
+def test_test_domains_csv_values_and_no_duplicates() -> None:
+    """Every row must have a valid expected verdict, and no domain may appear twice."""
+    _, rows = _read_csv_with_header(TEST_DOMAINS_CSV)
+    domains = [row["domain"] for row in rows]
+    assert len(domains) == len(set(domains)), "duplicate domain found in test_domains.csv"
+    for row in rows:
+        assert row["domain"] == row["domain"].strip().lower()
+        assert row["domain"], "empty domain in test_domains.csv"
+        assert row["expected"] in {"allow", "block"}
+        if row["group"] in {"education", "entertainment"}:
+            assert row["expected"] == "allow"
+        else:
+            assert row["expected"] == "block"
+
+
+def test_non_doh_blocked_domains_use_reserved_tlds() -> None:
+    """Every blocked domain other than a DoH host must stay under .example or .test (RFC 2606/6761)."""
+    _, rows = _read_csv_with_header(TEST_DOMAINS_CSV)
+    for row in rows:
+        if row["expected"] == "block" and row["group"] != "doh":
+            domain = row["domain"]
+            assert domain.endswith((".example", ".test")), (
+                f"non-DoH blocked domain {domain!r} must end with .example or .test"
+            )
+
+
+def test_doh_hosts_in_suite_match_doh_endpoints_csv() -> None:
+    """Every DoH host in test_domains.csv must appear in doh_endpoints.csv and match the 5 test-plan hosts."""
+    _, domain_rows = _read_csv_with_header(TEST_DOMAINS_CSV)
+    _, endpoint_rows = _read_csv_with_header(DOH_ENDPOINTS_CSV)
+    suite_doh_hosts = {row["domain"] for row in domain_rows if row["group"] == "doh"}
+    endpoint_hosts = {row["host"] for row in endpoint_rows}
+    assert suite_doh_hosts == EXPECTED_DOH_HOSTS
+    assert suite_doh_hosts <= endpoint_hosts
+
+
+def test_doh_endpoints_csv_header_and_ip_addresses() -> None:
+    """Each of the 5 DoH providers must have valid IP addresses, including at least one IPv4 and one IPv6."""
+    header, rows = _read_csv_with_header(DOH_ENDPOINTS_CSV)
+    assert header == ["host", "ip", "note"]
+    hosts = {row["host"] for row in rows}
+    assert hosts == EXPECTED_DOH_HOSTS
+
+    seen_pairs: set[tuple[str, str]] = set()
+    families_by_host: dict[str, set[int]] = {host: set() for host in EXPECTED_DOH_HOSTS}
+    for row in rows:
+        host = row["host"]
+        ip_text = row["ip"]
+        assert host in EXPECTED_DOH_HOSTS
+        addr = ipaddress.ip_address(ip_text)
+        pair = (host, str(addr))
+        assert pair not in seen_pairs, f"duplicate (host, ip) row: {pair}"
+        seen_pairs.add(pair)
+        families_by_host[host].add(addr.version)
+
+    for host, versions in families_by_host.items():
+        assert versions == {4, 6}, f"{host} must have both IPv4 and IPv6 addresses, got {versions}"

@@ -1,8 +1,201 @@
-"""Exe entry point: no arguments → hand over to the SCM; with arguments → install/remove/debug.
+"""Exe entry point: no arguments -> hand over to the SCM; with arguments -> a command.
+
+    python -m ogk_agent.service debug            run in the console, any OS (Ctrl+C stops)
+    python -m ogk_agent.service debug --dev-tray  use the visible tray stand-in from a checkout
+    python -m ogk_agent.service start | stop     standard pywin32 commands (Windows)
+    dns-restore | doh-restore | diagnose         DNS maintenance commands (Windows)
+    install / remove                             use the scripts in apps/agent/installer/dev/
+
+With no argument the process expects to have been started BY the Service Control
+Manager: that is how the service runs, registered as `python.exe -m ogk_agent.service`
+by the developer scripts, and later as the packaged `ogk-service.exe` (T-060).
+
+The Windows module is imported only inside the Windows branch, so this file can be
+imported, type-checked and tested on macOS and Linux. Imports are absolute because
+PyInstaller runs this file as a plain script.
 
 Owner: SV-Client · Task: T-013
 """
 
 from __future__ import annotations
 
-# TODO(T-013): implement — see docs/05_IMPLEMENTATION.md and docs/specs/<task>.md
+import sys
+from collections.abc import Callable, Sequence
+
+from ogk_agent.modules.dns_config import BACKUP_FILENAME, DnsBackup, DnsBackupError
+from ogk_agent.platform.ports import DohBlocker, PortOwnerProbe, SystemDnsConfigurator
+from ogk_agent.service.dns_tools import diagnose, dns_restore, doh_restore
+from ogk_agent.service.host import ServiceEntry
+from ogk_agent.service.paths import service_data_dir
+
+# A developer message for someone who runs the service on the wrong OS; the product's
+# user-visible strings (service name and description) are in the catalogs.
+NOT_WINDOWS = (
+    "The OGK service runs only on Windows 10/11. On this system use "
+    "'python -m ogk_agent.service debug', the tests and the fakes."
+)
+USE_DEV_SCRIPTS = (
+    "Install and remove the service with apps/agent/installer/dev/Install-OgkService.ps1 and "
+    "Remove-OgkService.ps1 (elevated PowerShell). pywin32's own 'install' registers "
+    "pythonservice.exe, which fails with error 1053 inside a uv virtual environment."
+)
+
+
+def _load_windows_entry() -> ServiceEntry:
+    """Import the pywin32 adapter only now, on Windows. Owner: SV-Client · Task: T-013"""
+    from ogk_agent.platform.windows.service_framework import WindowsServiceEntry
+
+    return WindowsServiceEntry()
+
+
+def _run_debug(*, dev_tray: bool = False) -> int:
+    """Run the production agent in the console. Owner: SV-Client · Task: T-013"""
+    from ogk_agent.service.agent import build_production_agent
+    from ogk_agent.service.console import run_console
+
+    return (
+        run_console(lambda: build_production_agent(dev_tray=True)) if dev_tray else run_console(build_production_agent)
+    )
+
+
+def _run_status() -> int:
+    """Print the current agent status file (`status.json`) and return 0, or 1 if unavailable.
+
+    Owner: SV-Client · Task: T-021
+    """
+    from ogk_agent.service.paths import service_data_dir
+    from ogk_agent.service.status import StatusUnavailable, format_status, read_status
+
+    status_path = service_data_dir() / "status.json"
+    try:
+        snapshot = read_status(status_path)
+    except StatusUnavailable:
+        print("status_unavailable: status.json is missing or unreadable.", file=sys.stderr)
+        return 1
+    print(format_status(snapshot))
+    return 0
+
+
+def _load_dns_configurator(platform: str) -> SystemDnsConfigurator:
+    if platform == "win32":
+        from ogk_agent.platform.windows.dns_config import WindowsDnsConfigurator
+
+        return WindowsDnsConfigurator()
+    from ogk_agent.platform.fake.dns_config import FakeDnsConfigurator
+
+    return FakeDnsConfigurator()
+
+
+def _load_doh_blocker(platform: str) -> DohBlocker:
+    if platform == "win32":
+        from ogk_agent.platform.windows.firewall import WindowsDohBlocker
+
+        return WindowsDohBlocker(data_dir=service_data_dir(platform=platform))
+    from ogk_agent.platform.fake.firewall import FakeDohBlocker
+
+    return FakeDohBlocker()
+
+
+def _load_port_probe(platform: str) -> PortOwnerProbe:
+    if platform == "win32":
+        from ogk_agent.platform.windows.diagnose import WindowsPortOwnerProbe
+
+        return WindowsPortOwnerProbe()
+    from ogk_agent.platform.fake.diagnose import FakePortOwnerProbe
+
+    return FakePortOwnerProbe()
+
+
+def _run_dns_command(
+    command: str,
+    platform: str,
+    *,
+    dns_configurator: SystemDnsConfigurator | None,
+    dns_backup: DnsBackup | None,
+    doh_blocker: DohBlocker | None,
+    port_probe: PortOwnerProbe | None,
+) -> int:
+    """Refuse these commands off Windows without touching anything, and return a short code on errors."""
+    if platform != "win32":
+        print(f"{command}: Windows only", file=sys.stderr)
+        return 2
+    try:
+        if command == "dns-restore":
+            backup = dns_backup or DnsBackup(service_data_dir(platform=platform) / BACKUP_FILENAME)
+            restored = dns_restore(dns_configurator or _load_dns_configurator(platform), backup)
+            print(f"restored={restored}")
+        elif command == "doh-restore":
+            restored = doh_restore(doh_blocker or _load_doh_blocker(platform))
+            print(f"restored={restored}")
+        else:
+            print(*diagnose(port_probe or _load_port_probe(platform)), sep="\n")
+    except DnsBackupError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except Exception:  # Adapter errors can include paths or addresses in their messages.
+        print(f"{command.replace('-', '_')}_failed", file=sys.stderr)
+        if command == "dns-restore":
+            # The way out that needs no OGK code, so a machine is never left without DNS.
+            print(
+                "manual fix, for each adapter shown by 'netsh interface ip show dnsservers':\n"
+                '  netsh interface ipv4 delete dnsservers name="<adapter>" address=all\n'
+                '  netsh interface ipv6 delete dnsservers name="<adapter>" address=all\n'
+                '  (for a DHCP adapter use: netsh interface ipv4 set dnsservers name="<adapter>" source=dhcp)',
+                file=sys.stderr,
+            )
+        return 1
+    return 0
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    platform: str = sys.platform,
+    load_entry: Callable[[], ServiceEntry] = _load_windows_entry,
+    run_debug: Callable[[], int] = _run_debug,
+    dns_configurator: SystemDnsConfigurator | None = None,
+    dns_backup: DnsBackup | None = None,
+    doh_blocker: DohBlocker | None = None,
+    port_probe: PortOwnerProbe | None = None,
+) -> int:
+    """Choose the branch and return the process exit code (2 = refused).
+
+    Owner: SV-Client · Task: T-013, T-021
+    """
+    args = list(sys.argv if argv is None else argv)
+    command = args[1] if len(args) > 1 else ""
+    if "--dev-tray" in args[1:]:
+        from ogk_agent.service.resources import dev_tray_available
+
+        if args[1:] != ["debug", "--dev-tray"] or not dev_tray_available():
+            print("--dev-tray is only available with the source debug command.", file=sys.stderr)
+            return 2
+        return _run_debug(dev_tray=True)
+    if command == "debug":  # no SCM and no pywin32: works on every OS
+        return run_debug()
+    if command == "status":  # reads status.json directly: works on every OS
+        return _run_status()
+    if command in ("dns-restore", "doh-restore", "diagnose"):
+        return _run_dns_command(
+            command,
+            platform,
+            dns_configurator=dns_configurator,
+            dns_backup=dns_backup,
+            doh_blocker=doh_blocker,
+            port_probe=port_probe,
+        )
+    if platform != "win32":
+        print(NOT_WINDOWS, file=sys.stderr)
+        return 2
+    if command in ("install", "remove"):
+        print(USE_DEV_SCRIPTS, file=sys.stderr)
+        return 2
+    entry = load_entry()
+    if not command:
+        entry.run_under_scm()
+        return 0
+    return entry.handle_command_line(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

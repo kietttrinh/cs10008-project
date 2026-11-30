@@ -1,0 +1,500 @@
+"""Owner: SV-Client — F2.3, F2.5, F2.6 (DnsGuard pipeline and DnsServer hardening, T-005).
+
+Every test uses port 0 (the OS picks a free port), so none of them touches port 53 or collides with another test.
+"""
+
+import asyncio
+import contextlib
+import logging
+import socket
+import struct
+import time
+
+import dns.asyncquery
+import dns.message
+import pytest
+from dnslib import EDNS0, QTYPE, RCODE, RR, A, DNSHeader, DNSRecord
+from ogk_agent.modules.dns_guard.pipeline import (
+    AlwaysAllowFilter,
+    CacheFilter,
+    Ctx,
+    DnsServer,
+    Pipeline,
+    SafeSearchFilter,
+    UdpUpstream,
+    ValidateFilter,
+    Verdict,
+)
+
+HOST = "127.0.0.1"
+
+
+async def _answer(ctx: Ctx) -> DNSRecord:
+    return ctx.req.reply()
+
+
+def make_server(terminal=_answer, filters=None) -> DnsServer:
+    return DnsServer(Pipeline(filters or [], terminal), HOST, 0)
+
+
+async def wait_until(predicate, limit: float = 2.0) -> None:
+    deadline = asyncio.get_running_loop().time() + limit
+    while not predicate():
+        if asyncio.get_running_loop().time() > deadline:
+            raise AssertionError("condition not reached in time")
+        await asyncio.sleep(0.01)
+
+
+def header_only_packet() -> bytes:
+    """A DNS packet with a header and ZERO questions (what a port scanner or a broken client may send)."""
+    return DNSRecord(DNSHeader(id=0x1234, rd=1)).pack()
+
+
+async def udp_raw(port: int, payload: bytes) -> bytes | None:
+    """Send raw bytes over UDP; return the reply or None when nothing comes back within 0.5 s."""
+    loop = asyncio.get_running_loop()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.setblocking(False)
+        await loop.sock_sendto(s, payload, (HOST, port))
+        try:
+            data, _ = await asyncio.wait_for(loop.sock_recvfrom(s, 65535), 0.5)
+        except TimeoutError:
+            return None
+        return data
+
+
+async def tcp_raw(port: int, payload: bytes) -> bytes | None:
+    """Send one length-prefixed frame over TCP; return the reply body, or None if the server hung up."""
+    rd, wr = await asyncio.open_connection(HOST, port)
+    try:
+        wr.write(struct.pack("!H", len(payload)) + payload)
+        await wr.drain()
+        try:
+            n = struct.unpack("!H", await asyncio.wait_for(rd.readexactly(2), 2))[0]
+        except asyncio.IncompleteReadError:
+            return None
+        return await rd.readexactly(n)
+    finally:
+        wr.close()
+
+
+# ---------------------------------------------------------------- item 1: no question -> FORMERR
+
+
+@pytest.mark.parametrize("transport", ["udp", "tcp"])
+async def test_f2_3_query_without_question_gets_formerr(transport: str) -> None:
+    srv = make_server(filters=[ValidateFilter()])
+    await srv.start()
+    try:
+        send = udp_raw if transport == "udp" else tcp_raw
+        data = await send(srv.port, header_only_packet())
+        assert data is not None, "the server must answer, not stay silent"
+        reply = DNSRecord.parse(data)
+        assert reply.header.rcode == RCODE.FORMERR
+        assert reply.header.id == 0x1234
+    finally:
+        await srv.aclose()
+
+
+async def test_f2_3_pipeline_rejects_a_query_without_question_even_without_validate_filter() -> None:
+    """dnslib hands out a fake '.' question for an empty packet; the pipeline itself must not trust that."""
+
+    async def must_not_run(ctx: Ctx) -> DNSRecord:
+        raise AssertionError("an empty query must never reach the terminal")
+
+    r = await Pipeline([], must_not_run).run(DNSRecord.parse(header_only_packet()))
+    assert r.header.rcode == RCODE.FORMERR
+
+
+# ---------------------------------------------------------------- item 2: failures answer SERVFAIL, never log
+
+
+async def _boom(ctx: Ctx) -> DNSRecord:
+    raise OSError("simulated: network is down")
+
+
+@pytest.mark.parametrize("transport", ["udp", "tcp"])
+async def test_f2_3_pipeline_failure_answers_servfail(transport: str) -> None:
+    srv = make_server(terminal=_boom)
+    await srv.start()
+    try:
+        q = dns.message.make_query("a.example", "A")
+        f = dns.asyncquery.udp if transport == "udp" else dns.asyncquery.tcp
+        r = await f(q, HOST, port=srv.port, timeout=2)
+        assert r.rcode() == RCODE.SERVFAIL
+    finally:
+        await srv.aclose()
+
+
+async def test_f2_3_tcp_connection_survives_a_failed_query() -> None:
+    srv = make_server(terminal=_boom)
+    await srv.start()
+    try:
+        rd, wr = await asyncio.open_connection(HOST, srv.port)
+        for _ in range(2):  # the second query proves the connection was kept
+            b = DNSRecord.question("a.example").pack()
+            wr.write(struct.pack("!H", len(b)) + b)
+            n = struct.unpack("!H", await asyncio.wait_for(rd.readexactly(2), 2))[0]
+            assert DNSRecord.parse(await rd.readexactly(n)).header.rcode == RCODE.SERVFAIL
+        wr.close()
+    finally:
+        await srv.aclose()
+
+
+async def test_f2_3_garbage_tcp_frame_closes_quietly(caplog: pytest.LogCaptureFixture) -> None:
+    seen: list[dict] = []
+    asyncio.get_running_loop().set_exception_handler(lambda loop, ctx: seen.append(ctx))
+    srv = make_server()
+    await srv.start()
+    try:
+        with caplog.at_level(logging.DEBUG):
+            assert await tcp_raw(srv.port, b"\x01\x02\x03\x04\x05") is None  # connection closed, no reply
+            await asyncio.sleep(0.1)  # give asyncio time to report an unhandled handler error
+        assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert not seen, "an unhandled exception reached the event loop"
+    finally:
+        await srv.aclose()
+
+
+# ---------------------------------------------------------------- item 3: cache generation
+
+
+async def test_f2_3_cleared_cache_is_not_refilled_by_an_old_query() -> None:
+    cache = CacheFilter()
+    gate = asyncio.Event()
+    calls: list[int] = []
+
+    async def nxt(ctx: Ctx) -> DNSRecord:
+        calls.append(1)
+        old = len(calls) == 1
+        if old:
+            await gate.wait()  # the first query stays in flight
+        r = ctx.req.reply()
+        r.add_answer(RR(ctx.qname, QTYPE.A, rdata=A("10.0.0.1" if old else "10.0.0.2"), ttl=120))
+        return r
+
+    def ctx() -> Ctx:
+        return Ctx(DNSRecord.question("a.example"), "a.example.", "A", Verdict())
+
+    old_task = asyncio.create_task(cache.handle(ctx(), nxt))
+    await wait_until(lambda: len(calls) == 1)
+    cache.clear()  # the parent changed the rules
+    await cache.handle(ctx(), nxt)  # a NEW query fills the cache with the new answer
+    gate.set()
+    await old_task
+    cached = DNSRecord.parse(cache.c[("a.example.", "A")][1])
+    assert str(cached.rr[0].rdata) == "10.0.0.2", "the old in-flight answer overwrote the new one"
+
+
+# ---------------------------------------------------------------- item 4: SafeSearch never rewrites NT6 names
+
+
+async def test_f2_3_safesearch_leaves_nt6_names_alone() -> None:
+    async def resolve(c: Ctx) -> DNSRecord:
+        raise AssertionError("SafeSearch must not resolve a substitute for an NT6 name")
+
+    async def terminal(c: Ctx) -> DNSRecord:
+        r = c.req.reply()
+        r.add_answer(RR(c.qname, QTYPE.A, rdata=A("93.184.0.7"), ttl=60))
+        return r
+
+    p = Pipeline([AlwaysAllowFilter(["www.google.com"]), SafeSearchFilter(resolve)], terminal)
+    r = await p.run(DNSRecord.question("www.google.com"))
+    assert [QTYPE[x.rtype] for x in r.rr] == ["A"]  # no CNAME
+
+
+# ---------------------------------------------------------------- item 5: EDNS hygiene and truncation limit
+
+
+class RecordingUpstream:
+    """Fake resolver on an ephemeral UDP port that remembers the OPT sizes it received."""
+
+    def __init__(self) -> None:
+        self.opt_sizes: list[int] = []
+        self.port = 0
+
+    async def start(self) -> None:
+        outer = self
+
+        class P(asyncio.DatagramProtocol):
+            def connection_made(self, t) -> None:
+                self.t = t
+
+            def datagram_received(self, data, addr) -> None:
+                q = DNSRecord.parse(data)
+                outer.opt_sizes += [rr.rclass for rr in q.ar if rr.rtype == QTYPE.OPT]
+                self.t.sendto(q.reply().pack(), addr)
+
+        self.t, _ = await asyncio.get_running_loop().create_datagram_endpoint(P, local_addr=(HOST, 0))
+        self.port = self.t.get_extra_info("sockname")[1]
+
+
+async def test_f2_3_upstream_gets_exactly_one_opt_of_1232() -> None:
+    up = RecordingUpstream()
+    await up.start()
+    try:
+        q = DNSRecord.question("a.example")
+        q.add_ar(EDNS0(udp_len=4096))  # the client's own size must never reach the resolver
+        await UdpUpstream([(HOST, up.port)])(Ctx(q, "a.example.", "A", Verdict()))
+        assert up.opt_sizes == [1232]
+        up.opt_sizes.clear()
+        await UdpUpstream([(HOST, up.port)])(Ctx(DNSRecord.question("a.example"), "a.example.", "A", Verdict()))
+        assert up.opt_sizes == [1232]  # a client without OPT still gets exactly one
+    finally:
+        up.t.close()
+
+
+def _big_answer(ctx: Ctx) -> DNSRecord:
+    r = ctx.req.reply()
+    for i in range(60):  # about 1 KB on the wire: over 512, under 1232
+        r.add_answer(RR(ctx.qname, QTYPE.A, rdata=A(f"10.0.{i}.1"), ttl=60))
+    return r
+
+
+async def _big(ctx: Ctx) -> DNSRecord:
+    return _big_answer(ctx)
+
+
+async def test_f2_3_answer_over_512_is_truncated_for_a_client_without_opt() -> None:
+    srv = make_server(terminal=_big)
+    await srv.start()
+    try:
+        q = dns.message.make_query("a.example", "A", use_edns=False)
+        r = await dns.asyncquery.udp(q, HOST, port=srv.port, timeout=2)
+        assert r.flags & dns.flags.TC
+        assert not r.answer
+    finally:
+        await srv.aclose()
+
+
+async def test_f2_3_answer_under_1232_is_whole_for_a_client_with_opt() -> None:
+    srv = make_server(terminal=_big)
+    await srv.start()
+    try:
+        q = dns.message.make_query("a.example", "A", use_edns=0, payload=4096)
+        r = await dns.asyncquery.udp(q, HOST, port=srv.port, timeout=2)
+        assert not r.flags & dns.flags.TC
+        assert len(r.answer[0]) == 60
+    finally:
+        await srv.aclose()
+
+
+def test_f2_3_udp_limit_follows_the_client_opt_and_never_drops_below_512() -> None:
+    plain = DNSRecord.question("a.example")
+    assert DnsServer._udp_limit(plain) == 512
+    for advertised, expected in [(4096, 1232), (1000, 1000), (100, 512)]:
+        q = DNSRecord.question("a.example")
+        q.add_ar(EDNS0(udp_len=advertised))
+        assert DnsServer._udp_limit(q) == expected
+
+
+# ---------------------------------------------------------------- item 6: upstream TCP deadline
+
+
+async def test_f2_3_upstream_tcp_exchange_has_an_overall_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def never_answer(rd: asyncio.StreamReader, wr: asyncio.StreamWriter) -> None:
+        await rd.read()  # accepts, reads, and stays silent
+
+    fake = await asyncio.start_server(never_answer, HOST, 0)
+    port = fake.sockets[0].getsockname()[1]
+    monkeypatch.setattr(UdpUpstream, "TCP_TIMEOUT", 0.2)
+    try:
+        start = time.monotonic()
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(UdpUpstream([(HOST, port)])._tcp(HOST, port, DNSRecord.question("a.example")), 2.5)
+        assert time.monotonic() - start < 1.0  # the class deadline fired, not the 2.5 s safety net
+    finally:
+        fake.close()
+
+
+# ---------------------------------------------------------------- item 7: TCP idle timeout and client cap
+
+
+async def test_f2_3_idle_tcp_client_is_dropped(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(DnsServer, "TCP_IDLE_SECONDS", 0.2)
+    srv = make_server()
+    await srv.start()
+    try:
+        rd, wr = await asyncio.open_connection(HOST, srv.port)
+        start = time.monotonic()
+        assert await asyncio.wait_for(rd.read(), 2) == b""  # the server hung up
+        assert time.monotonic() - start < 1.5
+        await wait_until(lambda: not srv._writers)
+        wr.close()
+    finally:
+        await srv.aclose()
+
+
+async def test_f2_3_tcp_clients_beyond_the_cap_are_turned_away(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(DnsServer, "MAX_TCP_CLIENTS", 2)
+    srv = make_server()
+    await srv.start()
+    held = []
+    try:
+        for _ in range(2):
+            held.append(await asyncio.open_connection(HOST, srv.port))
+        await wait_until(lambda: len(srv._writers) == 2)
+        rd3, wr3 = await asyncio.open_connection(HOST, srv.port)
+        assert await asyncio.wait_for(rd3.read(), 2) == b""  # closed at once
+        wr3.close()
+        # The two admitted clients still work.
+        rd1, wr1 = held[0]
+        b = DNSRecord.question("a.example").pack()
+        wr1.write(struct.pack("!H", len(b)) + b)
+        n = struct.unpack("!H", await asyncio.wait_for(rd1.readexactly(2), 2))[0]
+        assert DNSRecord.parse(await rd1.readexactly(n)).header.rcode == RCODE.NOERROR
+    finally:
+        for _, w in held:
+            w.close()
+        await srv.aclose()
+
+
+# ---------------------------------------------------------------- item 8: start() cannot lose the listening socket
+
+
+def assert_ports_free(port: int) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+        u.bind((HOST, port))
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as t:
+        t.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        t.bind((HOST, port))
+
+
+async def test_f2_3_cancel_while_tcp_starts_serving_releases_both_ports(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def slow_start_serving(self) -> None:
+        await asyncio.sleep(3600)
+
+    monkeypatch.setattr(asyncio.Server, "start_serving", slow_start_serving)
+    srv = make_server()
+    task = asyncio.create_task(srv.start())
+    await wait_until(lambda: srv.tcp is not None, 2)
+    port = srv.port
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert_ports_free(port)
+
+
+async def test_f2_3_failed_port_zero_start_forgets_the_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def always_fail(*args, **kwargs):
+        raise OSError("simulated: TCP cannot start")
+
+    monkeypatch.setattr(asyncio, "start_server", always_fail)
+    srv = make_server()
+    with pytest.raises(OSError):
+        await srv.start()
+    assert srv.port == 0  # a later start asks the OS for any port again
+
+
+# ---------------------------------------------------------------- item 9: aclose has ONE deadline and never stalls
+
+
+async def test_f2_3_aclose_reports_handlers_that_ignore_cancellation() -> None:
+    release = asyncio.Event()
+
+    async def stubborn(ctx: Ctx) -> DNSRecord:
+        while not release.is_set():  # swallows every cancel until released
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.sleep(0.05)
+        return ctx.req.reply()
+
+    srv = make_server(terminal=stubborn)
+    await srv.start()
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+            client.sendto(DNSRecord.question("a.example").pack(), (HOST, srv.port))
+            await wait_until(lambda: len(srv._tasks) == 1)
+            with pytest.raises(TimeoutError):
+                await srv.aclose(timeout=0.2)
+        assert srv.status() == (False, False)  # the object is back in the not-started state
+        assert not srv._tasks and not srv._writers
+    finally:
+        release.set()
+        await asyncio.sleep(0.2)
+
+
+async def test_f2_3_aclose_does_not_wait_for_a_client_that_stopped_reading() -> None:
+    answer = _big_answer(Ctx(DNSRecord.question("x.example"), "x.example.", "A", Verdict()))
+    answer.rr = answer.rr * 60  # about 60 KB: close to the biggest TCP answer
+
+    async def huge(ctx: Ctx) -> DNSRecord:
+        r = ctx.req.reply()
+        r.rr = list(answer.rr)
+        return r
+
+    srv = make_server(terminal=huge)
+    await srv.start()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)  # tiny window: the server's buffer fills up
+        sock.connect((HOST, srv.port))
+        b = DNSRecord.question("a.example").pack()
+        sock.sendall((struct.pack("!H", len(b)) + b) * 300)  # many queries, answers are never read
+        await wait_until(lambda: any(w.transport.get_write_buffer_size() > 0 for w in srv._writers), 5)
+        start = time.monotonic()
+        await asyncio.wait_for(srv.aclose(timeout=3.0), 5)
+        assert time.monotonic() - start < 1.5, "aclose waited for a client that never reads"
+    finally:
+        sock.close()
+        await srv.aclose()
+
+
+# ---------------------------------------------------------------- item 10: handler waits for its connection to close
+
+
+class _WaitSpyWriter:
+    """A StreamWriter stand-in that records close() and wait_closed()."""
+
+    def __init__(self) -> None:
+        self.closed = False
+        self.waited = False
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def wait_closed(self) -> None:
+        self.waited = True
+
+
+async def test_f2_3_tcp_handler_waits_for_its_connection_to_close() -> None:
+    srv = make_server()
+    await srv.start()
+    try:
+        writer = _WaitSpyWriter()
+        reader = asyncio.StreamReader()
+        reader.feed_eof()  # the client left at once
+        await asyncio.wait_for(srv._on_tcp_client(reader, writer), 1)  # type: ignore[arg-type]
+        assert writer.closed and writer.waited
+    finally:
+        await srv.aclose()
+
+
+# ---------------------------------------------------------------- item 11: status() checks the socket itself
+
+
+class _DeadListener:
+    """Claims to be serving, but its socket was closed behind the server's back."""
+
+    def __init__(self) -> None:
+        self._s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._s.close()  # fileno() is now -1
+
+    def is_serving(self) -> bool:
+        return True
+
+    @property
+    def sockets(self) -> tuple[socket.socket, ...]:
+        return (self._s,)
+
+
+async def test_f2_3_status_notices_a_listener_whose_socket_is_closed() -> None:
+    srv = make_server()
+    await srv.start()
+    real = srv.tcp
+    try:
+        assert srv.status() == (True, True)
+        srv.tcp = _DeadListener()  # type: ignore[assignment]
+        assert srv.status() == (True, False)
+    finally:
+        srv.tcp = real
+        await srv.aclose()
