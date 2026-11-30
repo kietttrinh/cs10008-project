@@ -4,10 +4,10 @@ Owner: SV-Client · Tasks: T-031, T-052
 """
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 from ogk_agent.modules.dns_config import DnsBackup, DnsBackupError, restore_adapters
-from ogk_agent.platform.ports import DohBlocker, PortOwnerProbe, SystemDnsConfigurator
+from ogk_agent.platform.ports import DohBlocker, DohEndpoint, DohStatus, PortOwnerProbe, SystemDnsConfigurator
 
 RESTORE_ATTEMPTS = 4
 RESTORE_PAUSE_SEC = 2.0
@@ -40,11 +40,32 @@ def dns_restore(
     return 0  # unreachable: the loop returns or raises
 
 
-def doh_restore(blocker: DohBlocker) -> int:
-    """Count removed firewall rules using the blocker's own ownership information."""
-    before = blocker.status().firewall_rules
+def doh_apply(blocker: DohBlocker, endpoints: Sequence[DohEndpoint]) -> DohStatus:
+    """Set the firewall rules and browser policies, then report what the blocker now owns.
+
+    Owner: SV-Client · Task: T-052
+    """
+    blocker.apply(endpoints)
+    return blocker.status()
+
+
+def doh_restore(blocker: DohBlocker) -> int | None:
+    """Restore firewall rules and browser policies; return the removed rule count, or None if counting failed.
+
+    Counting is best effort: if `status()` fails before or after (for example a transient
+    PowerShell error), `restore()` still runs so the clean-up is never skipped.
+    """
+    try:
+        before: int | None = blocker.status().firewall_rules
+    except Exception:
+        before = None
     blocker.restore()
-    return before - blocker.status().firewall_rules
+    if before is None:
+        return None
+    try:
+        return before - blocker.status().firewall_rules
+    except Exception:
+        return None
 
 
 def diagnose(probe: PortOwnerProbe) -> list[str]:
