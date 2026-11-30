@@ -149,6 +149,21 @@ class UnlockGranted:
 
 
 @dataclass(frozen=True, slots=True)
+class LockShown:
+    """The tray acknowledged displaying the lock overlay for `generation` in `session_id`."""
+
+    generation: int
+    session_id: int
+
+
+@dataclass(frozen=True, slots=True)
+class TrayUnavailable:
+    """The tray could not be kept alive during a lock; enforcement stops (NT1)."""
+
+    code: str
+
+
+@dataclass(frozen=True, slots=True)
 class ClockTamperDetected:
     skew_sec: int
 
