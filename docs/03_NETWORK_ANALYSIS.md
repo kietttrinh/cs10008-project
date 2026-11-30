@@ -339,6 +339,23 @@ DnsGuard tự phân giải đích (không hard-code IP vì có thể thay đổi
 | VPN/proxy | 3/7 | AppGuard nhóm "VPN/Proxy"; chặn miền nhà cung cấp VPN |
 | Truy cập trực tiếp bằng IP | 3 | Ngoài phạm vi (ghi rõ trong báo cáo); có thể bổ sung firewall theo dải IP |
 
+#### Các giới hạn đã biết (kết quả đo thực tế)
+
+Các phép thử được chạy trên máy thử nghiệm Windows 10 vào ngày 2026-11-30 khi agent đang chạy (`doh-apply`, 20 luật firewall và 13 giá trị policy trong registry cấp máy), dưới cả quyền Administrator và tài khoản trẻ em chuẩn (Standard).
+
+| Cách vượt rào | OGK làm gì | Kết quả đo trên Windows 10 |
+|---------------|------------|----------------------------|
+| Policy DoH của trình duyệt (Chrome, Edge, Brave, Firefox) | Ghi policy cấp máy trong registry: `DnsOverHttpsMode="off"` và `BuiltInDnsClientEnabled=0` (Chrome/Edge/Brave); `DNSOverHTTPS\Enabled=0` và `Locked=1` (Firefox); `doh-restore` khôi phục lại giá trị cũ | **Đã áp dụng, chưa đo tác dụng trong trình duyệt** (13 giá trị policy đã ghi và đọc lại; tài khoản Standard không sửa được policy cấp máy và không tạo được khoá policy trong `HKCU`; chưa kiểm tra `edge://policy` và hành vi trình duyệt) |
+| DoH theo tên miền và theo địa chỉ IP trong danh sách | Canary `use-application-dns.net` trả `NXDOMAIN`; `DohHostFilter` chặn 5 tên miền nhà cung cấp đi kèm cùng mọi miền con về `0.0.0.0` / `::` kèm `reason="domain_blocked"` và `set_by="OGK"` (NT4); 10 luật firewall chiều ra (`OGK block DoH <host> <TCP\|UDP> 443`) chặn các địa chỉ IPv4/IPv6 trong danh sách | **Đã chặn** (`curl` truy vấn DoH qua Cloudflare thất bại trong khi HTTPS thường vẫn hoạt động; tài khoản Standard không xóa được các luật firewall `OGK block ...`) |
+| DoT (cổng 853) | Hai luật firewall chiều ra (`OGK block DoT TCP 853`, `OGK block DoT UDP 853`) chặn cổng đích 853 cho mọi chương trình tới mọi địa chỉ ngoài loopback | **Đã chặn** (kết nối thử TCP tới `1.1.1.1:853` và `9.9.9.9:853` đều bị chặn) |
+| DNS hard-code (`:53`) từ các chương trình đã biết | Luật firewall chặn UDP/TCP 53 chiều ra theo từng chương trình (`OGK block DNS <exe> <TCP\|UDP> 53`) cho Chrome, Edge, Firefox, Brave, `nslookup.exe`, `curl.exe` và `powershell.exe` nếu có cài trên máy, có loại trừ rõ loopback (`127.0.0.0/8` và `::1`) | **Đã chặn** (`nslookup 8.8.8.8` và `Resolve-DnsName -Server 8.8.8.8` bị chặn; `nslookup` qua `127.0.0.1` và `::1` thành công) |
+| DNS hard-code (`:53`) từ chương trình bị sao chép hoặc đổi tên | Không bị chặn bởi luật theo đường dẫn ở P1; luật cổng 53 toàn cục (luật 4b, chặn mọi đích trừ loopback và upstream hiện tại) chưa được xây dựng | **Không bị chặn** (bản sao `nslookup.exe` vẫn hỏi được `8.8.8.8:53`) |
+| Policy proxy của trình duyệt | Policy cấp máy mặc định đặt `ProxySettings` thành `{"ProxyMode":"direct"}` (Chrome/Edge/Brave) và `Proxy\Mode="none"` kèm `Locked=1` (Firefox); đặt `allow_proxy = true` trong `config.toml` sẽ gỡ 5 giá trị proxy (còn lại 8 giá trị DNS) | **Chưa kiểm chứng trên giao diện trình duyệt** (việc ghi registry, gỡ 5 giá trị khi `allow_proxy = true` và khôi phục hoàn toàn bằng `doh-restore` đã kiểm chứng trên Windows 10; trang UI trình duyệt chưa kiểm chứng) |
+| DoH riêng của Windows | Các adapter mạng được trỏ về `127.0.0.1` và `::1`; policy `DnsClient` của Windows chưa xử lý (P2) | **Chưa đo** (chưa xử lý) |
+| Ứng dụng VPN và proxy | Nhóm `vpn_proxy` của AppGuard và danh mục DNS `vpn` thuộc P2; hiện chưa xử lý | **Không bị chặn** (chưa xử lý) |
+| Adapter mạng ảo (virtual adapter) | Adapter mới được `DnsConfigModule` trỏ về loopback (`127.0.0.1` / `::1`) trong vòng 30 s; cờ thông báo tray `virtual_adapter` chưa xây dựng (P2) | **Chưa đo** |
+| Tài khoản Admin, Safe Mode, live USB, mạng khác, truy cập IP trực tiếp / tự chạy resolver, Tor, ECH | Ngoài phạm vi của ứng dụng đồng hành chạy ở user-space trên tài khoản trẻ em Standard không dùng driver nhân hay giải mã TLS (mục cấm 2 và 4) | **Không bị chặn** (ngoài phạm vi; trên tài khoản Standard, việc đổi DNS của adapter và các lệnh `sc query`/`stop`/`config`/`delete` lên service phát triển đều bị từ chối với lỗi "Access is denied") |
+
 ### 5.7b Khi DnsGuard chết thì sao?
 
 Windows trỏ DNS về 127.0.0.1 mà không có ai nghe → mọi truy vấn lỗi → mất Internet (fail-closed). Supervisor khởi động lại module trong < 5 s; SCM khởi động lại cả service nếu tiến trình chết. Khi **gỡ cài đặt**, installer khôi phục DNS cũ (DHCP) — nếu không làm, máy sẽ "mất mạng" sau gỡ: lỗi kinh điển của các phần mềm lọc DNS.

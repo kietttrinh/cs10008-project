@@ -1,4 +1,4 @@
-<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: bddba2dde8fc788b059d6f0e443f7414f7191c896e5464e5ba455b9947ac5e30 — update this file whenever the source changes -->
+<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: b4de75983548749cef132f2a83fc02d31c87a931caba920397f326061d2520e8 — update this file whenever the source changes -->
 # 03 — Analysing the project from a Computer Networks perspective
 
 > This is the **main grading focus** ("systems and network programming techniques"). Each OGK feature is dissected along the layered model, with real byte counts and references to the lecture slides of **Kurose & Ross, *Computer Networking: A Top-Down Approach*, v9.0** in the form `[Ch-slide]`, e.g. `[2-76]` = Chapter 2, slide 76.
@@ -339,6 +339,23 @@ DnsGuard resolves the target itself (no hard-coded IPs because they can change) 
 | Windows "Smart multi-homed name resolution" queries every adapter in parallel | 7 | Set loopback DNS on **all** adapters; enable the `DisableSmartNameResolution` policy |
 | VPN/proxy | 3/7 | AppGuard "VPN/Proxy" group; block VPN provider domains |
 | Direct access by IP | 3 | Out of scope (stated clearly in the report); firewall rules by IP range can be added |
+
+#### Known limits (measured)
+
+Probes were run on a Windows 10 test machine on 2026-11-30 with the agent running (`doh-apply`, 20 firewall rules and 13 machine-wide registry policy values), both as Administrator and from a Standard child account.
+
+| Bypass | What OGK does | Measured result on Windows 10 |
+|--------|---------------|-------------------------------|
+| Browser DoH policy (Chrome, Edge, Brave, Firefox) | Machine-wide registry policies: `DnsOverHttpsMode="off"` and `BuiltInDnsClientEnabled=0` (Chrome/Edge/Brave); `DNSOverHTTPS\Enabled=0` and `Locked=1` (Firefox); `doh-restore` restores previous values | **Applied, effect in a browser not measured** (13 policy values written and read back; a Standard account cannot change the machine policy or create the `HKCU` policy key; `edge://policy` and browser behaviour not checked) |
+| DoH by name and by listed address | Canary `use-application-dns.net` answers `NXDOMAIN`; `DohHostFilter` sinkholes the 5 bundled provider host names and their subdomains to `0.0.0.0` / `::` with `reason="domain_blocked"` and `set_by="OGK"` (NT4); 10 outbound firewall rules (`OGK block DoH <host> <TCP\|UDP> 443`) block the listed IPv4/IPv6 addresses | **Blocked** (`curl` DoH via Cloudflare fails while plain HTTPS works; a Standard account cannot remove the `OGK block ...` firewall rules) |
+| DoT (port 853) | Two outbound firewall rules (`OGK block DoT TCP 853`, `OGK block DoT UDP 853`) block remote port 853 for all programs to all non-loopback addresses | **Blocked** (TCP probes to `1.1.1.1:853` and `9.9.9.9:853` blocked) |
+| Hard-coded DNS (`:53`) from known programs | Per-program outbound UDP/TCP 53 block rules (`OGK block DNS <exe> <TCP\|UDP> 53`) for installed Chrome, Edge, Firefox, Brave, `nslookup.exe`, `curl.exe` and `powershell.exe`, with loopback (`127.0.0.0/8` and `::1`) excluded explicitly | **Blocked** (`nslookup 8.8.8.8` and `Resolve-DnsName -Server 8.8.8.8` blocked; `nslookup` via `127.0.0.1` and `::1` succeed) |
+| Hard-coded DNS (`:53`) from a copied or renamed program | Not blocked by P1 per-program rules; global port-53 rule (rule 4b, all destinations except loopback and the current upstream) is not built yet | **Not blocked** (a copied `nslookup.exe` still reaches `8.8.8.8:53`) |
+| Browser proxy policy | Machine-wide policies set `ProxySettings` to `{"ProxyMode":"direct"}` (Chrome/Edge/Brave) and `Proxy\Mode="none"` with `Locked=1` (Firefox) by default; `allow_proxy = true` in `config.toml` removes the 5 proxy values (8 DNS values remain) | **Not measured in a browser UI** (registry write, removal with `allow_proxy = true` and full restoration with `doh-restore` verified on Windows 10; browser UI pages not verified) |
+| Windows' own DoH | System adapters are pointed to `127.0.0.1` and `::1`; Windows `DnsClient` registry policy is not handled yet (P2) | **Not measured** (not handled) |
+| VPN and proxy applications | AppGuard `vpn_proxy` group and `vpn` DNS category are planned for P2; not handled yet | **Not blocked** (not handled yet) |
+| Virtual adapters | New adapters are pointed to loopback (`127.0.0.1` / `::1`) by `DnsConfigModule` within 30 s; tray notice flag `virtual_adapter` is not built yet (P2) | **Not measured** |
+| Admin account, safe mode, live USB, another network, direct IP / custom resolver, Tor, ECH | Out of scope for a user-space parental companion on a Standard child account without a kernel driver or TLS decryption (forbidden list items 2 and 4) | **Not blocked** (out of scope; on the Standard child account, changing adapter DNS and `sc query`/`stop`/`config`/`delete` on the development service were blocked with "Access is denied") |
 
 ### 5.7b What if DnsGuard dies?
 
