@@ -157,7 +157,10 @@ classDiagram
   class Schedule {
     -bytes bits  "336 bit = 42 byte"
     +is_open(weekday, slot) bool
-    +next_change(TrustedTime) datetime
+    +next_change(datetime) Optional~datetime~
+    +with_range(weekday, start_min, end_min, open_) Schedule
+    +open_ranges(weekday) list
+    +copy_day(source, targets) Schedule
   }
   class Rule {
     <<abstract>>
