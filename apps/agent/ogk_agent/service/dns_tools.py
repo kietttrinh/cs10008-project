@@ -40,12 +40,12 @@ def dns_restore(
     return 0  # unreachable: the loop returns or raises
 
 
-def doh_apply(blocker: DohBlocker, endpoints: Sequence[DohEndpoint]) -> DohStatus:
+def doh_apply(blocker: DohBlocker, endpoints: Sequence[DohEndpoint], *, allow_proxy: bool = False) -> DohStatus:
     """Set the firewall rules and browser policies, then report what the blocker now owns.
 
-    Owner: SV-Client · Task: T-052
+    Owner: SV-Client · Task: T-081
     """
-    blocker.apply(endpoints)
+    blocker.apply(endpoints, allow_proxy=allow_proxy)
     return blocker.status()
 
 
@@ -75,3 +75,15 @@ def diagnose(probe: PortOwnerProbe) -> list[str]:
         f"process={owner.process or 'none'} service={owner.service or 'none'}"
         for owner in probe.owners_of(53)
     ] or ["port 53 is free"]
+
+
+def diagnose_protections(blocker: DohBlocker) -> list[str]:
+    """Print administrative diagnostics with policy names and rule counts only.
+
+    Owner: SV-Client · Task: T-081
+    """
+    status = blocker.status()
+    return [
+        f"rules={status.firewall_rules} doh={status.doh_rules} dot={status.dot_rules} dns={status.dns_rules}",
+        f"policies={','.join(status.browser_policies)}",
+    ]

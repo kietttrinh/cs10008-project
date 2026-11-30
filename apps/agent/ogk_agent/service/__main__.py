@@ -26,7 +26,8 @@ from pathlib import Path
 
 from ogk_agent.modules.dns_config import BACKUP_FILENAME, DnsBackup, DnsBackupError
 from ogk_agent.platform.ports import DohBlocker, DohEndpoint, PortOwnerProbe, SystemDnsConfigurator
-from ogk_agent.service.dns_tools import diagnose, dns_restore, doh_apply, doh_restore
+from ogk_agent.service.config import load_config
+from ogk_agent.service.dns_tools import diagnose, diagnose_protections, dns_restore, doh_apply, doh_restore
 from ogk_agent.service.host import ServiceEntry
 from ogk_agent.service.paths import service_data_dir
 from ogk_agent.service.resources import find_doh_endpoints
@@ -119,16 +120,18 @@ def _load_port_probe(platform: str) -> PortOwnerProbe:
 
 
 def _run_doh_apply(platform: str, blocker: DohBlocker | None, load_endpoints: EndpointLoader | None) -> int:
-    """Block the listed DoH providers; without a usable list nothing is touched.
+    """Load the endpoint list and proxy setting before touching the machine.
 
-    Owner: SV-Client · Task: T-052
+    Owner: SV-Client · Task: T-081
     """
     try:
-        endpoints = (load_endpoints or find_doh_endpoints)(service_data_dir(platform=platform))
+        data_dir = service_data_dir(platform=platform)
+        endpoints = (load_endpoints or find_doh_endpoints)(data_dir)
         if not endpoints:
             print("doh_apply_failed: no endpoints", file=sys.stderr)
             return 1
-        status = doh_apply(blocker or _load_doh_blocker(platform), endpoints)
+        config = load_config(data_dir / "config.toml")
+        status = doh_apply(blocker or _load_doh_blocker(platform), endpoints, allow_proxy=config.allow_proxy)
     except Exception:  # Command errors can include paths or addresses in their messages.
         print('doh_apply_failed\nrun "doh-restore" to undo a partial change', file=sys.stderr)
         return 1
@@ -162,6 +165,7 @@ def _run_dns_command(
             print(f"restored={'unknown' if restored is None else restored}")
         else:
             print(*diagnose(port_probe or _load_port_probe(platform)), sep="\n")
+            print(*diagnose_protections(doh_blocker or _load_doh_blocker(platform)), sep="\n")
     except DnsBackupError as exc:
         print(str(exc), file=sys.stderr)
         return 1

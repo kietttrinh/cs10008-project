@@ -3,7 +3,7 @@
 import json
 import sys
 from collections.abc import Sequence
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import pytest
 from ogk_agent.platform.ports import DohEndpoint, DohStatus
@@ -20,12 +20,39 @@ ROOT = r"SOFTWARE\Policies"
 CHROME = ROOT + r"\Google\Chrome"
 EDGE = ROOT + r"\Microsoft\Edge"
 FIREFOX = ROOT + r"\Mozilla\Firefox\DNSOverHTTPS"
-POLICIES = (
+BRAVE = ROOT + r"\BraveSoftware\Brave"
+FIREFOX_PROXY = ROOT + r"\Mozilla\Firefox\Proxy"
+LEGACY_POLICIES = (
     (CHROME, "DnsOverHttpsMode"),
     (EDGE, "DnsOverHttpsMode"),
     (FIREFOX, "Enabled"),
     (FIREFOX, "Locked"),
 )
+DNS_POLICY_VALUES = {
+    (browser, name): value
+    for browser in (CHROME, EDGE, BRAVE)
+    for name, value in (("DnsOverHttpsMode", ("off", 1)), ("BuiltInDnsClientEnabled", (0, 4)))
+} | {(FIREFOX, "Enabled"): (0, 4), (FIREFOX, "Locked"): (1, 4)}
+PROXY_POLICY_VALUES = {
+    (browser, "ProxySettings"): ('{"ProxyMode":"direct"}', 1) for browser in (CHROME, EDGE, BRAVE)
+} | {(FIREFOX_PROXY, "Mode"): ("none", 1), (FIREFOX_PROXY, "Locked"): (1, 4)}
+POLICY_VALUES = DNS_POLICY_VALUES | PROXY_POLICY_VALUES
+LOOPBACK_EXCLUDED = (
+    "('0.0.0.0-126.255.255.255','128.0.0.0-255.255.255.255','::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff')"
+)
+INSTALLED_PROGRAMS = {
+    PureWindowsPath(path)
+    for path in (
+        r"D:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"D:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        r"D:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"D:\Program Files\Mozilla Firefox\firefox.exe",
+        r"D:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
+        r"E:\Windows\System32\nslookup.exe",
+        r"E:\Windows\System32\curl.exe",
+        r"E:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+    )
+}
 ENDPOINTS = (
     DohEndpoint("one.test", ("192.0.2.1", "2001:db8::53")),
     DohEndpoint("two.test", ("198.51.100.2",)),
@@ -36,18 +63,22 @@ class FakeRunner:
     """Store rules by display name so repeated applies can be checked."""
 
     def __init__(self) -> None:
-        self.rules = {"Publisher rule", "OGK block direct DNS"}
+        self.rules = {"Publisher rule", "OGK allow support"}
         self.calls: list[tuple[str, ...]] = []
+        self.duplicate_names: list[str] = []
 
     def run(self, args: Sequence[str], *, timeout: float = 20.0) -> CommandResult:
         command = tuple(args[7:])
         self.calls.append(command)
         if command[0] == "New-NetFirewallRule":
             rule = command[2].strip("'")
-            assert rule not in self.rules
+            if rule in self.rules:
+                self.duplicate_names.append(rule)
             self.rules.add(rule)
         elif "Remove-NetFirewallRule" in " ".join(command):
-            self.rules.difference_update(self.matching(command))
+            removed = self.matching(command)
+            self.rules.difference_update(removed)
+            self.duplicate_names = [name for name in self.duplicate_names if name not in removed]
         else:
             return CommandResult(0, json.dumps([{"DisplayName": name} for name in self.matching(command)]), "")
         return CommandResult(0, "", "")
@@ -56,14 +87,15 @@ class FakeRunner:
         """Behave like PowerShell: only -like has wildcards, -eq compares the whole text."""
         assert command[:5] == ("Get-NetFirewallRule", "|", "Where-Object", "DisplayName", command[4])
         operator, name = command[4], command[5].strip("'")
+        names = [*self.rules, *self.duplicate_names]
         if operator == "-like":
             return (
-                [rule for rule in self.rules if rule.startswith(name[:-1])]
+                [rule for rule in names if rule.startswith(name[:-1])]
                 if name.endswith("*")
-                else [rule for rule in self.rules if rule == name]
+                else [rule for rule in names if rule == name]
             )
         assert operator == "-eq"
-        return [rule for rule in self.rules if rule == name]
+        return [rule for rule in names if rule == name]
 
 
 class MemoryBackup:
@@ -114,27 +146,21 @@ def test_apply_is_idempotent_and_restore_keeps_unrelated_rules_and_values() -> N
     runner, backup = FakeRunner(), MemoryBackup()
     registry = FakeRegistry(backup)
     old_rules, old_keys, old_values = runner.rules.copy(), registry.keys.copy(), registry.values.copy()
-    blocker = WindowsDohBlocker(runner=runner, backup_store=backup, registry=registry)
+    blocker = WindowsDohBlocker(runner=runner, backup_store=backup, registry=registry, environ={})
 
     blocker.apply(ENDPOINTS)
     blocker.apply(ENDPOINTS)
 
-    assert blocker.status() == DohStatus(
-        8,
-        (
-            "Chrome/DnsOverHttpsMode",
-            "Edge/DnsOverHttpsMode",
-            "Firefox/DNSOverHTTPS/Enabled",
-            "Firefox/DNSOverHTTPS/Locked",
-        ),
-    )
-    assert [registry.values[key] for key in POLICIES] == [("off", 1), ("off", 1), (0, 4), (1, 4)]
-    assert runner.rules - old_rules == {
-        f"OGK block DoH {host} {proto} {port}"
-        for host in ("one.test", "two.test")
-        for proto in ("TCP", "UDP")
-        for port in (443, 853)
+    status = blocker.status()
+    assert status.firewall_rules == 6
+    assert (status.doh_rules, status.dot_rules, status.dns_rules) == (4, 2, 0)
+    assert set(status.browser_policies) == {
+        "/".join((*PureWindowsPath(path).parts[3:], name)) for path, name in POLICY_VALUES
     }
+    assert {key: registry.values[key] for key in POLICY_VALUES} == POLICY_VALUES
+    assert runner.rules - old_rules == {
+        f"OGK block DoH {host} {proto} 443" for host in ("one.test", "two.test") for proto in ("TCP", "UDP")
+    } | {"OGK block DoT TCP 853", "OGK block DoT UDP 853"}
 
     WindowsDohBlocker(runner=runner, backup_store=backup, registry=registry).restore()
     blocker.restore()
@@ -168,8 +194,8 @@ def test_rules_use_exact_powershell_arguments() -> None:
             "|",
             "Where-Object",
             "DisplayName",
-            "-eq",
-            "'OGK block DoH one.test TCP 443'",
+            "-like",
+            "'OGK block *'",
             "|",
             "ForEach-Object",
             "{ Remove-NetFirewallRule -InputObject $_ }",
@@ -210,11 +236,13 @@ def test_restore_keeps_new_unrelated_value_in_created_key(tmp_path: Path) -> Non
     assert FileBackupStore(tmp_path).get("browser_policies") is None
 
 
-def test_duplicate_hosts_keep_all_addresses() -> None:
+def test_duplicate_hosts_keep_all_non_loopback_addresses() -> None:
     runner, backup = FakeRunner(), MemoryBackup()
     blocker = WindowsDohBlocker(runner=runner, backup_store=backup, registry=FakeRegistry(backup))
-    blocker.apply([DohEndpoint("one.test", ("192.0.2.1",)), DohEndpoint("ONE.test", ("2001:db8::1",))])
-    assert blocker.status().firewall_rules == 4
+    blocker.apply(
+        [DohEndpoint("one.test", ("192.0.2.1", "127.0.42.1")), DohEndpoint("ONE.test", ("2001:db8::1", "::1"))]
+    )
+    assert blocker.status().doh_rules == 2
     assert runner.calls[1][-1] == "('192.0.2.1','2001:db8::1')"
 
 
@@ -287,7 +315,7 @@ class FailingRegistry(FakeRegistry):
 
 
 def test_interrupted_registry_writes_are_fully_undone_by_restore() -> None:
-    """The backup of all four values exists before the first write, so a crash at write 3 is recoverable."""
+    """The backup of every value exists before the first write, so a crash at write 3 is recoverable."""
     runner, backup = FakeRunner(), MemoryBackup()
     registry = FailingRegistry(backup, fail_on_write=3)
     old_rules, old_keys, old_values = runner.rules.copy(), registry.keys.copy(), registry.values.copy()
@@ -298,7 +326,7 @@ def test_interrupted_registry_writes_are_fully_undone_by_restore() -> None:
     assert registry.values != old_values  # two policies were written before the failure
     saved = backup.get("browser_policies")
     assert saved is not None
-    assert len(saved["values"]) == len(POLICIES)  # every value was recorded, not only the written ones
+    assert len(saved["values"]) == len(POLICY_VALUES)  # every value was recorded, not only the written ones
 
     blocker.restore()
     assert registry.values == old_values
@@ -357,14 +385,199 @@ def test_real_windows_doh_apply_and_restore(tmp_path: Path) -> None:
         except FileNotFoundError:
             return None
 
-    before = {target: read(*target) for target in POLICIES}
+    before = {target: read(*target) for target in POLICY_VALUES}
     blocker = WindowsDohBlocker(data_dir=tmp_path)
     try:
         blocker.apply(ENDPOINTS)
-        assert blocker.status().firewall_rules == 4 * len(ENDPOINTS)
-        assert [read(*target) for target in POLICIES] == [("off", 1), ("off", 1), (0, 4), (1, 4)]
+        assert blocker.status().doh_rules == 2 * len(ENDPOINTS)
+        # Every value of the table, including the proxy ones that are on by default.
+        assert {target: read(*target) for target in POLICY_VALUES} == POLICY_VALUES
     finally:
         blocker.restore()
 
     assert shell.rows(*rules, "|", "Select-Object", "DisplayName") == []
-    assert {target: read(*target) for target in POLICIES} == before
+    assert {target: read(*target) for target in POLICY_VALUES} == before
+
+
+def test_t081_dns_rules_use_full_paths_and_exclude_loopback() -> None:
+    """Check both installations of one browser and skip a browser whose file is absent.
+
+    Owner: SV-Client · Task: T-081
+    """
+    runner, backup = FakeRunner(), MemoryBackup()
+    blocker = WindowsDohBlocker(
+        runner=runner,
+        backup_store=backup,
+        registry=FakeRegistry(backup),
+        is_file=INSTALLED_PROGRAMS.__contains__,
+        environ={
+            "ProgramFiles": r"D:\Program Files",
+            "ProgramFiles(x86)": r"D:\Program Files (x86)",
+            "SystemRoot": r"E:\Windows",
+        },
+    )
+    blocker.apply(ENDPOINTS)
+    dns = [
+        command
+        for command in runner.calls
+        if command[0] == "New-NetFirewallRule" and command[2].startswith("'OGK block DNS ")
+    ]
+    assert all(command[3:8] == ("-Direction", "Outbound", "-Action", "Block", "-Protocol") for command in dns)
+    assert all(
+        command[9] == "-RemotePort" and command[11:14] == ("-RemoteAddress", LOOPBACK_EXCLUDED, "-Program")
+        for command in dns
+    )
+    assert len(dns) == 2 * len(INSTALLED_PROGRAMS)
+    assert {(command[2], command[8], command[10], command[14]) for command in dns} == {
+        (f"'OGK block DNS {path.name} {protocol} 53'", protocol, "53", f"'{path}'")
+        for path in INSTALLED_PROGRAMS
+        for protocol in ("TCP", "UDP")
+    }
+    assert blocker.status().dns_rules == 16
+
+
+def test_t081_dot_rules_cover_all_programs_and_exclude_loopback() -> None:
+    """Port 853 stays blocked outside loopback even if no listed programs are installed.
+
+    Owner: SV-Client · Task: T-081
+    """
+    runner, backup = FakeRunner(), MemoryBackup()
+    blocker = WindowsDohBlocker(runner=runner, backup_store=backup, registry=FakeRegistry(backup), environ={})
+    blocker.apply(ENDPOINTS)
+    dot = [
+        command
+        for command in runner.calls
+        if command[0] == "New-NetFirewallRule" and command[2].startswith("'OGK block DoT ")
+    ]
+    assert len(dot) == 2
+    assert set(dot) == {
+        (
+            "New-NetFirewallRule",
+            "-DisplayName",
+            f"'OGK block DoT {protocol} 853'",
+            "-Direction",
+            "Outbound",
+            "-Action",
+            "Block",
+            "-Protocol",
+            protocol,
+            "-RemotePort",
+            "853",
+            "-RemoteAddress",
+            LOOPBACK_EXCLUDED,
+        )
+        for protocol in ("TCP", "UDP")
+    }
+
+
+@pytest.mark.parametrize("root", ["relative", r"C:\Bad'; calc; '", "C:\\Bad\nPath"])
+def test_t081_invalid_program_path_never_reaches_powershell(root: str) -> None:
+    runner, backup = FakeRunner(), MemoryBackup()
+    blocker = WindowsDohBlocker(
+        runner=runner,
+        backup_store=backup,
+        registry=FakeRegistry(backup),
+        environ={"ProgramFiles": root},
+        is_file=lambda _path: True,
+    )
+    with pytest.raises(ValueError):
+        blocker.apply(ENDPOINTS)
+    assert runner.calls == []
+    assert backup.get("browser_policies") is None
+
+
+def test_t081_restore_removes_only_the_block_prefix_without_a_backup() -> None:
+    runner = FakeRunner()
+    added = {"OGK block direct DNS", "OGK block DoT TCP 853", "OGK block DNS curl.exe UDP 53"}
+    runner.rules.update(added | {"OGK blocking", "Other OGK block DoH"})
+    blocker = WindowsDohBlocker(runner=runner, backup_store=MemoryBackup())
+    assert blocker.status().firewall_rules == len(added)
+    blocker.restore()
+    assert runner.rules == {"Publisher rule", "OGK allow support", "OGK blocking", "Other OGK block DoH"}
+
+
+@pytest.mark.parametrize("upgrade", [False, True])
+def test_t081_legacy_file_restores_exactly(tmp_path: Path, upgrade: bool) -> None:
+    """Old files lack Brave and proxy entries, so those policies need a fresh snapshot on upgrade.
+
+    Owner: SV-Client · Task: T-081
+    """
+    backup = FileBackupStore(tmp_path)
+    registry, runner = FakeRegistry(backup), FakeRunner()
+    registry.values[CHROME, "BuiltInDnsClientEnabled"] = (1, 4)
+    registry.values[EDGE, "ProxySettings"] = ('{"ProxyMode":"system"}', 1)
+    original_values, original_keys = registry.values.copy(), registry.keys.copy()
+    created_keys = [ROOT + r"\Mozilla", ROOT + r"\Mozilla\Firefox", FIREFOX]
+    legacy_values = dict.fromkeys(f"{path}\\{name}" for path, name in LEGACY_POLICIES)
+    legacy_values[f"{CHROME}\\DnsOverHttpsMode"] = {"value": b"original".hex(), "kind": 3, "binary": True}
+    (tmp_path / "doh_backup.json").write_text(
+        json.dumps({"browser_policies": {"values": legacy_values, "created_keys": created_keys}}), encoding="utf-8"
+    )
+    for key in LEGACY_POLICIES:
+        registry.write(*key, DNS_POLICY_VALUES[key])
+    runner.rules.add("OGK block DoH one.test TCP 853")
+    blocker = WindowsDohBlocker(tmp_path, runner=runner, registry=registry)
+    if upgrade:
+        blocker.apply(ENDPOINTS)
+        assert "OGK block DoH one.test TCP 853" not in runner.rules
+    blocker.restore()
+    assert registry.values == original_values
+    assert registry.keys == original_keys
+    assert runner.rules == {"Publisher rule", "OGK allow support"}
+
+
+def test_t081_allow_proxy_restores_only_previously_managed_values() -> None:
+    """A parent can opt out, edit a proxy, then opt back in without losing the edit.
+
+    Owner: SV-Client · Task: T-081
+    """
+    backup = MemoryBackup()
+    registry = FakeRegistry(backup)
+    original_proxy = ('{"ProxyMode":"system"}', 1)
+    registry.values[CHROME, "ProxySettings"] = original_proxy
+    blocker = WindowsDohBlocker(runner=FakeRunner(), backup_store=backup, registry=registry, environ={})
+    blocker.apply(ENDPOINTS, allow_proxy=True)
+    assert registry.values[CHROME, "ProxySettings"] == original_proxy
+    assert FIREFOX_PROXY not in registry.keys
+
+    blocker.apply(ENDPOINTS)
+    assert registry.values[CHROME, "ProxySettings"] == PROXY_POLICY_VALUES[CHROME, "ProxySettings"]
+    blocker.apply(ENDPOINTS, allow_proxy=True)
+    assert registry.values[CHROME, "ProxySettings"] == original_proxy
+    assert FIREFOX_PROXY not in registry.keys
+    assert all("Proxy" not in name for name in blocker.status().browser_policies)
+
+    edited_proxy = ('{"ProxyMode":"auto_detect"}', 1)
+    registry.values[CHROME, "ProxySettings"] = edited_proxy
+    blocker.apply(ENDPOINTS)
+    blocker.restore()
+    assert registry.values[CHROME, "ProxySettings"] == edited_proxy
+
+
+class IgnoringRegistry(FakeRegistry):
+    """Accept a write but keep the old value, like a policy changed by another provider."""
+
+    def write(self, path: str, name: str, value: RegistryValue) -> None:
+        if (path, name) != (CHROME, "DnsOverHttpsMode"):
+            super().write(path, name, value)
+
+
+def test_t081_policy_values_must_read_back_or_apply_fails(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ogk_agent.service.__main__ import main
+
+    monkeypatch.setenv("PROGRAMDATA", str(tmp_path))
+
+    backup = FileBackupStore(tmp_path)
+    registry = IgnoringRegistry(backup)
+    blocker = WindowsDohBlocker(runner=FakeRunner(), backup_store=backup, registry=registry)
+    code = main(
+        ["ogk-service", "doh-apply"],
+        platform="win32",
+        doh_blocker=blocker,
+        load_doh_endpoints=lambda _folder: ENDPOINTS,
+    )
+    assert code == 1
+    assert capsys.readouterr().err == 'doh_apply_failed\nrun "doh-restore" to undo a partial change\n'
+    assert backup.get("browser_policies") is not None
