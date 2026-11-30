@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: cc58173b44d1ffddb3c0077da09f45792aefe84abb4d67657c75aff12ab66b9c — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: c3d613219c5005d7bd5ad4e2a916d2e4b5f168b16a3e1ca1eb56fd73377c3820 — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -158,7 +158,10 @@ classDiagram
   class Schedule {
     -bytes bits  "336 bit = 42 byte"
     +is_open(weekday, slot) bool
-    +next_change(TrustedTime) datetime
+    +next_change(datetime) Optional~datetime~
+    +with_range(weekday, start_min, end_min, open_) Schedule
+    +open_ranges(weekday) list
+    +copy_day(source, targets) Schedule
   }
   class Rule {
     <<abstract>>
@@ -229,7 +232,7 @@ class Module(ABC):
     async def start(self) -> None: ...  # register subscribers, open sockets…
     @abstractmethod
     async def stop(self) -> None: ...
-    async def health(self) -> HealthReport: ...  # the supervisor calls this every 5 s
+    async def health(self) -> HealthReport: ...  # the supervisor calls this every 2 s (timeout 1 s)
 ```
 
 | Module | Subscribe | Publish |
@@ -248,7 +251,7 @@ The `Supervisor` starts modules in dependency order, calls `health()` periodical
 
 ```mermaid
 flowchart LR
-  Q[DNS query] --> V[ValidateFilter<br/>QDCOUNT=1, valid name] --> N6[NT6AllowFilter<br/>absolute exemption] --> DOH[DoHCanaryFilter<br/>use-application-dns.net → NXDOMAIN] --> SS[SafeSearchRewrite<br/>CNAME forcesafesearch] --> BL[PolicyDomainFilter<br/>suffix trie + category] --> C[CacheFilter<br/>TTL] --> U[UpstreamResolver<br/>UDP→TCP when TC=1]
+  Q[DNS query] --> V[ValidateFilter<br/>QDCOUNT=1, valid name] --> N6[NT6AllowFilter<br/>absolute exemption] --> DOH[DoHCanaryFilter<br/>use-application-dns.net → NXDOMAIN] --> BL[PolicyDomainFilter<br/>suffix trie + category] --> SS[SafeSearchRewrite<br/>CNAME forcesafesearch] --> C[CacheFilter<br/>TTL] --> U[UpstreamResolver<br/>UDP→TCP when TC=1]
 ```
 
 ```python

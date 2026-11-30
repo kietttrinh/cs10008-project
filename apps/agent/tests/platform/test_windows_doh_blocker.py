@@ -1,0 +1,370 @@
+"""Exercise firewall naming and policy restore without touching Windows."""
+
+import json
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+
+import pytest
+from ogk_agent.platform.ports import DohEndpoint, DohStatus
+from ogk_agent.platform.windows.commandrun import CommandResult
+from ogk_agent.platform.windows.firewall import (
+    FileBackupStore,
+    PolicyBackup,
+    RegistryValue,
+    WindowsDohBlocker,
+    _display_name_filter,
+)
+
+ROOT = r"SOFTWARE\Policies"
+CHROME = ROOT + r"\Google\Chrome"
+EDGE = ROOT + r"\Microsoft\Edge"
+FIREFOX = ROOT + r"\Mozilla\Firefox\DNSOverHTTPS"
+POLICIES = (
+    (CHROME, "DnsOverHttpsMode"),
+    (EDGE, "DnsOverHttpsMode"),
+    (FIREFOX, "Enabled"),
+    (FIREFOX, "Locked"),
+)
+ENDPOINTS = (
+    DohEndpoint("one.test", ("192.0.2.1", "2001:db8::53")),
+    DohEndpoint("two.test", ("198.51.100.2",)),
+)
+
+
+class FakeRunner:
+    """Store rules by display name so repeated applies can be checked."""
+
+    def __init__(self) -> None:
+        self.rules = {"Publisher rule", "OGK block direct DNS"}
+        self.calls: list[tuple[str, ...]] = []
+
+    def run(self, args: Sequence[str], *, timeout: float = 20.0) -> CommandResult:
+        command = tuple(args[7:])
+        self.calls.append(command)
+        if command[0] == "New-NetFirewallRule":
+            rule = command[2].strip("'")
+            assert rule not in self.rules
+            self.rules.add(rule)
+        elif "Remove-NetFirewallRule" in " ".join(command):
+            self.rules.difference_update(self.matching(command))
+        else:
+            return CommandResult(0, json.dumps([{"DisplayName": name} for name in self.matching(command)]), "")
+        return CommandResult(0, "", "")
+
+    def matching(self, command: tuple[str, ...]) -> list[str]:
+        """Behave like PowerShell: only -like has wildcards, -eq compares the whole text."""
+        assert command[:5] == ("Get-NetFirewallRule", "|", "Where-Object", "DisplayName", command[4])
+        operator, name = command[4], command[5].strip("'")
+        if operator == "-like":
+            return (
+                [rule for rule in self.rules if rule.startswith(name[:-1])]
+                if name.endswith("*")
+                else [rule for rule in self.rules if rule == name]
+            )
+        assert operator == "-eq"
+        return [rule for rule in self.rules if rule == name]
+
+
+class MemoryBackup:
+    """Keep the first snapshot available across blocker instances."""
+
+    def __init__(self) -> None:
+        self.data: dict[str, PolicyBackup | None] = {}
+
+    def get(self, key: str) -> PolicyBackup | None:
+        return self.data.get(key)
+
+    def put(self, key: str, value: PolicyBackup | None) -> None:
+        self.data[key] = value
+
+
+class FakeRegistry:
+    """Keep key existence separate from values so empty keys can be restored."""
+
+    def __init__(self, backup: MemoryBackup | FileBackupStore) -> None:
+        self.keys = {ROOT, ROOT + r"\Google", CHROME, ROOT + r"\Microsoft", EDGE}
+        self.values: dict[tuple[str, str], RegistryValue] = {
+            (CHROME, "DnsOverHttpsMode"): (b"original", 3),
+            (EDGE, "UnrelatedPolicy"): (42, 4),
+        }
+        self.backup = backup
+
+    def key_exists(self, path: str) -> bool:
+        return path in self.keys
+
+    def read(self, path: str, name: str) -> RegistryValue | None:
+        return self.values.get((path, name))
+
+    def write(self, path: str, name: str, value: RegistryValue) -> None:
+        assert self.backup.get("browser_policies") is not None
+        self.keys.update(path[:index] for index, char in enumerate(path) if char == "\\" and index > len(ROOT))
+        self.keys.add(path)
+        self.values[path, name] = value
+
+    def delete_value(self, path: str, name: str) -> None:
+        self.values.pop((path, name), None)
+
+    def delete_empty_key(self, path: str) -> None:
+        if not any(key == path for key, _ in self.values) and not any(key.startswith(path + "\\") for key in self.keys):
+            self.keys.discard(path)
+
+
+def test_apply_is_idempotent_and_restore_keeps_unrelated_rules_and_values() -> None:
+    runner, backup = FakeRunner(), MemoryBackup()
+    registry = FakeRegistry(backup)
+    old_rules, old_keys, old_values = runner.rules.copy(), registry.keys.copy(), registry.values.copy()
+    blocker = WindowsDohBlocker(runner=runner, backup_store=backup, registry=registry)
+
+    blocker.apply(ENDPOINTS)
+    blocker.apply(ENDPOINTS)
+
+    assert blocker.status() == DohStatus(
+        8,
+        (
+            "Chrome/DnsOverHttpsMode",
+            "Edge/DnsOverHttpsMode",
+            "Firefox/DNSOverHTTPS/Enabled",
+            "Firefox/DNSOverHTTPS/Locked",
+        ),
+    )
+    assert [registry.values[key] for key in POLICIES] == [("off", 1), ("off", 1), (0, 4), (1, 4)]
+    assert runner.rules - old_rules == {
+        f"OGK block DoH {host} {proto} {port}"
+        for host in ("one.test", "two.test")
+        for proto in ("TCP", "UDP")
+        for port in (443, 853)
+    }
+
+    WindowsDohBlocker(runner=runner, backup_store=backup, registry=registry).restore()
+    blocker.restore()
+    assert blocker.status() == DohStatus(0, ())
+    assert runner.rules == old_rules
+    assert registry.values == old_values
+    assert registry.keys == old_keys
+
+
+def test_restore_keeps_an_empty_key_that_existed_before_apply() -> None:
+    """Only keys that apply created may be deleted: an empty key someone else made stays."""
+    runner, backup = FakeRunner(), MemoryBackup()
+    registry = FakeRegistry(backup)
+    registry.keys.add(ROOT + r"\Mozilla")  # exists and is empty before OGK runs
+    old_keys = registry.keys.copy()
+    blocker = WindowsDohBlocker(runner=runner, backup_store=backup, registry=registry)
+    blocker.apply(ENDPOINTS)
+    assert FIREFOX in registry.keys
+    blocker.restore()
+    assert registry.keys == old_keys
+
+
+def test_rules_use_exact_powershell_arguments() -> None:
+    runner, backup = FakeRunner(), MemoryBackup()
+    blocker = WindowsDohBlocker(runner=runner, backup_store=backup, registry=FakeRegistry(backup))
+    blocker.apply(ENDPOINTS)
+
+    assert runner.calls[:2] == [
+        (
+            "Get-NetFirewallRule",
+            "|",
+            "Where-Object",
+            "DisplayName",
+            "-eq",
+            "'OGK block DoH one.test TCP 443'",
+            "|",
+            "ForEach-Object",
+            "{ Remove-NetFirewallRule -InputObject $_ }",
+        ),
+        (
+            "New-NetFirewallRule",
+            "-DisplayName",
+            "'OGK block DoH one.test TCP 443'",
+            "-Direction",
+            "Outbound",
+            "-Action",
+            "Block",
+            "-Protocol",
+            "TCP",
+            "-RemotePort",
+            "443",
+            "-RemoteAddress",
+            "('192.0.2.1','2001:db8::53')",
+        ),
+    ]
+
+
+def test_restore_keeps_new_unrelated_value_in_created_key(tmp_path: Path) -> None:
+    path = tmp_path / "doh_backup.json"
+    backup = FileBackupStore(tmp_path)
+    runner, registry = FakeRunner(), FakeRegistry(backup)
+    WindowsDohBlocker(runner=runner, backup_store=backup, registry=registry).apply(ENDPOINTS)
+    assert path.is_file()
+    assert sorted(tmp_path.iterdir()) == [path]
+    registry.values[FIREFOX, "UnrelatedPolicy"] = (4, 4)
+
+    WindowsDohBlocker(tmp_path, runner=runner, registry=registry).restore()
+
+    assert (FIREFOX, "Enabled") not in registry.values
+    assert registry.values[FIREFOX, "UnrelatedPolicy"] == (4, 4)
+    assert registry.values[CHROME, "DnsOverHttpsMode"] == (b"original", 3)
+    assert FIREFOX in registry.keys
+    assert FileBackupStore(tmp_path).get("browser_policies") is None
+
+
+def test_duplicate_hosts_keep_all_addresses() -> None:
+    runner, backup = FakeRunner(), MemoryBackup()
+    blocker = WindowsDohBlocker(runner=runner, backup_store=backup, registry=FakeRegistry(backup))
+    blocker.apply([DohEndpoint("one.test", ("192.0.2.1",)), DohEndpoint("ONE.test", ("2001:db8::1",))])
+    assert blocker.status().firewall_rules == 4
+    assert runner.calls[1][-1] == "('192.0.2.1','2001:db8::1')"
+
+
+def test_empty_endpoint_address_list_is_rejected_before_changes() -> None:
+    runner = FakeRunner()
+    with pytest.raises(ValueError):
+        WindowsDohBlocker(runner=runner).apply([DohEndpoint("one.test", ())])
+    assert runner.calls == []
+
+
+HOSTILE_NAMES = [
+    "x' ; calc ; '",
+    "name`n",
+    "$(calc)",
+    "a;b",
+    "line\nbreak",
+    "trailing\n",
+    'say "hi"',
+    "",
+    "a" * 129,
+    "caf\u00e9",
+    "star*inside",
+]
+
+
+@pytest.mark.parametrize("name", HOSTILE_NAMES)
+@pytest.mark.parametrize("operator", ["-eq", "-like"])
+def test_display_name_filter_rejects_names_that_could_change_the_command(operator: str, name: str) -> None:
+    with pytest.raises(ValueError):
+        _display_name_filter(operator, name)
+
+
+def test_display_name_filter_accepts_the_names_we_build_and_only_known_operators() -> None:
+    assert _display_name_filter("-eq", "OGK block DoH one.test TCP 443")[-2:] == (
+        "-eq",
+        "'OGK block DoH one.test TCP 443'",
+    )
+    assert _display_name_filter("-like", "OGK block DoH*")[-2:] == ("-like", "'OGK block DoH*'")
+    with pytest.raises(ValueError):
+        _display_name_filter("-eq", "OGK block DoH*")  # a wildcard means nothing with -eq
+    with pytest.raises(ValueError):
+        _display_name_filter("-match", "OGK")
+    with pytest.raises(ValueError):
+        _display_name_filter("-eq; calc", "OGK")
+
+
+def test_a_rule_name_that_is_too_long_is_rejected_before_any_change() -> None:
+    runner, backup = FakeRunner(), MemoryBackup()
+    long_host = ".".join(["a" * 60] * 3)  # a valid host name, but the rule name would pass 128 characters
+    blocker = WindowsDohBlocker(runner=runner, backup_store=backup, registry=FakeRegistry(backup))
+    with pytest.raises(ValueError):
+        blocker.apply([DohEndpoint("one.test", ("192.0.2.1",)), DohEndpoint(long_host, ("192.0.2.2",))])
+    assert runner.calls == []
+    assert backup.get("browser_policies") is None
+
+
+class FailingRegistry(FakeRegistry):
+    """Raise on the Nth write, like a registry that is locked by policy halfway through."""
+
+    def __init__(self, backup: MemoryBackup, *, fail_on_write: int) -> None:
+        super().__init__(backup)
+        self.fail_on_write = fail_on_write
+        self.writes = 0
+
+    def write(self, path: str, name: str, value: RegistryValue) -> None:
+        self.writes += 1
+        if self.writes == self.fail_on_write:
+            raise PermissionError("registry locked")
+        super().write(path, name, value)
+
+
+def test_interrupted_registry_writes_are_fully_undone_by_restore() -> None:
+    """The backup of all four values exists before the first write, so a crash at write 3 is recoverable."""
+    runner, backup = FakeRunner(), MemoryBackup()
+    registry = FailingRegistry(backup, fail_on_write=3)
+    old_rules, old_keys, old_values = runner.rules.copy(), registry.keys.copy(), registry.values.copy()
+    blocker = WindowsDohBlocker(runner=runner, backup_store=backup, registry=registry)
+
+    with pytest.raises(PermissionError):
+        blocker.apply(ENDPOINTS)
+    assert registry.values != old_values  # two policies were written before the failure
+    saved = backup.get("browser_policies")
+    assert saved is not None
+    assert len(saved["values"]) == len(POLICIES)  # every value was recorded, not only the written ones
+
+    blocker.restore()
+    assert registry.values == old_values
+    assert registry.keys == old_keys
+    assert runner.rules == old_rules
+    assert backup.get("browser_policies") is None
+
+
+def test_interrupted_firewall_rules_are_removed_by_restore() -> None:
+    runner, backup = FakeRunner(), MemoryBackup()
+    registry = FakeRegistry(backup)
+    old_rules, old_values = runner.rules.copy(), registry.values.copy()
+    created = 0
+    original_run = runner.run
+
+    def run(args: Sequence[str], *, timeout: float = 20.0) -> CommandResult:
+        nonlocal created
+        if args[7] == "New-NetFirewallRule":
+            created += 1
+            if created == 3:
+                return CommandResult(1, "", "boom")
+        return original_run(args, timeout=timeout)
+
+    runner.run = run  # type: ignore[method-assign]
+    blocker = WindowsDohBlocker(runner=runner, backup_store=backup, registry=registry)
+    with pytest.raises(RuntimeError):
+        blocker.apply(ENDPOINTS)
+    assert len(runner.rules - old_rules) == 2
+    assert registry.values == old_values  # no registry write happens before every rule exists
+
+    blocker.restore()
+    assert runner.rules == old_rules
+    assert registry.values == old_values
+
+
+@pytest.mark.windows
+@pytest.mark.skipif(sys.platform != "win32", reason="needs Windows Firewall and the browser policy registry")
+def test_real_windows_doh_apply_and_restore(tmp_path: Path) -> None:
+    import ctypes
+    import winreg
+
+    from ogk_agent.platform.windows.commandrun import PowerShell
+
+    if not ctypes.windll.shell32.IsUserAnAdmin():
+        pytest.skip("Administrator rights are required to change machine firewall rules and browser policies")
+
+    shell = PowerShell()
+    rules = ("Get-NetFirewallRule", "|", "Where-Object", "DisplayName", "-like", "'OGK*'")
+    if shell.rows(*rules, "|", "Select-Object", "DisplayName"):
+        pytest.skip("Use a clean VM with no existing OGK firewall rules")
+
+    def read(path: str, name: str) -> RegistryValue | None:
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path, 0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+                return winreg.QueryValueEx(key, name)
+        except FileNotFoundError:
+            return None
+
+    before = {target: read(*target) for target in POLICIES}
+    blocker = WindowsDohBlocker(data_dir=tmp_path)
+    try:
+        blocker.apply(ENDPOINTS)
+        assert blocker.status().firewall_rules == 4 * len(ENDPOINTS)
+        assert [read(*target) for target in POLICIES] == [("off", 1), ("off", 1), (0, 4), (1, 4)]
+    finally:
+        blocker.restore()
+
+    assert shell.rows(*rules, "|", "Select-Object", "DisplayName") == []
+    assert {target: read(*target) for target in POLICIES} == before

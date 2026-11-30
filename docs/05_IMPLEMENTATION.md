@@ -381,6 +381,13 @@ class Supervisor:
                 attempt += 1
 ```
 
+**Bản thực tế (T-013).** Mã giả ở trên chỉ minh hoạ ý tưởng; `Supervisor` thật (`ogk_agent/service/supervisor.py`) khác có chủ đích:
+- **Kiểm tra sức khoẻ mỗi 2 s, quá hạn 1 s**, `start()` tối đa 10 s, `stop()` tối đa 3 s (`SupervisorConfig`). Tệ nhất từ lúc module chết đến lúc lệnh khởi động lại được phát là 2 + 1 + 3 = 6 s; lần khởi động lại đầu tiên không chờ. Mục tiêu của PDD (DNS trở lại < 5 s) vì vậy được **đo** trên máy thử, không hứa bằng phép cộng.
+- **Bộ đếm backoff chỉ về 0 sau khi module khoẻ liên tục 30 s** (`stable_after`). Đặt lại ngay sau `start()` (như trên) khiến module khởi động được nhưng chết ở lần kiểm tra đầu cứ khởi động lại ở độ trễ nhỏ nhất mãi mãi. Lần đầu khởi động lại ngay, sau đó 0,5 · 1 · 2 ... tối đa 30 s, cộng nhiễu tới 20 % trước khi chặn trần.
+- **Mỗi module có bộ theo dõi riêng** (chạy ngay sau lần start đầu của module đó), có thời hạn cho `start`, `health`, `stop`; `CancelledError` phát ra từ bên trong lời gọi module được tính là lỗi trừ khi chính Supervisor bị huỷ.
+- **Tắt có điều phối:** huỷ các bộ theo dõi trước, rồi dừng module theo thứ tự ngược lại, mỗi module có thời hạn, nên một `stop()` treo không làm bỏ sót module đứng trước.
+- Agent khởi động **không có module cưỡng chế nào** cho đến khi tray sẵn sàng (NT1); `ServiceHost` không phụ thuộc nền tảng, phần pywin32 chỉ là lớp mỏng trong `platform/windows/`.
+
 ### 4.3 AppGuard — WMI event + SHA-256 có cache
 
 ```python
@@ -441,7 +448,7 @@ Theo dõi adapter mới (cắm USB Wi-Fi, VPN) bằng `NotifyIpInterfaceChange` 
 
 ### 4.5 DnsGuard
 
-Code tham chiếu đã test: [`reference/dnsguard.py`](../reference/dnsguard.py) — UDP + TCP :53, pipeline `Validate → AlwaysAllow(NT6) → DoHCanary → SafeSearch → Policy → Cache → Upstream`, ID/cổng nguồn ngẫu nhiên, EDNS0 1232, TC→TCP, trả 0.0.0.0/`::` TTL 60.
+Code tham chiếu đã test: [`reference/dnsguard.py`](../reference/dnsguard.py) — UDP + TCP :53, pipeline `Validate → AlwaysAllow(NT6) → DoHCanary → Policy → SafeSearch → Cache → Upstream` (luật chặn phải đứng TRƯỚC SafeSearch: nếu không, `www.site` được trả CNAME SafeSearch và lọt qua luật chặn `site`; file tham chiếu vẫn giữ thứ tự cũ), ID/cổng nguồn ngẫu nhiên, EDNS0 1232, TC→TCP, trả 0.0.0.0/`::` TTL 60.
 
 Khởi tạo trong agent:
 
@@ -452,8 +459,8 @@ pipeline = Pipeline(
         ValidateFilter(),
         AlwaysAllowFilter(nt6_allowlist + [settings.server_host]),
         DohCanaryFilter(),
+        PolicyFilter(policy.domain_trie(), on_block=tray_notifier.blocked_domain),  # TRƯỚC SafeSearch
         SafeSearchFilter(upstream),
-        PolicyFilter(policy.domain_trie(), on_block=tray_notifier.blocked_domain),
         CacheFilter(max_items=5000),
     ],
     terminal=upstream,

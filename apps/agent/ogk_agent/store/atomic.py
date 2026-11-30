@@ -1,0 +1,34 @@
+"""Shared helper for atomic file replacement that also works on Windows.
+
+Every file the agent keeps (policy cache, counters, status) is written to a temporary
+file in the same folder and then moved over the real name. On POSIX that move cannot
+fail because of other readers. On Windows it fails with "access denied" while another
+thread or process (a second writer, a reader, an antivirus scan) has the destination
+open or is replacing it at that very moment. This was seen on the Windows 10 test
+machine with two threads saving at once.
+
+Owner: SV-Client · Task: T-010
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from pathlib import Path
+
+
+def replace_with_retry(source: Path, destination: Path, *, attempts: int = 8, pause_s: float = 0.02) -> None:
+    """`os.replace`, retried a few times on `PermissionError`.
+
+    The condition clears within milliseconds, so a short retry is the standard remedy.
+    The last failure is raised, so a real permission problem (a read-only folder) is
+    still reported to the caller.
+    """
+    for attempt in range(attempts):
+        try:
+            os.replace(source, destination)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(pause_s * (attempt + 1))

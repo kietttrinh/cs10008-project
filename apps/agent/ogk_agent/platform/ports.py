@@ -1,0 +1,183 @@
+"""Ports: the small interfaces between agent modules and the operating system.
+
+A module such as AppGuard or DnsConfigModule never calls Windows directly. It talks to
+one of these interfaces, and two implementations exist for each: the real one in
+`platform/windows/` and a fake in `platform/fake/` that tests (and macOS) use. That is
+the Hexagonal rule of `docs/en/02_ARCHITECTURE.md` section 4.6 and the project rule
+"Windows APIs only in `platform/windows/`, always with a fake".
+
+The ports are deliberately thin: they read or change system state and nothing else.
+The decisions (what to block, when to back up, when to restore) stay in the modules,
+where they can be tested on any machine.
+
+Owner: SV-Client · Tasks: T-030, T-031, T-052
+"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal, Protocol
+
+# ---------------------------------------------------------------- processes (T-030)
+
+
+@dataclass(frozen=True, slots=True)
+class ProcessStart:
+    """A process that has just started (or is running now).
+
+    `name` is the executable FILE NAME only, never a path or a command line (NT2).
+    `create_time` (seconds, from the OS) together with `pid` identifies the process:
+    Windows reuses PIDs, so a kill must always check both.
+
+    `session_id` (the Windows session the process runs in) and `user` (its owner, as the OS
+    prints it, for example `DOMAIN\\kid` or `NT AUTHORITY\\SYSTEM`) tell AppGuard WHOSE process
+    this is. Both are optional: None means "could not be read" and the guard then leaves the
+    process alone. The user name is never logged or sent anywhere (NT2).
+    """
+
+    pid: int
+    name: str
+    create_time: float
+    session_id: int | None = None
+    user: str | None = None
+
+
+class ProcessMonitor(Protocol):
+    """Reports process starts and can end a process safely.
+
+    `kind` is `"wmi"` (event driven, preferred), `"poll"` (diff every 2 s, fallback) or
+    `"fake"`. The module reports it as health detail `monitor=<kind>`.
+    """
+
+    kind: str
+
+    async def start(self) -> None:
+        """Begin watching. Raise if the monitor cannot work (the Supervisor then restarts it)."""
+
+    async def stop(self) -> None:
+        """Stop watching and release OS resources. Idempotent."""
+
+    def events(self) -> AsyncIterator[ProcessStart]:
+        """Yield each new process. Ends when the monitor stops."""
+
+    def running(self) -> list[ProcessStart]:
+        """Processes alive now (used to scan once when a policy or budget changes)."""
+
+    def exe_path(self, pid: int, create_time: float) -> Path | None:
+        """Full image path, or None if the process is gone, is not the same process
+        (create time differs) or cannot be read."""
+
+    def terminate(self, pid: int, create_time: float) -> bool:
+        """End the process only if `pid` still has this `create_time`. True if it ended."""
+
+    def healthy(self) -> bool:
+        """False when the watching thread or subscription has died."""
+
+
+class ProcessHandleError(Exception):
+    """A process handle could not be opened, queried or used (gone, access denied ...)."""
+
+
+class ProcessHandleApi(Protocol):
+    """Thin view of the Windows process-handle calls used to end a process safely.
+
+    A handle is bound to ONE process from the moment it is opened, so checking the creation
+    time on the handle and then ending that same handle leaves no window for PID reuse.
+    Every method raises `ProcessHandleError` on failure.
+    """
+
+    def open(self, pid: int) -> object:
+        """Open the process for ending and for reading its creation time."""
+
+    def creation_time(self, handle: object) -> float:
+        """Creation time of the process behind the handle, in epoch seconds."""
+
+    def terminate(self, handle: object) -> None:
+        """End the process behind the handle."""
+
+    def close(self, handle: object) -> None:
+        """Release the handle."""
+
+
+# ---------------------------------------------------------------- DNS settings (T-031)
+
+
+@dataclass(frozen=True, slots=True)
+class AdapterDns:
+    """DNS client settings of one network adapter for one IP family."""
+
+    index: int  # interface index (an int, never interpolated into a command as text)
+    alias: str  # display name, for logs at DEBUG only
+    family: Literal["ipv4", "ipv6"]
+    up: bool
+    dhcp: bool  # True: servers come from DHCP; False: set by hand
+    servers: tuple[str, ...]
+
+
+class SystemDnsConfigurator(Protocol):
+    """Reads and writes the DNS client settings of the machine. No policy inside."""
+
+    def adapters(self) -> list[AdapterDns]:
+        """Every adapter and family, with its CURRENT settings."""
+
+    def set_servers(self, index: int, family: Literal["ipv4", "ipv6"], servers: tuple[str, ...]) -> None:
+        """Set a static server list on one adapter and family."""
+
+    def reset_to_dhcp(self, index: int, family: Literal["ipv4", "ipv6"]) -> None:
+        """Give the adapter back to DHCP for this family."""
+
+    def dhcp_upstreams(self) -> list[str]:
+        """DNS servers learned from DHCP (never loopback), IPv4 first."""
+
+    def default_gateways(self) -> list[str]:
+        """Default gateway addresses, the last-resort upstream."""
+
+    def flush(self) -> None:
+        """Flush the Windows DNS client cache."""
+
+
+# ---------------------------------------------------------------- DoH blocking (T-052)
+
+
+@dataclass(frozen=True, slots=True)
+class DohEndpoint:
+    """A known DNS-over-HTTPS provider: its host name and its addresses."""
+
+    host: str
+    ips: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class DohStatus:
+    firewall_rules: int  # rules whose name starts with "OGK "
+    browser_policies: tuple[str, ...]  # names of the registry values OGK has set
+
+
+class DohBlocker(Protocol):
+    """Closes the DNS-over-HTTPS side doors. Everything OGK creates is named `OGK ...`."""
+
+    def apply(self, endpoints: Sequence[DohEndpoint]) -> None:
+        """Create the firewall rules and the browser policies. Idempotent."""
+
+    def restore(self) -> None:
+        """Remove ONLY what `apply` created and put back the values that existed before."""
+
+    def status(self) -> DohStatus: ...
+
+
+# ---------------------------------------------------------------- port 53 owner (T-031)
+
+
+@dataclass(frozen=True, slots=True)
+class PortOwner:
+    protocol: Literal["udp", "tcp"]
+    pid: int | None
+    process: str | None  # image name only
+    service: str | None  # Windows service name when the process hosts one
+
+
+class PortOwnerProbe(Protocol):
+    def owners_of(self, port: int) -> list[PortOwner]:
+        """Who listens on this local port (both protocols). Empty list: nobody."""

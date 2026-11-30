@@ -21,6 +21,12 @@
   "blocked.app.title": "{subject} is paused",
   "blocked.domain.title": "{subject} is blocked",
   "reason.category_blocked": "This site is in the {category} group. Rule set by {set_by}.",
+  "reason.app_blocked": "A rule set by {set_by} blocks this app.",
+  "reason.app_allowed": "A rule set by {set_by} allows this app.",
+  "reason.domain_blocked": "A rule set by {set_by} blocks this site.",
+  "reason.domain_allowed": "A rule set by {set_by} allows this site.",
+  "reason.budget_limited": "Time for {category} is limited by a rule set by {set_by}.",
+  "reason.no_rule": "No specific rule applies here.",
   "reason.budget_exhausted": {
     "one": "{category} has used its {count} minute today. Rule set by {set_by}.",
     "other": "{category} has used all {count} minutes today. Rule set by {set_by}."
@@ -40,5 +46,7 @@
   },
   "dash.confirm.visible_to_child": "Your child will see this change in the log.",
   "dash.confirm.lock": "Lock {name}'s computer now?",
-  "common.loading": "Loading…"
+  "common.loading": "Loading…",
+  "service.display_name": "OGK – Computer-time management support (publicly visible)",
+  "service.description": "Applies the rules set by the parents. The tray icon is always visible. See C:\\ProgramData\\OGK\\README.txt"
 }

@@ -1,0 +1,425 @@
+"""Exercise adapter changes and recovery without touching the host's DNS."""
+
+import asyncio
+import json
+import threading
+from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from pathlib import Path
+from threading import Barrier
+
+import pytest
+from ogk_agent.modules import dns_config
+from ogk_agent.modules.base import HealthReport
+from ogk_agent.modules.dns_config import DnsBackup, DnsBackupError, DnsConfigModule, restore_adapters, select_upstreams
+from ogk_agent.platform.fake.dns_config import FakeDnsConfigurator
+from ogk_agent.platform.ports import AdapterDns
+from ogk_agent.service.event_bus import EventBus
+
+from apps.agent.tests.service.test_dns_guard_module import make_ctx
+
+DHCP = AdapterDns(1, "LAN", "ipv4", True, True, ("192.0.2.53",))
+STATIC = AdapterDns(2, "Wi-Fi", "ipv4", True, False, ("198.51.100.53",))
+IPV6 = AdapterDns(1, "LAN", "ipv6", True, False, ("2001:db8::53",))
+LOOPBACK = ("127.0.0.1",)
+HEALTHY = HealthReport(True)
+
+
+def module_for(
+    path: Path,
+    configurator: FakeDnsConfigurator,
+    *,
+    health: HealthReport = HEALTHY,
+    set_upstream: Callable[[list[str]], None] = lambda _servers: None,
+    wait_interval: Callable[[float], Awaitable[None]] = asyncio.sleep,
+) -> DnsConfigModule:
+    async def guard_health() -> HealthReport:
+        return health
+
+    return DnsConfigModule(
+        EventBus(),
+        make_ctx(path),
+        configurator=configurator,
+        backup=DnsBackup(path / "dns_backup.json"),
+        guard_health=guard_health,
+        upstream_setter=set_upstream,
+        wait_interval=wait_interval,
+    )
+
+
+async def test_f2_3_no_apply_before_guard_healthy(tmp_path: Path) -> None:
+    fake = FakeDnsConfigurator([DHCP])
+    upstream: list[list[str]] = []
+    module = module_for(tmp_path, fake, health=HealthReport(False, "not_serving"), set_upstream=upstream.append)
+    await module.start()
+    try:
+        assert not fake.calls
+        assert not upstream
+        assert not (tmp_path / "dns_backup.json").exists()
+    finally:
+        await module.stop()
+
+
+async def test_f2_3_backup_written_once(tmp_path: Path) -> None:
+    fake = FakeDnsConfigurator([DHCP])
+    module = module_for(tmp_path, fake)
+    await module.reconcile_once()
+    path = tmp_path / "dns_backup.json"
+    first = path.read_bytes()
+    assert json.loads(first) == [
+        {"index": 1, "alias": "LAN", "family": "ipv4", "dhcp": True, "servers": ["192.0.2.53"]},
+    ]
+    assert ("set_servers", 1, "ipv4", LOOPBACK) in fake.calls
+    fake.calls.clear()
+    await module.reconcile_once()
+    assert path.read_bytes() == first
+    assert all(call[0] not in ("set_servers", "flush") for call in fake.calls)
+
+
+async def test_corrupt_backup_is_reported_and_preserved(tmp_path: Path) -> None:
+    path = tmp_path / "dns_backup.json"
+    path.write_bytes(b"[{}]")
+    fake = FakeDnsConfigurator([DHCP])
+    with pytest.raises(DnsBackupError, match="dns_backup_corrupt"):
+        await module_for(tmp_path, fake).reconcile_once()
+    assert path.read_bytes() == b"[{}]"
+    assert fake.adapters() == [DHCP]
+    assert all(call[0] != "flush" for call in fake.calls)
+
+
+def test_backup_publishes_one_complete_snapshot_with_two_writers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backup = DnsBackup(tmp_path / "dns_backup.json")
+    ready = Barrier(2)
+    replace_file = dns_config.replace_with_retry
+
+    def stage(source: Path, destination: Path) -> None:
+        replace_file(source, destination)
+        ready.wait(timeout=2)
+
+    monkeypatch.setattr(dns_config, "replace_with_retry", stage)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(backup.save_if_absent, [DHCP])
+        second = pool.submit(backup.save_if_absent, [STATIC])
+        first.result(timeout=3)
+        second.result(timeout=3)
+    assert [entry["index"] for entry in json.loads(backup.path.read_bytes())] in ([1], [2])
+
+
+@pytest.mark.parametrize("has_ipv6", [False, True])
+async def test_f2_3_ipv6_only_when_machine_has_ipv6(tmp_path: Path, has_ipv6: bool) -> None:
+    fake = FakeDnsConfigurator([DHCP, IPV6] if has_ipv6 else [DHCP])
+    module = module_for(tmp_path, fake, health=HealthReport(True, detail="ipv6_unavailable"))
+    await module.reconcile_once()
+    expected = [("set_servers", 1, "ipv4", LOOPBACK)]
+    if has_ipv6:
+        expected.append(("set_servers", 1, "ipv6", ("::1",)))
+    assert [call for call in fake.calls if call[0] == "set_servers"] == expected
+    assert fake.calls.count(("flush",)) == 1
+    assert (await module.health()).ok
+
+
+def test_f2_3_upstream_excludes_loopback() -> None:
+    fake = FakeDnsConfigurator(
+        upstreams=["127.0.0.9", "::1", "::ffff:127.0.0.1", "2001:db8:0::2", "192.0.2.53", "192.0.2.53"],
+        gateways=["::1", "192.0.2.1"],
+    )
+    assert select_upstreams(fake, ["2001:db8::2"]) == ["192.0.2.53"]
+    assert ("default_gateways",) not in fake.calls
+    fake.upstreams = ["127.0.0.1"]
+    assert select_upstreams(fake, []) == ["192.0.2.1"]
+    assert select_upstreams(fake, ["192.0.2.1"]) == []
+
+
+async def test_f2_3_reapply_restores_loopback(tmp_path: Path) -> None:
+    entered: asyncio.Queue[float] = asyncio.Queue()
+    advance = asyncio.Event()
+
+    async def wait_interval(seconds: float) -> None:
+        entered.put_nowait(seconds)
+        await advance.wait()
+        advance.clear()
+
+    fake = FakeDnsConfigurator([DHCP], upstreams=["192.0.2.53"])
+    upstream: list[list[str]] = []
+    module = module_for(tmp_path, fake, wait_interval=wait_interval, set_upstream=upstream.append)
+    await module.start()
+    try:
+        assert await asyncio.wait_for(entered.get(), 1) == 30
+        fake.reset_to_dhcp(1, "ipv4")
+        fake.add_adapter(STATIC)
+        fake.upstreams = ["198.51.100.53"]
+        advance.set()
+        assert await asyncio.wait_for(entered.get(), 1) == 30
+        assert [adapter.servers for adapter in fake.adapters()] == [LOOPBACK, LOOPBACK]
+        assert (await module.health()).ok
+        assert upstream == [["192.0.2.53"], ["198.51.100.53"]]
+        assert fake.calls.count(("flush",)) == 2
+        # The adapter that appeared later is backed up too, with its ORIGINAL settings.
+        saved = json.loads((tmp_path / "dns_backup.json").read_bytes())
+        assert [(entry["index"], entry["servers"]) for entry in saved] == [(1, ["192.0.2.53"]), (2, ["198.51.100.53"])]
+    finally:
+        await module.stop()
+
+
+async def test_f2_3_restore_from_backup_dhcp_and_static(tmp_path: Path) -> None:
+    absent = replace(STATIC, index=3, alias="Removed")
+    path = tmp_path / "dns_backup.json"
+    DnsBackup(path).save_if_absent([DHCP, STATIC, absent])
+    fake = FakeDnsConfigurator([DHCP, STATIC])
+    fake.set_servers(1, "ipv4", LOOPBACK)
+    fake.set_servers(2, "ipv4", LOOPBACK)
+    fake.calls.clear()
+    assert module_for(tmp_path, fake).restore() == 2
+    assert fake.calls == [
+        ("adapters",),
+        ("reset_to_dhcp", 1, "ipv4"),
+        ("set_servers", 2, "ipv4", STATIC.servers),
+        ("flush",),
+    ]
+    assert fake.adapters() == [DHCP, STATIC]
+    assert path.exists()
+
+
+async def test_f2_3_restore_resets_an_adapter_that_had_no_dns_configured(tmp_path: Path) -> None:
+    """Found on a real Windows machine: an adapter set by hand to an EMPTY list (a VPN adapter) was skipped.
+
+    Skipping left it on 127.0.0.1 after "restore" with no guard behind it. Empty means "nothing
+    configured", which is what a reset gives back.
+    """
+    empty = replace(STATIC, index=5, alias="Virtual", servers=())
+    DnsBackup(tmp_path / "dns_backup.json").save_if_absent([empty])
+    fake = FakeDnsConfigurator([empty])
+    fake.set_servers(5, "ipv4", LOOPBACK)
+    fake.calls.clear()
+    assert module_for(tmp_path, fake).restore() == 1
+    assert ("reset_to_dhcp", 5, "ipv4") in fake.calls
+    assert fake.adapters()[0].servers != LOOPBACK
+
+
+async def test_f2_3_stop_does_not_restore(tmp_path: Path) -> None:
+    fake = FakeDnsConfigurator([DHCP])
+    module = module_for(tmp_path, fake)
+    await module.start()
+    await module.wait_first_pass()  # the adapters are on loopback now
+    await module.stop()
+    await module.stop()
+    assert fake.adapters()[0].servers == LOOPBACK
+    assert ("reset_to_dhcp", 1, "ipv4") not in fake.calls
+
+
+async def test_f2_3_down_adapter_untouched(tmp_path: Path) -> None:
+    down = replace(STATIC, up=False, servers=())
+    fake = FakeDnsConfigurator([DHCP, down])
+    module = module_for(tmp_path, fake)
+    await module.reconcile_once()
+    assert fake.adapters()[1] == down
+    assert (await module.health()).ok
+    assert not any(call[:2] == ("set_servers", 2) for call in fake.calls)
+
+
+def saved_file(path: Path) -> list[dict[str, object]]:
+    return json.loads((path / "dns_backup.json").read_bytes())
+
+
+@pytest.mark.parametrize(
+    ("family", "servers"),
+    [
+        ("ipv4", ("127.0.0.1",)),
+        ("ipv4", ("127.0.0.53",)),
+        ("ipv6", ("::1",)),
+        ("ipv6", ("::ffff:127.0.0.1",)),
+        ("ipv4", ("127.0.0.1", "::1")),
+    ],
+)
+def test_f2_3_backup_never_stores_loopback_as_the_original(
+    tmp_path: Path, family: str, servers: tuple[str, ...]
+) -> None:
+    """An adapter already on loopback must come back from DHCP, never go back to loopback."""
+    poisoned = AdapterDns(4, "Left on loopback", family, True, False, servers)  # type: ignore[arg-type]
+    DnsBackup(tmp_path / "dns_backup.json").save_if_absent([poisoned])
+    assert saved_file(tmp_path) == [
+        {"index": 4, "alias": "Left on loopback", "family": family, "dhcp": True, "servers": []}
+    ]
+
+
+def test_f2_3_backup_keeps_real_servers_next_to_a_loopback_one(tmp_path: Path) -> None:
+    mixed = AdapterDns(4, "Mixed", "ipv4", True, False, ("127.0.0.1", "198.51.100.53"))
+    DnsBackup(tmp_path / "dns_backup.json").save_if_absent([mixed])
+    assert saved_file(tmp_path)[0]["servers"] == ["198.51.100.53"]
+    assert saved_file(tmp_path)[0]["dhcp"] is False
+
+
+def test_f2_3_restore_resets_a_poisoned_backup_entry_instead_of_setting_loopback(tmp_path: Path) -> None:
+    """A backup file written by an older build may already hold loopback: do not copy it back."""
+    path = tmp_path / "dns_backup.json"
+    path.write_text(
+        '[{"index":1,"alias":"LAN","family":"ipv4","dhcp":false,"servers":["127.0.0.1"]},'
+        '{"index":1,"alias":"LAN","family":"ipv6","dhcp":false,"servers":["::1"]}]',
+        encoding="utf-8",
+    )
+    fake = FakeDnsConfigurator([DHCP, replace(IPV6, servers=("::1",))])
+    fake.set_servers(1, "ipv4", LOOPBACK)
+    fake.calls.clear()
+    assert restore_adapters(fake, DnsBackup(path)) == 2
+    assert not [call for call in fake.calls if call[0] == "set_servers"]
+    assert ("reset_to_dhcp", 1, "ipv4") in fake.calls
+    assert ("reset_to_dhcp", 1, "ipv6") in fake.calls
+    assert all(adapter.servers not in (LOOPBACK, ("::1",)) for adapter in fake.adapters())
+
+
+def test_f2_3_add_missing_appends_only_new_adapters_and_never_edits_old_ones(tmp_path: Path) -> None:
+    backup = DnsBackup(tmp_path / "dns_backup.json")
+    backup.save_if_absent([DHCP])
+    first = saved_file(tmp_path)
+    changed_dhcp = replace(DHCP, dhcp=False, servers=("127.0.0.1",))  # same key, different content
+    assert backup.add_missing([changed_dhcp, STATIC]) == 1
+    assert saved_file(tmp_path) == [
+        *first,
+        {"index": 2, "alias": "Wi-Fi", "family": "ipv4", "dhcp": False, "servers": ["198.51.100.53"]},
+    ]
+    before = backup.path.read_bytes()
+    assert backup.add_missing([DHCP, STATIC]) == 0
+    assert backup.path.read_bytes() == before
+
+
+def test_f2_3_add_missing_applies_the_loopback_rule(tmp_path: Path) -> None:
+    backup = DnsBackup(tmp_path / "dns_backup.json")
+    backup.save_if_absent([DHCP])
+    backup.add_missing([replace(STATIC, servers=("127.0.0.1",))])
+    assert saved_file(tmp_path)[1]["dhcp"] is True
+    assert saved_file(tmp_path)[1]["servers"] == []
+
+
+def test_f2_3_add_missing_refuses_a_corrupt_file_and_leaves_it_alone(tmp_path: Path) -> None:
+    path = tmp_path / "dns_backup.json"
+    path.write_bytes(b"[{}]")
+    with pytest.raises(DnsBackupError, match="dns_backup_corrupt"):
+        DnsBackup(path).add_missing([STATIC])
+    assert path.read_bytes() == b"[{}]"
+
+
+def test_f2_3_add_missing_keeps_the_old_file_when_the_write_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backup = DnsBackup(tmp_path / "dns_backup.json")
+    backup.save_if_absent([DHCP])
+    before = backup.path.read_bytes()
+
+    def fail(_source: Path, _destination: Path) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(dns_config, "replace_with_retry", fail)
+    with pytest.raises(OSError, match="disk full"):
+        backup.add_missing([STATIC])
+    assert backup.path.read_bytes() == before
+    assert [item.name for item in tmp_path.iterdir()] == ["dns_backup.json"]
+
+
+async def test_f2_3_adapter_added_later_is_backed_up_with_its_original_settings_and_restored(tmp_path: Path) -> None:
+    """A VPN or USB adapter that appears after the first snapshot must not stay on loopback forever."""
+    fake = FakeDnsConfigurator([DHCP])
+    module = module_for(tmp_path, fake)
+    await module.reconcile_once()
+    vpn = AdapterDns(9, "VPN", "ipv4", True, False, ("203.0.113.9",))
+    fake.add_adapter(vpn)
+    await module.reconcile_once()
+    assert fake.adapters()[1].servers == LOOPBACK
+    assert [(e["index"], e["servers"]) for e in saved_file(tmp_path)] == [(1, ["192.0.2.53"]), (9, ["203.0.113.9"])]
+    assert module.restore() == 2
+    assert fake.adapters() == [DHCP, vpn]
+
+
+async def test_f2_3_adapter_already_in_the_backup_is_not_touched_again(tmp_path: Path) -> None:
+    fake = FakeDnsConfigurator([DHCP])
+    module = module_for(tmp_path, fake)
+    await module.reconcile_once()
+    first = (tmp_path / "dns_backup.json").read_bytes()
+    fake.reset_to_dhcp(1, "ipv4")  # a DHCP renewal puts the adapter back on a changed lease
+    fake.add_adapter(replace(DHCP, servers=("192.0.2.99",)))
+    await module.reconcile_once()
+    assert (tmp_path / "dns_backup.json").read_bytes() == first
+
+
+async def test_health_never_asks_the_operating_system(tmp_path: Path) -> None:
+    """On Windows every adapter query is a PowerShell call of several seconds; the Supervisor allows 1 s.
+
+    Found on the Windows 10 machine: a health check that queried the adapters timed out every
+    time and the Supervisor restarted the module in a loop. Health must only read what the
+    last pass already learned.
+    """
+    fake = FakeDnsConfigurator([DHCP])
+    module = module_for(tmp_path, fake)
+    await module.start()
+    await module.wait_first_pass()
+    fake.calls.clear()
+    assert (await module.health()).ok
+    assert fake.calls == []
+    await module.stop()
+
+
+async def test_start_does_not_wait_for_the_first_adapter_pass(tmp_path: Path) -> None:
+    """The first pass takes seconds on Windows; start() must return at once so startup stays short."""
+    release = threading.Event()
+
+    class SlowConfigurator(FakeDnsConfigurator):
+        def adapters(self):  # type: ignore[no-untyped-def]
+            release.wait(5)
+            return super().adapters()
+
+    module = module_for(tmp_path, SlowConfigurator([DHCP]))
+    await asyncio.wait_for(module.start(), 1)
+    release.set()
+    await asyncio.wait_for(module.wait_first_pass(), 5)
+    await module.stop()
+
+
+async def test_a_failed_pass_is_reported_by_health_and_retried(tmp_path: Path) -> None:
+    """A transient failure of one pass must not end the loop: the next pass tries again."""
+    attempts: list[int] = []
+
+    class Flaky(FakeDnsConfigurator):
+        def set_servers(self, index, family, servers):  # type: ignore[no-untyped-def]
+            attempts.append(index)
+            if len(attempts) == 1:
+                raise OSError("transient")
+            super().set_servers(index, family, servers)
+
+    advance = asyncio.Event()
+
+    async def wait_interval(_seconds: float) -> None:
+        await advance.wait()
+        advance.clear()
+
+    module = module_for(tmp_path, Flaky([DHCP]), wait_interval=wait_interval)
+    await module.start()
+    await module.wait_first_pass()
+    assert (await module.health()).code == "adapter_drift"
+    advance.set()
+    for _ in range(100):
+        if (await module.health()).ok:
+            break
+        await asyncio.sleep(0.01)
+    assert (await module.health()).ok
+    await module.stop()
+
+
+async def test_health_is_ok_while_the_first_pass_is_still_running(tmp_path: Path) -> None:
+    """A pass that is working on the adapters is not drift: the Supervisor must not restart the module for it."""
+    release = threading.Event()
+
+    class SlowWrite(FakeDnsConfigurator):
+        def set_servers(self, index, family, servers):  # type: ignore[no-untyped-def]
+            release.wait(5)
+            super().set_servers(index, family, servers)
+
+    module = module_for(tmp_path, SlowWrite([DHCP]))
+    await module.start()
+    await asyncio.sleep(0.2)  # the pass is inside the slow write now
+    assert (await module.health()).ok
+    release.set()
+    await asyncio.wait_for(module.wait_first_pass(), 5)
+    assert (await module.health()).ok
+    await module.stop()
