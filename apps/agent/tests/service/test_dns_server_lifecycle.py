@@ -56,6 +56,14 @@ def assert_tcp_port_free(port: int) -> None:
         s.bind((HOST, port))
 
 
+def tcp_port_is_free(port: int) -> bool:
+    try:
+        assert_tcp_port_free(port)
+    except OSError:
+        return False
+    return True
+
+
 @pytest.fixture
 def busy_tcp_port() -> Iterator[int]:
     """A TCP port held by a plain socket, to make DnsServer's TCP bind fail."""
@@ -88,11 +96,15 @@ async def test_f2_3_cancelled_start_releases_sockets(monkeypatch: pytest.MonkeyP
     await asyncio.sleep(0)
     port = srv.port
     assert port != 0  # port 0 was replaced by the real UDP port
+    # The OS chose this number for UDP only, and the server's TCP bind is faked above, so a TCP socket
+    # holding it now belongs to somebody else (seen once on a busy machine).
+    tcp_was_free = tcp_port_is_free(port)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
     assert_udp_port_free(port)
-    assert_tcp_port_free(port)
+    if tcp_was_free:
+        assert_tcp_port_free(port)
 
 
 async def test_f2_3_aclose_with_idle_tcp_client_returns() -> None:
