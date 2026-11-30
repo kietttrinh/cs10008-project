@@ -14,6 +14,8 @@ import ipaddress
 from collections import Counter
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[4]
 TEST_DOMAINS_CSV = ROOT / "data" / "test_domains.csv"
 DOH_ENDPOINTS_CSV = ROOT / "data" / "doh_endpoints.csv"
@@ -114,3 +116,24 @@ def test_doh_endpoints_csv_header_and_ip_addresses() -> None:
 
     for host, versions in families_by_host.items():
         assert versions == {4, 6}, f"{host} must have both IPv4 and IPv6 addresses, got {versions}"
+
+
+@pytest.mark.parametrize(
+    ("host", "address"),
+    [
+        ("cloudflare-dns.com", "104.16.248.249"),
+        ("cloudflare-dns.com", "104.16.249.249"),
+        ("cloudflare-dns.com", "2606:4700::6810:f8f9"),
+        ("cloudflare-dns.com", "2606:4700::6810:f9f9"),
+        ("doh.opendns.com", "146.112.41.2"),
+        ("doh.opendns.com", "2620:119:fc::2"),
+    ],
+)
+def test_f2_6_doh_list_covers_the_addresses_the_provider_names_resolve_to(host: str, address: str) -> None:
+    """The well-known resolver addresses are not the ones a DoH client connects to for these two names.
+
+    Measured on the Windows test machine: with only 1.1.1.1 listed, DoH through cloudflare-dns.com still worked.
+    """
+    with DOH_ENDPOINTS_CSV.open(encoding="utf-8", newline="") as handle:
+        rows = [row for row in csv.reader(handle) if row and not row[0].startswith("#")]
+    assert [host, address] in [row[:2] for row in rows[1:]]
