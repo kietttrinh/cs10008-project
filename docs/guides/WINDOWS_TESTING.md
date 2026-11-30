@@ -73,6 +73,42 @@ Usual holders: Internet Connection Sharing (`SharedAccess`), Hyper-V/WSL host ne
 
 Observed on the test machine (Windows 10, Python 3.12): with the guard running, `netstat` shows one process listening on `127.0.0.1:53` and `[::1]:53` for both UDP and TCP, queries are answered on both families over both transports, and after `stop()` nothing listens. While the guard holds the port, a second socket (plain, `SO_REUSEADDR` or `SO_EXCLUSIVEADDRUSE`) is refused on UDP and TCP, so another local process cannot co-bind and take over DNS. Connections left in `TIME_WAIT` after TCP queries do not stop a restart, because the server sets `SO_REUSEADDR` (a plain test socket on POSIX must set it too; on Windows that option has a different meaning and is not used).
 
+### T-052 DoH blocking (`doh-apply`, `doh-restore`)
+
+Use a disposable test VM: the commands add Windows Firewall rules and machine-wide browser policies, and the running agent points the adapters' DNS at itself. Use **elevated** PowerShell windows (Run as administrator), from the repository folder, after `uv sync --all-packages --python 3.12`. `doh-apply` saves the earlier policy values in `%ProgramData%\OGK\doh_backup.json`, so run it and `doh-restore` with the same `$env:ProgramData` (do not reuse a window in which another test changed it).
+
+1. In a first window start the agent with the test tray and leave it open. At the VM console no extra setting is needed; over Remote Desktop, set `$env:OGK_DEV_ANY_SESSION = "1"` first. Expect the `DEV TRAY STAND-IN` banner.
+
+   ```powershell
+   .\.venv\Scripts\python.exe -m ogk_agent.service debug --dev-tray
+   ```
+
+2. In a second window set the firewall rules and browser policies. Expected output: `rules=20 policies=4` (five hosts, TCP and UDP, ports 443 and 853; Chrome, Edge and two Firefox values).
+
+   ```powershell
+   .\.venv\Scripts\python.exe -I -m ogk_agent.service doh-apply
+   ```
+
+3. Check the result:
+
+   ```powershell
+   Get-NetFirewallRule -DisplayName "OGK*" | Format-Table DisplayName, Enabled, Action
+   Resolve-DnsName dns.google -Server 127.0.0.1
+   ```
+
+   The query answers `0.0.0.0` (and `::` for AAAA) while the tray stand-in is connected and a policy is active (`policy_activated` in `%ProgramData%\OGK\logs\agent.log`). With the NT1 gate closed the guard only forwards. In Edge open `edge://policy` and select **Reload policies**: `DnsOverHttpsMode` is `off`. `apps\agent\devkit\doh_check.ps1` repeats these checks and adds the `curl.exe --doh-url` probe.
+
+4. Undo, then check again. Expected output: `restored=20`; `Get-NetFirewallRule -DisplayName "OGK*"` returns nothing; after **Reload policies**, `edge://policy` shows what it showed before step 2.
+
+   ```powershell
+   .\.venv\Scripts\python.exe -I -m ogk_agent.service doh-restore
+   Get-NetFirewallRule -DisplayName "OGK*"
+   ```
+
+   If `doh-apply` prints `doh_apply_failed`, run `doh-restore` before trying again.
+
+5. Stop the agent with Ctrl+C, then give the adapters their DNS settings back with `.\.venv\Scripts\python.exe -I -m ogk_agent.service dns-restore`.
+
 ### T-010 policy core
 
 1. From the repository folder in PowerShell, prepare the venv and check that it can load the policy time zone.

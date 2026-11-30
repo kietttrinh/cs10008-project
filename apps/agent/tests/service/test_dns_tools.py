@@ -10,7 +10,7 @@ from ogk_agent.platform.fake.diagnose import FakePortOwnerProbe
 from ogk_agent.platform.fake.dns_config import FakeDnsConfigurator
 from ogk_agent.platform.fake.firewall import FakeDohBlocker
 from ogk_agent.platform.fake.service_entry import FakeServiceEntry
-from ogk_agent.platform.ports import AdapterDns, DohEndpoint, PortOwner
+from ogk_agent.platform.ports import AdapterDns, DohEndpoint, DohStatus, PortOwner
 from ogk_agent.service import __main__ as entry
 from ogk_agent.service.dns_tools import diagnose, doh_restore
 
@@ -87,18 +87,55 @@ def test_f2_6_doh_restore_command_reports_the_removed_rules(capsys: pytest.Captu
     assert doh_restore(blocker) == 0
 
 
-@pytest.mark.parametrize("command", ["dns-restore", "doh-restore", "diagnose"])
+class _BrokenStatusBlocker(FakeDohBlocker):
+    """Raise on the chosen `status()` calls so `doh_restore` cannot rely on counting."""
+
+    def __init__(self, *, fail_calls: set[int]) -> None:
+        super().__init__()
+        self._fail_calls = fail_calls
+        self._status_calls = 0
+
+    def status(self) -> DohStatus:
+        self._status_calls += 1
+        if self._status_calls in self._fail_calls:
+            raise RuntimeError("Get-NetFirewallRule failed")
+        return super().status()
+
+
+@pytest.mark.parametrize("fail_calls", [{1}, {2}, {1, 2}])
+def test_f2_6_doh_restore_still_restores_when_status_fails(
+    fail_calls: set[int], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Counting rules is best effort: a broken `status()` must never skip `restore()`."""
+    blocker = _BrokenStatusBlocker(fail_calls=fail_calls)
+    blocker.apply([DohEndpoint("resolver.test", ("192.0.2.53",))])
+    assert (
+        entry.main(
+            ["ogk-service", "doh-restore"],
+            platform="win32",
+            load_entry=no_service,
+            doh_blocker=blocker,
+        )
+        == 0
+    )
+    assert capsys.readouterr().out == "restored=unknown\n"
+    assert blocker.endpoints == []
+    assert ("restore",) in blocker.calls
+
+
+@pytest.mark.parametrize("command", ["dns-restore", "doh-restore", "doh-apply", "diagnose"])
 def test_dns_commands_are_windows_only(
     command: str, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Off Windows the command is refused before anything is loaded, not run against a fake."""
 
-    def must_not_load(_platform: str) -> None:
-        pytest.fail("a refused command must not load any adapter, blocker or probe")
+    def must_not_load(_argument: object) -> None:
+        pytest.fail("a refused command must not load any adapter, blocker, probe or endpoint list")
 
     for loader in ("_load_dns_configurator", "_load_doh_blocker", "_load_port_probe"):
         monkeypatch.setattr(entry, loader, must_not_load)
-    assert entry.main(["ogk-service", command], platform="darwin", load_entry=no_service) == 2
+    argv = ["ogk-service", command]
+    assert entry.main(argv, platform="darwin", load_entry=no_service, load_doh_endpoints=must_not_load) == 2
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == f"{command}: Windows only\n"
@@ -186,3 +223,83 @@ def test_dns_restore_gives_up_after_four_attempts_and_the_command_explains_the_m
     err = capsys.readouterr().err
     assert "dns_restore_failed" in err
     assert "netsh interface ipv4 delete dnsservers" in err  # the way out that needs no OGK code
+
+
+# ---------------------------------------------------------------- doh-apply (T-052)
+
+FIVE_ENDPOINTS = tuple(DohEndpoint(f"r{n}.resolver.test", (f"192.0.2.{n}",)) for n in range(1, 6))
+
+
+@pytest.fixture
+def program_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Keep the "win32" data folder inside the test folder on every operating system."""
+    monkeypatch.setenv("PROGRAMDATA", str(tmp_path))
+    return tmp_path / "OGK"
+
+
+def run_doh_apply(**injected: object) -> int:
+    return entry.main(["ogk-service", "doh-apply"], platform="win32", load_entry=no_service, **injected)
+
+
+def test_f2_6_doh_apply_command_applies_the_list_and_prints_counts(
+    program_data: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    blocker = FakeDohBlocker()
+    folders: list[Path] = []
+
+    def load(data_dir: Path) -> tuple[DohEndpoint, ...]:
+        folders.append(data_dir)
+        return FIVE_ENDPOINTS
+
+    assert run_doh_apply(doh_blocker=blocker, load_doh_endpoints=load) == 0
+    captured = capsys.readouterr()
+    assert (captured.out, captured.err) == ("rules=20 policies=4\n", "")
+    assert blocker.endpoints == list(FIVE_ENDPOINTS)
+    assert folders == [program_data]
+
+
+def test_f2_6_doh_apply_reads_the_provisioned_list_and_loads_the_windows_blocker(
+    program_data: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Without injected parts the command reads the data folder and builds the blocker for it."""
+    program_data.mkdir()
+    csv_text = "host,ip,note\nresolver.test,192.0.2.53,n\n"
+    (program_data / "doh_endpoints.csv").write_text(csv_text, encoding="utf-8")
+    module = ModuleType("ogk_agent.platform.windows.firewall")
+    blocker = FakeDohBlocker()
+
+    def make_blocker(*, data_dir: Path) -> FakeDohBlocker:
+        assert data_dir == program_data
+        return blocker
+
+    module.WindowsDohBlocker = make_blocker
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    assert run_doh_apply() == 0
+    assert capsys.readouterr().out == "rules=4 policies=4\n"
+    assert blocker.endpoints == [DohEndpoint("resolver.test", ("192.0.2.53",))]
+
+
+def test_f2_6_doh_apply_without_endpoints_touches_nothing(
+    program_data: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(entry, "_load_doh_blocker", lambda _platform: pytest.fail("nothing to apply"))
+    blocker = FakeDohBlocker()
+    for injected in ({"doh_blocker": blocker}, {}):
+        assert run_doh_apply(load_doh_endpoints=lambda _data_dir: (), **injected) == 1
+        captured = capsys.readouterr()
+        assert (captured.out, captured.err) == ("", "doh_apply_failed: no endpoints\n")
+    assert blocker.calls == []
+
+
+class _HalfwayBlocker(FakeDohBlocker):
+    """Fails in the middle of `apply`, with a message that must not reach the console."""
+
+    def apply(self, endpoints: object) -> None:
+        raise RuntimeError(r"New-NetFirewallRule failed at C:\secret\path for 192.0.2.53")
+
+
+def test_f2_6_doh_apply_failure_says_how_to_undo_it(program_data: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert run_doh_apply(doh_blocker=_HalfwayBlocker(), load_doh_endpoints=lambda _data_dir: FIVE_ENDPOINTS) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == 'doh_apply_failed\nrun "doh-restore" to undo a partial change\n'

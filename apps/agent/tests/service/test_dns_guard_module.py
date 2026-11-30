@@ -45,8 +45,10 @@ class Upstream:
     def __init__(self) -> None:
         self.gate: asyncio.Event | None = None
         self.entered = asyncio.Event()
+        self.calls: list[str] = []
 
     async def __call__(self, ctx: Ctx) -> DNSRecord:
+        self.calls.append(ctx.qname)
         if self.gate is not None:
             self.entered.set()
             await self.gate.wait()
@@ -677,3 +679,97 @@ async def test_f2_3_really_busy_ipv6_port_fails_start_and_frees_ipv4(tmp_path: P
         assert info.value.errno == errno.EADDRINUSE  # the errno survives asyncio's wrapping
     assert_both_free(v4)  # the IPv4 listener was rolled back
     assert guard.endpoints() == []
+
+
+# ---------------------------------------------------------------- DoH host names (T-052)
+
+DOH_HOST = "resolver.test"
+
+
+async def run_query(guard: DnsGuard, name: str, qtype: str = "A") -> list[str]:
+    """Send one query through the whole filter chain without a socket; return the answer data."""
+    reply = await guard._pipeline.run(DNSRecord.question(name, qtype))
+    assert reply.header.rcode == RCODE.NOERROR
+    return [str(record.rdata) for record in reply.rr]
+
+
+async def test_f2_6_doh_hosts_blocked(tmp_path: Path) -> None:
+    blocks: list[tuple[str, Verdict]] = []
+    guard = make_guard(
+        tmp_path, doh_hosts=[DOH_HOST, "other.test"], on_block=lambda name, verdict: blocks.append((name, verdict))
+    )
+    assert await run_query(guard, DOH_HOST) == [BLOCK[0]]
+    assert await run_query(guard, "Mozilla.RESOLVER.test") == [BLOCK[0]]  # sub-domains, any letter case
+    assert await run_query(guard, "other.test", "AAAA") == ["::"]
+    assert await run_query(guard, "test") == [ALLOW[0]]  # the parent domain is not blocked
+    assert await run_query(guard, "notresolver.test") == [ALLOW[0]]  # a label boundary is required
+    expected = Verdict(True, "domain_blocked", "OGK")  # NT4: a reason and who set it
+    assert blocks == [
+        ("resolver.test.", expected),
+        ("Mozilla.RESOLVER.test.", expected),
+        ("other.test.", expected),
+    ]
+
+
+async def test_f2_6_doh_host_filter_never_touches_an_nt6_name(tmp_path: Path) -> None:
+    blocks: list[Verdict] = []
+    guard = make_guard(
+        tmp_path, doh_hosts=[DOH_HOST], allowlist=[DOH_HOST], on_block=lambda _name, verdict: blocks.append(verdict)
+    )
+    assert await run_query(guard, DOH_HOST) == [ALLOW[0]]
+    assert blocks == []
+
+
+async def test_f2_6_parent_allow_rule_cannot_reopen_a_doh_host(tmp_path: Path) -> None:
+    blocks: list[Verdict] = []
+    rules = SuffixTrie()
+    rules.add(DOH_HOST, {"verdict": "allow", "category": "tools", "set_by": "parent"})
+    guard = make_guard(
+        tmp_path, doh_hosts=[DOH_HOST], rules=rules, on_block=lambda _name, verdict: blocks.append(verdict)
+    )
+    assert await run_query(guard, DOH_HOST) == [BLOCK[0]]
+    guard.apply_rules(rules)  # a later policy swap does not remove the filter either
+    assert await run_query(guard, DOH_HOST) == [BLOCK[0]]
+    # When a parent policy rule ALSO blocks the DoH host, DohHostFilter still runs before
+    # PolicyFilter, so the verdict handed to on_block is attributed to "OGK", not "parent".
+    guard.apply_rules(block_rules(DOH_HOST))
+    assert await run_query(guard, DOH_HOST) == [BLOCK[0]]
+    assert [verdict.set_by for verdict in blocks] == ["OGK", "OGK", "OGK"]
+
+
+async def test_f2_6_forwarder_mode_does_not_block_doh_hosts(tmp_path: Path) -> None:
+    """Spec decision 2: without the tray (NT1) the guard only forwards, and gate switches clear the cache."""
+    upstream = Upstream()
+    blocks: list[Verdict] = []
+    guard = make_guard(
+        tmp_path, upstream=upstream, doh_hosts=[DOH_HOST], on_block=lambda _name, verdict: blocks.append(verdict)
+    )
+    # Warm the cache with an ordinary name while the gate is open, then close the gate:
+    # the next lookup must hit the upstream again rather than serving the cached answer.
+    assert await run_query(guard, "a.example") == [ALLOW[0]]
+    assert await run_query(guard, "a.example") == [ALLOW[0]]  # served from cache while open
+    assert upstream.calls == ["a.example."]
+    # DoH host: blocked while the gate is open, forwarded when the gate closes, blocked again when it reopens.
+    assert await run_query(guard, DOH_HOST) == [BLOCK[0]]
+    assert len(blocks) == 1
+    guard.set_enforcing(False)
+    assert await run_query(guard, "a.example") == [ALLOW[0]]
+    assert upstream.calls == ["a.example.", "a.example."]  # fresh upstream lookup after closing the gate
+    assert await run_query(guard, DOH_HOST) == [ALLOW[0]]
+    assert upstream.calls == ["a.example.", "a.example.", "resolver.test."]
+    assert len(blocks) == 1
+    guard.set_enforcing(True)
+    assert await run_query(guard, DOH_HOST) == [BLOCK[0]]  # blocked again when the gate reopens
+    assert len(blocks) == 2
+    assert upstream.calls == ["a.example.", "a.example.", "resolver.test."]
+
+
+async def test_f2_6_no_doh_hosts_by_default(tmp_path: Path) -> None:
+    assert await run_query(make_guard(tmp_path), DOH_HOST) == [ALLOW[0]]
+
+
+async def test_f2_6_doh_canary_matches_any_letter_case(tmp_path: Path) -> None:
+    """DNS names are case-insensitive: a mixed-case canary query must still get NXDOMAIN."""
+    guard = make_guard(tmp_path)
+    reply = await guard._pipeline.run(DNSRecord.question("Use-Application-DNS.NET."))
+    assert reply.header.rcode == RCODE.NXDOMAIN
