@@ -34,6 +34,7 @@ from ogk_agent.modules.dns_guard.module import DnsGuard
 from ogk_agent.modules.dns_guard.pipeline import UdpUpstream
 from ogk_agent.modules.policy_engine import PolicyEngine
 from ogk_agent.modules.policy_verifier import PolicyVerifier
+from ogk_agent.modules.rule_changes import RuleChangeRecorder
 from ogk_agent.modules.screen_time import ScreenTimeMeter
 from ogk_agent.platform.ports import SystemDnsConfigurator
 from ogk_agent.platform.session_signals import SessionInfo
@@ -49,6 +50,7 @@ from ogk_agent.service.status import StatusWriter
 from ogk_agent.service.supervisor import Supervisor, SupervisorConfig
 from ogk_agent.store.pinned_keys import PinnedKeysError, load_pinned_keys
 from ogk_agent.store.policy_cache import PolicyCache
+from ogk_agent.store.rule_changes import RULE_CHANGES_FILENAME, RuleChangeStore
 from ogk_agent.store.state_store import StateStore
 
 log = structlog.get_logger()
@@ -275,7 +277,8 @@ def _build_policy_modules(
     app_guard = _app_guard_module(bus, ctx, gate, sessions, platform)
     if app_guard is not None:
         modules.append(app_guard)
-    modules.append(engine)
+    recorder = RuleChangeRecorder(bus, ctx, store=RuleChangeStore(data_dir / RULE_CHANGES_FILENAME))
+    modules.extend((recorder, engine))
     return modules
 
 
