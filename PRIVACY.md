@@ -63,7 +63,9 @@ Cookie `ogk_lang` (`vi`/`en`, 1 năm) chỉ lưu lựa chọn ngôn ngữ ở tr
 | Dữ liệu | Mục đích | Thời hạn |
 |---------|---------|----------|
 | Policy đã ký gần nhất | Hoạt động khi mất mạng | Đến khi có policy mới |
-| Outbox sự kiện | Đồng bộ sau khi có mạng | Xóa ngay khi server xác nhận; xóa khi có lệnh `purge` |
+| Outbox sự kiện (`outbox.sqlite3`, tệp WAL/SHM và bản lỗi được cách ly) | Đồng bộ sự kiện sau khi có mạng | Hàng đợi tối đa 50.000 sự kiện. Xóa từng sự kiện khi server xác nhận; lệnh `purge` xóa cả hàng đợi và bản cách ly |
+| Mã lệnh đã dùng và hạn dùng (`seen_commands.json`) | Ngăn chạy lại lệnh đã ký | Dọn mã đã quá hạn hơn một giờ khi ghi nhận lệnh mới. Giữ các mốc chống phát lại trong tệp |
+| Refresh token và dấu băm khi đang xoay token (`secrets/refresh_token.bin`, `secrets/refresh_uncertain.bin` trên Windows, mã hóa bằng DPAPI) | Xác thực thiết bị và tránh dùng lại token khi chưa rõ kết quả xoay | Thay token khi xoay thành công. Xóa dấu băm khi biết kết quả an toàn; nếu kết quả chưa rõ thì giữ dấu băm. Access token chỉ nằm trong bộ nhớ |
 | Cache SHA-256 file thực thi (`path, size, mtime, hash`) | Không băm lại file lớn | Đến khi gỡ cài đặt |
 | Cache DNS (RAM) | Tăng tốc | Theo TTL, mất khi tắt máy |
 | Log kỹ thuật (không chứa `subject`) | Gỡ lỗi | 5 file × 2 MB xoay vòng |

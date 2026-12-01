@@ -31,6 +31,7 @@ from websockets.asyncio.client import connect
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
 from ogk_agent.modules.command_intake import MAX_COMMAND_BYTES, CommandIntake
 from ogk_agent.service.event_bus import EventBus
+from ogk_agent.service.sync_tls import PinMismatch
 
 log = structlog.get_logger()
 
@@ -176,6 +177,11 @@ class CommandChannel(Module):
             return HealthReport(False, "channel_stopped")
         return HealthReport(True) if self._connected else HealthReport(True, "offline")
 
+    @property
+    def is_connected(self) -> bool:
+        """Tell sync when it needs to poll for commands more often."""
+        return self._connected
+
     async def handle_envelope(self, data: object) -> None:
         """The one entry point for a command, also for those inside a heartbeat answer."""
         await self._intake.handle(data)
@@ -200,6 +206,8 @@ class CommandChannel(Module):
                 log.info("command_channel_connected")
                 async for message in socket:
                     await self._receive(message)
+        except PinMismatch:
+            log.info("command_channel_lost", code="tls_pin_mismatch")
         except Exception as exc:  # network, TLS or token failure: the type only, never the text
             log.info("command_channel_lost", error_type=type(exc).__name__)
         finally:

@@ -445,6 +445,10 @@ class ScreenTimeMeter(Module):
         configured = self._policy.budgets
         return {category: used[category] for category in sorted(used, key=lambda category: category not in configured)}
 
+    def budget_usage(self) -> dict[str, int]:
+        """Return the number of seconds counted today for each budget."""
+        return self._budgets.snapshot()
+
     def snapshot(self) -> dict[str, object]:
         """Return only the operational fields accepted by the status writer."""
         return self._snapshot(self._effective_rules())

@@ -192,6 +192,9 @@ class CommandIntake:
 def _parse_envelope(data: object) -> SignedEnvelope | None:
     """Size first, then the envelope shape. None for anything else."""
     try:
+        # Heartbeat replies have already been parsed into envelopes by sync.
+        if isinstance(data, SignedEnvelope):
+            data = data.model_dump(mode="json")
         text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
         if len(text.encode("utf-8")) > MAX_COMMAND_BYTES:
             return None

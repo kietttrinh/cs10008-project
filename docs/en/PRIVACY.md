@@ -1,4 +1,4 @@
-<!-- source: PRIVACY.md sha256: e64923058e023c4bceaac1886faafdc5bf8d061fc0a8a0b85126e94deba8122f — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: 27f62c56d3c0813ec5b4f4d36d758d224c2361386254fce5a97164e04af42496 — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
@@ -64,7 +64,9 @@ The `ogk_lang` cookie (`vi`/`en`, 1 year) only stores the language choice on the
 | Data | Purpose | Retention |
 |---------|---------|----------|
 | Latest signed policy | Keep working while offline | Until a new policy arrives |
-| Event outbox | Sync once the network is back | Deleted as soon as the server confirms; deleted on a `purge` command |
+| Event outbox (`outbox.sqlite3`, WAL/SHM files, and quarantined copies) | Sync events once the network is back | Queue capped at 50,000 events. Each event is deleted when the server confirms it. A `purge` clears the queue and quarantined copies |
+| Used command IDs and expiry times (`seen_commands.json`) | Prevent replay of signed commands | IDs more than an hour past expiry are pruned when a new command is recorded. Replay cutoffs stay in the file |
+| Refresh token and hash marking an in-flight rotation (`secrets/refresh_token.bin` and `secrets/refresh_uncertain.bin` on Windows, encrypted with DPAPI) | Authenticate the device and prevent token reuse after an uncertain rotation | Replaced on successful rotation. The hash is cleared once the outcome is known to be safe and retained if the outcome is uncertain. The access token stays in memory |
 | SHA-256 cache of executables (`path, size, mtime, hash`) | Avoid rehashing large files | Until uninstall |
 | DNS cache (RAM) | Speed | Per TTL, lost on shutdown |
 | Technical logs (no `subject`) | Debugging | 5 files × 2 MB, rotated |

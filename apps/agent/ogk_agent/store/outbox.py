@@ -38,22 +38,38 @@ class Outbox:
     Owner: SV-Client · Task: T-014
     """
 
-    def __init__(self, path: Path, *, clock: Callable[[], float] = monotonic) -> None:
+    def __init__(self, path: Path, *, clock: Callable[[], float] = monotonic, open_immediately: bool = True) -> None:
         self._path = path
         self._clock = clock
         self._compact_skip = 0
         self.health_code = "ok"
+        self._connection: sqlite3.Connection | None = None
+        self._closed = False
+        if open_immediately:
+            self.open()
+
+    @property
+    def _db(self) -> sqlite3.Connection:
+        return self.open()
+
+    def open(self) -> sqlite3.Connection:
+        """Open the queue on the thread that will use it."""
+        if self._closed:
+            raise sqlite3.ProgrammingError("outbox_closed")
+        if self._connection is not None:
+            return self._connection
         try:
-            self._db = self._open()
+            self._connection = self._open()
         except sqlite3.DatabaseError as exc:
             # A busy or unwritable file may still contain valid events, so leave it alone.
             code = getattr(exc, "sqlite_errorcode", 0) & 0xFF  # Ignore SQLite's extended error bits.
             if not isinstance(exc, _IntegrityError) and code not in _CORRUPTION_CODES:
                 raise
             self._quarantine()
-            self._db = self._open()
+            self._connection = self._open()
             self.health_code = "outbox_corrupt_recovered"
             log.warning(self.health_code)
+        return self._connection
 
     def _open(self) -> sqlite3.Connection:
         db = sqlite3.connect(self._path, isolation_level="IMMEDIATE")
@@ -206,4 +222,7 @@ class Outbox:
 
     def close(self) -> None:
         """Release the database connection."""
-        self._db.close()
+        if self._connection is not None:
+            self._connection.close()
+            self._connection = None
+        self._closed = True

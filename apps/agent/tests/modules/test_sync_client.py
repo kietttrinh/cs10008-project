@@ -591,3 +591,30 @@ async def test_f5_stop_waits_for_in_flight_refresh_to_save_new_token(tmp_path: P
 
     assert secrets.load("refresh_token") == b"next_refresh"
     assert secrets.load("refresh_uncertain") is None
+
+
+async def test_refresh_during_a_fetch_requests_another_fetch(
+    tmp_path: Path, outbox: Outbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: asyncio.Queue[None] = asyncio.Queue()
+    release = asyncio.Event()
+
+    async def fetch() -> None:
+        calls.put_nowait(None)
+        await release.wait()
+
+    async with http_client(lambda _request: answer()) as client:
+        sync = module(tmp_path, api(client), outbox)
+        monkeypatch.setattr(sync, "fetch_policy", fetch)
+        await sync.start()
+        try:
+            sync.request_policy_refresh()
+            await asyncio.wait_for(calls.get(), 1)
+            sync.request_policy_refresh()
+            release.set()
+            await asyncio.wait_for(calls.get(), 1)
+        finally:
+            await sync.stop()
+        sync.request_policy_refresh()
+        await asyncio.sleep(0)
+        assert calls.empty()

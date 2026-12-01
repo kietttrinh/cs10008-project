@@ -1,5 +1,6 @@
 """Check production DNS wiring without real Windows adapters or privileged sockets."""
 
+import asyncio
 from pathlib import Path
 
 import pytest
@@ -10,7 +11,7 @@ from ogk_agent.modules.dns_guard.pipeline import UdpUpstream
 from ogk_agent.platform.fake.dns_config import FakeDnsConfigurator
 from ogk_agent.platform.fake.session import FakeSessionInfo
 from ogk_agent.service import agent as agent_module
-from ogk_agent.service.bus_messages import PolicyActivated, SessionChanged, TrayConnected, TrayLost
+from ogk_agent.service.bus_messages import DomainBlocked, PolicyActivated, SessionChanged, TrayConnected, TrayLost
 from ogk_core.domain.policy import DomainRule
 from ogk_core.domain.policy import Verdict as RuleVerdict
 
@@ -34,7 +35,15 @@ def test_production_dns_module_order(platform: str, configure_builder: None) -> 
     agent = agent_module.build_production_agent(platform=platform, dns_configurator=FakeDnsConfigurator())
     expected = ["screen_time", "rule_changes", "policy_engine"]
     if platform == "win32":
-        expected = ["screen_time", "app_guard", "rule_changes", "policy_engine", "dns_guard", "dns_config"]
+        expected = [
+            "connected_resources",
+            "screen_time",
+            "app_guard",
+            "rule_changes",
+            "policy_engine",
+            "dns_guard",
+            "dns_config",
+        ]
         expected.append("tray_bridge")
         assert guard_of(agent)._listen == (("127.0.0.1", 53), ("::1", 53))
     assert [module.name for module in agent.modules] == expected
@@ -57,8 +66,16 @@ async def test_production_dns_follows_nt1_gate(configure_builder: None, monkeypa
     canary = DNSRecord.question("use-application-dns.net")
     assert (await guard._pipeline.run(canary)).header.rcode == RCODE.NOERROR
 
+    blocked: list[str] = []
+
+    async def record_block(event: DomainBlocked) -> None:
+        blocked.append(event.domain)
+
+    agent.bus.subscribe(DomainBlocked, record_block)
     await agent.bus.publish(TrayConnected(1))
     assert await pipeline_answer(guard, "blocked.example") == BLOCK[0]
+    await asyncio.sleep(0)
+    assert blocked == ["blocked.example"]
     rewritten = await guard._pipeline.run(DNSRecord.question("www.google.com"))
     assert str(rewritten.rr[0].rdata) == "forcesafesearch.google.com."
     assert (await guard._pipeline.run(canary)).header.rcode == RCODE.NXDOMAIN
