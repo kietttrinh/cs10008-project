@@ -29,11 +29,13 @@ from devkit.demo_auto import (
     judge_clock,
     judge_idle,
     judge_timeline,
+    longest_gap,
     main,
     parse_row,
     query_udp_dns,
     render_table,
     run_clock_scenario,
+    started_too_late,
 )
 from dnslib import CNAME, QTYPE, RCODE, RR, A, DNSRecord
 from ogk_agent.service.status import StatusWriter
@@ -102,8 +104,8 @@ def test_parse_row_and_format_row() -> None:
     assert "flags=none" in empty_line
 
 
-def test_first_seen_anchors_at_first_positive_used_sec() -> None:
-    """Elapsed seconds in `first_seen` are measured from the first sample with `used_sec > 0`."""
+def test_first_seen_counts_from_when_usage_started() -> None:
+    """Times in `first_seen` count from the moment usage began: the first positive sample minus its `used_sec`."""
     samples = [
         Sample(elapsed=0.0, row=Row("IDLE", 0, 180, True, ())),
         Sample(elapsed=5.0, row=Row("ACTIVE", 1, 179, True, ())),
@@ -113,10 +115,43 @@ def test_first_seen_anchors_at_first_positive_used_sec() -> None:
         Sample(elapsed=247.0, row=Row("LOCKED", 180, 0, True, ())),
     ]
     seen = first_seen(samples)
-    assert seen["ACTIVE"] == pytest.approx(0.0)
-    assert seen["GRACE"] == pytest.approx(181.0)
-    assert seen["LOCKED"] == pytest.approx(242.0)
+    assert seen["ACTIVE"] == pytest.approx(1.0)
+    assert seen["GRACE"] == pytest.approx(182.0)
+    assert seen["LOCKED"] == pytest.approx(243.0)
     assert "IDLE" not in seen
+
+
+def test_t031_timeline_is_correct_when_the_tool_starts_after_the_demo() -> None:
+    """The tester starts the tool 30 s into the quota: grace is still on time and must pass."""
+    samples = [
+        Sample(elapsed=0.0, row=Row("ACTIVE", 30, 150, True, ())),
+        Sample(elapsed=150.0, row=Row("GRACE", 180, 0, True, ())),
+        Sample(elapsed=210.0, row=Row("LOCKED", 180, 0, True, ())),
+    ]
+    results = judge_timeline(first_seen(samples), quota_sec=180, grace_sec=60, tolerance=8)
+    assert [r.ok for r in results] == [True, True]
+
+
+def test_t031_idle_time_before_the_first_active_sample_is_not_counted() -> None:
+    """Starting the tool during a pause: the clock starts when the meter is counting again."""
+    samples = [
+        Sample(elapsed=0.0, row=Row("IDLE", 30, 150, True, ())),
+        Sample(elapsed=15.0, row=Row("ACTIVE", 31, 149, True, ())),
+        Sample(elapsed=164.0, row=Row("GRACE", 180, 0, True, ())),
+    ]
+    assert first_seen(samples)["GRACE"] == pytest.approx(180.0)
+
+
+@pytest.mark.parametrize(("phase", "late"), [("ACTIVE", False), ("GRACE", True), ("LOCKED", True)])
+def test_t031_a_start_after_the_quota_ran_out_is_recognised(phase: str, late: bool) -> None:
+    samples = [Sample(elapsed=0.0, row=Row("IDLE", 0, 180, True, ())), Sample(5.0, Row(phase, 180, 0, True, ()))]
+    assert started_too_late(samples) is late
+
+
+def test_t031_longest_gap_shows_that_the_tool_stopped_sampling() -> None:
+    row = Row("ACTIVE", 10, 170, True, ())
+    assert longest_gap([Sample(0.0, row), Sample(10.0, row), Sample(85.0, row), Sample(95.0, row)]) == 75.0
+    assert longest_gap([Sample(0.0, row)]) == 0.0
 
 
 def test_judge_timeline_passes_within_tolerance_and_fails_when_grace_is_late() -> None:
