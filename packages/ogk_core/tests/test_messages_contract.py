@@ -122,7 +122,8 @@ def test_f4_5_enroll_request_never_shows_the_code_in_logs() -> None:
 
 # --- EnrollResponse --------------------------------------------------------------------------
 
-JWT = "eyJhbGciOiJFZERTQSIsImtpZCI6InRvay0xIn0.eyJzdWIiOiJ4In0.c2lnbmF0dXJl"  # header.payload.signature
+# Fake: header.payload.signature, the signature is base64("signature"). Not a credential.
+JWT = "eyJhbGciOiJFZERTQSIsImtpZCI6InRvay0xIn0.eyJzdWIiOiJ4In0.c2lnbmF0dXJl"  # pragma: allowlist secret
 REFRESH = "r" * 43  # secrets.token_urlsafe(32) → 43 URL-safe characters
 RESPONSE = {
     "device_id": "0192f0c4-7a1e-7c3b-9a55-1f2e3d4c5b6a",

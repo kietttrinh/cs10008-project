@@ -53,7 +53,7 @@ class SignedEnvelope(BaseModel):
 
 
 # ---------- pairing (F4.5, T-011) ----------
-CROCKFORD_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"  # Base32 without I, L, O, U
+CROCKFORD_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"  # Base32 without I, L, O, U  # pragma: allowlist secret
 ENROLL_CODE_LEN = 8  # 40 random bits, shown to the parent as XXXX-XXXX
 _CROCKFORD_LOOK_ALIKES = str.maketrans({"O": "0", "I": "1", "L": "1"})
 ED25519_PUBKEY_B64 = r"^[A-Za-z0-9+/]{43}=$"  # standard base64 of exactly 32 bytes

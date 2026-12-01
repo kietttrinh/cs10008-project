@@ -141,8 +141,11 @@ def test_warns_when_falling_back_to_the_default_database(
 @pytest.mark.parametrize(
     ("url", "shown"),
     [
-        ("sqlite+aiosqlite:////srv/ogk/ogk.db", "/srv/ogk/ogk.db"),
-        ("postgresql+asyncpg://ogk:s3cret-pw@db.test:5432/ogk", "postgresql+asyncpg://ogk:***@db.test:5432/ogk"),
+        ("sqlite+aiosqlite:////srv/ogk/ogk.db", str(pathlib.Path("/srv/ogk/ogk.db").resolve())),  # D:\srv\… on Windows
+        (
+            "postgresql+asyncpg://ogk:s3cret-pw@db.test:5432/ogk",  # pragma: allowlist secret (fake, to test masking)
+            "postgresql+asyncpg://ogk:***@db.test:5432/ogk",
+        ),
     ],
 )
 def test_database_description_never_shows_a_password(url: str, shown: str) -> None:
