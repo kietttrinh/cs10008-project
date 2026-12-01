@@ -1,0 +1,101 @@
+"""Server configuration from ``OGK_*`` environment variables, and loading of the two Ed25519 keys.
+
+Two separate keys (spec T-011 §5): the *token* key signs device access JWTs and never leaves the
+server; the *policy* key signs policies and commands, and agents pin its public key (ADR-0002).
+A leak of one must not compromise the other. A key file holds the raw 32-byte private key, is
+readable by its owner only (``chmod 600``) and is never committed (04 §5.1).
+
+Owner: SV-Server · Task: T-011
+"""
+
+from __future__ import annotations
+
+import os
+import stat
+from dataclasses import dataclass, field
+from ipaddress import IPv4Address
+from pathlib import Path
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from ogk_core.protocol.messages import KID_PATTERN
+from pydantic import Field, IPvAnyAddress
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+ED25519_RAW_KEY_LEN = 32
+
+
+class KeyFileError(ValueError):
+    """A key file is missing, readable by others, or not a raw Ed25519 key. Never carries key bytes."""
+
+
+class Settings(BaseSettings):
+    """Server settings, read once at startup from ``OGK_*`` variables (02 §9). Immutable.
+
+    The key files and kids have no default: a server must never run with a built-in secret.
+    ``OGK_DATABASE_URL`` is the same variable Alembic reads (``migrations/env.py``).
+    """
+
+    model_config = SettingsConfigDict(env_prefix="OGK_", extra="forbid", frozen=True)
+
+    database_url: str = "sqlite+aiosqlite:///./ogk.db"
+    token_key_file: Path
+    token_kid: str = Field(pattern=KID_PATTERN)
+    policy_key_file: Path
+    policy_kid: str = Field(pattern=KID_PATTERN)
+    # Peers whose X-Forwarded-For is trusted (04 §5.2): Caddy on the same host. JSON list in env.
+    trusted_proxies: frozenset[IPvAnyAddress] = frozenset({IPv4Address("127.0.0.1")})
+
+
+@dataclass(frozen=True)
+class SigningKey:
+    """A private key and the id (``kid``) that tells verifiers which public key to use."""
+
+    kid: str
+    private: Ed25519PrivateKey = field(repr=False)
+
+
+@dataclass(frozen=True)
+class ServerKeys:
+    """The two server keys, loaded once by the composition root (``main.py``)."""
+
+    token: SigningKey
+    policy: SigningKey
+
+
+def load_signing_key(path: Path) -> Ed25519PrivateKey:
+    """Read a raw 32-byte Ed25519 private key; on POSIX refuse a file others can read.
+
+    ``fstat`` on the open file (not ``stat`` on the path) so the checked file is the one read.
+    Windows has no POSIX modes; protect the file with an ACL there (SYSTEM/Administrators only).
+    """
+    try:
+        with path.open("rb") as file:
+            info = os.fstat(file.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise KeyFileError(f"key file is not a regular file: {path}")
+            if os.name == "posix" and info.st_mode & 0o077:
+                raise KeyFileError(f"key file must be readable by its owner only (chmod 600): {path}")
+            raw = file.read(ED25519_RAW_KEY_LEN + 1)  # one extra byte reveals a too-long file
+    except FileNotFoundError:
+        raise KeyFileError(f"key file not found: {path}") from None
+    except IsADirectoryError:
+        raise KeyFileError(f"key file is not a regular file: {path}") from None
+    if len(raw) != ED25519_RAW_KEY_LEN:
+        raise KeyFileError(f"key file must hold exactly 32 raw bytes: {path}")
+    return Ed25519PrivateKey.from_private_bytes(raw)
+
+
+def load_server_keys(settings: Settings) -> ServerKeys:
+    """Load the token and policy keys; refuse if they share a kid or are the same key."""
+    if settings.token_kid == settings.policy_kid:
+        raise KeyFileError("token_kid and policy_kid must differ")
+    token = SigningKey(settings.token_kid, load_signing_key(settings.token_key_file))
+    policy = SigningKey(settings.policy_kid, load_signing_key(settings.policy_key_file))
+    if _public_bytes(token.private) == _public_bytes(policy.private):
+        raise KeyFileError("the token key and the policy key must be two different keys")
+    return ServerKeys(token=token, policy=policy)
+
+
+def _public_bytes(key: Ed25519PrivateKey) -> bytes:
+    """Compare keys by their public half: no secret bytes are compared or kept around."""
+    return key.public_key().public_bytes_raw()
