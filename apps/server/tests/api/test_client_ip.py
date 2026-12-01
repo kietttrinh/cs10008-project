@@ -1,0 +1,43 @@
+"""The client's real IP behind Caddy: X-Forwarded-For only from a trusted proxy (04 §5.2).
+
+Owner: SV-Server · Task: T-011
+"""
+
+from __future__ import annotations
+
+from ipaddress import IPv4Address, IPv6Address, ip_address
+
+import pytest
+from ogk_server.api.client_ip import real_client_ip
+
+CADDY = frozenset({IPv4Address("127.0.0.1"), IPv6Address("::1")})
+
+
+@pytest.mark.parametrize(
+    ("peer", "xff", "expected"),
+    [
+        ("203.0.113.7", None, "203.0.113.7"),  # direct connection
+        ("203.0.113.7", "198.51.100.1", "203.0.113.7"),  # untrusted peer: its header is ignored
+        ("127.0.0.1", None, "127.0.0.1"),
+        ("127.0.0.1", "203.0.113.7", "203.0.113.7"),  # through Caddy
+        ("::1", "2001:db8::7", "2001:db8::7"),
+        ("127.0.0.1", "1.2.3.4, 203.0.113.7", "203.0.113.7"),  # client forged the left part; Caddy appended
+        ("127.0.0.1", "203.0.113.7, 127.0.0.1", "203.0.113.7"),  # a chain of trusted proxies is skipped
+        ("127.0.0.1", "not-an-ip", "127.0.0.1"),  # unreadable: fall back to the peer
+        ("127.0.0.1", "", "127.0.0.1"),
+        (None, None, "unknown"),
+    ],
+)
+def test_f4_5_real_client_ip(peer: str | None, xff: str | None, expected: str) -> None:
+    assert real_client_ip(peer, xff, CADDY) == expected
+
+
+def test_f4_5_xff_ignored_from_untrusted_peer() -> None:
+    """Spec name: an attacker cannot pick a fresh 'IP' per request to dodge the rate limit."""
+    seen = {real_client_ip("203.0.113.7", f"10.0.0.{i}", CADDY) for i in range(20)}
+    assert seen == {"203.0.113.7"}
+
+
+def test_f4_5_result_is_always_a_valid_address_or_unknown() -> None:
+    result = real_client_ip("127.0.0.1", "203.0.113.7", CADDY)
+    ip_address(result)

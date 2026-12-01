@@ -1,0 +1,47 @@
+"""The client's real IP behind the reverse proxy (04 §5.2), for rate limiting and the audit log.
+
+``X-Forwarded-For`` is read **only** when the TCP peer is a trusted proxy (Caddy on the same host),
+and from the **right**: each proxy appends the address it saw, so the left part is whatever the
+client chose to send. Walking right to left and skipping trusted proxies gives the first address
+no client can forge. Anything unreadable falls back to the peer itself.
+
+Owner: SV-Server · Task: T-011
+"""
+
+from __future__ import annotations
+
+from collections.abc import Collection
+from ipaddress import IPv4Address, IPv6Address, ip_address
+
+from fastapi import Request
+
+IPAddress = IPv4Address | IPv6Address
+
+
+def _parse(text: str) -> IPAddress | None:
+    try:
+        return ip_address(text.strip())
+    except ValueError:
+        return None
+
+
+def real_client_ip(peer: str | None, x_forwarded_for: str | None, trusted_proxies: Collection[IPAddress]) -> str:
+    """The address to rate-limit and audit; ``"unknown"`` if there is no peer at all."""
+    if peer is None:
+        return "unknown"
+    peer_ip = _parse(peer)
+    if peer_ip is None or peer_ip not in trusted_proxies or not x_forwarded_for:
+        return peer
+    for hop in reversed(x_forwarded_for.split(",")):
+        address = _parse(hop)
+        if address is None:
+            return peer  # garbled header: trust nothing in it
+        if address not in trusted_proxies:
+            return str(address)
+    return peer
+
+
+def client_ip(request: Request) -> str:
+    """FastAPI dependency using ``app.state.trusted_proxies`` (``Settings.trusted_proxies``)."""
+    peer = request.client.host if request.client else None
+    return real_client_ip(peer, request.headers.get("x-forwarded-for"), request.app.state.trusted_proxies)
