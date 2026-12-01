@@ -135,11 +135,13 @@ Test property-based (hypothesis): đặt ô bất kỳ → đọc lại đúng; 
 
 Ý tưởng: **không bao giờ dùng `datetime.now()` để đếm**. Đếm bằng `time.monotonic()` (Windows: `QueryPerformanceCounter`/`GetTickCount64` — không bị người dùng chỉnh). Ngày hiện tại = *mốc giờ server* (nhận ở mỗi heartbeat) + thời gian đơn điệu trôi qua.
 
+`TrustedTime.sync()` chỉ chấp nhận dấu thời gian từ kênh máy chủ đã xác thực nếu mới hơn dấu thời gian đã chấp nhận gần nhất. Chỉ lần đồng bộ được chấp nhận đầu tiên có thể đưa giờ tin cậy lùi lại, chẳng hạn khi đồng hồ bị chỉnh tiến trước lúc khởi động. Các lần sau cập nhật mốc giờ và giữ giờ tin cậy không giảm. Sau lần đồng bộ đầu tiên, giờ đã lưu không còn được dùng làm giới hạn dưới. Nếu giờ tin cậy lùi, bộ đếm lưu trạng thái ngay. Khi mức lùi vượt 120 giây và ngày tính hạn mức đang sau ngày của máy chủ, bộ đếm sửa ngày theo múi giờ chính sách và tính lại hạn mức cho ngày đó; nếu chưa có chính sách thì việc sửa ngày chờ đến khi có. Thời gian đã dùng, phút được cấp thêm và cảnh báo vẫn được giữ đến lần đặt lại hạn mức tiếp theo.
+
 ```python
 class TrustedTime:
     def now(self) -> datetime:
         t = self._anchor_wall + timedelta(seconds=self.clock.monotonic() - self._anchor_mono)
-        self._high_water = max(self._high_water, t)  # thời gian không đi lùi
+        self._high_water = max(self._high_water, t)
         return self._high_water
 
     def tampered(self) -> bool:  # lệch > 2 phút so với giờ tin cậy

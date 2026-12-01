@@ -292,6 +292,12 @@ class UsageMeter:
         self._warned = {mark for mark in warned if mark in self.WARN_AT}
         self._enter(LockedState() if self.remaining() <= 0 else IdleState())
 
+    def correct_day(self, day: date, quota_sec: int) -> None:
+        """Apply the corrected day's quota while keeping usage and warning history."""
+        self.day, self.quota = day, quota_sec
+        if self.remaining() > 0 and self.phase in (Phase.GRACE, Phase.LOCKED):
+            self._enter(ActiveState())
+
     def tick(self, idle_sec: float, session_locked: bool) -> MeterOutput:
         """Measure the time since the last tick, handle a new day, then let the current state decide."""
         mono = self.tt.clock.monotonic()

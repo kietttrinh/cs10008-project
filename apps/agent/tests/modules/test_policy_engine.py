@@ -61,13 +61,14 @@ class EngineSetup:
         path: Path,
         *,
         standalone: bool = False,
+        start: datetime | None = None,
         interval: float = 60.0,
         pinned: bool = True,
         fallback_block_suffixes: Iterable[str] = (),
     ) -> None:
         self.path = path
         self.cache = PolicyCache(path)
-        self.clock = FakeClock()
+        self.clock = FakeClock(start)
         self.ctx = AgentContext(self.clock, TrustedTime(self.clock), path.parent)
         self.bus = EventBus()
         self.engine = policy_engine.PolicyEngine(
