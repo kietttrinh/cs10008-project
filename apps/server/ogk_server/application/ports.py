@@ -136,6 +136,21 @@ class AuditRepo(Protocol):
         ...
 
 
+class TokenIssuer(Protocol):
+    """Token cryptography (``auth.device_tokens.DeviceTokenService``); never touches the database."""
+
+    access_ttl_sec: int
+    refresh_ttl_sec: int
+
+    def issue_access(self, device_id: uuid.UUID) -> str: ...
+
+    def new_refresh(self) -> tuple[str, str]:
+        """``(token, sha256_hex)``: give the token to the agent, store only the hash."""
+        ...
+
+    def hash_refresh(self, token: str) -> str: ...
+
+
 class UnitOfWork(Protocol):
     """One business operation = one transaction (02 §4.5). Not re-entrant; one per request."""
 
