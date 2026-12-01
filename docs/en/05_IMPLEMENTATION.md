@@ -1,4 +1,4 @@
-<!-- source: docs/05_IMPLEMENTATION.md sha256: eebbe155e12ed4cb62a7f2509431ce7cf4a0aeb9326299df638aa9aee44f56a6 — update this file whenever the source changes -->
+<!-- source: docs/05_IMPLEMENTATION.md sha256: b7f045e621d051de5b069c0dc76fc06a5cd494c86b1a72c0ecc29bad85b603b5 — update this file whenever the source changes -->
 # 05 — Detailed implementation guide
 
 > From a blank machine to the demo. Each step has concrete commands, skeleton code and a "Definition of Done". The core has been moved into `packages/` and `apps/` and **its tests already pass** (the originals are still kept in [`reference/`](../../reference/)) (pytest, Linux) for the core: domain (schedule, time counting, clock-tamper protection), DnsGuard (UDP+TCP, pipeline, SafeSearch, cache) and server (idempotent ingest, anti-IDOR, command signing, WebSocket). The parts that call Windows APIs (service, WMI, DPAPI, firewall, tray) are skeletons that **must be tried out on Windows** during implementation.
@@ -582,7 +582,7 @@ def frame(msg: BaseModel) -> bytes:
 
 Service → tray messages: `StatusUpdate`, `Warn(minutes)`, `ShowBlocked(decision)`, `LockNow(decision)`, `ShowNotice`. Tray → service: `InputActivity(idle_sec)`, `ChildRequest(kind, subject, minutes, note)`, `ForegroundApp(exe)`, `Hello(session_id)`.
 
-Create the pipe with an ACL (pywin32): `win32pipe.CreateNamedPipe(r"\\.\pipe\ogk", PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, …, sa)` where `sa` is a SECURITY_ATTRIBUTES built from the SDDL `D:(A;;GA;;;SY)(A;;GRGW;;;IU)` (SYSTEM full, Interactive Users read/write).
+Create the pipe with an ACL (pywin32): `win32pipe.CreateNamedPipe(r"\\.\pipe\ogk", PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, …, sa)` where `sa` is a SECURITY_ATTRIBUTES built from the SDDL `D:(A;;GA;;;SY)(A;;0x12019b;;;IU)` (SYSTEM full; Interactive Users read and write data only). Generic write would also grant the right to create more instances of the pipe, which lets a program of the child pose as the service. A client opens the pipe with access `0x12008b`.
 
 ### 4.11 Launching and supervising the tray (NT1)
 

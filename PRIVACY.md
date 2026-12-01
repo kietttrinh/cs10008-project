@@ -69,6 +69,7 @@ Cookie `ogk_lang` (`vi`/`en`, 1 năm) chỉ lưu lựa chọn ngôn ngữ ở tr
 | Log kỹ thuật (không chứa `subject`) | Gỡ lỗi | 5 file × 2 MB xoay vòng |
 | Ngôn ngữ tray của trẻ (`%APPDATA%\OGK\prefs.json`) | Hiển thị đúng ngôn ngữ trẻ chọn; **không gửi lên server**, phụ huynh không ép được | Đến khi gỡ cài đặt |
 | Nhật ký thay đổi quy tắc (`rule_changes.jsonl`): mã quy tắc, số liệu, tên miền và ứng dụng bị chặn, tên hiển thị của phụ huynh, thời điểm phát hành policy và bản chụp quy tắc để so sánh (gồm mã băm file thực thi) | Trẻ xem được cha mẹ đã thay đổi quy tắc nào, kể cả khi mất mạng | Giữ tối đa 100 mục mới nhất. Lệnh `purge` giữ lại tệp vì tệp lưu quy tắc. Xóa khi gỡ cài đặt |
+| Tin nhắn giữa tray và service qua kênh cục bộ (named pipe): trạng thái, thời gian còn lại, mã lý do, tên ứng dụng hoặc tên miền bị chặn, số giây không thao tác, tên file chương trình đang dùng, lời xin của trẻ | Hiển thị cho trẻ và đếm giờ đúng; **kênh này không gửi gì ra khỏi máy** | Chỉ trong bộ nhớ, kênh này không lưu |
 
 ## 6. Những gì OGK **KHÔNG BAO GIỜ** thu thập
 
