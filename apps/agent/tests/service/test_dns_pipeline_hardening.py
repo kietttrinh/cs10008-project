@@ -1,6 +1,6 @@
 """Owner: SV-Client — F2.3, F2.5, F2.6 (DnsGuard pipeline and DnsServer hardening, T-005).
 
-Every test uses port 0 (the OS picks a free port), so none of them touches port 53 or collides with another test.
+Socket tests use port 0 so the OS picks a free port and the tests can run independently.
 """
 
 import asyncio
@@ -9,6 +9,8 @@ import logging
 import socket
 import struct
 import time
+from collections.abc import Callable
+from unittest.mock import Mock
 
 import dns.asyncquery
 import dns.message
@@ -19,12 +21,14 @@ from ogk_agent.modules.dns_guard.pipeline import (
     CacheFilter,
     Ctx,
     DnsServer,
+    DohCanaryFilter,
     Pipeline,
     SafeSearchFilter,
     UdpUpstream,
     ValidateFilter,
     Verdict,
 )
+from ogk_agent.platform.fake.udp_socket import FakeUdpTuner
 
 HOST = "127.0.0.1"
 
@@ -244,6 +248,56 @@ async def test_f2_3_upstream_gets_exactly_one_opt_of_1232() -> None:
         up.t.close()
 
 
+@pytest.mark.parametrize("tcp_reply", ["wrong_id", "wrong_name", "missing_question", "matching_question"])
+async def test_f2_3_upstream_tcp_fallback_matches_question(tcp_reply: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    udp_queries: list[DNSRecord] = []
+
+    def udp_reply(query: DNSRecord) -> DNSRecord:
+        udp_queries.append(query)
+        response = query.reply()
+        response.header.tc = int(len(udp_queries) == 1)
+        return response
+
+    async def tcp_answer(host: str, port: int, query: DNSRecord) -> DNSRecord:
+        response = query.reply()
+        if tcp_reply == "wrong_id":
+            response.header.id ^= 1
+        elif tcp_reply == "wrong_name":
+            response.questions = DNSRecord.question("other.example").questions
+        elif tcp_reply == "missing_question":
+            response.questions.clear()
+        return response
+
+    upstream = UdpUpstream([(HOST, 53)])
+    stub_upstream_udp(monkeypatch, udp_reply)
+    monkeypatch.setattr(upstream, "_tcp", tcp_answer)
+    query = DNSRecord.question(".")  # dnslib also returns "." when the question is missing.
+    response = await upstream(Ctx(query, ".", "A", Verdict()))
+    assert len(udp_queries) == (1 if tcp_reply == "matching_question" else 2)
+    assert response.header.id == query.header.id
+    assert response.header.rcode == RCODE.NOERROR
+    assert response.questions == query.questions
+    assert not response.rr  # An empty answer section is valid.
+
+
+def stub_upstream_udp(monkeypatch: pytest.MonkeyPatch, reply: Callable[[DNSRecord], DNSRecord]) -> None:
+    async def open_endpoint(
+        factory: Callable[[], asyncio.DatagramProtocol],
+        *,
+        remote_addr: tuple[str, int],
+    ) -> tuple[asyncio.DatagramTransport, asyncio.DatagramProtocol]:
+        protocol = factory()
+        transport = Mock(spec=asyncio.DatagramTransport)
+
+        def sendto(payload: bytes) -> None:
+            protocol.datagram_received(reply(DNSRecord.parse(payload)).pack(), remote_addr)
+
+        transport.sendto.side_effect = sendto
+        return transport, protocol
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "create_datagram_endpoint", open_endpoint)
+
+
 def _big_answer(ctx: Ctx) -> DNSRecord:
     r = ctx.req.reply()
     for i in range(60):  # about 1 KB on the wire: over 512, under 1232
@@ -347,6 +401,177 @@ async def test_f2_3_tcp_clients_beyond_the_cap_are_turned_away(monkeypatch: pyte
         for _, w in held:
             w.close()
         await srv.aclose()
+
+
+async def flood_udp(srv: DnsServer, count: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Send bursts and wait for each to arrive so the OS receive buffer does not hide a server drop."""
+    received = 0
+    datagram_received = DnsServer._Udp.datagram_received
+
+    def count_datagram(protocol: DnsServer._Udp, data: bytes, addr: tuple[str, int]) -> None:
+        nonlocal received
+        datagram_received(protocol, data, addr)
+        received += 1
+
+    monkeypatch.setattr(DnsServer._Udp, "datagram_received", count_datagram)
+    payload = DNSRecord.question("flood.example").pack()
+    loop = asyncio.get_running_loop()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        client.setblocking(False)
+        for offset in range(0, count, 8):
+            burst = min(8, count - offset)
+            for _ in range(burst):
+                await loop.sock_sendto(client, payload, (HOST, srv.port))
+            await wait_until(lambda expected=offset + burst: received == expected)
+
+
+async def test_f2_3_udp_protocol_drops_packet_without_creating_a_handler() -> None:
+    release = asyncio.Event()
+
+    async def slow_upstream(ctx: Ctx) -> DNSRecord:
+        await release.wait()
+        return ctx.req.reply()
+
+    srv = make_server(slow_upstream)
+    protocol = DnsServer._Udp(srv)
+    transport = Mock(spec=asyncio.DatagramTransport)
+    transport.is_closing.return_value = False
+    protocol.connection_made(transport)
+    query = DNSRecord.question("a.example")
+    packet = query.pack()
+    addr = (HOST, 10053)
+    try:
+        # Fill every slot before the event loop starts any of the handlers.
+        for _ in range(257):
+            protocol.datagram_received(packet, addr)
+        assert len(srv._tasks) == 256
+        task = next(iter(srv._tasks))
+        task.cancel()
+        await wait_until(lambda: len(srv._tasks) == 255)
+        protocol.datagram_received(packet, addr)
+        assert len(srv._tasks) == 256
+        release.set()
+        await wait_until(lambda: not srv._tasks)
+        assert transport.sendto.call_count == 256
+    finally:
+        await srv.aclose()
+
+
+async def test_f2_3_udp_slots_are_free_after_a_stop_that_leaves_a_stuck_handler() -> None:
+    """A handler that ignores cancellation must not occupy a slot of the next run."""
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def stubborn_upstream(ctx: Ctx) -> DNSRecord:
+        started.set()
+        while not release.is_set():
+            with contextlib.suppress(asyncio.CancelledError):  # refuses to stop, on purpose
+                await release.wait()
+        return ctx.req.reply()
+
+    srv = make_server(stubborn_upstream)
+    protocol = DnsServer._Udp(srv)
+    protocol.connection_made(Mock(spec=asyncio.DatagramTransport))
+    protocol.datagram_received(DNSRecord.question("a.example").pack(), (HOST, 10053))
+    stuck = list(srv._udp_tasks)
+    await started.wait()
+    try:
+        with pytest.raises(TimeoutError):
+            await srv.aclose(timeout=0.05)
+        assert not srv._udp_tasks
+    finally:
+        release.set()
+        await asyncio.wait(stuck)
+
+
+@pytest.mark.parametrize("cancel_handlers", [False, True])
+async def test_f2_3_udp_handlers_are_capped_and_slots_reopen(
+    cancel_handlers: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cap = 256
+    release = asyncio.Event()
+
+    async def slow_upstream(ctx: Ctx) -> DNSRecord:
+        await release.wait()
+        return ctx.req.reply()
+
+    srv = make_server(slow_upstream)
+    await srv.start()
+    try:
+        _, writer = await asyncio.open_connection(HOST, srv.port)
+        try:
+            await wait_until(lambda: len(srv._tasks) == 1)
+            tcp_tasks = set(srv._tasks)
+            await flood_udp(srv, cap + 64, monkeypatch)
+            udp_tasks = srv._tasks - tcp_tasks
+            # Every admitted UDP task is still waiting, so this is the peak count.
+            assert len(udp_tasks) == cap
+            if cancel_handlers:
+                for task in udp_tasks:
+                    task.cancel()
+            release.set()
+            await wait_until(lambda: srv._tasks == tcp_tasks)
+            query = DNSRecord.question("after-flood.example")
+            reply = await udp_raw(srv.port, query.pack())
+            assert reply is not None
+            response = DNSRecord.parse(reply)
+            assert response.header.id == query.header.id
+            assert response.questions == query.questions
+        finally:
+            writer.close()
+    finally:
+        await srv.aclose()
+
+
+# ---------------------------------------------------------------- a client that vanishes must not stop the listener
+
+
+async def test_f2_3_udp_listener_survives_clients_that_vanish() -> None:
+    """Windows reports "port unreachable" to the sender of the late answer; reading must go on."""
+    release = asyncio.Event()
+
+    async def upstream(ctx: Ctx) -> DNSRecord:
+        if ctx.qname.startswith("gone"):
+            await release.wait()
+        return ctx.req.reply()
+
+    srv = make_server(upstream)
+    await srv.start()
+    try:
+        for _ in range(20):
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:  # closed before the answer
+                client.sendto(DNSRecord.question("gone.example").pack(), (HOST, srv.port))
+        await wait_until(lambda: len(srv._udp_tasks) == 20)
+        release.set()
+        await wait_until(lambda: not srv._udp_tasks)
+        await asyncio.sleep(0.2)  # the "unreachable" messages arrive after the answers left
+        query = DNSRecord.question("still-here.example")
+        reply = await udp_raw(srv.port, query.pack())
+        assert reply is not None
+        assert DNSRecord.parse(reply).header.id == query.header.id
+    finally:
+        await srv.aclose()
+
+
+async def test_f2_3_udp_socket_is_prepared_once_per_start() -> None:
+    tuner = FakeUdpTuner()
+    srv = DnsServer(Pipeline([], _answer), HOST, 0, udp_tuner=tuner)
+    await srv.start()
+    try:
+        assert srv.udp is not None
+        assert tuner.filenos == [srv.udp.get_extra_info("socket").fileno()]
+    finally:
+        await srv.aclose()
+
+
+async def test_f2_3_start_fails_cleanly_when_the_udp_socket_cannot_be_prepared() -> None:
+    def refuse(fileno: int) -> None:
+        raise OSError("udp_option_failed")
+
+    srv = DnsServer(Pipeline([], _answer), HOST, 0, udp_tuner=refuse)
+    with pytest.raises(OSError, match="udp_option_failed"):
+        await srv.start()
+    assert srv.udp is None and srv.tcp is None
 
 
 # ---------------------------------------------------------------- item 8: start() cannot lose the listening socket
@@ -498,3 +723,287 @@ async def test_f2_3_status_notices_a_listener_whose_socket_is_closed() -> None:
     finally:
         srv.tcp = real
         await srv.aclose()
+
+
+# ---------------------------------------------------------------- item 12: DoH canary is case-insensitive
+
+
+async def test_f2_3_doh_canary_ignores_letter_case() -> None:
+    """Mixed-case queries for the DoH canary must still get NXDOMAIN."""
+
+    async def must_not_run(ctx: Ctx) -> DNSRecord:
+        raise AssertionError("a mixed-case DoH canary query must not reach the upstream")
+
+    pipeline = Pipeline([DohCanaryFilter()], must_not_run)
+    reply = await pipeline.run(DNSRecord.question("Use-Application-DNS.Net"))
+    assert reply.header.rcode == RCODE.NXDOMAIN
+
+
+# ---------------------------------------------------------------- item 13: upstream failover on broken resolvers
+
+
+async def _start_udp_responder(
+    respond: Callable[[bytes], bytes], port: int = 0
+) -> tuple[asyncio.DatagramTransport, int]:
+    """Open a real loopback UDP socket on `port` (0 = OS picks) that answers each datagram with `respond(data)`."""
+
+    class _Proto(asyncio.DatagramProtocol):
+        def connection_made(self, transport: asyncio.BaseTransport) -> None:
+            self.transport = transport  # type: ignore[assignment]
+
+        def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+            self.transport.sendto(respond(data), addr)
+
+    transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(_Proto, local_addr=(HOST, port))
+    return transport, transport.get_extra_info("sockname")[1]
+
+
+def _ok_udp_reply(data: bytes) -> bytes:
+    """Build a valid A-record reply so tests can verify the backup resolver answered."""
+    q = DNSRecord.parse(data)
+    r = q.reply()
+    r.add_answer(RR(q.q.qname, QTYPE.A, rdata=A("93.184.0.7"), ttl=60))
+    return r.pack()
+
+
+def _truncated_udp_reply(data: bytes) -> bytes:
+    """Return a reply with TC=1 so UdpUpstream falls back to TCP."""
+    r = DNSRecord.parse(data).reply()
+    r.header.tc = 1
+    return r.pack()
+
+
+async def _cut_short_tcp_handler(rd: asyncio.StreamReader, wr: asyncio.StreamWriter) -> None:
+    """Read the query, advertise 100 bytes, send only 3, and hang up."""
+    try:
+        n = struct.unpack("!H", await rd.readexactly(2))[0]
+        await rd.readexactly(n)
+        wr.write(b"\x00\x64abc")
+        await wr.drain()
+    finally:
+        wr.close()
+        with contextlib.suppress(Exception):
+            await wr.wait_closed()
+
+
+async def test_f2_3_upstream_fails_over_after_malformed_udp_reply() -> None:
+    """A malformed packet from the first resolver must fail over to the second resolver."""
+    bad, bad_port = await _start_udp_responder(lambda _data: b"\x01\x02\x03")
+    good, good_port = await _start_udp_responder(_ok_udp_reply)
+    try:
+        q = DNSRecord.question("a.example")
+        upstream = UdpUpstream([(HOST, bad_port), (HOST, good_port)], timeout=0.2)
+        reply = await upstream(Ctx(q, "a.example.", "A", Verdict()))
+        assert reply.header.rcode == RCODE.NOERROR
+        assert reply.header.id == q.header.id
+        assert str(reply.rr[0].rdata) == "93.184.0.7"
+    finally:
+        bad.close()
+        good.close()
+
+
+async def test_f2_3_upstream_fails_over_when_tcp_fallback_is_refused() -> None:
+    """A TC=1 reply whose TCP port is closed must fail over to the second resolver."""
+    bad, bad_port = await _start_udp_responder(_truncated_udp_reply)
+    good, good_port = await _start_udp_responder(_ok_udp_reply)
+    try:
+        q = DNSRecord.question("a.example")
+        upstream = UdpUpstream([(HOST, bad_port), (HOST, good_port)], timeout=0.2)
+        reply = await upstream(Ctx(q, "a.example.", "A", Verdict()))
+        assert reply.header.rcode == RCODE.NOERROR
+        assert reply.header.id == q.header.id
+        assert str(reply.rr[0].rdata) == "93.184.0.7"
+    finally:
+        bad.close()
+        good.close()
+
+
+async def test_f2_3_upstream_fails_over_when_tcp_reply_is_cut_short() -> None:
+    """A truncated TCP fallback reply (EOF mid-frame) must fail over to the second resolver."""
+    bad_tcp = await asyncio.start_server(_cut_short_tcp_handler, HOST, 0)
+    bad_port = bad_tcp.sockets[0].getsockname()[1]
+    bad_udp, _ = await _start_udp_responder(_truncated_udp_reply, bad_port)
+    good, good_port = await _start_udp_responder(_ok_udp_reply)
+    try:
+        q = DNSRecord.question("a.example")
+        upstream = UdpUpstream([(HOST, bad_port), (HOST, good_port)], timeout=0.2)
+        reply = await upstream(Ctx(q, "a.example.", "A", Verdict()))
+        assert reply.header.rcode == RCODE.NOERROR
+        assert reply.header.id == q.header.id
+        assert str(reply.rr[0].rdata) == "93.184.0.7"
+    finally:
+        bad_udp.close()
+        good.close()
+        bad_tcp.close()
+        await bad_tcp.wait_closed()
+
+
+async def test_f2_3_upstream_returns_servfail_when_all_resolvers_are_broken() -> None:
+    """When every configured resolver fails, UdpUpstream answers SERVFAIL."""
+    bad1, bad1_port = await _start_udp_responder(lambda _data: b"\x01\x02\x03")
+    bad2, bad2_port = await _start_udp_responder(_truncated_udp_reply)
+    try:
+        q = DNSRecord.question("a.example")
+        upstream = UdpUpstream([(HOST, bad1_port), (HOST, bad2_port)], timeout=0.2)
+        reply = await upstream(Ctx(q, "a.example.", "A", Verdict()))
+        assert reply.header.rcode == RCODE.SERVFAIL
+        assert reply.header.id == q.header.id
+    finally:
+        bad1.close()
+        bad2.close()
+
+
+# ---------------------------------------------------------------- item 14: slow TCP reader must not hold a slot
+
+
+async def test_f2_3_slow_tcp_reader_is_dropped_and_frees_slot(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A TCP client that never reads must be aborted after TCP_IDLE_SECONDS so its slot is freed."""
+    monkeypatch.setattr(DnsServer, "TCP_IDLE_SECONDS", 0.2)
+    answer = _big_answer(Ctx(DNSRecord.question("x.example"), "x.example.", "A", Verdict()))
+    answer.rr = answer.rr * 60  # about 60 KB per answer so the write buffer fills quickly
+
+    async def huge(ctx: Ctx) -> DNSRecord:
+        r = ctx.req.reply()
+        r.rr = list(answer.rr)
+        return r
+
+    loop = asyncio.get_running_loop()
+    seen: list[dict] = []
+    prev_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, ctx: seen.append(ctx))
+    srv = make_server(terminal=huge)
+    await srv.start()
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        with caplog.at_level(logging.DEBUG):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)  # tiny receive window stalls drain()
+            sock.connect((HOST, srv.port))
+            b = DNSRecord.question("a.example").pack()
+            sock.sendall((struct.pack("!H", len(b)) + b) * 300)
+            await wait_until(lambda: any(w.transport.get_write_buffer_size() > 0 for w in srv._writers), 5)
+            stalled = [w.transport for w in srv._writers]
+            await wait_until(lambda: not srv._writers, 3)
+            await wait_until(lambda: all(is_socket_closed(t) for t in stalled), 2)
+        assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert not seen, "an unhandled exception reached the event loop"
+    finally:
+        loop.set_exception_handler(prev_handler)
+        sock.close()
+        await srv.aclose()
+
+
+def is_socket_closed(transport: asyncio.BaseTransport) -> bool:
+    return transport.get_extra_info("socket").fileno() == -1
+
+
+async def test_f2_3_unread_output_below_the_write_mark_does_not_leave_a_socket_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`drain()` returns at once while little is queued; closing then waits for a reader that never reads."""
+
+    async def returns_at_once(writer: asyncio.StreamWriter) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio.StreamWriter, "drain", returns_at_once)
+    monkeypatch.setattr(DnsServer, "TCP_IDLE_SECONDS", 0.2)
+    monkeypatch.setattr(DnsServer, "_CLOSE_WAIT", 0.2)
+
+    async def large(ctx: Ctx) -> DNSRecord:
+        r = ctx.req.reply()
+        r.rr = list(_big_answer(ctx).rr) * 60
+        return r
+
+    srv = make_server(terminal=large)
+    await srv.start()
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client:
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            client.connect((HOST, srv.port))
+            frame = DNSRecord.question("a.example").pack()
+            client.sendall((struct.pack("!H", len(frame)) + frame) * 100)
+            await wait_until(lambda: any(w.transport.get_write_buffer_size() > 0 for w in srv._writers), 5)
+            stalled = [w.transport for w in srv._writers]
+            await wait_until(lambda: not srv._writers, 3)
+            await wait_until(lambda: all(is_socket_closed(t) for t in stalled), 2)
+    finally:
+        await srv.aclose()
+
+
+async def test_f2_3_sync_close_drops_accepted_tcp_clients() -> None:
+    """A client connected before close() must not keep getting answers from a stopped server."""
+    srv = make_server()
+    await srv.start()
+    try:
+        reader, writer = await asyncio.open_connection(HOST, srv.port)
+        try:
+            await wait_until(lambda: len(srv._writers) == 1)
+            srv.close()
+            async with asyncio.timeout(2):
+                with contextlib.suppress(ConnectionError):
+                    assert await reader.read(100) == b""
+        finally:
+            writer.close()
+    finally:
+        await srv.aclose()
+
+
+async def test_f2_3_upstream_fails_over_when_a_record_cannot_be_decoded() -> None:
+    """The parser raises UnicodeDecodeError, not DNSError, for a CAA record with invalid text."""
+
+    def unreadable(data: bytes) -> bytes:
+        head = DNSRecord.question("a.example")
+        head.header.id, head.header.qr = DNSRecord.parse(data).header.id, 1
+        body = bytearray(head.pack())
+        body[6:8] = struct.pack("!H", 1)  # announce one answer
+        rdata = b"\x00\x05issue\xff\xfe"
+        return bytes(body) + b"\xc0\x0c" + struct.pack("!HHIH", 257, 1, 60, len(rdata)) + rdata
+
+    bad, bad_port = await _start_udp_responder(unreadable)
+    good, good_port = await _start_udp_responder(_ok_udp_reply)
+    try:
+        q = DNSRecord.question("a.example")
+        upstream = UdpUpstream([(HOST, bad_port), (HOST, good_port)], timeout=0.2)
+        reply = await upstream(Ctx(q, "a.example.", "A", Verdict()))
+        assert reply.header.rcode == RCODE.NOERROR
+        assert str(reply.rr[0].rdata) == "93.184.0.7"
+    finally:
+        bad.close()
+        good.close()
+
+
+# ---------------------------------------------------------------- item 15: sync close and late UDP answers
+
+
+async def test_f2_3_sync_close_marks_server_not_running() -> None:
+    """Synchronous close() must clear _running so late TCP clients are turned away."""
+    srv = make_server()
+    await srv.start()
+    try:
+        assert srv._running is True
+        srv.close()
+        assert srv._running is False
+    finally:
+        await srv.aclose()
+
+
+async def test_f2_3_udp_handler_skips_send_when_transport_is_closing() -> None:
+    """A UDP handler that finishes after the transport started closing must not call sendto()."""
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def slow_upstream(ctx: Ctx) -> DNSRecord:
+        started.set()
+        await release.wait()
+        return ctx.req.reply()
+
+    srv = make_server(slow_upstream)
+    transport = Mock(spec=asyncio.DatagramTransport)
+    transport.is_closing.return_value = False
+    task = asyncio.create_task(srv._handle_udp(transport, DNSRecord.question("a.example").pack(), (HOST, 10053)))
+    await started.wait()
+    transport.is_closing.return_value = True  # the listener closed while the query was in flight
+    release.set()
+    await task
+    transport.sendto.assert_not_called()
