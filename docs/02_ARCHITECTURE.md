@@ -469,8 +469,8 @@ Tiền tố `/api/v1`. Lỗi trả theo **RFC 9457 Problem Details** (`applicati
 | POST | `/auth/login` | Phụ huynh | Đăng nhập (+TOTP) → set cookie phiên | 200 / 401 / 423 (đang khóa) / 429 |
 | POST | `/auth/logout` | Phụ huynh | Hủy phiên server-side | 204 |
 | POST | `/enroll-codes` | Phụ huynh | Tạo mã 8 ký tự (Crockford Base32), hạn 10 phút | 201 |
-| POST | `/enroll` | Agent | Đổi mã lấy `device_id` + token | 201 / 410 (hết hạn) / 409 (đã dùng) |
-| POST | `/token/refresh` | Agent | Xoay vòng refresh token (phát hiện tái sử dụng → thu hồi cả họ) | 200 / 401 |
+| POST | `/enroll` | Agent | Đổi mã lấy `device_id` + token + public key ký policy (`server_pubkey`, `kid`) + `server_time` | 201 / 404 (mã không tồn tại) / 409 (đã dùng) / 410 (hết hạn) / 422 / 429 (5/phút/IP, `Retry-After`) |
+| POST | `/token/refresh` | Agent | Xoay vòng refresh token (phát hiện tái sử dụng → thu hồi cả họ + thu hồi thiết bị); mọi lỗi token = 401 `invalid_refresh` | 200 / 401 / 422 |
 | POST | `/heartbeat` | Agent | Trạng thái + `policy_version` → `latest_version`, `pending_commands`, `server_time` | 200 |
 | GET | `/policy` | Agent | Policy đã ký; hỗ trợ `If-None-Match` | 200 / 304 |
 | POST | `/events:batch` | Agent | ≤ 500 sự kiện, gzip; trả danh sách `eid` đã nhận | 200 / 413 / 422 |
@@ -552,7 +552,7 @@ Agent kiểm tra: chữ ký đúng, `device_id` của mình, `not_after` chưa q
 
 1. Phụ huynh tạo mã: server sinh 40 bit ngẫu nhiên (`secrets`) → 8 ký tự Crockford Base32 (không nhầm 0/O, 1/I), lưu **băm** của mã, hạn 10 phút, 1 lần.
 2. Agent lần đầu: sinh cặp khóa Ed25519 của thiết bị (private key bảo vệ bằng DPAPI machine scope), gửi `{code, fingerprint_hash, agent_pubkey}`. Fingerprint = `SHA256(MachineGuid || salt_cài_đặt)` — không gửi MAC/serial thô (NT2).
-3. Server: kiểm tra mã (so sánh hằng thời gian), rate-limit 5 lần/phút/IP, tạo `device`, trả `device_id`, `access` (15 phút), `refresh` (30 ngày, xoay vòng), policy hiện hành, public key server. Ghi audit `consent_recorded`.
+3. Server: tra mã theo `SHA256(mã)` (không bao giờ so sánh mã gốc nên thời gian phản hồi không lộ gì về mã — đáp ứng yêu cầu "so sánh hằng thời gian", xem spec T-011 §5), rate-limit 5 lần/phút/IP, tạo `device` (cài lại trên cùng máy → thu hồi thiết bị cũ), trả `device_id`, `child_id`, `access` (15 phút), `refresh` (30 ngày, xoay vòng), public key **ký policy** + `kid` (agent pin), `server_time`. Policy lấy ngay sau đó bằng `GET /policy`. Ghi audit `consent_recorded`. Mọi lỗi theo problem+json với `code` ổn định (`enroll_code_not_found` / `enroll_code_used` / `enroll_code_expired` / `rate_limited`).
 
 ### 7.2 Heartbeat 60 s và đồng bộ chính sách
 

@@ -19,7 +19,7 @@
 | T-008 | F3.2 | 1 | Server+UI | Chốt **hợp đồng B** `web/viewmodels.py` ✅ — thêm view model + fixture cho mọi trang dashboard | — |
 | T-009 | F3.2,F3.3 | 1 | UI | Wireframe tray (5 cửa sổ) và dashboard (7 trang), mobile-first 360 px | — |
 | T-010 | F2.1,F4.3 | 2 | Client | `AppRule`, `DomainRule`, `Policy.evaluate_*`, `PolicyEngine` kiểm chữ ký (dùng `ogk_core.crypto` ✅) + chống rollback | T-012 |
-| T-011 | F4.5 | 2 | Server | `POST /enroll-codes`, `POST /enroll`, token thiết bị (JWT EdDSA + refresh xoay vòng) | T-006 |
+| T-011 | F4.5 | 2 | Server | `POST /enroll`, `POST /token/refresh`, token thiết bị (JWT EdDSA + refresh xoay vòng), use case tạo mã + CLI dev (`/enroll-codes` chuyển sang T-050) | T-006 |
 | T-012 | F4.6 | 2 | Server | `POST /heartbeat`, `GET /policy` (ETag/304), hoàn thiện `protocol/messages.py` + test vector | T-006 |
 | T-013 | F4.6 | 2 | Client | Host dịch vụ pywin32 + `Supervisor` (EventBus ✅) | T-005 |
 | T-014 | F4.6 | 2 | Client | `SyncClient` (httpx HTTP/2, CA pinning, heartbeat 55±5 s) + outbox SQLite + policy cache | T-012 |
@@ -49,7 +49,7 @@
 | T-047 | F4.4,NT5 | 5 | Server+UI | Audit hash chain + API (Server); trang audit dashboard + tray "Bố mẹ đã thay đổi gì" (UI) | T-006 |
 | T-048 | NT3 | 5 | Server | Use case xin giờ / báo chặn nhầm: tạo, duyệt, từ chối → `override_granted` | T-044 |
 | T-049 | NT3 | 5 | UI | Hộp thoại xin giờ (tray) + nút Duyệt/Từ chối (dashboard) + hiển thị kết quả cho trẻ | T-048, T-015 |
-| T-050 | F5 | 6 | Server | Argon2id, khóa tạm, rate limit, cookie phiên, CSRF, TOTP | T-006 |
+| T-050 | F5 | 6 | Server | Argon2id, khóa tạm, rate limit, cookie phiên, CSRF, TOTP; route `POST /enroll-codes` (từ T-011) | T-006, T-011 |
 | T-051 | F5 | 6 | Server | AES-GCM trường nhạy cảm + HMAC tra cứu email | T-006 |
 | T-052 | F2.6 | 6 | Client | Chặn DoH: canary ✅, registry policy trình duyệt, firewall/WFP | T-031 |
 | T-053 | F5 | 6 | Client | DPAPI cho khóa thiết bị/refresh token; ACL ProgramData; ghim SPKI | T-014 |
