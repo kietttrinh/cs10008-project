@@ -40,12 +40,14 @@ class TrayConversation:
         link: TrayLink,
         *,
         hello_timeout_sec: float,
+        silent_timeout_sec: float = 15.0,
         on_adopted: Callable[[], None],
     ) -> None:
         self._bus = bus
         self._presence = presence
         self._link = link
         self._hello_timeout = hello_timeout_sec
+        self._silent_timeout = silent_timeout_sec
         self._on_adopted = on_adopted
         self._drops = 0
 
@@ -82,7 +84,12 @@ class TrayConversation:
 
     async def _listen(self) -> None:
         while True:
-            frame = await self._link.read_frame()
+            try:
+                async with asyncio.timeout(self._silent_timeout):
+                    frame = await self._link.read_frame()
+            except TimeoutError:
+                log.warning("pipe_tray_silent")  # NT1: a silent tray must not keep the gate open
+                return
             if isinstance(frame, FrameEnd):
                 self._decode(frame)
                 return

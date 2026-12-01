@@ -152,6 +152,35 @@ def test_nt1_stub_run_stops_cleanly_on_ctrl_c() -> None:
     assert rig.client.closed
 
 
+def test_nt1_stub_allow_any_server_flag_prints_warning_and_passes_option(capsys: pytest.CaptureFixture[str]) -> None:
+    rig = Rig()
+    seen: dict[str, object] = {}
+
+    def build(max_locks: int, send_unlock: bool, *, allow_any_server: bool = False) -> tray_stub.TrayStub:
+        seen.update({"max_locks": max_locks, "send_unlock": send_unlock, "allow_any_server": allow_any_server})
+        return rig.stub
+
+    def interrupt(_seconds: float) -> None:
+        raise KeyboardInterrupt
+
+    code = tray_stub.main(["--allow-any-server"], platform="win32", build_stub=build, sleep=interrupt)
+    assert code == 0
+    assert seen["allow_any_server"] is True
+    assert "warning=pipe_owner_check_disabled" in capsys.readouterr().out
+
+
+def test_nt1_stub_reports_untrusted_server_code() -> None:
+    rig = Rig()
+
+    def reject() -> bool:
+        raise OSError("pipe_server_untrusted")
+
+    rig.client.connect = reject  # type: ignore[method-assign]
+    assert not rig.stub.step(100.0)
+    assert rig.client.closed
+    assert "tray_stub: refused code=pipe_server_untrusted" in rig.lines
+
+
 @pytest.mark.parametrize("main", [tray_stub.main, pipe_squat.main], ids=["tray_stub", "pipe_squat"])
 def test_nt1_devkit_pipe_tools_refuse_other_systems(main: object, capsys: pytest.CaptureFixture[str]) -> None:
     assert main([], platform="darwin") == 2  # type: ignore[operator]

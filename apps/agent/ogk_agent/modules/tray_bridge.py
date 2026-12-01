@@ -56,10 +56,16 @@ class BridgeTimings:
     tick_sec: float = 1.0
     status_sec: float = 5.0  # an unchanged status is repeated this often
     flush_sec: float = 0.5  # at stop, how long queued messages may still leave
+    silent_sec: float = 15.0  # no message from the tray for this long closes the gate (NT1)
 
 
 class TrayBridge(Module):
     """Accept the tray, forward events both ways and report the pipe's health.
+
+    The tray sends its input report about once per second. If no message arrives from the
+    connected tray for 15 s (`BridgeTimings.silent_sec`), the bridge closes that connection
+    and publishes `TrayLost` for the owning connection only, so a frozen or silent tray
+    cannot keep the NT1 enforcement gate open.
 
     Attach the enforcement gate to the bus BEFORE building this module, and build it AFTER
     the modules whose state `status` reads: handlers run in subscription order.
@@ -172,6 +178,7 @@ class TrayBridge(Module):
             self._presence,
             link,
             hello_timeout_sec=self._timings.hello_sec,
+            silent_timeout_sec=self._timings.silent_sec,
             on_adopted=lambda: self._feed.push(force=True),
         )
         task = asyncio.create_task(conversation.run(), name="ogk-pipe-client")

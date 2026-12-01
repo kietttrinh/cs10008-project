@@ -75,8 +75,9 @@ class TrayStub:
                 self._reported_at = now
                 self._report()
             self._read()
-        except OSError:
-            self._print("disconnected")
+        except OSError as error:
+            code = str(error)
+            self._print(f"refused code={code}" if code == "pipe_server_untrusted" else "disconnected")
             self.close()
             return False
         return True
@@ -167,7 +168,7 @@ def run(stub: TrayStub, *, clock: Callable[[], float] = time.monotonic, sleep: C
         return 0
 
 
-def _windows_stub(max_locks: int, send_unlock: bool) -> TrayStub:
+def _windows_stub(max_locks: int, send_unlock: bool, *, allow_any_server: bool = False) -> TrayStub:
     from ogk_agent.platform.windows.foreground import WindowsForegroundReader
     from ogk_agent.platform.windows.lock import WindowsLocker
     from ogk_agent.platform.windows.pipe_client import Win32PipeClient
@@ -177,7 +178,7 @@ def _windows_stub(max_locks: int, send_unlock: bool) -> TrayStub:
     if session_id is None:
         raise SystemExit("tray_stub: session_unknown")
     return TrayStub(
-        Win32PipeClient(),
+        Win32PipeClient(allow_any_server=allow_any_server),
         WindowsLocker(),
         WindowsForegroundReader(),
         session_id=session_id,
@@ -187,16 +188,31 @@ def _windows_stub(max_locks: int, send_unlock: bool) -> TrayStub:
     )
 
 
-def main(argv: Sequence[str] | None = None, *, platform: str = sys.platform) -> int:
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    platform: str = sys.platform,
+    build_stub: Callable[..., TrayStub] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+) -> int:
     parser = argparse.ArgumentParser(description="Developer stand-in for the OGK tray (console).")
     parser.add_argument("--max-locks", type=int, default=2, help="lock at most this often; 0 means no limit")
     parser.add_argument("--send-unlock", action="store_true", help="send a forged unlock message once")
+    parser.add_argument(
+        "--allow-any-server",
+        action="store_true",
+        help="dev only: accept a pipe owned by any user (for a service run from a normal console)",
+    )
     args = parser.parse_args(argv)
     if platform != "win32":
         print("tray_stub: windows_only")
         return 2
     print("tray_stub: developer stand-in, visible on purpose (NT1); Ctrl+C stops it", flush=True)
-    return run(_windows_stub(args.max_locks, args.send_unlock), sleep=time.sleep)
+    if args.allow_any_server:
+        # Make it obvious in the console that anti-squatting server verification is off.
+        print("tray_stub: warning=pipe_owner_check_disabled (dev only: accepts any pipe owner)", flush=True)
+    factory = build_stub if build_stub is not None else _windows_stub
+    return run(factory(args.max_locks, args.send_unlock, allow_any_server=args.allow_any_server), sleep=sleep)
 
 
 if __name__ == "__main__":
