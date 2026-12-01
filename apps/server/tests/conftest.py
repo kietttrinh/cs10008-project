@@ -1,0 +1,58 @@
+"""Shared server fixtures: a migrated-schema SQLite file per test and a family seeder.
+
+Owner: SV-Server · Task: T-011
+"""
+
+from __future__ import annotations
+
+import secrets
+import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+from ogk_server.infra.db import Database
+from ogk_server.infra.models import Base, Child, Device, Parent
+
+
+@pytest.fixture
+async def db(tmp_path: Path) -> AsyncIterator[Database]:
+    """A fresh file database (WAL needs a file) with every table created."""
+    database = Database(f"sqlite+aiosqlite:///{tmp_path / 'ogk.db'}")
+    async with database.engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield database
+    await database.dispose()
+
+
+@dataclass(frozen=True)
+class Family:
+    parent_id: uuid.UUID
+    child_id: uuid.UUID
+    device_id: uuid.UUID
+
+
+Seed = Callable[..., Awaitable[Family]]
+
+
+@pytest.fixture
+def seed(db: Database) -> Seed:
+    """``await seed()`` → a new parent with one child and one device (``device_status`` to change it)."""
+
+    async def _seed(device_status: str = "active") -> Family:
+        async with db.sessions() as session, session.begin():
+            parent = Parent(email_enc="enc", email_hash=secrets.token_hex(32), pw_hash="x", account_name_enc="enc")
+            session.add(parent)
+            await session.flush()
+            child = Child(parent_id=parent.id, display_name_enc="enc", birth_year=2016)
+            session.add(child)
+            await session.flush()
+            fingerprint = secrets.token_hex(32)  # unique: at most one active device per machine
+            device = Device(child_id=child.id, fingerprint_hash=fingerprint, agent_pubkey=b"k" * 32)
+            device.status = device_status
+            session.add(device)
+            await session.flush()
+            return Family(parent.id, child.id, device.id)
+
+    return _seed

@@ -6,26 +6,17 @@ Owner: SV-Server · Task: T-011
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncIterator
-from pathlib import Path
 
 import httpx
 import pytest
 from fastapi import Depends, FastAPI
 from ogk_server.infra.db import Database, get_session
-from ogk_server.infra.models import Base, Device, Parent
+from ogk_server.infra.models import Device, Parent
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-
-@pytest.fixture
-async def db(tmp_path: Path) -> AsyncIterator[Database]:
-    database = Database(f"sqlite+aiosqlite:///{tmp_path / 'ogk.db'}")
-    async with database.engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-    yield database
-    await database.dispose()
+# The `db` fixture (fresh SQLite file with every table) comes from tests/conftest.py.
 
 
 def _parent() -> Parent:
