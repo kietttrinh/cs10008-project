@@ -233,12 +233,22 @@ class ServiceHost:
         return outcome
 
     def _launch_outcome(self) -> bool | None:
-        if self._stop_requested.is_set() or self.finished.is_set():
+        """True once the agent launched, False if it never will, None while still unknown.
+
+        An agent may launch and end before this thread looks. It still did launch, so
+        RUNNING is reported first and the failure follows.
+
+        `finished` is read FIRST. The loop thread sets `launched` before `finished`, so
+        "ended" read first and "not launched" read after it really means never launched.
+        Read the other way round, the whole run could fit between the two reads.
+        """
+        if self._stop_requested.is_set():
             return False
+        ended = self.finished.is_set()
         agent = self._agent
         if agent is not None and agent.launched.is_set():
             return True
-        return None
+        return False if ended else None
 
     def _report_unless_stopping(self, state: ServiceState, checkpoint: int = 0) -> bool:
         """Send a start-side report, unless a stop was requested (then send nothing)."""
