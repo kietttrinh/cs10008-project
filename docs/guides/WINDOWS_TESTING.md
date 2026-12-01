@@ -139,7 +139,7 @@ Use a disposable test VM: the commands add Windows Firewall rules and machine-wi
    $v1 = Join-Path $env:OGK_POLICY_TEST_DIR "v1"
    $v2 = Join-Path $env:OGK_POLICY_TEST_DIR "v2"
    uv run python apps/agent/devkit/sign_policy.py --now --version 1 --block-domain blocked-1.example --key-file "$key" --out "$v1"
-   uv run python apps/agent/devkit/sign_policy.py --now --version 2 --block-domain blocked-2.example --key-file "$key" --out "$v2"
+   .\.venv\Scripts\python.exe apps\agent\devkit\sign_policy.py --now --version 2 --block-domain blocked-2.example --key-file "$key" --out "$v2"
    $original = Get-Content -Raw (Join-Path $v2 "policy.json")
    $original -creplace 'blocked-2\.example', 'blocker-2.example' |
        Set-Content -Encoding ascii (Join-Path $env:OGK_POLICY_TEST_DIR "tampered.json")
@@ -440,6 +440,57 @@ What still needs hands:
 - **Unlocking after lock / Win+L:** when `quota` reaches `LOCKED`, Windows locks the Remote Desktop session; you must unlock the screen by hand to observe the relock or press Ctrl+C in window 1. Manual `Win+L` lock/unlock accounting also requires interactive sign-in.
 - **Sleep and resume:** putting the machine to sleep (`Start → Power → Sleep`) and waking it up to compare `time.monotonic()` and SCM power callbacks.
 - **Reboot / Fast Startup:** restarting Windows (`Start → Power → Restart`) and re-running `demo_run.ps1 -Resume` to confirm that the saved counter resumes within 30 seconds.
+
+### T-075 rule-change log
+
+The local rule-change log lives at `%LOCALAPPDATA%\OGK-demo\OGK\rule_changes.jsonl` during a demo run (`demo_run.ps1` sets `$env:ProgramData = "$env:LOCALAPPDATA\OGK-demo"`), and at `%ProgramData%\OGK\rule_changes.jsonl` for the installed Windows service.
+
+1. In an elevated PowerShell window from the repository root, start the demo (pass `-AnySession` when running over Remote Desktop) with a 30-minute quota so it does not lock while you inspect the log:
+
+   ```powershell
+   .\apps\agent\devkit\demo_run.ps1 -AnySession -QuotaMinutes 30
+   ```
+
+2. In a second PowerShell window from the repository root, inspect `rule_changes.jsonl`. Line 1 is the header (`{"v":1,"processed_version":1,"snapshot":{...}}`); line 2 is the initial `policy.first_applied` item for version 1:
+
+   ```powershell
+   $data = Join-Path $env:LOCALAPPDATA "OGK-demo\OGK"
+   $log = Join-Path $data "rule_changes.jsonl"
+   Get-Content -LiteralPath $log
+   ```
+
+3. Stop the demo in window 1 with Ctrl+C. Sign a second policy (`--version 2`; the version must be strictly greater than `processed_version`, and `--force` replaces `keys.json` because `demo_run.ps1` used an ephemeral development key) into the same `$data` folder with another weekday quota (`--quota-weekday 45`, keeping `--quota-weekend 30`), a new blocked domain (`--block-domain blocked-2.example`), and the same `ping.exe` block rule so only the quota and domains change:
+
+   ```powershell
+   $hash = (Get-FileHash "$env:SystemRoot\System32\ping.exe" -Algorithm SHA256).Hash.ToLower()
+   uv run python apps/agent/devkit/sign_policy.py --now --version 2 --quota-weekday 45 --quota-weekend 30 `
+       --block-domain blocked-2.example --block-app "ping.exe:$hash" --set-by "Mom" --force --out "$data"
+   ```
+
+4. Resume the demo with the existing data folder:
+
+   ```powershell
+   .\apps\agent\devkit\demo_run.ps1 -AnySession -Resume
+   ```
+
+   Read `$log` again in window 2:
+
+   ```powershell
+   Get-Content -LiteralPath $log
+   ```
+
+   Expect the header to show `"processed_version":2` and the updated `snapshot`, followed by `policy.first_applied` (version 1) and three version-2 items with `"actor_display":"Mom"` and `"ts"` set to the policy's `issued_at`:
+   - `policy.quota_updated` with `"params":{"day_type":"weekday","from_min":30,"to_min":45}`
+   - `policy.domain_blocked` with `"target":"blocked-2.example"`
+   - `policy.domain_unblocked` with `"target":"blocked-1.example"`
+
+5. Stop the demo with Ctrl+C and start `.\apps\agent\devkit\demo_run.ps1 -AnySession -Resume` a second time. Run `Get-Content -LiteralPath $log` again and confirm that nothing new was appended (re-activating version 2 is a no-op because `policy.version <= processed_version`).
+
+6. Once an installation provisions the folder (the installer is not delivered yet, so this step is still open), check its permissions with `icacls` and confirm that write access belongs to `NT AUTHORITY\SYSTEM` and `BUILTIN\Administrators` while a Standard user account cannot modify or replace `rule_changes.jsonl`:
+
+   ```powershell
+   icacls "$env:ProgramData\OGK"
+   ```
 
 ## 5. Known traps
 

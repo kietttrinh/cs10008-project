@@ -256,10 +256,8 @@ def production_builder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Itera
         structlog.configure(**old_config)
 
 
-async def test_production_runs_signed_policy_and_stops_counting_when_locked(
-    tmp_path: Path,
-    production_builder: FakeClock,
-) -> None:
+@pytest.fixture
+def production_cached_policy(tmp_path: Path, production_builder: FakeClock) -> None:
     from apps.agent.devkit.sign_policy import DEV_CHILD_ID
     from apps.agent.devkit.sign_policy import main as sign_policy
 
@@ -284,9 +282,24 @@ async def test_production_runs_signed_policy_and_stops_counting_when_locked(
         )
         == 0
     )
+
+
+async def test_f4_4_production_records_cached_rules(tmp_path: Path, production_cached_policy: None) -> None:
     agent = agent_module.build_production_agent()
-    assert [module.name for module in agent.modules] == ["screen_time", "policy_engine"]
-    meter, _ = agent.modules
+    assert [module.name for module in agent.modules] == ["screen_time", "rule_changes", "policy_engine"]
+    async with running_agent(agent):
+        header, item = (tmp_path / "rule_changes.jsonl").read_text(encoding="utf-8").splitlines()
+        assert json.loads(header)["processed_version"] == 7
+        assert json.loads(item)["action_code"] == "policy.first_applied"
+
+
+async def test_production_runs_signed_policy_and_stops_counting_when_locked(
+    tmp_path: Path,
+    production_builder: FakeClock,
+    production_cached_policy: None,
+) -> None:
+    agent = agent_module.build_production_agent()
+    meter = agent.modules[0]
     assert isinstance(meter, ScreenTimeMeter)
     locks: list[LockRequested] = []
     activated: list[PolicyActivated] = []
@@ -355,16 +368,22 @@ async def test_production_falls_back_to_safe_policy(
         for name in ("keys.json", "policy.json"):
             (tmp_path / name).write_text("{", encoding="utf-8")
     agent = agent_module.build_production_agent()
-    meter, _ = agent.modules
+    meter = agent.modules[0]
     assert isinstance(meter, ScreenTimeMeter)
+    activated: list[PolicyActivated] = []
+    agent.bus.subscribe(PolicyActivated, record_into(activated))
     async with running_agent(agent):
+        assert [event.policy.version for event in activated] == [0]
         production_builder.advance(5)
         await meter.tick_once()
         status = read_status(tmp_path / "status.json")
         assert status["policy_version"] == 0
         assert not status["gate_open"]
+        assert not (tmp_path / "rule_changes.jsonl").exists()
         records = (tmp_path / "logs" / "agent.log").read_text(encoding="utf-8").splitlines()
-        assert codes <= {json.loads(line).get("code") for line in records}
+        entries = [json.loads(line) for line in records]
+        assert codes <= {entry.get("code") for entry in entries}
+        assert all(not entry["event"].startswith("rule_changes_") for entry in entries)
         assert all("private_strategy" not in line for line in records)
 
 
@@ -374,7 +393,7 @@ async def test_production_dev_tray_starts_before_the_engine(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     agent = agent_module.build_production_agent(dev_tray=True)
-    assert [module.name for module in agent.modules] == ["dev_tray", "screen_time", "policy_engine"]
+    assert [module.name for module in agent.modules] == ["dev_tray", "screen_time", "rule_changes", "policy_engine"]
     seen: list[object] = []
     agent.bus.subscribe(TrayConnected, record_into(seen))
     agent.bus.subscribe(PolicyActivated, record_into(seen))
@@ -457,7 +476,12 @@ async def test_production_agent_places_app_guard_between_meter_and_engine(
     marker = _Marker(EventBus(), None)  # type: ignore[arg-type]
     monkeypatch.setattr(agent_module, "_app_guard_module", lambda bus, ctx, gate, sessions, platform: marker)
     agent = agent_module.build_production_agent()
-    assert [type(module).__name__ for module in agent.modules] == ["ScreenTimeMeter", "_Marker", "PolicyEngine"]
+    assert [type(module).__name__ for module in agent.modules] == [
+        "ScreenTimeMeter",
+        "_Marker",
+        "RuleChangeRecorder",
+        "PolicyEngine",
+    ]
 
 
 def _load_process_monitors() -> None:
