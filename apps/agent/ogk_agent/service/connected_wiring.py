@@ -94,11 +94,16 @@ def command_url(config: AgentConfig) -> str:
 
 
 def make_transport(config: AgentConfig, agent_version: str) -> tuple[httpx.AsyncClient, ssl.SSLContext | None]:
-    """Create one pin-checking context for both HTTP and WebSocket handshakes."""
+    """Create the HTTP client and the WebSocket context, each with its own pin-checking context.
+
+    Two contexts, because the WebSocket upgrade needs HTTP/1.1 while the HTTP client may use HTTP/2.
+    Both check the same pins in the handshake, before any request or token is written.
+    """
+    client = make_client(config, agent_version)
     context = make_tls_context(config) if command_url(config).startswith("wss:") else None
     if context is not None:
         context.set_alpn_protocols(["http/1.1"])
-    return make_client(config, agent_version, tls_context=context), context
+    return client, context
 
 
 def _secret_store(folder: Path, platform: str) -> SecretStore:
@@ -155,7 +160,8 @@ def build_connected_modules(
     intake = _make_intake(bus, ctx, device_id, keys, api, gate, engine)
     channel = _make_channel(bus, ctx, config, tls_context, agent_version, api, intake)
     sync = _make_sync(bus, ctx, outbox, api, device_id, agent_version, meter, engine, channel, intake)
-    return early, [channel, sync]
+    # Stopping runs in reverse: the channel stops first, so a refresh command cannot reach a stopped sync client.
+    return early, [sync, channel]
 
 
 def _make_intake(

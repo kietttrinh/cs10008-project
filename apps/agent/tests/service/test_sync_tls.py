@@ -184,17 +184,26 @@ async def test_plain_websocket_requires_explicit_loopback_development() -> None:
         command_url(AgentConfig(server_url="http://example.test", allow_insecure_dev=True))
 
 
-async def test_shared_tls_keeps_websocket_upgrade_compatible(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_http_client_may_use_http2_while_the_websocket_context_stays_http11(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from ogk_agent.service.connected_wiring import make_transport
 
     bundle = generate_dev_ca(tmp_path / "server")
-    async with tls_peer(bundle, monkeypatch, loopback=False, prefer_http2=True) as (port, received):
+    async with tls_peer(bundle, monkeypatch, loopback=True, prefer_http2=True) as (port, received):
         config = AgentConfig(server_url=f"https://127.0.0.1:{port}", ca_file=str(bundle.ca_pem), spki_pins=[bundle.pin])
-        client, _context = make_transport(config, "1.0")
+        client, context = make_transport(config, "1.0")
+        assert context is not None
         async with client:
-            # Inspect the first bytes even if the peer cannot interpret an unexpected protocol.
             task = asyncio.create_task(client.post("heartbeat"))
             try:
-                assert (await asyncio.wait_for(received, 5)).startswith(b"POST /api/v1/heartbeat HTTP/1.1")
+                # The HTTP client multiplexes over HTTP/2 when the server offers it.
+                assert (await asyncio.wait_for(received, 5)).startswith(b"PRI * HTTP/2.0")
             finally:
                 await asyncio.gather(task, return_exceptions=True)
+        # The WebSocket context asks for HTTP/1.1 only, because an upgrade does not exist in HTTP/2.
+        _reader, writer = await asyncio.open_connection("127.0.0.1", port, ssl=context, server_hostname="127.0.0.1")
+        try:
+            assert writer.get_extra_info("ssl_object").selected_alpn_protocol() == "http/1.1"
+        finally:
+            writer.close()
