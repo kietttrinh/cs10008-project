@@ -42,7 +42,8 @@ def problem(status: int, code: str, headers: dict[str, str] | None = None, **ext
 
 
 async def _enroll_error(_request: Request, exc: Exception) -> JSONResponse:
-    assert isinstance(exc, EnrollError)
+    if not isinstance(exc, EnrollError):  # a real check: asserts vanish under -O
+        raise exc
     return problem(_ENROLL_STATUS.get(type(exc), 400), exc.code)
 
 
@@ -55,19 +56,22 @@ async def _not_found(_request: Request, _exc: Exception) -> JSONResponse:
 
 
 async def _rate_limited(_request: Request, exc: Exception) -> JSONResponse:
-    assert isinstance(exc, RateLimited)
+    if not isinstance(exc, RateLimited):  # a real check: asserts vanish under -O
+        raise exc
     return problem(429, "rate_limited", headers={"Retry-After": str(exc.retry_after)})
 
 
 async def _validation(_request: Request, exc: Exception) -> JSONResponse:
-    assert isinstance(exc, RequestValidationError)
+    if not isinstance(exc, RequestValidationError):  # a real check: asserts vanish under -O
+        raise exc
     errors = [{"loc": list(e["loc"]), "type": e["type"], "msg": e["msg"]} for e in exc.errors()]
     return problem(422, "invalid_request", errors=errors)
 
 
 async def _http_error(_request: Request, exc: Exception) -> JSONResponse:
     """FastAPI/Starlette errors (e.g. ``current_device``'s 401, unknown route 404, 405)."""
-    assert isinstance(exc, StarletteHTTPException)
+    if not isinstance(exc, StarletteHTTPException):  # a real check: asserts vanish under -O
+        raise exc
     detail = exc.detail if isinstance(exc.detail, str) else ""
     code = detail if _CODE.match(detail) else HTTPStatus(exc.status_code).phrase.lower().replace(" ", "_")
     return problem(exc.status_code, code, headers=getattr(exc, "headers", None))
