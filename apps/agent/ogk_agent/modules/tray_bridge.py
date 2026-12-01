@@ -1,0 +1,227 @@
+"""TrayBridge: connects the service to the tray in the child's session over the pipe.
+
+The service runs in session 0 and cannot show anything or read the child's input. This module
+accepts the tray's connection, turns its reports into bus events and turns the service's
+decisions into messages. It decides nothing about rules: the tray can only report and ask,
+and no message from it can unlock, add time or change a rule.
+
+Owner: SV-Client · Task: T-015
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import Any
+
+import structlog
+from ogk_core.protocol import ipc
+
+from ogk_agent.ipc import tray_messages
+from ogk_agent.ipc.pipe_server import PipeConnection, PipeNameTaken, PipeServer
+from ogk_agent.ipc.tray_conversation import TrayConversation
+from ogk_agent.ipc.tray_link import TrayLink
+from ogk_agent.ipc.tray_presence import TrayPresence
+from ogk_agent.ipc.tray_status import StatusFeed, StatusProvider
+from ogk_agent.modules.base import AgentContext, HealthReport, Module
+from ogk_agent.platform.session_signals import SessionInfo
+from ogk_agent.service.bus_messages import (
+    AppBlocked,
+    DomainBlocked,
+    GraceStarted,
+    LockRequested,
+    PolicyActivated,
+    QuotaWarning,
+    SessionChanged,
+    UnlockGranted,
+)
+from ogk_agent.service.event_bus import EventBus
+
+log = structlog.get_logger()
+
+_QUEUE_SIZE = 256
+_NOTICES = (QuotaWarning, GraceStarted, LockRequested, AppBlocked, DomainBlocked)
+
+
+@dataclass(frozen=True, slots=True)
+class BridgeTimings:
+    """Timings in seconds; tests pass their own.
+
+    Owner: SV-Client · Task: T-015
+    """
+
+    hello_sec: float = 5.0  # a client must say Hello within this
+    send_sec: float = 2.0  # one write may take this long before the tray counts as stuck
+    tick_sec: float = 1.0
+    status_sec: float = 5.0  # an unchanged status is repeated this often
+    flush_sec: float = 0.5  # at stop, how long queued messages may still leave
+    silent_sec: float = 15.0  # no message from the tray for this long closes the gate (NT1)
+
+
+class TrayBridge(Module):
+    """Accept the tray, forward events both ways and report the pipe's health.
+
+    The tray sends its input report about once per second. If no message arrives from the
+    connected tray for 15 s (`BridgeTimings.silent_sec`), the bridge closes that connection
+    and publishes `TrayLost` for the owning connection only, so a frozen or silent tray
+    cannot keep the NT1 enforcement gate open.
+
+    Attach the enforcement gate to the bus BEFORE building this module, and build it AFTER
+    the modules whose state `status` reads: handlers run in subscription order.
+
+    Owner: SV-Client · Task: T-015
+    """
+
+    name = "tray_bridge"
+
+    def __init__(
+        self,
+        bus: EventBus,
+        ctx: AgentContext,
+        *,
+        server: PipeServer,
+        sessions: SessionInfo,
+        status: StatusProvider,
+        send_lock_now: bool,
+        timings: BridgeTimings = BridgeTimings(),
+        queue_size: int = _QUEUE_SIZE,
+    ) -> None:
+        super().__init__(bus, ctx)
+        self._server = server
+        self._presence = TrayPresence(bus, sessions)
+        self._feed = StatusFeed(ctx.clock, status, self.send, interval_sec=timings.status_sec)
+        self._send_lock_now = send_lock_now  # False in overlay mode: the coordinator shows the lock
+        self._timings = timings
+        self._queue_size = queue_size
+        self._running = False
+        self._failure: str | None = None
+        self._rule_owner = ""  # who set the rules, for the grace message (NT4)
+        self._loops: tuple[asyncio.Task[None], ...] = ()
+        self._conversations: set[asyncio.Task[None]] = set()
+        self._subscribe()
+
+    def _subscribe(self) -> None:
+        # Once, here: the supervisor restarts this same object.
+        for event_type in _NOTICES:
+            self.bus.subscribe(event_type, self._on_notice)
+        self.bus.subscribe(PolicyActivated, self._on_policy)
+        self.bus.subscribe(UnlockGranted, self._on_unlock)
+        self.bus.subscribe(SessionChanged, self._on_session)
+
+    async def start(self) -> None:
+        """Claim the pipe name and begin accepting. A taken name is reported, not raised."""
+        if self._running:
+            return
+        try:
+            await self._server.start()
+        except PipeNameTaken:
+            self._failure = PipeNameTaken.code
+            log.warning("pipe_squatted")  # threat S9: serve nothing, the gate stays closed
+            return
+        self._failure = None
+        self._running = True
+        self._presence.open()
+        self._loops = (
+            asyncio.create_task(self._accept(), name="ogk-pipe-accept"),
+            asyncio.create_task(self._run_ticks(), name="ogk-pipe-tick"),
+        )
+
+    async def stop(self) -> None:
+        """Release the tray (publishing `TrayLost` once), then every task and the pipe."""
+        self._running = False
+        loops, self._loops = self._loops, ()
+        await _cancel(loops)
+        await self._presence.shutdown(self._timings.flush_sec)
+        await _cancel(tuple(self._conversations))
+        await self._server.stop()
+        self._failure = None
+
+    async def health(self) -> HealthReport:
+        if self._failure is not None:
+            return HealthReport(ok=False, code=self._failure)
+        if self._running and any(task.done() for task in self._loops):
+            return HealthReport(ok=False, code="pipe_tick_stopped")
+        return HealthReport(ok=True)
+
+    def send(self, message: ipc.ServiceToTray) -> bool:
+        """Queue a message for the tray without waiting; False when there is no tray."""
+        return self._running and self._presence.send(message)
+
+    async def tick(self) -> None:
+        """Drop a tray that left the console and send the status when it is due."""
+        if not self._running:
+            return
+        await self._presence.release_stale()
+        self._feed.push()
+
+    async def _run_ticks(self) -> None:
+        while True:
+            await asyncio.sleep(self._timings.tick_sec)
+            try:
+                await self.tick()
+            except Exception:
+                log.warning("pipe_tick_failed")
+
+    async def _accept(self) -> None:
+        try:
+            while True:
+                self._serve(await self._server.accept())
+        except Exception:  # includes PipeClosed: nobody asked this loop to end
+            self._failure = "pipe_accept_failed"
+            log.warning("pipe_accept_failed")
+
+    def _serve(self, connection: PipeConnection) -> None:
+        link = TrayLink(connection, queue_size=self._queue_size, send_timeout_sec=self._timings.send_sec)
+        conversation = TrayConversation(
+            self.bus,
+            self._presence,
+            link,
+            hello_timeout_sec=self._timings.hello_sec,
+            silent_timeout_sec=self._timings.silent_sec,
+            on_adopted=lambda: self._feed.push(force=True),
+        )
+        task = asyncio.create_task(conversation.run(), name="ogk-pipe-client")
+        self._conversations.add(task)
+        task.add_done_callback(self._conversations.discard)
+
+    async def _on_notice(self, event: Any) -> None:
+        message = self._notice(event)
+        if message is not None:
+            self.send(message)
+
+    def _notice(self, event: object) -> ipc.ServiceToTray | None:
+        match event:
+            case QuotaWarning(minutes_left=minutes):
+                return tray_messages.warn(minutes)
+            case GraceStarted(seconds=seconds, reason_code=reason):
+                return tray_messages.grace_start(seconds, reason, self._rule_owner)
+            case LockRequested(reason_code=reason, set_by=set_by) if self._send_lock_now:
+                return ipc.LockNow(decision=tray_messages.lock_decision(reason, set_by))
+            case AppBlocked(exe_name=name, category=category, reason_code=reason, set_by=set_by):
+                view = tray_messages.decision_view("app", reason, set_by, subject=name, category=category)
+                return ipc.ShowBlocked(decision=view)
+            case DomainBlocked(domain=name, category=category, reason_code=reason, set_by=set_by):
+                view = tray_messages.decision_view("domain", reason, set_by, subject=name, category=category)
+                return ipc.ShowBlocked(decision=view)
+            case _:
+                return None
+
+    async def _on_policy(self, event: PolicyActivated) -> None:
+        # Remembered even before start(): the cached policy is announced while modules start.
+        self._rule_owner = event.policy.set_by_display
+        self._feed.push(force=True)
+
+    async def _on_unlock(self, _event: UnlockGranted) -> None:
+        self._feed.push(force=True)
+
+    async def _on_session(self, event: SessionChanged) -> None:
+        if self._running and event.kind in ("logoff", "console_disconnect"):
+            await self._presence.release_session(event.session_id)
+
+
+async def _cancel(tasks: Iterable[asyncio.Task[None]]) -> None:
+    pending = tuple(tasks)
+    for task in pending:
+        task.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)

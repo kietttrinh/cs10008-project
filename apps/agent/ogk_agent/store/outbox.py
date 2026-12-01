@@ -1,8 +1,209 @@
-"""SQLite outbox (WAL): write events first, send later, delete once the server confirms.
+"""Write events to SQLite before sending them to the server.
 
 Owner: SV-Client · Task: T-014
 """
 
 from __future__ import annotations
 
-# TODO(T-014): implement — see docs/05_IMPLEMENTATION.md and docs/specs/<task>.md
+import re
+import sqlite3
+from collections.abc import Callable, Iterable
+from datetime import UTC, datetime
+from pathlib import Path
+from time import monotonic
+from uuid import UUID, uuid4
+
+import structlog
+from ogk_core.domain.events import UsageEvent
+from pydantic import ValidationError
+
+_MAX_ROWS = 50_000
+_MAX_BATCH = 500
+_COMPACT_SKIP_ADDS = 100
+_COMPACT_MIN_FREED = 1
+_CORRUPTION_CODES = (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
+_DOMAIN_QUERY = "CASE WHEN json_valid(body) THEN json_extract(body, '$.type') END = 'domain_query'"
+log = structlog.get_logger()
+
+type _DomainGroup = tuple[datetime, str, UUID, UUID, UUID]
+
+
+class _IntegrityError(sqlite3.DatabaseError):
+    """SQLite ran its check but reported damage in the file."""
+
+
+class Outbox:
+    """Keep pending events on disk using a connection owned by the calling thread.
+
+    Owner: SV-Client · Task: T-014
+    """
+
+    def __init__(self, path: Path, *, clock: Callable[[], float] = monotonic) -> None:
+        self._path = path
+        self._clock = clock
+        self._compact_skip = 0
+        self.health_code = "ok"
+        try:
+            self._db = self._open()
+        except sqlite3.DatabaseError as exc:
+            # A busy or unwritable file may still contain valid events, so leave it alone.
+            code = getattr(exc, "sqlite_errorcode", 0) & 0xFF  # Ignore SQLite's extended error bits.
+            if not isinstance(exc, _IntegrityError) and code not in _CORRUPTION_CODES:
+                raise
+            self._quarantine()
+            self._db = self._open()
+            self.health_code = "outbox_corrupt_recovered"
+            log.warning(self.health_code)
+
+    def _open(self) -> sqlite3.Connection:
+        db = sqlite3.connect(self._path, isolation_level="IMMEDIATE")
+        try:
+            if db.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
+                raise _IntegrityError()
+            db.execute("PRAGMA journal_mode = WAL")
+            db.execute("PRAGMA synchronous = NORMAL")
+            self._prepare_table(db)
+        except BaseException:
+            db.close()
+            raise
+        return db
+
+    @staticmethod
+    def _prepare_table(db: sqlite3.Connection) -> None:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS outbox (
+                    eid TEXT PRIMARY KEY, body TEXT NOT NULL, created_mono REAL NOT NULL,
+                    offered INTEGER NOT NULL DEFAULT 0
+                )"""
+            )
+            if not any(column[1] == "offered" for column in db.execute("PRAGMA table_info(outbox)")):
+                # Older queues cannot tell which rows might already be on the server.
+                db.execute("ALTER TABLE outbox ADD COLUMN offered INTEGER NOT NULL DEFAULT 1")
+            db.execute(
+                f"CREATE INDEX IF NOT EXISTS outbox_queries ON outbox(eid) WHERE offered = 0 AND {_DOMAIN_QUERY}"
+            )
+
+    def _quarantine(self) -> None:
+        prefix = self._path.name + f".corrupt-{uuid4().hex}"
+        for suffix in ("", "-wal", "-shm"):
+            source = self._path.with_name(self._path.name + suffix)
+            if source.exists():
+                source.replace(source.with_name(prefix + suffix))
+
+    def add(self, event: UsageEvent) -> None:
+        """Commit the event and any capacity changes in the same transaction."""
+        with self._db:
+            self._db.execute(
+                "INSERT INTO outbox(eid, body, created_mono, offered) VALUES (?, ?, ?, 0) ON CONFLICT(eid) DO NOTHING",
+                (str(event.eid), event.model_dump_json(), self._clock()),
+            )
+            if self.count() > _MAX_ROWS:
+                if self._compact_skip > 0:
+                    # Skip compaction for a few adds after a run that freed too little.
+                    self._compact_skip -= 1
+                elif self._compact_queries() < _COMPACT_MIN_FREED:
+                    self._compact_skip = _COMPACT_SKIP_ADDS
+                excess = self.count() - _MAX_ROWS
+                if excess > 0:
+                    self._db.execute(
+                        "DELETE FROM outbox WHERE eid IN (SELECT eid FROM outbox ORDER BY eid LIMIT ?)", (excess,)
+                    )
+
+    def _compact_queries(self) -> int:
+        groups: dict[_DomainGroup, UsageEvent] = {}
+        removed: list[str] = []
+        changed: set[_DomainGroup] = set()
+        # An offered ID may already be on the server. Its payload must stay the same on retry.
+        rows = self._db.execute(f"SELECT eid, body FROM outbox WHERE offered = 0 AND {_DOMAIN_QUERY} ORDER BY eid")  # noqa: S608
+        for eid, body in rows:
+            event = self._decode(eid, body)
+            if event is None:
+                removed.append(eid)
+                continue
+            # Convert before rounding so equivalent timestamps with different offsets share an hour.
+            hour = (
+                event.ts.replace(tzinfo=event.ts.tzinfo or UTC)
+                .astimezone(UTC)
+                .replace(minute=0, second=0, microsecond=0)
+            )
+            key = hour, event.subject, event.device_id, event.child_id, event.policy_id
+            first = groups.get(key)
+            if first is None:
+                groups[key] = event
+                continue
+            duration = min(3600, first.duration_sec + event.duration_sec)
+            groups[key] = first.model_copy(update={"duration_sec": duration})
+            changed.add(key)
+            removed.append(eid)
+        self._db.executemany(
+            "UPDATE outbox SET body = ? WHERE eid = ?",
+            ((groups[key].model_dump_json(), str(groups[key].eid)) for key in changed),
+        )
+        self._delete(removed)
+        return len(removed)
+
+    def batch(self, limit: int = _MAX_BATCH) -> list[UsageEvent]:
+        """Return up to 500 valid rows in ID order and retain them for retries."""
+        limit = min(limit, _MAX_BATCH)
+        if limit <= 0:
+            return []
+        result: list[UsageEvent] = []
+        invalid: list[str] = []
+        with self._db:
+            # Lock writers before reading so compaction cannot change what this batch offers.
+            self._db.execute("BEGIN IMMEDIATE")
+            rows = self._db.execute("SELECT eid, body FROM outbox ORDER BY eid")
+            for eid, body in rows:
+                event = self._decode(eid, body)
+                if event is None:
+                    invalid.append(eid)
+                else:
+                    result.append(event)
+                if len(result) == limit:
+                    break
+            rows.close()
+            self._delete(invalid)
+            self._db.executemany(
+                "UPDATE outbox SET offered = 1 WHERE eid = ? AND offered = 0", ((str(event.eid),) for event in result)
+            )
+        return result
+
+    @staticmethod
+    def _decode(eid: str, body: str) -> UsageEvent | None:
+        try:
+            event = UsageEvent.model_validate_json(body)
+        except ValidationError:
+            return None
+        return event if str(event.eid) == eid else None
+
+    def delete(self, eids: Iterable[UUID | str]) -> None:
+        """Remove just the event IDs confirmed by the server."""
+        with self._db:
+            self._delete(str(eid) for eid in eids)
+
+    def _delete(self, eids: Iterable[str]) -> None:
+        self._db.executemany("DELETE FROM outbox WHERE eid = ?", ((eid,) for eid in eids))
+
+    def count(self) -> int:
+        """Return the number of queued rows."""
+        count: int = self._db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]
+        return count
+
+    def clear(self) -> None:
+        """Purge the active queue and any copies set aside during recovery."""
+        with self._db:
+            self._db.execute("PRAGMA secure_delete = ON")
+            self._db.execute("DELETE FROM outbox")
+        self._compact_skip = 0
+        self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        prefix = self._path.name + ".corrupt-"
+        for item in self._path.parent.iterdir():
+            archive = item.name.removeprefix(prefix)
+            if archive != item.name and re.fullmatch("[0-9a-f]{32}(?:-wal|-shm)?", archive):
+                item.unlink(missing_ok=True)
+
+    def close(self) -> None:
+        """Release the database connection."""
+        self._db.close()

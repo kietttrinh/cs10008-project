@@ -12,6 +12,7 @@ Owner: SV-Client · Task: T-021
 
 from __future__ import annotations
 
+import base64
 import re
 import tomllib
 import uuid
@@ -25,7 +26,18 @@ ErrorCode = Literal["config_unreadable", "config_malformed", "config_unknown_key
 _MAX_CONFIG_BYTES = 64 * 1024  # 64 KB upper bound protects against accidental huge files
 _STRATEGY_RE = re.compile(r"^[a-z_]{1,32}$")
 _ALLOWED_KEYS = frozenset(
-    {"device_id", "child_id", "server_url", "strategy", "language", "allow_insecure_dev", "allow_proxy"}
+    {
+        "device_id",
+        "child_id",
+        "server_url",
+        "strategy",
+        "language",
+        "allow_insecure_dev",
+        "allow_proxy",
+        "ca_file",
+        "spki_pins",
+        "lock_mode",
+    }
 )
 
 
@@ -59,6 +71,11 @@ class AgentConfig:
     language: Literal["vi", "en"] = "vi"
     allow_insecure_dev: bool = False
     allow_proxy: bool = False
+    ca_file: str | None = None
+    spki_pins: list[str] | None = None
+    # "windows": the tray calls the Windows lock. "overlay": the tray draws the lock screen
+    # (T-079). Chosen here explicitly; the agent never falls back from one to the other.
+    lock_mode: Literal["windows", "overlay"] = "windows"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "device_id", _validate_optional_uuid(self.device_id))
@@ -72,6 +89,8 @@ class AgentConfig:
         )
         object.__setattr__(self, "strategy", _validate_strategy(self.strategy))
         object.__setattr__(self, "language", _validate_language(self.language))
+        _validate_tls(self.server_url, self.ca_file, self.spki_pins)
+        object.__setattr__(self, "lock_mode", _validate_lock_mode(self.lock_mode))
 
     @property
     def standalone(self) -> bool:
@@ -99,7 +118,29 @@ def load_config(path: Path) -> AgentConfig:
         language=data.get("language", "vi"),
         allow_insecure_dev=data.get("allow_insecure_dev", False),
         allow_proxy=data.get("allow_proxy", False),
+        ca_file=data.get("ca_file"),
+        spki_pins=data.get("spki_pins"),
+        lock_mode=data.get("lock_mode", "windows"),
     )
+
+
+def _validate_tls(server_url: str | None, ca_file: object, pins: object) -> None:
+    requires_tls = server_url is not None and server_url.startswith("https://")
+    if not requires_tls and ca_file is None and pins is None:
+        return
+    if not isinstance(ca_file, str) or "\x00" in ca_file or not Path(ca_file).is_absolute():
+        raise ConfigError("config_bad_value")
+    if not isinstance(pins, list) or not pins:
+        raise ConfigError("config_bad_value")
+    for pin in pins:
+        if not isinstance(pin, str):
+            raise ConfigError("config_bad_value")
+        try:
+            digest = base64.b64decode(pin, validate=True)
+        except ValueError:
+            raise ConfigError("config_bad_value") from None
+        if len(digest) != 32:
+            raise ConfigError("config_bad_value")
 
 
 def _read_bytes_limited(path: Path) -> bytes | None:
@@ -165,7 +206,7 @@ def _validate_server_url(value: object, *, allow_insecure_dev: bool) -> str | No
         raise ConfigError("config_bad_value")
     if value.startswith("https://"):
         return value
-    if allow_insecure_dev and value.startswith("http://") and host in {"127.0.0.1", "localhost"}:
+    if allow_insecure_dev and value.startswith("http://") and host in {"127.0.0.1", "localhost", "::1"}:
         return value
     raise ConfigError("config_bad_value")
 
@@ -174,6 +215,12 @@ def _validate_strategy(value: object) -> str:
     if not isinstance(value, str) or not _STRATEGY_RE.fullmatch(value):
         raise ConfigError("config_bad_value")
     return value
+
+
+def _validate_lock_mode(value: object) -> Literal["windows", "overlay"]:
+    if not isinstance(value, str) or value not in ("windows", "overlay"):
+        raise ConfigError("config_bad_value")
+    return "windows" if value == "windows" else "overlay"
 
 
 def _validate_language(value: object) -> Literal["vi", "en"]:
