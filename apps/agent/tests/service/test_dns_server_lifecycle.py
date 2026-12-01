@@ -241,19 +241,23 @@ async def test_f2_3_status_reports_closed_listener() -> None:
         await srv.aclose()
 
 
-async def test_f2_3_port_zero_start_retries_when_tcp_cannot_use_the_udp_number(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("code", [errno.EADDRINUSE, errno.EACCES])
+async def test_f2_3_port_zero_start_retries_when_tcp_cannot_use_the_udp_number(
+    monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
     """With port 0 the OS picks the UDP port and TCP must reuse that number.
 
-    The number can be unusable for TCP (for example a leftover connection in TIME_WAIT), which made restarts flaky
-    about once in thirty runs. A server that was asked for "any port" must simply try another one.
+    The number can be unusable for TCP: a leftover connection in TIME_WAIT gives "address in use", and Windows
+    answers "access denied" (error 10013) for a number it reserved for TCP. Both made starts fail at random. A
+    server that was asked for "any port" must simply try another one.
     """
     real_start_server = asyncio.start_server
     calls: list[int] = []
 
     async def flaky_start_server(*args, **kwargs):
         calls.append(1)
-        if len(calls) <= 2:  # the first two numbers are "busy" for TCP
-            raise OSError(errno.EADDRINUSE, "simulated: TCP port busy")
+        if len(calls) <= 2:  # the first two numbers are unusable for TCP
+            raise OSError(code, "simulated: TCP cannot use this port")
         return await real_start_server(*args, **kwargs)
 
     monkeypatch.setattr(asyncio, "start_server", flaky_start_server)
