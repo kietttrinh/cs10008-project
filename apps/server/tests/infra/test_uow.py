@@ -1,6 +1,4 @@
-"""SqlUnitOfWork: one session per `async with`, repositories only inside it, not re-entrant.
-
-Commit/rollback of writes is tested with the first writing repository (audit, T-011 step 6).
+"""SqlUnitOfWork: one transaction per `async with`, commit or roll back, repos only inside it.
 
 Owner: SV-Server · Task: T-011
 """
@@ -13,62 +11,100 @@ import httpx
 import pytest
 from fastapi import Depends, FastAPI
 from ogk_server.application.ports import Actor, UnitOfWork
+from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
+from ogk_server.infra.models import AuditLog
 from ogk_server.infra.uow import SqlUnitOfWork, get_uow
+from sqlalchemy import func, select
 
 if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=importlib
     from conftest import Seed
 
 
-async def test_repositories_work_inside_the_block(db: Database, seed: Seed) -> None:
+@pytest.fixture
+def uow(db: Database, clock: FixedClock) -> SqlUnitOfWork:
+    return SqlUnitOfWork(db.sessions, clock)
+
+
+async def _audit_rows(db: Database) -> int:
+    async with db.sessions() as session:
+        return (await session.execute(select(func.count()).select_from(AuditLog))).scalar_one()
+
+
+async def _write(uow: SqlUnitOfWork) -> None:
+    await uow.audit.append(Actor.system(), None, "test_write", "test")
+
+
+# --- Transaction -----------------------------------------------------------------------------
+
+
+async def test_commit_keeps_the_writes(db: Database, uow: SqlUnitOfWork) -> None:
+    async with uow:
+        await _write(uow)
+        await uow.commit()
+    assert await _audit_rows(db) == 1
+
+
+async def test_leaving_without_commit_rolls_back(db: Database, uow: SqlUnitOfWork) -> None:
+    """A use case that forgets commit() — or returns early on an error path — writes nothing."""
+    async with uow:
+        await _write(uow)
+    assert await _audit_rows(db) == 0
+
+
+async def test_an_error_rolls_back_every_write_of_the_block(db: Database, uow: SqlUnitOfWork) -> None:
+    """All or nothing: e.g. a device must never exist without its consent_recorded audit row."""
+    with pytest.raises(ValueError, match="boom"):
+        async with uow:
+            await _write(uow)
+            await _write(uow)
+            raise ValueError("boom")
+    assert await _audit_rows(db) == 0
+
+
+# --- Lifecycle -------------------------------------------------------------------------------
+
+
+async def test_repositories_work_inside_the_block(seed: Seed, uow: SqlUnitOfWork) -> None:
     family = await seed()
-    async with SqlUnitOfWork(db.sessions) as uow:
+    async with uow:
         child = await uow.children.get_owned(family.child_id, Actor.parent(family.parent_id))
         device = await uow.devices.get_active(family.device_id)
     assert child.id == family.child_id
     assert device is not None and device.child_id == family.child_id
 
 
-async def test_repositories_are_gone_after_the_block(db: Database) -> None:
+async def test_repositories_are_gone_after_the_block(uow: SqlUnitOfWork) -> None:
     """Using a repo after the transaction ended would silently run outside it: make it fail loudly."""
-    uow = SqlUnitOfWork(db.sessions)
     async with uow:
         pass
     with pytest.raises(AttributeError):
-        _ = uow.devices
+        _ = uow.audit
 
 
-async def test_commit_outside_the_block_is_an_error(db: Database) -> None:
+async def test_commit_outside_the_block_is_an_error(uow: SqlUnitOfWork) -> None:
     with pytest.raises(RuntimeError, match="async with"):
-        await SqlUnitOfWork(db.sessions).commit()
+        await uow.commit()
 
 
-async def test_unit_of_work_is_not_re_entrant(db: Database) -> None:
-    uow = SqlUnitOfWork(db.sessions)
+async def test_unit_of_work_is_not_re_entrant(uow: SqlUnitOfWork) -> None:
     async with uow:
         with pytest.raises(RuntimeError, match="re-entrant"):
             async with uow:
                 pass
 
 
-async def test_unit_of_work_can_be_used_again_after_the_block(db: Database, seed: Seed) -> None:
+async def test_unit_of_work_can_be_used_again_after_the_block(seed: Seed, uow: SqlUnitOfWork) -> None:
     """One request may run two blocks in turn (e.g. current_device, then the use case)."""
     family = await seed()
-    uow = SqlUnitOfWork(db.sessions)
     for _ in range(2):
         async with uow:
             assert await uow.devices.get_active(family.device_id) is not None
 
 
-async def test_errors_inside_the_block_propagate(db: Database) -> None:
-    with pytest.raises(ValueError, match="boom"):
-        async with SqlUnitOfWork(db.sessions):
-            raise ValueError("boom")
-
-
-async def test_get_uow_gives_each_request_its_own_unit_of_work(db: Database) -> None:
+async def test_get_uow_gives_each_request_its_own_unit_of_work(db: Database, clock: FixedClock) -> None:
     app = FastAPI()
-    app.state.db = db
+    app.state.db, app.state.clock = db, clock
     seen: list[UnitOfWork] = []
 
     @app.get("/uow")

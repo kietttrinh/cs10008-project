@@ -9,11 +9,19 @@ import secrets
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import Base, Child, Device, Parent
+
+
+@pytest.fixture
+def clock() -> FixedClock:
+    """Server time pinned at 2026-11-29 09:15:02 UTC; move it with ``clock.advance(...)``."""
+    return FixedClock(datetime(2026, 11, 29, 9, 15, 2, tzinfo=UTC))
 
 
 @pytest.fixture

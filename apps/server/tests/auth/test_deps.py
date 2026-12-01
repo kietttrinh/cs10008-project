@@ -33,7 +33,7 @@ def tokens() -> DeviceTokenService:
 
 async def _get_me(db: Database, tokens: DeviceTokenService, headers: dict[str, str]) -> httpx.Response:
     app = FastAPI()
-    app.state.db, app.state.tokens = db, tokens
+    app.state.db, app.state.tokens, app.state.clock = db, tokens, FixedClock(START)
 
     @app.get("/me")
     async def me(device: DeviceRecord = Depends(current_device)) -> dict[str, str]:  # noqa: B008 (FastAPI idiom)

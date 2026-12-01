@@ -17,7 +17,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 from types import TracebackType
-from typing import Literal, Protocol, Self
+from typing import Any, Literal, Protocol, Self
 
 ActorRole = Literal["parent", "admin", "child-view", "system"]
 
@@ -88,11 +88,26 @@ class DeviceRepo(Protocol):
         ...
 
 
+class AuditRepo(Protocol):
+    async def append(
+        self,
+        actor: Actor,
+        ip: str | None,
+        action: str,
+        target: str,
+        old: dict[str, Any] | None = None,
+        new: dict[str, Any] | None = None,
+    ) -> None:
+        """Append one hash-chained row (05 §3.4); only ``parent``/``admin``/``system`` actors. No floats."""
+        ...
+
+
 class UnitOfWork(Protocol):
     """One business operation = one transaction (02 §4.5). Not re-entrant; one per request."""
 
     children: ChildRepo
     devices: DeviceRepo
+    audit: AuditRepo
 
     async def __aenter__(self) -> Self: ...
 

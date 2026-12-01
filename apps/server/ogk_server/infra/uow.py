@@ -14,11 +14,13 @@ from types import TracebackType
 from typing import Self
 
 from fastapi import Request
+from ogk_core.domain.clock import Clock
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from ogk_server.infra.audit import SqlAuditRepo
 from ogk_server.infra.repositories import SqlChildRepo, SqlDeviceRepo
 
-_REPOS = ("children", "devices")
+_REPOS = ("children", "devices", "audit")
 
 
 class SqlUnitOfWork:
@@ -26,9 +28,11 @@ class SqlUnitOfWork:
 
     children: SqlChildRepo
     devices: SqlDeviceRepo
+    audit: SqlAuditRepo
 
-    def __init__(self, sessions: async_sessionmaker[AsyncSession]) -> None:
+    def __init__(self, sessions: async_sessionmaker[AsyncSession], clock: Clock) -> None:
         self._sessions = sessions
+        self._clock = clock
         self._session: AsyncSession | None = None
 
     async def __aenter__(self) -> Self:
@@ -37,6 +41,7 @@ class SqlUnitOfWork:
         self._session = self._sessions()
         self.children = SqlChildRepo(self._session)
         self.devices = SqlDeviceRepo(self._session)
+        self.audit = SqlAuditRepo(self._session, self._clock)
         return self
 
     async def __aexit__(
@@ -58,5 +63,5 @@ class SqlUnitOfWork:
 
 
 def get_uow(request: Request) -> SqlUnitOfWork:
-    """FastAPI dependency: a fresh unit of work on the application's database for this request."""
-    return SqlUnitOfWork(request.app.state.db.sessions)
+    """FastAPI dependency: a fresh unit of work on the application's database and clock."""
+    return SqlUnitOfWork(request.app.state.db.sessions, request.app.state.clock)
