@@ -5,6 +5,7 @@ Owner: SV-Server · Task: T-011
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import timedelta
 from typing import TYPE_CHECKING
@@ -196,3 +197,24 @@ async def test_f4_5_refresh_tokens_are_stored_only_as_hashes(
     stored = {row.token_hash for row in await _token_rows(db)}
     assert stored == {tokens.hash_refresh(first.refresh_token), tokens.hash_refresh(second.refresh_token)}
     assert first.refresh_token not in stored and second.refresh_token not in stored
+
+
+async def test_s7_two_concurrent_refreshes_of_one_token(
+    db: Database, tokens: DeviceTokenService, clock: FixedClock, paired: Family
+) -> None:
+    """Two holders race with the same token: exactly one rotation succeeds, the other is a reuse.
+
+    Each call gets its own unit of work, as two HTTP requests would. Neither may crash (500).
+    """
+    first = await _first_pair(db, tokens, clock, paired)
+
+    async def attempt() -> TokenPair | InvalidRefresh:
+        try:
+            return await RefreshDeviceTokens(SqlUnitOfWork(db.sessions, clock), tokens, clock)(first.refresh_token, IP)
+        except InvalidRefresh as error:
+            return error
+
+    results = await asyncio.gather(attempt(), attempt())
+    assert sorted(type(r).__name__ for r in results) == ["InvalidRefresh", "TokenPair"]
+    assert await _device_status(db, paired.device_id) == "revoked"
+    assert [event.action for event in await _audit(db)] == ["token_reuse_detected"]

@@ -5,6 +5,7 @@ Owner: SV-Server · Task: T-011
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -16,6 +17,7 @@ from ogk_server.infra.audit import SqlAuditRepo, row_content, row_hash
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import AuditLog
+from ogk_server.infra.uow import SqlUnitOfWork
 from sqlalchemy import select, update
 
 START = datetime(2026, 11, 29, 9, 15, 2, 123456, tzinfo=UTC)
@@ -108,3 +110,18 @@ async def test_f4_4_floats_are_refused(db: Database, clock: FixedClock) -> None:
     with pytest.raises(TypeError):
         await _append(db, clock, new={"minutes": 1.5})
     assert await _rows(db) == []
+
+
+async def test_f4_4_concurrent_appends_keep_one_linear_chain(db: Database, clock: FixedClock) -> None:
+    """Parallel requests each auditing in their own transaction: no error, no fork in the chain."""
+
+    async def one(i: int) -> None:
+        async with SqlUnitOfWork(db.sessions, clock) as uow:
+            await uow.audit.append(Actor.system(), None, "concurrent", f"n:{i}")
+            await uow.commit()
+
+    await asyncio.gather(*(one(i) for i in range(10)))
+    rows = await _rows(db)
+    assert len(rows) == 10
+    assert rows[0].prev_hash == GENESIS
+    assert all(rows[i].prev_hash == rows[i - 1].hash for i in range(1, 10))
