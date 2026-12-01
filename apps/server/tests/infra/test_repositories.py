@@ -10,9 +10,17 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import pytest
-from ogk_server.application.ports import Actor, ChildRecord, DeviceRecord, NotFound, RefreshTokenRecord
+from ogk_server.application.ports import (
+    Actor,
+    ChildRecord,
+    DeviceRecord,
+    EnrollCodeRecord,
+    NotFound,
+    RefreshTokenRecord,
+)
 from ogk_server.infra.db import Database
-from ogk_server.infra.repositories import SqlChildRepo, SqlDeviceRepo, SqlRefreshTokenRepo
+from ogk_server.infra.models import Device
+from ogk_server.infra.repositories import SqlChildRepo, SqlDeviceRepo, SqlEnrollCodeRepo, SqlRefreshTokenRepo
 
 if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=importlib
     from conftest import Family, Seed
@@ -166,3 +174,70 @@ async def test_refresh_token_expiry_is_kept_in_utc(db: Database, seed: Seed) -> 
     await _add_token(db, family.device_id, uuid.uuid4(), "a" * 64)
     token = await _token(db, "a" * 64)
     assert token is not None and token.expires_at.utcoffset() == timedelta(0)
+
+
+# --- DeviceRepo.add / revoke_active_by_fingerprint -------------------------------------------
+
+
+async def test_add_device_creates_an_active_device(db: Database, seed: Seed) -> None:
+    family = await seed()
+    async with db.sessions() as session, session.begin():
+        device = await SqlDeviceRepo(session).add(family.child_id, "e" * 64, b"p" * 32)
+    assert device.child_id == family.child_id and device.status == "active"
+    async with db.sessions() as session:
+        row = await session.get_one(Device, device.id)
+    assert (row.fingerprint_hash, row.agent_pubkey) == ("e" * 64, b"p" * 32)
+
+
+async def test_revoke_by_fingerprint_frees_the_machine_for_a_new_pairing(db: Database, seed: Seed) -> None:
+    """Reinstall: at most one active device per machine (partial unique index), so the old one goes."""
+    family = await seed()
+    async with db.sessions() as session:
+        fingerprint = (await session.get_one(Device, family.device_id)).fingerprint_hash
+    async with db.sessions() as session, session.begin():
+        repo = SqlDeviceRepo(session)
+        assert await repo.revoke_active_by_fingerprint(fingerprint) == family.device_id
+        assert await repo.revoke_active_by_fingerprint(fingerprint) is None  # nothing active any more
+        await repo.add(family.child_id, fingerprint, b"p" * 32)  # no unique-index conflict now
+    assert await _get_device(db, family.device_id) is None
+
+
+# --- EnrollCodeRepo --------------------------------------------------------------------------
+
+CREATED = datetime(2026, 11, 29, 9, 15, 2, tzinfo=UTC)
+
+
+async def _add_code(db: Database, child_id: uuid.UUID, code_hash: str = "c" * 64) -> None:
+    async with db.sessions() as session, session.begin():
+        await SqlEnrollCodeRepo(session).add(code_hash, child_id, CREATED, CREATED + timedelta(minutes=10))
+
+
+async def _code(db: Database, code_hash: str = "c" * 64) -> EnrollCodeRecord | None:
+    async with db.sessions() as session:
+        return await SqlEnrollCodeRepo(session).get(code_hash)
+
+
+async def test_enroll_code_is_found_by_its_hash_with_the_childs_parent(db: Database, seed: Seed) -> None:
+    """The parent id comes with the code: consent is recorded for them without a child lookup."""
+    family = await seed()
+    await _add_code(db, family.child_id)
+    assert await _code(db) == EnrollCodeRecord(
+        code_hash="c" * 64,
+        child_id=family.child_id,
+        parent_id=family.parent_id,
+        expires_at=CREATED + timedelta(minutes=10),
+        used_at=None,
+    )
+    assert await _code(db, "d" * 64) is None
+
+
+async def test_enroll_code_mark_used_succeeds_exactly_once(db: Database, seed: Seed) -> None:
+    family = await seed()
+    await _add_code(db, family.child_id)
+    used_at = CREATED + timedelta(minutes=3)
+    async with db.sessions() as session, session.begin():
+        repo = SqlEnrollCodeRepo(session)
+        assert await repo.mark_used("c" * 64, used_at) is True
+        assert await repo.mark_used("c" * 64, used_at) is False
+    code = await _code(db)
+    assert code is not None and code.used_at == used_at

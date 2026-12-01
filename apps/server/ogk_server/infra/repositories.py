@@ -18,8 +18,15 @@ from typing import Any, cast
 from sqlalchemy import CursorResult, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ogk_server.application.ports import Actor, ChildRecord, DeviceRecord, NotFound, RefreshTokenRecord
-from ogk_server.infra.models import Child, Device, RefreshToken
+from ogk_server.application.ports import (
+    Actor,
+    ChildRecord,
+    DeviceRecord,
+    EnrollCodeRecord,
+    NotFound,
+    RefreshTokenRecord,
+)
+from ogk_server.infra.models import Child, Device, EnrollCode, RefreshToken
 
 
 class SqlChildRepo:
@@ -53,6 +60,22 @@ class SqlDeviceRepo:
         row = (await self._s.execute(stmt)).one_or_none()
         return None if row is None else DeviceRecord(id=row.id, child_id=row.child_id, status=row.status)
 
+    async def add(self, child_id: uuid.UUID, fingerprint_hash: str, agent_pubkey: bytes) -> DeviceRecord:
+        device = Device(child_id=child_id, fingerprint_hash=fingerprint_hash, agent_pubkey=agent_pubkey)
+        self._s.add(device)
+        await self._s.flush()
+        return DeviceRecord(id=device.id, child_id=device.child_id, status=device.status)
+
+    async def revoke_active_by_fingerprint(self, fingerprint_hash: str) -> uuid.UUID | None:
+        """Reinstall: revoke the machine's active device (at most one, by the partial unique index)."""
+        stmt = (
+            update(Device)
+            .where(Device.fingerprint_hash == fingerprint_hash, Device.status == "active")
+            .values(status="revoked")
+            .returning(Device.id)
+        )
+        return (await self._s.execute(stmt.execution_options(synchronize_session="fetch"))).scalar_one_or_none()
+
     async def revoke(self, device_id: uuid.UUID, actor: Actor) -> bool:
         """Active → revoked, ownership checked in the UPDATE itself (04 §5.5). True if it changed."""
         stmt = update(Device).where(Device.id == device_id, Device.status == "active").values(status="revoked")
@@ -61,6 +84,33 @@ class SqlDeviceRepo:
         elif actor.role not in ("admin", "system"):
             raise NotFound
         return await _changed_one(self._s, stmt)
+
+
+class SqlEnrollCodeRepo:
+    """Looked up by ``SHA256(code)`` only; the plain pairing code never reaches the database."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._s = session
+
+    async def add(self, code_hash: str, child_id: uuid.UUID, created_at: datetime, expires_at: datetime) -> None:
+        self._s.add(EnrollCode(code_hash=code_hash, child_id=child_id, created_at=created_at, expires_at=expires_at))
+        await self._s.flush()
+
+    async def get(self, code_hash: str) -> EnrollCodeRecord | None:
+        stmt = (
+            select(
+                EnrollCode.code_hash, EnrollCode.child_id, Child.parent_id, EnrollCode.expires_at, EnrollCode.used_at
+            )
+            .join(Child, Child.id == EnrollCode.child_id)
+            .where(EnrollCode.code_hash == code_hash)
+        )
+        row = (await self._s.execute(stmt)).one_or_none()
+        return None if row is None else EnrollCodeRecord(*row)
+
+    async def mark_used(self, code_hash: str, used_at: datetime) -> bool:
+        """Single use: of two concurrent callers only one matches ``used_at IS NULL`` (rowcount 1)."""
+        stmt = update(EnrollCode).where(EnrollCode.code_hash == code_hash, EnrollCode.used_at.is_(None))
+        return await _changed_one(self._s, stmt.values(used_at=used_at))
 
 
 class SqlRefreshTokenRepo:

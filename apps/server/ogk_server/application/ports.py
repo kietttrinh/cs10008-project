@@ -75,6 +75,15 @@ class DeviceRecord:
 
 
 @dataclass(frozen=True)
+class EnrollCodeRecord:
+    code_hash: str  # SHA-256 hex of the canonical 8-character code; the code itself is never stored
+    child_id: uuid.UUID
+    parent_id: uuid.UUID  # the parent who issued it: whose consent pairing records (Decree 13/2023)
+    expires_at: datetime
+    used_at: datetime | None
+
+
+@dataclass(frozen=True)
 class RefreshTokenRecord:
     token_hash: str  # SHA-256 hex; the token itself is never stored
     device_id: uuid.UUID
@@ -97,12 +106,36 @@ class DeviceRepo(Protocol):
         """
         ...
 
+    async def add(self, child_id: uuid.UUID, fingerprint_hash: str, agent_pubkey: bytes) -> DeviceRecord:
+        """A new ``active`` device of ``child_id`` (pairing)."""
+        ...
+
+    async def revoke_active_by_fingerprint(self, fingerprint_hash: str) -> uuid.UUID | None:
+        """Reinstall on the same machine: revoke its active device, if any, and return its id.
+
+        System action during pairing; the fingerprint is ``SHA256(MachineGuid || install_salt)``
+        (02 §7.1), which only that machine can produce.
+        """
+        ...
+
     async def revoke(self, device_id: uuid.UUID, actor: Actor) -> bool:
         """Set an active device to ``revoked``; True only if this call changed it (so audit once).
 
         ``system``/``admin``: any device; ``parent``: only devices of their children (else False,
         nothing changes); other roles: ``NotFound``.
         """
+        ...
+
+
+class EnrollCodeRepo(Protocol):
+    """Rows are found only by ``SHA256(code)``: knowing the code is the authorization."""
+
+    async def add(self, code_hash: str, child_id: uuid.UUID, created_at: datetime, expires_at: datetime) -> None: ...
+
+    async def get(self, code_hash: str) -> EnrollCodeRecord | None: ...
+
+    async def mark_used(self, code_hash: str, used_at: datetime) -> bool:
+        """Atomic ``UPDATE … WHERE used_at IS NULL``: True for exactly one caller (single use)."""
         ...
 
 
@@ -156,6 +189,7 @@ class UnitOfWork(Protocol):
 
     children: ChildRepo
     devices: DeviceRepo
+    enroll_codes: EnrollCodeRepo
     refresh_tokens: RefreshTokenRepo
     audit: AuditRepo
 

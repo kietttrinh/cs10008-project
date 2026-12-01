@@ -18,9 +18,9 @@ from ogk_core.domain.clock import Clock
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ogk_server.infra.audit import SqlAuditRepo
-from ogk_server.infra.repositories import SqlChildRepo, SqlDeviceRepo, SqlRefreshTokenRepo
+from ogk_server.infra.repositories import SqlChildRepo, SqlDeviceRepo, SqlEnrollCodeRepo, SqlRefreshTokenRepo
 
-_REPOS = ("children", "devices", "refresh_tokens", "audit")
+_REPOS = ("children", "devices", "enroll_codes", "refresh_tokens", "audit")
 
 
 class SqlUnitOfWork:
@@ -28,6 +28,7 @@ class SqlUnitOfWork:
 
     children: SqlChildRepo
     devices: SqlDeviceRepo
+    enroll_codes: SqlEnrollCodeRepo
     refresh_tokens: SqlRefreshTokenRepo
     audit: SqlAuditRepo
 
@@ -42,6 +43,7 @@ class SqlUnitOfWork:
         self._session = self._sessions()
         self.children = SqlChildRepo(self._session)
         self.devices = SqlDeviceRepo(self._session)
+        self.enroll_codes = SqlEnrollCodeRepo(self._session)
         self.refresh_tokens = SqlRefreshTokenRepo(self._session)
         self.audit = SqlAuditRepo(self._session, self._clock)
         return self
