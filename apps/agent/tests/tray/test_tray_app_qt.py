@@ -107,3 +107,78 @@ def test_f3_3_popup_renders_segmented_bar_and_legend(qapp, tmp_path):
     assert app.popup.segment_labels["play"].text() == "🎮 Play: 30/45m"
     assert app.popup.time_bar.tooltip_at(w * 0.6) == "🎮 Play: 30/45m"
     app.popup.hide()
+
+
+def test_nt4_blocked_window_opens_retranslates_and_emits_requests(qapp, tmp_path):
+    from PySide6.QtCore import QEvent
+
+    _tr, _prefs, app = _make(tmp_path)
+    decision = ipc.DecisionView(
+        kind="domain",
+        subject="example-game.test",
+        category="games",
+        reason_code="category_blocked",
+        set_by="Mẹ",
+    )
+    app.handle(ipc.ShowBlocked(decision=decision))
+    win = app.blocked_window
+    assert win.isVisible()
+    assert win.title_label.text() == "Trang example-game.test bị chặn"
+    assert win.category_label.text() == "Trò chơi"
+    assert "Mẹ" in win.body_label.text()
+
+    qapp.sendEvent(win, QEvent(QEvent.Type.WindowDeactivate))
+    assert win.isVisible()
+
+    app.switch("en")
+    assert win.isVisible()
+    assert win.title_label.text() == "example-game.test is blocked"
+    assert win.category_label.text() == "Games"
+    assert win.wrong_block_btn.text() == "I think this was blocked by mistake"
+    assert win.more_time_btn.text() == "Ask for more time"
+    assert win.close_btn.text() == "Close"
+
+    requests: list[str] = []
+    app.child_request.connect(requests.append)
+    win.wrong_block_btn.click()
+    assert requests == ["wrong_block"] and not win.isVisible()
+
+    app.handle(ipc.ShowBlocked(decision=decision))
+    win.more_time_btn.click()
+    assert requests == ["wrong_block", "more_time"] and not win.isVisible()
+
+
+def test_nt4_blocked_window_close_hides_cleanly(qapp, tmp_path):
+    _tr, _prefs, app = _make(tmp_path, "en")
+    decision = ipc.DecisionView(
+        kind="app",
+        subject="minecraft.exe",
+        category="games",
+        reason_code="budget_exhausted",
+        set_by="Dad",
+        minutes=45,
+    )
+    app.handle(ipc.ShowBlocked(decision=decision))
+    assert app.blocked_window.isVisible()
+
+    app.blocked_window.close_btn.click()
+    assert not app.blocked_window.isVisible()
+
+
+def test_nt4_blocked_window_plain_text_escapes_html(qapp, tmp_path):
+    from PySide6.QtCore import Qt
+
+    _tr, _prefs, app = _make(tmp_path, "en")
+    decision = ipc.DecisionView(
+        kind="domain",
+        subject="<b>evil</b>.test",
+        category="games",
+        reason_code="category_blocked",
+        set_by="<i>Parent</i>",
+    )
+    app.handle(ipc.ShowBlocked(decision=decision))
+    win = app.blocked_window
+    assert win.title_label.textFormat() == Qt.TextFormat.PlainText
+    assert win.body_label.textFormat() == Qt.TextFormat.PlainText
+    assert "<b>evil</b>.test" in win.title_label.text()
+    win.dismiss()

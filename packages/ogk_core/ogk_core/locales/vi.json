@@ -52,5 +52,6 @@
   },
   "dash.confirm.visible_to_child": "Con sẽ thấy thay đổi này trong nhật ký.",
   "dash.confirm.lock": "Khóa máy của {name} ngay?",
-  "common.loading": "Đang tải…"
+  "common.loading": "Đang tải…",
+  "common.close": "Đóng"
 }
