@@ -109,3 +109,39 @@ def test_needs_exactly_one_valid_target(argv: list[str]) -> None:
     with pytest.raises(SystemExit) as caught:
         tool.main(argv)
     assert caught.value.code == 2
+
+
+# --- which database (a CLI and a server on different files is the classic "404" mistake) ------
+
+
+def test_output_names_the_database_file(database: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert tool.main(["--demo"]) == 0
+    out = capsys.readouterr().out
+    assert f"db: {database.resolve()}" in out
+
+
+def test_warns_when_falling_back_to_the_default_database(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Without OGK_DATABASE_URL the CLI writes ./ogk.db, which the server probably does not read."""
+    engine = create_engine(f"sqlite:///{tmp_path / 'ogk.db'}")
+    Base.metadata.create_all(engine)
+    engine.dispose()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("OGK_DATABASE_URL", raising=False)
+    monkeypatch.delenv("OGK_ENV", raising=False)
+    assert tool.main(["--demo"]) == 0
+    captured = capsys.readouterr()
+    assert "OGK_DATABASE_URL" in captured.err and "./ogk.db" in captured.err
+    assert f"db: {(tmp_path / 'ogk.db').resolve()}" in captured.out
+
+
+@pytest.mark.parametrize(
+    ("url", "shown"),
+    [
+        ("sqlite+aiosqlite:////srv/ogk/ogk.db", "/srv/ogk/ogk.db"),
+        ("postgresql+asyncpg://ogk:s3cret-pw@db.test:5432/ogk", "postgresql+asyncpg://ogk:***@db.test:5432/ogk"),
+    ],
+)
+def test_database_description_never_shows_a_password(url: str, shown: str) -> None:
+    assert tool.describe_database(url) == shown

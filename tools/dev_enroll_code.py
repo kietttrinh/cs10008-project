@@ -21,6 +21,7 @@ import hashlib
 import os
 import sys
 import uuid
+from pathlib import Path
 
 from ogk_server.application.enroll import ENROLL_CODE_TTL, IssueEnrollCode
 from ogk_server.application.ports import Actor
@@ -28,7 +29,7 @@ from ogk_server.infra.clock import SystemClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import Child, Parent
 from ogk_server.infra.uow import SqlUnitOfWork
-from sqlalchemy import select
+from sqlalchemy import make_url, select
 
 DEFAULT_DATABASE_URL = "sqlite+aiosqlite:///./ogk.db"  # same default as ogk_server.settings.Settings
 DEMO_EMAIL = "demo-parent@ogk.example"
@@ -75,6 +76,17 @@ async def issue(database_url: str, child_id: uuid.UUID | None) -> tuple[str, uui
         await db.dispose()
 
 
+def describe_database(url: str) -> str:
+    """Where the code goes, for the operator: the absolute SQLite file, or the URL without password.
+
+    The usual "404 enroll_code_not_found" in a demo is the CLI and the server using different files.
+    """
+    parsed = make_url(url)
+    if parsed.get_backend_name() == "sqlite":
+        return str(Path(parsed.database).resolve()) if parsed.database else ":memory:"
+    return parsed.render_as_string(hide_password=True)
+
+
 def _parse(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Dev only: print a one-time pairing code (10 minutes).")
     target = parser.add_mutually_exclusive_group(required=True)
@@ -88,13 +100,20 @@ def main(argv: list[str] | None = None) -> int:
     if os.environ.get("OGK_ENV") == "prod":
         print("refused: OGK_ENV=prod — pairing codes come from the parent's dashboard", file=sys.stderr)
         return 2
+    database_url = os.environ.get("OGK_DATABASE_URL")
+    if database_url is None:
+        database_url = DEFAULT_DATABASE_URL
+        print(
+            "warning: OGK_DATABASE_URL is not set, using ./ogk.db — the server must use the same file", file=sys.stderr
+        )
     try:
-        code, child_id = asyncio.run(issue(os.environ.get("OGK_DATABASE_URL", DEFAULT_DATABASE_URL), args.child))
+        code, child_id = asyncio.run(issue(database_url, args.child))
     except LookupError:
         print(f"no child with id {args.child}", file=sys.stderr)
         return 1
     minutes = int(ENROLL_CODE_TTL.total_seconds() // 60)
     print(f"Pairing code: {code}   (child {child_id}, valid {minutes} minutes, single use)")
+    print(f"db: {describe_database(database_url)}")
     return 0
 
 
