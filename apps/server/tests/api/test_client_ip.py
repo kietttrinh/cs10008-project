@@ -41,3 +41,16 @@ def test_f4_5_xff_ignored_from_untrusted_peer() -> None:
 def test_f4_5_result_is_always_a_valid_address_or_unknown() -> None:
     result = real_client_ip("127.0.0.1", "203.0.113.7", CADDY)
     ip_address(result)
+
+
+@pytest.mark.parametrize(
+    ("peer", "xff", "expected"),
+    [
+        ("::ffff:127.0.0.1", "203.0.113.7", "203.0.113.7"),  # Caddy seen through a dual-stack socket
+        ("::ffff:203.0.113.7", None, "203.0.113.7"),  # one client = one key, whatever the socket family
+        ("127.0.0.1", "::ffff:203.0.113.7", "203.0.113.7"),
+    ],
+)
+def test_f4_5_ipv4_mapped_addresses_are_plain_ipv4(peer: str, xff: str | None, expected: str) -> None:
+    """Uvicorn bound to `::` reports IPv4 peers as ::ffff:a.b.c.d: still the same trusted proxy / client."""
+    assert real_client_ip(peer, xff, CADDY) == expected

@@ -19,10 +19,14 @@ IPAddress = IPv4Address | IPv6Address
 
 
 def _parse(text: str) -> IPAddress | None:
+    """An address, with IPv4-mapped IPv6 (``::ffff:a.b.c.d``, a dual-stack socket) as plain IPv4."""
     try:
-        return ip_address(text.strip())
+        address = ip_address(text.strip())
     except ValueError:
         return None
+    if isinstance(address, IPv6Address) and address.ipv4_mapped is not None:
+        return address.ipv4_mapped
+    return address
 
 
 def real_client_ip(peer: str | None, x_forwarded_for: str | None, trusted_proxies: Collection[IPAddress]) -> str:
@@ -30,15 +34,17 @@ def real_client_ip(peer: str | None, x_forwarded_for: str | None, trusted_proxie
     if peer is None:
         return "unknown"
     peer_ip = _parse(peer)
-    if peer_ip is None or peer_ip not in trusted_proxies or not x_forwarded_for:
+    if peer_ip is None:
         return peer
+    if peer_ip not in trusted_proxies or not x_forwarded_for:
+        return str(peer_ip)
     for hop in reversed(x_forwarded_for.split(",")):
         address = _parse(hop)
         if address is None:
-            return peer  # garbled header: trust nothing in it
+            return str(peer_ip)  # garbled header: trust nothing in it
         if address not in trusted_proxies:
             return str(address)
-    return peer
+    return str(peer_ip)
 
 
 async def client_ip(request: Request) -> str:
