@@ -15,6 +15,8 @@ from PySide6.QtWidgets import QApplication, QMenu, QStyle, QSystemTrayIcon
 from tray.popup import TrayPopup
 from tray.prefs import PrefsStore
 from tray.presenter import TrayPresenter
+from tray.windows.blocked_presenter import BlockedPresenter
+from tray.windows.blocked_window import BlockedWindow
 
 VIEW_ACTIONS = ("today", "rules", "changes")
 REQUEST_ACTIONS = ("more_time", "wrong_block")
@@ -54,6 +56,9 @@ class TrayApp(QObject):
             on_switch_lang=self.switch,
             app_icon=tray_icon,
         )
+        self.blocked_window = BlockedWindow(BlockedPresenter(tr))
+        self.blocked_window.wrong_block_clicked.connect(lambda: self.child_request.emit("wrong_block"))
+        self.blocked_window.more_time_clicked.connect(lambda: self.child_request.emit("more_time"))
         self.icon.activated.connect(self._on_activated)
         tr.on_change(lambda _loc: self.retranslate())
         self.retranslate()
@@ -95,6 +100,7 @@ class TrayApp(QObject):
             act.setChecked(code == self.tr.locale)
         self.icon.setToolTip(self.presenter.tooltip())
         self.popup.refresh(self.presenter.popup_snapshot())
+        self.blocked_window.retranslate()
 
     def switch(self, code: str) -> None:
         self.tr.set_locale(code)
@@ -109,6 +115,8 @@ class TrayApp(QObject):
         self.popup.refresh(self.presenter.popup_snapshot())
         if effect.toast is not None:
             self.icon.showMessage(*effect.toast, self.icon.icon())
+        if effect.blocked is not None:
+            self.blocked_window.open_decision(effect.blocked)
 
     def show(self) -> None:
         self.icon.show()

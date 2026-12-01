@@ -41,10 +41,11 @@ SEGMENT_META: tuple[tuple[str, str, str, str], ...] = (
 
 @dataclass(frozen=True)
 class TrayEffect:
-    """What the Qt layer must show. Owner: SV-UI · Task: T-016"""
+    """What the Qt layer must show. Owner: SV-UI · Task: T-016, T-035"""
 
     tooltip: str | None = None
     toast: tuple[str, str] | None = None
+    blocked: ipc.ShowBlocked | None = None
 
 
 @dataclass(frozen=True)
@@ -99,7 +100,9 @@ class TrayPresenter:
             return self._on_today(msg)
         if isinstance(msg, ipc.Warn):
             return TrayEffect(toast=(self.tr.t("app.name"), self.tr.t("warn.minutes_left", count=msg.minutes_left)))
-        return None  # ShowBlocked/GraceStart/LockNow/RequestUpdate: windows come in later tasks
+        if isinstance(msg, ipc.ShowBlocked):
+            return TrayEffect(blocked=msg)
+        return None  # GraceStart/LockNow/RequestUpdate: windows come in other tasks
 
     def _on_status(self, msg: ipc.StatusUpdate) -> TrayEffect:
         self.phase, self.has_status = msg.phase, True
