@@ -1,4 +1,4 @@
-<!-- source: PRIVACY.md sha256: eeb54bc1ae0b0b5f0507c543c36ae73fd829965172d330b93e1514754d389e53 — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: e64923058e023c4bceaac1886faafdc5bf8d061fc0a8a0b85126e94deba8122f — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
@@ -70,6 +70,7 @@ The `ogk_lang` cookie (`vi`/`en`, 1 year) only stores the language choice on the
 | Technical logs (no `subject`) | Debugging | 5 files × 2 MB, rotated |
 | The child's tray language (`%APPDATA%\OGK\prefs.json`) | Show the language the child chose; **never sent to the server**, the parent cannot force it | Until uninstall |
 | Rule change log (`rule_changes.jsonl`): rule codes, numbers, blocked domain and app names, the parent's display name, policy issue times, and a rule snapshot for comparison (including executable hashes) | Let the child see what their parents changed, even while offline | Keep up to 100 newest entries. The `purge` command keeps this file because it holds rules. Removed at uninstall |
+| Messages between the tray and the service over the local channel (named pipe): status, remaining time, reason codes, blocked app or domain names, idle seconds, the file name of the program in use, the child's requests | Show them to the child and count time correctly; **this channel sends nothing off the PC** | Memory only; this channel stores nothing |
 
 ## 6. What OGK **NEVER** collects
 
