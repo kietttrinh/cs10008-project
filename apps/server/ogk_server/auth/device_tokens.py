@@ -13,6 +13,8 @@ Owner: SV-Server · Task: T-011
 
 from __future__ import annotations
 
+import hashlib
+import secrets
 import uuid
 from typing import Any
 
@@ -22,6 +24,7 @@ from ogk_core.domain.clock import Clock
 from ogk_server.settings import SigningKey
 
 ACCESS_TTL_SEC = 900  # 15 minutes (F5, 04 §5.3)
+REFRESH_TTL_SEC = 30 * 24 * 3600  # 30 days, rotated on every use (04 §5.3)
 LEEWAY_SEC = 30  # tolerated clock difference between server processes
 AUDIENCE = "ogk-agent"
 ISSUER = "ogk-server"
@@ -39,12 +42,29 @@ class InvalidAccessToken(Exception):
 
 
 class DeviceTokenService:
-    """Issues and verifies device access tokens (refresh tokens: T-011 step 5)."""
+    """Token cryptography: signs/verifies access JWTs, mints refresh tokens and their hashes.
+
+    Storing, rotating and reuse detection of refresh tokens is the ``RefreshDeviceTokens`` use case
+    (``application/tokens.py``); this class never touches the database.
+    """
+
+    access_ttl_sec = ACCESS_TTL_SEC
+    refresh_ttl_sec = REFRESH_TTL_SEC
 
     def __init__(self, key: SigningKey, clock: Clock) -> None:
         self._key = key
         self._public = key.private.public_key()
         self._clock = clock
+
+    def new_refresh(self) -> tuple[str, str]:
+        """A fresh refresh token (256 random bits, URL-safe) and the SHA-256 hex to store instead of it."""
+        token = secrets.token_urlsafe(32)
+        return token, self.hash_refresh(token)
+
+    @staticmethod
+    def hash_refresh(token: str) -> str:
+        """What the database holds: a leaked table gives no usable token (04 §5.3)."""
+        return hashlib.sha256(token.encode()).hexdigest()
 
     def issue_access(self, device_id: uuid.UUID) -> str:
         """A signed JWT naming only the device (NT2): ``sub``, ``aud``, ``iss``, ``iat``, ``exp``, ``jti``."""

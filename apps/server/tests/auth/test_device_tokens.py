@@ -6,6 +6,7 @@ Owner: SV-Server · Task: T-011
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import re
 import uuid
@@ -15,8 +16,13 @@ from typing import Any
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from ogk_core.protocol.messages import JWT_PATTERN
-from ogk_server.auth.device_tokens import ACCESS_TTL_SEC, DeviceTokenService, InvalidAccessToken
+from ogk_core.protocol.messages import JWT_PATTERN, REFRESH_PATTERN
+from ogk_server.auth.device_tokens import (
+    ACCESS_TTL_SEC,
+    REFRESH_TTL_SEC,
+    DeviceTokenService,
+    InvalidAccessToken,
+)
 from ogk_server.infra.clock import FixedClock
 from ogk_server.settings import SigningKey
 
@@ -176,3 +182,26 @@ def test_f4_5_invalid_token_error_says_nothing_specific(key: SigningKey, tokens:
     assert str(expired.value) == str(forged.value) == "invalid_token"
     for caught in (expired.value, forged.value):  # no pyjwt detail chained onto the error
         assert caught.__cause__ is None and (caught.__context__ is None or caught.__suppress_context__)
+
+
+# --- refresh tokens (crypto part only; rotation is the RefreshDeviceTokens use case) ----------
+
+
+def test_f4_5_refresh_token_is_256_random_bits_in_the_contract_format(tokens: DeviceTokenService) -> None:
+    token, _ = tokens.new_refresh()
+    assert re.match(REFRESH_PATTERN, token)  # secrets.token_urlsafe(32): 43 URL-safe characters
+    assert len(base64.urlsafe_b64decode(token + "=")) == 32
+
+
+def test_f4_5_refresh_token_is_stored_only_as_its_sha256(tokens: DeviceTokenService) -> None:
+    token, token_hash = tokens.new_refresh()
+    assert token_hash == hashlib.sha256(token.encode()).hexdigest() == tokens.hash_refresh(token)
+    assert token not in token_hash
+
+
+def test_f4_5_refresh_tokens_never_repeat(tokens: DeviceTokenService) -> None:
+    assert len({tokens.new_refresh()[0] for _ in range(100)}) == 100
+
+
+def test_f4_5_token_lifetimes() -> None:
+    assert (ACCESS_TTL_SEC, REFRESH_TTL_SEC) == (900, 30 * 24 * 3600)
