@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 from types import TracebackType
 from typing import Any, Literal, Protocol, Self
 
@@ -73,6 +74,15 @@ class DeviceRecord:
     status: str
 
 
+@dataclass(frozen=True)
+class RefreshTokenRecord:
+    token_hash: str  # SHA-256 hex; the token itself is never stored
+    device_id: uuid.UUID
+    family_id: uuid.UUID  # every token rotated from one pairing shares it
+    expires_at: datetime
+    used: bool
+
+
 class ChildRepo(Protocol):
     async def get_owned(self, child_id: uuid.UUID, actor: Actor) -> ChildRecord:
         """The child if ``actor`` may see it; ``NotFound`` otherwise. There is no ``get`` without an actor."""
@@ -85,6 +95,30 @@ class DeviceRepo(Protocol):
 
         The one lookup without an actor, because it is how the actor is established (like a login).
         """
+        ...
+
+    async def revoke(self, device_id: uuid.UUID, actor: Actor) -> bool:
+        """Set an active device to ``revoked``; True only if this call changed it (so audit once).
+
+        ``system``/``admin``: any device; ``parent``: only devices of their children (else False,
+        nothing changes); other roles: ``NotFound``.
+        """
+        ...
+
+
+class RefreshTokenRepo(Protocol):
+    """Rows are found only by ``SHA256(token)``: the hash is the credential, so no actor is needed."""
+
+    async def add(self, token_hash: str, device_id: uuid.UUID, family_id: uuid.UUID, expires_at: datetime) -> None: ...
+
+    async def get(self, token_hash: str) -> RefreshTokenRecord | None: ...
+
+    async def mark_used(self, token_hash: str) -> bool:
+        """Atomic ``UPDATE … WHERE used = false``: True for exactly one caller (single use)."""
+        ...
+
+    async def revoke_family(self, family_id: uuid.UUID) -> None:
+        """Make every token of the family unusable (reuse detected, 04 §5.3)."""
         ...
 
 
@@ -107,6 +141,7 @@ class UnitOfWork(Protocol):
 
     children: ChildRepo
     devices: DeviceRepo
+    refresh_tokens: RefreshTokenRepo
     audit: AuditRepo
 
     async def __aenter__(self) -> Self: ...

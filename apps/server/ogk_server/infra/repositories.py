@@ -12,12 +12,14 @@ Owner: SV-Server · Task: T-006, T-011
 from __future__ import annotations
 
 import uuid
+from datetime import datetime
+from typing import Any, cast
 
-from sqlalchemy import select
+from sqlalchemy import CursorResult, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ogk_server.application.ports import Actor, ChildRecord, DeviceRecord, NotFound
-from ogk_server.infra.models import Child, Device
+from ogk_server.application.ports import Actor, ChildRecord, DeviceRecord, NotFound, RefreshTokenRecord
+from ogk_server.infra.models import Child, Device, RefreshToken
 
 
 class SqlChildRepo:
@@ -50,3 +52,45 @@ class SqlDeviceRepo:
         )
         row = (await self._s.execute(stmt)).one_or_none()
         return None if row is None else DeviceRecord(id=row.id, child_id=row.child_id, status=row.status)
+
+    async def revoke(self, device_id: uuid.UUID, actor: Actor) -> bool:
+        """Active → revoked, ownership checked in the UPDATE itself (04 §5.5). True if it changed."""
+        stmt = update(Device).where(Device.id == device_id, Device.status == "active").values(status="revoked")
+        if actor.role == "parent":
+            stmt = stmt.where(Device.child_id.in_(select(Child.id).where(Child.parent_id == actor.id)))
+        elif actor.role not in ("admin", "system"):
+            raise NotFound
+        return await _changed_one(self._s, stmt)
+
+
+class SqlRefreshTokenRepo:
+    """Looked up by ``SHA256(token)`` only; the plain token never reaches the database."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._s = session
+
+    async def add(self, token_hash: str, device_id: uuid.UUID, family_id: uuid.UUID, expires_at: datetime) -> None:
+        self._s.add(
+            RefreshToken(token_hash=token_hash, device_id=device_id, family_id=family_id, expires_at=expires_at)
+        )
+        await self._s.flush()
+
+    async def get(self, token_hash: str) -> RefreshTokenRecord | None:
+        row = await self._s.get(RefreshToken, token_hash)
+        if row is None:
+            return None
+        return RefreshTokenRecord(row.token_hash, row.device_id, row.family_id, row.expires_at, row.used)
+
+    async def mark_used(self, token_hash: str) -> bool:
+        """Single use: of two concurrent callers only one matches ``used = false`` (rowcount 1)."""
+        stmt = update(RefreshToken).where(RefreshToken.token_hash == token_hash, RefreshToken.used.is_(False))
+        return await _changed_one(self._s, stmt.values(used=True))
+
+    async def revoke_family(self, family_id: uuid.UUID) -> None:
+        await self._s.execute(update(RefreshToken).where(RefreshToken.family_id == family_id).values(used=True))
+
+
+async def _changed_one(session: AsyncSession, stmt: Any) -> bool:
+    """Run an UPDATE (ORM objects in the session are refreshed) and say whether one row changed."""
+    result = cast(CursorResult[Any], await session.execute(stmt.execution_options(synchronize_session="fetch")))
+    return result.rowcount == 1
