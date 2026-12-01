@@ -311,6 +311,171 @@ async def test_f1_5_forward_does_not_reset_day(runtime: Runtime) -> None:
     assert module.snapshot()["used_sec"] == 1
 
 
+async def test_f1_5_forward_clock_locks_at_server_bedtime(tmp_path: Path) -> None:
+    bedtime = datetime(2026, 10, 27, 16, tzinfo=UTC)
+    runtime = Runtime(tmp_path, start=bedtime + timedelta(hours=12), standalone=False)
+    module = await runtime.boot()
+    try:
+        await runtime.activate(tz="Asia/Ho_Chi_Minh", schedule=Schedule.night_lock())
+        runtime.gate.open()
+        await runtime.tick()
+        assert not runtime.seen(LockRequested)
+
+        for seconds in (1, 2, 3):
+            await runtime.bus.publish(ServerContact(bedtime + timedelta(seconds=seconds)))
+            await runtime.tick()
+
+        assert runtime.seen(LockRequested)[:1] == [LockRequested("schedule_closed", "Parent")]
+        assert runtime.seen(ClockTamperDetected) == [ClockTamperDetected(43200)]
+    finally:
+        await module.stop()
+
+
+async def test_f1_5_forward_clock_corrects_saved_time_after_restart(tmp_path: Path) -> None:
+    bedtime = datetime(2026, 10, 27, 16, tzinfo=UTC)
+    inflated = bedtime + timedelta(hours=12)
+    original = Runtime(tmp_path, start=inflated, standalone=False)
+    original_module = await original.boot()
+    await original_module.stop()
+    saved = original.store.load().state
+    assert saved is not None and saved.last_trusted_time == inflated
+
+    restarted = Runtime(tmp_path, start=bedtime, standalone=False)
+    module = await restarted.boot()
+    try:
+        assert restarted.ctx.trusted_time.now() == inflated
+        await restarted.activate(tz="Asia/Ho_Chi_Minh", schedule=Schedule.night_lock())
+        restarted.gate.open()
+        await restarted.bus.publish(ServerContact(bedtime))
+        await restarted.tick()
+        assert restarted.ctx.trusted_time.now() == bedtime + timedelta(seconds=1)
+        assert restarted.seen(LockRequested) == [LockRequested("schedule_closed", "Parent")]
+    finally:
+        await module.stop()
+
+
+@pytest.mark.parametrize("weekend_quota", [2, 20])
+async def test_f1_5_forward_clock_correction_across_midnight_preserves_quota(
+    tmp_path: Path, weekend_quota: int
+) -> None:
+    midnight = datetime(2026, 10, 30, 17, tzinfo=UTC)
+    server_time = midnight - timedelta(seconds=3)
+    inflated = server_time + timedelta(hours=12)
+    runtime = Runtime(tmp_path, start=inflated, standalone=False)
+    runtime.store.save(AgentState(1, inflated, inflated.date(), 240, {"games": 10}, 120, (10,), 2))
+    module = await runtime.boot()
+    try:
+        await runtime.activate(8, weekend_quota=weekend_quota, tz="Asia/Ho_Chi_Minh", budgets={"games": 1})
+        runtime.gate.open()
+        await runtime.bus.publish(ServerContact(server_time))
+        await runtime.tick()
+        assert runtime.ctx.trusted_time.now() == server_time + timedelta(seconds=1)
+        assert module.snapshot()["quota_sec"] == (8 + 2) * 60
+        assert module.snapshot()["used_sec"] == 241
+        assert module.snapshot()["budgets_left"] == {"games": 50}
+        assert runtime.seen(QuotaWarning) == []
+        assert runtime.seen(BudgetsChanged) == []
+
+        await runtime.bus.publish(ServerContact(midnight - timedelta(seconds=2)))
+        await runtime.tick()
+        await runtime.bus.publish(ServerContact(midnight))
+        await runtime.tick()
+        assert module.snapshot()["used_sec"] == 1
+        assert module.snapshot()["quota_sec"] == weekend_quota * 60
+        assert module.snapshot()["budgets_left"] == {"games": 60}
+        await runtime.bus.publish(ServerContact(midnight + timedelta(seconds=1)))
+        await runtime.tick()
+        assert module.snapshot()["used_sec"] == 2
+        assert runtime.seen(BudgetsChanged) == [BudgetsChanged(frozenset())]
+    finally:
+        await module.stop()
+
+
+async def test_f1_5_correction_before_the_policy_arrives_keeps_todays_usage(tmp_path: Path) -> None:
+    server_time = datetime(2026, 10, 30, 18, tzinfo=UTC)  # 01:00 on the 31st in Vietnam
+    local_day = server_time.date() + timedelta(days=1)
+    inflated = server_time + timedelta(hours=12)
+    runtime = Runtime(tmp_path, start=inflated, standalone=False)
+    runtime.store.save(AgentState(1, inflated, local_day, 240, {}, 120, (), 0))
+    module = await runtime.boot()
+    try:
+        await runtime.bus.publish(ServerContact(server_time))  # no policy yet: the time zone is unknown
+        await runtime.activate(8, tz="Asia/Ho_Chi_Minh")
+        runtime.gate.open()
+        await runtime.bus.publish(ServerContact(server_time + timedelta(seconds=1)))
+        await runtime.tick()
+        assert module.snapshot()["used_sec"] == 241
+    finally:
+        await module.stop()
+
+
+async def test_f1_5_deferred_day_correction_is_applied_and_saved_with_the_policy(tmp_path: Path) -> None:
+    server_time = datetime(2026, 10, 30, 12, tzinfo=UTC)
+    inflated = server_time + timedelta(days=2)
+    runtime = Runtime(tmp_path, start=inflated, standalone=False)
+    runtime.store.save(AgentState(1, inflated, inflated.date(), 240, {}, 120, (), 0))
+    module = await runtime.boot()
+    try:
+        await runtime.bus.publish(ServerContact(server_time))
+        await runtime.activate(8, tz="Asia/Ho_Chi_Minh")
+        saved = runtime.store.load().state
+        assert saved is not None
+        assert (saved.day, saved.used_today_sec) == (server_time.date(), 240)
+    finally:
+        await module.stop()
+
+
+async def test_module_restart_reads_corrected_time_before_periodic_save(runtime: Runtime) -> None:
+    server_time = runtime.clock.wall()
+    inflated = server_time + timedelta(days=1)
+    runtime.store.save(AgentState(1, inflated, inflated.date(), 120, {}, 120, (10,), 2))
+    module = await runtime.boot()
+    await runtime.activate()  # the policy's time zone decides which day it is
+    await runtime.bus.publish(ServerContact(server_time))
+
+    # Check the save before a tick or shutdown can write it.
+    saved = runtime.store.load().state
+    assert saved == AgentState(1, server_time, server_time.date(), 120, {}, 120, (10,), 2)
+    await module.stop()
+    await module.start()
+    assert runtime.ctx.trusted_time.now() == server_time
+    assert module.snapshot()["used_sec"] == 120
+
+
+async def test_small_backward_sync_saves_time_without_changing_the_day(runtime: Runtime) -> None:
+    inflated = datetime(2026, 10, 31, tzinfo=UTC)
+    server_time = inflated - timedelta(seconds=TrustedTime.TAMPER_THRESHOLD)
+    runtime.store.save(AgentState(1, inflated, inflated.date(), 120, {}, 120))
+    await runtime.boot()
+
+    await runtime.bus.publish(ServerContact(server_time))
+
+    assert runtime.store.load().state == AgentState(1, server_time, inflated.date(), 120, {}, 120)
+
+
+async def test_delayed_pre_midnight_contact_cannot_repeat_a_daily_reset(runtime: Runtime) -> None:
+    runtime.standalone = False
+    midnight = datetime(2026, 10, 31, tzinfo=UTC)
+    runtime.clock.w = midnight - timedelta(seconds=5)
+    runtime.ctx = AgentContext(runtime.clock, TrustedTime(runtime.clock), runtime.ctx.data_dir)
+    module = await runtime.boot()
+    await runtime.activate()
+    await runtime.bus.publish(ServerContact(runtime.clock.wall()))
+    await runtime.use(4)
+    delayed = ServerContact(midnight - timedelta(seconds=6))
+    runtime.clock.advance(2)
+    await runtime.bus.publish(delayed)
+    await runtime.tick()
+    assert module.snapshot()["used_sec"] == 3
+    assert runtime.seen(BudgetsChanged) == [BudgetsChanged(frozenset())]
+
+    await runtime.bus.publish(ServerContact(midnight + timedelta(seconds=2)))
+    await runtime.bus.publish(delayed)
+    await runtime.use(7)
+    assert module.snapshot()["used_sec"] == 10
+    assert runtime.seen(BudgetsChanged) == [BudgetsChanged(frozenset())]
+
+
 async def test_f1_5_standalone_day_resets_at_midnight_in_policy_tz(runtime: Runtime) -> None:
     runtime.clock.w = datetime(2026, 10, 30, 16, 59, 58, tzinfo=UTC)
     runtime.ctx.trusted_time.sync(runtime.clock.w)

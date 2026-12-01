@@ -16,8 +16,10 @@ from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import ClassVar
 
-from dnslib import AAAA, CNAME, EDNS0, QTYPE, RCODE, RR, A, DNSRecord
+from dnslib import AAAA, CNAME, EDNS0, QTYPE, RCODE, RR, A, DNSError, DNSRecord
 from ogk_core.domain.domain_matcher import SuffixTrie
+
+from ogk_agent.platform.windows.udp_socket import ignore_port_unreachable
 
 
 @dataclass
@@ -217,28 +219,44 @@ class UdpUpstream:
         # EDNS hygiene: drop the client's OPT (its size is for the client, not for us) and advertise our own 1232.
         q.ar = [rr for rr in q.ar if rr.rtype != QTYPE.OPT]
         q.add_ar(EDNS0(udp_len=1232))
-        loop = asyncio.get_running_loop()
         for host, port in self.servers:
             for attempt in range(2):
-                fut: asyncio.Future[bytes] = loop.create_future()
-                tr, _ = await loop.create_datagram_endpoint(lambda f=fut: _Collector(f), remote_addr=(host, port))
-                try:
-                    tr.sendto(q.pack())
-                    data = await asyncio.wait_for(fut, self.timeout * (2**attempt))
-                except TimeoutError:
-                    continue  # UDP packet lost → retry (doubled timeout), out of attempts → next resolver
-                finally:
-                    tr.close()
-                r = DNSRecord.parse(data)
-                if r.header.id != q.header.id or r.q.qname != q.q.qname:
-                    continue  # anti-spoofing
-                if r.header.tc:
-                    r = await self._tcp(host, port, q)
-                r.header.id = ctx.req.header.id
-                return r
+                reply = await self._try_once(host, port, q, attempt)
+                if reply is not None:
+                    reply.header.id = ctx.req.header.id
+                    return reply
         r = ctx.req.reply()
         r.header.rcode = RCODE.SERVFAIL
         return r
+
+    async def _try_once(self, host: str, port: int, q: DNSRecord, attempt: int) -> DNSRecord | None:
+        """Run one UDP attempt (plus TCP fallback on TC=1); return None on any network or format error."""
+        loop = asyncio.get_running_loop()
+        try:
+            fut: asyncio.Future[bytes] = loop.create_future()
+            tr, _ = await loop.create_datagram_endpoint(lambda: _Collector(fut), remote_addr=(host, port))
+            try:
+                tr.sendto(q.pack())
+                data = await asyncio.wait_for(fut, self.timeout * (2**attempt))
+            finally:
+                tr.close()
+            r = DNSRecord.parse(data)
+            if not self._matches_query(r, q):
+                return None
+            if r.header.tc:
+                r = await self._tcp(host, port, q)
+                if not self._matches_query(r, q):
+                    return None
+            return r
+        except (OSError, EOFError, DNSError, ValueError):
+            # Network, timeout, short TCP read, or a packet the parser cannot read (dnslib raises UnicodeDecodeError,
+            # a ValueError, for some records): the caller retries or moves to the next resolver.
+            return None
+
+    @staticmethod
+    def _matches_query(reply: DNSRecord, query: DNSRecord) -> bool:
+        # Check the question list because dnslib supplies a default name when it is empty.
+        return bool(reply.questions) and reply.header.id == query.header.id and reply.q.qname == query.q.qname
 
     async def _tcp(self, host: str, port: int, q: DNSRecord) -> DNSRecord:
         wr: asyncio.StreamWriter | None = None
@@ -295,7 +313,7 @@ class DnsServer:
     """
 
     class _Udp(asyncio.DatagramProtocol):
-        """Hands every datagram to the server and reports when the socket is really closed."""
+        """Passes datagrams to the server and reports when the socket is really closed."""
 
         def __init__(self, server: DnsServer) -> None:
             self.server = server
@@ -308,7 +326,7 @@ class DnsServer:
 
         def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
             if self.transport is not None:
-                self.server._track(self.server._handle_udp(self.transport, data, addr))
+                self.server._start_udp_handler(self.transport, data, addr)
 
         def connection_lost(self, exc: Exception | None) -> None:
             if not self.closed.done():
@@ -317,15 +335,26 @@ class DnsServer:
     _PORT_ZERO_TRIES = 5
     TCP_IDLE_SECONDS = 10.0  # a TCP client that sends nothing for this long is dropped
     MAX_TCP_CLIENTS = 64  # more simultaneous TCP clients than this are closed at once
+    # Every UDP query is one task and, on a cache miss, one upstream socket. Without a ceiling any local program
+    # could flood loopback :53 until the service runs out of memory and sockets.
+    MAX_UDP_IN_FLIGHT = 256
     _CLOSE_WAIT = 1.0  # how long a handler waits for its own connection to finish closing
     _UDP_MIN = 512  # classic DNS size limit for a client that did not announce EDNS
     _UDP_MAX = 1232  # our ceiling: avoids IP fragmentation on a typical 1280-byte path
 
-    def __init__(self, pipeline: Pipeline, host: str = "127.0.0.1", port: int = 53) -> None:
+    def __init__(
+        self,
+        pipeline: Pipeline,
+        host: str = "127.0.0.1",
+        port: int = 53,
+        udp_tuner: Callable[[int], None] = ignore_port_unreachable,
+    ) -> None:
         self.p, self.host, self.port = pipeline, host, port
+        self._tune_udp = udp_tuner  # called with the UDP socket's file number after every bind
         self.udp: asyncio.DatagramTransport | None = None
         self.tcp: asyncio.Server | None = None
         self._tasks: set[asyncio.Task[None]] = set()  # UDP and TCP handler tasks of THIS server
+        self._udp_tasks: set[asyncio.Task[None]] = set()
         self._writers: set[asyncio.StreamWriter] = set()  # open TCP client connections
         self._udp_closed: asyncio.Future[None] | None = None
         # True only while the listeners are open. A TCP client that the kernel accepted just before aclose() reaches
@@ -365,6 +394,7 @@ class DnsServer:
             loop = asyncio.get_running_loop()
             self.udp, _ = await loop.create_datagram_endpoint(lambda: proto, local_addr=(self.host, self.port))
             self._udp_closed = proto.closed
+            self._tune_udp(self.udp.get_extra_info("socket").fileno())
             if self.port == 0:  # let TCP reuse the port the OS gave to UDP
                 self.port = self.udp.get_extra_info("sockname")[1]
             # Bind first, serve second: if the task is cancelled between the two steps, self.tcp is already set and
@@ -377,11 +407,18 @@ class DnsServer:
                 await self.aclose()
             raise
 
-    def _track(self, coro: Awaitable[None]) -> None:
-        """Run a handler as a task that this server remembers (keeps it from being GC'd and cancellable)."""
-        task = asyncio.ensure_future(coro)
+    def _start_udp_handler(self, transport: asyncio.DatagramTransport, data: bytes, addr: tuple[str, int]) -> None:
+        """Handle one datagram as a task this server remembers; drop it when the UDP slots are full.
+
+        Owner: SV-Client · Task: T-005
+        """
+        if len(self._udp_tasks) >= self.MAX_UDP_IN_FLIGHT:
+            return  # Clients can retry. A reply would add work during a flood.
+        task = asyncio.create_task(self._handle_udp(transport, data, addr))
         self._tasks.add(task)
+        self._udp_tasks.add(task)
         task.add_done_callback(self._tasks.discard)
+        task.add_done_callback(self._udp_tasks.discard)
 
     @classmethod
     def _udp_limit(cls, req: DNSRecord) -> int:
@@ -413,7 +450,8 @@ class DnsServer:
             r = req.reply()
             r.header.tc = 1
             resp = r.pack()
-        transport.sendto(resp, addr)
+        if not transport.is_closing():  # skip late replies once the listener has been closed
+            transport.sendto(resp, addr)
 
     async def _read_frame(self, rd: asyncio.StreamReader) -> bytes:
         """Read one length-prefixed DNS message; every wait is bounded so an idle client cannot hold a slot."""
@@ -439,17 +477,41 @@ class DnsServer:
                     return  # unparsable frame: close this connection quietly, nothing is logged
                 resp = await self._answer(req)
                 wr.write(struct.pack("!H", len(resp)) + resp)
-                await wr.drain()
+                try:
+                    # Bound the write flush so a client that never reads cannot hold a TCP slot forever.
+                    async with asyncio.timeout(self.TCP_IDLE_SECONDS):
+                        await wr.drain()
+                except TimeoutError:
+                    wr.transport.abort()  # drop unread buffered data immediately; normal close() would wait
+                    return
         except ConnectionError:
             pass
         finally:
-            self._writers.discard(wr)
-            if task is not None:
-                self._tasks.discard(task)
-            wr.close()
-            with contextlib.suppress(Exception):  # TimeoutError is an Exception: a stuck close is given up on
+            try:
+                await self._release_writer(wr)
+            finally:
+                if task is not None:
+                    self._tasks.discard(task)
+
+    async def _release_writer(self, wr: asyncio.StreamWriter) -> None:
+        """Close one client connection for certain, then free its slot.
+
+        `close()` first sends what is still queued, so a client that never reads would keep the socket and its
+        buffer for ever. After `_CLOSE_WAIT` the connection is aborted, which drops the queued bytes.
+
+        Owner: SV-Client · Task: T-005
+        """
+        wr.close()
+        closed = False
+        try:
+            with contextlib.suppress(Exception):  # TimeoutError is an Exception: the close is stuck
                 async with asyncio.timeout(self._CLOSE_WAIT):
                     await wr.wait_closed()
+                closed = True
+        finally:
+            if not closed:
+                wr.transport.abort()  # drop the queued bytes and release the socket
+            self._writers.discard(wr)
 
     def status(self) -> tuple[bool, bool]:
         """(udp_ok, tcp_ok): is each listener really open right now? Used by health checks.
@@ -504,6 +566,7 @@ class DnsServer:
         finally:  # 5. back to the "not started" state, whatever happened above
             self.udp = self.tcp = self._udp_closed = None
             self._tasks.clear()
+            self._udp_tasks.clear()  # a stuck handler must not use up a slot after a restart
             self._writers.clear()
         if expired:  # report it AFTER the reset, so the object is reusable and the caller still learns of the leak
             raise TimeoutError("DnsServer sockets were not released in time")
@@ -513,6 +576,9 @@ class DnsServer:
 
         Owner: SV-Client · Task: T-005
         """
+        self._running = False  # late TCP clients accepted just before close() must be turned away
+        for wr in list(self._writers):
+            wr.transport.abort()  # a client already connected must not keep querying a stopped server
         if self.udp is not None:
             self.udp.close()
         if self.tcp is not None:
