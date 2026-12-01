@@ -1,0 +1,146 @@
+"""Exercise the local queue using real SQLite files.
+
+Owner: SV-Client · Task: T-014
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Iterator
+from contextlib import closing
+from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
+from uuid import UUID
+
+import pytest
+from ogk_agent.store import outbox as outbox_module
+from ogk_agent.store.outbox import Outbox
+from ogk_core.domain.events import UsageEvent
+
+START = datetime(2026, 12, 2, tzinfo=UTC)
+
+
+@pytest.fixture
+def path(tmp_path: Path) -> Path:
+    return tmp_path / "outbox.db"
+
+
+@pytest.fixture
+def queue(path: Path) -> Iterator[Outbox]:
+    outbox = Outbox(path)
+    yield outbox
+    outbox.close()
+
+
+def event(number: int, **changes: object) -> UsageEvent:
+    fields = dict(
+        eid=UUID(int=number),
+        ts=START,
+        device_id=UUID(int=1),
+        child_id=UUID(int=2),
+        type="blocked_app",
+        subject="game.exe",
+        duration_sec=0,
+        policy_id=UUID(int=3),
+    )
+    return UsageEvent.model_validate(fields | changes)
+
+
+def test_f4_6_crash_mid_flush_resends(path: Path) -> None:
+    with closing(Outbox(path)) as queue:
+        for number in reversed(range(1, 503)):
+            queue.add(event(number))
+        queue.add(event(1))
+        assert queue.count() == 502
+        sent = queue.batch(900)
+        assert sent == [event(number) for number in range(1, 501)]
+    with closing(Outbox(path)) as restarted:
+        assert restarted.batch() == sent
+        restarted.delete([event(1).eid, event(3).eid, UUID(int=999)])
+        assert restarted.batch(3) == [event(2), event(4), event(5)]
+        assert restarted.batch(0) == restarted.batch(-1) == []
+        restarted.delete([])
+        restarted.clear()
+        assert restarted.count() == 0
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+
+
+def test_f4_6_outbox_cap_aggregates_domain_queries(queue: Outbox, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(outbox_module, "_MAX_ROWS", 5)
+    first = event(2, type="domain_query", subject="games.test", duration_sec=3300)
+    local_time = (START + timedelta(minutes=12)).astimezone(timezone(timedelta(hours=7)))
+    second = event(3, type="domain_query", subject="games.test", duration_sec=600, ts=local_time)
+    next_hour = event(4, type="domain_query", subject="games.test", ts=START + timedelta(hours=1))
+    other_policy = event(5, type="domain_query", subject="games.test", policy_id=UUID(int=4))
+    other_subject = event(6, type="domain_query", subject="other.test")
+    for row in (event(1), first, second, next_hour, other_policy, other_subject):
+        queue.add(row)
+    assert queue.count() == 5
+    queue.add(event(7))
+    assert queue.batch() == [
+        first.model_copy(update={"duration_sec": 3600}),
+        next_hour,
+        other_policy,
+        other_subject,
+        event(7),
+    ]
+
+
+def test_f4_6_outbox_default_cap_drops_the_oldest_row(queue: Outbox, path: Path) -> None:
+    first = event(1)
+    body = first.model_dump_json()
+    eids = (str(UUID(int=number)) for number in range(1, 50_001))
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executemany(
+            "INSERT INTO outbox(eid, body, created_mono) VALUES (?, ?, 0)",
+            ((eid, body.replace(str(first.eid), eid, 1)) for eid in eids),
+        )
+    queue.add(event(50_001))
+    assert queue.count() == 50_000
+    assert queue.batch(1) == [event(2)]
+
+
+def test_f4_6_outbox_never_changes_a_payload_already_offered(
+    path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(outbox_module, "_MAX_ROWS", 3)
+    offered = event(2, type="domain_query", subject="games.test", duration_sec=60)
+    fresh = event(3, type="domain_query", subject="games.test", duration_sec=120)
+    with closing(Outbox(path)) as queue:
+        queue.add(event(1))
+        queue.add(offered)
+        assert queue.batch() == [event(1), offered]
+    with closing(Outbox(path)) as queue:
+        queue.add(fresh)
+        queue.add(event(4))
+        assert queue.batch() == [offered, fresh, event(4)]
+
+
+def test_f4_6_outbox_removes_invalid_rows_and_fills_batch(queue: Outbox, path: Path) -> None:
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executemany(
+            "INSERT INTO outbox(eid, body, created_mono) VALUES (?, ?, 0)",
+            [(str(event(1).eid), "bad json"), (str(event(2).eid), event(5).model_dump_json())],
+        )
+    queue.add(event(3))
+    queue.add(event(4))
+    assert queue.batch(2) == [event(3), event(4)]
+    assert queue.count() == 2
+
+
+def test_f4_6_outbox_recovers_corruption(path: Path) -> None:
+    damaged = b"not a sqlite database"
+    path.write_bytes(damaged)
+    with closing(Outbox(path)) as queue:
+        assert queue.health_code == "outbox_corrupt_recovered"
+        assert [item.read_bytes() for item in path.parent.glob("outbox.db.corrupt-*")] == [damaged]
+        unrelated = path.with_name("outbox.db.corrupt-notes")
+        unrelated.write_text("notes", encoding="utf-8")
+        queue.add(event(1))
+        assert queue.batch() == [event(1)]
+        queue.clear()
+        assert list(path.parent.glob("outbox.db.corrupt-*")) == [unrelated]
+    with closing(Outbox(path)) as queue:
+        assert queue.health_code == "ok"
