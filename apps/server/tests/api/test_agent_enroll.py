@@ -7,14 +7,11 @@ from __future__ import annotations
 
 import base64
 import uuid
-from collections.abc import AsyncIterator
 from datetime import timedelta
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import httpx
 import pytest
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import FastAPI
 from ogk_server.api.problems import PROBLEM_JSON
 from ogk_server.application.enroll import IssueEnrollCode
@@ -29,39 +26,12 @@ from sqlalchemy import select, text
 from structlog.testing import capture_logs
 
 if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=importlib
-    from conftest import Family, Seed
+    from conftest import Family
 
 AGENT_IP = "203.0.113.7"
 
 
-def _key_file(path: Path) -> Path:
-    path.write_bytes(Ed25519PrivateKey.generate().private_bytes_raw())
-    path.chmod(0o600)
-    return path
-
-
-@pytest.fixture
-def settings(tmp_path: Path, db: Database) -> Settings:
-    """Points at the same SQLite file as the `db` fixture, which already holds the schema."""
-    return Settings(
-        database_url=f"sqlite+aiosqlite:///{tmp_path / 'ogk.db'}",
-        token_key_file=_key_file(tmp_path / "token.key"),
-        token_kid="tok-2026-11",
-        policy_key_file=_key_file(tmp_path / "policy.key"),
-        policy_kid="srv-2026-11",
-    )
-
-
-@pytest.fixture
-async def app(settings: Settings, clock: FixedClock) -> AsyncIterator[FastAPI]:
-    application = create_app(settings, clock=clock)
-    async with application.router.lifespan_context(application):
-        yield application
-
-
-@pytest.fixture
-async def family(seed: Seed) -> Family:
-    return await seed()
+# `settings`, `app` and `family` fixtures: tests/api/conftest.py.
 
 
 async def _issue(db: Database, clock: FixedClock, family: Family) -> str:
