@@ -142,6 +142,35 @@ async def test_dev_tray_reports_a_failed_lock_on_one_line(capsys: pytest.Capture
         await tray.stop()
 
 
+async def test_t031_a_locked_desktop_does_not_use_up_the_demo_lock_limit() -> None:
+    """The meter repeats its request every 2 s; the second lock must be kept for after the unlock."""
+    import os
+
+    from ogk_agent.platform.fake.lock import FakeLocker
+    from ogk_agent.service.dev_tray import DevTrayStandIn
+
+    bus = EventBus()
+    sessions = FakeSessionInfo(active=1, pids={os.getpid(): 1})
+    EnforcementGate(sessions).attach(bus)
+    locker = FakeLocker()
+    tray = DevTrayStandIn(bus, sessions, locker, activity=locker.sample_activity, max_locks=2)
+    request = LockRequested("quota_exhausted", "x")
+    await tray.start()
+    try:
+        await bus.publish(request)
+        locker.idle_sec = None  # Windows is now locked
+        await tray.sample_activity()
+        await bus.publish(request)
+        await bus.publish(request)
+        assert locker.calls == 1
+        locker.idle_sec = 0  # the tester signed in again
+        await tray.sample_activity()
+        await bus.publish(request)
+        assert locker.calls == 2
+    finally:
+        await tray.stop()
+
+
 async def test_demo_lock_limit_lets_the_tester_get_back_in(capsys: pytest.CaptureFixture[str]) -> None:
     """With a limit of 2, the third lock request is skipped and says so: the tester can unlock and press Ctrl+C."""
     from ogk_agent.platform.fake.lock import FakeLocker

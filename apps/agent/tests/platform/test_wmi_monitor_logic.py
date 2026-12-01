@@ -15,6 +15,7 @@ from unittest.mock import Mock
 
 import psutil
 import pytest
+from ogk_agent.platform import polling_monitor
 from ogk_agent.platform.ports import ProcessStart
 from ogk_agent.platform.windows import process_monitor as wmi_monitor
 
@@ -233,6 +234,54 @@ def test_running_uses_only_pid_name_and_creation_time(monkeypatch: pytest.Monkey
     monitor = wmi_monitor.WmiProcessMonitor(session_lookup=lambda pid: 1)
     assert monitor.running() == [ProcessStart(101, "game.exe", 1.25, 1, r"PC\kid")]
     process_iter.assert_called_once_with(["pid", "name", "create_time", "username"])
+
+
+class CachingProcessIter:
+    """Like psutil.process_iter: it keeps handing out the objects it built until the cache is cleared."""
+
+    def __init__(self) -> None:
+        self.alive: list[Mock] = []
+        self.locked_while_iterating: list[bool] = []
+        self._cached: list[Mock] | None = None
+
+    def __call__(self, _attrs: list[str]) -> Iterator[Mock]:
+        if self._cached is None:
+            self._cached = list(self.alive)
+        for process in self._cached:
+            self.locked_while_iterating.append(polling_monitor._PROCESS_SCAN_LOCK.locked())
+            yield process
+
+    def cache_clear(self) -> None:
+        assert polling_monitor._PROCESS_SCAN_LOCK.locked(), "cache_clear ran outside the scan lock"
+        self._cached = None
+
+
+def test_f2_2_wmi_running_forgets_cached_processes_so_a_reused_pid_is_current(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cached object keeps the old creation time, and the identity check would then skip the new process."""
+    process_iter = CachingProcessIter()
+    monkeypatch.setattr(psutil, "process_iter", process_iter)
+    monitor = wmi_monitor.WmiProcessMonitor(session_lookup=lambda _pid: 1)
+    process_iter.alive = [Mock(info={"pid": 101, "name": "old.exe", "create_time": 1.0, "username": "kid"})]
+    assert monitor.running() == [ProcessStart(101, "old.exe", 1.0, 1, "kid")]
+    process_iter.alive = [Mock(info={"pid": 101, "name": "new.exe", "create_time": 2.0, "username": "kid"})]
+    assert monitor.running() == [ProcessStart(101, "new.exe", 2.0, 1, "kid")]
+
+
+@pytest.mark.parametrize("monitor_class", [wmi_monitor.WmiProcessMonitor, polling_monitor.PollingProcessMonitor])
+def test_f2_2_both_monitors_scan_under_the_same_lock(
+    monkeypatch: pytest.MonkeyPatch,
+    monitor_class: type[wmi_monitor.WmiProcessMonitor] | type[polling_monitor.PollingProcessMonitor],
+) -> None:
+    """Clearing the shared cache while the other monitor iterates it must be impossible."""
+    process_iter = CachingProcessIter()
+    process_iter.alive = [Mock(info={"pid": 101, "name": "game.exe", "create_time": 1.0, "username": "kid"})]
+    monkeypatch.setattr(psutil, "process_iter", process_iter)
+
+    assert len(monitor_class(session_lookup=lambda _pid: 1).running()) == 1
+    assert process_iter.locked_while_iterating == [True]
+    assert not polling_monitor._PROCESS_SCAN_LOCK.locked()
 
 
 def test_exe_path_is_discarded_if_pid_changes_during_lookup(monkeypatch: pytest.MonkeyPatch) -> None:

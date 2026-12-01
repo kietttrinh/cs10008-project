@@ -24,6 +24,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -116,23 +117,34 @@ def format_row(row: Row, elapsed: float, *, now_hms: str | None = None) -> str:
 
 
 def first_seen(samples: Sequence[Sample]) -> dict[str, float]:
-    """Return the first time each phase was seen, in seconds since the first sample with `used_sec > 0`.
+    """Return the first time each phase was seen, in seconds counted from the moment usage began.
 
-    Why anchor at `used_sec > 0`: the quota meter only begins counting once the child's session is
-    active. Measuring from the first positive `used_sec` sample aligns the observed GRACE and LOCKED
-    transitions with the policy's quota seconds.
+    The meter only counts while the child's session is active, so the clock starts at the first
+    sample with `used_sec > 0`, moved back by the seconds already used then. Without that step a
+    tester who starts this tool 30 s after the demo would see GRACE "30 s too early".
     """
     anchor: float | None = None
     seen: dict[str, float] = {}
     for sample in samples:
-        if anchor is None and sample.row.used_sec > 0:
-            anchor = sample.elapsed
+        if anchor is None and sample.row.used_sec > 0 and sample.row.phase != "IDLE":
+            anchor = sample.elapsed - sample.row.used_sec
         if anchor is None:
             continue
         rel = max(0.0, sample.elapsed - anchor)
         if sample.row.phase not in seen:
             seen[sample.row.phase] = rel
     return seen
+
+
+def started_too_late(samples: Sequence[Sample]) -> bool:
+    """True when the quota had already run out at the first measurement, so nothing can be timed."""
+    first = next((sample.row for sample in samples if sample.row.used_sec > 0), None)
+    return first is not None and first.phase in ("GRACE", "LOCKED")
+
+
+def longest_gap(samples: Sequence[Sample]) -> float:
+    """Longest time without a measurement. A big one means this tool was paused, not the agent."""
+    return max((later.elapsed - earlier.elapsed for earlier, later in pairwise(samples)), default=0.0)
 
 
 def judge_timeline(
@@ -443,12 +455,27 @@ def _run_quota_loop(
             break
         sleep(interval)
 
-    seen = first_seen(samples)
-    results = judge_timeline(seen, quota_sec=quota_sec, grace_sec=60, tolerance=8)
+    results = _judge_quota_samples(samples, quota_sec, interval, reporter)
     for res in results:
         reporter.emit(f"{res.name}: {res.detail}")
     reporter.emit("NOTE: When phase reaches LOCKED, the screen locks in the RDP session and must be unlocked by hand.")
     return results
+
+
+def _judge_quota_samples(
+    samples: Sequence[Sample], quota_sec: int, interval: float, reporter: _Reporter
+) -> list[CheckResult]:
+    """Judge the lock timeline and say so when the measurement itself cannot be trusted."""
+    gap = longest_gap(samples)
+    if gap > 2 * interval:
+        reporter.emit(
+            f"NOTE: no measurement for {gap:.0f}s, so this window was paused (a click selects text in a "
+            "Windows console; press Esc). A late time below may come from this tool, not from the agent."
+        )
+    if started_too_late(samples):
+        detail = "the quota had already run out: restart the demo, then start this scenario right away"
+        return [CheckResult(name, False, detail) for name in ("quota_grace_time", "quota_locked_time")]
+    return judge_timeline(first_seen(samples), quota_sec=quota_sec, grace_sec=60, tolerance=8)
 
 
 def _run_idle_loop(

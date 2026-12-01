@@ -1,12 +1,16 @@
 import asyncio
+import os
 import subprocess
 import sys
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import psutil
 import pytest
+from ogk_agent.platform import polling_monitor
+from ogk_agent.platform.fake.process_handles import FakeProcessHandleApi
 from ogk_agent.platform.polling_monitor import PollingProcessMonitor
 from ogk_agent.platform.ports import ProcessStart
 from structlog.testing import capture_logs
@@ -35,6 +39,7 @@ async def test_detects_and_terminates_a_real_child() -> None:
         assert not await asyncio.to_thread(monitor.terminate, child.pid, start.create_time - 1)
         assert child.poll() is None
         assert await asyncio.to_thread(monitor.terminate, child.pid, start.create_time)
+        await asyncio.to_thread(child.wait, 3)  # Windows ends a process shortly after accepting the request.
         assert not any(process.pid == child.pid for process in monitor.running())
         assert monitor.kind == "poll"
         assert monitor.healthy()
@@ -69,6 +74,56 @@ async def test_a_reused_pid_is_reported_as_a_new_start(monkeypatch: pytest.Monke
         await monitor.stop()
 
 
+@pytest.mark.parametrize("pid", [-1, 0, 4, os.getpid()])
+def test_f2_2_polling_refuses_system_and_own_pids_before_lookup(monkeypatch: pytest.MonkeyPatch, pid: int) -> None:
+    """The fake process matches the creation time, so only the PID guard can refuse it."""
+    process = Mock(return_value=Mock(**{"create_time.return_value": 1.0}))
+    monkeypatch.setattr(psutil, "Process", process)
+
+    assert not PollingProcessMonitor(handle_api=None).terminate(pid, 1.0)
+    process.assert_not_called()
+
+
+def _forbid_psutil_lookup(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    process = Mock(side_effect=AssertionError("the PID must not be looked up through psutil"))
+    monkeypatch.setattr(psutil, "Process", process)
+    return process
+
+
+def test_f2_2_polling_ends_through_the_handle_api(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One handle for the check and the kill leaves no gap in which the PID can be reused."""
+    process = _forbid_psutil_lookup(monkeypatch)
+    api = FakeProcessHandleApi({100: 1.0})
+    assert PollingProcessMonitor(handle_api=api).terminate(100, 1.0)
+    assert api.terminated == [100]
+    assert api.open_handles == 0
+    process.assert_not_called()
+
+
+def test_f2_2_polling_refused_handle_never_falls_back_to_psutil(monkeypatch: pytest.MonkeyPatch) -> None:
+    process = _forbid_psutil_lookup(monkeypatch)
+    api = FakeProcessHandleApi({100: 1.0}, deny_open=True)
+    assert not PollingProcessMonitor(handle_api=api).terminate(100, 1.0)
+    assert api.opened == [100]
+    process.assert_not_called()
+
+
+def test_f2_2_polling_chooses_the_available_handle_api_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Production passes no argument: on Windows that must select the handle path by itself."""
+    _forbid_psutil_lookup(monkeypatch)
+    api = FakeProcessHandleApi({100: 1.0})
+    monkeypatch.setattr(polling_monitor, "available_handle_api", lambda: api)
+    assert PollingProcessMonitor().terminate(100, 1.0)
+    assert api.terminated == [100]
+
+
+@pytest.mark.parametrize("pid", [-1, 0, 4, os.getpid()])
+def test_f2_2_polling_refuses_protected_pids_before_opening_a_handle(pid: int) -> None:
+    api = FakeProcessHandleApi({pid: 1.0})
+    assert not PollingProcessMonitor(handle_api=api).terminate(pid, 1.0)
+    assert api.opened == []
+
+
 @pytest.mark.parametrize("replacement", [False, True])
 def test_force_kill_only_targets_the_original_process(monkeypatch: pytest.MonkeyPatch, replacement: bool) -> None:
     calls: list[str] = []
@@ -95,7 +150,7 @@ def test_force_kill_only_targets_the_original_process(monkeypatch: pytest.Monkey
             calls.append("kill")
 
     monkeypatch.setattr(psutil, "Process", Process)
-    assert PollingProcessMonitor().terminate(100, 1.0)
+    assert PollingProcessMonitor(handle_api=None).terminate(100, 1.0)
     assert calls == (["terminate"] if replacement else ["terminate", "kill"])
 
 
@@ -121,7 +176,7 @@ def test_b2_running_reports_the_session_and_the_owner(monkeypatch: pytest.Monkey
 
 
 async def test_a_flood_of_starts_is_bounded_and_the_overflow_is_counted(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Argon review: an unbounded queue grows without limit while the consumer is busy hashing."""
+    """An unbounded queue grows without limit while the consumer is busy hashing."""
     rows: list[SimpleNamespace] = []
 
     def process_iter(_attrs: list[str]) -> Iterator[SimpleNamespace]:
