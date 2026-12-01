@@ -264,7 +264,7 @@ async def test_f1_4_warnings_once(runtime: Runtime) -> None:
     await runtime.activate(11)
     runtime.gate.open()
     await runtime.use(610)
-    await runtime.bus.publish(CommandReceived("extra", "add_time", {"minutes": 11}))
+    await runtime.bus.publish(CommandReceived("extra", "add_minutes", {"minutes": 11}))
     await runtime.use(660)
     expected = [QuotaWarning(10), QuotaWarning(5), QuotaWarning(1)]
     assert runtime.seen(QuotaWarning) == expected
@@ -553,7 +553,7 @@ async def test_nt1_no_lock_when_gate_closed(runtime: Runtime) -> None:
     assert module.snapshot()["used_sec"] == 45
     await runtime.use(75)
     assert module.snapshot()["used_sec"] == 120
-    await runtime.bus.publish(CommandReceived("lock", "lock_now", {}))
+    await runtime.bus.publish(CommandReceived("lock", "lock", {}))
     assert all(not runtime.seen(event_type) for event_type in ENFORCEMENT)
     await runtime.bus.publish(TrayConnected(1))
     await runtime.tick()
@@ -631,9 +631,9 @@ async def test_f1_x_add_time_command_extends_quota(runtime: Runtime) -> None:
     await runtime.use(60)
     assert module.snapshot()["phase"] == "GRACE"
     for invalid in (True, 0, 241, "2", None):
-        await runtime.bus.publish(CommandReceived("bad", "add_time", {"minutes": invalid}))
+        await runtime.bus.publish(CommandReceived("bad", "add_minutes", {"minutes": invalid}))
     assert module.snapshot()["quota_sec"] == 60
-    await runtime.bus.publish(CommandReceived("add", "add_time", {"minutes": 2}))
+    await runtime.bus.publish(CommandReceived("add", "add_minutes", {"minutes": 2}))
     assert module.snapshot()["remaining_sec"] == 120
     assert module.snapshot()["phase"] == "ACTIVE"
     await runtime.bus.publish(CommandReceived("unlock", "unlock", {}))
@@ -641,7 +641,7 @@ async def test_f1_x_add_time_command_extends_quota(runtime: Runtime) -> None:
     await runtime.activate(2, version=2)
     assert module.snapshot()["remaining_sec"] == 1080
     assert module.snapshot()["used_sec"] == 60
-    await runtime.bus.publish(CommandReceived("lock", "lock_now", {}))
+    await runtime.bus.publish(CommandReceived("lock", "lock", {}))
     assert runtime.seen(LockRequested) == [LockRequested("parent_lock", "Parent")]
 
 
@@ -881,7 +881,7 @@ async def test_restart_keeps_granted_minutes_until_day_reset(runtime: Runtime) -
     await runtime.activate(1)
     runtime.gate.open()
     await runtime.use(120)
-    await runtime.bus.publish(CommandReceived("extra", "add_time", {"minutes": 10}))
+    await runtime.bus.publish(CommandReceived("extra", "add_minutes", {"minutes": 10}))
     await runtime.use(5)
     await module.stop()
 
@@ -973,7 +973,7 @@ async def test_parent_lock_command_waits_for_resume(runtime: Runtime) -> None:
     await runtime.activate()
     runtime.gate.open()
     await runtime.bus.publish(PowerEvent("suspend"))
-    await runtime.bus.publish(CommandReceived("lock", "lock_now", {}))
+    await runtime.bus.publish(CommandReceived("lock", "lock", {}))
     assert not runtime.seen(LockRequested)
     await runtime.bus.publish(PowerEvent("resume"))
     await runtime.tick(idle=None)
@@ -1028,7 +1028,7 @@ async def test_total_extra_minutes_keep_the_same_limit_before_and_after_restart(
     module = await runtime.boot()
     await runtime.activate(1)
     for number in range(7):
-        await runtime.bus.publish(CommandReceived(str(number), "add_time", {"minutes": 240}))
+        await runtime.bus.publish(CommandReceived(str(number), "add_minutes", {"minutes": 240}))
     assert module.snapshot()["quota_sec"] == 60 + 1440 * 60
     await module.stop()
 

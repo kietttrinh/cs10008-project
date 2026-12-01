@@ -547,10 +547,10 @@ class ScreenTimeMeter(Module):
     async def _on_command(self, event: CommandReceived) -> None:
         if self._policy is None:
             return
-        if event.kind == "lock_now" and self._gate.is_open:
+        if event.kind == "lock" and self._gate.is_open:
             self._pending_parent_lock = self._policy.set_by_display
             await self._publish_parent_lock()
-        if event.kind in ("add_time", "unlock"):
+        if event.kind in ("add_minutes", "unlock"):
             minutes = event.params.get("minutes", 15 if event.kind == "unlock" else None)
             if type(minutes) is not int or not 1 <= minutes <= 240:
                 return
