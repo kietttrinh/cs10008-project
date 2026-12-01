@@ -80,6 +80,10 @@ def load_signing_key(path: Path) -> Ed25519PrivateKey:
         raise KeyFileError(f"key file not found: {path}") from None
     except IsADirectoryError:
         raise KeyFileError(f"key file is not a regular file: {path}") from None
+    except PermissionError:
+        if path.is_dir():  # Windows raises PermissionError, not IsADirectoryError, for a folder
+            raise KeyFileError(f"key file is not a regular file: {path}") from None
+        raise KeyFileError(f"key file cannot be read by the server user: {path}") from None
     if len(raw) != ED25519_RAW_KEY_LEN:
         raise KeyFileError(f"key file must hold exactly 32 raw bytes: {path}")
     return Ed25519PrivateKey.from_private_bytes(raw)

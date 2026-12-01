@@ -5,6 +5,7 @@ Owner: SV-Server · Task: T-011
 
 from __future__ import annotations
 
+import os
 import sys
 from ipaddress import IPv4Address, IPv6Address
 from pathlib import Path
@@ -136,6 +137,14 @@ def test_load_signing_key_reports_a_missing_file(tmp_path: Path) -> None:
 def test_load_signing_key_refuses_a_directory(tmp_path: Path) -> None:
     with pytest.raises(KeyFileError, match="regular file"):
         load_signing_key(tmp_path)
+
+
+@posix_only
+@pytest.mark.skipif(sys.platform != "win32" and os.geteuid() == 0, reason="root can read a 000 file")
+def test_load_signing_key_reports_an_unreadable_file(tmp_path: Path) -> None:
+    """A clear startup error instead of a raw PermissionError (also what Windows raises for a folder)."""
+    with pytest.raises(KeyFileError, match="cannot be read"):
+        load_signing_key(_write_key(tmp_path / "k", mode=0o000))
 
 
 def test_key_errors_never_reveal_key_bytes(tmp_path: Path) -> None:
