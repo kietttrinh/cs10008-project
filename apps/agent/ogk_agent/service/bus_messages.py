@@ -105,6 +105,19 @@ class UserInput:
 
 
 @dataclass(frozen=True, slots=True)
+class ChildRequested:
+    """The child asked for more time or reported a wrong block in the tray (NT3).
+
+    Only a request: nothing is granted until a signed command from a parent arrives.
+    `subject` is an app name or a domain, and may be empty for a request about time.
+    """
+
+    kind: Literal["more_time", "wrong_block"]
+    subject: str
+    minutes: int
+
+
+@dataclass(frozen=True, slots=True)
 class ForegroundReported:
     """Forward only the executable name so AppGuard can look up its category."""
 
