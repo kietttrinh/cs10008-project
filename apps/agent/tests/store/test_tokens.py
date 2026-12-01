@@ -6,7 +6,7 @@ import asyncio
 
 import pytest
 from ogk_agent.platform.fake.secrets import FakeSecretStore
-from ogk_agent.store.tokens import TokenPair, TokenStore
+from ogk_agent.store.tokens import RefreshUncertain, TokenPair, TokenStore
 
 
 def pair(access: str, refresh: str) -> TokenPair:
@@ -46,7 +46,7 @@ async def test_f5_failed_save_retries_persistence_before_exposing_access() -> No
         fail = False
 
         def save(self, name: str, value: bytes) -> None:
-            if self.fail:
+            if self.fail and name == "refresh_token":
                 raise OSError("save_failed")
             super().save(name, value)
 
@@ -92,4 +92,59 @@ async def test_f5_cancelled_waiter_does_not_cancel_refresh_rotation() -> None:
     release.set()
     await store.wait_for_refresh()
     assert secrets.load("refresh_token") == b"next_refresh"
+    assert secrets.load("refresh_uncertain") is None
     assert (await store.access(refresh)).value == "next_access"
+
+
+def test_f5_token_pair_ignores_unknown_extra_fields() -> None:
+    """New server fields in a token answer must not break older agents."""
+    validated = TokenPair.model_validate(
+        {
+            "access_token": "tok_access_1",  # pragma: allowlist secret
+            "refresh_token": "tok_refresh_1",  # pragma: allowlist secret
+            "access_expires_in": 60,
+            "refresh_expires_in": 600,
+            "token_type": "Bearer",
+            "extra_hint": "ignored",
+        }
+    )
+    assert validated.access_token == "tok_access_1"  # pragma: allowlist secret
+    assert validated.refresh_token == "tok_refresh_1"  # pragma: allowlist secret
+
+
+async def test_f5_interrupted_rotation_persists_uncertain_marker_across_restart() -> None:
+    """A crash mid-refresh leaves a marker so the next start does not replay the old secret."""
+    secrets = FakeSecretStore()
+    secrets.save("refresh_token", b"initial")
+    calls = 0
+    marker_during_refresh: bytes | None = None
+
+    async def refresh(secret: str) -> TokenPair:
+        nonlocal calls, marker_during_refresh
+        calls += 1
+        marker_during_refresh = secrets.load("refresh_uncertain")
+        raise RefreshUncertain("refresh_outcome_unknown")
+
+    with pytest.raises(RefreshUncertain, match=r"^refresh_outcome_unknown$"):
+        await TokenStore(secrets).access(refresh)
+    assert marker_during_refresh is not None
+    assert secrets.load("refresh_uncertain") is not None
+
+    # A fresh TokenStore simulates a process restart reading the same SecretStore.
+    restarted = TokenStore(secrets)
+    with pytest.raises(RefreshUncertain, match=r"^refresh_outcome_unknown$"):
+        await restarted.access(refresh)
+    assert calls == 1
+
+
+async def test_f5_present_uncertain_marker_on_start_blocks_replay() -> None:
+    """Any pre-existing uncertain marker on start stops replay of the stored refresh token."""
+    secrets = FakeSecretStore()
+    secrets.save("refresh_token", b"initial")
+    secrets.save("refresh_uncertain", b"1")
+
+    async def unexpected_refresh(secret: str) -> TokenPair:
+        pytest.fail("must not replay the old refresh token when refresh_uncertain is set")
+
+    with pytest.raises(RefreshUncertain, match=r"^refresh_outcome_unknown$"):
+        await TokenStore(secrets).access(unexpected_refresh)

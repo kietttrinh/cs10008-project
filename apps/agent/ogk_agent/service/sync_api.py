@@ -40,6 +40,10 @@ class SyncApi:
         """Get the current access credential, or replace one rejected by the server."""
         return await self._tokens.access(self._refresh, rejected=rejected)
 
+    async def wait_for_refresh(self) -> None:
+        """Wait for any in-flight token rotation so shutdown does not lose a new secret."""
+        await self._tokens.wait_for_refresh()
+
     async def request(
         self,
         method: str,
@@ -70,6 +74,11 @@ class SyncApi:
             if status != 200:
                 raise InvalidResponse("refresh_status")
             return TokenPair.model_validate_json(body)
+        except httpx.HTTPStatusError as exc:
+            # 4xx (other than 401) and 503 mean the server did not rotate the token, so retry is safe.
+            if _is_retryable_refresh_status(exc.response.status_code):
+                raise
+            raise RefreshUncertain("refresh_outcome_unknown") from None
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, PinMismatch):
             raise  # The request did not reach the server, so it is safe to retry.
         except (httpx.HTTPError, InvalidResponse, TimeoutError, ValidationError):
@@ -122,3 +131,8 @@ async def _read_bounded(response: httpx.Response, limit: int) -> bytes:
             raise InvalidResponse("response_size")
         body.extend(chunk)
     return bytes(body)
+
+
+def _is_retryable_refresh_status(status: int) -> bool:
+    """Return True when the server rejected or deferred refresh without rotating the token."""
+    return (400 <= status < 500 and status != 401) or status == 503

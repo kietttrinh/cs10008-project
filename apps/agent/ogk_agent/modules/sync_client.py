@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import random
 import sqlite3
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from uuid import UUID
@@ -104,12 +104,14 @@ class SyncClient(Module):
             self._task = asyncio.create_task(self._run(), name=self.name)
 
     async def stop(self) -> None:
-        """Stop syncing. The caller owns the HTTP client and the shared outbox."""
+        """Stop syncing and let any in-flight token rotation finish saving."""
         if self._task is not None:
             self._task.cancel()
             with suppress(asyncio.CancelledError):
                 await self._task
             self._task = None
+        # Wait for any shielded refresh so closing the HTTP client cannot lose a new token.
+        await self._api.wait_for_refresh()
         self._code = "sync_offline"
 
     async def health(self) -> HealthReport:
@@ -128,7 +130,9 @@ class SyncClient(Module):
                 self._code = "tls_pin_mismatch"
             except Unauthorized:
                 self._code = "sync_unauthorized"
-            except (httpx.HTTPError, InvalidResponse, RefreshUncertain, ValidationError, OSError, sqlite3.Error):
+            except RefreshUncertain:
+                self._code = "sync_token_uncertain"
+            except (httpx.HTTPError, InvalidResponse, ValidationError, OSError, sqlite3.Error):
                 self._code = "sync_offline"
             else:
                 failures = 0
@@ -163,22 +167,32 @@ class SyncClient(Module):
         self._pin_mismatch = False
         await self.bus.publish(ServerContact(heartbeat.server_time))
 
+        # Handle commands first so a policy fetch error cannot block urgent actions or event delivery.
+        await self._handle_commands(heartbeat.pending_commands)
+        policy_error: Exception | None = None
         if heartbeat.latest_policy_version > status.policy_version:
-            await self.fetch_policy()
-        for command in heartbeat.pending_commands:
             try:
-                envelope = SignedEnvelope.model_validate(command)
-            except ValidationError:
-                log.warning("sync_command_malformed")
-                continue
-            await self._handle_command(envelope)
+                await self.fetch_policy()
+            except Exception as exc:
+                policy_error = exc
         await self._flush_events()
+        if policy_error is not None:
+            raise policy_error
 
         if self._command_down():
             return 10
         if "next_heartbeat_sec" in heartbeat.model_fields_set:
             return min(300, max(10, heartbeat.next_heartbeat_sec))
         return self._uniform(50, 60)
+
+    async def _handle_commands(self, pending: Sequence[Mapping[str, object]]) -> None:
+        for command in pending:
+            try:
+                envelope = SignedEnvelope.model_validate(command)
+            except ValidationError:
+                log.warning("sync_command_malformed")
+                continue
+            await self._handle_command(envelope)
 
     def _heartbeat(self, status: HeartbeatStatus) -> bytes:
         flags = self._flags | {"tls_pin_mismatch"} if self._pin_mismatch else self._flags

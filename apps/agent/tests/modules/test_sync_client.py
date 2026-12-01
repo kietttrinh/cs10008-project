@@ -25,6 +25,7 @@ from ogk_agent.store.tokens import RefreshUncertain, TokenStore
 from ogk_core.domain.clock import TrustedTime
 from ogk_core.domain.events import UsageEvent
 from ogk_core.protocol.messages import EventBatch, Heartbeat, SignedEnvelope
+from structlog.testing import capture_logs
 
 DEVICE, CHILD, POLICY = (UUID(int=value) for value in (1, 2, 3))
 TIME = datetime(2026, 10, 27, tzinfo=UTC)
@@ -262,11 +263,9 @@ def unauthorized_client(secrets: FakeSecretStore, requests: list[str]) -> httpx.
     )
 
 
-async def test_f5_refresh_token_never_logged_or_retried_after_second_401(
-    tmp_path: Path, outbox: Outbox, caplog: pytest.LogCaptureFixture
-) -> None:
+async def test_f5_refresh_token_never_logged_or_retried_after_second_401(tmp_path: Path, outbox: Outbox) -> None:
     secrets = FakeSecretStore()
-    secrets.save("refresh_token", b"first_refresh_secret")
+    secrets.save("refresh_token", b"first_refresh_secret")  # pragma: allowlist secret
     requests: list[str] = []
 
     parked: asyncio.Queue[float] = asyncio.Queue()
@@ -275,22 +274,25 @@ async def test_f5_refresh_token_never_logged_or_retried_after_second_401(
         parked.put_nowait(delay)
         await asyncio.Future[None]()
 
-    async with unauthorized_client(secrets, requests) as client:
-        sync = module(tmp_path, SyncApi(client, TokenStore(secrets)), outbox, sleep=sleep)
-        await sync.start()
-        try:
-            await asyncio.wait_for(parked.get(), 2)
-            assert (await sync.health()).code == "sync_unauthorized"
-        finally:
-            await sync.stop()
+    # Capture structlog entries directly; pytest caplog does not see structlog output.
+    with capture_logs() as logs:
+        async with unauthorized_client(secrets, requests) as client:
+            sync = module(tmp_path, SyncApi(client, TokenStore(secrets)), outbox, sleep=sleep)
+            await sync.start()
+            try:
+                await asyncio.wait_for(parked.get(), 2)
+                assert (await sync.health()).code == "sync_unauthorized"
+            finally:
+                await sync.stop()
 
     assert requests == [
-        "first_refresh_secret",
-        "Bearer first_access_secret",
-        "rotated_refresh_secret",
-        "Bearer second_access_secret",
+        "first_refresh_secret",  # pragma: allowlist secret
+        "Bearer first_access_secret",  # pragma: allowlist secret
+        "rotated_refresh_secret",  # pragma: allowlist secret
+        "Bearer second_access_secret",  # pragma: allowlist secret
     ]
-    assert "secret" not in caplog.text
+    assert any(entry.get("event") == "sync_failed" and entry.get("code") == "sync_unauthorized" for entry in logs)
+    assert all("secret" not in repr(entry) for entry in logs)
 
 
 async def test_f5_pin_failure_backs_off_and_reports_flag_on_recovery(tmp_path: Path, outbox: Outbox) -> None:
@@ -460,3 +462,132 @@ async def test_f4_6_sync_matches_dev_server_wire_contract(tmp_path: Path, outbox
     assert commands == [command]
     assert received == [PolicyReceived(policy, "server")]
     assert secrets.load("refresh_token") != refresh.encode("utf-8")
+
+
+@pytest.mark.parametrize("status", [400, 403, 404, 429, 503])
+async def test_f5_transient_refresh_status_is_retried_without_stopping_sync(status: int) -> None:
+    """4xx (other than 401) and 503 mean no rotation happened, so the same token can be retried."""
+    secrets = FakeSecretStore()
+    secrets.save("refresh_token", b"initial")
+    presented: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        presented.append(json.loads(request.content)["refresh_token"])
+        if len(presented) == 1:
+            return httpx.Response(status)
+        return token_response()
+
+    async with httpx.AsyncClient(
+        base_url="https://server.example.test/api/v1/", transport=httpx.MockTransport(respond)
+    ) as client:
+        sync_api = SyncApi(client, TokenStore(secrets))
+        with pytest.raises(httpx.HTTPStatusError):
+            await sync_api.access()
+        assert secrets.load("refresh_uncertain") is None
+        assert (await sync_api.access()).value == "first"
+    assert presented == ["initial", "initial"]
+
+
+@pytest.mark.parametrize(("status", "body"), [(500, b""), (502, b""), (504, b""), (200, b"{not-json")])
+async def test_f5_uncertain_refresh_status_or_malformed_body_blocks_replay(status: int, body: bytes) -> None:
+    """500/502/504 and malformed token bodies leave rotation uncertain and must not replay."""
+    secrets = FakeSecretStore()
+    secrets.save("refresh_token", b"initial")
+    presented: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        presented.append(json.loads(request.content)["refresh_token"])
+        return httpx.Response(status, content=body)
+
+    async with httpx.AsyncClient(
+        base_url="https://server.example.test/api/v1/", transport=httpx.MockTransport(respond)
+    ) as client:
+        sync_api = SyncApi(client, TokenStore(secrets))
+        for _ in range(2):
+            with pytest.raises(RefreshUncertain, match=r"^refresh_outcome_unknown$"):
+                await sync_api.access()
+    assert presented == ["initial"]
+    assert secrets.load("refresh_uncertain") is not None
+
+
+async def test_f5_uncertain_refresh_reports_sync_token_uncertain_health_code(tmp_path: Path, outbox: Outbox) -> None:
+    """An uncertain refresh sets a dedicated health code so operators can tell it apart from offline."""
+    parked: asyncio.Queue[float] = asyncio.Queue()
+
+    async def sleep(delay: float) -> None:
+        parked.put_nowait(delay)
+        await asyncio.Future[None]()
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500)
+
+    with capture_logs() as logs:
+        async with httpx.AsyncClient(
+            base_url="https://server.example.test/api/v1/", transport=httpx.MockTransport(respond)
+        ) as client:
+            sync = module(tmp_path, api(client), outbox, sleep=sleep)
+            await sync.start()
+            try:
+                await asyncio.wait_for(parked.get(), 2)
+                assert (await sync.health()).code == "sync_token_uncertain"
+            finally:
+                await sync.stop()
+    assert any(entry.get("event") == "sync_failed" and entry.get("code") == "sync_token_uncertain" for entry in logs)
+
+
+async def test_f4_6_failing_policy_fetch_still_runs_commands_and_flushes_events(tmp_path: Path, outbox: Outbox) -> None:
+    """A broken policy fetch must not block pending commands or queued event delivery."""
+    outbox.add(event(1))
+    order: list[str] = []
+    commands: list[SignedEnvelope] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        order.append(request.url.path)
+        if request.url.path.endswith("/heartbeat"):
+            return answer(latest_policy_version=2, pending_commands=[COMMAND.model_dump(mode="json")])
+        if request.url.path.endswith("/policy"):
+            return httpx.Response(500)
+        return httpx.Response(200, json={"accepted": [str(UUID(int=1))], "duplicate": []})
+
+    async def handle(command: SignedEnvelope) -> None:
+        order.append("command")
+        commands.append(command)
+
+    async with http_client(respond) as client:
+        sync = module(tmp_path, api(client), outbox, handle_command=handle)
+        with pytest.raises(httpx.HTTPStatusError):
+            await sync.sync_once()
+
+    assert order == ["/api/v1/heartbeat", "command", "/api/v1/policy", "/api/v1/events:batch"]
+    assert commands == [COMMAND]
+    assert outbox.count() == 0
+
+
+async def test_f5_stop_waits_for_in_flight_refresh_to_save_new_token(tmp_path: Path, outbox: Outbox) -> None:
+    """Stopping SyncClient waits for an active token refresh so the new secret is not lost."""
+    secrets = FakeSecretStore()
+    secrets.save("refresh_token", b"initial")
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/v1/token/refresh"
+        entered.set()
+        await release.wait()
+        return token_response("next_access", "next_refresh")  # pragma: allowlist secret
+
+    async with httpx.AsyncClient(
+        base_url="https://server.example.test/api/v1/",
+        transport=httpx.MockTransport(respond),
+        headers={"X-OGK-Agent": "1.0"},
+    ) as client:
+        sync = module(tmp_path, SyncApi(client, TokenStore(secrets)), outbox)
+        await sync.start()
+        await asyncio.wait_for(entered.wait(), 2)
+        stop_task = asyncio.create_task(sync.stop())
+        await asyncio.sleep(0)
+        assert not stop_task.done()
+        release.set()
+        await asyncio.wait_for(stop_task, 2)
+
+    assert secrets.load("refresh_token") == b"next_refresh"
+    assert secrets.load("refresh_uncertain") is None
