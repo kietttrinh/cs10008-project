@@ -159,10 +159,14 @@ def test_nt4_blocked_window_close_hides_cleanly(qapp, tmp_path):
         minutes=45,
     )
     app.handle(ipc.ShowBlocked(decision=decision))
-    assert app.blocked_window.isVisible()
+    win = app.blocked_window
+    assert win.isVisible()
+    assert not hasattr(win, "close_x_btn")
+    assert win.card.minimumWidth() >= 460
+    assert not win.grab().isNull()
 
-    app.blocked_window.close_btn.click()
-    assert not app.blocked_window.isVisible()
+    win.close_btn.click()
+    assert not win.isVisible()
 
 
 def test_nt4_blocked_window_plain_text_escapes_html(qapp, tmp_path):
