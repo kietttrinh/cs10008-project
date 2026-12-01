@@ -262,6 +262,8 @@ class DevTrayStandIn:
         match event:
             case LockRequested(reason_code=reason):
                 if self._session_id is not None and self._session_id == self._session_info.active_console_session():
+                    if not self._desktop_ready:
+                        return  # already locked: keep the demo's second lock for after the unlock
                     if self._max_locks is not None and self._locks >= self._max_locks:
                         self._print("lock_skipped reason=demo_limit")
                         return
