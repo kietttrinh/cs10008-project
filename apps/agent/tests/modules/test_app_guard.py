@@ -328,6 +328,113 @@ async def test_f2_2_fallback_to_polling(tmp_path: Path, fails_at_start: bool) ->
         await guard.stop()
 
 
+@pytest.mark.parametrize("failure", [RuntimeError, asyncio.CancelledError])
+@pytest.mark.parametrize("stop_also_fails", [False, True])
+async def test_f2_2_a_failed_start_leaves_no_monitor_behind(
+    tmp_path: Path, failure: type[BaseException], stop_also_fails: bool
+) -> None:
+    """A second start() without a stop() must really start again, on the polling monitor."""
+
+    class BrokenWmiMonitor(FakeProcessMonitor):
+        kind = "wmi"
+        stop_count = 0
+
+        async def start(self) -> None:
+            raise failure("watcher unavailable")
+
+        async def stop(self) -> None:
+            self.stop_count += 1
+            if stop_also_fails:
+                raise OSError("nothing to stop")
+
+    class PollMonitor(FakeProcessMonitor):
+        kind = "poll"
+
+    wmi = BrokenWmiMonitor()
+    poll = PollMonitor()
+    guard = Runtime(tmp_path, ObservedMonitor()).build(lambda kind: wmi if kind == "wmi" else poll)
+    try:
+        with pytest.raises(failure, match="watcher unavailable"):
+            await guard.start()
+        assert wmi.stop_count == 1
+        assert await guard.health() == HealthReport(False, "monitor_failed", "monitor=wmi")
+        await guard.start()
+        assert poll.healthy()
+        assert await guard.health() == HealthReport(True, "ok", "monitor=poll")
+    finally:
+        await guard.stop()
+    assert wmi.stop_count == 1
+
+
+@pytest.mark.parametrize("stop_first", [True, False])
+async def test_f2_2_an_interrupted_cleanup_is_finished_later(tmp_path: Path, stop_first: bool) -> None:
+    """A second cancellation during the cleanup must not make the guard forget the monitor.
+
+    The next `stop()`, or a `start()` that comes without one, finishes the cleanup.
+    """
+
+    class StuckStopMonitor(FakeProcessMonitor):
+        kind = "wmi"
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.stop_count = 0
+            self.stopping = asyncio.Event()
+
+        async def start(self) -> None:
+            raise RuntimeError("watcher unavailable")
+
+        async def stop(self) -> None:
+            self.stop_count += 1
+            if self.stop_count == 1:
+                self.stopping.set()
+                await asyncio.Event().wait()  # never finishes: the caller has to cancel it
+
+    class PollMonitor(FakeProcessMonitor):
+        kind = "poll"
+
+    wmi = StuckStopMonitor()
+    poll = PollMonitor()
+    guard = Runtime(tmp_path, ObservedMonitor()).build(lambda kind: wmi if kind == "wmi" else poll)
+    try:
+        starting = asyncio.create_task(guard.start())
+        await asyncio.wait_for(wmi.stopping.wait(), 3)
+        starting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await starting
+        assert await guard.health() == HealthReport(False, "monitor_failed", "monitor=wmi")
+        if stop_first:
+            await guard.stop()
+            assert wmi.stop_count == 2
+        await guard.start()
+        assert wmi.stop_count == 2
+        assert poll.healthy()
+    finally:
+        await guard.stop()
+    assert wmi.stop_count == 2
+
+
+async def test_f2_2_a_failing_policy_provider_leaves_no_monitor_behind(tmp_path: Path) -> None:
+    monitor = ObservedMonitor()
+    runtime = Runtime(tmp_path, monitor)
+    answers: list[Exception | None] = [OSError("policy store unreadable"), None]
+
+    def provider() -> Policy | None:
+        if (answer := answers.pop(0)) is not None:
+            raise answer
+        return None
+
+    guard = runtime.build(lambda _kind: monitor, provider=provider)
+    try:
+        with pytest.raises(OSError, match="policy store unreadable"):
+            await guard.start()
+        assert not monitor.healthy()
+        await guard.start()
+        assert await guard.health() == HealthReport(True, "ok", "monitor=fake")
+    finally:
+        await guard.stop()
+
+
 async def test_f1_6_foreground_category_by_hash(runtime: Runtime) -> None:
     old = runtime.root / "old" / "game.exe"
     old.parent.mkdir()
@@ -343,6 +450,74 @@ async def test_f1_6_foreground_category_by_hash(runtime: Runtime) -> None:
         ForegroundChanged("GAME.EXE", "games"),
         ForegroundChanged("absent.exe", "uncategorized"),
     ]
+
+
+FOREIGN_OWNERS = [
+    pytest.param(2, CHILD_USER, id="other-session"),
+    pytest.param(CHILD_SESSION, r"NT AUTHORITY\SYSTEM", id="service-account"),
+]
+
+
+@pytest.mark.parametrize(("session_id", "user"), FOREIGN_OWNERS)
+async def test_f1_6_foreground_category_comes_from_the_childs_process(
+    runtime: Runtime, session_id: int, user: str
+) -> None:
+    """A newer process with the same name that is not the child's must not pick the budget."""
+    mine = runtime.root / "mine" / "game.exe"
+    mine.parent.mkdir()
+    mine.write_bytes(b"the child's program")
+    foreign = runtime.root / "game.exe"
+    foreign.write_bytes(b"somebody else's game")
+    await runtime.activate(
+        AppRule("mine", "study", Verdict.ALLOW, "Parent", hashlib.sha256(mine.read_bytes()).hexdigest(), "a.exe"),
+        rule("b.exe", hashlib.sha256(foreign.read_bytes()).hexdigest(), Verdict.ALLOW),
+    )
+    runtime.process(mine, pid=100, started=1.0, emit=False)
+    runtime.process(foreign, pid=101, started=2.0, emit=False, session_id=session_id, user=user)
+    await runtime.bus.publish(ForegroundReported("game.exe"))
+    assert runtime.foreground == [ForegroundChanged("game.exe", "study")]
+
+
+@pytest.mark.parametrize(("session_id", "user"), FOREIGN_OWNERS)
+async def test_f1_6_foreground_name_with_only_a_foreign_process_is_uncategorized(
+    runtime: Runtime, session_id: int, user: str
+) -> None:
+    foreign = runtime.root / "game.exe"
+    foreign.write_bytes(b"somebody else's game")
+    await runtime.activate(rule("b.exe", hashlib.sha256(foreign.read_bytes()).hexdigest(), Verdict.ALLOW))
+    runtime.process(foreign, emit=False, session_id=session_id, user=user)
+    await runtime.bus.publish(ForegroundReported("game.exe"))
+    assert runtime.foreground == [ForegroundChanged("game.exe", "uncategorized")]
+
+
+async def test_f1_6_foreground_category_uses_the_policy_it_started_with(tmp_path: Path) -> None:
+    """The policy can be replaced while the file is hashed: one answer must rest on one policy."""
+    monitor = ObservedMonitor()
+    runtime = Runtime(tmp_path, monitor)
+    path = tmp_path / "game.exe"
+    path.write_bytes(b"a game")
+
+    class ReplacingPolicyHasher(FileHasher):
+        replace_now = False
+
+        async def sha256(self, path: Path) -> str | None:
+            digest = await super().sha256(path)
+            if self.replace_now:
+                self.replace_now = False
+                await runtime.bus.publish(PolicyActivated(runtime.policy()))
+            return digest
+
+    hasher = ReplacingPolicyHasher()
+    guard = runtime.build(lambda _kind: monitor, hasher=hasher)
+    await guard.start()
+    try:
+        await runtime.activate(rule("game.exe", verdict=Verdict.ALLOW))
+        runtime.process(path, emit=False)
+        hasher.replace_now = True
+        await runtime.bus.publish(ForegroundReported("game.exe"))
+        assert runtime.foreground == [ForegroundChanged("game.exe", "games")]
+    finally:
+        await guard.stop()
 
 
 async def test_start_stop_idempotent_and_restart_safe(runtime: Runtime) -> None:

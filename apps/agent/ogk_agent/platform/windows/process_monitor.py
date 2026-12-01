@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import asyncio
 import ntpath
-import os
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -17,6 +16,7 @@ from typing import Literal, Protocol, TypedDict
 
 import psutil
 
+from ogk_agent.platform.polling_monitor import is_protected_pid, scan_processes
 from ogk_agent.platform.ports import ProcessHandleApi, ProcessMonitor, ProcessStart
 from ogk_agent.platform.start_queue import MAX_PENDING_STARTS, StartQueue
 from ogk_agent.platform.windows.process_handles import available_handle_api, terminate_by_handle
@@ -210,8 +210,7 @@ class WmiProcessMonitor(ProcessMonitor):
     def running(self) -> list[ProcessStart]:
         """Read a snapshot for callers that also need to check apps already running."""
         result = []
-        for process in psutil.process_iter(["pid", "name", "create_time", "username"]):
-            info = process.info
+        for info in scan_processes(["pid", "name", "create_time", "username"]):
             if info["name"] is not None and info["create_time"] is not None:
                 pid, name = info["pid"], ntpath.basename(info["name"])
                 owner = owner_name(info["username"])
@@ -237,7 +236,7 @@ class WmiProcessMonitor(ProcessMonitor):
         With a handle API the identity check and the kill use one handle (no PID-reuse gap).
         A refused handle is a failure; it never falls back to the weaker PID-based path.
         """
-        if pid <= 0 or pid in (4, os.getpid()):
+        if is_protected_pid(pid):
             return False
         if self._handles is not None:
             return terminate_by_handle(self._handles, pid, create_time)

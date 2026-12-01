@@ -320,23 +320,48 @@ class AppGuard(Module):
         """Let the Supervisor retry with polling if the preferred monitor fails."""
         async with self._lifecycle:
             if self._monitor is not None:
-                return
-            kind = "poll" if self._use_poll else "wmi"
-            self._detail = f"monitor={kind}"
-            try:
-                monitor = self._factory(kind)
-                self._monitor = monitor
-                self._detail = f"monitor={monitor.kind}"
-                await monitor.start()
-            except (Exception, asyncio.CancelledError):
-                self._monitor_failed = self._use_poll = True
-                raise
+                if self._watcher is not None:
+                    return  # already running
+                await self._discard_monitor(self._monitor)  # left over from an interrupted cleanup
+            # Ask for the policy first: if this fails, no monitor has been opened yet.
             if self._policy is None and self._policy_provider is not None:
                 self._policy = self._policy_provider()
+            monitor = self._monitor = await self._open_monitor()
             self._monitor_failed = False
             self._watcher = asyncio.create_task(self._consume(monitor))
             self._reconciler = asyncio.create_task(self._reconcile())
             self._request_scan()
+
+    async def _open_monitor(self) -> ProcessMonitor:
+        """Return a started monitor, or stop the half-started one and report the failure.
+
+        The caller stores the monitor only after this returns. A monitor stored too early would
+        make the next `start()` believe the guard is already running and do nothing.
+        """
+        kind = "poll" if self._use_poll else "wmi"
+        self._detail = f"monitor={kind}"
+        monitor: ProcessMonitor | None = None
+        try:
+            monitor = self._factory(kind)
+            self._detail = f"monitor={monitor.kind}"
+            await monitor.start()
+        except (Exception, asyncio.CancelledError):
+            self._monitor_failed = self._use_poll = True
+            if monitor is not None:
+                await self._discard_monitor(monitor)
+            raise
+        return monitor
+
+    async def _discard_monitor(self, monitor: ProcessMonitor) -> None:
+        """Stop a half-started monitor and forget it only once that has finished.
+
+        A second cancellation can interrupt the `await`. The reference then stays in
+        `self._monitor`, so the next `stop()` finds the monitor and stops it again.
+        """
+        self._monitor = monitor
+        with suppress(Exception):  # The start error is the one worth reporting.
+            await monitor.stop()
+        self._monitor = None
 
     async def stop(self) -> None:
         """Cancel observation first, then let any committed termination finish reporting."""
@@ -450,7 +475,9 @@ class AppGuard(Module):
         return True
 
     def _is_childs_process(self, start: ProcessStart) -> bool:
-        """Only a process in the active console session, owned by a real user, may be ended.
+        """True only for a process in the active console session, owned by a real user.
+
+        Used to decide what may be ended and which process sets the foreground category.
 
         Why: services and other accounts also run programs. A rule written for the child must
         never end the parent's browser (another session) or Windows software outside the
@@ -542,11 +569,14 @@ class AppGuard(Module):
 
     async def _foreground_category(self, monitor: ProcessMonitor, name: str) -> str:
         """Read the image before matching so a renamed app still counts toward its category."""
-        if self._policy is None:
+        policy = self._policy  # Snapshot first: it can be replaced while the file is hashed.
+        if policy is None:
             return "uncategorized"
         snapshot = await asyncio.to_thread(monitor.running)
+        # Only the child's own processes count: another account may run a program of the same
+        # name, and its category would charge the child's budget for the wrong thing.
         start = max(
-            (candidate for candidate in snapshot if candidate.name.casefold() == name.casefold()),
+            (c for c in snapshot if c.name.casefold() == name.casefold() and self._is_childs_process(c)),
             key=lambda candidate: candidate.create_time,
             default=None,
         )
@@ -556,4 +586,4 @@ class AppGuard(Module):
         if path is None:
             return "uncategorized"
         proc = self._process_info(start, await self._hasher.sha256(path))
-        return self._policy.evaluate_app(proc, self._budgets).category if proc else "uncategorized"
+        return policy.evaluate_app(proc, self._budgets).category if proc else "uncategorized"
