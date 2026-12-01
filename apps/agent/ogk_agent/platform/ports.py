@@ -15,6 +15,7 @@ Owner: SV-Client · Tasks: T-030, T-031, T-052, T-079
 
 from __future__ import annotations
 
+import re
 from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -68,6 +69,36 @@ class TrayLauncher(Protocol):
 
     async def launch_in_session(self, session_id: int) -> bool:
         """Launch the tray in `session_id`; return True if the process was started."""
+
+
+# ---------------------------------------------------------------- secrets (T-053)
+
+_SECRET_NAME = re.compile(r"[a-z0-9_]{1,32}")
+
+
+def check_secret_name(name: str) -> str:
+    """Secret names are short fixed codes: they become file names, so nothing else is accepted."""
+    if _SECRET_NAME.fullmatch(name) is None:
+        raise ValueError("secret_name")
+    return name
+
+
+class SecretStore(Protocol):
+    """Keeps small secrets (device key, refresh token) away from ordinary users.
+
+    Implementations never log or print a value; errors carry codes only.
+
+    Owner: SV-Client · Task: T-053
+    """
+
+    def load(self, name: str) -> bytes | None:
+        """Return the stored value, or None when there is none."""
+
+    def save(self, name: str, value: bytes) -> None:
+        """Store `value`, replacing any earlier one in a single step."""
+
+    def delete(self, name: str) -> None:
+        """Remove the value; removing a missing one is not an error."""
 
 
 # ---------------------------------------------------------------- processes (T-030)
