@@ -77,6 +77,14 @@ async def _http_error(_request: Request, exc: Exception) -> JSONResponse:
     return problem(exc.status_code, code, headers=getattr(exc, "headers", None))
 
 
+async def _unexpected(_request: Request, _exc: Exception) -> JSONResponse:
+    """Anything else (e.g. "database is locked"): a bare 500, never the exception text or a path.
+
+    Starlette still logs the traceback server-side; the client only learns that it failed.
+    """
+    return problem(500, "internal_error")
+
+
 def install_problem_handlers(app: FastAPI) -> None:
     """Map every error the API can raise to a problem+json response."""
     app.add_exception_handler(EnrollError, _enroll_error)
@@ -85,3 +93,4 @@ def install_problem_handlers(app: FastAPI) -> None:
     app.add_exception_handler(RateLimited, _rate_limited)
     app.add_exception_handler(RequestValidationError, _validation)
     app.add_exception_handler(StarletteHTTPException, _http_error)
+    app.add_exception_handler(Exception, _unexpected)

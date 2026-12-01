@@ -32,6 +32,10 @@ def _app() -> FastAPI:
     async def raise_(name: str) -> None:
         raise errors[name]
 
+    @app.get("/crash")
+    async def crash() -> None:
+        raise RuntimeError("database is locked: /srv/ogk/ogk.db")  # internal detail, must not leak
+
     @app.post("/enroll")
     async def enroll(body: EnrollRequest) -> None:
         return None
@@ -96,3 +100,14 @@ async def test_f4_5_enroll_rejects_bad_input_422() -> None:
 async def test_f4_5_malformed_json_is_422_problem() -> None:
     response = await _call("POST", "/enroll", content=b"{not json", headers={"content-type": "application/json"})
     assert response.status_code == 422 and response.json()["code"] == "invalid_request"
+
+
+async def test_unexpected_errors_are_problem_json_without_details() -> None:
+    """02 §6: every error is RFC 9457, including a 500; the exception text never reaches the client."""
+    transport = httpx.ASGITransport(app=_app(), raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/crash")
+    assert response.status_code == 500
+    assert response.headers["content-type"] == PROBLEM_JSON
+    assert response.json()["code"] == "internal_error"
+    assert "locked" not in response.text and "/srv" not in response.text
