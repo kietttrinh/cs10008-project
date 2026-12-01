@@ -379,6 +379,25 @@ def test_f4_6_agent_that_ends_before_the_host_looks_is_still_reported_running_fi
     assert control.errors() == ["agent_failed:agent_ended"]
 
 
+def test_f4_6_agent_that_launches_and_ends_between_the_two_checks_is_not_called_unlaunched() -> None:
+    """The loop thread can run to its end while the host is in the middle of looking."""
+    host, _ = make_host(FakeAgent)
+
+    class EndsWhileBeingRead(threading.Event):
+        def is_set(self) -> bool:
+            before = super().is_set()
+            if not before:  # right after this stale answer was taken, the agent launches and ends
+                self.set()
+                host.finished.set()
+            return before
+
+    agent = FakeAgent()
+    agent.launched = EndsWhileBeingRead()
+    host._agent = agent  # type: ignore[assignment]
+    assert host._launch_outcome() is None  # still unknown: never "it did not launch"
+    assert host._launch_outcome() is True
+
+
 def test_f4_6_stop_timeout_is_reported_and_the_service_still_stops() -> None:
     busy = threading.Event()
     host, control = make_host(lambda: FakeAgent(busy_gate=busy))
