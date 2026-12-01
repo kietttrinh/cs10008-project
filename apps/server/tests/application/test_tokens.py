@@ -9,10 +9,12 @@ import asyncio
 import uuid
 from datetime import timedelta
 from typing import TYPE_CHECKING
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from ogk_core.protocol.messages import TokenPair
+from ogk_server.application.ports import RefreshTokenRecord
 from ogk_server.application.tokens import InvalidRefresh, RefreshDeviceTokens, issue_token_pair
 from ogk_server.auth.device_tokens import DeviceTokenService
 from ogk_server.infra.clock import FixedClock
@@ -218,3 +220,32 @@ async def test_s7_two_concurrent_refreshes_of_one_token(
     assert sorted(type(r).__name__ for r in results) == ["InvalidRefresh", "TokenPair"]
     assert await _device_status(db, paired.device_id) == "revoked"
     assert [event.action for event in await _audit(db)] == ["token_reuse_detected"]
+
+
+def _uow_that_loses_the_race() -> MagicMock:
+    """A unit of work whose read saw the row unused, but whose conditional UPDATE then lost (rowcount 0).
+
+    With SQLite + BEGIN IMMEDIATE this cannot be produced with a real database (the second request
+    waits before it reads), so the defence-in-depth branch is tested through the port instead.
+    """
+    uow = MagicMock()
+    uow.__aenter__ = AsyncMock(return_value=uow)
+    uow.__aexit__ = AsyncMock(return_value=None)
+    uow.commit = AsyncMock()
+    return uow
+
+
+async def test_s7_losing_the_mark_used_race_is_treated_as_reuse(clock: FixedClock, tokens: DeviceTokenService) -> None:
+    """Read 'unused', then another request used it first: a second copy exists → contain it (S7)."""
+    uow = _uow_that_loses_the_race()
+    unused = RefreshTokenRecord("a" * 64, uuid.uuid4(), uuid.uuid4(), clock.wall() + timedelta(days=1), False)
+    uow.refresh_tokens.get = AsyncMock(return_value=unused)
+    uow.refresh_tokens.mark_used = AsyncMock(return_value=False)
+    uow.refresh_tokens.revoke_family = AsyncMock()
+    uow.devices.revoke = AsyncMock(return_value=True)
+    uow.audit.append = AsyncMock()
+    with pytest.raises(InvalidRefresh):
+        await RefreshDeviceTokens(uow, tokens, clock)("x" * 43, IP)
+    uow.refresh_tokens.revoke_family.assert_awaited_once_with(unused.family_id)
+    assert uow.audit.append.await_args.args[2] == "token_reuse_detected"
+    uow.commit.assert_awaited_once()
