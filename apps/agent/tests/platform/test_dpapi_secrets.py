@@ -1,7 +1,7 @@
 """DPAPI local secret store and folder ACL check (F5).
 
-Tests run on every OS using a tiny fake DPAPI surface; the single real Windows
-roundtrip at the bottom is marked `windows` and skipped elsewhere.
+Tests run on every OS using a tiny fake DPAPI surface; the real Windows tests
+at the bottom are marked `windows` and skipped elsewhere.
 
 Owner: SV-Client · Task: T-053
 """
@@ -9,8 +9,10 @@ Owner: SV-Client · Task: T-053
 from __future__ import annotations
 
 import hashlib
+import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from ogk_agent.platform.windows.secrets import (
@@ -37,6 +39,24 @@ _FILE_READ_DATA = 0x00000001
 _FILE_WRITE_DATA = 0x00000002
 _FILE_ALL_ACCESS = 0x001F01FF
 _SYNCHRONIZE = 0x00100000
+
+_SAFE_ACL = [
+    AclEntry(sid=SID_SYSTEM, allowed=True, mask=_FILE_ALL_ACCESS),
+    AclEntry(sid=SID_ADMINISTRATORS, allowed=True, mask=_FILE_ALL_ACCESS),
+]
+
+# Every Win32 access bit that allows reading, writing, deleting or rewriting the ACL.
+_DANGEROUS_RIGHTS = [
+    pytest.param(0x00000001, id="READ_DATA"),
+    pytest.param(0x00000002, id="WRITE_DATA"),
+    pytest.param(0x00000004, id="APPEND_DATA"),
+    pytest.param(0x00010000, id="DELETE"),
+    pytest.param(0x00040000, id="WRITE_DAC"),
+    pytest.param(0x00080000, id="WRITE_OWNER"),
+    pytest.param(0x80000000, id="GENERIC_READ"),
+    pytest.param(0x40000000, id="GENERIC_WRITE"),
+    pytest.param(0x10000000, id="GENERIC_ALL"),
+]
 
 
 class _FakeDpapiApi:
@@ -102,15 +122,17 @@ def test_f5_dpapi_store_roundtrip_with_fake_api(tmp_path: Path) -> None:
     store.save("refresh_token", b"token-value-2")
     assert store.load("refresh_token") == b"token-value-2"
 
-    # Machine scope and UI-forbidden flag must be passed on protect; UI-forbidden on unprotect.
-    assert api.protect_calls == [
-        (APPLICATION_ENTROPY, DPAPI_PROTECT_FLAGS),
-        (APPLICATION_ENTROPY, DPAPI_PROTECT_FLAGS),
-    ]
+    # Machine scope (0x4) + UI-forbidden (0x1) = 0x5 on protect; UI-forbidden (0x1) on unprotect.
+    assert DPAPI_PROTECT_FLAGS == 0x5
+    assert DPAPI_UNPROTECT_FLAGS == 0x1
     assert DPAPI_PROTECT_FLAGS == (CRYPTPROTECT_LOCAL_MACHINE | CRYPTPROTECT_UI_FORBIDDEN)
+    assert api.protect_calls == [
+        (APPLICATION_ENTROPY, 0x5),
+        (APPLICATION_ENTROPY, 0x5),
+    ]
     assert api.unprotect_calls == [
-        (APPLICATION_ENTROPY, DPAPI_UNPROTECT_FLAGS),
-        (APPLICATION_ENTROPY, DPAPI_UNPROTECT_FLAGS),
+        (APPLICATION_ENTROPY, 0x1),
+        (APPLICATION_ENTROPY, 0x1),
     ]
 
     store.delete("refresh_token")
@@ -223,53 +245,236 @@ def test_f5_secret_never_in_error_text(tmp_path: Path) -> None:
         assert "private_folder_marker_xyz" not in text
 
 
+def test_f5_save_fails_when_folder_is_missing(tmp_path: Path) -> None:
+    # A missing folder must not be created by save, because it would inherit a user-readable ACL.
+    missing_folder = tmp_path / "missing_secrets_dir"
+    store = DpapiSecretStore(missing_folder, api=_FakeDpapiApi())
+
+    with pytest.raises(SecretStoreError) as exc_info:
+        store.save("refresh_token", b"token-value")
+    assert exc_info.value.code == "secret_write_failed"
+    assert not missing_folder.exists()
+
+
 # ---------------------------------------------------------------- folder ACL check
 
 
 def test_f5_acl_returns_none_when_only_system_and_admins_have_access(tmp_path: Path) -> None:
-    entries = [
-        AclEntry(sid=SID_SYSTEM, allowed=True, mask=_FILE_ALL_ACCESS),
-        AclEntry(sid=SID_ADMINISTRATORS, allowed=True, mask=_FILE_ALL_ACCESS),
-    ]
-    assert check_secrets_folder_acl(tmp_path, acl_reader=lambda _p: entries) is None
+    result = check_secrets_folder_acl(
+        tmp_path,
+        acl_reader=lambda _p: _SAFE_ACL,
+        owner_reader=lambda _p: SID_SYSTEM,
+        reparse_checker=lambda _p: False,
+    )
+    assert result is None
 
 
 @pytest.mark.parametrize("sid", [SID_USERS, SID_AUTHENTICATED_USERS, SID_EVERYONE])
 @pytest.mark.parametrize("mask", [_FILE_READ_DATA, _FILE_WRITE_DATA, _FILE_ALL_ACCESS])
 def test_f5_acl_reports_open_for_users_authenticated_users_or_everyone(tmp_path: Path, sid: str, mask: int) -> None:
-    entries = [
-        AclEntry(sid=SID_SYSTEM, allowed=True, mask=_FILE_ALL_ACCESS),
-        AclEntry(sid=SID_ADMINISTRATORS, allowed=True, mask=_FILE_ALL_ACCESS),
-        AclEntry(sid=sid, allowed=True, mask=mask),
-    ]
-    assert check_secrets_folder_acl(tmp_path, acl_reader=lambda _p: entries) == FOLDER_OPEN_CODE
+    entries = [*_SAFE_ACL, AclEntry(sid=sid, allowed=True, mask=mask)]
+    result = check_secrets_folder_acl(
+        tmp_path,
+        acl_reader=lambda _p: entries,
+        owner_reader=lambda _p: SID_SYSTEM,
+        reparse_checker=lambda _p: False,
+    )
+    assert result == FOLDER_OPEN_CODE
+
+
+@pytest.mark.parametrize("mask", _DANGEROUS_RIGHTS)
+def test_f5_acl_reports_open_for_every_dangerous_right(tmp_path: Path, mask: int) -> None:
+    # Testing one bit at a time guarantees removing any bit from the mask breaks a test.
+    entries = [*_SAFE_ACL, AclEntry(sid=SID_USERS, allowed=True, mask=mask)]
+    result = check_secrets_folder_acl(
+        tmp_path,
+        acl_reader=lambda _p: entries,
+        owner_reader=lambda _p: SID_SYSTEM,
+        reparse_checker=lambda _p: False,
+    )
+    assert result == FOLDER_OPEN_CODE
 
 
 def test_f5_acl_reports_open_for_null_dacl(tmp_path: Path) -> None:
     # A NULL DACL in Windows grants Everyone full access.
-    assert check_secrets_folder_acl(tmp_path, acl_reader=lambda _p: None) == FOLDER_OPEN_CODE
+    result = check_secrets_folder_acl(
+        tmp_path,
+        acl_reader=lambda _p: None,
+        owner_reader=lambda _p: SID_SYSTEM,
+        reparse_checker=lambda _p: False,
+    )
+    assert result == FOLDER_OPEN_CODE
 
 
-def test_f5_acl_ignores_denied_or_non_rw_entries(tmp_path: Path) -> None:
+def test_f5_acl_deny_entry_never_masks_untrusted_allow(tmp_path: Path) -> None:
+    # Because inheritance flags are not inspected, a DENY cannot safely cancel a later ALLOW.
     denied_then_allowed = [
         AclEntry(sid=SID_USERS, allowed=False, mask=_FILE_READ_DATA | _FILE_WRITE_DATA),
         AclEntry(sid=SID_USERS, allowed=True, mask=_FILE_READ_DATA | _FILE_WRITE_DATA),
         AclEntry(sid=SID_SYSTEM, allowed=True, mask=_FILE_ALL_ACCESS),
     ]
-    assert check_secrets_folder_acl(tmp_path, acl_reader=lambda _p: denied_then_allowed) is None
+    result = check_secrets_folder_acl(
+        tmp_path,
+        acl_reader=lambda _p: denied_then_allowed,
+        owner_reader=lambda _p: SID_SYSTEM,
+        reparse_checker=lambda _p: False,
+    )
+    assert result == FOLDER_OPEN_CODE
 
+
+def test_f5_acl_ignores_non_rw_and_deny_only_entries(tmp_path: Path) -> None:
     sync_only = [
         AclEntry(sid=SID_USERS, allowed=True, mask=_SYNCHRONIZE),
         AclEntry(sid=SID_SYSTEM, allowed=True, mask=_FILE_ALL_ACCESS),
     ]
-    assert check_secrets_folder_acl(tmp_path, acl_reader=lambda _p: sync_only) is None
+    assert (
+        check_secrets_folder_acl(
+            tmp_path,
+            acl_reader=lambda _p: sync_only,
+            owner_reader=lambda _p: SID_SYSTEM,
+            reparse_checker=lambda _p: False,
+        )
+        is None
+    )
+
+    deny_only = [
+        AclEntry(sid=SID_USERS, allowed=False, mask=_FILE_ALL_ACCESS),
+        AclEntry(sid=SID_SYSTEM, allowed=True, mask=_FILE_ALL_ACCESS),
+    ]
+    assert (
+        check_secrets_folder_acl(
+            tmp_path,
+            acl_reader=lambda _p: deny_only,
+            owner_reader=lambda _p: SID_SYSTEM,
+            reparse_checker=lambda _p: False,
+        )
+        is None
+    )
 
 
 def test_f5_acl_reports_open_when_reader_fails(tmp_path: Path) -> None:
     def _broken_reader(_path: Path) -> list[AclEntry]:
         raise OSError("cannot read acl")
 
-    assert check_secrets_folder_acl(tmp_path, acl_reader=_broken_reader) == FOLDER_OPEN_CODE
+    result = check_secrets_folder_acl(
+        tmp_path,
+        acl_reader=_broken_reader,
+        owner_reader=lambda _p: SID_SYSTEM,
+        reparse_checker=lambda _p: False,
+    )
+    assert result == FOLDER_OPEN_CODE
+
+
+@pytest.mark.parametrize(
+    ("folder_owner", "parent_owner", "expected"),
+    [
+        pytest.param(SID_SYSTEM, SID_ADMINISTRATORS, None, id="system_and_admins_safe"),
+        pytest.param(SID_ADMINISTRATORS, SID_SYSTEM, None, id="admins_and_system_safe"),
+        pytest.param(SID_USERS, SID_SYSTEM, FOLDER_OPEN_CODE, id="untrusted_folder_owner"),
+        pytest.param(SID_SYSTEM, SID_USERS, FOLDER_OPEN_CODE, id="untrusted_parent_owner"),
+        pytest.param(None, SID_SYSTEM, FOLDER_OPEN_CODE, id="missing_folder_owner"),
+        pytest.param(SID_SYSTEM, None, FOLDER_OPEN_CODE, id="missing_parent_owner"),
+    ],
+)
+def test_f5_acl_checks_folder_and_parent_owner(
+    tmp_path: Path,
+    folder_owner: str | None,
+    parent_owner: str | None,
+    expected: str | None,
+) -> None:
+    folder = tmp_path / "secrets"
+    owners = {folder: folder_owner, folder.parent: parent_owner}
+    result = check_secrets_folder_acl(
+        folder,
+        acl_reader=lambda _p: _SAFE_ACL,
+        owner_reader=lambda path: owners[path],
+        reparse_checker=lambda _p: False,
+    )
+    assert result == expected
+
+
+def test_f5_acl_reports_open_when_owner_reader_fails(tmp_path: Path) -> None:
+    def _broken_owner_reader(_path: Path) -> str | None:
+        raise OSError("cannot read owner")
+
+    result = check_secrets_folder_acl(
+        tmp_path,
+        acl_reader=lambda _p: _SAFE_ACL,
+        owner_reader=_broken_owner_reader,
+        reparse_checker=lambda _p: False,
+    )
+    assert result == FOLDER_OPEN_CODE
+
+
+@pytest.mark.parametrize(
+    ("folder_reparse", "parent_reparse", "expected"),
+    [
+        pytest.param(True, False, FOLDER_OPEN_CODE, id="folder_is_reparse_point"),
+        pytest.param(False, True, FOLDER_OPEN_CODE, id="parent_is_reparse_point"),
+        pytest.param(False, False, None, id="neither_is_reparse_point"),
+    ],
+)
+def test_f5_acl_checks_reparse_point_on_folder_and_parent(
+    tmp_path: Path,
+    folder_reparse: bool,
+    parent_reparse: bool,
+    expected: str | None,
+) -> None:
+    folder = tmp_path / "secrets"
+    reparse_map = {folder: folder_reparse, folder.parent: parent_reparse}
+    result = check_secrets_folder_acl(
+        folder,
+        acl_reader=lambda _p: _SAFE_ACL,
+        owner_reader=lambda _p: SID_SYSTEM,
+        reparse_checker=lambda path: reparse_map[path],
+    )
+    assert result == expected
+
+
+def test_f5_acl_reports_open_when_reparse_check_fails(tmp_path: Path) -> None:
+    def _broken_reparse(_path: Path) -> bool:
+        raise OSError("cannot stat folder")
+
+    result = check_secrets_folder_acl(
+        tmp_path,
+        acl_reader=lambda _p: _SAFE_ACL,
+        owner_reader=lambda _p: SID_SYSTEM,
+        reparse_checker=_broken_reparse,
+    )
+    assert result == FOLDER_OPEN_CODE
+
+
+def test_f5_windows_dacl_reader_fails_closed_on_unknown_ace_type(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # An ACE type the reader does not recognize (e.g. callback or object ACE) must report open.
+    class _FakeDacl:
+        def GetAceCount(self) -> int:
+            return 1
+
+        def GetAce(self, _index: int) -> tuple[tuple[int, int], int, str]:
+            return ((99, 0), _FILE_READ_DATA, SID_USERS)
+
+    class _FakeSecurityDesc:
+        def GetSecurityDescriptorDacl(self) -> _FakeDacl:
+            return _FakeDacl()
+
+    fake_win32security = SimpleNamespace(
+        DACL_SECURITY_INFORMATION=4,
+        ACCESS_ALLOWED_ACE_TYPE=0,
+        ACCESS_DENIED_ACE_TYPE=1,
+        GetFileSecurity=lambda _path, _info: _FakeSecurityDesc(),
+        ConvertSidToStringSid=lambda sid: sid,
+    )
+    monkeypatch.setitem(sys.modules, "win32security", fake_win32security)
+
+    result = check_secrets_folder_acl(
+        tmp_path,
+        owner_reader=lambda _p: SID_SYSTEM,
+        reparse_checker=lambda _p: False,
+    )
+    assert result == FOLDER_OPEN_CODE
 
 
 # ---------------------------------------------------------------- Windows only
@@ -288,3 +493,19 @@ def test_f5_windows_dpapi_real_roundtrip(tmp_path: Path) -> None:
 
     store.delete("refresh_token")
     assert store.load("refresh_token") is None
+
+
+@pytest.mark.windows
+@pytest.mark.skipif(sys.platform != "win32", reason="needs Windows icacls and pywin32")
+def test_f5_windows_acl_reports_open_when_users_granted_read(tmp_path: Path) -> None:
+    folder = tmp_path / "secrets"
+    folder.mkdir()
+    # Grant the built-in Users group (*S-1-5-32-545) read permission on the temp folder.
+    subprocess.run(
+        ["icacls", str(folder), "/grant", f"*{SID_USERS}:(OI)(CI)R"],
+        check=True,
+        capture_output=True,
+    )
+    # Inject a trusted owner first so the real DACL reader is guaranteed to be exercised.
+    assert check_secrets_folder_acl(folder, owner_reader=lambda _p: SID_SYSTEM) == FOLDER_OPEN_CODE
+    assert check_secrets_folder_acl(folder) == FOLDER_OPEN_CODE

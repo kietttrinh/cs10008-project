@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import stat
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,6 +46,8 @@ __all__ = [
     "AclReader",
     "DpapiApi",
     "DpapiSecretStore",
+    "OwnerReader",
+    "ReparseChecker",
     "SecretErrorCode",
     "SecretStoreError",
     "check_secrets_folder_acl",
@@ -77,19 +80,27 @@ SID_USERS = "S-1-5-32-545"
 
 _TRUSTED_SIDS = frozenset({SID_SYSTEM, SID_ADMINISTRATORS})
 
+# Windows file attribute flag set on junctions, symbolic links and other reparse points.
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x0400
+
 # Windows file/folder access mask bits (winnt.h) that grant read or write ability.
-_READ_ACCESS_MASK = 0x00000001 | 0x00000008 | 0x00000080 | 0x80000000
+_READ_ACCESS_MASK = (
+    0x00000001  # FILE_READ_DATA / FILE_LIST_DIRECTORY
+    | 0x00000008  # FILE_READ_EA
+    | 0x00000080  # FILE_READ_ATTRIBUTES
+    | 0x80000000  # GENERIC_READ
+)
 _WRITE_ACCESS_MASK = (
-    0x00000002
-    | 0x00000004
-    | 0x00000010
-    | 0x00000040
-    | 0x00000100
-    | 0x00010000
-    | 0x00040000
-    | 0x00080000
-    | 0x40000000
-    | 0x10000000
+    0x00000002  # FILE_WRITE_DATA / FILE_ADD_FILE
+    | 0x00000004  # FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
+    | 0x00000010  # FILE_WRITE_EA
+    | 0x00000040  # FILE_DELETE_CHILD
+    | 0x00000100  # FILE_WRITE_ATTRIBUTES
+    | 0x00010000  # DELETE
+    | 0x00040000  # WRITE_DAC
+    | 0x00080000  # WRITE_OWNER
+    | 0x40000000  # GENERIC_WRITE
+    | 0x10000000  # GENERIC_ALL
 )
 _READ_OR_WRITE_MASK = _READ_ACCESS_MASK | _WRITE_ACCESS_MASK
 
@@ -155,6 +166,11 @@ class _Win32DpapiApi:
 class DpapiSecretStore:
     """`SecretStore` implementation that saves one DPAPI-encrypted `.bin` file per secret.
 
+    The installer or provisioning step must create the secrets folder ahead of time
+    with a restricted access list (SYSTEM and Administrators only). `save` never
+    creates a missing folder because a freshly created folder would inherit a
+    user-readable access list.
+
     Owner: SV-Client · Task: T-053
     """
 
@@ -188,7 +204,11 @@ class DpapiSecretStore:
         return plaintext
 
     def save(self, name: str, value: bytes) -> None:
-        """Encrypt `value` with DPAPI and atomically replace `<name>.bin`."""
+        """Encrypt `value` with DPAPI and atomically replace `<name>.bin`.
+
+        The installer or provisioning step creates the folder with a restricted access
+        list; if the folder does not exist, this raises `secret_write_failed`.
+        """
         target = self._path_for(name)
         raw = bytes(value)
         if len(raw) > MAX_SECRET_BYTES:
@@ -238,7 +258,7 @@ class DpapiSecretStore:
         """Write to a sibling temp file, fsync, then replace so readers never see a half write."""
         tmp = path.with_name(f"{path.name}.{uuid4().hex}.tmp")
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
+            # Never mkdir here: a re-created folder would inherit a user-readable ACL.
             with tmp.open("wb") as handle:
                 handle.write(blob)
                 handle.flush()
@@ -268,48 +288,97 @@ class AclEntry:
 
 
 AclReader = Callable[[Path], Sequence[AclEntry] | None]
+OwnerReader = Callable[[Path], str | None]
+ReparseChecker = Callable[[Path], bool]
 
 
-def check_secrets_folder_acl(folder: Path, *, acl_reader: AclReader | None = None) -> str | None:
-    """Return `secrets_folder_open` if any non-privileged account can read or write `folder`.
+def check_secrets_folder_acl(
+    folder: Path,
+    *,
+    acl_reader: AclReader | None = None,
+    owner_reader: OwnerReader | None = None,
+    reparse_checker: ReparseChecker | None = None,
+) -> str | None:
+    """Return `secrets_folder_open` if `folder` is unsafe for machine-scope DPAPI secrets.
 
-    Returns `None` when only SYSTEM and Administrators hold read/write access.
-    Fail-closed: a NULL DACL or an unreadable ACL is also reported as open.
+    Returns `None` only when neither `folder` nor its parent is a reparse point,
+    both `folder` and its parent are owned by SYSTEM or Administrators, and only
+    SYSTEM and Administrators hold read/write allow entries on `folder`.
+    Fail-closed: a NULL DACL, unknown ACE type, or unreadable metadata reports open.
 
     Owner: SV-Client · Task: T-053
     """
-    reader = _read_windows_dacl if acl_reader is None else acl_reader
+    dacl_fn = _read_windows_dacl if acl_reader is None else acl_reader
+    owner_fn = _read_windows_owner if owner_reader is None else owner_reader
+    reparse_fn = _is_windows_reparse_point if reparse_checker is None else reparse_checker
+    targets = (folder, folder.parent)
+    # Check reparse points first so a junction or symlink cannot redirect the owner/ACL read.
+    if not _check_no_reparse_points(targets, reparse_fn):
+        return FOLDER_OPEN_CODE
+    # An owner can always rewrite the ACL later, so both folder and parent must be privileged.
+    if not _check_trusted_owners(targets, owner_fn):
+        return FOLDER_OPEN_CODE
     try:
-        entries = reader(folder)
+        entries = dacl_fn(folder)
     except Exception:
         log.warning("secrets_folder_acl_unreadable", code=FOLDER_OPEN_CODE)
         return FOLDER_OPEN_CODE
-    if entries is None:
-        log.warning("secrets_folder_acl_open", code=FOLDER_OPEN_CODE)
-        return FOLDER_OPEN_CODE
-    if _has_untrusted_rw_access(entries):
+    if entries is None or _has_untrusted_rw_access(entries):
         log.warning("secrets_folder_acl_open", code=FOLDER_OPEN_CODE)
         return FOLDER_OPEN_CODE
     return None
 
 
+def _check_no_reparse_points(paths: tuple[Path, ...], checker: ReparseChecker) -> bool:
+    """Return True when none of `paths` is a junction, symbolic link or other reparse point."""
+    for target in paths:
+        try:
+            is_reparse = checker(target)
+        except Exception:
+            log.warning("secrets_folder_reparse_unreadable", code=FOLDER_OPEN_CODE)
+            return False
+        if is_reparse:
+            log.warning("secrets_folder_reparse_point", code=FOLDER_OPEN_CODE)
+            return False
+    return True
+
+
+def _check_trusted_owners(paths: tuple[Path, ...], reader: OwnerReader) -> bool:
+    """Return True when every path in `paths` is owned by SYSTEM or Administrators."""
+    for target in paths:
+        try:
+            owner_sid = reader(target)
+        except Exception:
+            log.warning("secrets_folder_owner_unreadable", code=FOLDER_OPEN_CODE)
+            return False
+        if owner_sid not in _TRUSTED_SIDS:
+            log.warning("secrets_folder_untrusted_owner", code=FOLDER_OPEN_CODE)
+            return False
+    return True
+
+
 def _has_untrusted_rw_access(entries: Sequence[AclEntry]) -> bool:
-    """Evaluate ACEs in Windows DACL order; DENY bits mask later ALLOW bits for the same SID."""
-    denied_by_sid: dict[str, int] = {}
+    """Return True if any ALLOW entry grants an untrusted SID a read or write right.
+
+    DENY entries never cancel ALLOW entries here because ACE inheritance flags are
+    ignored: a DENY might apply only to the folder while an ALLOW applies to files.
+    """
     for entry in entries:
         if not entry.allowed:
-            denied_by_sid[entry.sid] = denied_by_sid.get(entry.sid, 0) | entry.mask
             continue
         if entry.sid in _TRUSTED_SIDS:
             continue
-        effective = entry.mask & ~denied_by_sid.get(entry.sid, 0)
-        if effective & _READ_OR_WRITE_MASK:
+        if entry.mask & _READ_OR_WRITE_MASK:
             return True
     return False
 
 
 def _read_windows_dacl(folder: Path) -> list[AclEntry] | None:
-    """Read `folder`'s DACL via `pywin32`. Returns None when the folder has a NULL DACL."""
+    """Read `folder`'s DACL via `pywin32`.
+
+    Returns None (fail-closed) for a NULL DACL or any ACE type this reader does
+    not understand.
+    """
     import win32security
 
     security_desc = win32security.GetFileSecurity(str(folder), win32security.DACL_SECURITY_INFORMATION)
@@ -324,6 +393,28 @@ def _read_windows_dacl(folder: Path) -> list[AclEntry] | None:
         elif ace_type == win32security.ACCESS_DENIED_ACE_TYPE:
             allowed = False
         else:
-            continue
+            # Fail closed when an unknown ACE type (e.g. callback or object ACE) is present.
+            return None
         entries.append(AclEntry(sid=str(win32security.ConvertSidToStringSid(sid)), allowed=allowed, mask=int(mask)))
     return entries
+
+
+def _read_windows_owner(path: Path) -> str | None:
+    """Read `path`'s owner SID via `pywin32`. Returns None when no owner SID is present."""
+    import win32security
+
+    security_desc = win32security.GetFileSecurity(str(path), win32security.OWNER_SECURITY_INFORMATION)
+    owner_sid = security_desc.GetSecurityDescriptorOwner()
+    if owner_sid is None:
+        return None
+    return str(win32security.ConvertSidToStringSid(owner_sid))
+
+
+def _is_windows_reparse_point(path: Path) -> bool:
+    """Return True when `path` is a junction, symbolic link or any Windows reparse point."""
+    # lstat inspects the entry itself without following a link or junction to its target.
+    info = os.lstat(path)
+    attrs = getattr(info, "st_file_attributes", None)
+    if attrs is not None:
+        return bool(attrs & _FILE_ATTRIBUTE_REPARSE_POINT)
+    return stat.S_ISLNK(info.st_mode)
