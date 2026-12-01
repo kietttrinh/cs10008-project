@@ -24,6 +24,10 @@ class TrustedTime:
         self._high_water = self._anchor_wall
         self._last_server_time: datetime | None = None
 
+    def has_server_time(self) -> bool:
+        """True once the server has set the clock at least once (not just the local PC clock)."""
+        return self._last_server_time is not None
+
     def sync(self, server_time: datetime) -> bool:
         """Accept a newer server time. Only the first sync can set the clock back."""
         previous = self._last_server_time

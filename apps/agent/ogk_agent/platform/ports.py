@@ -71,6 +71,76 @@ class TrayLauncher(Protocol):
         """Launch the tray in `session_id`; return True if the process was started."""
 
 
+# ---------------------------------------------------------------- named pipe (T-015)
+
+
+class NamedPipeApi(Protocol):
+    """The blocking Win32 calls behind the pipe server. They run on worker threads.
+
+    `connect`, `read` and `write` also wait for an "abort" signal: signalling it is the only
+    way another thread ends them, which is what lets the server stop without leaving a
+    thread or a handle behind.
+
+    Owner: SV-Client · Task: T-015
+    """
+
+    def create(self) -> object:
+        """Create the single pipe instance. Raise `PipeNameTaken` or `OSError`."""
+
+    def new_signal(self) -> object:
+        """A new abort signal that is not yet set."""
+
+    def signal(self, signal: object) -> None:
+        """Set the signal; every call waiting on it returns."""
+
+    def connect(self, pipe: object, abort: object) -> bool:
+        """Wait for a client. False when aborted; raise `OSError` when the call fails."""
+
+    def read(self, pipe: object, size: int, abort: object) -> bytes | None:
+        """Up to `size` bytes, or None when the client is gone or the call was aborted."""
+
+    def write(self, pipe: object, data: bytes, abort: object) -> bool:
+        """True only when all of `data` was written."""
+
+    def client_session(self, pipe: object) -> int | None:
+        """Windows session of the connected client process, or None when unknown."""
+
+    def disconnect(self, pipe: object) -> None:
+        """Drop the client so the instance can be connected again. Never raises."""
+
+    def close(self, handle: object) -> None:
+        """Release a pipe or a signal."""
+
+
+class PipeClient(Protocol):
+    """The client end of the service pipe, as the developer tray stand-in uses it.
+
+    Owner: SV-Client · Task: T-015
+    """
+
+    def connect(self) -> bool:
+        """False while no service is listening or its only instance is in use."""
+
+    def send(self, data: bytes) -> None:
+        """Write the bytes. Raise `OSError` when the pipe is broken."""
+
+    def receive(self) -> bytes:
+        """The bytes waiting right now (possibly none). Raise `OSError` when broken."""
+
+    def close(self) -> None:
+        """Release the handle. Idempotent."""
+
+
+class ForegroundReader(Protocol):
+    """Which program is in front in the current session.
+
+    Owner: SV-Client · Task: T-015
+    """
+
+    def exe_name(self) -> str | None:
+        """The executable's FILE NAME only (NT2: never a path or a window title), or None."""
+
+
 # ---------------------------------------------------------------- secrets (T-053)
 
 _SECRET_NAME = re.compile(r"[a-z0-9_]{1,32}")

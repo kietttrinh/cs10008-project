@@ -1,0 +1,600 @@
+"""In-memory FastAPI development server implementing the OGK agent wire contract.
+
+Replaces the not-yet-merged backend during local agent testing. All state lives in memory
+(with optional JSON import/export so `devkit/provision.py` can pre-register devices).
+Development-only control routes under `/dev/*` require a random admin token printed at start.
+
+Owner: SV-Client · Tasks: T-014, T-045
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hmac
+import json
+import secrets
+import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Annotated, Any, Literal
+
+import structlog
+import uvicorn
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
+from fastapi import (
+    APIRouter,
+    FastAPI,
+    Header,
+    HTTPException,
+    Response,
+    WebSocket,
+    WebSocketDisconnect,
+    WebSocketException,
+    status,
+)
+from fastapi.responses import JSONResponse
+from ogk_core.crypto.signing import sign
+from ogk_core.domain.events import UsageEvent
+from ogk_core.protocol.messages import EventBatch, Heartbeat, HeartbeatResponse, SignedEnvelope
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+log = structlog.get_logger()
+
+CommandKind = Literal["lock", "unlock", "add_minutes", "refresh_policy", "purge"]
+_ACCESS_EXPIRES_SEC = 900
+_REFRESH_EXPIRES_SEC = 30 * 24 * 3600
+_COMMAND_TTL = timedelta(minutes=5)
+
+
+class CommandAckIn(BaseModel):
+    """Payload sent by the agent to confirm a command."""
+
+    model_config = ConfigDict(extra="forbid")
+    result: Literal["done", "rejected"]
+    code: str = Field(default="", max_length=64)
+
+
+class ChildRequestIn(BaseModel):
+    """Payload sent by the agent when the child asks for time or reports a wrong block."""
+
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["more_time", "wrong_block"]
+    subject: str = Field(min_length=1, max_length=253)
+    minutes: int = Field(default=0, ge=0, le=480)
+
+
+class TokenRefreshIn(BaseModel):
+    """Refresh request carrying the current rotating refresh token."""
+
+    model_config = ConfigDict(extra="forbid")
+    refresh_token: str = Field(min_length=1, max_length=512)
+
+
+class TokenPairOut(BaseModel):
+    """Rotated access and refresh tokens returned by `/api/v1/token/refresh`."""
+
+    model_config = ConfigDict(extra="forbid")
+    access_token: str
+    access_expires_in: int
+    refresh_token: str
+    refresh_expires_in: int
+
+
+class DevPolicyIn(BaseModel):
+    """Development-only wrapper carrying a policy body to sign and publish."""
+
+    model_config = ConfigDict(extra="forbid")
+    body: dict[str, Any]
+
+
+class DevCommandIn(BaseModel):
+    """Development-only request to sign and dispatch an urgent command."""
+
+    model_config = ConfigDict(extra="forbid")
+    kind: CommandKind
+    minutes: int | None = Field(default=None, ge=1, le=480)
+    device_id: uuid.UUID | None = None
+
+    @model_validator(mode="after")
+    def _check_minutes_rule(self) -> DevCommandIn:
+        if self.kind == "add_minutes" and self.minutes is None:
+            raise ValueError("minutes is required for add_minutes")
+        if self.kind not in ("add_minutes", "unlock") and self.minutes is not None:
+            raise ValueError("minutes is only allowed for add_minutes or unlock")
+        return self
+
+
+class AckRecord(BaseModel):
+    """Stored command acknowledgement returned by `GET /dev/acks`."""
+
+    model_config = ConfigDict(extra="forbid")
+    cmd_id: str
+    device_id: str
+    result: Literal["done", "rejected"]
+    code: str
+    acked_at: datetime
+
+
+@dataclass
+class DeviceRecord:
+    """In-memory credentials and pending commands for one provisioned device.
+
+    Owner: SV-Client · Tasks: T-014, T-045
+    """
+
+    device_id: uuid.UUID
+    child_id: uuid.UUID
+    revoked: bool = False
+    access_tokens: set[str] = field(default_factory=set)
+    active_refresh_tokens: set[str] = field(default_factory=set)
+    used_refresh_tokens: set[str] = field(default_factory=set)
+    pending_commands: dict[uuid.UUID, SignedEnvelope] = field(default_factory=dict)
+
+
+class WsHub:
+    """Tracks live WebSocket connections keyed by `device_id`.
+
+    Owner: SV-Client · Tasks: T-014, T-045
+    """
+
+    def __init__(self) -> None:
+        self._conns: dict[uuid.UUID, WebSocket] = {}
+
+    def register(self, device_id: uuid.UUID, ws: WebSocket) -> None:
+        self._conns[device_id] = ws
+
+    def unregister(self, device_id: uuid.UUID, ws: WebSocket) -> None:
+        if self._conns.get(device_id) is ws:
+            self._conns.pop(device_id, None)
+
+    async def push(self, device_id: uuid.UUID, payload: dict[str, Any]) -> bool:
+        ws = self._conns.get(device_id)
+        if ws is None:
+            return False
+        try:
+            await ws.send_json(payload)
+        except (RuntimeError, WebSocketDisconnect):
+            self.unregister(device_id, ws)
+            return False
+        return True
+
+
+def _extract_bearer(header_value: str | None) -> str | None:
+    """Return the token after `Bearer `, or None if the header is missing or malformed."""
+    if not header_value:
+        return None
+    scheme, _, value = header_value.partition(" ")
+    if scheme.lower() != "bearer" or not value.strip():
+        return None
+    return value.strip()
+
+
+def _matches_any(candidate: str, pool: set[str]) -> str | None:
+    """Compare `candidate` against every value in `pool` in constant time."""
+    matched: str | None = None
+    for item in pool:
+        if hmac.compare_digest(candidate, item):
+            matched = item
+    return matched
+
+
+class DevServerState:
+    """Holds all in-memory state for the development server.
+
+    Owner: SV-Client · Tasks: T-014, T-045
+    """
+
+    def __init__(
+        self,
+        *,
+        signing_key: Ed25519PrivateKey | None = None,
+        kid: str = "dev-srv-1",
+        admin_token: str | None = None,
+    ) -> None:
+        self.signing_key = signing_key or Ed25519PrivateKey.generate()
+        self.kid = kid
+        self.admin_token = admin_token or secrets.token_urlsafe(32)
+        self.devices: dict[uuid.UUID, DeviceRecord] = {}
+        self.policy_version: int = 0
+        self.current_policy: SignedEnvelope | None = None
+        self.seen_events: dict[uuid.UUID, UsageEvent] = {}
+        self.acks: list[AckRecord] = []
+        self.child_requests: list[dict[str, Any]] = []
+        self.hub = WsHub()
+
+    def register_device(
+        self,
+        device_id: uuid.UUID,
+        child_id: uuid.UUID,
+        *,
+        access_token: str | None = None,
+        refresh_token: str | None = None,
+    ) -> tuple[str, str]:
+        """Register or update a device and return its `(access_token, refresh_token)` pair."""
+        issued_access = access_token or secrets.token_urlsafe(32)
+        issued_refresh = refresh_token or secrets.token_urlsafe(32)
+        record = DeviceRecord(
+            device_id=device_id,
+            child_id=child_id,
+            access_tokens={issued_access},
+            active_refresh_tokens={issued_refresh},
+        )
+        self.devices[device_id] = record
+        return issued_access, issued_refresh
+
+    def authenticate_access(self, auth_header: str | None) -> DeviceRecord | None:
+        """Resolve an active, non-revoked device from an `Authorization: Bearer` header."""
+        presented = _extract_bearer(auth_header)
+        if presented is None:
+            return None
+        for device in self.devices.values():
+            if not device.revoked and _matches_any(presented, device.access_tokens) is not None:
+                return device
+        return None
+
+    def verify_admin(self, dev_header: str | None, auth_header: str | None) -> bool:
+        """Check the development admin token in constant time."""
+        presented = dev_header or _extract_bearer(auth_header)
+        if not presented:
+            return False
+        return hmac.compare_digest(presented, self.admin_token)
+
+    def rotate_refresh(self, presented: str) -> TokenPairOut | None:
+        """Rotate a valid refresh token; revoke the device immediately on reuse."""
+        for device in self.devices.values():
+            if _matches_any(presented, device.used_refresh_tokens) is not None:
+                # Reuse of an already-rotated token indicates theft: revoke the device family.
+                device.revoked = True
+                device.access_tokens.clear()
+                device.active_refresh_tokens.clear()
+                log.warning("dev_refresh_reused")
+                return None
+            matched = _matches_any(presented, device.active_refresh_tokens)
+            if matched is not None:
+                if device.revoked:
+                    return None
+                device.active_refresh_tokens.remove(matched)
+                device.used_refresh_tokens.add(matched)
+                new_access = secrets.token_urlsafe(32)
+                new_refresh = secrets.token_urlsafe(32)
+                device.access_tokens.add(new_access)
+                device.active_refresh_tokens.add(new_refresh)
+                return TokenPairOut(
+                    access_token=new_access,
+                    access_expires_in=_ACCESS_EXPIRES_SEC,
+                    refresh_token=new_refresh,
+                    refresh_expires_in=_REFRESH_EXPIRES_SEC,
+                )
+        return None
+
+    def publish_policy(self, body: dict[str, Any]) -> SignedEnvelope:
+        """Sign and publish a policy body whose integer `version` strictly increases."""
+        raw_version = body.get("version")
+        if type(raw_version) is not int or raw_version <= self.policy_version:
+            raise ValueError("policy_version_must_increase")
+        envelope = sign(self.signing_key, body, self.kid)
+        self.policy_version = raw_version
+        self.current_policy = envelope
+        log.info("dev_policy_published", version=raw_version)
+        return envelope
+
+    def resolve_device(self, device_id: uuid.UUID | None) -> DeviceRecord:
+        """Find the target device for a dev command (defaults to the sole device when omitted)."""
+        if device_id is not None:
+            record = self.devices.get(device_id)
+            if record is None:
+                raise LookupError("device_not_found")
+            return record
+        if len(self.devices) == 1:
+            return next(iter(self.devices.values()))
+        raise ValueError("device_id_required")
+
+    def issue_command(
+        self,
+        device_id: uuid.UUID,
+        kind: CommandKind,
+        minutes: int | None = None,
+    ) -> SignedEnvelope:
+        """Sign a command envelope with a 5-minute TTL and queue it for the device."""
+        device = self.resolve_device(device_id)
+        now = datetime.now(UTC)
+        cmd_id = uuid.uuid4()
+        args = {"minutes": minutes} if minutes is not None and kind in ("add_minutes", "unlock") else {}
+        body: dict[str, Any] = {
+            "cmd_id": str(cmd_id),
+            "device_id": str(device.device_id),
+            "kind": kind,
+            "args": args,
+            "issued_at": now.isoformat(),
+            "not_after": (now + _COMMAND_TTL).isoformat(),
+        }
+        envelope = sign(self.signing_key, body, self.kid)
+        device.pending_commands[cmd_id] = envelope
+        log.info("dev_command_issued", kind=kind)
+        return envelope
+
+    def save_to_file(self, path: Path) -> None:
+        """Persist signing key and registered devices to JSON for `provision.py`."""
+        raw_key = self.signing_key.private_bytes(Encoding.Raw, PrivateFormat.Raw, NoEncryption())
+        payload = {
+            "kid": self.kid,
+            "signing_key_b64": base64.b64encode(raw_key).decode("ascii"),
+            "devices": [
+                {
+                    "device_id": str(dev.device_id),
+                    "child_id": str(dev.child_id),
+                    "revoked": dev.revoked,
+                    "access_tokens": sorted(dev.access_tokens),
+                    "active_refresh_tokens": sorted(dev.active_refresh_tokens),
+                    "used_refresh_tokens": sorted(dev.used_refresh_tokens),
+                }
+                for dev in self.devices.values()
+            ],
+        }
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+    @classmethod
+    def load_from_file(cls, path: Path) -> DevServerState:
+        """Load signing key and registered devices written by `provision.py`."""
+        data = json.loads(path.read_text(encoding="utf-8"))
+        raw_key = base64.b64decode(data["signing_key_b64"], validate=True)
+        state = cls(signing_key=Ed25519PrivateKey.from_private_bytes(raw_key), kid=data["kid"])
+        for entry in data.get("devices", []):
+            dev_id = uuid.UUID(entry["device_id"])
+            state.devices[dev_id] = DeviceRecord(
+                device_id=dev_id,
+                child_id=uuid.UUID(entry["child_id"]),
+                revoked=bool(entry.get("revoked", False)),
+                access_tokens=set(entry.get("access_tokens", [])),
+                active_refresh_tokens=set(entry.get("active_refresh_tokens", [])),
+                used_refresh_tokens=set(entry.get("used_refresh_tokens", [])),
+            )
+        return state
+
+
+def _require_device(state: DevServerState, auth_header: str | None) -> DeviceRecord:
+    device = state.authenticate_access(auth_header)
+    if device is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="unauthorized")
+    return device
+
+
+def _require_admin(state: DevServerState, dev_header: str | None, auth_header: str | None) -> None:
+    if not state.verify_admin(dev_header, auth_header):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="admin_token_required")
+
+
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    """Return True if the client's `If-None-Match` header matches `etag`."""
+    if not if_none_match:
+        return False
+    tags = [part.strip().removeprefix("W/") for part in if_none_match.split(",")]
+    return etag in tags or "*" in tags
+
+
+def _register_sync_routes(router: APIRouter, state: DevServerState) -> None:
+    """Register heartbeat and policy ETag routes on `/api/v1`."""
+
+    @router.post("/heartbeat", response_model=HeartbeatResponse)
+    async def heartbeat(
+        body: Heartbeat,
+        authorization: Annotated[str | None, Header()] = None,
+        x_ogk_agent: Annotated[str | None, Header(alias="X-OGK-Agent")] = None,
+    ) -> HeartbeatResponse:
+        del x_ogk_agent
+        device = _require_device(state, authorization)
+        if body.device_id != device.device_id:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="device_mismatch")
+        pending = [env.model_dump(mode="json") for env in device.pending_commands.values()]
+        return HeartbeatResponse(
+            server_time=datetime.now(UTC),
+            latest_policy_version=state.policy_version,
+            pending_commands=pending,
+            next_heartbeat_sec=55,
+        )
+
+    @router.get("/policy")
+    async def get_policy(
+        authorization: Annotated[str | None, Header()] = None,
+        if_none_match: Annotated[str | None, Header(alias="If-None-Match")] = None,
+    ) -> Response:
+        _require_device(state, authorization)
+        if state.current_policy is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="no_policy")
+        etag = f'"v{state.policy_version}"'
+        if _etag_matches(if_none_match, etag):
+            return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers={"ETag": etag})
+        return JSONResponse(content=state.current_policy.model_dump(mode="json"), headers={"ETag": etag})
+
+
+def _register_event_and_ack_routes(router: APIRouter, state: DevServerState) -> None:
+    """Register event batch ingestion and command acknowledgement routes."""
+
+    @router.post("/events:batch")
+    async def ingest_events(
+        batch: EventBatch,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict[str, list[str]]:
+        device = _require_device(state, authorization)
+        accepted: list[str] = []
+        duplicate: list[str] = []
+        for event in batch.events:
+            if event.device_id != device.device_id or event.child_id != device.child_id:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="event_owner_mismatch")
+            if event.eid in state.seen_events:
+                duplicate.append(str(event.eid))
+            else:
+                state.seen_events[event.eid] = event
+                accepted.append(str(event.eid))
+        return {"accepted": accepted, "duplicate": duplicate}
+
+    @router.post("/commands/{cmd_id}/ack", status_code=status.HTTP_204_NO_CONTENT)
+    async def ack_command(
+        cmd_id: uuid.UUID,
+        body: CommandAckIn,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> Response:
+        device = _require_device(state, authorization)
+        device.pending_commands.pop(cmd_id, None)
+        state.acks.append(
+            AckRecord(
+                cmd_id=str(cmd_id),
+                device_id=str(device.device_id),
+                result=body.result,
+                code=body.code,
+                acked_at=datetime.now(UTC),
+            )
+        )
+        log.info("dev_command_acked", result=body.result)
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+def _register_request_auth_ws_routes(router: APIRouter, state: DevServerState) -> None:
+    """Register child requests, refresh token rotation, and agent WebSocket routes."""
+
+    @router.post("/requests", status_code=status.HTTP_201_CREATED)
+    async def create_request(
+        body: ChildRequestIn,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict[str, str]:
+        device = _require_device(state, authorization)
+        state.child_requests.append(
+            {
+                "device_id": str(device.device_id),
+                "child_id": str(device.child_id),
+                "kind": body.kind,
+                "minutes": body.minutes,
+            }
+        )
+        return {"status": "received"}
+
+    @router.post("/token/refresh", response_model=TokenPairOut)
+    async def refresh_token(body: TokenRefreshIn) -> TokenPairOut:
+        rotated = state.rotate_refresh(body.refresh_token)
+        if rotated is None:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid_refresh_token")
+        return rotated
+
+    @router.websocket("/ws/agent")
+    async def ws_agent(ws: WebSocket) -> None:
+        device = state.authenticate_access(ws.headers.get("authorization"))
+        if device is None:
+            raise WebSocketException(code=status.WS_1008_POLICY_VIOLATION)
+        await ws.accept()
+        state.hub.register(device.device_id, ws)
+        try:
+            while True:
+                await ws.receive_text()
+        except WebSocketDisconnect:
+            state.hub.unregister(device.device_id, ws)
+
+
+def _build_agent_router(state: DevServerState) -> APIRouter:
+    """Build `/api/v1` routes matching the shared agent-server wire contract."""
+    router = APIRouter(prefix="/api/v1")
+    _register_sync_routes(router, state)
+    _register_event_and_ack_routes(router, state)
+    _register_request_auth_ws_routes(router, state)
+    return router
+
+
+def _register_dev_write_routes(router: APIRouter, state: DevServerState) -> None:
+    """Register `/dev/policy` and `/dev/commands` control routes."""
+
+    @router.post("/policy", response_model=SignedEnvelope)
+    async def dev_publish_policy(
+        payload: DevPolicyIn,
+        x_dev_token: Annotated[str | None, Header(alias="X-Dev-Token")] = None,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> SignedEnvelope:
+        _require_admin(state, x_dev_token, authorization)
+        try:
+            return state.publish_policy(payload.body)
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+    @router.post("/commands", response_model=SignedEnvelope)
+    async def dev_send_command(
+        payload: DevCommandIn,
+        x_dev_token: Annotated[str | None, Header(alias="X-Dev-Token")] = None,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> SignedEnvelope:
+        _require_admin(state, x_dev_token, authorization)
+        try:
+            device = state.resolve_device(payload.device_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        envelope = state.issue_command(device.device_id, payload.kind, payload.minutes)
+        await state.hub.push(device.device_id, envelope.model_dump(mode="json"))
+        return envelope
+
+
+def _register_dev_read_routes(router: APIRouter, state: DevServerState) -> None:
+    """Register `/dev/events/count` and `/dev/acks` inspection routes."""
+
+    @router.get("/events/count")
+    async def dev_events_count(
+        x_dev_token: Annotated[str | None, Header(alias="X-Dev-Token")] = None,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict[str, int]:
+        _require_admin(state, x_dev_token, authorization)
+        return {"count": len(state.seen_events)}
+
+    @router.get("/acks")
+    async def dev_acks(
+        x_dev_token: Annotated[str | None, Header(alias="X-Dev-Token")] = None,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict[str, list[dict[str, Any]]]:
+        _require_admin(state, x_dev_token, authorization)
+        return {"acks": [ack.model_dump(mode="json") for ack in state.acks]}
+
+
+def _build_dev_router(state: DevServerState) -> APIRouter:
+    """Build development-only control routes protected by the random admin token."""
+    router = APIRouter(prefix="/dev")
+    _register_dev_write_routes(router, state)
+    _register_dev_read_routes(router, state)
+    return router
+
+
+def create_app(state: DevServerState) -> FastAPI:
+    """Create a FastAPI application bound to `state`.
+
+    Owner: SV-Client · Tasks: T-014, T-045
+    """
+    app = FastAPI(title="OGK Dev Server", docs_url=None, redoc_url=None)
+    app.include_router(_build_agent_router(state))
+    app.include_router(_build_dev_router(state))
+    return app
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the command-line parser for `dev_server`."""
+    parser = argparse.ArgumentParser(description="Run the OGK HTTPS development stand-in server.")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1).")
+    parser.add_argument("--port", type=int, default=8443, help="HTTPS port (default: 8443).")
+    parser.add_argument("--cert", required=True, type=Path, help="Path to server.pem from make_dev_ca.py.")
+    parser.add_argument("--key", required=True, type=Path, help="Path to server.key from make_dev_ca.py.")
+    parser.add_argument("--state", type=Path, default=None, help="Optional dev server state JSON from provision.py.")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entry point: load state, print the admin token, and serve over HTTPS."""
+    args = build_parser().parse_args(argv)
+    state = DevServerState.load_from_file(args.state) if args.state and args.state.exists() else DevServerState()
+    print(f"DEV admin token (send in X-Dev-Token header): {state.admin_token}", flush=True)
+    app = create_app(state)
+    uvicorn.run(app, host=args.host, port=args.port, ssl_certfile=str(args.cert), ssl_keyfile=str(args.key))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
