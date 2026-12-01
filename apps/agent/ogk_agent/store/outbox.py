@@ -19,6 +19,8 @@ from pydantic import ValidationError
 
 _MAX_ROWS = 50_000
 _MAX_BATCH = 500
+_COMPACT_SKIP_ADDS = 100
+_COMPACT_MIN_FREED = 1
 _CORRUPTION_CODES = (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
 _DOMAIN_QUERY = "CASE WHEN json_valid(body) THEN json_extract(body, '$.type') END = 'domain_query'"
 log = structlog.get_logger()
@@ -39,6 +41,7 @@ class Outbox:
     def __init__(self, path: Path, *, clock: Callable[[], float] = monotonic) -> None:
         self._path = path
         self._clock = clock
+        self._compact_skip = 0
         self.health_code = "ok"
         try:
             self._db = self._open()
@@ -97,14 +100,18 @@ class Outbox:
                 (str(event.eid), event.model_dump_json(), self._clock()),
             )
             if self.count() > _MAX_ROWS:
-                self._compact_queries()
+                if self._compact_skip > 0:
+                    # Skip compaction for a few adds after a run that freed too little.
+                    self._compact_skip -= 1
+                elif self._compact_queries() < _COMPACT_MIN_FREED:
+                    self._compact_skip = _COMPACT_SKIP_ADDS
                 excess = self.count() - _MAX_ROWS
                 if excess > 0:
                     self._db.execute(
                         "DELETE FROM outbox WHERE eid IN (SELECT eid FROM outbox ORDER BY eid LIMIT ?)", (excess,)
                     )
 
-    def _compact_queries(self) -> None:
+    def _compact_queries(self) -> int:
         groups: dict[_DomainGroup, UsageEvent] = {}
         removed: list[str] = []
         changed: set[_DomainGroup] = set()
@@ -135,6 +142,7 @@ class Outbox:
             ((groups[key].model_dump_json(), str(groups[key].eid)) for key in changed),
         )
         self._delete(removed)
+        return len(removed)
 
     def batch(self, limit: int = _MAX_BATCH) -> list[UsageEvent]:
         """Return up to 500 valid rows in ID order and retain them for retries."""
@@ -188,6 +196,7 @@ class Outbox:
         with self._db:
             self._db.execute("PRAGMA secure_delete = ON")
             self._db.execute("DELETE FROM outbox")
+        self._compact_skip = 0
         self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         prefix = self._path.name + ".corrupt-"
         for item in self._path.parent.iterdir():

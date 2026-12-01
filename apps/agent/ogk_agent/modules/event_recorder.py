@@ -10,7 +10,7 @@ from collections.abc import Callable
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from ogk_core.domain.events import EventType, UsageEvent
-from ogk_core.domain.policy import HOSTNAME_MAX_LENGTH, HOSTNAME_PATTERN, DomainRule
+from ogk_core.domain.policy import HOSTNAME_MAX_LENGTH, HOSTNAME_PATTERN, AppRule, DomainRule, ProcessInfo
 
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
 from ogk_agent.modules.dns_guard.pipeline import Verdict
@@ -28,7 +28,7 @@ from ogk_agent.service.event_bus import EventBus
 from ogk_agent.store.outbox import Outbox
 from ogk_agent.store.uuid7 import UUID7Generator
 
-_BLOCK_REPEAT_SEC = 60
+_REPEAT_LIMIT_SEC = 60
 # The lock coordinator also treats five seconds without a periodic request as stale.
 _LOCK_IDLE_SEC = 5
 _HOSTNAME = re.compile(HOSTNAME_PATTERN, re.ASCII)
@@ -96,9 +96,10 @@ class EventRecorder(Module):
         self._child_id = _uuid(child_id)
         self._policy_id: UUID | None = None
         self._domain_rules: tuple[DomainRule, ...] = ()
+        self._app_rules: tuple[AppRule, ...] = ()
         self._new_id = UUID7Generator()
         self._running = False
-        self._recent_blocks: dict[tuple[EventType, str], float] = {}
+        self._recent: dict[tuple[EventType, str], float] = {}
         self._last_lock: tuple[str, str, float] | None = None
         for event_type in (
             AppBlocked,
@@ -125,18 +126,23 @@ class EventRecorder(Module):
         return HealthReport(ok=True, code=self._outbox.health_code)
 
     async def _on_event(self, event: object) -> None:
-        if not self._running:
-            return
+        # Policy changes and purge commands must apply even while collection is stopped.
         match event:
             case PolicyActivated(policy=policy):
                 self._policy_id = _uuid(policy.policy_id) or uuid5(NAMESPACE_URL, f"ogk:policy:{policy.policy_id}")
                 self._domain_rules = policy.domain_rules
+                self._app_rules = policy.app_rules
+                return
             case CommandReceived(kind="purge"):
                 self._outbox.clear()
+                return
+        if not self._running:
+            return
+        match event:
             case AppBlocked(exe_name=name):
-                self._record_block("blocked_app", _app_subject(name) or "unknown")
+                self._record_throttled("blocked_app", _app_subject(name) or "unknown")
             case DomainBlocked(domain=domain):
-                self._record_block("blocked_domain", _domain_subject(domain) or "unknown")
+                self._record_throttled("blocked_domain", _domain_subject(domain) or "unknown")
             case QuotaWarning():
                 self._record("quota_warning", "quota")
             case LockRequested():
@@ -145,47 +151,53 @@ class EventRecorder(Module):
                 self._last_lock = None
                 self._record("override_granted", "override")
             case ChildRequested():
-                self._record("unlock_request", self._request_subject(event))
+                self._record_throttled("unlock_request", self._request_subject(event))
 
     def _request_subject(self, event: ChildRequested) -> str:
         if event.kind == "more_time":
             return "more_time"
         domain = _domain_subject(event.subject)
         if domain is not None:
-            rule = max(
+            domain_rule = max(
                 (rule for rule in self._domain_rules if rule.matches(domain)),
                 key=lambda rule: len(rule.suffix),
                 default=None,
             )
-            if rule is not None:
-                return _domain_subject(rule.suffix) or "wrong_block"
-        if event.subject.lower().endswith(".exe"):
-            return _app_subject(event.subject) or "wrong_block"
+            if domain_rule is not None:
+                return _domain_subject(domain_rule.suffix) or "wrong_block"
+        # Only keep an app name when it matches a rule in the active policy, to avoid leaking free text.
+        app = _app_subject(event.subject)
+        if app is not None:
+            proc = ProcessInfo(app, None)
+            app_rule = next((rule for rule in self._app_rules if rule.matches(proc)), None)
+            if app_rule is not None:
+                return _app_subject(app_rule.exe_name) or "wrong_block"
         return "wrong_block"
 
-    def _record_block(self, kind: EventType, subject: str) -> None:
+    def _record_throttled(self, kind: EventType, subject: str) -> None:
         now = self.ctx.clock.monotonic()
-        # The oldest entry is first. Expire old subjects so the map only keeps recent blocks.
-        while self._recent_blocks:
-            oldest = next(iter(self._recent_blocks))
-            if now - self._recent_blocks[oldest] < _BLOCK_REPEAT_SEC:
+        # The oldest entry is first. Expire old keys so the map only keeps recent events.
+        while self._recent:
+            oldest = next(iter(self._recent))
+            if now - self._recent[oldest] < _REPEAT_LIMIT_SEC:
                 break
-            del self._recent_blocks[oldest]
+            del self._recent[oldest]
         key = kind, subject.lower()
-        if key not in self._recent_blocks and self._record(kind, subject):
-            self._recent_blocks[key] = now
+        if key not in self._recent and self._record(kind, subject):
+            self._recent[key] = now
 
     def _record_lock(self, event: LockRequested) -> None:
         now = self.ctx.clock.monotonic()
         previous = self._last_lock
         if previous is not None:
             reason, setter, last_seen = previous
-            # A parent lock is sent once and stays active until the verified unlock.
-            if reason == "parent_lock":
-                return
-            if (reason, setter) == (event.reason_code, event.set_by) and now - last_seen < _LOCK_IDLE_SEC:
-                self._last_lock = reason, setter, now
-                return
+            if (reason, setter) == (event.reason_code, event.set_by):
+                # A parent lock stays suppressed for the same reason and setter until unlock.
+                if reason == "parent_lock":
+                    return
+                if now - last_seen < _LOCK_IDLE_SEC:
+                    self._last_lock = reason, setter, now
+                    return
         if self._record("locked", event.reason_code):
             self._last_lock = event.reason_code, event.set_by, now
 

@@ -130,6 +130,36 @@ def test_f4_6_outbox_removes_invalid_rows_and_fills_batch(queue: Outbox, path: P
     assert queue.count() == 2
 
 
+def test_f4_6_outbox_skips_compaction_after_empty_run(
+    queue: Outbox,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(outbox_module, "_MAX_ROWS", 3)
+    monkeypatch.setattr(outbox_module, "_COMPACT_SKIP_ADDS", 3)
+    calls = 0
+    original = queue._compact_queries
+
+    def count_compactions() -> int:
+        nonlocal calls
+        calls += 1
+        return original()
+
+    monkeypatch.setattr(queue, "_compact_queries", count_compactions)
+    for number in range(1, 4):
+        queue.add(event(number))
+    # First add past the cap runs compaction, frees nothing, and starts the cooldown.
+    queue.add(event(4))
+    assert calls == 1
+    for number in range(5, 8):
+        queue.add(event(number))
+    assert calls == 1
+    # Once the cooldown finishes, the next add at the cap tries compaction again.
+    queue.add(event(8))
+    assert calls == 2
+    assert queue.count() == 3
+    assert queue.batch() == [event(6), event(7), event(8)]
+
+
 def test_f4_6_outbox_recovers_corruption(path: Path) -> None:
     damaged = b"not a sqlite database"
     path.write_bytes(damaged)

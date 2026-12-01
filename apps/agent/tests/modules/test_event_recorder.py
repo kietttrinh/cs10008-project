@@ -33,7 +33,7 @@ from ogk_agent.service.event_bus import EventBus
 from ogk_agent.store.outbox import Outbox
 from ogk_core.domain.clock import TrustedTime
 from ogk_core.domain.domain_matcher import SuffixTrie
-from ogk_core.domain.policy import DomainRule, safe_default_policy
+from ogk_core.domain.policy import AppRule, DomainRule, safe_default_policy
 from ogk_core.domain.policy import Verdict as RuleVerdict
 
 DEVICE, CHILD = UUID(int=1), UUID(int=2)
@@ -53,9 +53,17 @@ class Runtime:
         self.outbox = Outbox(path / "outbox.db")
         self.recorder = EventRecorder(self.bus, self.ctx, self.outbox, device_id=str(DEVICE), child_id=CHILD)
 
-    async def activate(self, policy_id: str = "local-policy", *, rules: tuple[DomainRule, ...] = ()) -> None:
+    async def activate(
+        self,
+        policy_id: str = "local-policy",
+        *,
+        rules: tuple[DomainRule, ...] = (),
+        app_rules: tuple[AppRule, ...] = (),
+    ) -> None:
         policy = safe_default_policy(child_id=str(CHILD), now=self.clock.wall())
-        await self.bus.publish(PolicyActivated(replace(policy, policy_id=policy_id, domain_rules=rules)))
+        await self.bus.publish(
+            PolicyActivated(replace(policy, policy_id=policy_id, domain_rules=rules, app_rules=app_rules))
+        )
 
 
 @pytest.fixture
@@ -162,15 +170,12 @@ async def test_f4_6_recorder_records_one_lock_per_episode(runtime: Runtime) -> N
 
 
 async def test_f4_6_recorder_ignores_stopped_messages_and_processes_purge_once(runtime: Runtime) -> None:
-    await runtime.activate()
     await runtime.recorder.start()
-    await runtime.bus.publish(QuotaWarning(5))
-    assert runtime.outbox.count() == 0
     await runtime.activate()
     await runtime.bus.publish(QuotaWarning(5))
+    assert runtime.outbox.count() == 1
     await runtime.recorder.stop()
     await runtime.bus.publish(QuotaWarning(1))
-    await runtime.bus.publish(CommandReceived("purge-while-stopped", "purge", {}))
     assert runtime.outbox.count() == 1
     await runtime.recorder.start()
     await runtime.recorder.start()
@@ -180,6 +185,71 @@ async def test_f4_6_recorder_ignores_stopped_messages_and_processes_purge_once(r
     assert runtime.outbox.count() == 2
     await runtime.bus.publish(CommandReceived("purge", "purge", {}))
     assert runtime.outbox.count() == 0
+
+
+async def test_f4_6_recorder_handles_policy_and_purge_while_stopped(runtime: Runtime) -> None:
+    # Policy activation before start must still be stored for when recording begins.
+    await runtime.activate()
+    await runtime.recorder.start()
+    await runtime.bus.publish(QuotaWarning(5))
+    assert runtime.outbox.count() == 1
+    await runtime.recorder.stop()
+    # A purge command must clear the outbox even when the recorder is paused.
+    await runtime.bus.publish(CommandReceived("purge-while-stopped", "purge", {}))
+    assert runtime.outbox.count() == 0
+
+
+async def test_f4_6_recorder_suppresses_only_same_parent_lock_reason_and_setter(runtime: Runtime) -> None:
+    await runtime.recorder.start()
+    await runtime.activate()
+    await runtime.bus.publish(LockRequested("parent_lock", "Parent"))
+    runtime.clock.advance(60)
+    # Same parent lock reason and setter stay suppressed until unlock.
+    await runtime.bus.publish(LockRequested("parent_lock", "Parent"))
+    # A different setter or a different lock reason must still be recorded.
+    await runtime.bus.publish(LockRequested("parent_lock", "OtherParent"))
+    await runtime.bus.publish(LockRequested("schedule_closed", "Parent"))
+    assert [(row.type, row.subject) for row in runtime.outbox.batch()] == [
+        ("locked", "parent_lock"),
+        ("locked", "parent_lock"),
+        ("locked", "schedule_closed"),
+    ]
+
+
+async def test_nt2_wrong_block_exe_requires_matching_app_rule(runtime: Runtime) -> None:
+    await runtime.recorder.start()
+    app_rule = AppRule("app:game.exe", "games", RuleVerdict.BLOCK, "Parent", None, "Game.exe")
+    await runtime.activate(app_rules=(app_rule,))
+    inputs = (
+        ChildRequested("wrong_block", "game.exe", 0),
+        ChildRequested("wrong_block", "private note.exe", 0),
+        ChildRequested("wrong_block", r"C:\Games\Game.exe", 0),
+    )
+    for message in inputs:
+        runtime.clock.advance(60)
+        await runtime.bus.publish(message)
+    assert [row.subject for row in runtime.outbox.batch()] == [
+        "Game.exe",
+        "wrong_block",
+        "wrong_block",
+    ]
+
+
+async def test_f4_6_recorder_throttles_child_requests_on_monotonic_time(runtime: Runtime) -> None:
+    await runtime.recorder.start()
+    app_rule = AppRule("app:game.exe", "games", RuleVerdict.BLOCK, "Parent", None, "Game.exe")
+    await runtime.activate(app_rules=(app_rule,))
+    for offset in (0, 2, 57, 1):
+        runtime.clock.advance(offset)
+        runtime.clock.w += timedelta(hours=4)
+        await runtime.bus.publish(ChildRequested("more_time", "", 5))
+        await runtime.bus.publish(ChildRequested("wrong_block", "game.exe" if offset == 0 else "GAME.EXE", 0))
+    assert [(row.type, row.subject) for row in runtime.outbox.batch()] == [
+        ("unlock_request", "more_time"),
+        ("unlock_request", "Game.exe"),
+        ("unlock_request", "more_time"),
+        ("unlock_request", "Game.exe"),
+    ]
 
 
 @pytest.mark.parametrize(("device", "child"), [(None, CHILD), (DEVICE, None)])
