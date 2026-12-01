@@ -1,0 +1,83 @@
+"""RFC 9457 Problem Details for every API error (02 §6): ``application/problem+json``.
+
+Body: ``{"type": "about:blank", "title": <HTTP reason>, "status": <int>, "code": <stable code>}``.
+Clients (the agent, the tray's translations) switch on ``code`` and never parse ``title``.
+Validation errors list *where* the input is wrong (``loc``, ``type``, ``msg``) but never echo the
+input itself: it may be a pairing code or a token.
+
+Owner: SV-Server · Task: T-011
+"""
+
+from __future__ import annotations
+
+import re
+from http import HTTPStatus
+from typing import Any
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from ogk_server.application.enroll import EnrollCodeExpired, EnrollCodeNotFound, EnrollCodeUsed, EnrollError
+from ogk_server.application.ports import NotFound
+from ogk_server.application.tokens import InvalidRefresh
+
+PROBLEM_JSON = "application/problem+json"
+_ENROLL_STATUS: dict[type[EnrollError], int] = {EnrollCodeNotFound: 404, EnrollCodeUsed: 409, EnrollCodeExpired: 410}
+_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+
+
+class RateLimited(Exception):
+    """Too many requests from one client; ``retry_after`` seconds until the next one is allowed."""
+
+    def __init__(self, retry_after: int) -> None:
+        super().__init__("rate_limited")
+        self.retry_after = retry_after
+
+
+def problem(status: int, code: str, headers: dict[str, str] | None = None, **extra: Any) -> JSONResponse:
+    body = {"type": "about:blank", "title": HTTPStatus(status).phrase, "status": status, "code": code, **extra}
+    return JSONResponse(body, status_code=status, headers=headers, media_type=PROBLEM_JSON)
+
+
+async def _enroll_error(_request: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, EnrollError)
+    return problem(_ENROLL_STATUS.get(type(exc), 400), exc.code)
+
+
+async def _invalid_refresh(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(401, "invalid_refresh")
+
+
+async def _not_found(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(404, "not_found")  # not owned or absent: the same answer (04 §5.5)
+
+
+async def _rate_limited(_request: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, RateLimited)
+    return problem(429, "rate_limited", headers={"Retry-After": str(exc.retry_after)})
+
+
+async def _validation(_request: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, RequestValidationError)
+    errors = [{"loc": list(e["loc"]), "type": e["type"], "msg": e["msg"]} for e in exc.errors()]
+    return problem(422, "invalid_request", errors=errors)
+
+
+async def _http_error(_request: Request, exc: Exception) -> JSONResponse:
+    """FastAPI/Starlette errors (e.g. ``current_device``'s 401, unknown route 404, 405)."""
+    assert isinstance(exc, StarletteHTTPException)
+    detail = exc.detail if isinstance(exc.detail, str) else ""
+    code = detail if _CODE.match(detail) else HTTPStatus(exc.status_code).phrase.lower().replace(" ", "_")
+    return problem(exc.status_code, code, headers=getattr(exc, "headers", None))
+
+
+def install_problem_handlers(app: FastAPI) -> None:
+    """Map every error the API can raise to a problem+json response."""
+    app.add_exception_handler(EnrollError, _enroll_error)
+    app.add_exception_handler(InvalidRefresh, _invalid_refresh)
+    app.add_exception_handler(NotFound, _not_found)
+    app.add_exception_handler(RateLimited, _rate_limited)
+    app.add_exception_handler(RequestValidationError, _validation)
+    app.add_exception_handler(StarletteHTTPException, _http_error)

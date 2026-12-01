@@ -13,6 +13,7 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import Depends, FastAPI
+from ogk_server.api.problems import PROBLEM_JSON, install_problem_handlers
 from ogk_server.application.ports import DeviceRecord
 from ogk_server.auth.deps import current_device
 from ogk_server.auth.device_tokens import DeviceTokenService
@@ -33,6 +34,7 @@ def tokens() -> DeviceTokenService:
 
 async def _get_me(db: Database, tokens: DeviceTokenService, headers: dict[str, str]) -> httpx.Response:
     app = FastAPI()
+    install_problem_handlers(app)
     app.state.db, app.state.tokens, app.state.clock = db, tokens, FixedClock(START)
 
     @app.get("/me")
@@ -49,9 +51,10 @@ def _bearer(token: str) -> dict[str, str]:
 
 
 def _assert_401(response: httpx.Response) -> None:
-    """Same answer whatever went wrong, with the RFC 6750 challenge."""
+    """Same problem+json whatever went wrong (02 §6), with the RFC 6750 challenge."""
     assert response.status_code == 401
-    assert response.json() == {"detail": "invalid_token"}
+    assert response.headers["content-type"] == PROBLEM_JSON
+    assert response.json() == {"type": "about:blank", "title": "Unauthorized", "status": 401, "code": "invalid_token"}
     assert response.headers["WWW-Authenticate"] == 'Bearer error="invalid_token"'
 
 

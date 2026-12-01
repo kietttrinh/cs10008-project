@@ -1,0 +1,98 @@
+"""RFC 9457 problem+json for every API error, with a stable `code` (02 §6).
+
+Owner: SV-Server · Task: T-011
+"""
+
+from __future__ import annotations
+
+import httpx
+import pytest
+from fastapi import FastAPI, HTTPException
+from ogk_core.protocol.messages import EnrollRequest
+from ogk_server.api.problems import PROBLEM_JSON, RateLimited, install_problem_handlers
+from ogk_server.application.enroll import EnrollCodeExpired, EnrollCodeNotFound, EnrollCodeUsed
+from ogk_server.application.ports import NotFound
+from ogk_server.application.tokens import InvalidRefresh
+
+
+def _app() -> FastAPI:
+    app = FastAPI()
+    install_problem_handlers(app)
+    errors: dict[str, Exception] = {
+        "not-found": EnrollCodeNotFound(),
+        "used": EnrollCodeUsed(),
+        "expired": EnrollCodeExpired(),
+        "refresh": InvalidRefresh(),
+        "owned": NotFound(),
+        "limited": RateLimited(retry_after=12),
+        "token": HTTPException(401, "invalid_token", headers={"WWW-Authenticate": 'Bearer error="invalid_token"'}),
+    }
+
+    @app.get("/raise/{name}")
+    async def raise_(name: str) -> None:
+        raise errors[name]
+
+    @app.post("/enroll")
+    async def enroll(body: EnrollRequest) -> None:
+        return None
+
+    return app
+
+
+async def _call(method: str, path: str, **kwargs: object) -> httpx.Response:
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=_app()), base_url="http://test") as client:
+        return await client.request(method, path, **kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("name", "status", "code"),
+    [
+        ("not-found", 404, "enroll_code_not_found"),
+        ("used", 409, "enroll_code_used"),
+        ("expired", 410, "enroll_code_expired"),
+        ("refresh", 401, "invalid_refresh"),
+        ("owned", 404, "not_found"),
+        ("limited", 429, "rate_limited"),
+        ("token", 401, "invalid_token"),
+    ],
+)
+async def test_f4_5_errors_are_problem_json_with_a_stable_code(name: str, status: int, code: str) -> None:
+    response = await _call("GET", f"/raise/{name}")
+    assert response.status_code == status
+    assert response.headers["content-type"] == PROBLEM_JSON
+    body = response.json()
+    assert (body["status"], body["code"], body["type"]) == (status, code, "about:blank")
+    assert body["title"]  # the HTTP reason phrase, e.g. "Conflict"
+
+
+async def test_f4_5_rate_limited_says_when_to_retry() -> None:
+    response = await _call("GET", "/raise/limited")
+    assert response.headers["Retry-After"] == "12"
+
+
+async def test_f4_5_invalid_token_keeps_the_bearer_challenge() -> None:
+    response = await _call("GET", "/raise/token")
+    assert response.headers["WWW-Authenticate"] == 'Bearer error="invalid_token"'
+
+
+async def test_f4_5_enroll_rejects_bad_input_422() -> None:
+    """422 problem+json listing *where* the input is wrong, never echoing it (it may be a code)."""
+    typed_code = "K7QM-2XPZ!"  # malformed, but close to a real pairing code: must not be echoed back
+    body = {"code": typed_code, "fingerprint_hash": "x", "agent_pubkey": "y", "hostname": "Laptop-An"}
+    response = await _call("POST", "/enroll", json=body)
+    assert response.status_code == 422
+    assert response.headers["content-type"] == PROBLEM_JSON
+    problem = response.json()
+    assert problem["code"] == "invalid_request"
+    assert {tuple(e["loc"]) for e in problem["errors"]} == {
+        ("body", "code"),
+        ("body", "fingerprint_hash"),
+        ("body", "agent_pubkey"),
+        ("body", "hostname"),
+    }
+    assert typed_code not in response.text and "Laptop-An" not in response.text
+
+
+async def test_f4_5_malformed_json_is_422_problem() -> None:
+    response = await _call("POST", "/enroll", content=b"{not json", headers={"content-type": "application/json"})
+    assert response.status_code == 422 and response.json()["code"] == "invalid_request"
