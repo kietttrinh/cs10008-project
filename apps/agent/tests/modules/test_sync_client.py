@@ -1,0 +1,462 @@
+"""Check the sync wire protocol and retry behavior. Owner: SV-Client · Task: T-014."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from datetime import UTC, datetime
+from pathlib import Path
+from uuid import UUID
+
+import httpx
+import pytest
+from devkit.dev_server import DevServerState, create_app
+from ogk_agent.modules.base import AgentContext
+from ogk_agent.modules.sync_client import HeartbeatStatus, SyncClient
+from ogk_agent.platform.fake.clock import FakeClock
+from ogk_agent.platform.fake.secrets import FakeSecretStore
+from ogk_agent.service.bus_messages import PolicyReceived, ServerContact, StatusChanged
+from ogk_agent.service.event_bus import EventBus
+from ogk_agent.service.sync_api import SyncApi
+from ogk_agent.service.sync_tls import PinMismatch
+from ogk_agent.store.outbox import Outbox
+from ogk_agent.store.tokens import RefreshUncertain, TokenStore
+from ogk_core.domain.clock import TrustedTime
+from ogk_core.domain.events import UsageEvent
+from ogk_core.protocol.messages import EventBatch, Heartbeat, SignedEnvelope
+
+DEVICE, CHILD, POLICY = (UUID(int=value) for value in (1, 2, 3))
+TIME = datetime(2026, 10, 27, tzinfo=UTC)
+ENVELOPE = SignedEnvelope(body={"version": 2}, kid="test", sig="signature")
+COMMAND = SignedEnvelope(body={"kind": "lock"}, kid="test", sig="signature")
+
+
+def answer(**fields: object) -> httpx.Response:
+    return httpx.Response(200, json={"server_time": TIME.isoformat(), "latest_policy_version": 1, **fields})
+
+
+@pytest.fixture
+def outbox(tmp_path: Path) -> Iterator[Outbox]:
+    # The fixture closes SQLite even if an assertion fails.
+    box = Outbox(tmp_path / "outbox.db")
+    try:
+        yield box
+    finally:
+        box.close()
+
+
+def api(client: httpx.AsyncClient) -> SyncApi:
+    secrets = FakeSecretStore()
+    secrets.save("refresh_token", b"initial")
+    return SyncApi(client, TokenStore(secrets))
+
+
+def http_client(handler: Callable[[httpx.Request], httpx.Response]) -> httpx.AsyncClient:
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.headers["X-OGK-Agent"] == "1.0"
+        if request.url.path == "/api/v1/token/refresh":
+            return token_response()
+        assert request.headers["Authorization"] == "Bearer first"
+        return handler(request)
+
+    return httpx.AsyncClient(
+        base_url="https://server.example.test/api/v1/",
+        transport=httpx.MockTransport(respond),
+        headers={"X-OGK-Agent": "1.0"},
+    )
+
+
+def token_response(access: str = "first", refresh: str = "next") -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={"access_token": access, "refresh_token": refresh, "access_expires_in": 60, "refresh_expires_in": 600},
+    )
+
+
+async def ignore_command(envelope: SignedEnvelope) -> None:
+    pass
+
+
+def module(
+    tmp_path: Path,
+    api: SyncApi,
+    outbox: Outbox,
+    *,
+    command_down: Callable[[], bool] = lambda: False,
+    handle_command: Callable[[SignedEnvelope], Awaitable[None]] = ignore_command,
+    status: Callable[[], HeartbeatStatus] = lambda: HeartbeatStatus("ACTIVE", 42, {"games": 20}, 1),
+    sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
+) -> SyncClient:
+    clock = FakeClock(TIME)
+    ctx = AgentContext(clock, TrustedTime(clock), tmp_path)
+    return SyncClient(
+        EventBus(),
+        ctx,
+        api,
+        outbox,
+        device_id=DEVICE,
+        agent_version="1.0",
+        status=status,
+        command_down=command_down,
+        handle_command=handle_command,
+        sleep=sleep,
+        uniform=lambda low, high: low,
+    )
+
+
+async def test_f4_6_heartbeat_bounded_flags_contact_and_policy(tmp_path: Path, outbox: Outbox) -> None:
+    paths: list[str] = []
+    commands: list[SignedEnvelope] = []
+    events: list[object] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path.endswith("/policy"):
+            assert request.headers["If-None-Match"] == '"v1"'
+            return httpx.Response(200, json=ENVELOPE.model_dump(mode="json"))
+        body = Heartbeat.model_validate_json(request.content)
+        assert len(request.content) <= 2048
+        assert (body.device_id, body.state, body.used_today_sec, body.outbox_len) == (DEVICE, "ACTIVE", 42, 0)
+        assert body.flags == ["clock_tamper", "tray_unavailable"]
+        assert 0 < len(body.budget_used) < 400
+        return answer(
+            latest_policy_version=2, pending_commands=[COMMAND.model_dump(mode="json")], next_heartbeat_sec=72
+        )
+
+    async def handle(command: SignedEnvelope) -> None:
+        commands.append(command)
+
+    async def collect(event: object) -> None:
+        events.append(event)
+
+    async with http_client(respond) as client:
+        sync = module(
+            tmp_path,
+            api(client),
+            outbox,
+            handle_command=handle,
+            status=lambda: HeartbeatStatus("ACTIVE", 42, {f"category_{i:03d}": i for i in range(400)}, 1),
+        )
+        sync.bus.subscribe(ServerContact, collect)
+        sync.bus.subscribe(PolicyReceived, collect)
+        await sync.bus.publish(StatusChanged(frozenset({"clock_tamper", "tray_unavailable", "other"}), None))
+        assert await sync.sync_once() == 72
+    assert paths == ["/api/v1/heartbeat", "/api/v1/policy"]
+    assert events == [ServerContact(TIME), PolicyReceived(ENVELOPE, "server")]
+    assert commands == [COMMAND]
+
+
+@pytest.mark.parametrize(
+    ("hint", "down", "delay"), [(None, False, 50), (15, True, 10), (1, False, 10), (500, False, 300)]
+)
+async def test_f4_6_heartbeat_interval_jitter(
+    tmp_path: Path, outbox: Outbox, hint: int | None, down: bool, delay: int
+) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.path.endswith("/heartbeat")
+        return answer() if hint is None else answer(next_heartbeat_sec=hint)
+
+    async with http_client(respond) as client:
+        sync = module(tmp_path, api(client), outbox, command_down=lambda: down)
+        assert await sync.sync_once() == delay
+
+
+async def test_f4_6_304_no_policy_event(tmp_path: Path, outbox: Outbox) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/v1/policy"
+        assert request.headers["If-None-Match"] == '"v1"'
+        return httpx.Response(304)
+
+    async with http_client(respond) as client:
+        sync = module(tmp_path, api(client), outbox)
+
+        async def unexpected(event: object) -> None:
+            pytest.fail("304 must not publish a policy")
+
+        sync.bus.subscribe(PolicyReceived, unexpected)
+        await sync.fetch_policy()
+
+
+def event(value: int) -> UsageEvent:
+    return UsageEvent(
+        eid=UUID(int=value),
+        ts=TIME,
+        device_id=DEVICE,
+        child_id=CHILD,
+        type="locked",
+        subject="quota",
+        duration_sec=0,
+        policy_id=POLICY,
+    )
+
+
+async def test_f4_6_offline_sync_no_duplicates(tmp_path: Path, outbox: Outbox) -> None:
+    for value in range(501):
+        outbox.add(event(value))
+    seen: set[str] = set()
+    batches: list[list[str]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/heartbeat"):
+            return answer()
+        assert request.url.path == "/api/v1/events:batch"
+        ids = [str(entry.eid) for entry in EventBatch.model_validate_json(request.content).events]
+        batches.append(ids)
+        accepted, duplicate = [eid for eid in ids if eid not in seen], [eid for eid in ids if eid in seen]
+        seen.update(ids)
+        if len(batches) == 1:
+            # The server saved the rows but the connection died before the agent saw its answer.
+            raise httpx.ReadError("connection_lost")
+        return httpx.Response(200, json={"accepted": accepted, "duplicate": duplicate})
+
+    async with http_client(respond) as client:
+        sync = module(tmp_path, api(client), outbox)
+        with pytest.raises(httpx.ReadError):
+            await sync.sync_once()
+        assert outbox.count() == 501
+        await sync.sync_once()
+    assert list(map(len, batches)) == [500, 500, 1]
+    assert batches[0] == batches[1]
+    assert len(seen) == 501
+    assert outbox.count() == 0
+
+
+async def test_f4_6_only_acknowledged_ids_in_the_sent_batch_are_deleted(tmp_path: Path, outbox: Outbox) -> None:
+    for value in range(501):
+        outbox.add(event(value))
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/heartbeat"):
+            return answer()
+        return httpx.Response(200, json={"accepted": [str(UUID(int=0)), str(UUID(int=500))], "duplicate": []})
+
+    async with http_client(respond) as client:
+        await module(tmp_path, api(client), outbox).sync_once()
+    assert outbox.count() == 500
+    assert outbox.batch()[-1].eid == UUID(int=500)
+
+
+def unauthorized_client(secrets: FakeSecretStore, requests: list[str]) -> httpx.AsyncClient:
+    def respond(request: httpx.Request) -> httpx.Response:
+        assert request.headers["X-OGK-Agent"] == "1.0"
+        if request.url.path.endswith("/token/refresh"):
+            presented = json.loads(request.content)["refresh_token"]
+            requests.append(presented)
+            return (
+                token_response("first_access_secret", "rotated_refresh_secret")
+                if presented == "first_refresh_secret"
+                else token_response("second_access_secret", "saved_refresh_secret")
+            )
+        access = request.headers["Authorization"]
+        requests.append(access)
+        assert secrets.load("refresh_token") == (
+            b"rotated_refresh_secret" if access == "Bearer first_access_secret" else b"saved_refresh_secret"
+        )
+        return httpx.Response(401, content=b"third_secret")
+
+    return httpx.AsyncClient(
+        base_url="https://server.example.test/api/v1/",
+        transport=httpx.MockTransport(respond),
+        headers={"X-OGK-Agent": "1.0"},
+    )
+
+
+async def test_f5_refresh_token_never_logged_or_retried_after_second_401(
+    tmp_path: Path, outbox: Outbox, caplog: pytest.LogCaptureFixture
+) -> None:
+    secrets = FakeSecretStore()
+    secrets.save("refresh_token", b"first_refresh_secret")
+    requests: list[str] = []
+
+    parked: asyncio.Queue[float] = asyncio.Queue()
+
+    async def sleep(delay: float) -> None:
+        parked.put_nowait(delay)
+        await asyncio.Future[None]()
+
+    async with unauthorized_client(secrets, requests) as client:
+        sync = module(tmp_path, SyncApi(client, TokenStore(secrets)), outbox, sleep=sleep)
+        await sync.start()
+        try:
+            await asyncio.wait_for(parked.get(), 2)
+            assert (await sync.health()).code == "sync_unauthorized"
+        finally:
+            await sync.stop()
+
+    assert requests == [
+        "first_refresh_secret",
+        "Bearer first_access_secret",
+        "rotated_refresh_secret",
+        "Bearer second_access_secret",
+    ]
+    assert "secret" not in caplog.text
+
+
+async def test_f5_pin_failure_backs_off_and_reports_flag_on_recovery(tmp_path: Path, outbox: Outbox) -> None:
+    calls = 0
+    delays: list[float] = []
+    advanced: asyncio.Queue[None] = asyncio.Queue()
+    waiting: asyncio.Queue[None] = asyncio.Queue()
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise PinMismatch("tls_pin_mismatch")
+        assert Heartbeat.model_validate_json(request.content).flags == ["tls_pin_mismatch"]
+        return answer()
+
+    async def sleep(delay: float) -> None:
+        delays.append(delay)
+        waiting.put_nowait(None)
+        await advanced.get()
+
+    async with http_client(respond) as client:
+        sync = module(tmp_path, api(client), outbox, sleep=sleep)
+        await sync.start()
+        try:
+            await asyncio.wait_for(waiting.get(), 2)
+            assert (await sync.health()).code == "tls_pin_mismatch"
+            advanced.put_nowait(None)
+            await asyncio.wait_for(waiting.get(), 2)
+            assert (await sync.health()).code == "ok"
+        finally:
+            await sync.stop()
+    assert delays == [1, 10]
+
+
+class OversizeBody(httpx.AsyncByteStream):
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield b"x" * (1024 * 1024)
+        pytest.fail("reading continued after the heartbeat size limit")
+
+
+async def test_f4_6_oversize_response_backs_off_without_contact(tmp_path: Path, outbox: Outbox) -> None:
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=OversizeBody())
+
+    parked: asyncio.Queue[float] = asyncio.Queue()
+
+    async def sleep(delay: float) -> None:
+        parked.put_nowait(delay)
+        await asyncio.Future[None]()
+
+    async with http_client(respond) as client:
+        sync = module(tmp_path, api(client), outbox, sleep=sleep)
+
+        async def unexpected(event: object) -> None:
+            pytest.fail("an oversized response must not publish contact")
+
+        sync.bus.subscribe(ServerContact, unexpected)
+        await sync.start()
+        try:
+            assert await asyncio.wait_for(parked.get(), 2) == 1
+            assert (await sync.health()).code == "sync_offline"
+        finally:
+            await sync.stop()
+
+
+async def test_f4_6_channel_loss_interrupts_a_long_heartbeat_wait(tmp_path: Path, outbox: Outbox) -> None:
+    down = False
+    heartbeats = 0
+    delays: asyncio.Queue[float] = asyncio.Queue()
+    proceed: asyncio.Queue[None] = asyncio.Queue()
+
+    async def sleep(delay: float) -> None:
+        delays.put_nowait(delay)
+        await proceed.get()
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        nonlocal heartbeats
+        heartbeats += 1
+        return answer(next_heartbeat_sec=300)
+
+    async with http_client(respond) as client:
+        sync = module(tmp_path, api(client), outbox, command_down=lambda: down, sleep=sleep)
+        await sync.start()
+        try:
+            assert await asyncio.wait_for(delays.get(), 2) == 10
+            assert heartbeats == 1
+            down = True
+            proceed.put_nowait(None)
+            assert await asyncio.wait_for(delays.get(), 2) == 10
+            assert heartbeats == 2
+        finally:
+            await sync.stop()
+
+
+async def test_f5_refresh_response_lost_does_not_replay_rotated_secret() -> None:
+    secrets = FakeSecretStore()
+    secrets.save("refresh_token", b"first")
+    presented: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        secret = json.loads(request.content)["refresh_token"]
+        presented.append(secret)
+        if secret == "first":  # pragma: allowlist secret
+            raise httpx.ReadError("refresh_response_lost")
+        return token_response()
+
+    async with httpx.AsyncClient(
+        base_url="https://server.example.test/api/v1/", transport=httpx.MockTransport(respond)
+    ) as client:
+        sync_api = SyncApi(client, TokenStore(secrets))
+        for _ in range(2):
+            with pytest.raises(RefreshUncertain, match=r"^refresh_outcome_unknown$"):
+                await sync_api.access()
+        secrets.save("refresh_token", b"replacement")
+        assert (await sync_api.access()).value == "first"
+    assert presented == ["first", "replacement"]
+
+
+async def test_f5_connect_error_before_refresh_can_be_retried() -> None:
+    presented: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        presented.append(json.loads(request.content)["refresh_token"])
+        if len(presented) == 1:
+            raise httpx.ConnectError("no_connection")
+        return token_response()
+
+    async with httpx.AsyncClient(
+        base_url="https://server.example.test/api/v1/", transport=httpx.MockTransport(respond)
+    ) as client:
+        sync_api = api(client)
+        with pytest.raises(httpx.ConnectError):
+            await sync_api.access()
+        assert (await sync_api.access()).value == "first"
+    assert presented == ["initial", "initial"]
+
+
+async def test_f4_6_sync_matches_dev_server_wire_contract(tmp_path: Path, outbox: Outbox) -> None:
+    state = DevServerState()
+    _, refresh = state.register_device(DEVICE, CHILD)
+    policy = state.publish_policy({"version": 2})
+    command = state.issue_command(DEVICE, "lock")
+    secrets = FakeSecretStore()
+    secrets.save("refresh_token", refresh.encode("utf-8"))
+    outbox.add(event(9))
+    received: list[PolicyReceived] = []
+    commands: list[SignedEnvelope] = []
+
+    async def record_policy(policy: PolicyReceived) -> None:
+        received.append(policy)
+
+    async def record_command(envelope: SignedEnvelope) -> None:
+        commands.append(envelope)
+
+    async with httpx.AsyncClient(
+        base_url="https://server.example.test/api/v1/",
+        transport=httpx.ASGITransport(app=create_app(state)),
+        headers={"X-OGK-Agent": "1.0"},
+    ) as client:
+        sync = module(tmp_path, SyncApi(client, TokenStore(secrets)), outbox, handle_command=record_command)
+        sync.bus.subscribe(PolicyReceived, record_policy)
+        assert await sync.sync_once() == 55
+
+    assert list(state.seen_events) == [UUID(int=9)]
+    assert outbox.count() == 0
+    assert commands == [command]
+    assert received == [PolicyReceived(policy, "server")]
+    assert secrets.load("refresh_token") != refresh.encode("utf-8")

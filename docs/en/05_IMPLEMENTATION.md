@@ -1,4 +1,4 @@
-<!-- source: docs/05_IMPLEMENTATION.md sha256: 2468ab4c38a0f1a3f1004a8acbf2f8812b4f6ecdf8d44a5e6afd7880c577c2d6 — update this file whenever the source changes -->
+<!-- source: docs/05_IMPLEMENTATION.md sha256: eebbe155e12ed4cb62a7f2509431ce7cf4a0aeb9326299df638aa9aee44f56a6 — update this file whenever the source changes -->
 # 05 — Detailed implementation guide
 
 > From a blank machine to the demo. Each step has concrete commands, skeleton code and a "Definition of Done". The core has been moved into `packages/` and `apps/` and **its tests already pass** (the originals are still kept in [`reference/`](../../reference/)) (pytest, Linux) for the core: domain (schedule, time counting, clock-tamper protection), DnsGuard (UDP+TCP, pipeline, SafeSearch, cache) and server (idempotent ingest, anti-IDOR, command signing, WebSocket). The parts that call Windows APIs (service, WMI, DPAPI, firewall, tray) are skeletons that **must be tried out on Windows** during implementation.
@@ -501,68 +501,30 @@ reg add "HKLM\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS" /v Enabled /t REG_
 
 > ⚠ Windows Firewall: **Block wins over Allow** when both match (except for "override block rules", which only works with IPsec). So you **cannot** write "Allow the service + Block everything else" with 2 ordinary rules. The script above is the simple approach (blocking per program). The comprehensive approach is WFP directly (own sub-layer, a high-weight PERMIT filter for `FWPM_CONDITION_ALE_APP_ID = ogk-service.exe`, a low-weight BLOCK filter for ports 53/853) — bonus points if achieved. See [03 §8.6](03_NETWORK_ANALYSIS.md). The team must **verify on the VM** with `nslookup example.com 8.8.8.8` (must fail) and that DnsGuard can still query upstream. Record the result in the report.
 
-### 4.7 SyncClient — httpx keep-alive, HTTP/2, CA pinning
+### 4.7 SyncClient — httpx keep-alive, HTTP/2, CA and SPKI pinning
 
-```python
-def make_client(s: Settings) -> httpx.AsyncClient:
-    ctx = ssl.create_default_context(cafile=s.ca_path)  # trust ONLY the OGK CA (CA pinning)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    if s.dev and (p := os.getenv("SSLKEYLOGFILE")):
-        ctx.keylog_filename = p  # Wireshark lab — disabled in release
-    return httpx.AsyncClient(
-        base_url=f"https://{s.server_host}",
-        http2=True,
-        verify=ctx,
-        timeout=httpx.Timeout(connect=5, read=10, write=10, pool=5),
-        limits=httpx.Limits(max_connections=2, max_keepalive_connections=1, keepalive_expiry=300),
-        headers={"X-OGK-Agent": __version__},
-        event_hooks={"response": [check_leaf_spki(s.spki_pins)] if s.spki_pins else []},
-    )
+`make_client()` creates a direct HTTPX client for `/api/v1/`, reuses connections, and uses HTTP/2 when
+the server supports it. The client ignores environment proxies and disables redirects. `make_tls_context()`
+loads only the CA from `ca_file`, requires TLS 1.2 or newer, and checks the server hostname. Plain HTTP
+is available for loopback development when `allow_insecure_dev` is enabled.
 
+HTTPX waits for the TLS handshake to complete before it writes a request. The TLS object checks the
+SHA-256 digest of the server certificate's SPKI against `spki_pins` during that handshake. A mismatch
+raises `tls_pin_mismatch`, and the transport closes the connection before it writes any HTTP data.
+An HTTPX response hook runs after the request has been sent, which is too late to protect the token.
+The asynchronous WebSocket channel can reuse `make_tls_context()` to check the pin before its upgrade request.
 
-def check_leaf_spki(pins: set[str]):
-    async def hook(resp: httpx.Response) -> None:
-        stream = resp.extensions.get("network_stream")
-        ssl_obj = stream.get_extra_info("ssl_object") if stream else None
-        if ssl_obj is None:
-            return
-        der = ssl_obj.getpeercert(binary_form=True)
-        spki = (
-            x509.load_der_x509_certificate(der)
-            .public_key()
-            .public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
-        )
-        if base64.b64encode(hashlib.sha256(spki).digest()).decode() not in pins:
-            raise PinMismatch()  # supervisor → offline mode + flag
+Each heartbeat is limited to 2 KiB. It runs every 50–60 seconds by default and every 10 seconds when
+the command channel is down. Server-provided intervals are clamped to 10–300 seconds. An accepted
+heartbeat publishes `ServerContact`. When a newer policy is available, the client sends the active
+version in `If-None-Match` and publishes `PolicyReceived` for a 200 response. The client passes pending
+commands to the command handler and sends at most 500 events per batch. It deletes only IDs from that
+batch that the server reports as `accepted` or `duplicate`.
 
-    return hook
-```
-
-Heartbeat loop:
-
-```python
-async def heartbeat_loop(self) -> None:
-    while True:
-        try:
-            r = await self.api.post("/api/v1/heartbeat", json=self.status().model_dump(mode="json"))
-            if r.status_code == 401:
-                await self.refresh_tokens()
-                continue
-            r.raise_for_status()
-            hb = HeartbeatResponse.model_validate(r.json())
-            self.trusted_time.sync(hb.server_time)
-            if hb.latest_policy_version != self.policy.version:
-                await self.fetch_policy()  # GET /policy + If-None-Match
-            for cmd in hb.pending_commands:
-                await self.bus.publish(CommandReceived(cmd))
-            await self.flush_outbox()
-            self.fails = 0
-        except (httpx.TransportError, httpx.HTTPStatusError) as e:
-            self.fails += 1
-            log.warning("heartbeat_failed", err=type(e).__name__)
-        interval = 10 if not self.ws_connected else random.uniform(50, 60)
-        await asyncio.sleep(interval if self.fails == 0 else backoff(self.fails, cap=60))
-```
+`SyncApi` bounds response size. `TokenStore` keeps the access token in memory. Requests that receive a
+401 for the same access token share one refresh. The store saves the new refresh token through
+`SecretStore` before the new access token becomes available. If the retried request also returns 401,
+the client reports `sync_unauthorized` and backs off.
 
 ### 4.8 CommandChannel — WebSocket
 

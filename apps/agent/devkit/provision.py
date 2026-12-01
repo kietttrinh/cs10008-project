@@ -92,7 +92,7 @@ def _format_config_toml(
         f"server_url = {json.dumps(server_url)}",
         f"device_id = {json.dumps(str(device_id))}",
         f"child_id = {json.dumps(str(child_id))}",
-        f"ca_file = {json.dumps(str(ca_file))}",
+        f"ca_file = {json.dumps(str(ca_file.absolute()))}",
         f"spki_pins = [{pins_toml}]",
     ]
     return "\n".join(lines) + "\n"

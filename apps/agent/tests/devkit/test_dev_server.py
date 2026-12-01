@@ -302,3 +302,18 @@ def test_f4_6_provision_uses_injected_secret_store(tmp_path: Path) -> None:
 
     assert injected.load("refresh_token") is not None
     assert not (data_dir / "secrets" / "refresh_token").exists()
+
+
+def test_f5_provision_resolves_relative_ca_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    bundle = generate_dev_ca(Path("ca"))
+    result = provision_device(
+        data_dir=tmp_path / "agent",
+        state_file=tmp_path / "server.json",
+        server_url="https://127.0.0.1",
+        ca_file=bundle.ca_pem,
+        spki_pins=[bundle.pin],
+        secret_store=FakeSecretStore(),
+    )
+    config = tomllib.loads(result.config_path.read_text(encoding="utf-8"))
+    assert config["ca_file"] == str(tmp_path / bundle.ca_pem)
