@@ -1,4 +1,4 @@
-"""Async database access: SQLite pragmas, session behaviour and the FastAPI session dependency.
+"""Async database access: SQLite pragmas and session behaviour (requests go through get_uow).
 
 Owner: SV-Server · Task: T-011
 """
@@ -7,14 +7,11 @@ from __future__ import annotations
 
 import uuid
 
-import httpx
 import pytest
-from fastapi import Depends, FastAPI
-from ogk_server.infra.db import Database, get_session
+from ogk_server.infra.db import Database
 from ogk_server.infra.models import Device, Parent
-from sqlalchemy import func, select, text
+from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession
 
 # The `db` fixture (fresh SQLite file with every table) comes from tests/conftest.py.
 
@@ -57,40 +54,3 @@ async def test_objects_stay_readable_after_commit(db: Database) -> None:
             session.add(parent)
         assert isinstance(parent.id, uuid.UUID)
         assert parent.email_hash == "a" * 64
-
-
-# --- get_session (FastAPI dependency) --------------------------------------------------------
-
-
-def _app(db: Database) -> FastAPI:
-    app = FastAPI()
-    app.state.db = db
-
-    @app.get("/one")
-    async def one(session: AsyncSession = Depends(get_session)) -> int:  # noqa: B008 (FastAPI idiom)
-        return int((await session.execute(text("SELECT 1"))).scalar_one())
-
-    @app.post("/forget-to-commit")
-    async def forget(session: AsyncSession = Depends(get_session)) -> None:  # noqa: B008
-        session.add(_parent())
-        await session.flush()
-
-    return app
-
-
-async def _call(db: Database, method: str, path: str) -> httpx.Response:
-    transport = httpx.ASGITransport(app=_app(db))
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        return await client.request(method, path)
-
-
-async def test_get_session_gives_a_working_session(db: Database) -> None:
-    response = await _call(db, "GET", "/one")
-    assert response.status_code == 200 and response.json() == 1
-
-
-async def test_get_session_rolls_back_what_was_not_committed(db: Database) -> None:
-    """Use cases commit explicitly (one transaction each); anything else is discarded at the end."""
-    assert (await _call(db, "POST", "/forget-to-commit")).status_code == 200
-    async with db.sessions() as session:
-        assert (await session.execute(select(func.count()).select_from(Parent))).scalar_one() == 0

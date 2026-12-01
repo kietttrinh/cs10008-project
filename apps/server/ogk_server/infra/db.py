@@ -1,10 +1,9 @@
-"""Async database access: one engine + session factory per process, and the FastAPI dependency.
+"""Async database access: one engine + session factory per process.
 
 SQLite (lab) runs with ``foreign_keys=ON`` and WAL on every connection
 (``enable_sqlite_foreign_keys``); switching to PostgreSQL only changes ``OGK_DATABASE_URL``.
-Sessions never commit on their own: each use case opens exactly one transaction
-(``async with session.begin():``) so related writes (e.g. device + tokens + audit) land together
-or not at all. Anything left uncommitted when the request ends is rolled back.
+Requests reach the database only through the Unit of Work (``infra/uow.get_uow``): each use case
+is one transaction, so related writes (e.g. device + tokens + audit) land together or not at all.
 
 SQLite transactions start with ``BEGIN IMMEDIATE`` (spec T-011 §8): the write lock is taken when
 the transaction begins, so concurrent requests queue up (``timeout`` = 5 s busy wait) instead
@@ -16,12 +15,10 @@ Owner: SV-Server · Task: T-011
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
 from typing import Any
 
-from fastapi import Request
 from sqlalchemy import Connection, event
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
 from ogk_server.infra.models import enable_sqlite_foreign_keys
 
@@ -53,10 +50,3 @@ def _begin_immediate_on_sqlite(engine: AsyncEngine) -> None:
     @event.listens_for(engine.sync_engine, "begin")
     def _begin_immediate(connection: Connection) -> None:
         connection.exec_driver_sql("BEGIN IMMEDIATE")
-
-
-async def get_session(request: Request) -> AsyncIterator[AsyncSession]:
-    """FastAPI dependency: one session per request, closed (and rolled back if open) at the end."""
-    database: Database = request.app.state.db
-    async with database.sessions() as session:
-        yield session
