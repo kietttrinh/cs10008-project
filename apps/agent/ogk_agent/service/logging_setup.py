@@ -43,6 +43,15 @@ DENYLIST_KEYS: frozenset[str] = frozenset(
         "api_key",
         "exc_info",
         "stack_info",
+        "name",
+        "host",
+        "hostname",
+        "app",
+        "file",
+        "sha256",
+        "display",
+        "set_by",
+        "set_by_display",
     }
 )
 

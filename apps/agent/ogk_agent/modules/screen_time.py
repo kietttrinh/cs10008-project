@@ -107,6 +107,7 @@ class ScreenTimeMeter(Module):
         self._last_policy_error: str | None = None
         self._day = self.ctx.trusted_time.now().astimezone(UTC).date()
         self._day_known = False
+        self._day_correction_due = False  # a corrected clock arrived before the policy did
         self._awaiting_restore_quota = False
         self._meter = UsageMeter(self.ctx.trusted_time, _NO_QUOTA, today=lambda: self._day)
         self._budgets = CategoryBudgets()
@@ -482,6 +483,9 @@ class ScreenTimeMeter(Module):
         old_exhausted = self._budgets.exhausted()
         self._budgets = self._budgets.with_limits(policy.budgets)
         self._policy = policy
+        corrected = self._day_correction_due
+        if corrected:
+            self._correct_accounting_day(self.ctx.trusted_time.now())
         self._meter.quota = self._quota_for_day()
         if self._awaiting_restore_quota:
             # Apply the saved progress to this quota. Only a verified policy (version > 0) ends the
@@ -493,6 +497,8 @@ class ScreenTimeMeter(Module):
         elif self._meter.remaining() > 0 and self._meter.phase in (Phase.GRACE, Phase.LOCKED):
             self._meter.add_minutes(0)
             self._grace_sent = False
+        if corrected:
+            self._save()  # a module restart must not read the old, future day back
         exhausted = self._budgets.exhausted()
         await self._set_policy_error(None)
         if exhausted != old_exhausted:
@@ -561,7 +567,32 @@ class ScreenTimeMeter(Module):
         return
 
     async def _on_server_contact(self, event: ServerContact) -> None:
-        if event.server_time.utcoffset() is not None:
-            self.ctx.trusted_time.sync(event.server_time)
-            self._last_contact_mono = self.ctx.clock.monotonic()
-            self._last_server_time = event.server_time
+        if event.server_time.utcoffset() is None:
+            return
+        server_time = event.server_time.astimezone(UTC)
+        trusted = self.ctx.trusted_time
+        before = trusted.now().astimezone(UTC)
+        if not trusted.sync(server_time):
+            return
+        self._last_contact_mono = self.ctx.clock.monotonic()
+        self._last_server_time = server_time
+        moved_back = (before - trusted.now().astimezone(UTC)).total_seconds()
+        if moved_back > trusted.TAMPER_THRESHOLD:
+            self._correct_accounting_day(server_time)
+        if moved_back > 0:
+            self._save()
+
+    def _correct_accounting_day(self, server_time: datetime) -> None:
+        """Move usage to the earlier server day so the next midnight can reset it.
+
+        Which day it is depends on the policy's time zone. Without a policy the correction
+        waits: guessing with UTC could pick yesterday and then grant a second daily reset.
+        """
+        policy = self._policy
+        self._day_correction_due = policy is None
+        if policy is None:
+            return
+        server_day = policy.local(server_time).date()
+        if server_day < self._day:
+            self._day = server_day
+            self._meter.correct_day(server_day, self._quota_for_day())

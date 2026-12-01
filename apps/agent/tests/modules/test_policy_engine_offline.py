@@ -7,12 +7,14 @@ import asyncio
 from datetime import timedelta
 from pathlib import Path
 
+import pytest
+from ogk_agent.platform.fake.clock import FakeClock
 from ogk_agent.service.bus_messages import OfflineModeChanged, ServerContact
 from ogk_agent.service.event_bus import EventBus
 from ogk_core.domain.offline import NORMAL_RULES, EffectiveRules
 from structlog.testing import capture_logs
 
-from apps.agent.tests.modules.test_policy_engine import EngineSetup
+from apps.agent.tests.modules.test_policy_engine import EngineSetup, policy_body
 
 DAY = 86400
 DEGRADED = EffectiveRules("degraded_safe", content_filtering=True, quota_enforced=False, schedule_enforced="night_only")
@@ -69,6 +71,50 @@ async def test_f4_7_contact_restores_normal(tmp_path: Path) -> None:
         assert setup.engine.effective_rules() == NORMAL_RULES
         assert setup.engine.offline_mode == "normal"
         assert modes == ["degraded_safe", "normal"]
+
+
+@pytest.mark.parametrize("seconds_older", [0, 1])
+async def test_stale_contact_does_not_postpone_degraded_mode(tmp_path: Path, seconds_older: int) -> None:
+    setup = EngineSetup(tmp_path / "policy.json")
+    modes = record_modes(setup.bus)
+    async with setup.running():
+        await setup.receive(setup.envelope())
+        contact_time = setup.clock.wall()
+        await setup.bus.publish(ServerContact(contact_time))
+        setup.clock.advance(7 * DAY)
+        await setup.bus.publish(ServerContact(contact_time - timedelta(seconds=seconds_older)))
+        setup.clock.advance(1)
+        await setup.engine.refresh_offline()
+
+        assert setup.engine.effective_rules() == DEGRADED
+        assert modes == ["degraded_safe"]
+
+
+@pytest.mark.parametrize("sync_first", [False, True])
+async def test_f4_7_forward_clock_heartbeat_restores_full_policy(tmp_path: Path, sync_first: bool) -> None:
+    server_time = FakeClock().wall()
+    setup = EngineSetup(tmp_path / "policy.json", start=server_time + timedelta(days=9))
+    expires = server_time + timedelta(days=1)
+    async with setup.running():
+        await setup.receive(setup.envelope(**policy_body(expires)))
+        assert setup.engine.effective_rules() == DEGRADED
+
+        if sync_first:
+            setup.ctx.trusted_time.sync(server_time)
+        await setup.bus.publish(ServerContact(server_time))
+        assert setup.engine.effective_rules() == NORMAL_RULES
+        if not sync_first:
+            setup.ctx.trusted_time.sync(server_time)
+
+        setup.clock.advance(2 * DAY)
+        await setup.bus.publish(ServerContact(server_time + timedelta(days=2)))
+        setup.ctx.trusted_time.sync(server_time + timedelta(days=2))
+        setup.clock.advance(7 * DAY)
+        await setup.engine.refresh_offline()
+        assert setup.engine.effective_rules() == NORMAL_RULES
+        setup.clock.advance(1)
+        await setup.engine.refresh_offline()
+        assert setup.engine.effective_rules() == DEGRADED
 
 
 async def test_f4_7_standalone_uses_expires_at_only(tmp_path: Path) -> None:
