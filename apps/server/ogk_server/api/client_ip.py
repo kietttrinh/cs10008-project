@@ -41,7 +41,7 @@ def real_client_ip(peer: str | None, x_forwarded_for: str | None, trusted_proxie
     return peer
 
 
-def client_ip(request: Request) -> str:
+async def client_ip(request: Request) -> str:
     """FastAPI dependency using ``app.state.trusted_proxies`` (``Settings.trusted_proxies``)."""
     peer = request.client.host if request.client else None
     return real_client_ip(peer, request.headers.get("x-forwarded-for"), request.app.state.trusted_proxies)

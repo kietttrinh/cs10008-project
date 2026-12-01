@@ -5,7 +5,9 @@ Owner: SV-Server · Task: T-011
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import inspect
 import uuid
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
@@ -13,7 +15,9 @@ from typing import TYPE_CHECKING, Any
 import httpx
 import pytest
 from fastapi import FastAPI
+from ogk_server.api.client_ip import client_ip
 from ogk_server.api.problems import PROBLEM_JSON
+from ogk_server.api.v1.agent import enroll_rate_limit
 from ogk_server.application.enroll import IssueEnrollCode
 from ogk_server.application.ports import Actor
 from ogk_server.infra.clock import FixedClock
@@ -208,3 +212,15 @@ async def test_readyz_is_503_before_startup(settings: Settings) -> None:
     """02 §9: not ready until the keys are loaded and the database answers."""
     _assert_problem(await _get(create_app(settings), "/readyz"), 503, "not_ready")
     assert (await _get(create_app(settings), "/healthz")).status_code == 200  # alive anyway
+
+
+async def test_f4_5_parallel_burst_cannot_exceed_the_limit(app: FastAPI) -> None:
+    """20 requests at once from one IP: exactly 5 get through (the bucket is never raced)."""
+    responses = await asyncio.gather(*(_post(app, _body("K7QM-2XPA")) for _ in range(20)))
+    assert sorted(r.status_code for r in responses) == [404] * 5 + [429] * 15
+
+
+def test_f4_5_rate_limit_dependencies_run_on_the_event_loop() -> None:
+    """A sync dependency would run in FastAPI's threadpool, where the token bucket's dict is not safe."""
+    assert inspect.iscoroutinefunction(enroll_rate_limit)
+    assert inspect.iscoroutinefunction(client_ip)

@@ -25,8 +25,12 @@ router = APIRouter()
 log = structlog.get_logger(__name__)
 
 
-def enroll_rate_limit(request: Request, ip: str = Depends(client_ip)) -> None:
-    """5 pairing attempts per minute per client IP (04 §5.2); counts malformed requests too."""
+async def enroll_rate_limit(request: Request, ip: str = Depends(client_ip)) -> None:
+    """5 pairing attempts per minute per client IP (04 §5.2); counts malformed requests too.
+
+    ``async`` on purpose: FastAPI runs plain ``def`` dependencies in a threadpool, where the token
+    bucket (a dict, no lock) could be raced. On the event loop ``acquire`` runs atomically.
+    """
     wait = request.app.state.enroll_limiter.acquire(ip)
     if wait:
         raise RateLimited(retry_after=wait)
