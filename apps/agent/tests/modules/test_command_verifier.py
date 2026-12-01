@@ -32,9 +32,11 @@ KINDS = frozenset({"lock", "unlock", "add_minutes", "refresh_policy", "purge"})
 class Rig:
     """One verifier with a fake clock and a real seen store in a temp folder."""
 
-    def __init__(self, folder: Path) -> None:
+    def __init__(self, folder: Path, *, synced: bool = True) -> None:
         self.clock = FakeClock()
         self.trusted = TrustedTime(self.clock)
+        if synced:
+            self.trusted.sync(self.clock.wall())
         self.seen = SeenCommands(folder / "seen_commands.json", self.trusted.now)
         self.verifier = CommandVerifier(
             {KID: SK.public_key()},
@@ -162,6 +164,17 @@ def test_f4_2_args_refused_for_kinds_without_args(rig: Rig, kind: str) -> None:
 
 def test_f4_2_command_wrong_device_ignored(rig: Rig) -> None:
     assert rig.check(rig.body(device_id=OTHER_DEVICE)) == CommandRejected("wrong_device")
+
+
+def test_f4_2_command_refused_before_server_time_is_known(tmp_path: Path) -> None:
+    """Before the first server sync, a rolled-back PC clock must not let commands pass."""
+    rig = Rig(tmp_path, synced=False)
+    valid = rig.body()
+    # Signature, shape and device checks still run before the time check.
+    assert rig.check(rig.body(device_id=OTHER_DEVICE)) == CommandRejected("wrong_device")
+    assert rig.check(valid) == CommandRejected("time_unknown", cmd_id=CMD, report=False)
+    rig.trusted.sync(rig.clock.wall())
+    assert isinstance(rig.check(valid), CommandAccepted)
 
 
 @pytest.mark.parametrize("late_by", [timedelta(0), timedelta(seconds=1), timedelta(days=30)])

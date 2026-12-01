@@ -6,6 +6,7 @@ Owner: SV-Client · Task: T-045
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterator, Callable
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -47,6 +48,7 @@ class Acks:
         self.attempts = 0
         self.failures = 0
         self.hang = False
+        self.delivered = asyncio.Event()  # set once an acknowledgement went through
 
     async def __call__(self, cmd_id: str, result: str, code: str) -> None:
         self.attempts += 1
@@ -56,17 +58,28 @@ class Acks:
             self.failures -= 1
             raise ConnectionError("down")
         self.sent.append((cmd_id, result, code))
+        self.delivered.set()
 
 
 class Rig:
     """The real verifier, store, registry and bus; only the clock and the server are fakes."""
 
-    def __init__(self, folder: Path, *, ack_timeout_s: float = 5.0) -> None:
+    def __init__(
+        self,
+        folder: Path,
+        *,
+        ack_timeout_s: float = 5.0,
+        synced: bool = True,
+        refusal: Callable[[str], str | None] | None = None,
+    ) -> None:
         self.folder = folder
         self.clock = FakeClock()
         self.ctx = AgentContext(self.clock, TrustedTime(self.clock), folder)
+        if synced:
+            self.ctx.trusted_time.sync(self.clock.wall())
         self.bus = EventBus()
         self.acks = Acks()
+        self.refusal = refusal
         self.published: list[CommandReceived] = []
         self.bus.subscribe(CommandReceived, self._collect)
         self.intake = self.build(ack_timeout_s)
@@ -82,9 +95,20 @@ class Rig:
             seen=self.seen,
             knows_kind=registry.knows,
         )
+        kwargs: dict[str, Any] = {} if self.refusal is None else {"refusal": self.refusal}
         return CommandIntake(
-            verifier=verifier, seen=self.seen, registry=registry, acknowledge=self.acks, ack_timeout_s=ack_timeout_s
+            verifier=verifier,
+            seen=self.seen,
+            registry=registry,
+            acknowledge=self.acks,
+            ack_timeout_s=ack_timeout_s,
+            **kwargs,
         )
+
+    async def flush_acks(self) -> None:
+        """Wait for any background acknowledgement tasks that are currently running."""
+        while self.intake._pending_acks:
+            await asyncio.wait(set(self.intake._pending_acks))
 
     async def _collect(self, event: CommandReceived) -> None:
         self.published.append(event)
@@ -104,8 +128,10 @@ class Rig:
 
 
 @pytest.fixture
-def rig(tmp_path: Path) -> Rig:
-    return Rig(tmp_path)
+async def rig(tmp_path: Path) -> AsyncIterator[Rig]:
+    built = Rig(tmp_path)
+    yield built
+    await built.intake.drain(0)
 
 
 def _cmd_id(command: dict[str, Any]) -> str:
@@ -172,6 +198,7 @@ async def test_f4_2_command_expired_ignored(rig: Rig) -> None:
     command = rig.command()
     rig.clock.advance(301)
     await rig.intake.handle(command)
+    await rig.flush_acks()
     assert rig.published == []
     assert rig.acks.sent == [(_cmd_id(command), "rejected", "expired")]
 
@@ -179,6 +206,7 @@ async def test_f4_2_command_expired_ignored(rig: Rig) -> None:
 async def test_f4_2_command_unknown_kind_ignored(rig: Rig) -> None:
     command = rig.command("shutdown_now")
     await rig.intake.handle(command)
+    await rig.flush_acks()
     assert rig.published == []
     assert rig.acks.sent == [(_cmd_id(command), "rejected", "unknown_kind")]
 
@@ -192,8 +220,10 @@ async def test_f4_2_add_minutes_out_of_range_ignored(rig: Rig, minutes: int) -> 
 async def test_f4_2_command_replay_ignored(rig: Rig) -> None:
     command = rig.command()
     await rig.intake.handle(command)
+    await rig.flush_acks()
     with capture_logs() as logs:
         await rig.intake.handle(command)
+        await rig.flush_acks()
     assert len(rig.published) == 1
     assert rig.acks.sent == [(_cmd_id(command), "done", "")]  # never "rejected" after "done"
     assert _rejections(logs) == ["replay"]
@@ -213,6 +243,7 @@ async def test_f4_2_two_deliveries_at_once_execute_once(rig: Rig) -> None:
     await second
     release.set()
     await first
+    await rig.flush_acks()
     assert len(rig.published) == 1
     assert rig.acks.sent == [(_cmd_id(command), "done", "")]
 
@@ -254,9 +285,12 @@ async def test_f4_2_failed_ack_is_retried_without_running_again(rig: Rig) -> Non
     command = rig.command("add_minutes", {"minutes": 15})
     rig.acks.failures = 1
     await rig.intake.handle(command)
+    await rig.flush_acks()
     assert rig.acks.sent == []
     await rig.intake.handle(command)
+    await rig.flush_acks()
     await rig.intake.handle(command)
+    await rig.flush_acks()
     assert len(rig.published) == 1
     assert rig.acks.sent == [(_cmd_id(command), "done", "")]
     assert rig.acks.attempts == 2
@@ -266,8 +300,10 @@ async def test_f4_2_failed_ack_still_says_done_after_expiry(rig: Rig) -> None:
     command = rig.command()
     rig.acks.failures = 1
     await rig.intake.handle(command)
+    await rig.flush_acks()
     rig.clock.advance(600)
     await rig.intake.handle(command)
+    await rig.flush_acks()
     assert rig.acks.sent == [(_cmd_id(command), "done", "")]
     assert len(rig.published) == 1
 
@@ -277,8 +313,10 @@ async def test_f4_2_hanging_ack_times_out_and_is_retried(tmp_path: Path) -> None
     command = rig.command()
     rig.acks.hang = True
     await rig.intake.handle(command)
+    await rig.flush_acks()
     rig.acks.hang = False
     await rig.intake.handle(command)  # same process: the unsent answer is kept in memory
+    await rig.flush_acks()
     assert len(rig.published) == 1
     assert rig.acks.attempts == 2
 
@@ -288,9 +326,11 @@ async def test_f4_2_unsent_acks_are_bounded(rig: Rig) -> None:
     commands = [rig.command() for _ in range(70)]
     for command in commands:
         await rig.intake.handle(command)
+        await rig.flush_acks()
     rig.acks.failures = 0
     for command in commands:
         await rig.intake.handle(command)
+        await rig.flush_acks()
     assert len(rig.acks.sent) == 64
     assert rig.acks.sent[-1] == (_cmd_id(commands[-1]), "done", "")
 
@@ -302,6 +342,7 @@ async def test_f4_2_failed_execution_is_reported_as_rejected(rig: Rig, monkeypat
     monkeypatch.setattr(rig.bus, "publish", boom)
     command = rig.command()
     await rig.intake.handle(command)
+    await rig.flush_acks()
     assert rig.acks.sent == [(_cmd_id(command), "rejected", "execution_failed")]
 
 
@@ -322,6 +363,8 @@ async def test_f4_2_cancelled_delivery_does_not_cut_execution(rig: Rig) -> None:
     with pytest.raises(asyncio.CancelledError):
         await delivery
     release.set()
+    async with asyncio.timeout(5):
+        await rig.acks.delivered.wait()
     await rig.intake.drain(5)
     assert finished == [_cmd_id(command)]
     assert rig.acks.sent == [(_cmd_id(command), "done", "")]
@@ -348,10 +391,97 @@ async def test_f4_2_logs_carry_no_command_body(rig: Rig) -> None:
     rig.acks.failures = 1
     with capture_logs() as logs:
         await rig.intake.handle(command)
+        await rig.flush_acks()
         await rig.intake.handle(command)
+        await rig.flush_acks()
     text = repr(logs)
     for private in (_cmd_id(command), DEVICE, command["sig"], "issued_at"):
         assert private not in text
+
+
+async def test_f4_2_time_unknown_not_recorded_and_redelivery_works(tmp_path: Path) -> None:
+    """Before the first server sync, commands are refused without recording their id."""
+    rig = Rig(tmp_path, synced=False)
+    command = rig.command()
+    with capture_logs() as logs:
+        await rig.intake.handle(command)
+        await rig.flush_acks()
+    assert (rig.published, rig.acks.sent, _rejections(logs)) == ([], [], ["time_unknown"])
+    rig.ctx.trusted_time.sync(rig.clock.wall())
+    await rig.intake.handle(command)
+    await rig.flush_acks()
+    assert len(rig.published) == 1
+    assert rig.acks.sent == [(_cmd_id(command), "done", "")]
+
+
+async def test_f4_2_command_expired_during_disk_write_not_published(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    """If writing the id to disk pushes past `not_after`, reject as expired before publishing."""
+    real_replace = seen_commands.replace_with_retry
+
+    def slow_replace(src: Path, dst: Path) -> None:
+        real_replace(src, dst)
+        rig.clock.advance(400)
+
+    command = rig.command()
+    monkeypatch.setattr(seen_commands, "replace_with_retry", slow_replace)
+    with capture_logs() as logs:
+        await rig.intake.handle(command)
+        await rig.flush_acks()
+    assert rig.published == []
+    assert _rejections(logs) == ["expired"]
+    assert rig.acks.sent == [(_cmd_id(command), "rejected", "expired")]
+
+
+async def test_f4_2_refusal_rejects_without_publishing_and_marks_id_used(tmp_path: Path) -> None:
+    """A command that cannot take effect is rejected, never published, and still uses up its id."""
+    closed = True
+
+    def refusal(kind: str) -> str | None:
+        return "gate_closed" if closed and kind == "lock" else None
+
+    rig = Rig(tmp_path, refusal=refusal)
+    lock_cmd = rig.command("lock")
+    await rig.intake.handle(lock_cmd)
+    await rig.flush_acks()
+    assert rig.published == []
+    assert rig.acks.sent == [(_cmd_id(lock_cmd), "rejected", "gate_closed")]
+    # Opening the gate later must not let the already-used command run on redelivery.
+    closed = False
+    await rig.intake.handle(lock_cmd)
+    await rig.flush_acks()
+    assert rig.published == []
+    assert rig.acks.sent == [(_cmd_id(lock_cmd), "rejected", "gate_closed")]
+    # An unrefused kind still runs normally.
+    purge_cmd = rig.command("purge")
+    await rig.intake.handle(purge_cmd)
+    await rig.flush_acks()
+    assert [event.kind for event in rig.published] == ["purge"]
+    assert rig.acks.sent[-1] == (_cmd_id(purge_cmd), "done", "")
+
+
+async def test_f4_2_slow_ack_does_not_delay_next_command(rig: Rig) -> None:
+    rig.acks.hang = True
+    first, second = rig.command(), rig.command()
+    async with asyncio.timeout(1):
+        await rig.intake.handle(first)
+        await rig.intake.handle(second)
+    assert [event.cmd_id for event in rig.published] == [_cmd_id(first), _cmd_id(second)]
+
+
+async def test_f4_2_pending_acks_capped_at_20_and_extras_retry_on_redelivery(rig: Rig) -> None:
+    rig.acks.hang = True
+    commands = [rig.command() for _ in range(25)]
+    for command in commands:
+        await rig.intake.handle(command)
+    await asyncio.sleep(0)  # let the spawned background tasks enter Acks.__call__
+    assert rig.acks.attempts == 20
+    await rig.intake.drain(0)
+    rig.acks.hang = False
+    # Redeliver one command that exceeded the 20-task cap: ack is sent, command never re-runs.
+    await rig.intake.handle(commands[24])
+    await rig.flush_acks()
+    assert len(rig.published) == 25
+    assert rig.acks.sent == [(_cmd_id(commands[24]), "done", "")]
 
 
 def _policy(rig: Rig, quota_min: int) -> Policy:

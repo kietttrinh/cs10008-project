@@ -29,7 +29,14 @@ log = structlog.get_logger()
 MAX_LIFETIME = timedelta(hours=24)
 
 CommandRejectCode = Literal[
-    "bad_signature", "unknown_kid", "malformed", "wrong_device", "expired", "replay", "unknown_kind"
+    "bad_signature",
+    "unknown_kid",
+    "malformed",
+    "wrong_device",
+    "time_unknown",
+    "expired",
+    "replay",
+    "unknown_kind",
 ]
 
 
@@ -48,7 +55,8 @@ class CommandRejected:
     """Refused. `cmd_id` is filled only for a signed command meant for this device.
 
     `report` is True when the server should be told. It stays False for a command that already
-    ran: answering "rejected" would overwrite the earlier "done".
+    ran (answering "rejected" would overwrite "done") and for `time_unknown` (the server should
+    deliver the command again once the clock has synced).
 
     Owner: SV-Client · Task: T-045
     """
@@ -59,7 +67,7 @@ class CommandRejected:
 
 
 class CommandVerifier:
-    """Checks in a fixed order: signature, shape, device, expiry, replay, kind.
+    """Checks in a fixed order: signature, shape, device, server time, expiry, replay, kind.
 
     Owner: SV-Client · Task: T-045
     """
@@ -108,8 +116,15 @@ class CommandVerifier:
             return CommandRejected("unknown_kind", body.cmd_id, report=True)
         return CommandAccepted(body)
 
+    def is_expired(self, body: CommandBody) -> bool:
+        """True once trusted time has reached `not_after` (re-checked right before publishing)."""
+        return self._time.now() >= body.not_after
+
     def _check_expiry(self, body: CommandBody) -> CommandRejected | None:
         """Trusted time only: a child who turns the Windows clock back gains nothing."""
+        if not self._time.has_server_time():
+            # Until the first server sync, trusted time is only the PC clock and cannot judge expiry.
+            return CommandRejected("time_unknown", body.cmd_id, report=False)
         now = self._time.now()
         if now >= body.not_after:
             return CommandRejected("expired", body.cmd_id, report=not self._is_used(body))

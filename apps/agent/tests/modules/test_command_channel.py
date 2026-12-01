@@ -112,9 +112,11 @@ class Rig:
     def __init__(self, folder: Path, *, limit: int = 0, url: str = URL) -> None:
         self.clock = FakeClock()
         self.ctx = AgentContext(self.clock, TrustedTime(self.clock), folder)
+        self.ctx.trusted_time.sync(self.clock.wall())
         self.bus = EventBus()
         self.published: list[CommandReceived] = []
         self.acks: list[tuple[str, str, str]] = []
+        self.acked = asyncio.Event()
         self.bus.subscribe(CommandReceived, self._collect)
         self.server = FakeServer()
         self.sleeper = Sleeper(limit)
@@ -149,6 +151,7 @@ class Rig:
 
     async def _ack(self, cmd_id: str, result: str, code: str) -> None:
         self.acks.append((cmd_id, result, code))
+        self.acked.set()
 
     async def _collect(self, event: CommandReceived) -> None:
         self.published.append(event)
@@ -220,11 +223,38 @@ async def test_f4_2_pushed_command_runs_and_is_acknowledged(rig: Rig) -> None:
     rig.server.outcomes.append(socket)
     await rig.channel.start()
     await _wait(socket.drained)
+    await _wait(rig.acked)
     assert [event.kind for event in rig.published] == ["lock"]
     assert rig.acks == [(command["body"]["cmd_id"], "done", "")]
     url, context, headers = rig.server.calls[0]
     assert (url, context) == (URL, rig.tls)
     assert headers == {"Authorization": f"Bearer {TOKEN}-0", "X-OGK-Agent": "0.1.0"}
+
+
+async def test_f4_2_stop_cancels_and_awaits_pending_acks(tmp_path: Path) -> None:
+    """Stopping the channel must cancel and await every background acknowledgement task."""
+    rig = Rig(tmp_path)
+    entered = asyncio.Event()
+    cancelled = False
+
+    async def hanging_ack(_cmd_id: str, _result: str, _code: str) -> None:
+        nonlocal cancelled
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    rig.intake._acknowledge = hanging_ack
+    socket = FakeSocket()
+    socket.queue.put_nowait(json.dumps(rig.command()))
+    rig.server.outcomes.append(socket)
+    await rig.channel.start()
+    await _wait(entered)
+    await rig.channel.stop()
+    assert cancelled
+    assert rig.intake._pending_acks == set()
 
 
 async def test_f4_2_heartbeat_command_passes_the_same_checks(rig: Rig) -> None:
