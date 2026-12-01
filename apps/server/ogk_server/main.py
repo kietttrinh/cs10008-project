@@ -14,6 +14,7 @@ Owner: SV-Server · Task: T-001, T-011, T-012
 from __future__ import annotations
 
 import base64
+import os
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 
@@ -37,8 +38,18 @@ Lifespan = Callable[[FastAPI], AbstractAsyncContextManager[None]]
 
 
 def create_app(settings: Settings | None = None, *, clock: Clock | None = None) -> FastAPI:
-    """``settings``/``clock`` are for tests; by default ``Settings()`` and the system clock at startup."""
-    app = FastAPI(title="OGK server", docs_url="/docs", lifespan=_lifespan(settings, clock))
+    """``settings``/``clock`` are for tests; by default ``Settings()`` and the system clock at startup.
+
+    ``OGK_ENV=prod`` turns off ``/docs`` and ``/openapi.json`` (05 §3.1): no public map of the API.
+    """
+    prod = os.environ.get("OGK_ENV") == "prod"
+    app = FastAPI(
+        title="OGK server",
+        docs_url=None if prod else "/docs",
+        redoc_url=None if prod else "/redoc",
+        openapi_url=None if prod else "/openapi.json",
+        lifespan=_lifespan(settings, clock),
+    )
     install_problem_handlers(app)
 
     @app.get("/healthz")

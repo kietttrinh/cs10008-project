@@ -224,3 +224,12 @@ def test_f4_5_rate_limit_dependencies_run_on_the_event_loop() -> None:
     """A sync dependency would run in FastAPI's threadpool, where the token bucket's dict is not safe."""
     assert inspect.iscoroutinefunction(enroll_rate_limit)
     assert inspect.iscoroutinefunction(client_ip)
+
+
+@pytest.mark.parametrize("path", ["/docs", "/openapi.json"])
+async def test_api_docs_are_off_in_production(settings: Settings, monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+    """05 §3.1: no route/schema listing of the unauthenticated agent API for anyone in prod."""
+    monkeypatch.setenv("OGK_ENV", "prod")
+    assert (await _get(create_app(settings), path)).status_code == 404
+    monkeypatch.delenv("OGK_ENV")
+    assert (await _get(create_app(settings), path)).status_code == 200
