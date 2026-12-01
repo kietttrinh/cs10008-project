@@ -355,6 +355,30 @@ def test_f4_6_agent_that_ends_without_a_stop_request_is_a_failure() -> None:
     assert control.errors() == ["agent_failed:agent_ended"]
 
 
+def test_f4_6_agent_that_ends_before_the_host_looks_is_still_reported_running_first() -> None:
+    """The loop thread may finish before the starting thread checks the launch.
+
+    The agent did launch, so the report order must not depend on which thread ran first.
+    """
+
+    class QuitsAtOnce(FakeAgent):
+        async def run(self) -> None:
+            self.launched.set()
+
+    class LateLookingHost(ServiceHost):
+        def _wait_for_launch(self) -> bool:
+            assert self.finished.wait(LIMIT)  # force the unlucky order: the thread is already done
+            return super()._wait_for_launch()
+
+    control = FakeServiceControl()
+    host = LateLookingHost(QuitsAtOnce, control, tick=TICK, start_wait_hint_ms=3000)
+    assert host.start() is True
+    host.stop(LIMIT)
+    assert S.RUNNING in control.states()
+    assert control.reports()[-1] == (S.STOPPED, 0, 0, 1)
+    assert control.errors() == ["agent_failed:agent_ended"]
+
+
 def test_f4_6_stop_timeout_is_reported_and_the_service_still_stops() -> None:
     busy = threading.Event()
     host, control = make_host(lambda: FakeAgent(busy_gate=busy))
