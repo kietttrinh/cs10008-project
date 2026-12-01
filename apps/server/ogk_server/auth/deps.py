@@ -1,0 +1,49 @@
+"""FastAPI dependencies for agent authentication: ``current_device`` (04 §5.3).
+
+A valid JWT is not enough: the device must still exist and be ``active``, so a device revoked by
+re-pairing or by refresh-token reuse (S7) is locked out immediately, not when its 15-minute
+token expires. The device id comes only from the verified token, never from the request body or
+path, so one device can never act as another (anti-IDOR). Every failure is the same 401.
+The 30 s status cache of 04 §5.3 is left to T-012, when heartbeat traffic makes it matter.
+
+Owner: SV-Server · Task: T-011
+"""
+
+from __future__ import annotations
+
+from fastapi import Depends, HTTPException, Request, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from ogk_server.auth.device_tokens import DeviceTokenService, InvalidAccessToken
+from ogk_server.infra.db import get_session
+from ogk_server.infra.models import Device
+
+_bearer = HTTPBearer(auto_error=False)  # we raise our own uniform 401 instead of FastAPI's 403
+
+
+def _unauthorized() -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="invalid_token",
+        headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},  # RFC 6750 §3
+    )
+
+
+async def current_device(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),  # noqa: B008 (FastAPI idiom)
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+) -> Device:
+    """The authenticated, active device of this request; 401 otherwise."""
+    if credentials is None:
+        raise _unauthorized()
+    tokens: DeviceTokenService = request.app.state.tokens
+    try:
+        device_id = tokens.verify_access(credentials.credentials)
+    except InvalidAccessToken:
+        raise _unauthorized() from None
+    device = await session.get(Device, device_id)
+    if device is None or device.status != "active":
+        raise _unauthorized()
+    return device
