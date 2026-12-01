@@ -134,5 +134,18 @@ class EnrollResponse(TokenPair):
         return base64.b64decode(self.server_pubkey, validate=True)
 
 
-# TODO(T-011): TokenRefreshRequest
+class TokenRefreshRequest(BaseModel):
+    """``POST /api/v1/token/refresh`` — trade a refresh token for a new ``TokenPair`` (04 §5.3).
+
+    Each refresh token works once: the reply carries a new one in the same family. Reusing an old
+    token revokes the whole family and the device (pen-test S7). Every failure (unknown, expired,
+    reused, revoked device) is the same ``401 invalid_refresh``, so a thief learns nothing.
+    There is no ``device_id``: the server finds the device from the stored token hash, never from
+    the body (anti-IDOR). The token is a 30-day bearer secret, so it never appears in ``repr()``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    refresh_token: str = Field(pattern=REFRESH_PATTERN, repr=False)
+
+
 # TODO(T-012): Ack, PolicyBody (schema_version), CommandBody

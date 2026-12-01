@@ -186,3 +186,49 @@ def test_f4_5_enroll_response_never_shows_tokens_in_logs() -> None:
 def test_f4_5_enroll_response_exposes_the_server_public_key_bytes() -> None:
     resp = m.EnrollResponse.model_validate(RESPONSE)
     assert len(resp.server_pubkey_bytes()) == 32
+
+
+# --- TokenRefreshRequest ---------------------------------------------------------------------
+
+REFRESH_REQUEST = {"refresh_token": REFRESH}
+
+
+def test_f4_5_token_refresh_request_round_trip() -> None:
+    req = m.TokenRefreshRequest.model_validate(REFRESH_REQUEST)
+    assert m.TokenRefreshRequest.model_validate_json(req.model_dump_json()) == req
+
+
+def test_f4_5_token_refresh_request_rejects_unknown_fields() -> None:
+    """The server finds the device from the stored token hash, never from the body (anti-IDOR)."""
+    with pytest.raises(ValidationError, match="extra_forbidden"):
+        m.TokenRefreshRequest.model_validate(REFRESH_REQUEST | {"device_id": "0192f0c4-0000-7000-8000-000000000001"})
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "",
+        REFRESH[:-1],  # 42 characters
+        REFRESH + "r",  # 44 characters
+        REFRESH[:-1] + "=",  # token_urlsafe() never pads
+        REFRESH[:-1] + "+",  # standard base64, not URL-safe
+        REFRESH[:-1] + "/",
+        REFRESH[:-1] + "\n",  # 43 characters, one of them not in the alphabet
+        REFRESH + "\n",  # Python's re would accept this: `$` matches before a trailing newline
+    ],
+)
+def test_f4_5_token_refresh_request_rejects_malformed_tokens(bad: str) -> None:
+    with pytest.raises(ValidationError):
+        m.TokenRefreshRequest.model_validate({**REFRESH_REQUEST, "refresh_token": bad})
+
+
+def test_f4_5_token_refresh_request_requires_the_token() -> None:
+    with pytest.raises(ValidationError, match="missing"):
+        m.TokenRefreshRequest.model_validate({})
+
+
+def test_f4_5_token_refresh_request_never_shows_token_in_logs() -> None:
+    """The refresh token is a 30-day bearer secret: printing the request must never reveal it."""
+    req = m.TokenRefreshRequest.model_validate(REFRESH_REQUEST)
+    assert REFRESH not in repr(req)
+    assert REFRESH not in str(req)
