@@ -22,12 +22,23 @@ class TrustedTime:
         self._anchor_wall = anchor_server or clock.wall()
         self._anchor_mono = clock.monotonic()
         self._high_water = self._anchor_wall
+        self._last_server_time: datetime | None = None
 
-    def sync(self, server_time: datetime) -> None:
+    def sync(self, server_time: datetime) -> bool:
+        """Accept a newer server time. Only the first sync can set the clock back."""
+        previous = self._last_server_time
+        if previous is not None and server_time <= previous:
+            return False
         self._anchor_wall, self._anchor_mono = server_time, self.clock.monotonic()
+        if previous is None:
+            self._high_water = server_time
+        self._last_server_time = server_time
+        return True
 
     def raise_floor(self, t: datetime) -> None:
-        """Start counting from the restored floor so time keeps moving after a reboot."""
+        """Use saved time as a lower bound until the server sets the clock."""
+        if self._last_server_time is not None:
+            return
         mono = self.clock.monotonic()
         self._high_water = max(self._now_at(mono), t)
         self._anchor_wall, self._anchor_mono = self._high_water, mono
@@ -37,7 +48,7 @@ class TrustedTime:
 
     def _now_at(self, mono: float) -> datetime:
         t = self._anchor_wall + timedelta(seconds=mono - self._anchor_mono)
-        self._high_water = max(self._high_water, t)  # time never goes backwards
+        self._high_water = max(self._high_water, t)
         return self._high_water
 
     def skew_seconds(self) -> float:

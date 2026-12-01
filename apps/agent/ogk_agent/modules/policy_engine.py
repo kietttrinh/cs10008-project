@@ -8,7 +8,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 from collections.abc import Iterable
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import structlog
@@ -75,9 +75,9 @@ class PolicyEngine(Module):
         self._update_lock = asyncio.Lock()
         self._default_tz = ZoneInfo(tz_name_for_default)
         self._offline_check_interval_sec = offline_check_interval_sec
-        self._last_contact: datetime | None = None
-        self._running = False
-        self._subscribed = False
+        self._last_contact_mono: float | None = None
+        self._last_server_time: datetime | None = None
+        self._running = self._subscribed = False
         self._ticker: asyncio.Task[None] | None = None
         self._cache_error = False
         self._version_floor = 0  # highest version this process has accepted; never lowered
@@ -264,13 +264,18 @@ class PolicyEngine(Module):
         await self.refresh_offline()
 
     async def _on_server_contact(self, event: ServerContact) -> None:
-        """Recompute enforcement after a successful heartbeat so a child can leave offline mode promptly."""
-        if self._running:
-            if event.server_time.utcoffset() is None:
-                log.warning("contact_ignored")
-                return
-            self._last_contact = event.server_time
-            await self.refresh_offline()
+        """Refresh enforcement when a heartbeat carries a newer server time."""
+        if not self._running:
+            return
+        if event.server_time.utcoffset() is None:
+            log.warning("contact_ignored")
+            return
+        server_time = event.server_time.astimezone(UTC)
+        if self._last_server_time is not None and server_time <= self._last_server_time:
+            return
+        self._last_server_time = server_time
+        self._last_contact_mono = self.ctx.clock.monotonic()
+        await self.refresh_offline()
 
     async def _tick_offline(self) -> None:
         """Check for expiry even when no policy or heartbeat arrives."""
@@ -284,11 +289,16 @@ class PolicyEngine(Module):
         if not self._running or policy is None:
             return
         try:
-            trusted_now = self.ctx.trusted_time.now()
+            trusted_now = self.ctx.trusted_time.now().astimezone(UTC)
+            last_contact = None
+            if self._last_contact_mono is not None:
+                # Measure heartbeat age independently of any correction to trusted time.
+                elapsed = max(0.0, self.ctx.clock.monotonic() - self._last_contact_mono)
+                last_contact = trusted_now - timedelta(seconds=elapsed)
             age = offline_age(
                 trusted_now=trusted_now,
                 expires_at=policy.expires_at,
-                last_contact=self._last_contact,
+                last_contact=last_contact,
                 standalone=self._standalone,
             )
             self._effective_rules = self._strategy.effective(offline_age=age, local_now=policy.local(trusted_now))

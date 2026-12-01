@@ -1,4 +1,4 @@
-<!-- source: docs/05_IMPLEMENTATION.md sha256: 0b822145ad2bfec431299ef5212bb624890caaa796d578186a849cb77ddf94be — update this file whenever the source changes -->
+<!-- source: docs/05_IMPLEMENTATION.md sha256: 2468ab4c38a0f1a3f1004a8acbf2f8812b4f6ecdf8d44a5e6afd7880c577c2d6 — update this file whenever the source changes -->
 # 05 — Detailed implementation guide
 
 > From a blank machine to the demo. Each step has concrete commands, skeleton code and a "Definition of Done". The core has been moved into `packages/` and `apps/` and **its tests already pass** (the originals are still kept in [`reference/`](../../reference/)) (pytest, Linux) for the core: domain (schedule, time counting, clock-tamper protection), DnsGuard (UDP+TCP, pipeline, SafeSearch, cache) and server (idempotent ingest, anti-IDOR, command signing, WebSocket). The parts that call Windows APIs (service, WMI, DPAPI, firewall, tray) are skeletons that **must be tried out on Windows** during implementation.
@@ -136,11 +136,13 @@ Property-based test (hypothesis): set any cell → reads back correctly; base64 
 
 Idea: **never use `datetime.now()` for counting**. Count with `time.monotonic()` (Windows: `QueryPerformanceCounter`/`GetTickCount64` — cannot be changed by the user). The current day = *server time anchor* (received with every heartbeat) + elapsed monotonic time.
 
+`TrustedTime.sync()` accepts a timestamp from the authenticated server channel only if it is newer than the last one accepted. Only the first accepted sync can set trusted time back, for example when the wall clock was set ahead before boot. Later syncs update the anchor while trusted time stays monotonic. Once the server sets the clock, saved time no longer sets a lower bound. The meter saves immediately after any backward correction. If the correction exceeds 120 seconds and the accounting day is ahead of the server's day, the meter corrects the day in the policy time zone and recalculates that day's quota; without a policy the day correction waits until one arrives. Used time, extra minutes and warnings carry over until the next daily reset.
+
 ```python
 class TrustedTime:
     def now(self) -> datetime:
         t = self._anchor_wall + timedelta(seconds=self.clock.monotonic() - self._anchor_mono)
-        self._high_water = max(self._high_water, t)  # time never goes backwards
+        self._high_water = max(self._high_water, t)
         return self._high_water
 
     def tampered(self) -> bool:  # off by > 2 minutes from trusted time
