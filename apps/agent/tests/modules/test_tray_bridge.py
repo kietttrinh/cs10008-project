@@ -169,6 +169,34 @@ async def test_nt1_a_silent_connection_is_closed_after_the_hello_timeout(tmp_pat
         await h.bridge.stop()
 
 
+async def test_nt1_a_silent_owning_tray_is_closed_and_publishes_tray_lost(tmp_path: Path) -> None:
+    h = Harness(tmp_path, timings=BridgeTimings(hello_sec=60.0, tick_sec=3600.0, silent_sec=0.02))
+    await h.bridge.start()
+    try:
+        with capture_logs() as logs:
+            client = await h.tray()
+            await closed(client)
+            assert await h.event() == TrayLost()
+        assert not h.gate.is_open
+        assert "pipe_tray_silent" in [entry["event"] for entry in logs]
+    finally:
+        await h.bridge.stop()
+
+
+async def test_nt1_silent_stranger_timeout_keeps_the_owning_tray_gate_open(tmp_path: Path) -> None:
+    h = Harness(tmp_path, timings=BridgeTimings(hello_sec=0.01, tick_sec=3600.0, silent_sec=60.0))
+    await h.bridge.start()
+    try:
+        owner = await h.tray()
+        stranger = h.open_pipe(hello=None)
+        await closed(stranger)
+        assert not owner.closed.is_set()
+        assert h.gate.is_open
+        assert h.events.empty()
+    finally:
+        await h.bridge.stop()
+
+
 async def test_nt1_foreign_disconnect_keeps_gate(h: Harness) -> None:
     owner = await h.tray()
     second = h.open_pipe(CHILD, CHILD)

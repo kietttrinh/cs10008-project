@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Iterator
+from dataclasses import dataclass
 from typing import Any
 
 from ogk_agent.ipc.pipe_server import PipeNameTaken
@@ -27,7 +28,7 @@ PIPE_NAME = r"\\.\pipe\ogk"
 PIPE_SDDL = "D:(A;;GA;;;SY)(A;;0x12019b;;;IU)"
 
 # Fixed Win32 values, written out because not every pywin32 build exports them.
-_FILE_FLAG_FIRST_PIPE_INSTANCE = 0x00080000  # fail if the name already exists (anti-squatting)
+FILE_FLAG_FIRST_PIPE_INSTANCE = 0x00080000  # fail if the name already exists (anti-squatting)
 _PIPE_REJECT_REMOTE_CLIENTS = 0x00000008  # no client from another machine
 _ERROR_ACCESS_DENIED = 5
 _ERROR_PIPE_BUSY = 231
@@ -37,30 +38,48 @@ _ERROR_IO_PENDING = 997
 _BUFFER_BYTES = 64 * 1024
 
 
+@dataclass(frozen=True, slots=True)
+class _Win32CreateSurface:
+    """The pywin32 modules used by `create`; tests inject a fake on non-Windows hosts."""
+
+    pywintypes: Any
+    win32file: Any
+    win32pipe: Any
+    win32security: Any
+
+
+def _load_win32_create_surface() -> _Win32CreateSurface:
+    import pywintypes
+    import win32file
+    import win32pipe
+    import win32security
+
+    return _Win32CreateSurface(pywintypes, win32file, win32pipe, win32security)
+
+
 class Win32PipeApi(NamedPipeApi):
     """`NamedPipeApi` on Windows. Errors become `OSError` with a fixed code.
 
     Owner: SV-Client · Task: T-015
     """
 
-    def __init__(self, *, name: str = PIPE_NAME, sddl: str = PIPE_SDDL) -> None:
+    def __init__(self, *, name: str = PIPE_NAME, sddl: str = PIPE_SDDL, win32: Any = None) -> None:
         self._name = name
         self._sddl = sddl
+        self._win32 = win32  # optional fake Win32 surface for platform-neutral tests
 
     def create(self) -> object:
-        import pywintypes
-        import win32file
-        import win32pipe
-        import win32security
-
-        attributes = pywintypes.SECURITY_ATTRIBUTES()
-        attributes.SECURITY_DESCRIPTOR = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
-            self._sddl, win32security.SDDL_REVISION_1
+        win32 = self._win32 if self._win32 is not None else _load_win32_create_surface()
+        attributes = win32.pywintypes.SECURITY_ATTRIBUTES()
+        attributes.SECURITY_DESCRIPTOR = win32.win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+            self._sddl, win32.win32security.SDDL_REVISION_1
         )
-        open_mode = win32pipe.PIPE_ACCESS_DUPLEX | _FILE_FLAG_FIRST_PIPE_INSTANCE | win32file.FILE_FLAG_OVERLAPPED
-        pipe_mode = win32pipe.PIPE_TYPE_BYTE | win32pipe.PIPE_READMODE_BYTE | win32pipe.PIPE_WAIT
+        open_mode = (
+            win32.win32pipe.PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | win32.win32file.FILE_FLAG_OVERLAPPED
+        )
+        pipe_mode = win32.win32pipe.PIPE_TYPE_BYTE | win32.win32pipe.PIPE_READMODE_BYTE | win32.win32pipe.PIPE_WAIT
         try:
-            return win32pipe.CreateNamedPipe(
+            return win32.win32pipe.CreateNamedPipe(
                 self._name,
                 open_mode,
                 pipe_mode | _PIPE_REJECT_REMOTE_CLIENTS,
@@ -70,7 +89,7 @@ class Win32PipeApi(NamedPipeApi):
                 0,
                 attributes,
             )
-        except pywintypes.error as error:
+        except win32.pywintypes.error as error:
             if error.winerror in (_ERROR_ACCESS_DENIED, _ERROR_PIPE_BUSY):
                 raise PipeNameTaken from None
             raise OSError("pipe_create_failed") from None
