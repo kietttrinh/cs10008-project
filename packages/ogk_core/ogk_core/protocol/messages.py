@@ -59,6 +59,7 @@ _CROCKFORD_LOOK_ALIKES = str.maketrans({"O": "0", "I": "1", "L": "1"})
 ED25519_PUBKEY_B64 = r"^[A-Za-z0-9+/]{43}=$"  # standard base64 of exactly 32 bytes
 JWT_PATTERN = r"^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$"  # header.payload.signature (base64url)
 REFRESH_PATTERN = r"^[A-Za-z0-9_-]{43}$"  # secrets.token_urlsafe(32): 256 bits, never padded
+KID_PATTERN = r"^[A-Za-z0-9._-]{1,32}$"  # key id, e.g. "srv-2026-11"; policy.kid is String(32)
 
 
 def normalize_enroll_code(typed: str) -> str:
@@ -126,7 +127,7 @@ class EnrollResponse(TokenPair):
     device_id: uuid.UUID
     child_id: uuid.UUID
     server_pubkey: str = Field(pattern=ED25519_PUBKEY_B64)
-    kid: str = Field(pattern=r"^[A-Za-z0-9._-]{1,32}$")  # e.g. "srv-2026-11"; policy.kid is String(32)
+    kid: str = Field(pattern=KID_PATTERN)
     server_time: AwareDatetime
 
     def server_pubkey_bytes(self) -> bytes:
