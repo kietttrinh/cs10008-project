@@ -1,0 +1,192 @@
+r"""The Win32 calls of the service pipe (overlapped I/O through pywin32).
+
+pywin32 is imported inside the methods: building this object must work on every OS, because
+tests build the Windows production agent on macOS.
+
+Overlapped I/O in one paragraph: a call such as `ReadFile` returns at once and Windows
+signals an event when the data is there. The thread then waits for EITHER that event or the
+abort event. If the abort came first it cancels its own operation (`CancelIo` only affects
+operations started by the calling thread) and still waits for Windows to confirm, so the
+buffer is no longer written to when the function returns.
+
+Owner: SV-Client · Task: T-015
+"""
+
+from __future__ import annotations
+
+import contextlib
+from collections.abc import Iterator
+from typing import Any
+
+from ogk_agent.ipc.pipe_server import PipeNameTaken
+from ogk_agent.platform.ports import NamedPipeApi
+
+PIPE_NAME = r"\\.\pipe\ogk"
+# SYSTEM: everything. Interactive users (IU): 0x12019b = read and write data, attributes and
+# synchronize, WITHOUT 0x4 (FILE_CREATE_PIPE_INSTANCE), so they cannot add a server end.
+PIPE_SDDL = "D:(A;;GA;;;SY)(A;;0x12019b;;;IU)"
+
+# Fixed Win32 values, written out because not every pywin32 build exports them.
+_FILE_FLAG_FIRST_PIPE_INSTANCE = 0x00080000  # fail if the name already exists (anti-squatting)
+_PIPE_REJECT_REMOTE_CLIENTS = 0x00000008  # no client from another machine
+_ERROR_ACCESS_DENIED = 5
+_ERROR_PIPE_BUSY = 231
+_ERROR_NO_DATA = 232  # a client came and left before we connected
+_ERROR_PIPE_CONNECTED = 535  # a client was already there: success
+_ERROR_IO_PENDING = 997
+_BUFFER_BYTES = 64 * 1024
+
+
+class Win32PipeApi(NamedPipeApi):
+    """`NamedPipeApi` on Windows. Errors become `OSError` with a fixed code.
+
+    Owner: SV-Client · Task: T-015
+    """
+
+    def __init__(self, *, name: str = PIPE_NAME, sddl: str = PIPE_SDDL) -> None:
+        self._name = name
+        self._sddl = sddl
+
+    def create(self) -> object:
+        import pywintypes
+        import win32file
+        import win32pipe
+        import win32security
+
+        attributes = pywintypes.SECURITY_ATTRIBUTES()
+        attributes.SECURITY_DESCRIPTOR = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+            self._sddl, win32security.SDDL_REVISION_1
+        )
+        open_mode = win32pipe.PIPE_ACCESS_DUPLEX | _FILE_FLAG_FIRST_PIPE_INSTANCE | win32file.FILE_FLAG_OVERLAPPED
+        pipe_mode = win32pipe.PIPE_TYPE_BYTE | win32pipe.PIPE_READMODE_BYTE | win32pipe.PIPE_WAIT
+        try:
+            return win32pipe.CreateNamedPipe(
+                self._name,
+                open_mode,
+                pipe_mode | _PIPE_REJECT_REMOTE_CLIENTS,
+                1,  # one instance, reused: the access list lets nobody but SYSTEM add another
+                _BUFFER_BYTES,
+                _BUFFER_BYTES,
+                0,
+                attributes,
+            )
+        except pywintypes.error as error:
+            if error.winerror in (_ERROR_ACCESS_DENIED, _ERROR_PIPE_BUSY):
+                raise PipeNameTaken from None
+            raise OSError("pipe_create_failed") from None
+
+    def new_signal(self) -> object:
+        import win32event
+
+        return win32event.CreateEvent(None, True, False, None)  # manual reset: stays set
+
+    def signal(self, signal: object) -> None:
+        import win32event
+
+        win32event.SetEvent(signal)
+
+    def connect(self, pipe: object, abort: object) -> bool:
+        import win32event
+        import win32pipe
+
+        while win32event.WaitForSingleObject(abort, 0) != win32event.WAIT_OBJECT_0:
+            with _overlapped() as overlapped:
+                code = _started(lambda: win32pipe.ConnectNamedPipe(pipe, overlapped))
+                if code == _ERROR_PIPE_CONNECTED:
+                    return True
+                if code == _ERROR_NO_DATA:
+                    self.disconnect(pipe)
+                    continue
+                if code not in (0, _ERROR_IO_PENDING):
+                    raise OSError("pipe_connect_failed")
+                return _finish(pipe, overlapped, abort) is not None
+        return False
+
+    def read(self, pipe: object, size: int, abort: object) -> bytes | None:
+        import pywintypes
+        import win32file
+
+        buffer = win32file.AllocateReadBuffer(size)
+        with _overlapped() as overlapped:
+            try:
+                win32file.ReadFile(pipe, buffer, overlapped)
+            except pywintypes.error:  # broken pipe: the client is gone
+                return None
+            count = _finish(pipe, overlapped, abort)
+            return bytes(buffer[:count]) if count else None
+
+    def write(self, pipe: object, data: bytes, abort: object) -> bool:
+        import pywintypes
+        import win32file
+
+        with _overlapped() as overlapped:
+            try:
+                win32file.WriteFile(pipe, data, overlapped)
+            except pywintypes.error:
+                return False
+            return _finish(pipe, overlapped, abort) == len(data)
+
+    def client_session(self, pipe: object) -> int | None:
+        """PID of the client as the kernel knows it, then the session of that process."""
+        import pywintypes
+        import win32pipe
+
+        from ogk_agent.platform.windows.session import WtsSessionInfo
+
+        try:
+            pid = win32pipe.GetNamedPipeClientProcessId(pipe)
+        except pywintypes.error:
+            return None
+        return WtsSessionInfo().session_of_pid(pid)
+
+    def disconnect(self, pipe: object) -> None:
+        import pywintypes
+        import win32pipe
+
+        with contextlib.suppress(pywintypes.error):  # nothing was connected
+            win32pipe.DisconnectNamedPipe(pipe)
+
+    def close(self, handle: Any) -> None:
+        handle.Close()
+
+
+@contextlib.contextmanager
+def _overlapped() -> Iterator[Any]:
+    """A fresh OVERLAPPED structure with its own completion event, closed afterwards."""
+    import pywintypes
+    import win32event
+
+    event = win32event.CreateEvent(None, True, False, None)
+    try:
+        structure = pywintypes.OVERLAPPED()
+        structure.hEvent = event
+        yield structure
+    finally:
+        event.Close()
+
+
+def _started(call: Any) -> int:
+    """The Win32 code of a call that may report it by return value or by exception."""
+    import pywintypes
+
+    try:
+        return int(call() or 0)
+    except pywintypes.error as error:
+        return int(error.winerror)
+
+
+def _finish(pipe: object, overlapped: Any, abort: object) -> int | None:
+    """Wait for the operation or the abort. Bytes transferred, or None (aborted or broken)."""
+    import pywintypes
+    import win32event
+    import win32file
+
+    fired = win32event.WaitForMultipleObjects((overlapped.hEvent, abort), False, win32event.INFINITE)
+    aborted = fired != win32event.WAIT_OBJECT_0
+    if aborted:
+        win32file.CancelIo(pipe)
+    try:
+        count = int(win32file.GetOverlappedResult(pipe, overlapped, True))
+    except pywintypes.error:
+        return None
+    return None if aborted else count

@@ -25,7 +25,7 @@ ErrorCode = Literal["config_unreadable", "config_malformed", "config_unknown_key
 _MAX_CONFIG_BYTES = 64 * 1024  # 64 KB upper bound protects against accidental huge files
 _STRATEGY_RE = re.compile(r"^[a-z_]{1,32}$")
 _ALLOWED_KEYS = frozenset(
-    {"device_id", "child_id", "server_url", "strategy", "language", "allow_insecure_dev", "allow_proxy"}
+    {"device_id", "child_id", "server_url", "strategy", "language", "allow_insecure_dev", "allow_proxy", "lock_mode"}
 )
 
 
@@ -59,6 +59,9 @@ class AgentConfig:
     language: Literal["vi", "en"] = "vi"
     allow_insecure_dev: bool = False
     allow_proxy: bool = False
+    # "windows": the tray calls the Windows lock. "overlay": the tray draws the lock screen
+    # (T-079). Chosen here explicitly; the agent never falls back from one to the other.
+    lock_mode: Literal["windows", "overlay"] = "windows"
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "device_id", _validate_optional_uuid(self.device_id))
@@ -72,6 +75,7 @@ class AgentConfig:
         )
         object.__setattr__(self, "strategy", _validate_strategy(self.strategy))
         object.__setattr__(self, "language", _validate_language(self.language))
+        object.__setattr__(self, "lock_mode", _validate_lock_mode(self.lock_mode))
 
     @property
     def standalone(self) -> bool:
@@ -99,6 +103,7 @@ def load_config(path: Path) -> AgentConfig:
         language=data.get("language", "vi"),
         allow_insecure_dev=data.get("allow_insecure_dev", False),
         allow_proxy=data.get("allow_proxy", False),
+        lock_mode=data.get("lock_mode", "windows"),
     )
 
 
@@ -174,6 +179,12 @@ def _validate_strategy(value: object) -> str:
     if not isinstance(value, str) or not _STRATEGY_RE.fullmatch(value):
         raise ConfigError("config_bad_value")
     return value
+
+
+def _validate_lock_mode(value: object) -> Literal["windows", "overlay"]:
+    if not isinstance(value, str) or value not in ("windows", "overlay"):
+        raise ConfigError("config_bad_value")
+    return "windows" if value == "windows" else "overlay"
 
 
 def _validate_language(value: object) -> Literal["vi", "en"]:

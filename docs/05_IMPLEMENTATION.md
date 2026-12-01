@@ -616,7 +616,7 @@ def frame(msg: BaseModel) -> bytes:
 
 Thông điệp service → tray: `StatusUpdate`, `Warn(minutes)`, `ShowBlocked(decision)`, `LockNow(decision)`, `ShowNotice`. Tray → service: `InputActivity(idle_sec)`, `ChildRequest(kind, subject, minutes, note)`, `ForegroundApp(exe)`, `Hello(session_id)`.
 
-Tạo pipe với ACL (pywin32): `win32pipe.CreateNamedPipe(r"\\.\pipe\ogk", PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, …, sa)` với `sa` là SECURITY_ATTRIBUTES từ SDDL `D:(A;;GA;;;SY)(A;;GRGW;;;IU)` (SYSTEM full, Interactive Users đọc/ghi).
+Tạo pipe với ACL (pywin32): `win32pipe.CreateNamedPipe(r"\\.\pipe\ogk", PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, …, sa)` với `sa` là SECURITY_ATTRIBUTES từ SDDL `D:(A;;GA;;;SY)(A;;0x12019b;;;IU)` (SYSTEM toàn quyền; Interactive Users chỉ đọc và ghi dữ liệu). Quyền ghi chung (`GW`) còn kèm quyền tạo thêm instance của pipe, nên một chương trình của trẻ có thể giả làm service. Client mở pipe với quyền `0x12008b`.
 
 ### 4.11 Khởi chạy và giám sát tray (NT1)
 
