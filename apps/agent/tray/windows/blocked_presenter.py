@@ -27,7 +27,6 @@ class BlockedSnapshot:
     category_label: str
     body: str
     wrong_block_label: str
-    more_time_label: str
     close_label: str
 
 
@@ -52,7 +51,6 @@ class BlockedPresenter:
                 category_label="",
                 body="",
                 wrong_block_label=self.tr.t("tray.menu.wrong_block"),
-                more_time_label=self.tr.t("tray.menu.more_time"),
                 close_label=self.tr.t("common.close"),
             )
         d = self.decision
@@ -63,6 +61,5 @@ class BlockedPresenter:
             category_label=self.tr.t(f"category.{d.category}"),
             body=body,
             wrong_block_label=self.tr.t("tray.menu.wrong_block"),
-            more_time_label=self.tr.t("tray.menu.more_time"),
             close_label=self.tr.t("common.close"),
         )

@@ -43,7 +43,6 @@ def test_f6_4_blocked_presenter_renders_domain_and_app_vi_en() -> None:
     assert dom_vi.category_label == "Trò chơi"
     assert "Trò chơi" in dom_vi.body and "Mẹ" in dom_vi.body
     assert dom_vi.wrong_block_label == "Con nghĩ trang này bị chặn nhầm"
-    assert dom_vi.more_time_label == "Xin thêm giờ"
     assert dom_vi.close_label == "Đóng"
     assert not tr.missing
 
@@ -76,7 +75,6 @@ def test_f6_2_blocked_presenter_retranslates_without_losing_decision() -> None:
     assert en_snap.title == "minecraft.exe is paused"
     assert "45" in en_snap.body and "Bố" in en_snap.body
     assert en_snap.wrong_block_label == "I think this was blocked by mistake"
-    assert en_snap.more_time_label == "Ask for more time"
     assert en_snap.close_label == "Close"
     assert not tr.missing
 

@@ -58,7 +58,6 @@ class TrayApp(QObject):
         )
         self.blocked_window = BlockedWindow(BlockedPresenter(tr))
         self.blocked_window.wrong_block_clicked.connect(lambda: self.child_request.emit("wrong_block"))
-        self.blocked_window.more_time_clicked.connect(lambda: self.child_request.emit("more_time"))
         self.icon.activated.connect(self._on_activated)
         tr.on_change(lambda _loc: self.retranslate())
         self.retranslate()

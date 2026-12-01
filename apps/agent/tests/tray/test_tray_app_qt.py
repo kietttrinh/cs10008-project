@@ -135,17 +135,13 @@ def test_nt4_blocked_window_opens_retranslates_and_emits_requests(qapp, tmp_path
     assert win.title_label.text() == "example-game.test is blocked"
     assert win.category_label.text() == "Games"
     assert win.wrong_block_btn.text() == "I think this was blocked by mistake"
-    assert win.more_time_btn.text() == "Ask for more time"
     assert win.close_btn.text() == "Close"
+    assert not hasattr(win, "more_time_btn")
 
     requests: list[str] = []
     app.child_request.connect(requests.append)
     win.wrong_block_btn.click()
     assert requests == ["wrong_block"] and not win.isVisible()
-
-    app.handle(ipc.ShowBlocked(decision=decision))
-    win.more_time_btn.click()
-    assert requests == ["wrong_block", "more_time"] and not win.isVisible()
 
 
 def test_nt4_blocked_window_close_hides_cleanly(qapp, tmp_path):

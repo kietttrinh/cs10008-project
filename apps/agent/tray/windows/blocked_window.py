@@ -58,17 +58,6 @@ QPushButton#wrongBlockBtn {
     min-height: 44px;
 }
 QPushButton#wrongBlockBtn:hover { background-color: #1D4ED8; }
-QPushButton#secondaryBtn {
-    background-color: #F1F5F9;
-    color: #0F172A;
-    border: 1px solid #CBD5E1;
-    border-radius: 10px;
-    padding: 11px 16px;
-    font-size: 10.5pt;
-    font-weight: 600;
-    min-height: 44px;
-}
-QPushButton#secondaryBtn:hover { background-color: #E2E8F0; }
 QPushButton#closeBtn {
     background-color: #EF4444;
     color: #FFFFFF;
@@ -87,7 +76,6 @@ class BlockedWindow(QWidget):
     """Display-only NT4 explanation modal with dimmed backdrop; never unblocks. Owner: SV-UI · Task: T-035"""
 
     wrong_block_clicked = Signal()
-    more_time_clicked = Signal()
 
     def __init__(self, presenter: BlockedPresenter, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -151,19 +139,11 @@ class BlockedWindow(QWidget):
         self.wrong_block_btn.clicked.connect(self._on_wrong_block)
         layout.addWidget(self.wrong_block_btn)
 
-        row = QHBoxLayout()
-        row.setSpacing(10)
-        self.more_time_btn = QPushButton("", card)
-        self.more_time_btn.setObjectName("secondaryBtn")
-        self.more_time_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.more_time_btn.clicked.connect(self._on_more_time)
         self.close_btn = QPushButton("", card)
         self.close_btn.setObjectName("closeBtn")
         self.close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.close_btn.clicked.connect(self.dismiss)
-        row.addWidget(self.more_time_btn, 1)
-        row.addWidget(self.close_btn, 1)
-        layout.addLayout(row)
+        layout.addWidget(self.close_btn)
 
     def _apply(self, snap: BlockedSnapshot) -> None:
         self.icon_label.setText(snap.icon_glyph)
@@ -172,7 +152,6 @@ class BlockedWindow(QWidget):
         self.category_label.setVisible(bool(snap.category_label))
         self.body_label.setText(snap.body)
         self.wrong_block_btn.setText(snap.wrong_block_label)
-        self.more_time_btn.setText(snap.more_time_label)
         self.close_btn.setText(snap.close_label)
 
     def _fit_screen(self) -> None:
@@ -195,10 +174,6 @@ class BlockedWindow(QWidget):
 
     def _on_wrong_block(self) -> None:
         self.wrong_block_clicked.emit()
-        self.dismiss()
-
-    def _on_more_time(self) -> None:
-        self.more_time_clicked.emit()
         self.dismiss()
 
     def retranslate(self) -> None:
