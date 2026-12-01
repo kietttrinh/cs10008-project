@@ -1,0 +1,103 @@
+"""Application ports: the acting ``Actor``, plain records, repository Protocols, the Unit of Work.
+
+Use cases depend only on this module (02 §3 dependency rule: ``application`` never imports
+SQLAlchemy, FastAPI or ``ogk_server.infra``; enforced by import-linter). The SQLAlchemy
+adapters live in ``infra/``. Usage, as in 05 §3.2::
+
+    async with uow as u:
+        child = await u.children.get_owned(child_id, actor)  # anti-IDOR (04 §5.5)
+        ...
+        await u.commit()  # leaving the block without commit rolls everything back
+
+Owner: SV-Server · Task: T-011
+"""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass
+from types import TracebackType
+from typing import Literal, Protocol, Self
+
+ActorRole = Literal["parent", "admin", "child-view", "system"]
+
+
+class NotFound(Exception):
+    """The row does not exist *or* this actor may not see it. Both are a 404 (04 §5.5)."""
+
+
+@dataclass(frozen=True)
+class Actor:
+    """Who performs an action, decided once by authentication and never widened afterwards.
+
+    ``parent``/``admin``: a dashboard account (``id``). ``child-view``: read-only view of one child,
+    derived from a device access token (``child_id``). ``system``: an automatic job (no id).
+    """
+
+    role: ActorRole
+    id: uuid.UUID | None = None
+    child_id: uuid.UUID | None = None
+
+    def __post_init__(self) -> None:
+        has_account = self.role in ("parent", "admin")
+        if has_account != (self.id is not None) or (self.role == "child-view") != (self.child_id is not None):
+            raise ValueError(f"incoherent actor for role {self.role!r}")
+
+    @classmethod
+    def parent(cls, account_id: uuid.UUID) -> Actor:
+        return cls(role="parent", id=account_id)
+
+    @classmethod
+    def admin(cls, account_id: uuid.UUID) -> Actor:
+        return cls(role="admin", id=account_id)
+
+    @classmethod
+    def child_view(cls, child_id: uuid.UUID) -> Actor:
+        return cls(role="child-view", child_id=child_id)
+
+    @classmethod
+    def system(cls) -> Actor:
+        return cls(role="system")
+
+
+@dataclass(frozen=True)
+class ChildRecord:
+    id: uuid.UUID
+    parent_id: uuid.UUID
+
+
+@dataclass(frozen=True)
+class DeviceRecord:
+    id: uuid.UUID
+    child_id: uuid.UUID
+    status: str
+
+
+class ChildRepo(Protocol):
+    async def get_owned(self, child_id: uuid.UUID, actor: Actor) -> ChildRecord:
+        """The child if ``actor`` may see it; ``NotFound`` otherwise. There is no ``get`` without an actor."""
+        ...
+
+
+class DeviceRepo(Protocol):
+    async def get_active(self, device_id: uuid.UUID) -> DeviceRecord | None:
+        """Authenticate a device id taken from a *verified* token: the device if it is ``active``.
+
+        The one lookup without an actor, because it is how the actor is established (like a login).
+        """
+        ...
+
+
+class UnitOfWork(Protocol):
+    """One business operation = one transaction (02 §4.5). Not re-entrant; one per request."""
+
+    children: ChildRepo
+    devices: DeviceRepo
+
+    async def __aenter__(self) -> Self: ...
+
+    async def __aexit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
+    ) -> None: ...
+
+    async def commit(self) -> None: ...
