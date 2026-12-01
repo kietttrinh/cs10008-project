@@ -180,7 +180,9 @@ def _make_intake(
     )
 
     def refusal(kind: str) -> str | None:
-        if kind in ("lock", "unlock", "add_minutes"):
+        # Allowlist: a kind added later needs a gate and a policy unless listed here.
+        # Purge must always work, because it deletes data.
+        if kind not in ("refresh_policy", "purge"):
             if not gate.is_open:
                 return "gate_closed"
             if engine.active_policy is None:
