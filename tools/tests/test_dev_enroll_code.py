@@ -20,7 +20,9 @@ assert _spec and _spec.loader
 tool = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(tool)
 
-CODE = re.compile(r"\b([0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4})\b")
+CODE = re.compile(
+    r"Pairing code: ([0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4})\b"
+)  # anchored: a UUID like …-4652-1234-… also looks like a code
 
 
 @pytest.fixture
