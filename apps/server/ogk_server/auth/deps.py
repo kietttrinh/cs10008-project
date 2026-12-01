@@ -13,11 +13,10 @@ from __future__ import annotations
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy.ext.asyncio import AsyncSession
 
+from ogk_server.application.ports import DeviceRecord, UnitOfWork
 from ogk_server.auth.device_tokens import DeviceTokenService, InvalidAccessToken
-from ogk_server.infra.db import get_session
-from ogk_server.infra.models import Device
+from ogk_server.infra.uow import get_uow
 
 _bearer = HTTPBearer(auto_error=False)  # we raise our own uniform 401 instead of FastAPI's 403
 
@@ -33,8 +32,8 @@ def _unauthorized() -> HTTPException:
 async def current_device(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),  # noqa: B008 (FastAPI idiom)
-    session: AsyncSession = Depends(get_session),  # noqa: B008
-) -> Device:
+    uow: UnitOfWork = Depends(get_uow),  # noqa: B008
+) -> DeviceRecord:
     """The authenticated, active device of this request; 401 otherwise."""
     if credentials is None:
         raise _unauthorized()
@@ -43,7 +42,8 @@ async def current_device(
         device_id = tokens.verify_access(credentials.credentials)
     except InvalidAccessToken:
         raise _unauthorized() from None
-    device = await session.get(Device, device_id)
-    if device is None or device.status != "active":
+    async with uow:
+        device = await uow.devices.get_active(device_id)
+    if device is None:
         raise _unauthorized()
     return device

@@ -1,0 +1,62 @@
+"""SQLAlchemy Unit of Work (02 §4.5, 05 §3.2) and its FastAPI dependency ``get_uow``.
+
+Each ``async with uow:`` opens one session = one transaction and builds the repositories on it.
+``commit()`` makes the writes durable; leaving the block without it (or on an exception) rolls
+everything back, so e.g. device + tokens + audit are written together or not at all. After the
+block the repositories are removed, so they cannot be used outside a transaction by mistake.
+
+Owner: SV-Server · Task: T-011
+"""
+
+from __future__ import annotations
+
+from types import TracebackType
+from typing import Self
+
+from fastapi import Request
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from ogk_server.infra.repositories import SqlChildRepo, SqlDeviceRepo
+
+_REPOS = ("children", "devices")
+
+
+class SqlUnitOfWork:
+    """Implements ``application.ports.UnitOfWork``. One instance per request; not re-entrant."""
+
+    children: SqlChildRepo
+    devices: SqlDeviceRepo
+
+    def __init__(self, sessions: async_sessionmaker[AsyncSession]) -> None:
+        self._sessions = sessions
+        self._session: AsyncSession | None = None
+
+    async def __aenter__(self) -> Self:
+        if self._session is not None:
+            raise RuntimeError("unit of work already in use (not re-entrant)")
+        self._session = self._sessions()
+        self.children = SqlChildRepo(self._session)
+        self.devices = SqlDeviceRepo(self._session)
+        return self
+
+    async def __aexit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
+    ) -> None:
+        session, self._session = self._session, None
+        for name in _REPOS:
+            self.__dict__.pop(name, None)
+        if session is not None:
+            try:
+                await session.rollback()  # no-op after commit(); discards anything uncommitted
+            finally:
+                await session.close()
+
+    async def commit(self) -> None:
+        if self._session is None:
+            raise RuntimeError("commit() outside 'async with uow'")
+        await self._session.commit()
+
+
+def get_uow(request: Request) -> SqlUnitOfWork:
+    """FastAPI dependency: a fresh unit of work on the application's database for this request."""
+    return SqlUnitOfWork(request.app.state.db.sessions)
