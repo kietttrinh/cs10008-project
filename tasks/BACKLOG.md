@@ -13,7 +13,7 @@
 | T-002 | — | 1 | Server | Bật CI (`ci.yml`, `pr-checks.yml`) làm required checks, Dependabot | T-000 |
 | T-003 | F1.2 | 1 | Client | `Schedule` ✅ — thêm property test (hypothesis) và `next_change()` | T-001 |
 | T-004 | F1.1,F1.3,F1.4 | 1 | Client | `UsageMeter` ✅ — tách mỗi Phase thành lớp `SessionState` (State pattern) | T-001 |
-| T-005 | F2.3 | 1 | Client | DnsGuard pipeline ✅ — bọc thành `Module` (start/stop/health) | T-001 |
+| T-005 | F2.3 | 1 | Client | DnsGuard pipeline ✅ — bọc thành `Module` (start/stop/health) và thêm lớp cơ sở `Module` | T-001 |
 | T-006 | F4.1 | 1 | Server | Model SQLAlchemy + migration Alembic đầu tiên theo ERD (CHECK, UNIQUE, CASCADE, chỉ mục) | T-001 |
 | T-007 | NT1,NT3,NT4 | 1 | Client+UI | Chốt **hợp đồng A** `ogk_core/protocol/ipc.py` ✅ (bản nháp có test) — rà soát, bổ sung thông điệp còn thiếu | — |
 | T-008 | F3.2 | 1 | Server+UI | Chốt **hợp đồng B** `web/viewmodels.py` ✅ — thêm view model + fixture cho mọi trang dashboard | — |
@@ -21,7 +21,7 @@
 | T-010 | F2.1,F4.3 | 2 | Client | `AppRule`, `DomainRule`, `Policy.evaluate_*`, `PolicyEngine` kiểm chữ ký (dùng `ogk_core.crypto` ✅) + chống rollback | T-012 |
 | T-011 | F4.5 | 2 | Server | `POST /enroll-codes`, `POST /enroll`, token thiết bị (JWT EdDSA + refresh xoay vòng) | T-006 |
 | T-012 | F4.6 | 2 | Server | `POST /heartbeat`, `GET /policy` (ETag/304), hoàn thiện `protocol/messages.py` + test vector | T-006 |
-| T-013 | F4.6 | 2 | Client | Service host pywin32 + `Supervisor` + `Module` base (EventBus ✅) | — |
+| T-013 | F4.6 | 2 | Client | Host dịch vụ pywin32 + `Supervisor` (EventBus ✅) | T-005 |
 | T-014 | F4.6 | 2 | Client | `SyncClient` (httpx HTTP/2, CA pinning, heartbeat 55±5 s) + outbox SQLite + policy cache | T-012 |
 | T-015 | NT1 | 2 | Client+UI | Named pipe: Client làm phía service (ACL, FIRST_PIPE_INSTANCE), UI làm `tray/bridge.py` | T-007 |
 | T-016 | NT1 | 2 | UI | Tray khung PySide6 chạy với `FakeServiceBridge` ✅: icon, tooltip "Còn X phút", menu | T-007 |

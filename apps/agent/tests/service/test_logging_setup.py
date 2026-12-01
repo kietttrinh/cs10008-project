@@ -67,6 +67,15 @@ def test_drop_private_keys_removes_all_denied_keys_and_keeps_allowed_ones() -> N
         "api_key",
         "exc_info",
         "stack_info",
+        "name",
+        "host",
+        "hostname",
+        "app",
+        "file",
+        "sha256",
+        "display",
+        "set_by",
+        "set_by_display",
     }
     assert DENYLIST_KEYS == expected_denied
 
