@@ -27,6 +27,7 @@ from ogk_agent.modules.dns_guard.pipeline import (
     ValidateFilter,
     Verdict,
 )
+from ogk_agent.platform.fake.udp_socket import FakeUdpTuner
 
 HOST = "127.0.0.1"
 
@@ -518,6 +519,57 @@ async def test_f2_3_udp_handlers_are_capped_and_slots_reopen(
             writer.close()
     finally:
         await srv.aclose()
+
+
+# ---------------------------------------------------------------- a client that vanishes must not stop the listener
+
+
+async def test_f2_3_udp_listener_survives_clients_that_vanish() -> None:
+    """Windows reports "port unreachable" to the sender of the late answer; reading must go on."""
+    release = asyncio.Event()
+
+    async def upstream(ctx: Ctx) -> DNSRecord:
+        if ctx.qname.startswith("gone"):
+            await release.wait()
+        return ctx.req.reply()
+
+    srv = make_server(upstream)
+    await srv.start()
+    try:
+        for _ in range(20):
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:  # closed before the answer
+                client.sendto(DNSRecord.question("gone.example").pack(), (HOST, srv.port))
+        await wait_until(lambda: len(srv._udp_tasks) == 20)
+        release.set()
+        await wait_until(lambda: not srv._udp_tasks)
+        await asyncio.sleep(0.2)  # the "unreachable" messages arrive after the answers left
+        query = DNSRecord.question("still-here.example")
+        reply = await udp_raw(srv.port, query.pack())
+        assert reply is not None
+        assert DNSRecord.parse(reply).header.id == query.header.id
+    finally:
+        await srv.aclose()
+
+
+async def test_f2_3_udp_socket_is_prepared_once_per_start() -> None:
+    tuner = FakeUdpTuner()
+    srv = DnsServer(Pipeline([], _answer), HOST, 0, udp_tuner=tuner)
+    await srv.start()
+    try:
+        assert srv.udp is not None
+        assert tuner.filenos == [srv.udp.get_extra_info("socket").fileno()]
+    finally:
+        await srv.aclose()
+
+
+async def test_f2_3_start_fails_cleanly_when_the_udp_socket_cannot_be_prepared() -> None:
+    def refuse(fileno: int) -> None:
+        raise OSError("udp_option_failed")
+
+    srv = DnsServer(Pipeline([], _answer), HOST, 0, udp_tuner=refuse)
+    with pytest.raises(OSError, match="udp_option_failed"):
+        await srv.start()
+    assert srv.udp is None and srv.tcp is None
 
 
 # ---------------------------------------------------------------- item 8: start() cannot lose the listening socket

@@ -19,6 +19,8 @@ from typing import ClassVar
 from dnslib import AAAA, CNAME, EDNS0, QTYPE, RCODE, RR, A, DNSRecord
 from ogk_core.domain.domain_matcher import SuffixTrie
 
+from ogk_agent.platform.windows.udp_socket import ignore_port_unreachable
+
 
 @dataclass
 class Verdict:
@@ -306,8 +308,15 @@ class DnsServer:
     _UDP_MIN = 512  # classic DNS size limit for a client that did not announce EDNS
     _UDP_MAX = 1232  # our ceiling: avoids IP fragmentation on a typical 1280-byte path
 
-    def __init__(self, pipeline: Pipeline, host: str = "127.0.0.1", port: int = 53) -> None:
+    def __init__(
+        self,
+        pipeline: Pipeline,
+        host: str = "127.0.0.1",
+        port: int = 53,
+        udp_tuner: Callable[[int], None] = ignore_port_unreachable,
+    ) -> None:
         self.p, self.host, self.port = pipeline, host, port
+        self._tune_udp = udp_tuner  # called with the UDP socket's file number after every bind
         self.udp: asyncio.DatagramTransport | None = None
         self.tcp: asyncio.Server | None = None
         self._tasks: set[asyncio.Task[None]] = set()  # UDP and TCP handler tasks of THIS server
@@ -351,6 +360,7 @@ class DnsServer:
             loop = asyncio.get_running_loop()
             self.udp, _ = await loop.create_datagram_endpoint(lambda: proto, local_addr=(self.host, self.port))
             self._udp_closed = proto.closed
+            self._tune_udp(self.udp.get_extra_info("socket").fileno())
             if self.port == 0:  # let TCP reuse the port the OS gave to UDP
                 self.port = self.udp.get_extra_info("sockname")[1]
             # Bind first, serve second: if the task is cancelled between the two steps, self.tcp is already set and
