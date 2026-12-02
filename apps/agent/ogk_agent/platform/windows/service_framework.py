@@ -16,12 +16,14 @@ Who calls what (three threads):
 
 How a failure reaches the SCM recovery actions: see `SvcRun`.
 
-Session and power events (`SvcOtherEx`, extra `GetAcceptedControls` flags) are T-021.
+Session and power events (T-021): `GetAcceptedControls` asks the SCM for them and
+`SvcOtherEx` receives them on the control-handler thread. All the decisions (which
+number means what, how to read the session id) are in `platform/session_signals.py`.
 The service is registered as `python.exe -m ogk_agent.service` by
 `apps/agent/installer/dev/Install-OgkService.ps1` (LocalSystem account); pywin32's own
 `install` (pythonservice.exe) fails with error 1053 inside a uv virtual environment.
 
-Owner: SV-Client · Task: T-013
+Owner: SV-Client · Task: T-013 (session and power controls: T-021)
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ import servicemanager
 import win32service
 import win32serviceutil
 
+from ogk_agent.platform.session_signals import event_from_control
 from ogk_agent.service.agent import Agent, build_production_agent
 from ogk_agent.service.host import ServiceHost, ServiceState
 from ogk_agent.service.identity import SERVICE_NAME, safe_service_texts
@@ -132,6 +135,30 @@ class OGKService(win32serviceutil.ServiceFramework):
             pass
         # The Supervisor stops the modules one after the other: wait for all of them.
         self._host.stop(self._host.stop_budget(_STOP_TIMEOUT_S))
+
+    def GetAcceptedControls(self) -> int:
+        """Tell the SCM which controls we want. Without the two extra flags Windows
+        never sends lock/unlock/sleep to a service; the base class only knows STOP."""
+        return (
+            super().GetAcceptedControls()
+            | win32service.SERVICE_ACCEPT_SESSIONCHANGE
+            | win32service.SERVICE_ACCEPT_POWEREVENT
+        )
+
+    def SvcOtherEx(self, control: int, event_type: int, data: object) -> None:
+        """Control-handler thread: map the signal, hand it to the host, return at once.
+
+        Always returns None (NO_ERROR); for power events a truthy return could mean
+        "deny". The base `SvcOtherEx` is not called: it only prints. An exception would
+        make pywin32 report a failed control to Windows, so a bug here becomes a fixed
+        log code instead.
+        """
+        try:
+            event = event_from_control(control, event_type, data)
+            if event is not None:
+                self._host.publish(event)
+        except Exception:  # top of a foreign thread: record a fixed code, never raise
+            servicemanager.LogErrorMsg("OGK control_failed")
 
     def SvcStop(self) -> None:
         """Control-handler thread: signal and return at once. The host reports

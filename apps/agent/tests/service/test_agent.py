@@ -8,18 +8,28 @@ asyncio loops; nothing here touches Windows.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import json
+import logging
 import threading
 import time
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from datetime import UTC, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import ogk_agent.service.agent as agent_module
 import pytest
+import structlog
 from ogk_agent.modules.base import AgentContext, Module
+from ogk_agent.modules.screen_time import ScreenTimeMeter
 from ogk_agent.platform.fake.clock import FakeClock
+from ogk_agent.platform.fake.session import FakeSessionInfo
 from ogk_agent.platform.system_clock import SystemClock
 from ogk_agent.service.agent import Agent, ModuleFactory, build_agent
+from ogk_agent.service.bus_messages import LockRequested, PolicyActivated, SessionChanged, TrayConnected, UserInput
 from ogk_agent.service.event_bus import EventBus
+from ogk_agent.service.status import read_status
 
 # --------------------------------------------------------------------------- SystemClock
 
@@ -248,3 +258,167 @@ def test_f4_6_agent_shutdown_budget_covers_the_sequential_stops(tmp_path: Path, 
     # by default), so the host must wait at least that long, plus a margin.
     names = tuple(f"m{i}" for i in range(count))
     assert make_agent(tmp_path, names).shutdown_budget() == expected
+
+
+@pytest.fixture
+def production_builder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeClock]:
+    from ogk_agent.service.logging_setup import _remove_managed_handlers
+
+    clock = FakeClock()
+    monkeypatch.setattr(agent_module, "service_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(agent_module, "SystemClock", lambda: clock)
+    monkeypatch.setattr(agent_module, "sys", SimpleNamespace(platform="fake"))
+    monkeypatch.setattr(agent_module, "_production_session_info", lambda: FakeSessionInfo(active=1), raising=False)
+    root = logging.getLogger()
+    old_level = root.level
+    old_config = structlog.get_config()
+    try:
+        yield clock
+    finally:
+        _remove_managed_handlers(root)
+        root.setLevel(old_level)
+        structlog.configure(**old_config)
+
+
+async def test_production_runs_signed_policy_and_stops_counting_when_locked(
+    tmp_path: Path,
+    production_builder: FakeClock,
+) -> None:
+    from apps.agent.devkit.sign_policy import DEV_CHILD_ID
+    from apps.agent.devkit.sign_policy import main as sign_policy
+
+    (tmp_path / "config.toml").write_text(f'child_id = "{DEV_CHILD_ID}"\n', encoding="utf-8")
+    (tmp_path / "nt6_allowlist.json").write_text('{"domains":["exempt.test"]}', encoding="utf-8")
+    assert (
+        sign_policy(
+            [
+                "--out",
+                str(tmp_path),
+                "--version",
+                "7",
+                "--quota-weekday",
+                "1",
+                "--quota-weekend",
+                "1",
+                "--issued-at",
+                production_builder.wall().strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "--block-domain",
+                "exempt.test",
+            ]
+        )
+        == 0
+    )
+    agent = agent_module.build_production_agent()
+    assert [module.name for module in agent.modules] == ["screen_time", "policy_engine"]
+    meter, _ = agent.modules
+    assert isinstance(meter, ScreenTimeMeter)
+    locks: list[LockRequested] = []
+    activated: list[PolicyActivated] = []
+    agent.bus.subscribe(LockRequested, record_into(locks))
+    agent.bus.subscribe(PolicyActivated, record_into(activated))
+    async with running_agent(agent):
+        assert [event.policy.version for event in activated] == [7]
+        assert activated[0].policy.evaluate_domain("exempt.test").verdict.value == "allow"
+        await agent.bus.publish(UserInput(0))
+        production_builder.advance(5)
+        await meter.tick_once()
+        snapshot = read_status(tmp_path / "status.json")
+        assert snapshot["policy_version"] == 7
+        assert snapshot["used_sec"] == 5
+        assert not snapshot["gate_open"]
+        await agent.bus.publish(SessionChanged("lock", 1))
+        await agent.bus.publish(UserInput(0))
+        production_builder.advance(5)
+        await meter.tick_once()
+        assert read_status(tmp_path / "status.json")["used_sec"] == 5
+        await agent.bus.publish(SessionChanged("unlock", 1))
+        for _ in range(24):
+            await agent.bus.publish(UserInput(0))
+            production_builder.advance(5)
+            await meter.tick_once()
+        assert read_status(tmp_path / "status.json")["used_sec"] >= 60
+        assert locks == []
+
+
+def record_into[T](events: list[T]) -> Callable[[T], Awaitable[None]]:
+    async def record(event: T) -> None:
+        events.append(event)
+
+    return record
+
+
+@contextlib.asynccontextmanager
+async def running_agent(agent: Agent) -> AsyncIterator[None]:
+    task = asyncio.create_task(agent.run())
+    try:
+        assert await asyncio.to_thread(agent.launched.wait, 5.0)
+        yield
+    finally:
+        agent.request_stop()
+        await asyncio.wait_for(task, timeout=5.0)
+
+
+@pytest.mark.parametrize(
+    ("config", "malformed", "codes"),
+    [
+        (None, False, {"pinned_keys_unavailable"}),
+        ("child_id = [", True, {"config_malformed", "pinned_keys_unavailable", "malformed"}),
+        ('strategy = "private_strategy"', True, {"config_bad_value", "pinned_keys_unavailable", "malformed"}),
+    ],
+)
+async def test_production_falls_back_to_safe_policy(
+    tmp_path: Path,
+    production_builder: FakeClock,
+    config: str | None,
+    malformed: bool,
+    codes: set[str],
+) -> None:
+    if config is not None:
+        (tmp_path / "config.toml").write_text(config, encoding="utf-8")
+    if malformed:
+        for name in ("keys.json", "policy.json"):
+            (tmp_path / name).write_text("{", encoding="utf-8")
+    agent = agent_module.build_production_agent()
+    meter, _ = agent.modules
+    assert isinstance(meter, ScreenTimeMeter)
+    async with running_agent(agent):
+        production_builder.advance(5)
+        await meter.tick_once()
+        status = read_status(tmp_path / "status.json")
+        assert status["policy_version"] == 0
+        assert not status["gate_open"]
+        records = (tmp_path / "logs" / "agent.log").read_text(encoding="utf-8").splitlines()
+        assert codes <= {json.loads(line).get("code") for line in records}
+        assert all("private_strategy" not in line for line in records)
+
+
+async def test_production_dev_tray_starts_before_the_engine(
+    tmp_path: Path,
+    production_builder: FakeClock,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    agent = agent_module.build_production_agent(dev_tray=True)
+    assert [module.name for module in agent.modules] == ["dev_tray", "screen_time", "policy_engine"]
+    seen: list[object] = []
+    agent.bus.subscribe(TrayConnected, record_into(seen))
+    agent.bus.subscribe(PolicyActivated, record_into(seen))
+    async with running_agent(agent):
+        assert seen[0] == TrayConnected(1)
+        assert isinstance(seen[1], PolicyActivated)
+        assert "DEV TRAY STAND-IN: this console window is the visible tray (NT1); developer use only" in (
+            capsys.readouterr().out
+        )
+
+
+async def test_production_logs_missing_nt6_list(
+    tmp_path: Path,
+    production_builder: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ogk_agent.service import resources
+
+    monkeypatch.setattr(resources, "_checkout_allowlists", lambda: iter(()))
+    agent = agent_module.build_production_agent()
+    async with running_agent(agent):
+        entries = (tmp_path / "logs" / "agent.log").read_text(encoding="utf-8").splitlines()
+        assert "nt6_list_missing" in {json.loads(line).get("code") for line in entries}

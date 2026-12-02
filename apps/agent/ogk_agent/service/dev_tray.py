@@ -1,0 +1,180 @@
+"""Visible console stand-in for testing enforcement in the user's session.
+
+Owner: SV-Client · Task: T-021
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+from collections.abc import Callable
+from typing import Protocol
+
+from ogk_agent.modules.base import AgentContext, HealthReport, Module
+from ogk_agent.platform.session_signals import SessionInfo
+from ogk_agent.service.bus_messages import (
+    GraceStarted,
+    LockRequested,
+    OfflineModeChanged,
+    PolicyRejected,
+    PowerEvent,
+    QuotaWarning,
+    SessionChanged,
+    TrayConnected,
+    TrayLost,
+    UnlockGranted,
+    UserInput,
+)
+from ogk_agent.service.event_bus import EventBus
+
+BANNER = "DEV TRAY STAND-IN: this console window is the visible tray (NT1); developer use only"
+Activity = Callable[[], tuple[int | None, int | None]]
+Notice = GraceStarted | LockRequested | OfflineModeChanged | PolicyRejected | QuotaWarning | UnlockGranted
+
+
+class Locker(Protocol):
+    """The console can request a lock through Windows or a test double."""
+
+    def lock(self) -> None: ...
+
+
+class DevTrayStandIn:
+    """Open the gate from a visible console and print operational codes for the tester."""
+
+    def __init__(
+        self,
+        bus: EventBus,
+        session_info: SessionInfo,
+        locker: Locker,
+        *,
+        activity: Activity | None = None,
+    ) -> None:
+        self._bus = bus
+        self._session_info = session_info
+        self._locker = locker
+        self._activity = activity
+        self._poller: asyncio.Task[None] | None = None
+        self._desktop_ready = True
+        self._sleep_sec: int | None = None
+        self._started = False
+        self._session_id: int | None = None
+        # Subscribe once so repeated starts cannot handle a single request twice.
+        for event_type in (
+            LockRequested,
+            GraceStarted,
+            QuotaWarning,
+            UnlockGranted,
+            PolicyRejected,
+            OfflineModeChanged,
+        ):
+            bus.subscribe(event_type, self._on_notice)
+
+    async def start(self) -> None:
+        if self._started:
+            return
+        print(BANNER, flush=True)
+        self._started = True
+        active = self._session_info.active_console_session()
+        if active is None:
+            return
+        # Polling Windows input and locking are safe only from the console user's process.
+        if self._activity is not None and self._session_info.session_of_pid(os.getpid()) != active:
+            self._print("console_session_required")
+            return
+        self._session_id = active
+        await self._bus.publish(TrayConnected(active))
+        if self._activity is not None:
+            self._desktop_ready = True
+            _, self._sleep_sec = self._activity()
+            self._poller = asyncio.create_task(self._poll_activity())
+
+    async def stop(self) -> None:
+        self._started = False
+        if self._poller is not None:
+            self._poller.cancel()
+            await asyncio.gather(self._poller, return_exceptions=True)
+            self._poller = None
+        if self._session_id is not None:
+            self._session_id = None
+            await self._bus.publish(TrayLost())
+
+    async def _poll_activity(self) -> None:
+        """Keep the meter supplied with fresh input while the Windows console runs."""
+        while self._session_id is not None:
+            await asyncio.sleep(1)
+            await self.sample_activity()
+
+    async def sample_activity(self) -> None:
+        """Report desktop changes and forward only an idle duration to the meter."""
+        session_id = self._session_id
+        if self._activity is None or session_id is None:
+            return
+        if session_id != self._session_info.active_console_session():
+            self._session_id = None
+            await self._bus.publish(TrayLost())
+            await self._bus.publish(SessionChanged("console_disconnect", session_id))
+            return
+        idle_sec, sleep_sec = self._activity()
+        if sleep_sec is not None:
+            # A change of two seconds is longer than the rounding between the two clocks.
+            if self._sleep_sec is not None and sleep_sec - self._sleep_sec >= 2:
+                await self._bus.publish(PowerEvent("resume"))
+            self._sleep_sec = sleep_sec
+        desktop_ready = idle_sec is not None
+        if desktop_ready != self._desktop_ready:
+            self._desktop_ready = desktop_ready
+            await self._bus.publish(SessionChanged("unlock" if desktop_ready else "lock", session_id))
+        if idle_sec is not None:
+            await self._bus.publish(UserInput(idle_sec))
+
+    def health(self) -> HealthReport:
+        """Let the supervisor restart the tray if its input polling task crashes."""
+        if self._poller is not None and self._poller.done() and self._session_id is not None:
+            return HealthReport(ok=False, code="dev_tray_poll_failed")
+        return HealthReport(ok=True)
+
+    async def _on_notice(self, event: Notice) -> None:
+        if not self._started:
+            return
+        match event:
+            case LockRequested(reason_code=reason):
+                if self._session_id is not None and self._session_id == self._session_info.active_console_session():
+                    line = f"lock reason={reason}"
+                    try:
+                        self._locker.lock()
+                    except OSError:
+                        line += " code=lock_workstation_failed"
+                    self._print(line)
+            case GraceStarted(seconds=seconds, reason_code=reason):
+                self._print(f"grace seconds={seconds} reason={reason}")
+            case QuotaWarning(minutes_left=minutes):
+                self._print(f"quota_warning minutes_left={minutes}")
+            case UnlockGranted():
+                self._print("unlock_granted")
+            case PolicyRejected(code=code):
+                self._print(f"policy_rejected code={code}")
+            case OfflineModeChanged(mode=mode):
+                self._print(f"offline_mode_changed mode={mode}")
+
+    @staticmethod
+    def _print(line: str) -> None:
+        print(f"dev_tray: {line}", flush=True)
+
+
+class DevTrayModule(Module):
+    """Give the stand-in the same start and stop lifecycle as the other modules."""
+
+    name = "dev_tray"
+
+    def __init__(self, bus: EventBus, ctx: AgentContext, tray: DevTrayStandIn) -> None:
+        super().__init__(bus, ctx)
+        self._tray = tray
+
+    async def start(self) -> None:
+        await self._tray.start()
+
+    async def stop(self) -> None:
+        await self._tray.stop()
+
+    async def health(self) -> HealthReport:
+        return self._tray.health()

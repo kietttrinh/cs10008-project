@@ -79,12 +79,6 @@ def test_f4_6_windows_service_names_come_from_the_catalog() -> None:
     assert (OGKService._svc_display_name_, OGKService._svc_description_) == (name, description)
 
 
-def test_f4_6_windows_service_accepts_only_stop_for_now() -> None:
-    # Session and power events belong to T-021; until then only STOP is accepted.
-    service, _ = bare_service(StubHost())
-    assert service.GetAcceptedControls() == win32service.SERVICE_ACCEPT_STOP
-
-
 def test_f4_6_windows_svcstop_only_signals() -> None:
     host = StubHost()
     service, reported = bare_service(host)
@@ -128,10 +122,28 @@ def test_f4_6_windows_svcdorun_waits_for_the_agent_shutdown_budget() -> None:
     assert small.stop_timeouts == [8.0]  # never below the service's own minimum
 
 
-def test_f4_6_windows_production_agent_has_no_enforcing_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # NT1 gate on the builder the service REALLY uses, not only on build_agent().
+def test_f4_6_windows_production_agent_starts_runtime_without_dev_tray(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The SCM uses the runtime builder without the interactive test option.
     monkeypatch.setenv("PROGRAMDATA", str(tmp_path))
     agent = service_framework._build_production_agent()
-    assert agent.modules == ()
+    assert [module.name for module in agent.modules] == ["screen_time", "policy_engine"]
     assert agent.ctx.data_dir == tmp_path / "OGK"
     assert agent.ctx.data_dir.is_dir()
+
+
+def test_f4_6_windows_svcotherex_acknowledges_power_when_host_is_stopping() -> None:
+    from ogk_agent.platform.session_signals import PBT_APMSUSPEND
+    from ogk_agent.service.bus_messages import PowerEvent
+
+    events: list[object] = []
+
+    class StoppingHost(StubHost):
+        def publish(self, event: object) -> bool:
+            events.append(event)
+            return False
+
+    service, _ = bare_service(StoppingHost())
+    assert service.SvcOtherEx(win32service.SERVICE_CONTROL_POWEREVENT, PBT_APMSUSPEND, None) is None
+    assert events == [PowerEvent("suspend")]

@@ -1,6 +1,7 @@
 """Exe entry point: no arguments -> hand over to the SCM; with arguments -> a command.
 
     python -m ogk_agent.service debug            run in the console, any OS (Ctrl+C stops)
+    python -m ogk_agent.service debug --dev-tray  use the visible tray stand-in from a checkout
     python -m ogk_agent.service start | stop     standard pywin32 commands (Windows)
     install / remove                             use the scripts in apps/agent/installer/dev/
 
@@ -42,12 +43,32 @@ def _load_windows_entry() -> ServiceEntry:
     return WindowsServiceEntry()
 
 
-def _run_debug() -> int:
+def _run_debug(*, dev_tray: bool = False) -> int:
     """Run the production agent in the console. Owner: SV-Client · Task: T-013"""
     from ogk_agent.service.agent import build_production_agent
     from ogk_agent.service.console import run_console
 
-    return run_console(build_production_agent)
+    return (
+        run_console(lambda: build_production_agent(dev_tray=True)) if dev_tray else run_console(build_production_agent)
+    )
+
+
+def _run_status() -> int:
+    """Print the current agent status file (`status.json`) and return 0, or 1 if unavailable.
+
+    Owner: SV-Client · Task: T-021
+    """
+    from ogk_agent.service.paths import service_data_dir
+    from ogk_agent.service.status import StatusUnavailable, format_status, read_status
+
+    status_path = service_data_dir() / "status.json"
+    try:
+        snapshot = read_status(status_path)
+    except StatusUnavailable:
+        print("status_unavailable: status.json is missing or unreadable.", file=sys.stderr)
+        return 1
+    print(format_status(snapshot))
+    return 0
 
 
 def main(
@@ -59,12 +80,21 @@ def main(
 ) -> int:
     """Choose the branch and return the process exit code (2 = refused).
 
-    Owner: SV-Client · Task: T-013
+    Owner: SV-Client · Task: T-013, T-021
     """
     args = list(sys.argv if argv is None else argv)
     command = args[1] if len(args) > 1 else ""
+    if "--dev-tray" in args[1:]:
+        from ogk_agent.service.resources import dev_tray_available
+
+        if args[1:] != ["debug", "--dev-tray"] or not dev_tray_available():
+            print("--dev-tray is only available with the source debug command.", file=sys.stderr)
+            return 2
+        return _run_debug(dev_tray=True)
     if command == "debug":  # no SCM and no pywin32: works on every OS
         return run_debug()
+    if command == "status":  # reads status.json directly: works on every OS
+        return _run_status()
     if platform != "win32":
         print(NOT_WINDOWS, file=sys.stderr)
         return 2

@@ -16,17 +16,35 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import sys
 import threading
 from collections.abc import Callable, Sequence
+from importlib import import_module
 from pathlib import Path
 
+import structlog
 from ogk_core.domain.clock import Clock, TrustedTime
+from ogk_core.domain.offline import OfflinePolicyStrategy, get_strategy
 
 from ogk_agent.modules.base import AgentContext, Module
+from ogk_agent.modules.policy_engine import PolicyEngine
+from ogk_agent.modules.policy_verifier import PolicyVerifier
+from ogk_agent.modules.screen_time import ScreenTimeMeter
+from ogk_agent.platform.session_signals import SessionInfo
 from ogk_agent.platform.system_clock import SystemClock
+from ogk_agent.service.config import AgentConfig, ConfigError, load_config
 from ogk_agent.service.event_bus import EventBus
+from ogk_agent.service.gate import EnforcementGate
+from ogk_agent.service.logging_setup import configure_logging
 from ogk_agent.service.paths import service_data_dir
+from ogk_agent.service.resources import dev_tray_available, find_nt6_allowlist
+from ogk_agent.service.status import StatusWriter
 from ogk_agent.service.supervisor import Supervisor, SupervisorConfig
+from ogk_agent.store.pinned_keys import PinnedKeysError, load_pinned_keys
+from ogk_agent.store.policy_cache import PolicyCache
+from ogk_agent.store.state_store import StateStore
+
+log = structlog.get_logger()
 
 # A module cannot be built before the bus and the context exist, so the composition
 # root receives "how to build it" (a factory) instead of a finished module. A Module
@@ -131,6 +149,25 @@ class Agent:
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(stop.set)
 
+    def publish_threadsafe(self, event: object) -> bool:
+        """Publish an event on the bus from ANY thread (the SCM control handler).
+
+        `EventBus.publish_nowait` must run on the loop thread, so this only schedules
+        it there with `loop.call_soon_threadsafe` and returns at once. False means the
+        event was dropped: `run()` has not started yet or the loop is closed. If the
+        loop is alive but the bus is already closed, `publish_nowait` ignores it later.
+        Never raises (same pattern as `request_stop`).
+        """
+        with self._lock:
+            loop = self._loop
+            if loop is None:
+                return False
+            try:
+                loop.call_soon_threadsafe(self.bus.publish_nowait, event)
+            except RuntimeError:  # the loop has just closed
+                return False
+            return True
+
     def _attach_to_loop(self) -> asyncio.Event:
         stop = asyncio.Event()
         with self._lock:
@@ -163,16 +200,99 @@ def build_agent(
     Owner: SV-Client · Task: T-013
     """
     real_clock: Clock = clock if clock is not None else SystemClock()
-    bus = EventBus()
-    ctx = AgentContext(clock=real_clock, trusted_time=TrustedTime(real_clock), data_dir=data_dir)
+    bus, ctx = _build_context(data_dir, real_clock)
     return Agent(bus, ctx, [make(bus, ctx) for make in modules])
 
 
-def build_production_agent() -> Agent:
-    """The agent the service (and the console debug mode) really runs.
+def _build_context(data_dir: Path, clock: Clock) -> tuple[EventBus, AgentContext]:
+    return EventBus(), AgentContext(clock=clock, trusted_time=TrustedTime(clock), data_dir=data_dir)
 
-    NT1 gate: like `build_agent()`, it starts no enforcing module yet.
 
-    Owner: SV-Client · Task: T-013
-    """
-    return build_agent(data_dir=service_data_dir())
+def build_production_agent(*, dev_tray: bool = False) -> Agent:
+    """Share the gate, session lookup and verified policy across the production runtime."""
+    data_dir = service_data_dir()
+    configure_logging(data_dir)
+    config, strategy = _runtime_config(data_dir)
+    verifier = _policy_verifier(data_dir, config.child_id)
+    exempt_domains = find_nt6_allowlist(data_dir)
+    sessions = _production_session_info()
+    gate = EnforcementGate(session_info=sessions)
+
+    bus, ctx = _build_context(data_dir, SystemClock())
+    gate.attach(bus)
+    engine = PolicyEngine(
+        bus,
+        ctx,
+        verifier=verifier,
+        child_id=config.child_id,
+        cache=PolicyCache(data_dir / "policy.json"),
+        strategy=strategy,
+        standalone=config.standalone,
+        exempt_domains=exempt_domains,
+    )
+    meter = ScreenTimeMeter(
+        bus,
+        ctx,
+        gate=gate,
+        store=StateStore(data_dir / "state.json"),
+        effective_rules=engine.effective_rules,
+        standalone=config.standalone,
+        session_info=sessions,
+        status_writer=StatusWriter(data_dir / "status.json"),
+    )
+    # The meter must be listening before the engine announces the cached policy.
+    modules: list[Module] = [meter, engine]
+    if dev_tray and dev_tray_available():
+        modules.insert(0, _make_dev_tray(bus, ctx, sessions))
+    return Agent(bus, ctx, modules)
+
+
+def _runtime_config(data_dir: Path) -> tuple[AgentConfig, OfflinePolicyStrategy]:
+    """Use the same safe defaults for invalid settings and unknown strategies."""
+    try:
+        config = load_config(data_dir / "config.toml")
+        return config, get_strategy(config.strategy)
+    except ConfigError as exc:
+        log.warning("config_load_failed", code=exc.code)
+    except ValueError:
+        log.warning("config_load_failed", code="config_bad_value")
+    defaults = AgentConfig()
+    return defaults, get_strategy(defaults.strategy)
+
+
+def _policy_verifier(data_dir: Path, child_id: str | None) -> PolicyVerifier | None:
+    """Without pinned keys and a child ID, use the engine's built-in policy."""
+    try:
+        keys = load_pinned_keys(data_dir / "keys.json")
+    except (PinnedKeysError, RecursionError):
+        log.warning("pinned_keys_load_failed", code="pinned_keys_unavailable")
+        return None
+    return PolicyVerifier(keys, child_id) if child_id and keys else None
+
+
+def _production_session_info() -> SessionInfo:
+    """Load Windows APIs only on the OS that supplies them."""
+    if sys.platform == "win32":
+        from ogk_agent.platform.windows.session import WtsSessionInfo
+
+        return WtsSessionInfo()
+    from ogk_agent.platform.fake.session import FakeSessionInfo
+
+    return FakeSessionInfo(active=None)
+
+
+def _make_dev_tray(bus: EventBus, ctx: AgentContext, sessions: SessionInfo) -> Module:
+    """Keep the lock adapter outside the regular service startup path."""
+    # A runtime import keeps the stand-in out of the frozen service import graph.
+    tray_module = import_module("ogk_agent.service.dev_tray")
+
+    if sys.platform == "win32":
+        from ogk_agent.platform.windows.lock import WindowsLocker
+
+        locker = WindowsLocker()
+        tray = tray_module.DevTrayStandIn(bus, sessions, locker, activity=locker.sample_activity)
+        return tray_module.DevTrayModule(bus, ctx, tray)
+    from ogk_agent.platform.fake.lock import FakeLocker
+
+    tray = tray_module.DevTrayStandIn(bus, sessions, FakeLocker())
+    return tray_module.DevTrayModule(bus, ctx, tray)

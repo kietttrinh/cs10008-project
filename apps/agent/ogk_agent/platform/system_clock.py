@@ -5,9 +5,9 @@ Two different clocks, on purpose:
   cannot change it, so ALL time counting (screen time, timeouts) uses it.
 - `wall()` is the operating system's calendar clock in UTC. The child CAN change it,
   so it is never used for counting elapsed time. `TrustedTime` compares it with its
-  own time to detect tampering (F1.5), but it also takes its STARTING point from this
-  clock: a clock moved forward before the agent starts stays in effect, and the first
-  server contact does not pull it back yet (known gap, docs/specs/T-013.md section 8b).
+  own time to detect tampering (F1.5). It also takes its STARTING point from this clock,
+  so a clock moved forward before the agent starts is believed until the first server
+  contact corrects it; a device without a server cannot notice it.
   This adapter is the single place that reads it.
 
 It is plain Python (no Windows API), so it lives in `platform/` next to the fakes and

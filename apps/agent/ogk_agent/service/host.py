@@ -62,6 +62,7 @@ class AgentLike(Protocol):
     async def run(self) -> None: ...
     def request_stop(self) -> None: ...
     def shutdown_budget(self) -> float: ...
+    def publish_threadsafe(self, event: object) -> bool: ...
 
 
 class ServiceEntry(Protocol):
@@ -178,6 +179,22 @@ class ServiceHost:
     def wait(self, timeout: float | None = None) -> bool:
         """Sleep until a stop was requested or the loop thread ended; False on timeout."""
         return self._wake.wait(timeout)
+
+    def publish(self, event: object) -> bool:
+        """Hand a Windows session/power event to the agent's bus. Safe from any thread.
+
+        Called on the SCM control-handler thread, so it never blocks and never raises:
+        the lock is held only to read the agent field, and the agent does the
+        thread-hop itself (`loop.call_soon_threadsafe`). Returns False and drops the
+        event when no agent is running (not built yet, stopping, or already gone); the
+        log line is the fixed code `event_dropped`, never the event's content.
+        """
+        with self._lock:
+            agent = self._agent
+        accepted = agent is not None and not self._stop_requested.is_set() and agent.publish_threadsafe(event)
+        if not accepted:
+            self._control.log_info("event_dropped")
+        return accepted
 
     def stop_budget(self, default: float) -> float:
         """How long `stop()` should wait: `default`, or more if the agent needs it."""
