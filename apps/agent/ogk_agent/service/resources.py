@@ -1,4 +1,7 @@
-"""Find the NT6 list in an installation or a source checkout."""
+"""Find the NT6 list in an installation or a source checkout.
+
+Owner: SV-Client · Task: T-021
+"""
 
 from __future__ import annotations
 
