@@ -58,6 +58,8 @@ Cookie `ogk_lang` (`vi`/`en`, 1 năm) chỉ lưu lựa chọn ngôn ngữ ở tr
 | `old_value`, `new_value` | Biết luật thay đổi thế nào | 1 năm | Phụ huynh; trẻ |
 | `prev_hash`, `hash` | Phát hiện sửa/xóa nhật ký | 1 năm | Không hiển thị |
 
+Trên máy trẻ (IPC `PolicyChanges` và các ViewModel dashboard), chỉ hiển thị thay đổi luật đã ký kèm tên hiển thị (`actor_display`); không gửi IP, email hay dữ liệu sử dụng bổ sung.
+
 ## 5. Dữ liệu chỉ nằm trên máy trẻ
 
 | Dữ liệu | Mục đích | Thời hạn |
