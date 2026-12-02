@@ -32,8 +32,14 @@
     "other": "{count} minutes left for today."
   },
   "grace.title": "Save your work!",
-  "grace.body": "The computer will lock in {seconds} seconds.",
+  "grace.body": {
+    "one": "The computer will lock in {count} second.",
+    "other": "The computer will lock in {count} seconds."
+  },
   "grace.done": "I've saved my work",
+  "grace.minimize": "Minimize",
+  "grace.expand": "Expand",
+  "grace.compact_seconds": "{seconds}s",
   "blocked.app.title": "{subject} is paused",
   "blocked.domain.title": "{subject} is blocked",
   "reason.category_blocked": "This site is in the {category} group. Rule set by {set_by}.",

@@ -30,8 +30,13 @@
     "other": "Còn {count} phút nữa là hết giờ hôm nay."
   },
   "grace.title": "Lưu bài nhé!",
-  "grace.body": "Máy sẽ khóa sau {seconds} giây.",
+  "grace.body": {
+    "other": "Máy sẽ khóa sau {count} giây."
+  },
   "grace.done": "Em lưu bài xong rồi",
+  "grace.minimize": "Thu gọn",
+  "grace.expand": "Mở rộng",
+  "grace.compact_seconds": "{seconds}s",
   "blocked.app.title": "Ứng dụng {subject} tạm dừng",
   "blocked.domain.title": "Trang {subject} bị chặn",
   "reason.category_blocked": "Trang này thuộc nhóm {category}. Luật do {set_by} đặt.",
