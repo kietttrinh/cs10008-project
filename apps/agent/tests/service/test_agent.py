@@ -422,3 +422,63 @@ async def test_production_logs_missing_nt6_list(
     async with running_agent(agent):
         entries = (tmp_path / "logs" / "agent.log").read_text(encoding="utf-8").splitlines()
         assert "nt6_list_missing" in {json.loads(line).get("code") for line in entries}
+
+
+class _Marker(Module):
+    """A stand-in module that only marks where AppGuard would sit."""
+
+    name = "marker"
+
+    async def start(self) -> None:
+        return None
+
+    async def stop(self) -> None:
+        return None
+
+
+def test_app_guard_is_only_built_on_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Process monitoring needs Windows APIs: elsewhere the production agent simply has no AppGuard."""
+    monkeypatch.setattr(agent_module.sys, "platform", "darwin")
+    assert agent_module._app_guard_module(EventBus(), None, None, None) is None  # type: ignore[arg-type]
+
+
+async def test_production_agent_places_app_guard_between_meter_and_engine(
+    tmp_path: Path, production_builder: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    marker = _Marker(EventBus(), None)  # type: ignore[arg-type]
+    monkeypatch.setattr(agent_module, "_app_guard_module", lambda bus, ctx, gate, sessions: marker)
+    agent = agent_module.build_production_agent()
+    assert [type(module).__name__ for module in agent.modules] == ["ScreenTimeMeter", "_Marker", "PolicyEngine"]
+
+
+def _load_process_monitors() -> None:
+    """psutil refuses to import while `sys.platform` is faked, so load the monitors first."""
+    import ogk_agent.platform.polling_monitor
+    import ogk_agent.platform.windows.process_monitor  # noqa: F401
+
+
+def test_b2_production_app_guard_is_given_the_session_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without the lookup AppGuard would not check whose process it ends, so the wiring is tested."""
+    from ogk_agent.platform.fake.session import FakeSessionInfo
+
+    _load_process_monitors()
+    monkeypatch.setattr(agent_module.sys, "platform", "win32")
+    sessions = FakeSessionInfo(active=1)
+    guard = agent_module._app_guard_module(EventBus(), None, None, sessions)  # type: ignore[arg-type]
+    assert guard is not None
+    assert guard._sessions is sessions  # type: ignore[attr-defined]
+
+
+def test_s3_no_app_guard_when_the_windows_folder_is_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
+    """If nothing says where Windows is, the safe choice is to run without AppGuard and say why."""
+    from ogk_agent.modules import app_guard as app_guard_module
+    from structlog.testing import capture_logs
+
+    _load_process_monitors()
+    monkeypatch.setattr(agent_module.sys, "platform", "win32")
+    monkeypatch.delenv("SystemRoot", raising=False)
+    monkeypatch.delenv("windir", raising=False)
+    monkeypatch.setattr(app_guard_module, "_FALLBACK_SYSTEM_ROOT", "")
+    with capture_logs() as logs:
+        assert agent_module._app_guard_module(EventBus(), None, None, None) is None  # type: ignore[arg-type]
+    assert [(entry["event"], entry["code"]) for entry in logs] == [("app_guard_unavailable", "system_root_unknown")]

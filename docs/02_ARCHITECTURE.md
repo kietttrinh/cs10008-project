@@ -240,13 +240,13 @@ class Module(ABC):
 |--------|-----------|---------|
 | `PolicyEngine` | `PolicyReceived` | `PolicyActivated`, `PolicyRejected` |
 | `ScreenTimeMeter` | `UserInput`, `SessionChanged`, `PowerEvent`, `CommandReceived`, `PolicyActivated` | `QuotaWarning`, `LockRequested` |
-| `AppGuard` | `ProcessStarted`, `PolicyActivated` | `BlockedApp`, `UsageEvent` |
+| `AppGuard` | `PolicyActivated`, `BudgetsChanged`, `BudgetExhausted`, `ForegroundReported`, `TrayConnected` (+ tiến trình mới từ port `ProcessMonitor`) | `AppBlocked` |
 | `DnsGuard` | `PolicyActivated` | `BlockedDomain`, `DomainSeen` |
 | `SyncClient` | `UsageEvent` (→ outbox) | `PolicyReceived`, `CommandReceived` |
 | `CommandChannel` (WS) | — | `CommandReceived` |
 | `TrayBridge` (IPC) | `QuotaWarning`, `Blocked*`, `LockRequested` | `UserInput`, `ChildRequest` |
 
-`ScreenTimeMeter` không phát `UsageEvent`. Các đợt khóa được bộ ghi outbox (T-014) chuyển thành sự kiện sử dụng loại `locked`.
+`ScreenTimeMeter` không phát `UsageEvent`. Các đợt khóa được bộ ghi outbox (T-014) chuyển thành sự kiện sử dụng loại `locked`. `AppGuard` cũng không phát `UsageEvent`: sự kiện sử dụng `blocked_app` do chính bộ ghi đó tạo từ `AppBlocked` (T-014, WP-E).
 
 `Supervisor` khởi động module theo thứ tự phụ thuộc, gọi `health()` định kỳ, restart module chết với backoff — một module lỗi (vd WS) **không** kéo sập module khác (DNS vẫn chạy). Đây là cách đạt "ổn định" ở mức thiết kế.
 
@@ -291,8 +291,13 @@ class Clock(Protocol):
 
 
 class ProcessMonitor(Protocol):
-    def events(self) -> AsyncIterator[ProcessInfo]: ...
-    def terminate(self, pid: int) -> bool: ...
+    kind: str  # "wmi" | "poll" | "fake", báo trong health là monitor=<kind>
+
+    def events(self) -> AsyncIterator[ProcessStart]: ...  # ProcessStart(pid, name, create_time, session_id, user)
+    def running(self) -> list[ProcessStart]: ...
+    def exe_path(self, pid: int, create_time: float) -> Path | None: ...
+    def terminate(self, pid: int, create_time: float) -> bool: ...
+    def healthy(self) -> bool: ...
 
 
 class SessionController(Protocol):  # do tray thực thi
@@ -308,6 +313,8 @@ class SystemDnsConfigurator(Protocol):
 class SecretStore(Protocol):  # DPAPI (agent) / env (server)
     def get(self, key: str) -> bytes: ...
 ```
+
+`create_time` là cách chống tái sử dụng PID: Windows giao PID của tiến trình đã kết thúc cho tiến trình mới, nên chỉ kết thúc tiến trình khi PID vẫn có đúng thời điểm tạo đã được đánh giá. `SystemPathGuard` chỉ bảo vệ file ảnh dưới `%SystemRoot%` khi một tài khoản tin cậy (SYSTEM, Administrators, TrustedInstaller) sở hữu file đó, đọc qua port `FileOwnerReader`; bản sao do trẻ tạo trong thư mục ghi được như `C:\Windows\Temp` thuộc về trẻ nên không "bất tử", và nếu không đọc được chủ sở hữu thì file vẫn được bảo vệ (an toàn khi lỗi).
 
 ## 5. Mô hình dữ liệu (server)
 

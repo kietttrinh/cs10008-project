@@ -3,6 +3,7 @@
 import pytest
 from ogk_agent.platform.fake.session import FakeSessionInfo
 from ogk_agent.service.bus_messages import (
+    AppBlocked,
     GraceStarted,
     LockRequested,
     OfflineModeChanged,
@@ -37,6 +38,7 @@ async def test_dev_tray_handles_events_only_while_running(capsys: pytest.Capture
         UnlockGranted("private-id"),
         PolicyRejected("malformed", None),
         OfflineModeChanged("degraded_safe"),
+        AppBlocked("game.exe", "games", "app_blocked", "private-name"),
     ):
         await bus.publish(event)
     assert locker.calls == 1
@@ -47,6 +49,7 @@ async def test_dev_tray_handles_events_only_while_running(capsys: pytest.Capture
         "dev_tray: unlock_granted",
         "dev_tray: policy_rejected code=malformed",
         "dev_tray: offline_mode_changed mode=degraded_safe",
+        "dev_tray: app_blocked name=game.exe reason=app_blocked category=games",
     ]
     await tray.stop()
     assert not gate.is_open
