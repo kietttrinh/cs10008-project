@@ -10,6 +10,7 @@ import signal
 import sys
 
 from ogk_core.i18n.translator import Translator
+from ogk_core.protocol import ipc
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
@@ -19,6 +20,7 @@ from tray.prefs import PrefsStore, default_prefs_path, initial_locale
 from tray.presenter import TrayPresenter
 
 DEMO_INTERVAL_MS = 3000
+GRACE_DEMO_HOLD_MS = 15000
 
 
 def _set_windows_app_id() -> None:
@@ -55,8 +57,9 @@ def main() -> int:
         msg = next(script, None)
         if msg is None:
             timer.stop()
-        else:
-            tray.handle(msg)
+            return
+        tray.handle(msg)
+        timer.setInterval(GRACE_DEMO_HOLD_MS if isinstance(msg, ipc.GraceStart) else DEMO_INTERVAL_MS)
 
     timer.timeout.connect(tick)
     timer.start()

@@ -1,8 +1,315 @@
-"""Always-on-top 60 s grace-period window with an "I've saved my work" button.
+"""GraceWindow: always-on-top, draggable, collapsible 60 s grace-period countdown card.
 
 Owner: SV-UI · Task: T-023
 """
 
 from __future__ import annotations
 
-# TODO(T-023): implement — see docs/05_IMPLEMENTATION.md and docs/specs/<task>.md
+from ogk_core.protocol import ipc
+from PySide6.QtCore import QPoint, Qt, QTimer, Signal
+from PySide6.QtGui import QGuiApplication, QMouseEvent
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLayout,
+    QProgressBar,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from tray.windows.grace_presenter import GracePresenter, GraceSnapshot
+
+_STYLESHEET = """
+QFrame#card {
+    background-color: #FFFFFF;
+    border: 2px solid #F59E0B;
+    border-radius: 14px;
+    font-family: "Segoe UI", sans-serif;
+}
+QLabel#iconLabel { font-size: 16pt; }
+QLabel#titleLabel { font-size: 13pt; font-weight: 700; color: #0F172A; }
+QLabel#bodyLabel { font-size: 11.5pt; font-weight: 700; color: #B45309; }
+QLabel#compactLabel { font-size: 12pt; font-weight: 700; color: #B45309; padding: 2px 6px; }
+QLabel#reasonLabel {
+    background-color: #FFFBEB;
+    color: #475569;
+    border: 1px solid #FDE68A;
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-size: 9.5pt;
+}
+QProgressBar#countdownBar {
+    background-color: #E2E8F0;
+    border: none;
+    border-radius: 5px;
+    min-height: 10px;
+    max-height: 10px;
+}
+QProgressBar#countdownBar::chunk {
+    background-color: #F59E0B;
+    border-radius: 5px;
+}
+QPushButton#toggleBtn {
+    background-color: #FEF3C7;
+    color: #92400E;
+    border: 1px solid #FDE68A;
+    border-radius: 8px;
+    font-size: 11pt;
+    font-weight: 700;
+    min-width: 30px;
+    max-width: 30px;
+    min-height: 30px;
+    max-height: 30px;
+}
+QPushButton#toggleBtn:hover { background-color: #FDE68A; }
+QPushButton#doneBtn {
+    background-color: #2563EB;
+    color: #FFFFFF;
+    border: none;
+    border-radius: 9px;
+    padding: 10px 14px;
+    font-size: 10pt;
+    font-weight: 600;
+    min-height: 42px;
+}
+QPushButton#doneBtn:hover { background-color: #1D4ED8; }
+QPushButton#moreTimeBtn {
+    background-color: #F1F5F9;
+    color: #0F172A;
+    border: 1px solid #CBD5E1;
+    border-radius: 9px;
+    padding: 10px 14px;
+    font-size: 10pt;
+    font-weight: 600;
+    min-height: 42px;
+}
+QPushButton#moreTimeBtn:hover { background-color: #E2E8F0; }
+"""
+
+
+class GraceWindow(QWidget):
+    """Calm, always-on-top, draggable & collapsible 60 s countdown card. Owner: SV-UI · Task: T-023"""
+
+    done_clicked = Signal()
+    more_time_clicked = Signal()
+
+    def __init__(self, presenter: GracePresenter, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.presenter = presenter
+        self.is_minimized = False
+        self._drag_offset: QPoint | None = None
+        self.setWindowFlags(Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setMinimumWidth(360)
+        self.setStyleSheet(_STYLESHEET)
+
+        self.timer = QTimer(self)
+        self.timer.setInterval(1000)
+        self.timer.timeout.connect(self._on_tick)
+
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(6, 6, 6, 6)
+        outer.setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)
+
+        card = QFrame(self)
+        card.setObjectName("card")
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(12, 12, 12, 12)
+        card_layout.setSpacing(0)
+
+        self.expanded_panel = self._build_expanded_panel(card)
+        self.compact_panel = self._build_compact_panel(card)
+        self.compact_panel.hide()
+
+        card_layout.addWidget(self.expanded_panel)
+        card_layout.addWidget(self.compact_panel)
+        outer.addWidget(card)
+
+    def _build_expanded_panel(self, parent: QWidget) -> QWidget:
+        panel = QWidget(parent)
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(4, 4, 4, 4)
+        layout.setSpacing(10)
+
+        header = QHBoxLayout()
+        header.setSpacing(8)
+        icon_lbl = QLabel("⏳", panel)
+        icon_lbl.setObjectName("iconLabel")
+        self.title_label = QLabel("", panel)
+        self.title_label.setObjectName("titleLabel")
+        self.minimize_btn = QPushButton("▾", panel)
+        self.minimize_btn.setObjectName("toggleBtn")
+        self.minimize_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.minimize_btn.clicked.connect(lambda: self.set_minimized(True))
+        header.addWidget(icon_lbl)
+        header.addWidget(self.title_label, 1)
+        header.addWidget(self.minimize_btn)
+        layout.addLayout(header)
+
+        self.body_label = QLabel("", panel)
+        self.body_label.setObjectName("bodyLabel")
+        self.body_label.setWordWrap(True)
+        layout.addWidget(self.body_label)
+
+        self.progress_bar = QProgressBar(panel)
+        self.progress_bar.setObjectName("countdownBar")
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setTextVisible(False)
+        layout.addWidget(self.progress_bar)
+
+        self.reason_label = QLabel("", panel)
+        self.reason_label.setObjectName("reasonLabel")
+        self.reason_label.setWordWrap(True)
+        layout.addWidget(self.reason_label)
+
+        self._build_buttons(panel, layout)
+        return panel
+
+    def _build_compact_panel(self, parent: QWidget) -> QWidget:
+        panel = QWidget(parent)
+        row = QHBoxLayout(panel)
+        row.setContentsMargins(4, 0, 2, 0)
+        row.setSpacing(8)
+        self.compact_label = QLabel("", panel)
+        self.compact_label.setObjectName("compactLabel")
+        self.expand_btn = QPushButton("▴", panel)
+        self.expand_btn.setObjectName("toggleBtn")
+        self.expand_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.expand_btn.clicked.connect(lambda: self.set_minimized(False))
+        row.addWidget(self.compact_label)
+        row.addWidget(self.expand_btn)
+        return panel
+
+    def _build_buttons(self, panel: QWidget, layout: QVBoxLayout) -> None:
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.done_btn = QPushButton("", panel)
+        self.done_btn.setObjectName("doneBtn")
+        self.done_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.done_btn.clicked.connect(self._on_done)
+        self.more_time_btn = QPushButton("", panel)
+        self.more_time_btn.setObjectName("moreTimeBtn")
+        self.more_time_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.more_time_btn.clicked.connect(self.more_time_clicked.emit)
+        row.addWidget(self.done_btn, 1)
+        row.addWidget(self.more_time_btn, 1)
+        layout.addLayout(row)
+
+    def _apply(self, snap: GraceSnapshot) -> None:
+        self.title_label.setText(snap.title)
+        self.body_label.setText(snap.body)
+        self.compact_label.setText(snap.compact_countdown)
+        self.reason_label.setText(snap.reason)
+        self.reason_label.setVisible(bool(snap.reason))
+        self.done_btn.setText(snap.done_label)
+        self.more_time_btn.setText(snap.more_time_label)
+        self.minimize_btn.setToolTip(snap.minimize_tip)
+        self.expand_btn.setToolTip(snap.expand_tip)
+        self.progress_bar.setValue(snap.remaining_pct)
+
+    def _clamp_to_screen(self, pos: QPoint, w: int | None = None, h: int | None = None) -> QPoint:
+        screen = QGuiApplication.primaryScreen()
+        if screen is None:
+            return pos
+        avail = screen.availableGeometry()
+        win_w = self.width() if w is None else w
+        win_h = self.height() if h is None else h
+        max_x = max(avail.left(), avail.right() - win_w + 1)
+        max_y = max(avail.top(), avail.bottom() - win_h + 1)
+        return QPoint(min(max(pos.x(), avail.left()), max_x), min(max(pos.y(), avail.top()), max_y))
+
+    def _sync_size(self) -> tuple[int, int]:
+        layout = self.layout()
+        if layout is not None:
+            layout.activate()
+        hint = self.sizeHint()
+        w = max(self.minimumWidth(), hint.width())
+        h = max(self.minimumHeight(), hint.height())
+        self.resize(w, h)
+        return w, h
+
+    def _move_bottom_right(self) -> None:
+        screen = QGuiApplication.primaryScreen()
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        w, h = self._sync_size()
+        margin = 16
+        target = QPoint(avail.right() - w - margin, avail.bottom() - h - margin)
+        self.move(self._clamp_to_screen(target, w, h))
+
+    def set_minimized(self, minimized: bool) -> None:
+        """Toggle between the full card and a compact countdown pill with an expand arrow."""
+        anchor = self.geometry().bottomRight()
+        self.is_minimized = minimized
+        self.expanded_panel.setVisible(not minimized)
+        self.compact_panel.setVisible(minimized)
+        self.setMinimumWidth(0 if minimized else 360)
+        w, h = self._sync_size()
+        new_pos = QPoint(anchor.x() - w + 1, anchor.y() - h + 1)
+        self.move(self._clamp_to_screen(new_pos, w, h))
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            target = event.globalPosition().toPoint() - self._drag_offset
+            self.move(self._clamp_to_screen(target))
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self._drag_offset is not None:
+            self._drag_offset = None
+            self.unsetCursor()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def start(self, msg: ipc.GraceStart) -> None:
+        """Open (or update) the grace window in expanded mode and start the 1 s countdown."""
+        self._apply(self.presenter.start(msg))
+        self.is_minimized = False
+        self.expanded_panel.show()
+        self.compact_panel.hide()
+        self.setMinimumWidth(360)
+        self._move_bottom_right()
+        self.show()
+        self.raise_()
+        if msg.seconds > 0:
+            self.timer.start()
+        else:
+            self.timer.stop()
+
+    def _on_tick(self) -> None:
+        snap = self.presenter.tick()
+        self._apply(snap)
+        if snap.remaining_sec <= 0:
+            self.timer.stop()
+
+    def _on_done(self) -> None:
+        self.done_clicked.emit()
+        self.dismiss()
+
+    def retranslate(self) -> None:
+        """Update all texts in the active locale without resetting the countdown."""
+        self._apply(self.presenter.snapshot())
+
+    def dismiss(self) -> None:
+        """Stop the timer and hide the card without touching lock/quota state."""
+        self.timer.stop()
+        self.presenter.stop()
+        self.hide()
