@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: f8592dc75970abf0d93b5959d49e4e153f624dd84dcac95441c3ec416cc98c91 — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: c4d9fbafb35667da6383fb7b382f26af872952bc9955b9e825e35c2b67c1fc4b — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -251,7 +251,7 @@ The `Supervisor` starts modules in dependency order, calls `health()` periodical
 
 ```mermaid
 flowchart LR
-  Q[DNS query] --> V[ValidateFilter<br/>QDCOUNT=1, valid name] --> N6[NT6AllowFilter<br/>absolute exemption] --> DOH[DoHCanaryFilter<br/>use-application-dns.net → NXDOMAIN] --> SS[SafeSearchRewrite<br/>CNAME forcesafesearch] --> BL[PolicyDomainFilter<br/>suffix trie + category] --> C[CacheFilter<br/>TTL] --> U[UpstreamResolver<br/>UDP→TCP when TC=1]
+  Q[DNS query] --> V[ValidateFilter<br/>QDCOUNT=1, valid name] --> N6[NT6AllowFilter<br/>absolute exemption] --> DOH[DoHCanaryFilter<br/>use-application-dns.net → NXDOMAIN] --> BL[PolicyDomainFilter<br/>suffix trie + category] --> SS[SafeSearchRewrite<br/>CNAME forcesafesearch] --> C[CacheFilter<br/>TTL] --> U[UpstreamResolver<br/>UDP→TCP when TC=1]
 ```
 
 ```python

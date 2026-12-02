@@ -1,0 +1,218 @@
+"""DnsGuard as an agent Module: start / stop / health plus hot rule swaps (F2.3).
+
+The DNS filtering logic lives in `pipeline.py`. This file only wraps it so the future
+Supervisor can start it, stop it, ask "are you really serving?" and hand it new rules
+without a restart. While the guard is down the PC has no DNS at all (system DNS points
+at loopback): that is the intended fail-closed behaviour, never a silent fallback.
+
+Owner: SV-Client · Task: T-005
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import errno
+import ipaddress
+from collections.abc import Callable, Sequence
+
+from dnslib import DNSRecord
+from ogk_core.domain.domain_matcher import SuffixTrie
+
+from ogk_agent.modules.base import AgentContext, HealthReport, Module
+from ogk_agent.modules.dns_guard.pipeline import (
+    AlwaysAllowFilter,
+    CacheFilter,
+    Ctx,
+    DnsFilter,
+    DnsServer,
+    DohCanaryFilter,
+    Next,
+    Pipeline,
+    PolicyFilter,
+    SafeSearchFilter,
+    ValidateFilter,
+    Verdict,
+)
+from ogk_agent.service.event_bus import EventBus
+
+# "IPv6 is not present on this PC" errnos. Anything else (above all EADDRINUSE) is a
+# real failure: another process on [::1]:53 would answer the child's IPv6 queries.
+_IPV6_ABSENT = (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL)
+
+
+def _ignore_block(name: str, verdict: Verdict) -> None:
+    """Default block callback: do nothing."""
+
+
+def _check_loopback(listen: Sequence[tuple[str, int]]) -> None:
+    """Refuse any address that is not a loopback IP literal, and require an IPv4 one.
+
+    A DNS filter listening on a LAN address would become an open resolver that other
+    machines could use (and abuse for amplification attacks). IPv4 loopback is required
+    because it is the address the system DNS setting points at: a guard without it
+    would "start" but serve nobody. IPv6 is optional (some PCs have none).
+    """
+    has_ipv4 = False
+    for host, _port in listen:
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:  # not an IP literal, for example a host name
+            raise ValueError(f"DnsGuard only binds loopback IP addresses, got {host!r}") from None
+        if not address.is_loopback:
+            raise ValueError(f"DnsGuard only binds loopback IP addresses, got {host!r}")
+        has_ipv4 = has_ipv4 or address.version == 4
+    if not has_ipv4:
+        raise ValueError("DnsGuard needs at least one IPv4 loopback address in `listen`")
+
+
+def _is_ipv6(host: str) -> bool:
+    return ipaddress.ip_address(host).version == 6
+
+
+class _SkipForNt6(DnsFilter):
+    """Wraps an extra filter so it never sees an NT6 name.
+
+    The NT6 allowlist (the OGK server, always reachable) must win over everything. An
+    extra filter could block such a name or overwrite `ctx.verdict` and erase the "nt6"
+    mark, so for those names the wrapper passes the query straight on.
+
+    Owner: SV-Client · Task: T-005
+    """
+
+    def __init__(self, inner: DnsFilter) -> None:
+        self._inner = inner
+
+    async def handle(self, ctx: Ctx, nxt: Next) -> DNSRecord:
+        if ctx.verdict.reason == "nt6":
+            return await nxt(ctx)
+        return await self._inner.handle(ctx, nxt)
+
+
+class DnsGuard(Module):
+    """Web-filtering DNS proxy on loopback, started and watched like every other Module.
+
+    Owner: SV-Client · Task: T-005
+    """
+
+    name = "dns_guard"
+
+    def __init__(
+        self,
+        bus: EventBus,
+        ctx: AgentContext,
+        *,
+        upstream: Next,
+        rules: SuffixTrie | None = None,
+        on_block: Callable[[str, Verdict], None] = _ignore_block,
+        allowlist: Sequence[str] = (),
+        extra_filters: Sequence[DnsFilter] = (),
+        listen: Sequence[tuple[str, int]] = (("127.0.0.1", 53), ("::1", 53)),
+    ) -> None:
+        super().__init__(bus, ctx)
+        _check_loopback(listen)
+        self._listen = tuple(listen)
+        self._policy = PolicyFilter(rules or SuffixTrie(), on_block)
+        self._cache = CacheFilter()
+        # Order matters. Validate first (garbage never reaches other filters). Then the NT6
+        # allowlist (sets verdict.reason == "nt6"; later filters leave the name alone).
+        # Then caller extras (wrapped, so they cannot touch NT6 names) and the DoH canary.
+        # The policy comes BEFORE SafeSearch: a name the parent blocked must be answered
+        # with the block, not with a SafeSearch CNAME (otherwise "www.site" would escape a
+        # block on "site"). The cache is last, so only final answers are stored.
+        self._pipeline = Pipeline(
+            [
+                ValidateFilter(),
+                AlwaysAllowFilter(allowlist),
+                *(_SkipForNt6(extra) for extra in extra_filters),
+                DohCanaryFilter(),
+                self._policy,
+                SafeSearchFilter(upstream),
+                self._cache,
+            ],
+            terminal=upstream,
+        )
+        self._servers: list[DnsServer] = []
+        # start() and stop() take turns: one can never run in the middle of the other.
+        self._lock = asyncio.Lock()
+        self._ipv6_unavailable = False
+
+    async def start(self) -> None:
+        """Open every listener; if any required one fails, close what was opened and raise."""
+        async with self._lock:
+            if self._servers:
+                raise RuntimeError("DnsGuard is already started")
+            self._ipv6_unavailable = False
+            started: list[DnsServer] = []
+            try:
+                for host, port in self._listen:
+                    srv = DnsServer(self._pipeline, host, port)
+                    try:
+                        await srv.start()
+                    except OSError as exc:
+                        if not (_is_ipv6(host) and exc.errno in _IPV6_ABSENT):
+                            raise
+                        self._ipv6_unavailable = True  # no IPv6 stack: nothing to leak through
+                        continue
+                    started.append(srv)
+                if not started:  # cannot happen (IPv4 is required), but never "start" with nothing open
+                    raise RuntimeError("DnsGuard started no listener")
+                self._servers = started
+            except BaseException:  # BaseException on purpose: a cancelled start must clean up too
+                for srv in started:
+                    with contextlib.suppress(Exception):  # keep the ORIGINAL error visible
+                        await srv.aclose()
+                raise
+
+    async def stop(self) -> None:
+        """Close every listener and wait until its sockets and tasks are gone. Safe to repeat.
+
+        All servers are closed at the same time, so one slow or failing close cannot delay
+        the others. The list is emptied only after they are closed, so a start() that
+        waited for this stop() never finds a half-closed guard.
+        """
+        async with self._lock:
+            servers = list(self._servers)
+            self._ipv6_unavailable = False
+            try:
+                results = await asyncio.gather(*(srv.aclose() for srv in servers), return_exceptions=True)
+            except asyncio.CancelledError:
+                # Cancelled before some closers even ran: release those sockets synchronously.
+                for srv in servers:
+                    srv.close()
+                self._servers = []
+                raise
+            self._servers = []
+            for result in results:
+                if isinstance(result, Exception):
+                    raise result  # the first problem, reported after everything was closed
+
+    async def health(self) -> HealthReport:
+        """Report from the real sockets, not from a flag, so a dead listener is noticed."""
+        if not self._servers:
+            return HealthReport(False, "not_serving", "not_started")
+        for srv in self._servers:
+            family = "6" if _is_ipv6(srv.host) else "4"
+            udp_ok, tcp_ok = srv.status()
+            if not udp_ok:
+                return HealthReport(False, "not_serving", f"udp{family}")  # protocol only, never an address
+            if not tcp_ok:
+                return HealthReport(False, "not_serving", f"tcp{family}")
+        return HealthReport(True, "ok", "ipv6_unavailable" if self._ipv6_unavailable else "")
+
+    def endpoints(self) -> list[tuple[str, int]]:
+        """(host, real bound port) of every started listener. Tests use it with port 0."""
+        return [(srv.host, srv.port) for srv in self._servers]
+
+    def apply_rules(self, rules: SuffixTrie) -> None:
+        """Swap in a new rule trie without a restart or a dropped query.
+
+        The swap is ONE reference assignment: on the event loop it cannot be seen half
+        done, and PolicyFilter reads `self.rules` once per query, so each query is judged
+        by a whole old trie or a whole new one, never a mix. (Never edit the old trie in
+        place: a reader could see it half changed.) The answer cache is cleared too, so a
+        cached answer from the old rules cannot outlive them (docs/en/05 section 4.5).
+        Flushing the Windows resolver cache is a platform call and belongs to T-031.
+        """
+        self._policy.rules = rules
+        self._cache.clear()  # also invalidates queries that are still waiting for the upstream
