@@ -126,7 +126,7 @@ class PolicyFilter(DnsFilter):
             return await nxt(ctx)
         rule = self.rules.longest_match(ctx.qname)
         if rule and rule["verdict"] == "block":
-            ctx.verdict = Verdict(True, rule["category"], rule["set_by"])
+            ctx.verdict = Verdict(True, rule.get("reason_code", rule["category"]), rule["set_by"])
             self.on_block(ctx.qname, ctx.verdict)
             return blocked_reply(ctx.req)
         return await nxt(ctx)

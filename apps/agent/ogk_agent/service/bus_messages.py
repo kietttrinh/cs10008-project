@@ -1,0 +1,196 @@
+"""Every event that agent modules send to each other through the EventBus.
+
+Why one file: modules never call each other (they only publish and subscribe, see
+docs/en/02 section 4.5). When each work package invented its own events, two branches would
+add the same name twice and fight in a merge. Writing the whole list once, up front, keeps
+the parallel branches apart.
+
+These are AGENT-INTERNAL events. They are not the `UsageEvent` of `ogk_core.domain.events`
+(the 7-field schema that leaves the PC) and not the messages of `ipc.py`. They never leave
+the process, but they still follow the privacy rules: no field may carry a window title,
+a file path or a full URL (NT2). Domains and exe names appear only where a rule needs
+them to decide something.
+
+Owner: SV-Client · Task: T-010
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:  # only for the type checker; avoids an import cycle at run time
+    from ogk_core.domain.policy import Policy
+    from ogk_core.protocol.messages import SignedEnvelope
+
+# ---------------------------------------------------------------- policy
+
+
+@dataclass(frozen=True, slots=True)
+class PolicyReceived:
+    """A signed policy arrived (from the local file at start, or from SyncClient)."""
+
+    envelope: SignedEnvelope
+    source: Literal["cache", "local_file", "server"]
+
+
+@dataclass(frozen=True, slots=True)
+class PolicyActivated:
+    """The policy passed every check and is now the one in force. Published exactly once."""
+
+    policy: Policy
+
+
+@dataclass(frozen=True, slots=True)
+class PolicyRejected:
+    """A policy failed a check; the previous policy (or the safe default) keeps running."""
+
+    code: Literal["bad_signature", "unknown_kid", "rollback", "wrong_child", "malformed", "expired_cache"]
+    version: int | None  # the version that was refused, when it could be read
+
+
+@dataclass(frozen=True, slots=True)
+class OfflineModeChanged:
+    """The offline strategy switched mode; the tray tells the child (NT4)."""
+
+    mode: Literal["normal", "degraded_safe"]
+
+
+@dataclass(frozen=True, slots=True)
+class ServerContact:
+    """A heartbeat succeeded. `server_time` re-anchors trusted time."""
+
+    server_time: datetime
+
+
+# ---------------------------------------------------------------- session and power
+
+
+@dataclass(frozen=True, slots=True)
+class SessionChanged:
+    """A Windows session signal (WTS_SESSION_*), already reduced to a small set of kinds."""
+
+    kind: Literal["lock", "unlock", "logon", "logoff", "console_connect", "console_disconnect"]
+    session_id: int
+
+
+@dataclass(frozen=True, slots=True)
+class PowerEvent:
+    """PBT_APMSUSPEND / PBT_APMRESUMEAUTOMATIC."""
+
+    kind: Literal["suspend", "resume"]
+
+
+# ---------------------------------------------------------------- tray (NT1 gate)
+
+
+@dataclass(frozen=True, slots=True)
+class TrayConnected:
+    """The tray said Hello on the pipe: a visible UI exists, so enforcement may start (NT1)."""
+
+    session_id: int
+
+
+@dataclass(frozen=True, slots=True)
+class TrayLost:
+    """The tray pipe closed or the tray stopped answering: enforcement must stop (NT1)."""
+
+
+@dataclass(frozen=True, slots=True)
+class UserInput:
+    """Idle seconds reported by the tray (a session-0 service cannot read input itself)."""
+
+    idle_sec: int
+
+
+@dataclass(frozen=True, slots=True)
+class ForegroundChanged:
+    """The tray reported the foreground exe name only (NT2); `category` comes from the policy."""
+
+    exe_name: str
+    category: str
+
+
+# ---------------------------------------------------------------- time and enforcement
+
+
+@dataclass(frozen=True, slots=True)
+class QuotaWarning:
+    minutes_left: int
+
+
+@dataclass(frozen=True, slots=True)
+class GraceStarted:
+    seconds: int
+    reason_code: str
+
+
+@dataclass(frozen=True, slots=True)
+class LockRequested:
+    """The meter asks the tray to lock the screen. Never published while the gate is closed."""
+
+    reason_code: Literal["quota_exhausted", "schedule_closed", "parent_lock", "degraded_night"]
+    set_by: str
+
+
+@dataclass(frozen=True, slots=True)
+class UnlockGranted:
+    """A verified command unlocked the PC (never the tray, never a local request)."""
+
+    cmd_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class ClockTamperDetected:
+    skew_sec: int
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetExhausted:
+    """A category budget reached zero, so apps and domains of that category are blocked."""
+
+    category: str
+
+
+@dataclass(frozen=True, slots=True)
+class BudgetsChanged:
+    """The set of exhausted categories changed (DnsGuard rebuilds its rule trie from it)."""
+
+    exhausted: frozenset[str]
+
+
+# ---------------------------------------------------------------- blocks and logging
+
+
+@dataclass(frozen=True, slots=True)
+class AppBlocked:
+    exe_name: str
+    category: str
+    reason_code: str
+    set_by: str
+
+
+@dataclass(frozen=True, slots=True)
+class DomainBlocked:
+    domain: str  # eTLD+1 or the rule suffix, never a full URL
+    category: str
+    reason_code: str
+    set_by: str
+
+
+@dataclass(frozen=True, slots=True)
+class CommandReceived:
+    """A signed command passed verification (signature, expiry, one-time cmd_id)."""
+
+    cmd_id: str
+    kind: Literal["lock_now", "unlock", "add_time", "refresh_policy"]
+    params: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class StatusChanged:
+    """Something the heartbeat reports changed (flags such as `clock_tamper`, last policy error)."""
+
+    flags: frozenset[str]
+    last_policy_error: str | None
