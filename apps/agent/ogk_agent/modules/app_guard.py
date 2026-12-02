@@ -1,4 +1,7 @@
-"""Identify apps by their files and apply the active policy to running processes."""
+"""Identify apps by their files and apply the active policy to running processes.
+
+Owner: SV-Client · Task: T-030
+"""
 
 from __future__ import annotations
 
@@ -21,7 +24,7 @@ import structlog
 from ogk_core.domain.policy import AppRule, BudgetView, Decision, Policy, ProcessInfo, Verdict
 
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
-from ogk_agent.platform.ports import ProcessMonitor, ProcessStart
+from ogk_agent.platform.ports import FileOwnerReader, ProcessMonitor, ProcessStart
 from ogk_agent.platform.session_signals import SessionInfo
 from ogk_agent.service.bus_messages import (
     AppBlocked,
@@ -43,6 +46,14 @@ _HASH_TIMEOUT_SEC = 10.0
 _RESCAN_INTERVAL_SEC = 60.0
 _CacheKey = tuple[Path, int, int, int, int]
 _FALLBACK_SYSTEM_ROOT = "C:\\Windows"
+# Owners of files that Windows itself installed: SYSTEM, Administrators and TrustedInstaller.
+TRUSTED_FILE_OWNERS = frozenset(
+    {
+        "S-1-5-18",
+        "S-1-5-32-544",
+        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+    }
+)
 _SERVICE_ACCOUNTS = frozenset({"system", "local service", "network service"})
 _SUBJECT_UNSAFE = re.compile(r"[^A-Za-z0-9._\- ]")
 _CRITICAL_NAMES = frozenset(
@@ -166,7 +177,9 @@ class SystemPathGuard:
         own_roots: Iterable[str | Path] | None = None,
         critical_names: Iterable[str] = _CRITICAL_NAMES,
         environ: Mapping[str, str] | None = None,
+        owner_of: FileOwnerReader | None = None,
     ) -> None:
+        self._owner_of = owner_of
         if own_roots is None:
             own_roots = (Path(sys.executable).parent, Path(__file__).resolve().parents[1])
         self._system_root = self._normal_path(
@@ -200,10 +213,32 @@ class SystemPathGuard:
             resolved, separator = self._normal_path(path)
         except (OSError, ValueError):
             return True  # Fail closed: an image that cannot be examined is never ended.
-        in_system = self._is_under(resolved, separator, self._system_root)
-        if in_system and name.casefold() in self._critical_names:
-            return True
+        under_root = self._is_under(resolved, separator, self._system_root)
+        if under_root and name.casefold() in self._critical_names and self._in_system_folder(resolved, separator):
+            return True  # Whoever owns the file: an administrator may have restored it under a personal account.
+        in_system = under_root and self._owned_by_system(path)
         return in_system or any(self._is_under(resolved, separator, root) for root in self._own_roots)
+
+    def _in_system_folder(self, resolved: str, separator: str) -> bool:
+        """True for the folders where Windows keeps its own programs, and no folder below them."""
+        base = self._system_root[0].rstrip(separator)
+        folder = resolved.rsplit(separator, 1)[0]
+        return folder in {base, base + separator + "system32", base + separator + "syswow64"}
+
+    def _owned_by_system(self, path: str | Path) -> bool:
+        """Under the system root, only files that a trusted account owns count as system files.
+
+        A standard user can create files in a few folders there (`Temp`, `Tasks`, ...), and a
+        copy of a blocked app made by the child is owned by the child. If the owner cannot be
+        read the file stays protected (fail closed); without a reader every file counts.
+        """
+        if self._owner_of is None:
+            return True
+        try:
+            owner = self._owner_of(os.fspath(path))
+        except Exception:
+            return True
+        return owner is None or owner in TRUSTED_FILE_OWNERS
 
 
 def _resolve_system_root(explicit: str | Path | None, environ: Mapping[str, str]) -> str | Path:

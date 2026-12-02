@@ -394,19 +394,23 @@ class Supervisor:
 
 ```python
 # platform/windows/process_monitor.py — chạy trong 1 thread riêng, đẩy vào asyncio queue
-import pythoncom, wmi
+import pythoncom, win32com.client
 
 
 class WmiProcessMonitor(ProcessMonitor):
     def _thread(self, loop, q):
         pythoncom.CoInitialize()
-        c = wmi.WMI()
-        watcher = c.Win32_ProcessStartTrace.watch_for()  # cần SYSTEM/Admin
+        service = win32com.client.GetObject(r"winmgmts:\\.\root\cimv2")
+        # Không dùng wmi.WMI().Win32_ProcessStartTrace.watch_for(): watcher đó cần TargetInstance
+        # mà lớp sự kiện này không có (đã đo trên Windows). Cần SYSTEM/Admin.
+        source = service.ExecNotificationQuery("SELECT * FROM Win32_ProcessStartTrace")
         while not self._stop.is_set():
             try:
-                e = watcher(timeout_ms=1000)
-            except wmi.x_wmi_timed_out:
-                continue
+                e = source.NextEvent(1000)  # timeout tính bằng ms; hết hạn cũng đến dưới dạng lỗi COM
+            except pythoncom.com_error as err:
+                if is_wmi_timeout(err):  # "nothing happened yet"; any other COM error is real
+                    continue
+                raise
             loop.call_soon_threadsafe(q.put_nowait, (int(e.ProcessID), e.ProcessName))
 ```
 
@@ -416,7 +420,7 @@ class AppGuard(Module):
         path = await self.platform.exe_path(pid)  # psutil.Process(pid).exe()
         if not path or self.policy.is_system_path(path):  # không động vào C:\Windows\System32 (an toàn)
             return
-        digest = await self.hasher.sha256(path)  # cache theo (path, size, mtime_ns)
+        digest = await self.hasher.sha256(path)  # cache theo (path, size, mtime_ns, ctime_ns, inode)
         decision = self.policy.evaluate_app(ProcessInfo(name=name, path=path, sha256=digest))
         if decision.verdict is Verdict.BLOCK:
             self.platform.terminate(pid)
@@ -424,6 +428,8 @@ class AppGuard(Module):
 ```
 
 - Băm file trong `asyncio.to_thread` (đọc 1 MB/lần) để không chặn event loop.
+- Tên tiến trình trong sự kiện WMI có thể bị cắt còn khoảng 15 ký tự, nên agent đọc tên đầy đủ bằng `psutil.Process(pid).name()`.
+- Khóa cache băm là `(path, size, mtime_ns, ctime_ns, inode)`; việc kiểm tra đường dẫn hệ thống do `SystemPathGuard` làm (đường dẫn dưới `%SystemRoot%` chỉ được bảo vệ khi tài khoản tin cậy sở hữu file).
 - `psutil` polling 2 s là **fallback** nếu WMI lỗi (Supervisor tự chọn).
 - **Phương án mạnh hơn (ghi trong báo cáo):** Windows **AppLocker/WDAC** chặn *trước khi* chạy theo hash/publisher — OGK có thể sinh chính sách AppLocker từ policy; nhưng cần Windows Pro/Enterprise.
 

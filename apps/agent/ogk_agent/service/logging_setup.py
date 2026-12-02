@@ -1,4 +1,4 @@
-"""Structured JSON logging setup with privacy-key filtering (NT2).
+"""Structured JSON logging setup with allowlist privacy filtering (NT2).
 
 The formatter cleans records at the output because dependencies can log through
 Python logging without running any of our structlog processors.
@@ -19,7 +19,38 @@ import structlog
 LOG_MAX_BYTES = 2 * 1024 * 1024  # 2 MB per file
 LOG_BACKUP_COUNT = 5  # 5 backups x 2 MB
 
-# Keys that could carry what the child opened, visited or typed (NT2).
+# Allowlist: the ONLY keys that may reach the log file (docs/en/02_ARCHITECTURE.md section 9).
+# An allowlist is safer than a denylist because a new key someone adds later is dropped
+# by default instead of leaking until somebody remembers to block it.
+# A test scans every `log.<level>(...)` call, so adding a log key forces a decision here.
+ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        # Counters and retry numbers: plain integers, no identity.
+        "attempt",
+        "count",
+        # Fixed machine codes such as "config_bad_value" (never free text).
+        "code",
+        # NT4 decision code such as "app_hash_match": one value of a fixed enumeration.
+        "reason_code",
+        # Python class names (`type(event).__name__`), not event contents.
+        "error_type",
+        "event_type",
+        # Structlog standard fields: message name, level, time and logger name.
+        "event",
+        "level",
+        "logger",
+        "timestamp",
+        # Function names from our own code (`__qualname__`), not user data.
+        "handler",
+        # Fixed agent module names such as "dns_guard".
+        "module",
+        # Policy version number.
+        "version",
+    }
+)
+
+# Second layer: keys that could carry what the child opened, visited or typed (NT2).
+# Kept so a key is still dropped if someone ever adds it to ALLOWED_KEYS by mistake.
 DENYLIST_KEYS: frozenset[str] = frozenset(
     {
         "subject",
@@ -59,19 +90,23 @@ DENYLIST_KEYS: frozenset[str] = frozenset(
 def drop_private_keys(
     _logger: Any, _method_name: str, event_dict: MutableMapping[str, Any]
 ) -> MutableMapping[str, Any]:
-    """Structlog processor that strips any key in `DENYLIST_KEYS` before JSON rendering.
+    """Structlog processor that keeps only `ALLOWED_KEYS` (at every level) before JSON rendering.
 
     Owner: SV-Client · Task: T-021
     """
     return _clean_fields(event_dict)
 
 
+def _is_allowed_key(key: object) -> bool:
+    """A key passes only if it is on the allowlist, not on the denylist, and not a URL."""
+    if not isinstance(key, str) or "://" in key:
+        return False
+    folded = key.casefold()
+    return folded in ALLOWED_KEYS and folded not in DENYLIST_KEYS
+
+
 def _clean_fields(fields: Mapping[object, Any]) -> dict[str, Any]:
-    return {
-        key: _clean_value(value)
-        for key, value in fields.items()
-        if isinstance(key, str) and key.casefold() not in DENYLIST_KEYS and "://" not in key
-    }
+    return {key: _clean_value(value) for key, value in fields.items() if isinstance(key, str) and _is_allowed_key(key)}
 
 
 def _clean_value(value: Any) -> Any:
@@ -81,11 +116,14 @@ def _clean_value(value: Any) -> Any:
         return [_clean_value(item) for item in value]
     if isinstance(value, str) and "://" in value:
         return "url_redacted"
-    return value
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    # Any other object would be written with repr(), which may contain a path or a name.
+    return "value_redacted"
 
 
 def _foreign_fields(_logger: Any, _method_name: str, event_dict: dict[str, Any]) -> dict[str, Any]:
-    """Keep dictionary messages structured so their private keys can be removed."""
+    """Keep dictionary messages structured so keys outside the allowlist can be removed."""
     event_dict.pop("message", None)
     args = event_dict.pop("positional_args")
     record = event_dict["_record"]

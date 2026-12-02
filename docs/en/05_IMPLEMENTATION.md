@@ -1,4 +1,4 @@
-<!-- source: docs/05_IMPLEMENTATION.md sha256: 2468ab4c38a0f1a3f1004a8acbf2f8812b4f6ecdf8d44a5e6afd7880c577c2d6 — update this file whenever the source changes -->
+<!-- source: docs/05_IMPLEMENTATION.md sha256: 69e85b47745a383196c3d241434b18c8dbe66e5e2d235fb59a21e891e476e70e — update this file whenever the source changes -->
 # 05 — Detailed implementation guide
 
 > From a blank machine to the demo. Each step has concrete commands, skeleton code and a "Definition of Done". The core has been moved into `packages/` and `apps/` and **its tests already pass** (the originals are still kept in [`reference/`](../../reference/)) (pytest, Linux) for the core: domain (schedule, time counting, clock-tamper protection), DnsGuard (UDP+TCP, pipeline, SafeSearch, cache) and server (idempotent ingest, anti-IDOR, command signing, WebSocket). The parts that call Windows APIs (service, WMI, DPAPI, firewall, tray) are skeletons that **must be tried out on Windows** during implementation.
@@ -398,19 +398,23 @@ class Supervisor:
 
 ```python
 # platform/windows/process_monitor.py — runs in its own thread, pushes into an asyncio queue
-import pythoncom, wmi
+import pythoncom, win32com.client
 
 
 class WmiProcessMonitor(ProcessMonitor):
     def _thread(self, loop, q):
         pythoncom.CoInitialize()
-        c = wmi.WMI()
-        watcher = c.Win32_ProcessStartTrace.watch_for()  # requires SYSTEM/Admin
+        service = win32com.client.GetObject(r"winmgmts:\\.\root\cimv2")
+        # Not wmi.WMI().Win32_ProcessStartTrace.watch_for(): that watcher needs a TargetInstance
+        # which this event class does not have (measured on Windows). Needs SYSTEM/Admin.
+        source = service.ExecNotificationQuery("SELECT * FROM Win32_ProcessStartTrace")
         while not self._stop.is_set():
             try:
-                e = watcher(timeout_ms=1000)
-            except wmi.x_wmi_timed_out:
-                continue
+                e = source.NextEvent(1000)  # timeout in ms; a timeout also arrives as a COM error
+            except pythoncom.com_error as err:
+                if is_wmi_timeout(err):  # "nothing happened yet"; any other COM error is real
+                    continue
+                raise
             loop.call_soon_threadsafe(q.put_nowait, (int(e.ProcessID), e.ProcessName))
 ```
 
@@ -420,7 +424,7 @@ class AppGuard(Module):
         path = await self.platform.exe_path(pid)  # psutil.Process(pid).exe()
         if not path or self.policy.is_system_path(path):  # never touch C:\Windows\System32 (safety)
             return
-        digest = await self.hasher.sha256(path)  # cached by (path, size, mtime_ns)
+        digest = await self.hasher.sha256(path)  # cached by (path, size, mtime_ns, ctime_ns, inode)
         decision = self.policy.evaluate_app(ProcessInfo(name=name, path=path, sha256=digest))
         if decision.verdict is Verdict.BLOCK:
             self.platform.terminate(pid)
@@ -428,6 +432,8 @@ class AppGuard(Module):
 ```
 
 - Hash files in `asyncio.to_thread` (reading 1 MB at a time) so the event loop is not blocked.
+- The process name in the WMI event can be cut to about 15 characters, so the agent reads the full name with `psutil.Process(pid).name()`.
+- The hash cache key is `(path, size, mtime_ns, ctime_ns, inode)`; the system-path check is `SystemPathGuard` (a path under `%SystemRoot%` counts only when a trusted account owns the file).
 - `psutil` polling every 2 s is the **fallback** if WMI fails (the Supervisor picks it automatically).
 - **Stronger option (mention in the report):** Windows **AppLocker/WDAC** blocks *before* execution by hash/publisher — OGK could generate an AppLocker policy from its policy; but it requires Windows Pro/Enterprise.
 
