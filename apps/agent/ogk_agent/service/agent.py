@@ -89,14 +89,16 @@ class Agent:
         try:
             await asyncio.wait((supervising, stopping), return_when=asyncio.FIRST_COMPLETED)
         finally:
-            # First silence the bus: handlers still busy with old events are
-            # cancelled before any module they could touch is stopped.
-            self.bus.close()
-            # Cancelling the Supervisor is its normal shutdown path: it stops the
-            # modules in reverse start order before the task ends.
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                # First silence the bus: handlers still busy with old events are cancelled
+                # and finish their cleanup before any module they could touch is stopped.
+                await self.bus.aclose()
+            finally:
+                # Cancelling the Supervisor is its normal shutdown path: it stops the
+                # modules in reverse start order before the task ends.
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
         if not stopping.done() or stopping.cancelled():
             supervising.result()  # re-raises the Supervisor's own error, if any
             raise RuntimeError("supervisor_ended")
