@@ -15,12 +15,16 @@ Owner: SV-Client · Tasks: T-030, T-031, T-052
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol
 
 # ---------------------------------------------------------------- processes (T-030)
+
+
+FileOwnerReader = Callable[[str], str | None]
+"""Maps a file path to the owner's SID text (for example `S-1-5-18`), or None if unreadable."""
 
 
 @dataclass(frozen=True, slots=True)

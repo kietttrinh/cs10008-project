@@ -30,6 +30,8 @@ ALLOWED_KEYS: frozenset[str] = frozenset(
         "count",
         # Fixed machine codes such as "config_bad_value" (never free text).
         "code",
+        # NT4 decision code such as "app_hash_match": one value of a fixed enumeration.
+        "reason_code",
         # Python class names (`type(event).__name__`), not event contents.
         "error_type",
         "event_type",

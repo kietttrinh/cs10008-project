@@ -265,13 +265,14 @@ def _app_guard_module(bus: EventBus, ctx: AgentContext, gate: EnforcementGate, s
     from ogk_agent.modules.app_guard import AppGuard, FileHasher, SystemPathGuard
     from ogk_agent.platform.polling_monitor import PollingProcessMonitor
     from ogk_agent.platform.ports import ProcessMonitor
+    from ogk_agent.platform.windows.file_owner import read_file_owner_sid
     from ogk_agent.platform.windows.process_monitor import WmiProcessMonitor
 
     def monitor_for(kind: str) -> ProcessMonitor:
         return WmiProcessMonitor() if kind == "wmi" else PollingProcessMonitor()
 
     try:
-        path_guard = SystemPathGuard()
+        path_guard = SystemPathGuard(owner_of=read_file_owner_sid if sys.platform == "win32" else None)
     except ValueError as error:
         log.warning("app_guard_unavailable", code=str(error))  # "system_root_unknown", no path
         return None
