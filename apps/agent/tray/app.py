@@ -17,6 +17,8 @@ from tray.prefs import PrefsStore
 from tray.presenter import TrayPresenter
 from tray.windows.blocked_presenter import BlockedPresenter
 from tray.windows.blocked_window import BlockedWindow
+from tray.windows.grace_presenter import GracePresenter
+from tray.windows.grace_window import GraceWindow
 
 VIEW_ACTIONS = ("today", "rules", "changes")
 REQUEST_ACTIONS = ("more_time", "wrong_block")
@@ -58,6 +60,8 @@ class TrayApp(QObject):
         )
         self.blocked_window = BlockedWindow(BlockedPresenter(tr))
         self.blocked_window.wrong_block_clicked.connect(lambda: self.child_request.emit("wrong_block"))
+        self.grace_window = GraceWindow(GracePresenter(tr))
+        self.grace_window.more_time_clicked.connect(lambda: self.child_request.emit("more_time"))
         self.icon.activated.connect(self._on_activated)
         tr.on_change(lambda _loc: self.retranslate())
         self.retranslate()
@@ -100,6 +104,7 @@ class TrayApp(QObject):
         self.icon.setToolTip(self.presenter.tooltip())
         self.popup.refresh(self.presenter.popup_snapshot())
         self.blocked_window.retranslate()
+        self.grace_window.retranslate()
 
     def switch(self, code: str) -> None:
         self.tr.set_locale(code)
@@ -116,6 +121,10 @@ class TrayApp(QObject):
             self.icon.showMessage(*effect.toast, self.icon.icon())
         if effect.blocked is not None:
             self.blocked_window.open_decision(effect.blocked)
+        if effect.grace is not None:
+            self.grace_window.start(effect.grace)
+        if effect.close_grace:
+            self.grace_window.dismiss()
 
     def show(self) -> None:
         self.icon.show()

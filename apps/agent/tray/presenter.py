@@ -46,6 +46,9 @@ class TrayEffect:
     tooltip: str | None = None
     toast: tuple[str, str] | None = None
     blocked: ipc.ShowBlocked | None = None
+    """What the Qt layer must show. Owner: SV-UI · Task: T-016, T-023"""
+    grace: ipc.GraceStart | None = None
+    close_grace: bool = False
 
 
 @dataclass(frozen=True)
@@ -103,6 +106,13 @@ class TrayPresenter:
         if isinstance(msg, ipc.ShowBlocked):
             return TrayEffect(blocked=msg)
         return None  # GraceStart/LockNow/RequestUpdate: windows come in other tasks
+        if isinstance(msg, ipc.GraceStart):
+            self.phase = "GRACE"
+            return TrayEffect(grace=msg)
+        if isinstance(msg, ipc.LockNow):
+            self.phase = "LOCKED"
+            return TrayEffect(close_grace=True)
+        return None  # ShowBlocked/RequestUpdate: windows come in later tasks
 
     def _on_status(self, msg: ipc.StatusUpdate) -> TrayEffect:
         self.phase, self.has_status = msg.phase, True

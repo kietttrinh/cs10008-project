@@ -181,4 +181,166 @@ def test_nt4_blocked_window_plain_text_escapes_html(qapp, tmp_path):
     assert win.title_label.textFormat() == Qt.TextFormat.PlainText
     assert win.body_label.textFormat() == Qt.TextFormat.PlainText
     assert "<b>evil</b>.test" in win.title_label.text()
+def test_f1_4_grace_window_opens_retranslates_and_dismisses(qapp, tmp_path):
+    _tr, _prefs, app = _make(tmp_path)
+    decision = ipc.DecisionView(
+        kind="quota",
+        subject="daily",
+        category="games",
+        reason_code="budget_exhausted",
+        set_by="Mẹ",
+        minutes=45,
+    )
+    app.handle(ipc.GraceStart(seconds=60, decision=decision))
+    win = app.grace_window
+    assert win.isVisible()
+    assert win.title_label.text() == "Lưu bài nhé!"
+    assert "60" in win.body_label.text()
+    assert "Mẹ" in win.reason_label.text()
+
+    for _ in range(17):
+        win._on_tick()
+    assert win.presenter.remaining_sec == 43
+
+    app.switch("en")
+    assert win.isVisible()
+    assert win.presenter.remaining_sec == 43
+    assert win.title_label.text() == "Save your work!"
+    assert "43" in win.body_label.text()
+    assert win.done_btn.text() == "I've saved my work"
+    assert win.more_time_btn.text() == "Ask for more time"
+
+    requests: list[str] = []
+    app.child_request.connect(requests.append)
+    win.more_time_btn.click()
+    assert requests == ["more_time"]
+
+    app.handle(ipc.LockNow(decision=decision))
+    assert not win.isVisible()
+    assert not win.timer.isActive()
+    assert app.presenter.phase == "LOCKED"
+
+
+def test_f1_4_done_button_hides_without_unlocking(qapp, tmp_path):
+    _tr, _prefs, app = _make(tmp_path, "en")
+    decision = ipc.DecisionView(
+        kind="quota",
+        subject="daily",
+        category="games",
+        reason_code="budget_exhausted",
+        set_by="Mom",
+        minutes=45,
+    )
+    app.handle(ipc.GraceStart(seconds=60, decision=decision))
+    assert app.grace_window.isVisible()
+    assert app.presenter.phase == "GRACE"
+
+    app.grace_window.done_btn.click()
+    assert not app.grace_window.isVisible()
+    assert app.presenter.phase == "GRACE"
+
+
+def test_f1_4_grace_window_stays_visible_on_deactivate(qapp, tmp_path):
+    from PySide6.QtCore import QEvent
+
+    _tr, _prefs, app = _make(tmp_path, "vi")
+    decision = ipc.DecisionView(
+        kind="quota",
+        subject="daily",
+        category="games",
+        reason_code="budget_exhausted",
+        set_by="Mẹ",
+        minutes=45,
+    )
+    app.handle(ipc.GraceStart(seconds=60, decision=decision))
+    win = app.grace_window
+    assert win.isVisible()
+
+    qapp.sendEvent(win, QEvent(QEvent.Type.WindowDeactivate))
+    assert win.isVisible()
+    assert win.timer.isActive()
+    win.dismiss()
+
+
+def test_f1_4_grace_window_minimize_and_expand(qapp, tmp_path):
+    _tr, _prefs, app = _make(tmp_path, "vi")
+    decision = ipc.DecisionView(
+        kind="quota",
+        subject="daily",
+        category="games",
+        reason_code="budget_exhausted",
+        set_by="Mẹ",
+        minutes=45,
+    )
+    app.handle(ipc.GraceStart(seconds=60, decision=decision))
+    win = app.grace_window
+    assert not win.is_minimized
+    assert not win.expanded_panel.isHidden()
+    assert win.compact_panel.isHidden()
+
+    win.minimize_btn.click()
+    assert win.is_minimized
+    assert win.expanded_panel.isHidden()
+    assert not win.compact_panel.isHidden()
+    assert "60s" in win.compact_label.text()
+
+    win._on_tick()
+    assert "59s" in win.compact_label.text()
+
+    win.expand_btn.click()
+    assert not win.is_minimized
+    assert not win.expanded_panel.isHidden()
+    assert win.compact_panel.isHidden()
+    assert "59" in win.body_label.text()
+    win.dismiss()
+
+
+def test_f1_4_grace_window_drag_moves_position(qapp, tmp_path):
+    from PySide6.QtCore import QEvent, QPointF, Qt
+    from PySide6.QtGui import QMouseEvent
+
+    _tr, _prefs, app = _make(tmp_path, "en")
+    decision = ipc.DecisionView(
+        kind="quota",
+        subject="daily",
+        category="games",
+        reason_code="budget_exhausted",
+        set_by="Mom",
+        minutes=45,
+    )
+    app.handle(ipc.GraceStart(seconds=60, decision=decision))
+    win = app.grace_window
+    win.move(200, 200)
+    start_pos = win.pos()
+
+    press = QMouseEvent(
+        QEvent.Type.MouseButtonPress,
+        QPointF(10, 10),
+        QPointF(start_pos.x() + 10, start_pos.y() + 10),
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    move = QMouseEvent(
+        QEvent.Type.MouseMove,
+        QPointF(10, 10),
+        QPointF(start_pos.x() - 40, start_pos.y() - 30),
+        Qt.MouseButton.NoButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    release = QMouseEvent(
+        QEvent.Type.MouseButtonRelease,
+        QPointF(10, 10),
+        QPointF(start_pos.x() - 40, start_pos.y() - 30),
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    win.mousePressEvent(press)
+    win.mouseMoveEvent(move)
+    win.mouseReleaseEvent(release)
+
+    assert win.pos().x() == start_pos.x() - 50
+    assert win.pos().y() == start_pos.y() - 40
     win.dismiss()
