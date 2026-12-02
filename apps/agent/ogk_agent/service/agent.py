@@ -29,7 +29,13 @@ from ogk_core.domain.clock import Clock, TrustedTime
 from ogk_core.domain.offline import OfflinePolicyStrategy, get_strategy
 
 from ogk_agent.modules.base import AgentContext, Module
-from ogk_agent.modules.dns_config import BACKUP_FILENAME, DnsBackup, DnsConfigModule, select_upstreams
+from ogk_agent.modules.dns_config import (
+    BACKUP_FILENAME,
+    DnsBackup,
+    DnsConfigModule,
+    select_upstreams,
+    static_upstreams,
+)
 from ogk_agent.modules.dns_guard.module import DnsGuard
 from ogk_agent.modules.dns_guard.pipeline import UdpUpstream
 from ogk_agent.modules.policy_engine import PolicyEngine
@@ -292,8 +298,11 @@ def _build_dns_modules(
         from ogk_agent.platform.windows.dns_config import WindowsDnsConfigurator
 
         configurator = WindowsDnsConfigurator()
+    backup = DnsBackup(ctx.data_dir / BACKUP_FILENAME)
     try:
-        servers = select_upstreams(configurator)
+        # Same order as the adapter pass: hand-set DNS first, so a restart never falls back to DHCP.
+        static = static_upstreams(backup.load() or [], configurator.adapters())
+        servers = select_upstreams(configurator, static=static)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         # The first adapter pass can retry discovery. Until then, forwarding returns SERVFAIL.
         log.warning("dns_upstream_discovery_failed")
@@ -311,7 +320,7 @@ def _build_dns_modules(
         bus,
         ctx,
         configurator=configurator,
-        backup=DnsBackup(ctx.data_dir / BACKUP_FILENAME),
+        backup=backup,
         guard_health=guard.health,
         upstream_setter=set_upstreams,
     )
