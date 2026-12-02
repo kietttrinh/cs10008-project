@@ -169,6 +169,8 @@ def test_f3_3_today_view_plain_text_escapes_html(qapp, tmp_path):
     lbl = tv.row_widgets["uncategorized"].subjects_label
     assert lbl.textFormat() == Qt.TextFormat.PlainText
     assert "<b>evil</b>.test" in lbl.text()
+
+
 def test_f1_4_grace_window_opens_retranslates_and_dismisses(qapp, tmp_path):
     _tr, _prefs, app = _make(tmp_path)
     decision = ipc.DecisionView(

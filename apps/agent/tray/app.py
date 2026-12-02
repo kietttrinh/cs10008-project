@@ -16,9 +16,9 @@ from PySide6.QtWidgets import QApplication, QMenu, QStyle, QSystemTrayIcon
 from tray.popup import TrayPopup
 from tray.prefs import PrefsStore
 from tray.presenter import TrayPresenter
-from tray.windows.today_presenter import TodayPresenter
 from tray.windows.grace_presenter import GracePresenter
 from tray.windows.grace_window import GraceWindow
+from tray.windows.today_presenter import TodayPresenter
 
 VIEW_ACTIONS = ("today", "rules", "changes")
 REQUEST_ACTIONS = ("more_time", "wrong_block")
