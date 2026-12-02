@@ -1,4 +1,7 @@
-"""Visible console stand-in for testing enforcement in the user's session."""
+"""Visible console stand-in for testing enforcement in the user's session.
+
+Owner: SV-Client · Task: T-021
+"""
 
 from __future__ import annotations
 

@@ -1,4 +1,7 @@
-"""Provide a lock target that tests can use without changing the desktop."""
+"""Provide a lock target that tests can use without changing the desktop.
+
+Owner: SV-Client · Task: T-021
+"""
 
 
 class FakeLocker:

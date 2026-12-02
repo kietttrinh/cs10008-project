@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: c1365920f0aa249b2709f72faed5d774e637c93f72f57b4c63573c56cf6fc0bf — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: 9bbe6970acdfbea1b83009d0ae66335f0e4966e819b2c8e909cd8dfbd6f67c29 — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -216,6 +216,8 @@ stateDiagram-v2
   Locked --> Locked: user unlocks → relocked ≤ 1 s
 ```
 
+An urgent `lock_now` is persistent: it sets `parent_lock`, saved in `state.json`, and the lock is repeated until `unlock`, `add_time` or a new day. An `unlock` during a closed schedule slot opens a saved schedule override for the granted minutes; it is cleared at the next open slot or on a new day.
+
 Each state is a `SessionState` subclass with `on_tick()`, `on_input()`, `on_command()`. Adding a new state (e.g. `Homework` — only learning apps open) = adding 1 class, no giant `if/else` to edit.
 
 ### 4.3 Agent — Module + Event Bus (Observer) + Supervisor
@@ -238,12 +240,14 @@ class Module(ABC):
 | Module | Subscribe | Publish |
 |--------|-----------|---------|
 | `PolicyEngine` | `PolicyReceived` | `PolicyActivated`, `PolicyRejected` |
-| `ScreenTimeMeter` | `UserInput`, `SessionChanged`, `PowerEvent`, `CommandReceived`, `PolicyActivated` | `QuotaWarning`, `LockRequested`, `UsageEvent` |
+| `ScreenTimeMeter` | `UserInput`, `SessionChanged`, `PowerEvent`, `CommandReceived`, `PolicyActivated` | `QuotaWarning`, `LockRequested` |
 | `AppGuard` | `ProcessStarted`, `PolicyActivated` | `BlockedApp`, `UsageEvent` |
 | `DnsGuard` | `PolicyActivated` | `BlockedDomain`, `DomainSeen` |
 | `SyncClient` | `UsageEvent` (→ outbox) | `PolicyReceived`, `CommandReceived` |
 | `CommandChannel` (WS) | — | `CommandReceived` |
 | `TrayBridge` (IPC) | `QuotaWarning`, `Blocked*`, `LockRequested` | `UserInput`, `ChildRequest` |
+
+`ScreenTimeMeter` does not publish `UsageEvent`. Lock episodes are turned into `locked` usage events by the outbox recorder (T-014).
 
 The `Supervisor` starts modules in dependency order, calls `health()` periodically and restarts dead modules with backoff — one failing module (e.g. WS) does **not** bring down the others (DNS keeps running). This is how "stability" is achieved at the design level.
 
@@ -276,6 +280,8 @@ Adding a filter (e.g. "homework time: education domains only") = writing 1 `Home
 | **Facade** | `TrayBridge` hides the named pipe | The UI knows nothing about IPC |
 | **Observer (i18n)** | `Translator.on_change` → `retranslate()` of every tray window; HTMX swap on the dashboard | Switch language at runtime without restarting (F6.2) |
 | **Dependency Injection** | `main.py` composition root (manual or `svcs`) | Every dependency passed through the constructor → easy to mock |
+
+`agent.db` (SQLite WAL) holds only the event outbox (T-014). Counters, status and the policy cache live in small JSON files written by atomic replace (`state.json`, `status.json`, the policy cache file).
 
 ### 4.6 Important ports (interfaces)
 
@@ -594,7 +600,7 @@ The agent **actively** opens a WSS connection to the server and keeps it open (t
 
 ## 9. Configuration, logging and observability
 
-- **Configuration:** `pydantic-settings`, sources: environment variables > `config.toml`. Server secrets (`OGK_SIGNING_KEY`, `OGK_DATA_KEY`) only via env/secret file with mode 600.
-- **Logging:** structlog JSON; a `redact_pii` processor removes every key outside the allowlist; agent logs in `C:\ProgramData\OGK\logs` (rotating 5 × 2 MB).
+- **Configuration:** the agent reads `config.toml` with the standard-library `tomllib` and has no environment override, because a SYSTEM service has no safe environment path. The server uses `pydantic-settings`, sources: environment variables > `config.toml`. Server secrets (`OGK_SIGNING_KEY`, `OGK_DATA_KEY`) only via env/secret file with mode 600.
+- **Logging:** structlog JSON; a `redact_pii` processor removes every key outside the allowlist; agent logs in `C:\ProgramData\OGK\logs` (rotating 5 × 2 MB). The agent's `drop_private_keys` processor keeps only keys of a fixed allowlist (`ALLOWED_KEYS` in `service/logging_setup.py`); a test fails if a log call uses a key outside the list.
 - **Metrics:** `/metrics` endpoint (Prometheus text, localhost only) — number of WS connections, command latency, average outbox size.
 - **Health:** `/healthz` (alive), `/readyz` (DB ok, signing key loaded).
