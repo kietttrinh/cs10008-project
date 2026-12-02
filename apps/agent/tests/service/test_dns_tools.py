@@ -10,7 +10,7 @@ from ogk_agent.platform.fake.diagnose import FakePortOwnerProbe
 from ogk_agent.platform.fake.dns_config import FakeDnsConfigurator
 from ogk_agent.platform.fake.firewall import FakeDohBlocker
 from ogk_agent.platform.fake.service_entry import FakeServiceEntry
-from ogk_agent.platform.ports import AdapterDns, DohEndpoint, DohStatus, PortOwner
+from ogk_agent.platform.ports import AdapterDns, DohBackupError, DohEndpoint, DohStatus, PortOwner
 from ogk_agent.service import __main__ as entry
 from ogk_agent.service.dns_tools import diagnose, doh_restore
 
@@ -303,3 +303,51 @@ def test_f2_6_doh_apply_failure_says_how_to_undo_it(program_data: Path, capsys: 
     captured = capsys.readouterr()
     assert captured.out == ""
     assert captured.err == 'doh_apply_failed\nrun "doh-restore" to undo a partial change\n'
+
+
+class _DamagedBackupBlocker(FakeDohBlocker):
+    """Stands for a damaged `doh_backup.json`: the blocker refuses with a fixed code."""
+
+    def restore(self) -> None:
+        raise DohBackupError("doh_backup_corrupt")
+
+    def apply(self, endpoints: object) -> None:
+        raise DohBackupError("doh_backup_corrupt")
+
+
+def test_nt1_doh_restore_with_a_damaged_backup_prints_the_code_only(capsys: pytest.CaptureFixture[str]) -> None:
+    result = entry.main(
+        ["ogk-service", "doh-restore"], platform="win32", load_entry=no_service, doh_blocker=_DamagedBackupBlocker()
+    )
+    assert result == 1
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err == "doh_backup_corrupt\n"
+
+
+def test_nt1_doh_apply_with_a_damaged_backup_prints_the_code_only(
+    program_data: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert run_doh_apply(doh_blocker=_DamagedBackupBlocker(), load_doh_endpoints=lambda _d: FIVE_ENDPOINTS) == 1
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err == "doh_backup_corrupt\n"
+
+
+@pytest.mark.parametrize(
+    "code", ["doh_backup_corrupt", "doh_backup_unreadable", "doh_backup_too_large", "doh_backup_invalid"]
+)
+def test_nt1_doh_commands_print_each_documented_backup_code(code: str, capsys: pytest.CaptureFixture[str]) -> None:
+    class Blocker(FakeDohBlocker):
+        def restore(self) -> None:
+            raise DohBackupError(code)
+
+    result = entry.main(["ogk-service", "doh-restore"], platform="win32", load_entry=no_service, doh_blocker=Blocker())
+    assert result == 1 and capsys.readouterr().err == f"{code}\n"
+
+
+def test_nt1_doh_commands_never_print_an_unknown_error_text(capsys: pytest.CaptureFixture[str]) -> None:
+    class Blocker(FakeDohBlocker):
+        def restore(self) -> None:
+            raise DohBackupError(r"cannot read C:\ProgramData\OGK\doh_backup.json")
+
+    result = entry.main(["ogk-service", "doh-restore"], platform="win32", load_entry=no_service, doh_blocker=Blocker())
+    assert result == 1 and capsys.readouterr().err == "backup_error\n"
