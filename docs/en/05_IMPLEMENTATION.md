@@ -1,4 +1,4 @@
-<!-- source: docs/05_IMPLEMENTATION.md sha256: d394d86875d5d818a285f5ca1ce5da64c61432464e4d0afc5cf857a4a7fe965a — update this file whenever the source changes -->
+<!-- source: docs/05_IMPLEMENTATION.md sha256: 0b822145ad2bfec431299ef5212bb624890caaa796d578186a849cb77ddf94be — update this file whenever the source changes -->
 # 05 — Detailed implementation guide
 
 > From a blank machine to the demo. Each step has concrete commands, skeleton code and a "Definition of Done". The core has been moved into `packages/` and `apps/` and **its tests already pass** (the originals are still kept in [`reference/`](../../reference/)) (pytest, Linux) for the core: domain (schedule, time counting, clock-tamper protection), DnsGuard (UDP+TCP, pipeline, SafeSearch, cache) and server (idempotent ingest, anti-IDOR, command signing, WebSocket). The parts that call Windows APIs (service, WMI, DPAPI, firewall, tray) are skeletons that **must be tried out on Windows** during implementation.
@@ -383,6 +383,14 @@ class Supervisor:
                 await asyncio.sleep(backoff(attempt, base=0.5, cap=30))
                 attempt += 1
 ```
+
+
+**As built (T-013).** The pseudo-code above shows the idea; the real `Supervisor` (`ogk_agent/service/supervisor.py`) differs on purpose:
+- **Health every 2 s, timeout 1 s**, `start()` timeout 10 s, `stop()` timeout 3 s (`SupervisorConfig`). The worst case from "the module died" to "the restart is issued" is 2 + 1 + 3 = 6 s; the first restart has no backoff. The PDD target (DNS back in < 5 s) is therefore **measured** on the test machine, not promised by the arithmetic.
+- **Backoff counter resets only after the module was healthy for 30 s** (`stable_after`). Resetting right after `start()` (as above) makes a module that starts fine and dies at its first health check restart at the minimum delay for ever. The first restart is immediate, then 0.5, 1, 2 ... capped at 30 s, with up to 20 % jitter applied before the cap.
+- **Each module has its own watcher** (started right after that module's first start) with timeouts on `start`, `health` and `stop`; a `CancelledError` from inside a module call counts as a failure unless the Supervisor itself is cancelled.
+- **Shutdown is central:** watchers are cancelled first, then modules are stopped in reverse start order, each under its timeout, so one hung `stop()` never skips the earlier modules.
+- The agent starts with **no enforcing module** until the tray is ready (NT1); the service host (`ServiceHost`) is platform-neutral and the pywin32 part is a thin adapter in `platform/windows/`.
 
 ### 4.3 AppGuard — WMI events + cached SHA-256
 

@@ -36,5 +36,7 @@
   },
   "dash.confirm.visible_to_child": "Con sẽ thấy thay đổi này trong nhật ký.",
   "dash.confirm.lock": "Khóa máy của {name} ngay?",
-  "common.loading": "Đang tải…"
+  "common.loading": "Đang tải…",
+  "service.display_name": "OGK – Hỗ trợ quản lý thời gian dùng máy (hiển thị công khai)",
+  "service.description": "Áp dụng luật do phụ huynh đặt. Biểu tượng khay luôn hiển thị. Xem C:\\ProgramData\\OGK\\README.txt"
 }
