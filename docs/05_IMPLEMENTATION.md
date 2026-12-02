@@ -441,7 +441,7 @@ Theo dõi adapter mới (cắm USB Wi-Fi, VPN) bằng `NotifyIpInterfaceChange` 
 
 ### 4.5 DnsGuard
 
-Code tham chiếu đã test: [`reference/dnsguard.py`](../reference/dnsguard.py) — UDP + TCP :53, pipeline `Validate → AlwaysAllow(NT6) → DoHCanary → SafeSearch → Policy → Cache → Upstream`, ID/cổng nguồn ngẫu nhiên, EDNS0 1232, TC→TCP, trả 0.0.0.0/`::` TTL 60.
+Code tham chiếu đã test: [`reference/dnsguard.py`](../reference/dnsguard.py) — UDP + TCP :53, pipeline `Validate → AlwaysAllow(NT6) → DoHCanary → Policy → SafeSearch → Cache → Upstream` (luật chặn phải đứng TRƯỚC SafeSearch: nếu không, `www.site` được trả CNAME SafeSearch và lọt qua luật chặn `site`; file tham chiếu vẫn giữ thứ tự cũ), ID/cổng nguồn ngẫu nhiên, EDNS0 1232, TC→TCP, trả 0.0.0.0/`::` TTL 60.
 
 Khởi tạo trong agent:
 
@@ -452,8 +452,8 @@ pipeline = Pipeline(
         ValidateFilter(),
         AlwaysAllowFilter(nt6_allowlist + [settings.server_host]),
         DohCanaryFilter(),
+        PolicyFilter(policy.domain_trie(), on_block=tray_notifier.blocked_domain),  # TRƯỚC SafeSearch
         SafeSearchFilter(upstream),
-        PolicyFilter(policy.domain_trie(), on_block=tray_notifier.blocked_domain),
         CacheFilter(max_items=5000),
     ],
     terminal=upstream,

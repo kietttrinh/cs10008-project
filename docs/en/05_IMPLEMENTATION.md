@@ -1,4 +1,4 @@
-<!-- source: docs/05_IMPLEMENTATION.md sha256: b0394b2b5b9e16fbe205a02638f5ef9dd1a4aedece1e7539d9c10843e860c300 — update this file whenever the source changes -->
+<!-- source: docs/05_IMPLEMENTATION.md sha256: d394d86875d5d818a285f5ca1ce5da64c61432464e4d0afc5cf857a4a7fe965a — update this file whenever the source changes -->
 # 05 — Detailed implementation guide
 
 > From a blank machine to the demo. Each step has concrete commands, skeleton code and a "Definition of Done". The core has been moved into `packages/` and `apps/` and **its tests already pass** (the originals are still kept in [`reference/`](../../reference/)) (pytest, Linux) for the core: domain (schedule, time counting, clock-tamper protection), DnsGuard (UDP+TCP, pipeline, SafeSearch, cache) and server (idempotent ingest, anti-IDOR, command signing, WebSocket). The parts that call Windows APIs (service, WMI, DPAPI, firewall, tray) are skeletons that **must be tried out on Windows** during implementation.
@@ -444,7 +444,7 @@ Watch for new adapters (plugging in USB Wi-Fi, VPN) with `NotifyIpInterfaceChang
 
 ### 4.5 DnsGuard
 
-Tested reference code: [`reference/dnsguard.py`](../../reference/dnsguard.py) — UDP + TCP :53, pipeline `Validate → AlwaysAllow(NT6) → DoHCanary → SafeSearch → Policy → Cache → Upstream`, random ID/source port, EDNS0 1232, TC→TCP, returns 0.0.0.0/`::` TTL 60.
+Tested reference code: [`reference/dnsguard.py`](../../reference/dnsguard.py) — UDP + TCP :53, pipeline `Validate → AlwaysAllow(NT6) → DoHCanary → Policy → SafeSearch → Cache → Upstream` (the policy comes BEFORE SafeSearch: otherwise `www.site` is answered with a SafeSearch CNAME and escapes a block on `site`; the reference file still has the old order), random ID/source port, EDNS0 1232, TC→TCP, returns 0.0.0.0/`::` TTL 60.
 
 Wiring inside the agent:
 
@@ -455,8 +455,8 @@ pipeline = Pipeline(
         ValidateFilter(),
         AlwaysAllowFilter(nt6_allowlist + [settings.server_host]),
         DohCanaryFilter(),
+        PolicyFilter(policy.domain_trie(), on_block=tray_notifier.blocked_domain),  # BEFORE SafeSearch
         SafeSearchFilter(upstream),
-        PolicyFilter(policy.domain_trie(), on_block=tray_notifier.blocked_domain),
         CacheFilter(max_items=5000),
     ],
     terminal=upstream,
