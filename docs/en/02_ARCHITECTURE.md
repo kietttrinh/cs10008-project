@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: 9bbe6970acdfbea1b83009d0ae66335f0e4966e819b2c8e909cd8dfbd6f67c29 — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: ce28189527ed8c088ce7ab560e3eb3807be5495f2fc59cb5ca95da7756244b8b — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -241,13 +241,13 @@ class Module(ABC):
 |--------|-----------|---------|
 | `PolicyEngine` | `PolicyReceived` | `PolicyActivated`, `PolicyRejected` |
 | `ScreenTimeMeter` | `UserInput`, `SessionChanged`, `PowerEvent`, `CommandReceived`, `PolicyActivated` | `QuotaWarning`, `LockRequested` |
-| `AppGuard` | `ProcessStarted`, `PolicyActivated` | `BlockedApp`, `UsageEvent` |
+| `AppGuard` | `PolicyActivated`, `BudgetsChanged`, `BudgetExhausted`, `ForegroundReported`, `TrayConnected` (+ process starts from the `ProcessMonitor` port) | `AppBlocked` |
 | `DnsGuard` | `PolicyActivated` | `BlockedDomain`, `DomainSeen` |
 | `SyncClient` | `UsageEvent` (→ outbox) | `PolicyReceived`, `CommandReceived` |
 | `CommandChannel` (WS) | — | `CommandReceived` |
 | `TrayBridge` (IPC) | `QuotaWarning`, `Blocked*`, `LockRequested` | `UserInput`, `ChildRequest` |
 
-`ScreenTimeMeter` does not publish `UsageEvent`. Lock episodes are turned into `locked` usage events by the outbox recorder (T-014).
+`ScreenTimeMeter` does not publish `UsageEvent`. Lock episodes are turned into `locked` usage events by the outbox recorder (T-014). `AppGuard` does not publish `UsageEvent` either: the `blocked_app` usage event is produced from `AppBlocked` by the same recorder (T-014, WP-E).
 
 The `Supervisor` starts modules in dependency order, calls `health()` periodically and restarts dead modules with backoff — one failing module (e.g. WS) does **not** bring down the others (DNS keeps running). This is how "stability" is achieved at the design level.
 
@@ -292,8 +292,13 @@ class Clock(Protocol):
 
 
 class ProcessMonitor(Protocol):
-    def events(self) -> AsyncIterator[ProcessInfo]: ...
-    def terminate(self, pid: int) -> bool: ...
+    kind: str  # "wmi" | "poll" | "fake", reported as health detail monitor=<kind>
+
+    def events(self) -> AsyncIterator[ProcessStart]: ...  # ProcessStart(pid, name, create_time, session_id, user)
+    def running(self) -> list[ProcessStart]: ...
+    def exe_path(self, pid: int, create_time: float) -> Path | None: ...
+    def terminate(self, pid: int, create_time: float) -> bool: ...
+    def healthy(self) -> bool: ...
 
 
 class SessionController(Protocol):  # implemented by the tray
@@ -309,6 +314,8 @@ class SystemDnsConfigurator(Protocol):
 class SecretStore(Protocol):  # DPAPI (agent) / env (server)
     def get(self, key: str) -> bytes: ...
 ```
+
+`create_time` is the defence against PID reuse: Windows hands a finished process's PID to a new process, so a process is ended only if the PID still has the creation time that was evaluated. `SystemPathGuard` protects an image under `%SystemRoot%` only when a trusted account (SYSTEM, Administrators, TrustedInstaller) owns the file, read through the `FileOwnerReader` port; a copy made by the child in a writable folder such as `C:\Windows\Temp` is owned by the child, so it is not immortal, and an unreadable owner keeps the image protected (fail closed).
 
 ## 5. Data model (server)
 
