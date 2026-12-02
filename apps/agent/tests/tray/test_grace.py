@@ -40,11 +40,18 @@ def test_f1_4_grace_presenter_counts_down_to_zero() -> None:
     assert "3" in snap.body
 
     assert presenter.tick().remaining_sec == 2
-    assert presenter.tick().remaining_sec == 1
+    snap_one = presenter.tick()
+    assert snap_one.remaining_sec == 1
+    assert snap_one.body == "The computer will lock in 1 second."
     snap_zero = presenter.tick()
     assert snap_zero.remaining_sec == 0
+    assert snap_zero.body == "The computer will lock in 0 seconds."
     assert snap_zero.remaining_pct == 0
     assert presenter.tick().remaining_sec == 0
+
+    tr.set_locale("vi")
+    presenter.start(_grace_msg(seconds=1))
+    assert presenter.snapshot().body == "Máy sẽ khóa sau 1 giây."
 
     presenter.stop()
     assert not presenter.active

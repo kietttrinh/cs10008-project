@@ -73,7 +73,7 @@ class GracePresenter:
         pct = min(100, max(0, round(self.remaining_sec * 100 / self.total_sec))) if self.total_sec > 0 else 0
         return GraceSnapshot(
             title=self.tr.t("grace.title"),
-            body=self.tr.t("grace.body", seconds=self.remaining_sec),
+            body=self.tr.t("grace.body", count=self.remaining_sec),
             reason=self._render_reason(),
             done_label=self.tr.t("grace.done"),
             more_time_label=self.tr.t("tray.menu.more_time"),
