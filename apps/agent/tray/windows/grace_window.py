@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QProgressBar,
     QPushButton,
     QVBoxLayout,
@@ -114,6 +115,7 @@ class GraceWindow(QWidget):
     def _build_ui(self) -> None:
         outer = QVBoxLayout(self)
         outer.setContentsMargins(6, 6, 6, 6)
+        outer.setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)
 
         card = QFrame(self)
         card.setObjectName("card")
@@ -211,24 +213,36 @@ class GraceWindow(QWidget):
         self.expand_btn.setToolTip(snap.expand_tip)
         self.progress_bar.setValue(snap.remaining_pct)
 
-    def _clamp_to_screen(self, pos: QPoint) -> QPoint:
+    def _clamp_to_screen(self, pos: QPoint, w: int | None = None, h: int | None = None) -> QPoint:
         screen = QGuiApplication.primaryScreen()
         if screen is None:
             return pos
         avail = screen.availableGeometry()
-        max_x = max(avail.left(), avail.right() - self.width() + 1)
-        max_y = max(avail.top(), avail.bottom() - self.height() + 1)
+        win_w = self.width() if w is None else w
+        win_h = self.height() if h is None else h
+        max_x = max(avail.left(), avail.right() - win_w + 1)
+        max_y = max(avail.top(), avail.bottom() - win_h + 1)
         return QPoint(min(max(pos.x(), avail.left()), max_x), min(max(pos.y(), avail.top()), max_y))
+
+    def _sync_size(self) -> tuple[int, int]:
+        layout = self.layout()
+        if layout is not None:
+            layout.activate()
+        hint = self.sizeHint()
+        w = max(self.minimumWidth(), hint.width())
+        h = max(self.minimumHeight(), hint.height())
+        self.resize(w, h)
+        return w, h
 
     def _move_bottom_right(self) -> None:
         screen = QGuiApplication.primaryScreen()
         if screen is None:
             return
         avail = screen.availableGeometry()
-        self.adjustSize()
+        w, h = self._sync_size()
         margin = 16
-        target = QPoint(avail.right() - self.width() - margin, avail.bottom() - self.height() - margin)
-        self.move(self._clamp_to_screen(target))
+        target = QPoint(avail.right() - w - margin, avail.bottom() - h - margin)
+        self.move(self._clamp_to_screen(target, w, h))
 
     def set_minimized(self, minimized: bool) -> None:
         """Toggle between the full card and a compact countdown pill with an expand arrow."""
@@ -237,9 +251,9 @@ class GraceWindow(QWidget):
         self.expanded_panel.setVisible(not minimized)
         self.compact_panel.setVisible(minimized)
         self.setMinimumWidth(0 if minimized else 360)
-        self.adjustSize()
-        new_pos = QPoint(anchor.x() - self.width() + 1, anchor.y() - self.height() + 1)
-        self.move(self._clamp_to_screen(new_pos))
+        w, h = self._sync_size()
+        new_pos = QPoint(anchor.x() - w + 1, anchor.y() - h + 1)
+        self.move(self._clamp_to_screen(new_pos, w, h))
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
