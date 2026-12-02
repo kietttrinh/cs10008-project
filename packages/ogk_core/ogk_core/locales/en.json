@@ -56,5 +56,13 @@
   },
   "dash.confirm.visible_to_child": "Your child will see this change in the log.",
   "dash.confirm.lock": "Lock {name}'s computer now?",
-  "common.loading": "Loading…"
+  "common.loading": "Loading…",
+  "common.back": "Back",
+  "today.empty": "No usage recorded yet today.",
+  "today.minutes": {
+    "one": "{count} minute",
+    "other": "{count} minutes"
+  },
+  "today.used_of_budget": "{used} / {limit} min ({left} min left)",
+  "today.note.great_study": "Great job!"
 }

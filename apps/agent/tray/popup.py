@@ -26,12 +26,15 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QStackedWidget,
     QToolTip,
     QVBoxLayout,
     QWidget,
 )
 
 from tray.presenter import BarSegment, PopupSnapshot
+from tray.windows.today_presenter import TodaySnapshot
+from tray.windows.today_window import TodayView
 
 _STYLESHEET = """
 QFrame#card {
@@ -196,7 +199,7 @@ class TrayPopup(QWidget):
         outer.setContentsMargins(6, 6, 6, 6)
         self.card = QFrame(self)
         self.card.setObjectName("card")
-        self.card.setMinimumWidth(356)
+        self.card.setFixedWidth(368)
         outer.addWidget(self.card)
 
         body = QVBoxLayout(self.card)
@@ -207,12 +210,26 @@ class TrayPopup(QWidget):
         self.request_buttons: dict[str, QPushButton] = {}
         self.view_buttons: dict[str, QPushButton] = {}
         body.addLayout(self._build_header())
-        body.addWidget(self._build_time_card())
-        body.addLayout(self._build_actions())
-        div = QFrame(self.card)
+
+        self.stack = QStackedWidget(self.card)
+        self.overview_page = self._build_overview_page()
+        self.today_view = TodayView(on_back=self.show_overview, parent=self.stack)
+        self.stack.addWidget(self.overview_page)
+        self.stack.addWidget(self.today_view)
+        body.addWidget(self.stack)
+
+    def _build_overview_page(self) -> QWidget:
+        page = QWidget(self.card)
+        col = QVBoxLayout(page)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(10)
+        col.addWidget(self._build_time_card())
+        col.addLayout(self._build_actions())
+        div = QFrame(page)
         div.setObjectName("divider")
-        body.addWidget(div)
-        body.addLayout(self._build_nav_list())
+        col.addWidget(div)
+        col.addLayout(self._build_nav_list())
+        return page
 
     def _build_header(self) -> QHBoxLayout:
         row = QHBoxLayout()
@@ -296,8 +313,30 @@ class TrayPopup(QWidget):
         self._on_request(name)
 
     def _trigger_view(self, name: str) -> None:
+        if name == "today":
+            self.show_today()
+            self._on_view(name)
+            return
         self.hide()
         self._on_view(name)
+
+    def show_overview(self) -> None:
+        self.stack.setCurrentWidget(self.overview_page)
+        self.adjustSize()
+
+    def show_today(self) -> None:
+        self.stack.setCurrentWidget(self.today_view)
+        self.adjustSize()
+
+    def show_today_near(self, icon_rect: QRect) -> None:
+        self.show_today()
+        self._place_near(icon_rect)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def refresh_today(self, snap: TodaySnapshot) -> None:
+        self.today_view.refresh(snap)
 
     def refresh(self, snap: PopupSnapshot) -> None:
         self.title_label.setText(snap.app_name if self._app_icon is not None else f"🛡️ {snap.app_name}")
@@ -326,6 +365,7 @@ class TrayPopup(QWidget):
             return
         if 0 <= (time.monotonic() - self._closed_mono) < 0.15:
             return
+        self.show_overview()
         self._place_near(icon_rect)
         self.show()
         self.raise_()

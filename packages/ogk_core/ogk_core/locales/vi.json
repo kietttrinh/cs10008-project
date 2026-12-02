@@ -52,5 +52,12 @@
   },
   "dash.confirm.visible_to_child": "Con sẽ thấy thay đổi này trong nhật ký.",
   "dash.confirm.lock": "Khóa máy của {name} ngay?",
-  "common.loading": "Đang tải…"
+  "common.loading": "Đang tải…",
+  "common.back": "Quay lại",
+  "today.empty": "Chưa có dữ liệu sử dụng hôm nay.",
+  "today.minutes": {
+    "other": "{count} phút"
+  },
+  "today.used_of_budget": "{used} / {limit} phút (còn {left} phút)",
+  "today.note.great_study": "Tuyệt vời!"
 }
