@@ -181,6 +181,8 @@ def test_nt4_blocked_window_plain_text_escapes_html(qapp, tmp_path):
     assert win.title_label.textFormat() == Qt.TextFormat.PlainText
     assert win.body_label.textFormat() == Qt.TextFormat.PlainText
     assert "<b>evil</b>.test" in win.title_label.text()
+
+
 def test_f1_4_grace_window_opens_retranslates_and_dismisses(qapp, tmp_path):
     _tr, _prefs, app = _make(tmp_path)
     decision = ipc.DecisionView(
