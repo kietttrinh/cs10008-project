@@ -230,9 +230,11 @@ AppGuard recognises a program by the SHA-256 of its file, so a renamed copy is s
 5. Stop the agent (Ctrl+C), start `game.exe -n 40 127.0.0.1` in the second window, then start the agent again: the running copy is ended right after the policy is activated (scan of running programs).
 6. Idle cost: with the agent running and no blocked app, measure the CPU of its Python process for 10 minutes: `Get-Counter '\Process(python*)\% Processor Time' -SampleInterval 5 -MaxSamples 120 | ForEach-Object { $_.CounterSamples.CookedValue } | Measure-Object -Average`. Expect an average well below 1 % (the WMI monitor is event driven). Paste the number.
 7. Scoping checks (at the VM console, not over RDP): start `game.exe` as a second local user (fast user switching, or `runas /user:<other> "cmd /c %TEMP%\game.exe -n 40 127.0.0.1"` after copying it to a shared folder): it must NOT be ended; the child's own copy is. Start a service-owned process whose name matches a name rule: it must not be ended.
-8. Clean up: `Remove-Item -Recurse -Force $root; Remove-Item "$env:TEMP\game.exe"`.
+8. Copy in a writable Windows folder (review of T-030). Sign in as the **standard** child account, copy the renamed program with `copy "$env:SystemRoot\System32\ping.exe" C:\Windows\Tasks\game.exe` (if that is refused, use `C:\Windows\Temp`), and run it from there. Expect it to be ended like step 3, because the child owns the copy. Then print the owners with `python -c "from ogk_agent.platform.windows.file_owner import read_file_owner_sid as r; print(r(r'C:\Windows\System32\ping.exe')); print(r(r'C:\Windows\Tasks\game.exe'))"`: the first is the TrustedInstaller SID (`S-1-5-80-...`), the second is the child's own SID. An administrator account is not suitable for this step: its files are owned by the Administrators group, which counts as a system owner.
+9. Long program name (WMI cuts the traced name to about 15 characters): copy `ping.exe` to `RobloxPlayerBeta.exe`, add a name rule for `RobloxPlayerBeta.exe` (not a hash rule), run it, and expect it to be ended within a second by the WMI monitor, not only by the 60 s rescan.
+10. Clean up: `Remove-Item -Recurse -Force $root; Remove-Item "$env:TEMP\game.exe"` and the copies you made under `C:\Windows`.
 
-What to paste back: the lines of steps 3 to 6 and anything that behaved differently.
+What to paste back: the lines of steps 3 to 6, 8 and 9, and anything that behaved differently.
 
 ### T-013 service host and Supervisor
 Run everything in an **elevated** PowerShell (Run as administrator), from the repository folder, after `uv sync --all-packages --python 3.12`. The service runs as SYSTEM from the repository path, so use these scripts on a **test machine only** (the production installer is T-060).
