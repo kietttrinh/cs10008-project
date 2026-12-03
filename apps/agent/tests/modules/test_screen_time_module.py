@@ -1246,6 +1246,8 @@ async def test_f1_1_daily_reset_clears_the_parent_lock(runtime: Runtime) -> None
     await runtime.tick()
     assert not runtime.seen(LockRequested)
     assert module.snapshot()["used_sec"] == 2
+    # The lock screen clears only on UnlockGranted, so the lift must be announced once.
+    assert runtime.seen(UnlockGranted) == [UnlockGranted("new_day")]
 
 
 async def test_f1_2_unlock_during_closed_slot_lets_the_child_in(runtime: Runtime) -> None:
