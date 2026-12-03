@@ -19,6 +19,7 @@ from ogk_core.domain.policy import Policy
 from ogk_core.domain.screen_time import MeterOutput, Phase, UsageMeter
 
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
+from ogk_agent.modules.screen_time_overrides import ParentOverrides
 from ogk_agent.platform.session_signals import ActiveSessionFilter, SessionInfo
 from ogk_agent.service.bus_messages import (
     BudgetExhausted,
@@ -51,8 +52,11 @@ _CONTACT_VALID_SEC = 600
 _CATEGORY_CODE = re.compile(r"[a-z][a-z0-9_]{0,31}")
 _STATUS_CODE = re.compile(r"[a-z_]{1,32}")
 _NIGHT_SCHEDULE = night_schedule()
+# NT1: with no tray visible for this long (seconds of monotonic time) the parent is told.
+# The wait gives the tray time to start after a login, so a normal boot raises no flag.
+TRAY_UNAVAILABLE_AFTER = 30.0
 ScheduledLock = Literal["schedule_closed", "degraded_night"]
-TickLock = Literal["quota_exhausted", "schedule_closed", "degraded_night"]
+TickLock = Literal["quota_exhausted", "schedule_closed", "degraded_night", "parent_lock"]
 
 
 def _normal_rules() -> EffectiveRules:
@@ -94,7 +98,8 @@ class ScreenTimeMeter(Module):
         self._last_contact_mono: float | None = None
         self._last_server_time: datetime | None = None
         self._session_locked = self._suspended = False
-        self._pending_parent_lock: str | None = None
+        self._overrides = ParentOverrides()
+        self._gate_closed_since: float | None = None
         self._input: tuple[float, int] | None = None
         self._category: str | None = None
         self._init_accounting()
@@ -153,6 +158,7 @@ class ScreenTimeMeter(Module):
         self._last_mono = self._last_save = self._last_status = self.ctx.clock.monotonic()
         self._last_lock = None
         self._grace_sent = False
+        self._gate_closed_since = None if self._gate.is_open else self._last_mono
         self._started = True
         self._task = asyncio.create_task(self._run_ticks())
         await self._report_flags(self.ctx.trusted_time.tampered())
@@ -174,6 +180,7 @@ class ScreenTimeMeter(Module):
         self._day_known = state is not None or self._policy is not None
         self._mono_since_reset = state.mono_since_reset_sec if state is not None else 0.0
         self._restore_progress(state, loaded.corrupt)
+        self._overrides.restore(state)
         used = state.budgets_used if state is not None else {}
         # Keep saved categories available until the first policy gives them their real limits.
         limits = self._policy.budgets if self._policy is not None else dict.fromkeys(used)
@@ -228,6 +235,11 @@ class ScreenTimeMeter(Module):
             return
         mono = self.ctx.clock.monotonic()
         elapsed = self._advance_monotonic(mono)
+        was_active = self._overrides.schedule_active
+        self._overrides.count_down(elapsed)
+        if was_active and not self._overrides.schedule_active:
+            self._save()  # a crash must not bring back time that has just run out
+        self._track_gate(mono)
         trusted = self.ctx.trusted_time
         now = trusted.now().astimezone(UTC)
         tampered = trusted.tampered()
@@ -236,17 +248,20 @@ class ScreenTimeMeter(Module):
         if policy is not None:
             local_now = policy.local(now)
             reset = self._reset_day(local_now, tampered, mono)
-            scheduled_lock = self._scheduled_lock(policy, local_now, rules)
+            scheduled_lock = self._forced_lock(policy, local_now, rules)
         else:
-            reset, scheduled_lock = False, None
+            # Without a policy only a parent's lock is known; it must still hold (fail closed).
+            reset = False
+            scheduled_lock = "parent_lock" if self._overrides.lock_by is not None else None
         blocked = self._session_locked or self._suspended or scheduled_lock is not None
         used_before = 0.0 if reset else self._meter.used
         output = self._tick_meter(self._idle_seconds(mono), blocked, rules, elapsed)
         await self._charge_budget(self._meter.used - used_before, reset)
-        if policy is not None:
-            await self._publish_parent_lock()
-            await self._publish_enforcement(output, rules, scheduled_lock, mono, policy.set_by_display)
-        await self._report_flags(tampered)
+        set_by = self._overrides.lock_by if scheduled_lock == "parent_lock" else None
+        if policy is not None or set_by is not None:
+            fallback = policy.set_by_display if policy is not None else ""
+            await self._publish_enforcement(output, rules, scheduled_lock, mono, set_by or fallback)
+        await self._report_flags(tampered, self._tray_unavailable(mono))
         if self._started:
             self._write_due_files(mono, now, rules)
 
@@ -283,6 +298,7 @@ class ScreenTimeMeter(Module):
         self._clear_daily_events()
         self._meter.quota = self._quota_for_day()
         self._budgets.reset()
+        self._overrides.reset_day()
         return True
 
     def _clear_daily_events(self) -> None:
@@ -341,8 +357,20 @@ class ScreenTimeMeter(Module):
         if exhausted:
             await self.bus.publish(BudgetsChanged(exhausted))
 
+    def _forced_lock(self, policy: Policy, local_now: datetime, rules: EffectiveRules) -> TickLock | None:
+        """Pick the reason the PC must be locked right now, regardless of quota."""
+        if self._overrides.lock_by is not None:
+            return "parent_lock"
+        closed = self._closed_slot(policy, local_now, rules)
+        if closed is None:
+            if self._overrides.schedule_is_open():
+                self._save()  # the parent's unlock was spent: do not bring it back after a restart
+            return None
+        # A parent's "unlock" lets the child in for a while even though the slot is closed.
+        return None if self._overrides.schedule_active else closed
+
     @staticmethod
-    def _scheduled_lock(policy: Policy, local_now: datetime, rules: EffectiveRules) -> ScheduledLock | None:
+    def _closed_slot(policy: Policy, local_now: datetime, rules: EffectiveRules) -> ScheduledLock | None:
         if rules.schedule_enforced == "full" and not policy.schedule_for(local_now).is_open_at(local_now):
             return "schedule_closed"
         if rules.schedule_enforced == "night_only" and not _NIGHT_SCHEDULE.is_open_at(local_now):
@@ -353,7 +381,7 @@ class ScreenTimeMeter(Module):
         self,
         output: MeterOutput,
         rules: EffectiveRules,
-        scheduled_lock: ScheduledLock | None,
+        scheduled_lock: TickLock | None,
         mono: float,
         set_by: str,
     ) -> None:
@@ -384,12 +412,6 @@ class ScreenTimeMeter(Module):
         """Wait for a visible tray and a resumed session before sending lock or grace events."""
         return self._started and self._gate.is_open and not self._suspended
 
-    async def _publish_parent_lock(self) -> None:
-        set_by = self._pending_parent_lock
-        if set_by is not None and self._can_lock():
-            self._pending_parent_lock = None
-            await self.bus.publish(LockRequested("parent_lock", set_by))
-
     async def _request_periodic_lock(self, reason: TickLock, mono: float, set_by: str) -> None:
         generation = self._gate.generation
         if self._last_lock is not None:
@@ -399,8 +421,23 @@ class ScreenTimeMeter(Module):
         self._last_lock = (reason, mono, generation)
         await self.bus.publish(LockRequested(reason, set_by))
 
-    async def _report_flags(self, tampered: bool) -> None:
-        flags = self._state_flags | {"clock_tamper"} if tampered else self._state_flags
+    def _track_gate(self, mono: float) -> None:
+        """Note when the gate closed, so a tray missing for a while can be told to the parent."""
+        if self._gate.is_open:
+            self._gate_closed_since = None
+        elif self._gate_closed_since is None or self._suspended:
+            # While the PC sleeps no tray can connect, so the 30 s count starts again on resume.
+            self._gate_closed_since = mono
+
+    def _tray_unavailable(self, mono: float) -> bool:
+        since = self._gate_closed_since
+        return since is not None and mono - since > TRAY_UNAVAILABLE_AFTER
+
+    async def _report_flags(self, tampered: bool, tray_unavailable: bool = False) -> None:
+        extra = {"clock_tamper"} if tampered else set()
+        if tray_unavailable:
+            extra.add("tray_unavailable")
+        flags = self._state_flags | extra
         if flags == self._flags:
             return
         new_episode = tampered and "clock_tamper" not in self._flags
@@ -432,6 +469,8 @@ class ScreenTimeMeter(Module):
                     mono_since_reset_sec=self._mono_since_reset,
                     warned_minutes=tuple(mark for mark in UsageMeter.WARN_AT if mark in self._sent_warnings),
                     extra_minutes_today=self._extra_minutes,
+                    parent_lock_by=self._overrides.lock_by,
+                    schedule_override_sec=int(self._overrides.schedule_sec),
                 )
             )
         except Exception:
@@ -547,20 +586,44 @@ class ScreenTimeMeter(Module):
     async def _on_command(self, event: CommandReceived) -> None:
         if self._policy is None:
             return
-        if event.kind == "lock_now" and self._gate.is_open:
-            self._pending_parent_lock = self._policy.set_by_display
-            await self._publish_parent_lock()
-        if event.kind in ("add_time", "unlock"):
-            minutes = event.params.get("minutes", 15 if event.kind == "unlock" else None)
-            if type(minutes) is not int or not 1 <= minutes <= 240:
-                return
-            granted = min(minutes, MAX_EXTRA_MINUTES - self._extra_minutes)
-            if granted:
-                self._extra_minutes += granted
-                self._meter.add_minutes(granted)
-            self._grace_sent = False
-            if event.kind == "unlock":
-                await self.bus.publish(UnlockGranted(event.cmd_id))
+        if event.kind == "lock_now":
+            await self._parent_lock_now(self._policy.set_by_display)
+        elif event.kind in ("add_time", "unlock"):
+            await self._grant_time(event)
+
+    async def _parent_lock_now(self, set_by: str) -> None:
+        """Hold the lock until the parent lifts it, so the child cannot just unlock Windows."""
+        self._overrides.lock(set_by)
+        self._save()
+        if self._can_lock():  # with the tray hidden it is sent by the first tick after it opens
+            await self._request_periodic_lock("parent_lock", self.ctx.clock.monotonic(), set_by)
+
+    async def _grant_time(self, event: CommandReceived) -> None:
+        minutes = event.params.get("minutes", 15 if event.kind == "unlock" else None)
+        if type(minutes) is not int or not 1 <= minutes <= 240:
+            return
+        granted = min(minutes, MAX_EXTRA_MINUTES - self._extra_minutes)
+        if granted:
+            self._extra_minutes += granted
+            self._meter.add_minutes(granted)
+        self._grace_sent = False
+        changed = self._overrides.clear_lock()  # extra time or an unlock means the parent relented
+        if event.kind == "unlock" and self._slot_closed_now():
+            # Only a closed slot needs the override; one granted in an open slot would
+            # wrongly skip the next closing.
+            self._overrides.grant_schedule(minutes)
+            changed = True
+        if changed:
+            self._save()
+        if event.kind == "unlock":
+            await self.bus.publish(UnlockGranted(event.cmd_id))
+
+    def _slot_closed_now(self) -> bool:
+        policy = self._policy
+        if policy is None:
+            return False
+        local_now = policy.local(self.ctx.trusted_time.now().astimezone(UTC))
+        return self._closed_slot(policy, local_now, self._effective_rules()) is not None
 
     async def _on_offline_mode(self, _event: OfflineModeChanged) -> None:
         # The next tick reads the effective rules so every enforcement choice uses the same mode.

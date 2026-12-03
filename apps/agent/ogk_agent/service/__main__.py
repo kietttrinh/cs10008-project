@@ -25,7 +25,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from ogk_agent.modules.dns_config import BACKUP_FILENAME, DnsBackup, DnsBackupError
-from ogk_agent.platform.ports import DohBlocker, DohEndpoint, PortOwnerProbe, SystemDnsConfigurator
+from ogk_agent.platform.ports import DohBackupError, DohBlocker, DohEndpoint, PortOwnerProbe, SystemDnsConfigurator
 from ogk_agent.service.dns_tools import diagnose, dns_restore, doh_apply, doh_restore
 from ogk_agent.service.host import ServiceEntry
 from ogk_agent.service.paths import service_data_dir
@@ -118,6 +118,24 @@ def _load_port_probe(platform: str) -> PortOwnerProbe:
     return FakePortOwnerProbe()
 
 
+_BACKUP_CODES = frozenset(
+    {
+        "dns_backup_corrupt",
+        "dns_backup_unreadable",
+        "doh_backup_corrupt",
+        "doh_backup_unreadable",
+        "doh_backup_too_large",
+        "doh_backup_invalid",
+    }
+)
+
+
+def _backup_code(error: Exception) -> str:
+    """Print only a known fixed code: an error message could carry a path from a wrapped I/O failure."""
+    text = str(error)
+    return text if text in _BACKUP_CODES else "backup_error"
+
+
 def _run_doh_apply(platform: str, blocker: DohBlocker | None, load_endpoints: EndpointLoader | None) -> int:
     """Block the listed DoH providers; without a usable list nothing is touched.
 
@@ -129,6 +147,9 @@ def _run_doh_apply(platform: str, blocker: DohBlocker | None, load_endpoints: En
             print("doh_apply_failed: no endpoints", file=sys.stderr)
             return 1
         status = doh_apply(blocker or _load_doh_blocker(platform), endpoints)
+    except DohBackupError as exc:  # a fixed code, and nothing was changed from the damaged file
+        print(_backup_code(exc), file=sys.stderr)
+        return 1
     except Exception:  # Command errors can include paths or addresses in their messages.
         print('doh_apply_failed\nrun "doh-restore" to undo a partial change', file=sys.stderr)
         return 1
@@ -162,8 +183,8 @@ def _run_dns_command(
             print(f"restored={'unknown' if restored is None else restored}")
         else:
             print(*diagnose(port_probe or _load_port_probe(platform)), sep="\n")
-    except DnsBackupError as exc:
-        print(str(exc), file=sys.stderr)
+    except (DnsBackupError, DohBackupError) as exc:
+        print(_backup_code(exc), file=sys.stderr)
         return 1
     except Exception:  # Adapter errors can include paths or addresses in their messages.
         print(f"{command.replace('-', '_')}_failed", file=sys.stderr)

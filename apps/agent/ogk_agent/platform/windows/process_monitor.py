@@ -255,6 +255,18 @@ class WmiProcessMonitor(ProcessMonitor):
         return True
 
     @staticmethod
+    def _image_name(process: psutil.Process, wmi_name: str) -> str:
+        """Prefer the full image name: the start trace may cut it (about 15 characters).
+
+        A cut name would never match a name rule such as `RobloxPlayerBeta.exe`.
+        """
+        try:
+            full = process.name()
+        except (psutil.Error, OSError):  # a raw OS error must not end the whole stream
+            full = None
+        return full if isinstance(full, str) and full else ntpath.basename(wmi_name)
+
+    @staticmethod
     def _owner_of(process: psutil.Process) -> str | None:
         """The owner may be refused by Windows: then it stays unknown (None), never guessed."""
         try:
@@ -291,9 +303,8 @@ class WmiProcessMonitor(ProcessMonitor):
                     except psutil.Error:
                         continue  # A short-lived or inaccessible process cannot be identified safely.
                     owner = self._owner_of(process)
-                    event = ProcessStart(
-                        pid, ntpath.basename(raw["name"]), create_time, self._session_lookup(pid), owner
-                    )
+                    name = self._image_name(process, raw["name"])
+                    event = ProcessStart(pid, name, create_time, self._session_lookup(pid), owner)
                     run.loop.call_soon_threadsafe(run.queue.offer, event)
         finally:
             try:

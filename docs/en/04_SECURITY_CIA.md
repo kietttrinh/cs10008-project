@@ -1,4 +1,4 @@
-<!-- source: docs/04_SECURITY_CIA.md sha256: ab49b010e453b9da8192bc437fceb3b841de608783237e7c105ad15d1e4ce1d5 — update this file whenever the source changes -->
+<!-- source: docs/04_SECURITY_CIA.md sha256: 794a244801f66170a3348ac139f69c45bf336dd751e41bb69e5bac8105f35f6d — update this file whenever the source changes -->
 # 04 — Security through the CIA model and the threat model
 
 > **C**onfidentiality · **I**ntegrity · **A**vailability. Each measure below states which letter it protects, which threat it counters, and how it is tested. Lecture Chapter 1 `[1-60]`…`[1-64]` introduces the "bad guys": eavesdropping, identity spoofing, denial of service — we use them as the frame.
@@ -50,6 +50,7 @@ Every arrow that crosses a boundary = must have authentication + input validatio
 | **T**ampering | Modifying the policy cache in `C:\ProgramData\OGK` | Child (if they have the rights) | I | ACL: only SYSTEM/Admins can write + **Ed25519 signature** + version anti-rollback | Change 1 byte → `PolicyRejected` |
 | T | Turning the clock back to extend time | Child (needs Admin to change the time — but guarded anyway) | I | Count with `monotonic`; the day is determined by server time; time "high-water mark" | Go back 3 h → the quota does not grow |
 | T | Renaming game.exe → notepad.exe | Child | I | Compare the **SHA-256** of the executable | Acceptance test F2.1 |
+| T | Hiding the owner or the content of a copied program from AppGuard with `icacls` (R1, R2) | Technically skilled child with a recipe | I | Today: Standard account; AppGuard needs no owner for programs outside `%SystemRoot%`; name rules as a second layer. **Residual risk:** a copy under `%SystemRoot%\Tasks` with an unreadable owner stays protected (fail closed), and a file whose content is unreadable cannot be hashed. Planned fix: read the owner and the content with backup semantics (see `docs/specs/T-030.md` §8c) | Windows guide T-030 step 10 (today: the copy is NOT ended) |
 | T | Modifying the server DB to fake the audit | Someone with server access | I | Append-only audit + **hash chain** + periodic export | Change 1 row → `verify_chain()` reports the position |
 | **R**epudiation | A parent denies having changed the rules | Parent | I | Audit: who, when, IP, old/new; visible to the child | — |
 | **I**nformation disclosure | Eavesdropping on the wire | Someone on the LAN/ISP | C | TLS 1.3; upstream DNS over DoT (optional) | Wireshark lab L2/L4 |

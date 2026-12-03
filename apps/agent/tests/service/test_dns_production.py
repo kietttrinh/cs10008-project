@@ -87,6 +87,23 @@ async def test_production_dns_uses_dhcp_and_updates_upstream(configure_builder: 
     assert upstream.servers == [("198.51.100.53", 53)]
 
 
+async def test_f2_3_first_upstream_after_a_restart_is_the_hand_set_dns_from_the_backup(
+    tmp_path: Path, configure_builder: None
+) -> None:
+    """The adapters are already on loopback when the service restarts: forward to the saved static DNS, not to DHCP."""
+    from ogk_agent.modules.dns_config import BACKUP_FILENAME, DnsBackup
+    from ogk_agent.platform.ports import AdapterDns
+
+    original = AdapterDns(2, "Wi-Fi", "ipv4", True, False, ("198.51.100.53",))
+    DnsBackup(tmp_path / BACKUP_FILENAME).save_if_absent([original])
+    on_loopback = AdapterDns(2, "Wi-Fi", "ipv4", True, False, ("127.0.0.1",))
+    fake = FakeDnsConfigurator([on_loopback], upstreams=["192.0.2.53"], gateways=["192.0.2.1"])
+    agent = agent_module.build_production_agent(platform="win32", dns_configurator=fake)
+    upstream = agent.modules[-2]._pipeline.terminal
+    assert isinstance(upstream, UdpUpstream)
+    assert upstream.servers == [("198.51.100.53", 53)]
+
+
 async def test_f2_6_production_guard_blocks_the_provisioned_doh_hosts(
     tmp_path: Path, configure_builder: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
