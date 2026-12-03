@@ -58,7 +58,7 @@ class ConnectedResources(Module):
 
             self._acl_code = check_secrets_folder_acl(self.ctx.data_dir / "secrets")
             if self._acl_code is not None:
-                log.warning("secrets_health", code=self._acl_code, flags=[self._acl_code])
+                log.warning("secrets_health", code=self._acl_code)
         if self._outbox is not None:
             try:
                 self._outbox.open()

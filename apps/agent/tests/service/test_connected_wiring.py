@@ -112,7 +112,6 @@ async def test_windows_reports_acl_code_without_creating_secrets_folder(
         {
             "event": "secrets_health",
             "code": "secrets_folder_open",
-            "flags": ["secrets_folder_open"],
             "log_level": "warning",
         }
     ]
