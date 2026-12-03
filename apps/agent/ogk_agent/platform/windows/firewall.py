@@ -122,10 +122,17 @@ class PolicyBackup(TypedDict):
 
 _MAX_BACKUP_BYTES = 64 * 1024
 _REG_SZ, _REG_EXPAND_SZ, _REG_BINARY, _REG_DWORD, _REG_MULTI_SZ, _REG_QWORD = 1, 2, 3, 4, 7, 11
-# A snapshot may hold fewer values than the module writes today: one written by an earlier version has no
-# Brave or proxy entries, and the proxy values are skipped when the parent allows a proxy. It must never
-# hold a value that the module does not write.
-_ALLOWED_VALUE_KEYS = frozenset(f"{path}\\{name}" for path, name, _ in _DNS_POLICIES + _PROXY_POLICIES)
+_DNS_VALUE_KEYS = frozenset(f"{path}\\{name}" for path, name, _ in _DNS_POLICIES)
+_ALL_VALUE_KEYS = _DNS_VALUE_KEYS | frozenset(f"{path}\\{name}" for path, name, _ in _PROXY_POLICIES)
+# The first version wrote only Chrome, Edge and Firefox DNS-over-HTTPS entries (no Brave, no proxy).
+_FIRST_VERSION_VALUE_KEYS = frozenset(
+    {f"{path}\\DnsOverHttpsMode" for path in _CHROMIUM_KEYS[:2]}
+    | {f"{_FIREFOX}\\DNSOverHTTPS\\Enabled", f"{_FIREFOX}\\DNSOverHTTPS\\Locked"}
+)
+# A snapshot must be one of the complete sets that a writer produces: the first version, the DNS values
+# alone (the parent allows a proxy) or all of them. A smaller set would let restore skip a policy that
+# OGK wrote and still report success.
+_VALID_VALUE_SETS = (_FIRST_VERSION_VALUE_KEYS, _DNS_VALUE_KEYS, _ALL_VALUE_KEYS)
 _POLICY_KEYS = frozenset(_policy_keys(_DNS_POLICIES + _PROXY_POLICIES))
 
 
@@ -175,7 +182,7 @@ class _PolicyBackupModel(BaseModel):
 
     @model_validator(mode="after")
     def _known_names(self) -> _PolicyBackupModel:
-        if not set(self.values) <= _ALLOWED_VALUE_KEYS:
+        if frozenset(self.values) not in _VALID_VALUE_SETS:
             raise ValueError("unexpected values")
         # Restore deletes the keys listed here, so a planted list must not name any other key.
         if not set(self.created_keys) <= _POLICY_KEYS:
@@ -460,6 +467,11 @@ class WindowsDohBlocker(DohBlocker):
             if key not in values:
                 values[key] = _encode_value(self._registry.read(path, name))
         created.update(path for path in _policy_keys(policies) if not self._registry.key_exists(path))
+        # A key that held an original value existed before OGK, even if someone removed it since.
+        holding = {name.rsplit("\\", 1)[0] for name, old in values.items() if old is not None}
+        created = {
+            key for key in created if not any(folder == key or folder.startswith(key + "\\") for folder in holding)
+        }
         updated: PolicyBackup = {"values": values, "created_keys": sorted(created)}
         if updated != saved:
             self._backup.put(_BACKUP_KEY, updated)
