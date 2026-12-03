@@ -1,4 +1,7 @@
-"""Find the data lists (NT6 allowlist, DoH endpoints) in an installation or a source checkout."""
+"""Find the data lists (NT6 allowlist, DoH endpoints) in an installation or a source checkout.
+
+Owner: SV-Client · Task: T-021, T-052
+"""
 
 from __future__ import annotations
 

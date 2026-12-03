@@ -202,11 +202,53 @@ def _remote_addresses(values: Iterable[str], own_addresses: Iterable[str]) -> li
     return servers
 
 
-def select_upstreams(configurator: SystemDnsConfigurator, own_addresses: Iterable[str] | None = None) -> list[str]:
-    """Prefer DHCP and use the same safety checks on the gateway fallback."""
+def _usable_static(server: str) -> bool:
+    """A hand-set server that can be reached from here without guessing a network link.
+
+    An IPv4 literal has no zone. An IPv6 link-local address (fe80::/10) is only meaningful
+    together with its zone (`fe80::53%12`); without it the query could leave on the wrong link.
+    """
+    address_text, _, zone = server.partition("%")
+    try:
+        address = ipaddress.ip_address(address_text)
+    except ValueError:
+        return False
+    if zone and isinstance(address, ipaddress.IPv4Address):
+        return False
+    return not (isinstance(address, ipaddress.IPv6Address) and address.is_link_local and not zone)
+
+
+def static_upstreams(saved: Sequence[_SavedAdapter], adapters: Sequence[AdapterDns]) -> list[str]:
+    """Servers that someone typed by hand on an adapter that is up: live settings first, then the backup.
+
+    Why: a school, an office or a parent who chose a filtering DNS (for example a family DNS
+    service) sets the servers by hand. DHCP then gives none, and the gateway often does not
+    answer DNS, so using only DHCP and the gateway would leave the whole PC without DNS.
+    The live settings come first because they are the newest: the backup is written once, so a
+    resolver that the parent typed later would otherwise be ignored. Our own loopback is skipped.
+    """
+    up = {(a.index, a.alias, a.family) for a in adapters if a.up}
+    live = [server for a in adapters if a.up and not a.dhcp for server in a.servers]
+    remembered = [
+        server
+        for entry in saved
+        if not entry.dhcp and (entry.index, entry.alias, entry.family) in up
+        for server in entry.servers
+    ]
+    return [server for server in (*live, *remembered) if not _is_loopback(server) and _usable_static(server)]
+
+
+def select_upstreams(
+    configurator: SystemDnsConfigurator,
+    own_addresses: Iterable[str] | None = None,
+    static: Iterable[str] = (),
+) -> list[str]:
+    """Use the hand-set servers first, then DHCP, then the gateway, each with the same safety checks."""
     local = list(own_addresses) if own_addresses is not None else _local_addresses()
-    return _remote_addresses(configurator.dhcp_upstreams(), local) or _remote_addresses(
-        configurator.default_gateways(), local
+    return (
+        _remote_addresses(static, local)
+        or _remote_addresses(configurator.dhcp_upstreams(), local)
+        or _remote_addresses(configurator.default_gateways(), local)
     )
 
 
@@ -328,9 +370,8 @@ class DnsConfigModule(Module):
             self.backup.save_if_absent(adapters)
             # Also covers an adapter that appeared after the first snapshot (VPN, USB card).
             self.backup.add_missing(changes)
-        else:
-            self.backup.load()
-        return changes, select_upstreams(self.configurator)
+        saved = self.backup.load() or []
+        return changes, select_upstreams(self.configurator, static=static_upstreams(saved, adapters))
 
     def _apply(self, changes: Sequence[AdapterDns]) -> None:
         changed = False

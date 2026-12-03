@@ -215,6 +215,8 @@ stateDiagram-v2
   Locked --> Locked: người dùng mở khóa → khóa lại ≤ 1 s
 ```
 
+Lệnh khẩn `lock_now` có tính bền vững: nó đặt `parent_lock`, lưu trong `state.json`, và việc khóa được lặp lại cho đến khi có `unlock`, `add_time` hoặc sang ngày mới. Lệnh `unlock` trong lúc ô lịch đang đóng sẽ mở một ngoại lệ lịch đã lưu cho số phút được cấp; ngoại lệ này bị xóa ở ô lịch mở kế tiếp hoặc khi sang ngày mới.
+
 Mỗi trạng thái là một lớp con `SessionState` với `on_tick()`, `on_input()`, `on_command()`. Thêm trạng thái mới (vd `Homework` — chỉ mở app học tập) = thêm 1 lớp, không sửa `if/else` khổng lồ.
 
 ### 4.3 Agent — Module + Event Bus (Observer) + Supervisor
@@ -237,12 +239,14 @@ class Module(ABC):
 | Module | Subscribe | Publish |
 |--------|-----------|---------|
 | `PolicyEngine` | `PolicyReceived` | `PolicyActivated`, `PolicyRejected` |
-| `ScreenTimeMeter` | `UserInput`, `SessionChanged`, `PowerEvent`, `CommandReceived`, `PolicyActivated` | `QuotaWarning`, `LockRequested`, `UsageEvent` |
-| `AppGuard` | `ProcessStarted`, `PolicyActivated` | `BlockedApp`, `UsageEvent` |
+| `ScreenTimeMeter` | `UserInput`, `SessionChanged`, `PowerEvent`, `CommandReceived`, `PolicyActivated` | `QuotaWarning`, `LockRequested` |
+| `AppGuard` | `PolicyActivated`, `BudgetsChanged`, `BudgetExhausted`, `ForegroundReported`, `TrayConnected` (+ tiến trình mới từ port `ProcessMonitor`) | `AppBlocked` |
 | `DnsGuard` | `PolicyActivated` | `BlockedDomain`, `DomainSeen` |
 | `SyncClient` | `UsageEvent` (→ outbox) | `PolicyReceived`, `CommandReceived` |
 | `CommandChannel` (WS) | — | `CommandReceived` |
 | `TrayBridge` (IPC) | `QuotaWarning`, `Blocked*`, `LockRequested` | `UserInput`, `ChildRequest` |
+
+`ScreenTimeMeter` không phát `UsageEvent`. Các đợt khóa được bộ ghi outbox (T-014) chuyển thành sự kiện sử dụng loại `locked`. `AppGuard` cũng không phát `UsageEvent`: sự kiện sử dụng `blocked_app` do chính bộ ghi đó tạo từ `AppBlocked` (T-014, WP-E).
 
 `Supervisor` khởi động module theo thứ tự phụ thuộc, gọi `health()` định kỳ, restart module chết với backoff — một module lỗi (vd WS) **không** kéo sập module khác (DNS vẫn chạy). Đây là cách đạt "ổn định" ở mức thiết kế.
 
@@ -276,6 +280,8 @@ Thêm bộ lọc (vd "giờ làm bài: chỉ miền giáo dục") = viết 1 l�
 | **Observer (i18n)** | `Translator.on_change` → `retranslate()` của mọi cửa sổ tray; HTMX swap ở dashboard | Đổi ngôn ngữ lúc chạy không khởi động lại (F6.2) |
 | **Dependency Injection** | `main.py` composition root (thủ công hoặc `svcs`) | Mọi phụ thuộc truyền qua constructor → mock dễ |
 
+`agent.db` (SQLite WAL) chỉ chứa outbox sự kiện (T-014). Bộ đếm, trạng thái và bộ nhớ đệm chính sách nằm trong các tệp JSON nhỏ, ghi bằng thay thế nguyên tử (`state.json`, `status.json`, tệp cache chính sách).
+
 ### 4.6 Ports (interface) quan trọng
 
 ```python
@@ -285,8 +291,13 @@ class Clock(Protocol):
 
 
 class ProcessMonitor(Protocol):
-    def events(self) -> AsyncIterator[ProcessInfo]: ...
-    def terminate(self, pid: int) -> bool: ...
+    kind: str  # "wmi" | "poll" | "fake", báo trong health là monitor=<kind>
+
+    def events(self) -> AsyncIterator[ProcessStart]: ...  # ProcessStart(pid, name, create_time, session_id, user)
+    def running(self) -> list[ProcessStart]: ...
+    def exe_path(self, pid: int, create_time: float) -> Path | None: ...
+    def terminate(self, pid: int, create_time: float) -> bool: ...
+    def healthy(self) -> bool: ...
 
 
 class SessionController(Protocol):  # do tray thực thi
@@ -302,6 +313,8 @@ class SystemDnsConfigurator(Protocol):
 class SecretStore(Protocol):  # DPAPI (agent) / env (server)
     def get(self, key: str) -> bytes: ...
 ```
+
+`create_time` là cách chống tái sử dụng PID: Windows giao PID của tiến trình đã kết thúc cho tiến trình mới, nên chỉ kết thúc tiến trình khi PID vẫn có đúng thời điểm tạo đã được đánh giá. `SystemPathGuard` chỉ bảo vệ file ảnh dưới `%SystemRoot%` khi một tài khoản tin cậy (SYSTEM, Administrators, TrustedInstaller) sở hữu file đó, đọc qua port `FileOwnerReader`; bản sao do trẻ tạo trong thư mục ghi được như `C:\Windows\Temp` thuộc về trẻ nên không "bất tử", và nếu không đọc được chủ sở hữu thì file vẫn được bảo vệ (an toàn khi lỗi).
 
 ## 5. Mô hình dữ liệu (server)
 
@@ -593,7 +606,7 @@ Agent **chủ động** mở kết nối WSS tới server và giữ mở (server
 
 ## 9. Cấu hình, log và quan sát
 
-- **Cấu hình:** `pydantic-settings`, nguồn: biến môi trường > `config.toml`. Bí mật server (`OGK_SIGNING_KEY`, `OGK_DATA_KEY`) chỉ qua env/secret file quyền 600.
-- **Log:** structlog JSON; processor `redact_pii` xóa mọi khóa nằm ngoài danh sách cho phép; agent log tại `C:\ProgramData\OGK\logs` (xoay vòng 5 × 2 MB).
+- **Cấu hình:** agent đọc `config.toml` bằng thư viện chuẩn `tomllib` và không có ghi đè qua biến môi trường, vì service chạy dưới SYSTEM không có đường môi trường an toàn. Server dùng `pydantic-settings`, nguồn: biến môi trường > `config.toml`. Bí mật server (`OGK_SIGNING_KEY`, `OGK_DATA_KEY`) chỉ qua env/secret file quyền 600.
+- **Log:** structlog JSON; processor `redact_pii` xóa mọi khóa nằm ngoài danh sách cho phép; agent log tại `C:\ProgramData\OGK\logs` (xoay vòng 5 × 2 MB). Processor `drop_private_keys` của agent chỉ giữ các khóa thuộc một danh sách cho phép cố định (`ALLOWED_KEYS` trong `service/logging_setup.py`); test sẽ lỗi nếu một lệnh log dùng khóa ngoài danh sách.
 - **Chỉ số:** endpoint `/metrics` (Prometheus text, chỉ localhost) — số kết nối WS, độ trễ lệnh, kích thước outbox trung bình.
 - **Health:** `/healthz` (sống), `/readyz` (DB ok, khóa ký đã nạp).
