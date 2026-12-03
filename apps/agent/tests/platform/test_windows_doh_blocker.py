@@ -610,6 +610,9 @@ def write_backup(folder: Path, payload: object) -> Path:
         {"browser_policies": "text"},
         {"browser_policies": {"values": GOOD_VALUES}},  # created_keys missing
         {"browser_policies": {"values": GOOD_VALUES, "created_keys": [], "extra": 1}},
+        # restore would skip a policy that OGK wrote and still report success
+        {"browser_policies": {"values": {}, "created_keys": []}},
+        {"browser_policies": {"values": dict(list(GOOD_VALUES.items())[:3]), "created_keys": []}},
         {"browser_policies": {"values": {**GOOD_VALUES, "HKLM\\Other\\Name": None}, "created_keys": []}},
         {
             "browser_policies": {
@@ -742,3 +745,16 @@ def test_nt1_doh_backup_read_stops_at_the_size_limit(tmp_path: Path) -> None:
     blocker, _runner, _registry = seeded_blocker(tmp_path)
     with pytest.raises(DohBackupError, match="doh_backup_corrupt"):
         blocker.restore()
+
+
+def test_nt1_reapply_after_the_original_key_was_removed_keeps_a_valid_backup(tmp_path: Path) -> None:
+    """The saved original proves the key existed, so a later apply must not claim OGK created it."""
+    backup = FileBackupStore(tmp_path)
+    registry, runner = FakeRegistry(backup), FakeRunner()
+    blocker = WindowsDohBlocker(tmp_path, runner=runner, registry=registry)
+    blocker.apply(ENDPOINTS)
+    registry.values.pop((CHROME, "DnsOverHttpsMode"))
+    registry.keys.discard(CHROME)  # an administrator removed the policy key after the first apply
+    blocker.apply(ENDPOINTS)  # must not reject its own snapshot
+    blocker.restore()
+    assert registry.values[CHROME, "DnsOverHttpsMode"] == (b"original", 3)
