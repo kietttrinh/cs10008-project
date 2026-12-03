@@ -108,6 +108,10 @@ class ProcessHandleApi(Protocol):
 # ---------------------------------------------------------------- DNS settings (T-031)
 
 
+class DohBackupError(ValueError):
+    """The saved DoH policy snapshot cannot be trusted, so nothing is changed from it (a fixed code is the message)."""
+
+
 @dataclass(frozen=True, slots=True)
 class AdapterDns:
     """DNS client settings of one network adapter for one IP family."""

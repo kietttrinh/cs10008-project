@@ -265,10 +265,10 @@ def production_builder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Itera
     from ogk_agent.service.logging_setup import _remove_managed_handlers
 
     clock = FakeClock()
-    monkeypatch.setattr(agent_module, "service_data_dir", lambda: tmp_path)
+    monkeypatch.setattr(agent_module, "service_data_dir", lambda **_: tmp_path)
     monkeypatch.setattr(agent_module, "SystemClock", lambda: clock)
     monkeypatch.setattr(agent_module, "sys", SimpleNamespace(platform="fake"))
-    monkeypatch.setattr(agent_module, "_production_session_info", lambda: FakeSessionInfo(active=1), raising=False)
+    monkeypatch.setattr(agent_module, "_production_session_info", lambda _platform: FakeSessionInfo(active=1))
     root = logging.getLogger()
     old_level = root.level
     old_config = structlog.get_config()
@@ -410,6 +410,39 @@ async def test_production_dev_tray_starts_before_the_engine(
         )
 
 
+async def test_production_dev_tray_over_remote_desktop_needs_the_demo_switch(
+    tmp_path: Path,
+    production_builder: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The person is in session 1 (Remote Desktop), the console is session 2: the demo switch moves the "console"."""
+    import os
+
+    monkeypatch.setattr(
+        agent_module, "_production_session_info", lambda _platform: FakeSessionInfo(active=2, pids={os.getpid(): 1})
+    )
+    # Without the switch the tray connects for the real console session (2): nothing for session 1.
+    monkeypatch.delenv("OGK_DEV_ANY_SESSION", raising=False)
+    agent = agent_module.build_production_agent(dev_tray=True)
+    seen: list[object] = []
+    agent.bus.subscribe(TrayConnected, record_into(seen))
+    async with running_agent(agent):
+        assert seen == [TrayConnected(2)]
+    # With the switch this session (1) is treated as the console and the banner says so.
+    monkeypatch.setenv("OGK_DEV_ANY_SESSION", "1")
+    agent = agent_module.build_production_agent(dev_tray=True)
+    seen.clear()
+    agent.bus.subscribe(TrayConnected, record_into(seen))
+    async with running_agent(agent):
+        assert seen == [TrayConnected(1)]
+    assert "OGK_DEV_ANY_SESSION is set" in capsys.readouterr().out
+    # The switch alone (no dev tray, as under the service) changes nothing.
+    agent = agent_module.build_production_agent(dev_tray=False)
+    assert next(module.name for module in agent.modules) == "screen_time"
+    assert "OGK_DEV_ANY_SESSION" not in capsys.readouterr().out
+
+
 async def test_production_logs_missing_nt6_list(
     tmp_path: Path,
     production_builder: FakeClock,
@@ -436,17 +469,17 @@ class _Marker(Module):
         return None
 
 
-def test_app_guard_is_only_built_on_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_app_guard_is_only_built_on_windows() -> None:
     """Process monitoring needs Windows APIs: elsewhere the production agent simply has no AppGuard."""
-    monkeypatch.setattr(agent_module.sys, "platform", "darwin")
-    assert agent_module._app_guard_module(EventBus(), None, None, None) is None  # type: ignore[arg-type]
+    assert agent_module._app_guard_module(EventBus(), None, None, None, "darwin") is None  # type: ignore[arg-type]
+    assert agent_module._app_guard_module(EventBus(), None, None, None, "linux") is None  # type: ignore[arg-type]
 
 
 async def test_production_agent_places_app_guard_between_meter_and_engine(
     tmp_path: Path, production_builder: FakeClock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     marker = _Marker(EventBus(), None)  # type: ignore[arg-type]
-    monkeypatch.setattr(agent_module, "_app_guard_module", lambda bus, ctx, gate, sessions: marker)
+    monkeypatch.setattr(agent_module, "_app_guard_module", lambda bus, ctx, gate, sessions, platform: marker)
     agent = agent_module.build_production_agent()
     assert [type(module).__name__ for module in agent.modules] == ["ScreenTimeMeter", "_Marker", "PolicyEngine"]
 
@@ -464,7 +497,7 @@ def test_b2_production_app_guard_is_given_the_session_lookup(monkeypatch: pytest
     _load_process_monitors()
     monkeypatch.setattr(agent_module.sys, "platform", "win32")
     sessions = FakeSessionInfo(active=1)
-    guard = agent_module._app_guard_module(EventBus(), None, None, sessions)  # type: ignore[arg-type]
+    guard = agent_module._app_guard_module(EventBus(), None, None, sessions, "win32")  # type: ignore[arg-type]
     assert guard is not None
     assert guard._sessions is sessions  # type: ignore[attr-defined]
 
@@ -480,5 +513,5 @@ def test_s3_no_app_guard_when_the_windows_folder_is_unknown(monkeypatch: pytest.
     monkeypatch.delenv("windir", raising=False)
     monkeypatch.setattr(app_guard_module, "_FALLBACK_SYSTEM_ROOT", "")
     with capture_logs() as logs:
-        assert agent_module._app_guard_module(EventBus(), None, None, None) is None  # type: ignore[arg-type]
+        assert agent_module._app_guard_module(EventBus(), None, None, None, "win32") is None  # type: ignore[arg-type]
     assert [(entry["event"], entry["code"]) for entry in logs] == [("app_guard_unavailable", "system_root_unknown")]

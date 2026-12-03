@@ -3,6 +3,8 @@
     python -m ogk_agent.service debug            run in the console, any OS (Ctrl+C stops)
     python -m ogk_agent.service debug --dev-tray  use the visible tray stand-in from a checkout
     python -m ogk_agent.service start | stop     standard pywin32 commands (Windows)
+    dns-restore | diagnose                       DNS maintenance commands (Windows)
+    doh-apply | doh-restore                      set or undo the DoH blocking (Windows, elevated)
     install / remove                             use the scripts in apps/agent/installer/dev/
 
 With no argument the process expects to have been started BY the Service Control
@@ -20,8 +22,16 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Callable, Sequence
+from pathlib import Path
 
+from ogk_agent.modules.dns_config import BACKUP_FILENAME, DnsBackup, DnsBackupError
+from ogk_agent.platform.ports import DohBackupError, DohBlocker, DohEndpoint, PortOwnerProbe, SystemDnsConfigurator
+from ogk_agent.service.dns_tools import diagnose, dns_restore, doh_apply, doh_restore
 from ogk_agent.service.host import ServiceEntry
+from ogk_agent.service.paths import service_data_dir
+from ogk_agent.service.resources import find_doh_endpoints
+
+type EndpointLoader = Callable[[Path], Sequence[DohEndpoint]]
 
 # A developer message for someone who runs the service on the wrong OS; the product's
 # user-visible strings (service name and description) are in the catalogs.
@@ -33,6 +43,13 @@ USE_DEV_SCRIPTS = (
     "Install and remove the service with apps/agent/installer/dev/Install-OgkService.ps1 and "
     "Remove-OgkService.ps1 (elevated PowerShell). pywin32's own 'install' registers "
     "pythonservice.exe, which fails with error 1053 inside a uv virtual environment."
+)
+# The way out that needs no OGK code, so a machine is never left without DNS.
+MANUAL_DNS_FIX = (
+    "manual fix, for each adapter shown by 'netsh interface ip show dnsservers':\n"
+    '  netsh interface ipv4 delete dnsservers name="<adapter>" address=all\n'
+    '  netsh interface ipv6 delete dnsservers name="<adapter>" address=all\n'
+    '  (for a DHCP adapter use: netsh interface ipv4 set dnsservers name="<adapter>" source=dhcp)'
 )
 
 
@@ -71,12 +88,138 @@ def _run_status() -> int:
     return 0
 
 
+def _load_dns_configurator(platform: str) -> SystemDnsConfigurator:
+    if platform == "win32":
+        from ogk_agent.platform.windows.dns_config import WindowsDnsConfigurator
+
+        return WindowsDnsConfigurator()
+    from ogk_agent.platform.fake.dns_config import FakeDnsConfigurator
+
+    return FakeDnsConfigurator()
+
+
+def _load_doh_blocker(platform: str) -> DohBlocker:
+    if platform == "win32":
+        from ogk_agent.platform.windows.firewall import WindowsDohBlocker
+
+        return WindowsDohBlocker(data_dir=service_data_dir(platform=platform))
+    from ogk_agent.platform.fake.firewall import FakeDohBlocker
+
+    return FakeDohBlocker()
+
+
+def _load_port_probe(platform: str) -> PortOwnerProbe:
+    if platform == "win32":
+        from ogk_agent.platform.windows.diagnose import WindowsPortOwnerProbe
+
+        return WindowsPortOwnerProbe()
+    from ogk_agent.platform.fake.diagnose import FakePortOwnerProbe
+
+    return FakePortOwnerProbe()
+
+
+_BACKUP_CODES = frozenset(
+    {
+        "dns_backup_corrupt",
+        "dns_backup_unreadable",
+        "doh_backup_corrupt",
+        "doh_backup_unreadable",
+        "doh_backup_too_large",
+        "doh_backup_invalid",
+    }
+)
+
+
+def _backup_code(error: Exception) -> str:
+    """Print only a known fixed code: an error message could carry a path from a wrapped I/O failure."""
+    text = str(error)
+    return text if text in _BACKUP_CODES else "backup_error"
+
+
+def _run_doh_apply(platform: str, blocker: DohBlocker | None, load_endpoints: EndpointLoader | None) -> int:
+    """Block the listed DoH providers; without a usable list nothing is touched.
+
+    Owner: SV-Client · Task: T-052
+    """
+    try:
+        endpoints = (load_endpoints or find_doh_endpoints)(service_data_dir(platform=platform))
+        if not endpoints:
+            print("doh_apply_failed: no endpoints", file=sys.stderr)
+            return 1
+        status = doh_apply(blocker or _load_doh_blocker(platform), endpoints)
+    except DohBackupError as exc:  # a fixed code, and nothing was changed from the damaged file
+        print(_backup_code(exc), file=sys.stderr)
+        return 1
+    except Exception:  # Command errors can include paths or addresses in their messages.
+        print('doh_apply_failed\nrun "doh-restore" to undo a partial change', file=sys.stderr)
+        return 1
+    print(f"rules={status.firewall_rules} policies={len(status.browser_policies)}")
+    return 0
+
+
+def _run_dns_command(
+    command: str,
+    platform: str,
+    *,
+    dns_configurator: SystemDnsConfigurator | None,
+    dns_backup: DnsBackup | None,
+    doh_blocker: DohBlocker | None,
+    port_probe: PortOwnerProbe | None,
+    load_doh_endpoints: EndpointLoader | None = None,
+) -> int:
+    """Refuse these commands off Windows without touching anything, and return a short code on errors."""
+    if platform != "win32":
+        print(f"{command}: Windows only", file=sys.stderr)
+        return 2
+    if command == "doh-apply":
+        return _run_doh_apply(platform, doh_blocker, load_doh_endpoints)
+    try:
+        if command == "dns-restore":
+            backup = dns_backup or DnsBackup(service_data_dir(platform=platform) / BACKUP_FILENAME)
+            restored = dns_restore(dns_configurator or _load_dns_configurator(platform), backup)
+            print(f"restored={restored}")
+        elif command == "doh-restore":
+            restored = doh_restore(doh_blocker or _load_doh_blocker(platform))
+            print(f"restored={'unknown' if restored is None else restored}")
+        else:
+            print(*diagnose(port_probe or _load_port_probe(platform)), sep="\n")
+    except (DnsBackupError, DohBackupError) as exc:
+        print(_backup_code(exc), file=sys.stderr)
+        return 1
+    except Exception:  # Adapter errors can include paths or addresses in their messages.
+        print(f"{command.replace('-', '_')}_failed", file=sys.stderr)
+        if command == "dns-restore":
+            print(MANUAL_DNS_FIX, file=sys.stderr)
+        return 1
+    return 0
+
+
+def _run_service_command(command: str, args: list[str], platform: str, load_entry: Callable[[], ServiceEntry]) -> int:
+    """Everything else belongs to the Windows service framework. Owner: SV-Client · Task: T-013"""
+    if platform != "win32":
+        print(NOT_WINDOWS, file=sys.stderr)
+        return 2
+    if command in ("install", "remove"):
+        print(USE_DEV_SCRIPTS, file=sys.stderr)
+        return 2
+    entry = load_entry()
+    if not command:
+        entry.run_under_scm()
+        return 0
+    return entry.handle_command_line(args)
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
     platform: str = sys.platform,
     load_entry: Callable[[], ServiceEntry] = _load_windows_entry,
     run_debug: Callable[[], int] = _run_debug,
+    dns_configurator: SystemDnsConfigurator | None = None,
+    dns_backup: DnsBackup | None = None,
+    doh_blocker: DohBlocker | None = None,
+    port_probe: PortOwnerProbe | None = None,
+    load_doh_endpoints: EndpointLoader | None = None,
 ) -> int:
     """Choose the branch and return the process exit code (2 = refused).
 
@@ -95,17 +238,17 @@ def main(
         return run_debug()
     if command == "status":  # reads status.json directly: works on every OS
         return _run_status()
-    if platform != "win32":
-        print(NOT_WINDOWS, file=sys.stderr)
-        return 2
-    if command in ("install", "remove"):
-        print(USE_DEV_SCRIPTS, file=sys.stderr)
-        return 2
-    entry = load_entry()
-    if not command:
-        entry.run_under_scm()
-        return 0
-    return entry.handle_command_line(args)
+    if command in ("dns-restore", "doh-apply", "doh-restore", "diagnose"):
+        return _run_dns_command(
+            command,
+            platform,
+            dns_configurator=dns_configurator,
+            dns_backup=dns_backup,
+            doh_blocker=doh_blocker,
+            port_probe=port_probe,
+            load_doh_endpoints=load_doh_endpoints,
+        )
+    return _run_service_command(command, args, platform, load_entry)
 
 
 if __name__ == "__main__":

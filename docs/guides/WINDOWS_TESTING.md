@@ -73,6 +73,42 @@ Usual holders: Internet Connection Sharing (`SharedAccess`), Hyper-V/WSL host ne
 
 Observed on the test machine (Windows 10, Python 3.12): with the guard running, `netstat` shows one process listening on `127.0.0.1:53` and `[::1]:53` for both UDP and TCP, queries are answered on both families over both transports, and after `stop()` nothing listens. While the guard holds the port, a second socket (plain, `SO_REUSEADDR` or `SO_EXCLUSIVEADDRUSE`) is refused on UDP and TCP, so another local process cannot co-bind and take over DNS. Connections left in `TIME_WAIT` after TCP queries do not stop a restart, because the server sets `SO_REUSEADDR` (a plain test socket on POSIX must set it too; on Windows that option has a different meaning and is not used).
 
+### T-052 DoH blocking (`doh-apply`, `doh-restore`)
+
+Use a disposable test VM: the commands add Windows Firewall rules and machine-wide browser policies, and the running agent points the adapters' DNS at itself. Use **elevated** PowerShell windows (Run as administrator), from the repository folder, after `uv sync --all-packages --python 3.12`. `doh-apply` saves the earlier policy values in `%ProgramData%\OGK\doh_backup.json`, so run it and `doh-restore` with the same `$env:ProgramData` (do not reuse a window in which another test changed it).
+
+1. In a first window start the agent with the test tray and leave it open. At the VM console no extra setting is needed; over Remote Desktop, set `$env:OGK_DEV_ANY_SESSION = "1"` first. Expect the `DEV TRAY STAND-IN` banner.
+
+   ```powershell
+   .\.venv\Scripts\python.exe -m ogk_agent.service debug --dev-tray
+   ```
+
+2. In a second window set the firewall rules and browser policies. Expected output: `rules=20 policies=4` (five hosts, TCP and UDP, ports 443 and 853; Chrome, Edge and two Firefox values).
+
+   ```powershell
+   .\.venv\Scripts\python.exe -I -m ogk_agent.service doh-apply
+   ```
+
+3. Check the result:
+
+   ```powershell
+   Get-NetFirewallRule -DisplayName "OGK*" | Format-Table DisplayName, Enabled, Action
+   Resolve-DnsName dns.google -Server 127.0.0.1
+   ```
+
+   The query answers `0.0.0.0` (and `::` for AAAA) while the tray stand-in is connected and a policy is active (`policy_activated` in `%ProgramData%\OGK\logs\agent.log`). With the NT1 gate closed the guard only forwards. In Edge open `edge://policy` and select **Reload policies**: `DnsOverHttpsMode` is `off`. `apps\agent\devkit\doh_check.ps1` repeats these checks and adds the `curl.exe --doh-url` probe.
+
+4. Undo, then check again. Expected output: `restored=20`; `Get-NetFirewallRule -DisplayName "OGK*"` returns nothing; after **Reload policies**, `edge://policy` shows what it showed before step 2.
+
+   ```powershell
+   .\.venv\Scripts\python.exe -I -m ogk_agent.service doh-restore
+   Get-NetFirewallRule -DisplayName "OGK*"
+   ```
+
+   If `doh-apply` prints `doh_apply_failed`, run `doh-restore` before trying again.
+
+5. Stop the agent with Ctrl+C, then give the adapters their DNS settings back with `.\.venv\Scripts\python.exe -I -m ogk_agent.service dns-restore`.
+
 ### T-010 policy core
 
 1. From the repository folder in PowerShell, prepare the venv and check that it can load the policy time zone.
@@ -232,9 +268,10 @@ AppGuard recognises a program by the SHA-256 of its file, so a renamed copy is s
 7. Scoping checks (at the VM console, not over RDP): start `game.exe` as a second local user (fast user switching, or `runas /user:<other> "cmd /c %TEMP%\game.exe -n 40 127.0.0.1"` after copying it to a shared folder): it must NOT be ended; the child's own copy is. Start a service-owned process whose name matches a name rule: it must not be ended.
 8. Copy in a writable Windows folder (review of T-030). Sign in as the **standard** child account, copy the renamed program with `copy "$env:SystemRoot\System32\ping.exe" C:\Windows\Tasks\game.exe` (if that is refused, use `C:\Windows\Temp`), and run it from there. Expect it to be ended like step 3, because the child owns the copy. Then print the owners with `python -c "from ogk_agent.platform.windows.file_owner import read_file_owner_sid as r; print(r(r'C:\Windows\System32\ping.exe')); print(r(r'C:\Windows\Tasks\game.exe'))"`: the first is the TrustedInstaller SID (`S-1-5-80-...`), the second is the child's own SID. An administrator account is not suitable for this step: its files are owned by the Administrators group, which counts as a system owner.
 9. Long program name (WMI cuts the traced name to about 15 characters): copy `ping.exe` to `RobloxPlayerBeta.exe`, add a name rule for `RobloxPlayerBeta.exe` (not a hash rule), run it, and expect it to be ended within a second by the WMI monitor, not only by the 60 s rescan.
-10. Clean up: `Remove-Item -Recurse -Force $root; Remove-Item "$env:TEMP\game.exe"` and the copies you made under `C:\Windows`.
+10. Hiding the owner and the content (third review of T-030, known limits R1 and R2 in `docs/specs/T-030.md` §8c). Sign in as the **Standard** child account. R1: run `copy "$env:SystemRoot\System32\ping.exe" C:\Windows\Tasks\game.exe`, then `icacls C:\Windows\Tasks\game.exe /deny "NT AUTHORITY\SYSTEM:(RC)"`, run `C:\Windows\Tasks\game.exe -n 40 127.0.0.1`, then `python -c "from ogk_agent.platform.windows.file_owner import read_file_owner_sid as r; print(r(r'C:\Windows\Tasks\game.exe'))"`. Expected today: `None` and the copy is NOT ended (R1). R2: with a policy that blocks the original by hash, run `icacls game.exe /inheritance:r /grant:r "%USERNAME%:F"` on a copy, rename it and start it. Expected today: NOT ended. If Windows refuses an `icacls` call for a standard user, R1 or R2 is closed: write the result in spec 8c.
+11. Clean up: `Remove-Item -Recurse -Force $root; Remove-Item "$env:TEMP\game.exe"` and the copies you made under `C:\Windows`.
 
-What to paste back: the lines of steps 3 to 6, 8 and 9, and anything that behaved differently.
+What to paste back: the lines of steps 3 to 6, 8, 9 and 10, and anything that behaved differently.
 
 ### T-013 service host and Supervisor
 Run everything in an **elevated** PowerShell (Run as administrator), from the repository folder, after `uv sync --all-packages --python 3.12`. The service runs as SYSTEM from the repository path, so use these scripts on a **test machine only** (the production installer is T-060).
@@ -363,6 +400,36 @@ Use the VM's local console with a Windows Standard account. Start the stand-in i
    ```powershell
    Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA "OGK-WPB-test") -Recurse
    ```
+
+### Scripted demo scenarios
+
+When testing over Remote Desktop, you can run `demo_run.ps1` in one window and let `apps/agent/devkit/demo_auto.py` drive the verification checks in a second window without manual typing or watching a stopwatch by hand. Every status sample and the final `NAME | PASS/FAIL | detail` table are printed to the console and appended to `%LOCALAPPDATA%\OGK-demo\OGK\auto_report.txt`.
+
+1. **Window 1 (Administrator PowerShell, repository root):** start the demo agent and developer tray stand-in. For the `idle` or `clock` scenarios, pass a larger quota such as `-QuotaMinutes 30` so the daily quota does not expire in the middle of the observation.
+
+   ```powershell
+   .\apps\agent\devkit\demo_run.ps1 -QuotaMinutes 3
+   ```
+
+2. **Window 2 (Administrator PowerShell, same repository root):** run one of the four scripted scenarios while window 1 stays open.
+
+   ```powershell
+   .\.venv\Scripts\python.exe apps\agent\devkit\demo_auto.py --scenario dns
+   .\.venv\Scripts\python.exe apps\agent\devkit\demo_auto.py --scenario quota --interval 10 --quota-minutes 3
+   .\.venv\Scripts\python.exe apps\agent\devkit\demo_auto.py --scenario idle --interval 10
+   .\.venv\Scripts\python.exe apps\agent\devkit\demo_auto.py --scenario clock
+   ```
+
+What each scenario proves:
+- **`dns` (~10 s):** sends UDP queries with `dnslib` to `127.0.0.1:53` and verifies that `blocked-1.example` and `sub.blocked-1.example` answer `0.0.0.0`, `www.google.com` returns `CNAME forcesafesearch.google.com`, `use-application-dns.net` answers `NXDOMAIN`, and `example.com` answers with a non-zero address. It also starts `%TEMP%\game.exe -n 40 127.0.0.1` (the renamed `ping.exe` prepared by `demo_run.ps1`) and checks that AppGuard terminates it within 3 seconds.
+- **`quota`:** runs all `dns` and renamed-app checks first, then samples `status.json` every `--interval` seconds until `LOCKED` (or `quota + 60 s grace + 90 s`). It counts time from the moment usage began (the first sample with `used_sec > 0`, moved back by the seconds already used) and verifies that `GRACE` arrives at `quota` seconds (±8 s) and `LOCKED` arrives at `quota + 60 s` (±8 s). Start it before the quota runs out. If it reports a gap without measurements, the window was paused (a click selects text; press Esc) and the late time comes from the tool.
+- **`idle` (up to 7 min):** tells you not to touch the mouse or keyboard, samples `status.json`, and checks that `IDLE` is reached after about 5 minutes (±30 s) and that `used_sec` stops growing while `IDLE` (at most +2 s).
+- **`clock` (needs Administrator):** reads `status.json`, moves the Windows clock back 3 hours with `Set-Date`, waits 10 seconds, reads `status.json` again, and always restores the clock in a `finally:` block by adding the monotonic elapsed time (`time.monotonic()`) to the original timestamp. It checks that `clock_tamper` is in `flags`, `used_sec` did not decrease, and `remaining_sec` did not increase.
+
+What still needs hands:
+- **Unlocking after lock / Win+L:** when `quota` reaches `LOCKED`, Windows locks the Remote Desktop session; you must unlock the screen by hand to observe the relock or press Ctrl+C in window 1. Manual `Win+L` lock/unlock accounting also requires interactive sign-in.
+- **Sleep and resume:** putting the machine to sleep (`Start → Power → Sleep`) and waking it up to compare `time.monotonic()` and SCM power callbacks.
+- **Reboot / Fast Startup:** restarting Windows (`Start → Power → Restart`) and re-running `demo_run.ps1 -Resume` to confirm that the saved counter resumes within 30 seconds.
 
 ## 5. Known traps
 
