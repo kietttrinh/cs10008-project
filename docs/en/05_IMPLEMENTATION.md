@@ -1,4 +1,4 @@
-<!-- source: docs/05_IMPLEMENTATION.md sha256: b7f045e621d051de5b069c0dc76fc06a5cd494c86b1a72c0ecc29bad85b603b5 — update this file whenever the source changes -->
+<!-- source: docs/05_IMPLEMENTATION.md sha256: fd217e554b9cbe83fcd82a0a403d0e6de4d5c8cb670c8864a87767b96e32fe81 — update this file whenever the source changes -->
 # 05 — Detailed implementation guide
 
 > From a blank machine to the demo. Each step has concrete commands, skeleton code and a "Definition of Done". The core has been moved into `packages/` and `apps/` and **its tests already pass** (the originals are still kept in [`reference/`](../../reference/)) (pytest, Linux) for the core: domain (schedule, time counting, clock-tamper protection), DnsGuard (UDP+TCP, pipeline, SafeSearch, cache) and server (idempotent ingest, anti-IDOR, command signing, WebSocket). The parts that call Windows APIs (service, WMI, DPAPI, firewall, tray) are skeletons that **must be tried out on Windows** during implementation.
@@ -398,19 +398,23 @@ class Supervisor:
 
 ```python
 # platform/windows/process_monitor.py — runs in its own thread, pushes into an asyncio queue
-import pythoncom, wmi
+import pythoncom, win32com.client
 
 
 class WmiProcessMonitor(ProcessMonitor):
     def _thread(self, loop, q):
         pythoncom.CoInitialize()
-        c = wmi.WMI()
-        watcher = c.Win32_ProcessStartTrace.watch_for()  # requires SYSTEM/Admin
+        service = win32com.client.GetObject(r"winmgmts:\\.\root\cimv2")
+        # Not wmi.WMI().Win32_ProcessStartTrace.watch_for(): that watcher needs a TargetInstance
+        # which this event class does not have (measured on Windows). Needs SYSTEM/Admin.
+        source = service.ExecNotificationQuery("SELECT * FROM Win32_ProcessStartTrace")
         while not self._stop.is_set():
             try:
-                e = watcher(timeout_ms=1000)
-            except wmi.x_wmi_timed_out:
-                continue
+                e = source.NextEvent(1000)  # timeout in ms; a timeout also arrives as a COM error
+            except pythoncom.com_error as err:
+                if is_wmi_timeout(err):  # "nothing happened yet"; any other COM error is real
+                    continue
+                raise
             loop.call_soon_threadsafe(q.put_nowait, (int(e.ProcessID), e.ProcessName))
 ```
 
@@ -420,7 +424,7 @@ class AppGuard(Module):
         path = await self.platform.exe_path(pid)  # psutil.Process(pid).exe()
         if not path or self.policy.is_system_path(path):  # never touch C:\Windows\System32 (safety)
             return
-        digest = await self.hasher.sha256(path)  # cached by (path, size, mtime_ns)
+        digest = await self.hasher.sha256(path)  # cached by (path, size, mtime_ns, ctime_ns, inode)
         decision = self.policy.evaluate_app(ProcessInfo(name=name, path=path, sha256=digest))
         if decision.verdict is Verdict.BLOCK:
             self.platform.terminate(pid)
@@ -428,6 +432,8 @@ class AppGuard(Module):
 ```
 
 - Hash files in `asyncio.to_thread` (reading 1 MB at a time) so the event loop is not blocked.
+- The process name in the WMI event can be cut to about 15 characters, so the agent reads the full name with `psutil.Process(pid).name()`.
+- The hash cache key is `(path, size, mtime_ns, ctime_ns, inode)`; the system-path check is `SystemPathGuard` (a path under `%SystemRoot%` counts only when a trusted account owns the file).
 - `psutil` polling every 2 s is the **fallback** if WMI fails (the Supervisor picks it automatically).
 - **Stronger option (mention in the report):** Windows **AppLocker/WDAC** blocks *before* execution by hash/publisher — OGK could generate an AppLocker policy from its policy; but it requires Windows Pro/Enterprise.
 
@@ -444,13 +450,15 @@ class WindowsDnsConfigurator(SystemDnsConfigurator):
         )
         run_powershell(ps)
         ctypes.windll.dnsapi.DnsFlushResolverCache()
-
-    def upstreams(self) -> list[str]:
-        """The original DNS handed out by DHCP — used as DnsGuard's upstream."""
-        return [s for s in self._dhcp_dns_servers() if s not in ("127.0.0.1", "::1")] or ["192.168.1.1"]
 ```
 
-Watch for new adapters (plugging in USB Wi-Fi, VPN) with `NotifyIpInterfaceChange` → reapply the configuration.
+The upstream of DnsGuard is chosen by `select_upstreams` (`ogk_agent/modules/dns_config.py`) in this order, never `127.0.0.1` or `::1`, and never a fixed address:
+
+1. servers typed by hand on an adapter that is up (read from the DNS backup, entries with `dhcp = False`), so a PC with a static IP and static DNS, or a parent who chose a family DNS service, keeps its resolver;
+2. servers given by DHCP;
+3. the default gateway.
+
+New adapters (plugging in USB Wi-Fi, VPN) are not watched through a change notification. `DnsConfigModule` re-applies the adapter settings every 30 s (and adds the original settings of any new adapter to the backup first), so a new adapter points at loopback within 30 s.
 
 ### 4.5 DnsGuard
 
@@ -491,40 +499,74 @@ foreach ($a in $apps) {
   New-NetFirewallRule -DisplayName "OGK block direct DNS TCP $(Split-Path $a -Leaf)" -Direction Outbound `
     -Program $a -Protocol TCP -RemotePort 53,853 -Action Block
 }
-# Block known DoH endpoints by IP (list in data/doh_endpoints.csv)
-New-NetFirewallRule -DisplayName "OGK block DoH" -Direction Outbound -Protocol TCP -RemotePort 443 -RemoteAddress 1.1.1.1,1.0.0.1,8.8.8.8,8.8.4.4,9.9.9.9 -Action Block
-# Browser policy: disable DoH
-reg add "HKLM\SOFTWARE\Policies\Google\Chrome" /v DnsOverHttpsMode /t REG_SZ /d off /f
-reg add "HKLM\SOFTWARE\Policies\Microsoft\Edge" /v DnsOverHttpsMode /t REG_SZ /d off /f
-reg add "HKLM\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS" /v Enabled /t REG_DWORD /d 0 /f
 ```
+
+The DoH part is **not** a fixed list in an installer script. `ogk-service doh-apply` (Windows, elevated) reads `data/doh_endpoints.csv` and sets, in this order: a backup of the current state in `doh_backup.json` (written first, read back through a strict model), the firewall rules named `OGK block DoH ...` (TCP/UDP 443 and 853 to the listed addresses) and the browser policies (Chrome and Edge `DnsOverHttpsMode=off`, Firefox `DNSOverHTTPS\Enabled=0` and `Locked=1`). `ogk-service doh-restore` removes only the `OGK *` rules and only the registry values that OGK created, using that backup. The addresses are CDN addresses that the names resolved to on one day, so the rules are a second layer behind the DNS block of the host names; `doh-refresh` (T-081) renews them. The installer (T-060) is expected to call `doh-apply` on install and `dns-restore` plus `doh-restore` on uninstall.
 
 > ⚠ Windows Firewall: **Block wins over Allow** when both match (except for "override block rules", which only works with IPsec). So you **cannot** write "Allow the service + Block everything else" with 2 ordinary rules. The script above is the simple approach (blocking per program). The comprehensive approach is WFP directly (own sub-layer, a high-weight PERMIT filter for `FWPM_CONDITION_ALE_APP_ID = ogk-service.exe`, a low-weight BLOCK filter for ports 53/853) — bonus points if achieved. See [03 §8.6](03_NETWORK_ANALYSIS.md). The team must **verify on the VM** with `nslookup example.com 8.8.8.8` (must fail) and that DnsGuard can still query upstream. Record the result in the report.
 
-### 4.7 SyncClient — httpx keep-alive, HTTP/2, CA and SPKI pinning
+### 4.7 SyncClient — httpx keep-alive, HTTP/2, CA pinning
 
-`make_client()` creates a direct HTTPX client for `/api/v1/`, reuses connections, and uses HTTP/2 when
-the server supports it. The client ignores environment proxies and disables redirects. `make_tls_context()`
-loads only the CA from `ca_file`, requires TLS 1.2 or newer, and checks the server hostname. Plain HTTP
-is available for loopback development when `allow_insecure_dev` is enabled.
+```python
+def make_client(s: Settings) -> httpx.AsyncClient:
+    ctx = ssl.create_default_context(cafile=s.ca_path)  # trust ONLY the OGK CA (CA pinning)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    if s.dev and (p := os.getenv("SSLKEYLOGFILE")):
+        ctx.keylog_filename = p  # Wireshark lab — disabled in release
+    return httpx.AsyncClient(
+        base_url=f"https://{s.server_host}",
+        http2=True,
+        verify=ctx,
+        timeout=httpx.Timeout(connect=5, read=10, write=10, pool=5),
+        limits=httpx.Limits(max_connections=2, max_keepalive_connections=1, keepalive_expiry=300),
+        headers={"X-OGK-Agent": __version__},
+        event_hooks={"response": [check_leaf_spki(s.spki_pins)] if s.spki_pins else []},
+    )
 
-HTTPX waits for the TLS handshake to complete before it writes a request. The TLS object checks the
-SHA-256 digest of the server certificate's SPKI against `spki_pins` during that handshake. A mismatch
-raises `tls_pin_mismatch`, and the transport closes the connection before it writes any HTTP data.
-An HTTPX response hook runs after the request has been sent, which is too late to protect the token.
-The asynchronous WebSocket channel can reuse `make_tls_context()` to check the pin before its upgrade request.
 
-Each heartbeat is limited to 2 KiB. It runs every 50–60 seconds by default and every 10 seconds when
-the command channel is down. Server-provided intervals are clamped to 10–300 seconds. An accepted
-heartbeat publishes `ServerContact`. When a newer policy is available, the client sends the active
-version in `If-None-Match` and publishes `PolicyReceived` for a 200 response. The client passes pending
-commands to the command handler and sends at most 500 events per batch. It deletes only IDs from that
-batch that the server reports as `accepted` or `duplicate`.
+def check_leaf_spki(pins: set[str]):
+    async def hook(resp: httpx.Response) -> None:
+        stream = resp.extensions.get("network_stream")
+        ssl_obj = stream.get_extra_info("ssl_object") if stream else None
+        if ssl_obj is None:
+            return
+        der = ssl_obj.getpeercert(binary_form=True)
+        spki = (
+            x509.load_der_x509_certificate(der)
+            .public_key()
+            .public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+        )
+        if base64.b64encode(hashlib.sha256(spki).digest()).decode() not in pins:
+            raise PinMismatch()  # supervisor → offline mode + flag
 
-`SyncApi` bounds response size. `TokenStore` keeps the access token in memory. Requests that receive a
-401 for the same access token share one refresh. The store saves the new refresh token through
-`SecretStore` before the new access token becomes available. If the retried request also returns 401,
-the client reports `sync_unauthorized` and backs off.
+    return hook
+```
+
+Heartbeat loop:
+
+```python
+async def heartbeat_loop(self) -> None:
+    while True:
+        try:
+            r = await self.api.post("/api/v1/heartbeat", json=self.status().model_dump(mode="json"))
+            if r.status_code == 401:
+                await self.refresh_tokens()
+                continue
+            r.raise_for_status()
+            hb = HeartbeatResponse.model_validate(r.json())
+            self.trusted_time.sync(hb.server_time)
+            if hb.latest_policy_version != self.policy.version:
+                await self.fetch_policy()  # GET /policy + If-None-Match
+            for cmd in hb.pending_commands:
+                await self.bus.publish(CommandReceived(cmd))
+            await self.flush_outbox()
+            self.fails = 0
+        except (httpx.TransportError, httpx.HTTPStatusError) as e:
+            self.fails += 1
+            log.warning("heartbeat_failed", err=type(e).__name__)
+        interval = 10 if not self.ws_connected else random.uniform(50, 60)
+        await asyncio.sleep(interval if self.fails == 0 else backoff(self.fails, cap=60))
+```
 
 ### 4.8 CommandChannel — WebSocket
 
@@ -582,7 +624,7 @@ def frame(msg: BaseModel) -> bytes:
 
 Service → tray messages: `StatusUpdate`, `Warn(minutes)`, `ShowBlocked(decision)`, `LockNow(decision)`, `ShowNotice`. Tray → service: `InputActivity(idle_sec)`, `ChildRequest(kind, subject, minutes, note)`, `ForegroundApp(exe)`, `Hello(session_id)`.
 
-Create the pipe with an ACL (pywin32): `win32pipe.CreateNamedPipe(r"\\.\pipe\ogk", PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, …, sa)` where `sa` is a SECURITY_ATTRIBUTES built from the SDDL `D:(A;;GA;;;SY)(A;;0x12019b;;;IU)` (SYSTEM full; Interactive Users read and write data only). Generic write would also grant the right to create more instances of the pipe, which lets a program of the child pose as the service. A client opens the pipe with access `0x12008b`.
+Create the pipe with an ACL (pywin32): `win32pipe.CreateNamedPipe(r"\\.\pipe\ogk", PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, …, sa)` where `sa` is a SECURITY_ATTRIBUTES built from the SDDL `D:(A;;GA;;;SY)(A;;GRGW;;;IU)` (SYSTEM full, Interactive Users read/write).
 
 ### 4.11 Launching and supervising the tray (NT1)
 

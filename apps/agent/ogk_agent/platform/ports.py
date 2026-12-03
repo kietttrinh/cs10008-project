@@ -16,7 +16,7 @@ Owner: SV-Client · Tasks: T-030, T-031, T-052, T-079
 from __future__ import annotations
 
 import re
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol
@@ -174,6 +174,10 @@ class SecretStore(Protocol):
 # ---------------------------------------------------------------- processes (T-030)
 
 
+FileOwnerReader = Callable[[str], str | None]
+"""Maps a file path to the owner's SID text (for example `S-1-5-18`), or None if unreadable."""
+
+
 @dataclass(frozen=True, slots=True)
 class ProcessStart:
     """A process that has just started (or is running now).
@@ -253,6 +257,10 @@ class ProcessHandleApi(Protocol):
 
 
 # ---------------------------------------------------------------- DNS settings (T-031)
+
+
+class DohBackupError(ValueError):
+    """The saved DoH policy snapshot cannot be trusted, so nothing is changed from it (a fixed code is the message)."""
 
 
 @dataclass(frozen=True, slots=True)

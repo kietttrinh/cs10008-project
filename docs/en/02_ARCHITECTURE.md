@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: c1365920f0aa249b2709f72faed5d774e637c93f72f57b4c63573c56cf6fc0bf — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: ce28189527ed8c088ce7ab560e3eb3807be5495f2fc59cb5ca95da7756244b8b — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -216,6 +216,8 @@ stateDiagram-v2
   Locked --> Locked: user unlocks → relocked ≤ 1 s
 ```
 
+An urgent `lock_now` is persistent: it sets `parent_lock`, saved in `state.json`, and the lock is repeated until `unlock`, `add_time` or a new day. An `unlock` during a closed schedule slot opens a saved schedule override for the granted minutes; it is cleared at the next open slot or on a new day.
+
 Each state is a `SessionState` subclass with `on_tick()`, `on_input()`, `on_command()`. Adding a new state (e.g. `Homework` — only learning apps open) = adding 1 class, no giant `if/else` to edit.
 
 ### 4.3 Agent — Module + Event Bus (Observer) + Supervisor
@@ -238,12 +240,14 @@ class Module(ABC):
 | Module | Subscribe | Publish |
 |--------|-----------|---------|
 | `PolicyEngine` | `PolicyReceived` | `PolicyActivated`, `PolicyRejected` |
-| `ScreenTimeMeter` | `UserInput`, `SessionChanged`, `PowerEvent`, `CommandReceived`, `PolicyActivated` | `QuotaWarning`, `LockRequested`, `UsageEvent` |
-| `AppGuard` | `ProcessStarted`, `PolicyActivated` | `BlockedApp`, `UsageEvent` |
+| `ScreenTimeMeter` | `UserInput`, `SessionChanged`, `PowerEvent`, `CommandReceived`, `PolicyActivated` | `QuotaWarning`, `LockRequested` |
+| `AppGuard` | `PolicyActivated`, `BudgetsChanged`, `BudgetExhausted`, `ForegroundReported`, `TrayConnected` (+ process starts from the `ProcessMonitor` port) | `AppBlocked` |
 | `DnsGuard` | `PolicyActivated` | `BlockedDomain`, `DomainSeen` |
 | `SyncClient` | `UsageEvent` (→ outbox) | `PolicyReceived`, `CommandReceived` |
 | `CommandChannel` (WS) | — | `CommandReceived` |
 | `TrayBridge` (IPC) | `QuotaWarning`, `Blocked*`, `LockRequested` | `UserInput`, `ChildRequest` |
+
+`ScreenTimeMeter` does not publish `UsageEvent`. Lock episodes are turned into `locked` usage events by the outbox recorder (T-014). `AppGuard` does not publish `UsageEvent` either: the `blocked_app` usage event is produced from `AppBlocked` by the same recorder (T-014, WP-E).
 
 The `Supervisor` starts modules in dependency order, calls `health()` periodically and restarts dead modules with backoff — one failing module (e.g. WS) does **not** bring down the others (DNS keeps running). This is how "stability" is achieved at the design level.
 
@@ -277,6 +281,8 @@ Adding a filter (e.g. "homework time: education domains only") = writing 1 `Home
 | **Observer (i18n)** | `Translator.on_change` → `retranslate()` of every tray window; HTMX swap on the dashboard | Switch language at runtime without restarting (F6.2) |
 | **Dependency Injection** | `main.py` composition root (manual or `svcs`) | Every dependency passed through the constructor → easy to mock |
 
+`agent.db` (SQLite WAL) holds only the event outbox (T-014). Counters, status and the policy cache live in small JSON files written by atomic replace (`state.json`, `status.json`, the policy cache file).
+
 ### 4.6 Important ports (interfaces)
 
 ```python
@@ -286,8 +292,13 @@ class Clock(Protocol):
 
 
 class ProcessMonitor(Protocol):
-    def events(self) -> AsyncIterator[ProcessInfo]: ...
-    def terminate(self, pid: int) -> bool: ...
+    kind: str  # "wmi" | "poll" | "fake", reported as health detail monitor=<kind>
+
+    def events(self) -> AsyncIterator[ProcessStart]: ...  # ProcessStart(pid, name, create_time, session_id, user)
+    def running(self) -> list[ProcessStart]: ...
+    def exe_path(self, pid: int, create_time: float) -> Path | None: ...
+    def terminate(self, pid: int, create_time: float) -> bool: ...
+    def healthy(self) -> bool: ...
 
 
 class SessionController(Protocol):  # implemented by the tray
@@ -303,6 +314,8 @@ class SystemDnsConfigurator(Protocol):
 class SecretStore(Protocol):  # DPAPI (agent) / env (server)
     def get(self, key: str) -> bytes: ...
 ```
+
+`create_time` is the defence against PID reuse: Windows hands a finished process's PID to a new process, so a process is ended only if the PID still has the creation time that was evaluated. `SystemPathGuard` protects an image under `%SystemRoot%` only when a trusted account (SYSTEM, Administrators, TrustedInstaller) owns the file, read through the `FileOwnerReader` port; a copy made by the child in a writable folder such as `C:\Windows\Temp` is owned by the child, so it is not immortal, and an unreadable owner keeps the image protected (fail closed).
 
 ## 5. Data model (server)
 
@@ -594,7 +607,7 @@ The agent **actively** opens a WSS connection to the server and keeps it open (t
 
 ## 9. Configuration, logging and observability
 
-- **Configuration:** `pydantic-settings`, sources: environment variables > `config.toml`. Server secrets (`OGK_SIGNING_KEY`, `OGK_DATA_KEY`) only via env/secret file with mode 600.
-- **Logging:** structlog JSON; a `redact_pii` processor removes every key outside the allowlist; agent logs in `C:\ProgramData\OGK\logs` (rotating 5 × 2 MB).
+- **Configuration:** the agent reads `config.toml` with the standard-library `tomllib` and has no environment override, because a SYSTEM service has no safe environment path. The server uses `pydantic-settings`, sources: environment variables > `config.toml`. Server secrets (`OGK_SIGNING_KEY`, `OGK_DATA_KEY`) only via env/secret file with mode 600.
+- **Logging:** structlog JSON; a `redact_pii` processor removes every key outside the allowlist; agent logs in `C:\ProgramData\OGK\logs` (rotating 5 × 2 MB). The agent's `drop_private_keys` processor keeps only keys of a fixed allowlist (`ALLOWED_KEYS` in `service/logging_setup.py`); a test fails if a log call uses a key outside the list.
 - **Metrics:** `/metrics` endpoint (Prometheus text, localhost only) — number of WS connections, command latency, average outbox size.
 - **Health:** `/healthz` (alive), `/readyz` (DB ok, signing key loaded).

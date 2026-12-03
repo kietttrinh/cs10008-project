@@ -14,7 +14,9 @@ from pathlib import Path, PureWindowsPath
 from tempfile import NamedTemporaryFile
 from typing import Protocol, TypedDict
 
-from ogk_agent.platform.ports import DohBlocker, DohEndpoint, DohStatus
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError, model_validator
+
+from ogk_agent.platform.ports import DohBackupError, DohBlocker, DohEndpoint, DohStatus
 from ogk_agent.platform.windows.commandrun import (
     CommandRunner,
     PowerShell,
@@ -118,6 +120,79 @@ class PolicyBackup(TypedDict):
     created_keys: list[str]
 
 
+_MAX_BACKUP_BYTES = 64 * 1024
+_REG_SZ, _REG_EXPAND_SZ, _REG_BINARY, _REG_DWORD, _REG_MULTI_SZ, _REG_QWORD = 1, 2, 3, 4, 7, 11
+# A snapshot may hold fewer values than the module writes today: one written by an earlier version has no
+# Brave or proxy entries, and the proxy values are skipped when the parent allows a proxy. It must never
+# hold a value that the module does not write.
+_ALLOWED_VALUE_KEYS = frozenset(f"{path}\\{name}" for path, name, _ in _DNS_POLICIES + _PROXY_POLICIES)
+_POLICY_KEYS = frozenset(_policy_keys(_DNS_POLICIES + _PROXY_POLICIES))
+
+
+class _SavedValueModel(BaseModel):
+    """One saved registry value; restore writes it back, so its shape is checked first."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    value: str | int | list[str] | None
+    kind: int
+    binary: bool
+
+    @model_validator(mode="after")
+    def _plausible(self) -> _SavedValueModel:
+        """Accept only what `winreg.SetValueEx` can write for that type, so restore cannot fail halfway."""
+        value, kind = self.value, self.kind
+        if kind == _REG_BINARY:
+            if not self.binary or not isinstance(value, str):
+                raise ValueError("binary value must be hex text")
+            bytes.fromhex(value)
+        elif self.binary:
+            raise ValueError("only REG_BINARY is binary")
+        elif kind in (_REG_SZ, _REG_EXPAND_SZ):
+            if not isinstance(value, str):
+                raise ValueError("text value expected")
+        elif kind == _REG_DWORD:
+            if not isinstance(value, int) or not 0 <= value < 2**32:
+                raise ValueError("32-bit number expected")
+        elif kind == _REG_QWORD:
+            if not isinstance(value, int) or not 0 <= value < 2**64:
+                raise ValueError("64-bit number expected")
+        elif kind == _REG_MULTI_SZ:
+            if not isinstance(value, list):
+                raise ValueError("list expected")
+        else:
+            raise ValueError("registry type not supported")
+        return self
+
+
+class _PolicyBackupModel(BaseModel):
+    """Only the values this module writes, and only keys it may have created."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    values: dict[str, _SavedValueModel | None]
+    created_keys: list[str]
+
+    @model_validator(mode="after")
+    def _known_names(self) -> _PolicyBackupModel:
+        if not set(self.values) <= _ALLOWED_VALUE_KEYS:
+            raise ValueError("unexpected values")
+        # Restore deletes the keys listed here, so a planted list must not name any other key.
+        if not set(self.created_keys) <= _POLICY_KEYS:
+            raise ValueError("unexpected key")
+        # A value that existed before OGK proves its key and all parents existed too.
+        for name, saved in self.values.items():
+            if saved is None:
+                continue
+            folder = name.rsplit("\\", 1)[0]
+            if any(folder == key or folder.startswith(key + "\\") for key in self.created_keys):
+                raise ValueError("a key with an original value was not created by OGK")
+        return self
+
+
+_BACKUP_FILE = TypeAdapter(dict[str, _PolicyBackupModel | None])
+
+
 class BackupStore(Protocol):
     """Keep the original policy snapshot available across apply and restore runs."""
 
@@ -138,10 +213,35 @@ class FileBackupStore(BackupStore):
 
     @staticmethod
     def _load(path: Path) -> dict[str, PolicyBackup | None]:
+        """Read the snapshot through a strict model; a damaged file is reported, never half used."""
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
+            with path.open("rb") as file:
+                raw = file.read(_MAX_BACKUP_BYTES + 1)  # never read more than the limit allows
         except FileNotFoundError:
             return {}
+        except OSError as exc:
+            raise DohBackupError("doh_backup_unreadable") from exc
+        try:
+            if len(raw) > _MAX_BACKUP_BYTES:
+                raise ValueError("too large")
+            checked = _BACKUP_FILE.validate_json(raw)
+            if set(checked) - {_BACKUP_KEY}:  # a misspelt key would silently hide the snapshot
+                raise ValueError("unexpected top-level key")
+        except (ValidationError, ValueError) as exc:
+            raise DohBackupError("doh_backup_corrupt") from exc
+        return {key: None if item is None else item.model_dump() for key, item in checked.items()}  # type: ignore[misc]
+
+    @staticmethod
+    def _encode(data: dict[str, PolicyBackup | None]) -> bytes:
+        """Serialise and check the exact bytes that will be published, so restore can always read them."""
+        text = json.dumps(data).encode("utf-8")
+        if len(text) > _MAX_BACKUP_BYTES:
+            raise DohBackupError("doh_backup_too_large")
+        try:
+            _BACKUP_FILE.validate_json(text)
+        except ValidationError as exc:
+            raise DohBackupError("doh_backup_invalid") from exc
+        return text
 
     def get(self, key: str) -> PolicyBackup | None:
         return self._load(self._path()).get(key)
@@ -150,11 +250,12 @@ class FileBackupStore(BackupStore):
         path = self._path()
         data = self._load(path)
         data[key] = value
+        encoded = self._encode(data)
         path.parent.mkdir(parents=True, exist_ok=True)
-        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
+        with NamedTemporaryFile(mode="wb", dir=path.parent, delete=False) as file:
             temporary = Path(file.name)
             try:
-                json.dump(data, file)
+                file.write(encoded)
                 file.flush()
                 os.fsync(file.fileno())
                 # Windows needs the source closed before it can be moved.
@@ -454,8 +555,8 @@ class WindowsDohBlocker(DohBlocker):
 
         Owner: SV-Client · Task: T-081
         """
+        saved = self._backup.get(_BACKUP_KEY)  # a damaged snapshot stops here, before any change
         self._remove_rules()
-        saved = self._backup.get(_BACKUP_KEY)
         if saved is not None:
             # Copy the snapshot so it remains available if a registry operation fails.
             pending: PolicyBackup = {"values": saved["values"].copy(), "created_keys": saved["created_keys"]}

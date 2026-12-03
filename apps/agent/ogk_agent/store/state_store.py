@@ -22,6 +22,8 @@ _VERSION = 1
 _MAX_FILE_BYTES = 256 * 1024
 _MAX_DAILY_SECONDS = 86_400
 MAX_EXTRA_MINUTES = 1440
+MAX_PARENT_NAME = 64  # the policy limits the parent's display name to the same length
+MAX_SCHEDULE_OVERRIDE_SEC = 240 * 60  # the longest "unlock" a parent can grant
 _MAX_MONO_SECONDS = 30 * _MAX_DAILY_SECONDS
 _MAX_BUDGETS = 64
 _MAX_INTEGER = 2**63 - 1
@@ -42,6 +44,10 @@ class AgentState:
     mono_since_reset_sec: float
     warned_minutes: tuple[int, ...] = ()
     extra_minutes_today: int = 0
+    # Who locked the PC by hand. None means no parent lock is active.
+    parent_lock_by: str | None = None
+    # Seconds left of a parent's "unlock" that lets the child in during a closed schedule slot.
+    schedule_override_sec: int = 0
 
 
 @dataclass(frozen=True)
@@ -78,6 +84,11 @@ class StateStore:
             "warned_minutes": state.warned_minutes,
             "extra_minutes_today": state.extra_minutes_today,
         }
+        # Write the parent fields only when they matter, so an unchanged file keeps its old shape.
+        if state.parent_lock_by is not None:
+            payload["parent_lock_by"] = state.parent_lock_by
+        if state.schedule_override_sec:
+            payload["schedule_override_sec"] = state.schedule_override_sec
         self._path.parent.mkdir(parents=True, exist_ok=True)
         fd, name = tempfile.mkstemp(prefix=f".{self._path.name}-", suffix=".tmp", dir=self._path.parent)
         temp_path = Path(name)
@@ -171,7 +182,7 @@ def _decode_budgets(raw: object) -> tuple[dict[str, int], bool]:
 
 def _decode_state(raw: object) -> LoadedState:
     """Check the file shape before reading and correcting individual counters."""
-    optional = {"warned_minutes", "extra_minutes_today"}
+    optional = {"warned_minutes", "extra_minutes_today", "parent_lock_by", "schedule_override_sec"}
     known = {field.name for field in fields(AgentState)}
     if not isinstance(raw, dict) or not (known - optional <= raw.keys() <= known):
         raise ValueError("Unexpected state fields")
@@ -193,6 +204,8 @@ def _decode_state(raw: object) -> LoadedState:
     budgets, budgets_adjusted = _decode_budgets(raw["budgets_used"])
     warned, warned_adjusted = _decode_warnings(raw.get("warned_minutes", []))
     extra, extra_adjusted = _decode_extra_minutes(raw.get("extra_minutes_today", 0))
+    parent_lock_by = _decode_parent_lock(raw.get("parent_lock_by"))
+    override, override_adjusted = _decode_schedule_override(raw.get("schedule_override_sec", 0))
     # Without usable evidence, assume the daily time was spent and grant no reset credit.
     state = AgentState(
         version=_VERSION,
@@ -203,8 +216,11 @@ def _decode_state(raw: object) -> LoadedState:
         mono_since_reset_sec=0.0 if mono is None else float(mono),
         warned_minutes=warned,
         extra_minutes_today=extra,
+        parent_lock_by=parent_lock_by,
+        schedule_override_sec=override,
     )
     adjusted = used_adjusted or mono_adjusted or budgets_adjusted or warned_adjusted or extra_adjusted
+    adjusted = adjusted or override_adjusted
     return LoadedState(state, corrupt=False, clamped=adjusted)
 
 
@@ -222,3 +238,21 @@ def _decode_extra_minutes(raw: object) -> tuple[int, bool]:
         return 0, True
     minutes = max(0, min(raw, MAX_EXTRA_MINUTES))
     return minutes, minutes != raw
+
+
+def _decode_parent_lock(raw: object) -> str | None:
+    """Reject a damaged name: dropping it would silently lift a lock the parent set."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not 1 <= len(raw) <= MAX_PARENT_NAME:
+        raise ValueError("Expected a short parent name")
+    return raw
+
+
+def _decode_schedule_override(raw: object) -> tuple[int, bool]:
+    """Drop a damaged or impossible override to zero: the child waits for the schedule, never gains time."""
+    if type(raw) is not int:
+        return 0, True
+    if not 0 <= raw <= MAX_SCHEDULE_OVERRIDE_SEC:
+        return 0, True  # more than a parent can grant: treat it as spent, not as the maximum
+    return raw, False
