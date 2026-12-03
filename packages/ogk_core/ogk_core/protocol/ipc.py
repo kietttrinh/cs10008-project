@@ -112,7 +112,8 @@ class AuditItemView(_Msg):
 
 
 class PolicyChanges(_Msg):
-    """Signed policy diffs only, computed locally (max 100 items; urgent commands live in server audit_log)."""
+    """Signed policy diffs and verified commands, computed and stored locally;
+    the server audit_log is the official record (max 100 items)."""
 
     type: Literal["changes"] = "changes"
     items: list[AuditItemView] = Field(default_factory=list, max_length=100)

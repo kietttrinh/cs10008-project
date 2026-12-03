@@ -44,6 +44,7 @@ def test_all_dashboard_fixtures_and_vms():
 
     audit = load_audit()
     assert audit.chain_valid and audit.entries[0].action_code == "policy.quota_updated"
+    assert {e.action_code for e in audit.entries} >= {"command.add_minutes", "command.unlock", "command.lock"}
 
     nav = LayoutVM(
         children=[ChildSummaryVM(id=sched.child_id, name="An", age_preset="6-11")], active_child_id=sched.child_id

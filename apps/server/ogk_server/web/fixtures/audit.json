@@ -23,6 +23,28 @@
       "ip": "192.168.1.25",
       "old_summary": {},
       "new_summary": {"minutes": 15}
+    },
+    {
+      "seq": 10,
+      "ts": "2026-10-26T19:30:00+07:00",
+      "actor_display": "Bố",
+      "actor_role": "parent",
+      "action_code": "command.unlock",
+      "target": "Laptop của An",
+      "ip": "192.168.1.28",
+      "old_summary": {},
+      "new_summary": {"minutes": 30}
+    },
+    {
+      "seq": 9,
+      "ts": "2026-10-25T21:30:00+07:00",
+      "actor_display": "Bố",
+      "actor_role": "parent",
+      "action_code": "command.lock",
+      "target": "Laptop của An",
+      "ip": "192.168.1.28",
+      "old_summary": {},
+      "new_summary": {}
     }
   ]
 }
