@@ -1,4 +1,7 @@
-"""Script process starts and exits so tests can exercise enforcement without real kills."""
+"""Script process starts and exits so tests can exercise enforcement without real kills.
+
+Owner: SV-Client · Task: T-030
+"""
 
 from __future__ import annotations
 

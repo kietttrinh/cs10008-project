@@ -84,6 +84,18 @@ class EventBus:
         for task in list(self._tasks):
             task.cancel()
 
+    async def aclose(self, patience: float = 2.0) -> None:
+        """Close the bus, then wait until the cancelled handlers have finished their cleanup.
+
+        `close()` only asks the handlers to stop. A handler that awaits inside its `finally`
+        block is still running afterwards, so the modules it uses must not be stopped yet.
+        A handler that ignores cancellation cannot hold shutdown for more than `patience` seconds.
+        """
+        pending = list(self._tasks)
+        self.close()
+        if pending:
+            await asyncio.wait(pending, timeout=patience)
+
     async def _publish_logged(self, event: Any) -> None:
         """Run `publish` and log a failure instead of leaving an unretrieved exception."""
         try:

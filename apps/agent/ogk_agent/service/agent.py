@@ -30,7 +30,13 @@ from ogk_core.domain.offline import OfflinePolicyStrategy, get_strategy
 
 from ogk_agent.ipc.tray_status import StatusProvider
 from ogk_agent.modules.base import AgentContext, Module
-from ogk_agent.modules.dns_config import BACKUP_FILENAME, DnsBackup, DnsConfigModule, select_upstreams
+from ogk_agent.modules.dns_config import (
+    BACKUP_FILENAME,
+    DnsBackup,
+    DnsConfigModule,
+    select_upstreams,
+    static_upstreams,
+)
 from ogk_agent.modules.dns_guard.module import DnsGuard
 from ogk_agent.modules.dns_guard.pipeline import UdpUpstream
 from ogk_agent.modules.policy_engine import PolicyEngine
@@ -118,14 +124,16 @@ class Agent:
         try:
             await asyncio.wait((supervising, stopping), return_when=asyncio.FIRST_COMPLETED)
         finally:
-            # First silence the bus: handlers still busy with old events are
-            # cancelled before any module they could touch is stopped.
-            self.bus.close()
-            # Cancelling the Supervisor is its normal shutdown path: it stops the
-            # modules in reverse start order before the task ends.
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                # First silence the bus: handlers still busy with old events are cancelled
+                # and finish their cleanup before any module they could touch is stopped.
+                await self.bus.aclose()
+            finally:
+                # Cancelling the Supervisor is its normal shutdown path: it stops the
+                # modules in reverse start order before the task ends.
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
         if not stopping.done() or stopping.cancelled():
             supervising.result()  # re-raises the Supervisor's own error, if any
             raise RuntimeError("supervisor_ended")
@@ -324,8 +332,11 @@ def _build_dns_modules(
         from ogk_agent.platform.windows.dns_config import WindowsDnsConfigurator
 
         configurator = WindowsDnsConfigurator()
+    backup = DnsBackup(ctx.data_dir / BACKUP_FILENAME)
     try:
-        servers = select_upstreams(configurator)
+        # Same order as the adapter pass: hand-set DNS first, so a restart never falls back to DHCP.
+        static = static_upstreams(backup.load() or [], configurator.adapters())
+        servers = select_upstreams(configurator, static=static)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         # The first adapter pass can retry discovery. Until then, forwarding returns SERVFAIL.
         log.warning("dns_upstream_discovery_failed")
@@ -343,7 +354,7 @@ def _build_dns_modules(
         bus,
         ctx,
         configurator=configurator,
-        backup=DnsBackup(ctx.data_dir / BACKUP_FILENAME),
+        backup=backup,
         guard_health=guard.health,
         upstream_setter=set_upstreams,
     )
@@ -381,13 +392,14 @@ def _app_guard_module(
     from ogk_agent.modules.app_guard import AppGuard, FileHasher, SystemPathGuard
     from ogk_agent.platform.polling_monitor import PollingProcessMonitor
     from ogk_agent.platform.ports import ProcessMonitor
+    from ogk_agent.platform.windows.file_owner import read_file_owner_sid
     from ogk_agent.platform.windows.process_monitor import WmiProcessMonitor
 
     def monitor_for(kind: str) -> ProcessMonitor:
         return WmiProcessMonitor() if kind == "wmi" else PollingProcessMonitor()
 
     try:
-        path_guard = SystemPathGuard()
+        path_guard = SystemPathGuard(owner_of=read_file_owner_sid if sys.platform == "win32" else None)
     except ValueError as error:
         log.warning("app_guard_unavailable", code=str(error))  # "system_root_unknown", no path
         return None
