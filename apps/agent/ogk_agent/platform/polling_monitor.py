@@ -1,4 +1,7 @@
-"""Watch for new processes on hosts where event-driven monitoring is unavailable."""
+"""Watch for new processes on hosts where event-driven monitoring is unavailable.
+
+Owner: SV-Client · Task: T-030
+"""
 
 from __future__ import annotations
 

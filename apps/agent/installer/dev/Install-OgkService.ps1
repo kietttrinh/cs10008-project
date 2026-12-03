@@ -76,15 +76,33 @@ function Get-WritableByEveryone {
     return $found | Select-Object -Unique
 }
 
+function Get-RecoveryActions {
+    # Read the failure actions from the registry, not from sc.exe text: the sc.exe labels are translated
+    # on a non-English Windows. SERVICE_FAILURE_ACTIONS layout: reset period, reboot message, command,
+    # action count (offset 12), action array offset (16); each action is a type then a delay in ms.
+    param([Parameter(Mandatory)][string]$Name)
+    $key = "HKLM:\SYSTEM\CurrentControlSet\Services\$Name"
+    $bytes = [byte[]](Get-ItemProperty -LiteralPath $key -ErrorAction Stop).FailureActions
+    if ($null -eq $bytes -or $bytes.Length -lt 20) { return @() }
+    $count = [BitConverter]::ToUInt32($bytes, 12)
+    $offset = [BitConverter]::ToUInt32($bytes, 16)
+    if ($count -gt 16 -or ($offset + 8 * $count) -gt $bytes.Length) { return @() }
+    return @(0..($count - 1) | ForEach-Object {
+            $type = [BitConverter]::ToUInt32($bytes, $offset + 8 * $_)
+            $delay = [BitConverter]::ToUInt32($bytes, $offset + 8 * $_ + 4)
+            "$type`:$delay"
+        })
+}
+
 function Assert-RecoveryPolicy {
-    # Read the failure configuration back: three RESTART actions (5 s, 5 s, 30 s) and the flag.
-    $failure = Invoke-Sc -Arguments @('qfailure', $ServiceName)
-    $delays = @([regex]::Matches($failure, 'RESTART\s+--\s+Delay\s*=\s*(\d+)') | ForEach-Object { [int]$_.Groups[1].Value })
-    if (($delays -join ',') -ne '5000,5000,30000') {
-        throw "Recovery policy not applied (restart delays found: '$($delays -join ',')').`n$failure"
+    # Read the failure configuration back: three RESTART actions (type 1) after 5 s, 5 s, 30 s, and the flag.
+    $actions = @(Get-RecoveryActions -Name $ServiceName)
+    if (($actions -join ',') -ne '1:5000,1:5000,1:30000') {
+        throw "Recovery policy not applied (type:delay found: '$($actions -join ',')')."
     }
-    $flag = Invoke-Sc -Arguments @('qfailureflag', $ServiceName)
-    if ($flag -notmatch 'TRUE') { throw "Failure-actions flag not set.`n$flag" }
+    $key = "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName"
+    $flag = (Get-ItemProperty -LiteralPath $key -ErrorAction Stop).FailureActionsOnNonCrashFailures
+    if ($flag -ne 1) { throw 'Failure-actions flag not set.' }
 }
 
 Write-Warning 'TEST MACHINES ONLY: the service will run as SYSTEM from a repository path.'

@@ -222,6 +222,43 @@ async def test_f4_6_bus_ignores_publish_nowait_after_close_and_logs_once_by_code
     bus.close()  # closing twice is harmless
 
 
+async def test_f4_6_bus_aclose_waits_for_cancelled_handlers_to_finish() -> None:
+    bus = EventBus()
+    seen: list[str] = []
+
+    async def slow_cleanup(event: Ping) -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0.05)
+            seen.append("cleaned up")
+
+    bus.subscribe(Ping, slow_cleanup)
+    bus.publish_nowait(Ping())
+    await asyncio.sleep(0)
+    await bus.aclose()
+    assert seen == ["cleaned up"]
+
+
+async def test_f4_6_bus_aclose_gives_up_on_a_handler_that_ignores_cancellation() -> None:
+    bus = EventBus()
+    release = asyncio.Event()
+
+    async def stubborn(event: Ping) -> None:
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                continue  # refuses to stop
+
+    bus.subscribe(Ping, stubborn)
+    bus.publish_nowait(Ping())
+    await asyncio.sleep(0)
+    await asyncio.wait_for(bus.aclose(patience=0.1), timeout=2)  # returns instead of hanging
+    release.set()
+    await _drain(bus)
+
+
 async def _drain(bus: EventBus) -> None:
     """Wait until every publish_nowait task has finished."""
     for _ in range(100):
