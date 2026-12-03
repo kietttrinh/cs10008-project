@@ -1,4 +1,7 @@
-"""Workstation locking for a process running in the interactive Windows session."""
+"""Workstation locking for a process running in the interactive Windows session.
+
+Owner: SV-Client · Task: T-021
+"""
 
 from __future__ import annotations
 

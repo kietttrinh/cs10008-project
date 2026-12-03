@@ -9,6 +9,7 @@ import pytest
 from ogk_agent.platform.ports import DohEndpoint, DohStatus
 from ogk_agent.platform.windows.commandrun import CommandResult
 from ogk_agent.platform.windows.firewall import (
+    DohBackupError,
     FileBackupStore,
     PolicyBackup,
     RegistryValue,
@@ -581,3 +582,163 @@ def test_t081_policy_values_must_read_back_or_apply_fails(
     assert code == 1
     assert capsys.readouterr().err == 'doh_apply_failed\nrun "doh-restore" to undo a partial change\n'
     assert backup.get("browser_policies") is not None
+
+
+# ---- doh_backup.json is validated before anything is read from it (review of T-031) ----
+
+GOOD_VALUES = {
+    f"{path}\\{name}": {"value": "off", "kind": 1, "binary": False}
+    for path, name in (
+        (CHROME, "DnsOverHttpsMode"),
+        (EDGE, "DnsOverHttpsMode"),
+        (FIREFOX, "Enabled"),
+        (FIREFOX, "Locked"),
+    )
+}
+
+
+def write_backup(folder: Path, payload: object) -> Path:
+    path = folder / "doh_backup.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "not a dict",
+        {"browser_policies": "text"},
+        {"browser_policies": {"values": GOOD_VALUES}},  # created_keys missing
+        {"browser_policies": {"values": GOOD_VALUES, "created_keys": [], "extra": 1}},
+        {"browser_policies": {"values": {**GOOD_VALUES, "HKLM\\Other\\Name": None}, "created_keys": []}},
+        {
+            "browser_policies": {
+                "values": {k: {"value": {"x": 1}, "kind": 1, "binary": False} for k in GOOD_VALUES},
+                "created_keys": [],
+            }
+        },
+        {
+            "browser_policies": {
+                "values": {k: {"value": "zz", "kind": "one", "binary": False} for k in GOOD_VALUES},
+                "created_keys": [],
+            }
+        },
+        # restore deletes the keys listed here, so only the keys that OGK itself may create are accepted
+        {"browser_policies": {"values": GOOD_VALUES, "created_keys": ["SOFTWARE\\Microsoft\\Windows"]}},
+    ],
+)
+def test_nt1_doh_backup_with_a_bad_shape_is_reported_and_changes_nothing(tmp_path: Path, payload: object) -> None:
+    write_backup(tmp_path, payload)
+    runner, registry = FakeRunner(), FakeRegistry(FileBackupStore(tmp_path))
+    blocker = WindowsDohBlocker(tmp_path, runner=runner, registry=registry)
+    before = dict(registry.values)
+
+    with pytest.raises(DohBackupError, match="doh_backup_corrupt"):
+        blocker.restore()
+
+    assert registry.values == before
+    assert (tmp_path / "doh_backup.json").is_file()  # kept for inspection
+
+
+def test_nt1_doh_backup_that_is_not_json_is_reported(tmp_path: Path) -> None:
+    (tmp_path / "doh_backup.json").write_text("{broken", encoding="utf-8")
+    blocker = WindowsDohBlocker(tmp_path, runner=FakeRunner(), registry=FakeRegistry(FileBackupStore(tmp_path)))
+    with pytest.raises(DohBackupError, match="doh_backup_corrupt"):
+        blocker.apply(ENDPOINTS)
+
+
+def test_nt1_doh_apply_with_a_bad_backup_leaves_rules_and_registry_alone(tmp_path: Path) -> None:
+    write_backup(tmp_path, {"browser_policies": "text"})
+    runner, registry = FakeRunner(), FakeRegistry(FileBackupStore(tmp_path))
+    before_rules, before_values = set(runner.rules), dict(registry.values)
+    with pytest.raises(DohBackupError):
+        WindowsDohBlocker(tmp_path, runner=runner, registry=registry).apply(ENDPOINTS)
+    assert runner.rules == before_rules and registry.values == before_values
+
+
+# ---- second round: validate before the first change, and only what Windows can write ----
+
+
+def seeded_blocker(folder: Path) -> tuple[WindowsDohBlocker, FakeRunner, FakeRegistry]:
+    runner, registry = FakeRunner(), FakeRegistry(FileBackupStore(folder))
+    runner.rules.add("OGK block DoH one.test")
+    return WindowsDohBlocker(folder, runner=runner, registry=registry), runner, registry
+
+
+def test_nt1_doh_restore_validates_the_backup_before_removing_any_rule(tmp_path: Path) -> None:
+    write_backup(tmp_path, {"browser_policies": "text"})
+    blocker, runner, registry = seeded_blocker(tmp_path)
+    rules, values = set(runner.rules), dict(registry.values)
+    raw = (tmp_path / "doh_backup.json").read_bytes()
+
+    with pytest.raises(DohBackupError):
+        blocker.restore()
+
+    assert runner.rules == rules and registry.values == values
+    assert (tmp_path / "doh_backup.json").read_bytes() == raw
+
+
+def bad_value(**changes: object) -> dict[str, object]:
+    values: dict[str, object] = {key: dict(item) for key, item in GOOD_VALUES.items()}
+    last = next(reversed(values))
+    values[last] = {"value": "off", "kind": 1, "binary": False, **changes}
+    return {"browser_policies": {"values": values, "created_keys": []}}
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        bad_value(kind=4),  # text value for a DWORD
+        bad_value(value=-1, kind=4),
+        bad_value(value=2**32, kind=4),  # above the DWORD range
+        bad_value(value="zz", kind=3, binary=True),  # not hex
+        bad_value(value=5, kind=3, binary=True),  # binary must be hex text
+        bad_value(value=["a"], kind=1),  # a list is only for REG_MULTI_SZ
+        bad_value(kind=99),
+    ],
+)
+def test_nt1_doh_backup_values_must_match_their_registry_type(tmp_path: Path, payload: object) -> None:
+    write_backup(tmp_path, payload)
+    blocker, _runner, _registry = seeded_blocker(tmp_path)
+    with pytest.raises(DohBackupError, match="doh_backup_corrupt"):
+        blocker.restore()
+
+
+def test_nt1_doh_backup_with_a_misspelled_top_level_key_is_reported(tmp_path: Path) -> None:
+    write_backup(tmp_path, {"browser_polcies": None})
+    blocker, _runner, _registry = seeded_blocker(tmp_path)
+    with pytest.raises(DohBackupError, match="doh_backup_corrupt"):
+        blocker.restore()
+
+
+def test_nt1_doh_backup_cannot_claim_a_key_was_created_when_a_value_existed_below_it(tmp_path: Path) -> None:
+    payload = {
+        "browser_policies": {
+            "values": {**GOOD_VALUES, f"{FIREFOX}\\Enabled": {"value": 1, "kind": 4, "binary": False}},
+            "created_keys": ["SOFTWARE\\Policies\\Mozilla", "SOFTWARE\\Policies\\Mozilla\\Firefox"],
+        }
+    }
+    write_backup(tmp_path, payload)
+    blocker, _runner, _registry = seeded_blocker(tmp_path)
+    with pytest.raises(DohBackupError, match="doh_backup_corrupt"):
+        blocker.restore()
+
+
+def test_nt1_doh_apply_refuses_a_snapshot_that_restore_would_reject(tmp_path: Path) -> None:
+    """A 33 KiB binary value makes the saved text larger than the limit: stop before changing anything."""
+    runner, registry = FakeRunner(), FakeRegistry(FileBackupStore(tmp_path))
+    registry.values[CHROME, "DnsOverHttpsMode"] = (b"x" * (33 * 1024), 3)
+    before_rules, before_values = set(runner.rules), dict(registry.values)
+
+    with pytest.raises(DohBackupError, match="doh_backup_too_large"):
+        WindowsDohBlocker(tmp_path, runner=runner, registry=registry).apply(ENDPOINTS)
+
+    assert runner.rules == before_rules and registry.values == before_values
+    assert not (tmp_path / "doh_backup.json").exists()
+
+
+def test_nt1_doh_backup_read_stops_at_the_size_limit(tmp_path: Path) -> None:
+    (tmp_path / "doh_backup.json").write_bytes(b" " * (64 * 1024 + 1))
+    blocker, _runner, _registry = seeded_blocker(tmp_path)
+    with pytest.raises(DohBackupError, match="doh_backup_corrupt"):
+        blocker.restore()
