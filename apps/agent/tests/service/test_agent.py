@@ -228,6 +228,30 @@ async def test_f4_6_agent_closes_the_bus_before_any_module_stops(tmp_path: Path)
     assert journal == ["start a", "handler cancelled", "stop a"]
 
 
+async def test_f4_6_agent_waits_for_a_cancelled_handler_to_finish_its_cleanup_before_stopping_modules(
+    tmp_path: Path,
+) -> None:
+    # A handler that awaits inside its `finally` must be done before the module it uses is stopped.
+    journal: list[str] = []
+    agent = make_agent(tmp_path, ("a",), journal)
+
+    async def slow_cleanup(event: object) -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0.05)
+            journal.append("handler cleaned up")
+
+    agent.bus.subscribe(int, slow_cleanup)
+    task = asyncio.create_task(agent.run())
+    assert await asyncio.to_thread(agent.launched.wait, 5.0)
+    agent.bus.publish_nowait(1)
+    await asyncio.sleep(0)
+    agent.request_stop()
+    await asyncio.wait_for(task, timeout=5.0)
+    assert journal == ["start a", "handler cleaned up", "stop a"]
+
+
 @pytest.mark.parametrize(("count", "expected"), [(0, 5.0), (1, 5.0), (3, 11.0), (5, 17.0)])
 def test_f4_6_agent_shutdown_budget_covers_the_sequential_stops(tmp_path: Path, count: int, expected: float) -> None:
     # The Supervisor stops modules ONE AFTER THE OTHER, each up to stop_timeout (3 s

@@ -423,3 +423,82 @@ async def test_health_is_ok_while_the_first_pass_is_still_running(tmp_path: Path
     await asyncio.wait_for(module.wait_first_pass(), 5)
     assert (await module.health()).ok
     await module.stop()
+
+
+async def test_f2_3_upstream_prefers_static_servers_from_backup(tmp_path: Path) -> None:
+    """Static IP + static DNS: DhcpNameServer is empty, the gateway does not answer DNS."""
+    fake = FakeDnsConfigurator([STATIC], upstreams=[], gateways=["192.0.2.1"])
+    upstream: list[list[str]] = []
+    module = module_for(tmp_path, fake, set_upstream=upstream.append)
+    await module.reconcile_once()
+    assert ("set_servers", 2, "ipv4", LOOPBACK) in fake.calls  # adapters now on loopback
+    assert upstream[-1] == ["198.51.100.53"]
+
+
+async def test_f2_3_parent_set_dns_is_kept_as_upstream(tmp_path: Path) -> None:
+    """DHCP address, but the parent typed a filtering DNS by hand (static DNS list)."""
+    fake = FakeDnsConfigurator([STATIC], upstreams=["192.0.2.1"], gateways=["192.0.2.1"])
+    upstream: list[list[str]] = []
+    module = module_for(tmp_path, fake, set_upstream=upstream.append)
+    await module.reconcile_once()
+    assert upstream[-1] == ["198.51.100.53"]
+
+
+async def test_f2_3_dhcp_servers_are_still_used_when_nothing_is_static(tmp_path: Path) -> None:
+    dhcp_adapter = AdapterDns(2, "Wi-Fi", "ipv4", True, True, ("192.0.2.1",))
+    fake = FakeDnsConfigurator([dhcp_adapter], upstreams=["192.0.2.53"], gateways=["192.0.2.1"])
+    upstream: list[list[str]] = []
+    module = module_for(tmp_path, fake, set_upstream=upstream.append)
+    await module.reconcile_once()
+    assert upstream[-1] == ["192.0.2.53"]
+
+
+async def test_f2_3_static_servers_of_an_adapter_that_is_down_are_not_used(tmp_path: Path) -> None:
+    down = AdapterDns(3, "Old", "ipv4", False, False, ("203.0.113.9",))
+    fake = FakeDnsConfigurator([STATIC, down], upstreams=[], gateways=["192.0.2.1"])
+    upstream: list[list[str]] = []
+    module = module_for(tmp_path, fake, set_upstream=upstream.append)
+    await module.reconcile_once()
+    assert upstream[-1] == ["198.51.100.53"]
+
+
+async def test_f2_3_static_server_that_is_this_machine_is_never_an_upstream(tmp_path: Path) -> None:
+    # A resolver on a local address would loop back into our own proxy.
+    own = AdapterDns(2, "Wi-Fi", "ipv4", True, False, ("127.0.0.1", "192.0.2.77"))
+    fake = FakeDnsConfigurator([own], upstreams=[], gateways=["192.0.2.1"])
+    upstream: list[list[str]] = []
+    module = module_for(tmp_path, fake, set_upstream=upstream.append)
+    await module.reconcile_once()
+    assert "127.0.0.1" not in upstream[-1]
+
+
+async def test_f2_3_a_dns_the_parent_sets_later_replaces_the_first_snapshot(tmp_path: Path) -> None:
+    """The adapter was DHCP when OGK first looked; the parent later typed a family resolver by hand."""
+    dhcp_first = AdapterDns(2, "Wi-Fi", "ipv4", True, True, ("192.0.2.1",))
+    fake = FakeDnsConfigurator([dhcp_first], upstreams=["192.0.2.1"], gateways=["192.0.2.1"])
+    upstream: list[list[str]] = []
+    module = module_for(tmp_path, fake, set_upstream=upstream.append)
+    await module.reconcile_once()
+    assert upstream[-1] == ["192.0.2.1"]
+    fake.set_servers(2, "ipv4", ("198.51.100.53",))  # the parent types a resolver by hand
+    await module.reconcile_once()
+    assert upstream[-1] == ["198.51.100.53"]
+
+
+async def test_f2_3_unscoped_link_local_static_server_does_not_beat_working_dhcp(tmp_path: Path) -> None:
+    # fe80::53 without a scope could go out the wrong link on a PC with several adapters.
+    odd = AdapterDns(2, "Wi-Fi", "ipv6", True, False, ("fe80::53",))
+    fake = FakeDnsConfigurator([odd], upstreams=["192.0.2.53"], gateways=["192.0.2.1"])
+    upstream: list[list[str]] = []
+    module = module_for(tmp_path, fake, set_upstream=upstream.append)
+    await module.reconcile_once()
+    assert upstream[-1] == ["192.0.2.53"]
+
+
+async def test_f2_3_scoped_link_local_and_ipv4_with_a_zone(tmp_path: Path) -> None:
+    scoped = AdapterDns(2, "Wi-Fi", "ipv6", True, False, ("fe80::53%12", "192.0.2.9%5"))
+    fake = FakeDnsConfigurator([scoped], upstreams=["192.0.2.53"], gateways=["192.0.2.1"])
+    upstream: list[list[str]] = []
+    module = module_for(tmp_path, fake, set_upstream=upstream.append)
+    await module.reconcile_once()
+    assert upstream[-1] == ["fe80::53%12"]  # a scoped IPv6 literal is fine; an IPv4 literal has no zone

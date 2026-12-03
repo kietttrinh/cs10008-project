@@ -89,6 +89,74 @@ async def test_wmi_events_keep_order_and_use_psutil_creation_times(monkeypatch: 
         await monitor.stop()
 
 
+async def test_f2_1_wmi_name_cut_to_15_characters_is_replaced_by_the_full_image_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The kernel short name of the start trace can be cut (RobloxPlayerBeta.exe -> RobloxPlayerBet).
+    source = FakeWmiSource()
+    monitor = wmi_monitor.WmiProcessMonitor(source=source, session_lookup=lambda _pid: 1)
+    full = Mock(
+        **{
+            "create_time.return_value": 5.0,
+            "username.return_value": r"PC\kid",
+            "name.return_value": "RobloxPlayerBeta.exe",
+        }
+    )
+    monkeypatch.setattr(psutil, "Process", lambda _pid: full)
+    await monitor.start()
+    try:
+        source.messages.put({"pid": 200, "name": "RobloxPlayerBet"})
+        async with asyncio.timeout(1):
+            event = await anext(monitor.events())
+        assert event.name == "RobloxPlayerBeta.exe"
+    finally:
+        await monitor.stop()
+
+
+async def test_f2_1_wmi_name_is_kept_when_psutil_cannot_read_the_image_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = FakeWmiSource()
+    monitor = wmi_monitor.WmiProcessMonitor(source=source, session_lookup=lambda _pid: 1)
+    denied = Mock(**{"create_time.return_value": 5.0, "username.return_value": r"PC\kid"})
+    denied.name.side_effect = psutil.AccessDenied(300)
+    monkeypatch.setattr(psutil, "Process", lambda _pid: denied)
+    await monitor.start()
+    try:
+        source.messages.put({"pid": 300, "name": "game.exe"})
+        async with asyncio.timeout(1):
+            event = await anext(monitor.events())
+        assert event.name == "game.exe"
+    finally:
+        await monitor.stop()
+
+
+async def test_f2_1_os_error_while_reading_the_name_does_not_end_the_stream(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = FakeWmiSource()
+    monitor = wmi_monitor.WmiProcessMonitor(source=source, session_lookup=lambda _pid: 1)
+
+    def process(pid: int) -> Mock:
+        item = Mock(**{"create_time.return_value": 5.0 + pid, "username.return_value": r"PC\kid"})
+        item.name.side_effect = OSError("windows error 5") if pid == 400 else None
+        item.name.return_value = f"p{pid}.exe"
+        return item
+
+    monkeypatch.setattr(psutil, "Process", process)
+    await monitor.start()
+    try:
+        source.messages.put({"pid": 400, "name": "first.exe"})
+        source.messages.put({"pid": 401, "name": "second.exe"})
+        stream = monitor.events()
+        async with asyncio.timeout(1):
+            assert (await anext(stream)).name == "first.exe"  # the traced name is the fallback
+            assert (await anext(stream)).name == "p401.exe"  # and the stream is still alive
+        assert monitor.healthy()
+    finally:
+        await monitor.stop()
+
+
 async def test_source_failure_marks_unhealthy_and_ends_events() -> None:
     source = FakeWmiSource()
     monitor = wmi_monitor.WmiProcessMonitor(source=source)

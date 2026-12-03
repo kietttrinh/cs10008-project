@@ -321,3 +321,48 @@ def test_save_and_load_share_the_64_entry_budget_limit(tmp_path: Path) -> None:
 
     assert json.loads(path.read_bytes())["budgets_used"] == budgets
     assert store.load() == LoadedState(state, corrupt=False)
+
+
+def test_parent_lock_and_schedule_override_round_trip(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    store = StateStore(path)
+    state = replace(STATE, parent_lock_by="Mum", schedule_override_sec=900)
+    store.save(state)
+
+    wire = json.loads(path.read_bytes())
+    assert wire["parent_lock_by"] == "Mum" and wire["schedule_override_sec"] == 900
+    assert store.load() == LoadedState(state, corrupt=False, clamped=False)
+
+
+def test_default_parent_fields_are_not_written_and_old_files_load_as_not_locked(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    store = StateStore(path)
+    store.save(STATE)
+    assert "parent_lock_by" not in json.loads(path.read_bytes())
+    assert "schedule_override_sec" not in json.loads(path.read_bytes())
+
+    path.write_text(json.dumps(WIRE_STATE), encoding="utf-8")
+    loaded = store.load()
+    assert loaded.state is not None and not loaded.corrupt and not loaded.clamped
+    assert loaded.state.parent_lock_by is None and loaded.state.schedule_override_sec == 0
+
+
+@pytest.mark.parametrize("raw", [True, 7, "", "x" * 65, ["Mum"]])
+def test_bad_parent_lock_name_is_state_corruption(tmp_path: Path, raw: object) -> None:
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps({**WIRE_STATE, "parent_lock_by": raw}), encoding="utf-8")
+
+    assert StateStore(path).load() == LoadedState(None, corrupt=True)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"), [(14401, 0), (10**9, 0), (-1, 0), (True, 0), (1.5, 0), ("1", 0), (14400, 14400)]
+)
+def test_state_drops_an_out_of_range_schedule_override(tmp_path: Path, raw: object, expected: int) -> None:
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps({**WIRE_STATE, "schedule_override_sec": raw}), encoding="utf-8")
+
+    loaded = StateStore(path).load()
+    assert loaded.state is not None and not loaded.corrupt
+    assert loaded.clamped is (raw != 14400)  # the largest legal grant is not a tamper sign
+    assert loaded.state.schedule_override_sec == expected
