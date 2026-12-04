@@ -4,13 +4,18 @@ Most home routers cannot speak DNS-over-TLS, so the Wireshark / VM lab needs a r
 a DEVELOPER tool, not part of the installer. It answers only the names in a zone file and nothing else:
 - it has no upstream resolver and makes no outgoing network connection, so no third-party resolver is hard-coded;
 - the zone loader refuses any name that is not under `.test`, `.example` or `.invalid` (reserved names that can
-  never be real sites), so test data cannot contain a real domain.
+  never be real sites), so test data cannot contain a real domain;
+- a question for any other name is answered REFUSED and its name is never printed, so a lab machine that
+  receives stray traffic cannot collect real browsing history in its log;
+- it refuses to listen on a wildcard address (`0.0.0.0` / `::`) unless `--allow-wildcard` is given.
 
-What it prints (the lab reads these lines):
-    PIN <64 hex>            the value a parent puts in `dot_pin_sha256` (SHA-256 of the certificate's public key)
+What it prints (the lab reads these lines). Nothing is printed until every listener has bound successfully,
+so automation never sees a pin for a lab that failed to start:
+    PIN <64 hex>            the value a parent puts in `dot_pin_sha256` (SHA-256 of the certificate's public key);
+                            printed only when the DoT listener is on
     DOT listening <ip>:<port>
     UDP listening <ip>:<port>
-    QUERY <dot|udp> <name> <type>      one line per question received
+    QUERY <dot|udp> <name> <type>      one line per question for a reserved name
 
 Zone file: one record per line, `name address` (an IPv4 address makes an A record, an IPv6 address an AAAA record;
 `name A address` and `name AAAA address` are accepted too). `#` starts a comment, blank lines are ignored.
@@ -43,12 +48,17 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
 from cryptography.x509.oid import NameOID
-from dnslib import AAAA, QTYPE, RCODE, RR, A, DNSHeader, DNSRecord
+from dnslib import AAAA, QTYPE, RCODE, RR, A, DNSHeader, DNSQuestion, DNSRecord
 
 # Names under these suffixes can never belong to a real site (RFC 2606 / RFC 6761).
 _ALLOWED_SUFFIXES = (".test", ".example", ".invalid")
+_RESERVED_LABELS = frozenset(suffix[1:].encode("ascii") for suffix in _ALLOWED_SUFFIXES)  # b"test", ...
 _LABEL_RE = re.compile(r"[a-z0-9_-]{1,63}")
 _MAX_NAME = 253
+_MAX_RECORDS_PER_NAME = 20  # keeps every reply small enough for one UDP datagram in the common case
+_UDP_MIN_SIZE = 512  # the classic DNS limit, used when the client did not advertise EDNS
+_UDP_MAX_SIZE = 1232  # the usual safe cap: avoids IP fragmentation on a 1280-byte IPv6 path
+_DOT_MAX_REPLY = 65535  # a DoT frame has a 2-byte length prefix
 _TTL = 30  # seconds: short, so a lab change shows up quickly
 _HEADER_SIZE = 12  # a DNS message is never shorter than its fixed header
 _DOT_IDLE_SECONDS = 30.0  # a silent client is dropped so connections cannot pile up
@@ -131,8 +141,15 @@ def load_zone(path: Path) -> Zone:
     records: dict[str, list[str]] = {}
     for lineno, line in enumerate(text.splitlines(), start=1):
         parsed = _parse_line(line, lineno)
-        if parsed is not None:
-            records.setdefault(parsed[0], []).append(parsed[1])
+        if parsed is None:
+            continue
+        addresses = records.setdefault(parsed[0], [])
+        addresses.append(parsed[1])
+        if len(addresses) > _MAX_RECORDS_PER_NAME:
+            raise ZoneError(
+                f"zone file line {lineno}: {parsed[0]} has more than {_MAX_RECORDS_PER_NAME} records, "
+                "which would not fit a small DNS reply"
+            )
     if not records:
         raise ZoneError(f"zone file {path} has no records")
     return Zone({name: tuple(addresses) for name, addresses in records.items()})
@@ -146,25 +163,67 @@ def _safe_text(text: str) -> str:
     return re.sub(r"[^\x21-\x7e]", "?", text)
 
 
-def build_answer(zone: Zone, request: DNSRecord) -> DNSRecord:
-    """The reply for one parsed query: same ID and question; NXDOMAIN, NODATA or the zone's address records.
+def _wire_labels(question: DNSQuestion) -> tuple[bytes, ...]:
+    """The question name as its wire labels, lower-cased. A label may itself contain a dot byte."""
+    return tuple(label.lower() for label in question.qname.label)
 
+
+def _zone_key(labels: tuple[bytes, ...]) -> str | None:
+    """The zone-file spelling of the name, or None when a label contains a dot (no zone name can match it)."""
+    if any(b"." in label for label in labels):
+        return None
+    return b".".join(labels).decode("latin-1")
+
+
+def _printable_name(labels: tuple[bytes, ...]) -> str:
+    """The name for the log: a dot inside a label is shown as backslash-dot, so it is not mistaken for a separator."""
+    return _safe_text(".".join(label.decode("latin-1").replace(".", "\\.") for label in labels))
+
+
+def _udp_limit(request: DNSRecord) -> int:
+    """How many bytes the client can take in one datagram: 512, or its EDNS size between 512 and 1232."""
+    for extra in request.ar:
+        if extra.rtype == QTYPE.OPT:  # EDNS0 keeps the advertised UDP size in the class field
+            return max(_UDP_MIN_SIZE, min(int(extra.rclass), _UDP_MAX_SIZE))
+    return _UDP_MIN_SIZE
+
+
+def _fit_reply(reply: DNSRecord, request: DNSRecord, udp: bool) -> DNSRecord:
+    """Make the reply fit its transport: UDP gets TC (the client retries over TCP), DoT gets SERVFAIL."""
+    size = len(reply.pack())
+    if udp and size > _udp_limit(request):
+        reply.rr = []
+        reply.header.tc = 1
+    elif not udp and size > _DOT_MAX_REPLY:
+        reply.rr = []
+        reply.header.rcode = RCODE.SERVFAIL
+    return reply
+
+
+def build_answer(zone: Zone, request: DNSRecord, *, udp: bool = False) -> DNSRecord:
+    """The reply for one parsed query: REFUSED outside the reserved suffixes, else NXDOMAIN, NODATA or addresses.
+
+    Only names under `.test`, `.example` or `.invalid` are answered, compared label by label on the wire labels.
     The client's EDNS0 option (for example padding) is ignored and no OPT record is added to the reply,
     which a client is allowed to treat as "this server does not do EDNS".
     """
     if len(request.questions) != 1:
         return DNSRecord(DNSHeader(id=request.header.id, qr=1, rcode=RCODE.FORMERR))
     reply = request.reply()
+    labels = _wire_labels(request.q)
+    if not labels or labels[-1] not in _RESERVED_LABELS:
+        reply.header.rcode = RCODE.REFUSED
+        return reply
     reply.header.aa = 1
-    question = request.q
-    addresses = zone.lookup(_normalize(str(question.qname)), question.qtype)
+    key = _zone_key(labels)
+    addresses = None if key is None else zone.lookup(key, request.q.qtype)
     if addresses is None:
         reply.header.rcode = RCODE.NXDOMAIN
         return reply
     for address in addresses:
-        rdata = AAAA(address) if question.qtype == QTYPE.AAAA else A(address)
-        reply.add_answer(RR(question.qname, question.qtype, ttl=_TTL, rdata=rdata))
-    return reply
+        rdata = AAAA(address) if request.q.qtype == QTYPE.AAAA else A(address)
+        reply.add_answer(RR(request.q.qname, request.q.qtype, ttl=_TTL, rdata=rdata))
+    return _fit_reply(reply, request, udp)
 
 
 def _answer_bytes(zone: Zone, transport: str, data: bytes) -> bytes | None:
@@ -175,13 +234,13 @@ def _answer_bytes(zone: Zone, transport: str, data: bytes) -> bytes | None:
         request = DNSRecord.parse(data)
         if request.header.qr != 0:
             return None  # a reply, not a question: never answer a reply (avoids reflection loops)
-        reply = build_answer(zone, request)
+        reply = build_answer(zone, request, udp=transport == "udp")
         packed: bytes = reply.pack()
     except Exception:  # garbage on the wire: the parser can raise many kinds of errors
         return None
-    if len(request.questions) == 1:
+    if len(request.questions) == 1 and reply.header.rcode != RCODE.REFUSED:  # outside names are never logged
         qtype = QTYPE.get(request.q.qtype, str(request.q.qtype))
-        print(f"QUERY {transport} {_safe_text(_normalize(str(request.q.qname)))} {qtype}", flush=True)
+        print(f"QUERY {transport} {_printable_name(_wire_labels(request.q))} {qtype}", flush=True)
     return packed
 
 
@@ -212,14 +271,19 @@ def generate_certificate(host: str) -> tuple[bytes, bytes]:
     return cert.public_bytes(Encoding.PEM), key_pem
 
 
-def make_server_context(cert_file: Path, key_file: Path) -> ssl.SSLContext:
-    """TLS server context: TLS 1.2 or newer (the old protocol versions are broken)."""
+def make_server_context(cert_pem: bytes, key_pem: bytes) -> ssl.SSLContext:
+    """TLS server context from PEM bytes: TLS 1.2 or newer (the old protocol versions are broken)."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    try:
-        ctx.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
-    except (OSError, ssl.SSLError) as err:
-        raise LabError(f"cannot load the certificate and key: {type(err).__name__}") from None
+    # ssl can only load a key from a file, so write the bytes to a private temporary folder and delete them at once.
+    with tempfile.TemporaryDirectory() as tmp:
+        cert_path, key_path = Path(tmp) / "cert.pem", Path(tmp) / "key.pem"
+        cert_path.write_bytes(cert_pem)
+        key_path.write_bytes(key_pem)
+        try:
+            ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+        except (OSError, ssl.SSLError) as err:
+            raise LabError(f"cannot load the certificate and key: {type(err).__name__}") from None
     return ctx
 
 
@@ -236,21 +300,24 @@ def pin_of_certificate_pem(cert_pem: bytes) -> str:
     return hashlib.sha256(spki).hexdigest()
 
 
+def _read_pem(path: Path, what: str) -> bytes:
+    try:
+        return path.read_bytes()
+    except OSError as err:
+        raise LabError(f"cannot read the {what} file: {type(err).__name__}") from None
+
+
 def _tls_identity(host: str, cert_file: Path | None, key_file: Path | None) -> tuple[ssl.SSLContext, str]:
-    """The server context and its pin: from the given PEM files, or from a certificate made now."""
+    """The server context and its pin, both made from ONE read of the PEM files (or from a certificate made now).
+
+    Reading each file once means the printed pin always belongs to the certificate that is served, even if
+    somebody replaces the files while the lab starts.
+    """
     if cert_file is not None and key_file is not None:
-        try:
-            cert_pem = cert_file.read_bytes()
-        except OSError as err:
-            raise LabError(f"cannot read the certificate file: {type(err).__name__}") from None
-        return make_server_context(cert_file, key_file), pin_of_certificate_pem(cert_pem)
-    cert_pem, key_pem = generate_certificate(host)
-    # ssl can only load a key from a file, so write it to a private temporary folder and delete it at once.
-    with tempfile.TemporaryDirectory() as tmp:
-        cert_path, key_path = Path(tmp) / "cert.pem", Path(tmp) / "key.pem"
-        cert_path.write_bytes(cert_pem)
-        key_path.write_bytes(key_pem)
-        return make_server_context(cert_path, key_path), pin_of_certificate_pem(cert_pem)
+        cert_pem, key_pem = _read_pem(cert_file, "certificate"), _read_pem(key_file, "key")
+    else:
+        cert_pem, key_pem = generate_certificate(host)
+    return make_server_context(cert_pem, key_pem), pin_of_certificate_pem(cert_pem)
 
 
 # ---------------------------------------------------------------------------------------------- listeners
@@ -275,8 +342,9 @@ class _UdpProtocol(asyncio.DatagramProtocol):
 class _DotHandler:
     """DoT connections: RFC 7766 framing (2-byte length, then the message), many queries per connection."""
 
-    def __init__(self, zone: Zone) -> None:
+    def __init__(self, zone: Zone, idle_seconds: float = _DOT_IDLE_SECONDS) -> None:
         self._zone = zone
+        self._idle = idle_seconds
         self.writers: set[asyncio.StreamWriter] = set()  # kept so shutdown can close connections that are open
 
     async def __call__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -291,25 +359,28 @@ class _DotHandler:
             writer.transport.abort()
 
     async def _serve_one(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> bool:
-        """Read one framed query and answer it. False means: close this connection."""
-        async with asyncio.timeout(_DOT_IDLE_SECONDS):
+        """Read one framed query and answer it. False means: close this connection.
+
+        The WHOLE exchange (read, write, drain) shares one time limit: a client that sends a query and then
+        stops reading would otherwise keep this connection, and its memory, open for ever.
+        """
+        async with asyncio.timeout(self._idle):
             (length,) = struct.unpack("!H", await reader.readexactly(2))
             if length < _HEADER_SIZE:
                 return False
-            data = await reader.readexactly(length)
-        reply = _answer_bytes(self._zone, "dot", data)
-        if reply is None:
-            return False
-        writer.write(struct.pack("!H", len(reply)) + reply)
-        await writer.drain()
+            reply = _answer_bytes(self._zone, "dot", await reader.readexactly(length))
+            if reply is None:
+                return False
+            writer.write(struct.pack("!H", len(reply)) + reply)
+            await writer.drain()
         return True
 
 
 @dataclass
 class RunningServers:
-    """What `serve` started. A listener that was switched off has port None."""
+    """What `serve` started. A listener that was switched off has port None (and no DoT means no pin)."""
 
-    pin_hex: str
+    pin_hex: str | None = None  # None when the DoT listener is off: there is no certificate to pin
     dot_port: int | None = None
     udp_port: int | None = None
     _dot_server: asyncio.Server | None = None
@@ -344,28 +415,42 @@ async def serve(
     enable_udp: bool = True,
     cert_file: Path | None = None,
     key_file: Path | None = None,
+    dot_idle_seconds: float = _DOT_IDLE_SECONDS,
 ) -> RunningServers:
-    """Start the listeners and print the PIN and listening lines. Port 0 means "pick a free port"."""
-    ctx, pin_hex = _tls_identity(host, cert_file, key_file)
-    running = RunningServers(pin_hex=pin_hex)
-    print(f"PIN {pin_hex}", flush=True)
+    """Start the listeners, then print the PIN and listening lines. Port 0 means "pick a free port".
+
+    Nothing is printed until every listener has bound: automation that reads the PIN line can trust it.
+    """
+    running = RunningServers()
     try:
         if enable_dot:
-            await _start_dot(running, zone, host, dot_port, ctx)
+            ctx, running.pin_hex = _tls_identity(host, cert_file, key_file)
+            await _start_dot(running, zone, host, dot_port, ctx, dot_idle_seconds)
         if enable_udp:
             await _start_udp(running, zone, host, udp_port)
     except BaseException:
         await running.aclose()  # do not leave the first listener open if the second one failed to bind
         raise
+    _print_banner(running, host)
     return running
 
 
-async def _start_dot(running: RunningServers, zone: Zone, host: str, port: int, ctx: ssl.SSLContext) -> None:
-    handler = _DotHandler(zone)
+def _print_banner(running: RunningServers, host: str) -> None:
+    if running.pin_hex is not None:
+        print(f"PIN {running.pin_hex}", flush=True)
+    if running.dot_port is not None:
+        print(f"DOT listening {_endpoint(host, running.dot_port)}", flush=True)
+    if running.udp_port is not None:
+        print(f"UDP listening {_endpoint(host, running.udp_port)}", flush=True)
+
+
+async def _start_dot(
+    running: RunningServers, zone: Zone, host: str, port: int, ctx: ssl.SSLContext, idle_seconds: float
+) -> None:
+    handler = _DotHandler(zone, idle_seconds)
     server = await asyncio.start_server(handler, host, port, ssl=ctx, ssl_handshake_timeout=_HANDSHAKE_TIMEOUT)
     running._dot_server, running._dot_handler = server, handler
     running.dot_port = int(server.sockets[0].getsockname()[1])
-    print(f"DOT listening {_endpoint(host, running.dot_port)}", flush=True)
 
 
 async def _start_udp(running: RunningServers, zone: Zone, host: str, port: int) -> None:
@@ -373,7 +458,6 @@ async def _start_udp(running: RunningServers, zone: Zone, host: str, port: int) 
     transport, _ = await loop.create_datagram_endpoint(lambda: _UdpProtocol(zone), local_addr=(host, port))
     running._udp_transport = transport
     running.udp_port = int(transport.get_extra_info("sockname")[1])
-    print(f"UDP listening {_endpoint(host, running.udp_port)}", flush=True)
 
 
 # ---------------------------------------------------------------------------------------------- command line
@@ -385,6 +469,11 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dot-port", type=int, default=853, help="TCP port for DNS-over-TLS (default 853)")
     parser.add_argument("--udp-port", type=int, default=53, help="UDP port for plain DNS (default 53)")
     parser.add_argument("--zone-file", required=True, type=Path, help="lines of `name address`")
+    parser.add_argument(
+        "--allow-wildcard",
+        action="store_true",
+        help="allow --listen 0.0.0.0 or :: (answers on EVERY interface; off by default)",
+    )
     parser.add_argument("--no-dot", action="store_true", help="UDP only (simulates a stopped TLS listener)")
     parser.add_argument("--no-udp", action="store_true", help="DoT only")
     parser.add_argument("--cert-file", type=Path, help="PEM certificate (default: make a self-signed one)")
@@ -392,7 +481,21 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _check_listen_address(listen: str, allow_wildcard: bool) -> None:
+    """Refuse a wildcard address unless asked: a lab resolver must not become an open resolver by accident."""
+    try:
+        address = ipaddress.ip_address(listen)
+    except ValueError:
+        raise LabError(f"--listen must be an IP address, got {listen!r}") from None
+    if address.is_unspecified and not allow_wildcard:
+        raise LabError(
+            f"--listen {listen} would answer on every network interface; "
+            "give one specific address, or add --allow-wildcard if that is really what you want"
+        )
+
+
 def _check_options(args: argparse.Namespace) -> None:
+    _check_listen_address(args.listen, args.allow_wildcard)
     if args.no_dot and args.no_udp:
         raise LabError("--no-dot and --no-udp together leave nothing to serve")
     if (args.cert_file is None) != (args.key_file is None):

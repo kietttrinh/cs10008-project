@@ -9,8 +9,10 @@ Owner: SV-Client · Task: T-064
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import hashlib
+import ipaddress
 import re
 import socket
 import ssl
@@ -18,7 +20,9 @@ import struct
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import cast
 
+import devkit.dot_test_server as lab
 import pytest
 import pytest_asyncio
 from cryptography import x509
@@ -27,13 +31,15 @@ from devkit.dot_test_server import (
     RunningServers,
     Zone,
     ZoneError,
+    _DotHandler,
+    build_answer,
     generate_certificate,
     load_zone,
     main,
     make_server_context,
     serve,
 )
-from dnslib import EDNS0, QTYPE, RCODE, DNSRecord, EDNSOption
+from dnslib import EDNS0, QTYPE, RCODE, DNSLabel, DNSQuestion, DNSRecord, EDNSOption
 from ogk_agent.modules.dns_guard.dot_upstream import DotPinMismatchError, DotTransportError, DotUpstream
 
 HOST = "127.0.0.1"
@@ -86,6 +92,7 @@ async def server(tmp_path: Path) -> AsyncIterator[RunningServers]:
 
 
 def _upstream(running: RunningServers) -> DotUpstream:
+    assert running.pin_hex is not None
     return DotUpstream(clock=_FakeClock(), pins=(bytes.fromhex(running.pin_hex),))
 
 
@@ -152,6 +159,7 @@ async def test_t064_dot_roundtrip_with_strict_pin(server: RunningServers) -> Non
 
 
 async def test_t064_dot_wrong_pin_is_rejected(server: RunningServers) -> None:
+    assert server.pin_hex is not None
     wrong = bytes.fromhex(server.pin_hex)[::-1]
     upstream = DotUpstream(clock=_FakeClock(), pins=(wrong,))
     try:
@@ -279,8 +287,8 @@ async def test_t064_generated_certificate_is_ec_p256_with_ip_san_and_30_days() -
     assert 30 <= days <= 32  # 30 days plus a little back-dating so a client with a slow clock accepts it
 
 
-def test_t064_server_context_is_tls12_or_newer(tmp_path: Path) -> None:
-    ctx = make_server_context(*_write_pair(tmp_path))
+def test_t064_server_context_is_tls12_or_newer() -> None:
+    ctx = make_server_context(*generate_certificate(HOST))
     assert ctx.minimum_version == ssl.TLSVersion.TLSv1_2
 
 
@@ -358,3 +366,312 @@ def test_t064_main_needs_both_certificate_and_key(tmp_path: Path, capsys: pytest
     zone_file.write_text(ZONE_TEXT, encoding="utf-8")
     assert main(["--listen", HOST, "--zone-file", str(zone_file), "--cert-file", str(tmp_path / "c.pem")]) == 2
     assert "--cert-file and --key-file" in capsys.readouterr().err
+
+
+# ------------------------------------------------------------------------------------- scope: reserved names only
+
+
+def _query_with_labels(*labels: bytes, qtype: int = QTYPE.A) -> DNSRecord:
+    """A query whose name is built from raw wire labels, so a label may contain a dot."""
+    return DNSRecord(q=DNSQuestion(DNSLabel(list(labels)), qtype))
+
+
+@pytest.mark.parametrize("name", ["www.example.com", "evil.test.com", "nottest", "a.testing", "lab.example.org"])
+async def test_t064_names_outside_reserved_suffixes_are_refused_and_never_printed(
+    server: RunningServers, capsys: pytest.CaptureFixture[str], name: str
+) -> None:
+    assert server.udp_port is not None and server.dot_port is not None
+    capsys.readouterr()  # drop the start-up lines
+    over_udp = await asyncio.to_thread(_ask_udp, server.udp_port, name)
+    upstream = _upstream(server)
+    try:
+        over_dot = await upstream.query_server(HOST, server.dot_port, DNSRecord.question(name))
+    finally:
+        await upstream.aclose()
+    for reply in (over_udp, over_dot):
+        assert reply.header.rcode == RCODE.REFUSED and not reply.rr
+    out = capsys.readouterr()
+    assert name not in out.out + out.err and "QUERY" not in out.out  # the lab log must not collect outside names
+
+
+async def test_t064_a_label_that_contains_a_dot_does_not_match_a_zone_entry(
+    server: RunningServers, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Wire labels (b"www.lab", b"test") are TWO labels, not the three-label name www.lab.test."""
+    port = server.udp_port
+    assert port is not None
+    request = _query_with_labels(b"www.lab", b"test")
+    reply = DNSRecord.parse(await asyncio.to_thread(lambda: request.send(HOST, port, timeout=2)))
+    assert reply.header.rcode == RCODE.NXDOMAIN and not reply.rr
+    assert "www.lab.test A" not in capsys.readouterr().out  # printed with the dot escaped, never as a plain name
+
+
+def test_t064_build_answer_matches_labels_one_by_one_and_ignores_case(tmp_path: Path) -> None:
+    zone = _zone(tmp_path)
+    dotted = build_answer(zone, _query_with_labels(b"www.lab", b"test"))
+    assert dotted.header.rcode == RCODE.NXDOMAIN
+    shouted = build_answer(zone, _query_with_labels(b"WWW", b"Lab", b"TEST"))
+    assert [str(rr.rdata) for rr in shouted.rr] == ["192.0.2.10"]
+    outside = build_answer(zone, _query_with_labels(b"www", b"lab", b"test", b"com"))
+    assert outside.header.rcode == RCODE.REFUSED
+
+
+@pytest.mark.parametrize("name", ["nope.lab.test", "nope.lab.example", "nope.lab.invalid", "nope.test"])
+async def test_t064_unknown_reserved_name_gets_nxdomain(server: RunningServers, name: str) -> None:
+    assert server.udp_port is not None
+    reply = await asyncio.to_thread(_ask_udp, server.udp_port, name)
+    assert reply.header.rcode == RCODE.NXDOMAIN
+
+
+# ---------------------------------------------------------------------------------------------- reply size
+
+
+def _many(count: int, family: int) -> tuple[str, ...]:
+    base = 0x0A000000 if family == 4 else (0x2001_0DB8 << 96)
+    return tuple(str(ipaddress.ip_address(base + i + 1)) for i in range(count))
+
+
+def _edns_query(name: str, qtype: str, size: int) -> DNSRecord:
+    query = DNSRecord.question(name, qtype)
+    query.add_ar(EDNS0(udp_len=size))
+    return query
+
+
+def test_t064_zone_refuses_more_than_20_records_for_one_name(tmp_path: Path) -> None:
+    twenty = "".join(f"big.lab.test 192.0.2.{i}\n" for i in range(1, 21))
+    assert len(_zone(tmp_path, twenty).records["big.lab.test"]) == 20
+    with pytest.raises(ZoneError) as err:
+        _zone(tmp_path, twenty + "big.lab.test 192.0.2.99\n")
+    assert "line 21" in str(err.value) and "20" in str(err.value)
+
+
+def test_t064_udp_reply_over_512_bytes_sets_tc_and_drops_the_answers() -> None:
+    zone = Zone({"big.lab.test": _many(20, 6)})  # 20 AAAA records: about 600 bytes
+    plain = build_answer(zone, DNSRecord.question("big.lab.test", "AAAA"), udp=True)
+    assert plain.header.tc == 1 and not plain.rr
+    assert len(plain.pack()) <= 512
+    tiny = build_answer(zone, _edns_query("big.lab.test", "AAAA", 100), udp=True)  # below 512 counts as 512
+    assert tiny.header.tc == 1 and not tiny.rr
+
+
+def test_t064_udp_reply_follows_the_advertised_edns_size_capped_at_1232() -> None:
+    zone = Zone({"big.lab.test": _many(20, 6), "huge.lab.test": _many(60, 6)})
+    fits = build_answer(zone, _edns_query("big.lab.test", "AAAA", 1232), udp=True)
+    assert fits.header.tc == 0 and len(fits.rr) == 20
+    capped = build_answer(zone, _edns_query("huge.lab.test", "AAAA", 4096), udp=True)  # 60 AAAA is about 1700 bytes
+    assert capped.header.tc == 1 and not capped.rr
+
+
+async def test_t064_udp_big_answer_over_the_wire_is_truncated(tmp_path: Path) -> None:
+    zone = _zone(tmp_path, "".join(f"big.lab.test 2001:db8::{i:x}\n" for i in range(1, 21)))
+    running = await serve(zone, HOST, 0, 0, enable_dot=False)
+    try:
+        assert running.udp_port is not None
+        reply = await asyncio.to_thread(_ask_udp, running.udp_port, "big.lab.test", "AAAA")
+    finally:
+        await running.aclose()
+    assert reply.header.tc == 1 and not reply.rr
+
+
+def test_t064_dot_reply_over_65535_bytes_becomes_servfail() -> None:
+    zone = Zone({"big.lab.test": _many(5000, 4)})  # about 80 000 bytes: cannot fit one DoT frame
+    reply = build_answer(zone, DNSRecord.question("big.lab.test"))
+    assert reply.header.rcode == RCODE.SERVFAIL and not reply.rr
+    assert len(reply.pack()) <= 65535
+
+
+async def test_t064_dot_oversized_reply_gets_servfail_and_the_connection_survives() -> None:
+    running = await serve(Zone({"big.lab.test": _many(5000, 4), "ok.lab.test": ("192.0.2.1",)}), HOST, 0, 0)
+    upstream = _upstream(running)
+    try:
+        assert running.dot_port is not None
+        big = await upstream.query_server(HOST, running.dot_port, DNSRecord.question("big.lab.test"))
+        ok = await upstream.query_server(HOST, running.dot_port, DNSRecord.question("ok.lab.test"))
+    finally:
+        await upstream.aclose()
+        await running.aclose()
+    assert big.header.rcode == RCODE.SERVFAIL
+    assert [str(rr.rdata) for rr in ok.rr] == ["192.0.2.1"]
+
+
+# ---------------------------------------------------------------------------------------------- wildcard binds
+
+
+def _zone_file(tmp_path: Path) -> Path:
+    zone_file = tmp_path / "zone.txt"
+    zone_file.write_text(ZONE_TEXT, encoding="utf-8")
+    return zone_file
+
+
+@pytest.mark.parametrize("wildcard", ["0.0.0.0", "::"])
+def test_t064_main_refuses_a_wildcard_listen_address(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], wildcard: str
+) -> None:
+    assert main(["--listen", wildcard, "--zone-file", str(_zone_file(tmp_path))]) == 2
+    captured = capsys.readouterr()
+    assert "--allow-wildcard" in captured.err and "Traceback" not in captured.err
+    assert "PIN" not in captured.out  # nothing was started
+
+
+def test_t064_main_accepts_a_wildcard_only_with_the_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    started: list[str] = []
+
+    async def fake_run(args: argparse.Namespace, zone: Zone) -> None:
+        started.append(args.listen)
+
+    monkeypatch.setattr(lab, "_run", fake_run)  # prove the option check passes without opening any socket
+    zone_file = str(_zone_file(tmp_path))
+    assert main(["--listen", "0.0.0.0", "--allow-wildcard", "--zone-file", zone_file]) == 0
+    assert started == ["0.0.0.0"]
+
+
+def test_t064_main_refuses_a_listen_value_that_is_not_an_ip(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["--listen", "localhost", "--zone-file", str(_zone_file(tmp_path))]) == 2
+    assert "IP address" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------------------- one snapshot of the PEM files
+
+
+async def test_t064_pin_and_listener_come_from_one_read_of_the_pem_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cert_file, key_file = _write_pair(tmp_path)
+    original_pin = _spki_hex(ssl.PEM_cert_to_DER_cert(cert_file.read_text(encoding="ascii")))
+    other_cert, other_key = generate_certificate(HOST)
+    original_load = ssl.SSLContext.load_cert_chain
+
+    def load_after_a_swap(self: ssl.SSLContext, *args: object, **kwargs: object) -> None:
+        cert_file.write_bytes(other_cert)  # somebody replaces the files just before the context is built
+        key_file.write_bytes(other_key)
+        original_load(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ssl.SSLContext, "load_cert_chain", load_after_a_swap)
+    running = await serve(_zone(tmp_path), HOST, 0, 0, cert_file=cert_file, key_file=key_file)
+    try:
+        assert running.dot_port is not None
+        pem = await asyncio.to_thread(ssl.get_server_certificate, (HOST, running.dot_port))
+        assert running.pin_hex == _spki_hex(ssl.PEM_cert_to_DER_cert(pem)) == original_pin
+    finally:
+        await running.aclose()
+
+
+async def test_t064_replacing_the_pem_after_start_does_not_change_what_is_served(tmp_path: Path) -> None:
+    cert_file, key_file = _write_pair(tmp_path)
+    running = await serve(_zone(tmp_path), HOST, 0, 0, cert_file=cert_file, key_file=key_file)
+    try:
+        other_cert, other_key = generate_certificate(HOST)
+        cert_file.write_bytes(other_cert)
+        key_file.write_bytes(other_key)
+        assert running.dot_port is not None
+        pem = await asyncio.to_thread(ssl.get_server_certificate, (HOST, running.dot_port))
+        assert running.pin_hex == _spki_hex(ssl.PEM_cert_to_DER_cert(pem))
+    finally:
+        await running.aclose()
+
+
+# ---------------------------------------------------------------------------------------------- output order and scope
+
+
+async def test_t064_no_dot_makes_no_certificate_and_prints_no_pin(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def forbidden(host: str) -> tuple[bytes, bytes]:
+        raise AssertionError("a certificate was generated although DoT is off")
+
+    monkeypatch.setattr(lab, "generate_certificate", forbidden)
+    running = await serve(_zone(tmp_path), HOST, 0, 0, enable_dot=False)
+    try:
+        assert running.pin_hex is None
+        out = capsys.readouterr().out
+        assert "PIN" not in out and "DOT listening" not in out and "UDP listening" in out
+    finally:
+        await running.aclose()
+
+
+async def test_t064_a_failed_dot_bind_prints_no_pin(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as blocker:
+        blocker.bind((HOST, 0))
+        blocker.listen()
+        with pytest.raises(OSError):
+            await serve(_zone(tmp_path), HOST, blocker.getsockname()[1], 0)
+    assert "PIN" not in capsys.readouterr().out
+
+
+async def test_t064_a_failed_udp_bind_prints_nothing_and_closes_the_dot_listener(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as blocker:
+        blocker.bind((HOST, 0))
+        with pytest.raises(OSError):
+            await serve(_zone(tmp_path), HOST, 0, blocker.getsockname()[1])
+    out = capsys.readouterr().out
+    assert "PIN" not in out and "listening" not in out  # automation never sees a half-started lab
+
+
+def test_t064_main_bind_failure_exits_2_without_a_pin(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as blocker:
+        blocker.bind((HOST, 0))
+        blocker.listen()
+        args = ["--listen", HOST, "--zone-file", str(_zone_file(tmp_path)), "--udp-port", "0"]
+        assert main([*args, "--dot-port", str(blocker.getsockname()[1])]) == 2
+    captured = capsys.readouterr()
+    assert "PIN" not in captured.out and "error" in captured.err
+
+
+# ---------------------------------------------------------------------------------------------- DoT time limit
+
+
+class _Transport:
+    def __init__(self) -> None:
+        self.aborted = False
+
+    def abort(self) -> None:
+        self.aborted = True
+
+
+class _StuckWriter:
+    """Stands in for a StreamWriter whose peer stopped reading: `drain()` never returns."""
+
+    def __init__(self) -> None:
+        self.transport = _Transport()
+        self.written = b""
+
+    def write(self, data: bytes) -> None:
+        self.written += data
+
+    async def drain(self) -> None:
+        await asyncio.Event().wait()
+
+
+async def test_t064_dot_handler_drops_a_client_that_stops_reading(tmp_path: Path) -> None:
+    reader = asyncio.StreamReader()
+    frame = DNSRecord.question("www.lab.test").pack()
+    reader.feed_data(struct.pack("!H", len(frame)) + frame)
+    writer = _StuckWriter()
+    handler = _DotHandler(_zone(tmp_path), idle_seconds=0.2)
+    await asyncio.wait_for(handler(reader, cast(asyncio.StreamWriter, writer)), 3)  # returns: the write timed out
+    assert writer.written and writer.transport.aborted
+
+
+async def test_t064_dot_connection_of_a_client_that_never_reads_is_closed(tmp_path: Path) -> None:
+    zone = _zone(tmp_path, "".join(f"big.lab.test 2001:db8::{i:x}\n" for i in range(1, 21)))
+    running = await serve(zone, HOST, 0, 0, enable_udp=False, dot_idle_seconds=0.5)
+    try:
+        assert running.dot_port is not None
+        pem = await asyncio.to_thread(ssl.get_server_certificate, (HOST, running.dot_port))
+        ctx = ssl.create_default_context(cadata=pem)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2048)  # a tiny receive window fills at once
+        sock.setblocking(False)
+        await asyncio.get_running_loop().sock_connect(sock, (HOST, running.dot_port))
+        _reader, writer = await asyncio.open_connection(sock=sock, ssl=ctx, server_hostname=HOST)
+        writer.transport.pause_reading()  # from here on the client reads nothing at all
+        query = DNSRecord.question("big.lab.test", "AAAA").pack()
+        writer.write((struct.pack("!H", len(query)) + query) * 20000)  # about 12 MB of replies, never read
+        await asyncio.sleep(2.0)  # several idle timeouts
+        handler = running._dot_handler
+        assert handler is not None and not handler.writers  # the server gave up on this connection
+        writer.transport.abort()
+    finally:
+        await running.aclose()
