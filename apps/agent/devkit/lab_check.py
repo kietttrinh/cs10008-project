@@ -80,7 +80,6 @@ BLOCK_TTL = 60
 DNS_PORT = 53
 LOOPBACK = "127.0.0.1"
 BROADCAST_MAC = "ff:ff:ff:ff:ff:ff"
-MIN_SYN_RETRIES = 2
 TSHARK_TIMEOUT_SEC = 60
 WINDOWS_TSHARK = Path("C:/Program Files/Wireshark/tshark.exe")
 
@@ -685,53 +684,67 @@ def check_l9a(rows: Sequence[DnsRow], host: str) -> Check:
     return _judge("l9a", exchanges, lambda e: _sinkhole_problems(e, host), f"{host} answers 0.0.0.0 (sinkholed)")
 
 
-def _syn_flows(rows: Sequence[TcpRow], ip: str, port: int) -> dict[tuple[str, int | None], int]:
-    """Count SYN-only packets (syn=1, ack=0) per client flow (source address, source port) to ip:port.
-
-    Retries of one connection attempt reuse the same source port, so counting per flow tells a
-    real retry from two unrelated single SYNs.
-    """
-    flows: dict[tuple[str, int | None], int] = {}
-    for r in rows:
-        if r.syn and not r.ack and r.dst == ip and r.dport == port:
-            flows[(r.src, r.sport)] = flows.get((r.src, r.sport), 0) + 1
-    return flows
-
-
 def _syn_acks(rows: Sequence[TcpRow], ip: str, port: int) -> list[TcpRow]:
     """SYN-ACK packets (syn=1, ack=1) coming back from ip:port."""
     return [r for r in rows if r.syn and r.ack and r.src == ip and r.sport == port]
 
 
-def _answered_syns(control: Sequence[TcpRow], ip: str, port: int) -> bool:
-    """Does a control SYN-ACK from ip:port answer a control SYN (swapped address and port)?"""
-    flows = _syn_flows(control, ip, port)
-    return any((a.dst, a.dport) in flows for a in _syn_acks(control, ip, port))
+def _flow_acked(rows: Sequence[TcpRow], syn: TcpRow, synack: TcpRow, ip: str, port: int) -> bool:
+    """Is there a final ACK (syn=0, ack=1) from the SYN's flow to ip:port after the SYN-ACK?"""
+    return any(
+        not r.syn
+        and r.ack
+        and (r.src, r.sport, r.dst, r.dport) == (syn.src, syn.sport, ip, port)
+        and r.frame > synack.frame
+        for r in rows
+    )
+
+
+def _complete_handshake(rows: Sequence[TcpRow], ip: str, port: int) -> bool:
+    """Does one flow show SYN, then the matching SYN-ACK, then the final ACK (three-way handshake)?
+
+    The SYN-ACK must go back to the SYN's own source address and port, and each packet must have
+    a higher frame number than the one before. A SYN-ACK for some other flow does not count.
+    """
+    syns = [r for r in rows if r.syn and not r.ack and r.dst == ip and r.dport == port]
+    for syn in syns:
+        for synack in _syn_acks(rows, ip, port):
+            answers_syn = (synack.dst, synack.dport) == (syn.src, syn.sport) and synack.frame > syn.frame
+            if answers_syn and _flow_acked(rows, syn, synack, ip, port):
+                return True
+    return False
+
+
+def _blocked_side(blocked: Sequence[TcpRow], ip: str, port: int) -> str:
+    """Describe the blocked run for the verdict: no packets at all, or SYNs nobody answered."""
+    syns = [r for r in blocked if r.syn and not r.ack and r.dst == ip and r.dport == port]
+    if not syns:
+        return "0 packets: blocked by the host before the wire"
+    return f"{len(syns)} unanswered SYN (no SYN-ACK came back)"
 
 
 def check_l9b(blocked: Sequence[TcpRow], control: Sequence[TcpRow], ip: str, port: int) -> Check:
-    """L9b: blocked run shows one flow retrying its SYN and no SYN-ACK; the control run completes.
+    """L9b: the blocked run has no SYN-ACK from ip:port; the control run completes a handshake.
 
-    A SYN-ACK in the blocked run means the handshake worked, so the firewall address list is
-    probably stale (remedy: `doh-refresh`). Too few SYNs in one flow, or a control run whose
-    SYN-ACK does not answer one of its own SYNs, prove nothing, so those are INCONCLUSIVE.
+    A Windows Defender Firewall outbound block is enforced when the program calls connect(), so
+    the blocked run may show NO packet at all, or SYNs that nobody answers. Both are fine. What
+    makes the result trustworthy is the control run on the same adapter: a complete handshake
+    (SYN, SYN-ACK to the same flow, ACK) proves the capture can see this traffic. A SYN-ACK in the
+    blocked run means the connection was allowed (the address list may be stale; see the L9b notes in the lab guide).
 
     Owner: SV-Client · Task: T-056
     """
     target = f"{ip}:{port}"
     if _syn_acks(blocked, ip, port):
-        detail = f"handshake completed in the blocked run for {target}; the address list may be stale (run doh-refresh)"
+        detail = (
+            f"{target} is not covered by the firewall rules: the connection was allowed "
+            "(the address list may be stale, see the L9b notes in the lab guide)"
+        )
         return Check("l9b", Outcome.FAIL, detail)
-    flows = _syn_flows(blocked, ip, port)
-    if not flows:
-        return Check("l9b", Outcome.INCONCLUSIVE, f"blocked capture has no SYN to {target}")
-    best = max(flows.values())
-    if best < MIN_SYN_RETRIES:
-        detail = f"no flow has {MIN_SYN_RETRIES} SYNs to {target} (best {best}); capture may be too short"
+    if not _complete_handshake(control, ip, port):
+        detail = f"control capture has no complete handshake (SYN, SYN-ACK, ACK of one flow) with {target}"
         return Check("l9b", Outcome.INCONCLUSIVE, detail)
-    if not _answered_syns(control, ip, port):
-        return Check("l9b", Outcome.INCONCLUSIVE, f"control capture has no SYN-ACK from {target} answering its SYN")
-    return Check("l9b", Outcome.PASS, f"{best} SYNs to {target} without SYN-ACK; control handshake works")
+    return Check("l9b", Outcome.PASS, f"{target} blocked ({_blocked_side(blocked, ip, port)}); control handshake works")
 
 
 # --------------------------------------------------------------------------- tshark runner

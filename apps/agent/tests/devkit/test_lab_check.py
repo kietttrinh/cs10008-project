@@ -879,67 +879,83 @@ def _syn_ack(frame: int, *, src: str = DOH_IP, sport: int = 443, cport: int = 51
     return tcp_row(frame, src, CLIENT_IP, sport, cport, 1, 1)
 
 
-def test_t056_l9b_passes_with_syn_retries_and_a_control_syn_ack() -> None:
-    blocked = _text(_syn(1), _syn(2), _syn(3))
-    control = _text(_syn(1), _syn_ack(2))
-    check = check_l9b(parse_tcp(blocked), parse_tcp(control), DOH_IP, 443)
+def _ack(frame: int, *, sport: int = 51000, dst: str = DOH_IP, dport: int = 443) -> str:
+    """The client's final handshake ACK (syn=0, ack=1)."""
+    return tcp_row(frame, CLIENT_IP, dst, sport, dport, 0, 1)
+
+
+def _good_control() -> str:
+    """A complete handshake of one flow: SYN, SYN-ACK, ACK."""
+    return _text(_syn(1), _syn_ack(2), _ack(3))
+
+
+def _l9b(blocked: str, control: str) -> Check:
+    return check_l9b(parse_tcp(blocked), parse_tcp(control), DOH_IP, 443)
+
+
+def test_t056_l9b_passes_when_the_blocked_run_never_reaches_the_wire() -> None:
+    # An outbound host-firewall block stops connect() before any SYN is sent: zero packets is the
+    # expected blocked capture, and it only counts together with a control that proves the capture
+    # point sees this traffic.
+    check = _l9b("", _good_control())
     assert check.outcome is Outcome.PASS
+    assert "0 packets" in check.detail
+    unrelated = _text(tcp_row(1, CLIENT_IP, "10.9.9.9", 51000, 443, 1, 0), _syn(2, dport=853))
+    assert _l9b(unrelated, _good_control()).outcome is Outcome.PASS
+
+
+def test_t056_l9b_passes_with_unanswered_syns_in_the_blocked_run() -> None:
+    one = _l9b(_text(_syn(1)), _good_control())
+    assert one.outcome is Outcome.PASS
+    assert "1 unanswered SYN" in one.detail
+    several = _l9b(_text(_syn(1), _syn(2), _syn(3)), _good_control())
+    assert several.outcome is Outcome.PASS
+    assert "3 unanswered SYN" in several.detail
 
 
 def test_t056_l9b_fails_when_blocked_capture_contains_a_syn_ack() -> None:
-    blocked = _text(_syn(1), _syn_ack(2))
-    control = _text(_syn(1), _syn_ack(2))
-    check = check_l9b(parse_tcp(blocked), parse_tcp(control), DOH_IP, 443)
+    check = _l9b(_text(_syn(1), _syn_ack(2)), _good_control())
     assert check.outcome is Outcome.FAIL
-    assert "doh-refresh" in check.detail
+    assert "not covered" in check.detail
+    assert "stale" in check.detail
+    # A SYN-ACK without its SYN in view (capture started late) is just as much a handshake.
+    assert _l9b(_text(_syn_ack(2)), _good_control()).outcome is Outcome.FAIL
 
 
-def test_t056_l9b_is_inconclusive_when_blocked_capture_has_no_syn() -> None:
-    other = tcp_row(1, CLIENT_IP, "10.9.9.9", 51000, 443, 1, 0)
-    control = _text(_syn(1), _syn_ack(2))
-    assert check_l9b(parse_tcp(other + "\n"), parse_tcp(control), DOH_IP, 443).outcome is Outcome.INCONCLUSIVE
-    assert check_l9b([], parse_tcp(control), DOH_IP, 443).outcome is Outcome.INCONCLUSIVE
+def test_t056_l9b_ignores_syn_ack_from_other_address_or_port_in_the_blocked_run() -> None:
+    blocked = _text(_syn(1), _syn_ack(3, src="10.9.9.9"), _syn_ack(4, sport=853))
+    assert _l9b(blocked, _good_control()).outcome is Outcome.PASS
 
 
-def test_t056_l9b_is_inconclusive_with_a_single_syn() -> None:
-    # One SYN and silence could just mean the capture was stopped too early.
-    control = _text(_syn(1), _syn_ack(2))
-    check = check_l9b(parse_tcp(_syn(1) + "\n"), parse_tcp(control), DOH_IP, 443)
+def test_t056_l9b_empty_blocked_with_empty_control_is_inconclusive() -> None:
+    # An empty blocked capture proves nothing unless the control shows the capture works.
+    assert _l9b("", "").outcome is Outcome.INCONCLUSIVE
+    assert check_l9b([], [], DOH_IP, 443).outcome is Outcome.INCONCLUSIVE
+
+
+@pytest.mark.parametrize(
+    "control",
+    [
+        _text(_syn(1), _syn_ack(2)),  # the final ACK is missing
+        _text(_syn(1), _syn_ack(2, cport=51999), _ack(3)),  # SYN-ACK answers another flow
+        _text(_syn(1), _syn_ack(2), _ack(3, sport=51999)),  # the ACK belongs to another flow
+        _text(_syn(1), _ack(2), _syn_ack(3)),  # the ACK comes before the SYN-ACK
+        _text(_syn_ack(2), _ack(3)),  # no SYN to answer
+        _text(_syn(1), _syn_ack(2, src="10.9.9.9"), _ack(3)),  # SYN-ACK from another address
+        _text(_syn(1, dport=853), _syn_ack(2, sport=853), _ack(3, dport=853)),  # another port
+        _text(_syn(1), _syn(2)),  # unanswered SYNs only
+        _text(_syn_ack(1), _syn(2), _ack(3)),  # SYN-ACK before the SYN
+        "",  # empty control
+    ],
+)
+def test_t056_l9b_incomplete_control_handshake_is_inconclusive(control: str) -> None:
+    check = _l9b(_text(_syn(1)), control)
     assert check.outcome is Outcome.INCONCLUSIVE
 
 
-def test_t056_l9b_two_single_syns_from_different_ports_are_not_retries() -> None:
-    blocked = _text(_syn(1, sport=51001), _syn(2, sport=51002))
-    control = _text(_syn(1), _syn_ack(2))
-    assert check_l9b(parse_tcp(blocked), parse_tcp(control), DOH_IP, 443).outcome is Outcome.INCONCLUSIVE
-
-
-def test_t056_l9b_is_inconclusive_when_control_has_no_syn_ack() -> None:
-    blocked = _text(_syn(1), _syn(2))
-    check = check_l9b(parse_tcp(blocked), parse_tcp(_text(_syn(1), _syn(2))), DOH_IP, 443)
-    assert check.outcome is Outcome.INCONCLUSIVE
-
-
-def test_t056_l9b_control_syn_ack_must_answer_a_control_syn() -> None:
-    blocked = _text(_syn(1), _syn(2))
-    wrong_port = _text(_syn(1, sport=51000), _syn_ack(2, cport=51999))
-    assert check_l9b(parse_tcp(blocked), parse_tcp(wrong_port), DOH_IP, 443).outcome is Outcome.INCONCLUSIVE
-    no_syn = _text(_syn_ack(2))
-    assert check_l9b(parse_tcp(blocked), parse_tcp(no_syn), DOH_IP, 443).outcome is Outcome.INCONCLUSIVE
-
-
-def test_t056_l9b_ignores_syn_ack_from_other_address_or_port() -> None:
-    blocked = _text(_syn(1), _syn(2), _syn_ack(3, src="10.9.9.9"), _syn_ack(4, sport=853))
-    control = _text(_syn(1), _syn_ack(2, src="10.9.9.9"))
-    assert check_l9b(parse_tcp(blocked), parse_tcp(_text(_syn(1), _syn_ack(2))), DOH_IP, 443).outcome is Outcome.PASS
-    # A SYN-ACK from some other address does not count as the control handshake.
-    assert check_l9b(parse_tcp(blocked), parse_tcp(control), DOH_IP, 443).outcome is Outcome.INCONCLUSIVE
-
-
-def test_t056_l9b_ignores_syn_to_other_port() -> None:
-    blocked = _text(_syn(1, dport=853), _syn(2, dport=853), _syn(3))
-    control = _text(_syn(1), _syn_ack(2))
-    assert check_l9b(parse_tcp(blocked), parse_tcp(control), DOH_IP, 443).outcome is Outcome.INCONCLUSIVE
+def test_t056_l9b_control_may_hold_several_flows_if_one_completes() -> None:
+    control = _text(_syn(1, sport=51001), _syn(2), _syn_ack(3), _ack(4))
+    assert _l9b("", control).outcome is Outcome.PASS
 
 
 # --------------------------------------------------------------------------- CLI
@@ -990,7 +1006,7 @@ def test_t056_main_l1_l8_l9a_l9b_exit_codes(capsys: pytest.CaptureFixture[str]) 
             "dns": loopback_blocked("blocked.example"),
             "arp": arp_exchange(),
             "blocked": _text(_syn(1), _syn(2)),
-            "control": _text(_syn(1), _syn_ack(2)),
+            "control": _good_control(),
         }
     )
     assert main(["l1", "--loopback", "dns", "--name", "blocked.example"], runner=runner) == 0

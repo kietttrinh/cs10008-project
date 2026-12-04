@@ -24,8 +24,12 @@
 #
 # Usage examples (Windows PowerShell 5.1, run from a normal prompt):
 #   .\lab_traffic.ps1 -Lab L1
-#   .\lab_traffic.ps1 -Lab L8 -GatewayIp 192.168.1.1
+#   .\lab_traffic.ps1 -Lab L8 -GatewayIp 192.168.1.1 -InterfaceIndex 12
 #   .\lab_traffic.ps1 -Lab L9b-blocked -DohIp 1.1.1.1
+#
+# Order for L8 (the one lab with a manual step): start the capture FIRST, then remove the gateway
+# neighbour entry in an elevated window, then press Enter here. The capture must already be
+# running when the entry is removed, otherwise the ARP request is sent before anyone listens.
 #
 # Owner: SV-Client - Task: T-056
 
@@ -54,6 +58,11 @@ param(
 
     # Gateway IPv4 address, required for L8 only. Find it with: Get-NetRoute -DestinationPrefix 0.0.0.0/0
     [string]$GatewayIp = '',
+
+    # Interface index of the adapter that holds the gateway route, optional for L8. It is only
+    # used to print the exact removal command; the script never removes anything itself.
+    [ValidateRange(0, 2147483647)]
+    [int]$InterfaceIndex = 0,
 
     # DoH server address, required for L9b-blocked and L9b-control. Must be in $DohAllowedIps below.
     [string]$DohIp = ''
@@ -137,20 +146,29 @@ function Invoke-Lab2 {
 }
 
 function Invoke-Lab3 {
-    # SafeSearch: the proxy should answer with a CNAME to the SafeSearch target.
+    # SafeSearch: the proxy should answer with a CNAME to the SafeSearch target. Only the A
+    # query is sent, so the capture holds exactly one query for the name and the answer sheet
+    # can point at it.
     # We do NOT flush the Windows resolver cache here (that needs admin rights). For a
     # known cache state the guide asks the owner to restart the OGK proxy before this lab.
     Send-DnsQuery -Name $GoogleName -Type 'A'
-    Send-DnsQuery -Name $GoogleName -Type 'AAAA'
 }
 
 function Invoke-Lab8 {
     # ARP: Windows asks "who has the gateway?" only when it has no neighbour entry for it.
-    # Removing that entry needs admin rights, so this script only PRINTS the commands and
-    # never removes anything itself.
-    Write-Output 'Before this lab, run these in an ELEVATED PowerShell window (once, then start the capture):'
-    Write-Output ('  Remove-NetNeighbor -IPAddress {0} -Confirm:$false' -f $GatewayIp)
+    # Removing that entry needs admin rights, so this script only PRINTS the command and never
+    # removes anything itself. The capture must be running BEFORE the entry is removed.
+    Write-Output 'Step 1: start the capture now (in another window), then continue.'
+    Write-Output 'Step 2: in an ELEVATED PowerShell window run:'
+    if ($InterfaceIndex -gt 0) {
+        Write-Output ('  Remove-NetNeighbor -IPAddress {0} -InterfaceIndex {1} -Confirm:$false' -f $GatewayIp, $InterfaceIndex)
+    } else {
+        Write-Output ('  Remove-NetNeighbor -IPAddress {0} -InterfaceIndex <idx> -Confirm:$false' -f $GatewayIp)
+        Write-Output '  Take <idx> from: Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1'
+        Write-Output '  (the InterfaceIndex column of that line), or pass -InterfaceIndex to this script.'
+    }
     Write-Output ('  (or: arp -d {0})' -f $GatewayIp)
+    Read-Host 'Press Enter when the entry is removed' | Out-Null
     Write-Output ("About to send: one ICMP echo to the gateway {0}" -f $GatewayIp)
     # One echo is enough to make Windows resolve the gateway MAC address with ARP.
     $reached = Test-Connection -ComputerName $GatewayIp -Count 1 -Quiet -ErrorAction SilentlyContinue
@@ -165,7 +183,9 @@ function Invoke-Lab9a {
 function Invoke-Lab9b {
     # Firewall layer: --resolve pins the host name to the listed IP, so the DNS proxy is
     # skipped and only the firewall rule can stop the connection. The same command is run
-    # for the blocked run and the control run; only the firewall state differs.
+    # for the blocked run and the control run; only the firewall state differs. A Windows
+    # outbound firewall block is applied when curl calls connect(), so the blocked run may put
+    # NO packet on the wire at all: the curl exit code is the evidence to write down.
     # '--disable' must stay the first argument: curl only skips a user .curlrc if it comes first.
     # '--noproxy *' stops a proxy environment variable from redirecting the connection, so the
     # SYN packets really go to the pinned address and only the firewall can stop them.
@@ -184,6 +204,7 @@ function Invoke-Lab9b {
     $output = & curl.exe @curlArgs 2>&1
     $curlExit = $LASTEXITCODE
     Write-Output ("  Result: curl.exe exit code {0} (0 = request completed, 28 = timeout, 7 = refused)" -f $curlExit)
+    Write-Output 'Write this exit code down: in the blocked run a non-zero code that appears at once means the host firewall refused the connection; the control run must print 0.'
     if ($curlExit -eq 0) {
         Write-Output ("  Reply bytes received: {0}" -f (($output | Out-String).Length))
     }

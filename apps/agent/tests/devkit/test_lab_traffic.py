@@ -25,7 +25,8 @@ EXPECTED_LABS = {"L1", "L2", "L3", "L8", "L9a", "L9b-blocked", "L9b-control"}
 # Names that are not network targets: the curl program file name.
 PROGRAM_NAMES = {"curl.exe"}
 # Reserved or fixed names the script may mention besides the DoH data.
-FIXED_ALLOWED = {"example.com", "www.google.com", "127.0.0.1", "localhost"}
+# 0.0.0.0 appears only inside the printed route-lookup hint `0.0.0.0/0` (the default route prefix).
+FIXED_ALLOWED = {"example.com", "www.google.com", "127.0.0.1", "localhost", "0.0.0.0"}
 
 _IPV4 = re.compile(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){3}(?![\w.]*\w)")
 _IPV6 = re.compile(
@@ -154,3 +155,58 @@ def test_t056_l9b_curl_ignores_user_config_and_proxy_variables() -> None:
     args = block.group(1)
     assert re.match(r"\s*'--disable'", args), "'--disable' must be the first curl argument"
     assert re.search(r"'--noproxy',\s*'\*'", args)
+
+
+def _function_body(code: str, name: str) -> str:
+    """Text of one PowerShell function (from its header to the next top-level function or section)."""
+    match = re.search(rf"function {re.escape(name)} \{{(.*?)\n\}}\n", code, flags=re.DOTALL)
+    assert match is not None, f"function {name} not found"
+    return match.group(1)
+
+
+def test_t056_l3_sends_only_the_a_query() -> None:
+    # The lab answer sheet pins ONE query for www.google.com, so the script must not add an AAAA one.
+    body = _function_body(_code(), "Invoke-Lab3")
+    calls = re.findall(r"Send-DnsQuery[^\r\n]*", body)
+    assert len(calls) == 1, calls
+    assert "-Type 'A'" in calls[0]
+    assert "AAAA" not in body
+
+
+def test_t056_l8_prints_capture_first_then_removal_then_waits_before_the_echo() -> None:
+    body = _function_body(_code(), "Invoke-Lab8")
+    order = [
+        body.index("start the capture"),
+        body.index("Remove-NetNeighbor"),
+        body.index("Read-Host 'Press Enter when the entry is removed'"),
+        body.index("Test-Connection"),
+    ]
+    assert order == sorted(order), order
+    # The owner must be told where to find the interface index when -InterfaceIndex is not given.
+    assert "Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1" in body
+
+
+def test_t056_l8_has_an_optional_interface_index_and_never_removes_entries_itself() -> None:
+    code = _code()
+    assert re.search(r"\[int\]\$InterfaceIndex", code), "L8 needs an optional [int]$InterfaceIndex parameter"
+    assert "-InterfaceIndex" in _function_body(code, "Invoke-Lab8")
+    for line in code.splitlines():
+        if "Remove-NetNeighbor" in line or "arp -d" in line:
+            assert "Write-Output" in line, f"the script must only print removal commands: {line.strip()}"
+
+
+def test_t056_header_says_start_the_capture_before_removing_the_neighbour_entry() -> None:
+    header = SCRIPT.read_text(encoding="utf-8").split("[CmdletBinding()]")[0]
+    assert "then start the capture" not in header
+    body = _function_body(SCRIPT.read_text(encoding="utf-8"), "Invoke-Lab8")
+    assert "once, then start the capture" not in body
+
+
+def test_t056_l9b_tells_the_owner_to_write_down_the_curl_exit_code() -> None:
+    body = _function_body(_code(), "Invoke-Lab9b")
+    sentence = (
+        "Write this exit code down: in the blocked run a non-zero code that appears at once means "
+        "the host firewall refused the connection; the control run must print 0."
+    )
+    assert sentence in body
+    assert body.index("exit code {0}") < body.index(sentence)
