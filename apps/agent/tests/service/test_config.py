@@ -296,3 +296,16 @@ def test_t064_config_server_must_be_ip_literal(tmp_path: Path) -> None:
         assert bad.strip() == "" or bad not in str(err)
     text = 'dot_mode = "strict"\ndot_server = 192\n' + pin
     assert _bad_value_for(tmp_path, text).code == "config_bad_value"
+
+
+def test_t064_config_accepts_link_local_ipv6_with_numeric_zone(tmp_path: Path) -> None:
+    # The adapter pass keeps the zone of a link-local resolver (for example "fe80::53%12"), so the
+    # setting must be able to name exactly that endpoint. Only a numeric Windows interface index is allowed.
+    path = tmp_path / "config.toml"
+    path.write_text(
+        f'dot_mode = "strict"\ndot_server = "FE80::53%12"\ndot_pin_sha256 = ["{PIN_A_HEX}"]\n', encoding="utf-8"
+    )
+    assert load_config(path).dot_server == "fe80::53%12"
+    for bad in ("fe80::53%", "fe80::53%abc", "fe80::53%12345678901", "192.0.2.53%1", "2001:db8::1%1%2"):
+        text = f'dot_mode = "strict"\ndot_server = "{bad}"\ndot_pin_sha256 = ["{PIN_A_HEX}"]\n'
+        assert _bad_value_for(tmp_path, text).code == "config_bad_value"

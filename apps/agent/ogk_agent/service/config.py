@@ -49,6 +49,7 @@ _DOT_MODES: tuple[DotMode, ...] = ("off", "opportunistic", "strict")
 # avoids `bytes.fromhex` quirks (it silently accepts spaces between bytes).
 _PIN_HEX_RE = re.compile(r"[0-9a-fA-F]{64}")
 _PIN_BYTES = 32
+_ZONE_RE = re.compile(r"[0-9]{1,10}")  # a Windows interface index; names like "eth0" are not used on Windows
 _MAX_PINS = 2  # one current key plus one spare so the resolver's key can be rotated
 
 
@@ -237,14 +238,22 @@ def _validate_dot_server(value: object) -> str | None:
     """Accept only an IPv4/IPv6 literal. Host names are refused: DoT here has no name-based SNI."""
     if value is None:
         return None
-    if not isinstance(value, str) or "%" in value:  # "%" would be an IPv6 scope id such as fe80::1%eth0
+    if not isinstance(value, str):
+        raise ConfigError("config_bad_value")
+    # A link-local IPv6 resolver keeps its zone ("fe80::53%12", the Windows interface index) in the adapter
+    # list, so the setting must be able to name it. Split the zone off, check it on its own, then re-attach it.
+    address, sep, zone = value.partition("%")
+    if sep and not _ZONE_RE.fullmatch(zone):
         raise ConfigError("config_bad_value")
     try:
         # `ip_address` rejects spaces, ports and host names; `str()` gives the canonical spelling
         # so later comparisons with the resolver list do not depend on how the parent typed it.
-        return str(ipaddress.ip_address(value))
+        parsed = ipaddress.ip_address(address)
     except ValueError:
         raise ConfigError("config_bad_value") from None
+    if sep and parsed.version != 6:  # only IPv6 has zones
+        raise ConfigError("config_bad_value")
+    return f"{parsed}%{zone}" if sep else str(parsed)
 
 
 def _validate_dot_pins(value: object) -> tuple[bytes, ...]:
