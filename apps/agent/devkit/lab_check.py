@@ -80,6 +80,7 @@ BLOCK_TTL = 60
 DNS_PORT = 53
 LOOPBACK = "127.0.0.1"
 BROADCAST_MAC = "ff:ff:ff:ff:ff:ff"
+UNSPECIFIED_IPV4 = "0.0.0.0"  # noqa: S104 - an ARP "no address yet" marker, nothing is bound
 TSHARK_TIMEOUT_SEC = 60
 WINDOWS_TSHARK = Path("C:/Program Files/Wireshark/tshark.exe")
 
@@ -615,50 +616,71 @@ def check_l3(loopback: Sequence[DnsRow], upstream: Sequence[DnsRow], name: str, 
     return _l3_upstream(upstream, name, target)
 
 
-def _find_arp_pair(rows: Sequence[ArpRow], gateway_ip: str) -> tuple[ArpRow, ArpRow] | None:
-    """Find a broadcast request for the gateway followed by a reply for that requester (MAC and IP)."""
-    for req in _gateway_requests(rows, gateway_ip):
-        for reply in _gateway_replies(rows, gateway_ip, req):
-            if reply.dst_mac == req.src_mac and reply.dst_ip == req.src_ip:
-                return req, reply
-    return None
+def _candidate_requests(rows: Sequence[ArpRow], gateway_ip: str, client_ip: str | None) -> list[ArpRow]:
+    """Who-has requests for the gateway that a real client could have sent.
 
-
-def _gateway_requests(rows: Sequence[ArpRow], gateway_ip: str) -> list[ArpRow]:
-    """Broadcast who-has requests for the gateway."""
-    return [r for r in rows if r.opcode == 1 and r.dst_ip == gateway_ip and r.eth_dst == BROADCAST_MAC]
+    A gratuitous request (sender is the gateway itself) or an ARP probe (sender 0.0.0.0) asks
+    nothing of the gateway, so neither counts. With `client_ip`, only that host's requests do.
+    """
+    return [
+        r
+        for r in rows
+        if r.opcode == 1
+        and r.dst_ip == gateway_ip
+        and r.src_ip not in {gateway_ip, UNSPECIFIED_IPV4}
+        and (client_ip is None or r.src_ip == client_ip)
+    ]
 
 
 def _gateway_replies(rows: Sequence[ArpRow], gateway_ip: str, request: ArpRow) -> list[ArpRow]:
-    """Replies from the gateway that come after `request`, whoever they are addressed to."""
-    return [r for r in rows if r.opcode == 2 and r.src_ip == gateway_ip and r.frame > request.frame]
+    """Replies from the gateway after `request`, leaving out gratuitous ones (target is the gateway or 0.0.0.0)."""
+    return [
+        r
+        for r in rows
+        if r.opcode == 2
+        and r.src_ip == gateway_ip
+        and r.frame > request.frame
+        and r.dst_ip not in {gateway_ip, UNSPECIFIED_IPV4}
+    ]
 
 
-def check_l8(rows: Sequence[ArpRow], gateway_ip: str) -> Check:
-    """L8: a broadcast who-has for the gateway, then the gateway's reply to that requester.
+def _is_good_reply(reply: ArpRow, request: ArpRow) -> bool:
+    """A unicast reply to the requester: Ethernet destination, target MAC and target IP all match."""
+    return reply.eth_dst == request.src_mac and reply.dst_mac == request.src_mac and reply.dst_ip == request.src_ip
 
-    The reply must go to the requester's MAC and IP. Other ARP traffic is ignored. A missing
-    request or reply is INCONCLUSIVE; a gateway reply addressed to someone else, or a request that
-    is not a broadcast, contradicts the lab and fails.
+
+def _is_addressed_to(reply: ArpRow, request: ArpRow) -> bool:
+    """Does the reply point at the requester by IP, target MAC or Ethernet destination?"""
+    return request.src_ip == reply.dst_ip or request.src_mac in {reply.dst_mac, reply.eth_dst}
+
+
+def check_l8(rows: Sequence[ArpRow], gateway_ip: str, client_ip: str | None = None) -> Check:
+    """L8: a broadcast who-has for the gateway, then the gateway's unicast reply to that requester.
+
+    Pass `client_ip` to accept only that host's request and reply. Other ARP traffic, gratuitous
+    ARP and probes are ignored. A missing request or reply (including someone else's reply) is
+    INCONCLUSIVE. FAIL is for a reply that answers our request but is wrongly addressed (wrong
+    MAC, wrong IP, or an Ethernet destination that is not the requester), and for a request that
+    is not a broadcast.
 
     Owner: SV-Client · Task: T-056
     """
     if not rows:
         return Check("l8", Outcome.INCONCLUSIVE, "capture has no ARP packets")
-    found = _find_arp_pair(rows, gateway_ip)
-    if found is not None:
-        req, reply = found
-        detail = f"request frame {req.frame} (broadcast), reply frame {reply.frame} from {reply.src_mac}"
-        return Check("l8", Outcome.PASS, detail)
-    requests = _gateway_requests(rows, gateway_ip)
-    if any(_gateway_replies(rows, gateway_ip, req) for req in requests):
-        return Check(
-            "l8", Outcome.FAIL, f"gateway reply after the request is not addressed to the requester ({gateway_ip})"
-        )
-    unicast = [r for r in rows if r.opcode == 1 and r.dst_ip == gateway_ip]
-    if unicast and not requests:
+    candidates = _candidate_requests(rows, gateway_ip, client_ip)
+    broadcasts = [r for r in candidates if r.eth_dst == BROADCAST_MAC]
+    wrong = False
+    for req in broadcasts:
+        for reply in _gateway_replies(rows, gateway_ip, req):
+            if _is_good_reply(reply, req):
+                detail = f"request frame {req.frame} (broadcast), reply frame {reply.frame} from {reply.src_mac}"
+                return Check("l8", Outcome.PASS, detail)
+            wrong = wrong or _is_addressed_to(reply, req)
+    if wrong:
+        return Check("l8", Outcome.FAIL, "the gateway reply to the request is not a unicast reply to the requester")
+    if candidates and not broadcasts:
         return Check("l8", Outcome.FAIL, f"request for {gateway_ip} is not a broadcast (neighbour entry not cleared?)")
-    return Check("l8", Outcome.INCONCLUSIVE, f"no broadcast request with a reply for {gateway_ip}")
+    return Check("l8", Outcome.INCONCLUSIVE, f"no broadcast request with its own reply for {gateway_ip}")
 
 
 def _sinkhole_problems(exchange: Exchange, host: str) -> list[str]:
@@ -715,36 +737,38 @@ def _complete_handshake(rows: Sequence[TcpRow], ip: str, port: int) -> bool:
     return False
 
 
-def _blocked_side(blocked: Sequence[TcpRow], ip: str, port: int) -> str:
-    """Describe the blocked run for the verdict: no packets at all, or SYNs nobody answered."""
-    syns = [r for r in blocked if r.syn and not r.ack and r.dst == ip and r.dport == port]
-    if not syns:
-        return "0 packets: blocked by the host before the wire"
-    return f"{len(syns)} unanswered SYN (no SYN-ACK came back)"
+def _packets_for(rows: Sequence[TcpRow], ip: str, port: int) -> list[TcpRow]:
+    """Every packet to or from ip:port, whatever its flags."""
+    return [r for r in rows if (r.dst, r.dport) == (ip, port) or (r.src, r.sport) == (ip, port)]
 
 
-def check_l9b(blocked: Sequence[TcpRow], control: Sequence[TcpRow], ip: str, port: int) -> Check:
-    """L9b: the blocked run has no SYN-ACK from ip:port; the control run completes a handshake.
+def check_l9b(
+    blocked: Sequence[TcpRow], control: Sequence[TcpRow], ip: str, port: int, blocked_curl_exit: int
+) -> Check:
+    """L9b: nothing for ip:port in the blocked capture and curl failed; the control run completes.
 
     A Windows Defender Firewall outbound block is enforced when the program calls connect(), so
-    the blocked run may show NO packet at all, or SYNs that nobody answers. Both are fine. What
-    makes the result trustworthy is the control run on the same adapter: a complete handshake
-    (SYN, SYN-ACK to the same flow, ACK) proves the capture can see this traffic. A SYN-ACK in the
-    blocked run means the connection was allowed (the address list may be stale; see the L9b notes in the lab guide).
+    the blocked run must put NO packet for ip:port on the wire. Any packet to or from it, in any
+    direction, means the connection was not stopped on the host and fails (a SYN-ACK adds the hint
+    that the address list may be stale; see the L9b notes in the lab guide). A curl exit code of 0 also fails. The
+    control run on the same adapter must show a complete handshake (SYN, SYN-ACK to the same flow,
+    ACK): it proves the capture can see this traffic, so an empty blocked capture means something.
 
     Owner: SV-Client · Task: T-056
     """
     target = f"{ip}:{port}"
-    if _syn_acks(blocked, ip, port):
-        detail = (
-            f"{target} is not covered by the firewall rules: the connection was allowed "
-            "(the address list may be stale, see the L9b notes in the lab guide)"
-        )
+    seen = _packets_for(blocked, ip, port)
+    if seen:
+        detail = f"traffic to/from {target} was seen in the blocked run: the connection was not stopped on the host"
+        if _syn_acks(blocked, ip, port):
+            detail += f"; {target} is not covered by the firewall rules (the list may be stale, see the L9b notes)"
         return Check("l9b", Outcome.FAIL, detail)
+    if blocked_curl_exit == 0:
+        return Check("l9b", Outcome.FAIL, f"curl exit 0: the request to {target} succeeded, so it was not blocked")
     if not _complete_handshake(control, ip, port):
         detail = f"control capture has no complete handshake (SYN, SYN-ACK, ACK of one flow) with {target}"
         return Check("l9b", Outcome.INCONCLUSIVE, detail)
-    return Check("l9b", Outcome.PASS, f"{target} blocked ({_blocked_side(blocked, ip, port)}); control handshake works")
+    return Check("l9b", Outcome.PASS, f"curl exit {blocked_curl_exit}, no packet for {target}, control handshake works")
 
 
 # --------------------------------------------------------------------------- tshark runner
@@ -826,6 +850,7 @@ def _parser() -> argparse.ArgumentParser:
     l8 = sub.add_parser("l8", help="ARP request and reply for the gateway")
     l8.add_argument("--capture", required=True)
     l8.add_argument("--gateway", required=True)
+    l8.add_argument("--client-ip", default=None, help="only accept this host's request and reply")
     l9a = sub.add_parser("l9a", help="DoH host sinkholed at the DNS layer")
     l9a.add_argument("--loopback", required=True)
     l9a.add_argument("--host", required=True)
@@ -834,6 +859,9 @@ def _parser() -> argparse.ArgumentParser:
     l9b.add_argument("--control", required=True)
     l9b.add_argument("--ip", required=True)
     l9b.add_argument("--port", type=int, default=443)
+    l9b.add_argument(
+        "--blocked-curl-exit", type=int, required=True, help="curl exit code of the blocked run (write it down)"
+    )
     return p
 
 
@@ -841,13 +869,13 @@ def _run_lab(args: argparse.Namespace, runner: Runner) -> Check:
     """Read the needed captures through `runner` and run the chosen lab check."""
     if args.lab == "l8":
         res = runner(args.capture, ARP_FIELDS)
-        return _failed_run(res) or check_l8(parse_arp(res.text), args.gateway)
+        return _failed_run(res) or check_l8(parse_arp(res.text), args.gateway, args.client_ip)
     if args.lab == "l9b":
         blocked, control = runner(args.blocked, TCP_FIELDS), runner(args.control, TCP_FIELDS)
         return (
             _failed_run(blocked)
             or _failed_run(control)
-            or check_l9b(parse_tcp(blocked.text), parse_tcp(control.text), args.ip, args.port)
+            or check_l9b(parse_tcp(blocked.text), parse_tcp(control.text), args.ip, args.port, args.blocked_curl_exit)
         )
     loop = runner(args.loopback, DNS_FIELDS)
     up = runner(args.upstream, DNS_FIELDS) if hasattr(args, "upstream") else RunResult()

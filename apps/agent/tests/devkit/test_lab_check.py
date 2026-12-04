@@ -798,6 +798,90 @@ def test_t056_l8_request_without_reply_and_empty_capture_are_inconclusive() -> N
     assert check_l8(parse_arp(""), GATEWAY).outcome is Outcome.INCONCLUSIVE
 
 
+def test_t056_l8_fails_when_the_reply_is_not_unicast_to_the_requester() -> None:
+    for reply_eth_dst in (BROADCAST, "aa:bb:cc:de:ad:00"):
+        text = _text(
+            arp_row(10, BROADCAST, 1, CLIENT_IP, CLIENT_MAC, GATEWAY, "00:00:00:00:00:00"),
+            arp_row(11, reply_eth_dst, 2, GATEWAY, GATEWAY_MAC, CLIENT_IP, CLIENT_MAC),
+        )
+        assert check_l8(parse_arp(text), GATEWAY).outcome is Outcome.FAIL
+
+
+OTHER_IP = "192.168.1.77"
+OTHER_MAC = "aa:00:00:00:00:77"
+
+
+def _l8_client(rows: str) -> Check:
+    return check_l8(parse_arp(rows), GATEWAY, client_ip=CLIENT_IP)
+
+
+def test_t056_l8_client_ip_passes_for_the_clients_own_exchange() -> None:
+    assert _l8_client(arp_exchange()).outcome is Outcome.PASS
+
+
+def test_t056_l8_client_ip_ignores_an_exchange_of_another_host() -> None:
+    other = _text(
+        arp_row(10, BROADCAST, 1, OTHER_IP, OTHER_MAC, GATEWAY, "00:00:00:00:00:00"),
+        arp_row(11, OTHER_MAC, 2, GATEWAY, GATEWAY_MAC, OTHER_IP, OTHER_MAC),
+    )
+    assert check_l8(parse_arp(other), GATEWAY).outcome is Outcome.PASS  # without --client-ip it matches
+    assert _l8_client(other).outcome is Outcome.INCONCLUSIVE
+
+
+def test_t056_l8_client_ip_request_without_its_own_reply_is_inconclusive() -> None:
+    # The gateway answered another host after our request: that proves nothing about our request.
+    text = _text(
+        arp_row(10, BROADCAST, 1, CLIENT_IP, CLIENT_MAC, GATEWAY, "00:00:00:00:00:00"),
+        arp_row(11, OTHER_MAC, 2, GATEWAY, GATEWAY_MAC, OTHER_IP, OTHER_MAC),
+    )
+    assert _l8_client(text).outcome is Outcome.INCONCLUSIVE
+    # Someone else's reply is not a wrong reply to us, with or without --client-ip.
+    assert check_l8(parse_arp(text), GATEWAY).outcome is Outcome.INCONCLUSIVE
+
+
+def test_t056_l8_gratuitous_arp_from_the_gateway_alone_does_not_pass() -> None:
+    # A gratuitous request/reply names the gateway as both sender and target: nobody asked.
+    gratuitous = _text(
+        arp_row(10, BROADCAST, 1, GATEWAY, GATEWAY_MAC, GATEWAY, "00:00:00:00:00:00"),
+        arp_row(11, BROADCAST, 2, GATEWAY, GATEWAY_MAC, GATEWAY, GATEWAY_MAC),
+    )
+    assert check_l8(parse_arp(gratuitous), GATEWAY).outcome is Outcome.INCONCLUSIVE
+    assert _l8_client(gratuitous).outcome is Outcome.INCONCLUSIVE
+
+
+def test_t056_l8_a_gratuitous_reply_cannot_answer_a_request() -> None:
+    request = arp_row(10, BROADCAST, 1, CLIENT_IP, CLIENT_MAC, GATEWAY, "00:00:00:00:00:00")
+    gratuitous_reply = arp_row(11, CLIENT_MAC, 2, GATEWAY, GATEWAY_MAC, GATEWAY, CLIENT_MAC)
+    assert check_l8(parse_arp(_text(request, gratuitous_reply)), GATEWAY).outcome is Outcome.INCONCLUSIVE
+
+
+def test_t056_l8_an_arp_probe_with_sender_0_0_0_0_is_not_a_request_or_a_reply_target() -> None:
+    probe = arp_row(10, BROADCAST, 1, "0.0.0.0", CLIENT_MAC, GATEWAY, "00:00:00:00:00:00")
+    reply = arp_row(11, CLIENT_MAC, 2, GATEWAY, GATEWAY_MAC, "0.0.0.0", CLIENT_MAC)
+    assert check_l8(parse_arp(_text(probe, reply)), GATEWAY).outcome is Outcome.INCONCLUSIVE
+
+
+def test_t056_l8_client_ip_fails_when_the_reply_to_the_client_is_wrong() -> None:
+    wrong_mac = _text(
+        arp_row(10, BROADCAST, 1, CLIENT_IP, CLIENT_MAC, GATEWAY, "00:00:00:00:00:00"),
+        arp_row(11, CLIENT_MAC, 2, GATEWAY, GATEWAY_MAC, CLIENT_IP, "aa:bb:cc:de:ad:00"),
+    )
+    assert _l8_client(wrong_mac).outcome is Outcome.FAIL
+    broadcast_reply = _text(
+        arp_row(10, BROADCAST, 1, CLIENT_IP, CLIENT_MAC, GATEWAY, "00:00:00:00:00:00"),
+        arp_row(11, BROADCAST, 2, GATEWAY, GATEWAY_MAC, CLIENT_IP, CLIENT_MAC),
+    )
+    assert _l8_client(broadcast_reply).outcome is Outcome.FAIL
+
+
+def test_t056_l8_client_ip_fails_when_the_clients_request_is_not_a_broadcast() -> None:
+    text = _text(
+        arp_row(10, GATEWAY_MAC, 1, CLIENT_IP, CLIENT_MAC, GATEWAY, "00:00:00:00:00:00"),
+        arp_row(11, CLIENT_MAC, 2, GATEWAY, GATEWAY_MAC, CLIENT_IP, CLIENT_MAC),
+    )
+    assert _l8_client(text).outcome is Outcome.FAIL
+
+
 # --------------------------------------------------------------------------- L9a
 
 HOST = "cloudflare-dns.com"
@@ -889,31 +973,39 @@ def _good_control() -> str:
     return _text(_syn(1), _syn_ack(2), _ack(3))
 
 
-def _l9b(blocked: str, control: str) -> Check:
-    return check_l9b(parse_tcp(blocked), parse_tcp(control), DOH_IP, 443)
+def _l9b(blocked: str, control: str, curl_exit: int = 7) -> Check:
+    return check_l9b(parse_tcp(blocked), parse_tcp(control), DOH_IP, 443, curl_exit)
 
 
-def test_t056_l9b_passes_when_the_blocked_run_never_reaches_the_wire() -> None:
-    # An outbound host-firewall block stops connect() before any SYN is sent: zero packets is the
-    # expected blocked capture, and it only counts together with a control that proves the capture
-    # point sees this traffic.
-    check = _l9b("", _good_control())
+def test_t056_l9b_passes_when_nothing_reached_the_wire_and_curl_failed() -> None:
+    # An outbound host-firewall block stops connect() before any SYN is sent: zero packets for
+    # ip:port plus a non-zero curl exit code is the expected blocked run. It only counts together
+    # with a control that proves the capture point sees this traffic.
+    check = _l9b("", _good_control(), curl_exit=7)
     assert check.outcome is Outcome.PASS
-    assert "0 packets" in check.detail
+    assert f"curl exit 7, no packet for {DOH_IP}:443, control handshake works" in check.detail
     unrelated = _text(tcp_row(1, CLIENT_IP, "10.9.9.9", 51000, 443, 1, 0), _syn(2, dport=853))
     assert _l9b(unrelated, _good_control()).outcome is Outcome.PASS
 
 
-def test_t056_l9b_passes_with_unanswered_syns_in_the_blocked_run() -> None:
-    one = _l9b(_text(_syn(1)), _good_control())
-    assert one.outcome is Outcome.PASS
-    assert "1 unanswered SYN" in one.detail
-    several = _l9b(_text(_syn(1), _syn(2), _syn(3)), _good_control())
-    assert several.outcome is Outcome.PASS
-    assert "3 unanswered SYN" in several.detail
+@pytest.mark.parametrize(
+    "packet",
+    [
+        _syn(1),  # a SYN left the host: the block did not stop it there
+        _text(_syn(1), _syn(2), _syn(3)),  # retries are still traffic
+        _syn_ack(2),  # a SYN-ACK came back
+        tcp_row(1, CLIENT_IP, DOH_IP, 51000, 443, 0, 1),  # an ACK-only packet to ip:port
+        tcp_row(1, DOH_IP, CLIENT_IP, 443, 51000, 0, 0),  # a packet from ip:port with no flags set
+    ],
+)
+def test_t056_l9b_fails_when_any_packet_for_the_address_was_seen_in_the_blocked_run(packet: str) -> None:
+    check = _l9b(packet + "\n", _good_control())
+    assert check.outcome is Outcome.FAIL
+    assert f"traffic to/from {DOH_IP}:443 was seen in the blocked run" in check.detail
+    assert "not stopped on the host" in check.detail
 
 
-def test_t056_l9b_fails_when_blocked_capture_contains_a_syn_ack() -> None:
+def test_t056_l9b_a_syn_ack_in_the_blocked_run_keeps_the_stale_list_hint() -> None:
     check = _l9b(_text(_syn(1), _syn_ack(2)), _good_control())
     assert check.outcome is Outcome.FAIL
     assert "not covered" in check.detail
@@ -922,15 +1014,21 @@ def test_t056_l9b_fails_when_blocked_capture_contains_a_syn_ack() -> None:
     assert _l9b(_text(_syn_ack(2)), _good_control()).outcome is Outcome.FAIL
 
 
-def test_t056_l9b_ignores_syn_ack_from_other_address_or_port_in_the_blocked_run() -> None:
-    blocked = _text(_syn(1), _syn_ack(3, src="10.9.9.9"), _syn_ack(4, sport=853))
+def test_t056_l9b_fails_when_curl_succeeded() -> None:
+    check = _l9b("", _good_control(), curl_exit=0)
+    assert check.outcome is Outcome.FAIL
+    assert "curl exit 0" in check.detail
+
+
+def test_t056_l9b_ignores_packets_for_other_addresses_or_ports_in_the_blocked_run() -> None:
+    blocked = _text(_syn_ack(3, src="10.9.9.9"), _syn_ack(4, sport=853), _syn(5, dst="10.9.9.9"))
     assert _l9b(blocked, _good_control()).outcome is Outcome.PASS
 
 
 def test_t056_l9b_empty_blocked_with_empty_control_is_inconclusive() -> None:
     # An empty blocked capture proves nothing unless the control shows the capture works.
     assert _l9b("", "").outcome is Outcome.INCONCLUSIVE
-    assert check_l9b([], [], DOH_IP, 443).outcome is Outcome.INCONCLUSIVE
+    assert check_l9b([], [], DOH_IP, 443, 7).outcome is Outcome.INCONCLUSIVE
 
 
 @pytest.mark.parametrize(
@@ -949,8 +1047,7 @@ def test_t056_l9b_empty_blocked_with_empty_control_is_inconclusive() -> None:
     ],
 )
 def test_t056_l9b_incomplete_control_handshake_is_inconclusive(control: str) -> None:
-    check = _l9b(_text(_syn(1)), control)
-    assert check.outcome is Outcome.INCONCLUSIVE
+    assert _l9b("", control).outcome is Outcome.INCONCLUSIVE
 
 
 def test_t056_l9b_control_may_hold_several_flows_if_one_completes() -> None:
@@ -1005,7 +1102,7 @@ def test_t056_main_l1_l8_l9a_l9b_exit_codes(capsys: pytest.CaptureFixture[str]) 
         {
             "dns": loopback_blocked("blocked.example"),
             "arp": arp_exchange(),
-            "blocked": _text(_syn(1), _syn(2)),
+            "blocked": "",
             "control": _good_control(),
         }
     )
@@ -1014,10 +1111,42 @@ def test_t056_main_l1_l8_l9a_l9b_exit_codes(capsys: pytest.CaptureFixture[str]) 
     assert main(["l8", "--capture", "arp", "--gateway", GATEWAY], runner=runner) == 0
     assert main(["l9a", "--loopback", "dns", "--host", "blocked.example"], runner=runner) == 0
     assert (
-        main(["l9b", "--blocked", "blocked", "--control", "control", "--ip", DOH_IP, "--port", "443"], runner=runner)
+        main(
+            [
+                "l9b",
+                "--blocked",
+                "blocked",
+                "--control",
+                "control",
+                "--ip",
+                DOH_IP,
+                "--port",
+                "443",
+                "--blocked-curl-exit",
+                "7",
+            ],
+            runner=runner,
+        )
         == 0
     )
     assert "PASS l9b" in capsys.readouterr().out
+
+
+def test_t056_main_l9b_needs_the_curl_exit_code_and_fails_on_exit_0() -> None:
+    runner = _fake_runner({"blocked": "", "control": _good_control()})
+    base = ["l9b", "--blocked", "blocked", "--control", "control", "--ip", DOH_IP]
+    with pytest.raises(SystemExit) as excinfo:
+        main(base, runner=runner)
+    assert excinfo.value.code == 2
+    assert main([*base, "--blocked-curl-exit", "0"], runner=runner) == 1
+    assert main([*base, "--blocked-curl-exit", "28"], runner=runner) == 0
+
+
+def test_t056_main_l8_accepts_client_ip() -> None:
+    runner = _fake_runner({"arp": arp_exchange()})
+    base = ["l8", "--capture", "arp", "--gateway", GATEWAY]
+    assert main([*base, "--client-ip", CLIENT_IP], runner=runner) == 0
+    assert main([*base, "--client-ip", "192.168.1.99"], runner=runner) == 2
 
 
 def test_t056_main_l2_accepts_repeated_name_options() -> None:

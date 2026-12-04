@@ -183,7 +183,14 @@ def test_t056_l8_prints_capture_first_then_removal_then_waits_before_the_echo() 
     ]
     assert order == sorted(order), order
     # The owner must be told where to find the interface index when -InterfaceIndex is not given.
-    assert "Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1" in body
+    # Windows picks the default route by route metric PLUS interface metric, so the hint sorts by both.
+    hint = (
+        "Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object { $_.RouteMetric + "
+        "(Get-NetIPInterface -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4).InterfaceMetric } "
+        "| Select-Object -First 1"
+    )
+    assert hint in body
+    assert "Sort-Object RouteMetric |" not in body
 
 
 def test_t056_l8_has_an_optional_interface_index_and_never_removes_entries_itself() -> None:

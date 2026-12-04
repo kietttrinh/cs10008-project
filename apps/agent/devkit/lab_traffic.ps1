@@ -164,7 +164,7 @@ function Invoke-Lab8 {
         Write-Output ('  Remove-NetNeighbor -IPAddress {0} -InterfaceIndex {1} -Confirm:$false' -f $GatewayIp, $InterfaceIndex)
     } else {
         Write-Output ('  Remove-NetNeighbor -IPAddress {0} -InterfaceIndex <idx> -Confirm:$false' -f $GatewayIp)
-        Write-Output '  Take <idx> from: Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1'
+        Write-Output '  Take <idx> from: Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object { $_.RouteMetric + (Get-NetIPInterface -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4).InterfaceMetric } | Select-Object -First 1'
         Write-Output '  (the InterfaceIndex column of that line), or pass -InterfaceIndex to this script.'
     }
     Write-Output ('  (or: arp -d {0})' -f $GatewayIp)
