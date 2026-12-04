@@ -43,8 +43,11 @@ DNS_FIELDS: tuple[str, ...] = (
     "dns.flags.recdesired",
     "dns.flags.recavail",
     "dns.flags.authoritative",
+    "dns.flags.rcode",
+    "dns.count.answers",
     "dns.qry.name",
     "dns.qry.type",
+    "dns.resp.name",
     "dns.resp.type",
     "dns.resp.ttl",
     "dns.a",
@@ -125,8 +128,22 @@ def render(checks: Sequence[Check]) -> str:
 
 
 @dataclass(frozen=True)
+class Record:
+    """One answer-section record: owner name, type, TTL and data (address or CNAME target)."""
+
+    owner: str
+    rtype: int
+    ttl: int
+    data: str
+
+
+@dataclass(frozen=True)
 class DnsRow:
-    """One DNS packet. Multi-valued answer cells become tuples, parallel by position."""
+    """One DNS packet.
+
+    `answers` holds only the answer-section records (never authority or additional ones). It is
+    None when the answer columns could not be lined up, and checks then refuse to decide.
+    """
 
     frame: int
     src: str
@@ -138,13 +155,10 @@ class DnsRow:
     rd: bool
     ra: bool
     aa: bool
+    rcode: int | None
     qname: str
     qtype: int | None
-    resp_types: tuple[int, ...]
-    resp_ttls: tuple[int, ...]
-    a: tuple[str, ...]
-    aaaa: tuple[str, ...]
-    cname: tuple[str, ...]
+    answers: tuple[Record, ...] | None
 
 
 @dataclass(frozen=True)
@@ -225,6 +239,54 @@ def _first_int(cell: str) -> int | None:
     return values[0] if values else None
 
 
+def _answer_records(c: Sequence[str], is_response: bool) -> tuple[Record, ...] | None:
+    """Build the answer-section records of one DNS row, or None if the columns do not line up.
+
+    tshark lists every record (answers, then authority, then additional) in `dns.resp.name`,
+    `dns.resp.type` and `dns.resp.ttl`, and the header cell `dns.count.answers` says how many of
+    them are answers. We keep only that many, which drops the OPT record (type 41, no TTL) and any
+    additional address. `dns.a`, `dns.aaaa` and `dns.cname` hold the data of the records of that
+    type in order, so the first records of each type among the answers take the first values.
+    """
+    if not is_response:
+        return ()
+    if not c[11].strip():
+        return None
+    count = int(c[11])
+    owners, types, ttls = _str_tuple(c[14]), _int_tuple(c[15]), _int_tuple(c[16])
+    if min(len(owners), len(types), len(ttls)) < count:
+        return None
+    data = {QTYPE_A: list(_str_tuple(c[17])), QTYPE_AAAA: list(_str_tuple(c[18])), QTYPE_CNAME: list(_str_tuple(c[19]))}
+    records: list[Record] = []
+    for i in range(count):
+        values = data.get(types[i])
+        if values is not None and not values:
+            return None  # the type says "address/target here" but the data column ran out
+        records.append(Record(owners[i], types[i], ttls[i], values.pop(0) if values else ""))
+    return tuple(records)
+
+
+def _dns_row(c: Sequence[str]) -> DnsRow:
+    """Convert one 20-cell line into a DnsRow (raises ValueError on a bad number)."""
+    qr = _flag(c[6])
+    return DnsRow(
+        frame=int(c[0]),
+        src=c[1].strip(),
+        dst=c[2].strip(),
+        sport=_opt_int(c[3]),
+        dport=_opt_int(c[4]),
+        dns_id=c[5].strip().lower(),
+        qr=qr,
+        rd=_flag(c[7]),
+        ra=_flag(c[8]),
+        aa=_flag(c[9]),
+        rcode=_opt_int(c[10]),
+        qname=c[12].split(",")[0].strip(),
+        qtype=_first_int(c[13]),
+        answers=_answer_records(c, qr),
+    )
+
+
 def parse_dns(text: str) -> list[DnsRow]:
     """Parse `DNS_FIELDS` rows. Malformed lines and packets that are not DNS are dropped."""
     rows: list[DnsRow] = []
@@ -232,27 +294,7 @@ def parse_dns(text: str) -> list[DnsRow]:
         if not c[5].strip():
             continue  # no dns.id: this packet is not DNS (tshark prints a blank row for it)
         try:
-            rows.append(
-                DnsRow(
-                    frame=int(c[0]),
-                    src=c[1].strip(),
-                    dst=c[2].strip(),
-                    sport=_opt_int(c[3]),
-                    dport=_opt_int(c[4]),
-                    dns_id=c[5].strip().lower(),
-                    qr=_flag(c[6]),
-                    rd=_flag(c[7]),
-                    ra=_flag(c[8]),
-                    aa=_flag(c[9]),
-                    qname=c[10].split(",")[0].strip(),
-                    qtype=_first_int(c[11]),
-                    resp_types=_int_tuple(c[12]),
-                    resp_ttls=_int_tuple(c[13]),
-                    a=_str_tuple(c[14]),
-                    aaaa=_str_tuple(c[15]),
-                    cname=_str_tuple(c[16]),
-                )
-            )
+            rows.append(_dns_row(c))
         except ValueError:
             continue
     return rows
@@ -329,9 +371,14 @@ def _is_unspecified(address: str) -> bool:
 
 
 def _is_match(query: DnsRow, response: DnsRow) -> bool:
-    """Does `query` belong to `response`? Same flow (endpoints swapped), ID, name and type."""
+    """Does `query` belong to `response`? Same UDP flow (endpoints swapped), ID, name and type.
+
+    Rows without UDP ports (DNS over TCP) never match: two blank ports must not look equal.
+    """
+    ports = (query.sport, query.dport, response.sport, response.dport)
     return (
-        not query.qr
+        None not in ports
+        and not query.qr
         and query.frame < response.frame
         and query.dns_id == response.dns_id
         and _same_name(query.qname, response.qname)
@@ -358,56 +405,88 @@ def pair_dns(rows: Sequence[DnsRow]) -> list[Exchange]:
     return exchanges
 
 
+def _on_loopback_53(exchange: Exchange) -> bool:
+    """True when both packets travel between 127.0.0.1 and the proxy port 53."""
+    q, r = exchange.query, exchange.response
+    ends = (q.src, q.dst, r.src, r.dst)
+    return all(e == LOOPBACK for e in ends) and q.dport == DNS_PORT and r.sport == DNS_PORT
+
+
 def _exchanges_for(rows: Sequence[DnsRow], name: str, qtype: int | None = None) -> list[Exchange]:
     """Paired exchanges whose question is `name` (and `qtype`, when given)."""
     return [e for e in pair_dns(rows) if _same_name(e.query.qname, name) and (qtype is None or e.query.qtype == qtype)]
 
 
-def _missing(check_name: str, rows: Sequence[object], what: str) -> Check:
-    """Verdict for "the wanted packet is absent": nothing parsed at all is INCONCLUSIVE."""
+def _loopback_exchanges(rows: Sequence[DnsRow], name: str, qtype: int | None = None) -> list[Exchange]:
+    """Like `_exchanges_for`, but only exchanges with the proxy on 127.0.0.1:53."""
+    return [e for e in _exchanges_for(rows, name, qtype) if _on_loopback_53(e)]
+
+
+def _no_evidence(check_name: str, rows: Sequence[object], what: str) -> Check:
+    """INCONCLUSIVE verdict for "the wanted packet is not in the capture".
+
+    Missing evidence is never a FAIL: FAIL is kept for a packet that contradicts the lab.
+    """
     if not rows:
         return Check(check_name, Outcome.INCONCLUSIVE, "capture has no usable rows (empty or unreadable)")
-    return Check(check_name, Outcome.FAIL, f"{what} not found")
+    return Check(check_name, Outcome.INCONCLUSIVE, f"{what} not found")
 
 
-def _record_pairs(response: DnsRow, qtype: int) -> list[tuple[str, int]] | None:
-    """Return (address, ttl) for each answer of `qtype`, using the TTLs of the SAME response.
+def _unparsable(response: DnsRow) -> bool:
+    """True when the answer records or the rcode could not be read reliably."""
+    return response.answers is None or response.rcode is None
 
-    `dns.resp.type` and `dns.resp.ttl` list every answer in order (CNAME included), while `dns.a`
-    lists only the A addresses, so we pick the TTLs whose type matches and zip them with the
-    addresses. Returns None when the counts do not line up (we refuse to guess).
+
+def _judge(
+    check_name: str,
+    exchanges: Sequence[Exchange],
+    problems_of: Callable[[Exchange], list[str]],
+    ok_detail: str,
+) -> Check:
+    """Combine one verdict from EVERY exchange: any problem fails, any unreadable one is unsure.
+
+    Why every exchange: if the proxy leaked a real address even once for this name, the lab must
+    not pass just because another reply was fine.
     """
-    addresses = response.a if qtype == QTYPE_A else response.aaaa
-    if len(response.resp_types) != len(response.resp_ttls):
-        return None
-    ttls = [t for kind, t in zip(response.resp_types, response.resp_ttls, strict=True) if kind == qtype]
-    if len(ttls) != len(addresses):
-        return None
-    return list(zip(addresses, ttls, strict=True))
-
-
-def _block_problems(exchange: Exchange, qtype: int) -> list[str]:
-    """List what is wrong with one exchange as an L1 blocked reply (empty list means all good)."""
-    q, r = exchange.query, exchange.response
     problems: list[str] = []
-    if not (q.src == LOOPBACK and q.dst == LOOPBACK and r.src == LOOPBACK and r.dst == LOOPBACK):
-        problems.append("not on 127.0.0.1")
-    if q.dport != DNS_PORT or r.sport != DNS_PORT:
-        problems.append("server port is not 53")
-    for ok, label in ((r.rd, "RD=0"), (r.ra, "RA=0")):
-        if not ok:
-            problems.append(label)
-    if r.aa:
-        problems.append("AA=1")
-    pairs = _record_pairs(r, qtype)
-    if not pairs:
-        problems.append("no usable answer records of the asked type")
-    else:
-        for address, ttl in pairs:
-            if not _is_unspecified(address):
-                problems.append(f"answer {address} is not the sinkhole address")
-            if ttl != BLOCK_TTL:
-                problems.append(f"TTL {ttl} is not {BLOCK_TTL}")
+    unreadable = False
+    for exchange in exchanges:
+        if _unparsable(exchange.response):
+            unreadable = True
+        else:
+            problems.extend(problems_of(exchange))
+    if problems:
+        return Check(check_name, Outcome.FAIL, "; ".join(problems))
+    if unreadable:
+        return Check(check_name, Outcome.INCONCLUSIVE, "answer records could not be lined up, not guessing")
+    return Check(check_name, Outcome.PASS, ok_detail)
+
+
+def _header_problems(response: DnsRow) -> list[str]:
+    """Problems with the response code only (NOERROR is required)."""
+    return [] if response.rcode == 0 else [f"rcode {response.rcode} is not NOERROR"]
+
+
+def _answers_of(response: DnsRow, rtype: int) -> list[Record]:
+    """The answer-section records of one type (additional records are never in `answers`)."""
+    return [r for r in response.answers or () if r.rtype == rtype]
+
+
+def _block_problems(exchange: Exchange, name: str, qtype: int) -> list[str]:
+    """List what is wrong with one exchange as an L1 blocked reply (empty list means all good)."""
+    r = exchange.response
+    problems = _header_problems(r)
+    problems += [label for ok, label in ((r.rd, "RD=0"), (r.ra, "RA=0"), (not r.aa, "AA=1")) if not ok]
+    records = _answers_of(r, qtype)
+    if not records:
+        problems.append("no answer record of the asked type")
+    for rec in records:
+        if not _same_name(rec.owner, name):
+            problems.append(f"answer owner {rec.owner} is not {name}")
+        if not _is_unspecified(rec.data):
+            problems.append(f"answer {rec.data} is not the sinkhole address")
+        if rec.ttl != BLOCK_TTL:
+            problems.append(f"TTL {rec.ttl} is not {BLOCK_TTL}")
     return problems
 
 
@@ -415,50 +494,59 @@ def _block_problems(exchange: Exchange, qtype: int) -> list[str]:
 
 
 def check_l1(rows: Sequence[DnsRow], name: str, qtype: int) -> Check:
-    """L1: `name` got a blocked reply on loopback (flags QR=1 RD=1 RA=1 AA=0, 0.0.0.0 or ::, TTL 60).
+    """L1: `name` got a blocked reply on 127.0.0.1:53 (QR=1 RD=1 RA=1 AA=0, NOERROR, TTL 60).
 
-    Every fact is read from the one response that is paired with the query for `name`, so an
-    unrelated TTL-60 record in another packet cannot make this pass.
+    Every fact is read from the answer section of the response that is paired with the query for
+    `name`, so an unrelated TTL-60 record in another packet, or an address in the additional
+    section, cannot make this pass. Every paired exchange for the name must be clean.
 
     Owner: SV-Client · Task: T-056
     """
-    exchanges = _exchanges_for(rows, name, qtype)
+    exchanges = _loopback_exchanges(rows, name, qtype)
     if not exchanges:
-        return _missing("l1", rows, f"a paired query/response for {name}")
-    attempts = [_block_problems(e, qtype) for e in exchanges]
-    if any(not p for p in attempts):
-        return Check("l1", Outcome.PASS, f"{name}: blocked reply with TTL {BLOCK_TTL} on loopback")
-    closest: list[str] = min(attempts, key=len)  # report the attempt that is nearest to passing
-    return Check("l1", Outcome.FAIL, f"{name}: " + "; ".join(closest))
+        return _no_evidence("l1", rows, f"a paired query/response for {name} on 127.0.0.1:53")
+    return _judge(
+        "l1",
+        exchanges,
+        lambda e: _block_problems(e, name, qtype),
+        f"{name}: blocked reply with TTL {BLOCK_TTL} on loopback ({len(exchanges)} exchange(s))",
+    )
 
 
-def _upstream_ports(rows: Sequence[DnsRow], name: str) -> list[int]:
-    """Source ports of queries for `name` that really left the PC towards a DNS server.
+def _is_outbound(row: DnsRow) -> bool:
+    """A real upstream query: not a reply, from a port other than 53, to port 53 off the PC.
 
-    A real upstream query has a source port other than 53, goes to port 53, and its destination is
-    not a loopback address (a loopback query is just the child talking to our own proxy).
+    A loopback destination is just the child talking to our own proxy, and a blank destination
+    means the packet was IPv6 (these fields only read IPv4), so neither is outbound evidence.
     """
-    ports: set[int] = set()
-    for row in rows:
-        if row.qr or not _same_name(row.qname, name):
-            continue
-        if row.sport is None or row.sport == DNS_PORT or row.dport != DNS_PORT:
-            continue
-        if row.dst and not _is_loopback_ip(row.dst):
-            ports.add(row.sport)
-    return sorted(ports)
+    return (
+        not row.qr
+        and row.sport is not None
+        and row.sport != DNS_PORT
+        and row.dport == DNS_PORT
+        and bool(row.dst)
+        and not _is_loopback_ip(row.dst)
+    )
+
+
+def _upstream_queries(rows: Sequence[DnsRow], name: str) -> list[DnsRow]:
+    """All query rows (QR=0) for `name`, whatever their direction."""
+    return [r for r in rows if not r.qr and _same_name(r.qname, name)]
 
 
 def _l2_one(loopback: Sequence[DnsRow], upstream: Sequence[DnsRow], name: str) -> Check:
     """L2 verdict for a single name (ports are listed, not graded for randomness)."""
-    if not _exchanges_for(loopback, name):
-        return Check("l2", Outcome.INCONCLUSIVE, f"{name}: no paired exchange on loopback")
-    ports = _upstream_ports(upstream, name)
+    if not _loopback_exchanges(loopback, name):
+        return Check("l2", Outcome.INCONCLUSIVE, f"{name}: no paired exchange on 127.0.0.1:53")
+    queries = _upstream_queries(upstream, name)
+    ports = sorted({q.sport for q in queries if _is_outbound(q) and q.sport is not None})
     if ports:
         return Check("l2", Outcome.PASS, f"{name}: upstream source ports {', '.join(map(str, ports))}")
-    if any(not r.qr and _same_name(r.qname, name) for r in upstream):
-        return Check("l2", Outcome.FAIL, f"{name}: upstream query has the wrong ports or stays local")
-    return Check("l2", Outcome.INCONCLUSIVE, f"{name}: no upstream query (the proxy may have cached it)")
+    if any(q.sport == DNS_PORT and q.dst and not _is_loopback_ip(q.dst) for q in queries):
+        return Check("l2", Outcome.FAIL, f"{name}: upstream query was sent from source port 53")
+    if any(not q.dst for q in queries):
+        return Check("l2", Outcome.INCONCLUSIVE, f"{name}: upstream query has no IPv4 destination (IPv6?)")
+    return Check("l2", Outcome.INCONCLUSIVE, f"{name}: no outbound upstream query (maybe cached, or wrong capture)")
 
 
 def check_l2(
@@ -480,91 +568,134 @@ def check_l2(
     return Check("l2", outcome, "; ".join(r.detail for r in results))
 
 
-def _has_cname_with_address(exchange: Exchange, target: str) -> bool:
-    """Does the paired response carry CNAME `target` plus at least one A or AAAA record?"""
+def _safesearch_problems(exchange: Exchange, name: str, target: str) -> list[str]:
+    """Problems with one loopback reply as a SafeSearch rewrite of `name` to `target`."""
     r = exchange.response
-    return any(_same_name(c, target) for c in r.cname) and bool(r.a or r.aaaa)
+    qtype = exchange.query.qtype or 0
+    problems = _header_problems(r)
+    has_cname = any(_same_name(c.owner, name) and _same_name(c.data, target) for c in _answers_of(r, QTYPE_CNAME))
+    if not has_cname:
+        problems.append(f"no CNAME from {name} to {target} in the answer section")
+    if not any(_same_name(a.owner, target) for a in _answers_of(r, qtype)):
+        problems.append(f"no type {qtype} answer owned by {target}")
+    return problems
 
 
-def check_l3(loopback: Sequence[DnsRow], upstream: Sequence[DnsRow], name: str, target: str) -> Check:
-    """L3: loopback reply is CNAME `target` + addresses; upstream asks for `target`, not `name`.
-
-    Only A and AAAA queries for `name` count against the lab: Windows may also send an HTTPS
-    (type 65) query for the original name, which returns no address and is expected.
-
-    Owner: SV-Client · Task: T-056
-    """
-    exchanges = _exchanges_for(loopback, name)
-    if not exchanges:
-        return _missing("l3", loopback, f"a paired query/response for {name} on loopback")
-    if not any(_has_cname_with_address(e, target) for e in exchanges):
-        return Check("l3", Outcome.FAIL, f"loopback reply for {name} has no CNAME {target} with addresses")
+def _l3_upstream(upstream: Sequence[DnsRow], name: str, target: str) -> Check:
+    """The upstream half of L3: asks for `target` (A/AAAA), never for `name` (A/AAAA)."""
     queries = [r for r in upstream if not r.qr]
     if not queries:
         return Check("l3", Outcome.INCONCLUSIVE, "upstream capture has no DNS query, absence cannot be proven")
-    address_types = {QTYPE_A, QTYPE_AAAA}
-    if any(_same_name(q.qname, name) and q.qtype in address_types for q in queries):
+    address_types = (QTYPE_A, QTYPE_AAAA)
+    named = [q for q in _upstream_queries(upstream, name) if q.qtype in address_types]
+    if any(_is_outbound(q) for q in named):
         return Check("l3", Outcome.FAIL, f"upstream still asked an A/AAAA question for {name}")
-    if not any(_same_name(q.qname, target) for q in queries):
-        return Check("l3", Outcome.INCONCLUSIVE, f"no upstream query for {target} (maybe cached)")
+    targeted = [q for q in _upstream_queries(upstream, target) if q.qtype in address_types]
+    if not any(_is_outbound(q) for q in targeted):
+        return Check("l3", Outcome.INCONCLUSIVE, f"no outbound A/AAAA query for {target} (maybe cached)")
+    if any(not q.dst for q in named):
+        return Check("l3", Outcome.INCONCLUSIVE, f"a query for {name} has no IPv4 destination (IPv6?)")
     return Check("l3", Outcome.PASS, f"upstream asked for {target} only, never for {name}")
 
 
+def check_l3(loopback: Sequence[DnsRow], upstream: Sequence[DnsRow], name: str, target: str) -> Check:
+    """L3: loopback replies are CNAME `target` + its address; upstream asks for `target`, not `name`.
+
+    Every paired A or AAAA exchange for `name` on 127.0.0.1:53 must carry the CNAME and an address
+    of the same type owned by `target`. Other query types (for example HTTPS, type 65) are ignored
+    on both sides because they return no address.
+
+    Owner: SV-Client · Task: T-056
+    """
+    exchanges = [e for e in _loopback_exchanges(loopback, name) if e.query.qtype in (QTYPE_A, QTYPE_AAAA)]
+    if not exchanges:
+        return _no_evidence("l3", loopback, f"a paired A/AAAA query/response for {name} on 127.0.0.1:53")
+    reply = _judge("l3", exchanges, lambda e: _safesearch_problems(e, name, target), "")
+    if reply.outcome is not Outcome.PASS:
+        return reply
+    return _l3_upstream(upstream, name, target)
+
+
 def _find_arp_pair(rows: Sequence[ArpRow], gateway_ip: str) -> tuple[ArpRow, ArpRow] | None:
-    """Find a broadcast request for the gateway followed by a reply for the same MAC."""
-    for req in rows:
-        if req.opcode != 1 or req.eth_dst != BROADCAST_MAC or req.dst_ip != gateway_ip:
-            continue
-        for reply in rows:
-            if (
-                reply.opcode == 2
-                and reply.src_ip == gateway_ip
-                and reply.dst_mac == req.src_mac
-                and reply.frame > req.frame
-            ):
+    """Find a broadcast request for the gateway followed by a reply for that requester (MAC and IP)."""
+    for req in _gateway_requests(rows, gateway_ip):
+        for reply in _gateway_replies(rows, gateway_ip, req):
+            if reply.dst_mac == req.src_mac and reply.dst_ip == req.src_ip:
                 return req, reply
     return None
 
 
-def check_l8(rows: Sequence[ArpRow], gateway_ip: str) -> Check:
-    """L8: a broadcast who-has for the gateway, then the gateway's reply to that requester's MAC.
+def _gateway_requests(rows: Sequence[ArpRow], gateway_ip: str) -> list[ArpRow]:
+    """Broadcast who-has requests for the gateway."""
+    return [r for r in rows if r.opcode == 1 and r.dst_ip == gateway_ip and r.eth_dst == BROADCAST_MAC]
 
-    Other ARP traffic on the segment is ignored.
+
+def _gateway_replies(rows: Sequence[ArpRow], gateway_ip: str, request: ArpRow) -> list[ArpRow]:
+    """Replies from the gateway that come after `request`, whoever they are addressed to."""
+    return [r for r in rows if r.opcode == 2 and r.src_ip == gateway_ip and r.frame > request.frame]
+
+
+def check_l8(rows: Sequence[ArpRow], gateway_ip: str) -> Check:
+    """L8: a broadcast who-has for the gateway, then the gateway's reply to that requester.
+
+    The reply must go to the requester's MAC and IP. Other ARP traffic is ignored. A missing
+    request or reply is INCONCLUSIVE; a gateway reply addressed to someone else, or a request that
+    is not a broadcast, contradicts the lab and fails.
 
     Owner: SV-Client · Task: T-056
     """
     if not rows:
         return Check("l8", Outcome.INCONCLUSIVE, "capture has no ARP packets")
     found = _find_arp_pair(rows, gateway_ip)
-    if found is None:
-        return Check("l8", Outcome.FAIL, f"no broadcast request + matching reply for {gateway_ip}")
-    req, reply = found
-    return Check(
-        "l8",
-        Outcome.PASS,
-        f"request frame {req.frame} (broadcast), reply frame {reply.frame} from {reply.src_mac}",
-    )
+    if found is not None:
+        req, reply = found
+        detail = f"request frame {req.frame} (broadcast), reply frame {reply.frame} from {reply.src_mac}"
+        return Check("l8", Outcome.PASS, detail)
+    requests = _gateway_requests(rows, gateway_ip)
+    if any(_gateway_replies(rows, gateway_ip, req) for req in requests):
+        return Check(
+            "l8", Outcome.FAIL, f"gateway reply after the request is not addressed to the requester ({gateway_ip})"
+        )
+    unicast = [r for r in rows if r.opcode == 1 and r.dst_ip == gateway_ip]
+    if unicast and not requests:
+        return Check("l8", Outcome.FAIL, f"request for {gateway_ip} is not a broadcast (neighbour entry not cleared?)")
+    return Check("l8", Outcome.INCONCLUSIVE, f"no broadcast request with a reply for {gateway_ip}")
+
+
+def _sinkhole_problems(exchange: Exchange, host: str) -> list[str]:
+    """Problems with one reply as an L9a sinkhole: NOERROR and every A answer for `host` is 0.0.0.0."""
+    problems = _header_problems(exchange.response)
+    records = [r for r in _answers_of(exchange.response, QTYPE_A) if _same_name(r.owner, host)]
+    if not records:
+        problems.append(f"no A answer owned by {host}")
+    problems += [f"{host} answered {r.data}, not 0.0.0.0" for r in records if not _is_unspecified(r.data)]
+    return problems
 
 
 def check_l9a(rows: Sequence[DnsRow], host: str) -> Check:
-    """L9a: the paired reply for `host` (type A) answers 0.0.0.0, so no connection is attempted.
+    """L9a: every paired reply for `host` (type A) on 127.0.0.1:53 answers 0.0.0.0.
+
+    Only the address is graded here (flags and TTL belong to L1), so no connection is attempted.
 
     Owner: SV-Client · Task: T-056
     """
-    exchanges = _exchanges_for(rows, host, QTYPE_A)
+    exchanges = _loopback_exchanges(rows, host, QTYPE_A)
     if not exchanges:
-        return _missing("l9a", rows, f"a paired A query/response for {host}")
-    for exchange in exchanges:
-        addresses = exchange.response.a
-        if addresses and all(_is_unspecified(a) for a in addresses):
-            return Check("l9a", Outcome.PASS, f"{host} answers 0.0.0.0 (sinkholed)")
-    shown = ", ".join(exchanges[0].response.a) or "no A record"
-    return Check("l9a", Outcome.FAIL, f"{host} answered {shown}, not 0.0.0.0")
+        return _no_evidence("l9a", rows, f"a paired A query/response for {host} on 127.0.0.1:53")
+    return _judge("l9a", exchanges, lambda e: _sinkhole_problems(e, host), f"{host} answers 0.0.0.0 (sinkholed)")
 
 
-def _syns(rows: Sequence[TcpRow], ip: str, port: int) -> list[TcpRow]:
-    """SYN-only packets (syn=1, ack=0) sent to ip:port."""
-    return [r for r in rows if r.syn and not r.ack and r.dst == ip and r.dport == port]
+def _syn_flows(rows: Sequence[TcpRow], ip: str, port: int) -> dict[tuple[str, int | None], int]:
+    """Count SYN-only packets (syn=1, ack=0) per client flow (source address, source port) to ip:port.
+
+    Retries of one connection attempt reuse the same source port, so counting per flow tells a
+    real retry from two unrelated single SYNs.
+    """
+    flows: dict[tuple[str, int | None], int] = {}
+    for r in rows:
+        if r.syn and not r.ack and r.dst == ip and r.dport == port:
+            flows[(r.src, r.sport)] = flows.get((r.src, r.sport), 0) + 1
+    return flows
 
 
 def _syn_acks(rows: Sequence[TcpRow], ip: str, port: int) -> list[TcpRow]:
@@ -572,30 +703,35 @@ def _syn_acks(rows: Sequence[TcpRow], ip: str, port: int) -> list[TcpRow]:
     return [r for r in rows if r.syn and r.ack and r.src == ip and r.sport == port]
 
 
+def _answered_syns(control: Sequence[TcpRow], ip: str, port: int) -> bool:
+    """Does a control SYN-ACK from ip:port answer a control SYN (swapped address and port)?"""
+    flows = _syn_flows(control, ip, port)
+    return any((a.dst, a.dport) in flows for a in _syn_acks(control, ip, port))
+
+
 def check_l9b(blocked: Sequence[TcpRow], control: Sequence[TcpRow], ip: str, port: int) -> Check:
-    """L9b: blocked run shows repeated SYNs and no SYN-ACK; the control run does get a SYN-ACK.
+    """L9b: blocked run shows one flow retrying its SYN and no SYN-ACK; the control run completes.
 
     A SYN-ACK in the blocked run means the handshake worked, so the firewall address list is
-    probably stale (remedy: `doh-refresh`). A single SYN or a control run without SYN-ACK proves
-    nothing, so those are INCONCLUSIVE.
+    probably stale (remedy: `doh-refresh`). Too few SYNs in one flow, or a control run whose
+    SYN-ACK does not answer one of its own SYNs, prove nothing, so those are INCONCLUSIVE.
 
     Owner: SV-Client · Task: T-056
     """
     target = f"{ip}:{port}"
     if _syn_acks(blocked, ip, port):
-        return Check(
-            "l9b",
-            Outcome.FAIL,
-            f"handshake completed in the blocked run for {target}; the address list may be stale (run doh-refresh)",
-        )
-    syn_count = len(_syns(blocked, ip, port))
-    if syn_count == 0:
+        detail = f"handshake completed in the blocked run for {target}; the address list may be stale (run doh-refresh)"
+        return Check("l9b", Outcome.FAIL, detail)
+    flows = _syn_flows(blocked, ip, port)
+    if not flows:
         return Check("l9b", Outcome.INCONCLUSIVE, f"blocked capture has no SYN to {target}")
-    if syn_count < MIN_SYN_RETRIES:
-        return Check("l9b", Outcome.INCONCLUSIVE, f"only {syn_count} SYN to {target}, capture may be too short")
-    if not _syn_acks(control, ip, port):
-        return Check("l9b", Outcome.INCONCLUSIVE, f"control capture has no SYN-ACK from {target}")
-    return Check("l9b", Outcome.PASS, f"{syn_count} SYNs to {target} without SYN-ACK; control handshake works")
+    best = max(flows.values())
+    if best < MIN_SYN_RETRIES:
+        detail = f"no flow has {MIN_SYN_RETRIES} SYNs to {target} (best {best}); capture may be too short"
+        return Check("l9b", Outcome.INCONCLUSIVE, detail)
+    if not _answered_syns(control, ip, port):
+        return Check("l9b", Outcome.INCONCLUSIVE, f"control capture has no SYN-ACK from {target} answering its SYN")
+    return Check("l9b", Outcome.PASS, f"{best} SYNs to {target} without SYN-ACK; control handshake works")
 
 
 # --------------------------------------------------------------------------- tshark runner
@@ -621,22 +757,29 @@ def _find_tshark() -> str | None:
 
 
 def default_runner(pcap_path: str, fields: Sequence[str]) -> RunResult:
-    """Run `tshark -r <file> -T fields` and return its text.
+    """Run `tshark -r <file> -n -T fields` and return its text.
 
     The command is an argument list and never goes through a shell, so a file name cannot be
-    interpreted as a command. A missing tshark, a failure or a timeout becomes an error message
+    interpreted as a command. `-n` turns off name resolution so reading a capture never sends
+    DNS queries, and the output is decoded as UTF-8 with replacement so odd bytes cannot crash us.
+    A missing tshark, a failure or a timeout becomes an error message
     (the caller reports INCONCLUSIVE), never a crash and never a pass.
     """
     tshark = _find_tshark()
     if tshark is None:
         return RunResult(error="tshark was not found; install Wireshark or add tshark to PATH")
-    args = [tshark, "-r", pcap_path, "-T", "fields"]
+    args = [tshark, "-r", pcap_path, "-n", "-T", "fields"]
     args += ["-E", "separator=/t", "-E", "occurrence=a", "-E", "header=n"]
     for field in fields:
         args += ["-e", field]
     try:
         done = subprocess.run(  # noqa: S603 - argument list, no shell
-            args, capture_output=True, text=True, timeout=TSHARK_TIMEOUT_SEC, check=False
+            args,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=TSHARK_TIMEOUT_SEC,
+            check=False,
         )
     except subprocess.TimeoutExpired:
         return RunResult(error=f"tshark timed out after {TSHARK_TIMEOUT_SEC}s on {pcap_path}")
