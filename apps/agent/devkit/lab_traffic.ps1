@@ -166,7 +166,12 @@ function Invoke-Lab9b {
     # Firewall layer: --resolve pins the host name to the listed IP, so the DNS proxy is
     # skipped and only the firewall rule can stop the connection. The same command is run
     # for the blocked run and the control run; only the firewall state differs.
+    # '--disable' must stay the first argument: curl only skips a user .curlrc if it comes first.
+    # '--noproxy *' stops a proxy environment variable from redirecting the connection, so the
+    # SYN packets really go to the pinned address and only the firewall can stop them.
     $curlArgs = @(
+        '--disable',
+        '--noproxy', '*',
         '--silent',
         '--show-error',
         '--max-time', '8',

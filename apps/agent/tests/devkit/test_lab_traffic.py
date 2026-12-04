@@ -143,3 +143,14 @@ def test_t056_every_resolve_call_is_pinned_to_the_proxy() -> None:
         assert "-Server $ProxyAddress" in call or "-Server '127.0.0.1'" in call, call
         assert "-DnsOnly" in call, call
         assert "-Type $" in call or "-Type A" in call, call
+
+
+def test_t056_l9b_curl_ignores_user_config_and_proxy_variables() -> None:
+    # `--disable` must be the first curl argument (a user .curlrc is only skipped if it comes first),
+    # and `--noproxy *` stops HTTPS_PROXY/ALL_PROXY from changing where the connection goes.
+    code = _code()
+    block = re.search(r"function Invoke-Lab9b \{.*?\$curlArgs = @\((.*?)\)", code, flags=re.DOTALL)
+    assert block is not None, "Invoke-Lab9b must build a $curlArgs array"
+    args = block.group(1)
+    assert re.match(r"\s*'--disable'", args), "'--disable' must be the first curl argument"
+    assert re.search(r"'--noproxy',\s*'\*'", args)
