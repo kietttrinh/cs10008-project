@@ -167,3 +167,132 @@ def test_config_diagnostics_are_fixed_codes(tmp_path: Path, entry: str, code: st
     with pytest.raises(ConfigError) as error:
         load_config(path)
     assert str(error.value) == code
+
+
+# --- T-064: DNS over TLS settings (dot_mode, dot_server, dot_pin_sha256) ---------------------------
+
+PIN_A_HEX = "0123456789abcdef" * 4  # pragma: allowlist secret (fake 64-hex test pin = 32 bytes)
+PIN_B_HEX = "fedcba9876543210" * 4  # pragma: allowlist secret (fake test pin)
+SERVER_V4 = "192.0.2.53"  # documentation address (RFC 5737), never a real resolver
+
+
+def _write(tmp_path: Path, text: str) -> Path:
+    path = tmp_path / "config.toml"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _bad_value_for(tmp_path: Path, text: str) -> ConfigError:
+    with pytest.raises(ConfigError) as exc_info:
+        load_config(_write(tmp_path, text))
+    return exc_info.value
+
+
+def test_t064_config_defaults_are_off(tmp_path: Path) -> None:
+    for cfg in (AgentConfig(), load_config(tmp_path / "missing.toml")):
+        assert cfg.dot_mode == "off"
+        assert cfg.dot_server is None
+        assert cfg.dot_pins == ()
+    # An explicit "off" with no other DoT key is the same as the default.
+    assert load_config(_write(tmp_path, 'dot_mode = "off"\n')) == AgentConfig()
+
+
+def test_t064_config_accepts_opportunistic(tmp_path: Path) -> None:
+    cfg = load_config(_write(tmp_path, 'dot_mode = "opportunistic"\n'))
+    assert cfg.dot_mode == "opportunistic"
+    assert cfg.dot_server is None
+    assert cfg.dot_pins == ()
+
+
+def test_t064_config_strict_requires_server_and_pin(tmp_path: Path) -> None:
+    good = f'dot_mode = "strict"\ndot_server = "{SERVER_V4}"\ndot_pin_sha256 = ["{PIN_A_HEX}"]\n'
+    cfg = load_config(_write(tmp_path, good))
+    assert cfg.dot_mode == "strict"
+    assert cfg.dot_server == SERVER_V4
+    assert cfg.dot_pins == (bytes.fromhex(PIN_A_HEX),)
+
+    # IPv6 literals are accepted too.
+    v6 = 'dot_mode = "strict"\ndot_server = "2001:db8::53"\n' + f'dot_pin_sha256 = ["{PIN_A_HEX}"]\n'
+    assert load_config(_write(tmp_path, v6)).dot_server == "2001:db8::53"
+
+    for text in (
+        'dot_mode = "strict"\n',
+        f'dot_mode = "strict"\ndot_server = "{SERVER_V4}"\n',
+        f'dot_mode = "strict"\ndot_pin_sha256 = ["{PIN_A_HEX}"]\n',
+    ):
+        assert _bad_value_for(tmp_path, text).code == "config_bad_value"
+
+    # The dataclass enforces the same rule when it is built directly (not only through the file).
+    with pytest.raises(ConfigError) as exc_info:
+        AgentConfig(dot_mode="strict")
+    assert exc_info.value.code == "config_bad_value"
+
+
+def test_t064_config_pin_is_case_insensitive_and_normalised_to_32_bytes(tmp_path: Path) -> None:
+    text = f'dot_mode = "strict"\ndot_server = "{SERVER_V4}"\ndot_pin_sha256 = ["{PIN_A_HEX.upper()}"]\n'
+    cfg = load_config(_write(tmp_path, text))
+    assert cfg.dot_pins == (bytes.fromhex(PIN_A_HEX),)
+    assert all(isinstance(pin, bytes) and len(pin) == 32 for pin in cfg.dot_pins)
+
+    mixed = PIN_A_HEX[:30].upper() + PIN_A_HEX[30:]
+    text = f'dot_mode = "strict"\ndot_server = "{SERVER_V4}"\ndot_pin_sha256 = ["{mixed}"]\n'
+    assert load_config(_write(tmp_path, text)).dot_pins == (bytes.fromhex(PIN_A_HEX),)
+
+
+def test_t064_config_two_pins_allowed_three_rejected(tmp_path: Path) -> None:
+    head = f'dot_mode = "strict"\ndot_server = "{SERVER_V4}"\n'
+    two = head + f'dot_pin_sha256 = ["{PIN_A_HEX}", "{PIN_B_HEX}"]\n'
+    assert load_config(_write(tmp_path, two)).dot_pins == (bytes.fromhex(PIN_A_HEX), bytes.fromhex(PIN_B_HEX))
+
+    three = head + f'dot_pin_sha256 = ["{PIN_A_HEX}", "{PIN_B_HEX}", "{PIN_A_HEX.upper()}"]\n'
+    assert _bad_value_for(tmp_path, three).code == "config_bad_value"
+    assert _bad_value_for(tmp_path, head + "dot_pin_sha256 = []\n").code == "config_bad_value"
+
+
+def test_t064_config_pin_or_server_without_strict_is_rejected(tmp_path: Path) -> None:
+    pin = f'dot_pin_sha256 = ["{PIN_A_HEX}"]\n'
+    server = f'dot_server = "{SERVER_V4}"\n'
+    for mode_line in ("", 'dot_mode = "off"\n', 'dot_mode = "opportunistic"\n'):
+        for extra in (pin, server, pin + server):
+            assert _bad_value_for(tmp_path, mode_line + extra).code == "config_bad_value"
+
+    # The dataclass rejects the same combinations when built directly.
+    with pytest.raises(ConfigError):
+        AgentConfig(dot_mode="opportunistic", dot_server=SERVER_V4)
+    with pytest.raises(ConfigError):
+        AgentConfig(dot_mode="off", dot_pins=(bytes.fromhex(PIN_A_HEX),))
+
+
+def test_t064_config_bad_mode_and_bad_pin_use_fixed_code(tmp_path: Path) -> None:
+    head = f'dot_mode = "strict"\ndot_server = "{SERVER_V4}"\n'
+    marker = "Sup3rMarkerValue"
+    cases = [
+        f'dot_mode = "{marker}"\n',
+        'dot_mode = "STRICT"\n',
+        "dot_mode = 1\n",
+        head + f'dot_pin_sha256 = ["{marker}"]\n',
+        head + f'dot_pin_sha256 = ["{PIN_A_HEX[:-1]}"]\n',  # 63 characters
+        head + f'dot_pin_sha256 = ["{PIN_A_HEX}00"]\n',  # 66 characters
+        head + f'dot_pin_sha256 = ["{"g" * 64}"]\n',  # right length, not hex
+        head + f'dot_pin_sha256 = ["{PIN_A_HEX}", 5]\n',  # non-string entry
+        head + f'dot_pin_sha256 = "{PIN_A_HEX}"\n',  # a bare string, not an array
+        head + "dot_pin_sha256 = []\n",
+    ]
+    for text in cases:
+        err = _bad_value_for(tmp_path, text)
+        assert err.code == "config_bad_value"
+        assert str(err) == "config_bad_value"
+        assert marker not in str(err)
+        assert PIN_A_HEX not in str(err)
+        assert "dot_" not in str(err)
+
+
+def test_t064_config_server_must_be_ip_literal(tmp_path: Path) -> None:
+    pin = f'dot_pin_sha256 = ["{PIN_A_HEX}"]\n'
+    for bad in ("resolver.example.test", "", "192.0.2.256", "192.0.2.53:853", "fe80::1%eth0", " 192.0.2.53", "192.0.2"):
+        text = f'dot_mode = "strict"\ndot_server = "{bad}"\n' + pin
+        err = _bad_value_for(tmp_path, text)
+        assert err.code == "config_bad_value"
+        assert bad.strip() == "" or bad not in str(err)
+    text = 'dot_mode = "strict"\ndot_server = 192\n' + pin
+    assert _bad_value_for(tmp_path, text).code == "config_bad_value"

@@ -7,11 +7,16 @@ Why a dedicated loader instead of dumping TOML into a generic dict:
 3. Plain `http://` is refused unless it points to `127.0.0.1` or `localhost` AND
    `allow_insecure_dev = true` is explicitly set for local lab testing.
 
-Owner: SV-Client · Task: T-021
+4. DNS-over-TLS settings (`dot_mode`, `dot_server`, `dot_pin_sha256`) are checked here so that
+   a typo in a pin is caught at load time and a pin that would be ignored cannot be mistaken
+   for protection (T-064).
+
+Owner: SV-Client · Task: T-021 (DoT keys: T-064)
 """
 
 from __future__ import annotations
 
+import ipaddress
 import re
 import tomllib
 import uuid
@@ -24,7 +29,27 @@ ErrorCode = Literal["config_unreadable", "config_malformed", "config_unknown_key
 
 _MAX_CONFIG_BYTES = 64 * 1024  # 64 KB upper bound protects against accidental huge files
 _STRATEGY_RE = re.compile(r"^[a-z_]{1,32}$")
-_ALLOWED_KEYS = frozenset({"device_id", "child_id", "server_url", "strategy", "language", "allow_insecure_dev"})
+_ALLOWED_KEYS = frozenset(
+    {
+        "device_id",
+        "child_id",
+        "server_url",
+        "strategy",
+        "language",
+        "allow_insecure_dev",
+        "dot_mode",
+        "dot_server",
+        "dot_pin_sha256",
+    }
+)
+
+DotMode = Literal["off", "opportunistic", "strict"]
+_DOT_MODES: tuple[DotMode, ...] = ("off", "opportunistic", "strict")
+# A pin is SHA-256 (32 bytes) written as 64 hex characters. `fullmatch` + an explicit class
+# avoids `bytes.fromhex` quirks (it silently accepts spaces between bytes).
+_PIN_HEX_RE = re.compile(r"[0-9a-fA-F]{64}")
+_PIN_BYTES = 32
+_MAX_PINS = 2  # one current key plus one spare so the resolver's key can be rotated
 
 
 class ConfigError(ValueError):
@@ -56,6 +81,9 @@ class AgentConfig:
     strategy: str = "degraded_safe"
     language: Literal["vi", "en"] = "vi"
     allow_insecure_dev: bool = False
+    dot_mode: DotMode = "off"
+    dot_server: str | None = None
+    dot_pins: tuple[bytes, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "device_id", _validate_optional_uuid(self.device_id))
@@ -69,6 +97,23 @@ class AgentConfig:
         )
         object.__setattr__(self, "strategy", _validate_strategy(self.strategy))
         object.__setattr__(self, "language", _validate_language(self.language))
+        self._validate_dot()
+
+    def _validate_dot(self) -> None:
+        """Check the DoT trio as a whole: each value on its own, then the mode-dependent rules."""
+        mode = _validate_dot_mode(self.dot_mode)
+        server = _validate_dot_server(self.dot_server)
+        pins = _validate_dot_pins(self.dot_pins)
+        if mode == "strict":
+            # Strict means "talk only to this resolver and only if its key matches the pin".
+            if server is None or not pins:
+                raise ConfigError("config_bad_value")
+        elif server is not None or pins:
+            # Outside strict a pin would be ignored; refuse it so nobody believes it protects them.
+            raise ConfigError("config_bad_value")
+        object.__setattr__(self, "dot_mode", mode)
+        object.__setattr__(self, "dot_server", server)
+        object.__setattr__(self, "dot_pins", pins)
 
     @property
     def standalone(self) -> bool:
@@ -95,6 +140,9 @@ def load_config(path: Path) -> AgentConfig:
         strategy=data.get("strategy", "degraded_safe"),
         language=data.get("language", "vi"),
         allow_insecure_dev=data.get("allow_insecure_dev", False),
+        dot_mode=data.get("dot_mode", "off"),
+        dot_server=data.get("dot_server"),
+        dot_pins=_decode_pin_list(data.get("dot_pin_sha256")),
     )
 
 
@@ -176,3 +224,52 @@ def _validate_language(value: object) -> Literal["vi", "en"]:
     if not isinstance(value, str) or value not in ("vi", "en"):
         raise ConfigError("config_bad_value")
     return "vi" if value == "vi" else "en"
+
+
+def _validate_dot_mode(value: object) -> DotMode:
+    for mode in _DOT_MODES:
+        if value == mode:
+            return mode
+    raise ConfigError("config_bad_value")
+
+
+def _validate_dot_server(value: object) -> str | None:
+    """Accept only an IPv4/IPv6 literal. Host names are refused: DoT here has no name-based SNI."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or "%" in value:  # "%" would be an IPv6 scope id such as fe80::1%eth0
+        raise ConfigError("config_bad_value")
+    try:
+        # `ip_address` rejects spaces, ports and host names; `str()` gives the canonical spelling
+        # so later comparisons with the resolver list do not depend on how the parent typed it.
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        raise ConfigError("config_bad_value") from None
+
+
+def _validate_dot_pins(value: object) -> tuple[bytes, ...]:
+    """Check pins that are already decoded: at most two entries, each exactly 32 raw bytes."""
+    if not isinstance(value, tuple) or len(value) > _MAX_PINS:
+        raise ConfigError("config_bad_value")
+    for pin in value:
+        if not isinstance(pin, bytes) or len(pin) != _PIN_BYTES:
+            raise ConfigError("config_bad_value")
+    return value
+
+
+def _decode_pin_list(value: object) -> tuple[bytes, ...]:
+    """Turn the TOML `dot_pin_sha256` array of hex strings into raw 32-byte pins.
+
+    An absent key means "no pins". A present key must hold 1 or 2 strings; an empty array
+    is an error (not "no pins") so a half-edited file is noticed instead of ignored.
+    """
+    if value is None:
+        return ()
+    if not isinstance(value, list) or not 1 <= len(value) <= _MAX_PINS:
+        raise ConfigError("config_bad_value")
+    pins: list[bytes] = []
+    for entry in value:
+        if not isinstance(entry, str) or not _PIN_HEX_RE.fullmatch(entry):
+            raise ConfigError("config_bad_value")
+        pins.append(bytes.fromhex(entry))
+    return tuple(pins)
