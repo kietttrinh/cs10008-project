@@ -58,6 +58,7 @@
 | T-072 | F6.2,F6.3 | 6 | Server+UI | Dashboard VI/EN: `Accept-Language`, `parent.locale`, cookie `ogk_lang` (Server); mọi template qua `t()` + nút VI/EN (UI) | T-025 |
 | T-073 | F6.1 | 6 | UI | Bản tiếng Anh đầy đủ, đọc lại giọng văn cho trẻ; checklist UX + accessibility | T-071, T-072 |
 | T-056 | — | 6 | Client | Lab Wireshark L1–L3, L8, L9 (DNS, SafeSearch, ARP, DoH) | T-031 |
+| T-064 | F2.3 | 6 | Client | DNS-over-TLS tới resolver upstream: `dot_mode` off/opportunistic/strict, pin SPKI, fail-closed, NT6 vẫn truy cập được | T-031 |
 | T-057 | — | 6 | Server | Lab Wireshark L4–L7, L10 (TCP/TLS, giải mã, WebSocket, keep-alive, offline) | T-044 |
 | T-058 | — | 6 | UI | Lab content negotiation (`Accept-Language`, `Vary`) + HTMX request/response | T-072 |
 | T-060 | — | 7 | Client | Đóng gói PyInstaller onedir + installer Inno Setup + gỡ sạch | all |

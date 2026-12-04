@@ -109,6 +109,74 @@ Use a disposable test VM: the commands add Windows Firewall rules and machine-wi
 
 5. Stop the agent with Ctrl+C, then give the adapters their DNS settings back with `.\.venv\Scripts\python.exe -I -m ogk_agent.service dns-restore`.
 
+### T-064 DNS-over-TLS to the upstream resolver (`dot_mode`)
+
+Goal: show on a real Windows machine that the agent's upstream queries leave inside TLS on TCP 853, that `strict` never falls back to port 53, and that the settings cannot be changed by a Standard account. Background and limits: `docs/specs/T-064.md` and `docs/en/03_NETWORK_ANALYSIS.md` §5.7.1. Use the disposable test VM and **elevated** PowerShell windows (Run as administrator) unless a step says otherwise.
+
+Prerequisites:
+- **A second machine or VM is needed for the lab resolver.** A second VM, or the same VM on another loopback address, is NOT enough: the resolver needs its own address that is **not** in `data/doh_endpoints.csv` (the T-052 rules block port 853 to the listed addresses for every program), and that address must be one of the resolvers of the VM's adapter. On the resolver machine open inbound **TCP 853** and **UDP 53** in its firewall. A third-party firewall that drops 853 makes the lab `INCONCLUSIVE`, not a pass.
+- The resolver machine has the repository and `uv sync --all-packages --python 3.12` (the tool needs `cryptography` and `dnslib`).
+- Wireshark on the VM, with the capture started **before** the first query of each step (a connection that is already open is not captured from its handshake).
+
+1. **Start the lab resolver** (Administrator PowerShell on the resolver machine, repository root). The zone file has one record per line, `name address`; only names under `.test`, `.example` or `.invalid` are accepted. Write one name per step below so every step uses a fresh name:
+
+   ```powershell
+   @"
+   one.lab.test 192.0.2.10
+   two.lab.test 192.0.2.11
+   three.lab.test 192.0.2.12
+   four.lab.test 192.0.2.13
+   five.lab.test 192.0.2.14
+   six.lab.test 192.0.2.15
+   "@ | Set-Content -Encoding ascii lab.zone
+   $env:Path = "$(Join-Path (Resolve-Path .venv).Path 'Scripts');$env:Path"
+   python apps/agent/devkit/dot_test_server.py --listen <ip> --zone-file lab.zone
+   ```
+
+   Replace `<ip>` with the resolver's own address. The tool listens on TCP 853 and UDP 53 on that address, has no upstream resolver, and prints one line per start and per question:
+
+   ```text
+   PIN <64 hex characters>
+   DOT listening <ip>:853
+   UDP listening <ip>:53
+   QUERY dot one.lab.test A
+   ```
+
+   Copy the 64 hex characters of the `PIN` line: it is the SHA-256 of the server certificate's public key (SubjectPublicKeyInfo), the value for `dot_pin_sha256`. The certificate is self-signed and is made again at every start, so **the pin changes whenever the tool restarts**; use `--cert-file` and `--key-file` (a PEM pair) to keep one key across the restart in step 4. Switches: `--no-dot` serves UDP only (a stopped TLS listener), `--no-udp` serves DoT only.
+
+2. **Make the lab address the VM's upstream and set the mode.** On the VM, point the adapter at the lab resolver (the agent takes its upstream list from the adapter's resolvers, T-031). Then create the demo data once and stop it, edit its `config.toml`, and start the demo again with `-Resume` so the file is kept:
+
+   ```powershell
+   Set-DnsClientServerAddress -InterfaceAlias "<adapter name>" -ServerAddresses "<ip>"
+   .\apps\agent\devkit\demo_run.ps1 -QuotaMinutes 30      # first run: creates the data folder; stop it with Ctrl+C
+   notepad "$env:LOCALAPPDATA\OGK-demo\OGK\config.toml"   # add the three lines below, keep child_id
+   .\apps\agent\devkit\demo_run.ps1 -QuotaMinutes 30 -Resume
+   ```
+
+   Strict example (`dot_server` must be one of the adapter's resolvers; one or two pins; `dot_server` and a pin are refused unless the mode is `strict`):
+
+   ```toml
+   dot_mode = "strict"
+   dot_server = "<ip>"
+   dot_pin_sha256 = ["<PIN from the server>"]
+   ```
+
+   For the `opportunistic` runs use only `dot_mode = "opportunistic"` (no `dot_server`, no pin). A bad value or a pin without `strict` makes the agent log `dot_config_invalid` and answer `SERVFAIL` to everything; it never silently falls back to clear text. Query through the agent with `Resolve-DnsName <name> -Server 127.0.0.1 -DnsOnly` and look for the events with `Select-String dot_ "$env:LOCALAPPDATA\OGK-demo\OGK\logs\agent.log"`. After a change of `config.toml` or of the pin, stop the demo with Ctrl+C and start it again with `-Resume`.
+
+3. **Strict capture.** In Wireshark capture on the VM adapter **before** the first query, with `dot_mode = "strict"` and the right pin, then resolve `one.lab.test`. Expected: the answer `192.0.2.10`; the resolver prints `QUERY dot one.lab.test A`; the capture shows TCP 853 and a TLS handshake and no readable question (`one.lab.test` does not appear in any packet); the display filter `udp.port == 53 || tcp.port == 53` is empty for the VM's own address on IPv4 **and** IPv6 (egress from the agent; the queries from `Resolve-DnsName` to `127.0.0.1` are loopback and are not part of this).
+
+4. **Stop only the TLS listener.** On the resolver machine stop the tool and start it again with `--no-dot` (UDP/53 keeps running; add `--cert-file`/`--key-file` earlier if the pin must stay the same). With `strict`, resolve `two.lab.test`: expected `SERVFAIL` (`DNS server failure`), and **no** UDP/53 or TCP/53 packet from the VM. Then set `dot_mode = "opportunistic"` (remove `dot_server` and the pin), restart the demo and resolve `three.lab.test`: expected the clear-text answer `192.0.2.12` (the resolver prints `QUERY udp three.lab.test A`) and **exactly one** `dot_fallback` line in the agent log. A second name inside the next 10 minutes goes straight to UDP without another `dot_fallback` or a new 853 attempt.
+
+5. **A listed address as upstream, with both firewall policies.** Make an address from `data/doh_endpoints.csv` (for example `8.8.8.8`) the adapter's resolver, and apply the T-052 rules (`doh-apply`, see that section) and T-081's hardening. DoT to the listed address is blocked: the T-052 rule wins over T-081's exemption of the service. Expected: `strict` (with `dot_server` set to that address and any well-formed pin) answers `SERVFAIL` for an ordinary name; `opportunistic` falls back to clear text and logs `dot_fallback`. Undo with `doh-restore` and `dns-restore` afterwards.
+
+6. **Standard account.** Sign in as a Standard (non-administrator) account and try to edit or replace `C:\ProgramData\OGK\config.toml` (the installed path that the T-053 ACL protects, not the demo copy under `%LOCALAPPDATA%`): expected access denied, so a child cannot switch DoT off or swap the pin. If the file or the ACL is not there yet on this build, record that as the result instead of a pass.
+
+T-081 note: the hardening exempts only `ogk-service.exe` on port 853, and the demo runs as `python.exe`. Run this lab **before** applying that hardening or with the packaged service, and record which of the two you used in the result.
+
+The automated check `l2dot` of the lab checker (`lab_check.py l2dot`) lands together with the Wireshark lab tooling of T-056, after that task is merged; until then steps 3 and 4 are read by hand from the capture and the resolver's own output. Missing traffic or missing capture coverage is `INCONCLUSIVE`, never a pass.
+
+Known limits to report honestly: a home router rarely speaks DoT, so on most family networks `opportunistic` ends in the fallback and real value needs a DoT-capable resolver; `opportunistic` does not stop an active man-in-the-middle; DoT protects only the agent to resolver hop (the resolver still sees every question); `strict` with a roaming laptop gives `SERVFAIL` for ordinary names on another network while the NT6 names (OGK server, emergency domains) still resolve through the clear-text fallback, counted as `dot_nt6_fallback`.
+
 ### T-010 policy core
 
 1. From the repository folder in PowerShell, prepare the venv and check that it can load the policy time zone.

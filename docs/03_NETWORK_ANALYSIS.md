@@ -329,7 +329,8 @@ DnsGuard tự phân giải đích (không hard-code IP vì có thể thay đổi
 | Mối đe dọa | Tầng | Biện pháp của DnsGuard |
 |-----------|------|----------------------|
 | Giả mạo/đầu độc phản hồi (đoán ID 16 bit + cổng) | 7/4 | **ID ngẫu nhiên** (`secrets.randbits(16)`) + **cổng nguồn ngẫu nhiên** cho mỗi truy vấn upstream; kiểm tra question trong phản hồi khớp truy vấn |
-| Rò rỉ truy vấn của trẻ trên đường truyền (Confidentiality) | 7 | Tùy chọn **DoT 853** tới resolver tin cậy do gia đình chọn (vd resolver của router) |
+| Rò rỉ truy vấn của trẻ trên đường truyền (Confidentiality) | 7 | **DoT 853** đã được hiện thực thành cài đặt cục bộ `dot_mode` (mặc định `off`, `opportunistic`, `strict`) kèm pin SPKI; chỉ đi tới các địa chỉ resolver mà proxy vốn đã dùng làm upstream. Mỗi chế độ bảo vệ gì và giới hạn của nó: §5.7.1 |
+| Qua DoT, biện pháp "cổng nguồn ngẫu nhiên" không còn | 4 | Một kết nối TCP chỉ có một cổng nguồn, nên khả năng chống giả mạo đến từ **TLS** (và các kiểm tra phản hồi: ID, question), không đến từ việc ngẫu nhiên hóa cổng |
 | DDoS vào DNS `[2-83]` | — | Proxy chỉ nghe loopback, không mở ra LAN → không thành open resolver/khuếch đại |
 | Trẻ tự đổi DNS | 3 | Tài khoản Standard không đổi được cấu hình adapter |
 | DNS hard-code trong app (vd `8.8.8.8`) | 3/4 | Firewall chặn UDP/TCP 53 và 853 ra ngoài cho **mọi chương trình trừ** `ogk-service.exe` |
@@ -338,6 +339,36 @@ DnsGuard tự phân giải đích (không hard-code IP vì có thể thay đổi
 | "Smart multi-homed name resolution" của Windows hỏi song song mọi adapter | 7 | Đặt DNS loopback trên **tất cả** adapter; bật policy `DisableSmartNameResolution` |
 | VPN/proxy | 3/7 | AppGuard nhóm "VPN/Proxy"; chặn miền nhà cung cấp VPN |
 | Truy cập trực tiếp bằng IP | 3 | Ngoài phạm vi (ghi rõ trong báo cáo); có thể bổ sung firewall theo dải IP |
+
+### 5.7.1 DNS-over-TLS tới resolver upstream (T-064)
+
+DoT (RFC 7858) gói truy vấn DNS upstream của proxy trong TLS trên cổng TCP 853. Nó chỉ bảo vệ **chặng agent → resolver**: bản thân resolver vẫn thấy mọi câu hỏi. Cài đặt nằm trong `config.toml` cục bộ (`dot_mode`, `dot_server`, `dot_pin_sha256`), nên không đổi policy đã ký và không đổi giao thức với server.
+
+| Chế độ | Bảo vệ gì | Khi lỗi | Kẻ tấn công vẫn làm được gì |
+|---|---|---|---|
+| `off` (mặc định) | không thêm gì; vẫn UDP/53 như hiện nay (TCP/53 khi `TC=1`) | — | đọc và giả mạo truy vấn upstream trên đường truyền |
+| `opportunistic` | các câu hỏi trước **kẻ quan sát thụ động** (thử DoT trước, theo từng địa chỉ) | quay về UDP/53 tới cùng địa chỉ, nhớ "không có DoT" trong 10 phút, đếm `dot_fallback` | không xác thực resolver: chặn cổng 853 là ép được truy vấn dạng rõ (hạ cấp), và kẻ man-in-the-middle chủ động có thể kết thúc TLS bằng chứng chỉ bất kỳ rồi giả mạo câu trả lời |
+| `strict` | câu hỏi và câu trả lời trước **kẻ tấn công chủ động**, nhưng chỉ với một resolver (`dot_server`) mà phụ huynh đã ghim khóa qua kênh tin cậy (SHA-256 của SPKI, một hoặc hai pin để đổi khóa được); pin được kiểm tra **trước byte DNS đầu tiên** | `SERVFAIL` với tên thông thường; **không bao giờ dùng cổng 53** | không đọc hay giả mạo được lưu lượng tới resolver đã ghim; vẫn chặn được nó (khi đó tên của trẻ bị lỗi: đây là từ chối dịch vụ, không phải rò rỉ) |
+
+Tên NT6 trong `strict` (server OGK và các miền khẩn cấp) thử DoT đã ghim trước và, khi DoT lỗi **bất kỳ kiểu nào** (vắng mặt, không tới được, lỗi bắt tay, lệch pin), quay về dạng rõ qua danh sách upstream hiện tại; việc quay về này được đếm bằng `dot_nt6_fallback`. Lý do: (a) lệch pin là dấu hiệu bình thường của việc di chuyển mạng (hai mạng nhà đều có thể dùng router `192.168.1.1` với khóa khác nhau) và trẻ không được mất đường tới server hay truy cập khẩn cấp; (b) các tên này là allowlist công khai cố định, nên người quan sát không biết thêm gì ngoài những gì kết nối tới địa chỉ server đã lộ; (c) câu trả lời dạng rõ bị giả mạo không thể mạo danh server, vì kết nối của chính agent tới server được xác thực bằng khóa server đã ghim (T-053). Tên thông thường không bao giờ đi đường này. "Resolver của chính gia đình" là một **quy tắc triển khai** (phụ huynh trỏ máy tới resolver do mình kiểm soát và ghim nó); mã chỉ bảo đảm DoT đi tới các địa chỉ đã có trong danh sách upstream (T-031), không bao giờ tới resolver công cộng cài sẵn.
+
+Chi phí của DoT (RFC 7766, 8310, 8467):
+
+| Tầng | Hạng mục | Chi phí |
+|---|---|---|
+| 7 | Thông điệp DNS | giữ nguyên thông điệp, thêm tiền tố độ dài 2 byte (RFC 7766) |
+| 7 | Padding | padding EDNS(0) cho truy vấn tới bội số của 128 byte (RFC 8467), để kích thước TLS record không lộ độ dài tên |
+| 6/5 | TLS record | mỗi record có header 5 byte và tag AEAD 16 byte; TLS 1.3 thêm 1 byte loại nội dung bên trong, TLS 1.2 AES-GCM thêm nonce tường minh 8 byte; vài chục byte cho mỗi thông điệp |
+| 4 | Kết nối mới | 1 RTT TCP `[3-104]`, rồi 1 RTT TLS 1.3 `[2-56]` hoặc 2 RTT TLS 1.2 trước byte DNS đầu tiên (nối lại phiên rút ngắn phần TLS nhưng không gửi DNS ở lượt bay đầu) |
+| 4 | Kết nối bền vững | một kết nối cho mỗi địa chỉ, mỗi lúc một truy vấn; mỗi truy vấn sau tốn 1 RTT; agent đóng kết nối sau **30 s rảnh** (quy tắc của ứng dụng, không phải TCP keep-alive; đóng kết nối `[3-106]`) |
+| 4 | Truy vấn đầu sau khi rảnh | phải trả chi phí thiết lập; với resolver trong LAN khoảng 1 ms mỗi RTT |
+
+Tương tác với firewall và các giới hạn:
+- `doh-apply` (T-052) chặn TCP/UDP 853 tới các địa chỉ trong `data/doh_endpoints.csv` cho **mọi chương trình, kể cả service**; T-081 chỉ miễn cho `ogk-service.exe` ở cổng 853 và không ghi đè quy tắc đó.
+- Nếu resolver của gia đình nằm trong danh sách này (ví dụ `8.8.8.8` nhận từ DHCP), DoT tới nó bị chặn: `strict` lỗi (`SERVFAIL`) còn `opportunistic` quay về dạng rõ (`dot_fallback`).
+- Giới hạn khi di chuyển của `strict`: ở mạng khác (không có `dot_server` trong danh sách upstream, hoặc khóa khác sau cùng một địa chỉ) tên thông thường nhận `SERVFAIL` cho tới khi phụ huynh đổi cài đặt; nếu máy hay di chuyển, hãy dùng `opportunistic` hoặc `off`.
+
+Thiết kế đầy đủ, tiêu chí nghiệm thu và kế hoạch kiểm thử: `docs/specs/T-064.md`.
 
 ### 5.7b Khi DnsGuard chết thì sao?
 

@@ -1,4 +1,4 @@
-<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: bddba2dde8fc788b059d6f0e443f7414f7191c896e5464e5ba455b9947ac5e30 — update this file whenever the source changes -->
+<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 2b3162a01c0f1ef4c788a24effccf858d199716686d68cedb5c49d9d8927f22b — update this file whenever the source changes -->
 # 03 — Analysing the project from a Computer Networks perspective
 
 > This is the **main grading focus** ("systems and network programming techniques"). Each OGK feature is dissected along the layered model, with real byte counts and references to the lecture slides of **Kurose & Ross, *Computer Networking: A Top-Down Approach*, v9.0** in the form `[Ch-slide]`, e.g. `[2-76]` = Chapter 2, slide 76.
@@ -330,7 +330,8 @@ DnsGuard resolves the target itself (no hard-coded IPs because they can change) 
 | Threat | Layer | DnsGuard countermeasure |
 |-----------|------|----------------------|
 | Response spoofing/poisoning (guessing the 16-bit ID + port) | 7/4 | **Random ID** (`secrets.randbits(16)`) + **random source port** for every upstream query; check that the question in the reply matches the query |
-| Leaking the child's queries on the wire (Confidentiality) | 7 | Optional **DoT 853** to a trusted resolver chosen by the family (e.g. the router's resolver) |
+| Leaking the child's queries on the wire (Confidentiality) | 7 | **DoT 853** is implemented as the local setting `dot_mode` (`off` by default, `opportunistic`, `strict`) with SPKI pins; it goes only to the resolver addresses the proxy already uses upstream. What each mode protects and its limits: §5.7.1 |
+| Over DoT the "random source port" protection no longer exists | 4 | One TCP connection has one source port, so spoofing resistance comes from **TLS** (and the reply checks: ID, question), not from port randomness |
 | DDoS against DNS `[2-83]` | — | The proxy listens only on loopback, not on the LAN → cannot become an open resolver/amplifier |
 | The child changes DNS | 3 | A Standard account cannot change adapter configuration |
 | DNS hard-coded in an app (e.g. `8.8.8.8`) | 3/4 | The firewall blocks outbound UDP/TCP 53 and 853 for **every program except** `ogk-service.exe` |
@@ -339,6 +340,36 @@ DnsGuard resolves the target itself (no hard-coded IPs because they can change) 
 | Windows "Smart multi-homed name resolution" queries every adapter in parallel | 7 | Set loopback DNS on **all** adapters; enable the `DisableSmartNameResolution` policy |
 | VPN/proxy | 3/7 | AppGuard "VPN/Proxy" group; block VPN provider domains |
 | Direct access by IP | 3 | Out of scope (stated clearly in the report); firewall rules by IP range can be added |
+
+### 5.7.1 DNS-over-TLS upstream (T-064)
+
+DoT (RFC 7858) wraps the proxy's upstream DNS query in TLS on TCP port 853. It protects **only the hop agent → resolver**: the resolver still sees every question. The setting lives in the local `config.toml` (`dot_mode`, `dot_server`, `dot_pin_sha256`), so there is no change to the signed policy or to the protocol with the server.
+
+| Mode | What it protects | On failure | What an attacker can still do |
+|---|---|---|---|
+| `off` (default) | nothing new; today's UDP/53 (with TCP/53 on `TC=1`) | — | read and forge upstream queries on the path |
+| `opportunistic` | the questions against a **passive observer** (DoT first, per address) | falls back to UDP/53 for the same address, remembers "no DoT" for 10 minutes, counts `dot_fallback` | does not authenticate the resolver: blocking port 853 forces clear text (a downgrade), and an active man-in-the-middle can terminate TLS with any certificate and forge answers |
+| `strict` | the questions and the answers against an **active attacker**, but only for the one resolver (`dot_server`) whose key the parent pinned through a trusted channel (SHA-256 of the SPKI, one or two pins so the key can be rotated); the pin is checked **before the first DNS byte** | `SERVFAIL` for ordinary names; **never port 53** | cannot read or forge the traffic to the pinned resolver; can still block it (the child's names then fail, which is a denial, not a leak) |
+
+NT6 names in `strict` (the OGK server and the emergency domains) try the pinned DoT first and, on **any** DoT failure (absent, unreachable, handshake error, pin mismatch), fall back to clear text through the current upstream list; the fallback is counted as `dot_nt6_fallback`. Reasons: (a) a mismatch is the normal signature of roaming (two home networks can both use a router at `192.168.1.1` with different keys) and the child must not lose the server or emergency access; (b) the names are a fixed public allowlist, so the observer learns nothing beyond what the connection to the server address already shows; (c) a forged clear answer cannot impersonate the server, because the agent's own connection to the server is authenticated by the pinned server key (T-053). Ordinary names never take this path. "The family's own resolver" is a **deployment rule** (the parent points the PC at a resolver they control and pins it); the code only guarantees that DoT goes to the addresses already in the upstream list (T-031), never to a built-in public resolver.
+
+Cost of DoT (RFC 7766, 8310, 8467):
+
+| Layer | Item | Cost |
+|---|---|---|
+| 7 | DNS message | the same message plus a 2-byte length prefix (RFC 7766) |
+| 7 | Padding | EDNS(0) padding of the query to a multiple of 128 bytes (RFC 8467), so the TLS record size does not reveal the name length |
+| 6/5 | TLS records | per record a 5-byte header and a 16-byte AEAD tag; TLS 1.3 adds one inner content-type byte, TLS 1.2 AES-GCM an 8-byte explicit nonce; a few tens of bytes per message |
+| 4 | New connection | 1 TCP RTT `[3-104]`, then 1 TLS 1.3 RTT `[2-56]` or 2 TLS 1.2 RTT before the first DNS byte (resumption shortens the TLS part but sends no DNS in the first flight) |
+| 4 | Persistent connection | one connection per address, one query at a time; each later query costs 1 RTT; the agent closes it after **30 s idle** (an application rule, not TCP keep-alive; teardown `[3-106]`) |
+| 4 | First query after idle | pays the setup; on a LAN resolver about 1 ms per RTT |
+
+Firewall interaction and limits:
+- `doh-apply` (T-052) blocks TCP/UDP 853 to the addresses in `data/doh_endpoints.csv` for **every program, including the service**; T-081 exempts only `ogk-service.exe` on 853 and does not override that rule.
+- If the family's resolver is one of the listed addresses (for example `8.8.8.8` from DHCP), DoT to it is blocked: `strict` fails (`SERVFAIL`) and `opportunistic` falls back (`dot_fallback`).
+- Roaming limit of `strict`: on another network (no `dot_server` in the upstream list, or another key behind the same address) ordinary names get `SERVFAIL` until the parent changes the setting; use `opportunistic` or `off` if the PC roams a lot.
+
+Full design, acceptance criteria and test plan: `docs/specs/T-064.md`.
 
 ### 5.7b What if DnsGuard dies?
 
