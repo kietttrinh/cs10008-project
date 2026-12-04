@@ -139,10 +139,15 @@ def _allowed_counts(path: str, exemptions: dict, root: pathlib.PurePath) -> dict
     return dict(exemptions.get("files", {}).get(rel, {}))
 
 
-def tls_findings(path: str, text: str, exemptions: dict, root: pathlib.PurePath | None = None) -> list[tuple[int, str]]:
-    """Return (offset of the first occurrence, message) for every TLS token used too often.
+def tls_findings(
+    path: str, text: str, exemptions: dict, root: pathlib.PurePath | None = None, exact: bool = False
+) -> list[tuple[int, str]]:
+    """Return (offset of the first occurrence, message) for every TLS token used wrongly.
 
     `root` is the repository root (default: this guard's own repository); tests pass a fake one.
+    `exact` is for a whole-file scan: an allowlisted token must then appear exactly as often as
+    allowed, so an approval that is no longer used is reported instead of lingering. The edit hook
+    sees only a fragment and keeps the default upper bound.
     Owner: SV-Server (shared edit by SV-Client) · Task: T-064
     """
     allowed = _allowed_counts(path, exemptions, root or GUARD_ROOT)
@@ -156,6 +161,12 @@ def tls_findings(path: str, text: str, exemptions: dict, root: pathlib.PurePath 
                 f"({name}: {len(matches)} found, {limit} allowed in this file)."
             )
             found.append((matches[0].start(), msg))
+        elif exact and len(matches) < limit:
+            msg = (
+                f"Stale TLS allowance ({name}: {len(matches)} found, {limit} allowed in this file); "
+                "lower the count in tls_exemptions.json (or remove the entry) so the approval matches the code."
+            )
+            found.append((0, msg))
     return found
 
 
@@ -180,7 +191,20 @@ def stale_exemptions(root: pathlib.Path, exemptions: dict) -> list[str]:
 
 
 CODE_EXT = (".py", ".js", ".ts", ".html", ".jinja", ".j2", ".ps1", ".iss", ".toml", ".yaml", ".yml", ".json")
-SKIP_PARTS = ("tools/guards/", "/tests/fixtures/forbidden_")
+# Infrastructure that is not inspected, matched on the repository-relative path (never on a substring):
+# the guard's own folder, and deliberately bad fixtures in a tests/ folder one or two levels deep.
+_SKIP_PATTERN = re.compile(r"tools/guards/|(?:apps/[^/]+|packages/[^/]+|tools)/tests/fixtures/forbidden_")
+
+
+def is_skipped(path: str, root: pathlib.PurePath | None = None) -> bool:
+    """True only for the guard's own files and the forbidden-code fixtures under the repository root.
+
+    Owner: SV-Server (shared edit by SV-Client) · Task: T-064
+    Why: matching "the path contains tools/guards/" let apps/server/tools/guards/x.py escape every
+    rule. A path outside the root, or with `..` segments, is never skipped, so it gets inspected.
+    """
+    rel = _root_relative(path, root or GUARD_ROOT)
+    return rel is not None and _SKIP_PATTERN.match(rel) is not None
 
 
 def collect_text(tool_input: dict) -> str:
@@ -203,7 +227,7 @@ def main() -> int:
         return 0
     ti = payload.get("tool_input", {}) or {}
     path = str(ti.get("file_path", ""))
-    if not path.endswith(CODE_EXT) or any(s in path.replace("\\", "/") for s in SKIP_PARTS):
+    if not path.endswith(CODE_EXT) or is_skipped(path):
         return 0
     text = collect_text(ti)
     try:

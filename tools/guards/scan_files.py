@@ -12,7 +12,7 @@ from pre_edit_guard import (
     CODE_EXT,
     GUARD_ROOT,
     RULES,
-    SKIP_PARTS,
+    is_skipped,
     load_exemptions,
     stale_exemptions,
     tls_findings,
@@ -32,7 +32,7 @@ def scan_file(p: str, exemptions: dict, root: pathlib.Path) -> int:
     for pat, msg in RULES:
         if m := re.search(pat, text):
             problems.append((m.start(), msg))
-    problems += tls_findings(p, text, exemptions, root)
+    problems += tls_findings(p, text, exemptions, root, exact=True)
     for offset, msg in problems:
         line = text.count("\n", 0, offset) + 1
         print(f"{p}:{line}: {msg}", file=sys.stderr)
@@ -48,7 +48,7 @@ def main(paths: list[str], exemptions: dict | None = None, root: pathlib.Path | 
     root = root or REPO_ROOT
     bad = 0
     for p in paths:
-        if not p.endswith(CODE_EXT) or any(s in p.replace("\\", "/") for s in SKIP_PARTS):
+        if not p.endswith(CODE_EXT) or is_skipped(p, root):
             continue
         bad += scan_file(p, exemptions, root)
     for msg in stale_exemptions(root, exemptions):

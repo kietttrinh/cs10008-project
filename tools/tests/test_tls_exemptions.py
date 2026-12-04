@@ -5,6 +5,7 @@ source file that contains them literally, and this test file would be blocked to
 """
 
 import importlib.util
+import io
 import json
 import pathlib
 import sys
@@ -218,3 +219,118 @@ def test_t064_scan_files_rejects_a_copy_nested_deeper_than_the_listed_path(
     (tmp_path / LISTED).write_text("# real file\n", encoding="utf-8")
     assert scan.main([str(nested)], exemptions=EXEMPTIONS, root=tmp_path) == 1
     assert CERT in capsys.readouterr().err
+
+
+# --- Infrastructure exclusions are anchored to the repository-relative path ---------------------
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "tools/guards/pre_edit_guard.py",
+        "./tools/guards/anything.py",
+        "/work/repo/tools/guards/anything.py",
+        "apps/agent/tests/fixtures/forbidden_sample.py",
+        "packages/ogk_core/tests/fixtures/forbidden_sample.py",
+        "/work/repo/apps/server/tests/fixtures/forbidden_sample.py",
+    ],
+)
+def test_t064_guard_skips_only_real_infrastructure_paths(path: str):
+    assert guard.is_skipped(path, ROOT)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "apps/server/tools/guards/evil.py",  # the text appears, but not at the repository root
+        "/work/repo/apps/agent/tools/guards/evil.py",
+        "xtools/guards/evil.py",
+        "tools/guards_extra/evil.py",
+        "tools/guards/../../apps/server/evil.py",  # dot-dot: never trusted
+        "/other/repo/tools/guards/evil.py",  # absolute path outside the root
+        "apps/agent/ogk_agent/tests/fixtures/forbidden_evil.py",  # a production subtree with that spelling
+        "apps/agent/tests/fixtures/allowed_evil.py",
+        "xapps/agent/tests/fixtures/forbidden_evil.py",
+    ],
+)
+def test_t064_guard_does_not_skip_a_path_that_merely_contains_the_text(path: str):
+    assert not guard.is_skipped(path, ROOT)
+
+
+def test_t064_guard_skip_check_handles_windows_paths():
+    root = pathlib.PureWindowsPath("C:/repo")
+    assert guard.is_skipped("C:\\repo\\tools\\guards\\x.py", root)
+    assert not guard.is_skipped("C:\\repo\\apps\\server\\tools\\guards\\x.py", root)
+
+
+def test_t064_scan_files_still_scans_a_nested_tools_guards_directory(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+):
+    nested = tmp_path / "apps" / "server" / "tools" / "guards" / "evil.py"
+    nested.parent.mkdir(parents=True)
+    nested.write_text(f"ctx.verify_mode = ssl.{CERT}\n", encoding="utf-8")
+    real = tmp_path / "tools" / "guards" / "own.py"
+    real.parent.mkdir(parents=True)
+    real.write_text(f"PATTERN = '{CERT}'\n", encoding="utf-8")
+    assert scan.main([str(nested)], exemptions={"files": {}}, root=tmp_path) == 1
+    assert CERT in capsys.readouterr().err
+    assert scan.main([str(real)], exemptions={"files": {}}, root=tmp_path) == 0
+
+
+def _run_hook(monkeypatch: pytest.MonkeyPatch, file_path: str, content: str) -> int:
+    payload = json.dumps({"tool_input": {"file_path": file_path, "content": content}})
+    monkeypatch.setattr(sys, "stdin", io.StringIO(payload))
+    return guard.main()
+
+
+def test_t064_edit_hook_blocks_a_nested_tools_guards_directory(monkeypatch: pytest.MonkeyPatch):
+    body = f"ctx.verify_mode = ssl.{CERT}\n"
+    nested = str(guard.GUARD_ROOT / "apps" / "server" / "tools" / "guards" / "evil.py")
+    own = str(guard.GUARD_ROOT / "tools" / "guards" / "own.py")
+    assert _run_hook(monkeypatch, nested, body) == 2
+    assert _run_hook(monkeypatch, own, body) == 0
+
+
+# --- Whole-file scan requires the exact count; the edit hook keeps the upper bound ------------------
+
+ONLY_CERT = f"ctx.verify_mode = ssl.{CERT}\n"
+
+
+def test_t064_scan_files_reports_a_stale_allowance(tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]):
+    listed = tmp_path / LISTED
+    listed.parent.mkdir(parents=True)
+    listed.write_text(ONLY_CERT, encoding="utf-8")  # the hostname check was removed, the allowance remains
+    assert scan.main([str(listed)], exemptions=EXEMPTIONS, root=tmp_path) == 1
+    err = capsys.readouterr().err
+    assert f"{listed}:1:" in err
+    assert "check_hostname" in err and "1 allowed" in err and "0 found" in err and "lower the count" in err
+
+
+def test_t064_scan_files_accepts_equality_and_a_zero_allowance(tmp_path: pathlib.Path):
+    listed = tmp_path / LISTED
+    listed.parent.mkdir(parents=True)
+    listed.write_text(ONE_EACH, encoding="utf-8")
+    assert scan.main([str(listed)], exemptions=EXEMPTIONS, root=tmp_path) == 0
+    listed.write_text(ONLY_CERT, encoding="utf-8")
+    only_cert = {"files": {LISTED: {CERT: 1, HOST: 0}}}
+    assert scan.main([str(listed)], exemptions=only_cert, root=tmp_path) == 0
+
+
+def test_t064_scan_files_still_rejects_more_than_allowed(tmp_path: pathlib.Path):
+    listed = tmp_path / LISTED
+    listed.parent.mkdir(parents=True)
+    listed.write_text(ONE_EACH + f"other.{HOST}\n", encoding="utf-8")
+    assert scan.main([str(listed)], exemptions=EXEMPTIONS, root=tmp_path) == 1
+
+
+def test_t064_edit_hook_fragment_check_keeps_the_upper_bound_only():
+    # An edit fragment may hold fewer tokens than the whole file, so "fewer" is fine there.
+    assert guard.tls_violations(LISTED, ONLY_CERT, EXEMPTIONS) == []
+    assert guard.tls_violations(LISTED, "x = 1\n", EXEMPTIONS) == []
+
+
+def test_t064_real_allowlist_passes_on_the_real_tree(capsys: pytest.CaptureFixture[str]):
+    real = guard.GUARD_ROOT / LISTED
+    assert real.is_file()
+    assert scan.main([str(real)]) == 0
+    assert capsys.readouterr().err == ""
