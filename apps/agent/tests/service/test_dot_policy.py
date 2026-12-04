@@ -147,6 +147,21 @@ async def test_t064_fail_closed_upstream_answers_servfail_and_keeps_code() -> No
     assert upstream.code == "config_bad_value"
 
 
+async def test_t064_fail_closed_upstream_uses_its_fallback_for_nt6_names_only() -> None:
+    calls: list[str] = []
+
+    async def fallback(ctx: Ctx) -> DNSRecord:
+        calls.append(ctx.qname)
+        return ctx.req.reply()
+
+    upstream = FailClosedUpstream("config_bad_value", fallback)
+    assert upstream.nt6_fallback is fallback
+    assert (await upstream(make_ctx("server.test", "nt6"))).header.rcode == RCODE.NOERROR
+    assert (await upstream(make_ctx("other.test", ""))).header.rcode == RCODE.SERVFAIL
+    assert calls == ["server.test."]
+    assert (await FailClosedUpstream("x")(make_ctx("server.test", "nt6"))).header.rcode == RCODE.SERVFAIL
+
+
 # ---------------------------------------------------------------- opportunistic
 
 

@@ -27,7 +27,7 @@ from dnslib import RCODE, DNSRecord
 from ogk_core.domain.clock import Clock
 
 from ogk_agent.modules.dns_guard.dot_upstream import DotPinMismatchError, DotTransportError
-from ogk_agent.modules.dns_guard.pipeline import Ctx
+from ogk_agent.modules.dns_guard.pipeline import Ctx, Next
 
 log = structlog.get_logger()
 
@@ -79,18 +79,25 @@ def _canonical(address: str) -> str:
 
 
 class FailClosedUpstream:
-    """Answers SERVFAIL to everything. Used when the DoT settings are invalid.
+    """Answers SERVFAIL to ordinary names. Used when the DoT settings are invalid.
 
     Why: a typo in a strict pin must not silently turn into plain clear-text DNS. Failing closed is loud
     (the child's DNS stops, the health shows the code) and a parent notices and fixes it.
 
+    NT6 names are the exception, for the same reason as in strict mode: the agent must still reach the OGK server
+    (and the child emergency help) to be repaired or told about the problem. They are a fixed public list, so
+    sending them in clear text through `nt6_fallback` reveals nothing the connection to the server does not.
+
     Owner: SV-Client · Task: T-064
     """
 
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, nt6_fallback: Next | None = None) -> None:
         self.code = code  # the config error code, shown in the DNS module's health
+        self.nt6_fallback = nt6_fallback  # a plain upstream used for NT6 names only (None: they fail too)
 
     async def __call__(self, ctx: Ctx) -> DNSRecord:
+        if ctx.verdict.reason == _NT6 and self.nt6_fallback is not None:
+            return await self.nt6_fallback(ctx)
         return _servfail(ctx.req)
 
 

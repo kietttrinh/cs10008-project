@@ -36,6 +36,8 @@ from ogk_agent.modules.dns_config import (
     select_upstreams,
     static_upstreams,
 )
+from ogk_agent.modules.dns_guard.dot_policy import DotPolicyUpstream, FailClosedUpstream
+from ogk_agent.modules.dns_guard.dot_upstream import DotUpstream
 from ogk_agent.modules.dns_guard.module import DnsGuard
 from ogk_agent.modules.dns_guard.pipeline import UdpUpstream
 from ogk_agent.modules.policy_engine import PolicyEngine
@@ -240,7 +242,8 @@ def build_production_agent(
     gate.attach(bus)
     modules = _build_policy_modules(bus, ctx, gate, sessions, exempt_domains, platform)
     if platform == "win32":
-        modules.extend(_build_dns_modules(bus, ctx, gate, exempt_domains, dns_configurator))
+        dot_config = _dot_settings(data_dir)
+        modules.extend(_build_dns_modules(bus, ctx, gate, exempt_domains, dns_configurator, dot_config))
     if dev_tray and dev_tray_available():
         modules.insert(0, _make_dev_tray(bus, ctx, sessions, platform))
     return Agent(bus, ctx, modules)
@@ -293,6 +296,7 @@ def _build_dns_modules(
     gate: EnforcementGate,
     exempt_domains: Sequence[str],
     configurator: SystemDnsConfigurator | None,
+    dot_config: tuple[AgentConfig, str | None] = (AgentConfig(), None),
 ) -> tuple[DnsGuard, DnsConfigModule]:
     if configurator is None:
         from ogk_agent.platform.windows.dns_config import WindowsDnsConfigurator
@@ -307,11 +311,8 @@ def _build_dns_modules(
         # The first adapter pass can retry discovery. Until then, forwarding returns SERVFAIL.
         log.warning("dns_upstream_discovery_failed")
         servers = []
-    upstream = UdpUpstream([(server, 53) for server in servers])
-
-    def set_upstreams(servers: list[str]) -> None:
-        # Replace the list so a query in progress can finish walking its old list.
-        upstream.servers = [(server, 53) for server in servers]
+    upstream = _dns_upstream(ctx, dot_config, servers)
+    set_upstreams = _upstream_setter(upstream)
 
     doh_hosts = [endpoint.host for endpoint in find_doh_endpoints(ctx.data_dir)]
     guard = DnsGuard(bus, ctx, upstream=upstream, allowlist=exempt_domains, doh_hosts=doh_hosts)
@@ -325,6 +326,53 @@ def _build_dns_modules(
         upstream_setter=set_upstreams,
     )
     return guard, dns_config
+
+
+def _dns_upstream(
+    ctx: AgentContext, dot_config: tuple[AgentConfig, str | None], servers: list[str]
+) -> UdpUpstream | DotPolicyUpstream | FailClosedUpstream:
+    """Choose how DNS queries leave the PC: fail closed, plain UDP, or DNS-over-TLS (T-064).
+
+    `dot_config` is (the validated config, the DoT error code or None). Order matters: an invalid DoT setting
+    is checked FIRST so that a typo in a strict pin can never end up as plain clear-text DNS.
+    """
+    config, dot_error = dot_config
+    if dot_error is not None:
+        log.error("dot_config_invalid")  # the fixed code only: no key, value, address or pin
+        # Ordinary names get SERVFAIL; only NT6 names (the OGK server, emergency help) use plain UDP.
+        return FailClosedUpstream(dot_error, UdpUpstream([(server, 53) for server in servers]))
+    if config.dot_mode == "off":
+        return UdpUpstream([(server, 53) for server in servers])  # exactly as before T-064
+    strict = config.dot_mode == "strict"
+    return DotPolicyUpstream(
+        dot=DotUpstream(clock=ctx.clock, pins=config.dot_pins if strict else ()),
+        udp=UdpUpstream([]),  # the policy tells it which address to ask, so its own list stays empty
+        servers=servers,
+        mode="strict" if strict else "opportunistic",
+        strict_server=config.dot_server if strict else None,
+        clock=ctx.clock,
+    )
+
+
+def _upstream_setter(
+    upstream: UdpUpstream | DotPolicyUpstream | FailClosedUpstream,
+) -> Callable[[list[str]], None]:
+    """Build the callback the adapter pass uses to hand over a new resolver list."""
+
+    def set_upstreams(servers: list[str]) -> None:
+        if isinstance(upstream, FailClosedUpstream):
+            # Ordinary names get SERVFAIL whatever the list is; only the NT6 fallback needs the new list.
+            fallback = upstream.nt6_fallback
+            if fallback is not None:
+                fallback.servers = [(server, 53) for server in servers]
+            return
+        if isinstance(upstream, DotPolicyUpstream):
+            upstream.set_servers(servers)  # also retires the DoT state of an address that disappeared
+            return
+        # Replace the list so a query in progress can finish walking its old list.
+        upstream.servers = [(server, 53) for server in servers]
+
+    return set_upstreams
 
 
 def _bind_dns_gate(bus: EventBus, gate: EnforcementGate, guard: DnsGuard) -> None:
@@ -391,6 +439,36 @@ def _runtime_config(data_dir: Path) -> tuple[AgentConfig, OfflinePolicyStrategy]
         log.warning("config_load_failed", code="config_bad_value")
     defaults = AgentConfig()
     return defaults, get_strategy(defaults.strategy)
+
+
+def _dot_settings(data_dir: Path) -> tuple[AgentConfig, str | None]:
+    """Return (config, DoT error code) for the DNS upstream; the code is None when DoT may be used as configured.
+
+    `_runtime_config` swaps ANY bad `config.toml` for defaults, which is fine for most keys but not for DoT: a
+    typo in a strict pin would silently give clear-text DNS. So when loading fails AND the file mentions a
+    `dot_` key, the caller must fail closed. Every other config error keeps today's behaviour (defaults).
+
+    Known consequence (accepted): the rule looks at the text, not at which key is wrong. A file that has valid
+    `dot_` settings AND an unrelated bad value (for example a bad `strategy`) also fails closed, because the
+    whole file is rejected and we cannot know what the parent meant for DoT.
+    """
+    try:
+        return load_config(data_dir / "config.toml"), None
+    except ConfigError as exc:
+        code = exc.code
+    except ValueError:
+        code = "config_bad_value"
+    # The warning for this failure is already logged by `_runtime_config`, so it is not repeated here.
+    return AgentConfig(), (code if _mentions_dot_keys(data_dir / "config.toml") else None)
+
+
+def _mentions_dot_keys(path: Path) -> bool:
+    """True if the raw text of the file contains `dot_`. Reads at most 64 KB; a read error means "no"."""
+    try:
+        with path.open("rb") as handle:
+            return b"dot_" in handle.read(65536)
+    except OSError:
+        return False
 
 
 def _policy_verifier(data_dir: Path, child_id: str | None) -> PolicyVerifier | None:

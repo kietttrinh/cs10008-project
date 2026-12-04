@@ -22,6 +22,7 @@ from ogk_core.domain.domain_matcher import SuffixTrie
 from ogk_core.domain.policy import Policy
 
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
+from ogk_agent.modules.dns_guard.dot_policy import DotPolicyUpstream, FailClosedUpstream
 from ogk_agent.modules.dns_guard.pipeline import (
     AlwaysAllowFilter,
     CacheFilter,
@@ -163,6 +164,7 @@ class DnsGuard(Module):
         super().__init__(bus, ctx)
         _check_loopback(listen)
         self._listen = tuple(listen)
+        self._upstream = upstream  # kept so stop() can close it and health() can look at its DoT state
         self._rules = rules or SuffixTrie()
         self._policy = PolicyFilter(self._rules, on_block)
         self._cache = CacheFilter()
@@ -250,12 +252,29 @@ class DnsGuard(Module):
                 self._servers = []
                 raise
             self._servers = []
-            for result in results:
-                if isinstance(result, Exception):
-                    raise result  # the first problem, reported after everything was closed
+            first_error = next((result for result in results if isinstance(result, Exception)), None)
+            try:
+                await self._close_upstream()  # after the listeners: no query can reach the upstream any more
+            except Exception as exc:
+                first_error = first_error or exc  # never hide the first problem behind a later one
+            if first_error is not None:
+                raise first_error  # reported after everything was closed
+
+    async def _close_upstream(self) -> None:
+        """Close the DoT connections if the upstream has any. `UdpUpstream` has none and is left alone."""
+        closer = getattr(self._upstream, "aclose", None)
+        if closer is not None:
+            await closer()
 
     async def health(self) -> HealthReport:
-        """Report from the real sockets, not from a flag, so a dead listener is noticed."""
+        """Report from the real sockets, not from a flag, so a dead listener is noticed.
+
+        Two DNS-over-TLS (T-064) additions to the detail of a healthy report, fixed codes only (never an
+        address, a pin or a name): `dot_config_invalid:<code>` for an upstream that fails closed, and the latest
+        event code of a DoT policy upstream. A fail-closed guard is deliberately HEALTHY: its listeners work, so
+        the adapters are pointed at it and the PC's DNS stops loudly (SERVFAIL) instead of bypassing the filter,
+        and the Supervisor does not restart it in a loop.
+        """
         if not self._servers:
             return HealthReport(False, "not_serving", "not_started")
         for srv in self._servers:
@@ -265,7 +284,12 @@ class DnsGuard(Module):
                 return HealthReport(False, "not_serving", f"udp{family}")  # protocol only, never an address
             if not tcp_ok:
                 return HealthReport(False, "not_serving", f"tcp{family}")
-        return HealthReport(True, "ok", "ipv6_unavailable" if self._ipv6_unavailable else "")
+        details = ["ipv6_unavailable"] if self._ipv6_unavailable else []
+        if isinstance(self._upstream, FailClosedUpstream):
+            details.append(f"dot_config_invalid:{self._upstream.code}")
+        elif isinstance(self._upstream, DotPolicyUpstream) and self._upstream.last_code is not None:
+            details.append(self._upstream.last_code)
+        return HealthReport(True, "ok", ",".join(details))
 
     def endpoints(self) -> list[tuple[str, int]]:
         """(host, real bound port) of every started listener. Tests use it with port 0."""
