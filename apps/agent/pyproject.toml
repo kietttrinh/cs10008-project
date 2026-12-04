@@ -6,6 +6,7 @@ requires-python = ">=3.12"
 dependencies = [
   "ogk-core",
   "dnslib>=0.9.24",
+  "cryptography>=43",
   "httpx[http2]>=0.27",
   "websockets>=13",
   "psutil>=6",
