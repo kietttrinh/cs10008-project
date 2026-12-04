@@ -112,6 +112,13 @@ class DohHostFilter(DnsFilter):
 
 
 class SafeSearchFilter(DnsFilter):
+    """Rewrites known search/video host names to their "restricted mode" CNAME target (F2.5).
+
+    If the lookup of the target fails, that failure (SERVFAIL, NXDOMAIN, ...) is returned unchanged.
+
+    Owner: SV-Client · Task: T-064 (failure handling)
+    """
+
     MAP: ClassVar[dict[str, str]] = {
         "www.google.com": "forcesafesearch.google.com",
         "www.google.com.vn": "forcesafesearch.google.com",
@@ -135,6 +142,11 @@ class SafeSearchFilter(DnsFilter):
         r = ctx.req.reply()
         r.header.aa = 0
         r.header.ra = 1
+        if up.header.rcode != RCODE.NOERROR:
+            # The lookup of the safe target failed (SERVFAIL, NXDOMAIN, ...). Pass the failure on as it is: a CNAME
+            # without an address would look like success and hide that the resolver could not be reached.
+            r.header.rcode = up.header.rcode
+            return r
         r.add_answer(RR(ctx.qname, QTYPE.CNAME, rdata=CNAME(target), ttl=300))
         for rr in up.rr:
             r.add_answer(rr)
@@ -214,20 +226,34 @@ class UdpUpstream:
         self.servers, self.timeout = servers, timeout
 
     async def __call__(self, ctx: Ctx) -> DNSRecord:
-        q = DNSRecord.parse(ctx.req.pack())
+        """Ask every configured server in order; the first reply wins, SERVFAIL when all of them failed."""
+        for host, port in self.servers:
+            reply = await self.query_server(host, port, ctx)
+            if reply is not None:
+                return reply
+        r = ctx.req.reply()
+        r.header.rcode = RCODE.SERVFAIL
+        return r
+
+    async def query_server(self, host: str, port: int, ctx: Ctx) -> DNSRecord | None:
+        """Ask ONE server (two attempts, the second with a longer timeout); None when every attempt failed.
+
+        Public so that a wrapper which chooses the server itself (the DNS-over-TLS policy) can reuse the same
+        clear-text rules: fresh random ID, EDNS hygiene, TC=1 -> TCP, and the client's ID put back on the reply.
+
+        Owner: SV-Client · Task: T-064
+        """
+        q = DNSRecord.parse(ctx.req.pack())  # a copy: the client's request must stay unchanged
         q.header.id = secrets.randbits(16)
         # EDNS hygiene: drop the client's OPT (its size is for the client, not for us) and advertise our own 1232.
         q.ar = [rr for rr in q.ar if rr.rtype != QTYPE.OPT]
         q.add_ar(EDNS0(udp_len=1232))
-        for host, port in self.servers:
-            for attempt in range(2):
-                reply = await self._try_once(host, port, q, attempt)
-                if reply is not None:
-                    reply.header.id = ctx.req.header.id
-                    return reply
-        r = ctx.req.reply()
-        r.header.rcode = RCODE.SERVFAIL
-        return r
+        for attempt in range(2):
+            reply = await self._try_once(host, port, q, attempt)
+            if reply is not None:
+                reply.header.id = ctx.req.header.id
+                return reply
+        return None
 
     async def _try_once(self, host: str, port: int, q: DNSRecord, attempt: int) -> DNSRecord | None:
         """Run one UDP attempt (plus TCP fallback on TC=1); return None on any network or format error."""
