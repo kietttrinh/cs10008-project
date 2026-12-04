@@ -49,12 +49,12 @@ from ogk_agent.platform.ports import SystemDnsConfigurator
 from ogk_agent.platform.session_signals import SessionInfo
 from ogk_agent.platform.system_clock import SystemClock
 from ogk_agent.service.bus_messages import PolicyActivated, SessionChanged, TrayConnected, TrayLost
-from ogk_agent.service.config import AgentConfig, ConfigError, load_config
+from ogk_agent.service.config import AgentConfig, ConfigError, is_dot_like_key, load_config_lenient
 from ogk_agent.service.event_bus import EventBus
 from ogk_agent.service.gate import EnforcementGate
 from ogk_agent.service.logging_setup import configure_logging
 from ogk_agent.service.paths import service_data_dir
-from ogk_agent.service.resources import dev_tray_available, find_doh_endpoints, find_nt6_allowlist
+from ogk_agent.service.resources import dev_tray_available, find_doh_endpoints, find_nt6_allowlist, server_url_host
 from ogk_agent.service.status import StatusWriter
 from ogk_agent.service.supervisor import Supervisor, SupervisorConfig
 from ogk_agent.store.pinned_keys import PinnedKeysError, load_pinned_keys
@@ -232,7 +232,7 @@ def build_production_agent(
     platform = sys.platform if platform is None else platform
     data_dir = service_data_dir(platform=platform)
     configure_logging(data_dir)
-    exempt_domains = find_nt6_allowlist(data_dir)
+    exempt_domains = _with_server_host(find_nt6_allowlist(data_dir), data_dir)
     sessions = _production_session_info(platform)
     if dev_tray and dev_tray_available() and os.environ.get("OGK_DEV_ANY_SESSION") == "1":
         # Demo only (Remote Desktop): this session counts as the console. See the class docstring.
@@ -249,6 +249,24 @@ def build_production_agent(
     if dev_tray and dev_tray_available():
         modules.insert(0, _make_dev_tray(bus, ctx, sessions, platform))
     return Agent(bus, ctx, modules)
+
+
+def _with_server_host(domains: frozenset[str], data_dir: Path) -> frozenset[str]:
+    """Add the host name of the configured OGK server to the NT6 names.
+
+    Why: the file list is built before the config is read, but the agent must always be able to resolve its own
+    server (also in strict DoT mode and when the DoT settings are invalid). Only the validated host name is added
+    (see `server_url_host`), and only when the config loaded: a broken or missing config changes nothing, and this
+    step can never stop the service from starting.
+
+    Owner: SV-Client · Task: T-064
+    """
+    try:
+        config, _dot_error = load_config_lenient(data_dir / "config.toml")
+    except (ConfigError, ValueError, OSError):
+        return domains  # the real error is reported by `_runtime_config`, not here
+    host = server_url_host(config.server_url)
+    return domains | {host} if host else domains
 
 
 def _build_policy_modules(
@@ -314,11 +332,11 @@ def _build_dns_modules(
         log.warning("dns_upstream_discovery_failed")
         servers = []
     upstream = _dns_upstream(ctx, dot_config, servers)
-    set_upstreams = _upstream_setter(upstream)
 
     doh_hosts = [endpoint.host for endpoint in find_doh_endpoints(ctx.data_dir)]
     guard = DnsGuard(bus, ctx, upstream=upstream, allowlist=exempt_domains, doh_hosts=doh_hosts)
     _bind_dns_gate(bus, gate, guard)
+    set_upstreams = _upstream_setter(upstream, guard.flush_cache)
     dns_config = DnsConfigModule(
         bus,
         ctx,
@@ -342,7 +360,9 @@ def _dns_upstream(
     if dot_error is not None:
         log.error("dot_config_invalid")  # the fixed code only: no key, value, address or pin
         # Ordinary names get SERVFAIL; only NT6 names (the OGK server, emergency help) use plain UDP.
-        return FailClosedUpstream(dot_error, UdpUpstream([(server, 53) for server in servers]))
+        # recheck_servers: after a roam the fallback must not send clear text to a resolver that left the list.
+        fallback = UdpUpstream([(server, 53) for server in servers], recheck_servers=True)
+        return FailClosedUpstream(dot_error, fallback)
     if config.dot_mode == "off":
         return UdpUpstream([(server, 53) for server in servers])  # exactly as before T-064
     strict = config.dot_mode == "strict"
@@ -358,8 +378,14 @@ def _dns_upstream(
 
 def _upstream_setter(
     upstream: UdpUpstream | DotPolicyUpstream | FailClosedUpstream,
+    flush_cache: Callable[[], None],
 ) -> Callable[[list[str]], None]:
-    """Build the callback the adapter pass uses to hand over a new resolver list."""
+    """Build the callback the adapter pass uses to hand over a new resolver list.
+
+    `flush_cache` clears the guard's answer cache. It runs for the DoT policy and the fail-closed upstream, whose
+    answers depend on WHICH resolvers exist: after a roam, an answer cached through the old pinned resolver must
+    not be served in place of the SERVFAIL that strict mode owes the client.
+    """
 
     def set_upstreams(servers: list[str]) -> None:
         if isinstance(upstream, FailClosedUpstream):
@@ -367,9 +393,11 @@ def _upstream_setter(
             fallback = upstream.nt6_fallback
             if fallback is not None:
                 fallback.servers = [(server, 53) for server in servers]
+            flush_cache()
             return
         if isinstance(upstream, DotPolicyUpstream):
             upstream.set_servers(servers)  # also retires the DoT state of an address that disappeared
+            flush_cache()
             return
         # Replace the list so a query in progress can finish walking its old list.
         upstream.servers = [(server, 53) for server in servers]
@@ -431,9 +459,15 @@ def _app_guard_module(
 
 
 def _runtime_config(data_dir: Path) -> tuple[AgentConfig, OfflinePolicyStrategy]:
-    """Use the same safe defaults for invalid settings and unknown strategies."""
+    """Use the same safe defaults for invalid settings and unknown strategies.
+
+    A mistake in ONLY the DoT settings keeps every other setting (child, server, strategy): the DNS upstream
+    fails closed for it (`_dot_settings`), but the agent must not forget which child it protects.
+    """
     try:
-        config = load_config(data_dir / "config.toml")
+        config, dot_error = load_config_lenient(data_dir / "config.toml")
+        if dot_error is not None:
+            log.warning("config_load_failed", code=dot_error)  # the DoT keys were reset, the rest is kept
         return config, get_strategy(config.strategy)
     except ConfigError as exc:
         log.warning("config_load_failed", code=exc.code)
@@ -450,18 +484,18 @@ _CLASSIFY_LIMIT = 1 << 20  # 1 MiB
 def _dot_settings(data_dir: Path) -> tuple[AgentConfig, str | None]:
     """Return (config, DoT error code) for the DNS upstream; the code is None when DoT may be used as configured.
 
-    `_runtime_config` swaps ANY bad `config.toml` for defaults, which is fine for most keys but not for DoT: a
-    typo in a strict pin would silently give clear-text DNS. So when loading fails AND the file may hold DoT
-    settings (see `_config_may_hold_dot_settings`), the caller must fail closed. Every other config error keeps
-    today's behaviour (defaults).
+    Two cases, so that a typo in a strict pin can never silently give clear-text DNS:
+    - the file parsed and only the DoT keys are bad: `load_config_lenient` says so with its second value;
+    - the file was rejected as a whole (unreadable, not TOML, a base error, an unknown key): then we cannot know
+      what the parent meant for DoT, so `_config_may_hold_dot_settings` looks at the raw file, and a file that may
+      hold DoT settings fails closed. Every other config error keeps today's behaviour (defaults).
 
-    Known consequence (accepted): the rule looks at the keys, not at which key is wrong. A file that has valid
-    DoT settings AND an unrelated bad value (for example a bad `strategy`) also fails closed, because the
-    whole file is rejected and we cannot know what the parent meant for DoT.
+    Known consequence (accepted): a file with valid DoT settings AND a bad base value (for example a bad
+    `strategy`) also fails closed, because the whole file is rejected.
     """
     path = data_dir / "config.toml"
     try:
-        return load_config(path), None
+        return load_config_lenient(path)
     except ConfigError as exc:
         code = exc.code
     except ValueError:
@@ -488,18 +522,13 @@ def _decode_config_text(raw: bytes) -> tuple[str, bool]:
     return raw.decode("latin-1"), False
 
 
-def _is_dot_like(key: str) -> bool:
-    """True for `dot_mode`, `DOT_MODE`, `dot-mode`, `Dot-Server`, `dot` ...: any spelling that starts with "dot"."""
-    return key.casefold().replace("-", "_").startswith("dot")
-
-
 def _has_dot_like_key(data: dict[str, object]) -> bool:
     """True if any key, at any table level (also inside arrays of tables), looks like a DoT setting."""
     pending: list[object] = [data]  # a list instead of recursion: a deeply nested file cannot overflow the stack
     while pending:
         node = pending.pop()
         if isinstance(node, dict):
-            if any(_is_dot_like(key) for key in node):
+            if any(is_dot_like_key(key) for key in node):
                 return True
             pending.extend(node.values())
         elif isinstance(node, list):

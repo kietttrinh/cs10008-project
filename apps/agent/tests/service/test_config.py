@@ -11,7 +11,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from ogk_agent.service.config import AgentConfig, ConfigError, load_config
+from ogk_agent.service.config import AgentConfig, ConfigError, load_config, load_config_lenient
 
 GOOD_DEVICE = "0192f0c4-7a1e-7c3b-9a55-1f2e3d4c5b6a"
 GOOD_CHILD = "0192f0c4-7a1e-7c3b-9a55-1f2e3d4c5b6b"
@@ -309,3 +309,78 @@ def test_t064_config_accepts_link_local_ipv6_with_numeric_zone(tmp_path: Path) -
     for bad in ("fe80::53%", "fe80::53%abc", "fe80::53%12345678901", "192.0.2.53%1", "2001:db8::1%1%2"):
         text = f'dot_mode = "strict"\ndot_server = "{bad}"\ndot_pin_sha256 = ["{PIN_A_HEX}"]\n'
         assert _bad_value_for(tmp_path, text).code == "config_bad_value"
+
+
+# ---------------------------------------------------------------- lenient loading: a DoT typo must not drop the rest
+
+PROVISIONED = f'child_id = "{GOOD_CHILD}"\ndevice_id = "{GOOD_DEVICE}"\nserver_url = "https://ogk.example.test"\n'
+
+
+def test_t064_lenient_load_of_a_good_file_matches_the_strict_load(tmp_path: Path) -> None:
+    path = _write(tmp_path, PROVISIONED + 'dot_mode = "opportunistic"\n')
+    config, dot_error = load_config_lenient(path)
+    assert dot_error is None
+    assert config == load_config(path)
+    assert load_config_lenient(tmp_path / "missing.toml") == (AgentConfig(), None)
+
+
+@pytest.mark.parametrize(
+    "bad_dot",
+    [
+        'dot_mode = "sometimes"\n',
+        'dot_mode = "strict"\n',  # strict without a server and a pin
+        'dot_mode = "strict"\ndot_server = "192.0.2.53"\ndot_pin_sha256 = ["zz"]\n',
+        f'dot_mode = "opportunistic"\ndot_pin_sha256 = ["{PIN_A_HEX}"]\n',
+        "dot_server = 5\n",
+    ],
+)
+def test_t064_lenient_load_keeps_the_base_settings_when_only_the_dot_settings_are_bad(
+    tmp_path: Path, bad_dot: str
+) -> None:
+    config, dot_error = load_config_lenient(_write(tmp_path, PROVISIONED + bad_dot))
+    assert dot_error == "config_bad_value"
+    assert config.child_id == GOOD_CHILD
+    assert config.server_url == "https://ogk.example.test"
+    assert (config.dot_mode, config.dot_server, config.dot_pins) == ("off", None, ())  # DoT back to its defaults
+    with pytest.raises(ConfigError):  # the strict loader is unchanged
+        load_config(tmp_path / "config.toml")
+
+
+@pytest.mark.parametrize(
+    ("text", "code"),
+    [
+        ('strategy = "Bad Value"\n', "config_bad_value"),
+        ('child_id = "nope"\n', "config_bad_value"),
+        ("something_else = 1\n", "config_unknown_key"),
+        ('strategy = "x\n', "config_malformed"),
+        ('strategy = "bad!"\ndot_mode = "sometimes"\n', "config_bad_value"),  # base AND DoT bad: still an error
+    ],
+)
+def test_t064_lenient_load_still_raises_for_a_base_error(tmp_path: Path, text: str, code: str) -> None:
+    with pytest.raises(ConfigError) as info:
+        load_config_lenient(_write(tmp_path, text))
+    assert info.value.code == code
+
+
+def test_t064_lenient_load_keeps_the_file_limits(tmp_path: Path) -> None:
+    big = tmp_path / "config.toml"
+    big.write_bytes(b"#" * (64 * 1024 + 1))
+    with pytest.raises(ConfigError) as info:
+        load_config_lenient(big)
+    assert info.value.code == "config_unreadable"
+
+
+@pytest.mark.parametrize("key", ["dot_modee", "DOT_MODE", "dot-mode", "Dot-Server"])
+def test_t064_lenient_load_treats_a_mistyped_dot_key_as_a_dot_error_and_keeps_the_base(
+    tmp_path: Path, key: str
+) -> None:
+    config, dot_error = load_config_lenient(_write(tmp_path, PROVISIONED + f'{key} = "strict"\n'))
+    assert dot_error == "config_unknown_key"
+    assert (config.child_id, config.server_url) == (GOOD_CHILD, "https://ogk.example.test")
+    assert config.dot_mode == "off"
+
+
+def test_t064_lenient_load_still_rejects_an_unknown_key_that_is_not_dot_like(tmp_path: Path) -> None:
+    with pytest.raises(ConfigError) as info:
+        load_config_lenient(_write(tmp_path, PROVISIONED + 'dot_modee = "strict"\nsurprise = 1\n'))
+    assert info.value.code == "config_unknown_key"

@@ -13,10 +13,10 @@ import struct
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import ClassVar
 
-from dnslib import AAAA, CNAME, EDNS0, QTYPE, RCODE, RR, A, DNSError, DNSRecord
+from dnslib import AAAA, CNAME, EDNS0, QTYPE, RCODE, RR, A, DNSError, DNSHeader, DNSQuestion, DNSRecord
 from ogk_core.domain.domain_matcher import SuffixTrie
 
 from ogk_agent.platform.windows.udp_socket import ignore_port_unreachable
@@ -31,10 +31,25 @@ class Verdict:
 
 @dataclass
 class Ctx:
+    """One query travelling through the filters.
+
+    `qname` is the TEXT of the name, good for logs and simple suffix rules. `labels` is the name as it is on the
+    wire: lower-cased label bytes. Two different wire names can print the same text (dnslib prints a dot INSIDE a
+    label like a separator), so anything that grants a privilege (the NT6 allowlist) or shares an answer (the cache)
+    must compare `labels`, not `qname`. `labels` is filled from the request when it is not given.
+
+    Owner: SV-Client · Task: T-064
+    """
+
     req: DNSRecord
     qname: str
     qtype: str
     verdict: Verdict
+    labels: tuple[bytes, ...] = field(default=())
+
+    def __post_init__(self) -> None:
+        if not self.labels:
+            self.labels = tuple(label.lower() for label in self.req.q.qname.label)
 
 
 Next = Callable[[Ctx], Awaitable[DNSRecord]]
@@ -66,13 +81,35 @@ class ValidateFilter(DnsFilter):
         return await nxt(ctx)
 
 
-class AlwaysAllowFilter(DnsFilter):  # NT6 + the OGK server name
-    def __init__(self, domains):
-        self.t = SuffixTrie()
-        [self.t.add(d, True) for d in domains]
+class AlwaysAllowFilter(DnsFilter):
+    """Marks the NT6 names (the OGK server and the emergency domains) so no later filter touches them.
+
+    The match is done on wire LABELS (a suffix of whole labels), never on the printed text: a query whose single
+    label is `evil.nt6host` would print like a sub-domain of `nt6host.example`, and then it could be treated as NT6
+    (and, in `strict` DoT mode, sent in clear text). Comparing label bytes makes that impossible.
+
+    Owner: SV-Client · Task: T-064
+    """
+
+    def __init__(self, domains: Iterable[str]) -> None:
+        # One tuple of label bytes per entry. A plain set (no marker key inside a tree) keeps every label an
+        # ordinary value: a label is arbitrary bytes, so no byte string may be reserved as a special marker.
+        self._entries: set[tuple[bytes, ...]] = set()
+        for domain in domains:
+            self._add(domain)
+
+    def _add(self, domain: str) -> None:
+        """Add one allowlist entry; an empty entry or an empty label (`a..b`) is ignored, it names nothing."""
+        parts = domain.lower().rstrip(".").split(".")
+        if all(parts):
+            self._entries.add(tuple(part.encode("utf-8") for part in parts))
+
+    def _allowed(self, labels: tuple[bytes, ...]) -> bool:
+        """True when the name equals an entry or is below it (the name's LAST labels equal the entry's labels)."""
+        return any(labels[start:] in self._entries for start in range(len(labels)))
 
     async def handle(self, ctx, nxt):
-        if self.t.longest_match(ctx.qname):
+        if self._allowed(ctx.labels):
             ctx.verdict = Verdict(False, "nt6")
         return await nxt(ctx)
 
@@ -189,7 +226,9 @@ class CacheFilter(DnsFilter):
         self.generation += 1
 
     async def handle(self, ctx, nxt):
-        key = (ctx.qname.lower(), ctx.qtype)
+        # Wire labels, type AND class: the same name in another class is another question, and two wire names that
+        # merely print alike must not share an answer.
+        key = (ctx.labels, ctx.qtype, ctx.req.q.qclass)
         now = time.monotonic()
         hit = self.c.get(key)
         if hit and hit[0] > now:
@@ -204,6 +243,10 @@ class CacheFilter(DnsFilter):
                 self.c.pop(next(iter(self.c)))
             self.c[key] = (now + min(min(ttls), self.max_ttl), resp.pack())
         return resp
+
+
+def _always_listed(_host: str) -> bool:
+    return True
 
 
 class _Collector(asyncio.DatagramProtocol):
@@ -222,40 +265,76 @@ class UdpUpstream:
 
     TCP_TIMEOUT = 2.0  # seconds for the WHOLE TCP fallback (connect, send, read)
 
-    def __init__(self, servers: list[tuple[str, int]], timeout: float = 0.8):
+    def __init__(self, servers: list[tuple[str, int]], timeout: float = 0.8, *, recheck_servers: bool = False):
+        """`recheck_servers`: walk a snapshot of the list but skip a server that has left it meanwhile.
+
+        Off by default so the plain (DoT off) upstream behaves exactly as before. The fail-closed NT6 fallback turns
+        it on: a resolver that disappeared after a roam must not receive clear text any more.
+        """
         self.servers, self.timeout = servers, timeout
+        self._recheck = recheck_servers
 
     async def __call__(self, ctx: Ctx) -> DNSRecord:
         """Ask every configured server in order; the first reply wins, SERVFAIL when all of them failed."""
-        for host, port in self.servers:
-            reply = await self.query_server(host, port, ctx)
+        for host, port in list(self.servers):  # a copy: the adapter pass may replace the list while we wait
+            if self._recheck and (host, port) not in self.servers:
+                continue  # this server left the list since the walk began
+            reply = await self.query_server(host, port, ctx, self._listed_check(port) if self._recheck else None)
             if reply is not None:
                 return reply
         r = ctx.req.reply()
         r.header.rcode = RCODE.SERVFAIL
         return r
 
-    async def query_server(self, host: str, port: int, ctx: Ctx) -> DNSRecord | None:
+    def _listed_check(self, port: int) -> Callable[[str], bool]:
+        """A callback that reads the CURRENT list each time it is called (not a copy)."""
+        return lambda host: (host, port) in self.servers
+
+    async def query_server(
+        self, host: str, port: int, ctx: Ctx, still_listed: Callable[[str], bool] | None = None
+    ) -> DNSRecord | None:
         """Ask ONE server (two attempts, the second with a longer timeout); None when every attempt failed.
 
         Public so that a wrapper which chooses the server itself (the DNS-over-TLS policy) can reuse the same
         clear-text rules: fresh random ID, EDNS hygiene, TC=1 -> TCP, and the client's ID put back on the reply.
 
+        `still_listed(host)` is asked before every UDP attempt and before the TCP fallback. When it says no, the
+        resolver is not an upstream any more (the PC roamed): we stop at once and return None, so no packet goes
+        to port 53 of an address the caller already dropped. None (the default) means "always listed".
+
         Owner: SV-Client · Task: T-064
         """
-        q = DNSRecord.parse(ctx.req.pack())  # a copy: the client's request must stay unchanged
-        q.header.id = secrets.randbits(16)
-        # EDNS hygiene: drop the client's OPT (its size is for the client, not for us) and advertise our own 1232.
-        q.ar = [rr for rr in q.ar if rr.rtype != QTYPE.OPT]
-        q.add_ar(EDNS0(udp_len=1232))
+        listed = still_listed if still_listed is not None else _always_listed
+        q = self._build_query(ctx.req)
         for attempt in range(2):
-            reply = await self._try_once(host, port, q, attempt)
+            if not listed(host):
+                return None
+            reply = await self._try_once(host, port, q, attempt, listed)
             if reply is not None:
                 reply.header.id = ctx.req.header.id
                 return reply
         return None
 
-    async def _try_once(self, host: str, port: int, q: DNSRecord, attempt: int) -> DNSRecord | None:
+    @staticmethod
+    def _build_query(req: DNSRecord) -> DNSRecord:
+        """Build the upstream query from the client's QUESTION only, as a new message.
+
+        Nothing else is forwarded: the client's authority and additional records never reach a resolver (they
+        would travel in clear text, also on the NT6 fallback), and its own OPT is replaced by ours (its size is for
+        the client, not for us; we advertise 1232). Only the RD bit comes from the client's header, the ID is fresh.
+        A new object also keeps the client's request unchanged.
+        """
+        asked = req.q
+        query = DNSRecord(
+            DNSHeader(id=secrets.randbits(16), rd=req.header.rd),
+            q=DNSQuestion(asked.qname, asked.qtype, asked.qclass),
+        )
+        query.add_ar(EDNS0(udp_len=1232))
+        return query
+
+    async def _try_once(
+        self, host: str, port: int, q: DNSRecord, attempt: int, listed: Callable[[str], bool]
+    ) -> DNSRecord | None:
         """Run one UDP attempt (plus TCP fallback on TC=1); return None on any network or format error."""
         loop = asyncio.get_running_loop()
         try:
@@ -270,6 +349,8 @@ class UdpUpstream:
             if not self._matches_query(r, q):
                 return None
             if r.header.tc:
+                if not listed(host):
+                    return None  # the address left the list while we waited: no TCP connection to it
                 r = await self._tcp(host, port, q)
                 if not self._matches_query(r, q):
                     return None

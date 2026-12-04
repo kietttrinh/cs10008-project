@@ -318,6 +318,14 @@ class DnsGuard(Module):
             self._policy.rules = rules
         self._cache.clear()  # also invalidates queries that are still waiting for the upstream
 
+    def flush_cache(self) -> None:
+        """Forget every cached answer and invalidate queries still waiting for the upstream.
+
+        Called when the resolver list changes (a roam): an answer that was fetched through the old resolver must
+        not be served any more, above all in strict DoT mode where "no pinned server" must mean SERVFAIL.
+        """
+        self._cache.clear()
+
     def set_enforcing(self, enforcing: bool) -> None:
         """Keep DNS available while the tray is absent, and reuse the latest rules when it returns."""
         # `extra_filters` is empty in production; if one is ever added it must also check `enforcing`.

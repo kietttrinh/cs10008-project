@@ -89,9 +89,13 @@ class FakeUdp:
         self.calls = calls
         self.outcomes: dict[str, DNSRecord | None] = {}
         self.on_call: Callable[[str], None] | None = None  # runs while a clear-text query is "on the wire"
+        self.checks: list[Callable[[str], bool] | None] = []  # the `still_listed` callback of every call
 
-    async def query_server(self, host: str, port: int, ctx: Ctx) -> DNSRecord | None:
+    async def query_server(
+        self, host: str, port: int, ctx: Ctx, still_listed: Callable[[str], bool] | None = None
+    ) -> DNSRecord | None:
         self.calls.append(("udp", host, port))
+        self.checks.append(still_listed)
         if self.on_call is not None:
             self.on_call(host)
         if host in self.outcomes:
@@ -888,3 +892,158 @@ async def test_t064_abort_all_is_synchronous_and_cancels_pending_forget_tasks() 
     assert rig.policy._tasks == set()
     rig.policy.abort_all()  # repeating is harmless
     assert rig.dot.abort_count == 2
+
+
+# ---------------------------------------------------------------- T-064: port 53 stops when the address left the list
+
+
+class _TruncatingServer(asyncio.DatagramProtocol):
+    """A loopback resolver that answers every UDP query with TC=1 (so the client wants to continue over TCP)."""
+
+    def __init__(self) -> None:
+        self.received = 0
+        self.transport: asyncio.DatagramTransport | None = None
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        self.transport = transport  # type: ignore[assignment]
+
+    def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        self.received += 1
+        reply = DNSRecord.parse(data).reply()
+        reply.header.tc = 1
+        if self.transport is not None:
+            self.transport.sendto(reply.pack(), addr)
+
+
+def _listed_until(allowed_checks: int) -> tuple[Callable[[str], bool], list[str]]:
+    """A `still_listed` that says yes `allowed_checks` times, then no. Also returns the addresses it was asked about."""
+    asked: list[str] = []
+
+    def still_listed(address: str) -> bool:
+        asked.append(address)
+        return len(asked) <= allowed_checks
+
+    return still_listed, asked
+
+
+async def test_t064_udp_address_not_listed_at_the_start_sends_nothing() -> None:
+    proto, port, transport = await _start_echo()
+    try:
+        reply = await UdpUpstream([]).query_server("127.0.0.1", port, make_ctx(), still_listed=lambda _a: False)
+    finally:
+        transport.close()
+    assert reply is None
+    assert proto.received == []
+
+
+async def test_t064_udp_address_removed_during_the_first_attempt_gets_no_retry() -> None:
+    proto, port, transport = await _start_echo(silent=True)
+    still_listed, asked = _listed_until(1)  # yes before attempt 1, no before the retry
+    try:
+        reply = await UdpUpstream([], timeout=0.05).query_server("127.0.0.1", port, make_ctx(), still_listed)
+    finally:
+        transport.close()
+    assert reply is None
+    assert len(proto.received) == 1  # without the check the second attempt would have been sent
+    assert asked == ["127.0.0.1", "127.0.0.1"]
+
+
+async def test_t064_udp_address_removed_before_the_tcp_fallback_opens_no_tcp(monkeypatch: pytest.MonkeyPatch) -> None:
+    tcp_calls: list[str] = []
+
+    async def spy_tcp(self: UdpUpstream, host: str, port: int, q: DNSRecord) -> DNSRecord:
+        tcp_calls.append(host)
+        return q.reply()
+
+    monkeypatch.setattr(UdpUpstream, "_tcp", spy_tcp)
+    loop = asyncio.get_running_loop()
+    proto = _TruncatingServer()
+    transport, _ = await loop.create_datagram_endpoint(lambda: proto, local_addr=("127.0.0.1", 0))
+    port = transport.get_extra_info("sockname")[1]
+    still_listed, _asked = _listed_until(1)  # yes for the UDP attempt, no once the reply says "use TCP"
+    try:
+        reply = await UdpUpstream([], timeout=0.2).query_server("127.0.0.1", port, make_ctx(), still_listed)
+    finally:
+        transport.close()
+    assert reply is None
+    assert proto.received == 1  # no second UDP attempt either
+    assert tcp_calls == []
+
+
+async def test_t064_udp_listed_address_still_uses_tcp_on_truncation(monkeypatch: pytest.MonkeyPatch) -> None:
+    tcp_calls: list[str] = []
+
+    async def spy_tcp(self: UdpUpstream, host: str, port: int, q: DNSRecord) -> DNSRecord:
+        tcp_calls.append(host)
+        return q.reply()
+
+    monkeypatch.setattr(UdpUpstream, "_tcp", spy_tcp)
+    loop = asyncio.get_running_loop()
+    transport, _ = await loop.create_datagram_endpoint(_TruncatingServer, local_addr=("127.0.0.1", 0))
+    port = transport.get_extra_info("sockname")[1]
+    try:
+        reply = await UdpUpstream([], timeout=0.2).query_server("127.0.0.1", port, make_ctx(), lambda _a: True)
+    finally:
+        transport.close()
+    assert reply is not None
+    assert tcp_calls == ["127.0.0.1"]
+
+
+async def test_t064_policy_gives_its_clear_text_calls_a_live_membership_check_in_opportunistic_mode() -> None:
+    rig = Rig([A_ADDR])
+    rig.dot.outcomes[A_ADDR] = DotConnectError("dot_connect_failed")
+    await rig.ask()
+    still_listed = rig.udp.checks[0]
+    assert still_listed is not None
+    assert still_listed(A_ADDR) is True
+    rig.policy.set_servers([B_ADDR])
+    assert still_listed(A_ADDR) is False  # the check reads the CURRENT list, not a copy taken at call time
+    assert still_listed(B_ADDR) is True
+
+
+async def test_t064_policy_gives_the_nt6_fallback_a_live_membership_check() -> None:
+    rig = Rig([A_ADDR, B_ADDR], mode="strict", strict_server=A_ADDR)
+    rig.dot.outcomes[A_ADDR] = DotConnectError("dot_connect_failed")
+    await rig.ask(reason="nt6")
+    assert rig.udp.checks and all(check is not None for check in rig.udp.checks)
+    check = rig.udp.checks[0]
+    assert check is not None
+    assert check(B_ADDR) is True
+    rig.policy.set_servers([A_ADDR])
+    assert check(B_ADDR) is False
+
+
+async def test_t064_fail_closed_nt6_fallback_does_not_walk_an_address_that_left_the_list() -> None:
+    asked: list[str] = []
+    upstream = UdpUpstream([(A_ADDR, 53), (B_ADDR, 53)], recheck_servers=True)
+
+    async def fake_query_server(
+        host: str, port: int, ctx: Ctx, still_listed: Callable[[str], bool] | None = None
+    ) -> DNSRecord | None:
+        asked.append(host)
+        assert still_listed is not None
+        assert still_listed(host) is (host == A_ADDR)  # the check follows the list the adapter pass just replaced
+        upstream.servers = [(A_ADDR, 53)]  # B leaves while A is being asked
+        return None
+
+    upstream.query_server = fake_query_server  # type: ignore[method-assign]
+    reply = await FailClosedUpstream("config_bad_value", upstream)(make_ctx("server.test", "nt6"))
+    assert reply.header.rcode == RCODE.SERVFAIL
+    assert asked == [A_ADDR]  # B was in the snapshot but is not asked after it left
+
+
+async def test_t064_plain_udp_upstream_without_the_option_still_finishes_its_old_list() -> None:
+    asked: list[str] = []
+    upstream = UdpUpstream([(A_ADDR, 53), (B_ADDR, 53)])  # "off" mode: behaves exactly as before T-064
+
+    async def fake_query_server(
+        host: str, port: int, ctx: Ctx, still_listed: Callable[[str], bool] | None = None
+    ) -> DNSRecord | None:
+        asked.append(host)
+        assert still_listed is None
+        upstream.servers = []
+        return None
+
+    upstream.query_server = fake_query_server  # type: ignore[method-assign]
+    await upstream(make_ctx())
+    assert asked == [A_ADDR, B_ADDR]

@@ -16,20 +16,24 @@ TLS-skipping tokens that the project's forbidden-code guard looks for.
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from typing import Any, ClassVar
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from dnslib import RCODE, DNSRecord
 from ogk_agent.modules.base import HealthReport
 from ogk_agent.modules.dns_config import DnsConfigModule
 from ogk_agent.modules.dns_guard.dot_policy import DotPolicyUpstream, FailClosedUpstream
 from ogk_agent.modules.dns_guard.module import DnsGuard
 from ogk_agent.modules.dns_guard.pipeline import Ctx, DnsServer, UdpUpstream
+from ogk_agent.modules.policy_engine import PolicyEngine
 from ogk_agent.platform.fake.dns_config import FakeDnsConfigurator
 from ogk_agent.platform.fake.session import FakeSessionInfo
 from ogk_agent.service import agent as agent_module
 from ogk_agent.service.event_bus import EventBus
+from ogk_agent.store.pinned_keys import dump_public_key
 from structlog.testing import capture_logs
 
 from apps.agent.tests.service.test_dns_guard_module import HOST, make_ctx
@@ -47,8 +51,9 @@ class SpyUdp:
 
     instances: ClassVar[list[SpyUdp]] = []
 
-    def __init__(self, servers: list[tuple[str, int]]) -> None:
+    def __init__(self, servers: list[tuple[str, int]], *, recheck_servers: bool = False) -> None:
         self.servers = servers
+        self.recheck_servers = recheck_servers
         self.calls = 0
         SpyUdp.instances.append(self)
 
@@ -56,7 +61,7 @@ class SpyUdp:
         self.calls += 1
         return ctx.req.reply()
 
-    async def query_server(self, host: str, port: int, ctx: Ctx) -> DNSRecord | None:
+    async def query_server(self, host: str, port: int, ctx: Ctx, still_listed: Any = None) -> DNSRecord | None:
         self.calls += 1
         return ctx.req.reply()
 
@@ -323,6 +328,15 @@ async def test_t064_set_upstreams_updates_the_nt6_fallback_of_a_fail_closed_upst
     assert (await guard._pipeline.run(DNSRecord.question("x.test"))).header.rcode == RCODE.SERVFAIL
 
 
+async def test_t064_fail_closed_nt6_fallback_rechecks_the_current_list(tmp_path: Path) -> None:
+    guard, _ = build(tmp_path, INVALID_DOT_CONFIGS["bad_mode"])
+    upstream: Any = guard._pipeline.terminal
+    assert isinstance(upstream, FailClosedUpstream)
+    assert upstream.nt6_fallback.recheck_servers is True  # a resolver that left the list gets no clear text
+    off_guard, _ = build(tmp_path, 'dot_mode = "off"\n')  # overwrites the config of the first guard
+    assert off_guard._pipeline.terminal.recheck_servers is False  # "off" is unchanged
+
+
 async def test_t064_fail_closed_ordinary_name_gets_servfail_with_zero_udp_calls(tmp_path: Path) -> None:
     guard, _ = build(tmp_path, INVALID_DOT_CONFIGS["missing_pin"])
     reply = await guard._pipeline.run(DNSRecord.question("ordinary.test"))
@@ -523,3 +537,171 @@ async def test_t064_health_keeps_its_own_checks_for_a_plain_upstream(tmp_path: P
         assert await guard.health() == HealthReport(True, "ok", "")
     finally:
         await guard.stop()
+
+
+# ---------------------------------------------------------------- 6. a DoT typo must not discard the provisioned base
+
+
+CHILD = "0192f0c4-7a1e-7c3b-9a55-1f2e3d4c5b6b"
+DEVICE = "0192f0c4-7a1e-7c3b-9a55-1f2e3d4c5b6a"
+PROVISIONED = f'child_id = "{CHILD}"\ndevice_id = "{DEVICE}"\nserver_url = "https://ogk.example.test"\n'
+# An unparsable file cannot keep any setting, so it is not part of "only the DoT settings are bad".
+PARSABLE_INVALID_DOT = sorted(name for name in INVALID_DOT_CONFIGS if name != "unparsable_toml")
+
+
+def provision_keys(tmp_path: Path) -> None:
+    """Write the pinned signing key file the installer would write (a throwaway key made for this test)."""
+    public = Ed25519PrivateKey.generate().public_key()
+    entry = {"kid": "test-key", "public_key": dump_public_key(public)}
+    (tmp_path / "keys.json").write_text(json.dumps({"keys": [entry]}), encoding="utf-8")
+
+
+def build_agent_parts(tmp_path: Path, config_text: str) -> tuple[PolicyEngine, DnsGuard]:
+    """Build the production agent for a data folder and return its policy engine and DNS guard."""
+    (tmp_path / "config.toml").write_text(config_text, encoding="utf-8")
+    fake = FakeDnsConfigurator(upstreams=[SERVER])
+    agent = agent_module.build_production_agent(platform="win32", dns_configurator=fake)
+    engine = next(module for module in agent.modules if isinstance(module, PolicyEngine))
+    guard = next(module for module in agent.modules if isinstance(module, DnsGuard))
+    return engine, guard
+
+
+@pytest.mark.parametrize("name", PARSABLE_INVALID_DOT)
+async def test_t064_bad_dot_settings_keep_the_provisioned_child_and_fail_dns_closed(tmp_path: Path, name: str) -> None:
+    provision_keys(tmp_path)
+    engine, guard = build_agent_parts(tmp_path, PROVISIONED + INVALID_DOT_CONFIGS[name])
+    assert engine._child_id == CHILD  # the child is still protected by its own signed policy
+    assert engine._standalone is False
+    assert engine._verifier is not None
+    assert isinstance(guard._pipeline.terminal, FailClosedUpstream)
+    assert (await guard._pipeline.run(DNSRecord.question("fails-closed.test"))).header.rcode == RCODE.SERVFAIL
+    assert [instance.calls for instance in SpyUdp.instances] == [0]
+
+
+async def test_t064_a_bad_base_key_still_gives_todays_defaults(tmp_path: Path) -> None:
+    provision_keys(tmp_path)
+    engine, guard = build_agent_parts(tmp_path, PROVISIONED + 'strategy = "Bad Value!"\n')
+    assert engine._child_id is None  # the whole file is rejected, as before T-064
+    assert engine._standalone is True
+    assert guard._pipeline.terminal is SpyUdp.instances[-1]  # no DoT key: plain upstream
+
+
+async def test_t064_a_bad_base_key_and_a_dot_key_fail_closed_with_defaults(tmp_path: Path) -> None:
+    provision_keys(tmp_path)
+    engine, guard = build_agent_parts(tmp_path, PROVISIONED + 'strategy = "Bad Value!"\ndot_mode = "sometimes"\n')
+    assert engine._child_id is None
+    assert isinstance(guard._pipeline.terminal, FailClosedUpstream)  # never clear text for a DoT-looking file
+
+
+async def test_t064_runtime_config_and_dot_settings_agree_on_a_dot_only_error(tmp_path: Path) -> None:
+    (tmp_path / "config.toml").write_text(PROVISIONED + 'dot_mode = "sometimes"\n', encoding="utf-8")
+    config, _strategy = agent_module._runtime_config(tmp_path)
+    assert (config.child_id, config.server_url) == (CHILD, "https://ogk.example.test")
+    assert config.dot_mode == "off"
+    settings, code = agent_module._dot_settings(tmp_path)
+    assert code == "config_bad_value"
+    assert settings.child_id == CHILD
+
+
+# ---------------------------------------------------------------- 7. a roam must not leave stale cached answers
+
+
+async def test_t064_strict_answer_cached_before_a_roam_is_not_served_after_the_pinned_server_vanishes(
+    tmp_path: Path,
+) -> None:
+    guard, module = build(tmp_path, STRICT)
+    guard.set_enforcing(True)  # the cache belongs to the enforcing path (the tray is present)
+    first = await guard._pipeline.run(DNSRecord.question("cached.test"))
+    assert first.header.rcode == RCODE.NOERROR  # answered over DoT and stored in the answer cache
+    assert guard._cache.c  # really cached, so the next lines prove something
+    again = await guard._pipeline.run(DNSRecord.question("cached.test"))
+    assert again.header.rcode == RCODE.NOERROR  # served from the cache
+    module.upstream_setter([OTHER_SERVER])  # the PC roamed: the pinned resolver is no longer an upstream
+    after = await guard._pipeline.run(DNSRecord.question("cached.test"))
+    assert after.header.rcode == RCODE.SERVFAIL  # strict mode: no pinned server, no answer, and not from cache
+    await asyncio.sleep(0)  # let the background "forget the old address" task finish
+
+
+async def test_t064_resolver_list_change_clears_the_cache_for_policy_and_fail_closed_upstreams(
+    tmp_path: Path,
+) -> None:
+    for text in (STRICT, INVALID_DOT_CONFIGS["bad_mode"]):
+        guard, module = build(tmp_path, text)
+        before = guard._cache.generation
+        module.upstream_setter([OTHER_SERVER])
+        assert guard._cache.generation == before + 1
+        await asyncio.sleep(0)
+
+
+async def test_t064_guard_flush_cache_drops_answers_and_invalidates_fills_in_flight(tmp_path: Path) -> None:
+    guard = make_guard(tmp_path, UdpUpstream([]))
+    guard._cache.c[("x.test.", "A")] = (float("inf"), b"")
+    generation = guard._cache.generation
+    guard.flush_cache()
+    assert guard._cache.c == {}
+    assert guard._cache.generation == generation + 1
+
+
+# ---------------------------------------------------------------- the OGK server host name is an NT6 name
+
+
+async def _is_nt6(guard: DnsGuard, name: str) -> bool:
+    """With an invalid DoT config only NT6 names reach the clear-text fallback, so a NOERROR answer proves NT6."""
+    return (await guard._pipeline.run(DNSRecord.question(name))).header.rcode == RCODE.NOERROR
+
+
+def _server_config(url: str) -> str:
+    return f'server_url = "{url}"\n' + INVALID_DOT_CONFIGS["missing_pin"]
+
+
+async def test_t064_configured_server_host_is_exempt_even_with_an_empty_allowlist(tmp_path: Path) -> None:
+    guard, _ = build(tmp_path, _server_config("https://Ogk-Server.example:8443/api/v1"))
+    assert await _is_nt6(guard, "ogk-server.example")  # lower-cased hostname only: no port, no path
+    assert await _is_nt6(guard, "api.ogk-server.example")  # and its sub-domains, like every NT6 entry
+    assert not await _is_nt6(guard, "ordinary.test")
+
+
+async def test_t064_server_host_is_added_to_the_allowlist_file_not_instead_of_it(tmp_path: Path) -> None:
+    (tmp_path / "nt6_allowlist.json").write_text('{"domains": ["help.test"]}', encoding="utf-8")
+    guard, _ = build(tmp_path, _server_config("https://ogk-server.example"))
+    assert await _is_nt6(guard, "help.test")
+    assert await _is_nt6(guard, "ogk-server.example")
+
+
+async def test_t064_an_ip_literal_server_url_adds_nothing(tmp_path: Path) -> None:
+    guard, _ = build(tmp_path, _server_config("https://192.0.2.7:8443/api"))
+    assert not await _is_nt6(guard, "192.0.2.7")
+    assert not await _is_nt6(guard, "ordinary.test")
+
+
+async def test_t064_a_missing_server_url_changes_nothing(tmp_path: Path) -> None:
+    (tmp_path / "nt6_allowlist.json").write_text('{"domains": ["help.test"]}', encoding="utf-8")
+    guard, _ = build(tmp_path, INVALID_DOT_CONFIGS["missing_pin"])
+    assert await _is_nt6(guard, "help.test")
+    assert not await _is_nt6(guard, "ogk-server.example")
+
+
+async def test_t064_a_server_url_with_credentials_is_a_rejected_config_and_adds_nothing(tmp_path: Path) -> None:
+    guard, _ = build(tmp_path, _server_config("https://user:secret@ogk-server.example/x"))
+    assert not await _is_nt6(guard, "ogk-server.example")  # the config did not load, so nothing is added
+
+
+async def test_t064_a_server_host_is_nt6_in_a_valid_strict_setup_too(tmp_path: Path) -> None:
+    guard, _ = build(tmp_path, f'server_url = "https://ogk-server.example"\n{STRICT}')
+    policy: Any = guard._pipeline.terminal
+    assert isinstance(policy, DotPolicyUpstream)  # valid strict config: the policy is in use
+    paths: list[str] = []
+
+    async def nt6_path(ctx: Ctx) -> DNSRecord:
+        paths.append("nt6")
+        return ctx.req.reply()
+
+    async def ordinary_path(ctx: Ctx) -> DNSRecord:
+        paths.append("ordinary")
+        return ctx.req.reply()
+
+    policy._strict_nt6 = nt6_path
+    policy._strict_dot = ordinary_path
+    await guard._pipeline.run(DNSRecord.question("ogk-server.example"))
+    await guard._pipeline.run(DNSRecord.question("ordinary.test"))
+    assert paths == ["nt6", "ordinary"]  # strict mode gives only the server name the clear-text fallback path

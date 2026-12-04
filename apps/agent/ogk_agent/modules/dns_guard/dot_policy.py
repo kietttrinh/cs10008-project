@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+from collections.abc import Callable
 from typing import Literal, Protocol
 
 import structlog
@@ -55,7 +56,9 @@ class _DotPort(Protocol):
 class _UdpPort(Protocol):
     """The part of `UdpUpstream` this class uses."""
 
-    async def query_server(self, host: str, port: int, ctx: Ctx) -> DNSRecord | None: ...
+    async def query_server(
+        self, host: str, port: int, ctx: Ctx, still_listed: Callable[[str], bool] | None = None
+    ) -> DNSRecord | None: ...
 
 
 def _servfail(req: DNSRecord) -> DNSRecord:
@@ -213,7 +216,12 @@ class DotPolicyUpstream:
         """One clear-text attempt, but only to an address that is still an upstream (it may have been removed)."""
         if addr not in self._servers:
             return None
-        return await self._udp.query_server(addr, UDP_PORT, ctx)
+        # The callback reads the live list, so the UDP retry and the TCP fallback inside it also stop when the
+        # address leaves the list during the call.
+        return await self._udp.query_server(addr, UDP_PORT, ctx, still_listed=self._is_listed)
+
+    def _is_listed(self, addr: str) -> bool:
+        return addr in self._servers
 
     def _cooling(self, addr: str) -> bool:
         now: float = self._clock.monotonic()

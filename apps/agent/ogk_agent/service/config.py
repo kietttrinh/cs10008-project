@@ -43,6 +43,8 @@ _ALLOWED_KEYS = frozenset(
     }
 )
 
+_DOT_KEYS = frozenset({"dot_mode", "dot_server", "dot_pin_sha256"})  # validated apart from the rest, see lenient load
+
 DotMode = Literal["off", "opportunistic", "strict"]
 _DOT_MODES: tuple[DotMode, ...] = ("off", "opportunistic", "strict")
 # A pin is SHA-256 (32 bytes) written as 64 hex characters. `fullmatch` + an explicit class
@@ -123,17 +125,60 @@ class AgentConfig:
 
 
 def load_config(path: Path) -> AgentConfig:
-    """Load `AgentConfig` from `path`, returning defaults when `path` does not exist.
+    """Load `AgentConfig` from `path`, returning defaults when `path` does not exist. Any problem raises.
 
     Owner: SV-Client · Task: T-021
     """
-    raw_bytes = _read_bytes_limited(path)
-    if raw_bytes is None:
+    data = _read_data(path)
+    if data is None:
         return AgentConfig()
-    data = _parse_toml(raw_bytes)
-    for key in data:
-        if key not in _ALLOWED_KEYS:
-            raise ConfigError("config_unknown_key")
+    if any(key not in _ALLOWED_KEYS for key in data):
+        raise ConfigError("config_unknown_key")
+    return _build_config(data)
+
+
+def load_config_lenient(path: Path) -> tuple[AgentConfig, str | None]:
+    """Like `load_config`, but a mistake in ONLY the three DoT settings does not discard everything else.
+
+    Returns (config, DoT error code). The code is None when the whole file is valid. When just the DoT keys are
+    invalid, the config holds the valid base settings (child, device, server, strategy ...) with the DoT settings
+    reset to their defaults, and the code says what was wrong. Any problem in a base key still raises
+    `ConfigError`, exactly as `load_config` does.
+
+    Why: a typo in a pin must make DNS fail closed (the caller does that), but it must not also make the agent
+    forget which child it protects, which would swap the child's signed policy for the built-in one.
+
+    Owner: SV-Client · Task: T-064
+    """
+    data = _read_data(path)
+    if data is None:
+        return AgentConfig(), None
+    unknown = [key for key in data if key not in _ALLOWED_KEYS]
+    if any(not is_dot_like_key(key) for key in unknown):
+        raise ConfigError("config_unknown_key")  # an unknown key that is not a DoT spelling: a base error
+    dot_code: str | None = "config_unknown_key" if unknown else None  # a mistyped DoT key counts as a DoT error
+    try:
+        return _build_config({key: value for key, value in data.items() if key in _ALLOWED_KEYS}), dot_code
+    except ConfigError as exc:
+        dot_code = exc.code
+    # Validate the base keys alone: if they pass, the failure above belonged to the DoT keys.
+    base = _build_config({key: value for key, value in data.items() if key in _ALLOWED_KEYS - _DOT_KEYS})
+    return base, dot_code
+
+
+def is_dot_like_key(key: str) -> bool:
+    """True for `dot_mode`, `DOT_MODE`, `dot-mode`, `Dot-Server`, `dot` ...: any spelling that starts with "dot"."""
+    return key.casefold().replace("-", "_").startswith("dot")
+
+
+def _read_data(path: Path) -> dict[str, Any] | None:
+    """Read and parse the file once. None means the file does not exist. Key names are checked by the callers."""
+    raw_bytes = _read_bytes_limited(path)
+    return None if raw_bytes is None else _parse_toml(raw_bytes)
+
+
+def _build_config(data: dict[str, Any]) -> AgentConfig:
+    """Validate parsed TOML values and build the config. Missing keys take their defaults."""
     return AgentConfig(
         device_id=data.get("device_id"),
         child_id=data.get("child_id"),

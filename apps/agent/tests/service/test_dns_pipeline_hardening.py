@@ -15,7 +15,7 @@ from unittest.mock import Mock
 import dns.asyncquery
 import dns.message
 import pytest
-from dnslib import EDNS0, QTYPE, RCODE, RR, A, DNSHeader, DNSRecord
+from dnslib import EDNS0, QTYPE, RCODE, RR, TXT, A, DNSHeader, DNSRecord
 from ogk_agent.modules.dns_guard.pipeline import (
     AlwaysAllowFilter,
     CacheFilter,
@@ -186,7 +186,7 @@ async def test_f2_3_cleared_cache_is_not_refilled_by_an_old_query() -> None:
     await cache.handle(ctx(), nxt)  # a NEW query fills the cache with the new answer
     gate.set()
     await old_task
-    cached = DNSRecord.parse(cache.c[("a.example.", "A")][1])
+    cached = DNSRecord.parse(next(iter(cache.c.values()))[1])
     assert str(cached.rr[0].rdata) == "10.0.0.2", "the old in-flight answer overwrote the new one"
 
 
@@ -246,6 +246,51 @@ async def test_f2_3_upstream_gets_exactly_one_opt_of_1232() -> None:
         assert up.opt_sizes == [1232]  # a client without OPT still gets exactly one
     finally:
         up.t.close()
+
+
+class CapturingUpstream(RecordingUpstream):
+    """Fake resolver that keeps every whole query it received (as parsed from the wire)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.queries: list[DNSRecord] = []
+
+    async def start(self) -> None:
+        outer = self
+
+        class P(asyncio.DatagramProtocol):
+            def connection_made(self, t) -> None:
+                self.t = t
+
+            def datagram_received(self, data, addr) -> None:
+                q = DNSRecord.parse(data)
+                outer.queries.append(q)
+                self.t.sendto(q.reply().pack(), addr)
+
+        self.t, _ = await asyncio.get_running_loop().create_datagram_endpoint(P, local_addr=(HOST, 0))
+        self.port = self.t.get_extra_info("sockname")[1]
+
+
+async def test_t064_udp_upstream_query_is_rebuilt_from_the_question_only() -> None:
+    up = CapturingUpstream()
+    await up.start()
+    try:
+        q = DNSRecord.question("a.example")
+        q.header.rd = 0
+        q.add_auth(RR("evil.example", QTYPE.TXT, rdata=TXT("secret"), ttl=1))
+        q.add_ar(RR("extra.example", QTYPE.A, rdata=A("192.0.2.9"), ttl=1))
+        q.add_ar(EDNS0(udp_len=4096, flags="do"))
+        reply = await UdpUpstream([(HOST, up.port)])(Ctx(q, "a.example.", "A", Verdict()))
+    finally:
+        up.t.close()
+    (wire,) = up.queries
+    assert len(wire.questions) == 1 and str(wire.q.qname) == "a.example."
+    assert wire.auth == []  # nothing from the client's authority section reaches a resolver
+    assert [rr.rtype for rr in wire.ar] == [QTYPE.OPT]  # only our own OPT
+    assert wire.ar[0].rclass == 1232
+    assert wire.header.rd == 0  # the one header bit that is copied from the client
+    assert reply.header.id == q.header.id  # the client still gets its own id back
+    assert len(q.auth) == 1 and len(q.ar) == 2  # and its request object was not modified
 
 
 @pytest.mark.parametrize("tcp_reply", ["wrong_id", "wrong_name", "missing_question", "matching_question"])
@@ -1026,3 +1071,99 @@ async def test_f2_3_udp_handler_skips_send_when_transport_is_closing() -> None:
     release.set()
     await task
     transport.sendto.assert_not_called()
+
+
+# ---------------------------------------------------------------- T-064: NT6 and the cache use wire labels, not text
+
+
+def _dotted_label_query(qclass: int = 1) -> DNSRecord:
+    """A query whose FIRST wire label is the 12 bytes `evil.nt6host` (a dot inside one label), then `example`.
+
+    dnslib prints that dot like a separator, so as text it looks like the two labels `evil` + `nt6host`.
+    """
+    from dnslib import DNSLabel, DNSQuestion
+
+    return DNSRecord(q=DNSQuestion(DNSLabel([b"evil.nt6host", b"example"]), QTYPE.A, qclass))
+
+
+async def _reason_seen_by_terminal(allowlist: list[str], req: DNSRecord) -> str:
+    seen: list[str] = []
+
+    async def terminal(c: Ctx) -> DNSRecord:
+        seen.append(c.verdict.reason)
+        return c.req.reply()
+
+    await Pipeline([AlwaysAllowFilter(allowlist)], terminal).run(req)
+    return seen[0]
+
+
+def test_t064_ctx_labels_come_from_the_wire_name_in_lower_case() -> None:
+    ctx = Ctx(DNSRecord.question("WWW.Example.COM"), "WWW.Example.COM.", "A", Verdict())
+    assert ctx.labels == (b"www", b"example", b"com")
+    assert _dotted_label_query().q.qname.label == (b"evil.nt6host", b"example")
+    assert Ctx(_dotted_label_query(), "x.", "A", Verdict()).labels == (b"evil.nt6host", b"example")
+
+
+async def test_t064_a_dot_inside_one_wire_label_is_not_an_nt6_name() -> None:
+    req = _dotted_label_query()
+    assert str(req.q.qname).startswith("evil.nt6host.")  # the text looks like a sub-domain of nt6host.example
+    assert await _reason_seen_by_terminal(["nt6host.example"], req) == ""
+
+
+@pytest.mark.parametrize("name", ["nt6host.example", "api.nt6host.example", "A.B.NT6Host.Example."])
+async def test_t064_real_nt6_names_still_match_exactly_and_as_subdomains(name: str) -> None:
+    assert await _reason_seen_by_terminal(["nt6host.example"], DNSRecord.question(name)) == "nt6"
+
+
+@pytest.mark.parametrize("name", ["xnt6host.example", "nt6host.example.test", "example", "host.example"])
+async def test_t064_names_that_only_look_similar_are_not_nt6(name: str) -> None:
+    assert await _reason_seen_by_terminal(["nt6host.example"], DNSRecord.question(name)) == ""
+
+
+async def test_t064_allowlist_entry_spelling_is_normalised_and_broken_entries_are_ignored() -> None:
+    allow = ["NT6Host.Example.", "", ".", "a..b"]
+    assert await _reason_seen_by_terminal(allow, DNSRecord.question("api.nt6host.example")) == "nt6"
+    assert await _reason_seen_by_terminal(allow, DNSRecord.question("anything.example")) == ""
+
+
+async def test_t064_a_dollar_label_in_an_allowlist_entry_does_not_exempt_its_whole_parent() -> None:
+    # "$" must be an ordinary label, not an internal marker: "$.example" names ONE host, not all of *.example.
+    assert await _reason_seen_by_terminal(["$.example"], DNSRecord.question("other.example")) == ""
+    assert await _reason_seen_by_terminal(["$.example"], DNSRecord.question("$.example")) == "nt6"
+
+
+async def test_t064_same_name_with_another_qclass_does_not_hit_the_cache() -> None:
+    from dnslib import DNSQuestion
+
+    calls: list[int] = []
+
+    async def nxt(c: Ctx) -> DNSRecord:
+        calls.append(c.req.q.qclass)
+        r = c.req.reply()
+        r.add_answer(RR(c.qname, QTYPE.A, rdata=A("10.0.0.1"), ttl=120))
+        return r
+
+    cache = CacheFilter()
+
+    def ctx(qclass: int) -> Ctx:
+        req = DNSRecord(q=DNSQuestion("a.example", QTYPE.A, qclass))
+        return Ctx(req, "a.example.", "A", Verdict())
+
+    await cache.handle(ctx(1), nxt)
+    await cache.handle(ctx(1), nxt)
+    assert calls == [1]  # same class: served from the cache
+    await cache.handle(ctx(3), nxt)
+    assert calls == [1, 3]  # CHAOS class is another question: the upstream is asked again
+
+
+async def test_t064_cache_does_not_share_an_entry_between_different_wire_names_with_the_same_text() -> None:
+    calls: list[tuple[bytes, ...]] = []
+
+    async def nxt(c: Ctx) -> DNSRecord:
+        calls.append(c.labels)
+        return c.req.reply()
+
+    cache = CacheFilter()
+    for req in (DNSRecord.question("evil.nt6host.example"), _dotted_label_query()):
+        await cache.handle(Ctx(req, str(req.q.qname), "A", Verdict()), nxt)
+    assert len(calls) == 2

@@ -552,7 +552,7 @@ async def test_f2_3_late_old_answer_does_not_refill_the_cache_after_apply_rules(
         assert answer_of(await ask(port, "a.example"))[0] == "10.0.0.2"  # fills the cache
         release_first.set()
         assert answer_of(await old)[0] == "10.0.0.1"
-        cached = DNSRecord.parse(guard._cache.c[("a.example.", "A")][1])
+        cached = DNSRecord.parse(next(iter(guard._cache.c.values()))[1])
         assert str(cached.rr[0].rdata) == "10.0.0.2"  # the late OLD answer did not overwrite it
 
 
