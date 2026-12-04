@@ -391,7 +391,9 @@ async def test_t064_names_outside_reserved_suffixes_are_refused_and_never_printe
     for reply in (over_udp, over_dot):
         assert reply.header.rcode == RCODE.REFUSED and not reply.rr
     out = capsys.readouterr()
-    assert name not in out.out + out.err and "QUERY" not in out.out  # the lab log must not collect outside names
+    assert name not in out.out + out.err  # the lab log must not collect outside names
+    queries = [line for line in out.out.splitlines() if line.startswith("QUERY ")]
+    assert queries == ["QUERY udp <unmatched> A", "QUERY dot <unmatched> A"]
 
 
 async def test_t064_a_label_that_contains_a_dot_does_not_match_a_zone_entry(
@@ -403,7 +405,7 @@ async def test_t064_a_label_that_contains_a_dot_does_not_match_a_zone_entry(
     request = _query_with_labels(b"www.lab", b"test")
     reply = DNSRecord.parse(await asyncio.to_thread(lambda: request.send(HOST, port, timeout=2)))
     assert reply.header.rcode == RCODE.NXDOMAIN and not reply.rr
-    assert "www.lab.test A" not in capsys.readouterr().out  # printed with the dot escaped, never as a plain name
+    assert "www.lab" not in capsys.readouterr().out  # an unmatched query is logged without any name
 
 
 def test_t064_build_answer_matches_labels_one_by_one_and_ignores_case(tmp_path: Path) -> None:
@@ -450,16 +452,16 @@ def test_t064_udp_reply_over_512_bytes_sets_tc_and_drops_the_answers() -> None:
     plain = build_answer(zone, DNSRecord.question("big.lab.test", "AAAA"), udp=True)
     assert plain.header.tc == 1 and not plain.rr
     assert len(plain.pack()) <= 512
-    tiny = build_answer(zone, _edns_query("big.lab.test", "AAAA", 100), udp=True)  # below 512 counts as 512
-    assert tiny.header.tc == 1 and not tiny.rr
 
 
-def test_t064_udp_reply_follows_the_advertised_edns_size_capped_at_1232() -> None:
-    zone = Zone({"big.lab.test": _many(20, 6), "huge.lab.test": _many(60, 6)})
-    fits = build_answer(zone, _edns_query("big.lab.test", "AAAA", 1232), udp=True)
-    assert fits.header.tc == 0 and len(fits.rr) == 20
-    capped = build_answer(zone, _edns_query("huge.lab.test", "AAAA", 4096), udp=True)  # 60 AAAA is about 1700 bytes
-    assert capped.header.tc == 1 and not capped.rr
+@pytest.mark.parametrize("advertised", [100, 512, 1232, 4096])
+def test_t064_udp_limit_is_always_512_whatever_edns_size_the_client_advertises(advertised: int) -> None:
+    """The server sends no OPT record back, so it must not act as if EDNS were negotiated."""
+    zone = Zone({"big.lab.test": _many(20, 6), "small.lab.test": _many(2, 6)})
+    big = build_answer(zone, _edns_query("big.lab.test", "AAAA", advertised), udp=True)
+    assert big.header.tc == 1 and not big.rr
+    small = build_answer(zone, _edns_query("small.lab.test", "AAAA", advertised), udp=True)
+    assert small.header.tc == 0 and len(small.rr) == 2
 
 
 async def test_t064_udp_big_answer_over_the_wire_is_truncated(tmp_path: Path) -> None:
@@ -675,3 +677,84 @@ async def test_t064_dot_connection_of_a_client_that_never_reads_is_closed(tmp_pa
         writer.transport.abort()
     finally:
         await running.aclose()
+
+
+# ---------------------------------------------------------------------------------------------- response flags
+
+
+def _flags(reply: DNSRecord) -> tuple[int, int]:
+    return reply.header.aa, reply.header.ra
+
+
+def test_t064_answers_are_authoritative_and_never_claim_recursion(tmp_path: Path) -> None:
+    zone = _zone(tmp_path)
+    found = build_answer(zone, DNSRecord.question("www.lab.test"))
+    nodata = build_answer(zone, DNSRecord.question("only4.lab.example", "AAAA"))
+    nxdomain = build_answer(zone, DNSRecord.question("nope.lab.test"))
+    assert found.rr and not nodata.rr and nodata.header.rcode == RCODE.NOERROR
+    assert nxdomain.header.rcode == RCODE.NXDOMAIN
+    for reply in (found, nodata, nxdomain):
+        assert _flags(reply) == (1, 0)  # AA=1 (we own these names), RA=0 (this server never recurses)
+
+
+def test_t064_refused_reply_is_not_authoritative_and_not_recursive(tmp_path: Path) -> None:
+    refused = build_answer(_zone(tmp_path), DNSRecord.question("www.example.com"))
+    assert refused.header.rcode == RCODE.REFUSED
+    assert _flags(refused) == (0, 0)
+
+
+async def test_t064_flags_survive_the_wire_on_udp_and_dot(server: RunningServers) -> None:
+    assert server.udp_port is not None and server.dot_port is not None
+    over_udp = await asyncio.to_thread(_ask_udp, server.udp_port, "www.lab.test")
+    over_refused = await asyncio.to_thread(_ask_udp, server.udp_port, "www.example.com")
+    upstream = _upstream(server)
+    try:
+        over_dot = await upstream.query_server(HOST, server.dot_port, DNSRecord.question("nope.lab.test"))
+    finally:
+        await upstream.aclose()
+    assert [_flags(r) for r in (over_udp, over_dot, over_refused)] == [(1, 0), (1, 0), (0, 0)]
+
+
+# ---------------------------------------------------------------------------------------------- log hygiene
+
+
+async def test_t064_only_names_from_the_zone_file_are_logged(
+    server: RunningServers, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert server.udp_port is not None and server.dot_port is not None
+    capsys.readouterr()
+    await asyncio.to_thread(_ask_udp, server.udp_port, "stray-name.lab.test")  # reserved suffix, not in the zone
+    await asyncio.to_thread(_ask_udp, server.udp_port, "www.lab.test")  # declared by the operator
+    upstream = _upstream(server)
+    try:
+        await upstream.query_server(HOST, server.dot_port, DNSRecord.question("other-stray.lab.example", "AAAA"))
+    finally:
+        await upstream.aclose()
+    out = capsys.readouterr().out
+    assert "stray" not in out
+    queries = [line for line in out.splitlines() if line.startswith("QUERY ")]
+    assert queries == ["QUERY udp <unmatched> A", "QUERY udp www.lab.test A", "QUERY dot <unmatched> AAAA"]
+
+
+@pytest.mark.parametrize(
+    "line", ["www.realshop-lab.com 192.0.2.1", "a.test realshop-lab.com", "realshop-lab.test 192.0.2.1 junk"]
+)
+def test_t064_zone_error_never_echoes_the_rejected_text(tmp_path: Path, line: str) -> None:
+    with pytest.raises(ZoneError) as err:
+        _zone(tmp_path, f"ok.lab.test 192.0.2.1\n{line}\n")
+    message = str(err.value)
+    assert "line 2" in message and "realshop" not in message
+
+
+def test_t064_zone_error_gives_the_line_and_a_fixed_reason(tmp_path: Path) -> None:
+    with pytest.raises(ZoneError) as err:
+        _zone(tmp_path, "# c\n\nwww.realshop-lab.com 192.0.2.1\n")
+    assert str(err.value) == "zone file line 3: name is not under .test, .example or .invalid"
+
+
+def test_t064_main_does_not_print_a_rejected_zone_name(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    bad = tmp_path / "bad.txt"
+    bad.write_text("www.realshop-lab.com 192.0.2.1\n", encoding="utf-8")
+    assert main(["--listen", HOST, "--zone-file", str(bad)]) == 2
+    captured = capsys.readouterr()
+    assert "realshop" not in captured.out + captured.err and "line 1" in captured.err

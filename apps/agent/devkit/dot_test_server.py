@@ -15,7 +15,8 @@ so automation never sees a pin for a lab that failed to start:
                             printed only when the DoT listener is on
     DOT listening <ip>:<port>
     UDP listening <ip>:<port>
-    QUERY <dot|udp> <name> <type>      one line per question for a reserved name
+    QUERY <dot|udp> <name> <type>      one line per question; <name> is shown only for a name from the zone file,
+                                       any other question is logged as `<unmatched>` with no name at all
 
 Zone file: one record per line, `name address` (an IPv4 address makes an A record, an IPv6 address an AAAA record;
 `name A address` and `name AAAA address` are accepted too). `#` starts a comment, blank lines are ignored.
@@ -56,8 +57,7 @@ _RESERVED_LABELS = frozenset(suffix[1:].encode("ascii") for suffix in _ALLOWED_S
 _LABEL_RE = re.compile(r"[a-z0-9_-]{1,63}")
 _MAX_NAME = 253
 _MAX_RECORDS_PER_NAME = 20  # keeps every reply small enough for one UDP datagram in the common case
-_UDP_MIN_SIZE = 512  # the classic DNS limit, used when the client did not advertise EDNS
-_UDP_MAX_SIZE = 1232  # the usual safe cap: avoids IP fragmentation on a 1280-byte IPv6 path
+_UDP_SIZE = 512  # the classic DNS limit; always used, because no EDNS size is ever negotiated
 _DOT_MAX_REPLY = 65535  # a DoT frame has a 2-byte length prefix
 _TTL = 30  # seconds: short, so a lab change shows up quickly
 _HEADER_SIZE = 12  # a DNS message is never shorter than its fixed header
@@ -103,8 +103,9 @@ def _check_name(name: str, lineno: int) -> str:
     suffix_ok = any(clean.endswith(s) and len(clean) > len(s) for s in _ALLOWED_SUFFIXES)
     labels_ok = len(clean) <= _MAX_NAME and all(_LABEL_RE.fullmatch(label) for label in clean.split("."))
     if not (suffix_ok and labels_ok):
-        allowed = ", ".join(_ALLOWED_SUFFIXES)
-        raise ZoneError(f"zone file line {lineno}: name {name!r} is not a valid name under {allowed}")
+        # A fixed reason, never the name itself: a real domain pasted by mistake must not be echoed into logs.
+        allowed = ", ".join(_ALLOWED_SUFFIXES[:-1]) + " or " + _ALLOWED_SUFFIXES[-1]
+        raise ZoneError(f"zone file line {lineno}: name is not under {allowed}")
     return clean
 
 
@@ -112,9 +113,9 @@ def _parse_address(text: str, wanted_type: str | None, lineno: int) -> str:
     try:
         address = ipaddress.ip_address(text)
     except ValueError:
-        raise ZoneError(f"zone file line {lineno}: {text!r} is not an IPv4 or IPv6 address") from None
+        raise ZoneError(f"zone file line {lineno}: the address is not an IPv4 or IPv6 address") from None
     if wanted_type is not None and (wanted_type == "A") != (address.version == 4):
-        raise ZoneError(f"zone file line {lineno}: record type {wanted_type} does not match address {text}")
+        raise ZoneError(f"zone file line {lineno}: record type {wanted_type} does not match the address family")
     return str(address)
 
 
@@ -147,7 +148,7 @@ def load_zone(path: Path) -> Zone:
         addresses.append(parsed[1])
         if len(addresses) > _MAX_RECORDS_PER_NAME:
             raise ZoneError(
-                f"zone file line {lineno}: {parsed[0]} has more than {_MAX_RECORDS_PER_NAME} records, "
+                f"zone file line {lineno}: more than {_MAX_RECORDS_PER_NAME} records for one name, "
                 "which would not fit a small DNS reply"
             )
     if not records:
@@ -156,11 +157,6 @@ def load_zone(path: Path) -> Zone:
 
 
 # ---------------------------------------------------------------------------------------------- answering
-
-
-def _safe_text(text: str) -> str:
-    """Printable ASCII only: a name comes from the network and must not be able to inject terminal codes."""
-    return re.sub(r"[^\x21-\x7e]", "?", text)
 
 
 def _wire_labels(question: DNSQuestion) -> tuple[bytes, ...]:
@@ -175,23 +171,14 @@ def _zone_key(labels: tuple[bytes, ...]) -> str | None:
     return b".".join(labels).decode("latin-1")
 
 
-def _printable_name(labels: tuple[bytes, ...]) -> str:
-    """The name for the log: a dot inside a label is shown as backslash-dot, so it is not mistaken for a separator."""
-    return _safe_text(".".join(label.decode("latin-1").replace(".", "\\.") for label in labels))
+def _fit_reply(reply: DNSRecord, udp: bool) -> DNSRecord:
+    """Make the reply fit its transport: UDP gets TC (the client retries over TCP), DoT gets SERVFAIL.
 
-
-def _udp_limit(request: DNSRecord) -> int:
-    """How many bytes the client can take in one datagram: 512, or its EDNS size between 512 and 1232."""
-    for extra in request.ar:
-        if extra.rtype == QTYPE.OPT:  # EDNS0 keeps the advertised UDP size in the class field
-            return max(_UDP_MIN_SIZE, min(int(extra.rclass), _UDP_MAX_SIZE))
-    return _UDP_MIN_SIZE
-
-
-def _fit_reply(reply: DNSRecord, request: DNSRecord, udp: bool) -> DNSRecord:
-    """Make the reply fit its transport: UDP gets TC (the client retries over TCP), DoT gets SERVFAIL."""
+    The UDP limit is always the classic 512 bytes: this server sends no OPT record back, so it never
+    negotiates a larger EDNS size, and the client's advertised size is ignored.
+    """
     size = len(reply.pack())
-    if udp and size > _udp_limit(request):
+    if udp and size > _UDP_SIZE:
         reply.rr = []
         reply.header.tc = 1
     elif not udp and size > _DOT_MAX_REPLY:
@@ -205,16 +192,18 @@ def build_answer(zone: Zone, request: DNSRecord, *, udp: bool = False) -> DNSRec
 
     Only names under `.test`, `.example` or `.invalid` are answered, compared label by label on the wire labels.
     The client's EDNS0 option (for example padding) is ignored and no OPT record is added to the reply,
-    which a client is allowed to treat as "this server does not do EDNS".
+    which a client is allowed to treat as "this server does not do EDNS". AA is 1 only for reserved names,
+    RA is always 0.
     """
     if len(request.questions) != 1:
         return DNSRecord(DNSHeader(id=request.header.id, qr=1, rcode=RCODE.FORMERR))
     reply = request.reply()
+    reply.header.aa, reply.header.ra = 0, 0  # set explicitly: this server never recurses (RA=0)
     labels = _wire_labels(request.q)
     if not labels or labels[-1] not in _RESERVED_LABELS:
-        reply.header.rcode = RCODE.REFUSED
+        reply.header.rcode = RCODE.REFUSED  # not our zone: not authoritative (AA=0)
         return reply
-    reply.header.aa = 1
+    reply.header.aa = 1  # the reserved names are ours: answers, NODATA and NXDOMAIN are authoritative
     key = _zone_key(labels)
     addresses = None if key is None else zone.lookup(key, request.q.qtype)
     if addresses is None:
@@ -223,7 +212,7 @@ def build_answer(zone: Zone, request: DNSRecord, *, udp: bool = False) -> DNSRec
     for address in addresses:
         rdata = AAAA(address) if request.q.qtype == QTYPE.AAAA else A(address)
         reply.add_answer(RR(request.q.qname, request.q.qtype, ttl=_TTL, rdata=rdata))
-    return _fit_reply(reply, request, udp)
+    return _fit_reply(reply, udp)
 
 
 def _answer_bytes(zone: Zone, transport: str, data: bytes) -> bytes | None:
@@ -238,10 +227,17 @@ def _answer_bytes(zone: Zone, transport: str, data: bytes) -> bytes | None:
         packed: bytes = reply.pack()
     except Exception:  # garbage on the wire: the parser can raise many kinds of errors
         return None
-    if len(request.questions) == 1 and reply.header.rcode != RCODE.REFUSED:  # outside names are never logged
-        qtype = QTYPE.get(request.q.qtype, str(request.q.qtype))
-        print(f"QUERY {transport} {_printable_name(_wire_labels(request.q))} {qtype}", flush=True)
+    if len(request.questions) == 1:
+        _log_query(zone, transport, request)
     return packed
+
+
+def _log_query(zone: Zone, transport: str, request: DNSRecord) -> None:
+    """Print one QUERY line. Only a name the operator wrote in the zone file is shown; any other name is not."""
+    key = _zone_key(_wire_labels(request.q))
+    shown = key if key is not None and key in zone.records else "<unmatched>"
+    qtype = QTYPE.get(request.q.qtype, str(request.q.qtype))
+    print(f"QUERY {transport} {shown} {qtype}", flush=True)
 
 
 # ---------------------------------------------------------------------------------------------- TLS identity
