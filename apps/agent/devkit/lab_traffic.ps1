@@ -43,8 +43,8 @@ param(
     )]
     [string]$Lab,
 
-    # A name the demo policy blocks (L1).
-    [string]$BlockedName = 'blocked.example',
+    # A name the demo policy blocks (L1). demo_run.ps1 blocks blocked-1.example.
+    [string]$BlockedName = 'blocked-1.example',
 
     # A name the demo policy allows (L1).
     [string]$AllowedName = 'allowed.example',
