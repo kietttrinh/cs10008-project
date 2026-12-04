@@ -321,6 +321,25 @@ async def test_f2_3_answer_over_512_is_truncated_for_a_client_without_opt() -> N
         await srv.aclose()
 
 
+async def _big_servfail(ctx: Ctx) -> DNSRecord:
+    r = _big_answer(ctx)
+    r.header.rcode = RCODE.SERVFAIL  # a genuine failure that is also too big for the client's UDP size
+    return r
+
+
+async def test_t064_truncated_reply_keeps_the_original_rcode() -> None:
+    srv = make_server(terminal=_big_servfail)
+    await srv.start()
+    try:
+        q = dns.message.make_query("a.example", "A", use_edns=False)
+        r = await dns.asyncquery.udp(q, HOST, port=srv.port, timeout=2)
+        assert r.flags & dns.flags.TC
+        assert r.rcode() == dns.rcode.SERVFAIL  # TC is added, the failure is not turned into NOERROR
+        assert not r.answer
+    finally:
+        await srv.aclose()
+
+
 async def test_f2_3_answer_under_1232_is_whole_for_a_client_with_opt() -> None:
     srv = make_server(terminal=_big)
     await srv.start()

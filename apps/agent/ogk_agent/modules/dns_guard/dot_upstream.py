@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 import structlog
 from cryptography import x509
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
-from dnslib import EDNS0, QTYPE, DNSLabel, DNSRecord, EDNSOption
+from dnslib import EDNS0, QTYPE, DNSHeader, DNSLabel, DNSQuestion, DNSRecord, EDNSOption
 from ogk_core.domain.clock import Clock
 
 log = structlog.get_logger()
@@ -58,6 +58,15 @@ class DotTransportError(Exception):
     def __init__(self, code: str) -> None:
         super().__init__(code)
         self.code = code
+
+
+class DotConnectError(DotTransportError):
+    """A FRESH connection could not be made (refused, unreachable, handshake failed or timed out).
+
+    Why a separate type: the policy layer starts its "this resolver has no DoT" memory only for this kind of
+    failure. A bad reply or a timeout on a connection that already worked says nothing about whether the
+    resolver speaks DoT, so those stay plain `DotTransportError` and only that one query falls back.
+    """
 
 
 class DotPinMismatchError(DotTransportError):
@@ -93,17 +102,23 @@ def _set_padding(query: DNSRecord, pad_bytes: int) -> None:
 
 
 def _build_wire_query(query: DNSRecord) -> DNSRecord:
-    """Copy the caller's query for the wire: fresh random ID, our own EDNS0 OPT, padded to a multiple of 128.
+    """Build the upstream query from the QUESTION only: fresh random ID, our own EDNS0 OPT, padded to 128 bytes.
 
-    A copy is used so the caller's request stays untouched (it may still be sent in clear text later).
+    A new message is built (nothing is copied from the client's one) for two reasons:
+    - the client's authority and additional records are never forwarded to a resolver, so a client cannot use
+      this proxy to smuggle extra data upstream; only the RD bit is taken from the client's header;
+    - the caller's request stays untouched (it may still be sent in clear text later).
     Padding hides the real name length, because TLS records otherwise reveal the size of the message.
     """
     if len(query.questions) != 1:
         raise DotTransportError(_FRAMING_FAILED)
     wire: DNSRecord | None = None
     try:
-        wire = DNSRecord.parse(query.pack())
-        wire.header.id = secrets.randbits(16)
+        asked = query.q
+        wire = DNSRecord(
+            DNSHeader(id=secrets.randbits(16), rd=query.header.rd),
+            q=DNSQuestion(asked.qname, asked.qtype, asked.qclass),
+        )
         _set_padding(wire, 0)  # the option header (4 bytes) is already counted in this length
         _set_padding(wire, -len(wire.pack()) % _PAD_BLOCK)
         too_big = len(wire.pack()) > _MAX_FRAME  # refuse before connecting: it can never be framed
@@ -171,7 +186,11 @@ def _parse_reply(body: bytes, sent: DNSRecord) -> DNSRecord:
 
 def _copy_error(err: DotTransportError) -> DotTransportError:
     """A fresh exception with the same code (an exception object should not be raised in several tasks)."""
-    return DotPinMismatchError() if isinstance(err, DotPinMismatchError) else DotTransportError(err.code)
+    if isinstance(err, DotPinMismatchError):
+        return DotPinMismatchError()
+    if isinstance(err, DotConnectError):
+        return DotConnectError(err.code)  # keep the type: the policy decides on it
+    return DotTransportError(err.code)
 
 
 @dataclass
@@ -276,6 +295,20 @@ class DotUpstream:
             await asyncio.wait({reaper})  # wait() does not re-raise the task's cancellation
         await asyncio.gather(*(self._close_endpoint(endpoint) for endpoint in list(self._endpoints.values())))
 
+    def abort_all(self) -> None:
+        """Synchronous emergency stop: no await, so it also works while the caller is being cancelled.
+
+        It does what `aclose()` does but without any polite TLS goodbye: bump the shutdown counter (a connect that
+        is still running will refuse to store its socket), cancel the idle timer without waiting for it, and abort
+        every socket. Safe to call repeatedly and after `aclose()`.
+        """
+        self._epoch += 1
+        reaper, self._reaper = self._reaper, None
+        if reaper is not None:
+            reaper.cancel()  # not awaited: the task ends on its next turn of the event loop
+        for endpoint in list(self._endpoints.values()):
+            self._discard(endpoint)
+
     async def forget_server(self, host: str, port: int) -> None:
         """Close the connection to one address and drop everything remembered about it (unknown address: no-op)."""
         endpoint = self._endpoints.pop((host, port), None)
@@ -373,11 +406,11 @@ class DotUpstream:
                 # to IP addresses, so there is no name to send and nothing to match.
                 return await asyncio.open_connection(host, port, ssl=ctx, server_hostname="")
         except TimeoutError:
-            raise DotTransportError(_TIMEOUT) from None
+            raise DotConnectError(_TIMEOUT) from None  # the resolver did not answer in time: a failed connection
         except ssl.SSLError:  # SSLError is a kind of OSError, so it must be caught first
-            raise DotTransportError(_HANDSHAKE_FAILED) from None
+            raise DotConnectError(_HANDSHAKE_FAILED) from None
         except OSError:
-            raise DotTransportError(_CONNECT_FAILED) from None
+            raise DotConnectError(_CONNECT_FAILED) from None
 
     def _check_pin(self, writer: asyncio.StreamWriter) -> None:
         """Strict mode: SHA-256 of the leaf key must equal one pin. Anything we cannot read counts as a failure.
@@ -389,12 +422,12 @@ class DotUpstream:
         ssl_object = writer.get_extra_info("ssl_object")
         der = ssl_object.getpeercert(binary_form=True) if ssl_object is not None else None
         if not der:
-            raise DotTransportError(_HANDSHAKE_FAILED)  # fail closed: no certificate means no identity
+            raise DotConnectError(_HANDSHAKE_FAILED)  # fail closed: no certificate means no identity
         try:
             cert = x509.load_der_x509_certificate(der)
             spki = cert.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
         except Exception:  # an unreadable certificate or an unsupported key type
-            raise DotTransportError(_HANDSHAKE_FAILED) from None
+            raise DotConnectError(_HANDSHAKE_FAILED) from None
         digest = hashlib.sha256(spki).digest()
         # Compare with every pin (no early exit) using a constant-time compare.
         matches = [hmac.compare_digest(digest, pin) for pin in self._pins]

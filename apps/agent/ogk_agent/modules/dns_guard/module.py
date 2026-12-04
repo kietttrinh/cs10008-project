@@ -250,6 +250,7 @@ class DnsGuard(Module):
                 for srv in servers:
                     srv.close()
                 self._servers = []
+                self._abort_upstream()  # the same for the upstream's DoT sockets: no await is possible here
                 raise
             self._servers = []
             first_error = next((result for result in results if isinstance(result, Exception)), None)
@@ -265,6 +266,13 @@ class DnsGuard(Module):
         closer = getattr(self._upstream, "aclose", None)
         if closer is not None:
             await closer()
+
+    def _abort_upstream(self) -> None:
+        """Synchronously drop the upstream's connections if it can (a plain UDP upstream has none to drop)."""
+        aborter = getattr(self._upstream, "abort_all", None)
+        if aborter is not None:
+            with contextlib.suppress(Exception):  # the cancellation being handled must stay the visible error
+                aborter()
 
     async def health(self) -> HealthReport:
         """Report from the real sockets, not from a flag, so a dead listener is noticed.

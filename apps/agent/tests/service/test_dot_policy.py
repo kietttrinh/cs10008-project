@@ -12,13 +12,14 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+from collections.abc import Callable
 from datetime import datetime as dt
 
 import pytest
 from dnslib import QTYPE, RCODE, RR, A, DNSRecord
 from ogk_agent.modules.dns_guard import pipeline
 from ogk_agent.modules.dns_guard.dot_policy import DotPolicyUpstream, FailClosedUpstream
-from ogk_agent.modules.dns_guard.dot_upstream import DotPinMismatchError, DotTransportError
+from ogk_agent.modules.dns_guard.dot_upstream import DotConnectError, DotPinMismatchError, DotTransportError
 from ogk_agent.modules.dns_guard.pipeline import Ctx, UdpUpstream, Verdict
 from structlog.testing import capture_logs
 
@@ -51,11 +52,16 @@ class FakeDot:
         self.calls = calls
         self.outcomes: dict[str, DNSRecord | Exception] = {}
         self.close_count = 0
+        self.abort_count = 0
         self.forget_gate: asyncio.Event | None = None
+        self.query_gate: asyncio.Event | None = None  # when set, a query waits here (a slow network)
+        self.close_gate: asyncio.Event | None = None  # when set, aclose() waits here
         self.forgotten: list[str] = []
 
     async def query_server(self, host: str, port: int, query: DNSRecord) -> DNSRecord:
         self.calls.append(("dot", host, port))
+        if self.query_gate is not None:
+            await self.query_gate.wait()
         outcome = self.outcomes.get(host)
         if isinstance(outcome, Exception):
             raise outcome
@@ -68,7 +74,12 @@ class FakeDot:
         self.forgotten.append(host)
 
     async def aclose(self) -> None:
+        if self.close_gate is not None:
+            await self.close_gate.wait()
         self.close_count += 1
+
+    def abort_all(self) -> None:
+        self.abort_count += 1
 
 
 class FakeUdp:
@@ -77,9 +88,12 @@ class FakeUdp:
     def __init__(self, calls: list[Call]) -> None:
         self.calls = calls
         self.outcomes: dict[str, DNSRecord | None] = {}
+        self.on_call: Callable[[str], None] | None = None  # runs while a clear-text query is "on the wire"
 
     async def query_server(self, host: str, port: int, ctx: Ctx) -> DNSRecord | None:
         self.calls.append(("udp", host, port))
+        if self.on_call is not None:
+            self.on_call(host)
         if host in self.outcomes:
             return self.outcomes[host]
         return answer(ctx.req, "198.51.100.2")
@@ -185,7 +199,7 @@ async def test_t064_upstream_servfail_over_dot_is_returned_without_fallback_or_c
 
 async def test_t064_opportunistic_order_never_sends_clear_text_to_b_before_bs_dot_attempt() -> None:
     rig = Rig([A_ADDR, B_ADDR])
-    rig.dot.outcomes[A_ADDR] = DotTransportError("dot_connect_failed")
+    rig.dot.outcomes[A_ADDR] = DotConnectError("dot_connect_failed")
     rig.dot.outcomes[B_ADDR] = DotTransportError("dot_timeout")
     rig.udp.outcomes[A_ADDR] = None  # A's clear text fails too, so the loop must go on to B
     reply = await rig.ask()
@@ -209,7 +223,7 @@ async def test_t064_opportunistic_fallback_goes_to_the_same_address_and_stops_at
 async def test_t064_opportunistic_all_addresses_exhausted_is_servfail() -> None:
     rig = Rig([A_ADDR, B_ADDR])
     for addr in (A_ADDR, B_ADDR):
-        rig.dot.outcomes[addr] = DotTransportError("dot_connect_failed")
+        rig.dot.outcomes[addr] = DotConnectError("dot_connect_failed")
         rig.udp.outcomes[addr] = None
     ctx = make_ctx()
     reply = await rig.policy(ctx)
@@ -226,7 +240,7 @@ async def test_t064_opportunistic_empty_server_list_is_servfail_without_any_call
 
 async def test_t064_unsupported_memory_expires_after_10_minutes() -> None:
     rig = Rig([A_ADDR])
-    rig.dot.outcomes[A_ADDR] = DotTransportError("dot_connect_failed")
+    rig.dot.outcomes[A_ADDR] = DotConnectError("dot_connect_failed")
     await rig.ask()  # DoT fails -> cooldown starts, clear text answers
     rig.calls.clear()
 
@@ -242,7 +256,7 @@ async def test_t064_unsupported_memory_expires_after_10_minutes() -> None:
 
 async def test_t064_cooldown_is_per_address_and_custom_length_is_used() -> None:
     rig = Rig([A_ADDR, B_ADDR], cooldown=30.0)
-    rig.dot.outcomes[A_ADDR] = DotTransportError("dot_connect_failed")
+    rig.dot.outcomes[A_ADDR] = DotConnectError("dot_connect_failed")
     await rig.ask()  # A fails (cooldown), clear text to A answers
     rig.calls.clear()
     rig.clock.now += 29.0
@@ -256,7 +270,7 @@ async def test_t064_cooldown_is_per_address_and_custom_length_is_used() -> None:
 
 async def test_t064_cooled_down_address_failing_in_udp_moves_on_to_next_dot() -> None:
     rig = Rig([A_ADDR, B_ADDR])
-    rig.dot.outcomes[A_ADDR] = DotTransportError("dot_connect_failed")
+    rig.dot.outcomes[A_ADDR] = DotConnectError("dot_connect_failed")
     await rig.ask()
     rig.calls.clear()
     rig.udp.outcomes[A_ADDR] = None
@@ -266,7 +280,7 @@ async def test_t064_cooled_down_address_failing_in_udp_moves_on_to_next_dot() ->
 
 async def test_t064_opportunistic_dot_fallback_is_logged_once_per_transition_and_counted() -> None:
     rig = Rig([A_ADDR])
-    rig.dot.outcomes[A_ADDR] = DotTransportError("dot_connect_failed")
+    rig.dot.outcomes[A_ADDR] = DotConnectError("dot_connect_failed")
     with capture_logs() as logs:
         await rig.ask()
         await rig.ask()  # inside the cooldown: no new transition
@@ -279,7 +293,7 @@ async def test_t064_opportunistic_dot_fallback_is_logged_once_per_transition_and
 
 async def test_t064_opportunistic_success_after_expiry_clears_the_state() -> None:
     rig = Rig([A_ADDR])
-    rig.dot.outcomes[A_ADDR] = DotTransportError("dot_connect_failed")
+    rig.dot.outcomes[A_ADDR] = DotConnectError("dot_connect_failed")
     await rig.ask()
     del rig.dot.outcomes[A_ADDR]  # the resolver started to support DoT
     rig.clock.now += 600.0
@@ -291,7 +305,7 @@ async def test_t064_opportunistic_success_after_expiry_clears_the_state() -> Non
 
 async def test_t064_opportunistic_does_not_treat_nt6_names_specially() -> None:
     rig = Rig([A_ADDR])
-    rig.dot.outcomes[A_ADDR] = DotTransportError("dot_connect_failed")
+    rig.dot.outcomes[A_ADDR] = DotConnectError("dot_connect_failed")
     await rig.ask(reason="nt6")
     assert rig.calls == [("dot", A_ADDR, 853), ("udp", A_ADDR, 53)]
     assert rig.policy.counters["dot_nt6_fallback"] == 0
@@ -309,7 +323,7 @@ async def test_t064_strict_uses_only_the_strict_server() -> None:
 
 async def test_t064_strict_never_uses_port_53_for_ordinary_names() -> None:
     rig = Rig([A_ADDR, B_ADDR], mode="strict", strict_server=A_ADDR)
-    rig.dot.outcomes[A_ADDR] = DotTransportError("dot_connect_failed")
+    rig.dot.outcomes[A_ADDR] = DotConnectError("dot_connect_failed")
     reply = await rig.ask()
     assert reply.header.rcode == RCODE.SERVFAIL
     assert rig.calls == [("dot", A_ADDR, 853)]  # no UDP, and no DoT to B either
@@ -419,7 +433,7 @@ async def test_t064_nt6_name_falls_back_in_strict_on_pin_mismatch_through_the_cu
 
 async def test_t064_nt6_name_falls_back_in_strict_on_unreachable_server() -> None:
     rig = Rig([A_ADDR], mode="strict", strict_server=A_ADDR)
-    rig.dot.outcomes[A_ADDR] = DotTransportError("dot_connect_failed")
+    rig.dot.outcomes[A_ADDR] = DotConnectError("dot_connect_failed")
     reply = await rig.ask(reason="nt6")
     assert ips(reply) == ["198.51.100.2"]
     assert rig.calls == [("dot", A_ADDR, 853), ("udp", A_ADDR, 53)]
@@ -443,7 +457,7 @@ async def test_t064_nt6_name_uses_dot_when_it_works_and_does_not_fall_back() -> 
 
 async def test_t064_nt6_fallback_is_logged_once_per_transition() -> None:
     rig = Rig([A_ADDR], mode="strict", strict_server=A_ADDR)
-    rig.dot.outcomes[A_ADDR] = DotTransportError("dot_connect_failed")
+    rig.dot.outcomes[A_ADDR] = DotConnectError("dot_connect_failed")
     with capture_logs() as logs:
         await rig.ask(reason="nt6")
         await rig.ask(reason="nt6")
@@ -453,7 +467,7 @@ async def test_t064_nt6_fallback_is_logged_once_per_transition() -> None:
 
 async def test_t064_nt6_fallback_with_every_address_failing_is_servfail() -> None:
     rig = Rig([A_ADDR], mode="strict", strict_server=A_ADDR)
-    rig.dot.outcomes[A_ADDR] = DotTransportError("dot_connect_failed")
+    rig.dot.outcomes[A_ADDR] = DotConnectError("dot_connect_failed")
     rig.udp.outcomes[A_ADDR] = None
     reply = await rig.ask(reason="nt6")
     assert reply.header.rcode == RCODE.SERVFAIL
@@ -486,7 +500,7 @@ async def test_t064_set_servers_empty_to_populated_uses_the_new_list() -> None:
 
 async def test_t064_set_servers_a_to_b_forgets_a_and_drops_its_cooldown() -> None:
     rig = Rig([A_ADDR])
-    rig.dot.outcomes[A_ADDR] = DotTransportError("dot_connect_failed")
+    rig.dot.outcomes[A_ADDR] = DotConnectError("dot_connect_failed")
     await rig.ask()  # A is now cooling down
     rig.calls.clear()
 
@@ -508,7 +522,7 @@ async def test_t064_set_servers_a_to_b_forgets_a_and_drops_its_cooldown() -> Non
 
 async def test_t064_set_servers_unchanged_address_keeps_its_cooldown_and_is_not_forgotten() -> None:
     rig = Rig([A_ADDR, B_ADDR])
-    rig.dot.outcomes[A_ADDR] = DotTransportError("dot_connect_failed")
+    rig.dot.outcomes[A_ADDR] = DotConnectError("dot_connect_failed")
     await rig.ask()  # A cooling down
     rig.calls.clear()
 
@@ -527,7 +541,7 @@ async def test_t064_failure_of_an_address_removed_meanwhile_leaves_no_stale_cool
     async def vanishing(host: str, port: int, query: DNSRecord) -> DNSRecord:
         rig.calls.append(("dot", host, port))
         rig.policy.set_servers([B_ADDR])  # the PC roamed while this query was waiting on the network
-        raise DotTransportError("dot_timeout")
+        raise DotConnectError("dot_timeout")
 
     rig.dot.query_server = vanishing  # type: ignore[method-assign]
     await rig.ask()
@@ -604,7 +618,7 @@ async def test_t064_logs_contain_no_names_addresses_or_pins() -> None:
     name = "very-private-name.example.test"
     with capture_logs() as logs:
         opp = Rig([A_ADDR])
-        opp.dot.outcomes[A_ADDR] = DotTransportError("dot_connect_failed")
+        opp.dot.outcomes[A_ADDR] = DotConnectError("dot_connect_failed")
         await opp.ask(name)
 
         strict = Rig([B_ADDR], mode="strict", strict_server=B_ADDR)
@@ -677,3 +691,200 @@ async def test_t064_udp_query_server_returns_none_after_two_attempts_when_nobody
     assert reply is None
     assert len(proto.received) == 2  # the existing retry rule: two attempts per server
     assert proto.received[0].header.id == proto.received[1].header.id  # same query, same wire ID
+
+
+# ---------------------------------------------------------------- fix round 2: cooldown only for a failed connect
+
+
+@pytest.mark.parametrize("code", ["dot_framing_failed", "dot_reply_invalid", "dot_timeout"])
+async def test_t064_exchange_failure_falls_back_for_that_query_only_and_starts_no_cooldown(code: str) -> None:
+    rig = Rig([A_ADDR])
+    rig.dot.outcomes[A_ADDR] = DotTransportError(code)  # a plain error: the connection WAS made
+    first = await rig.ask()
+    assert ips(first) == ["198.51.100.2"]  # clear text to the same address answered this query
+    del rig.dot.outcomes[A_ADDR]
+    second = await rig.ask()
+    assert ips(second) == ["198.51.100.1"]  # DoT was tried again at once: no 10 minute memory
+    assert rig.calls == [("dot", A_ADDR, 853), ("udp", A_ADDR, 53), ("dot", A_ADDR, 853)]
+    assert rig.policy._until == {}
+
+
+async def test_t064_failed_connect_starts_the_cooldown() -> None:
+    rig = Rig([A_ADDR])
+    rig.dot.outcomes[A_ADDR] = DotConnectError("dot_handshake_failed")
+    await rig.ask()
+    del rig.dot.outcomes[A_ADDR]
+    await rig.ask()  # inside the cooldown: DoT is skipped even though it would work now
+    assert rig.calls == [("dot", A_ADDR, 853), ("udp", A_ADDR, 53), ("udp", A_ADDR, 53)]
+    assert A_ADDR in rig.policy._until
+
+
+async def test_t064_strict_exchange_failure_is_servfail_for_that_query_and_the_next_one_tries_dot() -> None:
+    rig = Rig([A_ADDR], mode="strict", strict_server=A_ADDR)
+    rig.dot.outcomes[A_ADDR] = DotTransportError("dot_framing_failed")
+    assert (await rig.ask()).header.rcode == RCODE.SERVFAIL
+    del rig.dot.outcomes[A_ADDR]
+    assert ips(await rig.ask()) == ["198.51.100.1"]
+    assert all(kind == "dot" for kind, _, _ in rig.calls)  # strict never uses clear text for ordinary names
+
+
+# ---------------------------------------------------------------- fix round 2: membership is rechecked
+
+
+async def test_t064_address_removed_while_its_dot_call_is_pending_gets_no_clear_text() -> None:
+    rig = Rig([A_ADDR])
+    rig.dot.outcomes[A_ADDR] = DotTransportError("dot_timeout")
+    rig.dot.query_gate = asyncio.Event()
+    task = asyncio.create_task(rig.ask())
+    await settle()
+    rig.policy.set_servers([B_ADDR])  # the PC roamed while A's DoT call was waiting on the network
+    rig.dot.query_gate.set()
+    reply = await task
+    assert reply.header.rcode == RCODE.SERVFAIL  # nothing is left to ask in this query
+    assert ("udp", A_ADDR, 53) not in rig.calls
+
+
+async def test_t064_address_removed_during_the_clear_text_walk_is_skipped_in_opportunistic_mode() -> None:
+    rig = Rig([A_ADDR, B_ADDR])
+    rig.dot.outcomes[A_ADDR] = DotConnectError("dot_connect_failed")
+    rig.dot.outcomes[B_ADDR] = DotConnectError("dot_connect_failed")
+    rig.udp.outcomes[A_ADDR] = None
+    rig.udp.on_call = lambda host: rig.policy.set_servers([A_ADDR]) if host == A_ADDR else None  # B vanishes
+    await rig.ask()
+    assert not any(addr == B_ADDR and kind == "udp" for kind, addr, _ in rig.calls)
+
+
+async def test_t064_nt6_clear_text_walk_skips_an_address_removed_meanwhile() -> None:
+    rig = Rig([A_ADDR, B_ADDR], mode="strict", strict_server=A_ADDR)
+    rig.dot.outcomes[A_ADDR] = DotConnectError("dot_connect_failed")
+    rig.udp.outcomes[A_ADDR] = None
+    rig.udp.on_call = lambda host: rig.policy.set_servers([A_ADDR]) if host == A_ADDR else None  # B vanishes
+    reply = await rig.ask(reason="nt6")
+    assert reply.header.rcode == RCODE.SERVFAIL
+    assert rig.calls == [("dot", A_ADDR, 853), ("udp", A_ADDR, 53)]
+
+
+async def test_t064_strict_reply_from_an_address_removed_meanwhile_is_dropped() -> None:
+    rig = Rig([A_ADDR], mode="strict", strict_server=A_ADDR)
+    rig.dot.query_gate = asyncio.Event()
+    task = asyncio.create_task(rig.ask())
+    await settle()
+    rig.policy.set_servers([B_ADDR])  # the pinned server is no longer an upstream
+    rig.dot.query_gate.set()
+    reply = await task
+    assert reply.header.rcode == RCODE.SERVFAIL  # a good answer, but from a resolver we may not use any more
+    assert rig.policy.last_code == "dot_server_absent"
+
+
+# ---------------------------------------------------------------- fix round 2: forget runs only if still absent
+
+
+async def test_t064_address_removed_and_added_back_before_the_forget_task_runs_is_not_forgotten() -> None:
+    rig = Rig([A_ADDR, B_ADDR])
+    rig.policy.set_servers([B_ADDR])  # A vanishes: a forget task is scheduled but has not run yet
+    rig.policy.set_servers([A_ADDR, B_ADDR])  # A is back at once
+    await settle()
+    assert ("forget", A_ADDR, 853) not in rig.calls  # its live connection must survive the round trip
+
+
+async def test_t064_address_removed_added_and_removed_again_is_forgotten() -> None:
+    rig = Rig([A_ADDR, B_ADDR])
+    rig.policy.set_servers([B_ADDR])
+    rig.policy.set_servers([A_ADDR, B_ADDR])
+    rig.policy.set_servers([B_ADDR])
+    await settle()
+    assert ("forget", A_ADDR, 853) in rig.calls
+
+
+# ---------------------------------------------------------------- fix round 2: last_code
+
+
+async def test_t064_opportunistic_dot_success_clears_last_code() -> None:
+    rig = Rig([A_ADDR])
+    rig.dot.outcomes[A_ADDR] = DotConnectError("dot_connect_failed")
+    await rig.ask()
+    assert rig.policy.last_code == "dot_fallback"
+    del rig.dot.outcomes[A_ADDR]
+    rig.clock.now += 600.0  # the cooldown is over
+    await rig.ask()
+    assert rig.policy.last_code is None
+
+
+async def test_t064_strict_dot_success_clears_last_code() -> None:
+    rig = Rig([A_ADDR], mode="strict", strict_server=A_ADDR)
+    rig.dot.outcomes[A_ADDR] = DotTransportError("dot_timeout")
+    await rig.ask()
+    assert rig.policy.last_code == "dot_timeout"
+    del rig.dot.outcomes[A_ADDR]
+    await rig.ask()
+    assert rig.policy.last_code is None
+
+
+async def test_t064_nt6_fallback_keeps_a_pin_mismatch_visible_but_counts_both() -> None:
+    rig = Rig([A_ADDR], mode="strict", strict_server=A_ADDR)
+    rig.dot.outcomes[A_ADDR] = DotPinMismatchError()
+    reply = await rig.ask(reason="nt6")
+    assert ips(reply) == ["198.51.100.2"]  # the clear-text fallback still answered
+    assert rig.policy.last_code == "dot_pin_mismatch"  # the parent must still see the key problem
+    assert rig.policy.counters["dot_pin_mismatch"] == 1
+    assert rig.policy.counters["dot_nt6_fallback"] == 1
+
+
+async def test_t064_nt6_fallback_after_another_failure_reports_the_fallback() -> None:
+    rig = Rig([A_ADDR], mode="strict", strict_server=A_ADDR)
+    rig.dot.outcomes[A_ADDR] = DotPinMismatchError()
+    await rig.ask(reason="nt6")
+    rig.dot.outcomes[A_ADDR] = DotConnectError("dot_connect_failed")
+    await rig.ask(reason="nt6")  # this query's failure is NOT a pin mismatch: the old one must not stick
+    assert rig.policy.last_code == "dot_nt6_fallback"
+
+
+# ---------------------------------------------------------------- fix round 2: closing and aborting
+
+
+async def test_t064_cancelled_aclose_still_aborts_the_dot_connections() -> None:
+    rig = Rig([A_ADDR])
+    rig.dot.forget_gate = asyncio.Event()  # the forget task never finishes
+    rig.policy.set_servers([B_ADDR])
+    closing = asyncio.create_task(rig.policy.aclose())
+    await settle()
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    assert rig.dot.abort_count == 1  # the synchronous path ran: nothing is left open
+    await settle()
+    assert rig.policy._tasks == set()  # the pending forget task was cancelled too
+
+
+async def test_t064_aclose_cancelled_inside_the_dot_close_aborts_too() -> None:
+    rig = Rig([A_ADDR])
+    rig.dot.close_gate = asyncio.Event()
+    closing = asyncio.create_task(rig.policy.aclose())
+    await settle()
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+    assert rig.dot.abort_count == 1
+
+
+async def test_t064_a_finished_aclose_does_not_abort() -> None:
+    rig = Rig([A_ADDR])
+    await rig.policy.aclose()
+    assert rig.dot.abort_count == 0
+    assert rig.dot.close_count == 1
+
+
+async def test_t064_abort_all_is_synchronous_and_cancels_pending_forget_tasks() -> None:
+    rig = Rig([A_ADDR])
+    rig.dot.forget_gate = asyncio.Event()
+    rig.policy.set_servers([B_ADDR])
+    await settle()
+    pending = list(rig.policy._tasks)
+    assert len(pending) == 1
+    rig.policy.abort_all()  # a plain call, no await
+    assert rig.dot.abort_count == 1
+    await settle()
+    assert pending[0].cancelled()
+    assert rig.policy._tasks == set()
+    rig.policy.abort_all()  # repeating is harmless
+    assert rig.dot.abort_count == 2

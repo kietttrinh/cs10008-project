@@ -15,11 +15,13 @@ Owner: SV-Client · Task: T-013
 from __future__ import annotations
 
 import asyncio
+import codecs
 import contextlib
 import os
 import subprocess
 import sys
 import threading
+import tomllib
 from collections.abc import Callable, Sequence
 from importlib import import_module
 from pathlib import Path
@@ -441,34 +443,110 @@ def _runtime_config(data_dir: Path) -> tuple[AgentConfig, OfflinePolicyStrategy]
     return defaults, get_strategy(defaults.strategy)
 
 
+# The classifier reads at most this much of a rejected config file. A real file is a few hundred bytes.
+_CLASSIFY_LIMIT = 1 << 20  # 1 MiB
+
+
 def _dot_settings(data_dir: Path) -> tuple[AgentConfig, str | None]:
     """Return (config, DoT error code) for the DNS upstream; the code is None when DoT may be used as configured.
 
     `_runtime_config` swaps ANY bad `config.toml` for defaults, which is fine for most keys but not for DoT: a
-    typo in a strict pin would silently give clear-text DNS. So when loading fails AND the file mentions a
-    `dot_` key, the caller must fail closed. Every other config error keeps today's behaviour (defaults).
+    typo in a strict pin would silently give clear-text DNS. So when loading fails AND the file may hold DoT
+    settings (see `_config_may_hold_dot_settings`), the caller must fail closed. Every other config error keeps
+    today's behaviour (defaults).
 
-    Known consequence (accepted): the rule looks at the text, not at which key is wrong. A file that has valid
-    `dot_` settings AND an unrelated bad value (for example a bad `strategy`) also fails closed, because the
+    Known consequence (accepted): the rule looks at the keys, not at which key is wrong. A file that has valid
+    DoT settings AND an unrelated bad value (for example a bad `strategy`) also fails closed, because the
     whole file is rejected and we cannot know what the parent meant for DoT.
     """
+    path = data_dir / "config.toml"
     try:
-        return load_config(data_dir / "config.toml"), None
+        return load_config(path), None
     except ConfigError as exc:
         code = exc.code
     except ValueError:
         code = "config_bad_value"
     # The warning for this failure is already logged by `_runtime_config`, so it is not repeated here.
-    return AgentConfig(), (code if _mentions_dot_keys(data_dir / "config.toml") else None)
+    return AgentConfig(), (code if _config_may_hold_dot_settings(path) else None)
 
 
-def _mentions_dot_keys(path: Path) -> bool:
-    """True if the raw text of the file contains `dot_`. Reads at most 64 KB; a read error means "no"."""
+def _decode_config_text(raw: bytes) -> tuple[str, bool]:
+    """Turn the file's bytes into text; the flag is True when the decoding was exact (UTF-8 or UTF-16 with a BOM).
+
+    A Windows editor or a PowerShell `>` redirect may save the file as UTF-16, which the real loader rejects, so we
+    must still be able to read it here. Latin-1 never fails: it is the last resort and is NOT exact.
+    """
+    try:
+        return raw.decode("utf-8-sig"), True  # utf-8-sig also drops a UTF-8 byte-order mark
+    except UnicodeDecodeError:
+        pass
+    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        try:
+            return raw.decode("utf-16"), True
+        except UnicodeDecodeError:
+            pass
+    return raw.decode("latin-1"), False
+
+
+def _is_dot_like(key: str) -> bool:
+    """True for `dot_mode`, `DOT_MODE`, `dot-mode`, `Dot-Server`, `dot` ...: any spelling that starts with "dot"."""
+    return key.casefold().replace("-", "_").startswith("dot")
+
+
+def _has_dot_like_key(data: dict[str, object]) -> bool:
+    """True if any key, at any table level (also inside arrays of tables), looks like a DoT setting."""
+    pending: list[object] = [data]  # a list instead of recursion: a deeply nested file cannot overflow the stack
+    while pending:
+        node = pending.pop()
+        if isinstance(node, dict):
+            if any(_is_dot_like(key) for key in node):
+                return True
+            pending.extend(node.values())
+        elif isinstance(node, list):
+            pending.extend(node)
+    return False
+
+
+def _text_mentions_dot(text: str) -> bool:
+    """Last-resort search in raw text for a file that is not valid TOML: any common spelling of a DoT key.
+
+    NUL characters are removed first, so UTF-16 text without a byte-order mark (every other byte is NUL) is found.
+    """
+    flat = text.replace("\x00", "").casefold()
+    return any(marker in flat for marker in ("dot_", "dot-", "dotmode"))
+
+
+def _config_may_hold_dot_settings(path: Path) -> bool:
+    """Used ONLY after `load_config` failed: could this rejected file have held DoT settings? (True = fail closed.)
+
+    Why not a simple text search: the real loader rejects many files that still carry the parent's intent, so
+    the question must be answered more carefully than `b"dot_" in data`:
+    - a different text encoding (UTF-16), a mistyped or upper-case key, a TOML escape inside a key name;
+    - settings that sit beyond the loader's 64 KB limit;
+    - a file we cannot read at all (cannot classify, so fail closed: a guess of "no" could mean clear text).
+    A missing file is not an error (the loader treats it as "use defaults"). When the text parses as TOML we look
+    at the KEYS only, so a value or comment that merely mentions "dot_mode" does not count.
+
+    Owner: SV-Client · Task: T-064
+    """
     try:
         with path.open("rb") as handle:
-            return b"dot_" in handle.read(65536)
-    except OSError:
+            raw = handle.read(_CLASSIFY_LIMIT + 1)
+    except FileNotFoundError:
         return False
+    except OSError:
+        return True
+    if len(raw) > _CLASSIFY_LIMIT:
+        return True  # the rest of the file was not read, so it cannot be ruled out
+    text, exact = _decode_config_text(raw)
+    if exact:
+        try:
+            data = tomllib.loads(text)
+        except (ValueError, RecursionError):  # not valid TOML: fall through to the text search
+            pass
+        else:
+            return _has_dot_like_key(data)
+    return _text_mentions_dot(text)
 
 
 def _policy_verifier(data_dir: Path, child_id: str | None) -> PolicyVerifier | None:

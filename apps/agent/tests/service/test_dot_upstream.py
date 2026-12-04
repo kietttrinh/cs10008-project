@@ -1192,9 +1192,10 @@ async def test_t064_unpackable_query_is_a_framing_error_without_text(
 
 
 async def test_t064_oversized_query_is_a_framing_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The upstream query is now rebuilt from the question only, so a client can no longer make it huge with extra
+    # records. The guard is kept as a safety net: shrink the limit so that even a normal padded query is "too big".
+    monkeypatch.setattr(dot_upstream, "_MAX_FRAME", 100)
     query = make_query("a.test")
-    for _ in range(2):  # two big TXT records: the packed query is over 65535 bytes
-        query.add_ar(RR("a.test", QTYPE.TXT, rdata=TXT(["x" * 255] * 250)))
     dials = spy_open_connection(monkeypatch)
     async with upstream() as up:
         with pytest.raises(DotTransportError) as info:
@@ -1299,3 +1300,181 @@ async def test_t064_connect_timeout_when_the_handshake_never_answers() -> None:
         server.close()
         for writer in held:
             writer.transport.abort()
+
+
+# ---------------------------------------------------------------- fix round 2: connect errors, rebuilt query, abort_all
+
+
+async def _garbage_server() -> tuple[asyncio.Server, int]:
+    """A TCP server that answers the TLS hello with plain junk and hangs up: the handshake must fail."""
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        writer.write(b"this is not tls\r\n")
+        writer.close()
+
+    server = await asyncio.start_server(handle, HOST, 0)
+    return server, server.sockets[0].getsockname()[1]
+
+
+async def test_t064_refused_connection_raises_connect_error() -> None:
+    async with upstream() as up:
+        with pytest.raises(dot_upstream.DotConnectError) as info:
+            await up.query_server(HOST, free_port(), make_query())
+    assert info.value.code == "dot_connect_failed"
+    assert isinstance(info.value, DotTransportError)  # old callers that catch the base class still work
+
+
+async def test_t064_failed_handshake_raises_connect_error() -> None:
+    server, port = await _garbage_server()
+    try:
+        async with upstream() as up:
+            with pytest.raises(dot_upstream.DotConnectError) as info:
+                await up.query_server(HOST, port, make_query())
+        assert info.value.code in {"dot_handshake_failed", "dot_connect_failed"}
+    finally:
+        server.close()
+
+
+async def test_t064_connect_timeout_raises_connect_error() -> None:
+    held: list[asyncio.StreamWriter] = []
+    server = await asyncio.start_server(lambda _r, w: held.append(w), HOST, 0)  # TCP is accepted, TLS never answers
+    try:
+        async with upstream(connect_timeout=0.1, exchange_timeout=1.0) as up:
+            with pytest.raises(dot_upstream.DotConnectError) as info:
+                await up.query_server(HOST, server.sockets[0].getsockname()[1], make_query())
+        assert info.value.code == "dot_timeout"
+    finally:
+        server.close()
+        for writer in held:
+            writer.transport.abort()
+
+
+async def test_t064_single_flight_copy_keeps_the_connect_error_type() -> None:
+    port = free_port()
+    async with upstream() as up:
+        results = await asyncio.gather(
+            *(up.query_server(HOST, port, make_query(f"n{i}.example")) for i in range(3)), return_exceptions=True
+        )
+    assert all(isinstance(r, dot_upstream.DotConnectError) for r in results)  # also the queued callers' copies
+
+
+async def test_t064_pin_mismatch_is_not_a_connect_error(tmp_path: Path) -> None:
+    ident, expected = make_identity(), make_identity()
+    async with running(DotTestServer(server_context(tmp_path, ident.cert, ident.key))) as srv:
+        async with upstream(pins=(expected.pin,)) as up:
+            with pytest.raises(DotPinMismatchError) as info:
+                await up.query_server(HOST, srv.port, make_query())
+    assert not isinstance(info.value, dot_upstream.DotConnectError)
+
+
+async def test_t064_exchange_failures_are_plain_transport_errors(tmp_path: Path) -> None:
+    """Framing, bad reply and the overall budget say nothing about reaching the resolver: no connect error."""
+
+    async def hang_up(
+        srv: DotTestServer, query: DNSRecord, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> bool:
+        return False  # connection closed with no answer
+
+    async def silent(
+        srv: DotTestServer, query: DNSRecord, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> bool:
+        await asyncio.sleep(5)
+        return True
+
+    ident = make_identity()
+    ctx = server_context(tmp_path, ident.cert, ident.key)
+    cases = [
+        (hang_up, "dot_framing_failed"),
+        (mutate_nth(_wrong_id, None), "dot_reply_invalid"),
+        (silent, "dot_timeout"),
+    ]
+    for behaviour, code in cases:
+        async with running(DotTestServer(ctx, behaviour)) as srv, upstream(exchange_timeout=0.3) as up:
+            with pytest.raises(DotTransportError) as info:
+                await up.query_server(HOST, srv.port, make_query())
+            assert info.value.code == code
+            assert type(info.value) is DotTransportError  # exactly the base class
+
+
+async def test_t064_unframeable_query_and_non_ip_host_are_plain_errors() -> None:
+    bad = DNSRecord(DNSHeader(id=5), q=DNSQuestion(DNSLabel([b"x" * 64, b"test"])))
+    async with upstream() as up:
+        with pytest.raises(DotTransportError) as info:
+            await up.query_server(HOST, free_port(), bad)
+        assert type(info.value) is DotTransportError
+        with pytest.raises(DotTransportError) as not_ip:
+            await up.query_server("example.test", 853, make_query())
+        assert type(not_ip.value) is DotTransportError
+
+
+def test_t064_wire_query_is_rebuilt_from_the_question_only() -> None:
+    query = make_query("www.example", qid=9)
+    query.header.rd = 0
+    query.add_auth(RR("evil.example", QTYPE.TXT, rdata=TXT("secret"), ttl=1))
+    query.add_ar(RR("extra.example", QTYPE.A, rdata=A("192.0.2.9"), ttl=1))
+    query.add_ar(EDNS0(udp_len=4096, flags="do"))  # the client's own OPT is replaced as well
+    wire = dot_upstream._build_wire_query(query)
+    assert len(wire.questions) == 1 and str(wire.q.qname) == "www.example."
+    assert wire.auth == []
+    assert [rr.rtype for rr in wire.ar] == [QTYPE.OPT]  # only OUR OPT
+    assert wire.ar[0].rclass == 1232
+    assert wire.header.rd == 0  # RD is the one header bit that comes from the client
+    assert len(wire.pack()) % 128 == 0  # still padded
+    assert query.auth and len(query.ar) == 2  # the caller's query was not touched
+
+
+async def test_t064_extra_records_never_reach_the_resolver(tmp_path: Path) -> None:
+    query = make_query("www.example")
+    query.add_auth(RR("evil.example", QTYPE.TXT, rdata=TXT("secret"), ttl=1))
+    query.add_ar(RR("extra.example", QTYPE.A, rdata=A("192.0.2.9"), ttl=1))
+    ident = make_identity()
+    async with running(DotTestServer(server_context(tmp_path, ident.cert, ident.key))) as srv, upstream() as up:
+        await up.query_server(HOST, srv.port, query)
+    assert len(srv.queries[0].questions) == 1
+    assert srv.queries[0].auth == []
+    assert [rr.rtype for rr in srv.queries[0].ar] == [QTYPE.OPT]
+
+
+async def test_t064_abort_all_drops_every_socket_and_is_repeatable(tmp_path: Path) -> None:
+    ident = make_identity()
+    ctx = server_context(tmp_path, ident.cert, ident.key)
+    async with running(DotTestServer(ctx)) as srv_a, running(DotTestServer(ctx)) as srv_b:
+        up = DotUpstream(clock=FakeClock(), connect_timeout=0.5, exchange_timeout=1.0)
+        await up.query_server(HOST, srv_a.port, make_query("a.example"))
+        await up.query_server(HOST, srv_b.port, make_query("b.example"))
+        up.abort_all()  # synchronous: no await, no loop turn needed for the state to be clean
+        assert all(endpoint.conn is None for endpoint in up._endpoints.values())
+        await until(lambda: srv_a.disconnects == 1 and srv_b.disconnects == 1)
+        up.abort_all()  # repeat is harmless
+        await up.aclose()  # and so is aclose() after it
+        up.abort_all()  # and abort_all() after aclose()
+        assert_nothing_open(up)
+
+
+async def test_t064_abort_all_blocks_a_connect_that_is_still_in_flight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+    opened: list[asyncio.StreamWriter] = []
+    real = asyncio.open_connection
+
+    async def gated(*args: Any, **kwargs: Any) -> Any:
+        entered.set()
+        await release.wait()
+        reader, writer = await real(*args, **kwargs)
+        opened.append(writer)
+        return reader, writer
+
+    monkeypatch.setattr(asyncio, "open_connection", gated)
+    ident = make_identity()
+    async with running(DotTestServer(server_context(tmp_path, ident.cert, ident.key))) as srv:
+        up = DotUpstream(clock=FakeClock(), connect_timeout=1.0, exchange_timeout=2.0)
+        task = asyncio.create_task(up.query_server(HOST, srv.port, make_query()))
+        await asyncio.wait_for(entered.wait(), 1.0)
+        up.abort_all()  # shutdown while the connect is still in flight
+        release.set()
+        with pytest.raises(DotTransportError) as info:
+            await task
+        assert type(info.value) is DotTransportError  # a refusal because of shutdown, not a failed connect
+        assert opened[0].transport.is_closing()
+        assert_nothing_open(up)

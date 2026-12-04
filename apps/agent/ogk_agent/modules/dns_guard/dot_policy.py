@@ -2,9 +2,10 @@
 
 Why this exists: `DotUpstream` only talks to one address over TLS and `UdpUpstream` only talks clear text. Somebody
 has to own the rules that combine them, otherwise those rules end up spread over the transports:
-- opportunistic: try DoT; if the resolver does not speak it, remember that for 10 minutes and use clear text on
-  THAT SAME address. Go to the next address only after the current one is exhausted, so clear text is never sent
-  to address B before B's own DoT attempt.
+- opportunistic: try DoT; if a fresh connection to the resolver fails (it does not speak DoT), remember that for
+  10 minutes and use clear text on THAT SAME address. Any other DoT failure (a bad reply, a timeout on a working
+  connection) falls back for that one query only. Go to the next address only after the current one is
+  exhausted, so clear text is never sent to address B before B's own DoT attempt.
 - strict: ordinary names use ONLY the one resolver the parent pinned, and never port 53. Failure means SERVFAIL.
 - strict + NT6 names (the OGK server and the emergency list): DoT first, then clear text on ANY DoT failure, so the
   child can always reach the server and emergency help even after a roam or a key change.
@@ -26,7 +27,7 @@ import structlog
 from dnslib import RCODE, DNSRecord
 from ogk_core.domain.clock import Clock
 
-from ogk_agent.modules.dns_guard.dot_upstream import DotPinMismatchError, DotTransportError
+from ogk_agent.modules.dns_guard.dot_upstream import DotConnectError, DotPinMismatchError, DotTransportError
 from ogk_agent.modules.dns_guard.pipeline import Ctx, Next
 
 log = structlog.get_logger()
@@ -48,6 +49,7 @@ class _DotPort(Protocol):
     async def query_server(self, host: str, port: int, query: DNSRecord) -> DNSRecord: ...
     async def forget_server(self, host: str, port: int) -> None: ...
     async def aclose(self) -> None: ...
+    def abort_all(self) -> None: ...
 
 
 class _UdpPort(Protocol):
@@ -150,6 +152,8 @@ class DotPolicyUpstream:
 
         Synchronous because the adapter callback is. For every address that disappeared we forget what we know
         (cooldown, logged events) and schedule closing its DoT connection. An address that stays keeps its state.
+        The scheduled close re-checks the list when it RUNS, so an address that came back in the meantime keeps its
+        connection.
         """
         new = list(dict.fromkeys(_canonical(s) for s in servers))
         vanished = [addr for addr in self._servers if addr not in new]
@@ -160,29 +164,56 @@ class DotPolicyUpstream:
             self._schedule_forget(addr)
 
     async def aclose(self) -> None:
-        """Wait for pending forget tasks, then close every DoT connection. Safe to repeat."""
-        pending = list(self._tasks)
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
-        await self._dot.aclose()
+        """Wait for pending forget tasks, then close every DoT connection. Safe to repeat.
+
+        If this call is cancelled (or fails) before the polite close finished, the `finally` block still drops
+        every socket with the synchronous `abort_all()`, so a cancelled shutdown never leaves a connection open.
+        """
+        finished = False
+        try:
+            pending = list(self._tasks)
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            await self._dot.aclose()
+            finished = True
+        finally:
+            if not finished:
+                self.abort_all()
+
+    def abort_all(self) -> None:
+        """Synchronous emergency stop: cancel pending forget tasks, then abort every DoT socket. Safe to repeat."""
+        for task in list(self._tasks):
+            task.cancel()  # a forget that never started must not run later; abort_all below drops its socket
+        self._dot.abort_all()
 
     # ------------------------------------------------------------------ opportunistic
 
     async def _opportunistic(self, ctx: Ctx) -> DNSRecord | None:
         """For each address in order: DoT (unless it is cooling down), then clear text to the SAME address."""
         for addr in list(self._servers):  # a copy: set_servers() may run while we wait on the network
+            if addr not in self._servers:
+                continue  # removed since this walk began: neither DoT nor clear text may go to it any more
             if not self._cooling(addr):
                 try:
                     reply = await self._dot.query_server(addr, DOT_PORT, ctx.req)
+                except DotConnectError:
+                    self._start_cooldown(addr)  # no connection could be made: remember it for a while
                 except DotTransportError:
-                    self._start_cooldown(addr)
+                    self._note(addr, _FALLBACK)  # a working connection failed: this one query only, no memory
                 else:
                     self._seen = {entry for entry in self._seen if entry[0] != addr}
+                    self.last_code = None  # DoT works: the health detail must not show an old failure
                     return reply  # even a genuine SERVFAIL from the resolver: that is its real answer
-            clear = await self._udp.query_server(addr, UDP_PORT, ctx)
+            clear = await self._clear_text(addr, ctx)
             if clear is not None:
                 return clear
         return None
+
+    async def _clear_text(self, addr: str, ctx: Ctx) -> DNSRecord | None:
+        """One clear-text attempt, but only to an address that is still an upstream (it may have been removed)."""
+        if addr not in self._servers:
+            return None
+        return await self._udp.query_server(addr, UDP_PORT, ctx)
 
     def _cooling(self, addr: str) -> bool:
         now: float = self._clock.monotonic()
@@ -212,7 +243,11 @@ class DotPolicyUpstream:
             self.last_code = err.code
             self._seen.discard((addr, _PIN_MISMATCH))  # a different failure came in between: a new mismatch is news
             return None
+        if addr not in self._servers:  # removed while we waited: a reply from it must not be used
+            self.last_code = _SERVER_ABSENT
+            return None
         self._seen = {entry for entry in self._seen if entry[0] != addr}
+        self.last_code = None  # DoT works: the health detail must not show an old failure
         return reply
 
     async def _strict_nt6(self, ctx: Ctx) -> DNSRecord | None:
@@ -224,9 +259,12 @@ class DotPolicyUpstream:
         reply = await self._strict_dot(ctx)
         if reply is not None:
             return reply
-        self._note(self._strict or "", _NT6_FALLBACK)
+        pin_problem = self.last_code == _PIN_MISMATCH  # set by `_strict_dot` for THIS query
+        self._note(self._strict or "", _NT6_FALLBACK)  # counts and logs the fallback
+        if pin_problem:
+            self.last_code = _PIN_MISMATCH  # the parent must still see the key problem behind the fallback
         for addr in list(self._servers):
-            clear = await self._udp.query_server(addr, UDP_PORT, ctx)
+            clear = await self._clear_text(addr, ctx)
             if clear is not None:
                 return clear
         return None
@@ -251,9 +289,18 @@ class DotPolicyUpstream:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return  # nothing is connected if nothing ever ran; there is no loop to schedule on
-        task = loop.create_task(self._dot.forget_server(addr, DOT_PORT))
+        task = loop.create_task(self._forget_if_absent(addr))
         self._tasks.add(task)
         task.add_done_callback(self._forget_done)
+
+    async def _forget_if_absent(self, addr: str) -> None:
+        """Close the address's DoT connection, unless it was added back before this task got its turn.
+
+        The check happens when the task RUNS, not when it was scheduled: a quick remove-then-add (a flapping
+        network) must not tear down a connection that is about to be used again.
+        """
+        if addr not in self._servers:
+            await self._dot.forget_server(addr, DOT_PORT)
 
     def _forget_done(self, task: asyncio.Task[None]) -> None:
         self._tasks.discard(task)

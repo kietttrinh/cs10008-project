@@ -80,6 +80,9 @@ class SpyDot:
     async def aclose(self) -> None:
         self.closed += 1
 
+    def abort_all(self) -> None:
+        return None
+
 
 @pytest.fixture(autouse=True)
 def service_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -194,11 +197,87 @@ async def test_t064_config_error_without_a_dot_key_keeps_the_plain_upstream(tmp_
     assert upstream.calls == 1
 
 
-async def test_t064_dot_marker_only_counts_when_the_file_is_readable(tmp_path: Path) -> None:
-    # A folder named config.toml cannot be read: no `dot_` text is seen, so today's defaults apply.
+async def test_t064_unreadable_config_fails_closed_because_it_cannot_be_classified(tmp_path: Path) -> None:
+    # A folder named config.toml cannot be read. We cannot tell whether it held DoT settings, and guessing "no"
+    # could turn a strict setup into clear text, so the guard fails closed.
     (tmp_path / "config.toml").mkdir()
     guard, _ = build(tmp_path, None)
+    upstream = guard._pipeline.terminal
+    assert isinstance(upstream, FailClosedUpstream)
+    assert upstream.code == "config_unreadable"
+    assert SpyDot.instances == []
+
+
+async def test_t064_missing_config_file_is_not_an_error(tmp_path: Path) -> None:
+    guard, _ = build(tmp_path, None)  # no config.toml at all: today's behaviour, plain upstream
     assert guard._pipeline.terminal is SpyUdp.instances[-1]
+
+
+# Each case is a config file that load_config REJECTS but that a parent clearly meant as DoT settings.
+HIDDEN_DOT_CONFIGS: dict[str, bytes] = {
+    "utf16_with_bom": 'dot_mode = "strict"\n'.encode("utf-16"),  # what a PowerShell redirect writes
+    "utf16_big_endian_bom": b"\xfe\xff" + 'dot_mode = "strict"\n'.encode("utf-16-be"),
+    "utf16_without_bom": 'dot_mode = "strict"\n'.encode("utf-16-le"),
+    "upper_case_key": b'DOT_MODE = "strict"\n',
+    "dash_key": b'dot-mode = "strict"\n',
+    "mixed_case_dash_key": b'Dot-Server = "192.0.2.53"\n',
+    "escaped_key": b'"d\\u006ft_mode" = "strict"\n',  # TOML decodes the escape to dot_mode
+    "nested_table": b'[dot]\nmode = "strict"\n',
+    "nested_key": b'[extra]\nDOT_pin_sha256 = ["zz"]\n',
+    "settings_after_64_kib": b"# padding\n" * 8000 + b'dot_mode = "strict"\n',
+    "utf8_bom": b'\xef\xbb\xbfDOT_MODE = "strict"\n',
+    "unparsable_upper_case": b'DOT_MODE = "strict\n',
+    "unparsable_dash": b'dot-mode = "strict\n',
+    "unparsable_dotmode": b'DotMode "strict"\n',
+    "latin1_bytes_with_a_dot_key": b'name = "caf\xe9"\nDOT_MODE = "strict"\n',
+}
+
+
+@pytest.mark.parametrize("name", sorted(HIDDEN_DOT_CONFIGS))
+async def test_t064_hidden_dot_settings_still_fail_closed(tmp_path: Path, name: str) -> None:
+    (tmp_path / "config.toml").write_bytes(HIDDEN_DOT_CONFIGS[name])
+    guard, _ = build(tmp_path, None)
+    assert isinstance(guard._pipeline.terminal, FailClosedUpstream)
+    assert SpyDot.instances == []
+    reply = await guard._pipeline.run(DNSRecord.question("fails-closed.test"))
+    assert reply.header.rcode == RCODE.SERVFAIL
+    assert [instance.calls for instance in SpyUdp.instances] == [0]
+
+
+# Config errors that have nothing to do with DoT keep the plain upstream, as before T-064.
+UNRELATED_CONFIG_ERRORS: dict[str, bytes] = {
+    "bad_strategy": b'strategy = "no_such_strategy"\n',
+    "bad_language": b'language = "xx-unknown"\n',
+    "unknown_key": b"something_else = 1\n",
+    "unparsable_without_dot": b'strategy = "x\n',
+    "value_mentions_dot_text": b'strategy = "bad"\nserver_url = "https://dot_mode.example.test"\n',
+    "comment_mentions_dot_text": b'# dot_mode is documented elsewhere\nstrategy = "bad"\n',
+    "utf16_without_dot": 'strategy = "bad"\n'.encode("utf-16"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(UNRELATED_CONFIG_ERRORS))
+async def test_t064_unrelated_config_error_keeps_the_plain_upstream(tmp_path: Path, name: str) -> None:
+    (tmp_path / "config.toml").write_bytes(UNRELATED_CONFIG_ERRORS[name])
+    guard, _ = build(tmp_path, None)
+    assert guard._pipeline.terminal is SpyUdp.instances[-1]
+    assert SpyDot.instances == []
+
+
+def test_t064_classifier_edge_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    classify = agent_module._config_may_hold_dot_settings
+    assert classify(tmp_path / "missing.toml") is False  # a missing file is not an error
+    path = tmp_path / "config.toml"
+    path.write_bytes(b"# x\n" * 400_000)  # over 1 MiB: the end of the file is never looked at
+    assert classify(path) is True
+    path.write_bytes(b'strategy = "bad"\n')
+    assert classify(path) is False
+
+    def refuse(*_args: Any, **_kwargs: Any) -> Any:
+        raise PermissionError
+
+    monkeypatch.setattr(Path, "open", refuse)
+    assert classify(path) is True  # cannot read it, cannot classify it: fail closed
 
 
 async def test_t064_policy_modules_keep_using_runtime_config_defaults(tmp_path: Path) -> None:
@@ -335,6 +414,68 @@ async def test_t064_stop_works_with_an_upstream_that_has_no_aclose(tmp_path: Pat
     await guard.start()
     await guard.stop()
     await guard.stop()
+
+
+class AbortableUpstream(ClosableUpstream):
+    """Adds the synchronous `abort_all()` that `DnsGuard.stop()` calls when it is cancelled."""
+
+    def __init__(self, events: list[str]) -> None:
+        super().__init__(events)
+        self.aborts = 0
+
+    def abort_all(self) -> None:
+        self.aborts += 1
+        self.events.append("abort")
+
+
+def hang_listener_close(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make the listener shutdown wait forever, so a test can cancel `stop()` while it waits."""
+
+    async def aclose(self: DnsServer) -> None:
+        self.close()  # the sockets themselves are released, only the waiting never ends
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr(DnsServer, "aclose", aclose)
+
+
+async def test_t064_cancelled_stop_aborts_the_upstream_synchronously(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[str] = []
+    upstream = AbortableUpstream(events)
+    guard = make_guard(tmp_path, upstream)
+    await guard.start()
+    hang_listener_close(monkeypatch)
+    stopping = asyncio.create_task(guard.stop())
+    await asyncio.sleep(0.05)  # stop() is now waiting for the listeners
+    stopping.cancel()
+    with pytest.raises(asyncio.CancelledError):  # the cancellation is still delivered to the caller
+        await stopping
+    assert upstream.aborts == 1  # no DoT socket is left open behind a cancelled shutdown
+    assert guard.endpoints() == []
+
+
+async def test_t064_cancelled_stop_works_with_an_upstream_that_cannot_abort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    guard = make_guard(tmp_path, UdpUpstream([]))  # no abort_all: must simply be skipped
+    await guard.start()
+    hang_listener_close(monkeypatch)
+    stopping = asyncio.create_task(guard.stop())
+    await asyncio.sleep(0.05)
+    stopping.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stopping
+
+
+async def test_t064_normal_stop_does_not_abort_the_upstream(tmp_path: Path) -> None:
+    events: list[str] = []
+    upstream = AbortableUpstream(events)
+    guard = make_guard(tmp_path, upstream)
+    await guard.start()
+    await guard.stop()
+    assert upstream.aborts == 0
+    assert events == ["upstream"]
 
 
 # ---------------------------------------------------------------- 5. health

@@ -476,6 +476,9 @@ class DnsServer:
         if len(resp) > self._udp_limit(req):  # too large for this client → truncate, set TC (client retries on TCP)
             r = req.reply()
             r.header.tc = 1
+            # Keep the answer's own rcode (low 4 bits of header byte 3): a genuine SERVFAIL must not look like a
+            # normal "no data" NOERROR just because it was also too big for this client.
+            r.header.rcode = resp[3] & 0x0F
             resp = r.pack()
         if not transport.is_closing():  # skip late replies once the listener has been closed
             transport.sendto(resp, addr)
