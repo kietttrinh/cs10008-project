@@ -19,8 +19,9 @@ These five labs are the client part of the report section "Network analysis" (`d
    ```
 
    `-D` must list the loopback interface: current Npcap shows `\Device\NPF_Loopback` ("Adapter for loopback capture"); older installs show `Npcap Loopback Adapter`. Either works. If neither is listed, Npcap was installed without loopback support; reinstalling it is the owner's step (administrator). If capture says "permission denied", Npcap may be set to administrators only: use an elevated window for `dumpcap`.
-3. From the `-D` list note the number of the loopback interface (`<LO>`) and of the physical adapter that carries the default route (`<LAN>`).
-4. **Start every PowerShell window with these two lines** (a variable set in one window does not exist in another):
+3. **Before the demo is ever started** (the demo overwrites the adapters' DNS), note the upstream resolver your PC really uses: `Get-DnsClientServerAddress -AddressFamily IPv4`, entry of the adapter that carries the default route. Call it `<DNS>`.
+4. From the `-D` list note the number of the loopback interface (`<LO>`) and of the physical adapter that carries the default route (`<LAN>`).
+5. **Start every PowerShell window with these two lines** (a variable set in one window does not exist in another):
 
    ```powershell
    $labs = Join-Path $env:TEMP "ogk-labs"; New-Item -ItemType Directory -Force $labs | Out-Null
@@ -89,9 +90,8 @@ The checker prints `PASS`, `FAIL` or `INCONCLUSIVE` and exits with 0, 1 or 2. `I
 
 L2 (DNS leaving for the upstream) and L3 (SafeSearch) share one recording of two adapters, so that L2 proves the upstream capture works for L3.
 
-1. **Cold start.** Stop the demo (Ctrl+C) and start it again with the same command as in section 1, so the proxy cache is empty. Wait for the agent lines.
-2. Find the resolver address the proxy uses upstream (the DHCP-given DNS server, often the gateway): `Get-DnsClientServerAddress` shows the servers that were in place before the demo; note it as `<DNS>`.
-3. **Window A** (loopback) and **Window B** (the physical adapter), both 60 seconds, started before the traffic:
+1. **Cold start.** Stop the demo (Ctrl+C), start it again with the same command as in section 1, so the proxy cache is empty, and wait for the agent lines. (`<DNS>` is the address you noted in section 0; while the demo runs, `Get-DnsClientServerAddress` only shows `127.0.0.1`.)
+2. **Window A** (loopback) and **Window B** (the physical adapter), both 60 seconds, started before the traffic:
 
    ```powershell
    # Window A
@@ -100,15 +100,15 @@ L2 (DNS leaving for the upstream) and L3 (SafeSearch) share one recording of two
    & $dc -i <LAN> -f "udp port 53 and host <DNS>" -a duration:60 -w "$labs\l23-up.pcapng"
    ```
 
-4. **Window C**, in this order: `.\apps\agent\devkit\lab_traffic.ps1 -Lab L2`, then `.\apps\agent\devkit\lab_traffic.ps1 -Lab L3`. L2 prints three fresh names `lab-<hex>.example.com`; copy them.
-5. Check:
+3. **Window C**, in this order: `.\apps\agent\devkit\lab_traffic.ps1 -Lab L2`, then `.\apps\agent\devkit\lab_traffic.ps1 -Lab L3`. L2 prints three fresh names `lab-<hex>.example.com`; copy them.
+4. Check:
 
    ```powershell
    uv run python apps/agent/devkit/lab_check.py l2 --loopback "$labs\l23-loop.pcapng" --upstream "$labs\l23-up.pcapng" --name lab-<hex1>.example.com --name lab-<hex2>.example.com --name lab-<hex3>.example.com
    uv run python apps/agent/devkit/lab_check.py l3 --loopback "$labs\l23-loop.pcapng" --upstream "$labs\l23-up.pcapng" --name www.google.com --target forcesafesearch.google.com
    ```
 
-6. In Wireshark use `dns && !(ip.addr == 127.0.0.1)` on the upstream file.
+5. In Wireshark use `dns && !(ip.addr == 127.0.0.1)` on the upstream file.
 
 **L2: what to see.** Each fresh name appears on both captures: first the client to `127.0.0.1:53`, then the proxy to the upstream resolver on port 53 from another source port (the checker lists the ports it saw). The question is readable in the packet bytes. A few queries cannot prove the operating system randomizes source ports, so the guide only lists them; spoofing needs the 16-bit ID **and** the port (`03` §5.7).
 
@@ -122,24 +122,26 @@ L2 (DNS leaving for the upstream) and L3 (SafeSearch) share one recording of two
 
 **Goal.** See how Windows finds the gateway's MAC address. The agent gets the gateway **IP** from the routing table (`Get-NetRoute -DestinationPrefix 0.0.0.0/0`, `platform/windows/dns_config.py`), not from ARP; ARP only turns that IP into a MAC on the local link.
 
-1. Pick the gateway of the route that is really used (the lowest metric) and keep its interface index:
+1. Pick the gateway of the default route Windows really uses (route metric plus interface metric) and write down three values, because the variables do not exist in the other windows:
 
    ```powershell
-   $r = Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object RouteMetric | Select-Object -First 1
-   $gw = $r.NextHop; $idx = $r.InterfaceIndex; "$gw on interface $idx"
+   $r = Get-NetRoute -DestinationPrefix 0.0.0.0/0 | Sort-Object { $_.RouteMetric + (Get-NetIPInterface -InterfaceIndex $_.InterfaceIndex -AddressFamily IPv4).InterfaceMetric } | Select-Object -First 1
+   $gw = $r.NextHop; $idx = $r.InterfaceIndex
+   $me = (Get-NetIPAddress -InterfaceIndex $idx -AddressFamily IPv4).IPAddress
+   "gateway=$gw  interface=$idx  this PC=$me"
    ```
 
-   Map the index to the Npcap adapter: `Get-NetAdapter -InterfaceIndex $idx` gives the name to match with the `tshark -D` list (`<LAN>`).
+   Below, `<gw>`, `<idx>` and `<me>` mean the literal values this prints. Map the index to the Npcap adapter: `Get-NetAdapter -InterfaceIndex <idx>` gives the name to match with the `tshark -D` list (`<LAN>`).
 2. **Warning.** If you drive the VM over SSH on this same adapter, the SSH reply creates ARP traffic of its own, and over a VPN adapter there is no ARP at all. Use the console or a second adapter.
 3. Window A: start the capture first, 30 seconds, only ARP of the gateway:
 
    ```powershell
-   & $dc -i <LAN> -f "arp host $gw" -a duration:30 -w "$labs\l8.pcapng"
+   & $dc -i <LAN> -f "arp host <gw>" -a duration:30 -w "$labs\l8.pcapng"
    ```
 
-4. Window B (**elevated**): remove only that neighbour entry: `Remove-NetNeighbor -IPAddress $gw -InterfaceIndex $idx -Confirm:$false`. Do not use `arp -d *`: it clears unrelated entries.
+4. Window B (**elevated**): remove only that neighbour entry: `Remove-NetNeighbor -IPAddress <gw> -InterfaceIndex <idx> -Confirm:$false`. Do not use `arp -d *`: it clears unrelated entries.
 5. Window C (normal): `.\apps\agent\devkit\lab_traffic.ps1 -Lab L8 -GatewayIp <gw> -InterfaceIndex <idx>` (it waits for Enter, then sends one echo).
-6. Check: `uv run python apps/agent/devkit/lab_check.py l8 --capture "$labs\l8.pcapng" --gateway <gw>`
+6. Check: `uv run python apps/agent/devkit/lab_check.py l8 --capture "$labs\l8.pcapng" --gateway <gw> --client-ip <me>`
 
 **What to see.** A request: Ethernet destination `ff:ff:ff:ff:ff:ff`, opcode 1 (who-has `<gw>`), then a unicast reply, opcode 2, from the gateway's MAC to the asker's MAC. The ARP payload is 28 bytes for IPv4 over Ethernet.
 
@@ -165,32 +167,41 @@ L2 (DNS leaving for the upstream) and L3 (SafeSearch) share one recording of two
    .\.venv\Scripts\python.exe -I -m ogk_agent.service doh-apply
    ```
 
-   Expect `rules=20 policies=4`. `Get-NetFirewallRule -DisplayName "OGK*"` lists the rules; check that one of them covers `1.1.1.1` port 443 (`Get-NetFirewallRule -DisplayName "OGK*" | Get-NetFirewallAddressFilter`).
-2. Optional host-side evidence: switch on the firewall's own log of blocked connections, `Set-NetFirewallProfile -Profile Domain,Private,Public -LogBlocked True` (elevated; written to `%SystemRoot%\System32\LogFiles\Firewall\pfirewall.log`). Undo it in the teardown.
+   Expect `rules=20 policies=4`. `Get-NetFirewallRule -DisplayName "OGK*"` lists the rules; check that one of them covers `1.1.1.1` (`Get-NetFirewallRule -DisplayName "OGK*" | Get-NetFirewallAddressFilter`) and port 443 (`… | Get-NetFirewallPortFilter`).
+2. Optional host-side evidence: switch on the firewall's own log of blocked connections. First save the current values, then switch it on (elevated; written to `%SystemRoot%\System32\LogFiles\Firewall\pfirewall.log`):
+
+   ```powershell
+   Get-NetFirewallProfile | Select-Object Name, LogBlocked | Tee-Object "$labs\logblocked-before.txt"
+   Set-NetFirewallProfile -Profile Domain,Private,Public -LogBlocked True
+   ```
+
+   Undo it in the teardown from the saved file.
 3. Window A: `& $dc -i <LAN> -f "host 1.1.1.1 and tcp port 443" -a duration:30 -w "$labs\l9b-blocked.pcapng"`. Window B: `.\apps\agent\devkit\lab_traffic.ps1 -Lab L9b-blocked -DohIp 1.1.1.1`. **Write down curl's exit code.**
 4. Remove the rules: `.\.venv\Scripts\python.exe -I -m ogk_agent.service doh-restore` (same `$env:ProgramData`). `Get-NetFirewallRule -DisplayName "OGK*"` must now return nothing.
 5. The control run: the same capture command into `l9b-control.pcapng`, then `.\apps\agent\devkit\lab_traffic.ps1 -Lab L9b-control -DohIp 1.1.1.1`. The exit code must be 0.
 6. Check:
 
    ```powershell
-   uv run python apps/agent/devkit/lab_check.py l9b --blocked "$labs\l9b-blocked.pcapng" --control "$labs\l9b-control.pcapng" --ip 1.1.1.1
+   uv run python apps/agent/devkit/lab_check.py l9b --blocked "$labs\l9b-blocked.pcapng" --control "$labs\l9b-control.pcapng" --ip 1.1.1.1 --blocked-curl-exit <code from step 3>
    ```
 
-**What to see.** The Windows Firewall blocks an outbound connection **before** the TCP handshake starts, so in the blocked run curl fails at once (a non-zero exit code, typically 7) and the capture may hold **no packet at all** for `1.1.1.1:443`; SYN retries with no answer only appear if something outside the PC drops the packets. With the log switched on, `pfirewall.log` has `DROP … SEND … 1.1.1.1 … 443` lines for that time. There is no ClientHello, so an SNI filter finds nothing. The control run is what makes the empty blocked capture meaningful: it shows the same adapter and filter do see the traffic, with the full handshake (SYN, SYN-ACK, ACK) and a ClientHello with SNI `cloudflare-dns.com`. The control run sends one request to a public DoH provider from the team's own machine: that is the point of the lab. If the *blocked* run shows a SYN-ACK, the connection was allowed: the rule list does not cover that address. Address-based rules can go stale when a provider changes addresses; renewing them (`doh-refresh`) comes with T-081 (PR #47) and is a recorded limit of this approach.
+**What to see.** The Windows Firewall blocks an outbound connection **before** the TCP handshake starts, so in the blocked run curl fails at once (a non-zero exit code, typically 7) and the capture holds **no packet at all** for `1.1.1.1:443`. If the capture does hold packets for that address (even an unanswered SYN), the connection reached the wire, so the host did not block it and the check fails. With the log switched on, `pfirewall.log` has `DROP … 1.1.1.1 … 443 … SEND` lines for that time (the path column `SEND` comes last). There is no ClientHello, so an SNI filter finds nothing. The control run is what makes the empty blocked capture meaningful: it shows the same adapter and filter do see the traffic, with the full handshake (SYN, SYN-ACK, ACK) and a ClientHello with SNI `cloudflare-dns.com`. The control run sends one request to a public DoH provider from the team's own machine: that is the point of the lab. If the *blocked* run shows a SYN-ACK, the connection was allowed: the rule list does not cover that address. Address-based rules can go stale when a provider changes addresses; renewing them (`doh-refresh`) comes with T-081 (PR #47) and is a recorded limit of this approach.
 
 **Questions.** Which layer does each of L9a and L9b test? (7 DNS; then 3/4 host firewall.) Why can the blocked run alone not prove the rule works? (An empty capture also happens on the wrong adapter or filter; the control run shows the capture point works.) Why is there no SNI to read in the blocked run? (The handshake never starts.)
 
 ## 6. Teardown
 
-1. Ctrl+C in the demo window: it restores each adapter's DNS.
-2. If you ran `doh-apply` and did not `doh-restore`: do it now (same `$env:ProgramData`). `Get-NetFirewallRule -DisplayName "OGK*"` must return nothing. If you switched the firewall log on: `Set-NetFirewallProfile -Profile Domain,Private,Public -LogBlocked NotConfigured`.
-3. Delete what the labs created: `Remove-Item -Recurse -Force "$env:TEMP\ogk-labs"`, `Remove-Item -Force "$env:TEMP\game.exe"`, and the demo data `Remove-Item -Recurse -Force "$env:LOCALAPPDATA\OGK-demo"`.
-4. If DNS looks broken: `.\.venv\Scripts\python.exe -I -m ogk_agent.service dns-restore` with the demo's `$env:ProgramData`.
+Do the recovery steps **before** deleting anything: the demo data folder holds the backups (`dns_backup.json`, `doh_backup.json`) that the restore commands read.
+
+1. Ctrl+C in the demo window: it restores each adapter's DNS. Check it: `Get-DnsClientServerAddress -AddressFamily IPv4` must show the servers you noted in section 0, not `127.0.0.1`. If not, run `.\.venv\Scripts\python.exe -I -m ogk_agent.service dns-restore` with `$env:ProgramData = Join-Path $env:LOCALAPPDATA "OGK-demo"` (elevated) and check again.
+2. If you ran `doh-apply` and did not `doh-restore`: do it now (same `$env:ProgramData`). `Get-NetFirewallRule -DisplayName "OGK*"` must return nothing.
+3. If you switched the firewall log on: set each profile back to the value in `$labs\logblocked-before.txt` with `Set-NetFirewallProfile -Profile <Name> -LogBlocked <value>` (one command per profile).
+4. Only now delete what the labs created: `Remove-Item -Recurse -Force "$env:TEMP\ogk-labs"`, `Remove-Item -Force "$env:TEMP\game.exe"`, and `Remove-Item -Recurse -Force "$env:LOCALAPPDATA\OGK-demo"`.
 5. Close every PowerShell window in which `$env:ProgramData` was redirected.
 
 ## 7. Known limits of the checker
 
 - It reads IPv4 captures. If the upstream resolver is reached over IPv6, the upstream file shows no usable rows and L2 and L3 report `INCONCLUSIVE`; use an IPv4 upstream on the lab VM.
 - It never decides that randomness of source ports is proven; it lists what it saw.
-- It cannot see why a packet was missing: `INCONCLUSIVE` always means "set up again", not "passed". The L9b verdict needs the curl exit codes (and the firewall log, if you switched it on) next to it; the checker only looks at packets.
+- It cannot see why a packet was missing: `INCONCLUSIVE` always means "set up again", not "passed". The L9b verdict combines the packets with the curl exit code you give it; the firewall log, if you switched it on, is extra evidence for the report.
 - The compression pointer and the byte table in L1 are read by eye in Wireshark.
