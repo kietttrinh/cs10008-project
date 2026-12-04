@@ -1,4 +1,4 @@
-<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: bddba2dde8fc788b059d6f0e443f7414f7191c896e5464e5ba455b9947ac5e30 — update this file whenever the source changes -->
+<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: bd15c25c650e5c7d1952c4a338e55f7b3978b2c96787e111295d0288d01e8de8 — update this file whenever the source changes -->
 # 03 — Analysing the project from a Computer Networks perspective
 
 > This is the **main grading focus** ("systems and network programming techniques"). Each OGK feature is dissected along the layered model, with real byte counts and references to the lecture slides of **Kurose & Ross, *Computer Networking: A Top-Down Approach*, v9.0** in the form `[Ch-slide]`, e.g. `[2-76]` = Chapter 2, slide 76.
@@ -638,6 +638,8 @@ To reduce further: raise the ping to 45 s if the router allows it, or open the W
 | L8 ARP | Ethernet | `arp` | Clear the ARP cache (`arp -d *`), observe the broadcast request/reply |
 | L9 DoH blocked | Ethernet | `tls.handshake.extensions_server_name contains "dns"` | Does any ClientHello to `cloudflare-dns.com` get through? |
 | L10 Offline/online | Ethernet | `http2 && frame contains "events"` | Unplug the network for 5 minutes, plug back in: how many requests does the event batch take, what size, any duplicates? |
+
+Procedure, traffic script and capture checker for labs L1–L3, L8 and L9: `docs/guides/WIRESHARK_LABS.md`.
 
 Code that enables the keylog **only when** the environment variable `OGK_DEV=1` is set (and is stripped from release builds):
 

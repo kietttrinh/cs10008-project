@@ -638,6 +638,8 @@ Muốn giảm thêm: tăng ping lên 45 s nếu router cho phép, hoặc chỉ m
 | L9 DoH bị chặn | Ethernet | `tls.handshake.extensions_server_name contains "dns"` | Có ClientHello tới `cloudflare-dns.com` nào lọt không? |
 | L10 Offline/online | Ethernet | `http2 && frame contains "events"` | Rút mạng 5 phút, cắm lại: lô sự kiện gửi mấy request, kích thước, có gửi trùng không |
 
+Quy trình, script sinh traffic và script kiểm capture cho lab L1–L3, L8, L9: `docs/guides/WIRESHARK_LABS.md`.
+
 Code bật keylog **chỉ khi** biến môi trường `OGK_DEV=1` (và bản release bị build loại bỏ):
 
 ```python
