@@ -42,9 +42,10 @@ _PIN_MISMATCH = "dot_pin_mismatch"
 _FRAMING_FAILED = "dot_framing_failed"
 _REPLY_INVALID = "dot_reply_invalid"
 _TIMEOUT = "dot_timeout"
+_BUSY = "dot_busy"
 
 _HEADER_SIZE = 12  # a DNS message is never shorter than its fixed header
-_EDNS_UDP_SIZE = 1232  # same value the UDP upstream advertises: avoids IP fragmentation
+_EDNS_UDP_SIZE = 1232  # same value as the UDP path; no effect over TCP/TLS (RFC 6891, 7766), sent for symmetry
 _PAD_OPTION_CODE = 12  # RFC 8467 "Padding" EDNS option
 _PAD_BLOCK = 128  # RFC 8467 recommends padding queries to a multiple of 128 bytes
 _PIN_SIZE = 32  # a SHA-256 digest
@@ -67,6 +68,18 @@ class DotConnectError(DotTransportError):
     failure. A bad reply or a timeout on a connection that already worked says nothing about whether the
     resolver speaks DoT, so those stay plain `DotTransportError` and only that one query falls back.
     """
+
+
+class DotBusyError(DotTransportError):
+    """The query waited too long for its turn on the connection and was NEVER sent.
+
+    Why a separate type: nothing went on the wire, so this says nothing about the resolver. The policy layer must not
+    treat it as a failure of DoT: no clear-text fallback (that would leak the name only because we are busy), no
+    "this resolver has no DoT" memory and no reset of the connection. That one query simply gets SERVFAIL.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(_BUSY)
 
 
 class DotPinMismatchError(DotTransportError):
@@ -249,6 +262,7 @@ class DotUpstream:
         pins: tuple[bytes, ...] = (),
         connect_timeout: float = 0.8,
         exchange_timeout: float = 2.0,
+        queue_timeout: float = 4.0,
         idle_seconds: float = 30.0,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         close_wait: float = 1.0,
@@ -259,6 +273,7 @@ class DotUpstream:
         self._pins = pins
         self._connect_timeout = connect_timeout
         self._exchange_timeout = exchange_timeout
+        self._queue_timeout = queue_timeout  # how long a query may wait for its turn; separate from the exchange
         self._idle_seconds = idle_seconds
         self._sleep = sleep  # injectable so a test can fire the idle timer without waiting
         self._close_wait = close_wait  # a polite TLS close may take this long, then the socket is aborted
@@ -266,12 +281,20 @@ class DotUpstream:
         self._reaper: asyncio.Task[None] | None = None
         self._epoch = 0  # grows on aclose(); a connect that began before it must not be kept
 
+    @property
+    def has_pins(self) -> bool:
+        """True when at least one pin is configured (strict mode); the policy refuses strict without it."""
+        return bool(self._pins)
+
     # ------------------------------------------------------------------ public API
 
     async def query_server(self, host: str, port: int, query: DNSRecord) -> DNSRecord:
         """Ask ONE address and return its reply untouched (even SERVFAIL). Raises DotTransportError on failure.
 
-        The budget covers everything: waiting for the connection, connecting, writing and reading the full frame.
+        Two separate budgets: `queue_timeout` for waiting for the connection's turn (then `DotBusyError`: the query
+        was never sent), and `exchange_timeout` for connecting, writing and reading the full frame once it IS this
+        query's turn. Waiting never uses up the exchange time, so a slow but healthy resolver under load does not
+        turn the queued queries into timeouts.
         """
         if not _is_ip_literal(host):  # DoT goes to addresses only: a name would need a lookup and an SNI
             raise DotTransportError(_CONNECT_FAILED)
@@ -279,13 +302,24 @@ class DotUpstream:
         endpoint = self._endpoints.setdefault((host, port), _Endpoint())
         # Both values are noted BEFORE waiting for the lock, so a queued caller can tell what happened meanwhile.
         job = _Job(host, port, wire, self._epoch, endpoint.connect_failures)
+        await self._wait_for_turn(endpoint)
         try:
-            async with asyncio.timeout(self._exchange_timeout), endpoint.lock:
+            async with asyncio.timeout(self._exchange_timeout):
                 reply = await self._locked_exchange(endpoint, job)
         except TimeoutError:
             raise DotTransportError(_TIMEOUT) from None
+        finally:
+            endpoint.lock.release()
         reply.header.id = query.header.id  # give the caller back its own ID
         return reply
+
+    async def _wait_for_turn(self, endpoint: _Endpoint) -> None:
+        """Take the endpoint lock within the queue budget; on expiry raise `DotBusyError` (nothing was sent)."""
+        try:
+            async with asyncio.timeout(self._queue_timeout):
+                await endpoint.lock.acquire()
+        except TimeoutError:
+            raise DotBusyError from None
 
     async def aclose(self) -> None:
         """Close every connection (each bounded, then aborted) and stop the idle timer. Safe to repeat."""
@@ -378,6 +412,7 @@ class DotUpstream:
             conn.abort()
             raise
         endpoint.conn = conn
+        endpoint.last_error = None  # a good connection ends the memory of the last failed one
         self._ensure_reaper()
         log.info("dot_connected")  # fixed code only: no address, no name
         return conn

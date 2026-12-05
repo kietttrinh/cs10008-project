@@ -32,6 +32,7 @@ from ogk_agent.modules.policy_engine import PolicyEngine
 from ogk_agent.platform.fake.dns_config import FakeDnsConfigurator
 from ogk_agent.platform.fake.session import FakeSessionInfo
 from ogk_agent.service import agent as agent_module
+from ogk_agent.service.config import AgentConfig
 from ogk_agent.service.event_bus import EventBus
 from ogk_agent.store.pinned_keys import dump_public_key
 from structlog.testing import capture_logs
@@ -76,6 +77,10 @@ class SpyDot:
         self.closed = 0
         SpyDot.instances.append(self)
 
+    @property
+    def has_pins(self) -> bool:
+        return bool(self.kwargs.get("pins"))
+
     async def query_server(self, host: str, port: int, query: DNSRecord) -> DNSRecord:
         return query.reply()
 
@@ -97,6 +102,7 @@ def service_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(agent_module, "service_data_dir", lambda **_: tmp_path)
     monkeypatch.setattr(agent_module, "_production_session_info", lambda _platform: FakeSessionInfo(active=1))
     monkeypatch.setattr(agent_module, "configure_logging", lambda _path: None)
+    monkeypatch.setattr(agent_module, "_pause", lambda _seconds: None)  # an unreadable config is retried: no waiting
     monkeypatch.setattr(agent_module, "UdpUpstream", SpyUdp)
     monkeypatch.setattr(agent_module, "DotUpstream", SpyDot)
 
@@ -213,6 +219,67 @@ async def test_t064_unreadable_config_fails_closed_because_it_cannot_be_classifi
     assert SpyDot.instances == []
 
 
+def _fail_config_reads(monkeypatch: pytest.MonkeyPatch, failures: int) -> list[int]:
+    """Make the first `failures` opens of config.toml raise PermissionError (an antivirus scan, an installer still
+    writing). Returns a one-item list that counts every open of the file."""
+    opens = [0]
+    real_open = Path.open
+
+    def flaky_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self.name == "config.toml":
+            opens[0] += 1
+            if opens[0] <= failures:
+                raise PermissionError
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", flaky_open)
+    return opens
+
+
+@pytest.mark.parametrize("failures", [1, 2])
+async def test_t064_a_transient_read_error_is_retried_and_ends_in_the_normal_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failures: int
+) -> None:
+    (tmp_path / "config.toml").write_text(PROVISIONED + 'dot_mode = "opportunistic"\n', encoding="utf-8")
+    opens = _fail_config_reads(monkeypatch, failures)
+    sleeps: list[float] = []
+    startup = agent_module._load_startup(tmp_path, sleep=sleeps.append)
+    assert startup.dot_error is None  # NOT failed closed: the file was only locked for a moment
+    assert (startup.config.child_id, startup.dot_config.dot_mode) == (CHILD, "opportunistic")
+    assert opens[0] == failures + 1
+    assert sleeps == [0.3] * failures  # a short pause between tries, observed through the injected sleep
+
+
+async def test_t064_three_failed_reads_fail_closed_after_two_pauses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "config.toml").write_text(PROVISIONED, encoding="utf-8")
+    opens = _fail_config_reads(monkeypatch, 3)
+    sleeps: list[float] = []
+    startup = agent_module._load_startup(tmp_path, sleep=sleeps.append)
+    assert startup.dot_error == "config_unreadable"
+    assert opens[0] == 3  # three tries, then it gives up
+    assert sleeps == [0.3, 0.3]  # no pause after the last try
+    assert startup.config == AgentConfig()  # and the policy side gets the defaults, as for any rejected file
+
+
+async def test_t064_a_missing_config_file_is_not_retried(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    opens = _fail_config_reads(monkeypatch, 0)
+    sleeps: list[float] = []
+    startup = agent_module._load_startup(tmp_path, sleep=sleeps.append)
+    assert startup.dot_error is None
+    assert opens[0] == 1 and sleeps == []
+
+
+async def test_t064_production_build_survives_a_transient_read_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "config.toml").write_text('dot_mode = "opportunistic"\n', encoding="utf-8")
+    _fail_config_reads(monkeypatch, 1)
+    guard, _ = build(tmp_path, None)
+    assert isinstance(guard._pipeline.terminal, DotPolicyUpstream)  # not the fail-closed upstream
+
+
 async def test_t064_missing_config_file_is_not_an_error(tmp_path: Path) -> None:
     guard, _ = build(tmp_path, None)  # no config.toml at all: today's behaviour, plain upstream
     assert guard._pipeline.terminal is SpyUdp.instances[-1]
@@ -311,7 +378,9 @@ async def test_t064_startup_reads_config_toml_exactly_once(
 
     monkeypatch.setattr(Path, "open", counting_open)
     build(tmp_path, None)
-    assert len(reads) == 1
+    # One successful read. A file that cannot be read at all is tried three times (a brief lock must not fail DNS
+    # closed), but those tries are never consumers: no second reader looks at the file afterwards.
+    assert len(reads) == (3 if name == "unreadable_folder" else 1)
 
 
 # Hidden settings in files that do not parse: the text itself is the only evidence.
@@ -569,7 +638,7 @@ async def test_t064_health_of_a_fail_closed_guard_is_ok_with_the_code_as_detail(
 
 
 async def test_t064_health_shows_the_last_dot_code_of_a_healthy_policy_upstream(tmp_path: Path) -> None:
-    dot, udp = SpyDot(), SpyUdp([])
+    dot, udp = SpyDot(pins=(bytes(32),)), SpyUdp([])  # strict mode needs a DoT upstream that has pins
     policy = DotPolicyUpstream(
         dot=dot,
         udp=udp,

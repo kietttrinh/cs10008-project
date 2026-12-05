@@ -19,7 +19,13 @@ import pytest
 from dnslib import QTYPE, RCODE, RR, A, DNSRecord
 from ogk_agent.modules.dns_guard import pipeline
 from ogk_agent.modules.dns_guard.dot_policy import DotPolicyUpstream, FailClosedUpstream
-from ogk_agent.modules.dns_guard.dot_upstream import DotConnectError, DotPinMismatchError, DotTransportError
+from ogk_agent.modules.dns_guard.dot_upstream import (
+    DotBusyError,
+    DotConnectError,
+    DotPinMismatchError,
+    DotTransportError,
+    DotUpstream,
+)
 from ogk_agent.modules.dns_guard.pipeline import Ctx, UdpUpstream, Verdict
 from structlog.testing import capture_logs
 
@@ -57,6 +63,7 @@ class FakeDot:
         self.query_gate: asyncio.Event | None = None  # when set, a query waits here (a slow network)
         self.close_gate: asyncio.Event | None = None  # when set, aclose() waits here
         self.forgotten: list[str] = []
+        self.has_pins = True  # like a DotUpstream built for strict mode; a test can switch it off
 
     async def query_server(self, host: str, port: int, query: DNSRecord) -> DNSRecord:
         self.calls.append(("dot", host, port))
@@ -1054,3 +1061,120 @@ async def test_t064_opportunistic_dot_reply_from_an_address_removed_meanwhile_is
     assert reply.header.rcode == RCODE.SERVFAIL  # a good DoT answer, but from a resolver we may not use any more
     assert ("udp", A_ADDR, 53) not in rig.calls
     assert rig.policy._until == {}  # a vanished address gets no cooldown entry
+
+
+# ---------------------------------------------------------------- T-064 round 5: "busy" is not a transport failure
+
+
+async def test_t064_busy_in_opportunistic_mode_gives_servfail_without_clear_text_or_cooldown() -> None:
+    rig = Rig([A_ADDR, B_ADDR])
+    rig.dot.outcomes[A_ADDR] = DotBusyError()
+    with capture_logs() as logs:
+        reply = await rig.ask()
+        again = await rig.ask()
+    assert reply.header.rcode == RCODE.SERVFAIL and again.header.rcode == RCODE.SERVFAIL
+    assert not any(kind == "udp" for kind, _, _ in rig.calls)  # the query never touched the wire: no clear text
+    assert ("dot", B_ADDR, 853) not in rig.calls  # and the walk stopped: this query is answered with SERVFAIL
+    assert rig.policy._until == {}  # no "this resolver has no DoT" memory
+    assert rig.dot.forgotten == [] and rig.dot.close_count == 0  # the connection is left alone
+    assert rig.policy.counters["dot_busy"] == 2
+    assert rig.policy.last_code == "dot_busy"
+    assert [entry["event"] for entry in logs] == ["dot_busy"]  # logged once per transition, like the others
+
+
+async def test_t064_busy_log_comes_again_after_a_success() -> None:
+    rig = Rig([A_ADDR])
+    rig.dot.outcomes[A_ADDR] = DotBusyError()
+    with capture_logs() as logs:
+        await rig.ask()
+        del rig.dot.outcomes[A_ADDR]
+        assert ips(await rig.ask()) == ["198.51.100.1"]  # the resolver answered: the transition is over
+        rig.dot.outcomes[A_ADDR] = DotBusyError()
+        await rig.ask()
+    assert [entry["event"] for entry in logs] == ["dot_busy", "dot_busy"]
+    assert rig.policy.counters["dot_busy"] == 2
+
+
+async def test_t064_a_real_connect_error_still_falls_back_next_to_a_busy_one() -> None:
+    rig = Rig([A_ADDR])
+    rig.dot.outcomes[A_ADDR] = DotConnectError("dot_connect_failed")
+    assert ips(await rig.ask()) == ["198.51.100.2"]  # clear text to the same address answered this query
+    assert A_ADDR in rig.policy._until  # and the cooldown started: unchanged behaviour
+
+
+async def test_t064_busy_in_strict_mode_is_servfail_for_an_ordinary_name() -> None:
+    rig = Rig([A_ADDR], mode="strict", strict_server=A_ADDR)
+    rig.dot.outcomes[A_ADDR] = DotBusyError()
+    reply = await rig.ask()
+    assert reply.header.rcode == RCODE.SERVFAIL
+    assert rig.calls == [("dot", A_ADDR, 853)]  # strict never uses port 53 for an ordinary name
+    assert rig.policy.counters["dot_busy"] == 1
+    assert rig.policy.counters["dot_nt6_fallback"] == 0
+
+
+async def test_t064_busy_in_strict_mode_keeps_the_clear_text_path_for_nt6_names() -> None:
+    rig = Rig([A_ADDR], mode="strict", strict_server=A_ADDR)
+    rig.dot.outcomes[A_ADDR] = DotBusyError()
+    reply = await rig.ask(reason="nt6")
+    assert ips(reply) == ["198.51.100.2"]  # exempt by design: the OGK server and emergency names stay reachable
+    assert rig.calls == [("dot", A_ADDR, 853), ("udp", A_ADDR, 53)]
+    assert rig.policy.counters["dot_busy"] == 1
+    assert rig.policy.counters["dot_nt6_fallback"] == 1
+
+
+class _SlowDot(DotUpstream):
+    """A real `DotUpstream` (real queue, lock and budgets) whose resolver is only SLOW: it answers every query."""
+
+    def __init__(self, delay: float, **kwargs: object) -> None:
+        super().__init__(**kwargs)  # type: ignore[arg-type]
+        self.delay = delay
+        self.sent = 0
+
+    async def _locked_exchange(self, endpoint: object, job: object) -> DNSRecord:
+        self.sent += 1
+        await asyncio.sleep(self.delay)
+        return job.wire.reply()  # type: ignore[attr-defined, no-any-return]
+
+
+async def test_t064_a_slow_resolver_under_load_causes_no_clear_text_and_no_cooldown() -> None:
+    calls: list[Call] = []
+    udp = FakeUdp(calls)
+    clock = FakeClock()
+    slow = _SlowDot(0.04, clock=clock, queue_timeout=0.1, exchange_timeout=1.0)
+    policy = DotPolicyUpstream(
+        dot=slow, udp=udp, servers=[A_ADDR], mode="opportunistic", strict_server=None, clock=clock
+    )
+    replies = await asyncio.gather(*(policy(make_ctx(f"q{i}.example.test")) for i in range(12)))
+    answered = [r for r in replies if r.header.rcode == RCODE.NOERROR]
+    failed = [r for r in replies if r.header.rcode == RCODE.SERVFAIL]
+    assert [kind for kind, _, _ in calls if kind == "udp"] == []  # ZERO clear text while DoT is merely slow
+    assert answered and failed  # the first ones were served, the ones queued too long got SERVFAIL
+    assert len(answered) == slow.sent  # nothing that was sent was lost
+    assert policy._until == {}  # no cooldown: the resolver speaks DoT, it is just busy
+    assert policy.counters["dot_busy"] == len(failed)
+
+
+# ---------------------------------------------------------------- T-064 round 5: strict needs pins
+
+
+def test_t064_strict_mode_is_refused_when_the_dot_upstream_has_no_pins() -> None:
+    dot = FakeDot([])
+    dot.has_pins = False
+    with pytest.raises(ValueError, match="dot_pins_missing"):
+        DotPolicyUpstream(
+            dot=dot, udp=FakeUdp([]), servers=[A_ADDR], mode="strict", strict_server=A_ADDR, clock=FakeClock()
+        )
+
+
+@pytest.mark.parametrize(("mode", "has_pins"), [("opportunistic", False), ("opportunistic", True), ("strict", True)])
+def test_t064_the_pin_rule_does_not_block_valid_combinations(mode: str, has_pins: bool) -> None:
+    dot = FakeDot([])
+    dot.has_pins = has_pins
+    DotPolicyUpstream(
+        dot=dot,
+        udp=FakeUdp([]),
+        servers=[A_ADDR],
+        mode=mode,  # type: ignore[arg-type]
+        strict_server=A_ADDR if mode == "strict" else None,
+        clock=FakeClock(),
+    )

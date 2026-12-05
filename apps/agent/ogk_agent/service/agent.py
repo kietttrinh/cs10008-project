@@ -21,6 +21,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import tomllib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -507,7 +508,32 @@ def _read_config_once(path: Path) -> tuple[bytes | None, bool]:
         return None, False
 
 
-def _load_startup(data_dir: Path) -> _Startup:
+_CONFIG_READ_TRIES = 3  # the whole read, not the retries: three tries in total
+_CONFIG_READ_PAUSE = 0.3  # seconds between two tries
+
+
+def _pause(seconds: float) -> None:
+    """The real wait between two read attempts (a module function so a test can replace it)."""
+    time.sleep(seconds)
+
+
+def _read_config_with_retry(path: Path, sleep: Callable[[float], None]) -> tuple[bytes | None, bool]:
+    """`_read_config_once`, tried up to `_CONFIG_READ_TRIES` times when the file cannot be read.
+
+    Why: a read error is often brief on Windows (an antivirus scan holds the file, the installer is still writing
+    it, a sharing violation). Failing DNS closed for that would cut every such install off the network. Only after
+    every try failed is the file "unreadable". A missing file is not an error and is never retried.
+    """
+    for attempt in range(_CONFIG_READ_TRIES):
+        raw, readable = _read_config_once(path)
+        if readable:
+            return raw, True
+        if attempt < _CONFIG_READ_TRIES - 1:
+            sleep(_CONFIG_READ_PAUSE)  # no pause after the last try: there is nothing left to wait for
+    return None, False
+
+
+def _load_startup(data_dir: Path, *, sleep: Callable[[float], None] | None = None) -> _Startup:
     """Read `config.toml` ONCE and derive the policy settings, the DoT decision and the OGK server host from it.
 
     The DoT decision keeps today's two cases, so that a typo in a strict pin can never silently give clear text:
@@ -520,9 +546,12 @@ def _load_startup(data_dir: Path) -> _Startup:
     Known consequence (accepted): a file with valid DoT settings AND a bad base value (for example a bad
     `strategy`) also fails closed, because the whole file is rejected.
 
+    A read error is tried up to three times with a short pause (`sleep` is injectable so tests do not wait)
+    before the file counts as unreadable; see `_read_config_with_retry`.
+
     Owner: SV-Client · Task: T-064
     """
-    raw, readable = _read_config_once(data_dir / "config.toml")
+    raw, readable = _read_config_with_retry(data_dir / "config.toml", sleep if sleep is not None else _pause)
     if raw is None:
         if readable:
             return _defaults_startup(None)  # no file at all: today's behaviour, defaults and plain DNS

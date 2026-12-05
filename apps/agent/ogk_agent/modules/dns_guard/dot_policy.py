@@ -28,7 +28,12 @@ import structlog
 from dnslib import RCODE, DNSRecord
 from ogk_core.domain.clock import Clock
 
-from ogk_agent.modules.dns_guard.dot_upstream import DotConnectError, DotPinMismatchError, DotTransportError
+from ogk_agent.modules.dns_guard.dot_upstream import (
+    DotBusyError,
+    DotConnectError,
+    DotPinMismatchError,
+    DotTransportError,
+)
 from ogk_agent.modules.dns_guard.pipeline import Ctx, Next
 
 log = structlog.get_logger()
@@ -42,11 +47,14 @@ _FALLBACK = "dot_fallback"
 _PIN_MISMATCH = "dot_pin_mismatch"
 _NT6_FALLBACK = "dot_nt6_fallback"
 _SERVER_ABSENT = "dot_server_absent"
+_BUSY = "dot_busy"  # the query waited too long for its turn on the connection and was never sent
 
 
 class _DotPort(Protocol):
     """The part of `DotUpstream` this class uses (a Protocol so tests can pass a fake)."""
 
+    @property
+    def has_pins(self) -> bool: ...
     async def query_server(self, host: str, port: int, query: DNSRecord) -> DNSRecord: ...
     async def forget_server(self, host: str, port: int) -> None: ...
     async def aclose(self) -> None: ...
@@ -101,8 +109,10 @@ class FailClosedUpstream:
     (the child's DNS stops, the health shows the code) and a parent notices and fixes it.
 
     NT6 names are the exception, for the same reason as in strict mode: the agent must still reach the OGK server
-    (and the child emergency help) to be repaired or told about the problem. They are a fixed public list, so
-    sending them in clear text through `nt6_fallback` reveals nothing the connection to the server does not.
+    (and the child emergency help) to be repaired or told about the problem. They are a short allowlist
+    (the OGK server and the installation's emergency names), so sending them in clear text through
+    `nt6_fallback` reveals only that this family runs OGK and which host and portal it uses; an on-path
+    observer can see that already from the connection itself.
 
     Owner: SV-Client · Task: T-064
     """
@@ -136,6 +146,10 @@ class DotPolicyUpstream:
     ) -> None:
         if mode not in ("opportunistic", "strict"):
             raise ValueError("dot_mode_invalid")  # "off" never builds this class
+        if mode == "strict" and not dot.has_pins:
+            # Strict means "only a server whose key matches a pin". A DoT upstream without pins would accept ANY
+            # certificate, so refuse to build the policy instead of silently running unauthenticated.
+            raise ValueError("dot_pins_missing")
         self._dot = dot
         self._udp = udp
         self._mode = mode
@@ -147,7 +161,7 @@ class DotPolicyUpstream:
         self._seen: set[tuple[str, str]] = set()  # (address, code) events already logged and not yet cleared
         self._tasks: set[asyncio.Task[None]] = set()  # pending forget_server() calls
         self.last_code: str | None = None  # the most recent failure code, for the DNS module's health
-        self.counters: dict[str, int] = {_FALLBACK: 0, _PIN_MISMATCH: 0, _NT6_FALLBACK: 0}
+        self.counters: dict[str, int] = {_FALLBACK: 0, _PIN_MISMATCH: 0, _NT6_FALLBACK: 0, _BUSY: 0}
 
     # ------------------------------------------------------------------ public API
 
@@ -210,6 +224,10 @@ class DotPolicyUpstream:
             if not self._cooling(addr):
                 try:
                     reply = await self._dot.query_server(addr, DOT_PORT, ctx.req)
+                except DotBusyError:
+                    # Queued too long, never sent: not a DoT failure. No clear text, no cooldown, connection kept.
+                    self._note(addr, _BUSY)
+                    return None
                 except DotConnectError:
                     self._start_cooldown(addr)  # no connection could be made: remember it for a while
                 except DotTransportError:
@@ -257,6 +275,9 @@ class DotPolicyUpstream:
             return None
         try:
             reply = await self._dot.query_server(addr, DOT_PORT, ctx.req)
+        except DotBusyError:
+            self._note(addr, _BUSY)  # never sent: SERVFAIL for this query (an NT6 name still tries clear text)
+            return None
         except DotPinMismatchError:
             self._note(addr, _PIN_MISMATCH)
             return None
@@ -274,7 +295,7 @@ class DotPolicyUpstream:
     async def _strict_nt6(self, ctx: Ctx) -> DNSRecord | None:
         """NT6 names: pinned DoT first; on ANY failure, clear text through the current list in order.
 
-        This is safe for these names only: they are a fixed public list, and a forged clear answer cannot pass
+        This is safe for these names only: they are a short allowlist, and a forged clear answer cannot pass
         for the OGK server because the agent's own connection to it is authenticated separately.
         """
         reply = await self._strict_dot(ctx)

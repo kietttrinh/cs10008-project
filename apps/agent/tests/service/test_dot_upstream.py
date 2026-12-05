@@ -36,7 +36,13 @@ from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption,
 from cryptography.x509.oid import NameOID
 from dnslib import EDNS0, QTYPE, RR, TXT, A, DNSHeader, DNSLabel, DNSQuestion, DNSRecord, EDNSOption
 from ogk_agent.modules.dns_guard import dot_upstream
-from ogk_agent.modules.dns_guard.dot_upstream import DotPinMismatchError, DotTransportError, DotUpstream
+from ogk_agent.modules.dns_guard.dot_upstream import (
+    DotBusyError,
+    DotConnectError,
+    DotPinMismatchError,
+    DotTransportError,
+    DotUpstream,
+)
 
 HOST = "127.0.0.1"
 ERROR_CODES = {
@@ -657,7 +663,7 @@ async def test_t064_cancel_mid_frame_discards_stream(tmp_path: Path) -> None:
 # ---------------------------------------------------------------- time budget, single flight, retry
 
 
-async def test_t064_budget_covers_queueing(tmp_path: Path) -> None:
+async def test_t064_queue_wait_has_its_own_budget_and_a_queued_query_is_busy_not_timed_out(tmp_path: Path) -> None:
     async def silent(
         srv: DotTestServer, query: DNSRecord, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> bool:
@@ -666,18 +672,70 @@ async def test_t064_budget_covers_queueing(tmp_path: Path) -> None:
 
     ident = make_identity()
     async with running(DotTestServer(server_context(tmp_path, ident.cert, ident.key), silent)) as srv:
-        async with upstream(exchange_timeout=0.2) as up:
+        async with upstream(exchange_timeout=0.5, queue_timeout=0.1) as up:
             first = asyncio.create_task(up.query_server(HOST, srv.port, make_query("one.example")))
             await asyncio.sleep(0.05)  # the first caller now holds the connection
             started = time.monotonic()
-            with pytest.raises(DotTransportError) as info:
+            with pytest.raises(DotBusyError) as info:
                 await up.query_server(HOST, srv.port, make_query("two.example"))
             waited = time.monotonic() - started
-            assert str(info.value) == "dot_timeout"
-            # The queue wait counts inside the budget: about 0.2 s, not 0.2 s of waiting plus another 0.2 s.
-            assert waited < 0.3
-            with pytest.raises(DotTransportError):
+            assert info.value.code == "dot_busy"
+            assert not isinstance(info.value, DotConnectError)  # not a failed connection: nothing was tried
+            assert 0.05 < waited < 0.4  # the QUEUE budget (0.1 s), not the exchange budget (0.5 s)
+            assert len(srv.queries) == 1  # the busy query never reached the wire
+            with pytest.raises(DotTransportError) as first_error:
                 await first
+            assert type(first_error.value) is DotTransportError  # the sender of the query really timed out
+            assert first_error.value.code == "dot_timeout"
+
+
+async def test_t064_waiting_in_the_queue_does_not_use_up_the_exchange_budget(tmp_path: Path) -> None:
+    async def slow_reply(
+        srv: DotTestServer, query: DNSRecord, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> bool:
+        await asyncio.sleep(0.15)  # a slow but working resolver
+        return await good_reply(srv, query, reader, writer)
+
+    ident = make_identity()
+    async with running(DotTestServer(server_context(tmp_path, ident.cert, ident.key), slow_reply)) as srv:
+        # Every exchange needs 0.15 s and fits its 0.35 s budget, but the third caller has waited 0.30 s before it
+        # starts: with one shared budget it would have timed out although the resolver is perfectly healthy.
+        async with upstream(exchange_timeout=0.35, queue_timeout=3.0) as up:
+            results = await asyncio.gather(
+                *(up.query_server(HOST, srv.port, make_query(f"q{i}.example")) for i in range(3)),
+                return_exceptions=True,
+            )
+    assert [isinstance(result, DNSRecord) for result in results] == [True, True, True]
+
+
+async def test_t064_a_successful_connect_clears_the_remembered_connect_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ident = make_identity()
+    async with running(DotTestServer(server_context(tmp_path, ident.cert, ident.key))) as srv:
+        async with upstream() as up:
+            real_open = up._open
+            calls = 0
+
+            async def flaky_open(host: str, port: int) -> Any:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise DotConnectError("dot_connect_failed")
+                return await real_open(host, port)
+
+            monkeypatch.setattr(up, "_open", flaky_open)
+            with pytest.raises(DotConnectError):
+                await up.query_server(HOST, srv.port, make_query("one.example"))
+            assert up._endpoints[(HOST, srv.port)].last_error is not None  # remembered for queued callers
+            await up.query_server(HOST, srv.port, make_query("two.example"))
+            assert up._endpoints[(HOST, srv.port)].last_error is None  # a good connection ends that memory
+
+
+def test_t064_has_pins_tells_strict_from_opportunistic() -> None:
+    assert DotUpstream(clock=FakeClock()).has_pins is False
+    assert DotUpstream(clock=FakeClock(), pins=(bytes(32),)).has_pins is True
+    assert DotUpstream(clock=FakeClock(), pins=(bytes(32), bytes(range(32)))).has_pins is True
 
 
 async def test_t064_single_flight_connect(monkeypatch: pytest.MonkeyPatch) -> None:
