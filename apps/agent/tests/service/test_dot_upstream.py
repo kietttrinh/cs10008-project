@@ -271,6 +271,11 @@ class DotTestServer:
         finally:
             self.disconnects += 1
             self._writers.discard(writer)
+            # Close politely first: on Windows an immediate abort (RST) can discard a reply the client has not
+            # read yet. The abort afterwards only matters when the peer never completes the TLS shutdown.
+            with contextlib.suppress(Exception):
+                writer.close()
+                await asyncio.wait_for(writer.wait_closed(), 0.5)
             writer.transport.abort()
 
     @staticmethod
@@ -738,28 +743,38 @@ def test_t064_has_pins_tells_strict_from_opportunistic() -> None:
     assert DotUpstream(clock=FakeClock(), pins=(bytes(32), bytes(range(32)))).has_pins is True
 
 
+def refuse_connections(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Any, ...]]:
+    """Make every TCP connect fail at once with ConnectionRefusedError and record the attempts.
+
+    A real closed loopback port is refused instantly on Linux and macOS but only after a SYN retry (about one
+    second) on Windows, which is longer than the connect budget. The code under test only sees an OSError either
+    way, so the test injects it.
+    """
+    attempts: list[tuple[Any, ...]] = []
+
+    async def refused(*args: Any, **kwargs: Any) -> Any:
+        attempts.append(args)
+        await asyncio.sleep(0.02)  # a real connect takes a moment: this is when the other callers queue up
+        raise ConnectionRefusedError
+
+    monkeypatch.setattr(asyncio, "open_connection", refused)
+    return attempts
+
+
 async def test_t064_single_flight_connect(monkeypatch: pytest.MonkeyPatch) -> None:
-    attempts = 0
-    real = asyncio.open_connection
-
-    async def counting(*args: Any, **kwargs: Any) -> Any:
-        nonlocal attempts
-        attempts += 1
-        return await real(*args, **kwargs)
-
-    monkeypatch.setattr(asyncio, "open_connection", counting)
-    port = free_port()  # nobody listens: every attempt is refused
+    attempts = refuse_connections(monkeypatch)
+    port = free_port()
     async with upstream() as up:
         results = await asyncio.gather(
             *(up.query_server(HOST, port, make_query(f"n{i}.example")) for i in range(3)), return_exceptions=True
         )
         assert all(isinstance(r, DotTransportError) for r in results)
         assert {str(r) for r in results} == {"dot_connect_failed"}
-        assert attempts == 1  # the two queued callers reused the failure instead of connecting again
+        assert len(attempts) == 1  # the two queued callers reused the failure instead of connecting again
         # A caller that arrives AFTER the failure is a new probe and may connect again.
         with pytest.raises(DotTransportError):
             await up.query_server(HOST, port, make_query("later.example"))
-        assert attempts == 2
+        assert len(attempts) == 2
 
 
 async def test_t064_failure_on_reused_connection_is_retried_once(tmp_path: Path) -> None:
@@ -1374,7 +1389,8 @@ async def _garbage_server() -> tuple[asyncio.Server, int]:
     return server, server.sockets[0].getsockname()[1]
 
 
-async def test_t064_refused_connection_raises_connect_error() -> None:
+async def test_t064_refused_connection_raises_connect_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    refuse_connections(monkeypatch)
     async with upstream() as up:
         with pytest.raises(dot_upstream.DotConnectError) as info:
             await up.query_server(HOST, free_port(), make_query())
