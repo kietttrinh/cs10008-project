@@ -114,7 +114,7 @@ Use a disposable test VM: the commands add Windows Firewall rules and machine-wi
 Goal: show on a real Windows machine that the agent's upstream queries leave inside TLS on TCP 853, that `strict` never falls back to port 53, and that the settings cannot be changed by a Standard account. Background and limits: `docs/specs/T-064.md` and `docs/en/03_NETWORK_ANALYSIS.md` §5.7.1. Use the disposable test VM and **elevated** PowerShell windows (Run as administrator) unless a step says otherwise.
 
 Prerequisites:
-- **The lab resolver runs on its own address, on an isolated network.** Run it on a second VM (or on the host through a host-only adapter) that has its own adapter address, reachable from the agent VM. A second VM with its own reachable adapter address is fine; another loopback address on the agent VM is NOT, because loopback traffic never appears on the adapter capture that steps 3 and 4 read. Both machines sit on a virtual network with **no route to the Internet** (host-only or internal switch, no NAT, no bridge), and the VM adapter's resolver list contains lab-owned addresses only, so no lookup that Windows makes in the background can reach a real third party. For steps 2 to 4 the lab address must **not** be in `data/doh_endpoints.csv` (the T-052 rules block port 853 to the listed addresses for every program); step 5 lists it on purpose. The address must be one of the resolvers of the VM's adapter. On the resolver machine open inbound **TCP 853** and **UDP 53** in its firewall. A third-party firewall that drops 853 makes the lab `INCONCLUSIVE`, not a pass.
+- **The lab resolver runs on its own address, on an isolated network.** Run it on a second VM (or on the host through a host-only adapter) that has its own adapter address, reachable from the agent VM. A second VM with its own reachable adapter address is fine; another loopback address on the agent VM is NOT, because loopback traffic never appears on the adapter capture that steps 3 and 4 read. Both machines sit on a virtual network with **no route to the Internet** (host-only or internal switch, no NAT, no bridge), and the VM adapter's resolver list contains lab-owned addresses only, so no lookup that Windows makes in the background can reach a real third party. For steps 2 to 4 the lab address must **not** be in either DoH list: `doh-apply` reads `%ProgramData%\OGK\doh_endpoints.csv` first and then `data/doh_endpoints.csv`, and the T-052 rules block 443 and 853 to the listed addresses for every program; step 5 lists it on purpose. The address must be one of the resolvers of the VM's adapter. On the resolver machine open inbound **TCP 853** and **UDP 53** in its firewall. A third-party firewall that drops 853 makes the lab `INCONCLUSIVE`, not a pass.
 - The resolver machine has the repository and `uv sync --all-packages --python 3.12` (the tool needs `cryptography` and `dnslib`).
 - Wireshark on the VM, with the capture started **before** the first query of each step (a connection that is already open is not captured from its handshake).
 
@@ -142,7 +142,20 @@ Prerequisites:
    QUERY dot one.lab.test A
    ```
 
-   Copy the 64 hex characters of the `PIN` line: it is the SHA-256 of the server certificate's public key (SubjectPublicKeyInfo), the value for `dot_pin_sha256`. The certificate is self-signed and is made again at every start, so **the pin changes whenever the tool restarts**; use `--cert-file` and `--key-file` (a PEM pair) to keep one key across the restart in step 4. Switches: `--no-dot` serves UDP only (a stopped TLS listener), `--no-udp` serves DoT only.
+   Copy the 64 hex characters of the `PIN` line: it is the SHA-256 of the server certificate's public key (SubjectPublicKeyInfo), the value for `dot_pin_sha256`. The certificate is self-signed and is made again at every start, so **the pin changes whenever the tool restarts**; use `--cert-file` and `--key-file` (a PEM pair) to keep one key across the restart in step 4. Without them the lab makes its own certificate and key at every start. To make a pair yourself (a shell with OpenSSL, for example Git Bash; in Git Bash set `MSYS_NO_PATHCONV=1` first):
+
+   ```sh
+   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout lab.key -out lab.crt -days 30 -subj "/CN=lab-resolver.test"
+   openssl x509 -in lab.crt -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256
+   ```
+
+   The second command prints the pin of that certificate. This is also how a parent gets the pin of a real resolver, from the running server (use a shell with `</dev/null`, such as Git Bash, WSL or Linux):
+
+   ```sh
+   openssl s_client -connect <ip>:853 </dev/null | openssl x509 -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256
+   ```
+
+   The pin is the **lowercase hex** of SHA-256 over the DER SubjectPublicKeyInfo (take the 64 hex characters after `=`); it is not the base64 form of RFC 7469 that some tools print. Switches: `--no-dot` serves UDP only (a stopped TLS listener), `--no-udp` serves DoT only.
 
 2. **Make the lab address the VM's upstream and set the mode.** On the VM, point the adapter at the lab resolver (the agent takes its upstream list from the adapter's resolvers, T-031). Then create the demo data once and stop it, edit its `config.toml`, and start the demo again with `-Resume` so the file is kept:
 
@@ -163,7 +176,11 @@ Prerequisites:
 
    For the `opportunistic` runs use only `dot_mode = "opportunistic"` (no `dot_server`, no pin). A bad value or a pin without `strict` makes the agent log `dot_config_invalid`; ordinary names then get `SERVFAIL`, while the NT6 names (OGK server, emergency domains) still resolve in clear text; it never silently falls back to clear text for an ordinary name. Query through the agent with `Resolve-DnsName <name> -Server 127.0.0.1 -DnsOnly` and look for the events with `Select-String dot_ "$env:LOCALAPPDATA\OGK-demo\OGK\logs\agent.log"`. After a change of `config.toml` or of the pin, stop the demo with Ctrl+C and start it again with `-Resume`.
 
-3. **Strict capture.** In Wireshark capture on the VM adapter **before** the first query, with `dot_mode = "strict"` and the right pin, then resolve `one.lab.test`. Expected: the answer `192.0.2.10`; the resolver prints `QUERY dot one.lab.test A`; the capture shows TCP 853 and a TLS handshake and no readable question (`one.lab.test` does not appear in any packet); the display filter `udp.port == 53 || tcp.port == 53` is empty for the VM's own address on IPv4 **and** IPv6 (egress from the agent; the queries from `Resolve-DnsName` to `127.0.0.1` are loopback and are not part of this).
+3. **Strict capture.** In Wireshark capture on the VM adapter **before** the first query, with `dot_mode = "strict"` and the right pin, then resolve `one.lab.test`. Expected: the answer `192.0.2.10`; the resolver prints `QUERY dot one.lab.test A`; the capture shows TCP 853 and a TLS handshake and no readable question. Read it with these display filters:
+   - Positive: `tls.handshake.type == 1 && tcp.dstport == 853` matches a ClientHello, and that packet has no `tls.handshake.extensions_server_name` (the agent sends no SNI).
+   - Port 53 from the agent: `(udp.port == 53 || tcp.port == 53) && (ip.src == <vm ip> || ipv6.src == <vm ipv6>)` is empty (use the VM's own addresses, IPv4 **and** IPv6; the queries from `Resolve-DnsName` to `127.0.0.1` are loopback and are not part of this).
+   - No readable question: do not search for the string `one.lab.test`: a name is stored as length-prefixed labels (`3one3lab4test`), so the dotted string never appears in raw DNS bytes and "not found" would always be true. Use `dns.qry.name` and `frame contains "lab"` instead, and keep a **positive control**: the clear-text query for `three.lab.test` in step 4 must match `dns.qry.name == "three.lab.test"` and `frame contains "lab"`, which shows that these filters can see a clear question in your capture. In this step they match nothing (a stray `frame contains "lab"` hit inside an encrypted packet is a coincidence; check that `dns.qry.name` is empty).
+   - In TLS 1.3 the server certificate is encrypted, so the capture does not show the certificate or the pin; the agent log (`dot_connected`, or `dot_pin_mismatch` on a wrong pin) is the evidence for the pin check.
 
 4. **Stop only the TLS listener.** On the resolver machine stop the tool and start it again with `--no-dot` (UDP/53 keeps running; add `--cert-file`/`--key-file` earlier if the pin must stay the same). With `strict`, resolve `two.lab.test`: expected `SERVFAIL` (`DNS server failure`), and **no** UDP/53 or TCP/53 packet from the VM. Then set `dot_mode = "opportunistic"` (remove `dot_server` and the pin), restart the demo and resolve `three.lab.test`: expected the clear-text answer `192.0.2.12` (the resolver prints `QUERY udp three.lab.test A`) and **exactly one** `dot_fallback` line in the agent log. A second name inside the next 10 minutes goes straight to UDP without another `dot_fallback` or a new 853 attempt.
 
@@ -174,15 +191,25 @@ Prerequisites:
    lab-resolver.test,<lab ip>,lab-owned responder for T-064
    ```
 
-   Then apply the T-052 rules (`doh-apply`, see that section) and T-081's hardening. DoT to the listed address is blocked: the T-052 rule wins over T-081's exemption of the service. Expected: `strict` (with `dot_server` set to that address and any well-formed pin) answers `SERVFAIL` for an ordinary name; `opportunistic` falls back to clear text and logs `dot_fallback`. Undo with `doh-restore`, delete the test list, then `dns-restore`.
+   First show that DoT still works: with `strict` and the **correct** pin, step 3 gives the answer. Then apply the T-052 rules (`doh-apply`, see that section) and prove the block: `Test-NetConnection <lab ip> -Port 853` now reports `TcpTestSucceeded : False`. Expected: `strict` (with `dot_server` set to that address and the correct pin; a wrong pin would also give `SERVFAIL` and would prove nothing about the firewall) answers `SERVFAIL` for an ordinary name; the capture shows **no TCP 853 SYN** from the VM (a Windows outbound block rule fails the connection locally, before a packet leaves); `opportunistic` falls back to clear text and logs `dot_fallback`. Do not apply T-081's hardening in this step: its 853 rule blocks every destination, including the unlisted lab address of steps 2 to 4. Undo with `doh-restore`, delete the test list, then `dns-restore`.
 
 6. **Standard account.** Sign in as a Standard (non-administrator) account and try to edit or replace `C:\ProgramData\OGK\config.toml` (the installed path that the T-053 ACL protects, not the demo copy under `%LOCALAPPDATA%`): expected access denied, so a child cannot switch DoT off or swap the pin. If the file or the ACL is not there yet on this build, record that as the result instead of a pass.
 
-T-081 note: the hardening exempts only `ogk-service.exe` on port 853, and the demo runs as `python.exe`. Run this lab **before** applying that hardening or with the packaged service, and record which of the two you used in the result.
+T-081 note: T-081's hardening adds `OGK block DoT TCP 853` and `OGK block DoT UDP 853` for **all programs** and every non-loopback destination, with no exemption today (port 53 is blocked per listed program only: browsers, nslookup, curl, PowerShell). `python.exe` is not exempt by any rule. T-081's spec promises an exemption for the optional family DoT upstream, but it is not implemented yet, so DoT to `dot_server` works only once T-081 implements it (reading `dot_server`); until then the hardening makes `strict` answer `SERVFAIL` for ordinary names and `opportunistic` always fall back. Run this lab **before** applying that hardening and record that in the result.
 
 The automated check `l2dot` of the lab checker (`lab_check.py l2dot`) lands together with the Wireshark lab tooling of T-056, after that task is merged; until then steps 3 and 4 are read by hand from the capture and the resolver's own output. Missing traffic or missing capture coverage is `INCONCLUSIVE`, never a pass.
 
-Known limits to report honestly: a home router rarely speaks DoT, so on most family networks `opportunistic` ends in the fallback and real value needs a DoT-capable resolver; `opportunistic` does not stop an active man-in-the-middle; DoT protects only the agent to resolver hop (the resolver still sees every question); `strict` with a roaming laptop gives `SERVFAIL` for ordinary names on another network while the NT6 names (OGK server, emergency domains) still resolve through the clear-text fallback, counted as `dot_nt6_fallback`.
+Known limits to report honestly: a home router rarely speaks DoT, so on most family networks `opportunistic` ends in the fallback and real value needs a DoT-capable resolver; `opportunistic` does not stop an active man-in-the-middle; DoT protects only the agent to resolver hop (the resolver still sees every question); `strict` with a roaming laptop gives `SERVFAIL` for ordinary names on another network while the NT6 names (OGK server, emergency domains) still resolve through the clear-text fallback, counted as `dot_nt6_fallback`. Also report: `strict` has no negative cache, so with port 853 silently dropped (not refused) every ordinary query waits up to 0.8 s, serialised behind a lock, before `SERVFAIL`, at or above the Windows stub's retry of about 1 s (step 4 with `--no-dot` gives an instant RST and never shows this); queries share one connection, so a slow resolver or a page load of about 100 queries over a resolver with a WAN-sized RTT can exceed the 4.0 s queueing budget: a query that only waited then gets `SERVFAIL` (`dot_busy`) in both modes and is never sent in clear text (a burst costs availability, not privacy); pipelining (RFC 7766 §6.2.1.1) is the remedy and is out of scope.
+
+Revert after the lab (on the agent VM, elevated):
+
+```powershell
+Set-DnsClientServerAddress -InterfaceAlias "<adapter name>" -ResetServerAddresses
+Remove-Item "$env:ProgramData\OGK\doh_endpoints.csv" -ErrorAction SilentlyContinue   # the test list of step 5
+.\.venv\Scripts\python.exe -I -m ogk_agent.service dns-restore
+```
+
+Also run `doh-restore` if step 5 is not finished, and stop the lab resolver. Never run this lab on the child's PC or on any family PC: it changes the machine's DNS settings and firewall rules.
 
 ### T-010 policy core
 

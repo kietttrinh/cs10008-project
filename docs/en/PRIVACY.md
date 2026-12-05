@@ -1,4 +1,4 @@
-<!-- source: PRIVACY.md sha256: 9c68b123a57219066c59d0d5321f9390192353a072971cff7e9443e44f9e32a6 — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: 538527c4ade45bb8927abd9d1e66b14a6863e1c6f883f78bdafbc75b59b8bea9 — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
@@ -67,12 +67,16 @@ The `ogk_lang` cookie (`vi`/`en`, 1 year) only stores the language choice on the
 | Event outbox | Sync once the network is back | Deleted as soon as the server confirms; deleted on a `purge` command |
 | SHA-256 cache of executables (`path, size, mtime, hash`) | Avoid rehashing large files | Until uninstall |
 | DNS cache (RAM) | Speed | Per TTL, lost on shutdown |
-| Technical logs (no `subject`) | Debugging | 5 files × 2 MB, rotated |
+| Technical logs (no `subject`; fixed event codes only, for example `dot_fallback`, `dot_pin_mismatch`, `dot_connected`; never query names, resolver addresses or pins) | Debugging | 5 files × 2 MB, rotated |
+| Optional DNS-over-TLS settings in `%ProgramData%\OGK\config.toml` (`dot_mode`, `dot_server` = the resolver's IP address, `dot_pin_sha256` = hash of its public key) | Encrypt the hop to the family's resolver and pin its key (T-064); set by the parent or administrator, a Standard account cannot edit the file (T-053); **never sent to the server** | Until uninstall; visible to the parent/administrator |
+| "No DoT" memory (per resolver address) | Do not retry a resolver that did not answer DoT on every query | 10 minutes, RAM only, lost on restart |
 | The child's tray language (`%APPDATA%\OGK\prefs.json`) | Show the language the child chose; **never sent to the server**, the parent cannot force it | Until uninstall |
 
 ## 6. What OGK **NEVER** collects
 
 Full URLs · window titles · content of messages/emails/documents · keystrokes · screenshots · camera/microphone · location · contacts · detailed browser history · raw device MAC/serial numbers · search query contents.
+
+DNS questions go to the resolver that the family's network uses; optional DoT (§5) encrypts only that hop, the resolver still sees the questions, and OGK has no built-in resolver.
 
 ## 7. Rights of the parent and the child
 

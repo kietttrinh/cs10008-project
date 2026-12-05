@@ -66,12 +66,16 @@ Cookie `ogk_lang` (`vi`/`en`, 1 năm) chỉ lưu lựa chọn ngôn ngữ ở tr
 | Outbox sự kiện | Đồng bộ sau khi có mạng | Xóa ngay khi server xác nhận; xóa khi có lệnh `purge` |
 | Cache SHA-256 file thực thi (`path, size, mtime, hash`) | Không băm lại file lớn | Đến khi gỡ cài đặt |
 | Cache DNS (RAM) | Tăng tốc | Theo TTL, mất khi tắt máy |
-| Log kỹ thuật (không chứa `subject`) | Gỡ lỗi | 5 file × 2 MB xoay vòng |
+| Log kỹ thuật (không chứa `subject`; chỉ có mã sự kiện cố định, ví dụ `dot_fallback`, `dot_pin_mismatch`, `dot_connected`; không bao giờ có tên truy vấn, địa chỉ resolver hay pin) | Gỡ lỗi | 5 file × 2 MB xoay vòng |
+| Cài đặt DNS-over-TLS tùy chọn trong `%ProgramData%\OGK\config.toml` (`dot_mode`, `dot_server` = địa chỉ IP của resolver, `dot_pin_sha256` = hash của khóa công khai của nó) | Mã hóa chặng tới resolver của gia đình và ghim khóa của nó (T-064); do phụ huynh hoặc quản trị viên đặt, tài khoản Standard không sửa được file (T-053); **không bao giờ gửi lên server** | Đến khi gỡ cài đặt; phụ huynh/quản trị viên xem được |
+| Bộ nhớ "không có DoT" (theo từng địa chỉ resolver) | Không thử lại resolver đã không trả lời DoT ở mọi truy vấn | 10 phút, chỉ trong RAM, mất khi khởi động lại |
 | Ngôn ngữ tray của trẻ (`%APPDATA%\OGK\prefs.json`) | Hiển thị đúng ngôn ngữ trẻ chọn; **không gửi lên server**, phụ huynh không ép được | Đến khi gỡ cài đặt |
 
 ## 6. Những gì OGK **KHÔNG BAO GIỜ** thu thập
 
 URL đầy đủ · tiêu đề cửa sổ · nội dung tin nhắn/email/tài liệu · phím gõ · ảnh chụp màn hình · camera/micro · vị trí · danh bạ · lịch sử trình duyệt chi tiết · MAC/serial thiết bị thô · nội dung truy vấn tìm kiếm.
+
+Các câu hỏi DNS đi tới resolver mà mạng của gia đình dùng; DoT tùy chọn (§5) chỉ mã hóa chặng đó, resolver vẫn thấy các câu hỏi, và OGK không có resolver cài sẵn.
 
 ## 7. Quyền của phụ huynh và trẻ
 
