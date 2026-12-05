@@ -263,6 +263,48 @@ def test_t064_guard_skip_check_handles_windows_paths():
     assert not guard.is_skipped("C:\\repo\\apps\\server\\tools\\guards\\x.py", root)
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        "C:\\repo\\tools\\guards\\x.py",
+        "c:\\repo\\tools\\guards\\x.py",  # lower-case drive letter
+        "c:/repo/tools/guards/x.py",
+        "C:\\REPO\\tools\\guards\\x.py",  # the root prefix of a Windows path is case-insensitive
+    ],
+)
+def test_t064_guard_windows_drive_and_root_prefix_ignore_case(path: str):
+    root = pathlib.PureWindowsPath("C:/repo")
+    assert guard.is_skipped(path, root)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "D:\\repo\\tools\\guards\\x.py",  # a different drive
+        "d:/repo/tools/guards/x.py",
+        "C:\\repository\\tools\\guards\\x.py",  # string prefix, not a path prefix
+        "C:\\repo\\Tools\\guards\\x.py",  # below the root everything stays case-sensitive
+        "C:\\repo\\apps\\server\\tools\\guards\\x.py",
+    ],
+)
+def test_t064_guard_windows_other_drive_or_case_below_root_is_not_skipped(path: str):
+    root = pathlib.PureWindowsPath("C:/repo")
+    assert not guard.is_skipped(path, root)
+
+
+def test_t064_guard_windows_lower_case_drive_still_matches_the_allowlist_key():
+    root = pathlib.PureWindowsPath("C:/repo")
+    listed = "c:\\repo\\" + LISTED.replace("/", "\\")
+    assert guard.tls_violations(listed, ONE_EACH, EXEMPTIONS, root) == []
+    other_drive = "d:\\repo\\" + LISTED.replace("/", "\\")
+    assert guard.tls_violations(other_drive, ONE_EACH, EXEMPTIONS, root)
+
+
+def test_t064_guard_posix_prefix_stays_case_sensitive():
+    assert not guard.is_skipped("/Work/repo/tools/guards/x.py", ROOT)
+    assert guard.tls_violations("/WORK/repo/" + LISTED, ONE_EACH, EXEMPTIONS, ROOT)
+
+
 def test_t064_scan_files_still_scans_a_nested_tools_guards_directory(
     tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
 ):

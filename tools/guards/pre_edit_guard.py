@@ -122,7 +122,11 @@ def _root_relative(path: str, root: pathlib.PurePath) -> str | None:
     norm = path.replace("\\", "/")
     root_prefix = root.as_posix().rstrip("/") + "/"
     if _is_absolute(norm):
-        if not norm.startswith(root_prefix):
+        # A Windows path (`X:` drive) names the same file in any letter case, so its root prefix is
+        # compared case-insensitively; a POSIX path, and everything below the root, stays exact.
+        head = norm[: len(root_prefix)]
+        same_root = head.lower() == root_prefix.lower() if _DRIVE.match(norm) else head == root_prefix
+        if not same_root:
             return None
         norm = norm[len(root_prefix) :]
     parts = pathlib.PurePosixPath(norm).parts
