@@ -672,9 +672,15 @@ async def test_t064_dot_connection_of_a_client_that_never_reads_is_closed() -> N
         writer.transport.pause_reading()  # from here on the client reads nothing at all
         query = DNSRecord.question("big.lab.test", "AAAA").pack()
         writer.write((struct.pack("!H", len(query)) + query) * 20000)  # about 12 MB of replies, never read
-        await asyncio.sleep(2.0)  # several idle timeouts
         handler = running._dot_handler
-        assert handler is not None and not handler.writers  # the server gave up on this connection
+        assert handler is not None
+        # The server must give up after its idle timeout. Poll instead of sleeping a fixed time: how long the
+        # kernel buffers take to fill depends on the machine, and a slow CI runner needs longer than a laptop.
+        for _ in range(100):
+            if not handler.writers:
+                break
+            await asyncio.sleep(0.1)
+        assert not handler.writers  # the server gave up on this connection
         writer.transport.abort()
     finally:
         await running.aclose()
