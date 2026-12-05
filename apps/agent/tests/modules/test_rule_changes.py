@@ -5,6 +5,8 @@ Owner: SV-Client · Task: T-075
 
 import asyncio
 import json
+from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from threading import get_ident
 from typing import BinaryIO
@@ -14,7 +16,8 @@ import pytest
 from ogk_agent.modules.rule_changes import RuleChangeRecorder
 from ogk_agent.service.bus_messages import AppBlocked, CommandReceived, DomainBlocked, PolicyActivated
 from ogk_agent.store import rule_changes
-from ogk_agent.store.rule_changes import MAX_FILE_BYTES, RuleChangeStore
+from ogk_agent.store.rule_changes import MAX_FILE_BYTES, MAX_ITEMS_BYTES, RuleChangeStore
+from ogk_core.domain.policy import AppRule, DomainRule, Verdict, safe_default_policy
 from ogk_core.domain.policy_parser import parse_policy_body
 from ogk_core.domain.rule_diff import RuleChange, RuleChangeCode, RulesSnapshot
 from structlog.testing import capture_logs
@@ -243,7 +246,8 @@ def test_f4_4_log_is_bounded_by_item_count_and_bytes(
         for i in range(1, 151)
     )
     store.commit(150, snapshot, changes)
-    assert path.stat().st_size <= MAX_FILE_BYTES
+    header_size = len(path.read_bytes().split(b"\n", 1)[0]) + 1
+    assert path.stat().st_size - header_size <= MAX_ITEMS_BYTES
     state = store.load()
     assert state is not None
     if expected_count is None:
@@ -394,10 +398,11 @@ async def test_f4_4_restart_after_replace_keeps_complete_commit(
     assert path.read_bytes() == complete
 
 
-async def test_f4_4_oversized_snapshot_preserves_baseline(
-    setup: tuple[EngineSetup, RuleChangeStore, Path],
+async def test_f4_4_snapshot_over_the_header_limit_preserves_baseline(
+    setup: tuple[EngineSetup, RuleChangeStore, Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     engine, store, path = setup
+    monkeypatch.setattr(rule_changes, "MAX_HEADER_BYTES", 8 * 1024)
     prefix = ".".join(["a" * 63] * 3)
     domains = [{"suffix": f"{prefix}.{i}.example", "category": "games", "verdict": "block"} for i in range(300)]
     async with engine.running():
@@ -407,7 +412,6 @@ async def test_f4_4_oversized_snapshot_preserves_baseline(
         assert engine.version() == 2
         assert path.read_bytes() == initial
         await engine.receive(engine.envelope(3, quota_min={"weekday": 60, "weekend": 150}))
-    assert path.stat().st_size <= MAX_FILE_BYTES
     assert store.read(1)[0]["params"] == {
         "day_type": "weekday",
         "from_min": 90,
@@ -416,3 +420,95 @@ async def test_f4_4_oversized_snapshot_preserves_baseline(
         "from_version": 1,
         "to_version": 3,
     }
+
+
+def _blocked_snapshot(domain_count: int, app_count: int) -> RulesSnapshot:
+    base = safe_default_policy(child_id="child", now=datetime(2026, 11, 30, tzinfo=UTC))
+    domains = tuple(
+        DomainRule(f"domain:site{i:05d}.example", "games", Verdict.BLOCK, "Parent", f"site{i:05d}.example")
+        for i in range(domain_count)
+    )
+    apps = tuple(
+        AppRule(f"app:{i:064x}", "games", Verdict.BLOCK, "Parent", f"{i:064x}", f"game{i:04d}.exe")
+        for i in range(app_count)
+    )
+    return RulesSnapshot.from_policy(replace(base, version=1, domain_rules=domains, app_rules=apps))
+
+
+def test_t075_policy_with_many_domain_rules_still_gets_a_log(tmp_path: Path) -> None:
+    """The policy parser accepts up to 20,000 domain rules; the log must not stop at about 1,400."""
+    snapshot = _blocked_snapshot(1500, 0)
+    store = RuleChangeStore(tmp_path / "rule_changes.jsonl")
+    store.commit(1, snapshot, ())
+    state = store.load()
+    assert state is not None and state.snapshot == snapshot
+
+
+def test_t075_policy_at_the_parser_limits_commits_and_reads_back(tmp_path: Path) -> None:
+    """20,000 domain rules and 2,000 app rules with hashes are valid, so the baseline must be kept."""
+    snapshot = _blocked_snapshot(20000, 2000)
+    path = tmp_path / "rule_changes.jsonl"
+    store = RuleChangeStore(path)
+    item = RuleChange(
+        version=1,
+        ts="2026-11-30T00:00:00+00:00",
+        actor_display="Parent",
+        action_code=RuleChangeCode.FIRST_APPLIED,
+        target="",
+        params={},
+    )
+    store.commit(1, snapshot, (item,))
+    assert path.stat().st_size <= MAX_FILE_BYTES
+    state = store.load()
+    assert state is not None
+    assert state.snapshot == snapshot and state.items == (item,)
+    assert len(store.read(100)) == 1
+
+
+def test_t075_header_limit_holds_for_the_longest_valid_entries(tmp_path: Path) -> None:
+    """Longest host names, longest app names (every character escaped) and hashes at the parser limits."""
+    base = safe_default_policy(child_id="child", now=datetime(2026, 11, 30, tzinfo=UTC))
+    prefix = ".".join(["a" * 63] * 3)
+    domains = tuple(
+        DomainRule("domain:x", "games", Verdict.BLOCK, "Parent", f"{prefix}.{i:05d}{'d' * 55}") for i in range(20000)
+    )
+    apps = tuple(
+        AppRule("app:x", "games", Verdict.BLOCK, "Parent", f"{i:064x}", f"{i:04d}" + "\x01" * 251) for i in range(2000)
+    )
+    snapshot = RulesSnapshot.from_policy(replace(base, version=1, domain_rules=domains, app_rules=apps))
+    store = RuleChangeStore(tmp_path / "rule_changes.jsonl")
+    store.commit(1, snapshot, ())
+    state = store.load()
+    assert state is not None and state.snapshot == snapshot
+
+
+def test_t075_items_stay_bounded_beside_a_large_snapshot(tmp_path: Path) -> None:
+    snapshot = _blocked_snapshot(5000, 500)
+    path = tmp_path / "rule_changes.jsonl"
+    store = RuleChangeStore(path)
+    changes = tuple(
+        RuleChange(
+            version=i,
+            ts="2026-11-30T00:00:00+00:00",
+            actor_display="🙂" * 64,
+            action_code=RuleChangeCode.APP_BLOCKED,
+            target="🙂" * 253,
+            params={},
+        )
+        for i in range(1, 151)
+    )
+    store.commit(150, snapshot, changes)
+    _, *item_lines = path.read_bytes().removesuffix(b"\n").split(b"\n")
+    assert sum(len(line) + 1 for line in item_lines) <= MAX_ITEMS_BYTES
+    assert 0 < len(item_lines) < 100
+    state = store.load()
+    assert state is not None and state.snapshot == snapshot
+
+
+def test_t075_a_file_beyond_the_policy_limits_is_refused_on_read(tmp_path: Path) -> None:
+    path = tmp_path / "rule_changes.jsonl"
+    store = RuleChangeStore(path)
+    store.commit(1, _blocked_snapshot(10, 1), ())
+    with path.open("ab") as handle:
+        handle.truncate(MAX_FILE_BYTES + 1)
+    assert store.load() is None

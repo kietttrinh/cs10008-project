@@ -64,7 +64,7 @@
 | T-061 | — | 7 | Server | Pen-test nội bộ S1–S12, backup, đo độ trễ (`latency_probe.py`) | all |
 | T-062 | — | 7 | UI | Chạy toàn bộ test plan, ảnh VI/EN 360 px, dàn dựng và quay video demo D1–D5 | all |
 | T-063 | F1.7 | 7 | Server+UI | (Có thì tốt) Thưởng giờ theo nhiệm vụ | T-044 |
-| T-075 | F4.4,NT5 | 5 | Client | Log thay đổi luật cục bộ: so sánh hai chính sách đã ký (quota, lịch 7×48, ngân sách, tên miền và ứng dụng bị chặn) → file JSON Lines chỉ-thêm-vào, idempotent theo version, giữ ảnh chụp luật cũ, giới hạn 100 mục; nguồn cho `PolicyChanges` (spec `docs/specs/T-075.md`) | T-010 |
+| T-075 | F4.4,NT5 | 5 | Client | Log thay đổi luật cục bộ: so sánh hai chính sách đã ký (quota, lịch 7×48, ngân sách, tên miền, ứng dụng và danh mục bị chặn, mức SafeSearch) → file JSON Lines chỉ-thêm-vào, idempotent theo version, giữ ảnh chụp luật cũ, giới hạn 100 mục; nguồn cho `PolicyChanges` (spec `docs/specs/T-075.md`) | T-010 |
 | T-076 | F4.4 | 5 | Server | **(ĐỀ XUẤT, chờ SV-Server xác nhận)** `audit_log` ghi cả luật lẫn lệnh tức thời (khóa ngay, thêm giờ, mở khóa); gộp hoặc mở rộng T-047; dùng chung danh sách mã thay đổi của T-078 | T-047 |
 | T-077 | NT5 | 5 | UI | **(ĐỀ XUẤT, chờ SV-UI xác nhận)** Hiển thị log thay đổi: tab tray "Bố mẹ đã thay đổi gì" (từ `PolicyChanges`) + trang audit dashboard | T-075, T-047 |
 | T-078 | F4.4 | 5 | Client+Server+UI | **(ĐỀ XUẤT, thay đổi hợp đồng: skill `ogk-protocol-change`, nhãn `contract`, cả hai bên duyệt)** Danh sách mã thay đổi dùng chung và kiểu trường trong `ipc.py`/`viewmodels.py` (khớp PR #11) kèm test hợp đồng | T-075 |

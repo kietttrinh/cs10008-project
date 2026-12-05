@@ -41,7 +41,18 @@ def test_f4_4_snapshot_round_trips_policy_rules(policy: Policy) -> None:
     raw = json.loads(snapshot.to_json())
     assert raw["schedule"] == ["ffffffffffff"] * 7
     assert raw["apps"][0]["sha256"] == HASH
-    assert set(raw) == {"quota_weekday", "quota_weekend", "schedule", "budgets", "domains", "apps"}
+    assert set(raw) == {
+        "quota_weekday",
+        "quota_weekend",
+        "schedule",
+        "budgets",
+        "domains",
+        "apps",
+        "category_verdicts",
+        "safesearch",
+    }
+    assert raw["category_verdicts"] == {"adult": "block"}
+    assert raw["safesearch"] == "strict"
 
 
 @pytest.mark.parametrize(
@@ -55,6 +66,9 @@ def test_f4_4_snapshot_round_trips_policy_rules(policy: Policy) -> None:
         {"budgets": {"games": False}},
         {"domains": [{"suffix": "games.example", "verdict": "block", "extra": 0}]},
         {"apps": [{"name": "game.exe", "sha256": 1, "verdict": "block"}]},
+        {"category_verdicts": {"Games": "block"}},
+        {"category_verdicts": {"games": "deny"}},
+        {"safesearch": "maximum"},
         {"apps": [{"name": "game.exe", "sha256": None, "verdict": "fake"}]},
     ],
 )
@@ -176,6 +190,80 @@ def test_f4_4_collapse_applies_per_code_only_above_twenty(policy: Policy) -> Non
     assert (summary.target, summary.params) == ("", {"count": 21})
     assert all(item.actor_display == "Parent" and item.version == 2 for item in items)
     assert all(type(value) in (str, int, bool, type(None)) for item in items for value in item.params.values())
+
+
+def _diff(old: Policy, new: Policy) -> list[tuple[str, str, dict[str, object]]]:
+    items = diff_rules(RulesSnapshot.from_policy(old), RulesSnapshot.from_policy(new), set_by="Mom", ts=NOW, version=2)
+    return [(item.action_code, item.target, dict(item.params)) for item in items]
+
+
+def test_f4_4_category_block_is_logged(policy: Policy) -> None:
+    """The parent blocks the whole 'games' category: LIMIT rules of that category become blocked."""
+    old = replace(policy, domain_rules=(domain("games.example", Verdict.LIMIT),), category_verdicts={})
+    new = replace(old, version=2, category_verdicts={"games": Verdict.BLOCK})
+    assert new.evaluate_domain("games.example").verdict == Verdict.BLOCK  # the child is now blocked
+    assert _diff(old, new) == [("policy.category_blocked", "games", {})]
+
+
+def test_f4_4_category_unblock_is_logged(policy: Policy) -> None:
+    old = replace(policy, category_verdicts={"games": Verdict.BLOCK, "adult": Verdict.BLOCK})
+    new = replace(old, version=2, category_verdicts={"adult": Verdict.BLOCK, "games": Verdict.LIMIT})
+    assert _diff(old, new) == [("policy.category_unblocked", "games", {})]
+
+
+def test_f4_4_category_changes_that_do_not_block_leave_no_item(policy: Policy) -> None:
+    old = replace(policy, category_verdicts={"games": Verdict.ALLOW, "adult": Verdict.BLOCK})
+    new = replace(
+        old, version=2, category_verdicts={"games": Verdict.LIMIT, "video": Verdict.ALLOW, "adult": Verdict.BLOCK}
+    )
+    assert _diff(old, new) == []
+    assert _diff(old, replace(old, version=3)) == []
+
+
+def test_f4_4_category_changes_are_sorted_and_collapsed_per_code(policy: Policy) -> None:
+    names = [f"cat{i:02d}" for i in range(25)]
+    old = replace(policy, category_verdicts={})
+    few = replace(old, category_verdicts={"zeta": Verdict.BLOCK, "alpha": Verdict.BLOCK})
+    assert _diff(old, few) == [("policy.category_blocked", "alpha", {}), ("policy.category_blocked", "zeta", {})]
+    many = replace(old, category_verdicts={name: Verdict.BLOCK for name in names})
+    assert _diff(old, many) == [("policy.category_blocked", "", {"count": 25})]
+    assert _diff(many, old) == [("policy.category_unblocked", "", {"count": 25})]
+
+
+def test_f4_4_safesearch_change_is_logged(policy: Policy) -> None:
+    old = replace(policy, safesearch="off")
+    new = replace(old, version=2, safesearch="strict")
+    assert _diff(old, new) == [("policy.safesearch_updated", "", {"from_level": "off", "to_level": "strict"})]
+    assert _diff(new, replace(new, version=3)) == []
+
+
+def test_f4_4_mixed_changes_keep_a_stable_code_order(policy: Policy) -> None:
+    old = replace(policy, safesearch="off", category_verdicts={})
+    new = replace(
+        old,
+        quota_min_weekday=60,
+        safesearch="moderate",
+        category_verdicts={"games": Verdict.BLOCK},
+        domain_rules=(domain("games.example"),),
+    )
+    assert [code for code, _, _ in _diff(old, new)] == [
+        "policy.quota_updated",
+        "policy.safesearch_updated",
+        "policy.category_blocked",
+        "policy.domain_blocked",
+    ]
+
+
+def test_f4_4_snapshot_without_category_fields_still_loads_and_logs_no_false_change(policy: Policy) -> None:
+    """A file written before categories were stored must load; its baseline cannot invent a change."""
+    current = RulesSnapshot.from_policy(policy)
+    legacy_json = json.loads(current.to_json())
+    del legacy_json["category_verdicts"], legacy_json["safesearch"]
+    legacy = RulesSnapshot.from_json(json.dumps(legacy_json))
+    assert legacy.category_verdicts is None and legacy.safesearch is None
+    new = replace(policy, version=2, safesearch="off", category_verdicts={"games": Verdict.BLOCK})
+    assert diff_rules(legacy, RulesSnapshot.from_policy(new), set_by="Mom", ts=NOW, version=2) == ()
+    assert RulesSnapshot.from_json(legacy.to_json()) == legacy
 
 
 def test_f4_4_rule_diff_preserves_core_import_boundary() -> None:
