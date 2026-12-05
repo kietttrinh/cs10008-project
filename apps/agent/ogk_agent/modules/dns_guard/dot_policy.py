@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Literal, Protocol
 
 import structlog
@@ -83,6 +83,17 @@ def _canonical(address: str) -> str:
     return f"{text}%{zone}" if has_zone else text
 
 
+def canonical_addresses(servers: Iterable[str]) -> list[str]:
+    """The resolver list in one canonical, ordered form: canonical spelling, repeats removed, order kept.
+
+    The order is part of the meaning (the first address is asked first), so two lists with the same addresses in
+    another order are different. Used to tell whether the adapter pass really changed the list.
+
+    Owner: SV-Client · Task: T-064
+    """
+    return list(dict.fromkeys(_canonical(server) for server in servers))
+
+
 class FailClosedUpstream:
     """Answers SERVFAIL to ordinary names. Used when the DoT settings are invalid.
 
@@ -131,7 +142,7 @@ class DotPolicyUpstream:
         self._strict = _canonical(strict_server) if strict_server else None
         self._clock = clock
         self._cooldown = cooldown_seconds
-        self._servers: list[str] = list(dict.fromkeys(_canonical(s) for s in servers))
+        self._servers: list[str] = canonical_addresses(servers)
         self._until: dict[str, float] = {}  # address -> monotonic time until which DoT is not tried
         self._seen: set[tuple[str, str]] = set()  # (address, code) events already logged and not yet cleared
         self._tasks: set[asyncio.Task[None]] = set()  # pending forget_server() calls
@@ -158,7 +169,7 @@ class DotPolicyUpstream:
         The scheduled close re-checks the list when it RUNS, so an address that came back in the meantime keeps its
         connection.
         """
-        new = list(dict.fromkeys(_canonical(s) for s in servers))
+        new = canonical_addresses(servers)
         vanished = [addr for addr in self._servers if addr not in new]
         self._servers = new
         for addr in vanished:
@@ -204,6 +215,8 @@ class DotPolicyUpstream:
                 except DotTransportError:
                     self._note(addr, _FALLBACK)  # a working connection failed: this one query only, no memory
                 else:
+                    if addr not in self._servers:
+                        continue  # removed while we waited: a reply from it must not be used (strict mode agrees)
                     self._seen = {entry for entry in self._seen if entry[0] != addr}
                     self.last_code = None  # DoT works: the health detail must not show an old failure
                     return reply  # even a genuine SERVFAIL from the resolver: that is its real answer

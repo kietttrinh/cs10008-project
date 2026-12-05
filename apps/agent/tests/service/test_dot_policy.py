@@ -915,17 +915,6 @@ class _TruncatingServer(asyncio.DatagramProtocol):
             self.transport.sendto(reply.pack(), addr)
 
 
-def _listed_until(allowed_checks: int) -> tuple[Callable[[str], bool], list[str]]:
-    """A `still_listed` that says yes `allowed_checks` times, then no. Also returns the addresses it was asked about."""
-    asked: list[str] = []
-
-    def still_listed(address: str) -> bool:
-        asked.append(address)
-        return len(asked) <= allowed_checks
-
-    return still_listed, asked
-
-
 async def test_t064_udp_address_not_listed_at_the_start_sends_nothing() -> None:
     proto, port, transport = await _start_echo()
     try:
@@ -938,20 +927,21 @@ async def test_t064_udp_address_not_listed_at_the_start_sends_nothing() -> None:
 
 async def test_t064_udp_address_removed_during_the_first_attempt_gets_no_retry() -> None:
     proto, port, transport = await _start_echo(silent=True)
-    still_listed, asked = _listed_until(1)  # yes before attempt 1, no before the retry
+    # The resolver leaves the list as soon as the first datagram has reached it: the retry must not be sent.
     try:
-        reply = await UdpUpstream([], timeout=0.05).query_server("127.0.0.1", port, make_ctx(), still_listed)
+        reply = await UdpUpstream([], timeout=0.05).query_server(
+            "127.0.0.1", port, make_ctx(), lambda _a: not proto.received
+        )
     finally:
         transport.close()
     assert reply is None
     assert len(proto.received) == 1  # without the check the second attempt would have been sent
-    assert asked == ["127.0.0.1", "127.0.0.1"]
 
 
 async def test_t064_udp_address_removed_before_the_tcp_fallback_opens_no_tcp(monkeypatch: pytest.MonkeyPatch) -> None:
     tcp_calls: list[str] = []
 
-    async def spy_tcp(self: UdpUpstream, host: str, port: int, q: DNSRecord) -> DNSRecord:
+    async def spy_tcp(self: UdpUpstream, host: str, port: int, q: DNSRecord, listed: object = None) -> DNSRecord:
         tcp_calls.append(host)
         return q.reply()
 
@@ -960,9 +950,10 @@ async def test_t064_udp_address_removed_before_the_tcp_fallback_opens_no_tcp(mon
     proto = _TruncatingServer()
     transport, _ = await loop.create_datagram_endpoint(lambda: proto, local_addr=("127.0.0.1", 0))
     port = transport.get_extra_info("sockname")[1]
-    still_listed, _asked = _listed_until(1)  # yes for the UDP attempt, no once the reply says "use TCP"
-    try:
-        reply = await UdpUpstream([], timeout=0.2).query_server("127.0.0.1", port, make_ctx(), still_listed)
+    try:  # the resolver leaves the list as soon as its "use TCP" reply has been sent
+        reply = await UdpUpstream([], timeout=0.2).query_server(
+            "127.0.0.1", port, make_ctx(), lambda _a: proto.received == 0
+        )
     finally:
         transport.close()
     assert reply is None
@@ -973,7 +964,7 @@ async def test_t064_udp_address_removed_before_the_tcp_fallback_opens_no_tcp(mon
 async def test_t064_udp_listed_address_still_uses_tcp_on_truncation(monkeypatch: pytest.MonkeyPatch) -> None:
     tcp_calls: list[str] = []
 
-    async def spy_tcp(self: UdpUpstream, host: str, port: int, q: DNSRecord) -> DNSRecord:
+    async def spy_tcp(self: UdpUpstream, host: str, port: int, q: DNSRecord, listed: object = None) -> DNSRecord:
         tcp_calls.append(host)
         return q.reply()
 
@@ -1047,3 +1038,19 @@ async def test_t064_plain_udp_upstream_without_the_option_still_finishes_its_old
     upstream.query_server = fake_query_server  # type: ignore[method-assign]
     await upstream(make_ctx())
     assert asked == [A_ADDR, B_ADDR]
+
+
+# ---------------------------------------------------------------- T-064 round 4: a DoT reply from a removed address
+
+
+async def test_t064_opportunistic_dot_reply_from_an_address_removed_meanwhile_is_dropped() -> None:
+    rig = Rig([A_ADDR])
+    rig.dot.query_gate = asyncio.Event()  # the DoT answer is "on the wire"
+    task = asyncio.create_task(rig.ask())
+    await settle()
+    rig.policy.set_servers([B_ADDR])  # the PC roamed: A is no longer an upstream
+    rig.dot.query_gate.set()
+    reply = await task
+    assert reply.header.rcode == RCODE.SERVFAIL  # a good DoT answer, but from a resolver we may not use any more
+    assert ("udp", A_ADDR, 53) not in rig.calls
+    assert rig.policy._until == {}  # a vanished address gets no cooldown entry

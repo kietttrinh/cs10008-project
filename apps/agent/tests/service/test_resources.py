@@ -155,7 +155,12 @@ def test_f2_6_doh_list_uses_service_data_dir_then_ships_five_hosts(
     [
         ("https://Ogk-Server.example:8443/api/v1?x=1#frag", "ogk-server.example"),
         ("https://user:secret@ogk-server.example/path", "ogk-server.example"),  # pragma: allowlist secret
-        ("https://ogk-server.example.", "ogk-server.example"),
+        ("https://ogk-server.example.", "ogk-server.example"),  # ONE trailing dot is stripped
+        ("https://ogk-server.example..", None),  # a doubled trailing dot is not a name
+        ("https://a..example", None),  # an empty label
+        ("https://.example", None),
+        ("https://bücher.example/x", "xn--bcher-kva.example"),  # international names become ASCII (IDNA)
+        ("https://BÜCHER.Example", "xn--bcher-kva.example"),
         ("https://192.0.2.7/api", None),
         ("https://[2001:db8::7]:8443/", None),
         ("https://localhost:8000", None),  # one label: not a name the NT6 list may hold

@@ -157,6 +157,7 @@ class DnsGuard(Module):
         rules: SuffixTrie | None = None,
         on_block: Callable[[str, Verdict], None] = _ignore_block,
         allowlist: Sequence[str] = (),
+        exact_hosts: Sequence[str] = (),  # NT6 for exactly these names, not for their sub-domains (the OGK server)
         extra_filters: Sequence[DnsFilter] = (),
         doh_hosts: Sequence[str] = (),
         listen: Sequence[tuple[str, int]] = (("127.0.0.1", 53), ("::1", 53)),
@@ -170,7 +171,7 @@ class DnsGuard(Module):
         self._cache = CacheFilter()
         # Order matters: see _enforcement_filters. The first list also runs in forwarder mode.
         self._pipeline = _SwitchablePipeline(
-            [ValidateFilter(), AlwaysAllowFilter(allowlist)],
+            [ValidateFilter(), AlwaysAllowFilter(allowlist, exact_hosts)],
             _enforcement_filters(upstream, self._policy, self._cache, extra_filters, doh_hosts, on_block),
             upstream,
         )

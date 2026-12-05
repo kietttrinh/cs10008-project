@@ -106,7 +106,8 @@ def _build_wire_query(query: DNSRecord) -> DNSRecord:
 
     A new message is built (nothing is copied from the client's one) for two reasons:
     - the client's authority and additional records are never forwarded to a resolver, so a client cannot use
-      this proxy to smuggle extra data upstream; only the RD bit is taken from the client's header;
+      this proxy to smuggle extra data upstream; only the RD and CD bits are taken from the client's header
+      (CD, "checking disabled", changes what a validating resolver may answer, so it must be kept);
     - the caller's request stays untouched (it may still be sent in clear text later).
     Padding hides the real name length, because TLS records otherwise reveal the size of the message.
     """
@@ -116,7 +117,7 @@ def _build_wire_query(query: DNSRecord) -> DNSRecord:
     try:
         asked = query.q
         wire = DNSRecord(
-            DNSHeader(id=secrets.randbits(16), rd=query.header.rd),
+            DNSHeader(id=secrets.randbits(16), rd=query.header.rd, cd=query.header.cd),
             q=DNSQuestion(asked.qname, asked.qtype, asked.qclass),
         )
         _set_padding(wire, 0)  # the option header (4 bytes) is already counted in this length

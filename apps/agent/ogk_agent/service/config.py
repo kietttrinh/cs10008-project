@@ -150,25 +150,64 @@ def load_config_lenient(path: Path) -> tuple[AgentConfig, str | None]:
 
     Owner: SV-Client · Task: T-064
     """
-    data = _read_data(path)
-    if data is None:
-        return AgentConfig(), None
+    raw = _read_bytes_limited(path)
+    return (AgentConfig(), None) if raw is None else parse_config_lenient(raw)
+
+
+def parse_config_lenient(raw: bytes) -> tuple[AgentConfig, str | None]:
+    """`load_config_lenient` for bytes that were already read, so the caller can read the file only once.
+
+    A file bigger than the loader's limit is `config_unreadable`, exactly as when it is read from a path.
+    If the file holds an unknown key that looks like a DoT setting (a typo such as `dot_modee`), the DoT keys are
+    NOT checked and NOT used: we cannot know what the parent meant, so the config is returned with the DoT
+    settings at their defaults and the code `config_unknown_key` (the caller then fails DNS closed). An error in the
+    DoT values can never replace that code.
+
+    Owner: SV-Client · Task: T-064
+    """
+    if len(raw) > _MAX_CONFIG_BYTES:
+        raise ConfigError("config_unreadable")
+    data = _parse_toml(raw)
     unknown = [key for key in data if key not in _ALLOWED_KEYS]
     if any(not is_dot_like_key(key) for key in unknown):
         raise ConfigError("config_unknown_key")  # an unknown key that is not a DoT spelling: a base error
-    dot_code: str | None = "config_unknown_key" if unknown else None  # a mistyped DoT key counts as a DoT error
+    base_keys = {key: value for key, value in data.items() if key in _ALLOWED_KEYS - _DOT_KEYS}
+    if unknown:
+        return _build_config(base_keys), "config_unknown_key"
     try:
-        return _build_config({key: value for key, value in data.items() if key in _ALLOWED_KEYS}), dot_code
+        return _build_config(data), None
     except ConfigError as exc:
         dot_code = exc.code
     # Validate the base keys alone: if they pass, the failure above belonged to the DoT keys.
-    base = _build_config({key: value for key, value in data.items() if key in _ALLOWED_KEYS - _DOT_KEYS})
-    return base, dot_code
+    return _build_config(base_keys), dot_code
 
 
 def is_dot_like_key(key: str) -> bool:
     """True for `dot_mode`, `DOT_MODE`, `dot-mode`, `Dot-Server`, `dot` ...: any spelling that starts with "dot"."""
-    return key.casefold().replace("-", "_").startswith("dot")
+    return key.casefold().startswith("dot")
+
+
+def normalize_host(host: str) -> str | None:
+    """The ASCII, lower-case form of a DNS host name, or None when it cannot be one.
+
+    Rules, shared by the config check and the NT6 exception so both agree on what a host name is:
+    - one trailing dot ("example.org.") is the same name without it and is removed; a second dot or any empty
+      label ("a..b", ".a") is not a name;
+    - a name with non-ASCII letters is converted to its ASCII (IDNA) form, "bücher.example" -> "xn--bcher-kva.example",
+      because that is the form that travels in DNS; a name that cannot be converted gives None.
+
+    Owner: SV-Client · Task: T-064
+    """
+    name = host[:-1] if host.endswith(".") else host
+    if not name or not all(name.split(".")):
+        return None
+    name = name.lower()
+    if name.isascii():
+        return name
+    try:
+        return name.encode("idna").decode("ascii")
+    except UnicodeError:
+        return None
 
 
 def _read_data(path: Path) -> dict[str, Any] | None:
@@ -251,6 +290,8 @@ def _validate_server_url(value: object, *, allow_insecure_dev: bool) -> str | No
         raise ConfigError("config_bad_value") from None
     if not host or parts.username is not None or parts.password is not None:
         raise ConfigError("config_bad_value")
+    if ":" not in host and normalize_host(host) is None:  # an IPv6 literal has colons and is left alone
+        raise ConfigError("config_bad_value")  # an empty label, a doubled trailing dot, a name IDNA cannot encode
     if port == 0 or parts.netloc.endswith(":"):
         raise ConfigError("config_bad_value")
     if value.startswith("https://"):

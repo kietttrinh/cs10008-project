@@ -1478,3 +1478,11 @@ async def test_t064_abort_all_blocks_a_connect_that_is_still_in_flight(
         assert type(info.value) is DotTransportError  # a refusal because of shutdown, not a failed connect
         assert opened[0].transport.is_closing()
         assert_nothing_open(up)
+
+
+@pytest.mark.parametrize(("cd", "rd"), [(1, 1), (0, 1), (1, 0), (0, 0)])
+def test_t064_dot_wire_query_keeps_the_clients_cd_and_rd_bits(cd: int, rd: int) -> None:
+    query = DNSRecord.question("a.example")
+    query.header.cd, query.header.rd = cd, rd
+    wire = dot_upstream._build_wire_query(query)
+    assert (wire.header.cd, wire.header.rd) == (cd, rd)  # "checking disabled" must reach the resolver

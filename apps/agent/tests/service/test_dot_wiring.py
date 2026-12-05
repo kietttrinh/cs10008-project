@@ -270,28 +270,89 @@ async def test_t064_unrelated_config_error_keeps_the_plain_upstream(tmp_path: Pa
 
 
 def test_t064_classifier_edge_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    classify = agent_module._config_may_hold_dot_settings
-    assert classify(tmp_path / "missing.toml") is False  # a missing file is not an error
+    load = agent_module._load_startup
+    assert load(tmp_path).dot_error is None  # a missing file is not an error
     path = tmp_path / "config.toml"
     path.write_bytes(b"# x\n" * 400_000)  # over 1 MiB: the end of the file is never looked at
-    assert classify(path) is True
+    assert load(tmp_path).dot_error == "config_unreadable"
     path.write_bytes(b'strategy = "bad"\n')
-    assert classify(path) is False
+    assert load(tmp_path).dot_error is None
 
     def refuse(*_args: Any, **_kwargs: Any) -> Any:
         raise PermissionError
 
     monkeypatch.setattr(Path, "open", refuse)
-    assert classify(path) is True  # cannot read it, cannot classify it: fail closed
+    assert load(tmp_path).dot_error == "config_unreadable"  # cannot read it, cannot classify it: fail closed
+
+
+@pytest.mark.parametrize("name", ["valid", "rejected_without_dot", "rejected_with_dot", "unreadable_folder"])
+async def test_t064_startup_reads_config_toml_exactly_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    """A file replaced between two reads must not mix versions: the NT6 host, the policy config and the DoT
+    decision all come from ONE read."""
+    path = tmp_path / "config.toml"
+    if name == "unreadable_folder":
+        path.mkdir()
+    else:
+        text = {
+            "valid": PROVISIONED + 'dot_mode = "opportunistic"\n',
+            "rejected_without_dot": b'strategy = "x\n',
+            "rejected_with_dot": b'dot_mode = "x\n',
+        }[name]
+        path.write_bytes(text if isinstance(text, bytes) else text.encode())
+    reads: list[str] = []
+    real_open = Path.open
+
+    def counting_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self.name == "config.toml":
+            reads.append(name)
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", counting_open)
+    build(tmp_path, None)
+    assert len(reads) == 1
+
+
+# Hidden settings in files that do not parse: the text itself is the only evidence.
+MORE_HIDDEN_DOT_CONFIGS: dict[str, bytes] = {
+    "table_header_with_unclosed_array": b'[dot]\nmode = ["strict"\n',
+    "quoted_key_then_a_truncated_line": b'"dot_mode" = "strict"\nstrategy = "oops\n',
+    "spaced_dotted_key_then_garbage": b'dot . mode = "strict"\nx = [\n',
+    "escaped_key_in_an_unparsable_file": b'"d\\u006ft_mode" = "strict"\nbroken = [\n',
+    "other_escape_in_a_quoted_key": b'"d\\x6ft_mode" = "strict"\nbroken = [\n',
+    "escaped_table_header": b'["d\\u006ft"]\nmode = "strict"\nbroken = [\n',
+    "dot_text_anywhere_in_an_unparsable_file": b'# the dotted setting\nstrategy = "x\n',
+}
+
+
+@pytest.mark.parametrize("name", sorted(MORE_HIDDEN_DOT_CONFIGS))
+async def test_t064_unparsable_file_with_dot_text_or_an_escaped_key_fails_closed(tmp_path: Path, name: str) -> None:
+    (tmp_path / "config.toml").write_bytes(MORE_HIDDEN_DOT_CONFIGS[name])
+    guard, _ = build(tmp_path, None)
+    assert isinstance(guard._pipeline.terminal, FailClosedUpstream)
+    assert [instance.calls for instance in SpyUdp.instances] == [0]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        b"strategy = [\n",  # malformed, and nothing in it looks like DoT
+        b'strategy = "a\\qb"\n',  # malformed escape, but it sits in a VALUE (after the "="), not in a key
+        b'# nothing to see\nlanguage = "x\n',
+    ],
+)
+async def test_t064_a_malformed_file_without_dot_text_keeps_the_plain_upstream(tmp_path: Path, text: bytes) -> None:
+    (tmp_path / "config.toml").write_bytes(text)
+    guard, _ = build(tmp_path, None)
+    assert guard._pipeline.terminal is SpyUdp.instances[-1]
 
 
 async def test_t064_policy_modules_keep_using_runtime_config_defaults(tmp_path: Path) -> None:
     (tmp_path / "config.toml").write_text(INVALID_DOT_CONFIGS["bad_mode"], encoding="utf-8")
-    config, _strategy = agent_module._runtime_config(tmp_path)
-    assert config.dot_mode == "off"  # the policy modules still get defaults, as before
-    settings, code = agent_module._dot_settings(tmp_path)
-    assert settings.dot_mode == "off"
-    assert code == "config_bad_value"
+    startup = agent_module._load_startup(tmp_path)
+    assert startup.config.dot_mode == "off"  # the policy modules still get defaults, as before
+    assert startup.dot_error == "config_bad_value"
 
 
 # ---------------------------------------------------------------- 3. live resolver changes
@@ -595,12 +656,11 @@ async def test_t064_a_bad_base_key_and_a_dot_key_fail_closed_with_defaults(tmp_p
 
 async def test_t064_runtime_config_and_dot_settings_agree_on_a_dot_only_error(tmp_path: Path) -> None:
     (tmp_path / "config.toml").write_text(PROVISIONED + 'dot_mode = "sometimes"\n', encoding="utf-8")
-    config, _strategy = agent_module._runtime_config(tmp_path)
-    assert (config.child_id, config.server_url) == (CHILD, "https://ogk.example.test")
-    assert config.dot_mode == "off"
-    settings, code = agent_module._dot_settings(tmp_path)
-    assert code == "config_bad_value"
-    assert settings.child_id == CHILD
+    startup = agent_module._load_startup(tmp_path)
+    assert (startup.config.child_id, startup.config.server_url) == (CHILD, "https://ogk.example.test")
+    assert startup.config.dot_mode == "off"
+    assert startup.dot_error == "config_bad_value"
+    assert startup.server_host == "ogk.example.test"  # one snapshot feeds the policy, the DoT choice and the host
 
 
 # ---------------------------------------------------------------- 7. a roam must not leave stale cached answers
@@ -657,7 +717,8 @@ def _server_config(url: str) -> str:
 async def test_t064_configured_server_host_is_exempt_even_with_an_empty_allowlist(tmp_path: Path) -> None:
     guard, _ = build(tmp_path, _server_config("https://Ogk-Server.example:8443/api/v1"))
     assert await _is_nt6(guard, "ogk-server.example")  # lower-cased hostname only: no port, no path
-    assert await _is_nt6(guard, "api.ogk-server.example")  # and its sub-domains, like every NT6 entry
+    assert not await _is_nt6(guard, "api.ogk-server.example")  # EXACT host only: a sub-domain is another name
+    assert not await _is_nt6(guard, "other.example")
     assert not await _is_nt6(guard, "ordinary.test")
 
 
@@ -705,3 +766,57 @@ async def test_t064_a_server_host_is_nt6_in_a_valid_strict_setup_too(tmp_path: P
     await guard._pipeline.run(DNSRecord.question("ogk-server.example"))
     await guard._pipeline.run(DNSRecord.question("ordinary.test"))
     assert paths == ["nt6", "ordinary"]  # strict mode gives only the server name the clear-text fallback path
+
+
+async def test_t064_the_server_host_exception_does_not_drop_a_block_on_its_parent_domain(tmp_path: Path) -> None:
+    from ogk_core.domain.domain_matcher import SuffixTrie
+
+    provision_keys(tmp_path)
+    text = f'child_id = "{CHILD}"\ndevice_id = "{DEVICE}"\nserver_url = "https://ogk.school.example"\n'
+    engine, guard = build_agent_parts(tmp_path, text + 'dot_mode = "opportunistic"\n')
+    # The policy parser drops every rule that covers an exempt name, also a block on a PARENT such as
+    # `school.example`. The server host must therefore stay out of what the parser receives.
+    assert "ogk.school.example" not in engine._exempt_domains
+    rules = SuffixTrie()
+    rules.add("school.example", {"verdict": "block", "category": "games", "set_by": "Parent"})
+    guard.apply_rules(rules)
+    guard.set_enforcing(True)
+
+    async def blocked(name: str) -> bool:
+        reply = await guard._pipeline.run(DNSRecord.question(name))
+        return [str(rr.rdata) for rr in reply.rr] == ["0.0.0.0"]
+
+    assert not await blocked("ogk.school.example")  # the server name is reachable at lookup time
+    assert await blocked("games.school.example")  # a sibling stays blocked
+    assert await blocked("x.ogk.school.example")  # and so does a sub-domain of the server name
+    assert await blocked("school.example")
+
+
+# ---------------------------------------------------------------- the 30 s adapter pass must not flush every time
+
+
+@pytest.mark.parametrize("config_text", [STRICT, INVALID_DOT_CONFIGS["bad_mode"]])
+async def test_t064_same_resolver_list_does_not_flush_the_cache_but_a_change_does(
+    tmp_path: Path, config_text: str
+) -> None:
+    guard, module = build(tmp_path, config_text)
+    generation = guard._cache.generation
+    module.upstream_setter([SERVER])  # the pass that runs every 30 s with the list it already has
+    module.upstream_setter([SERVER])
+    assert guard._cache.generation == generation  # answers stay cached
+    module.upstream_setter([OTHER_SERVER])
+    assert guard._cache.generation == generation + 1  # a real change flushes once
+    module.upstream_setter([OTHER_SERVER])
+    assert guard._cache.generation == generation + 1
+    module.upstream_setter([OTHER_SERVER, SERVER])  # a new address
+    module.upstream_setter([SERVER, OTHER_SERVER])  # the same set in another ORDER: the order decides who is asked
+    assert guard._cache.generation == generation + 3
+    await asyncio.sleep(0)
+
+
+async def test_t064_resolver_list_spelling_differences_do_not_count_as_a_change(tmp_path: Path) -> None:
+    guard, module = build(tmp_path, 'dot_mode = "opportunistic"\n', upstreams=["2001:db8::53"])
+    generation = guard._cache.generation
+    module.upstream_setter(["2001:DB8:0:0:0:0:0:53"])  # same address, written differently
+    module.upstream_setter(["2001:db8::53", "2001:db8::53"])  # a repeated entry
+    assert guard._cache.generation == generation

@@ -384,3 +384,54 @@ def test_t064_lenient_load_still_rejects_an_unknown_key_that_is_not_dot_like(tmp
     with pytest.raises(ConfigError) as info:
         load_config_lenient(_write(tmp_path, PROVISIONED + 'dot_modee = "strict"\nsurprise = 1\n'))
     assert info.value.code == "config_unknown_key"
+
+
+STRICT_TRIO = f'dot_mode = "strict"\ndot_server = "192.0.2.53"\ndot_pin_sha256 = ["{PIN_A_HEX}"]\n'
+
+
+@pytest.mark.parametrize(
+    "dot_text",
+    [
+        STRICT_TRIO,  # a valid trio next to a mistyped key: its values must NOT be returned
+        'dot_mode = "sometimes"\n',  # a bad DoT value must not replace the earlier "unknown key" code
+        'dot_mode = "strict"\n',
+    ],
+)
+def test_t064_lenient_load_with_an_unknown_dot_key_returns_dot_defaults_and_the_unknown_key_code(
+    tmp_path: Path, dot_text: str
+) -> None:
+    config, dot_error = load_config_lenient(_write(tmp_path, PROVISIONED + 'dot_modee = "x"\n' + dot_text))
+    assert dot_error == "config_unknown_key"
+    assert (config.child_id, config.server_url) == (GOOD_CHILD, "https://ogk.example.test")  # the base survives
+    assert (config.dot_mode, config.dot_server, config.dot_pins) == ("off", None, ())
+
+
+def test_t064_is_dot_like_key_spellings() -> None:
+    from ogk_agent.service.config import is_dot_like_key
+
+    for key in ("dot_mode", "DOT_MODE", "dot-mode", "Dot-Server", "dot", "DotMode"):
+        assert is_dot_like_key(key) is True
+    for key in ("device_id", "d-ot", "server_url", ""):
+        assert is_dot_like_key(key) is False
+
+
+# ---------------------------------------------------------------- server_url host: IDNA, empty labels, trailing dot
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://ogk.example..",  # a doubled trailing dot
+        "https://a..example",  # an empty label inside the name
+        "https://.example",  # an empty first label
+    ],
+)
+def test_t064_server_url_with_empty_labels_is_rejected(tmp_path: Path, url: str) -> None:
+    assert _bad_value_for(tmp_path, f'server_url = "{url}"\n').code == "config_bad_value"
+
+
+@pytest.mark.parametrize("url", ["https://ogk.example.", "https://bücher.example/api", "https://ogk.example:8443/x"])
+def test_t064_server_url_with_one_trailing_dot_or_an_international_name_is_accepted(tmp_path: Path, url: str) -> None:
+    path = tmp_path / "config.toml"
+    path.write_text(f'server_url = "{url}"\n', encoding="utf-8")
+    assert load_config(path).server_url == url  # the text is kept as the parent wrote it
