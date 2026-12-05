@@ -39,7 +39,7 @@ from devkit.dot_test_server import (
     make_server_context,
     serve,
 )
-from dnslib import EDNS0, QTYPE, RCODE, DNSLabel, DNSQuestion, DNSRecord, EDNSOption
+from dnslib import CLASS, EDNS0, QTYPE, RCODE, DNSLabel, DNSQuestion, DNSRecord, EDNSOption
 from ogk_agent.modules.dns_guard.dot_upstream import DotPinMismatchError, DotTransportError, DotUpstream
 
 HOST = "127.0.0.1"
@@ -464,8 +464,9 @@ def test_t064_udp_limit_is_always_512_whatever_edns_size_the_client_advertises(a
     assert small.header.tc == 0 and len(small.rr) == 2
 
 
-async def test_t064_udp_big_answer_over_the_wire_is_truncated(tmp_path: Path) -> None:
-    zone = _zone(tmp_path, "".join(f"big.lab.test 2001:db8::{i:x}\n" for i in range(1, 21)))
+async def test_t064_udp_big_answer_over_the_wire_is_truncated() -> None:
+    """Safety net only: the zone loader rejects such a zone, so it is built by hand here."""
+    zone = Zone({"big.lab.test": _many(20, 6)})
     running = await serve(zone, HOST, 0, 0, enable_dot=False)
     try:
         assert running.udp_port is not None
@@ -656,8 +657,8 @@ async def test_t064_dot_handler_drops_a_client_that_stops_reading(tmp_path: Path
     assert writer.written and writer.transport.aborted
 
 
-async def test_t064_dot_connection_of_a_client_that_never_reads_is_closed(tmp_path: Path) -> None:
-    zone = _zone(tmp_path, "".join(f"big.lab.test 2001:db8::{i:x}\n" for i in range(1, 21)))
+async def test_t064_dot_connection_of_a_client_that_never_reads_is_closed() -> None:
+    zone = Zone({"big.lab.test": _many(20, 6)})  # built by hand: the zone loader would reject 20 AAAA records
     running = await serve(zone, HOST, 0, 0, enable_udp=False, dot_idle_seconds=0.5)
     try:
         assert running.dot_port is not None
@@ -758,3 +759,144 @@ def test_t064_main_does_not_print_a_rejected_zone_name(tmp_path: Path, capsys: p
     assert main(["--listen", HOST, "--zone-file", str(bad)]) == 2
     captured = capsys.readouterr()
     assert "realshop" not in captured.out + captured.err and "line 1" in captured.err
+
+
+# ---------------------------------------------------------------------------------------------- zone must fit 512 bytes
+
+_NOT_FITTING = re.compile(r"zone file line (\d+): the answers for this name do not fit in a 512-byte UDP reply")
+
+
+def _aaaa_lines(name: str, count: int) -> str:
+    return "".join(f"{name} 2001:db8::{i:x}\n" for i in range(1, count + 1))
+
+
+def test_t064_zone_rejects_a_name_whose_answers_would_not_fit_a_512_byte_udp_reply(tmp_path: Path) -> None:
+    """The lab has no TCP/53 listener, so a truncated UDP reply could never be completed: reject such a zone."""
+    with pytest.raises(ZoneError) as err:
+        _zone(tmp_path, _aaaa_lines("big.lab.test", 20))
+    match = _NOT_FITTING.fullmatch(str(err.value))
+    assert match is not None
+    first_bad = int(match.group(1))
+    zone = _zone(tmp_path, _aaaa_lines("big.lab.test", first_bad - 1))  # one record fewer is accepted
+    # ... and that accepted answer really fits, even when the client sent an OPT record (the reply then has one too)
+    request = _edns_query("big.lab.test", "AAAA", 4096)
+    reply = build_answer(zone, request, udp=True)
+    assert reply.header.tc == 0 and len(reply.rr) == first_bad - 1 and len(reply.pack()) <= 512
+
+
+def test_t064_zone_size_check_uses_the_real_reply_so_a_long_name_allows_fewer_records(tmp_path: Path) -> None:
+    long_name = ".".join(["a" * 61] * 3 + ["test"])
+    short = _zone(tmp_path, _aaaa_lines("big.lab.test", 16))
+    assert len(short.records["big.lab.test"]) == 16  # 16 fit for a short name ...
+    with pytest.raises(ZoneError, match="do not fit in a 512-byte UDP reply"):
+        _zone(tmp_path, _aaaa_lines("big.lab.test", 17))  # ... 17 do not (the reply may also carry an OPT record)
+    assert len(_zone(tmp_path, _aaaa_lines(long_name, 10)).records[long_name]) == 10
+    with pytest.raises(ZoneError, match="do not fit in a 512-byte UDP reply"):
+        _zone(tmp_path, _aaaa_lines(long_name, 11))  # the long name is repeated in the question and costs bytes
+
+
+def test_t064_zone_size_message_names_the_line_and_never_the_name(tmp_path: Path) -> None:
+    with pytest.raises(ZoneError) as err:
+        _zone(tmp_path, _aaaa_lines("secretlab.lab.test", 20))
+    assert "secretlab" not in str(err.value) and _NOT_FITTING.fullmatch(str(err.value))
+
+
+# ---------------------------------------------------------------------------------------------- minimal EDNS
+
+
+@pytest.mark.parametrize("name", ["www.lab.test", "only4.lab.example", "nope.lab.test", "www.example.com"])
+def test_t064_reply_carries_an_opt_record_when_the_request_did(tmp_path: Path, name: str) -> None:
+    """Found, NODATA (only4 asked as AAAA below), NXDOMAIN and REFUSED all answer EDNS with EDNS."""
+    qtype = "AAAA" if name.startswith("only4") else "A"
+    reply = DNSRecord.parse(build_answer(_zone(tmp_path), _edns_query(name, qtype, 4096), udp=True).pack())
+    opts = [rr for rr in reply.ar if rr.rtype == QTYPE.OPT]
+    assert len(opts) == 1
+    opt = opts[0]
+    assert opt.rclass == 512  # the UDP size this server advertises: it answers at most 512 bytes
+    assert opt.ttl == 0 and opt.rdata == []  # extended rcode 0, version 0, DO bit off, no options
+
+
+def test_t064_reply_has_no_opt_record_when_the_request_had_none(tmp_path: Path) -> None:
+    for name in ("www.lab.test", "nope.lab.test", "www.example.com"):
+        reply = build_answer(_zone(tmp_path), DNSRecord.question(name), udp=True)
+        assert reply.ar == []
+
+
+async def test_t064_edns_query_gets_an_opt_reply_over_udp_and_dot(server: RunningServers) -> None:
+    assert server.udp_port is not None and server.dot_port is not None
+    query = _edns_query("www.lab.test", "A", 1232)
+    reply = DNSRecord.parse(await asyncio.to_thread(lambda: query.send(HOST, server.udp_port or 0, timeout=2)))
+    assert [rr.rclass for rr in reply.ar if rr.rtype == QTYPE.OPT] == [512]
+    assert [str(rr.rdata) for rr in reply.rr] == ["192.0.2.10"]
+    plain = await asyncio.to_thread(_ask_udp, server.udp_port, "www.lab.test")
+    assert plain.ar == []
+    upstream = _upstream(server)
+    try:
+        over_dot = await upstream.query_server(HOST, server.dot_port, _edns_query("www.lab.test", "A", 1232))
+    finally:
+        await upstream.aclose()
+    assert [rr.rclass for rr in over_dot.ar if rr.rtype == QTYPE.OPT] == [512]
+
+
+def test_t064_truncated_reply_keeps_its_opt_record() -> None:
+    zone = Zone({"big.lab.test": _many(20, 6)})  # safety-net path: built by hand
+    reply = build_answer(zone, _edns_query("big.lab.test", "AAAA", 4096), udp=True)
+    assert reply.header.tc == 1 and not reply.rr
+    assert len([rr for rr in reply.ar if rr.rtype == QTYPE.OPT]) == 1
+
+
+# ---------------------------------------------------------------------------------------------- honest authority
+
+
+def test_t064_an_empty_non_terminal_is_nodata_not_nxdomain(tmp_path: Path) -> None:
+    zone = _zone(tmp_path, "leaf.branch.test 192.0.2.1\n")
+    ancestor = build_answer(zone, DNSRecord.question("branch.test"))
+    assert ancestor.header.rcode == RCODE.NOERROR and not ancestor.rr
+    assert _flags(ancestor) == (1, 0)
+    assert build_answer(zone, DNSRecord.question("branch.test", "AAAA")).header.rcode == RCODE.NOERROR
+    missing = build_answer(zone, DNSRecord.question("other.branch.test"))  # a sibling that does not exist
+    assert missing.header.rcode == RCODE.NXDOMAIN
+    assert build_answer(zone, DNSRecord.question("deeper.leaf.branch.test")).header.rcode == RCODE.NXDOMAIN
+    assert build_answer(zone, DNSRecord.question("leaf.branch.test")).rr  # the real name still answers
+
+
+async def test_t064_an_empty_non_terminal_is_not_logged_by_name(capsys: pytest.CaptureFixture[str]) -> None:
+    running = await serve(Zone({"leaf.branch.test": ("192.0.2.1",)}), HOST, 0, 0, enable_dot=False)
+    try:
+        assert running.udp_port is not None
+        capsys.readouterr()
+        reply = await asyncio.to_thread(_ask_udp, running.udp_port, "branch.test")
+    finally:
+        await running.aclose()
+    assert reply.header.rcode == RCODE.NOERROR and not reply.rr
+    assert [x for x in capsys.readouterr().out.splitlines() if x.startswith("QUERY")] == ["QUERY udp <unmatched> A"]
+
+
+@pytest.mark.parametrize("qclass", [CLASS.CH, CLASS.CS, 255])
+def test_t064_a_query_that_is_not_class_in_is_refused_without_authority(tmp_path: Path, qclass: int) -> None:
+    query = DNSRecord(q=DNSQuestion("www.lab.test", QTYPE.A, qclass))
+    reply = build_answer(_zone(tmp_path), query)
+    assert reply.header.rcode == RCODE.REFUSED and not reply.rr
+    assert _flags(reply) == (0, 0)
+
+
+# ---------------------------------------------------------------------------------------------- zone name messages
+
+
+def test_t064_zone_name_error_texts_tell_a_wrong_suffix_from_a_bad_label(tmp_path: Path) -> None:
+    suffix = "zone file line 2: name is not under .test, .example or .invalid"
+    label = "zone file line 2: name has an invalid label or is too long"
+    too_long = ".".join(["a" * 60] * 5 + ["test"])  # more than 253 characters in total
+    cases = {
+        "realshop-lab.com": suffix,
+        "test": suffix,
+        "realshop$lab.test": label,  # a character a hostname label cannot have
+        "realshop..lab.test": label,  # an empty label
+        "-".join(["x"] * 40) + "-" * 30 + ".test": label,  # one label longer than 63 characters
+        too_long: label,
+    }
+    for name, expected in cases.items():
+        with pytest.raises(ZoneError) as err:
+            _zone(tmp_path, f"ok.lab.test 192.0.2.1\n{name} 192.0.2.2\n")
+        assert str(err.value) == expected, name
+        assert "realshop" not in str(err.value)

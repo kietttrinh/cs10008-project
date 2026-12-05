@@ -7,6 +7,8 @@ a DEVELOPER tool, not part of the installer. It answers only the names in a zone
   never be real sites), so test data cannot contain a real domain;
 - a question for any other name is answered REFUSED and its name is never printed, so a lab machine that
   receives stray traffic cannot collect real browsing history in its log;
+- the zone loader also rejects a name whose answers would not fit one 512-byte UDP reply: the lab has no TCP/53
+  listener, so a client that got a truncated reply could never complete the query;
 - it refuses to listen on a wildcard address (`0.0.0.0` / `::`) unless `--allow-wildcard` is given.
 
 What it prints (the lab reads these lines). Nothing is printed until every listener has bound successfully,
@@ -49,7 +51,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, PublicFormat
 from cryptography.x509.oid import NameOID
-from dnslib import AAAA, QTYPE, RCODE, RR, A, DNSHeader, DNSQuestion, DNSRecord
+from dnslib import AAAA, CLASS, EDNS0, QTYPE, RCODE, RR, A, DNSHeader, DNSQuestion, DNSRecord
 
 # Names under these suffixes can never belong to a real site (RFC 2606 / RFC 6761).
 _ALLOWED_SUFFIXES = (".test", ".example", ".invalid")
@@ -57,7 +59,9 @@ _RESERVED_LABELS = frozenset(suffix[1:].encode("ascii") for suffix in _ALLOWED_S
 _LABEL_RE = re.compile(r"[a-z0-9_-]{1,63}")
 _MAX_NAME = 253
 _MAX_RECORDS_PER_NAME = 20  # keeps every reply small enough for one UDP datagram in the common case
-_UDP_SIZE = 512  # the classic DNS limit; always used, because no EDNS size is ever negotiated
+# This server answers at most 512 bytes over UDP and says so in its OPT record. EDNS only ADVERTISES a size
+# (each side tells the other what it can receive); nothing is negotiated, and the client's size is ignored.
+_UDP_SIZE = 512
 _DOT_MAX_REPLY = 65535  # a DoT frame has a 2-byte length prefix
 _TTL = 30  # seconds: short, so a lab change shows up quickly
 _HEADER_SIZE = 12  # a DNS message is never shorter than its fixed header
@@ -85,10 +89,14 @@ class Zone:
     records: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     def lookup(self, name: str, qtype: int) -> list[str] | None:
-        """Addresses of the asked type, `[]` when the name exists but has none (NODATA), None when unknown."""
+        """Addresses of the asked type, `[]` when the name exists but has none (NODATA), None when unknown.
+
+        A name that only exists as the parent of a zone name (an "empty non-terminal", such as `branch.test`
+        when the zone has `leaf.branch.test`) exists too: asking for it is NODATA, not NXDOMAIN.
+        """
         addresses = self.records.get(name)
         if addresses is None:
-            return None
+            return [] if any(other.endswith("." + name) for other in self.records) else None
         version = {QTYPE.A: 4, QTYPE.AAAA: 6}.get(qtype)
         return [a for a in addresses if ipaddress.ip_address(a).version == version]
 
@@ -100,12 +108,12 @@ def _normalize(name: str) -> str:
 def _check_name(name: str, lineno: int) -> str:
     """Return the normalized name or refuse it. Real domains must never end up in lab data."""
     clean = _normalize(name)
-    suffix_ok = any(clean.endswith(s) and len(clean) > len(s) for s in _ALLOWED_SUFFIXES)
-    labels_ok = len(clean) <= _MAX_NAME and all(_LABEL_RE.fullmatch(label) for label in clean.split("."))
-    if not (suffix_ok and labels_ok):
-        # A fixed reason, never the name itself: a real domain pasted by mistake must not be echoed into logs.
+    # The messages are fixed texts, never the name itself: a real domain pasted by mistake must not be echoed.
+    if not any(clean.endswith(s) and len(clean) > len(s) for s in _ALLOWED_SUFFIXES):
         allowed = ", ".join(_ALLOWED_SUFFIXES[:-1]) + " or " + _ALLOWED_SUFFIXES[-1]
         raise ZoneError(f"zone file line {lineno}: name is not under {allowed}")
+    if len(clean) > _MAX_NAME or not all(_LABEL_RE.fullmatch(label) for label in clean.split(".")):
+        raise ZoneError(f"zone file line {lineno}: name has an invalid label or is too long")
     return clean
 
 
@@ -151,6 +159,10 @@ def load_zone(path: Path) -> Zone:
                 f"zone file line {lineno}: more than {_MAX_RECORDS_PER_NAME} records for one name, "
                 "which would not fit a small DNS reply"
             )
+        if not _answers_fit_udp(parsed[0], addresses):
+            raise ZoneError(
+                f"zone file line {lineno}: the answers for this name do not fit in a {_UDP_SIZE}-byte UDP reply"
+            )
     if not records:
         raise ZoneError(f"zone file {path} has no records")
     return Zone({name: tuple(addresses) for name, addresses in records.items()})
@@ -172,10 +184,10 @@ def _zone_key(labels: tuple[bytes, ...]) -> str | None:
 
 
 def _fit_reply(reply: DNSRecord, udp: bool) -> DNSRecord:
-    """Make the reply fit its transport: UDP gets TC (the client retries over TCP), DoT gets SERVFAIL.
+    """Safety net: UDP gets TC and no answers when the reply exceeds 512 bytes, DoT gets SERVFAIL above 65535.
 
-    The UDP limit is always the classic 512 bytes: this server sends no OPT record back, so it never
-    negotiates a larger EDNS size, and the client's advertised size is ignored.
+    The zone loader already rejects zones that need this. TC would normally make the client retry over TCP,
+    but the lab has no TCP/53 listener, which is exactly why such zones are rejected up front.
     """
     size = len(reply.pack())
     if udp and size > _UDP_SIZE:
@@ -187,21 +199,28 @@ def _fit_reply(reply: DNSRecord, udp: bool) -> DNSRecord:
     return reply
 
 
-def build_answer(zone: Zone, request: DNSRecord, *, udp: bool = False) -> DNSRecord:
-    """The reply for one parsed query: REFUSED outside the reserved suffixes, else NXDOMAIN, NODATA or addresses.
+def _answers_fit_udp(name: str, addresses: Sequence[str]) -> bool:
+    """Would the real reply for this name, for either address type, fit one 512-byte datagram?
 
-    Only names under `.test`, `.example` or `.invalid` are answered, compared label by label on the wire labels.
-    The client's EDNS0 option (for example padding) is ignored and no OPT record is added to the reply,
-    which a client is allowed to treat as "this server does not do EDNS". AA is 1 only for reserved names,
-    RA is always 0.
+    The check builds the actual reply (as if the client had sent an OPT record, which makes the reply a little
+    bigger) instead of estimating, so a long name, which is repeated in the question, is counted correctly.
     """
-    if len(request.questions) != 1:
-        return DNSRecord(DNSHeader(id=request.header.id, qr=1, rcode=RCODE.FORMERR))
+    zone = Zone({name: tuple(addresses)})
+    for qtype in ("A", "AAAA"):
+        query = DNSRecord.question(name, qtype)
+        query.add_ar(EDNS0(udp_len=_UDP_SIZE))
+        if len(build_answer(zone, query).pack()) > _UDP_SIZE:  # udp=False: nothing is cut, so the true size shows
+            return False
+    return True
+
+
+def _lookup_reply(zone: Zone, request: DNSRecord) -> DNSRecord:
+    """The reply without EDNS and size handling: REFUSED, NXDOMAIN, NODATA or the addresses."""
     reply = request.reply()
     reply.header.aa, reply.header.ra = 0, 0  # set explicitly: this server never recurses (RA=0)
     labels = _wire_labels(request.q)
-    if not labels or labels[-1] not in _RESERVED_LABELS:
-        reply.header.rcode = RCODE.REFUSED  # not our zone: not authoritative (AA=0)
+    if request.q.qclass != CLASS.IN or not labels or labels[-1] not in _RESERVED_LABELS:
+        reply.header.rcode = RCODE.REFUSED  # not our class or zone: not authoritative (AA=0)
         return reply
     reply.header.aa = 1  # the reserved names are ours: answers, NODATA and NXDOMAIN are authoritative
     key = _zone_key(labels)
@@ -212,6 +231,23 @@ def build_answer(zone: Zone, request: DNSRecord, *, udp: bool = False) -> DNSRec
     for address in addresses:
         rdata = AAAA(address) if request.q.qtype == QTYPE.AAAA else A(address)
         reply.add_answer(RR(request.q.qname, request.q.qtype, ttl=_TTL, rdata=rdata))
+    return reply
+
+
+def build_answer(zone: Zone, request: DNSRecord, *, udp: bool = False) -> DNSRecord:
+    """The reply for one parsed query: REFUSED outside the reserved suffixes, else NXDOMAIN, NODATA or addresses.
+
+    Only class IN names under `.test`, `.example` or `.invalid` are answered, compared label by label on the wire
+    labels. EDNS is minimal: if the request carries an OPT record, the reply carries one too, advertising the
+    512-byte size this server answers with, no options and no DO bit. The client's own size and options
+    (for example padding) are ignored. AA is 1 only for reserved names, RA is always 0.
+    """
+    if len(request.questions) != 1:
+        reply = DNSRecord(DNSHeader(id=request.header.id, qr=1, rcode=RCODE.FORMERR))
+    else:
+        reply = _lookup_reply(zone, request)
+    if any(extra.rtype == QTYPE.OPT for extra in request.ar):
+        reply.add_ar(EDNS0(udp_len=_UDP_SIZE))  # answer EDNS with EDNS (RFC 6891), counted in the size check
     return _fit_reply(reply, udp)
 
 
