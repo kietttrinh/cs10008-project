@@ -118,7 +118,9 @@ Use a disposable test VM: the commands add Windows Firewall rules and machine-wi
    Get-NetFirewallRule -DisplayName "OGK*"
    ```
 
-   If `doh-apply` prints `doh_apply_failed`, run `doh-restore` before trying again.
+   If `doh-apply` prints `doh_apply_failed`, run `doh-apply` again: it builds the new rule set next to the old one, checks it and only then removes the old one, so a failure never removes protection. Do not run `doh-restore` after a failed apply; it removes all hardening and is only for switching the protections off. `doh_apply_busy` means another `doh-apply` or `doh-restore` is running.
+
+   T-083 checks on the VM (Administrator): the rules of one apply share the group `OGK-hard-<id>` (`Get-NetFirewallRule -PolicyStore PersistentStore | Where-Object Group -like "OGK-hard-*"`); after a second `doh-apply` only one such group is left. Read back one rule and confirm the program path and remote address spelling match the plan: `Get-NetFirewallRule -Group "OGK-hard-*" | Get-NetFirewallApplicationFilter`, `... | Get-NetFirewallAddressFilter`. Create an unrelated rule and a legacy `OGK block DoH legacy` rule without a group, run `doh-apply`, and confirm only the unrelated rule and the new group remain. Kill `doh-apply` once while it is adding rules and once while it is removing the old rules, run it again after each kill, and probe a fresh TCP and UDP connection to a blocked port throughout: the old protection must hold until the new set is enabled. Run two `doh-apply` windows at once: the second prints `doh_apply_busy`.
 
 7. Stop the agent with Ctrl+C, then give the adapters their DNS settings back with `.\.venv\Scripts\python.exe -I -m ogk_agent.service dns-restore`. For a VM with the service installed, use `sc.exe sdshow OGKService` and `icacls "$env:ProgramData\OGK"` to confirm that the Standard child account has neither service stop rights nor write access to the data folder.
 

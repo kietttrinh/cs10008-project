@@ -64,3 +64,4 @@
 | T-061 | — | 7 | Server | Pen-test nội bộ S1–S12, backup, đo độ trễ (`latency_probe.py`) | all |
 | T-062 | — | 7 | UI | Chạy toàn bộ test plan, ảnh VI/EN 360 px, dàn dựng và quay video demo D1–D5 | all |
 | T-063 | F1.7 | 7 | Server+UI | (Có thì tốt) Thưởng giờ theo nhiệm vụ | T-044 |
+| T-083 | F2.6 | 7 | Client | `apply()` của tường lửa an toàn khi lỗi giữa chừng: dựng thế hệ luật mới (tắt), kiểm từng trường, bật rồi mới gỡ bộ cũ, khoá một người ghi | T-081 |
