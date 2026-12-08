@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: ce28189527ed8c088ce7ab560e3eb3807be5495f2fc59cb5ca95da7756244b8b — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: 5864391980bfdf8c48d47034a1f2fb924b6cc5b89f9553ce861cb07f07fc8ff2 — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -470,8 +470,8 @@ Prefix `/api/v1`. Errors follow **RFC 9457 Problem Details** (`application/probl
 | POST | `/auth/login` | Parent | Log in (+TOTP) → set session cookie | 200 / 401 / 423 (locked) / 429 |
 | POST | `/auth/logout` | Parent | Destroy the session server-side | 204 |
 | POST | `/enroll-codes` | Parent | Create an 8-character code (Crockford Base32), valid 10 minutes | 201 |
-| POST | `/enroll` | Agent | Exchange the code for `device_id` + tokens | 201 / 410 (expired) / 409 (already used) |
-| POST | `/token/refresh` | Agent | Rotate the refresh token (reuse detected → revoke the whole family) | 200 / 401 |
+| POST | `/enroll` | Agent | Exchange the code for `device_id` + tokens + the policy-signing public key (`server_pubkey`, `kid`) + `server_time` | 201 / 404 (unknown code) / 409 (already used) / 410 (expired) / 422 / 429 (5/min/IP, `Retry-After`) |
+| POST | `/token/refresh` | Agent | Rotate the refresh token (reuse detected → revoke the whole family + the device); every token failure = 401 `invalid_refresh` | 200 / 401 / 422 |
 | POST | `/heartbeat` | Agent | Status + `policy_version` → `latest_version`, `pending_commands`, `server_time` | 200 |
 | GET | `/policy` | Agent | Signed policy; supports `If-None-Match` | 200 / 304 |
 | POST | `/events:batch` | Agent | ≤ 500 events, gzip; returns the list of accepted `eid`s | 200 / 413 / 422 |
@@ -553,7 +553,7 @@ The agent checks: valid signature, its own `device_id`, `not_after` not passed (
 
 1. The parent creates a code: the server generates 40 random bits (`secrets`) → 8 Crockford Base32 characters (no 0/O, 1/I confusion), stores the **hash** of the code, valid 10 minutes, single use.
 2. Agent on first run: generates the device's Ed25519 key pair (private key protected by DPAPI machine scope), sends `{code, fingerprint_hash, agent_pubkey}`. Fingerprint = `SHA256(MachineGuid || install_salt)` — the raw MAC/serial is never sent (NT2).
-3. Server: checks the code (constant-time comparison), rate limit 5/minute/IP, creates the `device`, returns `device_id`, `access` (15 minutes), `refresh` (30 days, rotating), the current policy, and the server public key. Records the audit entry `consent_recorded`.
+3. Server: looks the code up by `SHA256(code)` (the plain code is never compared, so response times reveal nothing about it — this meets the "constant-time comparison" requirement, see spec T-011 §5), rate limit 5/minute/IP, creates the `device` (reinstall on the same machine → the old device is revoked, whichever family it belongs to: rare and accepted, see spec T-011 §8), returns `device_id`, `child_id`, `access` (15 minutes), `refresh` (30 days, rotating), the **policy-signing** public key + `kid` (pinned by the agent), and `server_time`. The policy is fetched right after with `GET /policy`. Records the audit entry `consent_recorded` (the consenting actor is the child's parent; who issued the code is recorded only from T-050). Every error is problem+json with a stable `code` (`enroll_code_not_found` / `enroll_code_used` / `enroll_code_expired` / `rate_limited`).
 
 ### 7.2 60 s heartbeat and policy sync
 
@@ -607,7 +607,7 @@ The agent **actively** opens a WSS connection to the server and keeps it open (t
 
 ## 9. Configuration, logging and observability
 
-- **Configuration:** the agent reads `config.toml` with the standard-library `tomllib` and has no environment override, because a SYSTEM service has no safe environment path. The server uses `pydantic-settings`, sources: environment variables > `config.toml`. Server secrets (`OGK_SIGNING_KEY`, `OGK_DATA_KEY`) only via env/secret file with mode 600.
+- **Configuration:** the agent reads `config.toml` with the standard-library `tomllib` and has no environment override, because a SYSTEM service has no safe environment path. The server uses `pydantic-settings`, sources: environment variables > `config.toml`. Server secrets only via files with mode 600, never committed: **two separate Ed25519 keys** — `OGK_TOKEN_KEY_FILE` + `OGK_TOKEN_KID` (signs access tokens, server-only) and `OGK_POLICY_KEY_FILE` + `OGK_POLICY_KID` (signs policies/commands, its public key is pinned by agents) — the server refuses to start if both are the same key or share a `kid`; plus `OGK_DATA_KEY` (AES-GCM, T-051).
 - **Logging:** structlog JSON; a `redact_pii` processor removes every key outside the allowlist; agent logs in `C:\ProgramData\OGK\logs` (rotating 5 × 2 MB). The agent's `drop_private_keys` processor keeps only keys of a fixed allowlist (`ALLOWED_KEYS` in `service/logging_setup.py`); a test fails if a log call uses a key outside the list.
 - **Metrics:** `/metrics` endpoint (Prometheus text, localhost only) — number of WS connections, command latency, average outbox size.
-- **Health:** `/healthz` (alive), `/readyz` (DB ok, signing key loaded).
+- **Health:** `/healthz` (alive), `/readyz` (signing keys loaded, the DB answers and its schema is at the Alembic head the code expects — 503 until `alembic upgrade head` has run).

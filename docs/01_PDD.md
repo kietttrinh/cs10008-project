@@ -161,7 +161,9 @@ sequenceDiagram
     S-->>D: code = "K7QM-2XPA" (hạn 10 phút, 1 lần)
     P->>A: Chạy bộ cài (quyền Admin), nhập mã
     A->>S: POST /api/v1/enroll {code, fingerprint, agent_pubkey}
-    S-->>A: {device_id, access_token, refresh_token, policy, server_pubkey}
+    S-->>A: {device_id, child_id, access_token, refresh_token, server_pubkey, kid, server_time}
+    A->>S: GET /api/v1/policy
+    S-->>A: policy (đã ký)
     A->>C: Toast: "OGK đã bật. Bố mẹ đã đặt 90 phút/ngày. Bấm để xem luật."
     S->>S: audit: "consent_recorded" (ai, IP, lúc nào)
 ```

@@ -62,3 +62,9 @@ forbidden_modules = ["ogk_agent", "ogk_server", "fastapi", "sqlalchemy", "httpx"
 name = "Agent và server không import lẫn nhau"
 type = "independence"
 modules = ["ogk_agent", "ogk_server"]
+
+[[tool.importlinter.contracts]]
+name = "Use case server chỉ phụ thuộc port, không phụ thuộc adapter (02 §3)"
+type = "forbidden"
+source_modules = ["ogk_server.application"]
+forbidden_modules = ["ogk_server.infra", "ogk_server.api", "ogk_server.web", "sqlalchemy", "fastapi"]

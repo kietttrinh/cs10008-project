@@ -1,4 +1,4 @@
-<!-- source: docs/01_PDD.md sha256: 67a1f94be58de0a47629c222fbc8e095d0c9da7002908e422c1fde3a3793b51d — update this file whenever the source changes -->
+<!-- source: docs/01_PDD.md sha256: c45320631553508e811fbbf4c39853f3f597adee5fa22a61b461c87f28474fb1 — update this file whenever the source changes -->
 # 01 — Product Design Document (PDD)
 
 **Product:** OGK (Oversight-Guided Kids) — an application that helps manage children's computer use
@@ -162,7 +162,9 @@ sequenceDiagram
     S-->>D: code = "K7QM-2XPA" (valid 10 minutes, single use)
     P->>A: Run the installer (Admin rights), enter the code
     A->>S: POST /api/v1/enroll {code, fingerprint, agent_pubkey}
-    S-->>A: {device_id, access_token, refresh_token, policy, server_pubkey}
+    S-->>A: {device_id, child_id, access_token, refresh_token, server_pubkey, kid, server_time}
+    A->>S: GET /api/v1/policy
+    S-->>A: policy (signed)
     A->>C: Toast: "OGK is on. Your parents set 90 minutes/day. Click to see the rules."
     S->>S: audit: "consent_recorded" (who, IP, when)
 ```

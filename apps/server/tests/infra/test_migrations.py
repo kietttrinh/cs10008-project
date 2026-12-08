@@ -15,6 +15,7 @@ from alembic.autogenerate import compare_metadata
 from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
+from ogk_server.infra.db import SCHEMA_REVISION
 from ogk_server.infra.models import Base
 from sqlalchemy import Engine, create_engine, inspect, text
 
@@ -103,3 +104,8 @@ def test_migration_renders_valid_postgresql(monkeypatch: pytest.MonkeyPatch) -> 
     assert "used BOOLEAN DEFAULT false NOT NULL" in sql  # not "DEFAULT 0" (rejected by PostgreSQL)
     assert "JSONB" in sql
     assert "WHERE status = 'active'" in sql  # partial unique index on device
+
+
+def test_the_app_expects_the_current_head(alembic_cfg: Config) -> None:
+    """``/readyz`` compares the database with ``SCHEMA_REVISION``: bump it with every new migration."""
+    assert ScriptDirectory.from_config(alembic_cfg).get_current_head() == SCHEMA_REVISION
