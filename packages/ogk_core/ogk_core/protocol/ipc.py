@@ -104,7 +104,7 @@ class RulesSummary(_Msg):
 
 
 class AuditItemView(_Msg):
-    ts: str = Field(max_length=64)
+    ts: AwareDatetime
     actor_display: str = Field(max_length=64)
     action_code: str = Field(max_length=64)
     target: str = Field(default="", max_length=253)
@@ -140,7 +140,7 @@ class ChildRequest(_Msg):
     type: Literal["child_request"] = "child_request"
     kind: Literal["more_time", "wrong_block"]
     subject: str = Field(default="", max_length=253)
-    minutes: int = Field(default=0, ge=0, le=240)
+    minutes: int = Field(default=0, ge=0, le=120)
     reason: RequestReason | None = None
 
     @model_validator(mode="after")

@@ -74,6 +74,14 @@ def test_rules_changes_and_query_roundtrip():
     with pytest.raises(ValidationError):
         ipc.ChildRequest(kind="wrong_block", subject="example.test", reason="homework")
     with pytest.raises(ValidationError):
+        ipc.ChildRequest(kind="more_time", minutes=121, reason="homework")
+    with pytest.raises(ValidationError):
+        ipc.AuditItemView(
+            ts="2026-10-27T19:42:00",  # missing timezone
+            actor_display="Mẹ",
+            action_code="policy.quota_updated",
+        )
+    with pytest.raises(ValidationError):
         ipc.RulesSummary(
             quota_weekday_min=90,
             quota_weekend_min=150,
