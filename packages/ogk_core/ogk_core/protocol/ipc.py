@@ -79,7 +79,7 @@ class TodayReport(_Msg):
 class RequestUpdate(_Msg):
     type: Literal["request_update"] = "request_update"
     request_id: str = Field(max_length=64)
-    status: Literal["pending", "approved", "denied"]
+    status: Literal["pending", "approved", "rejected"]
     kind: Literal["more_time", "wrong_block"] | None = None
     subject: str = Field(default="", max_length=253)
     minutes: int | None = None

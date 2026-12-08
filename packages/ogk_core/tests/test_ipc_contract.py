@@ -62,7 +62,8 @@ def test_rules_changes_and_query_roundtrip():
     upd = ipc.RequestUpdate(
         request_id="r1", status="approved", kind="wrong_block", subject="thuvien.example.edu.vn", minutes=None
     )
-    for s2t in (rules, changes, upd):
+    upd_rej = ipc.RequestUpdate(request_id="r2", status="rejected", kind="more_time", minutes=15)
+    for s2t in (rules, changes, upd, upd_rej):
         assert ipc.parse_from_service(ipc.frame(s2t)[4:]) == s2t
 
     t2s = ipc.QueryView(view="rules")
