@@ -26,6 +26,8 @@ CADDY = frozenset({IPv4Address("127.0.0.1"), IPv6Address("::1")})
         ("127.0.0.1", "not-an-ip", "127.0.0.1"),  # unreadable: fall back to the peer
         ("127.0.0.1", "", "127.0.0.1"),
         (None, None, "unknown"),
+        ("not-an-ip-3", None, "unknown"),  # Uvicorn --proxy-headers passed on garbage from XFF as the peer
+        ("testclient", "203.0.113.7", "unknown"),
     ],
 )
 def test_f4_5_real_client_ip(peer: str | None, xff: str | None, expected: str) -> None:

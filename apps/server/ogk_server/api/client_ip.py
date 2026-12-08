@@ -30,12 +30,16 @@ def _parse(text: str) -> IPAddress | None:
 
 
 def real_client_ip(peer: str | None, x_forwarded_for: str | None, trusted_proxies: Collection[IPAddress]) -> str:
-    """The address to rate-limit and audit; ``"unknown"`` if there is no peer at all."""
-    if peer is None:
-        return "unknown"
-    peer_ip = _parse(peer)
+    """The address to rate-limit and audit; ``"unknown"`` if there is no usable peer address.
+
+    A peer that is not an address happens behind Uvicorn's ``--proxy-headers`` (on by default):
+    it copies the right-most untrusted ``X-Forwarded-For`` entry, even garbage, into the peer.
+    Returning it would let a client pick a fresh rate-limit key per request; ``"unknown"`` is one
+    shared bucket instead.
+    """
+    peer_ip = _parse(peer) if peer is not None else None
     if peer_ip is None:
-        return peer
+        return "unknown"
     if peer_ip not in trusted_proxies or not x_forwarded_for:
         return str(peer_ip)
     for hop in reversed(x_forwarded_for.split(",")):
