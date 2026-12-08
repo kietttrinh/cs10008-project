@@ -171,7 +171,10 @@ class LockShown:
 
 @dataclass(frozen=True, slots=True)
 class TrayUnavailable:
-    """The tray could not be kept alive during a lock; enforcement stops (NT1)."""
+    """The tray could not be brought back in a known child session; enforcement stops (NT1).
+
+    Published once per outage, whether or not a lock was active.
+    """
 
     code: str
 
