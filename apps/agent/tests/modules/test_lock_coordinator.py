@@ -8,7 +8,7 @@ Owner: SV-Client · Task: T-079
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 
 import pytest
@@ -44,12 +44,19 @@ class Harness:
     """
 
     def __init__(
-        self, tmp_path: Path, *, session_info: FakeSessionInfo | None = None, call_timeout_sec: float = 0.8
+        self,
+        tmp_path: Path,
+        *,
+        session_info: FakeSessionInfo | None = None,
+        call_timeout_sec: float = 0.8,
+        ahead: Callable[[LockRequested], Awaitable[None]] | None = None,
     ) -> None:
         self.bus = EventBus()
         # Attach the gate BEFORE building the coordinator: handlers run in subscription order.
         self.gate = EnforcementGate(session_info=session_info)
         self.gate.attach(self.bus)
+        if ahead is not None:  # a LockRequested subscriber that runs before the coordinator
+            self.bus.subscribe(LockRequested, ahead)
         self.clock = FakeClock()
         self.ctx = AgentContext(self.clock, TrustedTime(self.clock), tmp_path)
         self.presenter = FakeLockPresenter()
@@ -269,22 +276,25 @@ async def test_f1_1_stale_lock_cleared_after_five_seconds_without_request(h: Har
     assert h.presenter.cleared == [0, 1]
 
 
-async def test_nt1_tray_killed_and_back_relaunches_and_reshows(h: Harness) -> None:
-    """TrayLost during an active lock enters LOCK_PENDING, relaunches within 2 s, and reshows on TrayConnected."""
-    await h.bus.publish(TrayConnected(CHILD_SESSION))
-    await h.bus.publish(LockRequested("quota_exhausted", "Parent"))
+async def test_nt1_tray_killed_and_back_relaunches_and_waits_for_the_meter(h: Harness) -> None:
+    """TrayLost drops the lock and relaunches; the new tray gets a clear and then the meter's repeat."""
+    await h.lock()
     await h.bus.publish(LockShown(generation=1, session_id=CHILD_SESSION))
     assert h.coordinator.state is LockState.SHOWN
 
+    h.presenter.calls.clear()
     await h.bus.publish(TrayLost())
-    assert h.coordinator.state is LockState.LOCK_PENDING
+    assert h.coordinator.state is LockState.UNLOCKED
     assert h.launcher.launched_sessions == [CHILD_SESSION]
+    await h.coordinator.tick()
+    assert h.presenter.calls == []  # nothing is sent to a tray that is gone
 
     h.clock.advance(1.0)
     await h.bus.publish(TrayConnected(CHILD_SESSION))
-    assert len(h.presenter.shown) == 2
-    assert h.presenter.shown[-1] == LockScreenRequest(2, "quota_exhausted", "Parent")
+    assert h.presenter.calls == [("clear", 1)]  # dismisses a leftover, replays nothing
 
+    await h.bus.publish(LockRequested("quota_exhausted", "Parent"))
+    assert h.presenter.shown[-1] == LockScreenRequest(2, "quota_exhausted", "Parent")
     await h.bus.publish(LockShown(generation=2, session_id=CHILD_SESSION))
     assert h.coordinator.state is LockState.SHOWN
 
@@ -318,7 +328,7 @@ async def test_nt1_three_relaunch_failures_then_give_up_no_fallback(h: Harness) 
     await h.coordinator.tick()
     assert h.unavailable == [TrayUnavailable("tray_unavailable")]
     assert h.coordinator.state is LockState.UNLOCKED
-    assert h.presenter.cleared == [0, 1]
+    assert h.presenter.cleared == [0]  # the lock was dropped with the tray: no clear for a gone tray
     assert (await h.coordinator.health()).ok is True
     assert (await h.coordinator.health()).code == "tray_unavailable"
 
@@ -332,7 +342,7 @@ async def test_nt1_three_relaunch_failures_then_give_up_no_fallback(h: Harness) 
     assert h.coordinator.state is LockState.UNLOCKED
     assert len(h.presenter.shown) == 1
 
-    # Once TrayConnected arrives, locking works again, and the cleared periodic overlay is NOT restored from memory.
+    # Once TrayConnected arrives, locking works again, and the dropped lock is NOT restored from memory.
     await h.bus.publish(TrayConnected(CHILD_SESSION))
     assert (await h.coordinator.health()).code == "ok"
     assert h.coordinator.state is LockState.UNLOCKED
@@ -428,8 +438,8 @@ async def test_nt1_reconnect_after_outage_resets_for_later_fast_phase(h: Harness
     assert len(h.unavailable) == 2
 
 
-async def test_nt1_parent_lock_remembered_across_outage_and_shown_on_reconnect(h: Harness) -> None:
-    """A parent_lock cleared on give-up is remembered across the outage and shown again when the tray reconnects."""
+async def test_nt1_parent_lock_is_not_replayed_after_an_outage(h: Harness) -> None:
+    """After give-up and recovery only the meter can bring a parent lock back, with its next request."""
     await h.lock("parent_lock")
     await h.bus.publish(LockShown(generation=1, session_id=CHILD_SESSION))
 
@@ -439,30 +449,15 @@ async def test_nt1_parent_lock_remembered_across_outage_and_shown_on_reconnect(h
         await h.coordinator.tick()
     assert len(h.unavailable) == 1
     assert h.coordinator.state is LockState.UNLOCKED
-    assert h.presenter.cleared == [0, 1]
 
-    # When the tray reconnects later, the parent_lock is shown again with a new generation.
     h.clock.advance(30.0)
     await h.coordinator.tick()
     await h.bus.publish(TrayConnected(CHILD_SESSION))
-    assert h.coordinator.state is LockState.LOCK_PENDING
-    assert h.shown_generations() == [1, 2]
-    assert h.presenter.shown[-1] == LockScreenRequest(2, "parent_lock", "Parent")
-
-
-async def test_nt3_unlock_granted_during_outage_forgets_remembered_parent_lock(h: Harness) -> None:
-    """If UnlockGranted arrives during a tray outage, the remembered parent_lock is not restored on reconnect."""
-    await h.lock("parent_lock")
-    await h.bus.publish(TrayLost())
-    for _ in range(3):
-        h.clock.advance(2.0)
-        await h.coordinator.tick()
-    assert h.coordinator.state is LockState.UNLOCKED
-
-    await h.bus.publish(UnlockGranted("cmd-outage-unlock"))
-    await h.bus.publish(TrayConnected(CHILD_SESSION))
     assert h.coordinator.state is LockState.UNLOCKED
     assert h.shown_generations() == [1]
+
+    await h.bus.publish(LockRequested("parent_lock", "Parent"))
+    assert h.presenter.shown[-1] == LockScreenRequest(2, "parent_lock", "Parent")
 
 
 async def test_nt1_sliding_window_allows_fourth_launch_after_thirty_seconds(h: Harness) -> None:
@@ -531,7 +526,7 @@ async def test_nt1_integration_with_enforcement_gate_closed_on_tray_lost(h: Harn
 
     await h.bus.publish(TrayLost())
     assert not gate.is_open
-    assert h.coordinator.state is LockState.LOCK_PENDING
+    assert h.coordinator.state is LockState.UNLOCKED
 
     for _ in range(3):
         h.clock.advance(2.0)
@@ -638,7 +633,7 @@ async def test_nt1_tray_refused_by_an_open_gate_does_not_replace_the_child(tmp_p
 
 @pytest.mark.parametrize("kind", ["logoff", "console_disconnect"])
 async def test_nt1_ended_session_is_forgotten_and_never_launched_again(h: Harness, kind: str) -> None:
-    """After the session ends there is no further launch, no give-up and no accepted ack."""
+    """After the session ends there is no further launch, no give-up, no cached lock and no accepted ack."""
     await h.lock()
     await h.bus.publish(TrayLost())
     await h.bus.publish(SessionChanged(kind, CHILD_SESSION))
@@ -649,7 +644,23 @@ async def test_nt1_ended_session_is_forgotten_and_never_launched_again(h: Harnes
 
     assert h.launcher.launched_sessions == [CHILD_SESSION]
     assert h.unavailable == []
-    assert h.coordinator.state is LockState.LOCK_PENDING
+    assert h.coordinator.state is LockState.UNLOCKED
+
+
+@pytest.mark.parametrize("kind", ["logoff", "console_disconnect"])
+async def test_nt1_ended_session_drops_the_lock_without_calling_the_gone_tray(h: Harness, kind: str) -> None:
+    """The session end alone drops the lock; the next tray gets a defensive clear and no replay."""
+    await h.lock("parent_lock")
+    await h.bus.publish(LockShown(generation=1, session_id=CHILD_SESSION))
+    h.presenter.calls.clear()
+
+    await h.bus.publish(SessionChanged(kind, CHILD_SESSION))
+    await h.coordinator.tick()
+    assert h.coordinator.state is LockState.UNLOCKED
+    assert h.presenter.calls == []
+
+    await h.bus.publish(TrayConnected(CHILD_SESSION))
+    assert h.presenter.calls == [("clear", 1)]
 
 
 async def test_nt1_another_session_ending_keeps_the_child_session(h: Harness) -> None:
@@ -658,6 +669,40 @@ async def test_nt1_another_session_ending_keeps_the_child_session(h: Harness) ->
     await h.bus.publish(SessionChanged("logoff", OTHER_SESSION))
     await h.bus.publish(TrayLost())
     assert h.launcher.launched_sessions == [CHILD_SESSION]
+
+
+# ---------------------------------------------------------------- requests with no tray
+
+
+@pytest.mark.parametrize("departure", [TrayLost(), SessionChanged("logoff", CHILD_SESSION)])
+async def test_nt1_request_overtaken_by_the_departure_is_not_cached(tmp_path: Path, departure: object) -> None:
+    """A slow subscriber lets the departure run first; the late request must not be kept for later."""
+    slow = Pause()
+    h = Harness(tmp_path, ahead=slow)
+    await h.coordinator.start()
+    await h.bus.publish(TrayConnected(CHILD_SESSION))
+    asking = asyncio.create_task(h.bus.publish(LockRequested("parent_lock", "Parent")))
+    await slow.entered.wait()
+    await h.bus.publish(departure)
+
+    slow.release.set()
+    await asking
+    assert h.coordinator.state is LockState.UNLOCKED
+
+    await h.bus.publish(TrayConnected(CHILD_SESSION))
+    assert h.coordinator.state is LockState.UNLOCKED
+    assert h.shown_generations() == []
+    await h.coordinator.stop()
+
+
+async def test_nt1_request_before_the_first_connect_is_not_replayed(h: Harness) -> None:
+    """With no tray yet there is nothing to cache: the meter sends the lock again once one connects."""
+    await h.bus.publish(LockRequested("quota_exhausted", "Parent"))
+    assert h.coordinator.state is LockState.UNLOCKED
+
+    await h.bus.publish(TrayConnected(CHILD_SESSION))
+    assert h.coordinator.state is LockState.UNLOCKED
+    assert h.shown_generations() == []
 
 
 # ---------------------------------------------------------------- grant filter
@@ -675,7 +720,7 @@ async def test_nt3_every_queued_repeat_is_ignored_after_grant(h: Harness) -> Non
 
 
 async def test_nt3_fresh_parent_lock_right_after_grant_is_shown(h: Harness) -> None:
-    """A parent lock is published once per command, so the grant filter never drops it."""
+    """A new parent lock right after an unlock shows at once: the grant filter never drops it."""
     await h.lock("parent_lock")
     await h.bus.publish(UnlockGranted("cmd-parent"))
     await h.bus.publish(LockRequested("parent_lock", "Parent"))
@@ -702,6 +747,7 @@ async def test_nt1_reshow_after_reconnect_ignores_the_old_tray_ack(h: Harness) -
     await h.lock()
     await h.bus.publish(TrayLost())
     await h.bus.publish(TrayConnected(CHILD_SESSION))
+    await h.bus.publish(LockRequested("quota_exhausted", "Parent"))
     assert h.shown_generations() == [1, 2]
 
     await h.bus.publish(LockShown(generation=1, session_id=CHILD_SESSION))
@@ -710,17 +756,18 @@ async def test_nt1_reshow_after_reconnect_ignores_the_old_tray_ack(h: Harness) -
     assert h.coordinator.state is LockState.SHOWN
 
 
-async def test_f1_1_reconnect_restarts_the_silence_window(h: Harness) -> None:
-    """The meter is silent while the gate is closed, so the 5 s window starts again on reconnect."""
+async def test_f1_1_repeated_connect_reshows_but_does_not_renew_the_silence_window(h: Harness) -> None:
+    """Only a LockRequested renews the 5 s window; a tray saying Hello again does not."""
     await h.lock()
-    await h.bus.publish(TrayLost())
-    h.clock.advance(10.0)
+    h.clock.advance(3.0)
     await h.bus.publish(TrayConnected(CHILD_SESSION))
-    h.clock.advance(4.5)
+    assert h.shown_generations() == [1, 2]
+
+    h.clock.advance(1.9)
     await h.coordinator.tick()
     assert h.coordinator.state is LockState.LOCK_PENDING
 
-    h.clock.advance(0.5)
+    h.clock.advance(0.2)  # 5.1 s after the only request
     await h.coordinator.tick()
     assert h.coordinator.state is LockState.UNLOCKED
 
@@ -871,36 +918,65 @@ async def test_nt1_hung_launch_times_out(tmp_path: Path) -> None:
     await h.coordinator.stop()
 
 
-# ---------------------------------------------------------------- sticky parent lock
+# ---------------------------------------------------------------- parent lock follows the meter
 
 
-async def test_f1_1_parent_lock_is_sticky_across_silence_window(h: Harness) -> None:
-    """A parent_lock is emitted once per command, so the 5 s silence rule never clears it."""
+async def test_f1_1_parent_lock_stays_while_repeated_and_ends_after_silence(h: Harness) -> None:
+    """The meter repeats a held parent lock; when it stops, the 5 s silence rule clears the overlay."""
     await h.lock("parent_lock")
     await h.bus.publish(LockShown(generation=1, session_id=CHILD_SESSION))
-    assert h.coordinator.state is LockState.SHOWN
 
-    h.clock.advance(30.0)
+    for _ in range(15):
+        h.clock.advance(2.0)
+        await h.bus.publish(LockRequested("parent_lock", "Parent"))
+        await h.coordinator.tick()
+    assert h.coordinator.state is LockState.SHOWN
+    assert h.shown_generations() == [1]
+
+    h.clock.advance(5.0)
+    await h.coordinator.tick()
+    assert h.coordinator.state is LockState.UNLOCKED
+    assert h.presenter.current is None
+
+
+async def test_f1_1_parent_lock_lifted_by_add_time_does_not_stay(h: Harness) -> None:
+    """Review repro: `add_time` lifts the lock in the meter without any UnlockGranted."""
+    await h.lock("parent_lock")
+    await h.bus.publish(LockShown(generation=1, session_id=CHILD_SESSION))
+
+    h.clock.advance(4.9)  # meter silence, still inside the 5 s deadline
     await h.coordinator.tick()
     assert h.coordinator.state is LockState.SHOWN
-    assert h.presenter.current == LockScreenRequest(1, "parent_lock", "Parent")
+
+    h.clock.advance(0.2)
+    await h.coordinator.tick()
+    assert h.coordinator.state is LockState.UNLOCKED
+    assert h.presenter.cleared == [0, 1]
+    assert h.presenter.current is None
+
+
+async def test_nt4_add_time_in_closed_slot_shows_the_real_reason(h: Harness) -> None:
+    """Review repro: the screen must name the rule that holds now and who set it."""
+    await h.lock("parent_lock")
+    for _ in range(20):
+        h.clock.advance(2.0)
+        await h.bus.publish(LockRequested("schedule_closed", "Mom"))
+        await h.coordinator.tick()
+    assert h.presenter.current is not None
+    assert h.presenter.current.reason_code == "schedule_closed"
+    assert h.presenter.current.set_by == "Mom"
 
 
 @pytest.mark.parametrize("periodic_reason", ["quota_exhausted", "schedule_closed", "degraded_night"])
-async def test_nt4_periodic_lock_does_not_replace_active_parent_lock(h: Harness, periodic_reason: str) -> None:
-    """While a parent lock is active, quota, schedule or night requests do not replace it."""
+async def test_nt4_periodic_lock_replaces_a_parent_lock(h: Harness, periodic_reason: str) -> None:
+    """The meter ranks the reasons itself, so whatever it sends now is the reason on screen."""
     await h.lock("parent_lock")
     await h.bus.publish(LockShown(generation=1, session_id=CHILD_SESSION))
 
     h.clock.advance(2.0)
-    await h.bus.publish(LockRequested(periodic_reason, "Parent"))
-    assert h.coordinator.state is LockState.SHOWN
-    assert h.coordinator.generation == 1
-    assert h.presenter.shown == [LockScreenRequest(1, "parent_lock", "Parent")]
-
-    h.clock.advance(10.0)
-    await h.coordinator.tick()
-    assert h.coordinator.state is LockState.SHOWN
+    await h.bus.publish(LockRequested(periodic_reason, "Mom"))
+    assert h.coordinator.state is LockState.LOCK_PENDING
+    assert h.presenter.shown[-1] == LockScreenRequest(2, periodic_reason, "Mom")
 
 
 async def test_nt4_parent_lock_takes_over_active_periodic_lock(h: Harness) -> None:
@@ -914,9 +990,9 @@ async def test_nt4_parent_lock_takes_over_active_periodic_lock(h: Harness) -> No
     assert h.coordinator.generation == 2
     assert h.presenter.shown[-1] == LockScreenRequest(2, "parent_lock", "Mom")
 
-    h.clock.advance(10.0)
+    h.clock.advance(10.0)  # no repeat any more: even a parent lock ends
     await h.coordinator.tick()
-    assert h.coordinator.state is LockState.LOCK_PENDING
+    assert h.coordinator.state is LockState.UNLOCKED
 
 
 async def test_nt3_after_parent_lock_grant_periodic_requests_lock_again(h: Harness) -> None:
@@ -936,26 +1012,25 @@ async def test_nt3_after_parent_lock_grant_periodic_requests_lock_again(h: Harne
     assert h.presenter.shown[-1] == LockScreenRequest(2, "quota_exhausted", "Parent")
 
 
-async def test_nt1_parent_lock_survives_reconnect_and_relaunch_after_long_gap(h: Harness) -> None:
-    """Reconnect and relaunch keep showing the parent lock, even after a long gap without any request."""
+async def test_nt1_long_held_parent_lock_returns_after_relaunch_only_on_request(h: Harness) -> None:
+    """A long-held parent lock comes back after a tray relaunch because the meter asks again."""
     await h.lock("parent_lock")
     await h.bus.publish(LockShown(generation=1, session_id=CHILD_SESSION))
-
-    h.clock.advance(60.0)
-    await h.coordinator.tick()
+    for _ in range(30):
+        h.clock.advance(2.0)
+        await h.bus.publish(LockRequested("parent_lock", "Parent"))
+        await h.coordinator.tick()
     assert h.coordinator.state is LockState.SHOWN
 
     await h.bus.publish(TrayLost())
-    assert h.coordinator.state is LockState.LOCK_PENDING
+    assert h.coordinator.state is LockState.UNLOCKED
     assert h.launcher.launched_sessions == [CHILD_SESSION]
 
     h.clock.advance(1.0)
     await h.bus.publish(TrayConnected(CHILD_SESSION))
-    assert h.shown_generations() == [1, 2]
-    assert h.presenter.shown[-1] == LockScreenRequest(2, "parent_lock", "Parent")
+    assert h.shown_generations() == [1]
 
-    h.clock.advance(30.0)
-    await h.coordinator.tick()
-    assert h.coordinator.state is LockState.LOCK_PENDING
+    await h.bus.publish(LockRequested("parent_lock", "Parent"))
     await h.bus.publish(LockShown(generation=2, session_id=CHILD_SESSION))
     assert h.coordinator.state is LockState.SHOWN
+    assert h.presenter.current == LockScreenRequest(2, "parent_lock", "Parent")

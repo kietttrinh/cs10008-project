@@ -122,7 +122,8 @@ class ScreenTimeMeter(Module):
         self._pending_warnings: set[int] = set()
         self._sent_warnings: set[int] = set()
         self._grace_sent = False
-        self._last_lock: tuple[TickLock, float, int] | None = None
+        self._last_lock: tuple[LockRequested, float, int] | None = None  # (sent, when, gate generation)
+        self._lock_revision = 0  # bumped by every tick, parent command, policy and new day
 
     def _subscribe(self) -> None:
         # The supervisor restarts this same object, so register handlers only at construction.
@@ -258,13 +259,15 @@ class ScreenTimeMeter(Module):
             reset = False
             scheduled_lock = "parent_lock" if self._overrides.lock_by is not None else None
         blocked = self._session_locked or self._suspended or scheduled_lock is not None
+        self._lock_revision += 1  # this decision outdates any older tick still waiting on a subscriber
+        revision = self._lock_revision  # taken after the day reset and before the first await
         used_before = 0.0 if reset else self._meter.used
         output = self._tick_meter(self._idle_seconds(mono), blocked, rules, elapsed)
         await self._charge_budget(self._meter.used - used_before, reset)
         set_by = self._overrides.lock_by if scheduled_lock == "parent_lock" else None
         if policy is not None or set_by is not None:
             fallback = policy.set_by_display if policy is not None else ""
-            await self._publish_enforcement(output, rules, scheduled_lock, mono, set_by or fallback)
+            await self._publish_enforcement(output, rules, scheduled_lock, mono, set_by or fallback, revision)
         await self._report_flags(tampered, self._tray_unavailable(mono))
         if self._started:
             self._write_due_files(mono, now, rules)
@@ -303,6 +306,7 @@ class ScreenTimeMeter(Module):
         self._meter.quota = self._quota_for_day()
         self._budgets.reset()
         self._overrides.reset_day()
+        self._lock_revision += 1
         return True
 
     def _clear_daily_events(self) -> None:
@@ -388,8 +392,11 @@ class ScreenTimeMeter(Module):
         scheduled_lock: TickLock | None,
         mono: float,
         set_by: str,
+        revision: int,
     ) -> None:
         self._pending_warnings.update(w for w in output.warnings if w not in self._sent_warnings)
+        if revision != self._lock_revision:
+            return  # outdated: the warnings stay pending for the next tick
         in_grace = rules.quota_enforced and output.phase is Phase.GRACE
         if not in_grace:
             self._grace_sent = False
@@ -399,17 +406,18 @@ class ScreenTimeMeter(Module):
         if reason is None:
             self._last_lock = None
         for minutes in sorted(self._pending_warnings, reverse=True):
-            if not self._started or not self._gate.is_open:
+            if not self._started or not self._gate.is_open or revision != self._lock_revision:
                 return
             self._pending_warnings.discard(minutes)
             self._sent_warnings.add(minutes)
             await self.bus.publish(QuotaWarning(minutes))
-        if not self._can_lock():
+        if not self._can_lock() or revision != self._lock_revision:
             return
         if in_grace and not self._grace_sent:
             self._grace_sent = True
             await self.bus.publish(GraceStarted(UsageMeter.GRACE, "quota_exhausted"))
-        if reason is not None and self._can_lock():
+        # The grace subscribers were awaited too, so the decision is checked once more.
+        if reason is not None and revision == self._lock_revision and self._can_lock():
             await self._request_periodic_lock(reason, mono, set_by)
 
     def _can_lock(self) -> bool:
@@ -417,13 +425,20 @@ class ScreenTimeMeter(Module):
         return self._started and self._gate.is_open and not self._suspended
 
     async def _request_periodic_lock(self, reason: TickLock, mono: float, set_by: str) -> None:
+        request = LockRequested(reason, set_by)
         generation = self._gate.generation
         if self._last_lock is not None:
             previous, sent_at, previous_generation = self._last_lock
-            if reason == previous and generation == previous_generation and mono - sent_at < 2:
+            # 1.5, not 2: a 1 s ticker then repeats every 2 s even when a command was sent off phase.
+            if request == previous and generation == previous_generation and mono - sent_at < 1.5:
                 return
-        self._last_lock = (reason, mono, generation)
-        await self.bus.publish(LockRequested(reason, set_by))
+        self._last_lock = (request, mono, generation)
+        await self.bus.publish(request)
+
+    def _outdate_lock_decisions(self) -> None:
+        """A parent command changed what must be locked: drop older decisions and the repeat memory."""
+        self._lock_revision += 1
+        self._last_lock = None
 
     def _track_gate(self, mono: float) -> None:
         """Note when the gate closed, so a tray missing for a while can be told to the parent."""
@@ -526,6 +541,7 @@ class ScreenTimeMeter(Module):
         old_exhausted = self._budgets.exhausted()
         self._budgets = self._budgets.with_limits(policy.budgets)
         self._policy = policy
+        self._lock_revision += 1  # a tick waiting on a subscriber must not lock by the old rules
         corrected = self._day_correction_due
         if corrected:
             self._correct_accounting_day(self.ctx.trusted_time.now())
@@ -598,6 +614,7 @@ class ScreenTimeMeter(Module):
     async def _parent_lock_now(self, set_by: str) -> None:
         """Hold the lock until the parent lifts it, so the child cannot just unlock Windows."""
         self._overrides.lock(set_by)
+        self._outdate_lock_decisions()
         self._save()
         if self._can_lock():  # with the tray hidden it is sent by the first tick after it opens
             await self._request_periodic_lock("parent_lock", self.ctx.clock.monotonic(), set_by)
@@ -606,6 +623,7 @@ class ScreenTimeMeter(Module):
         minutes = event.params.get("minutes", 15 if event.kind == "unlock" else None)
         if type(minutes) is not int or not 1 <= minutes <= 240:
             return
+        self._outdate_lock_decisions()
         granted = min(minutes, MAX_EXTRA_MINUTES - self._extra_minutes)
         if granted:
             self._extra_minutes += granted

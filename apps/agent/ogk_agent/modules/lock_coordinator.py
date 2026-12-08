@@ -9,6 +9,11 @@ try, the coordinator clears any active lock, publishes `TrayUnavailable("tray_un
 once, and keeps trying one launch every 30 s (recovery phase) until a tray connects or the
 session ends (NT1: no hidden mode, never fall back to an opaque lock).
 
+The meter owns the life of a lock: it ranks the reasons and repeats the winning one about every
+2 s. This module therefore keeps no lock of its own. A request that is not repeated for 5 s is
+cleared, and a lock is dropped when its tray or session goes away; the meter sends a lock that
+still holds again on its first tick after the gate reopens.
+
 Two rules keep the screen consistent with the state machine. Decisions are made under the
 state lock and only queued there; one delivery path then talks to the presenter in that
 order, outside the lock. Every call to the outside world has a time limit.
@@ -187,7 +192,6 @@ class LockCoordinator(Module):
         self._state = LockState.UNLOCKED
         self._generation = 0
         self._current_request: LockScreenRequest | None = None
-        self._remembered_parent_lock: tuple[str, str] | None = None
         self._last_requested_mono: float | None = None
         self._last_shown_attempt_mono: float | None = None
         # (expiry, reason_code, set_by) of the lock that was just granted away.
@@ -229,7 +233,6 @@ class LockCoordinator(Module):
         """Go passive, let the presenter call in flight end, clear the overlay, end the loop."""
         async with self._lock:
             self._running = False
-            self._remembered_parent_lock = None
             clear_gen = max(self._generation, self._pending_clear_gen or 0)
             self._pending_clear_gen = clear_gen  # kept for a retry if this clear fails
             self._reset_to_unlocked()
@@ -263,17 +266,18 @@ class LockCoordinator(Module):
                 log.warning("lock_coordinator_tick_failed")
 
     async def _on_lock_requested(self, event: LockRequested) -> None:
+        """Renew the 5 s window; a new reason or owner also starts a new generation.
+
+        The meter ranks the reasons itself, so the latest request is the one that holds now.
+        With no accepted tray the request is not kept: the meter sends it again once one connects.
+        """
         async with self._lock:
-            if not self._running or self._tray_unavailable:
+            if not self._running or not self._tray_connected:
                 return
             now = self.ctx.clock.monotonic()
             if self._is_stale_repeat(event, now):
                 return
             cur = self._current_request
-            # A parent_lock is sent once per command and stays until UnlockGranted, give-up, or stop;
-            # periodic quota/schedule/night requests must not replace it while active.
-            if cur is not None and cur.reason_code == "parent_lock" and event.reason_code != "parent_lock":
-                return
             self._last_requested_mono = now
             if cur is None or (cur.reason_code, cur.set_by) != (event.reason_code, event.set_by):
                 self._announce(event.reason_code, event.set_by, now)
@@ -282,7 +286,8 @@ class LockCoordinator(Module):
     def _is_stale_repeat(self, event: LockRequested, now: float) -> bool:
         """True for a repeat of the granted lock that was already on its way when the grant came.
 
-        A parent lock is never filtered: it is published once per parent command.
+        A parent lock is never filtered: a new `lock_now` right after an unlock must show at once.
+        The meter itself drops a parent lock that it decided before the grant.
         """
         if self._grant_filter is None or event.reason_code == "parent_lock":
             return False
@@ -319,7 +324,6 @@ class LockCoordinator(Module):
 
     async def _on_unlock_granted(self, _event: UnlockGranted) -> None:
         async with self._lock:
-            self._remembered_parent_lock = None
             cur = self._current_request
             if cur is not None:  # LOCK_PENDING or SHOWN
                 until = self.ctx.clock.monotonic() + _GRANT_COOLDOWN_SEC
@@ -345,23 +349,15 @@ class LockCoordinator(Module):
             self._last_recovery_launch_mono = None
 
     def _sync_overlay_on_connect(self, accepted: bool) -> None:
-        """Either restore an active/remembered lock or send a defensive clear on connect."""
+        """Show the active lock again, or send a defensive clear when there is none."""
         cur = self._current_request
-        if cur is None and accepted and self._remembered_parent_lock is not None:
-            reason_code, set_by = self._remembered_parent_lock
-            self._remembered_parent_lock = None
-            now = self.ctx.clock.monotonic()
-            self._last_requested_mono = now
-            self._announce(reason_code, set_by, now)
-        elif cur is None:
+        if cur is None:
             # Dismisses an overlay left by a lost clear or by a previous service process.
             self._queue.put(self._generation)
         elif accepted:
-            # The meter was silent while the gate was closed, so the 5 s window restarts.
-            # The new generation stops an old tray's ack confirming the replacement.
-            now = self.ctx.clock.monotonic()
-            self._last_requested_mono = now
-            self._announce(cur.reason_code, cur.set_by, now)
+            # The new generation stops an old tray's ack confirming the replacement. The 5 s
+            # window is NOT renewed: only the meter can say that the lock still holds.
+            self._announce(cur.reason_code, cur.set_by, self.ctx.clock.monotonic())
 
     def _accepts_tray(self, session_id: int) -> bool:
         """The gate's rule; its handler has already run. An open gate alone is not enough:
@@ -372,18 +368,18 @@ class LockCoordinator(Module):
         return self._session_info is None or session_id == self._session_info.active_console_session()
 
     async def _on_tray_lost(self, _event: TrayLost) -> None:
+        """Drop the lock with its tray (no clear: nobody is there) and start the relaunch."""
         launch_session: int | None = None
         async with self._lock:
             self._tray_connected = False
-            if self._state is not LockState.UNLOCKED:
-                self._state = LockState.LOCK_PENDING
+            self._reset_to_unlocked()
             if self._running and not self._tray_unavailable:
                 launch_session = self._schedule_relaunch(self.ctx.clock.monotonic())
         if launch_session is not None:
             await self._try_launch(launch_session)
 
     async def _on_session_changed(self, event: SessionChanged) -> None:
-        """Forget a session that ended, on the same signals that close the gate."""
+        """Forget a session that ended, and its lock, on the same signals that close the gate."""
         if event.kind not in ("logoff", "console_disconnect"):
             return
         async with self._lock:
@@ -391,8 +387,7 @@ class LockCoordinator(Module):
                 return
             self._session_id = None
             self._tray_connected = False
-            if self._state is not LockState.UNLOCKED:
-                self._state = LockState.LOCK_PENDING
+            self._reset_to_unlocked()
 
     async def tick(self) -> None:
         """Perform all time-based checks: pending clear retry, stale lock, ack timeout, and tray relaunch."""
@@ -417,11 +412,11 @@ class LockCoordinator(Module):
         return self._tick_disconnected(now)
 
     def _tick_connected(self, now: float) -> None:
+        """Clear a lock the meter stopped repeating, or show an unacknowledged one again."""
         cur = self._current_request
-        # A parent_lock is published only once per parent command, so the 5 s silence rule never clears it.
+        # Every reason is repeated while it holds, a parent lock included, so silence means lifted.
         is_stale = (
             cur is not None
-            and cur.reason_code != "parent_lock"
             and self._last_requested_mono is not None
             and now - self._last_requested_mono >= _STALE_LOCK_SEC
         )
@@ -455,13 +450,13 @@ class LockCoordinator(Module):
         return None, True
 
     def _give_up_fast_phase(self) -> None:
-        """Enter the 30 s recovery phase, clear any active lock, and remember a parent_lock."""
+        """Enter the 30 s recovery phase and clear any lock; nothing is kept for later.
+
+        The meter sends a lock that still holds again once a tray reconnects.
+        """
         self._tray_unavailable = True
         self._last_recovery_launch_mono = self._launch_times[-1]
-        cur = self._current_request
-        if cur is not None:
-            if cur.reason_code == "parent_lock":
-                self._remembered_parent_lock = (cur.reason_code, cur.set_by)
+        if self._current_request is not None:
             self._clear_and_unlock()
         log.warning("lock_tray_unavailable")
 
