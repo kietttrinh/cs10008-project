@@ -95,12 +95,13 @@ Request/response có dòng khởi đầu, header, body `[2-26]`…`[2-30]`. OGK 
 | 200 / 201 / 202 / 204 | Thành công | — |
 | **304 Not Modified** | `GET /policy` với `If-None-Match` trùng | Giữ policy cache, không tải lại |
 | 401 | Access token hết hạn | Gọi `/token/refresh` rồi thử lại 1 lần |
+| 401 `invalid_refresh` | Refresh token lạ / hết hạn / bị dùng lại (S7) / thiết bị đã bị thu hồi | **Không** thử lại: thiết bị phải ghép đôi lại |
 | 404 | Không sở hữu tài nguyên (thay vì 403) | — (chống dò ID) |
-| 409 / 410 | Mã ghép đôi đã dùng / hết hạn | Hiện thông báo cho phụ huynh |
+| 404 / 409 / 410 (ghép đôi) | Mã không tồn tại / đã dùng / hết hạn (`enroll_code_not_found` / `enroll_code_used` / `enroll_code_expired`) | Hiện thông báo cho phụ huynh |
 | 413 | Lô sự kiện quá lớn | Chia đôi lô |
 | 422 | Sai lược đồ (trường lạ) | Ghi log lỗi, bỏ sự kiện hỏng |
-| 429 | Vượt rate limit | Tôn trọng header `Retry-After` |
-| 5xx | Lỗi server | Backoff lũy thừa + jitter, giữ outbox |
+| 429 | Vượt rate limit (`/enroll`: 5/phút/IP) | Tôn trọng header `Retry-After` (+ jitter); request bị 429 không tiêu mã/token |
+| 5xx | Lỗi server (OGK trả problem+json `internal_error`; 502/504 của Caddy thì body không phải JSON) | Backoff lũy thừa + jitter, giữ outbox |
 
 ### 3.3 Conditional GET cho chính sách
 
@@ -605,8 +606,9 @@ sequenceDiagram
 | WS ping/pong | 3 456 × ~0.22 KB | 0.75 |
 | Events (đã gom) | ~300 sự kiện × ~120 B, gzip | < 0.05 |
 | Policy (khi đổi) | vài lần × 5 KB | < 0.05 |
+| Làm mới token | 96 × ~0.93 KB (trên kết nối HTTP/2 sẵn có) | ≈ 0.09 |
 | DNS upstream | Có cũng như không có OGK (cache còn giảm bớt) | — |
-| **Tổng** | | **≈ 2.2 MB** (< 3 MB mục tiêu G6) |
+| **Tổng** | | **≈ 2.3 MB** (< 3 MB mục tiêu G6) |
 
 Muốn giảm thêm: tăng ping lên 45 s nếu router cho phép, hoặc chỉ mở WS khi máy có người dùng.
 
@@ -660,7 +662,7 @@ if settings.dev and (path := os.getenv("SSLKEYLOGFILE")):
 | F3 Sự kiện | 7 + 4 | HTTP/2 POST lô gzip, idempotency | `[2-49]`, `[3-119]` (IW) |
 | F4 Heartbeat | 7 + 4 | Persistent HTTP, ETag/304 | `[2-25]`, `[2-48]` |
 | F4 Lệnh khẩn | 7 + 4 + 3 | WebSocket, ping, NAT traversal | `[4-64]`…`[4-68]`, `[3-104]` |
-| F4 Ghép đôi | 7 | REST + token | `[2-32]` |
+| F4 Ghép đôi | 7 | REST + token, mã trạng thái 404/409/410/429 | `[2-26]`…`[2-30]`, `[2-32]` |
 | F5 Kênh truyền | 5/6 (TLS) | TLS 1.3, ALPN, SNI, pinning | `[2-16]`, `[2-56]`, `[1-60]`…`[1-64]` |
 | F5 Phiên | 7 | Cookie HttpOnly/Secure/SameSite | `[2-32]`…`[2-41]` |
 | Mạng lab | 3 + 2 | DHCP, ARP, subnet, IPv6 | `[4-44]`…`[4-57]`, `[4-70]`, `[6-44]`…`[6-47]` |

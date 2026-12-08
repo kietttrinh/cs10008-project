@@ -1,0 +1,82 @@
+"""Fixtures for end-to-end API tests: the real app with its real lifespan, on the test database.
+
+Owner: SV-Server · Task: T-011
+"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator, Awaitable, Callable
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import httpx
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from fastapi import FastAPI
+from ogk_server.application.enroll import IssueEnrollCode
+from ogk_server.application.ports import Actor
+from ogk_server.infra.clock import FixedClock
+from ogk_server.infra.db import Database
+from ogk_server.infra.uow import SqlUnitOfWork
+from ogk_server.main import create_app
+from ogk_server.settings import Settings
+
+if TYPE_CHECKING:
+    from conftest import Family, Seed
+
+AGENT_IP = "203.0.113.7"
+
+Call = Callable[..., Awaitable[httpx.Response]]
+
+
+def _key_file(path: Path) -> Path:
+    path.write_bytes(Ed25519PrivateKey.generate().private_bytes_raw())
+    path.chmod(0o600)
+    return path
+
+
+@pytest.fixture
+def settings(tmp_path: Path, db: Database) -> Settings:
+    """Points at the same SQLite file as the `db` fixture, which already holds the schema."""
+    return Settings(
+        database_url=f"sqlite+aiosqlite:///{tmp_path / 'ogk.db'}",
+        token_key_file=_key_file(tmp_path / "token.key"),
+        token_kid="tok-2026-11",
+        policy_key_file=_key_file(tmp_path / "policy.key"),
+        policy_kid="srv-2026-11",
+    )
+
+
+@pytest.fixture
+async def app(settings: Settings, clock: FixedClock) -> AsyncIterator[FastAPI]:
+    application = create_app(settings, clock=clock)
+    async with application.router.lifespan_context(application):
+        yield application
+
+
+@pytest.fixture
+async def family(seed: Seed) -> Family:
+    return await seed()
+
+
+@pytest.fixture
+def issue_code(db: Database, clock: FixedClock) -> Callable[[Family], Awaitable[str]]:
+    """``await issue_code(family)`` → a fresh pairing code issued by that family's parent."""
+
+    async def _issue(family: Family) -> str:
+        use_case = IssueEnrollCode(SqlUnitOfWork(db.sessions, clock), clock)
+        return await use_case(Actor.parent(family.parent_id), family.child_id)
+
+    return _issue
+
+
+@pytest.fixture
+def call(app: FastAPI) -> Call:
+    """``await call("POST", path, json=..., peer=..., headers=...)`` from a given client address."""
+
+    async def _call(method: str, path: str, *, peer: str = AGENT_IP, **kwargs: Any) -> httpx.Response:
+        transport = httpx.ASGITransport(app=app, client=(peer, 50123))
+        async with httpx.AsyncClient(transport=transport, base_url="http://ogk.test") as client:
+            return await client.request(method, path, **kwargs)
+
+    return _call
