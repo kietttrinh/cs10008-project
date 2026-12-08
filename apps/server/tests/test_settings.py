@@ -189,3 +189,30 @@ def test_f4_5_token_and_policy_kids_must_be_different(env: dict[str, str], monke
     monkeypatch.setenv("OGK_POLICY_KID", env["OGK_TOKEN_KID"])
     with pytest.raises(KeyFileError, match="kid"):
         load_server_keys(Settings())
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "sqlite+aiosqlite:///:memory:",
+        "sqlite+aiosqlite://",  # no path = in memory too
+        "sqlite+aiosqlite:///",
+        "sqlite+aiosqlite:///file:ogk?mode=memory&cache=shared&uri=true",
+        "sqlite:///:memory:",
+    ],
+)
+def test_settings_refuse_an_in_memory_database(env: dict[str, str], monkeypatch: pytest.MonkeyPatch, url: str) -> None:
+    """Each pooled connection would get its own empty database: writes vanish, WAL is off (review PR #50)."""
+    monkeypatch.setenv("OGK_DATABASE_URL", url)
+    with pytest.raises(ValidationError, match="in-memory"):
+        Settings()
+
+
+@pytest.mark.parametrize(
+    "url", ["sqlite+aiosqlite:///./ogk.db", "sqlite+aiosqlite:////var/lib/ogk/ogk.db", "postgresql+asyncpg://db/ogk"]
+)
+def test_settings_accept_a_file_or_server_database(
+    env: dict[str, str], monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
+    monkeypatch.setenv("OGK_DATABASE_URL", url)
+    assert Settings().database_url == url

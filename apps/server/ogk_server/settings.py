@@ -18,8 +18,9 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from ogk_core.protocol.messages import KID_PATTERN
-from pydantic import Field, IPvAnyAddress
+from pydantic import Field, IPvAnyAddress, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import make_url
 
 ED25519_RAW_KEY_LEN = 32
 
@@ -44,6 +45,20 @@ class Settings(BaseSettings):
     policy_kid: str = Field(pattern=KID_PATTERN)
     # Peers whose X-Forwarded-For is trusted (04 §5.2): Caddy on the same host. JSON list in env.
     trusted_proxies: frozenset[IPvAnyAddress] = frozenset({IPv4Address("127.0.0.1")})
+
+    @field_validator("database_url")
+    @classmethod
+    def _file_or_server_database(cls, value: str) -> str:
+        """An in-memory SQLite gives each pooled connection its own empty database: writes vanish."""
+        url = make_url(value)
+        if url.get_backend_name() == "sqlite" and _sqlite_in_memory(url.database, url.query.get("mode")):
+            raise ValueError("an in-memory SQLite database is refused: set OGK_DATABASE_URL to a file")
+        return value
+
+
+def _sqlite_in_memory(database: str | None, mode: object) -> bool:
+    """``…:///:memory:``, no path at all, or a ``file:…?mode=memory`` URI."""
+    return not database or database == ":memory:" or mode == "memory" or "mode=memory" in database
 
 
 @dataclass(frozen=True)
