@@ -31,6 +31,7 @@ from ogk_agent.store.tokens import RefreshUncertain, Unauthorized
 log = structlog.get_logger()
 
 _HEARTBEAT_BYTES = 2048
+_MAX_BUDGET_ENTRIES = 64  # the server rejects a heartbeat with more budget entries
 _HEARTBEAT_REPLY_BYTES = 256 * 1024
 _BATCH_REPLY_BYTES = 64 * 1024
 _WIRE_FLAGS = ("clock_tamper", "policy_expired", "tls_pin_mismatch", "tray_unavailable")
@@ -245,11 +246,13 @@ class SyncClient(Module):
 
 
 def _encode_heartbeat(heartbeat: Heartbeat, budgets: Mapping[str, int]) -> bytes:
-    # Keep the required fields intact. Add budget entries in stable order as space permits.
+    # Keep the required fields intact. Add budget entries in key order until either limit stops them.
     encoded = heartbeat.model_dump_json().encode("utf-8")
     if len(encoded) > _HEARTBEAT_BYTES:
         raise InvalidResponse("heartbeat_size")
     for category in sorted(budgets):
+        if len(heartbeat.budget_used) == _MAX_BUDGET_ENTRIES:
+            break
         heartbeat.budget_used[category] = budgets[category]
         candidate = heartbeat.model_dump_json().encode("utf-8")
         if len(candidate) > _HEARTBEAT_BYTES:
