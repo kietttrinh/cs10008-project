@@ -92,14 +92,25 @@ class DeviceTokenService:
                 token, self._public, algorithms=[_ALGORITHM], audience=AUDIENCE, issuer=ISSUER, options=_DECODE_OPTIONS
             )
             self._check_times(claims)
+            if not isinstance(claims["jti"], str):
+                raise InvalidAccessToken
+            uuid.UUID(claims["jti"])  # ValueError → rejected: we only ever issue UUID ids
             return uuid.UUID(claims["sub"])
         except (jwt.PyJWTError, ValueError, TypeError, KeyError):
             raise InvalidAccessToken from None
 
     def _check_times(self, claims: dict[str, Any]) -> None:
+        """``exp``/``iat``/``nbf`` against the injected clock; the lifetime must be exactly ours."""
         now = self._clock.wall().timestamp()
-        exp, iat = claims["exp"], claims["iat"]
-        if not isinstance(exp, int) or not isinstance(iat, int):
+        exp, iat, nbf = claims["exp"], claims["iat"], claims.get("nbf", claims["iat"])
+        if not all(_is_timestamp(value) for value in (exp, iat, nbf)):
             raise InvalidAccessToken
-        if now > exp + LEEWAY_SEC or iat > now + LEEWAY_SEC:
+        if exp - iat != ACCESS_TTL_SEC:  # a token living longer than 15 min was not issued by us
             raise InvalidAccessToken
+        if now > exp + LEEWAY_SEC or iat > now + LEEWAY_SEC or nbf > now + LEEWAY_SEC:
+            raise InvalidAccessToken
+
+
+def _is_timestamp(value: Any) -> bool:
+    """An int number of seconds; ``True``/``False`` are ints in Python but not timestamps."""
+    return isinstance(value, int) and not isinstance(value, bool)

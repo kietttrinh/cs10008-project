@@ -117,6 +117,32 @@ def test_f4_5_access_token_from_the_future_is_rejected(key: SigningKey, tokens: 
         tokens.verify_access(_sign(key, _claims(iat=later, exp=later + 900)))
 
 
+@pytest.mark.parametrize(
+    "claims",
+    [
+        _claims(nbf=int(START.timestamp()) + 600),  # not valid yet
+        _claims(exp=int(START.timestamp()) + 86400),  # a day instead of 15 minutes
+        _claims(exp=int(START.timestamp()) + 899),
+        _claims(jti="not-a-uuid"),
+        _claims(jti=12345),
+        _claims(iat=True),  # bool is an int subclass in Python: not a timestamp
+        _claims(nbf="0"),
+    ],
+    ids=["nbf in the future", "exp = iat + 1 day", "exp = iat + 899", "jti not uuid", "jti int", "iat bool", "nbf str"],
+)
+def test_f4_5_access_token_rejects_claims_outside_the_contract(
+    key: SigningKey, tokens: DeviceTokenService, claims: dict[str, Any]
+) -> None:
+    """Our signature alone is not enough: the claims must be exactly what ``issue_access`` produces."""
+    with pytest.raises(InvalidAccessToken):
+        tokens.verify_access(_sign(key, claims))
+
+
+def test_f4_5_access_token_accepts_a_past_nbf(key: SigningKey, tokens: DeviceTokenService) -> None:
+    """``nbf`` is optional (we never set it); when present it is checked against the injected clock."""
+    assert tokens.verify_access(_sign(key, _claims(nbf=int(START.timestamp())))) == DEVICE
+
+
 def _alg_none(claims: dict[str, Any]) -> str:
     return f"{_b64({'alg': 'none', 'typ': 'JWT', 'kid': KID})}.{_b64(claims)}."
 
