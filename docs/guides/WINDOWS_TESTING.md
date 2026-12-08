@@ -83,7 +83,7 @@ Use a disposable test VM: the commands add Windows Firewall rules and machine-wi
    .\.venv\Scripts\python.exe -m ogk_agent.service debug --dev-tray
    ```
 
-2. Run `doh-apply` as Administrator in a second PowerShell window. With the five bundled providers, expect 10 DoH rules (TCP and UDP 443), two system-wide port 853 rules, and two port 53 rules per installed browser or system tool on the list. The port 53 and 853 rules exclude loopback. Expect `policies=13` with the default proxy setting.
+2. Run `doh-apply` as Administrator in a second PowerShell window. With the five bundled providers, expect 10 DoH rules (TCP and UDP 443), two system-wide port 853 rules, and two port 53 rules per installed program path on the list (on 64-bit Windows each system tool has a `System32` and a `SysWOW64` path). The port 53 and 853 rules exclude loopback. Expect `policies=13` with the default proxy setting.
 
    ```powershell
    .\.venv\Scripts\python.exe -I -m ogk_agent.service doh-apply
@@ -108,6 +108,15 @@ Use a disposable test VM: the commands add Windows Firewall rules and machine-wi
    ```
 
    The first lookup should fail. The second should succeed through the running agent. The third should also succeed when the agent is listening on IPv6. To check TCP 853, use `Test-NetConnection -ComputerName <lab-resolver> -Port 853` with a lab resolver confirmed reachable on that port before applying the rules.
+
+   On 64-bit Windows, check the 32-bit copy as well, still from the Standard account. Run the first command once before `doh-apply` too: it must answer then, otherwise a later failure proves nothing.
+
+   ```powershell
+   & "$env:SystemRoot\SysWOW64\nslookup.exe" <lab name> <lab resolver>
+   & "$env:SystemRoot\SysWOW64\nslookup.exe" <lab name> 127.0.0.1
+   ```
+
+   After `doh-apply`, the first lookup should be blocked and the second should still resolve. Run the agent and `doh-apply` with 64-bit Python: a 32-bit agent would see a redirected `System32`.
 
 5. If the VM needs a browser proxy, set `allow_proxy = true` in `%ProgramData%\OGK\config.toml` as Administrator and rerun `doh-apply`. Expect `policies=8`. The earlier browser proxy values should return, and the DNS policies should still appear.
 
