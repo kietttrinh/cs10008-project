@@ -22,6 +22,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ogk_server.application.enroll import EnrollCodeExpired, EnrollCodeNotFound, EnrollCodeUsed, EnrollError
 from ogk_server.application.heartbeat import DeviceMismatch, DeviceNotActive, HeartbeatError
+from ogk_server.application.policy_sync import NoPolicy
 from ogk_server.application.ports import NotFound
 from ogk_server.application.tokens import InvalidRefresh
 
@@ -55,6 +56,10 @@ async def _heartbeat_error(_request: Request, exc: Exception) -> JSONResponse:
     if isinstance(exc, DeviceMismatch):
         return problem(403, exc.code)
     raise exc
+
+
+async def _no_policy(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(404, "no_policy")
 
 
 async def _invalid_refresh(_request: Request, _exc: Exception) -> JSONResponse:
@@ -120,6 +125,7 @@ def install_problem_handlers(app: FastAPI) -> None:
     app.add_exception_handler(EnrollError, _enroll_error)
     app.add_exception_handler(HeartbeatError, _heartbeat_error)
     app.add_exception_handler(InvalidRefresh, _invalid_refresh)
+    app.add_exception_handler(NoPolicy, _no_policy)
     app.add_exception_handler(NotFound, _not_found)
     app.add_exception_handler(RateLimited, _rate_limited)
     app.add_exception_handler(RequestValidationError, _validation)

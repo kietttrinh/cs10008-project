@@ -10,25 +10,30 @@ Owner: SV-Server · Task: T-011, T-012, T-040
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Awaitable, Callable, Coroutine
 from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, Request, Response, status
+from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from ogk_core.protocol.messages import (
     EnrollRequest,
     EnrollResponse,
     Heartbeat,
     HeartbeatResponse,
+    SignedEnvelope,
     TokenPair,
     TokenRefreshRequest,
 )
 
 from ogk_server.api.client_ip import client_ip
+from ogk_server.api.etag import if_none_match_hits, policy_etag
 from ogk_server.api.problems import RateLimited
 from ogk_server.application.enroll import EnrollDevice
 from ogk_server.application.heartbeat import HeartbeatError, RecordHeartbeat
+from ogk_server.application.policy_sync import GetLatestPolicy
 from ogk_server.application.ports import DeviceRecord, UnitOfWork
 from ogk_server.application.tokens import RefreshDeviceTokens
 from ogk_server.auth.deps import current_device
@@ -156,6 +161,32 @@ async def heartbeat(
         raise
     log.debug("heartbeat_recorded", device_id=str(device.id))
     return response
+
+
+def get_latest_policy(uow: UnitOfWork = Depends(get_read_uow)) -> GetLatestPolicy:  # noqa: B008
+    return GetLatestPolicy(uow)
+
+
+@router.get("/policy", response_model=None)
+async def policy(
+    request: Request,
+    device: DeviceRecord = Depends(current_device),  # noqa: B008
+    use_case: GetLatestPolicy = Depends(get_latest_policy),  # noqa: B008
+) -> Response:
+    """The child's newest signed policy: 200 + envelope, or 304 if ``If-None-Match`` names it; 401/404.
+
+    ``ETag: "v<version>"``; ``Cache-Control: no-cache`` (may be stored, must be revalidated).
+    The stored signature is served as is; the agent verifies it with the key pinned at /enroll.
+    """
+    record = await use_case(device)
+    headers = {"ETag": policy_etag(record.version), "Cache-Control": "no-cache"}
+    sent = ",".join(request.headers.getlist("if-none-match")) or None  # repeated headers form one list
+    if if_none_match_hits(sent, headers["ETag"]):
+        log.debug("policy_served", device_id=str(device.id), version=record.version, status=304)
+        return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
+    envelope = SignedEnvelope(body=record.body, kid=record.kid, sig=base64.b64encode(record.signature).decode())
+    log.debug("policy_served", device_id=str(device.id), version=record.version, status=200)
+    return JSONResponse(envelope.model_dump(mode="json"), headers=headers)
 
 
 router.include_router(enroll_router)

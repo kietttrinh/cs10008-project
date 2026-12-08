@@ -1,0 +1,196 @@
+"""GET /api/v1/policy end to end: signed envelope, ETag/If-None-Match/304, scoped to the token's child.
+
+Owner: SV-Server · Task: T-012
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import uuid
+from typing import TYPE_CHECKING, Any
+
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from fastapi import FastAPI
+from ogk_core.crypto.signing import sign, verify
+from ogk_core.domain.policy_parser import parse_policy_body
+from ogk_core.domain.schedule import Schedule
+from ogk_core.protocol.messages import PolicyBody, SignedEnvelope
+from ogk_server.api.problems import PROBLEM_JSON
+from ogk_server.settings import Settings, load_server_keys
+from structlog.testing import capture_logs
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
+    import httpx
+    from conftest import AddPolicy, Family, HoldWriteLock, Seed
+
+    Call = Callable[..., Awaitable[httpx.Response]]
+
+
+def _bearer(app: FastAPI, device_id: uuid.UUID) -> dict[str, str]:
+    return {"Authorization": f"Bearer {app.state.tokens.issue_access(device_id)}"}
+
+
+async def _get(call: Call, app: FastAPI, device_id: uuid.UUID, if_none_match: str | None = None) -> httpx.Response:
+    headers = _bearer(app, device_id)
+    if if_none_match is not None:
+        headers["If-None-Match"] = if_none_match
+    return await call("GET", "/api/v1/policy", headers=headers)
+
+
+def _policy_body(child_id: uuid.UUID, version: int) -> dict[str, Any]:
+    """A body the way T-020 will build it: through the shared ``PolicyBody`` model."""
+    body = {
+        "policy_id": str(uuid.uuid4()),
+        "child_id": str(child_id),  # = str(EnrollResponse.child_id): lower-case, hyphenated
+        "version": version,
+        "issued_at": "2026-12-08T09:00:00Z",
+        "expires_at": "2026-12-15T09:00:00Z",
+        "tz": "Asia/Ho_Chi_Minh",
+        "quota_min": {"weekday": 90, "weekend": 150},
+        "schedule": {"weekday": Schedule.all_open().to_b64(), "weekend": Schedule.all_open().to_b64()},
+        "budgets": [{"category": "games", "minutes": 45}],
+        "apps": [{"sha256": "ab" * 32, "name": "game.exe", "category": "games", "verdict": "limit"}],
+        "domains": [{"suffix": "game.example", "category": "games", "verdict": "limit"}],
+        "category_verdicts": {"uncategorized": "allow"},
+        "safesearch": "strict",
+        "set_by": {"display": "Mẹ", "at": "2026-12-08T08:59:00Z"},  # non-ASCII on purpose: JCS is UTF-8
+    }
+    return PolicyBody.model_validate(body).model_dump(mode="json")
+
+
+async def _publish(settings: Settings, add_policy: AddPolicy, child_id: uuid.UUID, version: int) -> None:
+    """Sign with the server's real policy key and store the row, as T-020's PublishPolicy will."""
+    key = load_server_keys(settings).policy
+    envelope = sign(key.private, _policy_body(child_id, version), key.kid)
+    await add_policy(child_id, version, body=envelope.body, signature=base64.b64decode(envelope.sig), kid=key.kid)
+
+
+def _assert_problem(response: httpx.Response, status: int, code: str) -> None:
+    assert response.status_code == status, response.text
+    assert response.headers["content-type"] == PROBLEM_JSON
+    assert response.json()["code"] == code
+
+
+# --- 200 -------------------------------------------------------------------------------------
+
+
+async def test_f4_6_policy_200_with_etag(
+    app: FastAPI, call: Call, settings: Settings, family: Family, add_policy: AddPolicy
+) -> None:
+    for version in (1, 2):
+        await _publish(settings, add_policy, family.child_id, version)
+    response = await _get(call, app, family.device_id)
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"] == "application/json"
+    assert response.headers["ETag"] == '"v2"'
+    assert response.headers["Cache-Control"] == "no-cache"
+    assert set(response.json()) == {"body", "alg", "kid", "sig"}
+    envelope = SignedEnvelope.model_validate_json(response.content)
+    assert (envelope.alg, envelope.kid, envelope.body["version"]) == ("Ed25519", app.state.policy_kid, 2)
+
+
+async def test_f4_3_contract_served_policy_verifies_and_parses(
+    app: FastAPI, call: Call, settings: Settings, family: Family, add_policy: AddPolicy
+) -> None:
+    """PolicyBody → sign → SQLite JSON column → HTTP → what the agent does: verify, then parse."""
+    await _publish(settings, add_policy, family.child_id, 1)
+    envelope = SignedEnvelope.model_validate_json((await _get(call, app, family.device_id)).content)
+    pinned = {app.state.policy_kid: Ed25519PublicKey.from_public_bytes(base64.b64decode(app.state.server_pubkey))}
+    policy = parse_policy_body(verify(pinned, envelope))  # the key the agent pinned at /enroll
+    assert (policy.version, policy.child_id) == (1, str(family.child_id))
+
+
+@pytest.mark.parametrize("header", ['"v1"', 'W/"v1"', '"v0", "v1"'], ids=["older", "older weak", "older list"])
+async def test_f4_6_policy_newer_than_the_agent_copy_is_200(
+    app: FastAPI, call: Call, family: Family, add_policy: AddPolicy, header: str
+) -> None:
+    await add_policy(family.child_id, 1)
+    await add_policy(family.child_id, 2)
+    response = await _get(call, app, family.device_id, header)
+    assert response.status_code == 200 and response.headers["ETag"] == '"v2"'
+
+
+# --- 304 -------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("header", ['"v2"', 'W/"v2"', '"v1", "v2"', "*"], ids=["strong", "weak", "list", "star"])
+async def test_f4_6_policy_304_when_the_agent_is_up_to_date(
+    app: FastAPI, call: Call, family: Family, add_policy: AddPolicy, header: str
+) -> None:
+    await add_policy(family.child_id, 1)
+    await add_policy(family.child_id, 2)
+    response = await _get(call, app, family.device_id, header)
+    assert response.status_code == 304
+    assert response.content == b""
+    assert response.headers["ETag"] == '"v2"'
+    assert response.headers["Cache-Control"] == "no-cache"
+
+
+# --- 401 / 404 -------------------------------------------------------------------------------
+
+
+async def test_f4_6_policy_404_when_the_child_has_none(app: FastAPI, call: Call, family: Family) -> None:
+    _assert_problem(await _get(call, app, family.device_id), 404, "no_policy")
+
+
+async def test_f4_6_policy_404_even_for_star(app: FastAPI, call: Call, family: Family) -> None:
+    """``*`` matches only an existing representation (RFC 9110 §13.1.2): no policy is still 404."""
+    _assert_problem(await _get(call, app, family.device_id, "*"), 404, "no_policy")
+
+
+async def test_f4_6_policy_without_a_token_is_401(call: Call) -> None:
+    _assert_problem(await call("GET", "/api/v1/policy"), 401, "invalid_token")
+
+
+async def test_f4_6_policy_of_a_revoked_device_is_401(
+    app: FastAPI, call: Call, seed: Seed, add_policy: AddPolicy
+) -> None:
+    family = await seed(device_status="revoked")
+    await add_policy(family.child_id, 1)
+    _assert_problem(await _get(call, app, family.device_id), 401, "invalid_token")
+
+
+async def test_f4_6_policy_is_always_the_token_child(
+    app: FastAPI, call: Call, family: Family, seed: Seed, add_policy: AddPolicy
+) -> None:
+    """Nothing in the request can pick another child (anti-IDOR): no parameter is read at all."""
+    other = await seed()
+    await add_policy(family.child_id, 1)
+    await add_policy(other.child_id, 5)
+    response = await call(
+        "GET",
+        f"/api/v1/policy?child_id={other.child_id}&device_id={other.device_id}",
+        headers=_bearer(app, family.device_id) | {"X-Child-Id": str(other.child_id)},
+    )
+    assert response.status_code == 200 and response.headers["ETag"] == '"v1"'
+
+
+# --- Performance / logs ----------------------------------------------------------------------
+
+
+async def test_f4_6_policy_does_not_wait_for_the_write_lock(
+    app: FastAPI, call: Call, family: Family, add_policy: AddPolicy, hold_write_lock: HoldWriteLock
+) -> None:
+    """Authentication (cache miss) and the policy read both use the read-only unit of work."""
+    await add_policy(family.child_id, 1)
+    async with hold_write_lock():
+        response = await asyncio.wait_for(_get(call, app, family.device_id), 2.0)
+    assert response.status_code == 200
+
+
+async def test_f4_6_policy_logs_ids_only(
+    app: FastAPI, call: Call, family: Family, add_policy: AddPolicy, caplog: pytest.LogCaptureFixture
+) -> None:
+    await add_policy(family.child_id, 1, body={"set_by": {"display": "secret-parent-name"}})
+    with capture_logs() as events:
+        await _get(call, app, family.device_id)
+        await _get(call, app, family.device_id, '"v1"')
+    assert [(e["event"], e["log_level"], e["status"], e["version"]) for e in events] == [
+        ("policy_served", "debug", 200, 1),
+        ("policy_served", "debug", 304, 1),
+    ]
+    assert "secret-parent-name" not in repr(events) + caplog.text
