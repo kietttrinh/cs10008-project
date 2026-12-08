@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: f169ccda7bcfa4dd6e8966a13054bd3c93e6418939e719a5ab4985780a889474 — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: 5864391980bfdf8c48d47034a1f2fb924b6cc5b89f9553ce861cb07f07fc8ff2 — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -607,7 +607,7 @@ The agent **actively** opens a WSS connection to the server and keeps it open (t
 
 ## 9. Configuration, logging and observability
 
-- **Configuration:** the agent reads `config.toml` with the standard-library `tomllib` and has no environment override, because a SYSTEM service has no safe environment path. The server uses `pydantic-settings`, sources: environment variables > `config.toml`. Server secrets (`OGK_SIGNING_KEY`, `OGK_DATA_KEY`) only via env/secret file with mode 600.
+- **Configuration:** the agent reads `config.toml` with the standard-library `tomllib` and has no environment override, because a SYSTEM service has no safe environment path. The server uses `pydantic-settings`, sources: environment variables > `config.toml`. Server secrets only via files with mode 600, never committed: **two separate Ed25519 keys** — `OGK_TOKEN_KEY_FILE` + `OGK_TOKEN_KID` (signs access tokens, server-only) and `OGK_POLICY_KEY_FILE` + `OGK_POLICY_KID` (signs policies/commands, its public key is pinned by agents) — the server refuses to start if both are the same key or share a `kid`; plus `OGK_DATA_KEY` (AES-GCM, T-051).
 - **Logging:** structlog JSON; a `redact_pii` processor removes every key outside the allowlist; agent logs in `C:\ProgramData\OGK\logs` (rotating 5 × 2 MB). The agent's `drop_private_keys` processor keeps only keys of a fixed allowlist (`ALLOWED_KEYS` in `service/logging_setup.py`); a test fails if a log call uses a key outside the list.
 - **Metrics:** `/metrics` endpoint (Prometheus text, localhost only) — number of WS connections, command latency, average outbox size.
-- **Health:** `/healthz` (alive), `/readyz` (DB ok, signing key loaded).
+- **Health:** `/healthz` (alive), `/readyz` (signing keys loaded, the DB answers and its schema is at the Alembic head the code expects — 503 until `alembic upgrade head` has run).
