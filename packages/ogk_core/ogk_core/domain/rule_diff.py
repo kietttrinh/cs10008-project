@@ -9,7 +9,7 @@ import base64
 from collections.abc import Iterator
 from datetime import datetime
 from enum import StrEnum
-from typing import Annotated, TypedDict
+from typing import Annotated, Literal, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -26,6 +26,11 @@ type Category = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,31}$")]
 type ScheduleRow = Annotated[str, Field(pattern=r"^[0-9a-f]{12}$")]
 type ChangeDetails = tuple[RuleChangeCode, str, dict[str, RuleParam]]
 type AppKey = tuple[str, str]
+type SafeSearch = Literal["off", "moderate", "strict"]
+
+MAX_CATEGORIES = 1024
+MAX_DOMAIN_RULES = 20000  # the same limit as the signed policy parser
+MAX_APP_RULES = 2000
 
 
 class RuleChangeCode(StrEnum):
@@ -42,6 +47,9 @@ class RuleChangeCode(StrEnum):
     DOMAIN_UNBLOCKED = "policy.domain_unblocked"
     APP_BLOCKED = "policy.app_blocked"
     APP_UNBLOCKED = "policy.app_unblocked"
+    CATEGORY_BLOCKED = "policy.category_blocked"
+    CATEGORY_UNBLOCKED = "policy.category_unblocked"
+    SAFESEARCH_UPDATED = "policy.safesearch_updated"
 
 
 class RuleChangeView(TypedDict):
@@ -116,8 +124,11 @@ class RulesSnapshot(_StrictRecord):
     quota_weekend: Minutes
     schedule: Annotated[tuple[ScheduleRow, ...], Field(min_length=7, max_length=7)]
     budgets: Annotated[dict[Category, Minutes | None], Field(max_length=64)]
-    domains: Annotated[tuple[_DomainSetting, ...], Field(max_length=20000)]
-    apps: Annotated[tuple[_AppSetting, ...], Field(max_length=2000)]
+    domains: Annotated[tuple[_DomainSetting, ...], Field(max_length=MAX_DOMAIN_RULES)]
+    apps: Annotated[tuple[_AppSetting, ...], Field(max_length=MAX_APP_RULES)]
+    # None means a file written before these settings were stored. It gives no baseline, so no false change.
+    category_verdicts: Annotated[dict[Category, Verdict], Field(max_length=MAX_CATEGORIES)] | None = None
+    safesearch: SafeSearch | None = None
 
     @classmethod
     def from_policy(cls, policy: Policy) -> RulesSnapshot:
@@ -138,6 +149,8 @@ class RulesSnapshot(_StrictRecord):
             apps=tuple(
                 _AppSetting(name=rule.exe_name, sha256=rule.sha256, verdict=rule.verdict) for rule in policy.app_rules
             ),
+            category_verdicts=dict(policy.category_verdicts),
+            safesearch=policy.safesearch,
         )
 
     def to_json(self) -> str:
@@ -192,6 +205,26 @@ def _schedule_changes(old: RulesSnapshot, new: RulesSnapshot) -> Iterator[Change
             )
 
 
+def _safesearch_changes(old: RulesSnapshot, new: RulesSnapshot) -> Iterator[ChangeDetails]:
+    if old.safesearch is not None and new.safesearch is not None and old.safesearch != new.safesearch:
+        yield RuleChangeCode.SAFESEARCH_UPDATED, "", {"from_level": old.safesearch, "to_level": new.safesearch}
+
+
+def _blocked_categories(categories: dict[str, Verdict]) -> dict[str, str]:
+    return {category: category for category, verdict in categories.items() if verdict == Verdict.BLOCK}
+
+
+def _category_changes(old: RulesSnapshot, new: RulesSnapshot) -> Iterator[ChangeDetails]:
+    if old.category_verdicts is None or new.category_verdicts is None:
+        return
+    yield from _block_changes(
+        _blocked_categories(old.category_verdicts),
+        _blocked_categories(new.category_verdicts),
+        RuleChangeCode.CATEGORY_BLOCKED,
+        RuleChangeCode.CATEGORY_UNBLOCKED,
+    )
+
+
 def _blocked_domains(snapshot: RulesSnapshot) -> dict[str, str]:
     # The policy uses the last rule when two rules have the same suffix.
     by_suffix = {rule.suffix: rule.verdict for rule in snapshot.domains}
@@ -228,6 +261,8 @@ def diff_rules(
     for changes in (
         _minute_changes(old, new),
         _schedule_changes(old, new),
+        _safesearch_changes(old, new),
+        _category_changes(old, new),
         _block_changes(
             _blocked_domains(old), _blocked_domains(new), RuleChangeCode.DOMAIN_BLOCKED, RuleChangeCode.DOMAIN_UNBLOCKED
         ),
