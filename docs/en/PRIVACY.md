@@ -1,4 +1,4 @@
-<!-- source: PRIVACY.md sha256: 4be89b52dd6846255061cd1f85d86af8abc66fa95b242e6abea6cc578b5f373b — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: 885b316300ca1d52c29c095f0e8e9378359e2a7b324126505a84ebad0f7e434f — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
@@ -71,6 +71,7 @@ The `ogk_lang` cookie (`vi`/`en`, 1 year) only stores the language choice on the
 | Optional DNS-over-TLS settings in `%ProgramData%\OGK\config.toml` (`dot_mode`, `dot_server` = the resolver's IP address, `dot_pin_sha256` = hash of its public key) | Encrypt the hop to the family's resolver and pin its key (T-064); set by the parent or administrator, a Standard account cannot edit the file (T-053); **never sent to the server** | Until uninstall; visible to the parent/administrator |
 | "No DoT" memory (per resolver address) | Do not retry a resolver that did not answer DoT on every query | 10 minutes, RAM only, lost on restart |
 | The child's tray language (`%APPDATA%\OGK\prefs.json`) | Show the language the child chose; **never sent to the server**, the parent cannot force it | Until uninstall |
+| Rule change log (`rule_changes.jsonl`): rule codes, numbers, blocked domain and app names, category verdicts and the SafeSearch level, the parent's display name, policy issue times, and a rule snapshot for comparison (including executable hashes) | Let the child see what their parents changed, even while offline | Keep up to 100 newest entries. The `purge` command keeps this file because it holds rules. Removed at uninstall |
 
 ## 6. What OGK **NEVER** collects
 

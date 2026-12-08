@@ -70,6 +70,7 @@ Cookie `ogk_lang` (`vi`/`en`, 1 năm) chỉ lưu lựa chọn ngôn ngữ ở tr
 | Cài đặt DNS-over-TLS tùy chọn trong `%ProgramData%\OGK\config.toml` (`dot_mode`, `dot_server` = địa chỉ IP của resolver, `dot_pin_sha256` = hash của khóa công khai của nó) | Mã hóa chặng tới resolver của gia đình và ghim khóa của nó (T-064); do phụ huynh hoặc quản trị viên đặt, tài khoản Standard không sửa được file (T-053); **không bao giờ gửi lên server** | Đến khi gỡ cài đặt; phụ huynh/quản trị viên xem được |
 | Bộ nhớ "không có DoT" (theo từng địa chỉ resolver) | Không thử lại resolver đã không trả lời DoT ở mọi truy vấn | 10 phút, chỉ trong RAM, mất khi khởi động lại |
 | Ngôn ngữ tray của trẻ (`%APPDATA%\OGK\prefs.json`) | Hiển thị đúng ngôn ngữ trẻ chọn; **không gửi lên server**, phụ huynh không ép được | Đến khi gỡ cài đặt |
+| Nhật ký thay đổi quy tắc (`rule_changes.jsonl`): mã quy tắc, số liệu, tên miền và ứng dụng bị chặn, phán quyết theo danh mục và mức SafeSearch, tên hiển thị của phụ huynh, thời điểm phát hành policy và bản chụp quy tắc để so sánh (gồm mã băm file thực thi) | Trẻ xem được cha mẹ đã thay đổi quy tắc nào, kể cả khi mất mạng | Giữ tối đa 100 mục mới nhất. Lệnh `purge` giữ lại tệp vì tệp lưu quy tắc. Xóa khi gỡ cài đặt |
 
 ## 6. Những gì OGK **KHÔNG BAO GIỜ** thu thập
 
