@@ -3,13 +3,17 @@
 One write transaction: store the device's health snapshot (overwritten, no history: PRIVACY.md),
 read the latest policy version of its child, and audit a newly raised ``clock_tamper`` (F1.5).
 "Newly" is decided against the stored snapshot, not memory, so a server restart does not audit
-the same flag twice. ``server_time`` is read after the commit: a commit that waited for the write
-lock must not hand the agent a time from before the wait.
+the same flag twice; and at most one row per device per ``CLOCK_TAMPER_AUDIT_WINDOW``, so a
+device toggling the flag cannot flood the append-only log (review T-012 sec #3).
+``server_time`` is read after the commit: a commit that waited for the write lock must not hand
+the agent a time from before the wait.
 
 Owner: SV-Server · Task: T-012
 """
 
 from __future__ import annotations
+
+from datetime import timedelta
 
 from ogk_core.domain.clock import Clock
 from ogk_core.protocol.messages import Heartbeat, HeartbeatResponse
@@ -18,6 +22,7 @@ from ogk_server.application.ports import Actor, DeviceHealth, DeviceRecord, NotF
 
 CLOCK_TAMPER = "clock_tamper"
 CLOCK_TAMPER_AUDIT = "device.clock_tamper_detected"
+CLOCK_TAMPER_AUDIT_WINDOW = timedelta(hours=1)
 
 
 class HeartbeatError(Exception):
@@ -58,7 +63,12 @@ class RecordHeartbeat:
                 raise DeviceNotActive from None
             latest = await uow.policies.latest_version(device.child_id, Actor.child_view(device.child_id))
             if CLOCK_TAMPER in health.flags and (previous is None or CLOCK_TAMPER not in previous.flags):
-                await uow.audit.append(Actor.system(), None, CLOCK_TAMPER_AUDIT, f"device:{device.id}")
+                await self._audit_clock_tamper(uow, device)
             await uow.commit()
         # pending_commands set explicitly: the route serializes with exclude_unset (T-044 fills it)
         return HeartbeatResponse(server_time=self._clock.wall(), latest_policy_version=latest, pending_commands=[])
+
+    async def _audit_clock_tamper(self, uow: UnitOfWork, device: DeviceRecord) -> None:
+        target = f"device:{device.id}"
+        if not await uow.audit.exists_since(CLOCK_TAMPER_AUDIT, target, self._clock.wall() - CLOCK_TAMPER_AUDIT_WINDOW):
+            await uow.audit.append(Actor.system(), None, CLOCK_TAMPER_AUDIT, target)

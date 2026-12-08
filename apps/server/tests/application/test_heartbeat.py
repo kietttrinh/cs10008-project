@@ -11,7 +11,12 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from ogk_core.protocol.messages import Heartbeat
-from ogk_server.application.heartbeat import DeviceMismatch, DeviceNotActive, RecordHeartbeat
+from ogk_server.application.heartbeat import (
+    CLOCK_TAMPER_AUDIT_WINDOW,
+    DeviceMismatch,
+    DeviceNotActive,
+    RecordHeartbeat,
+)
 from ogk_server.application.ports import DeviceRecord
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
@@ -140,14 +145,35 @@ async def test_f1_5_clock_tamper_on_the_first_heartbeat_is_audited(
     assert len(await _tamper_audits(db)) == 1
 
 
-async def test_f1_5_clock_tamper_raised_again_after_clearing_is_audited_again(
+async def test_f1_5_clock_tamper_raised_again_after_the_window_is_audited_again(
     db: Database, clock: FixedClock, family: Family
 ) -> None:
     """The previous flags come from the table, so a server restart (new use case) changes nothing."""
-    for flags in (["clock_tamper"], ["clock_tamper"], [], ["clock_tamper"]):
+    for flags in (["clock_tamper"], ["clock_tamper"], []):
         await RecordHeartbeat(SqlUnitOfWork(db.sessions, clock), clock)(
             _device(family), _heartbeat(family, flags=flags)
         )
+    clock.advance(CLOCK_TAMPER_AUDIT_WINDOW + timedelta(seconds=1))  # a row exactly one window old still counts
+    await RecordHeartbeat(SqlUnitOfWork(db.sessions, clock), clock)(
+        _device(family), _heartbeat(family, flags=["clock_tamper"])
+    )
+    assert len(await _tamper_audits(db)) == 2
+
+
+async def test_f1_5_clock_tamper_flapping_audited_at_most_once_per_window(
+    db: Database, clock: FixedClock, record: RecordHeartbeat, family: Family
+) -> None:
+    """A device toggling the flag every heartbeat must not flood the append-only log (review T-012 sec #3)."""
+    for i in range(12):
+        await record(_device(family), _heartbeat(family, flags=["clock_tamper"] if i % 2 == 0 else []))
+        clock.advance(timedelta(seconds=5))
+    assert len(await _tamper_audits(db)) == 1
+
+
+async def test_f1_5_the_window_is_per_device(db: Database, record: RecordHeartbeat, family: Family, seed: Seed) -> None:
+    other = await seed()
+    await record(_device(family), _heartbeat(family, flags=["clock_tamper"]))
+    await record(_device(other), _heartbeat(other, flags=["clock_tamper"]))
     assert len(await _tamper_audits(db)) == 2
 
 

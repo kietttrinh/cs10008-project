@@ -224,6 +224,10 @@ class AuditRepo(Protocol):
         """Append one hash-chained row (05 §3.4); only ``parent``/``admin``/``system`` actors. No floats."""
         ...
 
+    async def exists_since(self, action: str, target: str, since: datetime) -> bool:
+        """True if a row with this ``action`` and ``target`` was written at ``since`` or later (T-012)."""
+        ...
+
 
 class TokenIssuer(Protocol):
     """Token cryptography (``auth.device_tokens.DeviceTokenService``); never touches the database."""
