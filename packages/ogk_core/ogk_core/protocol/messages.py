@@ -11,9 +11,20 @@ import uuid
 from datetime import datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, StrictInt, field_validator
+from pydantic import (
+    AfterValidator,
+    AwareDatetime,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    StrictInt,
+    field_validator,
+)
 
 from ogk_core.domain.events import UsageEvent
+from ogk_core.domain.policy import HOSTNAME_MAX_LENGTH, HOSTNAME_PATTERN, ProcessInfo
+from ogk_core.domain.schedule import B64_LENGTH, MINUTES_PER_DAY
 
 # ---------- wire types shared by several messages ----------
 _RFC3339 = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$")
@@ -98,6 +109,102 @@ class HeartbeatResponse(BaseModel):
     latest_policy_version: int
     pending_commands: list[dict[str, Any]] = []
     next_heartbeat_sec: int = 55
+
+
+# ---------- signed policy body (F4.3; T-010 model, shared since T-012) ----------
+# The server builds and signs it, the agent verifies then parses it (`domain.policy_parser`).
+# Every field is signed through JCS(body), so a new field needs `schema_version` 2 and a Client
+# parser change first: the agent rejects unknown fields.
+_Identifier = Annotated[str, Field(min_length=1, max_length=128)]
+_Timestamp = Annotated[str, Field(min_length=1, max_length=64)]
+_Quota = Annotated[int, Field(ge=0, le=MINUTES_PER_DAY)]
+_EncodedSchedule = Annotated[str, Field(min_length=B64_LENGTH, max_length=B64_LENGTH)]
+_Hash = Annotated[str, Field(pattern=r"^[0-9a-fA-F]{64}$"), AfterValidator(str.lower)]
+_VerdictText = Literal["allow", "block", "limit"]
+_Hostname = Annotated[str, Field(min_length=1, max_length=HOSTNAME_MAX_LENGTH, pattern=HOSTNAME_PATTERN)]
+
+
+class _SignedWireModel(BaseModel):
+    # Signed fields must already have the right types, since coercion can change their meaning.
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class PolicyQuota(_SignedWireModel):
+    weekday: _Quota
+    weekend: _Quota
+
+
+class PolicySchedule(_SignedWireModel):
+    """Two whole 7×48 weeks, base64 (decided in T-012 §8 Q1: kept as merged in T-010)."""
+
+    weekday: _EncodedSchedule
+    weekend: _EncodedSchedule
+
+
+class PolicyBudget(_SignedWireModel):
+    category: Category
+    minutes: _Quota | None
+
+
+class PolicyApp(_SignedWireModel):
+    sha256: _Hash | None = None
+    name: Annotated[str, Field(max_length=255)]
+    category: Category
+    verdict: _VerdictText
+
+    @field_validator("name")
+    @classmethod
+    def _file_name(cls, name: str) -> str:
+        # A name-only rule must use the same file name format as the process it can match.
+        return ProcessInfo(name, None).exe_name
+
+
+class PolicyDomain(_SignedWireModel):
+    suffix: _Hostname
+    category: Category
+    verdict: _VerdictText
+
+
+class PolicySetBy(_SignedWireModel):
+    display: Annotated[str, Field(min_length=1, max_length=64)]
+    at: _Timestamp
+
+    @field_validator("display")
+    @classmethod
+    def _nonblank_display(cls, display: str) -> str:
+        # A restriction needs a visible name so the child knows who set it.
+        if not display.strip():
+            raise ValueError("display must contain a visible name")
+        return display
+
+
+class PolicyBody(_SignedWireModel):
+    schema_version: Annotated[int, Field(ge=1, le=1)] = 1
+    policy_id: _Identifier
+    child_id: _Identifier
+    version: Annotated[int, Field(ge=1)]
+    issued_at: _Timestamp
+    expires_at: _Timestamp
+    # An IANA name only (letters, digits, "_", "+", "-", up to three "/" parts). The pattern also keeps
+    # hostile text out of `ZoneInfo`, which on Windows turns it into a file path and can fail with
+    # PermissionError or OSError instead of a "not found" error (found by the fuzz test on Windows).
+    tz: Annotated[str, Field(pattern=r"^[A-Za-z][A-Za-z0-9_+\-]*(/[A-Za-z0-9_+\-]+){0,2}$", max_length=64)]
+    quota_min: PolicyQuota
+    schedule: PolicySchedule
+    budgets: Annotated[list[PolicyBudget], Field(max_length=MAX_BUDGET_ENTRIES)]
+    apps: Annotated[list[PolicyApp], Field(max_length=2000)]
+    domains: Annotated[list[PolicyDomain], Field(max_length=20000)]
+    category_verdicts: dict[Category, _VerdictText]
+    safesearch: Literal["off", "moderate", "strict"]
+    set_by: PolicySetBy
+
+    @field_validator("budgets")
+    @classmethod
+    def _unique_budget_categories(cls, budgets: list[PolicyBudget]) -> list[PolicyBudget]:
+        """Reject competing limits so the order of entries cannot decide a child's allowance."""
+        if len({budget.category for budget in budgets}) != len(budgets):
+            raise ValueError("each category must have at most one budget")
+        return budgets
 
 
 class EventBatch(BaseModel):
