@@ -6,9 +6,11 @@ Owner: SV-Server · Task: T-012
 from __future__ import annotations
 
 import base64
+import json
 import re
 import uuid
 from datetime import timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -29,6 +31,7 @@ if TYPE_CHECKING:
 
     Call = Callable[..., Awaitable[httpx.Response]]
 
+CLIENT_FIXTURE = Path(__file__).resolve().parents[4] / "packages/ogk_core/tests/fixtures/heartbeat_t014.json"
 UTC_Z = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$")
 
 
@@ -96,9 +99,7 @@ async def test_f4_6_server_time_is_fresh_utc_z(app: FastAPI, call: Call, clock: 
 
 
 @pytest.mark.parametrize("flag", ["policy_invalid", "policy_cache_error", "state_corrupt", "state_tampered"])
-async def test_f4_6_heartbeat_accepts_the_agent_error_flags(
-    app: FastAPI, call: Call, family: Family, flag: str
-) -> None:
+async def test_f4_6_heartbeat_with_client_flags_is_200(app: FastAPI, call: Call, family: Family, flag: str) -> None:
     """The agent raises these today but filters them out (`_WIRE_FLAGS`) until this server is deployed."""
     assert (await _beat(call, app, family.device_id, flags=[flag])).status_code == 200
 
@@ -109,6 +110,14 @@ async def test_f1_5_clock_tamper_over_http_is_audited(app: FastAPI, call: Call, 
     async with db.sessions() as session:
         rows = (await session.scalars(select(AuditLog).where(AuditLog.action == "device.clock_tamper_detected"))).all()
     assert [row.target for row in rows] == [f"device:{family.device_id}"]
+
+
+async def test_f4_6_client_t014_heartbeat_fixture_is_200(app: FastAPI, call: Call, family: Family) -> None:
+    """The exact bytes the Client's SyncClient (PR #59) sends, with this device's id: the server accepts them."""
+    sent = json.loads(CLIENT_FIXTURE.read_text(encoding="utf-8"))
+    sent["device_id"] = str(family.device_id)  # the agent sends its own id, the one in its token
+    response = await call("POST", "/api/v1/heartbeat", json=sent, headers=_bearer(app, family.device_id))
+    assert response.status_code == 200, response.text
 
 
 # --- 401 / 403 -------------------------------------------------------------------------------
