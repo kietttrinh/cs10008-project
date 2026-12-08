@@ -49,3 +49,17 @@ def test_f4_6_if_none_match_too_long_is_ignored() -> None:
     header = ", ".join(['"v3"'] * 300)
     assert len(header) > MAX_IF_NONE_MATCH
     assert not if_none_match_hits(header, '"v3"')
+
+
+@pytest.mark.parametrize("header", ['"v3-gzip"', 'W/"v3-zstd"', '"v3-br"', '"v1", "v3-gzip"'])
+def test_f4_6_if_none_match_tolerates_a_compression_suffix(header: str) -> None:
+    """A proxy that compresses the 200 (Caddy ``encode``) may tag it ``"v3-gzip"``; the agent may echo that.
+
+    Without this, every check would be a full 200 and the 304 path dead (net review T-012 I-1).
+    """
+    assert if_none_match_hits(header, '"v3"')
+
+
+@pytest.mark.parametrize("header", ['"v3-foo"', '"v3-gzip-gzip"', '"v30-gzip"', '"-gzip"'])
+def test_f4_6_if_none_match_other_suffixes_miss(header: str) -> None:
+    assert not if_none_match_hits(header, '"v3"')

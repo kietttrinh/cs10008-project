@@ -4,7 +4,8 @@ The tag is the policy version, ``"v<version>"``: versions only grow and a row is
 so one version always means the same signed bytes. ``If-None-Match`` uses the weak comparison of
 RFC 9110 §13.1.2 (``W/`` ignored), a comma-separated list, or ``*``. Parsing is a plain split
 with a length cap (no regex, so no backtracking); an over-long header is ignored, and the agent
-simply gets the full policy.
+simply gets the full policy. A tag a compressing proxy derived from ours (Caddy ``encode`` may
+turn ``"v41"`` into ``"v41-gzip"``) still matches: the content behind it is the same version.
 
 Owner: SV-Server · Task: T-012
 """
@@ -12,6 +13,7 @@ Owner: SV-Server · Task: T-012
 from __future__ import annotations
 
 MAX_IF_NONE_MATCH = 1024  # bytes; a real agent sends one tag (~6 bytes)
+_CODING_SUFFIXES = ("-gzip", "-zstd", "-br")  # what a compressing proxy may append inside the quotes
 
 
 def policy_etag(version: int) -> str:
@@ -28,6 +30,14 @@ def if_none_match_hits(header: str | None, current: str) -> bool:
             return True
         if tag.startswith("W/"):  # weak comparison: the prefix does not matter
             tag = tag[2:]
-        if tag == current:
+        if tag == current or _without_coding_suffix(tag) == current:
             return True
     return False
+
+
+def _without_coding_suffix(tag: str) -> str:
+    """``"v41-gzip"`` → ``"v41"``; any other tag unchanged (one suffix at most)."""
+    for suffix in _CODING_SUFFIXES:
+        if tag.endswith(f'{suffix}"'):
+            return tag[: -len(suffix) - 1] + '"'
+    return tag
