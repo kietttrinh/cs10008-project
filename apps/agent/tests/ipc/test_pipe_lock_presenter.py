@@ -164,6 +164,8 @@ async def test_nt1_a_lost_tray_is_relaunched_and_the_lock_returns(overlay: Overl
     client.client_close()
     await until(lambda: overlay.launcher.launched_sessions == [CHILD])
     replacement = await overlay.tray()
+    assert await replacement.next_message() == ipc.ClearLockScreen(generation=1)  # nothing is replayed
+    await overlay.bus.publish(LockRequested("parent_lock", "Parent"))  # the meter asks again
     shown = await replacement.next_message()
     assert isinstance(shown, ipc.ShowLockScreen)
-    assert shown.decision.reason_code == "parent_lock"
+    assert (shown.generation, shown.decision.reason_code) == (2, "parent_lock")
