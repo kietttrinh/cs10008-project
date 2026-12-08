@@ -15,24 +15,86 @@ from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Fiel
 
 from ogk_core.domain.events import UsageEvent
 
+# ---------- wire types shared by several messages ----------
+_RFC3339 = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$")
+
+
+def _rfc3339_only(value: object) -> object:
+    """Let only a ``datetime`` or an RFC 3339 text through to ``AwareDatetime``.
+
+    Pydantic, even in strict mode, reads a number or a digit string such as ``"0"`` as a Unix time
+    (1970-01-01): a broken server would silently reset the agent's trusted clock.
+    """
+    if isinstance(value, datetime) or (isinstance(value, str) and _RFC3339.match(value)):
+        return value
+    raise ValueError("expected an RFC 3339 date-time with a UTC offset")
+
+
+ServerTime = Annotated[AwareDatetime, BeforeValidator(_rfc3339_only)]
+"""Server wall time sent to the agent: RFC 3339 text with an offset, never a number."""
+Lifetime = Annotated[StrictInt, Field(ge=1)]
+"""Whole seconds: ``true``, ``"900"`` and ``900.0`` are rejected instead of converted."""
+
+
+# ---------- heartbeat (F4.6, T-012) ----------
+HeartbeatFlag = Literal[
+    "clock_tamper",  # trusted time and the PC clock disagree by > 120 s (F1.5)
+    "tls_pin_mismatch",  # the server certificate key is not in the pin set
+    "policy_expired",
+    "tray_unavailable",  # NT1: no tray, so the agent stopped enforcing
+    "policy_invalid",
+    "policy_cache_error",
+    "state_corrupt",
+    "state_tampered",
+]
+"""Warnings the agent reports. Agreed with SV-Client; a new one is added here and deployed on the server first."""
+
+INT32_MAX = 2**31 - 1  # policy.version is a 32-bit column; also caps counters that are never stored
+MAX_CLOCK_SKEW_SEC = 10 * 366 * 86_400  # ±10 years: anything larger is a broken clock, not a skew
+CATEGORY_PATTERN = r"^[a-z][a-z0-9_]{0,31}$"  # same rule as a policy budget's category
+AGENT_VERSION_PATTERN = r"^[0-9A-Za-z.+-]{1,32}$"  # e.g. "1.2.3", "0.1.0+dev"; stored on the device row
+MAX_BUDGET_ENTRIES = 64  # a policy has at most 64 budgets
+
+Category = Annotated[str, Field(pattern=CATEGORY_PATTERN)]
+DaySeconds = Annotated[int, Field(ge=0, le=86_400)]
+
 
 class Heartbeat(BaseModel):
+    """What the agent reports about every minute (02 §6.1). Server input → ``extra="forbid"`` and bounded.
+
+    Only ``policy_version``, ``agent_version`` and ``flags`` are stored (overwritten, PRIVACY.md);
+    the other fields are validated, never stored.
+    """
+
     model_config = ConfigDict(extra="forbid")
     device_id: uuid.UUID
-    agent_version: str = Field(max_length=32)
-    policy_version: int = Field(ge=0)
+    agent_version: str = Field(pattern=AGENT_VERSION_PATTERN)
+    policy_version: int = Field(ge=0, le=INT32_MAX)
     state: Literal["IDLE", "ACTIVE", "WARNING", "GRACE", "LOCKED", "SUSPENDED_NO_UI"]
-    used_today_sec: int = Field(ge=0, le=86400)
-    budget_used: dict[str, int] = {}
-    outbox_len: int = Field(ge=0)
-    mono_uptime_sec: int = Field(ge=0)
-    wall_clock_skew_sec: int
-    flags: list[Literal["clock_tamper", "tls_pin_mismatch", "policy_expired", "tray_unavailable"]] = []
+    used_today_sec: DaySeconds
+    budget_used: dict[Category, DaySeconds] = Field(default_factory=dict, max_length=MAX_BUDGET_ENTRIES)
+    outbox_len: int = Field(ge=0, le=INT32_MAX)
+    mono_uptime_sec: int = Field(ge=0, le=INT32_MAX)
+    wall_clock_skew_sec: int = Field(ge=-MAX_CLOCK_SKEW_SEC, le=MAX_CLOCK_SKEW_SEC)
+    flags: list[HeartbeatFlag] = Field(default_factory=list, max_length=16)
+
+    @field_validator("flags")
+    @classmethod
+    def _flags_are_unique(cls, flags: list[HeartbeatFlag]) -> list[HeartbeatFlag]:
+        if len(set(flags)) != len(flags):
+            raise ValueError("duplicate_flag")
+        return flags
 
 
 class HeartbeatResponse(BaseModel):
+    """The server's answer. Read by the agent → ``extra="ignore"``: an old agent tolerates new fields.
+
+    ``next_heartbeat_sec`` is sent only when the server overrides the agent's own 55 ± 5 s jitter
+    (the server serializes with ``exclude_unset``; the agent checks ``model_fields_set``).
+    """
+
     model_config = ConfigDict(extra="ignore")  # the agent tolerates new fields from the server
-    server_time: datetime
+    server_time: ServerTime
     latest_policy_version: int
     pending_commands: list[dict[str, Any]] = []
     next_heartbeat_sec: int = 55
@@ -61,26 +123,6 @@ ED25519_PUBKEY_B64 = r"^[A-Za-z0-9+/]{43}=$"  # standard base64 of exactly 32 by
 JWT_PATTERN = r"^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$"  # header.payload.signature (base64url)
 REFRESH_PATTERN = r"^[A-Za-z0-9_-]{43}$"  # secrets.token_urlsafe(32): 256 bits, never padded
 KID_PATTERN = r"^[A-Za-z0-9._-]{1,32}$"  # key id, e.g. "srv-2026-11"; policy.kid is String(32)
-
-
-_RFC3339 = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$")
-
-
-def _rfc3339_only(value: object) -> object:
-    """Let only a ``datetime`` or an RFC 3339 text through to ``AwareDatetime``.
-
-    Pydantic, even in strict mode, reads a number or a digit string such as ``"0"`` as a Unix time
-    (1970-01-01): a broken server would silently reset the agent's trusted clock.
-    """
-    if isinstance(value, datetime) or (isinstance(value, str) and _RFC3339.match(value)):
-        return value
-    raise ValueError("expected an RFC 3339 date-time with a UTC offset")
-
-
-ServerTime = Annotated[AwareDatetime, BeforeValidator(_rfc3339_only)]
-"""Server wall time sent to the agent: RFC 3339 text with an offset, never a number."""
-Lifetime = Annotated[StrictInt, Field(ge=1)]
-"""Whole seconds: ``true``, ``"900"`` and ``900.0`` are rejected instead of converted."""
 
 
 def normalize_enroll_code(typed: str) -> str:
