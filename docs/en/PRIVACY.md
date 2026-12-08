@@ -1,4 +1,4 @@
-<!-- source: PRIVACY.md sha256: 538527c4ade45bb8927abd9d1e66b14a6863e1c6f883f78bdafbc75b59b8bea9 — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: 4be89b52dd6846255061cd1f85d86af8abc66fa95b242e6abea6cc578b5f373b — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
@@ -55,7 +55,7 @@ The `ogk_lang` cookie (`vi`/`en`, 1 year) only stores the language choice on the
 | Field | Purpose | Retention | Who can see it |
 |--------|---------|----------|--------|
 | `ts`, `actor_id`, `actor_role`, `action`, `target` | Two-way transparency (NT5), accountability | 1 year (longer than events because it is evidence of rule changes; contains no usage data) | Parent; **the child can see changes to their own rules**; admin |
-| `ip` | Detect unusual access to the parent account | 1 year | Parent; admin (the child does not see IPs) |
+| `ip` | Detect unusual access to the parent account; record where a device was paired (proof of consent `consent_recorded`, Decree 13/2023) and where a suspected device-token theft came from (`token_reuse_detected`) | 1 year | Parent; admin (the child does not see IPs) |
 | `old_value`, `new_value` | Know how the rule changed | 1 year | Parent; child |
 | `prev_hash`, `hash` | Detect modified/deleted log entries | 1 year | Not displayed |
 

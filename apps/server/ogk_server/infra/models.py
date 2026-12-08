@@ -462,7 +462,7 @@ class RefreshToken(Base):
         ForeignKey("device.id", ondelete="CASCADE"), nullable=False, index=True
     )
     family_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)
-    expires_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, index=True)  # purge (PRIVACY)
     used: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
 
     __table_args__ = (CheckConstraint("length(token_hash) = 64", name="token_hash_len"),)

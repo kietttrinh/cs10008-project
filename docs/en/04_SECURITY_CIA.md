@@ -1,4 +1,4 @@
-<!-- source: docs/04_SECURITY_CIA.md sha256: 1445e54a38d9ce8aa72f1a87b691ef384d0178743dff7d89f399c37aed6c2406 — update this file whenever the source changes -->
+<!-- source: docs/04_SECURITY_CIA.md sha256: 92371fd9abd54fbad5677ee19327801827c66050e01b593239e1f372af97710f — update this file whenever the source changes -->
 # 04 — Security through the CIA model and the threat model
 
 > **C**onfidentiality · **I**ntegrity · **A**vailability. Each measure below states which letter it protects, which threat it counters, and how it is tested. Lecture Chapter 1 `[1-60]`…`[1-64]` introduces the "bad guys": eavesdropping, identity spoofing, denial of service — we use them as the frame.
@@ -130,7 +130,7 @@ When the email does not exist, `ph.verify` still runs against a dummy hash → i
 ### 5.2 Temporary lockout and rate limiting
 
 - Per **account**: `failed_logins ≥ 5` → `locked_until = now + 15 minutes` → 423 Locked.
-- Per **IP**: token bucket of 10 requests/minute for `/auth/*`, 60/minute for the parent API; `/enroll` 5/minute.
+- Per **IP**: token bucket of 10 requests/minute for `/auth/*`, 60/minute for the parent API; `/enroll` 5/minute; `/token/refresh` 60/minute (enough for ~40 PCs behind one NAT refreshing at once; for both, the limit is checked before the body is read, and a 429 on refresh means the token was not rotated).
 - Per **device**: heartbeat 2/minute, events 10/minute.
 - Note behind a reverse proxy: the real IP is taken from `X-Forwarded-For` **only when** the request comes from Caddy (127.0.0.1) — otherwise an attacker sets the header themselves to dodge the rate limit.
 
