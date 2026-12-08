@@ -2,6 +2,8 @@
 
 > Nguyên tắc: **trường nào không giải thích được mục đích thì không được tồn tại.** Mọi thay đổi bảng này phải được duyệt trong PR có nhãn `privacy` (agent coding được cấu hình để từ chối thêm trường mà không cập nhật file này).
 >
+> Các dòng đánh dấu *(T-084, đề xuất)* mô tả dữ liệu chỉ tồn tại sau khi thiết kế nhiều hồ sơ trong `docs/specs/T-084.md` được duyệt và triển khai.
+>
 > Cơ sở: Nghị định 13/2023/NĐ-CP về bảo vệ dữ liệu cá nhân — dữ liệu của trẻ em được xử lý khi có sự đồng ý của cha mẹ/người giám hộ (ghi nhận tại bước ghép đôi thiết bị). Dữ liệu chỉ nằm trên máy chủ do gia đình/nhà trường vận hành; **không gửi cho bất kỳ bên thứ ba nào**.
 
 ## 1. Sự kiện sử dụng (bảng `usage_event`)
@@ -33,7 +35,10 @@
 | Tên máy (hostname) | Phụ huynh nhận ra "Laptop của An" | AES-256-GCM | Đến khi gỡ thiết bị | Phụ huynh |
 | Public key thiết bị | Xác thực thiết bị | Công khai theo bản chất | Đến khi gỡ thiết bị | Không hiển thị |
 | Băm refresh token | Phiên thiết bị | SHA-256 | 30 ngày | Không ai |
-| Băm mã ghép đôi (`enroll_code`) | Ghép đôi máy mới với đúng trẻ | SHA-256 (không lưu mã gốc) | Hiệu lực 10 phút, dùng 1 lần; xóa cùng trẻ | Không ai |
+| Băm mã ghép đôi (`enroll_code`) | Ghép đôi máy mới với đúng trẻ, hoặc thêm một trẻ khác vào máy đã ghép đôi | SHA-256 (không lưu mã gốc) | Hiệu lực 10 phút, dùng 1 lần; xóa cùng trẻ | Không ai |
+| *(T-084, đề xuất)* Chủ sở hữu thiết bị (`device.parent_id`) | Máy thuộc về phụ huynh đã ghép đôi nó, nên xóa một trẻ không bao giờ xóa máy hay dữ liệu của anh/chị/em | Id tài khoản nội bộ | Đến khi gỡ thiết bị hoặc xóa tài khoản | Không hiển thị |
+| *(T-084, đề xuất)* Liên kết giữa thiết bị và trẻ (`device_profile`: `device_id`, `child_id`, `created_at`) | Nhiều trẻ có thể dùng chung một máy và một trẻ có thể dùng nhiều máy; kiểm tra sự kiện hoặc lệnh nêu đúng trẻ thật sự dùng máy đó. **Không chứa tên tài khoản Windows hay SID** | Chỉ có id nội bộ | Đến khi xóa trẻ, thiết bị hoặc liên kết | Phụ huynh |
+| *(T-084, đề xuất)* Trẻ được lệnh nhắm tới (`command.child_id`) | Lệnh khóa, thêm giờ hoặc xóa dữ liệu chỉ tác động lên một trẻ (là một phần của lệnh đã ký) | Id nội bộ | Như lệnh | Không hiển thị |
 
 Cookie `ogk_lang` (`vi`/`en`, 1 năm) chỉ lưu lựa chọn ngôn ngữ ở trang đăng nhập; không dùng để theo dõi.
 
@@ -62,22 +67,26 @@ Cookie `ogk_lang` (`vi`/`en`, 1 năm) chỉ lưu lựa chọn ngôn ngữ ở tr
 
 | Dữ liệu | Mục đích | Thời hạn |
 |---------|---------|----------|
-| Policy đã ký gần nhất | Hoạt động khi mất mạng | Đến khi có policy mới |
-| Outbox sự kiện | Đồng bộ sau khi có mạng | Xóa ngay khi server xác nhận; xóa khi có lệnh `purge` |
+| Policy đã ký gần nhất của **từng trẻ** gắn với máy này (`policies\<child_id>.json`) và mốc chống rollback (`<child_id>.floor`) | Hoạt động khi mất mạng; nhiều trẻ có thể dùng chung máy, mỗi trẻ có quy tắc riêng | Đến khi có policy mới; bị xóa cho một trẻ khi trẻ bị gỡ liên kết hoặc khi gỡ cài đặt máy |
+| *(T-084, đề xuất)* Ánh xạ tài khoản–trẻ (`profiles.json`: SID tài khoản Windows → `child_id`) | Biết quy tắc của trẻ nào áp dụng khi một tài khoản Windows đang dùng máy. **Không bao giờ gửi lên server, không bao giờ ghi vào bất kỳ log nào, chỉ SYSTEM và Administrators đọc được**; tên tài khoản hoàn toàn không được lưu | Xóa khi hồ sơ bị gỡ liên kết hoặc khi gỡ cài đặt |
+| *(T-084, đề xuất)* Bộ đếm theo từng trẻ (`state.json`: ngày, số giây đã dùng, ngân sách theo danh mục, và các trường agent đã giữ sẵn ở đó — mốc thời gian tin cậy, trạng thái cảnh báo, số phút cộng thêm, tên phụ huynh đã khóa, lịch ghi đè) | Giữ hạn mức hằng ngày đúng qua các lần khởi động lại và khi các trẻ đổi tài khoản. Lệnh `purge` không đặt lại các bộ đếm này (làm vậy sẽ tặng thêm giờ miễn phí) | Đến khi trẻ bị gỡ liên kết hoặc gỡ cài đặt máy |
+| *(T-084, đề xuất)* Giá trị cũ của thiết lập chuyển đổi người dùng nhanh của Windows (do installer lưu) | Khôi phục thiết lập của máy khi gỡ cài đặt; áp dụng cho cả máy, không theo từng trẻ | Đến khi gỡ cài đặt |
+| Outbox sự kiện (mỗi dòng mang `child_id` của nó) | Đồng bộ sau khi có mạng | Xóa ngay khi server xác nhận; các dòng của một trẻ bị xóa khi có lệnh `purge` cho trẻ đó |
 | Cache SHA-256 file thực thi (`path, size, mtime, hash`) | Không băm lại file lớn | Đến khi gỡ cài đặt |
 | Cache DNS (RAM) | Tăng tốc | Theo TTL, mất khi tắt máy |
 | Log kỹ thuật (không chứa `subject`) | Gỡ lỗi | 5 file × 2 MB xoay vòng |
 | Ngôn ngữ tray của trẻ (`%APPDATA%\OGK\prefs.json`) | Hiển thị đúng ngôn ngữ trẻ chọn; **không gửi lên server**, phụ huynh không ép được | Đến khi gỡ cài đặt |
-| Nhật ký thay đổi quy tắc (`rule_changes.jsonl`): mã quy tắc, số liệu, tên miền và ứng dụng bị chặn, phán quyết theo danh mục và mức SafeSearch, tên hiển thị của phụ huynh, thời điểm phát hành policy và bản chụp quy tắc để so sánh (gồm mã băm file thực thi) | Trẻ xem được cha mẹ đã thay đổi quy tắc nào, kể cả khi mất mạng | Giữ tối đa 100 mục mới nhất. Lệnh `purge` giữ lại tệp vì tệp lưu quy tắc. Xóa khi gỡ cài đặt |
+| Nhật ký thay đổi quy tắc, mỗi trẻ một tệp (`rule_changes\<child_id>.jsonl`): mã quy tắc, số liệu, tên miền và ứng dụng bị chặn, phán quyết theo danh mục và mức SafeSearch, tên hiển thị của phụ huynh, thời điểm phát hành policy và bản chụp quy tắc để so sánh (gồm mã băm file thực thi) | Trẻ xem được cha mẹ đã thay đổi quy tắc nào, kể cả khi mất mạng | Giữ tối đa 100 mục mới nhất cho mỗi trẻ. Lệnh `purge` giữ lại tệp vì tệp lưu quy tắc. Tray của một trẻ chỉ đọc tệp của trẻ đó. Xóa khi trẻ bị gỡ liên kết hoặc khi gỡ cài đặt |
 | Tin nhắn giữa tray và service qua kênh cục bộ (named pipe): trạng thái, thời gian còn lại, mã lý do, tên ứng dụng hoặc tên miền bị chặn, số giây không thao tác, tên file chương trình đang dùng, lời xin của trẻ | Hiển thị cho trẻ và đếm giờ đúng; **kênh này không gửi gì ra khỏi máy** | Chỉ trong bộ nhớ, kênh này không lưu |
 
 ## 6. Những gì OGK **KHÔNG BAO GIỜ** thu thập
 
-URL đầy đủ · tiêu đề cửa sổ · nội dung tin nhắn/email/tài liệu · phím gõ · ảnh chụp màn hình · camera/micro · vị trí · danh bạ · lịch sử trình duyệt chi tiết · MAC/serial thiết bị thô · nội dung truy vấn tìm kiếm.
+Tên tài khoản Windows (chỉ SID của tài khoản được giữ, trên máy, trong ánh xạ ở §5; cả hai không bao giờ rời khỏi máy) · URL đầy đủ · tiêu đề cửa sổ · nội dung tin nhắn/email/tài liệu · phím gõ · ảnh chụp màn hình · camera/micro · vị trí · danh bạ · lịch sử trình duyệt chi tiết · MAC/serial thiết bị thô · nội dung truy vấn tìm kiếm.
 
 ## 7. Quyền của phụ huynh và trẻ
 
 - **Xem:** cả hai cùng xem một bộ báo cáo (trẻ xem bản thân thiện).
-- **Xóa:** nút "Xóa toàn bộ dữ liệu của con tôi" xóa ngay trên server (1 transaction) và gửi lệnh xóa bộ đệm tới mọi thiết bị của trẻ.
-- **Gỡ thiết bị:** thu hồi token, xóa dữ liệu thiết bị; gỡ cài đặt khôi phục cấu hình mạng.
+- **Xóa:** nút "Xóa toàn bộ dữ liệu của con tôi" xóa ngay trên server (1 transaction) và gửi lệnh xóa bộ đệm (chỉ cho trẻ đó) tới mọi thiết bị mà trẻ được gắn vào. Liên kết được giữ nguyên; lịch sử của trẻ bị xóa sạch.
+- **Gỡ thiết bị:** thu hồi token, xóa dữ liệu thiết bị; các trẻ gắn với máy đó không bị xóa; gỡ cài đặt khôi phục cấu hình mạng.
+- **Gỡ liên kết một trẻ khỏi một máy:** máy xóa policy, bộ đếm, các dòng outbox, nhật ký thay đổi quy tắc và ánh xạ tài khoản của trẻ đó; dữ liệu của trẻ trên server và trên các máy khác được giữ nguyên.
 - **Xuất dữ liệu:** (có thì tốt) tải JSON toàn bộ dữ liệu của trẻ.
