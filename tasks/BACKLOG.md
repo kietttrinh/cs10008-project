@@ -19,7 +19,7 @@
 | T-008 | F3.2 | 1 | Server+UI | Chốt **hợp đồng B** `web/viewmodels.py` ✅ — thêm view model + fixture cho mọi trang dashboard | — |
 | T-009 | F3.2,F3.3 | 1 | UI | Wireframe tray (5 cửa sổ) và dashboard (7 trang), mobile-first 360 px | — |
 | T-010 | F2.1,F4.3 | 2 | Client | `AppRule`, `DomainRule`, `Policy.evaluate_*`, `PolicyEngine` kiểm chữ ký (dùng `ogk_core.crypto` ✅) + chống rollback | T-012 |
-| T-011 | F4.5 | 2 | Server | `POST /enroll-codes`, `POST /enroll`, token thiết bị (JWT EdDSA + refresh xoay vòng) | T-006 |
+| T-011 | F4.5 | 2 | Server | `POST /enroll`, `POST /token/refresh`, token thiết bị (JWT EdDSA + refresh xoay vòng), use case tạo mã + CLI dev (`/enroll-codes` chuyển sang T-050) | T-006 |
 | T-012 | F4.6 | 2 | Server | `POST /heartbeat`, `GET /policy` (ETag/304), hoàn thiện `protocol/messages.py` + test vector | T-006 |
 | T-013 | F4.6 | 2 | Client | Host dịch vụ pywin32 + `Supervisor` (EventBus ✅) | T-005 |
 | T-014 | F4.6 | 2 | Client | `SyncClient` (httpx HTTP/2, CA pinning, heartbeat 55±5 s) + outbox SQLite + policy cache | T-012 |
@@ -49,7 +49,7 @@
 | T-047 | F4.4,NT5 | 5 | Server+UI | Audit hash chain + API (Server); trang audit dashboard + tray "Bố mẹ đã thay đổi gì" (UI) | T-006 |
 | T-048 | NT3 | 5 | Server | Use case xin giờ / báo chặn nhầm: tạo, duyệt, từ chối → `override_granted` | T-044 |
 | T-049 | NT3 | 5 | UI | Hộp thoại xin giờ (tray) + nút Duyệt/Từ chối (dashboard) + hiển thị kết quả cho trẻ | T-048, T-015 |
-| T-050 | F5 | 6 | Server | Argon2id, khóa tạm, rate limit, cookie phiên, CSRF, TOTP | T-006 |
+| T-050 | F5 | 6 | Server | Argon2id, khóa tạm, rate limit, cookie phiên, CSRF, TOTP; route `POST /enroll-codes` (từ T-011) | T-006, T-011 |
 | T-051 | F5 | 6 | Server | AES-GCM trường nhạy cảm + HMAC tra cứu email | T-006 |
 | T-052 | F2.6 | 6 | Client | Chặn DoH: canary ✅, registry policy trình duyệt, firewall/WFP | T-031 |
 | T-053 | F5 | 6 | Client | DPAPI cho khóa thiết bị/refresh token; ACL ProgramData; ghim SPKI | T-014 |
@@ -64,7 +64,7 @@
 | T-061 | — | 7 | Server | Pen-test nội bộ S1–S12, backup, đo độ trễ (`latency_probe.py`) | all |
 | T-062 | — | 7 | UI | Chạy toàn bộ test plan, ảnh VI/EN 360 px, dàn dựng và quay video demo D1–D5 | all |
 | T-063 | F1.7 | 7 | Server+UI | (Có thì tốt) Thưởng giờ theo nhiệm vụ | T-044 |
-| T-075 | F4.4,NT5 | 5 | Client | Log thay đổi luật cục bộ: so sánh hai chính sách đã ký (quota, lịch 7×48, ngân sách, tên miền và ứng dụng bị chặn) → file JSON Lines chỉ-thêm-vào, idempotent theo version, giữ ảnh chụp luật cũ, giới hạn 100 mục; nguồn cho `PolicyChanges` (spec `docs/specs/T-075.md`) | T-010 |
+| T-075 | F4.4,NT5 | 5 | Client | Log thay đổi luật cục bộ: so sánh hai chính sách đã ký (quota, lịch 7×48, ngân sách, tên miền, ứng dụng và danh mục bị chặn, mức SafeSearch) → file JSON Lines chỉ-thêm-vào, idempotent theo version, giữ ảnh chụp luật cũ, giới hạn 100 mục; nguồn cho `PolicyChanges` (spec `docs/specs/T-075.md`) | T-010 |
 | T-076 | F4.4 | 5 | Server | **(ĐỀ XUẤT, chờ SV-Server xác nhận)** `audit_log` ghi cả luật lẫn lệnh tức thời (khóa ngay, thêm giờ, mở khóa); gộp hoặc mở rộng T-047; dùng chung danh sách mã thay đổi của T-078 | T-047 |
 | T-077 | NT5 | 5 | UI | **(ĐỀ XUẤT, chờ SV-UI xác nhận)** Hiển thị log thay đổi: tab tray "Bố mẹ đã thay đổi gì" (từ `PolicyChanges`) + trang audit dashboard | T-075, T-047 |
 | T-078 | F4.4 | 5 | Client+Server+UI | **(ĐỀ XUẤT, thay đổi hợp đồng: skill `ogk-protocol-change`, nhãn `contract`, cả hai bên duyệt)** Danh sách mã thay đổi dùng chung và kiểu trường trong `ipc.py`/`viewmodels.py` (khớp PR #11) kèm test hợp đồng | T-075 |
