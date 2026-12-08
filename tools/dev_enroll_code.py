@@ -8,6 +8,7 @@
 with the shared ``PolicyBody``, signs it with the server's policy key (``OGK_POLICY_KEY_FILE`` /
 ``OGK_POLICY_KID``, the key the agents pinned at pairing) and stores it as the next version, so
 the VM demo can show heartbeat → ``GET /policy`` 200 → 304, and again 200 after a second run.
+It runs only with ``OGK_ENV=dev`` (fail closed); pairing codes still only refuse ``prod`` (T-050).
 
 The code is issued through the real use case (``IssueEnrollCode``) on behalf of the child's parent,
 so pairing records that parent's consent exactly as the dashboard will (T-050 ``/enroll-codes``).
@@ -211,6 +212,12 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse(argv)
     if os.environ.get("OGK_ENV") == "prod":
         print("refused: OGK_ENV=prod — pairing codes and policies come from the parent's dashboard", file=sys.stderr)
+        return 2
+    if args.demo_policy and os.environ.get("OGK_ENV") != "dev":
+        # Fail closed: it signs with the key every agent pins; the server treats anything else as prod.
+        print(
+            "refused: --demo-policy runs only with OGK_ENV=dev (it signs with the server's policy key)", file=sys.stderr
+        )
         return 2
     database_url = _database_url()
     if args.demo_policy:

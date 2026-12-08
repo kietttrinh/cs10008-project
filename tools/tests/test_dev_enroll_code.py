@@ -175,6 +175,7 @@ def policy_key(database: pathlib.Path, tmp_path: pathlib.Path, monkeypatch: pyte
         keys[name] = key
     monkeypatch.setenv("OGK_TOKEN_KID", "tok-2026-12")
     monkeypatch.setenv("OGK_POLICY_KID", POLICY_KID)
+    monkeypatch.setenv("OGK_ENV", "dev")  # --demo-policy runs only on a dev server
     return keys["policy"]
 
 
@@ -230,6 +231,7 @@ def test_demo_policy_needs_the_server_key_settings(
     database: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Without the server's key the agent could not verify the policy: refuse instead of inventing one."""
+    monkeypatch.setenv("OGK_ENV", "dev")
     for name in ("OGK_TOKEN_KEY_FILE", "OGK_TOKEN_KID", "OGK_POLICY_KEY_FILE", "OGK_POLICY_KID"):
         monkeypatch.delenv(name, raising=False)
     assert tool.main(["--demo-policy"]) == 2
@@ -242,4 +244,25 @@ def test_demo_policy_refuses_to_run_in_production(
 ) -> None:
     monkeypatch.setenv("OGK_ENV", "prod")
     assert tool.main(["--demo-policy"]) == 2
+    assert _rows(database, Policy) == []
+
+
+@pytest.mark.parametrize("env", [None, "", "staging", "DEV"], ids=["unset", "empty", "staging", "upper-case"])
+def test_demo_policy_refused_without_ogk_env_dev(
+    database: pathlib.Path,
+    policy_key: Ed25519PrivateKey,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    env: str | None,
+) -> None:
+    """Fail closed (review T-012 sec #4): the server's real key must not sign demo data by accident.
+
+    The server treats anything but ``OGK_ENV=dev`` as production (05 §3.1), and so does this flag.
+    """
+    if env is None:
+        monkeypatch.delenv("OGK_ENV", raising=False)
+    else:
+        monkeypatch.setenv("OGK_ENV", env)
+    assert tool.main(["--demo-policy"]) == 2
+    assert "OGK_ENV=dev" in capsys.readouterr().err
     assert _rows(database, Policy) == []
