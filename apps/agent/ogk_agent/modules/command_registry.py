@@ -1,8 +1,9 @@
 """CommandRegistry (Command pattern): one object per command kind, looked up by its wire name.
 
-Adding a kind means registering one more object; nothing has a switch over kinds. Today every
-kind does the same thing, publishing `CommandReceived`, and the module that owns the effect
-(the meter, the policy sync, the outbox) listens for the kinds it cares about.
+Adding a kind means registering one more object; nothing has a switch over kinds. Every kind but
+one publishes `CommandReceived`, and the module that owns the effect (the meter, the policy
+sync) listens for the kinds it cares about. `purge` calls the outbox directly, because its
+acknowledgement must say whether the data is really gone.
 
 Owner: SV-Client · Task: T-045
 """
@@ -10,7 +11,7 @@ Owner: SV-Client · Task: T-045
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Literal, get_args
 
 from ogk_agent.modules.command_body import CommandArgs
@@ -50,6 +51,24 @@ class BusCommand(Command):
         await self._bus.publish(CommandReceived(cmd_id, self.kind, args.model_dump(exclude_none=True)))
 
 
+class PurgeCommand(Command):
+    """Delete the queued usage data and let a failure reach the caller.
+
+    It does not go over the bus: the bus swallows handler errors, so the server would be told
+    "done" for data that is still on disk. `clear_outbox` is synchronous and returns only when
+    the data is gone.
+
+    Owner: SV-Client · Task: T-045
+    """
+
+    def __init__(self, clear_outbox: Callable[[], None]) -> None:
+        super().__init__("purge")
+        self._clear_outbox = clear_outbox
+
+    async def execute(self, cmd_id: str, args: CommandArgs) -> None:
+        self._clear_outbox()
+
+
 class CommandRegistry:
     """The kinds this agent understands.
 
@@ -70,6 +89,10 @@ class CommandRegistry:
         await self._commands[kind].execute(cmd_id, args)
 
 
-def bus_registry(bus: EventBus) -> CommandRegistry:
-    """Every wire kind, each publishing on `bus`."""
-    return CommandRegistry(BusCommand(kind, bus) for kind in get_args(CommandKind))
+def bus_registry(bus: EventBus, *, clear_outbox: Callable[[], None]) -> CommandRegistry:
+    """Every wire kind: `purge` calls `clear_outbox`, each other kind publishes on `bus`.
+
+    `clear_outbox` has no default, so the service cannot be wired with a purge that only publishes.
+    """
+    published = [BusCommand(kind, bus) for kind in get_args(CommandKind) if kind != "purge"]
+    return CommandRegistry([*published, PurgeCommand(clear_outbox)])

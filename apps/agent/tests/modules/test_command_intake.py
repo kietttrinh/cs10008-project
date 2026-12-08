@@ -6,11 +6,12 @@ Owner: SV-Client · Task: T-045
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Callable
-from datetime import timedelta
+import sqlite3
+from collections.abc import AsyncIterator, Callable, Iterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -26,13 +27,16 @@ from ogk_agent.service.event_bus import EventBus
 from ogk_agent.service.gate import EnforcementGate
 from ogk_agent.service.status import StatusWriter
 from ogk_agent.store import seen_commands
+from ogk_agent.store.outbox import Outbox
 from ogk_agent.store.seen_commands import SeenCommands
 from ogk_agent.store.state_store import StateStore
 from ogk_core.crypto.signing import sign
 from ogk_core.domain.clock import TrustedTime
+from ogk_core.domain.events import UsageEvent
 from ogk_core.domain.offline import NORMAL_RULES
 from ogk_core.domain.policy import Policy
 from ogk_core.domain.schedule import Schedule
+from ogk_core.protocol.messages import SignedEnvelope
 from structlog.testing import capture_logs
 
 SK = Ed25519PrivateKey.generate()
@@ -71,8 +75,11 @@ class Rig:
         ack_timeout_s: float = 5.0,
         synced: bool = True,
         refusal: Callable[[str], str | None] | None = None,
+        clear_outbox: Callable[[], None] | None = None,
     ) -> None:
         self.folder = folder
+        self.clears = 0
+        self.clear_outbox = clear_outbox or self._count_clear
         self.clock = FakeClock()
         self.ctx = AgentContext(self.clock, TrustedTime(self.clock), folder)
         if synced:
@@ -87,7 +94,7 @@ class Rig:
     def build(self, ack_timeout_s: float = 5.0) -> CommandIntake:
         """A new intake over the same files, as after a service restart."""
         self.seen = SeenCommands(self.folder / "seen_commands.json", self.ctx.trusted_time.now)
-        registry = bus_registry(self.bus)
+        registry = bus_registry(self.bus, clear_outbox=self.clear_outbox)
         verifier = CommandVerifier(
             {KID: SK.public_key()},
             device_id=DEVICE,
@@ -113,7 +120,10 @@ class Rig:
     async def _collect(self, event: CommandReceived) -> None:
         self.published.append(event)
 
-    def command(self, kind: str = "lock", args: dict[str, int] | None = None, **changes: Any) -> dict[str, Any]:
+    def _count_clear(self) -> None:
+        self.clears += 1
+
+    def command(self, kind: str = "lock", args: dict[str, int] | None = None, **changes: Any) -> SignedEnvelope:
         now = self.ctx.trusted_time.now()
         body = {
             "cmd_id": str(uuid4()),
@@ -124,7 +134,7 @@ class Rig:
             "not_after": (now + timedelta(minutes=5)).isoformat(),
             **changes,
         }
-        return sign(SK, body, KID).model_dump(mode="json")
+        return sign(SK, body, KID)
 
 
 @pytest.fixture
@@ -134,8 +144,8 @@ async def rig(tmp_path: Path) -> AsyncIterator[Rig]:
     await built.intake.drain(0)
 
 
-def _cmd_id(command: dict[str, Any]) -> str:
-    return str(command["body"]["cmd_id"])
+def _cmd_id(command: SignedEnvelope) -> str:
+    return str(command.body["cmd_id"])
 
 
 def _rejections(logs: list[Any]) -> list[str]:
@@ -144,49 +154,43 @@ def _rejections(logs: list[Any]) -> list[str]:
 
 async def test_f4_2_command_bad_sig_ignored(rig: Rig) -> None:
     command = rig.command()
-    command["body"]["kind"] = "unlock"
+    command.body["kind"] = "unlock"
     with capture_logs() as logs:
         await rig.intake.handle(command)
     assert (rig.published, rig.acks.sent, _rejections(logs)) == ([], [], ["bad_signature"])
 
 
-@pytest.mark.parametrize(
-    "data",
-    [
-        None,
-        7,
-        "text",
-        [],
-        {},
-        {"body": {}},
-        {"body": [], "kid": KID, "sig": "x"},
-        {"body": {}, "kid": KID, "sig": "x", "extra": 1},
-        {"body": {}, "alg": "none", "kid": KID, "sig": "x"},
-        {"body": {"x": "\ud800"}, "kid": KID, "sig": "x"},
-        {"body": {"x": object()}, "kid": KID, "sig": "x"},
-    ],
-)
-async def test_f4_2_malformed_envelope_ignored(rig: Rig, data: object) -> None:
-    with capture_logs() as logs:
-        await rig.intake.handle(data)
-    assert (rig.published, rig.acks.sent, _rejections(logs)) == ([], [], ["malformed"])
-
-
-async def test_f4_2_deeply_nested_envelope_ignored(rig: Rig) -> None:
+def _deeply_nested() -> list[Any]:
     nested: list[Any] = []
     for _ in range(100_000):
         nested = [nested]
-    await rig.intake.handle({"body": {"x": nested}, "kid": KID, "sig": "x"})
-    assert rig.published == []
+    return nested
+
+
+@pytest.mark.parametrize(
+    "make_value",
+    [lambda: "\ud800", object, _deeply_nested],
+    ids=["lone_surrogate", "unknown_type", "deep_nesting"],
+)
+async def test_f4_2_unserialisable_envelope_ignored(rig: Rig, make_value: Callable[[], object]) -> None:
+    hostile = SignedEnvelope(body={"x": make_value()}, kid=KID, sig="x")
+    with capture_logs() as logs:
+        await rig.intake.handle(hostile)
+    assert (rig.published, rig.acks.sent, _rejections(logs)) == ([], [], ["malformed"])
+    await rig.intake.handle(rig.command())  # the intake still works afterwards
+    assert len(rig.published) == 1
 
 
 async def test_f4_2_oversize_command_refused_even_when_signed(rig: Rig) -> None:
-    """The heartbeat path hands over parsed dicts, so the 8 KB limit is checked here too."""
+    """A heartbeat answer hands over a validated envelope, so the 8 KB limit is checked here too."""
     command = rig.command()
-    command["sig"] += " " * MAX_COMMAND_BYTES
+    command.sig += " " * MAX_COMMAND_BYTES  # base64 decoding skips spaces: the signature still holds
     with capture_logs() as logs:
         await rig.intake.handle(command)
-    assert (rig.published, _rejections(logs)) == ([], ["malformed"])
+    assert (rig.published, rig.acks.sent, _rejections(logs)) == ([], [], ["malformed"])
+    command.sig = command.sig.strip()
+    await rig.intake.handle(command)
+    assert len(rig.published) == 1
 
 
 async def test_f4_2_command_wrong_device_ignored(rig: Rig) -> None:
@@ -395,7 +399,7 @@ async def test_f4_2_logs_carry_no_command_body(rig: Rig) -> None:
         await rig.intake.handle(command)
         await rig.flush_acks()
     text = repr(logs)
-    for private in (_cmd_id(command), DEVICE, command["sig"], "issued_at"):
+    for private in (_cmd_id(command), DEVICE, command.sig, "issued_at"):
         assert private not in text
 
 
@@ -452,11 +456,116 @@ async def test_f4_2_refusal_rejects_without_publishing_and_marks_id_used(tmp_pat
     assert rig.published == []
     assert rig.acks.sent == [(_cmd_id(lock_cmd), "rejected", "gate_closed")]
     # An unrefused kind still runs normally.
-    purge_cmd = rig.command("purge")
-    await rig.intake.handle(purge_cmd)
+    refresh_cmd = rig.command("refresh_policy")
+    await rig.intake.handle(refresh_cmd)
     await rig.flush_acks()
-    assert [event.kind for event in rig.published] == ["purge"]
-    assert rig.acks.sent[-1] == (_cmd_id(purge_cmd), "done", "")
+    assert [event.kind for event in rig.published] == ["refresh_policy"]
+    assert rig.acks.sent[-1] == (_cmd_id(refresh_cmd), "done", "")
+
+
+def _queued_event(value: int) -> UsageEvent:
+    return UsageEvent(
+        eid=UUID(int=value),
+        ts=datetime(2026, 12, 8, tzinfo=UTC),
+        device_id=UUID(DEVICE),
+        child_id=UUID(int=2),
+        type="locked",
+        subject="quota",
+        duration_sec=0,
+        policy_id=UUID(int=3),
+    )
+
+
+@pytest.fixture
+def outbox(tmp_path: Path) -> Iterator[Outbox]:
+    box = Outbox(tmp_path / "outbox.db")
+    for value in range(1, 4):
+        box.add(_queued_event(value))
+    yield box
+    box.close()
+
+
+async def test_f3_4_purge_clears_outbox(tmp_path: Path, outbox: Outbox) -> None:
+    """A real queue and a copy set aside after damage are both gone before "done" is sent."""
+    set_aside = tmp_path / ("outbox.db.corrupt-" + "0" * 32)
+    set_aside.write_bytes(b"old rows")
+    rig = Rig(tmp_path, clear_outbox=outbox.clear)
+    command = rig.command("purge")
+    for _delivery in range(2):
+        await rig.intake.handle(command)
+        await rig.flush_acks()
+    assert (outbox.count(), set_aside.exists()) == (0, False)
+    assert rig.acks.sent == [(_cmd_id(command), "done", "")]
+
+
+@pytest.mark.parametrize("error", [sqlite3.OperationalError("database is locked"), PermissionError("in use")])
+async def test_f3_4_failed_purge_is_never_reported_done(tmp_path: Path, error: Exception) -> None:
+    def broken() -> None:
+        raise error
+
+    rig = Rig(tmp_path, clear_outbox=broken)
+    command = rig.command("purge")
+    await rig.intake.handle(command)
+    await rig.flush_acks()
+    assert rig.acks.sent == [(_cmd_id(command), "rejected", "execution_failed")]
+
+
+@pytest.mark.parametrize(("fails", "result", "code"), [(False, "done", ""), (True, "rejected", "execution_failed")])
+async def test_f3_4_redelivery_after_a_lost_ack_does_not_clear_again(
+    tmp_path: Path, fails: bool, result: str, code: str
+) -> None:
+    calls: list[str] = []
+
+    def clear() -> None:
+        calls.append("clear")
+        if fails:
+            raise PermissionError("in use")
+
+    rig = Rig(tmp_path, clear_outbox=clear)
+    rig.acks.failures = 1
+    command = rig.command("purge")
+    await rig.intake.handle(command)
+    await rig.flush_acks()
+    assert rig.acks.sent == []
+    await rig.intake.handle(command)
+    await rig.flush_acks()
+    assert calls == ["clear"]
+    assert rig.acks.sent == [(_cmd_id(command), result, code)]
+
+
+async def test_f3_4_a_new_purge_succeeds_after_a_failed_one(tmp_path: Path, outbox: Outbox) -> None:
+    errors = [sqlite3.OperationalError("database is locked")]
+
+    def clear() -> None:
+        if errors:
+            raise errors.pop()
+        outbox.clear()
+
+    rig = Rig(tmp_path, clear_outbox=clear)
+    first, second = rig.command("purge"), rig.command("purge")
+    await rig.intake.handle(first)
+    await rig.flush_acks()
+    assert outbox.count() == 3
+    await rig.intake.handle(second)
+    await rig.flush_acks()
+    assert outbox.count() == 0
+    assert rig.acks.sent == [
+        (_cmd_id(first), "rejected", "execution_failed"),
+        (_cmd_id(second), "done", ""),
+    ]
+
+
+async def test_f3_4_unsaved_purge_id_clears_nothing(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    def refuse(*_args: object) -> None:
+        raise PermissionError("locked")
+
+    command = rig.command("purge")
+    with monkeypatch.context() as patch:
+        patch.setattr(seen_commands, "replace_with_retry", refuse)
+        await rig.intake.handle(command)
+    assert (rig.clears, rig.acks.sent) == (0, [])
+    await rig.intake.handle(command)  # delivered again once the disk works
+    assert rig.clears == 1
 
 
 async def test_f4_2_slow_ack_does_not_delay_next_command(rig: Rig) -> None:

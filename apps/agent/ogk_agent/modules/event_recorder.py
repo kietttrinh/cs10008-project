@@ -17,7 +17,6 @@ from ogk_agent.modules.dns_guard.pipeline import Verdict
 from ogk_agent.service.bus_messages import (
     AppBlocked,
     ChildRequested,
-    CommandReceived,
     DomainBlocked,
     LockRequested,
     PolicyActivated,
@@ -109,7 +108,6 @@ class EventRecorder(Module):
             UnlockGranted,
             ChildRequested,
             PolicyActivated,
-            CommandReceived,
         ):
             bus.subscribe(event_type, self._on_event)
 
@@ -126,16 +124,13 @@ class EventRecorder(Module):
         return HealthReport(ok=True, code=self._outbox.health_code)
 
     async def _on_event(self, event: object) -> None:
-        # Policy changes and purge commands must apply even while collection is stopped.
-        match event:
-            case PolicyActivated(policy=policy):
-                self._policy_id = _uuid(policy.policy_id) or uuid5(NAMESPACE_URL, f"ogk:policy:{policy.policy_id}")
-                self._domain_rules = policy.domain_rules
-                self._app_rules = policy.app_rules
-                return
-            case CommandReceived(kind="purge"):
-                self._outbox.clear()
-                return
+        # Policy changes must apply even while collection is stopped.
+        if isinstance(event, PolicyActivated):
+            policy = event.policy
+            self._policy_id = _uuid(policy.policy_id) or uuid5(NAMESPACE_URL, f"ogk:policy:{policy.policy_id}")
+            self._domain_rules = policy.domain_rules
+            self._app_rules = policy.app_rules
+            return
         if not self._running:
             return
         match event:

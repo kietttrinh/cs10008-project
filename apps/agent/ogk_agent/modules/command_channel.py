@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
 import random
 import ssl
@@ -26,6 +25,7 @@ from typing import ClassVar, Protocol
 from urllib.parse import urlsplit
 
 import structlog
+from ogk_core.protocol.messages import SignedEnvelope
 from websockets.asyncio.client import connect
 
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
@@ -176,9 +176,9 @@ class CommandChannel(Module):
             return HealthReport(False, "channel_stopped")
         return HealthReport(True) if self._connected else HealthReport(True, "offline")
 
-    async def handle_envelope(self, data: object) -> None:
+    async def handle_envelope(self, envelope: SignedEnvelope) -> None:
         """The one entry point for a command, also for those inside a heartbeat answer."""
-        await self._intake.handle(data)
+        await self._intake.handle(envelope)
 
     async def _run(self) -> None:
         attempt = 0
@@ -209,10 +209,10 @@ class CommandChannel(Module):
     async def _receive(self, message: str | bytes) -> None:
         try:
             raw = message.encode("utf-8") if isinstance(message, str) else message
-            if len(raw) > MAX_COMMAND_BYTES:
+            if len(raw) > MAX_COMMAND_BYTES:  # before parsing: the parser never sees a big message
                 raise ValueError("too_big")
-            data = json.loads(raw)
+            envelope = SignedEnvelope.model_validate_json(raw)
         except (ValueError, RecursionError):
             log.warning("command_rejected", code="malformed")
             return
-        await self.handle_envelope(data)
+        await self.handle_envelope(envelope)
