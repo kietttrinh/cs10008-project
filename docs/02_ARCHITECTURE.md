@@ -469,8 +469,8 @@ Tiền tố `/api/v1`. Lỗi trả theo **RFC 9457 Problem Details** (`applicati
 | POST | `/auth/login` | Phụ huynh | Đăng nhập (+TOTP) → set cookie phiên | 200 / 401 / 423 (đang khóa) / 429 |
 | POST | `/auth/logout` | Phụ huynh | Hủy phiên server-side | 204 |
 | POST | `/enroll-codes` | Phụ huynh | Tạo mã 8 ký tự (Crockford Base32), hạn 10 phút | 201 |
-| POST | `/enroll` | Agent | Đổi mã lấy `device_id` + token | 201 / 410 (hết hạn) / 409 (đã dùng) |
-| POST | `/token/refresh` | Agent | Xoay vòng refresh token (phát hiện tái sử dụng → thu hồi cả họ) | 200 / 401 |
+| POST | `/enroll` | Agent | Đổi mã lấy `device_id` + token + public key ký policy (`server_pubkey`, `kid`) + `server_time` | 201 / 404 (mã không tồn tại) / 409 (đã dùng) / 410 (hết hạn) / 422 / 429 (5/phút/IP, `Retry-After`) |
+| POST | `/token/refresh` | Agent | Xoay vòng refresh token (phát hiện tái sử dụng → thu hồi cả họ + thu hồi thiết bị); mọi lỗi token = 401 `invalid_refresh` | 200 / 401 / 422 |
 | POST | `/heartbeat` | Agent | Trạng thái + `policy_version` → `latest_version`, `pending_commands`, `server_time` | 200 |
 | GET | `/policy` | Agent | Policy đã ký; hỗ trợ `If-None-Match` | 200 / 304 |
 | POST | `/events:batch` | Agent | ≤ 500 sự kiện, gzip; trả danh sách `eid` đã nhận | 200 / 413 / 422 |
@@ -552,7 +552,7 @@ Agent kiểm tra: chữ ký đúng, `device_id` của mình, `not_after` chưa q
 
 1. Phụ huynh tạo mã: server sinh 40 bit ngẫu nhiên (`secrets`) → 8 ký tự Crockford Base32 (không nhầm 0/O, 1/I), lưu **băm** của mã, hạn 10 phút, 1 lần.
 2. Agent lần đầu: sinh cặp khóa Ed25519 của thiết bị (private key bảo vệ bằng DPAPI machine scope), gửi `{code, fingerprint_hash, agent_pubkey}`. Fingerprint = `SHA256(MachineGuid || salt_cài_đặt)` — không gửi MAC/serial thô (NT2).
-3. Server: kiểm tra mã (so sánh hằng thời gian), rate-limit 5 lần/phút/IP, tạo `device`, trả `device_id`, `access` (15 phút), `refresh` (30 ngày, xoay vòng), policy hiện hành, public key server. Ghi audit `consent_recorded`.
+3. Server: tra mã theo `SHA256(mã)` (không bao giờ so sánh mã gốc nên thời gian phản hồi không lộ gì về mã — đáp ứng yêu cầu "so sánh hằng thời gian", xem spec T-011 §5), rate-limit 5 lần/phút/IP, tạo `device` (cài lại trên cùng máy → thu hồi thiết bị cũ, dù thiết bị đó thuộc gia đình nào: trường hợp hiếm, chấp nhận, xem spec T-011 §8), trả `device_id`, `child_id`, `access` (15 phút), `refresh` (30 ngày, xoay vòng), public key **ký policy** + `kid` (agent pin), `server_time`. Policy lấy ngay sau đó bằng `GET /policy`. Ghi audit `consent_recorded` (người đồng ý là phụ huynh của bé; ai tạo mã chỉ được ghi từ T-050). Mọi lỗi theo problem+json với `code` ổn định (`enroll_code_not_found` / `enroll_code_used` / `enroll_code_expired` / `rate_limited`).
 
 ### 7.2 Heartbeat 60 s và đồng bộ chính sách
 
@@ -606,7 +606,7 @@ Agent **chủ động** mở kết nối WSS tới server và giữ mở (server
 
 ## 9. Cấu hình, log và quan sát
 
-- **Cấu hình:** agent đọc `config.toml` bằng thư viện chuẩn `tomllib` và không có ghi đè qua biến môi trường, vì service chạy dưới SYSTEM không có đường môi trường an toàn. Server dùng `pydantic-settings`, nguồn: biến môi trường > `config.toml`. Bí mật server (`OGK_SIGNING_KEY`, `OGK_DATA_KEY`) chỉ qua env/secret file quyền 600.
+- **Cấu hình:** agent đọc `config.toml` bằng thư viện chuẩn `tomllib` và không có ghi đè qua biến môi trường, vì service chạy dưới SYSTEM không có đường môi trường an toàn. Server dùng `pydantic-settings`, nguồn: biến môi trường > `config.toml`. Bí mật server chỉ qua file quyền 600, không bao giờ commit: **hai khóa Ed25519 riêng** — `OGK_TOKEN_KEY_FILE` + `OGK_TOKEN_KID` (ký access token, chỉ server dùng) và `OGK_POLICY_KEY_FILE` + `OGK_POLICY_KID` (ký policy/lệnh, agent pin public key) — server từ chối khởi động nếu hai khóa trùng nhau hoặc trùng `kid`; cùng `OGK_DATA_KEY` (AES-GCM, T-051).
 - **Log:** structlog JSON; processor `redact_pii` xóa mọi khóa nằm ngoài danh sách cho phép; agent log tại `C:\ProgramData\OGK\logs` (xoay vòng 5 × 2 MB). Processor `drop_private_keys` của agent chỉ giữ các khóa thuộc một danh sách cho phép cố định (`ALLOWED_KEYS` trong `service/logging_setup.py`); test sẽ lỗi nếu một lệnh log dùng khóa ngoài danh sách.
 - **Chỉ số:** endpoint `/metrics` (Prometheus text, chỉ localhost) — số kết nối WS, độ trễ lệnh, kích thước outbox trung bình.
-- **Health:** `/healthz` (sống), `/readyz` (DB ok, khóa ký đã nạp).
+- **Health:** `/healthz` (sống), `/readyz` (khóa ký đã nạp, DB trả lời được và schema ở đúng Alembic head mà code cần — chưa chạy `alembic upgrade head` thì 503).

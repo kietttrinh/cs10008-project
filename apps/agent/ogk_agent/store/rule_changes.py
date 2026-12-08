@@ -13,14 +13,36 @@ from typing import Annotated, BinaryIO
 from uuid import uuid4
 
 import structlog
-from ogk_core.domain.rule_diff import RuleChange, RuleChangeView, RulesSnapshot
+from ogk_core.domain.rule_diff import (
+    MAX_APP_RULES,
+    MAX_CATEGORIES,
+    MAX_DOMAIN_RULES,
+    RuleChange,
+    RuleChangeView,
+    RulesSnapshot,
+)
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ogk_agent.store.atomic import replace_with_retry
 
 RULE_CHANGES_FILENAME = "rule_changes.jsonl"
-MAX_FILE_BYTES = 64 * 1024
 MAX_ITEMS = 100
+# Only the items are bounded tightly. The header snapshot can be as large as a valid policy,
+# otherwise one large policy would stop the log for good.
+MAX_ITEMS_BYTES = 64 * 1024
+# Worst case of one JSON entry in the snapshot: a 253-character host name, a 255-character app name
+# (six bytes per character if every one is escaped) plus its hash, a 32-character category plus its verdict.
+_DOMAIN_ENTRY_BYTES = 300
+_APP_ENTRY_BYTES = 255 * 6 + 170
+_CATEGORY_ENTRY_BYTES = 64
+_HEADER_FIXED_BYTES = 16 * 1024  # quotas, schedule, budgets and the header keys
+MAX_HEADER_BYTES = (
+    MAX_DOMAIN_RULES * _DOMAIN_ENTRY_BYTES
+    + MAX_APP_RULES * _APP_ENTRY_BYTES
+    + MAX_CATEGORIES * _CATEGORY_ENTRY_BYTES
+    + _HEADER_FIXED_BYTES
+)
+MAX_FILE_BYTES = MAX_HEADER_BYTES + MAX_ITEMS_BYTES
 
 log = structlog.get_logger()
 
@@ -68,6 +90,9 @@ class RuleChangeStore:
                 return None
             # JSON escapes embedded line feeds. Split bytes so a Unicode line separator in a name is safe.
             header_line, *lines = raw.removesuffix(b"\n").split(b"\n")
+            if len(header_line) + 1 > MAX_HEADER_BYTES:
+                log.warning("rule_changes_state_discarded")
+                return None
             header = _Header.model_validate_json(header_line)
         except FileNotFoundError:
             return None
@@ -106,15 +131,15 @@ class RuleChangeStore:
         return tuple(item.as_view() for item in reversed(state.items[-limit:]))
 
     def commit(self, processed_version: int, snapshot: RulesSnapshot, items: tuple[RuleChange, ...]) -> None:
-        """Commit the new baseline and as much recent history as fits in one file.
+        """Commit the new baseline and as much recent history as fits in the item budget.
 
         Owner: SV-Client · Task: T-075
         """
         header = self._line(_Header(v=1, processed_version=processed_version, snapshot=snapshot))
-        remaining = MAX_FILE_BYTES - len(header)
-        if remaining < 0:
+        if len(header) > MAX_HEADER_BYTES:
             # Dropping rules would make the next policy comparison give the wrong results.
             raise ValueError("rule_changes_snapshot_too_large")
+        remaining = MAX_ITEMS_BYTES
         kept: list[bytes] = []
         for item in reversed(items[-MAX_ITEMS:]):
             line = self._line(item)

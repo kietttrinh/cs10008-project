@@ -1,4 +1,4 @@
-<!-- source: PRIVACY.md sha256: e64923058e023c4bceaac1886faafdc5bf8d061fc0a8a0b85126e94deba8122f — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: f1f4e0b0a50a738a3449aee2c47b6618189e2fa2e2082f35b84965876781d5dc — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
@@ -55,7 +55,7 @@ The `ogk_lang` cookie (`vi`/`en`, 1 year) only stores the language choice on the
 | Field | Purpose | Retention | Who can see it |
 |--------|---------|----------|--------|
 | `ts`, `actor_id`, `actor_role`, `action`, `target` | Two-way transparency (NT5), accountability | 1 year (longer than events because it is evidence of rule changes; contains no usage data) | Parent; **the child can see changes to their own rules**; admin |
-| `ip` | Detect unusual access to the parent account | 1 year | Parent; admin (the child does not see IPs) |
+| `ip` | Detect unusual access to the parent account; record where a device was paired (proof of consent `consent_recorded`, Decree 13/2023) and where a suspected device-token theft came from (`token_reuse_detected`) | 1 year | Parent; admin (the child does not see IPs) |
 | `old_value`, `new_value` | Know how the rule changed | 1 year | Parent; child |
 | `prev_hash`, `hash` | Detect modified/deleted log entries | 1 year | Not displayed |
 
@@ -69,7 +69,7 @@ The `ogk_lang` cookie (`vi`/`en`, 1 year) only stores the language choice on the
 | DNS cache (RAM) | Speed | Per TTL, lost on shutdown |
 | Technical logs (no `subject`) | Debugging | 5 files × 2 MB, rotated |
 | The child's tray language (`%APPDATA%\OGK\prefs.json`) | Show the language the child chose; **never sent to the server**, the parent cannot force it | Until uninstall |
-| Rule change log (`rule_changes.jsonl`): rule codes, numbers, blocked domain and app names, the parent's display name, policy issue times, and a rule snapshot for comparison (including executable hashes) | Let the child see what their parents changed, even while offline | Keep up to 100 newest entries. The `purge` command keeps this file because it holds rules. Removed at uninstall |
+| Rule change log (`rule_changes.jsonl`): rule codes, numbers, blocked domain and app names, category verdicts and the SafeSearch level, the parent's display name, policy issue times, and a rule snapshot for comparison (including executable hashes) | Let the child see what their parents changed, even while offline | Keep up to 100 newest entries. The `purge` command keeps this file because it holds rules. Removed at uninstall |
 | Messages between the tray and the service over the local channel (named pipe): status, remaining time, reason codes, blocked app or domain names, idle seconds, the file name of the program in use, the child's requests | Show them to the child and count time correctly; **this channel sends nothing off the PC** | Memory only; this channel stores nothing |
 
 ## 6. What OGK **NEVER** collects
