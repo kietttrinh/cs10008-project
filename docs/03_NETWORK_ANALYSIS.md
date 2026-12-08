@@ -96,11 +96,13 @@ Request/response có dòng khởi đầu, header, body `[2-26]`…`[2-30]`. OGK 
 | **304 Not Modified** | `GET /policy` với `If-None-Match` trùng | Giữ policy cache, không tải lại |
 | 401 | Access token hết hạn | Gọi `/token/refresh` rồi thử lại 1 lần |
 | 401 `invalid_refresh` | Refresh token lạ / hết hạn / bị dùng lại (S7) / thiết bị đã bị thu hồi | **Không** thử lại: thiết bị phải ghép đôi lại |
+| 403 `device_mismatch` | Heartbeat có `device_id` khác thiết bị trong token | Lỗi lập trình ở agent: ghi log, không gửi lại cùng nội dung |
 | 404 | Không sở hữu tài nguyên (thay vì 403) | — (chống dò ID) |
 | 404 / 409 / 410 (ghép đôi) | Mã không tồn tại / đã dùng / hết hạn (`enroll_code_not_found` / `enroll_code_used` / `enroll_code_expired`) | Hiện thông báo cho phụ huynh |
+| 404 `no_policy` | `GET /policy` khi trẻ chưa có policy | Không xảy ra nếu agent làm theo heartbeat (`latest_policy_version: 0` thì không tải) |
 | 413 | Lô sự kiện quá lớn | Chia đôi lô |
 | 422 | Sai lược đồ (trường lạ) | Ghi log lỗi, bỏ sự kiện hỏng |
-| 429 | Vượt rate limit (`/enroll`: 5/phút/IP) | Tôn trọng header `Retry-After` (+ jitter); request bị 429 không tiêu mã/token |
+| 429 | Vượt rate limit (`/enroll`: 5/phút/IP; heartbeat: 12/phút/thiết bị) | Tôn trọng header `Retry-After` (+ jitter); request bị 429 không tiêu mã/token |
 | 5xx | Lỗi server (OGK trả problem+json `internal_error`; 502/504 của Caddy thì body không phải JSON) | Backoff lũy thừa + jitter, giữ outbox |
 
 ### 3.3 Conditional GET cho chính sách
@@ -110,11 +112,13 @@ Slide `[2-48]` mô tả *conditional GET*: client gửi `If-Modified-Since`, ser
 ```http
 GET /api/v1/policy HTTP/2
 authorization: Bearer eyJ…
-if-none-match: "c0ffee-v41"
+if-none-match: "v41"
 
 HTTP/2 304
-etag: "c0ffee-v41"
+etag: "v41"
 ```
+
+ETag là `"v<version>"`: version chỉ tăng và một bản policy đã ký không bao giờ bị sửa, nên cùng version là cùng nội dung. Server so sánh kiểu "yếu" theo RFC 9110 (bỏ qua `W/`), nhận cả danh sách nhiều ETag và `*`. Phản hồi 200 và 304 đều có `Cache-Control: no-cache`: được lưu nhưng phải hỏi lại server trước khi dùng.
 
 Kết hợp với `policy_version` trong heartbeat, agent gần như **không bao giờ tải policy thừa** (policy ~2–8 KB).
 

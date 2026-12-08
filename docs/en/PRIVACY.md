@@ -1,4 +1,4 @@
-<!-- source: PRIVACY.md sha256: c98bc5c18664a46022dbe207766fb678b9935fef086e4f8c13246a77e1440e4f — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: 27a9bfb47267c399780d1ecfb4cd35e80b2ba624131f7567d42b4577fc2ea6d5 — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
@@ -35,6 +35,12 @@
 | Device public key | Device authentication | Public by nature | Until the device is removed | Not displayed |
 | Refresh token hash | Device session | SHA-256 | 30 days | Nobody |
 | Pairing code hash (`enroll_code`) | Pair a new device with the right child | SHA-256 (the code itself is not stored) | Valid 10 minutes, single use; deleted with the child | Nobody |
+| Last time the device was seen (`device.last_seen`) | "Device silent for N minutes" alert | No encryption needed (a timestamp) | Overwritten at each heartbeat; deleted with the device | Parent |
+| Policy version running on the device (`device.last_policy_version`) | Detect a device stuck on an old policy | No encryption needed (a number) | Overwritten at each heartbeat; deleted with the device | Parent |
+| Agent version (`device.agent_version`) | Support: know which build is installed | No encryption needed | Overwritten at each heartbeat; deleted with the device | Parent |
+| Warning flags of the last heartbeat (`device.last_flags`, e.g. `clock_tamper`, `tray_unavailable`) | Tell the parent when the PC clock was changed or the tray was closed | Fixed codes only, no content | Overwritten at each heartbeat, no history; deleted with the device | Parent (the flags come from the child's own PC) |
+
+The heartbeat (about once a minute) also sends `state`, `used_today_sec`, `budget_used`, `outbox_len`, `mono_uptime_sec` and `wall_clock_skew_sec`: the server validates them, then drops them; they are **not stored**. Daily usage is computed from events (§1). When the `clock_tamper` flag is newly raised, the server appends one audit row `device.clock_tamper_detected` (no clock skew, no IP; §4).
 
 The `ogk_lang` cookie (`vi`/`en`, 1 year) only stores the language choice on the login page; it is not used for tracking.
 

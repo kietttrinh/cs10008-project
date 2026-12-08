@@ -360,6 +360,9 @@ erDiagram
     bytes agent_pubkey
     text hostname_enc
     ts last_seen
+    int last_policy_version
+    text agent_version
+    json last_flags
     text status "active|revoked"
   }
   ENROLL_CODE {
@@ -471,8 +474,8 @@ Tiền tố `/api/v1`. Lỗi trả theo **RFC 9457 Problem Details** (`applicati
 | POST | `/enroll-codes` | Phụ huynh | Tạo mã 8 ký tự (Crockford Base32), hạn 10 phút | 201 |
 | POST | `/enroll` | Agent | Đổi mã lấy `device_id` + token + public key ký policy (`server_pubkey`, `kid`) + `server_time` | 201 / 404 (mã không tồn tại) / 409 (đã dùng) / 410 (hết hạn) / 422 / 429 (5/phút/IP, `Retry-After`) |
 | POST | `/token/refresh` | Agent | Xoay vòng refresh token (phát hiện tái sử dụng → thu hồi cả họ + thu hồi thiết bị); mọi lỗi token = 401 `invalid_refresh` | 200 / 401 / 422 |
-| POST | `/heartbeat` | Agent | Trạng thái + `policy_version` → `latest_version`, `pending_commands`, `server_time` | 200 |
-| GET | `/policy` | Agent | Policy đã ký; hỗ trợ `If-None-Match` | 200 / 304 |
+| POST | `/heartbeat` | Agent | Trạng thái + `policy_version` → `latest_policy_version`, `pending_commands`, `server_time`; `device_id` trong body phải trùng token | 200 / 401 / 403 (`device_mismatch`) / 422 / 429 (12/phút/thiết bị, burst 6, `Retry-After`) |
+| GET | `/policy` | Agent | Policy đã ký mới nhất của trẻ gắn với token; `ETag: "v<version>"`, hỗ trợ `If-None-Match`, `Cache-Control: no-cache` | 200 / 304 / 401 / 404 (`no_policy`) |
 | POST | `/events:batch` | Agent | ≤ 500 sự kiện, gzip; trả danh sách `eid` đã nhận | 200 / 413 / 422 |
 | POST | `/commands/{id}/ack` | Agent | Xác nhận đã thực thi | 204 |
 | POST | `/requests` | Agent (thay trẻ) | Xin giờ / báo chặn nhầm | 201 |
@@ -502,12 +505,16 @@ Tiền tố `/api/v1`. Lỗi trả theo **RFC 9457 Problem Details** (`applicati
 }
 ```
 
+`flags` chỉ nhận các mã `clock_tamper`, `tls_pin_mismatch`, `policy_expired`, `tray_unavailable`, `policy_invalid`, `policy_cache_error`, `state_corrupt`, `state_tampered`; tối đa 16, không trùng. `budget_used` tối đa 64 danh mục. Server chỉ lưu `policy_version`, `agent_version`, `flags` (ghi đè, `PRIVACY.md`); các trường còn lại chỉ được kiểm tra rồi bỏ.
+
 **Heartbeat response:**
 
 ```json
 {"server_time": "2026-10-27T09:15:02Z", "latest_policy_version": 42,
- "pending_commands": [], "next_heartbeat_sec": 60}
+ "pending_commands": []}
 ```
+
+Bình thường server **không** gửi `next_heartbeat_sec`: agent giữ nhịp 55 ± 5 s của mình (§7.2), để các máy không gửi dồn cùng lúc. Server chỉ gửi trường này khi cố ý yêu cầu agent đổi nhịp (ví dụ khi quá tải). `server_time` luôn là giờ UTC dạng RFC 3339 có `Z`, lấy lúc trả lời.
 
 **Command (đẩy qua WS, có chữ ký):**
 
@@ -524,6 +531,7 @@ Agent kiểm tra: chữ ký đúng, `device_id` của mình, `not_after` chưa q
 ```json
 {
   "body": {
+    "schema_version": 1,
     "policy_id": "0192…", "child_id": "0192…", "version": 42,
     "issued_at": "2026-10-27T09:00:00Z", "expires_at": "2026-11-03T09:00:00Z",
     "tz": "Asia/Ho_Chi_Minh",
@@ -545,6 +553,7 @@ Agent kiểm tra: chữ ký đúng, `device_id` của mình, `not_after` chưa q
 - **JCS (RFC 8785)** chuẩn hóa JSON trước khi ký → cùng nội dung = cùng byte, bất kể thứ tự khóa/khoảng trắng.
 - Agent từ chối nếu: chữ ký sai, `kid` không có trong bộ khóa ghim, `version ≤ version_hiện_tại` (chống **rollback**), `child_id` khác.
 - **Lịch 7×48 = 336 bit = 42 byte** — nhỏ, so sánh bằng phép bit, base64 chỉ 56 ký tự.
+- `schema_version` hiện là **1**. Agent từ chối trường lạ trong `body`, nên muốn thêm trường phải tăng `schema_version` và sửa parser của agent trước. Server và agent dùng chung một model (`ogk_core.protocol.messages.PolicyBody`). `GET /policy` trả nguyên chữ ký đã lưu, `ETag` là `"v<version>"`.
 
 ## 7. Các luồng giao thức (đặc tả bắt buộc trong báo cáo)
 

@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: 5864391980bfdf8c48d47034a1f2fb924b6cc5b89f9553ce861cb07f07fc8ff2 — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: e21529590f283ede61fa004c89317a5c86ef836ffb57002aae9a81995d8f2b10 — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -361,6 +361,9 @@ erDiagram
     bytes agent_pubkey
     text hostname_enc
     ts last_seen
+    int last_policy_version
+    text agent_version
+    json last_flags
     text status "active|revoked"
   }
   ENROLL_CODE {
@@ -472,8 +475,8 @@ Prefix `/api/v1`. Errors follow **RFC 9457 Problem Details** (`application/probl
 | POST | `/enroll-codes` | Parent | Create an 8-character code (Crockford Base32), valid 10 minutes | 201 |
 | POST | `/enroll` | Agent | Exchange the code for `device_id` + tokens + the policy-signing public key (`server_pubkey`, `kid`) + `server_time` | 201 / 404 (unknown code) / 409 (already used) / 410 (expired) / 422 / 429 (5/min/IP, `Retry-After`) |
 | POST | `/token/refresh` | Agent | Rotate the refresh token (reuse detected → revoke the whole family + the device); every token failure = 401 `invalid_refresh` | 200 / 401 / 422 |
-| POST | `/heartbeat` | Agent | Status + `policy_version` → `latest_version`, `pending_commands`, `server_time` | 200 |
-| GET | `/policy` | Agent | Signed policy; supports `If-None-Match` | 200 / 304 |
+| POST | `/heartbeat` | Agent | Status + `policy_version` → `latest_policy_version`, `pending_commands`, `server_time`; the body's `device_id` must match the token | 200 / 401 / 403 (`device_mismatch`) / 422 / 429 (12/min/device, burst 6, `Retry-After`) |
+| GET | `/policy` | Agent | Latest signed policy of the token's child; `ETag: "v<version>"`, supports `If-None-Match`, `Cache-Control: no-cache` | 200 / 304 / 401 / 404 (`no_policy`) |
 | POST | `/events:batch` | Agent | ≤ 500 events, gzip; returns the list of accepted `eid`s | 200 / 413 / 422 |
 | POST | `/commands/{id}/ack` | Agent | Confirm execution | 204 |
 | POST | `/requests` | Agent (on behalf of the child) | Ask for time / report a wrong block | 201 |
@@ -503,12 +506,16 @@ Prefix `/api/v1`. Errors follow **RFC 9457 Problem Details** (`application/probl
 }
 ```
 
+`flags` accepts only `clock_tamper`, `tls_pin_mismatch`, `policy_expired`, `tray_unavailable`, `policy_invalid`, `policy_cache_error`, `state_corrupt`, `state_tampered`; at most 16, no duplicates. `budget_used` has at most 64 categories. The server stores only `policy_version`, `agent_version` and `flags` (overwritten, `PRIVACY.md`); the other fields are validated, then dropped.
+
 **Heartbeat response:**
 
 ```json
 {"server_time": "2026-10-27T09:15:02Z", "latest_policy_version": 42,
- "pending_commands": [], "next_heartbeat_sec": 60}
+ "pending_commands": []}
 ```
+
+Normally the server does **not** send `next_heartbeat_sec`: the agent keeps its own 55 ± 5 s rhythm (§7.2), so devices do not all send at once. The server sends it only when it deliberately asks the agent to change pace (e.g. under load). `server_time` is always UTC in RFC 3339 with `Z`, taken when the response is built.
 
 **Command (pushed over WS, signed):**
 
@@ -525,6 +532,7 @@ The agent checks: valid signature, its own `device_id`, `not_after` not passed (
 ```json
 {
   "body": {
+    "schema_version": 1,
     "policy_id": "0192…", "child_id": "0192…", "version": 42,
     "issued_at": "2026-10-27T09:00:00Z", "expires_at": "2026-11-03T09:00:00Z",
     "tz": "Asia/Ho_Chi_Minh",
@@ -546,6 +554,7 @@ The agent checks: valid signature, its own `device_id`, `not_after` not passed (
 - **JCS (RFC 8785)** canonicalizes the JSON before signing → same content = same bytes, regardless of key order/whitespace.
 - The agent rejects it if: the signature is wrong, `kid` is not in the pinned key set, `version ≤ current_version` (anti-**rollback**), or `child_id` differs.
 - **The 7×48 schedule = 336 bits = 42 bytes** — small, compared with bit operations, only 56 characters in base64.
+- `schema_version` is currently **1**. The agent rejects unknown fields in `body`, so a new field needs a higher `schema_version` and an agent parser change first. Server and agent share one model (`ogk_core.protocol.messages.PolicyBody`). `GET /policy` returns the stored signature as is, with `ETag` `"v<version>"`.
 
 ## 7. Protocol flows (mandatory specification in the report)
 

@@ -34,6 +34,12 @@
 | Public key thiết bị | Xác thực thiết bị | Công khai theo bản chất | Đến khi gỡ thiết bị | Không hiển thị |
 | Băm refresh token | Phiên thiết bị | SHA-256 | 30 ngày | Không ai |
 | Băm mã ghép đôi (`enroll_code`) | Ghép đôi máy mới với đúng trẻ | SHA-256 (không lưu mã gốc) | Hiệu lực 10 phút, dùng 1 lần; xóa cùng trẻ | Không ai |
+| Lần cuối thấy thiết bị (`device.last_seen`) | Cảnh báo "máy im lặng N phút" | Không cần mã hóa (chỉ là thời điểm) | Ghi đè mỗi heartbeat; xóa cùng thiết bị | Phụ huynh |
+| Phiên bản policy máy đang chạy (`device.last_policy_version`) | Phát hiện máy kẹt ở policy cũ | Không cần mã hóa (một con số) | Ghi đè mỗi heartbeat; xóa cùng thiết bị | Phụ huynh |
+| Phiên bản agent (`device.agent_version`) | Hỗ trợ kỹ thuật: biết máy đang cài bản nào | Không cần mã hóa | Ghi đè mỗi heartbeat; xóa cùng thiết bị | Phụ huynh |
+| Cờ cảnh báo của heartbeat gần nhất (`device.last_flags`, ví dụ `clock_tamper`, `tray_unavailable`) | Báo phụ huynh khi đồng hồ máy bị chỉnh hoặc tray bị đóng | Chỉ là mã cố định, không chứa nội dung | Ghi đè mỗi heartbeat, không giữ lịch sử; xóa cùng thiết bị | Phụ huynh (cờ do chính máy của trẻ tạo ra) |
+
+Heartbeat (khoảng mỗi phút) còn gửi `state`, `used_today_sec`, `budget_used`, `outbox_len`, `mono_uptime_sec`, `wall_clock_skew_sec`: server chỉ kiểm tra rồi bỏ, **không lưu**. Thời gian dùng máy được tính từ sự kiện (§1). Khi cờ `clock_tamper` vừa bật, server ghi một dòng nhật ký kiểm toán `device.clock_tamper_detected` (không có độ lệch giờ, không có IP; §4).
 
 Cookie `ogk_lang` (`vi`/`en`, 1 năm) chỉ lưu lựa chọn ngôn ngữ ở trang đăng nhập; không dùng để theo dõi.
 
