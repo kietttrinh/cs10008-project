@@ -4,6 +4,7 @@ import json
 import re
 import sys
 import tempfile
+from collections import Counter
 from collections.abc import Sequence
 from itertools import count
 from pathlib import Path, PureWindowsPath
@@ -55,6 +56,14 @@ INSTALLED_PROGRAMS = {
         r"E:\Windows\System32\nslookup.exe",
         r"E:\Windows\System32\curl.exe",
         r"E:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+    )
+}
+SYSWOW64_PROGRAMS = {
+    PureWindowsPath(path)
+    for path in (
+        r"E:\Windows\SysWOW64\nslookup.exe",
+        r"E:\Windows\SysWOW64\curl.exe",
+        r"E:\Windows\SysWOW64\WindowsPowerShell\v1.0\powershell.exe",
     )
 }
 ENDPOINTS = (
@@ -471,17 +480,20 @@ def test_real_windows_doh_apply_and_restore(tmp_path: Path) -> None:
     assert {target: read(*target) for target in POLICY_VALUES} == before
 
 
-def test_t081_dns_rules_use_full_paths_and_exclude_loopback() -> None:
-    """Check both installations of one browser and skip a browser whose file is absent.
+@pytest.mark.parametrize("wow64", [set(), SYSWOW64_PROGRAMS], ids=["32-bit-windows", "64-bit-windows"])
+def test_t081_dns_rules_use_full_paths_and_exclude_loopback(wow64: set[PureWindowsPath]) -> None:
+    """Check both installations of one browser or tool and skip a file that is absent.
 
     Owner: SV-Client · Task: T-081
     """
+    installed = INSTALLED_PROGRAMS | wow64
     runner, backup = FakeRunner(), MemoryBackup()
+    old_rules = runner.rules.copy()
     blocker = WindowsDohBlocker(
         runner=runner,
         backup_store=backup,
         registry=FakeRegistry(backup),
-        is_file=INSTALLED_PROGRAMS.__contains__,
+        is_file=installed.__contains__,
         environ={
             "ProgramFiles": r"D:\Program Files",
             "ProgramFiles(x86)": r"D:\Program Files (x86)",
@@ -495,15 +507,25 @@ def test_t081_dns_rules_use_full_paths_and_exclude_loopback() -> None:
         if command[0] == "New-NetFirewallRule" and "OGK block DNS " in command[6]
     ]
     assert all(command[command.index("-RemoteAddress") + 1] == LOOPBACK_EXCLUDED for command, _ in dns)
-    assert len(dns) == 2 * len(INSTALLED_PROGRAMS)
+    assert len(dns) == 2 * len(installed)
     assert {
         (given["-DisplayName"], given["-Protocol"], given["-RemotePort"], given["-Program"]) for _, given in dns
     } == {
         (f"OGK block DNS {path.name} {protocol} 53", protocol, "53", str(path))
-        for path in INSTALLED_PROGRAMS
+        for path in installed
         for protocol in ("TCP", "UDP")
     }
-    assert blocker.status().dns_rules == 16
+    # The two copies of a system tool share a display name; the generation keeps them as separate rules.
+    names = Counter(item["display"] for item in runner.items.values())
+    for tool in ("nslookup.exe", "curl.exe", "powershell.exe"):
+        assert names[f"OGK block DNS {tool} UDP 53"] == (2 if wow64 else 1)
+    assert len(runner.items) == len(UNRELATED_RULES) + len(ENDPOINTS) * 2 + 2 + 2 * len(installed)
+    assert blocker.status().dns_rules == 2 * len(installed)
+
+    blocker.restore()
+    assert blocker.status().dns_rules == 0
+    # `rules` is a set of display names, so the item count is what proves both same-named rules are gone.
+    assert (runner.rules, len(runner.items)) == (old_rules, len(UNRELATED_RULES))
 
 
 def test_t081_dot_rules_cover_all_programs_and_exclude_loopback() -> None:

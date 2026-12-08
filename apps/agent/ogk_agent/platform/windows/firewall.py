@@ -81,10 +81,14 @@ _BROWSER_PROGRAMS = (
     r"Mozilla Firefox\firefox.exe",
     r"BraveSoftware\Brave-Browser\Application\brave.exe",
 )
+# 64-bit Windows also ships 32-bit copies in SysWOW64; a program rule matches one path only.
 _SYSTEM_PROGRAMS = (
     r"System32\nslookup.exe",
     r"System32\curl.exe",
     r"System32\WindowsPowerShell\v1.0\powershell.exe",
+    r"SysWOW64\nslookup.exe",
+    r"SysWOW64\curl.exe",
+    r"SysWOW64\WindowsPowerShell\v1.0\powershell.exe",
 )
 # Leave 127.0.0.0/8 and ::1 available so these programs can still query the local agent.
 _NON_LOOPBACK = address_list(

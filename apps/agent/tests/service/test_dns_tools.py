@@ -12,6 +12,7 @@ from ogk_agent.platform.fake.firewall import FakeDohBlocker
 from ogk_agent.platform.fake.service_entry import FakeServiceEntry
 from ogk_agent.platform.ports import AdapterDns, DohBackupError, DohBusyError, DohEndpoint, DohStatus, PortOwner
 from ogk_agent.service import __main__ as entry
+from ogk_agent.service.config import ConfigError
 from ogk_agent.service.dns_tools import diagnose, doh_apply, doh_restore
 
 
@@ -375,6 +376,24 @@ def test_t081_doh_apply_reads_allow_proxy_from_config(program_data: Path, capsys
     assert run_doh_apply(doh_blocker=blocker, load_doh_endpoints=lambda _: FIVE_ENDPOINTS) == 0
     assert capsys.readouterr().out == "rules=12 policies=8\n"
     assert all("Proxy" not in name for name in blocker.status().browser_policies)
+
+
+def test_t081_doh_apply_with_a_bad_config_prints_the_code_and_changes_nothing(
+    program_data: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    program_data.mkdir()
+    (program_data / "config.toml").write_text("surprise = true\n", encoding="utf-8")
+    blocker = FakeDohBlocker()
+    assert run_doh_apply(doh_blocker=blocker, load_doh_endpoints=lambda _: FIVE_ENDPOINTS) == 1
+    assert capsys.readouterr() == ("", "config_unknown_key\n")
+
+    def unknown_code(_path: Path) -> None:
+        raise ConfigError(r"cannot read C:\ProgramData\OGK\config.toml")  # type: ignore[arg-type]
+
+    monkeypatch.setattr(entry, "load_config", unknown_code)
+    assert run_doh_apply(doh_blocker=blocker, load_doh_endpoints=lambda _: FIVE_ENDPOINTS) == 1
+    assert capsys.readouterr() == ("", "config_error\n")
+    assert blocker.calls == []
 
 
 class _DamagedBackupBlocker(FakeDohBlocker):

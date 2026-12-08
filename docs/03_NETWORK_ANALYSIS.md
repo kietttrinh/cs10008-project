@@ -66,6 +66,8 @@ Slide `[1-72]`…`[1-76]` minh họa đóng gói như búp bê Matryoshka: messa
 | Liên kết | Ethernet II: 14 header + 4 FCS | 18 | Wi-Fi: ~24–30 MAC + 8 LLC/SNAP + 16 CCMP + 4 FCS ≈ 54 |
 | **Tổng** | | **≈ 375 (Ethernet) / ≈ 410 (Wi-Fi)** | Hiệu suất "payload hữu ích" ≈ 250/375 ≈ **67%** |
 
+(Máy một hồ sơ. Trên máy dùng chung cho nhiều trẻ, thân heartbeat tăng thêm 42 B cho mỗi hồ sơ ở mỗi chiều, xem §10.3.)
+
 **So sánh với HTTP/1.1 không keep-alive** (cách làm ngây thơ với `requests.post()` mỗi phút):
 
 | | HTTP/2 keep-alive (chọn) | HTTP/1.1 mở kết nối mới mỗi lần |
@@ -108,13 +110,15 @@ Request/response có dòng khởi đầu, header, body `[2-26]`…`[2-30]`. OGK 
 Slide `[2-48]` mô tả *conditional GET*: client gửi `If-Modified-Since`, server trả `304` nếu không đổi. OGK dùng biến thể mạnh hơn là **ETag**:
 
 ```http
-GET /api/v1/policy HTTP/2
+GET /api/v1/policy?child_id=0192aaa1-0000-7000-8000-00000000a001 HTTP/2
 authorization: Bearer eyJ…
-if-none-match: "c0ffee-v41"
+if-none-match: "0192aaa1-0000-7000-8000-00000000a001:v41"
 
 HTTP/2 304
-etag: "c0ffee-v41"
+etag: "0192aaa1-0000-7000-8000-00000000a001:v41"
 ```
+
+`ETag` mang id của trẻ vì một máy có thể giữ policy của nhiều trẻ (T-084): `"v5"` trần của một trẻ không bao giờ được khớp với phiên bản 5 của trẻ khác.
 
 Kết hợp với `policy_version` trong heartbeat, agent gần như **không bao giờ tải policy thừa** (policy ~2–8 KB).
 
@@ -330,10 +334,10 @@ DnsGuard tự phân giải đích (không hard-code IP vì có thể thay đổi
 | Mối đe dọa | Tầng | Biện pháp của DnsGuard |
 |-----------|------|----------------------|
 | Giả mạo/đầu độc phản hồi (đoán ID 16 bit + cổng) | 7/4 | **ID ngẫu nhiên** (`secrets.randbits(16)`) + **cổng nguồn ngẫu nhiên** cho mỗi truy vấn upstream; kiểm tra question trong phản hồi khớp truy vấn |
-| Rò rỉ truy vấn của trẻ trên đường truyền (Confidentiality) | 7 | Tùy chọn **DoT 853** tới resolver tin cậy do gia đình chọn (vd resolver của router) |
+| Rò rỉ truy vấn của trẻ trên đường truyền (Confidentiality) | 7 | Tùy chọn **DoT 853** tới resolver tin cậy do gia đình chọn (vd resolver của router); ngoại lệ tường lửa cho resolver này chưa làm (T-082), nên sau `doh-apply` nó cũng bị chặn |
 | DDoS vào DNS `[2-83]` | — | Proxy chỉ nghe loopback, không mở ra LAN → không thành open resolver/khuếch đại |
 | Trẻ tự đổi DNS | 3 | Tài khoản Standard không đổi được cấu hình adapter |
-| DNS hard-code trong app (vd `8.8.8.8`) | 3/4 | Firewall chặn UDP/TCP 53 và 853 ra ngoài cho **mọi chương trình trừ** `ogk-service.exe` |
+| DNS hard-code trong app (vd `8.8.8.8`) | 3/4 | Firewall chặn UDP/TCP 853 ra ngoài cho mọi chương trình, và UDP/TCP 53 chỉ cho **các trình duyệt và công cụ đã liệt kê** (chặn cổng 53 cho mọi chương trình trừ agent thì chưa làm) |
 | **DoH** (DNS trong HTTPS 443 — không thể phân biệt bằng cổng) | 7 | (1) canary `use-application-dns.net` → NXDOMAIN (Firefox tự tắt DoH); (2) registry policy Chrome/Edge `DnsOverHttpsMode=off`, Firefox `DNSOverHTTPS.Enabled=false`; (3) chặn qua DNS các miền endpoint DoH đã biết (`dns.google`, `cloudflare-dns.com`, `dns.quad9.net`…); (4) firewall chặn IP của các endpoint này ở 443 |
 | IPv6 bỏ qua lọc (DNS nhận qua RA/RDNSS, DHCPv6) | 3 | Đặt DNS IPv6 của mọi adapter = `::1`; DnsGuard nghe `[::1]:53`; chặn trả `::` cho AAAA |
 | "Smart multi-homed name resolution" của Windows hỏi song song mọi adapter | 7 | Đặt DNS loopback trên **tất cả** adapter; bật policy `DisableSmartNameResolution` |
@@ -342,16 +346,16 @@ DnsGuard tự phân giải đích (không hard-code IP vì có thể thay đổi
 
 #### Các giới hạn đã biết (kết quả đo thực tế)
 
-Các phép thử được chạy trên máy thử nghiệm Windows 10 vào ngày 2026-11-30 khi agent đang chạy (`doh-apply`, 20 luật firewall và 13 giá trị policy trong registry cấp máy), dưới cả quyền Administrator và tài khoản trẻ em chuẩn (Standard).
+Các phép thử được chạy trên máy thử nghiệm Windows 10 vào ngày 2026-11-30 khi agent đang chạy (`doh-apply`, 20 luật firewall và 13 giá trị policy trong registry cấp máy), dưới cả quyền Administrator và tài khoản trẻ em chuẩn (Standard). Các luật cổng 53 cho bản `SysWOW64` của `nslookup.exe`, `curl.exe` và `powershell.exe` được thêm sau lần đo này (2026-12-08): 20 luật nói trên chưa gồm chúng, và chúng chưa được đo trên VM.
 
 | Cách vượt rào | OGK làm gì | Kết quả đo trên Windows 10 |
 |---------------|------------|----------------------------|
 | Policy DoH của trình duyệt (Chrome, Edge, Brave, Firefox) | Ghi policy cấp máy trong registry: `DnsOverHttpsMode="off"` và `BuiltInDnsClientEnabled=0` (Chrome/Edge/Brave); `DNSOverHTTPS\Enabled=0` và `Locked=1` (Firefox); `doh-restore` khôi phục lại giá trị cũ | **Đã áp dụng, chưa đo tác dụng trong trình duyệt** (13 giá trị policy đã ghi và đọc lại; tài khoản Standard không sửa được policy cấp máy và không tạo được khoá policy trong `HKCU`; chưa kiểm tra `edge://policy` và hành vi trình duyệt) |
 | DoH theo tên miền và theo địa chỉ IP trong danh sách | Canary `use-application-dns.net` trả `NXDOMAIN`; `DohHostFilter` chặn 5 tên miền nhà cung cấp đi kèm cùng mọi miền con về `0.0.0.0` / `::` kèm `reason="domain_blocked"` và `set_by="OGK"` (NT4); 10 luật firewall chiều ra (`OGK block DoH <host> <TCP\|UDP> 443`) chặn các địa chỉ IPv4/IPv6 trong danh sách | **Đã chặn** (`curl` truy vấn DoH qua Cloudflare thất bại trong khi HTTPS thường vẫn hoạt động; tài khoản Standard không xóa được các luật firewall `OGK block ...`) |
 | DoT (cổng 853) | Hai luật firewall chiều ra (`OGK block DoT TCP 853`, `OGK block DoT UDP 853`) chặn cổng đích 853 cho mọi chương trình tới mọi địa chỉ ngoài loopback | **Đã chặn** (kết nối thử TCP tới `1.1.1.1:853` và `9.9.9.9:853` đều bị chặn) |
-| DNS hard-code (`:53`) từ các chương trình đã biết | Luật firewall chặn UDP/TCP 53 chiều ra theo từng chương trình (`OGK block DNS <exe> <TCP\|UDP> 53`) cho Chrome, Edge, Firefox, Brave, `nslookup.exe`, `curl.exe` và `powershell.exe` nếu có cài trên máy, có loại trừ rõ loopback (`127.0.0.0/8` và `::1`) | **Đã chặn** (`nslookup 8.8.8.8` và `Resolve-DnsName -Server 8.8.8.8` bị chặn; `nslookup` qua `127.0.0.1` và `::1` thành công) |
-| DNS hard-code (`:53`) từ chương trình bị sao chép hoặc đổi tên | Không bị chặn bởi luật theo đường dẫn ở P1; luật cổng 53 toàn cục (luật 4b, chặn mọi đích trừ loopback và upstream hiện tại) chưa được xây dựng | **Không bị chặn** (bản sao `nslookup.exe` vẫn hỏi được `8.8.8.8:53`) |
-| Policy proxy của trình duyệt | Policy cấp máy mặc định đặt `ProxySettings` thành `{"ProxyMode":"direct"}` (Chrome/Edge/Brave) và `Proxy\Mode="none"` kèm `Locked=1` (Firefox); đặt `allow_proxy = true` trong `config.toml` sẽ gỡ 5 giá trị proxy (còn lại 8 giá trị DNS) | **Chưa kiểm chứng trên giao diện trình duyệt** (việc ghi registry, gỡ 5 giá trị khi `allow_proxy = true` và khôi phục hoàn toàn bằng `doh-restore` đã kiểm chứng trên Windows 10; trang UI trình duyệt chưa kiểm chứng) |
+| DNS hard-code (`:53`) từ các chương trình đã biết | Luật firewall chặn UDP/TCP 53 chiều ra theo từng chương trình (`OGK block DNS <exe> <TCP\|UDP> 53`) cho Chrome, Edge, Firefox, Brave, và cho `nslookup.exe`, `curl.exe`, `powershell.exe` ở `System32` và `SysWOW64`, nếu có trên máy, có loại trừ rõ loopback (`127.0.0.0/8` và `::1`) | **Đã chặn** (`nslookup 8.8.8.8` và `Resolve-DnsName -Server 8.8.8.8` bị chặn; `nslookup` qua `127.0.0.1` và `::1` thành công; các bản `SysWOW64` chưa được đo) |
+| DNS hard-code (`:53`) từ cùng công cụ đó chạy từ đường dẫn khác (bản sao, đổi tên, đường dẫn trong WinSxS, `powershell_ise.exe`, PowerShell 7) | Không bị chặn bởi luật theo đường dẫn ở P1; luật cổng 53 toàn cục (luật 4b, chặn mọi đích trừ loopback và upstream hiện tại) chưa được xây dựng | **Không bị chặn** (đã đo với bản sao: bản sao `nslookup.exe` vẫn hỏi được `8.8.8.8:53`; các đường dẫn còn lại chưa đo và không có luật nào nêu tên chúng) |
+| Policy proxy của trình duyệt | Policy cấp máy mặc định đặt `ProxySettings` thành `{"ProxyMode":"direct"}` (Chrome/Edge/Brave) và `Proxy\Mode="none"` kèm `Locked=1` (Firefox); đặt `allow_proxy = true` trong `config.toml` sẽ trả 5 thiết lập proxy về giá trị có trước OGK (xóa nếu trước đó không có); các giá trị DNS của OGK vẫn giữ | **Chưa kiểm chứng trên giao diện trình duyệt** (việc ghi registry, gỡ 5 giá trị khi `allow_proxy = true` và khôi phục hoàn toàn bằng `doh-restore` đã kiểm chứng trên Windows 10; trang UI trình duyệt chưa kiểm chứng) |
 | DoH riêng của Windows | Các adapter mạng được trỏ về `127.0.0.1` và `::1`; policy `DnsClient` của Windows chưa xử lý (P2) | **Chưa đo** (chưa xử lý) |
 | Ứng dụng VPN và proxy | Nhóm `vpn_proxy` của AppGuard và danh mục DNS `vpn` thuộc P2; hiện chưa xử lý | **Không bị chặn** (chưa xử lý) |
 | Adapter mạng ảo (virtual adapter) | Adapter mới được `DnsConfigModule` trỏ về loopback (`127.0.0.1` / `::1`) trong vòng 30 s; cờ thông báo tray `virtual_adapter` chưa xây dựng (P2) | **Chưa đo** |
@@ -370,6 +374,8 @@ domain_query  subject=vnexpress.net  ts=09:00  duration_sec=1260  (= số phút 
 ```
 
 `duration_sec` ở đây là *ước lượng thời gian hoạt động* (số khoảng 1 phút có truy vấn) — ghi rõ ý nghĩa trong `PRIVACY.md`. Giảm hàng nghìn sự kiện/ngày xuống vài chục.
+
+**Trên máy dùng chung cho nhiều trẻ (T-084, đề xuất).** DNS chạy ở tầng 7 qua loopback, nên proxy chỉ thấy một câu hỏi chứ không thấy người dùng Windows, và `Dnscache` (svchost) lưu cache câu trả lời cho cả máy. Vì vậy OGK áp dụng quy tắc của **hồ sơ đang dùng console** cho các truy vấn mới (một snapshot bất biến được hoán đổi, kèm xóa cache của proxy và xả cache resolver của Windows, mỗi khi đổi hồ sơ hoặc đổi quy tắc) và chỉ ghi `domain_query` khi có một trẻ đã được ánh xạ đang dùng máy, phiên không bị khóa, cổng tray đang mở và có input trong 300 s gần nhất; truy vấn ngược, `SRV`/`TXT`, `*.arpa`, `*.local`, tên một nhãn, tên thuộc NT6 và tên đã bị chặn không được ghi. Khi tài khoản của phụ huynh (hoặc một danh tính chưa xác định được) đang dùng console, truy vấn được chuyển tiếp không lọc và không ghi. Các giới hạn chúng tôi nêu rõ: khi không có driver callout trong kernel thì `domain_query` chỉ là **xấp xỉ** (một dịch vụ hoặc chương trình do người dùng khác để chạy có thể bị gán cho trẻ đang dùng máy); việc xả cache không xóa cache riêng của trình duyệt hay một kết nối HTTP/2 hoặc QUIC đang mở; cấu hình firewall toàn máy và DoH của trình duyệt vẫn áp dụng cho tài khoản của phụ huynh. Việc gán theo từng tiến trình (ETW, `GetExtendedUdpTable`) và DNS theo từng người dùng (WFP `ALE_USER_ID`, NRPT) đã được đánh giá và bị loại: spec `docs/specs/T-084.md` D2.
 
 ## 6. Bảo mật kênh — TLS 1.3 và certificate pinning
 
@@ -628,6 +634,18 @@ sequenceDiagram
 | **Tổng** | | **≈ 2.3 MB** (< 3 MB mục tiêu G6) |
 
 Muốn giảm thêm: tăng ping lên 45 s nếu router cho phép, hoặc chỉ mở WS khi máy có người dùng.
+
+**Nhiều hồ sơ trên một máy (T-084, đề xuất).** Máy một hồ sơ gửi heartbeat như trên, không đổi. Khi có nhiều hồ sơ, request thêm `active_child_id` và `policy_versions`, response thêm `latest_policy_versions`; mỗi hồ sơ thêm tốn 42 B ở mỗi chiều. Đo trên các payload ví dụ ở [02 §6.1](02_ARCHITECTURE.md) (JSON nén gọn, 535 B overhead truyền tải mỗi nhịp, 1 570 nhịp và 0.94 MB lưu lượng khác mỗi ngày, 24 h trên Ethernet):
+
+| Số hồ sơ trên máy | Request | Response | Mỗi nhịp | MB/ngày |
+|---|---|---|---|---|
+| 1 | 239 B | 111 B | 885 B | 2.33 |
+| 2 | 399 B | 221 B | 1.16 KB | 2.75 |
+| 3 | 441 B | 263 B | 1.24 KB | 2.89 |
+| 4 | 483 B | 305 B | 1.32 KB | 3.02 (vượt G6) |
+| 8 | 651 B | 473 B | 1.66 KB | 3.54 (vượt G6) |
+
+Đây là số liệu khi vận hành bình thường (1 570 nhịp mỗi ngày; 535 B gồm khung HTTP/2, TLS, TCP, IP, Ethernet và ACK). Ở nhịp nhanh nhất cho phép (50 s, 1 728 nhịp mỗi ngày), 3 hồ sơ cho 3.08 MB/ngày và 2 hồ sơ cho 2.94 MB/ngày. Vậy G6 đạt được với tối đa 3 hồ sơ trên mỗi máy khi vận hành bình thường (2 hồ sơ ở nhịp nhanh nhất); muốn nâng giới hạn thì cần ping 45 s hoặc một heartbeat chỉ gửi `policy_versions` khi nó thay đổi (spec `docs/specs/T-084.md` D9).
 
 ### 10.4 Tài nguyên máy trẻ
 
