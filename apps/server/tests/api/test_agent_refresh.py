@@ -66,7 +66,7 @@ async def test_f4_5_refresh_returns_a_new_pair(app: FastAPI, call: Call, issue_c
     first = await _paired(call, issue_code, family)
     response = await _refresh(call, first["refresh_token"])
     assert response.status_code == 200 and response.headers["content-type"] == "application/json"
-    pair = TokenPair.model_validate(response.json())  # what the agent parses
+    pair = TokenPair.model_validate_json(response.content)  # parsed from the wire, as the agent does
     assert set(response.json()) == {"access_token", "access_expires_in", "refresh_token", "refresh_expires_in"}
     assert pair.refresh_token != first["refresh_token"]
     assert app.state.tokens.verify_access(pair.access_token) == uuid.UUID(first["device_id"])

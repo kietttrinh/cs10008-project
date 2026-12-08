@@ -1,6 +1,7 @@
 """Agent ↔ server contract: pairing messages (F4.5). Owner: SV-Server · Review: SV-Client · Task: T-011."""
 
 import base64
+import json
 import os
 
 import pytest
@@ -176,6 +177,47 @@ def test_f4_5_enroll_response_requires_every_field(missing: str) -> None:
 def test_f4_5_enroll_response_rejects_malformed_values(field: str, bad: object) -> None:
     with pytest.raises(ValidationError):
         m.EnrollResponse.model_validate({**RESPONSE, field: bad})
+
+
+@pytest.mark.parametrize(
+    ("field", "bad"),
+    [
+        ("access_expires_in", "true"),  # bool is an int subclass: lax mode reads it as 1 second
+        ("access_expires_in", '"900"'),  # a string, not a number
+        ("access_expires_in", "900.0"),  # no floats in the protocol
+        ("refresh_expires_in", "false"),
+        ("refresh_expires_in", '"2592000"'),
+        ("server_time", "0"),  # a Unix number would be read as 1970-01-01
+        ("server_time", "1764407702"),
+        ("server_time", '"0"'),  # even strict mode reads a digit string as a Unix time
+        ("server_time", '"1764407702"'),
+        ("server_time", "1.5"),
+        ("server_time", "true"),
+        ("server_time", '"2026-11-29"'),  # a date, not a date-time
+        ("server_time", '"2026-11-29 09:15:02Z"'),  # RFC 3339 needs the "T"
+    ],
+)
+def test_f4_5_enroll_response_does_not_coerce_wire_values(field: str, bad: str) -> None:
+    """Parsed from JSON text as the agent does: a wrong type is rejected, never silently converted."""
+    wire = json.dumps({**RESPONSE, field: "<BAD>"}).replace('"<BAD>"', bad)
+    with pytest.raises(ValidationError):
+        m.EnrollResponse.model_validate_json(wire)
+
+
+@pytest.mark.parametrize("good", ["2026-11-29T09:15:02Z", "2026-11-29T16:15:02+07:00", "2026-11-29T09:15:02.123456Z"])
+def test_f4_5_enroll_response_accepts_rfc3339_server_time(good: str) -> None:
+    resp = m.EnrollResponse.model_validate_json(json.dumps({**RESPONSE, "server_time": good}))
+    assert resp.server_time.utcoffset() is not None
+
+
+@pytest.mark.parametrize("bad", ["true", '"900"', "900.0"])
+def test_f4_5_token_pair_does_not_coerce_lifetimes(bad: str) -> None:
+    """``/token/refresh`` answers a bare ``TokenPair``: same rules as ``EnrollResponse``."""
+    pair = {k: RESPONSE[k] for k in ("access_token", "access_expires_in", "refresh_token", "refresh_expires_in")}
+    for field in ("access_expires_in", "refresh_expires_in"):
+        wire = json.dumps({**pair, field: "<BAD>"}).replace('"<BAD>"', bad)
+        with pytest.raises(ValidationError):
+            m.TokenPair.model_validate_json(wire)
 
 
 def test_f4_5_enroll_response_never_shows_tokens_in_logs() -> None:

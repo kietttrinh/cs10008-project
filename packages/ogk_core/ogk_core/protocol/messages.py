@@ -6,11 +6,12 @@ Changing this file → use the ogk-protocol-change skill, label `protocol`.
 from __future__ import annotations
 
 import base64
+import re
 import uuid
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, StrictInt, field_validator
 
 from ogk_core.domain.events import UsageEvent
 
@@ -62,6 +63,26 @@ REFRESH_PATTERN = r"^[A-Za-z0-9_-]{43}$"  # secrets.token_urlsafe(32): 256 bits,
 KID_PATTERN = r"^[A-Za-z0-9._-]{1,32}$"  # key id, e.g. "srv-2026-11"; policy.kid is String(32)
 
 
+_RFC3339 = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$")
+
+
+def _rfc3339_only(value: object) -> object:
+    """Let only a ``datetime`` or an RFC 3339 text through to ``AwareDatetime``.
+
+    Pydantic, even in strict mode, reads a number or a digit string such as ``"0"`` as a Unix time
+    (1970-01-01): a broken server would silently reset the agent's trusted clock.
+    """
+    if isinstance(value, datetime) or (isinstance(value, str) and _RFC3339.match(value)):
+        return value
+    raise ValueError("expected an RFC 3339 date-time with a UTC offset")
+
+
+ServerTime = Annotated[AwareDatetime, BeforeValidator(_rfc3339_only)]
+"""Server wall time sent to the agent: RFC 3339 text with an offset, never a number."""
+Lifetime = Annotated[StrictInt, Field(ge=1)]
+"""Whole seconds: ``true``, ``"900"`` and ``900.0`` are rejected instead of converted."""
+
+
 def normalize_enroll_code(typed: str) -> str:
     """Canonical form of a pairing code as typed by a parent: ``"k7qm-2xpa"`` → ``"K7QM2XPA"``.
 
@@ -105,14 +126,14 @@ class TokenPair(BaseModel):
 
     Read by the agent → ``extra="ignore"``: an old agent tolerates fields a newer server adds.
     Both tokens are bearer secrets: excluded from ``repr()`` so they never end up in a log line.
-    Lifetimes are integer seconds (no floats in the protocol).
+    Lifetimes are strict integer seconds (no floats, no bools, no strings in the protocol).
     """
 
     model_config = ConfigDict(extra="ignore")
     access_token: str = Field(max_length=2048, pattern=JWT_PATTERN, repr=False)  # EdDSA JWT ≈ 330 B
-    access_expires_in: int = Field(ge=1)  # 900 s
+    access_expires_in: Lifetime  # 900 s
     refresh_token: str = Field(pattern=REFRESH_PATTERN, repr=False)
-    refresh_expires_in: int = Field(ge=1)  # 30 days
+    refresh_expires_in: Lifetime  # 30 days
 
 
 class EnrollResponse(TokenPair):
@@ -128,7 +149,7 @@ class EnrollResponse(TokenPair):
     child_id: uuid.UUID
     server_pubkey: str = Field(pattern=ED25519_PUBKEY_B64)
     kid: str = Field(pattern=KID_PATTERN)
-    server_time: AwareDatetime
+    server_time: ServerTime
 
     def server_pubkey_bytes(self) -> bytes:
         """The raw 32-byte Ed25519 public key of the server (the pattern guarantees 32 bytes)."""

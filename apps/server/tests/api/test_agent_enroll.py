@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 import pytest
 from fastapi import FastAPI
+from ogk_core.protocol.messages import EnrollResponse
 from ogk_server.api.client_ip import client_ip
 from ogk_server.api.problems import PROBLEM_JSON
 from ogk_server.api.v1.agent import enroll_rate_limit
@@ -78,6 +79,7 @@ async def test_f4_5_enroll_201_happy_path(
     }  # fmt: skip
     assert body["child_id"] == str(family.child_id)
     assert body["server_time"] == "2026-11-29T09:15:02Z"  # UTC with Z: seeds the agent's trusted clock
+    EnrollResponse.model_validate_json(response.content)  # the agent's strict parse accepts what we send
     policy_public = load_signing_key(settings.policy_key_file).public_key().public_bytes_raw()
     assert (body["server_pubkey"], body["kid"]) == (base64.b64encode(policy_public).decode(), "srv-2026-11")
     assert app.state.tokens.verify_access(body["access_token"]) == uuid.UUID(body["device_id"])
