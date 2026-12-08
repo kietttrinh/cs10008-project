@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: e21529590f283ede61fa004c89317a5c86ef836ffb57002aae9a81995d8f2b10 — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: 23d306c75399bbaed99ff19af78e11968ae02ba9ffde0898e1a5d24074135157 — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -476,7 +476,7 @@ Prefix `/api/v1`. Errors follow **RFC 9457 Problem Details** (`application/probl
 | POST | `/enroll` | Agent | Exchange the code for `device_id` + tokens + the policy-signing public key (`server_pubkey`, `kid`) + `server_time` | 201 / 404 (unknown code) / 409 (already used) / 410 (expired) / 422 / 429 (5/min/IP, `Retry-After`) |
 | POST | `/token/refresh` | Agent | Rotate the refresh token (reuse detected → revoke the whole family + the device); every token failure = 401 `invalid_refresh` | 200 / 401 / 422 |
 | POST | `/heartbeat` | Agent | Status + `policy_version` → `latest_policy_version`, `pending_commands`, `server_time`; the body's `device_id` must match the token | 200 / 401 / 403 (`device_mismatch`) / 422 / 429 (12/min/device, burst 6, `Retry-After`) |
-| GET | `/policy` | Agent | Latest signed policy of the token's child; `ETag: "v<version>"`, supports `If-None-Match`, `Cache-Control: no-cache` | 200 / 304 / 401 / 404 (`no_policy`) |
+| GET | `/policy` | Agent | Latest signed policy of the token's child; `ETag: "v<version>"`, supports `If-None-Match`, `Cache-Control: no-cache` | 200 / 304 / 401 / 404 (`no_policy`) / 429 (6/min/device, burst 3) |
 | POST | `/events:batch` | Agent | ≤ 500 events, gzip; returns the list of accepted `eid`s | 200 / 413 / 422 |
 | POST | `/commands/{id}/ack` | Agent | Confirm execution | 204 |
 | POST | `/requests` | Agent (on behalf of the child) | Ask for time / report a wrong block | 201 |

@@ -64,6 +64,8 @@ Cookie `ogk_lang` (`vi`/`en`, 1 năm) chỉ lưu lựa chọn ngôn ngữ ở tr
 | `old_value`, `new_value` | Biết luật thay đổi thế nào | 1 năm | Phụ huynh; trẻ |
 | `prev_hash`, `hash` | Phát hiện sửa/xóa nhật ký | 1 năm | Không hiển thị |
 
+Dòng `device.clock_tamper_detected` do hệ thống ghi khi máy của trẻ báo đồng hồ bị chỉnh: chỉ có mã thiết bị và thời điểm (không có độ lệch giờ, không có IP), tối đa 1 dòng/giờ/máy. Như mọi dòng nhật ký, nó được giữ 1 năm kể cả khi máy bị gỡ. Trẻ xem được dòng này cùng các thay đổi luật của mình (NT5).
+
 ## 5. Dữ liệu chỉ nằm trên máy trẻ
 
 | Dữ liệu | Mục đích | Thời hạn |

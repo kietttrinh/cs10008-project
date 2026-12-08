@@ -475,7 +475,7 @@ Tiền tố `/api/v1`. Lỗi trả theo **RFC 9457 Problem Details** (`applicati
 | POST | `/enroll` | Agent | Đổi mã lấy `device_id` + token + public key ký policy (`server_pubkey`, `kid`) + `server_time` | 201 / 404 (mã không tồn tại) / 409 (đã dùng) / 410 (hết hạn) / 422 / 429 (5/phút/IP, `Retry-After`) |
 | POST | `/token/refresh` | Agent | Xoay vòng refresh token (phát hiện tái sử dụng → thu hồi cả họ + thu hồi thiết bị); mọi lỗi token = 401 `invalid_refresh` | 200 / 401 / 422 |
 | POST | `/heartbeat` | Agent | Trạng thái + `policy_version` → `latest_policy_version`, `pending_commands`, `server_time`; `device_id` trong body phải trùng token | 200 / 401 / 403 (`device_mismatch`) / 422 / 429 (12/phút/thiết bị, burst 6, `Retry-After`) |
-| GET | `/policy` | Agent | Policy đã ký mới nhất của trẻ gắn với token; `ETag: "v<version>"`, hỗ trợ `If-None-Match`, `Cache-Control: no-cache` | 200 / 304 / 401 / 404 (`no_policy`) |
+| GET | `/policy` | Agent | Policy đã ký mới nhất của trẻ gắn với token; `ETag: "v<version>"`, hỗ trợ `If-None-Match`, `Cache-Control: no-cache` | 200 / 304 / 401 / 404 (`no_policy`) / 429 (6/phút/thiết bị, burst 3) |
 | POST | `/events:batch` | Agent | ≤ 500 sự kiện, gzip; trả danh sách `eid` đã nhận | 200 / 413 / 422 |
 | POST | `/commands/{id}/ack` | Agent | Xác nhận đã thực thi | 204 |
 | POST | `/requests` | Agent (thay trẻ) | Xin giờ / báo chặn nhầm | 201 |

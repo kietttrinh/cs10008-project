@@ -1,4 +1,4 @@
-<!-- source: PRIVACY.md sha256: 27a9bfb47267c399780d1ecfb4cd35e80b2ba624131f7567d42b4577fc2ea6d5 — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: 76619fd60a7797bb6f029264adac1becc1aa26eb62ef6448a4a7224c85fa8d6f — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
@@ -64,6 +64,8 @@ The `ogk_lang` cookie (`vi`/`en`, 1 year) only stores the language choice on the
 | `ip` | Detect unusual access to the parent account; record where a device was paired (proof of consent `consent_recorded`, Decree 13/2023) and where a suspected device-token theft came from (`token_reuse_detected`) | 1 year | Parent; admin (the child does not see IPs) |
 | `old_value`, `new_value` | Know how the rule changed | 1 year | Parent; child |
 | `prev_hash`, `hash` | Detect modified/deleted log entries | 1 year | Not displayed |
+
+The `device.clock_tamper_detected` row is written by the system when the child's PC reports that its clock was changed: it holds only the device id and the time (no clock skew, no IP), at most 1 row per hour per device. Like every audit row it is kept 1 year, even after the device is removed. The child can see it together with the changes to their own rules (NT5).
 
 ## 5. Data that stays only on the child's PC
 

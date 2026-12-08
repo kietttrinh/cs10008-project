@@ -1,4 +1,4 @@
-<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: bc15014d6862835d1b70fe1491ddc187f3d51c3457af500ff1573e0573fa543b — update this file whenever the source changes -->
+<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: a95420a6b622a1b77d8cf797e5102064c2fde66051699eea087239a7c895ab33 — update this file whenever the source changes -->
 # 03 — Analysing the project from a Computer Networks perspective
 
 > This is the **main grading focus** ("systems and network programming techniques"). Each OGK feature is dissected along the layered model, with real byte counts and references to the lecture slides of **Kurose & Ross, *Computer Networking: A Top-Down Approach*, v9.0** in the form `[Ch-slide]`, e.g. `[2-76]` = Chapter 2, slide 76.
@@ -103,7 +103,7 @@ Requests/responses have a start line, headers and a body `[2-26]`…`[2-30]`. OG
 | 404 `no_policy` | `GET /policy` while the child has no policy | Does not happen if the agent follows the heartbeat (`latest_policy_version: 0` → no download) |
 | 413 | Event batch too large | Split the batch in half |
 | 422 | Schema error (unknown field) | Log the error, drop the broken event |
-| 429 | Rate limit exceeded (`/enroll`: 5/min/IP; heartbeat: 12/min/device) | Respect the `Retry-After` header (+ jitter); a 429 consumes no code or token |
+| 429 | Rate limit exceeded (`/enroll`: 5/min/IP; heartbeat: 12/min/device, burst 6; `GET /policy`: 6/min/device, burst 3) | Respect the `Retry-After` header (+ jitter); a 429 consumes no code or token, and does not use up the bucket |
 | 5xx | Server error (OGK returns problem+json `internal_error`; Caddy's 502/504 bodies are not JSON) | Exponential backoff + jitter, keep the outbox |
 
 ### 3.3 Conditional GET for policies
@@ -120,6 +120,8 @@ etag: "v41"
 ```
 
 The ETag is `"v<version>"`: versions only grow and a signed policy is never modified, so one version always means the same content. The server uses RFC 9110's weak comparison (`W/` ignored) and accepts a list of ETags or `*`. Both 200 and 304 carry `Cache-Control: no-cache`: may be stored, must be revalidated before use.
+
+The agent builds `If-None-Match` from the version it has applied (`"v<n>"`), not from a stored response `ETag`: a compressing proxy (Caddy `encode`) may rewrite the tag to `"v41-gzip"`. The server still accepts a tag with a `-gzip`, `-zstd` or `-br` suffix. Because the ETag is only the version, a key rotation that re-signs policies must publish them as a new version; otherwise an agent holding `"v41"` gets 304 for different content.
 
 Combined with `policy_version` in the heartbeat, the agent almost **never downloads a policy unnecessarily** (policy ~2–8 KB).
 
@@ -602,6 +604,7 @@ Nodal delay = processing + queuing + transmission + propagation `[1-47]`…`[1-4
 
 1. The parent saves → the server pushes WS `refresh_policy` (nudge) → the agent does `GET /policy` immediately → **usually < 1 s**.
 2. Fallback when the WS is broken: heartbeat every **55 s ± 5 s** (nominally "60 s" but always ≤ 60) → worst-case delay ≤ 60 s + 1 RTT.
+3. If `GET /policy` fails (429 with `Retry-After` ≤ 10 s, timeout, 5xx), the agent retries; on every heartbeat it compares `latest_policy_version` with the version it has applied (not with the previous heartbeat), so a failed download is retried at the latest on the next heartbeat. A correct agent never reaches the limits (heartbeat at most 1 per 10 s, policy only when the version changes).
 
 ### 10.3 Daily bandwidth budget (PC used 24 h, worst case)
 
@@ -644,6 +647,7 @@ To reduce further: raise the ping to 45 s if the router allows it, or open the W
 | L8 ARP | Ethernet | `arp` | Clear the ARP cache (`arp -d *`), observe the broadcast request/reply |
 | L9 DoH blocked | Ethernet | `tls.handshake.extensions_server_name contains "dns"` | Does any ClientHello to `cloudflare-dns.com` get through? |
 | L10 Offline/online | Ethernet | `http2 && frame contains "events"` | Unplug the network for 5 minutes, plug back in: how many requests does the event batch take, what size, any duplicates? |
+| L11 Heartbeat + 304 (lab only) | Ethernet | `tcp.port == 443 && http2.type in {0 1}` | HPACK size of the 2nd heartbeat; does the 304 have a DATA frame; is the ETag still `"v1"` after Caddy compression; which request gets 429 and what is `retry-after` |
 
 Code that enables the keylog **only when** the environment variable `OGK_DEV=1` is set (and is stripped from release builds):
 

@@ -129,7 +129,7 @@ Khi email không tồn tại vẫn chạy `ph.verify` với một hash giả →
 
 - Theo **tài khoản**: `failed_logins ≥ 5` → `locked_until = now + 15 phút` → 423 Locked.
 - Theo **IP**: token bucket 10 request/phút cho `/auth/*`, 60/phút cho API phụ huynh; `/enroll` 5/phút; `/token/refresh` 60/phút (đủ cho ~40 máy sau một NAT refresh cùng lúc; với cả hai, giới hạn được kiểm tra trước khi đọc body, và 429 ở refresh nghĩa là token chưa bị xoay).
-- Theo **thiết bị** (theo `device_id` trong token, không theo IP, vì nhiều máy có thể chung một NAT): heartbeat 12/phút, burst 6 (agent thử lại mỗi 10 s khi mất WebSocket nên 2/phút là quá chặt); events 10/phút.
+- Theo **thiết bị** (theo `device_id` trong token, không theo IP, vì nhiều máy có thể chung một NAT): heartbeat 12/phút, burst 6 (agent thử lại mỗi 10 s khi mất WebSocket nên 2/phút là quá chặt); `GET /policy` 6/phút, burst 3 (bucket riêng, tải policy không tốn lượt heartbeat); events 10/phút.
 - Lưu ý sau reverse proxy: IP thật lấy từ `X-Forwarded-For` **chỉ khi** request đến từ Caddy (127.0.0.1) — nếu không, kẻ tấn công tự đặt header để né rate limit.
 
 ### 5.3 Token thiết bị
