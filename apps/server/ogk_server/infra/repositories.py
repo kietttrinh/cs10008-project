@@ -53,6 +53,7 @@ class SqlChildRepo:
 class SqlDeviceRepo:
     def __init__(self, session: AsyncSession) -> None:
         self._s = session
+        self.revoked: set[uuid.UUID] = set()  # by this transaction; the UoW evicts them on commit (T-012)
 
     async def get_active(self, device_id: uuid.UUID) -> DeviceRecord | None:
         """Authenticate the device id of a verified access token: the device if it is ``active``."""
@@ -76,7 +77,10 @@ class SqlDeviceRepo:
             .values(status="revoked")
             .returning(Device.id)
         )
-        return (await self._s.execute(stmt.execution_options(synchronize_session="fetch"))).scalar_one_or_none()
+        replaced = (await self._s.execute(stmt.execution_options(synchronize_session="fetch"))).scalar_one_or_none()
+        if replaced is not None:
+            self.revoked.add(replaced)
+        return replaced
 
     async def revoke(self, device_id: uuid.UUID, actor: Actor) -> bool:
         """Active → revoked, ownership checked in the UPDATE itself (04 §5.5). True if it changed."""
@@ -85,7 +89,10 @@ class SqlDeviceRepo:
             stmt = stmt.where(Device.child_id.in_(select(Child.id).where(Child.parent_id == actor.id)))
         elif actor.role not in ("admin", "system"):
             raise NotFound
-        return await _changed_one(self._s, stmt)
+        changed = await _changed_one(self._s, stmt)
+        if changed:
+            self.revoked.add(device_id)
+        return changed
 
     async def record_heartbeat(
         self, device_id: uuid.UUID, seen_at: datetime, health: DeviceHealth

@@ -1,16 +1,18 @@
 """SqlUnitOfWork: one transaction per `async with`, commit or roll back, repos only inside it.
 
-Owner: SV-Server · Task: T-011
+Owner: SV-Server · Task: T-011, T-012
 """
 
 from __future__ import annotations
 
+import uuid
 from typing import TYPE_CHECKING
 
 import httpx
 import pytest
 from fastapi import Depends, FastAPI
-from ogk_server.application.ports import Actor, UnitOfWork
+from ogk_server.application.ports import Actor, DeviceRecord, UnitOfWork
+from ogk_server.auth.device_cache import DeviceStatusCache
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import AuditLog
@@ -146,3 +148,103 @@ async def test_get_read_uow_is_read_only(db: Database, clock: FixedClock) -> Non
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         await client.get("/uow")
     assert seen[0].read_only
+
+
+# --- Device status cache (T-012) -------------------------------------------------------------
+
+
+@pytest.fixture
+def cache(clock: FixedClock) -> DeviceStatusCache:
+    return DeviceStatusCache(clock)
+
+
+async def _cached(cache: DeviceStatusCache, seed: Seed) -> DeviceRecord:
+    """A seeded active device, already in the cache as if it had just authenticated."""
+    family = await seed()
+    device = DeviceRecord(id=family.device_id, child_id=family.child_id, status="active")
+    cache.put(device, cache.epoch)
+    return device
+
+
+async def test_f4_6_committed_revoke_evicts_the_device(
+    db: Database, clock: FixedClock, seed: Seed, cache: DeviceStatusCache
+) -> None:
+    """Refresh-token reuse revokes the device: its next request must not pass on a cached status."""
+    device = await _cached(cache, seed)
+    async with SqlUnitOfWork(db.sessions, clock, device_cache=cache) as uow:
+        assert await uow.devices.revoke(device.id, Actor.system())
+        assert cache.get(device.id) == device  # not yet: the revoke may still roll back
+        await uow.commit()
+    assert cache.get(device.id) is None
+
+
+async def test_f4_6_committed_re_pairing_evicts_the_replaced_device(
+    db: Database, clock: FixedClock, seed: Seed, cache: DeviceStatusCache
+) -> None:
+    family = await seed()
+    async with SqlUnitOfWork(db.sessions, clock, device_cache=cache) as uow:
+        old = await uow.devices.add(family.child_id, "f" * 64, b"k" * 32)
+        await uow.commit()
+    cache.put(old, cache.epoch)
+    async with SqlUnitOfWork(db.sessions, clock, device_cache=cache) as uow:
+        assert await uow.devices.revoke_active_by_fingerprint("f" * 64) == old.id
+        await uow.commit()
+    assert cache.get(old.id) is None
+
+
+async def test_f4_6_rolled_back_revoke_evicts_nothing(
+    db: Database, clock: FixedClock, seed: Seed, cache: DeviceStatusCache
+) -> None:
+    """The device is still active in the table, so the cached status is still true."""
+    device = await _cached(cache, seed)
+    epoch = cache.epoch
+    async with SqlUnitOfWork(db.sessions, clock, device_cache=cache) as uow:
+        await uow.devices.revoke(device.id, Actor.system())
+    assert cache.get(device.id) == device
+    assert cache.epoch == epoch
+
+
+async def test_f4_6_commit_without_a_revoke_leaves_the_cache_alone(
+    db: Database, clock: FixedClock, seed: Seed, cache: DeviceStatusCache
+) -> None:
+    """Every heartbeat commits: that must not void lookups in flight (epoch unchanged)."""
+    device = await _cached(cache, seed)
+    epoch = cache.epoch
+    async with SqlUnitOfWork(db.sessions, clock, device_cache=cache) as uow:
+        assert not await uow.devices.revoke(uuid.uuid4(), Actor.system())  # nothing to revoke
+        await _write(uow)
+        await uow.commit()
+    assert cache.get(device.id) == device
+    assert cache.epoch == epoch
+
+
+async def test_f4_6_a_revoke_is_evicted_once(
+    db: Database, clock: FixedClock, seed: Seed, cache: DeviceStatusCache
+) -> None:
+    """A second commit in the same block must not evict the first commit's ids again."""
+    device = await _cached(cache, seed)
+    async with SqlUnitOfWork(db.sessions, clock, device_cache=cache) as uow:
+        await uow.devices.revoke(device.id, Actor.system())
+        await uow.commit()
+        epoch = cache.epoch
+        await _write(uow)
+        await uow.commit()
+    assert cache.epoch == epoch
+
+
+async def test_f4_6_get_uow_evicts_from_the_app_cache(
+    db: Database, clock: FixedClock, seed: Seed, cache: DeviceStatusCache
+) -> None:
+    device = await _cached(cache, seed)
+    app = FastAPI()
+    app.state.db, app.state.clock, app.state.device_cache = db, clock, cache
+
+    @app.post("/revoke")
+    async def handler(uow: UnitOfWork = Depends(get_uow)) -> None:  # noqa: B008 (FastAPI idiom)
+        async with uow:
+            await uow.devices.revoke(device.id, Actor.system())
+            await uow.commit()
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        await client.post("/revoke")
+    assert cache.get(device.id) is None

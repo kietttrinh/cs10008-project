@@ -5,7 +5,10 @@ Each ``async with uow:`` opens one session = one transaction and builds the repo
 everything back, so e.g. device + tokens + audit are written together or not at all. After the
 block the repositories are removed, so they cannot be used outside a transaction by mistake.
 
-Owner: SV-Server · Task: T-011
+T-012: a commit that revoked devices evicts them from the ``DeviceStatusCache`` right after it
+succeeds, so no use case can forget to, and a rolled-back revoke evicts nothing.
+
+Owner: SV-Server · Task: T-011, T-012
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ from fastapi import Request
 from ogk_core.domain.clock import Clock
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from ogk_server.auth.device_cache import DeviceStatusCache
 from ogk_server.infra.audit import SqlAuditRepo
 from ogk_server.infra.repositories import (
     SqlChildRepo,
@@ -39,11 +43,22 @@ class SqlUnitOfWork:
     policies: SqlPolicyRepo
     audit: SqlAuditRepo
 
-    def __init__(self, sessions: async_sessionmaker[AsyncSession], clock: Clock, *, read_only: bool = False) -> None:
-        """``read_only=True`` with ``Database.read_sessions``: never takes the write lock, cannot commit."""
+    def __init__(
+        self,
+        sessions: async_sessionmaker[AsyncSession],
+        clock: Clock,
+        *,
+        read_only: bool = False,
+        device_cache: DeviceStatusCache | None = None,
+    ) -> None:
+        """``read_only=True`` with ``Database.read_sessions``: never takes the write lock, cannot commit.
+
+        ``device_cache``: where committed revokes are evicted; None when nothing caches devices.
+        """
         self._sessions = sessions
         self._clock = clock
         self.read_only = read_only
+        self._device_cache = device_cache
         self._session: AsyncSession | None = None
 
     async def __aenter__(self) -> Self:
@@ -76,11 +91,15 @@ class SqlUnitOfWork:
         if self.read_only:
             raise RuntimeError("commit() on a read-only unit of work")
         await self._session.commit()
+        if self._device_cache is not None and self.devices.revoked:
+            self._device_cache.evict(self.devices.revoked)
+        self.devices.revoked.clear()  # a later commit in the same block evicts only its own revokes
 
 
 def get_uow(request: Request) -> SqlUnitOfWork:
     """FastAPI dependency: a fresh unit of work on the application's database and clock."""
-    return SqlUnitOfWork(request.app.state.db.sessions, request.app.state.clock)
+    state = request.app.state
+    return SqlUnitOfWork(state.db.sessions, state.clock, device_cache=getattr(state, "device_cache", None))
 
 
 def get_read_uow(request: Request) -> SqlUnitOfWork:
