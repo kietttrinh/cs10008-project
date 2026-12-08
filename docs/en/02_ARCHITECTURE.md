@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: 14e3cc7fd934c9c717ecce5b57249d86bc2fb11998380f3900dc3dd5eb8030d5 — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: f169ccda7bcfa4dd6e8966a13054bd3c93e6418939e719a5ab4985780a889474 — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -553,7 +553,7 @@ The agent checks: valid signature, its own `device_id`, `not_after` not passed (
 
 1. The parent creates a code: the server generates 40 random bits (`secrets`) → 8 Crockford Base32 characters (no 0/O, 1/I confusion), stores the **hash** of the code, valid 10 minutes, single use.
 2. Agent on first run: generates the device's Ed25519 key pair (private key protected by DPAPI machine scope), sends `{code, fingerprint_hash, agent_pubkey}`. Fingerprint = `SHA256(MachineGuid || install_salt)` — the raw MAC/serial is never sent (NT2).
-3. Server: looks the code up by `SHA256(code)` (the plain code is never compared, so response times reveal nothing about it — this meets the "constant-time comparison" requirement, see spec T-011 §5), rate limit 5/minute/IP, creates the `device` (reinstall on the same machine → the old device is revoked), returns `device_id`, `child_id`, `access` (15 minutes), `refresh` (30 days, rotating), the **policy-signing** public key + `kid` (pinned by the agent), and `server_time`. The policy is fetched right after with `GET /policy`. Records the audit entry `consent_recorded`. Every error is problem+json with a stable `code` (`enroll_code_not_found` / `enroll_code_used` / `enroll_code_expired` / `rate_limited`).
+3. Server: looks the code up by `SHA256(code)` (the plain code is never compared, so response times reveal nothing about it — this meets the "constant-time comparison" requirement, see spec T-011 §5), rate limit 5/minute/IP, creates the `device` (reinstall on the same machine → the old device is revoked, whichever family it belongs to: rare and accepted, see spec T-011 §8), returns `device_id`, `child_id`, `access` (15 minutes), `refresh` (30 days, rotating), the **policy-signing** public key + `kid` (pinned by the agent), and `server_time`. The policy is fetched right after with `GET /policy`. Records the audit entry `consent_recorded` (the consenting actor is the child's parent; who issued the code is recorded only from T-050). Every error is problem+json with a stable `code` (`enroll_code_not_found` / `enroll_code_used` / `enroll_code_expired` / `rate_limited`).
 
 ### 7.2 60 s heartbeat and policy sync
 
