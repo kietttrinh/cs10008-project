@@ -1,4 +1,4 @@
-<!-- source: docs/05_IMPLEMENTATION.md sha256: c8f936a0b7baaea8144d1ae812b8a95a0e1a6be39fb3efd81e8ca69d24735b3e — update this file whenever the source changes -->
+<!-- source: docs/05_IMPLEMENTATION.md sha256: cc43afea7b38eae3f990d985f3c14338a4bc36fbf78aa5b35ce4d4cb077ce410 — update this file whenever the source changes -->
 # 05 — Detailed implementation guide
 
 > From a blank machine to the demo. Each step has concrete commands, skeleton code and a "Definition of Done". The core has been moved into `packages/` and `apps/` and **its tests already pass** (the originals are still kept in [`reference/`](../../reference/)) (pytest, Linux) for the core: domain (schedule, time counting, clock-tamper protection), DnsGuard (UDP+TCP, pipeline, SafeSearch, cache) and server (idempotent ingest, anti-IDOR, command signing, WebSocket). The parts that call Windows APIs (service, WMI, DPAPI, firewall, tray) are skeletons that **must be tried out on Windows** during implementation.
@@ -136,11 +136,13 @@ Property-based test (hypothesis): set any cell → reads back correctly; base64 
 
 Idea: **never use `datetime.now()` for counting**. Count with `time.monotonic()` (Windows: `QueryPerformanceCounter`/`GetTickCount64` — cannot be changed by the user). The current day = *server time anchor* (received with every heartbeat) + elapsed monotonic time.
 
+`TrustedTime.sync()` accepts a timestamp from the authenticated server channel only if it is newer than the last one accepted. Only the first accepted sync can set trusted time back, for example when the wall clock was set ahead before boot. Later syncs update the anchor while trusted time stays monotonic. Once the server sets the clock, saved time no longer sets a lower bound. The meter saves immediately after any backward correction. If the correction exceeds 120 seconds and the accounting day is ahead of the server's day, the meter corrects the day in the policy time zone and recalculates that day's quota; without a policy the day correction waits until one arrives. Used time, extra minutes and warnings carry over until the next daily reset.
+
 ```python
 class TrustedTime:
     def now(self) -> datetime:
         t = self._anchor_wall + timedelta(seconds=self.clock.monotonic() - self._anchor_mono)
-        self._high_water = max(self._high_water, t)  # time never goes backwards
+        self._high_water = max(self._high_water, t)
         return self._high_water
 
     def tampered(self) -> bool:  # off by > 2 minutes from trusted time
@@ -384,23 +386,35 @@ class Supervisor:
                 attempt += 1
 ```
 
+
+**As built (T-013).** The pseudo-code above shows the idea; the real `Supervisor` (`ogk_agent/service/supervisor.py`) differs on purpose:
+- **Health every 2 s, timeout 1 s**, `start()` timeout 10 s, `stop()` timeout 3 s (`SupervisorConfig`). The worst case from "the module died" to "the restart is issued" is 2 + 1 + 3 = 6 s; the first restart has no backoff. The PDD target (DNS back in < 5 s) is therefore **measured** on the test machine, not promised by the arithmetic.
+- **Backoff counter resets only after the module was healthy for 30 s** (`stable_after`). Resetting right after `start()` (as above) makes a module that starts fine and dies at its first health check restart at the minimum delay for ever. The first restart is immediate, then 0.5, 1, 2 ... capped at 30 s, with up to 20 % jitter applied before the cap.
+- **Each module has its own watcher** (started right after that module's first start) with timeouts on `start`, `health` and `stop`; a `CancelledError` from inside a module call counts as a failure unless the Supervisor itself is cancelled.
+- **Shutdown is central:** watchers are cancelled first, then modules are stopped in reverse start order, each under its timeout, so one hung `stop()` never skips the earlier modules.
+- The agent starts with **no enforcing module** until the tray is ready (NT1); the service host (`ServiceHost`) is platform-neutral and the pywin32 part is a thin adapter in `platform/windows/`.
+
 ### 4.3 AppGuard — WMI events + cached SHA-256
 
 ```python
 # platform/windows/process_monitor.py — runs in its own thread, pushes into an asyncio queue
-import pythoncom, wmi
+import pythoncom, win32com.client
 
 
 class WmiProcessMonitor(ProcessMonitor):
     def _thread(self, loop, q):
         pythoncom.CoInitialize()
-        c = wmi.WMI()
-        watcher = c.Win32_ProcessStartTrace.watch_for()  # requires SYSTEM/Admin
+        service = win32com.client.GetObject(r"winmgmts:\\.\root\cimv2")
+        # Not wmi.WMI().Win32_ProcessStartTrace.watch_for(): that watcher needs a TargetInstance
+        # which this event class does not have (measured on Windows). Needs SYSTEM/Admin.
+        source = service.ExecNotificationQuery("SELECT * FROM Win32_ProcessStartTrace")
         while not self._stop.is_set():
             try:
-                e = watcher(timeout_ms=1000)
-            except wmi.x_wmi_timed_out:
-                continue
+                e = source.NextEvent(1000)  # timeout in ms; a timeout also arrives as a COM error
+            except pythoncom.com_error as err:
+                if is_wmi_timeout(err):  # "nothing happened yet"; any other COM error is real
+                    continue
+                raise
             loop.call_soon_threadsafe(q.put_nowait, (int(e.ProcessID), e.ProcessName))
 ```
 
@@ -410,7 +424,7 @@ class AppGuard(Module):
         path = await self.platform.exe_path(pid)  # psutil.Process(pid).exe()
         if not path or self.policy.is_system_path(path):  # never touch C:\Windows\System32 (safety)
             return
-        digest = await self.hasher.sha256(path)  # cached by (path, size, mtime_ns)
+        digest = await self.hasher.sha256(path)  # cached by (path, size, mtime_ns, ctime_ns, inode)
         decision = self.policy.evaluate_app(ProcessInfo(name=name, path=path, sha256=digest))
         if decision.verdict is Verdict.BLOCK:
             self.platform.terminate(pid)
@@ -418,6 +432,8 @@ class AppGuard(Module):
 ```
 
 - Hash files in `asyncio.to_thread` (reading 1 MB at a time) so the event loop is not blocked.
+- The process name in the WMI event can be cut to about 15 characters, so the agent reads the full name with `psutil.Process(pid).name()`.
+- The hash cache key is `(path, size, mtime_ns, ctime_ns, inode)`; the system-path check is `SystemPathGuard` (a path under `%SystemRoot%` counts only when a trusted account owns the file).
 - `psutil` polling every 2 s is the **fallback** if WMI fails (the Supervisor picks it automatically).
 - **Stronger option (mention in the report):** Windows **AppLocker/WDAC** blocks *before* execution by hash/publisher — OGK could generate an AppLocker policy from its policy; but it requires Windows Pro/Enterprise.
 
@@ -434,13 +450,15 @@ class WindowsDnsConfigurator(SystemDnsConfigurator):
         )
         run_powershell(ps)
         ctypes.windll.dnsapi.DnsFlushResolverCache()
-
-    def upstreams(self) -> list[str]:
-        """The original DNS handed out by DHCP — used as DnsGuard's upstream."""
-        return [s for s in self._dhcp_dns_servers() if s not in ("127.0.0.1", "::1")] or ["192.168.1.1"]
 ```
 
-Watch for new adapters (plugging in USB Wi-Fi, VPN) with `NotifyIpInterfaceChange` → reapply the configuration.
+The upstream of DnsGuard is chosen by `select_upstreams` (`ogk_agent/modules/dns_config.py`) in this order, never `127.0.0.1` or `::1`, and never a fixed address:
+
+1. servers typed by hand on an adapter that is up (read from the DNS backup, entries with `dhcp = False`), so a PC with a static IP and static DNS, or a parent who chose a family DNS service, keeps its resolver;
+2. servers given by DHCP;
+3. the default gateway.
+
+New adapters (plugging in USB Wi-Fi, VPN) are not watched through a change notification. `DnsConfigModule` re-applies the adapter settings every 30 s (and adds the original settings of any new adapter to the backup first), so a new adapter points at loopback within 30 s.
 
 ### 4.5 DnsGuard
 
@@ -481,13 +499,9 @@ foreach ($a in $apps) {
   New-NetFirewallRule -DisplayName "OGK block direct DNS TCP $(Split-Path $a -Leaf)" -Direction Outbound `
     -Program $a -Protocol TCP -RemotePort 53,853 -Action Block
 }
-# Block known DoH endpoints by IP (list in data/doh_endpoints.csv)
-New-NetFirewallRule -DisplayName "OGK block DoH" -Direction Outbound -Protocol TCP -RemotePort 443 -RemoteAddress 1.1.1.1,1.0.0.1,8.8.8.8,8.8.4.4,9.9.9.9 -Action Block
-# Browser policy: disable DoH
-reg add "HKLM\SOFTWARE\Policies\Google\Chrome" /v DnsOverHttpsMode /t REG_SZ /d off /f
-reg add "HKLM\SOFTWARE\Policies\Microsoft\Edge" /v DnsOverHttpsMode /t REG_SZ /d off /f
-reg add "HKLM\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS" /v Enabled /t REG_DWORD /d 0 /f
 ```
+
+The DoH part is **not** a fixed list in an installer script. `ogk-service doh-apply` (Windows, elevated) reads `data/doh_endpoints.csv` and sets, in this order: a backup of the current state in `doh_backup.json` (written first, read back through a strict model), the firewall rules named `OGK block DoH ...` (TCP/UDP 443 and 853 to the listed addresses) and the browser policies (Chrome and Edge `DnsOverHttpsMode=off`, Firefox `DNSOverHTTPS\Enabled=0` and `Locked=1`). `ogk-service doh-restore` removes only the `OGK *` rules and only the registry values that OGK created, using that backup. The addresses are CDN addresses that the names resolved to on one day, so the rules are a second layer behind the DNS block of the host names; `doh-refresh` (T-081) renews them. The installer (T-060) is expected to call `doh-apply` on install and `dns-restore` plus `doh-restore` on uninstall.
 
 > ⚠ Windows Firewall: **Block wins over Allow** when both match (except for "override block rules", which only works with IPsec). So you **cannot** write "Allow the service + Block everything else" with 2 ordinary rules. The script above is the simple approach (blocking per program). The comprehensive approach is WFP directly (own sub-layer, a high-weight PERMIT filter for `FWPM_CONDITION_ALE_APP_ID = ogk-service.exe`, a low-weight BLOCK filter for ports 53/853) — bonus points if achieved. See [03 §8.6](03_NETWORK_ANALYSIS.md). The team must **verify on the VM** with `nslookup example.com 8.8.8.8` (must fail) and that DnsGuard can still query upstream. Record the result in the report.
 
