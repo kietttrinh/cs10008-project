@@ -11,6 +11,7 @@ Owner: SV-Server · Task: T-011
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from http import HTTPStatus
 from typing import Any
 
@@ -64,8 +65,28 @@ async def _rate_limited(_request: Request, exc: Exception) -> JSONResponse:
 async def _validation(_request: Request, exc: Exception) -> JSONResponse:
     if not isinstance(exc, RequestValidationError):  # a real check: asserts vanish under -O
         raise exc
-    errors = [{"loc": list(e["loc"]), "type": e["type"], "msg": e["msg"]} for e in exc.errors()]
-    return problem(422, "invalid_request", errors=errors)
+    return problem(422, "invalid_request", errors=_safe_errors(exc.errors()))
+
+
+MAX_VALIDATION_ERRORS = 10
+
+
+def _safe_errors(raw: Sequence[Any]) -> list[dict[str, Any]]:
+    """Where and what, in names the server chose: ``loc`` up to the top-level field + Pydantic's ``type``.
+
+    Dropped (review PR #50): ``msg`` (English free text), ``input``/``ctx`` (client data), the
+    client-chosen key of an unknown field (``extra_forbidden``) and anything below the top-level
+    field (e.g. a dict key). Duplicates merged and the list capped, so 300 unknown keys stay short.
+    """
+    errors: list[dict[str, Any]] = []
+    for error in raw:
+        loc = list(error["loc"])[:1] if error["type"] == "extra_forbidden" else list(error["loc"])[:2]
+        entry = {"loc": loc, "type": error["type"]}
+        if entry not in errors:
+            errors.append(entry)
+        if len(errors) == MAX_VALIDATION_ERRORS:
+            break
+    return errors
 
 
 async def _http_error(_request: Request, exc: Exception) -> JSONResponse:

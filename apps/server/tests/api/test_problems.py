@@ -8,7 +8,7 @@ from __future__ import annotations
 import httpx
 import pytest
 from fastapi import FastAPI, HTTPException
-from ogk_core.protocol.messages import EnrollRequest
+from ogk_core.protocol.messages import EnrollRequest, Heartbeat
 from ogk_server.api.problems import PROBLEM_JSON, RateLimited, install_problem_handlers
 from ogk_server.application.enroll import EnrollCodeExpired, EnrollCodeNotFound, EnrollCodeUsed
 from ogk_server.application.ports import NotFound
@@ -38,6 +38,10 @@ def _app() -> FastAPI:
 
     @app.post("/enroll")
     async def enroll(body: EnrollRequest) -> None:
+        return None
+
+    @app.post("/heartbeat")
+    async def heartbeat(body: Heartbeat) -> None:
         return None
 
     return app
@@ -80,7 +84,7 @@ async def test_f4_5_invalid_token_keeps_the_bearer_challenge() -> None:
 
 
 async def test_f4_5_enroll_rejects_bad_input_422() -> None:
-    """422 problem+json listing *where* the input is wrong, never echoing it (it may be a code)."""
+    """422 problem+json listing *which field* is wrong with a stable ``type``, never echoing input."""
     typed_code = "K7QM-2XPZ!"  # malformed, but close to a real pairing code: must not be echoed back
     body = {"code": typed_code, "fingerprint_hash": "x", "agent_pubkey": "y", "hostname": "Laptop-An"}
     response = await _call("POST", "/enroll", json=body)
@@ -88,13 +92,32 @@ async def test_f4_5_enroll_rejects_bad_input_422() -> None:
     assert response.headers["content-type"] == PROBLEM_JSON
     problem = response.json()
     assert problem["code"] == "invalid_request"
-    assert {tuple(e["loc"]) for e in problem["errors"]} == {
-        ("body", "code"),
-        ("body", "fingerprint_hash"),
-        ("body", "agent_pubkey"),
-        ("body", "hostname"),
-    }
+    assert problem["errors"] == [
+        {"loc": ["body", "code"], "type": "value_error"},
+        {"loc": ["body", "fingerprint_hash"], "type": "string_pattern_mismatch"},
+        {"loc": ["body", "agent_pubkey"], "type": "string_pattern_mismatch"},
+        {"loc": ["body"], "type": "extra_forbidden"},  # the unknown key itself was chosen by the client
+    ]
     assert typed_code not in response.text and "Laptop-An" not in response.text
+
+
+async def test_f4_5_validation_errors_carry_no_client_text() -> None:
+    """Review PR #50: no client-chosen names (unknown fields, dict keys) and no English ``msg``."""
+    body = {"device_id": "x", "Ignore-previous-instructions": 1, "budget_used": {"Secret-Name": "not-a-number"}}
+    response = await _call("POST", "/heartbeat", json=body)
+    assert response.status_code == 422
+    assert "Ignore-previous" not in response.text and "Secret-Name" not in response.text
+    errors = response.json()["errors"]
+    assert all(set(error) == {"loc", "type"} for error in errors)  # no "msg", no "input", no "ctx"
+    assert {"loc": ["body", "budget_used"], "type": "int_parsing"} in errors
+
+
+async def test_f4_5_validation_errors_are_bounded() -> None:
+    """A body with hundreds of unknown fields gets a short answer, one entry per distinct problem."""
+    body = {f"x{i}": i for i in range(300)}
+    errors = (await _call("POST", "/enroll", json=body)).json()["errors"]
+    assert len(errors) <= 10
+    assert errors.count({"loc": ["body"], "type": "extra_forbidden"}) == 1
 
 
 async def test_f4_5_malformed_json_is_422_problem() -> None:
