@@ -1,23 +1,111 @@
-"""Server composition root. Owner: SV-Server · Task: T-001, T-012"""
+"""Server composition root: settings, keys, database and services, wired once at startup.
+
+Nothing is read at import time (``import ogk_server.main`` needs no environment): the lifespan
+loads ``Settings`` and both keys, then puts the services on ``app.state`` for the dependencies
+(``get_uow``, ``current_device``, the routes). A missing or unsafe key file stops the startup.
+``/healthz`` = the process is alive; ``/readyz`` = keys loaded and the database answers at the
+schema revision this code expects (02 §9).
+
+Run: ``uv run uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000`` with the ``OGK_*``
+variables set (see ``settings.py``) and the schema migrated by Alembic.
+
+Owner: SV-Server · Task: T-001, T-011, T-012
+"""
 
 from __future__ import annotations
 
-from fastapi import FastAPI
+import base64
+import os
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from ogk_core.domain.clock import Clock
+
+from ogk_server.api.problems import install_problem_handlers, problem
+from ogk_server.api.v1.agent import router as agent_router
+from ogk_server.auth.device_tokens import DeviceTokenService
+from ogk_server.infra.clock import SystemClock
+from ogk_server.infra.db import SCHEMA_REVISION, Database
+from ogk_server.infra.rate_limit import TokenBucketLimiter
+from ogk_server.settings import Settings, load_server_keys
 from ogk_server.web.routes import router as web_router
 
+ENROLL_PER_MINUTE = 5  # 04 §5.2
+REFRESH_PER_MINUTE = 60  # spec T-011 §8: room for ~40 PCs behind one NAT refreshing at once
 
-def create_app() -> FastAPI:
-    app = FastAPI(title="OGK server", docs_url="/docs")
+Lifespan = Callable[[FastAPI], AbstractAsyncContextManager[None]]
+
+
+def create_app(settings: Settings | None = None, *, clock: Clock | None = None) -> FastAPI:
+    """``settings``/``clock`` are for tests; by default ``Settings()`` and the system clock at startup.
+
+    No public map of the API (05 §3.1): ``/openapi.json`` exists only with ``OGK_ENV=dev`` exactly,
+    so a server started without ``OGK_ENV`` is closed. ``/docs`` and ``/redoc`` are never served:
+    FastAPI's pages load Swagger UI / ReDoc from a public CDN (forbidden list #3).
+    """
+    dev = os.environ.get("OGK_ENV") == "dev"
+    app = FastAPI(
+        title="OGK server",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url="/openapi.json" if dev else None,
+        lifespan=_lifespan(settings, clock),
+    )
+    install_problem_handlers(app)
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
         return {"status": "ok"}
 
+    @app.get("/readyz", response_model=None)
+    async def readyz(request: Request) -> dict[str, str] | JSONResponse:
+        return await _readiness(request)
+
+    app.include_router(agent_router, prefix="/api/v1")
     app.include_router(web_router)
-    # TODO(T-012): lifespan (SQLite WAL, foreign_keys=ON), container DI, routers api/auth,
-    #              middleware rate limit + CSRF
     return app
+
+
+def _lifespan(settings: Settings | None, clock: Clock | None) -> Lifespan:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        _wire(app, settings if settings is not None else Settings(), clock if clock is not None else SystemClock())
+        try:
+            yield
+        finally:
+            await app.state.db.dispose()
+
+    return lifespan
+
+
+def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
+    """Build every service once; the dependencies read them from ``app.state``."""
+    keys = load_server_keys(settings)  # refuses unsafe/identical keys: the server does not start
+    state = app.state
+    state.clock = clock
+    state.db = Database(settings.database_url)
+    state.tokens = DeviceTokenService(keys.token, clock)
+    # What agents pin to verify policies and commands: the *policy* key, never the token key.
+    state.server_pubkey = base64.b64encode(keys.policy.private.public_key().public_bytes_raw()).decode()
+    state.policy_kid = keys.policy.kid
+    state.trusted_proxies = settings.trusted_proxies
+    state.enroll_limiter = TokenBucketLimiter(capacity=ENROLL_PER_MINUTE, period_sec=60, clock=clock)
+    state.refresh_limiter = TokenBucketLimiter(capacity=REFRESH_PER_MINUTE, period_sec=60, clock=clock)
+
+
+async def _readiness(request: Request) -> dict[str, str] | JSONResponse:
+    database: Database | None = getattr(request.app.state, "db", None)
+    if database is None or getattr(request.app.state, "tokens", None) is None:
+        return problem(503, "not_ready")
+    try:
+        revision = await database.schema_revision()
+    except Exception:  # any database failure (no alembic_version table included) means "not ready"
+        return problem(503, "not_ready")
+    if revision != SCHEMA_REVISION:  # `alembic upgrade head` not run (or the code is older than the DB)
+        return problem(503, "not_ready")
+    return {"status": "ready"}
 
 
 app = create_app()
