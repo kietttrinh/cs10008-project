@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import uuid
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -18,6 +19,7 @@ from ogk_core.domain.policy_parser import parse_policy_body
 from ogk_core.domain.schedule import Schedule
 from ogk_core.protocol.messages import PolicyBody, SignedEnvelope
 from ogk_server.api.problems import PROBLEM_JSON
+from ogk_server.infra.clock import FixedClock
 from ogk_server.settings import Settings, load_server_keys
 from structlog.testing import capture_logs
 
@@ -167,6 +169,38 @@ async def test_f4_6_policy_is_always_the_token_child(
         headers=_bearer(app, family.device_id) | {"X-Child-Id": str(other.child_id)},
     )
     assert response.status_code == 200 and response.headers["ETag"] == '"v1"'
+
+
+# --- 429 -------------------------------------------------------------------------------------
+
+
+async def test_f4_6_policy_rate_limited_per_device(
+    app: FastAPI, call: Call, clock: FixedClock, family: Family, seed: Seed, add_policy: AddPolicy
+) -> None:
+    """Burst 3, 6/min (review T-012 sec #1): an agent only downloads after a heartbeat says "newer"."""
+    other = await seed()
+    for child_id in (family.child_id, other.child_id):
+        await add_policy(child_id, 1)
+    for _ in range(3):
+        assert (await _get(call, app, family.device_id)).status_code == 200
+    limited = await _get(call, app, family.device_id)
+    _assert_problem(limited, 429, "rate_limited")
+    assert limited.headers["Retry-After"] == "10"
+    assert (await _get(call, app, other.device_id)).status_code == 200  # another device: its own bucket
+    beat = {
+        "device_id": str(family.device_id),
+        "agent_version": "0.3.1",
+        "policy_version": 1,
+        "state": "ACTIVE",
+        "used_today_sec": 0,
+        "outbox_len": 0,
+        "mono_uptime_sec": 1,
+        "wall_clock_skew_sec": 0,
+    }
+    heartbeat = await call("POST", "/api/v1/heartbeat", json=beat, headers=_bearer(app, family.device_id))
+    assert heartbeat.status_code == 200  # downloads never starve the heartbeat
+    clock.advance(timedelta(seconds=10))
+    assert (await _get(call, app, family.device_id, '"v1"')).status_code == 304
 
 
 # --- Performance / logs ----------------------------------------------------------------------

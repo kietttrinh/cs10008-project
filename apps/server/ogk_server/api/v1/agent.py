@@ -33,7 +33,7 @@ from ogk_server.api.etag import if_none_match_hits, policy_etag
 from ogk_server.api.problems import RateLimited
 from ogk_server.application.enroll import EnrollDevice
 from ogk_server.application.heartbeat import HeartbeatError, RecordHeartbeat
-from ogk_server.application.policy_sync import GetLatestPolicy
+from ogk_server.application.policy_sync import GetLatestPolicy, PolicyNotModified
 from ogk_server.application.ports import DeviceRecord, UnitOfWork
 from ogk_server.application.tokens import RefreshDeviceTokens
 from ogk_server.auth.deps import current_device
@@ -167,21 +167,34 @@ def get_latest_policy(uow: UnitOfWork = Depends(get_read_uow)) -> GetLatestPolic
     return GetLatestPolicy(uow)
 
 
+async def policy_device(request: Request, device: DeviceRecord = Depends(current_device)) -> DeviceRecord:  # noqa: B008
+    """The authenticated device, rate-limited per device: burst 3, 6/min (review T-012 sec #1).
+
+    Its own bucket, not the heartbeat's: a download must never cost a heartbeat. A correct agent
+    downloads only after a heartbeat reported a newer version.
+    """
+    wait = request.app.state.policy_limiter.acquire(str(device.id))
+    if wait:
+        raise RateLimited(retry_after=wait)
+    return device
+
+
 @router.get("/policy", response_model=None)
 async def policy(
     request: Request,
-    device: DeviceRecord = Depends(current_device),  # noqa: B008
+    device: DeviceRecord = Depends(policy_device),  # noqa: B008
     use_case: GetLatestPolicy = Depends(get_latest_policy),  # noqa: B008
 ) -> Response:
-    """The child's newest signed policy: 200 + envelope, or 304 if ``If-None-Match`` names it; 401/404.
+    """The child's newest signed policy: 200 + envelope, or 304 if ``If-None-Match`` names it; 401/404/429.
 
     ``ETag: "v<version>"``; ``Cache-Control: no-cache`` (may be stored, must be revalidated).
-    The stored signature is served as is; the agent verifies it with the key pinned at /enroll.
+    A 304 reads only the version, never the body. The stored signature is served as is; the agent
+    verifies it with the key pinned at /enroll.
     """
-    record = await use_case(device)
-    headers = {"ETag": policy_etag(record.version), "Cache-Control": "no-cache"}
     sent = ",".join(request.headers.getlist("if-none-match")) or None  # repeated headers form one list
-    if if_none_match_hits(sent, headers["ETag"]):
+    record = await use_case(device, is_current=lambda version: if_none_match_hits(sent, policy_etag(version)))
+    headers = {"ETag": policy_etag(record.version), "Cache-Control": "no-cache"}
+    if isinstance(record, PolicyNotModified):
         log.debug("policy_served", device_id=str(device.id), version=record.version, status=304)
         return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)
     envelope = SignedEnvelope(body=record.body, kid=record.kid, sig=base64.b64encode(record.signature).decode())

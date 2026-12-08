@@ -9,10 +9,11 @@ import asyncio
 from typing import TYPE_CHECKING
 
 import pytest
-from ogk_server.application.policy_sync import GetLatestPolicy, NoPolicy
+from ogk_server.application.policy_sync import GetLatestPolicy, NoPolicy, PolicyNotModified
 from ogk_server.application.ports import DeviceRecord, PolicyRecord
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
+from ogk_server.infra.repositories import SqlPolicyRepo
 from ogk_server.infra.uow import SqlUnitOfWork
 
 if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=importlib
@@ -56,3 +57,35 @@ async def test_f4_6_policy_lookup_does_not_wait_for_the_write_lock(
 
 def test_f4_6_no_policy_has_a_stable_code() -> None:
     assert NoPolicy().code == "no_policy"
+
+
+async def test_f4_6_up_to_date_agent_gets_the_version_without_the_body(
+    get_latest: GetLatestPolicy, seed: Seed, add_policy: AddPolicy, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 304 must not load a policy body that can be MBs (review T-012 sec #1): only its version."""
+    family = await seed()
+    await add_policy(family.child_id, 1)
+    await add_policy(family.child_id, 2)
+
+    async def no_body(*_args: object) -> None:
+        raise AssertionError("the body was loaded for a 304")
+
+    monkeypatch.setattr(SqlPolicyRepo, "latest", no_body)
+    assert await get_latest(_device(family), is_current=lambda version: version == 2) == PolicyNotModified(2)
+
+
+async def test_f4_6_agent_with_an_older_copy_gets_the_record(
+    get_latest: GetLatestPolicy, seed: Seed, add_policy: AddPolicy
+) -> None:
+    family = await seed()
+    await add_policy(family.child_id, 1)
+    await add_policy(family.child_id, 2)
+    record = await get_latest(_device(family), is_current=lambda version: version == 1)
+    assert isinstance(record, PolicyRecord) and record.version == 2
+
+
+async def test_f4_6_no_policy_even_if_any_version_counts_as_current(get_latest: GetLatestPolicy, seed: Seed) -> None:
+    """``If-None-Match: *`` with no policy is still 404: version 0 is never a policy."""
+    family = await seed()
+    with pytest.raises(NoPolicy):
+        await get_latest(_device(family), is_current=lambda _version: True)
