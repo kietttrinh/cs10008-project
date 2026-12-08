@@ -25,7 +25,7 @@ _CATEGORY_ICONS: dict[str, str] = {
     "entertainment": "🎬",
     "social": "💬",
     "games": "🎮",
-    "adult": "🛡️",
+    "adult": "🚫",
     "uncategorized": "🌐",
 }
 
@@ -52,7 +52,7 @@ class TodaySnapshot:
     title: str
     summary_text: str
     remaining_text: str
-    remaining_pct: int
+    used_pct: int
     empty_text: str
     has_items: bool
     back_label: str
@@ -127,21 +127,17 @@ class TodayPresenter:
             used_min = max(0, quota_min - rem_min)
             summary = self.tr.t("tray.popup.used_of_quota", used=used_min, quota=quota_min)
             remaining = self.tr.t("tray.tooltip.remaining", count=rem_min)
-            rem_pct = (
-                min(100, max(0, round(self.status.remaining_sec * 100 / self.status.quota_sec)))
-                if self.status.quota_sec > 0
-                else 0
-            )
+            used_pct = min(100, max(0, round(used_min * 100 / quota_min))) if quota_min > 0 else 0
         else:
             summary = self.tr.t("common.loading")
             remaining = ""
-            rem_pct = 100
+            used_pct = 0
 
         return TodaySnapshot(
             title=self.tr.t("tray.menu.today"),
             summary_text=summary,
             remaining_text=remaining,
-            remaining_pct=rem_pct,
+            used_pct=used_pct,
             empty_text=self.tr.t("today.empty"),
             has_items=bool(self.report and self.report.items) or bool(budgets),
             back_label=self.tr.t("common.back"),

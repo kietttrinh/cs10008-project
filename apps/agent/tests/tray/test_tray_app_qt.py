@@ -127,6 +127,7 @@ def test_f3_3_today_tab_switches_inline_inside_popup_and_retranslates(qapp, tmp_
 
     app.toggle_popup()
     assert app.popup.stack.currentWidget() is app.popup.overview_page
+    overview_h = app.popup.sizeHint().height()
 
     app.popup.view_buttons["today"].click()
     assert views == ["today"]
@@ -136,6 +137,7 @@ def test_f3_3_today_tab_switches_inline_inside_popup_and_retranslates(qapp, tmp_
     tv = app.popup.today_view
     assert tv.title_label.text() == "Hôm nay em đã dùng gì"
     assert tv.summary_label.text() == "Đã dùng 52 / 90 phút hôm nay"
+    assert tv.total_bar.value() == 58
     assert len(tv.row_widgets) == 6
     assert "olm.vn, winword.exe" in tv.row_widgets["education"].subjects_label.text()
     assert tv.row_widgets["games"].usage_label.text() == "30 / 45 phút (còn 15 phút)"
@@ -150,6 +152,7 @@ def test_f3_3_today_tab_switches_inline_inside_popup_and_retranslates(qapp, tmp_
     tv.back_btn.click()
     assert app.popup.isVisible()
     assert app.popup.stack.currentWidget() is app.popup.overview_page
+    assert app.popup.sizeHint().height() == overview_h
 
     app.popup.hide()
     app.actions["today"].trigger()

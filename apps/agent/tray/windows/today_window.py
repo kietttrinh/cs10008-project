@@ -210,7 +210,7 @@ class TodayView(QWidget):
         self.summary_label.setText(snap.summary_text)
         self.remaining_label.setText(snap.remaining_text)
         self.remaining_label.setVisible(bool(snap.remaining_text))
-        self.total_bar.setValue(snap.remaining_pct)
+        self.total_bar.setValue(snap.used_pct)
         self.empty_label.setText(snap.empty_text)
         self.empty_label.setVisible(not snap.has_items)
 

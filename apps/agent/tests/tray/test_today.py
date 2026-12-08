@@ -32,12 +32,13 @@ def test_f3_3_today_presenter_aggregates_all_six_categories() -> None:
     assert snap.title == "Hôm nay em đã dùng gì"
     assert snap.summary_text == "Đã dùng 52 / 90 phút hôm nay"
     assert snap.remaining_text == "Còn 38 phút hôm nay"
+    assert snap.used_pct == 58
     assert snap.back_label == "Quay lại"
-    assert [row.category for row in snap.rows] == list(ALL_CATEGORIES) or set(row.category for row in snap.rows) == set(
-        ALL_CATEGORIES
-    )
+    assert {row.category for row in snap.rows} == set(ALL_CATEGORIES)
+    assert [row.category for row in snap.rows[:3]] == ["games", "education", "uncategorized"]
     assert len(snap.rows) == 6
     assert len({row.icon_glyph for row in snap.rows}) == 6
+    assert next(r for r in snap.rows if r.category == "adult").icon_glyph == "🚫"
     assert not tr.missing
 
 
@@ -84,6 +85,7 @@ def test_f3_3_today_presenter_empty_state() -> None:
     presenter = TodayPresenter(tr)
     snap = presenter.snapshot()
     assert not snap.has_items
+    assert snap.used_pct == 0
     assert snap.empty_text == "Chưa có dữ liệu sử dụng hôm nay."
     assert len(snap.rows) == 6
     assert not tr.missing

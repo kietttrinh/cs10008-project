@@ -8,7 +8,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 
-from PySide6.QtCore import QRect, QRectF, Qt
+from PySide6.QtCore import QRect, QRectF, QSize, Qt
 from PySide6.QtGui import (
     QColor,
     QCursor,
@@ -174,6 +174,18 @@ class SegmentedTimeBar(QWidget):
         painter.end()
 
 
+class _AutoSizingStack(QStackedWidget):
+    """QStackedWidget sized to its active page so returning to Overview shrinks the popup."""
+
+    def sizeHint(self) -> QSize:
+        cur = self.currentWidget()
+        return cur.sizeHint() if cur is not None else super().sizeHint()
+
+    def minimumSizeHint(self) -> QSize:
+        cur = self.currentWidget()
+        return cur.minimumSizeHint() if cur is not None else super().minimumSizeHint()
+
+
 class TrayPopup(QWidget):
     """Flyout card shown on tray left-click; display + signal emission only. Owner: SV-UI · Task: T-016"""
 
@@ -211,7 +223,7 @@ class TrayPopup(QWidget):
         self.view_buttons: dict[str, QPushButton] = {}
         body.addLayout(self._build_header())
 
-        self.stack = QStackedWidget(self.card)
+        self.stack = _AutoSizingStack(self.card)
         self.overview_page = self._build_overview_page()
         self.today_view = TodayView(on_back=self.show_overview, parent=self.stack)
         self.stack.addWidget(self.overview_page)
@@ -322,10 +334,12 @@ class TrayPopup(QWidget):
 
     def show_overview(self) -> None:
         self.stack.setCurrentWidget(self.overview_page)
+        self.stack.updateGeometry()
         self.adjustSize()
 
     def show_today(self) -> None:
         self.stack.setCurrentWidget(self.today_view)
+        self.stack.updateGeometry()
         self.adjustSize()
 
     def show_today_near(self, icon_rect: QRect) -> None:
