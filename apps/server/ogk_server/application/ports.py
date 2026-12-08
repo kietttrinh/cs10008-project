@@ -154,6 +154,10 @@ class RefreshTokenRepo(Protocol):
         """Make every token of the family unusable (reuse detected, 04 §5.3)."""
         ...
 
+    async def purge_expired(self, now: datetime, limit: int) -> int:
+        """Delete at most ``limit`` tokens with ``expires_at <= now`` (PRIVACY.md: 30 days); return how many."""
+        ...
+
 
 class AuditRepo(Protocol):
     async def append(

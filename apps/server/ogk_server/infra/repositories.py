@@ -15,7 +15,7 @@ import uuid
 from datetime import datetime
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, select, update
+from sqlalchemy import CursorResult, delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ogk_server.application.ports import (
@@ -138,6 +138,13 @@ class SqlRefreshTokenRepo:
 
     async def revoke_family(self, family_id: uuid.UUID) -> None:
         await self._s.execute(update(RefreshToken).where(RefreshToken.family_id == family_id).values(used=True))
+
+    async def purge_expired(self, now: datetime, limit: int) -> int:
+        """Batch through the ``expires_at`` index; SQLite has no ``DELETE … LIMIT`` by default."""
+        batch = select(RefreshToken.token_hash).where(RefreshToken.expires_at <= now).limit(limit)
+        stmt = delete(RefreshToken).where(RefreshToken.token_hash.in_(batch))
+        result = cast(CursorResult[Any], await self._s.execute(stmt.execution_options(synchronize_session=False)))
+        return result.rowcount
 
 
 async def _changed_one(session: AsyncSession, stmt: Any) -> bool:

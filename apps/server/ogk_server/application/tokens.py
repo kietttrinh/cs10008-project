@@ -24,6 +24,8 @@ from ogk_core.protocol.messages import TokenPair
 
 from ogk_server.application.ports import Actor, RefreshTokenRecord, TokenIssuer, UnitOfWork
 
+PURGE_BATCH = 100  # expired hashes deleted per enroll/refresh: ~96 new rows per device per day
+
 
 class InvalidRefresh(Exception):
     """Unknown, expired, reused or revoked-device refresh token. Deliberately unspecific."""
@@ -38,7 +40,10 @@ async def issue_token_pair(
     """New access + refresh token for a device, inside the caller's open unit of work.
 
     ``/enroll`` passes a new ``family_id``; a rotation passes the family of the token it replaces.
+    Also deletes a bounded batch of expired hashes (PRIVACY.md keeps them 30 days): no scheduler
+    needed, and an expired token gets the same 401 whether its row still exists or not.
     """
+    await uow.refresh_tokens.purge_expired(clock.wall(), PURGE_BATCH)
     refresh_token, refresh_hash = tokens.new_refresh()
     expires_at = clock.wall() + timedelta(seconds=tokens.refresh_ttl_sec)
     await uow.refresh_tokens.add(refresh_hash, device_id, family_id, expires_at)

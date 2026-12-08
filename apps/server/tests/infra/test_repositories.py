@@ -176,6 +176,33 @@ async def test_refresh_token_expiry_is_kept_in_utc(db: Database, seed: Seed) -> 
     assert token is not None and token.expires_at.utcoffset() == timedelta(0)
 
 
+async def test_purge_expired_deletes_only_expired_tokens_up_to_the_limit(db: Database, seed: Seed) -> None:
+    """PRIVACY.md keeps refresh-token hashes 30 days: a token past ``expires_at`` is deleted, in batches."""
+    family, family_id = await seed(), uuid.uuid4()
+    async with db.sessions() as session, session.begin():
+        repo = SqlRefreshTokenRepo(session)
+        for i in range(5):
+            await repo.add(f"{i}" * 64, family.device_id, family_id, EXPIRES - timedelta(days=1))  # expired
+        await repo.add("f" * 64, family.device_id, family_id, EXPIRES + timedelta(seconds=1))  # still valid
+    async with db.sessions() as session, session.begin():
+        assert await SqlRefreshTokenRepo(session).purge_expired(EXPIRES, limit=3) == 3
+    async with db.sessions() as session, session.begin():
+        assert await SqlRefreshTokenRepo(session).purge_expired(EXPIRES, limit=3) == 2
+    remaining = [h for h in ["f" * 64, *(f"{i}" * 64 for i in range(5))] if await _token(db, h) is not None]
+    assert remaining == ["f" * 64]
+
+
+async def test_purge_expired_keeps_a_used_token_until_it_expires(db: Database, seed: Seed) -> None:
+    """A used, unexpired token must stay: presenting it again is how reuse (S7) is detected."""
+    family = await seed()
+    await _add_token(db, family.device_id, uuid.uuid4(), "a" * 64)
+    async with db.sessions() as session, session.begin():
+        repo = SqlRefreshTokenRepo(session)
+        await repo.mark_used("a" * 64)
+        assert await repo.purge_expired(EXPIRES - timedelta(seconds=1), limit=100) == 0
+    assert await _token(db, "a" * 64) is not None
+
+
 # --- DeviceRepo.add / revoke_active_by_fingerprint -------------------------------------------
 
 

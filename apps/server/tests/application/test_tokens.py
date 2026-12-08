@@ -15,7 +15,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from ogk_core.protocol.messages import TokenPair
 from ogk_server.application.ports import RefreshTokenRecord
-from ogk_server.application.tokens import InvalidRefresh, RefreshDeviceTokens, issue_token_pair
+from ogk_server.application.tokens import PURGE_BATCH, InvalidRefresh, RefreshDeviceTokens, issue_token_pair
 from ogk_server.auth.device_tokens import DeviceTokenService
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
@@ -305,3 +305,29 @@ async def test_f4_5_a_valid_token_is_checked_again_inside_the_write_transaction(
     with pytest.raises(InvalidRefresh):
         await RefreshDeviceTokens(uow, tokens, clock, reader=_reader_seeing(known))("x" * 43, IP)
     uow.commit.assert_not_awaited()
+
+
+# --- retention: PRIVACY.md keeps refresh-token hashes 30 days (review PR #50) ------------------
+
+
+async def test_f4_5_issuing_a_pair_deletes_expired_token_hashes(
+    db: Database, tokens: DeviceTokenService, clock: FixedClock, seed: Seed
+) -> None:
+    """No scheduler needed: every enroll/refresh deletes a bounded batch of expired hashes."""
+    old_device, active = await seed(), await seed()
+    await _first_pair(db, tokens, clock, old_device)  # that PC goes quiet and never refreshes again
+    clock.advance(timedelta(days=30, seconds=1))
+    await _first_pair(db, tokens, clock, active)
+    assert [row.device_id for row in await _token_rows(db)] == [active.device_id]
+
+
+async def test_f4_5_the_cleanup_batch_is_bounded(
+    db: Database, tokens: DeviceTokenService, clock: FixedClock, seed: Seed
+) -> None:
+    """One request never deletes more than ``PURGE_BATCH`` rows inside the write lock."""
+    family = await seed()
+    for _ in range(PURGE_BATCH + 5):
+        await _first_pair(db, tokens, clock, family)
+    clock.advance(timedelta(days=30, seconds=1))
+    await _first_pair(db, tokens, clock, family)
+    assert len(await _token_rows(db)) == 5 + 1
