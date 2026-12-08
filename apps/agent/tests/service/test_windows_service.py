@@ -131,6 +131,7 @@ def test_f4_6_windows_production_agent_starts_runtime_without_dev_tray(
     assert [module.name for module in agent.modules] == [
         "screen_time",
         "app_guard",
+        "rule_changes",
         "policy_engine",
         "dns_guard",
         "dns_config",

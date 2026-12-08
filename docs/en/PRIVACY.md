@@ -1,4 +1,4 @@
-<!-- source: PRIVACY.md sha256: 18348b5cf027d8e58c069d007ed2597aaf36ef13932d2c2f4155deb03bcd53f8 — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: 4670cc5bd6364f60afb7735f850b715eca250b9a12518ab0c158544d2123d0f9 — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
@@ -71,6 +71,7 @@ On the child's device (IPC `PolicyChanges` and dashboard ViewModels), only signe
 | DNS cache (RAM) | Speed | Per TTL, lost on shutdown |
 | Technical logs (no `subject`) | Debugging | 5 files × 2 MB, rotated |
 | The child's tray language (`%APPDATA%\OGK\prefs.json`) | Show the language the child chose; **never sent to the server**, the parent cannot force it | Until uninstall |
+| Rule change log (`rule_changes.jsonl`): rule codes, numbers, blocked domain and app names, category verdicts and the SafeSearch level, the parent's display name, policy issue times, and a rule snapshot for comparison (including executable hashes) | Let the child see what their parents changed, even while offline | Keep up to 100 newest entries. The `purge` command keeps this file because it holds rules. Removed at uninstall |
 
 ## 6. What OGK **NEVER** collects
 
