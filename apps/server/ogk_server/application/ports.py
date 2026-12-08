@@ -87,6 +87,19 @@ class DeviceHealth:
 
 
 @dataclass(frozen=True)
+class PolicyRecord:
+    """A signed policy as stored: ``signature`` is Ed25519 over JCS(``body``) with the key ``kid``.
+
+    Owner: SV-Server · Task: T-012
+    """
+
+    version: int
+    body: dict[str, Any]
+    signature: bytes
+    kid: str
+
+
+@dataclass(frozen=True)
 class EnrollCodeRecord:
     code_hash: str  # SHA-256 hex of the canonical 8-character code; the code itself is never stored
     child_id: uuid.UUID
@@ -182,6 +195,22 @@ class RefreshTokenRepo(Protocol):
         ...
 
 
+class PolicyRepo(Protocol):
+    """Signed policies of a child, scoped by actor in the query (04 §5.5). T-020 adds ``add``.
+
+    ``parent``: own children; ``child-view``: its own child; ``admin``: any; other roles:
+    ``NotFound``. A child the actor may not see looks exactly like a child without a policy.
+    """
+
+    async def latest_version(self, child_id: uuid.UUID, actor: Actor) -> int:
+        """The highest ``version``, or 0 when there is none (heartbeat ``latest_policy_version``)."""
+        ...
+
+    async def latest(self, child_id: uuid.UUID, actor: Actor) -> PolicyRecord | None:
+        """The policy with the highest ``version``, or ``None`` (``GET /policy`` → 404)."""
+        ...
+
+
 class AuditRepo(Protocol):
     async def append(
         self,
@@ -218,6 +247,7 @@ class UnitOfWork(Protocol):
     devices: DeviceRepo
     enroll_codes: EnrollCodeRepo
     refresh_tokens: RefreshTokenRepo
+    policies: PolicyRepo
     audit: AuditRepo
 
     async def __aenter__(self) -> Self: ...

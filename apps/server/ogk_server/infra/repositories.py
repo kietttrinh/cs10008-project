@@ -15,7 +15,7 @@ import uuid
 from datetime import datetime
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, delete, select, update
+from sqlalchemy import CursorResult, Select, delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ogk_server.application.ports import (
@@ -25,9 +25,10 @@ from ogk_server.application.ports import (
     DeviceRecord,
     EnrollCodeRecord,
     NotFound,
+    PolicyRecord,
     RefreshTokenRecord,
 )
-from ogk_server.infra.models import Child, Device, EnrollCode, RefreshToken
+from ogk_server.infra.models import Child, Device, EnrollCode, Policy, RefreshToken
 
 
 class SqlChildRepo:
@@ -173,6 +174,36 @@ class SqlRefreshTokenRepo:
         stmt = delete(RefreshToken).where(RefreshToken.token_hash.in_(batch))
         result = cast(CursorResult[Any], await self._s.execute(stmt.execution_options(synchronize_session=False)))
         return result.rowcount
+
+
+class SqlPolicyRepo:
+    """Signed policies; the actor scope is part of every query, like ``SqlChildRepo`` (04 §5.5)."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._s = session
+
+    async def latest_version(self, child_id: uuid.UUID, actor: Actor) -> int:
+        stmt = _scoped(select(func.max(Policy.version)), child_id, actor)
+        return (await self._s.execute(stmt)).scalar_one() or 0
+
+    async def latest(self, child_id: uuid.UUID, actor: Actor) -> PolicyRecord | None:
+        """``ORDER BY version DESC LIMIT 1`` on the ``UNIQUE(child_id, version)`` index."""
+        stmt = select(Policy.version, Policy.body, Policy.signature, Policy.kid)
+        stmt = _scoped(stmt, child_id, actor).order_by(Policy.version.desc()).limit(1)
+        row = (await self._s.execute(stmt)).one_or_none()
+        return None if row is None else PolicyRecord(row.version, row.body, row.signature, row.kid)
+
+
+def _scoped[T](stmt: Select[T], child_id: uuid.UUID, actor: Actor) -> Select[T]:
+    """Policies of ``child_id`` that ``actor`` may see; a child out of scope simply has none."""
+    stmt = stmt.where(Policy.child_id == child_id)
+    if actor.role == "parent":
+        return stmt.where(Policy.child_id.in_(select(Child.id).where(Child.parent_id == actor.id)))
+    if actor.role == "child-view":
+        return stmt.where(Policy.child_id == actor.child_id)
+    if actor.role == "admin":
+        return stmt
+    raise NotFound
 
 
 async def _changed_one(session: AsyncSession, stmt: Any) -> bool:

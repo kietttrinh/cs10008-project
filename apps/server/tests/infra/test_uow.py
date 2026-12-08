@@ -80,6 +80,15 @@ async def test_repositories_are_gone_after_the_block(uow: SqlUnitOfWork) -> None
         pass
     with pytest.raises(AttributeError):
         _ = uow.audit
+    with pytest.raises(AttributeError):
+        _ = uow.policies
+
+
+async def test_policies_are_reachable_inside_the_block(seed: Seed, uow: SqlUnitOfWork) -> None:
+    """T-012: the heartbeat and GET /policy read the child's latest policy through the unit of work."""
+    family = await seed()
+    async with uow:
+        assert await uow.policies.latest_version(family.child_id, Actor.child_view(family.child_id)) == 0
 
 
 async def test_commit_outside_the_block_is_an_error(uow: SqlUnitOfWork) -> None:
