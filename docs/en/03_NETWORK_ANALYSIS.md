@@ -1,4 +1,4 @@
-<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: b4de75983548749cef132f2a83fc02d31c87a931caba920397f326061d2520e8 — update this file whenever the source changes -->
+<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 8cce1fba80f9c62c5a530a2f0175c9407d33b0589a95455dbb7425b3e704171f — update this file whenever the source changes -->
 # 03 — Analysing the project from a Computer Networks perspective
 
 > This is the **main grading focus** ("systems and network programming techniques"). Each OGK feature is dissected along the layered model, with real byte counts and references to the lecture slides of **Kurose & Ross, *Computer Networking: A Top-Down Approach*, v9.0** in the form `[Ch-slide]`, e.g. `[2-76]` = Chapter 2, slide 76.
@@ -96,12 +96,13 @@ Requests/responses have a start line, headers and a body `[2-26]`…`[2-30]`. OG
 | 200 / 201 / 202 / 204 | Success | — |
 | **304 Not Modified** | `GET /policy` with a matching `If-None-Match` | Keep the cached policy, do not download again |
 | 401 | Access token expired | Call `/token/refresh` and retry once |
+| 401 `invalid_refresh` | Refresh token unknown / expired / reused (S7) / device revoked | Do **not** retry: the device must re-pair |
 | 404 | Resource not owned (instead of 403) | — (anti ID-probing) |
-| 409 / 410 | Pairing code already used / expired | Show a message to the parent |
+| 404 / 409 / 410 (pairing) | Code unknown / already used / expired (`enroll_code_not_found` / `enroll_code_used` / `enroll_code_expired`) | Show a message to the parent |
 | 413 | Event batch too large | Split the batch in half |
 | 422 | Schema error (unknown field) | Log the error, drop the broken event |
-| 429 | Rate limit exceeded | Respect the `Retry-After` header |
-| 5xx | Server error | Exponential backoff + jitter, keep the outbox |
+| 429 | Rate limit exceeded (`/enroll`: 5/min/IP) | Respect the `Retry-After` header (+ jitter); a 429 consumes no code or token |
+| 5xx | Server error (OGK returns problem+json `internal_error`; Caddy's 502/504 bodies are not JSON) | Exponential backoff + jitter, keep the outbox |
 
 ### 3.3 Conditional GET for policies
 
@@ -623,8 +624,9 @@ Nodal delay = processing + queuing + transmission + propagation `[1-47]`…`[1-4
 | WS ping/pong | 3 456 × ~0.22 KB | 0.75 |
 | Events (aggregated) | ~300 events × ~120 B, gzip | < 0.05 |
 | Policy (when changed) | a few times × 5 KB | < 0.05 |
+| Token refresh | 96 × ~0.93 KB (on the existing HTTP/2 connection) | ≈ 0.09 |
 | Upstream DNS | Same with or without OGK (the cache even reduces it) | — |
-| **Total** | | **≈ 2.2 MB** (< 3 MB, goal G6) |
+| **Total** | | **≈ 2.3 MB** (< 3 MB, goal G6) |
 
 To reduce further: raise the ping to 45 s if the router allows it, or open the WS only while someone is using the PC.
 
@@ -676,7 +678,7 @@ if settings.dev and (path := os.getenv("SSLKEYLOGFILE")):
 | F3 Events | 7 + 4 | HTTP/2 POST gzip batch, idempotency | `[2-49]`, `[3-119]` (IW) |
 | F4 Heartbeat | 7 + 4 | Persistent HTTP, ETag/304 | `[2-25]`, `[2-48]` |
 | F4 Urgent commands | 7 + 4 + 3 | WebSocket, ping, NAT traversal | `[4-64]`…`[4-68]`, `[3-104]` |
-| F4 Pairing | 7 | REST + token | `[2-32]` |
+| F4 Pairing | 7 | REST + token, status codes 404/409/410/429 | `[2-26]`…`[2-30]`, `[2-32]` |
 | F5 Transport channel | 5/6 (TLS) | TLS 1.3, ALPN, SNI, pinning | `[2-16]`, `[2-56]`, `[1-60]`…`[1-64]` |
 | F5 Session | 7 | Cookie HttpOnly/Secure/SameSite | `[2-32]`…`[2-41]` |
 | Lab network | 3 + 2 | DHCP, ARP, subnet, IPv6 | `[4-44]`…`[4-57]`, `[4-70]`, `[6-44]`…`[6-47]` |
