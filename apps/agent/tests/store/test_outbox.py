@@ -174,3 +174,31 @@ def test_f4_6_outbox_recovers_corruption(path: Path) -> None:
         assert list(path.parent.glob("outbox.db.corrupt-*")) == [unrelated]
     with closing(Outbox(path)) as queue:
         assert queue.health_code == "ok"
+
+
+def test_f4_6_outbox_clear_fails_while_a_reader_keeps_the_wal(queue: Outbox, path: Path) -> None:
+    queue.add(event(1))
+    copy = path.with_name("outbox.db.corrupt-" + "0" * 32)
+    copy.write_bytes(b"old rows")
+    queue._db.execute("PRAGMA busy_timeout = 0")  # report busy at once instead of waiting five seconds
+    with closing(sqlite3.connect(path, isolation_level=None)) as reader:
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT COUNT(*) FROM outbox").fetchone() == (1,)
+        with pytest.raises(sqlite3.OperationalError, match=r"^outbox_checkpoint_busy$"):
+            queue.clear()
+        assert queue.count() == 0
+        assert copy.exists()
+    queue.clear()
+    assert path.with_name("outbox.db-wal").stat().st_size == 0
+    assert not copy.exists()
+
+
+def test_f4_6_outbox_clear_reports_a_copy_it_cannot_remove(queue: Outbox, path: Path) -> None:
+    queue.add(event(1))
+    # A directory cannot be unlinked on any supported system, so no mock is needed.
+    stuck = path.with_name("outbox.db.corrupt-" + "0" * 32)
+    stuck.mkdir()
+    with pytest.raises(OSError):
+        queue.clear()
+    assert queue.count() == 0
+    assert stuck.exists()

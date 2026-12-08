@@ -197,7 +197,10 @@ class Outbox:
             self._db.execute("PRAGMA secure_delete = ON")
             self._db.execute("DELETE FROM outbox")
         self._compact_skip = 0
-        self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        # A busy checkpoint does not raise. Deleted rows can survive in the WAL, so the purge is not done.
+        busy = self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+        if busy:
+            raise sqlite3.OperationalError("outbox_checkpoint_busy")
         prefix = self._path.name + ".corrupt-"
         for item in self._path.parent.iterdir():
             archive = item.name.removeprefix(prefix)
