@@ -135,11 +135,13 @@ Test property-based (hypothesis): đặt ô bất kỳ → đọc lại đúng; 
 
 Ý tưởng: **không bao giờ dùng `datetime.now()` để đếm**. Đếm bằng `time.monotonic()` (Windows: `QueryPerformanceCounter`/`GetTickCount64` — không bị người dùng chỉnh). Ngày hiện tại = *mốc giờ server* (nhận ở mỗi heartbeat) + thời gian đơn điệu trôi qua.
 
+`TrustedTime.sync()` chỉ chấp nhận dấu thời gian từ kênh máy chủ đã xác thực nếu mới hơn dấu thời gian đã chấp nhận gần nhất. Chỉ lần đồng bộ được chấp nhận đầu tiên có thể đưa giờ tin cậy lùi lại, chẳng hạn khi đồng hồ bị chỉnh tiến trước lúc khởi động. Các lần sau cập nhật mốc giờ và giữ giờ tin cậy không giảm. Sau lần đồng bộ đầu tiên, giờ đã lưu không còn được dùng làm giới hạn dưới. Nếu giờ tin cậy lùi, bộ đếm lưu trạng thái ngay. Khi mức lùi vượt 120 giây và ngày tính hạn mức đang sau ngày của máy chủ, bộ đếm sửa ngày theo múi giờ chính sách và tính lại hạn mức cho ngày đó; nếu chưa có chính sách thì việc sửa ngày chờ đến khi có. Thời gian đã dùng, phút được cấp thêm và cảnh báo vẫn được giữ đến lần đặt lại hạn mức tiếp theo.
+
 ```python
 class TrustedTime:
     def now(self) -> datetime:
         t = self._anchor_wall + timedelta(seconds=self.clock.monotonic() - self._anchor_mono)
-        self._high_water = max(self._high_water, t)  # thời gian không đi lùi
+        self._high_water = max(self._high_water, t)
         return self._high_water
 
     def tampered(self) -> bool:  # lệch > 2 phút so với giờ tin cậy
@@ -381,23 +383,34 @@ class Supervisor:
                 attempt += 1
 ```
 
+**Bản thực tế (T-013).** Mã giả ở trên chỉ minh hoạ ý tưởng; `Supervisor` thật (`ogk_agent/service/supervisor.py`) khác có chủ đích:
+- **Kiểm tra sức khoẻ mỗi 2 s, quá hạn 1 s**, `start()` tối đa 10 s, `stop()` tối đa 3 s (`SupervisorConfig`). Tệ nhất từ lúc module chết đến lúc lệnh khởi động lại được phát là 2 + 1 + 3 = 6 s; lần khởi động lại đầu tiên không chờ. Mục tiêu của PDD (DNS trở lại < 5 s) vì vậy được **đo** trên máy thử, không hứa bằng phép cộng.
+- **Bộ đếm backoff chỉ về 0 sau khi module khoẻ liên tục 30 s** (`stable_after`). Đặt lại ngay sau `start()` (như trên) khiến module khởi động được nhưng chết ở lần kiểm tra đầu cứ khởi động lại ở độ trễ nhỏ nhất mãi mãi. Lần đầu khởi động lại ngay, sau đó 0,5 · 1 · 2 ... tối đa 30 s, cộng nhiễu tới 20 % trước khi chặn trần.
+- **Mỗi module có bộ theo dõi riêng** (chạy ngay sau lần start đầu của module đó), có thời hạn cho `start`, `health`, `stop`; `CancelledError` phát ra từ bên trong lời gọi module được tính là lỗi trừ khi chính Supervisor bị huỷ.
+- **Tắt có điều phối:** huỷ các bộ theo dõi trước, rồi dừng module theo thứ tự ngược lại, mỗi module có thời hạn, nên một `stop()` treo không làm bỏ sót module đứng trước.
+- Agent khởi động **không có module cưỡng chế nào** cho đến khi tray sẵn sàng (NT1); `ServiceHost` không phụ thuộc nền tảng, phần pywin32 chỉ là lớp mỏng trong `platform/windows/`.
+
 ### 4.3 AppGuard — WMI event + SHA-256 có cache
 
 ```python
 # platform/windows/process_monitor.py — chạy trong 1 thread riêng, đẩy vào asyncio queue
-import pythoncom, wmi
+import pythoncom, win32com.client
 
 
 class WmiProcessMonitor(ProcessMonitor):
     def _thread(self, loop, q):
         pythoncom.CoInitialize()
-        c = wmi.WMI()
-        watcher = c.Win32_ProcessStartTrace.watch_for()  # cần SYSTEM/Admin
+        service = win32com.client.GetObject(r"winmgmts:\\.\root\cimv2")
+        # Không dùng wmi.WMI().Win32_ProcessStartTrace.watch_for(): watcher đó cần TargetInstance
+        # mà lớp sự kiện này không có (đã đo trên Windows). Cần SYSTEM/Admin.
+        source = service.ExecNotificationQuery("SELECT * FROM Win32_ProcessStartTrace")
         while not self._stop.is_set():
             try:
-                e = watcher(timeout_ms=1000)
-            except wmi.x_wmi_timed_out:
-                continue
+                e = source.NextEvent(1000)  # timeout tính bằng ms; hết hạn cũng đến dưới dạng lỗi COM
+            except pythoncom.com_error as err:
+                if is_wmi_timeout(err):  # "nothing happened yet"; any other COM error is real
+                    continue
+                raise
             loop.call_soon_threadsafe(q.put_nowait, (int(e.ProcessID), e.ProcessName))
 ```
 
@@ -407,7 +420,7 @@ class AppGuard(Module):
         path = await self.platform.exe_path(pid)  # psutil.Process(pid).exe()
         if not path or self.policy.is_system_path(path):  # không động vào C:\Windows\System32 (an toàn)
             return
-        digest = await self.hasher.sha256(path)  # cache theo (path, size, mtime_ns)
+        digest = await self.hasher.sha256(path)  # cache theo (path, size, mtime_ns, ctime_ns, inode)
         decision = self.policy.evaluate_app(ProcessInfo(name=name, path=path, sha256=digest))
         if decision.verdict is Verdict.BLOCK:
             self.platform.terminate(pid)
@@ -415,6 +428,8 @@ class AppGuard(Module):
 ```
 
 - Băm file trong `asyncio.to_thread` (đọc 1 MB/lần) để không chặn event loop.
+- Tên tiến trình trong sự kiện WMI có thể bị cắt còn khoảng 15 ký tự, nên agent đọc tên đầy đủ bằng `psutil.Process(pid).name()`.
+- Khóa cache băm là `(path, size, mtime_ns, ctime_ns, inode)`; việc kiểm tra đường dẫn hệ thống do `SystemPathGuard` làm (đường dẫn dưới `%SystemRoot%` chỉ được bảo vệ khi tài khoản tin cậy sở hữu file).
 - `psutil` polling 2 s là **fallback** nếu WMI lỗi (Supervisor tự chọn).
 - **Phương án mạnh hơn (ghi trong báo cáo):** Windows **AppLocker/WDAC** chặn *trước khi* chạy theo hash/publisher — OGK có thể sinh chính sách AppLocker từ policy; nhưng cần Windows Pro/Enterprise.
 
@@ -431,13 +446,15 @@ class WindowsDnsConfigurator(SystemDnsConfigurator):
         )
         run_powershell(ps)
         ctypes.windll.dnsapi.DnsFlushResolverCache()
-
-    def upstreams(self) -> list[str]:
-        """DNS gốc do DHCP cấp — dùng làm upstream cho DnsGuard."""
-        return [s for s in self._dhcp_dns_servers() if s not in ("127.0.0.1", "::1")] or ["192.168.1.1"]
 ```
 
-Theo dõi adapter mới (cắm USB Wi-Fi, VPN) bằng `NotifyIpInterfaceChange` → áp lại cấu hình.
+Upstream của DnsGuard do `select_upstreams` (`ogk_agent/modules/dns_config.py`) chọn theo thứ tự sau, không bao giờ là `127.0.0.1` hay `::1`, và không dùng địa chỉ cố định:
+
+1. máy chủ DNS gõ tay trên adapter đang hoạt động (đọc từ bản sao lưu DNS, mục có `dhcp = False`), để máy dùng IP tĩnh kèm DNS tĩnh, hoặc phụ huynh đã chọn dịch vụ DNS cho gia đình, vẫn giữ được bộ phân giải của mình;
+2. máy chủ DNS do DHCP cấp;
+3. cổng mặc định (default gateway).
+
+Adapter mới (cắm USB Wi-Fi, VPN) không được theo dõi bằng thông báo thay đổi. `DnsConfigModule` áp lại cấu hình adapter mỗi 30 giây (và thêm cấu hình gốc của adapter mới vào bản sao lưu trước), nên adapter mới trỏ về loopback trong vòng 30 giây.
 
 ### 4.5 DnsGuard
 
@@ -478,13 +495,9 @@ foreach ($a in $apps) {
   New-NetFirewallRule -DisplayName "OGK block direct DNS TCP $(Split-Path $a -Leaf)" -Direction Outbound `
     -Program $a -Protocol TCP -RemotePort 53,853 -Action Block
 }
-# Chặn DoH endpoint đã biết theo IP (danh sách trong data/doh_endpoints.csv)
-New-NetFirewallRule -DisplayName "OGK block DoH" -Direction Outbound -Protocol TCP -RemotePort 443 -RemoteAddress 1.1.1.1,1.0.0.1,8.8.8.8,8.8.4.4,9.9.9.9 -Action Block
-# Policy trình duyệt: tắt DoH
-reg add "HKLM\SOFTWARE\Policies\Google\Chrome" /v DnsOverHttpsMode /t REG_SZ /d off /f
-reg add "HKLM\SOFTWARE\Policies\Microsoft\Edge" /v DnsOverHttpsMode /t REG_SZ /d off /f
-reg add "HKLM\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS" /v Enabled /t REG_DWORD /d 0 /f
 ```
+
+Phần DoH **không** phải một danh sách IP cố định trong script của installer. `ogk-service doh-apply` (Windows, quyền Admin) đọc `data/doh_endpoints.csv` và thực hiện theo thứ tự: sao lưu trạng thái hiện tại vào `doh_backup.json` (ghi trước, đọc lại qua mô hình kiểm tra chặt), tạo các luật tường lửa tên `OGK block DoH ...` (TCP/UDP 443 và 853 tới các địa chỉ trong danh sách) và đặt policy trình duyệt (Chrome và Edge `DnsOverHttpsMode=off`, Firefox `DNSOverHTTPS\Enabled=0` và `Locked=1`). `ogk-service doh-restore` chỉ xóa các luật `OGK *` và chỉ xóa các giá trị registry mà OGK đã tạo, dựa vào bản sao lưu đó. Các địa chỉ là địa chỉ CDN mà tên miền phân giải ra trong một ngày, nên luật tường lửa chỉ là lớp thứ hai sau việc chặn tên miền DoH ở tầng DNS; `doh-refresh` (T-081) làm mới chúng. Installer (T-060) cần gọi `doh-apply` khi cài và `dns-restore` cùng `doh-restore` khi gỡ.
 
 > ⚠ Windows Firewall: **Block thắng Allow** khi cả hai cùng khớp (trừ trường hợp "override block rules" chỉ dùng với IPsec). Vì vậy **không** viết được "Allow service + Block mọi thứ khác" bằng 2 luật thường. Script trên là cách đơn giản (chặn theo từng chương trình). Cách toàn diện là WFP trực tiếp (sub-layer riêng, filter PERMIT có trọng số cao cho `FWPM_CONDITION_ALE_APP_ID = ogk-service.exe`, filter BLOCK trọng số thấp cho cổng 53/853) — điểm cộng nếu làm được. Xem [03 §8.6](03_NETWORK_ANALYSIS.md). Nhóm phải **kiểm chứng trên VM** bằng `nslookup example.com 8.8.8.8` (phải thất bại) và DnsGuard vẫn hỏi upstream được. Ghi kết quả vào báo cáo.
 

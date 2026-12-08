@@ -73,8 +73,363 @@ Usual holders: Internet Connection Sharing (`SharedAccess`), Hyper-V/WSL host ne
 
 Observed on the test machine (Windows 10, Python 3.12): with the guard running, `netstat` shows one process listening on `127.0.0.1:53` and `[::1]:53` for both UDP and TCP, queries are answered on both families over both transports, and after `stop()` nothing listens. While the guard holds the port, a second socket (plain, `SO_REUSEADDR` or `SO_EXCLUSIVEADDRUSE`) is refused on UDP and TCP, so another local process cannot co-bind and take over DNS. Connections left in `TIME_WAIT` after TCP queries do not stop a restart, because the server sets `SO_REUSEADDR` (a plain test socket on POSIX must set it too; on Windows that option has a different meaning and is not used).
 
+### T-052 DoH blocking (`doh-apply`, `doh-restore`)
+
+Use a disposable test VM: the commands add Windows Firewall rules and machine-wide browser policies, and the running agent points the adapters' DNS at itself. Use **elevated** PowerShell windows (Run as administrator), from the repository folder, after `uv sync --all-packages --python 3.12`. `doh-apply` saves the earlier policy values in `%ProgramData%\OGK\doh_backup.json`, so run it and `doh-restore` with the same `$env:ProgramData` (do not reuse a window in which another test changed it).
+
+1. In a first window start the agent with the test tray and leave it open. At the VM console no extra setting is needed; over Remote Desktop, set `$env:OGK_DEV_ANY_SESSION = "1"` first. Expect the `DEV TRAY STAND-IN` banner.
+
+   ```powershell
+   .\.venv\Scripts\python.exe -m ogk_agent.service debug --dev-tray
+   ```
+
+2. In a second window set the firewall rules and browser policies. Expected output: `rules=20 policies=4` (five hosts, TCP and UDP, ports 443 and 853; Chrome, Edge and two Firefox values).
+
+   ```powershell
+   .\.venv\Scripts\python.exe -I -m ogk_agent.service doh-apply
+   ```
+
+3. Check the result:
+
+   ```powershell
+   Get-NetFirewallRule -DisplayName "OGK*" | Format-Table DisplayName, Enabled, Action
+   Resolve-DnsName dns.google -Server 127.0.0.1
+   ```
+
+   The query answers `0.0.0.0` (and `::` for AAAA) while the tray stand-in is connected and a policy is active (`policy_activated` in `%ProgramData%\OGK\logs\agent.log`). With the NT1 gate closed the guard only forwards. In Edge open `edge://policy` and select **Reload policies**: `DnsOverHttpsMode` is `off`. `apps\agent\devkit\doh_check.ps1` repeats these checks and adds the `curl.exe --doh-url` probe.
+
+4. Undo, then check again. Expected output: `restored=20`; `Get-NetFirewallRule -DisplayName "OGK*"` returns nothing; after **Reload policies**, `edge://policy` shows what it showed before step 2.
+
+   ```powershell
+   .\.venv\Scripts\python.exe -I -m ogk_agent.service doh-restore
+   Get-NetFirewallRule -DisplayName "OGK*"
+   ```
+
+   If `doh-apply` prints `doh_apply_failed`, run `doh-restore` before trying again.
+
+5. Stop the agent with Ctrl+C, then give the adapters their DNS settings back with `.\.venv\Scripts\python.exe -I -m ogk_agent.service dns-restore`.
+
+### T-010 policy core
+
+1. From the repository folder in PowerShell, prepare the venv and check that it can load the policy time zone.
+
+   ```powershell
+   uv sync --all-packages --python 3.12
+   .\.venv\Scripts\python.exe -c "import tzdata; from zoneinfo import ZoneInfo; print(tzdata.__version__, ZoneInfo('Asia/Ho_Chi_Minh'))"
+   ```
+
+2. Sign two versions with the same development key in a fresh temp folder. Keep all signer outputs and the test cache out of `C:\ProgramData\OGK` on an installed agent. Change one letter in the v2 domain to make a third file with the original signature.
+
+   ```powershell
+   $env:OGK_POLICY_TEST_DIR = Join-Path $env:TEMP ("ogk-t010-" + [guid]::NewGuid())
+   $key = Join-Path $env:OGK_POLICY_TEST_DIR "private\dev.key"
+   $v1 = Join-Path $env:OGK_POLICY_TEST_DIR "v1"
+   $v2 = Join-Path $env:OGK_POLICY_TEST_DIR "v2"
+   uv run python apps/agent/devkit/sign_policy.py --now --version 1 --block-domain blocked-1.example --key-file "$key" --out "$v1"
+   uv run python apps/agent/devkit/sign_policy.py --now --version 2 --block-domain blocked-2.example --key-file "$key" --out "$v2"
+   $original = Get-Content -Raw (Join-Path $v2 "policy.json")
+   $original -creplace 'blocked-2\.example', 'blocker-2.example' |
+       Set-Content -Encoding ascii (Join-Path $env:OGK_POLICY_TEST_DIR "tampered.json")
+   ```
+
+3. Run the following in the same PowerShell window. It runs the policy engine directly with a temporary cache, an event bus, and a test clock. It starts an engine, activates v2, sends the tampered and older envelopes, then stops and starts a fresh engine after replacing the cache with signed v1.
+
+   ```powershell
+   @'
+   import asyncio
+   import os
+   from pathlib import Path
+   from shutil import copyfile
+
+   from apps.agent.devkit.sign_policy import DEV_CHILD_ID
+   from ogk_agent.modules.base import AgentContext
+   from ogk_agent.modules.policy_engine import PolicyEngine
+   from ogk_agent.modules.policy_verifier import PolicyVerifier
+   from ogk_agent.platform.fake.clock import FakeClock
+   from ogk_agent.service.bus_messages import PolicyReceived
+   from ogk_agent.service.event_bus import EventBus
+   from ogk_agent.store.pinned_keys import load_pinned_keys
+   from ogk_agent.store.policy_cache import PolicyCache
+   from ogk_core.domain.clock import TrustedTime
+   from ogk_core.domain.offline import DegradedSafe
+   from ogk_core.protocol.messages import SignedEnvelope
+
+   folder = Path(os.environ["OGK_POLICY_TEST_DIR"])
+   cache_path = folder / "cache" / "policy.json"
+   keys = load_pinned_keys(folder / "v2" / "keys.json")
+   older = folder / "v1" / "policy.json"
+
+   def make_engine() -> PolicyEngine:
+       clock = FakeClock()
+       return PolicyEngine(
+           EventBus(), AgentContext(clock, TrustedTime(clock), cache_path.parent),
+           verifier=PolicyVerifier(keys, DEV_CHILD_ID), child_id=DEV_CHILD_ID,
+           cache=PolicyCache(cache_path), strategy=DegradedSafe(),
+           standalone=True, exempt_domains=(),
+       )
+
+   async def deliver(engine: PolicyEngine, path: Path) -> None:
+       envelope = SignedEnvelope.model_validate_json(path.read_bytes())
+       await engine.bus.publish(PolicyReceived(envelope, "server"))
+
+   async def main() -> None:
+       engine = make_engine()
+       await engine.start()
+       try:
+           await deliver(engine, folder / "v2" / "policy.json")
+           assert engine.active_policy.version == 2
+           original_cache = cache_path.read_bytes()
+           await deliver(engine, folder / "tampered.json")
+           assert engine.last_policy_error == "bad_signature"
+           await deliver(engine, older)
+           assert engine.last_policy_error == "rollback"
+           assert engine.active_policy.version == 2
+           assert cache_path.read_bytes() == original_cache
+       finally:
+           await engine.stop()
+
+       copyfile(older, cache_path)
+       restarted = make_engine()
+       await restarted.start()
+       try:
+           assert restarted.last_policy_error == "rollback"
+           assert restarted.active_policy.version == 0
+           floor = PolicyCache(cache_path).load_floor()
+           assert floor == 2
+       finally:
+           await restarted.stop()
+       print(f"T-010 policy checks passed (floor={floor})")
+
+   asyncio.run(main())
+   '@ | uv run python -
+   ```
+
+   Expected output includes `policy_activated version=2`, `policy_rejected code=bad_signature` after the letter change, and two `policy_rejected code=rollback version=1` lines, one live and one at restart. The restart uses the safe default (`policy_activated version=0`) and keeps floor 2.
+
+4. **Manual ACL check on the installer test VM.** In a separate PowerShell signed in as a Standard user, try opening the provisioned `keys.json` with write access and creating a disposable file in the data folder. Opening the key file this way leaves its contents intact.
+
+   ```powershell
+   $data = Join-Path $env:ProgramData "OGK"
+   $keys = Join-Path $data "keys.json"
+   $probe = Join-Path $data ("acl-probe-" + [guid]::NewGuid().ToString() + ".tmp")
+   try {
+       $handle = [System.IO.File]::Open($keys, "Open", "Write")
+       $handle.Dispose()
+       "keys.json opened for writing"
+   } catch { $_.Exception.GetBaseException().Message }
+   try {
+       New-Item -ItemType File -Path $probe -ErrorAction Stop | Out-Null
+       "data folder allowed file creation"
+       Remove-Item -LiteralPath $probe
+   } catch { $_.Exception.GetBaseException().Message }
+   ```
+
+   The installer should make both operations fail with access denied. This check is expected to fail until T-053/T-060 set the ACL. If the folder or key file is missing, report that separately. If removing the probe fails, remove that file as an administrator.
+
+5. Paste the Windows and Python versions, the time zone check, the activation and rejection log lines, the floor check result, and both ACL outcomes back to the lead. Keep keys and signed files on the test machine.
+
+6. In the original PowerShell, delete the temporary policies, key, and cache.
+
+   ```powershell
+   Remove-Item -LiteralPath $env:OGK_POLICY_TEST_DIR -Recurse
+   Remove-Item Env:OGK_POLICY_TEST_DIR
+   ```
+
+### T-030 AppGuard
+
+AppGuard recognises a program by the SHA-256 of its file, so a renamed copy is still found. The check below uses `ping.exe` instead of `notepad.exe` on purpose: on Windows 10 a copy of `notepad.exe` cannot start without its language files and exits by itself within 0.1 s, which would look like a kill. `ping.exe` is self-contained. Everything runs in a **normal** PowerShell window on the VM desktop (the dev tray opens the NT1 gate for the console session).
+
+1. From the repository root, make the renamed copy, get the hash and sign a policy that blocks that hash. The signer writes `keys.json` and `policy.json`; the second command prints the child id used in `config.toml`.
+
+   ```powershell
+   uv sync --all-packages --python 3.12
+   $root = Join-Path $env:LOCALAPPDATA "OGK-T030-test"
+   if (Test-Path $root) { throw "Remove $root before a new run." }
+   $data = Join-Path $root "OGK"
+   Copy-Item "$env:SystemRoot\System32\ping.exe" "$env:TEMP\game.exe"
+   $hash = (Get-FileHash "$env:SystemRoot\System32\ping.exe" -Algorithm SHA256).Hash.ToLower()
+   uv run python apps/agent/devkit/sign_policy.py --now --version 1 --block-app "ping.exe:$hash" --out "$data"
+   $child = (Get-Content -Raw (Join-Path $data "policy.json") | ConvertFrom-Json).body.child_id
+   "child_id = `"$child`"" | Set-Content -Encoding ascii (Join-Path $data "config.toml")
+   ```
+
+2. Start the agent with the test tray in this window and leave it open. Expect the `DEV TRAY STAND-IN` banner and `state=running`.
+
+   ```powershell
+   $env:Path = "$(Join-Path (Resolve-Path .venv).Path 'Scripts');$env:Path"
+   $env:ProgramData = $root
+   python -m ogk_agent.service debug --dev-tray
+   ```
+
+3. In a **second** PowerShell window run the renamed copy (it pings for 40 s unless it is ended): `& "$env:TEMP\game.exe" -n 40 127.0.0.1`. Expect it to stop within about a second and the first window to print `dev_tray: app_blocked name=ping.exe reason=app_blocked category=tools`. Record the time with `Measure-Command { & "$env:TEMP\game.exe" -n 40 127.0.0.1 | Out-Null }`. Measured by the lead on the test machine: 0.45 to 1.5 s with the WMI monitor (the delay is WMI's delivery time, the agent itself needs under 5 ms) and 1.0 to 1.6 s with the polling fallback; run it five times and paste all the times.
+4. Run the original: `& "$env:SystemRoot\System32\ping.exe" -n 5 127.0.0.1`. Expect it to run to the end (system folder is never touched).
+5. Stop the agent (Ctrl+C), start `game.exe -n 40 127.0.0.1` in the second window, then start the agent again: the running copy is ended right after the policy is activated (scan of running programs).
+6. Idle cost: with the agent running and no blocked app, measure the CPU of its Python process for 10 minutes: `Get-Counter '\Process(python*)\% Processor Time' -SampleInterval 5 -MaxSamples 120 | ForEach-Object { $_.CounterSamples.CookedValue } | Measure-Object -Average`. Expect an average well below 1 % (the WMI monitor is event driven). Paste the number.
+7. Scoping checks (at the VM console, not over RDP): start `game.exe` as a second local user (fast user switching, or `runas /user:<other> "cmd /c %TEMP%\game.exe -n 40 127.0.0.1"` after copying it to a shared folder): it must NOT be ended; the child's own copy is. Start a service-owned process whose name matches a name rule: it must not be ended.
+8. Copy in a writable Windows folder (review of T-030). Sign in as the **standard** child account, copy the renamed program with `copy "$env:SystemRoot\System32\ping.exe" C:\Windows\Tasks\game.exe` (if that is refused, use `C:\Windows\Temp`), and run it from there. Expect it to be ended like step 3, because the child owns the copy. Then print the owners with `python -c "from ogk_agent.platform.windows.file_owner import read_file_owner_sid as r; print(r(r'C:\Windows\System32\ping.exe')); print(r(r'C:\Windows\Tasks\game.exe'))"`: the first is the TrustedInstaller SID (`S-1-5-80-...`), the second is the child's own SID. An administrator account is not suitable for this step: its files are owned by the Administrators group, which counts as a system owner.
+9. Long program name (WMI cuts the traced name to about 15 characters): copy `ping.exe` to `RobloxPlayerBeta.exe`, add a name rule for `RobloxPlayerBeta.exe` (not a hash rule), run it, and expect it to be ended within a second by the WMI monitor, not only by the 60 s rescan.
+10. Hiding the owner and the content (third review of T-030, known limits R1 and R2 in `docs/specs/T-030.md` §8c). Sign in as the **Standard** child account. R1: run `copy "$env:SystemRoot\System32\ping.exe" C:\Windows\Tasks\game.exe`, then `icacls C:\Windows\Tasks\game.exe /deny "NT AUTHORITY\SYSTEM:(RC)"`, run `C:\Windows\Tasks\game.exe -n 40 127.0.0.1`, then `python -c "from ogk_agent.platform.windows.file_owner import read_file_owner_sid as r; print(r(r'C:\Windows\Tasks\game.exe'))"`. Expected today: `None` and the copy is NOT ended (R1). R2: with a policy that blocks the original by hash, run `icacls game.exe /inheritance:r /grant:r "%USERNAME%:F"` on a copy, rename it and start it. Expected today: NOT ended. If Windows refuses an `icacls` call for a standard user, R1 or R2 is closed: write the result in spec 8c.
+11. Clean up: `Remove-Item -Recurse -Force $root; Remove-Item "$env:TEMP\game.exe"` and the copies you made under `C:\Windows`.
+
+What to paste back: the lines of steps 3 to 6, 8, 9 and 10, and anything that behaved differently.
+
 ### T-013 service host and Supervisor
-Checklist is added with that task.
+Run everything in an **elevated** PowerShell (Run as administrator), from the repository folder, after `uv sync --all-packages --python 3.12`. The service runs as SYSTEM from the repository path, so use these scripts on a **test machine only** (the production installer is T-060).
+
+1. **Console mode first (no service, no admin needed):**
+   `.\.venv\Scripts\python.exe -I -m ogk_agent.service debug`
+   Expected output: `info=service_starting`, `state=start_pending ...`, `state=running ...`, `info=service_running`. Press Ctrl+C: `state=stop_pending`, `state=stopped`, exit code 0.
+2. **Install:** `.\apps\agent\installer\dev\Install-OgkService.ps1 -Lang vi` (or `-Lang en`).
+   Expected: `Installed OGKService (vi)`; `Get-Service OGKService` shows the Vietnamese display name; `sc.exe qfailure OGKService` shows three RESTART actions (5000, 5000, 30000 ms). The script refuses to install if standard users can write the repository or `.venv`; read its message.
+3. **Start and stop:** `Start-Service OGKService`, then `Get-Service OGKService` (Running within 1-2 s), then `Stop-Service OGKService` (Stopped at once, no leftover `python.exe` of the venv).
+4. **Crash recovery:** with the service running, find its PID (`sc.exe queryex OGKService`) and run `taskkill /F /PID <pid>`. Expected: Running again with a **new PID after about 6 s** (5 s SCM delay plus start).
+5. **Recovery after an error stop:** stop the service, rename `C:\ProgramData\OGK` to `OGK.bak`, create a **file** called `C:\ProgramData\OGK` (any text), run `Start-Service OGKService`. Expected: the service stops with an error and the SCM starts it again about every 6 s; Event Viewer, Windows Logs, Application shows `OGK agent_failed:FileExistsError` several times; `sc.exe queryex OGKService` shows `WIN32_EXIT_CODE 1066` and `SERVICE_EXIT_CODE 536870913` between attempts. Undo: stop the service, delete the file, rename `OGK.bak` back.
+6. **Who may control it:** `sc.exe sdshow OGKService` should show full control only for `SY` (SYSTEM) and `BA` (Administrators); interactive users only get query rights. A standard user must be refused by `sc.exe stop OGKService` ("Access is denied").
+7. **Remove:** `.\apps\agent\installer\dev\Remove-OgkService.ps1`. Expected: `OGKService removed.` and `sc.exe query OGKService` says error 1060 (does not exist).
+
+Results measured on the test machine (Windows 10, Python 3.12): start to Running 0.3 s; stop immediate; kill to Running again 6 s; an error stop returns `1066 / 0x20000001` and is restarted by the SCM (it needs `sc failureflag`, which the script sets); the service SDDL gives control only to SYSTEM and Administrators.
+
+Known limits to report honestly: `python -m ogk_agent.service install` (pywin32's own route) fails here with error 1053 because `pythonservice.exe` cannot find `python312.dll` for a Python managed by uv, so the scripts register `python.exe -I -m ogk_agent.service` instead. The service has no module yet, so it enforces nothing (NT1); the DNS guard and the other modules are attached by later tasks. The `%ProgramData%\OGK` folder is created without a restrictive ACL (T-053/T-060). The Application log shows a Python traceback with file paths when the agent fails.
+
+### WP-B runtime
+
+Use the VM's local console with a Windows Standard account. Start the stand-in in a normal PowerShell window and keep that window visible. Use an Administrator window for the clock and service checks. The foreground test uses a separate data folder under your profile, so you can repeat it without sharing state with the Windows service.
+
+1. From the repository root, create fresh test folders and sign the open schedules. The signer reports the output paths. The next commands print the child ID from its signed policy and use it to create each `config.toml`. Each signer run also writes the matching `keys.json`.
+
+   ```powershell
+   uv sync --all-packages --python 3.12
+   $root = Join-Path $env:LOCALAPPDATA "OGK-WPB-test"
+   if (Test-Path $root) { throw "Remove the previous WP-B test folder before starting a new run." }
+   $quota = Join-Path $root "quota\OGK"
+   $observe = Join-Path $root "observations\OGK"
+   uv run python apps/agent/devkit/sign_policy.py --now --version 1 --quota-weekday 3 --quota-weekend 3 --out "$quota"
+   uv run python apps/agent/devkit/sign_policy.py --now --version 2 --quota-weekday 30 --quota-weekend 30 --out "$observe"
+   foreach ($folder in @($quota, $observe)) {
+       $child = (Get-Content -Raw (Join-Path $folder "policy.json") | ConvertFrom-Json).body.child_id
+       "child_id = `"$child`""
+       "child_id = `"$child`"" | Set-Content -Encoding ascii (Join-Path $folder "config.toml")
+   }
+   ```
+
+2. In the normal PowerShell window, select the three-minute policy and start the runtime. Expect the `DEV TRAY STAND-IN` banner.
+
+   ```powershell
+   $env:Path = "$(Join-Path (Resolve-Path .venv).Path 'Scripts');$env:Path"
+   $env:ProgramData = Join-Path $env:LOCALAPPDATA "OGK-WPB-test\quota"
+   python -m ogk_agent.service debug --dev-tray
+   ```
+
+   Start a stopwatch when you begin using the PC and keep moving the mouse or typing. Record the warning marks and times, the 60-second grace at about **3:00**, and the lock at **4:00 ± 5 s**. The 10- and 5-minute marks can arrive together on the first active tick with such a short quota. Unlock and record the relock delay. Press Ctrl+C at the console as soon as you finish the relock check.
+
+   Open a second normal PowerShell from the repository root for status checks. Define the command in this window to use the source checkout. The first snapshot can take about five seconds. Record the phase, used and remaining seconds, flags, gate state, and policy version.
+
+   ```powershell
+   $env:Path = "$(Join-Path (Resolve-Path .venv).Path 'Scripts');$env:Path"
+   $env:ProgramData = Join-Path $env:LOCALAPPDATA "OGK-WPB-test\quota"
+   function ogk-service { python -m ogk_agent.service @args }
+   ogk-service status
+   ```
+
+3. In **both** normal PowerShell windows, select the 30-minute observation policy with the first command below. Run the second command in the first window and use `ogk-service status` in the second window before and after each check.
+
+   ```powershell
+   $env:ProgramData = Join-Path $env:LOCALAPPDATA "OGK-WPB-test\observations"
+   python -m ogk_agent.service debug --dev-tray
+   ```
+
+   - **Idle.** Keep the test VM awake and unlocked while you leave the keyboard and mouse alone for six minutes. The meter counts the first five minutes since the last input. After that, expect `IDLE` and a stable counter. Let the next status snapshot update before making input again.
+   - **Win+L.** Record usage, lock for two minutes with Win+L, unlock, and check how much the counter changed. Allow for time spent at the desktop before locking and after signing back in.
+   - **Sleep and resume.** In the status window, run the command below before and after about five minutes of sleep (Start → Power → Sleep). Record the stopwatch time, the change in `time.monotonic()`, whether the counter paused, and whether `clock_tamper` appeared. Record whether counting resumes with input. The console stand-in estimates a resume from Windows uptime clocks. The separate service check below uses SCM notifications.
+
+     ```powershell
+     python -c "import time; print(time.monotonic())"
+     powercfg /a
+     ```
+
+   - **Clock back three hours.** While the observation run is active, use the commands below in a separate Administrator PowerShell. Check status from the normal window after the next snapshot. Expect `clock_tamper`, no decrease in used time, and no increase in remaining time. Restore the clock using the final command in the same Administrator window.
+
+     ```powershell
+     $correctTime = Get-Date
+     $elapsed = [System.Diagnostics.Stopwatch]::StartNew()
+     Set-Date -Date ($correctTime.AddHours(-3))
+     # Check status, then restore the clock before continuing.
+     Set-Date -Date ($correctTime.AddSeconds($elapsed.Elapsed.TotalSeconds))
+     ```
+
+   - **Restart.** Record used time after at least one 30-second save, then use Start → Power → Restart while the console is running. After signing in, reapply the observation `ProgramData` and `Path` commands, run the same debug command, and check status. Compare the restored count with the previous snapshot (expected within 30 seconds). If the full run reached its quota, repeat from fresh observation data.
+
+4. Test the **closed slot** in fresh data. Run these commands just before the test so the policy's local time lands at about 23:00. The signer's `--night-lock` closes slots from 22:00 to 06:00. Expect `dev_tray: lock reason=schedule_closed` within five seconds of startup and record the relock delay after unlocking. Press Ctrl+C in the console to stop.
+
+   ```powershell
+   $root = Join-Path $env:LOCALAPPDATA "OGK-WPB-test"
+   $closed = Join-Path $root "closed\OGK"
+   $closedTz = uv run python -c "from datetime import UTC, datetime; offset = (23 - datetime.now(UTC).hour + 12) % 24 - 12; print(f'Etc/GMT{-offset:+d}' if offset else 'UTC')"
+   uv run python apps/agent/devkit/sign_policy.py --now --version 3 --quota-weekday 3 --quota-weekend 3 --night-lock --tz "$closedTz" --out "$closed"
+   $child = (Get-Content -Raw (Join-Path $closed "policy.json") | ConvertFrom-Json).body.child_id
+   "child_id = `"$child`"" | Set-Content -Encoding ascii (Join-Path $closed "config.toml")
+   $env:ProgramData = Join-Path $root "closed"
+   python -m ogk_agent.service debug --dev-tray
+   ```
+
+   If the PC relocks before you can press Ctrl+C, use a separate Administrator management session on the test VM to stop only the developer console process. The stop is abrupt, so leave the restart accounting check for step 3.
+
+   ```powershell
+   Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" |
+       Where-Object { $_.CommandLine -match ' -m ogk_agent\.service debug --dev-tray$' } |
+       ForEach-Object { Stop-Process -Id $_.ProcessId }
+   ```
+
+5. On a disposable VM with the T-013 developer service installed, use Administrator PowerShell to start the service and make it start at boot for this check.
+
+   ```powershell
+   Set-Service OGKService -StartupType Automatic
+   Start-Service OGKService
+   sc.exe queryex OGKService
+   powercfg /a
+   ```
+
+   - Check Win+L, unlock, Switch user, sign-out, and sleep/resume. In a debugger attached to the test service, inspect `control`, `event_type` and the shape of `data` at `OGKService.SvcOtherEx`. Confirm whether session controls carry a one-item tuple and whether automatic resume arrives with code `0x12`. Do this separately from timing tests because a breakpoint delays the callback.
+   - If `powercfg /a` lists S0 Low Power Idle (Modern Standby), record which SCM callbacks arrive. Run the foreground sleep test on that machine as well and check whether counting pauses and resumes. If the VM only exposes another sleep state, record that limitation.
+   - With Fast Startup enabled, compare Start → Power → Shut down followed by power on against Start → Power → Restart. Run `sc.exe queryex OGKService` before and after each, and record PID changes, the control codes you observe, and the monotonic readings. Record whether the runtime loaded saved state in each case.
+
+6. Paste back the Windows and Python versions, sleep mode, warning/grace/lock and relock times, before/after status values for idle, lock, sleep, clock change and restart, and the service callback codes and tuple shape. Include the Fast Startup comparison. Keep policy files, key files, account names and session IDs on the VM.
+
+7. Stop the foreground agent with Ctrl+C and close both normal PowerShell windows after removing the test folder. If the developer service was installed for this check, stop and remove it using the T-013 steps. Verify the clock is correct before leaving the VM.
+
+   ```powershell
+   Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA "OGK-WPB-test") -Recurse
+   ```
+
+### Scripted demo scenarios
+
+When testing over Remote Desktop, you can run `demo_run.ps1` in one window and let `apps/agent/devkit/demo_auto.py` drive the verification checks in a second window without manual typing or watching a stopwatch by hand. Every status sample and the final `NAME | PASS/FAIL | detail` table are printed to the console and appended to `%LOCALAPPDATA%\OGK-demo\OGK\auto_report.txt`.
+
+1. **Window 1 (Administrator PowerShell, repository root):** start the demo agent and developer tray stand-in. For the `idle` or `clock` scenarios, pass a larger quota such as `-QuotaMinutes 30` so the daily quota does not expire in the middle of the observation.
+
+   ```powershell
+   .\apps\agent\devkit\demo_run.ps1 -QuotaMinutes 3
+   ```
+
+2. **Window 2 (Administrator PowerShell, same repository root):** run one of the four scripted scenarios while window 1 stays open.
+
+   ```powershell
+   .\.venv\Scripts\python.exe apps\agent\devkit\demo_auto.py --scenario dns
+   .\.venv\Scripts\python.exe apps\agent\devkit\demo_auto.py --scenario quota --interval 10 --quota-minutes 3
+   .\.venv\Scripts\python.exe apps\agent\devkit\demo_auto.py --scenario idle --interval 10
+   .\.venv\Scripts\python.exe apps\agent\devkit\demo_auto.py --scenario clock
+   ```
+
+What each scenario proves:
+- **`dns` (~10 s):** sends UDP queries with `dnslib` to `127.0.0.1:53` and verifies that `blocked-1.example` and `sub.blocked-1.example` answer `0.0.0.0`, `www.google.com` returns `CNAME forcesafesearch.google.com`, `use-application-dns.net` answers `NXDOMAIN`, and `example.com` answers with a non-zero address. It also starts `%TEMP%\game.exe -n 40 127.0.0.1` (the renamed `ping.exe` prepared by `demo_run.ps1`) and checks that AppGuard terminates it within 3 seconds.
+- **`quota`:** runs all `dns` and renamed-app checks first, then samples `status.json` every `--interval` seconds until `LOCKED` (or `quota + 60 s grace + 90 s`). It counts time from the moment usage began (the first sample with `used_sec > 0`, moved back by the seconds already used) and verifies that `GRACE` arrives at `quota` seconds (±8 s) and `LOCKED` arrives at `quota + 60 s` (±8 s). Start it before the quota runs out. If it reports a gap without measurements, the window was paused (a click selects text; press Esc) and the late time comes from the tool.
+- **`idle` (up to 7 min):** tells you not to touch the mouse or keyboard, samples `status.json`, and checks that `IDLE` is reached after about 5 minutes (±30 s) and that `used_sec` stops growing while `IDLE` (at most +2 s).
+- **`clock` (needs Administrator):** reads `status.json`, moves the Windows clock back 3 hours with `Set-Date`, waits 10 seconds, reads `status.json` again, and always restores the clock in a `finally:` block by adding the monotonic elapsed time (`time.monotonic()`) to the original timestamp. It checks that `clock_tamper` is in `flags`, `used_sec` did not decrease, and `remaining_sec` did not increase.
+
+What still needs hands:
+- **Unlocking after lock / Win+L:** when `quota` reaches `LOCKED`, Windows locks the Remote Desktop session; you must unlock the screen by hand to observe the relock or press Ctrl+C in window 1. Manual `Win+L` lock/unlock accounting also requires interactive sign-in.
+- **Sleep and resume:** putting the machine to sleep (`Start → Power → Sleep`) and waking it up to compare `time.monotonic()` and SCM power callbacks.
+- **Reboot / Fast Startup:** restarting Windows (`Start → Power → Restart`) and re-running `demo_run.ps1 -Resume` to confirm that the saved counter resumes within 30 seconds.
 
 ## 5. Known traps
 
