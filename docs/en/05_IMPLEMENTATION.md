@@ -193,7 +193,9 @@ async def lifespan(app: FastAPI):
     await engine.dispose()
 
 
-app = FastAPI(lifespan=lifespan, docs_url=None if os.getenv("OGK_ENV") == "prod" else "/docs")
+dev = os.getenv("OGK_ENV") == "dev"  # closed by default: an unset OGK_ENV behaves like prod
+# Never /docs or /redoc: Swagger UI/ReDoc load scripts from a CDN (forbidden list #3)
+app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url="/openapi.json" if dev else None)
 app.include_router(auth.router, prefix="/api/v1")
 app.include_router(agent_api.router, prefix="/api/v1")
 app.include_router(parent_api.router, prefix="/api/v1")
@@ -203,6 +205,8 @@ app.add_middleware(CSRFMiddleware, exempt_prefixes=("/api/v1/heartbeat", "/api/v
 ```
 
 Run: `uv run uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1 --ws-ping-interval 25 --ws-ping-timeout 20`
+
+`--proxy-headers` (on by default in Uvicorn) already replaces the client address with the value from `X-Forwarded-For` before the app reads it, so `--forwarded-allow-ips` must list **exactly the addresses** in `OGK_TRUSTED_PROXIES` (default `127.0.0.1`, i.e. Caddy). With `'*'`, a client could choose the IP used for rate limiting and audit.
 
 ### 3.2 Sample use case: publishing a policy
 
@@ -689,7 +693,8 @@ After=network.target
 [Service]
 User=ogk
 WorkingDirectory=/opt/ogk
-EnvironmentFile=/etc/ogk/env          # OGK_SIGNING_KEY_PATH, OGK_DATA_KEY, OGK_DB_URL (chmod 600)
+EnvironmentFile=/etc/ogk/env          # OGK_TOKEN_KEY_FILE/_KID, OGK_POLICY_KEY_FILE/_KID, OGK_DATA_KEY, OGK_DATABASE_URL, OGK_TRUSTED_PROXIES (chmod 600)
+# --forwarded-allow-ips must equal OGK_TRUSTED_PROXIES (see §3.1)
 ExecStart=/opt/ogk/.venv/bin/uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1 --ws-ping-interval 25 --ws-ping-timeout 20
 Restart=always
 NoNewPrivileges=true

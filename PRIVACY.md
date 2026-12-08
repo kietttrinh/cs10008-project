@@ -54,7 +54,7 @@ Cookie `ogk_lang` (`vi`/`en`, 1 năm) chỉ lưu lựa chọn ngôn ngữ ở tr
 | Trường | Mục đích | Thời hạn | Ai xem |
 |--------|---------|----------|--------|
 | `ts`, `actor_id`, `actor_role`, `action`, `target` | Minh bạch hai chiều (NT5), trách nhiệm giải trình | 1 năm (dài hơn sự kiện vì là bằng chứng thay đổi luật; không chứa dữ liệu sử dụng) | Phụ huynh; **trẻ xem được thay đổi luật của mình**; admin |
-| `ip` | Phát hiện truy cập bất thường vào tài khoản phụ huynh | 1 năm | Phụ huynh; admin (trẻ không thấy IP) |
+| `ip` | Phát hiện truy cập bất thường vào tài khoản phụ huynh; ghi nơi diễn ra ghép đôi thiết bị (bằng chứng đồng ý `consent_recorded`, Nghị định 13/2023) và nơi phát sinh nghi vấn đánh cắp token thiết bị (`token_reuse_detected`) | 1 năm | Phụ huynh; admin (trẻ không thấy IP) |
 | `old_value`, `new_value` | Biết luật thay đổi thế nào | 1 năm | Phụ huynh; trẻ |
 | `prev_hash`, `hash` | Phát hiện sửa/xóa nhật ký | 1 năm | Không hiển thị |
 
