@@ -60,4 +60,5 @@ class RecordHeartbeat:
             if CLOCK_TAMPER in health.flags and (previous is None or CLOCK_TAMPER not in previous.flags):
                 await uow.audit.append(Actor.system(), None, CLOCK_TAMPER_AUDIT, f"device:{device.id}")
             await uow.commit()
-        return HeartbeatResponse(server_time=self._clock.wall(), latest_policy_version=latest)
+        # pending_commands set explicitly: the route serializes with exclude_unset (T-044 fills it)
+        return HeartbeatResponse(server_time=self._clock.wall(), latest_policy_version=latest, pending_commands=[])

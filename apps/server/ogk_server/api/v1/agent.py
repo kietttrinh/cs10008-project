@@ -16,13 +16,22 @@ from typing import Any
 import structlog
 from fastapi import APIRouter, Depends, Request, Response, status
 from fastapi.routing import APIRoute
-from ogk_core.protocol.messages import EnrollRequest, EnrollResponse, TokenPair, TokenRefreshRequest
+from ogk_core.protocol.messages import (
+    EnrollRequest,
+    EnrollResponse,
+    Heartbeat,
+    HeartbeatResponse,
+    TokenPair,
+    TokenRefreshRequest,
+)
 
 from ogk_server.api.client_ip import client_ip
 from ogk_server.api.problems import RateLimited
 from ogk_server.application.enroll import EnrollDevice
-from ogk_server.application.ports import UnitOfWork
+from ogk_server.application.heartbeat import HeartbeatError, RecordHeartbeat
+from ogk_server.application.ports import DeviceRecord, UnitOfWork
 from ogk_server.application.tokens import RefreshDeviceTokens
+from ogk_server.auth.deps import current_device
 from ogk_server.infra.rate_limit import TokenBucketLimiter
 from ogk_server.infra.uow import get_read_uow, get_uow
 
@@ -111,6 +120,42 @@ async def refresh_tokens(
     it runs every 15 minutes per device; reuse is recorded in the audit log instead.
     """
     return await use_case(body.refresh_token, ip)
+
+
+async def heartbeat_device(request: Request, device: DeviceRecord = Depends(current_device)) -> DeviceRecord:  # noqa: B008
+    """The authenticated device, rate-limited per device: bucket of 12/min, burst 6 (spec T-012 §8 Q4).
+
+    Keyed by device, not IP: a school NAT puts many PCs behind one address. Runs before the body is
+    validated, so invalid heartbeats count too; an unauthenticated request never reaches a bucket.
+    """
+    wait = request.app.state.heartbeat_limiter.acquire(str(device.id))
+    if wait:
+        raise RateLimited(retry_after=wait)
+    return device
+
+
+def get_record_heartbeat(request: Request, uow: UnitOfWork = Depends(get_uow)) -> RecordHeartbeat:  # noqa: B008
+    return RecordHeartbeat(uow, request.app.state.clock)
+
+
+@router.post("/heartbeat", response_model=HeartbeatResponse, response_model_exclude_unset=True)
+async def heartbeat(
+    body: Heartbeat,
+    device: DeviceRecord = Depends(heartbeat_device),  # noqa: B008
+    use_case: RecordHeartbeat = Depends(get_record_heartbeat),  # noqa: B008
+) -> HeartbeatResponse:
+    """Check-in about once a minute: 200 + server time and latest policy version; 401/403/422/429.
+
+    ``exclude_unset`` keeps ``next_heartbeat_sec`` off the wire, so the agent keeps its own jitter.
+    Logged at DEBUG (1 440 a day per device), with the device id only: never the reported usage.
+    """
+    try:
+        response = await use_case(device, body)
+    except HeartbeatError as exc:
+        log.info("heartbeat_refused", device_id=str(device.id), code=exc.code)
+        raise
+    log.debug("heartbeat_recorded", device_id=str(device.id))
+    return response
 
 
 router.include_router(enroll_router)

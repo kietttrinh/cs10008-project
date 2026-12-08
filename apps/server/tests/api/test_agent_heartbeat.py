@@ -1,0 +1,244 @@
+"""POST /api/v1/heartbeat end to end: token → device, snapshot stored, 403/401/422/429 (F4.6).
+
+Owner: SV-Server · Task: T-012
+"""
+
+from __future__ import annotations
+
+import base64
+import re
+import uuid
+from datetime import timedelta
+from typing import TYPE_CHECKING, Any
+
+import pytest
+from fastapi import FastAPI
+from ogk_core.protocol.messages import HeartbeatResponse
+from ogk_server.api.problems import PROBLEM_JSON
+from ogk_server.infra.clock import FixedClock
+from ogk_server.infra.db import Database
+from ogk_server.infra.models import AuditLog, Device
+from sqlalchemy import select
+from structlog.testing import capture_logs
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
+    import httpx
+    from conftest import AddPolicy, Family, Seed
+
+    Call = Callable[..., Awaitable[httpx.Response]]
+
+UTC_Z = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$")
+
+
+def _body(device_id: uuid.UUID | str, /, **overrides: Any) -> dict[str, Any]:
+    """A heartbeat as the agent's SyncClient sends it (T-014)."""
+    return {
+        "device_id": str(device_id),
+        "agent_version": "0.3.1",
+        "policy_version": 1,
+        "state": "ACTIVE",
+        "used_today_sec": 3600,
+        "budget_used": {"game": 1200},
+        "outbox_len": 0,
+        "mono_uptime_sec": 7200,
+        "wall_clock_skew_sec": -3,
+        "flags": [],
+    } | overrides
+
+
+def _bearer(app: FastAPI, device_id: uuid.UUID) -> dict[str, str]:
+    return {"Authorization": f"Bearer {app.state.tokens.issue_access(device_id)}"}
+
+
+async def _beat(call: Call, app: FastAPI, device_id: uuid.UUID, /, **overrides: Any) -> httpx.Response:
+    return await call("POST", "/api/v1/heartbeat", json=_body(device_id, **overrides), headers=_bearer(app, device_id))
+
+
+async def _row(db: Database, device_id: uuid.UUID) -> Device:
+    async with db.sessions() as session:
+        return await session.get_one(Device, device_id)
+
+
+def _assert_problem(response: httpx.Response, status: int, code: str) -> None:
+    assert response.status_code == status, response.text
+    assert response.headers["content-type"] == PROBLEM_JSON
+    assert response.json()["code"] == code
+
+
+# --- 200 -------------------------------------------------------------------------------------
+
+
+async def test_f4_6_heartbeat_200(
+    app: FastAPI, call: Call, db: Database, clock: FixedClock, family: Family, add_policy: AddPolicy
+) -> None:
+    await add_policy(family.child_id, 3)
+    response = await _beat(call, app, family.device_id, flags=["tray_unavailable"])
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"] == "application/json"
+    assert response.json() == {
+        "server_time": response.json()["server_time"],
+        "latest_policy_version": 3,
+        "pending_commands": [],
+    }  # no next_heartbeat_sec: the agent keeps its own 55 ± 5 s jitter
+    row = await _row(db, family.device_id)
+    assert (row.last_policy_version, row.agent_version, row.last_flags) == (1, "0.3.1", ["tray_unavailable"])
+
+
+async def test_f4_6_server_time_is_fresh_utc_z(app: FastAPI, call: Call, clock: FixedClock, family: Family) -> None:
+    for _ in range(2):
+        clock.advance(timedelta(seconds=55))
+        response = await _beat(call, app, family.device_id)
+        server_time = response.json()["server_time"]
+        assert UTC_Z.match(server_time)
+        assert HeartbeatResponse.model_validate_json(response.content).server_time == clock.wall()  # never cached
+
+
+@pytest.mark.parametrize("flag", ["policy_invalid", "policy_cache_error", "state_corrupt", "state_tampered"])
+async def test_f4_6_heartbeat_accepts_the_agent_error_flags(
+    app: FastAPI, call: Call, family: Family, flag: str
+) -> None:
+    """The agent raises these today but filters them out (`_WIRE_FLAGS`) until this server is deployed."""
+    assert (await _beat(call, app, family.device_id, flags=[flag])).status_code == 200
+
+
+async def test_f1_5_clock_tamper_over_http_is_audited(app: FastAPI, call: Call, db: Database, family: Family) -> None:
+    for _ in range(2):
+        assert (await _beat(call, app, family.device_id, flags=["clock_tamper"])).status_code == 200
+    async with db.sessions() as session:
+        rows = (await session.scalars(select(AuditLog).where(AuditLog.action == "device.clock_tamper_detected"))).all()
+    assert [row.target for row in rows] == [f"device:{family.device_id}"]
+
+
+# --- 401 / 403 -------------------------------------------------------------------------------
+
+
+async def test_f4_6_heartbeat_naming_another_device_is_403(
+    app: FastAPI, call: Call, db: Database, family: Family, seed: Seed
+) -> None:
+    other = await seed()
+    response = await call(
+        "POST", "/api/v1/heartbeat", json=_body(other.device_id), headers=_bearer(app, family.device_id)
+    )
+    _assert_problem(response, 403, "device_mismatch")
+    for device_id in (family.device_id, other.device_id):
+        assert (await _row(db, device_id)).last_seen is None
+
+
+async def test_f4_6_heartbeat_without_a_token_is_401(call: Call, family: Family) -> None:
+    response = await call("POST", "/api/v1/heartbeat", json=_body(family.device_id))
+    _assert_problem(response, 401, "invalid_token")
+    assert response.headers["WWW-Authenticate"] == 'Bearer error="invalid_token"'
+
+
+async def test_f4_6_heartbeat_of_a_revoked_device_is_401(app: FastAPI, call: Call, seed: Seed) -> None:
+    family = await seed(device_status="revoked")
+    _assert_problem(await _beat(call, app, family.device_id), 401, "invalid_token")
+
+
+async def test_f4_6_revoked_device_rejected_immediately_despite_cache(
+    app: FastAPI, call: Call, issue_code: Any, family: Family
+) -> None:
+    """Pair, beat (now cached), then a thief replays the old refresh token: the next beat is refused."""
+    pairing = {
+        "code": await issue_code(family),
+        "fingerprint_hash": "f" * 64,
+        "agent_pubkey": base64.b64encode(b"k" * 32).decode(),
+    }
+    paired = (await call("POST", "/api/v1/enroll", json=pairing)).json()
+    device_id = uuid.UUID(paired["device_id"])
+    headers = {"Authorization": f"Bearer {paired['access_token']}"}
+    beat = {"json": _body(device_id), "headers": headers}
+    assert (await call("POST", "/api/v1/heartbeat", **beat)).status_code == 200
+    refresh = {"json": {"refresh_token": paired["refresh_token"]}}
+    assert (await call("POST", "/api/v1/token/refresh", **refresh)).status_code == 200
+    assert (await call("POST", "/api/v1/token/refresh", **refresh)).status_code == 401  # reuse: device revoked
+    _assert_problem(await call("POST", "/api/v1/heartbeat", **beat), 401, "invalid_token")
+
+
+# --- 422 -------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"screenshot": "x"},
+        {"flags": ["dns_port_taken"]},
+        {"flags": ["clock_tamper", "clock_tamper"]},
+        {"flags": ["clock_tamper"] * 17},
+        {"budget_used": {f"cat_{i}": 1 for i in range(65)}},
+        {"budget_used": {"Game": 1}},
+        {"budget_used": {"game": 86_401}},
+        {"used_today_sec": -1},
+        {"policy_version": 2**31},
+        {"wall_clock_skew_sec": 10**12},
+        {"agent_version": "1.0 beta"},
+        {"device_id": "not-a-uuid"},
+    ],
+    ids=[
+        "unknown field",
+        "unknown flag",
+        "duplicate flag",
+        "17 flags",
+        "65 budgets",
+        "bad category",
+        "budget over a day",
+        "negative time",
+        "policy_version over int32",
+        "skew over 10 years",
+        "bad agent_version",
+        "bad device_id",
+    ],
+)
+async def test_f4_6_heartbeat_rejects_unbounded_fields(
+    app: FastAPI, call: Call, db: Database, family: Family, overrides: dict[str, Any]
+) -> None:
+    _assert_problem(await _beat(call, app, family.device_id, **overrides), 422, "invalid_request")
+    assert (await _row(db, family.device_id)).last_seen is None
+
+
+# --- 429 -------------------------------------------------------------------------------------
+
+
+async def test_f4_6_heartbeat_rate_limited_per_device(
+    app: FastAPI, call: Call, clock: FixedClock, family: Family, seed: Seed
+) -> None:
+    """Bucket of 12/min, burst 6 (§8 Q4): the agent's 10 s retry while the WebSocket is down still fits."""
+    for _ in range(6):
+        assert (await _beat(call, app, family.device_id)).status_code == 200
+    limited = await _beat(call, app, family.device_id)
+    _assert_problem(limited, 429, "rate_limited")
+    assert limited.headers["Retry-After"] == "5"
+    other = await seed()
+    assert (await _beat(call, app, other.device_id)).status_code == 200  # same IP, another device
+    clock.advance(timedelta(seconds=5))
+    assert (await _beat(call, app, family.device_id)).status_code == 200
+
+
+async def test_f4_6_agent_retrying_every_10_s_is_never_limited(
+    app: FastAPI, call: Call, clock: FixedClock, family: Family
+) -> None:
+    for _ in range(30):
+        assert (await _beat(call, app, family.device_id)).status_code == 200
+        clock.advance(timedelta(seconds=10))
+
+
+async def test_f4_6_invalid_heartbeats_count_towards_the_limit(app: FastAPI, call: Call, family: Family) -> None:
+    for _ in range(6):
+        assert (await _beat(call, app, family.device_id, flags=["nope"])).status_code == 422
+    assert (await _beat(call, app, family.device_id)).status_code == 429
+
+
+# --- Logs ------------------------------------------------------------------------------------
+
+
+async def test_f4_6_heartbeat_logs_ids_only(
+    app: FastAPI, call: Call, family: Family, caplog: pytest.LogCaptureFixture
+) -> None:
+    """1 440 heartbeats a day per device: DEBUG only, and never the usage it reports."""
+    with capture_logs() as events:
+        await _beat(call, app, family.device_id, budget_used={"secret_category": 1234})
+    assert [(e["event"], e["log_level"]) for e in events] == [("heartbeat_recorded", "debug")]
+    assert events[0]["device_id"] == str(family.device_id)
+    assert "secret_category" not in repr(events) + caplog.text
