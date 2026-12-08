@@ -6,7 +6,7 @@ loaded at all; "not yours" and "does not exist" are the same ``NotFound`` (→ 4
 There is deliberately no ``get(child_id)`` without an actor: it cannot be forgotten.
 Repositories return plain records, never ORM rows, so use cases stay free of SQLAlchemy.
 
-Owner: SV-Server · Task: T-006, T-011
+Owner: SV-Server · Task: T-006, T-011, T-012
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ogk_server.application.ports import (
     Actor,
     ChildRecord,
+    DeviceHealth,
     DeviceRecord,
     EnrollCodeRecord,
     NotFound,
@@ -84,6 +85,33 @@ class SqlDeviceRepo:
         elif actor.role not in ("admin", "system"):
             raise NotFound
         return await _changed_one(self._s, stmt)
+
+    async def record_heartbeat(
+        self, device_id: uuid.UUID, seen_at: datetime, health: DeviceHealth
+    ) -> DeviceHealth | None:
+        """Read the old snapshot, then overwrite it (T-012).
+
+        ``UPDATE … RETURNING`` gives the *new* values, not the old ones, hence SELECT then UPDATE.
+        Safe from races: the write unit of work holds SQLite's write lock (``BEGIN IMMEDIATE``).
+        """
+        active = (Device.id == device_id, Device.status == "active")
+        stmt = select(Device.last_policy_version, Device.agent_version, Device.last_flags).where(*active)
+        row = (await self._s.execute(stmt)).one_or_none()
+        if row is None:
+            raise NotFound
+        await self._s.execute(
+            update(Device)
+            .where(*active)
+            .values(
+                last_seen=seen_at,
+                last_policy_version=health.policy_version,
+                agent_version=health.agent_version,
+                last_flags=sorted(health.flags),
+            )
+        )
+        if row.last_policy_version is None:
+            return None  # first heartbeat: the three columns are always written together
+        return DeviceHealth(row.last_policy_version, row.agent_version, frozenset(row.last_flags or ()))
 
 
 class SqlEnrollCodeRepo:

@@ -75,6 +75,18 @@ class DeviceRecord:
 
 
 @dataclass(frozen=True)
+class DeviceHealth:
+    """What the last heartbeat said about the device; stored overwritten, never as history (PRIVACY.md).
+
+    Owner: SV-Server · Task: T-012
+    """
+
+    policy_version: int
+    agent_version: str
+    flags: frozenset[str]
+
+
+@dataclass(frozen=True)
 class EnrollCodeRecord:
     code_hash: str  # SHA-256 hex of the canonical 8-character code; the code itself is never stored
     child_id: uuid.UUID
@@ -123,6 +135,17 @@ class DeviceRepo(Protocol):
 
         ``system``/``admin``: any device; ``parent``: only devices of their children (else False,
         nothing changes); other roles: ``NotFound``.
+        """
+        ...
+
+    async def record_heartbeat(
+        self, device_id: uuid.UUID, seen_at: datetime, health: DeviceHealth
+    ) -> DeviceHealth | None:
+        """Set ``last_seen`` and overwrite the health snapshot; return the *previous* one.
+
+        ``None`` means this is the device's first heartbeat. The device id comes from a verified
+        token; if the device is no longer ``active`` (revoked meanwhile), ``NotFound`` and nothing
+        is written.
         """
         ...
 
