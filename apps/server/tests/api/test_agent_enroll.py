@@ -10,6 +10,7 @@ import base64
 import inspect
 import uuid
 from datetime import timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -225,6 +226,21 @@ async def _get(app: FastAPI, path: str) -> httpx.Response:
 async def test_readyz_when_keys_and_database_are_up(app: FastAPI) -> None:
     response = await _get(app, "/readyz")
     assert response.status_code == 200 and response.json() == {"status": "ready"}
+
+
+async def test_readyz_is_503_on_a_database_that_was_never_migrated(settings: Settings, tmp_path: Path) -> None:
+    """Review PR #50: keys loaded and "SELECT 1" works on an empty file, yet every request would 500."""
+    empty = settings.model_copy(update={"database_url": f"sqlite+aiosqlite:///{tmp_path / 'empty.db'}"})
+    app = create_app(empty)
+    async with app.router.lifespan_context(app):
+        _assert_problem(await _get(app, "/readyz"), 503, "not_ready")
+
+
+async def test_readyz_is_503_on_an_older_schema(app: FastAPI, db: Database) -> None:
+    """The code was deployed but ``alembic upgrade head`` was forgotten."""
+    async with db.sessions() as session, session.begin():
+        await session.execute(text("UPDATE alembic_version SET version_num = '1d0761795a15'"))
+    _assert_problem(await _get(app, "/readyz"), 503, "not_ready")
 
 
 async def test_readyz_is_503_before_startup(settings: Settings) -> None:

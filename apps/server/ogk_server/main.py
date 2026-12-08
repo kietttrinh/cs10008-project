@@ -3,7 +3,8 @@
 Nothing is read at import time (``import ogk_server.main`` needs no environment): the lifespan
 loads ``Settings`` and both keys, then puts the services on ``app.state`` for the dependencies
 (``get_uow``, ``current_device``, the routes). A missing or unsafe key file stops the startup.
-``/healthz`` = the process is alive; ``/readyz`` = keys loaded and the database answers (02 §9).
+``/healthz`` = the process is alive; ``/readyz`` = keys loaded and the database answers at the
+schema revision this code expects (02 §9).
 
 Run: ``uv run uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000`` with the ``OGK_*``
 variables set (see ``settings.py``) and the schema migrated by Alembic.
@@ -21,13 +22,12 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from ogk_core.domain.clock import Clock
-from sqlalchemy import text
 
 from ogk_server.api.problems import install_problem_handlers, problem
 from ogk_server.api.v1.agent import router as agent_router
 from ogk_server.auth.device_tokens import DeviceTokenService
 from ogk_server.infra.clock import SystemClock
-from ogk_server.infra.db import Database
+from ogk_server.infra.db import SCHEMA_REVISION, Database
 from ogk_server.infra.rate_limit import TokenBucketLimiter
 from ogk_server.settings import Settings, load_server_keys
 from ogk_server.web.routes import router as web_router
@@ -100,9 +100,10 @@ async def _readiness(request: Request) -> dict[str, str] | JSONResponse:
     if database is None or getattr(request.app.state, "tokens", None) is None:
         return problem(503, "not_ready")
     try:
-        async with database.engine.connect() as conn:
-            await conn.execute(text("SELECT 1"))
-    except Exception:  # any database failure means "not ready", whatever the driver raises
+        revision = await database.schema_revision()
+    except Exception:  # any database failure (no alembic_version table included) means "not ready"
+        return problem(503, "not_ready")
+    if revision != SCHEMA_REVISION:  # `alembic upgrade head` not run (or the code is older than the DB)
         return problem(503, "not_ready")
     return {"status": "ready"}
 

@@ -23,10 +23,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import Connection, event
+from sqlalchemy import Connection, event, text
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
 from ogk_server.infra.models import enable_sqlite_foreign_keys
+
+SCHEMA_REVISION = "793ccf94cc2f"
+"""Alembic head this code expects; ``/readyz`` compares it with ``alembic_version`` (a test keeps it in sync)."""
 
 _READ_ONLY = "ogk_read_only"  # execution option set on the engine behind ``read_sessions``
 
@@ -42,6 +45,11 @@ class Database:
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
         reader = self.engine.execution_options(**{_READ_ONLY: True})
         self.read_sessions = async_sessionmaker(reader, expire_on_commit=False)
+
+    async def schema_revision(self) -> str | None:
+        """The revision ``alembic upgrade`` last applied; raises if the database was never migrated."""
+        async with self.read_sessions() as session:
+            return (await session.execute(text("SELECT version_num FROM alembic_version"))).scalar_one_or_none()
 
     async def dispose(self) -> None:
         """Close every pooled connection (application shutdown)."""

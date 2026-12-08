@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 from ogk_server.infra.clock import FixedClock
-from ogk_server.infra.db import Database
+from ogk_server.infra.db import SCHEMA_REVISION, Database
 from ogk_server.infra.models import Base, Child, Device, Parent
 from sqlalchemy import text
 
@@ -32,6 +32,9 @@ async def db(tmp_path: Path) -> AsyncIterator[Database]:
     database = Database(f"sqlite+aiosqlite:///{tmp_path / 'ogk.db'}")
     async with database.engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        # What `alembic upgrade head` leaves behind (tests/infra/test_migrations.py checks the real path).
+        await conn.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL PRIMARY KEY)"))
+        await conn.execute(text("INSERT INTO alembic_version VALUES (:rev)"), {"rev": SCHEMA_REVISION})
     yield database
     await database.dispose()
 
