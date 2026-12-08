@@ -1,4 +1,4 @@
-<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 8cce1fba80f9c62c5a530a2f0175c9407d33b0589a95455dbb7425b3e704171f — update this file whenever the source changes -->
+<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 5d80ecd31021adced89787ec93b094d21ca9b44244b2d86ff4b85c728f6fca48 — update this file whenever the source changes -->
 # 03 — Analysing the project from a Computer Networks perspective
 
 > This is the **main grading focus** ("systems and network programming techniques"). Each OGK feature is dissected along the layered model, with real byte counts and references to the lecture slides of **Kurose & Ross, *Computer Networking: A Top-Down Approach*, v9.0** in the form `[Ch-slide]`, e.g. `[2-76]` = Chapter 2, slide 76.
@@ -67,6 +67,8 @@ Slides `[1-72]`…`[1-76]` illustrate encapsulation like Matryoshka dolls: messa
 | Link | Ethernet II: 14 header + 4 FCS | 18 | Wi-Fi: ~24–30 MAC + 8 LLC/SNAP + 16 CCMP + 4 FCS ≈ 54 |
 | **Total** | | **≈ 375 (Ethernet) / ≈ 410 (Wi-Fi)** | "Useful payload" efficiency ≈ 250/375 ≈ **67%** |
 
+(Single-profile PC. On a PC shared by several children the heartbeat body grows by 42 B per profile in each direction, see §10.3.)
+
 **Comparison with HTTP/1.1 without keep-alive** (the naive approach with `requests.post()` every minute):
 
 | | HTTP/2 keep-alive (chosen) | HTTP/1.1 opening a new connection each time |
@@ -109,13 +111,15 @@ Requests/responses have a start line, headers and a body `[2-26]`…`[2-30]`. OG
 Slide `[2-48]` describes *conditional GET*: the client sends `If-Modified-Since`, the server returns `304` if nothing changed. OGK uses the stronger variant, **ETag**:
 
 ```http
-GET /api/v1/policy HTTP/2
+GET /api/v1/policy?child_id=0192aaa1-0000-7000-8000-00000000a001 HTTP/2
 authorization: Bearer eyJ…
-if-none-match: "c0ffee-v41"
+if-none-match: "0192aaa1-0000-7000-8000-00000000a001:v41"
 
 HTTP/2 304
-etag: "c0ffee-v41"
+etag: "0192aaa1-0000-7000-8000-00000000a001:v41"
 ```
+
+The `ETag` carries the child id because one PC can hold several children's policies (T-084): a bare `"v5"` of one child must never match another child's version 5.
 
 Combined with `policy_version` in the heartbeat, the agent almost **never downloads a policy unnecessarily** (policy ~2–8 KB).
 
@@ -371,6 +375,8 @@ domain_query  subject=vnexpress.net  ts=09:00  duration_sec=1260  (= number of m
 ```
 
 `duration_sec` here is an *estimate of active time* (the number of 1-minute intervals with queries) — its meaning is stated in `PRIVACY.md`. This reduces thousands of events per day to a few dozen.
+
+**On a PC shared by several children (T-084, proposal).** DNS runs at layer 7 over loopback, so the proxy sees a question, not the Windows user, and `Dnscache` (svchost) caches answers for the whole machine. OGK therefore applies the **active console profile's** rules to new queries (an immutable snapshot swapped, with the proxy cache cleared and the Windows resolver cache flushed, at every profile or rule change) and records `domain_query` only while a mapped child is active, the session is unlocked, the tray gate is open and input was seen in the last 300 s; reverse lookups, `SRV`/`TXT`, `*.arpa`, `*.local`, single-label names, NT6 names and already blocked names are not recorded. While the parent's account (or an unresolved identity) is on the console, queries are forwarded unfiltered and unrecorded. Limits we state openly: without a kernel callout driver a `domain_query` is an **approximation** (a service or a program left running by another user can be attributed to the active child); a flush does not clear a browser's own cache or an open HTTP/2 or QUIC connection; machine-wide firewall and browser DoH settings still apply to the parent's account. Per-process attribution (ETW, `GetExtendedUdpTable`) and per-user DNS (WFP `ALE_USER_ID`, NRPT) were evaluated and rejected: spec `docs/specs/T-084.md` D2.
 
 ## 6. Channel security — TLS 1.3 and certificate pinning
 
@@ -629,6 +635,18 @@ Nodal delay = processing + queuing + transmission + propagation `[1-47]`…`[1-4
 | **Total** | | **≈ 2.3 MB** (< 3 MB, goal G6) |
 
 To reduce further: raise the ping to 45 s if the router allows it, or open the WS only while someone is using the PC.
+
+**Several profiles on one PC (T-084, proposal).** A PC with one profile sends the heartbeat above unchanged. With several profiles the request adds `active_child_id` and `policy_versions` and the response adds `latest_policy_versions`; each extra profile costs 42 B in each direction. Measured on the example payloads of [02 §6.1](02_ARCHITECTURE.md) (compact JSON, 535 B of transport overhead per beat, 1 570 beats and 0.94 MB of other traffic a day, 24 h on Ethernet):
+
+| Profiles on the PC | Request | Response | Per beat | MB/day |
+|---|---|---|---|---|
+| 1 | 239 B | 111 B | 885 B | 2.33 |
+| 2 | 399 B | 221 B | 1.16 KB | 2.75 |
+| 3 | 441 B | 263 B | 1.24 KB | 2.89 |
+| 4 | 483 B | 305 B | 1.32 KB | 3.02 (above G6) |
+| 8 | 651 B | 473 B | 1.66 KB | 3.54 (above G6) |
+
+These are normal-operation figures (1 570 beats a day; the 535 B covers HTTP/2, TLS, TCP, IP, Ethernet framing and the ACK). At the fastest allowed beat (50 s, 1 728 a day) 3 profiles give 3.08 MB/day and 2 profiles 2.94 MB/day. So G6 holds up to 3 profiles per PC in normal operation (2 at the fastest beat); a larger limit needs the 45 s ping or a heartbeat that sends `policy_versions` only when it changed (spec `docs/specs/T-084.md` D9).
 
 ### 10.4 Child PC resources
 

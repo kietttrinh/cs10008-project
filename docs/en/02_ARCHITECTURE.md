@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: 5864391980bfdf8c48d47034a1f2fb924b6cc5b89f9553ce861cb07f07fc8ff2 — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: d62b4c21168e639238cd81cc3f3bef584e147c8e54a84e153b5a091a9b4aca81 — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -39,6 +39,8 @@ flowchart LR
 | Count time, decide to lock, block apps, DNS, sync with the server | **Service** (SYSTEM) | The child cannot kill it (not an Admin) |
 | Show the clock, toasts, reason windows, the "ask for time" button, measure idle, call `LockWorkStation` | **Tray** (user rights) | Only a process in the user session can do this |
 | The child kills the tray? | The service detects the lost pipe connection → restarts the tray with `CreateProcessAsUser` (token from `WTSQueryUserToken`) → 3 failures → `SUSPENDED_NO_UI` (NT1: no icon means no enforcement) and notifies the parent | Transparent, nothing "hidden" |
+
+**Several children on one PC (T-084, proposal).** The service is still one process per PC. It keeps a local mapping `Windows account (SID) → child profile` in `C:\ProgramData\OGK\profiles.json` (never sent to the server). The tray is one process **per interactive session**; the service accepts a tray only after it has derived the tray's session from the operating system (`GetNamedPipeClientProcessId` → `ProcessIdToSessionId`), never from a number the tray reports. When an account with no mapping is active (the parent's Administrator account) the service neither counts nor filters, and does not require a tray. One child can also use several PCs: the relation child ↔ PC is many-to-many (§5).
 
 ## 2. Technology choices (keep, replace, rationale)
 
@@ -239,13 +241,17 @@ class Module(ABC):
 
 | Module | Subscribe | Publish |
 |--------|-----------|---------|
-| `PolicyEngine` | `PolicyReceived` | `PolicyActivated`, `PolicyRejected` |
-| `ScreenTimeMeter` | `UserInput`, `SessionChanged`, `PowerEvent`, `CommandReceived`, `PolicyActivated` | `QuotaWarning`, `LockRequested` |
-| `AppGuard` | `PolicyActivated`, `BudgetsChanged`, `BudgetExhausted`, `ForegroundReported`, `TrayConnected` (+ process starts from the `ProcessMonitor` port) | `AppBlocked` |
-| `DnsGuard` | `PolicyActivated` | `BlockedDomain`, `DomainSeen` |
+| `ProfileResolver` (T-084) | `SessionChanged`, `PowerEvent` | `ActiveProfileChanged(child_id \| None)` |
+| `PolicyEngine` | `PolicyReceived`, `ActiveProfileChanged` (activates that child's verified cached policy; no network traffic needed) | `PolicyActivated` (only for the active child), `PolicyRejected` |
+| `ScreenTimeMeter` | `UserInput`, `SessionChanged`, `PowerEvent`, `CommandReceived`, `PolicyActivated`, `ActiveProfileChanged` | `QuotaWarning`, `LockRequested` |
+| `AppGuard` | `PolicyActivated`, `BudgetsChanged`, `BudgetExhausted`, `ForegroundReported`, `TrayConnected`, `ActiveProfileChanged` (+ process starts from the `ProcessMonitor` port) | `AppBlocked` |
+| `DnsGuard` | `PolicyActivated`, `BudgetsChanged`, `ActiveProfileChanged` | `BlockedDomain`, `DomainSeen` |
+| `RuleChangeRecorder` (T-075) | `PolicyActivated`, `CommandReceived` | — (writes the rule-change log of the policy's child) |
 | `SyncClient` | `UsageEvent` (→ outbox) | `PolicyReceived`, `CommandReceived` |
 | `CommandChannel` (WS) | — | `CommandReceived` |
 | `TrayBridge` (IPC) | `QuotaWarning`, `Blocked*`, `LockRequested` | `UserInput`, `ChildRequest` |
+
+**Per-child state (T-084).** `PolicyEngine` keeps one slot per child (verifier, cached envelope, rollback floor, active policy): verification, the cache file and the anti-rollback floor are per child, so An at v10 and Minh at v2 coexist, and a policy is activated (published) only when its child is the active one. `ScreenTimeMeter` keeps one meter and one set of category budgets per child; on leaving a child it checkpoints the counters and cancels that child's grace timer. `RuleChangeRecorder` keeps one log and one snapshot per child. Events are tagged with the `child_id` captured at the moment they are produced. `TrayLost` carries the session id of the tray and `EnforcementGate` tracks the set of connected tray sessions, so the tray of a background session closing does not stop enforcement for the active one.
 
 `ScreenTimeMeter` does not publish `UsageEvent`. Lock episodes are turned into `locked` usage events by the outbox recorder (T-014). `AppGuard` does not publish `UsageEvent` either: the `blocked_app` usage event is produced from `AppBlocked` by the same recorder (T-014, WP-E).
 
@@ -266,6 +272,8 @@ class DnsFilter(ABC):
 
 Adding a filter (e.g. "homework time: education domains only") = writing 1 `HomeworkFilter` class and registering it in the pipeline through configuration — the **Open/Closed Principle**.
 
+**Profile snapshot and pass-through on a shared PC (T-084).** The proxy, the adapter DNS and the Windows DNS cache are machine-wide, so the proxy cannot tell which user asked. `DnsGuard` therefore reads one **immutable snapshot** per query (`child_id`, `policy_id`, rules, SafeSearch mode, `filtering_enabled`, `reporting_enabled`) that follows the **active console profile**. On every profile or rule change the snapshot is replaced atomically, the proxy cache is cleared (its generation also guards the reply, not only the cache write: if the generation changed while the upstream answered, the answer is not cached and the client gets `SERVFAIL` so a UDP or TCP client retries under the new snapshot) and the Windows resolver cache is flushed (`SystemDnsConfigurator.flush()`). In **pass-through** (parent account, unresolved identity, `SUSPENDED_NO_UI`) only validation and plain forwarding run: no policy filter, no SafeSearch rewrite, no DoH canary, no events; the listeners never stop. Machine-wide settings (adapter DNS, firewall rules, browser DoH policy) do not change at a switch, so for the parent the browser still shows "managed" and direct DNS tools such as `nslookup … 8.8.8.8` stay blocked. Limits (stated in the report): a service, an updater or a background session is judged by the active child's rules; a browser may keep an earlier address or an open HTTP/2 or QUIC connection (application caches are not flushed); DNS alone cannot show who visited a site, so DNS reports on a shared PC are an approximation. Details: spec `docs/specs/T-084.md` D2.
+
 ### 4.5 Other patterns and where they are used
 
 | Pattern | Where | Benefit |
@@ -281,7 +289,7 @@ Adding a filter (e.g. "homework time: education domains only") = writing 1 `Home
 | **Observer (i18n)** | `Translator.on_change` → `retranslate()` of every tray window; HTMX swap on the dashboard | Switch language at runtime without restarting (F6.2) |
 | **Dependency Injection** | `main.py` composition root (manual or `svcs`) | Every dependency passed through the constructor → easy to mock |
 
-`agent.db` (SQLite WAL) holds only the event outbox (T-014). Counters, status and the policy cache live in small JSON files written by atomic replace (`state.json`, `status.json`, the policy cache file).
+`agent.db` (SQLite WAL) holds only the event outbox (T-014). Counters, status and the policy cache live in small JSON files written by atomic replace (`state.json`, `status.json`, the policy cache file; per child since T-084: `policies/<child_id>.json` + `.floor`, a `state.json` entry per child, `rule_changes/<child_id>.jsonl`).
 
 ### 4.6 Important ports (interfaces)
 
@@ -309,11 +317,14 @@ class SessionController(Protocol):  # implemented by the tray
 class SystemDnsConfigurator(Protocol):
     def point_all_adapters_to_loopback(self) -> None: ...  # IPv4 127.0.0.1 + IPv6 ::1
     def restore(self) -> None: ...  # on uninstall
+    def flush(self) -> None: ...  # clear the Windows DNS client cache (also on every profile switch, T-084); raises on failure, DnsGuard logs and retries
 
 
 class SecretStore(Protocol):  # DPAPI (agent) / env (server)
     def get(self, key: str) -> bytes: ...
 ```
+
+`SessionInfo` (`platform/session_signals.py`, Windows adapter `WtsSessionInfo`, fake in `platform/fake/`) is the port the gate and the profile resolver read. T-084 extends it instead of adding a parallel port: `active_console_sid()` (`WTSGetActiveConsoleSessionId` → `WTSQueryUserToken` → `GetTokenInformation(TokenUser)`; the result is a SID string, or "unresolved" for no console session `0xFFFFFFFF`, a failed lookup, or a session in transition; the adapter never reads `profiles.json` — the pure-Python `ProfileResolver` turns a SID into a mapped child or a "confirmed unmapped" account) and `user_session_count()` (to log the non-personal warning `concurrent_user_sessions_detected`).
 
 `create_time` is the defence against PID reuse: Windows hands a finished process's PID to a new process, so a process is ended only if the PID still has the creation time that was evaluated. `SystemPathGuard` protects an image under `%SystemRoot%` only when a trusted account (SYSTEM, Administrators, TrustedInstaller) owns the file, read through the `FileOwnerReader` port; a copy made by the child in a writable folder such as `C:\Windows\Temp` is owned by the child, so it is not immortal, and an unreadable owner keeps the image protected (fail closed).
 
@@ -322,13 +333,16 @@ class SecretStore(Protocol):  # DPAPI (agent) / env (server)
 ```mermaid
 erDiagram
   PARENT ||--o{ CHILD : "has"
-  CHILD ||--o{ DEVICE : "uses"
+  PARENT ||--o{ DEVICE : "owns"
+  CHILD ||--o{ DEVICE_PROFILE : "uses"
+  DEVICE ||--o{ DEVICE_PROFILE : "serves"
   CHILD ||--o{ POLICY : "applies"
   DEVICE ||--o{ USAGE_EVENT : "sends"
   CHILD ||--o{ CHILD_REQUEST : "sends"
   DEVICE ||--o{ CHILD_REQUEST : "relays"
   CHILD ||--o{ ENROLL_CODE : "pairs"
   DEVICE ||--o{ COMMAND : "receives"
+  CHILD ||--o{ COMMAND : "targets"
   PARENT ||--o{ COMMAND : "sends"
   PARENT ||--o{ AUDIT_LOG : "performs"
   PARENT ||--o{ SESSION : "logs in"
@@ -356,12 +370,17 @@ erDiagram
   }
   DEVICE {
     uuid id PK
-    uuid child_id FK
+    uuid parent_id FK "owner (T-084; replaces child_id)"
     text fingerprint_hash
     bytes agent_pubkey
     text hostname_enc
     ts last_seen
     text status "active|revoked"
+  }
+  DEVICE_PROFILE {
+    uuid device_id PK "FK"
+    uuid child_id PK "FK"
+    ts created_at
   }
   ENROLL_CODE {
     text code_hash PK "SHA-256"
@@ -406,6 +425,7 @@ erDiagram
   COMMAND {
     uuid id PK
     uuid device_id FK
+    uuid child_id FK "inside the signed body (T-084)"
     text kind
     json args
     uuid created_by FK "issuer (NT4)"
@@ -452,14 +472,16 @@ erDiagram
 Design notes:
 
 - **`usage_event.eid`** is the idempotency key (UUIDv7 generated by the agent, time-ordered) with `UNIQUE` → `INSERT … ON CONFLICT DO NOTHING`. It is transport metadata, not personal data — explained in `PRIVACY.md`.
-- **`child_request.eid`** is also generated by the agent (UUIDv7): if a flaky network makes the agent resend `POST /requests`, the primary key collides → no second request is created. `device_id` tells which device receives the `add_minutes` command when the parent approves; `child_id`/`device_id` come from the access token, never from the body.
+- **`child_request.eid`** is also generated by the agent (UUIDv7): if a flaky network makes the agent resend `POST /requests`, the primary key collides → no second request is created. `device_id` tells which device receives the `add_minutes` command when the parent approves; `device_id` comes from the access token, never from the body, and `child_id` must belong to `device_profile` of that device (T-084), otherwise the request is rejected.
 - **Time:** every timestamp column is stored in UTC (type `UTCDateTime`: SQLite stores no time zone, so writes are always converted to UTC, reads always carry `tzinfo=UTC`, and naive datetimes are rejected).
 - **Tables beyond the original diagram:** `enroll_code` (pairing code, stored only as a hash, valid 10 minutes, single use — §7.1) and `policy.kid` (signing key id, so the agent picks the right key during key rotation).
 - **Who set the rule / who sent the command (NT4):** `command.created_by` records the issuer (NULL = system, or the account was deleted). The child only ever sees the **display name** the parent chose (`parent.account_name_enc`, e.g. "Mẹ", AES-GCM encrypted like `child.display_name_enc`) — never the email or the id. That name is also the source of `set_by.display` in the policy (§6.2).
 - **Indexes:** `usage_event(child_id, ts)`, `daily_rollup(child_id, day)`; the dashboard reads from `daily_rollup` (precomputed every 5 minutes) → fast and cheap.
 - **Append-only audit + hash chain:** `hash = SHA256(prev_hash || canonical(row))` — modifying one row in the middle breaks the chain → detected (Integrity).
 - **Retention:** `DELETE FROM usage_event WHERE ts < now() - 90 days` runs every hour in batches of 5 000 rows (does not lock the DB for long); `daily_rollup` is also kept 90 days.
-- **Deletion on request:** a transaction deletes every table by `child_id` + creates a `COMMAND(kind=purge)` for every device of the child.
+- **Many-to-many child ↔ device (T-084).** One child can use several PCs and one PC can serve several children (`device_profile`). A device is owned by a parent (`device.parent_id`), so deleting a child removes that child's binding and data, never the shared PC or a sibling's data. Rule (repository, optionally a composite FK): `child.parent_id = device.parent_id`; at most a fixed number of profiles per device (spec T-084 D9; the heartbeat grows with it). The mapping *Windows account → child* is **not** in this model: it exists only on the PC. The `child-view` actor becomes `Actor(role="child-view", device_id, allowed_child_ids)`, so a child's tray never reads a sibling's report.
+- **`command.child_id`** is part of the signed body. `purge` has a long validity (30 days) or is re-signed on delivery, so an offline PC still receives it; deleting the child deletes its pending commands (an offline PC then notices the removal from the heartbeat).
+- **Deletion on request:** a transaction deletes the child's history tables (usage events, requests, rollups) by `child_id` + creates a `COMMAND(kind=purge, child_id)` for every device that has a `device_profile` for the child. The child, its signed policy and the binding stay. Four outcomes stay distinct: delete the child, delete a device, unbind, clear history (spec T-084 D5).
 
 ## 6. API contract (v1)
 
@@ -470,16 +492,19 @@ Prefix `/api/v1`. Errors follow **RFC 9457 Problem Details** (`application/probl
 | POST | `/auth/login` | Parent | Log in (+TOTP) → set session cookie | 200 / 401 / 423 (locked) / 429 |
 | POST | `/auth/logout` | Parent | Destroy the session server-side | 204 |
 | POST | `/enroll-codes` | Parent | Create an 8-character code (Crockford Base32), valid 10 minutes | 201 |
-| POST | `/enroll` | Agent | Exchange the code for `device_id` + tokens + the policy-signing public key (`server_pubkey`, `kid`) + `server_time` | 201 / 404 (unknown code) / 409 (already used) / 410 (expired) / 422 / 429 (5/min/IP, `Retry-After`) |
+| POST | `/enroll` | Agent | Exchange the code for `device_id` + tokens + the policy-signing public key (`server_pubkey`, `kid`) + `server_time`; creates the device (owner = the code's parent) and its first `device_profile` | 201 / 404 (unknown code) / 409 (already used) / 410 (expired) / 422 / 429 (5/min/IP, `Retry-After`) |
+| POST | `/children` | Parent + CSRF | Create a child profile `{display_name, birth_year}` → `child_id`, age preset and a signed policy v1; `parent_id` comes from the session (T-084, with T-050) | 201 / 422 |
+| POST | `/devices/{did}/profiles` | Agent (device Bearer) | Bind another child to this PC (`{did}` must be the authenticated device, else 404 and the code stays unused) with a single-use code (same parent, within the per-device cap) → `{child_id}`; the policy is fetched afterwards with `GET /policy?child_id=` (T-084) | 201 / 200 (already bound) / 401 / 404 (unknown code or other family) / 409 / 410 / 422 / 429 |
+| DELETE | `/devices/{did}/profiles/{cid}` | Parent + CSRF | Unbind the child from the PC; queues `purge(cid)` for that PC (T-084) | 204 |
 | POST | `/token/refresh` | Agent | Rotate the refresh token (reuse detected → revoke the whole family + the device); every token failure = 401 `invalid_refresh` | 200 / 401 / 422 |
-| POST | `/heartbeat` | Agent | Status + `policy_version` → `latest_version`, `pending_commands`, `server_time` | 200 |
-| GET | `/policy` | Agent | Signed policy; supports `If-None-Match` | 200 / 304 |
+| POST | `/heartbeat` | Agent | Status + `policy_version` → `latest_version`, `pending_commands`, `server_time`. With several bound profiles it also carries `active_child_id` and `policy_versions` and the response `latest_policy_versions` (T-084, §6.1) | 200 |
+| GET | `/policy?child_id=<cid>` | Agent | Signed policy of one child; supports `If-None-Match` (`ETag: "<child_id>:v<n>"`). `child_id` may be omitted only when exactly one child is bound; several bound and none given → 400 `child_id_required` | 200 / 304 / 400 / 404 |
 | POST | `/events:batch` | Agent | ≤ 500 events, gzip; returns the list of accepted `eid`s | 200 / 413 / 422 |
 | POST | `/commands/{id}/ack` | Agent | Confirm execution | 204 |
 | POST | `/requests` | Agent (on behalf of the child) | Ask for time / report a wrong block | 201 |
 | GET | `/children/{cid}/report?range=week` | Parent, child-view | Report (ownership checked) | 200 / 404 (not 403 — avoids revealing existence) |
 | PUT | `/children/{cid}/policy` | Parent | Edit → server bumps the version, signs, audits, pushes WS `refresh_policy` | 200 |
-| POST | `/devices/{did}/commands` | Parent | Urgent command | 202 |
+| POST | `/devices/{did}/commands` | Parent | Urgent command; the body names a `child_id` that must be bound to the device (T-084) | 202 |
 | GET | `/children/{cid}/audit` | Parent, child-view | Rule change log | 200 |
 | DELETE | `/children/{cid}/data` | Parent | Delete all of the child's data | 202 |
 | WS | `/ws/agent` | Agent | Urgent command channel (auth with the access token in the subprotocol/header) | 101 |
@@ -510,15 +535,33 @@ Prefix `/api/v1`. Errors follow **RFC 9457 Problem Details** (`application/probl
  "pending_commands": [], "next_heartbeat_sec": 60}
 ```
 
-**Command (pushed over WS, signed):**
+**Heartbeat with several bound profiles (T-084).** A device with one profile sends exactly the payload above. With several, the request adds two fields (≈ 400 bytes for two profiles) and the response one:
 
 ```json
-{"cmd_id": "0192f0d1-…", "kind": "add_minutes", "args": {"minutes": 15},
- "device_id": "0192f0c4-…", "issued_at": "2026-10-27T09:16:10Z",
- "not_after": "2026-10-27T09:21:10Z", "sig": "base64(Ed25519)"}
+{"device_id": "0192f0c4-…", "policy_version": 41,
+ "active_child_id": "0192aaa1-0000-7000-8000-00000000a001",
+ "policy_versions": {"0192aaa1-0000-7000-8000-00000000a001": 41, "0192bbb2-0000-7000-8000-00000000b002": 7},
+ "state": "ACTIVE", "used_today_sec": 3120, "…": "…"}
 ```
 
-The agent checks: valid signature, its own `device_id`, `not_after` not passed (anti-replay), `cmd_id` not yet executed (idempotent) → execute → `POST /commands/{id}/ack`.
+```json
+{"server_time": "2026-10-27T09:15:02Z", "latest_policy_version": 42,
+ "latest_policy_versions": {"0192aaa1-…": 42, "0192bbb2-…": 7},
+ "pending_commands": [], "next_heartbeat_sec": 60}
+```
+
+`policy_version` / `latest_policy_version` keep meaning "the active child's version" and are `0` when no mapped child is active. `state`, `used_today_sec` and `budget_used` refer to `active_child_id`. `latest_policy_versions` is also the authoritative list of bound profiles: an unbinding is noticed when a child disappears from it. A PC that has ever had a second profile keeps sending the map, even with one or zero profiles left, and the server then always answers with the map (also when it has one or no entry); the agent reconciles its local files and mappings with it before enforcing or uploading, so a PC that was offline during a deletion still learns it. Each extra profile adds 84 bytes per beat (see `03 §10.3`); no field carries usage of other PCs, the quota is counted per PC.
+
+**Command (pushed over WS, signed envelope):**
+
+```json
+{"body": {"cmd_id": "0192f0d1-…", "kind": "add_minutes", "args": {"minutes": 15},
+          "device_id": "0192f0c4-…", "child_id": "0192aaa1-…", "actor_display": "Mẹ",
+          "issued_at": "2026-10-27T09:16:10Z", "not_after": "2026-10-27T09:21:10Z"},
+ "alg": "Ed25519", "kid": "srv-2026-10", "sig": "base64(sign(JCS(body)))"}
+```
+
+The agent checks: valid signature, its own `device_id`, a `child_id` that is bound to this PC (T-084), `not_after` not passed (anti-replay), `cmd_id` not yet executed (idempotent) → execute for that child → `POST /commands/{id}/ack`.
 
 ### 6.2 Signed policy format
 
@@ -545,6 +588,7 @@ The agent checks: valid signature, its own `device_id`, `not_after` not passed (
 
 - **JCS (RFC 8785)** canonicalizes the JSON before signing → same content = same bytes, regardless of key order/whitespace.
 - The agent rejects it if: the signature is wrong, `kid` is not in the pinned key set, `version ≤ current_version` (anti-**rollback**), or `child_id` differs.
+- **One policy per child (T-084).** The policy belongs to one child and is the same signed document on every PC that child uses; quota, schedule, budgets, apps and domains are therefore set once per child profile. The agent keeps `version` and the rollback floor **per child** and rejects a policy whose `child_id` is not bound to this PC. The body format is unchanged (`schema_version` stays 1).
 - **The 7×48 schedule = 336 bits = 42 bytes** — small, compared with bit operations, only 56 characters in base64.
 
 ## 7. Protocol flows (mandatory specification in the report)
@@ -554,6 +598,11 @@ The agent checks: valid signature, its own `device_id`, `not_after` not passed (
 1. The parent creates a code: the server generates 40 random bits (`secrets`) → 8 Crockford Base32 characters (no 0/O, 1/I confusion), stores the **hash** of the code, valid 10 minutes, single use.
 2. Agent on first run: generates the device's Ed25519 key pair (private key protected by DPAPI machine scope), sends `{code, fingerprint_hash, agent_pubkey}`. Fingerprint = `SHA256(MachineGuid || install_salt)` — the raw MAC/serial is never sent (NT2).
 3. Server: looks the code up by `SHA256(code)` (the plain code is never compared, so response times reveal nothing about it — this meets the "constant-time comparison" requirement, see spec T-011 §5), rate limit 5/minute/IP, creates the `device` (reinstall on the same machine → the old device is revoked, whichever family it belongs to: rare and accepted, see spec T-011 §8), returns `device_id`, `child_id`, `access` (15 minutes), `refresh` (30 days, rotating), the **policy-signing** public key + `kid` (pinned by the agent), and `server_time`. The policy is fetched right after with `GET /policy`. Records the audit entry `consent_recorded` (the consenting actor is the child's parent; who issued the code is recorded only from T-050). Every error is problem+json with a stable `code` (`enroll_code_not_found` / `enroll_code_used` / `enroll_code_expired` / `rate_limited`).
+4. **Choose the Windows account (T-084, local only).** A local wizard on the PC (Administrator) lists the PC's **non-administrator Windows accounts** and the parent picks the child's account; the agent stores `SID → child_id` in `profiles.json`. Nothing about the account is sent to the server.
+5. **Another child on the same PC (T-084):** the parent creates a code for that child; on the PC the wizard "Add a child profile" (Administrator) picks the account and takes the code; the agent calls `POST /devices/{did}/profiles {code}` with its device token. The server looks the code up by hash, checks that the child and the device belong to the same parent, inserts the `device_profile`, audits `consent_recorded` + `profile_bound` and returns `201 {child_id}`; the policy is then fetched with `GET /policy?child_id=`. Binding the same pair again is idempotent (a recreated Windows account has a new SID and is re-mapped with a fresh code).
+6. **The same child on another PC (T-084):** a new code for the same child and a normal `/enroll` on the other PC.
+
+Only `{code}`, `{child_id}` and the signed policy cross the network; no Windows account name or SID is ever sent. Reinstalling on a machine that is already paired revokes the old device as in step 3, and the other children bound to it must be added again (spec T-084 D10).
 
 ### 7.2 60 s heartbeat and policy sync
 
@@ -565,7 +614,7 @@ sequenceDiagram
     A->>S: POST /heartbeat {policy_version: 41, …}
     S-->>A: {latest_policy_version: 42, pending_commands: [...], server_time}
     alt version mismatch
-      A->>S: GET /policy  (If-None-Match: "v41")
+      A->>S: GET /policy?child_id=An  (If-None-Match: "An:v41")
       S-->>A: 200 policy v42 (signed)
       A->>A: verify → activate → publish PolicyActivated
     end
@@ -577,11 +626,15 @@ sequenceDiagram
   end
 ```
 
+With several profiles the heartbeat carries `policy_versions` and the response `latest_policy_versions` (§6.1); the agent fetches the policy of every child whose version differs. A policy for a child that is not active is verified and stored silently and is activated only when that child becomes active.
+
 The nominal period is "60 s" but in practice it is **55 ± 5 s** so that the worst-case delay is still ≤ 60 s (F4.2). *Jitter* keeps many devices from sending at the same time (avoids the "thundering herd" — related to congestion, slide 3-108).
 
 ### 7.3 Urgent commands over WebSocket (≤ 5 s)
 
 The agent **actively** opens a WSS connection to the server and keeps it open (the server cannot initiate a connection to the child's PC because it sits behind NAT — see the analysis in [`03 §6`](03_NETWORK_ANALYSIS.md)). A 25 s ping keeps the NAT mapping alive. On disconnect → reconnect with exponential backoff and jitter (1, 2, 4, … up to 30 s), while the heartbeat drops to 10 s until the WS is back up → commands still arrive within an acceptable time.
+
+**Commands are routed by child (T-084).** `lock` acts only if that child is the active one (otherwise the agent acknowledges it as not applicable); `unlock` and `add_minutes` act on that child's ledger even if another child is logged in; `refresh_policy` updates only that child's cache; `purge` (clear history) deletes only that child's outbox rows and local rollup cache; the binding, signed policy, rollback floor, today's quota counters and rule-change log stay. Removing a child from the PC happens by reconciliation with `latest_policy_versions`, not by this command.
 
 ### 7.4 Offline mode and batch sync
 
@@ -591,7 +644,35 @@ The agent **actively** opens a WSS connection to the server and keeps it open (t
 
 ### 7.5 Data deletion
 
-`DELETE /children/{cid}/data` → the server deletes in 1 transaction, records an audit entry (the audit contains no usage data), creates a `purge` command for each device → the agent clears the outbox + local rollup cache → ack. Offline devices receive the command at the next heartbeat.
+`DELETE /children/{cid}/data` → the server deletes in 1 transaction, records an audit entry (the audit contains no usage data), creates a `purge` command (with the child's id) for each device that has a `device_profile` for the child → the agent clears **that child's** outbox rows and local rollup cache (the binding, signed policy, rollback floor, today's counters and rule-change log stay) → ack. Offline devices receive the command at the next heartbeat. Events still waiting in an old outbox must not recreate the data, so ingest is closed per (device, child) until that device acknowledges the purge; one offline PC never blocks the others (spec T-084 D5).
+
+### 7.6 Active profile on a shared PC (T-084, proposal)
+
+```mermaid
+sequenceDiagram
+  participant W as Windows (WTS)
+  participant R as ProfileResolver
+  participant B as EventBus
+  participant D as PolicyEngine / ScreenTimeMeter / AppGuard / DnsGuard
+  W->>R: logon / logoff / lock / unlock / console connect / disconnect / resume
+  R->>R: console session → WTSQueryUserToken → TokenUser SID → profiles.json
+  alt mapped child
+    R->>B: ActiveProfileChanged(An)
+  else parent account (confirmed unmapped) or unresolved
+    R->>B: ActiveProfileChanged(None)
+  end
+  B->>D: checkpoint the old child, load the new child's policy and counters,<br/>swap the DNS snapshot, clear and flush caches
+```
+
+| Event | Action |
+|---|---|
+| logon / console connect | resolve → `ActiveProfileChanged`; load that child's policy and counters; flush DNS caches |
+| lock | pause counting, keep the binding |
+| disconnect / logoff | checkpoint and pause that child's meter; cancel its grace timer |
+| startup / resume | reconcile console session, lock state, SID and mapping before enforcing |
+| unresolved (no console, token lookup failed) | pass-through, visible suspended state, retry |
+
+The installer sets `HideFastUserSwitching=1` (disclosed, previous value restored on uninstall) so normally only one user session exists. It is a usability guardrail, not a security boundary (it may be ignored on Windows Home, and `tsdiscon`, RDP or an already open session still allow a second session); when the agent sees more than one user session it logs the non-personal warning `concurrent_user_sessions_detected`. Everything in this section is a proposal until spec T-084 is approved.
 
 ## 8. Extension guide (for future developers)
 
