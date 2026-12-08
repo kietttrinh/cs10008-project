@@ -226,10 +226,25 @@ def test_f4_5_rate_limit_dependencies_run_on_the_event_loop() -> None:
     assert inspect.iscoroutinefunction(client_ip)
 
 
-@pytest.mark.parametrize("path", ["/docs", "/openapi.json"])
-async def test_api_docs_are_off_in_production(settings: Settings, monkeypatch: pytest.MonkeyPatch, path: str) -> None:
-    """05 §3.1: no route/schema listing of the unauthenticated agent API for anyone in prod."""
-    monkeypatch.setenv("OGK_ENV", "prod")
+@pytest.mark.parametrize("env", [None, "", "prod", "production", "staging", "DEV"])
+@pytest.mark.parametrize("path", ["/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect"])
+async def test_api_docs_are_off_unless_ogk_env_is_dev(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch, path: str, env: str | None
+) -> None:
+    """05 §3.1: no route/schema listing of the agent API by default; a forgotten OGK_ENV must not open it."""
+    if env is None:
+        monkeypatch.delenv("OGK_ENV", raising=False)
+    else:
+        monkeypatch.setenv("OGK_ENV", env)
     assert (await _get(create_app(settings), path)).status_code == 404
-    monkeypatch.delenv("OGK_ENV")
-    assert (await _get(create_app(settings), path)).status_code == 200
+
+
+async def test_api_schema_only_in_dev_and_no_swagger_page(settings: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Swagger UI / ReDoc load scripts and fonts from a public CDN (forbidden list #3): never served."""
+    monkeypatch.setenv("OGK_ENV", "dev")
+    app = create_app(settings)
+    assert (await _get(app, "/openapi.json")).status_code == 200
+    for page in ("/docs", "/redoc"):
+        response = await _get(app, page)
+        assert response.status_code == 404
+        assert "cdn" not in response.text.lower() and "https://" not in response.text

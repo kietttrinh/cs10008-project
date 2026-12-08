@@ -40,14 +40,16 @@ Lifespan = Callable[[FastAPI], AbstractAsyncContextManager[None]]
 def create_app(settings: Settings | None = None, *, clock: Clock | None = None) -> FastAPI:
     """``settings``/``clock`` are for tests; by default ``Settings()`` and the system clock at startup.
 
-    ``OGK_ENV=prod`` turns off ``/docs`` and ``/openapi.json`` (05 §3.1): no public map of the API.
+    No public map of the API (05 §3.1): ``/openapi.json`` exists only with ``OGK_ENV=dev`` exactly,
+    so a server started without ``OGK_ENV`` is closed. ``/docs`` and ``/redoc`` are never served:
+    FastAPI's pages load Swagger UI / ReDoc from a public CDN (forbidden list #3).
     """
-    prod = os.environ.get("OGK_ENV") == "prod"
+    dev = os.environ.get("OGK_ENV") == "dev"
     app = FastAPI(
         title="OGK server",
-        docs_url=None if prod else "/docs",
-        redoc_url=None if prod else "/redoc",
-        openapi_url=None if prod else "/openapi.json",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url="/openapi.json" if dev else None,
         lifespan=_lifespan(settings, clock),
     )
     install_problem_handlers(app)
