@@ -319,4 +319,4 @@ class TokenRefreshRequest(BaseModel):
     refresh_token: str = Field(pattern=REFRESH_PATTERN, repr=False)
 
 
-# TODO(T-012): Ack, PolicyBody (schema_version), CommandBody
+# TODO(T-044): CommandBody, CommandArgs, COMMAND_KINDS, CommandAck (spec T-012 §1: moved from T-012)
