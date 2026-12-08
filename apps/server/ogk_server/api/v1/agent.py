@@ -36,7 +36,7 @@ from ogk_server.application.heartbeat import HeartbeatError, RecordHeartbeat
 from ogk_server.application.policy_sync import GetLatestPolicy, PolicyNotModified
 from ogk_server.application.ports import DeviceRecord, UnitOfWork
 from ogk_server.application.tokens import RefreshDeviceTokens
-from ogk_server.auth.deps import current_device
+from ogk_server.auth.deps import current_device, verified_device_id
 from ogk_server.infra.rate_limit import TokenBucketLimiter
 from ogk_server.infra.uow import get_read_uow, get_uow
 
@@ -127,26 +127,29 @@ async def refresh_tokens(
     return await use_case(body.refresh_token, ip)
 
 
-async def heartbeat_device(request: Request, device: DeviceRecord = Depends(current_device)) -> DeviceRecord:  # noqa: B008
-    """The authenticated device, rate-limited per device: bucket of 12/min, burst 6 (spec T-012 §8 Q4).
+async def heartbeat_rate_limit(request: Request) -> None:
+    """12/min per device, burst 6 (spec T-012 §8 Q4), checked before FastAPI reads the body.
 
-    Keyed by device, not IP: a school NAT puts many PCs behind one address. Runs before the body is
-    validated, so invalid heartbeats count too; an unauthenticated request never reaches a bucket.
+    The token is verified first (signature and expiry, no database): an unauthenticated request gets
+    401 without its body being parsed and never reaches a bucket (review T-012 sec #2). Keyed by
+    device, not IP: a school NAT puts many PCs behind one address. Malformed bodies count too.
     """
-    wait = request.app.state.heartbeat_limiter.acquire(str(device.id))
+    wait = request.app.state.heartbeat_limiter.acquire(str(verified_device_id(request)))
     if wait:
         raise RateLimited(retry_after=wait)
-    return device
 
 
 def get_record_heartbeat(request: Request, uow: UnitOfWork = Depends(get_uow)) -> RecordHeartbeat:  # noqa: B008
     return RecordHeartbeat(uow, request.app.state.clock)
 
 
-@router.post("/heartbeat", response_model=HeartbeatResponse, response_model_exclude_unset=True)
+heartbeat_router = APIRouter(route_class=_limited_before_the_body(heartbeat_rate_limit))
+
+
+@heartbeat_router.post("/heartbeat", response_model=HeartbeatResponse, response_model_exclude_unset=True)
 async def heartbeat(
     body: Heartbeat,
-    device: DeviceRecord = Depends(heartbeat_device),  # noqa: B008
+    device: DeviceRecord = Depends(current_device),  # noqa: B008
     use_case: RecordHeartbeat = Depends(get_record_heartbeat),  # noqa: B008
 ) -> HeartbeatResponse:
     """Check-in about once a minute: 200 + server time and latest policy version; 401/403/422/429.
@@ -204,3 +207,4 @@ async def policy(
 
 router.include_router(enroll_router)
 router.include_router(refresh_router)
+router.include_router(heartbeat_router)

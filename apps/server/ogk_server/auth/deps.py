@@ -13,8 +13,11 @@ Owner: SV-Server · Task: T-011, T-012
 
 from __future__ import annotations
 
+import uuid
+
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.security.utils import get_authorization_scheme_param
 
 from ogk_server.application.ports import DeviceRecord, UnitOfWork
 from ogk_server.auth.device_cache import DeviceStatusCache
@@ -30,6 +33,22 @@ def _unauthorized() -> HTTPException:
         detail="invalid_token",
         headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},  # RFC 6750 §3
     )
+
+
+def verified_device_id(request: Request) -> uuid.UUID:
+    """The device id of a valid Bearer access token: signature and expiry only, no database.
+
+    For checks that must run before the body is read (``POST /heartbeat``'s bucket). It does not
+    say the device is still active: the route still depends on ``current_device``.
+    """
+    scheme, token = get_authorization_scheme_param(request.headers.get("Authorization"))
+    if scheme.lower() != "bearer" or not token:
+        raise _unauthorized()
+    tokens: DeviceTokenService = request.app.state.tokens
+    try:
+        return tokens.verify_access(token)
+    except InvalidAccessToken:
+        raise _unauthorized() from None
 
 
 async def current_device(

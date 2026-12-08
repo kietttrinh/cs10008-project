@@ -239,6 +239,25 @@ async def test_f4_6_invalid_heartbeats_count_towards_the_limit(app: FastAPI, cal
     assert (await _beat(call, app, family.device_id)).status_code == 429
 
 
+async def test_f4_6_malformed_json_counts_towards_the_limit(app: FastAPI, call: Call, family: Family) -> None:
+    """The token is checked and the bucket used before the body is read (review T-012 sec #2)."""
+    garbage = {"content": "{not json", "headers": _bearer(app, family.device_id) | {"content-type": "application/json"}}
+    for _ in range(6):
+        assert (await call("POST", "/api/v1/heartbeat", **garbage)).status_code == 422
+    assert (await _beat(call, app, family.device_id)).status_code == 429
+
+
+@pytest.mark.parametrize(
+    "authorization", [None, "Bearer not.a.jwt", "Basic dXNlcjpwYXNz"], ids=["no token", "bad token", "basic"]
+)
+async def test_f4_6_heartbeat_unauthenticated_malformed_json_is_401(call: Call, authorization: str | None) -> None:
+    """An unauthenticated client never gets its body parsed: 401 before 422."""
+    headers = {"content-type": "application/json"} | ({"Authorization": authorization} if authorization else {})
+    response = await call("POST", "/api/v1/heartbeat", content="{not json", headers=headers)
+    _assert_problem(response, 401, "invalid_token")
+    assert response.headers["WWW-Authenticate"] == 'Bearer error="invalid_token"'
+
+
 # --- Logs ------------------------------------------------------------------------------------
 
 
