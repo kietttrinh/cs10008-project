@@ -10,8 +10,11 @@ Owner: SV-Server · Task: T-011, T-012, T-040
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+
 import structlog
-from fastapi import APIRouter, Depends, Request, status
+from fastapi import APIRouter, Depends, Request, Response, status
+from fastapi.routing import APIRoute
 from ogk_core.protocol.messages import EnrollRequest, EnrollResponse, TokenPair, TokenRefreshRequest
 
 from ogk_server.api.client_ip import client_ip
@@ -21,19 +24,39 @@ from ogk_server.application.ports import UnitOfWork
 from ogk_server.application.tokens import RefreshDeviceTokens
 from ogk_server.infra.uow import get_uow
 
-router = APIRouter()
 log = structlog.get_logger(__name__)
 
 
-async def enroll_rate_limit(request: Request, ip: str = Depends(client_ip)) -> None:
+async def enroll_rate_limit(request: Request) -> None:
     """5 pairing attempts per minute per client IP (04 §5.2); counts malformed requests too.
 
-    ``async`` on purpose: FastAPI runs plain ``def`` dependencies in a threadpool, where the token
-    bucket (a dict, no lock) could be raced. On the event loop ``acquire`` runs atomically.
+    ``async`` on purpose: on the event loop ``acquire`` runs atomically, the token bucket (a dict,
+    no lock) cannot be raced.
     """
-    wait = request.app.state.enroll_limiter.acquire(ip)
+    wait = request.app.state.enroll_limiter.acquire(await client_ip(request))
     if wait:
         raise RateLimited(retry_after=wait)
+
+
+class EnrollRateLimitedRoute(APIRoute):
+    """Runs ``enroll_rate_limit`` before FastAPI reads the body.
+
+    A route dependency is too late: FastAPI answers 422 to a body that is not JSON before any
+    dependency runs, so ``{not json`` would never use up the bucket.
+    """
+
+    def get_route_handler(self) -> Callable[[Request], Awaitable[Response]]:
+        handler = super().get_route_handler()
+
+        async def limited_handler(request: Request) -> Response:
+            await enroll_rate_limit(request)
+            return await handler(request)
+
+        return limited_handler
+
+
+router = APIRouter()
+enroll_router = APIRouter(route_class=EnrollRateLimitedRoute)
 
 
 def get_enroll_device(request: Request, uow: UnitOfWork = Depends(get_uow)) -> EnrollDevice:  # noqa: B008
@@ -41,12 +64,7 @@ def get_enroll_device(request: Request, uow: UnitOfWork = Depends(get_uow)) -> E
     return EnrollDevice(uow, state.tokens, state.clock, server_pubkey=state.server_pubkey, kid=state.policy_kid)
 
 
-@router.post(
-    "/enroll",
-    status_code=status.HTTP_201_CREATED,
-    response_model=EnrollResponse,
-    dependencies=[Depends(enroll_rate_limit)],
-)
+@enroll_router.post("/enroll", status_code=status.HTTP_201_CREATED, response_model=EnrollResponse)
 async def enroll(
     body: EnrollRequest,
     ip: str = Depends(client_ip),
@@ -76,3 +94,6 @@ async def refresh_tokens(
     every 15 minutes per device; reuse is recorded in the audit log instead.
     """
     return await use_case(body.refresh_token, ip)
+
+
+router.include_router(enroll_router)

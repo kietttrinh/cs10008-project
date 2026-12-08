@@ -143,6 +143,23 @@ async def test_f4_5_malformed_requests_count_towards_the_limit(app: FastAPI) -> 
     _assert_problem(await _post(app, _body("K7QM-2XPA")), 429, "rate_limited")
 
 
+@pytest.mark.parametrize(
+    ("content", "content_type"),
+    [("{not json", "application/json"), ("", "application/json"), ("code=K7QM-2XPA", "text/plain")],
+    ids=["invalid json", "empty body", "not json at all"],
+)
+async def test_f4_5_unparsable_bodies_count_towards_the_limit(app: FastAPI, content: str, content_type: str) -> None:
+    """FastAPI rejects a body it cannot parse before any route dependency runs: the limit must come first."""
+    transport = httpx.ASGITransport(app=app, client=(AGENT_IP, 50123))
+    async with httpx.AsyncClient(transport=transport, base_url="http://ogk.test") as client:
+        for _ in range(5):
+            response = await client.post("/api/v1/enroll", content=content, headers={"content-type": content_type})
+            assert response.status_code == 422, response.text
+        limited = await client.post("/api/v1/enroll", content=content, headers={"content-type": content_type})
+    _assert_problem(limited, 429, "rate_limited")
+    assert limited.headers["Retry-After"] == "12"
+
+
 async def test_f4_5_xff_ignored_from_untrusted_peer(app: FastAPI) -> None:
     """An untrusted client cannot choose a fresh 'IP' per request through X-Forwarded-For."""
     for i in range(5):
