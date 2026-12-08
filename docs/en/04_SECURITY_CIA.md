@@ -1,4 +1,4 @@
-<!-- source: docs/04_SECURITY_CIA.md sha256: 92371fd9abd54fbad5677ee19327801827c66050e01b593239e1f372af97710f — update this file whenever the source changes -->
+<!-- source: docs/04_SECURITY_CIA.md sha256: a055f93f7e60864b2c1d59bfe18ceb09934c16c894994087d1b37336dbe7f298 — update this file whenever the source changes -->
 # 04 — Security through the CIA model and the threat model
 
 > **C**onfidentiality · **I**ntegrity · **A**vailability. Each measure below states which letter it protects, which threat it counters, and how it is tested. Lecture Chapter 1 `[1-60]`…`[1-64]` introduces the "bad guys": eavesdropping, identity spoofing, denial of service — we use them as the frame.
@@ -176,7 +176,7 @@ class ChildRepository:
         if actor.role == "parent":
             stmt = stmt.where(ChildRow.parent_id == actor.id)
         elif actor.role == "child-view":
-            stmt = stmt.where(ChildRow.id == actor.child_id)
+            stmt = stmt.where(ChildRow.id == actor.child_id)  # T-084: ChildRow.id.in_(actor.allowed_child_ids), the children this device may serve (the service asks for the one child at the keyboard, derived from the tray's OS session)
         elif actor.role != "admin":
             raise NotFound()
         row = (await self.s.execute(stmt)).scalar_one_or_none()
@@ -209,14 +209,17 @@ Self-host HTMX/Alpine/Chart.js (no CDN) → matches the CSP and the "no data sen
 ### 5.8 Local protection on the child's PC
 
 ```powershell
-# installer: data folder ACL — only SYSTEM and Administrators can write, Users can only read public files
-icacls "C:\ProgramData\OGK" /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "Users:(OI)(CI)RX"
+# installer: data folder ACL — only SYSTEM and Administrators can read or write (T-084: no "Users" entry,
+# because on a shared PC a Standard child account would otherwise read a sibling's policy, outbox, rule log and profiles.json;
+# the tray gets everything it shows over the named pipe)
+# /grant:r does not remove a grant that already exists, so an upgrade from the old ACL must remove "Users" explicitly
+icacls "C:\ProgramData\OGK" /inheritance:r /remove:g "Users" "Authenticated Users" /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" /T
 icacls "C:\ProgramData\OGK\secrets" /inheritance:r /grant:r "SYSTEM:(OI)(CI)F"
 # Service recovery
 sc.exe failure OGKService reset= 86400 actions= restart/5000/restart/5000/restart/30000
 ```
 
-The named pipe is created with a security descriptor: SYSTEM full, `INTERACTIVE` read/write only (cannot create instances) → no other process can "grab the pipe name" before the service (pipe squatting). The service checks that the client PID (`GetNamedPipeClientProcessId`) belongs to the active session.
+The named pipe is created with a security descriptor: SYSTEM full, `INTERACTIVE` read/write only (cannot create instances) → no other process can "grab the pipe name" before the service (pipe squatting). The service derives the client's session from its PID (`GetNamedPipeClientProcessId` → `ProcessIdToSessionId`) and never trusts a session number the client reports (T-084: on a shared PC the pipe accepts one tray per interactive session, so "the active session" is no longer the only valid one; what matters is that the session is derived from the OS).
 
 ### 5.9 Abuse prevention (the product could be misused to monitor adults)
 
