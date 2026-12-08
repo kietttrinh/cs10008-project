@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -29,11 +29,11 @@ class UsageItem:
 class RequestVM:
     id: str
     kind: Literal["more_time", "wrong_block"]
-    subject: str
-    minutes: int
+    subject: str | None
+    minutes: int | None
     reason: Literal["homework", "unfinished", "other"] | None
     created_at: str  # ISO 8601; the template formats it with fmt.dt()
-    status: Literal["pending", "approved", "denied"]
+    status: Literal["pending", "approved", "rejected"]
 
 
 @dataclass(frozen=True)
@@ -42,15 +42,15 @@ class DeviceVM:
     hostname: str
     online: bool
     last_seen: str
-    phase: DevicePhase = "ACTIVE"
-    policy_version: int = 0
+    phase: DevicePhase | None = None  # None = unknown (server does not store device phase yet)
+    policy_version: int | None = None  # None until the first heartbeat
     flags: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
 class EnrollCodeVM:
     child_id: str
-    code: str
+    code: str  # Crockford base32 grouped as XXXX-XXXX (9 chars), as returned by IssueEnrollCode
     expires_at: str
 
 
@@ -67,7 +67,7 @@ class ChildSummaryVM:
 class LayoutVM:
     children: list[ChildSummaryVM] = field(default_factory=list)
     active_child_id: str | None = None
-    locale: str = "vi"
+    locale: Literal["vi", "en"] = "vi"
 
 
 @dataclass(frozen=True)
@@ -112,16 +112,18 @@ class CategoryRuleVM:
 
 @dataclass(frozen=True)
 class AppRuleVM:
-    id: str
-    exe_name: str
-    sha256: str
+    """Matches PolicyApp (no row id; HTMX forms key by name / sha256)."""
+
+    name: str
     category: str
-    verdict: Literal["allow", "block"]
+    verdict: Literal["allow", "block", "limit"]
+    sha256: str | None = None
 
 
 @dataclass(frozen=True)
 class DomainRuleVM:
-    id: str
+    """Matches PolicyDomain (no row id; HTMX forms key by suffix)."""
+
     suffix: str
     category: str
     verdict: Literal["allow", "block", "limit"]
@@ -141,13 +143,13 @@ class RulesPageVM:
 class AuditEntryVM:
     seq: int
     ts: str
-    actor_display: str
+    actor_display: str | None  # None when actor_role == "system" (template shows translated "System")
     actor_role: str
     action_code: str
-    target: str = ""
+    target: str = ""  # may be empty when the target device was deleted
     ip: str | None = None  # None when rendered for child-view
-    old_summary: dict[str, str | int | bool | None] = field(default_factory=dict)
-    new_summary: dict[str, str | int | bool | None] = field(default_factory=dict)
+    old_summary: dict[str, Any] = field(default_factory=dict)
+    new_summary: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

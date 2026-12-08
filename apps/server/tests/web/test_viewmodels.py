@@ -41,18 +41,26 @@ def test_all_dashboard_fixtures_and_vms():
 
     rules = load_rules()
     assert rules.safesearch == "strict" and len(rules.categories) == 6
+    assert rules.apps[0].name == "minecraft.exe" and rules.apps[0].verdict == "limit"
+    assert rules.apps[1].sha256 is None
 
     audit = load_audit()
     assert audit.chain_valid and audit.entries[0].action_code == "policy.quota_updated"
     assert {e.action_code for e in audit.entries} >= {"command.add_minutes", "command.unlock", "command.lock"}
+    assert audit.entries[-1].actor_display is None and audit.entries[-1].target == ""
 
     nav = LayoutVM(
         children=[ChildSummaryVM(id=sched.child_id, name="An", age_preset="6-11")], active_child_id=sched.child_id
     )
-    enroll = EnrollCodeVM(child_id=sched.child_id, code="K7QM2XPA", expires_at="2026-10-27T20:00:00+07:00")
+    enroll = EnrollCodeVM(child_id=sched.child_id, code="K7QM-2XPA", expires_at="2026-10-27T20:00:00+07:00")
     login = LoginVM(error_code="invalid_credentials")
     toast = ToastVM(level="success", message_key="dash.lock_now")
-    assert nav.locale == "vi" and len(enroll.code) == 8 and login.error_code and toast.level == "success"
+    assert nav.locale == "vi" and len(enroll.code) == 9 and enroll.code[4] == "-"
+    assert login.error_code and toast.level == "success"
+
+    today = load_child_today()
+    assert today.devices[0].phase is None and today.devices[0].policy_version is None
+    assert today.pending_requests[0].subject is None
 
 
 def test_healthz_and_demo_route():

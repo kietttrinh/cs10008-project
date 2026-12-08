@@ -12,23 +12,21 @@
   ],
   "apps": [
     {
-      "id": "app-1",
-      "exe_name": "minecraft.exe",
+      "name": "minecraft.exe",
       "sha256": "0000000000000000000000000000000000000000000000000000000000000001",
       "category": "games",
-      "verdict": "allow"
+      "verdict": "limit"
     },
     {
-      "id": "app-2",
-      "exe_name": "vpn-sample.exe",
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000002",
+      "name": "vpn-sample.exe",
+      "sha256": null,
       "category": "uncategorized",
       "verdict": "block"
     }
   ],
   "domains": [
-    {"id": "dom-1", "suffix": "olm.vn", "category": "education", "verdict": "allow"},
-    {"id": "dom-2", "suffix": "example-game.test", "category": "games", "verdict": "limit"},
-    {"id": "dom-3", "suffix": "social-demo.example", "category": "social", "verdict": "block"}
+    {"suffix": "olm.vn", "category": "education", "verdict": "allow"},
+    {"suffix": "example-game.test", "category": "games", "verdict": "limit"},
+    {"suffix": "social-demo.example", "category": "social", "verdict": "block"}
   ]
 }

@@ -1,4 +1,4 @@
-<!-- source: PRIVACY.md sha256: 4670cc5bd6364f60afb7735f850b715eca250b9a12518ab0c158544d2123d0f9 — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: af55947216861bb17fe8eb1fd817195566f3d2a366789685b2772cc4aaa5ed77 — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
@@ -59,7 +59,7 @@ The `ogk_lang` cookie (`vi`/`en`, 1 year) only stores the language choice on the
 | `old_value`, `new_value` | Know how the rule changed | 1 year | Parent; child |
 | `prev_hash`, `hash` | Detect modified/deleted log entries | 1 year | Not displayed |
 
-On the child's device (IPC `PolicyChanges` and dashboard ViewModels), only signed policy diffs and display names (`actor_display`) are exposed; parent IPs, emails, and extra usage fields are never sent.
+IPC `PolicyChanges` and the child view of the audit page show only signed policy changes and the display name (`actor_display`); no IP, e-mail or extra usage data.
 
 ## 5. Data that stays only on the child's PC
 
