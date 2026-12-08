@@ -192,7 +192,9 @@ async def lifespan(app: FastAPI):
     await engine.dispose()
 
 
-app = FastAPI(lifespan=lifespan, docs_url=None if os.getenv("OGK_ENV") == "prod" else "/docs")
+dev = os.getenv("OGK_ENV") == "dev"  # đóng mặc định: không đặt OGK_ENV cũng như prod
+# Không bao giờ có /docs, /redoc: Swagger UI/ReDoc tải script từ CDN (danh sách cấm 3)
+app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url="/openapi.json" if dev else None)
 app.include_router(auth.router, prefix="/api/v1")
 app.include_router(agent_api.router, prefix="/api/v1")
 app.include_router(parent_api.router, prefix="/api/v1")
@@ -202,6 +204,8 @@ app.add_middleware(CSRFMiddleware, exempt_prefixes=("/api/v1/heartbeat", "/api/v
 ```
 
 Chạy: `uv run uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1 --ws-ping-interval 25 --ws-ping-timeout 20`
+
+`--proxy-headers` (Uvicorn bật sẵn theo mặc định) đã thay địa chỉ client bằng giá trị trong `X-Forwarded-For` trước khi app đọc, nên `--forwarded-allow-ips` phải liệt kê **đúng các địa chỉ** trong `OGK_TRUSTED_PROXIES` (mặc định `127.0.0.1`, tức Caddy). Đặt `'*'` thì client tự chọn được IP dùng cho rate limit và audit.
 
 ### 3.2 Use case mẫu: phát hành chính sách
 
@@ -685,7 +689,8 @@ After=network.target
 [Service]
 User=ogk
 WorkingDirectory=/opt/ogk
-EnvironmentFile=/etc/ogk/env          # OGK_SIGNING_KEY_PATH, OGK_DATA_KEY, OGK_DB_URL (chmod 600)
+EnvironmentFile=/etc/ogk/env          # OGK_TOKEN_KEY_FILE/_KID, OGK_POLICY_KEY_FILE/_KID, OGK_DATA_KEY, OGK_DATABASE_URL, OGK_TRUSTED_PROXIES (chmod 600)
+# --forwarded-allow-ips phải trùng OGK_TRUSTED_PROXIES (xem §3.1)
 ExecStart=/opt/ogk/.venv/bin/uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1 --ws-ping-interval 25 --ws-ping-timeout 20
 Restart=always
 NoNewPrivileges=true
