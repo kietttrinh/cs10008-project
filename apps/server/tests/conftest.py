@@ -8,6 +8,7 @@ from __future__ import annotations
 import secrets
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,6 +17,7 @@ import pytest
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import Base, Child, Device, Parent
+from sqlalchemy import text
 
 
 @pytest.fixture
@@ -32,6 +34,22 @@ async def db(tmp_path: Path) -> AsyncIterator[Database]:
         await conn.run_sync(Base.metadata.create_all)
     yield database
     await database.dispose()
+
+
+HoldWriteLock = Callable[[], AbstractAsyncContextManager[None]]
+
+
+@pytest.fixture
+def hold_write_lock(db: Database) -> HoldWriteLock:
+    """``async with hold_write_lock():`` another request sits inside a write transaction meanwhile."""
+
+    @asynccontextmanager
+    async def _hold() -> AsyncIterator[None]:
+        async with db.sessions() as session:
+            await session.execute(text("SELECT 1"))  # opens BEGIN IMMEDIATE: the write lock is held from here
+            yield
+
+    return _hold
 
 
 @dataclass(frozen=True)

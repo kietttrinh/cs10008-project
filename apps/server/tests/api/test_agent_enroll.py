@@ -18,7 +18,7 @@ from fastapi import FastAPI
 from ogk_core.protocol.messages import EnrollResponse
 from ogk_server.api.client_ip import client_ip
 from ogk_server.api.problems import PROBLEM_JSON
-from ogk_server.api.v1.agent import enroll_rate_limit
+from ogk_server.api.v1.agent import enroll_rate_limit, refresh_rate_limit
 from ogk_server.application.enroll import IssueEnrollCode
 from ogk_server.application.ports import Actor
 from ogk_server.infra.clock import FixedClock
@@ -242,6 +242,7 @@ async def test_f4_5_parallel_burst_cannot_exceed_the_limit(app: FastAPI) -> None
 def test_f4_5_rate_limit_dependencies_run_on_the_event_loop() -> None:
     """A sync dependency would run in FastAPI's threadpool, where the token bucket's dict is not safe."""
     assert inspect.iscoroutinefunction(enroll_rate_limit)
+    assert inspect.iscoroutinefunction(refresh_rate_limit)
     assert inspect.iscoroutinefunction(client_ip)
 
 

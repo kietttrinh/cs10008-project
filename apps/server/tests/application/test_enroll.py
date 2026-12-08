@@ -167,7 +167,9 @@ async def test_f4_5_enrolled_device_can_refresh_its_tokens(
 ) -> None:
     """The pair from /enroll starts a new token family that /token/refresh accepts."""
     response = await _enroll(db, clock, tokens)(_request(code), IP)
-    refresh = RefreshDeviceTokens(SqlUnitOfWork(db.sessions, clock), tokens, clock)
+    refresh = RefreshDeviceTokens(
+        SqlUnitOfWork(db.sessions, clock), tokens, clock, reader=SqlUnitOfWork(db.read_sessions, clock, read_only=True)
+    )
     assert tokens.verify_access((await refresh(response.refresh_token, IP)).access_token) == response.device_id
 
 
@@ -248,7 +250,12 @@ async def test_f4_5_reenroll_same_fingerprint_revokes_old_device(
     status = {d.id: d.status for d in await _devices(db, family.child_id)}
     assert (status[old.device_id], status[new.device_id]) == ("revoked", "active")
     with pytest.raises(InvalidRefresh):
-        await RefreshDeviceTokens(SqlUnitOfWork(db.sessions, clock), tokens, clock)(old.refresh_token, IP)
+        await RefreshDeviceTokens(
+            SqlUnitOfWork(db.sessions, clock),
+            tokens,
+            clock,
+            reader=SqlUnitOfWork(db.read_sessions, clock, read_only=True),
+        )(old.refresh_token, IP)
     assert (await _audit(db))[-1].new_value == {
         "device_id": str(new.device_id),
         "replaces_device_id": str(old.device_id),

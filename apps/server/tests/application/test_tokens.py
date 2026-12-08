@@ -25,7 +25,7 @@ from ogk_server.settings import SigningKey
 from sqlalchemy import select
 
 if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=importlib
-    from conftest import Family, Seed
+    from conftest import Family, HoldWriteLock, Seed
 
 IP = "203.0.113.7"
 
@@ -35,9 +35,22 @@ def tokens(clock: FixedClock) -> DeviceTokenService:
     return DeviceTokenService(SigningKey("tok-2026-11", Ed25519PrivateKey.generate()), clock)
 
 
+def _reader(db: Database, clock: FixedClock) -> SqlUnitOfWork:
+    return SqlUnitOfWork(db.read_sessions, clock, read_only=True)
+
+
+def _reader_seeing(record: RefreshTokenRecord) -> MagicMock:
+    """A read-only unit of work whose first look finds ``record``."""
+    reader = MagicMock()
+    reader.__aenter__ = AsyncMock(return_value=reader)
+    reader.__aexit__ = AsyncMock(return_value=None)
+    reader.refresh_tokens.get = AsyncMock(return_value=record)
+    return reader
+
+
 @pytest.fixture
 def refresh(db: Database, tokens: DeviceTokenService, clock: FixedClock) -> RefreshDeviceTokens:
-    return RefreshDeviceTokens(SqlUnitOfWork(db.sessions, clock), tokens, clock)
+    return RefreshDeviceTokens(SqlUnitOfWork(db.sessions, clock), tokens, clock, reader=_reader(db, clock))
 
 
 @pytest.fixture
@@ -212,7 +225,9 @@ async def test_s7_two_concurrent_refreshes_of_one_token(
 
     async def attempt() -> TokenPair | InvalidRefresh:
         try:
-            return await RefreshDeviceTokens(SqlUnitOfWork(db.sessions, clock), tokens, clock)(first.refresh_token, IP)
+            return await RefreshDeviceTokens(
+                SqlUnitOfWork(db.sessions, clock), tokens, clock, reader=_reader(db, clock)
+            )(first.refresh_token, IP)
         except InvalidRefresh as error:
             return error
 
@@ -245,7 +260,48 @@ async def test_s7_losing_the_mark_used_race_is_treated_as_reuse(clock: FixedCloc
     uow.devices.revoke = AsyncMock(return_value=True)
     uow.audit.append = AsyncMock()
     with pytest.raises(InvalidRefresh):
-        await RefreshDeviceTokens(uow, tokens, clock)("x" * 43, IP)
+        await RefreshDeviceTokens(uow, tokens, clock, reader=_reader_seeing(unused))("x" * 43, IP)
     uow.refresh_tokens.revoke_family.assert_awaited_once_with(unused.family_id)
     assert uow.audit.append.await_args.args[2] == "token_reuse_detected"
     uow.commit.assert_awaited_once()
+
+
+# --- the write lock is only taken for a token that may be rotated (review PR #50 #4) ----------
+
+NOT_BLOCKED_SEC = 2.0  # well under the 5 s SQLite busy timeout
+
+
+async def test_f4_5_unknown_refresh_token_does_not_wait_for_the_write_lock(
+    refresh: RefreshDeviceTokens, hold_write_lock: HoldWriteLock
+) -> None:
+    """A flood of made-up tokens must not queue behind (and delay) real enrolls and refreshes."""
+    async with hold_write_lock():
+        with pytest.raises(InvalidRefresh):
+            await asyncio.wait_for(refresh("r" * 43, IP), NOT_BLOCKED_SEC)
+
+
+async def test_f4_5_expired_refresh_token_does_not_wait_for_the_write_lock(
+    db: Database,
+    tokens: DeviceTokenService,
+    clock: FixedClock,
+    paired: Family,
+    refresh: RefreshDeviceTokens,
+    hold_write_lock: HoldWriteLock,
+) -> None:
+    first = await _first_pair(db, tokens, clock, paired)
+    clock.advance(timedelta(days=30))
+    async with hold_write_lock():
+        with pytest.raises(InvalidRefresh):
+            await asyncio.wait_for(refresh(first.refresh_token, IP), NOT_BLOCKED_SEC)
+
+
+async def test_f4_5_a_valid_token_is_checked_again_inside_the_write_transaction(
+    clock: FixedClock, tokens: DeviceTokenService
+) -> None:
+    """The read-only look said 'known', but the row is gone by the time we hold the lock: plain 401."""
+    known = RefreshTokenRecord("a" * 64, uuid.uuid4(), uuid.uuid4(), clock.wall() + timedelta(days=1), False)
+    uow = _uow_that_loses_the_race()
+    uow.refresh_tokens.get = AsyncMock(return_value=None)
+    with pytest.raises(InvalidRefresh):
+        await RefreshDeviceTokens(uow, tokens, clock, reader=_reader_seeing(known))("x" * 43, IP)
+    uow.commit.assert_not_awaited()

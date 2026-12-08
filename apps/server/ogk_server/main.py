@@ -33,6 +33,7 @@ from ogk_server.settings import Settings, load_server_keys
 from ogk_server.web.routes import router as web_router
 
 ENROLL_PER_MINUTE = 5  # 04 §5.2
+REFRESH_PER_MINUTE = 60  # spec T-011 §8: room for ~40 PCs behind one NAT refreshing at once
 
 Lifespan = Callable[[FastAPI], AbstractAsyncContextManager[None]]
 
@@ -91,6 +92,7 @@ def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
     state.policy_kid = keys.policy.kid
     state.trusted_proxies = settings.trusted_proxies
     state.enroll_limiter = TokenBucketLimiter(capacity=ENROLL_PER_MINUTE, period_sec=60, clock=clock)
+    state.refresh_limiter = TokenBucketLimiter(capacity=REFRESH_PER_MINUTE, period_sec=60, clock=clock)
 
 
 async def _readiness(request: Request) -> dict[str, str] | JSONResponse:

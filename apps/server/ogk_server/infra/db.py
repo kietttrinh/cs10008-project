@@ -5,10 +5,16 @@ SQLite (lab) runs with ``foreign_keys=ON`` and WAL on every connection
 Requests reach the database only through the Unit of Work (``infra/uow.get_uow``): each use case
 is one transaction, so related writes (e.g. device + tokens + audit) land together or not at all.
 
-SQLite transactions start with ``BEGIN IMMEDIATE`` (spec T-011 §8): the write lock is taken when
-the transaction begins, so concurrent requests queue up (``timeout`` = 5 s busy wait) instead
-of two of them reading the same state and then colliding on write (a forked audit chain, or a
-500 where a clean 409/401 is due). Fits the single-instance SQLite deployment of 02 §1.
+Two kinds of session (spec T-011 §8):
+
+- ``sessions`` (write): SQLite transactions start with ``BEGIN IMMEDIATE``, so the write lock is
+  taken when the transaction begins and concurrent writers queue up (``timeout`` = 5 s busy wait)
+  instead of two of them reading the same state and then colliding on write (a forked audit
+  chain, or a 500 where a clean 409/401 is due). Fits the single-instance SQLite of 02 §1.
+- ``read_sessions`` (read): a plain deferred ``BEGIN`` with ``PRAGMA query_only``. Under WAL any
+  number of them run next to each other and next to the writer, so lookups (authenticating a
+  device, rejecting an unknown refresh token) never wait for the write lock. A write attempted on
+  one fails with "readonly" instead of silently racing.
 
 Owner: SV-Server · Task: T-011
 """
@@ -22,6 +28,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async
 
 from ogk_server.infra.models import enable_sqlite_foreign_keys
 
+_READ_ONLY = "ogk_read_only"  # execution option set on the engine behind ``read_sessions``
+
 
 class Database:
     """Owns the async engine and the session factory; created once by the composition root."""
@@ -32,6 +40,8 @@ class Database:
         _begin_immediate_on_sqlite(self.engine)
         # expire_on_commit=False: reading an attribute after commit must not trigger lazy async I/O.
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)
+        reader = self.engine.execution_options(**{_READ_ONLY: True})
+        self.read_sessions = async_sessionmaker(reader, expire_on_commit=False)
 
     async def dispose(self) -> None:
         """Close every pooled connection (application shutdown)."""
@@ -39,7 +49,10 @@ class Database:
 
 
 def _begin_immediate_on_sqlite(engine: AsyncEngine) -> None:
-    """Replace the driver's lazy ``BEGIN`` with ``BEGIN IMMEDIATE`` (SQLAlchemy aiosqlite recipe)."""
+    """Emit ``BEGIN`` ourselves (SQLAlchemy aiosqlite recipe): ``IMMEDIATE`` for writes, read-only otherwise.
+
+    ``query_only`` is per connection and pooled connections are shared, so it is set on every begin.
+    """
     if engine.dialect.name != "sqlite":
         return
 
@@ -48,5 +61,10 @@ def _begin_immediate_on_sqlite(engine: AsyncEngine) -> None:
         dbapi_connection.isolation_level = None  # the "begin" event below emits it instead
 
     @event.listens_for(engine.sync_engine, "begin")
-    def _begin_immediate(connection: Connection) -> None:
-        connection.exec_driver_sql("BEGIN IMMEDIATE")
+    def _begin(connection: Connection) -> None:
+        if connection.get_execution_options().get(_READ_ONLY):
+            connection.exec_driver_sql("PRAGMA query_only = ON")
+            connection.exec_driver_sql("BEGIN")
+        else:
+            connection.exec_driver_sql("PRAGMA query_only = OFF")
+            connection.exec_driver_sql("BEGIN IMMEDIATE")

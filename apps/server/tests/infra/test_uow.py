@@ -14,7 +14,7 @@ from ogk_server.application.ports import Actor, UnitOfWork
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import AuditLog
-from ogk_server.infra.uow import SqlUnitOfWork, get_uow
+from ogk_server.infra.uow import SqlUnitOfWork, get_read_uow, get_uow
 from sqlalchemy import func, select
 
 if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=importlib
@@ -116,3 +116,24 @@ async def test_get_uow_gives_each_request_its_own_unit_of_work(db: Database, clo
         await client.get("/uow")
     assert len(seen) == 2 and seen[0] is not seen[1]
     assert all(isinstance(uow, SqlUnitOfWork) for uow in seen)
+
+
+async def test_a_read_only_unit_of_work_cannot_commit(db: Database, clock: FixedClock) -> None:
+    """Read-only = no write lock taken, so it must never be the one that writes."""
+    async with SqlUnitOfWork(db.read_sessions, clock, read_only=True) as uow:
+        with pytest.raises(RuntimeError, match="read-only"):
+            await uow.commit()
+
+
+async def test_get_read_uow_is_read_only(db: Database, clock: FixedClock) -> None:
+    app = FastAPI()
+    app.state.db, app.state.clock = db, clock
+    seen: list[SqlUnitOfWork] = []
+
+    @app.get("/uow")
+    async def handler(uow: SqlUnitOfWork = Depends(get_read_uow)) -> None:  # noqa: B008 (FastAPI idiom)
+        seen.append(uow)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        await client.get("/uow")
+    assert seen[0].read_only

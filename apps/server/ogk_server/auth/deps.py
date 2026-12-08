@@ -16,7 +16,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from ogk_server.application.ports import DeviceRecord, UnitOfWork
 from ogk_server.auth.device_tokens import DeviceTokenService, InvalidAccessToken
-from ogk_server.infra.uow import get_uow
+from ogk_server.infra.uow import get_read_uow
 
 _bearer = HTTPBearer(auto_error=False)  # we raise our own uniform 401 instead of FastAPI's 403
 
@@ -32,7 +32,7 @@ def _unauthorized() -> HTTPException:
 async def current_device(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),  # noqa: B008 (FastAPI idiom)
-    uow: UnitOfWork = Depends(get_uow),  # noqa: B008
+    uow: UnitOfWork = Depends(get_read_uow),  # noqa: B008  (a lookup: never waits for the write lock)
 ) -> DeviceRecord:
     """The authenticated, active device of this request; 401 otherwise."""
     if credentials is None:

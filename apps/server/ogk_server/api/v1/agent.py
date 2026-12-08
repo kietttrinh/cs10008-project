@@ -10,7 +10,8 @@ Owner: SV-Server · Task: T-011, T-012, T-040
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
+from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, Request, Response, status
@@ -22,41 +23,53 @@ from ogk_server.api.problems import RateLimited
 from ogk_server.application.enroll import EnrollDevice
 from ogk_server.application.ports import UnitOfWork
 from ogk_server.application.tokens import RefreshDeviceTokens
-from ogk_server.infra.uow import get_uow
+from ogk_server.infra.rate_limit import TokenBucketLimiter
+from ogk_server.infra.uow import get_read_uow, get_uow
 
 log = structlog.get_logger(__name__)
 
 
-async def enroll_rate_limit(request: Request) -> None:
-    """5 pairing attempts per minute per client IP (04 §5.2); counts malformed requests too.
-
-    ``async`` on purpose: on the event loop ``acquire`` runs atomically, the token bucket (a dict,
-    no lock) cannot be raced.
-    """
-    wait = request.app.state.enroll_limiter.acquire(await client_ip(request))
+async def _rate_limit(request: Request, limiter: TokenBucketLimiter) -> None:
+    """``async`` on purpose: on the event loop ``acquire`` runs atomically, the token bucket (a dict,
+    no lock) cannot be raced."""
+    wait = limiter.acquire(await client_ip(request))
     if wait:
         raise RateLimited(retry_after=wait)
 
 
-class EnrollRateLimitedRoute(APIRoute):
-    """Runs ``enroll_rate_limit`` before FastAPI reads the body.
+async def enroll_rate_limit(request: Request) -> None:
+    """5 pairing attempts per minute per client IP (04 §5.2); counts malformed requests too."""
+    await _rate_limit(request, request.app.state.enroll_limiter)
+
+
+async def refresh_rate_limit(request: Request) -> None:
+    """60 refreshes per minute per client IP: bounds unauthenticated traffic before the database."""
+    await _rate_limit(request, request.app.state.refresh_limiter)
+
+
+def _limited_before_the_body(limit: Callable[[Request], Awaitable[None]]) -> type[APIRoute]:
+    """A route class that runs ``limit`` before FastAPI reads the body.
 
     A route dependency is too late: FastAPI answers 422 to a body that is not JSON before any
     dependency runs, so ``{not json`` would never use up the bucket.
     """
 
-    def get_route_handler(self) -> Callable[[Request], Awaitable[Response]]:
-        handler = super().get_route_handler()
+    class LimitedRoute(APIRoute):
+        def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+            handler = super().get_route_handler()
 
-        async def limited_handler(request: Request) -> Response:
-            await enroll_rate_limit(request)
-            return await handler(request)
+            async def limited_handler(request: Request) -> Response:
+                await limit(request)
+                return await handler(request)
 
-        return limited_handler
+            return limited_handler
+
+    return LimitedRoute
 
 
 router = APIRouter()
-enroll_router = APIRouter(route_class=EnrollRateLimitedRoute)
+enroll_router = APIRouter(route_class=_limited_before_the_body(enroll_rate_limit))
+refresh_router = APIRouter(route_class=_limited_before_the_body(refresh_rate_limit))
 
 
 def get_enroll_device(request: Request, uow: UnitOfWork = Depends(get_uow)) -> EnrollDevice:  # noqa: B008
@@ -76,12 +89,16 @@ async def enroll(
     return response
 
 
-def get_refresh_tokens(request: Request, uow: UnitOfWork = Depends(get_uow)) -> RefreshDeviceTokens:  # noqa: B008
+def get_refresh_tokens(
+    request: Request,
+    uow: UnitOfWork = Depends(get_uow),  # noqa: B008
+    reader: UnitOfWork = Depends(get_read_uow),  # noqa: B008
+) -> RefreshDeviceTokens:
     state = request.app.state
-    return RefreshDeviceTokens(uow, state.tokens, state.clock)
+    return RefreshDeviceTokens(uow, state.tokens, state.clock, reader=reader)
 
 
-@router.post("/token/refresh", response_model=TokenPair)
+@refresh_router.post("/token/refresh", response_model=TokenPair)
 async def refresh_tokens(
     body: TokenRefreshRequest,
     ip: str = Depends(client_ip),
@@ -89,11 +106,12 @@ async def refresh_tokens(
 ) -> TokenPair:
     """Rotate a refresh token: 200 + new pair; 401 ``invalid_refresh`` for every failure (S7 included).
 
-    No rate limit (spec §8): 04 §5.2 sets none for this route and a 256-bit token cannot be guessed;
-    flood protection belongs in front of the app (Caddy / Uvicorn). Not logged on success: it runs
-    every 15 minutes per device; reuse is recorded in the audit log instead.
+    Rate-limited per IP before the body is read (spec §8, review PR #50 #4); an unknown or expired
+    token is then rejected by a read-only lookup, without the write lock. Not logged on success:
+    it runs every 15 minutes per device; reuse is recorded in the audit log instead.
     """
     return await use_case(body.refresh_token, ip)
 
 
 router.include_router(enroll_router)
+router.include_router(refresh_router)

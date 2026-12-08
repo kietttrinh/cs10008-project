@@ -32,9 +32,11 @@ class SqlUnitOfWork:
     refresh_tokens: SqlRefreshTokenRepo
     audit: SqlAuditRepo
 
-    def __init__(self, sessions: async_sessionmaker[AsyncSession], clock: Clock) -> None:
+    def __init__(self, sessions: async_sessionmaker[AsyncSession], clock: Clock, *, read_only: bool = False) -> None:
+        """``read_only=True`` with ``Database.read_sessions``: never takes the write lock, cannot commit."""
         self._sessions = sessions
         self._clock = clock
+        self.read_only = read_only
         self._session: AsyncSession | None = None
 
     async def __aenter__(self) -> Self:
@@ -63,9 +65,16 @@ class SqlUnitOfWork:
     async def commit(self) -> None:
         if self._session is None:
             raise RuntimeError("commit() outside 'async with uow'")
+        if self.read_only:
+            raise RuntimeError("commit() on a read-only unit of work")
         await self._session.commit()
 
 
 def get_uow(request: Request) -> SqlUnitOfWork:
     """FastAPI dependency: a fresh unit of work on the application's database and clock."""
     return SqlUnitOfWork(request.app.state.db.sessions, request.app.state.clock)
+
+
+def get_read_uow(request: Request) -> SqlUnitOfWork:
+    """FastAPI dependency for lookups only: runs beside the writer instead of queuing for its lock."""
+    return SqlUnitOfWork(request.app.state.db.read_sessions, request.app.state.clock, read_only=True)

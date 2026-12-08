@@ -7,6 +7,10 @@ is revoked (re-pairing needed) and ``token_reuse_detected`` is audited once, wit
 IP. An expired token only gets a plain 401: it must not let anyone knock out a healthy device.
 Every failure is the same ``InvalidRefresh("invalid_refresh")`` so a thief learns nothing.
 
+Two steps (review PR #50 #4): a read-only look first rejects unknown and expired tokens without
+taking the database write lock, so a flood of made-up tokens cannot delay real requests. Only a
+token that may be rotated enters the write transaction, where everything is checked again.
+
 Owner: SV-Server · Task: T-011
 """
 
@@ -49,17 +53,20 @@ async def issue_token_pair(
 class RefreshDeviceTokens:
     """``POST /token/refresh``: trade a refresh token for a new pair (one transaction)."""
 
-    def __init__(self, uow: UnitOfWork, tokens: TokenIssuer, clock: Clock) -> None:
+    def __init__(self, uow: UnitOfWork, tokens: TokenIssuer, clock: Clock, *, reader: UnitOfWork) -> None:
+        """``uow`` writes (takes the lock); ``reader`` is a read-only unit of work for the first look."""
         self._uow = uow
+        self._reader = reader
         self._tokens = tokens
         self._clock = clock
 
     async def __call__(self, refresh_token: str, ip: str | None) -> TokenPair:
         token_hash = self._tokens.hash_refresh(refresh_token)
+        async with self._reader as reader:
+            self._reject_unknown_or_expired(await reader.refresh_tokens.get(token_hash))
         async with self._uow as uow:
-            record = await uow.refresh_tokens.get(token_hash)
-            if record is None or record.expires_at <= self._clock.wall():
-                raise InvalidRefresh
+            record = await uow.refresh_tokens.get(token_hash)  # again: it may have changed meanwhile
+            record = self._reject_unknown_or_expired(record)
             # Already used, or used by a concurrent request a moment ago: either way a second copy exists.
             if record.used or not await uow.refresh_tokens.mark_used(token_hash):
                 await self._contain_reuse(uow, record, ip)
@@ -70,6 +77,11 @@ class RefreshDeviceTokens:
             pair = await issue_token_pair(uow, self._tokens, self._clock, record.device_id, record.family_id)
             await uow.commit()
         return pair
+
+    def _reject_unknown_or_expired(self, record: RefreshTokenRecord | None) -> RefreshTokenRecord:
+        if record is None or record.expires_at <= self._clock.wall():
+            raise InvalidRefresh
+        return record
 
     @staticmethod
     async def _contain_reuse(uow: UnitOfWork, record: RefreshTokenRecord, ip: str | None) -> None:

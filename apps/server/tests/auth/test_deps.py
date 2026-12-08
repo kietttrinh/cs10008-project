@@ -5,6 +5,7 @@ Owner: SV-Server · Task: T-011
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
@@ -22,7 +23,7 @@ from ogk_server.infra.db import Database
 from ogk_server.settings import SigningKey
 
 if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=importlib
-    from conftest import Seed
+    from conftest import HoldWriteLock, Seed
 
 START = datetime(2026, 11, 29, 9, 15, 2, tzinfo=UTC)
 
@@ -101,3 +102,13 @@ async def test_f4_5_token_from_another_server_key_rejected(
     family = await seed()
     other = DeviceTokenService(SigningKey("tok-2026-11", Ed25519PrivateKey.generate()), FixedClock(START))
     _assert_401(await _get_me(db, tokens, _bearer(other.issue_access(family.device_id))))
+
+
+async def test_f4_5_authentication_does_not_wait_for_the_write_lock(
+    db: Database, seed: Seed, tokens: DeviceTokenService, hold_write_lock: HoldWriteLock
+) -> None:
+    """Checking the device is a read: it must not queue behind a write (review PR #50 #4)."""
+    family = await seed()
+    async with hold_write_lock():
+        response = await asyncio.wait_for(_get_me(db, tokens, _bearer(tokens.issue_access(family.device_id))), 2.0)
+    assert response.status_code == 200

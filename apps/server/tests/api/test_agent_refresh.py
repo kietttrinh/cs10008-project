@@ -130,10 +130,26 @@ async def test_f4_5_refresh_rejects_bad_input_422(call: Call, body: dict[str, An
     assert "r" * 42 not in response.text  # the (possibly real) token is never echoed
 
 
-async def test_f4_5_refresh_has_no_rate_limit(call: Call) -> None:
-    """Decision (spec §8): 04 §5.2 sets no limit here; DoS protection belongs to Caddy/Uvicorn."""
-    statuses = {(await _refresh(call, "r" * 43)).status_code for _ in range(30)}
-    assert statuses == {401}
+async def test_f4_5_refresh_rate_limited_after_60_per_minute(call: Call, clock: FixedClock) -> None:
+    """Bounds unauthenticated traffic before the database (review PR #50 #4). 60/min/IP leaves room for
+    a school lab of ~40 PCs behind one NAT all refreshing at once after a power cut."""
+    for _ in range(60):
+        _assert_401(await _refresh(call, "r" * 43))
+    limited = await _refresh(call, "r" * 43)
+    assert limited.status_code == 429 and limited.json()["code"] == "rate_limited"
+    assert limited.headers["Retry-After"] == "1"
+    _assert_401(await _refresh(call, "r" * 43, peer="198.51.100.9"))  # another client: its own bucket
+    clock.advance(timedelta(seconds=1))
+    _assert_401(await _refresh(call, "r" * 43))
+
+
+async def test_f4_5_unparsable_refresh_bodies_count_towards_the_limit(call: Call) -> None:
+    for _ in range(60):
+        response = await call(
+            "POST", "/api/v1/token/refresh", content="{not json", headers={"content-type": "application/json"}
+        )
+        assert response.status_code == 422
+    assert (await _refresh(call, "r" * 43)).status_code == 429
 
 
 async def test_f4_5_refresh_logs_no_secret(
