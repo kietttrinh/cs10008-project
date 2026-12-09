@@ -1,4 +1,4 @@
-<!-- source: PRIVACY.md sha256: 78714846a7898bbb4621e26e058b758d8ac816b36374654b23e17dcbb5af694b — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: b86ac9d595beb0d80329a4db5036004c2066edf189be0bb08e86325a145b402a — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
@@ -27,6 +27,7 @@
 | Parent email | Login | AES-256-GCM + HMAC for lookup | Until the account is deleted | The parent themselves; the operator, through the server CLI (only when providing support) |
 | Parent's display name (`parent.account_name_enc`, e.g. "Mẹ") | Tell the child who set a rule / locked the PC (NT4: "Rule set by **Mom**") **without revealing the email or the id** | AES-256-GCM | Until the account is deleted | Parent; child |
 | Command issuer (`command.created_by`) | Know who sent a lock / add-time command (NT4, accountability) | Internal account id (not the email); NULL once the account is deleted | Same as the command | Not displayed (the child only sees the display name above) |
+| The child's signed rules on the server (table `policy`: quotas, 7×48 schedule, per-category budgets, allowed or blocked applications (name, hash) and domains, category verdicts, SafeSearch level, the parent's display name in `set_by`, the publisher `created_by`) | Send the signed rules to the child's PC (`GET /policy`); know which rule an event happened under (NT4). Every edit by a parent is a new version; old versions are never modified | Ed25519 signature (tamper-evident); `created_by` is an internal account id, not the email | Latest version: until the child is deleted. Older versions: 90 days after a newer version replaced them (matches event retention), then deleted automatically (T-046) | Parent; child (the rules on their PC and the change log) |
 | Password hash | Authentication | Argon2id (irreversible) | Until the account is deleted | Nobody |
 | TOTP secret | Two-factor authentication | AES-256-GCM | Until 2FA is turned off | Nobody |
 | Child's display name | Shown on the dashboard | AES-256-GCM | Until the child is deleted | Parent; child |
