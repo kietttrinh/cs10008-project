@@ -1,17 +1,21 @@
-"""PolicyRepo: the latest signed policy of a child, scoped by actor (04 §5.5).
+"""PolicyRepo: the latest signed policy of a child, scoped by actor (04 §5.5); ``add`` (T-020).
 
-Owner: SV-Server · Task: T-012
+Owner: SV-Server · Task: T-012, T-020
 """
 
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import pytest
-from ogk_server.application.ports import Actor, NotFound, PolicyRecord
+from ogk_server.application.ports import Actor, ChildRecord, NewPolicy, NotFound, PolicyRecord
 from ogk_server.infra.db import Database
+from ogk_server.infra.models import Policy
 from ogk_server.infra.repositories import SqlPolicyRepo
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=importlib
     from conftest import AddPolicy, Seed
@@ -70,3 +74,61 @@ async def test_f4_6_admin_actor_reads_no_policy(db: Database, seed: Seed, add_po
     await add_policy(family.child_id, 1)
     with pytest.raises(NotFound):
         await _latest(db, family.child_id, Actor.admin(uuid.uuid4()))
+
+
+ISSUED = datetime(2026, 12, 9, 8, 30, 15, tzinfo=UTC)
+
+
+def _new_policy(version: int, created_by: uuid.UUID, body: dict[str, object] | None = None) -> NewPolicy:
+    policy_id = uuid.uuid4()
+    return NewPolicy(
+        id=policy_id,
+        version=version,
+        body=body if body is not None else {"policy_id": str(policy_id), "version": version},
+        signature=bytes([version]) * 64,
+        kid="srv-2026-12",
+        issued_at=ISSUED,
+        expires_at=ISSUED + timedelta(days=7),
+        created_by=created_by,
+    )
+
+
+async def _add(db: Database, child: ChildRecord, policy: NewPolicy) -> None:
+    async with db.sessions() as session:
+        await SqlPolicyRepo(session).add(child, policy)
+        await session.commit()
+
+
+async def test_f1_1_add_stores_a_row_that_latest_returns(db: Database, seed: Seed) -> None:
+    family = await seed()
+    child = ChildRecord(family.child_id, family.parent_id)
+    policy = _new_policy(1, family.parent_id, {"tz": "Asia/Ho_Chi_Minh", "n": [1, None]})
+    await _add(db, child, policy)
+    version, record = await _latest(db, family.child_id, Actor.parent(family.parent_id))
+    assert version == 1
+    assert record == PolicyRecord(1, policy.body, policy.signature, "srv-2026-12")
+    async with db.sessions() as session:
+        row = (await session.execute(select(Policy))).scalar_one()
+    assert (row.id, row.child_id, row.created_by) == (policy.id, family.child_id, family.parent_id)
+    assert (row.issued_at, row.expires_at) == (ISSUED, ISSUED + timedelta(days=7))
+
+
+async def test_f1_1_add_refuses_a_duplicate_version(db: Database, seed: Seed) -> None:
+    """UNIQUE(child_id, version) is the last line of defence against two writers (spec §2)."""
+    family = await seed()
+    child = ChildRecord(family.child_id, family.parent_id)
+    await _add(db, child, _new_policy(1, family.parent_id))
+    with pytest.raises(IntegrityError):
+        await _add(db, child, _new_policy(1, family.parent_id))
+    assert (await _latest(db, family.child_id, Actor.parent(family.parent_id)))[0] == 1  # the first one stayed
+
+
+async def test_f1_1_add_keeps_older_versions(db: Database, seed: Seed) -> None:
+    """An edit is a new row; the old one is never updated (history, T-046 retention)."""
+    family = await seed()
+    child = ChildRecord(family.child_id, family.parent_id)
+    await _add(db, child, _new_policy(1, family.parent_id))
+    await _add(db, child, _new_policy(2, family.parent_id))
+    async with db.sessions() as session:
+        versions = sorted((await session.scalars(select(Policy.version))).all())
+    assert versions == [1, 2]
