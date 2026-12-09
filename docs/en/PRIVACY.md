@@ -1,7 +1,9 @@
-<!-- source: PRIVACY.md sha256: af55947216861bb17fe8eb1fd817195566f3d2a366789685b2772cc4aaa5ed77 — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: 33c9134268c53d22c8d52ae89adf80612166302d6ac9d58032cdd26e7a03d789 — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
+>
+> Rows tagged *(T-084, proposed)* describe data that exists only after the multi-profile design of `docs/specs/T-084.md` is approved and implemented.
 >
 > Basis: Decree 13/2023/NĐ-CP on personal data protection — children's data is processed with the consent of the parent/guardian (recorded at the device pairing step). Data lives only on a server operated by the family/school; **it is never sent to any third party**.
 
@@ -34,7 +36,10 @@
 | Machine name (hostname) | The parent recognizes "Laptop của An" (An's laptop) | AES-256-GCM | Until the device is removed | Parent |
 | Device public key | Device authentication | Public by nature | Until the device is removed | Not displayed |
 | Refresh token hash | Device session | SHA-256 | 30 days | Nobody |
-| Pairing code hash (`enroll_code`) | Pair a new device with the right child | SHA-256 (the code itself is not stored) | Valid 10 minutes, single use; deleted with the child | Nobody |
+| Pairing code hash (`enroll_code`) | Pair a new device with the right child, or add another child to a paired PC | SHA-256 (the code itself is not stored) | Valid 10 minutes, single use; deleted with the child | Nobody |
+| *(T-084, proposed)* Device owner (`device.parent_id`) | A PC belongs to the parent who paired it, so removing one child never removes the PC or a sibling's data | Internal account id | Until the device or the account is removed | Not displayed |
+| *(T-084, proposed)* Link between a device and a child (`device_profile`: `device_id`, `child_id`, `created_at`) | Several children can use one PC and one child can use several PCs; checks that an event or command names a child that really uses that PC. **Contains no Windows account name or SID** | Internal ids only | Until the child, the device or the link is removed | Parent |
+| *(T-084, proposed)* Child targeted by a command (`command.child_id`) | A lock, extra-time or purge command acts on one child only (part of the signed command) | Internal id | Same as the command | Not displayed |
 
 The `ogk_lang` cookie (`vi`/`en`, 1 year) only stores the language choice on the login page; it is not used for tracking.
 
@@ -65,21 +70,25 @@ IPC `PolicyChanges` and the child view of the audit page show only signed policy
 
 | Data | Purpose | Retention |
 |---------|---------|----------|
-| Latest signed policy | Keep working while offline | Until a new policy arrives |
-| Event outbox | Sync once the network is back | Deleted as soon as the server confirms; deleted on a `purge` command |
+| Latest signed policy of **each child** bound to this PC (`policies\<child_id>.json`) and its anti-rollback floor (`<child_id>.floor`) | Keep working while offline; several children can use the PC, each with their own rules | Until a new policy arrives; removed for a child when the child is unbound or the PC is uninstalled |
+| *(T-084, proposed)* Account-to-child mapping (`profiles.json`: Windows account SID → `child_id`) | Know which child's rules apply when a Windows account is at the keyboard. **Never sent to the server, never written to any log, readable only by SYSTEM and Administrators**; the account name is not stored at all | Removed when the profile is unbound or at uninstall |
+| *(T-084, proposed)* Counters per child (`state.json`: day, used seconds, category budgets, and the other fields the agent already keeps there — trusted-time anchor, warning state, extra minutes, the name of the parent who locked, schedule override) | Keep the daily quota correct across reboots and when children switch accounts. A `purge` does not reset them (that would grant free time) | Until the child is unbound or the PC is uninstalled |
+| *(T-084, proposed)* Previous value of the Windows fast-user-switching setting (saved by the installer) | Restore the PC's setting at uninstall; machine-wide, not per child | Until uninstall |
+| Event outbox (every row carries its `child_id`) | Sync once the network is back | Deleted as soon as the server confirms; the rows of one child are deleted on a `purge` command for that child |
 | SHA-256 cache of executables (`path, size, mtime, hash`) | Avoid rehashing large files | Until uninstall |
 | DNS cache (RAM) | Speed | Per TTL, lost on shutdown |
 | Technical logs (no `subject`) | Debugging | 5 files × 2 MB, rotated |
 | The child's tray language (`%APPDATA%\OGK\prefs.json`) | Show the language the child chose; **never sent to the server**, the parent cannot force it | Until uninstall |
-| Rule change log (`rule_changes.jsonl`): rule codes, numbers, blocked domain and app names, category verdicts and the SafeSearch level, the parent's display name, policy issue times, and a rule snapshot for comparison (including executable hashes) | Let the child see what their parents changed, even while offline | Keep up to 100 newest entries. The `purge` command keeps this file because it holds rules. Removed at uninstall |
+| Rule change log, one file per child (`rule_changes\<child_id>.jsonl`): rule codes, numbers, blocked domain and app names, category verdicts and the SafeSearch level, the parent's display name, policy issue times, and a rule snapshot for comparison (including executable hashes) | Let the child see what their parents changed, even while offline | Keep up to 100 newest entries per child. The `purge` command keeps this file because it holds rules. A child's tray reads only that child's file. Removed when the child is unbound or at uninstall |
 
 ## 6. What OGK **NEVER** collects
 
-Full URLs · window titles · content of messages/emails/documents · keystrokes · screenshots · camera/microphone · location · contacts · detailed browser history · raw device MAC/serial numbers · search query contents.
+Windows account names (only an account's SID is kept, on the PC, in the mapping of §5; neither ever leaves the PC) · full URLs · window titles · content of messages/emails/documents · keystrokes · screenshots · camera/microphone · location · contacts · detailed browser history · raw device MAC/serial numbers · search query contents.
 
 ## 7. Rights of the parent and the child
 
 - **View:** both see the same set of reports (the child sees a friendly version).
-- **Delete:** the "Delete all of my child's data" button deletes immediately on the server (1 transaction) and sends a cache-deletion command to every device of the child.
-- **Remove a device:** revoke tokens, delete the device's data; uninstalling restores the network configuration.
+- **Delete:** the "Delete all of my child's data" button deletes immediately on the server (1 transaction) and sends a cache-deletion command (for that child only) to every device the child is bound to. The binding itself is kept; the child's history is cleared.
+- **Remove a device:** revoke tokens, delete the device's data; children bound to it are not deleted; uninstalling restores the network configuration.
+- **Unbind a child from a PC:** the PC deletes that child's policy, counters, outbox rows, rule-change log and account mapping; the child's data on the server and on other PCs stays.
 - **Export data:** (nice to have) download all of the child's data as JSON.
