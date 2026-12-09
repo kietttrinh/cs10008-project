@@ -93,6 +93,8 @@ class PublishPolicy:
         if actor.display is None or actor.id is None:
             raise ValueError("a parent actor needs a display name to set rules (NT4)")  # a bug, never anonymous
         issued_at = self._clock.wall().replace(microsecond=0)
+        if latest is not None and latest.body.get("child_id") != str(child.id):
+            raise ValueError("the stored policy names another child")  # corrupt data: never sign it onwards
         base = default_policy_body(child.id) if latest is None else latest.body
         policy_id = uuid.uuid4()
         version = 1 if latest is None else latest.version + 1

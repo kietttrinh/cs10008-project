@@ -384,3 +384,15 @@ async def test_f1_1_concurrent_publishes_get_distinct_versions(
     )
     assert sorted(type(r).__name__ for r in results) == ["PolicyConflict", "PublishResult"]
     assert [p.version for p in await _policies(db, family.child_id)] == [41, 42]
+
+
+async def test_f1_1_publish_refuses_a_stored_body_of_another_child(
+    publish: PublishPolicy, db: Database, seed: Seed, add_policy: AddPolicy, nudger: RecordingNudger
+) -> None:
+    """child_id in the body must be this child's (every policy would be wrong_child at the agent)."""
+    family, other = await seed(), await seed()
+    await add_policy(family.child_id, 1, body=default_policy_body(other.child_id))
+    with pytest.raises(ValueError, match="another child"):
+        await publish(_parent(family), family.child_id, NEW, 1, IP)
+    assert [p.version for p in await _policies(db, family.child_id)] == [1]
+    assert nudger.calls == []
