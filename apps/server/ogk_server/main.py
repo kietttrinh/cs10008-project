@@ -9,7 +9,7 @@ schema revision this code expects (02 §9).
 Run: ``uv run uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000`` with the ``OGK_*``
 variables set (see ``settings.py``) and the schema migrated by Alembic.
 
-Owner: SV-Server · Task: T-001, T-011, T-012
+Owner: SV-Server · Task: T-001, T-011, T-012, T-020
 """
 
 from __future__ import annotations
@@ -25,11 +25,14 @@ from ogk_core.domain.clock import Clock
 
 from ogk_server.api.problems import install_problem_handlers, problem
 from ogk_server.api.v1.agent import router as agent_router
+from ogk_server.api.v1.parent import router as parent_router
 from ogk_server.application.profiles import SingleChildBindings
 from ogk_server.auth.device_cache import DeviceStatusCache
 from ogk_server.auth.device_tokens import DeviceTokenService
 from ogk_server.infra.clock import SystemClock
 from ogk_server.infra.db import SCHEMA_REVISION, Database
+from ogk_server.infra.nudger import NoPolicyNudge
+from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.rate_limit import TokenBucketLimiter
 from ogk_server.settings import Settings, load_server_keys
 from ogk_server.web.routes import router as web_router
@@ -40,6 +43,7 @@ HEARTBEAT_PER_MINUTE = 12  # spec T-012 §8 Q4: the agent retries every 10 s whi
 HEARTBEAT_BURST = 6
 POLICY_PER_MINUTE = 6  # review T-012 sec #1: a download follows a heartbeat that said "newer"
 POLICY_BURST = 3
+PARENT_PER_MINUTE = 60  # 04 §5.2: the parent API, per IP
 
 Lifespan = Callable[[FastAPI], AbstractAsyncContextManager[None]]
 
@@ -70,6 +74,7 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
         return await _readiness(request)
 
     app.include_router(agent_router, prefix="/api/v1")
+    app.include_router(parent_router, prefix="/api/v1")
     app.include_router(web_router)
     return app
 
@@ -98,8 +103,11 @@ def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
     # What agents pin to verify policies and commands: the *policy* key, never the token key.
     state.server_pubkey = base64.b64encode(keys.policy.private.public_key().public_bytes_raw()).decode()
     state.policy_kid = keys.policy.kid
+    state.policy_signer = Ed25519PolicySigner(keys.policy)  # the policy key only, never the token key
+    state.policy_nudger = NoPolicyNudge()  # T-044 puts the WebSocket hub here
     state.trusted_proxies = settings.trusted_proxies
     state.enroll_limiter = TokenBucketLimiter(capacity=ENROLL_PER_MINUTE, period_sec=60, clock=clock)
+    state.parent_limiter = TokenBucketLimiter(capacity=PARENT_PER_MINUTE, period_sec=60, clock=clock)
     state.refresh_limiter = TokenBucketLimiter(capacity=REFRESH_PER_MINUTE, period_sec=60, clock=clock)
     state.heartbeat_limiter = TokenBucketLimiter(  # per device: 6 at once, then one every 5 s
         capacity=HEARTBEAT_BURST, period_sec=60 * HEARTBEAT_BURST / HEARTBEAT_PER_MINUTE, clock=clock
