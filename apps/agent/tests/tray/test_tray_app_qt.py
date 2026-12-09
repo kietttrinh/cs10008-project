@@ -119,6 +119,8 @@ def test_f1_4_grace_window_opens_retranslates_and_dismisses(qapp, tmp_path):
         set_by="Mẹ",
         minutes=45,
     )
+    now = [100.0]
+    app.grace_window.presenter._clock = lambda: now[0]
     app.handle(ipc.GraceStart(seconds=60, decision=decision))
     win = app.grace_window
     assert win.isVisible()
@@ -126,8 +128,8 @@ def test_f1_4_grace_window_opens_retranslates_and_dismisses(qapp, tmp_path):
     assert "60" in win.body_label.text()
     assert "Mẹ" in win.reason_label.text()
 
-    for _ in range(17):
-        win._on_tick()
+    now[0] += 17.0
+    win._on_tick()
     assert win.presenter.remaining_sec == 43
 
     app.switch("en")
@@ -200,6 +202,8 @@ def test_f1_4_grace_window_minimize_and_expand(qapp, tmp_path):
         set_by="Mẹ",
         minutes=45,
     )
+    now = [100.0]
+    app.grace_window.presenter._clock = lambda: now[0]
     app.handle(ipc.GraceStart(seconds=60, decision=decision))
     win = app.grace_window
     assert not win.is_minimized
@@ -212,6 +216,7 @@ def test_f1_4_grace_window_minimize_and_expand(qapp, tmp_path):
     assert not win.compact_panel.isHidden()
     assert "60s" in win.compact_label.text()
 
+    now[0] += 1.0
     win._on_tick()
     assert "59s" in win.compact_label.text()
 

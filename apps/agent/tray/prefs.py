@@ -8,10 +8,14 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
+import structlog
 from ogk_core.i18n.translator import DEFAULT, SUPPORTED
+
+log = structlog.get_logger(__name__)
 
 
 def default_prefs_path() -> Path:
@@ -39,8 +43,24 @@ class PrefsStore:
     def save_locale(self, code: str) -> None:
         data = self._read()
         data["locale"] = code
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(json.dumps(data), encoding="utf-8")
+        tmp_path: Path | None = None
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self.path.parent,
+                prefix=f".{self.path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp:
+                tmp.write(json.dumps(data))
+                tmp_path = Path(tmp.name)
+            os.replace(tmp_path, self.path)
+        except OSError as exc:
+            log.warning("prefs.save_failed", path=str(self.path), error=str(exc))
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
 
 
 def windows_ui_language() -> str | None:

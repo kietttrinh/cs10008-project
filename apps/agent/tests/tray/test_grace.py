@@ -30,7 +30,8 @@ def _grace_msg(
 
 def test_f1_4_grace_presenter_counts_down_to_zero() -> None:
     tr = Translator(locale="en")
-    presenter = GracePresenter(tr)
+    now = [100.0]
+    presenter = GracePresenter(tr, clock=lambda: now[0])
 
     snap = presenter.start(_grace_msg(seconds=3))
     assert presenter.active
@@ -39,19 +40,28 @@ def test_f1_4_grace_presenter_counts_down_to_zero() -> None:
     assert snap.remaining_pct == 100
     assert "3" in snap.body
 
+    now[0] += 1.0
     assert presenter.tick().remaining_sec == 2
+    now[0] += 1.0
     snap_one = presenter.tick()
     assert snap_one.remaining_sec == 1
     assert snap_one.body == "The computer will lock in 1 second."
+    now[0] += 1.0
     snap_zero = presenter.tick()
     assert snap_zero.remaining_sec == 0
     assert snap_zero.body == "The computer will lock in 0 seconds."
     assert snap_zero.remaining_pct == 0
+    now[0] += 5.0
     assert presenter.tick().remaining_sec == 0
 
     tr.set_locale("vi")
     presenter.start(_grace_msg(seconds=1))
     assert presenter.snapshot().body == "Máy sẽ khóa sau 1 giây."
+
+    # A stalled UI timer still catches up to monotonic time in a single tick.
+    presenter.start(_grace_msg(seconds=60))
+    now[0] += 12.0
+    assert presenter.tick().remaining_sec == 48
 
     presenter.stop()
     assert not presenter.active
@@ -81,11 +91,12 @@ def test_f6_4_grace_reason_translated_vi_en() -> None:
 
 def test_f6_2_grace_retranslate_keeps_countdown() -> None:
     tr = Translator(locale="vi")
-    presenter = GracePresenter(tr)
+    now = [0.0]
+    presenter = GracePresenter(tr, clock=lambda: now[0])
     presenter.start(_grace_msg(seconds=60))
 
-    for _ in range(17):
-        presenter.tick()
+    now[0] += 17.0
+    presenter.tick()
 
     vi_snap = presenter.snapshot()
     assert vi_snap.remaining_sec == 43

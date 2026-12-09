@@ -33,6 +33,7 @@ def demo_script() -> Iterator[ipc._Msg]:
     yield ipc.GraceStart(seconds=60, decision=d)
     yield ipc.LockNow(decision=d)
     yield ipc.RequestUpdate(request_id="r1", status="approved", minutes=15)
+    yield ipc.StatusUpdate(phase="ACTIVE", remaining_sec=900, quota_sec=6300, budgets={"games": 900})
     yield ipc.TodayReport(
         items=[
             ipc.TodayItem(subject="olm.vn", category="education", seconds=2700),

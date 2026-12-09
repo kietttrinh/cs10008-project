@@ -14,7 +14,7 @@ from ogk_core.protocol import ipc
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
-from tray.app import TrayApp, _load_tray_icon
+from tray.app import TrayApp, load_tray_icon
 from tray.fake_bridge import demo_script
 from tray.prefs import PrefsStore, default_prefs_path, initial_locale
 from tray.presenter import TrayPresenter
@@ -40,7 +40,7 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("OGK")
     app.setApplicationDisplayName("OGK")
-    app.setWindowIcon(_load_tray_icon())
+    app.setWindowIcon(load_tray_icon())
     app.setQuitOnLastWindowClosed(False)
     if not QSystemTrayIcon.isSystemTrayAvailable():
         print("System tray is not available", file=sys.stderr)

@@ -24,7 +24,7 @@ LANGS = ("vi", "en")
 LOGO_PATH = Path(__file__).resolve().parent / "assets" / "ogk.png"
 
 
-def _load_tray_icon() -> QIcon:
+def load_tray_icon() -> QIcon:
     if LOGO_PATH.is_file():
         icon = QIcon(str(LOGO_PATH))
         if not icon.isNull():
@@ -43,7 +43,7 @@ class TrayApp(QObject):
     ) -> None:
         super().__init__(parent)
         self.tr, self.presenter, self.prefs = tr, presenter, prefs
-        tray_icon = _load_tray_icon()
+        tray_icon = load_tray_icon()
         self.icon = QSystemTrayIcon(tray_icon, self)
         self.menu = QMenu()
         self.actions: dict[str, QAction] = {}

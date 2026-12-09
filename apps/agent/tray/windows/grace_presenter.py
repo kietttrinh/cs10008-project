@@ -5,6 +5,9 @@ Owner: SV-UI · Task: T-023
 
 from __future__ import annotations
 
+import math
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from ogk_core.i18n.translator import Translator
@@ -31,25 +34,28 @@ class GraceSnapshot:
 class GracePresenter:
     """Display-only countdown state; never locks, unlocks or adds time. Owner: SV-UI · Task: T-023"""
 
-    def __init__(self, tr: Translator) -> None:
+    def __init__(self, tr: Translator, clock: Callable[[], float] = time.monotonic) -> None:
         self.tr = tr
+        self._clock = clock
         self.decision: ipc.DecisionView | None = None
         self.total_sec = 0
         self.remaining_sec = 0
+        self._deadline = 0.0
         self.active = False
 
     def start(self, msg: ipc.GraceStart) -> GraceSnapshot:
         """Start (or restart) countdown from a GraceStart message."""
         self.decision = msg.decision
         self.total_sec = max(0, msg.seconds)
+        self._deadline = self._clock() + self.total_sec
         self.remaining_sec = self.total_sec
         self.active = True
         return self.snapshot()
 
     def tick(self) -> GraceSnapshot:
-        """Advance countdown by 1 second, clamping at 0."""
-        if self.remaining_sec > 0:
-            self.remaining_sec -= 1
+        """Recompute remaining seconds from the monotonic deadline, clamping at 0."""
+        if self.active and self.remaining_sec > 0:
+            self.remaining_sec = max(0, math.ceil(self._deadline - self._clock()))
         return self.snapshot()
 
     def stop(self) -> None:
