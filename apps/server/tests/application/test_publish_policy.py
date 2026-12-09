@@ -1,0 +1,386 @@
+"""PublishPolicy: a parent's edit becomes a new signed, audited policy version (F1.1, F1.2, NT4, NT5).
+
+Runs the real use case on the real SQLite unit of work, with the real signer and a recording
+nudger, so "policy and audit are written together or not at all" is tested for real.
+
+Owner: SV-Server · Task: T-020
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import uuid
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Any
+
+import pytest
+import structlog
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from ogk_core.crypto.signing import verify
+from ogk_core.domain.schedule import Schedule
+from ogk_core.protocol.messages import PolicyBody, SignedEnvelope
+from ogk_server.application.policy_edit import PolicyEdit, default_policy_body, next_body
+from ogk_server.application.ports import Actor, NotFound
+from ogk_server.application.publish_policy import PolicyConflict, PublishPolicy, PublishResult
+from ogk_server.infra.audit import SqlAuditRepo
+from ogk_server.infra.clock import FixedClock
+from ogk_server.infra.db import Database
+from ogk_server.infra.models import AuditLog, Policy
+from ogk_server.infra.policy_signer import Ed25519PolicySigner
+from ogk_server.infra.uow import SqlUnitOfWork
+from ogk_server.settings import SigningKey
+from sqlalchemy import func, select
+
+if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=importlib
+    from conftest import AddPolicy, Family, Seed
+
+
+KID = "srv-2026-12"
+IP = "203.0.113.9"
+OPEN = Schedule.all_open()
+NIGHT = Schedule.night_lock()
+OLD = PolicyEdit(60, 120, OPEN, OPEN)  # what v41 holds
+NEW = PolicyEdit(90, 150, NIGHT, NIGHT)  # what the parent publishes
+
+
+class RecordingNudger:
+    """Remembers its calls and what the database held at that moment (nudge only after the commit)."""
+
+    def __init__(self, db: Database) -> None:
+        self._db = db
+        self.calls: list[tuple[uuid.UUID, int]] = []
+        self.versions_stored_at_call: list[int] = []
+        self.error: Exception | None = None
+
+    async def policy_published(self, child_id: uuid.UUID, version: int) -> None:
+        async with self._db.read_sessions() as session:
+            stored = await session.scalar(select(func.max(Policy.version)).where(Policy.child_id == child_id))
+        self.versions_stored_at_call.append(stored or 0)
+        self.calls.append((child_id, version))
+        if self.error is not None:
+            raise self.error
+
+
+@pytest.fixture
+def private_key() -> Ed25519PrivateKey:
+    return Ed25519PrivateKey.generate()
+
+
+@pytest.fixture
+def nudger(db: Database) -> RecordingNudger:
+    return RecordingNudger(db)
+
+
+@pytest.fixture
+def publish(db: Database, clock: FixedClock, private_key: Ed25519PrivateKey, nudger: RecordingNudger) -> PublishPolicy:
+    signer = Ed25519PolicySigner(SigningKey(KID, private_key))
+    return PublishPolicy(SqlUnitOfWork(db.sessions, clock), signer, nudger, clock)
+
+
+def _parent(family: Family, display: str | None = "Mẹ") -> Actor:
+    return Actor.parent(family.parent_id, display=display)
+
+
+async def _seed_v41(family: Family, add_policy: AddPolicy) -> dict[str, Any]:
+    """The child's policy v41: 60/120 minutes, open grids, some rules T-020 must not touch."""
+    base = default_policy_body(family.child_id)
+    base.update(
+        tz="Europe/Paris",
+        budgets=[{"category": "games", "minutes": 45}],
+        domains=[{"suffix": "games.example", "category": "games", "verdict": "limit"}],
+        category_verdicts={"games": "limit", "uncategorized": "allow"},
+        safesearch="moderate",
+    )
+    body = next_body(
+        base,
+        OLD,
+        policy_id=uuid.uuid4(),
+        version=41,
+        issued_at=datetime(2026, 12, 8, 9, 0, tzinfo=UTC),
+        display="Bố",
+    )
+    await add_policy(family.child_id, 41, body=body, signature=b"s" * 64, kid=KID)
+    return body
+
+
+async def _policies(db: Database, child_id: uuid.UUID) -> list[Policy]:
+    async with db.sessions() as session:
+        return list(await session.scalars(select(Policy).where(Policy.child_id == child_id).order_by(Policy.version)))
+
+
+async def _audit(db: Database) -> list[AuditLog]:
+    async with db.sessions() as session:
+        return list(await session.scalars(select(AuditLog).order_by(AuditLog.seq)))
+
+
+async def test_f1_1_publish_creates_the_next_version_from_the_latest_body(
+    publish: PublishPolicy, db: Database, seed: Seed, add_policy: AddPolicy, clock: FixedClock
+) -> None:
+    family = await seed()
+    v41 = await _seed_v41(family, add_policy)
+    result = await publish(_parent(family), family.child_id, NEW, 41, IP)
+    assert result == PublishResult(42, True)
+    stored = (await _policies(db, family.child_id))[-1]
+    body = stored.body
+    assert stored.version == 42
+    assert body["policy_id"] == str(stored.id) != v41["policy_id"]
+    assert body["version"] == 42
+    issued = clock.wall().replace(microsecond=0)
+    assert body["issued_at"] == issued.strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert body["expires_at"] == (issued + timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert (stored.issued_at, stored.expires_at, stored.created_by) == (
+        issued,
+        issued + timedelta(days=7),
+        family.parent_id,
+    )
+    assert body["quota_min"] == {"weekday": 90, "weekend": 150}
+    assert body["schedule"] == {"weekday": NIGHT.to_b64(), "weekend": NIGHT.to_b64()}
+    assert body["set_by"] == {"display": "Mẹ", "at": body["issued_at"]}
+    untouched = ("schema_version", "child_id", "tz", "budgets", "apps", "domains", "category_verdicts", "safesearch")
+    assert {k: body[k] for k in untouched} == {k: v41[k] for k in untouched}
+    PolicyBody.model_validate(body, strict=True)
+    assert body["child_id"] == str(family.child_id)
+
+
+async def test_f1_1_published_policy_signed_with_policy_key(
+    publish: PublishPolicy, db: Database, seed: Seed, add_policy: AddPolicy, private_key: Ed25519PrivateKey
+) -> None:
+    family = await seed()
+    await _seed_v41(family, add_policy)
+    await publish(_parent(family), family.child_id, NEW, 41, IP)
+    stored = (await _policies(db, family.child_id))[-1]
+    assert stored.kid == KID and len(stored.signature) == 64
+    envelope = SignedEnvelope(body=stored.body, kid=stored.kid, sig=base64.b64encode(stored.signature).decode())
+    assert verify({KID: private_key.public_key()}, envelope) == stored.body
+    with pytest.raises(Exception, match="bad_signature"):  # the token key (any other key) must not verify it
+        verify({KID: Ed25519PrivateKey.generate().public_key()}, envelope)
+
+
+async def test_f1_1_publish_audits_quota_and_schedule(
+    publish: PublishPolicy, db: Database, seed: Seed, add_policy: AddPolicy
+) -> None:
+    family = await seed()
+    await _seed_v41(family, add_policy)
+    await publish(_parent(family), family.child_id, NEW, 41, IP)
+    rows = await _audit(db)
+    assert [row.action for row in rows] == ["policy.quota_updated", "policy.schedule_updated"]
+    quota, schedule = rows
+    assert quota.old_value == {"quota_weekday_min": 60, "quota_weekend_min": 120}
+    assert quota.new_value == {"quota_weekday_min": 90, "quota_weekend_min": 150, "policy_version": 42}
+    assert schedule.old_value == {"weekday_b64": OPEN.to_b64(), "weekend_b64": OPEN.to_b64()}
+    assert schedule.new_value == {"weekday_b64": NIGHT.to_b64(), "weekend_b64": NIGHT.to_b64(), "policy_version": 42}
+    for row in rows:
+        assert (row.actor_id, row.actor_role, row.ip, row.target) == (
+            family.parent_id,
+            "parent",
+            IP,
+            f"child:{family.child_id}",
+        )
+
+
+async def test_f1_1_publish_audits_only_the_group_that_changed(
+    publish: PublishPolicy, db: Database, seed: Seed, add_policy: AddPolicy
+) -> None:
+    family = await seed()
+    await _seed_v41(family, add_policy)
+    await publish(_parent(family), family.child_id, PolicyEdit(90, 120, OPEN, OPEN), 41, IP)
+    assert [row.action for row in await _audit(db)] == ["policy.quota_updated"]
+
+
+async def test_f1_1_publish_same_settings_is_noop(
+    publish: PublishPolicy, db: Database, seed: Seed, add_policy: AddPolicy, nudger: RecordingNudger
+) -> None:
+    family = await seed()
+    await _seed_v41(family, add_policy)
+    assert await publish(_parent(family), family.child_id, OLD, 41, IP) == PublishResult(41, False)
+    assert [p.version for p in await _policies(db, family.child_id)] == [41]
+    assert await _audit(db) == []
+    assert nudger.calls == []
+
+
+async def test_f1_1_publish_stale_base_version_is_409(
+    publish: PublishPolicy, db: Database, seed: Seed, add_policy: AddPolicy, nudger: RecordingNudger
+) -> None:
+    family = await seed()
+    await _seed_v41(family, add_policy)
+    with pytest.raises(PolicyConflict) as conflict:
+        await publish(_parent(family), family.child_id, NEW, 40, IP)
+    assert conflict.value.current_version == 41
+    assert conflict.value.code == "policy_conflict"
+    assert [p.version for p in await _policies(db, family.child_id)] == [41]
+    assert await _audit(db) == []
+    assert nudger.calls == []
+
+
+async def test_f1_1_conflict_wins_over_noop(publish: PublishPolicy, seed: Seed, add_policy: AddPolicy) -> None:
+    """An unchanged form on a stale page is still a conflict: the parent must see the newer rules."""
+    family = await seed()
+    await _seed_v41(family, add_policy)
+    with pytest.raises(PolicyConflict):
+        await publish(_parent(family), family.child_id, OLD, 40, IP)
+
+
+async def test_f1_1_first_policy_is_built_from_the_default_body(
+    publish: PublishPolicy, db: Database, seed: Seed
+) -> None:
+    family = await seed()
+    assert await publish(_parent(family), family.child_id, NEW, 0, IP) == PublishResult(1, True)
+    body = (await _policies(db, family.child_id))[0].body
+    default = default_policy_body(family.child_id)
+    for name in ("tz", "budgets", "apps", "domains", "category_verdicts", "safesearch", "child_id"):
+        assert body[name] == default[name]
+    assert body["version"] == 1 and body["quota_min"] == {"weekday": 90, "weekend": 150}
+    rows = await _audit(db)
+    assert [(row.action, row.old_value) for row in rows] == [
+        ("policy.quota_updated", None),
+        ("policy.schedule_updated", None),
+    ]
+
+
+async def test_f1_1_first_policy_with_other_base_version_is_409(publish: PublishPolicy, seed: Seed) -> None:
+    family = await seed()
+    with pytest.raises(PolicyConflict) as conflict:
+        await publish(_parent(family), family.child_id, NEW, 1, IP)
+    assert conflict.value.current_version == 0
+
+
+async def test_f1_1_publish_unknown_child_is_404(publish: PublishPolicy, seed: Seed, nudger: RecordingNudger) -> None:
+    family = await seed()
+    with pytest.raises(NotFound):
+        await publish(_parent(family), uuid.uuid4(), NEW, 0, IP)
+    assert nudger.calls == []
+
+
+async def test_f1_1_publish_other_parents_child_is_404(
+    publish: PublishPolicy, db: Database, seed: Seed, add_policy: AddPolicy
+) -> None:
+    """Not yours looks exactly like not existing, even with a stale base_version (no version leak)."""
+    family, stranger = await seed(), await seed()
+    await _seed_v41(family, add_policy)
+    with pytest.raises(NotFound):
+        await publish(_parent(stranger), family.child_id, NEW, 41, IP)
+    with pytest.raises(NotFound):
+        await publish(_parent(stranger), family.child_id, NEW, 7, IP)  # not a 409: the version stays secret
+    assert [p.version for p in await _policies(db, family.child_id)] == [41]
+    assert await _audit(db) == []
+
+
+async def test_f1_1_publish_requires_parent_actor(
+    publish: PublishPolicy, db: Database, seed: Seed, add_policy: AddPolicy
+) -> None:
+    family = await seed()
+    await _seed_v41(family, add_policy)
+    others = [
+        Actor.admin(family.parent_id, display="Admin"),
+        Actor.child_view(family.child_id),
+        Actor.system(),
+    ]
+    for actor in others:
+        with pytest.raises(NotFound):
+            await publish(actor, family.child_id, NEW, 41, IP)
+    assert [p.version for p in await _policies(db, family.child_id)] == [41]
+
+
+async def test_f1_1_publish_without_display_name_fails(
+    publish: PublishPolicy, db: Database, seed: Seed, add_policy: AddPolicy, nudger: RecordingNudger
+) -> None:
+    """NT4: never an anonymous restriction. It is a programming error, so nothing is written."""
+    family = await seed()
+    await _seed_v41(family, add_policy)
+    with pytest.raises(ValueError, match="display"):
+        await publish(_parent(family, display=None), family.child_id, NEW, 41, IP)
+    assert [p.version for p in await _policies(db, family.child_id)] == [41]
+    assert nudger.calls == []
+
+
+async def test_f4_2_nudge_runs_once_after_the_commit(
+    publish: PublishPolicy, seed: Seed, add_policy: AddPolicy, nudger: RecordingNudger
+) -> None:
+    family = await seed()
+    await _seed_v41(family, add_policy)
+    await publish(_parent(family), family.child_id, NEW, 41, IP)
+    assert nudger.calls == [(family.child_id, 42)]
+    assert nudger.versions_stored_at_call == [42]  # the new policy was already visible to other readers
+
+
+async def test_f4_2_nudge_failure_still_returns_the_result(
+    publish: PublishPolicy, db: Database, seed: Seed, add_policy: AddPolicy, nudger: RecordingNudger
+) -> None:
+    family = await seed()
+    await _seed_v41(family, add_policy)
+    nudger.error = RuntimeError("hub is down")
+    with structlog.testing.capture_logs() as logs:
+        result = await publish(_parent(family), family.child_id, NEW, 41, IP)
+    assert result == PublishResult(42, True)
+    assert [p.version for p in await _policies(db, family.child_id)] == [41, 42]
+    failed = [entry for entry in logs if entry["event"] == "policy_nudge_failed"]
+    assert failed == [
+        {"event": "policy_nudge_failed", "log_level": "warning", "child_id": str(family.child_id), "version": 42}
+    ]
+
+
+async def test_f1_1_publish_logs_ids_only(
+    publish: PublishPolicy, seed: Seed, add_policy: AddPolicy, nudger: RecordingNudger
+) -> None:
+    family = await seed()
+    await _seed_v41(family, add_policy)
+    nudger.error = RuntimeError("hub is down")
+    with structlog.testing.capture_logs() as logs:
+        await publish(_parent(family, display="Mẹ Lan"), family.child_id, NEW, 41, IP)
+    text = repr(logs)
+    for secret in ("Mẹ Lan", NIGHT.to_b64(), "quota", IP):
+        assert secret not in text
+
+
+async def test_f1_1_publish_rolls_back_audit_and_policy_together(
+    publish: PublishPolicy,
+    db: Database,
+    seed: Seed,
+    add_policy: AddPolicy,
+    nudger: RecordingNudger,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    family = await seed()
+    await _seed_v41(family, add_policy)
+    original = SqlAuditRepo.append
+    calls = 0
+
+    async def failing_second_append(self: SqlAuditRepo, *args: Any, **kwargs: Any) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("disk full")
+        await original(self, *args, **kwargs)
+
+    monkeypatch.setattr(SqlAuditRepo, "append", failing_second_append)
+    with pytest.raises(RuntimeError, match="disk full"):
+        await publish(_parent(family), family.child_id, NEW, 41, IP)
+    assert [p.version for p in await _policies(db, family.child_id)] == [41]
+    assert await _audit(db) == []
+    assert nudger.calls == []
+
+
+async def test_f1_1_concurrent_publishes_get_distinct_versions(
+    db: Database,
+    clock: FixedClock,
+    private_key: Ed25519PrivateKey,
+    nudger: RecordingNudger,
+    seed: Seed,
+    add_policy: AddPolicy,
+) -> None:
+    """Two tabs save at once from v41: one becomes v42, the other gets a conflict, never a second v42."""
+    family = await seed()
+    await _seed_v41(family, add_policy)
+
+    def publisher() -> PublishPolicy:  # one unit of work per request, as in the app
+        signer = Ed25519PolicySigner(SigningKey(KID, private_key))
+        return PublishPolicy(SqlUnitOfWork(db.sessions, clock), signer, nudger, clock)
+
+    results = await asyncio.gather(
+        publisher()(_parent(family), family.child_id, NEW, 41, IP),
+        publisher()(_parent(family), family.child_id, PolicyEdit(30, 30, OPEN, OPEN), 41, IP),
+        return_exceptions=True,
+    )
+    assert sorted(type(r).__name__ for r in results) == ["PolicyConflict", "PublishResult"]
+    assert [p.version for p in await _policies(db, family.child_id)] == [41, 42]
