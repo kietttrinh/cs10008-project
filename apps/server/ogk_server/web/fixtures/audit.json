@@ -52,10 +52,10 @@
       "actor_display": null,
       "actor_role": "system",
       "action_code": "device.clock_tamper_detected",
-      "target": "",
+      "target": "Laptop của An",
       "ip": null,
       "old_summary": {},
-      "new_summary": {"flags": ["clock_tamper"]}
+      "new_summary": {}
     }
   ]
 }

@@ -112,7 +112,7 @@ class CategoryRuleVM:
 
 @dataclass(frozen=True)
 class AppRuleVM:
-    """Matches PolicyApp (no row id; HTMX forms key by name / sha256)."""
+    """Matches PolicyApp (no row id; HTMX forms use key = sha256 when set, otherwise name)."""
 
     name: str
     category: str

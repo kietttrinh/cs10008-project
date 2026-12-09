@@ -1,4 +1,4 @@
-<!-- source: PRIVACY.md sha256: 33c9134268c53d22c8d52ae89adf80612166302d6ac9d58032cdd26e7a03d789 — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: b68d842cb2b4f1982e8d81d7c660ae8cbb5ee032396c7b5c5921b52a6fcf4105 — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
