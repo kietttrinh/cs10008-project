@@ -106,11 +106,11 @@ Ký hiệu mức: **[M]** Bắt buộc · **[S]** Nên có · **[C]** Có thì t
 
 | ID | Mức | Yêu cầu | Nghiệm thu |
 |----|-----|---------|-----------|
-| F4.1 | M | Mô hình 1 phụ huynh : n trẻ : m thiết bị | ERD + test tạo 2 trẻ × 2 máy |
+| F4.1 | M | Mô hình 1 phụ huynh : n trẻ : m thiết bị; một máy có thể do nhiều trẻ dùng chung (mỗi trẻ một tài khoản Windows) và một trẻ có thể dùng nhiều máy (T-084, đề xuất) | ERD + test: 2 trẻ × 2 máy, một máy gắn với 2 trẻ, một trẻ gắn với 2 máy |
 | F4.2 | M | Thay đổi chính sách hiệu lực ≤ 60 s; lệnh khẩn ≤ 5 s | Đo bằng script `tools/latency_probe.py` |
 | F4.3 | M | Chính sách có `version` tăng dần và chữ ký toàn vẹn; agent từ chối policy bị sửa hoặc cũ hơn | Sửa 1 byte → agent từ chối, giữ policy cũ, báo lỗi ở heartbeat |
 | F4.4 | M | Audit log mọi thay đổi: ai, lúc nào, IP nào, giá trị cũ/mới; trẻ xem được | Audit append-only, có chuỗi băm (hash chain) |
-| F4.5 | M | Ghép đôi bằng mã 8 ký tự, hạn 10 phút (ghi nhận đồng ý của cha mẹ — NĐ 13/2023) | Mã dùng 1 lần; hết hạn → 410 Gone |
+| F4.5 | M | Ghép đôi bằng mã 8 ký tự, hạn 10 phút (ghi nhận đồng ý của cha mẹ — NĐ 13/2023); cùng loại mã này cũng dùng để thêm một hồ sơ trẻ khác vào máy đã ghép đôi (T-084, đề xuất) | Mã dùng 1 lần; hết hạn → 410 Gone |
 | F4.6 | M | Heartbeat 60 s; lệnh khẩn qua WebSocket; chế độ ngoại tuyến + đồng bộ lô idempotent | Rút dây mạng 10 phút → cắm lại → không trùng, không mất sự kiện |
 | F4.7 | M | Chính sách hết hạn sau N ngày mất kết nối: nhóm chọn **Degraded-safe** (xem §7) | Giả lập 8 ngày offline → chuyển chế độ đúng thiết kế |
 
@@ -161,7 +161,9 @@ sequenceDiagram
     S-->>D: code = "K7QM-2XPA" (hạn 10 phút, 1 lần)
     P->>A: Chạy bộ cài (quyền Admin), nhập mã
     A->>S: POST /api/v1/enroll {code, fingerprint, agent_pubkey}
-    S-->>A: {device_id, access_token, refresh_token, policy, server_pubkey}
+    S-->>A: {device_id, child_id, access_token, refresh_token, server_pubkey, kid, server_time}
+    A->>S: GET /api/v1/policy
+    S-->>A: policy (đã ký)
     A->>C: Toast: "OGK đã bật. Bố mẹ đã đặt 90 phút/ngày. Bấm để xem luật."
     S->>S: audit: "consent_recorded" (ai, IP, lúc nào)
 ```

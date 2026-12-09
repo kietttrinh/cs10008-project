@@ -1,5 +1,28 @@
 host,ip,note
 # Owner: SV-Client. Endpoint DoH cần chặn (DNS + firewall)
-dns.google,8.8.8.8,
-cloudflare-dns.com,1.1.1.1,
-dns.quad9.net,9.9.9.9,
+dns.google,8.8.8.8,Google Public DNS IPv4 primary
+dns.google,8.8.4.4,Google Public DNS IPv4 secondary
+dns.google,2001:4860:4860::8888,Google Public DNS IPv6 primary
+dns.google,2001:4860:4860::8844,Google Public DNS IPv6 secondary
+cloudflare-dns.com,1.1.1.1,Cloudflare DNS IPv4 primary
+cloudflare-dns.com,1.0.0.1,Cloudflare DNS IPv4 secondary
+cloudflare-dns.com,2606:4700:4700::1111,Cloudflare DNS IPv6 primary
+cloudflare-dns.com,2606:4700:4700::1001,Cloudflare DNS IPv6 secondary
+cloudflare-dns.com,104.16.248.249,Address the DoH name resolves to (IPv4; checked 2026-11-30)
+cloudflare-dns.com,104.16.249.249,Address the DoH name resolves to (IPv4; checked 2026-11-30)
+cloudflare-dns.com,2606:4700::6810:f8f9,Address the DoH name resolves to (IPv6; checked 2026-11-30)
+cloudflare-dns.com,2606:4700::6810:f9f9,Address the DoH name resolves to (IPv6; checked 2026-11-30)
+dns.quad9.net,9.9.9.9,Quad9 DNS IPv4 primary
+dns.quad9.net,149.112.112.112,Quad9 DNS IPv4 secondary
+dns.quad9.net,2620:fe::fe,Quad9 DNS IPv6 primary
+dns.quad9.net,2620:fe::9,Quad9 DNS IPv6 secondary
+doh.opendns.com,208.67.222.222,OpenDNS IPv4 primary
+doh.opendns.com,208.67.220.220,OpenDNS IPv4 secondary
+doh.opendns.com,2620:119:35::35,OpenDNS IPv6 primary
+doh.opendns.com,2620:119:53::53,OpenDNS IPv6 secondary
+doh.opendns.com,146.112.41.2,Address the DoH name resolves to (IPv4; checked 2026-11-30)
+doh.opendns.com,2620:119:fc::2,Address the DoH name resolves to (IPv6; checked 2026-11-30)
+dns.adguard-dns.com,94.140.14.14,AdGuard DNS IPv4 primary
+dns.adguard-dns.com,94.140.15.15,AdGuard DNS IPv4 secondary
+dns.adguard-dns.com,2a10:50c0::ad1:ff,AdGuard DNS IPv6 primary
+dns.adguard-dns.com,2a10:50c0::ad2:ff,AdGuard DNS IPv6 secondary

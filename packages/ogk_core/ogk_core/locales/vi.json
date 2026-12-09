@@ -40,6 +40,12 @@
   "blocked.app.title": "Ứng dụng {subject} tạm dừng",
   "blocked.domain.title": "Trang {subject} bị chặn",
   "reason.category_blocked": "Trang này thuộc nhóm {category}. Luật do {set_by} đặt.",
+  "reason.app_blocked": "Luật do {set_by} đặt chặn ứng dụng này.",
+  "reason.app_allowed": "Luật do {set_by} đặt cho phép dùng ứng dụng này.",
+  "reason.domain_blocked": "Luật do {set_by} đặt chặn trang này.",
+  "reason.domain_allowed": "Luật do {set_by} đặt cho phép truy cập trang này.",
+  "reason.budget_limited": "Thời gian dùng nhóm {category} có giới hạn. Luật do {set_by} đặt.",
+  "reason.no_rule": "Không có luật riêng cho mục này.",
   "reason.budget_exhausted": {
     "other": "Nhóm {category} đã dùng hết {count} phút hôm nay. Luật do {set_by} đặt."
   },
@@ -57,5 +63,7 @@
   },
   "dash.confirm.visible_to_child": "Con sẽ thấy thay đổi này trong nhật ký.",
   "dash.confirm.lock": "Khóa máy của {name} ngay?",
-  "common.loading": "Đang tải…"
+  "common.loading": "Đang tải…",
+  "service.display_name": "OGK – Hỗ trợ quản lý thời gian dùng máy (hiển thị công khai)",
+  "service.description": "Áp dụng luật do phụ huynh đặt. Biểu tượng khay luôn hiển thị. Xem C:\\ProgramData\\OGK\\README.txt"
 }

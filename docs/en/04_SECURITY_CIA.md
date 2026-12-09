@@ -1,4 +1,4 @@
-<!-- source: docs/04_SECURITY_CIA.md sha256: ab49b010e453b9da8192bc437fceb3b841de608783237e7c105ad15d1e4ce1d5 — update this file whenever the source changes -->
+<!-- source: docs/04_SECURITY_CIA.md sha256: ea8d910d69b2b2ba34202fccb6ba9352bb9e4d7fe9b9c29d83ba8826394b50fa — update this file whenever the source changes -->
 # 04 — Security through the CIA model and the threat model
 
 > **C**onfidentiality · **I**ntegrity · **A**vailability. Each measure below states which letter it protects, which threat it counters, and how it is tested. Lecture Chapter 1 `[1-60]`…`[1-64]` introduces the "bad guys": eavesdropping, identity spoofing, denial of service — we use them as the frame.
@@ -50,6 +50,7 @@ Every arrow that crosses a boundary = must have authentication + input validatio
 | **T**ampering | Modifying the policy cache in `C:\ProgramData\OGK` | Child (if they have the rights) | I | ACL: only SYSTEM/Admins can write + **Ed25519 signature** + version anti-rollback | Change 1 byte → `PolicyRejected` |
 | T | Turning the clock back to extend time | Child (needs Admin to change the time — but guarded anyway) | I | Count with `monotonic`; the day is determined by server time; time "high-water mark" | Go back 3 h → the quota does not grow |
 | T | Renaming game.exe → notepad.exe | Child | I | Compare the **SHA-256** of the executable | Acceptance test F2.1 |
+| T | Hiding the owner or the content of a copied program from AppGuard with `icacls` (R1, R2) | Technically skilled child with a recipe | I | Today: Standard account; AppGuard needs no owner for programs outside `%SystemRoot%`; name rules as a second layer. **Residual risk:** a copy under `%SystemRoot%\Tasks` with an unreadable owner stays protected (fail closed), and a file whose content is unreadable cannot be hashed. Planned fix: read the owner and the content with backup semantics (see `docs/specs/T-030.md` §8c) | Windows guide T-030 step 10 (today: the copy is NOT ended) |
 | T | Modifying the server DB to fake the audit | Someone with server access | I | Append-only audit + **hash chain** + periodic export | Change 1 row → `verify_chain()` reports the position |
 | **R**epudiation | A parent denies having changed the rules | Parent | I | Audit: who, when, IP, old/new; visible to the child | — |
 | **I**nformation disclosure | Eavesdropping on the wire | Someone on the LAN/ISP | C | TLS 1.3; upstream DNS over DoT (optional) | Wireshark lab L2/L4 |
@@ -128,7 +129,7 @@ When the email does not exist, `ph.verify` still runs against a dummy hash → i
 ### 5.2 Temporary lockout and rate limiting
 
 - Per **account**: `failed_logins ≥ 5` → `locked_until = now + 15 minutes` → 423 Locked.
-- Per **IP**: token bucket of 10 requests/minute for `/auth/*`, 60/minute for the parent API; `/enroll` 5/minute.
+- Per **IP**: token bucket of 10 requests/minute for `/auth/*`, 60/minute for the parent API; `/enroll` 5/minute; `/token/refresh` 60/minute (enough for ~40 PCs behind one NAT refreshing at once; for both, the limit is checked before the body is read, and a 429 on refresh means the token was not rotated).
 - Per **device**: heartbeat 2/minute, events 10/minute.
 - Note behind a reverse proxy: the real IP is taken from `X-Forwarded-For` **only when** the request comes from Caddy (127.0.0.1) — otherwise an attacker sets the header themselves to dodge the rate limit.
 
@@ -174,7 +175,7 @@ class ChildRepository:
         if actor.role == "parent":
             stmt = stmt.where(ChildRow.parent_id == actor.id)
         elif actor.role == "child-view":
-            stmt = stmt.where(ChildRow.id == actor.child_id)
+            stmt = stmt.where(ChildRow.id == actor.child_id)  # T-084: ChildRow.id.in_(actor.allowed_child_ids), the children this device may serve (the service asks for the one child at the keyboard, derived from the tray's OS session)
         elif actor.role != "admin":
             raise NotFound()
         row = (await self.s.execute(stmt)).scalar_one_or_none()
@@ -207,14 +208,17 @@ Self-host HTMX/Alpine/Chart.js (no CDN) → matches the CSP and the "no data sen
 ### 5.8 Local protection on the child's PC
 
 ```powershell
-# installer: data folder ACL — only SYSTEM and Administrators can write, Users can only read public files
-icacls "C:\ProgramData\OGK" /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "Users:(OI)(CI)RX"
+# installer: data folder ACL — only SYSTEM and Administrators can read or write (T-084: no "Users" entry,
+# because on a shared PC a Standard child account would otherwise read a sibling's policy, outbox, rule log and profiles.json;
+# the tray gets everything it shows over the named pipe)
+# /grant:r does not remove a grant that already exists, so an upgrade from the old ACL must remove "Users" explicitly
+icacls "C:\ProgramData\OGK" /inheritance:r /remove:g "Users" "Authenticated Users" /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" /T
 icacls "C:\ProgramData\OGK\secrets" /inheritance:r /grant:r "SYSTEM:(OI)(CI)F"
 # Service recovery
 sc.exe failure OGKService reset= 86400 actions= restart/5000/restart/5000/restart/30000
 ```
 
-The named pipe is created with a security descriptor: SYSTEM full, `INTERACTIVE` read/write only (cannot create instances) → no other process can "grab the pipe name" before the service (pipe squatting). The service checks that the client PID (`GetNamedPipeClientProcessId`) belongs to the active session.
+The named pipe is created with a security descriptor: SYSTEM full, `INTERACTIVE` read/write only (cannot create instances) → no other process can "grab the pipe name" before the service (pipe squatting). The service derives the client's session from its PID (`GetNamedPipeClientProcessId` → `ProcessIdToSessionId`) and never trusts a session number the client reports (T-084: on a shared PC the pipe accepts one tray per interactive session, so "the active session" is no longer the only valid one; what matters is that the session is derived from the OS).
 
 ### 5.9 Abuse prevention (the product could be misused to monitor adults)
 

@@ -66,6 +66,8 @@ Slide `[1-72]`…`[1-76]` minh họa đóng gói như búp bê Matryoshka: messa
 | Liên kết | Ethernet II: 14 header + 4 FCS | 18 | Wi-Fi: ~24–30 MAC + 8 LLC/SNAP + 16 CCMP + 4 FCS ≈ 54 |
 | **Tổng** | | **≈ 375 (Ethernet) / ≈ 410 (Wi-Fi)** | Hiệu suất "payload hữu ích" ≈ 250/375 ≈ **67%** |
 
+(Máy một hồ sơ. Trên máy dùng chung cho nhiều trẻ, thân heartbeat tăng thêm 42 B cho mỗi hồ sơ ở mỗi chiều, xem §10.3.)
+
 **So sánh với HTTP/1.1 không keep-alive** (cách làm ngây thơ với `requests.post()` mỗi phút):
 
 | | HTTP/2 keep-alive (chọn) | HTTP/1.1 mở kết nối mới mỗi lần |
@@ -95,25 +97,28 @@ Request/response có dòng khởi đầu, header, body `[2-26]`…`[2-30]`. OGK 
 | 200 / 201 / 202 / 204 | Thành công | — |
 | **304 Not Modified** | `GET /policy` với `If-None-Match` trùng | Giữ policy cache, không tải lại |
 | 401 | Access token hết hạn | Gọi `/token/refresh` rồi thử lại 1 lần |
+| 401 `invalid_refresh` | Refresh token lạ / hết hạn / bị dùng lại (S7) / thiết bị đã bị thu hồi | **Không** thử lại: thiết bị phải ghép đôi lại |
 | 404 | Không sở hữu tài nguyên (thay vì 403) | — (chống dò ID) |
-| 409 / 410 | Mã ghép đôi đã dùng / hết hạn | Hiện thông báo cho phụ huynh |
+| 404 / 409 / 410 (ghép đôi) | Mã không tồn tại / đã dùng / hết hạn (`enroll_code_not_found` / `enroll_code_used` / `enroll_code_expired`) | Hiện thông báo cho phụ huynh |
 | 413 | Lô sự kiện quá lớn | Chia đôi lô |
 | 422 | Sai lược đồ (trường lạ) | Ghi log lỗi, bỏ sự kiện hỏng |
-| 429 | Vượt rate limit | Tôn trọng header `Retry-After` |
-| 5xx | Lỗi server | Backoff lũy thừa + jitter, giữ outbox |
+| 429 | Vượt rate limit (`/enroll`: 5/phút/IP) | Tôn trọng header `Retry-After` (+ jitter); request bị 429 không tiêu mã/token |
+| 5xx | Lỗi server (OGK trả problem+json `internal_error`; 502/504 của Caddy thì body không phải JSON) | Backoff lũy thừa + jitter, giữ outbox |
 
 ### 3.3 Conditional GET cho chính sách
 
 Slide `[2-48]` mô tả *conditional GET*: client gửi `If-Modified-Since`, server trả `304` nếu không đổi. OGK dùng biến thể mạnh hơn là **ETag**:
 
 ```http
-GET /api/v1/policy HTTP/2
+GET /api/v1/policy?child_id=0192aaa1-0000-7000-8000-00000000a001 HTTP/2
 authorization: Bearer eyJ…
-if-none-match: "c0ffee-v41"
+if-none-match: "0192aaa1-0000-7000-8000-00000000a001:v41"
 
 HTTP/2 304
-etag: "c0ffee-v41"
+etag: "0192aaa1-0000-7000-8000-00000000a001:v41"
 ```
+
+`ETag` mang id của trẻ vì một máy có thể giữ policy của nhiều trẻ (T-084): `"v5"` trần của một trẻ không bao giờ được khớp với phiên bản 5 của trẻ khác.
 
 Kết hợp với `policy_version` trong heartbeat, agent gần như **không bao giờ tải policy thừa** (policy ~2–8 KB).
 
@@ -352,6 +357,8 @@ domain_query  subject=vnexpress.net  ts=09:00  duration_sec=1260  (= số phút 
 ```
 
 `duration_sec` ở đây là *ước lượng thời gian hoạt động* (số khoảng 1 phút có truy vấn) — ghi rõ ý nghĩa trong `PRIVACY.md`. Giảm hàng nghìn sự kiện/ngày xuống vài chục.
+
+**Trên máy dùng chung cho nhiều trẻ (T-084, đề xuất).** DNS chạy ở tầng 7 qua loopback, nên proxy chỉ thấy một câu hỏi chứ không thấy người dùng Windows, và `Dnscache` (svchost) lưu cache câu trả lời cho cả máy. Vì vậy OGK áp dụng quy tắc của **hồ sơ đang dùng console** cho các truy vấn mới (một snapshot bất biến được hoán đổi, kèm xóa cache của proxy và xả cache resolver của Windows, mỗi khi đổi hồ sơ hoặc đổi quy tắc) và chỉ ghi `domain_query` khi có một trẻ đã được ánh xạ đang dùng máy, phiên không bị khóa, cổng tray đang mở và có input trong 300 s gần nhất; truy vấn ngược, `SRV`/`TXT`, `*.arpa`, `*.local`, tên một nhãn, tên thuộc NT6 và tên đã bị chặn không được ghi. Khi tài khoản của phụ huynh (hoặc một danh tính chưa xác định được) đang dùng console, truy vấn được chuyển tiếp không lọc và không ghi. Các giới hạn chúng tôi nêu rõ: khi không có driver callout trong kernel thì `domain_query` chỉ là **xấp xỉ** (một dịch vụ hoặc chương trình do người dùng khác để chạy có thể bị gán cho trẻ đang dùng máy); việc xả cache không xóa cache riêng của trình duyệt hay một kết nối HTTP/2 hoặc QUIC đang mở; cấu hình firewall toàn máy và DoH của trình duyệt vẫn áp dụng cho tài khoản của phụ huynh. Việc gán theo từng tiến trình (ETW, `GetExtendedUdpTable`) và DNS theo từng người dùng (WFP `ALE_USER_ID`, NRPT) đã được đánh giá và bị loại: spec `docs/specs/T-084.md` D2.
 
 ## 6. Bảo mật kênh — TLS 1.3 và certificate pinning
 
@@ -605,10 +612,23 @@ sequenceDiagram
 | WS ping/pong | 3 456 × ~0.22 KB | 0.75 |
 | Events (đã gom) | ~300 sự kiện × ~120 B, gzip | < 0.05 |
 | Policy (khi đổi) | vài lần × 5 KB | < 0.05 |
+| Làm mới token | 96 × ~0.93 KB (trên kết nối HTTP/2 sẵn có) | ≈ 0.09 |
 | DNS upstream | Có cũng như không có OGK (cache còn giảm bớt) | — |
-| **Tổng** | | **≈ 2.2 MB** (< 3 MB mục tiêu G6) |
+| **Tổng** | | **≈ 2.3 MB** (< 3 MB mục tiêu G6) |
 
 Muốn giảm thêm: tăng ping lên 45 s nếu router cho phép, hoặc chỉ mở WS khi máy có người dùng.
+
+**Nhiều hồ sơ trên một máy (T-084, đề xuất).** Máy một hồ sơ gửi heartbeat như trên, không đổi. Khi có nhiều hồ sơ, request thêm `active_child_id` và `policy_versions`, response thêm `latest_policy_versions`; mỗi hồ sơ thêm tốn 42 B ở mỗi chiều. Đo trên các payload ví dụ ở [02 §6.1](02_ARCHITECTURE.md) (JSON nén gọn, 535 B overhead truyền tải mỗi nhịp, 1 570 nhịp và 0.94 MB lưu lượng khác mỗi ngày, 24 h trên Ethernet):
+
+| Số hồ sơ trên máy | Request | Response | Mỗi nhịp | MB/ngày |
+|---|---|---|---|---|
+| 1 | 239 B | 111 B | 885 B | 2.33 |
+| 2 | 399 B | 221 B | 1.16 KB | 2.75 |
+| 3 | 441 B | 263 B | 1.24 KB | 2.89 |
+| 4 | 483 B | 305 B | 1.32 KB | 3.02 (vượt G6) |
+| 8 | 651 B | 473 B | 1.66 KB | 3.54 (vượt G6) |
+
+Đây là số liệu khi vận hành bình thường (1 570 nhịp mỗi ngày; 535 B gồm khung HTTP/2, TLS, TCP, IP, Ethernet và ACK). Ở nhịp nhanh nhất cho phép (50 s, 1 728 nhịp mỗi ngày), 3 hồ sơ cho 3.08 MB/ngày và 2 hồ sơ cho 2.94 MB/ngày. Vậy G6 đạt được với tối đa 3 hồ sơ trên mỗi máy khi vận hành bình thường (2 hồ sơ ở nhịp nhanh nhất); muốn nâng giới hạn thì cần ping 45 s hoặc một heartbeat chỉ gửi `policy_versions` khi nó thay đổi (spec `docs/specs/T-084.md` D9).
 
 ### 10.4 Tài nguyên máy trẻ
 
@@ -658,7 +678,7 @@ if settings.dev and (path := os.getenv("SSLKEYLOGFILE")):
 | F3 Sự kiện | 7 + 4 | HTTP/2 POST lô gzip, idempotency | `[2-49]`, `[3-119]` (IW) |
 | F4 Heartbeat | 7 + 4 | Persistent HTTP, ETag/304 | `[2-25]`, `[2-48]` |
 | F4 Lệnh khẩn | 7 + 4 + 3 | WebSocket, ping, NAT traversal | `[4-64]`…`[4-68]`, `[3-104]` |
-| F4 Ghép đôi | 7 | REST + token | `[2-32]` |
+| F4 Ghép đôi | 7 | REST + token, mã trạng thái 404/409/410/429 | `[2-26]`…`[2-30]`, `[2-32]` |
 | F5 Kênh truyền | 5/6 (TLS) | TLS 1.3, ALPN, SNI, pinning | `[2-16]`, `[2-56]`, `[1-60]`…`[1-64]` |
 | F5 Phiên | 7 | Cookie HttpOnly/Secure/SameSite | `[2-32]`…`[2-41]` |
 | Mạng lab | 3 + 2 | DHCP, ARP, subnet, IPv6 | `[4-44]`…`[4-57]`, `[4-70]`, `[6-44]`…`[6-47]` |
