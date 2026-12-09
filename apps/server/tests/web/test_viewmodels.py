@@ -1,8 +1,20 @@
 """Contract B (server ↔ dashboard). Owner: SV-Server + SV-UI."""
 
 from fastapi.testclient import TestClient
+from ogk_core.domain.schedule import Schedule
 from ogk_server.main import app
-from ogk_server.web.viewmodels import load_child_today
+from ogk_server.web.viewmodels import (
+    ChildSummaryVM,
+    EnrollCodeVM,
+    LayoutVM,
+    LoginVM,
+    ToastVM,
+    load_audit,
+    load_child_today,
+    load_rules,
+    load_schedule,
+    load_week,
+)
 
 
 def test_fixture_matches_viewmodel():
@@ -16,6 +28,39 @@ def test_fixture_matches_viewmodel():
         "adult",
         "uncategorized",
     }
+
+
+def test_all_dashboard_fixtures_and_vms():
+    week = load_week()
+    assert len(week.days) == 7 and len(week.seconds_per_day) == 7
+
+    sched = load_schedule()
+    s = Schedule.from_b64(sched.weekday_b64)
+    assert not s.is_open(0, 0) and s.is_open(0, 24)  # closed at 00:00, open at 12:00
+    assert sched.category_budgets["games"] == 45
+
+    rules = load_rules()
+    assert rules.safesearch == "strict" and len(rules.categories) == 6
+    assert rules.apps[0].name == "minecraft.exe" and rules.apps[0].verdict == "limit"
+    assert rules.apps[1].sha256 is None
+
+    audit = load_audit()
+    assert audit.chain_valid and audit.entries[0].action_code == "policy.quota_updated"
+    assert {e.action_code for e in audit.entries} >= {"command.add_minutes", "command.unlock", "command.lock"}
+    assert audit.entries[-1].actor_display is None and audit.entries[-1].new_summary == {}
+
+    nav = LayoutVM(
+        children=[ChildSummaryVM(id=sched.child_id, name="An", age_preset="6-11")], active_child_id=sched.child_id
+    )
+    enroll = EnrollCodeVM(child_id=sched.child_id, code="K7QM-2XPA", expires_at="2026-10-27T20:00:00+07:00")
+    login = LoginVM(error_code="invalid_credentials")
+    toast = ToastVM(level="success", message_key="dash.lock_now")
+    assert nav.locale == "vi" and len(enroll.code) == 9 and enroll.code[4] == "-"
+    assert login.error_code and toast.level == "success"
+
+    today = load_child_today()
+    assert today.devices[0].phase is None and today.devices[0].policy_version is None
+    assert today.pending_requests[0].subject is None
 
 
 def test_healthz_and_demo_route():
