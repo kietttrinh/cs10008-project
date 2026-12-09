@@ -1,4 +1,4 @@
-<!-- source: docs/04_SECURITY_CIA.md sha256: ea8d910d69b2b2ba34202fccb6ba9352bb9e4d7fe9b9c29d83ba8826394b50fa — update this file whenever the source changes -->
+<!-- source: docs/04_SECURITY_CIA.md sha256: 62d4467eab0c182d8c139841e43fba853b43135e916901566696726d44ebd616 — update this file whenever the source changes -->
 # 04 — Security through the CIA model and the threat model
 
 > **C**onfidentiality · **I**ntegrity · **A**vailability. Each measure below states which letter it protects, which threat it counters, and how it is tested. Lecture Chapter 1 `[1-60]`…`[1-64]` introduces the "bad guys": eavesdropping, identity spoofing, denial of service — we use them as the frame.

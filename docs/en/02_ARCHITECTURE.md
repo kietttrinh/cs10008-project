@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: d62b4c21168e639238cd81cc3f3bef584e147c8e54a84e153b5a091a9b4aca81 — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: 0c88b3d11dd3de9b626de2405b4d346a4e30528812340140cd41ffab641fdcc1 — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
