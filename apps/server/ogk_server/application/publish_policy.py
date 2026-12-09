@@ -16,6 +16,7 @@ from dataclasses import dataclass
 
 import structlog
 from ogk_core.domain.clock import Clock
+from pydantic import ValidationError
 
 from ogk_server.application.policy_edit import (
     POLICY_LIFETIME,
@@ -37,6 +38,8 @@ from ogk_server.application.ports import (
 )
 
 log = structlog.get_logger(__name__)
+
+MAX_DISPLAY_LENGTH = 64  # PolicySetBy.display: what the signed body can hold
 
 
 class PolicyConflict(Exception):
@@ -92,13 +95,20 @@ class PublishPolicy:
         """The next signed policy. ``issued_at`` has whole seconds so the body and the column agree."""
         if actor.display is None or actor.id is None:
             raise ValueError("a parent actor needs a display name to set rules (NT4)")  # a bug, never anonymous
+        if not actor.display.strip() or len(actor.display) > MAX_DISPLAY_LENGTH:
+            raise ValueError(f"display name must have a visible character and at most {MAX_DISPLAY_LENGTH}")  # no name
         issued_at = self._clock.wall().replace(microsecond=0)
         if latest is not None and latest.body.get("child_id") != str(child.id):
             raise ValueError("the stored policy names another child")  # corrupt data: never sign it onwards
         base = default_policy_body(child.id) if latest is None else latest.body
         policy_id = uuid.uuid4()
         version = 1 if latest is None else latest.version + 1
-        body = next_body(base, edit, policy_id=policy_id, version=version, issued_at=issued_at, display=actor.display)
+        try:
+            body = next_body(
+                base, edit, policy_id=policy_id, version=version, issued_at=issued_at, display=actor.display
+            )
+        except ValidationError:  # its text quotes the input (names, stored fields) and would reach the logs
+            raise ValueError("invalid policy body") from None
         return NewPolicy(
             id=policy_id,
             version=version,

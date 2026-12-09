@@ -396,3 +396,39 @@ async def test_f1_1_publish_refuses_a_stored_body_of_another_child(
         await publish(_parent(family), family.child_id, NEW, 1, IP)
     assert [p.version for p in await _policies(db, family.child_id)] == [1]
     assert nudger.calls == []
+
+
+@pytest.mark.parametrize("display", ["Nguyen Thi Private Name " * 3, "x" * 65, "   "], ids=["long", "65", "blank"])
+async def test_f1_1_publish_long_display_name_is_handled(
+    publish: PublishPolicy, db: Database, seed: Seed, add_policy: AddPolicy, nudger: RecordingNudger, display: str
+) -> None:
+    """A name the policy cannot hold (> 64, blank): a clean error, nothing written, no name in text or logs."""
+    family = await seed()
+    await _seed_v41(family, add_policy)
+    with structlog.testing.capture_logs() as logs, pytest.raises(ValueError, match="display name") as error:
+        await publish(_parent(family, display=display), family.child_id, NEW, 41, IP)
+    assert "Private" not in str(error.value) and error.value.__context__ is None  # nothing chained that quotes it
+    assert "Private" not in repr(logs)
+    assert [p.version for p in await _policies(db, family.child_id)] == [41]
+    assert nudger.calls == []
+
+
+async def test_f1_1_publish_accepts_a_64_character_display_name(
+    publish: PublishPolicy, seed: Seed, add_policy: AddPolicy
+) -> None:
+    """The limit is exactly the policy's (PolicySetBy.display, 64): not one character less."""
+    family = await seed()
+    await _seed_v41(family, add_policy)
+    assert (await publish(_parent(family, display="x" * 64), family.child_id, NEW, 41, IP)).version == 42
+
+
+async def test_f1_1_publish_hides_a_corrupt_stored_body_from_the_error(
+    publish: PublishPolicy, db: Database, seed: Seed, add_policy: AddPolicy
+) -> None:
+    """If the stored body no longer validates, the error must not carry its fields (they end up in the log)."""
+    family = await seed()
+    body = default_policy_body(family.child_id) | {"tz": "Private/Zone;"}  # fails the tz pattern when carried over
+    await add_policy(family.child_id, 1, body=body)
+    with pytest.raises(ValueError, match="invalid policy body") as error:
+        await publish(_parent(family), family.child_id, NEW, 1, IP)
+    assert "Private" not in str(error.value) and error.value.__cause__ is None and error.value.__suppress_context__
