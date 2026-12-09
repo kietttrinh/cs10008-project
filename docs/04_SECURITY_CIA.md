@@ -174,7 +174,7 @@ class ChildRepository:
         if actor.role == "parent":
             stmt = stmt.where(ChildRow.parent_id == actor.id)
         elif actor.role == "child-view":
-            stmt = stmt.where(ChildRow.id == actor.child_id)
+            stmt = stmt.where(ChildRow.id == actor.child_id)  # T-084: ChildRow.id.in_(actor.allowed_child_ids), các trẻ mà thiết bị này được phép phục vụ (service chỉ xin dữ liệu của đúng một trẻ đang ngồi trước máy, suy ra từ phiên OS của tray)
         elif actor.role != "admin":
             raise NotFound()
         row = (await self.s.execute(stmt)).scalar_one_or_none()
@@ -207,14 +207,17 @@ Tự host HTMX/Alpine/Chart.js (không dùng CDN) → khớp CSP và nguyên t�
 ### 5.8 Bảo vệ cục bộ trên máy trẻ
 
 ```powershell
-# installer: ACL thư mục dữ liệu — chỉ SYSTEM và Administrators ghi, Users chỉ đọc file công khai
-icacls "C:\ProgramData\OGK" /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "Users:(OI)(CI)RX"
+# installer: ACL thư mục dữ liệu — chỉ SYSTEM và Administrators đọc hoặc ghi được (T-084: không có mục "Users",
+# vì trên máy dùng chung, nếu không thì một tài khoản Standard của trẻ sẽ đọc được policy, outbox, nhật ký quy tắc và profiles.json của anh/chị/em;
+# tray nhận mọi thứ cần hiển thị qua named pipe)
+# /grant:r không gỡ một quyền đã có sẵn, nên khi nâng cấp từ ACL cũ phải gỡ "Users" một cách tường minh
+icacls "C:\ProgramData\OGK" /inheritance:r /remove:g "Users" "Authenticated Users" /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" /T
 icacls "C:\ProgramData\OGK\secrets" /inheritance:r /grant:r "SYSTEM:(OI)(CI)F"
 # Service recovery
 sc.exe failure OGKService reset= 86400 actions= restart/5000/restart/5000/restart/30000
 ```
 
-Named pipe tạo với security descriptor: SYSTEM full, `INTERACTIVE` chỉ read/write (không tạo instance) → tiến trình khác không "chiếm tên pipe" trước service được (pipe squatting). Service kiểm tra PID client (`GetNamedPipeClientProcessId`) thuộc đúng phiên đang hoạt động.
+Named pipe tạo với security descriptor: SYSTEM full, `INTERACTIVE` chỉ read/write (không tạo instance) → tiến trình khác không "chiếm tên pipe" trước service được (pipe squatting). Service suy ra phiên của client từ PID của nó (`GetNamedPipeClientProcessId` → `ProcessIdToSessionId`) và không bao giờ tin số phiên mà client tự báo (T-084: trên máy dùng chung, pipe nhận một tray cho mỗi phiên tương tác, nên "phiên đang hoạt động" không còn là phiên hợp lệ duy nhất; điều quan trọng là phiên được suy ra từ hệ điều hành).
 
 ### 5.9 Chống lạm dụng (sản phẩm có thể bị dùng để theo dõi người lớn)
 

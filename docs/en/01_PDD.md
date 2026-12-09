@@ -1,4 +1,4 @@
-<!-- source: docs/01_PDD.md sha256: 162f69c5e85d91b79e3ae84b9878e88e632f67340b11ee9162d08668c286db1d — update this file whenever the source changes -->
+<!-- source: docs/01_PDD.md sha256: 7c74cb7fb2395115497a795ffa32c495d9f1b694adcb34f8537e8bdba5cdc271 — update this file whenever the source changes -->
 # 01 — Product Design Document (PDD)
 
 **Product:** OGK (Oversight-Guided Kids) — an application that helps manage children's computer use
@@ -107,11 +107,11 @@ Priority notation: **[M]** Must · **[S]** Should · **[C]** Could. Each require
 
 | ID | Priority | Requirement | Acceptance |
 |----|-----|---------|-----------|
-| F4.1 | M | Model of 1 parent : n children : m devices | ERD + test creating 2 children × 2 PCs |
+| F4.1 | M | Model of 1 parent : n children : m devices; a PC can be shared by several children (one Windows account per child) and a child can use several PCs (T-084, proposal) | ERD + tests: 2 children × 2 PCs, one PC bound to 2 children, one child bound to 2 PCs |
 | F4.2 | M | Policy changes take effect ≤ 60 s; urgent commands ≤ 5 s | Measured with the `tools/latency_probe.py` script |
 | F4.3 | M | Policies have an increasing `version` and an integrity signature; the agent rejects tampered or older policies | Change 1 byte → agent rejects it, keeps the old policy, reports the error in the heartbeat |
 | F4.4 | M | Audit log of every change: who, when, from which IP, old/new value; the child can view it | Append-only audit with a hash chain |
-| F4.5 | M | Pairing with an 8-character code valid for 10 minutes (records parental consent — Decree 13/2023) | Single-use code; expired → 410 Gone |
+| F4.5 | M | Pairing with an 8-character code valid for 10 minutes (records parental consent — Decree 13/2023); the same kind of code also adds another child profile to a paired PC (T-084, proposal) | Single-use code; expired → 410 Gone |
 | F4.6 | M | 60 s heartbeat; urgent commands over WebSocket; offline mode + idempotent batch sync | Unplug the network for 10 minutes → plug back in → no duplicate, no lost events |
 | F4.7 | M | Policy expires after N days without connectivity: the team chose **Degraded-safe** (see §7) | Simulate 8 days offline → switches mode as designed |
 
