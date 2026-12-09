@@ -1,4 +1,4 @@
-"""Tests for tools/dev_enroll_code.py (dev-only pairing code, demo policy). Owner: SV-Server · Task: T-011, T-012."""
+"""Tests for tools/dev_enroll_code.py (dev-only pairing code, demo policy, publish). Owner: SV-Server · Task: T-011, T-012, T-020."""
 
 from __future__ import annotations
 
@@ -14,8 +14,9 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from ogk_core.crypto.signing import verify
 from ogk_core.domain.policy_parser import parse_policy_body
+from ogk_core.domain.schedule import Schedule
 from ogk_core.protocol.messages import SignedEnvelope, normalize_enroll_code
-from ogk_server.infra.models import Base, Child, EnrollCode, Parent, Policy
+from ogk_server.infra.models import AuditLog, Base, Child, EnrollCode, Parent, Policy
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
@@ -266,3 +267,90 @@ def test_demo_policy_refused_without_ogk_env_dev(
     assert tool.main(["--demo-policy"]) == 2
     assert "OGK_ENV=dev" in capsys.readouterr().err
     assert _rows(database, Policy) == []
+
+
+# --- --publish (T-020): the parent's edit through the real PublishPolicy, before the dashboard ------
+
+
+def _latest(database: pathlib.Path) -> Policy:
+    return max(_rows(database, Policy), key=lambda row: row.version)
+
+
+def test_f1_1_publish_quota_edits_on_top_of_the_demo_policy(
+    database: pathlib.Path, policy_key: Ed25519PrivateKey, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The F1.1 acceptance setting (3-minute quota): v2 = v1 with the quota changed, signed, audited."""
+    assert tool.main(["--demo-policy"]) == 0
+    capsys.readouterr()
+    assert tool.main(["--publish", "--quota", "3", "3"]) == 0
+    v1, v2 = sorted(_rows(database, Policy), key=lambda row: row.version)
+    assert (v2.version, v2.body["quota_min"]) == (2, {"weekday": 3, "weekend": 3})
+    assert v2.body["budgets"] == v1.body["budgets"] and v2.body["domains"] == v1.body["domains"]
+    assert v2.body["schedule"] == v1.body["schedule"]  # only what was asked changes
+    assert v2.body["set_by"]["display"] == tool.DEMO_PARENT_DISPLAY
+    parse_policy_body(verify({POLICY_KID: policy_key.public_key()}, _envelope(v2)))
+    (parent,) = _rows(database, Parent)
+    (audit,) = _rows(database, AuditLog)  # unlike --demo-policy, a publish is audited (NT5)
+    assert (audit.action, audit.actor_id, audit.actor_role) == ("policy.quota_updated", parent.id, "parent")
+    assert audit.new_value == {"quota_weekday_min": 3, "quota_weekend_min": 3, "policy_version": 2}
+    assert "v2" in capsys.readouterr().out
+
+
+def test_f1_2_publish_night_lock_and_all_open(database: pathlib.Path, policy_key: Ed25519PrivateKey) -> None:
+    assert tool.main(["--publish", "--quota", "60", "60", "--all-open"]) == 0  # no policy yet: v1 from the default
+    assert _latest(database).body["schedule"]["weekday"] == Schedule.all_open().to_b64()
+    assert tool.main(["--publish", "--night-lock"]) == 0
+    body = _latest(database).body
+    assert body["schedule"] == {"weekday": Schedule.night_lock().to_b64(), "weekend": Schedule.night_lock().to_b64()}
+    assert body["quota_min"] == {"weekday": 60, "weekend": 60}  # the quota stays as it was
+    assert [row.action for row in _rows(database, AuditLog)] == [
+        "policy.quota_updated",
+        "policy.schedule_updated",
+        "policy.schedule_updated",
+    ]
+
+
+def test_f1_1_publish_unchanged_settings_writes_nothing(
+    database: pathlib.Path, policy_key: Ed25519PrivateKey, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert tool.main(["--publish", "--quota", "5", "5"]) == 0
+    capsys.readouterr()
+    assert tool.main(["--publish", "--quota", "5", "5"]) == 0
+    assert len(_rows(database, Policy)) == 1
+    assert "unchanged" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("env", [None, "", "staging", "prod"], ids=["unset", "empty", "staging", "prod"])
+def test_f1_1_publish_refused_without_ogk_env_dev(
+    database: pathlib.Path,
+    policy_key: Ed25519PrivateKey,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    env: str | None,
+) -> None:
+    if env is None:
+        monkeypatch.delenv("OGK_ENV", raising=False)
+    else:
+        monkeypatch.setenv("OGK_ENV", env)
+    assert tool.main(["--publish", "--quota", "3", "3"]) == 2
+    assert _rows(database, Policy) == [] and _rows(database, AuditLog) == []
+    assert "refused" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--publish"],  # nothing to publish
+        ["--quota", "3", "3"],  # edit options need --publish
+        ["--night-lock"],
+        ["--publish", "--night-lock", "--all-open"],
+        ["--publish", "--quota", "1441", "3"],
+        ["--publish", "--quota", "-1", "3"],
+        ["--publish", "--quota", "3"],
+        ["--demo", "--publish", "--quota", "3", "3"],
+    ],
+)
+def test_f1_1_publish_arguments_are_checked(argv: list[str]) -> None:
+    with pytest.raises(SystemExit) as caught:
+        tool.main(argv)
+    assert caught.value.code == 2

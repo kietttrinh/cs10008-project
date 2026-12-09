@@ -3,12 +3,19 @@
     uv run python tools/dev_enroll_code.py --demo              # demo parent + child "An" (reused)
     uv run python tools/dev_enroll_code.py --child <child-id>  # an existing child
     uv run python tools/dev_enroll_code.py --demo-policy       # next signed policy of the demo child
+    uv run python tools/dev_enroll_code.py --publish --quota 3 3 [--night-lock | --all-open]
 
 ``--demo-policy`` (T-012) stands in for the parent's policy editor (T-020): it builds the body
 with the shared ``PolicyBody``, signs it with the server's policy key (``OGK_POLICY_KEY_FILE`` /
 ``OGK_POLICY_KID``, the key the agents pinned at pairing) and stores it as the next version, so
 the VM demo can show heartbeat → ``GET /policy`` 200 → 304, and again 200 after a second run.
 It runs only with ``OGK_ENV=dev`` (fail closed); pairing codes still only refuse ``prod`` (T-050).
+
+``--publish`` (T-020) is the parent's edit of the quotas and the 7×48 grids, through the real
+``PublishPolicy`` use case (version check, validation, signature, audit row) as the demo parent
+"Mẹ": ``--quota WEEKDAY WEEKEND`` (minutes) and/or ``--night-lock`` / ``--all-open``. What is not
+given stays as the latest policy has it, so run it after ``--demo-policy`` to keep the demo rules.
+``--quota 3 3`` is the F1.1 acceptance setting. Same ``OGK_ENV=dev`` rule and server key settings.
 
 The code is issued through the real use case (``IssueEnrollCode``) on behalf of the child's parent,
 so pairing records that parent's consent exactly as the dashboard will (T-050 ``/enroll-codes``).
@@ -17,7 +24,7 @@ first. Refuses ``OGK_ENV=prod``: real codes come from the parent, not from a she
 Demo data uses the reserved ``.example`` domain (forbidden list 5) and placeholder "encrypted"
 fields until AES-GCM exists (T-051).
 
-Owner: SV-Server · Task: T-011, T-012
+Owner: SV-Server · Task: T-011, T-012, T-020
 """
 
 from __future__ import annotations
@@ -34,15 +41,20 @@ from pathlib import Path
 from typing import Any
 
 from ogk_core.crypto.signing import sign
-from ogk_core.domain.schedule import Schedule
+from ogk_core.domain.schedule import MINUTES_PER_DAY, Schedule
 from ogk_core.protocol.messages import PolicyBody
 from ogk_server.application.enroll import ENROLL_CODE_TTL, IssueEnrollCode
+from ogk_server.application.policy_edit import PolicyEdit
 from ogk_server.application.ports import Actor
+from ogk_server.application.publish_policy import PolicyConflict, PublishPolicy, PublishResult
 from ogk_server.infra.clock import SystemClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import Child, Parent, Policy
+from ogk_server.infra.nudger import NoPolicyNudge
+from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.uow import SqlUnitOfWork
 from ogk_server.settings import KeyFileError, Settings, SigningKey, load_signing_key
+from ogk_server.web.schedule_settings import GetScheduleSettings
 from pydantic import ValidationError
 from sqlalchemy import func, make_url, select
 
@@ -154,6 +166,33 @@ async def publish_demo_policy(database_url: str, key: SigningKey) -> tuple[int, 
         await db.dispose()
 
 
+async def publish_edit(
+    database_url: str, key: SigningKey, quota: tuple[int, int] | None, grid: Schedule | None
+) -> tuple[PublishResult, uuid.UUID]:
+    """Publish the demo child's quotas and/or grids as the demo parent, through ``PublishPolicy``.
+
+    Reads the latest settings first (``GetScheduleSettings``, like the dashboard form), applies what
+    was asked and posts it back with that version as ``base_version``; ``PolicyConflict`` if another
+    publish got in between.
+    """
+    db = Database(database_url)
+    try:
+        parent_id, child_id = await _demo_family(db)
+        actor = Actor.parent(parent_id, display=DEMO_PARENT_DISPLAY)
+        clock = SystemClock()
+        current = await GetScheduleSettings(SqlUnitOfWork(db.read_sessions, clock, read_only=True))(actor, child_id)
+        edit = PolicyEdit(
+            quota_weekday=current.quota_weekday_min if quota is None else quota[0],
+            quota_weekend=current.quota_weekend_min if quota is None else quota[1],
+            schedule_weekday=Schedule.from_b64(current.weekday_b64) if grid is None else grid,
+            schedule_weekend=Schedule.from_b64(current.weekend_b64) if grid is None else grid,
+        )
+        publish = PublishPolicy(SqlUnitOfWork(db.sessions, clock), Ed25519PolicySigner(key), NoPolicyNudge(), clock)
+        return await publish(actor, child_id, edit, current.policy_version, None), child_id
+    finally:
+        await db.dispose()
+
+
 def _server_policy_key() -> SigningKey | None:
     """The policy key from the server's own ``OGK_*`` settings; None (and a message) if unusable."""
     try:
@@ -186,7 +225,28 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
     target.add_argument("--demo", action="store_true", help="use (or create) the demo parent and child")
     target.add_argument("--child", type=uuid.UUID, help="id of an existing child")
     target.add_argument("--demo-policy", action="store_true", help="sign and store the demo child's next policy")
-    return parser.parse_args(argv)
+    target.add_argument("--publish", action="store_true", help="publish the demo child's quotas/grids (PublishPolicy)")
+    parser.add_argument(
+        "--quota", nargs=2, type=_minutes, metavar=("WEEKDAY", "WEEKEND"), help="daily minutes, with --publish"
+    )
+    grid = parser.add_mutually_exclusive_group()
+    grid.add_argument("--night-lock", action="store_true", help="with --publish: closed 22:00-06:00, every day")
+    grid.add_argument("--all-open", action="store_true", help="with --publish: open all day, every day")
+    args = parser.parse_args(argv)
+    edits = args.quota is not None or args.night_lock or args.all_open
+    if edits and not args.publish:
+        parser.error("--quota, --night-lock and --all-open need --publish")
+    if args.publish and not edits:
+        parser.error("--publish needs --quota and/or --night-lock / --all-open")
+    return args
+
+
+def _minutes(text: str) -> int:
+    """argparse type: whole minutes in a day, 0-1440."""
+    value = int(text)
+    if not 0 <= value <= MINUTES_PER_DAY:
+        raise argparse.ArgumentTypeError(f"{text} is not between 0 and {MINUTES_PER_DAY}")
+    return value
 
 
 def _database_url() -> str:
@@ -208,18 +268,36 @@ def _demo_policy(database_url: str) -> int:
     return 0
 
 
+def _publish(database_url: str, args: argparse.Namespace) -> int:
+    key = _server_policy_key()
+    if key is None:
+        return 2
+    grid = Schedule.night_lock() if args.night_lock else Schedule.all_open() if args.all_open else None
+    quota = None if args.quota is None else (args.quota[0], args.quota[1])
+    try:
+        result, child_id = asyncio.run(publish_edit(database_url, key, quota, grid))
+    except PolicyConflict as conflict:
+        print(f"conflict: someone published v{conflict.current_version} meanwhile; run it again", file=sys.stderr)
+        return 1
+    state = "published" if result.changed else "unchanged, nothing published"
+    print(f"Policy v{result.version} for child {child_id}: {state} (kid {key.kid})")
+    print(f"db: {describe_database(database_url)}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parse(argv)
     if os.environ.get("OGK_ENV") == "prod":
         print("refused: OGK_ENV=prod — pairing codes and policies come from the parent's dashboard", file=sys.stderr)
         return 2
-    if args.demo_policy and os.environ.get("OGK_ENV") != "dev":
+    if (args.demo_policy or args.publish) and os.environ.get("OGK_ENV") != "dev":
         # Fail closed: it signs with the key every agent pins; the server treats anything else as prod.
-        print(
-            "refused: --demo-policy runs only with OGK_ENV=dev (it signs with the server's policy key)", file=sys.stderr
-        )
+        flag = "--demo-policy" if args.demo_policy else "--publish"
+        print(f"refused: {flag} runs only with OGK_ENV=dev (it signs with the server's policy key)", file=sys.stderr)
         return 2
     database_url = _database_url()
+    if args.publish:
+        return _publish(database_url, args)
     if args.demo_policy:
         return _demo_policy(database_url)
     try:
