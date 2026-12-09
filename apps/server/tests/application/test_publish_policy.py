@@ -214,12 +214,41 @@ async def test_f1_1_publish_stale_base_version_is_409(
     assert nudger.calls == []
 
 
-async def test_f1_1_conflict_wins_over_noop(publish: PublishPolicy, seed: Seed, add_policy: AddPolicy) -> None:
-    """An unchanged form on a stale page is still a conflict: the parent must see the newer rules."""
+async def test_f1_1_retry_after_a_lost_200_is_a_noop_not_a_conflict(
+    publish: PublishPolicy, db: Database, seed: Seed, add_policy: AddPolicy, nudger: RecordingNudger
+) -> None:
+    """The 200 of a save got lost; the page still says v41 and sends the same settings again (spec T-020 §2)."""
     family = await seed()
     await _seed_v41(family, add_policy)
-    with pytest.raises(PolicyConflict):
-        await publish(_parent(family), family.child_id, OLD, 40, IP)
+    assert await publish(_parent(family), family.child_id, NEW, 41, IP) == PublishResult(42, True)
+    assert await publish(_parent(family), family.child_id, NEW, 41, IP) == PublishResult(42, False)
+    assert [p.version for p in await _policies(db, family.child_id)] == [41, 42]  # no v43
+    assert len(await _audit(db)) == 2  # the first save's two rows only
+    assert nudger.calls == [(family.child_id, 42)]  # nudged once, for the save that wrote
+
+
+async def test_f1_1_stale_page_with_other_settings_is_still_a_conflict(
+    publish: PublishPolicy, db: Database, seed: Seed, add_policy: AddPolicy
+) -> None:
+    """Only the very settings now in force are "already saved"; anything else must not overwrite the newer rules."""
+    family = await seed()
+    await _seed_v41(family, add_policy)
+    await publish(_parent(family), family.child_id, NEW, 41, IP)  # v42 = NEW
+    with pytest.raises(PolicyConflict) as conflict:
+        await publish(_parent(family), family.child_id, OLD, 41, IP)  # a page that still shows v41's OLD
+    assert conflict.value.current_version == 42
+    assert [p.version for p in await _policies(db, family.child_id)] == [41, 42]
+
+
+async def test_f1_1_base_version_ahead_of_the_server_is_a_conflict_even_if_unchanged(
+    publish: PublishPolicy, seed: Seed, add_policy: AddPolicy
+) -> None:
+    """A page cannot know a version the server does not have: never a "saved", whatever it sends."""
+    family = await seed()
+    await _seed_v41(family, add_policy)
+    with pytest.raises(PolicyConflict) as conflict:
+        await publish(_parent(family), family.child_id, OLD, 42, IP)
+    assert conflict.value.current_version == 41
 
 
 async def test_f1_1_first_policy_is_built_from_the_default_body(

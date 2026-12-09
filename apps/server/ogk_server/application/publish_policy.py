@@ -75,17 +75,18 @@ class PublishPolicy:
 
         Raises ``NotFound`` (not the parent's child, or not a parent: 404, 04 §5.5) before
         ``PolicyConflict`` (``base_version`` is stale), so a stranger learns nothing about versions.
+        A stale ``base_version`` is a conflict *unless* ``edit`` equals what is already in force: then
+        the save has in effect happened (typically its 200 was lost) and the answer is ``changed=False``.
         """
         if actor.role != "parent" or actor.id is None:
             raise NotFound  # only a parent sets rules: "Rule set by Mom" (NT4)
         try:
-            new = await self._publish(actor, child_id, edit, base_version, ip)
+            result = await self._publish(actor, child_id, edit, base_version, ip)
         except VersionTaken:  # lost a race on a database without the SQLite write lock: same answer as a stale page
             raise PolicyConflict(await self._latest_version(actor, child_id)) from None
-        if new is None:
-            return PublishResult(base_version, False)
-        await self._nudge(child_id, new.version)
-        return PublishResult(new.version, True)
+        if result.changed:
+            await self._nudge(child_id, result.version)
+        return result
 
     async def _latest_version(self, actor: Actor, child_id: uuid.UUID) -> int:
         async with self._uow as uow:  # a fresh transaction: the failed one was rolled back
@@ -93,22 +94,25 @@ class PublishPolicy:
 
     async def _publish(
         self, actor: Actor, child_id: uuid.UUID, edit: PolicyEdit, base_version: int, ip: str | None
-    ) -> NewPolicy | None:
-        """One transaction: the stored policy, or ``None`` if ``edit`` changes nothing."""
+    ) -> PublishResult:
+        """One transaction: store the next version, or report the latest one if ``edit`` changes nothing."""
         async with self._uow as uow:
             child = await uow.children.get_owned(child_id, actor)
             latest = await uow.policies.latest(child_id, actor)
             current = 0 if latest is None else latest.version
-            if base_version != current:
+            unchanged = latest is not None and same_settings(latest.body, edit)
+            if base_version > current or (base_version < current and not unchanged):
                 raise PolicyConflict(current)
-            if latest is not None and same_settings(latest.body, edit):
-                return None  # a resent form: no version, no audit, no nudge
+            if unchanged:
+                # Already in force: a resent form, or a retry whose 200 was lost (the page still shows the
+                # older version). No version, no audit, no nudge; idempotent like any PUT.
+                return PublishResult(current, False)
             new = self._build(actor, child, latest, edit)
             await uow.policies.add(child, new)
             for action, old, changed in audit_changes(None if latest is None else latest.body, new.body):
                 await uow.audit.append(actor, ip, action, f"child:{child.id}", old, changed)
             await uow.commit()
-        return new
+        return PublishResult(new.version, True)
 
     def _build(self, actor: Actor, child: ChildRecord, latest: PolicyRecord | None, edit: PolicyEdit) -> NewPolicy:
         """The next signed policy. ``issued_at`` has whole seconds so the body and the column agree."""

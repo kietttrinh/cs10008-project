@@ -93,8 +93,10 @@ async def put_policy(
     """Publish the quotas and grids as the child's next policy: 200 ``{version, changed}``.
 
     401 no session; 404 not your child; 409 ``policy_conflict`` (+ ``current_version``) when someone
-    saved first; 422 bad input; 429 too many requests. ``changed: false`` means nothing differed
-    from the latest policy, so nothing was written.
+    saved first with other settings; 422 bad input; 429 too many requests. ``changed: false`` means
+    the settings already in force equal the request, so nothing was written; that includes a retry
+    after a lost 200 (the page still sends the older ``base_version``): the answer carries the
+    version now in force.
     """
     edit = PolicyEdit(
         quota_weekday=body.quota_min.weekday,

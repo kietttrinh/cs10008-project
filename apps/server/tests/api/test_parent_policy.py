@@ -124,6 +124,18 @@ async def test_f1_1_put_policy_same_settings_is_a_noop(
     assert await _stored(db) == (1, 0)
 
 
+async def test_f1_1_put_policy_retry_after_a_lost_200_is_200_unchanged(
+    call: Call, mother: Family, add_policy: AddPolicy, db: Database
+) -> None:
+    """The browser never got the first 200 and sends the same body again, still with base_version 41."""
+    await _seed_v41(mother, add_policy)
+    first = await call("PUT", _path(mother.child_id), json=_body())
+    retry = await call("PUT", _path(mother.child_id), json=_body())
+    assert first.json() == {"version": 42, "changed": True}
+    assert retry.status_code == 200 and retry.json() == {"version": 42, "changed": False}
+    assert await _stored(db) == (2, 2)  # v41 + v42, and only the first save's two audit rows
+
+
 # --- 401 / 404 / 409 -------------------------------------------------------------------------
 
 
