@@ -1,4 +1,4 @@
-<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 2195ee4e6e2a487fde9f2f4ae56bab33fb7edefe83821bc56744d418fe5167dc — update this file whenever the source changes -->
+<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 8e02b7c99ffa836af4a553488a17f39e9d22d9cfed8d0509ecd8f34948c8be82 — update this file whenever the source changes -->
 # 03 — Analysing the project from a Computer Networks perspective
 
 > This is the **main grading focus** ("systems and network programming techniques"). Each OGK feature is dissected along the layered model, with real byte counts and references to the lecture slides of **Kurose & Ross, *Computer Networking: A Top-Down Approach*, v9.0** in the form `[Ch-slide]`, e.g. `[2-76]` = Chapter 2, slide 76.
@@ -103,9 +103,11 @@ Requests/responses have a start line, headers and a body `[2-26]`…`[2-30]`. OG
 | 404 | Resource not owned (instead of 403) | — (anti ID-probing) |
 | 404 / 409 / 410 (pairing) | Code unknown / already used / expired (`enroll_code_not_found` / `enroll_code_used` / `enroll_code_expired`) | Show a message to the parent |
 | 404 `no_policy` | `GET /policy` while the child has no policy | Does not happen if the agent follows the heartbeat (`latest_policy_version: 0` → no download) |
+| 401 `not_authenticated` | Parent API without a valid session (every parent route until T-050) | Dashboard: go to the login page |
+| 409 `policy_conflict` (+ `current_version`) | `PUT /children/{cid}/policy` whose `base_version` is not the latest and whose settings differ from those in force: another tab saved first | Dashboard: reload the settings (a retry whose 200 was lost is not a conflict: it gets 200 `changed:false`) |
 | 413 | Event batch too large | Split the batch in half |
 | 422 | Schema error (unknown field) | Log the error, drop the broken event |
-| 429 | Rate limit exceeded (`/enroll`: 5/min/IP; heartbeat: 12/min/device, burst 6; `GET /policy`: 6/min/device, burst 3) | Respect the `Retry-After` header (+ jitter); a 429 consumes no code or token, and does not use up the bucket |
+| 429 | Rate limit exceeded (`/enroll`: 5/min/IP; heartbeat: 12/min/device, burst 6; `GET /policy`: 6/min/device, burst 3; parent API: 60/min/IP, counted before authentication) | Respect the `Retry-After` header (+ jitter); a 429 consumes no code or token, and does not use up the bucket |
 | 5xx | Server error (OGK returns problem+json `internal_error`; Caddy's 502/504 bodies are not JSON) | Exponential backoff + jitter, keep the outbox |
 
 ### 3.3 Conditional GET for policies
@@ -621,9 +623,10 @@ Nodal delay = processing + queuing + transmission + propagation `[1-47]`…`[1-4
 
 ### 10.2 Policy budget (≤ 60 s)
 
-1. The parent saves → the server pushes WS `refresh_policy` (nudge) → the agent does `GET /policy` immediately → **usually < 1 s**.
-2. Fallback when the WS is broken: heartbeat every **55 s ± 5 s** (nominally "60 s" but always ≤ 60) → worst-case delay ≤ 60 s + 1 RTT.
-3. If `GET /policy` fails (429 with `Retry-After` ≤ 10 s, timeout, 5xx), the agent retries; on every heartbeat it compares `latest_policy_version` with the version it has applied (not with the previous heartbeat), so a failed download is retried at the latest on the next heartbeat. A correct agent never reaches the limits (heartbeat at most 1 per 10 s, policy only when the version changes).
+1. The parent saves (`PUT /api/v1/children/{cid}/policy`: 1 RTT on the dashboard's open connection; the server writes version + 1, signs it and audits it in one SQLite transaction, about 1 ms plus the commit). After the commit the server pushes WS `refresh_policy` (nudge, T-044) → the agent does `GET /policy` immediately → **usually < 1 s**. *Until T-044 the nudge does nothing (`NoPolicyNudge`): item 2 is the only path.*
+2. Fallback when the WS is broken (or not built yet): heartbeat every **55 s ± 5 s** (nominally "60 s" but always ≤ 60) → mean wait ≈ 28 s, worst case ≤ 60 s. Total worst case ≈ 60 s + 1.5 RTT + transmission time: a typical 7 KB policy fits the initial window (IW10, `[3-119]`…`[3-122]`) and adds well under 1 ms of transmission; the cap of 20 000 domains (≈ 1.7 MB) needs about 7 RTTs of slow start plus 1.3 s at 10 Mbps, so ≈ 62 s.
+3. If `GET /policy` fails (429 with `Retry-After` ≤ 10 s, timeout, 5xx), the agent retries; on every heartbeat it compares `latest_policy_version` with the version it has applied (not with the previous heartbeat), so a failed download is retried at the latest on the next heartbeat. A correct agent never reaches the limits (heartbeat at most 1 per 10 s, policy only when the version changes). Downloads are level-triggered: however many saves happen between two heartbeats, the agent downloads only the newest version, once.
+4. The parent API is limited to 60 requests/min per client IP, counted **before** authentication: with the server on a VPS, the parent's phone and the child's PC behind the same home NAT share that bucket (T-050 adds a per-session bucket after login). `PUT` is idempotent: a retry whose 200 was lost gets 200 `changed:false`, not an error.
 
 ### 10.3 Daily bandwidth budget (PC used 24 h, worst case)
 
@@ -632,10 +635,12 @@ Nodal delay = processing + queuing + transmission + propagation `[1-47]`…`[1-4
 | Heartbeat | 1 440–1 570 × ~0.9 KB | 1.3–1.4 |
 | WS ping/pong | 3 456 × ~0.22 KB | 0.75 |
 | Events (aggregated) | ~300 events × ~120 B, gzip | < 0.05 |
-| Policy (when changed) | a few times × 5 KB | < 0.05 |
+| Policy (when changed) | a few times × 5–8 KB per device (the whole signed body every save; 2 000 domains ≈ 170 KB, the 20 000 cap ≈ 1.7 MB) | < 0.05 (typical) |
 | Token refresh | 96 × ~0.93 KB (on the existing HTTP/2 connection) | ≈ 0.09 |
 | Upstream DNS | Same with or without OGK (the cache even reduces it) | — |
 | **Total** | | **≈ 2.3 MB** (< 3 MB, goal G6) |
+
+Large domain lists change the Policy row: two saves of a 20 000-domain list already exceed G6, so Caddy's `encode` (zstd/gzip) and few saves matter there (T-020 measurement: a signature covers the whole body, so a delta is not possible without a protocol change).
 
 To reduce further: raise the ping to 45 s if the router allows it, or open the WS only while someone is using the PC.
 
@@ -679,6 +684,7 @@ These are normal-operation figures (1 570 beats a day; the 535 B covers HTTP/2, 
 | L9 DoH blocked | Ethernet | `tls.handshake.extensions_server_name contains "dns"` | Does any ClientHello to `cloudflare-dns.com` get through? |
 | L10 Offline/online | Ethernet | `http2 && frame contains "events"` | Unplug the network for 5 minutes, plug back in: how many requests does the event batch take, what size, any duplicates? |
 | L11 Heartbeat + 304 (lab only) | Ethernet | `tcp.port == 443 && http2.type in {0 1}` | HPACK size of the 2nd heartbeat; does the 304 have a DATA frame; is the ETag still `"v1"` after Caddy compression; which request gets 429 and what is `retry-after` |
+| L12 Save → delivery (T-020, lab only) | Server loopback (Caddy → Uvicorn, plain HTTP/1.1, no decryption) | `tcp.port == 8000 && http && (http.request.uri contains "/api/v1/" \|\| http.response)` | Publish with `OGK_ENV=dev uv run python tools/dev_enroll_code.py --publish --quota 3 3` and note the time T0. (1) Find the first heartbeat response with the new `latest_policy_version` and the `GET /policy` 200 that follows it: how long after T0, is it ≤ 60 s, and how much of the delay is waiting for the heartbeat, RTT and transmission time (`Content-Length` / link rate)? Why can the server not push it at T0 (NAT, no nudge before T-044)? (2) Compare `If-None-Match` with `ETag` and this 200 with an earlier 304: the parent changed about 10 bytes, how many bytes and TCP segments crossed the wire, does the body fit in IW10, why no delta (the signature covers the whole body)? (3) Publish 3 3, 4 4 and 5 5 within 10 s, then 5 5 again: how many `GET /policy` does the agent send and which version arrives, what does the 4th run print, is there a SYN between publish and delivery, why is there no 429? |
 
 Procedure, traffic script and capture checker for labs L1–L3, L8 and L9: `docs/guides/WIRESHARK_LABS.md`.
 
@@ -703,6 +709,7 @@ if settings.dev and (path := os.getenv("SSLKEYLOGFILE")):
 | F4 Heartbeat | 7 + 4 | Persistent HTTP, ETag/304 | `[2-25]`, `[2-48]` |
 | F4 Urgent commands | 7 + 4 + 3 | WebSocket, ping, NAT traversal | `[4-64]`…`[4-68]`, `[3-104]` |
 | F4 Pairing | 7 | REST + token, status codes 404/409/410/429 | `[2-26]`…`[2-30]`, `[2-32]` |
+| F1.1–F1.2 Rule editing | 7 | `PUT` + optimistic concurrency (`base_version`, 409), new signed version, delivered by heartbeat + ETag | `[2-26]`…`[2-30]`, `[2-48]`, `[1-47]`…`[1-49]` |
 | F5 Transport channel | 5/6 (TLS) | TLS 1.3, ALPN, SNI, pinning | `[2-16]`, `[2-56]`, `[1-60]`…`[1-64]` |
 | F5 Session | 7 | Cookie HttpOnly/Secure/SameSite | `[2-32]`…`[2-41]` |
 | Lab network | 3 + 2 | DHCP, ARP, subnet, IPv6 | `[4-44]`…`[4-57]`, `[4-70]`, `[6-44]`…`[6-47]` |
