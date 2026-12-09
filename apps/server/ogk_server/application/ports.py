@@ -291,7 +291,9 @@ class PolicyNudger(Protocol):
     """Tells a child's connected PCs that a new policy exists (WebSocket ``refresh_policy``, T-044).
 
     Best effort: called after the commit, and a failure is logged, never raised to the parent. The
-    heartbeat delivers the policy within 60 s anyway (F4.2).
+    heartbeat delivers the policy within 60 s anyway (F4.2). The caller gives up after about one
+    second, so an adapter should only queue the frames, never wait on a slow connection; and it
+    should merge several nudges for one child (``GET /policy`` allows a burst of 3 per device).
     """
 
     async def policy_published(self, child_id: uuid.UUID, version: int) -> None: ...

@@ -11,6 +11,7 @@ Owner: SV-Server · Task: T-020
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from dataclasses import dataclass
 
@@ -40,6 +41,7 @@ from ogk_server.application.ports import (
 
 log = structlog.get_logger(__name__)
 
+NUDGE_TIMEOUT_SEC = 1.0  # a stuck WebSocket must not hold the parent's answer; the heartbeat delivers anyway
 MAX_DISPLAY_LENGTH = 64  # PolicySetBy.display: what the signed body can hold
 
 
@@ -139,6 +141,7 @@ class PublishPolicy:
 
     async def _nudge(self, child_id: uuid.UUID, version: int) -> None:
         try:
-            await self._nudger.policy_published(child_id, version)
-        except Exception:  # the policy is committed; the heartbeat still delivers it (F4.2)
+            async with asyncio.timeout(NUDGE_TIMEOUT_SEC):
+                await self._nudger.policy_published(child_id, version)
+        except Exception:  # includes TimeoutError: the policy is committed; the heartbeat still delivers it (F4.2)
             log.warning("policy_nudge_failed", child_id=str(child_id), version=version)

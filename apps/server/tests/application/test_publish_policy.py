@@ -462,3 +462,27 @@ async def test_f1_1_lost_race_without_the_write_lock_is_a_conflict_not_a_500(
     assert [p.version for p in await _policies(db, family.child_id)] == [41, 42]
     assert await _audit(db) == []
     assert nudger.calls == []
+
+
+async def test_f4_2_slow_nudge_does_not_hold_the_answer(
+    publish: PublishPolicy,
+    db: Database,
+    seed: Seed,
+    add_policy: AddPolicy,
+    nudger: RecordingNudger,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A WebSocket stuck on a half-open connection must not keep the parent waiting for a committed save."""
+    family = await seed()
+    await _seed_v41(family, add_policy)
+    monkeypatch.setattr("ogk_server.application.publish_policy.NUDGE_TIMEOUT_SEC", 0.05)
+
+    async def stuck(child_id: uuid.UUID, version: int) -> None:
+        await asyncio.sleep(30)
+
+    nudger.policy_published = stuck  # type: ignore[method-assign]
+    with structlog.testing.capture_logs() as logs:
+        result = await asyncio.wait_for(publish(_parent(family), family.child_id, NEW, 41, IP), timeout=5)
+    assert result == PublishResult(42, True)
+    assert [p.version for p in await _policies(db, family.child_id)] == [41, 42]
+    assert [entry["event"] for entry in logs] == ["policy_nudge_failed"]
