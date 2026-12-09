@@ -9,7 +9,7 @@ adapters live in ``infra/``. Usage, as in 05 §3.2::
         ...
         await u.commit()  # leaving the block without commit rolls everything back
 
-Owner: SV-Server · Task: T-011
+Owner: SV-Server · Task: T-011, T-020
 """
 
 from __future__ import annotations
@@ -31,26 +31,31 @@ class NotFound(Exception):
 class Actor:
     """Who performs an action, decided once by authentication and never widened afterwards.
 
-    ``parent``/``admin``: a dashboard account (``id``). ``child-view``: read-only view of one child,
-    derived from a device access token (``child_id``). ``system``: an automatic job (no id).
+    ``parent``/``admin``: a dashboard account (``id``) that may carry the ``display`` name the child
+    sees as "rule set by" (NT4; T-050 fills it from the decrypted account name). ``child-view``:
+    read-only view of one child, derived from a device access token (``child_id``). ``system``: an
+    automatic job (no id).
     """
 
     role: ActorRole
     id: uuid.UUID | None = None
     child_id: uuid.UUID | None = None
+    display: str | None = None
 
     def __post_init__(self) -> None:
         has_account = self.role in ("parent", "admin")
         if has_account != (self.id is not None) or (self.role == "child-view") != (self.child_id is not None):
             raise ValueError(f"incoherent actor for role {self.role!r}")
+        if self.display is not None and not has_account:
+            raise ValueError(f"incoherent actor for role {self.role!r}: only an account has a display name")
 
     @classmethod
-    def parent(cls, account_id: uuid.UUID) -> Actor:
-        return cls(role="parent", id=account_id)
+    def parent(cls, account_id: uuid.UUID, display: str | None = None) -> Actor:
+        return cls(role="parent", id=account_id, display=display)
 
     @classmethod
-    def admin(cls, account_id: uuid.UUID) -> Actor:
-        return cls(role="admin", id=account_id)
+    def admin(cls, account_id: uuid.UUID, display: str | None = None) -> Actor:
+        return cls(role="admin", id=account_id, display=display)
 
     @classmethod
     def child_view(cls, child_id: uuid.UUID) -> Actor:
