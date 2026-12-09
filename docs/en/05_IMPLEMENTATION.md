@@ -1,4 +1,4 @@
-<!-- source: docs/05_IMPLEMENTATION.md sha256: d7c3c66f74bb421f4032cd6c43743908163e8b90c66d313416b2a98ff0b64db4 — update this file whenever the source changes -->
+<!-- source: docs/05_IMPLEMENTATION.md sha256: edd0b55bd14f7c81e1a683be3c1a61be196cc94a4714a7283712817e07ac448f — update this file whenever the source changes -->
 # 05 — Detailed implementation guide
 
 > From a blank machine to the demo. Each step has concrete commands, skeleton code and a "Definition of Done". The core has been moved into `packages/` and `apps/` and **its tests already pass** (the originals are still kept in [`reference/`](../../reference/)) (pytest, Linux) for the core: domain (schedule, time counting, clock-tamper protection), DnsGuard (UDP+TCP, pipeline, SafeSearch, cache) and server (idempotent ingest, anti-IDOR, command signing, WebSocket). The parts that call Windows APIs (service, WMI, DPAPI, firewall, tray) are skeletons that **must be tried out on Windows** during implementation.
@@ -212,27 +212,37 @@ Run: `uv run uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000 --proxy-he
 
 ```python
 class PublishPolicy:
-    """Application service: 1 transaction = bump version + sign + audit + create nudge."""
+    """Application service: 1 transaction = version check + sign + store + audit; the nudge comes after the commit."""
 
-    def __init__(self, uow: UnitOfWork, signer: PolicySigner, hub: CommandHub, clock: Clock): ...
+    def __init__(self, uow: UnitOfWork, signer: PolicySigner, nudger: PolicyNudger, clock: Clock): ...
 
-    async def __call__(self, actor: Actor, child_id: UUID, change: PolicyChange, ip: str) -> SignedPolicy:
+    async def __call__(
+        self, actor: Actor, child_id: UUID, edit: PolicyEdit, base_version: int, ip: str | None
+    ) -> PublishResult:
+        if actor.role != "parent":
+            raise NotFound  # only a parent sets rules (NT4)
         async with self.uow as u:
-            child = await u.children.get_owned(child_id, actor)  # anti-IDOR
-            old = await u.policies.latest(child.id)
-            body = old.apply(change).bump_version(
-                issued_at=self.clock.now(), expires_in=timedelta(days=7), set_by=actor.display
-            )
-            signed = self.signer.sign(body)
-            await u.policies.add(signed)
-            await u.audit.append(
-                actor, ip, "policy.update", target=str(child.id), old=old.diff_view(), new=body.diff_view()
-            )
+            child = await u.children.get_owned(child_id, actor)  # anti-IDOR, before any version is revealed
+            latest = await u.policies.latest(child.id, actor)
+            current = latest.version if latest else 0
+            unchanged = latest is not None and same_settings(latest.body, edit)
+            if base_version > current or (base_version < current and not unchanged):
+                raise PolicyConflict(current)  # 409: someone saved first
+            if unchanged:  # resent form, or a retry after a lost 200
+                return PublishResult(current, changed=False)
+            body = next_body(base, edit, policy_id=uuid4(), version=current + 1, issued_at=now, display=actor.display)
+            new = NewPolicy(id=..., version=current + 1, body=body, signature=self.signer.sign(body), kid=self.signer.kid, ...)
+            await u.policies.add(child, new)  # UNIQUE(child_id, version): the last line of defence
+            for action, old, changed in audit_changes(latest_body, body):  # one row per changed group
+                await u.audit.append(actor, ip, action, f"child:{child.id}", old, changed)
             await u.commit()
-        for d in await self.uow.devices.of_child(child.id):
-            await self.hub.nudge(d.id, "refresh_policy")  # WS, fire and forget
-        return signed
+        await self._nudge(child.id, new.version)  # after the commit; 1 s limit, errors logged, never raised
+        return PublishResult(new.version, changed=True)
 ```
+
+- `base_version` is the version the dashboard page holds (`GetScheduleSettings` returns it as `policy_version`; 0 if the child has no policy). A stale one is a conflict, unless the request equals the settings already in force.
+- `next_body` copies the latest body, replaces only the quotas and the two grids, stamps `set_by` and the times, and validates the result with the agent's own strict `PolicyBody` **before** it is signed. Everything the task does not edit is carried over unchanged.
+- Where the database has no `BEGIN IMMEDIATE` (PostgreSQL), a lost race ends in `VersionTaken` from `policies.add`, which the use case turns into the same `PolicyConflict`.
 
 ### 3.3 Idempotent event ingest
 
