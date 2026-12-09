@@ -27,6 +27,10 @@ class NotFound(Exception):
     """The row does not exist *or* this actor may not see it. Both are a 404 (04 §5.5)."""
 
 
+class VersionTaken(Exception):
+    """``PolicyRepo.add``: another writer already stored this ``(child, version)`` (a lost race, T-020)."""
+
+
 @dataclass(frozen=True)
 class Actor:
     """Who performs an action, decided once by authentication and never widened afterwards.
@@ -249,7 +253,8 @@ class PolicyRepo(Protocol):
         """Store a new version. Takes a ``ChildRecord``, which only ``children.get_owned`` makes.
 
         So a caller cannot insert a policy for a child it has not checked (anti-IDOR by type, T-020).
-        ``UNIQUE(child_id, version)`` is the last line of defence against two writers.
+        ``UNIQUE(child_id, version)`` is the last line of defence against two writers: a taken version
+        raises ``VersionTaken``, and the transaction stays usable (the insert runs in a savepoint).
         """
         ...
 

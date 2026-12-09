@@ -16,6 +16,7 @@ from datetime import datetime
 from typing import Any, cast
 
 from sqlalchemy import CursorResult, Select, delete, func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ogk_server.application.ports import (
@@ -28,6 +29,7 @@ from ogk_server.application.ports import (
     NotFound,
     PolicyRecord,
     RefreshTokenRecord,
+    VersionTaken,
 )
 from ogk_server.infra.models import Child, Device, EnrollCode, Policy, RefreshToken
 
@@ -202,21 +204,33 @@ class SqlPolicyRepo:
         return None if row is None else PolicyRecord(row.version, row.body, row.signature, row.kid)
 
     async def add(self, child: ChildRecord, policy: NewPolicy) -> None:
-        """Insert one row; a duplicate ``(child_id, version)`` raises ``IntegrityError`` at the flush."""
-        self._s.add(
-            Policy(
-                id=policy.id,
-                child_id=child.id,
-                version=policy.version,
-                body=policy.body,
-                signature=policy.signature,
-                kid=policy.kid,
-                issued_at=policy.issued_at,
-                expires_at=policy.expires_at,
-                created_by=policy.created_by,
-            )
+        """Insert one row; ``VersionTaken`` if ``(child_id, version)`` already exists.
+
+        The insert runs in a savepoint, so after a failure the outer transaction is still usable
+        (PostgreSQL aborts it otherwise). Any other integrity error (a bad row) is re-raised.
+        """
+        row = Policy(
+            id=policy.id,
+            child_id=child.id,
+            version=policy.version,
+            body=policy.body,
+            signature=policy.signature,
+            kid=policy.kid,
+            issued_at=policy.issued_at,
+            expires_at=policy.expires_at,
+            created_by=policy.created_by,
         )
-        await self._s.flush()
+        try:
+            async with self._s.begin_nested():
+                self._s.add(row)
+                await self._s.flush()
+        except IntegrityError:
+            taken = await self._s.scalar(
+                select(Policy.id).where(Policy.child_id == child.id, Policy.version == policy.version)
+            )
+            if taken is None:
+                raise
+            raise VersionTaken from None
 
 
 def _scoped[T](stmt: Select[T], child_id: uuid.UUID, actor: Actor) -> Select[T]:

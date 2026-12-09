@@ -5,12 +5,13 @@ Owner: SV-Server · Task: T-012, T-020
 
 from __future__ import annotations
 
+import dataclasses
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import pytest
-from ogk_server.application.ports import Actor, ChildRecord, NewPolicy, NotFound, PolicyRecord
+from ogk_server.application.ports import Actor, ChildRecord, NewPolicy, NotFound, PolicyRecord, VersionTaken
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import Policy
 from ogk_server.infra.repositories import SqlPolicyRepo
@@ -118,9 +119,32 @@ async def test_f1_1_add_refuses_a_duplicate_version(db: Database, seed: Seed) ->
     family = await seed()
     child = ChildRecord(family.child_id, family.parent_id)
     await _add(db, child, _new_policy(1, family.parent_id))
-    with pytest.raises(IntegrityError):
+    with pytest.raises(VersionTaken):
         await _add(db, child, _new_policy(1, family.parent_id))
     assert (await _latest(db, family.child_id, Actor.parent(family.parent_id)))[0] == 1  # the first one stayed
+
+
+async def test_f1_1_add_does_not_hide_other_integrity_errors(db: Database, seed: Seed) -> None:
+    """Only a taken (child, version) is "version taken"; a bad row (here: a 63-byte signature) stays an error."""
+    family = await seed()
+    child = ChildRecord(family.child_id, family.parent_id)
+    bad = dataclasses.replace(_new_policy(1, family.parent_id), signature=b"s" * 63)
+    with pytest.raises(IntegrityError):
+        await _add(db, child, bad)
+
+
+async def test_f1_1_add_after_a_taken_version_leaves_the_session_usable(db: Database, seed: Seed) -> None:
+    """On PostgreSQL a failed INSERT aborts the transaction unless it ran in a savepoint."""
+    family = await seed()
+    child = ChildRecord(family.child_id, family.parent_id)
+    await _add(db, child, _new_policy(1, family.parent_id))
+    async with db.sessions() as session:
+        repo = SqlPolicyRepo(session)
+        with pytest.raises(VersionTaken):
+            await repo.add(child, _new_policy(1, family.parent_id))
+        await repo.add(child, _new_policy(2, family.parent_id))  # same transaction, still works
+        await session.commit()
+    assert (await _latest(db, family.child_id, Actor.parent(family.parent_id)))[0] == 2
 
 
 async def test_f1_1_add_keeps_older_versions(db: Database, seed: Seed) -> None:

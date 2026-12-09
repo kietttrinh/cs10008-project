@@ -21,13 +21,14 @@ from ogk_core.crypto.signing import verify
 from ogk_core.domain.schedule import Schedule
 from ogk_core.protocol.messages import PolicyBody, SignedEnvelope
 from ogk_server.application.policy_edit import PolicyEdit, default_policy_body, next_body
-from ogk_server.application.ports import Actor, NotFound
+from ogk_server.application.ports import Actor, NotFound, PolicyRecord
 from ogk_server.application.publish_policy import PolicyConflict, PublishPolicy, PublishResult
 from ogk_server.infra.audit import SqlAuditRepo
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import AuditLog, Policy
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
+from ogk_server.infra.repositories import SqlPolicyRepo
 from ogk_server.infra.uow import SqlUnitOfWork
 from ogk_server.settings import SigningKey
 from sqlalchemy import func, select
@@ -432,3 +433,32 @@ async def test_f1_1_publish_hides_a_corrupt_stored_body_from_the_error(
     with pytest.raises(ValueError, match="invalid policy body") as error:
         await publish(_parent(family), family.child_id, NEW, 1, IP)
     assert "Private" not in str(error.value) and error.value.__cause__ is None and error.value.__suppress_context__
+
+
+async def test_f1_1_lost_race_without_the_write_lock_is_a_conflict_not_a_500(
+    publish: PublishPolicy,
+    db: Database,
+    seed: Seed,
+    add_policy: AddPolicy,
+    nudger: RecordingNudger,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Databases without BEGIN IMMEDIATE (PostgreSQL): both writers read v41, the loser's INSERT of v42 fails.
+
+    Simulated by serving a stale "latest" while v42 already exists; the answer must still be the 409.
+    """
+    family = await seed()
+    v41 = await _seed_v41(family, add_policy)
+    await add_policy(family.child_id, 42)
+    stale = PolicyRecord(41, v41, b"s" * 64, KID)
+
+    async def stale_latest(self: SqlPolicyRepo, child_id: uuid.UUID, actor: Actor) -> PolicyRecord:
+        return stale
+
+    monkeypatch.setattr(SqlPolicyRepo, "latest", stale_latest)
+    with pytest.raises(PolicyConflict) as conflict:
+        await publish(_parent(family), family.child_id, NEW, 41, IP)
+    assert conflict.value.current_version == 42
+    assert [p.version for p in await _policies(db, family.child_id)] == [41, 42]
+    assert await _audit(db) == []
+    assert nudger.calls == []
