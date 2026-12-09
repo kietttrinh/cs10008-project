@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from fastapi import FastAPI
-from ogk_core.crypto.signing import verify
+from ogk_core.crypto.signing import SignatureRejected, verify
 from ogk_core.domain.policy_parser import parse_policy_body
 from ogk_core.domain.schedule import Schedule
 from ogk_core.protocol.messages import EnrollResponse, SignedEnvelope
@@ -26,7 +26,9 @@ from ogk_server.application.ports import Actor
 from ogk_server.auth.deps import current_parent
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import AuditLog, Policy
+from ogk_server.settings import Settings, load_server_keys
 from sqlalchemy import func, select
+from structlog.testing import capture_logs
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -292,3 +294,60 @@ async def test_f1_1_concurrent_puts_one_wins_one_conflicts(
     async with db.sessions() as session:
         versions = sorted((await session.scalars(select(Policy.version))).all())
     assert versions == [41, 42]
+
+
+# --- review T-020: gaps found by /sec-review ----------------------------------------------------
+
+
+async def test_f4_2_nudge_failure_still_returns_200(
+    app: FastAPI, call: Call, mother: Family, add_policy: AddPolicy, db: Database
+) -> None:
+    """Through the real route: a broken hub cannot turn a saved policy into an error."""
+
+    class BrokenHub:
+        async def policy_published(self, child_id: uuid.UUID, version: int) -> None:
+            raise ConnectionError("hub is down")
+
+    app.state.policy_nudger = BrokenHub()
+    await _seed_v41(mother, add_policy)
+    response = await call("PUT", _path(mother.child_id), json=_body())
+    assert response.status_code == 200 and response.json() == {"version": 42, "changed": True}
+    assert await _stored(db) == (2, 2)
+
+
+async def test_f1_1_put_policy_logs_ids_only(call: Call, app: FastAPI, family: Family, add_policy: AddPolicy) -> None:
+    """The route's own INFO line and the use case's lines: ids and outcome only (never rules, name or IP)."""
+    _login(app, Actor.parent(family.parent_id, display="Mẹ Lan Private"))
+    await _seed_v41(family, add_policy)
+    with capture_logs() as logs:
+        response = await call("PUT", _path(family.child_id), json=_body(), peer=PARENT_IP)
+    assert response.status_code == 200
+    published = [entry for entry in logs if entry["event"] == "policy_published"]
+    assert published == [
+        {
+            "event": "policy_published",
+            "log_level": "info",
+            "child_id": str(family.child_id),
+            "version": 42,
+            "changed": True,
+        }
+    ]
+    for hidden in ("Private", NIGHT.to_b64(), PARENT_IP, "quota"):
+        assert hidden not in repr(logs)
+
+
+async def test_f4_3_published_policy_is_signed_with_the_policy_key_not_the_token_key(
+    app: FastAPI, call: Call, mother: Family, add_policy: AddPolicy, db: Database, settings: Settings
+) -> None:
+    """The wiring in main._wire, both ways: verifies with the pinned policy key, fails with the token key."""
+    await _seed_v41(mother, add_policy)
+    assert (await call("PUT", _path(mother.child_id), json=_body())).status_code == 200
+    async with db.sessions() as session:
+        row = (await session.scalars(select(Policy).where(Policy.version == 42))).one()
+    envelope = SignedEnvelope(body=row.body, kid=row.kid, sig=base64.b64encode(row.signature).decode())
+    keys = load_server_keys(settings)
+    pinned = Ed25519PublicKey.from_public_bytes(base64.b64decode(app.state.server_pubkey))
+    assert row.kid == keys.policy.kid == app.state.policy_kid
+    assert verify({row.kid: pinned}, envelope) == row.body
+    with pytest.raises(SignatureRejected, match="bad_signature"):
+        verify({row.kid: keys.token.private.public_key()}, envelope)
