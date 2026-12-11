@@ -1,4 +1,4 @@
-<!-- source: docs/05_IMPLEMENTATION.md sha256: a9ce22301df10055fd4d9a4bedebef252d1af7db4d2e804f876a10c7b3acb3b7 — update this file whenever the source changes -->
+<!-- source: docs/05_IMPLEMENTATION.md sha256: 4423f20a7319fd218bde5bc375d629824a216c61591e876eb1c4eed4369c6536 — update this file whenever the source changes -->
 # 05 — Detailed implementation guide
 
 > From a blank machine to the demo. Each step has concrete commands, skeleton code and a "Definition of Done". The core has been moved into `packages/` and `apps/` and **its tests already pass** (the originals are still kept in [`reference/`](../../reference/)) (pytest, Linux) for the core: domain (schedule, time counting, clock-tamper protection), DnsGuard (UDP+TCP, pipeline, SafeSearch, cache) and server (idempotent ingest, anti-IDOR, command signing, WebSocket). The parts that call Windows APIs (service, WMI, DPAPI, firewall, tray) are skeletons that **must be tried out on Windows** during implementation.
@@ -598,9 +598,17 @@ def frame(msg: BaseModel) -> bytes:
     return struct.pack("!I", len(b)) + b
 ```
 
-Service → tray messages: `StatusUpdate`, `Warn(minutes)`, `ShowBlocked(decision)`, `GraceStart(seconds, decision)`, `LockNow(decision)`, `TodayReport`, `RequestUpdate`, `RulesSummary`, `PolicyChanges`. Tray → service: `Hello(session_id)`, `InputActivity(idle_sec)`, `ForegroundApp(exe)`, `ChildRequest(kind, subject, minutes, reason)`, `QueryView(view)`.
+The service sends `StatusUpdate`, `Warn(minutes)`, `ShowBlocked(decision)`, `GraceStart(seconds, decision)`, `LockNow(decision)`, `TodayReport`, `RequestUpdate`, `RulesSummary`, `PolicyChanges`, `ShowLockScreen` and `ClearLockScreen` to the tray. The tray sends `Hello(session_id)`, `InputActivity(idle_sec)`, `ForegroundApp(exe)`, `ChildRequest(kind, subject, minutes, reason)`, `QueryView(view)` and `LockScreenShown` to the service.
 
-Create the pipe with an ACL (pywin32): `win32pipe.CreateNamedPipe(r"\\.\pipe\ogk", PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, …, sa)` where `sa` is a SECURITY_ATTRIBUTES built from the SDDL `D:(A;;GA;;;SY)(A;;GRGW;;;IU)` (SYSTEM full, Interactive Users read/write).
+To create the pipe with an ACL using pywin32, call `win32pipe.CreateNamedPipe(r"\\.\pipe\ogk", PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, …, sa)`. Build `sa`, a `SECURITY_ATTRIBUTES` value, from the SDDL `D:(A;;GA;;;SY)(A;;0x12019b;;;IU)`. SYSTEM has full control, and Interactive Users may only read and write data. Generic write (`GW`) includes `FILE_CREATE_PIPE_INSTANCE`, which allows creating another pipe instance. With this right, a program running under the child's account could impersonate the service. The client opens the pipe with access `0x12008b`.
+
+#### Duties of the tray (contract for SV-UI)
+
+- Open the pipe with access `0x12008b` and the flags `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`. Check the pipe's owner before sending or handling messages. If the owner cannot be read or is neither SYSTEM nor the Administrators group, close the handle and report `pipe_server_untrusted`.
+- Send `Hello` as the first frame within 5 seconds of the service accepting the connection (`BridgeTimings.hello_sec`). Use the tray process's actual Windows session ID. The service checks that it matches both the process session reported by Windows and the active console session.
+- While the session is unlocked, send at least one message at intervals shorter than `BridgeTimings.silent_sec` (15 seconds). The service requires no frames while the tray's session is locked. From the moment the session unlocks, the tray has a full 15 seconds to send its next message.
+- In overlay mode, show the full-screen lock when `ShowLockScreen` (`lock_screen`) arrives. Send `LockScreenShown` (`lock_shown`) only once the lock screen is visible, with the same `generation` as the request. The service assigns an increasing `generation` to each new lock announcement. It confirms the current lock only when both the number and the tray's session match. On `ClearLockScreen` (`lock_clear`), dismiss an overlay whose `generation` is at or below the value in the message. The service uses `0` when it has never issued a lock request.
+- The service accepts `QueryView` and currently sends no reply to it.
 
 ### 4.11 Launching and supervising the tray (NT1)
 
