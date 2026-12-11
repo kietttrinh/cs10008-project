@@ -10,7 +10,7 @@ The ports are deliberately thin: they read or change system state and nothing el
 The decisions (what to block, when to back up, when to restore) stay in the modules,
 where they can be tested on any machine.
 
-Owner: SV-Client · Tasks: T-030, T-031, T-052
+Owner: SV-Client · Tasks: T-030, T-031, T-052, T-079
 """
 
 from __future__ import annotations
@@ -19,6 +19,56 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Protocol
+
+# ---------------------------------------------------------------- lock screen (T-079)
+
+
+@dataclass(frozen=True, slots=True)
+class LockScreenRequest:
+    """What the lock overlay must show to the child.
+
+    `generation` identifies this lock announcement so stale acknowledgements are ignored.
+    `reason_code` and `set_by` are required by NT4 ("reason and who set the rule") so a lock
+    screen can never be shown without an explanation.
+
+    Owner: SV-Client · Task: T-079
+    """
+
+    generation: int
+    reason_code: str
+    set_by: str
+
+    def __post_init__(self) -> None:
+        if type(self.generation) is not int or self.generation < 1:
+            raise ValueError("generation must be a positive int")
+        if not self.reason_code.strip():
+            raise ValueError("reason_code must not be empty (NT4)")
+        if not self.set_by.strip():
+            raise ValueError("set_by must not be empty (NT4)")
+
+
+class LockPresenter(Protocol):
+    """Displays or dismisses the lock overlay in the child's session.
+
+    Owner: SV-Client · Task: T-079
+    """
+
+    async def show(self, request: LockScreenRequest) -> None:
+        """Ask the user-session UI to display the lock screen for `request`."""
+
+    async def clear(self, generation: int) -> None:
+        """Ask the user-session UI to dismiss the lock screen up to `generation`."""
+
+
+class TrayLauncher(Protocol):
+    """Starts the user-session tray process inside a specific Windows session.
+
+    Owner: SV-Client · Task: T-079
+    """
+
+    async def launch_in_session(self, session_id: int) -> bool:
+        """Launch the tray in `session_id`; return True if the process was started."""
+
 
 # ---------------------------------------------------------------- processes (T-030)
 
@@ -159,18 +209,32 @@ class DohEndpoint:
 
 @dataclass(frozen=True, slots=True)
 class DohStatus:
-    firewall_rules: int  # rules whose name starts with "OGK "
+    """Summarize managed firewall rules and browser values without exposing their targets.
+
+    Owner: SV-Client · Task: T-081
+    """
+
+    firewall_rules: int  # rules whose name starts with "OGK block "
     browser_policies: tuple[str, ...]  # names of the registry values OGK has set
+    doh_rules: int = 0
+    dot_rules: int = 0
+    dns_rules: int = 0
 
 
 class DohBlocker(Protocol):
     """Closes the DNS-over-HTTPS side doors. Everything OGK creates is named `OGK ...`."""
 
-    def apply(self, endpoints: Sequence[DohEndpoint]) -> None:
-        """Create the firewall rules and the browser policies. Idempotent."""
+    def apply(self, endpoints: Sequence[DohEndpoint], *, allow_proxy: bool = False) -> None:
+        """Apply DNS protections and optionally leave browser proxies enabled.
+
+        Owner: SV-Client · Task: T-081
+        """
 
     def restore(self) -> None:
-        """Remove ONLY what `apply` created and put back the values that existed before."""
+        """Remove OGK block rules and put back the browser values saved by apply.
+
+        Owner: SV-Client · Task: T-081
+        """
 
     def status(self) -> DohStatus: ...
 

@@ -1,4 +1,4 @@
-<!-- source: docs/05_IMPLEMENTATION.md sha256: f04d7184085ac0238b58f63348e32402816e313aa669668da0d3696a94fc5154 — update this file whenever the source changes -->
+<!-- source: docs/05_IMPLEMENTATION.md sha256: ddde9141aec1ca13ef738d86593b56df37aab21b8cd91bef00822f5ee4b4dfd1 — update this file whenever the source changes -->
 # 05 — Detailed implementation guide
 
 > From a blank machine to the demo. Each step has concrete commands, skeleton code and a "Definition of Done". The core has been moved into `packages/` and `apps/` and **its tests already pass** (the originals are still kept in [`reference/`](../../reference/)) (pytest, Linux) for the core: domain (schedule, time counting, clock-tamper protection), DnsGuard (UDP+TCP, pipeline, SafeSearch, cache) and server (idempotent ingest, anti-IDOR, command signing, WebSocket). The parts that call Windows APIs (service, WMI, DPAPI, firewall, tray) are skeletons that **must be tried out on Windows** during implementation.
@@ -491,23 +491,32 @@ New policy → `PolicyFilter.rules` is replaced **as a whole** (assigning a new 
 
 ### 4.6 Firewall (installer, runs as Admin)
 
+The rules and browser policies are **not** a fixed script in the installer. `ogk-service doh-apply` (Windows, elevated) creates them (`ogk_agent/platform/windows/firewall.py`). Every rule is an outbound block named `OGK block ...`:
+
+| Rule name | What it blocks | Programs |
+|-----------|----------------|----------|
+| `OGK block DoH <host> <TCP\|UDP> 443` | Port 443 only, to the non-loopback addresses of that host in the selected endpoint list (`%ProgramData%\OGK\doh_endpoints.csv` if present, otherwise `data/doh_endpoints.csv`) | all |
+| `OGK block DoT <TCP\|UDP> 853` | Port 853 to every non-loopback address (one global pair) | all |
+| `OGK block DNS <exe> <TCP\|UDP> 53` | Port 53 to every non-loopback address | one program path per rule |
+
+The per-program rules cover Chrome, Edge, Firefox and Brave (under `Program Files` and `Program Files (x86)`), and `nslookup.exe`, `curl.exe` and `powershell.exe` from both `System32` and `SysWOW64`. A rule is created only for a file that exists. The display name uses the file name, so two paths of one program give two rules with the same name. Example:
+
 ```powershell
-# Simple approach (see the warning below): block direct DNS/DoT for common programs
-$apps = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
-        "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
-        "$env:ProgramFiles\Mozilla Firefox\firefox.exe",
-        "$env:SystemRoot\System32\nslookup.exe"
-foreach ($a in $apps) {
-  New-NetFirewallRule -DisplayName "OGK block direct DNS $(Split-Path $a -Leaf)" -Direction Outbound `
-    -Program $a -Protocol UDP -RemotePort 53,853 -Action Block
-  New-NetFirewallRule -DisplayName "OGK block direct DNS TCP $(Split-Path $a -Leaf)" -Direction Outbound `
-    -Program $a -Protocol TCP -RemotePort 53,853 -Action Block
-}
+New-NetFirewallRule -DisplayName 'OGK block DNS nslookup.exe UDP 53' -Direction Outbound -Action Block `
+  -Protocol UDP -RemotePort 53 -Program 'C:\Windows\SysWOW64\nslookup.exe' `
+  -RemoteAddress ('0.0.0.0-126.255.255.255','128.0.0.0-255.255.255.255','::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff')
 ```
 
-The DoH part is **not** a fixed list in an installer script. `ogk-service doh-apply` (Windows, elevated) reads `data/doh_endpoints.csv` and sets, in this order: a backup of the current state in `doh_backup.json` (written first, read back through a strict model), the firewall rules named `OGK block DoH ...` (TCP/UDP 443 and 853 to the listed addresses) and the browser policies (Chrome and Edge `DnsOverHttpsMode=off`, Firefox `DNSOverHTTPS\Enabled=0` and `Locked=1`). `ogk-service doh-restore` removes only the `OGK *` rules and only the registry values that OGK created, using that backup. The addresses are CDN addresses that the names resolved to on one day, so the rules are a second layer behind the DNS block of the host names; `doh-refresh` (T-081) renews them. The installer (T-060) is expected to call `doh-apply` on install and `dns-restore` plus `doh-restore` on uninstall.
+Machine-wide browser policies (`HKLM\SOFTWARE\Policies`):
 
-> ⚠ Windows Firewall: **Block wins over Allow** when both match (except for "override block rules", which only works with IPsec). So you **cannot** write "Allow the service + Block everything else" with 2 ordinary rules. The script above is the simple approach (blocking per program). The comprehensive approach is WFP directly (own sub-layer, a high-weight PERMIT filter for `FWPM_CONDITION_ALE_APP_ID = ogk-service.exe`, a low-weight BLOCK filter for ports 53/853) — bonus points if achieved. See [03 §8.6](03_NETWORK_ANALYSIS.md). The team must **verify on the VM** with `nslookup example.com 8.8.8.8` (must fail) and that DnsGuard can still query upstream. Record the result in the report.
+- Chrome, Edge and Brave: `DnsOverHttpsMode="off"`, `BuiltInDnsClientEnabled=0`, `ProxySettings={"ProxyMode":"direct"}`.
+- Firefox: `DNSOverHTTPS\Enabled=0` and `Locked=1`; `Proxy\Mode="none"` and `Locked=1`.
+
+That is 13 values by default. With `allow_proxy = true` in `%ProgramData%\OGK\config.toml` (for a network that needs a proxy, such as a school), the 5 proxy values are not set (8 remain), and proxy values that an earlier run replaced are put back.
+
+`doh-apply` works in this order: read the endpoint list and `config.toml` (an invalid config prints its error code and changes nothing); check every name, address and program path; save the previous policy values in `doh_backup.json` (written first, through a strict model); remove the old `OGK block *` rules; add the new rules; write the policies and read each one back. `ogk-service doh-restore` removes the `OGK block *` rules, puts the saved values back, deletes the values that did not exist before, and removes the keys OGK created if they are empty. The DoH addresses are CDN addresses that the names resolved to on one day, so these rules are a second layer behind the DNS block of the host names; a `doh-refresh` command to renew them is planned (T-081 P2), not built. The installer (T-060) is expected to call `doh-apply` on install and `dns-restore` plus `doh-restore` on uninstall.
+
+> ⚠ Windows Firewall: **Block wins over Allow** when both match (except for "override block rules", which only works with IPsec). So you **cannot** write "Allow the service + Block everything else" with 2 ordinary rules. OGK therefore blocks port 53 per program path: the agent's own forwarder has no rule, but the same tool run from another path is not blocked either (see the known limits in [03 §5.7](03_NETWORK_ANALYSIS.md)). The comprehensive approach is WFP directly (own sub-layer, a high-weight PERMIT filter for `FWPM_CONDITION_ALE_APP_ID = ogk-service.exe`, a low-weight BLOCK filter for ports 53/853), which is not built; bonus points if achieved. See [03 §8.6](03_NETWORK_ANALYSIS.md). The team must **verify on the VM** with `nslookup example.com 8.8.8.8` (must fail) and that DnsGuard can still query upstream. Record the result in the report.
 
 ### 4.7 SyncClient — httpx keep-alive, HTTP/2, CA pinning
 
@@ -626,7 +635,7 @@ def frame(msg: BaseModel) -> bytes:
     return struct.pack("!I", len(b)) + b
 ```
 
-Service → tray messages: `StatusUpdate`, `Warn(minutes)`, `ShowBlocked(decision)`, `LockNow(decision)`, `ShowNotice`. Tray → service: `InputActivity(idle_sec)`, `ChildRequest(kind, subject, minutes, note)`, `ForegroundApp(exe)`, `Hello(session_id)`.
+Service → tray messages: `StatusUpdate`, `Warn(minutes)`, `ShowBlocked(decision)`, `GraceStart(seconds, decision)`, `LockNow(decision)`, `TodayReport`, `RequestUpdate`, `RulesSummary`, `PolicyChanges`. Tray → service: `Hello(session_id)`, `InputActivity(idle_sec)`, `ForegroundApp(exe)`, `ChildRequest(kind, subject, minutes, reason)`, `QueryView(view)`.
 
 Create the pipe with an ACL (pywin32): `win32pipe.CreateNamedPipe(r"\\.\pipe\ogk", PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, …, sa)` where `sa` is a SECURITY_ATTRIBUTES built from the SDDL `D:(A;;GA;;;SY)(A;;GRGW;;;IU)` (SYSTEM full, Interactive Users read/write).
 

@@ -24,7 +24,9 @@ ErrorCode = Literal["config_unreadable", "config_malformed", "config_unknown_key
 
 _MAX_CONFIG_BYTES = 64 * 1024  # 64 KB upper bound protects against accidental huge files
 _STRATEGY_RE = re.compile(r"^[a-z_]{1,32}$")
-_ALLOWED_KEYS = frozenset({"device_id", "child_id", "server_url", "strategy", "language", "allow_insecure_dev"})
+_ALLOWED_KEYS = frozenset(
+    {"device_id", "child_id", "server_url", "strategy", "language", "allow_insecure_dev", "allow_proxy"}
+)
 
 
 class ConfigError(ValueError):
@@ -56,11 +58,12 @@ class AgentConfig:
     strategy: str = "degraded_safe"
     language: Literal["vi", "en"] = "vi"
     allow_insecure_dev: bool = False
+    allow_proxy: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "device_id", _validate_optional_uuid(self.device_id))
         object.__setattr__(self, "child_id", _validate_optional_uuid(self.child_id))
-        if not isinstance(self.allow_insecure_dev, bool):
+        if not isinstance(self.allow_insecure_dev, bool) or not isinstance(self.allow_proxy, bool):
             raise ConfigError("config_bad_value")
         object.__setattr__(
             self,
@@ -95,6 +98,7 @@ def load_config(path: Path) -> AgentConfig:
         strategy=data.get("strategy", "degraded_safe"),
         language=data.get("language", "vi"),
         allow_insecure_dev=data.get("allow_insecure_dev", False),
+        allow_proxy=data.get("allow_proxy", False),
     )
 
 
