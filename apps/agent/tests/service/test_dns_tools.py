@@ -12,6 +12,7 @@ from ogk_agent.platform.fake.firewall import FakeDohBlocker
 from ogk_agent.platform.fake.service_entry import FakeServiceEntry
 from ogk_agent.platform.ports import AdapterDns, DohBackupError, DohEndpoint, DohStatus, PortOwner
 from ogk_agent.service import __main__ as entry
+from ogk_agent.service.config import ConfigError
 from ogk_agent.service.dns_tools import diagnose, doh_restore
 
 
@@ -21,8 +22,19 @@ def no_service() -> FakeServiceEntry:
 
 def test_f2_3_port_in_use_diagnosis(capsys: pytest.CaptureFixture[str]) -> None:
     probe = FakePortOwnerProbe([PortOwner("udp", 42, "svchost.exe", "SharedAccess")])
-    assert entry.main(["ogk-service", "diagnose"], platform="win32", load_entry=no_service, port_probe=probe) == 0
-    assert capsys.readouterr().out == "udp pid=42 process=svchost.exe service=SharedAccess\n"
+    blocker = FakeDohBlocker()
+    blocker.apply([DohEndpoint("resolver.test", ("192.0.2.53",))])
+    assert (
+        entry.main(
+            ["ogk-service", "diagnose"], platform="win32", load_entry=no_service, port_probe=probe, doh_blocker=blocker
+        )
+        == 0
+    )
+    output = capsys.readouterr().out
+    assert output.startswith("udp pid=42 process=svchost.exe service=SharedAccess\n")
+    assert "rules=4 doh=2 dot=2 dns=0" in output
+    assert "Brave/ProxySettings" in output
+    assert "resolver.test" not in output and "192.0.2.53" not in output
     assert probe.calls == [("owners_of", 53)]
     assert diagnose(FakePortOwnerProbe()) == ["port 53 is free"]
 
@@ -253,7 +265,7 @@ def test_f2_6_doh_apply_command_applies_the_list_and_prints_counts(
 
     assert run_doh_apply(doh_blocker=blocker, load_doh_endpoints=load) == 0
     captured = capsys.readouterr()
-    assert (captured.out, captured.err) == ("rules=20 policies=4\n", "")
+    assert (captured.out, captured.err) == ("rules=12 policies=13\n", "")
     assert blocker.endpoints == list(FIVE_ENDPOINTS)
     assert folders == [program_data]
 
@@ -275,7 +287,7 @@ def test_f2_6_doh_apply_reads_the_provisioned_list_and_loads_the_windows_blocker
     module.WindowsDohBlocker = make_blocker
     monkeypatch.setitem(sys.modules, module.__name__, module)
     assert run_doh_apply() == 0
-    assert capsys.readouterr().out == "rules=4 policies=4\n"
+    assert capsys.readouterr().out == "rules=4 policies=13\n"
     assert blocker.endpoints == [DohEndpoint("resolver.test", ("192.0.2.53",))]
 
 
@@ -294,7 +306,7 @@ def test_f2_6_doh_apply_without_endpoints_touches_nothing(
 class _HalfwayBlocker(FakeDohBlocker):
     """Fails in the middle of `apply`, with a message that must not reach the console."""
 
-    def apply(self, endpoints: object) -> None:
+    def apply(self, endpoints: object, *, allow_proxy: bool = False) -> None:
         raise RuntimeError(r"New-NetFirewallRule failed at C:\secret\path for 192.0.2.53")
 
 
@@ -305,13 +317,40 @@ def test_f2_6_doh_apply_failure_says_how_to_undo_it(program_data: Path, capsys: 
     assert captured.err == 'doh_apply_failed\nrun "doh-restore" to undo a partial change\n'
 
 
+def test_t081_doh_apply_reads_allow_proxy_from_config(program_data: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    program_data.mkdir()
+    (program_data / "config.toml").write_text("allow_proxy = true\n", encoding="utf-8")
+    blocker = FakeDohBlocker()
+    assert run_doh_apply(doh_blocker=blocker, load_doh_endpoints=lambda _: FIVE_ENDPOINTS) == 0
+    assert capsys.readouterr().out == "rules=12 policies=8\n"
+    assert all("Proxy" not in name for name in blocker.status().browser_policies)
+
+
+def test_t081_doh_apply_with_a_bad_config_prints_the_code_and_changes_nothing(
+    program_data: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    program_data.mkdir()
+    (program_data / "config.toml").write_text("surprise = true\n", encoding="utf-8")
+    blocker = FakeDohBlocker()
+    assert run_doh_apply(doh_blocker=blocker, load_doh_endpoints=lambda _: FIVE_ENDPOINTS) == 1
+    assert capsys.readouterr() == ("", "config_unknown_key\n")
+
+    def unknown_code(_path: Path) -> None:
+        raise ConfigError(r"cannot read C:\ProgramData\OGK\config.toml")  # type: ignore[arg-type]
+
+    monkeypatch.setattr(entry, "load_config", unknown_code)
+    assert run_doh_apply(doh_blocker=blocker, load_doh_endpoints=lambda _: FIVE_ENDPOINTS) == 1
+    assert capsys.readouterr() == ("", "config_error\n")
+    assert blocker.calls == []
+
+
 class _DamagedBackupBlocker(FakeDohBlocker):
     """Stands for a damaged `doh_backup.json`: the blocker refuses with a fixed code."""
 
     def restore(self) -> None:
         raise DohBackupError("doh_backup_corrupt")
 
-    def apply(self, endpoints: object) -> None:
+    def apply(self, endpoints: object, *, allow_proxy: bool = False) -> None:
         raise DohBackupError("doh_backup_corrupt")
 
 

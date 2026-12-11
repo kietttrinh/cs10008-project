@@ -37,6 +37,7 @@ _ALLOWED_KEYS = frozenset(
         "strategy",
         "language",
         "allow_insecure_dev",
+        "allow_proxy",
         "dot_mode",
         "dot_server",
         "dot_pin_sha256",
@@ -87,11 +88,12 @@ class AgentConfig:
     dot_mode: DotMode = "off"
     dot_server: str | None = None
     dot_pins: tuple[bytes, ...] = ()
+    allow_proxy: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "device_id", _validate_optional_uuid(self.device_id))
         object.__setattr__(self, "child_id", _validate_optional_uuid(self.child_id))
-        if not isinstance(self.allow_insecure_dev, bool):
+        if not isinstance(self.allow_insecure_dev, bool) or not isinstance(self.allow_proxy, bool):
             raise ConfigError("config_bad_value")
         object.__setattr__(
             self,
@@ -225,6 +227,7 @@ def _build_config(data: dict[str, Any]) -> AgentConfig:
         strategy=data.get("strategy", "degraded_safe"),
         language=data.get("language", "vi"),
         allow_insecure_dev=data.get("allow_insecure_dev", False),
+        allow_proxy=data.get("allow_proxy", False),
         dot_mode=data.get("dot_mode", "off"),
         dot_server=data.get("dot_server"),
         dot_pins=_decode_pin_list(data.get("dot_pin_sha256")),

@@ -27,6 +27,7 @@ def test_standalone_when_no_server_url(tmp_path: Path) -> None:
     assert cfg.strategy == "degraded_safe"
     assert cfg.language == "vi"
     assert cfg.allow_insecure_dev is False
+    assert cfg.allow_proxy is False
     assert cfg.standalone is True
 
     # Empty server_url in file -> normalized to None, standalone=True.
@@ -44,7 +45,8 @@ def test_load_good_config_file(tmp_path: Path) -> None:
         f'child_id = "{GOOD_CHILD}"\n'
         'server_url = "https://ogk.example.test:8443"\n'
         'strategy = "fail_closed"\n'
-        'language = "en"\n',
+        'language = "en"\n'
+        "allow_proxy = true\n",
         encoding="utf-8",
     )
     cfg = load_config(path)
@@ -53,6 +55,7 @@ def test_load_good_config_file(tmp_path: Path) -> None:
     assert cfg.server_url == "https://ogk.example.test:8443"
     assert cfg.strategy == "fail_closed"
     assert cfg.language == "en"
+    assert cfg.allow_proxy is True
     assert cfg.standalone is False
 
 
@@ -128,6 +131,8 @@ def test_config_unknown_key_rejected_and_data_dir_is_not_configurable(tmp_path: 
         ('server_url = "ftp://ogk.example.test"', "server_url"),
         ("server_url = 99", "server_url"),
         ('allow_insecure_dev = "yes"', "allow_insecure_dev"),
+        ('allow_proxy = "true"', "allow_proxy"),
+        ("allow_proxy = 1", "allow_proxy"),
         ('strategy = "BadStrategy"', "strategy"),
         ('strategy = "has-hyphen"', "strategy"),
         ('strategy = ""', "strategy"),

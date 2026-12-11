@@ -1,4 +1,4 @@
-<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 62a9c00b431af42080a78f2d3e4370f93cfe91979f5b249b88279938c48d1d96 — update this file whenever the source changes -->
+<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 0c448f7b8d331029dc3878ddb88f49eb9ef564512ff46d1de36bd77790e4b8a3 — update this file whenever the source changes -->
 # 03 — Analysing the project from a Computer Networks perspective
 
 > This is the **main grading focus** ("systems and network programming techniques"). Each OGK feature is dissected along the layered model, with real byte counts and references to the lecture slides of **Kurose & Ross, *Computer Networking: A Top-Down Approach*, v9.0** in the form `[Ch-slide]`, e.g. `[2-76]` = Chapter 2, slide 76.
@@ -345,6 +345,23 @@ DnsGuard resolves the target itself (no hard-coded IPs because they can change) 
 | Windows "Smart multi-homed name resolution" queries every adapter in parallel | 7 | Set loopback DNS on **all** adapters; enable the `DisableSmartNameResolution` policy |
 | VPN/proxy | 3/7 | AppGuard "VPN/Proxy" group; block VPN provider domains |
 | Direct access by IP | 3 | Out of scope (stated clearly in the report); firewall rules by IP range can be added |
+
+#### Known limits (measured)
+
+Probes were run on a Windows 10 test machine on 2026-11-30 with the agent running (`doh-apply`, 20 firewall rules and 13 machine-wide registry policy values), both as Administrator and from a Standard child account. The port-53 rules for the `SysWOW64` copies of `nslookup.exe`, `curl.exe` and `powershell.exe` were added after this measurement (2026-12-08): the 20 rules do not include them, and they are not yet measured on the VM.
+
+| Bypass | What OGK does | Measured result on Windows 10 |
+|--------|---------------|-------------------------------|
+| Browser DoH policy (Chrome, Edge, Brave, Firefox) | Machine-wide registry policies: `DnsOverHttpsMode="off"` and `BuiltInDnsClientEnabled=0` (Chrome/Edge/Brave); `DNSOverHTTPS\Enabled=0` and `Locked=1` (Firefox); `doh-restore` restores previous values | **Applied, effect in a browser not measured** (13 policy values written and read back; a Standard account cannot change the machine policy or create the `HKCU` policy key; `edge://policy` and browser behaviour not checked) |
+| DoH by name and by listed address | Canary `use-application-dns.net` answers `NXDOMAIN`; `DohHostFilter` sinkholes the 5 bundled provider host names and their subdomains to `0.0.0.0` / `::` with `reason="domain_blocked"` and `set_by="OGK"` (NT4); 10 outbound firewall rules (`OGK block DoH <host> <TCP\|UDP> 443`) block the listed IPv4/IPv6 addresses | **Blocked** (`curl` DoH via Cloudflare fails while plain HTTPS works; a Standard account cannot remove the `OGK block ...` firewall rules) |
+| DoT (port 853) | Two outbound firewall rules (`OGK block DoT TCP 853`, `OGK block DoT UDP 853`) block remote port 853 for all programs to all non-loopback addresses | **Blocked** (TCP probes to `1.1.1.1:853` and `9.9.9.9:853` blocked) |
+| Hard-coded DNS (`:53`) from known programs | Per-program outbound UDP/TCP 53 block rules (`OGK block DNS <exe> <TCP\|UDP> 53`) for installed Chrome, Edge, Firefox, Brave, and for `nslookup.exe`, `curl.exe` and `powershell.exe` from `System32` and `SysWOW64`, with loopback (`127.0.0.0/8` and `::1`) excluded explicitly | **Blocked** (`nslookup 8.8.8.8` and `Resolve-DnsName -Server 8.8.8.8` blocked; `nslookup` via `127.0.0.1` and `::1` succeed; the `SysWOW64` copies are not yet measured) |
+| Hard-coded DNS (`:53`) from the same tool run from another path (a copy, a rename, a WinSxS path, `powershell_ise.exe`, PowerShell 7) | Not blocked by P1 per-program rules; global port-53 rule (rule 4b, all destinations except loopback and the current upstream) is not built yet | **Not blocked** (measured with a copy: a copied `nslookup.exe` still reaches `8.8.8.8:53`; the other paths are not measured, and no rule names them) |
+| Browser proxy policy | Machine-wide policies set `ProxySettings` to `{"ProxyMode":"direct"}` (Chrome/Edge/Brave) and `Proxy\Mode="none"` with `Locked=1` (Firefox) by default; `allow_proxy = true` in `config.toml` puts the 5 proxy settings back to what was there before OGK (removed if they did not exist); OGK's DNS values remain | **Not measured in a browser UI** (registry write, removal with `allow_proxy = true` and full restoration with `doh-restore` verified on Windows 10; browser UI pages not verified) |
+| Windows' own DoH | System adapters are pointed to `127.0.0.1` and `::1`; Windows `DnsClient` registry policy is not handled yet (P2) | **Not measured** (not handled) |
+| VPN and proxy applications | AppGuard `vpn_proxy` group and `vpn` DNS category are planned for P2; not handled yet | **Not blocked** (not handled yet) |
+| Virtual adapters | New adapters are pointed to loopback (`127.0.0.1` / `::1`) by `DnsConfigModule` within 30 s; tray notice flag `virtual_adapter` is not built yet (P2) | **Not measured** |
+| Admin account, safe mode, live USB, another network, direct IP / custom resolver, Tor, ECH | Out of scope for a user-space parental companion on a Standard child account without a kernel driver or TLS decryption (forbidden list items 2 and 4) | **Not blocked** (out of scope; on the Standard child account, changing adapter DNS and `sc query`/`stop`/`config`/`delete` on the development service were blocked with "Access is denied") |
 
 ### 5.7.1 DNS-over-TLS upstream (T-064)
 
@@ -694,6 +711,8 @@ These are normal-operation figures (1 570 beats a day; the 535 B covers HTTP/2, 
 | L8 ARP | Ethernet | `arp` | Clear the ARP cache (`arp -d *`), observe the broadcast request/reply |
 | L9 DoH blocked | Ethernet | `tls.handshake.extensions_server_name contains "dns"` | Does any ClientHello to `cloudflare-dns.com` get through? |
 | L10 Offline/online | Ethernet | `http2 && frame contains "events"` | Unplug the network for 5 minutes, plug back in: how many requests does the event batch take, what size, any duplicates? |
+
+Procedure, traffic script and capture checker for labs L1–L3, L8 and L9: `docs/guides/WIRESHARK_LABS.md`.
 
 Code that enables the keylog **only when** the environment variable `OGK_DEV=1` is set (and is stripped from release builds):
 

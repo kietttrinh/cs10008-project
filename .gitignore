@@ -17,3 +17,7 @@ sslkeys.log
 .ruff_cache/
 .pytest_cache/
 # .claude/
+# Packet captures from the network labs (T-056) must never be committed
+*.pcap
+*.pcapng
+*.cap

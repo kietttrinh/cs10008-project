@@ -126,3 +126,17 @@ def checked_address(value: str, *, allow_scope: bool = False) -> IPv4Address | I
 def address_list(addresses: Sequence[str]) -> str:
     """Quote already validated addresses for a PowerShell array argument."""
     return "(" + ",".join(f"'{address}'" for address in addresses) + ")"
+
+
+_SAFE_PROGRAM_PATH = re.compile(r"[A-Za-z]:\\[\w .()\\-]+")
+
+
+def checked_program_path(path: PureWindowsPath) -> str:
+    """Accept absolute local paths with no characters that can change the script.
+
+    Owner: SV-Client · Task: T-081
+    """
+    value = str(path)
+    if not path.is_absolute() or ".." in path.parts or _SAFE_PROGRAM_PATH.fullmatch(value) is None:
+        raise ValueError("Unsafe program path for a PowerShell command")
+    return value

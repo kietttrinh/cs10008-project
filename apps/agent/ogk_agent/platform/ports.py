@@ -159,18 +159,32 @@ class DohEndpoint:
 
 @dataclass(frozen=True, slots=True)
 class DohStatus:
-    firewall_rules: int  # rules whose name starts with "OGK "
+    """Summarize managed firewall rules and browser values without exposing their targets.
+
+    Owner: SV-Client · Task: T-081
+    """
+
+    firewall_rules: int  # rules whose name starts with "OGK block "
     browser_policies: tuple[str, ...]  # names of the registry values OGK has set
+    doh_rules: int = 0
+    dot_rules: int = 0
+    dns_rules: int = 0
 
 
 class DohBlocker(Protocol):
     """Closes the DNS-over-HTTPS side doors. Everything OGK creates is named `OGK ...`."""
 
-    def apply(self, endpoints: Sequence[DohEndpoint]) -> None:
-        """Create the firewall rules and the browser policies. Idempotent."""
+    def apply(self, endpoints: Sequence[DohEndpoint], *, allow_proxy: bool = False) -> None:
+        """Apply DNS protections and optionally leave browser proxies enabled.
+
+        Owner: SV-Client · Task: T-081
+        """
 
     def restore(self) -> None:
-        """Remove ONLY what `apply` created and put back the values that existed before."""
+        """Remove OGK block rules and put back the browser values saved by apply.
+
+        Owner: SV-Client · Task: T-081
+        """
 
     def status(self) -> DohStatus: ...
 
