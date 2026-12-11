@@ -48,7 +48,7 @@ def bus_event(message: ipc.TrayToService, session_id: int) -> object | None:
         case ipc.ForegroundApp(exe=exe):
             return ForegroundReported(exe)
         case ipc.ChildRequest(kind=kind, subject=subject, minutes=minutes):
-            return ChildRequested(kind, subject, minutes)  # the free-text note is not kept
+            return ChildRequested(kind, subject, minutes)  # the coded reason is wired by T-048/T-049
         case _:
             return None
 

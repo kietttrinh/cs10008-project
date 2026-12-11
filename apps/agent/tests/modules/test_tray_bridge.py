@@ -267,7 +267,7 @@ async def test_nt1_lock_acknowledgement_carries_the_connection_session(h: Harnes
 
 async def test_nt3_child_request_is_published(h: Harness) -> None:
     client = await h.tray()
-    client.client_send_message(ipc.ChildRequest(kind="more_time", minutes=15, note="please"))
+    client.client_send_message(ipc.ChildRequest(kind="more_time", minutes=15, reason="homework"))
     assert await h.event() == ChildRequested("more_time", "", 15)
 
 
