@@ -401,6 +401,18 @@ Use the VM's local console with a Windows Standard account. Start the stand-in i
    Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA "OGK-WPB-test") -Recurse
    ```
 
+### T-079 lock coordinator
+
+From the repository root on Windows, run the coordinator tests with the fake presenter and launcher.
+
+```powershell
+uv run pytest apps/agent/tests/modules/test_lock_coordinator.py -q
+```
+
+The tests cover state transitions, acknowledgement and unlock races, simulated relaunch and give-up, and the enforcement gate. The coordinator is currently exercised through the test harness, with production integration and the real tray window pending.
+
+After steps 4–5 land the IPC contract and named-pipe presenter and the real tray window is available, use a Windows VM with a Standard child account. Check that the real window appears, terminate the tray and verify that it relaunches and restores the overlay, press Ctrl+Alt+Del while the overlay is up, and verify that approving more time clears the overlay within 5 seconds. These checks require the integrated build.
+
 ### Scripted demo scenarios
 
 When testing over Remote Desktop, you can run `demo_run.ps1` in one window and let `apps/agent/devkit/demo_auto.py` drive the verification checks in a second window without manual typing or watching a stopwatch by hand. Every status sample and the final `NAME | PASS/FAIL | detail` table are printed to the console and appended to `%LOCALAPPDATA%\OGK-demo\OGK\auto_report.txt`.
