@@ -12,7 +12,14 @@ from datetime import UTC, datetime
 import pytest
 from ogk_core.protocol import ipc
 from pydantic import ValidationError
-from tray.bridge import NamedPipeBridge, PipeTransport, WindowsNamedPipeTransport, current_session_id
+from tray.bridge import (
+    PIPE_CLIENT_ACCESS,
+    TRUSTED_PIPE_OWNER_SIDS,
+    NamedPipeBridge,
+    PipeTransport,
+    WindowsNamedPipeTransport,
+    current_session_id,
+)
 
 
 class _FakeTransport(PipeTransport):
@@ -232,8 +239,28 @@ def test_nt1_bridge_reconnects_and_resends_hello() -> None:
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows named pipe test")
 def test_nt1_windows_named_pipe_transport_roundtrip() -> None:
+    import win32api
     import win32file
     import win32pipe
+    import win32security
+
+    assert PIPE_CLIENT_ACCESS == 0x0012008B
+    assert TRUSTED_PIPE_OWNER_SIDS == frozenset({"S-1-5-18", "S-1-5-32-544"})
+
+    sa = win32security.SECURITY_ATTRIBUTES()
+    sa.SECURITY_DESCRIPTOR = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+        "D:(A;;GA;;;SY)(A;;0x12019b;;;IU)",
+        win32security.SDDL_REVISION_1,
+    )
+    sa.bInheritHandle = False
+
+    token = win32security.OpenProcessToken(win32api.GetCurrentProcess(), win32security.TOKEN_QUERY)
+    try:
+        user_sid = win32security.ConvertSidToStringSid(
+            win32security.GetTokenInformation(token, win32security.TokenUser)[0]
+        )
+    finally:
+        win32api.CloseHandle(token)
 
     pipe_name = rf"\\.\pipe\ogk-test-bridge-{os.getpid()}-{time.monotonic_ns()}"
     server = win32pipe.CreateNamedPipe(
@@ -244,7 +271,7 @@ def test_nt1_windows_named_pipe_transport_roundtrip() -> None:
         65536,
         65536,
         0,
-        None,
+        sa,
     )
     server_seen: list[ipc.TrayToService] = []
     expected_reply = ipc.StatusUpdate(phase="ACTIVE", remaining_sec=1200, quota_sec=3600)
@@ -263,8 +290,13 @@ def test_nt1_windows_named_pipe_transport_roundtrip() -> None:
     thread = threading.Thread(target=serve, daemon=True)
     thread.start()
 
+    stop_ev = threading.Event()
     bridge = NamedPipeBridge(
-        transport_factory=lambda: WindowsNamedPipeTransport(pipe_name),
+        transport_factory=lambda: WindowsNamedPipeTransport(
+            pipe_name,
+            stop_event=stop_ev,
+            trusted_owner_sids=TRUSTED_PIPE_OWNER_SIDS | {str(user_sid)},
+        ),
         session_id=current_session_id(),
         tray_version="0.1.0",
     )
@@ -278,3 +310,82 @@ def test_nt1_windows_named_pipe_transport_roundtrip() -> None:
     assert len(server_seen) == 1
     assert isinstance(server_seen[0], ipc.Hello)
     assert server_seen[0].session_id == current_session_id()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows named pipe S9 trust test")
+def test_s9_windows_named_pipe_rejects_untrusted_owner() -> None:
+    import win32file
+    import win32pipe
+    import win32security
+
+    sa = win32security.SECURITY_ATTRIBUTES()
+    sa.SECURITY_DESCRIPTOR = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
+        "D:(A;;GA;;;SY)(A;;0x12019b;;;IU)",
+        win32security.SDDL_REVISION_1,
+    )
+    sa.bInheritHandle = False
+
+    pipe_name = rf"\\.\pipe\ogk-test-untrusted-{os.getpid()}-{time.monotonic_ns()}"
+    server = win32pipe.CreateNamedPipe(
+        pipe_name,
+        win32pipe.PIPE_ACCESS_DUPLEX,
+        win32pipe.PIPE_TYPE_BYTE | win32pipe.PIPE_READMODE_BYTE | win32pipe.PIPE_WAIT,
+        1,
+        65536,
+        65536,
+        0,
+        sa,
+    )
+    thread = threading.Thread(target=lambda: win32pipe.ConnectNamedPipe(server, None), daemon=True)
+    thread.start()
+    try:
+        with pytest.raises(PermissionError, match="pipe_server_untrusted"):
+            WindowsNamedPipeTransport(pipe_name, trusted_owner_sids=frozenset({"S-1-5-18-9999"}))
+    finally:
+        win32file.CloseHandle(server)
+        thread.join(timeout=2)
+
+
+def test_nt1_bridge_skips_unknown_frame_without_dropping_session() -> None:
+    unknown_body = b'{"type":"future_message","foo":1}'
+    unknown_frame = struct.pack("!I", len(unknown_body)) + unknown_body
+    warn = ipc.Warn(minutes_left=5)
+    transport = _FakeTransport(unknown_frame + ipc.frame(warn))
+
+    connects = 0
+    received: list[ipc.ServiceToTray] = []
+    bridge = NamedPipeBridge(transport_factory=lambda: transport, session_id=1, sleep_fn=lambda _: None)
+
+    def on_connect() -> None:
+        nonlocal connects
+        connects += 1
+
+    def on_message(msg: ipc.ServiceToTray) -> None:
+        received.append(msg)
+        bridge.stop()
+
+    bridge.run_loop(on_message=on_message, on_connect=on_connect)
+    assert connects == 1
+    assert received == [warn]
+
+
+def test_nt1_bridge_callback_exception_does_not_kill_loop() -> None:
+    s1 = ipc.Warn(minutes_left=10)
+    s2 = ipc.Warn(minutes_left=5)
+    transport = _FakeTransport(ipc.frame(s1) + ipc.frame(s2))
+
+    seen: list[int] = []
+    bridge = NamedPipeBridge(transport_factory=lambda: transport, session_id=1, sleep_fn=lambda _: None)
+
+    def bad_connect() -> None:
+        raise RuntimeError("ui not ready")
+
+    def flaky_message(msg: ipc.ServiceToTray) -> None:
+        assert isinstance(msg, ipc.Warn)
+        seen.append(msg.minutes_left)
+        if msg.minutes_left == 10:
+            raise RuntimeError("slot error")
+        bridge.stop()
+
+    bridge.run_loop(on_message=flaky_message, on_connect=bad_connect)
+    assert seen == [10, 5]
