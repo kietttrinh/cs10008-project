@@ -105,6 +105,19 @@ class UserInput:
 
 
 @dataclass(frozen=True, slots=True)
+class ChildRequested:
+    """The child asked for more time or reported a wrong block in the tray (NT3).
+
+    Only a request: nothing is granted until a signed command from a parent arrives.
+    `subject` is an app name or a domain, and may be empty for a request about time.
+    """
+
+    kind: Literal["more_time", "wrong_block"]
+    subject: str
+    minutes: int
+
+
+@dataclass(frozen=True, slots=True)
 class ForegroundReported:
     """Forward only the executable name so AppGuard can look up its category."""
 
@@ -206,10 +219,13 @@ class DomainBlocked:
 
 @dataclass(frozen=True, slots=True)
 class CommandReceived:
-    """A signed command passed verification (signature, expiry, one-time cmd_id)."""
+    """A signed command passed verification (signature, expiry, one-time cmd_id).
+
+    `kind` uses the names on the wire (docs/en/02 section 6), so nothing has to translate them.
+    """
 
     cmd_id: str
-    kind: Literal["lock_now", "unlock", "add_time", "refresh_policy"]
+    kind: Literal["lock", "unlock", "add_minutes", "refresh_policy", "purge"]
     params: dict[str, Any]
 
 

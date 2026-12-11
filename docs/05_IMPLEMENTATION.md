@@ -631,9 +631,17 @@ def frame(msg: BaseModel) -> bytes:
     return struct.pack("!I", len(b)) + b
 ```
 
-Thông điệp service → tray: `StatusUpdate`, `Warn(minutes)`, `ShowBlocked(decision)`, `GraceStart(seconds, decision)`, `LockNow(decision)`, `TodayReport`, `RequestUpdate`, `RulesSummary`, `PolicyChanges`. Tray → service: `Hello(session_id)`, `InputActivity(idle_sec)`, `ForegroundApp(exe)`, `ChildRequest(kind, subject, minutes, reason)`, `QueryView(view)`.
+Service gửi cho tray các thông điệp `StatusUpdate`, `Warn(minutes)`, `ShowBlocked(decision)`, `GraceStart(seconds, decision)`, `LockNow(decision)`, `TodayReport`, `RequestUpdate`, `RulesSummary`, `PolicyChanges`, `ShowLockScreen` và `ClearLockScreen`. Tray gửi cho service các thông điệp `Hello(session_id)`, `InputActivity(idle_sec)`, `ForegroundApp(exe)`, `ChildRequest(kind, subject, minutes, reason)`, `QueryView(view)` và `LockScreenShown`.
 
-Tạo pipe với ACL (pywin32): `win32pipe.CreateNamedPipe(r"\\.\pipe\ogk", PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, …, sa)` với `sa` là SECURITY_ATTRIBUTES từ SDDL `D:(A;;GA;;;SY)(A;;GRGW;;;IU)` (SYSTEM full, Interactive Users đọc/ghi).
+Để tạo pipe có ACL bằng pywin32, gọi `win32pipe.CreateNamedPipe(r"\\.\pipe\ogk", PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, …, sa)`. `sa` là `SECURITY_ATTRIBUTES` tạo từ SDDL `D:(A;;GA;;;SY)(A;;0x12019b;;;IU)`. SYSTEM có toàn quyền, còn Interactive Users chỉ được đọc và ghi dữ liệu. Quyền ghi chung (`GW`) bao gồm `FILE_CREATE_PIPE_INSTANCE`, cho phép tạo thêm một instance của pipe. Nếu được cấp quyền này, chương trình chạy dưới tài khoản của trẻ có thể giả làm service. Client mở pipe với quyền `0x12008b`.
+
+#### Nhiệm vụ của tray (hợp đồng cho SV-UI)
+
+- Khi mở pipe, yêu cầu quyền `0x12008b` với các cờ `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`. Trước khi gửi hoặc xử lý thông điệp, kiểm tra chủ sở hữu pipe. Nếu không đọc được thông tin chủ sở hữu hoặc chủ sở hữu không phải SYSTEM hay nhóm Administrators, đóng handle và báo `pipe_server_untrusted`.
+- Gửi `Hello` làm khung đầu tiên trong vòng 5 giây kể từ khi service nhận kết nối (`BridgeTimings.hello_sec`). Dùng mã phiên Windows thực của tiến trình tray. Service đối chiếu mã này với phiên của tiến trình do Windows báo và với phiên console đang hoạt động.
+- Khi phiên chưa khóa, gửi ít nhất một thông điệp với khoảng cách giữa các lần gửi nhỏ hơn `BridgeTimings.silent_sec` (15 giây). Khi phiên của tray đang khóa, service không yêu cầu khung tin. Từ lúc mở khóa, tray có trọn 15 giây để gửi thông điệp tiếp theo.
+- Ở chế độ lớp phủ, hiện màn hình khóa toàn màn hình khi nhận `ShowLockScreen` (`lock_screen`). Chỉ gửi `LockScreenShown` (`lock_shown`) khi màn hình khóa đã hiện, kèm đúng `generation` của yêu cầu. `generation` là số thứ tự tăng dần do service gán cho mỗi lần thông báo khóa mới. Service chỉ ghi nhận xác nhận cho lần khóa hiện tại nếu số này và phiên của tray đều khớp. Khi nhận `ClearLockScreen` (`lock_clear`), gỡ lớp phủ có `generation` nhỏ hơn hoặc bằng giá trị trong thông điệp. Service dùng `0` khi chưa từng phát yêu cầu khóa.
+- Service chấp nhận `QueryView` và hiện chưa gửi phản hồi cho truy vấn này.
 
 ### 4.11 Khởi chạy và giám sát tray (NT1)
 

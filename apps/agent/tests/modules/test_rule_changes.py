@@ -296,8 +296,8 @@ async def test_f3_4_and_f4_4_subscription_excludes_signed_commands_and_purge(
     async with engine.running():
         await engine.receive(engine.envelope(1))
         original = path.read_bytes()
-        await engine.bus.publish(CommandReceived("lock-1", "lock_now", {}))
-        await engine.bus.publish(CommandReceived("time-1", "add_time", {"minutes": 5}))
+        await engine.bus.publish(CommandReceived("lock-1", "lock", {}))
+        await engine.bus.publish(CommandReceived("time-1", "add_minutes", {"minutes": 5}))
         await engine.bus.publish(CommandReceived("unlock-1", "unlock", {}))
         assert path.read_bytes() == original
 
