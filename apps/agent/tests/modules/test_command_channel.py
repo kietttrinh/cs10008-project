@@ -325,8 +325,12 @@ class Heartbeats:
 
     def _respond(self, request: httpx.Request) -> httpx.Response:
         if request.url.path == "/api/v1/token/refresh":
+            # Shapes the shared TokenPair accepts: a JWT-like access token, a 43-char refresh token.
             lifetimes = {"access_expires_in": 60, "refresh_expires_in": 600}
-            return httpx.Response(200, json={"access_token": "first", "refresh_token": "next", **lifetimes})
+            return httpx.Response(
+                200,
+                json={"access_token": "first.claims.signature", "refresh_token": "next".ljust(43, "x"), **lifetimes},
+            )
         pending = self.replies.pop(0) if self.replies else []
         reply = {
             "server_time": self.rig.clock.wall().isoformat(),
