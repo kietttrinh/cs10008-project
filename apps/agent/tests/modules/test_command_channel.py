@@ -16,8 +16,9 @@ from datetime import timedelta
 from http import HTTPStatus
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
+import httpx
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from ogk_agent.modules import command_channel
@@ -31,12 +32,18 @@ from ogk_agent.modules.command_channel import (
 from ogk_agent.modules.command_intake import MAX_COMMAND_BYTES, CommandIntake
 from ogk_agent.modules.command_registry import bus_registry
 from ogk_agent.modules.command_verifier import CommandVerifier
+from ogk_agent.modules.sync_client import HeartbeatStatus, SyncClient
 from ogk_agent.platform.fake.clock import FakeClock
+from ogk_agent.platform.fake.secrets import FakeSecretStore
 from ogk_agent.service.bus_messages import CommandReceived
 from ogk_agent.service.event_bus import EventBus
+from ogk_agent.service.sync_api import SyncApi
+from ogk_agent.store.outbox import Outbox
 from ogk_agent.store.seen_commands import SeenCommands
+from ogk_agent.store.tokens import TokenStore
 from ogk_core.crypto.signing import sign
 from ogk_core.domain.clock import TrustedTime
+from ogk_core.protocol.messages import SignedEnvelope
 from structlog.testing import capture_logs
 from websockets.asyncio.server import ServerConnection, serve
 from websockets.exceptions import ConnectionClosed, InvalidStatus
@@ -109,7 +116,10 @@ class Sleeper:
 class Rig:
     """A channel over a real intake, with a fake server, clock and sleep."""
 
-    def __init__(self, folder: Path, *, limit: int = 0, url: str = URL) -> None:
+    def __init__(
+        self, folder: Path, *, limit: int = 0, url: str = URL, refusal: Callable[[str], str | None] | None = None
+    ) -> None:
+        self.refusal = refusal
         self.clock = FakeClock()
         self.ctx = AgentContext(self.clock, TrustedTime(self.clock), folder)
         self.ctx.trusted_time.sync(self.clock.wall())
@@ -135,7 +145,7 @@ class Rig:
 
     def _intake(self, folder: Path) -> CommandIntake:
         seen = SeenCommands(folder / "seen_commands.json", self.ctx.trusted_time.now)
-        registry = bus_registry(self.bus)
+        registry = bus_registry(self.bus, clear_outbox=lambda: None)
         verifier = CommandVerifier(
             {KID: SK.public_key()},
             device_id=DEVICE,
@@ -143,7 +153,8 @@ class Rig:
             seen=seen,
             knows_kind=registry.knows,
         )
-        return CommandIntake(verifier=verifier, seen=seen, registry=registry, acknowledge=self._ack)
+        kwargs: dict[str, Any] = {} if self.refusal is None else {"refusal": self.refusal}
+        return CommandIntake(verifier=verifier, seen=seen, registry=registry, acknowledge=self._ack, **kwargs)
 
     async def _token(self) -> str:
         self.tokens.append(f"{TOKEN}-{len(self.tokens)}")
@@ -156,7 +167,7 @@ class Rig:
     async def _collect(self, event: CommandReceived) -> None:
         self.published.append(event)
 
-    def command(self, kind: str = "lock") -> dict[str, Any]:
+    def command(self, kind: str = "lock") -> SignedEnvelope:
         now = self.ctx.trusted_time.now()
         body = {
             "cmd_id": str(uuid4()),
@@ -166,7 +177,7 @@ class Rig:
             "issued_at": now.isoformat(),
             "not_after": (now + timedelta(minutes=5)).isoformat(),
         }
-        return sign(SK, body, KID).model_dump(mode="json")
+        return sign(SK, body, KID)
 
 
 @pytest.fixture
@@ -192,12 +203,21 @@ async def _wait(event: asyncio.Event) -> None:
         "null",
         "x" * (MAX_COMMAND_BYTES + 1),
         "ế" * (MAX_COMMAND_BYTES // 2),
+        "7",
+        '"text"',
+        "[]",
+        "{}",
+        '{"body": {}}',
+        '{"body": [], "kid": "srv-test", "sig": "x"}',
+        '{"body": {}, "alg": "none", "kid": "srv-test", "sig": "x"}',
+        '{"body": {"x": "\\ud800"}, "kid": "srv-test", "sig": "x"}',
+        b'{"body": {"x": "\xff"}, "kid": "srv-test", "sig": "x"}',
     ],
 )
 async def test_f4_2_bad_message_ignored_and_next_still_runs(rig: Rig, message: str | bytes) -> None:
     socket = FakeSocket()
     socket.queue.put_nowait(message)
-    socket.queue.put_nowait(json.dumps(rig.command()))
+    socket.queue.put_nowait(rig.command().model_dump_json())
     rig.server.outcomes.append(socket)
     with capture_logs() as logs:
         await rig.channel.start()
@@ -209,23 +229,35 @@ async def test_f4_2_bad_message_ignored_and_next_still_runs(rig: Rig, message: s
 
 async def test_f4_2_padded_signed_message_over_8_kb_refused(rig: Rig) -> None:
     socket = FakeSocket()
-    socket.queue.put_nowait(json.dumps(rig.command()) + " " * MAX_COMMAND_BYTES)
+    socket.queue.put_nowait(rig.command().model_dump_json() + " " * MAX_COMMAND_BYTES)
     rig.server.outcomes.append(socket)
     await rig.channel.start()
     await _wait(socket.drained)
     assert rig.published == []
 
 
+async def test_f4_2_signed_message_with_an_extra_field_refused(rig: Rig) -> None:
+    socket = FakeSocket()
+    socket.queue.put_nowait(json.dumps({**rig.command().model_dump(mode="json"), "extra": 1}))
+    socket.queue.put_nowait(rig.command("unlock").model_dump_json())
+    rig.server.outcomes.append(socket)
+    with capture_logs() as logs:
+        await rig.channel.start()
+        await _wait(socket.drained)
+    assert [event.kind for event in rig.published] == ["unlock"]
+    assert [entry["code"] for entry in logs if entry["event"] == "command_rejected"] == ["malformed"]
+
+
 async def test_f4_2_pushed_command_runs_and_is_acknowledged(rig: Rig) -> None:
     socket = FakeSocket()
     command = rig.command()
-    socket.queue.put_nowait(json.dumps(command).encode())
+    socket.queue.put_nowait(command.model_dump_json().encode())
     rig.server.outcomes.append(socket)
     await rig.channel.start()
     await _wait(socket.drained)
     await _wait(rig.acked)
     assert [event.kind for event in rig.published] == ["lock"]
-    assert rig.acks == [(command["body"]["cmd_id"], "done", "")]
+    assert rig.acks == [(command.body["cmd_id"], "done", "")]
     url, context, headers = rig.server.calls[0]
     assert (url, context) == (URL, rig.tls)
     assert headers == {"Authorization": f"Bearer {TOKEN}-0", "X-OGK-Agent": "0.1.0"}
@@ -248,7 +280,7 @@ async def test_f4_2_stop_cancels_and_awaits_pending_acks(tmp_path: Path) -> None
 
     rig.intake._acknowledge = hanging_ack
     socket = FakeSocket()
-    socket.queue.put_nowait(json.dumps(rig.command()))
+    socket.queue.put_nowait(rig.command().model_dump_json())
     rig.server.outcomes.append(socket)
     await rig.channel.start()
     await _wait(entered)
@@ -260,10 +292,158 @@ async def test_f4_2_stop_cancels_and_awaits_pending_acks(tmp_path: Path) -> None
 async def test_f4_2_heartbeat_command_passes_the_same_checks(rig: Rig) -> None:
     """No connection is needed: a heartbeat answer hands its commands to the same entry point."""
     command = rig.command()
-    forged = {**rig.command("unlock"), "sig": "AAAA"}
-    for data in (forged, command, command):
-        await rig.channel.handle_envelope(data)
+    forged = rig.command("unlock").model_copy(update={"sig": "AAAA"})
+    for envelope in (forged, command, command):
+        await rig.channel.handle_envelope(envelope)
     assert [event.kind for event in rig.published] == ["lock"]
+
+
+class Heartbeats:
+    """A real SyncClient wired to the channel; only the server is scripted."""
+
+    def __init__(self, rig: Rig, folder: Path, *, sleep: Callable[[float], Awaitable[object]] = asyncio.sleep) -> None:
+        self.rig = rig
+        self.replies: list[list[SignedEnvelope]] = []
+        secrets = FakeSecretStore()
+        secrets.save("refresh_token", b"initial")
+        self.http = httpx.AsyncClient(
+            base_url="https://server.example.test/api/v1/", transport=httpx.MockTransport(self._respond)
+        )
+        self.outbox = Outbox(folder / "outbox.db")
+        self.sync = SyncClient(
+            rig.bus,
+            rig.ctx,
+            SyncApi(self.http, TokenStore(secrets)),
+            self.outbox,
+            device_id=UUID(DEVICE),
+            agent_version="1.0",
+            status=lambda: HeartbeatStatus("ACTIVE", 0, {}, 1),
+            command_down=lambda: False,
+            handle_command=rig.channel.handle_envelope,
+            sleep=sleep,
+        )
+
+    def _respond(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v1/token/refresh":
+            lifetimes = {"access_expires_in": 60, "refresh_expires_in": 600}
+            return httpx.Response(200, json={"access_token": "first", "refresh_token": "next", **lifetimes})
+        pending = self.replies.pop(0) if self.replies else []
+        reply = {
+            "server_time": self.rig.clock.wall().isoformat(),
+            "latest_policy_version": 1,
+            # Only what was set: `alg` is optional on the wire, and `sign` leaves it unset.
+            "pending_commands": [envelope.model_dump(mode="json", exclude_unset=True) for envelope in pending],
+            "next_heartbeat_sec": 10,
+        }
+        return httpx.Response(200, json=reply)
+
+    async def close(self) -> None:
+        await self.sync.stop()
+        await self.http.aclose()
+        self.outbox.close()
+
+
+@pytest.fixture
+async def heartbeats(rig: Rig, tmp_path: Path) -> AsyncIterator[Heartbeats]:
+    built = Heartbeats(rig, tmp_path)
+    yield built
+    await built.close()
+
+
+async def _flush_acks(intake: CommandIntake) -> None:
+    while intake._pending_acks:
+        await asyncio.wait(set(intake._pending_acks))
+
+
+async def test_f4_2_command_in_a_heartbeat_reply_runs_and_is_acknowledged(heartbeats: Heartbeats) -> None:
+    rig = heartbeats.rig
+    command = rig.command()
+    heartbeats.replies.append([command])
+    await heartbeats.sync.sync_once()
+    await _flush_acks(rig.intake)
+    assert [event.kind for event in rig.published] == ["lock"]
+    assert rig.acks == [(command.body["cmd_id"], "done", "")]
+
+
+async def test_f4_2_heartbeat_refuses_forged_and_oversized_commands(heartbeats: Heartbeats) -> None:
+    rig = heartbeats.rig
+    forged = rig.command("unlock").model_copy(update={"sig": "AAAA"})
+    padded = rig.command("unlock")
+    padded.sig += " " * MAX_COMMAND_BYTES
+    good = rig.command()
+    heartbeats.replies.append([forged, padded, good])
+    with capture_logs() as logs:
+        await heartbeats.sync.sync_once()
+        await _flush_acks(rig.intake)
+    codes = [entry["code"] for entry in logs if entry["event"] == "command_rejected"]
+    assert codes == ["bad_signature", "malformed"]
+    assert [event.kind for event in rig.published] == ["lock"]
+    assert rig.acks == [(good.body["cmd_id"], "done", "")]  # a forged command is never acknowledged
+
+
+@pytest.mark.parametrize(("size", "kinds"), [(MAX_COMMAND_BYTES, ["lock"]), (MAX_COMMAND_BYTES + 1, [])])
+async def test_f4_2_heartbeat_size_limit_counts_only_what_was_sent(
+    heartbeats: Heartbeats, size: int, kinds: list[str]
+) -> None:
+    """Filling in the default of an omitted `alg` must not push a command over 8 KB."""
+    rig = heartbeats.rig
+    command = rig.command()
+    # Base64 decoding skips spaces, so the padded signature is still valid.
+    command.sig += " " * (size - len(command.model_dump_json(exclude_unset=True).encode()))
+    assert "alg" not in command.model_fields_set
+    heartbeats.replies.append([command])
+    await heartbeats.sync.sync_once()
+    await _flush_acks(rig.intake)
+    assert [event.kind for event in rig.published] == kinds
+    assert len(rig.acks) == len(kinds)
+
+
+async def test_f4_2_same_command_over_both_transports_runs_once(heartbeats: Heartbeats) -> None:
+    rig = heartbeats.rig
+    command = rig.command()
+    socket = FakeSocket()
+    socket.queue.put_nowait(command.model_dump_json())
+    rig.server.outcomes.append(socket)
+    await rig.channel.start()
+    await _wait(socket.drained)
+    heartbeats.replies.append([command])
+    with capture_logs() as logs:
+        await heartbeats.sync.sync_once()
+        await _flush_acks(rig.intake)
+    assert [entry["code"] for entry in logs if entry["event"] == "command_rejected"] == ["replay"]
+    assert [event.cmd_id for event in rig.published] == [command.body["cmd_id"]]
+    assert rig.acks == [(command.body["cmd_id"], "done", "")]
+
+
+async def test_f4_2_failing_refusal_hook_is_reported_and_sync_keeps_running(tmp_path: Path) -> None:
+    """The id is already used when the hook runs, so the server still needs an answer."""
+
+    def refusal(kind: str) -> str | None:
+        if kind == "lock":
+            raise RuntimeError("private detail")
+        return None
+
+    rig = Rig(tmp_path, refusal=refusal)
+    rounds = Sleeper(limit=1)
+    beats = Heartbeats(rig, tmp_path, sleep=rounds)
+    broken, good = rig.command("lock"), rig.command("unlock")
+    beats.replies = [[broken], [broken, good]]
+    try:
+        with capture_logs() as logs:
+            await beats.sync.start()
+            await _wait(rounds.reached)
+            await _flush_acks(rig.intake)
+        assert await beats.sync.health() == HealthReport(True, "ok")
+    finally:
+        await beats.close()
+    assert [event.kind for event in rig.published] == ["unlock"]
+    assert rig.acks == [
+        (broken.body["cmd_id"], "rejected", "execution_failed"),
+        (good.body["cmd_id"], "done", ""),
+    ]
+    failures = [entry for entry in logs if entry["event"] == "command_failed"]
+    assert failures == [{"event": "command_failed", "code": "execution_failed", "log_level": "error"}]
+    assert "private detail" not in repr(logs)
 
 
 async def test_f4_2_reconnect_backoff_stays_between_1_and_30_s(tmp_path: Path) -> None:
@@ -406,14 +586,14 @@ async def test_f4_2_start_notices_a_damaged_seen_file(tmp_path: Path) -> None:
     await rig.channel.handle_envelope(old)
     await rig.channel.handle_envelope(new)
     await rig.channel.stop()
-    assert [event.cmd_id for event in rig.published] == [new["body"]["cmd_id"]]
+    assert [event.cmd_id for event in rig.published] == [new.body["cmd_id"]]
 
 
 async def test_f4_2_logs_carry_no_token_url_or_body(tmp_path: Path) -> None:
     rig = Rig(tmp_path, limit=1)
     socket = FakeSocket()
     command = rig.command()
-    for message in (json.dumps(command), None):
+    for message in (command.model_dump_json(), None):
         socket.queue.put_nowait(message)
     rig.server.outcomes = [socket, OSError(f"{URL} refused {TOKEN}")]
     with capture_logs() as logs:
@@ -421,7 +601,7 @@ async def test_f4_2_logs_carry_no_token_url_or_body(tmp_path: Path) -> None:
         await _wait(rig.sleeper.reached)
         await rig.channel.stop()
     text = repr(logs)
-    for private in (TOKEN, "server.test", DEVICE, command["sig"], command["body"]["cmd_id"]):
+    for private in (TOKEN, "server.test", DEVICE, command.sig, command.body["cmd_id"]):
         assert private not in text
     assert "OSError" in text
 

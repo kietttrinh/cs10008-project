@@ -1,10 +1,11 @@
 """CommandIntake: the single path a command takes, whether the WebSocket or a heartbeat brought it.
 
-Order: size and envelope shape, verification, save the id, expiry and refusal checks, publish,
-acknowledge. The id is saved BEFORE the command is published, so a crash in between loses one
-command instead of ever running it twice ("at most once").
+Order: size, verification, save the id, expiry and refusal checks, execute, acknowledge. The
+caller has already validated the envelope shape: the input type is `SignedEnvelope` only. The id
+is saved BEFORE the command is executed, so a crash in between loses one command instead of ever
+running it twice ("at most once").
 
-A command that cannot take effect is refused before publishing and acknowledged as "rejected"
+A command that cannot take effect is refused before executing and acknowledged as "rejected"
 with the refusal code, while its id still counts as used. The service wiring passes a `refusal`
 callable that refuses `lock`, `unlock` and `add_minutes` with `gate_closed` or `no_policy`.
 
@@ -14,7 +15,6 @@ Owner: SV-Client · Task: T-045
 from __future__ import annotations
 
 import asyncio
-import json
 from collections.abc import Awaitable, Callable
 from typing import Literal
 
@@ -47,8 +47,9 @@ class CommandIntake:
 
     `refusal(kind)` may return a rejection code when a command cannot take effect right now;
     the service wiring uses it to refuse `lock`, `unlock` and `add_minutes` with `gate_closed`
-    or `no_policy`. Acknowledgements run in bounded background tasks so a slow server never
-    delays the next command.
+    or `no_policy`. A hook that raises refuses the command with `execution_failed`.
+    Acknowledgements run in bounded background tasks so a slow server never delays the next
+    command.
 
     Owner: SV-Client · Task: T-045
     """
@@ -78,10 +79,9 @@ class CommandIntake:
         """Read the used ids now, so a damaged file is noticed at start and not at the first command."""
         self._seen.load()
 
-    async def handle(self, data: object) -> None:
-        """Take one envelope as parsed JSON. Refused input is logged with a code and dropped."""
-        envelope = _parse_envelope(data)
-        if envelope is None:
+    async def handle(self, envelope: SignedEnvelope) -> None:
+        """Take one envelope. Refused input is logged with a code and dropped."""
+        if not _within_size_limit(envelope):
             log.warning("command_rejected", code="malformed")
             return
         verdict = self._verifier.check(envelope)
@@ -136,7 +136,7 @@ class CommandIntake:
             log.warning("command_rejected", code="expired")
             self._schedule_ack(command.cmd_id, "rejected", "expired")
             return
-        reason = self._refusal(command.kind)
+        reason = self._refusal_reason(command.kind)
         if reason is not None:
             # The id still counts as used; report why the command could not take effect.
             log.warning("command_rejected", code=reason)
@@ -147,6 +147,14 @@ class CommandIntake:
         task.add_done_callback(self._running.discard)
         # The id is used up now. Cancelling the delivery must not stop the command half way.
         await asyncio.shield(task)
+
+    def _refusal_reason(self, kind: str) -> str | None:
+        """Ask the hook. If it fails, refuse: the id is already used and the server needs an answer."""
+        try:
+            return self._refusal(kind)
+        except Exception:  # must not reach the caller: it would end the sync loop
+            log.error("command_failed", code="execution_failed")
+            return "execution_failed"
 
     async def _execute(self, command: CommandBody) -> None:
         try:
@@ -189,15 +197,13 @@ class CommandIntake:
             del self._unsent[next(iter(self._unsent))]  # the oldest
 
 
-def _parse_envelope(data: object) -> SignedEnvelope | None:
-    """Size first, then the envelope shape. None for anything else."""
+def _within_size_limit(envelope: SignedEnvelope) -> bool:
+    """The 8 KB limit for a command that did not arrive as bytes (a heartbeat answer).
+
+    Only the fields that were sent are counted: filling in a default must not grow the command.
+    False also for a body that cannot be written as JSON at all.
+    """
     try:
-        # Heartbeat replies have already been parsed into envelopes by sync.
-        if isinstance(data, SignedEnvelope):
-            data = data.model_dump(mode="json")
-        text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
-        if len(text.encode("utf-8")) > MAX_COMMAND_BYTES:
-            return None
-        return SignedEnvelope.model_validate(data)
+        return len(envelope.model_dump_json(exclude_unset=True).encode("utf-8")) <= MAX_COMMAND_BYTES
     except (ValueError, TypeError, RecursionError):
-        return None
+        return False

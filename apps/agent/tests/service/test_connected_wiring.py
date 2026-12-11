@@ -7,6 +7,7 @@ import errno
 import socket
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
@@ -36,6 +37,7 @@ from ogk_agent.service.bus_messages import (
 )
 from ogk_agent.store.outbox import Outbox
 from ogk_core.domain.schedule import Schedule
+from ogk_core.protocol.messages import SignedEnvelope
 from structlog.testing import capture_logs
 
 
@@ -173,6 +175,23 @@ def policy_body(child_id: UUID, version: int) -> dict[str, object]:
 async def test_wired_agent_syncs_policy_commands_and_events(
     production: Path, monkeypatch: pytest.MonkeyPatch, loopback: bool
 ) -> None:
+    async with provisioned(production, monkeypatch, loopback=loopback) as rig:
+        await exercise_sync(rig.agent, rig.state, rig.child_id, rig.device_id, loopback=loopback)
+
+
+@dataclass(frozen=True)
+class Provisioned:
+    agent: agent_module.Agent
+    state: DevServerState
+    child_id: UUID
+    device_id: UUID
+
+
+@asynccontextmanager
+async def provisioned(
+    production: Path, monkeypatch: pytest.MonkeyPatch, *, loopback: bool
+) -> AsyncIterator[Provisioned]:
+    """Provision a device against the dev server and build the production agent for it."""
     from ogk_agent.service import connected_wiring
 
     cert = generate_dev_ca(production / "ca")
@@ -200,7 +219,69 @@ async def test_wired_agent_syncs_policy_commands_and_events(
         )
         state.devices.update(DevServerState.load_from_file(state_file).devices)
         agent = agent_module.build_production_agent(platform="darwin", secret_store=fake)
-        await exercise_sync(agent, state, child_id, result.device_id, loopback=loopback)
+        yield Provisioned(agent, state, child_id, result.device_id)
+
+
+@asynccontextmanager
+async def enforcing(rig: Provisioned) -> AsyncIterator[None]:
+    """Run the agent with the tray connected, the first policy active and the first sync round done."""
+    meter = next(module for module in rig.agent.modules if isinstance(module, ScreenTimeMeter))
+    sync = next(module for module in rig.agent.modules if isinstance(module, SyncClient))
+    rig.state.publish_policy(policy_body(rig.child_id, 1))
+    async with running(rig.agent):
+        await rig.agent.bus.publish(TrayConnected(1))
+        await eventually(lambda: meter.snapshot()["policy_version"] == 1)
+        # The loop then sleeps for 10 s, so it cannot upload or deliver anything behind a test's back.
+        async with asyncio.timeout(5):
+            while (await sync.health()).code != "ok":  # noqa: ASYNC110 - health is polled, nothing notifies
+                await asyncio.sleep(0.01)
+        yield
+
+
+async def ack_for(state: DevServerState, envelope: SignedEnvelope) -> tuple[str, str]:
+    """Wait for the server to receive the answer to this particular command."""
+    cmd_id = envelope.body["cmd_id"]
+    await eventually(lambda: any(ack.cmd_id == cmd_id for ack in state.acks))
+    return next((ack.result, ack.code) for ack in state.acks if ack.cmd_id == cmd_id)
+
+
+def queued_subjects(data_dir: Path) -> list[str]:
+    # A short-lived reader: a connection left open could block the purge's WAL truncation.
+    outbox = Outbox(data_dir / "outbox.sqlite3")
+    try:
+        return [event.subject for event in outbox.batch()]
+    finally:
+        outbox.close()
+
+
+async def test_f4_2_signed_purge_empties_the_wired_outbox(production: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async with provisioned(production, monkeypatch, loopback=False) as rig, enforcing(rig):
+        channel = next(module for module in rig.agent.modules if isinstance(module, CommandChannel))
+        await rig.agent.bus.publish(AppBlocked("game.exe", "games", "app_blocked", "Parent"))
+        assert queued_subjects(production) == ["game.exe"]
+        purge = rig.state.issue_command(rig.device_id, "purge", None)
+        await channel.handle_envelope(purge)
+        assert queued_subjects(production) == []
+        assert not rig.state.seen_events
+        assert await ack_for(rig.state, purge) == ("done", "")
+
+
+async def test_f4_2_heartbeat_command_is_executed_by_the_wired_agent(
+    production: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    locks: list[str] = []
+
+    async def lock(event: LockRequested) -> None:
+        locks.append(event.reason_code)
+
+    async with provisioned(production, monkeypatch, loopback=False) as rig, enforcing(rig):
+        rig.agent.bus.subscribe(LockRequested, lock)
+        sync = next(module for module in rig.agent.modules if isinstance(module, SyncClient))
+        # The ASGI server has no WebSocket, so only a heartbeat answer can carry this command.
+        locked = rig.state.issue_command(rig.device_id, "lock", None)
+        await sync.sync_once()
+        assert await ack_for(rig.state, locked) == ("done", "")
+        assert locks == ["parent_lock"]
 
 
 @asynccontextmanager
@@ -244,7 +325,7 @@ async def exercise_sync(
         assert [event.subject for event in state.seen_events.values() if event.type == "blocked_app"] == ["game.exe"]
         state.publish_policy(policy_body(child_id, 2))
         refresh = state.issue_command(device_id, "refresh_policy", None)
-        await channel.handle_envelope(refresh.model_dump(mode="json"))
+        await channel.handle_envelope(refresh)
         await eventually(lambda: meter.snapshot()["policy_version"] == 2)
         await eventually(lambda: len(state.acks) == 3)
         await check_refusals(agent, state, channel, device_id)
@@ -269,7 +350,7 @@ async def deliver_commands(
         assert await state.hub.push(device_id, forged.model_dump(mode="json"))
         assert await state.hub.push(device_id, locked.model_dump(mode="json"))
     else:
-        await channel.handle_envelope(forged.model_dump(mode="json"))
+        await channel.handle_envelope(forged)
         await sync.sync_once()
     await eventually(lambda: len(state.acks) == 2)
 
@@ -279,13 +360,13 @@ async def check_refusals(
 ) -> None:
     await agent.bus.publish(TrayLost())
     while_closed = state.issue_command(device_id, "unlock", None)
-    await channel.handle_envelope(while_closed.model_dump(mode="json"))
+    await channel.handle_envelope(while_closed)
     await eventually(lambda: len(state.acks) == 4)
     await agent.bus.publish(TrayConnected(1))
     engine = next(module for module in agent.modules if isinstance(module, PolicyEngine))
     engine.active_policy = None
     without_policy = state.issue_command(device_id, "add_minutes", 1)
-    await channel.handle_envelope(without_policy.model_dump(mode="json"))
+    await channel.handle_envelope(without_policy)
     await eventually(lambda: len(state.acks) == 5)
     assert [(ack.result, ack.code) for ack in state.acks[-2:]] == [
         ("rejected", "gate_closed"),

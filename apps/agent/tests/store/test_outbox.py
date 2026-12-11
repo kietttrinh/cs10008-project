@@ -165,6 +165,7 @@ def test_f4_6_outbox_recovers_corruption(path: Path) -> None:
     path.write_bytes(damaged)
     with closing(Outbox(path)) as queue:
         assert queue.health_code == "outbox_corrupt_recovered"
+        assert queue._db.execute("PRAGMA secure_delete").fetchone() == (1,)
         assert [item.read_bytes() for item in path.parent.glob("outbox.db.corrupt-*")] == [damaged]
         unrelated = path.with_name("outbox.db.corrupt-notes")
         unrelated.write_text("notes", encoding="utf-8")
@@ -174,3 +175,77 @@ def test_f4_6_outbox_recovers_corruption(path: Path) -> None:
         assert list(path.parent.glob("outbox.db.corrupt-*")) == [unrelated]
     with closing(Outbox(path)) as queue:
         assert queue.health_code == "ok"
+        assert queue._db.execute("PRAGMA secure_delete").fetchone() == (1,)
+
+
+def test_f4_6_outbox_clear_fails_while_a_reader_keeps_the_wal(queue: Outbox, path: Path) -> None:
+    queue.add(event(1))
+    copy = path.with_name("outbox.db.corrupt-" + "0" * 32)
+    copy.write_bytes(b"old rows")
+    queue._db.execute("PRAGMA busy_timeout = 0")  # report busy at once instead of waiting five seconds
+    with closing(sqlite3.connect(path, isolation_level=None)) as reader:
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT COUNT(*) FROM outbox").fetchone() == (1,)
+        with pytest.raises(sqlite3.OperationalError, match=r"^outbox_checkpoint_busy$"):
+            queue.clear()
+        assert queue.count() == 0
+        assert copy.exists()
+    queue.clear()
+    assert path.with_name("outbox.db-wal").stat().st_size == 0
+    assert not copy.exists()
+
+
+def test_f4_6_outbox_clear_reports_a_copy_it_cannot_remove(queue: Outbox, path: Path) -> None:
+    queue.add(event(1))
+    # A directory cannot be unlinked on any supported system, so no mock is needed.
+    stuck = path.with_name("outbox.db.corrupt-" + "0" * 32)
+    stuck.mkdir()
+    with pytest.raises(OSError):
+        queue.clear()
+    assert queue.count() == 0
+    assert stuck.exists()
+
+
+def stored_bytes(path: Path) -> bytes:
+    files = (path.with_name(path.name + suffix) for suffix in ("", "-wal", "-shm"))
+    return b"".join(file.read_bytes() for file in files if file.exists())
+
+
+@pytest.mark.parametrize("older_build", [False, True])
+def test_nt2_outbox_clear_leaves_no_acknowledged_event_on_disk(queue: Outbox, path: Path, older_build: bool) -> None:
+    marker = "purge-marker-7q"
+    for number in range(1, 201):  # enough rows to fill several pages, so deleting them frees whole pages
+        queue.add(event(number, subject=f"{marker}.{'x' * 200}.test"))
+    assert marker.encode() in stored_bytes(path)
+    sent = queue.batch()
+    if older_build:
+        # Earlier builds deleted without overwriting, which leaves the payload on free pages.
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("PRAGMA secure_delete = OFF")
+            with db:
+                db.execute("DELETE FROM outbox")
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        assert marker.encode() in path.read_bytes()
+    else:
+        queue.delete(item.eid for item in sent)
+    assert queue.count() == 0
+    queue.clear()
+    assert marker.encode() not in stored_bytes(path)
+
+
+def test_f4_6_outbox_clear_fails_when_the_rebuild_finds_the_database_busy(queue: Outbox, path: Path) -> None:
+    queue.add(event(1))
+    queue._db.execute("PRAGMA busy_timeout = 0")
+    with closing(sqlite3.connect(path, isolation_level=None)) as writer:
+
+        def lock_before_rebuild(statement: str) -> None:
+            # Runs after the delete has committed, so only the rebuild meets this real write lock.
+            if statement == "VACUUM":
+                writer.execute("BEGIN IMMEDIATE")
+
+        queue._db.set_trace_callback(lock_before_rebuild)
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            queue.clear()
+        queue._db.set_trace_callback(None)
+        assert writer.in_transaction
+        assert queue.count() == 0

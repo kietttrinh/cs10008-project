@@ -78,6 +78,8 @@ class Outbox:
                 raise _IntegrityError()
             db.execute("PRAGMA journal_mode = WAL")
             db.execute("PRAGMA synchronous = NORMAL")
+            # Overwrite every deleted row, so acknowledged events do not stay readable on free pages.
+            db.execute("PRAGMA secure_delete = ON")
             self._prepare_table(db)
         except BaseException:
             db.close()
@@ -210,10 +212,14 @@ class Outbox:
     def clear(self) -> None:
         """Purge the active queue and any copies set aside during recovery."""
         with self._db:
-            self._db.execute("PRAGMA secure_delete = ON")
             self._db.execute("DELETE FROM outbox")
         self._compact_skip = 0
-        self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        # Rebuild the file to drop free pages left by deletes that did not overwrite them.
+        self._db.execute("VACUUM")
+        # A busy checkpoint does not raise. Deleted rows can survive in the WAL, so the purge is not done.
+        busy = self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+        if busy:
+            raise sqlite3.OperationalError("outbox_checkpoint_busy")
         prefix = self._path.name + ".corrupt-"
         for item in self._path.parent.iterdir():
             archive = item.name.removeprefix(prefix)

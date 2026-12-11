@@ -120,7 +120,7 @@ async def test_f4_6_heartbeat_bounded_flags_contact_and_policy(tmp_path: Path, o
         assert len(request.content) <= 2048
         assert (body.device_id, body.state, body.used_today_sec, body.outbox_len) == (DEVICE, "ACTIVE", 42, 0)
         assert body.flags == ["clock_tamper", "tray_unavailable"]
-        assert 0 < len(body.budget_used) < 400
+        assert 0 < len(body.budget_used) <= 64
         return answer(
             latest_policy_version=2, pending_commands=[COMMAND.model_dump(mode="json")], next_heartbeat_sec=72
         )
@@ -146,6 +146,30 @@ async def test_f4_6_heartbeat_bounded_flags_contact_and_policy(tmp_path: Path, o
     assert paths == ["/api/v1/heartbeat", "/api/v1/policy"]
     assert events == [ServerContact(TIME), PolicyReceived(ENVELOPE, "server")]
     assert commands == [COMMAND]
+
+
+async def test_f4_6_heartbeat_budget_entries_obey_both_limits(tmp_path: Path, outbox: Outbox) -> None:
+    # In key order: 63 entries nearly fill the body, "b..." no longer fits, "c" is entry 64, "d" is one too many.
+    filler = {f"a{i:022d}": 10_000 if i < 9 else 0 for i in range(63)}
+    too_long = "b" * 32
+    budgets = filler | {too_long: 86_400, "c": 0, "d": 0}
+    inputs = iter((budgets, dict(reversed(budgets.items()))))
+    bodies: list[bytes] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        bodies.append(request.content)
+        return answer()
+
+    async with http_client(respond) as client:
+        sync = module(tmp_path, api(client), outbox, status=lambda: HeartbeatStatus("ACTIVE", 42, next(inputs), 1))
+        await sync.sync_once()
+        await sync.sync_once()
+    assert bodies[0] == bodies[1]
+    sent = Heartbeat.model_validate_json(bodies[0]).budget_used
+    assert list(sent) == [*filler, "c"]
+    # Show that each limit decided something: "d" had room, and "b..." in place of "c" did not.
+    assert len(bodies[0]) + len(',"d":0') <= 2048
+    assert len(bodies[0]) - len(',"c":0') + len(f',"{too_long}":86400') > 2048
 
 
 @pytest.mark.parametrize(

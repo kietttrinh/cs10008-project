@@ -157,7 +157,7 @@ def build_connected_modules(
     store = secrets if secrets is not None else _secret_store(ctx.data_dir / "secrets", platform)
     api = SyncApi(client, TokenStore(store))
     resources.client, resources.api = client, api
-    intake = _make_intake(bus, ctx, device_id, keys, api, gate, engine)
+    intake = _make_intake(bus, ctx, device_id, keys, api, gate, engine, outbox)
     channel = _make_channel(bus, ctx, config, tls_context, agent_version, api, intake)
     sync = _make_sync(bus, ctx, outbox, api, device_id, agent_version, meter, engine, channel, intake)
     # Stopping runs in reverse: the channel stops first, so a refresh command cannot reach a stopped sync client.
@@ -172,8 +172,9 @@ def _make_intake(
     api: SyncApi,
     gate: EnforcementGate,
     engine: PolicyEngine,
+    outbox: Outbox,
 ) -> CommandIntake:
-    registry = bus_registry(bus)
+    registry = bus_registry(bus, clear_outbox=outbox.clear)
     seen = SeenCommands(ctx.data_dir / "seen_commands.json", ctx.trusted_time.now)
     verifier = CommandVerifier(
         keys, device_id=device_id, trusted_time=ctx.trusted_time, seen=seen, knows_kind=registry.knows
