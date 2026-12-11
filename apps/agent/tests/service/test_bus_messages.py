@@ -29,6 +29,7 @@ def test_the_list_is_not_empty_and_covers_the_main_flows() -> None:
     assert {"ForegroundReported", "ForegroundChanged"} <= names
     assert {"QuotaWarning", "GraceStarted", "LockRequested", "BudgetsChanged"} <= names
     assert {"AppBlocked", "DomainBlocked", "CommandReceived", "StatusChanged"} <= names
+    assert "ChildRequested" in names  # the child asking for more time or reporting a wrong block (NT3)
 
 
 @pytest.mark.parametrize("cls", EVENT_CLASSES, ids=lambda c: c.__name__)

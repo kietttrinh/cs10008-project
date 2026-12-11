@@ -526,6 +526,63 @@ Use the VM's local console with a Windows Standard account. Start the stand-in i
    Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA "OGK-WPB-test") -Recurse
    ```
 
+### T-079 lock coordinator
+
+From the repository root on Windows, run the coordinator tests with the fake presenter and launcher.
+
+```powershell
+uv run pytest apps/agent/tests/modules/test_lock_coordinator.py -q
+```
+
+The tests cover state transitions, acknowledgement and unlock races, simulated relaunch and give-up, and the enforcement gate. T-015 wires the coordinator into the agent when `config.toml` has `lock_mode = "overlay"`. The real tray window and the tray launcher are still pending.
+
+Once the real tray window is available, use a Windows VM with a Standard child account. Check that the real window appears, terminate the tray and verify that it relaunches and restores the overlay, press Ctrl+Alt+Del while the overlay is up, and verify that approving more time clears the overlay within 5 seconds. These checks require the integrated build.
+
+### T-015 named pipe and tray stand-in
+
+Use the VM's local console (not Remote Desktop: the pipe accepts only the console session, and `OGK_DEV_ANY_SESSION` applies only to `--dev-tray`) and a Windows Standard account for the child. Run the commands from the repository folder after `uv sync --all-packages --python 3.12`; the child account needs read access to it.
+
+1. Run the automated tests. The second file uses real pipes with random names and needs no administrator rights.
+
+   ```powershell
+   uv run pytest apps/agent/tests/platform/test_windows_pipe_logic.py -q
+   uv run pytest apps/agent/tests/platform/test_windows_pipe_real.py -q
+   ```
+
+2. In an **elevated** PowerShell in the child's console session, prepare a separate data folder with a three-minute quota and one blocked program, then start the agent **without** `--dev-tray`.
+
+   ```powershell
+   $env:ProgramData = Join-Path $env:LOCALAPPDATA "OGK-t015"
+   $data = Join-Path $env:ProgramData "OGK"
+   $ping = Join-Path $env:SystemRoot "System32\ping.exe"
+   Copy-Item $ping (Join-Path $env:PUBLIC "game.exe") -Force
+   $hash = (Get-FileHash $ping -Algorithm SHA256).Hash.ToLower()
+   .\.venv\Scripts\python.exe apps\agent\devkit\sign_policy.py --now --version 1 --quota-weekday 3 --quota-weekend 3 --block-app "ping.exe:$hash" --force --out "$data"
+   $child = (Get-Content -Raw (Join-Path $data "policy.json") | ConvertFrom-Json).body.child_id
+   "child_id = `"$child`"" | Set-Content -Encoding ascii (Join-Path $data "config.toml")
+   .\.venv\Scripts\python.exe -m ogk_agent.service debug
+   ```
+
+3. In a **normal** PowerShell of the child, start the stand-in: `.\.venv\Scripts\python.exe apps\agent\devkit\tray_stub.py`. Expect `connected` and `received=status`. Then check:
+   - `& "$env:PUBLIC\game.exe" -n 40 127.0.0.1` is ended and the stand-in prints `received=blocked reason=...`.
+   - Keep using the PC: expect `received=warn`, then `received=grace`, then `received=lock reason=quota_exhausted`, and the real session locks. Unlock: it locks once more, then prints `lock_skipped reason=demo_limit` (`--max-locks`).
+   - Close the stand-in and run `game.exe` again: it keeps running (NT1, the gate is closed). Start the stand-in again: it is blocked again.
+   - Start a second stand-in while the first runs: it never prints `connected` (one pipe instance).
+
+4. Forged message: stop the stand-in and start it with `--send-unlock` after the quota is spent. Expect `sent=unlock_attempt`, `pipe_message_dropped` in `$data\logs\agent.log`, and the lock stays in force.
+
+5. Squatting, part 1: while the agent runs, `.\.venv\Scripts\python.exe apps\agent\devkit\pipe_squat.py` (as the child) prints `refused code=pipe_name_taken`.
+
+6. Squatting, part 2: stop the agent and the stand-in, start `pipe_squat.py` first, then the agent. Expect `pipe_squatted` and `module_failed` for `tray_bridge` in `agent.log`, and `game.exe` is not blocked. Press Ctrl+C in the squatter: within about 30 s the agent takes the name and the stand-in can connect.
+
+7. Other session (needs a second local account): with no stand-in running, switch user without signing the child out and run the stand-in from the child's background session (for example from a scheduled task or a delayed start). Expect no `connected` state to last and `pipe_session_refused` in `agent.log`.
+
+8. Overlay mode: add `lock_mode = "overlay"` on a new line of `config.toml`, sign the policy again with `--version 2`, and restart both. Expect `received=lock_screen` instead of `received=lock`; the stand-in only acknowledges, so nothing is drawn or locked. Close it and expect `lock_tray_relaunch_refused`, then `lock_tray_unavailable` in `agent.log` (the launcher cannot start a tray yet).
+
+9. Clean shutdown: with the stand-in connected, press Ctrl+C in the agent window. It must exit within a few seconds with no `python.exe` of the agent left, and the stand-in prints `disconnected`. Repeat steps 3 and 9 with the installed service (T-013 scripts) so that the pipe is created by SYSTEM. Finish with `.\.venv\Scripts\python.exe -m ogk_agent.service dns-restore` (same `$env:ProgramData`) and remove the test folder and `game.exe`.
+
+Paste back: the test results, the stand-in output and the codes found in `agent.log`. Do not paste account names or session numbers.
+
 ### Scripted demo scenarios
 
 When testing over Remote Desktop, you can run `demo_run.ps1` in one window and let `apps/agent/devkit/demo_auto.py` drive the verification checks in a second window without manual typing or watching a stopwatch by hand. Every status sample and the final `NAME | PASS/FAIL | detail` table are printed to the console and appended to `%LOCALAPPDATA%\OGK-demo\OGK\auto_report.txt`.
@@ -606,6 +663,48 @@ The local rule-change log lives at `%LOCALAPPDATA%\OGK-demo\OGK\rule_changes.jso
    ```powershell
    icacls "$env:ProgramData\OGK"
    ```
+
+### T-014 / T-045 / T-053 connected agent
+
+Use a disposable Windows VM and the local console. From the repository root in elevated PowerShell, prepare a fresh data folder. The access rules protect machine-scope DPAPI secrets and give the service and administrators access to the folder.
+
+```powershell
+$py = ".\.venv\Scripts\python.exe"
+$env:PYTHONPATH = (Resolve-Path "apps\agent").Path
+$env:ProgramData = Join-Path $env:LOCALAPPDATA "OGK-connected-test"
+$data = Join-Path $env:ProgramData "OGK"
+$secrets = Join-Path $data "secrets"
+$ca = Join-Path $env:ProgramData "ca"
+$state = Join-Path $env:ProgramData "server.json"
+New-Item -ItemType Directory -Path $data -Force | Out-Null
+icacls $data /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
+icacls $data /setowner '*S-1-5-32-544'
+New-Item -ItemType Directory -Path $secrets | Out-Null
+icacls $secrets /setowner '*S-1-5-32-544'
+& $py -m devkit.make_dev_ca --out $ca
+& $py -m devkit.provision --data-dir $data --state $state --server-url https://127.0.0.1:8443 `
+    --ca-file "$ca\ca.pem" --pin-file "$ca\pin.txt"
+& $py -m devkit.dev_server --state $state --cert "$ca\server.pem" --key "$ca\server.key"
+```
+
+In a second elevated PowerShell at the repository root, use the same data folder and run the agent with its named pipe. In a third PowerShell on the same desktop, run the stand-in and look for `connected` and `received=status`.
+
+```powershell
+# Agent window
+$env:ProgramData = Join-Path $env:LOCALAPPDATA "OGK-connected-test"
+.\.venv\Scripts\python.exe -m ogk_agent.service debug
+
+# Tray window
+.\.venv\Scripts\python.exe apps\agent\devkit\tray_stub.py
+```
+
+Use the server's `/docs` at `https://127.0.0.1:8443/docs` with the test CA trusted by the test client. Send the console's admin token in `X-Dev-Token`. Publish a policy through `POST /dev/policy` with the provisioned child ID. The dev server signs it. Then send `{"kind":"add_minutes","minutes":15}` and `{"kind":"lock"}` to `POST /dev/commands`. Check `GET /dev/acks` for one `done` per command. With the tray closed, an enforcement command should report `gate_closed`. Trigger a blocked app while the tray is connected and check `GET /dev/events/count` after the next sync.
+
+Check that `$data\secrets\refresh_token.bin` exists and a Standard account cannot read it. With the agent stopped, change the configured SPKI pin to a different valid test pin and restart. Expect `tls_pin_mismatch` and no authenticated WebSocket upgrade or HTTP request at the server. Restore the pin, stop the agent and tray with Ctrl+C, and run the DNS restore command from the agent window.
+
+```powershell
+.\.venv\Scripts\python.exe -m ogk_agent.service dns-restore
+```
 
 ## 5. Known traps
 

@@ -105,6 +105,19 @@ class UserInput:
 
 
 @dataclass(frozen=True, slots=True)
+class ChildRequested:
+    """The child asked for more time or reported a wrong block in the tray (NT3).
+
+    Only a request: nothing is granted until a signed command from a parent arrives.
+    `subject` is an app name or a domain, and may be empty for a request about time.
+    """
+
+    kind: Literal["more_time", "wrong_block"]
+    subject: str
+    minutes: int
+
+
+@dataclass(frozen=True, slots=True)
 class ForegroundReported:
     """Forward only the executable name so AppGuard can look up its category."""
 
@@ -143,9 +156,34 @@ class LockRequested:
 
 @dataclass(frozen=True, slots=True)
 class UnlockGranted:
-    """A verified command unlocked the PC (never the tray, never a local request)."""
+    """The parent lock or a closed slot was lifted, so the lock screen may clear.
+
+    `source="command"`: a verified parent command did it (never the tray, never a local
+    request). `source="new_day"`: the daily reset cleared an old parent lock, so no parent
+    granted anything and the event recorder must not report an override (NT5). An explicit
+    field keeps consumers from matching on the `cmd_id` text.
+    """
 
     cmd_id: str
+    source: Literal["command", "new_day"] = "command"
+
+
+@dataclass(frozen=True, slots=True)
+class LockShown:
+    """The tray acknowledged displaying the lock overlay for `generation` in `session_id`."""
+
+    generation: int
+    session_id: int
+
+
+@dataclass(frozen=True, slots=True)
+class TrayUnavailable:
+    """The tray could not be brought back in a known child session; enforcement stops (NT1).
+
+    Published once per outage, whether or not a lock was active.
+    """
+
+    code: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,10 +226,13 @@ class DomainBlocked:
 
 @dataclass(frozen=True, slots=True)
 class CommandReceived:
-    """A signed command passed verification (signature, expiry, one-time cmd_id)."""
+    """A signed command passed verification (signature, expiry, one-time cmd_id).
+
+    `kind` uses the names on the wire (docs/en/02 section 6), so nothing has to translate them.
+    """
 
     cmd_id: str
-    kind: Literal["lock_now", "unlock", "add_time", "refresh_policy"]
+    kind: Literal["lock", "unlock", "add_minutes", "refresh_policy", "purge"]
     params: dict[str, Any]
 
 

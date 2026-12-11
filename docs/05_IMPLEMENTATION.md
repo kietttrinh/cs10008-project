@@ -514,68 +514,29 @@ Mặc định là 13 giá trị. Khi đặt `allow_proxy = true` trong `%Program
 
 > ⚠ Windows Firewall: **Block thắng Allow** khi cả hai cùng khớp (trừ trường hợp "override block rules" chỉ dùng với IPsec). Vì vậy **không** viết được "Allow service + Block mọi thứ khác" bằng 2 luật thường. Do đó OGK chặn cổng 53 theo từng đường dẫn chương trình: bộ chuyển tiếp của chính agent không bị luật nào chặn, nhưng cùng công cụ đó chạy từ đường dẫn khác cũng không bị chặn (xem các giới hạn đã biết ở [03 §5.7](03_NETWORK_ANALYSIS.md)). Cách toàn diện là WFP trực tiếp (sub-layer riêng, filter PERMIT có trọng số cao cho `FWPM_CONDITION_ALE_APP_ID = ogk-service.exe`, filter BLOCK trọng số thấp cho cổng 53/853), hiện chưa xây dựng; làm được thì là điểm cộng. Xem [03 §8.6](03_NETWORK_ANALYSIS.md). Nhóm phải **kiểm chứng trên VM** bằng `nslookup example.com 8.8.8.8` (phải thất bại) và DnsGuard vẫn hỏi upstream được. Ghi kết quả vào báo cáo.
 
-### 4.7 SyncClient — httpx keep-alive, HTTP/2, ghim CA
+### 4.7 SyncClient — httpx keep-alive, HTTP/2, ghim CA và SPKI
 
-```python
-def make_client(s: Settings) -> httpx.AsyncClient:
-    ctx = ssl.create_default_context(cafile=s.ca_path)  # CHỈ tin CA OGK (CA pinning)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    if s.dev and (p := os.getenv("SSLKEYLOGFILE")):
-        ctx.keylog_filename = p  # lab Wireshark — tắt ở release
-    return httpx.AsyncClient(
-        base_url=f"https://{s.server_host}",
-        http2=True,
-        verify=ctx,
-        timeout=httpx.Timeout(connect=5, read=10, write=10, pool=5),
-        limits=httpx.Limits(max_connections=2, max_keepalive_connections=1, keepalive_expiry=300),
-        headers={"X-OGK-Agent": __version__},
-        event_hooks={"response": [check_leaf_spki(s.spki_pins)] if s.spki_pins else []},
-    )
+`make_client()` tạo HTTPX client trực tiếp đến `/api/v1/`, dùng lại kết nối và dùng HTTP/2 khi
+máy chủ hỗ trợ. Client bỏ qua proxy từ môi trường và không đi theo chuyển hướng. `make_tls_context()`
+chỉ nạp CA từ `ca_file`, yêu cầu TLS 1.2 trở lên và kiểm tra tên máy chủ. HTTP thường chỉ dành cho
+máy chủ loopback khi bật `allow_insecure_dev`.
 
+HTTPX chờ hoàn tất bắt tay TLS trước khi ghi yêu cầu. Ngay trong bước bắt tay, đối tượng TLS kiểm tra
+SHA-256 của SPKI trong chứng chỉ máy chủ với `spki_pins`. Nếu giá trị không khớp, bước bắt tay báo
+`tls_pin_mismatch` và tầng vận chuyển đóng kết nối trước khi ghi dữ liệu HTTP. Hook phản hồi của HTTPX
+chạy sau khi yêu cầu đã được gửi nên quá muộn để bảo vệ token. Kênh WebSocket bất đồng bộ dùng chung
+`make_tls_context()` để kiểm tra pin trước yêu cầu nâng cấp kết nối.
 
-def check_leaf_spki(pins: set[str]):
-    async def hook(resp: httpx.Response) -> None:
-        stream = resp.extensions.get("network_stream")
-        ssl_obj = stream.get_extra_info("ssl_object") if stream else None
-        if ssl_obj is None:
-            return
-        der = ssl_obj.getpeercert(binary_form=True)
-        spki = (
-            x509.load_der_x509_certificate(der)
-            .public_key()
-            .public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
-        )
-        if base64.b64encode(hashlib.sha256(spki).digest()).decode() not in pins:
-            raise PinMismatch()  # supervisor → offline mode + cờ
+Heartbeat giới hạn 2 KiB, mặc định 50–60 giây, và gửi mỗi 10 giây khi mất kênh lệnh. Khoảng thời gian
+do máy chủ đề xuất được giới hạn trong 10–300 giây. Heartbeat hợp lệ phát `ServerContact`. Khi có phiên bản
+chính sách mới hơn, client gửi `If-None-Match` với phiên bản đang áp dụng và chỉ phát `PolicyReceived`
+khi nhận 200. Lệnh chờ được chuyển cho bộ xử lý lệnh. Mỗi lô gửi tối đa 500 sự kiện và chỉ xóa các ID
+trong lô mà máy chủ xác nhận là `accepted` hoặc `duplicate`.
 
-    return hook
-```
-
-Vòng heartbeat:
-
-```python
-async def heartbeat_loop(self) -> None:
-    while True:
-        try:
-            r = await self.api.post("/api/v1/heartbeat", json=self.status().model_dump(mode="json"))
-            if r.status_code == 401:
-                await self.refresh_tokens()
-                continue
-            r.raise_for_status()
-            hb = HeartbeatResponse.model_validate(r.json())
-            self.trusted_time.sync(hb.server_time)
-            if hb.latest_policy_version != self.policy.version:
-                await self.fetch_policy()  # GET /policy + If-None-Match
-            for cmd in hb.pending_commands:
-                await self.bus.publish(CommandReceived(cmd))
-            await self.flush_outbox()
-            self.fails = 0
-        except (httpx.TransportError, httpx.HTTPStatusError) as e:
-            self.fails += 1
-            log.warning("heartbeat_failed", err=type(e).__name__)
-        interval = 10 if not self.ws_connected else random.uniform(50, 60)
-        await asyncio.sleep(interval if self.fails == 0 else backoff(self.fails, cap=60))
-```
+`SyncApi` giới hạn kích thước phản hồi. `TokenStore` chỉ giữ access token trong bộ nhớ. Các yêu cầu
+cùng gặp 401 với một access token dùng chung một lần làm mới. Refresh token mới được lưu qua
+`SecretStore` trước khi dùng access token mới. Nếu lần gửi lại vẫn gặp 401, client báo
+`sync_unauthorized` và chờ theo cơ chế backoff.
 
 ### 4.8 CommandChannel — WebSocket
 
@@ -631,9 +592,17 @@ def frame(msg: BaseModel) -> bytes:
     return struct.pack("!I", len(b)) + b
 ```
 
-Thông điệp service → tray: `StatusUpdate`, `Warn(minutes)`, `ShowBlocked(decision)`, `GraceStart(seconds, decision)`, `LockNow(decision)`, `TodayReport`, `RequestUpdate`, `RulesSummary`, `PolicyChanges`. Tray → service: `Hello(session_id)`, `InputActivity(idle_sec)`, `ForegroundApp(exe)`, `ChildRequest(kind, subject, minutes, reason)`, `QueryView(view)`.
+Service gửi cho tray các thông điệp `StatusUpdate`, `Warn(minutes)`, `ShowBlocked(decision)`, `GraceStart(seconds, decision)`, `LockNow(decision)`, `TodayReport`, `RequestUpdate`, `RulesSummary`, `PolicyChanges`, `ShowLockScreen` và `ClearLockScreen`. Tray gửi cho service các thông điệp `Hello(session_id)`, `InputActivity(idle_sec)`, `ForegroundApp(exe)`, `ChildRequest(kind, subject, minutes, reason)`, `QueryView(view)` và `LockScreenShown`.
 
-Tạo pipe với ACL (pywin32): `win32pipe.CreateNamedPipe(r"\\.\pipe\ogk", PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, …, sa)` với `sa` là SECURITY_ATTRIBUTES từ SDDL `D:(A;;GA;;;SY)(A;;GRGW;;;IU)` (SYSTEM full, Interactive Users đọc/ghi).
+Để tạo pipe có ACL bằng pywin32, gọi `win32pipe.CreateNamedPipe(r"\\.\pipe\ogk", PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, …, sa)`. `sa` là `SECURITY_ATTRIBUTES` tạo từ SDDL `D:(A;;GA;;;SY)(A;;0x12019b;;;IU)`. SYSTEM có toàn quyền, còn Interactive Users chỉ được đọc và ghi dữ liệu. Quyền ghi chung (`GW`) bao gồm `FILE_CREATE_PIPE_INSTANCE`, cho phép tạo thêm một instance của pipe. Nếu được cấp quyền này, chương trình chạy dưới tài khoản của trẻ có thể giả làm service. Client mở pipe với quyền `0x12008b`.
+
+#### Nhiệm vụ của tray (hợp đồng cho SV-UI)
+
+- Khi mở pipe, yêu cầu quyền `0x12008b` với các cờ `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`. Trước khi gửi hoặc xử lý thông điệp, kiểm tra chủ sở hữu pipe. Nếu không đọc được thông tin chủ sở hữu hoặc chủ sở hữu không phải SYSTEM hay nhóm Administrators, đóng handle và báo `pipe_server_untrusted`.
+- Gửi `Hello` làm khung đầu tiên trong vòng 5 giây kể từ khi service nhận kết nối (`BridgeTimings.hello_sec`). Dùng mã phiên Windows thực của tiến trình tray. Service đối chiếu mã này với phiên của tiến trình do Windows báo và với phiên console đang hoạt động.
+- Khi phiên chưa khóa, gửi ít nhất một thông điệp với khoảng cách giữa các lần gửi nhỏ hơn `BridgeTimings.silent_sec` (15 giây). Khi phiên của tray đang khóa, service không yêu cầu khung tin. Từ lúc mở khóa, tray có trọn 15 giây để gửi thông điệp tiếp theo.
+- Ở chế độ lớp phủ, hiện màn hình khóa toàn màn hình khi nhận `ShowLockScreen` (`lock_screen`). Chỉ gửi `LockScreenShown` (`lock_shown`) khi màn hình khóa đã hiện, kèm đúng `generation` của yêu cầu. `generation` là số thứ tự tăng dần do service gán cho mỗi lần thông báo khóa mới. Service chỉ ghi nhận xác nhận cho lần khóa hiện tại nếu số này và phiên của tray đều khớp. Khi nhận `ClearLockScreen` (`lock_clear`), gỡ lớp phủ có `generation` nhỏ hơn hoặc bằng giá trị trong thông điệp. Service dùng `0` khi chưa từng phát yêu cầu khóa.
+- Service chấp nhận `QueryView` và hiện chưa gửi phản hồi cho truy vấn này.
 
 ### 4.11 Khởi chạy và giám sát tray (NT1)
 

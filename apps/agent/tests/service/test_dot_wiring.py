@@ -113,10 +113,12 @@ def build(tmp_path: Path, config_text: str | None, *, upstreams: list[str] | Non
         (tmp_path / "config.toml").write_text(config_text, encoding="utf-8")
     fake = FakeDnsConfigurator(upstreams=[SERVER] if upstreams is None else upstreams)
     agent = agent_module.build_production_agent(platform="win32", dns_configurator=fake)
-    guard, module = agent.modules[-2:]
-    assert isinstance(guard, DnsGuard)
-    assert isinstance(module, DnsConfigModule)
-    return guard, module
+    # Find the DNS pair by type: the tray and connected modules are built after them.
+    guards = [m for m in agent.modules if isinstance(m, DnsGuard)]
+    configs = [m for m in agent.modules if isinstance(m, DnsConfigModule)]
+    assert len(guards) == 1
+    assert len(configs) == 1
+    return guards[0], configs[0]
 
 
 STRICT = f'dot_mode = "strict"\ndot_server = "{SERVER}"\ndot_pin_sha256 = ["{PIN_HEX}"]\n'
@@ -674,7 +676,10 @@ async def test_t064_health_keeps_its_own_checks_for_a_plain_upstream(tmp_path: P
 
 CHILD = "0192f0c4-7a1e-7c3b-9a55-1f2e3d4c5b6b"
 DEVICE = "0192f0c4-7a1e-7c3b-9a55-1f2e3d4c5b6a"
-PROVISIONED = f'child_id = "{CHILD}"\ndevice_id = "{DEVICE}"\nserver_url = "https://ogk.example.test"\n'
+# An https server needs a pinned CA file (absolute path) and SPKI pins (T-053); the file need not exist here.
+_CA_FILE = (Path(__file__).resolve().parent / "ca.pem").as_posix()
+_TLS = f'ca_file = "{_CA_FILE}"\nspki_pins = ["{"A" * 43}="]\n'
+PROVISIONED = f'child_id = "{CHILD}"\ndevice_id = "{DEVICE}"\nserver_url = "https://ogk.example.test"\n' + _TLS
 # An unparsable file cannot keep any setting, so it is not part of "only the DoT settings are bad".
 PARSABLE_INVALID_DOT = sorted(name for name in INVALID_DOT_CONFIGS if name != "unparsable_toml")
 
@@ -780,7 +785,8 @@ async def _is_nt6(guard: DnsGuard, name: str) -> bool:
 
 
 def _server_config(url: str) -> str:
-    return f'server_url = "{url}"\n' + INVALID_DOT_CONFIGS["missing_pin"]
+    tls = _TLS if url.startswith("https://") else ""  # an https server needs its CA file and pins (T-053)
+    return f'server_url = "{url}"\n' + tls + INVALID_DOT_CONFIGS["missing_pin"]
 
 
 async def test_t064_configured_server_host_is_exempt_even_with_an_empty_allowlist(tmp_path: Path) -> None:
@@ -817,7 +823,7 @@ async def test_t064_a_server_url_with_credentials_is_a_rejected_config_and_adds_
 
 
 async def test_t064_a_server_host_is_nt6_in_a_valid_strict_setup_too(tmp_path: Path) -> None:
-    guard, _ = build(tmp_path, f'server_url = "https://ogk-server.example"\n{STRICT}')
+    guard, _ = build(tmp_path, f'server_url = "https://ogk-server.example"\n{_TLS}{STRICT}')
     policy: Any = guard._pipeline.terminal
     assert isinstance(policy, DotPolicyUpstream)  # valid strict config: the policy is in use
     paths: list[str] = []
@@ -841,7 +847,7 @@ async def test_t064_the_server_host_exception_does_not_drop_a_block_on_its_paren
     from ogk_core.domain.domain_matcher import SuffixTrie
 
     provision_keys(tmp_path)
-    text = f'child_id = "{CHILD}"\ndevice_id = "{DEVICE}"\nserver_url = "https://ogk.school.example"\n'
+    text = f'child_id = "{CHILD}"\ndevice_id = "{DEVICE}"\nserver_url = "https://ogk.school.example"\n' + _TLS
     engine, guard = build_agent_parts(tmp_path, text + 'dot_mode = "opportunistic"\n')
     # The policy parser drops every rule that covers an exempt name, also a block on a PARENT such as
     # `school.example`. The server host must therefore stay out of what the parser receives.
