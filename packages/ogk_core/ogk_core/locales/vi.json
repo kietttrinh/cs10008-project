@@ -11,8 +11,11 @@
   "tray.menu.language": "Ngôn ngữ / Language",
   "lang.vi": "Tiếng Việt",
   "lang.en": "English",
+  "tray.lang_code.vi": "VI",
+  "tray.lang_code.en": "EN",
   "tray.started": "OGK đang bật. Bố mẹ đã đặt {quota} phút mỗi ngày.",
   "tray.popup.used_of_quota": "Đã dùng {used} / {quota} phút hôm nay",
+  "tray.budget_left": "{category}: còn {minutes}p",
   "tray.segment.study": "Học tập: {minutes}p",
   "tray.segment.study_limit": "Học tập: {used}/{limit}p",
   "tray.segment.play": "Chơi: {minutes}p",
@@ -49,6 +52,9 @@
   "reason.budget_exhausted": {
     "other": "Nhóm {category} đã dùng hết {count} phút hôm nay. Luật do {set_by} đặt."
   },
+  "reason.quota_exhausted": "Bạn đã dùng hết thời gian cho phép hôm nay.",
+  "reason.parent_lock": "Bố mẹ đang tạm khóa máy lúc này.",
+  "reason.degraded_night": "Đang trong khung giờ nghỉ ban đêm (chưa tải được luật mới).",
   "reason.schedule_closed": "Bây giờ là giờ nghỉ theo lịch. Luật do {set_by} đặt.",
   "category.education": "Học tập",
   "category.entertainment": "Giải trí",

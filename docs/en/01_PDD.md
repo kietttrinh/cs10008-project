@@ -1,4 +1,4 @@
-<!-- source: docs/01_PDD.md sha256: cdec175c47e9ff222a18d2f5ae3ecbb9ed13e3799aff54c8d817727318d90c4f — update this file whenever the source changes -->
+<!-- source: docs/01_PDD.md sha256: 61789ef216b0480b74e7ee29283edace2554a0e82d5ed09b3bae19887cd3e8de — update this file whenever the source changes -->
 # 01 — Product Design Document (PDD)
 
 **Product:** OGK (Oversight-Guided Kids) — an application that helps manage children's computer use
@@ -61,7 +61,7 @@ Parents need a tool that helps their children use the computer within limits (ti
 | NT3 | The child has a voice | "Ask for more time" and "I think this page was blocked by mistake" buttons; every request has a status and a response | Request → dashboard ≤ 5 s; response → tray ≤ 5 s |
 | NT4 | Every action is explainable | Block window: *"The app Game.exe is paused because the **Games** group has used all 45 minutes today. Rule set by **Mom** on 12/10."* | 100% of `blocked_*` events have a notification |
 | NT5 | Two-way transparency | "What I used today" screen + "What my parents changed" tab (reads the audit log) | The `child-view` role can see its own audit log |
-| NT6 | Safety always comes first | Permanent exemption list, **hard-coded + signed**: school portal, 111, emergency services; locking uses the Windows lock screen (does not block OS emergency calls) | Test: a policy trying to block a `111.gov.vn`-style exempt entry → ignored |
+| NT6 | Safety always comes first | Permanent exemption list, **hard-coded + signed**: school portal, 111, emergency services. T-079 plans a full-screen lock overlay shown by the tray with the reason, who set the rule, an "Ask for more time" button, and emergency numbers. Until the overlay is delivered, the agent uses the Windows lock screen. Ctrl+Alt+Del and emergency features stay available in every mode. | Test: a policy trying to block a `111.gov.vn`-style exempt entry → ignored |
 
 ## 5. Functional scope
 
@@ -174,7 +174,7 @@ sequenceDiagram
 1. Log in to Windows → the tray shows "90 minutes left today".
 2. Open the browser to study → DNS for `olm.vn` is allowed (education group, does not consume the games budget).
 3. Open a game → AppGuard identifies the SHA-256 as belonging to the "Games" group → the group counter runs.
-4. 10/5/1 minutes left → toast. Time's up → 60 s countdown → lock the session (LockWorkStation) and show the reason window.
+4. 10/5/1 minutes left → toast. Time's up → 60 s countdown → lock. T-079 plans a full-screen lock overlay shown by the tray with the reason, who set the rule, an "Ask for more time" button, and emergency numbers. Until the overlay is delivered, the agent uses the Windows lock screen. Ctrl+Alt+Del and emergency features stay available in every mode.
 5. Click "Ask for more time (15 minutes) — reason: finishing homework" → the parent gets a notification → Approve → WebSocket → unlocked in < 5 s.
 
 ### 6.3 The child reports a wrong block

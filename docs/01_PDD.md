@@ -60,7 +60,7 @@ Phụ huynh cần một công cụ giúp con dùng máy tính có giới hạn (
 | NT3 | Trẻ có tiếng nói | Nút "Xin thêm giờ" và "Con nghĩ trang này bị chặn nhầm"; mọi yêu cầu có trạng thái và phản hồi | Yêu cầu → dashboard ≤ 5 s; phản hồi → tray ≤ 5 s |
 | NT4 | Mọi hành động giải thích được | Cửa sổ chặn: *"Ứng dụng Game.exe bị tạm dừng vì nhóm **Trò chơi** đã dùng hết 45 phút hôm nay. Luật do **Mẹ** đặt ngày 12/10."* | 100% sự kiện `blocked_*` có thông báo |
 | NT5 | Minh bạch hai chiều | Màn hình "Hôm nay em đã dùng gì" + tab "Bố mẹ đã thay đổi gì" (đọc audit log) | Vai trò `child-view` xem được audit của chính mình |
-| NT6 | An toàn tuyệt đối ưu tiên | Danh sách miễn chặn vĩnh viễn **hard-coded + ký**: cổng trường, 111, dịch vụ khẩn cấp; khóa máy dùng màn hình khóa của Windows (không chặn cuộc gọi khẩn cấp OS) | Test: policy cố chặn `111.gov.vn`-style mục miễn trừ → bị bỏ qua |
+| NT6 | An toàn tuyệt đối ưu tiên | Danh sách miễn chặn vĩnh viễn **hard-coded + ký**: cổng trường, 111, dịch vụ khẩn cấp. Theo kế hoạch T-079, tray sẽ hiện cửa sổ khóa toàn màn hình với lý do, người đặt luật, nút "Xin thêm giờ" và các số khẩn cấp. Trong thời gian chờ triển khai, agent dùng màn hình khóa của Windows. Ở mọi chế độ, Ctrl+Alt+Del và các tính năng khẩn cấp luôn dùng được. | Test: policy cố chặn `111.gov.vn`-style mục miễn trừ → bị bỏ qua |
 
 ## 5. Phạm vi chức năng
 
@@ -173,7 +173,7 @@ sequenceDiagram
 1. Đăng nhập Windows → tray hiện "Còn 90 phút hôm nay".
 2. Mở trình duyệt học bài → DNS cho `olm.vn` được cho phép (nhóm giáo dục, không trừ ngân sách trò chơi).
 3. Mở game → AppGuard nhận diện SHA-256 thuộc nhóm "Trò chơi" → bộ đếm nhóm chạy.
-4. Còn 10/5/1 phút → toast. Hết giờ → đếm ngược 60 s → khóa phiên (LockWorkStation) và cửa sổ lý do.
+4. Còn 10/5/1 phút → toast. Hết giờ → đếm ngược 60 s → khóa. Theo kế hoạch T-079, tray sẽ hiện cửa sổ khóa toàn màn hình với lý do, người đặt luật, nút "Xin thêm giờ" và các số khẩn cấp. Trong thời gian chờ triển khai, agent dùng màn hình khóa của Windows. Ở mọi chế độ, Ctrl+Alt+Del và các tính năng khẩn cấp luôn dùng được.
 5. Bấm "Xin thêm giờ (15 phút) — lý do: làm nốt bài tập" → phụ huynh nhận thông báo → Duyệt → WebSocket → mở khóa < 5 s.
 
 ### 6.3 Trẻ báo chặn nhầm

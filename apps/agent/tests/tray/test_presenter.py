@@ -43,9 +43,21 @@ def test_f1_4_warn_toast_10_5_1():
 
 def test_nt3_nt5_menu_labels_complete_and_translated():
     labels = TrayPresenter(Translator(locale="vi")).menu_labels()
-    assert set(labels) == {"today", "rules", "changes", "more_time", "wrong_block", "language", "lang_vi", "lang_en"}
+    assert set(labels) == {
+        "today",
+        "rules",
+        "changes",
+        "more_time",
+        "wrong_block",
+        "language",
+        "lang_vi",
+        "lang_en",
+        "lang_short_vi",
+        "lang_short_en",
+    }
     assert labels["more_time"] == "Xin thêm giờ"
     assert labels["lang_vi"] == "Tiếng Việt" and labels["lang_en"] == "English"
+    assert labels["lang_short_vi"] == "VI" and labels["lang_short_en"] == "EN"
 
 
 def test_f6_2_labels_change_after_set_locale():
@@ -81,7 +93,16 @@ def test_nt1_popup_snapshot_before_and_after_status():
         tr = Translator(locale=loc)
         p = TrayPresenter(tr)
         initial = p.popup_snapshot()
+        assert initial.headline == tr.t("common.loading")
         assert initial.subtext == tr.t("common.loading") and initial.remaining_pct == 100
+        assert p.tooltip() == tr.t("common.loading")
+
+        # Sentinel quota_sec=10**9 ("no policy") must also show loading, not "16666666 minutes"
+        no_policy_eff = p.handle(_status(10**9, quota_sec=10**9))
+        assert no_policy_eff is not None and no_policy_eff.toast is None
+        assert no_policy_eff.tooltip == tr.t("common.loading")
+        assert p.popup_snapshot().headline == tr.t("common.loading")
+
         p.handle(_status(42 * 60, quota_sec=90 * 60))
         snap = p.popup_snapshot()
         assert snap.phase_badge == expected_badge
@@ -94,12 +115,15 @@ def test_f3_3_popup_segments_split_study_play_other():
     tr = Translator(locale="vi")
     p = TrayPresenter(tr)
     p.handle(ipc.StatusUpdate(phase="ACTIVE", remaining_sec=660, quota_sec=5400, budgets={"games": 900}))
-    assert [s.minutes for s in p.popup_snapshot().segments] == [0, 0, 79]
+    # Breakdown stays hidden until TodayReport arrives; budgets are shown as received.
+    before_today = p.popup_snapshot()
+    assert before_today.segments == ()
+    assert before_today.budget_labels == ("⏱ Trò chơi: còn 15p",)
 
     p.handle(
         ipc.TodayReport(
             items=[
-                ipc.TodayItem(subject="olm.vn", category="education", seconds=2400),
+                ipc.TodayItem(subject="study.example", category="education", seconds=2400),
                 ipc.TodayItem(subject="minecraft.exe", category="games", seconds=1800),
                 ipc.TodayItem(subject="msedge.exe", category="uncategorized", seconds=540),
             ]
@@ -108,16 +132,17 @@ def test_f3_3_popup_segments_split_study_play_other():
     snap = p.popup_snapshot()
     assert [(s.kind, s.minutes, s.limit_minutes, s.permille) for s in snap.segments] == [
         ("study", 40, None, 444),
-        ("play", 30, 45, 333),
+        ("play", 30, None, 333),
         ("other", 9, None, 100),
     ]
     assert snap.segments[0].label == "📚 Học tập: 40p"
-    assert snap.segments[1].label == "🎮 Chơi: 30/45p"
+    assert snap.segments[1].label == "🎮 Chơi: 30p"
     assert snap.remaining_label == "⚪ Còn lại: 11p"
 
     tr.set_locale("en")
     en_snap = p.popup_snapshot()
     assert en_snap.segments[0].label == "📚 Study: 40m"
-    assert en_snap.segments[1].label == "🎮 Play: 30/45m"
+    assert en_snap.segments[1].label == "🎮 Play: 30m"
+    assert en_snap.budget_labels == ("⏱ Games: 15m left",)
     assert en_snap.remaining_label == "⚪ Remaining: 11m"
     assert not tr.missing

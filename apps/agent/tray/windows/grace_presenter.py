@@ -66,9 +66,10 @@ class GracePresenter:
         if self.decision is None:
             return ""
         d = self.decision
+        category = self.tr.t(f"category.{d.category}") if d.category else ""
         return self.tr.t(
             f"reason.{d.reason_code}",
-            category=self.tr.t(f"category.{d.category}"),
+            category=category,
             set_by=d.set_by,
             minutes=d.minutes or 0,
             count=d.minutes,

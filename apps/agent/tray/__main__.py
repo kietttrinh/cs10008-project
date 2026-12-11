@@ -1,11 +1,13 @@
-"""ogk-tray entry point (fake mode): QApplication + Translator + TrayApp, replays FakeServiceBridge demo_script().
+"""ogk-tray entry point: QApplication + Translator + TrayApp.
 
-Run: uv run python -m tray
+Run live (connects to service pipe when available): uv run python -m tray
+Run demo (replays FakeServiceBridge demo_script()): uv run python -m tray --demo
 Owner: SV-UI · Task: T-016
 """
 
 from __future__ import annotations
 
+import argparse
 import signal
 import sys
 
@@ -34,21 +36,7 @@ def _set_windows_app_id() -> None:
         pass
 
 
-def main() -> int:
-    signal.signal(signal.SIGINT, signal.SIG_DFL)  # Ctrl+C stops the dev demo
-    _set_windows_app_id()
-    app = QApplication(sys.argv)
-    app.setApplicationName("OGK")
-    app.setApplicationDisplayName("OGK")
-    app.setWindowIcon(load_tray_icon())
-    app.setQuitOnLastWindowClosed(False)
-    if not QSystemTrayIcon.isSystemTrayAvailable():
-        print("System tray is not available", file=sys.stderr)
-        return 1
-    prefs = PrefsStore(default_prefs_path())
-    tr = Translator(locale=initial_locale(prefs))
-    tray = TrayApp(tr, TrayPresenter(tr), prefs)
-    tray.show()
+def _start_demo_timer(tray: TrayApp) -> QTimer:
     script = iter(demo_script())
     timer = QTimer()
     timer.setInterval(DEMO_INTERVAL_MS)
@@ -64,6 +52,29 @@ def main() -> int:
     timer.timeout.connect(tick)
     timer.start()
     QTimer.singleShot(0, tick)
+    return timer
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="ogk-tray")
+    parser.add_argument("--demo", action="store_true", help="Replay FakeServiceBridge demo script")
+    args, qt_args = parser.parse_known_args(argv)
+
+    signal.signal(signal.SIGINT, signal.SIG_DFL)  # Ctrl+C stops the tray
+    _set_windows_app_id()
+    app = QApplication([sys.argv[0], *qt_args])
+    app.setApplicationName("OGK")
+    app.setApplicationDisplayName("OGK")
+    app.setWindowIcon(load_tray_icon())
+    app.setQuitOnLastWindowClosed(False)
+    if not QSystemTrayIcon.isSystemTrayAvailable():
+        print("System tray is not available", file=sys.stderr)
+        return 1
+    prefs = PrefsStore(default_prefs_path())
+    tr = Translator(locale=initial_locale(prefs))
+    tray = TrayApp(tr, TrayPresenter(tr), prefs)
+    tray.show()
+    _demo_timer = _start_demo_timer(tray) if args.demo else None
     return app.exec()
 
 

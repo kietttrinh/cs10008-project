@@ -221,7 +221,7 @@ class TrayPopup(QWidget):
             icon_lbl = QLabel(self.card)
             icon_lbl.setPixmap(self._app_icon.pixmap(22, 22))
             row.addWidget(icon_lbl)
-        self.title_label = QLabel("OGK" if self._app_icon is not None else "🛡️ OGK", self.card)
+        self.title_label = QLabel("", self.card)
         self.title_label.setObjectName("titleLabel")
         self.phase_label = QLabel(self.card)
         self.phase_label.setObjectName("phasePill")
@@ -229,7 +229,7 @@ class TrayPopup(QWidget):
         row.addWidget(self.phase_label)
         row.addStretch()
         for code in ("vi", "en"):
-            btn = QPushButton(code.upper(), self.card)
+            btn = QPushButton("", self.card)
             btn.setObjectName("langPill")
             btn.setCheckable(True)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -259,10 +259,15 @@ class TrayPopup(QWidget):
         self.subtext_label = QLabel(box)
         self.subtext_label.setObjectName("subtextLabel")
         self.subtext_label.setWordWrap(True)
+        self.budgets_label = QLabel(box)
+        self.budgets_label.setObjectName("subtextLabel")
+        self.budgets_label.setWordWrap(True)
+        self.budgets_label.hide()
         col.addWidget(self.headline_label)
         col.addWidget(self.time_bar)
         col.addLayout(legend)
         col.addWidget(self.subtext_label)
+        col.addWidget(self.budgets_label)
         return box
 
     def _build_actions(self) -> QVBoxLayout:
@@ -304,15 +309,22 @@ class TrayPopup(QWidget):
         self.phase_label.setText(snap.phase_badge)
         self.headline_label.setText(snap.headline)
         self.subtext_label.setText(snap.subtext)
+        has_segments = bool(snap.segments)
+        self.time_bar.setVisible(has_segments)
         self.time_bar.set_segments(snap.segments, snap.remaining_label)
+        for chip in self.segment_labels.values():
+            chip.setVisible(has_segments)
         for seg in snap.segments:
             if seg.kind in self.segment_labels:
                 self.segment_labels[seg.kind].setText(seg.label)
+        self.budgets_label.setText(" · ".join(snap.budget_labels))
+        self.budgets_label.setVisible(bool(snap.budget_labels))
         for name, btn in self.request_buttons.items():
             btn.setText(f"{_REQ_ICONS[name]}  {snap.labels[name]}")
         for name, btn in self.view_buttons.items():
             btn.setText(f"{_VIEW_ICONS[name]}  {snap.labels[name]}")
         for code, btn in self.lang_buttons.items():
+            btn.setText(snap.labels[f"lang_short_{code}"])
             btn.setChecked(code == snap.locale)
         self.adjustSize()
 

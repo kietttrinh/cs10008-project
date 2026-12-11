@@ -58,7 +58,7 @@ class PrefsStore:
                 tmp_path = Path(tmp.name)
             os.replace(tmp_path, self.path)
         except OSError as exc:
-            log.warning("prefs.save_failed", path=str(self.path), error=str(exc))
+            log.warning("prefs.save_failed", error_type=type(exc).__name__)
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
 

@@ -82,30 +82,37 @@ def test_nt1_tray_loads_ogk_logo_asset(qapp, tmp_path):
 def test_f3_3_popup_renders_segmented_bar_and_legend(qapp, tmp_path):
     _tr, _prefs, app = _make(tmp_path)
     app.handle(ipc.StatusUpdate(phase="ACTIVE", remaining_sec=660, quota_sec=5400, budgets={"games": 900}))
+    app.toggle_popup()
+    assert app.popup.time_bar.isHidden()
+    assert app.popup.budgets_label.text() == "⏱ Trò chơi: còn 15p"
+    app.popup.hide()
+
     app.handle(
         ipc.TodayReport(
             items=[
-                ipc.TodayItem(subject="olm.vn", category="education", seconds=2400),
+                ipc.TodayItem(subject="study.example", category="education", seconds=2400),
                 ipc.TodayItem(subject="minecraft.exe", category="games", seconds=1800),
                 ipc.TodayItem(subject="msedge.exe", category="uncategorized", seconds=540),
             ]
         )
     )
     app.toggle_popup()
+    assert not app.popup.time_bar.isHidden()
     assert app.popup.segment_labels["study"].text() == "📚 Học tập: 40p"
-    assert app.popup.segment_labels["play"].text() == "🎮 Chơi: 30/45p"
+    assert app.popup.segment_labels["play"].text() == "🎮 Chơi: 30p"
     assert app.popup.segment_labels["other"].text() == "🌐 Khác: 9p"
     assert not app.popup.time_bar.grab().isNull()
 
     w = float(app.popup.time_bar.width())
     assert app.popup.time_bar.tooltip_at(w * 0.1) == "📚 Học tập: 40p"
-    assert app.popup.time_bar.tooltip_at(w * 0.6) == "🎮 Chơi: 30/45p"
+    assert app.popup.time_bar.tooltip_at(w * 0.6) == "🎮 Chơi: 30p"
     assert app.popup.time_bar.tooltip_at(w * 0.83) == "🌐 Khác: 9p"
     assert app.popup.time_bar.tooltip_at(w * 0.95) == "⚪ Còn lại: 11p"
 
     app.switch("en")
-    assert app.popup.segment_labels["play"].text() == "🎮 Play: 30/45m"
-    assert app.popup.time_bar.tooltip_at(w * 0.6) == "🎮 Play: 30/45m"
+    assert app.popup.segment_labels["play"].text() == "🎮 Play: 30m"
+    assert app.popup.budgets_label.text() == "⏱ Games: 15m left"
+    assert app.popup.time_bar.tooltip_at(w * 0.6) == "🎮 Play: 30m"
     app.popup.hide()
 
 
@@ -127,6 +134,7 @@ def test_f1_4_grace_window_opens_retranslates_and_dismisses(qapp, tmp_path):
     assert win.title_label.text() == "Lưu bài nhé!"
     assert "60" in win.body_label.text()
     assert "Mẹ" in win.reason_label.text()
+    assert win.reason_label.textFormat() == win.reason_label.textFormat().PlainText
 
     now[0] += 17.0
     win._on_tick()

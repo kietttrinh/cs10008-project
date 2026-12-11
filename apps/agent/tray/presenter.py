@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from ogk_core.i18n.translator import Translator
 from ogk_core.protocol import ipc
 
+NO_POLICY_QUOTA_SEC = 10**9
+
 MENU_KEYS: dict[str, str] = {
     "today": "tray.menu.today",
     "rules": "tray.menu.rules",
@@ -20,6 +22,8 @@ MENU_KEYS: dict[str, str] = {
     "language": "tray.menu.language",
     "lang_vi": "lang.vi",
     "lang_en": "lang.en",
+    "lang_short_vi": "tray.lang_code.vi",
+    "lang_short_en": "tray.lang_code.en",
 }
 
 PHASE_BADGES: dict[str, tuple[str, str]] = {
@@ -74,6 +78,7 @@ class PopupSnapshot:
     labels: dict[str, str]
     segments: tuple[BarSegment, ...] = ()
     remaining_label: str = ""
+    budget_labels: tuple[str, ...] = ()
 
 
 class TrayPresenter:
@@ -83,6 +88,7 @@ class TrayPresenter:
         self.tr = tr
         self.phase = "IDLE"
         self.has_status = False
+        self.has_today = False
         self.remaining_sec = 0
         self.quota_sec = 0
         self.budgets: dict[str, int] = {}
@@ -91,7 +97,12 @@ class TrayPresenter:
         self.other_sec = 0
         self.started_shown = False
 
+    def _has_real_policy(self) -> bool:
+        return self.has_status and self.quota_sec < NO_POLICY_QUOTA_SEC
+
     def tooltip(self) -> str:
+        if not self._has_real_policy():
+            return self.tr.t("common.loading")
         return self.tr.t("tray.tooltip.remaining", count=math.ceil(self.remaining_sec / 60))
 
     def handle(self, msg: object) -> TrayEffect | None:
@@ -107,19 +118,28 @@ class TrayPresenter:
         if isinstance(msg, ipc.LockNow):
             self.phase = "LOCKED"
             return TrayEffect(close_grace=True)
+        msg_type = getattr(msg, "type", None)
+        cls_name = type(msg).__name__
+        if msg_type in ("show_lock_screen", "lock_screen") or cls_name == "ShowLockScreen":
+            self.phase = "LOCKED"
+            return TrayEffect(close_grace=True)
+        if msg_type == "clear_lock_screen" or cls_name == "ClearLockScreen":
+            return TrayEffect(close_grace=True)
         return None  # ShowBlocked/RequestUpdate: windows come in later tasks
 
     def _on_status(self, msg: ipc.StatusUpdate) -> TrayEffect:
+        was_grace = self.phase == "GRACE"
         self.phase, self.has_status = msg.phase, True
         self.remaining_sec, self.quota_sec = msg.remaining_sec, msg.quota_sec
         self.budgets = dict(msg.budgets)
         toast = None
-        if not self.started_shown:
+        if msg.quota_sec < NO_POLICY_QUOTA_SEC and not self.started_shown:
             self.started_shown = True
             toast = (self.tr.t("app.name"), self.tr.t("tray.started", quota=msg.quota_sec // 60))
-        return TrayEffect(tooltip=self.tooltip(), toast=toast)
+        return TrayEffect(tooltip=self.tooltip(), toast=toast, close_grace=was_grace and msg.phase != "GRACE")
 
     def _on_today(self, msg: ipc.TodayReport) -> TrayEffect:
+        self.has_today = True
         study = play = other = 0
         for item in msg.items:
             if item.category == "education":
@@ -134,54 +154,45 @@ class TrayPresenter:
     def menu_labels(self) -> dict[str, str]:
         return {name: self.tr.t(key) for name, key in MENU_KEYS.items()}
 
-    def _budget_left_sec(self, kind: str) -> int | None:
-        if kind == "study":
-            return self.budgets.get("education")
-        if kind == "play":
-            vals = [v for k, v in self.budgets.items() if k in PLAY_CATEGORIES]
-            return sum(vals) if vals else None
-        vals = [v for k, v in self.budgets.items() if k != "education" and k not in PLAY_CATEGORIES]
-        return sum(vals) if vals else None
-
     def _build_segments(self) -> tuple[BarSegment, ...]:
-        cat_sum = self.study_sec + self.play_sec + self.other_sec
-        used_sec = max(0, self.quota_sec - self.remaining_sec) if self.has_status else cat_sum
-        secs = (
-            (0, 0, used_sec)
-            if cat_sum == 0
-            else (self.study_sec, self.play_sec, self.other_sec + max(0, used_sec - cat_sum))
-        )
-        bar_total = max(self.quota_sec, sum(secs) + self.remaining_sec, 1)
+        if not self.has_today:
+            return ()
+        secs = (self.study_sec, self.play_sec, self.other_sec)
+        cat_sum = sum(secs)
+        if cat_sum <= 0:
+            return ()
+        bar_total = max(self.quota_sec, cat_sum + self.remaining_sec, 1) if self._has_real_policy() else cat_sum
         out: list[BarSegment] = []
-        for (kind, emoji, key, limit_key), sec in zip(SEGMENT_META, secs, strict=True):
+        for (kind, emoji, key, _limit_key), sec in zip(SEGMENT_META, secs, strict=True):
             mins = round(sec / 60)
-            left_sec = self._budget_left_sec(kind)
-            limit_mins = round((sec + left_sec) / 60) if left_sec is not None else None
-            text = (
-                self.tr.t(limit_key, used=mins, limit=limit_mins)
-                if limit_mins is not None
-                else self.tr.t(key, minutes=mins)
-            )
+            text = self.tr.t(key, minutes=mins)
             permille = min(1000, round(sec * 1000 / bar_total)) if sec > 0 else 0
             out.append(
-                BarSegment(
-                    kind=kind, label=f"{emoji} {text}", minutes=mins, limit_minutes=limit_mins, permille=permille
-                )
+                BarSegment(kind=kind, label=f"{emoji} {text}", minutes=mins, limit_minutes=None, permille=permille)
             )
         return tuple(out)
 
+    def _build_budget_labels(self) -> tuple[str, ...]:
+        if not self._has_real_policy():
+            return ()
+        return tuple(
+            f"⏱ {self.tr.t('tray.budget_left', category=self.tr.t(f'category.{cat}'), minutes=math.ceil(sec / 60))}"
+            for cat, sec in self.budgets.items()
+        )
+
     def popup_snapshot(self) -> PopupSnapshot:
         emoji, key = PHASE_BADGES.get(self.phase, PHASE_BADGES["IDLE"])
-        remaining_min = math.ceil(self.remaining_sec / 60)
-        quota_min = self.quota_sec // 60
+        has_policy = self._has_real_policy()
+        remaining_min = math.ceil(self.remaining_sec / 60) if has_policy else 0
+        quota_min = self.quota_sec // 60 if has_policy else 0
         subtext = (
             self.tr.t("tray.popup.used_of_quota", used=max(0, quota_min - remaining_min), quota=quota_min)
-            if self.has_status
+            if has_policy
             else self.tr.t("common.loading")
         )
         pct = (
             100
-            if not self.has_status
+            if not has_policy
             else (min(100, max(0, round(self.remaining_sec * 100 / self.quota_sec))) if self.quota_sec > 0 else 0)
         )
         return PopupSnapshot(
@@ -194,5 +205,6 @@ class TrayPresenter:
             locale=self.tr.locale,
             labels=self.menu_labels(),
             segments=self._build_segments(),
-            remaining_label=f"⚪ {self.tr.t('tray.segment.remaining', minutes=remaining_min)}",
+            remaining_label=f"⚪ {self.tr.t('tray.segment.remaining', minutes=remaining_min)}" if has_policy else "",
+            budget_labels=self._build_budget_labels(),
         )
