@@ -264,7 +264,7 @@ async def test_f1_4_warnings_once(runtime: Runtime) -> None:
     await runtime.activate(11)
     runtime.gate.open()
     await runtime.use(610)
-    await runtime.bus.publish(CommandReceived("extra", "add_time", {"minutes": 11}))
+    await runtime.bus.publish(CommandReceived("extra", "add_minutes", {"minutes": 11}))
     await runtime.use(660)
     expected = [QuotaWarning(10), QuotaWarning(5), QuotaWarning(1)]
     assert runtime.seen(QuotaWarning) == expected
@@ -554,7 +554,7 @@ async def test_nt1_no_lock_when_gate_closed(runtime: Runtime) -> None:
     assert module.snapshot()["used_sec"] == 45
     await runtime.use(75)
     assert module.snapshot()["used_sec"] == 120
-    await runtime.bus.publish(CommandReceived("lock", "lock_now", {}))
+    await runtime.bus.publish(CommandReceived("lock", "lock", {}))
     # The parent lock is remembered, but nothing is sent while the tray is not visible.
     assert all(not runtime.seen(event_type) for event_type in ENFORCEMENT)
     await runtime.bus.publish(TrayConnected(1))
@@ -633,9 +633,9 @@ async def test_f1_x_add_time_command_extends_quota(runtime: Runtime) -> None:
     await runtime.use(60)
     assert module.snapshot()["phase"] == "GRACE"
     for invalid in (True, 0, 241, "2", None):
-        await runtime.bus.publish(CommandReceived("bad", "add_time", {"minutes": invalid}))
+        await runtime.bus.publish(CommandReceived("bad", "add_minutes", {"minutes": invalid}))
     assert module.snapshot()["quota_sec"] == 60
-    await runtime.bus.publish(CommandReceived("add", "add_time", {"minutes": 2}))
+    await runtime.bus.publish(CommandReceived("add", "add_minutes", {"minutes": 2}))
     assert module.snapshot()["remaining_sec"] == 120
     assert module.snapshot()["phase"] == "ACTIVE"
     await runtime.bus.publish(CommandReceived("unlock", "unlock", {}))
@@ -643,7 +643,7 @@ async def test_f1_x_add_time_command_extends_quota(runtime: Runtime) -> None:
     await runtime.activate(2, version=2)
     assert module.snapshot()["remaining_sec"] == 1080
     assert module.snapshot()["used_sec"] == 60
-    await runtime.bus.publish(CommandReceived("lock", "lock_now", {}))
+    await runtime.bus.publish(CommandReceived("lock", "lock", {}))
     assert runtime.seen(LockRequested) == [LockRequested("parent_lock", "Parent")]
 
 
@@ -883,7 +883,7 @@ async def test_restart_keeps_granted_minutes_until_day_reset(runtime: Runtime) -
     await runtime.activate(1)
     runtime.gate.open()
     await runtime.use(120)
-    await runtime.bus.publish(CommandReceived("extra", "add_time", {"minutes": 10}))
+    await runtime.bus.publish(CommandReceived("extra", "add_minutes", {"minutes": 10}))
     await runtime.use(5)
     await module.stop()
 
@@ -975,7 +975,7 @@ async def test_parent_lock_command_waits_for_resume(runtime: Runtime) -> None:
     await runtime.activate()
     runtime.gate.open()
     await runtime.bus.publish(PowerEvent("suspend"))
-    await runtime.bus.publish(CommandReceived("lock", "lock_now", {}))
+    await runtime.bus.publish(CommandReceived("lock", "lock", {}))
     assert not runtime.seen(LockRequested)
     await runtime.bus.publish(PowerEvent("resume"))
     await runtime.tick(idle=None)
@@ -1030,7 +1030,7 @@ async def test_total_extra_minutes_keep_the_same_limit_before_and_after_restart(
     module = await runtime.boot()
     await runtime.activate(1)
     for number in range(7):
-        await runtime.bus.publish(CommandReceived(str(number), "add_time", {"minutes": 240}))
+        await runtime.bus.publish(CommandReceived(str(number), "add_minutes", {"minutes": 240}))
     assert module.snapshot()["quota_sec"] == 60 + 1440 * 60
     await module.stop()
 
@@ -1093,7 +1093,7 @@ async def test_a_server_day_older_than_the_wall_clock_does_not_reset_the_counter
 
 
 async def lock_now(runtime: Runtime) -> None:
-    await runtime.bus.publish(CommandReceived("lock", "lock_now", {}))
+    await runtime.bus.publish(CommandReceived("lock", "lock", {}))
 
 
 def parent_locks(runtime: Runtime) -> list[LockRequested]:
@@ -1143,7 +1143,7 @@ async def test_f1_1_parent_lock_survives_reboot(runtime: Runtime) -> None:
 
 
 async def test_f1_1_parent_lock_cancels_a_schedule_override(runtime: Runtime) -> None:
-    # unlock 60, then lock_now, then add_time: the old unlock must not come back with add_time.
+    # unlock 60, then lock_now, then add_minutes: the old unlock must not come back with add_minutes.
     runtime.clock.w = datetime(2026, 10, 27, 9, 30, tzinfo=UTC)
     runtime.ctx.trusted_time.sync(runtime.clock.w)
     await runtime.boot()
@@ -1151,7 +1151,7 @@ async def test_f1_1_parent_lock_cancels_a_schedule_override(runtime: Runtime) ->
     runtime.gate.open()
     await runtime.bus.publish(CommandReceived("u", "unlock", {"minutes": 60}))
     await lock_now(runtime)
-    await runtime.bus.publish(CommandReceived("a", "add_time", {"minutes": 5}))
+    await runtime.bus.publish(CommandReceived("a", "add_minutes", {"minutes": 5}))
     runtime.events.clear()
     await runtime.use(3)
     assert LockRequested("schedule_closed", "Parent") in runtime.seen(LockRequested)
@@ -1183,7 +1183,9 @@ async def test_nt1_parent_lock_sent_while_gate_closed_is_queued_until_it_opens(r
     assert runtime.seen(LockRequested) == [LockRequested("parent_lock", "Parent")]
 
 
-@pytest.mark.parametrize(("kind", "params"), [("unlock", {}), ("unlock", {"minutes": 5}), ("add_time", {"minutes": 5})])
+@pytest.mark.parametrize(
+    ("kind", "params"), [("unlock", {}), ("unlock", {"minutes": 5}), ("add_minutes", {"minutes": 5})]
+)
 async def test_f1_1_unlock_and_add_time_clear_the_parent_lock(
     runtime: Runtime, kind: str, params: dict[str, object]
 ) -> None:
@@ -1206,9 +1208,28 @@ async def test_f1_1_invalid_add_time_does_not_clear_the_parent_lock(runtime: Run
     runtime.gate.open()
     await lock_now(runtime)
     runtime.events.clear()
-    await runtime.bus.publish(CommandReceived("cmd", "add_time", {"minutes": 0}))
+    await runtime.bus.publish(CommandReceived("cmd", "add_minutes", {"minutes": 0}))
     await runtime.use(2)
     assert runtime.seen(LockRequested)
+
+
+async def test_f1_1_add_minutes_that_lifts_a_parent_lock_clears_the_lock_screen(runtime: Runtime) -> None:
+    """The lock coordinator (T-079) only clears its screen on UnlockGranted, so the lift must be announced."""
+    await runtime.boot()
+    await runtime.activate()
+    runtime.gate.open()
+    await lock_now(runtime)
+    runtime.events.clear()
+    await runtime.bus.publish(CommandReceived("more", "add_minutes", {"minutes": 5}))
+    assert runtime.seen(UnlockGranted) == [UnlockGranted("more")]
+
+
+async def test_f1_1_add_minutes_without_a_parent_lock_announces_no_unlock(runtime: Runtime) -> None:
+    await runtime.boot()
+    await runtime.activate()
+    runtime.gate.open()
+    await runtime.bus.publish(CommandReceived("more", "add_minutes", {"minutes": 5}))
+    assert runtime.seen(UnlockGranted) == []
 
 
 async def test_f1_1_daily_reset_clears_the_parent_lock(runtime: Runtime) -> None:
@@ -1225,6 +1246,8 @@ async def test_f1_1_daily_reset_clears_the_parent_lock(runtime: Runtime) -> None
     await runtime.tick()
     assert not runtime.seen(LockRequested)
     assert module.snapshot()["used_sec"] == 2
+    # The lock screen clears only on UnlockGranted, so the lift must be announced once.
+    assert runtime.seen(UnlockGranted) == [UnlockGranted("new_day")]
 
 
 async def test_f1_2_unlock_during_closed_slot_lets_the_child_in(runtime: Runtime) -> None:
@@ -1325,7 +1348,7 @@ async def test_f1_2_add_time_does_not_override_the_schedule(runtime: Runtime) ->
     await runtime.boot()
     await runtime.activate(schedule=Schedule.all_closed())
     runtime.gate.open()
-    await runtime.bus.publish(CommandReceived("cmd", "add_time", {"minutes": 30}))
+    await runtime.bus.publish(CommandReceived("cmd", "add_minutes", {"minutes": 30}))
     await runtime.tick()
     assert runtime.seen(LockRequested) == [LockRequested("schedule_closed", "Parent")]
 
