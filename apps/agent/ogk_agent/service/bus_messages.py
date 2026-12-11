@@ -156,9 +156,16 @@ class LockRequested:
 
 @dataclass(frozen=True, slots=True)
 class UnlockGranted:
-    """A verified command unlocked the PC (never the tray, never a local request)."""
+    """The parent lock or a closed slot was lifted, so the lock screen may clear.
+
+    `source="command"`: a verified parent command did it (never the tray, never a local
+    request). `source="new_day"`: the daily reset cleared an old parent lock, so no parent
+    granted anything and the event recorder must not report an override (NT5). An explicit
+    field keeps consumers from matching on the `cmd_id` text.
+    """
 
     cmd_id: str
+    source: Literal["command", "new_day"] = "command"
 
 
 @dataclass(frozen=True, slots=True)

@@ -17,7 +17,7 @@ from ogk_core.protocol import ipc
 
 from ogk_agent.ipc.tray_link import TrayLink
 from ogk_agent.platform.session_signals import SessionInfo
-from ogk_agent.service.bus_messages import TrayConnected, TrayLost
+from ogk_agent.service.bus_messages import SessionChanged, TrayConnected, TrayLost
 from ogk_agent.service.event_bus import EventBus
 
 log = structlog.get_logger()
@@ -35,6 +35,7 @@ class TrayPresence:
         # One change at a time, so `TrayLost` can never overtake the `TrayConnected` before it.
         self._lock = asyncio.Lock()
         self._owner: TrayLink | None = None
+        self._locked_sessions: set[int] = set()
         self._accepting = False
 
     def open(self) -> None:
@@ -65,6 +66,7 @@ class TrayPresence:
             session_id = link.session_id
             if not self._accepting or session_id is None or not self.is_console(session_id):
                 return False
+            link.set_session_locked(session_id in self._locked_sessions)
             self._owner = link
             await self._bus.publish(TrayConnected(session_id))
             return True
@@ -75,11 +77,23 @@ class TrayPresence:
             if self._owner is link:
                 await self._drop_owner()
 
-    async def release_session(self, session_id: int) -> None:
-        """The session ended or left the console: its tray no longer counts."""
-        async with self._lock:
-            if self._owner is not None and self._owner.session_id == session_id:
-                await self._drop_owner()
+    async def session_changed(self, event: SessionChanged) -> None:
+        """Remember locks for future connections and update only the matching owner."""
+        kind, session_id = event.kind, event.session_id
+        if kind == "lock":
+            self._locked_sessions.add(session_id)
+        elif kind in ("unlock", "logoff"):
+            # A session that leaves the console stays on its lock screen, so `console_disconnect`
+            # keeps the lock: the child's tray may reconnect after a fast user switch back.
+            self._locked_sessions.discard(session_id)
+        if kind in ("logoff", "console_disconnect"):
+            async with self._lock:
+                if self._owner is not None and self._owner.session_id == session_id:
+                    await self._drop_owner()
+        elif kind in ("lock", "unlock"):
+            owner = self._owner
+            if owner is not None and owner.session_id == session_id:
+                owner.set_session_locked(kind == "lock")
 
     async def release_stale(self) -> None:
         """Drop a tray whose session is no longer the console, even if no signal arrived."""

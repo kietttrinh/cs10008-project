@@ -40,14 +40,12 @@ class TrayConversation:
         link: TrayLink,
         *,
         hello_timeout_sec: float,
-        silent_timeout_sec: float = 15.0,
         on_adopted: Callable[[], None],
     ) -> None:
         self._bus = bus
         self._presence = presence
         self._link = link
         self._hello_timeout = hello_timeout_sec
-        self._silent_timeout = silent_timeout_sec
         self._on_adopted = on_adopted
         self._drops = 0
 
@@ -85,10 +83,9 @@ class TrayConversation:
     async def _listen(self) -> None:
         while True:
             try:
-                async with asyncio.timeout(self._silent_timeout):
-                    frame = await self._link.read_frame()
+                frame = await self._link.read_report()
             except TimeoutError:
-                log.warning("pipe_tray_silent")  # NT1: a silent tray must not keep the gate open
+                log.warning("pipe_tray_silent")  # NT1 requires reports while the desktop is unlocked.
                 return
             if isinstance(frame, FrameEnd):
                 self._decode(frame)
@@ -100,6 +97,8 @@ class TrayConversation:
 
     async def _dispatch(self, frame: bytes) -> None:
         message = parse_tray(frame)
+        if isinstance(message, ipc.QueryView):
+            return  # The protocol accepts view queries, but the service has no view handlers yet.
         session_id = self._link.session_id
         event = None if message is None or session_id is None else bus_event(message, session_id)
         if event is None:

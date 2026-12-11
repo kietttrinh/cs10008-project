@@ -16,7 +16,7 @@ from ogk_agent.modules.base import AgentContext
 from ogk_agent.modules.sync_client import HeartbeatStatus, SyncClient
 from ogk_agent.platform.fake.clock import FakeClock
 from ogk_agent.platform.fake.secrets import FakeSecretStore
-from ogk_agent.service.bus_messages import PolicyReceived, ServerContact, StatusChanged
+from ogk_agent.service.bus_messages import PolicyReceived, PolicyRejected, ServerContact, StatusChanged
 from ogk_agent.service.event_bus import EventBus
 from ogk_agent.service.sync_api import SyncApi
 from ogk_agent.service.sync_tls import PinMismatch
@@ -58,7 +58,7 @@ def http_client(handler: Callable[[httpx.Request], httpx.Response]) -> httpx.Asy
         assert request.headers["X-OGK-Agent"] == "1.0"
         if request.url.path == "/api/v1/token/refresh":
             return token_response()
-        assert request.headers["Authorization"] == "Bearer first"
+        assert request.headers["Authorization"] == f"Bearer {jwt('first')}"
         return handler(request)
 
     return httpx.AsyncClient(
@@ -68,10 +68,25 @@ def http_client(handler: Callable[[httpx.Request], httpx.Response]) -> httpx.Asy
     )
 
 
+def jwt(label: str) -> str:
+    """A JWT-shaped access token (three base64url parts), which the shared TokenPair requires."""
+    return f"{label}.claims.signature"
+
+
+def rt(label: str) -> str:
+    """A refresh token of the exact shape the server issues: 43 base64url characters."""
+    return label.ljust(43, "x")
+
+
 def token_response(access: str = "first", refresh: str = "next") -> httpx.Response:
     return httpx.Response(
         200,
-        json={"access_token": access, "refresh_token": refresh, "access_expires_in": 60, "refresh_expires_in": 600},
+        json={
+            "access_token": jwt(access),
+            "refresh_token": rt(refresh),
+            "access_expires_in": 60,
+            "refresh_expires_in": 600,
+        },
     )
 
 
@@ -276,7 +291,9 @@ def unauthorized_client(secrets: FakeSecretStore, requests: list[str]) -> httpx.
         access = request.headers["Authorization"]
         requests.append(access)
         assert secrets.load("refresh_token") == (
-            b"rotated_refresh_secret" if access == "Bearer first_access_secret" else b"saved_refresh_secret"
+            rt("rotated_refresh_secret").encode()
+            if access == f"Bearer {jwt('first_access_secret')}"
+            else rt("saved_refresh_secret").encode()
         )
         return httpx.Response(401, content=b"third_secret")
 
@@ -311,9 +328,9 @@ async def test_f5_refresh_token_never_logged_or_retried_after_second_401(tmp_pat
 
     assert requests == [
         "first_refresh_secret",  # pragma: allowlist secret
-        "Bearer first_access_secret",  # pragma: allowlist secret
-        "rotated_refresh_secret",  # pragma: allowlist secret
-        "Bearer second_access_secret",  # pragma: allowlist secret
+        f"Bearer {jwt('first_access_secret')}",  # pragma: allowlist secret
+        rt("rotated_refresh_secret"),  # pragma: allowlist secret
+        f"Bearer {jwt('second_access_secret')}",  # pragma: allowlist secret
     ]
     assert any(entry.get("event") == "sync_failed" and entry.get("code") == "sync_unauthorized" for entry in logs)
     assert all("secret" not in repr(entry) for entry in logs)
@@ -432,7 +449,7 @@ async def test_f5_refresh_response_lost_does_not_replay_rotated_secret() -> None
             with pytest.raises(RefreshUncertain, match=r"^refresh_outcome_unknown$"):
                 await sync_api.access()
         secrets.save("refresh_token", b"replacement")
-        assert (await sync_api.access()).value == "first"
+        assert (await sync_api.access()).value == jwt("first")
     assert presented == ["first", "replacement"]
 
 
@@ -451,7 +468,7 @@ async def test_f5_connect_error_before_refresh_can_be_retried() -> None:
         sync_api = api(client)
         with pytest.raises(httpx.ConnectError):
             await sync_api.access()
-        assert (await sync_api.access()).value == "first"
+        assert (await sync_api.access()).value == jwt("first")
     assert presented == ["initial", "initial"]
 
 
@@ -508,7 +525,7 @@ async def test_f5_transient_refresh_status_is_retried_without_stopping_sync(stat
         with pytest.raises(httpx.HTTPStatusError):
             await sync_api.access()
         assert secrets.load("refresh_uncertain") is None
-        assert (await sync_api.access()).value == "first"
+        assert (await sync_api.access()).value == jwt("first")
     assert presented == ["initial", "initial"]
 
 
@@ -532,6 +549,33 @@ async def test_f5_uncertain_refresh_status_or_malformed_body_blocks_replay(statu
                 await sync_api.access()
     assert presented == ["initial"]
     assert secrets.load("refresh_uncertain") is not None
+
+
+async def test_f5_refresh_answer_with_a_bad_token_shape_is_refused_and_stores_nothing() -> None:
+    """The shared TokenPair rejects a refresh token that is not 43 base64url characters."""
+    secrets = FakeSecretStore()
+    secrets.save("refresh_token", b"initial")
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "access_token": jwt("first"),
+                "refresh_token": "too-short",  # pragma: allowlist secret
+                "access_expires_in": 60,
+                "refresh_expires_in": 600,
+            },
+        )
+
+    async with httpx.AsyncClient(
+        base_url="https://server.example.test/api/v1/",
+        transport=httpx.MockTransport(respond),
+        headers={"X-OGK-Agent": "1.0"},
+    ) as client:
+        sync_api = SyncApi(client, TokenStore(secrets))
+        with pytest.raises(RefreshUncertain, match=r"^refresh_outcome_unknown$"):
+            await sync_api.access()
+    assert secrets.load("refresh_token") == b"initial"  # the old secret is kept, nothing new is stored
 
 
 async def test_f5_uncertain_refresh_reports_sync_token_uncertain_health_code(tmp_path: Path, outbox: Outbox) -> None:
@@ -587,6 +631,109 @@ async def test_f4_6_failing_policy_fetch_still_runs_commands_and_flushes_events(
     assert outbox.count() == 0
 
 
+async def test_f4_6_refused_policy_version_is_not_fetched_again_until_a_newer_one(
+    tmp_path: Path, outbox: Outbox
+) -> None:
+    """The engine refused version 2 (bad signature), so refetching it every minute only wastes bandwidth."""
+    latest = 2
+    fetched: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/policy"):
+            fetched.append(request.headers["If-None-Match"])
+            return httpx.Response(200, json=ENVELOPE.model_dump(mode="json"))
+        return answer(latest_policy_version=latest)
+
+    async def refuse(_event: PolicyReceived) -> None:
+        # Stands in for the policy engine: it answers a bad policy with PolicyRejected.
+        await sync.bus.publish(PolicyRejected("bad_signature", None))
+
+    async with http_client(respond) as client:
+        sync = module(tmp_path, api(client), outbox)
+        sync.bus.subscribe(PolicyReceived, refuse)
+        await sync.sync_once()
+        await sync.sync_once()  # same refused version: no second fetch
+        assert fetched == ['"v1"']
+        latest = 3
+        await sync.sync_once()  # a newer version is fetched again
+        assert fetched == ['"v1"', '"v1"']
+
+
+async def test_f4_6_rejection_outside_a_fetch_does_not_block_the_next_fetch(tmp_path: Path, outbox: Outbox) -> None:
+    """A rejection published outside our own fetch (for example from the cache at start) must not block a fetch."""
+    fetched: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/policy"):
+            fetched.append(request.url.path)
+            return httpx.Response(200, json=ENVELOPE.model_dump(mode="json"))
+        return answer(latest_policy_version=2)
+
+    async with http_client(respond) as client:
+        sync = module(tmp_path, api(client), outbox)
+        await sync.bus.publish(PolicyRejected("expired_cache", 2))
+        await sync.sync_once()
+    assert len(fetched) == 1
+
+
+async def test_f4_6_rejection_while_the_policy_get_is_pending_does_not_block_the_next_fetch(
+    tmp_path: Path, outbox: Outbox
+) -> None:
+    """A cache rejection that lands while the GET is still in flight must not be blamed on the new version."""
+    entered, release = asyncio.Event(), asyncio.Event()
+    fetched: list[str] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/token/refresh"):
+            return token_response()
+        if request.url.path.endswith("/policy"):
+            fetched.append(request.url.path)
+            entered.set()
+            await release.wait()
+            return httpx.Response(200, json=ENVELOPE.model_dump(mode="json"))
+        return answer(latest_policy_version=2)
+
+    async with httpx.AsyncClient(
+        base_url="https://server.example.test/api/v1/",
+        transport=httpx.MockTransport(respond),
+        headers={"X-OGK-Agent": "1.0"},
+    ) as client:
+        sync = module(tmp_path, api(client), outbox)
+        first_round = asyncio.create_task(sync.sync_once())
+        await entered.wait()
+        await sync.bus.publish(PolicyRejected("expired_cache", 2))  # e.g. the engine restarted meanwhile
+        release.set()
+        await first_round
+        await sync.sync_once()  # version 2 was never refused by a server policy, so it is fetched again
+    assert len(fetched) == 2
+
+
+async def test_f4_6_refusal_uses_the_rejected_version_not_the_advertised_one(tmp_path: Path, outbox: Outbox) -> None:
+    """The heartbeat said v2 but the answer was v3 and was refused: v3 must not be refetched."""
+    latest = 2
+    fetched: list[int] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/policy"):
+            fetched.append(latest)
+            return httpx.Response(200, json=ENVELOPE.model_dump(mode="json"))
+        return answer(latest_policy_version=latest)
+
+    async def refuse(_event: PolicyReceived) -> None:
+        await sync.bus.publish(PolicyRejected("bad_signature", 3))
+
+    async with http_client(respond) as client:
+        sync = module(tmp_path, api(client), outbox)
+        sync.bus.subscribe(PolicyReceived, refuse)
+        await sync.sync_once()
+        latest = 3
+        await sync.sync_once()  # v3 was refused already
+        assert fetched == [2]
+        latest = 4
+        await sync.sync_once()
+        assert fetched == [2, 4]
+
+
 async def test_f5_stop_waits_for_in_flight_refresh_to_save_new_token(tmp_path: Path, outbox: Outbox) -> None:
     """Stopping SyncClient waits for an active token refresh so the new secret is not lost."""
     secrets = FakeSecretStore()
@@ -613,7 +760,7 @@ async def test_f5_stop_waits_for_in_flight_refresh_to_save_new_token(tmp_path: P
         release.set()
         await asyncio.wait_for(stop_task, 2)
 
-    assert secrets.load("refresh_token") == b"next_refresh"
+    assert secrets.load("refresh_token") == rt("next_refresh").encode()
     assert secrets.load("refresh_uncertain") is None
 
 
