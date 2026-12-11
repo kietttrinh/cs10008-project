@@ -487,23 +487,32 @@ Policy mới → `PolicyFilter.rules` được thay **nguyên khối** (gán tha
 
 ### 4.6 Firewall (installer, chạy quyền Admin)
 
+Các luật tường lửa và policy trình duyệt **không** phải một script cố định trong installer. `ogk-service doh-apply` (Windows, quyền Admin) tạo ra chúng (`ogk_agent/platform/windows/firewall.py`). Mọi luật đều là luật chặn chiều ra, tên bắt đầu bằng `OGK block ...`:
+
+| Tên luật | Chặn gì | Chương trình |
+|----------|---------|--------------|
+| `OGK block DoH <host> <TCP\|UDP> 443` | Chỉ cổng 443, tới các địa chỉ không phải loopback của host đó trong danh sách được chọn (`%ProgramData%\OGK\doh_endpoints.csv` nếu có, nếu không thì `data/doh_endpoints.csv`) | tất cả |
+| `OGK block DoT <TCP\|UDP> 853` | Cổng 853 tới mọi địa chỉ ngoài loopback (một cặp luật toàn cục) | tất cả |
+| `OGK block DNS <exe> <TCP\|UDP> 53` | Cổng 53 tới mọi địa chỉ ngoài loopback | mỗi luật một đường dẫn chương trình |
+
+Luật theo chương trình áp dụng cho Chrome, Edge, Firefox và Brave (trong `Program Files` và `Program Files (x86)`), cùng `nslookup.exe`, `curl.exe` và `powershell.exe` ở cả `System32` lẫn `SysWOW64`. Chỉ tạo luật cho tệp thực sự tồn tại. Tên hiển thị dùng tên tệp, nên hai đường dẫn của cùng một chương trình cho ra hai luật trùng tên. Ví dụ:
+
 ```powershell
-# Cách đơn giản (xem cảnh báo bên dưới): chặn DNS/DoT trực tiếp cho các chương trình phổ biến
-$apps = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
-        "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
-        "$env:ProgramFiles\Mozilla Firefox\firefox.exe",
-        "$env:SystemRoot\System32\nslookup.exe"
-foreach ($a in $apps) {
-  New-NetFirewallRule -DisplayName "OGK block direct DNS $(Split-Path $a -Leaf)" -Direction Outbound `
-    -Program $a -Protocol UDP -RemotePort 53,853 -Action Block
-  New-NetFirewallRule -DisplayName "OGK block direct DNS TCP $(Split-Path $a -Leaf)" -Direction Outbound `
-    -Program $a -Protocol TCP -RemotePort 53,853 -Action Block
-}
+New-NetFirewallRule -DisplayName 'OGK block DNS nslookup.exe UDP 53' -Direction Outbound -Action Block `
+  -Protocol UDP -RemotePort 53 -Program 'C:\Windows\SysWOW64\nslookup.exe' `
+  -RemoteAddress ('0.0.0.0-126.255.255.255','128.0.0.0-255.255.255.255','::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff')
 ```
 
-Phần DoH **không** phải một danh sách IP cố định trong script của installer. `ogk-service doh-apply` (Windows, quyền Admin) đọc `data/doh_endpoints.csv` và thực hiện theo thứ tự: sao lưu trạng thái hiện tại vào `doh_backup.json` (ghi trước, đọc lại qua mô hình kiểm tra chặt), tạo các luật tường lửa tên `OGK block DoH ...` (TCP/UDP 443 và 853 tới các địa chỉ trong danh sách) và đặt policy trình duyệt (Chrome và Edge `DnsOverHttpsMode=off`, Firefox `DNSOverHTTPS\Enabled=0` và `Locked=1`). `ogk-service doh-restore` chỉ xóa các luật `OGK *` và chỉ xóa các giá trị registry mà OGK đã tạo, dựa vào bản sao lưu đó. Các địa chỉ là địa chỉ CDN mà tên miền phân giải ra trong một ngày, nên luật tường lửa chỉ là lớp thứ hai sau việc chặn tên miền DoH ở tầng DNS; `doh-refresh` (T-081) làm mới chúng. Installer (T-060) cần gọi `doh-apply` khi cài và `dns-restore` cùng `doh-restore` khi gỡ.
+Policy trình duyệt cấp máy (`HKLM\SOFTWARE\Policies`):
 
-> ⚠ Windows Firewall: **Block thắng Allow** khi cả hai cùng khớp (trừ trường hợp "override block rules" chỉ dùng với IPsec). Vì vậy **không** viết được "Allow service + Block mọi thứ khác" bằng 2 luật thường. Script trên là cách đơn giản (chặn theo từng chương trình). Cách toàn diện là WFP trực tiếp (sub-layer riêng, filter PERMIT có trọng số cao cho `FWPM_CONDITION_ALE_APP_ID = ogk-service.exe`, filter BLOCK trọng số thấp cho cổng 53/853) — điểm cộng nếu làm được. Xem [03 §8.6](03_NETWORK_ANALYSIS.md). Nhóm phải **kiểm chứng trên VM** bằng `nslookup example.com 8.8.8.8` (phải thất bại) và DnsGuard vẫn hỏi upstream được. Ghi kết quả vào báo cáo.
+- Chrome, Edge và Brave: `DnsOverHttpsMode="off"`, `BuiltInDnsClientEnabled=0`, `ProxySettings={"ProxyMode":"direct"}`.
+- Firefox: `DNSOverHTTPS\Enabled=0` và `Locked=1`; `Proxy\Mode="none"` và `Locked=1`.
+
+Mặc định là 13 giá trị. Khi đặt `allow_proxy = true` trong `%ProgramData%\OGK\config.toml` (cho mạng bắt buộc dùng proxy, ví dụ trường học), 5 giá trị proxy không được đặt (còn 8), và các giá trị proxy mà lần chạy trước đã thay được trả lại như cũ.
+
+`doh-apply` làm theo thứ tự: đọc danh sách endpoint và `config.toml` (config không hợp lệ thì in mã lỗi và không thay đổi gì); kiểm tra mọi tên, địa chỉ và đường dẫn chương trình; lưu giá trị policy cũ vào `doh_backup.json` (ghi trước, qua mô hình kiểm tra chặt); xóa các luật `OGK block *` cũ; thêm luật mới; ghi policy và đọc lại từng giá trị. `ogk-service doh-restore` xóa các luật `OGK block *`, trả lại các giá trị đã lưu, xóa những giá trị trước đó không có, và xóa các khóa do OGK tạo nếu chúng rỗng. Địa chỉ DoH là địa chỉ CDN mà tên miền phân giải ra trong một ngày, nên các luật này chỉ là lớp thứ hai sau việc chặn tên miền DoH ở tầng DNS; lệnh `doh-refresh` để làm mới chúng mới ở mức kế hoạch (T-081 P2), chưa được xây dựng. Installer (T-060) cần gọi `doh-apply` khi cài và `dns-restore` cùng `doh-restore` khi gỡ.
+
+> ⚠ Windows Firewall: **Block thắng Allow** khi cả hai cùng khớp (trừ trường hợp "override block rules" chỉ dùng với IPsec). Vì vậy **không** viết được "Allow service + Block mọi thứ khác" bằng 2 luật thường. Do đó OGK chặn cổng 53 theo từng đường dẫn chương trình: bộ chuyển tiếp của chính agent không bị luật nào chặn, nhưng cùng công cụ đó chạy từ đường dẫn khác cũng không bị chặn (xem các giới hạn đã biết ở [03 §5.7](03_NETWORK_ANALYSIS.md)). Cách toàn diện là WFP trực tiếp (sub-layer riêng, filter PERMIT có trọng số cao cho `FWPM_CONDITION_ALE_APP_ID = ogk-service.exe`, filter BLOCK trọng số thấp cho cổng 53/853), hiện chưa xây dựng; làm được thì là điểm cộng. Xem [03 §8.6](03_NETWORK_ANALYSIS.md). Nhóm phải **kiểm chứng trên VM** bằng `nslookup example.com 8.8.8.8` (phải thất bại) và DnsGuard vẫn hỏi upstream được. Ghi kết quả vào báo cáo.
 
 ### 4.7 SyncClient — httpx keep-alive, HTTP/2, ghim CA
 
