@@ -163,6 +163,14 @@ class WsHub:
         return True
 
 
+def _new_access_token() -> str:
+    """Make an opaque token shaped like the real JWT (three base64url parts joined by dots).
+
+    The agent validates answers with the shared `TokenPair`, which expects that shape.
+    """
+    return ".".join(secrets.token_urlsafe(n) for n in (12, 24, 32))
+
+
 def _extract_bearer(header_value: str | None) -> str | None:
     """Return the token after `Bearer `, or None if the header is missing or malformed."""
     if not header_value:
@@ -215,7 +223,7 @@ class DevServerState:
         refresh_token: str | None = None,
     ) -> tuple[str, str]:
         """Register or update a device and return its `(access_token, refresh_token)` pair."""
-        issued_access = access_token or secrets.token_urlsafe(32)
+        issued_access = access_token or _new_access_token()
         issued_refresh = refresh_token or secrets.token_urlsafe(32)
         record = DeviceRecord(
             device_id=device_id,
@@ -259,7 +267,7 @@ class DevServerState:
                     return None
                 device.active_refresh_tokens.remove(matched)
                 device.used_refresh_tokens.add(matched)
-                new_access = secrets.token_urlsafe(32)
+                new_access = _new_access_token()
                 new_refresh = secrets.token_urlsafe(32)
                 device.access_tokens.add(new_access)
                 device.active_refresh_tokens.add(new_refresh)

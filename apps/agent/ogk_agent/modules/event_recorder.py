@@ -147,9 +147,10 @@ class EventRecorder(Module):
                 self._record("quota_warning", "quota")
             case LockRequested():
                 self._record_lock(event)
-            case UnlockGranted():
-                self._last_lock = None
-                self._record("override_granted", "override")
+            case UnlockGranted(source=source):
+                self._last_lock = None  # the lock episode ended either way
+                if source == "command":  # a new day lifts the lock without any parent decision
+                    self._record("override_granted", "override")
             case ChildRequested():
                 self._record_throttled("unlock_request", self._request_subject(event))
 

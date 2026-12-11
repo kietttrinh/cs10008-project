@@ -11,7 +11,7 @@ import hmac
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
-from pydantic import BaseModel, ConfigDict, Field
+from ogk_core.protocol.messages import TokenPair
 
 from ogk_agent.platform.ports import SecretStore
 
@@ -31,20 +31,6 @@ class RefreshUncertain(Exception):
 
     Owner: SV-Client · Task: T-014
     """
-
-
-class TokenPair(BaseModel):
-    """Validate the device credentials returned by the refresh endpoint.
-
-    Owner: SV-Client · Task: T-014
-    """
-
-    # Ignore unknown server fields so newer servers do not break older agents.
-    model_config = ConfigDict(extra="ignore", strict=True, hide_input_in_errors=True)
-    access_token: str = Field(min_length=1, max_length=4096, pattern=r"^[A-Za-z0-9._~+/=-]+$", repr=False)
-    access_expires_in: int = Field(gt=0)
-    refresh_token: str = Field(min_length=1, max_length=4096, repr=False)
-    refresh_expires_in: int = Field(gt=0)
 
 
 @dataclass(frozen=True, slots=True, eq=False, repr=False)

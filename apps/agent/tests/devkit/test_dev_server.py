@@ -19,7 +19,7 @@ from fastapi.testclient import TestClient
 from ogk_agent.platform.fake.secrets import FakeSecretStore
 from ogk_agent.store.pinned_keys import load_pinned_keys
 from ogk_core.crypto.signing import verify
-from ogk_core.protocol.messages import SignedEnvelope
+from ogk_core.protocol.messages import SignedEnvelope, TokenPair
 
 
 def _make_server() -> tuple[DevServerState, TestClient, uuid.UUID, uuid.UUID, str, str]:
@@ -144,6 +144,7 @@ def test_f4_6_refresh_rotation_and_reuse_revokes_device() -> None:
     rot1 = client.post("/api/v1/token/refresh", json={"refresh_token": refresh1})
     assert rot1.status_code == 200
     tokens = rot1.json()
+    TokenPair.model_validate(tokens)  # the real wire shape: a dotless access token would fail here
     assert tokens["access_token"] != old_access
     assert tokens["refresh_token"] != refresh1
     assert tokens["access_expires_in"] > 0
