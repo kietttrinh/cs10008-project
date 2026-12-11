@@ -1,0 +1,14 @@
+{
+  "child_id": "0192f0c4-7a1e-7c3b-9a55-1f2e3d4c5b6a",
+  "weekday_b64": "AA/////wAA/////wAA/////wAA/////wAA/////wAA/////wAA/////w",
+  "weekend_b64": "AA/////wAA/////wAA/////wAA/////wAA/////wAA/////wAA/////w",
+  "quota_weekday_min": 90,
+  "quota_weekend_min": 150,
+  "tz": "Asia/Ho_Chi_Minh",
+  "policy_version": 42,
+  "category_budgets": {
+    "education": null,
+    "games": 45,
+    "entertainment": 60
+  }
+}

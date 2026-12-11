@@ -1,4 +1,4 @@
-<!-- source: PRIVACY.md sha256: df9ebdc384aa61e8fd9084bfcb67b0969118ed4b422f6ff16c1517a6adb255df — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: a2ed5fdd71dc3da080bbcb54136bcd2cffa8c122ef220104fbaef5460f82b99d — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
@@ -63,6 +63,8 @@ The `ogk_lang` cookie (`vi`/`en`, 1 year) only stores the language choice on the
 | `ip` | Detect unusual access to the parent account; record where a device was paired (proof of consent `consent_recorded`, Decree 13/2023) and where a suspected device-token theft came from (`token_reuse_detected`) | 1 year | Parent; admin (the child does not see IPs) |
 | `old_value`, `new_value` | Know how the rule changed | 1 year | Parent; child |
 | `prev_hash`, `hash` | Detect modified/deleted log entries | 1 year | Not displayed |
+
+IPC `PolicyChanges` and the child view of the audit page show only signed policy changes and the display name (`actor_display`); no IP, e-mail or extra usage data.
 
 ## 5. Data that stays only on the child's PC
 

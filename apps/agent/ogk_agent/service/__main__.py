@@ -23,10 +23,11 @@ from __future__ import annotations
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import get_args
 
 from ogk_agent.modules.dns_config import BACKUP_FILENAME, DnsBackup, DnsBackupError
 from ogk_agent.platform.ports import DohBackupError, DohBlocker, DohEndpoint, PortOwnerProbe, SystemDnsConfigurator
-from ogk_agent.service.config import load_config
+from ogk_agent.service.config import ConfigError, ErrorCode, load_config
 from ogk_agent.service.dns_tools import diagnose, diagnose_protections, dns_restore, doh_apply, doh_restore
 from ogk_agent.service.host import ServiceEntry
 from ogk_agent.service.paths import service_data_dir
@@ -137,6 +138,15 @@ def _backup_code(error: Exception) -> str:
     return text if text in _BACKUP_CODES else "backup_error"
 
 
+def _config_code(error: ConfigError) -> str:
+    """Print only a known fixed code, never the text of the config file.
+
+    Owner: SV-Client · Task: T-081
+    """
+    text = str(error)
+    return text if text in get_args(ErrorCode) else "config_error"
+
+
 def _run_doh_apply(platform: str, blocker: DohBlocker | None, load_endpoints: EndpointLoader | None) -> int:
     """Load the endpoint list and proxy setting before touching the machine.
 
@@ -148,7 +158,11 @@ def _run_doh_apply(platform: str, blocker: DohBlocker | None, load_endpoints: En
         if not endpoints:
             print("doh_apply_failed: no endpoints", file=sys.stderr)
             return 1
-        config = load_config(data_dir / "config.toml")
+        try:
+            config = load_config(data_dir / "config.toml")
+        except ConfigError as exc:  # nothing was changed yet, so there is nothing to restore
+            print(_config_code(exc), file=sys.stderr)
+            return 1
         status = doh_apply(blocker or _load_doh_blocker(platform), endpoints, allow_proxy=config.allow_proxy)
     except DohBackupError as exc:  # a fixed code, and nothing was changed from the damaged file
         print(_backup_code(exc), file=sys.stderr)

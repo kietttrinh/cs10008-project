@@ -11,9 +11,11 @@ from __future__ import annotations
 import struct
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, TypeAdapter, model_validator
 
 MAX_FRAME = 64 * 1024
+CategoryKey = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,31}$")]
+RequestReason = Literal["homework", "unfinished", "other"]
 
 
 class _Msg(BaseModel):
@@ -28,6 +30,7 @@ class StatusUpdate(_Msg):
     quota_sec: int = Field(ge=0)
     budgets: dict[str, int] = {}  # category → seconds left
     policy_version: int = 0
+    mode: Literal["normal", "offline", "degraded_safe"] = "normal"
 
 
 class Warn(_Msg):
@@ -91,8 +94,44 @@ class TodayReport(_Msg):
 class RequestUpdate(_Msg):
     type: Literal["request_update"] = "request_update"
     request_id: str = Field(max_length=64)
-    status: Literal["pending", "approved", "denied"]
+    status: Literal["pending", "approved", "rejected"]
+    kind: Literal["more_time", "wrong_block"] | None = None
+    subject: str = Field(default="", max_length=253)
     minutes: int | None = None
+    reason_code: str = Field(default="", max_length=64)
+
+
+class RulesSummary(_Msg):
+    type: Literal["rules"] = "rules"
+    quota_weekday_min: int = Field(ge=0, le=1440)
+    quota_weekend_min: int = Field(ge=0, le=1440)
+    weekday_b64: str = Field(min_length=56, max_length=56)
+    weekend_b64: str = Field(min_length=56, max_length=56)
+    category_budgets: dict[CategoryKey, Annotated[int, Field(ge=0, le=1440)] | None] = Field(
+        default_factory=dict, max_length=64
+    )
+    category_verdicts: dict[CategoryKey, Literal["allow", "block", "limit"]] = Field(
+        default_factory=dict, max_length=64
+    )
+    safesearch: Literal["strict", "moderate", "off"] = "strict"
+    set_by: str = Field(max_length=64)
+    updated_at: AwareDatetime
+
+
+class AuditItemView(_Msg):
+    ts: AwareDatetime
+    actor_display: str = Field(max_length=64)
+    action_code: str = Field(max_length=64)
+    target: str = Field(default="", max_length=253)
+    params: dict[str, str | int | bool | None] = {}
+
+
+class PolicyChanges(_Msg):
+    """Signed policy diffs and verified commands, computed and stored locally;
+    the server audit_log is the official record (max 100 items)."""
+
+    type: Literal["changes"] = "changes"
+    items: list[AuditItemView] = Field(default_factory=list, max_length=100)
 
 
 # ---------- tray → service ----------
@@ -117,7 +156,18 @@ class ChildRequest(_Msg):
     kind: Literal["more_time", "wrong_block"]
     subject: str = Field(default="", max_length=253)
     minutes: int = Field(default=0, ge=0, le=120)
-    note: str = Field(default="", max_length=140)
+    reason: RequestReason | None = None
+
+    @model_validator(mode="after")
+    def _reason_only_for_more_time(self) -> ChildRequest:
+        if self.kind == "wrong_block" and self.reason is not None:
+            raise ValueError("reason is only allowed for more_time requests")
+        return self
+
+
+class QueryView(_Msg):
+    type: Literal["query"] = "query"
+    view: Literal["today", "rules", "changes"]
 
 
 class LockScreenShown(_Msg):
@@ -135,12 +185,15 @@ ServiceToTray = Annotated[
     | LockNow
     | TodayReport
     | RequestUpdate
+    | RulesSummary
+    | PolicyChanges
     | ShowLockScreen
     | ClearLockScreen,
     Field(discriminator="type"),
 ]
 TrayToService = Annotated[
-    Hello | InputActivity | ForegroundApp | ChildRequest | LockScreenShown, Field(discriminator="type")
+    Hello | InputActivity | ForegroundApp | ChildRequest | QueryView | LockScreenShown,
+    Field(discriminator="type"),
 ]
 _S2T: TypeAdapter[ServiceToTray] = TypeAdapter(ServiceToTray)
 _T2S: TypeAdapter[TrayToService] = TypeAdapter(TrayToService)
