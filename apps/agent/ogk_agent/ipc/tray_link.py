@@ -27,9 +27,17 @@ class TrayLink:
     Owner: SV-Client · Task: T-015
     """
 
-    def __init__(self, connection: PipeConnection, *, queue_size: int, send_timeout_sec: float) -> None:
+    def __init__(
+        self, connection: PipeConnection, *, queue_size: int, send_timeout_sec: float, silent_timeout_sec: float
+    ) -> None:
         self._connection = connection
         self._send_timeout = send_timeout_sec
+        self._silent_timeout = silent_timeout_sec
+        # The silence clock is off only while the session is locked. A new link counts as unlocked,
+        # so a caller that forgets to set the lock state still gets a deadline (fail closed, NT1).
+        self._locked = False
+        self._silent_since = 0.0  # reset when a read starts and when the session unlocks
+        self._reading: asyncio.Timeout | None = None
         self._queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=queue_size)
         self._writer: asyncio.Task[None] | None = None
         self._dropping: asyncio.Task[None] | None = None  # kept so the task is not garbage-collected
@@ -45,6 +53,31 @@ class TrayLink:
 
     async def read_frame(self) -> bytes | FrameEnd:
         return await self._connection.read_frame()
+
+    def set_session_locked(self, locked: bool) -> None:
+        """Pause the silence timer on lock and give the tray a full interval on unlock."""
+        if locked == self._locked:
+            return
+        self._locked = locked
+        if not locked:
+            self._silent_since = asyncio.get_running_loop().time()
+        # Change the deadline in place so a pending read can still detect a closed pipe.
+        if self._reading is not None and not self._reading.expired():
+            self._reading.reschedule(self._silence_deadline())
+
+    async def read_report(self) -> bytes | FrameEnd:
+        """Read after Hello, with a silence deadline only while the session is unlocked."""
+        # Each read gets a fresh interval, so slow handling of the previous frame never counts as silence.
+        self._silent_since = asyncio.get_running_loop().time()
+        try:
+            async with asyncio.timeout_at(self._silence_deadline()) as timeout:
+                self._reading = timeout
+                return await self.read_frame()
+        finally:
+            self._reading = None
+
+    def _silence_deadline(self) -> float | None:
+        return None if self._locked else self._silent_since + self._silent_timeout
 
     def offer(self, message: ipc.ServiceToTray) -> bool:
         """Queue a message without waiting. False means it will never be sent."""

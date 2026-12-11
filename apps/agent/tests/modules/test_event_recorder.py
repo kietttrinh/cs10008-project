@@ -112,6 +112,23 @@ async def test_f4_6_recorder_writes_wire_types_and_trusted_time(runtime: Runtime
     assert runtime.outbox.batch()[-1].policy_id == UUID(int=50)
 
 
+async def test_f3_1_new_day_lock_lift_is_not_recorded_as_override(runtime: Runtime) -> None:
+    """Midnight lifting a parent lock is not an override: no parent granted anything (NT5)."""
+    await runtime.recorder.start()
+    await runtime.activate()
+    await runtime.bus.publish(LOCK)
+    await runtime.bus.publish(UnlockGranted("new_day", source="new_day"))
+    assert [row.type for row in runtime.outbox.batch()] == ["locked"]
+
+
+async def test_f3_1_command_unlock_still_records_override_granted(runtime: Runtime) -> None:
+    await runtime.recorder.start()
+    await runtime.activate()
+    await runtime.bus.publish(UnlockGranted("cmd-1", source="command"))
+    await runtime.bus.publish(UnlockGranted("cmd-2"))  # the default source is a parent command
+    assert [row.type for row in runtime.outbox.batch()] == ["override_granted", "override_granted"]
+
+
 async def test_nt2_event_recorder_sanitises_subject(runtime: Runtime) -> None:
     await runtime.recorder.start()
     await runtime.activate(rules=(DomainRule("games", "games", RuleVerdict.BLOCK, "Parent", "games.test"),))

@@ -19,7 +19,7 @@ from ogk_core.protocol.messages import EventBatch, Heartbeat, HeartbeatResponse,
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
-from ogk_agent.service.bus_messages import PolicyReceived, ServerContact, StatusChanged
+from ogk_agent.service.bus_messages import PolicyReceived, PolicyRejected, ServerContact, StatusChanged
 from ogk_agent.service.event_bus import EventBus
 from ogk_agent.service.sync_api import InvalidResponse, SyncApi
 from ogk_agent.service.sync_tls import PinMismatch
@@ -94,10 +94,24 @@ class SyncClient(Module):
         self._code = "sync_offline"
         self._pin_mismatch = False
         self._flags: frozenset[str] = frozenset()
+        # The newest server policy version the engine refused. Memory only: after a restart the
+        # agent simply tries once more (no extra file to protect).
+        self._last_refused = 0
+        # True only while a server policy is being handed to the engine (see fetch_policy).
+        self._handing_over = False
+        self._advertised = 0
         bus.subscribe(StatusChanged, self._on_status)
+        bus.subscribe(PolicyRejected, self._on_policy_rejected)
 
     async def _on_status(self, event: StatusChanged) -> None:
         self._flags = event.flags
+
+    async def _on_policy_rejected(self, event: PolicyRejected) -> None:
+        # Only blame a rejection that happens while we hand a server policy to the engine. The
+        # engine may also reject its cache at any other time, and that says nothing about the server's version.
+        if self._handing_over:
+            version = self._advertised if event.version is None else event.version
+            self._last_refused = max(self._last_refused, version)
 
     async def start(self) -> None:
         """Start a background loop; the agent can run while the server is offline."""
@@ -171,9 +185,11 @@ class SyncClient(Module):
         # Handle commands first so a policy fetch error cannot block urgent actions or event delivery.
         await self._handle_commands(heartbeat.pending_commands)
         policy_error: Exception | None = None
-        if heartbeat.latest_policy_version > status.policy_version:
+        latest = heartbeat.latest_policy_version
+        # Skip a version the engine already refused: refetching it every minute fixes nothing.
+        if latest > status.policy_version and latest > self._last_refused:
             try:
-                await self.fetch_policy()
+                await self.fetch_policy(latest)
             except Exception as exc:
                 policy_error = exc
         await self._flush_events()
@@ -212,8 +228,8 @@ class SyncClient(Module):
         )
         return _encode_heartbeat(heartbeat, status.budget_used)
 
-    async def fetch_policy(self) -> None:
-        """Ask for a policy newer than the one in force."""
+    async def fetch_policy(self, advertised: int = 0) -> None:
+        """Ask for a policy newer than the one in force; `advertised` is the version the heartbeat announced."""
         version = self._status().policy_version
         code, body = await self._api.request(
             "GET", "/policy", limit=MAX_CACHE_BYTES, headers={"If-None-Match": f'"v{version}"'}
@@ -223,7 +239,12 @@ class SyncClient(Module):
         if code != 200:
             raise InvalidResponse("policy_status")
         envelope = SignedEnvelope.model_validate_json(body)
-        await self.bus.publish(PolicyReceived(envelope, "server"))
+        # publish() awaits the engine, so a refusal arrives inside this window and nowhere else.
+        self._advertised, self._handing_over = advertised, True
+        try:
+            await self.bus.publish(PolicyReceived(envelope, "server"))
+        finally:
+            self._handing_over = False
 
     async def _flush_events(self) -> None:
         # Count once so newly recorded events cannot keep the heartbeat loop here forever.

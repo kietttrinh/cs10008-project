@@ -10,10 +10,11 @@ import json
 from collections.abc import Mapping
 
 import httpx
+from ogk_core.protocol.messages import TokenPair
 from pydantic import ValidationError
 
 from ogk_agent.service.sync_tls import PinMismatch
-from ogk_agent.store.tokens import AccessToken, RefreshUncertain, TokenPair, TokenStore, Unauthorized
+from ogk_agent.store.tokens import AccessToken, RefreshUncertain, TokenStore, Unauthorized
 
 _TOKEN_RESPONSE_LIMIT = 16 * 1024
 _RESPONSE_TIMEOUT = 30
