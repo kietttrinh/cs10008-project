@@ -115,6 +115,31 @@ async def h(tmp_path: Path) -> AsyncIterator[Harness]:
     await harness.bridge.stop()
 
 
+@pytest.fixture
+async def silent_tray(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Harness]:
+    """Drive the reader's asyncio timeout with the harness clock."""
+    # Large clock jumps should exercise the silence deadline without timing out a status write.
+    h = Harness(tmp_path, timings=BridgeTimings(hello_sec=60.0, tick_sec=3600.0, send_sec=3600.0))
+    loop = asyncio.get_running_loop()
+    offset = loop.time() - h.clock.monotonic()
+    with monkeypatch.context() as patch:
+        patch.setattr(loop, "time", lambda: offset + h.clock.monotonic())
+        await h.bridge.start()
+        try:
+            yield h
+        finally:
+            await h.bridge.stop()
+
+
+async def advance_silence_clock(h: Harness, seconds: float) -> None:
+    """Let expired timers run before checking whether the tray is still present."""
+    h.clock.advance(seconds)
+    loop = asyncio.get_running_loop()
+    ready = loop.create_future()
+    loop.call_at(loop.time(), ready.set_result, None)
+    await ready
+
+
 # ------------------------------------------------------------------ who may open the gate
 
 
@@ -181,6 +206,79 @@ async def test_nt1_a_silent_owning_tray_is_closed_and_publishes_tray_lost(tmp_pa
         assert "pipe_tray_silent" in [entry["event"] for entry in logs]
     finally:
         await h.bridge.stop()
+
+
+@pytest.mark.parametrize("lock_before_hello", [False, True], ids=["connected", "connecting"])
+async def test_nt1_owner_can_stay_silent_while_locked(silent_tray: Harness, lock_before_hello: bool) -> None:
+    h = silent_tray
+    if lock_before_hello:
+        await h.bus.publish(SessionChanged("lock", CHILD))
+    client = await h.tray()
+    if not lock_before_hello:
+        await h.bus.publish(SessionChanged("lock", CHILD))
+    with capture_logs() as logs:
+        await advance_silence_clock(h, 75)
+        client.client_send_message(ipc.InputActivity(idle_sec=0))
+        assert await h.event() == UserInput(0)
+    assert logs == []
+    assert h.gate.is_open
+
+
+async def test_nt1_unlock_restarts_the_full_silence_timeout(silent_tray: Harness) -> None:
+    h = silent_tray
+    await h.tray()
+    await advance_silence_clock(h, 10)
+    await h.bus.publish(SessionChanged("lock", CHILD))
+    await advance_silence_clock(h, 60)
+    await h.bus.publish(SessionChanged("unlock", CHILD))
+    await advance_silence_clock(h, 14.9)
+    assert h.events.empty()
+    assert h.gate.is_open
+    await advance_silence_clock(h, 0.2)
+    assert await h.event() == TrayLost()
+    assert not h.gate.is_open
+
+
+async def test_nt1_other_session_lock_does_not_suspend_silence_timeout(silent_tray: Harness) -> None:
+    h = silent_tray
+    await h.tray()
+    await h.bus.publish(SessionChanged("lock", OTHER))
+    await advance_silence_clock(h, 16)
+    assert await h.event() == TrayLost()
+
+
+async def test_nt1_closed_tray_is_lost_immediately_while_locked(silent_tray: Harness) -> None:
+    h = silent_tray
+    client = await h.tray()
+    await h.bus.publish(SessionChanged("lock", CHILD))
+    client.client_close()
+    assert await h.event() == TrayLost()
+    assert client.closed.is_set()
+
+
+async def test_nt1_logoff_clears_the_session_lock(silent_tray: Harness) -> None:
+    h = silent_tray
+    await h.bus.publish(SessionChanged("lock", CHILD))
+    await h.tray()
+    await h.bus.publish(SessionChanged("logoff", CHILD))
+    assert await h.event() == TrayLost()
+    await h.tray()
+    await advance_silence_clock(h, 16)
+    assert await h.event() == TrayLost()
+
+
+async def test_nt1_console_disconnect_keeps_the_session_lock(silent_tray: Harness) -> None:
+    # Fast user switch: the child's session leaves the console still locked, and its tray
+    # reconnects on the lock screen. It must not be dropped for silence there.
+    h = silent_tray
+    await h.bus.publish(SessionChanged("lock", CHILD))
+    await h.tray()
+    await h.bus.publish(SessionChanged("console_disconnect", CHILD))
+    assert await h.event() == TrayLost()
+    await h.tray()
+    await advance_silence_clock(h, 75)
+    assert h.events.empty()
+    assert h.gate.is_open
 
 
 async def test_nt1_silent_stranger_timeout_keeps_the_owning_tray_gate_open(tmp_path: Path) -> None:
@@ -257,6 +355,18 @@ async def test_nt1_input_and_foreground_reports_reach_the_bus(h: Harness) -> Non
     client.client_send_message(ipc.ForegroundApp(exe="game.exe"))
     assert await h.event() == UserInput(12)
     assert await h.event() == ForegroundReported("game.exe")
+
+
+async def test_nt1_query_view_is_accepted_without_an_event_or_reply(h: Harness) -> None:
+    client = await h.tray()
+    with capture_logs() as logs:
+        client.client_send_message(ipc.QueryView(view="today"))
+        client.client_send_message(ipc.InputActivity(idle_sec=2))
+        assert await h.event() == UserInput(2)
+    assert logs == []
+    assert h.events.empty()
+    assert client.delivered.empty()
+    assert not client.closed.is_set()
 
 
 async def test_nt1_lock_acknowledgement_carries_the_connection_session(h: Harness) -> None:

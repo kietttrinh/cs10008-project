@@ -56,16 +56,15 @@ class BridgeTimings:
     tick_sec: float = 1.0
     status_sec: float = 5.0  # an unchanged status is repeated this often
     flush_sec: float = 0.5  # at stop, how long queued messages may still leave
-    silent_sec: float = 15.0  # no message from the tray for this long closes the gate (NT1)
+    silent_sec: float = 15.0  # time an unlocked tray may stay silent before the gate closes (NT1)
 
 
 class TrayBridge(Module):
     """Accept the tray, forward events both ways and report the pipe's health.
 
-    The tray sends its input report about once per second. If no message arrives from the
-    connected tray for 15 s (`BridgeTimings.silent_sec`), the bridge closes that connection
-    and publishes `TrayLost` for the owning connection only, so a frozen or silent tray
-    cannot keep the NT1 enforcement gate open.
+    While its session is unlocked, the tray must send a frame within each silence interval
+    (`BridgeTimings.silent_sec`). Locking pauses that deadline and unlocking starts a full
+    interval. Closing the owning connection publishes `TrayLost` in either state.
 
     Attach the enforcement gate to the bus BEFORE building this module, and build it AFTER
     the modules whose state `status` reads: handlers run in subscription order.
@@ -107,7 +106,7 @@ class TrayBridge(Module):
             self.bus.subscribe(event_type, self._on_notice)
         self.bus.subscribe(PolicyActivated, self._on_policy)
         self.bus.subscribe(UnlockGranted, self._on_unlock)
-        self.bus.subscribe(SessionChanged, self._on_session)
+        self.bus.subscribe(SessionChanged, self._presence.session_changed)
 
     async def start(self) -> None:
         """Claim the pipe name and begin accepting. A taken name is reported, not raised."""
@@ -172,13 +171,17 @@ class TrayBridge(Module):
             log.warning("pipe_accept_failed")
 
     def _serve(self, connection: PipeConnection) -> None:
-        link = TrayLink(connection, queue_size=self._queue_size, send_timeout_sec=self._timings.send_sec)
+        link = TrayLink(
+            connection,
+            queue_size=self._queue_size,
+            send_timeout_sec=self._timings.send_sec,
+            silent_timeout_sec=self._timings.silent_sec,
+        )
         conversation = TrayConversation(
             self.bus,
             self._presence,
             link,
             hello_timeout_sec=self._timings.hello_sec,
-            silent_timeout_sec=self._timings.silent_sec,
             on_adopted=lambda: self._feed.push(force=True),
         )
         task = asyncio.create_task(conversation.run(), name="ogk-pipe-client")
@@ -214,10 +217,6 @@ class TrayBridge(Module):
 
     async def _on_unlock(self, _event: UnlockGranted) -> None:
         self._feed.push(force=True)
-
-    async def _on_session(self, event: SessionChanged) -> None:
-        if self._running and event.kind in ("logoff", "console_disconnect"):
-            await self._presence.release_session(event.session_id)
 
 
 async def _cancel(tasks: Iterable[asyncio.Task[None]]) -> None:
