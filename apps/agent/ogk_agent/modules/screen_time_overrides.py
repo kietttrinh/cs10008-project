@@ -26,7 +26,7 @@ class ParentOverrides:
         self.schedule_sec = float(state.schedule_override_sec) if state is not None else 0.0
 
     def lock(self, parent: str) -> None:
-        """A new lock replaces an earlier unlock, so a later `add_time` cannot revive that unlock."""
+        """A new lock replaces an earlier unlock, so a later `add_minutes` cannot revive that unlock."""
         self.lock_by = parent
         self.schedule_sec = 0.0
 

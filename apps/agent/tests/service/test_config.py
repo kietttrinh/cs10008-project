@@ -27,6 +27,7 @@ def test_standalone_when_no_server_url(tmp_path: Path) -> None:
     assert cfg.strategy == "degraded_safe"
     assert cfg.language == "vi"
     assert cfg.allow_insecure_dev is False
+    assert cfg.allow_proxy is False
     assert cfg.standalone is True
 
     # Empty server_url in file -> normalized to None, standalone=True.
@@ -44,7 +45,8 @@ def test_load_good_config_file(tmp_path: Path) -> None:
         f'child_id = "{GOOD_CHILD}"\n'
         'server_url = "https://ogk.example.test:8443"\n'
         'strategy = "fail_closed"\n'
-        'language = "en"\n',
+        'language = "en"\n'
+        "allow_proxy = true\n",
         encoding="utf-8",
     )
     cfg = load_config(path)
@@ -53,6 +55,7 @@ def test_load_good_config_file(tmp_path: Path) -> None:
     assert cfg.server_url == "https://ogk.example.test:8443"
     assert cfg.strategy == "fail_closed"
     assert cfg.language == "en"
+    assert cfg.allow_proxy is True
     assert cfg.standalone is False
 
 
@@ -114,9 +117,20 @@ def test_config_unknown_key_rejected_and_data_dir_is_not_configurable(tmp_path: 
         assert "secret-value" not in str(exc_info.value)
 
 
+def test_f1_1_lock_mode_defaults_to_the_windows_lock_and_accepts_the_overlay(tmp_path: Path) -> None:
+    path = tmp_path / "config.toml"
+    assert load_config(path).lock_mode == "windows"
+    for mode in ("windows", "overlay"):
+        path.write_text(f'lock_mode = "{mode}"\n', encoding="utf-8")
+        assert load_config(path).lock_mode == mode
+
+
 @pytest.mark.parametrize(
     ("toml_text", "expected_key"),
     [
+        ('lock_mode = "credential"', "lock_mode"),
+        ("lock_mode = 1", "lock_mode"),
+        ('lock_mode = ""', "lock_mode"),
         ('device_id = "not-a-uuid-secret"', "device_id"),
         ("device_id = 12345", "device_id"),
         ('child_id = "12345-secret"', "child_id"),
@@ -128,6 +142,8 @@ def test_config_unknown_key_rejected_and_data_dir_is_not_configurable(tmp_path: 
         ('server_url = "ftp://ogk.example.test"', "server_url"),
         ("server_url = 99", "server_url"),
         ('allow_insecure_dev = "yes"', "allow_insecure_dev"),
+        ('allow_proxy = "true"', "allow_proxy"),
+        ("allow_proxy = 1", "allow_proxy"),
         ('strategy = "BadStrategy"', "strategy"),
         ('strategy = "has-hyphen"', "strategy"),
         ('strategy = ""', "strategy"),
