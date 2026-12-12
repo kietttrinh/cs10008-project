@@ -252,7 +252,7 @@ class ScreenTimeMeter(Module):
             reset = self._reset_day(local_now, tampered, mono)
             if reset and held_parent_lock:
                 # A new day lifts the parent lock; the lock screen only clears on UnlockGranted.
-                await self.bus.publish(UnlockGranted("new_day"))
+                await self.bus.publish(UnlockGranted("new_day", source="new_day"))
             scheduled_lock = self._forced_lock(policy, local_now, rules)
         else:
             # Without a policy only a parent's lock is known; it must still hold (fail closed).
