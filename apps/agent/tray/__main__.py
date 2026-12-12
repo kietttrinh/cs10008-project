@@ -1,6 +1,6 @@
 """ogk-tray entry point: QApplication + Translator + TrayApp.
 
-Run live (connects to service pipe when available): uv run python -m tray
+Run live (idle until service pipe is wired in T-015/T-022): uv run python -m tray
 Run demo (replays FakeServiceBridge demo_script()): uv run python -m tray --demo
 Owner: SV-UI · Task: T-016
 """

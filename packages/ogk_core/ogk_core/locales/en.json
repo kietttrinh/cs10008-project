@@ -60,6 +60,7 @@
   "reason.parent_lock": "Your parents locked the computer for now.",
   "reason.degraded_night": "It is night break time (waiting for the latest rules).",
   "reason.schedule_closed": "It's a break time on your schedule. Rule set by {set_by}.",
+  "reason.schedule_closed_anon": "It's a break time on your schedule.",
   "category.education": "Learning",
   "category.entertainment": "Entertainment",
   "category.social": "Social media",

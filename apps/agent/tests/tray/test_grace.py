@@ -88,6 +88,15 @@ def test_f6_4_grace_reason_translated_vi_en() -> None:
     assert "Bố" in snap_sched.reason
     assert not tr.missing
 
+    for loc, expected_anon in (
+        ("vi", "Bây giờ là giờ nghỉ theo lịch."),
+        ("en", "It's a break time on your schedule."),
+    ):
+        tr.set_locale(loc)
+        snap_anon = presenter.start(_grace_msg(reason_code="schedule_closed", category="", set_by="", minutes=None))
+        assert snap_anon.reason == expected_anon
+        assert not tr.missing, (loc, tr.missing)
+
     for code in ("quota_exhausted", "parent_lock", "degraded_night"):
         for loc in ("vi", "en"):
             tr.set_locale(loc)
@@ -152,17 +161,12 @@ def test_f1_4_tray_presenter_emits_grace_and_lock_effects() -> None:
     assert status_effect is not None and status_effect.close_grace
     assert tray.phase == "ACTIVE"
 
-    # Overlay lock messages (ShowLockScreen / ClearLockScreen) must also close grace.
-    class _ShowLockScreen:
-        type = "show_lock_screen"
-
-    class _ClearLockScreen:
-        type = "clear_lock_screen"
-
+    # Overlay lock messages (real ipc.ShowLockScreen / ipc.ClearLockScreen) must close grace and reset phase.
     tray.handle(msg)
-    show_eff = tray.handle(_ShowLockScreen())
+    show_eff = tray.handle(ipc.ShowLockScreen(generation=1, decision=msg.decision))
     assert show_eff is not None and show_eff.close_grace
     assert tray.phase == "LOCKED"
 
-    clear_eff = tray.handle(_ClearLockScreen())
+    clear_eff = tray.handle(ipc.ClearLockScreen(generation=1))
     assert clear_eff is not None and clear_eff.close_grace
+    assert tray.phase == "IDLE"

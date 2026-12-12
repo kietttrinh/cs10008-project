@@ -118,12 +118,12 @@ class TrayPresenter:
         if isinstance(msg, ipc.LockNow):
             self.phase = "LOCKED"
             return TrayEffect(close_grace=True)
-        msg_type = getattr(msg, "type", None)
-        cls_name = type(msg).__name__
-        if msg_type in ("show_lock_screen", "lock_screen") or cls_name == "ShowLockScreen":
+        if isinstance(msg, ipc.ShowLockScreen):
             self.phase = "LOCKED"
             return TrayEffect(close_grace=True)
-        if msg_type == "clear_lock_screen" or cls_name == "ClearLockScreen":
+        if isinstance(msg, ipc.ClearLockScreen):
+            if self.phase == "LOCKED":
+                self.phase = "IDLE"
             return TrayEffect(close_grace=True)
         return None  # ShowBlocked/RequestUpdate: windows come in later tasks
 

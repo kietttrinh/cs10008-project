@@ -66,9 +66,14 @@ class GracePresenter:
         if self.decision is None:
             return ""
         d = self.decision
+        key = (
+            "reason.schedule_closed_anon"
+            if d.reason_code == "schedule_closed" and not d.set_by
+            else f"reason.{d.reason_code}"
+        )
         category = self.tr.t(f"category.{d.category}") if d.category else ""
         return self.tr.t(
-            f"reason.{d.reason_code}",
+            key,
             category=category,
             set_by=d.set_by,
             minutes=d.minutes or 0,

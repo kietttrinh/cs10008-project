@@ -56,6 +56,7 @@
   "reason.parent_lock": "Bố mẹ đang tạm khóa máy lúc này.",
   "reason.degraded_night": "Đang trong khung giờ nghỉ ban đêm (chưa tải được luật mới).",
   "reason.schedule_closed": "Bây giờ là giờ nghỉ theo lịch. Luật do {set_by} đặt.",
+  "reason.schedule_closed_anon": "Bây giờ là giờ nghỉ theo lịch.",
   "category.education": "Học tập",
   "category.entertainment": "Giải trí",
   "category.social": "Mạng xã hội",
