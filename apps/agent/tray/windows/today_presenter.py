@@ -1,4 +1,4 @@
-"""TodayPresenter: pure-Python 6-category daily usage aggregation and VI/EN i18n state.
+"""TodayPresenter: pure-Python daily usage breakdown and VI/EN formatting for the Today tab.
 
 Owner: SV-UI · Task: T-042
 """
@@ -27,14 +27,14 @@ _CATEGORY_ICONS: dict[str, str] = {
     "entertainment": "🎬",
     "social": "💬",
     "games": "🎮",
-    "adult": "🚫",
+    "adult": "ℹ️",
     "uncategorized": "🌐",
 }
 
 
 @dataclass(frozen=True)
 class TodayCategoryRow:
-    """Immutable view model for one category row in the Today tab. Owner: SV-UI · Task: T-042"""
+    """One category card in the Today usage breakdown. Owner: SV-UI · Task: T-042"""
 
     category: str
     icon_glyph: str
@@ -45,6 +45,7 @@ class TodayCategoryRow:
     progress_pct: int
     has_budget: bool
     used_sec: int
+    show_bar: bool = True
 
 
 @dataclass(frozen=True)
@@ -91,37 +92,68 @@ class TodayPresenter:
                 subjects[cat].append(item.subject)
         return secs, subjects, sum(secs.values())
 
-    def _build_row(self, cat: str, used_sec: int, subjects: list[str], total_sec: int) -> TodayCategoryRow:
+    def _aggregate_budgets(self) -> dict[str, int]:
+        if self.status is None:
+            return {}
+        out: dict[str, int] = {}
+        for raw_cat, sec in self.status.budgets.items():
+            cat = raw_cat if raw_cat in _CATEGORY_ICONS else "uncategorized"
+            out[cat] = min(out[cat], sec) if cat in out else sec
+        return out
+
+    def _build_row(
+        self,
+        cat: str,
+        used_sec: int,
+        subjects: list[str],
+        total_sec: int,
+        left_sec: int | None,
+    ) -> TodayCategoryRow:
+        has_report = self.report is not None
         used_min = round(used_sec / 60)
-        budgets = self.status.budgets if self.status is not None else {}
-        left_sec = budgets.get(cat)
         if left_sec is not None:
-            limit_min = round((used_sec + left_sec) / 60)
-            left_min = round(left_sec / 60)
-            usage_text = self.tr.t("today.used_of_budget", used=used_min, limit=limit_min, left=left_min)
-            pct = min(100, max(0, round(used_sec * 100 / max(used_sec + left_sec, 1))))
+            left_min = math.ceil(left_sec / 60)
+            usage_text = (
+                self.tr.t("today.used_and_left", used=used_min, left=left_min)
+                if has_report
+                else self.tr.t("today.budget_left", count=left_min)
+            )
+            if left_sec == 0:
+                pct, show_bar = 100, True
+            elif has_report:
+                pct = min(100, max(0, round(used_sec * 100 / max(total_sec, 1)))) if used_sec > 0 else 0
+                show_bar = True
+            else:
+                pct, show_bar = 0, False
         else:
             usage_text = self.tr.t("today.minutes", count=used_min)
             pct = min(100, max(0, round(used_sec * 100 / max(total_sec, 1)))) if used_sec > 0 else 0
+            show_bar = has_report
         note_text = self.tr.t("today.note.great_study") if cat == "education" and used_sec > 0 else ""
+        subjects_text = "" if cat == "adult" else ", ".join(subjects[:4])
         return TodayCategoryRow(
             category=cat,
             icon_glyph=_CATEGORY_ICONS[cat],
             label=self.tr.t(f"category.{cat}"),
-            subjects_text=", ".join(subjects[:4]),
+            subjects_text=subjects_text,
             usage_text=usage_text,
             note_text=note_text,
             progress_pct=pct,
             has_budget=left_sec is not None,
             used_sec=used_sec,
+            show_bar=show_bar,
         )
 
     def snapshot(self) -> TodaySnapshot:
-        """Build a freshly translated snapshot in the active locale."""
+        """Build a freshly translated snapshot in the active locale (fixed category order)."""
         secs, subjects, total_sec = self._aggregate_items()
-        budgets = self.status.budgets if self.status is not None else {}
-        rows = [self._build_row(cat, secs[cat], subjects[cat], total_sec) for cat in ALL_CATEGORIES]
-        rows.sort(key=lambda r: (r.used_sec == 0 and not r.has_budget, -r.used_sec))
+        budgets = self._aggregate_budgets()
+        rows: list[TodayCategoryRow] = []
+        for cat in ALL_CATEGORIES:
+            left_sec = budgets.get(cat)
+            if cat == "adult" and secs[cat] == 0 and left_sec is None:
+                continue
+            rows.append(self._build_row(cat, secs[cat], subjects[cat], total_sec, left_sec))
 
         if self.status is not None and self.status.quota_sec < NO_POLICY_QUOTA_SEC:
             rem_min = math.ceil(self.status.remaining_sec / 60)

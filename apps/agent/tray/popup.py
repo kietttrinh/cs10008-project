@@ -201,6 +201,7 @@ class TrayPopup(QWidget):
         self._on_view, self._on_request, self._on_switch_lang = on_view, on_request, on_switch_lang
         self._app_icon = app_icon if app_icon is not None and not app_icon.isNull() else None
         self._closed_mono = -1.0
+        self._last_icon_rect: QRect | None = None
         self.setWindowFlags(
             Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint | Qt.WindowType.NoDropShadowWindowHint
         )
@@ -340,16 +341,21 @@ class TrayPopup(QWidget):
         self.stack.setCurrentWidget(self.overview_page)
         self.stack.updateGeometry()
         self.adjustSize()
+        if self.isVisible() and self._last_icon_rect is not None:
+            self._place_near(self._last_icon_rect)
 
     def show_today(self) -> None:
         self.stack.setCurrentWidget(self.today_view)
         self.stack.updateGeometry()
         self.adjustSize()
+        if self.isVisible() and self._last_icon_rect is not None:
+            self._place_near(self._last_icon_rect)
 
     def show_today_near(self, icon_rect: QRect) -> None:
         self.show_today()
         self._place_near(icon_rect)
         self.show()
+        self._place_near(icon_rect)
         self.raise_()
         self.activateWindow()
 
@@ -393,10 +399,14 @@ class TrayPopup(QWidget):
         self.show_overview()
         self._place_near(icon_rect)
         self.show()
+        self._place_near(icon_rect)
         self.raise_()
         self.activateWindow()
 
     def _place_near(self, icon_rect: QRect) -> None:
+        self._last_icon_rect = QRect(icon_rect)
+        if (lay := self.layout()) is not None:
+            lay.activate()
         self.adjustSize()
         screen = (
             QGuiApplication.screenAt(icon_rect.center())

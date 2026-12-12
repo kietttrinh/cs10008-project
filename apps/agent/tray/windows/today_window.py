@@ -121,6 +121,7 @@ class TodayRowCard(QFrame):
         self.usage_label.setText(row.usage_text)
         self.subjects_label.setText(row.subjects_text)
         self.subjects_label.setVisible(bool(row.subjects_text))
+        self.bar.setVisible(row.show_bar)
         self.bar.setValue(row.progress_pct)
 
 
@@ -214,6 +215,9 @@ class TodayView(QWidget):
         self.empty_label.setText(snap.empty_text)
         self.empty_label.setVisible(not snap.has_items)
 
+        visible_cats = {row.category for row in snap.rows}
+        for cat, card in self.row_widgets.items():
+            card.setVisible(cat in visible_cats)
         for idx, row in enumerate(snap.rows):
             card = self.row_widgets[row.category]
             card.apply(row)

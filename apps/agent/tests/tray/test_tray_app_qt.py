@@ -135,6 +135,7 @@ def test_f3_3_today_tab_switches_inline_inside_popup_and_retranslates(qapp, tmp_
     app.toggle_popup()
     assert app.popup.stack.currentWidget() is app.popup.overview_page
     overview_h = app.popup.sizeHint().height()
+    overview_y = app.popup.y()
 
     app.popup.view_buttons["today"].click()
     assert views == ["today"]
@@ -145,21 +146,22 @@ def test_f3_3_today_tab_switches_inline_inside_popup_and_retranslates(qapp, tmp_
     assert tv.title_label.text() == "Hôm nay em đã dùng gì"
     assert tv.summary_label.text() == "Đã dùng 52 / 90 phút hôm nay"
     assert tv.total_bar.value() == 58
-    assert len(tv.row_widgets) == 6
+    assert tv.row_widgets["adult"].isHidden()
     assert "study.example, winword.exe" in tv.row_widgets["education"].subjects_label.text()
-    assert tv.row_widgets["games"].usage_label.text() == "30 / 45 phút (còn 15 phút)"
+    assert tv.row_widgets["games"].usage_label.text() == "30 phút · còn 15 phút"
 
     app.switch("en")
     assert app.popup.isVisible()
     assert app.popup.stack.currentWidget() is tv
     assert tv.title_label.text() == "What I used today"
     assert tv.back_btn.text().endswith("Back")
-    assert tv.row_widgets["games"].usage_label.text() == "30 / 45 min (15 min left)"
+    assert tv.row_widgets["games"].usage_label.text() == "30 min · 15 min left"
 
     tv.back_btn.click()
     assert app.popup.isVisible()
     assert app.popup.stack.currentWidget() is app.popup.overview_page
     assert app.popup.sizeHint().height() == overview_h
+    assert app.popup.y() == overview_y
 
     app.popup.hide()
     app.actions["today"].trigger()

@@ -77,12 +77,16 @@
   "dash.confirm.lock": "Lock {name}'s computer now?",
   "common.loading": "Loading…",
   "common.back": "Back",
-  "today.empty": "No usage recorded yet today.",
+  "today.empty": "Usage summary is not available yet.",
   "today.minutes": {
     "one": "{count} minute",
     "other": "{count} minutes"
   },
-  "today.used_of_budget": "{used} / {limit} min ({left} min left)",
+  "today.budget_left": {
+    "one": "{count} min left",
+    "other": "{count} min left"
+  },
+  "today.used_and_left": "{used} min · {left} min left",
   "today.note.great_study": "Great job!",
   "service.display_name": "OGK – Computer-time management support (publicly visible)",
   "service.description": "Applies the rules set by the parents. The tray icon is always visible. See C:\\ProgramData\\OGK\\README.txt"
