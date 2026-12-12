@@ -4,7 +4,7 @@
 >
 > Các dòng đánh dấu *(T-084, đề xuất)* mô tả dữ liệu chỉ tồn tại sau khi thiết kế nhiều hồ sơ trong `docs/specs/T-084.md` được duyệt và triển khai.
 >
-> Cơ sở: Nghị định 13/2023/NĐ-CP về bảo vệ dữ liệu cá nhân — dữ liệu của trẻ em được xử lý khi có sự đồng ý của cha mẹ/người giám hộ (ghi nhận tại bước ghép đôi thiết bị). Dữ liệu chỉ nằm trên máy chủ do gia đình/nhà trường vận hành; **không gửi cho bất kỳ bên thứ ba nào**. Dữ liệu tài khoản của chính phụ huynh (email, tên hiển thị, hash mật khẩu, ngôn ngữ) được xử lý để cung cấp tài khoản mà phụ huynh tự đăng ký, với sự đồng ý của họ khi tạo tài khoản; tổ chức vận hành máy chủ (ví dụ nhà trường) chịu trách nhiệm về dữ liệu trên máy chủ đó.
+> Cơ sở: Nghị định 13/2023/NĐ-CP về bảo vệ dữ liệu cá nhân — dữ liệu của trẻ em được xử lý khi có sự đồng ý của cha mẹ/người giám hộ (ghi nhận tại bước ghép đôi thiết bị). Dữ liệu chỉ nằm trên máy chủ do gia đình/nhà trường vận hành; **không gửi cho bất kỳ bên thứ ba nào**. Dữ liệu tài khoản của chính phụ huynh (email, tên hiển thị, hash mật khẩu, ngôn ngữ) được xử lý để cung cấp tài khoản mà phụ huynh tự đăng ký, với sự đồng ý của họ khi tạo tài khoản; tổ chức hoặc công ty vận hành máy chủ chịu trách nhiệm về dữ liệu trên máy chủ đó.
 
 ## 1. Sự kiện sử dụng (bảng `usage_event`)
 

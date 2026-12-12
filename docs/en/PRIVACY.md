@@ -1,11 +1,11 @@
-<!-- source: PRIVACY.md sha256: 047ad5ad2519a5ebfc4c9a8658ded1868568f8d4244920895edddc8a94e2d2a2 — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: 02620d81e2228dc0d1e0ecc6d07603a65868b21c8d29d3dbd3e3d2659d7189c3 — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
 >
 > Rows tagged *(T-084, proposed)* describe data that exists only after the multi-profile design of `docs/specs/T-084.md` is approved and implemented.
 >
-> Basis: Decree 13/2023/NĐ-CP on personal data protection — children's data is processed with the consent of the parent/guardian (recorded at the device pairing step). Data lives only on a server operated by the family/school; **it is never sent to any third party**. The parent's own account data (email, display name, password hash, language) is processed to provide the account the parent registered for, with their consent when they create it; the organization that operates the server (for example a school) is responsible for the data on that server.
+> Basis: Decree 13/2023/NĐ-CP on personal data protection — children's data is processed with the consent of the parent/guardian (recorded at the device pairing step). Data lives only on a server operated by the family/school; **it is never sent to any third party**. The parent's own account data (email, display name, password hash, language) is processed to provide the account the parent registered for, with their consent when they create it; the organization or company that operates the server is responsible for the data on that server.
 
 ## 1. Usage events (table `usage_event`)
 
