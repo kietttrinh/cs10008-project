@@ -1,4 +1,4 @@
-<!-- source: PRIVACY.md sha256: 02620d81e2228dc0d1e0ecc6d07603a65868b21c8d29d3dbd3e3d2659d7189c3 — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: 4bf9dbc9c5a80ce3d31301fae26b18ba5acab9364f0a5df57d1642f268e6ee23 — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
@@ -37,6 +37,7 @@
 | Device public key | Device authentication | Public by nature | Until the device is removed | Not displayed |
 | Refresh token hash | Device session | SHA-256 | 30 days | Nobody |
 | Pairing code hash (`enroll_code`) | Pair a new device with the right child, or add another child to a paired PC | SHA-256 (the code itself is not stored) | Valid 10 minutes, single use; deleted with the child | Nobody |
+| Password reset token (`password_reset`: token hash, creation, expiry, use times) | Let the parent reset their password through an emailed link (T-085) | SHA-256 only (the link itself is not stored on the server) | Expires after 5 minutes, single use; deleted at the latest 1 day after expiry | Nobody |
 | *(T-084, proposed)* Device owner (`device.parent_id`) | A PC belongs to the parent who paired it, so removing one child never removes the PC or a sibling's data | Internal account id | Until the device or the account is removed | Not displayed |
 | *(T-084, proposed)* Link between a device and a child (`device_profile`: `device_id`, `child_id`, `created_at`) | Several children can use one PC and one child can use several PCs; checks that an event or command names a child that really uses that PC. **Contains no Windows account name or SID** | Internal ids only | Until the child, the device or the link is removed | Parent |
 | *(T-084, proposed)* Child targeted by a command (`command.child_id`) | A lock, extra-time or purge command acts on one child only (part of the signed command) | Internal id | Same as the command | Not displayed |
@@ -46,6 +47,8 @@ The `ogk_lang` cookie (`vi`/`en`, 1 year) only stores the language choice on the
 The `__Host-ogk_pre` cookie (a random value, 1 hour) is only used against CSRF on the registration page and is deleted once registration succeeds; the session cookie (`HttpOnly; Secure; SameSite=Lax`, 12 hours) only holds a random session id. No cookie is used for tracking.
 
 There is no self-service account deletion yet (T-085): an account and its data are kept until the server operator deletes them. The server's technical logs contain no email, password, display name or `subject` (the `redact_pii` filter) and are kept according to the operator's log rotation.
+
+When a parent asks for a password reset (T-085), their email address and the reset link go through the operator's own SMTP server (no external mail service); the email contains no child data.
 
 ## 3. Child requests (table `child_request`)
 

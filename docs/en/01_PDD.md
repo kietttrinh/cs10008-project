@@ -1,4 +1,4 @@
-<!-- source: docs/01_PDD.md sha256: 8c13f4d032b8520b6fb960bc020fa7d297f4947cd14906f58c3568fa1dd9e3d7 — update this file whenever the source changes -->
+<!-- source: docs/01_PDD.md sha256: f60a6c7bdd4ecb493e8e647116bea5a0f49a2658a3efd4fa1b216a24e54a0ceb — update this file whenever the source changes -->
 # 01 — Product Design Document (PDD)
 
 **Product:** OGK (Oversight-Guided Kids) — an application that helps manage children's computer use
@@ -136,7 +136,7 @@ Details in [`04_SECURITY_CIA.md`](04_SECURITY_CIA.md). Summary of minimum requir
 
 | Area | Requirement |
 |----------|---------|
-| Parent authentication | Self-registration with email + password (open; the organization running the server can close it; T-085); Argon2id; password ≥ 10 characters; 15-minute lockout after 5 failures; per-IP rate limit; TOTP (bonus) |
+| Parent authentication | Self-registration with email + password (open; the organization running the server can close it; T-085); password reset through an emailed link (5 minutes, single use; T-085); Argon2id; password ≥ 10 characters; 15-minute lockout after 5 failures; per-IP rate limit; TOTP (bonus) |
 | Session | Cookie `HttpOnly; Secure; SameSite=Lax`; 12 h lifetime; logout destroys the session server-side; CSRF for every write request |
 | Transport | TLS 1.2+ (1.3 recommended); the agent **pins the server's SPKI**, mismatch → reject |
 | Device identity | 15-minute access token + rotating refresh token; bound to `device_id`; revocation list |

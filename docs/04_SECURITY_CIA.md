@@ -61,6 +61,8 @@ Mỗi mũi tên đi qua ranh giới = phải có xác thực + kiểm tra đầu
 | I | XSS trên dashboard | Kẻ chèn tên miền độc vào `subject` | C, I | Jinja2 autoescape; CSP `default-src 'self'`; `subject` chỉ cho ký tự hợp lệ tên miền | Gửi subject `<script>` → 422 |
 | **D**enial of service | Spam API | Bất kỳ ai | A | Rate-limit token bucket theo IP và theo device; giới hạn body 256 KB; phân trang | `hey`/`locust` 1 000 rps |
 | D | Tạo tài khoản hàng loạt qua đăng ký mở | Bất kỳ ai | A | Bucket đăng ký 10/phút/IP, giới hạn body 256 KB, `OGK_REGISTRATION=closed` (T-085) | Script → 429 |
+| S | Chiếm tài khoản qua quên mật khẩu: đoán token, hoặc giả header `Host` để link trỏ về trang của kẻ gian | Bất kỳ ai | C, I | Token 256 bit chỉ lưu SHA-256, hạn 5 phút, dùng một lần; link chỉ dựng từ `OGK_PUBLIC_ORIGIN`; hủy mọi phiên khi đổi mật khẩu (T-085) | Token sai hoặc hết hạn → 400; `Host` giả → link vẫn về đúng origin |
+| D | Spam hộp thư phụ huynh bằng yêu cầu quên mật khẩu | Bất kỳ ai | A | Mỗi tài khoản 1 mail/phút và 5 mail/ngày; 5 yêu cầu/phút/IP (T-085) | Script → không quá 5 mail/ngày |
 | D | Agent làm mất mạng của trẻ khi DnsGuard lỗi | — (lỗi phần mềm) | A | Supervisor restart < 5 s; installer khôi phục DNS khi gỡ | Kill module → Internet trở lại < 5 s |
 | D | Server sập → trẻ bị khóa mãi | — | A | Chế độ Degraded-safe sau 7 ngày (PDD §7) | Giả lập offline 8 ngày |
 | **E**levation of privilege | Trẻ có quyền Admin | Thiết lập sai | toàn bộ | Installer kiểm tra: tài khoản trẻ **không** thuộc Administrators, cảnh báo phụ huynh | — |
@@ -131,7 +133,7 @@ Khi email không tồn tại vẫn chạy `ph.verify` với một hash giả →
 ### 5.2 Khóa tạm và rate limit
 
 - Theo **tài khoản**: `failed_logins ≥ 5` → `locked_until = now + 15 phút` → 423 Locked.
-- Theo **IP**: token bucket 10 request/phút cho `/auth/*`, 60/phút cho API phụ huynh; `/enroll` 5/phút; `/token/refresh` 60/phút (đủ cho ~40 máy sau một NAT refresh cùng lúc; với cả hai, giới hạn được kiểm tra trước khi đọc body, và 429 ở refresh nghĩa là token chưa bị xoay). `/auth/register` có bucket riêng cũng 10/phút, tách khỏi đăng nhập (cho 10 lần liên tiếp, sau đó mỗi 6 s thêm một lần; T-085).
+- Theo **IP**: token bucket 10 request/phút cho `/auth/*`, 60/phút cho API phụ huynh; `/enroll` 5/phút; `/token/refresh` 60/phút (đủ cho ~40 máy sau một NAT refresh cùng lúc; với cả hai, giới hạn được kiểm tra trước khi đọc body, và 429 ở refresh nghĩa là token chưa bị xoay). `/auth/register` có bucket riêng cũng 10/phút, tách khỏi đăng nhập (cho 10 lần liên tiếp, sau đó mỗi 6 s thêm một lần; T-085). Quên mật khẩu: `request` 5/phút/IP và mỗi tài khoản tối đa 1 mail/phút, 5 mail/ngày; `confirm` 10/phút/IP (T-085).
 - Theo **thiết bị**: heartbeat 2/phút, events 10/phút.
 - Lưu ý sau reverse proxy: IP thật lấy từ `X-Forwarded-For` **chỉ khi** request đến từ Caddy (127.0.0.1) — nếu không, kẻ tấn công tự đặt header để né rate limit. Nếu proxy thật không nằm trong `OGK_TRUSTED_PROXIES` thì mọi client dùng chung một bucket: `X-Forwarded-For` đầu tiên đến từ peer không tin cậy được ghi một WARNING `forwarded_for_untrusted_peer` (T-085).
 
@@ -238,6 +240,7 @@ Named pipe tạo với security descriptor: SYSTEM full, `INTERACTIVE` chỉ rea
 - [ ] Không log token, mật khẩu, email, `subject` ở mức INFO.
 - [ ] Mọi Pydantic model đầu vào `extra="forbid"`, có giới hạn độ dài.
 - [ ] Mọi tên hiển thị cho trẻ thấy đều qua `validate_display_name` (T-085).
+- [ ] Link gửi qua email chỉ dựng từ `OGK_PUBLIC_ORIGIN`, không bao giờ từ header `Host` (T-085).
 - [ ] Không `verify=False`, không `ssl._create_unverified_context`.
 - [ ] Không so sánh bí mật bằng `==` (dùng `hmac.compare_digest`).
 - [ ] Không `random` cho bí mật (dùng `secrets`).

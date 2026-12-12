@@ -135,7 +135,7 @@ Chi tiết ở [`04_SECURITY_CIA.md`](04_SECURITY_CIA.md). Tóm tắt yêu cầu
 
 | Hạng mục | Yêu cầu |
 |----------|---------|
-| Xác thực phụ huynh | Phụ huynh tự đăng ký bằng email + mật khẩu (đăng ký mở, tổ chức vận hành server có thể đóng; T-085); Argon2id; mật khẩu ≥ 10 ký tự; khóa 15 phút sau 5 lần sai; rate-limit theo IP; TOTP (điểm cộng) |
+| Xác thực phụ huynh | Phụ huynh tự đăng ký bằng email + mật khẩu (đăng ký mở, tổ chức vận hành server có thể đóng; T-085); quên mật khẩu thì đặt lại qua link gửi email (5 phút, dùng một lần; T-085); Argon2id; mật khẩu ≥ 10 ký tự; khóa 15 phút sau 5 lần sai; rate-limit theo IP; TOTP (điểm cộng) |
 | Phiên | Cookie `HttpOnly; Secure; SameSite=Lax`; hạn 12 h; logout hủy phiên server-side; CSRF cho mọi request ghi |
 | Kênh truyền | TLS 1.2+ (khuyến nghị 1.3); agent **ghim SPKI** của server, sai → từ chối |
 | Định danh thiết bị | Access token 15 phút + refresh token xoay vòng; gắn `device_id`; danh sách thu hồi |

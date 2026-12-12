@@ -36,6 +36,7 @@
 | Public key thiết bị | Xác thực thiết bị | Công khai theo bản chất | Đến khi gỡ thiết bị | Không hiển thị |
 | Băm refresh token | Phiên thiết bị | SHA-256 | 30 ngày | Không ai |
 | Băm mã ghép đôi (`enroll_code`) | Ghép đôi máy mới với đúng trẻ, hoặc thêm một trẻ khác vào máy đã ghép đôi | SHA-256 (không lưu mã gốc) | Hiệu lực 10 phút, dùng 1 lần; xóa cùng trẻ | Không ai |
+| Mã đặt lại mật khẩu (`password_reset`: băm token, thời điểm tạo, hết hạn, đã dùng) | Cho phụ huynh tự đặt lại mật khẩu qua link gửi email (T-085) | Chỉ lưu SHA-256 (link không được lưu ở server) | Hết hạn sau 5 phút, dùng một lần; xóa chậm nhất 1 ngày sau khi hết hạn | Không ai |
 | *(T-084, đề xuất)* Chủ sở hữu thiết bị (`device.parent_id`) | Máy thuộc về phụ huynh đã ghép đôi nó, nên xóa một trẻ không bao giờ xóa máy hay dữ liệu của anh/chị/em | Id tài khoản nội bộ | Đến khi gỡ thiết bị hoặc xóa tài khoản | Không hiển thị |
 | *(T-084, đề xuất)* Liên kết giữa thiết bị và trẻ (`device_profile`: `device_id`, `child_id`, `created_at`) | Nhiều trẻ có thể dùng chung một máy và một trẻ có thể dùng nhiều máy; kiểm tra sự kiện hoặc lệnh nêu đúng trẻ thật sự dùng máy đó. **Không chứa tên tài khoản Windows hay SID** | Chỉ có id nội bộ | Đến khi xóa trẻ, thiết bị hoặc liên kết | Phụ huynh |
 | *(T-084, đề xuất)* Trẻ được lệnh nhắm tới (`command.child_id`) | Lệnh khóa, thêm giờ hoặc xóa dữ liệu chỉ tác động lên một trẻ (là một phần của lệnh đã ký) | Id nội bộ | Như lệnh | Không hiển thị |
@@ -45,6 +46,8 @@ Cookie `ogk_lang` (`vi`/`en`, 1 năm) chỉ lưu lựa chọn ngôn ngữ ở tr
 Cookie `__Host-ogk_pre` (giá trị ngẫu nhiên, 1 giờ) chỉ dùng chống CSRF trên trang đăng ký và bị xóa khi đăng ký xong; cookie phiên (`HttpOnly; Secure; SameSite=Lax`, 12 giờ) chỉ chứa một mã phiên ngẫu nhiên. Không cookie nào dùng để theo dõi.
 
 Chưa có chức năng tự xóa tài khoản (T-085): tài khoản và dữ liệu đi kèm được giữ đến khi bên vận hành máy chủ xóa. Log kỹ thuật của máy chủ không chứa email, mật khẩu, tên hiển thị hay `subject` (bộ lọc `redact_pii`) và được giữ theo cấu hình xoay vòng log của bên vận hành.
+
+Khi phụ huynh yêu cầu đặt lại mật khẩu (T-085), địa chỉ email của họ và link đặt lại được gửi qua máy chủ SMTP của chính bên vận hành (không dùng dịch vụ gửi mail bên ngoài); email không chứa dữ liệu của trẻ.
 
 ## 3. Yêu cầu của trẻ (bảng `child_request`)
 

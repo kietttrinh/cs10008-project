@@ -1,4 +1,4 @@
-<!-- source: docs/06_TEST_PLAN.md sha256: 0a6a9c71814f9c08f3612f0e76d106009d063548564ec0649cfcb0abd101c692 — update this file whenever the source changes -->
+<!-- source: docs/06_TEST_PLAN.md sha256: f464a03310c16a3f20fe0195db2b07c7ccfff818305a7798e6e7940d5ad423ba — update this file whenever the source changes -->
 # 06 — Test plan and demo script
 
 ## 1. Test pyramid
@@ -100,6 +100,7 @@ print(f"Block rate: {ok}/{total_block} = {ok / total_block:.0%}; false positives
 | S11 | DB leak | Open `ogk.db` with sqlite3 | Email/name/hostname are ciphertext |
 | S12 | Dodging the rate limit with a header | Send a fake `X-Forwarded-For` directly to Uvicorn | Uvicorn only listens on 127.0.0.1 → unreachable; through Caddy the header is overwritten |
 | S13 | Registration abuse | Script: 20 registrations from one IP; register an existing email; register the name "OGK" or U+200B; POST without the pre-session cookie or from another origin | 11th attempt → 429; existing email → 409 `registration_failed`; bad name → 422; no cookie or foreign origin → 403 |
+| S14 | Password-reset abuse | Request a reset for an email with and without an account; reuse a token; use a token after 6 minutes; send a forged `Host`; 20 requests for one account | Same 202 for both; used or expired token → 400; the link always uses `OGK_PUBLIC_ORIGIN`; at most 5 mails per day |
 
 ## 5. Performance and resource measurement
 
