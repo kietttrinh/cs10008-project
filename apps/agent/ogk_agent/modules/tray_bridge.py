@@ -57,7 +57,7 @@ class BridgeTimings:
     status_sec: float = 5.0  # an unchanged status is repeated this often
     flush_sec: float = 0.5  # at stop, how long queued messages may still leave
     silent_sec: float = 15.0  # time an unlocked tray may stay silent before the gate closes (NT1)
-    query_sec: float = 1.0  # minimum time between usage replies on one connection
+    query_sec: float = 5.0  # minimum time between usage replies on one connection (the status cadence)
 
 
 class TrayBridge(Module):
@@ -187,8 +187,9 @@ class TrayBridge(Module):
             link,
             hello_timeout_sec=self._timings.hello_sec,
             on_adopted=self._on_adopted,
-            today_report=self._today.report_now,
+            answer_today=self._today.answer,
             query_min_interval_sec=self._timings.query_sec,
+            clock=self.ctx.clock,
         )
         task = asyncio.create_task(conversation.run(), name="ogk-pipe-client")
         self._conversations.add(task)

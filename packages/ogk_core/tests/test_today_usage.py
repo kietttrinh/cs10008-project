@@ -112,8 +112,8 @@ def test_f3_3_ledger_cardinality_cap_in_the_class() -> None:
     snap = usage.snapshot()
     keys = [(s, c) for c, subjects in snap.items() for s in subjects]
     assert len(keys) <= MAX_KEYS
-    assert snap["games"]["prog0.exe"] == 1.5  # the first 99 keep their own row
-    assert (SUBJECT_OTHER, "") in keys
+    assert snap["games"]["prog0.exe"] == 1.5  # the first 80 keep their own row
+    assert (SUBJECT_OTHER, "games") in keys  # the rest is folded into "other" of the SAME category
     assert sum(sum(s.values()) for s in snap.values()) == pytest.approx(10_000 * 1.5, abs=0.01 * 100)
 
 
@@ -159,15 +159,16 @@ def test_f3_3_restore_drops_bad_entries_and_clamps_values() -> None:
     assert usage.snapshot() == {"games": {"minecraft.exe": 86400.0}, "": {"unknown": 7.0}}
 
 
-def test_f3_3_restore_keeps_at_most_100_keys_with_the_overflow_slot() -> None:
+def test_f3_3_restore_keeps_at_most_100_keys_and_folds_the_surplus() -> None:
     raw = {"games": {f"p{i}.exe": 1 for i in range(500)}}
     raw[""] = {SUBJECT_OTHER: 9}
     usage = TodayUsage()
     usage.restore(raw)
     snap = usage.snapshot()
     keys = [(s, c) for c, subjects in snap.items() for s in subjects]
-    assert len(keys) == MAX_KEYS
+    assert len(keys) <= MAX_KEYS
     assert snap[""][SUBJECT_OTHER] == 9.0
+    assert sum(sum(subjects.values()) for subjects in snap.values()) == 509  # nothing is lost
 
 
 def test_f3_3_restore_never_raises_on_hostile_input() -> None:
@@ -236,7 +237,8 @@ def test_f3_3_residual_row_is_skipped_when_total_is_unknown() -> None:
     usage.charge("a.exe", "games", 10.9)
     usage.charge("x.exe", None, 4.9)
     rows = usage.rows({}, None)
-    assert rows == [UsageRow("a.exe", "games", 10), UsageRow("unknown", "", 4)]
+    assert sum(row.seconds for row in rows) == 15  # the whole seconds 10.9 + 4.9 add up to
+    assert {row.subject for row in rows} == {"a.exe", "unknown"}
 
 
 def test_f3_3_zero_rows_are_omitted_and_order_is_stable() -> None:
@@ -326,7 +328,7 @@ def test_f3_3_report_fits_frame_worst_case() -> None:
     assert len(ipc.frame(report)) <= ipc.MAX_FRAME
     sums = _sums(rows)
     assert {c: sums[c] for c in categories} == limited
-    assert sums[""] == 199  # the 100th key overflowed into ("other", "")
+    assert sum(sums.values()) == sum(limited.values())  # the folded programs are still counted
 
 
 # ---------------------------------------------------------------- property
@@ -377,3 +379,33 @@ def test_f3_3_more_limited_categories_than_rows_keeps_every_second_but_merges_th
     assert len(rows) <= 50
     assert sum(row.seconds for row in rows) == 600
     assert sum(row.seconds for row in rows if row.category == "cat00") == 10
+
+
+def test_f3_3_overflow_keeps_its_category_so_no_other_usage_is_erased() -> None:
+    """A full ledger folds a new program into "other" OF ITS OWN CATEGORY, so each second is reconciled once."""
+    usage = TodayUsage()
+    for n in range(98):
+        usage.charge(f"game{n}.exe", "games", 1.0)
+    usage.charge("notes.exe", "education", 5.0)
+    usage.charge("newgame.exe", "games", 10.0)  # no room for a new program: lands in ("other", "games")
+    rows = usage.rows({"games": 108}, 113)
+    assert sum(row.seconds for row in rows) == 113
+    assert sum(row.seconds for row in rows if row.category == "games") == 108
+    assert sum(row.seconds for row in rows if row.category != "games") == 5  # notes.exe is not erased
+
+
+def test_f3_3_overflow_never_exceeds_the_key_limit_even_with_many_categories() -> None:
+    usage = TodayUsage()
+    for n in range(500):
+        usage.charge(f"p{n}.exe", f"cat{n % 40:02d}", 1.0)
+    assert sum(len(subjects) for subjects in usage.snapshot().values()) <= MAX_KEYS
+    assert sum(sum(v.values()) for v in usage.snapshot().values()) == 500
+
+
+def test_f3_3_unknown_total_keeps_whole_seconds_that_fractions_add_up_to() -> None:
+    """With no known meter total (a corrupt start) two rows of 0.75 s are still one second, not an empty report."""
+    usage = TodayUsage()
+    usage.charge("a.exe", "games", 0.75)
+    usage.charge("b.exe", "education", 0.75)
+    rows = usage.rows({}, None)
+    assert sum(row.seconds for row in rows) == 1

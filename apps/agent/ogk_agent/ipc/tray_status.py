@@ -87,10 +87,17 @@ class TodayFeed:
             log.warning("pipe_today_failed")
             return None
 
-    def report_now(self) -> ipc.TodayReport | None:
-        """Build a query reply without changing when the next update is due."""
+    def answer(self, offer: Callable[[ipc.TodayReport], bool]) -> bool:
+        """Build a report for a query and hand it to `offer` (the asking link only, never a broadcast).
+
+        A reply that was queued counts as sent: the tray now shows these rows, so the periodic update must
+        compare with them. Otherwise a tray corrected by a reply could be left on a report that is stale.
+        """
         snapshot = self._read()
-        return snapshot[1] if snapshot is not None else None
+        if snapshot is None or not offer(snapshot[1]):
+            return False
+        self._sent = snapshot[0], self._clock.monotonic()
+        return True
 
     def push(self, *, force: bool = False) -> None:
         """Remember accepted updates so the next tick can retry a rejected one."""

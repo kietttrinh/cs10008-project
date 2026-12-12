@@ -9,6 +9,7 @@ Owner: SV-Client · Task: T-090
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -60,6 +61,12 @@ class Runtime:
         self.locks.append(event)
 
     async def boot(self) -> screen_time.ScreenTimeMeter:
+        module = self.build()
+        await module.start()
+        return module
+
+    def build(self) -> screen_time.ScreenTimeMeter:
+        """Construct the meter without starting it, so it has not loaded the state file yet."""
         module = screen_time.ScreenTimeMeter(
             self.bus,
             self.ctx,
@@ -72,7 +79,6 @@ class Runtime:
             tick_interval_sec=3600,
         )
         self.modules.append(module)
-        await module.start()
         return module
 
     async def activate(self, quota: int = 60, *, tz: str = "UTC", budgets: dict[str, int | None] | None = None) -> None:
@@ -356,3 +362,15 @@ async def test_nt5_a_failing_ledger_never_stops_the_budget_charge(
     monkeypatch.setattr(module._usage, "charge", broken)
     await runtime.use("minecraft.exe", "games", 3)
     assert module.budget_usage() == {"games": 3}
+
+
+async def test_nt2_purge_before_the_meter_has_restored_its_state_changes_nothing_on_disk(runtime: Runtime) -> None:
+    """A meter that never loaded the file holds default counters; saving them would erase the real ones."""
+    now = runtime.clock.wall()
+    saved = AgentState(1, now, now.date(), 3000, {"games": 1200}, 3000.0, parent_lock_by="Mom")
+    runtime.store.save(replace(saved, usage_by_subject={"games": {"minecraft.exe": 5.0}}))
+    before = runtime.state_path.read_text(encoding="utf-8")
+    module = runtime.build()  # never started
+    with pytest.raises(OSError, match="ledger_not_restored"):
+        module.clear_usage()
+    assert runtime.state_path.read_text(encoding="utf-8") == before

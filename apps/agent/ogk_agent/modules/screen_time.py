@@ -120,6 +120,7 @@ class ScreenTimeMeter(Module):
         self._budgets = CategoryBudgets()
         self._usage = TodayUsage()  # display-only: no decision, status file or log ever reads it
         self._loaded_corrupt = False  # True: `used` is a "quota spent" marker, not real use
+        self._restored = False  # True once `_restore` has loaded the state file
         self._mono_since_reset = 0.0
         self._last_mono = self._last_save = self._last_status = self.ctx.clock.monotonic()
         self._extra_minutes = 0
@@ -193,6 +194,7 @@ class ScreenTimeMeter(Module):
         self._budgets = CategoryBudgets(limits)
         self._budgets.restore(used)
         self._restore_usage(state, loaded.corrupt)
+        self._restored = True
 
     def _restore_usage(self, state: AgentState | None, corrupt: bool) -> None:
         """Load the per-program ledger of the saved day; a corrupt or missing file gives an empty one."""
@@ -557,6 +559,9 @@ class ScreenTimeMeter(Module):
         Clearing history must not grant free time. The cleared ledger is saved at once, and if that save
         fails this raises, so the signed purge command is not acknowledged while the old ledger is on disk.
         """
+        if not self._restored:
+            # Default counters would overwrite the real ones on disk and hand out free time.
+            raise OSError("ledger_not_restored")
         self._usage.clear()
         if not self._try_save():
             raise OSError("ledger_save_failed")

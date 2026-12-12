@@ -411,7 +411,9 @@ def test_f3_3_full_ledger_stays_under_64_kib(tmp_path: Path) -> None:
     assert path.stat().st_size < 64 * 1024
     loaded = StateStore(path).load()
     assert loaded.state is not None
-    assert sum(len(v) for v in loaded.state.usage_by_subject.values()) == 99  # 99 ordinary keys + room for overflow
+    assert (
+        sum(len(v) for v in loaded.state.usage_by_subject.values()) == 81
+    )  # 80 programs + the "other" key of their category
 
 
 MALFORMED_LEDGERS = [

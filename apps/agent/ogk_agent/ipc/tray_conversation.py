@@ -14,6 +14,7 @@ import asyncio
 from collections.abc import Callable
 
 import structlog
+from ogk_core.domain.clock import Clock
 from ogk_core.protocol import ipc
 
 from ogk_agent.ipc.pipe_server import FrameEnd
@@ -41,16 +42,18 @@ class TrayConversation:
         *,
         hello_timeout_sec: float,
         on_adopted: Callable[[], None],
-        today_report: Callable[[], ipc.TodayReport | None],
+        answer_today: Callable[[Callable[[ipc.TodayReport], bool]], bool],
         query_min_interval_sec: float,
+        clock: Clock,
     ) -> None:
         self._bus = bus
         self._presence = presence
         self._link = link
         self._hello_timeout = hello_timeout_sec
         self._on_adopted = on_adopted
-        self._today_report = today_report
+        self._answer_today = answer_today
         self._query_min_interval = query_min_interval_sec
+        self._clock = clock
         self._replied_at: float | None = None
         self._drops = 0
 
@@ -114,14 +117,14 @@ class TrayConversation:
         await self._bus.publish(event)
 
     def _reply_today(self) -> None:
-        clock = asyncio.get_running_loop().time
-        now = clock()
+        now = self._clock.monotonic()  # the injected clock, so tests move time without touching the event loop
         if self._replied_at is not None and now - self._replied_at < self._query_min_interval:
             return
-        report = self._today_report()
+        # Every attempt counts, even a failed one: a tray that keeps asking must not make the service rebuild
+        # (and log) the report each time.
+        self._replied_at = now
         # A reply belongs to this connection and must never be sent to a later owner.
-        if report is not None and self._link.offer(report):
-            self._replied_at = clock()
+        self._answer_today(self._link.offer)
 
     @staticmethod
     def _decode(frame: bytes | FrameEnd) -> ipc.TrayToService | None:

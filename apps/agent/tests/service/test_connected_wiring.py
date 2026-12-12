@@ -303,6 +303,30 @@ async def test_nt2_purge_clears_ledger_keeps_counters(production: Path, monkeypa
         assert str(purge.body["cmd_id"]) in (production / "seen_commands.json").read_text(encoding="utf-8")
 
 
+async def test_nt2_purge_is_not_acknowledged_when_the_ledger_cannot_be_saved(
+    production: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If the cleared ledger cannot reach the disk the parent must be told the purge did not finish."""
+    clock = FakeClock(datetime.now(UTC))
+    monkeypatch.setattr(agent_module, "SystemClock", lambda: clock)
+    async with provisioned(production, monkeypatch, loopback=False) as rig, enforcing(rig):
+        channel = next(module for module in rig.agent.modules if isinstance(module, CommandChannel))
+        meter = next(module for module in rig.agent.modules if isinstance(module, ScreenTimeMeter))
+        await rig.agent.bus.publish(ForegroundChanged("game.exe", "games"))
+        await rig.agent.bus.publish(UserInput(0))
+        clock.advance(5)
+        await meter.tick_once()
+
+        def refuse(_store: StateStore, _state: object) -> None:
+            raise OSError("simulated: disk full")
+
+        purge = rig.state.issue_command(rig.device_id, "purge", None)
+        with monkeypatch.context() as patch:
+            patch.setattr(StateStore, "save", refuse)
+            await channel.handle_envelope(purge)
+        assert await ack_for(rig.state, purge) == ("rejected", "execution_failed")
+
+
 async def test_f4_2_heartbeat_command_is_executed_by_the_wired_agent(
     production: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -693,9 +693,7 @@ async def test_nt1_report_does_not_flood_the_queue(h: Harness, monkeypatch: pyte
     await h.bus.publish(QuotaWarning(1))
     assert await client.next_message() == report
     assert await client.next_message() == ipc.Warn(minutes_left=1)
-    loop = asyncio.get_running_loop()
-    real_time = loop.time
-    monkeypatch.setattr(loop, "time", lambda: real_time() + 1)
+    h.clock.advance(5)  # the next reply is allowed one status cadence after the previous one
     client.client_send_message(ipc.QueryView(view="today"))
     assert await client.next_message() == report
 
@@ -716,12 +714,14 @@ async def test_nt1_report_retries_after_a_failed_offer(h: Harness, monkeypatch: 
         return offer(link, message)
 
     monkeypatch.setattr(TrayLink, "offer", reject_first_report)
+    h.rows[:] = [UsageRow("game.exe", "games", 6)]  # a change is due; unchanged rows are not repeated
     h.clock.advance(5)
     await h.bridge.tick()
     assert len(rejected) == 1
     assert isinstance(await client.next_message(), ipc.StatusUpdate)
-    await h.bridge.tick()
-    assert await client.next_message() == rejected[0] == reply
+    await h.bridge.tick()  # the rejected report is still due, so the next tick sends it
+    assert await client.next_message() == rejected[0]
+    assert rejected[0].items[0].seconds == 6
 
 
 async def test_nt1_a_broken_today_provider_keeps_the_tray_connected(tmp_path: Path) -> None:
@@ -745,3 +745,45 @@ async def test_nt1_a_broken_today_provider_keeps_the_tray_connected(tmp_path: Pa
         assert h.gate.is_open
     finally:
         await h.bridge.stop()
+
+
+async def test_nt1_a_failing_report_build_is_throttled_like_a_reply(tmp_path: Path) -> None:
+    """A tray that keeps asking while the report cannot be built must not make the service retry every time."""
+    calls: list[int] = []
+
+    def broken() -> list[UsageRow]:
+        calls.append(1)
+        raise OSError("simulated")
+
+    h = Harness(tmp_path, today=broken)
+    await h.bridge.start()
+    try:
+        client = h.open_pipe()
+        assert await h.event() == TrayConnected(CHILD)
+        assert isinstance(await client.next_message(), ipc.StatusUpdate)
+        calls.clear()  # the forced attempt on adoption is not a query
+        for _ in range(10):
+            client.client_send_message(ipc.QueryView(view="today"))
+        client.client_send_message(ipc.InputActivity(idle_sec=0))
+        assert await h.event() == UserInput(0)
+        assert len(calls) == 1
+    finally:
+        await h.bridge.stop()
+
+
+async def test_nt5_a_query_reply_counts_as_sent_so_a_stale_tray_is_corrected(h: Harness) -> None:
+    """After a reply with fresh rows the feed must not believe the tray still shows the older rows."""
+    client = await h.tray()
+    h.rows[:] = [UsageRow("game.exe", "games", 1)]
+    h.clock.advance(5)
+    await h.bridge.tick()
+    assert isinstance(await client.next_message(), ipc.StatusUpdate)
+    assert (await client.next_message()).items[0].seconds == 1  # type: ignore[union-attr]
+    h.rows[:] = []  # a new day emptied the ledger
+    client.client_send_message(ipc.QueryView(view="today"))
+    assert await client.next_message() == ipc.TodayReport(items=[])
+    h.rows[:] = [UsageRow("game.exe", "games", 1)]  # the same program reaches one second again
+    h.clock.advance(5)
+    await h.bridge.tick()
+    assert isinstance(await client.next_message(), ipc.StatusUpdate)
+    assert (await client.next_message()).items[0].seconds == 1  # type: ignore[union-attr]

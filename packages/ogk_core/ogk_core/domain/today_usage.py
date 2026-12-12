@@ -18,9 +18,10 @@ and a per-program list in another. If the two disagreed, the child would (rightl
 and the rest adds up to the meter total.
 
 Why the number of keys is capped: a fake tray could announce 10 000 different program names. The ledger
-keeps at most `MAX_KEYS` (100) keys: 99 ordinary keys plus one reserved overflow key ("other", ""). A
-charge for a NEW program when 99 ordinary keys exist is added to the overflow key, so no seconds are lost.
-A real program literally named "other" folds into the same bucket, which is acceptable for a display.
+keeps at most `MAX_KEYS` (100) keys: up to 80 program keys, and the rest for one "other" key per category.
+A charge for a NEW program when 80 program keys exist is added to the "other" key of ITS OWN category, so no
+seconds are lost and each category still reconciles. A real program literally named "other" folds into the
+same bucket, which is acceptable for a display.
 
 Data kept: exe file name (never a path, title or URL), category code and seconds, nothing else (NT2).
 """
@@ -39,7 +40,7 @@ SUBJECT_UNKNOWN = "unknown"  # time counted while no foreground program or categ
 SUBJECT_OTHER = "other"  # bucket for overflow, shortfall and rows merged away by the report cap
 MAX_KEYS = 100  # distinct (subject, category) keys kept
 MAX_ITEMS = 50  # rows in one report
-_MAX_ORDINARY_KEYS = MAX_KEYS - 1  # the last slot is reserved for the overflow key
+_MAX_ORDINARY_KEYS = 80  # program keys; the other slots of MAX_KEYS hold the "other" keys of each category
 _MAX_SCAN = 2_000  # entries looked at while decoding, so a huge file cannot keep the service busy
 _SUBJECT = re.compile(r"[A-Za-z0-9._\- ]{1,253}")  # fullmatch, so a trailing newline is rejected
 _CATEGORY = re.compile(r"[a-z][a-z0-9_]{0,31}")
@@ -89,10 +90,27 @@ def _clean_seconds(raw: object) -> float | None:
     return max(0.0, min(value, float(MAX_RESTORE_SEC)))
 
 
-def _has_room(acc: Mapping[Key, float]) -> bool:
-    """True while another ordinary key may be added (the overflow key never counts against the limit)."""
-    ordinary = len(acc) - (1 if _OVERFLOW in acc else 0)
-    return ordinary < _MAX_ORDINARY_KEYS
+def _is_other(key: Key) -> bool:
+    return key[0] == SUBJECT_OTHER
+
+
+def _place(acc: Mapping[Key, float], key: Key) -> Key:
+    """Choose the key a charge is stored under, so the ledger never grows past `MAX_KEYS`.
+
+    A program that has no room is folded into `("other", <its own category>)`, never into another category:
+    the report reconciles each category on its own, so a second counted under the wrong category would be
+    erased or counted twice. If even the "other" keys are full (which needs 20 busy categories) the second
+    goes to the smallest existing "other" key, so no second is lost.
+    """
+    if key in acc:
+        return key
+    if not _is_other(key) and sum(1 for known in acc if not _is_other(known)) >= _MAX_ORDINARY_KEYS:
+        key = (SUBJECT_OTHER, key[1])
+        if key in acc:
+            return key
+    if len(acc) < MAX_KEYS:
+        return key
+    return min(known for known in acc if _is_other(known))
 
 
 def _collect(raw: object) -> dict[Key, float]:
@@ -116,9 +134,7 @@ def _add_restored(acc: dict[Key, float], category: str, raw_subject: object, raw
     value = _clean_seconds(raw_value)
     if value is None or value <= 0.0 or type(raw_subject) is not str or not _SUBJECT.fullmatch(raw_subject):
         return
-    key = (raw_subject.casefold(), category)
-    if key not in acc and key != _OVERFLOW and not _has_room(acc):
-        return
+    key = _place(acc, (raw_subject.casefold(), category))
     acc[key] = min(acc.get(key, 0.0) + value, float(MAX_RESTORE_SEC))
 
 
@@ -136,7 +152,7 @@ def clean_usage(raw: object) -> dict[str, dict[str, float]]:
     Why lenient: this data is display-only. A damaged ledger must never make the service treat the whole
     state file as corrupt, because that would start the child's day with the quota spent. Bad entries are
     dropped, values are clamped to 0..86 400, keys are re-validated and case-folded, and at most `MAX_KEYS`
-    keys are kept (99 ordinary keys plus the overflow key).
+    keys are kept (see `_place` for the layout).
     """
     try:
         return _nested(_collect(raw))
@@ -155,7 +171,7 @@ def _apportion(items: Mapping[Key, float], target: int | None) -> tuple[dict[Key
     """
     floors = {key: int(value) for key, value in items.items()}
     if target is None:
-        return floors, 0
+        target = int(math.fsum(items.values()))  # no outside total: the whole seconds the rows add up to
     floor_total = sum(floors.values())
     if target < floor_total:
         return _remove_from_smallest(floors, floor_total - target), 0
@@ -273,7 +289,7 @@ class TodayUsage:
         Like `CategoryBudgets.charge`, a delta that is not a finite number, is zero or negative, or is a
         bool is ignored, and one charge is clamped to `MAX_CHARGE_SEC`, so the two counters stay in step.
         With no category the subject becomes `unknown`: we cannot say which program the time belongs to.
-        A NEW key beyond the 99 ordinary keys goes to the overflow key ("other", "").
+        A NEW program beyond the 80 program keys goes to the "other" key of its category (see `_place`).
         """
         if isinstance(delta, bool) or not isinstance(delta, (int, float)):
             return
@@ -285,8 +301,7 @@ class TodayUsage:
             key = (SUBJECT_UNKNOWN, "")
         else:
             key = (_clean_subject(subject), clean_category)
-        if key not in self._acc and key != _OVERFLOW and not _has_room(self._acc):
-            key = _OVERFLOW
+        key = _place(self._acc, key)
         self._acc[key] = self._acc.get(key, 0.0) + min(seconds, MAX_CHARGE_SEC)
 
     def reset(self) -> None:
