@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from ogk_agent.ipc.tray_link import TrayLink
+from ogk_agent.ipc.tray_presence import TrayPresence
 from ogk_agent.modules.base import AgentContext
 from ogk_agent.modules.tray_bridge import BridgeTimings, TrayBridge
 from ogk_agent.platform.fake.clock import FakeClock
@@ -38,6 +40,7 @@ from ogk_agent.service.bus_messages import (
 from ogk_agent.service.event_bus import EventBus
 from ogk_agent.service.gate import EnforcementGate
 from ogk_core.domain.clock import TrustedTime
+from ogk_core.domain.today_usage import TodayUsage, UsageRow
 from ogk_core.protocol import ipc
 from structlog.testing import capture_logs
 
@@ -50,7 +53,10 @@ _FROM_TRAY = (TrayConnected, TrayLost, UserInput, ForegroundReported, ChildReque
 
 
 class Harness:
-    """A bus, an attached gate, a fake pipe and one bridge, with every tray event recorded."""
+    """A fake pipe and a bridge with every tray event recorded.
+
+    Owner: SV-Client · Task: T-090
+    """
 
     def __init__(self, tmp_path: Path, *, taken: bool = False, **options: Any) -> None:
         self.bus = EventBus()
@@ -66,9 +72,11 @@ class Harness:
             "budgets_left": {"games": 60},
             "policy_version": 7,
         }
+        self.rows: list[UsageRow] = []
         options.setdefault("timings", BridgeTimings(hello_sec=60.0, tick_sec=3600.0, status_sec=5.0))
         options.setdefault("send_lock_now", True)
         options.setdefault("status", lambda: dict(self.status))
+        options.setdefault("today", lambda: self.rows)
         ctx = AgentContext(self.clock, TrustedTime(self.clock), tmp_path)
         self.bridge = TrayBridge(self.bus, ctx, server=self.server, sessions=self.sessions, **options)
         self.events: asyncio.Queue[object] = asyncio.Queue()
@@ -87,10 +95,11 @@ class Harness:
         return client
 
     async def tray(self, session_id: int = CHILD) -> FakePipeConnection:
-        """An authenticated tray whose first status message has been read."""
+        """An authenticated tray whose first status and usage messages have been read."""
         client = self.open_pipe(session_id, session_id)
         assert await self.event() == TrayConnected(session_id)
         assert isinstance(await client.next_message(), ipc.StatusUpdate)
+        assert isinstance(await client.next_message(), ipc.TodayReport)
         return client
 
 
@@ -357,15 +366,17 @@ async def test_nt1_input_and_foreground_reports_reach_the_bus(h: Harness) -> Non
     assert await h.event() == ForegroundReported("game.exe")
 
 
-async def test_nt1_query_view_is_accepted_without_an_event_or_reply(h: Harness) -> None:
+@pytest.mark.parametrize("query", [ipc.QueryView(view="rules"), ipc.QueryView(view="changes")])
+async def test_nt1_query_view_is_accepted_without_an_event_or_reply(h: Harness, query: ipc.QueryView) -> None:
     client = await h.tray()
     with capture_logs() as logs:
-        client.client_send_message(ipc.QueryView(view="today"))
+        client.client_send_message(query)
         client.client_send_message(ipc.InputActivity(idle_sec=2))
         assert await h.event() == UserInput(2)
     assert logs == []
     assert h.events.empty()
-    assert client.delivered.empty()
+    await h.bus.publish(QuotaWarning(1))
+    assert await client.next_message() == ipc.Warn(minutes_left=1)
     assert not client.closed.is_set()
 
 
@@ -523,6 +534,7 @@ async def test_nt1_a_broken_status_provider_keeps_the_tray_connected(tmp_path: P
         with capture_logs() as logs:
             client = h.open_pipe()
             assert await h.event() == TrayConnected(CHILD)
+            assert await client.next_message() == ipc.TodayReport(items=[])
             await h.bus.publish(QuotaWarning(1))
             assert await client.next_message() == ipc.Warn(minutes_left=1)
         assert "pipe_status_failed" in [entry["event"] for entry in logs]
@@ -613,3 +625,123 @@ async def test_nt1_a_restarted_bridge_serves_again(h: Harness) -> None:
     await h.bridge.start()
     await h.tray()
     assert h.gate.is_open
+
+
+async def test_nt5_report_after_status_on_adoption(h: Harness) -> None:
+    usage = TodayUsage()
+    for index in range(100):
+        usage.charge(f"program{index}.exe", "games", 1)
+    h.rows[:] = usage.rows({"games": 100}, 100)
+    client = h.open_pipe()
+    assert await h.event() == TrayConnected(CHILD)
+    assert isinstance(await client.next_message(), ipc.StatusUpdate)
+    report = await client.next_message()
+    assert isinstance(report, ipc.TodayReport)
+    assert len(report.items) == 50
+    assert sum(item.seconds for item in report.items) == 100
+
+
+async def test_nt5_query_today_answered_on_asking_link(h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    client = await h.tray()
+    other = h.open_pipe()
+    other.client_send_message(ipc.QueryView(view="today"))
+    await closed(other)
+    assert other.delivered.empty()
+
+    def refuse_broadcast(_presence: TrayPresence, _message: ipc.ServiceToTray) -> bool:
+        raise AssertionError("A query reply must go straight to the asking link")
+
+    h.rows[:] = [UsageRow("game.exe", "games", 9)]
+    with monkeypatch.context() as patch:
+        patch.setattr(TrayPresence, "send", refuse_broadcast)
+        client.client_send_message(ipc.QueryView(view="today"))
+        assert await client.next_message() == ipc.TodayReport(
+            items=[ipc.TodayItem(subject="game.exe", category="games", seconds=9)]
+        )
+
+    # Losing the console leaves the old link connected until it reads again or the bridge ticks.
+    h.sessions.set_active(OTHER)
+    client.client_send_message(ipc.QueryView(view="today"))
+    await closed(client)
+    assert await h.event() == TrayLost()
+    assert client.delivered.empty()
+
+
+async def test_nt1_report_does_not_flood_the_queue(h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    client = await h.tray()
+    for seconds in range(1, 5):
+        h.clock.advance(1)
+        h.rows[:] = [UsageRow("game.exe", "games", seconds)]
+        await h.bridge.tick()
+    await h.bus.publish(QuotaWarning(1))
+    assert await client.next_message() == ipc.Warn(minutes_left=1)
+
+    h.clock.advance(1)
+    await h.bridge.tick()
+    assert isinstance(await client.next_message(), ipc.StatusUpdate)
+    report = await client.next_message()
+    assert isinstance(report, ipc.TodayReport)
+    assert report.items[0].seconds == 4
+
+    h.clock.advance(5)
+    await h.bridge.tick()
+    assert isinstance(await client.next_message(), ipc.StatusUpdate)
+    for _ in range(3):
+        client.client_send_message(ipc.QueryView(view="today"))
+    client.client_send_message(ipc.InputActivity(idle_sec=0))
+    assert await h.event() == UserInput(0)
+    await h.bus.publish(QuotaWarning(1))
+    assert await client.next_message() == report
+    assert await client.next_message() == ipc.Warn(minutes_left=1)
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    monkeypatch.setattr(loop, "time", lambda: real_time() + 1)
+    client.client_send_message(ipc.QueryView(view="today"))
+    assert await client.next_message() == report
+
+
+async def test_nt1_report_retries_after_a_failed_offer(h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    client = await h.tray()
+    h.rows[:] = [UsageRow("game.exe", "games", 5)]
+    client.client_send_message(ipc.QueryView(view="today"))
+    reply = await client.next_message()
+    assert isinstance(reply, ipc.TodayReport)
+    offer = TrayLink.offer
+    rejected: list[ipc.TodayReport] = []
+
+    def reject_first_report(link: TrayLink, message: ipc.ServiceToTray) -> bool:
+        if isinstance(message, ipc.TodayReport) and not rejected:
+            rejected.append(message)
+            return False
+        return offer(link, message)
+
+    monkeypatch.setattr(TrayLink, "offer", reject_first_report)
+    h.clock.advance(5)
+    await h.bridge.tick()
+    assert len(rejected) == 1
+    assert isinstance(await client.next_message(), ipc.StatusUpdate)
+    await h.bridge.tick()
+    assert await client.next_message() == rejected[0] == reply
+
+
+async def test_nt1_a_broken_today_provider_keeps_the_tray_connected(tmp_path: Path) -> None:
+    def broken() -> list[UsageRow]:
+        raise OSError("game.exe")
+
+    h = Harness(tmp_path, today=broken)
+    await h.bridge.start()
+    try:
+        with capture_logs() as logs:
+            client = h.open_pipe()
+            assert await h.event() == TrayConnected(CHILD)
+            assert isinstance(await client.next_message(), ipc.StatusUpdate)
+            client.client_send_message(ipc.QueryView(view="today"))
+            client.client_send_message(ipc.InputActivity(idle_sec=0))
+            assert await h.event() == UserInput(0)
+            await h.bridge.tick()
+            await h.bus.publish(QuotaWarning(1))
+            assert await client.next_message() == ipc.Warn(minutes_left=1)
+        assert logs == [{"event": "pipe_today_failed", "log_level": "warning"}] * 3
+        assert h.gate.is_open
+    finally:
+        await h.bridge.stop()

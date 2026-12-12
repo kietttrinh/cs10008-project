@@ -1,21 +1,23 @@
-"""Decide when the tray needs a fresh `StatusUpdate`: on a real change, or every few seconds.
+"""Send operational status and daily usage to the tray when each is due.
 
-Owner: SV-Client · Task: T-015
+Owner: SV-Client · Task: T-015, T-090
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 
 import structlog
 from ogk_core.domain.clock import Clock
+from ogk_core.domain.today_usage import UsageRow
 from ogk_core.protocol import ipc
 
-from ogk_agent.ipc.tray_messages import status_update
+from ogk_agent.ipc.tray_messages import status_update, today_report
 
 log = structlog.get_logger()
 
 StatusProvider = Callable[[], Mapping[str, object]]
+TodayProvider = Callable[[], Sequence[UsageRow]]
 
 
 class StatusFeed:
@@ -55,3 +57,51 @@ class StatusFeed:
                 return
         if self._send(message):
             self._sent = (key, now)
+
+
+class TodayFeed:
+    """Send changed usage on the status cadence so updates leave room for other messages.
+
+    Owner: SV-Client · Task: T-015, T-090
+    """
+
+    def __init__(
+        self,
+        clock: Clock,
+        provider: TodayProvider,
+        send: Callable[[ipc.ServiceToTray], bool],
+        *,
+        interval_sec: float,
+    ) -> None:
+        self._clock = clock
+        self._provider = provider
+        self._send = send
+        self._interval = interval_sec
+        self._sent: tuple[tuple[UsageRow, ...], float] | None = None
+
+    def _read(self) -> tuple[tuple[UsageRow, ...], ipc.TodayReport] | None:
+        try:
+            rows = tuple(self._provider())
+            return rows, today_report(rows)
+        except Exception:  # The tray can still show status if the usage report fails.
+            log.warning("pipe_today_failed")
+            return None
+
+    def report_now(self) -> ipc.TodayReport | None:
+        """Build a query reply without changing when the next update is due."""
+        snapshot = self._read()
+        return snapshot[1] if snapshot is not None else None
+
+    def push(self, *, force: bool = False) -> None:
+        """Remember accepted updates so the next tick can retry a rejected one."""
+        snapshot = self._read()
+        if snapshot is None:
+            return
+        rows, report = snapshot
+        now = self._clock.monotonic()
+        if not force and self._sent is not None:
+            last_rows, sent_at = self._sent
+            if rows == last_rows or now - sent_at < self._interval:
+                return
+        if self._send(report):
+            self._sent = rows, now

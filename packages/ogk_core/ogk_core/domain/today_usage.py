@@ -50,7 +50,10 @@ Key = tuple[str, str]  # (subject, category)
 
 @dataclass(frozen=True, slots=True)
 class UsageRow:
-    """One line of the report: whole seconds spent in one program of one category."""
+    """One line of the report: whole seconds spent in one program of one category.
+
+    Owner: SV-Client · Task: T-090
+    """
 
     subject: str
     category: str
@@ -324,6 +327,10 @@ class TodayUsage:
           not real use) no total constraint and no residual row apply.
         - Empty rows are omitted. At most `max_items` rows are returned; omitted rows are merged into the
           `other` row of their category, so no second is dropped by the cap.
+        - Known limits: the budget counters win. If the limited counters alone exceed `total_used`, the rows
+          add up to the counters. Fractions are not carried between the limited and the other group, so a
+          1-second `other` row can appear. With more than `max_items - 1` limited categories that have rows,
+          the surplus categories merge into the uncategorised `other` row (the row limit wins).
         """
         limited_targets = _limited_targets(budget_used)
         limited = frozenset(limited_targets)

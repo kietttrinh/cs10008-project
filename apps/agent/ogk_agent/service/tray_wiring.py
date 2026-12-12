@@ -1,6 +1,6 @@
 """Build the modules that talk to the tray, in the order the NT1 gate and the lock need.
 
-Owner: SV-Client · Task: T-015
+Owner: SV-Client · Task: T-015, T-090
 """
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ from typing import Literal
 
 from ogk_agent.ipc.pipe_lock_presenter import PipeLockPresenter
 from ogk_agent.ipc.pipe_server import PipeServer
-from ogk_agent.ipc.tray_status import StatusProvider
+from ogk_agent.ipc.tray_status import StatusProvider, TodayProvider
 from ogk_agent.modules.base import AgentContext, Module
 from ogk_agent.modules.lock_coordinator import LockCoordinator
 from ogk_agent.modules.tray_bridge import TrayBridge
@@ -36,6 +36,7 @@ def build_tray_modules(
     *,
     sessions: SessionInfo,
     status: StatusProvider,
+    today: TodayProvider,
     lock_mode: Literal["windows", "overlay"],
     server: PipeServer,
 ) -> list[Module]:
@@ -57,7 +58,9 @@ def build_tray_modules(
             gate=gate,
             session_info=sessions,
         )
-    bridge = TrayBridge(bus, ctx, server=server, sessions=sessions, status=status, send_lock_now=lock_mode == "windows")
+    bridge = TrayBridge(
+        bus, ctx, server=server, sessions=sessions, status=status, today=today, send_lock_now=lock_mode == "windows"
+    )
     if coordinator is None:
         return [bridge]
     presenter.bind(bridge.send)

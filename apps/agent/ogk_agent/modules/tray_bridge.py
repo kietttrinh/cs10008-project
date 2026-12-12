@@ -5,7 +5,7 @@ accepts the tray's connection, turns its reports into bus events and turns the s
 decisions into messages. It decides nothing about rules: the tray can only report and ask,
 and no message from it can unlock, add time or change a rule.
 
-Owner: SV-Client · Task: T-015
+Owner: SV-Client · Task: T-015, T-090
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from ogk_agent.ipc.pipe_server import PipeConnection, PipeNameTaken, PipeServer
 from ogk_agent.ipc.tray_conversation import TrayConversation
 from ogk_agent.ipc.tray_link import TrayLink
 from ogk_agent.ipc.tray_presence import TrayPresence
-from ogk_agent.ipc.tray_status import StatusFeed, StatusProvider
+from ogk_agent.ipc.tray_status import StatusFeed, StatusProvider, TodayFeed, TodayProvider
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
 from ogk_agent.platform.session_signals import SessionInfo
 from ogk_agent.service.bus_messages import (
@@ -57,6 +57,7 @@ class BridgeTimings:
     status_sec: float = 5.0  # an unchanged status is repeated this often
     flush_sec: float = 0.5  # at stop, how long queued messages may still leave
     silent_sec: float = 15.0  # time an unlocked tray may stay silent before the gate closes (NT1)
+    query_sec: float = 1.0  # minimum time between usage replies on one connection
 
 
 class TrayBridge(Module):
@@ -82,6 +83,7 @@ class TrayBridge(Module):
         server: PipeServer,
         sessions: SessionInfo,
         status: StatusProvider,
+        today: TodayProvider,
         send_lock_now: bool,
         timings: BridgeTimings = BridgeTimings(),
         queue_size: int = _QUEUE_SIZE,
@@ -90,6 +92,7 @@ class TrayBridge(Module):
         self._server = server
         self._presence = TrayPresence(bus, sessions)
         self._feed = StatusFeed(ctx.clock, status, self.send, interval_sec=timings.status_sec)
+        self._today = TodayFeed(ctx.clock, today, self.send, interval_sec=timings.status_sec)
         self._send_lock_now = send_lock_now  # False in overlay mode: the coordinator shows the lock
         self._timings = timings
         self._queue_size = queue_size
@@ -148,11 +151,12 @@ class TrayBridge(Module):
         return self._running and self._presence.send(message)
 
     async def tick(self) -> None:
-        """Drop a tray that left the console and send the status when it is due."""
+        """Drop a tray that left the console and send status and usage when due."""
         if not self._running:
             return
         await self._presence.release_stale()
         self._feed.push()
+        self._today.push()
 
     async def _run_ticks(self) -> None:
         while True:
@@ -182,11 +186,17 @@ class TrayBridge(Module):
             self._presence,
             link,
             hello_timeout_sec=self._timings.hello_sec,
-            on_adopted=lambda: self._feed.push(force=True),
+            on_adopted=self._on_adopted,
+            today_report=self._today.report_now,
+            query_min_interval_sec=self._timings.query_sec,
         )
         task = asyncio.create_task(conversation.run(), name="ogk-pipe-client")
         self._conversations.add(task)
         task.add_done_callback(self._conversations.discard)
+
+    def _on_adopted(self) -> None:
+        self._feed.push(force=True)
+        self._today.push(force=True)
 
     async def _on_notice(self, event: Any) -> None:
         message = self._notice(event)

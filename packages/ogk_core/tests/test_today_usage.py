@@ -365,3 +365,15 @@ def test_f3_3_report_sums_match_budgets_and_meter_property(
     assert sum(r.seconds for r in capped) == int(total)
     for category, target in targets.items():
         assert _sums(capped).get(category, 0) == target
+
+
+def test_f3_3_more_limited_categories_than_rows_keeps_every_second_but_merges_the_surplus() -> None:
+    """Documented limit: the row limit wins, so categories beyond `max_items - 1` merge into the blank `other` row."""
+    usage = TodayUsage()
+    limits = {f"cat{n:02d}": 10 for n in range(60)}
+    for category in limits:
+        usage.charge("app.exe", category, 10.0)
+    rows = usage.rows(limits, 600)
+    assert len(rows) <= 50
+    assert sum(row.seconds for row in rows) == 600
+    assert sum(row.seconds for row in rows if row.category == "cat00") == 10

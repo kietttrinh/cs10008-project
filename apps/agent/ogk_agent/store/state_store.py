@@ -195,7 +195,7 @@ def _decode_budgets(raw: object) -> tuple[dict[str, int], bool]:
 def _decode_state(raw: object) -> LoadedState:
     """Check the file shape before reading and correcting individual counters."""
     optional = {"warned_minutes", "extra_minutes_today", "parent_lock_by", "schedule_override_sec", "usage_by_subject"}
-    known = {field.name for field in fields(AgentState)}
+    known = {item.name for item in fields(AgentState)}
     if not isinstance(raw, dict) or not (known - optional <= raw.keys() <= known):
         raise ValueError("Unexpected state fields")
     if type(raw["version"]) is not int or raw["version"] != _VERSION:
@@ -243,6 +243,8 @@ def decode_usage(raw: object) -> dict[str, dict[str, float]]:
     Why: the ledger is only shown to the child. If a bad ledger made the whole file "corrupt", the day would
     start with the quota spent (a lockout). So bad entries are simply dropped; the quota fields restore on
     their own. The rules live in `ogk_core.domain.today_usage.clean_usage`, shared with the live ledger.
+
+    Owner: SV-Client · Task: T-090
     """
     return clean_usage(raw)
 

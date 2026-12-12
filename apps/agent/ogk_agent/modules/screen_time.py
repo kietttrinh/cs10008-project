@@ -197,8 +197,8 @@ class ScreenTimeMeter(Module):
     def _restore_usage(self, state: AgentState | None, corrupt: bool) -> None:
         """Load the per-program ledger of the saved day; a corrupt or missing file gives an empty one."""
         self._loaded_corrupt = corrupt
-        same_day = state is not None and state.day == self._day
-        self._usage.restore(state.usage_by_subject if state is not None and same_day else {})
+        # Like the budgets, the ledger belongs to the saved accounting day; the first confirmed day change resets both.
+        self._usage.restore(state.usage_by_subject if state is not None else {})
 
     def _restore_progress(self, state: AgentState | None, corrupt: bool) -> None:
         """Restore today's allowance and warnings before deciding whether its quota is spent."""
@@ -370,7 +370,10 @@ class ScreenTimeMeter(Module):
     async def _charge_budget(self, delta: float, reset: bool) -> None:
         category = self._category
         # Same delta and same category as the budget, taken before the first await, so the two cannot drift.
-        self._usage.charge(self._subject, category, delta)
+        try:
+            self._usage.charge(self._subject, category, delta)
+        except Exception:  # display-only: a ledger bug must never stop the budget charge below
+            log.warning("usage_ledger_charge_failed")
         crossed = self._policy is not None and category is not None and self._budgets.charge(category, delta)
         if reset:
             await self.bus.publish(BudgetsChanged(frozenset()))

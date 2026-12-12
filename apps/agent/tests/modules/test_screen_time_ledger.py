@@ -333,3 +333,26 @@ async def test_f3_3_today_rows_is_a_pure_read(runtime: Runtime) -> None:
     await runtime.use("minecraft.exe", "games", 3)
     assert module.today_rows() == module.today_rows()
     assert not hasattr(module, "today_snapshot_dirty")
+
+
+async def test_f3_3_without_a_policy_the_ledger_counts_but_no_budget_does(runtime: Runtime) -> None:
+    """With no policy the budgets are not charged, but the child still sees where the time went."""
+    module = await runtime.boot()
+    await runtime.use("minecraft.exe", "games", 3)
+    assert module.budget_usage() == {}
+    assert module.today_rows() == [UsageRow("minecraft.exe", "games", 3)]
+
+
+async def test_nt5_a_failing_ledger_never_stops_the_budget_charge(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ledger is display-only: if it breaks, the budgets (enforcement) still count."""
+    module = await runtime.boot()
+    await runtime.activate(budgets={"games": 100})
+
+    def broken(*_args: object) -> None:
+        raise RuntimeError("simulated ledger bug")
+
+    monkeypatch.setattr(module._usage, "charge", broken)
+    await runtime.use("minecraft.exe", "games", 3)
+    assert module.budget_usage() == {"games": 3}
