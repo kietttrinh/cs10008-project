@@ -8,6 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from ogk_core.i18n.translator import Translator
+from ogk_core.protocol import ipc
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QAction, QActionGroup, QIcon
 from PySide6.QtWidgets import QApplication, QMenu, QStyle, QSystemTrayIcon
@@ -17,6 +18,7 @@ from tray.prefs import PrefsStore
 from tray.presenter import TrayPresenter
 from tray.windows.grace_presenter import GracePresenter
 from tray.windows.grace_window import GraceWindow
+from tray.windows.today_presenter import TodayPresenter
 
 VIEW_ACTIONS = ("today", "rules", "changes")
 REQUEST_ACTIONS = ("more_time", "wrong_block")
@@ -43,6 +45,7 @@ class TrayApp(QObject):
     ) -> None:
         super().__init__(parent)
         self.tr, self.presenter, self.prefs = tr, presenter, prefs
+        self.today_presenter = TodayPresenter(tr)
         tray_icon = load_tray_icon()
         self.icon = QSystemTrayIcon(tray_icon, self)
         self.menu = QMenu()
@@ -65,7 +68,7 @@ class TrayApp(QObject):
     def _build_menu(self) -> None:
         for name in VIEW_ACTIONS:
             act = self.menu.addAction("")
-            act.triggered.connect(lambda _checked=False, n=name: self.open_view.emit(n))
+            act.triggered.connect(lambda _checked=False, n=name: self._on_menu_view(n))
             self.actions[name] = act
         self.menu.addSeparator()
         for name in REQUEST_ACTIONS:
@@ -81,6 +84,11 @@ class TrayApp(QObject):
             self.lang_group.addAction(act)
             act.triggered.connect(lambda _checked=False, c=code: self.switch(c))
             self.lang_actions[code] = act
+
+    def _on_menu_view(self, name: str) -> None:
+        if name == "today":
+            self.popup.show_today_near(self.icon.geometry())
+        self.open_view.emit(name)
 
     def _on_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
@@ -99,6 +107,7 @@ class TrayApp(QObject):
             act.setChecked(code == self.tr.locale)
         self.icon.setToolTip(self.presenter.tooltip())
         self.popup.refresh(self.presenter.popup_snapshot())
+        self.popup.refresh_today(self.today_presenter.snapshot())
         self.grace_window.retranslate()
 
     def switch(self, code: str) -> None:
@@ -106,6 +115,10 @@ class TrayApp(QObject):
         self.prefs.save_locale(code)
 
     def handle(self, msg: object) -> None:
+        if isinstance(msg, ipc.StatusUpdate):
+            self.popup.refresh_today(self.today_presenter.update_status(msg))
+        elif isinstance(msg, ipc.TodayReport):
+            self.popup.refresh_today(self.today_presenter.update_report(msg))
         effect = self.presenter.handle(msg)
         if effect is None:
             return
