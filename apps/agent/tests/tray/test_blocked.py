@@ -57,8 +57,59 @@ def test_f6_4_blocked_presenter_renders_domain_and_app_vi_en() -> None:
     app_en = presenter.show(_app_blocked())
     assert app_en.icon_glyph == "🧩"
     assert app_en.title == "minecraft.exe is paused"
+    assert app_en.wrong_block_label == "I think this app was blocked by mistake"
     assert "45" in app_en.body and "Bố" in app_en.body
     assert not tr.missing
+
+
+def test_f6_4_blocked_presenter_renders_schedule_and_quota_vi_en() -> None:
+    sched_msg = ipc.ShowBlocked(
+        decision=ipc.DecisionView(
+            kind="schedule",
+            subject="",
+            category="",
+            reason_code="schedule_closed",
+            set_by="",
+        )
+    )
+    quota_msg = ipc.ShowBlocked(
+        decision=ipc.DecisionView(
+            kind="quota",
+            subject="",
+            category="",
+            reason_code="quota_exhausted",
+            set_by="",
+        )
+    )
+    for loc, exp_sched, exp_quota in (
+        ("vi", "Đang trong giờ nghỉ", "Hết thời gian hôm nay"),
+        ("en", "Break time right now", "Time is up for today"),
+    ):
+        tr = Translator(locale=loc)
+        p = BlockedPresenter(tr)
+        s_snap = p.show(sched_msg)
+        assert s_snap.icon_glyph == "🕒"
+        assert s_snap.title == exp_sched
+        assert s_snap.category_label == ""
+        q_snap = p.show(quota_msg)
+        assert q_snap.icon_glyph == "⏳"
+        assert q_snap.title == exp_quota
+        assert q_snap.category_label == ""
+        assert not tr.missing, (loc, tr.missing)
+
+
+def test_nt4_blocked_presenter_dedupes_repeated_subject() -> None:
+    now = [100.0]
+    p = BlockedPresenter(Translator(locale="en"), dedupe_sec=5.0, clock=lambda: now[0])
+    dom = _domain_blocked()
+    app = _app_blocked()
+
+    assert p.accept(dom) is not None
+    now[0] += 2.0
+    assert p.accept(dom) is None  # same (kind, subject) within 5 s is ignored
+    assert p.accept(app) is not None  # different subject is shown immediately
+    now[0] += 5.0
+    assert p.accept(app) is not None  # after dedupe_sec expires, shown again
 
 
 def test_f6_2_blocked_presenter_retranslates_without_losing_decision() -> None:
@@ -68,13 +119,14 @@ def test_f6_2_blocked_presenter_retranslates_without_losing_decision() -> None:
 
     vi_snap = presenter.snapshot()
     assert vi_snap.title == "Ứng dụng minecraft.exe tạm dừng"
+    assert vi_snap.wrong_block_label == "Con nghĩ ứng dụng này bị chặn nhầm"
     assert "45" in vi_snap.body and "Bố" in vi_snap.body
 
     tr.set_locale("en")
     en_snap = presenter.snapshot()
     assert en_snap.title == "minecraft.exe is paused"
     assert "45" in en_snap.body and "Bố" in en_snap.body
-    assert en_snap.wrong_block_label == "I think this was blocked by mistake"
+    assert en_snap.wrong_block_label == "I think this app was blocked by mistake"
     assert en_snap.close_label == "Close"
     assert not tr.missing
 

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from ogk_core.protocol import ipc
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPaintEvent
+from PySide6.QtGui import QColor, QCursor, QGuiApplication, QKeyEvent, QPainter, QPaintEvent
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -59,23 +59,23 @@ QPushButton#wrongBlockBtn {
 }
 QPushButton#wrongBlockBtn:hover { background-color: #1D4ED8; }
 QPushButton#closeBtn {
-    background-color: #EF4444;
-    color: #FFFFFF;
-    border: none;
+    background-color: #E2E8F0;
+    color: #0F172A;
+    border: 1px solid #CBD5E1;
     border-radius: 10px;
     padding: 11px 16px;
     font-size: 10.5pt;
     font-weight: 600;
     min-height: 44px;
 }
-QPushButton#closeBtn:hover { background-color: #DC2626; }
+QPushButton#closeBtn:hover { background-color: #CBD5E1; }
 """
 
 
 class BlockedWindow(QWidget):
     """Display-only NT4 explanation modal with dimmed backdrop; never unblocks. Owner: SV-UI · Task: T-035"""
 
-    wrong_block_clicked = Signal()
+    wrong_block_clicked = Signal(str)
 
     def __init__(self, presenter: BlockedPresenter, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -152,13 +152,22 @@ class BlockedWindow(QWidget):
         self.category_label.setVisible(bool(snap.category_label))
         self.body_label.setText(snap.body)
         self.wrong_block_btn.setText(snap.wrong_block_label)
+        self.wrong_block_btn.setAccessibleName(snap.wrong_block_label)
         self.close_btn.setText(snap.close_label)
+        self.close_btn.setAccessibleName(snap.close_label)
 
     def _fit_screen(self) -> None:
-        screen = QGuiApplication.primaryScreen()
+        screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
         if screen is None:
             return
         self.setGeometry(screen.geometry())
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if event.key() == Qt.Key.Key_Escape:
+            self.dismiss()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def paintEvent(self, event: QPaintEvent) -> None:
         painter = QPainter(self)
@@ -166,14 +175,18 @@ class BlockedWindow(QWidget):
         super().paintEvent(event)
 
     def open_decision(self, msg: ipc.ShowBlocked) -> None:
-        """Display the centered block-reason card over a dimmed full-screen backdrop."""
-        self._apply(self.presenter.show(msg))
+        """Display the centered block-reason card unless deduped within dedupe_sec."""
+        snap = self.presenter.accept(msg)
+        if snap is None:
+            return
+        self._apply(snap)
         self._fit_screen()
         self.show()
         self.raise_()
 
     def _on_wrong_block(self) -> None:
-        self.wrong_block_clicked.emit()
+        subject = self.presenter.decision.subject if self.presenter.decision is not None else ""
+        self.wrong_block_clicked.emit(subject)
         self.dismiss()
 
     def retranslate(self) -> None:
