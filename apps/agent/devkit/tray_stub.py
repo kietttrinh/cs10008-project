@@ -7,7 +7,7 @@ used until the real tray (T-022) exists and is never packaged.
 Run it in the CHILD's session, from the repository root, while the agent runs:
     .venv\Scripts\python.exe apps\agent\devkit\tray_stub.py
 
-Owner: SV-Client · Task: T-015
+Owner: SV-Client · Task: T-015, T-090
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from ogk_core.protocol import ipc
 from pydantic import ValidationError
 
 _REPORT_SEC = 1.0
+_QUERY_SEC = 30.0
 _POLL_SEC = 0.2
 _UNLOCK_ATTEMPT = b'{"type":"unlock"}'  # not part of the contract: the service must drop it
 
@@ -40,7 +41,7 @@ class Desktop(Protocol):
 class TrayStub:
     """One client of the pipe, driven by `step`. It decides nothing about any rule.
 
-    Owner: SV-Client · Task: T-015
+    Owner: SV-Client · Task: T-015, T-090
     """
 
     def __init__(
@@ -53,6 +54,7 @@ class TrayStub:
         output: Callable[[str], None],
         max_locks: int | None = 2,
         send_unlock: bool = False,
+        ask_today: bool = False,
     ) -> None:
         self._client = client
         self._desktop = desktop
@@ -61,10 +63,12 @@ class TrayStub:
         self._output = output
         self._max_locks = max_locks
         self._send_unlock = send_unlock
+        self._ask_today = ask_today
         self._locks = 0
         self._connected = False
         self._buffer = bytearray()
         self._reported_at: float | None = None
+        self._asked_at: float | None = None
 
     def step(self, now: float) -> bool:
         """Connect if needed, report when due and read. False without a working pipe."""
@@ -74,6 +78,9 @@ class TrayStub:
             if self._reported_at is None or now - self._reported_at >= _REPORT_SEC:
                 self._reported_at = now
                 self._report()
+            if self._ask_today and (self._asked_at is None or now - self._asked_at >= _QUERY_SEC):
+                self._send(ipc.QueryView(view="today"))
+                self._asked_at = now
             self._read()
         except OSError as error:
             code = str(error)
@@ -91,6 +98,7 @@ class TrayStub:
             return False
         self._buffer.clear()
         self._reported_at = None
+        self._asked_at = None
         self._send(ipc.Hello(session_id=self._session_id, tray_version="stub"))
         self._connected = True
         self._print("connected")
@@ -132,6 +140,11 @@ class TrayStub:
         except ValidationError:
             self._print("received=unknown")
             return
+        if isinstance(message, ipc.TodayReport):
+            # The totals are enough to check counting without exposing program names.
+            seconds = sum(item.seconds for item in message.items)
+            self._print(f"received=today items={len(message.items)} seconds={seconds}")
+            return
         # Codes only: the app or site name in a decision is not printed.
         decision = getattr(message, "decision", None)
         reason = f" reason={decision.reason_code}" if decision is not None else ""
@@ -168,7 +181,9 @@ def run(stub: TrayStub, *, clock: Callable[[], float] = time.monotonic, sleep: C
         return 0
 
 
-def _windows_stub(max_locks: int, send_unlock: bool, *, allow_any_server: bool = False) -> TrayStub:
+def _windows_stub(
+    max_locks: int, send_unlock: bool, *, allow_any_server: bool = False, ask_today: bool = False
+) -> TrayStub:
     from ogk_agent.platform.windows.foreground import WindowsForegroundReader
     from ogk_agent.platform.windows.lock import WindowsLocker
     from ogk_agent.platform.windows.pipe_client import Win32PipeClient
@@ -185,6 +200,7 @@ def _windows_stub(max_locks: int, send_unlock: bool, *, allow_any_server: bool =
         output=lambda line: print(line, flush=True),
         max_locks=max_locks or None,
         send_unlock=send_unlock,
+        ask_today=ask_today,
     )
 
 
@@ -199,6 +215,9 @@ def main(
     parser.add_argument("--max-locks", type=int, default=2, help="lock at most this often; 0 means no limit")
     parser.add_argument("--send-unlock", action="store_true", help="send a forged unlock message once")
     parser.add_argument(
+        "--ask-today", action="store_true", help="ask for today's usage on connect and every 30 seconds"
+    )
+    parser.add_argument(
         "--allow-any-server",
         action="store_true",
         help="dev only: accept a pipe owned by any user (for a service run from a normal console)",
@@ -212,7 +231,8 @@ def main(
         # Make it obvious in the console that anti-squatting server verification is off.
         print("tray_stub: warning=pipe_owner_check_disabled (dev only: accepts any pipe owner)", flush=True)
     factory = build_stub if build_stub is not None else _windows_stub
-    return run(factory(args.max_locks, args.send_unlock, allow_any_server=args.allow_any_server), sleep=sleep)
+    stub = factory(args.max_locks, args.send_unlock, allow_any_server=args.allow_any_server, ask_today=args.ask_today)
+    return run(stub, sleep=sleep)
 
 
 if __name__ == "__main__":
