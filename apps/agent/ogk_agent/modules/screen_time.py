@@ -248,7 +248,11 @@ class ScreenTimeMeter(Module):
         policy = self._policy
         if policy is not None:
             local_now = policy.local(now)
+            held_parent_lock = self._overrides.lock_by is not None
             reset = self._reset_day(local_now, tampered, mono)
+            if reset and held_parent_lock:
+                # A new day lifts the parent lock; the lock screen only clears on UnlockGranted.
+                await self.bus.publish(UnlockGranted("new_day"))
             scheduled_lock = self._forced_lock(policy, local_now, rules)
         else:
             # Without a policy only a parent's lock is known; it must still hold (fail closed).
@@ -602,9 +606,9 @@ class ScreenTimeMeter(Module):
     async def _on_command(self, event: CommandReceived) -> None:
         if self._policy is None:
             return
-        if event.kind == "lock_now":
+        if event.kind == "lock":
             await self._parent_lock_now(self._policy.set_by_display)
-        elif event.kind in ("add_time", "unlock"):
+        elif event.kind in ("add_minutes", "unlock"):
             await self._grant_time(event)
 
     async def _parent_lock_now(self, set_by: str) -> None:
@@ -625,7 +629,8 @@ class ScreenTimeMeter(Module):
             self._extra_minutes += granted
             self._meter.add_minutes(granted)
         self._grace_sent = False
-        changed = self._overrides.clear_lock()  # extra time or an unlock means the parent relented
+        lifted = self._overrides.clear_lock()  # extra time or an unlock means the parent relented
+        changed = lifted
         if event.kind == "unlock" and self._slot_closed_now():
             # Only a closed slot needs the override; one granted in an open slot would
             # wrongly skip the next closing.
@@ -633,7 +638,9 @@ class ScreenTimeMeter(Module):
             changed = True
         if changed:
             self._save()
-        if event.kind == "unlock":
+        # More time that lifts a parent lock must also clear the lock screen, so the lock
+        # coordinator (T-079) is told the same way as for an unlock.
+        if event.kind == "unlock" or lifted:
             await self.bus.publish(UnlockGranted(event.cmd_id))
 
     def _slot_closed_now(self) -> bool:
