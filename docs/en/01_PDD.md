@@ -1,4 +1,4 @@
-<!-- source: docs/01_PDD.md sha256: bc98cd6c21936275e1e6745783f092c0b44dcc51856d64f16ac6e313b8b83d54 — update this file whenever the source changes -->
+<!-- source: docs/01_PDD.md sha256: 61789ef216b0480b74e7ee29283edace2554a0e82d5ed09b3bae19887cd3e8de — update this file whenever the source changes -->
 # 01 — Product Design Document (PDD)
 
 **Product:** OGK (Oversight-Guided Kids) — an application that helps manage children's computer use
@@ -74,7 +74,7 @@ Priority notation: **[M]** Must · **[S]** Should · **[C]** Could. Each require
 | F1.1 | M | As a parent, I set daily quotas separately for weekdays and weekends | Given a 3-minute quota; When the child uses the PC continuously; Then the PC locks at minute 3 ± 5 s (after the 60 s grace period) |
 | F1.2 | M | As a parent, I set a weekly allow/lock schedule with 30-minute resolution (7×48 matrix) | Given the current slot = locked; Then the PC locks within ≤ 5 s of the start of the slot |
 | F1.3 | M | The system only counts actual usage time | Not counted when the screen is locked, the session is disconnected, or there is no input for > 5 minutes; error ≤ ±30 s/hour versus a hand-held stopwatch |
-| F1.4 | M | As a child, I get warnings 10, 5 and 1 minute before, and a 60 s grace period to save my work | Observe toasts at the 3 marks; a 60 s full-screen countdown with a "Saved my work" button |
+| F1.4 | M | As a child, I get warnings 10, 5 and 1 minute before, and a 60 s grace period to save my work | Observe toasts at the 3 marks; an always-on-top 60 s countdown card (collapsible and draggable so it never hides the save dialog) with an "I've saved my work" button |
 | F1.5 | M | The system resists clock tampering | Set the clock back 3 hours: quota does not increase; record an event (via `type=locked`/audit `clock_tamper` in the heartbeat status) |
 | F1.6 | S | Per-app-group budgets (learning unlimited, games 45 minutes) | Two independent counters; playing games does not consume the learning quota |
 | F1.7 | C | Bonus time for completing tasks | Parent creates a task → marks it done → +N minutes |
