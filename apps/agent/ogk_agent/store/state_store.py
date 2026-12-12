@@ -8,13 +8,14 @@ import math
 import os
 import re
 import tempfile
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, field, fields, replace
 from datetime import date, datetime, timedelta
 from itertools import islice
 from pathlib import Path
 from typing import Protocol
 
 from ogk_core.domain.screen_time import UsageMeter
+from ogk_core.domain.today_usage import clean_usage
 
 from ogk_agent.store.atomic import replace_with_retry
 
@@ -48,6 +49,8 @@ class AgentState:
     parent_lock_by: str | None = None
     # Seconds left of a parent's "unlock" that lets the child in during a closed schedule slot.
     schedule_override_sec: int = 0
+    # Seconds per program today, `{category: {exe name: seconds}}`. Display only (T-090): no decision reads it.
+    usage_by_subject: dict[str, dict[str, float]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -89,6 +92,9 @@ class StateStore:
             payload["parent_lock_by"] = state.parent_lock_by
         if state.schedule_override_sec:
             payload["schedule_override_sec"] = state.schedule_override_sec
+        usage = decode_usage(state.usage_by_subject)  # bounded again here, so the file can never grow
+        if usage:
+            payload["usage_by_subject"] = usage
         self._path.parent.mkdir(parents=True, exist_ok=True)
         fd, name = tempfile.mkstemp(prefix=f".{self._path.name}-", suffix=".tmp", dir=self._path.parent)
         temp_path = Path(name)
@@ -128,13 +134,19 @@ class InMemoryStateStore:
 
     def save(self, state: AgentState) -> None:
         # A frozen state still contains a mutable dictionary.
-        self.saves.append(replace(state, budgets_used=state.budgets_used.copy()))
+        self.saves.append(_copy_state(state))
 
     def load(self) -> LoadedState:
         if not self.saves:
             return LoadedState(None, corrupt=False)
         state = self.saves[-1]
-        return LoadedState(replace(state, budgets_used=state.budgets_used.copy()), corrupt=False)
+        return LoadedState(_copy_state(state), corrupt=False)
+
+
+def _copy_state(state: AgentState) -> AgentState:
+    """Copy the mutable dictionaries inside a frozen state, so the store and its callers cannot share them."""
+    usage = {category: subjects.copy() for category, subjects in state.usage_by_subject.items()}
+    return replace(state, budgets_used=state.budgets_used.copy(), usage_by_subject=usage)
 
 
 def _parse_integer(text: str) -> int | float:
@@ -182,7 +194,7 @@ def _decode_budgets(raw: object) -> tuple[dict[str, int], bool]:
 
 def _decode_state(raw: object) -> LoadedState:
     """Check the file shape before reading and correcting individual counters."""
-    optional = {"warned_minutes", "extra_minutes_today", "parent_lock_by", "schedule_override_sec"}
+    optional = {"warned_minutes", "extra_minutes_today", "parent_lock_by", "schedule_override_sec", "usage_by_subject"}
     known = {field.name for field in fields(AgentState)}
     if not isinstance(raw, dict) or not (known - optional <= raw.keys() <= known):
         raise ValueError("Unexpected state fields")
@@ -218,10 +230,21 @@ def _decode_state(raw: object) -> LoadedState:
         extra_minutes_today=extra,
         parent_lock_by=parent_lock_by,
         schedule_override_sec=override,
+        usage_by_subject=decode_usage(raw.get("usage_by_subject")),
     )
     adjusted = used_adjusted or mono_adjusted or budgets_adjusted or warned_adjusted or extra_adjusted
     adjusted = adjusted or override_adjusted
     return LoadedState(state, corrupt=False, clamped=adjusted)
+
+
+def decode_usage(raw: object) -> dict[str, dict[str, float]]:
+    """Decode the per-program ledger leniently: it never raises and never marks the state damaged.
+
+    Why: the ledger is only shown to the child. If a bad ledger made the whole file "corrupt", the day would
+    start with the quota spent (a lockout). So bad entries are simply dropped; the quota fields restore on
+    their own. The rules live in `ogk_core.domain.today_usage.clean_usage`, shared with the live ledger.
+    """
+    return clean_usage(raw)
 
 
 def _decode_warnings(raw: object) -> tuple[tuple[int, ...], bool]:
