@@ -86,13 +86,20 @@ class WindowsNamedPipeTransport:
 
     @staticmethod
     def _verify_owner(win32security: object, handle: object, trusted_sids: frozenset[str]) -> None:
-        sd = win32security.GetSecurityInfo(  # type: ignore[attr-defined]
-            handle,
-            win32security.SE_KERNEL_OBJECT,  # type: ignore[attr-defined]
-            win32security.OWNER_SECURITY_INFORMATION,  # type: ignore[attr-defined]
-        )
-        owner_sid = sd.GetSecurityDescriptorOwner()
-        sid_str = str(win32security.ConvertSidToStringSid(owner_sid))  # type: ignore[attr-defined]
+        try:
+            sd = win32security.GetSecurityInfo(  # type: ignore[attr-defined]
+                handle,
+                win32security.SE_KERNEL_OBJECT,  # type: ignore[attr-defined]
+                win32security.OWNER_SECURITY_INFORMATION,  # type: ignore[attr-defined]
+            )
+            owner_sid = sd.GetSecurityDescriptorOwner()
+            if owner_sid is None:
+                raise PermissionError("pipe_server_untrusted")
+            sid_str = str(win32security.ConvertSidToStringSid(owner_sid))  # type: ignore[attr-defined]
+        except PermissionError:
+            raise
+        except Exception as exc:
+            raise PermissionError("pipe_server_untrusted") from exc
         if sid_str not in trusted_sids:
             raise PermissionError("pipe_server_untrusted")
 
@@ -248,13 +255,18 @@ class NamedPipeBridge:
         except Exception as exc:
             log.warning("bridge.callback_failed", callback=name, error_type=type(exc).__name__)
 
-    def _drain_session(self, on_message: Callable[[ipc.ServiceToTray], None]) -> None:
+    def _drain_session(
+        self,
+        on_message: Callable[[ipc.ServiceToTray], None],
+        on_valid_frame: Callable[[], None],
+    ) -> None:
         while not self._stop.is_set():
             try:
                 msg = self.recv_one()
             except ValidationError as exc:
                 log.warning("bridge.frame_skipped", error_type=type(exc).__name__)
                 continue
+            on_valid_frame()
             try:
                 on_message(msg)
             except Exception as exc:
@@ -268,6 +280,11 @@ class NamedPipeBridge:
     ) -> None:
         """Connect, dispatch incoming messages, and reconnect with backoff until stop()."""
         backoff = INITIAL_BACKOFF_SEC
+
+        def _reset_backoff() -> None:
+            nonlocal backoff
+            backoff = INITIAL_BACKOFF_SEC
+
         while not self._stop.is_set():
             try:
                 self.connect()
@@ -276,10 +293,9 @@ class NamedPipeBridge:
                 self._wait_backoff(backoff)
                 backoff = min(MAX_BACKOFF_SEC, backoff * 2)
                 continue
-            backoff = INITIAL_BACKOFF_SEC
             self._invoke("on_connect", on_connect)
             try:
-                self._drain_session(on_message)
+                self._drain_session(on_message, _reset_backoff)
             except (EOFError, OSError, ValueError, ConnectionError) as exc:
                 if not self._stop.is_set():
                     log.warning("bridge.read_failed", error_type=type(exc).__name__)

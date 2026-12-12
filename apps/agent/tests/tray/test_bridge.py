@@ -243,13 +243,14 @@ def test_nt1_windows_named_pipe_transport_roundtrip() -> None:
     import win32file
     import win32pipe
     import win32security
+    from ogk_agent.platform.windows.pipe_api import PIPE_SDDL
 
     assert PIPE_CLIENT_ACCESS == 0x0012008B
     assert TRUSTED_PIPE_OWNER_SIDS == frozenset({"S-1-5-18", "S-1-5-32-544"})
 
     sa = win32security.SECURITY_ATTRIBUTES()
     sa.SECURITY_DESCRIPTOR = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
-        "D:(A;;GA;;;SY)(A;;0x12019b;;;IU)",
+        PIPE_SDDL,
         win32security.SDDL_REVISION_1,
     )
     sa.bInheritHandle = False
@@ -314,13 +315,15 @@ def test_nt1_windows_named_pipe_transport_roundtrip() -> None:
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows named pipe S9 trust test")
 def test_s9_windows_named_pipe_rejects_untrusted_owner() -> None:
+    import pywintypes
     import win32file
     import win32pipe
     import win32security
+    from ogk_agent.platform.windows.pipe_api import PIPE_SDDL
 
     sa = win32security.SECURITY_ATTRIBUTES()
     sa.SECURITY_DESCRIPTOR = win32security.ConvertStringSecurityDescriptorToSecurityDescriptor(
-        "D:(A;;GA;;;SY)(A;;0x12019b;;;IU)",
+        PIPE_SDDL,
         win32security.SDDL_REVISION_1,
     )
     sa.bInheritHandle = False
@@ -336,14 +339,70 @@ def test_s9_windows_named_pipe_rejects_untrusted_owner() -> None:
         0,
         sa,
     )
-    thread = threading.Thread(target=lambda: win32pipe.ConnectNamedPipe(server, None), daemon=True)
+    received = bytearray()
+
+    def serve() -> None:
+        try:
+            win32pipe.ConnectNamedPipe(server, None)
+            try:
+                _hr, data = win32file.ReadFile(server, 64)
+                received.extend(data)
+            except pywintypes.error:
+                pass
+        finally:
+            win32file.CloseHandle(server)
+
+    thread = threading.Thread(target=serve, daemon=True)
     thread.start()
     try:
         with pytest.raises(PermissionError, match="pipe_server_untrusted"):
             WindowsNamedPipeTransport(pipe_name, trusted_owner_sids=frozenset({"S-1-5-18-9999"}))
     finally:
-        win32file.CloseHandle(server)
         thread.join(timeout=2)
+    assert bytes(received) == b""
+
+
+def test_s9_verify_owner_fails_closed_on_none_or_error() -> None:
+    class _NoneOwnerSec:
+        SE_KERNEL_OBJECT = 6
+        OWNER_SECURITY_INFORMATION = 1
+
+        class _SD:
+            def GetSecurityDescriptorOwner(self) -> None:
+                return None
+
+        def GetSecurityInfo(self, _h: object, _t: int, _i: int) -> _SD:
+            return self._SD()
+
+    class _RaisingSec:
+        SE_KERNEL_OBJECT = 6
+        OWNER_SECURITY_INFORMATION = 1
+
+        def GetSecurityInfo(self, _h: object, _t: int, _i: int) -> object:
+            raise RuntimeError("simulated pywintypes.error")
+
+    with pytest.raises(PermissionError, match="pipe_server_untrusted"):
+        WindowsNamedPipeTransport._verify_owner(_NoneOwnerSec(), object(), TRUSTED_PIPE_OWNER_SIDS)
+
+    with pytest.raises(PermissionError, match="pipe_server_untrusted"):
+        WindowsNamedPipeTransport._verify_owner(_RaisingSec(), object(), TRUSTED_PIPE_OWNER_SIDS)
+
+
+def test_nt1_bridge_backoff_grows_when_hello_refused() -> None:
+    sleeps: list[float] = []
+
+    def on_sleep(sec: float) -> None:
+        sleeps.append(sec)
+        if len(sleeps) >= 3:
+            bridge.stop()
+
+    bridge = NamedPipeBridge(
+        transport_factory=lambda: _FakeTransport(b""),  # EOF immediately: 0 valid frames
+        session_id=1,
+        sleep_fn=on_sleep,
+    )
+    bridge.run_loop(on_message=lambda _m: None)
+    assert sleeps == [1.0, 2.0, 4.0]
 
 
 def test_nt1_bridge_skips_unknown_frame_without_dropping_session() -> None:
@@ -354,7 +413,11 @@ def test_nt1_bridge_skips_unknown_frame_without_dropping_session() -> None:
 
     connects = 0
     received: list[ipc.ServiceToTray] = []
-    bridge = NamedPipeBridge(transport_factory=lambda: transport, session_id=1, sleep_fn=lambda _: None)
+
+    def stop_guard(_sec: float) -> None:
+        bridge.stop()
+
+    bridge = NamedPipeBridge(transport_factory=lambda: transport, session_id=1, sleep_fn=stop_guard)
 
     def on_connect() -> None:
         nonlocal connects
