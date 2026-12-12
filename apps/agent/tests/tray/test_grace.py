@@ -30,7 +30,8 @@ def _grace_msg(
 
 def test_f1_4_grace_presenter_counts_down_to_zero() -> None:
     tr = Translator(locale="en")
-    presenter = GracePresenter(tr)
+    now = [100.0]
+    presenter = GracePresenter(tr, clock=lambda: now[0])
 
     snap = presenter.start(_grace_msg(seconds=3))
     assert presenter.active
@@ -39,19 +40,28 @@ def test_f1_4_grace_presenter_counts_down_to_zero() -> None:
     assert snap.remaining_pct == 100
     assert "3" in snap.body
 
+    now[0] += 1.0
     assert presenter.tick().remaining_sec == 2
+    now[0] += 1.0
     snap_one = presenter.tick()
     assert snap_one.remaining_sec == 1
     assert snap_one.body == "The computer will lock in 1 second."
+    now[0] += 1.0
     snap_zero = presenter.tick()
     assert snap_zero.remaining_sec == 0
     assert snap_zero.body == "The computer will lock in 0 seconds."
     assert snap_zero.remaining_pct == 0
+    now[0] += 5.0
     assert presenter.tick().remaining_sec == 0
 
     tr.set_locale("vi")
     presenter.start(_grace_msg(seconds=1))
     assert presenter.snapshot().body == "Máy sẽ khóa sau 1 giây."
+
+    # A stalled UI timer still catches up to monotonic time in a single tick.
+    presenter.start(_grace_msg(seconds=60))
+    now[0] += 12.0
+    assert presenter.tick().remaining_sec == 48
 
     presenter.stop()
     assert not presenter.active
@@ -78,14 +88,31 @@ def test_f6_4_grace_reason_translated_vi_en() -> None:
     assert "Bố" in snap_sched.reason
     assert not tr.missing
 
+    for loc, expected_anon in (
+        ("vi", "Bây giờ là giờ nghỉ theo lịch."),
+        ("en", "It's a break time on your schedule."),
+    ):
+        tr.set_locale(loc)
+        snap_anon = presenter.start(_grace_msg(reason_code="schedule_closed", category="", set_by="", minutes=None))
+        assert snap_anon.reason == expected_anon
+        assert not tr.missing, (loc, tr.missing)
+
+    for code in ("quota_exhausted", "parent_lock", "degraded_night"):
+        for loc in ("vi", "en"):
+            tr.set_locale(loc)
+            snap = presenter.start(_grace_msg(reason_code=code, category="", set_by="", minutes=None))
+            assert not snap.reason.startswith("reason.")
+            assert not tr.missing, (loc, code, tr.missing)
+
 
 def test_f6_2_grace_retranslate_keeps_countdown() -> None:
     tr = Translator(locale="vi")
-    presenter = GracePresenter(tr)
+    now = [0.0]
+    presenter = GracePresenter(tr, clock=lambda: now[0])
     presenter.start(_grace_msg(seconds=60))
 
-    for _ in range(17):
-        presenter.tick()
+    now[0] += 17.0
+    presenter.tick()
 
     vi_snap = presenter.snapshot()
     assert vi_snap.remaining_sec == 43
@@ -126,3 +153,20 @@ def test_f1_4_tray_presenter_emits_grace_and_lock_effects() -> None:
     assert lock_effect.close_grace
     assert lock_effect.grace is None
     assert tray.phase == "LOCKED"
+
+    # Extra time approved: StatusUpdate leaving GRACE must close the grace card.
+    tray.handle(msg)
+    assert tray.phase == "GRACE"
+    status_effect = tray.handle(ipc.StatusUpdate(phase="ACTIVE", remaining_sec=900, quota_sec=5400))
+    assert status_effect is not None and status_effect.close_grace
+    assert tray.phase == "ACTIVE"
+
+    # Overlay lock messages (real ipc.ShowLockScreen / ipc.ClearLockScreen) must close grace and reset phase.
+    tray.handle(msg)
+    show_eff = tray.handle(ipc.ShowLockScreen(generation=1, decision=msg.decision))
+    assert show_eff is not None and show_eff.close_grace
+    assert tray.phase == "LOCKED"
+
+    clear_eff = tray.handle(ipc.ClearLockScreen(generation=1))
+    assert clear_eff is not None and clear_eff.close_grace
+    assert tray.phase == "IDLE"

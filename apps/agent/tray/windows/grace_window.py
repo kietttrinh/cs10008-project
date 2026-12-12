@@ -165,6 +165,7 @@ class GraceWindow(QWidget):
 
         self.reason_label = QLabel("", panel)
         self.reason_label.setObjectName("reasonLabel")
+        self.reason_label.setTextFormat(Qt.TextFormat.PlainText)
         self.reason_label.setWordWrap(True)
         layout.addWidget(self.reason_label)
 
