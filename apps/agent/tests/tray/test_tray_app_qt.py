@@ -67,8 +67,8 @@ def test_f6_2_popup_retranslates_live_and_emits_signals(qapp, tmp_path):
     assert requests == [("more_time", "")] and not app.popup.isVisible()
 
     app.toggle_popup()
-    app.popup.view_buttons["today"].click()
-    assert views == ["today"] and not app.popup.isVisible()
+    app.popup.view_buttons["rules"].click()
+    assert views == ["rules"] and not app.popup.isVisible()
 
 
 def test_nt1_tray_loads_ogk_logo_asset(qapp, tmp_path):
@@ -212,6 +212,73 @@ def test_nt4_blocked_window_plain_text_escapes_html(qapp, tmp_path):
     assert win.title_label.textFormat() == Qt.TextFormat.PlainText
     assert win.body_label.textFormat() == Qt.TextFormat.PlainText
     assert "<b>evil</b>.test" in win.title_label.text()
+
+
+def test_f3_3_today_tab_switches_inline_inside_popup_and_retranslates(qapp, tmp_path):
+    _tr, _prefs, app = _make(tmp_path)
+    app.handle(ipc.StatusUpdate(phase="ACTIVE", remaining_sec=2280, quota_sec=5400, budgets={"games": 900}))
+    app.handle(
+        ipc.TodayReport(
+            items=[
+                ipc.TodayItem(subject="study.example", category="education", seconds=1200),
+                ipc.TodayItem(subject="winword.exe", category="education", seconds=480),
+                ipc.TodayItem(subject="minecraft.exe", category="games", seconds=1800),
+            ]
+        )
+    )
+
+    views: list[str] = []
+    app.open_view.connect(views.append)
+
+    app.toggle_popup()
+    assert app.popup.stack.currentWidget() is app.popup.overview_page
+    overview_h = app.popup.sizeHint().height()
+    overview_y = app.popup.y()
+
+    app.popup.view_buttons["today"].click()
+    assert views == ["today"]
+    assert app.popup.isVisible()
+    assert app.popup.stack.currentWidget() is app.popup.today_view
+
+    tv = app.popup.today_view
+    assert tv.title_label.text() == "Hôm nay em đã dùng gì"
+    assert tv.summary_label.text() == "Đã dùng 52 / 90 phút hôm nay"
+    assert tv.total_bar.value() == 58
+    assert tv.row_widgets["adult"].isHidden()
+    assert "study.example, winword.exe" in tv.row_widgets["education"].subjects_label.text()
+    assert tv.row_widgets["games"].usage_label.text() == "30 phút · còn 15 phút"
+
+    app.switch("en")
+    assert app.popup.isVisible()
+    assert app.popup.stack.currentWidget() is tv
+    assert tv.title_label.text() == "What I used today"
+    assert tv.back_btn.text().endswith("Back")
+    assert tv.row_widgets["games"].usage_label.text() == "30 min · 15 min left"
+
+    tv.back_btn.click()
+    assert app.popup.isVisible()
+    assert app.popup.stack.currentWidget() is app.popup.overview_page
+    assert app.popup.sizeHint().height() == overview_h
+    assert app.popup.y() == overview_y
+
+    app.popup.hide()
+    app.actions["today"].trigger()
+    assert app.popup.isVisible()
+    assert app.popup.stack.currentWidget() is tv
+    app.popup.hide()
+
+
+def test_f3_3_today_view_plain_text_escapes_html(qapp, tmp_path):
+    from PySide6.QtCore import Qt
+
+    _tr, _prefs, app = _make(tmp_path, "en")
+    app.handle(
+        ipc.TodayReport(items=[ipc.TodayItem(subject="<b>evil</b>.test", category="uncategorized", seconds=120)])
+    )
+    tv = app.popup.today_view
+    lbl = tv.row_widgets["uncategorized"].subjects_label
+    assert lbl.textFormat() == Qt.TextFormat.PlainText
+    assert "<b>evil</b>.test" in lbl.text()
 
 
 def test_f1_4_grace_window_opens_retranslates_and_dismisses(qapp, tmp_path):

@@ -76,6 +76,16 @@
   "dash.confirm.lock": "Khóa máy của {name} ngay?",
   "common.loading": "Đang tải…",
   "common.close": "Đóng",
+  "common.back": "Quay lại",
+  "today.empty": "Chưa có bảng tóm tắt thời gian sử dụng.",
+  "today.minutes": {
+    "other": "{count} phút"
+  },
+  "today.budget_left": {
+    "other": "Còn {count} phút"
+  },
+  "today.used_and_left": "{used} phút · còn {left} phút",
+  "today.note.great_study": "Tuyệt vời!",
   "service.display_name": "OGK – Hỗ trợ quản lý thời gian dùng máy (hiển thị công khai)",
   "service.description": "Áp dụng luật do phụ huynh đặt. Biểu tượng khay luôn hiển thị. Xem C:\\ProgramData\\OGK\\README.txt"
 }
