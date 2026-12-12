@@ -11,8 +11,11 @@
   "tray.menu.language": "Ngôn ngữ / Language",
   "lang.vi": "Tiếng Việt",
   "lang.en": "English",
+  "tray.lang_code.vi": "VI",
+  "tray.lang_code.en": "EN",
   "tray.started": "OGK đang bật. Bố mẹ đã đặt {quota} phút mỗi ngày.",
   "tray.popup.used_of_quota": "Đã dùng {used} / {quota} phút hôm nay",
+  "tray.budget_left": "{category}: còn {minutes}p",
   "tray.segment.study": "Học tập: {minutes}p",
   "tray.segment.study_limit": "Học tập: {used}/{limit}p",
   "tray.segment.play": "Chơi: {minutes}p",
@@ -40,10 +43,20 @@
   "blocked.app.title": "Ứng dụng {subject} tạm dừng",
   "blocked.domain.title": "Trang {subject} bị chặn",
   "reason.category_blocked": "Trang này thuộc nhóm {category}. Luật do {set_by} đặt.",
+  "reason.app_blocked": "Luật do {set_by} đặt chặn ứng dụng này.",
+  "reason.app_allowed": "Luật do {set_by} đặt cho phép dùng ứng dụng này.",
+  "reason.domain_blocked": "Luật do {set_by} đặt chặn trang này.",
+  "reason.domain_allowed": "Luật do {set_by} đặt cho phép truy cập trang này.",
+  "reason.budget_limited": "Thời gian dùng nhóm {category} có giới hạn. Luật do {set_by} đặt.",
+  "reason.no_rule": "Không có luật riêng cho mục này.",
   "reason.budget_exhausted": {
     "other": "Nhóm {category} đã dùng hết {count} phút hôm nay. Luật do {set_by} đặt."
   },
+  "reason.quota_exhausted": "Bạn đã dùng hết thời gian cho phép hôm nay.",
+  "reason.parent_lock": "Bố mẹ đang tạm khóa máy lúc này.",
+  "reason.degraded_night": "Đang trong khung giờ nghỉ ban đêm (chưa tải được luật mới).",
   "reason.schedule_closed": "Bây giờ là giờ nghỉ theo lịch. Luật do {set_by} đặt.",
+  "reason.schedule_closed_anon": "Bây giờ là giờ nghỉ theo lịch.",
   "category.education": "Học tập",
   "category.entertainment": "Giải trí",
   "category.social": "Mạng xã hội",
@@ -64,5 +77,7 @@
     "other": "{count} phút"
   },
   "today.used_of_budget": "{used} / {limit} phút (còn {left} phút)",
-  "today.note.great_study": "Tuyệt vời!"
+  "today.note.great_study": "Tuyệt vời!",
+  "service.display_name": "OGK – Hỗ trợ quản lý thời gian dùng máy (hiển thị công khai)",
+  "service.description": "Áp dụng luật do phụ huynh đặt. Biểu tượng khay luôn hiển thị. Xem C:\\ProgramData\\OGK\\README.txt"
 }

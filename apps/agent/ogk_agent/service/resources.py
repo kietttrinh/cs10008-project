@@ -1,0 +1,110 @@
+"""Find the data lists (NT6 allowlist, DoH endpoints) in an installation or a source checkout.
+
+Owner: SV-Client · Task: T-021, T-052
+"""
+
+from __future__ import annotations
+
+import csv
+import ipaddress
+import json
+import re
+import sys
+from collections.abc import Iterator
+from pathlib import Path
+
+import structlog
+
+from ogk_agent.platform.ports import DohEndpoint
+from ogk_agent.service.paths import service_data_dir
+
+log = structlog.get_logger()
+_FILENAME = "nt6_allowlist.json"
+_DOH_FILENAME = "doh_endpoints.csv"
+_DOH_HEADER = ["host", "ip", "note"]
+_MAX_DOH_BYTES = 64 * 1024  # cap how much we read so an oversized file is rejected without loading it whole
+_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+# At least two labels: a one-label entry such as "com" would block a whole top-level domain.
+_HOSTNAME = re.compile(rf"(?:{_LABEL}\.)+{_LABEL}", re.ASCII | re.IGNORECASE)
+
+
+def find_nt6_allowlist(data_dir: Path | None = None) -> frozenset[str]:
+    """Prefer the provisioned file so an installation can supply its own release list."""
+    folder = data_dir if data_dir is not None else service_data_dir()
+    for candidate in (folder / _FILENAME, *_checkout_allowlists()):
+        try:
+            data = json.loads(candidate.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, RecursionError):
+            log.warning("nt6_list_invalid", code="nt6_list_invalid")
+            continue
+        domains = data.get("domains") if isinstance(data, dict) else None
+        if isinstance(domains, list) and all(isinstance(domain, str) for domain in domains):
+            return frozenset(domains)
+        log.warning("nt6_list_invalid", code="nt6_list_invalid")
+    log.warning("nt6_list_missing", code="nt6_list_missing")
+    return frozenset()
+
+
+def find_doh_endpoints(data_dir: Path | None = None) -> tuple[DohEndpoint, ...]:
+    """Known DoH providers: the provisioned list first, then the checkout's; () if neither is usable.
+
+    Owner: SV-Client · Task: T-052
+    """
+    folder = data_dir if data_dir is not None else service_data_dir()
+    for candidate in (folder / _DOH_FILENAME, *_checkout_files(_DOH_FILENAME)):
+        try:
+            with candidate.open("rb") as file:
+                raw = file.read(_MAX_DOH_BYTES + 1)
+            if len(raw) > _MAX_DOH_BYTES:
+                raise ValueError("doh_list_too_large")
+            # "utf-8-sig" also accepts the byte order mark that Windows editors may add.
+            return _parse_doh_list(raw.decode("utf-8-sig"))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, csv.Error):  # the error text may quote the file: log a code only
+            log.warning("doh_list_invalid", code="doh_list_invalid")
+    log.warning("doh_list_missing", code="doh_list_missing")
+    return ()
+
+
+def _parse_doh_list(text: str) -> tuple[DohEndpoint, ...]:
+    """Group `host,ip,note` rows by host in file order; one bad row rejects the whole file.
+
+    A list without any row is invalid too, so an empty provisioned file cannot silently
+    switch DoH blocking off.
+
+    Owner: SV-Client · Task: T-052
+    """
+    lines = [line for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    rows = csv.reader(lines, strict=True)
+    if next(rows, None) != _DOH_HEADER:
+        raise ValueError("doh_list_header")
+    groups: dict[str, list[str]] = {}
+    for host, address, _note in rows:  # a row with another number of columns raises ValueError
+        if len(host) > 253 or not _HOSTNAME.fullmatch(host):
+            raise ValueError("doh_list_host")
+        parsed = ipaddress.ip_address(address)
+        # Reject IPv6 zone/scope IDs (such as fe80::1%3) early because the firewall refuses them later.
+        if getattr(parsed, "scope_id", None) is not None:
+            raise ValueError("doh_list_scope")
+        groups.setdefault(host.lower(), []).append(str(parsed))
+    if not groups:
+        raise ValueError("doh_list_empty")
+    return tuple(DohEndpoint(host, tuple(addresses)) for host, addresses in groups.items())
+
+
+def _checkout_allowlists() -> Iterator[Path]:
+    return _checkout_files(_FILENAME)
+
+
+def _checkout_files(filename: str) -> Iterator[Path]:
+    """Every `data/<filename>` above this module, nearest first (only a source checkout has one)."""
+    return (parent / "data" / filename for parent in Path(__file__).resolve().parents)
+
+
+def dev_tray_available() -> bool:
+    """Limit the stand-in to source checkouts, where the development signer also lives."""
+    agent_checkout = Path(__file__).resolve().parents[2]
+    return not getattr(sys, "frozen", False) and (agent_checkout / "devkit" / "sign_policy.py").is_file()

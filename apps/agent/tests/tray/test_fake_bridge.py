@@ -8,6 +8,8 @@ from tray.fake_bridge import demo_script
 def test_demo_script_messages_are_valid_and_translatable():
     msgs = list(demo_script())
     assert any(isinstance(m, ipc.LockNow) for m in msgs)
+    approved_idx = next(i for i, m in enumerate(msgs) if isinstance(m, ipc.RequestUpdate) and m.status == "approved")
+    assert any(isinstance(m, ipc.StatusUpdate) and m.phase == "ACTIVE" for m in msgs[approved_idx + 1 :])
     for m in msgs:
         raw = ipc.frame(m)
         assert ipc.parse_from_service(raw[4:]) == m

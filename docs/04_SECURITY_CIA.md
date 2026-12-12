@@ -49,6 +49,7 @@ Mỗi mũi tên đi qua ranh giới = phải có xác thực + kiểm tra đầu
 | **T**ampering | Sửa policy cache trong `C:\ProgramData\OGK` | Trẻ (nếu có quyền) | I | ACL chỉ SYSTEM/Admins ghi + **chữ ký Ed25519** + chống rollback version | Sửa 1 byte → `PolicyRejected` |
 | T | Lùi đồng hồ để kéo dài giờ | Trẻ (cần Admin để đổi giờ — nhưng vẫn phòng) | I | Đếm bằng `monotonic`; ngày xác định bằng giờ server; "high-water mark" thời gian | Lùi 3 h → quota không tăng |
 | T | Đổi tên game.exe → notepad.exe | Trẻ | I | So **SHA-256** của file thực thi | Test nghiệm thu F2.1 |
+| T | Giấu chủ sở hữu hoặc nội dung của chương trình đã sao chép khỏi AppGuard bằng `icacls` (R1, R2) | Trẻ có kỹ thuật và có công thức sẵn | I | Hiện nay: tài khoản Standard; AppGuard không cần biết chủ sở hữu với chương trình nằm ngoài `%SystemRoot%`; luật theo tên là lớp thứ hai. **Rủi ro còn lại:** bản sao trong `%SystemRoot%\Tasks` mà chủ sở hữu không đọc được vẫn được bảo vệ (fail closed), và file không đọc được nội dung thì không băm được. Cách sửa dự kiến: đọc chủ sở hữu và nội dung bằng backup semantics (xem `docs/specs/T-030.md` §8c) | Hướng dẫn Windows T-030 bước 10 (hiện nay: bản sao KHÔNG bị kết thúc) |
 | T | Sửa DB server làm giả audit | Người vào được server | I | Audit append-only + **hash chain** + xuất định kỳ | Sửa 1 dòng → `verify_chain()` báo vị trí |
 | **R**epudiation | Phụ huynh chối đã đổi luật | Phụ huynh | I | Audit: ai, lúc nào, IP, cũ/mới; trẻ xem được | — |
 | **I**nformation disclosure | Nghe lén đường truyền | Người trong LAN/ISP | C | TLS 1.3; DNS upstream qua DoT (tùy chọn) | Lab Wireshark L2/L4 |
@@ -127,7 +128,7 @@ Khi email không tồn tại vẫn chạy `ph.verify` với một hash giả →
 ### 5.2 Khóa tạm và rate limit
 
 - Theo **tài khoản**: `failed_logins ≥ 5` → `locked_until = now + 15 phút` → 423 Locked.
-- Theo **IP**: token bucket 10 request/phút cho `/auth/*`, 60/phút cho API phụ huynh; `/enroll` 5/phút.
+- Theo **IP**: token bucket 10 request/phút cho `/auth/*`, 60/phút cho API phụ huynh; `/enroll` 5/phút; `/token/refresh` 60/phút (đủ cho ~40 máy sau một NAT refresh cùng lúc; với cả hai, giới hạn được kiểm tra trước khi đọc body, và 429 ở refresh nghĩa là token chưa bị xoay).
 - Theo **thiết bị**: heartbeat 2/phút, events 10/phút.
 - Lưu ý sau reverse proxy: IP thật lấy từ `X-Forwarded-For` **chỉ khi** request đến từ Caddy (127.0.0.1) — nếu không, kẻ tấn công tự đặt header để né rate limit.
 
@@ -173,7 +174,7 @@ class ChildRepository:
         if actor.role == "parent":
             stmt = stmt.where(ChildRow.parent_id == actor.id)
         elif actor.role == "child-view":
-            stmt = stmt.where(ChildRow.id == actor.child_id)
+            stmt = stmt.where(ChildRow.id == actor.child_id)  # T-084: ChildRow.id.in_(actor.allowed_child_ids), các trẻ mà thiết bị này được phép phục vụ (service chỉ xin dữ liệu của đúng một trẻ đang ngồi trước máy, suy ra từ phiên OS của tray)
         elif actor.role != "admin":
             raise NotFound()
         row = (await self.s.execute(stmt)).scalar_one_or_none()
@@ -206,14 +207,17 @@ Tự host HTMX/Alpine/Chart.js (không dùng CDN) → khớp CSP và nguyên t�
 ### 5.8 Bảo vệ cục bộ trên máy trẻ
 
 ```powershell
-# installer: ACL thư mục dữ liệu — chỉ SYSTEM và Administrators ghi, Users chỉ đọc file công khai
-icacls "C:\ProgramData\OGK" /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "Users:(OI)(CI)RX"
+# installer: ACL thư mục dữ liệu — chỉ SYSTEM và Administrators đọc hoặc ghi được (T-084: không có mục "Users",
+# vì trên máy dùng chung, nếu không thì một tài khoản Standard của trẻ sẽ đọc được policy, outbox, nhật ký quy tắc và profiles.json của anh/chị/em;
+# tray nhận mọi thứ cần hiển thị qua named pipe)
+# /grant:r không gỡ một quyền đã có sẵn, nên khi nâng cấp từ ACL cũ phải gỡ "Users" một cách tường minh
+icacls "C:\ProgramData\OGK" /inheritance:r /remove:g "Users" "Authenticated Users" /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" /T
 icacls "C:\ProgramData\OGK\secrets" /inheritance:r /grant:r "SYSTEM:(OI)(CI)F"
 # Service recovery
 sc.exe failure OGKService reset= 86400 actions= restart/5000/restart/5000/restart/30000
 ```
 
-Named pipe tạo với security descriptor: SYSTEM full, `INTERACTIVE` chỉ read/write (không tạo instance) → tiến trình khác không "chiếm tên pipe" trước service được (pipe squatting). Service kiểm tra PID client (`GetNamedPipeClientProcessId`) thuộc đúng phiên đang hoạt động.
+Named pipe tạo với security descriptor: SYSTEM full, `INTERACTIVE` chỉ read/write (không tạo instance) → tiến trình khác không "chiếm tên pipe" trước service được (pipe squatting). Service suy ra phiên của client từ PID của nó (`GetNamedPipeClientProcessId` → `ProcessIdToSessionId`) và không bao giờ tin số phiên mà client tự báo (T-084: trên máy dùng chung, pipe nhận một tray cho mỗi phiên tương tác, nên "phiên đang hoạt động" không còn là phiên hợp lệ duy nhất; điều quan trọng là phiên được suy ra từ hệ điều hành).
 
 ### 5.9 Chống lạm dụng (sản phẩm có thể bị dùng để theo dõi người lớn)
 

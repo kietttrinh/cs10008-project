@@ -25,3 +25,11 @@ def test_f6_7_initial_locale_priority(tmp_path):
     assert initial_locale(store, lambda: "fr_FR") == "vi"
     store.save_locale("vi")
     assert initial_locale(store, lambda: "en_US") == "vi"
+
+
+def test_f6_3_save_locale_handles_os_error(tmp_path):
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("x", encoding="utf-8")
+    store = PrefsStore(blocker / "prefs.json")
+    store.save_locale("en")  # must not raise OSError out of a Qt slot
+    assert store.load_locale() is None

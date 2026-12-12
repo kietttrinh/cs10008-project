@@ -13,15 +13,15 @@
 | T-002 | — | 1 | Server | Bật CI (`ci.yml`, `pr-checks.yml`) làm required checks, Dependabot | T-000 |
 | T-003 | F1.2 | 1 | Client | `Schedule` ✅ — thêm property test (hypothesis) và `next_change()` | T-001 |
 | T-004 | F1.1,F1.3,F1.4 | 1 | Client | `UsageMeter` ✅ — tách mỗi Phase thành lớp `SessionState` (State pattern) | T-001 |
-| T-005 | F2.3 | 1 | Client | DnsGuard pipeline ✅ — bọc thành `Module` (start/stop/health) | T-001 |
+| T-005 | F2.3 | 1 | Client | DnsGuard pipeline ✅ — bọc thành `Module` (start/stop/health) và thêm lớp cơ sở `Module` | T-001 |
 | T-006 | F4.1 | 1 | Server | Model SQLAlchemy + migration Alembic đầu tiên theo ERD (CHECK, UNIQUE, CASCADE, chỉ mục) | T-001 |
 | T-007 | NT1,NT3,NT4 | 1 | Client+UI | Chốt **hợp đồng A** `ogk_core/protocol/ipc.py` ✅ (bản nháp có test) — rà soát, bổ sung thông điệp còn thiếu | — |
 | T-008 | F3.2 | 1 | Server+UI | Chốt **hợp đồng B** `web/viewmodels.py` ✅ — thêm view model + fixture cho mọi trang dashboard | — |
 | T-009 | F3.2,F3.3 | 1 | UI | Wireframe tray (5 cửa sổ) và dashboard (7 trang), mobile-first 360 px | — |
 | T-010 | F2.1,F4.3 | 2 | Client | `AppRule`, `DomainRule`, `Policy.evaluate_*`, `PolicyEngine` kiểm chữ ký (dùng `ogk_core.crypto` ✅) + chống rollback | T-012 |
-| T-011 | F4.5 | 2 | Server | `POST /enroll-codes`, `POST /enroll`, token thiết bị (JWT EdDSA + refresh xoay vòng) | T-006 |
+| T-011 | F4.5 | 2 | Server | `POST /enroll`, `POST /token/refresh`, token thiết bị (JWT EdDSA + refresh xoay vòng), use case tạo mã + CLI dev (`/enroll-codes` chuyển sang T-050) | T-006 |
 | T-012 | F4.6 | 2 | Server | `POST /heartbeat`, `GET /policy` (ETag/304), hoàn thiện `protocol/messages.py` + test vector | T-006 |
-| T-013 | F4.6 | 2 | Client | Service host pywin32 + `Supervisor` + `Module` base (EventBus ✅) | — |
+| T-013 | F4.6 | 2 | Client | Host dịch vụ pywin32 + `Supervisor` (EventBus ✅) | T-005 |
 | T-014 | F4.6 | 2 | Client | `SyncClient` (httpx HTTP/2, CA pinning, heartbeat 55±5 s) + outbox SQLite + policy cache | T-012 |
 | T-015 | NT1 | 2 | Client+UI | Named pipe: Client làm phía service (ACL, FIRST_PIPE_INSTANCE), UI làm `tray/bridge.py` | T-007 |
 | T-016 | NT1 | 2 | UI | Tray khung PySide6 chạy với `FakeServiceBridge` ✅: icon, tooltip "Còn X phút", menu | T-007 |
@@ -49,7 +49,7 @@
 | T-047 | F4.4,NT5 | 5 | Server+UI | Audit hash chain + API (Server); trang audit dashboard + tray "Bố mẹ đã thay đổi gì" (UI) | T-006 |
 | T-048 | NT3 | 5 | Server | Use case xin giờ / báo chặn nhầm: tạo, duyệt, từ chối → `override_granted` | T-044 |
 | T-049 | NT3 | 5 | UI | Hộp thoại xin giờ (tray) + nút Duyệt/Từ chối (dashboard) + hiển thị kết quả cho trẻ | T-048, T-015 |
-| T-050 | F5 | 6 | Server | Argon2id, khóa tạm, rate limit, cookie phiên, CSRF, TOTP | T-006 |
+| T-050 | F5 | 6 | Server | Argon2id, khóa tạm, rate limit, cookie phiên, CSRF, TOTP; route `POST /enroll-codes` (từ T-011) | T-006, T-011 |
 | T-051 | F5 | 6 | Server | AES-GCM trường nhạy cảm + HMAC tra cứu email | T-006 |
 | T-052 | F2.6 | 6 | Client | Chặn DoH: canary ✅, registry policy trình duyệt, firewall/WFP | T-031 |
 | T-053 | F5 | 6 | Client | DPAPI cho khóa thiết bị/refresh token; ACL ProgramData; ghim SPKI | T-014 |
@@ -64,3 +64,11 @@
 | T-061 | — | 7 | Server | Pen-test nội bộ S1–S12, backup, đo độ trễ (`latency_probe.py`) | all |
 | T-062 | — | 7 | UI | Chạy toàn bộ test plan, ảnh VI/EN 360 px, dàn dựng và quay video demo D1–D5 | all |
 | T-063 | F1.7 | 7 | Server+UI | (Có thì tốt) Thưởng giờ theo nhiệm vụ | T-044 |
+| T-075 | F4.4,NT5 | 5 | Client | Log thay đổi luật cục bộ: so sánh hai chính sách đã ký (quota, lịch 7×48, ngân sách, tên miền, ứng dụng và danh mục bị chặn, mức SafeSearch) → file JSON Lines chỉ-thêm-vào, idempotent theo version, giữ ảnh chụp luật cũ, giới hạn 100 mục; nguồn cho `PolicyChanges` (spec `docs/specs/T-075.md`) | T-010 |
+| T-076 | F4.4 | 5 | Server | **(ĐỀ XUẤT, chờ SV-Server xác nhận)** `audit_log` ghi cả luật lẫn lệnh tức thời (khóa ngay, thêm giờ, mở khóa); gộp hoặc mở rộng T-047; dùng chung danh sách mã thay đổi của T-078 | T-047 |
+| T-077 | NT5 | 5 | UI | **(ĐỀ XUẤT, chờ SV-UI xác nhận)** Hiển thị log thay đổi: tab tray "Bố mẹ đã thay đổi gì" (từ `PolicyChanges`) + trang audit dashboard | T-075, T-047 |
+| T-078 | F4.4 | 5 | Client+Server+UI | **(ĐỀ XUẤT, thay đổi hợp đồng: skill `ogk-protocol-change`, nhãn `contract`, cả hai bên duyệt)** Danh sách mã thay đổi dùng chung và kiểu trường trong `ipc.py`/`viewmodels.py` (khớp PR #11) kèm test hợp đồng | T-075 |
+| T-079 | NT1,NT3,NT6 | 5 | Client | Màn hình khóa toàn màn hình (phương án B): trạng thái khóa trong agent, lệnh `ShowLockScreen`, dựng lại tray khi bị tắt, bản giả cho demo; có cổng `LockPresenter` để sau này thay bằng lớp khóa mạnh hơn (phương án C) mà không đổi phần còn lại (spec `docs/specs/T-079.md`) | T-021, T-013, WP-E |
+| T-080 | NT3,NT4,NT6 | 5 | UI | **(ĐỀ XUẤT, chờ SV-UI xác nhận)** Cửa sổ khóa toàn màn hình trong tray (dùng lại hộp thoại xin giờ T-049 và cửa sổ lý do T-035; số khẩn cấp và 111; mọi chuỗi qua `t()`) | T-079, T-049 |
+| T-081 | F2.6 | 6 | Client | Chống lách luật: DoT 853, DNS cứng, chính sách DoH/proxy của trình duyệt, nhóm VPN/proxy, phát hiện card mạng ảo, bảng giới hạn đã biết (spec `docs/specs/T-081.md`) | T-031, T-052 |
+| T-084 | F4.1,F4.5,NT1,NT4 | 3–6 | Client+Server+UI | **(ĐỀ XUẤT, thay đổi hợp đồng: skill `ogk-protocol-change`, nhãn `contract`, cả hai bên duyệt; `deep`: duyệt riêng)** Nhiều hồ sơ trẻ trên một máy (mỗi trẻ một tài khoản Windows Standard, ánh xạ SID → trẻ chỉ nằm trên máy) và một trẻ dùng nhiều máy: `device.parent_id` + bảng `device_profile`, `child_id` trong lệnh đã ký, `POST /devices/{did}/profiles`, chính sách/ETag theo từng trẻ, hạn mức nằm ở hồ sơ từng trẻ (tính theo từng máy ở bản đầu), DNS theo hồ sơ của phiên console đang hoạt động, log đổi luật theo từng trẻ (spec `docs/specs/T-084.md`) | T-006, T-010, T-011, T-075 |

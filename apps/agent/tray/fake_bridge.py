@@ -12,13 +12,11 @@ from ogk_core.protocol import ipc
 
 def demo_script() -> Iterator[ipc._Msg]:
     """Demo script D1: 11 minutes left → warning → game blocked → grace period → lock → time added."""
-    d = ipc.DecisionView(
-        kind="quota", subject="", reason_code="budget_exhausted", category="games", set_by="Mẹ", minutes=45
-    )
+    d = ipc.DecisionView(kind="quota", subject="", reason_code="quota_exhausted", category="", set_by="Mẹ", minutes=45)
     yield ipc.StatusUpdate(phase="ACTIVE", remaining_sec=660, quota_sec=5400, budgets={"games": 900})
     yield ipc.TodayReport(
         items=[
-            ipc.TodayItem(subject="olm.vn", category="education", seconds=2400),
+            ipc.TodayItem(subject="study.example", category="education", seconds=2400),
             ipc.TodayItem(subject="minecraft.exe", category="games", seconds=1800),
             ipc.TodayItem(subject="msedge.exe", category="uncategorized", seconds=540),
         ]
@@ -33,9 +31,10 @@ def demo_script() -> Iterator[ipc._Msg]:
     yield ipc.GraceStart(seconds=60, decision=d)
     yield ipc.LockNow(decision=d)
     yield ipc.RequestUpdate(request_id="r1", status="approved", minutes=15)
+    yield ipc.StatusUpdate(phase="ACTIVE", remaining_sec=900, quota_sec=6300, budgets={"games": 900})
     yield ipc.TodayReport(
         items=[
-            ipc.TodayItem(subject="olm.vn", category="education", seconds=2700),
+            ipc.TodayItem(subject="study.example", category="education", seconds=2700),
             ipc.TodayItem(subject="minecraft.exe", category="games", seconds=2700),
         ]
     )
