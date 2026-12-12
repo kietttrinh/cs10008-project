@@ -65,6 +65,21 @@ class LockNow(_Msg):
     decision: DecisionView
 
 
+class ShowLockScreen(_Msg):
+    """Show the full-screen lock (overlay mode). `generation` names this announcement."""
+
+    type: Literal["lock_screen"] = "lock_screen"
+    generation: int = Field(ge=1)
+    decision: DecisionView
+
+
+class ClearLockScreen(_Msg):
+    """Dismiss the lock screen up to `generation`; 0 is sent when nothing was ever locked."""
+
+    type: Literal["lock_clear"] = "lock_clear"
+    generation: int = Field(ge=0)
+
+
 class TodayItem(_Msg):
     subject: str = Field(max_length=253)
     category: str = Field(max_length=32)
@@ -155,6 +170,13 @@ class QueryView(_Msg):
     view: Literal["today", "rules", "changes"]
 
 
+class LockScreenShown(_Msg):
+    """The tray confirms that the lock screen of `generation` is visible. It grants nothing."""
+
+    type: Literal["lock_shown"] = "lock_shown"
+    generation: int = Field(ge=1)
+
+
 ServiceToTray = Annotated[
     StatusUpdate
     | Warn
@@ -164,11 +186,13 @@ ServiceToTray = Annotated[
     | TodayReport
     | RequestUpdate
     | RulesSummary
-    | PolicyChanges,
+    | PolicyChanges
+    | ShowLockScreen
+    | ClearLockScreen,
     Field(discriminator="type"),
 ]
 TrayToService = Annotated[
-    Hello | InputActivity | ForegroundApp | ChildRequest | QueryView,
+    Hello | InputActivity | ForegroundApp | ChildRequest | QueryView | LockScreenShown,
     Field(discriminator="type"),
 ]
 _S2T: TypeAdapter[ServiceToTray] = TypeAdapter(ServiceToTray)

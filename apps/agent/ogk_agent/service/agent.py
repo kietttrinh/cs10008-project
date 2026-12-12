@@ -28,6 +28,7 @@ import structlog
 from ogk_core.domain.clock import Clock, TrustedTime
 from ogk_core.domain.offline import OfflinePolicyStrategy, get_strategy
 
+from ogk_agent.ipc.tray_status import StatusProvider
 from ogk_agent.modules.base import AgentContext, Module
 from ogk_agent.modules.dns_config import (
     BACKUP_FILENAME,
@@ -54,6 +55,7 @@ from ogk_agent.service.paths import service_data_dir
 from ogk_agent.service.resources import dev_tray_available, find_doh_endpoints, find_nt6_allowlist
 from ogk_agent.service.status import StatusWriter
 from ogk_agent.service.supervisor import Supervisor, SupervisorConfig
+from ogk_agent.service.tray_wiring import PipeServerFactory, build_tray_modules, windows_pipe_server
 from ogk_agent.store.pinned_keys import PinnedKeysError, load_pinned_keys
 from ogk_agent.store.policy_cache import PolicyCache
 from ogk_agent.store.rule_changes import RULE_CHANGES_FILENAME, RuleChangeStore
@@ -224,28 +226,57 @@ def _build_context(data_dir: Path, clock: Clock) -> tuple[EventBus, AgentContext
 
 
 def build_production_agent(
-    *, dev_tray: bool = False, platform: str | None = None, dns_configurator: SystemDnsConfigurator | None = None
+    *,
+    dev_tray: bool = False,
+    platform: str | None = None,
+    dns_configurator: SystemDnsConfigurator | None = None,
+    pipe_server: PipeServerFactory = windows_pipe_server,
 ) -> Agent:
-    """Share the gate, session lookup and verified policy across the production runtime."""
+    """Share the gate, session lookup and verified policy across the production runtime.
+
+    The tray reaches the service through the named pipe on Windows, unless the developer
+    tray stands in for it (`dev_tray` from a source checkout).
+    """
     platform = sys.platform if platform is None else platform
     data_dir = service_data_dir(platform=platform)
     configure_logging(data_dir)
     exempt_domains = find_nt6_allowlist(data_dir)
     sessions = _production_session_info(platform)
-    if dev_tray and dev_tray_available() and os.environ.get("OGK_DEV_ANY_SESSION") == "1":
-        # Demo only (Remote Desktop): this session counts as the console. See the class docstring.
-        sessions = import_module("ogk_agent.service.dev_tray").CurrentSessionAsConsole(sessions)
-        print("DEV: OGK_DEV_ANY_SESSION is set, this session is treated as the console session", flush=True)
+    stand_in = dev_tray and dev_tray_available()
+    if stand_in:
+        sessions = _demo_sessions(sessions)
     gate = EnforcementGate(session_info=sessions)
 
     bus, ctx = _build_context(data_dir, SystemClock())
-    gate.attach(bus)
-    modules = _build_policy_modules(bus, ctx, gate, sessions, exempt_domains, platform)
+    gate.attach(bus)  # first subscriber: the gate is up to date before any module reacts
+    config, strategy = _runtime_config(data_dir)
+    modules = _build_policy_modules(bus, ctx, gate, sessions, exempt_domains, platform, (config, strategy))
     if platform == "win32":
         modules.extend(_build_dns_modules(bus, ctx, gate, exempt_domains, dns_configurator))
-    if dev_tray and dev_tray_available():
+    if stand_in:
         modules.insert(0, _make_dev_tray(bus, ctx, sessions, platform))
+    elif platform == "win32":
+        status, server = _meter_status(modules), pipe_server()
+        modules.extend(
+            build_tray_modules(
+                bus, ctx, gate, sessions=sessions, status=status, lock_mode=config.lock_mode, server=server
+            )
+        )
     return Agent(bus, ctx, modules)
+
+
+def _demo_sessions(sessions: SessionInfo) -> SessionInfo:
+    """Demo only (Remote Desktop): with the switch set, this session counts as the console."""
+    if os.environ.get("OGK_DEV_ANY_SESSION") != "1":
+        return sessions
+    wrapped: SessionInfo = import_module("ogk_agent.service.dev_tray").CurrentSessionAsConsole(sessions)
+    print("DEV: OGK_DEV_ANY_SESSION is set, this session is treated as the console session", flush=True)
+    return wrapped
+
+
+def _meter_status(modules: Sequence[Module]) -> StatusProvider:
+    """The tray's status comes from the meter's public snapshot."""
+    return next(module for module in modules if isinstance(module, ScreenTimeMeter)).snapshot
 
 
 def _build_policy_modules(
@@ -255,9 +286,9 @@ def _build_policy_modules(
     sessions: SessionInfo,
     exempt_domains: Sequence[str],
     platform: str,
+    runtime: tuple[AgentConfig, OfflinePolicyStrategy],
 ) -> list[Module]:
-    data_dir = ctx.data_dir
-    config, strategy = _runtime_config(data_dir)
+    data_dir, (config, strategy) = ctx.data_dir, runtime
     engine = PolicyEngine(
         bus,
         ctx,

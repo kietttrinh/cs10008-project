@@ -1,4 +1,4 @@
-<!-- source: PRIVACY.md sha256: 4bf9dbc9c5a80ce3d31301fae26b18ba5acab9364f0a5df57d1642f268e6ee23 — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: 3e10613f8e332f971fb92251462e95ab72d4cec4bc8f3abd5305caa1070b49d5 — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
@@ -87,6 +87,7 @@ IPC `PolicyChanges` and the child view of the audit page show only signed policy
 | Technical logs (no `subject`) | Debugging | 5 files × 2 MB, rotated |
 | The child's tray language (`%APPDATA%\OGK\prefs.json`) | Show the language the child chose; **never sent to the server**, the parent cannot force it | Until uninstall |
 | Rule change log, one file per child (`rule_changes\<child_id>.jsonl`): rule codes, numbers, blocked domain and app names, category verdicts and the SafeSearch level, the parent's display name, policy issue times, and a rule snapshot for comparison (including executable hashes) | Let the child see what their parents changed, even while offline | Keep up to 100 newest entries per child. The `purge` command keeps this file because it holds rules. A child's tray reads only that child's file. Removed when the child is unbound or at uninstall |
+| Messages between the tray and the service over the local channel (named pipe): status, remaining time, reason codes, blocked app or domain names, idle seconds, the file name of the program in use, the child's requests | Show them to the child and count time correctly; **this channel sends nothing off the PC** | Memory only; this channel stores nothing |
 
 ## 6. What OGK **NEVER** collects
 

@@ -73,7 +73,7 @@ Ký hiệu mức: **[M]** Bắt buộc · **[S]** Nên có · **[C]** Có thì t
 | F1.1 | M | Là phụ huynh, tôi đặt hạn mức theo ngày riêng cho ngày thường và cuối tuần | Given quota 3 phút; When trẻ dùng liên tục; Then máy khóa ở phút 3 ± 5 s (sau ân hạn 60 s) |
 | F1.2 | M | Là phụ huynh, tôi đặt lịch tuần cho phép/khóa độ phân giải 30 phút (ma trận 7×48) | Given ô hiện tại = khóa; Then máy khóa trong ≤ 5 s kể từ đầu ô |
 | F1.3 | M | Hệ thống chỉ đếm thời gian dùng thực | Không tính khi màn hình khóa, phiên ngắt, hoặc không thao tác > 5 phút; sai số ≤ ±30 s/giờ so với đồng hồ bấm tay |
-| F1.4 | M | Là trẻ, em được cảnh báo trước 10, 5, 1 phút và có 60 s ân hạn để lưu bài | Quan sát toast ở 3 mốc; đếm ngược 60 s hiển thị toàn màn hình nhưng có nút "Lưu bài xong" |
+| F1.4 | M | Là trẻ, em được cảnh báo trước 10, 5, 1 phút và có 60 s ân hạn để lưu bài | Quan sát toast ở 3 mốc; thẻ đếm ngược 60 s luôn nổi trên cùng (thu gọn/kéo thả được để không che hộp thoại lưu bài) có nút "Em lưu bài xong rồi" |
 | F1.5 | M | Hệ thống chống chỉnh đồng hồ | Lùi đồng hồ 3 giờ: quota không tăng; ghi sự kiện (ghi qua `type=locked`/audit `clock_tamper` ở heartbeat status) |
 | F1.6 | S | Ngân sách theo nhóm ứng dụng (học tập không giới hạn, trò chơi 45 phút) | Hai bộ đếm độc lập; dùng game không trừ quota học tập |
 | F1.7 | C | Thưởng giờ khi hoàn thành nhiệm vụ | Phụ huynh tạo nhiệm vụ → đánh dấu hoàn thành → +N phút |
