@@ -114,6 +114,8 @@ class TrayPresenter:
         if isinstance(msg, ipc.Warn):
             return TrayEffect(toast=(self.tr.t("app.name"), self.tr.t("warn.minutes_left", count=msg.minutes_left)))
         if isinstance(msg, ipc.ShowBlocked):
+            if self.phase in ("GRACE", "LOCKED"):
+                return None
             return TrayEffect(blocked=msg)
         if isinstance(msg, ipc.GraceStart):
             self.phase = "GRACE"

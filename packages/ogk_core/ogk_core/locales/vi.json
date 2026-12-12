@@ -55,6 +55,7 @@
   "reason.budget_exhausted": {
     "other": "Nhóm {category} đã dùng hết {count} phút hôm nay. Luật do {set_by} đặt."
   },
+  "reason.budget_exhausted_no_minutes": "Nhóm {category} đã hết thời gian hôm nay. Luật do {set_by} đặt.",
   "reason.quota_exhausted": "Bạn đã dùng hết thời gian cho phép hôm nay.",
   "reason.parent_lock": "Bố mẹ đang tạm khóa máy lúc này.",
   "reason.degraded_night": "Đang trong khung giờ nghỉ ban đêm (chưa tải được luật mới).",

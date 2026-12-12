@@ -82,7 +82,6 @@ class BlockedWindow(QWidget):
         self.presenter = presenter
         self.setWindowFlags(Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setStyleSheet(_STYLESHEET)
         self._build_ui()
 
@@ -141,6 +140,8 @@ class BlockedWindow(QWidget):
 
         self.close_btn = QPushButton("", card)
         self.close_btn.setObjectName("closeBtn")
+        self.close_btn.setDefault(True)
+        self.close_btn.setAutoDefault(True)
         self.close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.close_btn.clicked.connect(self.dismiss)
         layout.addWidget(self.close_btn)
@@ -153,6 +154,7 @@ class BlockedWindow(QWidget):
         self.body_label.setText(snap.body)
         self.wrong_block_btn.setText(snap.wrong_block_label)
         self.wrong_block_btn.setAccessibleName(snap.wrong_block_label)
+        self.wrong_block_btn.setVisible(snap.can_appeal)
         self.close_btn.setText(snap.close_label)
         self.close_btn.setAccessibleName(snap.close_label)
 
@@ -183,9 +185,13 @@ class BlockedWindow(QWidget):
         self._fit_screen()
         self.show()
         self.raise_()
+        self.activateWindow()
+        self.close_btn.setFocus()
 
     def _on_wrong_block(self) -> None:
         subject = self.presenter.decision.subject if self.presenter.decision is not None else ""
+        if not subject:
+            return
         self.wrong_block_clicked.emit(subject)
         self.dismiss()
 

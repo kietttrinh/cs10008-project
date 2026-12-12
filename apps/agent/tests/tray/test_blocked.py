@@ -95,21 +95,51 @@ def test_f6_4_blocked_presenter_renders_schedule_and_quota_vi_en() -> None:
         assert q_snap.icon_glyph == "⏳"
         assert q_snap.title == exp_quota
         assert q_snap.category_label == ""
+        assert not q_snap.can_appeal
+        assert not tr.missing, (loc, tr.missing)
+
+    # Service sends budget_exhausted with minutes=None: must not raise KeyError('count').
+    budget_none = ipc.ShowBlocked(
+        decision=ipc.DecisionView(
+            kind="app",
+            subject="minecraft.exe",
+            category="games",
+            reason_code="budget_exhausted",
+            set_by="Mẹ",
+            minutes=None,
+        )
+    )
+    for loc in ("vi", "en"):
+        tr = Translator(locale=loc)
+        snap = BlockedPresenter(tr).show(budget_none)
+        assert "Mẹ" in snap.body
+        assert snap.can_appeal
         assert not tr.missing, (loc, tr.missing)
 
 
-def test_nt4_blocked_presenter_dedupes_repeated_subject() -> None:
+def test_nt4_blocked_presenter_dedupes_repeated_and_alternating_subjects() -> None:
     now = [100.0]
     p = BlockedPresenter(Translator(locale="en"), dedupe_sec=5.0, clock=lambda: now[0])
-    dom = _domain_blocked()
-    app = _app_blocked()
+    dom_a = ipc.ShowBlocked(
+        decision=ipc.DecisionView(
+            kind="domain", subject="a.test", category="games", reason_code="category_blocked", set_by="Mẹ"
+        )
+    )
+    dom_b = ipc.ShowBlocked(
+        decision=ipc.DecisionView(
+            kind="domain", subject="b.test", category="games", reason_code="category_blocked", set_by="Mẹ"
+        )
+    )
 
-    assert p.accept(dom) is not None
-    now[0] += 2.0
-    assert p.accept(dom) is None  # same (kind, subject) within 5 s is ignored
-    assert p.accept(app) is not None  # different subject is shown immediately
+    accepted = 0
+    for i in range(20):
+        now[0] += 0.1
+        if p.accept(dom_a if i % 2 == 0 else dom_b) is not None:
+            accepted += 1
+    assert accepted == 2  # a.test once + b.test once, not 20
+
     now[0] += 5.0
-    assert p.accept(app) is not None  # after dedupe_sec expires, shown again
+    assert p.accept(dom_a) is not None  # after dedupe_sec expires, shown again
 
 
 def test_f6_2_blocked_presenter_retranslates_without_losing_decision() -> None:
@@ -139,3 +169,12 @@ def test_nt4_tray_presenter_emits_blocked_effect() -> None:
     effect = tray.handle(msg)
     assert effect is not None
     assert effect.blocked == msg
+
+    # ShowBlocked must not cover the grace countdown or locked screen.
+    tray.handle(ipc.GraceStart(seconds=60, decision=msg.decision))
+    assert tray.phase == "GRACE"
+    assert tray.handle(msg) is None
+
+    tray.handle(ipc.LockNow(decision=msg.decision))
+    assert tray.phase == "LOCKED"
+    assert tray.handle(msg) is None

@@ -168,6 +168,8 @@ def test_nt4_blocked_window_close_hides_cleanly(qapp, tmp_path):
     app.handle(ipc.ShowBlocked(decision=decision))
     win = app.blocked_window
     assert win.isVisible()
+    assert not win.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+    assert win.close_btn.isDefault()
     assert not win.grab().isNull()
 
     win.close_btn.click()
@@ -176,11 +178,22 @@ def test_nt4_blocked_window_close_hides_cleanly(qapp, tmp_path):
     # Esc key also dismisses cleanly; repeated same decision within dedupe_sec does not reopen.
     app.handle(ipc.ShowBlocked(decision=decision))
     assert not win.isVisible()  # deduped within 5 s
-    win.presenter._last_shown_mono -= 10.0
+    win.presenter._recent.clear()
     app.handle(ipc.ShowBlocked(decision=decision))
     assert win.isVisible()
     qapp.sendEvent(win, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier))
     assert not win.isVisible()
+
+    # Empty subject (e.g. schedule/quota) hides wrong_block_btn and never emits empty subject.
+    empty_subj = ipc.DecisionView(kind="quota", subject="", category="", reason_code="quota_exhausted", set_by="")
+    requests: list[tuple[str, str]] = []
+    app.child_request.connect(lambda kind, subj: requests.append((kind, subj)))
+    app.handle(ipc.ShowBlocked(decision=empty_subj))
+    assert win.isVisible()
+    assert win.wrong_block_btn.isHidden()
+    win._on_wrong_block()
+    assert requests == []
+    win.dismiss()
 
 
 def test_nt4_blocked_window_plain_text_escapes_html(qapp, tmp_path):
