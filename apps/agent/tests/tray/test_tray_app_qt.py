@@ -122,7 +122,7 @@ def test_f3_3_today_tab_switches_inline_inside_popup_and_retranslates(qapp, tmp_
     app.handle(
         ipc.TodayReport(
             items=[
-                ipc.TodayItem(subject="olm.vn", category="education", seconds=1200),
+                ipc.TodayItem(subject="study.example", category="education", seconds=1200),
                 ipc.TodayItem(subject="winword.exe", category="education", seconds=480),
                 ipc.TodayItem(subject="minecraft.exe", category="games", seconds=1800),
             ]
@@ -146,7 +146,7 @@ def test_f3_3_today_tab_switches_inline_inside_popup_and_retranslates(qapp, tmp_
     assert tv.summary_label.text() == "Đã dùng 52 / 90 phút hôm nay"
     assert tv.total_bar.value() == 58
     assert len(tv.row_widgets) == 6
-    assert "olm.vn, winword.exe" in tv.row_widgets["education"].subjects_label.text()
+    assert "study.example, winword.exe" in tv.row_widgets["education"].subjects_label.text()
     assert tv.row_widgets["games"].usage_label.text() == "30 / 45 phút (còn 15 phút)"
 
     app.switch("en")

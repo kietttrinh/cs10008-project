@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from ogk_core.i18n.translator import Translator
 from ogk_core.protocol import ipc
 
+NO_POLICY_QUOTA_SEC = 10**9
+
 ALL_CATEGORIES: tuple[str, ...] = (
     "education",
     "entertainment",
@@ -121,7 +123,7 @@ class TodayPresenter:
         rows = [self._build_row(cat, secs[cat], subjects[cat], total_sec) for cat in ALL_CATEGORIES]
         rows.sort(key=lambda r: (r.used_sec == 0 and not r.has_budget, -r.used_sec))
 
-        if self.status is not None:
+        if self.status is not None and self.status.quota_sec < NO_POLICY_QUOTA_SEC:
             rem_min = math.ceil(self.status.remaining_sec / 60)
             quota_min = self.status.quota_sec // 60
             used_min = max(0, quota_min - rem_min)

@@ -14,7 +14,7 @@ def _status() -> ipc.StatusUpdate:
 def _report() -> ipc.TodayReport:
     return ipc.TodayReport(
         items=[
-            ipc.TodayItem(subject="olm.vn", category="education", seconds=1200),
+            ipc.TodayItem(subject="study.example", category="education", seconds=1200),
             ipc.TodayItem(subject="winword.exe", category="education", seconds=480),
             ipc.TodayItem(subject="minecraft.exe", category="games", seconds=1800),
             ipc.TodayItem(subject="msedge.exe", category="uncategorized", seconds=900),
@@ -49,7 +49,7 @@ def test_f3_3_today_presenter_budget_and_study_note_vi_en() -> None:
     snap_vi = presenter.update_report(_report())
 
     rows_vi = {row.category: row for row in snap_vi.rows}
-    assert "olm.vn, winword.exe" == rows_vi["education"].subjects_text
+    assert "study.example, winword.exe" == rows_vi["education"].subjects_text
     assert rows_vi["education"].usage_text == "28 phút"
     assert rows_vi["education"].note_text == "Tuyệt vời!"
     assert rows_vi["games"].usage_text == "30 / 45 phút (còn 15 phút)"
@@ -70,7 +70,9 @@ def test_f6_2_today_presenter_retranslates_live() -> None:
     tr = Translator(locale="en")
     presenter = TodayPresenter(tr)
     presenter.update_status(_status())
-    presenter.update_report(ipc.TodayReport(items=[ipc.TodayItem(subject="olm.vn", category="education", seconds=60)]))
+    presenter.update_report(
+        ipc.TodayReport(items=[ipc.TodayItem(subject="study.example", category="education", seconds=60)])
+    )
     en_rows = {row.category: row for row in presenter.snapshot().rows}
     assert en_rows["education"].usage_text == "1 minute"
 
@@ -88,4 +90,12 @@ def test_f3_3_today_presenter_empty_state() -> None:
     assert snap.used_pct == 0
     assert snap.empty_text == "Chưa có dữ liệu sử dụng hôm nay."
     assert len(snap.rows) == 6
+    assert not tr.missing
+
+    # Sentinel quota_sec=10**9 ("no policy") must show loading, not "16666666 minutes"
+    presenter.update_status(ipc.StatusUpdate(phase="ACTIVE", remaining_sec=10**9, quota_sec=10**9))
+    no_pol = presenter.snapshot()
+    assert no_pol.summary_text == tr.t("common.loading")
+    assert no_pol.remaining_text == ""
+    assert no_pol.used_pct == 0
     assert not tr.missing
