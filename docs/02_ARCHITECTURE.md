@@ -39,7 +39,7 @@ flowchart LR
 | Hiện đồng hồ, toast, cửa sổ lý do, nút xin giờ, đo idle, gọi `LockWorkStation` | **Tray** (quyền user) | Chỉ tiến trình trong phiên người dùng mới làm được |
 | Trẻ kill tray? | Service phát hiện mất kết nối pipe → khởi động lại tray bằng `CreateProcessAsUser` (token từ `WTSQueryUserToken`) → 3 lần thất bại → `SUSPENDED_NO_UI` (NT1: không có icon thì không cưỡng chế) và báo phụ huynh | Minh bạch, không "ẩn" |
 
-**Nhiều trẻ trên một máy (T-084, đề xuất).** Service vẫn là một tiến trình cho mỗi máy. Service giữ ánh xạ cục bộ `tài khoản Windows (SID) → hồ sơ trẻ` trong `C:\ProgramData\OGK\profiles.json` (không bao giờ gửi lên server). Tray là một tiến trình **cho mỗi phiên tương tác**; service chỉ chấp nhận một tray sau khi tự suy ra phiên của tray đó từ hệ điều hành (`GetNamedPipeClientProcessId` → `ProcessIdToSessionId`), không bao giờ dựa vào con số do tray tự báo. Khi tài khoản đang hoạt động không có ánh xạ (tài khoản Administrator của phụ huynh), service không đếm giờ, không lọc và không đòi hỏi tray. Một trẻ cũng có thể dùng nhiều máy: quan hệ trẻ ↔ máy là nhiều-nhiều (§5).
+**Nhiều trẻ trên một máy (T-084).** Service vẫn là một tiến trình cho mỗi máy. Service giữ ánh xạ cục bộ `tài khoản Windows (SID) → hồ sơ trẻ` trong `C:\ProgramData\OGK\profiles.json` (không bao giờ gửi lên server). Tray là một tiến trình **cho mỗi phiên tương tác**; service chỉ chấp nhận một tray sau khi tự suy ra phiên của tray đó từ hệ điều hành (`GetNamedPipeClientProcessId` → `ProcessIdToSessionId`), không bao giờ dựa vào con số do tray tự báo. Khi tài khoản đang hoạt động không có ánh xạ (tài khoản Administrator của phụ huynh), service không đếm giờ, không lọc và không đòi hỏi tray. Một trẻ cũng có thể dùng nhiều máy: quan hệ trẻ ↔ máy là nhiều-nhiều (§5).
 
 ## 2. Lựa chọn công nghệ (giữ, thay thế, lý do)
 
@@ -478,7 +478,7 @@ Ghi chú thiết kế:
 - **Chỉ mục:** `usage_event(child_id, ts)`, `daily_rollup(child_id, day)`; dashboard đọc từ `daily_rollup` (tính sẵn mỗi 5 phút) → nhanh, tiết kiệm.
 - **Audit append-only + hash chain:** `hash = SHA256(prev_hash || canonical(row))` — sửa 1 dòng giữa chừng sẽ làm đứt chuỗi → phát hiện (Integrity).
 - **Retention:** `DELETE FROM usage_event WHERE ts < now() - 90 days` chạy mỗi giờ theo lô 5 000 dòng (không khóa DB lâu); `daily_rollup` cũng 90 ngày.
-- **Quan hệ nhiều-nhiều trẻ ↔ thiết bị (T-084).** Một trẻ có thể dùng nhiều máy và một máy có thể phục vụ nhiều trẻ (`device_profile`). Thiết bị thuộc sở hữu của một phụ huynh (`device.parent_id`), nên xóa một trẻ chỉ xóa liên kết và dữ liệu của trẻ đó, không bao giờ xóa máy dùng chung hay dữ liệu của anh/chị/em. Quy tắc (ở repository, có thể thêm FK ghép): `child.parent_id = device.parent_id`; mỗi thiết bị có tối đa một số hồ sơ cố định (spec T-084 D9; heartbeat tăng theo số này). Ánh xạ *tài khoản Windows → trẻ* **không** nằm trong mô hình này: nó chỉ tồn tại trên máy. Actor `child-view` trở thành `Actor(role="child-view", device_id, allowed_child_ids)`, nên tray của một trẻ không bao giờ đọc được báo cáo của anh/chị/em.
+- **Quan hệ nhiều-nhiều trẻ ↔ thiết bị (T-084).** Một trẻ có thể dùng nhiều máy và một máy có thể phục vụ nhiều trẻ (`device_profile`). Thiết bị thuộc sở hữu của một phụ huynh (`device.parent_id`), nên xóa một trẻ chỉ xóa liên kết và dữ liệu của trẻ đó, không bao giờ xóa máy dùng chung hay dữ liệu của anh/chị/em. Quy tắc (ở repository, có thể thêm FK ghép): `child.parent_id = device.parent_id`; mỗi thiết bị có tối đa 3 hồ sơ (spec T-084 D9; heartbeat tăng theo số này). Ánh xạ *tài khoản Windows → trẻ* **không** nằm trong mô hình này: nó chỉ tồn tại trên máy. Actor `child-view` trở thành `Actor(role="child-view", device_id, allowed_child_ids)`, nên tray của một trẻ không bao giờ đọc được báo cáo của anh/chị/em.
 - **`command.child_id`** nằm trong body đã ký. `purge` có hiệu lực dài (30 ngày) hoặc được ký lại khi giao, để máy đang offline vẫn nhận được; xóa trẻ thì xóa luôn các lệnh đang chờ của trẻ đó (máy offline sau đó nhận ra việc gỡ từ heartbeat).
 - **Xóa theo yêu cầu:** transaction xóa các bảng lịch sử của trẻ (sự kiện sử dụng, yêu cầu, rollup) theo `child_id` + tạo `COMMAND(kind=purge, child_id)` cho mọi thiết bị có `device_profile` của trẻ. Trẻ, policy đã ký và liên kết vẫn giữ. Bốn kết quả vẫn tách bạch: xóa trẻ, xóa thiết bị, gỡ liên kết, xóa lịch sử (spec T-084 D5).
 
@@ -494,7 +494,7 @@ Tiền tố `/api/v1`. Lỗi trả theo **RFC 9457 Problem Details** (`applicati
 | POST | `/enroll` | Agent | Đổi mã lấy `device_id` + token + public key ký policy (`server_pubkey`, `kid`) + `server_time`; tạo thiết bị (chủ sở hữu = phụ huynh của mã) và `device_profile` đầu tiên | 201 / 404 (mã không tồn tại) / 409 (đã dùng) / 410 (hết hạn) / 422 / 429 (5/phút/IP, `Retry-After`) |
 | POST | `/children` | Phụ huynh + CSRF | Tạo hồ sơ trẻ `{display_name, birth_year}` → `child_id`, preset theo độ tuổi và policy v1 đã ký; `parent_id` lấy từ phiên (T-084, cùng T-050) | 201 / 422 |
 | POST | `/devices/{did}/profiles` | Agent (Bearer của thiết bị) | Gắn thêm một trẻ vào máy này (`{did}` phải là thiết bị đã xác thực, nếu không thì 404 và mã vẫn chưa dùng) bằng mã dùng 1 lần (cùng phụ huynh, trong giới hạn số hồ sơ mỗi thiết bị) → `{child_id}`; sau đó policy được lấy bằng `GET /policy?child_id=` (T-084) | 201 / 200 (đã gắn) / 401 / 404 (mã không tồn tại hoặc thuộc gia đình khác) / 409 / 410 / 422 / 429 |
-| DELETE | `/devices/{did}/profiles/{cid}` | Phụ huynh + CSRF | Gỡ liên kết trẻ khỏi máy; đưa `purge(cid)` vào hàng đợi cho máy đó (T-084) | 204 |
+| DELETE | `/devices/{did}/profiles/{cid}` | Phụ huynh + CSRF | Gỡ liên kết trẻ khỏi máy; đưa `purge(cid)` vào hàng đợi cho máy đó. Gỡ liên kết **cuối cùng** của máy thì thu hồi thiết bị trong cùng giao dịch (spec T-084 D10) | 204 |
 | POST | `/token/refresh` | Agent | Xoay vòng refresh token (phát hiện tái sử dụng → thu hồi cả họ + thu hồi thiết bị); mọi lỗi token = 401 `invalid_refresh` | 200 / 401 / 422 |
 | POST | `/heartbeat` | Agent | Trạng thái + `policy_version` → `latest_version`, `pending_commands`, `server_time`. Khi có nhiều hồ sơ được gắn, nó còn mang `active_child_id` và `policy_versions`, và phản hồi có `latest_policy_versions` (T-084, §6.1) | 200 |
 | GET | `/policy?child_id=<cid>` | Agent | Policy đã ký của một trẻ; hỗ trợ `If-None-Match` (`ETag: "<child_id>:v<n>"`). Chỉ được bỏ `child_id` khi đúng một trẻ được gắn; nhiều trẻ được gắn mà không có `child_id` → 400 `child_id_required` | 200 / 304 / 400 / 404 |
@@ -549,7 +549,7 @@ Tiền tố `/api/v1`. Lỗi trả theo **RFC 9457 Problem Details** (`applicati
  "pending_commands": [], "next_heartbeat_sec": 60}
 ```
 
-`policy_version` / `latest_policy_version` vẫn mang nghĩa "phiên bản của trẻ đang hoạt động" và bằng `0` khi không có trẻ nào có ánh xạ đang hoạt động. `state`, `used_today_sec` và `budget_used` thuộc về `active_child_id`. `latest_policy_versions` cũng là danh sách chuẩn về các hồ sơ đã gắn: việc gỡ liên kết được nhận ra khi một trẻ biến mất khỏi danh sách này. Máy nào từng có hồ sơ thứ hai thì tiếp tục gửi map này, kể cả khi chỉ còn một hoặc không còn hồ sơ nào, và server luôn trả lại map (kể cả khi nó chỉ có một mục hoặc rỗng); agent đối chiếu tệp và ánh xạ cục bộ với map trước khi áp dụng luật hoặc tải lên, nên máy đang offline lúc trẻ bị xóa vẫn biết được khi kết nối lại. Mỗi hồ sơ thêm làm tăng 84 byte cho mỗi nhịp (xem `03 §10.3`); không trường nào mang mức sử dụng của các máy khác, hạn mức được đếm theo từng máy.
+`policy_version` / `latest_policy_version` vẫn mang nghĩa "phiên bản của trẻ đang hoạt động" và bằng `0` khi không có trẻ nào có ánh xạ đang hoạt động. `state`, `used_today_sec` và `budget_used` thuộc về `active_child_id`. `latest_policy_versions` cũng là danh sách chuẩn về các hồ sơ đã gắn: việc gỡ liên kết được nhận ra khi một trẻ biến mất khỏi danh sách này. Máy nào từng có hồ sơ thứ hai thì tiếp tục gửi map này, kể cả khi chỉ còn một hồ sơ, và server luôn trả lại map (kể cả khi nó chỉ có một mục); khi hồ sơ cuối cùng bị gỡ thì thiết bị bị thu hồi, agent nhận `401` khi kết nối lại, xóa mọi dữ liệu trẻ trên máy (như khi gỡ cài đặt) và ngừng áp dụng luật cho tới khi được ghép đôi lại (spec T-084 D10); agent đối chiếu tệp và ánh xạ cục bộ với map trước khi áp dụng luật hoặc tải lên, nên máy đang offline lúc trẻ bị xóa vẫn biết được khi kết nối lại. Mỗi hồ sơ thêm làm tăng 84 byte cho mỗi nhịp (xem `03 §10.3`); không trường nào mang mức sử dụng của các máy khác, hạn mức được đếm theo từng máy.
 
 **Command (đẩy qua WS, envelope có chữ ký):**
 
@@ -645,7 +645,7 @@ Agent **chủ động** mở kết nối WSS tới server và giữ mở (server
 
 `DELETE /children/{cid}/data` → server xóa trong 1 transaction, ghi audit (audit không chứa dữ liệu sử dụng), tạo lệnh `purge` (kèm id của trẻ) cho từng thiết bị có `device_profile` của trẻ → agent xóa các dòng outbox và cache rollup cục bộ **của trẻ đó** (liên kết, policy đã ký, ngưỡng rollback, bộ đếm hôm nay và nhật ký thay đổi luật vẫn giữ) → ack. Thiết bị offline nhận lệnh ở heartbeat kế tiếp. Các sự kiện còn chờ trong outbox cũ không được tạo lại dữ liệu, nên việc tiếp nhận (ingest) bị đóng theo từng cặp (thiết bị, trẻ) cho tới khi thiết bị đó ack purge; một máy offline không chặn các máy khác (spec T-084 D5).
 
-### 7.6 Hồ sơ đang hoạt động trên máy dùng chung (T-084, đề xuất)
+### 7.6 Hồ sơ đang hoạt động trên máy dùng chung (T-084)
 
 ```mermaid
 sequenceDiagram
@@ -671,7 +671,7 @@ sequenceDiagram
 | khởi động / resume | đối soát phiên console, trạng thái khóa, SID và ánh xạ trước khi cưỡng chế |
 | chưa xác định (không có console, tra token thất bại) | pass-through, trạng thái tạm dừng hiển thị rõ, thử lại |
 
-Trình cài đặt đặt `HideFastUserSwitching=1` (có công bố, khôi phục giá trị cũ khi gỡ cài đặt) nên thông thường chỉ có một phiên người dùng. Đây là biện pháp hỗ trợ sử dụng, không phải ranh giới bảo mật (Windows Home có thể bỏ qua nó, và `tsdiscon`, RDP hoặc một phiên đã mở sẵn vẫn cho phép có phiên thứ hai); khi agent thấy nhiều hơn một phiên người dùng, nó ghi log cảnh báo không chứa dữ liệu cá nhân `concurrent_user_sessions_detected`. Mọi nội dung trong mục này chỉ là đề xuất cho tới khi spec T-084 được duyệt.
+Trình cài đặt đặt `HideFastUserSwitching=1` (có công bố, khôi phục giá trị cũ khi gỡ cài đặt) nên thông thường chỉ có một phiên người dùng. Đây là biện pháp hỗ trợ sử dụng, không phải ranh giới bảo mật (Windows Home có thể bỏ qua nó, và `tsdiscon`, RDP hoặc một phiên đã mở sẵn vẫn cho phép có phiên thứ hai); khi agent thấy nhiều hơn một phiên người dùng, nó ghi log cảnh báo không chứa dữ liệu cá nhân `concurrent_user_sessions_detected`.
 
 ## 8. Hướng dẫn mở rộng (dành cho dev sau này)
 

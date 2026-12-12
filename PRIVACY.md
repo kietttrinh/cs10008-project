@@ -2,7 +2,7 @@
 
 > Nguyên tắc: **trường nào không giải thích được mục đích thì không được tồn tại.** Mọi thay đổi bảng này phải được duyệt trong PR có nhãn `privacy` (agent coding được cấu hình để từ chối thêm trường mà không cập nhật file này).
 >
-> Các dòng đánh dấu *(T-084, đề xuất)* mô tả dữ liệu chỉ tồn tại sau khi thiết kế nhiều hồ sơ trong `docs/specs/T-084.md` được duyệt và triển khai.
+> Các dòng đánh dấu *(T-084)* mô tả dữ liệu của thiết kế nhiều hồ sơ đã được duyệt trong `docs/specs/T-084.md`; dữ liệu này chỉ tồn tại sau khi thiết kế được triển khai.
 >
 > Cơ sở: Nghị định 13/2023/NĐ-CP về bảo vệ dữ liệu cá nhân — dữ liệu của trẻ em được xử lý khi có sự đồng ý của cha mẹ/người giám hộ (ghi nhận tại bước ghép đôi thiết bị). Dữ liệu chỉ nằm trên máy chủ do gia đình/nhà trường vận hành; **không gửi cho bất kỳ bên thứ ba nào**.
 
@@ -36,9 +36,9 @@
 | Public key thiết bị | Xác thực thiết bị | Công khai theo bản chất | Đến khi gỡ thiết bị | Không hiển thị |
 | Băm refresh token | Phiên thiết bị | SHA-256 | 30 ngày | Không ai |
 | Băm mã ghép đôi (`enroll_code`) | Ghép đôi máy mới với đúng trẻ, hoặc thêm một trẻ khác vào máy đã ghép đôi | SHA-256 (không lưu mã gốc) | Hiệu lực 10 phút, dùng 1 lần; xóa cùng trẻ | Không ai |
-| *(T-084, đề xuất)* Chủ sở hữu thiết bị (`device.parent_id`) | Máy thuộc về phụ huynh đã ghép đôi nó, nên xóa một trẻ không bao giờ xóa máy hay dữ liệu của anh/chị/em | Id tài khoản nội bộ | Đến khi gỡ thiết bị hoặc xóa tài khoản | Không hiển thị |
-| *(T-084, đề xuất)* Liên kết giữa thiết bị và trẻ (`device_profile`: `device_id`, `child_id`, `created_at`) | Nhiều trẻ có thể dùng chung một máy và một trẻ có thể dùng nhiều máy; kiểm tra sự kiện hoặc lệnh nêu đúng trẻ thật sự dùng máy đó. **Không chứa tên tài khoản Windows hay SID** | Chỉ có id nội bộ | Đến khi xóa trẻ, thiết bị hoặc liên kết | Phụ huynh |
-| *(T-084, đề xuất)* Trẻ được lệnh nhắm tới (`command.child_id`) | Lệnh khóa, thêm giờ hoặc xóa dữ liệu chỉ tác động lên một trẻ (là một phần của lệnh đã ký) | Id nội bộ | Như lệnh | Không hiển thị |
+| *(T-084)* Chủ sở hữu thiết bị (`device.parent_id`) | Máy thuộc về phụ huynh đã ghép đôi nó, nên xóa một trẻ không bao giờ xóa máy hay dữ liệu của anh/chị/em | Id tài khoản nội bộ | Đến khi gỡ thiết bị hoặc xóa tài khoản | Không hiển thị |
+| *(T-084)* Liên kết giữa thiết bị và trẻ (`device_profile`: `device_id`, `child_id`, `created_at`) | Nhiều trẻ có thể dùng chung một máy và một trẻ có thể dùng nhiều máy; kiểm tra sự kiện hoặc lệnh nêu đúng trẻ thật sự dùng máy đó. **Không chứa tên tài khoản Windows hay SID** | Chỉ có id nội bộ | Đến khi xóa trẻ, thiết bị hoặc liên kết | Phụ huynh |
+| *(T-084)* Trẻ được lệnh nhắm tới (`command.child_id`) | Lệnh khóa, thêm giờ hoặc xóa dữ liệu chỉ tác động lên một trẻ (là một phần của lệnh đã ký) | Id nội bộ | Như lệnh | Không hiển thị |
 
 Cookie `ogk_lang` (`vi`/`en`, 1 năm) chỉ lưu lựa chọn ngôn ngữ ở trang đăng nhập; không dùng để theo dõi.
 
@@ -70,9 +70,9 @@ IPC `PolicyChanges` và góc nhìn của trẻ trên trang nhật ký kiểm to�
 | Dữ liệu | Mục đích | Thời hạn |
 |---------|---------|----------|
 | Policy đã ký gần nhất của **từng trẻ** gắn với máy này (`policies\<child_id>.json`) và mốc chống rollback (`<child_id>.floor`) | Hoạt động khi mất mạng; nhiều trẻ có thể dùng chung máy, mỗi trẻ có quy tắc riêng | Đến khi có policy mới; bị xóa cho một trẻ khi trẻ bị gỡ liên kết hoặc khi gỡ cài đặt máy |
-| *(T-084, đề xuất)* Ánh xạ tài khoản–trẻ (`profiles.json`: SID tài khoản Windows → `child_id`) | Biết quy tắc của trẻ nào áp dụng khi một tài khoản Windows đang dùng máy. **Không bao giờ gửi lên server, không bao giờ ghi vào bất kỳ log nào, chỉ SYSTEM và Administrators đọc được**; tên tài khoản hoàn toàn không được lưu | Xóa khi hồ sơ bị gỡ liên kết hoặc khi gỡ cài đặt |
-| *(T-084, đề xuất)* Bộ đếm theo từng trẻ (`state.json`: ngày, số giây đã dùng, ngân sách theo danh mục, và các trường agent đã giữ sẵn ở đó — mốc thời gian tin cậy, trạng thái cảnh báo, số phút cộng thêm, tên phụ huynh đã khóa, lịch ghi đè) | Giữ hạn mức hằng ngày đúng qua các lần khởi động lại và khi các trẻ đổi tài khoản. Lệnh `purge` không đặt lại các bộ đếm này (làm vậy sẽ tặng thêm giờ miễn phí) | Đến khi trẻ bị gỡ liên kết hoặc gỡ cài đặt máy |
-| *(T-084, đề xuất)* Giá trị cũ của thiết lập chuyển đổi người dùng nhanh của Windows (do installer lưu) | Khôi phục thiết lập của máy khi gỡ cài đặt; áp dụng cho cả máy, không theo từng trẻ | Đến khi gỡ cài đặt |
+| *(T-084)* Ánh xạ tài khoản–trẻ (`profiles.json`: SID tài khoản Windows → `child_id`) | Biết quy tắc của trẻ nào áp dụng khi một tài khoản Windows đang dùng máy. **Không bao giờ gửi lên server, không bao giờ ghi vào bất kỳ log nào, chỉ SYSTEM và Administrators đọc được**; tên tài khoản hoàn toàn không được lưu | Xóa khi hồ sơ bị gỡ liên kết hoặc khi gỡ cài đặt |
+| *(T-084)* Bộ đếm theo từng trẻ (`state.json`: ngày, số giây đã dùng, ngân sách theo danh mục, và các trường agent đã giữ sẵn ở đó — mốc thời gian tin cậy, trạng thái cảnh báo, số phút cộng thêm, tên phụ huynh đã khóa, lịch ghi đè) | Giữ hạn mức hằng ngày đúng qua các lần khởi động lại và khi các trẻ đổi tài khoản. Lệnh `purge` không đặt lại các bộ đếm này (làm vậy sẽ tặng thêm giờ miễn phí) | Đến khi trẻ bị gỡ liên kết hoặc gỡ cài đặt máy |
+| *(T-084)* Giá trị cũ của thiết lập chuyển đổi người dùng nhanh của Windows (do installer lưu) | Khôi phục thiết lập của máy khi gỡ cài đặt; áp dụng cho cả máy, không theo từng trẻ | Đến khi gỡ cài đặt |
 | Outbox sự kiện (mỗi dòng mang `child_id` của nó) | Đồng bộ sau khi có mạng | Xóa ngay khi server xác nhận; các dòng của một trẻ bị xóa khi có lệnh `purge` cho trẻ đó |
 | Cache SHA-256 file thực thi (`path, size, mtime, hash`) | Không băm lại file lớn | Đến khi gỡ cài đặt |
 | Cache DNS (RAM) | Tăng tốc | Theo TTL, mất khi tắt máy |
