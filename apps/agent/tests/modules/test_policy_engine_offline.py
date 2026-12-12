@@ -74,7 +74,8 @@ async def test_f4_7_contact_restores_normal(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("seconds_older", [0, 1])
-async def test_stale_contact_does_not_postpone_degraded_mode(tmp_path: Path, seconds_older: int) -> None:
+async def test_f4_6_stale_contact_ignored(tmp_path: Path, seconds_older: int) -> None:
+    """An older or equal server timestamp must not reset the offline timer or postpone degraded mode."""
     setup = EngineSetup(tmp_path / "policy.json")
     modes = record_modes(setup.bus)
     async with setup.running():
@@ -87,6 +88,7 @@ async def test_stale_contact_does_not_postpone_degraded_mode(tmp_path: Path, sec
         await setup.engine.refresh_offline()
 
         assert setup.engine.effective_rules() == DEGRADED
+        assert setup.engine.offline_mode == "degraded_safe"
         assert modes == ["degraded_safe"]
 
 
