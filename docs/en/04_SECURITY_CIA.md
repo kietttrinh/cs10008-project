@@ -1,4 +1,4 @@
-<!-- source: docs/04_SECURITY_CIA.md sha256: e1e37c8f34b060d1299e63efa0434daa18477ccd78b0c23c496cffc4160adc93 — update this file whenever the source changes -->
+<!-- source: docs/04_SECURITY_CIA.md sha256: adb446a933cb63b8df253cd856de7180fa63df1c95dfcb6da35706535b5db21f — update this file whenever the source changes -->
 # 04 — Security through the CIA model and the threat model
 
 > **C**onfidentiality · **I**ntegrity · **A**vailability. Each measure below states which letter it protects, which threat it counters, and how it is tested. Lecture Chapter 1 `[1-60]`…`[1-64]` introduces the "bad guys": eavesdropping, identity spoofing, denial of service — we use them as the frame.
@@ -58,6 +58,7 @@ Every arrow that crosses a boundary = must have authentication + input validatio
 | I | **IDOR**: parent A reads the report of B's child by changing `child_id` | Another parent | C | The repository always filters `WHERE child.parent_id = :current_user` at the **query layer**; returns 404 | Automated test with 2 accounts |
 | I | Account enumeration through registration (201 vs 409) | Anyone | C | Generic `registration_failed`, equal timing (hash before lookup), rate limit 10/min/IP; residual risk accepted (T-085) | Register an existing email → 409, same timing |
 | I | Server DB leak | Someone with server access | C | AES-256-GCM for email/name/hostname; key in env; session/refresh tokens hashed | Read the DB file → no clear-text data |
+| I | The operator (shell on the server) reads children's data | Operator | C | No admin account; the application gives the CLI no children's data; only the `ogk` user reads the DB and key files (mode 600); one Linux account per operator, CLI run through `sudo -u ogk`; sudo log + `operator` in the audit. **Residual:** root or the `ogk` user can still read everything (T-085) | A user without the sudo right runs the CLI → cannot read the DB |
 | I | Logs containing personal data | Admin | C | structlog `redact_pii` with a key allowlist | Test that the log contains no email |
 | I | XSS on the dashboard | Someone injecting a malicious domain into `subject` | C, I | Jinja2 autoescape; CSP `default-src 'self'`; `subject` only allows valid domain-name characters | Send subject `<script>` → 422 |
 | **D**enial of service | API spam | Anyone | A | Token-bucket rate limit per IP and per device; 256 KB body limit; pagination | `hey`/`locust` 1 000 rps |
@@ -181,8 +182,8 @@ class ChildRepository:
             stmt = stmt.where(ChildRow.parent_id == actor.id)
         elif actor.role == "child-view":
             stmt = stmt.where(ChildRow.id == actor.child_id)  # T-084: ChildRow.id.in_(actor.allowed_child_ids), the children this device may serve (the service asks for the one child at the keyboard, derived from the tray's OS session)
-        elif actor.role != "admin":
-            raise NotFound()
+        else:
+            raise NotFound()  # T-085: no admin bypass; the operator gets no children's data through the app
         row = (await self.s.execute(stmt)).scalar_one_or_none()
         if row is None:
             raise NotFound()  # 404, not 403 — does not reveal that child_id exists

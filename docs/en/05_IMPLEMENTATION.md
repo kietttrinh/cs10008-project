@@ -1,4 +1,4 @@
-<!-- source: docs/05_IMPLEMENTATION.md sha256: f149f7fcd79702b429b9221e60100108c7255346407b629a2fa8f158b32fb5f7 — update this file whenever the source changes -->
+<!-- source: docs/05_IMPLEMENTATION.md sha256: ba3f4368d0a13a9036876e12af041add7afe92a6ef9a5dc054a4258a63ae5a4d — update this file whenever the source changes -->
 # 05 — Detailed implementation guide
 
 > From a blank machine to the demo. Each step has concrete commands, skeleton code and a "Definition of Done". The core has been moved into `packages/` and `apps/` and **its tests already pass** (the originals are still kept in [`reference/`](../../reference/)) (pytest, Linux) for the core: domain (schedule, time counting, clock-tamper protection), DnsGuard (UDP+TCP, pipeline, SafeSearch, cache) and server (idempotent ingest, anti-IDOR, command signing, WebSocket). The parts that call Windows APIs (service, WMI, DPAPI, firewall, tray) are skeletons that **must be tried out on Windows** during implementation.
@@ -262,7 +262,7 @@ async def append(self, actor, ip, action, target, old, new):
     self.s.add(AuditRow(**row, prev_hash=prev, hash=h))
 ```
 
-`verify_chain()` walks from the start and recomputes — used in tests and by the "Check log integrity" button on the admin dashboard.
+`verify_chain()` walks from the start and recomputes — used in tests and by the operator's CLI command `ogk_admin verify-audit` (T-085, T-047).
 
 ### 3.5 90-day retention
 

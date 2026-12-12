@@ -23,7 +23,7 @@
 
 | Trường | Mục đích | Bảo vệ | Thời hạn | Ai xem |
 |--------|---------|--------|----------|--------|
-| Email phụ huynh | Đăng nhập | AES-256-GCM + HMAC để tra cứu | Đến khi xóa tài khoản | Chính phụ huynh; admin (chỉ khi hỗ trợ) |
+| Email phụ huynh | Đăng nhập | AES-256-GCM + HMAC để tra cứu | Đến khi xóa tài khoản | Chính phụ huynh; bên vận hành, qua CLI trên server (chỉ khi hỗ trợ) |
 | Tên hiển thị của phụ huynh (`parent.account_name_enc`, ví dụ "Mẹ") | Cho trẻ biết ai đặt luật / ai khóa máy (NT4: "Luật do **Mẹ** đặt") **mà không lộ email hay id** | AES-256-GCM | Đến khi xóa tài khoản | Phụ huynh; trẻ |
 | Người gửi lệnh (`command.created_by`) | Biết ai đã gửi lệnh khóa / thêm giờ (NT4, kiểm toán) | Id nội bộ của tài khoản (không phải email); NULL khi tài khoản bị xóa | Cùng lệnh | Không hiển thị (trẻ chỉ thấy tên hiển thị ở trên) |
 | Băm mật khẩu | Xác thực | Argon2id (không đảo ngược) | Đến khi xóa tài khoản | Không ai |
@@ -65,10 +65,12 @@ Khi phụ huynh yêu cầu đặt lại mật khẩu (T-085), địa chỉ email
 
 | Trường | Mục đích | Thời hạn | Ai xem |
 |--------|---------|----------|--------|
-| `ts`, `actor_id`, `actor_role`, `action`, `target` | Minh bạch hai chiều (NT5), trách nhiệm giải trình | 1 năm (dài hơn sự kiện vì là bằng chứng thay đổi luật; không chứa dữ liệu sử dụng) | Phụ huynh; **trẻ xem được thay đổi luật của mình**; admin |
-| `ip` | Phát hiện truy cập bất thường vào tài khoản phụ huynh; ghi nơi diễn ra ghép đôi thiết bị (bằng chứng đồng ý `consent_recorded`, Nghị định 13/2023) và nơi phát sinh nghi vấn đánh cắp token thiết bị (`token_reuse_detected`); **không** ghi khi tạo tài khoản (`parent.registered` để `ip` trống, T-085) | 1 năm | Phụ huynh; admin (trẻ không thấy IP) |
+| `ts`, `actor_id`, `actor_role`, `action`, `target` | Minh bạch hai chiều (NT5), trách nhiệm giải trình | 1 năm (dài hơn sự kiện vì là bằng chứng thay đổi luật; không chứa dữ liệu sử dụng) | Phụ huynh; **trẻ xem được thay đổi luật của mình**; bên vận hành (qua CLI) |
+| `ip` | Phát hiện truy cập bất thường vào tài khoản phụ huynh; ghi nơi diễn ra ghép đôi thiết bị (bằng chứng đồng ý `consent_recorded`, Nghị định 13/2023) và nơi phát sinh nghi vấn đánh cắp token thiết bị (`token_reuse_detected`); **không** ghi khi tạo tài khoản (`parent.registered` để `ip` trống, T-085) | 1 năm | Phụ huynh; bên vận hành, qua CLI (trẻ không thấy IP) |
 | `old_value`, `new_value` | Biết luật thay đổi thế nào | 1 năm | Phụ huynh; trẻ |
 | `prev_hash`, `hash` | Phát hiện sửa/xóa nhật ký | 1 năm | Không hiển thị |
+
+Với thao tác chạy qua CLI trên server, audit ghi `actor_role = system` và tên user Linux của người vận hành (`operator`), để biết ai chịu trách nhiệm (T-085). Không có tài khoản admin.
 
 IPC `PolicyChanges` và góc nhìn của trẻ trên trang nhật ký kiểm toán chỉ hiển thị thay đổi luật đã ký và tên hiển thị (`actor_display`); không gửi IP, email hay dữ liệu sử dụng bổ sung.
 

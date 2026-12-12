@@ -49,7 +49,7 @@ Phụ huynh cần một công cụ giúp con dùng máy tính có giới hạn (
 | **Phụ huynh – chị Lan, 38 tuổi** | Bận rộn, không rành kỹ thuật | Cài đặt 5 phút, xem báo cáo trên điện thoại, duyệt "xin thêm giờ" bằng 1 chạm | Điện thoại Android, trình duyệt Chrome |
 | **Trẻ – bé An, 9 tuổi** | Học lớp 4, dùng máy học online và chơi game | Biết còn bao nhiêu phút, hiểu vì sao bị chặn, xin thêm giờ khi đang làm bài | Laptop Windows 11, tài khoản Standard |
 | **Trẻ – bé Minh, 13 tuổi** | Rành máy, thử lách luật | Muốn được tôn trọng, có quyền khiếu nại "chặn nhầm" | PC Windows 10 |
-| **Admin – thầy Hùng** | Quản trị server phòng lab/trường | Cài server, sao lưu, xem audit, thu hồi thiết bị | Linux VPS |
+| **Admin – thầy Hùng** | Quản trị server phòng lab/trường | Cài server, sao lưu, xem audit, thu hồi thiết bị (qua CLI trên server, không có tài khoản trên dashboard) | Linux VPS |
 
 ## 4. Nguyên tắc thiết kế bắt buộc (NT1–NT6) → Biểu hiện trong sản phẩm
 
@@ -140,7 +140,7 @@ Chi tiết ở [`04_SECURITY_CIA.md`](04_SECURITY_CIA.md). Tóm tắt yêu cầu
 | Kênh truyền | TLS 1.2+ (khuyến nghị 1.3); agent **ghim SPKI** của server, sai → từ chối |
 | Định danh thiết bị | Access token 15 phút + refresh token xoay vòng; gắn `device_id`; danh sách thu hồi |
 | Lưu trữ | AES-GCM cho trường nhạy cảm; khóa từ biến môi trường (server) / DPAPI (agent); băm bí mật thiết bị |
-| Phân quyền | `parent`, `child-view`, `admin`; kiểm tra sở hữu **ở tầng truy vấn** (chống IDOR) |
+| Phân quyền | `parent`, `child-view`; kiểm tra sở hữu **ở tầng truy vấn** (chống IDOR). Không có tài khoản admin: bên vận hành dùng CLI trên server, chạy bằng user hệ thống `ogk` qua `sudo`, và ứng dụng không trả dữ liệu của trẻ cho bên vận hành (T-085) |
 | Đặc quyền cục bộ | Trẻ dùng tài khoản Standard; `C:\ProgramData\OGK` ACL chỉ SYSTEM + Administrators ghi |
 | Chống lạm dụng | Không chế độ ẩn; không có icon → agent tự dừng cưỡng chế |
 

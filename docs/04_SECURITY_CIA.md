@@ -57,6 +57,7 @@ Mỗi mũi tên đi qua ranh giới = phải có xác thực + kiểm tra đầu
 | I | **IDOR**: phụ huynh A đọc báo cáo con của B bằng cách đổi `child_id` | Phụ huynh khác | C | Repository luôn lọc `WHERE child.parent_id = :current_user` ở **tầng truy vấn**; trả 404 | Test tự động với 2 tài khoản |
 | I | Dò email qua đăng ký (201 so với 409) | Bất kỳ ai | C | Lỗi chung `registration_failed`, thời gian như nhau (hash trước khi tra cứu), rate limit 10/phút/IP; chấp nhận rủi ro còn lại (T-085) | Đăng ký email đã có → 409, cùng thời gian |
 | I | Lộ DB server | Người vào được server | C | AES-256-GCM cho email/tên/hostname; khóa ở env; băm session/refresh token | Đọc file DB → không thấy dữ liệu rõ |
+| I | Bên vận hành (có shell trên server) xem dữ liệu của trẻ | Người vận hành | C | Không có tài khoản admin; ứng dụng không trả dữ liệu trẻ cho CLI; chỉ user `ogk` đọc DB và file khóa (quyền 600); mỗi người vận hành một user Linux, chạy CLI qua `sudo -u ogk`; log của sudo + `operator` trong audit. **Rủi ro còn lại:** root hoặc user `ogk` vẫn đọc được mọi thứ (T-085) | User không có quyền sudo chạy CLI → không đọc được DB |
 | I | Log chứa dữ liệu cá nhân | Admin | C | structlog `redact_pii` theo allowlist khóa | Test log không chứa email |
 | I | XSS trên dashboard | Kẻ chèn tên miền độc vào `subject` | C, I | Jinja2 autoescape; CSP `default-src 'self'`; `subject` chỉ cho ký tự hợp lệ tên miền | Gửi subject `<script>` → 422 |
 | **D**enial of service | Spam API | Bất kỳ ai | A | Rate-limit token bucket theo IP và theo device; giới hạn body 256 KB; phân trang | `hey`/`locust` 1 000 rps |
@@ -180,8 +181,8 @@ class ChildRepository:
             stmt = stmt.where(ChildRow.parent_id == actor.id)
         elif actor.role == "child-view":
             stmt = stmt.where(ChildRow.id == actor.child_id)  # T-084: ChildRow.id.in_(actor.allowed_child_ids), các trẻ mà thiết bị này được phép phục vụ (service chỉ xin dữ liệu của đúng một trẻ đang ngồi trước máy, suy ra từ phiên OS của tray)
-        elif actor.role != "admin":
-            raise NotFound()
+        else:
+            raise NotFound()  # T-085: không có ngoại lệ cho admin; bên vận hành không xem dữ liệu trẻ qua ứng dụng
         row = (await self.s.execute(stmt)).scalar_one_or_none()
         if row is None:
             raise NotFound()  # 404, không phải 403 — không tiết lộ child_id tồn tại

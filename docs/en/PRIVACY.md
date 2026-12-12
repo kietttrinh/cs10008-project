@@ -1,4 +1,4 @@
-<!-- source: PRIVACY.md sha256: 3e10613f8e332f971fb92251462e95ab72d4cec4bc8f3abd5305caa1070b49d5 — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: 6c1179cbca897aaed44a49fe4307cb0a5233ca1f453af5b3a75ab2e1621c7cfe — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
@@ -24,7 +24,7 @@
 
 | Field | Purpose | Protection | Retention | Who can see it |
 |--------|---------|--------|----------|--------|
-| Parent email | Login | AES-256-GCM + HMAC for lookup | Until the account is deleted | The parent themselves; admin (only when providing support) |
+| Parent email | Login | AES-256-GCM + HMAC for lookup | Until the account is deleted | The parent themselves; the operator, through the server CLI (only when providing support) |
 | Parent's display name (`parent.account_name_enc`, e.g. "Mẹ") | Tell the child who set a rule / locked the PC (NT4: "Rule set by **Mom**") **without revealing the email or the id** | AES-256-GCM | Until the account is deleted | Parent; child |
 | Command issuer (`command.created_by`) | Know who sent a lock / add-time command (NT4, accountability) | Internal account id (not the email); NULL once the account is deleted | Same as the command | Not displayed (the child only sees the display name above) |
 | Password hash | Authentication | Argon2id (irreversible) | Until the account is deleted | Nobody |
@@ -66,10 +66,12 @@ When a parent asks for a password reset (T-085), their email address and the res
 
 | Field | Purpose | Retention | Who can see it |
 |--------|---------|----------|--------|
-| `ts`, `actor_id`, `actor_role`, `action`, `target` | Two-way transparency (NT5), accountability | 1 year (longer than events because it is evidence of rule changes; contains no usage data) | Parent; **the child can see changes to their own rules**; admin |
-| `ip` | Detect unusual access to the parent account; record where a device was paired (proof of consent `consent_recorded`, Decree 13/2023) and where a suspected device-token theft came from (`token_reuse_detected`); **not** recorded when an account is created (`parent.registered` leaves `ip` empty, T-085) | 1 year | Parent; admin (the child does not see IPs) |
+| `ts`, `actor_id`, `actor_role`, `action`, `target` | Two-way transparency (NT5), accountability | 1 year (longer than events because it is evidence of rule changes; contains no usage data) | Parent; **the child can see changes to their own rules**; the operator (through the CLI) |
+| `ip` | Detect unusual access to the parent account; record where a device was paired (proof of consent `consent_recorded`, Decree 13/2023) and where a suspected device-token theft came from (`token_reuse_detected`); **not** recorded when an account is created (`parent.registered` leaves `ip` empty, T-085) | 1 year | Parent; the operator, through the CLI (the child does not see IPs) |
 | `old_value`, `new_value` | Know how the rule changed | 1 year | Parent; child |
 | `prev_hash`, `hash` | Detect modified/deleted log entries | 1 year | Not displayed |
+
+For actions run through the server CLI, the audit records `actor_role = system` and the operator's Linux user name (`operator`), so it is known who is responsible (T-085). There is no admin account.
 
 IPC `PolicyChanges` and the child view of the audit page show only signed policy changes and the display name (`actor_display`); no IP, e-mail or extra usage data.
 
