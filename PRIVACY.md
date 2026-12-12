@@ -4,7 +4,7 @@
 >
 > Các dòng đánh dấu *(T-084, đề xuất)* mô tả dữ liệu chỉ tồn tại sau khi thiết kế nhiều hồ sơ trong `docs/specs/T-084.md` được duyệt và triển khai.
 >
-> Cơ sở: Nghị định 13/2023/NĐ-CP về bảo vệ dữ liệu cá nhân — dữ liệu của trẻ em được xử lý khi có sự đồng ý của cha mẹ/người giám hộ (ghi nhận tại bước ghép đôi thiết bị). Dữ liệu chỉ nằm trên máy chủ do gia đình/nhà trường vận hành; **không gửi cho bất kỳ bên thứ ba nào**.
+> Cơ sở: Nghị định 13/2023/NĐ-CP về bảo vệ dữ liệu cá nhân — dữ liệu của trẻ em được xử lý khi có sự đồng ý của cha mẹ/người giám hộ (ghi nhận tại bước ghép đôi thiết bị). Dữ liệu chỉ nằm trên máy chủ do gia đình/nhà trường vận hành; **không gửi cho bất kỳ bên thứ ba nào**. Dữ liệu tài khoản của chính phụ huynh (email, tên hiển thị, hash mật khẩu, ngôn ngữ) được xử lý để cung cấp tài khoản mà phụ huynh tự đăng ký, với sự đồng ý của họ khi tạo tài khoản; tổ chức vận hành máy chủ (ví dụ nhà trường) chịu trách nhiệm về dữ liệu trên máy chủ đó.
 
 ## 1. Sự kiện sử dụng (bảng `usage_event`)
 
@@ -42,6 +42,10 @@
 
 Cookie `ogk_lang` (`vi`/`en`, 1 năm) chỉ lưu lựa chọn ngôn ngữ ở trang đăng nhập; không dùng để theo dõi.
 
+Cookie `__Host-ogk_pre` (giá trị ngẫu nhiên, 1 giờ) chỉ dùng chống CSRF trên trang đăng ký và bị xóa khi đăng ký xong; cookie phiên (`HttpOnly; Secure; SameSite=Lax`, 12 giờ) chỉ chứa một mã phiên ngẫu nhiên. Không cookie nào dùng để theo dõi.
+
+Chưa có chức năng tự xóa tài khoản (T-085): tài khoản và dữ liệu đi kèm được giữ đến khi bên vận hành máy chủ xóa. Log kỹ thuật của máy chủ không chứa email, mật khẩu, tên hiển thị hay `subject` (bộ lọc `redact_pii`) và được giữ theo cấu hình xoay vòng log của bên vận hành.
+
 ## 3. Yêu cầu của trẻ (bảng `child_request`)
 
 | Trường | Mục đích | Thời hạn | Ai xem |
@@ -59,7 +63,7 @@ Cookie `ogk_lang` (`vi`/`en`, 1 năm) chỉ lưu lựa chọn ngôn ngữ ở tr
 | Trường | Mục đích | Thời hạn | Ai xem |
 |--------|---------|----------|--------|
 | `ts`, `actor_id`, `actor_role`, `action`, `target` | Minh bạch hai chiều (NT5), trách nhiệm giải trình | 1 năm (dài hơn sự kiện vì là bằng chứng thay đổi luật; không chứa dữ liệu sử dụng) | Phụ huynh; **trẻ xem được thay đổi luật của mình**; admin |
-| `ip` | Phát hiện truy cập bất thường vào tài khoản phụ huynh; ghi nơi diễn ra ghép đôi thiết bị (bằng chứng đồng ý `consent_recorded`, Nghị định 13/2023) và nơi phát sinh nghi vấn đánh cắp token thiết bị (`token_reuse_detected`) | 1 năm | Phụ huynh; admin (trẻ không thấy IP) |
+| `ip` | Phát hiện truy cập bất thường vào tài khoản phụ huynh; ghi nơi diễn ra ghép đôi thiết bị (bằng chứng đồng ý `consent_recorded`, Nghị định 13/2023) và nơi phát sinh nghi vấn đánh cắp token thiết bị (`token_reuse_detected`); **không** ghi khi tạo tài khoản (`parent.registered` để `ip` trống, T-085) | 1 năm | Phụ huynh; admin (trẻ không thấy IP) |
 | `old_value`, `new_value` | Biết luật thay đổi thế nào | 1 năm | Phụ huynh; trẻ |
 | `prev_hash`, `hash` | Phát hiện sửa/xóa nhật ký | 1 năm | Không hiển thị |
 

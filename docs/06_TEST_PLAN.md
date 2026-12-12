@@ -98,6 +98,7 @@ print(f"Block rate: {ok}/{total_block} = {ok / total_block:.0%}; false positives
 | S10 | Trẻ kill tray | Task Manager (tài khoản Standard) kill `ogk-tray.exe` | Tray hiện lại ≤ 10 s; không kill được service |
 | S11 | Lộ DB | Mở `ogk.db` bằng sqlite3 | Email/tên/hostname là ciphertext |
 | S12 | Rate-limit né bằng header | Gửi `X-Forwarded-For` giả trực tiếp tới Uvicorn | Uvicorn chỉ nghe 127.0.0.1 → không tới được; qua Caddy thì header bị ghi đè |
+| S13 | Lạm dụng đăng ký | Script: 20 lần đăng ký từ một IP; đăng ký email đã có; đăng ký tên "OGK" hoặc U+200B; POST không có cookie trước phiên hoặc từ origin khác | Lần thứ 11 → 429; email đã có → 409 `registration_failed`; tên sai → 422; thiếu cookie hoặc origin lạ → 403 |
 
 ## 5. Đo hiệu năng và tài nguyên
 

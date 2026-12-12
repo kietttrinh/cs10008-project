@@ -1,11 +1,11 @@
-<!-- source: PRIVACY.md sha256: b68d842cb2b4f1982e8d81d7c660ae8cbb5ee032396c7b5c5921b52a6fcf4105 — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: 047ad5ad2519a5ebfc4c9a8658ded1868568f8d4244920895edddc8a94e2d2a2 — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
 >
 > Rows tagged *(T-084, proposed)* describe data that exists only after the multi-profile design of `docs/specs/T-084.md` is approved and implemented.
 >
-> Basis: Decree 13/2023/NĐ-CP on personal data protection — children's data is processed with the consent of the parent/guardian (recorded at the device pairing step). Data lives only on a server operated by the family/school; **it is never sent to any third party**.
+> Basis: Decree 13/2023/NĐ-CP on personal data protection — children's data is processed with the consent of the parent/guardian (recorded at the device pairing step). Data lives only on a server operated by the family/school; **it is never sent to any third party**. The parent's own account data (email, display name, password hash, language) is processed to provide the account the parent registered for, with their consent when they create it; the organization that operates the server (for example a school) is responsible for the data on that server.
 
 ## 1. Usage events (table `usage_event`)
 
@@ -43,6 +43,10 @@
 
 The `ogk_lang` cookie (`vi`/`en`, 1 year) only stores the language choice on the login page; it is not used for tracking.
 
+The `__Host-ogk_pre` cookie (a random value, 1 hour) is only used against CSRF on the registration page and is deleted once registration succeeds; the session cookie (`HttpOnly; Secure; SameSite=Lax`, 12 hours) only holds a random session id. No cookie is used for tracking.
+
+There is no self-service account deletion yet (T-085): an account and its data are kept until the server operator deletes them. The server's technical logs contain no email, password, display name or `subject` (the `redact_pii` filter) and are kept according to the operator's log rotation.
+
 ## 3. Child requests (table `child_request`)
 
 | Field | Purpose | Retention | Who can see it |
@@ -60,7 +64,7 @@ The `ogk_lang` cookie (`vi`/`en`, 1 year) only stores the language choice on the
 | Field | Purpose | Retention | Who can see it |
 |--------|---------|----------|--------|
 | `ts`, `actor_id`, `actor_role`, `action`, `target` | Two-way transparency (NT5), accountability | 1 year (longer than events because it is evidence of rule changes; contains no usage data) | Parent; **the child can see changes to their own rules**; admin |
-| `ip` | Detect unusual access to the parent account; record where a device was paired (proof of consent `consent_recorded`, Decree 13/2023) and where a suspected device-token theft came from (`token_reuse_detected`) | 1 year | Parent; admin (the child does not see IPs) |
+| `ip` | Detect unusual access to the parent account; record where a device was paired (proof of consent `consent_recorded`, Decree 13/2023) and where a suspected device-token theft came from (`token_reuse_detected`); **not** recorded when an account is created (`parent.registered` leaves `ip` empty, T-085) | 1 year | Parent; admin (the child does not see IPs) |
 | `old_value`, `new_value` | Know how the rule changed | 1 year | Parent; child |
 | `prev_hash`, `hash` | Detect modified/deleted log entries | 1 year | Not displayed |
 

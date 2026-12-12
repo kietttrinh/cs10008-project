@@ -490,6 +490,8 @@ Tiền tố `/api/v1`. Lỗi trả theo **RFC 9457 Problem Details** (`applicati
 |--------|------|--------|-------|--------|
 | POST | `/auth/login` | Phụ huynh | Đăng nhập (+TOTP) → set cookie phiên | 200 / 401 / 423 (đang khóa) / 429 |
 | POST | `/auth/logout` | Phụ huynh | Hủy phiên server-side | 204 |
+| GET | `/register` (trang web, không có tiền tố `/api/v1`) | Ẩn danh | Trang đăng ký; đặt cookie CSRF trước phiên `__Host-ogk_pre` (T-085) | 200 / 404 (đăng ký đã đóng) |
+| POST | `/auth/register` | Ẩn danh + CSRF trước phiên | Tạo tài khoản phụ huynh `{email, password, account_name, locale?}` → cookie phiên mới; đăng ký mở, `OGK_REGISTRATION=closed` thì tắt (T-085) | 201 / 403 / 404 (đã đóng) / 409 `registration_failed` / 422 / 429 (10/phút/IP) |
 | POST | `/enroll-codes` | Phụ huynh | Tạo mã 8 ký tự (Crockford Base32), hạn 10 phút | 201 |
 | POST | `/enroll` | Agent | Đổi mã lấy `device_id` + token + public key ký policy (`server_pubkey`, `kid`) + `server_time`; tạo thiết bị (chủ sở hữu = phụ huynh của mã) và `device_profile` đầu tiên | 201 / 404 (mã không tồn tại) / 409 (đã dùng) / 410 (hết hạn) / 422 / 429 (5/phút/IP, `Retry-After`) |
 | POST | `/children` | Phụ huynh + CSRF | Tạo hồ sơ trẻ `{display_name, birth_year}` → `child_id`, preset theo độ tuổi và policy v1 đã ký; `parent_id` lấy từ phiên (T-084, cùng T-050) | 201 / 422 |
@@ -687,7 +689,7 @@ Trình cài đặt đặt `HideFastUserSwitching=1` (có công bố, khôi phụ
 
 ## 9. Cấu hình, log và quan sát
 
-- **Cấu hình:** agent đọc `config.toml` bằng thư viện chuẩn `tomllib` và không có ghi đè qua biến môi trường, vì service chạy dưới SYSTEM không có đường môi trường an toàn. Server dùng `pydantic-settings`, nguồn: biến môi trường > `config.toml`. Bí mật server chỉ qua file quyền 600, không bao giờ commit: **hai khóa Ed25519 riêng** — `OGK_TOKEN_KEY_FILE` + `OGK_TOKEN_KID` (ký access token, chỉ server dùng) và `OGK_POLICY_KEY_FILE` + `OGK_POLICY_KID` (ký policy/lệnh, agent pin public key) — server từ chối khởi động nếu hai khóa trùng nhau hoặc trùng `kid`; cùng `OGK_DATA_KEY` (AES-GCM, T-051).
+- **Cấu hình:** agent đọc `config.toml` bằng thư viện chuẩn `tomllib` và không có ghi đè qua biến môi trường, vì service chạy dưới SYSTEM không có đường môi trường an toàn. Server dùng `pydantic-settings`, nguồn: biến môi trường > `config.toml`. Bí mật server chỉ qua file quyền 600, không bao giờ commit: **hai khóa Ed25519 riêng** — `OGK_TOKEN_KEY_FILE` + `OGK_TOKEN_KID` (ký access token, chỉ server dùng) và `OGK_POLICY_KEY_FILE` + `OGK_POLICY_KID` (ký policy/lệnh, agent pin public key) — server từ chối khởi động nếu hai khóa trùng nhau hoặc trùng `kid`; cùng `OGK_DATA_KEY` (AES-GCM, T-051). Đăng ký tài khoản phụ huynh được bật/tắt bằng `OGK_REGISTRATION` (`open` mặc định, hoặc `closed`; T-085).
 - **Log:** structlog JSON; processor `redact_pii` xóa mọi khóa nằm ngoài danh sách cho phép; agent log tại `C:\ProgramData\OGK\logs` (xoay vòng 5 × 2 MB). Processor `drop_private_keys` của agent chỉ giữ các khóa thuộc một danh sách cho phép cố định (`ALLOWED_KEYS` trong `service/logging_setup.py`); test sẽ lỗi nếu một lệnh log dùng khóa ngoài danh sách.
 - **Chỉ số:** endpoint `/metrics` (Prometheus text, chỉ localhost) — số kết nối WS, độ trễ lệnh, kích thước outbox trung bình.
 - **Health:** `/healthz` (sống), `/readyz` (khóa ký đã nạp, DB trả lời được và schema ở đúng Alembic head mà code cần — chưa chạy `alembic upgrade head` thì 503).

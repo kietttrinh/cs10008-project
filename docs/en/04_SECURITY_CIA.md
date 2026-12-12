@@ -1,4 +1,4 @@
-<!-- source: docs/04_SECURITY_CIA.md sha256: ea8d910d69b2b2ba34202fccb6ba9352bb9e4d7fe9b9c29d83ba8826394b50fa — update this file whenever the source changes -->
+<!-- source: docs/04_SECURITY_CIA.md sha256: 09160c52020e1031c5a1ee7e430931be2070c3cbf4dbb5a161c90766b1a40003 — update this file whenever the source changes -->
 # 04 — Security through the CIA model and the threat model
 
 > **C**onfidentiality · **I**ntegrity · **A**vailability. Each measure below states which letter it protects, which threat it counters, and how it is tested. Lecture Chapter 1 `[1-60]`…`[1-64]` introduces the "bad guys": eavesdropping, identity spoofing, denial of service — we use them as the frame.
@@ -46,6 +46,7 @@ Every arrow that crosses a boundary = must have authentication + input validatio
 | **S**poofing | Fake server (rogue Wi-Fi, ARP spoofing) | Someone on the LAN | C, I | TLS 1.3 + **SPKI pinning** | Run mitmproxy → the agent refuses |
 | S | Fake agent sending false events | Someone holding an old token | I | 15-minute access, rotating refresh, **reuse detection** → revoke the whole token family | Use a refresh twice → both are revoked |
 | S | Guessing the parent's password | Anyone | C, I | Argon2id, ≥ 10 characters, 15-minute lock after 5 attempts, IP rate limit, TOTP | Brute-force script → 423/429 |
+| S | A display name that is invisible or imitates the system ("OGK", "Hệ thống"), so the child cannot tell who set a rule (NT4) | Anyone who registers | I | `validate_display_name` (NFC, no hidden or filler characters, a letter or digit required, reserved names) on the server and on the agent (T-085) | Register the name U+200B or "OGK" → 422 |
 | S | The child fakes the tray to send "unlock" over the pipe | Child | I | The pipe only accepts **requests** (asking for time), not commands; every unlock must be a command **signed by the server** | Send `{"cmd":"unlock"}` over the pipe → ignored |
 | **T**ampering | Modifying the policy cache in `C:\ProgramData\OGK` | Child (if they have the rights) | I | ACL: only SYSTEM/Admins can write + **Ed25519 signature** + version anti-rollback | Change 1 byte → `PolicyRejected` |
 | T | Turning the clock back to extend time | Child (needs Admin to change the time — but guarded anyway) | I | Count with `monotonic`; the day is determined by server time; time "high-water mark" | Go back 3 h → the quota does not grow |
@@ -55,10 +56,12 @@ Every arrow that crosses a boundary = must have authentication + input validatio
 | **R**epudiation | A parent denies having changed the rules | Parent | I | Audit: who, when, IP, old/new; visible to the child | — |
 | **I**nformation disclosure | Eavesdropping on the wire | Someone on the LAN/ISP | C | TLS 1.3; upstream DNS over DoT (optional) | Wireshark lab L2/L4 |
 | I | **IDOR**: parent A reads the report of B's child by changing `child_id` | Another parent | C | The repository always filters `WHERE child.parent_id = :current_user` at the **query layer**; returns 404 | Automated test with 2 accounts |
+| I | Account enumeration through registration (201 vs 409) | Anyone | C | Generic `registration_failed`, equal timing (hash before lookup), rate limit 10/min/IP; residual risk accepted (T-085) | Register an existing email → 409, same timing |
 | I | Server DB leak | Someone with server access | C | AES-256-GCM for email/name/hostname; key in env; session/refresh tokens hashed | Read the DB file → no clear-text data |
 | I | Logs containing personal data | Admin | C | structlog `redact_pii` with a key allowlist | Test that the log contains no email |
 | I | XSS on the dashboard | Someone injecting a malicious domain into `subject` | C, I | Jinja2 autoescape; CSP `default-src 'self'`; `subject` only allows valid domain-name characters | Send subject `<script>` → 422 |
 | **D**enial of service | API spam | Anyone | A | Token-bucket rate limit per IP and per device; 256 KB body limit; pagination | `hey`/`locust` 1 000 rps |
+| D | Mass account creation through open registration | Anyone | A | Registration bucket 10/min/IP, 256 KB body limit, `OGK_REGISTRATION=closed` (T-085) | Script → 429 |
 | D | The agent cuts the child's network when DnsGuard fails | — (software bug) | A | Supervisor restart < 5 s; the installer restores DNS on uninstall | Kill the module → Internet back in < 5 s |
 | D | Server down → the child is locked forever | — | A | Degraded-safe mode after 7 days (PDD §7) | Simulate 8 days offline |
 | **E**levation of privilege | The child has Admin rights | Misconfiguration | all | The installer checks: the child's account is **not** in Administrators, warns the parent | — |
@@ -129,9 +132,9 @@ When the email does not exist, `ph.verify` still runs against a dummy hash → i
 ### 5.2 Temporary lockout and rate limiting
 
 - Per **account**: `failed_logins ≥ 5` → `locked_until = now + 15 minutes` → 423 Locked.
-- Per **IP**: token bucket of 10 requests/minute for `/auth/*`, 60/minute for the parent API; `/enroll` 5/minute; `/token/refresh` 60/minute (enough for ~40 PCs behind one NAT refreshing at once; for both, the limit is checked before the body is read, and a 429 on refresh means the token was not rotated).
+- Per **IP**: token bucket of 10 requests/minute for `/auth/*`, 60/minute for the parent API; `/enroll` 5/minute; `/token/refresh` 60/minute (enough for ~40 PCs behind one NAT refreshing at once; for both, the limit is checked before the body is read, and a 429 on refresh means the token was not rotated). `/auth/register` has its own bucket of the same 10/minute, separate from login (a burst of 10, then one more every 6 s; T-085).
 - Per **device**: heartbeat 2/minute, events 10/minute.
-- Note behind a reverse proxy: the real IP is taken from `X-Forwarded-For` **only when** the request comes from Caddy (127.0.0.1) — otherwise an attacker sets the header themselves to dodge the rate limit.
+- Note behind a reverse proxy: the real IP is taken from `X-Forwarded-For` **only when** the request comes from Caddy (127.0.0.1) — otherwise an attacker sets the header themselves to dodge the rate limit. If the real proxy is not in `OGK_TRUSTED_PROXIES`, every client shares one bucket: the first `X-Forwarded-For` from an untrusted peer logs one WARNING `forwarded_for_untrusted_peer` (T-085).
 
 ### 5.3 Device tokens
 
@@ -190,6 +193,8 @@ There is **no** `get(child_id)` function without an `actor` → developers (and 
 
 Synchronizer token: each session has a `csrf_secret`; templates embed `<meta name="csrf-token">`; HTMX sends the `X-CSRF-Token` header via `hx-headers`; middleware does a constant-time comparison for every method ≠ GET/HEAD/OPTIONS + checks that `Origin`/`Referer` match the host.
 
+**Before login** (registration, T-085) there is no session: `GET /register` sets the cookie `__Host-ogk_pre` (random nonce; `Secure; HttpOnly; SameSite=Strict; Path=/`, 1 h) and embeds `HMAC-SHA256(csrf_key, "register|" + nonce)`; the POST recomputes it and compares with `hmac.compare_digest`, with the same `Origin`/`Referer` check. `csrf_key` is generated at startup and kept only in RAM (a restart expires registration pages that are open). After registration the new session gets its own `csrf_secret`.
+
 ### 5.7 Security headers (Caddy)
 
 ```caddy
@@ -233,6 +238,7 @@ The named pipe is created with a security descriptor: SYSTEM full, `INTERACTIVE`
 - [ ] Every query by `child_id`/`device_id` goes through a repository with an `actor`.
 - [ ] No logging of tokens, passwords, emails, or `subject` at INFO level.
 - [ ] Every input Pydantic model has `extra="forbid"` and length limits.
+- [ ] Every display name shown to the child goes through `validate_display_name` (T-085).
 - [ ] No `verify=False`, no `ssl._create_unverified_context`.
 - [ ] No comparing secrets with `==` (use `hmac.compare_digest`).
 - [ ] No `random` for secrets (use `secrets`).

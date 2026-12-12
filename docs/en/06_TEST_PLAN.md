@@ -1,4 +1,4 @@
-<!-- source: docs/06_TEST_PLAN.md sha256: 4589664b703e92a5f5bf827cc580418d7ed331fd57abbfe2ecdb40b50bc0469a — update this file whenever the source changes -->
+<!-- source: docs/06_TEST_PLAN.md sha256: 0a6a9c71814f9c08f3612f0e76d106009d063548564ec0649cfcb0abd101c692 — update this file whenever the source changes -->
 # 06 — Test plan and demo script
 
 ## 1. Test pyramid
@@ -99,6 +99,7 @@ print(f"Block rate: {ok}/{total_block} = {ok / total_block:.0%}; false positives
 | S10 | Child kills the tray | Task Manager (Standard account) kills `ogk-tray.exe` | Tray comes back within ≤ 10 s; the service cannot be killed |
 | S11 | DB leak | Open `ogk.db` with sqlite3 | Email/name/hostname are ciphertext |
 | S12 | Dodging the rate limit with a header | Send a fake `X-Forwarded-For` directly to Uvicorn | Uvicorn only listens on 127.0.0.1 → unreachable; through Caddy the header is overwritten |
+| S13 | Registration abuse | Script: 20 registrations from one IP; register an existing email; register the name "OGK" or U+200B; POST without the pre-session cookie or from another origin | 11th attempt → 429; existing email → 409 `registration_failed`; bad name → 422; no cookie or foreign origin → 403 |
 
 ## 5. Performance and resource measurement
 

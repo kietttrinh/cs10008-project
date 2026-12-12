@@ -1,4 +1,4 @@
-<!-- source: docs/01_PDD.md sha256: bc98cd6c21936275e1e6745783f092c0b44dcc51856d64f16ac6e313b8b83d54 — update this file whenever the source changes -->
+<!-- source: docs/01_PDD.md sha256: 8c13f4d032b8520b6fb960bc020fa7d297f4947cd14906f58c3568fa1dd9e3d7 — update this file whenever the source changes -->
 # 01 — Product Design Document (PDD)
 
 **Product:** OGK (Oversight-Guided Kids) — an application that helps manage children's computer use
@@ -136,7 +136,7 @@ Details in [`04_SECURITY_CIA.md`](04_SECURITY_CIA.md). Summary of minimum requir
 
 | Area | Requirement |
 |----------|---------|
-| Parent authentication | Argon2id; password ≥ 10 characters; 15-minute lockout after 5 failures; per-IP rate limit; TOTP (bonus) |
+| Parent authentication | Self-registration with email + password (open; the organization running the server can close it; T-085); Argon2id; password ≥ 10 characters; 15-minute lockout after 5 failures; per-IP rate limit; TOTP (bonus) |
 | Session | Cookie `HttpOnly; Secure; SameSite=Lax`; 12 h lifetime; logout destroys the session server-side; CSRF for every write request |
 | Transport | TLS 1.2+ (1.3 recommended); the agent **pins the server's SPKI**, mismatch → reject |
 | Device identity | 15-minute access token + rotating refresh token; bound to `device_id`; revocation list |
@@ -157,6 +157,7 @@ sequenceDiagram
     participant S as Server
     participant A as Agent (child's PC)
     actor C as Child
+    P->>D: First time: create an account (email, password, name the child sees) — T-085
     P->>D: Log in, "Add a device for An"
     D->>S: POST /api/v1/enroll-codes {child_id}
     S-->>D: code = "K7QM-2XPA" (valid 10 minutes, single use)
