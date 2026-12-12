@@ -5,11 +5,12 @@ Socket tests use port 0 so the OS picks a free port and the tests can run indepe
 
 import asyncio
 import contextlib
+import errno
 import logging
 import socket
 import struct
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from unittest.mock import AsyncMock, Mock
 
 import dns.asyncquery
@@ -822,6 +823,30 @@ async def _start_udp_responder(
     return transport, transport.get_extra_info("sockname")[1]
 
 
+async def _start_tcp_and_udp_on_one_port(
+    tcp_handler: Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]],
+    respond: Callable[[bytes], bytes],
+) -> tuple[asyncio.Server, asyncio.DatagramTransport, int]:
+    """Open a TCP listener and a UDP responder on the same loopback number, as one resolver serves both.
+
+    The OS picks the TCP number. Windows reserves some numbers for one protocol only and answers
+    "access denied" (error 10013) for the other, so a number UDP cannot use is replaced by another.
+    """
+    for _ in range(20):
+        tcp = await asyncio.start_server(tcp_handler, HOST, 0)
+        port = tcp.sockets[0].getsockname()[1]
+        try:
+            udp, _ = await _start_udp_responder(respond, port)
+        except OSError as error:
+            tcp.close()
+            await tcp.wait_closed()
+            if error.errno not in (errno.EADDRINUSE, errno.EACCES):
+                raise
+            continue
+        return tcp, udp, port
+    pytest.fail("no TCP port number that UDP can also use")
+
+
 def _ok_udp_reply(data: bytes) -> bytes:
     """Build a valid A-record reply so tests can verify the backup resolver answered."""
     q = DNSRecord.parse(data)
@@ -884,9 +909,7 @@ async def test_f2_3_upstream_fails_over_when_tcp_fallback_is_refused() -> None:
 
 async def test_f2_3_upstream_fails_over_when_tcp_reply_is_cut_short() -> None:
     """A truncated TCP fallback reply (EOF mid-frame) must fail over to the second resolver."""
-    bad_tcp = await asyncio.start_server(_cut_short_tcp_handler, HOST, 0)
-    bad_port = bad_tcp.sockets[0].getsockname()[1]
-    bad_udp, _ = await _start_udp_responder(_truncated_udp_reply, bad_port)
+    bad_tcp, bad_udp, bad_port = await _start_tcp_and_udp_on_one_port(_cut_short_tcp_handler, _truncated_udp_reply)
     good, good_port = await _start_udp_responder(_ok_udp_reply)
     try:
         q = DNSRecord.question("a.example")
