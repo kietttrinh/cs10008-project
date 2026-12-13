@@ -153,10 +153,38 @@ def check_secret_name(name: str) -> str:
     return name
 
 
+SecretErrorCode = Literal[
+    "secret_too_large",
+    "secret_encrypt_failed",
+    "secret_decrypt_failed",
+    "secret_read_failed",
+    "secret_write_failed",
+    "secret_delete_failed",
+]
+
+
+class SecretStoreError(Exception):
+    """Raised when a secret cannot be read, written, deleted or decrypted.
+
+    It lives next to the `SecretStore` port, not in the Windows adapter, so that `store/` and `modules/`
+    can catch it without importing `platform/windows/` (the import contract). It carries only a fixed
+    code, so neither a secret value nor a file path can leak into exception text or logs.
+
+    Owner: SV-Client · Task: T-053
+    """
+
+    def __init__(self, code: SecretErrorCode) -> None:
+        self.code = code
+        super().__init__(code)
+
+    def __repr__(self) -> str:
+        return f"SecretStoreError({self.code!r})"
+
+
 class SecretStore(Protocol):
     """Keeps small secrets (device key, refresh token) away from ordinary users.
 
-    Implementations never log or print a value; errors carry codes only.
+    Implementations never log or print a value; errors are `SecretStoreError` and carry codes only.
 
     Owner: SV-Client · Task: T-053
     """

@@ -261,7 +261,7 @@ async def append(self, actor, ip, action, target, old, new):
     self.s.add(AuditRow(**row, prev_hash=prev, hash=h))
 ```
 
-`verify_chain()` duyệt từ đầu, tính lại — dùng trong test và nút "Kiểm tra toàn vẹn nhật ký" trên dashboard admin.
+`verify_chain()` duyệt từ đầu, tính lại — dùng trong test và lệnh CLI `ogk_admin verify-audit` của bên vận hành (T-085, T-047).
 
 ### 3.5 Retention 90 ngày
 
@@ -536,7 +536,11 @@ trong lô mà máy chủ xác nhận là `accepted` hoặc `duplicate`.
 `SyncApi` giới hạn kích thước phản hồi. `TokenStore` chỉ giữ access token trong bộ nhớ. Các yêu cầu
 cùng gặp 401 với một access token dùng chung một lần làm mới. Refresh token mới được lưu qua
 `SecretStore` trước khi dùng access token mới. Nếu lần gửi lại vẫn gặp 401, client báo
-`sync_unauthorized` và chờ theo cơ chế backoff.
+`sync_unauthorized` và chờ theo cơ chế backoff. Nếu chính kho bí mật bị lỗi (`SecretStoreError`, ví dụ tệp
+token sao chép từ máy khác mà DPAPI không giải mã được, hoặc thư mục secrets không đọc hay ghi được), client
+báo `sync_secret_unavailable`, đây là lỗi cục bộ chứ không phải lỗi mạng, và dùng cùng cơ chế backoff nên lỗi
+thoáng qua sẽ tự hết ở lần thử sau. Token không giải mã được cần một thông tin xác thực mới (ghép đôi lại
+thiết bị, khi bộ cài đặt T-060 đã có); lỗi thư mục cần khôi phục thư mục và quyền truy cập của nó.
 
 ### 4.8 CommandChannel — WebSocket
 
