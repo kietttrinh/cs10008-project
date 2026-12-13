@@ -1,11 +1,11 @@
-<!-- source: PRIVACY.md sha256: 13bad2edc3867c30f418e672876e52bfdfa6c77e2761a434ddb48bfbebddafe1 — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: 9d4e1afdfcf5ee1534b9c0c6dce078bfb36946959bab4df8237eb90ce9433cae — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
 >
 > Rows tagged *(T-084, proposed)* describe data that exists only after the multi-profile design of `docs/specs/T-084.md` is approved and implemented.
 >
-> Basis: Decree 13/2023/NĐ-CP on personal data protection — children's data is processed with the consent of the parent/guardian (recorded at the device pairing step). Data lives only on a server operated by the family/school; **it is never sent to any third party**.
+> Basis: Decree 13/2023/NĐ-CP on personal data protection — children's data is processed with the consent of the parent/guardian (recorded at the device pairing step). Data lives only on a server operated by the family/school; **it is never sent to any third party**. The project's **only** exception, decided by the whole team: in the **demo**, the parent's signup and password-reset mails are sent through Gmail (see "Sending mail through Gmail" in section 2); children's data is never in these mails. The parent's own account data (email, display name, password hash, language) is processed to provide the account the parent registered for, with their consent when they create it; the organization or company that operates the server is responsible for the data on that server.
 
 ## 1. Usage events (table `usage_event`)
 
@@ -24,7 +24,7 @@
 
 | Field | Purpose | Protection | Retention | Who can see it |
 |--------|---------|--------|----------|--------|
-| Parent email | Login | AES-256-GCM + HMAC for lookup | Until the account is deleted | The parent themselves; admin (only when providing support) |
+| Parent email | Login | AES-256-GCM + HMAC for lookup | Until the account is deleted | The parent themselves; the operator, through the server CLI (only when providing support) |
 | Parent's display name (`parent.account_name_enc`, e.g. "Mẹ") | Tell the child who set a rule / locked the PC (NT4: "Rule set by **Mom**") **without revealing the email or the id** | AES-256-GCM | Until the account is deleted | Parent; child |
 | Command issuer (`command.created_by`) | Know who sent a lock / add-time command (NT4, accountability) | Internal account id (not the email); NULL once the account is deleted | Same as the command | Not displayed (the child only sees the display name above) |
 | Password hash | Authentication | Argon2id (irreversible) | Until the account is deleted | Nobody |
@@ -37,11 +37,27 @@
 | Device public key | Device authentication | Public by nature | Until the device is removed | Not displayed |
 | Refresh token hash | Device session | SHA-256 | 30 days | Nobody |
 | Pairing code hash (`enroll_code`) | Pair a new device with the right child, or add another child to a paired PC | SHA-256 (the code itself is not stored) | Valid 10 minutes, single use; deleted with the child | Nobody |
+| Signup request (`signup_request`: encrypted email, HMAC of the email, token hash, language, creation, expiry, use times) | Check that the person registering can read that mailbox before the account is created, so nobody can register with someone else's email (T-085) | Email: AES-256-GCM, looked up by HMAC; token: SHA-256 only | The link expires after 15 minutes and works once; the encrypted email is removed as soon as the link is used; the row is kept 24 hours after creation (to count the limits of 3 mails per address and 50 mails per day), then deleted within the following day, with the encrypted email if the link was not used | Nobody |
+| Password reset token (`password_reset`: token hash, creation, expiry, use times) | Let the parent reset their password through an emailed link (T-085) | SHA-256 only (the link itself is not stored on the server) | The link expires after 5 minutes and works once; the row is kept 24 hours after creation (to count the limit of 20 mails per day), then deleted within the following day | Nobody |
 | *(T-084, proposed)* Device owner (`device.parent_id`) | A PC belongs to the parent who paired it, so removing one child never removes the PC or a sibling's data | Internal account id | Until the device or the account is removed | Not displayed |
 | *(T-084, proposed)* Link between a device and a child (`device_profile`: `device_id`, `child_id`, `created_at`) | Several children can use one PC and one child can use several PCs; checks that an event or command names a child that really uses that PC. **Contains no Windows account name or SID** | Internal ids only | Until the child, the device or the link is removed | Parent |
 | *(T-084, proposed)* Child targeted by a command (`command.child_id`) | A lock, extra-time or purge command acts on one child only (part of the signed command) | Internal id | Same as the command | Not displayed |
 
 The `ogk_lang` cookie (`vi`/`en`, 1 year) only stores the language choice on the login page; it is not used for tracking.
+
+The `__Host-ogk_pre` cookie (a random value, 1 hour) is only used against CSRF on the four pages used before login (registration, finishing registration, forgot password, new password) and is deleted once registration succeeds; the time the page was served (used to stop bots that submit too fast) is inside the page's token and stored nowhere else; the session cookie (`HttpOnly; Secure; SameSite=Lax`, 12 hours) only holds a random session id. No cookie is used for tracking.
+
+There is no self-service account deletion yet (T-085): an account and its data are kept until the server operator deletes them. Deletion has two steps: first every child profile is removed from the PCs, so each PC cleans up its local data and acknowledges; then the account and its data on the server are deleted, once every PC has acknowledged or has not connected for 30 days (T-046, T-084). The server's technical logs contain no email, password, display name or `subject` (the `redact_pii` filter) and are kept according to the operator's log rotation.
+
+When a parent registers or asks for a password reset (T-085), their email address and the link (signup: 15 minutes; reset: 5 minutes; single use) go through an SMTP server: Gmail in the demo (below), the operating organization's mail server in a real deployment. The email contains no child data and no IP address. Then, like any email, the message also passes through the parent's own mailbox provider (for example Gmail or Outlook, chosen by the parent when they registered with that address). The "password changed" mail, and the "two-step verification turned off" mail (when the operator turns it off at the parent's support request), hold only the time and the operator's contact, no link. The server sends no other mail (no "you already have an account" mail, no marketing).
+
+**Sending mail through Gmail (only in the course demo; the only third-party exception).** In the demo, the signup and password-reset mails are sent through Google's SMTP server (`smtp.gmail.com`), from a Gmail account that the team created for the project and uses for nothing else.
+- *Reason:* a lab machine cannot deliver mail to real inboxes (Internet providers block outbound port 25, and mail from a home address is treated as spam). Without Gmail the parent never receives the link on their phone, so they cannot register or reset their password.
+- *Data sent:* the parent's email address, the link (with a single-use token that expires after 15 minutes for signup, 5 minutes for a reset), the time of sending and the language of the mail. No child data, no IP address, no password.
+- *Who can read it:* Google; the parent's own mailbox provider; the team member who holds the sending Gmail account (Gmail keeps a copy of every mail in its Sent folder).
+- *Protection:* the account uses 2-Step Verification and is held by one member; the App Password is only in a file that only the server can read; at most 50 signup mails and 100 reset mails per day.
+- *Retention:* the Sent folder is emptied after each test or demo session; the App Password is revoked and the Gmail account deleted at the end of the course. A link stops working after its lifetime or after one use, because the server keeps only a hash of the token. Mails in the parent's own mailbox are managed by the parent.
+- *Real deployment:* the operating organization's mail server, not the team's Gmail account.
 
 ## 3. Child requests (table `child_request`)
 
@@ -59,10 +75,14 @@ The `ogk_lang` cookie (`vi`/`en`, 1 year) only stores the language choice on the
 
 | Field | Purpose | Retention | Who can see it |
 |--------|---------|----------|--------|
-| `ts`, `actor_id`, `actor_role`, `action`, `target` | Two-way transparency (NT5), accountability | 1 year (longer than events because it is evidence of rule changes; contains no usage data) | Parent; **the child can see changes to their own rules**; admin |
-| `ip` | Detect unusual access to the parent account; record where a device was paired (proof of consent `consent_recorded`, Decree 13/2023) and where a suspected device-token theft came from (`token_reuse_detected`) | 1 year | Parent; admin (the child does not see IPs) |
+| `ts`, `actor_id`, `actor_role`, `action`, `target` | Two-way transparency (NT5), accountability | 1 year (longer than events because it is evidence of rule changes; contains no usage data) | Parent; **the child can see changes to their own rules**; the operator (through the CLI) |
+| `ip` | Detect unusual access to the parent account; record where a device was paired (proof of consent `consent_recorded`, Decree 13/2023) and where a suspected device-token theft came from (`token_reuse_detected`); **not** recorded when an account is created (`parent.registered` leaves `ip` empty, T-085) | 1 year | Parent; the operator, through the CLI (the child does not see IPs) |
 | `old_value`, `new_value` | Know how the rule changed | 1 year | Parent; child |
 | `prev_hash`, `hash` | Detect modified/deleted log entries | 1 year | Not displayed |
+
+For actions run through the server CLI, the audit records `actor_role = system` and the operator's Linux user name (`operator`), so it is known who is responsible (T-085). There is no admin account.
+
+When the server has used up a daily mail quota, the audit records one `mail.quota_exhausted` row (`actor_role = system`) with only the flow (signup or reset), so the operator knows; the row holds no email and no IP (T-085).
 
 IPC `PolicyChanges` and the child view of the audit page show only signed policy changes and the display name (`actor_display`); no IP, e-mail or extra usage data.
 

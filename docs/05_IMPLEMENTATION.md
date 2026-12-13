@@ -261,7 +261,7 @@ async def append(self, actor, ip, action, target, old, new):
     self.s.add(AuditRow(**row, prev_hash=prev, hash=h))
 ```
 
-`verify_chain()` duyệt từ đầu, tính lại — dùng trong test và nút "Kiểm tra toàn vẹn nhật ký" trên dashboard admin.
+`verify_chain()` duyệt từ đầu, tính lại — dùng trong test và lệnh CLI `ogk_admin verify-audit` của bên vận hành (T-085, T-047).
 
 ### 3.5 Retention 90 ngày
 
