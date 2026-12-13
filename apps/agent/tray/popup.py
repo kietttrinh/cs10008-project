@@ -33,6 +33,8 @@ from PySide6.QtWidgets import (
 )
 
 from tray.presenter import BarSegment, PopupSnapshot
+from tray.windows.changes_presenter import ChangesSnapshot
+from tray.windows.changes_window import ChangesView
 from tray.windows.today_presenter import TodaySnapshot
 from tray.windows.today_window import TodayView
 
@@ -226,8 +228,10 @@ class TrayPopup(QWidget):
         self.stack = _AutoSizingStack(self.card)
         self.overview_page = self._build_overview_page()
         self.today_view = TodayView(on_back=self.show_overview, parent=self.stack)
+        self.changes_view = ChangesView(on_back=self.show_overview, parent=self.stack)
         self.stack.addWidget(self.overview_page)
         self.stack.addWidget(self.today_view)
+        self.stack.addWidget(self.changes_view)
         body.addWidget(self.stack)
 
     def _build_overview_page(self) -> QWidget:
@@ -334,6 +338,10 @@ class TrayPopup(QWidget):
             self.show_today()
             self._on_view(name)
             return
+        if name == "changes":
+            self.show_changes()
+            self._on_view(name)
+            return
         self.hide()
         self._on_view(name)
 
@@ -361,6 +369,24 @@ class TrayPopup(QWidget):
 
     def refresh_today(self, snap: TodaySnapshot) -> None:
         self.today_view.refresh(snap)
+
+    def show_changes(self) -> None:
+        self.stack.setCurrentWidget(self.changes_view)
+        self.stack.updateGeometry()
+        self.adjustSize()
+        if self.isVisible() and self._last_icon_rect is not None:
+            self._place_near(self._last_icon_rect)
+
+    def show_changes_near(self, icon_rect: QRect) -> None:
+        self.show_changes()
+        self._place_near(icon_rect)
+        self.show()
+        self._place_near(icon_rect)
+        self.raise_()
+        self.activateWindow()
+
+    def refresh_changes(self, snap: ChangesSnapshot) -> None:
+        self.changes_view.refresh(snap)
 
     def refresh(self, snap: PopupSnapshot) -> None:
         self.title_label.setText(snap.app_name if self._app_icon is not None else f"🛡️ {snap.app_name}")
