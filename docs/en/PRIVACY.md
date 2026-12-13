@@ -1,4 +1,4 @@
-<!-- source: PRIVACY.md sha256: 1f3de0d4591675085ba90357e744dbd613030657adff6b3154baf075e5f9de9c — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: b098bd5eea3c6d773908dc5b212d04502694e2f2349dd8b184f3e77b5069f9ef — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
@@ -73,6 +73,7 @@ IPC `PolicyChanges` and the child view of the audit page show only signed policy
 | Latest signed policy of **each child** bound to this PC (`policies\<child_id>.json`) and its anti-rollback floor (`<child_id>.floor`) | Keep working while offline; several children can use the PC, each with their own rules | Until a new policy arrives; removed for a child when the child is unbound or the PC is uninstalled |
 | *(T-084)* Account-to-child mapping (`profiles.json`: Windows account SID → `child_id`) | Know which child's rules apply when a Windows account is at the keyboard. **Never sent to the server, never written to any log, readable only by SYSTEM and Administrators**; the account name is not stored at all | Removed when the profile is unbound or at uninstall |
 | *(T-084)* Counters per child (`state.json`: day, used seconds, category budgets, and the other fields the agent already keeps there — trusted-time anchor, warning state, extra minutes, the name of the parent who locked, schedule override) | Keep the daily quota correct across reboots and when children switch accounts. A `purge` does not reset them (that would grant free time) | Until the child is unbound or the PC is uninstalled |
+| *(T-084)* Clean-up marker (`deprovision.json`: the `child_id`s being removed, whether the whole PC is being unpaired, the start time) | Finish removing a child's data even after a crash or reboot, and never re-activate a child that is being removed | Deleted as soon as the clean-up is complete |
 | *(T-084)* Previous value of the Windows fast-user-switching setting (saved by the installer) | Restore the PC's setting at uninstall; machine-wide, not per child | Until uninstall |
 | Event outbox (every row carries its `child_id`) | Sync once the network is back | Deleted as soon as the server confirms; the rows of one child are deleted on a `purge` command for that child |
 | SHA-256 cache of executables (`path, size, mtime, hash`) | Avoid rehashing large files | Until uninstall |
