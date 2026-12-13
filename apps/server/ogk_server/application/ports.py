@@ -123,6 +123,18 @@ class ChildRepo(Protocol):
         ...
 
 
+class ProfileBindings(Protocol):
+    """Which children a device serves (spec T-084 §3.1: the table ``device_profile``).
+
+    ``async`` because the real answer is a database read. Until T-094 adds that table the only
+    implementation is ``application.profiles.SingleChildBindings``, a shim over ``device.child_id``.
+    """
+
+    async def bound_children(self, device: DeviceRecord) -> tuple[uuid.UUID, ...]:
+        """The children bound to the (active, authenticated) ``device``, in a stable order; empty = idle."""
+        ...
+
+
 class DeviceRepo(Protocol):
     async def get_active(self, device_id: uuid.UUID) -> DeviceRecord | None:
         """Authenticate a device id taken from a *verified* token: the device if it is ``active``.
