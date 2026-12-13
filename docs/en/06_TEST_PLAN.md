@@ -1,4 +1,4 @@
-<!-- source: docs/06_TEST_PLAN.md sha256: f464a03310c16a3f20fe0195db2b07c7ccfff818305a7798e6e7940d5ad423ba — update this file whenever the source changes -->
+<!-- source: docs/06_TEST_PLAN.md sha256: 0e8fadf9e12d6f61ef95b8e5cd06c9b86424583cecc0f982e102f601762dadca — update this file whenever the source changes -->
 # 06 — Test plan and demo script
 
 ## 1. Test pyramid
@@ -99,8 +99,9 @@ print(f"Block rate: {ok}/{total_block} = {ok / total_block:.0%}; false positives
 | S10 | Child kills the tray | Task Manager (Standard account) kills `ogk-tray.exe` | Tray comes back within ≤ 10 s; the service cannot be killed |
 | S11 | DB leak | Open `ogk.db` with sqlite3 | Email/name/hostname are ciphertext |
 | S12 | Dodging the rate limit with a header | Send a fake `X-Forwarded-For` directly to Uvicorn | Uvicorn only listens on 127.0.0.1 → unreachable; through Caddy the header is overwritten |
-| S13 | Registration abuse | Script: 20 registrations from one IP; register an existing email; register the name "OGK" or U+200B; POST without the pre-session cookie or from another origin | 11th attempt → 429; existing email → 409 `registration_failed`; bad name → 422; no cookie or foreign origin → 403 |
-| S14 | Password-reset abuse | Request a reset for an email with and without an account; reuse a token; use a token after 6 minutes; send a forged `Host`; 20 requests for one account | Same 202 for both; used or expired token → 400; the link always uses `OGK_PUBLIC_ORIGIN`; at most 5 mails per day |
+| S13 | Registration abuse | Script: 20 registrations from one IP; register an existing email; register the names "OGK", U+200B, `ОGК` (Cyrillic letters), `ΟGΚ` (Greek letters), "OGK Support", "Hệ thống OGK"; POST without the pre-session cookie or from another origin | 11th attempt → 429; existing email → 409 `registration_failed`; bad name → 422; no cookie or foreign origin → 403 |
+| S14 | Password-reset abuse | Request a reset for an email with and without an account; reuse a token; use a token after 6 minutes; send a malformed token; send a forged `Host`; 20 requests in a row for one account while the owner holds a link; reset the password of an account with TOTP enabled | Same 202 for both; used, expired or malformed token → 400 and the server does not hash the password; the link always uses `OGK_PUBLIC_ORIGIN`; the owner's link still works, one mail per 5 minutes, at most 20 mails per day; the TOTP code is still required after the reset |
+| S15 | Leftover admin branches | Call `get_owned`, create a pairing code and revoke a device with an `admin` actor; log in with a `parent` row whose `role = "admin"` | Always `NotFound`; the login fails like a wrong password (T-050) |
 
 ## 5. Performance and resource measurement
 

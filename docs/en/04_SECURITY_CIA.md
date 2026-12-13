@@ -1,4 +1,4 @@
-<!-- source: docs/04_SECURITY_CIA.md sha256: adb446a933cb63b8df253cd856de7180fa63df1c95dfcb6da35706535b5db21f — update this file whenever the source changes -->
+<!-- source: docs/04_SECURITY_CIA.md sha256: 758be3ec6b74bf8666c3068de17822ff8865564d568a56c94eb5d5a263b7658a — update this file whenever the source changes -->
 # 04 — Security through the CIA model and the threat model
 
 > **C**onfidentiality · **I**ntegrity · **A**vailability. Each measure below states which letter it protects, which threat it counters, and how it is tested. Lecture Chapter 1 `[1-60]`…`[1-64]` introduces the "bad guys": eavesdropping, identity spoofing, denial of service — we use them as the frame.
@@ -46,7 +46,7 @@ Every arrow that crosses a boundary = must have authentication + input validatio
 | **S**poofing | Fake server (rogue Wi-Fi, ARP spoofing) | Someone on the LAN | C, I | TLS 1.3 + **SPKI pinning** | Run mitmproxy → the agent refuses |
 | S | Fake agent sending false events | Someone holding an old token | I | 15-minute access, rotating refresh, **reuse detection** → revoke the whole token family | Use a refresh twice → both are revoked |
 | S | Guessing the parent's password | Anyone | C, I | Argon2id, ≥ 10 characters, 15-minute lock after 5 attempts, IP rate limit, TOTP | Brute-force script → 423/429 |
-| S | A display name that is invisible or imitates the system ("OGK", "Hệ thống"), so the child cannot tell who set a rule (NT4) | Anyone who registers | I | `validate_display_name` (NFC, no hidden or filler characters, a letter or digit required, reserved names) on the server and on the agent (T-085) | Register the name U+200B or "OGK" → 422 |
+| S | A display name that is invisible or imitates the system ("OGK", "Hệ thống"), so the child cannot tell who set a rule (NT4) | Anyone who registers | I | `validate_display_name` on the server and on the agent: NFC, only Latin letters (Vietnamese, English), digits, spaces and a few punctuation marks, so no hidden or filler characters and no lookalike letters from other scripts (Cyrillic `ОGК`); a letter or digit required; names that **contain** a reserved word are refused ("OGK Support"). The agent never drops a signed policy because of its display name; it shows "Your parent" instead (T-085) | Register the name U+200B, "OGK", `ОGК` or "Hệ thống OGK" → 422 |
 | S | The child fakes the tray to send "unlock" over the pipe | Child | I | The pipe only accepts **requests** (asking for time), not commands; every unlock must be a command **signed by the server** | Send `{"cmd":"unlock"}` over the pipe → ignored |
 | **T**ampering | Modifying the policy cache in `C:\ProgramData\OGK` | Child (if they have the rights) | I | ACL: only SYSTEM/Admins can write + **Ed25519 signature** + version anti-rollback | Change 1 byte → `PolicyRejected` |
 | T | Turning the clock back to extend time | Child (needs Admin to change the time — but guarded anyway) | I | Count with `monotonic`; the day is determined by server time; time "high-water mark" | Go back 3 h → the quota does not grow |
@@ -59,12 +59,17 @@ Every arrow that crosses a boundary = must have authentication + input validatio
 | I | Account enumeration through registration (201 vs 409) | Anyone | C | Generic `registration_failed`, equal timing (hash before lookup), rate limit 10/min/IP; residual risk accepted (T-085) | Register an existing email → 409, same timing |
 | I | Server DB leak | Someone with server access | C | AES-256-GCM for email/name/hostname; key in env; session/refresh tokens hashed | Read the DB file → no clear-text data |
 | I | The operator (shell on the server) reads children's data | Operator | C | No admin account; the application gives the CLI no children's data; only the `ogk` user reads the DB and key files (mode 600); one Linux account per operator, CLI run through `sudo -u ogk`; sudo log + `operator` in the audit. **Residual:** root or the `ogk` user can still read everything (T-085) | A user without the sudo right runs the CLI → cannot read the DB |
-| I | Logs containing personal data | Admin | C | structlog `redact_pii` with a key allowlist | Test that the log contains no email |
+| I | Logs containing personal data | Operator | C | structlog `redact_pii` with a key allowlist | Test that the log contains no email |
 | I | XSS on the dashboard | Someone injecting a malicious domain into `subject` | C, I | Jinja2 autoescape; CSP `default-src 'self'`; `subject` only allows valid domain-name characters | Send subject `<script>` → 422 |
 | **D**enial of service | API spam | Anyone | A | Token-bucket rate limit per IP and per device; 256 KB body limit; pagination | `hey`/`locust` 1 000 rps |
 | D | Mass account creation through open registration | Anyone | A | Registration bucket 10/min/IP, 256 KB body limit, `OGK_REGISTRATION=closed` (T-085) | Script → 429 |
-| S | Account takeover through password reset: guessing a token, or a forged `Host` header so the link points to the attacker's site | Anyone | C, I | 256-bit token stored as SHA-256 only, 5-minute lifetime, single use; link built only from `OGK_PUBLIC_ORIGIN`; every session destroyed on reset (T-085) | Wrong or expired token → 400; forged `Host` → the link still uses the right origin |
-| D | Mail bombing a parent's inbox with reset requests | Anyone | A | 1 mail per minute and 5 per day per account; 5 requests per minute per IP (T-085) | Script → at most 5 mails per day |
+| S | Account takeover through password reset: guessing a token, or a forged `Host` header so the link points to the attacker's site | Anyone | C, I | 256-bit token stored as SHA-256 only, 5-minute lifetime, single use; link built only from `OGK_PUBLIC_ORIGIN` (a canonical HTTPS origin, validated at startup); every session destroyed on reset (T-085) | Wrong or expired token → 400; forged `Host` → the link still uses the right origin |
+| S | Password reset used to get past TOTP | Whoever reads the parent's mailbox | C, I | The reset changes only the password: TOTP stays enabled, the TOTP failure counter is separate from `failed_logins` and is not cleared, and the confirm creates no session (T-085) | Reset, then log in with the new password only → the TOTP code is still required |
+| S | Pre-hijacking: an account registered with the victim's email before them | Anyone | C, I | When the victim resets the password: every unused pairing code and every session is deleted; a login in flight cannot create a session afterwards (`pw_hash` compared in the transaction, T-050). **Residual:** devices already paired and the display name stay (T-085) | Reset → the old pairing code is refused |
+| D | Denying recovery to the owner: repeated reset requests that kill the link or use up the quota | Someone who knows the email (often the child, on the same IP as the parents) | A | A new request never deletes a live link; one live link per account; the quota only stops new mails. **Residual:** the 20 mails of a day can be used up (T-085) | 20 requests in a row → the owner's link still works |
+| I | Account enumeration through the timing of "forgot password" | Anyone | C | The handler only checks the input and puts a job in the background queue (at most 100 jobs); it touches no database, so known and unknown emails take the same path (T-085) | Test: the handler calls no repository |
+| D | Mail bombing a parent's inbox with reset requests | Anyone | A | One live link per account (so at most one mail every 5 minutes) and 20 mails per day; 5 requests per minute per IP (T-085) | Script → at most one mail every 5 minutes, 20 per day |
+| D | Burning CPU and holding the write lock with bad tokens | Anyone | A | Token shape and a read-only lookup before the Argon2 hash; the token is claimed with a conditional `UPDATE` inside the transaction (T-085) | Bad token → 400, the hasher is not called |
 | D | The agent cuts the child's network when DnsGuard fails | — (software bug) | A | Supervisor restart < 5 s; the installer restores DNS on uninstall | Kill the module → Internet back in < 5 s |
 | D | Server down → the child is locked forever | — | A | Degraded-safe mode after 7 days (PDD §7) | Simulate 8 days offline |
 | **E**levation of privilege | The child has Admin rights | Misconfiguration | all | The installer checks: the child's account is **not** in Administrators, warns the parent | — |
@@ -134,8 +139,8 @@ When the email does not exist, `ph.verify` still runs against a dummy hash → i
 
 ### 5.2 Temporary lockout and rate limiting
 
-- Per **account**: `failed_logins ≥ 5` → `locked_until = now + 15 minutes` → 423 Locked.
-- Per **IP**: token bucket of 10 requests/minute for `/auth/*`, 60/minute for the parent API; `/enroll` 5/minute; `/token/refresh` 60/minute (enough for ~40 PCs behind one NAT refreshing at once; for both, the limit is checked before the body is read, and a 429 on refresh means the token was not rotated). `/auth/register` has its own bucket of the same 10/minute, separate from login (a burst of 10, then one more every 6 s; T-085). Password reset: `request` 5/minute/IP and at most 1 mail/minute and 5 mails/day per account; `confirm` 10/minute/IP (T-085).
+- Per **account**: `failed_logins ≥ 5` → `locked_until = now + 15 minutes` → 423 Locked. Wrong TOTP codes have their **own** counter and lockout (T-050). A password reset by email and the `unlock-parent` command clear only the password lockout, never the TOTP lockout (T-085).
+- Per **IP**: token bucket of 10 requests/minute for `/auth/*`, 60/minute for the parent API; `/enroll` 5/minute; `/token/refresh` 60/minute (enough for ~40 PCs behind one NAT refreshing at once; for both, the limit is checked before the body is read, and a 429 on refresh means the token was not rotated). `/auth/register` has its own bucket of the same 10/minute, separate from login (a burst of 10, then one more every 6 s; T-085). Password reset: `request` 5/minute/IP; one live link per account (a new request never deletes it, so at most one mail every 5 minutes) and at most 20 mails/day; `confirm` 10/minute/IP (T-085).
 - Per **device**: heartbeat 2/minute, events 10/minute.
 - Note behind a reverse proxy: the real IP is taken from `X-Forwarded-For` **only when** the request comes from Caddy (127.0.0.1) — otherwise an attacker sets the header themselves to dodge the rate limit. If the real proxy is not in `OGK_TRUSTED_PROXIES`, every client shares one bucket: the first `X-Forwarded-For` from an untrusted peer logs one WARNING `forwarded_for_untrusted_peer` (T-085).
 
@@ -196,7 +201,7 @@ There is **no** `get(child_id)` function without an `actor` → developers (and 
 
 Synchronizer token: each session has a `csrf_secret`; templates embed `<meta name="csrf-token">`; HTMX sends the `X-CSRF-Token` header via `hx-headers`; middleware does a constant-time comparison for every method ≠ GET/HEAD/OPTIONS + checks that `Origin`/`Referer` match the host.
 
-**Before login** (registration, T-085) there is no session: `GET /register` sets the cookie `__Host-ogk_pre` (random nonce; `Secure; HttpOnly; SameSite=Strict; Path=/`, 1 h) and embeds `HMAC-SHA256(csrf_key, "register|" + nonce)`; the POST recomputes it and compares with `hmac.compare_digest`, with the same `Origin`/`Referer` check. `csrf_key` is generated at startup and kept only in RAM (a restart expires registration pages that are open). After registration the new session gets its own `csrf_secret`.
+**Before login** (registration, T-085) there is no session: `GET /register` sets the cookie `__Host-ogk_pre` (random nonce; `Secure; HttpOnly; SameSite=Strict; Path=/`, 1 h) and embeds `HMAC-SHA256(csrf_key, "register|" + nonce)`; the POST recomputes it and compares with `hmac.compare_digest`, with the same `Origin`/`Referer` check (when `OGK_PUBLIC_ORIGIN` is set, which it always is with SMTP, the `Origin` must equal it: the same value the reset link is built from). `csrf_key` is generated at startup and kept only in RAM (a restart expires registration pages that are open). After registration the new session gets its own `csrf_secret`.
 
 ### 5.7 Security headers (Caddy)
 
@@ -242,7 +247,10 @@ The named pipe is created with a security descriptor: SYSTEM full, `INTERACTIVE`
 - [ ] No logging of tokens, passwords, emails, or `subject` at INFO level.
 - [ ] Every input Pydantic model has `extra="forbid"` and length limits.
 - [ ] Every display name shown to the child goes through `validate_display_name` (T-085).
-- [ ] Links sent by email are built only from `OGK_PUBLIC_ORIGIN`, never from the `Host` header (T-085).
+- [ ] Links sent by email are built only from `OGK_PUBLIC_ORIGIN`, never from the `Host` header; `OGK_PUBLIC_ORIGIN` is validated at startup (T-085).
+- [ ] Notification mails (for example "password changed") contain no link (T-085).
+- [ ] The agent never drops a signed policy only because its display name is invalid; the name is replaced by a localised fallback (T-085).
+- [ ] No `admin` branch remains in repositories or use cases; login refuses a role other than `parent` (T-050, T-085).
 - [ ] No `verify=False`, no `ssl._create_unverified_context`.
 - [ ] No comparing secrets with `==` (use `hmac.compare_digest`).
 - [ ] No `random` for secrets (use `secrets`).

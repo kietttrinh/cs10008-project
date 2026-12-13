@@ -45,7 +45,7 @@ Mỗi mũi tên đi qua ranh giới = phải có xác thực + kiểm tra đầu
 | **S**poofing | Giả server (Wi-Fi giả, ARP spoofing) | Người trong LAN | C, I | TLS 1.3 + **ghim SPKI** | Chạy mitmproxy → agent từ chối |
 | S | Giả agent gửi sự kiện sai | Người có token cũ | I | Access 15 phút, refresh xoay vòng, **phát hiện tái sử dụng** → thu hồi cả họ token | Dùng refresh 2 lần → cả hai bị thu hồi |
 | S | Đoán mật khẩu phụ huynh | Bất kỳ ai | C, I | Argon2id, ≥ 10 ký tự, khóa 15 phút sau 5 lần, rate-limit IP, TOTP | Script brute-force → 423/429 |
-| S | Tên hiển thị vô hình hoặc giả hệ thống ("OGK", "Hệ thống") khiến trẻ không biết ai đặt luật (NT4) | Bất kỳ ai đăng ký | I | `validate_display_name` (NFC, không ký tự ẩn hay ký tự lấp chỗ, bắt buộc có chữ hoặc số, chặn tên dành riêng) ở cả server và agent (T-085) | Đăng ký tên U+200B hoặc "OGK" → 422 |
+| S | Tên hiển thị vô hình hoặc giả hệ thống ("OGK", "Hệ thống") khiến trẻ không biết ai đặt luật (NT4) | Bất kỳ ai đăng ký | I | `validate_display_name` ở cả server và agent: NFC, chỉ nhận chữ cái Latin (tiếng Việt, tiếng Anh), chữ số, khoảng trắng và vài dấu câu, nên không có ký tự ẩn, ký tự lấp chỗ hay chữ giống hệt từ bảng chữ khác (`ОGК` Cyrillic); bắt buộc có chữ hoặc số; chặn tên **chứa** từ dành riêng ("OGK Support"). Agent không bao giờ bỏ một policy đã ký vì tên hiển thị, mà hiện "Bố mẹ của bạn" (T-085) | Đăng ký tên U+200B, "OGK", `ОGК` hoặc "Hệ thống OGK" → 422 |
 | S | Trẻ giả tray gửi "unlock" qua pipe | Trẻ | I | Pipe chỉ nhận **yêu cầu** (xin giờ), không nhận lệnh; mọi mở khóa phải là lệnh **ký bởi server** | Gửi `{"cmd":"unlock"}` qua pipe → bị bỏ qua |
 | **T**ampering | Sửa policy cache trong `C:\ProgramData\OGK` | Trẻ (nếu có quyền) | I | ACL chỉ SYSTEM/Admins ghi + **chữ ký Ed25519** + chống rollback version | Sửa 1 byte → `PolicyRejected` |
 | T | Lùi đồng hồ để kéo dài giờ | Trẻ (cần Admin để đổi giờ — nhưng vẫn phòng) | I | Đếm bằng `monotonic`; ngày xác định bằng giờ server; "high-water mark" thời gian | Lùi 3 h → quota không tăng |
@@ -58,12 +58,17 @@ Mỗi mũi tên đi qua ranh giới = phải có xác thực + kiểm tra đầu
 | I | Dò email qua đăng ký (201 so với 409) | Bất kỳ ai | C | Lỗi chung `registration_failed`, thời gian như nhau (hash trước khi tra cứu), rate limit 10/phút/IP; chấp nhận rủi ro còn lại (T-085) | Đăng ký email đã có → 409, cùng thời gian |
 | I | Lộ DB server | Người vào được server | C | AES-256-GCM cho email/tên/hostname; khóa ở env; băm session/refresh token | Đọc file DB → không thấy dữ liệu rõ |
 | I | Bên vận hành (có shell trên server) xem dữ liệu của trẻ | Người vận hành | C | Không có tài khoản admin; ứng dụng không trả dữ liệu trẻ cho CLI; chỉ user `ogk` đọc DB và file khóa (quyền 600); mỗi người vận hành một user Linux, chạy CLI qua `sudo -u ogk`; log của sudo + `operator` trong audit. **Rủi ro còn lại:** root hoặc user `ogk` vẫn đọc được mọi thứ (T-085) | User không có quyền sudo chạy CLI → không đọc được DB |
-| I | Log chứa dữ liệu cá nhân | Admin | C | structlog `redact_pii` theo allowlist khóa | Test log không chứa email |
+| I | Log chứa dữ liệu cá nhân | Người vận hành | C | structlog `redact_pii` theo allowlist khóa | Test log không chứa email |
 | I | XSS trên dashboard | Kẻ chèn tên miền độc vào `subject` | C, I | Jinja2 autoescape; CSP `default-src 'self'`; `subject` chỉ cho ký tự hợp lệ tên miền | Gửi subject `<script>` → 422 |
 | **D**enial of service | Spam API | Bất kỳ ai | A | Rate-limit token bucket theo IP và theo device; giới hạn body 256 KB; phân trang | `hey`/`locust` 1 000 rps |
 | D | Tạo tài khoản hàng loạt qua đăng ký mở | Bất kỳ ai | A | Bucket đăng ký 10/phút/IP, giới hạn body 256 KB, `OGK_REGISTRATION=closed` (T-085) | Script → 429 |
-| S | Chiếm tài khoản qua quên mật khẩu: đoán token, hoặc giả header `Host` để link trỏ về trang của kẻ gian | Bất kỳ ai | C, I | Token 256 bit chỉ lưu SHA-256, hạn 5 phút, dùng một lần; link chỉ dựng từ `OGK_PUBLIC_ORIGIN`; hủy mọi phiên khi đổi mật khẩu (T-085) | Token sai hoặc hết hạn → 400; `Host` giả → link vẫn về đúng origin |
-| D | Spam hộp thư phụ huynh bằng yêu cầu quên mật khẩu | Bất kỳ ai | A | Mỗi tài khoản 1 mail/phút và 5 mail/ngày; 5 yêu cầu/phút/IP (T-085) | Script → không quá 5 mail/ngày |
+| S | Chiếm tài khoản qua quên mật khẩu: đoán token, hoặc giả header `Host` để link trỏ về trang của kẻ gian | Bất kỳ ai | C, I | Token 256 bit chỉ lưu SHA-256, hạn 5 phút, dùng một lần; link chỉ dựng từ `OGK_PUBLIC_ORIGIN` (origin HTTPS dạng chuẩn, kiểm tra lúc khởi động); hủy mọi phiên khi đổi mật khẩu (T-085) | Token sai hoặc hết hạn → 400; `Host` giả → link vẫn về đúng origin |
+| S | Dùng quên mật khẩu để vượt TOTP | Ai đọc được hộp thư của phụ huynh | C, I | Đặt lại chỉ đổi mật khẩu: TOTP vẫn bật, bộ đếm lỗi TOTP tách riêng khỏi `failed_logins` và không bị xóa, bước xác nhận không tạo phiên (T-085) | Đặt lại rồi đăng nhập chỉ bằng mật khẩu mới → vẫn đòi mã TOTP |
+| S | Chiếm trước tài khoản (pre-hijacking): đăng ký trước bằng email của nạn nhân | Bất kỳ ai | C, I | Khi nạn nhân đặt lại mật khẩu: xóa mọi mã ghép nối chưa dùng và mọi phiên; lần đăng nhập đang chạy dở không tạo được phiên sau đó (so khớp `pw_hash` trong transaction, T-050). **Rủi ro còn lại:** thiết bị đã ghép và tên hiển thị vẫn giữ (T-085) | Đặt lại → mã ghép nối cũ bị từ chối |
+| D | Chặn chủ tài khoản khôi phục: liên tục yêu cầu đặt lại để làm mất link hoặc dùng hết quota | Người biết email (thường là trẻ, cùng IP với bố mẹ) | A | Yêu cầu mới không bao giờ xóa link còn hạn; mỗi tài khoản chỉ một link còn hạn; quota chỉ chặn gửi thêm mail. **Rủi ro còn lại:** 20 mail/ngày có thể bị dùng hết (T-085) | 20 yêu cầu liên tiếp → link của chủ vẫn dùng được |
+| I | Dò email qua thời gian trả lời của quên mật khẩu | Bất kỳ ai | C | Handler chỉ kiểm tra rồi đưa việc vào hàng đợi nền (tối đa 100 việc), không đụng tới cơ sở dữ liệu, nên email có và không có tài khoản đi cùng một đường (T-085) | Test: handler không gọi repository nào |
+| D | Spam hộp thư phụ huynh bằng yêu cầu quên mật khẩu | Bất kỳ ai | A | Mỗi tài khoản một link còn hạn (tức tối đa 1 mail mỗi 5 phút) và 20 mail/ngày; 5 yêu cầu/phút/IP (T-085) | Script → tối đa 1 mail mỗi 5 phút, 20 mail/ngày |
+| D | Đốt CPU và giữ khóa ghi bằng token sai | Bất kỳ ai | A | Kiểm định dạng token và tra cứu chỉ đọc trước khi băm Argon2; nhận token bằng `UPDATE` có điều kiện trong transaction (T-085) | Token sai → 400, không gọi hàm băm |
 | D | Agent làm mất mạng của trẻ khi DnsGuard lỗi | — (lỗi phần mềm) | A | Supervisor restart < 5 s; installer khôi phục DNS khi gỡ | Kill module → Internet trở lại < 5 s |
 | D | Server sập → trẻ bị khóa mãi | — | A | Chế độ Degraded-safe sau 7 ngày (PDD §7) | Giả lập offline 8 ngày |
 | **E**levation of privilege | Trẻ có quyền Admin | Thiết lập sai | toàn bộ | Installer kiểm tra: tài khoản trẻ **không** thuộc Administrators, cảnh báo phụ huynh | — |
@@ -133,8 +138,8 @@ Khi email không tồn tại vẫn chạy `ph.verify` với một hash giả →
 
 ### 5.2 Khóa tạm và rate limit
 
-- Theo **tài khoản**: `failed_logins ≥ 5` → `locked_until = now + 15 phút` → 423 Locked.
-- Theo **IP**: token bucket 10 request/phút cho `/auth/*`, 60/phút cho API phụ huynh; `/enroll` 5/phút; `/token/refresh` 60/phút (đủ cho ~40 máy sau một NAT refresh cùng lúc; với cả hai, giới hạn được kiểm tra trước khi đọc body, và 429 ở refresh nghĩa là token chưa bị xoay). `/auth/register` có bucket riêng cũng 10/phút, tách khỏi đăng nhập (cho 10 lần liên tiếp, sau đó mỗi 6 s thêm một lần; T-085). Quên mật khẩu: `request` 5/phút/IP và mỗi tài khoản tối đa 1 mail/phút, 5 mail/ngày; `confirm` 10/phút/IP (T-085).
+- Theo **tài khoản**: `failed_logins ≥ 5` → `locked_until = now + 15 phút` → 423 Locked. Lỗi nhập mã TOTP có bộ đếm và thời gian khóa **riêng** (T-050). Đặt lại mật khẩu qua email và lệnh `unlock-parent` chỉ xóa khóa do sai mật khẩu, không đụng tới khóa TOTP (T-085).
+- Theo **IP**: token bucket 10 request/phút cho `/auth/*`, 60/phút cho API phụ huynh; `/enroll` 5/phút; `/token/refresh` 60/phút (đủ cho ~40 máy sau một NAT refresh cùng lúc; với cả hai, giới hạn được kiểm tra trước khi đọc body, và 429 ở refresh nghĩa là token chưa bị xoay). `/auth/register` có bucket riêng cũng 10/phút, tách khỏi đăng nhập (cho 10 lần liên tiếp, sau đó mỗi 6 s thêm một lần; T-085). Quên mật khẩu: `request` 5/phút/IP; mỗi tài khoản chỉ một link còn hạn (yêu cầu mới không xóa link đó, nên tối đa 1 mail mỗi 5 phút) và tối đa 20 mail/ngày; `confirm` 10/phút/IP (T-085).
 - Theo **thiết bị**: heartbeat 2/phút, events 10/phút.
 - Lưu ý sau reverse proxy: IP thật lấy từ `X-Forwarded-For` **chỉ khi** request đến từ Caddy (127.0.0.1) — nếu không, kẻ tấn công tự đặt header để né rate limit. Nếu proxy thật không nằm trong `OGK_TRUSTED_PROXIES` thì mọi client dùng chung một bucket: `X-Forwarded-For` đầu tiên đến từ peer không tin cậy được ghi một WARNING `forwarded_for_untrusted_peer` (T-085).
 
@@ -195,7 +200,7 @@ class ChildRepository:
 
 Synchronizer token: mỗi phiên có `csrf_secret`; template nhúng `<meta name="csrf-token">`; HTMX gửi header `X-CSRF-Token` qua `hx-headers`; middleware so sánh hằng thời gian cho mọi method ≠ GET/HEAD/OPTIONS + kiểm `Origin`/`Referer` khớp host.
 
-**Trước khi đăng nhập** (đăng ký, T-085) chưa có phiên: `GET /register` đặt cookie `__Host-ogk_pre` (nonce ngẫu nhiên; `Secure; HttpOnly; SameSite=Strict; Path=/`, 1 giờ) và nhúng `HMAC-SHA256(csrf_key, "register|" + nonce)`; POST tính lại và so bằng `hmac.compare_digest`, kèm cùng phép kiểm `Origin`/`Referer`. `csrf_key` sinh lúc khởi động và chỉ nằm trong RAM (restart làm trang đăng ký đang mở hết hạn). Sau khi đăng ký, phiên mới có `csrf_secret` riêng.
+**Trước khi đăng nhập** (đăng ký, T-085) chưa có phiên: `GET /register` đặt cookie `__Host-ogk_pre` (nonce ngẫu nhiên; `Secure; HttpOnly; SameSite=Strict; Path=/`, 1 giờ) và nhúng `HMAC-SHA256(csrf_key, "register|" + nonce)`; POST tính lại và so bằng `hmac.compare_digest`, kèm cùng phép kiểm `Origin`/`Referer` (khi đã đặt `OGK_PUBLIC_ORIGIN`, luôn đúng nếu có SMTP, thì `Origin` phải đúng bằng giá trị đó, cũng là giá trị dùng để dựng link đặt lại mật khẩu). `csrf_key` sinh lúc khởi động và chỉ nằm trong RAM (restart làm trang đăng ký đang mở hết hạn). Sau khi đăng ký, phiên mới có `csrf_secret` riêng.
 
 ### 5.7 Header bảo mật (Caddy)
 
@@ -241,7 +246,10 @@ Named pipe tạo với security descriptor: SYSTEM full, `INTERACTIVE` chỉ rea
 - [ ] Không log token, mật khẩu, email, `subject` ở mức INFO.
 - [ ] Mọi Pydantic model đầu vào `extra="forbid"`, có giới hạn độ dài.
 - [ ] Mọi tên hiển thị cho trẻ thấy đều qua `validate_display_name` (T-085).
-- [ ] Link gửi qua email chỉ dựng từ `OGK_PUBLIC_ORIGIN`, không bao giờ từ header `Host` (T-085).
+- [ ] Link gửi qua email chỉ dựng từ `OGK_PUBLIC_ORIGIN`, không bao giờ từ header `Host`; `OGK_PUBLIC_ORIGIN` được kiểm tra lúc khởi động (T-085).
+- [ ] Mail thông báo (ví dụ "mật khẩu đã được đổi") không chứa link (T-085).
+- [ ] Agent không bao giờ bỏ một policy đã ký chỉ vì tên hiển thị không hợp lệ; tên đó được thay bằng chuỗi dự phòng đã dịch (T-085).
+- [ ] Không còn nhánh `admin` trong repository và use case; đăng nhập từ chối role khác `parent` (T-050, T-085).
 - [ ] Không `verify=False`, không `ssl._create_unverified_context`.
 - [ ] Không so sánh bí mật bằng `==` (dùng `hmac.compare_digest`).
 - [ ] Không `random` cho bí mật (dùng `secrets`).

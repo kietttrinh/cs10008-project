@@ -98,8 +98,9 @@ print(f"Block rate: {ok}/{total_block} = {ok / total_block:.0%}; false positives
 | S10 | Trẻ kill tray | Task Manager (tài khoản Standard) kill `ogk-tray.exe` | Tray hiện lại ≤ 10 s; không kill được service |
 | S11 | Lộ DB | Mở `ogk.db` bằng sqlite3 | Email/tên/hostname là ciphertext |
 | S12 | Rate-limit né bằng header | Gửi `X-Forwarded-For` giả trực tiếp tới Uvicorn | Uvicorn chỉ nghe 127.0.0.1 → không tới được; qua Caddy thì header bị ghi đè |
-| S13 | Lạm dụng đăng ký | Script: 20 lần đăng ký từ một IP; đăng ký email đã có; đăng ký tên "OGK" hoặc U+200B; POST không có cookie trước phiên hoặc từ origin khác | Lần thứ 11 → 429; email đã có → 409 `registration_failed`; tên sai → 422; thiếu cookie hoặc origin lạ → 403 |
-| S14 | Lạm dụng quên mật khẩu | Yêu cầu đặt lại cho email có và không có tài khoản; dùng lại một token; dùng token sau 6 phút; gửi `Host` giả; 20 yêu cầu cho một tài khoản | Cùng phản hồi 202 cho cả hai; token đã dùng hoặc hết hạn → 400; link luôn về `OGK_PUBLIC_ORIGIN`; tối đa 5 mail/ngày |
+| S13 | Lạm dụng đăng ký | Script: 20 lần đăng ký từ một IP; đăng ký email đã có; đăng ký tên "OGK", U+200B, `ОGК` (chữ Cyrillic), `ΟGΚ` (chữ Hy Lạp), "OGK Support", "Hệ thống OGK"; POST không có cookie trước phiên hoặc từ origin khác | Lần thứ 11 → 429; email đã có → 409 `registration_failed`; tên sai → 422; thiếu cookie hoặc origin lạ → 403 |
+| S14 | Lạm dụng quên mật khẩu | Yêu cầu đặt lại cho email có và không có tài khoản; dùng lại một token; dùng token sau 6 phút; gửi token sai định dạng; gửi `Host` giả; 20 yêu cầu liên tiếp cho một tài khoản trong lúc chủ tài khoản đang có link; đặt lại mật khẩu của tài khoản đã bật TOTP | Cùng phản hồi 202 cho cả hai; token đã dùng, hết hạn hoặc sai định dạng → 400, server không băm mật khẩu; link luôn về `OGK_PUBLIC_ORIGIN`; link của chủ vẫn dùng được, chỉ một mail mỗi 5 phút, tối đa 20 mail/ngày; sau khi đặt lại vẫn phải nhập mã TOTP |
+| S15 | Nhánh admin còn sót | Gọi `get_owned`, tạo mã ghép nối và thu hồi thiết bị bằng actor `admin`; đăng nhập bằng một dòng `parent` có `role = "admin"` | Luôn `NotFound`; đăng nhập thất bại như sai mật khẩu (T-050) |
 
 ## 5. Đo hiệu năng và tài nguyên
 
