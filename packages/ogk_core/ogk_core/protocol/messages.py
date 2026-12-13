@@ -117,7 +117,7 @@ class Heartbeat(BaseModel):
         The agent dumps the whole model, so without this every beat would grow by ~45 bytes of ``null``.
         ``active_child_id: null`` is kept when the map is present: it then means "no mapped child is active".
         """
-        data = handler(self)
+        data: dict[str, Any] = handler(self)
         if self.policy_versions is None:
             data.pop("policy_versions", None)
             if self.active_child_id is None:
