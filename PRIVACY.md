@@ -37,6 +37,7 @@
 | Băm refresh token | Phiên thiết bị | SHA-256 | 30 ngày | Không ai |
 | Băm mã ghép đôi (`enroll_code`) | Ghép đôi máy mới với đúng trẻ, hoặc thêm một trẻ khác vào máy đã ghép đôi | SHA-256 (không lưu mã gốc) | Hiệu lực 10 phút, dùng 1 lần; xóa cùng trẻ | Không ai |
 | *(T-084)* Chủ sở hữu thiết bị (`device.parent_id`) | Máy thuộc về phụ huynh đã ghép đôi nó, nên xóa một trẻ không bao giờ xóa máy hay dữ liệu của anh/chị/em | Id tài khoản nội bộ | Đến khi gỡ thiết bị hoặc xóa tài khoản | Không hiển thị |
+| *(T-084)* Việc gỡ một trẻ khỏi máy đang chờ hoàn tất (`device_removal`: `device_id`, `child_id`, `created_at`, id của lệnh gửi gần nhất, `done_at`) | Bảo đảm máy xóa dữ liệu của trẻ trên máy sau khi gỡ liên kết hoặc xóa trẻ, kể cả khi máy đang offline, bằng một lệnh có chữ ký | Chỉ có id nội bộ | Đến khi xóa thiết bị | Phụ huynh |
 | *(T-084)* Liên kết giữa thiết bị và trẻ (`device_profile`: `device_id`, `child_id`, `created_at`) | Nhiều trẻ có thể dùng chung một máy và một trẻ có thể dùng nhiều máy; kiểm tra sự kiện hoặc lệnh nêu đúng trẻ thật sự dùng máy đó. **Không chứa tên tài khoản Windows hay SID** | Chỉ có id nội bộ | Đến khi xóa trẻ, thiết bị hoặc liên kết | Phụ huynh |
 | *(T-084)* Trẻ được lệnh nhắm tới (`command.child_id`) | Lệnh khóa, thêm giờ hoặc xóa dữ liệu chỉ tác động lên một trẻ (là một phần của lệnh đã ký) | Id nội bộ | Như lệnh | Không hiển thị |
 
