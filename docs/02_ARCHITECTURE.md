@@ -320,7 +320,16 @@ class SystemDnsConfigurator(Protocol):
 
 
 class SecretStore(Protocol):  # DPAPI (agent) / env (server)
-    def get(self, key: str) -> bytes: ...
+    def load(self, name: str) -> bytes | None: ...  # None khi chưa lưu gì
+    def save(self, name: str, value: bytes) -> None: ...  # thay giá trị cũ trong một bước nguyên tử
+    def delete(self, name: str) -> None: ...  # xóa giá trị không tồn tại không phải lỗi
+
+
+# Adapter DPAPI bọc lỗi của nó trong SecretStoreError(code), được khai báo cạnh port trong
+# platform/ports.py để store/ và modules/ bắt được mà không phải import platform/windows/. Mã là chuỗi cố
+# định, không bao giờ chứa giá trị bí mật hay đường dẫn. SyncClient đổi nó thành mã sức khỏe
+# `sync_secret_unavailable`. Adapter khác không bắt buộc dùng nó: tên không hợp lệ ném ValueError, còn kho
+# tệp dùng khi phát triển (devkit, không đóng gói) để OSError đi qua và sync báo là offline.
 ```
 
 `SessionInfo` (`platform/session_signals.py`, adapter Windows `WtsSessionInfo`, bản giả trong `platform/fake/`) là port mà gate và bộ phân giải hồ sơ cùng đọc. T-084 mở rộng nó thay vì thêm một port song song: `active_console_sid()` (`WTSGetActiveConsoleSessionId` → `WTSQueryUserToken` → `GetTokenInformation(TokenUser)`; kết quả là một chuỗi SID, hoặc "chưa xác định" khi không có phiên console `0xFFFFFFFF`, tra cứu thất bại, hoặc phiên đang chuyển trạng thái; adapter không bao giờ đọc `profiles.json` — `ProfileResolver` thuần Python mới biến SID thành một trẻ đã ánh xạ hoặc một tài khoản "đã xác nhận không có ánh xạ") và `user_session_count()` (để ghi log cảnh báo không chứa dữ liệu cá nhân `concurrent_user_sessions_detected`).

@@ -18,6 +18,7 @@ from ogk_core.protocol.messages import EventBatch, Heartbeat, HeartbeatResponse,
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
+from ogk_agent.platform.ports import SecretStoreError
 from ogk_agent.service.bus_messages import PolicyReceived, PolicyRejected, ServerContact, StatusChanged
 from ogk_agent.service.event_bus import EventBus
 from ogk_agent.service.sync_api import InvalidResponse, SyncApi
@@ -151,6 +152,12 @@ class SyncClient(Module):
                 self._code = "sync_unauthorized"
             except RefreshUncertain:
                 self._code = "sync_token_uncertain"
+            except SecretStoreError:
+                # The stored token cannot be decrypted, read or saved (a file copied from another PC, a locked or
+                # read-only folder). That is a local fault, not a network one, so it gets its own code and the
+                # normal backoff. (A missing token file is different: the store reports "no token", which is
+                # `sync_unauthorized`.)
+                self._code = "sync_secret_unavailable"
             except (httpx.HTTPError, InvalidResponse, ValidationError, OSError, sqlite3.Error):
                 self._code = "sync_offline"
             else:
@@ -248,6 +255,8 @@ class SyncClient(Module):
             except PinMismatch:
                 self._pin_mismatch = True
                 log.warning("policy_refresh_failed", code="tls_pin_mismatch")
+            except SecretStoreError:
+                log.warning("policy_refresh_failed", code="sync_secret_unavailable")
             except (httpx.HTTPError, InvalidResponse, ValidationError, OSError, Unauthorized, RefreshUncertain):
                 log.warning("policy_refresh_failed", code="sync_offline")
 
