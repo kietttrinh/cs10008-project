@@ -41,7 +41,7 @@ When you change behaviour described in docs, update BOTH `docs/<file>` (Vietname
 
 1. Reading the content of messages/emails/documents; keyloggers; screenshots; recording/storing full URLs or window titles.
 2. Hiding processes/services, rootkits, malware-style anti-uninstall, a "stealth" mode. No tray icon → the service must stop enforcing.
-3. Sending data to third parties (telemetry, CDNs, external fonts/analytics, cloud crash reporters, machine-translation APIs).
+3. Sending data to third parties (telemetry, CDNs, external fonts/analytics, cloud crash reporters, machine-translation APIs). **Only exception** (whole team, 2026-12-13): in the course demo the parent's signup and password-reset mails go through Gmail SMTP (`PRIVACY.md`, spec T-085 §3.16). No other third party, never children's data; a new exception needs a new team decision.
 4. MITM/decrypting the child's HTTPS; installing a fake CA on the child's PC.
 5. Test data using real adult domains. Only use `*.example`, `*.test`, `*.invalid` or domains the team owns.
 
