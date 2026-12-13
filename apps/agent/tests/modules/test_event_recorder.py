@@ -186,7 +186,7 @@ async def test_f4_6_recorder_records_one_lock_per_episode(runtime: Runtime) -> N
     assert [row.type for row in runtime.outbox.batch()] == ["locked", "override_granted", "locked", "locked"]
 
 
-async def test_f4_6_recorder_ignores_stopped_messages_and_processes_purge_once(runtime: Runtime) -> None:
+async def test_f4_6_recorder_ignores_stopped_messages(runtime: Runtime) -> None:
     await runtime.recorder.start()
     await runtime.activate()
     await runtime.bus.publish(QuotaWarning(5))
@@ -198,22 +198,23 @@ async def test_f4_6_recorder_ignores_stopped_messages_and_processes_purge_once(r
     await runtime.recorder.start()
     await runtime.bus.publish(QuotaWarning(1))
     assert runtime.outbox.count() == 2
-    await runtime.bus.publish(CommandReceived("other", "refresh_policy", {}))
-    assert runtime.outbox.count() == 2
-    await runtime.bus.publish(CommandReceived("purge", "purge", {}))
-    assert runtime.outbox.count() == 0
 
 
-async def test_f4_6_recorder_handles_policy_and_purge_while_stopped(runtime: Runtime) -> None:
+async def test_f4_6_recorder_stores_a_policy_received_while_stopped(runtime: Runtime) -> None:
     # Policy activation before start must still be stored for when recording begins.
     await runtime.activate()
     await runtime.recorder.start()
     await runtime.bus.publish(QuotaWarning(5))
     assert runtime.outbox.count() == 1
-    await runtime.recorder.stop()
-    # A purge command must clear the outbox even when the recorder is paused.
-    await runtime.bus.publish(CommandReceived("purge-while-stopped", "purge", {}))
-    assert runtime.outbox.count() == 0
+
+
+async def test_f3_4_recorder_leaves_purge_to_the_purge_command(runtime: Runtime) -> None:
+    """One deleter only: a second one on the bus would hide whether the data is really gone."""
+    await runtime.recorder.start()
+    await runtime.activate()
+    await runtime.bus.publish(QuotaWarning(5))
+    await runtime.bus.publish(CommandReceived("purge", "purge", {}))
+    assert runtime.outbox.count() == 1
 
 
 async def test_f4_6_recorder_suppresses_only_same_parent_lock_reason_and_setter(runtime: Runtime) -> None:
