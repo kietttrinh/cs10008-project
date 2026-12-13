@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: 964be4b5bb2960552f71d1efd210f84e3a340a4d21260be167d1bad2a37b4b5b — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: 3aacfffea8c31f26cb00d5e277244551c7f4ca72a63ac0846b4c808300980c91 — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -321,7 +321,16 @@ class SystemDnsConfigurator(Protocol):
 
 
 class SecretStore(Protocol):  # DPAPI (agent) / env (server)
-    def get(self, key: str) -> bytes: ...
+    def load(self, name: str) -> bytes | None: ...  # None when nothing is stored
+    def save(self, name: str, value: bytes) -> None: ...  # replaces the old value in one atomic step
+    def delete(self, name: str) -> None: ...  # deleting a missing value is not an error
+
+
+# The DPAPI adapter wraps its failures in SecretStoreError(code), defined next to the port in
+# platform/ports.py so that store/ and modules/ can catch it without importing platform/windows/. The code
+# is fixed text and never holds a secret value or a path. SyncClient turns it into the health code
+# `sync_secret_unavailable`. Other adapters need not use it: an invalid name raises ValueError, and the
+# development file store (devkit, never packaged) lets an OSError through, which sync reports as offline.
 ```
 
 `SessionInfo` (`platform/session_signals.py`, Windows adapter `WtsSessionInfo`, fake in `platform/fake/`) is the port the gate and the profile resolver read. T-084 extends it instead of adding a parallel port: `active_console_sid()` (`WTSGetActiveConsoleSessionId` → `WTSQueryUserToken` → `GetTokenInformation(TokenUser)`; the result is a SID string, or "unresolved" for no console session `0xFFFFFFFF`, a failed lookup, or a session in transition; the adapter never reads `profiles.json` — the pure-Python `ProfileResolver` turns a SID into a mapped child or a "confirmed unmapped" account) and `user_session_count()` (to log the non-personal warning `concurrent_user_sessions_detected`).
