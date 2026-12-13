@@ -4,7 +4,7 @@
 >
 > Các dòng đánh dấu *(T-084, đề xuất)* mô tả dữ liệu chỉ tồn tại sau khi thiết kế nhiều hồ sơ trong `docs/specs/T-084.md` được duyệt và triển khai.
 >
-> Cơ sở: Nghị định 13/2023/NĐ-CP về bảo vệ dữ liệu cá nhân — dữ liệu của trẻ em được xử lý khi có sự đồng ý của cha mẹ/người giám hộ (ghi nhận tại bước ghép đôi thiết bị). Dữ liệu chỉ nằm trên máy chủ do gia đình/nhà trường vận hành; **không gửi cho bất kỳ bên thứ ba nào**. Dữ liệu tài khoản của chính phụ huynh (email, tên hiển thị, hash mật khẩu, ngôn ngữ) được xử lý để cung cấp tài khoản mà phụ huynh tự đăng ký, với sự đồng ý của họ khi tạo tài khoản; tổ chức hoặc công ty vận hành máy chủ chịu trách nhiệm về dữ liệu trên máy chủ đó.
+> Cơ sở: Nghị định 13/2023/NĐ-CP về bảo vệ dữ liệu cá nhân — dữ liệu của trẻ em được xử lý khi có sự đồng ý của cha mẹ/người giám hộ (ghi nhận tại bước ghép đôi thiết bị). Dữ liệu chỉ nằm trên máy chủ do gia đình/nhà trường vận hành; **không gửi cho bất kỳ bên thứ ba nào**. Ngoại lệ **duy nhất** của dự án, do cả nhóm quyết định: thư đăng ký và thư đặt lại mật khẩu của phụ huynh trong **bản demo** được gửi qua Gmail (xem đoạn "Gửi email qua Gmail" ở mục 2); dữ liệu của trẻ không bao giờ nằm trong các thư này. Dữ liệu tài khoản của chính phụ huynh (email, tên hiển thị, hash mật khẩu, ngôn ngữ) được xử lý để cung cấp tài khoản mà phụ huynh tự đăng ký, với sự đồng ý của họ khi tạo tài khoản; tổ chức hoặc công ty vận hành máy chủ chịu trách nhiệm về dữ liệu trên máy chủ đó.
 
 ## 1. Sự kiện sử dụng (bảng `usage_event`)
 
@@ -36,6 +36,7 @@
 | Public key thiết bị | Xác thực thiết bị | Công khai theo bản chất | Đến khi gỡ thiết bị | Không hiển thị |
 | Băm refresh token | Phiên thiết bị | SHA-256 | 30 ngày | Không ai |
 | Băm mã ghép đôi (`enroll_code`) | Ghép đôi máy mới với đúng trẻ, hoặc thêm một trẻ khác vào máy đã ghép đôi | SHA-256 (không lưu mã gốc) | Hiệu lực 10 phút, dùng 1 lần; xóa cùng trẻ | Không ai |
+| Yêu cầu đăng ký (`signup_request`: email đã mã hóa, HMAC của email, băm token, ngôn ngữ, thời điểm tạo, hết hạn, đã dùng) | Xác minh người đăng ký đọc được hộp thư của email đó trước khi tạo tài khoản, để không ai đăng ký được bằng email của người khác (T-085) | Email: AES-256-GCM, tra cứu bằng HMAC; token: chỉ lưu SHA-256 | Link hết hạn sau 15 phút, dùng một lần; email mã hóa bị xóa ngay khi link được dùng; dòng dữ liệu giữ 24 giờ kể từ lúc tạo (để đếm giới hạn 3 mail mỗi địa chỉ và 50 mail mỗi ngày), rồi xóa trong ngày kế tiếp cùng email mã hóa nếu link chưa dùng | Không ai |
 | Mã đặt lại mật khẩu (`password_reset`: băm token, thời điểm tạo, hết hạn, đã dùng) | Cho phụ huynh tự đặt lại mật khẩu qua link gửi email (T-085) | Chỉ lưu SHA-256 (link không được lưu ở server) | Link hết hạn sau 5 phút, dùng một lần; dòng dữ liệu giữ 24 giờ kể từ lúc tạo (để đếm giới hạn 20 mail/ngày), rồi xóa trong ngày kế tiếp | Không ai |
 | *(T-084, đề xuất)* Chủ sở hữu thiết bị (`device.parent_id`) | Máy thuộc về phụ huynh đã ghép đôi nó, nên xóa một trẻ không bao giờ xóa máy hay dữ liệu của anh/chị/em | Id tài khoản nội bộ | Đến khi gỡ thiết bị hoặc xóa tài khoản | Không hiển thị |
 | *(T-084, đề xuất)* Liên kết giữa thiết bị và trẻ (`device_profile`: `device_id`, `child_id`, `created_at`) | Nhiều trẻ có thể dùng chung một máy và một trẻ có thể dùng nhiều máy; kiểm tra sự kiện hoặc lệnh nêu đúng trẻ thật sự dùng máy đó. **Không chứa tên tài khoản Windows hay SID** | Chỉ có id nội bộ | Đến khi xóa trẻ, thiết bị hoặc liên kết | Phụ huynh |
@@ -43,11 +44,19 @@
 
 Cookie `ogk_lang` (`vi`/`en`, 1 năm) chỉ lưu lựa chọn ngôn ngữ ở trang đăng nhập; không dùng để theo dõi.
 
-Cookie `__Host-ogk_pre` (giá trị ngẫu nhiên, 1 giờ) chỉ dùng chống CSRF trên trang đăng ký và bị xóa khi đăng ký xong; cookie phiên (`HttpOnly; Secure; SameSite=Lax`, 12 giờ) chỉ chứa một mã phiên ngẫu nhiên. Không cookie nào dùng để theo dõi.
+Cookie `__Host-ogk_pre` (giá trị ngẫu nhiên, 1 giờ) chỉ dùng chống CSRF trên bốn trang khi chưa đăng nhập (đăng ký, hoàn tất đăng ký, quên mật khẩu, đặt mật khẩu mới) và bị xóa khi đăng ký xong; thời điểm phát trang (dùng để chặn bot gửi form quá nhanh) nằm trong token của trang, không lưu ở đâu khác; cookie phiên (`HttpOnly; Secure; SameSite=Lax`, 12 giờ) chỉ chứa một mã phiên ngẫu nhiên. Không cookie nào dùng để theo dõi.
 
 Chưa có chức năng tự xóa tài khoản (T-085): tài khoản và dữ liệu đi kèm được giữ đến khi bên vận hành máy chủ xóa. Log kỹ thuật của máy chủ không chứa email, mật khẩu, tên hiển thị hay `subject` (bộ lọc `redact_pii`) và được giữ theo cấu hình xoay vòng log của bên vận hành.
 
-Khi phụ huynh yêu cầu đặt lại mật khẩu (T-085), địa chỉ email của họ và link đặt lại được gửi qua máy chủ SMTP của chính bên vận hành (không dùng dịch vụ gửi mail bên ngoài); email không chứa dữ liệu của trẻ. Sau đó, như mọi email, thư còn đi qua nhà cung cấp hộp thư của chính phụ huynh (ví dụ Gmail hoặc Outlook, do phụ huynh chọn khi đăng ký bằng địa chỉ đó). Mail báo "mật khẩu đã được đổi" chỉ có thời điểm đổi và cách liên hệ bên vận hành, không có link.
+Khi phụ huynh đăng ký hoặc yêu cầu đặt lại mật khẩu (T-085), địa chỉ email của họ và link (đăng ký: 15 phút; đặt lại: 5 phút; dùng một lần) được gửi qua máy chủ SMTP: Gmail trong bản demo (đoạn dưới), máy chủ mail của tổ chức vận hành khi triển khai thật. Email không chứa dữ liệu của trẻ hay địa chỉ IP. Sau đó, như mọi email, thư còn đi qua nhà cung cấp hộp thư của chính phụ huynh (ví dụ Gmail hoặc Outlook, do phụ huynh chọn khi đăng ký bằng địa chỉ đó). Mail báo "mật khẩu đã được đổi" chỉ có thời điểm đổi và cách liên hệ bên vận hành, không có link. Máy chủ không gửi thư nào khác (không có thư "bạn đã có tài khoản", không có thư quảng cáo).
+
+**Gửi email qua Gmail (chỉ trong bản demo của đồ án; ngoại lệ duy nhất về bên thứ ba).** Trong bản demo, thư đăng ký và thư đặt lại mật khẩu được gửi qua máy chủ SMTP của Google (`smtp.gmail.com`), từ một tài khoản Gmail riêng mà nhóm chỉ dùng cho đồ án.
+- *Lý do:* máy lab không gửi thư tới hộp thư thật được (nhà mạng chặn cổng 25 gửi ra, thư từ IP gia đình bị coi là spam). Không có Gmail thì phụ huynh không nhận được link trên điện thoại, nên không đăng ký hay đặt lại mật khẩu được.
+- *Dữ liệu gửi đi:* địa chỉ email của phụ huynh, link (có token dùng một lần, hết hạn sau 15 phút với đăng ký, 5 phút với đặt lại), thời điểm gửi và ngôn ngữ thư. Không có dữ liệu của trẻ, không có địa chỉ IP, không có mật khẩu.
+- *Ai đọc được:* Google; nhà cung cấp hộp thư của phụ huynh; thành viên nhóm giữ tài khoản Gmail gửi (Gmail tự lưu một bản sao mỗi thư vào mục Đã gửi).
+- *Bảo vệ:* tài khoản bật xác minh 2 bước, chỉ một thành viên giữ; App Password chỉ nằm trong một file mà chỉ máy chủ đọc được; tối đa 50 thư đăng ký và 100 thư đặt lại mỗi ngày.
+- *Thời gian lưu:* mục Đã gửi được xóa sau mỗi buổi test hoặc demo; App Password bị thu hồi và tài khoản Gmail bị xóa khi kết thúc học phần. Link trong thư hết tác dụng sau thời hạn hoặc sau một lần dùng, vì máy chủ chỉ lưu hash của token. Thư trong hộp thư của phụ huynh do phụ huynh tự quản lý.
+- *Bản triển khai thật:* dùng máy chủ mail của tổ chức vận hành, không dùng tài khoản Gmail của nhóm.
 
 ## 3. Yêu cầu của trẻ (bảng `child_request`)
 
@@ -71,6 +80,8 @@ Khi phụ huynh yêu cầu đặt lại mật khẩu (T-085), địa chỉ email
 | `prev_hash`, `hash` | Phát hiện sửa/xóa nhật ký | 1 năm | Không hiển thị |
 
 Với thao tác chạy qua CLI trên server, audit ghi `actor_role = system` và tên user Linux của người vận hành (`operator`), để biết ai chịu trách nhiệm (T-085). Không có tài khoản admin.
+
+Khi máy chủ dùng hết hạn mức mail trong ngày, audit ghi một dòng `mail.quota_exhausted` (`actor_role = system`) chỉ với tên luồng (đăng ký hoặc đặt lại), để bên vận hành biết; dòng này không có email hay IP (T-085).
 
 IPC `PolicyChanges` và góc nhìn của trẻ trên trang nhật ký kiểm toán chỉ hiển thị thay đổi luật đã ký và tên hiển thị (`actor_display`); không gửi IP, email hay dữ liệu sử dụng bổ sung.
 

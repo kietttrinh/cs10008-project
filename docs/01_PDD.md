@@ -37,7 +37,7 @@ Phụ huynh cần một công cụ giúp con dùng máy tính có giới hạn (
 
 - Không đọc nội dung tin nhắn, email, tài liệu; không chụp màn hình; không ghi phím; không lưu URL đầy đủ hay tiêu đề cửa sổ.
 - Không ẩn tiến trình/dịch vụ, không rootkit, không chống gỡ kiểu mã độc.
-- Không gửi dữ liệu tới bên thứ ba (không analytics, không crash reporter cloud).
+- Không gửi dữ liệu tới bên thứ ba (không analytics, không crash reporter cloud). Ngoại lệ duy nhất (cả nhóm quyết định 2026-12-13): thư đăng ký và thư đặt lại mật khẩu của phụ huynh trong bản demo được gửi qua Gmail SMTP; lý do và dữ liệu ghi trong `PRIVACY.md`. Dữ liệu của trẻ không bao giờ nằm trong các thư này.
 - Không hỗ trợ macOS/Android/iOS trong phạm vi đồ án.
 - Không giải mã HTTPS (không MITM proxy) — lọc ở tầng DNS là đủ cho mục tiêu và tôn trọng quyền riêng tư.
 - Không thử nghiệm trên trẻ thật hay máy người khác khi chưa có đồng ý; không dùng tên miền người lớn thật trong dữ liệu kiểm thử.
@@ -135,7 +135,7 @@ Chi tiết ở [`04_SECURITY_CIA.md`](04_SECURITY_CIA.md). Tóm tắt yêu cầu
 
 | Hạng mục | Yêu cầu |
 |----------|---------|
-| Xác thực phụ huynh | Phụ huynh tự đăng ký bằng email + mật khẩu (đăng ký mở, tổ chức vận hành server có thể đóng; T-085); quên mật khẩu thì đặt lại qua link gửi email (5 phút, dùng một lần; T-085); Argon2id; mật khẩu ≥ 10 ký tự; khóa 15 phút sau 5 lần sai; rate-limit theo IP; TOTP (điểm cộng) |
+| Xác thực phụ huynh | Phụ huynh tự đăng ký bằng email + mật khẩu, sau khi xác minh email bằng link gửi qua email (15 phút, dùng một lần; đăng ký mở, tổ chức vận hành server có thể đóng; cần SMTP; T-085); quên mật khẩu thì đặt lại qua link gửi email (5 phút, dùng một lần; T-085); Argon2id; mật khẩu ≥ 10 ký tự; khóa 15 phút sau 5 lần sai; rate-limit theo IP; TOTP (điểm cộng) |
 | Phiên | Cookie `HttpOnly; Secure; SameSite=Lax`; hạn 12 h; logout hủy phiên server-side; CSRF cho mọi request ghi |
 | Kênh truyền | TLS 1.2+ (khuyến nghị 1.3); agent **ghim SPKI** của server, sai → từ chối |
 | Định danh thiết bị | Access token 15 phút + refresh token xoay vòng; gắn `device_id`; danh sách thu hồi |
@@ -156,7 +156,7 @@ sequenceDiagram
     participant S as Server
     participant A as Agent (máy trẻ)
     actor C as Trẻ
-    P->>D: Lần đầu: tạo tài khoản (email, mật khẩu, tên con sẽ thấy) — T-085
+    P->>D: Lần đầu: nhập email, mở link trong thư (15 phút), chọn tên con sẽ thấy và mật khẩu — T-085
     P->>D: Đăng nhập, "Thêm thiết bị cho An"
     D->>S: POST /api/v1/enroll-codes {child_id}
     S-->>D: code = "K7QM-2XPA" (hạn 10 phút, 1 lần)
@@ -210,7 +210,7 @@ Lập luận khi vấn đáp: *Fail-open hoàn toàn* biến "rút dây mạng" 
 
 1. Đọc nội dung tin nhắn, email, tài liệu.
 2. Ẩn tiến trình, ẩn dịch vụ, rootkit, chống gỡ kiểu mã độc.
-3. Gửi dữ liệu tới dịch vụ bên thứ ba.
+3. Gửi dữ liệu tới dịch vụ bên thứ ba. Ngoại lệ duy nhất: thư đăng ký và đặt lại mật khẩu trong bản demo qua Gmail SMTP (`PRIVACY.md`).
 4. Thử nghiệm trên trẻ thật hoặc máy người khác khi chưa đồng ý.
 5. Dùng tên miền nội dung người lớn thật trong bộ kiểm thử (dùng `*.example`, `*.test`, `*.invalid` theo RFC 2606/6761, hoặc miền nhóm tự đăng ký).
 
