@@ -270,3 +270,62 @@ async def test_f4_6_heartbeat_logs_ids_only(
     assert [(e["event"], e["log_level"]) for e in events] == [("heartbeat_recorded", "debug")]
     assert events[0]["device_id"] == str(family.device_id)
     assert "secret_category" not in repr(events) + caplog.text
+
+
+# --- Revision 2: several profiles (spec T-012 §2, T-084 §3.2) -------------------------------
+
+
+async def test_f4_6_single_profile_heartbeat_over_http_has_no_map(
+    app: FastAPI, call: Call, family: Family, add_policy: AddPolicy
+) -> None:
+    """The body the agent on main sends gets today's three keys, nothing else on the wire."""
+    await add_policy(family.child_id, 2)
+    sent = json.loads(CLIENT_FIXTURE.read_text(encoding="utf-8")) | {"device_id": str(family.device_id)}
+    response = await call("POST", "/api/v1/heartbeat", json=sent, headers=_bearer(app, family.device_id))
+    assert response.status_code == 200, response.text
+    assert set(response.json()) == {"server_time", "latest_policy_version", "pending_commands"}
+    assert response.json()["latest_policy_version"] == 2
+
+
+async def test_f4_6_heartbeat_map_lists_bound_children_over_http(
+    app: FastAPI, call: Call, family: Family, add_policy: AddPolicy
+) -> None:
+    """With the shim the one bound child is the paired one; a child the request names but is not bound is ignored."""
+    await add_policy(family.child_id, 4)
+    stranger = str(uuid.uuid4())
+    response = await _beat(
+        call,
+        app,
+        family.device_id,
+        active_child_id=str(family.child_id),
+        policy_versions={str(family.child_id): 1, stranger: 9},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["latest_policy_versions"] == {str(family.child_id): 4}
+    assert response.json()["latest_policy_version"] == 4
+
+
+async def test_f4_6_active_child_null_with_the_map_gives_version_0(
+    app: FastAPI, call: Call, family: Family, add_policy: AddPolicy
+) -> None:
+    await add_policy(family.child_id, 4)
+    response = await _beat(call, app, family.device_id, active_child_id=None, policy_versions={str(family.child_id): 4})
+    assert response.json()["latest_policy_version"] == 0
+    assert response.json()["latest_policy_versions"] == {str(family.child_id): 4}
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"policy_versions": {str(uuid.uuid4()): 1, str(uuid.uuid4()): 1, str(uuid.uuid4()): 1, str(uuid.uuid4()): 1}},
+        {"policy_versions": {"not-a-uuid": 1}},
+        {"policy_versions": {str(uuid.uuid4()): "5"}},
+        {"policy_versions": {str(uuid.uuid4()): -1}},
+        {"active_child_id": "nope"},
+    ],
+    ids=["over-cap", "key-not-uuid", "string-version", "negative", "active-not-uuid"],
+)
+async def test_f4_6_heartbeat_map_bounds(app: FastAPI, call: Call, db: Database, family: Family, changes: Any) -> None:
+    response = await _beat(call, app, family.device_id, policy_version=7, **changes)
+    assert response.status_code == 422
+    assert (await _row(db, family.device_id)).last_policy_version is None  # nothing was written
