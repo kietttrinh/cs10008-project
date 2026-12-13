@@ -25,6 +25,7 @@ from ogk_core.domain.clock import Clock
 
 from ogk_server.api.problems import install_problem_handlers, problem
 from ogk_server.api.v1.agent import router as agent_router
+from ogk_server.application.profiles import SingleChildBindings
 from ogk_server.auth.device_cache import DeviceStatusCache
 from ogk_server.auth.device_tokens import DeviceTokenService
 from ogk_server.infra.clock import SystemClock
@@ -92,6 +93,7 @@ def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
     state.clock = clock
     state.db = Database(settings.database_url)
     state.tokens = DeviceTokenService(keys.token, clock)
+    state.bindings = SingleChildBindings()  # T-094 replaces it with a query over device_profile
     state.device_cache = DeviceStatusCache(clock)  # current_device reads it; get_uow evicts revokes into it
     # What agents pin to verify policies and commands: the *policy* key, never the token key.
     state.server_pubkey = base64.b64encode(keys.policy.private.public_key().public_bytes_raw()).decode()

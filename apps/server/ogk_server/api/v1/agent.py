@@ -140,7 +140,7 @@ async def heartbeat_rate_limit(request: Request) -> None:
 
 
 def get_record_heartbeat(request: Request, uow: UnitOfWork = Depends(get_uow)) -> RecordHeartbeat:  # noqa: B008
-    return RecordHeartbeat(uow, request.app.state.clock)
+    return RecordHeartbeat(uow, request.app.state.clock, request.app.state.bindings)
 
 
 heartbeat_router = APIRouter(route_class=_limited_before_the_body(heartbeat_rate_limit))
