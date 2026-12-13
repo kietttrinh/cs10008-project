@@ -1,4 +1,4 @@
-<!-- source: docs/04_SECURITY_CIA.md sha256: ea8d910d69b2b2ba34202fccb6ba9352bb9e4d7fe9b9c29d83ba8826394b50fa — update this file whenever the source changes -->
+<!-- source: docs/04_SECURITY_CIA.md sha256: cb4541f92b37c0536b543b47b12a231636fe53c2c0864120dc5d15bc5bc82417 — update this file whenever the source changes -->
 # 04 — Security through the CIA model and the threat model
 
 > **C**onfidentiality · **I**ntegrity · **A**vailability. Each measure below states which letter it protects, which threat it counters, and how it is tested. Lecture Chapter 1 `[1-60]`…`[1-64]` introduces the "bad guys": eavesdropping, identity spoofing, denial of service — we use them as the frame.
@@ -46,6 +46,7 @@ Every arrow that crosses a boundary = must have authentication + input validatio
 | **S**poofing | Fake server (rogue Wi-Fi, ARP spoofing) | Someone on the LAN | C, I | TLS 1.3 + **SPKI pinning** | Run mitmproxy → the agent refuses |
 | S | Fake agent sending false events | Someone holding an old token | I | 15-minute access, rotating refresh, **reuse detection** → revoke the whole token family | Use a refresh twice → both are revoked |
 | S | Guessing the parent's password | Anyone | C, I | Argon2id, ≥ 10 characters, 15-minute lock after 5 attempts, IP rate limit, TOTP | Brute-force script → 423/429 |
+| S | A display name that is invisible or imitates the system ("OGK", "Hệ thống"), so the child cannot tell who set a rule (NT4) | Anyone who registers | I | `validate_display_name` on the server and on the agent: NFC, only Latin letters (Vietnamese, English), digits, spaces and a few punctuation marks, so no hidden or filler characters and no lookalike letters from other scripts (Cyrillic `ОGК`); a letter or digit required; names that **contain** a reserved word are refused ("OGK Support"). The agent never drops a signed policy because of its display name; it shows "Your parent" instead (T-085) | Register the name U+200B, "OGK", `ОGК` or "Hệ thống OGK" → 422 |
 | S | The child fakes the tray to send "unlock" over the pipe | Child | I | The pipe only accepts **requests** (asking for time), not commands; every unlock must be a command **signed by the server** | Send `{"cmd":"unlock"}` over the pipe → ignored |
 | **T**ampering | Modifying the policy cache in `C:\ProgramData\OGK` | Child (if they have the rights) | I | ACL: only SYSTEM/Admins can write + **Ed25519 signature** + version anti-rollback | Change 1 byte → `PolicyRejected` |
 | T | Turning the clock back to extend time | Child (needs Admin to change the time — but guarded anyway) | I | Count with `monotonic`; the day is determined by server time; time "high-water mark" | Go back 3 h → the quota does not grow |
@@ -55,10 +56,26 @@ Every arrow that crosses a boundary = must have authentication + input validatio
 | **R**epudiation | A parent denies having changed the rules | Parent | I | Audit: who, when, IP, old/new; visible to the child | — |
 | **I**nformation disclosure | Eavesdropping on the wire | Someone on the LAN/ISP | C | TLS 1.3; upstream DNS over DoT (optional) | Wireshark lab L2/L4 |
 | I | **IDOR**: parent A reads the report of B's child by changing `child_id` | Another parent | C | The repository always filters `WHERE child.parent_id = :current_user` at the **query layer**; returns 404 | Automated test with 2 accounts |
+| I | Account enumeration through registration | Anyone | C | The signup and forgot-password requests always answer the same 202; the handler touches no database; no mail goes to an email that already has an account (T-085) | Register an existing email → 202, no mail |
 | I | Server DB leak | Someone with server access | C | AES-256-GCM for email/name/hostname; key in env; session/refresh tokens hashed | Read the DB file → no clear-text data |
-| I | Logs containing personal data | Admin | C | structlog `redact_pii` with a key allowlist | Test that the log contains no email |
+| I | The operator (shell on the server) reads children's data | Operator | C | No admin account; the application gives the CLI no children's data; only the `ogk` user reads the DB and key files (mode 600); one Linux account per operator, CLI run through `sudo -u ogk`; sudo log + `operator` in the audit. **Residual:** root or the `ogk` user can still read everything (T-085) | A user without the sudo right runs the CLI → cannot read the DB |
+| I | Logs containing personal data | Operator | C | structlog `redact_pii` with a key allowlist | Test that the log contains no email |
 | I | XSS on the dashboard | Someone injecting a malicious domain into `subject` | C, I | Jinja2 autoescape; CSP `default-src 'self'`; `subject` only allows valid domain-name characters | Send subject `<script>` → 422 |
 | **D**enial of service | API spam | Anyone | A | Token-bucket rate limit per IP and per device; 256 KB body limit; pagination | `hey`/`locust` 1 000 rps |
+| D | Mass account creation through open registration | Anyone | A | Each account needs a link read from that email's mailbox; 10 signup requests per hour per IP, 50 signup mails a day, 256 KB body limit, `OGK_REGISTRATION=closed` (T-085) | Script → 429 |
+| S | Account takeover through password reset: guessing a token, or a forged `Host` header so the link points to the attacker's site | Anyone | C, I | 256-bit token stored as SHA-256 only, 5-minute lifetime, single use; link built only from `OGK_PUBLIC_ORIGIN` (a canonical HTTPS origin, validated at startup); every session destroyed on reset (T-085) | Wrong or expired token → 400; forged `Host` → the link still uses the right origin |
+| S | Password reset used to get past TOTP | Whoever reads the parent's mailbox | C, I | The reset changes only the password: TOTP stays enabled, the TOTP failure counter is separate from `failed_logins` and is not cleared, and the confirm creates no session (T-085) | Reset, then log in with the new password only → the TOTP code is still required |
+| S | Pre-hijacking: an account registered with the victim's email before them, then TOTP enabled so the victim's reset leads nowhere | Anyone | C, I | The email is proven before the account exists: only someone who reads the mailbox can create it (15-minute single-use link). A reset still deletes unused pairing codes and every session, and a login in flight cannot create a session afterwards (`pw_hash` compared in the transaction, T-050), in case the password had leaked earlier (T-085) | Signup request with someone else's email → no account is created |
+| D | Denying recovery to the owner: repeated reset requests that kill the link or use up the quota | Someone who knows the email (often the child, on the same IP as the parents) | A | A new request never deletes a live link; one live link per account; the quota only stops new mails. **Residual:** the 20 mails of a day can be used up (T-085) | 20 requests in a row → the owner's link still works |
+| I | Account enumeration through the timing of "forgot password" | Anyone | C | The handler only checks the input and puts a job in the background queue (at most 100 jobs); it touches no database, so known and unknown emails take the same path (T-085) | Test: the handler calls no repository |
+| D | Mail bombing a parent's inbox with reset requests | Anyone | A | One live link per account (so at most one mail every 5 minutes) and 20 mails per day; 5 requests per minute per IP (T-085) | Script → at most one mail every 5 minutes, 20 per day |
+| D | Burning CPU and holding the write lock with bad tokens | Anyone | A | Token shape and a read-only lookup before the Argon2 hash; the token is claimed with a conditional `UPDATE` inside the transaction (T-085) | Bad token → 400, the hasher is not called |
+| D | Draining the server's mail quota so nobody can register or reset a password | Anyone | A | Separate quotas per flow (signup 50 mails a day, reset 100 mails a day), so signup spam cannot use up the reset mails; 10 signup requests per hour per IP; audit `mail.quota_exhausted` so the operator can close registration. **Residual:** many IPs can still use up the 50 signup mails of a day (T-085) | Script registering many emails → the 50 mails run out, reset mails are still sent |
+| D | Using the server to mail people who never asked (harms the sending account) | Anyone | A | One live link and at most 3 signup mails per address per day; no "you already have an account" mail; link-only content (T-085) | 10 requests for one address → 1 mail |
+| D | Bots submitting the registration or forgot-password form | Anyone | A | Hidden `homepage` trap field and a 2-second time trap, answered with the same 202 but no job queued; the pre-session CSRF needs a page load first. **Residual:** a script written for OGK passes both; the quotas still hold (T-085) | Filling the trap field or submitting after 1 s → 202, no mail |
+| S | The parent's mailbox is taken over, or the child reads it on a shared phone | Whoever reads the mailbox | C, I | **Accepted** (the mailbox is the root of trust of every reset by email): the reset keeps TOTP, destroys every session and sends a "password changed" mail; 5-minute link; the parent guide advises not to leave the mail app open on a device the child uses (T-085) | Reset → TOTP still required; notice mail sent |
+| I | The sending Gmail account is compromised (demo): its Sent folder holds the live links of **every** family | Holder of the App Password, whoever takes over the server or the account | C, I | Dedicated account with 2-Step Verification, held by one member; App Password in a mode-600 file; Sent emptied after each session; App Password revoked and account deleted at the end of the course. **Residual:** for 5 or 15 minutes after each mail, the account holder can use the link first (T-085) | The server refuses to start if the SMTP password file is readable by others |
+| D | Gmail files the mails as spam or blocks the sending account (demo) | Google | A | Neutral subject and sender name, link always to `OGK_PUBLIC_ORIGIN` (a host name, not an IP address), no URL shortener, at most 150 mails a day; the pages say to check spam and try again; rehearse the day before; fallback to a local sink by settings only. Not a security failure: a mail that does not arrive leaves the account unchanged (T-085) | Manual test with real Gmail and Outlook inboxes |
 | D | The agent cuts the child's network when DnsGuard fails | — (software bug) | A | Supervisor restart < 5 s; the installer restores DNS on uninstall | Kill the module → Internet back in < 5 s |
 | D | Server down → the child is locked forever | — | A | Degraded-safe mode after 7 days (PDD §7) | Simulate 8 days offline |
 | **E**levation of privilege | The child has Admin rights | Misconfiguration | all | The installer checks: the child's account is **not** in Administrators, warns the parent | — |
@@ -128,10 +145,10 @@ When the email does not exist, `ph.verify` still runs against a dummy hash → i
 
 ### 5.2 Temporary lockout and rate limiting
 
-- Per **account**: `failed_logins ≥ 5` → `locked_until = now + 15 minutes` → 423 Locked.
-- Per **IP**: token bucket of 10 requests/minute for `/auth/*`, 60/minute for the parent API; `/enroll` 5/minute; `/token/refresh` 60/minute (enough for ~40 PCs behind one NAT refreshing at once; for both, the limit is checked before the body is read, and a 429 on refresh means the token was not rotated).
+- Per **account**: `failed_logins ≥ 5` → `locked_until = now + 15 minutes` → 423 Locked. Wrong TOTP codes have their **own** counter and lockout (T-050). A password reset by email and the `unlock-parent` command clear only the password lockout, never the TOTP lockout (T-085).
+- Per **IP**: token bucket of 10 requests/minute for `/auth/*`, 60/minute for the parent API; `/enroll` 5/minute; `/token/refresh` 60/minute (enough for ~40 PCs behind one NAT refreshing at once; for both, the limit is checked before the body is read, and a 429 on refresh means the token was not rotated). `/auth/register` has its own bucket of 10/hour (`OGK_SIGNUP_PER_IP_HOUR`), separate from login (a burst of 10, then one more every 6 minutes, because each request can cost a mail); `/auth/register/confirm` 10/minute. One live signup link per address and at most 3 signup mails per address per day (T-085). Password reset: `request` 5/minute/IP; one live link per account (a new request never deletes it, so at most one mail every 5 minutes) and at most 20 mails/day; `confirm` 10/minute/IP (T-085). Server-wide mail quotas, separate per flow: 50 signup mails and 100 reset mails in 24 hours; past a quota nothing is sent, the answer is still 202, and a WARNING and the audit row `mail.quota_exhausted` are written (T-085).
 - Per **device**: heartbeat 2/minute, events 10/minute.
-- Note behind a reverse proxy: the real IP is taken from `X-Forwarded-For` **only when** the request comes from Caddy (127.0.0.1) — otherwise an attacker sets the header themselves to dodge the rate limit.
+- Note behind a reverse proxy: the real IP is taken from `X-Forwarded-For` **only when** the request comes from Caddy (127.0.0.1) — otherwise an attacker sets the header themselves to dodge the rate limit. If the real proxy is not in `OGK_TRUSTED_PROXIES`, every client shares one bucket: the first `X-Forwarded-For` from an untrusted peer logs one WARNING `forwarded_for_untrusted_peer` (T-085).
 
 ### 5.3 Device tokens
 
@@ -176,8 +193,8 @@ class ChildRepository:
             stmt = stmt.where(ChildRow.parent_id == actor.id)
         elif actor.role == "child-view":
             stmt = stmt.where(ChildRow.id == actor.child_id)  # T-084: ChildRow.id.in_(actor.allowed_child_ids), the children this device may serve (the service asks for the one child at the keyboard, derived from the tray's OS session)
-        elif actor.role != "admin":
-            raise NotFound()
+        else:
+            raise NotFound()  # T-085: no admin bypass; the operator gets no children's data through the app
         row = (await self.s.execute(stmt)).scalar_one_or_none()
         if row is None:
             raise NotFound()  # 404, not 403 — does not reveal that child_id exists
@@ -189,6 +206,8 @@ There is **no** `get(child_id)` function without an `actor` → developers (and 
 ### 5.6 CSRF
 
 Synchronizer token: each session has a `csrf_secret`; templates embed `<meta name="csrf-token">`; HTMX sends the `X-CSRF-Token` header via `hx-headers`; middleware does a constant-time comparison for every method ≠ GET/HEAD/OPTIONS + checks that `Origin`/`Referer` match the host.
+
+**Before login** (registration and forgot password, T-085) there is no session: the four pages `/register`, `/complete-signup`, `/forgot-password`, `/reset-password` set the cookie `__Host-ogk_pre` (random nonce; `Secure; HttpOnly; SameSite=Strict; Path=/`, 1 h) and embed the token `issued.HMAC-SHA256(csrf_key, purpose|nonce|issued)`, where `issued` is the server's monotonic time when the page was served and `purpose` names the form (a token for one form is not accepted by another). The POST recomputes it and compares with `hmac.compare_digest`, refuses a token older than 3600 s, and checks `Origin`/`Referer`: the `Origin` must equal `OGK_PUBLIC_ORIGIN`, the same value the mailed links are built from. The two forms that send mail use `issued` as a time trap (a submit less than 2 s after the page was served is dropped silently). `csrf_key` is generated at startup and kept only in RAM (a restart expires the pages that are open). After registration the new session gets its own `csrf_secret`.
 
 ### 5.7 Security headers (Caddy)
 
@@ -233,6 +252,13 @@ The named pipe is created with a security descriptor: SYSTEM full, `INTERACTIVE`
 - [ ] Every query by `child_id`/`device_id` goes through a repository with an `actor`.
 - [ ] No logging of tokens, passwords, emails, or `subject` at INFO level.
 - [ ] Every input Pydantic model has `extra="forbid"` and length limits.
+- [ ] Every display name shown to the child goes through `validate_display_name` (T-085).
+- [ ] Links sent by email are built only from `OGK_PUBLIC_ORIGIN`, never from the `Host` header; `OGK_PUBLIC_ORIGIN` is validated at startup (T-085).
+- [ ] Notification mails (for example "password changed") contain no link (T-085).
+- [ ] Mail goes only through the configured SMTP server; Gmail only in the demo (the only third-party exception, `PRIVACY.md`); tests and CI use only `FakeMailSender` (T-085).
+- [ ] Every form that sends mail has per-address and per-flow quotas, a hidden trap field and a time trap; no mail goes to someone who did not ask, other than the signup link (T-085).
+- [ ] The agent never drops a signed policy only because its display name is invalid; the name is replaced by a localised fallback (T-085).
+- [ ] No `admin` branch remains in repositories or use cases; login refuses a role other than `parent` (T-050, T-085).
 - [ ] No `verify=False`, no `ssl._create_unverified_context`.
 - [ ] No comparing secrets with `==` (use `hmac.compare_digest`).
 - [ ] No `random` for secrets (use `secrets`).
