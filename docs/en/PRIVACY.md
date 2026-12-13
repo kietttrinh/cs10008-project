@@ -1,4 +1,4 @@
-<!-- source: PRIVACY.md sha256: b098bd5eea3c6d773908dc5b212d04502694e2f2349dd8b184f3e77b5069f9ef — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: 559b40bf376d78753f2712af8caf5109fd5690f1816482f08ce37b93b97c8702 — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
@@ -75,7 +75,8 @@ IPC `PolicyChanges` and the child view of the audit page show only signed policy
 | *(T-084)* Counters per child (`state.json`: day, used seconds, category budgets, and the other fields the agent already keeps there — trusted-time anchor, warning state, extra minutes, the name of the parent who locked, schedule override) | Keep the daily quota correct across reboots and when children switch accounts. A `purge` does not reset them (that would grant free time) | Until the child is unbound or the PC is uninstalled |
 | *(T-084)* Clean-up marker (`deprovision.json`: the `child_id`s being removed, whether the whole PC is being unpaired, the start time) | Finish removing a child's data even after a crash or reboot, and never re-activate a child that is being removed | Deleted as soon as the clean-up is complete |
 | *(T-084)* Previous value of the Windows fast-user-switching setting (saved by the installer) | Restore the PC's setting at uninstall; machine-wide, not per child | Until uninstall |
-| Event outbox (every row carries its `child_id`) | Sync once the network is back | Deleted as soon as the server confirms; the rows of one child are deleted on a `purge` command for that child |
+| Event outbox (`outbox.sqlite3`, WAL/SHM files, and quarantined copies) | Sync events once the network is back | Queue capped at 50,000 events. Each event is deleted when the server confirms it. A `purge` clears the queue and quarantined copies *(T-084: every row carries its `child_id`, and a `purge` for one child deletes only that child's rows)* |
+| Used command IDs and expiry times (`seen_commands.json`) | Prevent replay of signed commands. The file holds only command IDs, their expiry times (`not_after`) and two replay cutoffs (set when the file is found damaged, or when old IDs are pruned); no data about the child | Each ID is kept at least until `not_after` + 1 h and is pruned the next time a command is recorded after that. At most 512 IDs; when full, a new command is refused rather than an old ID dropped. The two cutoffs stay in the file. A `purge` keeps the file, otherwise old commands could be replayed. Removed at uninstall by the installer planned in T-060 (the current development removal script keeps the data folder) |
 | SHA-256 cache of executables (`path, size, mtime, hash`) | Avoid rehashing large files | Until uninstall |
 | DNS cache (RAM) | Speed | Per TTL, lost on shutdown |
 | Technical logs (no `subject`) | Debugging | 5 files × 2 MB, rotated |

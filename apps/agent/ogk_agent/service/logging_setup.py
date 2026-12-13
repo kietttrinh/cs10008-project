@@ -34,6 +34,8 @@ ALLOWED_KEYS: frozenset[str] = frozenset(
         "code",
         # NT4 decision code such as "app_hash_match": one value of a fixed enumeration.
         "reason_code",
+        # Command kind of a verified, signed command (lock, unlock, add_minutes): a fixed enumeration.
+        "kind",
         # Python class names (`type(event).__name__`), not event contents.
         "error_type",
         "event_type",

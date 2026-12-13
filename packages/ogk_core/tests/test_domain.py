@@ -85,3 +85,15 @@ def test_add_minutes_unlocks():
     m.add_minutes(15)
     run(m, clk, 5)
     assert m.phase in (Phase.ACTIVE, Phase.WARNING)
+
+
+def test_f4_2_trusted_time_has_server_time_after_sync() -> None:
+    clk = FakeClock()
+    tt = TrustedTime(clk)
+    assert not tt.has_server_time()
+    tt.raise_floor(clk.wall() + timedelta(minutes=1))
+    assert not tt.has_server_time()  # a saved floor is not a live server sync
+    assert tt.sync(clk.wall())
+    assert tt.has_server_time()
+    assert not tt.sync(clk.wall() - timedelta(seconds=10))
+    assert tt.has_server_time()
