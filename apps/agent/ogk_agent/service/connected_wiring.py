@@ -1,4 +1,7 @@
-"""Compose event recording, authenticated sync, and verified commands."""
+"""Compose event recording, authenticated sync, and verified commands.
+
+Owner: SV-Client · Task: T-053
+"""
 
 from __future__ import annotations
 
@@ -41,7 +44,10 @@ log = structlog.get_logger()
 
 
 class ConnectedResources(Module):
-    """Open resources on the agent thread and close them after their users stop."""
+    """Open resources on the agent thread and close them after their users stop.
+
+    Owner: SV-Client · Task: T-053
+    """
 
     name = "connected_resources"
 

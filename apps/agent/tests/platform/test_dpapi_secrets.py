@@ -509,3 +509,11 @@ def test_f5_windows_acl_reports_open_when_users_granted_read(tmp_path: Path) -> 
     # Inject a trusted owner first so the real DACL reader is guaranteed to be exercised.
     assert check_secrets_folder_acl(folder, owner_reader=lambda _p: SID_SYSTEM) == FOLDER_OPEN_CODE
     assert check_secrets_folder_acl(folder) == FOLDER_OPEN_CODE
+
+
+def test_f5_secret_store_error_is_the_one_defined_next_to_the_port() -> None:
+    """Modules catch the port's error type; the Windows adapter must raise that same class."""
+    from ogk_agent.platform import ports
+
+    assert SecretStoreError is ports.SecretStoreError
+    assert repr(ports.SecretStoreError("secret_read_failed")) == "SecretStoreError('secret_read_failed')"

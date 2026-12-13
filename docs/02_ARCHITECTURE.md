@@ -320,7 +320,16 @@ class SystemDnsConfigurator(Protocol):
 
 
 class SecretStore(Protocol):  # DPAPI (agent) / env (server)
-    def get(self, key: str) -> bytes: ...
+    def load(self, name: str) -> bytes | None: ...  # None khi chưa lưu gì
+    def save(self, name: str, value: bytes) -> None: ...  # thay giá trị cũ trong một bước nguyên tử
+    def delete(self, name: str) -> None: ...  # xóa giá trị không tồn tại không phải lỗi
+
+
+# Adapter DPAPI bọc lỗi của nó trong SecretStoreError(code), được khai báo cạnh port trong
+# platform/ports.py để store/ và modules/ bắt được mà không phải import platform/windows/. Mã là chuỗi cố
+# định, không bao giờ chứa giá trị bí mật hay đường dẫn. SyncClient đổi nó thành mã sức khỏe
+# `sync_secret_unavailable`. Adapter khác không bắt buộc dùng nó: tên không hợp lệ ném ValueError, còn kho
+# tệp dùng khi phát triển (devkit, không đóng gói) để OSError đi qua và sync báo là offline.
 ```
 
 `SessionInfo` (`platform/session_signals.py`, adapter Windows `WtsSessionInfo`, bản giả trong `platform/fake/`) là port mà gate và bộ phân giải hồ sơ cùng đọc. T-084 mở rộng nó thay vì thêm một port song song: `active_console_sid()` (`WTSGetActiveConsoleSessionId` → `WTSQueryUserToken` → `GetTokenInformation(TokenUser)`; kết quả là một chuỗi SID, hoặc "chưa xác định" khi không có phiên console `0xFFFFFFFF`, tra cứu thất bại, hoặc phiên đang chuyển trạng thái; adapter không bao giờ đọc `profiles.json` — `ProfileResolver` thuần Python mới biến SID thành một trẻ đã ánh xạ hoặc một tài khoản "đã xác nhận không có ánh xạ") và `user_session_count()` (để ghi log cảnh báo không chứa dữ liệu cá nhân `concurrent_user_sessions_detected`).
@@ -490,6 +499,12 @@ Tiền tố `/api/v1`. Lỗi trả theo **RFC 9457 Problem Details** (`applicati
 |--------|------|--------|-------|--------|
 | POST | `/auth/login` | Phụ huynh | Đăng nhập (+TOTP) → set cookie phiên | 200 / 401 / 423 (đang khóa) / 429 |
 | POST | `/auth/logout` | Phụ huynh | Hủy phiên server-side | 204 |
+| GET | `/register`, `/complete-signup` (trang web, không có tiền tố `/api/v1`) | Ẩn danh | Trang nhập email (có ô bẫy ẩn) và trang chọn tên hiển thị + mật khẩu; đặt cookie CSRF trước phiên `__Host-ogk_pre`. Token đăng ký nằm sau `#` trong link nên không được gửi lên server (T-085) | 200 / 404 (đăng ký đã đóng hoặc chưa cấu hình SMTP) |
+| POST | `/auth/register` | Ẩn danh + CSRF trước phiên | `{email, locale?, homepage}` → luôn trả cùng một kết quả và không đụng tới cơ sở dữ liệu; việc tra cứu và gửi mail chạy nền: nếu email chưa có tài khoản, chưa có link còn hạn và còn hạn mức (3 mail/địa chỉ, 50 mail/ngày) thì gửi link dùng một lần, hạn 15 phút. Ô bẫy `homepage` có dữ liệu hoặc gửi sớm hơn 2 giây sau khi tải trang thì bỏ qua im lặng (T-085) | 202 / 403 / 404 (đã đóng) / 422 / 429 (10/giờ/IP) |
+| POST | `/auth/register/confirm` | Ẩn danh + CSRF trước phiên | `{token, password, account_name}` → tạo tài khoản phụ huynh từ email đã xác minh, cookie phiên mới (T-085) | 201 / 400 `signup_link_invalid` / 403 / 404 / 422 / 429 (10/phút/IP) |
+| GET | `/forgot-password`, `/reset-password` (trang web) | Ẩn danh | Trang nhập email và trang đặt mật khẩu mới; đặt cookie CSRF trước phiên. Token nằm sau `#` trong link nên không được gửi lên server (T-085) | 200 / 404 (chưa cấu hình SMTP) |
+| POST | `/auth/password-reset/request` | Ẩn danh + CSRF trước phiên | `{email, homepage}` → luôn trả cùng một kết quả và không đụng tới cơ sở dữ liệu; việc tra tài khoản và gửi mail chạy nền: nếu có tài khoản, chưa có link còn hạn và còn hạn mức (20 mail/tài khoản, 100 mail/ngày) thì gửi mail chứa link dùng một lần, hạn 5 phút; cùng ô bẫy và bẫy thời gian như trang đăng ký (T-085) | 202 / 403 / 404 / 422 / 429 (5/phút/IP) |
+| POST | `/auth/password-reset/confirm` | Ẩn danh + CSRF trước phiên | `{token, new_password}` → thay hash mật khẩu, chỉ mở khóa do sai mật khẩu (giữ nguyên TOTP), hủy mọi phiên và mọi mã ghép nối chưa dùng của tài khoản, giữ nguyên token thiết bị (T-085) | 200 / 400 `reset_link_invalid` (cả token sai định dạng) / 403 / 404 / 422 / 429 (10/phút/IP) |
 | POST | `/enroll-codes` | Phụ huynh | Tạo mã 8 ký tự (Crockford Base32), hạn 10 phút | 201 |
 | POST | `/enroll` | Agent | Đổi mã lấy `device_id` + token + public key ký policy (`server_pubkey`, `kid`) + `server_time`; tạo thiết bị (chủ sở hữu = phụ huynh của mã) và `device_profile` đầu tiên | 201 / 404 (mã không tồn tại) / 409 (đã dùng) / 410 (hết hạn) / 422 / 429 (5/phút/IP, `Retry-After`) |
 | POST | `/children` | Phụ huynh + CSRF | Tạo hồ sơ trẻ `{display_name, birth_year}` → `child_id`, preset theo độ tuổi và policy v1 đã ký; `parent_id` lấy từ phiên (T-084, cùng T-050) | 201 / 422 |
@@ -687,7 +702,7 @@ Trình cài đặt đặt `HideFastUserSwitching=1` (có công bố, khôi phụ
 
 ## 9. Cấu hình, log và quan sát
 
-- **Cấu hình:** agent đọc `config.toml` bằng thư viện chuẩn `tomllib` và không có ghi đè qua biến môi trường, vì service chạy dưới SYSTEM không có đường môi trường an toàn. Server dùng `pydantic-settings`, nguồn: biến môi trường > `config.toml`. Bí mật server chỉ qua file quyền 600, không bao giờ commit: **hai khóa Ed25519 riêng** — `OGK_TOKEN_KEY_FILE` + `OGK_TOKEN_KID` (ký access token, chỉ server dùng) và `OGK_POLICY_KEY_FILE` + `OGK_POLICY_KID` (ký policy/lệnh, agent pin public key) — server từ chối khởi động nếu hai khóa trùng nhau hoặc trùng `kid`; cùng `OGK_DATA_KEY` (AES-GCM, T-051).
+- **Cấu hình:** agent đọc `config.toml` bằng thư viện chuẩn `tomllib` và không có ghi đè qua biến môi trường, vì service chạy dưới SYSTEM không có đường môi trường an toàn. Server dùng `pydantic-settings`, nguồn: biến môi trường > `config.toml`. Bí mật server chỉ qua file quyền 600, không bao giờ commit: **hai khóa Ed25519 riêng** — `OGK_TOKEN_KEY_FILE` + `OGK_TOKEN_KID` (ký access token, chỉ server dùng) và `OGK_POLICY_KEY_FILE` + `OGK_POLICY_KID` (ký policy/lệnh, agent pin public key) — server từ chối khởi động nếu hai khóa trùng nhau hoặc trùng `kid`; cùng `OGK_DATA_KEY` (AES-GCM, T-051). Đăng ký tài khoản phụ huynh được bật/tắt bằng `OGK_REGISTRATION` (`open` mặc định, hoặc `closed`; T-085) và cần SMTP vì email được xác minh trước; giới hạn yêu cầu đăng ký theo IP là `OGK_SIGNUP_PER_IP_HOUR` (mặc định 10/giờ); hạn mức mail toàn server là `OGK_MAIL_QUOTA_SIGNUP_DAY` (50) và `OGK_MAIL_QUOTA_RESET_DAY` (100). Mail đăng ký và mail đặt lại mật khẩu dùng `OGK_SMTP_HOST`, `OGK_SMTP_PORT`, `OGK_SMTP_SECURITY` (`starttls`/`tls`; `none` chỉ khi `OGK_SMTP_HOST` là một địa chỉ IP loopback viết dạng số, không nhận tên máy như `localhost`), `OGK_SMTP_USERNAME`, `OGK_SMTP_PASSWORD_FILE` (quyền 600), `OGK_SMTP_FROM`, `OGK_PUBLIC_ORIGIN` để dựng link và kiểm tra `Origin` (bắt buộc là origin HTTPS dạng chuẩn, kiểm tra lúc khởi động), `OGK_OPERATOR_CONTACT` (liên hệ của bên vận hành, in trong mail báo đã đổi mật khẩu) và `OGK_MAIL_TIMEZONE` (múi giờ trong mail, mặc định `Asia/Ho_Chi_Minh`); không đặt `OGK_SMTP_HOST` thì tắt chức năng quên mật khẩu và đóng đăng ký (T-085). Bản demo dùng Gmail SMTP (`smtp.gmail.com:587`, `starttls`, App Password của tài khoản riêng của nhóm), là ngoại lệ duy nhất về bên thứ ba (`PRIVACY.md`); dự phòng là sink cục bộ trên `127.0.0.1`.
 - **Log:** structlog JSON; processor `redact_pii` xóa mọi khóa nằm ngoài danh sách cho phép; agent log tại `C:\ProgramData\OGK\logs` (xoay vòng 5 × 2 MB). Processor `drop_private_keys` của agent chỉ giữ các khóa thuộc một danh sách cho phép cố định (`ALLOWED_KEYS` trong `service/logging_setup.py`); test sẽ lỗi nếu một lệnh log dùng khóa ngoài danh sách.
 - **Chỉ số:** endpoint `/metrics` (Prometheus text, chỉ localhost) — số kết nối WS, độ trễ lệnh, kích thước outbox trung bình.
 - **Health:** `/healthz` (sống), `/readyz` (khóa ký đã nạp, DB trả lời được và schema ở đúng Alembic head mà code cần — chưa chạy `alembic upgrade head` thì 503).

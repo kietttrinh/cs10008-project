@@ -74,7 +74,7 @@ class _PinnedSocket(ssl.SSLSocket):
             raise
 
 
-def make_tls_context(config: AgentConfig) -> _PinnedContext:
+def make_tls_context(config: AgentConfig) -> ssl.SSLContext:
     """Check the leaf pin before the client can write HTTP or WebSocket data."""
     if config.ca_file is None or not config.spki_pins:
         raise ConfigError("config_bad_value")
@@ -88,22 +88,19 @@ def make_tls_context(config: AgentConfig) -> _PinnedContext:
     return context
 
 
-def make_client(
-    config: AgentConfig, agent_version: str, *, tls_context: _PinnedContext | None = None
-) -> httpx.AsyncClient:
-    """Create a direct HTTP client, optionally sharing its pinned context with WebSocket."""
+def make_client(config: AgentConfig, agent_version: str) -> httpx.AsyncClient:
+    """Create a direct HTTP client for the configured server API."""
     if config.server_url is None:
         raise ConfigError("config_bad_value")
     origin = httpx.URL(config.server_url)
-    verify = (tls_context or make_tls_context(config)) if origin.scheme == "https" else True
+    verify = make_tls_context(config) if origin.scheme == "https" else True
     return httpx.AsyncClient(
         base_url=origin.copy_with(path="/api/v1/", query=None, fragment=None),
         headers={"X-OGK-Agent": agent_version, "Accept-Encoding": "identity"},
         verify=verify,
         timeout=httpx.Timeout(connect=5, read=10, write=10, pool=5),
         limits=httpx.Limits(max_connections=2, max_keepalive_connections=1, keepalive_expiry=300),
-        # HTTP transport sets ALPN on this context. An HTTP/1.1 upgrade must stay available to WebSocket.
-        http2=tls_context is None,
+        http2=True,
         trust_env=False,
         follow_redirects=False,
     )

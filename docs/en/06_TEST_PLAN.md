@@ -1,4 +1,4 @@
-<!-- source: docs/06_TEST_PLAN.md sha256: 4589664b703e92a5f5bf827cc580418d7ed331fd57abbfe2ecdb40b50bc0469a — update this file whenever the source changes -->
+<!-- source: docs/06_TEST_PLAN.md sha256: d02e3a4054f4e520538c844b36e12bc278d71fc288627650c6a3bc534e71149d — update this file whenever the source changes -->
 # 06 — Test plan and demo script
 
 ## 1. Test pyramid
@@ -99,6 +99,10 @@ print(f"Block rate: {ok}/{total_block} = {ok / total_block:.0%}; false positives
 | S10 | Child kills the tray | Task Manager (Standard account) kills `ogk-tray.exe` | Tray comes back within ≤ 10 s; the service cannot be killed |
 | S11 | DB leak | Open `ogk.db` with sqlite3 | Email/name/hostname are ciphertext |
 | S12 | Dodging the rate limit with a header | Send a fake `X-Forwarded-For` directly to Uvicorn | Uvicorn only listens on 127.0.0.1 → unreachable; through Caddy the header is overwritten |
+| S13 | Registration abuse | Script: 11 signup requests from one IP within an hour; a signup request for an email that has an account; a request with someone else's email, then trying to create the account without the link; reuse a signup link, use one after 16 minutes; finish registration with the names "OGK", U+200B, `ОGК` (Cyrillic letters), `ΟGΚ` (Greek letters), "OGK Support", "Hệ thống OGK"; POST without the pre-session cookie or from another origin | 11th request → 429; existing email → 202 like any other request, no mail; no link, no account; used or expired link → 400 `signup_link_invalid` and the server does not hash the password; bad name → 422 and the link still works; no cookie or foreign origin → 403 |
+| S14 | Password-reset abuse | Request a reset for an email with and without an account; reuse a token; use a token after 6 minutes; send a malformed token; send a forged `Host`; 20 requests in a row for one account while the owner holds a link; reset the password of an account with TOTP enabled | Same 202 for both; used, expired or malformed token → 400 and the server does not hash the password; the link always uses `OGK_PUBLIC_ORIGIN`; the owner's link still works, one mail per 5 minutes, at most 20 mails per day; the TOTP code is still required after the reset |
+| S15 | Leftover admin branches | Call `get_owned`, create a pairing code and revoke a device with an `admin` actor; log in with a `parent` row whose `role = "admin"` | Always `NotFound`; the login fails like a wrong password (T-050) |
+| S16 | Draining the mail quota and bots submitting forms | Script registering 60 different emails from several IPs; 10 signup requests for one address; submit a form with the hidden `homepage` field filled in; submit a form 1 s after the page loads; then request a password reset for a real account | Only 50 signup mails are sent, with one `mail.quota_exhausted` audit row; one address gets 1 mail (at most 3 a day); trapped submits → 202, no mail; the reset mail is still sent |
 
 ## 5. Performance and resource measurement
 

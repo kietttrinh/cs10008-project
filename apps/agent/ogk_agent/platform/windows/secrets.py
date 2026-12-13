@@ -20,12 +20,12 @@ import stat
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Protocol
+from typing import Protocol
 from uuid import uuid4
 
 import structlog
 
-from ogk_agent.platform.ports import check_secret_name
+from ogk_agent.platform.ports import SecretErrorCode, SecretStoreError, check_secret_name
 from ogk_agent.store.atomic import replace_with_retry
 
 __all__ = [
@@ -103,32 +103,6 @@ _WRITE_ACCESS_MASK = (
     | 0x10000000  # GENERIC_ALL
 )
 _READ_OR_WRITE_MASK = _READ_ACCESS_MASK | _WRITE_ACCESS_MASK
-
-SecretErrorCode = Literal[
-    "secret_too_large",
-    "secret_encrypt_failed",
-    "secret_decrypt_failed",
-    "secret_read_failed",
-    "secret_write_failed",
-    "secret_delete_failed",
-]
-
-
-class SecretStoreError(Exception):
-    """Raised when a secret cannot be read, written, deleted or decrypted.
-
-    Carries only a fixed code so neither a secret value nor a file path can
-    leak into exception text or logs.
-
-    Owner: SV-Client · Task: T-053
-    """
-
-    def __init__(self, code: SecretErrorCode) -> None:
-        self.code = code
-        super().__init__(code)
-
-    def __repr__(self) -> str:
-        return f"SecretStoreError({self.code!r})"
 
 
 class DpapiApi(Protocol):
