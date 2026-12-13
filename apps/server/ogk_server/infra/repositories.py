@@ -208,9 +208,7 @@ def _scoped[T](stmt: Select[T], child_id: uuid.UUID, actor: Actor) -> Select[T]:
         return stmt.where(Policy.child_id.in_(select(Child.id).where(Child.parent_id == actor.id)))
     if actor.role == "child-view":
         return stmt.where(Policy.child_id == actor.child_id)
-    if actor.role == "admin":
-        return stmt
-    raise NotFound
+    raise NotFound  # no admin branch: the operator gets no children's data (spec T-085 §3.10 item 2)
 
 
 async def _changed_one(session: AsyncSession, stmt: Any) -> bool:

@@ -54,7 +54,6 @@ async def test_f4_6_policy_is_scoped_to_the_actor(db: Database, seed: Seed, add_
     assert await _latest(db, family.child_id, Actor.child_view(other.child_id)) == (0, None)
     assert await _latest(db, family.child_id, Actor.parent(other.parent_id)) == (0, None)
     assert (await _latest(db, family.child_id, Actor.parent(family.parent_id)))[0] == 5
-    assert (await _latest(db, family.child_id, Actor.admin(uuid.uuid4())))[0] == 5
 
 
 async def test_f4_6_system_actor_reads_no_policy(db: Database, seed: Seed, add_policy: AddPolicy) -> None:
@@ -63,3 +62,11 @@ async def test_f4_6_system_actor_reads_no_policy(db: Database, seed: Seed, add_p
     await add_policy(family.child_id, 1)
     with pytest.raises(NotFound):
         await _latest(db, family.child_id, Actor.system())
+
+
+async def test_f4_6_admin_actor_reads_no_policy(db: Database, seed: Seed, add_policy: AddPolicy) -> None:
+    """No admin access to a child's data through the application (spec T-085 §3.10 item 2)."""
+    family = await seed()
+    await add_policy(family.child_id, 1)
+    with pytest.raises(NotFound):
+        await _latest(db, family.child_id, Actor.admin(uuid.uuid4()))
