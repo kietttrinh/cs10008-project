@@ -1,4 +1,4 @@
-<!-- source: PRIVACY.md sha256: 458e7b2de479dcdc30b728364f7e9f483624942ba71c9b3c3171784746b467ad — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: 445aae324159f74858cd8d40d70a907af9a92e89e96847ca6011171b6f9ebee5 — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
@@ -65,6 +65,8 @@ The `ogk_lang` cookie (`vi`/`en`, 1 year) only stores the language choice on the
 | `prev_hash`, `hash` | Detect modified/deleted log entries | 1 year | Not displayed |
 
 The `device.clock_tamper_detected` row is written by the system when the child's PC reports that its clock was changed: it holds only the device id and the time (no clock skew, no IP), at most 1 row per hour per device. Like every audit row it is kept 1 year, even after the device is removed. The child can see it together with the changes to their own rules (NT5).
+
+The `device.deprovisioned` row is written by the system when a PC with no child profile left confirms that it has removed its local data and the server revokes that device (T-084 §3.10): it holds only the device id and the time (no IP, no usage data), one row per device. Like every audit row it is kept 1 year, even after the device is removed; the parent can see it.
 
 IPC `PolicyChanges` and the child view of the audit page show only signed policy changes and the display name (`actor_display`); no IP, e-mail or extra usage data.
 

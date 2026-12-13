@@ -120,7 +120,7 @@ HTTP/2 304
 etag: "0192aaa1-0000-7000-8000-00000000a001:v41"
 ```
 
-`ETag` mang id của trẻ vì một máy có thể giữ policy của nhiều trẻ (T-084): `"v5"` trần của một trẻ không bao giờ được khớp với phiên bản 5 của trẻ khác.
+`ETag` mang id của trẻ khi request có `?child_id=`, vì một máy có thể giữ policy của nhiều trẻ (T-084): `"v5"` trần của một trẻ không bao giờ được khớp với phiên bản 5 của trẻ khác. Agent có một hồ sơ vẫn gọi `GET /policy` không kèm `child_id` và gửi `If-None-Match: "v41"`; server trả đúng dạng đó (`etag: "v41"`) nên 304 vẫn khớp (xem spec T-012, quyết định Q6). Hai dạng không bao giờ khớp nhau. Server kiểm tra trẻ có được gắn với máy **trước** khi so `If-None-Match`: trẻ không được gắn luôn nhận 404 (`no_policy`), kể cả khi `If-None-Match` là `*` hay khớp, nên 304 không lộ phiên bản của trẻ khác.
 
 Kết hợp với `policy_version` trong heartbeat, agent gần như **không bao giờ tải policy thừa** (policy ~2–8 KB).
 

@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: 0c88b3d11dd3de9b626de2405b4d346a4e30528812340140cd41ffab641fdcc1 — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: 09ee58c342daec772500d0a0dd9a59090b672c85d5b226cae728a8311a7d44d4 — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -501,7 +501,7 @@ Prefix `/api/v1`. Errors follow **RFC 9457 Problem Details** (`application/probl
 | DELETE | `/devices/{did}/profiles/{cid}` | Parent + CSRF | Unbind the child from the PC; queues `purge(cid)` for that PC (T-084) | 204 |
 | POST | `/token/refresh` | Agent | Rotate the refresh token (reuse detected → revoke the whole family + the device); every token failure = 401 `invalid_refresh` | 200 / 401 / 422 |
 | POST | `/heartbeat` | Agent | Status + `policy_version` → `latest_version`, `pending_commands`, `server_time`. With several bound profiles it also carries `active_child_id` and `policy_versions` and the response `latest_policy_versions` (T-084, §6.1) | 200 |
-| GET | `/policy?child_id=<cid>` | Agent | Signed policy of one child; supports `If-None-Match` (`ETag: "<child_id>:v<n>"`). `child_id` may be omitted only when exactly one child is bound; several bound and none given → 400 `child_id_required` | 200 / 304 / 400 / 404 |
+| GET | `/policy?child_id=<cid>` | Agent | Signed policy of one child; supports `If-None-Match`. With `child_id` the tag is `ETag: "<child_id>:v<n>"`; without it `ETag: "v<n>"`, the form the agent already sends, and the two forms never match each other. `child_id` may be omitted only when exactly one child is bound; several bound and none given → 400 `child_id_required`. A child that is not bound to this device (or has no policy yet) → 404 `no_policy`; this check runs **before** `If-None-Match`, so a `304` never confirms the version of an unbound child | 200 / 304 / 400 / 404 / 422 |
 | POST | `/events:batch` | Agent | ≤ 500 events, gzip; returns the list of accepted `eid`s | 200 / 413 / 422 |
 | POST | `/commands/{id}/ack` | Agent | Confirm execution | 204 |
 | POST | `/requests` | Agent (on behalf of the child) | Ask for time / report a wrong block | 201 |

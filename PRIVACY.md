@@ -65,6 +65,8 @@ Cookie `ogk_lang` (`vi`/`en`, 1 năm) chỉ lưu lựa chọn ngôn ngữ ở tr
 
 Dòng `device.clock_tamper_detected` do hệ thống ghi khi máy của trẻ báo đồng hồ bị chỉnh: chỉ có mã thiết bị và thời điểm (không có độ lệch giờ, không có IP), tối đa 1 dòng/giờ/máy. Như mọi dòng nhật ký, nó được giữ 1 năm kể cả khi máy bị gỡ. Trẻ xem được dòng này cùng các thay đổi luật của mình (NT5).
 
+Dòng `device.deprovisioned` do hệ thống ghi khi một máy không còn hồ sơ trẻ nào xác nhận đã dọn xong dữ liệu trên máy và server thu hồi máy đó (T-084 §3.10): chỉ có mã thiết bị và thời điểm (không có IP, không có dữ liệu sử dụng), mỗi máy một dòng. Như mọi dòng nhật ký, nó được giữ 1 năm kể cả khi máy bị gỡ; phụ huynh xem được.
+
 IPC `PolicyChanges` và góc nhìn của trẻ trên trang nhật ký kiểm toán chỉ hiển thị thay đổi luật đã ký và tên hiển thị (`actor_display`); không gửi IP, email hay dữ liệu sử dụng bổ sung.
 
 ## 5. Dữ liệu chỉ nằm trên máy trẻ

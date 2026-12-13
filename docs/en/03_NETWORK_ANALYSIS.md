@@ -1,4 +1,4 @@
-<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: f77d34aca6ae3a650e20b58097b87b79691a1a435017f0df430c4203b62f172d — update this file whenever the source changes -->
+<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: ff3141f9278e3b1f3c87d7efdcf00ab0629b6ac19555b59fa3f1ccf5c15a42be — update this file whenever the source changes -->
 # 03 — Analysing the project from a Computer Networks perspective
 
 > This is the **main grading focus** ("systems and network programming techniques"). Each OGK feature is dissected along the layered model, with real byte counts and references to the lecture slides of **Kurose & Ross, *Computer Networking: A Top-Down Approach*, v9.0** in the form `[Ch-slide]`, e.g. `[2-76]` = Chapter 2, slide 76.
@@ -121,7 +121,7 @@ HTTP/2 304
 etag: "0192aaa1-0000-7000-8000-00000000a001:v41"
 ```
 
-The `ETag` carries the child id because one PC can hold several children's policies (T-084): a bare `"v5"` of one child must never match another child's version 5.
+The `ETag` carries the child id when the request has `?child_id=`, because one PC can hold several children's policies (T-084): a bare `"v5"` of one child must never match another child's version 5. A single-profile agent still calls `GET /policy` without `child_id` and sends `If-None-Match: "v41"`; the server answers in that same form (`etag: "v41"`), so its 304 still matches (spec T-012, decision Q6). The two forms never match each other. The server checks that the child is bound to the device **before** it compares `If-None-Match`: an unbound child always gets 404 (`no_policy`), even with `If-None-Match: *` or a matching tag, so a 304 never reveals another child's version.
 
 Combined with `policy_version` in the heartbeat, the agent almost **never downloads a policy unnecessarily** (policy ~2–8 KB).
 

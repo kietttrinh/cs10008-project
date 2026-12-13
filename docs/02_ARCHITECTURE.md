@@ -500,7 +500,7 @@ Tiền tố `/api/v1`. Lỗi trả theo **RFC 9457 Problem Details** (`applicati
 | DELETE | `/devices/{did}/profiles/{cid}` | Phụ huynh + CSRF | Gỡ liên kết trẻ khỏi máy; đưa `purge(cid)` vào hàng đợi cho máy đó (T-084) | 204 |
 | POST | `/token/refresh` | Agent | Xoay vòng refresh token (phát hiện tái sử dụng → thu hồi cả họ + thu hồi thiết bị); mọi lỗi token = 401 `invalid_refresh` | 200 / 401 / 422 |
 | POST | `/heartbeat` | Agent | Trạng thái + `policy_version` → `latest_version`, `pending_commands`, `server_time`. Khi có nhiều hồ sơ được gắn, nó còn mang `active_child_id` và `policy_versions`, và phản hồi có `latest_policy_versions` (T-084, §6.1) | 200 |
-| GET | `/policy?child_id=<cid>` | Agent | Policy đã ký của một trẻ; hỗ trợ `If-None-Match` (`ETag: "<child_id>:v<n>"`). Chỉ được bỏ `child_id` khi đúng một trẻ được gắn; nhiều trẻ được gắn mà không có `child_id` → 400 `child_id_required` | 200 / 304 / 400 / 404 |
+| GET | `/policy?child_id=<cid>` | Agent | Policy đã ký của một trẻ; hỗ trợ `If-None-Match`. Có `child_id` thì `ETag: "<child_id>:v<n>"`; không có thì `ETag: "v<n>"` như agent đang gửi, và hai dạng không bao giờ khớp nhau. Chỉ được bỏ `child_id` khi đúng một trẻ được gắn; nhiều trẻ được gắn mà không có `child_id` → 400 `child_id_required`. Trẻ không được gắn với máy này (hoặc chưa có policy) → 404 `no_policy`; việc kiểm tra này chạy **trước** `If-None-Match`, nên `304` không bao giờ xác nhận phiên bản của trẻ không được gắn | 200 / 304 / 400 / 404 / 422 |
 | POST | `/events:batch` | Agent | ≤ 500 sự kiện, gzip; trả danh sách `eid` đã nhận | 200 / 413 / 422 |
 | POST | `/commands/{id}/ack` | Agent | Xác nhận đã thực thi | 204 |
 | POST | `/requests` | Agent (thay trẻ) | Xin giờ / báo chặn nhầm | 201 |
