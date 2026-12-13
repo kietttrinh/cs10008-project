@@ -5,6 +5,8 @@ Owner: SV-Server · Task: T-012
 
 from __future__ import annotations
 
+import uuid
+
 import pytest
 from ogk_server.api.etag import MAX_IF_NONE_MATCH, if_none_match_hits, policy_etag
 
@@ -63,3 +65,28 @@ def test_f4_6_if_none_match_tolerates_a_compression_suffix(header: str) -> None:
 @pytest.mark.parametrize("header", ['"v3-foo"', '"v3-gzip-gzip"', '"v30-gzip"', '"-gzip"'])
 def test_f4_6_if_none_match_other_suffixes_miss(header: str) -> None:
     assert not if_none_match_hits(header, '"v3"')
+
+
+# --- Revision 2: per-child form (spec T-012 §2, T-084 §3.2) ---------------------------------
+
+CHILD = uuid.UUID("0192aaa1-0000-7000-8000-000000000001")
+OTHER = uuid.UUID("0192bbb2-0000-7000-8000-000000000002")
+
+
+def test_f4_6_policy_etag_per_child_has_the_child_prefix() -> None:
+    assert policy_etag(41, CHILD) == f'"{CHILD}:v41"'
+    assert policy_etag(41) == '"v41"'  # no child_id in the request: revision 1 form, unchanged
+
+
+def test_f4_6_per_child_etag_matches_itself_in_every_variant() -> None:
+    tag = policy_etag(5, CHILD)
+    for header in (tag, f"W/{tag}", f'"x", {tag}', "*", f'"{CHILD}:v5-gzip"'):
+        assert if_none_match_hits(header, tag), header
+
+
+def test_f4_6_etag_forms_do_not_cross() -> None:
+    """A bare ``"v5"`` is never taken for a child's tag, and one child's tag never for another's."""
+    assert not if_none_match_hits('"v5"', policy_etag(5, CHILD))
+    assert not if_none_match_hits(policy_etag(5, CHILD), policy_etag(5))
+    assert not if_none_match_hits(policy_etag(5, OTHER), policy_etag(5, CHILD))
+    assert not if_none_match_hits(policy_etag(4, CHILD), policy_etag(5, CHILD))

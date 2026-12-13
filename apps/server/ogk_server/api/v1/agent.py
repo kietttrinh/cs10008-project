@@ -11,11 +11,12 @@ Owner: SV-Server · Task: T-011, T-012, T-040
 from __future__ import annotations
 
 import base64
+import uuid
 from collections.abc import Awaitable, Callable, Coroutine
-from typing import Any
+from typing import Annotated, Any
 
 import structlog
-from fastapi import APIRouter, Depends, Request, Response, status
+from fastapi import APIRouter, Depends, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from ogk_core.protocol.messages import (
@@ -166,8 +167,8 @@ async def heartbeat(
     return response
 
 
-def get_latest_policy(uow: UnitOfWork = Depends(get_read_uow)) -> GetLatestPolicy:  # noqa: B008
-    return GetLatestPolicy(uow)
+def get_latest_policy(request: Request, uow: UnitOfWork = Depends(get_read_uow)) -> GetLatestPolicy:  # noqa: B008
+    return GetLatestPolicy(uow, request.app.state.bindings)
 
 
 async def policy_device(request: Request, device: DeviceRecord = Depends(current_device)) -> DeviceRecord:  # noqa: B008
@@ -185,18 +186,23 @@ async def policy_device(request: Request, device: DeviceRecord = Depends(current
 @router.get("/policy", response_model=None)
 async def policy(
     request: Request,
+    child_id: Annotated[list[uuid.UUID] | None, Query(max_length=1)] = None,
     device: DeviceRecord = Depends(policy_device),  # noqa: B008
     use_case: GetLatestPolicy = Depends(get_latest_policy),  # noqa: B008
 ) -> Response:
-    """The child's newest signed policy: 200 + envelope, or 304 if ``If-None-Match`` names it; 401/404/429.
+    """A bound child's newest signed policy: 200 + envelope, or 304 if ``If-None-Match`` names it.
 
-    ``ETag: "v<version>"``; ``Cache-Control: no-cache`` (may be stored, must be revalidated).
-    A 304 reads only the version, never the body. The stored signature is served as is; the agent
-    verifies it with the key pinned at /enroll.
+    Errors: 400 ``child_id_required`` (several children, none named), 401, 404 ``no_policy`` (also for
+    a child not bound to this device), 422 (``child_id`` malformed or repeated), 429.
+    ``ETag: "v<version>"``, or ``"<child_id>:v<version>"`` when ``?child_id=`` was sent (spec T-084
+    §3.2); ``Cache-Control: no-cache`` (may be stored, must be revalidated). The binding is checked
+    before ``If-None-Match``. A 304 reads only the version, never the body. The stored signature is
+    served as is; the agent verifies it with the key pinned at /enroll.
     """
+    named = child_id[0] if child_id else None
     sent = ",".join(request.headers.getlist("if-none-match")) or None  # repeated headers form one list
-    record = await use_case(device, is_current=lambda version: if_none_match_hits(sent, policy_etag(version)))
-    headers = {"ETag": policy_etag(record.version), "Cache-Control": "no-cache"}
+    record = await use_case(device, named, lambda version: if_none_match_hits(sent, policy_etag(version, named)))
+    headers = {"ETag": policy_etag(record.version, named), "Cache-Control": "no-cache"}
     if isinstance(record, PolicyNotModified):
         log.debug("policy_served", device_id=str(device.id), version=record.version, status=304)
         return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers=headers)

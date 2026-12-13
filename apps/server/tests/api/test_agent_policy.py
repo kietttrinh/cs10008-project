@@ -156,10 +156,13 @@ async def test_f4_6_policy_of_a_revoked_device_is_401(
     _assert_problem(await _get(call, app, family.device_id), 401, "invalid_token")
 
 
-async def test_f4_6_policy_is_always_the_token_child(
+async def test_f4_6_policy_unbound_child_404(
     app: FastAPI, call: Call, family: Family, seed: Seed, add_policy: AddPolicy
 ) -> None:
-    """Nothing in the request can pick another child (anti-IDOR): no parameter is read at all."""
+    """``child_id`` selects only among the device's own children; another family's child is a plain 404.
+
+    The device and header hints are not read at all, and the answer is the one for "no policy".
+    """
     other = await seed()
     await add_policy(family.child_id, 1)
     await add_policy(other.child_id, 5)
@@ -168,7 +171,89 @@ async def test_f4_6_policy_is_always_the_token_child(
         f"/api/v1/policy?child_id={other.child_id}&device_id={other.device_id}",
         headers=_bearer(app, family.device_id) | {"X-Child-Id": str(other.child_id)},
     )
-    assert response.status_code == 200 and response.headers["ETag"] == '"v1"'
+    _assert_problem(response, 404, "no_policy")
+    _assert_problem(
+        await call("GET", f"/api/v1/policy?child_id={uuid.uuid4()}", headers=_bearer(app, family.device_id)),
+        404,
+        "no_policy",
+    )
+
+
+async def test_f4_6_policy_without_child_id_keeps_bare_etag(
+    app: FastAPI, call: Call, family: Family, add_policy: AddPolicy
+) -> None:
+    """The agent on main sends ``If-None-Match: "v<n>"`` and no ``child_id``: byte for byte revision 1."""
+    await add_policy(family.child_id, 3)
+    first = await _get(call, app, family.device_id)
+    assert first.headers["ETag"] == '"v3"'
+    assert (await _get(call, app, family.device_id, '"v3"')).status_code == 304
+
+
+async def test_f4_6_policy_per_child_etag(app: FastAPI, call: Call, family: Family, add_policy: AddPolicy) -> None:
+    await add_policy(family.child_id, 1)
+    await add_policy(family.child_id, 2)
+    ok = await call("GET", f"/api/v1/policy?child_id={family.child_id}", headers=_bearer(app, family.device_id))
+    assert ok.status_code == 200 and ok.headers["ETag"] == f'"{family.child_id}:v2"'
+
+
+@pytest.mark.parametrize("variant", ["{tag}", "W/{tag}", "*"], ids=["strong", "weak", "star"])
+async def test_f4_6_policy_per_child_304(
+    app: FastAPI, call: Call, family: Family, add_policy: AddPolicy, variant: str
+) -> None:
+    await add_policy(family.child_id, 2)
+    tag = f'"{family.child_id}:v2"'
+    headers = _bearer(app, family.device_id) | {"If-None-Match": variant.format(tag=tag)}
+    hit = await call("GET", f"/api/v1/policy?child_id={family.child_id}", headers=headers)
+    assert hit.status_code == 304 and hit.headers["ETag"] == tag and hit.content == b""
+
+
+async def test_f4_6_etag_forms_do_not_cross(app: FastAPI, call: Call, family: Family, add_policy: AddPolicy) -> None:
+    await add_policy(family.child_id, 5)
+    named = f"/api/v1/policy?child_id={family.child_id}"
+    assert (
+        await call("GET", named, headers=_bearer(app, family.device_id) | {"If-None-Match": '"v5"'})
+    ).status_code == 200
+    bare = await _get(call, app, family.device_id, f'"{family.child_id}:v5"')
+    assert bare.status_code == 200 and bare.headers["ETag"] == '"v5"'
+
+
+async def test_f4_6_policy_304_requires_binding(
+    app: FastAPI, call: Call, family: Family, seed: Seed, add_policy: AddPolicy
+) -> None:
+    """An unbound child with a matching ``If-None-Match`` (even ``*``) is 404, never 304."""
+    other = await seed()
+    await add_policy(other.child_id, 5)
+    url = f"/api/v1/policy?child_id={other.child_id}"
+    for header in (f'"{other.child_id}:v5"', "*"):
+        response = await call("GET", url, headers=_bearer(app, family.device_id) | {"If-None-Match": header})
+        _assert_problem(response, 404, "no_policy")
+
+
+@pytest.mark.parametrize("query", ["child_id=not-a-uuid", "child_id=", "child_id={cid}&child_id={cid}"])
+async def test_f4_6_policy_child_id_malformed(app: FastAPI, call: Call, family: Family, query: str) -> None:
+    response = await call(
+        "GET", f"/api/v1/policy?{query.format(cid=family.child_id)}", headers=_bearer(app, family.device_id)
+    )
+    assert response.status_code == 422 and response.headers["content-type"] == PROBLEM_JSON
+
+
+async def test_f4_6_policy_child_id_required_for_several_children(
+    app: FastAPI, call: Call, family: Family, seed: Seed, add_policy: AddPolicy
+) -> None:
+    """Several bindings and no ``child_id``: 400. ``device_profile`` waits for T-094, so swap the shim."""
+    from ogk_server.application.profiles import SingleChildBindings
+
+    other = await seed()
+    await add_policy(family.child_id, 1)
+
+    class Two(SingleChildBindings):
+        async def bound_children(self, device: Any) -> tuple[uuid.UUID, ...]:
+            return (family.child_id, other.child_id)
+
+    app.state.bindings = Two()
+    _assert_problem(await _get(call, app, family.device_id), 400, "child_id_required")
+    named = await call("GET", f"/api/v1/policy?child_id={family.child_id}", headers=_bearer(app, family.device_id))
+    assert named.status_code == 200
 
 
 # --- 429 -------------------------------------------------------------------------------------

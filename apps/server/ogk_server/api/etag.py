@@ -1,7 +1,10 @@
 """ETag of a signed policy and the ``If-None-Match`` check behind ``304 Not Modified`` (03 §3.3).
 
 The tag is the policy version, ``"v<version>"``: versions only grow and a row is never updated,
-so one version always means the same signed bytes. ``If-None-Match`` uses the weak comparison of
+so one version always means the same signed bytes. A request that names a child
+(``?child_id=``, spec T-084 §3.2) gets ``"<child_id>:v<version>"``, because a bare ``"v5"`` would
+collide across the children of one PC; a request without ``child_id`` keeps the bare form the
+agent already sends. The two forms never match each other. ``If-None-Match`` uses the weak comparison of
 RFC 9110 §13.1.2 (``W/`` ignored), a comma-separated list, or ``*``. Parsing is a plain split
 with a length cap (no regex, so no backtracking); an over-long header is ignored, and the agent
 simply gets the full policy. A tag a compressing proxy derived from ours (Caddy ``encode`` may
@@ -12,12 +15,15 @@ Owner: SV-Server · Task: T-012
 
 from __future__ import annotations
 
+import uuid
+
 MAX_IF_NONE_MATCH = 1024  # bytes; a real agent sends one tag (~6 bytes)
 _CODING_SUFFIXES = ("-gzip", "-zstd", "-br")  # what a compressing proxy may append inside the quotes
 
 
-def policy_etag(version: int) -> str:
-    return f'"v{version}"'
+def policy_etag(version: int, child_id: uuid.UUID | None = None) -> str:
+    """``"v<version>"``, or ``"<child_id>:v<version>"`` when the request named the child."""
+    return f'"v{version}"' if child_id is None else f'"{child_id}:v{version}"'
 
 
 def if_none_match_hits(header: str | None, current: str) -> bool:
