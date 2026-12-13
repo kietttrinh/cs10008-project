@@ -157,3 +157,110 @@ def test_f4_6_heartbeat_response_next_heartbeat_sec_only_when_set() -> None:
     """The server sends it only to override the agent's jitter; the agent (PR #59) checks model_fields_set."""
     response = m.HeartbeatResponse.model_validate(RESPONSE)
     assert "next_heartbeat_sec" not in response.model_dump(exclude_unset=True)
+
+
+# --- Revision 2: several profiles on one PC (spec T-012 §2, T-084 §3.2) ---------------------
+
+CHILD_A = "0192aaa1-0000-7000-8000-000000000001"
+CHILD_B = "0192bbb2-0000-7000-8000-000000000002"
+CHILD_C = "0192ccc3-0000-7000-8000-000000000003"
+CHILD_D = "0192ddd4-0000-7000-8000-000000000004"
+
+
+def test_f4_6_single_profile_body_has_no_map() -> None:
+    """A PC with one profile sends exactly today's body: both new fields are absent."""
+    hb = m.Heartbeat.model_validate(_body())
+    assert hb.active_child_id is None and hb.policy_versions is None
+
+
+def test_f4_6_heartbeat_accepts_the_map_and_the_active_child() -> None:
+    hb = m.Heartbeat.model_validate(_body(active_child_id=CHILD_A, policy_versions={CHILD_A: 42, CHILD_B: 0}))
+    assert str(hb.active_child_id) == CHILD_A
+    assert hb.policy_versions is not None and {str(k): v for k, v in hb.policy_versions.items()} == {
+        CHILD_A: 42,
+        CHILD_B: 0,
+    }
+    assert m.Heartbeat.model_validate_json(hb.model_dump_json()) == hb
+
+
+def test_f4_6_absent_map_and_empty_map_are_different() -> None:
+    """Only a present, empty map can be the deprovisioning acknowledgement (T-084 §3.10)."""
+    absent = m.Heartbeat.model_validate(_body())
+    empty = m.Heartbeat.model_validate(_body(policy_versions={}))
+    assert absent.policy_versions is None
+    assert empty.policy_versions == {}
+
+
+def test_f4_6_active_child_may_be_null() -> None:
+    """No mapped child is active (login screen, an unmapped account)."""
+    assert m.Heartbeat.model_validate(_body(active_child_id=None, policy_versions={})).active_child_id is None
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"policy_versions": {CHILD_A: 1, CHILD_B: 1, CHILD_C: 1, CHILD_D: 1}},  # more than the cap of 3
+        {"policy_versions": {"not-a-uuid": 1}},
+        {"policy_versions": {CHILD_A: True}},
+        {"policy_versions": {CHILD_A: "5"}},
+        {"policy_versions": {CHILD_A: 5.0}},
+        {"policy_versions": {CHILD_A: -1}},
+        {"policy_versions": {CHILD_A: INT32_MAX + 1}},
+        {"policy_versions": [CHILD_A]},
+        {"active_child_id": "not-a-uuid"},
+        {"active_child_id": 7},
+    ],
+)
+def test_f4_6_heartbeat_map_bounds(changes: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        m.Heartbeat.model_validate(_body(**changes))
+
+
+def test_f4_6_heartbeat_map_accepts_the_cap() -> None:
+    body = _body(policy_versions={CHILD_A: 1, CHILD_B: 2, CHILD_C: INT32_MAX})
+    assert len(m.Heartbeat.model_validate(body).policy_versions or {}) == m.MAX_PROFILES_PER_DEVICE == 3
+
+
+def test_f4_6_response_without_the_map_is_unchanged() -> None:
+    """A single-profile agent sees no new key: the field is left unset and stays off the wire."""
+    response = m.HeartbeatResponse(server_time="2026-12-13T08:00:00Z", latest_policy_version=3, pending_commands=[])
+    assert "latest_policy_versions" not in response.model_dump(mode="json", exclude_unset=True)
+    assert response.latest_policy_versions is None
+
+
+def test_f4_6_response_carries_the_map_and_an_idle_empty_map() -> None:
+    wire = m.HeartbeatResponse(
+        server_time="2026-12-13T08:00:00Z",
+        latest_policy_version=0,
+        pending_commands=[],
+        latest_policy_versions={CHILD_A: 42},  # type: ignore[dict-item]
+    ).model_dump(mode="json", exclude_unset=True)
+    assert wire["latest_policy_versions"] == {CHILD_A: 42}
+    idle = m.HeartbeatResponse(
+        server_time="2026-12-13T08:00:00Z", latest_policy_version=0, pending_commands=[], latest_policy_versions={}
+    ).model_dump(mode="json", exclude_unset=True)
+    assert idle["latest_policy_versions"] == {}  # set and empty is not the same as unset
+
+
+def test_f4_6_response_with_the_map_parses_and_an_old_one_still_does() -> None:
+    new = m.HeartbeatResponse.model_validate_json(
+        '{"server_time":"2026-12-13T08:00:00Z","latest_policy_version":1,"latest_policy_versions":{"'
+        + CHILD_A
+        + '":1}}'
+    )
+    old = m.HeartbeatResponse.model_validate_json('{"server_time":"2026-12-13T08:00:00Z","latest_policy_version":1}')
+    assert new.latest_policy_versions is not None and old.latest_policy_versions is None
+
+
+def test_f4_6_single_profile_serialization_has_no_new_keys() -> None:
+    """The agent on main dumps the whole model: a one-profile PC must still send today's bytes."""
+    wire = json.loads(m.Heartbeat.model_validate(_body()).model_dump_json())
+    assert (
+        wire == _body() | {"flags": wire["flags"]} and "active_child_id" not in wire and "policy_versions" not in wire
+    )
+
+
+def test_f4_6_multi_profile_serialization_keeps_an_explicit_null_active_child() -> None:
+    """With the map present, ``active_child_id: null`` means "no mapped child is active", not "unknown"."""
+    wire = json.loads(m.Heartbeat.model_validate(_body(policy_versions={})).model_dump_json())
+    assert wire["policy_versions"] == {} and wire["active_child_id"] is None

@@ -18,8 +18,10 @@ from pydantic import (
     BeforeValidator,
     ConfigDict,
     Field,
+    SerializerFunctionWrapHandler,
     StrictInt,
     field_validator,
+    model_serializer,
 )
 
 from ogk_core.domain.events import UsageEvent
@@ -65,9 +67,12 @@ MAX_CLOCK_SKEW_SEC = 10 * 366 * 86_400  # ±10 years: anything larger is a broke
 CATEGORY_PATTERN = r"^[a-z][a-z0-9_]{0,31}$"  # same rule as a policy budget's category
 AGENT_VERSION_PATTERN = r"^[0-9A-Za-z.+-]{1,32}$"  # e.g. "1.2.3", "0.1.0+dev"; stored on the device row
 MAX_BUDGET_ENTRIES = 64  # a policy has at most 64 budgets
+MAX_PROFILES_PER_DEVICE = 3  # children one PC may serve (spec T-084 D9); caps both version maps
 
 Category = Annotated[str, Field(pattern=CATEGORY_PATTERN)]
 DaySeconds = Annotated[int, Field(ge=0, le=86_400)]
+PolicyVersion = Annotated[StrictInt, Field(ge=0, le=INT32_MAX)]
+"""A policy version on the wire: ``true``, ``"5"`` and ``5.0`` are rejected; 0 means "no policy"."""
 
 
 class Heartbeat(BaseModel):
@@ -75,6 +80,13 @@ class Heartbeat(BaseModel):
 
     Only ``policy_version``, ``agent_version`` and ``flags`` are stored (overwritten, PRIVACY.md);
     the other fields are validated, never stored.
+
+    Several profiles on one PC (spec T-084 §3.2): a PC that never had a second profile omits
+    ``active_child_id`` and ``policy_versions``. Otherwise ``policy_versions`` maps each child the
+    agent holds to its applied version (≤ ``MAX_PROFILES_PER_DEVICE``), and ``policy_version`` /
+    ``state`` / ``used_today_sec`` / ``budget_used`` describe ``active_child_id`` (``None`` when no
+    mapped child is active). Absent (``None``) and empty (``{}``) differ on purpose: only ``{}``
+    can acknowledge a deprovisioning (T-084 §3.10). Neither field is stored.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -88,6 +100,8 @@ class Heartbeat(BaseModel):
     mono_uptime_sec: int = Field(ge=0, le=INT32_MAX)
     wall_clock_skew_sec: int = Field(ge=-MAX_CLOCK_SKEW_SEC, le=MAX_CLOCK_SKEW_SEC)
     flags: list[HeartbeatFlag] = Field(default_factory=list, max_length=16)
+    active_child_id: uuid.UUID | None = None
+    policy_versions: dict[uuid.UUID, PolicyVersion] | None = Field(default=None, max_length=MAX_PROFILES_PER_DEVICE)
 
     @field_validator("flags")
     @classmethod
@@ -96,12 +110,29 @@ class Heartbeat(BaseModel):
             raise ValueError("duplicate_flag")
         return flags
 
+    @model_serializer(mode="wrap")
+    def _omit_the_unused_profile_fields(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        """A PC with one profile sends today's bytes: the two new keys appear only when they carry something.
+
+        The agent dumps the whole model, so without this every beat would grow by ~45 bytes of ``null``.
+        ``active_child_id: null`` is kept when the map is present: it then means "no mapped child is active".
+        """
+        data = handler(self)
+        if self.policy_versions is None:
+            data.pop("policy_versions", None)
+            if self.active_child_id is None:
+                data.pop("active_child_id", None)
+        return data
+
 
 class HeartbeatResponse(BaseModel):
     """The server's answer. Read by the agent → ``extra="ignore"``: an old agent tolerates new fields.
 
     ``next_heartbeat_sec`` is sent only when the server overrides the agent's own 55 ± 5 s jitter
     (the server serializes with ``exclude_unset``; the agent checks ``model_fields_set``).
+    ``latest_policy_versions`` (spec T-084 §3.2) is the authoritative list of the children bound to
+    the device and their latest versions; it is set when the request carried ``policy_versions`` and
+    always for an idle device (``{}``, T-084 §3.10). Unset for a single-profile agent.
     """
 
     model_config = ConfigDict(extra="ignore")  # the agent tolerates new fields from the server
@@ -109,6 +140,7 @@ class HeartbeatResponse(BaseModel):
     latest_policy_version: int
     pending_commands: list[dict[str, Any]] = []
     next_heartbeat_sec: int = 55
+    latest_policy_versions: dict[uuid.UUID, int] | None = None
 
 
 # ---------- signed policy body (F4.3; T-010 model, shared since T-012) ----------

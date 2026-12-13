@@ -198,8 +198,9 @@ class RefreshTokenRepo(Protocol):
 class PolicyRepo(Protocol):
     """Signed policies of a child, scoped by actor in the query (04 §5.5). T-020 adds ``add``.
 
-    ``parent``: own children; ``child-view``: its own child; ``admin``: any; other roles:
-    ``NotFound``. A child the actor may not see looks exactly like a child without a policy.
+    ``parent``: own children; ``child-view``: its own child; other roles (``admin``, ``system``):
+    ``NotFound``: the operator reads no policy through the application (T-085 §3.10).
+    A child the actor may not see looks exactly like a child without a policy.
     """
 
     async def latest_version(self, child_id: uuid.UUID, actor: Actor) -> int:
