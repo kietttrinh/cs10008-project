@@ -561,6 +561,48 @@ The local rule-change log lives at `%LOCALAPPDATA%\OGK-demo\OGK\rule_changes.jso
    icacls "$env:ProgramData\OGK"
    ```
 
+### T-014 / T-045 / T-053 connected agent
+
+Use a disposable Windows VM and the local console. From the repository root in elevated PowerShell, prepare a fresh data folder. The access rules protect machine-scope DPAPI secrets and give the service and administrators access to the folder.
+
+```powershell
+$py = ".\.venv\Scripts\python.exe"
+$env:PYTHONPATH = (Resolve-Path "apps\agent").Path
+$env:ProgramData = Join-Path $env:LOCALAPPDATA "OGK-connected-test"
+$data = Join-Path $env:ProgramData "OGK"
+$secrets = Join-Path $data "secrets"
+$ca = Join-Path $env:ProgramData "ca"
+$state = Join-Path $env:ProgramData "server.json"
+New-Item -ItemType Directory -Path $data -Force | Out-Null
+icacls $data /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
+icacls $data /setowner '*S-1-5-32-544'
+New-Item -ItemType Directory -Path $secrets | Out-Null
+icacls $secrets /setowner '*S-1-5-32-544'
+& $py -m devkit.make_dev_ca --out $ca
+& $py -m devkit.provision --data-dir $data --state $state --server-url https://127.0.0.1:8443 `
+    --ca-file "$ca\ca.pem" --pin-file "$ca\pin.txt"
+& $py -m devkit.dev_server --state $state --cert "$ca\server.pem" --key "$ca\server.key"
+```
+
+In a second elevated PowerShell at the repository root, use the same data folder and run the agent with its named pipe. In a third PowerShell on the same desktop, run the stand-in and look for `connected` and `received=status`.
+
+```powershell
+# Agent window
+$env:ProgramData = Join-Path $env:LOCALAPPDATA "OGK-connected-test"
+.\.venv\Scripts\python.exe -m ogk_agent.service debug
+
+# Tray window
+.\.venv\Scripts\python.exe apps\agent\devkit\tray_stub.py
+```
+
+Use the server's `/docs` at `https://127.0.0.1:8443/docs` with the test CA trusted by the test client. Send the console's admin token in `X-Dev-Token`. Publish a policy through `POST /dev/policy` with the provisioned child ID. The dev server signs it. Then send `{"kind":"add_minutes","minutes":15}` and `{"kind":"lock"}` to `POST /dev/commands`. Check `GET /dev/acks` for one `done` per command. With the tray closed, an enforcement command should report `gate_closed`. Trigger a blocked app while the tray is connected and check `GET /dev/events/count` after the next sync.
+
+Check that `$data\secrets\refresh_token.bin` exists and a Standard account cannot read it. With the agent stopped, change the configured SPKI pin to a different valid test pin and restart. Expect `tls_pin_mismatch` and no authenticated WebSocket upgrade or HTTP request at the server. Restore the pin, stop the agent and tray with Ctrl+C, and run the DNS restore command from the agent window.
+
+```powershell
+.\.venv\Scripts\python.exe -m ogk_agent.service dns-restore
+```
+
 ## 5. Known traps
 
 | Trap | What you see | What to do |

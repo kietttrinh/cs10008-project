@@ -16,6 +16,7 @@ from ogk_agent.modules.base import AgentContext
 from ogk_agent.modules.sync_client import HeartbeatStatus, SyncClient
 from ogk_agent.platform.fake.clock import FakeClock
 from ogk_agent.platform.fake.secrets import FakeSecretStore
+from ogk_agent.platform.ports import SecretErrorCode, SecretStoreError
 from ogk_agent.service.bus_messages import PolicyReceived, PolicyRejected, ServerContact, StatusChanged
 from ogk_agent.service.event_bus import EventBus
 from ogk_agent.service.sync_api import SyncApi
@@ -762,3 +763,162 @@ async def test_f5_stop_waits_for_in_flight_refresh_to_save_new_token(tmp_path: P
 
     assert secrets.load("refresh_token") == rt("next_refresh").encode()
     assert secrets.load("refresh_uncertain") is None
+
+
+async def test_refresh_during_a_fetch_requests_another_fetch(
+    tmp_path: Path, outbox: Outbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: asyncio.Queue[None] = asyncio.Queue()
+    release = asyncio.Event()
+
+    async def fetch() -> None:
+        calls.put_nowait(None)
+        await release.wait()
+
+    async with http_client(lambda _request: answer()) as client:
+        sync = module(tmp_path, api(client), outbox)
+        monkeypatch.setattr(sync, "fetch_policy", fetch)
+        await sync.start()
+        try:
+            sync.request_policy_refresh()
+            await asyncio.wait_for(calls.get(), 1)
+            sync.request_policy_refresh()
+            release.set()
+            await asyncio.wait_for(calls.get(), 1)
+        finally:
+            await sync.stop()
+        sync.request_policy_refresh()
+        await asyncio.sleep(0)
+        assert calls.empty()
+
+
+class _FailingSecretStore(FakeSecretStore):
+    """A secret store that fails like DPAPI does, for one operation and optionally a limited number of times.
+
+    `attempts` counts the calls that matched, so a test can prove the sync loop tried again.
+    """
+
+    def __init__(
+        self, code: SecretErrorCode, *, operation: str, name: str | None = None, failures: int | None = None
+    ) -> None:
+        super().__init__()
+        self._code, self._operation, self._name, self._failures = code, operation, name, failures
+        self.attempts = 0
+
+    def _check(self, operation: str, name: str) -> None:
+        if operation != self._operation or (self._name is not None and name != self._name):
+            return
+        self.attempts += 1
+        if self._failures is None or self.attempts <= self._failures:
+            raise SecretStoreError(self._code)
+
+    def load(self, name: str) -> bytes | None:
+        self._check("load", name)
+        return super().load(name)
+
+    def save(self, name: str, value: bytes) -> None:
+        self._check("save", name)
+        super().save(name, value)
+
+
+def _backoff_sleep() -> tuple[list[float], asyncio.Event, Callable[[float], Awaitable[None]]]:
+    """A `sleep` that lets the first wait pass at once and parks on the second, so a test sees two attempts."""
+    delays: list[float] = []
+    second = asyncio.Event()
+
+    async def sleep(delay: float) -> None:
+        delays.append(delay)
+        if len(delays) == 1:
+            return
+        second.set()
+        await asyncio.Future[None]()
+
+    return delays, second, sleep
+
+
+@pytest.mark.parametrize("code", ["secret_decrypt_failed", "secret_read_failed"])
+async def test_f4_6_unreadable_secret_store_backs_off_instead_of_ending_the_sync_loop(
+    tmp_path: Path, outbox: Outbox, code: SecretErrorCode
+) -> None:
+    """A secret store that cannot be read is a local fault. The loop keeps its backoff and tries again.
+
+    Before the fix a SecretStoreError escaped `_run`, so the task died, the backoff was skipped and the
+    Supervisor restarted the module every 30 s with a misleading `sync_offline` code.
+    """
+    store = _FailingSecretStore(code, operation="load")
+    delays, second_wait, sleep = _backoff_sleep()
+    with capture_logs() as logs:
+        async with http_client(lambda _request: answer()) as client:
+            sync = module(tmp_path, SyncApi(client, TokenStore(store)), outbox, sleep=sleep)
+            await sync.start()
+            try:
+                await asyncio.wait_for(second_wait.wait(), 2)
+                report = await sync.health()
+                assert (report.ok, report.code) == (True, "sync_secret_unavailable")
+            finally:
+                await sync.stop()
+    assert delays == [1, 2]  # the backoff grows, so the loop really went round a second time
+    assert store.attempts == 2
+    failed = [entry for entry in logs if entry.get("event") == "sync_failed"]
+    assert [entry["code"] for entry in failed] == ["sync_secret_unavailable"] * 2
+
+
+async def test_f4_6_failed_save_of_a_rotated_token_is_retried_without_a_second_refresh(
+    tmp_path: Path, outbox: Outbox
+) -> None:
+    """The server already rotated the token, so only the save is retried. A second refresh could revoke the device."""
+    store = _FailingSecretStore("secret_write_failed", operation="save", name="refresh_token", failures=1)
+    FakeSecretStore.save(store, "refresh_token", b"initial")  # seeding must not use up the injected failure
+    refreshes: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/token/refresh"):
+            refreshes.append("refresh")
+            return token_response()
+        return answer()
+
+    delays, second_wait, sleep = _backoff_sleep()
+    async with httpx.AsyncClient(
+        base_url="https://server.example.test/api/v1/",
+        transport=httpx.MockTransport(respond),
+        headers={"X-OGK-Agent": "1.0"},
+    ) as client:
+        sync = module(tmp_path, SyncApi(client, TokenStore(store)), outbox, sleep=sleep)
+        await sync.start()
+        try:
+            await asyncio.wait_for(second_wait.wait(), 2)
+            assert (await sync.health()).code == "ok"  # the retry saved the token and the heartbeat went through
+        finally:
+            await sync.stop()
+    assert delays[0] == 1
+    assert refreshes == ["refresh"]
+    assert store.load("refresh_token") == rt("next").encode()
+    assert store.load("refresh_uncertain") is None
+
+
+async def test_f4_6_policy_refresh_survives_an_unreadable_secret_store(tmp_path: Path, outbox: Outbox) -> None:
+    """The policy refresh task logs the fault and still serves the next request, so it does not end."""
+    store = _FailingSecretStore("secret_decrypt_failed", operation="load")
+
+    async def failures_logged(logs: list[dict[str, object]], count: int) -> None:
+        for _ in range(200):
+            if sum(entry.get("event") == "policy_refresh_failed" for entry in logs) >= count:
+                return
+            await asyncio.sleep(0)
+        raise AssertionError("policy_refresh_failed was not logged")
+
+    async with http_client(lambda _request: answer()) as client:
+        sync = module(tmp_path, SyncApi(client, TokenStore(store)), outbox, sleep=lambda _delay: asyncio.Future())
+        with capture_logs() as logs:
+            await sync.start()
+            try:
+                sync.request_policy_refresh()
+                await failures_logged(logs, 1)
+                sync.request_policy_refresh()  # the same task must wake up again
+                await failures_logged(logs, 2)
+                report = await sync.health()
+                assert (report.ok, report.code) == (True, "sync_secret_unavailable")
+            finally:
+                await sync.stop()
+    refused = [entry for entry in logs if entry.get("event") == "policy_refresh_failed"]
+    assert [entry["code"] for entry in refused] == ["sync_secret_unavailable"] * 2
