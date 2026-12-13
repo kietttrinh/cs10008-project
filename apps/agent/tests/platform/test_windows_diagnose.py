@@ -5,7 +5,7 @@ from collections.abc import Sequence
 
 import pytest
 from ogk_agent.platform.ports import PortOwner
-from ogk_agent.platform.windows.commandrun import CommandResult
+from ogk_agent.platform.windows.commandrun import CommandResult, SubprocessCommandRunner
 from ogk_agent.platform.windows.diagnose import WindowsPortOwnerProbe
 
 
@@ -85,10 +85,24 @@ def test_failed_command_does_not_look_like_an_unused_port() -> None:
         WindowsPortOwnerProbe(FailingRunner()).owners_of(53)
 
 
+class _PatientRunner(SubprocessCommandRunner):
+    """Give each real PowerShell call much longer than the agent allows.
+
+    The probe starts several PowerShell processes. On a busy CI runner the first call that loads a
+    network or process provider took more than the agent's 20 seconds (seen in CI). This test checks
+    that the probe parses real output, not how fast the runner is, so it waits longer.
+
+    Owner: SV-Client · Task: T-091
+    """
+
+    def run(self, args: Sequence[str], *, timeout: float = 20.0) -> CommandResult:
+        return super().run(args, timeout=max(timeout, 120.0))
+
+
 @pytest.mark.windows
 @pytest.mark.skipif(sys.platform != "win32", reason="needs the Windows network and process providers")
 def test_real_windows_port_53_owners() -> None:
-    owners = WindowsPortOwnerProbe().owners_of(53)
+    owners = WindowsPortOwnerProbe(_PatientRunner()).owners_of(53)
     assert isinstance(owners, list)
     assert all(isinstance(owner, PortOwner) for owner in owners)
 
