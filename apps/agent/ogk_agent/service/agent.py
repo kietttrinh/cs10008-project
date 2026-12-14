@@ -264,7 +264,14 @@ def build_production_agent(
         early.insert(0, _make_dev_tray(bus, ctx, sessions, platform))
     elif platform == "win32":
         modules += build_tray_modules(
-            bus, ctx, gate, sessions=sessions, status=meter.snapshot, lock_mode=config.lock_mode, server=pipe_server()
+            bus,
+            ctx,
+            gate,
+            sessions=sessions,
+            status=meter.snapshot,
+            today=meter.today_rows,
+            lock_mode=config.lock_mode,
+            server=pipe_server(),
         )
     return Agent(bus, ctx, [*early, *modules, *connected])
 

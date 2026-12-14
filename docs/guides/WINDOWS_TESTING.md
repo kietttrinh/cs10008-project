@@ -480,6 +480,52 @@ Use the VM's local console (not Remote Desktop: the pipe accepts only the consol
 
 Paste back: the test results, the stand-in output and the codes found in `agent.log`. Do not paste account names or session numbers.
 
+### T-090 TodayReport and the per-program ledger
+
+Run these steps at the VM's local console from the repository root. Use a fresh test data folder so earlier use does not affect the totals.
+
+1. Run the unit and wiring tests.
+
+   ```powershell
+   .\.venv\Scripts\python.exe -m pytest packages/ogk_core/tests apps/agent/tests/modules apps/agent/tests/ipc apps/agent/tests/devkit/test_tray_stub.py apps/agent/tests/service/test_connected_wiring.py -q
+   ```
+
+2. Follow T-015 step 2 to copy `game.exe` and start the agent in elevated PowerShell without `--dev-tray`. Use `OGK-t090` in the test data folder name. When signing the policy, give yourself enough quota for the restarts (for example, 15 minutes) and omit `--block-app` so the meter can count time spent using the program.
+
+3. In a normal PowerShell in the child's console session, run the stand-in.
+
+   ```powershell
+   .\.venv\Scripts\python.exe apps\agent\devkit\tray_stub.py --ask-today
+   ```
+
+   Expect `received=today items=<n> seconds=<sum>` immediately after `received=status`. Run `& "$env:PUBLIC\game.exe" -n 60 127.0.0.1` and keep using the PC for about a minute. The stand-in asks again every 30 seconds. Expect the sum of the items' seconds to grow and match the agent's `used_sec` for the same sample. Read the used time from the service's status file in elevated PowerShell. The pipe status and the status file have their own refresh times, so compare samples taken at the same point in the test.
+
+   ```powershell
+   (Get-Content -Raw "$data\status.json" | ConvertFrom-Json).used_sec
+   ```
+
+4. Stop the stand-in with Ctrl+C and start it again with `--ask-today` on the same day. Expect the first report to include the earlier seconds.
+
+5. Stop the agent cleanly with Ctrl+C and restart it with the same `$data`. The stand-in reconnects. Expect the ledger to survive because the agent saves it in `state.json`. Check the file's access rules in elevated PowerShell.
+
+   ```powershell
+   icacls "$data\state.json"
+   ```
+
+   Expect only SYSTEM and Administrators to have read access. If another account or group has read access, record the ACL check as failed without pasting names. Inherited access is a known residual risk until T-060/T-053 harden the data folder.
+
+6. Use the connected-agent setup under **T-014 / T-045 / T-053 connected agent** with a fresh test folder. Start the stand-in with `--ask-today` and build up some usage before the quota expires. Stop the stand-in, wait at least 30 seconds for counting to stop and the agent to save, then take the first sample. At the dev server's `/docs`, send `{"kind":"purge"}` to `POST /dev/commands` with the test admin token and check for `done` in `GET /dev/acks`. Compare the following fields before and after the signed purge. Expect `HasProgramLedger` to change from `True` to `False` and `UsedSeconds` to stay the same. A later tray report can still show aggregate time from the retained counters.
+
+   ```powershell
+   $saved = Get-Content -Raw "$data\state.json" | ConvertFrom-Json
+   [pscustomobject]@{
+       HasProgramLedger = "usage_by_subject" -in $saved.PSObject.Properties.Name
+       UsedSeconds = $saved.used_today_sec
+   }
+   ```
+
+Paste back the test results, the `received=status` and `received=today` lines, the sample used seconds, the ACL pass/fail result, and the purge result. Omit account names, session numbers and program names.
+
 ### Scripted demo scenarios
 
 When testing over Remote Desktop, you can run `demo_run.ps1` in one window and let `apps/agent/devkit/demo_auto.py` drive the verification checks in a second window without manual typing or watching a stopwatch by hand. Every status sample and the final `NAME | PASS/FAIL | detail` table are printed to the console and appended to `%LOCALAPPDATA%\OGK-demo\OGK\auto_report.txt`.

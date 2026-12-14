@@ -22,6 +22,7 @@ from ogk_agent.modules.command_channel import CommandChannel
 from ogk_agent.modules.policy_engine import PolicyEngine
 from ogk_agent.modules.screen_time import ScreenTimeMeter
 from ogk_agent.modules.sync_client import SyncClient
+from ogk_agent.platform.fake.clock import FakeClock
 from ogk_agent.platform.fake.dns_config import FakeDnsConfigurator
 from ogk_agent.platform.fake.secrets import FakeSecretStore
 from ogk_agent.platform.fake.session import FakeSessionInfo
@@ -30,12 +31,15 @@ from ogk_agent.service import agent as agent_module
 from ogk_agent.service.bus_messages import (
     AppBlocked,
     CommandReceived,
+    ForegroundChanged,
     LockRequested,
     PolicyActivated,
     TrayConnected,
     TrayLost,
+    UserInput,
 )
 from ogk_agent.store.outbox import Outbox
+from ogk_agent.store.state_store import StateStore
 from ogk_core.domain.schedule import Schedule
 from ogk_core.protocol.messages import SignedEnvelope
 from structlog.testing import capture_logs
@@ -223,11 +227,11 @@ async def provisioned(
 
 
 @asynccontextmanager
-async def enforcing(rig: Provisioned) -> AsyncIterator[None]:
+async def enforcing(rig: Provisioned, *, budgets: list[dict[str, str | int]] | None = None) -> AsyncIterator[None]:
     """Run the agent with the tray connected, the first policy active and the first sync round done."""
     meter = next(module for module in rig.agent.modules if isinstance(module, ScreenTimeMeter))
     sync = next(module for module in rig.agent.modules if isinstance(module, SyncClient))
-    rig.state.publish_policy(policy_body(rig.child_id, 1))
+    rig.state.publish_policy(policy_body(rig.child_id, 1) | {"budgets": budgets or []})
     async with running(rig.agent):
         await rig.agent.bus.publish(TrayConnected(1))
         await eventually(lambda: meter.snapshot()["policy_version"] == 1)
@@ -264,6 +268,63 @@ async def test_f4_2_signed_purge_empties_the_wired_outbox(production: Path, monk
         assert queued_subjects(production) == []
         assert not rig.state.seen_events
         assert await ack_for(rig.state, purge) == ("done", "")
+
+
+async def test_nt2_purge_clears_ledger_keeps_counters(production: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = StateStore(production / "state.json")
+    clock = FakeClock(datetime.now(UTC))
+    monkeypatch.setattr(agent_module, "SystemClock", lambda: clock)
+    budgets: list[dict[str, str | int]] = [{"category": "games", "minutes": 45}]
+    async with provisioned(production, monkeypatch, loopback=False) as rig, enforcing(rig, budgets=budgets):
+        channel = next(module for module in rig.agent.modules if isinstance(module, CommandChannel))
+        meter = next(module for module in rig.agent.modules if isinstance(module, ScreenTimeMeter))
+        await rig.agent.bus.publish(ForegroundChanged("game.exe", "games"))
+        for _ in range(6):
+            await rig.agent.bus.publish(UserInput(0))
+            clock.advance(5)
+            await meter.tick_once()
+        before = store.load().state
+        assert before is not None
+        assert before.usage_by_subject == {"games": {"game.exe": 30}}
+        assert any(row.subject == "game.exe" for row in meter.today_rows())
+        await rig.agent.bus.publish(AppBlocked("game.exe", "games", "app_blocked", "Parent"))
+        assert queued_subjects(production) == ["game.exe"]
+
+        purge = rig.state.issue_command(rig.device_id, "purge", None)
+        await channel.handle_envelope(purge)
+        assert await ack_for(rig.state, purge) == ("done", "")
+        assert queued_subjects(production) == []
+        saved = store.load().state
+        assert saved is not None
+        assert saved.usage_by_subject == {}
+        assert saved.used_today_sec == meter.snapshot()["used_sec"] == 30
+        assert saved.budgets_used == meter.budget_usage() == {"games": 30}
+        assert all(row.subject != "game.exe" for row in meter.today_rows())
+        assert str(purge.body["cmd_id"]) in (production / "seen_commands.json").read_text(encoding="utf-8")
+
+
+async def test_nt2_purge_is_not_acknowledged_when_the_ledger_cannot_be_saved(
+    production: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If the cleared ledger cannot reach the disk the parent must be told the purge did not finish."""
+    clock = FakeClock(datetime.now(UTC))
+    monkeypatch.setattr(agent_module, "SystemClock", lambda: clock)
+    async with provisioned(production, monkeypatch, loopback=False) as rig, enforcing(rig):
+        channel = next(module for module in rig.agent.modules if isinstance(module, CommandChannel))
+        meter = next(module for module in rig.agent.modules if isinstance(module, ScreenTimeMeter))
+        await rig.agent.bus.publish(ForegroundChanged("game.exe", "games"))
+        await rig.agent.bus.publish(UserInput(0))
+        clock.advance(5)
+        await meter.tick_once()
+
+        def refuse(_store: StateStore, _state: object) -> None:
+            raise OSError("simulated: disk full")
+
+        purge = rig.state.issue_command(rig.device_id, "purge", None)
+        with monkeypatch.context() as patch:
+            patch.setattr(StateStore, "save", refuse)
+            await channel.handle_envelope(purge)
+        assert await ack_for(rig.state, purge) == ("rejected", "execution_failed")
 
 
 async def test_f4_2_heartbeat_command_is_executed_by_the_wired_agent(
