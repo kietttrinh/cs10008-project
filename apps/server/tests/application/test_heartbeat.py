@@ -104,7 +104,12 @@ async def test_f4_6_heartbeat_without_policy_reports_version_0(record: RecordHea
 async def test_f4_6_heartbeat_leaves_the_agent_jitter_alone(record: RecordHeartbeat, family: Family) -> None:
     """Only ``next_heartbeat_sec`` is unset, so ``exclude_unset`` keeps it, and only it, off the wire."""
     response = await record(_device(family), _heartbeat(family))
-    assert set(response.model_dump(exclude_unset=True)) == {"server_time", "latest_policy_version", "pending_commands"}
+    assert set(response.model_dump(exclude_unset=True)) == {
+        "server_time",
+        "latest_policy_version",
+        "pending_commands",
+        "contract",
+    }
 
 
 async def test_f4_6_server_time_is_taken_after_the_commit(

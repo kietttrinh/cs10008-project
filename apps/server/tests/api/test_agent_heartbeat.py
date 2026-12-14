@@ -84,6 +84,7 @@ async def test_f4_6_heartbeat_200(
         "server_time": response.json()["server_time"],
         "latest_policy_version": 3,
         "pending_commands": [],
+        "contract": 2,  # every response carries it (T-084 §3.2); an older agent ignores it
     }  # no next_heartbeat_sec: the agent keeps its own 55 ± 5 s jitter
     row = await _row(db, family.device_id)
     assert (row.last_policy_version, row.agent_version, row.last_flags) == (1, "0.3.1", ["tray_unavailable"])
@@ -278,12 +279,12 @@ async def test_f4_6_heartbeat_logs_ids_only(
 async def test_f4_6_single_profile_heartbeat_over_http_has_no_map(
     app: FastAPI, call: Call, family: Family, add_policy: AddPolicy
 ) -> None:
-    """The body the agent on main sends gets today's three keys, nothing else on the wire."""
+    """The body the agent on main sends gets today's three keys plus ``contract``, which it ignores; no map."""
     await add_policy(family.child_id, 2)
     sent = json.loads(CLIENT_FIXTURE.read_text(encoding="utf-8")) | {"device_id": str(family.device_id)}
     response = await call("POST", "/api/v1/heartbeat", json=sent, headers=_bearer(app, family.device_id))
     assert response.status_code == 200, response.text
-    assert set(response.json()) == {"server_time", "latest_policy_version", "pending_commands"}
+    assert set(response.json()) == {"server_time", "latest_policy_version", "pending_commands", "contract"}
     assert response.json()["latest_policy_version"] == 2
 
 

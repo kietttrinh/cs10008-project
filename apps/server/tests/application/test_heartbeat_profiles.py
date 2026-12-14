@@ -1,5 +1,8 @@
 """RecordHeartbeat with several profiles and idle devices (spec T-012 revision 2, T-084 §3.2, §3.10).
 
+No heartbeat revokes a device: the empty map is only a hint (T-084 §3.10, D10.2 second revision);
+the revocation once every signed ``deprovision`` is done comes with ``device_removal`` in T-094.
+
 Until T-094 the real bindings are the single-child shim, so these tests drive the use case with a
 fake ``ProfileBindings`` that returns 0, 1 or 3 children.
 
@@ -12,7 +15,7 @@ import uuid
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from ogk_core.protocol.messages import Heartbeat
+from ogk_core.protocol.messages import CONTRACT_VERSION, Heartbeat
 from ogk_server.application.heartbeat import RecordHeartbeat
 from ogk_server.application.ports import DeviceRecord
 from ogk_server.infra.clock import FixedClock
@@ -86,7 +89,12 @@ async def test_f4_6_single_profile_heartbeat_unchanged(
     await add_policy(family.child_id, 4)
     response = await _use_case(db, clock, family.child_id)(_device(family), _heartbeat(family))
     assert response.latest_policy_version == 4
-    assert set(response.model_dump(exclude_unset=True)) == {"server_time", "latest_policy_version", "pending_commands"}
+    assert set(response.model_dump(exclude_unset=True)) == {
+        "server_time",
+        "latest_policy_version",
+        "pending_commands",
+        "contract",
+    }
 
 
 # --- the map ------------------------------------------------------------------------------------
@@ -167,48 +175,41 @@ async def test_f4_6_idle_device_gets_empty_map(db: Database, clock: FixedClock, 
     assert "latest_policy_versions" in response.model_fields_set
     async with db.sessions() as session:
         assert (await session.get_one(Device, own.device_id)).last_seen is not None
-    assert await _status(db, own.device_id) == "active"  # no acknowledgement yet
+    assert await _status(db, own.device_id) == "active"
 
 
-async def test_f4_6_deprovision_ack_revokes(db: Database, clock: FixedClock, seed: Seed) -> None:
+async def test_f4_6_empty_map_from_idle_device_revokes_nothing(db: Database, clock: FixedClock, seed: Seed) -> None:
+    """An empty map is only a hint, never an acknowledgement (T-084 §3.10): the device stays active.
+
+    A device leaves the idle state only once every signed ``deprovision`` reports ``done`` (T-094).
+    """
     own = await seed()
-    response = await _use_case(db, clock)(_device(own), _heartbeat(own, policy_versions={}))
-    assert response.latest_policy_versions == {}
-    assert await _status(db, own.device_id) == "revoked"
-    (row,) = await _audits(db, DEPROVISIONED)
-    assert (row.actor_role, row.actor_id, row.ip) == ("system", None, None)
-    assert row.target == f"device:{own.device_id}" and (row.old_value, row.new_value) == (None, None)
+    use_case = _use_case(db, clock)
+    for _ in range(2):
+        response = await use_case(_device(own), _heartbeat(own, policy_versions={}))
+        assert response.latest_policy_versions == {} and response.pending_commands == []
+    assert await _status(db, own.device_id) == "active"
+    assert await _audits(db, DEPROVISIONED) == []
 
 
-async def test_f4_6_empty_map_from_bound_device_is_not_an_ack(
+async def test_f4_6_bound_or_idle_device_is_never_revoked_by_a_heartbeat(
     db: Database, clock: FixedClock, trio: tuple[Family, Family, Family, Family]
 ) -> None:
-    """A bound device with no policy yet also sends ``{}``: it must not be revoked."""
+    """With or without a binding, an absent, empty or stale map: no heartbeat revokes a device."""
     own, a, *_ = trio
-    await _use_case(db, clock, a.child_id)(_device(own), _heartbeat(own, policy_versions={}))
+    for children in ((a.child_id,), ()):
+        use_case = _use_case(db, clock, *children)
+        for versions in (None, {}, {uuid.uuid4(): 3}):
+            await use_case(_device(own), _heartbeat(own, policy_versions=versions))
     assert await _status(db, own.device_id) == "active"
     assert await _audits(db, DEPROVISIONED) == []
 
 
-async def test_f4_6_idle_device_without_or_with_a_stale_map_is_not_revoked(
-    db: Database, clock: FixedClock, seed: Seed
+async def test_f4_6_every_response_carries_the_contract_marker(
+    db: Database, clock: FixedClock, trio: tuple[Family, Family, Family, Family]
 ) -> None:
-    """Only a present, empty map acknowledges the clean-up; an absent one or one still naming a child does not."""
-    own = await seed()
-    use_case = _use_case(db, clock)
-    await use_case(_device(own), _heartbeat(own))
-    await use_case(_device(own), _heartbeat(own, policy_versions={uuid.uuid4(): 3}))
-    assert await _status(db, own.device_id) == "active"
-    assert await _audits(db, DEPROVISIONED) == []
-
-
-async def test_f4_6_deprovision_ack_audits_once(db: Database, clock: FixedClock, seed: Seed) -> None:
-    """A second acknowledgement finds the device already revoked: it is refused, nothing more is audited."""
-    from ogk_server.application.heartbeat import DeviceNotActive
-
-    own = await seed()
-    use_case = _use_case(db, clock)
-    await use_case(_device(own), _heartbeat(own, policy_versions={}))
-    with pytest.raises(DeviceNotActive):
-        await use_case(_device(own), _heartbeat(own, policy_versions={}))
-    assert len(await _audits(db, DEPROVISIONED)) == 1
+    """Single profile, map and idle alike (T-084 §3.2); set explicitly, so ``exclude_unset`` keeps it."""
+    own, a, b, _ = trio
+    for children, versions in (((a.child_id,), None), ((a.child_id, b.child_id), {}), ((), {})):
+        response = await _use_case(db, clock, *children)(_device(own), _heartbeat(own, policy_versions=versions))
+        assert response.model_dump(exclude_unset=True)["contract"] == CONTRACT_VERSION
