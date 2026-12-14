@@ -1,6 +1,6 @@
 """How the production agent wires the pipe, the bridge and the lock screen (T-015).
 
-Owner: SV-Client · Task: T-015
+Owner: SV-Client · Task: T-090
 """
 
 from __future__ import annotations
@@ -99,9 +99,11 @@ async def test_nt1_the_wired_bridge_reports_the_meter_status() -> None:
     bridge = module_of(agent, TrayBridge)
     await bridge.start()
     try:
-        status = await (await connect(server)).next_message()
+        client = await connect(server)
+        status = await client.next_message()
         assert isinstance(status, ipc.StatusUpdate)
         assert (status.phase, status.policy_version) == ("IDLE", 0)
+        assert await client.next_message() == ipc.TodayReport(items=[])
     finally:
         await bridge.stop()
 
@@ -120,9 +122,10 @@ async def test_f1_1_each_lock_mode_sends_its_own_message_only(
         await module.start()
     try:
         client = await connect(server)
-        first = [await client.next_message()]
         if mode == "overlay":
-            first.append(await client.next_message())  # the defensive clear and the status
+            assert await client.next_message() == ipc.ClearLockScreen(generation=0)
+        assert isinstance(await client.next_message(), ipc.StatusUpdate)
+        assert await client.next_message() == ipc.TodayReport(items=[])
         await agent.bus.publish(LockRequested("quota_exhausted", "Parent"))
         assert isinstance(await client.next_message(), expected)
         assert client.delivered.empty()

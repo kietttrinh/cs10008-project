@@ -366,3 +366,117 @@ def test_state_drops_an_out_of_range_schedule_override(tmp_path: Path, raw: obje
     assert loaded.state is not None and not loaded.corrupt
     assert loaded.clamped is (raw != 14400)  # the largest legal grant is not a tamper sign
     assert loaded.state.schedule_override_sec == expected
+
+
+# ---------------------------------------------------------------- per-program ledger (T-090)
+
+
+def _write_wire(path: Path, **extra: object) -> None:
+    path.write_text(json.dumps({**WIRE_STATE, **extra}), encoding="utf-8")
+
+
+def test_f1_3_old_state_file_loads_without_ledger(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    _write_wire(path)  # the current format, without the new field
+
+    loaded = StateStore(path).load()
+
+    assert loaded.corrupt is False and loaded.clamped is False
+    assert loaded.state is not None and loaded.state.usage_by_subject == {}
+    assert loaded.state.used_today_sec == 120
+
+
+def test_f3_3_ledger_round_trip_and_file_shape(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    store = StateStore(path)
+    state = replace(STATE, usage_by_subject={"games": {"minecraft.exe": 12.5}, "": {"unknown": 3.0}})
+
+    store.save(state)
+
+    assert json.loads(path.read_bytes())["usage_by_subject"] == state.usage_by_subject
+    assert store.load() == LoadedState(state, corrupt=False, clamped=False)
+
+
+def test_f3_3_empty_ledger_is_not_written(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    StateStore(path).save(STATE)
+    assert "usage_by_subject" not in json.loads(path.read_bytes())
+
+
+def test_f3_3_full_ledger_stays_under_64_kib(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    ledger = {"games": {f"{i:03}" + "s" * 250: 86_399.123 for i in range(100)}}
+    StateStore(path).save(replace(STATE, usage_by_subject=ledger))
+
+    assert path.stat().st_size < 64 * 1024
+    loaded = StateStore(path).load()
+    assert loaded.state is not None
+    assert (
+        sum(len(v) for v in loaded.state.usage_by_subject.values()) == 81
+    )  # 80 programs + the "other" key of their category
+
+
+MALFORMED_LEDGERS = [
+    {"games": {"a.exe": -5, "b.exe": 10**30, "c.exe": 1e999}},
+    {1: {"a.exe": 1}},
+    {"games": {1: 1, None: 2}},
+    ["not", "a", "dict"],
+    "text",
+    5,
+    {"games": ["a.exe"]},
+    {"Bad Category!": {"a.exe": 1}},
+    {"games": {"café.exe": 1, "a/b.exe": 2, "x" * 300: 3}},
+]
+
+
+@pytest.mark.parametrize("ledger", MALFORMED_LEDGERS)
+def test_f3_3_malformed_ledger_never_marks_state_corrupt(tmp_path: Path, ledger: object) -> None:
+    path = tmp_path / "state.json"
+    # Huge floats such as 1e999 are written as Infinity by json.dumps, which the loader must survive too.
+    _write_wire(path, usage_by_subject=ledger, parent_lock_by="Mum", budgets_used={"games": 42})
+
+    loaded = StateStore(path).load()
+
+    assert loaded.corrupt is False and loaded.clamped is False
+    assert loaded.state is not None
+    assert loaded.state.used_today_sec == 120
+    assert loaded.state.parent_lock_by == "Mum"
+    assert loaded.state.budgets_used == {"games": 42}
+    assert all(
+        0 <= seconds <= 86_400 for subjects in loaded.state.usage_by_subject.values() for seconds in subjects.values()
+    )
+
+
+def test_f3_3_malformed_ledger_blobs_inside_the_file_limit(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    blob = {"games": {f"p{i}.exe": 1 for i in range(15_000)}}  # about 240 KB, still below the 256 KiB limit
+    _write_wire(path, usage_by_subject=blob, parent_lock_by="Mum")
+    assert 200_000 < path.stat().st_size < MAX_FILE_BYTES
+
+    loaded = StateStore(path).load()
+
+    assert loaded.corrupt is False and loaded.clamped is False
+    assert loaded.state is not None and loaded.state.parent_lock_by == "Mum"
+    assert sum(len(v) for v in loaded.state.usage_by_subject.values()) <= 100
+
+    nested = "[" * 2_000 + "]" * 2_000  # deep, but a depth the JSON parser itself accepts
+    path.write_text(
+        json.dumps(WIRE_STATE)[:-1] + ', "parent_lock_by": "Mum", "usage_by_subject": {"games": ' + nested + "}}",
+        encoding="utf-8",
+    )
+    loaded = StateStore(path).load()
+    assert loaded.corrupt is False and loaded.clamped is False
+    assert loaded.state is not None and loaded.state.parent_lock_by == "Mum"
+    assert loaded.state.usage_by_subject == {}
+
+
+def test_f3_3_in_memory_store_copies_the_ledger_deeply() -> None:
+    store = InMemoryStateStore()
+    ledger = {"games": {"a.exe": 1.0}}
+    store.save(replace(STATE, usage_by_subject=ledger))
+    ledger["games"]["a.exe"] = 99.0
+    loaded = store.load().state
+    assert loaded is not None and loaded.usage_by_subject == {"games": {"a.exe": 1.0}}
+    loaded.usage_by_subject["games"]["a.exe"] = 5.0
+    again = store.load().state
+    assert again is not None and again.usage_by_subject == {"games": {"a.exe": 1.0}}

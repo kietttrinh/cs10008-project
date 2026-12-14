@@ -89,6 +89,7 @@ class Overlay:
             server=self.server,
             sessions=self.sessions,
             status=lambda: {},
+            today=lambda: [],
             send_lock_now=False,
             timings=BridgeTimings(hello_sec=60.0, tick_sec=3600.0),
         )
@@ -124,6 +125,7 @@ async def overlay(tmp_path: Path) -> AsyncIterator[Overlay]:
 async def test_f1_1_lock_is_shown_acknowledged_and_cleared_over_the_pipe(overlay: Overlay) -> None:
     client = await overlay.tray()
     assert await client.next_message() == ipc.ClearLockScreen(generation=0)  # leftovers are dismissed
+    assert await client.next_message() == ipc.TodayReport(items=[])
     await overlay.bus.publish(LockRequested("quota_exhausted", "Parent"))
     shown = await client.next_message()
     assert isinstance(shown, ipc.ShowLockScreen)
@@ -158,13 +160,15 @@ async def test_nt1_logoff_does_not_relaunch_the_tray_in_the_ended_session(overla
 
 async def test_nt1_a_lost_tray_is_relaunched_and_the_lock_returns(overlay: Overlay) -> None:
     client = await overlay.tray()
-    await client.next_message()
+    assert await client.next_message() == ipc.ClearLockScreen(generation=0)
+    assert await client.next_message() == ipc.TodayReport(items=[])
     await overlay.bus.publish(LockRequested("parent_lock", "Parent"))
-    await client.next_message()
+    assert isinstance(await client.next_message(), ipc.ShowLockScreen)
     client.client_close()
     await until(lambda: overlay.launcher.launched_sessions == [CHILD])
     replacement = await overlay.tray()
     assert await replacement.next_message() == ipc.ClearLockScreen(generation=1)  # nothing is replayed
+    assert await replacement.next_message() == ipc.TodayReport(items=[])
     await overlay.bus.publish(LockRequested("parent_lock", "Parent"))  # the meter asks again
     shown = await replacement.next_message()
     assert isinstance(shown, ipc.ShowLockScreen)
