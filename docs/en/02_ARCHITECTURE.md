@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: 336764d35fd14748e5988c6c09f6d3d4075eddcd8ab976af896fd4dd5557b617 — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: c63473a2a898466989a1f07b63ec027985dba8bd90fb237f2410be79106e3dfd — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -321,7 +321,16 @@ class SystemDnsConfigurator(Protocol):
 
 
 class SecretStore(Protocol):  # DPAPI (agent) / env (server)
-    def get(self, key: str) -> bytes: ...
+    def load(self, name: str) -> bytes | None: ...  # None when nothing is stored
+    def save(self, name: str, value: bytes) -> None: ...  # replaces the old value in one atomic step
+    def delete(self, name: str) -> None: ...  # deleting a missing value is not an error
+
+
+# The DPAPI adapter wraps its failures in SecretStoreError(code), defined next to the port in
+# platform/ports.py so that store/ and modules/ can catch it without importing platform/windows/. The code
+# is fixed text and never holds a secret value or a path. SyncClient turns it into the health code
+# `sync_secret_unavailable`. Other adapters need not use it: an invalid name raises ValueError, and the
+# development file store (devkit, never packaged) lets an OSError through, which sync reports as offline.
 ```
 
 `SessionInfo` (`platform/session_signals.py`, Windows adapter `WtsSessionInfo`, fake in `platform/fake/`) is the port the gate and the profile resolver read. T-084 extends it instead of adding a parallel port: `active_console_sid()` (`WTSGetActiveConsoleSessionId` → `WTSQueryUserToken` → `GetTokenInformation(TokenUser)`; the result is a SID string, or "unresolved" for no console session `0xFFFFFFFF`, a failed lookup, or a session in transition; the adapter never reads `profiles.json` — the pure-Python `ProfileResolver` turns a SID into a mapped child or a "confirmed unmapped" account) and `user_session_count()` (to log the non-personal warning `concurrent_user_sessions_detected`).
@@ -491,6 +500,12 @@ Prefix `/api/v1`. Errors follow **RFC 9457 Problem Details** (`application/probl
 |--------|------|--------|-------|--------|
 | POST | `/auth/login` | Parent | Log in (+TOTP) → set session cookie | 200 / 401 / 423 (locked) / 429 |
 | POST | `/auth/logout` | Parent | Destroy the session server-side | 204 |
+| GET | `/register`, `/complete-signup` (web pages, no `/api/v1` prefix) | Anonymous | Email page (with a hidden trap field) and the page to choose the display name and password; set the pre-session CSRF cookie `__Host-ogk_pre`. The signup token is after `#` in the link, so it is never sent to the server (T-085) | 200 / 404 (registration closed or SMTP not configured) |
+| POST | `/auth/register` | Anonymous + pre-session CSRF | `{email, locale?, homepage}` → the answer is always the same and touches no database; the lookup and the mail run in the background: if the email has no account, no live link and the quotas allow it (3 mails per address, 50 mails per day), mails a single-use link valid 15 minutes. A filled `homepage` trap field, or a submit less than 2 s after the page was served, is dropped silently (T-085) | 202 / 403 / 404 (closed) / 422 / 429 (10/hour/IP) |
+| POST | `/auth/register/confirm` | Anonymous + pre-session CSRF | `{token, password, account_name}` → creates the parent account from the proven email, new session cookie (T-085) | 201 / 400 `signup_link_invalid` / 403 / 404 / 422 / 429 (10/min/IP) |
+| GET | `/forgot-password`, `/reset-password` (web pages) | Anonymous | Email page and new-password page; set the pre-session CSRF cookie. The token is after `#` in the link, so it is never sent to the server (T-085) | 200 / 404 (SMTP not configured) |
+| POST | `/auth/password-reset/request` | Anonymous + pre-session CSRF | `{email, homepage}` → the answer is always the same and touches no database; the account lookup and the mail run in the background: if an account exists, has no live link and the quotas allow it (20 mails per account, 100 mails per day), mails a single-use link valid 5 minutes; same trap field and time trap as the registration page (T-085) | 202 / 403 / 404 / 422 / 429 (5/min/IP) |
+| POST | `/auth/password-reset/confirm` | Anonymous + pre-session CSRF | `{token, new_password}` → replaces the password hash, clears only the password lockout (TOTP is kept), destroys every session and every unused pairing code of the account, keeps the device tokens (T-085) | 200 / 400 `reset_link_invalid` (also for a malformed token) / 403 / 404 / 422 / 429 (10/min/IP) |
 | POST | `/enroll-codes` | Parent | Create an 8-character code (Crockford Base32), valid 10 minutes | 201 |
 | POST | `/enroll` | Agent | Exchange the code for `device_id` + tokens + the policy-signing public key (`server_pubkey`, `kid`) + `server_time`; creates the device (owner = the code's parent) and its first `device_profile` | 201 / 404 (unknown code) / 409 (already used) / 410 (expired) / 422 / 429 (5/min/IP, `Retry-After`) |
 | POST | `/children` | Parent + CSRF | Create a child profile `{display_name, birth_year}` → `child_id`, age preset and a signed policy v1; `parent_id` comes from the session (T-084, with T-050) | 201 / 422 |
@@ -688,7 +703,7 @@ The installer sets `HideFastUserSwitching=1` (disclosed, previous value restored
 
 ## 9. Configuration, logging and observability
 
-- **Configuration:** the agent reads `config.toml` with the standard-library `tomllib` and has no environment override, because a SYSTEM service has no safe environment path. The server uses `pydantic-settings`, sources: environment variables > `config.toml`. Server secrets only via files with mode 600, never committed: **two separate Ed25519 keys** — `OGK_TOKEN_KEY_FILE` + `OGK_TOKEN_KID` (signs access tokens, server-only) and `OGK_POLICY_KEY_FILE` + `OGK_POLICY_KID` (signs policies/commands, its public key is pinned by agents) — the server refuses to start if both are the same key or share a `kid`; plus `OGK_DATA_KEY` (AES-GCM, T-051).
+- **Configuration:** the agent reads `config.toml` with the standard-library `tomllib` and has no environment override, because a SYSTEM service has no safe environment path. The server uses `pydantic-settings`, sources: environment variables > `config.toml`. Server secrets only via files with mode 600, never committed: **two separate Ed25519 keys** — `OGK_TOKEN_KEY_FILE` + `OGK_TOKEN_KID` (signs access tokens, server-only) and `OGK_POLICY_KEY_FILE` + `OGK_POLICY_KID` (signs policies/commands, its public key is pinned by agents) — the server refuses to start if both are the same key or share a `kid`; plus `OGK_DATA_KEY` (AES-GCM, T-051). Parent self-registration is controlled by `OGK_REGISTRATION` (`open` by default, or `closed`; T-085) and needs SMTP, because the email is proven first; the per-IP limit on signup requests is `OGK_SIGNUP_PER_IP_HOUR` (default 10 per hour); the server-wide mail quotas are `OGK_MAIL_QUOTA_SIGNUP_DAY` (50) and `OGK_MAIL_QUOTA_RESET_DAY` (100). Signup and password-reset mail use `OGK_SMTP_HOST`, `OGK_SMTP_PORT`, `OGK_SMTP_SECURITY` (`starttls`/`tls`; `none` only when `OGK_SMTP_HOST` is a literal loopback IP address, not a host name such as `localhost`), `OGK_SMTP_USERNAME`, `OGK_SMTP_PASSWORD_FILE` (mode 600), `OGK_SMTP_FROM`, `OGK_PUBLIC_ORIGIN` to build links and check `Origin` (a canonical HTTPS origin, validated at startup), `OGK_OPERATOR_CONTACT` (the operator's contact, printed in the "password changed" mail) and `OGK_MAIL_TIMEZONE` (time zone of times in mails, default `Asia/Ho_Chi_Minh`); without `OGK_SMTP_HOST` the forgot-password feature is off and registration is closed (T-085). The demo uses Gmail SMTP (`smtp.gmail.com:587`, `starttls`, an App Password of the team's dedicated account), the only third-party exception (`PRIVACY.md`); the fallback is a local sink on `127.0.0.1`.
 - **Logging:** structlog JSON; a `redact_pii` processor removes every key outside the allowlist; agent logs in `C:\ProgramData\OGK\logs` (rotating 5 × 2 MB). The agent's `drop_private_keys` processor keeps only keys of a fixed allowlist (`ALLOWED_KEYS` in `service/logging_setup.py`); a test fails if a log call uses a key outside the list.
 - **Metrics:** `/metrics` endpoint (Prometheus text, localhost only) — number of WS connections, command latency, average outbox size.
 - **Health:** `/healthz` (alive), `/readyz` (signing keys loaded, the DB answers and its schema is at the Alembic head the code expects — 503 until `alembic upgrade head` has run).

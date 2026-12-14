@@ -1,4 +1,4 @@
-<!-- source: docs/01_PDD.md sha256: dbead1e8aab6f9d8bcb56d16161254f6561834550f0327b39a157863bc814722 — update this file whenever the source changes -->
+<!-- source: docs/01_PDD.md sha256: 8a0dfb97ccf71828afad33f9edc364a5951619d69b1f30bc530a3d1429932b85 — update this file whenever the source changes -->
 # 01 — Product Design Document (PDD)
 
 **Product:** OGK (Oversight-Guided Kids) — an application that helps manage children's computer use
@@ -38,7 +38,7 @@ Parents need a tool that helps their children use the computer within limits (ti
 
 - Do not read the content of messages, emails, documents; no screenshots; no keystroke logging; do not store full URLs or window titles.
 - Do not hide processes/services, no rootkits, no malware-style uninstall protection.
-- Do not send data to third parties (no analytics, no cloud crash reporter).
+- Do not send data to third parties (no analytics, no cloud crash reporter). Only exception (decided by the whole team on 2026-12-13): in the demo, the parent's signup and password-reset mails are sent through Gmail SMTP; the reason and the data are in `PRIVACY.md`. Children's data is never in these mails.
 - No macOS/Android/iOS support within the project scope.
 - Do not decrypt HTTPS (no MITM proxy) — filtering at the DNS layer is enough for the goals and respects privacy.
 - Do not test on real children or other people's machines without consent; do not use real adult domains in test data.
@@ -50,7 +50,7 @@ Parents need a tool that helps their children use the computer within limits (ti
 | **Parent – Ms. Lan, 38** | Busy, not tech-savvy | 5-minute setup, view reports on her phone, approve "more time" with one tap | Android phone, Chrome browser |
 | **Child – An, 9** | 4th grader, uses the computer for online learning and games | Knows how many minutes are left, understands why something was blocked, asks for more time while doing homework | Windows 11 laptop, Standard account |
 | **Child – Minh, 13** | Computer-savvy, tries to get around the rules | Wants to be respected, has the right to dispute a "wrong block" | Windows 10 PC |
-| **Admin – Mr. Hùng** | Administers the lab/school server | Install the server, back up, view the audit log, revoke devices | Linux VPS |
+| **Admin – Mr. Hùng** | Administers the lab/school server | Install the server, back up, view the audit log, revoke devices (through the server CLI; no dashboard account) | Linux VPS |
 
 ## 4. Mandatory design principles (NT1–NT6) → How they show up in the product
 
@@ -136,12 +136,12 @@ Details in [`04_SECURITY_CIA.md`](04_SECURITY_CIA.md). Summary of minimum requir
 
 | Area | Requirement |
 |----------|---------|
-| Parent authentication | Argon2id; password ≥ 10 characters; 15-minute lockout after 5 failures; per-IP rate limit; TOTP (bonus) |
+| Parent authentication | Self-registration with email + password, after the email is proven through an emailed link (15 minutes, single use; open; the organization running the server can close it; needs SMTP; T-085); password reset through an emailed link (5 minutes, single use; T-085); Argon2id; password ≥ 10 characters; 15-minute lockout after 5 failures; per-IP rate limit; TOTP (bonus) |
 | Session | Cookie `HttpOnly; Secure; SameSite=Lax`; 12 h lifetime; logout destroys the session server-side; CSRF for every write request |
 | Transport | TLS 1.2+ (1.3 recommended); the agent **pins the server's SPKI**, mismatch → reject |
 | Device identity | 15-minute access token + rotating refresh token; bound to `device_id`; revocation list |
 | Storage | AES-GCM for sensitive fields; keys from environment variables (server) / DPAPI (agent); hash device secrets |
-| Authorization | `parent`, `child-view`, `admin`; ownership checked **at the query layer** (anti-IDOR) |
+| Authorization | `parent`, `child-view`; ownership checked **at the query layer** (anti-IDOR). No admin account: the operator uses a server CLI run as the `ogk` system user through `sudo`, and the application gives the operator no children's data (T-085) |
 | Local privileges | Child uses a Standard account; `C:\ProgramData\OGK` ACL allows only SYSTEM + Administrators to write |
 | Anti-abuse | No hidden mode; no icon → the agent stops enforcing on its own |
 
@@ -157,6 +157,7 @@ sequenceDiagram
     participant S as Server
     participant A as Agent (child's PC)
     actor C as Child
+    P->>D: First time: enter the email, open the link in the mail (15 minutes), choose the name the child sees and a password — T-085
     P->>D: Log in, "Add a device for An"
     D->>S: POST /api/v1/enroll-codes {child_id}
     S-->>D: code = "K7QM-2XPA" (valid 10 minutes, single use)
@@ -210,7 +211,7 @@ Argument for the oral defense: *Full fail-open* turns "unplug the network cable"
 
 1. Reading the content of messages, emails, documents.
 2. Hiding processes, hiding services, rootkits, malware-style uninstall protection.
-3. Sending data to third-party services.
+3. Sending data to third-party services. Only exception: the signup and password-reset mails of the demo through Gmail SMTP (`PRIVACY.md`).
 4. Testing on real children or other people's machines without consent.
 5. Using real adult-content domains in the test set (use `*.example`, `*.test`, `*.invalid` per RFC 2606/6761, or a domain the team registers itself).
 
