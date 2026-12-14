@@ -5,7 +5,7 @@ the first frame must be a `Hello` that names that same session; only then does t
 the gate. Afterwards every frame is checked against the whitelist and anything else is
 dropped with a code. The content of a bad frame is never logged.
 
-Owner: SV-Client · Task: T-015
+Owner: SV-Client · Task: T-015, T-090
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ import asyncio
 from collections.abc import Callable
 
 import structlog
+from ogk_core.domain.clock import Clock
 from ogk_core.protocol import ipc
 
 from ogk_agent.ipc.pipe_server import FrameEnd
@@ -30,7 +31,7 @@ _MAX_DROP_LOGS = 10  # a client that sends rubbish in a loop must not fill the d
 class TrayConversation:
     """Serve one connection from the first byte until it closes.
 
-    Owner: SV-Client · Task: T-015
+    Owner: SV-Client · Task: T-015, T-090
     """
 
     def __init__(
@@ -41,12 +42,19 @@ class TrayConversation:
         *,
         hello_timeout_sec: float,
         on_adopted: Callable[[], None],
+        answer_today: Callable[[Callable[[ipc.TodayReport], bool]], bool],
+        query_min_interval_sec: float,
+        clock: Clock,
     ) -> None:
         self._bus = bus
         self._presence = presence
         self._link = link
         self._hello_timeout = hello_timeout_sec
         self._on_adopted = on_adopted
+        self._answer_today = answer_today
+        self._query_min_interval = query_min_interval_sec
+        self._clock = clock
+        self._replied_at: float | None = None
         self._drops = 0
 
     async def run(self) -> None:
@@ -98,13 +106,25 @@ class TrayConversation:
     async def _dispatch(self, frame: bytes) -> None:
         message = parse_tray(frame)
         if isinstance(message, ipc.QueryView):
-            return  # The protocol accepts view queries, but the service has no view handlers yet.
+            if message.view == "today":
+                self._reply_today()
+            return
         session_id = self._link.session_id
         event = None if message is None or session_id is None else bus_event(message, session_id)
         if event is None:
             self._note_drop()
             return
         await self._bus.publish(event)
+
+    def _reply_today(self) -> None:
+        now = self._clock.monotonic()  # the injected clock, so tests move time without touching the event loop
+        if self._replied_at is not None and now - self._replied_at < self._query_min_interval:
+            return
+        # Every attempt counts, even a failed one: a tray that keeps asking must not make the service rebuild
+        # (and log) the report each time.
+        self._replied_at = now
+        # A reply belongs to this connection and must never be sent to a later owner.
+        self._answer_today(self._link.offer)
 
     @staticmethod
     def _decode(frame: bytes | FrameEnd) -> ipc.TrayToService | None:

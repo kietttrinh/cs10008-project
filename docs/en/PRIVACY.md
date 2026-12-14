@@ -1,5 +1,4 @@
-<!-- source: PRIVACY.md sha256: 0200cb593390274f8cede282c2c05bae9fb0e526e694021107abe06dcd742b3f — update this file whenever the source changes -->
-<!-- source: PRIVACY.md sha256: f7e2fcafc88768c763966a8d822e7648c52560dff673abfce09d0420105f0600 — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: 93ea8af4c8cba95178561e683b93e0f048322ace84cc86aa18eaf70ecc1a982a — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
@@ -95,6 +94,7 @@ IPC `PolicyChanges` and the child view of the audit page show only signed policy
 | Latest signed policy of **each child** bound to this PC (`policies\<child_id>.json`) and its anti-rollback floor (`<child_id>.floor`) | Keep working while offline; several children can use the PC, each with their own rules | Until a new policy arrives; removed for a child when the child is unbound or the PC is uninstalled |
 | *(T-084)* Account-to-child mapping (`profiles.json`: Windows account SID → `child_id`) | Know which child's rules apply when a Windows account is at the keyboard. **Never sent to the server, never written to any log, readable only by SYSTEM and Administrators**; the account name is not stored at all | Removed when the profile is unbound or at uninstall |
 | *(T-084)* Counters per child (`state.json`: day, used seconds, category budgets, and the other fields the agent already keeps there — trusted-time anchor, warning state, extra minutes, the name of the parent who locked, schedule override) | Keep the daily quota correct across reboots and when children switch accounts. A `purge` does not reset them (that would grant free time) | Until the child is unbound or the PC is uninstalled |
+| Per-program usage ledger for today (`state.json`), with the executable file name, category code and seconds used today, up to 100 entries | Shown to the child in the tray (“What I used today”). Until the account-to-child mapping exists (T-084), whichever Windows account is at the console can see it, so the PC should be used by one child only. Never sent to the server or written to a log or the status file. The `state.json` file is readable only by SYSTEM and Administrators once the installer hardens the data folder (T-060/T-053); until then other local accounts may be able to read it | Cleared at the day change and by `purge` (counters are kept). *(Planned: when the child is unbound, T-084, and at uninstall, T-060; until then the development removal script keeps the file.)* |
 | *(T-084)* Clean-up marker (`deprovision.json`: the `child_id`s being removed, whether the whole PC is being unpaired, the start time) | Finish removing a child's data even after a crash or reboot, and never re-activate a child that is being removed | Deleted as soon as the clean-up is complete |
 | *(T-084)* Previous value of the Windows fast-user-switching setting (saved by the installer) | Restore the PC's setting at uninstall; machine-wide, not per child | Until uninstall |
 | Event outbox (`outbox.sqlite3`, WAL/SHM files, and quarantined copies) | Sync events once the network is back | Queue capped at 50,000 events. Each event is deleted when the server confirms it. A `purge` clears the queue and quarantined copies *(T-084: every row carries its `child_id`, and a `purge` for one child deletes only that child's rows)* |
@@ -105,7 +105,7 @@ IPC `PolicyChanges` and the child view of the audit page show only signed policy
 | Technical logs (no `subject`) | Debugging | 5 files × 2 MB, rotated |
 | The child's tray language (`%APPDATA%\OGK\prefs.json`) | Show the language the child chose; **never sent to the server**, the parent cannot force it | Until uninstall |
 | Rule change log, one file per child (`rule_changes\<child_id>.jsonl`): rule codes, numbers, blocked domain and app names, category verdicts and the SafeSearch level, the parent's display name, policy issue times, and a rule snapshot for comparison (including executable hashes) | Let the child see what their parents changed, even while offline | Keep up to 100 newest entries per child. The `purge` command keeps this file because it holds rules. A child's tray reads only that child's file. Removed when the child is unbound or at uninstall |
-| Messages between the tray and the service over the local channel (named pipe): status, remaining time, reason codes, blocked app or domain names, idle seconds, the file name of the program in use, the child's requests | Show them to the child and count time correctly; **this channel sends nothing off the PC** | Memory only; this channel stores nothing |
+| Messages between the tray and the service over the local channel (named pipe): status, remaining time, seconds per program today, reason codes, blocked app or domain names, idle seconds, the file name of the program in use, the child's requests | Show them to the child and count time correctly; **this channel sends nothing off the PC** | Memory only; this channel stores nothing |
 
 ## 6. What OGK **NEVER** collects
 
@@ -114,7 +114,7 @@ Windows account names (only an account's SID is kept, on the PC, in the mapping 
 ## 7. Rights of the parent and the child
 
 - **View:** both see the same set of reports (the child sees a friendly version).
-- **Delete:** the "Delete all of my child's data" button deletes immediately on the server (1 transaction) and sends a cache-deletion command (for that child only) to every device the child is bound to. The binding itself is kept; the child's history is cleared.
+- **Delete:** the "Delete all of my child's data" button deletes immediately on the server (1 transaction) and sends a cache-deletion command (for that child only) to every device the child is bound to. The binding itself is kept; the child's history is cleared. A `purge` clears today's per-program usage ledger on the child's PC.
 - **Remove a device:** revoke tokens, delete the device's data; children bound to it are not deleted; uninstalling restores the network configuration.
-- **Unbind a child from a PC:** the PC deletes that child's policy, counters, outbox rows, rule-change log and account mapping; the child's data on the server and on other PCs stays.
+- **Unbind a child from a PC:** the PC deletes that child's policy, counters (including the per-program usage ledger), outbox rows, rule-change log and account mapping; the child's data on the server and on other PCs stays.
 - **Export data:** (nice to have) download all of the child's data as JSON.
