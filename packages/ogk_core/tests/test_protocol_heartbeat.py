@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from pathlib import Path
 from typing import Any, get_args
 
@@ -264,3 +265,46 @@ def test_f4_6_multi_profile_serialization_keeps_an_explicit_null_active_child() 
     """With the map present, ``active_child_id: null`` means "no mapped child is active", not "unknown"."""
     wire = json.loads(m.Heartbeat.model_validate(_body(policy_versions={})).model_dump_json())
     assert wire["policy_versions"] == {} and wire["active_child_id"] is None
+
+
+# --- The contract marker and the batch receipt (T-084 §3.2) -----------------------------------
+
+
+def test_f4_6_response_without_contract_is_an_older_server() -> None:
+    """An older server sends no ``contract``: the agent must read 1 and keep the scalar heartbeat."""
+    assert m.HeartbeatResponse.model_validate(RESPONSE).contract == 1
+
+
+def test_f4_6_contract_marker_is_set_on_the_wire() -> None:
+    """The route serializes with ``exclude_unset``: the server sets the marker explicitly, so it is sent."""
+    wire = m.HeartbeatResponse(
+        server_time="2026-12-14T08:00:00Z", latest_policy_version=0, contract=m.CONTRACT_VERSION
+    ).model_dump(mode="json", exclude_unset=True)
+    assert wire["contract"] == m.CONTRACT_VERSION == 2
+
+
+@pytest.mark.parametrize("bad", ["2", 2.0, True, 0])
+def test_f4_6_contract_marker_is_a_strict_positive_int(bad: object) -> None:
+    with pytest.raises(ValidationError):
+        m.HeartbeatResponse.model_validate(RESPONSE | {"contract": bad})
+
+
+EID_A = "0192aaa1-0000-7000-8000-0000000000e1"
+EID_B = "0192bbb2-0000-7000-8000-0000000000e2"
+
+
+def test_f4_6_batch_receipt_lists_rejected_rows() -> None:
+    receipt = m.EventBatchReceipt(accepted=[EID_A], duplicate=[], rejected=[EID_B])  # type: ignore[list-item]
+    wire = json.loads(receipt.model_dump_json())
+    assert wire == {"accepted": [EID_A], "duplicate": [], "rejected": [EID_B]}
+
+
+def test_f4_6_batch_receipt_rejected_defaults_to_empty() -> None:
+    assert m.EventBatchReceipt.model_validate({"accepted": [], "duplicate": []}).rejected == []
+
+
+@pytest.mark.parametrize("field", ["accepted", "duplicate", "rejected"])
+def test_f4_6_batch_receipt_lists_are_bounded_by_the_batch(field: str) -> None:
+    eids = [str(uuid.uuid4()) for _ in range(501)]
+    with pytest.raises(ValidationError):
+        m.EventBatchReceipt.model_validate({"accepted": [], "duplicate": []} | {field: eids})

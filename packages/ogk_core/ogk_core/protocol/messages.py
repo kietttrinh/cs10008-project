@@ -68,6 +68,8 @@ CATEGORY_PATTERN = r"^[a-z][a-z0-9_]{0,31}$"  # same rule as a policy budget's c
 AGENT_VERSION_PATTERN = r"^[0-9A-Za-z.+-]{1,32}$"  # e.g. "1.2.3", "0.1.0+dev"; stored on the device row
 MAX_BUDGET_ENTRIES = 64  # a policy has at most 64 budgets
 MAX_PROFILES_PER_DEVICE = 3  # children one PC may serve (spec T-084 D9); caps both version maps
+CONTRACT_VERSION = 2  # heartbeat contract this server speaks (spec T-084 §3.2); 1 = before several profiles
+MAX_BATCH_EVENTS = 500  # events in one POST /events:batch, so also the length of each receipt list
 
 Category = Annotated[str, Field(pattern=CATEGORY_PATTERN)]
 DaySeconds = Annotated[int, Field(ge=0, le=86_400)]
@@ -133,6 +135,9 @@ class HeartbeatResponse(BaseModel):
     ``latest_policy_versions`` (spec T-084 §3.2) is the authoritative list of the children bound to
     the device and their latest versions; it is set when the request carried ``policy_versions`` and
     always for an idle device (``{}``, T-084 §3.10). Unset for a single-profile agent.
+    ``contract`` is the heartbeat contract the server speaks: the server always sets
+    ``CONTRACT_VERSION``; an older server omits it, which reads as 1, so an agent sends the map only
+    after it has seen ``contract >= 2`` (T-084 §3.2).
     """
 
     model_config = ConfigDict(extra="ignore")  # the agent tolerates new fields from the server
@@ -141,6 +146,7 @@ class HeartbeatResponse(BaseModel):
     pending_commands: list[dict[str, Any]] = []
     next_heartbeat_sec: int = 55
     latest_policy_versions: dict[uuid.UUID, int] | None = None
+    contract: StrictInt = Field(default=1, ge=1)
 
 
 # ---------- signed policy body (F4.3; T-010 model, shared since T-012) ----------
@@ -241,7 +247,21 @@ class PolicyBody(_SignedWireModel):
 
 class EventBatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    events: list[UsageEvent] = Field(max_length=500)
+    events: list[UsageEvent] = Field(max_length=MAX_BATCH_EVENTS)
+
+
+class EventBatchReceipt(BaseModel):
+    """The answer to ``POST /events:batch``, by ``eid``. Read by the agent → ``extra="ignore"``.
+
+    ``rejected`` (spec T-084 §3.2) lists rows of a child not bound to the device: stored nowhere,
+    and the agent drops them instead of retrying, so one stale row never blocks a sibling's uploads.
+    An older agent ignores the key. Filled by T-040.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+    accepted: list[uuid.UUID] = Field(max_length=MAX_BATCH_EVENTS)
+    duplicate: list[uuid.UUID] = Field(max_length=MAX_BATCH_EVENTS)
+    rejected: list[uuid.UUID] = Field(default_factory=list, max_length=MAX_BATCH_EVENTS)
 
 
 class SignedEnvelope(BaseModel):
