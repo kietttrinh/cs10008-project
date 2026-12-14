@@ -1,11 +1,11 @@
-<!-- source: PRIVACY.md sha256: 445aae324159f74858cd8d40d70a907af9a92e89e96847ca6011171b6f9ebee5 — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: 78714846a7898bbb4621e26e058b758d8ac816b36374654b23e17dcbb5af694b — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
 >
-> Rows tagged *(T-084, proposed)* describe data that exists only after the multi-profile design of `docs/specs/T-084.md` is approved and implemented.
+> Rows tagged *(T-084)* describe data of the approved multi-profile design in `docs/specs/T-084.md`; it exists only once the design is implemented.
 >
-> Basis: Decree 13/2023/NĐ-CP on personal data protection — children's data is processed with the consent of the parent/guardian (recorded at the device pairing step). Data lives only on a server operated by the family/school; **it is never sent to any third party**.
+> Basis: Decree 13/2023/NĐ-CP on personal data protection — children's data is processed with the consent of the parent/guardian (recorded at the device pairing step). Data lives only on a server operated by the family/school; **it is never sent to any third party**. The project's **only** exception, decided by the whole team: in the **demo**, the parent's signup and password-reset mails are sent through Gmail (see "Sending mail through Gmail" in section 2); children's data is never in these mails. The parent's own account data (email, display name, password hash, language) is processed to provide the account the parent registered for, with their consent when they create it; the organization or company that operates the server is responsible for the data on that server.
 
 ## 1. Usage events (table `usage_event`)
 
@@ -24,7 +24,7 @@
 
 | Field | Purpose | Protection | Retention | Who can see it |
 |--------|---------|--------|----------|--------|
-| Parent email | Login | AES-256-GCM + HMAC for lookup | Until the account is deleted | The parent themselves; admin (only when providing support) |
+| Parent email | Login | AES-256-GCM + HMAC for lookup | Until the account is deleted | The parent themselves; the operator, through the server CLI (only when providing support) |
 | Parent's display name (`parent.account_name_enc`, e.g. "Mẹ") | Tell the child who set a rule / locked the PC (NT4: "Rule set by **Mom**") **without revealing the email or the id** | AES-256-GCM | Until the account is deleted | Parent; child |
 | Command issuer (`command.created_by`) | Know who sent a lock / add-time command (NT4, accountability) | Internal account id (not the email); NULL once the account is deleted | Same as the command | Not displayed (the child only sees the display name above) |
 | Password hash | Authentication | Argon2id (irreversible) | Until the account is deleted | Nobody |
@@ -37,11 +37,28 @@
 | Device public key | Device authentication | Public by nature | Until the device is removed | Not displayed |
 | Refresh token hash | Device session | SHA-256 | 30 days | Nobody |
 | Pairing code hash (`enroll_code`) | Pair a new device with the right child, or add another child to a paired PC | SHA-256 (the code itself is not stored) | Valid 10 minutes, single use; deleted with the child | Nobody |
-| *(T-084, proposed)* Device owner (`device.parent_id`) | A PC belongs to the parent who paired it, so removing one child never removes the PC or a sibling's data | Internal account id | Until the device or the account is removed | Not displayed |
-| *(T-084, proposed)* Link between a device and a child (`device_profile`: `device_id`, `child_id`, `created_at`) | Several children can use one PC and one child can use several PCs; checks that an event or command names a child that really uses that PC. **Contains no Windows account name or SID** | Internal ids only | Until the child, the device or the link is removed | Parent |
-| *(T-084, proposed)* Child targeted by a command (`command.child_id`) | A lock, extra-time or purge command acts on one child only (part of the signed command) | Internal id | Same as the command | Not displayed |
+| Signup request (`signup_request`: encrypted email, HMAC of the email, token hash, language, creation, expiry, use times) | Check that the person registering can read that mailbox before the account is created, so nobody can register with someone else's email (T-085) | Email: AES-256-GCM, looked up by HMAC; token: SHA-256 only | The link expires after 15 minutes and works once; the encrypted email is removed as soon as the link is used; the row is kept 24 hours after creation (to count the limits of 3 mails per address and 50 mails per day), then deleted within the following day, with the encrypted email if the link was not used | Nobody |
+| Password reset token (`password_reset`: token hash, creation, expiry, use times) | Let the parent reset their password through an emailed link (T-085) | SHA-256 only (the link itself is not stored on the server) | The link expires after 5 minutes and works once; the row is kept 24 hours after creation (to count the limit of 20 mails per day), then deleted within the following day | Nobody |
+| *(T-084)* Device owner (`device.parent_id`) | A PC belongs to the parent who paired it, so removing one child never removes the PC or a sibling's data | Internal account id | Until the device or the account is removed | Not displayed |
+| *(T-084)* Pending removal of a child from a device (`device_removal`: `device_id`, `child_id`, `created_at`, the id of the last command sent, `done_at`) | Make sure a PC deletes a child's local data after an unbinding or a deletion, even when the PC was offline, through a signed command | Internal ids only | Until the PC reports the clean-up done (done rows are deleted by the daily retention job), or until the device is revoked; a new bind of the same child deletes a pending row at once | Parent |
+| *(T-084)* Link between a device and a child (`device_profile`: `device_id`, `child_id`, `created_at`) | Several children can use one PC and one child can use several PCs; checks that an event or command names a child that really uses that PC. **Contains no Windows account name or SID** | Internal ids only | Until the child, the device or the link is removed | Parent |
+| *(T-084)* Child targeted by a command (`command.child_id`) | A lock, extra-time or purge command acts on one child only (part of the signed command) | Internal id | Same as the command | Not displayed |
 
 The `ogk_lang` cookie (`vi`/`en`, 1 year) only stores the language choice on the login page; it is not used for tracking.
+
+The `__Host-ogk_pre` cookie (a random value, 1 hour) is only used against CSRF on the four pages used before login (registration, finishing registration, forgot password, new password) and is deleted once registration succeeds; the time the page was served (used to stop bots that submit too fast) is inside the page's token and stored nowhere else; the session cookie (`HttpOnly; Secure; SameSite=Lax`, 12 hours) only holds a random session id. No cookie is used for tracking.
+
+There is no self-service account deletion yet (T-085): an account and its data are kept until the server operator deletes them. Deletion has two steps: first every child profile is removed from the PCs, so each PC cleans up its local data and acknowledges; then the account and its data on the server are deleted, once every PC has acknowledged or has not connected for 30 days (T-046, T-084). The server's technical logs contain no email, password, display name or `subject` (the `redact_pii` filter) and are kept according to the operator's log rotation.
+
+When a parent registers or asks for a password reset (T-085), their email address and the link (signup: 15 minutes; reset: 5 minutes; single use) go through an SMTP server: Gmail in the demo (below), the operating organization's mail server in a real deployment. The email contains no child data and no IP address. Then, like any email, the message also passes through the parent's own mailbox provider (for example Gmail or Outlook, chosen by the parent when they registered with that address). The "password changed" mail, and the "two-step verification turned off" mail (when the operator turns it off at the parent's support request), hold only the time and the operator's contact, no link. The server sends no other mail (no "you already have an account" mail, no marketing).
+
+**Sending mail through Gmail (only in the course demo; the only third-party exception).** In the demo, the signup and password-reset mails are sent through Google's SMTP server (`smtp.gmail.com`), from a Gmail account that the team created for the project and uses for nothing else.
+- *Reason:* a lab machine cannot deliver mail to real inboxes (Internet providers block outbound port 25, and mail from a home address is treated as spam). Without Gmail the parent never receives the link on their phone, so they cannot register or reset their password.
+- *Data sent:* the parent's email address, the link (with a single-use token that expires after 15 minutes for signup, 5 minutes for a reset), the time of sending and the language of the mail. No child data, no IP address, no password.
+- *Who can read it:* Google; the parent's own mailbox provider; the team member who holds the sending Gmail account (Gmail keeps a copy of every mail in its Sent folder).
+- *Protection:* the account uses 2-Step Verification and is held by one member; the App Password is only in a file that only the server can read; at most 50 signup mails and 100 reset mails per day.
+- *Retention:* the Sent folder is emptied after each test or demo session; the App Password is revoked and the Gmail account deleted at the end of the course. A link stops working after its lifetime or after one use, because the server keeps only a hash of the token. Mails in the parent's own mailbox are managed by the parent.
+- *Real deployment:* the operating organization's mail server, not the team's Gmail account.
 
 ## 3. Child requests (table `child_request`)
 
@@ -59,14 +76,18 @@ The `ogk_lang` cookie (`vi`/`en`, 1 year) only stores the language choice on the
 
 | Field | Purpose | Retention | Who can see it |
 |--------|---------|----------|--------|
-| `ts`, `actor_id`, `actor_role`, `action`, `target` | Two-way transparency (NT5), accountability | 1 year (longer than events because it is evidence of rule changes; contains no usage data) | Parent; **the child can see changes to their own rules**; admin |
-| `ip` | Detect unusual access to the parent account; record where a device was paired (proof of consent `consent_recorded`, Decree 13/2023) and where a suspected device-token theft came from (`token_reuse_detected`) | 1 year | Parent; admin (the child does not see IPs) |
+| `ts`, `actor_id`, `actor_role`, `action`, `target` | Two-way transparency (NT5), accountability | 1 year (longer than events because it is evidence of rule changes; contains no usage data) | Parent; **the child can see changes to their own rules**; the operator (through the CLI) |
+| `ip` | Detect unusual access to the parent account; record where a device was paired (proof of consent `consent_recorded`, Decree 13/2023) and where a suspected device-token theft came from (`token_reuse_detected`); **not** recorded when an account is created (`parent.registered` leaves `ip` empty, T-085) | 1 year | Parent; the operator, through the CLI (the child does not see IPs) |
 | `old_value`, `new_value` | Know how the rule changed | 1 year | Parent; child |
 | `prev_hash`, `hash` | Detect modified/deleted log entries | 1 year | Not displayed |
 
 The `device.clock_tamper_detected` row is written by the system when the child's PC reports that its clock was changed: it holds only the device id and the time (no clock skew, no IP), at most 1 row per hour per device. Like every audit row it is kept 1 year, even after the device is removed. The child can see it together with the changes to their own rules (NT5).
 
 The `device.deprovisioned` row is written by the system when a PC with no child profile left confirms that it has removed its local data and the server revokes that device (T-084 §3.10): it holds only the device id and the time (no IP, no usage data), one row per device. Like every audit row it is kept 1 year, even after the device is removed; the parent can see it.
+
+For actions run through the server CLI, the audit records `actor_role = system` and the operator's Linux user name (`operator`), so it is known who is responsible (T-085). There is no admin account.
+
+When the server has used up a daily mail quota, the audit records one `mail.quota_exhausted` row (`actor_role = system`) with only the flow (signup or reset), so the operator knows; the row holds no email and no IP (T-085).
 
 IPC `PolicyChanges` and the child view of the audit page show only signed policy changes and the display name (`actor_display`); no IP, e-mail or extra usage data.
 
@@ -75,15 +96,20 @@ IPC `PolicyChanges` and the child view of the audit page show only signed policy
 | Data | Purpose | Retention |
 |---------|---------|----------|
 | Latest signed policy of **each child** bound to this PC (`policies\<child_id>.json`) and its anti-rollback floor (`<child_id>.floor`) | Keep working while offline; several children can use the PC, each with their own rules | Until a new policy arrives; removed for a child when the child is unbound or the PC is uninstalled |
-| *(T-084, proposed)* Account-to-child mapping (`profiles.json`: Windows account SID → `child_id`) | Know which child's rules apply when a Windows account is at the keyboard. **Never sent to the server, never written to any log, readable only by SYSTEM and Administrators**; the account name is not stored at all | Removed when the profile is unbound or at uninstall |
-| *(T-084, proposed)* Counters per child (`state.json`: day, used seconds, category budgets, and the other fields the agent already keeps there — trusted-time anchor, warning state, extra minutes, the name of the parent who locked, schedule override) | Keep the daily quota correct across reboots and when children switch accounts. A `purge` does not reset them (that would grant free time) | Until the child is unbound or the PC is uninstalled |
-| *(T-084, proposed)* Previous value of the Windows fast-user-switching setting (saved by the installer) | Restore the PC's setting at uninstall; machine-wide, not per child | Until uninstall |
-| Event outbox (every row carries its `child_id`) | Sync once the network is back | Deleted as soon as the server confirms; the rows of one child are deleted on a `purge` command for that child |
+| *(T-084)* Account-to-child mapping (`profiles.json`: Windows account SID → `child_id`) | Know which child's rules apply when a Windows account is at the keyboard. **Never sent to the server, never written to any log, readable only by SYSTEM and Administrators**; the account name is not stored at all | Removed when the profile is unbound or at uninstall |
+| *(T-084)* Counters per child (`state.json`: day, used seconds, category budgets, and the other fields the agent already keeps there — trusted-time anchor, warning state, extra minutes, the name of the parent who locked, schedule override) | Keep the daily quota correct across reboots and when children switch accounts. A `purge` does not reset them (that would grant free time) | Until the child is unbound or the PC is uninstalled |
+| Per-program usage ledger for today (`state.json`), with the executable file name, category code and seconds used today, up to 100 entries | Shown to the child in the tray (“What I used today”). Until the account-to-child mapping exists (T-084), whichever Windows account is at the console can see it, so the PC should be used by one child only. Never sent to the server or written to a log or the status file. The `state.json` file is readable only by SYSTEM and Administrators once the installer hardens the data folder (T-060/T-053); until then other local accounts may be able to read it | Cleared at the day change and by `purge` (counters are kept). *(Planned: when the child is unbound, T-084, and at uninstall, T-060; until then the development removal script keeps the file.)* |
+| *(T-084)* Clean-up marker (`deprovision.json`: the `child_id`s being removed, whether the whole PC is being unpaired, the start time) | Finish removing a child's data even after a crash or reboot, and never re-activate a child that is being removed | Deleted as soon as the clean-up is complete |
+| *(T-084)* Previous value of the Windows fast-user-switching setting (saved by the installer) | Restore the PC's setting at uninstall; machine-wide, not per child | Until uninstall |
+| Event outbox (`outbox.sqlite3`, WAL/SHM files, and quarantined copies) | Sync events once the network is back | Queue capped at 50,000 events. Each event is deleted when the server confirms it. A `purge` clears the queue and quarantined copies *(T-084: every row carries its `child_id`, and a `purge` for one child deletes only that child's rows)* |
+| Used command IDs and expiry times (`seen_commands.json`) | Prevent replay of signed commands. The file holds only command IDs, their expiry times (`not_after`) and two replay cutoffs (set when the file is found damaged, or when old IDs are pruned); no data about the child | Each ID is kept at least until `not_after` + 1 h and is pruned the next time a command is recorded after that. At most 512 IDs; when full, a new command is refused rather than an old ID dropped. The two cutoffs stay in the file. A `purge` keeps the file, otherwise old commands could be replayed. Removed at uninstall by the installer planned in T-060 (the current development removal script keeps the data folder) |
+| Refresh token and hash marking an in-flight rotation (`secrets/refresh_token.bin` and `secrets/refresh_uncertain.bin` on Windows, encrypted with DPAPI) | Authenticate the device and prevent token reuse after an uncertain rotation | Replaced on successful rotation. The hash is cleared once the outcome is known to be safe and retained if the outcome is uncertain. The access token stays in memory. Removed at uninstall by the installer planned in T-060 (the current development removal script keeps the data folder). A `purge` keeps both files, because they are a device credential and not child data |
 | SHA-256 cache of executables (`path, size, mtime, hash`) | Avoid rehashing large files | Until uninstall |
 | DNS cache (RAM) | Speed | Per TTL, lost on shutdown |
 | Technical logs (no `subject`) | Debugging | 5 files × 2 MB, rotated |
 | The child's tray language (`%APPDATA%\OGK\prefs.json`) | Show the language the child chose; **never sent to the server**, the parent cannot force it | Until uninstall |
 | Rule change log, one file per child (`rule_changes\<child_id>.jsonl`): rule codes, numbers, blocked domain and app names, category verdicts and the SafeSearch level, the parent's display name, policy issue times, and a rule snapshot for comparison (including executable hashes) | Let the child see what their parents changed, even while offline | Keep up to 100 newest entries per child. The `purge` command keeps this file because it holds rules. A child's tray reads only that child's file. Removed when the child is unbound or at uninstall |
+| Messages between the tray and the service over the local channel (named pipe): status, remaining time, seconds per program today, reason codes, blocked app or domain names, idle seconds, the file name of the program in use, the child's requests | Show them to the child and count time correctly; **this channel sends nothing off the PC** | Memory only; this channel stores nothing |
 
 ## 6. What OGK **NEVER** collects
 
@@ -92,7 +118,7 @@ Windows account names (only an account's SID is kept, on the PC, in the mapping 
 ## 7. Rights of the parent and the child
 
 - **View:** both see the same set of reports (the child sees a friendly version).
-- **Delete:** the "Delete all of my child's data" button deletes immediately on the server (1 transaction) and sends a cache-deletion command (for that child only) to every device the child is bound to. The binding itself is kept; the child's history is cleared.
+- **Delete:** the "Delete all of my child's data" button deletes immediately on the server (1 transaction) and sends a cache-deletion command (for that child only) to every device the child is bound to. The binding itself is kept; the child's history is cleared. A `purge` clears today's per-program usage ledger on the child's PC.
 - **Remove a device:** revoke tokens, delete the device's data; children bound to it are not deleted; uninstalling restores the network configuration.
-- **Unbind a child from a PC:** the PC deletes that child's policy, counters, outbox rows, rule-change log and account mapping; the child's data on the server and on other PCs stays.
+- **Unbind a child from a PC:** the PC deletes that child's policy, counters (including the per-program usage ledger), outbox rows, rule-change log and account mapping; the child's data on the server and on other PCs stays.
 - **Export data:** (nice to have) download all of the child's data as JSON.

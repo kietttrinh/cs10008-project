@@ -1,4 +1,4 @@
-<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: ff3141f9278e3b1f3c87d7efdcf00ab0629b6ac19555b59fa3f1ccf5c15a42be — update this file whenever the source changes -->
+<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: bf44639d71d2353558245d29e6003e8a00b74a391eec43b9df1690194c2c1e58 — update this file whenever the source changes -->
 # 03 — Analysing the project from a Computer Networks perspective
 
 > This is the **main grading focus** ("systems and network programming techniques"). Each OGK feature is dissected along the layered model, with real byte counts and references to the lecture slides of **Kurose & Ross, *Computer Networking: A Top-Down Approach*, v9.0** in the form `[Ch-slide]`, e.g. `[2-76]` = Chapter 2, slide 76.
@@ -337,15 +337,32 @@ DnsGuard resolves the target itself (no hard-coded IPs because they can change) 
 | Threat | Layer | DnsGuard countermeasure |
 |-----------|------|----------------------|
 | Response spoofing/poisoning (guessing the 16-bit ID + port) | 7/4 | **Random ID** (`secrets.randbits(16)`) + **random source port** for every upstream query; check that the question in the reply matches the query |
-| Leaking the child's queries on the wire (Confidentiality) | 7 | Optional **DoT 853** to a trusted resolver chosen by the family (e.g. the router's resolver) |
+| Leaking the child's queries on the wire (Confidentiality) | 7 | Optional **DoT 853** to a trusted resolver chosen by the family (e.g. the router's resolver); the firewall exception for it is not built yet (T-082), so after `doh-apply` it is blocked too |
 | DDoS against DNS `[2-83]` | — | The proxy listens only on loopback, not on the LAN → cannot become an open resolver/amplifier |
 | The child changes DNS | 3 | A Standard account cannot change adapter configuration |
-| DNS hard-coded in an app (e.g. `8.8.8.8`) | 3/4 | The firewall blocks outbound UDP/TCP 53 and 853 for **every program except** `ogk-service.exe` |
+| DNS hard-coded in an app (e.g. `8.8.8.8`) | 3/4 | The firewall blocks outbound UDP/TCP 853 for every program, and UDP/TCP 53 for the **listed browsers and tools** only (blocking 53 for every program except the agent is not built) |
 | **DoH** (DNS inside HTTPS 443 — cannot be told apart by port) | 7 | (1) canary `use-application-dns.net` → NXDOMAIN (Firefox turns DoH off by itself); (2) registry policy Chrome/Edge `DnsOverHttpsMode=off`, Firefox `DNSOverHTTPS.Enabled=false`; (3) block known DoH endpoint domains via DNS (`dns.google`, `cloudflare-dns.com`, `dns.quad9.net`…); (4) the firewall blocks these endpoints' IPs on 443 |
 | IPv6 bypasses filtering (DNS learned via RA/RDNSS, DHCPv6) | 3 | Set the IPv6 DNS of every adapter = `::1`; DnsGuard listens on `[::1]:53`; blocked AAAA answers return `::` |
 | Windows "Smart multi-homed name resolution" queries every adapter in parallel | 7 | Set loopback DNS on **all** adapters; enable the `DisableSmartNameResolution` policy |
 | VPN/proxy | 3/7 | AppGuard "VPN/Proxy" group; block VPN provider domains |
 | Direct access by IP | 3 | Out of scope (stated clearly in the report); firewall rules by IP range can be added |
+
+#### Known limits (measured)
+
+Probes were run on a Windows 10 test machine on 2026-11-30 with the agent running (`doh-apply`, 20 firewall rules and 13 machine-wide registry policy values), both as Administrator and from a Standard child account. The port-53 rules for the `SysWOW64` copies of `nslookup.exe`, `curl.exe` and `powershell.exe` were added after this measurement (2026-12-08): the 20 rules do not include them, and they are not yet measured on the VM.
+
+| Bypass | What OGK does | Measured result on Windows 10 |
+|--------|---------------|-------------------------------|
+| Browser DoH policy (Chrome, Edge, Brave, Firefox) | Machine-wide registry policies: `DnsOverHttpsMode="off"` and `BuiltInDnsClientEnabled=0` (Chrome/Edge/Brave); `DNSOverHTTPS\Enabled=0` and `Locked=1` (Firefox); `doh-restore` restores previous values | **Applied, effect in a browser not measured** (13 policy values written and read back; a Standard account cannot change the machine policy or create the `HKCU` policy key; `edge://policy` and browser behaviour not checked) |
+| DoH by name and by listed address | Canary `use-application-dns.net` answers `NXDOMAIN`; `DohHostFilter` sinkholes the 5 bundled provider host names and their subdomains to `0.0.0.0` / `::` with `reason="domain_blocked"` and `set_by="OGK"` (NT4); 10 outbound firewall rules (`OGK block DoH <host> <TCP\|UDP> 443`) block the listed IPv4/IPv6 addresses | **Blocked** (`curl` DoH via Cloudflare fails while plain HTTPS works; a Standard account cannot remove the `OGK block ...` firewall rules) |
+| DoT (port 853) | Two outbound firewall rules (`OGK block DoT TCP 853`, `OGK block DoT UDP 853`) block remote port 853 for all programs to all non-loopback addresses | **Blocked** (TCP probes to `1.1.1.1:853` and `9.9.9.9:853` blocked) |
+| Hard-coded DNS (`:53`) from known programs | Per-program outbound UDP/TCP 53 block rules (`OGK block DNS <exe> <TCP\|UDP> 53`) for installed Chrome, Edge, Firefox, Brave, and for `nslookup.exe`, `curl.exe` and `powershell.exe` from `System32` and `SysWOW64`, with loopback (`127.0.0.0/8` and `::1`) excluded explicitly | **Blocked** (`nslookup 8.8.8.8` and `Resolve-DnsName -Server 8.8.8.8` blocked; `nslookup` via `127.0.0.1` and `::1` succeed; the `SysWOW64` copies are not yet measured) |
+| Hard-coded DNS (`:53`) from the same tool run from another path (a copy, a rename, a WinSxS path, `powershell_ise.exe`, PowerShell 7) | Not blocked by P1 per-program rules; global port-53 rule (rule 4b, all destinations except loopback and the current upstream) is not built yet | **Not blocked** (measured with a copy: a copied `nslookup.exe` still reaches `8.8.8.8:53`; the other paths are not measured, and no rule names them) |
+| Browser proxy policy | Machine-wide policies set `ProxySettings` to `{"ProxyMode":"direct"}` (Chrome/Edge/Brave) and `Proxy\Mode="none"` with `Locked=1` (Firefox) by default; `allow_proxy = true` in `config.toml` puts the 5 proxy settings back to what was there before OGK (removed if they did not exist); OGK's DNS values remain | **Not measured in a browser UI** (registry write, removal with `allow_proxy = true` and full restoration with `doh-restore` verified on Windows 10; browser UI pages not verified) |
+| Windows' own DoH | System adapters are pointed to `127.0.0.1` and `::1`; Windows `DnsClient` registry policy is not handled yet (P2) | **Not measured** (not handled) |
+| VPN and proxy applications | AppGuard `vpn_proxy` group and `vpn` DNS category are planned for P2; not handled yet | **Not blocked** (not handled yet) |
+| Virtual adapters | New adapters are pointed to loopback (`127.0.0.1` / `::1`) by `DnsConfigModule` within 30 s; tray notice flag `virtual_adapter` is not built yet (P2) | **Not measured** |
+| Admin account, safe mode, live USB, another network, direct IP / custom resolver, Tor, ECH | Out of scope for a user-space parental companion on a Standard child account without a kernel driver or TLS decryption (forbidden list items 2 and 4) | **Not blocked** (out of scope; on the Standard child account, changing adapter DNS and `sc query`/`stop`/`config`/`delete` on the development service were blocked with "Access is denied") |
 
 ### 5.7b What if DnsGuard dies?
 
@@ -361,7 +378,7 @@ domain_query  subject=vnexpress.net  ts=09:00  duration_sec=1260  (= number of m
 
 `duration_sec` here is an *estimate of active time* (the number of 1-minute intervals with queries) — its meaning is stated in `PRIVACY.md`. This reduces thousands of events per day to a few dozen.
 
-**On a PC shared by several children (T-084, proposal).** DNS runs at layer 7 over loopback, so the proxy sees a question, not the Windows user, and `Dnscache` (svchost) caches answers for the whole machine. OGK therefore applies the **active console profile's** rules to new queries (an immutable snapshot swapped, with the proxy cache cleared and the Windows resolver cache flushed, at every profile or rule change) and records `domain_query` only while a mapped child is active, the session is unlocked, the tray gate is open and input was seen in the last 300 s; reverse lookups, `SRV`/`TXT`, `*.arpa`, `*.local`, single-label names, NT6 names and already blocked names are not recorded. While the parent's account (or an unresolved identity) is on the console, queries are forwarded unfiltered and unrecorded. Limits we state openly: without a kernel callout driver a `domain_query` is an **approximation** (a service or a program left running by another user can be attributed to the active child); a flush does not clear a browser's own cache or an open HTTP/2 or QUIC connection; machine-wide firewall and browser DoH settings still apply to the parent's account. Per-process attribution (ETW, `GetExtendedUdpTable`) and per-user DNS (WFP `ALE_USER_ID`, NRPT) were evaluated and rejected: spec `docs/specs/T-084.md` D2.
+**On a PC shared by several children (T-084).** DNS runs at layer 7 over loopback, so the proxy sees a question, not the Windows user, and `Dnscache` (svchost) caches answers for the whole machine. OGK therefore applies the **active console profile's** rules to new queries (an immutable snapshot swapped, with the proxy cache cleared and the Windows resolver cache flushed, at every profile or rule change) and records `domain_query` only while a mapped child is active, the session is unlocked, the tray gate is open and input was seen in the last 300 s; reverse lookups, `SRV`/`TXT`, `*.arpa`, `*.local`, single-label names, NT6 names and already blocked names are not recorded. While the parent's account (or an unresolved identity) is on the console, queries are forwarded unfiltered and unrecorded. Limits we state openly: without a kernel callout driver a `domain_query` is an **approximation** (a service or a program left running by another user can be attributed to the active child); a flush does not clear a browser's own cache or an open HTTP/2 or QUIC connection; machine-wide firewall and browser DoH settings still apply to the parent's account. Per-process attribution (ETW, `GetExtendedUdpTable`) and per-user DNS (WFP `ALE_USER_ID`, NRPT) were evaluated and rejected: spec `docs/specs/T-084.md` D2.
 
 ## 6. Channel security — TLS 1.3 and certificate pinning
 
@@ -622,7 +639,7 @@ Nodal delay = processing + queuing + transmission + propagation `[1-47]`…`[1-4
 
 To reduce further: raise the ping to 45 s if the router allows it, or open the WS only while someone is using the PC.
 
-**Several profiles on one PC (T-084, proposal).** A PC with one profile sends the heartbeat above unchanged. With several profiles the request adds `active_child_id` and `policy_versions` and the response adds `latest_policy_versions`; each extra profile costs 42 B in each direction. Measured on the example payloads of [02 §6.1](02_ARCHITECTURE.md) (compact JSON, 535 B of transport overhead per beat, 1 570 beats and 0.94 MB of other traffic a day, 24 h on Ethernet):
+**Several profiles on one PC (T-084).** A PC with one profile sends the heartbeat above unchanged. With several profiles the request adds `active_child_id` and `policy_versions` and the response adds `latest_policy_versions`; each extra profile costs 42 B in each direction. Measured on the example payloads of [02 §6.1](02_ARCHITECTURE.md) (compact JSON, 535 B of transport overhead per beat, 1 570 beats and 0.94 MB of other traffic a day, 24 h on Ethernet):
 
 | Profiles on the PC | Request | Response | Per beat | MB/day |
 |---|---|---|---|---|

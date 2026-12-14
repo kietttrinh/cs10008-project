@@ -73,7 +73,7 @@ Usual holders: Internet Connection Sharing (`SharedAccess`), Hyper-V/WSL host ne
 
 Observed on the test machine (Windows 10, Python 3.12): with the guard running, `netstat` shows one process listening on `127.0.0.1:53` and `[::1]:53` for both UDP and TCP, queries are answered on both families over both transports, and after `stop()` nothing listens. While the guard holds the port, a second socket (plain, `SO_REUSEADDR` or `SO_EXCLUSIVEADDRUSE`) is refused on UDP and TCP, so another local process cannot co-bind and take over DNS. Connections left in `TIME_WAIT` after TCP queries do not stop a restart, because the server sets `SO_REUSEADDR` (a plain test socket on POSIX must set it too; on Windows that option has a different meaning and is not used).
 
-### T-052 DoH blocking (`doh-apply`, `doh-restore`)
+### T-052 and T-081 DNS bypass protections (`doh-apply`, `doh-restore`)
 
 Use a disposable test VM: the commands add Windows Firewall rules and machine-wide browser policies, and the running agent points the adapters' DNS at itself. Use **elevated** PowerShell windows (Run as administrator), from the repository folder, after `uv sync --all-packages --python 3.12`. `doh-apply` saves the earlier policy values in `%ProgramData%\OGK\doh_backup.json`, so run it and `doh-restore` with the same `$env:ProgramData` (do not reuse a window in which another test changed it).
 
@@ -83,22 +83,44 @@ Use a disposable test VM: the commands add Windows Firewall rules and machine-wi
    .\.venv\Scripts\python.exe -m ogk_agent.service debug --dev-tray
    ```
 
-2. In a second window set the firewall rules and browser policies. Expected output: `rules=20 policies=4` (five hosts, TCP and UDP, ports 443 and 853; Chrome, Edge and two Firefox values).
+2. Run `doh-apply` as Administrator in a second PowerShell window. With the five bundled providers, expect 10 DoH rules (TCP and UDP 443), two system-wide port 853 rules, and two port 53 rules per installed program path on the list (on 64-bit Windows each system tool has a `System32` and a `SysWOW64` path). The port 53 and 853 rules exclude loopback. Expect `policies=13` with the default proxy setting.
 
    ```powershell
    .\.venv\Scripts\python.exe -I -m ogk_agent.service doh-apply
+   .\.venv\Scripts\python.exe -I -m ogk_agent.service diagnose
    ```
 
-3. Check the result:
+3. Check the firewall rules as Administrator. `diagnose` reports the DoH, DoT and DNS rule counts and the managed browser policy names.
 
    ```powershell
    Get-NetFirewallRule -DisplayName "OGK*" | Format-Table DisplayName, Enabled, Action
    Resolve-DnsName dns.google -Server 127.0.0.1
    ```
 
-   The query answers `0.0.0.0` (and `::` for AAAA) while the tray stand-in is connected and a policy is active (`policy_activated` in `%ProgramData%\OGK\logs\agent.log`). With the NT1 gate closed the guard only forwards. In Edge open `edge://policy` and select **Reload policies**: `DnsOverHttpsMode` is `off`. `apps\agent\devkit\doh_check.ps1` repeats these checks and adds the `curl.exe --doh-url` probe.
+   The query answers `0.0.0.0` (and `::` for AAAA) while the tray stand-in is connected and a policy is active (`policy_activated` in `%ProgramData%\OGK\logs\agent.log`). With the NT1 gate closed the guard only forwards.
 
-4. Undo, then check again. Expected output: `restored=20`; `Get-NetFirewallRule -DisplayName "OGK*"` returns nothing; after **Reload policies**, `edge://policy` shows what it showed before step 2.
+4. From a Standard child account, keep the agent running and open `edge://policy`. Select **Reload policies** and check that `DnsOverHttpsMode` is `off`, `BuiltInDnsClientEnabled` is false and `ProxySettings` sets `ProxyMode` to `direct`. Check `chrome://policy`, `brave://policy` and `about:policies` in the other installed browsers. Firefox shows DNS-over-HTTPS disabled and locked, and the proxy mode set to `none` and locked.
+
+   ```powershell
+   nslookup example.com 8.8.8.8
+   nslookup example.com 127.0.0.1
+   nslookup example.com ::1
+   ```
+
+   The first lookup should fail. The second should succeed through the running agent. The third should also succeed when the agent is listening on IPv6. To check TCP 853, use `Test-NetConnection -ComputerName <lab-resolver> -Port 853` with a lab resolver confirmed reachable on that port before applying the rules.
+
+   On 64-bit Windows, check the 32-bit copy as well, still from the Standard account. Run the first command once before `doh-apply` too: it must answer then, otherwise a later failure proves nothing.
+
+   ```powershell
+   & "$env:SystemRoot\SysWOW64\nslookup.exe" <lab name> <lab resolver>
+   & "$env:SystemRoot\SysWOW64\nslookup.exe" <lab name> 127.0.0.1
+   ```
+
+   After `doh-apply`, the first lookup should be blocked and the second should still resolve. Run the agent and `doh-apply` with 64-bit Python: a 32-bit agent would see a redirected `System32`.
+
+5. If the VM needs a browser proxy, set `allow_proxy = true` in `%ProgramData%\OGK\config.toml` as Administrator and rerun `doh-apply`. Expect `policies=8`. The earlier browser proxy values should return, and the DNS policies should still appear.
+
+6. Run `doh-restore` as Administrator. The removed count should match the applied rule count. On a clean VM, `Get-NetFirewallRule -DisplayName "OGK*"` should find no rules. Reload `edge://policy` and compare it with the state before step 2.
 
    ```powershell
    .\.venv\Scripts\python.exe -I -m ogk_agent.service doh-restore
@@ -107,7 +129,7 @@ Use a disposable test VM: the commands add Windows Firewall rules and machine-wi
 
    If `doh-apply` prints `doh_apply_failed`, run `doh-restore` before trying again.
 
-5. Stop the agent with Ctrl+C, then give the adapters their DNS settings back with `.\.venv\Scripts\python.exe -I -m ogk_agent.service dns-restore`.
+7. Stop the agent with Ctrl+C, then give the adapters their DNS settings back with `.\.venv\Scripts\python.exe -I -m ogk_agent.service dns-restore`. For a VM with the service installed, use `sc.exe sdshow OGKService` and `icacls "$env:ProgramData\OGK"` to confirm that the Standard child account has neither service stop rights nor write access to the data folder.
 
 ### T-010 policy core
 
@@ -401,6 +423,109 @@ Use the VM's local console with a Windows Standard account. Start the stand-in i
    Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA "OGK-WPB-test") -Recurse
    ```
 
+### T-079 lock coordinator
+
+From the repository root on Windows, run the coordinator tests with the fake presenter and launcher.
+
+```powershell
+uv run pytest apps/agent/tests/modules/test_lock_coordinator.py -q
+```
+
+The tests cover state transitions, acknowledgement and unlock races, simulated relaunch and give-up, and the enforcement gate. T-015 wires the coordinator into the agent when `config.toml` has `lock_mode = "overlay"`. The real tray window and the tray launcher are still pending.
+
+Once the real tray window is available, use a Windows VM with a Standard child account. Check that the real window appears, terminate the tray and verify that it relaunches and restores the overlay, press Ctrl+Alt+Del while the overlay is up, and verify that approving more time clears the overlay within 5 seconds. These checks require the integrated build.
+
+### T-015 named pipe and tray stand-in
+
+Use the VM's local console (not Remote Desktop: the pipe accepts only the console session, and `OGK_DEV_ANY_SESSION` applies only to `--dev-tray`) and a Windows Standard account for the child. Run the commands from the repository folder after `uv sync --all-packages --python 3.12`; the child account needs read access to it.
+
+1. Run the automated tests. The second file uses real pipes with random names and needs no administrator rights.
+
+   ```powershell
+   uv run pytest apps/agent/tests/platform/test_windows_pipe_logic.py -q
+   uv run pytest apps/agent/tests/platform/test_windows_pipe_real.py -q
+   ```
+
+2. In an **elevated** PowerShell in the child's console session, prepare a separate data folder with a three-minute quota and one blocked program, then start the agent **without** `--dev-tray`.
+
+   ```powershell
+   $env:ProgramData = Join-Path $env:LOCALAPPDATA "OGK-t015"
+   $data = Join-Path $env:ProgramData "OGK"
+   $ping = Join-Path $env:SystemRoot "System32\ping.exe"
+   Copy-Item $ping (Join-Path $env:PUBLIC "game.exe") -Force
+   $hash = (Get-FileHash $ping -Algorithm SHA256).Hash.ToLower()
+   .\.venv\Scripts\python.exe apps\agent\devkit\sign_policy.py --now --version 1 --quota-weekday 3 --quota-weekend 3 --block-app "ping.exe:$hash" --force --out "$data"
+   $child = (Get-Content -Raw (Join-Path $data "policy.json") | ConvertFrom-Json).body.child_id
+   "child_id = `"$child`"" | Set-Content -Encoding ascii (Join-Path $data "config.toml")
+   .\.venv\Scripts\python.exe -m ogk_agent.service debug
+   ```
+
+3. In a **normal** PowerShell of the child, start the stand-in: `.\.venv\Scripts\python.exe apps\agent\devkit\tray_stub.py`. Expect `connected` and `received=status`. Then check:
+   - `& "$env:PUBLIC\game.exe" -n 40 127.0.0.1` is ended and the stand-in prints `received=blocked reason=...`.
+   - Keep using the PC: expect `received=warn`, then `received=grace`, then `received=lock reason=quota_exhausted`, and the real session locks. Unlock: it locks once more, then prints `lock_skipped reason=demo_limit` (`--max-locks`).
+   - Close the stand-in and run `game.exe` again: it keeps running (NT1, the gate is closed). Start the stand-in again: it is blocked again.
+   - Start a second stand-in while the first runs: it never prints `connected` (one pipe instance).
+
+4. Forged message: stop the stand-in and start it with `--send-unlock` after the quota is spent. Expect `sent=unlock_attempt`, `pipe_message_dropped` in `$data\logs\agent.log`, and the lock stays in force.
+
+5. Squatting, part 1: while the agent runs, `.\.venv\Scripts\python.exe apps\agent\devkit\pipe_squat.py` (as the child) prints `refused code=pipe_name_taken`.
+
+6. Squatting, part 2: stop the agent and the stand-in, start `pipe_squat.py` first, then the agent. Expect `pipe_squatted` and `module_failed` for `tray_bridge` in `agent.log`, and `game.exe` is not blocked. Press Ctrl+C in the squatter: within about 30 s the agent takes the name and the stand-in can connect.
+
+7. Other session (needs a second local account): with no stand-in running, switch user without signing the child out and run the stand-in from the child's background session (for example from a scheduled task or a delayed start). Expect no `connected` state to last and `pipe_session_refused` in `agent.log`.
+
+8. Overlay mode: add `lock_mode = "overlay"` on a new line of `config.toml`, sign the policy again with `--version 2`, and restart both. Expect `received=lock_screen` instead of `received=lock`; the stand-in only acknowledges, so nothing is drawn or locked. Close it and expect `lock_tray_relaunch_refused`, then `lock_tray_unavailable` in `agent.log` (the launcher cannot start a tray yet).
+
+9. Clean shutdown: with the stand-in connected, press Ctrl+C in the agent window. It must exit within a few seconds with no `python.exe` of the agent left, and the stand-in prints `disconnected`. Repeat steps 3 and 9 with the installed service (T-013 scripts) so that the pipe is created by SYSTEM. Finish with `.\.venv\Scripts\python.exe -m ogk_agent.service dns-restore` (same `$env:ProgramData`) and remove the test folder and `game.exe`.
+
+Paste back: the test results, the stand-in output and the codes found in `agent.log`. Do not paste account names or session numbers.
+
+### T-090 TodayReport and the per-program ledger
+
+Run these steps at the VM's local console from the repository root. Use a fresh test data folder so earlier use does not affect the totals.
+
+1. Run the unit and wiring tests.
+
+   ```powershell
+   .\.venv\Scripts\python.exe -m pytest packages/ogk_core/tests apps/agent/tests/modules apps/agent/tests/ipc apps/agent/tests/devkit/test_tray_stub.py apps/agent/tests/service/test_connected_wiring.py -q
+   ```
+
+2. Follow T-015 step 2 to copy `game.exe` and start the agent in elevated PowerShell without `--dev-tray`. Use `OGK-t090` in the test data folder name. When signing the policy, give yourself enough quota for the restarts (for example, 15 minutes) and omit `--block-app` so the meter can count time spent using the program.
+
+3. In a normal PowerShell in the child's console session, run the stand-in.
+
+   ```powershell
+   .\.venv\Scripts\python.exe apps\agent\devkit\tray_stub.py --ask-today
+   ```
+
+   Expect `received=today items=<n> seconds=<sum>` immediately after `received=status`. Run `& "$env:PUBLIC\game.exe" -n 60 127.0.0.1` and keep using the PC for about a minute. The stand-in asks again every 30 seconds. Expect the sum of the items' seconds to grow and match the agent's `used_sec` for the same sample. Read the used time from the service's status file in elevated PowerShell. The pipe status and the status file have their own refresh times, so compare samples taken at the same point in the test.
+
+   ```powershell
+   (Get-Content -Raw "$data\status.json" | ConvertFrom-Json).used_sec
+   ```
+
+4. Stop the stand-in with Ctrl+C and start it again with `--ask-today` on the same day. Expect the first report to include the earlier seconds.
+
+5. Stop the agent cleanly with Ctrl+C and restart it with the same `$data`. The stand-in reconnects. Expect the ledger to survive because the agent saves it in `state.json`. Check the file's access rules in elevated PowerShell.
+
+   ```powershell
+   icacls "$data\state.json"
+   ```
+
+   Expect only SYSTEM and Administrators to have read access. If another account or group has read access, record the ACL check as failed without pasting names. Inherited access is a known residual risk until T-060/T-053 harden the data folder.
+
+6. Use the connected-agent setup under **T-014 / T-045 / T-053 connected agent** with a fresh test folder. Start the stand-in with `--ask-today` and build up some usage before the quota expires. Stop the stand-in, wait at least 30 seconds for counting to stop and the agent to save, then take the first sample. At the dev server's `/docs`, send `{"kind":"purge"}` to `POST /dev/commands` with the test admin token and check for `done` in `GET /dev/acks`. Compare the following fields before and after the signed purge. Expect `HasProgramLedger` to change from `True` to `False` and `UsedSeconds` to stay the same. A later tray report can still show aggregate time from the retained counters.
+
+   ```powershell
+   $saved = Get-Content -Raw "$data\state.json" | ConvertFrom-Json
+   [pscustomobject]@{
+       HasProgramLedger = "usage_by_subject" -in $saved.PSObject.Properties.Name
+       UsedSeconds = $saved.used_today_sec
+   }
+   ```
+
+Paste back the test results, the `received=status` and `received=today` lines, the sample used seconds, the ACL pass/fail result, and the purge result. Omit account names, session numbers and program names.
+
 ### Scripted demo scenarios
 
 When testing over Remote Desktop, you can run `demo_run.ps1` in one window and let `apps/agent/devkit/demo_auto.py` drive the verification checks in a second window without manual typing or watching a stopwatch by hand. Every status sample and the final `NAME | PASS/FAIL | detail` table are printed to the console and appended to `%LOCALAPPDATA%\OGK-demo\OGK\auto_report.txt`.
@@ -481,6 +606,48 @@ The local rule-change log lives at `%LOCALAPPDATA%\OGK-demo\OGK\rule_changes.jso
    ```powershell
    icacls "$env:ProgramData\OGK"
    ```
+
+### T-014 / T-045 / T-053 connected agent
+
+Use a disposable Windows VM and the local console. From the repository root in elevated PowerShell, prepare a fresh data folder. The access rules protect machine-scope DPAPI secrets and give the service and administrators access to the folder.
+
+```powershell
+$py = ".\.venv\Scripts\python.exe"
+$env:PYTHONPATH = (Resolve-Path "apps\agent").Path
+$env:ProgramData = Join-Path $env:LOCALAPPDATA "OGK-connected-test"
+$data = Join-Path $env:ProgramData "OGK"
+$secrets = Join-Path $data "secrets"
+$ca = Join-Path $env:ProgramData "ca"
+$state = Join-Path $env:ProgramData "server.json"
+New-Item -ItemType Directory -Path $data -Force | Out-Null
+icacls $data /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
+icacls $data /setowner '*S-1-5-32-544'
+New-Item -ItemType Directory -Path $secrets | Out-Null
+icacls $secrets /setowner '*S-1-5-32-544'
+& $py -m devkit.make_dev_ca --out $ca
+& $py -m devkit.provision --data-dir $data --state $state --server-url https://127.0.0.1:8443 `
+    --ca-file "$ca\ca.pem" --pin-file "$ca\pin.txt"
+& $py -m devkit.dev_server --state $state --cert "$ca\server.pem" --key "$ca\server.key"
+```
+
+In a second elevated PowerShell at the repository root, use the same data folder and run the agent with its named pipe. In a third PowerShell on the same desktop, run the stand-in and look for `connected` and `received=status`.
+
+```powershell
+# Agent window
+$env:ProgramData = Join-Path $env:LOCALAPPDATA "OGK-connected-test"
+.\.venv\Scripts\python.exe -m ogk_agent.service debug
+
+# Tray window
+.\.venv\Scripts\python.exe apps\agent\devkit\tray_stub.py
+```
+
+Use the server's `/docs` at `https://127.0.0.1:8443/docs` with the test CA trusted by the test client. Send the console's admin token in `X-Dev-Token`. Publish a policy through `POST /dev/policy` with the provisioned child ID. The dev server signs it. Then send `{"kind":"add_minutes","minutes":15}` and `{"kind":"lock"}` to `POST /dev/commands`. Check `GET /dev/acks` for one `done` per command. With the tray closed, an enforcement command should report `gate_closed`. Trigger a blocked app while the tray is connected and check `GET /dev/events/count` after the next sync.
+
+Check that `$data\secrets\refresh_token.bin` exists and a Standard account cannot read it. With the agent stopped, change the configured SPKI pin to a different valid test pin and restart. Expect `tls_pin_mismatch` and no authenticated WebSocket upgrade or HTTP request at the server. Restore the pin, stop the agent and tray with Ctrl+C, and run the DNS restore command from the agent window.
+
+```powershell
+.\.venv\Scripts\python.exe -m ogk_agent.service dns-restore
+```
 
 ## 5. Known traps
 

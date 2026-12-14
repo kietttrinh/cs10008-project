@@ -23,8 +23,10 @@ import threading
 from collections.abc import Callable, Sequence
 from importlib import import_module
 from pathlib import Path
+from typing import cast
 
 import structlog
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from ogk_core.domain.clock import Clock, TrustedTime
 from ogk_core.domain.offline import OfflinePolicyStrategy, get_strategy
 
@@ -38,15 +40,17 @@ from ogk_agent.modules.dns_config import (
 )
 from ogk_agent.modules.dns_guard.module import DnsGuard
 from ogk_agent.modules.dns_guard.pipeline import UdpUpstream
+from ogk_agent.modules.event_recorder import make_dns_block_publisher
 from ogk_agent.modules.policy_engine import PolicyEngine
 from ogk_agent.modules.policy_verifier import PolicyVerifier
 from ogk_agent.modules.rule_changes import RuleChangeRecorder
 from ogk_agent.modules.screen_time import ScreenTimeMeter
-from ogk_agent.platform.ports import SystemDnsConfigurator
+from ogk_agent.platform.ports import SecretStore, SystemDnsConfigurator
 from ogk_agent.platform.session_signals import SessionInfo
 from ogk_agent.platform.system_clock import SystemClock
 from ogk_agent.service.bus_messages import PolicyActivated, SessionChanged, TrayConnected, TrayLost
 from ogk_agent.service.config import AgentConfig, ConfigError, load_config
+from ogk_agent.service.connected_wiring import build_connected_modules
 from ogk_agent.service.event_bus import EventBus
 from ogk_agent.service.gate import EnforcementGate
 from ogk_agent.service.logging_setup import configure_logging
@@ -54,6 +58,7 @@ from ogk_agent.service.paths import service_data_dir
 from ogk_agent.service.resources import dev_tray_available, find_doh_endpoints, find_nt6_allowlist
 from ogk_agent.service.status import StatusWriter
 from ogk_agent.service.supervisor import Supervisor, SupervisorConfig
+from ogk_agent.service.tray_wiring import PipeServerFactory, build_tray_modules, windows_pipe_server
 from ogk_agent.store.pinned_keys import PinnedKeysError, load_pinned_keys
 from ogk_agent.store.policy_cache import PolicyCache
 from ogk_agent.store.rule_changes import RULE_CHANGES_FILENAME, RuleChangeStore
@@ -224,28 +229,60 @@ def _build_context(data_dir: Path, clock: Clock) -> tuple[EventBus, AgentContext
 
 
 def build_production_agent(
-    *, dev_tray: bool = False, platform: str | None = None, dns_configurator: SystemDnsConfigurator | None = None
+    *,
+    dev_tray: bool = False,
+    platform: str | None = None,
+    dns_configurator: SystemDnsConfigurator | None = None,
+    pipe_server: PipeServerFactory = windows_pipe_server,
+    secret_store: SecretStore | None = None,
 ) -> Agent:
-    """Share the gate, session lookup and verified policy across the production runtime."""
+    """Build the production modules around one bus and enforcement gate."""
     platform = sys.platform if platform is None else platform
     data_dir = service_data_dir(platform=platform)
     configure_logging(data_dir)
-    exempt_domains = find_nt6_allowlist(data_dir)
+    exempt_domains = tuple(sorted(find_nt6_allowlist(data_dir)))
     sessions = _production_session_info(platform)
-    if dev_tray and dev_tray_available() and os.environ.get("OGK_DEV_ANY_SESSION") == "1":
-        # Demo only (Remote Desktop): this session counts as the console. See the class docstring.
-        sessions = import_module("ogk_agent.service.dev_tray").CurrentSessionAsConsole(sessions)
-        print("DEV: OGK_DEV_ANY_SESSION is set, this session is treated as the console session", flush=True)
+    stand_in = dev_tray and dev_tray_available()
+    if stand_in:
+        sessions = _demo_sessions(sessions)
     gate = EnforcementGate(session_info=sessions)
 
     bus, ctx = _build_context(data_dir, SystemClock())
-    gate.attach(bus)
-    modules = _build_policy_modules(bus, ctx, gate, sessions, exempt_domains, platform)
+    gate.attach(bus)  # first subscriber: the gate is up to date before any module reacts
+    config, strategy = _runtime_config(data_dir)
+    keys = _pinned_keys(data_dir)
+    verifier = PolicyVerifier(keys, config.child_id) if config.child_id and keys else None
+    modules, meter, engine = _build_policy_modules(
+        bus, ctx, gate, sessions, exempt_domains, platform, (config, strategy), verifier
+    )
+    early, connected = build_connected_modules(
+        bus, ctx, config, platform=platform, keys=keys, meter=meter, engine=engine, gate=gate, secrets=secret_store
+    )
     if platform == "win32":
         modules.extend(_build_dns_modules(bus, ctx, gate, exempt_domains, dns_configurator))
-    if dev_tray and dev_tray_available():
-        modules.insert(0, _make_dev_tray(bus, ctx, sessions, platform))
-    return Agent(bus, ctx, modules)
+    if stand_in:
+        early.insert(0, _make_dev_tray(bus, ctx, sessions, platform))
+    elif platform == "win32":
+        modules += build_tray_modules(
+            bus,
+            ctx,
+            gate,
+            sessions=sessions,
+            status=meter.snapshot,
+            today=meter.today_rows,
+            lock_mode=config.lock_mode,
+            server=pipe_server(),
+        )
+    return Agent(bus, ctx, [*early, *modules, *connected])
+
+
+def _demo_sessions(sessions: SessionInfo) -> SessionInfo:
+    """Demo only (Remote Desktop): with the switch set, this session counts as the console."""
+    if os.environ.get("OGK_DEV_ANY_SESSION") != "1":
+        return sessions
+    wrapped: SessionInfo = import_module("ogk_agent.service.dev_tray").CurrentSessionAsConsole(sessions)
+    print("DEV: OGK_DEV_ANY_SESSION is set, this session is treated as the console session", flush=True)
+    return wrapped
 
 
 def _build_policy_modules(
@@ -255,13 +292,14 @@ def _build_policy_modules(
     sessions: SessionInfo,
     exempt_domains: Sequence[str],
     platform: str,
-) -> list[Module]:
-    data_dir = ctx.data_dir
-    config, strategy = _runtime_config(data_dir)
+    runtime: tuple[AgentConfig, OfflinePolicyStrategy],
+    verifier: PolicyVerifier | None,
+) -> tuple[list[Module], ScreenTimeMeter, PolicyEngine]:
+    data_dir, (config, strategy) = ctx.data_dir, runtime
     engine = PolicyEngine(
         bus,
         ctx,
-        verifier=_policy_verifier(data_dir, config.child_id),
+        verifier=verifier,
         child_id=config.child_id,
         cache=PolicyCache(data_dir / "policy.json"),
         strategy=strategy,
@@ -279,15 +317,14 @@ def _build_policy_modules(
         session_info=sessions,
         status_writer=StatusWriter(data_dir / "status.json"),
     )
-    # The meter must be listening before the engine announces the cached policy. AppGuard
-    # also subscribes at construction, so it learns the policy whichever way the order falls.
+    # Start the meter before the engine so it receives the cached policy.
     modules: list[Module] = [meter]
     app_guard = _app_guard_module(bus, ctx, gate, sessions, platform)
     if app_guard is not None:
         modules.append(app_guard)
     recorder = RuleChangeRecorder(bus, ctx, store=RuleChangeStore(data_dir / RULE_CHANGES_FILENAME))
     modules.extend((recorder, engine))
-    return modules
+    return modules, meter, engine
 
 
 def _build_dns_modules(
@@ -317,7 +354,14 @@ def _build_dns_modules(
         upstream.servers = [(server, 53) for server in servers]
 
     doh_hosts = [endpoint.host for endpoint in find_doh_endpoints(ctx.data_dir)]
-    guard = DnsGuard(bus, ctx, upstream=upstream, allowlist=exempt_domains, doh_hosts=doh_hosts)
+    guard = DnsGuard(
+        bus,
+        ctx,
+        upstream=upstream,
+        allowlist=exempt_domains,
+        doh_hosts=doh_hosts,
+        on_block=make_dns_block_publisher(bus),
+    )
     _bind_dns_gate(bus, gate, guard)
     dns_config = DnsConfigModule(
         bus,
@@ -396,14 +440,13 @@ def _runtime_config(data_dir: Path) -> tuple[AgentConfig, OfflinePolicyStrategy]
     return defaults, get_strategy(defaults.strategy)
 
 
-def _policy_verifier(data_dir: Path, child_id: str | None) -> PolicyVerifier | None:
-    """Without pinned keys and a child ID, use the engine's built-in policy."""
+def _pinned_keys(data_dir: Path) -> dict[str, Ed25519PublicKey]:
+    """Read the same signing keys for policy and command verification."""
     try:
-        keys = load_pinned_keys(data_dir / "keys.json")
+        return load_pinned_keys(data_dir / "keys.json")
     except (PinnedKeysError, RecursionError):
         log.warning("pinned_keys_load_failed", code="pinned_keys_unavailable")
-        return None
-    return PolicyVerifier(keys, child_id) if child_id and keys else None
+        return {}
 
 
 def _production_session_info(platform: str) -> SessionInfo:
@@ -433,8 +476,8 @@ def _make_dev_tray(bus: EventBus, ctx: AgentContext, sessions: SessionInfo, plat
             activity=locker.sample_activity,
             max_locks=tray_module.max_locks_from_environment(),
         )
-        return tray_module.DevTrayModule(bus, ctx, tray)
+        return cast(Module, tray_module.DevTrayModule(bus, ctx, tray))
     from ogk_agent.platform.fake.lock import FakeLocker
 
     tray = tray_module.DevTrayStandIn(bus, sessions, FakeLocker(), max_locks=tray_module.max_locks_from_environment())
-    return tray_module.DevTrayModule(bus, ctx, tray)
+    return cast(Module, tray_module.DevTrayModule(bus, ctx, tray))

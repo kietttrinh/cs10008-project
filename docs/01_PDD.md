@@ -37,7 +37,7 @@ Phụ huynh cần một công cụ giúp con dùng máy tính có giới hạn (
 
 - Không đọc nội dung tin nhắn, email, tài liệu; không chụp màn hình; không ghi phím; không lưu URL đầy đủ hay tiêu đề cửa sổ.
 - Không ẩn tiến trình/dịch vụ, không rootkit, không chống gỡ kiểu mã độc.
-- Không gửi dữ liệu tới bên thứ ba (không analytics, không crash reporter cloud).
+- Không gửi dữ liệu tới bên thứ ba (không analytics, không crash reporter cloud). Ngoại lệ duy nhất (cả nhóm quyết định 2026-12-13): thư đăng ký và thư đặt lại mật khẩu của phụ huynh trong bản demo được gửi qua Gmail SMTP; lý do và dữ liệu ghi trong `PRIVACY.md`. Dữ liệu của trẻ không bao giờ nằm trong các thư này.
 - Không hỗ trợ macOS/Android/iOS trong phạm vi đồ án.
 - Không giải mã HTTPS (không MITM proxy) — lọc ở tầng DNS là đủ cho mục tiêu và tôn trọng quyền riêng tư.
 - Không thử nghiệm trên trẻ thật hay máy người khác khi chưa có đồng ý; không dùng tên miền người lớn thật trong dữ liệu kiểm thử.
@@ -49,7 +49,7 @@ Phụ huynh cần một công cụ giúp con dùng máy tính có giới hạn (
 | **Phụ huynh – chị Lan, 38 tuổi** | Bận rộn, không rành kỹ thuật | Cài đặt 5 phút, xem báo cáo trên điện thoại, duyệt "xin thêm giờ" bằng 1 chạm | Điện thoại Android, trình duyệt Chrome |
 | **Trẻ – bé An, 9 tuổi** | Học lớp 4, dùng máy học online và chơi game | Biết còn bao nhiêu phút, hiểu vì sao bị chặn, xin thêm giờ khi đang làm bài | Laptop Windows 11, tài khoản Standard |
 | **Trẻ – bé Minh, 13 tuổi** | Rành máy, thử lách luật | Muốn được tôn trọng, có quyền khiếu nại "chặn nhầm" | PC Windows 10 |
-| **Admin – thầy Hùng** | Quản trị server phòng lab/trường | Cài server, sao lưu, xem audit, thu hồi thiết bị | Linux VPS |
+| **Admin – thầy Hùng** | Quản trị server phòng lab/trường | Cài server, sao lưu, xem audit, thu hồi thiết bị (qua CLI trên server, không có tài khoản trên dashboard) | Linux VPS |
 
 ## 4. Nguyên tắc thiết kế bắt buộc (NT1–NT6) → Biểu hiện trong sản phẩm
 
@@ -60,7 +60,7 @@ Phụ huynh cần một công cụ giúp con dùng máy tính có giới hạn (
 | NT3 | Trẻ có tiếng nói | Nút "Xin thêm giờ" và "Con nghĩ trang này bị chặn nhầm"; mọi yêu cầu có trạng thái và phản hồi | Yêu cầu → dashboard ≤ 5 s; phản hồi → tray ≤ 5 s |
 | NT4 | Mọi hành động giải thích được | Cửa sổ chặn: *"Ứng dụng Game.exe bị tạm dừng vì nhóm **Trò chơi** đã dùng hết 45 phút hôm nay. Luật do **Mẹ** đặt ngày 12/10."* | 100% sự kiện `blocked_*` có thông báo |
 | NT5 | Minh bạch hai chiều | Màn hình "Hôm nay em đã dùng gì" + tab "Bố mẹ đã thay đổi gì" (đọc audit log) | Vai trò `child-view` xem được audit của chính mình |
-| NT6 | An toàn tuyệt đối ưu tiên | Danh sách miễn chặn vĩnh viễn **hard-coded + ký**: cổng trường, 111, dịch vụ khẩn cấp; khóa máy dùng màn hình khóa của Windows (không chặn cuộc gọi khẩn cấp OS) | Test: policy cố chặn `111.gov.vn`-style mục miễn trừ → bị bỏ qua |
+| NT6 | An toàn tuyệt đối ưu tiên | Danh sách miễn chặn vĩnh viễn **hard-coded + ký**: cổng trường, 111, dịch vụ khẩn cấp. Theo kế hoạch T-079, tray sẽ hiện cửa sổ khóa toàn màn hình với lý do, người đặt luật, nút "Xin thêm giờ" và các số khẩn cấp. Trong thời gian chờ triển khai, agent dùng màn hình khóa của Windows. Ở mọi chế độ, Ctrl+Alt+Del và các tính năng khẩn cấp luôn dùng được. | Test: policy cố chặn `111.gov.vn`-style mục miễn trừ → bị bỏ qua |
 
 ## 5. Phạm vi chức năng
 
@@ -73,7 +73,7 @@ Ký hiệu mức: **[M]** Bắt buộc · **[S]** Nên có · **[C]** Có thì t
 | F1.1 | M | Là phụ huynh, tôi đặt hạn mức theo ngày riêng cho ngày thường và cuối tuần | Given quota 3 phút; When trẻ dùng liên tục; Then máy khóa ở phút 3 ± 5 s (sau ân hạn 60 s) |
 | F1.2 | M | Là phụ huynh, tôi đặt lịch tuần cho phép/khóa độ phân giải 30 phút (ma trận 7×48) | Given ô hiện tại = khóa; Then máy khóa trong ≤ 5 s kể từ đầu ô |
 | F1.3 | M | Hệ thống chỉ đếm thời gian dùng thực | Không tính khi màn hình khóa, phiên ngắt, hoặc không thao tác > 5 phút; sai số ≤ ±30 s/giờ so với đồng hồ bấm tay |
-| F1.4 | M | Là trẻ, em được cảnh báo trước 10, 5, 1 phút và có 60 s ân hạn để lưu bài | Quan sát toast ở 3 mốc; đếm ngược 60 s hiển thị toàn màn hình nhưng có nút "Lưu bài xong" |
+| F1.4 | M | Là trẻ, em được cảnh báo trước 10, 5, 1 phút và có 60 s ân hạn để lưu bài | Quan sát toast ở 3 mốc; thẻ đếm ngược 60 s luôn nổi trên cùng (thu gọn/kéo thả được để không che hộp thoại lưu bài) có nút "Em lưu bài xong rồi" |
 | F1.5 | M | Hệ thống chống chỉnh đồng hồ | Lùi đồng hồ 3 giờ: quota không tăng; ghi sự kiện (ghi qua `type=locked`/audit `clock_tamper` ở heartbeat status) |
 | F1.6 | S | Ngân sách theo nhóm ứng dụng (học tập không giới hạn, trò chơi 45 phút) | Hai bộ đếm độc lập; dùng game không trừ quota học tập |
 | F1.7 | C | Thưởng giờ khi hoàn thành nhiệm vụ | Phụ huynh tạo nhiệm vụ → đánh dấu hoàn thành → +N phút |
@@ -106,11 +106,11 @@ Ký hiệu mức: **[M]** Bắt buộc · **[S]** Nên có · **[C]** Có thì t
 
 | ID | Mức | Yêu cầu | Nghiệm thu |
 |----|-----|---------|-----------|
-| F4.1 | M | Mô hình 1 phụ huynh : n trẻ : m thiết bị; một máy có thể do nhiều trẻ dùng chung (mỗi trẻ một tài khoản Windows) và một trẻ có thể dùng nhiều máy (T-084, đề xuất) | ERD + test: 2 trẻ × 2 máy, một máy gắn với 2 trẻ, một trẻ gắn với 2 máy |
+| F4.1 | M | Mô hình 1 phụ huynh : n trẻ : m thiết bị; một máy có thể do nhiều trẻ dùng chung (mỗi trẻ một tài khoản Windows) và một trẻ có thể dùng nhiều máy (T-084) | ERD + test: 2 trẻ × 2 máy, một máy gắn với 2 trẻ, một trẻ gắn với 2 máy |
 | F4.2 | M | Thay đổi chính sách hiệu lực ≤ 60 s; lệnh khẩn ≤ 5 s | Đo bằng script `tools/latency_probe.py` |
 | F4.3 | M | Chính sách có `version` tăng dần và chữ ký toàn vẹn; agent từ chối policy bị sửa hoặc cũ hơn | Sửa 1 byte → agent từ chối, giữ policy cũ, báo lỗi ở heartbeat |
 | F4.4 | M | Audit log mọi thay đổi: ai, lúc nào, IP nào, giá trị cũ/mới; trẻ xem được | Audit append-only, có chuỗi băm (hash chain) |
-| F4.5 | M | Ghép đôi bằng mã 8 ký tự, hạn 10 phút (ghi nhận đồng ý của cha mẹ — NĐ 13/2023); cùng loại mã này cũng dùng để thêm một hồ sơ trẻ khác vào máy đã ghép đôi (T-084, đề xuất) | Mã dùng 1 lần; hết hạn → 410 Gone |
+| F4.5 | M | Ghép đôi bằng mã 8 ký tự, hạn 10 phút (ghi nhận đồng ý của cha mẹ — NĐ 13/2023); cùng loại mã này cũng dùng để thêm một hồ sơ trẻ khác vào máy đã ghép đôi (T-084) | Mã dùng 1 lần; hết hạn → 410 Gone |
 | F4.6 | M | Heartbeat 60 s; lệnh khẩn qua WebSocket; chế độ ngoại tuyến + đồng bộ lô idempotent | Rút dây mạng 10 phút → cắm lại → không trùng, không mất sự kiện |
 | F4.7 | M | Chính sách hết hạn sau N ngày mất kết nối: nhóm chọn **Degraded-safe** (xem §7) | Giả lập 8 ngày offline → chuyển chế độ đúng thiết kế |
 
@@ -135,12 +135,12 @@ Chi tiết ở [`04_SECURITY_CIA.md`](04_SECURITY_CIA.md). Tóm tắt yêu cầu
 
 | Hạng mục | Yêu cầu |
 |----------|---------|
-| Xác thực phụ huynh | Argon2id; mật khẩu ≥ 10 ký tự; khóa 15 phút sau 5 lần sai; rate-limit theo IP; TOTP (điểm cộng) |
+| Xác thực phụ huynh | Phụ huynh tự đăng ký bằng email + mật khẩu, sau khi xác minh email bằng link gửi qua email (15 phút, dùng một lần; đăng ký mở, tổ chức vận hành server có thể đóng; cần SMTP; T-085); quên mật khẩu thì đặt lại qua link gửi email (5 phút, dùng một lần; T-085); Argon2id; mật khẩu ≥ 10 ký tự; khóa 15 phút sau 5 lần sai; rate-limit theo IP; TOTP (điểm cộng) |
 | Phiên | Cookie `HttpOnly; Secure; SameSite=Lax`; hạn 12 h; logout hủy phiên server-side; CSRF cho mọi request ghi |
 | Kênh truyền | TLS 1.2+ (khuyến nghị 1.3); agent **ghim SPKI** của server, sai → từ chối |
 | Định danh thiết bị | Access token 15 phút + refresh token xoay vòng; gắn `device_id`; danh sách thu hồi |
 | Lưu trữ | AES-GCM cho trường nhạy cảm; khóa từ biến môi trường (server) / DPAPI (agent); băm bí mật thiết bị |
-| Phân quyền | `parent`, `child-view`, `admin`; kiểm tra sở hữu **ở tầng truy vấn** (chống IDOR) |
+| Phân quyền | `parent`, `child-view`; kiểm tra sở hữu **ở tầng truy vấn** (chống IDOR). Không có tài khoản admin: bên vận hành dùng CLI trên server, chạy bằng user hệ thống `ogk` qua `sudo`, và ứng dụng không trả dữ liệu của trẻ cho bên vận hành (T-085) |
 | Đặc quyền cục bộ | Trẻ dùng tài khoản Standard; `C:\ProgramData\OGK` ACL chỉ SYSTEM + Administrators ghi |
 | Chống lạm dụng | Không chế độ ẩn; không có icon → agent tự dừng cưỡng chế |
 
@@ -156,6 +156,7 @@ sequenceDiagram
     participant S as Server
     participant A as Agent (máy trẻ)
     actor C as Trẻ
+    P->>D: Lần đầu: nhập email, mở link trong thư (15 phút), chọn tên con sẽ thấy và mật khẩu — T-085
     P->>D: Đăng nhập, "Thêm thiết bị cho An"
     D->>S: POST /api/v1/enroll-codes {child_id}
     S-->>D: code = "K7QM-2XPA" (hạn 10 phút, 1 lần)
@@ -173,7 +174,7 @@ sequenceDiagram
 1. Đăng nhập Windows → tray hiện "Còn 90 phút hôm nay".
 2. Mở trình duyệt học bài → DNS cho `olm.vn` được cho phép (nhóm giáo dục, không trừ ngân sách trò chơi).
 3. Mở game → AppGuard nhận diện SHA-256 thuộc nhóm "Trò chơi" → bộ đếm nhóm chạy.
-4. Còn 10/5/1 phút → toast. Hết giờ → đếm ngược 60 s → khóa phiên (LockWorkStation) và cửa sổ lý do.
+4. Còn 10/5/1 phút → toast. Hết giờ → đếm ngược 60 s → khóa. Theo kế hoạch T-079, tray sẽ hiện cửa sổ khóa toàn màn hình với lý do, người đặt luật, nút "Xin thêm giờ" và các số khẩn cấp. Trong thời gian chờ triển khai, agent dùng màn hình khóa của Windows. Ở mọi chế độ, Ctrl+Alt+Del và các tính năng khẩn cấp luôn dùng được.
 5. Bấm "Xin thêm giờ (15 phút) — lý do: làm nốt bài tập" → phụ huynh nhận thông báo → Duyệt → WebSocket → mở khóa < 5 s.
 
 ### 6.3 Trẻ báo chặn nhầm
@@ -209,7 +210,7 @@ Lập luận khi vấn đáp: *Fail-open hoàn toàn* biến "rút dây mạng" 
 
 1. Đọc nội dung tin nhắn, email, tài liệu.
 2. Ẩn tiến trình, ẩn dịch vụ, rootkit, chống gỡ kiểu mã độc.
-3. Gửi dữ liệu tới dịch vụ bên thứ ba.
+3. Gửi dữ liệu tới dịch vụ bên thứ ba. Ngoại lệ duy nhất: thư đăng ký và đặt lại mật khẩu trong bản demo qua Gmail SMTP (`PRIVACY.md`).
 4. Thử nghiệm trên trẻ thật hoặc máy người khác khi chưa đồng ý.
 5. Dùng tên miền nội dung người lớn thật trong bộ kiểm thử (dùng `*.example`, `*.test`, `*.invalid` theo RFC 2606/6761, hoặc miền nhóm tự đăng ký).
 

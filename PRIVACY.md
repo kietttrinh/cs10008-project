@@ -2,9 +2,9 @@
 
 > Nguyên tắc: **trường nào không giải thích được mục đích thì không được tồn tại.** Mọi thay đổi bảng này phải được duyệt trong PR có nhãn `privacy` (agent coding được cấu hình để từ chối thêm trường mà không cập nhật file này).
 >
-> Các dòng đánh dấu *(T-084, đề xuất)* mô tả dữ liệu chỉ tồn tại sau khi thiết kế nhiều hồ sơ trong `docs/specs/T-084.md` được duyệt và triển khai.
+> Các dòng đánh dấu *(T-084)* mô tả dữ liệu của thiết kế nhiều hồ sơ đã được duyệt trong `docs/specs/T-084.md`; dữ liệu này chỉ tồn tại sau khi thiết kế được triển khai.
 >
-> Cơ sở: Nghị định 13/2023/NĐ-CP về bảo vệ dữ liệu cá nhân — dữ liệu của trẻ em được xử lý khi có sự đồng ý của cha mẹ/người giám hộ (ghi nhận tại bước ghép đôi thiết bị). Dữ liệu chỉ nằm trên máy chủ do gia đình/nhà trường vận hành; **không gửi cho bất kỳ bên thứ ba nào**.
+> Cơ sở: Nghị định 13/2023/NĐ-CP về bảo vệ dữ liệu cá nhân — dữ liệu của trẻ em được xử lý khi có sự đồng ý của cha mẹ/người giám hộ (ghi nhận tại bước ghép đôi thiết bị). Dữ liệu chỉ nằm trên máy chủ do gia đình/nhà trường vận hành; **không gửi cho bất kỳ bên thứ ba nào**. Ngoại lệ **duy nhất** của dự án, do cả nhóm quyết định: thư đăng ký và thư đặt lại mật khẩu của phụ huynh trong **bản demo** được gửi qua Gmail (xem đoạn "Gửi email qua Gmail" ở mục 2); dữ liệu của trẻ không bao giờ nằm trong các thư này. Dữ liệu tài khoản của chính phụ huynh (email, tên hiển thị, hash mật khẩu, ngôn ngữ) được xử lý để cung cấp tài khoản mà phụ huynh tự đăng ký, với sự đồng ý của họ khi tạo tài khoản; tổ chức hoặc công ty vận hành máy chủ chịu trách nhiệm về dữ liệu trên máy chủ đó.
 
 ## 1. Sự kiện sử dụng (bảng `usage_event`)
 
@@ -23,7 +23,7 @@
 
 | Trường | Mục đích | Bảo vệ | Thời hạn | Ai xem |
 |--------|---------|--------|----------|--------|
-| Email phụ huynh | Đăng nhập | AES-256-GCM + HMAC để tra cứu | Đến khi xóa tài khoản | Chính phụ huynh; admin (chỉ khi hỗ trợ) |
+| Email phụ huynh | Đăng nhập | AES-256-GCM + HMAC để tra cứu | Đến khi xóa tài khoản | Chính phụ huynh; bên vận hành, qua CLI trên server (chỉ khi hỗ trợ) |
 | Tên hiển thị của phụ huynh (`parent.account_name_enc`, ví dụ "Mẹ") | Cho trẻ biết ai đặt luật / ai khóa máy (NT4: "Luật do **Mẹ** đặt") **mà không lộ email hay id** | AES-256-GCM | Đến khi xóa tài khoản | Phụ huynh; trẻ |
 | Người gửi lệnh (`command.created_by`) | Biết ai đã gửi lệnh khóa / thêm giờ (NT4, kiểm toán) | Id nội bộ của tài khoản (không phải email); NULL khi tài khoản bị xóa | Cùng lệnh | Không hiển thị (trẻ chỉ thấy tên hiển thị ở trên) |
 | Băm mật khẩu | Xác thực | Argon2id (không đảo ngược) | Đến khi xóa tài khoản | Không ai |
@@ -36,11 +36,28 @@
 | Public key thiết bị | Xác thực thiết bị | Công khai theo bản chất | Đến khi gỡ thiết bị | Không hiển thị |
 | Băm refresh token | Phiên thiết bị | SHA-256 | 30 ngày | Không ai |
 | Băm mã ghép đôi (`enroll_code`) | Ghép đôi máy mới với đúng trẻ, hoặc thêm một trẻ khác vào máy đã ghép đôi | SHA-256 (không lưu mã gốc) | Hiệu lực 10 phút, dùng 1 lần; xóa cùng trẻ | Không ai |
-| *(T-084, đề xuất)* Chủ sở hữu thiết bị (`device.parent_id`) | Máy thuộc về phụ huynh đã ghép đôi nó, nên xóa một trẻ không bao giờ xóa máy hay dữ liệu của anh/chị/em | Id tài khoản nội bộ | Đến khi gỡ thiết bị hoặc xóa tài khoản | Không hiển thị |
-| *(T-084, đề xuất)* Liên kết giữa thiết bị và trẻ (`device_profile`: `device_id`, `child_id`, `created_at`) | Nhiều trẻ có thể dùng chung một máy và một trẻ có thể dùng nhiều máy; kiểm tra sự kiện hoặc lệnh nêu đúng trẻ thật sự dùng máy đó. **Không chứa tên tài khoản Windows hay SID** | Chỉ có id nội bộ | Đến khi xóa trẻ, thiết bị hoặc liên kết | Phụ huynh |
-| *(T-084, đề xuất)* Trẻ được lệnh nhắm tới (`command.child_id`) | Lệnh khóa, thêm giờ hoặc xóa dữ liệu chỉ tác động lên một trẻ (là một phần của lệnh đã ký) | Id nội bộ | Như lệnh | Không hiển thị |
+| Yêu cầu đăng ký (`signup_request`: email đã mã hóa, HMAC của email, băm token, ngôn ngữ, thời điểm tạo, hết hạn, đã dùng) | Xác minh người đăng ký đọc được hộp thư của email đó trước khi tạo tài khoản, để không ai đăng ký được bằng email của người khác (T-085) | Email: AES-256-GCM, tra cứu bằng HMAC; token: chỉ lưu SHA-256 | Link hết hạn sau 15 phút, dùng một lần; email mã hóa bị xóa ngay khi link được dùng; dòng dữ liệu giữ 24 giờ kể từ lúc tạo (để đếm giới hạn 3 mail mỗi địa chỉ và 50 mail mỗi ngày), rồi xóa trong ngày kế tiếp cùng email mã hóa nếu link chưa dùng | Không ai |
+| Mã đặt lại mật khẩu (`password_reset`: băm token, thời điểm tạo, hết hạn, đã dùng) | Cho phụ huynh tự đặt lại mật khẩu qua link gửi email (T-085) | Chỉ lưu SHA-256 (link không được lưu ở server) | Link hết hạn sau 5 phút, dùng một lần; dòng dữ liệu giữ 24 giờ kể từ lúc tạo (để đếm giới hạn 20 mail/ngày), rồi xóa trong ngày kế tiếp | Không ai |
+| *(T-084)* Chủ sở hữu thiết bị (`device.parent_id`) | Máy thuộc về phụ huynh đã ghép đôi nó, nên xóa một trẻ không bao giờ xóa máy hay dữ liệu của anh/chị/em | Id tài khoản nội bộ | Đến khi gỡ thiết bị hoặc xóa tài khoản | Không hiển thị |
+| *(T-084)* Việc gỡ một trẻ khỏi máy đang chờ hoàn tất (`device_removal`: `device_id`, `child_id`, `created_at`, id của lệnh gửi gần nhất, `done_at`) | Bảo đảm máy xóa dữ liệu của trẻ trên máy sau khi gỡ liên kết hoặc xóa trẻ, kể cả khi máy đang offline, bằng một lệnh có chữ ký | Chỉ có id nội bộ | Đến khi máy báo đã dọn xong (dòng đã xong bị xóa ở lần chạy dọn dữ liệu hằng ngày), hoặc đến khi thiết bị bị thu hồi; ghép đôi lại cùng trẻ đó thì dòng đang chờ bị xóa ngay | Phụ huynh |
+| *(T-084)* Liên kết giữa thiết bị và trẻ (`device_profile`: `device_id`, `child_id`, `created_at`) | Nhiều trẻ có thể dùng chung một máy và một trẻ có thể dùng nhiều máy; kiểm tra sự kiện hoặc lệnh nêu đúng trẻ thật sự dùng máy đó. **Không chứa tên tài khoản Windows hay SID** | Chỉ có id nội bộ | Đến khi xóa trẻ, thiết bị hoặc liên kết | Phụ huynh |
+| *(T-084)* Trẻ được lệnh nhắm tới (`command.child_id`) | Lệnh khóa, thêm giờ hoặc xóa dữ liệu chỉ tác động lên một trẻ (là một phần của lệnh đã ký) | Id nội bộ | Như lệnh | Không hiển thị |
 
 Cookie `ogk_lang` (`vi`/`en`, 1 năm) chỉ lưu lựa chọn ngôn ngữ ở trang đăng nhập; không dùng để theo dõi.
+
+Cookie `__Host-ogk_pre` (giá trị ngẫu nhiên, 1 giờ) chỉ dùng chống CSRF trên bốn trang khi chưa đăng nhập (đăng ký, hoàn tất đăng ký, quên mật khẩu, đặt mật khẩu mới) và bị xóa khi đăng ký xong; thời điểm phát trang (dùng để chặn bot gửi form quá nhanh) nằm trong token của trang, không lưu ở đâu khác; cookie phiên (`HttpOnly; Secure; SameSite=Lax`, 12 giờ) chỉ chứa một mã phiên ngẫu nhiên. Không cookie nào dùng để theo dõi.
+
+Chưa có chức năng tự xóa tài khoản (T-085): tài khoản và dữ liệu đi kèm được giữ đến khi bên vận hành máy chủ xóa. Việc xóa gồm hai bước: trước hết gỡ mọi hồ sơ trẻ khỏi các máy để từng máy tự dọn dữ liệu cục bộ và xác nhận; sau đó mới xóa tài khoản và dữ liệu trên máy chủ, khi mọi máy đã xác nhận hoặc đã quá 30 ngày không kết nối (T-046, T-084). Log kỹ thuật của máy chủ không chứa email, mật khẩu, tên hiển thị hay `subject` (bộ lọc `redact_pii`) và được giữ theo cấu hình xoay vòng log của bên vận hành.
+
+Khi phụ huynh đăng ký hoặc yêu cầu đặt lại mật khẩu (T-085), địa chỉ email của họ và link (đăng ký: 15 phút; đặt lại: 5 phút; dùng một lần) được gửi qua máy chủ SMTP: Gmail trong bản demo (đoạn dưới), máy chủ mail của tổ chức vận hành khi triển khai thật. Email không chứa dữ liệu của trẻ hay địa chỉ IP. Sau đó, như mọi email, thư còn đi qua nhà cung cấp hộp thư của chính phụ huynh (ví dụ Gmail hoặc Outlook, do phụ huynh chọn khi đăng ký bằng địa chỉ đó). Mail báo "mật khẩu đã được đổi", và mail báo "đã tắt xác minh hai bước" (khi bên vận hành tắt theo yêu cầu hỗ trợ của phụ huynh), chỉ có thời điểm và cách liên hệ bên vận hành, không có link. Máy chủ không gửi thư nào khác (không có thư "bạn đã có tài khoản", không có thư quảng cáo).
+
+**Gửi email qua Gmail (chỉ trong bản demo của đồ án; ngoại lệ duy nhất về bên thứ ba).** Trong bản demo, thư đăng ký và thư đặt lại mật khẩu được gửi qua máy chủ SMTP của Google (`smtp.gmail.com`), từ một tài khoản Gmail riêng mà nhóm chỉ dùng cho đồ án.
+- *Lý do:* máy lab không gửi thư tới hộp thư thật được (nhà mạng chặn cổng 25 gửi ra, thư từ IP gia đình bị coi là spam). Không có Gmail thì phụ huynh không nhận được link trên điện thoại, nên không đăng ký hay đặt lại mật khẩu được.
+- *Dữ liệu gửi đi:* địa chỉ email của phụ huynh, link (có token dùng một lần, hết hạn sau 15 phút với đăng ký, 5 phút với đặt lại), thời điểm gửi và ngôn ngữ thư. Không có dữ liệu của trẻ, không có địa chỉ IP, không có mật khẩu.
+- *Ai đọc được:* Google; nhà cung cấp hộp thư của phụ huynh; thành viên nhóm giữ tài khoản Gmail gửi (Gmail tự lưu một bản sao mỗi thư vào mục Đã gửi).
+- *Bảo vệ:* tài khoản bật xác minh 2 bước, chỉ một thành viên giữ; App Password chỉ nằm trong một file mà chỉ máy chủ đọc được; tối đa 50 thư đăng ký và 100 thư đặt lại mỗi ngày.
+- *Thời gian lưu:* mục Đã gửi được xóa sau mỗi buổi test hoặc demo; App Password bị thu hồi và tài khoản Gmail bị xóa khi kết thúc học phần. Link trong thư hết tác dụng sau thời hạn hoặc sau một lần dùng, vì máy chủ chỉ lưu hash của token. Thư trong hộp thư của phụ huynh do phụ huynh tự quản lý.
+- *Bản triển khai thật:* dùng máy chủ mail của tổ chức vận hành, không dùng tài khoản Gmail của nhóm.
 
 ## 3. Yêu cầu của trẻ (bảng `child_request`)
 
@@ -58,14 +75,18 @@ Cookie `ogk_lang` (`vi`/`en`, 1 năm) chỉ lưu lựa chọn ngôn ngữ ở tr
 
 | Trường | Mục đích | Thời hạn | Ai xem |
 |--------|---------|----------|--------|
-| `ts`, `actor_id`, `actor_role`, `action`, `target` | Minh bạch hai chiều (NT5), trách nhiệm giải trình | 1 năm (dài hơn sự kiện vì là bằng chứng thay đổi luật; không chứa dữ liệu sử dụng) | Phụ huynh; **trẻ xem được thay đổi luật của mình**; admin |
-| `ip` | Phát hiện truy cập bất thường vào tài khoản phụ huynh; ghi nơi diễn ra ghép đôi thiết bị (bằng chứng đồng ý `consent_recorded`, Nghị định 13/2023) và nơi phát sinh nghi vấn đánh cắp token thiết bị (`token_reuse_detected`) | 1 năm | Phụ huynh; admin (trẻ không thấy IP) |
+| `ts`, `actor_id`, `actor_role`, `action`, `target` | Minh bạch hai chiều (NT5), trách nhiệm giải trình | 1 năm (dài hơn sự kiện vì là bằng chứng thay đổi luật; không chứa dữ liệu sử dụng) | Phụ huynh; **trẻ xem được thay đổi luật của mình**; bên vận hành (qua CLI) |
+| `ip` | Phát hiện truy cập bất thường vào tài khoản phụ huynh; ghi nơi diễn ra ghép đôi thiết bị (bằng chứng đồng ý `consent_recorded`, Nghị định 13/2023) và nơi phát sinh nghi vấn đánh cắp token thiết bị (`token_reuse_detected`); **không** ghi khi tạo tài khoản (`parent.registered` để `ip` trống, T-085) | 1 năm | Phụ huynh; bên vận hành, qua CLI (trẻ không thấy IP) |
 | `old_value`, `new_value` | Biết luật thay đổi thế nào | 1 năm | Phụ huynh; trẻ |
 | `prev_hash`, `hash` | Phát hiện sửa/xóa nhật ký | 1 năm | Không hiển thị |
 
 Dòng `device.clock_tamper_detected` do hệ thống ghi khi máy của trẻ báo đồng hồ bị chỉnh: chỉ có mã thiết bị và thời điểm (không có độ lệch giờ, không có IP), tối đa 1 dòng/giờ/máy. Như mọi dòng nhật ký, nó được giữ 1 năm kể cả khi máy bị gỡ. Trẻ xem được dòng này cùng các thay đổi luật của mình (NT5).
 
 Dòng `device.deprovisioned` do hệ thống ghi khi một máy không còn hồ sơ trẻ nào xác nhận đã dọn xong dữ liệu trên máy và server thu hồi máy đó (T-084 §3.10): chỉ có mã thiết bị và thời điểm (không có IP, không có dữ liệu sử dụng), mỗi máy một dòng. Như mọi dòng nhật ký, nó được giữ 1 năm kể cả khi máy bị gỡ; phụ huynh xem được.
+
+Với thao tác chạy qua CLI trên server, audit ghi `actor_role = system` và tên user Linux của người vận hành (`operator`), để biết ai chịu trách nhiệm (T-085). Không có tài khoản admin.
+
+Khi máy chủ dùng hết hạn mức mail trong ngày, audit ghi một dòng `mail.quota_exhausted` (`actor_role = system`) chỉ với tên luồng (đăng ký hoặc đặt lại), để bên vận hành biết; dòng này không có email hay IP (T-085).
 
 IPC `PolicyChanges` và góc nhìn của trẻ trên trang nhật ký kiểm toán chỉ hiển thị thay đổi luật đã ký và tên hiển thị (`actor_display`); không gửi IP, email hay dữ liệu sử dụng bổ sung.
 
@@ -74,15 +95,20 @@ IPC `PolicyChanges` và góc nhìn của trẻ trên trang nhật ký kiểm to�
 | Dữ liệu | Mục đích | Thời hạn |
 |---------|---------|----------|
 | Policy đã ký gần nhất của **từng trẻ** gắn với máy này (`policies\<child_id>.json`) và mốc chống rollback (`<child_id>.floor`) | Hoạt động khi mất mạng; nhiều trẻ có thể dùng chung máy, mỗi trẻ có quy tắc riêng | Đến khi có policy mới; bị xóa cho một trẻ khi trẻ bị gỡ liên kết hoặc khi gỡ cài đặt máy |
-| *(T-084, đề xuất)* Ánh xạ tài khoản–trẻ (`profiles.json`: SID tài khoản Windows → `child_id`) | Biết quy tắc của trẻ nào áp dụng khi một tài khoản Windows đang dùng máy. **Không bao giờ gửi lên server, không bao giờ ghi vào bất kỳ log nào, chỉ SYSTEM và Administrators đọc được**; tên tài khoản hoàn toàn không được lưu | Xóa khi hồ sơ bị gỡ liên kết hoặc khi gỡ cài đặt |
-| *(T-084, đề xuất)* Bộ đếm theo từng trẻ (`state.json`: ngày, số giây đã dùng, ngân sách theo danh mục, và các trường agent đã giữ sẵn ở đó — mốc thời gian tin cậy, trạng thái cảnh báo, số phút cộng thêm, tên phụ huynh đã khóa, lịch ghi đè) | Giữ hạn mức hằng ngày đúng qua các lần khởi động lại và khi các trẻ đổi tài khoản. Lệnh `purge` không đặt lại các bộ đếm này (làm vậy sẽ tặng thêm giờ miễn phí) | Đến khi trẻ bị gỡ liên kết hoặc gỡ cài đặt máy |
-| *(T-084, đề xuất)* Giá trị cũ của thiết lập chuyển đổi người dùng nhanh của Windows (do installer lưu) | Khôi phục thiết lập của máy khi gỡ cài đặt; áp dụng cho cả máy, không theo từng trẻ | Đến khi gỡ cài đặt |
-| Outbox sự kiện (mỗi dòng mang `child_id` của nó) | Đồng bộ sau khi có mạng | Xóa ngay khi server xác nhận; các dòng của một trẻ bị xóa khi có lệnh `purge` cho trẻ đó |
+| *(T-084)* Ánh xạ tài khoản–trẻ (`profiles.json`: SID tài khoản Windows → `child_id`) | Biết quy tắc của trẻ nào áp dụng khi một tài khoản Windows đang dùng máy. **Không bao giờ gửi lên server, không bao giờ ghi vào bất kỳ log nào, chỉ SYSTEM và Administrators đọc được**; tên tài khoản hoàn toàn không được lưu | Xóa khi hồ sơ bị gỡ liên kết hoặc khi gỡ cài đặt |
+| *(T-084)* Bộ đếm theo từng trẻ (`state.json`: ngày, số giây đã dùng, ngân sách theo danh mục, và các trường agent đã giữ sẵn ở đó — mốc thời gian tin cậy, trạng thái cảnh báo, số phút cộng thêm, tên phụ huynh đã khóa, lịch ghi đè) | Giữ hạn mức hằng ngày đúng qua các lần khởi động lại và khi các trẻ đổi tài khoản. Lệnh `purge` không đặt lại các bộ đếm này (làm vậy sẽ tặng thêm giờ miễn phí) | Đến khi trẻ bị gỡ liên kết hoặc gỡ cài đặt máy |
+| Sổ thời lượng sử dụng theo chương trình hôm nay (`state.json`): tên tệp thực thi, mã danh mục và số giây đã dùng hôm nay, tối đa 100 mục | Hiển thị cho trẻ trong khay hệ thống («Hôm nay con đã dùng gì»). Cho đến khi có ánh xạ tài khoản–trẻ (T-084), tài khoản Windows nào đang dùng máy đều xem được sổ này, nên máy chỉ nên do một trẻ dùng. Không bao giờ gửi lên máy chủ, ghi vào nhật ký hay tệp trạng thái. Tệp `state.json` chỉ SYSTEM và Administrators đọc được sau khi bộ cài đặt siết quyền thư mục dữ liệu (T-060/T-053); trước đó các tài khoản cục bộ khác có thể đọc được | Xóa khi sang ngày mới và khi chạy lệnh `purge` (giữ nguyên bộ đếm). *(Dự kiến: khi trẻ bị gỡ liên kết, T-084, và khi gỡ cài đặt, T-060; cho đến lúc đó script gỡ dịch vụ khi phát triển vẫn giữ lại tệp.)* |
+| *(T-084)* Dấu đang dọn dữ liệu (`deprovision.json`: các `child_id` đang được xóa, có đang hủy ghép đôi cả máy hay không, thời điểm bắt đầu) | Xóa xong dữ liệu của trẻ kể cả khi máy bị treo hoặc khởi động lại giữa chừng, và không bao giờ kích hoạt lại một trẻ đang bị xóa | Xóa ngay khi dọn xong |
+| *(T-084)* Giá trị cũ của thiết lập chuyển đổi người dùng nhanh của Windows (do installer lưu) | Khôi phục thiết lập của máy khi gỡ cài đặt; áp dụng cho cả máy, không theo từng trẻ | Đến khi gỡ cài đặt |
+| Outbox sự kiện (`outbox.sqlite3`, tệp WAL/SHM và bản lỗi được cách ly) | Đồng bộ sự kiện sau khi có mạng | Hàng đợi tối đa 50.000 sự kiện. Xóa từng sự kiện khi server xác nhận; lệnh `purge` xóa cả hàng đợi và bản cách ly *(T-084: mỗi dòng mang `child_id` và `purge` của một trẻ chỉ xóa các dòng của trẻ đó)* |
+| Mã lệnh đã dùng và hạn dùng (`seen_commands.json`) | Ngăn chạy lại lệnh đã ký. Tệp chỉ chứa mã lệnh, hạn dùng (`not_after`) và hai mốc chống phát lại (đặt khi phát hiện tệp bị hỏng, hoặc khi dọn mã cũ); không chứa dữ liệu về trẻ | Mỗi mã được giữ ít nhất đến `not_after` + 1 giờ và được dọn ở lần ghi nhận lệnh kế tiếp sau đó. Tối đa 512 mã; khi đầy, lệnh mới bị từ chối chứ không bỏ mã cũ. Hai mốc được giữ lại trong tệp. Lệnh `purge` giữ lại tệp, nếu không lệnh cũ có thể bị phát lại. Tệp được xóa khi gỡ cài đặt bằng bộ cài đặt dự kiến ở T-060 (script gỡ dịch vụ dùng khi phát triển hiện vẫn giữ lại thư mục dữ liệu) |
+| Refresh token và dấu băm khi đang xoay token (`secrets/refresh_token.bin`, `secrets/refresh_uncertain.bin` trên Windows, mã hóa bằng DPAPI) | Xác thực thiết bị và tránh dùng lại token khi chưa rõ kết quả xoay | Thay token khi xoay thành công. Xóa dấu băm khi biết kết quả an toàn; nếu kết quả chưa rõ thì giữ dấu băm. Access token chỉ nằm trong bộ nhớ. Được xóa khi gỡ cài đặt bằng bộ cài đặt dự kiến ở T-060 (script gỡ dịch vụ dùng khi phát triển hiện vẫn giữ lại thư mục dữ liệu). Lệnh `purge` giữ lại cả hai tệp vì chúng là thông tin xác thực của thiết bị chứ không phải dữ liệu của trẻ |
 | Cache SHA-256 file thực thi (`path, size, mtime, hash`) | Không băm lại file lớn | Đến khi gỡ cài đặt |
 | Cache DNS (RAM) | Tăng tốc | Theo TTL, mất khi tắt máy |
 | Log kỹ thuật (không chứa `subject`) | Gỡ lỗi | 5 file × 2 MB xoay vòng |
 | Ngôn ngữ tray của trẻ (`%APPDATA%\OGK\prefs.json`) | Hiển thị đúng ngôn ngữ trẻ chọn; **không gửi lên server**, phụ huynh không ép được | Đến khi gỡ cài đặt |
 | Nhật ký thay đổi quy tắc, mỗi trẻ một tệp (`rule_changes\<child_id>.jsonl`): mã quy tắc, số liệu, tên miền và ứng dụng bị chặn, phán quyết theo danh mục và mức SafeSearch, tên hiển thị của phụ huynh, thời điểm phát hành policy và bản chụp quy tắc để so sánh (gồm mã băm file thực thi) | Trẻ xem được cha mẹ đã thay đổi quy tắc nào, kể cả khi mất mạng | Giữ tối đa 100 mục mới nhất cho mỗi trẻ. Lệnh `purge` giữ lại tệp vì tệp lưu quy tắc. Tray của một trẻ chỉ đọc tệp của trẻ đó. Xóa khi trẻ bị gỡ liên kết hoặc khi gỡ cài đặt |
+| Tin nhắn giữa tray và service qua kênh cục bộ (named pipe): trạng thái, thời gian còn lại, số giây đã dùng hôm nay theo từng chương trình, mã lý do, tên ứng dụng hoặc tên miền bị chặn, số giây không thao tác, tên file chương trình đang dùng, lời xin của trẻ | Hiển thị cho trẻ và đếm giờ đúng; **kênh này không gửi gì ra khỏi máy** | Chỉ trong bộ nhớ, kênh này không lưu |
 
 ## 6. Những gì OGK **KHÔNG BAO GIỜ** thu thập
 
@@ -91,7 +117,7 @@ Tên tài khoản Windows (chỉ SID của tài khoản được giữ, trên m�
 ## 7. Quyền của phụ huynh và trẻ
 
 - **Xem:** cả hai cùng xem một bộ báo cáo (trẻ xem bản thân thiện).
-- **Xóa:** nút "Xóa toàn bộ dữ liệu của con tôi" xóa ngay trên server (1 transaction) và gửi lệnh xóa bộ đệm (chỉ cho trẻ đó) tới mọi thiết bị mà trẻ được gắn vào. Liên kết được giữ nguyên; lịch sử của trẻ bị xóa sạch.
+- **Xóa:** nút "Xóa toàn bộ dữ liệu của con tôi" xóa ngay trên server (1 transaction) và gửi lệnh xóa bộ đệm (chỉ cho trẻ đó) tới mọi thiết bị mà trẻ được gắn vào. Liên kết được giữ nguyên; lịch sử của trẻ bị xóa sạch. Lệnh `purge` xóa sổ thời lượng theo chương trình hôm nay trên máy của trẻ.
 - **Gỡ thiết bị:** thu hồi token, xóa dữ liệu thiết bị; các trẻ gắn với máy đó không bị xóa; gỡ cài đặt khôi phục cấu hình mạng.
-- **Gỡ liên kết một trẻ khỏi một máy:** máy xóa policy, bộ đếm, các dòng outbox, nhật ký thay đổi quy tắc và ánh xạ tài khoản của trẻ đó; dữ liệu của trẻ trên server và trên các máy khác được giữ nguyên.
+- **Gỡ liên kết một trẻ khỏi một máy:** máy xóa policy, bộ đếm (gồm sổ thời lượng theo chương trình), các dòng outbox, nhật ký thay đổi quy tắc và ánh xạ tài khoản của trẻ đó; dữ liệu của trẻ trên server và trên các máy khác được giữ nguyên.
 - **Xuất dữ liệu:** (có thì tốt) tải JSON toàn bộ dữ liệu của trẻ.

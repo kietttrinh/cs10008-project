@@ -1,4 +1,4 @@
-<!-- source: docs/05_IMPLEMENTATION.md sha256: cdc576f6279e3840cb9ca56416e0a8db82fca3c806125f64a5c925e3680430ad — update this file whenever the source changes -->
+<!-- source: docs/05_IMPLEMENTATION.md sha256: d7c3c66f74bb421f4032cd6c43743908163e8b90c66d313416b2a98ff0b64db4 — update this file whenever the source changes -->
 # 05 — Detailed implementation guide
 
 > From a blank machine to the demo. Each step has concrete commands, skeleton code and a "Definition of Done". The core has been moved into `packages/` and `apps/` and **its tests already pass** (the originals are still kept in [`reference/`](../../reference/)) (pytest, Linux) for the core: domain (schedule, time counting, clock-tamper protection), DnsGuard (UDP+TCP, pipeline, SafeSearch, cache) and server (idempotent ingest, anti-IDOR, command signing, WebSocket). The parts that call Windows APIs (service, WMI, DPAPI, firewall, tray) are skeletons that **must be tried out on Windows** during implementation.
@@ -262,7 +262,7 @@ async def append(self, actor, ip, action, target, old, new):
     self.s.add(AuditRow(**row, prev_hash=prev, hash=h))
 ```
 
-`verify_chain()` walks from the start and recomputes — used in tests and by the "Check log integrity" button on the admin dashboard.
+`verify_chain()` walks from the start and recomputes — used in tests and by the operator's CLI command `ogk_admin verify-audit` (T-085, T-047).
 
 ### 3.5 90-day retention
 
@@ -491,86 +491,63 @@ New policy → `PolicyFilter.rules` is replaced **as a whole** (assigning a new 
 
 ### 4.6 Firewall (installer, runs as Admin)
 
+The rules and browser policies are **not** a fixed script in the installer. `ogk-service doh-apply` (Windows, elevated) creates them (`ogk_agent/platform/windows/firewall.py`). Every rule is an outbound block named `OGK block ...`:
+
+| Rule name | What it blocks | Programs |
+|-----------|----------------|----------|
+| `OGK block DoH <host> <TCP\|UDP> 443` | Port 443 only, to the non-loopback addresses of that host in the selected endpoint list (`%ProgramData%\OGK\doh_endpoints.csv` if present, otherwise `data/doh_endpoints.csv`) | all |
+| `OGK block DoT <TCP\|UDP> 853` | Port 853 to every non-loopback address (one global pair) | all |
+| `OGK block DNS <exe> <TCP\|UDP> 53` | Port 53 to every non-loopback address | one program path per rule |
+
+The per-program rules cover Chrome, Edge, Firefox and Brave (under `Program Files` and `Program Files (x86)`), and `nslookup.exe`, `curl.exe` and `powershell.exe` from both `System32` and `SysWOW64`. A rule is created only for a file that exists. The display name uses the file name, so two paths of one program give two rules with the same name. Example:
+
 ```powershell
-# Simple approach (see the warning below): block direct DNS/DoT for common programs
-$apps = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
-        "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
-        "$env:ProgramFiles\Mozilla Firefox\firefox.exe",
-        "$env:SystemRoot\System32\nslookup.exe"
-foreach ($a in $apps) {
-  New-NetFirewallRule -DisplayName "OGK block direct DNS $(Split-Path $a -Leaf)" -Direction Outbound `
-    -Program $a -Protocol UDP -RemotePort 53,853 -Action Block
-  New-NetFirewallRule -DisplayName "OGK block direct DNS TCP $(Split-Path $a -Leaf)" -Direction Outbound `
-    -Program $a -Protocol TCP -RemotePort 53,853 -Action Block
-}
+New-NetFirewallRule -DisplayName 'OGK block DNS nslookup.exe UDP 53' -Direction Outbound -Action Block `
+  -Protocol UDP -RemotePort 53 -Program 'C:\Windows\SysWOW64\nslookup.exe' `
+  -RemoteAddress ('0.0.0.0-126.255.255.255','128.0.0.0-255.255.255.255','::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff')
 ```
 
-The DoH part is **not** a fixed list in an installer script. `ogk-service doh-apply` (Windows, elevated) reads `data/doh_endpoints.csv` and sets, in this order: a backup of the current state in `doh_backup.json` (written first, read back through a strict model), the firewall rules named `OGK block DoH ...` (TCP/UDP 443 and 853 to the listed addresses) and the browser policies (Chrome and Edge `DnsOverHttpsMode=off`, Firefox `DNSOverHTTPS\Enabled=0` and `Locked=1`). `ogk-service doh-restore` removes only the `OGK *` rules and only the registry values that OGK created, using that backup. The addresses are CDN addresses that the names resolved to on one day, so the rules are a second layer behind the DNS block of the host names; `doh-refresh` (T-081) renews them. The installer (T-060) is expected to call `doh-apply` on install and `dns-restore` plus `doh-restore` on uninstall.
+Machine-wide browser policies (`HKLM\SOFTWARE\Policies`):
 
-> ⚠ Windows Firewall: **Block wins over Allow** when both match (except for "override block rules", which only works with IPsec). So you **cannot** write "Allow the service + Block everything else" with 2 ordinary rules. The script above is the simple approach (blocking per program). The comprehensive approach is WFP directly (own sub-layer, a high-weight PERMIT filter for `FWPM_CONDITION_ALE_APP_ID = ogk-service.exe`, a low-weight BLOCK filter for ports 53/853) — bonus points if achieved. See [03 §8.6](03_NETWORK_ANALYSIS.md). The team must **verify on the VM** with `nslookup example.com 8.8.8.8` (must fail) and that DnsGuard can still query upstream. Record the result in the report.
+- Chrome, Edge and Brave: `DnsOverHttpsMode="off"`, `BuiltInDnsClientEnabled=0`, `ProxySettings={"ProxyMode":"direct"}`.
+- Firefox: `DNSOverHTTPS\Enabled=0` and `Locked=1`; `Proxy\Mode="none"` and `Locked=1`.
 
-### 4.7 SyncClient — httpx keep-alive, HTTP/2, CA pinning
+That is 13 values by default. With `allow_proxy = true` in `%ProgramData%\OGK\config.toml` (for a network that needs a proxy, such as a school), the 5 proxy values are not set (8 remain), and proxy values that an earlier run replaced are put back.
 
-```python
-def make_client(s: Settings) -> httpx.AsyncClient:
-    ctx = ssl.create_default_context(cafile=s.ca_path)  # trust ONLY the OGK CA (CA pinning)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    if s.dev and (p := os.getenv("SSLKEYLOGFILE")):
-        ctx.keylog_filename = p  # Wireshark lab — disabled in release
-    return httpx.AsyncClient(
-        base_url=f"https://{s.server_host}",
-        http2=True,
-        verify=ctx,
-        timeout=httpx.Timeout(connect=5, read=10, write=10, pool=5),
-        limits=httpx.Limits(max_connections=2, max_keepalive_connections=1, keepalive_expiry=300),
-        headers={"X-OGK-Agent": __version__},
-        event_hooks={"response": [check_leaf_spki(s.spki_pins)] if s.spki_pins else []},
-    )
+`doh-apply` works in this order: read the endpoint list and `config.toml` (an invalid config prints its error code and changes nothing); check every name, address and program path; save the previous policy values in `doh_backup.json` (written first, through a strict model); remove the old `OGK block *` rules; add the new rules; write the policies and read each one back. `ogk-service doh-restore` removes the `OGK block *` rules, puts the saved values back, deletes the values that did not exist before, and removes the keys OGK created if they are empty. The DoH addresses are CDN addresses that the names resolved to on one day, so these rules are a second layer behind the DNS block of the host names; a `doh-refresh` command to renew them is planned (T-081 P2), not built. The installer (T-060) is expected to call `doh-apply` on install and `dns-restore` plus `doh-restore` on uninstall.
 
+> ⚠ Windows Firewall: **Block wins over Allow** when both match (except for "override block rules", which only works with IPsec). So you **cannot** write "Allow the service + Block everything else" with 2 ordinary rules. OGK therefore blocks port 53 per program path: the agent's own forwarder has no rule, but the same tool run from another path is not blocked either (see the known limits in [03 §5.7](03_NETWORK_ANALYSIS.md)). The comprehensive approach is WFP directly (own sub-layer, a high-weight PERMIT filter for `FWPM_CONDITION_ALE_APP_ID = ogk-service.exe`, a low-weight BLOCK filter for ports 53/853), which is not built; bonus points if achieved. See [03 §8.6](03_NETWORK_ANALYSIS.md). The team must **verify on the VM** with `nslookup example.com 8.8.8.8` (must fail) and that DnsGuard can still query upstream. Record the result in the report.
 
-def check_leaf_spki(pins: set[str]):
-    async def hook(resp: httpx.Response) -> None:
-        stream = resp.extensions.get("network_stream")
-        ssl_obj = stream.get_extra_info("ssl_object") if stream else None
-        if ssl_obj is None:
-            return
-        der = ssl_obj.getpeercert(binary_form=True)
-        spki = (
-            x509.load_der_x509_certificate(der)
-            .public_key()
-            .public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
-        )
-        if base64.b64encode(hashlib.sha256(spki).digest()).decode() not in pins:
-            raise PinMismatch()  # supervisor → offline mode + flag
+### 4.7 SyncClient — httpx keep-alive, HTTP/2, CA and SPKI pinning
 
-    return hook
-```
+`make_client()` creates an HTTPX client that talks directly to `/api/v1/`, reuses connections and uses
+HTTP/2 when the server supports it. The client ignores proxies from the environment and does not follow
+redirects. `make_tls_context()` loads CAs only from `ca_file`, requires TLS 1.2 or later and checks the
+server name. Plain HTTP is allowed only for a loopback server when `allow_insecure_dev` is on.
 
-Heartbeat loop:
+HTTPX waits for the TLS handshake to finish before it writes the request. During that handshake the TLS
+object checks the SHA-256 of the SPKI in the server certificate against `spki_pins`. If the value does
+not match, the handshake reports `tls_pin_mismatch` and the transport layer closes the connection before
+any HTTP data is written. The HTTPX response hook runs after the request has been sent, so it is too late
+to protect the token. The asynchronous WebSocket channel shares `make_tls_context()` so the pin is checked
+before the upgrade request.
 
-```python
-async def heartbeat_loop(self) -> None:
-    while True:
-        try:
-            r = await self.api.post("/api/v1/heartbeat", json=self.status().model_dump(mode="json"))
-            if r.status_code == 401:
-                await self.refresh_tokens()
-                continue
-            r.raise_for_status()
-            hb = HeartbeatResponse.model_validate(r.json())
-            self.trusted_time.sync(hb.server_time)
-            if hb.latest_policy_version != self.policy.version:
-                await self.fetch_policy()  # GET /policy + If-None-Match
-            for cmd in hb.pending_commands:
-                await self.bus.publish(CommandReceived(cmd))
-            await self.flush_outbox()
-            self.fails = 0
-        except (httpx.TransportError, httpx.HTTPStatusError) as e:
-            self.fails += 1
-            log.warning("heartbeat_failed", err=type(e).__name__)
-        interval = 10 if not self.ws_connected else random.uniform(50, 60)
-        await asyncio.sleep(interval if self.fails == 0 else backoff(self.fails, cap=60))
-```
+The heartbeat is limited to 2 KiB, defaults to 50–60 seconds, and is sent every 10 seconds when the
+command channel is down. The interval proposed by the server is clamped to 10–300 seconds. A valid
+heartbeat publishes `ServerContact`. When a newer policy version is available, the client sends
+`If-None-Match` with the version in force and publishes `PolicyReceived` only on a 200. Pending commands
+are passed to the command handler. Each batch carries at most 500 events, and only the IDs in the batch
+that the server confirms as `accepted` or `duplicate` are deleted.
+
+`SyncApi` limits the size of responses. `TokenStore` keeps the access token in memory only. Requests that
+get a 401 with the same access token share one refresh. The new refresh token is saved through
+`SecretStore` before the new access token is used. If the retry still gets a 401, the client reports
+`sync_unauthorized` and waits according to the backoff. If the secret store itself fails (a
+`SecretStoreError`, for example a token file copied from another PC that DPAPI cannot decrypt, or a secrets
+folder that cannot be read or written), the client reports `sync_secret_unavailable`, a local fault and not
+a network one, and uses the same backoff, so a passing fault heals on a later attempt. A token that cannot be
+decrypted needs a fresh credential (pair the device again, once the installer of T-060 exists); a folder
+fault needs the folder and its permissions restored.
 
 ### 4.8 CommandChannel — WebSocket
 
@@ -626,9 +603,17 @@ def frame(msg: BaseModel) -> bytes:
     return struct.pack("!I", len(b)) + b
 ```
 
-Service → tray messages: `StatusUpdate`, `Warn(minutes)`, `ShowBlocked(decision)`, `GraceStart(seconds, decision)`, `LockNow(decision)`, `TodayReport`, `RequestUpdate`, `RulesSummary`, `PolicyChanges`. Tray → service: `Hello(session_id)`, `InputActivity(idle_sec)`, `ForegroundApp(exe)`, `ChildRequest(kind, subject, minutes, reason)`, `QueryView(view)`.
+The service sends `StatusUpdate`, `Warn(minutes)`, `ShowBlocked(decision)`, `GraceStart(seconds, decision)`, `LockNow(decision)`, `TodayReport`, `RequestUpdate`, `RulesSummary`, `PolicyChanges`, `ShowLockScreen` and `ClearLockScreen` to the tray. The tray sends `Hello(session_id)`, `InputActivity(idle_sec)`, `ForegroundApp(exe)`, `ChildRequest(kind, subject, minutes, reason)`, `QueryView(view)` and `LockScreenShown` to the service.
 
-Create the pipe with an ACL (pywin32): `win32pipe.CreateNamedPipe(r"\\.\pipe\ogk", PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, …, sa)` where `sa` is a SECURITY_ATTRIBUTES built from the SDDL `D:(A;;GA;;;SY)(A;;GRGW;;;IU)` (SYSTEM full, Interactive Users read/write).
+To create the pipe with an ACL using pywin32, call `win32pipe.CreateNamedPipe(r"\\.\pipe\ogk", PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, …, sa)`. Build `sa`, a `SECURITY_ATTRIBUTES` value, from the SDDL `D:(A;;GA;;;SY)(A;;0x12019b;;;IU)`. SYSTEM has full control, and Interactive Users may only read and write data. Generic write (`GW`) includes `FILE_CREATE_PIPE_INSTANCE`, which allows creating another pipe instance. With this right, a program running under the child's account could impersonate the service. The client opens the pipe with access `0x12008b`.
+
+#### Duties of the tray (contract for SV-UI)
+
+- Open the pipe with access `0x12008b` and the flags `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`. Check the pipe's owner before sending or handling messages. If the owner cannot be read or is neither SYSTEM nor the Administrators group, close the handle and report `pipe_server_untrusted`.
+- Send `Hello` as the first frame within 5 seconds of the service accepting the connection (`BridgeTimings.hello_sec`). Use the tray process's actual Windows session ID. The service checks that it matches both the process session reported by Windows and the active console session.
+- While the session is unlocked, send at least one message at intervals shorter than `BridgeTimings.silent_sec` (15 seconds). The service requires no frames while the tray's session is locked. From the moment the session unlocks, the tray has a full 15 seconds to send its next message.
+- In overlay mode, show the full-screen lock when `ShowLockScreen` (`lock_screen`) arrives. Send `LockScreenShown` (`lock_shown`) only once the lock screen is visible, with the same `generation` as the request. The service assigns an increasing `generation` to each new lock announcement. It confirms the current lock only when both the number and the tray's session match. On `ClearLockScreen` (`lock_clear`), dismiss an overlay whose `generation` is at or below the value in the message. The service uses `0` when it has never issued a lock request.
+- The service accepts `QueryView` and currently sends no reply to it.
 
 ### 4.11 Launching and supervising the tray (NT1)
 
