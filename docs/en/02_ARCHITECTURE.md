@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: 809722955f1d6162ca439aac8976477ecb36663fb06b95ddf0bc8defc9145821 — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: 336764d35fd14748e5988c6c09f6d3d4075eddcd8ab976af896fd4dd5557b617 — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -561,7 +561,7 @@ Prefix `/api/v1`. Errors follow **RFC 9457 Problem Details** (`application/probl
  "alg": "Ed25519", "kid": "srv-2026-10", "sig": "base64(sign(JCS(body)))"}
 ```
 
-The agent checks: valid signature, its own `device_id`, a `child_id` that is bound to this PC (T-084), `not_after` not passed (anti-replay), `cmd_id` not yet executed (idempotent) → execute for that child → `POST /commands/{id}/ack`.
+The agent checks: valid signature, its own `device_id`, a `child_id` that is bound to this PC (T-084), `not_after` not passed (anti-replay), `cmd_id` not yet executed (idempotent) → execute for that child → `POST /commands/{id}/ack`. "Bound" means the agent's local profile set, never the server's map. `deprovision` is the one kind accepted for a child that is locally bound, listed in the clean-up tombstone, or already gone (the last two answer `done`); every other kind is still refused for a child that is not bound (spec T-084 §3.10).
 
 ### 6.2 Signed policy format
 

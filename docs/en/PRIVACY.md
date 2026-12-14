@@ -1,4 +1,4 @@
-<!-- source: PRIVACY.md sha256: b0905b255b0f3b44b5d71f021b6ccbab0cf625666f6a4f855018695dd3c3feaf — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: f7e2fcafc88768c763966a8d822e7648c52560dff673abfce09d0420105f0600 — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
@@ -38,7 +38,7 @@
 | Refresh token hash | Device session | SHA-256 | 30 days | Nobody |
 | Pairing code hash (`enroll_code`) | Pair a new device with the right child, or add another child to a paired PC | SHA-256 (the code itself is not stored) | Valid 10 minutes, single use; deleted with the child | Nobody |
 | *(T-084)* Device owner (`device.parent_id`) | A PC belongs to the parent who paired it, so removing one child never removes the PC or a sibling's data | Internal account id | Until the device or the account is removed | Not displayed |
-| *(T-084)* Pending removal of a child from a device (`device_removal`: `device_id`, `child_id`, `created_at`, the id of the last command sent, `done_at`) | Make sure a PC deletes a child's local data after an unbinding or a deletion, even when the PC was offline, through a signed command | Internal ids only | Until the device is removed | Parent |
+| *(T-084)* Pending removal of a child from a device (`device_removal`: `device_id`, `child_id`, `created_at`, the id of the last command sent, `done_at`) | Make sure a PC deletes a child's local data after an unbinding or a deletion, even when the PC was offline, through a signed command | Internal ids only | Until the PC reports the clean-up done (done rows are deleted by the daily retention job), or until the device is revoked; a new bind of the same child deletes a pending row at once | Parent |
 | *(T-084)* Link between a device and a child (`device_profile`: `device_id`, `child_id`, `created_at`) | Several children can use one PC and one child can use several PCs; checks that an event or command names a child that really uses that PC. **Contains no Windows account name or SID** | Internal ids only | Until the child, the device or the link is removed | Parent |
 | *(T-084)* Child targeted by a command (`command.child_id`) | A lock, extra-time or purge command acts on one child only (part of the signed command) | Internal id | Same as the command | Not displayed |
 
