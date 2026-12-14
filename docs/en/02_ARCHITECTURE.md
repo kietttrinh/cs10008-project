@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: 3aacfffea8c31f26cb00d5e277244551c7f4ca72a63ac0846b4c808300980c91 — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: c63473a2a898466989a1f07b63ec027985dba8bd90fb237f2410be79106e3dfd — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -40,7 +40,7 @@ flowchart LR
 | Show the clock, toasts, reason windows, the "ask for time" button, measure idle, call `LockWorkStation` | **Tray** (user rights) | Only a process in the user session can do this |
 | The child kills the tray? | The service detects the lost pipe connection → restarts the tray with `CreateProcessAsUser` (token from `WTSQueryUserToken`) → 3 failures → `SUSPENDED_NO_UI` (NT1: no icon means no enforcement) and notifies the parent | Transparent, nothing "hidden" |
 
-**Several children on one PC (T-084, proposal).** The service is still one process per PC. It keeps a local mapping `Windows account (SID) → child profile` in `C:\ProgramData\OGK\profiles.json` (never sent to the server). The tray is one process **per interactive session**; the service accepts a tray only after it has derived the tray's session from the operating system (`GetNamedPipeClientProcessId` → `ProcessIdToSessionId`), never from a number the tray reports. When an account with no mapping is active (the parent's Administrator account) the service neither counts nor filters, and does not require a tray. One child can also use several PCs: the relation child ↔ PC is many-to-many (§5).
+**Several children on one PC (T-084).** The service is still one process per PC. It keeps a local mapping `Windows account (SID) → child profile` in `C:\ProgramData\OGK\profiles.json` (never sent to the server). The tray is one process **per interactive session**; the service accepts a tray only after it has derived the tray's session from the operating system (`GetNamedPipeClientProcessId` → `ProcessIdToSessionId`), never from a number the tray reports. When an account with no mapping is active (the parent's Administrator account) the service neither counts nor filters, and does not require a tray. One child can also use several PCs: the relation child ↔ PC is many-to-many (§5).
 
 ## 2. Technology choices (keep, replace, rationale)
 
@@ -488,7 +488,7 @@ Design notes:
 - **Indexes:** `usage_event(child_id, ts)`, `daily_rollup(child_id, day)`; the dashboard reads from `daily_rollup` (precomputed every 5 minutes) → fast and cheap.
 - **Append-only audit + hash chain:** `hash = SHA256(prev_hash || canonical(row))` — modifying one row in the middle breaks the chain → detected (Integrity).
 - **Retention:** `DELETE FROM usage_event WHERE ts < now() - 90 days` runs every hour in batches of 5 000 rows (does not lock the DB for long); `daily_rollup` is also kept 90 days.
-- **Many-to-many child ↔ device (T-084).** One child can use several PCs and one PC can serve several children (`device_profile`). A device is owned by a parent (`device.parent_id`), so deleting a child removes that child's binding and data, never the shared PC or a sibling's data. Rule (repository, optionally a composite FK): `child.parent_id = device.parent_id`; at most a fixed number of profiles per device (spec T-084 D9; the heartbeat grows with it). The mapping *Windows account → child* is **not** in this model: it exists only on the PC. The `child-view` actor becomes `Actor(role="child-view", device_id, allowed_child_ids)`, so a child's tray never reads a sibling's report.
+- **Many-to-many child ↔ device (T-084).** One child can use several PCs and one PC can serve several children (`device_profile`). A device is owned by a parent (`device.parent_id`), so deleting a child removes that child's binding and data, never the shared PC or a sibling's data. Rule (repository, optionally a composite FK): `child.parent_id = device.parent_id`; at most 3 profiles per device (spec T-084 D9; the heartbeat grows with it). The mapping *Windows account → child* is **not** in this model: it exists only on the PC. The `child-view` actor becomes `Actor(role="child-view", device_id, allowed_child_ids)`, so a child's tray never reads a sibling's report.
 - **`command.child_id`** is part of the signed body. `purge` has a long validity (30 days) or is re-signed on delivery, so an offline PC still receives it; deleting the child deletes its pending commands (an offline PC then notices the removal from the heartbeat).
 - **Deletion on request:** a transaction deletes the child's history tables (usage events, requests, rollups) by `child_id` + creates a `COMMAND(kind=purge, child_id)` for every device that has a `device_profile` for the child. The child, its signed policy and the binding stay. Four outcomes stay distinct: delete the child, delete a device, unbind, clear history (spec T-084 D5).
 
@@ -510,7 +510,7 @@ Prefix `/api/v1`. Errors follow **RFC 9457 Problem Details** (`application/probl
 | POST | `/enroll` | Agent | Exchange the code for `device_id` + tokens + the policy-signing public key (`server_pubkey`, `kid`) + `server_time`; creates the device (owner = the code's parent) and its first `device_profile` | 201 / 404 (unknown code) / 409 (already used) / 410 (expired) / 422 / 429 (5/min/IP, `Retry-After`) |
 | POST | `/children` | Parent + CSRF | Create a child profile `{display_name, birth_year}` → `child_id`, age preset and a signed policy v1; `parent_id` comes from the session (T-084, with T-050) | 201 / 422 |
 | POST | `/devices/{did}/profiles` | Agent (device Bearer) | Bind another child to this PC (`{did}` must be the authenticated device, else 404 and the code stays unused) with a single-use code (same parent, within the per-device cap) → `{child_id}`; the policy is fetched afterwards with `GET /policy?child_id=` (T-084) | 201 / 200 (already bound) / 401 / 404 (unknown code or other family) / 409 / 410 / 422 / 429 |
-| DELETE | `/devices/{did}/profiles/{cid}` | Parent + CSRF | Unbind the child from the PC; queues `purge(cid)` for that PC (T-084) | 204 |
+| DELETE | `/devices/{did}/profiles/{cid}` | Parent + CSRF | Unbind the child from the PC and record a `device_removal(did, cid)` row; the PC then receives a signed `deprovision` for that child and deletes that child's local data. Unbinding the PC's **last** child leaves the device **idle** (active, zero bindings); it is revoked only after the PC reports every `deprovision` done (spec T-084 §3.10, D10.2) | 204 |
 | POST | `/token/refresh` | Agent | Rotate the refresh token (reuse detected → revoke the whole family + the device); every token failure = 401 `invalid_refresh` | 200 / 401 / 422 |
 | POST | `/heartbeat` | Agent | Status + `policy_version` → `latest_version`, `pending_commands`, `server_time`. With several bound profiles it also carries `active_child_id` and `policy_versions` and the response `latest_policy_versions` (T-084, §6.1) | 200 |
 | GET | `/policy?child_id=<cid>` | Agent | Signed policy of one child; supports `If-None-Match` (`ETag: "<child_id>:v<n>"`). `child_id` may be omitted only when exactly one child is bound; several bound and none given → 400 `child_id_required` | 200 / 304 / 400 / 404 |
@@ -565,7 +565,7 @@ Prefix `/api/v1`. Errors follow **RFC 9457 Problem Details** (`application/probl
  "pending_commands": [], "next_heartbeat_sec": 60}
 ```
 
-`policy_version` / `latest_policy_version` keep meaning "the active child's version" and are `0` when no mapped child is active. `state`, `used_today_sec` and `budget_used` refer to `active_child_id`. `latest_policy_versions` is also the authoritative list of bound profiles: an unbinding is noticed when a child disappears from it. A PC that has ever had a second profile keeps sending the map, even with one or zero profiles left, and the server then always answers with the map (also when it has one or no entry); the agent reconciles its local files and mappings with it before enforcing or uploading, so a PC that was offline during a deletion still learns it. Each extra profile adds 84 bytes per beat (see `03 §10.3`); no field carries usage of other PCs, the quota is counted per PC.
+`policy_version` / `latest_policy_version` keep meaning "the active child's version" and are `0` when no mapped child is active. `state`, `used_today_sec` and `budget_used` refer to `active_child_id`. `latest_policy_versions` is also the authoritative list of bound profiles: an unbinding is noticed when a child disappears from it. A PC that has ever had a second profile keeps sending the map, even with one profile left, and the server then always answers with the map (also when it has one entry); a child missing from the map only pauses that child's policy fetches and uploads. Local data is erased only by a **signed** `deprovision` command for that child (in `pending_commands`, also for a PC that never had a second profile), which the server re-signs at every delivery from its `device_removal` row until the PC reports `done`; the agent writes a local tombstone first, and when no profile is left it stops enforcing (as at uninstall). When the last profile is unbound the device becomes idle and is revoked once every removal is done. Every response carries `contract: 2`; the agent sends the map only after seeing it, and falls back to the scalar heartbeat if an older server answers `422`, erasing nothing. A `401` never erases anything: the server gives the same `401` for an expired or reused refresh token and after a restored backup, so the agent only stops syncing, keeps enforcing the cached policies and follows Degraded-safe after `expires_at` (spec T-084 §3.10, D10.2); a PC that was offline during a deletion still gets the `deprovision` on reconnect, because the `device_removal` row survives the deletion of the child. Each extra profile adds 84 bytes per beat (see `03 §10.3`); no field carries usage of other PCs, the quota is counted per PC.
 
 **Command (pushed over WS, signed envelope):**
 
@@ -576,7 +576,7 @@ Prefix `/api/v1`. Errors follow **RFC 9457 Problem Details** (`application/probl
  "alg": "Ed25519", "kid": "srv-2026-10", "sig": "base64(sign(JCS(body)))"}
 ```
 
-The agent checks: valid signature, its own `device_id`, a `child_id` that is bound to this PC (T-084), `not_after` not passed (anti-replay), `cmd_id` not yet executed (idempotent) → execute for that child → `POST /commands/{id}/ack`.
+The agent checks: valid signature, its own `device_id`, a `child_id` that is bound to this PC (T-084), `not_after` not passed (anti-replay), `cmd_id` not yet executed (idempotent) → execute for that child → `POST /commands/{id}/ack`. "Bound" means the agent's local profile set, never the server's map. `deprovision` is the one kind accepted for a child that is locally bound, listed in the clean-up tombstone, or already gone (the last two answer `done`); every other kind is still refused for a child that is not bound (spec T-084 §3.10).
 
 ### 6.2 Signed policy format
 
@@ -617,7 +617,7 @@ The agent checks: valid signature, its own `device_id`, a `child_id` that is bou
 5. **Another child on the same PC (T-084):** the parent creates a code for that child; on the PC the wizard "Add a child profile" (Administrator) picks the account and takes the code; the agent calls `POST /devices/{did}/profiles {code}` with its device token. The server looks the code up by hash, checks that the child and the device belong to the same parent, inserts the `device_profile`, audits `consent_recorded` + `profile_bound` and returns `201 {child_id}`; the policy is then fetched with `GET /policy?child_id=`. Binding the same pair again is idempotent (a recreated Windows account has a new SID and is re-mapped with a fresh code).
 6. **The same child on another PC (T-084):** a new code for the same child and a normal `/enroll` on the other PC.
 
-Only `{code}`, `{child_id}` and the signed policy cross the network; no Windows account name or SID is ever sent. Reinstalling on a machine that is already paired revokes the old device as in step 3, and the other children bound to it must be added again (spec T-084 D10).
+Only `{code}`, `{child_id}` and the signed policy cross the network; no Windows account name or SID is ever sent. Reinstalling on a machine that is already paired revokes the old device as in step 3, in the same transaction that creates the new one, and the other children bound to it must be added again (spec T-084 D10.1).
 
 ### 7.2 60 s heartbeat and policy sync
 
@@ -649,7 +649,7 @@ The nominal period is "60 s" but in practice it is **55 ± 5 s** so that the wor
 
 The agent **actively** opens a WSS connection to the server and keeps it open (the server cannot initiate a connection to the child's PC because it sits behind NAT — see the analysis in [`03 §6`](03_NETWORK_ANALYSIS.md)). A 25 s ping keeps the NAT mapping alive. On disconnect → reconnect with exponential backoff and jitter (1, 2, 4, … up to 30 s), while the heartbeat drops to 10 s until the WS is back up → commands still arrive within an acceptable time.
 
-**Commands are routed by child (T-084).** `lock` acts only if that child is the active one (otherwise the agent acknowledges it as not applicable); `unlock` and `add_minutes` act on that child's ledger even if another child is logged in; `refresh_policy` updates only that child's cache; `purge` (clear history) deletes only that child's outbox rows and local rollup cache; the binding, signed policy, rollback floor, today's quota counters and rule-change log stay. Removing a child from the PC happens by reconciliation with `latest_policy_versions`, not by this command.
+**Commands are routed by child (T-084).** `lock` acts only if that child is the active one (otherwise the agent acknowledges it as not applicable); `unlock` and `add_minutes` act on that child's ledger even if another child is logged in; `refresh_policy` updates only that child's cache; `purge` (clear history) deletes only that child's outbox rows and local rollup cache; the binding, signed policy, rollback floor, today's quota counters and rule-change log stay. Removing a child from the PC is a different command, `deprovision` (signed, one child, re-signed at every delivery, §6.1): it deletes that child's policy, floor, counters, rule-change log, mapping and outbox rows, and when no profile is left the PC stops enforcing.
 
 ### 7.4 Offline mode and batch sync
 
@@ -661,7 +661,7 @@ The agent **actively** opens a WSS connection to the server and keeps it open (t
 
 `DELETE /children/{cid}/data` → the server deletes in 1 transaction, records an audit entry (the audit contains no usage data), creates a `purge` command (with the child's id) for each device that has a `device_profile` for the child → the agent clears **that child's** outbox rows and local rollup cache (the binding, signed policy, rollback floor, today's counters and rule-change log stay) → ack. Offline devices receive the command at the next heartbeat. Events still waiting in an old outbox must not recreate the data, so ingest is closed per (device, child) until that device acknowledges the purge; one offline PC never blocks the others (spec T-084 D5).
 
-### 7.6 Active profile on a shared PC (T-084, proposal)
+### 7.6 Active profile on a shared PC (T-084)
 
 ```mermaid
 sequenceDiagram
@@ -687,7 +687,7 @@ sequenceDiagram
 | startup / resume | reconcile console session, lock state, SID and mapping before enforcing |
 | unresolved (no console, token lookup failed) | pass-through, visible suspended state, retry |
 
-The installer sets `HideFastUserSwitching=1` (disclosed, previous value restored on uninstall) so normally only one user session exists. It is a usability guardrail, not a security boundary (it may be ignored on Windows Home, and `tsdiscon`, RDP or an already open session still allow a second session); when the agent sees more than one user session it logs the non-personal warning `concurrent_user_sessions_detected`. Everything in this section is a proposal until spec T-084 is approved.
+The installer sets `HideFastUserSwitching=1` (disclosed, previous value restored on uninstall) so normally only one user session exists. It is a usability guardrail, not a security boundary (it may be ignored on Windows Home, and `tsdiscon`, RDP or an already open session still allow a second session); when the agent sees more than one user session it logs the non-personal warning `concurrent_user_sessions_detected`.
 
 ## 8. Extension guide (for future developers)
 
