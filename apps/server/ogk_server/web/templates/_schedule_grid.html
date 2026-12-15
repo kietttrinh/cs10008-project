@@ -1,5 +1,5 @@
 {# _schedule_grid.html — Owner: SV-UI · Task: T-025. Quota form + 7x48 schedule grid partial. #}
-<div id="schedule-panel">
+<div id="schedule-panel" data-err-msg="{{ t('dash.schedule.err_invalid') }}">
   {% if partial_toast %}{% set toast = partial_toast %}{% include '_toast.html' %}{% endif %}
   <form
     method="post"

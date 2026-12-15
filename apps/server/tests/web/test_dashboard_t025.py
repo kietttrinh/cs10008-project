@@ -29,6 +29,11 @@ def test_f1_1_templates_no_safe_and_no_external_cdn() -> None:
         text = path.read_text(encoding="utf-8")
         assert "|safe" not in text and "| safe" not in text, f"Forbidden |safe in {path.name}"
         assert "http://" not in text and "https://" not in text, f"External URL/CDN in {path.name}"
+    static_files = list(STATIC_DIR.glob("*.css")) + list(STATIC_DIR.glob("*.js"))
+    assert len(static_files) >= 2
+    for path in static_files:
+        text = path.read_text(encoding="utf-8")
+        assert "http://" not in text and "https://" not in text, f"External URL/CDN in {path.name}"
 
 
 def test_f1_1_login_page_renders_vi_en_totp_and_errors() -> None:
@@ -37,19 +42,38 @@ def test_f1_1_login_page_renders_vi_en_totp_and_errors() -> None:
     assert "Đăng nhập phụ huynh" in vi.text
     assert 'name="email"' in vi.text and 'name="password"' in vi.text
     assert 'name="totp_code"' not in vi.text
-    assert _extract_csrf(vi.text)
+    csrf = _extract_csrf(vi.text)
 
-    en = client.get("/web/demo/login?lang=en&error=invalid_credentials&totp=1")
+    en = client.get("/web/demo/login?lang=en&error=invalid_credentials&totp=1&locked_until=2026-10-27T21:05:00%2B00:00")
     assert en.status_code == 200
     assert "Parent sign in" in en.text
     assert "Invalid email or password." in en.text
     assert 'name="totp_code"' in en.text
+    assert "Account temporarily locked until" in en.text and "PM" in en.text
+
+    # Non-ISO locked_until spoofing attempt is silently ignored
+    spoof = client.get("/web/demo/login?lang=en&locked_until=Call+fake+support+555-0199")
+    assert spoof.status_code == 200
+    assert "fake support" not in spoof.text
 
     # Unknown error code falls back safely without leaking raw HTML
     xss = client.get("/web/demo/login?lang=en&error=<script>alert(1)</script>")
     assert xss.status_code == 200
     assert "<script>alert(1)</script>" not in xss.text
     assert "Unable to sign in right now." in xss.text
+
+    # POST /web/demo/login requires CSRF (403 without, 303 redirect with valid CSRF)
+    login_form = {"email": "p@example.test", "password": "demo"}  # pragma: allowlist secret
+    no_csrf = client.post("/web/demo/login?lang=en", data=login_form)
+    assert no_csrf.status_code == 403
+    ok_login = client.post(
+        "/web/demo/login?lang=en",
+        headers={"X-CSRF-Token": csrf},
+        data=login_form,
+        follow_redirects=False,
+    )
+    assert ok_login.status_code == 303
+    assert ok_login.headers["location"] == "/web/demo/schedule?lang=en"
 
 
 def test_f1_2_schedule_page_renders_7x48_grid_and_quotas_vi_en() -> None:
@@ -120,7 +144,7 @@ def test_f1_2_schedule_post_requires_csrf_and_validates_b64() -> None:
     )
     assert bad_quota.status_code == 422
 
-    # Valid CSRF + valid payload -> 200 partial + toast
+    # Valid CSRF + valid payload + category budget update -> 200 partial + toast
     ok = client.post(
         "/web/demo/schedule?lang=en",
         headers={"X-CSRF-Token": csrf},
@@ -129,11 +153,13 @@ def test_f1_2_schedule_post_requires_csrf_and_validates_b64() -> None:
             "quota_weekend_min": "120",
             "weekday_b64": night_b64,
             "weekend_b64": night_b64,
+            "budget_games": "30",
         },
     )
     assert ok.status_code == 200
     assert "Saved daily quota and schedule." in ok.text
     assert 'value="75"' in ok.text and 'value="120"' in ok.text
+    assert 'name="budget_games"' in ok.text and 'value="30"' in ok.text
     assert f'value="{night_b64}"' in ok.text
 
 

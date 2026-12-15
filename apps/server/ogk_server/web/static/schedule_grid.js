@@ -5,6 +5,13 @@
 (() => {
   "use strict";
 
+  let painting = false;
+  let paintValue = true;
+
+  window.addEventListener("pointerup", () => {
+    painting = false;
+  });
+
   function csrfToken() {
     const meta = document.querySelector('meta[name="csrf-token"]');
     return meta ? meta.getAttribute("content") || "" : "";
@@ -27,6 +34,25 @@
     return btoa(bin);
   }
 
+  function showInlineError(panel, message) {
+    let banner = panel.querySelector("[data-inline-error]");
+    if (!banner) {
+      banner = document.createElement("div");
+      banner.className = "toast toast-error";
+      banner.setAttribute("role", "alert");
+      banner.setAttribute("data-inline-error", "1");
+      panel.prepend(banner);
+    }
+    banner.textContent = message;
+  }
+
+  function moveFocus(panel, day, slot) {
+    const nextDay = Math.max(0, Math.min(6, day));
+    const nextSlot = Math.max(0, Math.min(47, slot));
+    const target = panel.querySelector(`.sched-cell[data-day="${nextDay}"][data-slot="${nextSlot}"]`);
+    if (target) target.focus();
+  }
+
   function bindSchedulePanel(panel) {
     if (!panel || panel.dataset.bound === "1") return;
     panel.dataset.bound = "1";
@@ -46,9 +72,6 @@
       btn.setAttribute("aria-pressed", open ? "true" : "false");
     };
 
-    let painting = false;
-    let paintValue = true;
-
     for (const btn of cells) {
       btn.addEventListener("pointerdown", (ev) => {
         ev.preventDefault();
@@ -63,17 +86,27 @@
         syncHidden();
       });
       btn.addEventListener("keydown", (ev) => {
+        const day = Number(btn.dataset.day);
+        const slot = Number(btn.dataset.slot);
         if (ev.key === " " || ev.key === "Enter") {
           ev.preventDefault();
           setCell(btn, btn.getAttribute("aria-pressed") !== "true");
           syncHidden();
+        } else if (ev.key === "ArrowRight") {
+          ev.preventDefault();
+          moveFocus(panel, day, slot + 1);
+        } else if (ev.key === "ArrowLeft") {
+          ev.preventDefault();
+          moveFocus(panel, day, slot - 1);
+        } else if (ev.key === "ArrowDown") {
+          ev.preventDefault();
+          moveFocus(panel, day + 1, slot);
+        } else if (ev.key === "ArrowUp") {
+          ev.preventDefault();
+          moveFocus(panel, day - 1, slot);
         }
       });
     }
-
-    window.addEventListener("pointerup", () => {
-      painting = false;
-    });
 
     panel.querySelectorAll("[data-preset]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -81,7 +114,7 @@
         if (preset === "night") {
           cells.forEach((c) => {
             const slot = Number(c.dataset.slot);
-            setCell(c, slot >= 12 && slot < 44); // 06:00..22:00 open
+            setCell(c, slot >= 12 && slot < 44);
           });
         } else if (preset === "open_all") {
           cells.forEach((c) => setCell(c, true));
@@ -112,6 +145,10 @@
           headers: { "X-CSRF-Token": csrfToken(), "HX-Request": "true" },
           body,
         });
+        if (!resp.ok) {
+          showInlineError(panel, panel.dataset.errMsg || "Error");
+          return;
+        }
         const html = await resp.text();
         panel.outerHTML = html;
         bindSchedulePanel(document.getElementById("schedule-panel"));
