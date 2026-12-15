@@ -1,4 +1,4 @@
-<!-- source: docs/05_IMPLEMENTATION.md sha256: ce7006ce5f6d382b2e9acf93b08a1ecb8f1dd7c4eaf7dcf31d1b7bd85630604e — update this file whenever the source changes -->
+<!-- source: docs/05_IMPLEMENTATION.md sha256: d7c3c66f74bb421f4032cd6c43743908163e8b90c66d313416b2a98ff0b64db4 — update this file whenever the source changes -->
 # 05 — Detailed implementation guide
 
 > From a blank machine to the demo. Each step has concrete commands, skeleton code and a "Definition of Done". The core has been moved into `packages/` and `apps/` and **its tests already pass** (the originals are still kept in [`reference/`](../../reference/)) (pytest, Linux) for the core: domain (schedule, time counting, clock-tamper protection), DnsGuard (UDP+TCP, pipeline, SafeSearch, cache) and server (idempotent ingest, anti-IDOR, command signing, WebSocket). The parts that call Windows APIs (service, WMI, DPAPI, firewall, tray) are skeletons that **must be tried out on Windows** during implementation.
@@ -542,7 +542,12 @@ that the server confirms as `accepted` or `duplicate` are deleted.
 `SyncApi` limits the size of responses. `TokenStore` keeps the access token in memory only. Requests that
 get a 401 with the same access token share one refresh. The new refresh token is saved through
 `SecretStore` before the new access token is used. If the retry still gets a 401, the client reports
-`sync_unauthorized` and waits according to the backoff.
+`sync_unauthorized` and waits according to the backoff. If the secret store itself fails (a
+`SecretStoreError`, for example a token file copied from another PC that DPAPI cannot decrypt, or a secrets
+folder that cannot be read or written), the client reports `sync_secret_unavailable`, a local fault and not
+a network one, and uses the same backoff, so a passing fault heals on a later attempt. A token that cannot be
+decrypted needs a fresh credential (pair the device again, once the installer of T-060 exists); a folder
+fault needs the folder and its permissions restored.
 
 ### 4.8 CommandChannel — WebSocket
 

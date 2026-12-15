@@ -7,8 +7,8 @@ How device registration works:
 2. It registers `(device_id, child_id)` in that state, generating a random initial refresh
    token, and writes the updated JSON state back to `--state`.
 3. It writes `config.toml`, `keys.json` (matching `ogk_agent.store.pinned_keys`), and stores
-   the refresh token through the injected `SecretStore` (defaulting to a plain file under
-   `<data_dir>/secrets/refresh_token` with a development-only warning).
+   the refresh token through the injected `SecretStore`. The Windows CLI uses DPAPI.
+   Elsewhere the default is a plain file under `<data_dir>/secrets/refresh_token`.
 4. Starting `devkit/dev_server.py --state <state_file>` loads the same signing key and
    device table, so the server accepts the refresh token and signs policies/commands with
    the key pinned in `keys.json`.
@@ -154,10 +154,15 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None, *, platform: str = sys.platform) -> int:
     """CLI entry point for provisioning a development agent."""
     args = build_parser().parse_args(argv)
     pin = args.pin_file.read_text(encoding="utf-8").strip()
+    store: SecretStore | None = None
+    if platform == "win32":
+        from ogk_agent.platform.windows.secrets import DpapiSecretStore
+
+        store = DpapiSecretStore(args.data_dir / "secrets")
     result = provision_device(
         data_dir=args.data_dir,
         state_file=args.state,
@@ -166,6 +171,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         spki_pins=[pin],
         device_id=args.device_id,
         child_id=args.child_id,
+        secret_store=store,
     )
     print(f"Provisioned device {result.device_id} (child {result.child_id}, kid {result.kid}) in {args.data_dir}")
     return 0

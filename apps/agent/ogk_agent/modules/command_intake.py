@@ -6,9 +6,8 @@ is saved BEFORE the command is executed, so a crash in between loses one command
 running it twice ("at most once").
 
 A command that cannot take effect is refused before executing and acknowledged as "rejected"
-with the refusal code, while its id still counts as used. The service wiring will pass a
-`refusal` callable that refuses `lock`, `unlock` and `add_minutes` with `gate_closed` or
-`no_policy`.
+with the refusal code, while its id still counts as used. The service wiring passes a `refusal`
+callable that refuses `lock`, `unlock` and `add_minutes` with `gate_closed` or `no_policy`.
 
 Owner: SV-Client · Task: T-045
 """
@@ -47,10 +46,10 @@ class CommandIntake:
     """Verify, run at most once, and tell the server what happened.
 
     `refusal(kind)` may return a rejection code when a command cannot take effect right now;
-    the service wiring will use it to refuse `lock`, `unlock` and `add_minutes` with
-    `gate_closed` or `no_policy`. A hook that raises refuses the command with
-    `execution_failed`. Acknowledgements run in bounded background tasks so a slow server
-    never delays the next command.
+    the service wiring uses it to refuse `lock`, `unlock` and `add_minutes` with `gate_closed`
+    or `no_policy`. A hook that raises refuses the command with `execution_failed`.
+    Acknowledgements run in bounded background tasks so a slow server never delays the next
+    command.
 
     Owner: SV-Client · Task: T-045
     """

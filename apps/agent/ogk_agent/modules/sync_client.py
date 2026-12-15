@@ -9,7 +9,6 @@ import asyncio
 import random
 import sqlite3
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from contextlib import suppress
 from dataclasses import dataclass
 from uuid import UUID
 
@@ -19,6 +18,7 @@ from ogk_core.protocol.messages import EventBatch, Heartbeat, HeartbeatResponse,
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
+from ogk_agent.platform.ports import SecretStoreError
 from ogk_agent.service.bus_messages import PolicyReceived, PolicyRejected, ServerContact, StatusChanged
 from ogk_agent.service.event_bus import EventBus
 from ogk_agent.service.sync_api import InvalidResponse, SyncApi
@@ -48,6 +48,7 @@ class HeartbeatStatus:
     used_today_sec: int
     budget_used: Mapping[str, int]
     policy_version: int
+    flags: frozenset[str] = frozenset()
 
 
 class _BatchReceipt(BaseModel):
@@ -80,17 +81,16 @@ class SyncClient(Module):
         sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
     ) -> None:
         super().__init__(bus, ctx)
-        self._api = api
-        self._outbox = outbox
-        self._device_id = device_id
-        self._agent_version = agent_version
+        self._api, self._outbox = api, outbox
+        self._device_id, self._agent_version = device_id, agent_version
         self._status = status
         self._command_down = command_down
         self._handle_command = handle_command
-        self._uniform = uniform
-        self._sleep = sleep
-        self._started_at = ctx.clock.monotonic()
+        self._uniform, self._sleep, self._started_at = uniform, sleep, ctx.clock.monotonic()
         self._task: asyncio.Task[None] | None = None
+        self._policy_task: asyncio.Task[None] | None = None
+        self._policy_requested = asyncio.Event()
+        self._policy_lock = asyncio.Lock()
         self._code = "sync_offline"
         self._pin_mismatch = False
         self._flags: frozenset[str] = frozenset()
@@ -117,22 +117,27 @@ class SyncClient(Module):
         """Start a background loop; the agent can run while the server is offline."""
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._run(), name=self.name)
+        if self._policy_task is None or self._policy_task.done():
+            self._policy_task = asyncio.create_task(self._refresh_policy(), name="policy_refresh")
 
     async def stop(self) -> None:
         """Stop syncing and let any in-flight token rotation finish saving."""
-        if self._task is not None:
-            self._task.cancel()
-            with suppress(asyncio.CancelledError):
-                await self._task
-            self._task = None
+        tasks = [task for task in (self._task, self._policy_task) if task is not None]
+        self._task = self._policy_task = None
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         # Wait for any shielded refresh so closing the HTTP client cannot lose a new token.
         await self._api.wait_for_refresh()
         self._code = "sync_offline"
 
     async def health(self) -> HealthReport:
         # A live loop handles its own retries. Restarting it would bypass its backoff.
-        running = self._task is not None and not self._task.done()
-        return HealthReport(ok=running, code=self._code if running else "sync_offline")
+        if self._task is None or self._task.done():
+            return HealthReport(ok=False, code="sync_offline")
+        if self._policy_task is None or self._policy_task.done():
+            return HealthReport(ok=False, code="policy_refresh_stopped")
+        return HealthReport(ok=True, code=self._code)
 
     async def _run(self) -> None:
         failures = 0
@@ -147,6 +152,12 @@ class SyncClient(Module):
                 self._code = "sync_unauthorized"
             except RefreshUncertain:
                 self._code = "sync_token_uncertain"
+            except SecretStoreError:
+                # The stored token cannot be decrypted, read or saved (a file copied from another PC, a locked or
+                # read-only folder). That is a local fault, not a network one, so it gets its own code and the
+                # normal backoff. (A missing token file is different: the store reports "no token", which is
+                # `sync_unauthorized`.)
+                self._code = "sync_secret_unavailable"
             except (httpx.HTTPError, InvalidResponse, ValidationError, OSError, sqlite3.Error):
                 self._code = "sync_offline"
             else:
@@ -212,7 +223,9 @@ class SyncClient(Module):
             await self._handle_command(envelope)
 
     def _heartbeat(self, status: HeartbeatStatus) -> bytes:
-        flags = self._flags | {"tls_pin_mismatch"} if self._pin_mismatch else self._flags
+        flags = self._flags | status.flags
+        if self._pin_mismatch:
+            flags |= {"tls_pin_mismatch"}
         heartbeat = Heartbeat.model_validate(
             {
                 "device_id": self._device_id,
@@ -228,8 +241,35 @@ class SyncClient(Module):
         )
         return _encode_heartbeat(heartbeat, status.budget_used)
 
+    def request_policy_refresh(self) -> None:
+        """Ask the sync worker to fetch without holding up the next command."""
+        self._policy_requested.set()
+
+    async def _refresh_policy(self) -> None:
+        while True:
+            await self._policy_requested.wait()
+            # A command during this fetch requests a second check for a newer policy.
+            self._policy_requested.clear()
+            try:
+                await self.fetch_policy()
+            except PinMismatch:
+                self._pin_mismatch = True
+                log.warning("policy_refresh_failed", code="tls_pin_mismatch")
+            except SecretStoreError:
+                log.warning("policy_refresh_failed", code="sync_secret_unavailable")
+            except (httpx.HTTPError, InvalidResponse, ValidationError, OSError, Unauthorized, RefreshUncertain):
+                log.warning("policy_refresh_failed", code="sync_offline")
+
     async def fetch_policy(self, advertised: int = 0) -> None:
-        """Ask for a policy newer than the one in force; `advertised` is the version the heartbeat announced."""
+        """Check for a newer policy using the latest version after any other fetch.
+
+        `advertised` is the version the heartbeat announced (0 when a command asked for a refresh).
+        """
+        async with self._policy_lock:
+            await self._fetch_policy(advertised)
+
+    async def _fetch_policy(self, advertised: int) -> None:
+        """Ask for a policy newer than the one in force."""
         version = self._status().policy_version
         code, body = await self._api.request(
             "GET", "/policy", limit=MAX_CACHE_BYTES, headers={"If-None-Match": f'"v{version}"'}
