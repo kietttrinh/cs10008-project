@@ -1,4 +1,4 @@
-<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: bf44639d71d2353558245d29e6003e8a00b74a391eec43b9df1690194c2c1e58 — update this file whenever the source changes -->
+<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 2195ee4e6e2a487fde9f2f4ae56bab33fb7edefe83821bc56744d418fe5167dc — update this file whenever the source changes -->
 # 03 — Analysing the project from a Computer Networks perspective
 
 > This is the **main grading focus** ("systems and network programming techniques"). Each OGK feature is dissected along the layered model, with real byte counts and references to the lecture slides of **Kurose & Ross, *Computer Networking: A Top-Down Approach*, v9.0** in the form `[Ch-slide]`, e.g. `[2-76]` = Chapter 2, slide 76.
@@ -679,6 +679,8 @@ These are normal-operation figures (1 570 beats a day; the 535 B covers HTTP/2, 
 | L9 DoH blocked | Ethernet | `tls.handshake.extensions_server_name contains "dns"` | Does any ClientHello to `cloudflare-dns.com` get through? |
 | L10 Offline/online | Ethernet | `http2 && frame contains "events"` | Unplug the network for 5 minutes, plug back in: how many requests does the event batch take, what size, any duplicates? |
 | L11 Heartbeat + 304 (lab only) | Ethernet | `tcp.port == 443 && http2.type in {0 1}` | HPACK size of the 2nd heartbeat; does the 304 have a DATA frame; is the ETag still `"v1"` after Caddy compression; which request gets 429 and what is `retry-after` |
+
+Procedure, traffic script and capture checker for labs L1–L3, L8 and L9: `docs/guides/WIRESHARK_LABS.md`.
 
 Code that enables the keylog **only when** the environment variable `OGK_DEV=1` is set (and is stripped from release builds):
 

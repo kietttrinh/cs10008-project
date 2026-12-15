@@ -679,6 +679,8 @@ Muốn giảm thêm: tăng ping lên 45 s nếu router cho phép, hoặc chỉ m
 | L10 Offline/online | Ethernet | `http2 && frame contains "events"` | Rút mạng 5 phút, cắm lại: lô sự kiện gửi mấy request, kích thước, có gửi trùng không |
 | L11 Heartbeat + 304 (chỉ trong lab) | Ethernet | `tcp.port == 443 && http2.type in {0 1}` | Kích thước HPACK của heartbeat thứ 2; 304 có frame DATA không; ETag còn là `"v1"` sau khi Caddy nén không; request nào bị 429 và `retry-after` bằng bao nhiêu |
 
+Quy trình, script sinh traffic và script kiểm capture cho lab L1–L3, L8, L9: `docs/guides/WIRESHARK_LABS.md`.
+
 Code bật keylog **chỉ khi** biến môi trường `OGK_DEV=1` (và bản release bị build loại bỏ):
 
 ```python
