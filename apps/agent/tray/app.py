@@ -18,6 +18,8 @@ from tray.prefs import PrefsStore
 from tray.presenter import TrayPresenter
 from tray.windows.grace_presenter import GracePresenter
 from tray.windows.grace_window import GraceWindow
+from tray.windows.request_dialog import RequestDialog
+from tray.windows.request_presenter import RequestKind, RequestPresenter
 from tray.windows.today_presenter import TodayPresenter
 
 VIEW_ACTIONS = ("today", "rules", "changes")
@@ -39,6 +41,7 @@ class TrayApp(QObject):
 
     open_view = Signal(str)
     child_request = Signal(str)
+    child_request_submitted = Signal(object)
 
     def __init__(
         self, tr: Translator, presenter: TrayPresenter, prefs: PrefsStore, parent: QObject | None = None
@@ -55,12 +58,14 @@ class TrayApp(QObject):
         self.icon.setContextMenu(self.menu)
         self.popup = TrayPopup(
             on_view=self.open_view.emit,
-            on_request=self.child_request.emit,
+            on_request=self._on_request_action,
             on_switch_lang=self.switch,
             app_icon=tray_icon,
         )
         self.grace_window = GraceWindow(GracePresenter(tr))
-        self.grace_window.more_time_clicked.connect(lambda: self.child_request.emit("more_time"))
+        self.grace_window.more_time_clicked.connect(lambda: self.open_request("more_time"))
+        self.request_dialog = RequestDialog(RequestPresenter(tr))
+        self.request_dialog.request_submitted.connect(self.child_request_submitted.emit)
         self.icon.activated.connect(self._on_activated)
         tr.on_change(lambda _loc: self.retranslate())
         self.retranslate()
@@ -73,7 +78,7 @@ class TrayApp(QObject):
         self.menu.addSeparator()
         for name in REQUEST_ACTIONS:
             act = self.menu.addAction("")
-            act.triggered.connect(lambda _checked=False, n=name: self.child_request.emit(n))
+            act.triggered.connect(lambda _checked=False, n=name: self._on_request_action(n))
             self.actions[name] = act
         self.menu.addSeparator()
         self.lang_menu = self.menu.addMenu("")
@@ -84,6 +89,17 @@ class TrayApp(QObject):
             self.lang_group.addAction(act)
             act.triggered.connect(lambda _checked=False, c=code: self.switch(c))
             self.lang_actions[code] = act
+
+    def _on_request_action(self, name: str) -> None:
+        if name == "more_time" or name == "wrong_block":
+            self.open_request(name)
+        else:
+            self.child_request.emit(name)
+
+    def open_request(self, kind: RequestKind, subject: str = "") -> None:
+        """Open RequestDialog for the child and emit legacy child_request signal."""
+        self.request_dialog.open_request(kind, subject)
+        self.child_request.emit(kind)
 
     def _on_menu_view(self, name: str) -> None:
         if name == "today":
@@ -109,6 +125,7 @@ class TrayApp(QObject):
         self.popup.refresh(self.presenter.popup_snapshot())
         self.popup.refresh_today(self.today_presenter.snapshot())
         self.grace_window.retranslate()
+        self.request_dialog.retranslate()
 
     def switch(self, code: str) -> None:
         self.tr.set_locale(code)
@@ -131,6 +148,8 @@ class TrayApp(QObject):
             self.grace_window.start(effect.grace)
         if effect.close_grace:
             self.grace_window.dismiss()
+        if effect.request_update is not None:
+            self.request_dialog.show_update(effect.request_update)
 
     def show(self) -> None:
         self.icon.show()

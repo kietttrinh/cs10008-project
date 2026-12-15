@@ -352,3 +352,86 @@ def test_f1_4_grace_window_drag_moves_position(qapp, tmp_path):
     assert win.pos().x() == start_pos.x() - 50
     assert win.pos().y() == start_pos.y() - 40
     win.dismiss()
+
+
+def test_nt3_request_dialog_opens_submits_and_shows_update(qapp, tmp_path):
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QKeyEvent
+
+    _tr, _prefs, app = _make(tmp_path, "vi")
+    submitted: list[ipc.ChildRequest] = []
+    app.child_request_submitted.connect(submitted.append)
+
+    app.toggle_popup()
+    app.popup.request_buttons["more_time"].click()
+    dlg = app.request_dialog
+    assert dlg.isVisible()
+    assert dlg.title_label.text() == "Xin thêm giờ"
+    assert dlg.send_btn.isEnabled()
+
+    dlg.minute_buttons[30].click()
+    dlg.reason_buttons["unfinished"].click()
+    dlg.send_btn.click()
+    assert submitted == [ipc.ChildRequest(kind="more_time", minutes=30, reason="unfinished")]
+    assert not dlg.send_btn.isEnabled()
+    assert not dlg.status_label.isHidden()
+    assert "Chờ bố mẹ duyệt" in dlg.status_label.text()
+
+    # Clicking Send again while disabled/submitted cannot double-submit
+    dlg.send_btn.click()
+    assert len(submitted) == 1
+
+    # Closing and re-opening more_time while still pending must keep it locked as pending
+    dlg.dismiss()
+    app.open_request("more_time")
+    assert dlg.isVisible()
+    assert not dlg.send_btn.isEnabled()
+    assert "Chờ bố mẹ duyệt" in dlg.status_label.text()
+
+    # Live VI -> EN retranslation preserves selection and pending state
+    app.switch("en")
+    assert dlg.isVisible()
+    assert dlg.title_label.text() == "Ask for more time"
+    assert dlg.minute_buttons[30].isChecked()
+    assert dlg.reason_buttons["unfinished"].isChecked()
+    assert not dlg.send_btn.isEnabled()
+    assert "Waiting" in dlg.status_label.text()
+
+    # Incoming approved RequestUpdate updates the inline banner and unlocks future requests
+    app.handle(ipc.RequestUpdate(request_id="r1", status="approved", minutes=30))
+    assert "+30 minutes!" in dlg.status_label.text()
+
+    # Esc dismisses the dialog
+    more_time_h = dlg.sizeHint().height()
+    qapp.sendEvent(dlg, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier))
+    assert not dlg.isVisible()
+
+    # wrong_block mode shrinks height cleanly, requires non-empty subject, supports Enter submit, and resets input
+    app.open_request("wrong_block")
+    assert dlg.isVisible()
+    assert dlg.sizeHint().height() < more_time_h
+    assert dlg.height() == dlg.sizeHint().height()
+    assert not dlg.send_btn.isEnabled()
+    dlg.subject_input.setText("study.example")
+    assert dlg.send_btn.isEnabled()
+    dlg.subject_input.returnPressed.emit()
+    assert submitted[-1] == ipc.ChildRequest(kind="wrong_block", subject="study.example", minutes=0, reason=None)
+    assert dlg.subject_input.text() == ""
+    assert not dlg.status_label.isHidden()
+    assert "study.example" in dlg.status_label.text()
+    assert not dlg.send_btn.isEnabled()
+    dlg.dismiss()
+
+
+def test_nt3_request_dialog_plain_text_escapes_html(qapp, tmp_path):
+    from PySide6.QtCore import Qt
+
+    _tr, _prefs, app = _make(tmp_path, "en")
+    app.open_request("wrong_block", subject="<b>evil</b>.test")
+    app.handle(ipc.RequestUpdate(request_id="r1", status="approved", subject="<b>evil</b>.test\r\nspoof"))
+    dlg = app.request_dialog
+    assert dlg.status_label.textFormat() == Qt.TextFormat.PlainText
+    assert dlg.title_label.textFormat() == Qt.TextFormat.PlainText
+    assert "<b>evil</b>.test" in dlg.status_label.text()
+    assert "\n" not in dlg.status_label.text() and "\r" not in dlg.status_label.text()
+    dlg.dismiss()
