@@ -1,4 +1,4 @@
-"""Check saved packet captures for the Wireshark labs L1-L3, L8 and L9 (F2.3, F2.5, F2.6).
+"""Check saved packet captures for the Wireshark labs L1-L3, L8, L9 and L2dot (F2.3, F2.5, F2.6, T-064).
 
 The checker reads the plain text that `tshark -T fields` prints for a capture file and decides, per
 lab, whether the facts the guide promises are really in the capture. It never opens a socket and
@@ -14,6 +14,14 @@ Three outcomes exist, and the difference matters:
 Example:
     python apps/agent/devkit/lab_check.py l3 --loopback a.pcapng --upstream b.pcapng \
         --name www.google.com --target forcesafesearch.google.com
+
+The `l2dot` check (T-064) grades one capture plus the lab DoT resolver's own log: the upstream
+question must travel inside TLS to port 853 and never on port 53. A leak is a FAIL even when the
+capture or the log is incomplete. PASS needs full frames (no snaplen cut), one single TCP
+connection that shows the handshake and the ClientHello, a ClientHello without the server_name
+extension, TLS application data from both sides (the query really flowed), no dropped packet, and
+the resolver's own `QUERY dot <name> A` log line. ICMP errors are ignored for
+ports, because they repeat the headers of the packet they quote.
 
 Owner: SV-Client · Task: T-056
 """
@@ -72,12 +80,41 @@ TCP_FIELDS: tuple[str, ...] = (
     "tcp.flags.syn",
     "tcp.flags.ack",
 )
+WIRE_FIELDS: tuple[str, ...] = (
+    "frame.number",
+    "frame.len",
+    "frame.cap_len",
+    "frame.drop_count",
+    "ip.src",
+    "ip.dst",
+    "ipv6.src",
+    "ipv6.dst",
+    "tcp.stream",
+    "tcp.srcport",
+    "tcp.dstport",
+    "udp.srcport",
+    "udp.dstport",
+    "tcp.flags.syn",
+    "tcp.flags.ack",
+    "icmp.type",
+    "icmpv6.type",
+    "tls.handshake.type",
+    "tls.handshake.extension.type",
+    "tls.record.content_type",
+    "dns.qry.name",
+)
 
 QTYPE_A = 1
 QTYPE_CNAME = 5
 QTYPE_AAAA = 28
 BLOCK_TTL = 60
 DNS_PORT = 53
+DOT_PORT = 853
+TLS_CLIENT_HELLO = 1  # TLS handshake message type 1
+TLS_EXT_SERVER_NAME = 0  # TLS extension type 0 = server_name (the SNI)
+UDP_LOG_TYPES = frozenset({"A", "AAAA"})  # a clear-text query of either type is a violation
+DOT_LOG_TYPES = frozenset({"A"})  # the guide resolves with `-Type A`, so only this proves the query
+TLS_APPLICATION_DATA = 23  # TLS record content type 23 = application data (the encrypted DNS)
 # curl exit 7 = "could not connect": a Windows outbound firewall block refuses connect() at once.
 # Others prove nothing about the firewall: 2, 3 and 6 stop curl before connect(), and 28 (timeout)
 # can also come after a successful connection, because --max-time covers the whole transfer.
@@ -189,6 +226,36 @@ class TcpRow:
     dport: int | None
     syn: bool
     ack: bool
+
+
+@dataclass(frozen=True)
+class WireRow:
+    """One packet of any kind, reduced to what the DoT wire check needs.
+
+    `src` and `dst` hold the IPv4 address, or the IPv6 one when there is no IPv4 header.
+    `transport` is "tcp", "udp" or "" (neither, or an ICMP error whose port, TLS and DNS cells
+    describe the packet it QUOTES, not the packet itself), and `sport`/`dport`/`stream` belong to
+    that transport. `truncated` means the capture kept fewer bytes than the frame had on the wire.
+    `ext_types` are the TLS extension type numbers of a handshake message (0 is server_name) and
+    `record_types` the content types of its TLS records (23 is application data). `dropped` is the
+    number of packets the capture tool says it lost just before this one.
+    """
+
+    frame: int
+    src: str
+    dst: str
+    transport: str
+    sport: int | None
+    dport: int | None
+    stream: int | None
+    syn: bool
+    ack: bool
+    truncated: bool
+    dropped: int
+    tls_types: tuple[int, ...]
+    ext_types: tuple[int, ...]
+    record_types: tuple[int, ...]
+    qnames: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -345,6 +412,73 @@ def parse_tcp(text: str) -> list[TcpRow]:
                     ack=_flag(c[6]),
                 )
             )
+        except ValueError:
+            continue
+    return rows
+
+
+def _first(cell: str) -> str:
+    """First element of a possibly comma separated cell (ICMP errors embed a second header)."""
+    return cell.split(",")[0].strip()
+
+
+def _wire_transport(c: Sequence[str]) -> tuple[str, str, str]:
+    """Pick the transport of one wire row and return it with its (source, destination) port cells."""
+    if _is_icmp(c):
+        return "", "", ""  # ICMP error: the port cells belong to the quoted packet, ignore them
+    if _first(c[9]) or _first(c[10]):
+        return "tcp", _first(c[9]), _first(c[10])
+    if _first(c[11]) or _first(c[12]):
+        return "udp", _first(c[11]), _first(c[12])
+    return "", "", ""
+
+
+def _is_icmp(c: Sequence[str]) -> bool:
+    """True when the packet is an ICMP or ICMPv6 message."""
+    return bool(_first(c[15]) or _first(c[16]))
+
+
+def _wire_row(c: Sequence[str]) -> WireRow:
+    """Convert one 21-cell line into a WireRow (raises ValueError on a bad number).
+
+    An ICMP error repeats the headers of the packet that caused it, so its flags, stream, TLS and
+    DNS cells describe that other packet; they are blanked so they can never count as this packet's.
+    """
+    transport, sport, dport = _wire_transport(c)
+    quoted = _is_icmp(c)
+    wire_len, cap_len = _opt_int(_first(c[1])), _opt_int(_first(c[2]))
+    return WireRow(
+        frame=int(c[0]),
+        src=_first(c[4]) or _first(c[6]),
+        dst=_first(c[5]) or _first(c[7]),
+        transport=transport,
+        sport=_opt_int(sport),
+        dport=_opt_int(dport),
+        stream=None if quoted else _opt_int(_first(c[8])),
+        syn=False if quoted else _flag(_first(c[13])),
+        ack=False if quoted else _flag(_first(c[14])),
+        truncated=wire_len is not None and cap_len is not None and cap_len < wire_len,
+        dropped=_opt_int(_first(c[3])) or 0,
+        tls_types=() if quoted else _int_tuple(c[17]),
+        ext_types=() if quoted else _int_tuple(c[18]),
+        record_types=() if quoted else _int_tuple(c[19]),
+        qnames=() if quoted else _str_tuple(c[20]),
+    )
+
+
+def parse_wire(text: str) -> list[WireRow]:
+    """Parse `WIRE_FIELDS` rows of a whole capture; a line without a numeric frame number is dropped.
+
+    Why: the DoT check must look at every packet (port 53 can show up anywhere), not only at one
+    protocol, so this parser keeps all packets and records which transport each one used. A garbled
+    line is skipped rather than guessed at, because a guess could hide or invent a leak.
+
+    Owner: SV-Client · Task: T-064
+    """
+    rows: list[WireRow] = []
+    for c in _cells(text, len(WIRE_FIELDS)):
+        try:
+            rows.append(_wire_row(c))
         except ValueError:
             continue
     return rows
@@ -829,6 +963,227 @@ def check_l9b(
     return Check("l9b", Outcome.PASS, f"curl exit {blocked_curl_exit}, no packet for {target}, control handshake works")
 
 
+def _same_ip(left: str, right: str) -> bool:
+    """Compare two addresses by value: `2001:0DB8::53` equals `2001:db8::53`, and a `%12` zone is ignored.
+
+    Why: tshark prints an IPv6 address in its short lower-case form, while the operator may type it
+    in any legal spelling or with a link-local zone id, and a plain string compare would then miss
+    the resolver and report a false leak or a false INCONCLUSIVE. Text that is not an address falls
+    back to a case-insensitive string compare.
+    """
+    try:
+        return ipaddress.ip_address(left.split("%")[0]) == ipaddress.ip_address(right.split("%")[0])
+    except ValueError:
+        return left.lower() == right.lower()
+
+
+def _canonical(address: str, resolver_ip: str) -> str:
+    """Spell the resolver address exactly like the argument, so the shared handshake helper matches it."""
+    return resolver_ip if _same_ip(address, resolver_ip) else address
+
+
+def _tcp_by_stream(rows: Sequence[WireRow], resolver_ip: str) -> dict[int | None, list[TcpRow]]:
+    """Group the TCP packets by their `tcp.stream` number, with the resolver spelled as given."""
+    streams: dict[int | None, list[TcpRow]] = {}
+    for r in rows:
+        if r.transport != "tcp":
+            continue
+        tcp = TcpRow(
+            r.frame, _canonical(r.src, resolver_ip), _canonical(r.dst, resolver_ip), r.sport, r.dport, r.syn, r.ack
+        )
+        streams.setdefault(r.stream, []).append(tcp)
+    return streams
+
+
+def _handshake_streams(rows: Sequence[WireRow], resolver_ip: str) -> set[int | None]:
+    """Stream numbers that show a complete three-way handshake with resolver_ip:853 on their own."""
+    return {
+        stream
+        for stream, packets in _tcp_by_stream(rows, resolver_ip).items()
+        if _complete_handshake(packets, resolver_ip, DOT_PORT)
+    }
+
+
+def _port_53_leaks(rows: Sequence[WireRow], resolver_ip: str) -> list[WireRow]:
+    """Packets sent TO port 53 by something that is not the resolver and is not on loopback."""
+    return [
+        r
+        for r in rows
+        if r.transport in {"tcp", "udp"}
+        and r.dport == DNS_PORT
+        and not _is_loopback_ip(r.src)
+        and not _is_loopback_ip(r.dst)
+        and not _same_ip(r.src, resolver_ip)
+    ]
+
+
+def _readable_questions(rows: Sequence[WireRow], name: str) -> list[WireRow]:
+    """Packets off the loopback that carry the name as a plain-text DNS question."""
+    return [
+        r
+        for r in rows
+        if not _is_loopback_ip(r.src) and not _is_loopback_ip(r.dst) and any(_same_name(q, name) for q in r.qnames)
+    ]
+
+
+def _client_hellos(rows: Sequence[WireRow], resolver_ip: str) -> list[WireRow]:
+    """TLS ClientHello packets sent to resolver_ip:853."""
+    return [r for r in rows if TLS_CLIENT_HELLO in r.tls_types and _same_ip(r.dst, resolver_ip) and r.dport == DOT_PORT]
+
+
+def _frames(rows: Sequence[WireRow]) -> str:
+    """List up to three frame numbers for a message."""
+    return ", ".join(str(r.frame) for r in rows[:3])
+
+
+def _log_lines(log: Sequence[str], transport: str, name: str, qtypes: frozenset[str]) -> list[str]:
+    """Resolver log lines of exactly the form `QUERY <transport> <name> <type>` for this name.
+
+    Any other shape (a missing or extra token, a query type outside `qtypes`) is not counted, so a
+    stray line can neither prove a DoT query nor accuse a UDP one.
+    """
+    found = []
+    for line in log:
+        parts = line.split()
+        if len(parts) == 4 and parts[:2] == ["QUERY", transport] and _same_name(parts[2], name) and parts[3] in qtypes:
+            found.append(line)
+    return found
+
+
+def _l2dot_failure(rows: Sequence[WireRow], resolver_ip: str, name: str, log: Sequence[str] | None) -> str | None:
+    """The first contradicted fact, or None. Packet facts come first, then the resolver log."""
+    leaks = _port_53_leaks(rows, resolver_ip)
+    if leaks:
+        return f"port-53 traffic left the PC (frame {_frames(leaks)}): strict must never use port 53"
+    readable = _readable_questions(rows, name)
+    if readable:
+        return f"the question for {name} is readable in clear text (frame {_frames(readable)})"
+    for hello in _client_hellos(rows, resolver_ip):
+        if TLS_EXT_SERVER_NAME in hello.ext_types:
+            return f"the ClientHello in frame {hello.frame} carries a server_name (SNI) extension; the agent sends none"
+    if log is not None and _log_lines(log, "udp", name, UDP_LOG_TYPES):
+        return f"the resolver received {name} over UDP, not DoT"
+    return None
+
+
+def _app_data_streams(rows: Sequence[WireRow], resolver_ip: str) -> set[int | None]:
+    """Streams where the client AND the resolver each sent at least one TLS application-data record."""
+    to_resolver = {
+        r.stream
+        for r in rows
+        if TLS_APPLICATION_DATA in r.record_types and _same_ip(r.dst, resolver_ip) and r.dport == DOT_PORT
+    }
+    from_resolver = {
+        r.stream
+        for r in rows
+        if TLS_APPLICATION_DATA in r.record_types and _same_ip(r.src, resolver_ip) and r.sport == DOT_PORT
+    }
+    return to_resolver & from_resolver
+
+
+def _connection_gap(rows: Sequence[WireRow], resolver_ip: str) -> str | None:
+    """Why no single connection proves the DoT exchange, or None when one connection does.
+
+    The connection must show the full handshake, a ClientHello, and encrypted data both ways: a
+    handshake alone could be a probe that was reset before the query was ever sent.
+    """
+    target = f"{resolver_ip}:{DOT_PORT}"
+    handshakes = _handshake_streams(rows, resolver_ip)
+    hellos = _client_hellos(rows, resolver_ip)
+    if not handshakes:
+        return (
+            f"no complete TCP handshake with {target}: start the capture before the first query, "
+            "on the adapter that carries the lab network"
+        )
+    if not hellos:
+        return f"no TLS ClientHello to {target}"
+    both = handshakes & {h.stream for h in hellos}
+    if not both:
+        return f"no single TCP connection to {target} shows both the handshake and the ClientHello"
+    if not both & _app_data_streams(rows, resolver_ip):
+        return (
+            f"the TLS connection to {target} carried no application data both ways (reset or closed before the query)"
+        )
+    return None
+
+
+def _l2dot_evidence(rows: Sequence[WireRow], resolver_ip: str, name: str, log: Sequence[str]) -> Check:
+    """With nothing contradicted, demand the positive proof, or say what is missing (INCONCLUSIVE)."""
+    gap = _connection_gap(rows, resolver_ip)
+    if gap:
+        return Check("l2dot", Outcome.INCONCLUSIVE, gap)
+    if not _log_lines(log, "dot", name, DOT_LOG_TYPES):
+        detail = (
+            f"the resolver log does not show {name} (type A) over DoT "
+            "(wrong name, wrong log file, or the query went elsewhere)"
+        )
+        return Check("l2dot", Outcome.INCONCLUSIVE, detail)
+    detail = (
+        f"{resolver_ip}:{DOT_PORT} full TCP handshake, TLS ClientHello without SNI and encrypted data both ways "
+        f"on one connection, no port-53 packet, no readable question, resolver logged {name} over DoT"
+    )
+    return Check("l2dot", Outcome.PASS, detail)
+
+
+def _incomplete_capture(rows: Sequence[WireRow]) -> Check | None:
+    """INCONCLUSIVE when the capture lost data: frames cut by a snaplen, or packets the tool dropped.
+
+    Why: a missing or shortened packet could be exactly the one that carries a port-53 leak, so
+    "I saw no leak" means nothing on such a capture.
+    """
+    cut = sum(1 for r in rows if r.truncated)
+    if cut:
+        detail = (
+            f"the capture cut {cut} frame(s) short (snaplen): a cut packet could hide a port-53 leak; "
+            "capture full frames"
+        )
+        return Check("l2dot", Outcome.INCONCLUSIVE, detail)
+    dropped = sum(r.dropped for r in rows)
+    if dropped:
+        detail = f"the capture reports {dropped} dropped packet(s): a dropped packet could hide a port-53 leak"
+        return Check("l2dot", Outcome.INCONCLUSIVE, detail)
+    return None
+
+
+def check_l2dot(
+    rows: Sequence[WireRow],
+    resolver_ip: str,
+    name: str,
+    resolver_log: Sequence[str] | None,
+    *,
+    log_path: str = "",
+) -> Check:
+    """L2dot: the upstream question goes inside TLS to resolver_ip:853 and never on port 53.
+
+    A contradiction is a FAIL and wins over everything else, because a leak is a leak even when
+    the capture is also incomplete: a packet sent to port 53 by anything but the resolver (ICMP
+    errors are skipped, their ports belong to the packet they quote), the name readable in a
+    packet, a ClientHello that carries the server_name extension, or the resolver logging the name
+    over UDP (type A or AAAA). The extension is only looked up by its type number, never by its
+    text, so the host name is never copied into the report.
+
+    Without a contradiction we still need positive proof, otherwise the result is INCONCLUSIVE.
+    First the capture must be complete: a frame cut short by a small snaplen, or a packet the
+    capture tool dropped, could hide a port-53 leak. Then the resolver log must have been readable.
+    Then ONE TCP connection (one `tcp.stream`) to the resolver must show the full three-way
+    handshake (so the capture really started before the connection), a TLS ClientHello, and TLS
+    application data from both sides (so the query really flowed and was answered). Last, the
+    resolver's own log must show the name over DoT with type A, so the encrypted bytes really
+    carried that question. An empty capture therefore never passes.
+
+    Owner: SV-Client · Task: T-064
+    """
+    failure = _l2dot_failure(rows, resolver_ip, name, resolver_log)
+    if failure:
+        return Check("l2dot", Outcome.FAIL, failure)
+    incomplete = _incomplete_capture(rows)
+    if incomplete:
+        return incomplete
+    if resolver_log is None:
+        return Check("l2dot", Outcome.INCONCLUSIVE, f"cannot read the resolver log {log_path}".rstrip())
+    return _l2dot_evidence(rows, resolver_ip, name, resolver_log)
+
+
 # --------------------------------------------------------------------------- tshark runner
 
 
@@ -863,7 +1218,11 @@ def default_runner(pcap_path: str, fields: Sequence[str]) -> RunResult:
     tshark = _find_tshark()
     if tshark is None:
         return RunResult(error="tshark was not found; install Wireshark or add tshark to PATH")
-    args = [tshark, "-r", pcap_path, "-n", "-T", "fields"]
+    args = [tshark, "-r", pcap_path, "-n"]
+    # Reassemble TCP so a ClientHello or DNS message split over several segments is seen whole.
+    args += ["-o", "tcp.desegment_tcp_streams:TRUE", "-o", "tcp.reassemble_out_of_order:TRUE"]
+    args += ["-o", "tls.desegment_ssl_records:TRUE"]
+    args += ["-T", "fields"]
     args += ["-E", "separator=/t", "-E", "occurrence=a", "-E", "header=n"]
     for field in fields:
         args += ["-e", field]
@@ -883,6 +1242,31 @@ def default_runner(pcap_path: str, fields: Sequence[str]) -> RunResult:
     if done.returncode != 0:
         return RunResult(error=f"tshark failed on {pcap_path}: {done.stderr.strip()}")
     return RunResult(text=done.stdout)
+
+
+# --------------------------------------------------------------------------- resolver log
+
+
+def read_resolver_log(path: str) -> list[str] | None:
+    """Read the lab resolver's log as text lines, or None when the file cannot be read.
+
+    Why: the log is often made on Windows, where PowerShell 5.1 `Tee-Object` and `>` write UTF-16
+    with a byte order mark, so reading it as UTF-8 would give garbage and a false INCONCLUSIVE. We
+    look at the first bytes (the BOM) to choose the decoding; no BOM means plain UTF-8.
+
+    Owner: SV-Client · Task: T-064
+    """
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return None
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = data.decode("utf-16", errors="replace")
+    elif data.startswith(b"\xef\xbb\xbf"):
+        text = data.decode("utf-8-sig", errors="replace")
+    else:
+        text = data.decode("utf-8", errors="replace")
+    return text.splitlines()
 
 
 # --------------------------------------------------------------------------- CLI
@@ -920,7 +1304,24 @@ def _parser() -> argparse.ArgumentParser:
     l9b.add_argument(
         "--blocked-curl-exit", type=int, required=True, help="curl exit code of the blocked run (write it down)"
     )
+    l2dot = sub.add_parser("l2dot", help="upstream DNS inside TLS on 853, never on port 53 (T-064)")
+    l2dot.add_argument("--capture", required=True)
+    l2dot.add_argument("--resolver-ip", required=True)
+    l2dot.add_argument("--name", required=True)
+    l2dot.add_argument("--resolver-log", required=True, help="the lab resolver's output saved to a file")
     return p
+
+
+def _run_l2dot(args: argparse.Namespace, runner: Runner) -> Check:
+    """Read the capture and the resolver log, then run the L2dot check."""
+    res = runner(args.capture, WIRE_FIELDS)
+    failed = _failed_run(res)
+    if failed:
+        return failed
+    # A log that cannot be read is passed on as None: the packet facts are still judged first, so
+    # a missing log can never hide a port-53 leak.
+    log = read_resolver_log(args.resolver_log)
+    return check_l2dot(parse_wire(res.text), args.resolver_ip, args.name, log, log_path=args.resolver_log)
 
 
 def _run_lab(args: argparse.Namespace, runner: Runner) -> Check:
@@ -928,6 +1329,8 @@ def _run_lab(args: argparse.Namespace, runner: Runner) -> Check:
     if args.lab == "l8":
         res = runner(args.capture, ARP_FIELDS)
         return _failed_run(res) or check_l8(parse_arp(res.text), args.gateway, args.client_ip)
+    if args.lab == "l2dot":
+        return _run_l2dot(args, runner)
     if args.lab == "l9b":
         blocked, control = runner(args.blocked, TCP_FIELDS), runner(args.control, TCP_FIELDS)
         return (
