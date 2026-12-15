@@ -36,5 +36,10 @@
     {% endif %}
     <button class="btn btn-primary btn-full" type="submit">{{ t('dash.login.submit') }}</button>
   </form>
+
+  <div class="auth-links">
+    <a class="auth-link" href="#forgot-password" aria-disabled="true">{{ t('dash.login.forgot') }}</a>
+    <a class="auth-link" href="#register" aria-disabled="true">{{ t('dash.login.register') }}</a>
+  </div>
 </section>
 {% endblock %}

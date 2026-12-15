@@ -39,14 +39,16 @@ def test_f1_1_templates_no_safe_and_no_external_cdn() -> None:
 def test_f1_1_login_page_renders_vi_en_totp_and_errors() -> None:
     vi = client.get("/web/demo/login?lang=vi")
     assert vi.status_code == 200
-    assert "Đăng nhập phụ huynh" in vi.text
+    assert "<h1>Đăng nhập</h1>" in vi.text
+    assert "Quên mật khẩu?" in vi.text and "Đăng ký" in vi.text
     assert 'name="email"' in vi.text and 'name="password"' in vi.text
     assert 'name="totp_code"' not in vi.text
     csrf = _extract_csrf(vi.text)
 
     en = client.get("/web/demo/login?lang=en&error=invalid_credentials&totp=1&locked_until=2026-10-27T21:05:00%2B00:00")
     assert en.status_code == 200
-    assert "Parent sign in" in en.text
+    assert "<h1>Sign in</h1>" in en.text
+    assert "Forgot password?" in en.text and "Sign up" in en.text
     assert "Invalid email or password." in en.text
     assert 'name="totp_code"' in en.text
     assert "Account temporarily locked until" in en.text and "PM" in en.text
@@ -62,14 +64,18 @@ def test_f1_1_login_page_renders_vi_en_totp_and_errors() -> None:
     assert "<script>alert(1)</script>" not in xss.text
     assert "Unable to sign in right now." in xss.text
 
-    # POST /web/demo/login requires CSRF (403 without, 303 redirect with valid CSRF)
-    login_form = {"email": "p@example.test", "password": "demo"}  # pragma: allowlist secret
-    no_csrf = client.post("/web/demo/login?lang=en", data=login_form)
+    # POST /web/demo/login: 403 without CSRF, 401 on wrong email, 303 redirect on parent@ogk.example
+    wrong_form = {"email": "wrong@example.test", "password": "demo"}  # pragma: allowlist secret
+    ok_form = {"email": "parent@ogk.example", "password": "demo"}  # pragma: allowlist secret
+    no_csrf = client.post("/web/demo/login?lang=en", data=ok_form)
     assert no_csrf.status_code == 403
+    bad_login = client.post("/web/demo/login?lang=en", headers={"X-CSRF-Token": csrf}, data=wrong_form)
+    assert bad_login.status_code == 401
+    assert "Invalid email or password." in bad_login.text
     ok_login = client.post(
         "/web/demo/login?lang=en",
         headers={"X-CSRF-Token": csrf},
-        data=login_form,
+        data=ok_form,
         follow_redirects=False,
     )
     assert ok_login.status_code == 303

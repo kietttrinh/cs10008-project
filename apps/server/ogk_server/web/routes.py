@@ -161,18 +161,35 @@ async def demo_login(
     return resp
 
 
-@router.post("/demo/login")
+_DEMO_EMAIL = "parent@ogk.example"
+
+
+@router.post("/demo/login", response_model=None)
 async def demo_login_post(
     request: Request,
     lang: str = "vi",
     email: str = Form(...),
     password: str = Form(...),
     csrf_token: str = Form(""),
-) -> RedirectResponse:
-    _verify_csrf(request, csrf_token)
+) -> RedirectResponse | HTMLResponse:
+    token = _verify_csrf(request, csrf_token)
     tr = _translator(lang)
-    if not email.strip() or not password:
-        raise HTTPException(status_code=422, detail="invalid_credentials")
+    if email.strip().lower() != _DEMO_EMAIL or not password:
+        return templates.TemplateResponse(
+            request=request,
+            name="login.html",
+            status_code=401,
+            context={
+                "vm": LoginVM(error_code="invalid_credentials"),
+                "error_key": "dash.login.err.invalid_credentials",
+                "t": tr.t,
+                "fmt": tr,
+                "lang": tr.locale,
+                "csrf_token": token,
+                "active_nav": "login",
+                "hide_nav": True,
+            },
+        )
     return RedirectResponse(url=f"/web/demo/schedule?lang={tr.locale}", status_code=303)
 
 
