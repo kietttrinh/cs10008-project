@@ -39,6 +39,8 @@ flowchart LR
 | Hiện đồng hồ, toast, cửa sổ lý do, nút xin giờ, đo idle, gọi `LockWorkStation` | **Tray** (quyền user) | Chỉ tiến trình trong phiên người dùng mới làm được |
 | Trẻ kill tray? | Service phát hiện mất kết nối pipe → khởi động lại tray bằng `CreateProcessAsUser` (token từ `WTSQueryUserToken`) → 3 lần thất bại → `SUSPENDED_NO_UI` (NT1: không có icon thì không cưỡng chế) và báo phụ huynh | Minh bạch, không "ẩn" |
 
+**Nhiều trẻ trên một máy (T-084).** Service vẫn là một tiến trình cho mỗi máy. Service giữ ánh xạ cục bộ `tài khoản Windows (SID) → hồ sơ trẻ` trong `C:\ProgramData\OGK\profiles.json` (không bao giờ gửi lên server). Tray là một tiến trình **cho mỗi phiên tương tác**; service chỉ chấp nhận một tray sau khi tự suy ra phiên của tray đó từ hệ điều hành (`GetNamedPipeClientProcessId` → `ProcessIdToSessionId`), không bao giờ dựa vào con số do tray tự báo. Khi tài khoản đang hoạt động không có ánh xạ (tài khoản Administrator của phụ huynh), service không đếm giờ, không lọc và không đòi hỏi tray. Một trẻ cũng có thể dùng nhiều máy: quan hệ trẻ ↔ máy là nhiều-nhiều (§5).
+
 ## 2. Lựa chọn công nghệ (giữ, thay thế, lý do)
 
 | Thành phần | Bản gốc | **Chọn** | Phương án khác | Lý do chọn |
@@ -215,6 +217,8 @@ stateDiagram-v2
   Locked --> Locked: người dùng mở khóa → khóa lại ≤ 1 s
 ```
 
+Lệnh khẩn `lock_now` có tính bền vững: nó đặt `parent_lock`, lưu trong `state.json`, và việc khóa được lặp lại cho đến khi có `unlock`, `add_time` hoặc sang ngày mới. Lệnh `unlock` trong lúc ô lịch đang đóng sẽ mở một ngoại lệ lịch đã lưu cho số phút được cấp; ngoại lệ này bị xóa ở ô lịch mở kế tiếp hoặc khi sang ngày mới.
+
 Mỗi trạng thái là một lớp con `SessionState` với `on_tick()`, `on_input()`, `on_command()`. Thêm trạng thái mới (vd `Homework` — chỉ mở app học tập) = thêm 1 lớp, không sửa `if/else` khổng lồ.
 
 ### 4.3 Agent — Module + Event Bus (Observer) + Supervisor
@@ -231,18 +235,24 @@ class Module(ABC):
     async def start(self) -> None: ...  # đăng ký subscriber, mở socket…
     @abstractmethod
     async def stop(self) -> None: ...
-    async def health(self) -> HealthReport: ...  # supervisor gọi mỗi 5 s
+    async def health(self) -> HealthReport: ...  # supervisor gọi mỗi 2 s (quá hạn 1 s)
 ```
 
 | Module | Subscribe | Publish |
 |--------|-----------|---------|
-| `PolicyEngine` | `PolicyReceived` | `PolicyActivated`, `PolicyRejected` |
-| `ScreenTimeMeter` | `UserInput`, `SessionChanged`, `PowerEvent`, `CommandReceived`, `PolicyActivated` | `QuotaWarning`, `LockRequested`, `UsageEvent` |
-| `AppGuard` | `ProcessStarted`, `PolicyActivated` | `BlockedApp`, `UsageEvent` |
-| `DnsGuard` | `PolicyActivated` | `BlockedDomain`, `DomainSeen` |
+| `ProfileResolver` (T-084) | `SessionChanged`, `PowerEvent` | `ActiveProfileChanged(child_id \| None)` |
+| `PolicyEngine` | `PolicyReceived`, `ActiveProfileChanged` (kích hoạt policy đã xác minh và cache của trẻ đó; không cần có lưu lượng mạng) | `PolicyActivated` (chỉ cho trẻ đang hoạt động), `PolicyRejected` |
+| `ScreenTimeMeter` | `UserInput`, `SessionChanged`, `PowerEvent`, `CommandReceived`, `PolicyActivated`, `ActiveProfileChanged` | `QuotaWarning`, `LockRequested` |
+| `AppGuard` | `PolicyActivated`, `BudgetsChanged`, `BudgetExhausted`, `ForegroundReported`, `TrayConnected`, `ActiveProfileChanged` (+ tiến trình mới từ port `ProcessMonitor`) | `AppBlocked` |
+| `DnsGuard` | `PolicyActivated`, `BudgetsChanged`, `ActiveProfileChanged` | `BlockedDomain`, `DomainSeen` |
+| `RuleChangeRecorder` (T-075) | `PolicyActivated`, `CommandReceived` | — (ghi nhật ký thay đổi luật của trẻ mà chính sách thuộc về) |
 | `SyncClient` | `UsageEvent` (→ outbox) | `PolicyReceived`, `CommandReceived` |
 | `CommandChannel` (WS) | — | `CommandReceived` |
 | `TrayBridge` (IPC) | `QuotaWarning`, `Blocked*`, `LockRequested` | `UserInput`, `ChildRequest` |
+
+**Trạng thái theo từng trẻ (T-084).** `PolicyEngine` giữ một ô riêng cho mỗi trẻ (bộ xác minh, envelope đã cache, ngưỡng chống rollback, chính sách đang hoạt động): việc xác minh, tệp cache và ngưỡng chống rollback đều tính theo từng trẻ, nên An ở v10 và Minh ở v2 cùng tồn tại được, và một chính sách chỉ được kích hoạt (phát đi) khi trẻ của nó đang hoạt động. `ScreenTimeMeter` giữ một bộ đếm và một bộ ngân sách theo nhóm cho mỗi trẻ; khi rời một trẻ, nó lưu checkpoint các bộ đếm và hủy bộ hẹn giờ ân hạn của trẻ đó. `RuleChangeRecorder` giữ một nhật ký và một snapshot cho mỗi trẻ. Các sự kiện được gắn `child_id` tại thời điểm chúng được tạo ra. `TrayLost` mang theo id phiên của tray và `EnforcementGate` theo dõi tập các phiên tray đang kết nối, nên việc tray của một phiên nền đóng lại không làm dừng cưỡng chế của phiên đang hoạt động.
+
+`ScreenTimeMeter` không phát `UsageEvent`. Các đợt khóa được bộ ghi outbox (T-014) chuyển thành sự kiện sử dụng loại `locked`. `AppGuard` cũng không phát `UsageEvent`: sự kiện sử dụng `blocked_app` do chính bộ ghi đó tạo từ `AppBlocked` (T-014, WP-E).
 
 `Supervisor` khởi động module theo thứ tự phụ thuộc, gọi `health()` định kỳ, restart module chết với backoff — một module lỗi (vd WS) **không** kéo sập module khác (DNS vẫn chạy). Đây là cách đạt "ổn định" ở mức thiết kế.
 
@@ -261,6 +271,8 @@ class DnsFilter(ABC):
 
 Thêm bộ lọc (vd "giờ làm bài: chỉ miền giáo dục") = viết 1 lớp `HomeworkFilter` và đăng ký vào pipeline bằng cấu hình — **Open/Closed Principle**.
 
+**Snapshot hồ sơ và chế độ chuyển tiếp (pass-through) trên máy dùng chung (T-084).** Proxy, DNS của adapter và bộ nhớ đệm DNS của Windows đều áp dụng cho toàn máy, nên proxy không biết người dùng nào đã hỏi. Vì vậy `DnsGuard` đọc một **snapshot bất biến** cho mỗi truy vấn (`child_id`, `policy_id`, luật, chế độ SafeSearch, `filtering_enabled`, `reporting_enabled`) bám theo **hồ sơ đang dùng màn hình console**. Mỗi khi đổi hồ sơ hoặc luật, snapshot được thay thế nguyên tử, cache của proxy được xóa (thế hệ cache cũng bảo vệ cả câu trả lời, không chỉ lần ghi cache: nếu thế hệ đổi trong lúc upstream trả lời thì câu trả lời không được cache và client nhận `SERVFAIL`, để client UDP hoặc TCP thử lại theo snapshot mới) và cache của bộ phân giải Windows được flush (`SystemDnsConfigurator.flush()`). Ở chế độ **pass-through** (tài khoản phụ huynh, danh tính chưa xác định, `SUSPENDED_NO_UI`) chỉ chạy bước kiểm tra hợp lệ và chuyển tiếp thuần túy: không lọc theo chính sách, không ghi đè SafeSearch, không dùng canary DoH, không phát sự kiện; các listener không bao giờ dừng. Các thiết lập toàn máy (DNS của adapter, luật tường lửa, chính sách DoH của trình duyệt) không đổi khi chuyển hồ sơ, nên với phụ huynh trình duyệt vẫn hiện "được quản lý" và các công cụ DNS trực tiếp như `nslookup … 8.8.8.8` vẫn bị chặn. Giới hạn (nêu trong báo cáo): một service, một trình cập nhật hoặc một phiên nền bị đánh giá theo luật của trẻ đang hoạt động; trình duyệt có thể giữ địa chỉ cũ hoặc một kết nối HTTP/2 hay QUIC đang mở (cache của ứng dụng không được flush); chỉ riêng DNS không cho biết ai đã truy cập một trang, nên báo cáo DNS trên máy dùng chung chỉ là xấp xỉ. Chi tiết: spec `docs/specs/T-084.md` D2.
+
 ### 4.5 Các pattern khác và vị trí sử dụng
 
 | Pattern | Ở đâu | Lợi ích |
@@ -276,6 +288,8 @@ Thêm bộ lọc (vd "giờ làm bài: chỉ miền giáo dục") = viết 1 l�
 | **Observer (i18n)** | `Translator.on_change` → `retranslate()` của mọi cửa sổ tray; HTMX swap ở dashboard | Đổi ngôn ngữ lúc chạy không khởi động lại (F6.2) |
 | **Dependency Injection** | `main.py` composition root (thủ công hoặc `svcs`) | Mọi phụ thuộc truyền qua constructor → mock dễ |
 
+`agent.db` (SQLite WAL) chỉ chứa outbox sự kiện (T-014). Bộ đếm, trạng thái và bộ nhớ đệm chính sách nằm trong các tệp JSON nhỏ, ghi bằng thay thế nguyên tử (`state.json`, `status.json`, tệp cache chính sách; từ T-084 tính theo từng trẻ: `policies/<child_id>.json` + `.floor`, một mục `state.json` cho mỗi trẻ, `rule_changes/<child_id>.jsonl`).
+
 ### 4.6 Ports (interface) quan trọng
 
 ```python
@@ -285,8 +299,13 @@ class Clock(Protocol):
 
 
 class ProcessMonitor(Protocol):
-    def events(self) -> AsyncIterator[ProcessInfo]: ...
-    def terminate(self, pid: int) -> bool: ...
+    kind: str  # "wmi" | "poll" | "fake", báo trong health là monitor=<kind>
+
+    def events(self) -> AsyncIterator[ProcessStart]: ...  # ProcessStart(pid, name, create_time, session_id, user)
+    def running(self) -> list[ProcessStart]: ...
+    def exe_path(self, pid: int, create_time: float) -> Path | None: ...
+    def terminate(self, pid: int, create_time: float) -> bool: ...
+    def healthy(self) -> bool: ...
 
 
 class SessionController(Protocol):  # do tray thực thi
@@ -297,24 +316,41 @@ class SessionController(Protocol):  # do tray thực thi
 class SystemDnsConfigurator(Protocol):
     def point_all_adapters_to_loopback(self) -> None: ...  # IPv4 127.0.0.1 + IPv6 ::1
     def restore(self) -> None: ...  # khi gỡ cài đặt
+    def flush(self) -> None: ...  # xóa cache DNS client của Windows (cũng gọi mỗi khi đổi hồ sơ, T-084); lỗi thì raise, DnsGuard ghi log và thử lại
 
 
 class SecretStore(Protocol):  # DPAPI (agent) / env (server)
-    def get(self, key: str) -> bytes: ...
+    def load(self, name: str) -> bytes | None: ...  # None khi chưa lưu gì
+    def save(self, name: str, value: bytes) -> None: ...  # thay giá trị cũ trong một bước nguyên tử
+    def delete(self, name: str) -> None: ...  # xóa giá trị không tồn tại không phải lỗi
+
+
+# Adapter DPAPI bọc lỗi của nó trong SecretStoreError(code), được khai báo cạnh port trong
+# platform/ports.py để store/ và modules/ bắt được mà không phải import platform/windows/. Mã là chuỗi cố
+# định, không bao giờ chứa giá trị bí mật hay đường dẫn. SyncClient đổi nó thành mã sức khỏe
+# `sync_secret_unavailable`. Adapter khác không bắt buộc dùng nó: tên không hợp lệ ném ValueError, còn kho
+# tệp dùng khi phát triển (devkit, không đóng gói) để OSError đi qua và sync báo là offline.
 ```
+
+`SessionInfo` (`platform/session_signals.py`, adapter Windows `WtsSessionInfo`, bản giả trong `platform/fake/`) là port mà gate và bộ phân giải hồ sơ cùng đọc. T-084 mở rộng nó thay vì thêm một port song song: `active_console_sid()` (`WTSGetActiveConsoleSessionId` → `WTSQueryUserToken` → `GetTokenInformation(TokenUser)`; kết quả là một chuỗi SID, hoặc "chưa xác định" khi không có phiên console `0xFFFFFFFF`, tra cứu thất bại, hoặc phiên đang chuyển trạng thái; adapter không bao giờ đọc `profiles.json` — `ProfileResolver` thuần Python mới biến SID thành một trẻ đã ánh xạ hoặc một tài khoản "đã xác nhận không có ánh xạ") và `user_session_count()` (để ghi log cảnh báo không chứa dữ liệu cá nhân `concurrent_user_sessions_detected`).
+
+`create_time` là cách chống tái sử dụng PID: Windows giao PID của tiến trình đã kết thúc cho tiến trình mới, nên chỉ kết thúc tiến trình khi PID vẫn có đúng thời điểm tạo đã được đánh giá. `SystemPathGuard` chỉ bảo vệ file ảnh dưới `%SystemRoot%` khi một tài khoản tin cậy (SYSTEM, Administrators, TrustedInstaller) sở hữu file đó, đọc qua port `FileOwnerReader`; bản sao do trẻ tạo trong thư mục ghi được như `C:\Windows\Temp` thuộc về trẻ nên không "bất tử", và nếu không đọc được chủ sở hữu thì file vẫn được bảo vệ (an toàn khi lỗi).
 
 ## 5. Mô hình dữ liệu (server)
 
 ```mermaid
 erDiagram
   PARENT ||--o{ CHILD : "có"
-  CHILD ||--o{ DEVICE : "dùng"
+  PARENT ||--o{ DEVICE : "sở hữu"
+  CHILD ||--o{ DEVICE_PROFILE : "dùng"
+  DEVICE ||--o{ DEVICE_PROFILE : "phục vụ"
   CHILD ||--o{ POLICY : "áp dụng"
   DEVICE ||--o{ USAGE_EVENT : "gửi"
   CHILD ||--o{ CHILD_REQUEST : "gửi"
   DEVICE ||--o{ CHILD_REQUEST : "chuyển"
   CHILD ||--o{ ENROLL_CODE : "ghép đôi"
   DEVICE ||--o{ COMMAND : "nhận"
+  CHILD ||--o{ COMMAND : "nhắm tới"
   PARENT ||--o{ COMMAND : "gửi"
   PARENT ||--o{ AUDIT_LOG : "thực hiện"
   PARENT ||--o{ SESSION : "đăng nhập"
@@ -342,12 +378,17 @@ erDiagram
   }
   DEVICE {
     uuid id PK
-    uuid child_id FK
+    uuid parent_id FK "chủ sở hữu (T-084; thay child_id)"
     text fingerprint_hash
     bytes agent_pubkey
     text hostname_enc
     ts last_seen
     text status "active|revoked"
+  }
+  DEVICE_PROFILE {
+    uuid device_id PK "FK"
+    uuid child_id PK "FK"
+    ts created_at
   }
   ENROLL_CODE {
     text code_hash PK "SHA-256"
@@ -392,6 +433,7 @@ erDiagram
   COMMAND {
     uuid id PK
     uuid device_id FK
+    uuid child_id FK "nằm trong body đã ký (T-084)"
     text kind
     json args
     uuid created_by FK "người gửi (NT4)"
@@ -438,14 +480,16 @@ erDiagram
 Ghi chú thiết kế:
 
 - **`usage_event.eid`** là khóa idempotency (UUIDv7 do agent sinh, có thứ tự thời gian) với `UNIQUE` → `INSERT … ON CONFLICT DO NOTHING`. Đây là metadata vận chuyển, không phải dữ liệu cá nhân — giải thích trong `PRIVACY.md`.
-- **`child_request.eid`** cũng do agent sinh (UUIDv7): mạng chập chờn khiến agent gửi lại `POST /requests` thì trùng khóa chính → không tạo yêu cầu thứ hai. `device_id` cho biết gửi lệnh `add_minutes` tới máy nào khi phụ huynh duyệt; `child_id`/`device_id` lấy từ access token, không tin body.
+- **`child_request.eid`** cũng do agent sinh (UUIDv7): mạng chập chờn khiến agent gửi lại `POST /requests` thì trùng khóa chính → không tạo yêu cầu thứ hai. `device_id` cho biết gửi lệnh `add_minutes` tới máy nào khi phụ huynh duyệt; `device_id` lấy từ access token, không tin body, còn `child_id` phải thuộc `device_profile` của thiết bị đó (T-084), nếu không yêu cầu bị từ chối.
 - **Thời gian:** mọi cột thời gian lưu UTC (kiểu `UTCDateTime`: SQLite không lưu múi giờ nên khi ghi luôn đổi về UTC, khi đọc luôn có `tzinfo=UTC`, datetime không có múi giờ bị từ chối).
 - **Bảng ngoài sơ đồ ban đầu:** `enroll_code` (mã ghép đôi, chỉ lưu băm, hạn 10 phút, dùng 1 lần — §7.1) và `policy.kid` (định danh khóa ký, để agent chọn đúng khóa khi xoay khóa).
 - **Ai đặt luật / ai gửi lệnh (NT4):** `command.created_by` ghi người gửi lệnh (NULL = hệ thống, hoặc tài khoản đã bị xóa). Trẻ chỉ thấy **tên hiển thị** do phụ huynh tự đặt (`parent.account_name_enc`, ví dụ "Mẹ", mã hóa AES-GCM như `child.display_name_enc`) — không bao giờ thấy email hay id. Tên này cũng là nguồn của `set_by.display` trong policy (§6.2).
 - **Chỉ mục:** `usage_event(child_id, ts)`, `daily_rollup(child_id, day)`; dashboard đọc từ `daily_rollup` (tính sẵn mỗi 5 phút) → nhanh, tiết kiệm.
 - **Audit append-only + hash chain:** `hash = SHA256(prev_hash || canonical(row))` — sửa 1 dòng giữa chừng sẽ làm đứt chuỗi → phát hiện (Integrity).
 - **Retention:** `DELETE FROM usage_event WHERE ts < now() - 90 days` chạy mỗi giờ theo lô 5 000 dòng (không khóa DB lâu); `daily_rollup` cũng 90 ngày.
-- **Xóa theo yêu cầu:** transaction xóa mọi bảng theo `child_id` + tạo `COMMAND(kind=purge)` cho mọi thiết bị của trẻ.
+- **Quan hệ nhiều-nhiều trẻ ↔ thiết bị (T-084).** Một trẻ có thể dùng nhiều máy và một máy có thể phục vụ nhiều trẻ (`device_profile`). Thiết bị thuộc sở hữu của một phụ huynh (`device.parent_id`), nên xóa một trẻ chỉ xóa liên kết và dữ liệu của trẻ đó, không bao giờ xóa máy dùng chung hay dữ liệu của anh/chị/em. Quy tắc (ở repository, có thể thêm FK ghép): `child.parent_id = device.parent_id`; mỗi thiết bị có tối đa 3 hồ sơ (spec T-084 D9; heartbeat tăng theo số này). Ánh xạ *tài khoản Windows → trẻ* **không** nằm trong mô hình này: nó chỉ tồn tại trên máy. Actor `child-view` trở thành `Actor(role="child-view", device_id, allowed_child_ids)`, nên tray của một trẻ không bao giờ đọc được báo cáo của anh/chị/em.
+- **`command.child_id`** nằm trong body đã ký. `purge` có hiệu lực dài (30 ngày) hoặc được ký lại khi giao, để máy đang offline vẫn nhận được; xóa trẻ thì xóa luôn các lệnh đang chờ của trẻ đó (máy offline sau đó nhận ra việc gỡ từ heartbeat).
+- **Xóa theo yêu cầu:** transaction xóa các bảng lịch sử của trẻ (sự kiện sử dụng, yêu cầu, rollup) theo `child_id` + tạo `COMMAND(kind=purge, child_id)` cho mọi thiết bị có `device_profile` của trẻ. Trẻ, policy đã ký và liên kết vẫn giữ. Bốn kết quả vẫn tách bạch: xóa trẻ, xóa thiết bị, gỡ liên kết, xóa lịch sử (spec T-084 D5).
 
 ## 6. Hợp đồng API (v1)
 
@@ -455,17 +499,26 @@ Tiền tố `/api/v1`. Lỗi trả theo **RFC 9457 Problem Details** (`applicati
 |--------|------|--------|-------|--------|
 | POST | `/auth/login` | Phụ huynh | Đăng nhập (+TOTP) → set cookie phiên | 200 / 401 / 423 (đang khóa) / 429 |
 | POST | `/auth/logout` | Phụ huynh | Hủy phiên server-side | 204 |
+| GET | `/register`, `/complete-signup` (trang web, không có tiền tố `/api/v1`) | Ẩn danh | Trang nhập email (có ô bẫy ẩn) và trang chọn tên hiển thị + mật khẩu; đặt cookie CSRF trước phiên `__Host-ogk_pre`. Token đăng ký nằm sau `#` trong link nên không được gửi lên server (T-085) | 200 / 404 (đăng ký đã đóng hoặc chưa cấu hình SMTP) |
+| POST | `/auth/register` | Ẩn danh + CSRF trước phiên | `{email, locale?, homepage}` → luôn trả cùng một kết quả và không đụng tới cơ sở dữ liệu; việc tra cứu và gửi mail chạy nền: nếu email chưa có tài khoản, chưa có link còn hạn và còn hạn mức (3 mail/địa chỉ, 50 mail/ngày) thì gửi link dùng một lần, hạn 15 phút. Ô bẫy `homepage` có dữ liệu hoặc gửi sớm hơn 2 giây sau khi tải trang thì bỏ qua im lặng (T-085) | 202 / 403 / 404 (đã đóng) / 422 / 429 (10/giờ/IP) |
+| POST | `/auth/register/confirm` | Ẩn danh + CSRF trước phiên | `{token, password, account_name}` → tạo tài khoản phụ huynh từ email đã xác minh, cookie phiên mới (T-085) | 201 / 400 `signup_link_invalid` / 403 / 404 / 422 / 429 (10/phút/IP) |
+| GET | `/forgot-password`, `/reset-password` (trang web) | Ẩn danh | Trang nhập email và trang đặt mật khẩu mới; đặt cookie CSRF trước phiên. Token nằm sau `#` trong link nên không được gửi lên server (T-085) | 200 / 404 (chưa cấu hình SMTP) |
+| POST | `/auth/password-reset/request` | Ẩn danh + CSRF trước phiên | `{email, homepage}` → luôn trả cùng một kết quả và không đụng tới cơ sở dữ liệu; việc tra tài khoản và gửi mail chạy nền: nếu có tài khoản, chưa có link còn hạn và còn hạn mức (20 mail/tài khoản, 100 mail/ngày) thì gửi mail chứa link dùng một lần, hạn 5 phút; cùng ô bẫy và bẫy thời gian như trang đăng ký (T-085) | 202 / 403 / 404 / 422 / 429 (5/phút/IP) |
+| POST | `/auth/password-reset/confirm` | Ẩn danh + CSRF trước phiên | `{token, new_password}` → thay hash mật khẩu, chỉ mở khóa do sai mật khẩu (giữ nguyên TOTP), hủy mọi phiên và mọi mã ghép nối chưa dùng của tài khoản, giữ nguyên token thiết bị (T-085) | 200 / 400 `reset_link_invalid` (cả token sai định dạng) / 403 / 404 / 422 / 429 (10/phút/IP) |
 | POST | `/enroll-codes` | Phụ huynh | Tạo mã 8 ký tự (Crockford Base32), hạn 10 phút | 201 |
-| POST | `/enroll` | Agent | Đổi mã lấy `device_id` + token | 201 / 410 (hết hạn) / 409 (đã dùng) |
-| POST | `/token/refresh` | Agent | Xoay vòng refresh token (phát hiện tái sử dụng → thu hồi cả họ) | 200 / 401 |
-| POST | `/heartbeat` | Agent | Trạng thái + `policy_version` → `latest_version`, `pending_commands`, `server_time` | 200 |
-| GET | `/policy` | Agent | Policy đã ký; hỗ trợ `If-None-Match` | 200 / 304 |
+| POST | `/enroll` | Agent | Đổi mã lấy `device_id` + token + public key ký policy (`server_pubkey`, `kid`) + `server_time`; tạo thiết bị (chủ sở hữu = phụ huynh của mã) và `device_profile` đầu tiên | 201 / 404 (mã không tồn tại) / 409 (đã dùng) / 410 (hết hạn) / 422 / 429 (5/phút/IP, `Retry-After`) |
+| POST | `/children` | Phụ huynh + CSRF | Tạo hồ sơ trẻ `{display_name, birth_year}` → `child_id`, preset theo độ tuổi và policy v1 đã ký; `parent_id` lấy từ phiên (T-084, cùng T-050) | 201 / 422 |
+| POST | `/devices/{did}/profiles` | Agent (Bearer của thiết bị) | Gắn thêm một trẻ vào máy này (`{did}` phải là thiết bị đã xác thực, nếu không thì 404 và mã vẫn chưa dùng) bằng mã dùng 1 lần (cùng phụ huynh, trong giới hạn số hồ sơ mỗi thiết bị) → `{child_id}`; sau đó policy được lấy bằng `GET /policy?child_id=` (T-084) | 201 / 200 (đã gắn) / 401 / 404 (mã không tồn tại hoặc thuộc gia đình khác) / 409 / 410 / 422 / 429 |
+| DELETE | `/devices/{did}/profiles/{cid}` | Phụ huynh + CSRF | Gỡ liên kết trẻ khỏi máy và ghi một dòng `device_removal(did, cid)`; sau đó máy nhận một lệnh `deprovision` **có chữ ký** cho trẻ đó và xóa dữ liệu của trẻ đó trên máy. Gỡ liên kết **cuối cùng** của máy thì thiết bị chuyển sang trạng thái **chờ dọn** (vẫn hoạt động, không còn liên kết nào); thiết bị chỉ bị thu hồi sau khi máy báo mọi lệnh `deprovision` đã xong (spec T-084 §3.10, D10.2) | 204 |
+| POST | `/token/refresh` | Agent | Xoay vòng refresh token (phát hiện tái sử dụng → thu hồi cả họ + thu hồi thiết bị); mọi lỗi token = 401 `invalid_refresh` | 200 / 401 / 422 |
+| POST | `/heartbeat` | Agent | Trạng thái + `policy_version` → `latest_version`, `pending_commands`, `server_time`. Khi có nhiều hồ sơ được gắn, nó còn mang `active_child_id` và `policy_versions`, và phản hồi có `latest_policy_versions` (T-084, §6.1) | 200 |
+| GET | `/policy?child_id=<cid>` | Agent | Policy đã ký của một trẻ; hỗ trợ `If-None-Match` (`ETag: "<child_id>:v<n>"`). Chỉ được bỏ `child_id` khi đúng một trẻ được gắn; nhiều trẻ được gắn mà không có `child_id` → 400 `child_id_required` | 200 / 304 / 400 / 404 |
 | POST | `/events:batch` | Agent | ≤ 500 sự kiện, gzip; trả danh sách `eid` đã nhận | 200 / 413 / 422 |
 | POST | `/commands/{id}/ack` | Agent | Xác nhận đã thực thi | 204 |
 | POST | `/requests` | Agent (thay trẻ) | Xin giờ / báo chặn nhầm | 201 |
 | GET | `/children/{cid}/report?range=week` | Phụ huynh, child-view | Báo cáo (kiểm tra sở hữu) | 200 / 404 (không phải 403 — tránh lộ tồn tại) |
 | PUT | `/children/{cid}/policy` | Phụ huynh | Sửa → server tăng version, ký, audit, đẩy WS `refresh_policy` | 200 |
-| POST | `/devices/{did}/commands` | Phụ huynh | Lệnh khẩn | 202 |
+| POST | `/devices/{did}/commands` | Phụ huynh | Lệnh khẩn; body nêu một `child_id` phải đã được gắn vào thiết bị (T-084) | 202 |
 | GET | `/children/{cid}/audit` | Phụ huynh, child-view | Nhật ký thay đổi luật | 200 |
 | DELETE | `/children/{cid}/data` | Phụ huynh | Xóa toàn bộ dữ liệu của con | 202 |
 | WS | `/ws/agent` | Agent | Kênh lệnh khẩn (auth bằng access token trong subprotocol/header) | 101 |
@@ -496,15 +549,33 @@ Tiền tố `/api/v1`. Lỗi trả theo **RFC 9457 Problem Details** (`applicati
  "pending_commands": [], "next_heartbeat_sec": 60}
 ```
 
-**Command (đẩy qua WS, có chữ ký):**
+**Heartbeat với nhiều hồ sơ được gắn (T-084).** Thiết bị có một hồ sơ gửi đúng payload ở trên. Khi có nhiều hồ sơ, request thêm hai trường (≈ 400 byte cho hai hồ sơ) và phản hồi thêm một trường:
 
 ```json
-{"cmd_id": "0192f0d1-…", "kind": "add_minutes", "args": {"minutes": 15},
- "device_id": "0192f0c4-…", "issued_at": "2026-10-27T09:16:10Z",
- "not_after": "2026-10-27T09:21:10Z", "sig": "base64(Ed25519)"}
+{"device_id": "0192f0c4-…", "policy_version": 41,
+ "active_child_id": "0192aaa1-0000-7000-8000-00000000a001",
+ "policy_versions": {"0192aaa1-0000-7000-8000-00000000a001": 41, "0192bbb2-0000-7000-8000-00000000b002": 7},
+ "state": "ACTIVE", "used_today_sec": 3120, "…": "…"}
 ```
 
-Agent kiểm tra: chữ ký đúng, `device_id` của mình, `not_after` chưa qua (chống replay), `cmd_id` chưa thực thi (idempotent) → thực thi → `POST /commands/{id}/ack`.
+```json
+{"server_time": "2026-10-27T09:15:02Z", "latest_policy_version": 42,
+ "latest_policy_versions": {"0192aaa1-…": 42, "0192bbb2-…": 7},
+ "pending_commands": [], "next_heartbeat_sec": 60}
+```
+
+`policy_version` / `latest_policy_version` vẫn mang nghĩa "phiên bản của trẻ đang hoạt động" và bằng `0` khi không có trẻ nào có ánh xạ đang hoạt động. `state`, `used_today_sec` và `budget_used` thuộc về `active_child_id`. `latest_policy_versions` cũng là danh sách chuẩn về các hồ sơ đã gắn: việc gỡ liên kết được nhận ra khi một trẻ biến mất khỏi danh sách này. Máy nào từng có hồ sơ thứ hai thì tiếp tục gửi map này, kể cả khi chỉ còn một hồ sơ, và server luôn trả lại map (kể cả khi nó chỉ có một mục); một trẻ biến mất khỏi map chỉ làm agent tạm ngừng tải policy và ngừng tải lên dữ liệu của trẻ đó. Dữ liệu trên máy chỉ bị xóa bởi một lệnh `deprovision` **có chữ ký** cho trẻ đó (trong `pending_commands`, kể cả với máy chưa từng có hồ sơ thứ hai); server ký lại lệnh này ở mỗi lần gửi, dựa trên dòng `device_removal`, cho tới khi máy báo `done`; agent ghi một dấu xóa (tombstone) trên máy trước, và khi không còn hồ sơ nào thì ngừng áp dụng luật (như khi gỡ cài đặt). Khi hồ sơ cuối cùng bị gỡ thì thiết bị chuyển sang trạng thái chờ dọn và chỉ bị thu hồi khi mọi lệnh xóa đã xong. Mọi phản hồi đều có `contract: 2`; agent chỉ gửi map sau khi đã thấy trường này, và nếu một server cũ trả `422` thì quay về heartbeat dạng cũ, không xóa gì. Mã `401` không bao giờ dẫn tới việc xóa dữ liệu: server trả cùng một `401` khi refresh token hết hạn hoặc bị dùng lại và sau khi khôi phục bản sao lưu, nên agent chỉ ngừng đồng bộ, vẫn áp dụng policy đã lưu và theo chế độ Degraded-safe sau `expires_at` (spec T-084 §3.10, D10.2); máy đang offline lúc trẻ bị xóa vẫn nhận được lệnh `deprovision` khi kết nối lại, vì dòng `device_removal` vẫn còn sau khi trẻ bị xóa. Mỗi hồ sơ thêm làm tăng 84 byte cho mỗi nhịp (xem `03 §10.3`); không trường nào mang mức sử dụng của các máy khác, hạn mức được đếm theo từng máy.
+
+**Command (đẩy qua WS, envelope có chữ ký):**
+
+```json
+{"body": {"cmd_id": "0192f0d1-…", "kind": "add_minutes", "args": {"minutes": 15},
+          "device_id": "0192f0c4-…", "child_id": "0192aaa1-…", "actor_display": "Mẹ",
+          "issued_at": "2026-10-27T09:16:10Z", "not_after": "2026-10-27T09:21:10Z"},
+ "alg": "Ed25519", "kid": "srv-2026-10", "sig": "base64(sign(JCS(body)))"}
+```
+
+Agent kiểm tra: chữ ký đúng, `device_id` của mình, `child_id` đã được gắn vào máy này (T-084), `not_after` chưa qua (chống replay), `cmd_id` chưa thực thi (idempotent) → thực thi cho trẻ đó → `POST /commands/{id}/ack`. "Đã được gắn" nghĩa là tập hồ sơ trên máy của agent, không bao giờ là map của server. `deprovision` là loại lệnh duy nhất được nhận cho một trẻ đang được gắn trên máy, đang có trong dấu xóa (tombstone) hoặc đã bị xóa xong (hai trường hợp sau trả `done`); mọi loại lệnh khác vẫn bị từ chối với trẻ chưa được gắn (spec T-084 §3.10).
 
 ### 6.2 Định dạng chính sách đã ký
 
@@ -531,6 +602,7 @@ Agent kiểm tra: chữ ký đúng, `device_id` của mình, `not_after` chưa q
 
 - **JCS (RFC 8785)** chuẩn hóa JSON trước khi ký → cùng nội dung = cùng byte, bất kể thứ tự khóa/khoảng trắng.
 - Agent từ chối nếu: chữ ký sai, `kid` không có trong bộ khóa ghim, `version ≤ version_hiện_tại` (chống **rollback**), `child_id` khác.
+- **Mỗi trẻ một policy (T-084).** Policy thuộc về một trẻ và là cùng một tài liệu đã ký trên mọi máy mà trẻ đó dùng; vì vậy hạn mức, lịch, ngân sách, app và tên miền chỉ cần đặt một lần cho mỗi hồ sơ trẻ. Agent giữ `version` và ngưỡng chống rollback **theo từng trẻ** và từ chối policy có `child_id` chưa được gắn vào máy này. Định dạng body không đổi (`schema_version` vẫn là 1).
 - **Lịch 7×48 = 336 bit = 42 byte** — nhỏ, so sánh bằng phép bit, base64 chỉ 56 ký tự.
 
 ## 7. Các luồng giao thức (đặc tả bắt buộc trong báo cáo)
@@ -539,7 +611,12 @@ Agent kiểm tra: chữ ký đúng, `device_id` của mình, `not_after` chưa q
 
 1. Phụ huynh tạo mã: server sinh 40 bit ngẫu nhiên (`secrets`) → 8 ký tự Crockford Base32 (không nhầm 0/O, 1/I), lưu **băm** của mã, hạn 10 phút, 1 lần.
 2. Agent lần đầu: sinh cặp khóa Ed25519 của thiết bị (private key bảo vệ bằng DPAPI machine scope), gửi `{code, fingerprint_hash, agent_pubkey}`. Fingerprint = `SHA256(MachineGuid || salt_cài_đặt)` — không gửi MAC/serial thô (NT2).
-3. Server: kiểm tra mã (so sánh hằng thời gian), rate-limit 5 lần/phút/IP, tạo `device`, trả `device_id`, `access` (15 phút), `refresh` (30 ngày, xoay vòng), policy hiện hành, public key server. Ghi audit `consent_recorded`.
+3. Server: tra mã theo `SHA256(mã)` (không bao giờ so sánh mã gốc nên thời gian phản hồi không lộ gì về mã — đáp ứng yêu cầu "so sánh hằng thời gian", xem spec T-011 §5), rate-limit 5 lần/phút/IP, tạo `device` (cài lại trên cùng máy → thu hồi thiết bị cũ, dù thiết bị đó thuộc gia đình nào: trường hợp hiếm, chấp nhận, xem spec T-011 §8), trả `device_id`, `child_id`, `access` (15 phút), `refresh` (30 ngày, xoay vòng), public key **ký policy** + `kid` (agent pin), `server_time`. Policy lấy ngay sau đó bằng `GET /policy`. Ghi audit `consent_recorded` (người đồng ý là phụ huynh của bé; ai tạo mã chỉ được ghi từ T-050). Mọi lỗi theo problem+json với `code` ổn định (`enroll_code_not_found` / `enroll_code_used` / `enroll_code_expired` / `rate_limited`).
+4. **Chọn tài khoản Windows (T-084, chỉ cục bộ).** Một trình hướng dẫn cục bộ trên máy (quyền Administrator) liệt kê các **tài khoản Windows không phải quản trị viên** của máy và phụ huynh chọn tài khoản của trẻ; agent lưu `SID → child_id` trong `profiles.json`. Không có thông tin nào về tài khoản được gửi lên server.
+5. **Thêm một trẻ khác trên cùng máy (T-084):** phụ huynh tạo mã cho trẻ đó; trên máy, trình hướng dẫn "Thêm hồ sơ trẻ" (Administrator) chọn tài khoản và nhập mã; agent gọi `POST /devices/{did}/profiles {code}` bằng token của thiết bị. Server tra mã theo giá trị băm, kiểm tra trẻ và thiết bị thuộc cùng một phụ huynh, thêm `device_profile`, ghi audit `consent_recorded` + `profile_bound` và trả `201 {child_id}`; sau đó policy được lấy bằng `GET /policy?child_id=`. Gắn lại cùng một cặp là idempotent (tài khoản Windows được tạo lại có SID mới và được ánh xạ lại bằng một mã mới).
+6. **Cùng một trẻ trên máy khác (T-084):** một mã mới cho cùng trẻ đó và một lần `/enroll` bình thường trên máy kia.
+
+Chỉ `{code}`, `{child_id}` và policy đã ký đi qua mạng; không bao giờ gửi tên hay SID của tài khoản Windows. Cài lại trên một máy đã ghép đôi sẽ thu hồi thiết bị cũ như ở bước 3, trong cùng giao dịch tạo thiết bị mới, và các trẻ khác đã gắn vào máy đó phải được thêm lại (spec T-084 D10.1).
 
 ### 7.2 Heartbeat 60 s và đồng bộ chính sách
 
@@ -551,7 +628,7 @@ sequenceDiagram
     A->>S: POST /heartbeat {policy_version: 41, …}
     S-->>A: {latest_policy_version: 42, pending_commands: [...], server_time}
     alt lệch version
-      A->>S: GET /policy  (If-None-Match: "v41")
+      A->>S: GET /policy?child_id=An  (If-None-Match: "An:v41")
       S-->>A: 200 policy v42 (đã ký)
       A->>A: verify → activate → publish PolicyActivated
     end
@@ -563,11 +640,15 @@ sequenceDiagram
   end
 ```
 
+Khi có nhiều hồ sơ, heartbeat mang `policy_versions` và phản hồi mang `latest_policy_versions` (§6.1); agent lấy policy của mọi trẻ có phiên bản khác. Policy của một trẻ không đang hoạt động được xác minh và lưu lặng lẽ, và chỉ được kích hoạt khi trẻ đó trở thành trẻ đang hoạt động.
+
 Chu kỳ danh nghĩa "60 s" nhưng thực tế **55 ± 5 s** để độ trễ tệ nhất vẫn ≤ 60 s (F4.2). *Jitter* để nhiều thiết bị không gửi đồng loạt (tránh "thundering herd" — liên hệ congestion, slide 3-108).
 
 ### 7.3 Lệnh khẩn qua WebSocket (≤ 5 s)
 
 Agent **chủ động** mở kết nối WSS tới server và giữ mở (server không thể chủ động kết nối vào máy trẻ vì máy trẻ nằm sau NAT — xem phân tích ở [`03 §6`](03_NETWORK_ANALYSIS.md)). Ping 25 s giữ ánh xạ NAT. Mất kết nối → reconnect backoff lũy thừa có jitter (1, 2, 4, … tối đa 30 s), đồng thời heartbeat giảm xuống 10 s cho tới khi WS lên lại → vẫn đảm bảo lệnh tới trong thời gian chấp nhận được.
+
+**Lệnh được định tuyến theo trẻ (T-084).** `lock` chỉ có tác dụng nếu trẻ đó đang hoạt động (nếu không, agent ack là không áp dụng); `unlock` và `add_minutes` tác động lên sổ giờ của trẻ đó dù một trẻ khác đang đăng nhập; `refresh_policy` chỉ cập nhật cache của trẻ đó; `purge` (xóa lịch sử) chỉ xóa các dòng outbox và cache rollup cục bộ của trẻ đó; liên kết, policy đã ký, ngưỡng rollback, bộ đếm hạn mức hôm nay và nhật ký thay đổi luật vẫn giữ. Gỡ một trẻ khỏi máy là một lệnh khác, `deprovision` (có chữ ký, cho một trẻ, được ký lại ở mỗi lần gửi, §6.1): lệnh này xóa policy, ngưỡng rollback, bộ đếm, nhật ký thay đổi luật, ánh xạ và các dòng outbox của trẻ đó, và khi không còn hồ sơ nào thì máy ngừng áp dụng luật.
 
 ### 7.4 Ngoại tuyến và đồng bộ lô
 
@@ -577,7 +658,35 @@ Agent **chủ động** mở kết nối WSS tới server và giữ mở (server
 
 ### 7.5 Xóa dữ liệu
 
-`DELETE /children/{cid}/data` → server xóa trong 1 transaction, ghi audit (audit không chứa dữ liệu sử dụng), tạo lệnh `purge` cho từng thiết bị → agent xóa outbox + cache rollup cục bộ → ack. Thiết bị offline nhận lệnh ở heartbeat kế tiếp.
+`DELETE /children/{cid}/data` → server xóa trong 1 transaction, ghi audit (audit không chứa dữ liệu sử dụng), tạo lệnh `purge` (kèm id của trẻ) cho từng thiết bị có `device_profile` của trẻ → agent xóa các dòng outbox và cache rollup cục bộ **của trẻ đó** (liên kết, policy đã ký, ngưỡng rollback, bộ đếm hôm nay và nhật ký thay đổi luật vẫn giữ) → ack. Thiết bị offline nhận lệnh ở heartbeat kế tiếp. Các sự kiện còn chờ trong outbox cũ không được tạo lại dữ liệu, nên việc tiếp nhận (ingest) bị đóng theo từng cặp (thiết bị, trẻ) cho tới khi thiết bị đó ack purge; một máy offline không chặn các máy khác (spec T-084 D5).
+
+### 7.6 Hồ sơ đang hoạt động trên máy dùng chung (T-084)
+
+```mermaid
+sequenceDiagram
+  participant W as Windows (WTS)
+  participant R as ProfileResolver
+  participant B as EventBus
+  participant D as PolicyEngine / ScreenTimeMeter / AppGuard / DnsGuard
+  W->>R: logon / logoff / lock / unlock / console connect / disconnect / resume
+  R->>R: phiên console → WTSQueryUserToken → TokenUser SID → profiles.json
+  alt có ánh xạ tới một trẻ
+    R->>B: ActiveProfileChanged(An)
+  else tài khoản phụ huynh (đã xác nhận không có ánh xạ) hoặc chưa xác định
+    R->>B: ActiveProfileChanged(None)
+  end
+  B->>D: checkpoint trẻ cũ, nạp policy và bộ đếm của trẻ mới,<br/>đổi snapshot DNS, xóa và flush các cache
+```
+
+| Sự kiện | Hành động |
+|---|---|
+| logon / console connect | phân giải → `ActiveProfileChanged`; nạp policy và bộ đếm của trẻ đó; flush cache DNS |
+| lock | tạm dừng đếm, giữ nguyên liên kết |
+| disconnect / logoff | checkpoint và tạm dừng bộ đếm của trẻ đó; hủy bộ hẹn giờ ân hạn của trẻ |
+| khởi động / resume | đối soát phiên console, trạng thái khóa, SID và ánh xạ trước khi cưỡng chế |
+| chưa xác định (không có console, tra token thất bại) | pass-through, trạng thái tạm dừng hiển thị rõ, thử lại |
+
+Trình cài đặt đặt `HideFastUserSwitching=1` (có công bố, khôi phục giá trị cũ khi gỡ cài đặt) nên thông thường chỉ có một phiên người dùng. Đây là biện pháp hỗ trợ sử dụng, không phải ranh giới bảo mật (Windows Home có thể bỏ qua nó, và `tsdiscon`, RDP hoặc một phiên đã mở sẵn vẫn cho phép có phiên thứ hai); khi agent thấy nhiều hơn một phiên người dùng, nó ghi log cảnh báo không chứa dữ liệu cá nhân `concurrent_user_sessions_detected`.
 
 ## 8. Hướng dẫn mở rộng (dành cho dev sau này)
 
@@ -593,7 +702,7 @@ Agent **chủ động** mở kết nối WSS tới server và giữ mở (server
 
 ## 9. Cấu hình, log và quan sát
 
-- **Cấu hình:** `pydantic-settings`, nguồn: biến môi trường > `config.toml`. Bí mật server (`OGK_SIGNING_KEY`, `OGK_DATA_KEY`) chỉ qua env/secret file quyền 600.
-- **Log:** structlog JSON; processor `redact_pii` xóa mọi khóa nằm ngoài danh sách cho phép; agent log tại `C:\ProgramData\OGK\logs` (xoay vòng 5 × 2 MB).
+- **Cấu hình:** agent đọc `config.toml` bằng thư viện chuẩn `tomllib` và không có ghi đè qua biến môi trường, vì service chạy dưới SYSTEM không có đường môi trường an toàn. Server dùng `pydantic-settings`, nguồn: biến môi trường > `config.toml`. Bí mật server chỉ qua file quyền 600, không bao giờ commit: **hai khóa Ed25519 riêng** — `OGK_TOKEN_KEY_FILE` + `OGK_TOKEN_KID` (ký access token, chỉ server dùng) và `OGK_POLICY_KEY_FILE` + `OGK_POLICY_KID` (ký policy/lệnh, agent pin public key) — server từ chối khởi động nếu hai khóa trùng nhau hoặc trùng `kid`; cùng `OGK_DATA_KEY` (AES-GCM, T-051). Đăng ký tài khoản phụ huynh được bật/tắt bằng `OGK_REGISTRATION` (`open` mặc định, hoặc `closed`; T-085) và cần SMTP vì email được xác minh trước; giới hạn yêu cầu đăng ký theo IP là `OGK_SIGNUP_PER_IP_HOUR` (mặc định 10/giờ); hạn mức mail toàn server là `OGK_MAIL_QUOTA_SIGNUP_DAY` (50) và `OGK_MAIL_QUOTA_RESET_DAY` (100). Mail đăng ký và mail đặt lại mật khẩu dùng `OGK_SMTP_HOST`, `OGK_SMTP_PORT`, `OGK_SMTP_SECURITY` (`starttls`/`tls`; `none` chỉ khi `OGK_SMTP_HOST` là một địa chỉ IP loopback viết dạng số, không nhận tên máy như `localhost`), `OGK_SMTP_USERNAME`, `OGK_SMTP_PASSWORD_FILE` (quyền 600), `OGK_SMTP_FROM`, `OGK_PUBLIC_ORIGIN` để dựng link và kiểm tra `Origin` (bắt buộc là origin HTTPS dạng chuẩn, kiểm tra lúc khởi động), `OGK_OPERATOR_CONTACT` (liên hệ của bên vận hành, in trong mail báo đã đổi mật khẩu) và `OGK_MAIL_TIMEZONE` (múi giờ trong mail, mặc định `Asia/Ho_Chi_Minh`); không đặt `OGK_SMTP_HOST` thì tắt chức năng quên mật khẩu và đóng đăng ký (T-085). Bản demo dùng Gmail SMTP (`smtp.gmail.com:587`, `starttls`, App Password của tài khoản riêng của nhóm), là ngoại lệ duy nhất về bên thứ ba (`PRIVACY.md`); dự phòng là sink cục bộ trên `127.0.0.1`.
+- **Log:** structlog JSON; processor `redact_pii` xóa mọi khóa nằm ngoài danh sách cho phép; agent log tại `C:\ProgramData\OGK\logs` (xoay vòng 5 × 2 MB). Processor `drop_private_keys` của agent chỉ giữ các khóa thuộc một danh sách cho phép cố định (`ALLOWED_KEYS` trong `service/logging_setup.py`); test sẽ lỗi nếu một lệnh log dùng khóa ngoài danh sách.
 - **Chỉ số:** endpoint `/metrics` (Prometheus text, chỉ localhost) — số kết nối WS, độ trễ lệnh, kích thước outbox trung bình.
-- **Health:** `/healthz` (sống), `/readyz` (DB ok, khóa ký đã nạp).
+- **Health:** `/healthz` (sống), `/readyz` (khóa ký đã nạp, DB trả lời được và schema ở đúng Alembic head mà code cần — chưa chạy `alembic upgrade head` thì 503).

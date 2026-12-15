@@ -1,4 +1,4 @@
-<!-- source: docs/01_PDD.md sha256: 8fab5b82129be62d58103eca4dc2e707a21d08b048d06ec406ab98a623bf57a7 — update this file whenever the source changes -->
+<!-- source: docs/01_PDD.md sha256: 8a0dfb97ccf71828afad33f9edc364a5951619d69b1f30bc530a3d1429932b85 — update this file whenever the source changes -->
 # 01 — Product Design Document (PDD)
 
 **Product:** OGK (Oversight-Guided Kids) — an application that helps manage children's computer use
@@ -38,7 +38,7 @@ Parents need a tool that helps their children use the computer within limits (ti
 
 - Do not read the content of messages, emails, documents; no screenshots; no keystroke logging; do not store full URLs or window titles.
 - Do not hide processes/services, no rootkits, no malware-style uninstall protection.
-- Do not send data to third parties (no analytics, no cloud crash reporter).
+- Do not send data to third parties (no analytics, no cloud crash reporter). Only exception (decided by the whole team on 2026-12-13): in the demo, the parent's signup and password-reset mails are sent through Gmail SMTP; the reason and the data are in `PRIVACY.md`. Children's data is never in these mails.
 - No macOS/Android/iOS support within the project scope.
 - Do not decrypt HTTPS (no MITM proxy) — filtering at the DNS layer is enough for the goals and respects privacy.
 - Do not test on real children or other people's machines without consent; do not use real adult domains in test data.
@@ -50,7 +50,7 @@ Parents need a tool that helps their children use the computer within limits (ti
 | **Parent – Ms. Lan, 38** | Busy, not tech-savvy | 5-minute setup, view reports on her phone, approve "more time" with one tap | Android phone, Chrome browser |
 | **Child – An, 9** | 4th grader, uses the computer for online learning and games | Knows how many minutes are left, understands why something was blocked, asks for more time while doing homework | Windows 11 laptop, Standard account |
 | **Child – Minh, 13** | Computer-savvy, tries to get around the rules | Wants to be respected, has the right to dispute a "wrong block" | Windows 10 PC |
-| **Admin – Mr. Hùng** | Administers the lab/school server | Install the server, back up, view the audit log, revoke devices | Linux VPS |
+| **Admin – Mr. Hùng** | Administers the lab/school server | Install the server, back up, view the audit log, revoke devices (through the server CLI; no dashboard account) | Linux VPS |
 
 ## 4. Mandatory design principles (NT1–NT6) → How they show up in the product
 
@@ -61,7 +61,7 @@ Parents need a tool that helps their children use the computer within limits (ti
 | NT3 | The child has a voice | "Ask for more time" and "I think this page was blocked by mistake" buttons; every request has a status and a response | Request → dashboard ≤ 5 s; response → tray ≤ 5 s |
 | NT4 | Every action is explainable | Block window: *"The app Game.exe is paused because the **Games** group has used all 45 minutes today. Rule set by **Mom** on 12/10."* | 100% of `blocked_*` events have a notification |
 | NT5 | Two-way transparency | "What I used today" screen + "What my parents changed" tab (reads the audit log) | The `child-view` role can see its own audit log |
-| NT6 | Safety always comes first | Permanent exemption list, **hard-coded + signed**: school portal, 111, emergency services; locking uses the Windows lock screen (does not block OS emergency calls) | Test: a policy trying to block a `111.gov.vn`-style exempt entry → ignored |
+| NT6 | Safety always comes first | Permanent exemption list, **hard-coded + signed**: school portal, 111, emergency services. T-079 plans a full-screen lock overlay shown by the tray with the reason, who set the rule, an "Ask for more time" button, and emergency numbers. Until the overlay is delivered, the agent uses the Windows lock screen. Ctrl+Alt+Del and emergency features stay available in every mode. | Test: a policy trying to block a `111.gov.vn`-style exempt entry → ignored |
 
 ## 5. Functional scope
 
@@ -74,7 +74,7 @@ Priority notation: **[M]** Must · **[S]** Should · **[C]** Could. Each require
 | F1.1 | M | As a parent, I set daily quotas separately for weekdays and weekends | Given a 3-minute quota; When the child uses the PC continuously; Then the PC locks at minute 3 ± 5 s (after the 60 s grace period) |
 | F1.2 | M | As a parent, I set a weekly allow/lock schedule with 30-minute resolution (7×48 matrix) | Given the current slot = locked; Then the PC locks within ≤ 5 s of the start of the slot |
 | F1.3 | M | The system only counts actual usage time | Not counted when the screen is locked, the session is disconnected, or there is no input for > 5 minutes; error ≤ ±30 s/hour versus a hand-held stopwatch |
-| F1.4 | M | As a child, I get warnings 10, 5 and 1 minute before, and a 60 s grace period to save my work | Observe toasts at the 3 marks; a 60 s full-screen countdown with a "Saved my work" button |
+| F1.4 | M | As a child, I get warnings 10, 5 and 1 minute before, and a 60 s grace period to save my work | Observe toasts at the 3 marks; an always-on-top 60 s countdown card (collapsible and draggable so it never hides the save dialog) with an "I've saved my work" button |
 | F1.5 | M | The system resists clock tampering | Set the clock back 3 hours: quota does not increase; record an event (via `type=locked`/audit `clock_tamper` in the heartbeat status) |
 | F1.6 | S | Per-app-group budgets (learning unlimited, games 45 minutes) | Two independent counters; playing games does not consume the learning quota |
 | F1.7 | C | Bonus time for completing tasks | Parent creates a task → marks it done → +N minutes |
@@ -107,11 +107,11 @@ Priority notation: **[M]** Must · **[S]** Should · **[C]** Could. Each require
 
 | ID | Priority | Requirement | Acceptance |
 |----|-----|---------|-----------|
-| F4.1 | M | Model of 1 parent : n children : m devices | ERD + test creating 2 children × 2 PCs |
+| F4.1 | M | Model of 1 parent : n children : m devices; a PC can be shared by several children (one Windows account per child) and a child can use several PCs (T-084) | ERD + tests: 2 children × 2 PCs, one PC bound to 2 children, one child bound to 2 PCs |
 | F4.2 | M | Policy changes take effect ≤ 60 s; urgent commands ≤ 5 s | Measured with the `tools/latency_probe.py` script |
 | F4.3 | M | Policies have an increasing `version` and an integrity signature; the agent rejects tampered or older policies | Change 1 byte → agent rejects it, keeps the old policy, reports the error in the heartbeat |
 | F4.4 | M | Audit log of every change: who, when, from which IP, old/new value; the child can view it | Append-only audit with a hash chain |
-| F4.5 | M | Pairing with an 8-character code valid for 10 minutes (records parental consent — Decree 13/2023) | Single-use code; expired → 410 Gone |
+| F4.5 | M | Pairing with an 8-character code valid for 10 minutes (records parental consent — Decree 13/2023); the same kind of code also adds another child profile to a paired PC (T-084) | Single-use code; expired → 410 Gone |
 | F4.6 | M | 60 s heartbeat; urgent commands over WebSocket; offline mode + idempotent batch sync | Unplug the network for 10 minutes → plug back in → no duplicate, no lost events |
 | F4.7 | M | Policy expires after N days without connectivity: the team chose **Degraded-safe** (see §7) | Simulate 8 days offline → switches mode as designed |
 
@@ -136,12 +136,12 @@ Details in [`04_SECURITY_CIA.md`](04_SECURITY_CIA.md). Summary of minimum requir
 
 | Area | Requirement |
 |----------|---------|
-| Parent authentication | Argon2id; password ≥ 10 characters; 15-minute lockout after 5 failures; per-IP rate limit; TOTP (bonus) |
+| Parent authentication | Self-registration with email + password, after the email is proven through an emailed link (15 minutes, single use; open; the organization running the server can close it; needs SMTP; T-085); password reset through an emailed link (5 minutes, single use; T-085); Argon2id; password ≥ 10 characters; 15-minute lockout after 5 failures; per-IP rate limit; TOTP (bonus) |
 | Session | Cookie `HttpOnly; Secure; SameSite=Lax`; 12 h lifetime; logout destroys the session server-side; CSRF for every write request |
 | Transport | TLS 1.2+ (1.3 recommended); the agent **pins the server's SPKI**, mismatch → reject |
 | Device identity | 15-minute access token + rotating refresh token; bound to `device_id`; revocation list |
 | Storage | AES-GCM for sensitive fields; keys from environment variables (server) / DPAPI (agent); hash device secrets |
-| Authorization | `parent`, `child-view`, `admin`; ownership checked **at the query layer** (anti-IDOR) |
+| Authorization | `parent`, `child-view`; ownership checked **at the query layer** (anti-IDOR). No admin account: the operator uses a server CLI run as the `ogk` system user through `sudo`, and the application gives the operator no children's data (T-085) |
 | Local privileges | Child uses a Standard account; `C:\ProgramData\OGK` ACL allows only SYSTEM + Administrators to write |
 | Anti-abuse | No hidden mode; no icon → the agent stops enforcing on its own |
 
@@ -157,12 +157,15 @@ sequenceDiagram
     participant S as Server
     participant A as Agent (child's PC)
     actor C as Child
+    P->>D: First time: enter the email, open the link in the mail (15 minutes), choose the name the child sees and a password — T-085
     P->>D: Log in, "Add a device for An"
     D->>S: POST /api/v1/enroll-codes {child_id}
     S-->>D: code = "K7QM-2XPA" (valid 10 minutes, single use)
     P->>A: Run the installer (Admin rights), enter the code
     A->>S: POST /api/v1/enroll {code, fingerprint, agent_pubkey}
-    S-->>A: {device_id, access_token, refresh_token, policy, server_pubkey}
+    S-->>A: {device_id, child_id, access_token, refresh_token, server_pubkey, kid, server_time}
+    A->>S: GET /api/v1/policy
+    S-->>A: policy (signed)
     A->>C: Toast: "OGK is on. Your parents set 90 minutes/day. Click to see the rules."
     S->>S: audit: "consent_recorded" (who, IP, when)
 ```
@@ -172,7 +175,7 @@ sequenceDiagram
 1. Log in to Windows → the tray shows "90 minutes left today".
 2. Open the browser to study → DNS for `olm.vn` is allowed (education group, does not consume the games budget).
 3. Open a game → AppGuard identifies the SHA-256 as belonging to the "Games" group → the group counter runs.
-4. 10/5/1 minutes left → toast. Time's up → 60 s countdown → lock the session (LockWorkStation) and show the reason window.
+4. 10/5/1 minutes left → toast. Time's up → 60 s countdown → lock. T-079 plans a full-screen lock overlay shown by the tray with the reason, who set the rule, an "Ask for more time" button, and emergency numbers. Until the overlay is delivered, the agent uses the Windows lock screen. Ctrl+Alt+Del and emergency features stay available in every mode.
 5. Click "Ask for more time (15 minutes) — reason: finishing homework" → the parent gets a notification → Approve → WebSocket → unlocked in < 5 s.
 
 ### 6.3 The child reports a wrong block
@@ -208,7 +211,7 @@ Argument for the oral defense: *Full fail-open* turns "unplug the network cable"
 
 1. Reading the content of messages, emails, documents.
 2. Hiding processes, hiding services, rootkits, malware-style uninstall protection.
-3. Sending data to third-party services.
+3. Sending data to third-party services. Only exception: the signup and password-reset mails of the demo through Gmail SMTP (`PRIVACY.md`).
 4. Testing on real children or other people's machines without consent.
 5. Using real adult-content domains in the test set (use `*.example`, `*.test`, `*.invalid` per RFC 2606/6761, or a domain the team registers itself).
 

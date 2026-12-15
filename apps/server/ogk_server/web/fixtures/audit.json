@@ -1,0 +1,61 @@
+{
+  "child_id": "0192f0c4-7a1e-7c3b-9a55-1f2e3d4c5b6a",
+  "chain_valid": true,
+  "entries": [
+    {
+      "seq": 12,
+      "ts": "2026-10-27T19:42:00+07:00",
+      "actor_display": "Mẹ",
+      "actor_role": "parent",
+      "action_code": "policy.quota_updated",
+      "target": "An",
+      "ip": "192.168.1.25",
+      "old_summary": {"quota_weekday_min": 60},
+      "new_summary": {"quota_weekday_min": 90}
+    },
+    {
+      "seq": 11,
+      "ts": "2026-10-26T20:10:00+07:00",
+      "actor_display": "Mẹ",
+      "actor_role": "parent",
+      "action_code": "command.add_minutes",
+      "target": "Laptop của An",
+      "ip": "192.168.1.25",
+      "old_summary": {},
+      "new_summary": {"minutes": 15}
+    },
+    {
+      "seq": 10,
+      "ts": "2026-10-26T19:30:00+07:00",
+      "actor_display": "Bố",
+      "actor_role": "parent",
+      "action_code": "command.unlock",
+      "target": "Laptop của An",
+      "ip": "192.168.1.28",
+      "old_summary": {},
+      "new_summary": {"minutes": 30}
+    },
+    {
+      "seq": 9,
+      "ts": "2026-10-25T21:30:00+07:00",
+      "actor_display": "Bố",
+      "actor_role": "parent",
+      "action_code": "command.lock",
+      "target": "Laptop của An",
+      "ip": "192.168.1.28",
+      "old_summary": {},
+      "new_summary": {}
+    },
+    {
+      "seq": 8,
+      "ts": "2026-10-25T18:05:00+07:00",
+      "actor_display": null,
+      "actor_role": "system",
+      "action_code": "device.clock_tamper_detected",
+      "target": "Laptop của An",
+      "ip": null,
+      "old_summary": {},
+      "new_summary": {}
+    }
+  ]
+}

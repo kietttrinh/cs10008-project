@@ -9,7 +9,6 @@ import contextlib
 import errno
 import socket
 import sys
-from collections.abc import Iterator
 
 import dns.asyncquery
 import dns.message
@@ -62,18 +61,6 @@ def tcp_port_is_free(port: int) -> bool:
     except OSError:
         return False
     return True
-
-
-@pytest.fixture
-def busy_tcp_port() -> Iterator[int]:
-    """A TCP port held by a plain socket, to make DnsServer's TCP bind fail."""
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.bind((HOST, 0))
-    s.listen()
-    try:
-        yield s.getsockname()[1]
-    finally:
-        s.close()
 
 
 async def test_f2_3_failed_tcp_bind_releases_udp_port(busy_tcp_port: int) -> None:
@@ -241,26 +228,32 @@ async def test_f2_3_status_reports_closed_listener() -> None:
         await srv.aclose()
 
 
-async def test_f2_3_port_zero_start_retries_when_tcp_cannot_use_the_udp_number(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("code", [errno.EADDRINUSE, errno.EACCES])
+async def test_f2_3_port_zero_start_retries_when_tcp_cannot_use_the_udp_number(
+    monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
     """With port 0 the OS picks the UDP port and TCP must reuse that number.
 
-    The number can be unusable for TCP (for example a leftover connection in TIME_WAIT), which made restarts flaky
-    about once in thirty runs. A server that was asked for "any port" must simply try another one.
+    The number can be unusable for TCP: a leftover connection in TIME_WAIT gives "address in use", and Windows
+    answers "access denied" (error 10013) for a number it reserved for TCP. Both made starts fail at random. A
+    server that was asked for "any port" must simply try another one.
     """
     real_start_server = asyncio.start_server
     calls: list[int] = []
 
     async def flaky_start_server(*args, **kwargs):
         calls.append(1)
-        if len(calls) <= 2:  # the first two numbers are "busy" for TCP
-            raise OSError(errno.EADDRINUSE, "simulated: TCP port busy")
+        if len(calls) <= 2:  # the first two numbers are unusable for TCP
+            raise OSError(code, "simulated: TCP cannot use this port")
         return await real_start_server(*args, **kwargs)
 
     monkeypatch.setattr(asyncio, "start_server", flaky_start_server)
     srv = make_server(0)
     await srv.start()
     try:
-        assert len(calls) == 3
+        # Two injected failures, then real binds: Windows may also refuse a number for TCP for real,
+        # and that costs one more attempt within the limit of five.
+        assert 3 <= len(calls) <= 5
         assert srv.port != 0 and srv.status() == (True, True)
     finally:
         await srv.aclose()

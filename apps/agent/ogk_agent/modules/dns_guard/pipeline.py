@@ -12,8 +12,8 @@ import secrets
 import struct
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Iterable
+from dataclasses import dataclass, field
 from typing import ClassVar
 
 from dnslib import AAAA, CNAME, EDNS0, QTYPE, RCODE, RR, A, DNSError, DNSRecord
@@ -27,6 +27,9 @@ class Verdict:
     blocked: bool = False
     reason: str = ""
     set_by: str = ""
+    # Keep the enforcement decision comparable even when its reporting metadata differs.
+    rule_suffix: str = field(default="", compare=False)
+    category: str = field(default="uncategorized", compare=False)
 
 
 @dataclass
@@ -87,6 +90,33 @@ class DohCanaryFilter(DnsFilter):
         return await nxt(ctx)
 
 
+class DohHostFilter(DnsFilter):
+    """Sinkholes the host names of known DNS-over-HTTPS providers and their sub-domains (F2.6).
+
+    A browser first resolves its DoH server's name through this proxy; without an address it
+    cannot open the encrypted side channel. The list is separate from the parent's rules, so
+    an "allow" rule cannot open it again. NT6 names are left alone.
+
+    Owner: SV-Client · Task: T-052
+    """
+
+    def __init__(self, hosts: Iterable[str], on_block: Callable[[str, Verdict], None]) -> None:
+        self.hosts = SuffixTrie()
+        for host in hosts:
+            self.hosts.add(host, True)
+        self.on_block = on_block
+
+    async def handle(self, ctx: Ctx, nxt: Next) -> DNSRecord:
+        if ctx.verdict.reason == "nt6":
+            return await nxt(ctx)
+        match = self.hosts.longest_match_with_suffix(ctx.qname)
+        if match is None:
+            return await nxt(ctx)
+        ctx.verdict = Verdict(True, "domain_blocked", "OGK", rule_suffix=match[0])
+        self.on_block(ctx.qname, ctx.verdict)
+        return blocked_reply(ctx.req)
+
+
 class SafeSearchFilter(DnsFilter):
     MAP: ClassVar[dict[str, str]] = {
         "www.google.com": "forcesafesearch.google.com",
@@ -118,15 +148,24 @@ class SafeSearchFilter(DnsFilter):
 
 
 class PolicyFilter(DnsFilter):
-    def __init__(self, rules: SuffixTrie, on_block: Callable[[str, Verdict], None]):
+    def __init__(self, rules: SuffixTrie, on_block: Callable[[str, Verdict], None]) -> None:
         self.rules, self.on_block = rules, on_block
 
-    async def handle(self, ctx, nxt):
+    async def handle(self, ctx: Ctx, nxt: Next) -> DNSRecord:
         if ctx.verdict.reason == "nt6":
             return await nxt(ctx)
-        rule = self.rules.longest_match(ctx.qname)
+        match = self.rules.longest_match_with_suffix(ctx.qname)
+        if match is None:
+            return await nxt(ctx)
+        suffix, rule = match
         if rule and rule["verdict"] == "block":
-            ctx.verdict = Verdict(True, rule["category"], rule["set_by"])
+            ctx.verdict = Verdict(
+                True,
+                rule.get("reason_code", rule["category"]),
+                rule["set_by"],
+                rule_suffix=suffix,
+                category=rule["category"],
+            )
             self.on_block(ctx.qname, ctx.verdict)
             return blocked_reply(ctx.req)
         return await nxt(ctx)
@@ -341,8 +380,8 @@ class DnsServer:
         """Open UDP then TCP on the same port; on any failure close what was opened.
 
         Asked for port 0 ("any free port"), the OS picks the UDP number and TCP must reuse it. That number can be
-        unusable for TCP (for example a leftover connection in TIME_WAIT), so up to `_PORT_ZERO_TRIES` numbers are
-        tried. A specific port is never replaced: the caller gets that port or an error.
+        unusable for TCP (a leftover connection in TIME_WAIT, or on Windows a number reserved for TCP), so up to
+        `_PORT_ZERO_TRIES` numbers are tried. A specific port is never replaced: the caller gets it or an error.
 
         Owner: SV-Client · Task: T-005
         """
@@ -355,7 +394,8 @@ class DnsServer:
                     await self._open()
                     return
                 except OSError as exc:
-                    if not any_port or exc.errno != errno.EADDRINUSE or attempt == self._PORT_ZERO_TRIES - 1:
+                    unusable = exc.errno in (errno.EADDRINUSE, errno.EACCES)  # Windows says EACCES if reserved
+                    if not any_port or not unusable or attempt == self._PORT_ZERO_TRIES - 1:
                         raise
                     self.port = 0  # forget the unusable number and let the OS pick another one
         except BaseException:

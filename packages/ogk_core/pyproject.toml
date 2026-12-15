@@ -3,7 +3,7 @@ name = "ogk-core"
 version = "0.1.0"
 description = "Shared core: domain (SV-Client), protocol + crypto (SV-Server), i18n (SV-UI)"
 requires-python = ">=3.12"
-dependencies = ["pydantic>=2.8", "cryptography>=43", "babel>=2.14"]
+dependencies = ["pydantic>=2.8", "cryptography>=43", "babel>=2.14", "tzdata>=2024.1"]
 
 [build-system]
 requires = ["hatchling"]

@@ -1,0 +1,206 @@
+"""Application ports: the acting ``Actor``, plain records, repository Protocols, the Unit of Work.
+
+Use cases depend only on this module (02 §3 dependency rule: ``application`` never imports
+SQLAlchemy, FastAPI or ``ogk_server.infra``; enforced by import-linter). The SQLAlchemy
+adapters live in ``infra/``. Usage, as in 05 §3.2::
+
+    async with uow as u:
+        child = await u.children.get_owned(child_id, actor)  # anti-IDOR (04 §5.5)
+        ...
+        await u.commit()  # leaving the block without commit rolls everything back
+
+Owner: SV-Server · Task: T-011
+"""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass
+from datetime import datetime
+from types import TracebackType
+from typing import Any, Literal, Protocol, Self
+
+ActorRole = Literal["parent", "admin", "child-view", "system"]
+
+
+class NotFound(Exception):
+    """The row does not exist *or* this actor may not see it. Both are a 404 (04 §5.5)."""
+
+
+@dataclass(frozen=True)
+class Actor:
+    """Who performs an action, decided once by authentication and never widened afterwards.
+
+    ``parent``/``admin``: a dashboard account (``id``). ``child-view``: read-only view of one child,
+    derived from a device access token (``child_id``). ``system``: an automatic job (no id).
+    """
+
+    role: ActorRole
+    id: uuid.UUID | None = None
+    child_id: uuid.UUID | None = None
+
+    def __post_init__(self) -> None:
+        has_account = self.role in ("parent", "admin")
+        if has_account != (self.id is not None) or (self.role == "child-view") != (self.child_id is not None):
+            raise ValueError(f"incoherent actor for role {self.role!r}")
+
+    @classmethod
+    def parent(cls, account_id: uuid.UUID) -> Actor:
+        return cls(role="parent", id=account_id)
+
+    @classmethod
+    def admin(cls, account_id: uuid.UUID) -> Actor:
+        return cls(role="admin", id=account_id)
+
+    @classmethod
+    def child_view(cls, child_id: uuid.UUID) -> Actor:
+        return cls(role="child-view", child_id=child_id)
+
+    @classmethod
+    def system(cls) -> Actor:
+        return cls(role="system")
+
+
+@dataclass(frozen=True)
+class ChildRecord:
+    id: uuid.UUID
+    parent_id: uuid.UUID
+
+
+@dataclass(frozen=True)
+class DeviceRecord:
+    id: uuid.UUID
+    child_id: uuid.UUID
+    status: str
+
+
+@dataclass(frozen=True)
+class EnrollCodeRecord:
+    code_hash: str  # SHA-256 hex of the canonical 8-character code; the code itself is never stored
+    child_id: uuid.UUID
+    parent_id: uuid.UUID  # the parent who issued it: whose consent pairing records (Decree 13/2023)
+    expires_at: datetime
+    used_at: datetime | None
+
+
+@dataclass(frozen=True)
+class RefreshTokenRecord:
+    token_hash: str  # SHA-256 hex; the token itself is never stored
+    device_id: uuid.UUID
+    family_id: uuid.UUID  # every token rotated from one pairing shares it
+    expires_at: datetime
+    used: bool
+
+
+class ChildRepo(Protocol):
+    async def get_owned(self, child_id: uuid.UUID, actor: Actor) -> ChildRecord:
+        """The child if ``actor`` may see it; ``NotFound`` otherwise. There is no ``get`` without an actor."""
+        ...
+
+
+class DeviceRepo(Protocol):
+    async def get_active(self, device_id: uuid.UUID) -> DeviceRecord | None:
+        """Authenticate a device id taken from a *verified* token: the device if it is ``active``.
+
+        The one lookup without an actor, because it is how the actor is established (like a login).
+        """
+        ...
+
+    async def add(self, child_id: uuid.UUID, fingerprint_hash: str, agent_pubkey: bytes) -> DeviceRecord:
+        """A new ``active`` device of ``child_id`` (pairing)."""
+        ...
+
+    async def revoke_active_by_fingerprint(self, fingerprint_hash: str) -> uuid.UUID | None:
+        """Reinstall on the same machine: revoke its active device, if any, and return its id.
+
+        System action during pairing; the fingerprint is ``SHA256(MachineGuid || install_salt)``
+        (02 §7.1), which only that machine can produce.
+        """
+        ...
+
+    async def revoke(self, device_id: uuid.UUID, actor: Actor) -> bool:
+        """Set an active device to ``revoked``; True only if this call changed it (so audit once).
+
+        ``system``/``admin``: any device; ``parent``: only devices of their children (else False,
+        nothing changes); other roles: ``NotFound``.
+        """
+        ...
+
+
+class EnrollCodeRepo(Protocol):
+    """Rows are found only by ``SHA256(code)``: knowing the code is the authorization."""
+
+    async def add(self, code_hash: str, child_id: uuid.UUID, created_at: datetime, expires_at: datetime) -> None: ...
+
+    async def get(self, code_hash: str) -> EnrollCodeRecord | None: ...
+
+    async def mark_used(self, code_hash: str, used_at: datetime) -> bool:
+        """Atomic ``UPDATE … WHERE used_at IS NULL``: True for exactly one caller (single use)."""
+        ...
+
+
+class RefreshTokenRepo(Protocol):
+    """Rows are found only by ``SHA256(token)``: the hash is the credential, so no actor is needed."""
+
+    async def add(self, token_hash: str, device_id: uuid.UUID, family_id: uuid.UUID, expires_at: datetime) -> None: ...
+
+    async def get(self, token_hash: str) -> RefreshTokenRecord | None: ...
+
+    async def mark_used(self, token_hash: str) -> bool:
+        """Atomic ``UPDATE … WHERE used = false``: True for exactly one caller (single use)."""
+        ...
+
+    async def revoke_family(self, family_id: uuid.UUID) -> None:
+        """Make every token of the family unusable (reuse detected, 04 §5.3)."""
+        ...
+
+    async def purge_expired(self, now: datetime, limit: int) -> int:
+        """Delete at most ``limit`` tokens with ``expires_at <= now`` (PRIVACY.md: 30 days); return how many."""
+        ...
+
+
+class AuditRepo(Protocol):
+    async def append(
+        self,
+        actor: Actor,
+        ip: str | None,
+        action: str,
+        target: str,
+        old: dict[str, Any] | None = None,
+        new: dict[str, Any] | None = None,
+    ) -> None:
+        """Append one hash-chained row (05 §3.4); only ``parent``/``admin``/``system`` actors. No floats."""
+        ...
+
+
+class TokenIssuer(Protocol):
+    """Token cryptography (``auth.device_tokens.DeviceTokenService``); never touches the database."""
+
+    access_ttl_sec: int
+    refresh_ttl_sec: int
+
+    def issue_access(self, device_id: uuid.UUID) -> str: ...
+
+    def new_refresh(self) -> tuple[str, str]:
+        """``(token, sha256_hex)``: give the token to the agent, store only the hash."""
+        ...
+
+    def hash_refresh(self, token: str) -> str: ...
+
+
+class UnitOfWork(Protocol):
+    """One business operation = one transaction (02 §4.5). Not re-entrant; one per request."""
+
+    children: ChildRepo
+    devices: DeviceRepo
+    enroll_codes: EnrollCodeRepo
+    refresh_tokens: RefreshTokenRepo
+    audit: AuditRepo
+
+    async def __aenter__(self) -> Self: ...
+
+    async def __aexit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
+    ) -> None: ...
+
+    async def commit(self) -> None: ...
