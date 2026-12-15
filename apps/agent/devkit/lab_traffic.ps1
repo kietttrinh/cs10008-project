@@ -90,6 +90,10 @@ $DohAllowedIps = @(
 # A demo name: letters, digits and dashes in labels, ending in .example or .test.
 $DemoNamePattern = '^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+(example|test)$'
 
+# A gateway is a dotted unicast IPv4 address: four decimal parts, the first 1-223 but not 127
+# (no 0.x, loopback, multicast or broadcast). [0-9], not \d: in .NET \d also matches non-ASCII digits.
+$GatewayIpv4Pattern = '^(22[0-3]|2[01][0-9]|1[3-9][0-9]|12[0-689]|1[01][0-9]|[1-9][0-9]?)(\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){3}$'
+
 function Stop-WithBadParameter {
     param([string]$Message)
     # Exit code 2 means "bad parameters", so a wrapper can tell it apart from a normal run.
@@ -118,6 +122,10 @@ function Send-DnsQuery {
 
 function Test-GatewayAddress {
     param([string]$Text)
+    # Check the form first: [ipaddress]::TryParse alone accepts shorthand such as "1" (0.0.0.1).
+    if ($Text -notmatch $GatewayIpv4Pattern) {
+        return $false
+    }
     # [ipaddress] is the built-in short name of the .NET IP address type.
     $parsed = $null
     if (-not [ipaddress]::TryParse($Text, [ref]$parsed)) {
@@ -125,6 +133,17 @@ function Test-GatewayAddress {
     }
     # 'InterNetwork' is the .NET name for IPv4.
     return ($parsed.AddressFamily.ToString() -eq 'InterNetwork')
+}
+
+function Test-DefaultGateway {
+    param([string]$Address)
+    # The echo must go to this PC's own gateway, never to an arbitrary host: the address has to be
+    # the next hop of an IPv4 default route (on -InterfaceIndex when it is given).
+    $routes = @(Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue)
+    if ($InterfaceIndex -gt 0) {
+        $routes = @($routes | Where-Object { $_.InterfaceIndex -eq $InterfaceIndex })
+    }
+    return (@($routes | ForEach-Object { $_.NextHop }) -contains $Address)
 }
 
 function Invoke-Lab1 {
@@ -199,12 +218,34 @@ function Invoke-Lab9b {
         ('https://{0}/dns-query?name={1}&type=A' -f $DohHostName, $DohQueryName),
         '-H', 'accept: application/dns-json'
     )
-    Write-Output ("About to send: one DoH request over HTTPS to {0} (host {1}) with curl.exe" -f $DohIp, $DohHostName)
-    # curl.exe (with the .exe) is the real program; plain "curl" is an alias in PowerShell 5.1.
-    $output = & curl.exe @curlArgs 2>&1
-    $curlExit = $LASTEXITCODE
+    # Run the curl.exe that ships with Windows (10 1803 and later), by its full path. A bare
+    # "curl.exe" is looked up on PATH, which may find a Git or MSYS2 copy first; plain "curl"
+    # is even worse, an alias for Invoke-WebRequest in Windows PowerShell 5.1.
+    # A 32-bit PowerShell on 64-bit Windows is redirected from System32 to SysWOW64; the name
+    # Sysnative reaches the real System32 from there.
+    $systemFolder = 'System32'
+    if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+        $systemFolder = 'Sysnative'
+    }
+    $curlPath = Join-Path $env:SystemRoot (Join-Path $systemFolder 'curl.exe')
+    if (-not (Test-Path -LiteralPath $curlPath -PathType Leaf)) {
+        Stop-WithBadParameter ("the built-in curl.exe was not found at {0} (Windows 10 1803 or later ships it)" -f $curlPath)
+    }
+    Write-Output ("About to send: one DoH request over HTTPS to {0} (host {1}) with {2}" -f $DohIp, $DohHostName, $curlPath)
+    # $LASTEXITCODE keeps the code of the last native program that ran. Clear it, so a curl.exe
+    # that cannot start (for example blocked by application control) never reports an old code.
+    $global:LASTEXITCODE = $null
+    try {
+        $output = & $curlPath @curlArgs 2>&1
+    } catch {
+        Stop-WithBadParameter ("{0} could not be started: {1}" -f $curlPath, $_.Exception.Message)
+    }
+    $curlExit = $global:LASTEXITCODE
+    if ($null -eq $curlExit) {
+        Stop-WithBadParameter ("{0} did not run, so there is no exit code to record" -f $curlPath)
+    }
     Write-Output ("  Result: curl.exe exit code {0} (0 = request completed, 28 = timeout, 7 = refused)" -f $curlExit)
-    Write-Output 'Write this exit code down: in the blocked run a non-zero code that appears at once means the host firewall refused the connection; the control run must print 0.'
+    Write-Output 'Write this exit code down: in the blocked run 7 means the firewall refused the connection; any other non-zero code (28 included) proves nothing about the firewall. The control run must print 0.'
     if ($curlExit -eq 0) {
         Write-Output ("  Reply bytes received: {0}" -f (($output | Out-String).Length))
     }
@@ -224,6 +265,9 @@ if ($Lab -eq 'L2') {
 if ($Lab -eq 'L8') {
     if (-not (Test-GatewayAddress -Text $GatewayIp)) {
         Stop-WithBadParameter 'L8 needs -GatewayIp with the gateway IPv4 address'
+    }
+    if (-not (Test-DefaultGateway -Address $GatewayIp)) {
+        Stop-WithBadParameter 'GatewayIp is not the next hop of an IPv4 default route here (Get-NetRoute -DestinationPrefix 0.0.0.0/0)'
     }
 }
 if ($Lab -like 'L9b-*') {

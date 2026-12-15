@@ -9,6 +9,7 @@ Owner: SV-Client · Task: T-056
 
 from __future__ import annotations
 
+import subprocess
 from collections.abc import Sequence
 
 import pytest
@@ -518,6 +519,25 @@ def test_t056_l2_fails_when_upstream_query_uses_source_port_53() -> None:
     assert check_l2(parse_dns(_l2_loopback()), parse_dns(upstream), "fresh.example").outcome is Outcome.FAIL
 
 
+def test_t056_l2_one_query_from_port_53_fails_even_when_another_uses_a_random_port() -> None:
+    """Any violation fails, as in `_judge`: a good query must not hide a bad one for the same name."""
+    upstream = _text(
+        upstream_query(1, "fresh.example", sport=41234),
+        upstream_query(2, "fresh.example", sport=53),
+    )
+    check = check_l2(parse_dns(_l2_loopback()), parse_dns(upstream), "fresh.example")
+    assert check.outcome is Outcome.FAIL
+    assert "source port 53" in check.detail
+
+
+def test_t056_l2_a_port_53_packet_that_is_not_sent_to_port_53_is_not_a_violation() -> None:
+    upstream = _text(
+        upstream_query(1, "fresh.example", sport=41234),
+        dns_query(2, "0x7", "fresh.example", src="192.168.1.50", dst="8.8.8.8", sport=53, dport=5353),
+    )
+    assert check_l2(parse_dns(_l2_loopback()), parse_dns(upstream), "fresh.example").outcome is Outcome.PASS
+
+
 def test_t056_l2_query_to_a_loopback_address_is_not_upstream_evidence() -> None:
     upstream = _text(upstream_query(1, "fresh.example", dst="127.0.0.1"))
     assert check_l2(parse_dns(_l2_loopback()), parse_dns(upstream), "fresh.example").outcome is Outcome.INCONCLUSIVE
@@ -591,6 +611,13 @@ def test_t056_l3_target_comparison_is_case_insensitive() -> None:
     assert check.outcome is Outcome.PASS
 
 
+def test_t056_l3_fails_when_the_original_name_is_asked_from_source_port_53() -> None:
+    upstream = _text(upstream_query(1, TARGET), upstream_query(2, "www.google.com", sport=53))
+    check = _l3(safesearch_loopback(), upstream)
+    assert check.outcome is Outcome.FAIL
+    assert "www.google.com" in check.detail
+
+
 def test_t056_l3_fails_when_upstream_also_asks_for_the_original_name() -> None:
     check = _l3(safesearch_loopback(), _l3_upstream(TARGET, "www.google.com"))
     assert check.outcome is Outcome.FAIL
@@ -640,6 +667,66 @@ def test_t056_l3_fails_when_loopback_reply_has_no_cname() -> None:
         dns_response(2, "0x42", name, answers=[(name, 1, 300, "142.250.1.1")]),
     )
     assert _l3(plain, _l3_upstream(TARGET)).outcome is Outcome.FAIL
+
+
+BING = "www.bing.com"
+BING_TARGET = "strict.bing.com"
+BING_EDGE = "strict-bing-com.ax-0007.ax-msedge.net"
+BING_EDGE_HOST = "ax-0007.ax-msedge.net"
+
+
+def _bing_loopback(*chain: Rec) -> str:
+    """A loopback reply for www.bing.com that starts with the SafeSearch CNAME, then `chain`."""
+    answers = [(BING, 5, 300, BING_TARGET), *chain]
+    return _text(dns_query(1, "0x43", BING), dns_response(2, "0x43", BING, answers=answers))
+
+
+def test_t056_l3_follows_a_multi_hop_cname_chain_to_the_address() -> None:
+    # strict.bing.com answers with two more CNAMEs to a CDN host before the A record.
+    loopback = _bing_loopback(
+        (BING_TARGET, 5, 300, BING_EDGE),
+        (BING_EDGE, 5, 300, BING_EDGE_HOST),
+        (BING_EDGE_HOST, 1, 300, "150.171.28.16"),
+    )
+    assert _l3(loopback, _l3_upstream(BING_TARGET), BING, BING_TARGET).outcome is Outcome.PASS
+
+
+def test_t056_l3_fails_when_the_cname_chain_ends_without_an_address() -> None:
+    loopback = _bing_loopback((BING_TARGET, 5, 300, BING_EDGE), ("unrelated.example", 1, 300, "192.0.2.1"))
+    check = _l3(loopback, _l3_upstream(BING_TARGET), BING, BING_TARGET)
+    assert check.outcome is Outcome.FAIL
+    assert BING_EDGE in check.detail
+
+
+@pytest.mark.parametrize("first_edge", [BING_EDGE, "other-edge.example"])
+def test_t056_l3_two_cnames_at_one_name_fail_in_either_order(first_edge: str) -> None:
+    # A name may own only one CNAME (RFC 2181 section 10.1); two make the chain ambiguous.
+    second_edge = "other-edge.example" if first_edge == BING_EDGE else BING_EDGE
+    loopback = _bing_loopback(
+        (BING_TARGET, 5, 300, first_edge),
+        (BING_TARGET, 5, 300, second_edge),
+        (BING_EDGE, 1, 300, "150.171.28.16"),
+    )
+    check = _l3(loopback, _l3_upstream(BING_TARGET), BING, BING_TARGET)
+    assert check.outcome is Outcome.FAIL
+    assert "more than one CNAME" in check.detail
+
+
+def test_t056_l3_an_address_at_an_alias_name_fails() -> None:
+    # www.bing.com owns the CNAME, so it may own no address: the reply contradicts itself.
+    loopback = _bing_loopback(
+        (BING_TARGET, 5, 300, BING_EDGE),
+        (BING_EDGE, 1, 300, "150.171.28.16"),
+        (BING, 1, 300, "203.0.113.7"),
+    )
+    check = _l3(loopback, _l3_upstream(BING_TARGET), BING, BING_TARGET)
+    assert check.outcome is Outcome.FAIL
+    assert "203.0.113.7" in check.detail
+
+
+def test_t056_l3_cname_loop_fails_instead_of_hanging() -> None:
+    loopback = _bing_loopback((BING_TARGET, 5, 300, BING_EDGE), (BING_EDGE, 5, 300, BING_TARGET))
+    assert _l3(loopback, _l3_upstream(BING_TARGET), BING, BING_TARGET).outcome is Outcome.FAIL
 
 
 def test_t056_l3_fails_when_cname_has_no_address_records() -> None:
@@ -923,6 +1010,52 @@ def test_t056_l9a_fails_without_a_sinkhole_answer_owned_by_the_host(kwargs: dict
     assert check_l9a(parse_dns(text), HOST).outcome is Outcome.FAIL
 
 
+def test_t056_l9a_fails_when_any_answer_record_carries_a_real_address() -> None:
+    # A sinkhole reply holds 0.0.0.0 and nothing else: a real address under another owner name in
+    # the same answer section (for example behind a CNAME) is still an address the client can use.
+    answers = [(HOST, 1, 60, "0.0.0.0"), (HOST, 5, 60, "edge.example"), ("edge.example", 1, 60, "104.16.248.249")]
+    text = _text(dns_query(1, "0x1", HOST), dns_response(2, "0x1", HOST, answers=answers))
+    check = check_l9a(parse_dns(text), HOST)
+    assert check.outcome is Outcome.FAIL
+    assert "104.16.248.249" in check.detail
+
+
+def test_t056_l9a_a_cname_next_to_the_sinkhole_fails() -> None:
+    # A name that owns a CNAME may own no other data, so 0.0.0.0 plus a CNAME is not a sinkhole.
+    answers = [(HOST, 1, 60, "0.0.0.0"), (HOST, 5, 60, "edge.example")]
+    text = _text(dns_query(1, "0x1", HOST), dns_response(2, "0x1", HOST, answers=answers))
+    check = check_l9a(parse_dns(text), HOST)
+    assert check.outcome is Outcome.FAIL
+    assert "CNAME" in check.detail
+
+
+def test_t056_l9a_an_aaaa_exchange_in_the_capture_must_be_sinkholed_too() -> None:
+    real_v6 = _text(
+        dns_query(3, "0x2", HOST, qtype=28),
+        dns_response(4, "0x2", HOST, qtype=28, answers=[(HOST, 28, 60, "2606:4700::6810:f8f9")]),
+    )
+    check = check_l9a(parse_dns(loopback_blocked(HOST) + real_v6), HOST)
+    assert check.outcome is Outcome.FAIL
+    assert "2606:4700::6810:f8f9" in check.detail
+    sinkholed_v6 = loopback_blocked(HOST, qtype=28).replace("0x1a2b", "0x2")
+    assert check_l9a(parse_dns(loopback_blocked(HOST) + sinkholed_v6), HOST).outcome is Outcome.PASS
+
+
+def test_t056_l9a_a_real_ipv6_address_in_an_a_reply_fails() -> None:
+    answers = [(HOST, 1, 60, "0.0.0.0"), (HOST, 28, 60, "2606:4700::6810:f8f9")]
+    text = _text(dns_query(1, "0x1", HOST), dns_response(2, "0x1", HOST, answers=answers))
+    assert check_l9a(parse_dns(text), HOST).outcome is Outcome.FAIL
+
+
+def test_t056_l9a_a_real_address_fails_even_without_an_a_exchange() -> None:
+    # Missing evidence is inconclusive, but a usable address for the DoH host is a contradiction.
+    real_v6 = _text(
+        dns_query(1, "0x2", HOST, qtype=28),
+        dns_response(2, "0x2", HOST, qtype=28, answers=[(HOST, 28, 60, "2606:4700::6810:f8f9")]),
+    )
+    assert check_l9a(parse_dns(real_v6), HOST).outcome is Outcome.FAIL
+
+
 def test_t056_l9a_every_exchange_must_be_sinkholed() -> None:
     text = _text(
         dns_query(1, "0x1", HOST),
@@ -1020,6 +1153,21 @@ def test_t056_l9b_fails_when_curl_succeeded() -> None:
     assert "curl exit 0" in check.detail
 
 
+def test_t056_l9b_only_a_refused_connection_counts_as_blocked() -> None:
+    # 7 = could not connect: a Windows outbound block refuses connect() at once.
+    assert _l9b("", _good_control(), curl_exit=7).outcome is Outcome.PASS
+
+
+@pytest.mark.parametrize("curl_exit", [-1, 1, 2, 3, 6, 28, 35])
+def test_t056_l9b_other_curl_failures_are_inconclusive(curl_exit: int) -> None:
+    # A curl that stopped before connecting (2 = bad option, 3 = bad URL, 6 = no name) also leaves
+    # an empty capture, but says nothing about the firewall: it must never pass. 28 is a timeout,
+    # which can also happen AFTER a connection was made (curl --max-time covers the whole transfer).
+    check = _l9b("", _good_control(), curl_exit=curl_exit)
+    assert check.outcome is Outcome.INCONCLUSIVE
+    assert f"curl exit {curl_exit}" in check.detail
+
+
 def test_t056_l9b_ignores_packets_for_other_addresses_or_ports_in_the_blocked_run() -> None:
     blocked = _text(_syn_ack(3, src="10.9.9.9"), _syn_ack(4, sport=853), _syn(5, dst="10.9.9.9"))
     assert _l9b(blocked, _good_control()).outcome is Outcome.PASS
@@ -1058,7 +1206,7 @@ def test_t056_l9b_control_may_hold_several_flows_if_one_completes() -> None:
 # --------------------------------------------------------------------------- CLI
 
 
-def _fake_runner(texts: dict[str, str]):
+def _fake_runner(texts: dict[str, str]) -> lab_check.Runner:
     """Build a runner that returns canned text per file path, whatever the field list is."""
 
     def _run(path: str, fields: Sequence[str]) -> RunResult:
@@ -1139,7 +1287,8 @@ def test_t056_main_l9b_needs_the_curl_exit_code_and_fails_on_exit_0() -> None:
         main(base, runner=runner)
     assert excinfo.value.code == 2
     assert main([*base, "--blocked-curl-exit", "0"], runner=runner) == 1
-    assert main([*base, "--blocked-curl-exit", "28"], runner=runner) == 0
+    assert main([*base, "--blocked-curl-exit", "7"], runner=runner) == 0
+    assert main([*base, "--blocked-curl-exit", "28"], runner=runner) == 2
 
 
 def test_t056_main_l8_accepts_client_ip() -> None:
@@ -1203,7 +1352,7 @@ def test_t056_default_runner_uses_an_argument_list_without_a_shell(monkeypatch: 
         return _Done()
 
     monkeypatch.setattr(lab_check, "_find_tshark", lambda: "/usr/bin/tshark")
-    monkeypatch.setattr(lab_check.subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "run", fake_run)
     result = default_runner("capture.pcapng", ARP_FIELDS)
     args = seen["args"]
     assert isinstance(args, list)
@@ -1230,11 +1379,11 @@ def test_t056_default_runner_reports_tshark_failure_and_timeout(monkeypatch: pyt
         stderr = "tshark: The file doesn't exist.\n"
 
     monkeypatch.setattr(lab_check, "_find_tshark", lambda: "tshark")
-    monkeypatch.setattr(lab_check.subprocess, "run", lambda *a, **k: _Failed())
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Failed())
     assert "doesn't exist" in default_runner("nope.pcapng", TCP_FIELDS).error
 
     def slow(*args: object, **kwargs: object) -> object:
-        raise lab_check.subprocess.TimeoutExpired(cmd="tshark", timeout=1)
+        raise subprocess.TimeoutExpired(cmd="tshark", timeout=1)
 
-    monkeypatch.setattr(lab_check.subprocess, "run", slow)
+    monkeypatch.setattr(subprocess, "run", slow)
     assert "timed out" in default_runner("big.pcapng", TCP_FIELDS).error

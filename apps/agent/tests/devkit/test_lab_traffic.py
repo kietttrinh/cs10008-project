@@ -15,6 +15,8 @@ import csv
 import re
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[4]
 SCRIPT = ROOT / "apps" / "agent" / "devkit" / "lab_traffic.ps1"
 DOH_CSV = ROOT / "data" / "doh_endpoints.csv"
@@ -157,6 +159,26 @@ def test_t056_l9b_curl_ignores_user_config_and_proxy_variables() -> None:
     assert re.search(r"'--noproxy',\s*'\*'", args)
 
 
+def test_t056_l9b_runs_the_built_in_curl_by_full_path() -> None:
+    # A bare `curl.exe` is looked up on PATH, which may find a Git or MSYS2 copy first. The lab
+    # must run the curl that ships with Windows, so the run is the same on every machine.
+    body = _function_body(_code(), "Invoke-Lab9b")
+    assert "Join-Path $env:SystemRoot" in body
+    assert "'System32'" in body
+    # A 32-bit PowerShell on 64-bit Windows sees SysWOW64 under the name System32.
+    assert "Is64BitProcess" in body
+    assert "'Sysnative'" in body
+    assert not re.search(r"&\s*curl\.exe", body), "call the pinned path, not curl.exe from PATH"
+
+
+def test_t056_l9b_reads_the_exit_code_of_the_curl_that_really_ran() -> None:
+    # $LASTEXITCODE keeps the code of the LAST native program: if curl.exe cannot start, an older
+    # 7 would be reported as this run's result. Reset it first and stop if nothing set it.
+    body = _function_body(_code(), "Invoke-Lab9b")
+    assert body.index("$global:LASTEXITCODE = $null") < body.index("& $curlPath")
+    assert "$null -eq $curlExit" in body
+
+
 def _function_body(code: str, name: str) -> str:
     """Text of one PowerShell function (from its header to the next top-level function or section)."""
     match = re.search(rf"function {re.escape(name)} \{{(.*?)\n\}}\n", code, flags=re.DOTALL)
@@ -212,8 +234,60 @@ def test_t056_header_says_start_the_capture_before_removing_the_neighbour_entry(
 def test_t056_l9b_tells_the_owner_to_write_down_the_curl_exit_code() -> None:
     body = _function_body(_code(), "Invoke-Lab9b")
     sentence = (
-        "Write this exit code down: in the blocked run a non-zero code that appears at once means "
-        "the host firewall refused the connection; the control run must print 0."
+        "Write this exit code down: in the blocked run 7 means the firewall refused the connection; "
+        "any other non-zero code (28 included) proves nothing about the firewall. The control run must print 0."
     )
     assert sentence in body
     assert body.index("exit code {0}") < body.index(sentence)
+
+
+def _gateway_pattern() -> re.Pattern[str]:
+    match = re.search(r"\$GatewayIpv4Pattern = '([^']+)'", SCRIPT.read_text(encoding="utf-8"))
+    assert match is not None, "the script must define $GatewayIpv4Pattern"
+    return re.compile(match.group(1), flags=re.ASCII)
+
+
+@pytest.mark.parametrize(
+    "text", ["192.168.1.1", "10.0.2.2", "172.16.0.1", "1.2.3.4", "126.0.0.1", "128.0.0.1", "223.255.255.254"]
+)
+def test_t056_gateway_pattern_accepts_a_dotted_unicast_ipv4_address(text: str) -> None:
+    assert _gateway_pattern().fullmatch(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "1",
+        "10.1",
+        "0.0.0.0",
+        "0.1.2.3",
+        "127.0.0.1",
+        "127.10.0.1",
+        "224.0.0.1",
+        "255.255.255.255",
+        "256.1.1.1",
+        "01.2.3.4",
+        "1.2.3.4 ",
+        "١.2.3.4",
+    ],
+)
+def test_t056_gateway_pattern_rejects_shorthand_and_non_unicast_forms(text: str) -> None:
+    # [ipaddress]::TryParse alone accepts "1" as 0.0.0.1, so the script must check the form first.
+    assert not _gateway_pattern().fullmatch(text)
+
+
+def test_t056_gateway_check_uses_the_pattern_before_parsing() -> None:
+    body = _function_body(_code(), "Test-GatewayAddress")
+    assert body.index("-notmatch $GatewayIpv4Pattern") < body.index("TryParse")
+
+
+def test_t056_l8_gateway_must_be_a_default_route_next_hop() -> None:
+    # A well-formed address is not enough: the echo must go to this PC's own gateway, never to an
+    # arbitrary host, and only a gateway on the local link makes Windows send the ARP request.
+    body = _function_body(_code(), "Test-DefaultGateway")
+    assert "Get-NetRoute" in body
+    assert "-DestinationPrefix '0.0.0.0/0'" in body
+    assert ".NextHop" in body
+    l8_checks = re.search(r"if \(\$Lab -eq 'L8'\) \{(.*?)\n\}", _code(), flags=re.DOTALL)
+    assert l8_checks is not None, "the script must check the L8 parameters"
+    assert "Test-DefaultGateway -Address $GatewayIp" in l8_checks.group(1)

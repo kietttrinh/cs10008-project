@@ -78,6 +78,10 @@ QTYPE_CNAME = 5
 QTYPE_AAAA = 28
 BLOCK_TTL = 60
 DNS_PORT = 53
+# curl exit 7 = "could not connect": a Windows outbound firewall block refuses connect() at once.
+# Others prove nothing about the firewall: 2, 3 and 6 stop curl before connect(), and 28 (timeout)
+# can also come after a successful connection, because --max-time covers the whole transfer.
+CURL_CONNECT_REFUSED = 7
 LOOPBACK = "127.0.0.1"
 BROADCAST_MAC = "ff:ff:ff:ff:ff:ff"
 UNSPECIFIED_IPV4 = "0.0.0.0"  # noqa: S104 - an ARP "no address yet" marker, nothing is bound
@@ -349,9 +353,14 @@ def parse_tcp(text: str) -> list[TcpRow]:
 # --------------------------------------------------------------------------- DNS helpers
 
 
+def _key(name: str) -> str:
+    """One spelling per DNS name: lower case, no trailing root dot."""
+    return name.rstrip(".").lower()
+
+
 def _same_name(left: str, right: str) -> bool:
     """Compare DNS names case-insensitively and ignore a trailing root dot."""
-    return left.rstrip(".").lower() == right.rstrip(".").lower()
+    return _key(left) == _key(right)
 
 
 def _is_loopback_ip(address: str) -> bool:
@@ -513,20 +522,19 @@ def check_l1(rows: Sequence[DnsRow], name: str, qtype: int) -> Check:
     )
 
 
-def _is_outbound(row: DnsRow) -> bool:
-    """A real upstream query: not a reply, from a port other than 53, to port 53 off the PC.
+def _to_upstream(row: DnsRow) -> bool:
+    """A query sent to a resolver off the PC: not a reply, to port 53, any source port.
 
     A loopback destination is just the child talking to our own proxy, and a blank destination
-    means the packet was IPv6 (these fields only read IPv4), so neither is outbound evidence.
+    means the packet was IPv6 (these fields only read IPv4), so neither is upstream evidence.
+    L2 and L3 share this test, so both labs agree on which packets are upstream queries.
     """
-    return (
-        not row.qr
-        and row.sport is not None
-        and row.sport != DNS_PORT
-        and row.dport == DNS_PORT
-        and bool(row.dst)
-        and not _is_loopback_ip(row.dst)
-    )
+    return not row.qr and row.dport == DNS_PORT and bool(row.dst) and not _is_loopback_ip(row.dst)
+
+
+def _is_outbound(row: DnsRow) -> bool:
+    """A well-formed upstream query: sent upstream from an ephemeral port (not 53)."""
+    return _to_upstream(row) and row.sport is not None and row.sport != DNS_PORT
 
 
 def _upstream_queries(rows: Sequence[DnsRow], name: str) -> list[DnsRow]:
@@ -539,11 +547,12 @@ def _l2_one(loopback: Sequence[DnsRow], upstream: Sequence[DnsRow], name: str) -
     if not _loopback_exchanges(loopback, name):
         return Check("l2", Outcome.INCONCLUSIVE, f"{name}: no paired exchange on 127.0.0.1:53")
     queries = _upstream_queries(upstream, name)
+    # Check the violation first, as `_judge` does: one good query must not hide a bad one.
+    if any(_to_upstream(q) and q.sport == DNS_PORT for q in queries):
+        return Check("l2", Outcome.FAIL, f"{name}: upstream query was sent from source port 53")
     ports = sorted({q.sport for q in queries if _is_outbound(q) and q.sport is not None})
     if ports:
         return Check("l2", Outcome.PASS, f"{name}: upstream source ports {', '.join(map(str, ports))}")
-    if any(q.sport == DNS_PORT and q.dst and not _is_loopback_ip(q.dst) for q in queries):
-        return Check("l2", Outcome.FAIL, f"{name}: upstream query was sent from source port 53")
     if any(not q.dst for q in queries):
         return Check("l2", Outcome.INCONCLUSIVE, f"{name}: upstream query has no IPv4 destination (IPv6?)")
     return Check("l2", Outcome.INCONCLUSIVE, f"{name}: no outbound upstream query (maybe cached, or wrong capture)")
@@ -568,16 +577,50 @@ def check_l2(
     return Check("l2", outcome, "; ".join(r.detail for r in results))
 
 
+def _cname_chain(response: DnsRow, start: str) -> tuple[list[str] | None, str]:
+    """Follow the CNAME records of the answer section from `start`: (names in order, problem).
+
+    Why: a SafeSearch target may itself be an alias. `strict.bing.com` answers with two more
+    CNAMEs to a CDN host, and only that last name owns the address. The last name is None, with
+    the reason, when the chain is not a single path: a name seen twice is a loop, and a name
+    with two different CNAMEs is ambiguous (RFC 2181 section 10.1 allows one per name).
+    """
+    cnames = _answers_of(response, QTYPE_CNAME)
+    chain = [_key(start)]
+    while hops := {_key(c.data) for c in cnames if _same_name(c.owner, chain[-1])}:
+        if len(hops) > 1:
+            return None, f"{chain[-1]} has more than one CNAME ({', '.join(sorted(hops))})"
+        (hop,) = hops
+        if hop in chain:
+            return None, f"the CNAME records after {start} form a loop"
+        chain.append(hop)
+    return chain, ""
+
+
+def _address_records(response: DnsRow) -> list[Record]:
+    """Every A and AAAA record of the answer section."""
+    return _answers_of(response, QTYPE_A) + _answers_of(response, QTYPE_AAAA)
+
+
 def _safesearch_problems(exchange: Exchange, name: str, target: str) -> list[str]:
     """Problems with one loopback reply as a SafeSearch rewrite of `name` to `target`."""
     r = exchange.response
     qtype = exchange.query.qtype or 0
     problems = _header_problems(r)
-    has_cname = any(_same_name(c.owner, name) and _same_name(c.data, target) for c in _answers_of(r, QTYPE_CNAME))
-    if not has_cname:
-        problems.append(f"no CNAME from {name} to {target} in the answer section")
-    if not any(_same_name(a.owner, target) for a in _answers_of(r, qtype)):
-        problems.append(f"no type {qtype} answer owned by {target}")
+    rewrites = {_key(c.data) for c in _answers_of(r, QTYPE_CNAME) if _same_name(c.owner, name)}
+    if rewrites != {_key(target)}:
+        problems.append(f"the answer section must hold exactly one CNAME from {name}, to {target}")
+    chain, chain_problem = _cname_chain(r, target)
+    if chain is None:
+        return [*problems, chain_problem]
+    end, aliases = chain[-1], {_key(name), *chain[:-1]}
+    # A name that owns a CNAME owns no other data (RFC 2181 section 10.1).
+    problems += [
+        f"alias {a.owner} also owns the address {a.data}" for a in _address_records(r) if _key(a.owner) in aliases
+    ]
+    if not any(_same_name(a.owner, end) for a in _answers_of(r, qtype)):
+        via = "" if _same_name(end, target) else f" (followed the CNAME chain from {target} to {end})"
+        problems.append(f"no type {qtype} answer owned by {end}{via}")
     return problems
 
 
@@ -588,7 +631,7 @@ def _l3_upstream(upstream: Sequence[DnsRow], name: str, target: str) -> Check:
         return Check("l3", Outcome.INCONCLUSIVE, "upstream capture has no DNS query, absence cannot be proven")
     address_types = (QTYPE_A, QTYPE_AAAA)
     named = [q for q in _upstream_queries(upstream, name) if q.qtype in address_types]
-    if any(_is_outbound(q) for q in named):
+    if any(_to_upstream(q) for q in named):
         return Check("l3", Outcome.FAIL, f"upstream still asked an A/AAAA question for {name}")
     targeted = [q for q in _upstream_queries(upstream, target) if q.qtype in address_types]
     if not any(_is_outbound(q) for q in targeted):
@@ -684,26 +727,37 @@ def check_l8(rows: Sequence[ArpRow], gateway_ip: str, client_ip: str | None = No
 
 
 def _sinkhole_problems(exchange: Exchange, host: str) -> list[str]:
-    """Problems with one reply as an L9a sinkhole: NOERROR and every A answer for `host` is 0.0.0.0."""
+    """Problems with one reply as an L9a sinkhole: NOERROR, no CNAME, every address all-zero.
+
+    The query type decides the record type: A answers must be 0.0.0.0, AAAA answers ::.
+    """
     problems = _header_problems(exchange.response)
-    records = [r for r in _answers_of(exchange.response, QTYPE_A) if _same_name(r.owner, host)]
-    if not records:
-        problems.append(f"no A answer owned by {host}")
-    problems += [f"{host} answered {r.data}, not 0.0.0.0" for r in records if not _is_unspecified(r.data)]
+    qtype = exchange.query.qtype or QTYPE_A
+    if not any(_same_name(r.owner, host) for r in _answers_of(exchange.response, qtype)):
+        problems.append(f"no type {qtype} answer owned by {host}")
+    if _answers_of(exchange.response, QTYPE_CNAME):
+        problems.append(f"the reply for {host} holds a CNAME, which a sinkhole never does")
+    # Every address counts, whatever its owner or family: any of them is usable by the client.
+    addresses = _address_records(exchange.response)
+    problems += [f"{r.owner} answered {r.data}, not the sinkhole" for r in addresses if not _is_unspecified(r.data)]
     return problems
 
 
 def check_l9a(rows: Sequence[DnsRow], host: str) -> Check:
-    """L9a: every paired reply for `host` (type A) on 127.0.0.1:53 answers 0.0.0.0.
+    """L9a: every paired reply for `host` on 127.0.0.1:53 is a sinkhole (A 0.0.0.0, and AAAA :: if asked).
 
     Only the address is graded here (flags and TTL belong to L1), so no connection is attempted.
 
     Owner: SV-Client · Task: T-056
     """
-    exchanges = _loopback_exchanges(rows, host, QTYPE_A)
-    if not exchanges:
-        return _no_evidence("l9a", rows, f"a paired A query/response for {host} on 127.0.0.1:53")
-    return _judge("l9a", exchanges, lambda e: _sinkhole_problems(e, host), f"{host} answers 0.0.0.0 (sinkholed)")
+    a_exchanges = _loopback_exchanges(rows, host, QTYPE_A)
+    # The script asks for A only, but if the capture also holds an AAAA exchange it must be :: too.
+    exchanges = a_exchanges + _loopback_exchanges(rows, host, QTYPE_AAAA)
+    verdict = _judge("l9a", exchanges, lambda e: _sinkhole_problems(e, host), f"{host} answers 0.0.0.0 (sinkholed)")
+    # A usable address is a FAIL on its own; otherwise the A exchange is the evidence we need.
+    if verdict.outcome is Outcome.FAIL or a_exchanges:
+        return verdict
+    return _no_evidence("l9a", rows, f"a paired A query/response for {host} on 127.0.0.1:53")
 
 
 def _syn_acks(rows: Sequence[TcpRow], ip: str, port: int) -> list[TcpRow]:
@@ -750,7 +804,8 @@ def check_l9b(
     A Windows Defender Firewall outbound block is enforced when the program calls connect(), so
     the blocked run must put NO packet for ip:port on the wire. Any packet to or from it, in any
     direction, means the connection was not stopped on the host and fails (a SYN-ACK adds the hint
-    that the address list may be stale; see the L9b notes in the lab guide). A curl exit code of 0 also fails. The
+    that the address list may be stale; see the L9b notes in the lab guide). A curl exit code of 0 also fails,
+    and any exit code other than 7 (could not connect) is inconclusive. The
     control run on the same adapter must show a complete handshake (SYN, SYN-ACK to the same flow,
     ACK): it proves the capture can see this traffic, so an empty blocked capture means something.
 
@@ -765,6 +820,9 @@ def check_l9b(
         return Check("l9b", Outcome.FAIL, detail)
     if blocked_curl_exit == 0:
         return Check("l9b", Outcome.FAIL, f"curl exit 0: the request to {target} succeeded, so it was not blocked")
+    if blocked_curl_exit != CURL_CONNECT_REFUSED:
+        detail = f"curl exit {blocked_curl_exit} is not 7 (could not connect), so it proves nothing about the firewall"
+        return Check("l9b", Outcome.INCONCLUSIVE, detail)
     if not _complete_handshake(control, ip, port):
         detail = f"control capture has no complete handshake (SYN, SYN-ACK, ACK of one flow) with {target}"
         return Check("l9b", Outcome.INCONCLUSIVE, detail)
