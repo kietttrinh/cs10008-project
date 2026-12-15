@@ -1,1 +1,31 @@
-{# base.html — Owner: SV-UI. All strings via t('key'); data from web/viewmodels.py. TODO: T-020/T-043/T-072 #}
+{# base.html — Owner: SV-UI · Task: T-025. All strings via t('key'); autoescaped; zero CDN. #}
+<!DOCTYPE html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="{{ csrf_token }}">
+  <title>{% block title %}{{ t('app.name') }}{% endblock %}</title>
+  <link rel="stylesheet" href="/web/static/dashboard.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/web/demo/schedule?lang={{ lang }}">{{ t('app.name') }}</a>
+    {% if not hide_nav %}
+    <nav class="nav-links" aria-label="Dashboard">
+      <a class="nav-link" href="/web/demo/schedule?lang={{ lang }}" {% if active_nav == 'schedule' %}aria-current="page"{% endif %}>{{ t('dash.nav.schedule') }}</a>
+      <a class="nav-link" href="/web/demo/login?lang={{ lang }}" {% if active_nav == 'login' %}aria-current="page"{% endif %}>{{ t('dash.login.submit') }}</a>
+    </nav>
+    {% endif %}
+    <div class="lang-switch" role="group" aria-label="{{ t('tray.menu.language') }}">
+      <a class="lang-pill" href="?lang=vi" {% if lang == 'vi' %}aria-current="true"{% endif %}>{{ t('tray.lang_code.vi') }}</a>
+      <a class="lang-pill" href="?lang=en" {% if lang == 'en' %}aria-current="true"{% endif %}>{{ t('tray.lang_code.en') }}</a>
+    </div>
+  </header>
+  <main class="container">
+    <div id="toast-region">{% if toast %}{% include '_toast.html' %}{% endif %}</div>
+    {% block content %}{% endblock %}
+  </main>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

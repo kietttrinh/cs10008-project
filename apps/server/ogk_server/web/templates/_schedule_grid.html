@@ -1,1 +1,113 @@
-{# _schedule_grid.html — Owner: SV-UI. All strings via t('key'); data from web/viewmodels.py. TODO: T-020/T-043/T-072 #}
+{# _schedule_grid.html — Owner: SV-UI · Task: T-025. Quota form + 7x48 schedule grid partial. #}
+<div id="schedule-panel">
+  {% if partial_toast %}{% set toast = partial_toast %}{% include '_toast.html' %}{% endif %}
+  <form
+    method="post"
+    action="/web/demo/schedule?lang={{ lang }}"
+    hx-post="/web/demo/schedule?lang={{ lang }}"
+    hx-target="#schedule-panel"
+    hx-swap="outerHTML"
+    hx-headers='{"X-CSRF-Token": "{{ csrf_token }}"}'
+    data-schedule-form
+  >
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="weekday_b64" value="{{ vm.weekday_b64 }}">
+    <input type="hidden" name="weekend_b64" value="{{ vm.weekend_b64 }}">
+
+    <section class="card">
+      <h2>{{ t('dash.schedule.quota_section') }}</h2>
+      <div class="quota-grid">
+        <div class="field">
+          <label for="quota-weekday">{{ t('dash.schedule.quota_weekday') }}</label>
+          <div class="input-row">
+            <input id="quota-weekday" name="quota_weekday_min" type="number" min="0" max="1440" value="{{ vm.quota_weekday_min }}" required>
+            <span class="muted">{{ t('dash.schedule.minutes_unit') }}</span>
+          </div>
+        </div>
+        <div class="field">
+          <label for="quota-weekend">{{ t('dash.schedule.quota_weekend') }}</label>
+          <div class="input-row">
+            <input id="quota-weekend" name="quota_weekend_min" type="number" min="0" max="1440" value="{{ vm.quota_weekend_min }}" required>
+            <span class="muted">{{ t('dash.schedule.minutes_unit') }}</span>
+          </div>
+        </div>
+      </div>
+
+      {% if vm.category_budgets %}
+      <h2>{{ t('dash.schedule.budgets_section') }}</h2>
+      <div class="budgets-grid">
+        {% for cat, mins in vm.category_budgets.items() %}
+        <div class="field">
+          <label for="budget-{{ cat }}">{{ t('category.' ~ cat) }}</label>
+          <input
+            id="budget-{{ cat }}"
+            name="budget_{{ cat }}"
+            type="number"
+            min="0"
+            max="1440"
+            value="{{ mins if mins is not none else '' }}"
+            placeholder="{{ t('dash.schedule.budget_unlimited') }}"
+          >
+        </div>
+        {% endfor %}
+      </div>
+      {% endif %}
+    </section>
+
+    <section class="card">
+      <h2>{{ t('dash.schedule.grid_section') }}</h2>
+      <p class="muted">{{ t('dash.schedule.grid_hint') }}</p>
+
+      <div class="preset-bar">
+        <button class="btn btn-secondary" type="button" data-preset="night">{{ t('dash.schedule.preset_night') }}</button>
+        <button class="btn btn-secondary" type="button" data-preset="open_all">{{ t('dash.schedule.preset_open_all') }}</button>
+        <button class="btn btn-secondary" type="button" data-preset="close_all">{{ t('dash.schedule.preset_close_all') }}</button>
+        <button class="btn btn-secondary" type="button" data-preset="copy_mon">{{ t('dash.schedule.copy_mon') }}</button>
+      </div>
+
+      <div class="legend">
+        <span><span class="legend-swatch swatch-open"></span>{{ t('dash.schedule.legend_open') }}</span>
+        <span><span class="legend-swatch swatch-closed"></span>{{ t('dash.schedule.legend_closed') }}</span>
+      </div>
+
+      <div class="grid-scroll">
+        <table class="sched-table" role="grid" aria-label="{{ t('dash.schedule.grid_section') }}">
+          <thead>
+            <tr>
+              <th class="day-col"></th>
+              {% for hour in range(24) %}
+              <th colspan="2">{{ '%02d' % hour }}</th>
+              {% endfor %}
+            </tr>
+          </thead>
+          <tbody>
+            {% for day_idx in range(7) %}
+            <tr>
+              <th class="day-col" scope="row">{{ t('dash.day.' ~ day_idx) }}</th>
+              {% for slot_idx in range(48) %}
+              {% set is_open = grid[day_idx][slot_idx] %}
+              <td>
+                <button
+                  class="sched-cell"
+                  type="button"
+                  data-cell="{{ day_idx }}-{{ slot_idx }}"
+                  data-day="{{ day_idx }}"
+                  data-slot="{{ slot_idx }}"
+                  aria-pressed="{{ 'true' if is_open else 'false' }}"
+                  aria-label="{{ t('dash.day.' ~ day_idx) }} {{ '%02d:%02d' % (slot_idx // 2, (slot_idx % 2) * 30) }}"
+                ></button>
+              </td>
+              {% endfor %}
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+
+      <p class="transparency-note">{{ t('dash.confirm.visible_to_child') }}</p>
+      <div class="actions-row">
+        <button class="btn btn-primary" type="submit">{{ t('dash.schedule.save') }}</button>
+      </div>
+    </section>
+  </form>
+</div>

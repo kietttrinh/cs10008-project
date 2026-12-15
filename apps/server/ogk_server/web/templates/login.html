@@ -1,1 +1,40 @@
-{# login.html — Owner: SV-UI. All strings via t('key'); data from web/viewmodels.py. TODO: T-020/T-043/T-072 #}
+{# login.html — Owner: SV-UI · Task: T-025. Parent login view (LoginVM). #}
+{% extends 'base.html' %}
+{% block title %}{{ t('dash.login.title') }} · {{ t('app.name') }}{% endblock %}
+{% block content %}
+<section class="card auth-wrap">
+  <h1>{{ t('dash.login.title') }}</h1>
+  <p class="muted">{{ t('dash.login.subtitle') }}</p>
+
+  {% if vm.locked_until %}
+  <div class="toast toast-warning" role="alert">
+    {{ t('dash.login.locked', until=vm.locked_until) }}
+  </div>
+  {% endif %}
+
+  {% if error_key %}
+  <div class="toast toast-error" role="alert">
+    {{ t(error_key) }}
+  </div>
+  {% endif %}
+
+  <form method="post" action="/web/demo/login?lang={{ lang }}" hx-post="/web/demo/login?lang={{ lang }}" hx-headers='{"X-CSRF-Token": "{{ csrf_token }}"}'>
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <div class="field">
+      <label for="login-email">{{ t('dash.login.email') }}</label>
+      <input id="login-email" name="email" type="email" autocomplete="username" required maxlength="254">
+    </div>
+    <div class="field">
+      <label for="login-password">{{ t('dash.login.auth_field') }}</label>
+      <input id="login-password" name="password" type="password" autocomplete="current-password" required maxlength="128">
+    </div>
+    {% if vm.require_totp %}
+    <div class="field">
+      <label for="login-totp">{{ t('dash.login.totp') }}</label>
+      <input id="login-totp" name="totp_code" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required>
+    </div>
+    {% endif %}
+    <button class="btn btn-primary btn-full" type="submit">{{ t('dash.login.submit') }}</button>
+  </form>
+</section>
+{% endblock %}
