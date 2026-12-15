@@ -1266,6 +1266,7 @@ name = "ogk-agent"
 version = "0.1.0"
 source = { editable = "apps/agent" }
 dependencies = [
+    { name = "cryptography" },
     { name = "dnslib" },
     { name = "httpx", extra = ["http2"] },
     { name = "ogk-core" },
@@ -1286,6 +1287,7 @@ tray = [
 
 [package.metadata]
 requires-dist = [
+    { name = "cryptography", specifier = ">=43" },
     { name = "dnslib", specifier = ">=0.9.24" },
     { name = "httpx", extras = ["http2"], specifier = ">=0.27" },
     { name = "ogk-core", editable = "packages/ogk_core" },
