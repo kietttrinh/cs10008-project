@@ -90,6 +90,8 @@ The checker prints `PASS`, `FAIL` or `INCONCLUSIVE` and exits with 0, 1 or 2. `I
 
 L2 (DNS leaving for the upstream) and L3 (SafeSearch) share one recording of two adapters, so that L2 proves the upstream capture works for L3.
 
+> **Clear-text upstream only.** These two labs read the upstream question in clear text on UDP/53, so `dot_mode` in the demo's `$env:LOCALAPPDATA\OGK-demo\OGK\config.toml` must be `off` (the default, also when the line is missing). With DNS-over-TLS on (T-064), the upstream hop is TLS on port 853, no question is readable, and the checker reports L2 and L3 as inconclusive. The DoT capture has its own steps in `docs/guides/WINDOWS_TESTING.md` (T-064 section).
+
 1. **Cold start.** Stop the demo (Ctrl+C), start it again with the same command as in section 1, so the proxy cache is empty, and wait for the agent lines. (`<DNS>` is the address you noted in section 0; while the demo runs, `Get-DnsClientServerAddress` only shows `127.0.0.1`.)
 2. **Window A** (loopback) and **Window B** (the physical adapter), both 60 seconds, started before the traffic:
 
