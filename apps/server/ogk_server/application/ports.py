@@ -35,10 +35,11 @@ class VersionTaken(Exception):
 class Actor:
     """Who performs an action, decided once by authentication and never widened afterwards.
 
-    ``parent``/``admin``: a dashboard account (``id``) that may carry the ``display`` name the child
-    sees as "rule set by" (NT4; T-050 fills it from the decrypted account name). ``child-view``:
-    read-only view of one child, derived from a device access token (``child_id``). ``system``: an
-    automatic job (no id).
+    ``parent``: a dashboard account (``id``) that may carry the ``display`` name the child sees as
+    "rule set by" (NT4; T-050 fills it from the decrypted account name). ``admin``: kept only until
+    T-050 removes it (spec T-085 §3.10 item 2: no admin account); it never has a display name.
+    ``child-view``: read-only view of one child, derived from a device access token (``child_id``).
+    ``system``: an automatic job (no id).
     """
 
     role: ActorRole
@@ -50,16 +51,16 @@ class Actor:
         has_account = self.role in ("parent", "admin")
         if has_account != (self.id is not None) or (self.role == "child-view") != (self.child_id is not None):
             raise ValueError(f"incoherent actor for role {self.role!r}")
-        if self.display is not None and not has_account:
-            raise ValueError(f"incoherent actor for role {self.role!r}: only an account has a display name")
+        if self.display is not None and self.role != "parent":
+            raise ValueError(f"incoherent actor for role {self.role!r}: only a parent has a display name")
 
     @classmethod
     def parent(cls, account_id: uuid.UUID, display: str | None = None) -> Actor:
         return cls(role="parent", id=account_id, display=display)
 
     @classmethod
-    def admin(cls, account_id: uuid.UUID, display: str | None = None) -> Actor:
-        return cls(role="admin", id=account_id, display=display)
+    def admin(cls, account_id: uuid.UUID) -> Actor:
+        return cls(role="admin", id=account_id)
 
     @classmethod
     def child_view(cls, child_id: uuid.UUID) -> Actor:
@@ -122,7 +123,7 @@ class NewPolicy:
     kid: str
     issued_at: datetime  # whole seconds, equal to body["issued_at"]
     expires_at: datetime
-    created_by: uuid.UUID  # the parent (or admin) who published it
+    created_by: uuid.UUID  # the parent who published it
 
 
 @dataclass(frozen=True)
