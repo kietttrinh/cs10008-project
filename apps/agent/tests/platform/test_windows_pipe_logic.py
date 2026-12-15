@@ -178,6 +178,7 @@ async def test_nt1_bridge_over_the_windows_server_opens_and_closes_the_gate(
         server=WindowsPipeServer(api),
         sessions=FakeSessionInfo(active=1),
         status=lambda: {},
+        today=lambda: [],
         send_lock_now=True,
         timings=BridgeTimings(hello_sec=60.0, tick_sec=3600.0),
     )

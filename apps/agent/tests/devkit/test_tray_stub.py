@@ -156,7 +156,10 @@ def test_nt1_stub_allow_any_server_flag_prints_warning_and_passes_option(capsys:
     rig = Rig()
     seen: dict[str, object] = {}
 
-    def build(max_locks: int, send_unlock: bool, *, allow_any_server: bool = False) -> tray_stub.TrayStub:
+    def build(
+        max_locks: int, send_unlock: bool, *, allow_any_server: bool = False, ask_today: bool = False
+    ) -> tray_stub.TrayStub:
+        assert not ask_today
         seen.update({"max_locks": max_locks, "send_unlock": send_unlock, "allow_any_server": allow_any_server})
         return rig.stub
 
@@ -207,3 +210,57 @@ async def test_nt1_squatter_holds_a_free_name_and_releases_it() -> None:
     assert await pipe_squat.squat(server, output=lambda _line: None, hold=hold) == 0
     assert held == [True]
     assert not server.running
+
+
+def test_nt5_stub_asks_for_today_on_connect_and_every_thirty_seconds() -> None:
+    client = FakePipeClient()
+    stub = tray_stub.TrayStub(
+        client,
+        FakeLocker(),
+        FakeForegroundReader("game.exe"),
+        session_id=3,
+        output=lambda _line: None,
+        ask_today=True,
+    )
+    assert stub.step(100.0)
+    assert client.sent_messages()[0] == ipc.Hello(session_id=3, tray_version="stub")
+    query = ipc.QueryView(view="today")
+    assert client.sent_messages().count(query) == 1
+    assert stub.step(129.9)
+    assert client.sent_messages().count(query) == 1
+    assert stub.step(130.0)
+    assert client.sent_messages().count(query) == 2
+    stub.close()
+    assert stub.step(131.0)
+    assert client.sent_messages().count(query) == 3
+
+
+def test_nt2_stub_prints_today_counts_and_seconds_without_program_names() -> None:
+    rig = Rig()
+    rig.receive(
+        ipc.TodayReport(
+            items=[
+                ipc.TodayItem(subject="private.exe", category="games", seconds=7),
+                ipc.TodayItem(subject="other.exe", category="", seconds=8),
+            ]
+        )
+    )
+    assert rig.stub.step(100.0)
+    assert rig.lines == ["tray_stub: connected", "tray_stub: received=today items=2 seconds=15"]
+    assert ipc.QueryView(view="today") not in rig.client.sent_messages()
+
+
+def test_nt5_stub_ask_today_flag_reaches_the_factory() -> None:
+    rig = Rig()
+    seen: list[bool] = []
+
+    def build(_max_locks: int, _send_unlock: bool, *, allow_any_server: bool, ask_today: bool) -> tray_stub.TrayStub:
+        assert not allow_any_server
+        seen.append(ask_today)
+        return rig.stub
+
+    def interrupt(_seconds: float) -> None:
+        raise KeyboardInterrupt
+
+    assert tray_stub.main(["--ask-today"], platform="win32", build_stub=build, sleep=interrupt) == 0
+    assert seen == [True]
