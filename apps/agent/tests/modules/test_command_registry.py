@@ -1,6 +1,6 @@
-"""CommandRegistry: purge clears the outbox directly; every other kind goes to the agent bus.
+"""CommandRegistry calls the local purge directly so a failure can reach the caller.
 
-Owner: SV-Client · Task: T-045
+Owner: SV-Client · Task: T-090
 """
 
 from __future__ import annotations
@@ -76,9 +76,14 @@ async def test_f3_4_purge_calls_the_clearer_and_publishes_nothing() -> None:
     bus = EventBus()
     received = _collector(bus)
     cleared: list[str] = []
-    registry = bus_registry(bus, clear_outbox=lambda: cleared.append("outbox"))
+
+    def clear_local_data() -> None:
+        cleared.append("outbox")
+        cleared.append("ledger")
+
+    registry = bus_registry(bus, clear_outbox=clear_local_data)
     await registry.execute(CMD, "purge", CommandArgs())
-    assert (cleared, received) == (["outbox"], [])
+    assert (cleared, received) == (["outbox", "ledger"], [])
 
 
 def test_f3_4_registry_cannot_be_built_without_an_outbox_clearer() -> None:

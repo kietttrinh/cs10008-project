@@ -318,3 +318,36 @@ def test_f5_provision_resolves_relative_ca_path(tmp_path: Path, monkeypatch: pyt
     )
     config = tomllib.loads(result.config_path.read_text(encoding="utf-8"))
     assert config["ca_file"] == str(tmp_path / bundle.ca_pem)
+
+
+def test_windows_provision_cli_stores_token_through_dpapi(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from devkit import provision
+    from ogk_agent.platform.windows import secrets
+
+    bundle = generate_dev_ca(tmp_path / "ca")
+    data_dir = tmp_path / "agent"
+    fake = FakeSecretStore()
+
+    def store(folder: Path) -> FakeSecretStore:
+        assert folder == data_dir / "secrets"
+        return fake
+
+    monkeypatch.setattr(secrets, "DpapiSecretStore", store)
+    assert (
+        provision.main(
+            [
+                "--data-dir",
+                str(data_dir),
+                "--state",
+                str(tmp_path / "state.json"),
+                "--ca-file",
+                str(bundle.ca_pem),
+                "--pin-file",
+                str(bundle.pin_txt),
+            ],
+            platform="win32",
+        )
+        == 0
+    )
+    assert fake.load("refresh_token")
+    assert not (data_dir / "secrets" / "refresh_token").exists()

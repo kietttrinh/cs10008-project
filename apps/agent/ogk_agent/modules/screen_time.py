@@ -1,6 +1,6 @@
 """Count active console time and turn policy limits into tray events.
 
-Owner: SV-Client · Task: T-021, T-024
+Owner: SV-Client · Task: T-021, T-024, T-090
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from ogk_core.domain.day_rule import DayInputs, should_reset
 from ogk_core.domain.offline import NORMAL_RULES, EffectiveRules, night_schedule
 from ogk_core.domain.policy import Policy
 from ogk_core.domain.screen_time import MeterOutput, Phase, UsageMeter
+from ogk_core.domain.today_usage import TodayUsage, UsageRow
 
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
 from ogk_agent.modules.screen_time_overrides import ParentOverrides
@@ -102,6 +103,7 @@ class ScreenTimeMeter(Module):
         self._gate_closed_since: float | None = None
         self._input: tuple[float, int] | None = None
         self._category: str | None = None
+        self._subject: str | None = None  # exe file name of the last foreground app, for the display-only ledger
         self._init_accounting()
         self._subscribe()
 
@@ -116,6 +118,9 @@ class ScreenTimeMeter(Module):
         self._awaiting_restore_quota = False
         self._meter = UsageMeter(self.ctx.trusted_time, _NO_QUOTA, today=lambda: self._day)
         self._budgets = CategoryBudgets()
+        self._usage = TodayUsage()  # display-only: no decision, status file or log ever reads it
+        self._loaded_corrupt = False  # True: `used` is a "quota spent" marker, not real use
+        self._restored = False  # True once `_restore` has loaded the state file
         self._mono_since_reset = 0.0
         self._last_mono = self._last_save = self._last_status = self.ctx.clock.monotonic()
         self._extra_minutes = 0
@@ -156,6 +161,7 @@ class ScreenTimeMeter(Module):
         self._session_locked = self._suspended = False
         self._input = None
         self._category = None
+        self._subject = None
         self._last_mono = self._last_save = self._last_status = self.ctx.clock.monotonic()
         self._last_lock = None
         self._grace_sent = False
@@ -187,6 +193,14 @@ class ScreenTimeMeter(Module):
         limits = self._policy.budgets if self._policy is not None else dict.fromkeys(used)
         self._budgets = CategoryBudgets(limits)
         self._budgets.restore(used)
+        self._restore_usage(state, loaded.corrupt)
+        self._restored = True
+
+    def _restore_usage(self, state: AgentState | None, corrupt: bool) -> None:
+        """Load the per-program ledger of the saved day; a corrupt or missing file gives an empty one."""
+        self._loaded_corrupt = corrupt
+        # Like the budgets, the ledger belongs to the saved accounting day; the first confirmed day change resets both.
+        self._usage.restore(state.usage_by_subject if state is not None else {})
 
     def _restore_progress(self, state: AgentState | None, corrupt: bool) -> None:
         """Restore today's allowance and warnings before deciding whether its quota is spent."""
@@ -305,6 +319,8 @@ class ScreenTimeMeter(Module):
         self._clear_daily_events()
         self._meter.quota = self._quota_for_day()
         self._budgets.reset()
+        self._usage.reset()  # same tick as the budgets, so the two can never disagree about the day
+        self._loaded_corrupt = False  # the new day starts from a real zero, so the total is known again
         self._overrides.reset_day()
         self._lock_revision += 1
         return True
@@ -355,6 +371,11 @@ class ScreenTimeMeter(Module):
 
     async def _charge_budget(self, delta: float, reset: bool) -> None:
         category = self._category
+        # Same delta and same category as the budget, taken before the first await, so the two cannot drift.
+        try:
+            self._usage.charge(self._subject, category, delta)
+        except Exception:  # display-only: a ledger bug must never stop the budget charge below
+            log.warning("usage_ledger_charge_failed")
         crossed = self._policy is not None and category is not None and self._budgets.charge(category, delta)
         if reset:
             await self.bus.publish(BudgetsChanged(frozenset()))
@@ -476,6 +497,10 @@ class ScreenTimeMeter(Module):
                 log.warning("status_write_failed")
 
     def _save(self) -> None:
+        self._try_save()
+
+    def _try_save(self) -> bool:
+        """Write the state file and say whether it worked; a failure is logged as a code and never raised."""
         self._last_save = self.ctx.clock.monotonic()
         try:
             self._store.save(
@@ -490,10 +515,13 @@ class ScreenTimeMeter(Module):
                     extra_minutes_today=self._extra_minutes,
                     parent_lock_by=self._overrides.lock_by,
                     schedule_override_sec=int(self._overrides.schedule_sec),
+                    usage_by_subject=self._usage.snapshot(),
                 )
             )
         except Exception:
             log.warning("state_save_failed")
+            return False
+        return True
 
     def _budgets_for_save(self) -> dict[str, int]:
         """Put policy counters first so the store's entry limit keeps them across restarts."""
@@ -502,6 +530,41 @@ class ScreenTimeMeter(Module):
             return used
         configured = self._policy.budgets
         return {category: used[category] for category in sorted(used, key=lambda category: category not in configured)}
+
+    def budget_usage(self) -> dict[str, int]:
+        """Return the number of seconds counted today for each budget."""
+        return self._budgets.snapshot()
+
+    def today_rows(self) -> list[UsageRow]:
+        """Return today's per-program rows for the tray's "what I used today" tab (display only).
+
+        A pure read: no await, no side effect. Limited categories (those with a finite budget) add up to
+        exactly the budget counter the child already sees; the rest adds up to the meter total. When the
+        state file was unreadable the total is unknown (`used` is a marker), so no residual row is added.
+        """
+        limited: dict[str, int] = {}
+        if self._policy is not None:
+            limited = {
+                c: self._budgets.used_sec(c) for c in self._policy.budgets if self._budgets.left_sec(c) is not None
+            }
+        used = int(self._meter.used)
+        # A corrupt start sets `used` to a full day. The first save writes it as an ordinary number, so after
+        # a second restart only the value itself shows that it is the "quota spent" marker, not real use.
+        total = None if self._loaded_corrupt or used >= _MAX_DAILY_SECONDS else used
+        return self._usage.rows(limited, total)
+
+    def clear_usage(self) -> None:
+        """Forget the per-program ledger (purge) but keep `used_today_sec` and the budgets.
+
+        Clearing history must not grant free time. The cleared ledger is saved at once, and if that save
+        fails this raises, so the signed purge command is not acknowledged while the old ledger is on disk.
+        """
+        if not self._restored:
+            # Default counters would overwrite the real ones on disk and hand out free time.
+            raise OSError("ledger_not_restored")
+        self._usage.clear()
+        if not self._try_save():
+            raise OSError("ledger_save_failed")
 
     def snapshot(self) -> dict[str, object]:
         """Return only the operational fields accepted by the status writer."""
@@ -602,6 +665,7 @@ class ScreenTimeMeter(Module):
 
     async def _on_foreground(self, event: ForegroundChanged) -> None:
         self._category = event.category if _CATEGORY_CODE.fullmatch(event.category) else None
+        self._subject = event.exe_name
 
     async def _on_command(self, event: CommandReceived) -> None:
         if self._policy is None:
