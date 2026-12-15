@@ -135,8 +135,10 @@ class TrayApp(QObject):
         if effect.blocked is not None:
             self.blocked_window.open_decision(effect.blocked)
         if effect.grace is not None:
+            self.blocked_window.dismiss()
             self.grace_window.start(effect.grace)
         if effect.close_grace:
+            self.blocked_window.dismiss()
             self.grace_window.dismiss()
 
     def show(self) -> None:

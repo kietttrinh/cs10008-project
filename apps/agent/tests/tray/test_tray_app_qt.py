@@ -450,3 +450,63 @@ def test_f1_4_grace_window_drag_moves_position(qapp, tmp_path):
     assert win.pos().x() == start_pos.x() - 50
     assert win.pos().y() == start_pos.y() - 40
     win.dismiss()
+
+
+def test_nt4_blocked_window_dismissed_on_grace_and_lock(qapp, tmp_path):
+    _tr, _prefs, app = _make(tmp_path, "en")
+    domain_decision = ipc.DecisionView(
+        kind="domain",
+        subject="example-game.test",
+        category="games",
+        reason_code="category_blocked",
+        set_by="Mom",
+    )
+    quota_decision = ipc.DecisionView(
+        kind="quota",
+        subject="",
+        category="",
+        reason_code="quota_exhausted",
+        set_by="Mom",
+    )
+
+    # 1) Open BlockedWindow, then GraceStart arrives -> BlockedWindow must dismiss.
+    app.handle(ipc.ShowBlocked(decision=domain_decision))
+    assert app.blocked_window.isVisible()
+    app.handle(ipc.GraceStart(seconds=60, decision=quota_decision))
+    assert not app.blocked_window.isVisible()
+    assert app.grace_window.isVisible()
+    app.grace_window.dismiss()
+
+    # 2) Return to ACTIVE, open another BlockedWindow, then LockNow arrives -> must dismiss.
+    app.handle(ipc.StatusUpdate(phase="ACTIVE", remaining_sec=600, quota_sec=3600))
+    app.handle(
+        ipc.ShowBlocked(
+            decision=ipc.DecisionView(
+                kind="app",
+                subject="minecraft.exe",
+                category="games",
+                reason_code="app_blocked",
+                set_by="Mom",
+            )
+        )
+    )
+    assert app.blocked_window.isVisible()
+    app.handle(ipc.LockNow(decision=quota_decision))
+    assert not app.blocked_window.isVisible()
+
+    # 3) Return to ACTIVE, open another BlockedWindow, then ShowLockScreen arrives -> must dismiss.
+    app.handle(ipc.StatusUpdate(phase="ACTIVE", remaining_sec=600, quota_sec=3600))
+    app.handle(
+        ipc.ShowBlocked(
+            decision=ipc.DecisionView(
+                kind="domain",
+                subject="other-game.test",
+                category="games",
+                reason_code="category_blocked",
+                set_by="Mom",
+            )
+        )
+    )
+    assert app.blocked_window.isVisible()
+    app.handle(ipc.ShowLockScreen(generation=1, decision=quota_decision))
+    assert not app.blocked_window.isVisible()
