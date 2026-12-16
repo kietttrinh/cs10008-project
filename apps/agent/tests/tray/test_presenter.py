@@ -79,10 +79,8 @@ def test_f6_6_no_missing_keys():
 
 
 def test_other_messages_have_no_effect_yet():
-    d = ipc.DecisionView(
-        kind="domain", subject="example-game.test", reason_code="category_blocked", category="games", set_by="Me"
-    )
-    assert TrayPresenter(Translator()).handle(ipc.ShowBlocked(decision=d)) is None
+    msg = ipc.RequestUpdate(request_id="r1", status="approved", minutes=15)
+    assert TrayPresenter(Translator()).handle(msg) is None
 
 
 def test_nt1_popup_snapshot_before_and_after_status():

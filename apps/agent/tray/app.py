@@ -16,6 +16,8 @@ from PySide6.QtWidgets import QApplication, QMenu, QStyle, QSystemTrayIcon
 from tray.popup import TrayPopup
 from tray.prefs import PrefsStore
 from tray.presenter import TrayPresenter
+from tray.windows.blocked_presenter import BlockedPresenter
+from tray.windows.blocked_window import BlockedWindow
 from tray.windows.grace_presenter import GracePresenter
 from tray.windows.grace_window import GraceWindow
 from tray.windows.request_dialog import RequestDialog
@@ -40,7 +42,7 @@ class TrayApp(QObject):
     """Thin Qt adapter: displays presenter output and emits signals; never decides. Owner: SV-UI · Task: T-016"""
 
     open_view = Signal(str)
-    child_request = Signal(str)
+    child_request = Signal(str, str)
     child_request_submitted = Signal(object)
 
     def __init__(
@@ -62,6 +64,8 @@ class TrayApp(QObject):
             on_switch_lang=self.switch,
             app_icon=tray_icon,
         )
+        self.blocked_window = BlockedWindow(BlockedPresenter(tr))
+        self.blocked_window.wrong_block_clicked.connect(lambda subj: self.open_request("wrong_block", subj))
         self.grace_window = GraceWindow(GracePresenter(tr))
         self.grace_window.more_time_clicked.connect(lambda: self.open_request("more_time"))
         self.request_dialog = RequestDialog(RequestPresenter(tr))
@@ -94,12 +98,12 @@ class TrayApp(QObject):
         if name == "more_time" or name == "wrong_block":
             self.open_request(name)
         else:
-            self.child_request.emit(name)
+            self.child_request.emit(name, "")
 
     def open_request(self, kind: RequestKind, subject: str = "") -> None:
-        """Open RequestDialog for the child and emit legacy child_request signal."""
+        """Open RequestDialog for the child and emit child_request(kind, subject)."""
         self.request_dialog.open_request(kind, subject)
-        self.child_request.emit(kind)
+        self.child_request.emit(kind, subject)
 
     def _on_menu_view(self, name: str) -> None:
         if name == "today":
@@ -123,6 +127,7 @@ class TrayApp(QObject):
             act.setChecked(code == self.tr.locale)
         self.icon.setToolTip(self.presenter.tooltip())
         self.popup.refresh(self.presenter.popup_snapshot())
+        self.blocked_window.retranslate()
         self.popup.refresh_today(self.today_presenter.snapshot())
         self.grace_window.retranslate()
         self.request_dialog.retranslate()
@@ -144,9 +149,13 @@ class TrayApp(QObject):
         self.popup.refresh(self.presenter.popup_snapshot())
         if effect.toast is not None:
             self.icon.showMessage(*effect.toast, self.icon.icon())
+        if effect.blocked is not None:
+            self.blocked_window.open_decision(effect.blocked)
         if effect.grace is not None:
+            self.blocked_window.dismiss()
             self.grace_window.start(effect.grace)
         if effect.close_grace:
+            self.blocked_window.dismiss()
             self.grace_window.dismiss()
         if effect.request_update is not None:
             self.request_dialog.show_update(effect.request_update)

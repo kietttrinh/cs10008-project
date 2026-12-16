@@ -47,10 +47,11 @@ SEGMENT_META: tuple[tuple[str, str, str, str], ...] = (
 
 @dataclass(frozen=True)
 class TrayEffect:
-    """What the Qt layer must show. Owner: SV-UI · Task: T-016, T-023, T-049"""
+    """What the Qt layer must show. Owner: SV-UI · Task: T-016, T-023, T-035, T-049"""
 
     tooltip: str | None = None
     toast: tuple[str, str] | None = None
+    blocked: ipc.ShowBlocked | None = None
     grace: ipc.GraceStart | None = None
     close_grace: bool = False
     request_update: ipc.RequestUpdate | None = None
@@ -115,6 +116,10 @@ class TrayPresenter:
             return self._on_today(msg)
         if isinstance(msg, ipc.Warn):
             return TrayEffect(toast=(self.tr.t("app.name"), self.tr.t("warn.minutes_left", count=msg.minutes_left)))
+        if isinstance(msg, ipc.ShowBlocked):
+            if self.phase in ("GRACE", "LOCKED"):
+                return None
+            return TrayEffect(blocked=msg)
         if isinstance(msg, ipc.GraceStart):
             self.phase = "GRACE"
             return TrayEffect(grace=msg)
@@ -131,7 +136,7 @@ class TrayPresenter:
         if isinstance(msg, ipc.RequestUpdate):
             toast = (self.tr.t("app.name"), format_update_message(self.tr, msg)) if msg.status != "pending" else None
             return TrayEffect(toast=toast, request_update=msg)
-        return None  # ShowBlocked: window comes in T-035
+        return None
 
     def _on_status(self, msg: ipc.StatusUpdate) -> TrayEffect:
         was_grace = self.phase == "GRACE"

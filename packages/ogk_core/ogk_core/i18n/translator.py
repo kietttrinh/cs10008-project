@@ -117,10 +117,16 @@ def negotiate(accept_language: str | None, user_pref: str | None = None) -> str:
 def render_decision(tr: Translator, d: dict[str, Any]) -> tuple[str, str]:
     """A block decision travels on the wire as CODES + parameters (not a translated sentence).
     The display side (tray/dashboard) translates it into the current viewer's language."""
-    category = tr.t(f"category.{d['category']}")
+    category = tr.t(f"category.{d['category']}") if d.get("category") else ""
     title = tr.t(f"blocked.{d['kind']}.title", subject=d["subject"])
+    if d["reason_code"] == "schedule_closed" and not d.get("set_by"):
+        reason_key = "reason.schedule_closed_anon"
+    elif d["reason_code"] == "budget_exhausted" and d.get("minutes") is None:
+        reason_key = "reason.budget_exhausted_no_minutes"
+    else:
+        reason_key = f"reason.{d['reason_code']}"
     body = tr.t(
-        f"reason.{d['reason_code']}",
+        reason_key,
         category=category,
         set_by=d["set_by"],
         minutes=d.get("minutes", 0),
