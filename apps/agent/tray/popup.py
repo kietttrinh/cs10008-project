@@ -387,6 +387,11 @@ class TrayPopup(QWidget):
 
     def refresh_changes(self, snap: ChangesSnapshot) -> None:
         self.changes_view.refresh(snap)
+        if self.stack.currentWidget() is self.changes_view:
+            self.stack.updateGeometry()
+            self.adjustSize()
+            if self.isVisible() and self._last_icon_rect is not None:
+                self._place_near(self._last_icon_rect)
 
     def refresh(self, snap: PopupSnapshot) -> None:
         self.title_label.setText(snap.app_name if self._app_icon is not None else f"🛡️ {snap.app_name}")

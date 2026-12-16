@@ -94,36 +94,79 @@
   "today.used_and_left": "{used} min · {left} min left",
   "today.note.great_study": "Great job!",
   "changes.empty": "No rule changes recorded yet.",
+  "changes.local_note": "Copy kept on this PC (newest 100).",
   "changes.actor.system": "System",
   "changes.group.title": {
-    "one": "Updated {count} rule",
-    "other": "Updated {count} rules"
+    "one": "{count} change",
+    "other": "{count} changes"
   },
   "changes.detail.actor": "Changed by: {actor}",
   "changes.detail.time": "Time: {time}",
-  "changes.detail.target": "Target: {target}",
-  "changes.detail.schedule_slots": "Schedule details: {opened} opened, {closed} closed (30-min slots)",
+  "changes.detail.target": "Applies to: {target}",
+  "changes.detail.schedule_slots": "Schedule details: {opened} opened, {closed} closed",
+  "changes.detail.merged": "Summary of several changes (version {from_ver} → {to_ver}).",
+  "changes.detail.merged_generic": "Summary of several changes.",
+  "changes.detail.actor_assumed": "Actor name assumed from the latest change.",
   "changes.detail.toggle_show": "View details",
   "changes.detail.toggle_hide": "Hide details",
-  "changes.day_type.weekday": "weekdays",
-  "changes.day_type.weekend": "weekends",
+  "changes.day_type.weekday": "weekday",
+  "changes.day_type.weekend": "weekend",
+  "changes.day.0": "Monday",
+  "changes.day.1": "Tuesday",
+  "changes.day.2": "Wednesday",
+  "changes.day.3": "Thursday",
+  "changes.day.4": "Friday",
+  "changes.day.5": "Saturday",
+  "changes.day.6": "Sunday",
   "changes.safesearch.strict": "strict",
   "changes.safesearch.moderate": "moderate",
   "changes.safesearch.off": "off",
   "changes.action.first_applied": "Initial rules were applied.",
   "changes.action.quota_updated": "Updated {day_type} limit: {from_min} → {to_min} min.",
   "changes.action.schedule_updated": "Updated the daily schedule.",
+  "changes.action.schedule_day": "Updated {day}'s schedule.",
   "changes.action.budget_updated": "Updated {category} budget: {from_min} → {to_min} min.",
   "changes.action.budget_set": "Set {category} budget to {to_min} min.",
   "changes.action.budget_removed": "Removed the {category} budget.",
+  "changes.action.budget_updated_many": {
+    "one": "Updated budget for {count} category.",
+    "other": "Updated budgets for {count} categories."
+  },
   "changes.action.domain_blocked": "Blocked {target}.",
+  "changes.action.domain_blocked_many": {
+    "one": "Blocked {count} site.",
+    "other": "Blocked {count} sites."
+  },
   "changes.action.domain_unblocked": "Unblocked {target}.",
+  "changes.action.domain_unblocked_many": {
+    "one": "Unblocked {count} site.",
+    "other": "Unblocked {count} sites."
+  },
   "changes.action.app_blocked": "Blocked app {target}.",
+  "changes.action.app_blocked_many": {
+    "one": "Blocked {count} app.",
+    "other": "Blocked {count} apps."
+  },
   "changes.action.app_unblocked": "Unblocked app {target}.",
+  "changes.action.app_unblocked_many": {
+    "one": "Unblocked {count} app.",
+    "other": "Unblocked {count} apps."
+  },
   "changes.action.category_blocked": "Blocked {category}.",
+  "changes.action.category_blocked_many": {
+    "one": "Blocked {count} category.",
+    "other": "Blocked {count} categories."
+  },
   "changes.action.category_unblocked": "Unblocked {category}.",
+  "changes.action.category_unblocked_many": {
+    "one": "Unblocked {count} category.",
+    "other": "Unblocked {count} categories."
+  },
   "changes.action.safesearch_updated": "Changed SafeSearch: {from_level} → {to_level}.",
-  "changes.action.add_minutes": "Added {minutes} extra minutes.",
+  "changes.action.add_minutes": {
+    "one": "Added {count} extra minute.",
+    "other": "Added {count} extra minutes."
+  },
   "changes.action.lock": "Locked the computer.",
   "changes.action.unlock": "Unlocked the computer.",
   "changes.action.unknown": "Updated a rule.",

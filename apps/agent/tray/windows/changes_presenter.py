@@ -6,29 +6,22 @@ Owner: SV-UI · Task: T-077
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, tzinfo
+from datetime import UTC, datetime, tzinfo
 from typing import TypeGuard
 
 from ogk_core.i18n.translator import Translator
 from ogk_core.protocol import ipc
 
-_TIME_FORMAT = "dd/MM/yyyy HH:mm"
+_TIME_FORMAT = "yyyy-MM-dd HH:mm"
+_MAX_TARGET_DISPLAY = 60
 
 
 def _is_int(value: object) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _format_tz_label(dt: datetime) -> str:
-    offset = dt.utcoffset()
-    if offset is None:
-        return "UTC"
-    total_minutes = int(offset.total_seconds() // 60)
-    if total_minutes == 0:
-        return "UTC"
-    sign = "+" if total_minutes > 0 else "-"
-    hours, minutes = divmod(abs(total_minutes), 60)
-    return f"UTC{sign}{hours}" if minutes == 0 else f"UTC{sign}{hours}:{minutes:02d}"
+def _elide(text: str, max_len: int = _MAX_TARGET_DISPLAY) -> str:
+    return text if len(text) <= max_len else f"{text[: max_len - 1]}…"
 
 
 _KNOWN_CATEGORIES = frozenset({"education", "entertainment", "social", "games", "adult", "uncategorized"})
@@ -54,16 +47,15 @@ _ACTION_ICONS: dict[str, str] = {
 
 _SIMPLE_ACTIONS: dict[str, str] = {
     "policy.first_applied": "changes.action.first_applied",
-    "policy.schedule_updated": "changes.action.schedule_updated",
     "command.lock": "changes.action.lock",
     "command.unlock": "changes.action.unlock",
 }
 
-_TARGET_ACTIONS: dict[str, str] = {
-    "policy.domain_blocked": "changes.action.domain_blocked",
-    "policy.domain_unblocked": "changes.action.domain_unblocked",
-    "policy.app_blocked": "changes.action.app_blocked",
-    "policy.app_unblocked": "changes.action.app_unblocked",
+_TARGET_ACTIONS: dict[str, tuple[str, str]] = {
+    "policy.domain_blocked": ("changes.action.domain_blocked", "changes.action.domain_blocked_many"),
+    "policy.domain_unblocked": ("changes.action.domain_unblocked", "changes.action.domain_unblocked_many"),
+    "policy.app_blocked": ("changes.action.app_blocked", "changes.action.app_blocked_many"),
+    "policy.app_unblocked": ("changes.action.app_unblocked", "changes.action.app_unblocked_many"),
 }
 
 
@@ -80,7 +72,7 @@ class ChangeRow:
 
 @dataclass(frozen=True)
 class ChangeGroup:
-    """One or more changes sharing the same (ts, actor_display) batch. Owner: SV-UI · Task: T-077"""
+    """Adjacent changes sharing the same (ts, actor_display) batch. Owner: SV-UI · Task: T-077"""
 
     group_key: str
     icon_glyph: str
@@ -97,6 +89,7 @@ class ChangesSnapshot:
 
     title: str
     back_label: str
+    local_note: str
     empty_text: str
     expand_label: str
     collapse_label: str
@@ -111,17 +104,25 @@ class ChangesPresenter:
     def __init__(self, tr: Translator, *, display_tz: tzinfo | None = None) -> None:
         self.tr = tr
         self._display_tz = display_tz
+        self.loaded: bool = False
         self.items: tuple[ipc.AuditItemView, ...] = ()
 
     def update(self, msg: ipc.PolicyChanges) -> ChangesSnapshot:
         """Store latest PolicyChanges list and return refreshed snapshot."""
+        self.loaded = True
         self.items = tuple(msg.items)
         return self.snapshot()
+
+    def _to_local(self, ts: datetime) -> datetime:
+        try:
+            return ts.astimezone(self._display_tz)
+        except (OverflowError, OSError, ValueError):
+            return ts.astimezone(UTC)
 
     def _category_label(self, raw: object) -> str | None:
         if not isinstance(raw, str) or not raw:
             return None
-        return self.tr.t(f"category.{raw}") if raw in _KNOWN_CATEGORIES else raw
+        return self.tr.t(f"category.{raw}") if raw in _KNOWN_CATEGORIES else _elide(raw)
 
     def _format_quota(self, params: dict[str, str | int | bool | None]) -> str | None:
         day_type = params.get("day_type")
@@ -137,11 +138,22 @@ class ChangesPresenter:
             to_min=to_min,
         )
 
+    def _format_schedule(self, params: dict[str, str | int | bool | None]) -> str:
+        day = params.get("day")
+        if _is_int(day) and 0 <= day <= 6:
+            return self.tr.t("changes.action.schedule_day", day=self.tr.t(f"changes.day.{day}"))
+        return self.tr.t("changes.action.schedule_updated")
+
     def _format_budget(self, params: dict[str, str | int | bool | None]) -> str | None:
+        count = params.get("count")
+        if _is_int(count) and "category" not in params:
+            return self.tr.t("changes.action.budget_updated_many", count=count)
+        if "from_min" not in params or "to_min" not in params:
+            return None
         cat_label = self._category_label(params.get("category"))
         if cat_label is None:
             return None
-        from_min, to_min = params.get("from_min"), params.get("to_min")
+        from_min, to_min = params["from_min"], params["to_min"]
         if _is_int(from_min) and _is_int(to_min):
             return self.tr.t("changes.action.budget_updated", category=cat_label, from_min=from_min, to_min=to_min)
         if from_min is None and _is_int(to_min):
@@ -169,26 +181,23 @@ class ChangesPresenter:
         code = item.action_code
         if code in _SIMPLE_ACTIONS:
             return self.tr.t(_SIMPLE_ACTIONS[code])
+        if code == "policy.schedule_updated":
+            return self._format_schedule(item.params)
         if code in _TARGET_ACTIONS:
+            single_key, many_key = _TARGET_ACTIONS[code]
             if item.target:
-                return self.tr.t(_TARGET_ACTIONS[code], target=item.target)
+                return self.tr.t(single_key, target=_elide(item.target))
             count = item.params.get("count")
-            if _is_int(count):
-                return self.tr.t("changes.group.title", count=count)
-            return self.tr.t("changes.action.unknown")
+            return self.tr.t(many_key, count=count) if _is_int(count) else self.tr.t("changes.action.unknown")
         if code in ("policy.category_blocked", "policy.category_unblocked"):
+            blocked = code == "policy.category_blocked"
             cat_label = self._category_label(item.target)
             if cat_label:
-                key = (
-                    "changes.action.category_blocked"
-                    if code == "policy.category_blocked"
-                    else "changes.action.category_unblocked"
-                )
+                key = "changes.action.category_blocked" if blocked else "changes.action.category_unblocked"
                 return self.tr.t(key, category=cat_label)
             count = item.params.get("count")
-            if _is_int(count):
-                return self.tr.t("changes.group.title", count=count)
-            return self.tr.t("changes.action.unknown")
+            many_key = "changes.action.category_blocked_many" if blocked else "changes.action.category_unblocked_many"
+            return self.tr.t(many_key, count=count) if _is_int(count) else self.tr.t("changes.action.unknown")
         if code == "policy.quota_updated":
             return self._format_quota(item.params) or self.tr.t("changes.action.unknown")
         if code == "policy.budget_updated":
@@ -197,36 +206,47 @@ class ChangesPresenter:
             return self._format_safesearch(item.params) or self.tr.t("changes.action.unknown")
         minutes = item.params.get("minutes")
         if code == "command.add_minutes" and _is_int(minutes):
-            return self.tr.t("changes.action.add_minutes", minutes=minutes)
+            return self.tr.t("changes.action.add_minutes", count=minutes)
         return self.tr.t("changes.action.unknown")
 
     def _item_details(self, item: ipc.AuditItemView) -> tuple[str, ...]:
         lines: list[str] = []
-        if item.target:
+        if item.action_code in _ACTION_ICONS and item.target:
             target_text = (
-                self._category_label(item.target) or item.target
+                self._category_label(item.target) or _elide(item.target)
                 if item.action_code in ("policy.category_blocked", "policy.category_unblocked")
-                else item.target
+                else _elide(item.target)
             )
             lines.append(self.tr.t("changes.detail.target", target=target_text))
         if item.action_code == "policy.schedule_updated":
             opened, closed = item.params.get("slots_opened"), item.params.get("slots_closed")
             if _is_int(opened) and _is_int(closed):
                 lines.append(self.tr.t("changes.detail.schedule_slots", opened=opened, closed=closed))
+        if item.params.get("merged") is True:
+            from_ver, to_ver = item.params.get("from_version"), item.params.get("to_version")
+            if _is_int(from_ver) and _is_int(to_ver):
+                lines.append(self.tr.t("changes.detail.merged", from_ver=from_ver, to_ver=to_ver))
+            else:
+                lines.append(self.tr.t("changes.detail.merged_generic"))
+        if item.params.get("actor_assumed") is True:
+            lines.append(self.tr.t("changes.detail.actor_assumed"))
         return tuple(lines)
 
-    def _build_groups(self, items_and_rows: list[tuple[ipc.AuditItemView, ChangeRow, str]]) -> tuple[ChangeGroup, ...]:
-        buckets: dict[str, list[tuple[ChangeRow, str]]] = {}
-        for item, row, detail_time in items_and_rows:
-            key = f"{item.ts.isoformat()}|{item.actor_display}"
-            buckets.setdefault(key, []).append((row, detail_time))
+    def _build_groups(self, items_and_rows: list[tuple[ipc.AuditItemView, ChangeRow]]) -> tuple[ChangeGroup, ...]:
+        runs: list[tuple[str, str, list[ChangeRow]]] = []
+        for idx, (item, row) in enumerate(items_and_rows):
+            batch_id = f"{item.ts.isoformat()}|{item.actor_display}"
+            if runs and runs[-1][0] == batch_id:
+                runs[-1][2].append(row)
+            else:
+                runs.append((batch_id, f"{batch_id}#{idx}", [row]))
+
         groups: list[ChangeGroup] = []
-        for key, entries in buckets.items():
-            group_rows = [row for row, _ in entries]
-            first, detail_time = entries[0]
+        for _batch_id, key, group_rows in runs:
+            first = group_rows[0]
             base_details = (
                 self.tr.t("changes.detail.actor", actor=first.actor_text),
-                self.tr.t("changes.detail.time", time=detail_time),
+                self.tr.t("changes.detail.time", time=first.time_text),
             )
             if len(group_rows) == 1:
                 groups.append(
@@ -256,11 +276,10 @@ class ChangesPresenter:
 
     def snapshot(self) -> ChangesSnapshot:
         """Build a freshly translated snapshot in the active locale."""
-        paired: list[tuple[ipc.AuditItemView, ChangeRow, str]] = []
+        paired: list[tuple[ipc.AuditItemView, ChangeRow]] = []
         for item in self.items:
-            local_ts = item.ts.astimezone(self._display_tz)
+            local_ts = self._to_local(item.ts)
             time_text = self.tr.dt(local_ts, fmt=_TIME_FORMAT)
-            detail_time = f"{time_text} ({_format_tz_label(local_ts)})"
             row = ChangeRow(
                 icon_glyph=_ACTION_ICONS.get(item.action_code, "🔔"),
                 summary_text=self._format_summary(item),
@@ -268,13 +287,15 @@ class ChangesPresenter:
                 time_text=time_text,
                 detail_lines=self._item_details(item),
             )
-            paired.append((item, row, detail_time))
-        rows = tuple(row for _, row, _ in paired)
+            paired.append((item, row))
+        rows = tuple(row for _, row in paired)
         groups = self._build_groups(paired)
+        empty_key = "changes.empty" if self.loaded else "common.loading"
         return ChangesSnapshot(
             title=self.tr.t("tray.menu.changes"),
             back_label=self.tr.t("common.back"),
-            empty_text=self.tr.t("changes.empty"),
+            local_note=self.tr.t("changes.local_note"),
+            empty_text=self.tr.t(empty_key),
             expand_label=self.tr.t("changes.detail.toggle_show"),
             collapse_label=self.tr.t("changes.detail.toggle_hide"),
             has_items=bool(groups),

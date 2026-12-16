@@ -33,6 +33,7 @@ QPushButton#backBtn {
 }
 QPushButton#backBtn:hover { background-color: #E2E8F0; }
 QLabel#changesTitle { font-size: 11.5pt; font-weight: 700; color: #0F172A; }
+QLabel#localNote { font-size: 8.5pt; color: #64748B; }
 QLabel#emptyLabel { font-size: 9.5pt; color: #64748B; padding: 6px 2px; }
 QScrollArea#changesScroll { border: none; background: transparent; }
 QWidget#changesScrollContent { background: transparent; }
@@ -104,6 +105,7 @@ class ChangeRowCard(QFrame):
 
         self.icon_label = QLabel(group.icon_glyph, header)
         self.icon_label.setObjectName("changeIcon")
+        self.icon_label.setTextFormat(Qt.TextFormat.PlainText)
         self.icon_label.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
         row.addWidget(self.icon_label)
 
@@ -193,6 +195,12 @@ class ChangesView(QWidget):
         root.setSpacing(8)
         self._build_header(root)
 
+        self.local_note_label = QLabel("", self)
+        self.local_note_label.setObjectName("localNote")
+        self.local_note_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.local_note_label.setWordWrap(True)
+        root.addWidget(self.local_note_label)
+
         self.empty_label = QLabel("", self)
         self.empty_label.setObjectName("emptyLabel")
         self.empty_label.setTextFormat(Qt.TextFormat.PlainText)
@@ -248,8 +256,10 @@ class ChangesView(QWidget):
 
     def refresh(self, snap: ChangesSnapshot) -> None:
         """Render the latest translated ChangesSnapshot."""
+        scroll_pos = self.scroll.verticalScrollBar().value()
         self.back_btn.setText(f"← {snap.back_label}")
         self.title_label.setText(snap.title)
+        self.local_note_label.setText(snap.local_note)
         self.empty_label.setText(snap.empty_text)
         self.empty_label.setVisible(not snap.has_items)
         self.scroll.setVisible(snap.has_items)
@@ -269,6 +279,7 @@ class ChangesView(QWidget):
             )
             self.row_widgets.append(card)
             self._rows_layout.insertWidget(idx, card)
+        self.scroll.verticalScrollBar().setValue(scroll_pos)
 
 
 ChangesWindow = ChangesView
