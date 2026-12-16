@@ -521,6 +521,8 @@ def test_nt3_request_dialog_opens_submits_and_shows_update(qapp, tmp_path):
     assert not dlg.status_label.isHidden()
     assert "study.example" in dlg.status_label.text()
     assert not dlg.send_btn.isEnabled()
+    assert dlg.height() >= dlg.card.height() + 16
+    assert dlg.height() >= dlg.sizeHint().height()
     dlg.dismiss()
 
 

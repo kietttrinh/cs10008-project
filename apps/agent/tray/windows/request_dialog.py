@@ -277,11 +277,13 @@ class RequestDialog(QWidget):
         if (card_lay := self.card.layout()) is not None:
             card_lay.invalidate()
             card_lay.activate()
+        card_h = max(self.card.sizeHint().height(), self.card.minimumSizeHint().height())
+        self.card.setFixedHeight(card_h)
         if (lay := self.layout()) is not None:
             lay.invalidate()
             lay.activate()
-        self.card.adjustSize()
-        self.resize(self.sizeHint())
+            m = lay.contentsMargins()
+            self.setFixedSize(self.card.width() + m.left() + m.right(), card_h + m.top() + m.bottom())
 
     def _center_on_active_screen(self) -> None:
         screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
