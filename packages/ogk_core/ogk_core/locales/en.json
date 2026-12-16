@@ -44,7 +44,10 @@
   "grace.expand": "Expand",
   "grace.compact_seconds": "{seconds}s",
   "blocked.app.title": "{subject} is paused",
+  "blocked.app.wrong_block": "I think this app was blocked by mistake",
   "blocked.domain.title": "{subject} is blocked",
+  "blocked.schedule.title": "Break time right now",
+  "blocked.quota.title": "Time is up for today",
   "reason.category_blocked": "This site is in the {category} group. Rule set by {set_by}.",
   "reason.app_blocked": "A rule set by {set_by} blocks this app.",
   "reason.app_allowed": "A rule set by {set_by} allows this app.",
@@ -56,6 +59,7 @@
     "one": "{category} has used its {count} minute today. Rule set by {set_by}.",
     "other": "{category} has used all {count} minutes today. Rule set by {set_by}."
   },
+  "reason.budget_exhausted_no_minutes": "{category} has used all its time today. Rule set by {set_by}.",
   "reason.quota_exhausted": "You have used all your screen time for today.",
   "reason.parent_lock": "Your parents locked the computer for now.",
   "reason.degraded_night": "It is night break time (waiting for the latest rules).",
@@ -117,6 +121,7 @@
   "dash.day.5": "Sat",
   "dash.day.6": "Sun",
   "common.loading": "Loading…",
+  "common.close": "Close",
   "common.back": "Back",
   "today.empty": "Usage summary is not available yet.",
   "today.minutes": {
