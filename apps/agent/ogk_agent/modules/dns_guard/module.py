@@ -22,6 +22,7 @@ from ogk_core.domain.domain_matcher import SuffixTrie
 from ogk_core.domain.policy import Policy
 
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
+from ogk_agent.modules.dns_guard.dot_policy import DotPolicyUpstream, FailClosedUpstream
 from ogk_agent.modules.dns_guard.pipeline import (
     AlwaysAllowFilter,
     CacheFilter,
@@ -156,6 +157,7 @@ class DnsGuard(Module):
         rules: SuffixTrie | None = None,
         on_block: Callable[[str, Verdict], None] = _ignore_block,
         allowlist: Sequence[str] = (),
+        exact_hosts: Sequence[str] = (),  # NT6 for exactly these names, not for their sub-domains (the OGK server)
         extra_filters: Sequence[DnsFilter] = (),
         doh_hosts: Sequence[str] = (),
         listen: Sequence[tuple[str, int]] = (("127.0.0.1", 53), ("::1", 53)),
@@ -163,12 +165,13 @@ class DnsGuard(Module):
         super().__init__(bus, ctx)
         _check_loopback(listen)
         self._listen = tuple(listen)
+        self._upstream = upstream  # kept so stop() can close it and health() can look at its DoT state
         self._rules = rules or SuffixTrie()
         self._policy = PolicyFilter(self._rules, on_block)
         self._cache = CacheFilter()
         # Order matters: see _enforcement_filters. The first list also runs in forwarder mode.
         self._pipeline = _SwitchablePipeline(
-            [ValidateFilter(), AlwaysAllowFilter(allowlist)],
+            [ValidateFilter(), AlwaysAllowFilter(allowlist, exact_hosts)],
             _enforcement_filters(upstream, self._policy, self._cache, extra_filters, doh_hosts, on_block),
             upstream,
         )
@@ -248,14 +251,39 @@ class DnsGuard(Module):
                 for srv in servers:
                     srv.close()
                 self._servers = []
+                self._abort_upstream()  # the same for the upstream's DoT sockets: no await is possible here
                 raise
             self._servers = []
-            for result in results:
-                if isinstance(result, Exception):
-                    raise result  # the first problem, reported after everything was closed
+            first_error = next((result for result in results if isinstance(result, Exception)), None)
+            try:
+                await self._close_upstream()  # after the listeners: no query can reach the upstream any more
+            except Exception as exc:
+                first_error = first_error or exc  # never hide the first problem behind a later one
+            if first_error is not None:
+                raise first_error  # reported after everything was closed
+
+    async def _close_upstream(self) -> None:
+        """Close the DoT connections if the upstream has any. `UdpUpstream` has none and is left alone."""
+        closer = getattr(self._upstream, "aclose", None)
+        if closer is not None:
+            await closer()
+
+    def _abort_upstream(self) -> None:
+        """Synchronously drop the upstream's connections if it can (a plain UDP upstream has none to drop)."""
+        aborter = getattr(self._upstream, "abort_all", None)
+        if aborter is not None:
+            with contextlib.suppress(Exception):  # the cancellation being handled must stay the visible error
+                aborter()
 
     async def health(self) -> HealthReport:
-        """Report from the real sockets, not from a flag, so a dead listener is noticed."""
+        """Report from the real sockets, not from a flag, so a dead listener is noticed.
+
+        Two DNS-over-TLS (T-064) additions to the detail of a healthy report, fixed codes only (never an
+        address, a pin or a name): `dot_config_invalid:<code>` for an upstream that fails closed, and the latest
+        event code of a DoT policy upstream. A fail-closed guard is deliberately HEALTHY: its listeners work, so
+        the adapters are pointed at it and the PC's DNS stops loudly (SERVFAIL) instead of bypassing the filter,
+        and the Supervisor does not restart it in a loop.
+        """
         if not self._servers:
             return HealthReport(False, "not_serving", "not_started")
         for srv in self._servers:
@@ -265,7 +293,12 @@ class DnsGuard(Module):
                 return HealthReport(False, "not_serving", f"udp{family}")  # protocol only, never an address
             if not tcp_ok:
                 return HealthReport(False, "not_serving", f"tcp{family}")
-        return HealthReport(True, "ok", "ipv6_unavailable" if self._ipv6_unavailable else "")
+        details = ["ipv6_unavailable"] if self._ipv6_unavailable else []
+        if isinstance(self._upstream, FailClosedUpstream):
+            details.append(f"dot_config_invalid:{self._upstream.code}")
+        elif isinstance(self._upstream, DotPolicyUpstream) and self._upstream.last_code is not None:
+            details.append(self._upstream.last_code)
+        return HealthReport(True, "ok", ",".join(details))
 
     def endpoints(self) -> list[tuple[str, int]]:
         """(host, real bound port) of every started listener. Tests use it with port 0."""
@@ -285,6 +318,14 @@ class DnsGuard(Module):
         if self._pipeline.enforcing:
             self._policy.rules = rules
         self._cache.clear()  # also invalidates queries that are still waiting for the upstream
+
+    def flush_cache(self) -> None:
+        """Forget every cached answer and invalidate queries still waiting for the upstream.
+
+        Called when the resolver list changes (a roam): an answer that was fetched through the old resolver must
+        not be served any more, above all in strict DoT mode where "no pinned server" must mean SERVFAIL.
+        """
+        self._cache.clear()
 
     def set_enforcing(self, enforcing: bool) -> None:
         """Keep DNS available while the tray is absent, and reuse the latest rules when it returns."""

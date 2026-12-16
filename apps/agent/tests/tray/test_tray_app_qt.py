@@ -59,12 +59,12 @@ def test_f6_2_popup_retranslates_live_and_emits_signals(qapp, tmp_path):
     assert app.popup.headline_label.text() == "42 minutes left today"
     assert "Ask for more time" in app.popup.request_buttons["more_time"].text()
 
-    requests: list[str] = []
+    requests: list[tuple[str, str]] = []
     views: list[str] = []
-    app.child_request.connect(requests.append)
+    app.child_request.connect(lambda kind, subj: requests.append((kind, subj)))
     app.open_view.connect(views.append)
     app.popup.request_buttons["more_time"].click()
-    assert requests == ["more_time"] and not app.popup.isVisible()
+    assert requests == [("more_time", "")] and not app.popup.isVisible()
 
     app.toggle_popup()
     app.popup.view_buttons["rules"].click()
@@ -114,6 +114,104 @@ def test_f3_3_popup_renders_segmented_bar_and_legend(qapp, tmp_path):
     assert app.popup.budgets_label.text() == "⏱ Games: 15m left"
     assert app.popup.time_bar.tooltip_at(w * 0.6) == "🎮 Play: 30m"
     app.popup.hide()
+
+
+def test_nt4_blocked_window_opens_retranslates_and_emits_requests(qapp, tmp_path):
+    from PySide6.QtCore import QEvent
+
+    _tr, _prefs, app = _make(tmp_path)
+    decision = ipc.DecisionView(
+        kind="domain",
+        subject="example-game.test",
+        category="games",
+        reason_code="category_blocked",
+        set_by="Mẹ",
+    )
+    app.handle(ipc.ShowBlocked(decision=decision))
+    win = app.blocked_window
+    assert win.isVisible()
+    assert win.title_label.text() == "Trang example-game.test bị chặn"
+    assert win.category_label.text() == "Trò chơi"
+    assert "Mẹ" in win.body_label.text()
+
+    qapp.sendEvent(win, QEvent(QEvent.Type.WindowDeactivate))
+    assert win.isVisible()
+
+    app.switch("en")
+    assert win.isVisible()
+    assert win.title_label.text() == "example-game.test is blocked"
+    assert win.category_label.text() == "Games"
+    assert win.wrong_block_btn.text() == "I think this was blocked by mistake"
+    assert win.wrong_block_btn.accessibleName() == "I think this was blocked by mistake"
+    assert win.close_btn.text() == "Close"
+    assert win.close_btn.accessibleName() == "Close"
+
+    requests: list[tuple[str, str]] = []
+    app.child_request.connect(lambda kind, subj: requests.append((kind, subj)))
+    win.wrong_block_btn.click()
+    assert requests == [("wrong_block", "example-game.test")] and not win.isVisible()
+
+
+def test_nt4_blocked_window_close_hides_cleanly(qapp, tmp_path):
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QKeyEvent
+
+    _tr, _prefs, app = _make(tmp_path, "en")
+    decision = ipc.DecisionView(
+        kind="app",
+        subject="minecraft.exe",
+        category="games",
+        reason_code="budget_exhausted",
+        set_by="Dad",
+        minutes=45,
+    )
+    app.handle(ipc.ShowBlocked(decision=decision))
+    win = app.blocked_window
+    assert win.isVisible()
+    assert not win.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+    assert win.close_btn.isDefault()
+    assert not win.grab().isNull()
+
+    win.close_btn.click()
+    assert not win.isVisible()
+
+    # Esc key also dismisses cleanly; repeated same decision within dedupe_sec does not reopen.
+    app.handle(ipc.ShowBlocked(decision=decision))
+    assert not win.isVisible()  # deduped within 5 s
+    win.presenter._recent.clear()
+    app.handle(ipc.ShowBlocked(decision=decision))
+    assert win.isVisible()
+    qapp.sendEvent(win, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier))
+    assert not win.isVisible()
+
+    # Empty subject (e.g. schedule/quota) hides wrong_block_btn and never emits empty subject.
+    empty_subj = ipc.DecisionView(kind="quota", subject="", category="", reason_code="quota_exhausted", set_by="")
+    requests: list[tuple[str, str]] = []
+    app.child_request.connect(lambda kind, subj: requests.append((kind, subj)))
+    app.handle(ipc.ShowBlocked(decision=empty_subj))
+    assert win.isVisible()
+    assert win.wrong_block_btn.isHidden()
+    win._on_wrong_block()
+    assert requests == []
+    win.dismiss()
+
+
+def test_nt4_blocked_window_plain_text_escapes_html(qapp, tmp_path):
+    from PySide6.QtCore import Qt
+
+    _tr, _prefs, app = _make(tmp_path, "en")
+    decision = ipc.DecisionView(
+        kind="domain",
+        subject="<b>evil</b>.test",
+        category="games",
+        reason_code="category_blocked",
+        set_by="<i>Parent</i>",
+    )
+    app.handle(ipc.ShowBlocked(decision=decision))
+    win = app.blocked_window
+    assert win.title_label.textFormat() == Qt.TextFormat.PlainText
+    assert win.body_label.textFormat() == Qt.TextFormat.PlainText
+    assert "<b>evil</b>.test" in win.title_label.text()
 
 
 def test_f3_3_today_tab_switches_inline_inside_popup_and_retranslates(qapp, tmp_path):
@@ -215,10 +313,10 @@ def test_f1_4_grace_window_opens_retranslates_and_dismisses(qapp, tmp_path):
     assert win.done_btn.text() == "I've saved my work"
     assert win.more_time_btn.text() == "Ask for more time"
 
-    requests: list[str] = []
-    app.child_request.connect(requests.append)
+    requests: list[tuple[str, str]] = []
+    app.child_request.connect(lambda kind, subj: requests.append((kind, subj)))
     win.more_time_btn.click()
-    assert requests == ["more_time"]
+    assert requests == [("more_time", "")]
 
     app.handle(ipc.LockNow(decision=decision))
     assert not win.isVisible()
@@ -361,6 +459,20 @@ def test_nt5_changes_tab_switches_inline_inside_popup_and_retranslates(qapp, tmp
     app.changes_presenter._display_tz = timezone(timedelta(hours=7))
     viewed: list[str] = []
     app.open_view.connect(viewed.append)
+
+    # Before first PolicyChanges arrives, tab shows Loading... instead of a false "no changes"
+    app.toggle_popup()
+    assert app.popup.isVisible()
+    assert app.popup.stack.currentWidget() is app.popup.overview_page
+    overview_h = app.popup.sizeHint().height()
+    overview_y = app.popup.y()
+
+    app.popup.view_buttons["changes"].click()
+    cv = app.popup.changes_view
+    assert cv.empty_label.text() == "Đang tải…"
+    assert not cv.empty_label.isHidden()
+
+    # Receiving PolicyChanges while tab is already open refreshes and re-anchors popup
     app.handle(
         ipc.PolicyChanges(
             items=[
@@ -388,24 +500,17 @@ def test_nt5_changes_tab_switches_inline_inside_popup_and_retranslates(qapp, tmp
             ]
         )
     )
-    app.toggle_popup()
-    assert app.popup.isVisible()
-    assert app.popup.stack.currentWidget() is app.popup.overview_page
-    overview_h = app.popup.sizeHint().height()
-    overview_y = app.popup.y()
-
-    app.popup.view_buttons["changes"].click()
     assert viewed == ["changes"]
     assert app.popup.isVisible()
-    cv = app.popup.changes_view
     assert app.popup.stack.currentWidget() is cv
     assert cv.title_label.text() == "Bố mẹ đã thay đổi gì"
     assert cv.back_btn.text().endswith("Quay lại")
+    assert "100" in cv.local_note_label.text()
     assert len(cv.row_widgets) == 2
-    assert cv.row_widgets[0].summary_label.text() == "Đã cập nhật 2 thay đổi"
-    assert "Mẹ · 15/04/2026 19:30" in cv.row_widgets[0].meta_label.text()
+    assert cv.row_widgets[0].summary_label.text() == "2 thay đổi"
+    assert "Mẹ · 2026-04-15 19:30" in cv.row_widgets[0].meta_label.text()
     assert cv.row_widgets[0].detail_panel.isHidden()
-    assert "Hệ thống · 15/04/2026 18:00" in cv.row_widgets[1].meta_label.text()
+    assert "Hệ thống · 2026-04-15 18:00" in cv.row_widgets[1].meta_label.text()
 
     # Click to expand batch details inline (no new window)
     cv.row_widgets[0].toggle_btn.click()
@@ -420,12 +525,12 @@ def test_nt5_changes_tab_switches_inline_inside_popup_and_retranslates(qapp, tmp
     assert app.popup.stack.currentWidget() is cv
     assert cv.title_label.text() == "What my parents changed"
     assert cv.back_btn.text().endswith("Back")
-    assert cv.row_widgets[0].summary_label.text() == "Updated 2 rules"
-    assert "Mẹ · 15/04/2026 19:30" in cv.row_widgets[0].meta_label.text()
+    assert cv.row_widgets[0].summary_label.text() == "2 changes"
+    assert "Mẹ · 2026-04-15 19:30" in cv.row_widgets[0].meta_label.text()
     assert not cv.row_widgets[0].detail_panel.isHidden()
     en_details = [lbl.text() for lbl in cv.row_widgets[0].detail_labels]
     assert any("60 → 90 min" in text for text in en_details)
-    assert "System · 15/04/2026 18:00" in cv.row_widgets[1].meta_label.text()
+    assert "System · 2026-04-15 18:00" in cv.row_widgets[1].meta_label.text()
 
     # Click again to collapse
     cv.row_widgets[0].toggle_btn.click()
@@ -448,6 +553,7 @@ def test_nt5_changes_view_plain_text_escapes_html(qapp, tmp_path):
     from datetime import UTC, datetime
 
     from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QLabel
 
     _tr, _prefs, app = _make(tmp_path, "en")
     app.handle(
@@ -465,8 +571,67 @@ def test_nt5_changes_view_plain_text_escapes_html(qapp, tmp_path):
     )
     cv = app.popup.changes_view
     card = cv.row_widgets[0]
-    assert card.summary_label.textFormat() == Qt.TextFormat.PlainText
-    assert card.meta_label.textFormat() == Qt.TextFormat.PlainText
-    assert all(lbl.textFormat() == Qt.TextFormat.PlainText for lbl in card.detail_labels)
+    for lbl in cv.findChildren(QLabel):
+        assert lbl.textFormat() == Qt.TextFormat.PlainText
     assert "<b>evil</b>.test" in card.summary_label.text()
     assert "<b>Mom</b>" in card.meta_label.text()
+
+
+def test_nt4_blocked_window_dismissed_on_grace_and_lock(qapp, tmp_path):
+    _tr, _prefs, app = _make(tmp_path, "en")
+    domain_decision = ipc.DecisionView(
+        kind="domain",
+        subject="example-game.test",
+        category="games",
+        reason_code="category_blocked",
+        set_by="Mom",
+    )
+    quota_decision = ipc.DecisionView(
+        kind="quota",
+        subject="",
+        category="",
+        reason_code="quota_exhausted",
+        set_by="Mom",
+    )
+
+    # 1) Open BlockedWindow, then GraceStart arrives -> BlockedWindow must dismiss.
+    app.handle(ipc.ShowBlocked(decision=domain_decision))
+    assert app.blocked_window.isVisible()
+    app.handle(ipc.GraceStart(seconds=60, decision=quota_decision))
+    assert not app.blocked_window.isVisible()
+    assert app.grace_window.isVisible()
+    app.grace_window.dismiss()
+
+    # 2) Return to ACTIVE, open another BlockedWindow, then LockNow arrives -> must dismiss.
+    app.handle(ipc.StatusUpdate(phase="ACTIVE", remaining_sec=600, quota_sec=3600))
+    app.handle(
+        ipc.ShowBlocked(
+            decision=ipc.DecisionView(
+                kind="app",
+                subject="minecraft.exe",
+                category="games",
+                reason_code="app_blocked",
+                set_by="Mom",
+            )
+        )
+    )
+    assert app.blocked_window.isVisible()
+    app.handle(ipc.LockNow(decision=quota_decision))
+    assert not app.blocked_window.isVisible()
+
+    # 3) Return to ACTIVE, open another BlockedWindow, then ShowLockScreen arrives -> must dismiss.
+    app.handle(ipc.StatusUpdate(phase="ACTIVE", remaining_sec=600, quota_sec=3600))
+    app.handle(
+        ipc.ShowBlocked(
+            decision=ipc.DecisionView(
+                kind="domain",
+                subject="other-game.test",
+                category="games",
+                reason_code="category_blocked",
+                set_by="Mom",
+            )
+        )
+    )
+    assert app.blocked_window.isVisible()
+    app.handle(ipc.ShowLockScreen(generation=1, decision=quota_decision))
+    assert not app.blocked_window.isVisible()

@@ -41,7 +41,10 @@
   "grace.expand": "Mở rộng",
   "grace.compact_seconds": "{seconds}s",
   "blocked.app.title": "Ứng dụng {subject} tạm dừng",
+  "blocked.app.wrong_block": "Con nghĩ ứng dụng này bị chặn nhầm",
   "blocked.domain.title": "Trang {subject} bị chặn",
+  "blocked.schedule.title": "Đang trong giờ nghỉ",
+  "blocked.quota.title": "Hết thời gian hôm nay",
   "reason.category_blocked": "Trang này thuộc nhóm {category}. Luật do {set_by} đặt.",
   "reason.app_blocked": "Luật do {set_by} đặt chặn ứng dụng này.",
   "reason.app_allowed": "Luật do {set_by} đặt cho phép dùng ứng dụng này.",
@@ -52,6 +55,7 @@
   "reason.budget_exhausted": {
     "other": "Nhóm {category} đã dùng hết {count} phút hôm nay. Luật do {set_by} đặt."
   },
+  "reason.budget_exhausted_no_minutes": "Nhóm {category} đã hết thời gian hôm nay. Luật do {set_by} đặt.",
   "reason.quota_exhausted": "Bạn đã dùng hết thời gian cho phép hôm nay.",
   "reason.parent_lock": "Bố mẹ đang tạm khóa máy lúc này.",
   "reason.degraded_night": "Đang trong khung giờ nghỉ ban đêm (chưa tải được luật mới).",
@@ -71,6 +75,7 @@
   "dash.confirm.visible_to_child": "Con sẽ thấy thay đổi này trong nhật ký.",
   "dash.confirm.lock": "Khóa máy của {name} ngay?",
   "common.loading": "Đang tải…",
+  "common.close": "Đóng",
   "common.back": "Quay lại",
   "today.empty": "Chưa có bảng tóm tắt thời gian sử dụng.",
   "today.minutes": {
