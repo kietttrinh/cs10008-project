@@ -5,7 +5,7 @@ Clients (the agent, the tray's translations) switch on ``code`` and never parse 
 Validation errors list *where* the input is wrong (``loc``, ``type``, ``msg``) but never echo the
 input itself: it may be a pairing code or a token.
 
-Owner: SV-Server · Task: T-011, T-012, T-020
+Owner: SV-Server · Task: T-011, T-012
 """
 
 from __future__ import annotations
@@ -24,9 +24,7 @@ from ogk_server.application.enroll import EnrollCodeExpired, EnrollCodeNotFound,
 from ogk_server.application.heartbeat import DeviceMismatch, DeviceNotActive, HeartbeatError
 from ogk_server.application.policy_sync import ChildIdRequired, NoPolicy
 from ogk_server.application.ports import NotFound
-from ogk_server.application.publish_policy import PolicyConflict
 from ogk_server.application.tokens import InvalidRefresh
-from ogk_server.auth.deps import NotAuthenticated
 
 PROBLEM_JSON = "application/problem+json"
 _ENROLL_STATUS: dict[type[EnrollError], int] = {EnrollCodeNotFound: 404, EnrollCodeUsed: 409, EnrollCodeExpired: 410}
@@ -74,16 +72,6 @@ async def _invalid_refresh(_request: Request, _exc: Exception) -> JSONResponse:
 
 async def _not_found(_request: Request, _exc: Exception) -> JSONResponse:
     return problem(404, "not_found")  # not owned or absent: the same answer (04 §5.5)
-
-
-async def _policy_conflict(_request: Request, exc: Exception) -> JSONResponse:
-    if not isinstance(exc, PolicyConflict):  # a real check: asserts vanish under -O
-        raise exc
-    return problem(409, exc.code, current_version=exc.current_version)
-
-
-async def _not_authenticated(_request: Request, _exc: Exception) -> JSONResponse:
-    return problem(401, "not_authenticated")
 
 
 async def _rate_limited(_request: Request, exc: Exception) -> JSONResponse:
@@ -143,9 +131,7 @@ def install_problem_handlers(app: FastAPI) -> None:
     app.add_exception_handler(InvalidRefresh, _invalid_refresh)
     app.add_exception_handler(NoPolicy, _no_policy)
     app.add_exception_handler(ChildIdRequired, _child_id_required)
-    app.add_exception_handler(NotAuthenticated, _not_authenticated)
     app.add_exception_handler(NotFound, _not_found)
-    app.add_exception_handler(PolicyConflict, _policy_conflict)
     app.add_exception_handler(RateLimited, _rate_limited)
     app.add_exception_handler(RequestValidationError, _validation)
     app.add_exception_handler(StarletteHTTPException, _http_error)

@@ -12,11 +12,13 @@ from __future__ import annotations
 
 import base64
 import uuid
-from typing import Annotated
+from collections.abc import Awaitable, Callable, Coroutine
+from typing import Annotated, Any
 
 import structlog
 from fastapi import APIRouter, Depends, Query, Request, Response, status
 from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
 from ogk_core.protocol.messages import (
     EnrollRequest,
     EnrollResponse,
@@ -29,7 +31,6 @@ from ogk_core.protocol.messages import (
 
 from ogk_server.api.client_ip import client_ip
 from ogk_server.api.etag import if_none_match_hits, policy_etag
-from ogk_server.api.limits import limited_before_the_body, rate_limit
 from ogk_server.api.problems import RateLimited
 from ogk_server.application.enroll import EnrollDevice
 from ogk_server.application.heartbeat import HeartbeatError, RecordHeartbeat
@@ -37,24 +38,53 @@ from ogk_server.application.policy_sync import GetLatestPolicy, PolicyNotModifie
 from ogk_server.application.ports import DeviceRecord, UnitOfWork
 from ogk_server.application.tokens import RefreshDeviceTokens
 from ogk_server.auth.deps import current_device, verified_device_id
+from ogk_server.infra.rate_limit import TokenBucketLimiter
 from ogk_server.infra.uow import get_read_uow, get_uow
 
 log = structlog.get_logger(__name__)
 
 
+async def _rate_limit(request: Request, limiter: TokenBucketLimiter) -> None:
+    """``async`` on purpose: on the event loop ``acquire`` runs atomically, the token bucket (a dict,
+    no lock) cannot be raced."""
+    wait = limiter.acquire(await client_ip(request))
+    if wait:
+        raise RateLimited(retry_after=wait)
+
+
 async def enroll_rate_limit(request: Request) -> None:
     """5 pairing attempts per minute per client IP (04 §5.2); counts malformed requests too."""
-    await rate_limit(request, request.app.state.enroll_limiter)
+    await _rate_limit(request, request.app.state.enroll_limiter)
 
 
 async def refresh_rate_limit(request: Request) -> None:
     """60 refreshes per minute per client IP: bounds unauthenticated traffic before the database."""
-    await rate_limit(request, request.app.state.refresh_limiter)
+    await _rate_limit(request, request.app.state.refresh_limiter)
+
+
+def _limited_before_the_body(limit: Callable[[Request], Awaitable[None]]) -> type[APIRoute]:
+    """A route class that runs ``limit`` before FastAPI reads the body.
+
+    A route dependency is too late: FastAPI answers 422 to a body that is not JSON before any
+    dependency runs, so ``{not json`` would never use up the bucket.
+    """
+
+    class LimitedRoute(APIRoute):
+        def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+            handler = super().get_route_handler()
+
+            async def limited_handler(request: Request) -> Response:
+                await limit(request)
+                return await handler(request)
+
+            return limited_handler
+
+    return LimitedRoute
 
 
 router = APIRouter()
-enroll_router = APIRouter(route_class=limited_before_the_body(enroll_rate_limit))
-refresh_router = APIRouter(route_class=limited_before_the_body(refresh_rate_limit))
+enroll_router = APIRouter(route_class=_limited_before_the_body(enroll_rate_limit))
+refresh_router = APIRouter(route_class=_limited_before_the_body(refresh_rate_limit))
 
 
 def get_enroll_device(request: Request, uow: UnitOfWork = Depends(get_uow)) -> EnrollDevice:  # noqa: B008
@@ -114,7 +144,7 @@ def get_record_heartbeat(request: Request, uow: UnitOfWork = Depends(get_uow)) -
     return RecordHeartbeat(uow, request.app.state.clock, request.app.state.bindings)
 
 
-heartbeat_router = APIRouter(route_class=limited_before_the_body(heartbeat_rate_limit))
+heartbeat_router = APIRouter(route_class=_limited_before_the_body(heartbeat_rate_limit))
 
 
 @heartbeat_router.post("/heartbeat", response_model=HeartbeatResponse, response_model_exclude_unset=True)

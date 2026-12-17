@@ -45,8 +45,6 @@ class Settings(BaseSettings):
     policy_kid: str = Field(pattern=KID_PATTERN)
     # Peers whose X-Forwarded-For is trusted (04 §5.2): Caddy on the same host. JSON list in env.
     trusted_proxies: frozenset[IPvAnyAddress] = frozenset({IPv4Address("127.0.0.1")})
-    # Seconds between policy renewal rounds (F4.7, spec T-020 §8); 0 turns the job off.
-    policy_renewal_sec: int = Field(default=3600, ge=0, le=86_400)
 
     @field_validator("database_url")
     @classmethod

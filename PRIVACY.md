@@ -26,7 +26,6 @@
 | Email phụ huynh | Đăng nhập | AES-256-GCM + HMAC để tra cứu | Đến khi xóa tài khoản | Chính phụ huynh; bên vận hành, qua CLI trên server (chỉ khi hỗ trợ) |
 | Tên hiển thị của phụ huynh (`parent.account_name_enc`, ví dụ "Mẹ") | Cho trẻ biết ai đặt luật / ai khóa máy (NT4: "Luật do **Mẹ** đặt") **mà không lộ email hay id** | AES-256-GCM | Đến khi xóa tài khoản | Phụ huynh; trẻ |
 | Người gửi lệnh (`command.created_by`) | Biết ai đã gửi lệnh khóa / thêm giờ (NT4, kiểm toán) | Id nội bộ của tài khoản (không phải email); NULL khi tài khoản bị xóa | Cùng lệnh | Không hiển thị (trẻ chỉ thấy tên hiển thị ở trên) |
-| Luật đã ký của trẻ trên máy chủ (bảng `policy`: quota, lịch 7×48, ngân sách theo nhóm, ứng dụng (tên, mã băm) và tên miền được cho phép hoặc chặn, phán quyết theo nhóm, mức SafeSearch, tên hiển thị của phụ huynh trong `set_by`, người phát hành `created_by`) | Gửi luật đã ký xuống máy của trẻ (`GET /policy`); biết một sự kiện xảy ra dưới luật nào (NT4). Mỗi lần phụ huynh sửa luật là một phiên bản mới, bản cũ không bị sửa. Khoảng 4 ngày một lần server cũng lưu một phiên bản gia hạn với đúng luật cũ để chính sách không hết hạn (F4.7); bản gia hạn không ghi audit | Chữ ký Ed25519 (chống sửa); `created_by` là id tài khoản nội bộ, không phải email | Bản mới nhất: đến khi xóa trẻ. Bản cũ hơn: 90 ngày kể từ khi bị thay bằng bản mới hơn (khớp thời hạn của sự kiện), sau đó tự xóa (đã lên kế hoạch ở T-046, chưa có code: đến lúc đó bản cũ vẫn nằm trong bảng) | Phụ huynh; trẻ (luật trên máy của mình và nhật ký thay đổi) |
 | Băm mật khẩu | Xác thực | Argon2id (không đảo ngược) | Đến khi xóa tài khoản | Không ai |
 | Bí mật TOTP | Xác thực 2 yếu tố | AES-256-GCM | Đến khi tắt 2FA | Không ai |
 | Tên hiển thị của trẻ | Hiển thị trên dashboard | AES-256-GCM | Đến khi xóa trẻ | Phụ huynh; trẻ |
@@ -88,8 +87,6 @@ Khi phụ huynh đăng ký hoặc yêu cầu đặt lại mật khẩu (T-085), 
 | `prev_hash`, `hash` | Phát hiện sửa/xóa nhật ký | 1 năm | Không hiển thị |
 
 Dòng `device.clock_tamper_detected` do hệ thống ghi khi máy của trẻ báo đồng hồ bị chỉnh: chỉ có mã thiết bị và thời điểm (không có độ lệch giờ, không có IP), tối đa 1 dòng/giờ/máy. Như mọi dòng nhật ký, nó được giữ 1 năm kể cả khi máy bị gỡ. Trẻ được dự định xem dòng này cùng các thay đổi luật của mình (NT5); hiện chưa có màn hình tray hay trang nhật ký nào hiển thị nó, nên cho tới khi có task làm việc đó, trẻ chưa thấy được những gì được báo cáo.
-
-Dòng `policy.quota_updated` và `policy.schedule_updated` do phụ huynh sửa luật tạo ra (T-020): mỗi dòng chứa quota hoặc lưới lịch cũ và mới, id tài khoản và IP của phụ huynh, và số phiên bản mới. Như mọi dòng nhật ký, chúng được giữ 1 năm kể cả sau khi trẻ bị xóa, vì là bằng chứng ai đã đổi luật và khi nào (NT5). IP được giữ vì cùng lý do với cột `ip` ở trên: phát hiện một người lạ dùng tài khoản phụ huynh để đổi luật. Trẻ xem được các dòng này nhưng không thấy IP.
 
 *(T-084, T-094)* Dòng `device.deprovisioned` sẽ do hệ thống ghi khi server thu hồi một máy **idle**, tức máy không còn hồ sơ trẻ nào mà mọi lệnh `deprovision` có chữ ký đều có kết quả `done`, hoặc máy đã idle 30 ngày (T-084 §3.10). Không heartbeat nào thu hồi máy. Dòng này chỉ có mã thiết bị và thời điểm (không có IP, không có dữ liệu sử dụng), mỗi máy một dòng. Như mọi dòng nhật ký, nó được giữ 1 năm kể cả khi máy bị gỡ; phụ huynh xem được.
 

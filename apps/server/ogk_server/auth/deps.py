@@ -8,11 +8,7 @@ A device seen in the last 30 s is answered from ``DeviceStatusCache`` (04 §5.3,
 heartbeat does not read the ``device`` table; a revoke evicts it on commit, so revocation still
 takes effect on the next request.
 
-``current_parent`` is the parent counterpart (T-020): until T-050 brings sessions it always answers
-401 ``not_authenticated``, so every parent route is closed in every environment (no development
-bypass). T-050 replaces its body; tests override it with ``app.dependency_overrides``.
-
-Owner: SV-Server · Task: T-011, T-012, T-020
+Owner: SV-Server · Task: T-011, T-012
 """
 
 from __future__ import annotations
@@ -23,7 +19,7 @@ from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.security.utils import get_authorization_scheme_param
 
-from ogk_server.application.ports import Actor, DeviceRecord, UnitOfWork
+from ogk_server.application.ports import DeviceRecord, UnitOfWork
 from ogk_server.auth.device_cache import DeviceStatusCache
 from ogk_server.auth.device_tokens import DeviceTokenService, InvalidAccessToken
 from ogk_server.infra.uow import get_read_uow
@@ -37,25 +33,6 @@ def _unauthorized() -> HTTPException:
         detail="invalid_token",
         headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},  # RFC 6750 §3
     )
-
-
-class NotAuthenticated(Exception):
-    """No valid parent session: 401 ``not_authenticated`` (rendered by ``api/problems.py``)."""
-
-    code = "not_authenticated"
-
-    def __init__(self) -> None:
-        super().__init__(self.code)
-
-
-async def current_parent() -> Actor:
-    """The logged-in parent as an ``Actor`` (with their display name); 401 otherwise.
-
-    T-050 replaces this body: read the session cookie, build ``Actor.parent(id, display=…)``, and
-    check CSRF + ``Origin`` on unsafe methods. Until then there is no way to log in, so it never
-    returns.
-    """
-    raise NotAuthenticated
 
 
 def verified_device_id(request: Request) -> uuid.UUID:

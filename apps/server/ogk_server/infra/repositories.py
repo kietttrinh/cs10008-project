@@ -6,7 +6,7 @@ loaded at all; "not yours" and "does not exist" are the same ``NotFound`` (→ 4
 There is deliberately no ``get(child_id)`` without an actor: it cannot be forgotten.
 Repositories return plain records, never ORM rows, so use cases stay free of SQLAlchemy.
 
-Owner: SV-Server · Task: T-006, T-011, T-012, T-020
+Owner: SV-Server · Task: T-006, T-011, T-012
 """
 
 from __future__ import annotations
@@ -15,8 +15,7 @@ import uuid
 from datetime import datetime
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, Select, and_, delete, func, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import CursorResult, Select, delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ogk_server.application.ports import (
@@ -25,12 +24,9 @@ from ogk_server.application.ports import (
     DeviceHealth,
     DeviceRecord,
     EnrollCodeRecord,
-    NewPolicy,
     NotFound,
     PolicyRecord,
     RefreshTokenRecord,
-    RenewablePolicy,
-    VersionTaken,
 )
 from ogk_server.infra.models import Child, Device, EnrollCode, Policy, RefreshToken
 
@@ -203,51 +199,6 @@ class SqlPolicyRepo:
         stmt = _scoped(stmt, child_id, actor).order_by(Policy.version.desc()).limit(1)
         row = (await self._s.execute(stmt)).one_or_none()
         return None if row is None else PolicyRecord(row.version, row.body, row.signature, row.kid)
-
-    async def add(self, child: ChildRecord, policy: NewPolicy) -> None:
-        """Insert one row; ``VersionTaken`` if ``(child_id, version)`` already exists.
-
-        The insert runs in a savepoint, so after a failure the outer transaction is still usable
-        (PostgreSQL aborts it otherwise). Any other integrity error (a bad row) is re-raised.
-        """
-        row = Policy(
-            id=policy.id,
-            child_id=child.id,
-            version=policy.version,
-            body=policy.body,
-            signature=policy.signature,
-            kid=policy.kid,
-            issued_at=policy.issued_at,
-            expires_at=policy.expires_at,
-            created_by=policy.created_by,
-        )
-        try:
-            async with self._s.begin_nested():
-                self._s.add(row)
-                await self._s.flush()
-        except IntegrityError:
-            taken = await self._s.scalar(
-                select(Policy.id).where(Policy.child_id == child.id, Policy.version == policy.version)
-            )
-            if taken is None:
-                raise
-            raise VersionTaken from None
-
-    async def expiring(self, before: datetime, actor: Actor, limit: int) -> list[RenewablePolicy]:
-        """The latest row of every child, kept if it expires before ``before``; for the system actor only."""
-        if actor.role != "system":
-            raise NotFound
-        newest = select(Policy.child_id, func.max(Policy.version).label("version")).group_by(Policy.child_id).subquery()
-        stmt = (
-            select(Policy.version, Policy.body, Policy.created_by, Child.id, Child.parent_id)
-            .join(newest, and_(Policy.child_id == newest.c.child_id, Policy.version == newest.c.version))
-            .join(Child, Child.id == Policy.child_id)
-            .where(Policy.expires_at < before)
-            .order_by(Policy.expires_at, Policy.child_id)
-            .limit(limit)
-        )
-        rows = (await self._s.execute(stmt)).all()
-        return [RenewablePolicy(ChildRecord(r.id, r.parent_id), r.version, r.body, r.created_by) for r in rows]
 
 
 def _scoped[T](stmt: Select[T], child_id: uuid.UUID, actor: Actor) -> Select[T]:
