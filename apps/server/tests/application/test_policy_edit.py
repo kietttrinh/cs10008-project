@@ -5,6 +5,7 @@ Owner: SV-Server · Task: T-020
 
 from __future__ import annotations
 
+import base64
 import copy
 import json
 import uuid
@@ -20,6 +21,7 @@ from ogk_server.application.policy_edit import (
     PolicyEdit,
     audit_changes,
     default_policy_body,
+    effective_rows,
     next_body,
     same_settings,
 )
@@ -124,6 +126,46 @@ def test_f1_1_same_settings_compares_quotas_and_both_grids() -> None:
     assert not same_settings(body, _edit(weekend=151))
     assert not same_settings(body, PolicyEdit(90, 150, OPEN, NIGHT))
     assert not same_settings(body, PolicyEdit(90, 150, NIGHT, OPEN))
+
+
+FRI, SAT = 4, 5  # Monday is 0
+MIDDAY = 20  # slot 20 = 10:00, open in the night lock
+
+
+def _row(schedule: Schedule, day: int) -> bytes:
+    return base64.b64decode(schedule.to_b64())[day * 6 : (day + 1) * 6]
+
+
+def test_f1_2_only_seven_of_the_fourteen_rows_count() -> None:
+    """Mon-Fri come from the weekday grid, Sat-Sun from the weekend grid, as the agent reads them."""
+    closed_friday = NIGHT.with_slot(FRI, MIDDAY, open_=False)
+    rows = effective_rows(closed_friday.to_b64(), OPEN.to_b64())
+    assert len(rows) == 7
+    assert rows[FRI] == _row(closed_friday, FRI) != _row(NIGHT, FRI)
+    assert rows[SAT] == _row(OPEN, SAT) != _row(closed_friday, SAT)
+
+
+def test_f1_2_a_change_in_an_ignored_row_is_no_change() -> None:
+    """Saturday of the weekday grid and Friday of the weekend grid are never read by the agent."""
+    base = _next(_rich_base(), PolicyEdit(90, 150, NIGHT, NIGHT))
+    sat_in_weekday = PolicyEdit(90, 150, NIGHT.with_slot(SAT, MIDDAY, open_=False), NIGHT)
+    fri_in_weekend = PolicyEdit(90, 150, NIGHT, NIGHT.with_slot(FRI, MIDDAY, open_=False))
+    for ignored in (sat_in_weekday, fri_in_weekend):
+        assert (ignored.schedule_weekday, ignored.schedule_weekend) != (NIGHT, NIGHT)  # the grids do differ
+        assert same_settings(base, ignored)
+        assert audit_changes(base, _next(_rich_base(), ignored, version=43)) == []
+
+
+def test_f1_2_a_change_in_an_effective_row_is_a_change() -> None:
+    """Friday in the weekday grid and Saturday in the weekend grid are read: each one counts."""
+    base = _next(_rich_base(), PolicyEdit(90, 150, NIGHT, NIGHT))
+    for edit in (
+        PolicyEdit(90, 150, NIGHT.with_slot(FRI, MIDDAY, open_=False), NIGHT),
+        PolicyEdit(90, 150, NIGHT, NIGHT.with_slot(SAT, MIDDAY, open_=False)),
+    ):
+        assert not same_settings(base, edit)
+        changes = audit_changes(base, _next(_rich_base(), edit, version=43))
+        assert [action for action, _, _ in changes] == [POLICY_SCHEDULE_UPDATED]
 
 
 def test_f1_1_audit_quota_only() -> None:

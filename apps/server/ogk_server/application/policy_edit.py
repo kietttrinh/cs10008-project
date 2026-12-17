@@ -11,6 +11,7 @@ Owner: SV-Server · Task: T-020
 
 from __future__ import annotations
 
+import base64
 import copy
 import uuid
 from dataclasses import dataclass
@@ -28,6 +29,9 @@ DEFAULT_TZ = "Asia/Ho_Chi_Minh"  # spec T-020 §8 Q2
 # Fields of the default body that ``next_body`` always replaces; they only make it a valid PolicyBody.
 _PLACEHOLDER_TIME = "1970-01-01T00:00:00Z"
 _PLACEHOLDER_EXPIRY = "1970-01-08T00:00:00Z"
+
+_ROW_BYTES = 6  # one day = 48 half-hour cells = 6 bytes
+_WEEKDAY_ROWS = 5  # Mon-Fri read the ``weekday`` grid; Sat-Sun read the ``weekend`` grid (Policy.schedule_for)
 
 JsonObject = dict[str, Any]
 AuditChange = tuple[str, JsonObject | None, JsonObject]  # (action, old, new)
@@ -74,13 +78,27 @@ def default_policy_body(child_id: uuid.UUID) -> JsonObject:
     return PolicyBody.model_validate(body, strict=True).model_dump(mode="json")
 
 
-def same_settings(body: JsonObject, edit: PolicyEdit) -> bool:
-    """True if ``edit`` would change neither the quotas nor a grid of ``body`` (a no-op publish)."""
-    return (
-        body["quota_min"] == {"weekday": edit.quota_weekday, "weekend": edit.quota_weekend}
-        and body["schedule"]["weekday"] == edit.schedule_weekday.to_b64()
-        and body["schedule"]["weekend"] == edit.schedule_weekend.to_b64()
+def effective_rows(weekday_b64: str, weekend_b64: str) -> tuple[bytes, ...]:
+    """The 7 rows (Mon..Sun) the agent really reads: Mon-Fri from the weekday grid, Sat-Sun from the weekend grid.
+
+    The other 7 of the 14 rows are never read (``Policy.schedule_for``, ``RulesSnapshot.from_policy``),
+    so a change confined to them is not a change of the child's rules.
+    """
+    weekday, weekend = base64.b64decode(weekday_b64), base64.b64decode(weekend_b64)
+    return tuple(
+        (weekday if day < _WEEKDAY_ROWS else weekend)[day * _ROW_BYTES : (day + 1) * _ROW_BYTES] for day in range(7)
     )
+
+
+def _effective(schedule: JsonObject) -> tuple[bytes, ...]:
+    return effective_rows(schedule["weekday"], schedule["weekend"])
+
+
+def same_settings(body: JsonObject, edit: PolicyEdit) -> bool:
+    """True if ``edit`` would change neither the quotas nor an effective schedule row of ``body`` (a no-op publish)."""
+    return body["quota_min"] == {"weekday": edit.quota_weekday, "weekend": edit.quota_weekend} and _effective(
+        body["schedule"]
+    ) == effective_rows(edit.schedule_weekday.to_b64(), edit.schedule_weekend.to_b64())
 
 
 def next_body(
@@ -118,19 +136,29 @@ def _schedule_summary(body: JsonObject) -> JsonObject:
     return {"weekday_b64": body["schedule"]["weekday"], "weekend_b64": body["schedule"]["weekend"]}
 
 
+def _quota_key(body: JsonObject) -> object:
+    return body["quota_min"]
+
+
+def _schedule_key(body: JsonObject) -> object:
+    return _effective(body["schedule"])
+
+
 def audit_changes(old_body: JsonObject | None, new_body: JsonObject) -> list[AuditChange]:
     """One ``(action, old, new)`` per group (quota, schedule) that differs; ``old`` is ``None`` for a first policy.
+
+    The schedule group differs only when one of the 7 effective rows does (see ``effective_rows``).
 
     ``new`` also names the ``policy_version`` it took effect in. Only ints and strings: the audit hash is JCS.
     """
     version = {"policy_version": new_body["version"]}
     changes: list[AuditChange] = []
-    for action, summary in (
-        (POLICY_QUOTA_UPDATED, _quota_summary),
-        (POLICY_SCHEDULE_UPDATED, _schedule_summary),
+    for action, summary, key in (
+        (POLICY_QUOTA_UPDATED, _quota_summary, _quota_key),
+        (POLICY_SCHEDULE_UPDATED, _schedule_summary, _schedule_key),
     ):
+        if old_body is not None and key(old_body) == key(new_body):
+            continue
         old = None if old_body is None else summary(old_body)
-        new = summary(new_body)
-        if old != new:
-            changes.append((action, old, {**new, **version}))
+        changes.append((action, old, {**summary(new_body), **version}))
     return changes

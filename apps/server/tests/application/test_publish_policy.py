@@ -200,6 +200,20 @@ async def test_f1_1_publish_same_settings_is_noop(
     assert nudger.calls == []
 
 
+async def test_f1_2_publish_change_in_an_ignored_row_is_noop(
+    publish: PublishPolicy, db: Database, seed: Seed, add_policy: AddPolicy, nudger: RecordingNudger
+) -> None:
+    """Saturday of the weekday grid is never read by the agent: no new version, no audit, no nudge."""
+    family = await seed()
+    await _seed_v41(family, add_policy)
+    saturday_in_weekday_grid = OPEN.with_slot(5, 20, open_=False)
+    edit = PolicyEdit(60, 120, saturday_in_weekday_grid, OPEN)
+    assert await publish(_parent(family), family.child_id, edit, 41, IP) == PublishResult(41, False)
+    assert [p.version for p in await _policies(db, family.child_id)] == [41]
+    assert await _audit(db) == []
+    assert nudger.calls == []
+
+
 async def test_f1_1_publish_stale_base_version_is_409(
     publish: PublishPolicy, db: Database, seed: Seed, add_policy: AddPolicy, nudger: RecordingNudger
 ) -> None:
