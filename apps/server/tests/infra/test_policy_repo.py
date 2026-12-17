@@ -69,14 +69,6 @@ async def test_f4_6_system_actor_reads_no_policy(db: Database, seed: Seed, add_p
         await _latest(db, family.child_id, Actor.system())
 
 
-async def test_f4_6_admin_actor_reads_no_policy(db: Database, seed: Seed, add_policy: AddPolicy) -> None:
-    """No admin access to a child's data through the application (spec T-085 §3.10 item 2)."""
-    family = await seed()
-    await add_policy(family.child_id, 1)
-    with pytest.raises(NotFound):
-        await _latest(db, family.child_id, Actor.admin(uuid.uuid4()))
-
-
 ISSUED = datetime(2026, 12, 9, 8, 30, 15, tzinfo=UTC)
 
 

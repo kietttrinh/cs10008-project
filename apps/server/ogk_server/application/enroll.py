@@ -56,7 +56,7 @@ def enroll_code_hash(canonical_code: str) -> str:
 
 
 class IssueEnrollCode:
-    """A parent (or admin) creates a pairing code for one of their children."""
+    """A parent creates a pairing code for one of their children (the parent's consent)."""
 
     def __init__(self, uow: UnitOfWork, clock: Clock) -> None:
         self._uow = uow
@@ -64,8 +64,8 @@ class IssueEnrollCode:
 
     async def __call__(self, actor: Actor, child_id: uuid.UUID) -> str:
         """The code to show the parent, ``XXXX-XXXX``. ``NotFound`` if the actor may not pair this child."""
-        if actor.role not in ("parent", "admin"):
-            raise NotFound  # only a parent can consent; the child's own view cannot
+        if actor.role != "parent":
+            raise NotFound  # only a parent can consent: not the child's view, not the system
         code = "".join(secrets.choice(CROCKFORD_ALPHABET) for _ in range(ENROLL_CODE_LEN))
         async with self._uow as uow:
             child = await uow.children.get_owned(child_id, actor)

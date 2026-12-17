@@ -18,9 +18,10 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from types import TracebackType
-from typing import Any, Literal, Protocol, Self
+from typing import Any, Literal, Protocol, Self, get_args
 
-ActorRole = Literal["parent", "admin", "child-view", "system"]
+# No admin role (spec T-085 §3.10 item 2, T-050): the operator uses the server CLI as ``system``.
+ActorRole = Literal["parent", "child-view", "system"]
 
 
 class NotFound(Exception):
@@ -36,10 +37,9 @@ class Actor:
     """Who performs an action, decided once by authentication and never widened afterwards.
 
     ``parent``: a dashboard account (``id``) that may carry the ``display`` name the child sees as
-    "rule set by" (NT4; T-050 fills it from the decrypted account name). ``admin``: kept only until
-    T-050 removes it (spec T-085 §3.10 item 2: no admin account); it never has a display name.
-    ``child-view``: read-only view of one child, derived from a device access token (``child_id``).
-    ``system``: an automatic job (no id).
+    "rule set by" (NT4; T-050 fills it from the decrypted account name). ``child-view``: read-only
+    view of one child, derived from a device access token (``child_id``). ``system``: an automatic
+    job or the operator CLI (no id). Any other role, ``"admin"`` included, cannot be built (06 S15).
     """
 
     role: ActorRole
@@ -48,7 +48,9 @@ class Actor:
     display: str | None = None
 
     def __post_init__(self) -> None:
-        has_account = self.role in ("parent", "admin")
+        if self.role not in get_args(ActorRole):
+            raise ValueError(f"unknown actor role {self.role!r}")
+        has_account = self.role == "parent"
         if has_account != (self.id is not None) or (self.role == "child-view") != (self.child_id is not None):
             raise ValueError(f"incoherent actor for role {self.role!r}")
         if self.display is not None and self.role != "parent":
@@ -57,10 +59,6 @@ class Actor:
     @classmethod
     def parent(cls, account_id: uuid.UUID, display: str | None = None) -> Actor:
         return cls(role="parent", id=account_id, display=display)
-
-    @classmethod
-    def admin(cls, account_id: uuid.UUID) -> Actor:
-        return cls(role="admin", id=account_id)
 
     @classmethod
     def child_view(cls, child_id: uuid.UUID) -> Actor:
@@ -185,8 +183,8 @@ class DeviceRepo(Protocol):
     async def revoke(self, device_id: uuid.UUID, actor: Actor) -> bool:
         """Set an active device to ``revoked``; True only if this call changed it (so audit once).
 
-        ``system``/``admin``: any device; ``parent``: only devices of their children (else False,
-        nothing changes); other roles: ``NotFound``.
+        ``system`` (operator CLI, pairing): any device; ``parent``: only devices of their children
+        (else False, nothing changes); other roles: ``NotFound``.
         """
         ...
 
@@ -250,7 +248,7 @@ class RenewablePolicy:
 class PolicyRepo(Protocol):
     """Signed policies of a child, scoped by actor in the query (04 §5.5); ``add`` is T-020.
 
-    ``parent``: own children; ``child-view``: its own child; other roles (``admin``, ``system``):
+    ``parent``: own children; ``child-view``: its own child; ``system``:
     ``NotFound``: the operator reads no policy through the application (T-085 §3.10).
     A child the actor may not see looks exactly like a child without a policy.
     """
@@ -291,7 +289,7 @@ class AuditRepo(Protocol):
         old: dict[str, Any] | None = None,
         new: dict[str, Any] | None = None,
     ) -> None:
-        """Append one hash-chained row (05 §3.4); only ``parent``/``admin``/``system`` actors. No floats."""
+        """Append one hash-chained row (05 §3.4); only ``parent``/``system`` actors. No floats."""
         ...
 
     async def exists_since(self, action: str, target: str, since: datetime) -> bool:

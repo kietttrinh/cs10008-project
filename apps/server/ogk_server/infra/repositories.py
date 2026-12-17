@@ -40,14 +40,14 @@ class SqlChildRepo:
         self._s = session
 
     async def get_owned(self, child_id: uuid.UUID, actor: Actor) -> ChildRecord:
-        """The child if ``actor`` may see it (parent: own children; child-view: itself; admin: all)."""
+        """The child if ``actor`` may see it (parent: own children; child-view: itself)."""
         stmt = select(Child.id, Child.parent_id).where(Child.id == child_id)
         if actor.role == "parent":
             stmt = stmt.where(Child.parent_id == actor.id)
         elif actor.role == "child-view":
             stmt = stmt.where(Child.id == actor.child_id)
-        elif actor.role != "admin":
-            raise NotFound
+        else:
+            raise NotFound  # system and any other role read no child (no admin bypass, T-050)
         row = (await self._s.execute(stmt)).one_or_none()
         if row is None:
             raise NotFound  # 404, not 403: does not reveal that child_id exists
@@ -91,7 +91,7 @@ class SqlDeviceRepo:
         stmt = update(Device).where(Device.id == device_id, Device.status == "active").values(status="revoked")
         if actor.role == "parent":
             stmt = stmt.where(Device.child_id.in_(select(Child.id).where(Child.parent_id == actor.id)))
-        elif actor.role not in ("admin", "system"):
+        elif actor.role != "system":
             raise NotFound
         changed = await _changed_one(self._s, stmt)
         if changed:

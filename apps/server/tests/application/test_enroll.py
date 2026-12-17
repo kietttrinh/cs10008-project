@@ -85,22 +85,13 @@ async def test_f4_5_parent_cannot_issue_a_code_for_another_family(
     assert await _codes(db) == []
 
 
-async def test_f4_5_only_a_parent_or_admin_can_consent_to_pairing(
-    db: Database, issue: IssueEnrollCode, seed: Seed
-) -> None:
+async def test_f4_5_only_a_parent_can_consent_to_pairing(db: Database, issue: IssueEnrollCode, seed: Seed) -> None:
     """A code is the parent's consent (Decree 13/2023): the child's own view may not create one."""
     family = await seed()
     for actor in (Actor.child_view(family.child_id), Actor.system()):
         with pytest.raises(NotFound):
             await issue(actor, family.child_id)
     assert await _codes(db) == []
-
-
-async def test_f4_5_admin_can_issue_a_code(db: Database, issue: IssueEnrollCode, seed: Seed) -> None:
-    """Used by the dev CLI (tools/dev_enroll_code.py) for the week-2 demo."""
-    family = await seed()
-    assert DISPLAY.match(await issue(Actor.admin(uuid.uuid4()), family.child_id))
-    assert len(await _codes(db)) == 1
 
 
 # --- EnrollDevice ----------------------------------------------------------------------------
