@@ -804,7 +804,28 @@ def test_t083_verify_is_one_call_that_converts_enums_to_text_and_tolerates_a_mis
         assert converted in text
     assert "Get-NetFirewallPortFilter" in text and "Get-NetFirewallAddressFilter" in text
     assert "Get-NetFirewallApplicationFilter" in text and "$r = $_" in text
+    # Lists are joined in PowerShell: Windows PowerShell 5.1's ConvertTo-Json (depth 2) turns a list
+    # at that depth into one space-separated string, seen on a real Windows runner (T-083).
+    assert "RemotePort = (@($p.RemotePort) -join ',')" in text
+    assert "RemoteAddress = (@($a.RemoteAddress) -join ',')" in text
     assert call[-3:] == ("|", "ConvertTo-Json", "-Compress")
+
+
+def test_t083_a_joined_address_list_is_read_as_its_items() -> None:
+    harness = start_state("clean")
+    harness.store.tamper = lambda rows: [
+        {**row, "RemoteAddress": ",".join(row["RemoteAddress"]) if isinstance(row["RemoteAddress"], list)
+         else row["RemoteAddress"]} for row in rows
+    ]  # fmt: skip
+    harness.blocker.apply(ENDPOINTS)
+    assert len(harness.store.enabled_ids()) == RULES_IN_PLAN
+
+
+def test_t083_a_space_joined_address_list_is_still_a_mismatch() -> None:
+    harness = start_state("clean")
+    harness.store.tamper = change_first(RemoteAddress="192.0.2.1 2001:db8::53")
+    with pytest.raises(RuntimeError, match=r"^doh_stage_mismatch$"):
+        harness.blocker.apply(ENDPOINTS)
 
 
 def test_t083_verify_accepts_one_row_as_a_scalar_and_many_as_a_list() -> None:
