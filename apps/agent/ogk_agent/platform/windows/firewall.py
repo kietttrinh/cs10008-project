@@ -716,7 +716,8 @@ _ACTIVE_DOT_RULES = (
     "ForEach-Object",
     "{ $r = $_; $p = $r | Get-NetFirewallPortFilter; $a = $r | Get-NetFirewallAddressFilter;"
     " $f = $r | Get-NetFirewallApplicationFilter; [pscustomobject]@{ DisplayName = $r.DisplayName;"
-    " Protocol = $p.Protocol; RemotePort = $p.RemotePort; RemoteAddress = $a.RemoteAddress; Program = $f.Program } }",
+    " Protocol = $p.Protocol; RemotePort = (@($p.RemotePort) -join ',');"
+    " RemoteAddress = (@($a.RemoteAddress) -join ','); Program = $f.Program } }",
 )
 
 

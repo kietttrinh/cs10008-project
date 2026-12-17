@@ -1179,6 +1179,9 @@ def test_t082_readback_only_queries_owned_enabled_rules() -> None:
     assert "OGK-hard-" in command[where + 1]
     assert "Get-NetFirewallAddressFilter" in " ".join(command)
     assert "2001:db8::53" not in " ".join(command)
+    # Same depth trap as the staged readback (T-083): lists are joined before ConvertTo-Json.
+    assert "RemotePort = (@($p.RemotePort) -join ',')" in " ".join(command)
+    assert "RemoteAddress = (@($a.RemoteAddress) -join ',')" in " ".join(command)
 
 
 def spans_without(remotes: list[str], literal: str) -> frozenset[tuple[int, int, int]]:
