@@ -104,7 +104,7 @@ Request/response có dòng khởi đầu, header, body `[2-26]`…`[2-30]`. OGK 
 | 404 `no_policy` | `GET /policy` khi trẻ chưa có policy | Không xảy ra nếu agent làm theo heartbeat (`latest_policy_version: 0` thì không tải) |
 | 413 | Lô sự kiện quá lớn | Chia đôi lô |
 | 422 | Sai lược đồ (trường lạ) | Ghi log lỗi, bỏ sự kiện hỏng |
-| 429 | Vượt rate limit (`/enroll`: 5/phút/IP; heartbeat: 12/phút/thiết bị, burst 6; `GET /policy`: 6/phút/thiết bị, burst 3) | Tôn trọng header `Retry-After` (+ jitter); request bị 429 không tiêu mã/token, và không làm cạn bucket |
+| 429 | Vượt rate limit (`/enroll`: 5/phút/IP; heartbeat: 12/phút/thiết bị, burst 6; `GET /policy`: 6/phút/thiết bị, burst 3) | Tôn trọng header `Retry-After` (+ jitter); request bị 429 không tiêu mã/token, và không làm cạn bucket. *Hiện chỉ phía gọi `/enroll` làm vậy; sync client biến mọi 429 khác thành `sync_offline` và dùng backoff riêng (khoảng 1, 2, 4 s). Tôn trọng `Retry-After` ở `GET /policy` và heartbeat là việc tiếp theo của SV-Client (T-014).* |
 | 5xx | Lỗi server (OGK trả problem+json `internal_error`; 502/504 của Caddy thì body không phải JSON) | Backoff lũy thừa + jitter, giữ outbox |
 
 ### 3.3 Conditional GET cho chính sách
@@ -622,7 +622,7 @@ sequenceDiagram
 
 1. Phụ huynh lưu → server đẩy WS `refresh_policy` (nudge) → agent `GET /policy` ngay → **thường < 1 s**.
 2. Dự phòng khi WS đứt: heartbeat với chu kỳ **55 s ± 5 s** (danh nghĩa "60 s" nhưng luôn ≤ 60) → độ trễ tệ nhất ≤ 60 s + 1 RTT.
-3. Nếu `GET /policy` lỗi (429 kèm `Retry-After` ≤ 10 s, hết thời gian chờ, 5xx), agent thử lại; ở mỗi heartbeat agent so `latest_policy_version` với version đang áp dụng (không so với heartbeat trước), nên một lần tải hỏng sẽ được thử lại muộn nhất ở heartbeat kế tiếp. Agent đúng không bao giờ chạm giới hạn (heartbeat tối đa 1 lần/10 s, policy chỉ khi version đổi).
+3. Nếu `GET /policy` lỗi (429 kèm `Retry-After` ≤ 10 s, hết thời gian chờ, 5xx), agent thử lại; ở mỗi heartbeat agent so `latest_policy_version` với version đang áp dụng (không so với heartbeat trước), nên một lần tải hỏng sẽ được thử lại muộn nhất ở heartbeat kế tiếp. Agent đúng hiếm khi chạm giới hạn (heartbeat tối đa 1 lần/10 s, policy chỉ khi version đổi). Cho tới khi SV-Client (T-014) làm agent tôn trọng `Retry-After`, một `GET /policy` cứ lỗi sẽ được thử lại theo backoff riêng của agent (khoảng 1, 2, 4 s), nên request thứ 4 trong khoảng 8 s nhận 429; bucket đầy lại và lần thử kế tiếp thành công.
 
 ### 10.3 Ngân sách băng thông một ngày (máy dùng 24 h, trường hợp xấu nhất)
 

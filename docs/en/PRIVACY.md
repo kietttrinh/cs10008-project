@@ -1,4 +1,4 @@
-<!-- source: PRIVACY.md sha256: 78714846a7898bbb4621e26e058b758d8ac816b36374654b23e17dcbb5af694b — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: 2686ccca9445f174f35ebdd599df7425c24b26a18928c721b578728cc37d0a54 — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
@@ -39,10 +39,16 @@
 | Pairing code hash (`enroll_code`) | Pair a new device with the right child, or add another child to a paired PC | SHA-256 (the code itself is not stored) | Valid 10 minutes, single use; deleted with the child | Nobody |
 | Signup request (`signup_request`: encrypted email, HMAC of the email, token hash, language, creation, expiry, use times) | Check that the person registering can read that mailbox before the account is created, so nobody can register with someone else's email (T-085) | Email: AES-256-GCM, looked up by HMAC; token: SHA-256 only | The link expires after 15 minutes and works once; the encrypted email is removed as soon as the link is used; the row is kept 24 hours after creation (to count the limits of 3 mails per address and 50 mails per day), then deleted within the following day, with the encrypted email if the link was not used | Nobody |
 | Password reset token (`password_reset`: token hash, creation, expiry, use times) | Let the parent reset their password through an emailed link (T-085) | SHA-256 only (the link itself is not stored on the server) | The link expires after 5 minutes and works once; the row is kept 24 hours after creation (to count the limit of 20 mails per day), then deleted within the following day | Nobody |
+| Last time the device was seen (`device.last_seen`) | "Device silent for N minutes" alert | No encryption needed (a timestamp) | Overwritten at each heartbeat; deleted with the device | Parent |
+| Policy version running on the device (`device.last_policy_version`) | Detect a device stuck on an old policy | No encryption needed (a number) | Overwritten at each heartbeat; deleted with the device | Parent |
+| Agent version (`device.agent_version`) | Support: know which build is installed | No encryption needed | Overwritten at each heartbeat; deleted with the device | Parent |
+| Warning flags of the last heartbeat (`device.last_flags`, e.g. `clock_tamper`, `tray_unavailable`) | Tell the parent when the PC clock was changed or the tray was closed | Fixed codes only, no content | Overwritten at each heartbeat, no history; deleted with the device | Parent (the flags come from the child's own PC) |
 | *(T-084)* Device owner (`device.parent_id`) | A PC belongs to the parent who paired it, so removing one child never removes the PC or a sibling's data | Internal account id | Until the device or the account is removed | Not displayed |
 | *(T-084)* Pending removal of a child from a device (`device_removal`: `device_id`, `child_id`, `created_at`, the id of the last command sent, `done_at`) | Make sure a PC deletes a child's local data after an unbinding or a deletion, even when the PC was offline, through a signed command | Internal ids only | Until the PC reports the clean-up done (done rows are deleted by the daily retention job), or until the device is revoked; a new bind of the same child deletes a pending row at once | Parent |
 | *(T-084)* Link between a device and a child (`device_profile`: `device_id`, `child_id`, `created_at`) | Several children can use one PC and one child can use several PCs; checks that an event or command names a child that really uses that PC. **Contains no Windows account name or SID** | Internal ids only | Until the child, the device or the link is removed | Parent |
 | *(T-084)* Child targeted by a command (`command.child_id`) | A lock, extra-time or purge command acts on one child only (part of the signed command) | Internal id | Same as the command | Not displayed |
+
+The heartbeat (about once a minute) also sends `state`, `used_today_sec`, `budget_used`, `outbox_len`, `mono_uptime_sec` and `wall_clock_skew_sec`: the server validates them, then drops them; they are **not stored**. Daily usage is computed from events (§1). When the `clock_tamper` flag is newly raised, the server appends one audit row `device.clock_tamper_detected` (no clock skew, no IP; §4).
 
 The `ogk_lang` cookie (`vi`/`en`, 1 year) only stores the language choice on the login page; it is not used for tracking.
 
@@ -81,9 +87,9 @@ When a parent registers or asks for a password reset (T-085), their email addres
 | `old_value`, `new_value` | Know how the rule changed | 1 year | Parent; child |
 | `prev_hash`, `hash` | Detect modified/deleted log entries | 1 year | Not displayed |
 
-The `device.clock_tamper_detected` row is written by the system when the child's PC reports that its clock was changed: it holds only the device id and the time (no clock skew, no IP), at most 1 row per hour per device. Like every audit row it is kept 1 year, even after the device is removed. The child can see it together with the changes to their own rules (NT5).
+The `device.clock_tamper_detected` row is written by the system when the child's PC reports that its clock was changed: it holds only the device id and the time (no clock skew, no IP), at most 1 row per hour per device. Like every audit row it is kept 1 year, even after the device is removed. The child is meant to see it together with the changes to their own rules (NT5); no tray or audit-page screen shows it yet, so until a task delivers that the child cannot see what is reported.
 
-The `device.deprovisioned` row is written by the system when a PC with no child profile left confirms that it has removed its local data and the server revokes that device (T-084 §3.10): it holds only the device id and the time (no IP, no usage data), one row per device. Like every audit row it is kept 1 year, even after the device is removed; the parent can see it.
+*(T-084, T-094)* The `device.deprovisioned` row will be written by the system when the server revokes an idle PC, that is a PC with no child profile left whose every signed `deprovision` command has the result `done`, or that has been idle for 30 days (T-084 §3.10). No heartbeat revokes a device. It holds only the device id and the time (no IP, no usage data), one row per device. Like every audit row it is kept 1 year, even after the device is removed; the parent can see it.
 
 For actions run through the server CLI, the audit records `actor_role = system` and the operator's Linux user name (`operator`), so it is known who is responsible (T-085). There is no admin account.
 

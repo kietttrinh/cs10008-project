@@ -86,8 +86,10 @@ class Heartbeat(BaseModel):
     ``active_child_id`` and ``policy_versions``. Otherwise ``policy_versions`` maps each child the
     agent holds to its applied version (≤ ``MAX_PROFILES_PER_DEVICE``), and ``policy_version`` /
     ``state`` / ``used_today_sec`` / ``budget_used`` describe ``active_child_id`` (``None`` when no
-    mapped child is active). Absent (``None``) and empty (``{}``) differ on purpose: only ``{}``
-    can acknowledge a deprovisioning (T-084 §3.10). Neither field is stored.
+    mapped child is active). Absent (``None``) and empty (``{}``) differ on purpose, and the two
+    fields are a pair: the serializer keeps ``active_child_id`` only when it was set. An empty map
+    is a hint that the PC serves no child: it only pauses sync and never erases or revokes anything;
+    erasure needs the signed ``deprovision`` command (T-084 §3.10, T-094). Neither field is stored.
     """
 
     model_config = ConfigDict(extra="forbid")
