@@ -24,7 +24,7 @@ import structlog
 from ogk_core.protocol.ipc import RequestReason
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from ogk_agent.store.atomic import replace_with_retry
+from ogk_agent.store.atomic import read_bytes_with_retry, replace_with_retry
 
 log = structlog.get_logger()
 
@@ -96,8 +96,7 @@ class RequestStore:
     def load(self) -> list[StoredRequest]:
         """The stored requests; empty after a first run or after a damaged file was moved aside."""
         try:
-            with self._path.open("rb") as handle:
-                raw = handle.read(MAX_FILE_BYTES + 1)
+            raw = read_bytes_with_retry(self._path, limit=MAX_FILE_BYTES)
         except FileNotFoundError:
             return []
         try:
