@@ -5,6 +5,7 @@ Owner: SV-Server · Task: T-011
 
 from __future__ import annotations
 
+import os
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -25,14 +26,19 @@ if TYPE_CHECKING:
     from conftest import Family, Seed
 
 AGENT_IP = "203.0.113.7"
+PUBLIC_ORIGIN = "https://ogk.test"  # the dashboard origin the CSRF checks compare against (T-050)
 
 Call = Callable[..., Awaitable[httpx.Response]]
 
 
-def _key_file(path: Path) -> Path:
-    path.write_bytes(Ed25519PrivateKey.generate().private_bytes_raw())
+def _raw_file(path: Path, raw: bytes) -> Path:
+    path.write_bytes(raw)
     path.chmod(0o600)
     return path
+
+
+def _key_file(path: Path) -> Path:
+    return _raw_file(path, Ed25519PrivateKey.generate().private_bytes_raw())
 
 
 @pytest.fixture
@@ -44,6 +50,8 @@ def settings(tmp_path: Path, db: Database) -> Settings:
         token_kid="tok-2026-11",
         policy_key_file=_key_file(tmp_path / "policy.key"),
         policy_kid="srv-2026-11",
+        lookup_key_file=_raw_file(tmp_path / "lookup.key", os.urandom(32)),
+        public_origin=PUBLIC_ORIGIN,
     )
 
 

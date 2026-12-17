@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import importlib.util
+import os
 import pathlib
 import re
 import uuid
@@ -174,6 +175,11 @@ def policy_key(database: pathlib.Path, tmp_path: pathlib.Path, monkeypatch: pyte
         path.chmod(0o600)
         monkeypatch.setenv(f"OGK_{name.upper()}_KEY_FILE", str(path))
         keys[name] = key
+    lookup = tmp_path / "lookup.key"
+    lookup.write_bytes(os.urandom(32))
+    lookup.chmod(0o600)
+    monkeypatch.setenv("OGK_LOOKUP_KEY_FILE", str(lookup))
+    monkeypatch.setenv("OGK_PUBLIC_ORIGIN", "http://127.0.0.1:8000")
     monkeypatch.setenv("OGK_TOKEN_KID", "tok-2026-12")
     monkeypatch.setenv("OGK_POLICY_KID", POLICY_KID)
     monkeypatch.setenv("OGK_ENV", "dev")  # --demo-policy runs only on a dev server
