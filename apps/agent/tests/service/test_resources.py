@@ -148,3 +148,34 @@ def test_f2_6_doh_list_uses_service_data_dir_then_ships_five_hosts(
     ]
     (tmp_path / "doh_endpoints.csv").write_text("host,ip,note\noverride.test,192.0.2.1,n\n", encoding="utf-8")
     assert resources.find_doh_endpoints() == (DohEndpoint("override.test", ("192.0.2.1",)),)
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://Ogk-Server.example:8443/api/v1?x=1#frag", "ogk-server.example"),
+        ("https://user:secret@ogk-server.example/path", "ogk-server.example"),  # pragma: allowlist secret
+        ("https://ogk-server.example.", "ogk-server.example"),  # ONE trailing dot is stripped
+        ("https://ogk-server.example..", None),  # a doubled trailing dot is not a name
+        ("https://a..example", None),  # an empty label
+        ("https://.example", None),
+        ("https://bücher.example/x", "xn--bcher-kva.example"),  # international names become ASCII (IDNA)
+        ("https://BÜCHER.Example", "xn--bcher-kva.example"),
+        ("https://192.0.2.7/api", None),
+        ("https://[2001:db8::7]:8443/", None),
+        ("https://localhost:8000", None),  # one label: not a name the NT6 list may hold
+        ("https://-bad-.example", None),
+        ("https://1.2.3.999", None),  # not a real IP, but the last label is all digits: not a DNS name
+        ("https://" + "a" * 64 + ".example", None),  # a label longer than 63 bytes
+        ("https://" + ".".join(["abcdefghi"] * 30) + ".example", None),  # longer than 253 bytes
+        ("not a url", None),
+        ("https://", None),
+        ("", None),
+        (None, None),
+        (42, None),
+    ],
+)
+def test_t064_server_url_host_returns_only_a_valid_dns_host_name(url: object, expected: str | None) -> None:
+    from ogk_agent.service import resources
+
+    assert resources.server_url_host(url) == expected

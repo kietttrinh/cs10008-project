@@ -1,4 +1,4 @@
-<!-- source: PRIVACY.md sha256: 2686ccca9445f174f35ebdd599df7425c24b26a18928c721b578728cc37d0a54 — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: 111be2b3efc5666ef1f233aa6323848638cb0efc5e980ee5c3805bfc821109df — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
@@ -112,7 +112,9 @@ IPC `PolicyChanges` and the child view of the audit page show only signed policy
 | Refresh token and hash marking an in-flight rotation (`secrets/refresh_token.bin` and `secrets/refresh_uncertain.bin` on Windows, encrypted with DPAPI) | Authenticate the device and prevent token reuse after an uncertain rotation | Replaced on successful rotation. The hash is cleared once the outcome is known to be safe and retained if the outcome is uncertain. The access token stays in memory. Removed at uninstall by the installer planned in T-060 (the current development removal script keeps the data folder). A `purge` keeps both files, because they are a device credential and not child data |
 | SHA-256 cache of executables (`path, size, mtime, hash`) | Avoid rehashing large files | Until uninstall |
 | DNS cache (RAM) | Speed | Per TTL, lost on shutdown |
-| Technical logs (no `subject`) | Debugging | 5 files × 2 MB, rotated |
+| Technical logs (no `subject`; fixed event codes only, for example `dot_fallback`, `dot_pin_mismatch`, `dot_connected`; never query names, resolver addresses or pins) | Debugging | 5 files × 2 MB, rotated |
+| Optional DNS-over-TLS settings in `%ProgramData%\OGK\config.toml` (`dot_mode`, `dot_server` = the resolver's IP address, `dot_pin_sha256` = hash of its public key) | Encrypt the hop to the family's resolver and pin its key (T-064); set by the parent or administrator, a Standard account cannot edit the file (T-053); **never sent to the server** | Until uninstall; visible to the parent/administrator |
+| "No DoT" memory (per resolver address) | Do not retry a resolver that did not answer DoT on every query | 10 minutes, RAM only, lost on restart |
 | The child's tray language (`%APPDATA%\OGK\prefs.json`) | Show the language the child chose; **never sent to the server**, the parent cannot force it | Until uninstall |
 | Rule change log, one file per child (`rule_changes\<child_id>.jsonl`): rule codes, numbers, blocked domain and app names, category verdicts and the SafeSearch level, the parent's display name, policy issue times, and a rule snapshot for comparison (including executable hashes) | Let the child see what their parents changed, even while offline | Keep up to 100 newest entries per child. The `purge` command keeps this file because it holds rules. A child's tray reads only that child's file. Removed when the child is unbound or at uninstall |
 | Messages between the tray and the service over the local channel (named pipe): status, remaining time, seconds per program today, reason codes, blocked app or domain names, idle seconds, the file name of the program in use, the child's requests | Show them to the child and count time correctly; **this channel sends nothing off the PC** | Memory only; this channel stores nothing |
@@ -120,6 +122,8 @@ IPC `PolicyChanges` and the child view of the audit page show only signed policy
 ## 6. What OGK **NEVER** collects
 
 Windows account names (only an account's SID is kept, on the PC, in the mapping of §5; neither ever leaves the PC) · full URLs · window titles · content of messages/emails/documents · keystrokes · screenshots · camera/microphone · location · contacts · detailed browser history · raw device MAC/serial numbers · search query contents.
+
+DNS questions go to the resolver that the family's network uses; optional DoT (§5) encrypts only that hop, the resolver still sees the questions, and OGK has no built-in resolver.
 
 ## 7. Rights of the parent and the child
 

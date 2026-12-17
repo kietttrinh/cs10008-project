@@ -111,7 +111,9 @@ IPC `PolicyChanges` và góc nhìn của trẻ trên trang nhật ký kiểm to�
 | Refresh token và dấu băm khi đang xoay token (`secrets/refresh_token.bin`, `secrets/refresh_uncertain.bin` trên Windows, mã hóa bằng DPAPI) | Xác thực thiết bị và tránh dùng lại token khi chưa rõ kết quả xoay | Thay token khi xoay thành công. Xóa dấu băm khi biết kết quả an toàn; nếu kết quả chưa rõ thì giữ dấu băm. Access token chỉ nằm trong bộ nhớ. Được xóa khi gỡ cài đặt bằng bộ cài đặt dự kiến ở T-060 (script gỡ dịch vụ dùng khi phát triển hiện vẫn giữ lại thư mục dữ liệu). Lệnh `purge` giữ lại cả hai tệp vì chúng là thông tin xác thực của thiết bị chứ không phải dữ liệu của trẻ |
 | Cache SHA-256 file thực thi (`path, size, mtime, hash`) | Không băm lại file lớn | Đến khi gỡ cài đặt |
 | Cache DNS (RAM) | Tăng tốc | Theo TTL, mất khi tắt máy |
-| Log kỹ thuật (không chứa `subject`) | Gỡ lỗi | 5 file × 2 MB xoay vòng |
+| Log kỹ thuật (không chứa `subject`; chỉ có mã sự kiện cố định, ví dụ `dot_fallback`, `dot_pin_mismatch`, `dot_connected`; không bao giờ có tên truy vấn, địa chỉ resolver hay pin) | Gỡ lỗi | 5 file × 2 MB xoay vòng |
+| Cài đặt DNS-over-TLS tùy chọn trong `%ProgramData%\OGK\config.toml` (`dot_mode`, `dot_server` = địa chỉ IP của resolver, `dot_pin_sha256` = hash của khóa công khai của nó) | Mã hóa chặng tới resolver của gia đình và ghim khóa của nó (T-064); do phụ huynh hoặc quản trị viên đặt, tài khoản Standard không sửa được file (T-053); **không bao giờ gửi lên server** | Đến khi gỡ cài đặt; phụ huynh/quản trị viên xem được |
+| Bộ nhớ "không có DoT" (theo từng địa chỉ resolver) | Không thử lại resolver đã không trả lời DoT ở mọi truy vấn | 10 phút, chỉ trong RAM, mất khi khởi động lại |
 | Ngôn ngữ tray của trẻ (`%APPDATA%\OGK\prefs.json`) | Hiển thị đúng ngôn ngữ trẻ chọn; **không gửi lên server**, phụ huynh không ép được | Đến khi gỡ cài đặt |
 | Nhật ký thay đổi quy tắc, mỗi trẻ một tệp (`rule_changes\<child_id>.jsonl`): mã quy tắc, số liệu, tên miền và ứng dụng bị chặn, phán quyết theo danh mục và mức SafeSearch, tên hiển thị của phụ huynh, thời điểm phát hành policy và bản chụp quy tắc để so sánh (gồm mã băm file thực thi) | Trẻ xem được cha mẹ đã thay đổi quy tắc nào, kể cả khi mất mạng | Giữ tối đa 100 mục mới nhất cho mỗi trẻ. Lệnh `purge` giữ lại tệp vì tệp lưu quy tắc. Tray của một trẻ chỉ đọc tệp của trẻ đó. Xóa khi trẻ bị gỡ liên kết hoặc khi gỡ cài đặt |
 | Tin nhắn giữa tray và service qua kênh cục bộ (named pipe): trạng thái, thời gian còn lại, số giây đã dùng hôm nay theo từng chương trình, mã lý do, tên ứng dụng hoặc tên miền bị chặn, số giây không thao tác, tên file chương trình đang dùng, lời xin của trẻ | Hiển thị cho trẻ và đếm giờ đúng; **kênh này không gửi gì ra khỏi máy** | Chỉ trong bộ nhớ, kênh này không lưu |
@@ -119,6 +121,8 @@ IPC `PolicyChanges` và góc nhìn của trẻ trên trang nhật ký kiểm to�
 ## 6. Những gì OGK **KHÔNG BAO GIỜ** thu thập
 
 Tên tài khoản Windows (chỉ SID của tài khoản được giữ, trên máy, trong ánh xạ ở §5; cả hai không bao giờ rời khỏi máy) · URL đầy đủ · tiêu đề cửa sổ · nội dung tin nhắn/email/tài liệu · phím gõ · ảnh chụp màn hình · camera/micro · vị trí · danh bạ · lịch sử trình duyệt chi tiết · MAC/serial thiết bị thô · nội dung truy vấn tìm kiếm.
+
+Các câu hỏi DNS đi tới resolver mà mạng của gia đình dùng; DoT tùy chọn (§5) chỉ mã hóa chặng đó, resolver vẫn thấy các câu hỏi, và OGK không có resolver cài sẵn.
 
 ## 7. Quyền của phụ huynh và trẻ
 
