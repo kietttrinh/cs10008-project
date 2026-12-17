@@ -1,0 +1,107 @@
+"""SQLAlchemy Unit of Work (02 §4.5, 05 §3.2) and its FastAPI dependency ``get_uow``.
+
+Each ``async with uow:`` opens one session = one transaction and builds the repositories on it.
+``commit()`` makes the writes durable; leaving the block without it (or on an exception) rolls
+everything back, so e.g. device + tokens + audit are written together or not at all. After the
+block the repositories are removed, so they cannot be used outside a transaction by mistake.
+
+T-012: a commit that revoked devices evicts them from the ``DeviceStatusCache`` right after it
+succeeds, so no use case can forget to, and a rolled-back revoke evicts nothing.
+
+Owner: SV-Server · Task: T-011, T-012
+"""
+
+from __future__ import annotations
+
+from types import TracebackType
+from typing import Self
+
+from fastapi import Request
+from ogk_core.domain.clock import Clock
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from ogk_server.auth.device_cache import DeviceStatusCache
+from ogk_server.infra.audit import SqlAuditRepo
+from ogk_server.infra.repositories import (
+    SqlChildRepo,
+    SqlDeviceRepo,
+    SqlEnrollCodeRepo,
+    SqlPolicyRepo,
+    SqlRefreshTokenRepo,
+)
+
+_REPOS = ("children", "devices", "enroll_codes", "refresh_tokens", "policies", "audit")
+
+
+class SqlUnitOfWork:
+    """Implements ``application.ports.UnitOfWork``. One instance per request; not re-entrant."""
+
+    children: SqlChildRepo
+    devices: SqlDeviceRepo
+    enroll_codes: SqlEnrollCodeRepo
+    refresh_tokens: SqlRefreshTokenRepo
+    policies: SqlPolicyRepo
+    audit: SqlAuditRepo
+
+    def __init__(
+        self,
+        sessions: async_sessionmaker[AsyncSession],
+        clock: Clock,
+        *,
+        read_only: bool = False,
+        device_cache: DeviceStatusCache | None = None,
+    ) -> None:
+        """``read_only=True`` with ``Database.read_sessions``: never takes the write lock, cannot commit.
+
+        ``device_cache``: where committed revokes are evicted; None when nothing caches devices.
+        """
+        self._sessions = sessions
+        self._clock = clock
+        self.read_only = read_only
+        self._device_cache = device_cache
+        self._session: AsyncSession | None = None
+
+    async def __aenter__(self) -> Self:
+        if self._session is not None:
+            raise RuntimeError("unit of work already in use (not re-entrant)")
+        self._session = self._sessions()
+        self.children = SqlChildRepo(self._session)
+        self.devices = SqlDeviceRepo(self._session)
+        self.enroll_codes = SqlEnrollCodeRepo(self._session)
+        self.refresh_tokens = SqlRefreshTokenRepo(self._session)
+        self.policies = SqlPolicyRepo(self._session)
+        self.audit = SqlAuditRepo(self._session, self._clock)
+        return self
+
+    async def __aexit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
+    ) -> None:
+        session, self._session = self._session, None
+        for name in _REPOS:
+            self.__dict__.pop(name, None)
+        if session is not None:
+            try:
+                await session.rollback()  # no-op after commit(); discards anything uncommitted
+            finally:
+                await session.close()
+
+    async def commit(self) -> None:
+        if self._session is None:
+            raise RuntimeError("commit() outside 'async with uow'")
+        if self.read_only:
+            raise RuntimeError("commit() on a read-only unit of work")
+        await self._session.commit()
+        if self._device_cache is not None and self.devices.revoked:
+            self._device_cache.evict(self.devices.revoked)
+        self.devices.revoked.clear()  # a later commit in the same block evicts only its own revokes
+
+
+def get_uow(request: Request) -> SqlUnitOfWork:
+    """FastAPI dependency: a fresh unit of work on the application's database and clock."""
+    state = request.app.state
+    return SqlUnitOfWork(state.db.sessions, state.clock, device_cache=getattr(state, "device_cache", None))
+
+
+def get_read_uow(request: Request) -> SqlUnitOfWork:
+    """FastAPI dependency for lookups only: runs beside the writer instead of queuing for its lock."""
+    return SqlUnitOfWork(request.app.state.db.read_sessions, request.app.state.clock, read_only=True)

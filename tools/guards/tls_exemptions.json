@@ -1,0 +1,1 @@
+{"files": {"apps/agent/ogk_agent/modules/dns_guard/dot_upstream.py": {"CERT_NONE": 1, "check_hostname = False": 1}}}

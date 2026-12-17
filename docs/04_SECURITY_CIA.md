@@ -45,6 +45,7 @@ Mỗi mũi tên đi qua ranh giới = phải có xác thực + kiểm tra đầu
 | **S**poofing | Giả server (Wi-Fi giả, ARP spoofing) | Người trong LAN | C, I | TLS 1.3 + **ghim SPKI** | Chạy mitmproxy → agent từ chối |
 | S | Giả agent gửi sự kiện sai | Người có token cũ | I | Access 15 phút, refresh xoay vòng, **phát hiện tái sử dụng** → thu hồi cả họ token | Dùng refresh 2 lần → cả hai bị thu hồi |
 | S | Đoán mật khẩu phụ huynh | Bất kỳ ai | C, I | Argon2id, ≥ 10 ký tự, khóa 15 phút sau 5 lần, rate-limit IP, TOTP | Script brute-force → 423/429 |
+| S | Tên hiển thị vô hình hoặc giả hệ thống ("OGK", "Hệ thống") khiến trẻ không biết ai đặt luật (NT4) | Bất kỳ ai đăng ký | I | `validate_display_name` ở cả server và agent: NFC, chỉ nhận chữ cái Latin (tiếng Việt, tiếng Anh), chữ số, khoảng trắng và vài dấu câu, nên không có ký tự ẩn, ký tự lấp chỗ hay chữ giống hệt từ bảng chữ khác (`ОGК` Cyrillic); bắt buộc có chữ hoặc số; chặn tên **chứa** từ dành riêng ("OGK Support"). Agent không bao giờ bỏ một policy đã ký vì tên hiển thị, mà hiện "Bố mẹ của bạn" (T-085) | Đăng ký tên U+200B, "OGK", `ОGК` hoặc "Hệ thống OGK" → 422 |
 | S | Trẻ giả tray gửi "unlock" qua pipe | Trẻ | I | Pipe chỉ nhận **yêu cầu** (xin giờ), không nhận lệnh; mọi mở khóa phải là lệnh **ký bởi server** | Gửi `{"cmd":"unlock"}` qua pipe → bị bỏ qua |
 | **T**ampering | Sửa policy cache trong `C:\ProgramData\OGK` | Trẻ (nếu có quyền) | I | ACL chỉ SYSTEM/Admins ghi + **chữ ký Ed25519** + chống rollback version | Sửa 1 byte → `PolicyRejected` |
 | T | Lùi đồng hồ để kéo dài giờ | Trẻ (cần Admin để đổi giờ — nhưng vẫn phòng) | I | Đếm bằng `monotonic`; ngày xác định bằng giờ server; "high-water mark" thời gian | Lùi 3 h → quota không tăng |
@@ -52,12 +53,29 @@ Mỗi mũi tên đi qua ranh giới = phải có xác thực + kiểm tra đầu
 | T | Giấu chủ sở hữu hoặc nội dung của chương trình đã sao chép khỏi AppGuard bằng `icacls` (R1, R2) | Trẻ có kỹ thuật và có công thức sẵn | I | Hiện nay: tài khoản Standard; AppGuard không cần biết chủ sở hữu với chương trình nằm ngoài `%SystemRoot%`; luật theo tên là lớp thứ hai. **Rủi ro còn lại:** bản sao trong `%SystemRoot%\Tasks` mà chủ sở hữu không đọc được vẫn được bảo vệ (fail closed), và file không đọc được nội dung thì không băm được. Cách sửa dự kiến: đọc chủ sở hữu và nội dung bằng backup semantics (xem `docs/specs/T-030.md` §8c) | Hướng dẫn Windows T-030 bước 10 (hiện nay: bản sao KHÔNG bị kết thúc) |
 | T | Sửa DB server làm giả audit | Người vào được server | I | Audit append-only + **hash chain** + xuất định kỳ | Sửa 1 dòng → `verify_chain()` báo vị trí |
 | **R**epudiation | Phụ huynh chối đã đổi luật | Phụ huynh | I | Audit: ai, lúc nào, IP, cũ/mới; trẻ xem được | — |
-| **I**nformation disclosure | Nghe lén đường truyền | Người trong LAN/ISP | C | TLS 1.3; DNS upstream qua DoT (tùy chọn) | Lab Wireshark L2/L4 |
+| **I**nformation disclosure | Nghe lén đường truyền | Người trong LAN/ISP | C | TLS 1.3; DNS upstream qua DoT (`dot_mode`, T-064: `opportunistic` che câu hỏi khỏi kẻ quan sát thụ động; `strict` với khóa đã ghim còn chống được kẻ tấn công chủ động; chỉ bảo vệ chặng agent → resolver). DoT chỉ che phần chữ của câu hỏi DNS: IP đích, SNI của các kết nối TLS của chính trẻ, thời điểm, lượng dữ liệu và việc có một phiên DoT tới resolver vẫn nhìn thấy được | Lab Wireshark L2; L2-DoT (`l2dot`) đang chờ #69 (chưa có trên nhánh này), tạm thời dùng quy trình thủ công trong `docs/guides/WINDOWS_TESTING.md` |
+| I | Hạ cấp hoặc câu trả lời giả khi bật DoT (`opportunistic`) | Kẻ tấn công chủ động trên đường tới resolver | C, I | `strict` không bao giờ dùng cổng 53 cho tên thông thường; pin SPKI được kiểm tra trước byte DNS đầu tiên; cài đặt DoT không hợp lệ thì fail closed (`SERVFAIL`, không bao giờ dạng rõ, ngoại trừ các tên NT6 và đúng tên server OGK, vẫn được phân giải dạng rõ); `opportunistic` ghi rõ rằng nó không xác thực | `test_t064_strict_never_uses_port_53`, `test_t064_wrong_key_server_receives_zero_dns_bytes`, `test_t064_invalid_dot_config_fails_closed_through_service_startup`; lab `l2dot` (đang chờ #69) |
 | I | **IDOR**: phụ huynh A đọc báo cáo con của B bằng cách đổi `child_id` | Phụ huynh khác | C | Repository luôn lọc `WHERE child.parent_id = :current_user` ở **tầng truy vấn**; trả 404 | Test tự động với 2 tài khoản |
+| I | Dò email qua đăng ký | Bất kỳ ai | C | Hai yêu cầu đăng ký và quên mật khẩu luôn trả 202 giống nhau; handler không đụng tới cơ sở dữ liệu; không gửi mail tới email đã có tài khoản (T-085) | Đăng ký email đã có → 202, không có mail |
 | I | Lộ DB server | Người vào được server | C | AES-256-GCM cho email/tên/hostname; khóa ở env; băm session/refresh token | Đọc file DB → không thấy dữ liệu rõ |
-| I | Log chứa dữ liệu cá nhân | Admin | C | structlog `redact_pii` theo allowlist khóa | Test log không chứa email |
+| I | Bên vận hành (có shell trên server) xem dữ liệu của trẻ | Người vận hành | C | Không có tài khoản admin; ứng dụng không trả dữ liệu trẻ cho CLI; chỉ user `ogk` đọc DB và file khóa (quyền 600); mỗi người vận hành một user Linux, chạy CLI qua `sudo -u ogk`; log của sudo + `operator` trong audit. **Rủi ro còn lại:** root hoặc user `ogk` vẫn đọc được mọi thứ (T-085) | User không có quyền sudo chạy CLI → không đọc được DB |
+| I | Log chứa dữ liệu cá nhân | Người vận hành | C | structlog `redact_pii` theo allowlist khóa | Test log không chứa email |
 | I | XSS trên dashboard | Kẻ chèn tên miền độc vào `subject` | C, I | Jinja2 autoescape; CSP `default-src 'self'`; `subject` chỉ cho ký tự hợp lệ tên miền | Gửi subject `<script>` → 422 |
 | **D**enial of service | Spam API | Bất kỳ ai | A | Rate-limit token bucket theo IP và theo device; giới hạn body 256 KB; phân trang | `hey`/`locust` 1 000 rps |
+| D | Tạo tài khoản hàng loạt qua đăng ký mở | Bất kỳ ai | A | Mỗi tài khoản cần một link đọc từ hộp thư của email đó; 10 yêu cầu đăng ký/giờ/IP, 50 mail đăng ký/ngày, giới hạn body 256 KB, `OGK_REGISTRATION=closed` (T-085) | Script → 429 |
+| S | Chiếm tài khoản qua quên mật khẩu: đoán token, hoặc giả header `Host` để link trỏ về trang của kẻ gian | Bất kỳ ai | C, I | Token 256 bit chỉ lưu SHA-256, hạn 5 phút, dùng một lần; link chỉ dựng từ `OGK_PUBLIC_ORIGIN` (origin HTTPS dạng chuẩn, kiểm tra lúc khởi động); hủy mọi phiên khi đổi mật khẩu (T-085) | Token sai hoặc hết hạn → 400; `Host` giả → link vẫn về đúng origin |
+| S | Dùng quên mật khẩu để vượt TOTP | Ai đọc được hộp thư của phụ huynh | C, I | Đặt lại chỉ đổi mật khẩu: TOTP vẫn bật, bộ đếm lỗi TOTP tách riêng khỏi `failed_logins` và không bị xóa, bước xác nhận không tạo phiên (T-085) | Đặt lại rồi đăng nhập chỉ bằng mật khẩu mới → vẫn đòi mã TOTP |
+| S | Chiếm trước tài khoản (pre-hijacking): đăng ký trước bằng email của nạn nhân rồi bật TOTP, khiến nạn nhân đặt lại mật khẩu cũng không vào được | Bất kỳ ai | C, I | Email được xác minh trước khi tạo tài khoản: chỉ người đọc được hộp thư mới tạo được tài khoản (link 15 phút, dùng một lần). Khi đặt lại mật khẩu vẫn xóa mã ghép nối chưa dùng và mọi phiên, và lần đăng nhập đang chạy dở không tạo được phiên (so khớp `pw_hash` trong transaction, T-050), phòng khi mật khẩu đã lộ trước đó (T-085) | Yêu cầu đăng ký bằng email người khác → không có tài khoản nào được tạo |
+| D | Chặn chủ tài khoản khôi phục: liên tục yêu cầu đặt lại để làm mất link hoặc dùng hết quota | Người biết email (thường là trẻ, cùng IP với bố mẹ) | A | Yêu cầu mới không bao giờ xóa link còn hạn; mỗi tài khoản chỉ một link còn hạn; quota chỉ chặn gửi thêm mail. **Rủi ro còn lại:** 20 mail/ngày có thể bị dùng hết (T-085) | 20 yêu cầu liên tiếp → link của chủ vẫn dùng được |
+| I | Dò email qua thời gian trả lời của quên mật khẩu | Bất kỳ ai | C | Handler chỉ kiểm tra rồi đưa việc vào hàng đợi nền (tối đa 100 việc), không đụng tới cơ sở dữ liệu, nên email có và không có tài khoản đi cùng một đường (T-085) | Test: handler không gọi repository nào |
+| D | Spam hộp thư phụ huynh bằng yêu cầu quên mật khẩu | Bất kỳ ai | A | Mỗi tài khoản một link còn hạn (tức tối đa 1 mail mỗi 5 phút) và 20 mail/ngày; 5 yêu cầu/phút/IP (T-085) | Script → tối đa 1 mail mỗi 5 phút, 20 mail/ngày |
+| D | Đốt CPU và giữ khóa ghi bằng token sai | Bất kỳ ai | A | Kiểm định dạng token và tra cứu chỉ đọc trước khi băm Argon2; nhận token bằng `UPDATE` có điều kiện trong transaction (T-085) | Token sai → 400, không gọi hàm băm |
+| D | Làm cạn hạn mức mail của server để không ai đăng ký hay đặt lại mật khẩu được | Bất kỳ ai | A | Hạn mức riêng cho từng luồng (đăng ký 50 mail/ngày, đặt lại 100 mail/ngày), nên spam đăng ký không dùng hết mail đặt lại; 10 yêu cầu đăng ký/giờ/IP; audit `mail.quota_exhausted` để bên vận hành đóng đăng ký. **Rủi ro còn lại:** nhiều IP vẫn dùng hết 50 mail đăng ký trong ngày (T-085) | Script đăng ký nhiều email → hết 50 mail, đặt lại mật khẩu vẫn gửi được |
+| D | Dùng server gửi thư tới người không yêu cầu (hại uy tín tài khoản gửi) | Bất kỳ ai | A | Mỗi địa chỉ một link còn hạn và tối đa 3 mail đăng ký/ngày; không gửi thư "bạn đã có tài khoản"; nội dung chỉ có link (T-085) | 10 yêu cầu cho cùng một địa chỉ → 1 mail |
+| D | Bot tự động gửi form đăng ký hoặc quên mật khẩu | Bất kỳ ai | A | Ô bẫy ẩn `homepage` và bẫy thời gian 2 giây, trả cùng 202 nhưng không đưa việc vào hàng đợi; phải tải trang để có CSRF trước phiên. **Rủi ro còn lại:** script viết riêng cho OGK vượt được, hạn mức vẫn giữ (T-085) | Điền ô bẫy hoặc gửi sau 1 giây → 202, không có mail |
+| S | Hộp thư của phụ huynh bị chiếm, hoặc trẻ đọc thư trên điện thoại dùng chung | Ai đọc được hộp thư | C, I | **Chấp nhận** (hộp thư là gốc tin cậy của mọi cách đặt lại qua email): đặt lại giữ TOTP, hủy mọi phiên, gửi mail "mật khẩu đã được đổi"; link 5 phút; hướng dẫn phụ huynh không để app mail mở trên máy trẻ dùng (T-085) | Đặt lại → vẫn đòi TOTP; có mail báo |
+| I | Lộ tài khoản Gmail dùng để gửi (bản demo): mục Đã gửi chứa link còn hạn của **mọi** gia đình | Người có App Password, người chiếm server hoặc tài khoản | C, I | Tài khoản riêng, bật xác minh 2 bước, một người giữ; App Password trong file quyền 600; xóa mục Đã gửi sau mỗi buổi; thu hồi App Password và xóa tài khoản khi hết học phần. **Rủi ro còn lại:** trong 5 hoặc 15 phút sau mỗi thư, người giữ tài khoản dùng được link trước (T-085) | Server từ chối khởi động nếu file mật khẩu SMTP ai cũng đọc được |
+| D | Gmail xếp thư vào spam hoặc chặn tài khoản gửi (bản demo) | Google | A | Tiêu đề và tên người gửi trung tính, link luôn trỏ về `OGK_PUBLIC_ORIGIN` (tên máy, không phải IP), không rút gọn link, tối đa 150 thư/ngày; trang nhắc kiểm tra thư rác và thử lại; chạy thử trước ngày demo; dự phòng bằng sink cục bộ chỉ cần đổi cấu hình. Không phải lỗi bảo mật: thư không tới thì tài khoản giữ nguyên (T-085) | Test thủ công với hộp thư Gmail và Outlook thật |
 | D | Agent làm mất mạng của trẻ khi DnsGuard lỗi | — (lỗi phần mềm) | A | Supervisor restart < 5 s; installer khôi phục DNS khi gỡ | Kill module → Internet trở lại < 5 s |
 | D | Server sập → trẻ bị khóa mãi | — | A | Chế độ Degraded-safe sau 7 ngày (PDD §7) | Giả lập offline 8 ngày |
 | **E**levation of privilege | Trẻ có quyền Admin | Thiết lập sai | toàn bộ | Installer kiểm tra: tài khoản trẻ **không** thuộc Administrators, cảnh báo phụ huynh | — |
@@ -127,10 +145,10 @@ Khi email không tồn tại vẫn chạy `ph.verify` với một hash giả →
 
 ### 5.2 Khóa tạm và rate limit
 
-- Theo **tài khoản**: `failed_logins ≥ 5` → `locked_until = now + 15 phút` → 423 Locked.
-- Theo **IP**: token bucket 10 request/phút cho `/auth/*`, 60/phút cho API phụ huynh; `/enroll` 5/phút.
-- Theo **thiết bị**: heartbeat 2/phút, events 10/phút.
-- Lưu ý sau reverse proxy: IP thật lấy từ `X-Forwarded-For` **chỉ khi** request đến từ Caddy (127.0.0.1) — nếu không, kẻ tấn công tự đặt header để né rate limit.
+- Theo **tài khoản**: `failed_logins ≥ 5` → `locked_until = now + 15 phút` → 423 Locked. Lỗi nhập mã TOTP có bộ đếm và thời gian khóa **riêng** (T-050). Đặt lại mật khẩu qua email và lệnh `unlock-parent` chỉ xóa khóa do sai mật khẩu, không đụng tới khóa TOTP (T-085).
+- Theo **IP**: token bucket 10 request/phút cho `/auth/*`, 60/phút cho API phụ huynh; `/enroll` 5/phút; `/token/refresh` 60/phút (đủ cho ~40 máy sau một NAT refresh cùng lúc; với cả hai, giới hạn được kiểm tra trước khi đọc body, và 429 ở refresh nghĩa là token chưa bị xoay). `/auth/register` có bucket riêng 10/giờ (`OGK_SIGNUP_PER_IP_HOUR`), tách khỏi đăng nhập (cho 10 lần liên tiếp, sau đó mỗi 6 phút thêm một lần, vì mỗi yêu cầu có thể tốn một mail); `/auth/register/confirm` 10/phút. Mỗi địa chỉ một link đăng ký còn hạn và tối đa 3 mail đăng ký/ngày (T-085). Quên mật khẩu: `request` 5/phút/IP; mỗi tài khoản chỉ một link còn hạn (yêu cầu mới không xóa link đó, nên tối đa 1 mail mỗi 5 phút) và tối đa 20 mail/ngày; `confirm` 10/phút/IP (T-085). Hạn mức mail toàn server, tách theo luồng: 50 mail đăng ký và 100 mail đặt lại trong 24 giờ; hết hạn mức thì không gửi, vẫn trả 202, ghi WARNING và audit `mail.quota_exhausted` (T-085).
+- Theo **thiết bị** (theo `device_id` trong token, không theo IP, vì nhiều máy có thể chung một NAT): heartbeat 12/phút, burst 6 (agent thử lại mỗi 10 s khi mất WebSocket nên 2/phút là quá chặt); `GET /policy` 6/phút, burst 3 (bucket riêng, tải policy không tốn lượt heartbeat); events 10/phút.
+- Lưu ý sau reverse proxy: IP thật lấy từ `X-Forwarded-For` **chỉ khi** request đến từ Caddy (127.0.0.1) — nếu không, kẻ tấn công tự đặt header để né rate limit. Nếu proxy thật không nằm trong `OGK_TRUSTED_PROXIES` thì mọi client dùng chung một bucket: `X-Forwarded-For` đầu tiên đến từ peer không tin cậy được ghi một WARNING `forwarded_for_untrusted_peer` (T-085).
 
 ### 5.3 Token thiết bị
 
@@ -174,9 +192,9 @@ class ChildRepository:
         if actor.role == "parent":
             stmt = stmt.where(ChildRow.parent_id == actor.id)
         elif actor.role == "child-view":
-            stmt = stmt.where(ChildRow.id == actor.child_id)
-        elif actor.role != "admin":
-            raise NotFound()
+            stmt = stmt.where(ChildRow.id == actor.child_id)  # T-084: ChildRow.id.in_(actor.allowed_child_ids), các trẻ mà thiết bị này được phép phục vụ (service chỉ xin dữ liệu của đúng một trẻ đang ngồi trước máy, suy ra từ phiên OS của tray)
+        else:
+            raise NotFound()  # T-085: không có ngoại lệ cho admin; bên vận hành không xem dữ liệu trẻ qua ứng dụng
         row = (await self.s.execute(stmt)).scalar_one_or_none()
         if row is None:
             raise NotFound()  # 404, không phải 403 — không tiết lộ child_id tồn tại
@@ -188,6 +206,8 @@ class ChildRepository:
 ### 5.6 CSRF
 
 Synchronizer token: mỗi phiên có `csrf_secret`; template nhúng `<meta name="csrf-token">`; HTMX gửi header `X-CSRF-Token` qua `hx-headers`; middleware so sánh hằng thời gian cho mọi method ≠ GET/HEAD/OPTIONS + kiểm `Origin`/`Referer` khớp host.
+
+**Trước khi đăng nhập** (đăng ký và quên mật khẩu, T-085) chưa có phiên: bốn trang `/register`, `/complete-signup`, `/forgot-password`, `/reset-password` đặt cookie `__Host-ogk_pre` (nonce ngẫu nhiên; `Secure; HttpOnly; SameSite=Strict; Path=/`, 1 giờ) và nhúng token `issued.HMAC-SHA256(csrf_key, purpose|nonce|issued)`, trong đó `issued` là thời điểm phát trang theo đồng hồ monotonic của server và `purpose` là tên form (token của form này không dùng được cho form khác). POST tính lại và so bằng `hmac.compare_digest`, từ chối token quá 3600 s, kèm phép kiểm `Origin`/`Referer`: `Origin` phải đúng bằng `OGK_PUBLIC_ORIGIN`, cũng là giá trị dùng để dựng link trong mail. Hai form gửi mail dùng `issued` làm bẫy thời gian (gửi sớm hơn 2 giây thì bỏ qua im lặng). `csrf_key` sinh lúc khởi động và chỉ nằm trong RAM (restart làm các trang đang mở hết hạn). Sau khi đăng ký, phiên mới có `csrf_secret` riêng.
 
 ### 5.7 Header bảo mật (Caddy)
 
@@ -207,14 +227,17 @@ Tự host HTMX/Alpine/Chart.js (không dùng CDN) → khớp CSP và nguyên t�
 ### 5.8 Bảo vệ cục bộ trên máy trẻ
 
 ```powershell
-# installer: ACL thư mục dữ liệu — chỉ SYSTEM và Administrators ghi, Users chỉ đọc file công khai
-icacls "C:\ProgramData\OGK" /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "Users:(OI)(CI)RX"
+# installer: ACL thư mục dữ liệu — chỉ SYSTEM và Administrators đọc hoặc ghi được (T-084: không có mục "Users",
+# vì trên máy dùng chung, nếu không thì một tài khoản Standard của trẻ sẽ đọc được policy, outbox, nhật ký quy tắc và profiles.json của anh/chị/em;
+# tray nhận mọi thứ cần hiển thị qua named pipe)
+# /grant:r không gỡ một quyền đã có sẵn, nên khi nâng cấp từ ACL cũ phải gỡ "Users" một cách tường minh
+icacls "C:\ProgramData\OGK" /inheritance:r /remove:g "Users" "Authenticated Users" /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" /T
 icacls "C:\ProgramData\OGK\secrets" /inheritance:r /grant:r "SYSTEM:(OI)(CI)F"
 # Service recovery
 sc.exe failure OGKService reset= 86400 actions= restart/5000/restart/5000/restart/30000
 ```
 
-Named pipe tạo với security descriptor: SYSTEM full, `INTERACTIVE` chỉ read/write (không tạo instance) → tiến trình khác không "chiếm tên pipe" trước service được (pipe squatting). Service kiểm tra PID client (`GetNamedPipeClientProcessId`) thuộc đúng phiên đang hoạt động.
+Named pipe tạo với security descriptor: SYSTEM full, `INTERACTIVE` chỉ read/write (không tạo instance) → tiến trình khác không "chiếm tên pipe" trước service được (pipe squatting). Service suy ra phiên của client từ PID của nó (`GetNamedPipeClientProcessId` → `ProcessIdToSessionId`) và không bao giờ tin số phiên mà client tự báo (T-084: trên máy dùng chung, pipe nhận một tray cho mỗi phiên tương tác, nên "phiên đang hoạt động" không còn là phiên hợp lệ duy nhất; điều quan trọng là phiên được suy ra từ hệ điều hành).
 
 ### 5.9 Chống lạm dụng (sản phẩm có thể bị dùng để theo dõi người lớn)
 
@@ -229,6 +252,13 @@ Named pipe tạo với security descriptor: SYSTEM full, `INTERACTIVE` chỉ rea
 - [ ] Mọi truy vấn theo `child_id`/`device_id` đi qua repository có `actor`.
 - [ ] Không log token, mật khẩu, email, `subject` ở mức INFO.
 - [ ] Mọi Pydantic model đầu vào `extra="forbid"`, có giới hạn độ dài.
+- [ ] Mọi tên hiển thị cho trẻ thấy đều qua `validate_display_name` (T-085).
+- [ ] Link gửi qua email chỉ dựng từ `OGK_PUBLIC_ORIGIN`, không bao giờ từ header `Host`; `OGK_PUBLIC_ORIGIN` được kiểm tra lúc khởi động (T-085).
+- [ ] Mail thông báo (ví dụ "mật khẩu đã được đổi") không chứa link (T-085).
+- [ ] Mail chỉ gửi qua SMTP đã cấu hình; Gmail chỉ dùng trong bản demo (ngoại lệ duy nhất về bên thứ ba, `PRIVACY.md`); test và CI chỉ dùng `FakeMailSender` (T-085).
+- [ ] Mọi form gửi mail có hạn mức theo địa chỉ và theo luồng, ô bẫy ẩn và bẫy thời gian; không gửi mail tới người chưa yêu cầu ngoài link đăng ký (T-085).
+- [ ] Agent không bao giờ bỏ một policy đã ký chỉ vì tên hiển thị không hợp lệ; tên đó được thay bằng chuỗi dự phòng đã dịch (T-085).
+- [ ] Không còn nhánh `admin` trong repository và use case; đăng nhập từ chối role khác `parent` (T-050, T-085).
 - [ ] Không `verify=False`, không `ssl._create_unverified_context`.
 - [ ] Không so sánh bí mật bằng `==` (dùng `hmac.compare_digest`).
 - [ ] Không `random` cho bí mật (dùng `secrets`).

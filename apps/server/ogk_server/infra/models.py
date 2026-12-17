@@ -209,6 +209,11 @@ class Device(Base):
     hostname_enc: Mapped[str | None] = mapped_column(String(128))  # /enroll does not send the hostname
     last_seen: Mapped[datetime | None] = mapped_column(UTCDateTime())
     status: Mapped[str] = mapped_column(String(10), nullable=False, default="active", server_default="active")
+    # Health snapshot of the last heartbeat (T-012, PRIVACY.md §2): overwritten each time, no history,
+    # no usage data. NULL until the first heartbeat. Bounds are enforced by the `Heartbeat` model.
+    last_policy_version: Mapped[int | None] = mapped_column(Integer)  # spot a device stuck on an old policy
+    agent_version: Mapped[str | None] = mapped_column(String(32))
+    last_flags: Mapped[list[str] | None] = mapped_column(JsonType)  # sorted HeartbeatFlag values
 
     __table_args__ = (
         CheckConstraint(_in("status", DEVICE_STATUSES), name="status"),
@@ -462,7 +467,7 @@ class RefreshToken(Base):
         ForeignKey("device.id", ondelete="CASCADE"), nullable=False, index=True
     )
     family_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)
-    expires_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, index=True)  # purge (PRIVACY)
     used: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
 
     __table_args__ = (CheckConstraint("length(token_hash) = 64", name="token_hash_len"),)

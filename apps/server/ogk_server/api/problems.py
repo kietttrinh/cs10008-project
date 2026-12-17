@@ -1,0 +1,152 @@
+"""RFC 9457 Problem Details for every API error (02 §6): ``application/problem+json``.
+
+Body: ``{"type": "about:blank", "title": <HTTP reason>, "status": <int>, "code": <stable code>}``.
+Clients (the agent, the tray's translations) switch on ``code`` and never parse ``title``.
+Validation errors list *where* the input is wrong (``loc``, ``type``, ``msg``) but never echo the
+input itself: it may be a pairing code or a token.
+
+Owner: SV-Server · Task: T-011, T-012, T-020
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Sequence
+from http import HTTPStatus
+from typing import Any
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from ogk_server.application.enroll import EnrollCodeExpired, EnrollCodeNotFound, EnrollCodeUsed, EnrollError
+from ogk_server.application.heartbeat import DeviceMismatch, DeviceNotActive, HeartbeatError
+from ogk_server.application.policy_sync import ChildIdRequired, NoPolicy
+from ogk_server.application.ports import NotFound
+from ogk_server.application.publish_policy import PolicyConflict
+from ogk_server.application.tokens import InvalidRefresh
+from ogk_server.auth.deps import NotAuthenticated
+
+PROBLEM_JSON = "application/problem+json"
+_ENROLL_STATUS: dict[type[EnrollError], int] = {EnrollCodeNotFound: 404, EnrollCodeUsed: 409, EnrollCodeExpired: 410}
+_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+
+
+class RateLimited(Exception):
+    """Too many requests from one client; ``retry_after`` seconds until the next one is allowed."""
+
+    def __init__(self, retry_after: int) -> None:
+        super().__init__("rate_limited")
+        self.retry_after = retry_after
+
+
+def problem(status: int, code: str, headers: dict[str, str] | None = None, **extra: Any) -> JSONResponse:
+    body = {"type": "about:blank", "title": HTTPStatus(status).phrase, "status": status, "code": code, **extra}
+    return JSONResponse(body, status_code=status, headers=headers, media_type=PROBLEM_JSON)
+
+
+async def _enroll_error(_request: Request, exc: Exception) -> JSONResponse:
+    if not isinstance(exc, EnrollError):  # a real check: asserts vanish under -O
+        raise exc
+    return problem(_ENROLL_STATUS.get(type(exc), 400), exc.code)
+
+
+async def _heartbeat_error(_request: Request, exc: Exception) -> JSONResponse:
+    if isinstance(exc, DeviceNotActive):  # revoked after authentication: the same 401 as current_device
+        return problem(401, exc.code, headers={"WWW-Authenticate": 'Bearer error="invalid_token"'})
+    if isinstance(exc, DeviceMismatch):
+        return problem(403, exc.code)
+    raise exc
+
+
+async def _no_policy(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(404, "no_policy")
+
+
+async def _child_id_required(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(400, "child_id_required")
+
+
+async def _invalid_refresh(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(401, "invalid_refresh")
+
+
+async def _not_found(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(404, "not_found")  # not owned or absent: the same answer (04 §5.5)
+
+
+async def _policy_conflict(_request: Request, exc: Exception) -> JSONResponse:
+    if not isinstance(exc, PolicyConflict):  # a real check: asserts vanish under -O
+        raise exc
+    return problem(409, exc.code, current_version=exc.current_version)
+
+
+async def _not_authenticated(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(401, "not_authenticated")
+
+
+async def _rate_limited(_request: Request, exc: Exception) -> JSONResponse:
+    if not isinstance(exc, RateLimited):  # a real check: asserts vanish under -O
+        raise exc
+    return problem(429, "rate_limited", headers={"Retry-After": str(exc.retry_after)})
+
+
+async def _validation(_request: Request, exc: Exception) -> JSONResponse:
+    if not isinstance(exc, RequestValidationError):  # a real check: asserts vanish under -O
+        raise exc
+    return problem(422, "invalid_request", errors=_safe_errors(exc.errors()))
+
+
+MAX_VALIDATION_ERRORS = 10
+
+
+def _safe_errors(raw: Sequence[Any]) -> list[dict[str, Any]]:
+    """Where and what, in names the server chose: ``loc`` up to the top-level field + Pydantic's ``type``.
+
+    Dropped (review PR #50): ``msg`` (English free text), ``input``/``ctx`` (client data), the
+    client-chosen key of an unknown field (``extra_forbidden``) and anything below the top-level
+    field (e.g. a dict key). Duplicates merged and the list capped, so 300 unknown keys stay short.
+    """
+    errors: list[dict[str, Any]] = []
+    for error in raw:
+        loc = list(error["loc"])[:1] if error["type"] == "extra_forbidden" else list(error["loc"])[:2]
+        entry = {"loc": loc, "type": error["type"]}
+        if entry not in errors:
+            errors.append(entry)
+        if len(errors) == MAX_VALIDATION_ERRORS:
+            break
+    return errors
+
+
+async def _http_error(_request: Request, exc: Exception) -> JSONResponse:
+    """FastAPI/Starlette errors (e.g. ``current_device``'s 401, unknown route 404, 405)."""
+    if not isinstance(exc, StarletteHTTPException):  # a real check: asserts vanish under -O
+        raise exc
+    detail = exc.detail if isinstance(exc.detail, str) else ""
+    code = detail if _CODE.match(detail) else HTTPStatus(exc.status_code).phrase.lower().replace(" ", "_")
+    return problem(exc.status_code, code, headers=getattr(exc, "headers", None))
+
+
+async def _unexpected(_request: Request, _exc: Exception) -> JSONResponse:
+    """Anything else (e.g. "database is locked"): a bare 500, never the exception text or a path.
+
+    Starlette still logs the traceback server-side; the client only learns that it failed.
+    """
+    return problem(500, "internal_error")
+
+
+def install_problem_handlers(app: FastAPI) -> None:
+    """Map every error the API can raise to a problem+json response."""
+    app.add_exception_handler(EnrollError, _enroll_error)
+    app.add_exception_handler(HeartbeatError, _heartbeat_error)
+    app.add_exception_handler(InvalidRefresh, _invalid_refresh)
+    app.add_exception_handler(NoPolicy, _no_policy)
+    app.add_exception_handler(ChildIdRequired, _child_id_required)
+    app.add_exception_handler(NotAuthenticated, _not_authenticated)
+    app.add_exception_handler(NotFound, _not_found)
+    app.add_exception_handler(PolicyConflict, _policy_conflict)
+    app.add_exception_handler(RateLimited, _rate_limited)
+    app.add_exception_handler(RequestValidationError, _validation)
+    app.add_exception_handler(StarletteHTTPException, _http_error)
+    app.add_exception_handler(Exception, _unexpected)

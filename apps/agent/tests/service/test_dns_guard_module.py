@@ -9,7 +9,7 @@ import asyncio
 import contextlib
 import errno
 import socket
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import dns.asyncquery
@@ -158,18 +158,6 @@ def free_port() -> int:
             port = tcp.getsockname()[1]
             if udp_port_is_free(port):
                 return port
-
-
-@pytest.fixture
-def busy_tcp_port() -> Iterator[int]:
-    """A TCP port held by a plain socket, to make the guard's TCP bind fail."""
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.bind((HOST, 0))
-    s.listen()
-    try:
-        yield s.getsockname()[1]
-    finally:
-        s.close()
 
 
 def fail_start_for(monkeypatch: pytest.MonkeyPatch, host: str, code: int) -> None:
@@ -552,7 +540,7 @@ async def test_f2_3_late_old_answer_does_not_refill_the_cache_after_apply_rules(
         assert answer_of(await ask(port, "a.example"))[0] == "10.0.0.2"  # fills the cache
         release_first.set()
         assert answer_of(await old)[0] == "10.0.0.1"
-        cached = DNSRecord.parse(guard._cache.c[("a.example.", "A")][1])
+        cached = DNSRecord.parse(next(iter(guard._cache.c.values()))[1])
         assert str(cached.rr[0].rdata) == "10.0.0.2"  # the late OLD answer did not overwrite it
 
 
@@ -665,18 +653,13 @@ async def test_f2_3_start_fails_when_no_listener_was_started(tmp_path: Path, mon
     assert guard.endpoints() == []
 
 
-async def test_f2_3_really_busy_ipv6_port_fails_start_and_frees_ipv4(tmp_path: Path) -> None:
-    if not ipv6_loopback_available():
-        pytest.skip("::1 cannot be bound on this machine")
+async def test_f2_3_really_busy_ipv6_port_fails_start_and_frees_ipv4(tmp_path: Path, busy_tcp_port_v6: int) -> None:
     v4 = free_port()
-    with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as holder:
-        holder.bind(("::1", 0))
-        holder.listen()
-        v6 = holder.getsockname()[1]  # a port that is really in use on [::1]
-        guard = make_guard(tmp_path, listen=((HOST, v4), ("::1", v6)))
-        with pytest.raises(OSError) as info:
-            await guard.start()
-        assert info.value.errno == errno.EADDRINUSE  # the errno survives asyncio's wrapping
+    # busy_tcp_port_v6 is really in use for TCP on [::1], and UDP could bind it, so TCP is what fails.
+    guard = make_guard(tmp_path, listen=((HOST, v4), ("::1", busy_tcp_port_v6)))
+    with pytest.raises(OSError) as info:
+        await guard.start()
+    assert info.value.errno == errno.EADDRINUSE  # the errno survives asyncio's wrapping
     assert_both_free(v4)  # the IPv4 listener was rolled back
     assert guard.endpoints() == []
 

@@ -1,54 +1,143 @@
-"""Manage DoH firewall rules and keep enough registry state to undo browser policies."""
+"""Manage DNS firewall rules and keep enough registry state to undo browser policies.
+
+The rules are applied as a generation: a whole new set is staged disabled, verified field by field,
+enabled in one call, and only then are the older generations and the legacy rules removed, so a
+failure can never leave less protection than the machine had before.
+
+Owner: SV-Client · Tasks: T-081, T-083
+"""
 
 from __future__ import annotations
 
 import json
 import os
 import re
-from collections.abc import Sequence
+import secrets
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from ipaddress import ip_address, ip_network
 from pathlib import Path, PureWindowsPath
 from tempfile import NamedTemporaryFile
-from typing import Protocol, TypedDict
+from typing import Any, Protocol, TypedDict
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError, model_validator
 
-from ogk_agent.platform.ports import DohBackupError, DohBlocker, DohEndpoint, DohStatus
+from ogk_agent.platform.ports import DohBackupError, DohBlocker, DohEndpoint, DohStatus, WriterLock
 from ogk_agent.platform.windows.commandrun import (
     CommandRunner,
     PowerShell,
     address_list,
+    allow_missing,
     checked_address,
+    checked_group,
     checked_name,
+    checked_program_path,
+    checked_rule_name,
 )
+from ogk_agent.platform.windows.writer_lock import FileWriterLock
 from ogk_agent.service.paths import service_data_dir
 from ogk_agent.store.atomic import replace_with_retry
 
 type RegistryValue = tuple[str | int | bytes | list[str] | None, int]
+type BrowserPolicy = tuple[str, str, RegistryValue]
 
-_RULE_PREFIX = "OGK block DoH"
+_RULE_PREFIX = "OGK block "
+_GROUP_PREFIX = "OGK-hard-"  # the group of every rule that T-083 and later versions create
+_GENERATION = re.compile(r"[0-9a-f]{12}")
+_STAGE_MISMATCH = "doh_stage_mismatch"
+_ENABLE_UNCONFIRMED = "doh_enable_unconfirmed"
+_GENERATION_TAKEN = "doh_generation_taken"
+_GENERATION_TRIES = 3
+_ENV_VARIABLE = re.compile(r"%([^%\\]+)%")
+_REMOTE_LIST = re.compile(r"\('[0-9A-Za-z:.\-/]+'(?:,'[0-9A-Za-z:.\-/]+')*\)")
 _BACKUP_KEY = "browser_policies"
 _LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _HOSTNAME = re.compile(rf"{_LABEL}(?:\.{_LABEL})*", re.ASCII | re.IGNORECASE)
 
-# The numeric registry types let tests check the actual values without importing winreg.
-_CHROME = r"SOFTWARE\Policies\Google\Chrome"
-_EDGE = r"SOFTWARE\Policies\Microsoft\Edge"
-_FIREFOX = r"SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS"
-_POLICIES: tuple[tuple[str, str, RegistryValue], ...] = (
-    (_CHROME, "DnsOverHttpsMode", ("off", 1)),
-    (_EDGE, "DnsOverHttpsMode", ("off", 1)),
-    (_FIREFOX, "Enabled", (0, 4)),
-    (_FIREFOX, "Locked", (1, 4)),
+# The numeric registry types let tests check the values without importing winreg.
+_CHROMIUM_KEYS = (
+    r"SOFTWARE\Policies\Google\Chrome",
+    r"SOFTWARE\Policies\Microsoft\Edge",
+    r"SOFTWARE\Policies\BraveSoftware\Brave",
 )
-# Include vendor and browser parents because creating a policy key can create those too.
-_POLICY_KEYS = tuple(
-    dict.fromkeys(
-        "\\".join(parts[:depth])
-        for path in (_CHROME, _EDGE, _FIREFOX)
-        for parts in (path.split("\\"),)
-        for depth in range(2, len(parts) + 1)
+_FIREFOX = r"SOFTWARE\Policies\Mozilla\Firefox"
+_DNS_POLICIES: tuple[BrowserPolicy, ...] = (
+    *(
+        (path, name, value)
+        for path in _CHROMIUM_KEYS
+        for name, value in (("DnsOverHttpsMode", ("off", 1)), ("BuiltInDnsClientEnabled", (0, 4)))
+    ),
+    (_FIREFOX + r"\DNSOverHTTPS", "Enabled", (0, 4)),
+    (_FIREFOX + r"\DNSOverHTTPS", "Locked", (1, 4)),
+)
+_PROXY_POLICIES: tuple[BrowserPolicy, ...] = (
+    *((path, "ProxySettings", ('{"ProxyMode":"direct"}', 1)) for path in _CHROMIUM_KEYS),
+    (_FIREFOX + r"\Proxy", "Mode", ("none", 1)),
+    (_FIREFOX + r"\Proxy", "Locked", (1, 4)),
+)
+_BROWSER_PROGRAMS = (
+    r"Google\Chrome\Application\chrome.exe",
+    r"Microsoft\Edge\Application\msedge.exe",
+    r"Mozilla Firefox\firefox.exe",
+    r"BraveSoftware\Brave-Browser\Application\brave.exe",
+)
+# 64-bit Windows also ships 32-bit copies in SysWOW64; a program rule matches one path only.
+_SYSTEM_PROGRAMS = (
+    r"System32\nslookup.exe",
+    r"System32\curl.exe",
+    r"System32\WindowsPowerShell\v1.0\powershell.exe",
+    r"SysWOW64\nslookup.exe",
+    r"SysWOW64\curl.exe",
+    r"SysWOW64\WindowsPowerShell\v1.0\powershell.exe",
+)
+# Leave 127.0.0.0/8 and ::1 available so these programs can still query the local agent.
+_NON_LOOPBACK = address_list(
+    (
+        "0.0.0.0-126.255.255.255",
+        "128.0.0.0-255.255.255.255",
+        "::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
     )
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _Rule:
+    """Describe one outbound block before making any machine changes.
+
+    `name` is the readable display name. `ordinal` and `generation` give the rule its machine
+    identity (`OGK-hard-<generation>-<ordinal>`) and its group (`OGK-hard-<generation>`).
+
+    Owner: SV-Client · Tasks: T-081, T-083
+    """
+
+    name: str
+    protocol: str
+    port: str
+    remotes: str
+    program: str | None = None
+    ordinal: int = 0
+    generation: str = ""
+
+    @property
+    def group(self) -> str:
+        return f"{_GROUP_PREFIX}{self.generation}"
+
+    @property
+    def rule_id(self) -> str:
+        return f"{self.group}-{self.ordinal:02d}"
+
+
+def _policy_keys(policies: Sequence[BrowserPolicy]) -> set[str]:
+    """Include the parent keys that Windows creates with a policy key.
+
+    Owner: SV-Client · Task: T-081
+    """
+    return {
+        "\\".join(parts[:depth])
+        for path, _, _ in policies
+        for parts in (path.split("\\"),)
+        for depth in range(2, len(parts) + 1)
+    }
 
 
 class SavedValue(TypedDict):
@@ -68,7 +157,18 @@ class PolicyBackup(TypedDict):
 
 _MAX_BACKUP_BYTES = 64 * 1024
 _REG_SZ, _REG_EXPAND_SZ, _REG_BINARY, _REG_DWORD, _REG_MULTI_SZ, _REG_QWORD = 1, 2, 3, 4, 7, 11
-_EXPECTED_VALUE_KEYS = frozenset(f"{path}\\{name}" for path, name, _ in _POLICIES)
+_DNS_VALUE_KEYS = frozenset(f"{path}\\{name}" for path, name, _ in _DNS_POLICIES)
+_ALL_VALUE_KEYS = _DNS_VALUE_KEYS | frozenset(f"{path}\\{name}" for path, name, _ in _PROXY_POLICIES)
+# The first version wrote only Chrome, Edge and Firefox DNS-over-HTTPS entries (no Brave, no proxy).
+_FIRST_VERSION_VALUE_KEYS = frozenset(
+    {f"{path}\\DnsOverHttpsMode" for path in _CHROMIUM_KEYS[:2]}
+    | {f"{_FIREFOX}\\DNSOverHTTPS\\Enabled", f"{_FIREFOX}\\DNSOverHTTPS\\Locked"}
+)
+# A snapshot must be one of the complete sets that a writer produces: the first version, the DNS values
+# alone (the parent allows a proxy) or all of them. A smaller set would let restore skip a policy that
+# OGK wrote and still report success.
+_VALID_VALUE_SETS = (_FIRST_VERSION_VALUE_KEYS, _DNS_VALUE_KEYS, _ALL_VALUE_KEYS)
+_POLICY_KEYS = frozenset(_policy_keys(_DNS_POLICIES + _PROXY_POLICIES))
 
 
 class _SavedValueModel(BaseModel):
@@ -117,10 +217,10 @@ class _PolicyBackupModel(BaseModel):
 
     @model_validator(mode="after")
     def _known_names(self) -> _PolicyBackupModel:
-        if set(self.values) != _EXPECTED_VALUE_KEYS:
+        if frozenset(self.values) not in _VALID_VALUE_SETS:
             raise ValueError("unexpected values")
         # Restore deletes the keys listed here, so a planted list must not name any other key.
-        if not set(self.created_keys) <= set(_POLICY_KEYS):
+        if not set(self.created_keys) <= _POLICY_KEYS:
             raise ValueError("unexpected key")
         # A value that existed before OGK proves its key and all parents existed too.
         for name, saved in self.values.items():
@@ -284,7 +384,11 @@ def _group_addresses(endpoints: Sequence[DohEndpoint]) -> dict[str, list[str]]:
             raise ValueError("Invalid DoH endpoint hostname")
         if not endpoint.ips:
             raise ValueError("Expected at least one address per DoH endpoint")
-        groups.setdefault(host.lower(), []).extend(str(checked_address(address)) for address in endpoint.ips)
+        for raw_address in endpoint.ips:
+            address = checked_address(raw_address)
+            comparable = getattr(address, "ipv4_mapped", None) or address
+            if not comparable.is_loopback:
+                groups.setdefault(host.lower(), []).append(str(address))
     return groups
 
 
@@ -303,31 +407,313 @@ def _decode_value(old: SavedValue) -> RegistryValue:
     return value, old["kind"]
 
 
-def _display_name_filter(operator: str, name: str) -> tuple[str, ...]:
-    """Build the lookup of rules by name; the name is checked because it ends up inside quotes.
+def _dns_programs(environ: Mapping[str, str], is_file: Callable[[PureWindowsPath], bool]) -> list[PureWindowsPath]:
+    """Find installed executables using the machine-wide installation folders.
 
-    `-like` may end with one `*` (a prefix match). With `-eq` a `*` is not a wildcard, so it
-    is refused instead of silently matching nothing.
+    Owner: SV-Client · Task: T-081
     """
-    if operator not in ("-eq", "-like"):
-        raise ValueError("Unknown comparison operator")
-    checked_name(name[:-1] if operator == "-like" and name.endswith("*") else name)
-    return ("Get-NetFirewallRule", "|", "Where-Object", "DisplayName", operator, f"'{name}'")
+    programs = []
+    for variable, candidates in (
+        ("ProgramFiles", _BROWSER_PROGRAMS),
+        ("ProgramFiles(x86)", _BROWSER_PROGRAMS),
+        ("SystemRoot", _SYSTEM_PROGRAMS),
+    ):
+        if root := environ.get(variable):
+            for relative in candidates:
+                path = PureWindowsPath(root) / relative
+                if is_file(path):
+                    programs.append(path)
+    # Windows paths compare case-insensitively, so aliases don't get duplicate rules.
+    return list(dict.fromkeys(programs))
 
 
-def _rule_plan(groups: dict[str, list[str]]) -> list[tuple[str, str, str, str]]:
-    """List (name, protocol, port, remotes) for every rule, checking all names before any change."""
+def _rule_plan(groups: dict[str, list[str]], programs: Sequence[PureWindowsPath]) -> list[_Rule]:
+    """Build the checked rules before touching either the firewall or registry.
+
+    Owner: SV-Client · Task: T-081
+    """
     plan = []
     for host, addresses in groups.items():
         remotes = address_list(list(dict.fromkeys(addresses)))
         for protocol in ("TCP", "UDP"):
-            for port in ("443", "853"):
-                plan.append((checked_name(f"{_RULE_PREFIX} {host} {protocol} {port}"), protocol, port, remotes))
+            plan.append(_Rule(checked_name(f"{_RULE_PREFIX}DoH {host} {protocol} 443"), protocol, "443", remotes))
+    for protocol in ("TCP", "UDP"):
+        name = checked_name(f"{_RULE_PREFIX}DoT {protocol} 853")
+        plan.append(_Rule(name, protocol, "853", _NON_LOOPBACK))
+        for path in programs:
+            name = checked_name(f"{_RULE_PREFIX}DNS {path.name} {protocol} 53")
+            plan.append(_Rule(name, protocol, "53", _NON_LOOPBACK, checked_program_path(path)))
     return plan
 
 
+def _existing_file(path: PureWindowsPath) -> bool:
+    """Check the native filesystem only in the Windows adapter.
+
+    Owner: SV-Client · Task: T-081
+    """
+    return Path(str(path)).is_file()
+
+
+def _remote_items(remotes: str) -> list[str]:
+    """Split the quoted PowerShell list of remote addresses back into its entries."""
+    if _REMOTE_LIST.fullmatch(remotes) is None:
+        raise ValueError("Unexpected remote address list")
+    return [part.strip("'") for part in remotes[1:-1].split(",")]
+
+
+def _address_span(text: str) -> tuple[int, int, int]:
+    """Turn one address, range `a-b`, CIDR or address/mask into (IP version, first, last)."""
+    if "%" in text:
+        raise ValueError("A zone index is not a firewall address")
+    if "-" in text:
+        start_text, _, end_text = text.partition("-")
+        start, end = ip_address(start_text.strip()), ip_address(end_text.strip())
+        if start.version != end.version or int(start) > int(end):
+            raise ValueError("Invalid address range")
+        return start.version, int(start), int(end)
+    network = ip_network(text.strip(), strict=False)
+    return network.version, int(network.network_address), int(network.broadcast_address)
+
+
+def _normalise_remote(items: Iterable[str]) -> frozenset[tuple[int, int, int]]:
+    """Reduce remote addresses to merged spans so equal sets compare equal whatever their text form.
+
+    A different range stays different; only the spelling (`a`, `a/32`, `a-a`, split ranges) is
+    ignored. Words such as `Any` or `LocalSubnet` are refused.
+
+    Owner: SV-Client · Task: T-083
+    """
+    spans = sorted(_address_span(item) for item in items)
+    merged: list[tuple[int, int, int]] = []
+    for version, first, last in spans:
+        if merged and merged[-1][0] == version and first <= merged[-1][2] + 1:
+            merged[-1] = (version, merged[-1][1], max(last, merged[-1][2]))
+        else:
+            merged.append((version, first, last))
+    return frozenset(merged)
+
+
+def _checked_rule(rule: _Rule) -> _Rule:
+    """Validate everything that will be written into a PowerShell command line for this rule.
+
+    Owner: SV-Client · Task: T-083
+    """
+    checked_name(rule.name)
+    checked_group(rule.group)
+    checked_rule_name(rule.rule_id)
+    if _GENERATION.fullmatch(rule.generation) is None or rule.protocol not in ("TCP", "UDP"):
+        raise ValueError("Invalid rule generation or protocol")
+    if not rule.port.isascii() or not rule.port.isdecimal():
+        raise ValueError("Invalid rule port")
+    _normalise_remote(_remote_items(rule.remotes))
+    if rule.program is not None:
+        checked_program_path(PureWindowsPath(rule.program))
+    return rule
+
+
+def _as_texts(value: Any) -> list[str]:
+    if value is None:
+        return []
+    return [str(item) for item in value] if isinstance(value, list) else [str(value)]
+
+
+def _expand_variables(path: str, environ: Mapping[str, str]) -> str:
+    """Replace `%NAME%` using the given environment; names are case-insensitive, unknown ones stay."""
+    known = {name.casefold(): value for name, value in environ.items()}
+    return _ENV_VARIABLE.sub(lambda found: known.get(found.group(1).casefold(), found.group(0)), path)
+
+
+def _program_matches(actual: Any, expected: str | None, environ: Mapping[str, str]) -> bool:
+    """Windows may report a program as `%SystemRoot%\\...`, so expand it before comparing paths."""
+    if not isinstance(actual, str):
+        return False
+    if expected is None:
+        return actual.casefold() == "any"
+    return PureWindowsPath(_expand_variables(actual, environ)) == PureWindowsPath(expected)  # case-insensitive
+
+
+def _row_matches(row: Mapping[str, Any], rule: _Rule, environ: Mapping[str, str]) -> bool:
+    """Compare every field that decides what the rule blocks; extra properties are not examined."""
+
+    def text(key: str) -> str | None:
+        value = row.get(key)
+        return value.casefold() if isinstance(value, str) else None
+
+    return (
+        (text("Enabled"), text("Action"), text("Direction"), text("Profile")) == ("false", "block", "outbound", "any")
+        and text("Protocol") == rule.protocol.casefold()
+        and [item.casefold() for item in _as_texts(row.get("RemotePort"))] == [rule.port]
+        and _program_matches(row.get("Program"), rule.program, environ)
+        and _normalise_remote(_as_texts(row.get("RemoteAddress"))) == _normalise_remote(_remote_items(rule.remotes))
+    )
+
+
+def _check_staged(rows: Sequence[Mapping[str, Any]], rules: Sequence[_Rule], environ: Mapping[str, str]) -> None:
+    """Fail with a fixed code unless the staged rules are exactly the planned ones.
+
+    Owner: SV-Client · Task: T-083
+    """
+    by_name = {row.get("Name"): row for row in rows}
+    if len(by_name) != len(rows) or set(by_name) != {rule.rule_id for rule in rules}:
+        raise RuntimeError(_STAGE_MISMATCH)
+    try:
+        matches = all(_row_matches(by_name[rule.rule_id], rule, environ) for rule in rules)
+    except (ValueError, TypeError):  # an address form that cannot be parsed is not a match
+        matches = False
+    if not matches:
+        raise RuntimeError(_STAGE_MISMATCH)
+
+
+def _check_enabled(rows: Sequence[Mapping[str, Any]], rules: Sequence[_Rule]) -> None:
+    """Fail with a fixed code unless every planned rule of the group reads back as enabled.
+
+    Owner: SV-Client · Task: T-083
+    """
+    states = {row.get("Name"): row.get("Enabled") for row in rows}
+    expected = {rule.rule_id for rule in rules}
+    enabled = all(str(states.get(name)).casefold() == "true" for name in expected)
+    if len(states) != len(rows) or set(states) != expected or not enabled:
+        raise RuntimeError(_ENABLE_UNCONFIRMED)
+
+
+class _RuleStore(Protocol):
+    """The few firewall operations that `apply` needs, so a test can fail any one of them.
+
+    Owner: SV-Client · Task: T-083
+    """
+
+    def stage(self, group: str, rules: Sequence[_Rule]) -> None:
+        """Create the rules as one disabled generation."""
+
+    def staged(self, group: str) -> list[dict[str, Any]]:
+        """Read the rules of the group back as plain data; an empty or missing group gives an empty list."""
+
+    def enable(self, group: str) -> None:
+        """Enable every rule of the group in one call."""
+
+    def remove_group(self, group: str) -> None:
+        """Remove the rules of one group; a missing group is not an error."""
+
+    def remove_except(self, group: str) -> None:
+        """Remove every owned rule (any generation, legacy, enabled or not) except this group."""
+
+    def remove_all(self) -> None:
+        """Remove every owned rule."""
+
+    def enabled_names(self) -> list[str]:
+        """Display names of the owned rules that are enabled."""
+
+
+_OWNED_GROUP = "($_.Group -like 'OGK-hard-*')"
+_OWNED_LEGACY = "([string]::IsNullOrEmpty($_.Group) -and $_.DisplayName -like 'OGK *')"
+_OWNED = f"({_OWNED_GROUP} -or {_OWNED_LEGACY})"
+_REMOVE_EACH = ("|", "ForEach-Object", "{ Remove-NetFirewallRule -InputObject $_ }")
+_STORE = ("-PolicyStore", "PersistentStore")
+# `$r` keeps the rule while the filter cmdlets run in nested pipelines; `.ToString()` turns CIM enums
+# into text because Windows PowerShell 5.1 would serialise them as numbers.
+_DESCRIBE_RULE = (
+    "{ $r = $_; $p = $r | Get-NetFirewallPortFilter; $a = $r | Get-NetFirewallAddressFilter;"
+    " $f = $r | Get-NetFirewallApplicationFilter; [pscustomobject]@{ Name = $r.Name;"
+    " Enabled = $r.Enabled.ToString(); Action = $r.Action.ToString(); Direction = $r.Direction.ToString();"
+    " Profile = $r.Profile.ToString(); Protocol = $p.Protocol; RemotePort = $p.RemotePort;"
+    " RemoteAddress = $a.RemoteAddress; Program = $f.Program } }"
+)
+
+
+class _PowerShellRuleStore(_RuleStore):
+    """Run each store operation as PowerShell; this is the only place with PowerShell text for rules.
+
+    Owner: SV-Client · Task: T-083
+    """
+
+    def __init__(self, shell: PowerShell) -> None:
+        self._shell = shell
+
+    def stage(self, group: str, rules: Sequence[_Rule]) -> None:
+        for rule in rules:
+            self._add_rule(group, rule)
+
+    def _add_rule(self, group: str, rule: _Rule) -> None:
+        """Create one disabled rule; every value placed between quotes was checked first."""
+        program = ("-Program", f"'{checked_program_path(PureWindowsPath(rule.program))}'") if rule.program else ()
+        self._shell.run(
+            "New-NetFirewallRule",
+            "-Name",
+            f"'{checked_rule_name(_checked_rule(rule).rule_id)}'",
+            "-Group",
+            f"'{checked_group(group)}'",
+            "-DisplayName",
+            f"'{checked_name(rule.name)}'",
+            "-Direction",
+            "Outbound",
+            "-Action",
+            "Block",
+            "-Protocol",
+            rule.protocol,
+            "-RemotePort",
+            rule.port,
+            "-RemoteAddress",
+            rule.remotes,
+            *program,
+            "-Profile",
+            "Any",
+            "-Enabled",
+            "False",
+            *_STORE,
+        )
+
+    def staged(self, group: str) -> list[dict[str, Any]]:
+        return self._shell.rows(
+            *allow_missing("Get-NetFirewallRule", *_STORE, "-Group", f"'{checked_group(group)}'"),
+            "|",
+            "ForEach-Object",
+            _DESCRIBE_RULE,
+        )
+
+    def enable(self, group: str) -> None:
+        self._shell.run("Enable-NetFirewallRule", *_STORE, "-Group", f"'{checked_group(group)}'")
+
+    def remove_group(self, group: str) -> None:
+        # Only the lookup tolerates a missing group; an error while deleting must still surface.
+        self._shell.run(
+            *allow_missing("Get-NetFirewallRule", *_STORE, "-Group", f"'{checked_group(group)}'"),
+            *_REMOVE_EACH,
+        )
+
+    def remove_except(self, group: str) -> None:
+        keep = f"($_.Group -ne '{checked_group(group)}')"
+        self._remove_where(f"(({_OWNED_GROUP} -and {keep}) -or {_OWNED_LEGACY})")
+
+    def remove_all(self) -> None:
+        self._remove_where(_OWNED)
+
+    def _remove_where(self, condition: str) -> None:
+        self._shell.run("Get-NetFirewallRule", *_STORE, "|", "Where-Object", f"{{ {condition} }}", *_REMOVE_EACH)
+
+    def enabled_names(self) -> list[str]:
+        rows = self._shell.rows(
+            "Get-NetFirewallRule",
+            *_STORE,
+            "|",
+            "Where-Object",
+            f"{{ ($_.Enabled.ToString() -eq 'True') -and {_OWNED} }}",
+            "|",
+            "Select-Object",
+            "DisplayName",
+        )
+        return [str(row["DisplayName"]) for row in rows]
+
+
+def _new_generation() -> str:
+    """Give each apply call its own 12-character hex id."""
+    return secrets.token_hex(6)
+
+
 class WindowsDohBlocker(DohBlocker):
-    """Block known DoH endpoints and disable browser DoH through machine policies."""
+    """Manage machine-wide browser policies and Windows DNS firewall rules.
+
+    Owner: SV-Client · Tasks: T-081, T-083
+    """
 
     def __init__(
         self,
@@ -336,85 +722,191 @@ class WindowsDohBlocker(DohBlocker):
         runner: CommandRunner | None = None,
         backup_store: BackupStore | None = None,
         registry: PolicyRegistry | None = None,
+        environ: Mapping[str, str] | None = None,
+        is_file: Callable[[PureWindowsPath], bool] = _existing_file,
+        rule_store: _RuleStore | None = None,
+        generation: Callable[[], str] = _new_generation,
+        writer_lock: WriterLock | None = None,
     ) -> None:
         self._shell = PowerShell(runner)
+        self._store = rule_store if rule_store is not None else _PowerShellRuleStore(self._shell)
         self._backup = backup_store if backup_store is not None else FileBackupStore(data_dir)
         self._registry = registry if registry is not None else _WindowsPolicyRegistry()
+        self._environ = os.environ if environ is None else environ
+        self._is_file = is_file
+        self._generation = generation
+        self._lock = writer_lock if writer_lock is not None else FileWriterLock(data_dir)
 
-    def _save_policies(self) -> None:
-        """Save the first snapshot so a second apply does not back up our own values."""
-        if self._backup.get(_BACKUP_KEY) is None:
-            self._backup.put(
-                _BACKUP_KEY,
-                {
-                    "values": {
-                        f"{path}\\{name}": _encode_value(self._registry.read(path, name)) for path, name, _ in _POLICIES
-                    },
-                    "created_keys": [path for path in _POLICY_KEYS if not self._registry.key_exists(path)],
-                },
-            )
+    def _save_policies(self, policies: Sequence[BrowserPolicy]) -> PolicyBackup:
+        """Save new targets before writing them and keep older originals across upgrades.
 
-    def _remove_rules(self, operator: str, name: str) -> None:
-        """Remove every matching rule; older runs may have made duplicates."""
-        self._shell.run(
-            *_display_name_filter(operator, name), "|", "ForEach-Object", "{ Remove-NetFirewallRule -InputObject $_ }"
-        )
-
-    def apply(self, endpoints: Sequence[DohEndpoint]) -> None:
-        """Validate everything, save the original policy values, then change the machine.
-
-        The snapshot of every registry value is written (atomically) before the first firewall
-        or registry change, so an error halfway can always be undone exactly by `restore()`.
+        Owner: SV-Client · Task: T-081
         """
-        plan = _rule_plan(_group_addresses(endpoints))
-        self._save_policies()
-        for name, protocol, port, remotes in plan:
-            self._remove_rules("-eq", name)
-            self._shell.run(
-                "New-NetFirewallRule",
-                "-DisplayName",
-                f"'{checked_name(name)}'",
-                "-Direction",
-                "Outbound",
-                "-Action",
-                "Block",
-                "-Protocol",
-                protocol,
-                "-RemotePort",
-                port,
-                "-RemoteAddress",
-                remotes,
-            )
-        for path, name, value in _POLICIES:
-            self._registry.write(path, name, value)
+        saved = self._backup.get(_BACKUP_KEY)
+        values = {} if saved is None else saved["values"].copy()
+        created = set() if saved is None else set(saved["created_keys"])
+        for path, name, _ in policies:
+            key = f"{path}\\{name}"
+            # Even None is a saved value: it means this entry was originally absent.
+            if key not in values:
+                values[key] = _encode_value(self._registry.read(path, name))
+        created.update(path for path in _policy_keys(policies) if not self._registry.key_exists(path))
+        # A key that held an original value existed before OGK, even if someone removed it since.
+        holding = {name.rsplit("\\", 1)[0] for name, old in values.items() if old is not None}
+        created = {
+            key for key in created if not any(folder == key or folder.startswith(key + "\\") for folder in holding)
+        }
+        updated: PolicyBackup = {"values": values, "created_keys": sorted(created)}
+        if updated != saved:
+            self._backup.put(_BACKUP_KEY, updated)
+        return updated
+
+    def _restore_policies(self, saved: PolicyBackup, policies: Sequence[BrowserPolicy], keys: set[str]) -> None:
+        """Restore only saved entries, then delete any now-empty keys we created.
+
+        Owner: SV-Client · Task: T-081
+        """
+        values = saved["values"]
+        for path, name, _ in policies:
+            key = f"{path}\\{name}"
+            if key in values:
+                old = values.pop(key)
+                if old is None:
+                    self._registry.delete_value(path, name)
+                    if self._registry.read(path, name) is not None:
+                        raise RuntimeError("Browser policy was not removed")
+                else:
+                    self._write_policy(path, name, _decode_value(old))
+        # Delete children first so their parents can become empty as well.
+        for path in sorted(keys.intersection(saved["created_keys"]), key=lambda path: path.count("\\"), reverse=True):
+            self._registry.delete_empty_key(path)
+        saved["created_keys"] = [
+            path for path in saved["created_keys"] if path not in keys or self._registry.key_exists(path)
+        ]
+
+    def _write_policy(self, path: str, name: str, value: RegistryValue) -> None:
+        """Check that Windows stored both the value and its original registry type.
+
+        Owner: SV-Client · Task: T-081
+        """
+        self._registry.write(path, name, value)
+        if self._registry.read(path, name) != value:
+            raise RuntimeError("Browser policy did not read back")
+
+    def _numbered(self, plan: Sequence[_Rule]) -> list[_Rule]:
+        """Give the plan one new generation and check every rule before anything changes.
+
+        Owner: SV-Client · Task: T-083
+        """
+        generation = self._generation()
+        if not isinstance(generation, str) or _GENERATION.fullmatch(generation) is None:
+            raise ValueError("Invalid rule generation")
+        if not plan:
+            raise ValueError("Expected at least one firewall rule")
+        return [_checked_rule(replace(rule, ordinal=number, generation=generation)) for number, rule in enumerate(plan)]
+
+    def _reserve(self, plan: Sequence[_Rule], rules: list[_Rule]) -> list[_Rule]:
+        """Pick a generation whose group does not exist yet, so a failed staging can never delete a live group.
+
+        Owner: SV-Client · Task: T-083
+        """
+        for attempt in range(_GENERATION_TRIES):
+            if not self._store.staged(rules[0].group):
+                return rules
+            if attempt + 1 < _GENERATION_TRIES:
+                rules = self._numbered(plan)
+        raise RuntimeError(_GENERATION_TAKEN)
+
+    def _replace_rules(self, rules: Sequence[_Rule]) -> None:
+        """Stage, verify and enable the new generation, then remove everything else that is ours.
+
+        Until the enable call is issued, the old rules are untouched, so a failure in staging or
+        verification only needs the staged group removed. From the moment enable is issued the new
+        group is never deleted again: a lost reply may mean it committed. The group is then read
+        back, and only a confirmed set lets the sweep run. Any failure after enabling leaves both
+        sets in force (both block) and the next apply converges.
+
+        Owner: SV-Client · Task: T-083
+        """
+        group = rules[0].group
+        try:
+            self._store.stage(group, rules)
+            _check_staged(self._store.staged(group), rules, self._environ)
+        except Exception:
+            self._discard(group)
+            raise
+        self._store.enable(group)
+        _check_enabled(self._store.staged(group), rules)
+        self._store.remove_except(group)
+
+    def _discard(self, group: str) -> None:
+        """Best effort: a failed clean-up must not hide the error that made it necessary."""
+        try:
+            self._store.remove_group(group)
+        except Exception:  # noqa: S110
+            pass
+
+    def _write_policies(self, policies: Sequence[BrowserPolicy], saved: PolicyBackup, allow_proxy: bool) -> None:
+        """Write and read back each browser policy; with `allow_proxy`, give the proxy values back.
+
+        Owner: SV-Client · Task: T-081
+        """
+        for path, name, value in policies:
+            self._write_policy(path, name, value)
+        if allow_proxy:
+            proxy_keys = _policy_keys(_PROXY_POLICIES) - _policy_keys(_DNS_POLICIES)
+            self._restore_policies(saved, _PROXY_POLICIES, proxy_keys)
+            self._backup.put(_BACKUP_KEY, saved)
+
+    def apply(self, endpoints: Sequence[DohEndpoint], *, allow_proxy: bool = False) -> None:
+        """Check the plan, save the originals, replace the rules as one generation, then set the policies.
+
+        Owner: SV-Client · Tasks: T-081, T-083
+        """
+        plan = _rule_plan(_group_addresses(endpoints), _dns_programs(self._environ, self._is_file))
+        rules = self._numbered(plan)
+        policies = _DNS_POLICIES if allow_proxy else _DNS_POLICIES + _PROXY_POLICIES
+        with self._lock.acquire():
+            saved = self._save_policies(policies)
+            self._replace_rules(self._reserve(plan, rules))
+            self._write_policies(policies, saved, allow_proxy)
 
     def restore(self) -> None:
-        saved = self._backup.get(_BACKUP_KEY)  # a damaged snapshot stops here, before any change
-        self._remove_rules("-like", f"{_RULE_PREFIX}*")
-        if saved is None:
-            return
-        for path, name, _ in _POLICIES:
-            old = saved["values"][f"{path}\\{name}"]
-            if old is None:
-                self._registry.delete_value(path, name)
-            else:
-                self._registry.write(path, name, _decode_value(old))
-        # Delete children first so parents we created can become empty as well.
-        for path in reversed(_POLICY_KEYS):
-            if path in saved["created_keys"]:
-                self._registry.delete_empty_key(path)
-        self._backup.put(_BACKUP_KEY, None)
+        """Undo the firewall (every generation and legacy rule) and the policies saved by any version.
+
+        Owner: SV-Client · Tasks: T-081, T-083
+        """
+        with self._lock.acquire():
+            saved = self._backup.get(_BACKUP_KEY)  # a damaged snapshot stops here, before any change
+            self._store.remove_all()
+            if saved is not None:
+                # Copy the snapshot so it remains available if a registry operation fails.
+                pending: PolicyBackup = {"values": saved["values"].copy(), "created_keys": saved["created_keys"]}
+                self._restore_policies(pending, _DNS_POLICIES + _PROXY_POLICIES, set(saved["created_keys"]))
+                self._backup.put(_BACKUP_KEY, None)
 
     def status(self) -> DohStatus:
-        rules = self._shell.rows(
-            *_display_name_filter("-like", f"{_RULE_PREFIX}*"), "|", "Select-Object", "DisplayName"
-        )
-        policies = ()
-        if self._backup.get(_BACKUP_KEY) is not None:
-            # Include the browser so Chrome and Edge can be distinguished in status.
-            policies = tuple(
+        """Count enabled rules by kind and list matching policies without showing their data.
+
+        Staged or stale disabled rules are not protection, so they are not counted. No lock is taken.
+
+        Owner: SV-Client · Tasks: T-081, T-083
+        """
+        names = [name.casefold() for name in self._store.enabled_names()]
+        saved = self._backup.get(_BACKUP_KEY)
+        policies = (
+            ()
+            if saved is None
+            else tuple(
                 "/".join((*PureWindowsPath(path).parts[3:], name))
-                for path, name, value in _POLICIES
-                if self._registry.read(path, name) == value
+                for path, name, value in _DNS_POLICIES + _PROXY_POLICIES
+                if f"{path}\\{name}" in saved["values"] and self._registry.read(path, name) == value
             )
-        return DohStatus(len(rules), policies)
+        )
+        return DohStatus(
+            len(names),
+            policies,
+            doh_rules=sum(name.startswith("ogk block doh ") for name in names),
+            dot_rules=sum(name.startswith("ogk block dot ") for name in names),
+            dns_rules=sum(name.startswith("ogk block dns ") for name in names),
+        )

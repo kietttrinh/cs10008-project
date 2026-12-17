@@ -1,0 +1,325 @@
+"""Actor-scoped repositories: who may read which child (04 §5.5) and device authentication.
+
+Owner: SV-Server · Task: T-011, T-012
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
+
+import pytest
+from ogk_server.application.ports import (
+    Actor,
+    ChildRecord,
+    DeviceHealth,
+    DeviceRecord,
+    EnrollCodeRecord,
+    NotFound,
+    RefreshTokenRecord,
+)
+from ogk_server.infra.db import Database
+from ogk_server.infra.models import Device
+from ogk_server.infra.repositories import SqlChildRepo, SqlDeviceRepo, SqlEnrollCodeRepo, SqlRefreshTokenRepo
+
+if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=importlib
+    from conftest import Family, Seed
+
+# --- ChildRepo.get_owned ---------------------------------------------------------------------
+
+
+async def _get_child(db: Database, child_id: uuid.UUID, actor: Actor) -> ChildRecord:
+    async with db.sessions() as session:
+        return await SqlChildRepo(session).get_owned(child_id, actor)
+
+
+async def test_parent_gets_their_own_child(db: Database, seed: Seed) -> None:
+    family = await seed()
+    child = await _get_child(db, family.child_id, Actor.parent(family.parent_id))
+    assert child == ChildRecord(id=family.child_id, parent_id=family.parent_id)
+
+
+async def test_another_parent_gets_not_found(db: Database, seed: Seed) -> None:
+    """404, not 403: another parent must not even learn that this child id exists."""
+    family, other = await seed(), await seed()
+    with pytest.raises(NotFound):
+        await _get_child(db, family.child_id, Actor.parent(other.parent_id))
+
+
+async def test_child_view_gets_only_its_own_child(db: Database, seed: Seed) -> None:
+    family, other = await seed(), await seed()
+    assert (await _get_child(db, family.child_id, Actor.child_view(family.child_id))).id == family.child_id
+    with pytest.raises(NotFound):
+        await _get_child(db, other.child_id, Actor.child_view(family.child_id))
+
+
+async def test_admin_gets_any_child(db: Database, seed: Seed) -> None:
+    family = await seed()
+    assert (await _get_child(db, family.child_id, Actor.admin(uuid.uuid4()))).id == family.child_id
+
+
+async def test_system_actor_gets_no_child(db: Database, seed: Seed) -> None:
+    """Only the roles listed in 04 §5.5 may read a child; anything else is refused."""
+    family = await seed()
+    with pytest.raises(NotFound):
+        await _get_child(db, family.child_id, Actor.system())
+
+
+async def test_unknown_child_is_not_found(db: Database) -> None:
+    with pytest.raises(NotFound):
+        await _get_child(db, uuid.uuid4(), Actor.admin(uuid.uuid4()))
+
+
+# --- DeviceRepo.get_active -------------------------------------------------------------------
+
+
+async def _get_device(db: Database, device_id: uuid.UUID) -> DeviceRecord | None:
+    async with db.sessions() as session:
+        return await SqlDeviceRepo(session).get_active(device_id)
+
+
+async def test_active_device_is_found(db: Database, seed: Seed) -> None:
+    family: Family = await seed()
+    assert await _get_device(db, family.device_id) == DeviceRecord(
+        id=family.device_id, child_id=family.child_id, status="active"
+    )
+
+
+async def test_revoked_or_unknown_device_is_none(db: Database, seed: Seed) -> None:
+    revoked = await seed(device_status="revoked")
+    assert await _get_device(db, revoked.device_id) is None
+    assert await _get_device(db, uuid.uuid4()) is None
+
+
+# --- DeviceRepo.revoke -----------------------------------------------------------------------
+
+
+async def _revoke(db: Database, device_id: uuid.UUID, actor: Actor) -> bool:
+    async with db.sessions() as session, session.begin():
+        return await SqlDeviceRepo(session).revoke(device_id, actor)
+
+
+async def test_system_revokes_an_active_device_once(db: Database, seed: Seed) -> None:
+    """True only for the call that changed the state, so callers audit the event exactly once."""
+    family = await seed()
+    assert await _revoke(db, family.device_id, Actor.system()) is True
+    assert await _get_device(db, family.device_id) is None
+    assert await _revoke(db, family.device_id, Actor.system()) is False
+
+
+async def test_parent_revokes_only_their_own_device(db: Database, seed: Seed) -> None:
+    family, other = await seed(), await seed()
+    assert await _revoke(db, family.device_id, Actor.parent(other.parent_id)) is False
+    assert await _get_device(db, family.device_id) is not None  # untouched
+    assert await _revoke(db, family.device_id, Actor.parent(family.parent_id)) is True
+
+
+async def test_child_view_cannot_revoke_a_device(db: Database, seed: Seed) -> None:
+    family = await seed()
+    with pytest.raises(NotFound):
+        await _revoke(db, family.device_id, Actor.child_view(family.child_id))
+    assert await _get_device(db, family.device_id) is not None
+
+
+# --- DeviceRepo.record_heartbeat (T-012) -----------------------------------------------------
+
+SEEN = datetime(2026, 12, 8, 9, 15, 2, tzinfo=UTC)
+HEALTH = DeviceHealth(policy_version=3, agent_version="1.0", flags=frozenset({"tray_unavailable", "clock_tamper"}))
+
+
+async def _heartbeat(
+    db: Database, device_id: uuid.UUID, seen_at: datetime, health: DeviceHealth
+) -> DeviceHealth | None:
+    async with db.sessions() as session, session.begin():
+        return await SqlDeviceRepo(session).record_heartbeat(device_id, seen_at, health)
+
+
+async def _stored(db: Database, device_id: uuid.UUID) -> Device:
+    async with db.sessions() as session:
+        device = await session.get(Device, device_id)
+        assert device is not None
+        return device
+
+
+async def test_f4_6_first_heartbeat_has_no_previous_snapshot(db: Database, seed: Seed) -> None:
+    family = await seed()
+    assert await _heartbeat(db, family.device_id, SEEN, HEALTH) is None
+    device = await _stored(db, family.device_id)
+    assert (device.last_seen, device.last_policy_version, device.agent_version) == (SEEN, 3, "1.0")
+    assert device.last_flags == ["clock_tamper", "tray_unavailable"]  # sorted: stable JSON, easy to compare
+
+
+async def test_f4_6_heartbeat_returns_the_previous_snapshot_and_overwrites_it(db: Database, seed: Seed) -> None:
+    """The use case compares old and new flags to audit a newly raised clock_tamper once (spec §8 Q2/Q3)."""
+    family = await seed()
+    await _heartbeat(db, family.device_id, SEEN, HEALTH)
+    later = DeviceHealth(policy_version=4, agent_version="1.1", flags=frozenset())
+    assert await _heartbeat(db, family.device_id, SEEN + timedelta(minutes=1), later) == HEALTH
+    device = await _stored(db, family.device_id)
+    assert (device.last_seen, device.last_policy_version, device.agent_version, device.last_flags) == (
+        SEEN + timedelta(minutes=1),
+        4,
+        "1.1",
+        [],
+    )
+
+
+async def test_f4_6_heartbeat_of_a_revoked_or_unknown_device_writes_nothing(db: Database, seed: Seed) -> None:
+    """Revoked between authentication and the write (re-pairing, token reuse): refuse, do not touch it."""
+    revoked = await seed(device_status="revoked")
+    with pytest.raises(NotFound):
+        await _heartbeat(db, revoked.device_id, SEEN, HEALTH)
+    device = await _stored(db, revoked.device_id)
+    assert (device.last_seen, device.last_policy_version, device.last_flags) == (None, None, None)
+    with pytest.raises(NotFound):
+        await _heartbeat(db, uuid.uuid4(), SEEN, HEALTH)
+
+
+# --- RefreshTokenRepo ------------------------------------------------------------------------
+
+EXPIRES = datetime(2026, 12, 29, 9, 15, 2, tzinfo=UTC)
+
+
+async def _add_token(db: Database, device_id: uuid.UUID, family_id: uuid.UUID, token_hash: str) -> None:
+    async with db.sessions() as session, session.begin():
+        await SqlRefreshTokenRepo(session).add(token_hash, device_id, family_id, EXPIRES)
+
+
+async def _token(db: Database, token_hash: str) -> RefreshTokenRecord | None:
+    async with db.sessions() as session:
+        return await SqlRefreshTokenRepo(session).get(token_hash)
+
+
+async def test_refresh_token_is_found_by_its_hash(db: Database, seed: Seed) -> None:
+    family, family_id = await seed(), uuid.uuid4()
+    await _add_token(db, family.device_id, family_id, "a" * 64)
+    assert await _token(db, "a" * 64) == RefreshTokenRecord(
+        token_hash="a" * 64, device_id=family.device_id, family_id=family_id, expires_at=EXPIRES, used=False
+    )
+    assert await _token(db, "b" * 64) is None
+
+
+async def test_mark_used_succeeds_exactly_once(db: Database, seed: Seed) -> None:
+    """The conditional UPDATE is the single-use guarantee: only one caller ever gets True."""
+    family = await seed()
+    await _add_token(db, family.device_id, uuid.uuid4(), "a" * 64)
+    async with db.sessions() as session, session.begin():
+        repo = SqlRefreshTokenRepo(session)
+        assert await repo.mark_used("a" * 64) is True
+        assert await repo.mark_used("a" * 64) is False
+        assert await repo.mark_used("b" * 64) is False  # unknown
+    token = await _token(db, "a" * 64)
+    assert token is not None and token.used
+
+
+async def test_revoke_family_kills_every_token_of_that_family_only(db: Database, seed: Seed) -> None:
+    family, stolen, other = await seed(), uuid.uuid4(), uuid.uuid4()
+    await _add_token(db, family.device_id, stolen, "a" * 64)
+    await _add_token(db, family.device_id, stolen, "b" * 64)
+    await _add_token(db, family.device_id, other, "c" * 64)
+    async with db.sessions() as session, session.begin():
+        await SqlRefreshTokenRepo(session).revoke_family(stolen)
+    used = {h: (await _token(db, h)).used for h in ("a" * 64, "b" * 64, "c" * 64)}  # type: ignore[union-attr]
+    assert used == {"a" * 64: True, "b" * 64: True, "c" * 64: False}
+
+
+async def test_refresh_token_expiry_is_kept_in_utc(db: Database, seed: Seed) -> None:
+    family = await seed()
+    await _add_token(db, family.device_id, uuid.uuid4(), "a" * 64)
+    token = await _token(db, "a" * 64)
+    assert token is not None and token.expires_at.utcoffset() == timedelta(0)
+
+
+async def test_purge_expired_deletes_only_expired_tokens_up_to_the_limit(db: Database, seed: Seed) -> None:
+    """PRIVACY.md keeps refresh-token hashes 30 days: a token past ``expires_at`` is deleted, in batches."""
+    family, family_id = await seed(), uuid.uuid4()
+    async with db.sessions() as session, session.begin():
+        repo = SqlRefreshTokenRepo(session)
+        for i in range(5):
+            await repo.add(f"{i}" * 64, family.device_id, family_id, EXPIRES - timedelta(days=1))  # expired
+        await repo.add("f" * 64, family.device_id, family_id, EXPIRES + timedelta(seconds=1))  # still valid
+    async with db.sessions() as session, session.begin():
+        assert await SqlRefreshTokenRepo(session).purge_expired(EXPIRES, limit=3) == 3
+    async with db.sessions() as session, session.begin():
+        assert await SqlRefreshTokenRepo(session).purge_expired(EXPIRES, limit=3) == 2
+    remaining = [h for h in ["f" * 64, *(f"{i}" * 64 for i in range(5))] if await _token(db, h) is not None]
+    assert remaining == ["f" * 64]
+
+
+async def test_purge_expired_keeps_a_used_token_until_it_expires(db: Database, seed: Seed) -> None:
+    """A used, unexpired token must stay: presenting it again is how reuse (S7) is detected."""
+    family = await seed()
+    await _add_token(db, family.device_id, uuid.uuid4(), "a" * 64)
+    async with db.sessions() as session, session.begin():
+        repo = SqlRefreshTokenRepo(session)
+        await repo.mark_used("a" * 64)
+        assert await repo.purge_expired(EXPIRES - timedelta(seconds=1), limit=100) == 0
+    assert await _token(db, "a" * 64) is not None
+
+
+# --- DeviceRepo.add / revoke_active_by_fingerprint -------------------------------------------
+
+
+async def test_add_device_creates_an_active_device(db: Database, seed: Seed) -> None:
+    family = await seed()
+    async with db.sessions() as session, session.begin():
+        device = await SqlDeviceRepo(session).add(family.child_id, "e" * 64, b"p" * 32)
+    assert device.child_id == family.child_id and device.status == "active"
+    async with db.sessions() as session:
+        row = await session.get_one(Device, device.id)
+    assert (row.fingerprint_hash, row.agent_pubkey) == ("e" * 64, b"p" * 32)
+
+
+async def test_revoke_by_fingerprint_frees_the_machine_for_a_new_pairing(db: Database, seed: Seed) -> None:
+    """Reinstall: at most one active device per machine (partial unique index), so the old one goes."""
+    family = await seed()
+    async with db.sessions() as session:
+        fingerprint = (await session.get_one(Device, family.device_id)).fingerprint_hash
+    async with db.sessions() as session, session.begin():
+        repo = SqlDeviceRepo(session)
+        assert await repo.revoke_active_by_fingerprint(fingerprint) == family.device_id
+        assert await repo.revoke_active_by_fingerprint(fingerprint) is None  # nothing active any more
+        await repo.add(family.child_id, fingerprint, b"p" * 32)  # no unique-index conflict now
+    assert await _get_device(db, family.device_id) is None
+
+
+# --- EnrollCodeRepo --------------------------------------------------------------------------
+
+CREATED = datetime(2026, 11, 29, 9, 15, 2, tzinfo=UTC)
+
+
+async def _add_code(db: Database, child_id: uuid.UUID, code_hash: str = "c" * 64) -> None:
+    async with db.sessions() as session, session.begin():
+        await SqlEnrollCodeRepo(session).add(code_hash, child_id, CREATED, CREATED + timedelta(minutes=10))
+
+
+async def _code(db: Database, code_hash: str = "c" * 64) -> EnrollCodeRecord | None:
+    async with db.sessions() as session:
+        return await SqlEnrollCodeRepo(session).get(code_hash)
+
+
+async def test_enroll_code_is_found_by_its_hash_with_the_childs_parent(db: Database, seed: Seed) -> None:
+    """The parent id comes with the code: consent is recorded for them without a child lookup."""
+    family = await seed()
+    await _add_code(db, family.child_id)
+    assert await _code(db) == EnrollCodeRecord(
+        code_hash="c" * 64,
+        child_id=family.child_id,
+        parent_id=family.parent_id,
+        expires_at=CREATED + timedelta(minutes=10),
+        used_at=None,
+    )
+    assert await _code(db, "d" * 64) is None
+
+
+async def test_enroll_code_mark_used_succeeds_exactly_once(db: Database, seed: Seed) -> None:
+    family = await seed()
+    await _add_code(db, family.child_id)
+    used_at = CREATED + timedelta(minutes=3)
+    async with db.sessions() as session, session.begin():
+        repo = SqlEnrollCodeRepo(session)
+        assert await repo.mark_used("c" * 64, used_at) is True
+        assert await repo.mark_used("c" * 64, used_at) is False
+    code = await _code(db)
+    assert code is not None and code.used_at == used_at

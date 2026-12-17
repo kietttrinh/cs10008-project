@@ -1,6 +1,6 @@
 """Run DNS maintenance through the same ports used by the agent and its fakes.
 
-Owner: SV-Client · Tasks: T-031, T-052
+Owner: SV-Client · Tasks: T-031, T-052, T-083
 """
 
 import time
@@ -40,13 +40,19 @@ def dns_restore(
     return 0  # unreachable: the loop returns or raises
 
 
-def doh_apply(blocker: DohBlocker, endpoints: Sequence[DohEndpoint]) -> DohStatus:
+def doh_apply(blocker: DohBlocker, endpoints: Sequence[DohEndpoint], *, allow_proxy: bool = False) -> DohStatus | None:
     """Set the firewall rules and browser policies, then report what the blocker now owns.
 
-    Owner: SV-Client · Task: T-052
+    A failed apply raises. A failing status query after a finished apply gives None, so the caller
+    can report it separately instead of calling the finished apply a failure.
+
+    Owner: SV-Client · Tasks: T-081, T-083
     """
-    blocker.apply(endpoints)
-    return blocker.status()
+    blocker.apply(endpoints, allow_proxy=allow_proxy)
+    try:
+        return blocker.status()
+    except Exception:
+        return None
 
 
 def doh_restore(blocker: DohBlocker) -> int | None:
@@ -75,3 +81,15 @@ def diagnose(probe: PortOwnerProbe) -> list[str]:
         f"process={owner.process or 'none'} service={owner.service or 'none'}"
         for owner in probe.owners_of(53)
     ] or ["port 53 is free"]
+
+
+def diagnose_protections(blocker: DohBlocker) -> list[str]:
+    """Print administrative diagnostics with policy names and rule counts only.
+
+    Owner: SV-Client · Task: T-081
+    """
+    status = blocker.status()
+    return [
+        f"rules={status.firewall_rules} doh={status.doh_rules} dot={status.dot_rules} dns={status.dns_rules}",
+        f"policies={','.join(status.browser_policies)}",
+    ]

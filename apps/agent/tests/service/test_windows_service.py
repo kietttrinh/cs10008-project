@@ -129,11 +129,14 @@ def test_f4_6_windows_production_agent_starts_runtime_without_dev_tray(
     monkeypatch.setenv("PROGRAMDATA", str(tmp_path))
     agent = service_framework._build_production_agent()
     assert [module.name for module in agent.modules] == [
+        "connected_resources",  # outbox and recorder start first, T-014/T-053
         "screen_time",
         "app_guard",
+        "rule_changes",
         "policy_engine",
         "dns_guard",
         "dns_config",
+        "tray_bridge",
     ]
     assert agent.ctx.data_dir == tmp_path / "OGK"
     assert agent.ctx.data_dir.is_dir()

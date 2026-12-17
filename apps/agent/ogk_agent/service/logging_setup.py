@@ -28,10 +28,14 @@ ALLOWED_KEYS: frozenset[str] = frozenset(
         # Counters and retry numbers: plain integers, no identity.
         "attempt",
         "count",
+        # Number of the lock-screen presentation (a counter that makes stale replies recognisable).
+        "generation",
         # Fixed machine codes such as "config_bad_value" (never free text).
         "code",
         # NT4 decision code such as "app_hash_match": one value of a fixed enumeration.
         "reason_code",
+        # Command kind of a verified, signed command (lock, unlock, add_minutes): a fixed enumeration.
+        "kind",
         # Python class names (`type(event).__name__`), not event contents.
         "error_type",
         "event_type",

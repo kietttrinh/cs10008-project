@@ -192,7 +192,9 @@ async def lifespan(app: FastAPI):
     await engine.dispose()
 
 
-app = FastAPI(lifespan=lifespan, docs_url=None if os.getenv("OGK_ENV") == "prod" else "/docs")
+dev = os.getenv("OGK_ENV") == "dev"  # đóng mặc định: không đặt OGK_ENV cũng như prod
+# Không bao giờ có /docs, /redoc: Swagger UI/ReDoc tải script từ CDN (danh sách cấm 3)
+app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url="/openapi.json" if dev else None)
 app.include_router(auth.router, prefix="/api/v1")
 app.include_router(agent_api.router, prefix="/api/v1")
 app.include_router(parent_api.router, prefix="/api/v1")
@@ -203,31 +205,44 @@ app.add_middleware(CSRFMiddleware, exempt_prefixes=("/api/v1/heartbeat", "/api/v
 
 Chạy: `uv run uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1 --ws-ping-interval 25 --ws-ping-timeout 20`
 
+`--proxy-headers` (Uvicorn bật sẵn theo mặc định) đã thay địa chỉ client bằng giá trị trong `X-Forwarded-For` trước khi app đọc, nên `--forwarded-allow-ips` phải liệt kê **đúng các địa chỉ** trong `OGK_TRUSTED_PROXIES` (mặc định `127.0.0.1`, tức Caddy). Đặt `'*'` thì client tự chọn được IP dùng cho rate limit và audit.
+
 ### 3.2 Use case mẫu: phát hành chính sách
 
 ```python
 class PublishPolicy:
-    """Application service: 1 transaction = tăng version + ký + audit + tạo nudge."""
+    """Application service: 1 transaction = kiểm tra version + ký + lưu + audit; nudge chạy sau commit."""
 
-    def __init__(self, uow: UnitOfWork, signer: PolicySigner, hub: CommandHub, clock: Clock): ...
+    def __init__(self, uow: UnitOfWork, signer: PolicySigner, nudger: PolicyNudger, clock: Clock): ...
 
-    async def __call__(self, actor: Actor, child_id: UUID, change: PolicyChange, ip: str) -> SignedPolicy:
+    async def __call__(
+        self, actor: Actor, child_id: UUID, edit: PolicyEdit, base_version: int, ip: str | None
+    ) -> PublishResult:
+        if actor.role != "parent":
+            raise NotFound  # chỉ phụ huynh đặt luật (NT4)
         async with self.uow as u:
-            child = await u.children.get_owned(child_id, actor)  # chống IDOR
-            old = await u.policies.latest(child.id)
-            body = old.apply(change).bump_version(
-                issued_at=self.clock.now(), expires_in=timedelta(days=7), set_by=actor.display
-            )
-            signed = self.signer.sign(body)
-            await u.policies.add(signed)
-            await u.audit.append(
-                actor, ip, "policy.update", target=str(child.id), old=old.diff_view(), new=body.diff_view()
-            )
+            child = await u.children.get_owned(child_id, actor)  # chống IDOR, trước khi lộ bất kỳ version nào
+            latest = await u.policies.latest(child.id, actor)
+            current = latest.version if latest else 0
+            unchanged = latest is not None and same_settings(latest.body, edit)
+            if base_version > current or (base_version < current and not unchanged):
+                raise PolicyConflict(current)  # 409: có người lưu trước
+            if unchanged:  # form gửi lại, hoặc retry sau khi mất 200
+                return PublishResult(current, changed=False)
+            body = next_body(base, edit, policy_id=uuid4(), version=current + 1, issued_at=now, display=actor.display)
+            new = NewPolicy(id=..., version=current + 1, body=body, signature=self.signer.sign(body), kid=self.signer.kid, ...)
+            await u.policies.add(child, new)  # UNIQUE(child_id, version): chốt chặn cuối
+            for action, old, changed in audit_changes(latest_body, body):  # mỗi nhóm thay đổi một dòng
+                await u.audit.append(actor, ip, action, f"child:{child.id}", old, changed)
             await u.commit()
-        for d in await self.uow.devices.of_child(child.id):
-            await self.hub.nudge(d.id, "refresh_policy")  # WS, không chờ
-        return signed
+        await self._nudge(child.id, new.version)  # sau commit; tối đa 1 giây, lỗi chỉ ghi log, không ném
+        return PublishResult(new.version, changed=True)
 ```
+
+- `base_version` là version trang dashboard đang giữ (`GetScheduleSettings` trả về dưới tên `policy_version`; 0 nếu trẻ chưa có policy). Version cũ là conflict, trừ khi nội dung gửi lên đúng bằng bản đang áp dụng.
+- `next_body` sao chép body mới nhất, chỉ thay quota và hai lưới, đóng dấu `set_by` và thời gian, rồi kiểm tra kết quả bằng `PolicyBody` strict của chính agent **trước khi** ký. Mọi thứ task này không sửa được giữ nguyên.
+- Với cơ sở dữ liệu không có `BEGIN IMMEDIATE` (PostgreSQL), thua cuộc đua sẽ ra `VersionTaken` từ `policies.add`; use case đổi nó thành cùng `PolicyConflict`.
+- **Gia hạn (F4.7).** Policy đã ký hết hạn sau 7 ngày kể từ lúc phát hành, nên một gia đình không bao giờ sửa luật sẽ có mọi máy báo `policy_expired` từ ngày 8. `RenewPolicies` (chạy mỗi giờ bởi `workers/policy_renewal.py`, khởi động trong lifespan của server; `OGK_POLICY_RENEWAL_SEC`, 0 là tắt) lấy mọi trẻ có policy mới nhất hết hạn trong vòng 3 ngày và lưu `version + 1` với **cùng luật**: `renewed_body` chỉ đổi `policy_id`, `version`, `issued_at` và `expires_at`, nên `set_by` và `created_by` vẫn là của phụ huynh và không có gì được ghi audit như một thay đổi luật. Đó là một version mới, không bao giờ ký lại, nên ngưỡng chống rollback của agent vẫn đúng. Việc chạy theo từng trẻ, máy có online hay không không quan trọng: máy từng offline thấy `latest_policy_version` cao hơn ở heartbeat kế tiếp. Mỗi trẻ một transaction; phụ huynh lưu trước thì thắng (`VersionTaken` → bỏ qua); một trẻ hỏng được ghi log theo id và không chặn các trẻ còn lại. Nếu việc nền chết 7 ngày thì mọi policy đều hết hạn.
 
 ### 3.3 Ingest sự kiện idempotent
 
@@ -257,7 +272,7 @@ async def append(self, actor, ip, action, target, old, new):
     self.s.add(AuditRow(**row, prev_hash=prev, hash=h))
 ```
 
-`verify_chain()` duyệt từ đầu, tính lại — dùng trong test và nút "Kiểm tra toàn vẹn nhật ký" trên dashboard admin.
+`verify_chain()` duyệt từ đầu, tính lại — dùng trong test và lệnh CLI `ogk_admin verify-audit` của bên vận hành (T-085, T-047).
 
 ### 3.5 Retention 90 ngày
 
@@ -483,86 +498,60 @@ Policy mới → `PolicyFilter.rules` được thay **nguyên khối** (gán tha
 
 ### 4.6 Firewall (installer, chạy quyền Admin)
 
+Các luật tường lửa và policy trình duyệt **không** phải một script cố định trong installer. `ogk-service doh-apply` (Windows, quyền Admin) tạo ra chúng (`ogk_agent/platform/windows/firewall.py`). Mọi luật đều là luật chặn chiều ra, tên bắt đầu bằng `OGK block ...`:
+
+| Tên luật | Chặn gì | Chương trình |
+|----------|---------|--------------|
+| `OGK block DoH <host> <TCP\|UDP> 443` | Chỉ cổng 443, tới các địa chỉ không phải loopback của host đó trong danh sách được chọn (`%ProgramData%\OGK\doh_endpoints.csv` nếu có, nếu không thì `data/doh_endpoints.csv`) | tất cả |
+| `OGK block DoT <TCP\|UDP> 853` | Cổng 853 tới mọi địa chỉ ngoài loopback (một cặp luật toàn cục) | tất cả |
+| `OGK block DNS <exe> <TCP\|UDP> 53` | Cổng 53 tới mọi địa chỉ ngoài loopback | mỗi luật một đường dẫn chương trình |
+
+Luật theo chương trình áp dụng cho Chrome, Edge, Firefox và Brave (trong `Program Files` và `Program Files (x86)`), cùng `nslookup.exe`, `curl.exe` và `powershell.exe` ở cả `System32` lẫn `SysWOW64`. Chỉ tạo luật cho tệp thực sự tồn tại. Tên hiển thị dùng tên tệp, nên hai đường dẫn của cùng một chương trình cho ra hai luật trùng tên. Ví dụ:
+
 ```powershell
-# Cách đơn giản (xem cảnh báo bên dưới): chặn DNS/DoT trực tiếp cho các chương trình phổ biến
-$apps = "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
-        "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
-        "$env:ProgramFiles\Mozilla Firefox\firefox.exe",
-        "$env:SystemRoot\System32\nslookup.exe"
-foreach ($a in $apps) {
-  New-NetFirewallRule -DisplayName "OGK block direct DNS $(Split-Path $a -Leaf)" -Direction Outbound `
-    -Program $a -Protocol UDP -RemotePort 53,853 -Action Block
-  New-NetFirewallRule -DisplayName "OGK block direct DNS TCP $(Split-Path $a -Leaf)" -Direction Outbound `
-    -Program $a -Protocol TCP -RemotePort 53,853 -Action Block
-}
+New-NetFirewallRule -DisplayName 'OGK block DNS nslookup.exe UDP 53' -Direction Outbound -Action Block `
+  -Protocol UDP -RemotePort 53 -Program 'C:\Windows\SysWOW64\nslookup.exe' `
+  -RemoteAddress ('0.0.0.0-126.255.255.255','128.0.0.0-255.255.255.255','::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff')
 ```
 
-Phần DoH **không** phải một danh sách IP cố định trong script của installer. `ogk-service doh-apply` (Windows, quyền Admin) đọc `data/doh_endpoints.csv` và thực hiện theo thứ tự: sao lưu trạng thái hiện tại vào `doh_backup.json` (ghi trước, đọc lại qua mô hình kiểm tra chặt), tạo các luật tường lửa tên `OGK block DoH ...` (TCP/UDP 443 và 853 tới các địa chỉ trong danh sách) và đặt policy trình duyệt (Chrome và Edge `DnsOverHttpsMode=off`, Firefox `DNSOverHTTPS\Enabled=0` và `Locked=1`). `ogk-service doh-restore` chỉ xóa các luật `OGK *` và chỉ xóa các giá trị registry mà OGK đã tạo, dựa vào bản sao lưu đó. Các địa chỉ là địa chỉ CDN mà tên miền phân giải ra trong một ngày, nên luật tường lửa chỉ là lớp thứ hai sau việc chặn tên miền DoH ở tầng DNS; `doh-refresh` (T-081) làm mới chúng. Installer (T-060) cần gọi `doh-apply` khi cài và `dns-restore` cùng `doh-restore` khi gỡ.
+Policy trình duyệt cấp máy (`HKLM\SOFTWARE\Policies`):
 
-> ⚠ Windows Firewall: **Block thắng Allow** khi cả hai cùng khớp (trừ trường hợp "override block rules" chỉ dùng với IPsec). Vì vậy **không** viết được "Allow service + Block mọi thứ khác" bằng 2 luật thường. Script trên là cách đơn giản (chặn theo từng chương trình). Cách toàn diện là WFP trực tiếp (sub-layer riêng, filter PERMIT có trọng số cao cho `FWPM_CONDITION_ALE_APP_ID = ogk-service.exe`, filter BLOCK trọng số thấp cho cổng 53/853) — điểm cộng nếu làm được. Xem [03 §8.6](03_NETWORK_ANALYSIS.md). Nhóm phải **kiểm chứng trên VM** bằng `nslookup example.com 8.8.8.8` (phải thất bại) và DnsGuard vẫn hỏi upstream được. Ghi kết quả vào báo cáo.
+- Chrome, Edge và Brave: `DnsOverHttpsMode="off"`, `BuiltInDnsClientEnabled=0`, `ProxySettings={"ProxyMode":"direct"}`.
+- Firefox: `DNSOverHTTPS\Enabled=0` và `Locked=1`; `Proxy\Mode="none"` và `Locked=1`.
 
-### 4.7 SyncClient — httpx keep-alive, HTTP/2, ghim CA
+Mặc định là 13 giá trị. Khi đặt `allow_proxy = true` trong `%ProgramData%\OGK\config.toml` (cho mạng bắt buộc dùng proxy, ví dụ trường học), 5 giá trị proxy không được đặt (còn 8), và các giá trị proxy mà lần chạy trước đã thay được trả lại như cũ.
 
-```python
-def make_client(s: Settings) -> httpx.AsyncClient:
-    ctx = ssl.create_default_context(cafile=s.ca_path)  # CHỈ tin CA OGK (CA pinning)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    if s.dev and (p := os.getenv("SSLKEYLOGFILE")):
-        ctx.keylog_filename = p  # lab Wireshark — tắt ở release
-    return httpx.AsyncClient(
-        base_url=f"https://{s.server_host}",
-        http2=True,
-        verify=ctx,
-        timeout=httpx.Timeout(connect=5, read=10, write=10, pool=5),
-        limits=httpx.Limits(max_connections=2, max_keepalive_connections=1, keepalive_expiry=300),
-        headers={"X-OGK-Agent": __version__},
-        event_hooks={"response": [check_leaf_spki(s.spki_pins)] if s.spki_pins else []},
-    )
+`doh-apply` làm theo thứ tự: đọc danh sách endpoint và `config.toml` (config không hợp lệ thì in mã lỗi và không thay đổi gì); kiểm tra mọi tên, địa chỉ và đường dẫn chương trình; lưu giá trị policy cũ vào `doh_backup.json` (ghi trước, qua mô hình kiểm tra chặt); xóa các luật `OGK block *` cũ; thêm luật mới; ghi policy và đọc lại từng giá trị. `ogk-service doh-restore` xóa các luật `OGK block *`, trả lại các giá trị đã lưu, xóa những giá trị trước đó không có, và xóa các khóa do OGK tạo nếu chúng rỗng. Địa chỉ DoH là địa chỉ CDN mà tên miền phân giải ra trong một ngày, nên các luật này chỉ là lớp thứ hai sau việc chặn tên miền DoH ở tầng DNS; lệnh `doh-refresh` để làm mới chúng mới ở mức kế hoạch (T-081 P2), chưa được xây dựng. Installer (T-060) cần gọi `doh-apply` khi cài và `dns-restore` cùng `doh-restore` khi gỡ.
 
+> ⚠ Windows Firewall: **Block thắng Allow** khi cả hai cùng khớp (trừ trường hợp "override block rules" chỉ dùng với IPsec). Vì vậy **không** viết được "Allow service + Block mọi thứ khác" bằng 2 luật thường. Do đó OGK chặn cổng 53 theo từng đường dẫn chương trình: bộ chuyển tiếp của chính agent không bị luật nào chặn, nhưng cùng công cụ đó chạy từ đường dẫn khác cũng không bị chặn (xem các giới hạn đã biết ở [03 §5.7](03_NETWORK_ANALYSIS.md)). Cách toàn diện là WFP trực tiếp (sub-layer riêng, filter PERMIT có trọng số cao cho `FWPM_CONDITION_ALE_APP_ID = ogk-service.exe`, filter BLOCK trọng số thấp cho cổng 53/853), hiện chưa xây dựng; làm được thì là điểm cộng. Xem [03 §8.6](03_NETWORK_ANALYSIS.md). Nhóm phải **kiểm chứng trên VM** bằng `nslookup example.com 8.8.8.8` (phải thất bại) và DnsGuard vẫn hỏi upstream được. Ghi kết quả vào báo cáo.
 
-def check_leaf_spki(pins: set[str]):
-    async def hook(resp: httpx.Response) -> None:
-        stream = resp.extensions.get("network_stream")
-        ssl_obj = stream.get_extra_info("ssl_object") if stream else None
-        if ssl_obj is None:
-            return
-        der = ssl_obj.getpeercert(binary_form=True)
-        spki = (
-            x509.load_der_x509_certificate(der)
-            .public_key()
-            .public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
-        )
-        if base64.b64encode(hashlib.sha256(spki).digest()).decode() not in pins:
-            raise PinMismatch()  # supervisor → offline mode + cờ
+### 4.7 SyncClient — httpx keep-alive, HTTP/2, ghim CA và SPKI
 
-    return hook
-```
+`make_client()` tạo HTTPX client trực tiếp đến `/api/v1/`, dùng lại kết nối và dùng HTTP/2 khi
+máy chủ hỗ trợ. Client bỏ qua proxy từ môi trường và không đi theo chuyển hướng. `make_tls_context()`
+chỉ nạp CA từ `ca_file`, yêu cầu TLS 1.2 trở lên và kiểm tra tên máy chủ. HTTP thường chỉ dành cho
+máy chủ loopback khi bật `allow_insecure_dev`.
 
-Vòng heartbeat:
+HTTPX chờ hoàn tất bắt tay TLS trước khi ghi yêu cầu. Ngay trong bước bắt tay, đối tượng TLS kiểm tra
+SHA-256 của SPKI trong chứng chỉ máy chủ với `spki_pins`. Nếu giá trị không khớp, bước bắt tay báo
+`tls_pin_mismatch` và tầng vận chuyển đóng kết nối trước khi ghi dữ liệu HTTP. Hook phản hồi của HTTPX
+chạy sau khi yêu cầu đã được gửi nên quá muộn để bảo vệ token. Kênh WebSocket bất đồng bộ dùng chung
+`make_tls_context()` để kiểm tra pin trước yêu cầu nâng cấp kết nối.
 
-```python
-async def heartbeat_loop(self) -> None:
-    while True:
-        try:
-            r = await self.api.post("/api/v1/heartbeat", json=self.status().model_dump(mode="json"))
-            if r.status_code == 401:
-                await self.refresh_tokens()
-                continue
-            r.raise_for_status()
-            hb = HeartbeatResponse.model_validate(r.json())
-            self.trusted_time.sync(hb.server_time)
-            if hb.latest_policy_version != self.policy.version:
-                await self.fetch_policy()  # GET /policy + If-None-Match
-            for cmd in hb.pending_commands:
-                await self.bus.publish(CommandReceived(cmd))
-            await self.flush_outbox()
-            self.fails = 0
-        except (httpx.TransportError, httpx.HTTPStatusError) as e:
-            self.fails += 1
-            log.warning("heartbeat_failed", err=type(e).__name__)
-        interval = 10 if not self.ws_connected else random.uniform(50, 60)
-        await asyncio.sleep(interval if self.fails == 0 else backoff(self.fails, cap=60))
-```
+Heartbeat giới hạn 2 KiB, mặc định 50–60 giây, và gửi mỗi 10 giây khi mất kênh lệnh. Khoảng thời gian
+do máy chủ đề xuất được giới hạn trong 10–300 giây. Heartbeat hợp lệ phát `ServerContact`. Khi có phiên bản
+chính sách mới hơn, client gửi `If-None-Match` với phiên bản đang áp dụng và chỉ phát `PolicyReceived`
+khi nhận 200. Lệnh chờ được chuyển cho bộ xử lý lệnh. Mỗi lô gửi tối đa 500 sự kiện và chỉ xóa các ID
+trong lô mà máy chủ xác nhận là `accepted` hoặc `duplicate`.
+
+`SyncApi` giới hạn kích thước phản hồi. `TokenStore` chỉ giữ access token trong bộ nhớ. Các yêu cầu
+cùng gặp 401 với một access token dùng chung một lần làm mới. Refresh token mới được lưu qua
+`SecretStore` trước khi dùng access token mới. Nếu lần gửi lại vẫn gặp 401, client báo
+`sync_unauthorized` và chờ theo cơ chế backoff. Nếu chính kho bí mật bị lỗi (`SecretStoreError`, ví dụ tệp
+token sao chép từ máy khác mà DPAPI không giải mã được, hoặc thư mục secrets không đọc hay ghi được), client
+báo `sync_secret_unavailable`, đây là lỗi cục bộ chứ không phải lỗi mạng, và dùng cùng cơ chế backoff nên lỗi
+thoáng qua sẽ tự hết ở lần thử sau. Token không giải mã được cần một thông tin xác thực mới (ghép đôi lại
+thiết bị, khi bộ cài đặt T-060 đã có); lỗi thư mục cần khôi phục thư mục và quyền truy cập của nó.
 
 ### 4.8 CommandChannel — WebSocket
 
@@ -618,9 +607,17 @@ def frame(msg: BaseModel) -> bytes:
     return struct.pack("!I", len(b)) + b
 ```
 
-Thông điệp service → tray: `StatusUpdate`, `Warn(minutes)`, `ShowBlocked(decision)`, `LockNow(decision)`, `ShowNotice`. Tray → service: `InputActivity(idle_sec)`, `ChildRequest(kind, subject, minutes, note)`, `ForegroundApp(exe)`, `Hello(session_id)`.
+Service gửi cho tray các thông điệp `StatusUpdate`, `Warn(minutes)`, `ShowBlocked(decision)`, `GraceStart(seconds, decision)`, `LockNow(decision)`, `TodayReport`, `RequestUpdate`, `RulesSummary`, `PolicyChanges`, `ShowLockScreen` và `ClearLockScreen`. Tray gửi cho service các thông điệp `Hello(session_id)`, `InputActivity(idle_sec)`, `ForegroundApp(exe)`, `ChildRequest(kind, subject, minutes, reason)`, `QueryView(view)` và `LockScreenShown`.
 
-Tạo pipe với ACL (pywin32): `win32pipe.CreateNamedPipe(r"\\.\pipe\ogk", PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, …, sa)` với `sa` là SECURITY_ATTRIBUTES từ SDDL `D:(A;;GA;;;SY)(A;;GRGW;;;IU)` (SYSTEM full, Interactive Users đọc/ghi).
+Để tạo pipe có ACL bằng pywin32, gọi `win32pipe.CreateNamedPipe(r"\\.\pipe\ogk", PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, …, sa)`. `sa` là `SECURITY_ATTRIBUTES` tạo từ SDDL `D:(A;;GA;;;SY)(A;;0x12019b;;;IU)`. SYSTEM có toàn quyền, còn Interactive Users chỉ được đọc và ghi dữ liệu. Quyền ghi chung (`GW`) bao gồm `FILE_CREATE_PIPE_INSTANCE`, cho phép tạo thêm một instance của pipe. Nếu được cấp quyền này, chương trình chạy dưới tài khoản của trẻ có thể giả làm service. Client mở pipe với quyền `0x12008b`.
+
+#### Nhiệm vụ của tray (hợp đồng cho SV-UI)
+
+- Khi mở pipe, yêu cầu quyền `0x12008b` với các cờ `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`. Trước khi gửi hoặc xử lý thông điệp, kiểm tra chủ sở hữu pipe. Nếu không đọc được thông tin chủ sở hữu hoặc chủ sở hữu không phải SYSTEM hay nhóm Administrators, đóng handle và báo `pipe_server_untrusted`.
+- Gửi `Hello` làm khung đầu tiên trong vòng 5 giây kể từ khi service nhận kết nối (`BridgeTimings.hello_sec`). Dùng mã phiên Windows thực của tiến trình tray. Service đối chiếu mã này với phiên của tiến trình do Windows báo và với phiên console đang hoạt động.
+- Khi phiên chưa khóa, gửi ít nhất một thông điệp với khoảng cách giữa các lần gửi nhỏ hơn `BridgeTimings.silent_sec` (15 giây). Khi phiên của tray đang khóa, service không yêu cầu khung tin. Từ lúc mở khóa, tray có trọn 15 giây để gửi thông điệp tiếp theo.
+- Ở chế độ lớp phủ, hiện màn hình khóa toàn màn hình khi nhận `ShowLockScreen` (`lock_screen`). Chỉ gửi `LockScreenShown` (`lock_shown`) khi màn hình khóa đã hiện, kèm đúng `generation` của yêu cầu. `generation` là số thứ tự tăng dần do service gán cho mỗi lần thông báo khóa mới. Service chỉ ghi nhận xác nhận cho lần khóa hiện tại nếu số này và phiên của tray đều khớp. Khi nhận `ClearLockScreen` (`lock_clear`), gỡ lớp phủ có `generation` nhỏ hơn hoặc bằng giá trị trong thông điệp. Service dùng `0` khi chưa từng phát yêu cầu khóa.
+- Service chấp nhận `QueryView` và hiện chưa gửi phản hồi cho truy vấn này.
 
 ### 4.11 Khởi chạy và giám sát tray (NT1)
 
@@ -685,7 +682,8 @@ After=network.target
 [Service]
 User=ogk
 WorkingDirectory=/opt/ogk
-EnvironmentFile=/etc/ogk/env          # OGK_SIGNING_KEY_PATH, OGK_DATA_KEY, OGK_DB_URL (chmod 600)
+EnvironmentFile=/etc/ogk/env          # OGK_TOKEN_KEY_FILE/_KID, OGK_POLICY_KEY_FILE/_KID, OGK_DATA_KEY, OGK_DATABASE_URL, OGK_TRUSTED_PROXIES (chmod 600)
+# --forwarded-allow-ips phải trùng OGK_TRUSTED_PROXIES (xem §3.1)
 ExecStart=/opt/ogk/.venv/bin/uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1 --ws-ping-interval 25 --ws-ping-timeout 20
 Restart=always
 NoNewPrivileges=true

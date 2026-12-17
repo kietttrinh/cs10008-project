@@ -15,7 +15,7 @@
   ],
   "blocked_count": 4,
   "pending_requests": [
-    {"id": "r1", "kind": "more_time", "subject": "", "minutes": 15, "note": "Con làm nốt bài tập toán",
+    {"id": "r1", "kind": "more_time", "subject": null, "minutes": 15, "reason": "homework",
      "created_at": "2026-10-27T19:40:00+07:00", "status": "pending"}
   ],
   "devices": [

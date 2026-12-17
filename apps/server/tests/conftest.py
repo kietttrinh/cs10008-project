@@ -1,0 +1,123 @@
+"""Shared server fixtures: a migrated-schema SQLite file per test, a family seeder, a policy row.
+
+Owner: SV-Server · Task: T-011, T-012
+"""
+
+from __future__ import annotations
+
+import secrets
+import uuid
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from ogk_server.infra.clock import FixedClock
+from ogk_server.infra.db import SCHEMA_REVISION, Database
+from ogk_server.infra.models import Base, Child, Device, Parent, Policy
+from sqlalchemy import text
+
+
+@pytest.fixture
+def clock() -> FixedClock:
+    """Server time pinned at 2026-11-29 09:15:02 UTC; move it with ``clock.advance(...)``."""
+    return FixedClock(datetime(2026, 11, 29, 9, 15, 2, tzinfo=UTC))
+
+
+@pytest.fixture
+async def db(tmp_path: Path) -> AsyncIterator[Database]:
+    """A fresh file database (WAL needs a file) with every table created."""
+    database = Database(f"sqlite+aiosqlite:///{tmp_path / 'ogk.db'}")
+    async with database.engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+        # What `alembic upgrade head` leaves behind (tests/infra/test_migrations.py checks the real path).
+        await conn.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL PRIMARY KEY)"))
+        await conn.execute(text("INSERT INTO alembic_version VALUES (:rev)"), {"rev": SCHEMA_REVISION})
+    yield database
+    await database.dispose()
+
+
+HoldWriteLock = Callable[[], AbstractAsyncContextManager[None]]
+
+
+@pytest.fixture
+def hold_write_lock(db: Database) -> HoldWriteLock:
+    """``async with hold_write_lock():`` another request sits inside a write transaction meanwhile."""
+
+    @asynccontextmanager
+    async def _hold() -> AsyncIterator[None]:
+        async with db.sessions() as session:
+            await session.execute(text("SELECT 1"))  # opens BEGIN IMMEDIATE: the write lock is held from here
+            yield
+
+    return _hold
+
+
+@dataclass(frozen=True)
+class Family:
+    parent_id: uuid.UUID
+    child_id: uuid.UUID
+    device_id: uuid.UUID
+
+
+Seed = Callable[..., Awaitable[Family]]
+
+
+@pytest.fixture
+def seed(db: Database) -> Seed:
+    """``await seed()`` → a new parent with one child and one device (``device_status`` to change it)."""
+
+    async def _seed(device_status: str = "active") -> Family:
+        async with db.sessions() as session, session.begin():
+            parent = Parent(email_enc="enc", email_hash=secrets.token_hex(32), pw_hash="x", account_name_enc="enc")
+            session.add(parent)
+            await session.flush()
+            child = Child(parent_id=parent.id, display_name_enc="enc", birth_year=2016)
+            session.add(child)
+            await session.flush()
+            fingerprint = secrets.token_hex(32)  # unique: at most one active device per machine
+            device = Device(child_id=child.id, fingerprint_hash=fingerprint, agent_pubkey=b"k" * 32)
+            device.status = device_status
+            session.add(device)
+            await session.flush()
+            return Family(parent.id, child.id, device.id)
+
+    return _seed
+
+
+POLICY_ISSUED = datetime(2026, 12, 8, 9, 0, tzinfo=UTC)
+AddPolicy = Callable[..., Awaitable[None]]
+
+
+@pytest.fixture
+def add_policy(db: Database) -> AddPolicy:
+    """``await add_policy(child_id, version)`` → one ``policy`` row, until T-020 publishes real ones.
+
+    ``body``, ``signature`` and ``kid`` default to placeholders: enough for version lookups.
+    """
+
+    async def _add(
+        child_id: uuid.UUID,
+        version: int,
+        body: dict[str, Any] | None = None,
+        signature: bytes | None = None,
+        kid: str = "srv-2026-12",
+    ) -> None:
+        async with db.sessions() as session, session.begin():
+            session.add(
+                Policy(
+                    child_id=child_id,
+                    version=version,
+                    body=body if body is not None else {"version": version},
+                    signature=signature if signature is not None else bytes([version % 256]) * 64,
+                    kid=kid,
+                    issued_at=POLICY_ISSUED,
+                    expires_at=POLICY_ISSUED + timedelta(days=7),
+                    created_by=uuid.uuid4(),
+                )
+            )
+
+    return _add
