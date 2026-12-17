@@ -16,6 +16,7 @@ from collections import Counter
 from pathlib import Path
 
 import pytest
+from devkit.dns_suite import main
 
 ROOT = Path(__file__).resolve().parents[4]
 TEST_DOMAINS_CSV = ROOT / "data" / "test_domains.csv"
@@ -144,8 +145,12 @@ FAKE_UPSTREAM_SUFFIXES = (".example", ".test", ".invalid", ".lan", ".example.edu
 NT6_ALLOWLIST_JSON = ROOT / "data" / "nt6_allowlist.json"
 
 
-def test_t092_allow_rows_must_exist_upstream() -> None:
-    """An allow row with a reserved or fictional name gets NXDOMAIN upstream, so the suite cannot show 0/20.
+def test_t092_allow_rows_do_not_end_in_a_name_suffix_that_never_resolves() -> None:
+    """An allow row under a reserved or fictional suffix gets NXDOMAIN upstream, so the suite cannot show 0/20.
+
+    This checks the suffix only. A name such as `no-such-school.example.com` would pass it and still get
+    NXDOMAIN: that the 20 education names really resolve is proved by the suite's own run on the VM
+    (it reports UNRESOLVABLE), not by this offline test.
 
     The NT6 names (`school.example.edu.vn`, `ogk.lan`, ...) are fictional too: they belong in
     `nt6_allowlist.json` and in the guard tests, not in the live DNS suite.
@@ -166,3 +171,12 @@ def test_t092_nt6_names_in_the_suite_are_never_expected_blocked() -> None:
         domain = row["domain"]
         covered = any(domain == name or domain.endswith("." + name) for name in nt6)
         assert not (covered and row["expected"] == "block"), f"{domain!r} is under an NT6 name but is expected=block"
+
+
+def test_t092_the_real_test_domains_pass_the_suite_validation(capsys: pytest.CaptureFixture[str]) -> None:
+    """`--print-sign-args` validates the data first, so exit 0 means the shipped CSV matches the test plan.
+
+    That includes the check that the five doh rows are the hostnames of `data/doh_endpoints.csv`.
+    """
+    assert main(["--csv", str(TEST_DOMAINS_CSV), "--print-sign-args"]) == 0
+    assert capsys.readouterr().out.startswith("--block-domain ")

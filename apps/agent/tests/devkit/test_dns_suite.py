@@ -14,10 +14,12 @@ Owner: SV-Client · Task: T-031, T-092
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
 from devkit.dns_suite import SAFESEARCH_TARGETS, Answer, Resolver, main
+from dnslib import DNSError
 
 # The group sizes and verdicts of docs/en/06_TEST_PLAN.md section 3.
 CANONICAL = {
@@ -30,20 +32,104 @@ CANONICAL = {
 }
 
 
+# The five hostnames of data/doh_endpoints.csv: the suite checks its doh rows against them.
+DOH_HOSTS = ("dns.google", "cloudflare-dns.com", "dns.quad9.net", "doh.opendns.com", "dns.adguard-dns.com")
+REAL_ADDRESS_V4 = "93.184.216.34"
+REAL_ADDRESS_V6 = "2606:2800:220:1:248:1893:25c8:1946"
+
+
 def _write_csv(path: Path, rows: list[tuple[str, str, str]]) -> Path:
-    """Write a small domain test CSV with the standard header and one comment line."""
+    """Write a small domain test CSV with the standard header and one comment line.
+
+    The DoH list is not written here: the suite uses the repository's own `data/doh_endpoints.csv` unless a
+    test passes `--doh-csv` (see `_write_doh_csv`).
+    """
     lines = ["domain,group,expected", "# test comment line"]
     lines.extend(f"{domain},{group},{expected}" for domain, group, expected in rows)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path
 
 
+def _write_doh_csv(path: Path, hosts: tuple[str, ...] | list[str]) -> Path:
+    """Write a DoH list in the format of `data/doh_endpoints.csv` (one address per host is enough here)."""
+    lines = ["host,ip,note", "# one address per host is enough for the suite"]
+    lines.extend(f"{host},192.0.2.1,test" for host in hosts)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def _social_children_rows() -> list[tuple[str, str, str]]:
+    """The canonical rows with the five doh rows replaced by children of signed social rows.
+
+    A signed `social-N.example` rule would sinkhole `probe.social-N.example`, so these five rows would score
+    "DoH blocked 5/5" even if DohHostFilter did nothing.
+    """
+    rows = _canonical_rows()
+    children = iter(f"probe.social-{i}.example" for i in range(1, 6))
+    return [(next(children), g, e) if g == "doh" else (d, g, e) for d, g, e in rows]
+
+
 def _canonical_rows() -> list[tuple[str, str, str]]:
     """Build a 60-row data set with the exact group sizes and verdicts of the test plan."""
     rows: list[tuple[str, str, str]] = []
     for group, (count, expected) in CANONICAL.items():
-        rows.extend((f"{group}-{i}.example", group, expected) for i in range(1, count + 1))
+        if group == "doh":
+            rows.extend((host, group, expected) for host in DOH_HOSTS)
+        else:
+            rows.extend((f"{group}-{i}.example", group, expected) for i in range(1, count + 1))
     return rows
+
+
+@dataclass
+class _FakeDns:
+    """An in-memory resolver: it answers from sets and dicts instead of the network.
+
+    `sinkhole` names get `0.0.0.0` and `::` (what the real `blocked_reply` returns for both families).
+    `blocked_a` / `blocked_aaaa` sinkhole only one family, to test the both-families rule.
+    Every other name gets a real IPv4 and IPv6 address.
+    """
+
+    sinkhole: set[str] = field(default_factory=set)
+    blocked_a: set[str] = field(default_factory=set)
+    blocked_aaaa: set[str] = field(default_factory=set)
+    nxdomain: set[str] = field(default_factory=set)
+    timeouts: set[str] = field(default_factory=set)
+    cnames: dict[str, str] = field(default_factory=lambda: dict(SAFESEARCH_TARGETS))
+    overrides: dict[tuple[str, str], Answer | Exception] = field(default_factory=dict)
+
+    def __call__(self, name: str, qtype: str) -> Answer:
+        key = name.rstrip(".").lower()
+        q = qtype.upper()
+        if (key, q) in self.overrides:
+            return self._override(self.overrides[(key, q)])
+        if key in self.timeouts:
+            raise TimeoutError(f"simulated timeout for {key}")
+        if key in self.cnames:
+            return self._cname_answer(self.cnames[key], q)
+        if key in self.nxdomain:
+            return Answer(rcode="NXDOMAIN")
+        return self._address_answer(key, q)
+
+    @staticmethod
+    def _override(value: Answer | Exception) -> Answer:
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    @staticmethod
+    def _cname_answer(target: str, qtype: str) -> Answer:
+        """A SafeSearch host answers with its CNAME and one real address."""
+        if qtype == "AAAA":
+            return Answer(rcode="NOERROR", aaaa=(REAL_ADDRESS_V6,), cname=(target,))
+        return Answer(rcode="NOERROR", a=(REAL_ADDRESS_V4,), aaaa=(), cname=(target,))
+
+    def _address_answer(self, key: str, qtype: str) -> Answer:
+        """A plain name: a sinkhole address when listed for that family, a real address otherwise."""
+        if qtype == "AAAA":
+            sinkholed = key in self.blocked_aaaa | self.sinkhole
+            return Answer(rcode="NOERROR", aaaa=("::",) if sinkholed else (REAL_ADDRESS_V6,))
+        sinkholed = key in self.blocked_a | self.sinkhole
+        return Answer(rcode="NOERROR", a=("0.0.0.0",) if sinkholed else (REAL_ADDRESS_V4,))
 
 
 def _make_resolver(
@@ -56,46 +142,18 @@ def _make_resolver(
     cnames: dict[str, str] | None = None,
     overrides: dict[tuple[str, str], Answer | Exception] | None = None,
 ) -> Resolver:
-    """Build a fake resolver that answers from in-memory sets instead of the network.
-
-    `sinkhole` names get `0.0.0.0` and `::` (what the real `blocked_reply` returns for both families).
-    `blocked_a` / `blocked_aaaa` sinkhole only one family, to test the both-families rule.
-    Every other name gets a real IPv4 and IPv6 address.
-    """
-    both = sinkhole or set()
-    a_only = (blocked_a or set()) | both
-    aaaa_only = (blocked_aaaa or set()) | both
-    nxdomain_set = nxdomain or set()
-    timeout_set = timeouts or set()
-    cname_map = dict(SAFESEARCH_TARGETS) if cnames is None else dict(cnames)
-    override_map = overrides or {}
-
-    def _resolve(name: str, qtype: str) -> Answer:
-        key = name.rstrip(".").lower()
-        q = qtype.upper()
-        if (key, q) in override_map:
-            val = override_map[(key, q)]
-            if isinstance(val, Exception):
-                raise val
-            return val
-        if key in timeout_set:
-            raise TimeoutError(f"simulated timeout for {key}")
-        if key in cname_map:
-            target = cname_map[key]
-            if q == "AAAA":
-                return Answer(rcode="NOERROR", aaaa=("2606:2800:220:1:248:1893:25c8:1946",), cname=(target,))
-            return Answer(rcode="NOERROR", a=("93.184.216.34",), aaaa=(), cname=(target,))
-        if key in nxdomain_set:
-            return Answer(rcode="NXDOMAIN")
-        if q == "A":
-            return Answer(rcode="NOERROR", a=("0.0.0.0",) if key in a_only else ("93.184.216.34",))
-        if q == "AAAA":
-            return Answer(
-                rcode="NOERROR", aaaa=("::",) if key in aaaa_only else ("2606:2800:220:1:248:1893:25c8:1946",)
-            )
-        return Answer(rcode="NOERROR", a=("93.184.216.34",))
-
-    return _resolve
+    """Build the fake resolver; every argument is optional and means "nothing special"."""
+    fake = _FakeDns(
+        sinkhole=sinkhole or set(),
+        blocked_a=blocked_a or set(),
+        blocked_aaaa=blocked_aaaa or set(),
+        nxdomain=nxdomain or set(),
+        timeouts=timeouts or set(),
+        overrides=overrides or {},
+    )
+    if cnames is not None:
+        fake.cnames = dict(cnames)
+    return fake
 
 
 def _block_names(rows: list[tuple[str, str, str]]) -> set[str]:
@@ -114,11 +172,11 @@ def test_counting_per_group_and_both_figures_printed(tmp_path: Path, capsys: pyt
             ("ent-1.example", "entertainment", "allow"),
             ("soc-1.test", "social", "block"),
             ("game-1.example", "games", "block"),
-            ("dns.google", "doh", "block"),
+            ("doh-1.example", "doh", "block"),
             ("sim-1.example", "simulated", "block"),
         ],
     )
-    resolver = _make_resolver(sinkhole={"soc-1.test", "game-1.example", "dns.google", "sim-1.example"})
+    resolver = _make_resolver(sinkhole={"soc-1.test", "game-1.example", "doh-1.example", "sim-1.example"})
     code = main(["--csv", str(csv_path)], resolver=resolver, validate_data=False)
     out = capsys.readouterr().out
     assert code == 0
@@ -131,7 +189,8 @@ def test_counting_per_group_and_both_figures_printed(tmp_path: Path, capsys: pyt
     assert "4/4" in out and "100.0%" in out
     assert "4/30" in out
     assert "False positives: 0" in out
-    assert "No answer (timeout): 0" in out
+    assert "No answer: 0" in out
+    assert "No answer (timeout)" not in out, "one no-answer line only"
 
 
 def test_false_positive_is_listed_and_makes_exit_code_1(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -169,7 +228,8 @@ def test_timeout_is_counted_as_no_answer_and_not_blocked(tmp_path: Path, capsys:
     assert "simulated: 1/2" in out
     assert "education: 0/1" in out
     assert "False positives: 0" in out
-    assert "No answer (timeout): 2" in out
+    assert "No answer: 2 (timeouts: 2, socket errors: 0, rcode errors: 0, other: 0)" in out
+    assert "No answer (timeout)" not in out, "the old duplicate line is gone"
 
 
 def test_threshold_95_percent_boundary(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -412,7 +472,7 @@ def test_t092_every_doh_host_must_be_blocked_even_when_29_of_30_pass(
     """F2.6 is a separate requirement: one missed DoH host fails the run although 29/30 is reached."""
     rows = _canonical_rows()
     csv_path = _write_csv(tmp_path / "domains.csv", rows)
-    missed = "doh-1.example"
+    missed = DOH_HOSTS[0]
     code = main(["--csv", str(csv_path)], resolver=_make_resolver(sinkhole=_block_names(rows) - {missed}))
     out = capsys.readouterr().out
     assert code == 1
@@ -450,7 +510,7 @@ def test_t092_sign_args_skip_doh_and_children_and_say_so(tmp_path: Path, capsys:
         [
             ("blocked-1.example", "simulated", "block"),
             ("sub.blocked-1.example", "simulated", "block"),
-            ("dns.google", "doh", "block"),
+            ("doh-1.example", "doh", "block"),
             ("social-sim-1.test", "social", "block"),
         ],
     )
@@ -463,7 +523,7 @@ def test_t092_sign_args_skip_doh_and_children_and_say_so(tmp_path: Path, capsys:
         "--block-domain",
         "social-sim-1.test",
     ]
-    assert "dns.google" in captured.err and "DohHostFilter" in captured.err
+    assert "doh-1.example" in captured.err and "DohHostFilter" in captured.err
     assert "sub.blocked-1.example" in captured.err and "blocked-1.example" in captured.err
 
 
@@ -495,9 +555,9 @@ def test_t092_doh_host_that_times_out_is_still_counted_in_the_doh_line(
 ) -> None:
     csv_path = _write_csv(
         tmp_path / "domains.csv",
-        [("dns.google", "doh", "block"), ("cloudflare-dns.com", "doh", "block")],
+        [("doh-1.example", "doh", "block"), ("doh-2.example", "doh", "block")],
     )
-    resolver = _make_resolver(sinkhole={"dns.google"}, timeouts={"cloudflare-dns.com"})
+    resolver = _make_resolver(sinkhole={"doh-1.example"}, timeouts={"doh-2.example"})
     code = main(["--csv", str(csv_path)], resolver=resolver, validate_data=False)
     out = capsys.readouterr().out
     assert code == 1
@@ -547,3 +607,257 @@ def test_t092_sign_args_treat_a_trailing_dot_as_the_same_name(
     captured = capsys.readouterr()
     assert captured.out.split() == ["--block-domain", "blocked-1.example"]
     assert "sub.blocked-1.example" in captured.err
+
+
+# --- T-092 review round: DoH list, SafeSearch, rcode names, RESULT line, CSV reading -----------------
+
+
+def test_t092_doh_rows_must_equal_the_bundled_doh_list_by_default(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Without `--doh-csv` the suite compares with the repository's list, not with a file beside the CSV."""
+    csv_path = _write_csv(tmp_path / "domains.csv", _social_children_rows())
+    _write_doh_csv(tmp_path / "doh_endpoints.csv", [d for d, g, _e in _social_children_rows() if g == "doh"])
+    assert main(["--csv", str(csv_path)], resolver=_never_called) == 2
+    err = capsys.readouterr().err
+    assert "group doh" in err and "doh_endpoints.csv" in err, "a sibling file must not replace the bundled list"
+
+
+def test_t092_doh_override_cannot_legalise_hosts_covered_by_a_signed_rule(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Both files agree on five social children, so only the "covered by another block row" rule can stop them."""
+    rows = _social_children_rows()
+    csv_path = _write_csv(tmp_path / "domains.csv", rows)
+    doh_csv = _write_doh_csv(tmp_path / "mine.csv", [d for d, g, _e in rows if g == "doh"])
+    assert main(["--csv", str(csv_path), "--doh-csv", str(doh_csv)], resolver=_never_called) == 2
+    err = capsys.readouterr().err
+    assert "probe.social-1.example" in err and "covered by the policy rule" in err and "social-1.example" in err
+
+
+def test_t092_doh_row_equal_to_another_block_row_is_invalid(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A doh row that is also a signed block row is proven by the rule, not by DohHostFilter."""
+    rows = [("social-1.example", g, e) if d == DOH_HOSTS[0] else (d, g, e) for d, g, e in _canonical_rows()]
+    csv_path = _write_csv(tmp_path / "domains.csv", rows)
+    doh_csv = _write_doh_csv(tmp_path / "mine.csv", ["social-1.example", *DOH_HOSTS[1:]])
+    assert main(["--csv", str(csv_path), "--doh-csv", str(doh_csv)], resolver=_never_called) == 2
+    assert "covered by the policy rule" in capsys.readouterr().err
+
+
+def test_t092_the_real_doh_rows_are_accepted_with_an_explicit_override(tmp_path: Path) -> None:
+    csv_path = _write_csv(tmp_path / "domains.csv", _canonical_rows())
+    doh_csv = _write_doh_csv(tmp_path / "mine.csv", DOH_HOSTS)
+    assert main(["--csv", str(csv_path), "--doh-csv", str(doh_csv), "--print-sign-args"]) == 0
+
+
+def test_t092_missing_doh_endpoints_file_is_exit_2_with_the_path(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    csv_path = _write_csv(tmp_path / "domains.csv", _canonical_rows())
+    code = main(["--csv", str(csv_path), "--doh-csv", str(tmp_path / "nope-doh.csv")], resolver=_never_called)
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "nope-doh.csv" in err and "Traceback" not in err and "RESULT: FAIL" in err
+
+
+def test_t092_csv_pointing_at_a_directory_is_exit_2_not_a_traceback(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert main(["--csv", "."], resolver=_never_called) == 2
+    err = capsys.readouterr().err
+    assert "cannot read" in err and "Traceback" not in err and err.splitlines()[-1].startswith("RESULT: FAIL")
+
+
+@pytest.mark.parametrize("which", ["domains", "doh"])
+def test_t092_a_csv_that_is_not_utf8_is_exit_2_naming_the_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], which: str
+) -> None:
+    csv_path = _write_csv(tmp_path / "domains.csv", _canonical_rows())
+    doh_csv = _write_doh_csv(tmp_path / "mine.csv", DOH_HOSTS)
+    broken = csv_path if which == "domains" else doh_csv
+    broken.write_bytes(b"domain,group,expected\n\xff\xfe\x00bad,education,allow\n")
+    assert main(["--csv", str(csv_path), "--doh-csv", str(doh_csv)], resolver=_never_called) == 2
+    err = capsys.readouterr().err
+    assert broken.name in err and "not valid UTF-8" in err
+    assert "Traceback" not in err and err.splitlines()[-1].startswith("RESULT: FAIL")
+
+
+def test_t092_an_unparsable_csv_is_exit_2_naming_the_file(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    csv_path = tmp_path / "domains.csv"
+    csv_path.write_text("domain,group,expected\n" + "x" * 200_000 + ",education,allow\n", encoding="utf-8")
+    assert main(["--csv", str(csv_path)], resolver=_never_called) == 2
+    err = capsys.readouterr().err
+    assert "domains.csv" in err and "cannot parse" in err and "Traceback" not in err
+
+
+def test_t092_safesearch_needs_noerror_not_just_a_cname(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A SERVFAIL that still carries the CNAME must not print PASS."""
+    csv_path = _write_csv(tmp_path / "domains.csv", [("blocked-1.example", "simulated", "block")])
+    target = SAFESEARCH_TARGETS["www.bing.com"]
+    resolver = _make_resolver(
+        sinkhole={"blocked-1.example"},
+        overrides={("www.bing.com", "A"): Answer(rcode="SERVFAIL", cname=(target,))},
+    )
+    assert main(["--csv", str(csv_path)], resolver=resolver, validate_data=False) == 1
+    out = capsys.readouterr().out
+    assert "FAIL www.bing.com" in out and "SERVFAIL" in out
+    assert "PASS www.bing.com" not in out
+
+
+@pytest.mark.parametrize("error", [DNSError("bad packet"), KeyError(11)])
+def test_t092_malformed_safesearch_reply_is_a_fail_not_a_traceback(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], error: Exception
+) -> None:
+    csv_path = _write_csv(tmp_path / "domains.csv", [("blocked-1.example", "simulated", "block")])
+    resolver = _make_resolver(sinkhole={"blocked-1.example"}, overrides={("www.google.com", "A"): error})
+    assert main(["--csv", str(csv_path)], resolver=resolver, validate_data=False) == 1
+    out = capsys.readouterr().out
+    assert "FAIL www.google.com" in out and "malformed" in out
+    assert "PASS www.bing.com" in out, "the other hosts are still checked"
+
+
+def test_t092_malformed_reply_on_a_domain_row_is_no_answer(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    csv_path = _write_csv(tmp_path / "domains.csv", [("garbled.example", "simulated", "block")])
+    resolver = _make_resolver(overrides={("garbled.example", "A"): DNSError("bad packet")})
+    assert main(["--csv", str(csv_path)], resolver=resolver, validate_data=False) == 1
+    out = capsys.readouterr().out
+    assert "NO ANSWER: garbled.example" in out and "A=malformed" in out
+    assert "Not blocked: 0" in out
+
+
+def test_t092_report_names_servfail_refused_and_other_rcodes_per_family(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`error` hid which failure happened; the detail now shows the RCODE of each family."""
+    csv_path = _write_csv(
+        tmp_path / "domains.csv",
+        [
+            ("mixed.example", "simulated", "block"),
+            ("odd.example", "social", "block"),
+            ("slow.example", "games", "block"),
+            ("empty.example", "education", "allow"),
+            ("unplugged.example", "entertainment", "allow"),
+        ],
+    )
+    resolver = _make_resolver(
+        timeouts={"slow.example"},
+        overrides={
+            ("unplugged.example", "A"): OSError("network is unreachable"),
+            ("mixed.example", "A"): Answer(rcode="SERVFAIL"),
+            ("mixed.example", "AAAA"): Answer(rcode="REFUSED"),
+            ("odd.example", "A"): Answer(rcode="NOTIMP"),
+            ("empty.example", "A"): Answer(rcode="NOERROR"),
+            ("empty.example", "AAAA"): Answer(rcode="NOERROR"),
+        },
+    )
+    assert main(["--csv", str(csv_path)], resolver=resolver, validate_data=False) == 1
+    out = capsys.readouterr().out
+    assert "NO ANSWER: mixed.example (A=servfail, AAAA=refused" in out
+    assert "NO ANSWER: odd.example (A=notimp" in out, "every RCODE keeps its own name"
+    assert "NO ANSWER: unplugged.example (A=socket-error" in out
+    assert "other-rcode" not in out and "A=error" not in out
+    assert "No answer: 5 (timeouts: 1, socket errors: 1, rcode errors: 2, other: 1)" in out
+    assert out.count("No answer") == 1
+
+
+def test_t092_a_block_answer_that_mixes_a_sinkhole_with_a_real_address_is_not_blocked(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Every address in the family must be the sinkhole: `all()`, not `any()`."""
+    csv_path = _write_csv(tmp_path / "domains.csv", [("mixed.example", "simulated", "block")])
+    resolver = _make_resolver(
+        overrides={
+            ("mixed.example", "A"): Answer(rcode="NOERROR", a=("0.0.0.0", "192.0.2.1")),
+            ("mixed.example", "AAAA"): Answer(rcode="NOERROR", aaaa=("::",)),
+        }
+    )
+    assert main(["--csv", str(csv_path)], resolver=resolver, validate_data=False) == 1
+    out = capsys.readouterr().out
+    assert "NOT BLOCKED: mixed.example" in out and "real address" in out
+    assert "simulated: 0/1" in out
+
+
+@pytest.mark.parametrize("sinkholed_family", ["blocked_a", "blocked_aaaa"])
+def test_t092_an_allow_row_with_one_family_sinkholed_is_a_false_positive(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], sinkholed_family: str
+) -> None:
+    """A half-blocked allow name still breaks the child's browsing, so it counts as a false positive."""
+    csv_path = _write_csv(tmp_path / "domains.csv", [("school.example", "education", "allow")])
+    resolver = _make_resolver(**{sinkholed_family: {"school.example"}})
+    assert main(["--csv", str(csv_path)], resolver=resolver, validate_data=False) == 1
+    out = capsys.readouterr().out
+    assert "FALSE POSITIVE: school.example" in out
+
+
+def test_t092_sign_args_name_a_doh_row_as_the_covering_parent(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A child of a DoH host is not signed either: the DoH filter must be the one that catches it."""
+    csv_path = _write_csv(
+        tmp_path / "domains.csv",
+        [
+            ("doh-1.example", "doh", "block"),
+            ("probe.doh-1.example", "simulated", "block"),
+            ("blocked-1.example", "simulated", "block"),
+        ],
+    )
+    assert main(["--csv", str(csv_path), "--print-sign-args"], validate_data=False) == 0
+    captured = capsys.readouterr()
+    assert captured.out.split() == ["--block-domain", "blocked-1.example"]
+    assert "probe.doh-1.example" in captured.err and "subdomain of doh-1.example" in captured.err
+
+
+def test_t092_csv_with_a_utf8_bom_is_read(tmp_path: Path) -> None:
+    """Windows editors save a BOM; it must not turn the `domain` header into `\ufeffdomain`."""
+    rows = _canonical_rows()
+    csv_path = _write_csv(tmp_path / "domains.csv", rows)
+    csv_path.write_text(csv_path.read_text(encoding="utf-8"), encoding="utf-8-sig")
+    assert csv_path.read_bytes().startswith(b"\xef\xbb\xbf")
+    assert main(["--csv", str(csv_path)], resolver=_make_resolver(sinkhole=_block_names(rows))) == 0
+
+
+def test_t092_missing_csv_file_is_exit_2_with_a_message(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    code = main(["--csv", str(tmp_path / "nope.csv")], resolver=_never_called)
+    captured = capsys.readouterr()
+    assert code == 2
+    assert "nope.csv" in captured.err and "Traceback" not in captured.err
+    assert captured.out == ""
+
+
+def test_t092_whitespace_inside_a_hostname_is_invalid_data(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """`block name.example` would be split into three tokens by the PowerShell runbook."""
+    rows = [("block name.example", g, e) if i == 40 else (d, g, e) for i, (d, g, e) in enumerate(_canonical_rows())]
+    csv_path = _write_csv(tmp_path / "domains.csv", rows)
+    assert main(["--csv", str(csv_path)], resolver=_never_called) == 2
+    assert "whitespace" in capsys.readouterr().err
+
+
+def test_t092_result_line_says_pass_and_matches_exit_code_0(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    rows = _canonical_rows()
+    csv_path = _write_csv(tmp_path / "domains.csv", rows)
+    assert main(["--csv", str(csv_path)], resolver=_make_resolver(sinkhole=_block_names(rows))) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[-1] == "RESULT: PASS"
+
+
+def test_t092_result_line_lists_every_reason_when_the_run_fails(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    csv_path = _write_csv(
+        tmp_path / "domains.csv",
+        [("school.example", "education", "allow"), ("blocked-1.example", "simulated", "block")],
+    )
+    resolver = _make_resolver(sinkhole={"school.example"}, timeouts={"blocked-1.example"})
+    assert main(["--csv", str(csv_path)], resolver=resolver, validate_data=False) == 1
+    last = capsys.readouterr().out.splitlines()[-1]
+    assert last.startswith("RESULT: FAIL (") and last.endswith(")")
+    assert "false positive" in last and "no answer" in last and "block rate" in last
+
+
+def test_t092_exit_2_prints_a_result_line_on_stderr(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    csv_path = _write_csv(tmp_path / "domains.csv", [("only-one.example", "simulated", "block")])
+    assert main(["--csv", str(csv_path)], resolver=_never_called) == 2
+    captured = capsys.readouterr()
+    assert captured.err.splitlines()[-1].startswith("RESULT: FAIL (invalid test data")
+    assert captured.out == ""

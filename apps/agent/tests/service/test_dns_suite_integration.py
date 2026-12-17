@@ -10,6 +10,10 @@ guard listens on a free loopback port, and the suite queries it over real UDP.
 * Demo policy: the rules from `--print-sign-args` plus the DoH host list give 30/30, no false
   positive and no unresolvable allow row.
 * NT6: an allowlisted name under a blocked parent is forwarded to the upstream, not sinkholed.
+* The command itself: `main([...])` run over UDP against the guard returns 0 with the demo policy and 1 with
+  an empty one, and prints the matching RESULT line. SafeSearch needs no extra fixture: the guard rewrites
+  the four search hosts itself and asks this upstream for the target name, which is not a reserved name and
+  therefore gets a real address.
 
 Nothing here binds port 53.
 """
@@ -22,6 +26,7 @@ import socket
 from collections.abc import AsyncIterator
 from pathlib import Path
 
+import pytest
 from devkit.dns_suite import (
     STRICT_BLOCK_DENOMINATOR,
     SuiteStats,
@@ -29,6 +34,7 @@ from devkit.dns_suite import (
     _load_rows,
     _make_udp_resolver,
     _sign_args,
+    main,
 )
 from dnslib import AAAA, QTYPE, RCODE, RR, A, DNSRecord
 from ogk_agent.modules.base import AgentContext
@@ -158,3 +164,43 @@ async def test_t092_integration_nt6_name_under_a_blocked_parent_is_forwarded(tmp
     assert "ok.blocked-1.example" in upstream.calls
     assert blocked.a == ("0.0.0.0",)
     assert "other.blocked-1.example" not in upstream.calls
+
+
+async def _run_main(port: int) -> int:
+    """Run the real command line against the guard; it blocks on UDP, so it runs in a thread."""
+    argv = ["--csv", str(TEST_DOMAINS_CSV), "--server", HOST, "--port", str(port), "--timeout", "5"]
+    return await asyncio.to_thread(main, argv)
+
+
+async def test_t092_integration_main_exits_0_with_the_demo_policy(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The whole command (data check, 120 queries, SafeSearch, RESULT line) passes against the real guard."""
+    signed, _omitted = _sign_args(_load_rows(TEST_DOMAINS_CSV))
+    guard = _guard(tmp_path, InternetLikeUpstream(), rules=_block_rules(*signed), doh_hosts=_doh_hosts())
+    async with _running(guard) as port:
+        code = await _run_main(port)
+    out = capsys.readouterr().out
+    assert code == 0, out
+    assert out.splitlines()[-1] == "RESULT: PASS"
+    assert out.count("  PASS ") == 4, "all four SafeSearch hosts passed through the guard"
+
+
+async def test_t092_integration_main_exits_1_like_the_real_no_policy_run(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The negative baseline of the Windows runbook: the real DoH host list, but the gate is closed.
+
+    With no policy the agent forwards only (`set_enforcing(False)`): no rules, no DoH list, no SafeSearch
+    rewrite, whatever list the guard was built with. The suite must fail on this, and it must say why.
+    """
+    guard = _guard(tmp_path, InternetLikeUpstream(), doh_hosts=_doh_hosts())
+    guard.set_enforcing(False)
+    async with _running(guard) as port:
+        code = await _run_main(port)
+    out = capsys.readouterr().out
+    assert code == 1
+    assert out.splitlines()[-1].startswith("RESULT: FAIL (")
+    assert "Not blocked: 30" in out, "the five DoH hosts are not sinkholed either while the gate is closed"
+    assert "DoH hosts blocked: 0/5" in out
+    assert "FAIL www.google.com" in out, "forwarding only: no SafeSearch CNAME"

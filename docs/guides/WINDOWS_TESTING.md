@@ -133,25 +133,31 @@ Use a disposable test VM: the commands add Windows Firewall rules and machine-wi
 
 ### T-092 F2.3 and F2.6 DNS suite (`dns_suite.py`)
 
-The suite only passes when the filter itself answers. A name that the upstream resolver rejects (NXDOMAIN) does not count as blocked, and an allow name that does not exist upstream fails the run, so the VM needs working internet and a **signed policy that blocks the to-block names**. Everything runs in a **normal** PowerShell window on the VM desktop, from the repository root, after `uv sync --all-packages --python 3.12`.
+The suite only passes when the filter itself answers. A name that the upstream resolver rejects (NXDOMAIN) does not count as blocked, and an allow name that does not exist upstream fails the run, so the VM needs working internet and a **signed policy that blocks the to-block names**. Everything runs in a **normal** PowerShell window on the VM desktop, from the repository root, after `uv sync --all-packages --python 3.12`. The suite ends with a `RESULT: PASS` or `RESULT: FAIL (<reasons>)` line that always matches the exit code (0, 1, or 2 for unusable test data).
 
-1. Sign a policy that blocks the to-block names and write the agent's `config.toml`. `--print-sign-args` leaves out the DoH hosts (the agent blocks them from `doh_endpoints.csv`) and subdomains (their signed parent rule must catch them) and names them on stderr. If the data is invalid the command exits with 2 and prints the reason on stderr.
+**The negative baseline (step 4) is mandatory. A positive run without it is void.** Why: the suite counts a name as blocked when both answers are `0.0.0.0` and `::`, and it cannot tell who wrote that sinkhole. A filtering upstream resolver (a family DNS service, a router with parental control) can answer `0.0.0.0` by itself, and the run would then credit OGK with blocks it did not make. Run step 4 on the same VM and network first or right after step 3: only if every to-block row is `NOT BLOCKED` without a policy does the positive run show OGK's own work.
+
+1. Sign a policy that blocks the to-block names and write the agent's `config.toml`. `--print-sign-args` leaves out the DoH hosts (the agent blocks them from `doh_endpoints.csv`) and subdomains (their signed parent rule must catch them) and names them on stderr. If the data is invalid (for example the five `doh` rows differ from `data/doh_endpoints.csv`) the command exits with 2 and prints the reason on stderr. The variables are set outside the script block so that they survive it; inside, `$ErrorActionPreference = 'Stop'` makes the first `throw` end the whole block, which a pasted multi-line sequence would otherwise not do.
 
    ```powershell
    $root = Join-Path $env:LOCALAPPDATA "OGK-T092-test"
-   if (Test-Path $root) { throw "Remove $root before a new run." }
    $data = Join-Path $root "OGK"
-   $signArgs = (uv run python apps/agent/devkit/dns_suite.py --print-sign-args) -split ' '
-   if ($LASTEXITCODE -ne 0) { throw "dns_suite.py --print-sign-args failed: fix data/test_domains.csv" }
-   uv run python apps/agent/devkit/sign_policy.py --now --version 1 @signArgs --out "$data"
-   if ($LASTEXITCODE -ne 0) { throw "sign_policy.py failed (a folder that already has keys.json makes it exit 2)" }
-   $child = (Get-Content -Raw (Join-Path $data "policy.json") | ConvertFrom-Json).body.child_id
-   "child_id = `"$child`"" | Set-Content -Encoding ascii (Join-Path $data "config.toml")
+   & {
+       $ErrorActionPreference = 'Stop'
+       if (Test-Path $root) { throw "Remove $root before a new run." }
+       $signArgs = (uv run python apps/agent/devkit/dns_suite.py --print-sign-args) -split ' '
+       if ($LASTEXITCODE -ne 0) { throw "dns_suite.py --print-sign-args failed: fix data/test_domains.csv" }
+       uv run python apps/agent/devkit/sign_policy.py --now --version 1 @signArgs --out "$data"
+       if ($LASTEXITCODE -ne 0) { throw "sign_policy.py failed (a folder that already has keys.json makes it exit 2)" }
+       $child = (Get-Content -Raw (Join-Path $data "policy.json") | ConvertFrom-Json).body.child_id
+       "child_id = `"$child`"" | Set-Content -Encoding ascii (Join-Path $data "config.toml")
+   }
    ```
 
-2. Start the agent with the test tray in this window and leave it open. Expect the `DEV TRAY STAND-IN` banner and `state=running`, and `policy_activated` in `%ProgramData%\OGK\logs\agent.log` under `$root`.
+2. Start the agent with the test tray in this window and leave it open. The window's `ProgramData` is redirected to `$root`, so the original value is saved first and put back in the cleanup. Expect the `DEV TRAY STAND-IN` banner and `state=running`, and `policy_activated` in `%ProgramData%\OGK\logs\agent.log` under `$root`.
 
    ```powershell
+   $oldPD = $env:ProgramData
    $env:Path = "$(Join-Path (Resolve-Path .venv).Path 'Scripts');$env:Path"
    $env:ProgramData = $root
    python -m ogk_agent.service debug --dev-tray
@@ -163,13 +169,40 @@ The suite only passes when the filter itself answers. A name that the upstream r
    uv run python apps/agent/devkit/dns_suite.py
    ```
 
-   Expect exit code 0 (`$LASTEXITCODE`), `Strict to-block figure (test plan): 30/30`, `DoH hosts blocked: 5/5`, `False positives: 0`, `Unresolvable allow rows: 0`, `No answer: 0` and four `PASS` lines for SafeSearch. Paste the whole report.
+   Expect exit code 0 (`$LASTEXITCODE`), `Strict to-block figure (test plan): 30/30`, `DoH hosts blocked: 5/5`, `False positives: 0`, `Unresolvable allow rows: 0`, `No answer: 0 (...)`, four `PASS` lines for SafeSearch and the last line `RESULT: PASS`. Paste the whole report. A `No answer` line names the cause (timeouts, rcode errors such as `A=servfail, AAAA=refused`, or other).
 
-4. Prove that the suite can fail. Stop the agent, remove the folder (`Remove-Item -Recurse -Force $root`), start the agent again without a policy (so it only forwards) and run the suite. Expect exit code 1 and all 30 to-block rows listed as `NOT BLOCKED`: the `.example` and `.test` ones with `NXDOMAIN` (the upstream answered, not the filter) and the DoH hosts with a real address. Before T-092 this run printed 25 of 30 as blocked. With a policy active but without block names, the five DoH hosts are still sinkholed (25 `NOT BLOCKED`, `DoH hosts blocked: 5/5`), which shows that the DoH list works on its own.
+4. **Mandatory baseline: prove that the suite can fail.** Stop the agent with Ctrl+C. Give the adapters their DNS settings back **first**, in the window where `ProgramData` still points at `$root` (that is where the DNS backup is), and delete the folder **only if `dns-restore` succeeded**. Deleting `$root` first, or after a failed restore, would throw the backup away and leave a statically configured adapter pointing at loopback, so the next start would answer SERVFAIL instead of the expected negative result. The check is on one line so that a pasted block cannot run the delete after a failure:
 
-5. If the suite prints `invalid test data` (exit code 2), the CSV differs from the test plan: fix `data/test_domains.csv`, never the suite. If it prints `UNRESOLVABLE`, replace that name with a real one. Clean up with `dns-restore` as in the T-052 section and `Remove-Item -Recurse -Force $root`.
+   ```powershell
+   .\.venv\Scripts\python.exe -I -m ogk_agent.service dns-restore
+   if ($LASTEXITCODE -eq 0) { Remove-Item -Recurse -Force $root } else { Write-Warning "dns-restore failed (exit $LASTEXITCODE): $root is kept because it holds the DNS backup. Do not delete it; see the note below." }
+   ```
 
-Run it on the VM and paste the results before the PR leaves Draft. The scoring rules and the exit codes are covered offline by `apps/agent/tests/devkit/test_dns_suite.py` and `apps/agent/tests/service/test_dns_suite_integration.py` (the real `DnsGuard` over UDP with an in-memory upstream).
+   Then start the agent again **in the same window, without a policy** (it only forwards). Run only this command: the PATH and `ProgramData` are still set from step 2, and repeating the whole step 2 block would overwrite `$oldPD` with the redirected value, so the cleanup could never put the real one back.
+
+   ```powershell
+   python -m ogk_agent.service debug --dev-tray
+   ```
+
+   In the second window run the suite again. Expect exit code 1, `RESULT: FAIL (...)` and all 30 to-block rows listed as `NOT BLOCKED`: the `.example` and `.test` ones with `NXDOMAIN` (the upstream answered, not the filter) and the DoH hosts with a real address. If any to-block group counts a block here (for example `social: 1/8` instead of `0/8`), the upstream resolver sinkholes that name by itself and the positive run of step 3 is void: change the upstream or the network and repeat both runs. Before T-092 this run printed 25 of 30 as blocked. With a policy active but without block names, the five DoH hosts are still sinkholed (25 `NOT BLOCKED`, `DoH hosts blocked: 5/5`), which shows that the DoH list works on its own.
+
+   Note, not yet verified on a VM: whether `dns-restore` needs an elevated window, and that a failed restore really leaves `$root` and its backup in place. Both are checked in the VM run. If `dns-restore` prints an access error, do not delete anything. In the first window print the folder with `$root`, then open an Administrator window and paste that **absolute path** (a new window has no `$root`), for example:
+
+   ```powershell
+   $env:ProgramData = 'C:\Users\<you>\AppData\Local\OGK-T092-test'   # the value that `$root` printed
+   & 'C:\<path to the repository>\.venv\Scripts\python.exe' -I -m ogk_agent.service dns-restore
+   ```
+
+   When it prints success, go back to the first window and run the two lines above again. Write the finding into this note.
+
+5. If the suite prints `invalid test data` (exit code 2), the CSV differs from the test plan: fix `data/test_domains.csv`, never the suite. If it prints `UNRESOLVABLE`, replace that name with a real one. Clean up in this order: stop the agent, `dns-restore` (while `ProgramData` is still `$root`), delete the folder and put the variable back, the last two **only if the restore succeeded**:
+
+   ```powershell
+   .\.venv\Scripts\python.exe -I -m ogk_agent.service dns-restore
+   if ($LASTEXITCODE -eq 0) { Remove-Item -Recurse -Force $root; $env:ProgramData = $oldPD } else { Write-Warning "dns-restore failed (exit $LASTEXITCODE): $root and ProgramData are left as they are so that you can retry." }
+   ```
+
+Run it on the VM and paste the results before the PR leaves Draft. The scoring rules and the exit codes are covered offline by `apps/agent/tests/devkit/test_dns_suite.py` and `apps/agent/tests/service/test_dns_suite_integration.py` (the real `DnsGuard` over UDP with an in-memory upstream, including a full `main()` run that exits 0 with the demo policy and 1 without a policy).
 
 ### T-064 DNS-over-TLS to the upstream resolver (`dot_mode`)
 
