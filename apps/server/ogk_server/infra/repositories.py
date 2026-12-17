@@ -6,7 +6,7 @@ loaded at all; "not yours" and "does not exist" are the same ``NotFound`` (→ 4
 There is deliberately no ``get(child_id)`` without an actor: it cannot be forgotten.
 Repositories return plain records, never ORM rows, so use cases stay free of SQLAlchemy.
 
-Owner: SV-Server · Task: T-006, T-011, T-012, T-020
+Owner: SV-Server · Task: T-006, T-011, T-012, T-020, T-050
 """
 
 from __future__ import annotations
@@ -52,6 +52,25 @@ class SqlChildRepo:
         if row is None:
             raise NotFound  # 404, not 403: does not reveal that child_id exists
         return ChildRecord(id=row.id, parent_id=row.parent_id)
+
+    async def add(self, actor: Actor, display_name_enc: str, birth_year: int, age_preset: str) -> ChildRecord:
+        """A child of the acting parent: ``parent_id`` is the actor's, never taken from the request.
+
+        ``birth_year`` stays a plain integer until T-051 (spec T-050 D10): this is its only writer.
+        """
+        if actor.role != "parent" or actor.id is None:
+            raise NotFound
+        child = Child(
+            parent_id=actor.id, display_name_enc=display_name_enc, birth_year=birth_year, age_preset=age_preset
+        )
+        self._s.add(child)
+        await self._s.flush()
+        return ChildRecord(id=child.id, parent_id=child.parent_id)
+
+    async def count_of(self, actor: Actor) -> int:
+        if actor.role != "parent":
+            raise NotFound
+        return await self._s.scalar(select(func.count()).select_from(Child).where(Child.parent_id == actor.id)) or 0
 
 
 class SqlDeviceRepo:
