@@ -1,0 +1,18 @@
+{
+    "device_id": "0193a0c4-7b1e-7c3d-9a2f-5e8d1c6b4a10",
+    "agent_version": "1.0",
+    "policy_version": 1,
+    "state": "ACTIVE",
+    "used_today_sec": 42,
+    "budget_used": {
+        "games": 20,
+        "video": 0
+    },
+    "outbox_len": 3,
+    "mono_uptime_sec": 3600,
+    "wall_clock_skew_sec": -2,
+    "flags": [
+        "clock_tamper",
+        "tray_unavailable"
+    ]
+}

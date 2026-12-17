@@ -1,0 +1,353 @@
+"""Tests for the FastAPI development server and provisioning helper.
+
+Owner: SV-Client · Tasks: T-014, T-045
+"""
+
+from __future__ import annotations
+
+import tomllib
+import uuid
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from devkit.dev_server import DevServerState, create_app
+from devkit.make_dev_ca import generate_dev_ca
+from devkit.provision import DevFileSecretStore, provision_device
+from fastapi.testclient import TestClient
+from ogk_agent.platform.fake.secrets import FakeSecretStore
+from ogk_agent.store.pinned_keys import load_pinned_keys
+from ogk_core.crypto.signing import verify
+from ogk_core.protocol.messages import SignedEnvelope, TokenPair
+
+
+def _make_server() -> tuple[DevServerState, TestClient, uuid.UUID, uuid.UUID, str, str]:
+    state = DevServerState()
+    device_id = uuid.uuid4()
+    child_id = uuid.uuid4()
+    access_token, refresh_token = state.register_device(device_id, child_id)
+    client = TestClient(create_app(state))
+    return state, client, device_id, child_id, access_token, refresh_token
+
+
+def _agent_headers(access_token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {access_token}", "X-OGK-Agent": "0.1.0"}
+
+
+def _admin_headers(admin_token: str) -> dict[str, str]:
+    return {"X-Dev-Token": admin_token}
+
+
+def _sample_policy(child_id: uuid.UUID, version: int) -> dict[str, Any]:
+    now = datetime.now(UTC)
+    return {
+        "policy_id": str(uuid.uuid4()),
+        "child_id": str(child_id),
+        "version": version,
+        "issued_at": now.isoformat(),
+        "expires_at": (now + timedelta(days=7)).isoformat(),
+    }
+
+
+def _sample_heartbeat(device_id: uuid.UUID, policy_version: int = 1) -> dict[str, Any]:
+    return {
+        "device_id": str(device_id),
+        "agent_version": "0.1.0",
+        "policy_version": policy_version,
+        "state": "ACTIVE",
+        "used_today_sec": 60,
+        "budget_used": {"games": 30},
+        "outbox_len": 0,
+        "mono_uptime_sec": 120,
+        "wall_clock_skew_sec": 0,
+        "flags": [],
+    }
+
+
+def _sample_event(device_id: uuid.UUID, child_id: uuid.UUID, eid: uuid.UUID | None = None) -> dict[str, Any]:
+    return {
+        "eid": str(eid or uuid.uuid4()),
+        "ts": datetime.now(UTC).isoformat(),
+        "device_id": str(device_id),
+        "child_id": str(child_id),
+        "type": "app_start",
+        "subject": "notepad.exe",
+        "duration_sec": 10,
+        "policy_id": str(uuid.uuid4()),
+    }
+
+
+def test_f4_2_heartbeat_returns_server_time_and_policy_version() -> None:
+    state, client, device_id, child_id, access_token, _ = _make_server()
+    state.publish_policy(_sample_policy(child_id, version=2))
+
+    resp = client.post("/api/v1/heartbeat", json=_sample_heartbeat(device_id), headers=_agent_headers(access_token))
+
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["latest_policy_version"] == 2
+    assert data["pending_commands"] == []
+    assert data["next_heartbeat_sec"] == 55
+    assert datetime.fromisoformat(data["server_time"]).tzinfo is not None
+
+
+def test_f4_2_policy_etag_returns_304_when_unchanged() -> None:
+    state, client, _, child_id, access_token, _ = _make_server()
+    state.publish_policy(_sample_policy(child_id, version=3))
+    headers = _agent_headers(access_token)
+
+    first = client.get("/api/v1/policy", headers=headers)
+    assert first.status_code == 200
+    assert first.headers["etag"] == '"v3"'
+    envelope = SignedEnvelope.model_validate(first.json())
+    verified = verify({state.kid: state.signing_key.public_key()}, envelope)
+    assert verified["version"] == 3
+
+    second = client.get("/api/v1/policy", headers={**headers, "If-None-Match": '"v3"'})
+    assert second.status_code == 304
+    assert second.headers["etag"] == '"v3"'
+
+
+def test_f4_2_event_batch_deduplicates_by_eid() -> None:
+    state, client, device_id, child_id, access_token, _ = _make_server()
+    eid1, eid2 = uuid.uuid4(), uuid.uuid4()
+    headers = _agent_headers(access_token)
+
+    first = client.post(
+        "/api/v1/events:batch",
+        json={"events": [_sample_event(device_id, child_id, eid1), _sample_event(device_id, child_id, eid2)]},
+        headers=headers,
+    )
+    assert first.status_code == 200
+    assert first.json() == {"accepted": [str(eid1), str(eid2)], "duplicate": []}
+
+    # Resending eid1 alongside a fresh event marks eid1 as duplicate without double-counting.
+    eid3 = uuid.uuid4()
+    second = client.post(
+        "/api/v1/events:batch",
+        json={"events": [_sample_event(device_id, child_id, eid1), _sample_event(device_id, child_id, eid3)]},
+        headers=headers,
+    )
+    assert second.status_code == 200
+    assert second.json() == {"accepted": [str(eid3)], "duplicate": [str(eid1)]}
+
+    count_resp = client.get("/dev/events/count", headers=_admin_headers(state.admin_token))
+    assert count_resp.status_code == 200
+    assert count_resp.json() == {"count": 3}
+
+
+def test_f4_6_refresh_rotation_and_reuse_revokes_device() -> None:
+    _, client, device_id, _, old_access, refresh1 = _make_server()
+
+    # First rotation succeeds and returns a fresh access/refresh pair.
+    rot1 = client.post("/api/v1/token/refresh", json={"refresh_token": refresh1})
+    assert rot1.status_code == 200
+    tokens = rot1.json()
+    TokenPair.model_validate(tokens)  # the real wire shape: a dotless access token would fail here
+    assert tokens["access_token"] != old_access
+    assert tokens["refresh_token"] != refresh1
+    assert tokens["access_expires_in"] > 0
+    assert tokens["refresh_expires_in"] > 0
+
+    # Reusing the old refresh token revokes the device and returns 401.
+    reuse = client.post("/api/v1/token/refresh", json={"refresh_token": refresh1})
+    assert reuse.status_code == 401
+
+    # Once revoked, neither the newly issued refresh token nor the access token works.
+    after_revoke_refresh = client.post("/api/v1/token/refresh", json={"refresh_token": tokens["refresh_token"]})
+    assert after_revoke_refresh.status_code == 401
+
+    after_revoke_hb = client.post(
+        "/api/v1/heartbeat",
+        json=_sample_heartbeat(device_id),
+        headers=_agent_headers(tokens["access_token"]),
+    )
+    assert after_revoke_hb.status_code == 401
+
+
+def test_f4_3_dev_command_is_signed_pushed_on_ws_and_cleared_on_ack() -> None:
+    state, client, device_id, _, access_token, _ = _make_server()
+    pinned = {state.kid: state.signing_key.public_key()}
+
+    with client.websocket_connect("/api/v1/ws/agent", headers=_agent_headers(access_token)) as ws:
+        cmd_resp = client.post(
+            "/dev/commands",
+            json={"kind": "add_minutes", "minutes": 15},
+            headers=_admin_headers(state.admin_token),
+        )
+        assert cmd_resp.status_code == 200
+        pushed = ws.receive_json()
+
+    envelope = SignedEnvelope.model_validate(pushed)
+    body = verify(pinned, envelope)
+    assert body["kind"] == "add_minutes"
+    assert body["args"] == {"minutes": 15}
+    assert body["device_id"] == str(device_id)
+    issued_at = datetime.fromisoformat(body["issued_at"])
+    not_after = datetime.fromisoformat(body["not_after"])
+    assert not_after - issued_at == timedelta(minutes=5)
+
+    # Pending command stays queued for the next heartbeat until acknowledged.
+    hb1 = client.post("/api/v1/heartbeat", json=_sample_heartbeat(device_id), headers=_agent_headers(access_token))
+    assert len(hb1.json()["pending_commands"]) == 1
+
+    ack_resp = client.post(
+        f"/api/v1/commands/{body['cmd_id']}/ack",
+        json={"result": "done", "code": ""},
+        headers=_agent_headers(access_token),
+    )
+    assert ack_resp.status_code == 204
+
+    hb2 = client.post("/api/v1/heartbeat", json=_sample_heartbeat(device_id), headers=_agent_headers(access_token))
+    assert hb2.json()["pending_commands"] == []
+
+    acks = client.get("/dev/acks", headers=_admin_headers(state.admin_token))
+    assert acks.status_code == 200
+    assert acks.json()["acks"][0]["cmd_id"] == body["cmd_id"]
+    assert acks.json()["acks"][0]["result"] == "done"
+
+
+def test_f4_6_dev_routes_refuse_missing_or_wrong_admin_token() -> None:
+    _, client, _, child_id, _, _ = _make_server()
+    bad_headers = {"X-Dev-Token": "wrong-token"}
+
+    for method, path, payload in (
+        ("POST", "/dev/policy", {"body": _sample_policy(child_id, version=2)}),
+        ("POST", "/dev/commands", {"kind": "lock"}),
+        ("GET", "/dev/events/count", None),
+        ("GET", "/dev/acks", None),
+    ):
+        resp_missing = client.request(method, path, json=payload)
+        resp_wrong = client.request(method, path, json=payload, headers=bad_headers)
+        assert resp_missing.status_code == 401
+        assert resp_wrong.status_code == 401
+
+
+def test_f4_3_dev_policy_requires_strictly_increasing_version() -> None:
+    state, client, _, child_id, _, _ = _make_server()
+    headers = _admin_headers(state.admin_token)
+
+    ok = client.post("/dev/policy", json={"body": _sample_policy(child_id, version=2)}, headers=headers)
+    assert ok.status_code == 200
+
+    same = client.post("/dev/policy", json={"body": _sample_policy(child_id, version=2)}, headers=headers)
+    assert same.status_code == 409
+
+    lower = client.post("/dev/policy", json={"body": _sample_policy(child_id, version=1)}, headers=headers)
+    assert lower.status_code == 409
+
+
+def test_f4_2_child_request_endpoint_returns_201() -> None:
+    _, client, _, _, access_token, _ = _make_server()
+
+    resp = client.post(
+        "/api/v1/requests",
+        json={"kind": "more_time", "subject": "games", "minutes": 15},
+        headers=_agent_headers(access_token),
+    )
+    assert resp.status_code == 201
+
+
+def test_f4_6_provision_writes_config_keys_and_registers_device(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bundle = generate_dev_ca(tmp_path / "ca")
+    data_dir = tmp_path / "agent_data"
+    state_file = tmp_path / "dev_state.json"
+
+    result = provision_device(
+        data_dir=data_dir,
+        state_file=state_file,
+        server_url="https://127.0.0.1:8443",
+        ca_file=bundle.ca_pem,
+        spki_pins=[bundle.pin],
+    )
+
+    # Default file secret store must print a development-only warning.
+    captured = capsys.readouterr()
+    assert "development only" in (captured.out + captured.err).lower()
+
+    # config.toml contains every wire-contract key and keys.json loads with pinned_keys.
+    config = tomllib.loads((data_dir / "config.toml").read_text(encoding="utf-8"))
+    assert config == {
+        "server_url": "https://127.0.0.1:8443",
+        "device_id": str(result.device_id),
+        "child_id": str(result.child_id),
+        "ca_file": str(bundle.ca_pem),
+        "spki_pins": [bundle.pin],
+    }
+    assert result.kid in load_pinned_keys(data_dir / "keys.json")
+
+    # Refresh token was written to secrets/refresh_token and works against the loaded server state.
+    stored_token = DevFileSecretStore(data_dir / "secrets").load("refresh_token")
+    assert stored_token is not None
+    client = TestClient(create_app(DevServerState.load_from_file(state_file)))
+    assert client.post("/api/v1/token/refresh", json={"refresh_token": stored_token.decode("utf-8")}).status_code == 200
+
+
+def test_f4_6_provision_uses_injected_secret_store(tmp_path: Path) -> None:
+    bundle = generate_dev_ca(tmp_path / "ca")
+    data_dir = tmp_path / "agent_data"
+    state_file = tmp_path / "dev_state.json"
+    injected = FakeSecretStore()
+
+    provision_device(
+        data_dir=data_dir,
+        state_file=state_file,
+        server_url="https://127.0.0.1:8443",
+        ca_file=bundle.ca_pem,
+        spki_pins=[bundle.pin],
+        secret_store=injected,
+    )
+
+    assert injected.load("refresh_token") is not None
+    assert not (data_dir / "secrets" / "refresh_token").exists()
+
+
+def test_f5_provision_resolves_relative_ca_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    bundle = generate_dev_ca(Path("ca"))
+    result = provision_device(
+        data_dir=tmp_path / "agent",
+        state_file=tmp_path / "server.json",
+        server_url="https://127.0.0.1",
+        ca_file=bundle.ca_pem,
+        spki_pins=[bundle.pin],
+        secret_store=FakeSecretStore(),
+    )
+    config = tomllib.loads(result.config_path.read_text(encoding="utf-8"))
+    assert config["ca_file"] == str(tmp_path / bundle.ca_pem)
+
+
+def test_windows_provision_cli_stores_token_through_dpapi(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from devkit import provision
+    from ogk_agent.platform.windows import secrets
+
+    bundle = generate_dev_ca(tmp_path / "ca")
+    data_dir = tmp_path / "agent"
+    fake = FakeSecretStore()
+
+    def store(folder: Path) -> FakeSecretStore:
+        assert folder == data_dir / "secrets"
+        return fake
+
+    monkeypatch.setattr(secrets, "DpapiSecretStore", store)
+    assert (
+        provision.main(
+            [
+                "--data-dir",
+                str(data_dir),
+                "--state",
+                str(tmp_path / "state.json"),
+                "--ca-file",
+                str(bundle.ca_pem),
+                "--pin-file",
+                str(bundle.pin_txt),
+            ],
+            platform="win32",
+        )
+        == 0
+    )
+    assert fake.load("refresh_token")
+    assert not (data_dir / "secrets" / "refresh_token").exists()

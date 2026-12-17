@@ -1,16 +1,22 @@
-"""Tests for tools/dev_enroll_code.py (dev-only pairing code). Owner: SV-Server · Task: T-011."""
+"""Tests for tools/dev_enroll_code.py (dev-only pairing code, demo policy, publish). Owner: SV-Server · Task: T-011, T-012, T-020."""
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import importlib.util
 import pathlib
 import re
 import uuid
+from datetime import UTC, timedelta
 
 import pytest
-from ogk_core.protocol.messages import normalize_enroll_code
-from ogk_server.infra.models import Base, Child, EnrollCode, Parent
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from ogk_core.crypto.signing import verify
+from ogk_core.domain.policy_parser import parse_policy_body
+from ogk_core.domain.schedule import Schedule
+from ogk_core.protocol.messages import SignedEnvelope, normalize_enroll_code
+from ogk_server.infra.models import AuditLog, Base, Child, EnrollCode, Parent, Policy
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
@@ -150,3 +156,201 @@ def test_warns_when_falling_back_to_the_default_database(
 )
 def test_database_description_never_shows_a_password(url: str, shown: str) -> None:
     assert tool.describe_database(url) == shown
+
+
+# --- --demo-policy (T-012): a signed policy for the VM demo, before the dashboard (T-020) ------
+
+POLICY_KID = "srv-2026-12"
+
+
+@pytest.fixture
+def policy_key(database: pathlib.Path, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> Ed25519PrivateKey:
+    """The server's settings, as on the demo VM: the tool signs with the key the agents pinned."""
+    keys = {}
+    for name in ("token", "policy"):
+        key = Ed25519PrivateKey.generate()
+        path = tmp_path / f"{name}.key"
+        path.write_bytes(key.private_bytes_raw())
+        path.chmod(0o600)
+        monkeypatch.setenv(f"OGK_{name.upper()}_KEY_FILE", str(path))
+        keys[name] = key
+    monkeypatch.setenv("OGK_TOKEN_KID", "tok-2026-12")
+    monkeypatch.setenv("OGK_POLICY_KID", POLICY_KID)
+    monkeypatch.setenv("OGK_ENV", "dev")  # --demo-policy runs only on a dev server
+    return keys["policy"]
+
+
+def _envelope(row: Policy) -> SignedEnvelope:
+    return SignedEnvelope(body=row.body, kid=row.kid, sig=base64.b64encode(row.signature).decode())
+
+
+def test_demo_policy_is_signed_with_the_server_policy_key(
+    database: pathlib.Path, policy_key: Ed25519PrivateKey, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """What the agent will do with it: verify with the pinned key, then parse."""
+    assert tool.main(["--demo-policy"]) == 0
+    (row,) = _rows(database, Policy)
+    (child,) = _rows(database, Child)
+    (parent,) = _rows(database, Parent)
+    policy = parse_policy_body(verify({POLICY_KID: policy_key.public_key()}, _envelope(row)))
+    assert (row.version, policy.version, policy.child_id) == (1, 1, str(child.id))
+    assert row.created_by == parent.id
+    assert row.body["set_by"]["display"] == tool.DEMO_PARENT_DISPLAY
+    assert row.expires_at - row.issued_at == timedelta(days=7)
+    assert row.issued_at.replace(tzinfo=UTC).isoformat().replace("+00:00", "Z") == row.body["issued_at"]
+    assert f"Demo policy v1 for child {child.id}" in capsys.readouterr().out
+
+
+def test_demo_policy_again_publishes_the_next_version(
+    database: pathlib.Path, policy_key: Ed25519PrivateKey, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Running it again during the demo shows the agent picking up a newer policy (200, then 304)."""
+    assert tool.main(["--demo-policy"]) == 0
+    assert tool.main(["--demo-policy"]) == 0
+    assert sorted(row.version for row in _rows(database, Policy)) == [1, 2]
+    assert "Demo policy v2" in capsys.readouterr().out
+
+
+def test_demo_policy_goes_to_the_paired_demo_child(database: pathlib.Path, policy_key: Ed25519PrivateKey) -> None:
+    assert tool.main(["--demo"]) == 0
+    assert tool.main(["--demo-policy"]) == 0
+    (code,) = _rows(database, EnrollCode)
+    (policy,) = _rows(database, Policy)
+    assert policy.child_id == code.child_id
+    assert len(_rows(database, Child)) == 1
+
+
+def test_demo_policy_uses_reserved_domains_only(database: pathlib.Path, policy_key: Ed25519PrivateKey) -> None:
+    """Forbidden list 5: no real domain in test or demo data."""
+    tool.main(["--demo-policy"])
+    (row,) = _rows(database, Policy)
+    suffixes = [domain["suffix"] for domain in row.body["domains"]]
+    assert suffixes and all(s.endswith((".example", ".test", ".invalid")) for s in suffixes)
+
+
+def test_demo_policy_needs_the_server_key_settings(
+    database: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Without the server's key the agent could not verify the policy: refuse instead of inventing one."""
+    monkeypatch.setenv("OGK_ENV", "dev")
+    for name in ("OGK_TOKEN_KEY_FILE", "OGK_TOKEN_KID", "OGK_POLICY_KEY_FILE", "OGK_POLICY_KID"):
+        monkeypatch.delenv(name, raising=False)
+    assert tool.main(["--demo-policy"]) == 2
+    assert "OGK_POLICY_KEY_FILE" in capsys.readouterr().err
+    assert _rows(database, Policy) == []
+
+
+def test_demo_policy_refuses_to_run_in_production(
+    database: pathlib.Path, policy_key: Ed25519PrivateKey, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OGK_ENV", "prod")
+    assert tool.main(["--demo-policy"]) == 2
+    assert _rows(database, Policy) == []
+
+
+@pytest.mark.parametrize("env", [None, "", "staging", "DEV"], ids=["unset", "empty", "staging", "upper-case"])
+def test_demo_policy_refused_without_ogk_env_dev(
+    database: pathlib.Path,
+    policy_key: Ed25519PrivateKey,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    env: str | None,
+) -> None:
+    """Fail closed (review T-012 sec #4): the server's real key must not sign demo data by accident.
+
+    The server treats anything but ``OGK_ENV=dev`` as production (05 §3.1), and so does this flag.
+    """
+    if env is None:
+        monkeypatch.delenv("OGK_ENV", raising=False)
+    else:
+        monkeypatch.setenv("OGK_ENV", env)
+    assert tool.main(["--demo-policy"]) == 2
+    assert "OGK_ENV=dev" in capsys.readouterr().err
+    assert _rows(database, Policy) == []
+
+
+# --- --publish (T-020): the parent's edit through the real PublishPolicy, before the dashboard ------
+
+
+def _latest(database: pathlib.Path) -> Policy:
+    return max(_rows(database, Policy), key=lambda row: row.version)
+
+
+def test_f1_1_publish_quota_edits_on_top_of_the_demo_policy(
+    database: pathlib.Path, policy_key: Ed25519PrivateKey, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The F1.1 acceptance setting (3-minute quota): v2 = v1 with the quota changed, signed, audited."""
+    assert tool.main(["--demo-policy"]) == 0
+    capsys.readouterr()
+    assert tool.main(["--publish", "--quota", "3", "3"]) == 0
+    v1, v2 = sorted(_rows(database, Policy), key=lambda row: row.version)
+    assert (v2.version, v2.body["quota_min"]) == (2, {"weekday": 3, "weekend": 3})
+    assert v2.body["budgets"] == v1.body["budgets"] and v2.body["domains"] == v1.body["domains"]
+    assert v2.body["schedule"] == v1.body["schedule"]  # only what was asked changes
+    assert v2.body["set_by"]["display"] == tool.DEMO_PARENT_DISPLAY
+    parse_policy_body(verify({POLICY_KID: policy_key.public_key()}, _envelope(v2)))
+    (parent,) = _rows(database, Parent)
+    (audit,) = _rows(database, AuditLog)  # unlike --demo-policy, a publish is audited (NT5)
+    assert (audit.action, audit.actor_id, audit.actor_role) == ("policy.quota_updated", parent.id, "parent")
+    assert audit.new_value == {"quota_weekday_min": 3, "quota_weekend_min": 3, "policy_version": 2}
+    assert "v2" in capsys.readouterr().out
+
+
+def test_f1_2_publish_night_lock_and_all_open(database: pathlib.Path, policy_key: Ed25519PrivateKey) -> None:
+    assert tool.main(["--publish", "--quota", "60", "60", "--all-open"]) == 0  # no policy yet: v1 from the default
+    assert _latest(database).body["schedule"]["weekday"] == Schedule.all_open().to_b64()
+    assert tool.main(["--publish", "--night-lock"]) == 0
+    body = _latest(database).body
+    assert body["schedule"] == {"weekday": Schedule.night_lock().to_b64(), "weekend": Schedule.night_lock().to_b64()}
+    assert body["quota_min"] == {"weekday": 60, "weekend": 60}  # the quota stays as it was
+    assert [row.action for row in _rows(database, AuditLog)] == [
+        "policy.quota_updated",
+        "policy.schedule_updated",
+        "policy.schedule_updated",
+    ]
+
+
+def test_f1_1_publish_unchanged_settings_writes_nothing(
+    database: pathlib.Path, policy_key: Ed25519PrivateKey, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert tool.main(["--publish", "--quota", "5", "5"]) == 0
+    capsys.readouterr()
+    assert tool.main(["--publish", "--quota", "5", "5"]) == 0
+    assert len(_rows(database, Policy)) == 1
+    assert "unchanged" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("env", [None, "", "staging", "prod"], ids=["unset", "empty", "staging", "prod"])
+def test_f1_1_publish_refused_without_ogk_env_dev(
+    database: pathlib.Path,
+    policy_key: Ed25519PrivateKey,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    env: str | None,
+) -> None:
+    if env is None:
+        monkeypatch.delenv("OGK_ENV", raising=False)
+    else:
+        monkeypatch.setenv("OGK_ENV", env)
+    assert tool.main(["--publish", "--quota", "3", "3"]) == 2
+    assert _rows(database, Policy) == [] and _rows(database, AuditLog) == []
+    assert "refused" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--publish"],  # nothing to publish
+        ["--quota", "3", "3"],  # edit options need --publish
+        ["--night-lock"],
+        ["--publish", "--night-lock", "--all-open"],
+        ["--publish", "--quota", "1441", "3"],
+        ["--publish", "--quota", "-1", "3"],
+        ["--publish", "--quota", "3"],
+        ["--demo", "--publish", "--quota", "3", "3"],
+    ],
+)
+def test_f1_1_publish_arguments_are_checked(argv: list[str]) -> None:
+    with pytest.raises(SystemExit) as caught:
+        tool.main(argv)
+    assert caught.value.code == 2

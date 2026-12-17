@@ -15,16 +15,22 @@ Owner: SV-Client · Task: T-013
 from __future__ import annotations
 
 import asyncio
+import codecs
 import contextlib
 import os
 import subprocess
 import sys
 import threading
+import time
+import tomllib
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path
+from typing import cast
 
 import structlog
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from ogk_core.domain.clock import Clock, TrustedTime
 from ogk_core.domain.offline import OfflinePolicyStrategy, get_strategy
 
@@ -36,24 +42,29 @@ from ogk_agent.modules.dns_config import (
     select_upstreams,
     static_upstreams,
 )
+from ogk_agent.modules.dns_guard.dot_policy import DotPolicyUpstream, FailClosedUpstream, canonical_addresses
+from ogk_agent.modules.dns_guard.dot_upstream import DotUpstream
 from ogk_agent.modules.dns_guard.module import DnsGuard
 from ogk_agent.modules.dns_guard.pipeline import UdpUpstream
+from ogk_agent.modules.event_recorder import make_dns_block_publisher
 from ogk_agent.modules.policy_engine import PolicyEngine
 from ogk_agent.modules.policy_verifier import PolicyVerifier
 from ogk_agent.modules.rule_changes import RuleChangeRecorder
 from ogk_agent.modules.screen_time import ScreenTimeMeter
-from ogk_agent.platform.ports import SystemDnsConfigurator
+from ogk_agent.platform.ports import SecretStore, SystemDnsConfigurator
 from ogk_agent.platform.session_signals import SessionInfo
 from ogk_agent.platform.system_clock import SystemClock
 from ogk_agent.service.bus_messages import PolicyActivated, SessionChanged, TrayConnected, TrayLost
-from ogk_agent.service.config import AgentConfig, ConfigError, load_config
+from ogk_agent.service.config import AgentConfig, ConfigError, is_dot_like_key, parse_config_lenient
+from ogk_agent.service.connected_wiring import build_connected_modules
 from ogk_agent.service.event_bus import EventBus
 from ogk_agent.service.gate import EnforcementGate
 from ogk_agent.service.logging_setup import configure_logging
 from ogk_agent.service.paths import service_data_dir
-from ogk_agent.service.resources import dev_tray_available, find_doh_endpoints, find_nt6_allowlist
+from ogk_agent.service.resources import dev_tray_available, find_doh_endpoints, find_nt6_allowlist, server_url_host
 from ogk_agent.service.status import StatusWriter
 from ogk_agent.service.supervisor import Supervisor, SupervisorConfig
+from ogk_agent.service.tray_wiring import PipeServerFactory, build_tray_modules, windows_pipe_server
 from ogk_agent.store.pinned_keys import PinnedKeysError, load_pinned_keys
 from ogk_agent.store.policy_cache import PolicyCache
 from ogk_agent.store.rule_changes import RULE_CHANGES_FILENAME, RuleChangeStore
@@ -224,28 +235,64 @@ def _build_context(data_dir: Path, clock: Clock) -> tuple[EventBus, AgentContext
 
 
 def build_production_agent(
-    *, dev_tray: bool = False, platform: str | None = None, dns_configurator: SystemDnsConfigurator | None = None
+    *,
+    dev_tray: bool = False,
+    platform: str | None = None,
+    dns_configurator: SystemDnsConfigurator | None = None,
+    pipe_server: PipeServerFactory = windows_pipe_server,
+    secret_store: SecretStore | None = None,
 ) -> Agent:
-    """Share the gate, session lookup and verified policy across the production runtime."""
+    """Build the production modules around one bus and enforcement gate."""
     platform = sys.platform if platform is None else platform
     data_dir = service_data_dir(platform=platform)
     configure_logging(data_dir)
-    exempt_domains = find_nt6_allowlist(data_dir)
+    exempt_domains = tuple(sorted(find_nt6_allowlist(data_dir)))
+    startup = _load_startup(data_dir)  # config.toml is read ONCE; everything below derives from this snapshot
     sessions = _production_session_info(platform)
-    if dev_tray and dev_tray_available() and os.environ.get("OGK_DEV_ANY_SESSION") == "1":
-        # Demo only (Remote Desktop): this session counts as the console. See the class docstring.
-        sessions = import_module("ogk_agent.service.dev_tray").CurrentSessionAsConsole(sessions)
-        print("DEV: OGK_DEV_ANY_SESSION is set, this session is treated as the console session", flush=True)
+    stand_in = dev_tray and dev_tray_available()
+    if stand_in:
+        sessions = _demo_sessions(sessions)
     gate = EnforcementGate(session_info=sessions)
 
     bus, ctx = _build_context(data_dir, SystemClock())
-    gate.attach(bus)
-    modules = _build_policy_modules(bus, ctx, gate, sessions, exempt_domains, platform)
+    gate.attach(bus)  # first subscriber: the gate is up to date before any module reacts
+    # The policy parser gets ONLY the file's NT6 names. The OGK server host is NOT added there: the parser drops every
+    # signed rule that covers an exempt name, which for `ogk.school.example` would also drop a block on
+    # `school.example` and open all of its siblings. The server host is exempt at DNS lookup time instead (exact name).
+    config = startup.config
+    keys = _pinned_keys(data_dir)
+    verifier = PolicyVerifier(keys, config.child_id) if config.child_id and keys else None
+    modules, meter, engine = _build_policy_modules(
+        bus, ctx, gate, sessions, exempt_domains, platform, startup, verifier
+    )
+    early, connected = build_connected_modules(
+        bus, ctx, config, platform=platform, keys=keys, meter=meter, engine=engine, gate=gate, secrets=secret_store
+    )
     if platform == "win32":
-        modules.extend(_build_dns_modules(bus, ctx, gate, exempt_domains, dns_configurator))
-    if dev_tray and dev_tray_available():
-        modules.insert(0, _make_dev_tray(bus, ctx, sessions, platform))
-    return Agent(bus, ctx, modules)
+        modules.extend(_build_dns_modules(bus, ctx, gate, exempt_domains, dns_configurator, startup))
+    if stand_in:
+        early.insert(0, _make_dev_tray(bus, ctx, sessions, platform))
+    elif platform == "win32":
+        modules += build_tray_modules(
+            bus,
+            ctx,
+            gate,
+            sessions=sessions,
+            status=meter.snapshot,
+            today=meter.today_rows,
+            lock_mode=config.lock_mode,
+            server=pipe_server(),
+        )
+    return Agent(bus, ctx, [*early, *modules, *connected])
+
+
+def _demo_sessions(sessions: SessionInfo) -> SessionInfo:
+    """Demo only (Remote Desktop): with the switch set, this session counts as the console."""
+    if os.environ.get("OGK_DEV_ANY_SESSION") != "1":
+        return sessions
+    wrapped: SessionInfo = import_module("ogk_agent.service.dev_tray").CurrentSessionAsConsole(sessions)
+    print("DEV: OGK_DEV_ANY_SESSION is set, this session is treated as the console session", flush=True)
+    return wrapped
 
 
 def _build_policy_modules(
@@ -255,13 +302,15 @@ def _build_policy_modules(
     sessions: SessionInfo,
     exempt_domains: Sequence[str],
     platform: str,
-) -> list[Module]:
+    startup: _Startup,
+    verifier: PolicyVerifier | None,
+) -> tuple[list[Module], ScreenTimeMeter, PolicyEngine]:
     data_dir = ctx.data_dir
-    config, strategy = _runtime_config(data_dir)
+    config, strategy = startup.config, startup.strategy
     engine = PolicyEngine(
         bus,
         ctx,
-        verifier=_policy_verifier(data_dir, config.child_id),
+        verifier=verifier,
         child_id=config.child_id,
         cache=PolicyCache(data_dir / "policy.json"),
         strategy=strategy,
@@ -279,15 +328,14 @@ def _build_policy_modules(
         session_info=sessions,
         status_writer=StatusWriter(data_dir / "status.json"),
     )
-    # The meter must be listening before the engine announces the cached policy. AppGuard
-    # also subscribes at construction, so it learns the policy whichever way the order falls.
+    # Start the meter before the engine so it receives the cached policy.
     modules: list[Module] = [meter]
     app_guard = _app_guard_module(bus, ctx, gate, sessions, platform)
     if app_guard is not None:
         modules.append(app_guard)
     recorder = RuleChangeRecorder(bus, ctx, store=RuleChangeStore(data_dir / RULE_CHANGES_FILENAME))
     modules.extend((recorder, engine))
-    return modules
+    return modules, meter, engine
 
 
 def _build_dns_modules(
@@ -296,6 +344,7 @@ def _build_dns_modules(
     gate: EnforcementGate,
     exempt_domains: Sequence[str],
     configurator: SystemDnsConfigurator | None,
+    startup: _Startup,
 ) -> tuple[DnsGuard, DnsConfigModule]:
     if configurator is None:
         from ogk_agent.platform.windows.dns_config import WindowsDnsConfigurator
@@ -310,15 +359,21 @@ def _build_dns_modules(
         # The first adapter pass can retry discovery. Until then, forwarding returns SERVFAIL.
         log.warning("dns_upstream_discovery_failed")
         servers = []
-    upstream = UdpUpstream([(server, 53) for server in servers])
-
-    def set_upstreams(servers: list[str]) -> None:
-        # Replace the list so a query in progress can finish walking its old list.
-        upstream.servers = [(server, 53) for server in servers]
+    upstream = _dns_upstream(ctx, (startup.dot_config, startup.dot_error), servers)
 
     doh_hosts = [endpoint.host for endpoint in find_doh_endpoints(ctx.data_dir)]
-    guard = DnsGuard(bus, ctx, upstream=upstream, allowlist=exempt_domains, doh_hosts=doh_hosts)
+    exact_hosts = [startup.server_host] if startup.server_host else []  # the OGK server: this exact name only
+    guard = DnsGuard(
+        bus,
+        ctx,
+        upstream=upstream,
+        allowlist=exempt_domains,
+        exact_hosts=exact_hosts,
+        doh_hosts=doh_hosts,
+        on_block=make_dns_block_publisher(bus),
+    )
     _bind_dns_gate(bus, gate, guard)
+    set_upstreams = _upstream_setter(upstream, guard.flush_cache, servers)
     dns_config = DnsConfigModule(
         bus,
         ctx,
@@ -328,6 +383,75 @@ def _build_dns_modules(
         upstream_setter=set_upstreams,
     )
     return guard, dns_config
+
+
+def _dns_upstream(
+    ctx: AgentContext, dot_config: tuple[AgentConfig, str | None], servers: list[str]
+) -> UdpUpstream | DotPolicyUpstream | FailClosedUpstream:
+    """Choose how DNS queries leave the PC: fail closed, plain UDP, or DNS-over-TLS (T-064).
+
+    `dot_config` is (the validated config, the DoT error code or None). Order matters: an invalid DoT setting
+    is checked FIRST so that a typo in a strict pin can never end up as plain clear-text DNS.
+    """
+    config, dot_error = dot_config
+    if dot_error is not None:
+        log.error("dot_config_invalid")  # the fixed code only: no key, value, address or pin
+        # Ordinary names get SERVFAIL; only NT6 names (the OGK server, emergency help) use plain UDP.
+        # recheck_servers: after a roam the fallback must not send clear text to a resolver that left the list.
+        fallback = UdpUpstream([(server, 53) for server in servers], recheck_servers=True)
+        return FailClosedUpstream(dot_error, fallback)
+    if config.dot_mode == "off":
+        return UdpUpstream([(server, 53) for server in servers])  # exactly as before T-064
+    strict = config.dot_mode == "strict"
+    return DotPolicyUpstream(
+        dot=DotUpstream(clock=ctx.clock, pins=config.dot_pins if strict else ()),
+        udp=UdpUpstream([]),  # the policy tells it which address to ask, so its own list stays empty
+        servers=servers,
+        mode="strict" if strict else "opportunistic",
+        strict_server=config.dot_server if strict else None,
+        clock=ctx.clock,
+    )
+
+
+def _upstream_setter(
+    upstream: UdpUpstream | DotPolicyUpstream | FailClosedUpstream,
+    flush_cache: Callable[[], None],
+    initial_servers: Sequence[str] = (),
+) -> Callable[[list[str]], None]:
+    """Build the callback the adapter pass uses to hand over a new resolver list.
+
+    `flush_cache` clears the guard's answer cache. It runs for the DoT policy and the fail-closed upstream, whose
+    answers depend on WHICH resolvers exist: after a roam, an answer cached through the old pinned resolver must
+    not be served in place of the SERVFAIL that strict mode owes the client. It runs only when the list really
+    changed: the adapter pass repeats every 30 seconds with the list it already has, and flushing each time would
+    empty the cache for no reason. "Changed" compares the canonical, ordered lists (the order decides who is asked).
+    """
+    current = canonical_addresses(initial_servers)
+
+    def changed(servers: list[str]) -> bool:
+        nonlocal current
+        new = canonical_addresses(servers)
+        was, current = current, new
+        return new != was
+
+    def set_upstreams(servers: list[str]) -> None:
+        if isinstance(upstream, FailClosedUpstream):
+            # Ordinary names get SERVFAIL whatever the list is; only the NT6 fallback needs the new list.
+            fallback = upstream.nt6_fallback
+            if fallback is not None:
+                fallback.servers = [(server, 53) for server in servers]
+            if changed(servers):
+                flush_cache()
+            return
+        if isinstance(upstream, DotPolicyUpstream):
+            upstream.set_servers(servers)  # also retires the DoT state of an address that disappeared
+            if changed(servers):
+                flush_cache()
+            return
+        # Replace the list so a query in progress can finish walking its old list.
+        upstream.servers = [(server, 53) for server in servers]
+
+    return set_upstreams
 
 
 def _bind_dns_gate(bus: EventBus, gate: EnforcementGate, guard: DnsGuard) -> None:
@@ -383,27 +507,206 @@ def _app_guard_module(
     )
 
 
-def _runtime_config(data_dir: Path) -> tuple[AgentConfig, OfflinePolicyStrategy]:
-    """Use the same safe defaults for invalid settings and unknown strategies."""
-    try:
-        config = load_config(data_dir / "config.toml")
-        return config, get_strategy(config.strategy)
-    except ConfigError as exc:
-        log.warning("config_load_failed", code=exc.code)
-    except ValueError:
-        log.warning("config_load_failed", code="config_bad_value")
+@dataclass(frozen=True, slots=True)
+class _Startup:
+    """Everything the service takes from `config.toml`, derived from ONE read of the file.
+
+    Why one read: the NT6 server host, the policy settings and the DoT decision used to come from three separate
+    reads, so a file replaced in between could mix two versions (for example the new server host with the old DoT
+    mode). One snapshot cannot disagree with itself.
+
+    - `config`: what the policy modules use (the lenient result, or the defaults when the file was rejected or its
+      strategy is unknown);
+    - `dot_config` and `dot_error`: what the DNS upstream uses; a code means "fail closed" (never clear text);
+    - `server_host`: the validated host name of `server_url` (only when the file loaded), else None.
+
+    Owner: SV-Client · Task: T-064
+    """
+
+    config: AgentConfig
+    strategy: OfflinePolicyStrategy
+    dot_config: AgentConfig
+    dot_error: str | None
+    server_host: str | None
+
+
+# The classifier reads at most this much of a rejected config file. A real file is a few hundred bytes.
+_CLASSIFY_LIMIT = 1 << 20  # 1 MiB
+
+
+def _defaults_startup(dot_error: str | None) -> _Startup:
     defaults = AgentConfig()
-    return defaults, get_strategy(defaults.strategy)
+    return _Startup(defaults, get_strategy(defaults.strategy), defaults, dot_error, None)
 
 
-def _policy_verifier(data_dir: Path, child_id: str | None) -> PolicyVerifier | None:
-    """Without pinned keys and a child ID, use the engine's built-in policy."""
+def _read_config_once(path: Path) -> tuple[bytes | None, bool]:
+    """Read the file once: (bytes, True); (None, True) when it does not exist; (None, False) when it cannot be read.
+
+    At most `_CLASSIFY_LIMIT` + 1 bytes are read: more than the loader's own limit, so a rejected big file can still
+    be classified, and a file over this limit is recognised as "too big to classify" by its length.
+    """
     try:
-        keys = load_pinned_keys(data_dir / "keys.json")
+        with path.open("rb") as handle:
+            return handle.read(_CLASSIFY_LIMIT + 1), True
+    except FileNotFoundError:
+        return None, True
+    except OSError:
+        return None, False
+
+
+_CONFIG_READ_TRIES = 3  # the whole read, not the retries: three tries in total
+_CONFIG_READ_PAUSE = 0.3  # seconds between two tries
+
+
+def _pause(seconds: float) -> None:
+    """The real wait between two read attempts (a module function so a test can replace it)."""
+    time.sleep(seconds)
+
+
+def _read_config_with_retry(path: Path, sleep: Callable[[float], None]) -> tuple[bytes | None, bool]:
+    """`_read_config_once`, tried up to `_CONFIG_READ_TRIES` times when the file cannot be read.
+
+    Why: a read error is often brief on Windows (an antivirus scan holds the file, the installer is still writing
+    it, a sharing violation). Failing DNS closed for that would cut every such install off the network. Only after
+    every try failed is the file "unreadable". A missing file is not an error and is never retried.
+    """
+    for attempt in range(_CONFIG_READ_TRIES):
+        raw, readable = _read_config_once(path)
+        if readable:
+            return raw, True
+        if attempt < _CONFIG_READ_TRIES - 1:
+            sleep(_CONFIG_READ_PAUSE)  # no pause after the last try: there is nothing left to wait for
+    return None, False
+
+
+def _load_startup(data_dir: Path, *, sleep: Callable[[float], None] | None = None) -> _Startup:
+    """Read `config.toml` ONCE and derive the policy settings, the DoT decision and the OGK server host from it.
+
+    The DoT decision keeps today's two cases, so that a typo in a strict pin can never silently give clear text:
+    - the file parsed and only the DoT keys are bad (or a DoT-looking key is mistyped): `parse_config_lenient` says
+      so with its second value, and the base settings (child, server, strategy) are kept;
+    - the file was rejected as a whole (unreadable, not TOML, a base error, an unknown key): then we cannot know
+      what the parent meant for DoT, so `_config_may_hold_dot_settings` looks at the raw bytes, and a file that may
+      hold DoT settings fails closed. Every other config error keeps today's behaviour (defaults).
+
+    Known consequence (accepted): a file with valid DoT settings AND a bad base value (for example a bad
+    `strategy`) also fails closed, because the whole file is rejected.
+
+    A read error is tried up to three times with a short pause (`sleep` is injectable so tests do not wait)
+    before the file counts as unreadable; see `_read_config_with_retry`.
+
+    Owner: SV-Client · Task: T-064
+    """
+    raw, readable = _read_config_with_retry(data_dir / "config.toml", sleep if sleep is not None else _pause)
+    if raw is None:
+        if readable:
+            return _defaults_startup(None)  # no file at all: today's behaviour, defaults and plain DNS
+        log.warning("config_load_failed", code="config_unreadable")
+        return _defaults_startup("config_unreadable")  # cannot read it, cannot classify it: fail closed
+    try:
+        config, dot_error = parse_config_lenient(raw)
+    except ConfigError as exc:
+        return _rejected_startup(exc.code, raw)
+    except ValueError:
+        return _rejected_startup("config_bad_value", raw)
+    if dot_error is not None:
+        log.warning("config_load_failed", code=dot_error)  # the DoT keys were reset, the rest is kept
+    host = server_url_host(config.server_url)
+    try:
+        return _Startup(config, get_strategy(config.strategy), config, dot_error, host)
+    except ValueError:
+        log.warning("config_load_failed", code="config_bad_value")  # an unknown strategy name: policy defaults
+        defaults = AgentConfig()
+        return _Startup(defaults, get_strategy(defaults.strategy), config, dot_error, host)
+
+
+def _rejected_startup(code: str, raw: bytes) -> _Startup:
+    """The whole file was rejected: defaults for everything, and fail closed only if it may have held DoT settings."""
+    log.warning("config_load_failed", code=code)
+    return _defaults_startup(code if _config_may_hold_dot_settings(raw) else None)
+
+
+def _decode_config_text(raw: bytes) -> tuple[str, bool]:
+    """Turn the file's bytes into text; the flag is True when the decoding was exact (UTF-8 or UTF-16 with a BOM).
+
+    A Windows editor or a PowerShell `>` redirect may save the file as UTF-16, which the real loader rejects, so we
+    must still be able to read it here. Latin-1 never fails: it is the last resort and is NOT exact.
+    """
+    try:
+        return raw.decode("utf-8-sig"), True  # utf-8-sig also drops a UTF-8 byte-order mark
+    except UnicodeDecodeError:
+        pass
+    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        try:
+            return raw.decode("utf-16"), True
+        except UnicodeDecodeError:
+            pass
+    return raw.decode("latin-1"), False
+
+
+def _has_dot_like_key(data: dict[str, object]) -> bool:
+    """True if any key, at any table level (also inside arrays of tables), looks like a DoT setting."""
+    pending: list[object] = [data]  # a list instead of recursion: a deeply nested file cannot overflow the stack
+    while pending:
+        node = pending.pop()
+        if isinstance(node, dict):
+            if any(is_dot_like_key(key) for key in node):
+                return True
+            pending.extend(node.values())
+        elif isinstance(node, list):
+            pending.extend(node)
+    return False
+
+
+def _text_mentions_dot(text: str) -> bool:
+    """Last-resort search in the raw text of a file that is not valid TOML (or not cleanly decoded).
+
+    We cannot see the keys, so we are strict: the text "dot" ANYWHERE (any case, `[dot]` headers, `dot . mode`,
+    `"dot_mode"`), or a backslash escape inside a quoted key or table header (`"d\\u006ft_mode"`: TOML would turn
+    it into `dot_mode`, and the letters "dot" are not in the file). NUL characters are removed first, so UTF-16
+    text without a byte-order mark (every other byte is NUL) is found too.
+
+    A malformed file whose text has no "dot" and no escaped key keeps the plain upstream, as before T-064.
+    """
+    plain = text.replace("\x00", "")
+    if "dot" in plain.casefold():
+        return True
+    # An escape in a VALUE (after the "=") says nothing about the key; look only at what stands before the first "=".
+    return any("\\" in line.split("=", 1)[0] and '"' in line.split("=", 1)[0] for line in plain.splitlines())
+
+
+def _config_may_hold_dot_settings(raw: bytes) -> bool:
+    """Used ONLY after the loader rejected the file: could these bytes have held DoT settings? (True = fail closed.)
+
+    Why not a simple text search: the real loader rejects many files that still carry the parent's intent, so
+    the question must be answered more carefully:
+    - a different text encoding (UTF-16), a mistyped or upper-case key, a TOML escape inside a key name;
+    - settings that sit beyond the loader's 64 KB limit (up to 1 MiB is read; a longer file cannot be ruled out).
+    When the text parses as TOML we look at the KEYS only, so a value or comment that merely mentions "dot_mode"
+    does not count. When it does not parse, `_text_mentions_dot` is deliberately broad.
+
+    Owner: SV-Client · Task: T-064
+    """
+    if len(raw) > _CLASSIFY_LIMIT:
+        return True  # the rest of the file was not read, so it cannot be ruled out
+    text, exact = _decode_config_text(raw)
+    if exact:
+        try:
+            data = tomllib.loads(text)
+        except (ValueError, RecursionError):  # not valid TOML: fall through to the text search
+            pass
+        else:
+            return _has_dot_like_key(data)
+    return _text_mentions_dot(text)
+
+
+def _pinned_keys(data_dir: Path) -> dict[str, Ed25519PublicKey]:
+    """Read the same signing keys for policy and command verification."""
+    try:
+        return load_pinned_keys(data_dir / "keys.json")
     except (PinnedKeysError, RecursionError):
         log.warning("pinned_keys_load_failed", code="pinned_keys_unavailable")
-        return None
-    return PolicyVerifier(keys, child_id) if child_id and keys else None
+        return {}
 
 
 def _production_session_info(platform: str) -> SessionInfo:
@@ -433,8 +736,8 @@ def _make_dev_tray(bus: EventBus, ctx: AgentContext, sessions: SessionInfo, plat
             activity=locker.sample_activity,
             max_locks=tray_module.max_locks_from_environment(),
         )
-        return tray_module.DevTrayModule(bus, ctx, tray)
+        return cast(Module, tray_module.DevTrayModule(bus, ctx, tray))
     from ogk_agent.platform.fake.lock import FakeLocker
 
     tray = tray_module.DevTrayStandIn(bus, sessions, FakeLocker(), max_locks=tray_module.max_locks_from_environment())
-    return tray_module.DevTrayModule(bus, ctx, tray)
+    return cast(Module, tray_module.DevTrayModule(bus, ctx, tray))

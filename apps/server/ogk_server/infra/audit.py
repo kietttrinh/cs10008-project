@@ -6,7 +6,7 @@ tampering is detectable (F4.4, Integrity). ``row_content`` / ``row_hash`` are th
 definition of what is hashed: ``append`` uses them now, ``verify_chain()`` will in T-047.
 Rows never hold usage data, passwords, e-mails or secrets (``models.AuditLog``).
 
-Owner: SV-Server · Task: T-011 (append), T-047 (verify_chain, API)
+Owner: SV-Server · Task: T-011 (append), T-012 (exists_since), T-047 (verify_chain, API)
 """
 
 from __future__ import annotations
@@ -66,6 +66,14 @@ class SqlAuditRepo:
     def __init__(self, session: AsyncSession, clock: Clock) -> None:
         self._s = session
         self._clock = clock
+
+    async def exists_since(self, action: str, target: str, since: datetime) -> bool:
+        """True if a row with this action and target was written at ``since`` or later.
+
+        Uses ``ix_audit_log_target_ts``; for throttling a repeated system event (T-012).
+        """
+        stmt = select(AuditLog.seq).where(AuditLog.target == target, AuditLog.ts >= since, AuditLog.action == action)
+        return (await self._s.scalar(stmt.limit(1))) is not None
 
     async def append(
         self,

@@ -12,10 +12,12 @@ import re
 import sys
 from collections.abc import Iterator
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import structlog
 
 from ogk_agent.platform.ports import DohEndpoint
+from ogk_agent.service.config import normalize_host
 from ogk_agent.service.paths import service_data_dir
 
 log = structlog.get_logger()
@@ -45,6 +47,32 @@ def find_nt6_allowlist(data_dir: Path | None = None) -> frozenset[str]:
         log.warning("nt6_list_invalid", code="nt6_list_invalid")
     log.warning("nt6_list_missing", code="nt6_list_missing")
     return frozenset()
+
+
+def server_url_host(url: object) -> str | None:
+    """The host name inside the configured server URL, or None when it is not a plain DNS name.
+
+    Why: the agent must always be able to resolve its own OGK server, so that name has to be on the NT6 list
+    next to the file's entries. Only the host is taken: a port, a path, a query or a user name in the URL never
+    becomes part of the exemption. An IP literal (nothing to resolve), a one-label name ("localhost") and anything
+    that is not a valid DNS name give None, so a strange URL can never widen the exemption. A name with non-ASCII
+    letters is returned in its ASCII (IDNA) form, the form that appears in DNS queries. The host rules come from
+    `normalize_host`, the same function the config check uses.
+
+    Owner: SV-Client · Task: T-064
+    """
+    if not isinstance(url, str):
+        return None
+    try:
+        host = urlsplit(url).hostname  # lower-cased; the user info and the port are already removed
+    except ValueError:
+        return None
+    host = normalize_host(host) if host else None  # one trailing dot off, IDNA for non-ASCII, no empty label
+    if host is None or len(host) > 253 or not _HOSTNAME.fullmatch(host):
+        return None
+    if host.rsplit(".", 1)[-1].isdigit():
+        return None  # "192.0.2.7" and look-alikes such as "1.2.3.999": a real top-level domain is never all digits
+    return host
 
 
 def find_doh_endpoints(data_dir: Path | None = None) -> tuple[DohEndpoint, ...]:

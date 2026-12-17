@@ -5,17 +5,18 @@ Socket tests use port 0 so the OS picks a free port and the tests can run indepe
 
 import asyncio
 import contextlib
+import errno
 import logging
 import socket
 import struct
 import time
-from collections.abc import Callable
-from unittest.mock import Mock
+from collections.abc import Awaitable, Callable, Iterator
+from unittest.mock import AsyncMock, Mock
 
 import dns.asyncquery
 import dns.message
 import pytest
-from dnslib import EDNS0, QTYPE, RCODE, RR, A, DNSHeader, DNSRecord
+from dnslib import EDNS0, QTYPE, RCODE, RR, TXT, A, DNSHeader, DNSLabel, DNSQuestion, DNSRecord
 from ogk_agent.modules.dns_guard.pipeline import (
     AlwaysAllowFilter,
     CacheFilter,
@@ -186,7 +187,7 @@ async def test_f2_3_cleared_cache_is_not_refilled_by_an_old_query() -> None:
     await cache.handle(ctx(), nxt)  # a NEW query fills the cache with the new answer
     gate.set()
     await old_task
-    cached = DNSRecord.parse(cache.c[("a.example.", "A")][1])
+    cached = DNSRecord.parse(next(iter(cache.c.values()))[1])
     assert str(cached.rr[0].rdata) == "10.0.0.2", "the old in-flight answer overwrote the new one"
 
 
@@ -248,6 +249,51 @@ async def test_f2_3_upstream_gets_exactly_one_opt_of_1232() -> None:
         up.t.close()
 
 
+class CapturingUpstream(RecordingUpstream):
+    """Fake resolver that keeps every whole query it received (as parsed from the wire)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.queries: list[DNSRecord] = []
+
+    async def start(self) -> None:
+        outer = self
+
+        class P(asyncio.DatagramProtocol):
+            def connection_made(self, t) -> None:
+                self.t = t
+
+            def datagram_received(self, data, addr) -> None:
+                q = DNSRecord.parse(data)
+                outer.queries.append(q)
+                self.t.sendto(q.reply().pack(), addr)
+
+        self.t, _ = await asyncio.get_running_loop().create_datagram_endpoint(P, local_addr=(HOST, 0))
+        self.port = self.t.get_extra_info("sockname")[1]
+
+
+async def test_t064_udp_upstream_query_is_rebuilt_from_the_question_only() -> None:
+    up = CapturingUpstream()
+    await up.start()
+    try:
+        q = DNSRecord.question("a.example")
+        q.header.rd = 0
+        q.add_auth(RR("evil.example", QTYPE.TXT, rdata=TXT("secret"), ttl=1))
+        q.add_ar(RR("extra.example", QTYPE.A, rdata=A("192.0.2.9"), ttl=1))
+        q.add_ar(EDNS0(udp_len=4096, flags="do"))
+        reply = await UdpUpstream([(HOST, up.port)])(Ctx(q, "a.example.", "A", Verdict()))
+    finally:
+        up.t.close()
+    (wire,) = up.queries
+    assert len(wire.questions) == 1 and str(wire.q.qname) == "a.example."
+    assert wire.auth == []  # nothing from the client's authority section reaches a resolver
+    assert [rr.rtype for rr in wire.ar] == [QTYPE.OPT]  # only our own OPT
+    assert wire.ar[0].rclass == 1232
+    assert wire.header.rd == 0  # the one header bit that is copied from the client
+    assert reply.header.id == q.header.id  # the client still gets its own id back
+    assert len(q.auth) == 1 and len(q.ar) == 2  # and its request object was not modified
+
+
 @pytest.mark.parametrize("tcp_reply", ["wrong_id", "wrong_name", "missing_question", "matching_question"])
 async def test_f2_3_upstream_tcp_fallback_matches_question(tcp_reply: str, monkeypatch: pytest.MonkeyPatch) -> None:
     udp_queries: list[DNSRecord] = []
@@ -258,7 +304,7 @@ async def test_f2_3_upstream_tcp_fallback_matches_question(tcp_reply: str, monke
         response.header.tc = int(len(udp_queries) == 1)
         return response
 
-    async def tcp_answer(host: str, port: int, query: DNSRecord) -> DNSRecord:
+    async def tcp_answer(host: str, port: int, query: DNSRecord, listed: object = None) -> DNSRecord:
         response = query.reply()
         if tcp_reply == "wrong_id":
             response.header.id ^= 1
@@ -316,6 +362,25 @@ async def test_f2_3_answer_over_512_is_truncated_for_a_client_without_opt() -> N
         q = dns.message.make_query("a.example", "A", use_edns=False)
         r = await dns.asyncquery.udp(q, HOST, port=srv.port, timeout=2)
         assert r.flags & dns.flags.TC
+        assert not r.answer
+    finally:
+        await srv.aclose()
+
+
+async def _big_servfail(ctx: Ctx) -> DNSRecord:
+    r = _big_answer(ctx)
+    r.header.rcode = RCODE.SERVFAIL  # a genuine failure that is also too big for the client's UDP size
+    return r
+
+
+async def test_t064_truncated_reply_keeps_the_original_rcode() -> None:
+    srv = make_server(terminal=_big_servfail)
+    await srv.start()
+    try:
+        q = dns.message.make_query("a.example", "A", use_edns=False)
+        r = await dns.asyncquery.udp(q, HOST, port=srv.port, timeout=2)
+        assert r.flags & dns.flags.TC
+        assert r.rcode() == dns.rcode.SERVFAIL  # TC is added, the failure is not turned into NOERROR
         assert not r.answer
     finally:
         await srv.aclose()
@@ -758,6 +823,39 @@ async def _start_udp_responder(
     return transport, transport.get_extra_info("sockname")[1]
 
 
+async def _start_tcp_and_udp_on_one_port(
+    candidates: Callable[[], Iterator[int]],
+    tcp_handler: Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]],
+    respond: Callable[[bytes], bytes],
+) -> tuple[asyncio.Server, asyncio.DatagramTransport, int]:
+    """Open a TCP listener and a UDP responder on the same loopback number, as one resolver serves both.
+
+    Windows reserves some numbers for one protocol only and answers "access denied" (error 10013)
+    for the other, so a number UDP cannot use is replaced by the next candidate (see `port_candidates`).
+    """
+    last_error: OSError | None = None
+    for candidate in candidates():
+        try:
+            tcp = await asyncio.start_server(tcp_handler, HOST, candidate)
+        except OSError as error:
+            if error.errno not in (errno.EADDRINUSE, errno.EACCES):
+                raise
+            last_error = error
+            continue
+        port = tcp.sockets[0].getsockname()[1]
+        try:
+            udp, _ = await _start_udp_responder(respond, port)
+        except BaseException as error:  # also a cancellation: the listener must not be left open
+            tcp.close()
+            await tcp.wait_closed()
+            if not (isinstance(error, OSError) and error.errno in (errno.EADDRINUSE, errno.EACCES)):
+                raise
+            last_error = error
+            continue
+        return tcp, udp, port
+    pytest.fail(f"no port number that both TCP and UDP can use (last error: {last_error})")
+
+
 def _ok_udp_reply(data: bytes) -> bytes:
     """Build a valid A-record reply so tests can verify the backup resolver answered."""
     q = DNSRecord.parse(data)
@@ -818,11 +916,13 @@ async def test_f2_3_upstream_fails_over_when_tcp_fallback_is_refused() -> None:
         good.close()
 
 
-async def test_f2_3_upstream_fails_over_when_tcp_reply_is_cut_short() -> None:
+async def test_f2_3_upstream_fails_over_when_tcp_reply_is_cut_short(
+    port_candidates_factory: Callable[[], Iterator[int]],
+) -> None:
     """A truncated TCP fallback reply (EOF mid-frame) must fail over to the second resolver."""
-    bad_tcp = await asyncio.start_server(_cut_short_tcp_handler, HOST, 0)
-    bad_port = bad_tcp.sockets[0].getsockname()[1]
-    bad_udp, _ = await _start_udp_responder(_truncated_udp_reply, bad_port)
+    bad_tcp, bad_udp, bad_port = await _start_tcp_and_udp_on_one_port(
+        port_candidates_factory, _cut_short_tcp_handler, _truncated_udp_reply
+    )
     good, good_port = await _start_udp_responder(_ok_udp_reply)
     try:
         q = DNSRecord.question("a.example")
@@ -1007,3 +1107,338 @@ async def test_f2_3_udp_handler_skips_send_when_transport_is_closing() -> None:
     release.set()
     await task
     transport.sendto.assert_not_called()
+
+
+# ---------------------------------------------------------------- T-064: NT6 and the cache use wire labels, not text
+
+
+def _dotted_label_query(qclass: int = 1) -> DNSRecord:
+    """A query whose FIRST wire label is the 12 bytes `evil.nt6host` (a dot inside one label), then `example`.
+
+    dnslib prints that dot like a separator, so as text it looks like the two labels `evil` + `nt6host`.
+    """
+
+    return DNSRecord(q=DNSQuestion(DNSLabel([b"evil.nt6host", b"example"]), QTYPE.A, qclass))
+
+
+async def _reason_seen_by_terminal(allowlist: list[str], req: DNSRecord) -> str:
+    seen: list[str] = []
+
+    async def terminal(c: Ctx) -> DNSRecord:
+        seen.append(c.verdict.reason)
+        return c.req.reply()
+
+    await Pipeline([AlwaysAllowFilter(allowlist)], terminal).run(req)
+    return seen[0]
+
+
+def test_t064_ctx_labels_come_from_the_wire_name_in_lower_case() -> None:
+    ctx = Ctx(DNSRecord.question("WWW.Example.COM"), "WWW.Example.COM.", "A", Verdict())
+    assert ctx.labels == (b"www", b"example", b"com")
+    assert _dotted_label_query().q.qname.label == (b"evil.nt6host", b"example")
+    assert Ctx(_dotted_label_query(), "x.", "A", Verdict()).labels == (b"evil.nt6host", b"example")
+
+
+async def test_t064_a_dot_inside_one_wire_label_is_not_an_nt6_name() -> None:
+    req = _dotted_label_query()
+    assert str(req.q.qname).startswith("evil.nt6host.")  # the text looks like a sub-domain of nt6host.example
+    assert await _reason_seen_by_terminal(["nt6host.example"], req) == ""
+
+
+@pytest.mark.parametrize("name", ["nt6host.example", "api.nt6host.example", "A.B.NT6Host.Example."])
+async def test_t064_real_nt6_names_still_match_exactly_and_as_subdomains(name: str) -> None:
+    assert await _reason_seen_by_terminal(["nt6host.example"], DNSRecord.question(name)) == "nt6"
+
+
+@pytest.mark.parametrize("name", ["xnt6host.example", "nt6host.example.test", "example", "host.example"])
+async def test_t064_names_that_only_look_similar_are_not_nt6(name: str) -> None:
+    assert await _reason_seen_by_terminal(["nt6host.example"], DNSRecord.question(name)) == ""
+
+
+async def test_t064_allowlist_entry_spelling_is_normalised_and_broken_entries_are_ignored() -> None:
+    allow = ["NT6Host.Example.", "", ".", "a..b"]
+    assert await _reason_seen_by_terminal(allow, DNSRecord.question("api.nt6host.example")) == "nt6"
+    assert await _reason_seen_by_terminal(allow, DNSRecord.question("anything.example")) == ""
+
+
+async def test_t064_a_dollar_label_in_an_allowlist_entry_does_not_exempt_its_whole_parent() -> None:
+    # "$" must be an ordinary label, not an internal marker: "$.example" names ONE host, not all of *.example.
+    assert await _reason_seen_by_terminal(["$.example"], DNSRecord.question("other.example")) == ""
+    assert await _reason_seen_by_terminal(["$.example"], DNSRecord.question("$.example")) == "nt6"
+
+
+async def test_t064_same_name_with_another_qclass_does_not_hit_the_cache() -> None:
+
+    calls: list[int] = []
+
+    async def nxt(c: Ctx) -> DNSRecord:
+        calls.append(c.req.q.qclass)
+        r = c.req.reply()
+        r.add_answer(RR(c.qname, QTYPE.A, rdata=A("10.0.0.1"), ttl=120))
+        return r
+
+    cache = CacheFilter()
+
+    def ctx(qclass: int) -> Ctx:
+        req = DNSRecord(q=DNSQuestion("a.example", QTYPE.A, qclass))
+        return Ctx(req, "a.example.", "A", Verdict())
+
+    await cache.handle(ctx(1), nxt)
+    await cache.handle(ctx(1), nxt)
+    assert calls == [1]  # same class: served from the cache
+    await cache.handle(ctx(3), nxt)
+    assert calls == [1, 3]  # CHAOS class is another question: the upstream is asked again
+
+
+async def test_t064_cache_does_not_share_an_entry_between_different_wire_names_with_the_same_text() -> None:
+    calls: list[tuple[bytes, ...]] = []
+
+    async def nxt(c: Ctx) -> DNSRecord:
+        calls.append(c.labels)
+        return c.req.reply()
+
+    cache = CacheFilter()
+    for req in (DNSRecord.question("evil.nt6host.example"), _dotted_label_query()):
+        await cache.handle(Ctx(req, str(req.q.qname), "A", Verdict()), nxt)
+    assert len(calls) == 2
+
+
+# ---------------------------------------------------------------- T-064 round 4: exact-only hosts (the OGK server)
+
+
+async def _reason_seen_by_terminal_with(allow: AlwaysAllowFilter, name: str) -> str:
+    seen: list[str] = []
+
+    async def terminal(c: Ctx) -> DNSRecord:
+        seen.append(c.verdict.reason)
+        return c.req.reply()
+
+    await Pipeline([allow], terminal).run(DNSRecord.question(name))
+    return seen[0]
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("ogk.school.example", "nt6"),  # the exact host
+        ("OGK.School.Example.", "nt6"),  # same name, other spelling
+        ("x.ogk.school.example", ""),  # a sub-domain of the host is NOT the host
+        ("games.school.example", ""),  # a sibling is not the host
+        ("school.example", ""),  # a parent is not the host
+    ],
+)
+async def test_t064_an_exact_host_matches_only_that_exact_name(name: str, expected: str) -> None:
+    reason = await _reason_seen_by_terminal_with(AlwaysAllowFilter([], exact_hosts=["ogk.school.example"]), name)
+    assert reason == expected
+
+
+async def test_t064_file_entries_keep_their_suffix_rule_next_to_exact_hosts() -> None:
+    allow = AlwaysAllowFilter(["help.test"], exact_hosts=["ogk.school.example"])
+    assert await _reason_seen_by_terminal_with(allow, "api.help.test") == "nt6"
+    assert await _reason_seen_by_terminal_with(allow, "ogk.school.example") == "nt6"
+    assert await _reason_seen_by_terminal_with(allow, "x.ogk.school.example") == ""
+
+
+# ---------------------------------------------------------------- T-064 round 4: recheck across awaits and replies
+
+
+def _stub_udp_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    on_open: Callable[[], None] | None = None,
+    on_send: Callable[[], None] | None = None,
+    answer: Callable[[DNSRecord], DNSRecord] | None = None,
+) -> Mock:
+    """Replace the UDP socket opening. `on_open` runs during the open (an await), `on_send` when a datagram leaves."""
+    transport = Mock(spec=asyncio.DatagramTransport)
+
+    async def open_endpoint(
+        factory: Callable[[], asyncio.DatagramProtocol], *, remote_addr: tuple[str, int]
+    ) -> tuple[asyncio.DatagramTransport, asyncio.DatagramProtocol]:
+        protocol = factory()
+        if on_open is not None:
+            on_open()
+
+        def sendto(payload: bytes) -> None:
+            if on_send is not None:
+                on_send()
+            if answer is not None:
+                protocol.datagram_received(answer(DNSRecord.parse(payload)).pack(), remote_addr)
+
+        transport.sendto.side_effect = sendto
+        return transport, protocol
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "create_datagram_endpoint", open_endpoint)
+    return transport
+
+
+def _ctx_for(name: str = "a.example") -> Ctx:
+    return Ctx(DNSRecord.question(name), name + ".", "A", Verdict())
+
+
+async def test_t064_udp_address_removed_while_the_socket_opens_sends_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    listed = {"yes": True}
+    transport = _stub_udp_endpoint(monkeypatch, on_open=lambda: listed.update(yes=False))
+    reply = await UdpUpstream([]).query_server(HOST, 53, _ctx_for(), lambda _a: listed["yes"])
+    assert reply is None
+    transport.sendto.assert_not_called()  # the check ran again right before sendto
+    transport.close.assert_called()  # and the socket was still closed
+
+
+async def test_t064_udp_reply_from_an_address_that_left_the_list_is_dropped(monkeypatch: pytest.MonkeyPatch) -> None:
+    listed = {"yes": True}
+    _stub_udp_endpoint(monkeypatch, on_send=lambda: listed.update(yes=False), answer=lambda q: q.reply())
+    reply = await UdpUpstream([], timeout=0.05).query_server(HOST, 53, _ctx_for(), lambda _a: listed["yes"])
+    assert reply is None  # a good reply, but from a resolver that is no longer an upstream
+
+
+def _stub_tcp(monkeypatch: pytest.MonkeyPatch, *, on_connect: Callable[[], None], on_drain: Callable[[], None]) -> Mock:
+    writer = Mock()
+    writer.wait_closed = AsyncMock()
+
+    async def drain() -> None:
+        on_drain()
+
+    writer.drain = drain
+
+    async def open_connection(host: str, port: int) -> tuple[asyncio.StreamReader, Mock]:
+        on_connect()
+        reader = asyncio.StreamReader()
+
+        def write(framed: bytes) -> None:  # answer the query that was really written, with the same ID
+            wire = DNSRecord.parse(framed[2:]).reply().pack()
+            reader.feed_data(struct.pack("!H", len(wire)) + wire)
+
+        writer.write.side_effect = write
+        return reader, writer
+
+    monkeypatch.setattr(asyncio, "open_connection", open_connection)
+    return writer
+
+
+def _truncated_udp(monkeypatch: pytest.MonkeyPatch) -> None:
+    def truncated(query: DNSRecord) -> DNSRecord:
+        response = query.reply()
+        response.header.tc = 1
+        return response
+
+    _stub_udp_endpoint(monkeypatch, answer=truncated)
+
+
+async def test_t064_tcp_address_removed_while_connecting_writes_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    listed = {"yes": True}
+    _truncated_udp(monkeypatch)
+    writer = _stub_tcp(monkeypatch, on_connect=lambda: listed.update(yes=False), on_drain=lambda: None)
+    reply = await UdpUpstream([], timeout=0.05).query_server(HOST, 53, _ctx_for(), lambda _a: listed["yes"])
+    assert reply is None
+    writer.write.assert_not_called()  # the check ran again right before write
+    writer.close.assert_called()
+
+
+async def test_t064_tcp_reply_from_an_address_that_left_the_list_is_dropped(monkeypatch: pytest.MonkeyPatch) -> None:
+    listed = {"yes": True}
+    _truncated_udp(monkeypatch)
+    _stub_tcp(monkeypatch, on_connect=lambda: None, on_drain=lambda: listed.update(yes=False))
+    reply = await UdpUpstream([], timeout=0.05).query_server(HOST, 53, _ctx_for(), lambda _a: listed["yes"])
+    assert reply is None
+
+
+# ---------------------------------------------------------------- T-064 round 4: clear-text reply validation
+
+
+def _mutate_qtype(r: DNSRecord) -> None:
+    asked = r.questions[0]  # `reply()` shares the question object with the query: replace it, never edit it
+    r.questions[0] = DNSQuestion(asked.qname, QTYPE.AAAA, asked.qclass)
+
+
+def _mutate_qclass(r: DNSRecord) -> None:
+    asked = r.questions[0]
+    r.questions[0] = DNSQuestion(asked.qname, asked.qtype, 3)
+
+
+def _mutate_qr(r: DNSRecord) -> None:
+    r.header.qr = 0
+
+
+def _mutate_two_questions(r: DNSRecord) -> None:
+    r.add_question(DNSQuestion("b.example", QTYPE.A))
+
+
+def _mutate_upper_case(r: DNSRecord) -> None:
+    asked = r.questions[0]
+    r.questions[0] = DNSQuestion(DNSLabel("A.EXAMPLE."), asked.qtype, asked.qclass)
+
+
+@pytest.mark.parametrize(
+    ("mutate", "accepted"),
+    [
+        (_mutate_qtype, False),
+        (_mutate_qclass, False),
+        (_mutate_qr, False),
+        (_mutate_two_questions, False),
+        (_mutate_upper_case, True),  # a resolver may change the case of the name: still the same question
+    ],
+)
+async def test_t064_udp_reply_must_be_a_response_to_exactly_the_question_sent(
+    monkeypatch: pytest.MonkeyPatch, mutate: Callable[[DNSRecord], None], accepted: bool
+) -> None:
+    def answer(query: DNSRecord) -> DNSRecord:
+        response = query.reply()
+        mutate(response)
+        return response
+
+    _stub_udp_endpoint(monkeypatch, answer=answer)
+    reply = await UdpUpstream([], timeout=0.05).query_server(HOST, 53, _ctx_for(), None)
+    assert (reply is not None) is accepted
+
+
+@pytest.mark.parametrize("mutate", [_mutate_qtype, _mutate_qclass, _mutate_qr, _mutate_two_questions])
+async def test_t064_tcp_reply_must_be_a_response_to_exactly_the_question_sent(
+    monkeypatch: pytest.MonkeyPatch, mutate: Callable[[DNSRecord], None]
+) -> None:
+    _truncated_udp(monkeypatch)
+
+    async def tcp_answer(self: UdpUpstream, host: str, port: int, query: DNSRecord, listed: object = None) -> DNSRecord:
+        response = query.reply()
+        mutate(response)
+        return response
+
+    monkeypatch.setattr(UdpUpstream, "_tcp", tcp_answer)
+    assert await UdpUpstream([], timeout=0.05).query_server(HOST, 53, _ctx_for(), None) is None
+
+
+# ---------------------------------------------------------------- T-064 round 4: the CD bit survives
+
+
+async def test_t064_udp_upstream_query_keeps_the_clients_cd_and_rd_bits() -> None:
+    up = CapturingUpstream()
+    await up.start()
+    try:
+        for cd, rd in ((1, 1), (0, 1), (1, 0), (0, 0)):
+            q = DNSRecord.question("a.example")
+            q.header.cd, q.header.rd = cd, rd
+            await UdpUpstream([(HOST, up.port)])(Ctx(q, "a.example.", "A", Verdict()))
+    finally:
+        up.t.close()
+    assert [(w.header.cd, w.header.rd) for w in up.queries] == [(1, 1), (0, 1), (1, 0), (0, 0)]
+
+
+async def test_t064_cache_does_not_share_an_entry_between_checking_disabled_and_normal_queries() -> None:
+    calls: list[int] = []
+
+    async def nxt(c: Ctx) -> DNSRecord:
+        calls.append(c.req.header.cd)
+        return c.req.reply()
+
+    cache = CacheFilter()
+
+    def ctx(cd: int) -> Ctx:
+        req = DNSRecord.question("a.example")
+        req.header.cd = cd
+        return Ctx(req, "a.example.", "A", Verdict())
+
+    await cache.handle(ctx(0), nxt)
+    await cache.handle(ctx(0), nxt)
+    assert calls == [0]  # same needs: served from the cache
+    await cache.handle(ctx(1), nxt)
+    assert calls == [0, 1]  # a client that turned validation off must not get (or fill) the validated answer

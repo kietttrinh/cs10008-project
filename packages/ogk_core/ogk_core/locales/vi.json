@@ -9,15 +9,42 @@
   "tray.menu.more_time": "Xin thêm giờ",
   "tray.menu.wrong_block": "Con nghĩ trang này bị chặn nhầm",
   "tray.menu.language": "Ngôn ngữ / Language",
+  "lang.vi": "Tiếng Việt",
+  "lang.en": "English",
+  "tray.lang_code.vi": "VI",
+  "tray.lang_code.en": "EN",
   "tray.started": "OGK đang bật. Bố mẹ đã đặt {quota} phút mỗi ngày.",
+  "tray.popup.used_of_quota": "Đã dùng {used} / {quota} phút hôm nay",
+  "tray.budget_left": "{category}: còn {minutes}p",
+  "tray.segment.study": "Học tập: {minutes}p",
+  "tray.segment.study_limit": "Học tập: {used}/{limit}p",
+  "tray.segment.play": "Chơi: {minutes}p",
+  "tray.segment.play_limit": "Chơi: {used}/{limit}p",
+  "tray.segment.other": "Khác: {minutes}p",
+  "tray.segment.other_limit": "Khác: {used}/{limit}p",
+  "tray.segment.remaining": "Còn lại: {minutes}p",
+  "tray.phase.idle": "Đang nghỉ",
+  "tray.phase.active": "Đang dùng máy",
+  "tray.phase.warning": "Sắp hết giờ",
+  "tray.phase.grace": "Lưu bài nhé!",
+  "tray.phase.locked": "Giờ nghỉ ngơi",
+  "tray.phase.suspended_no_ui": "Tạm dừng",
   "warn.minutes_left": {
     "other": "Còn {count} phút nữa là hết giờ hôm nay."
   },
   "grace.title": "Lưu bài nhé!",
-  "grace.body": "Máy sẽ khóa sau {seconds} giây.",
+  "grace.body": {
+    "other": "Máy sẽ khóa sau {count} giây."
+  },
   "grace.done": "Em lưu bài xong rồi",
+  "grace.minimize": "Thu gọn",
+  "grace.expand": "Mở rộng",
+  "grace.compact_seconds": "{seconds}s",
   "blocked.app.title": "Ứng dụng {subject} tạm dừng",
+  "blocked.app.wrong_block": "Con nghĩ ứng dụng này bị chặn nhầm",
   "blocked.domain.title": "Trang {subject} bị chặn",
+  "blocked.schedule.title": "Đang trong giờ nghỉ",
+  "blocked.quota.title": "Hết thời gian hôm nay",
   "reason.category_blocked": "Trang này thuộc nhóm {category}. Luật do {set_by} đặt.",
   "reason.app_blocked": "Luật do {set_by} đặt chặn ứng dụng này.",
   "reason.app_allowed": "Luật do {set_by} đặt cho phép dùng ứng dụng này.",
@@ -28,7 +55,12 @@
   "reason.budget_exhausted": {
     "other": "Nhóm {category} đã dùng hết {count} phút hôm nay. Luật do {set_by} đặt."
   },
+  "reason.budget_exhausted_no_minutes": "Nhóm {category} đã hết thời gian hôm nay. Luật do {set_by} đặt.",
+  "reason.quota_exhausted": "Bạn đã dùng hết thời gian cho phép hôm nay.",
+  "reason.parent_lock": "Bố mẹ đang tạm khóa máy lúc này.",
+  "reason.degraded_night": "Đang trong khung giờ nghỉ ban đêm (chưa tải được luật mới).",
   "reason.schedule_closed": "Bây giờ là giờ nghỉ theo lịch. Luật do {set_by} đặt.",
+  "reason.schedule_closed_anon": "Bây giờ là giờ nghỉ theo lịch.",
   "category.education": "Học tập",
   "category.entertainment": "Giải trí",
   "category.social": "Mạng xã hội",
@@ -43,6 +75,17 @@
   "dash.confirm.visible_to_child": "Con sẽ thấy thay đổi này trong nhật ký.",
   "dash.confirm.lock": "Khóa máy của {name} ngay?",
   "common.loading": "Đang tải…",
+  "common.close": "Đóng",
+  "common.back": "Quay lại",
+  "today.empty": "Chưa có bảng tóm tắt thời gian sử dụng.",
+  "today.minutes": {
+    "other": "{count} phút"
+  },
+  "today.budget_left": {
+    "other": "Còn {count} phút"
+  },
+  "today.used_and_left": "{used} phút · còn {left} phút",
+  "today.note.great_study": "Tuyệt vời!",
   "service.display_name": "OGK – Hỗ trợ quản lý thời gian dùng máy (hiển thị công khai)",
   "service.description": "Áp dụng luật do phụ huynh đặt. Biểu tượng khay luôn hiển thị. Xem C:\\ProgramData\\OGK\\README.txt"
 }

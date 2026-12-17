@@ -6,7 +6,7 @@ loaded at all; "not yours" and "does not exist" are the same ``NotFound`` (→ 4
 There is deliberately no ``get(child_id)`` without an actor: it cannot be forgotten.
 Repositories return plain records, never ORM rows, so use cases stay free of SQLAlchemy.
 
-Owner: SV-Server · Task: T-006, T-011
+Owner: SV-Server · Task: T-006, T-011, T-012, T-020
 """
 
 from __future__ import annotations
@@ -15,18 +15,24 @@ import uuid
 from datetime import datetime
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, delete, select, update
+from sqlalchemy import CursorResult, Select, and_, delete, func, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ogk_server.application.ports import (
     Actor,
     ChildRecord,
+    DeviceHealth,
     DeviceRecord,
     EnrollCodeRecord,
+    NewPolicy,
     NotFound,
+    PolicyRecord,
     RefreshTokenRecord,
+    RenewablePolicy,
+    VersionTaken,
 )
-from ogk_server.infra.models import Child, Device, EnrollCode, RefreshToken
+from ogk_server.infra.models import Child, Device, EnrollCode, Policy, RefreshToken
 
 
 class SqlChildRepo:
@@ -51,6 +57,7 @@ class SqlChildRepo:
 class SqlDeviceRepo:
     def __init__(self, session: AsyncSession) -> None:
         self._s = session
+        self.revoked: set[uuid.UUID] = set()  # by this transaction; the UoW evicts them on commit (T-012)
 
     async def get_active(self, device_id: uuid.UUID) -> DeviceRecord | None:
         """Authenticate the device id of a verified access token: the device if it is ``active``."""
@@ -74,7 +81,10 @@ class SqlDeviceRepo:
             .values(status="revoked")
             .returning(Device.id)
         )
-        return (await self._s.execute(stmt.execution_options(synchronize_session="fetch"))).scalar_one_or_none()
+        replaced = (await self._s.execute(stmt.execution_options(synchronize_session="fetch"))).scalar_one_or_none()
+        if replaced is not None:
+            self.revoked.add(replaced)
+        return replaced
 
     async def revoke(self, device_id: uuid.UUID, actor: Actor) -> bool:
         """Active → revoked, ownership checked in the UPDATE itself (04 §5.5). True if it changed."""
@@ -83,7 +93,37 @@ class SqlDeviceRepo:
             stmt = stmt.where(Device.child_id.in_(select(Child.id).where(Child.parent_id == actor.id)))
         elif actor.role not in ("admin", "system"):
             raise NotFound
-        return await _changed_one(self._s, stmt)
+        changed = await _changed_one(self._s, stmt)
+        if changed:
+            self.revoked.add(device_id)
+        return changed
+
+    async def record_heartbeat(
+        self, device_id: uuid.UUID, seen_at: datetime, health: DeviceHealth
+    ) -> DeviceHealth | None:
+        """Read the old snapshot, then overwrite it (T-012).
+
+        ``UPDATE … RETURNING`` gives the *new* values, not the old ones, hence SELECT then UPDATE.
+        Safe from races: the write unit of work holds SQLite's write lock (``BEGIN IMMEDIATE``).
+        """
+        active = (Device.id == device_id, Device.status == "active")
+        stmt = select(Device.last_policy_version, Device.agent_version, Device.last_flags).where(*active)
+        row = (await self._s.execute(stmt)).one_or_none()
+        if row is None:
+            raise NotFound
+        await self._s.execute(
+            update(Device)
+            .where(*active)
+            .values(
+                last_seen=seen_at,
+                last_policy_version=health.policy_version,
+                agent_version=health.agent_version,
+                last_flags=sorted(health.flags),
+            )
+        )
+        if row.last_policy_version is None:
+            return None  # first heartbeat: the three columns are always written together
+        return DeviceHealth(row.last_policy_version, row.agent_version, frozenset(row.last_flags or ()))
 
 
 class SqlEnrollCodeRepo:
@@ -145,6 +185,79 @@ class SqlRefreshTokenRepo:
         stmt = delete(RefreshToken).where(RefreshToken.token_hash.in_(batch))
         result = cast(CursorResult[Any], await self._s.execute(stmt.execution_options(synchronize_session=False)))
         return result.rowcount
+
+
+class SqlPolicyRepo:
+    """Signed policies; the actor scope is part of every query, like ``SqlChildRepo`` (04 §5.5)."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._s = session
+
+    async def latest_version(self, child_id: uuid.UUID, actor: Actor) -> int:
+        stmt = _scoped(select(func.max(Policy.version)), child_id, actor)
+        return (await self._s.execute(stmt)).scalar_one() or 0
+
+    async def latest(self, child_id: uuid.UUID, actor: Actor) -> PolicyRecord | None:
+        """``ORDER BY version DESC LIMIT 1`` on the ``UNIQUE(child_id, version)`` index."""
+        stmt = select(Policy.version, Policy.body, Policy.signature, Policy.kid)
+        stmt = _scoped(stmt, child_id, actor).order_by(Policy.version.desc()).limit(1)
+        row = (await self._s.execute(stmt)).one_or_none()
+        return None if row is None else PolicyRecord(row.version, row.body, row.signature, row.kid)
+
+    async def add(self, child: ChildRecord, policy: NewPolicy) -> None:
+        """Insert one row; ``VersionTaken`` if ``(child_id, version)`` already exists.
+
+        The insert runs in a savepoint, so after a failure the outer transaction is still usable
+        (PostgreSQL aborts it otherwise). Any other integrity error (a bad row) is re-raised.
+        """
+        row = Policy(
+            id=policy.id,
+            child_id=child.id,
+            version=policy.version,
+            body=policy.body,
+            signature=policy.signature,
+            kid=policy.kid,
+            issued_at=policy.issued_at,
+            expires_at=policy.expires_at,
+            created_by=policy.created_by,
+        )
+        try:
+            async with self._s.begin_nested():
+                self._s.add(row)
+                await self._s.flush()
+        except IntegrityError:
+            taken = await self._s.scalar(
+                select(Policy.id).where(Policy.child_id == child.id, Policy.version == policy.version)
+            )
+            if taken is None:
+                raise
+            raise VersionTaken from None
+
+    async def expiring(self, before: datetime, actor: Actor, limit: int) -> list[RenewablePolicy]:
+        """The latest row of every child, kept if it expires before ``before``; for the system actor only."""
+        if actor.role != "system":
+            raise NotFound
+        newest = select(Policy.child_id, func.max(Policy.version).label("version")).group_by(Policy.child_id).subquery()
+        stmt = (
+            select(Policy.version, Policy.body, Policy.created_by, Child.id, Child.parent_id)
+            .join(newest, and_(Policy.child_id == newest.c.child_id, Policy.version == newest.c.version))
+            .join(Child, Child.id == Policy.child_id)
+            .where(Policy.expires_at < before)
+            .order_by(Policy.expires_at, Policy.child_id)
+            .limit(limit)
+        )
+        rows = (await self._s.execute(stmt)).all()
+        return [RenewablePolicy(ChildRecord(r.id, r.parent_id), r.version, r.body, r.created_by) for r in rows]
+
+
+def _scoped[T](stmt: Select[T], child_id: uuid.UUID, actor: Actor) -> Select[T]:
+    """Policies of ``child_id`` that ``actor`` may see; a child out of scope simply has none."""
+    stmt = stmt.where(Policy.child_id == child_id)
+    if actor.role == "parent":
+        return stmt.where(Policy.child_id.in_(select(Child.id).where(Child.parent_id == actor.id)))
+    if actor.role == "child-view":
+        return stmt.where(Policy.child_id == actor.child_id)
+    raise NotFound  # no admin branch: the operator gets no children's data (spec T-085 §3.10 item 2)
 
 
 async def _changed_one(session: AsyncSession, stmt: Any) -> bool:
