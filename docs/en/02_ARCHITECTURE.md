@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: c63473a2a898466989a1f07b63ec027985dba8bd90fb237f2410be79106e3dfd — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: d0f1b511cc7a3555c1c3b8078007e9d425ce50f71564fce8929fe17e241e2784 — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -21,7 +21,7 @@ flowchart LR
     direction TB
     CADDY["Caddy :443<br/>TLS 1.3, HTTP/2, HSTS"]
     API["ogk-server<br/>FastAPI + Uvicorn :8000 (127.0.0.1)"]
-    WRK["Workers (asyncio tasks)<br/>retention, rollup"]
+    WRK["Workers (asyncio tasks)<br/>retention, rollup, policy renewal"]
     DB2[("ogk.db SQLite WAL<br/>→ PostgreSQL when scaling")]
     CADDY --> API --> DB2
     WRK --> DB2
@@ -99,7 +99,7 @@ ogk/
 │   │   │   ├── web/                # Dashboard (Jinja2 templates, HTMX partials)
 │   │   │   ├── application/        # Use cases: PublishPolicy, IngestEvents, ApproveRequest…
 │   │   │   ├── infra/              # SQLAlchemy repos, WS hub, rate limiter, mailer(off)
-│   │   │   ├── workers/            # retention purge, daily rollup
+│   │   │   ├── workers/            # retention purge, daily rollup, hourly policy renewal
 │   │   │   └── main.py             # composition root (DI)
 │   │   ├── migrations/             # Alembic
 │   │   └── tests/
@@ -384,6 +384,9 @@ erDiagram
     bytes agent_pubkey
     text hostname_enc
     ts last_seen
+    int last_policy_version
+    text agent_version
+    json last_flags
     text status "active|revoked"
   }
   DEVICE_PROFILE {
@@ -513,12 +516,12 @@ Prefix `/api/v1`. Errors follow **RFC 9457 Problem Details** (`application/probl
 | DELETE | `/devices/{did}/profiles/{cid}` | Parent + CSRF | Unbind the child from the PC and record a `device_removal(did, cid)` row; the PC then receives a signed `deprovision` for that child and deletes that child's local data. Unbinding the PC's **last** child leaves the device **idle** (active, zero bindings); it is revoked only after the PC reports every `deprovision` done (spec T-084 §3.10, D10.2) | 204 |
 | POST | `/token/refresh` | Agent | Rotate the refresh token (reuse detected → revoke the whole family + the device); every token failure = 401 `invalid_refresh` | 200 / 401 / 422 |
 | POST | `/heartbeat` | Agent | Status + `policy_version` → `latest_version`, `pending_commands`, `server_time`. With several bound profiles it also carries `active_child_id` and `policy_versions` and the response `latest_policy_versions` (T-084, §6.1) | 200 |
-| GET | `/policy?child_id=<cid>` | Agent | Signed policy of one child; supports `If-None-Match` (`ETag: "<child_id>:v<n>"`). `child_id` may be omitted only when exactly one child is bound; several bound and none given → 400 `child_id_required` | 200 / 304 / 400 / 404 |
+| GET | `/policy?child_id=<cid>` | Agent | Signed policy of one child; supports `If-None-Match`. With `child_id` the tag is `ETag: "<child_id>:v<n>"`; without it `ETag: "v<n>"`, the form the agent already sends, and the two forms never match each other. `child_id` may be omitted only when exactly one child is bound; several bound and none given → 400 `child_id_required`. A child that is not bound to this device (or has no policy yet) → 404 `no_policy`; this check runs **before** `If-None-Match`, so a `304` never confirms the version of an unbound child | 200 / 304 / 400 / 404 / 422 |
 | POST | `/events:batch` | Agent | ≤ 500 events, gzip; returns the list of accepted `eid`s | 200 / 413 / 422 |
 | POST | `/commands/{id}/ack` | Agent | Confirm execution | 204 |
 | POST | `/requests` | Agent (on behalf of the child) | Ask for time / report a wrong block | 201 |
 | GET | `/children/{cid}/report?range=week` | Parent, child-view | Report (ownership checked) | 200 / 404 (not 403 — avoids revealing existence) |
-| PUT | `/children/{cid}/policy` | Parent | Edit → server bumps the version, signs, audits, pushes WS `refresh_policy` | 200 |
+| PUT | `/children/{cid}/policy` | Parent + CSRF | Edit the quotas and the 7×48 schedule: body `{base_version, quota_min{weekday,weekend}, schedule{weekday,weekend}}` (strict integers 0–1440; each grid exactly 56 base64 characters). The server builds a new version from the latest one (everything else carried over), signs it with the policy key, audits each changed group (`policy.quota_updated`, `policy.schedule_updated`) in the same transaction, then pushes WS `refresh_policy` after the commit (T-044; until then the agent gets it by heartbeat within ≤ 60 s). `base_version` = the version the page holds (0 if the child has no policy yet); settings already equal to those in force, including a retry after a lost 200 → 200 `changed:false`, nothing written. Only 7 of the 14 grid rows count (Mon–Fri are read from the `weekday` grid, Sat–Sun from the `weekend` grid, as the agent does), so a request that differs only in the other 7 rows is also 200 `changed:false` | 200 `{version, changed}` / 401 `not_authenticated` / 404 / 409 `policy_conflict` (+ `current_version`) / 422 / 429 (60/min/IP, `Retry-After`) |
 | POST | `/devices/{did}/commands` | Parent | Urgent command; the body names a `child_id` that must be bound to the device (T-084) | 202 |
 | GET | `/children/{cid}/audit` | Parent, child-view | Rule change log | 200 |
 | DELETE | `/children/{cid}/data` | Parent | Delete all of the child's data | 202 |
@@ -543,11 +546,13 @@ Prefix `/api/v1`. Errors follow **RFC 9457 Problem Details** (`application/probl
 }
 ```
 
+`flags` accepts only `clock_tamper`, `tls_pin_mismatch`, `policy_expired`, `tray_unavailable`, `policy_invalid`, `policy_cache_error`, `state_corrupt`, `state_tampered`; at most 16, no duplicates. `budget_used` has at most 64 categories. The server stores only `policy_version`, `agent_version` and `flags` (overwritten, `PRIVACY.md`); the other fields are validated, then dropped.
+
 **Heartbeat response:**
 
 ```json
 {"server_time": "2026-10-27T09:15:02Z", "latest_policy_version": 42,
- "pending_commands": [], "next_heartbeat_sec": 60}
+ "pending_commands": []}
 ```
 
 **Heartbeat with several bound profiles (T-084).** A device with one profile sends exactly the payload above. With several, the request adds two fields (≈ 400 bytes for two profiles) and the response one:
@@ -583,6 +588,7 @@ The agent checks: valid signature, its own `device_id`, a `child_id` that is bou
 ```json
 {
   "body": {
+    "schema_version": 1,
     "policy_id": "0192…", "child_id": "0192…", "version": 42,
     "issued_at": "2026-10-27T09:00:00Z", "expires_at": "2026-11-03T09:00:00Z",
     "tz": "Asia/Ho_Chi_Minh",
@@ -605,6 +611,7 @@ The agent checks: valid signature, its own `device_id`, a `child_id` that is bou
 - The agent rejects it if: the signature is wrong, `kid` is not in the pinned key set, `version ≤ current_version` (anti-**rollback**), or `child_id` differs.
 - **One policy per child (T-084).** The policy belongs to one child and is the same signed document on every PC that child uses; quota, schedule, budgets, apps and domains are therefore set once per child profile. The agent keeps `version` and the rollback floor **per child** and rejects a policy whose `child_id` is not bound to this PC. The body format is unchanged (`schema_version` stays 1).
 - **The 7×48 schedule = 336 bits = 42 bytes** — small, compared with bit operations, only 56 characters in base64.
+- `schema_version` is currently **1**. The agent rejects unknown fields in `body`, so a new field needs a higher `schema_version` and an agent parser change first. Server and agent share one model (`ogk_core.protocol.messages.PolicyBody`). `GET /policy` returns the stored signature as is, with `ETag` `"v<version>"`.
 
 ## 7. Protocol flows (mandatory specification in the report)
 

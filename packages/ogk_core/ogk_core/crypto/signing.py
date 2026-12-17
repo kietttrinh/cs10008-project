@@ -3,16 +3,25 @@
 from __future__ import annotations
 
 import base64
-from typing import Any
+from typing import Any, Literal
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 from ogk_core.protocol.canonical import jcs
 from ogk_core.protocol.messages import SignedEnvelope
 
+RejectCode = Literal["unknown_kid", "bad_signature"]
+
 
 class SignatureRejected(Exception):
-    pass
+    """A signed envelope the caller must not trust. Branch on ``code``; the message equals the code.
+
+    Owner: SV-Server · Task: T-012
+    """
+
+    def __init__(self, code: RejectCode) -> None:
+        super().__init__(code)  # str(exc) stays the code: existing callers compare it
+        self.code: RejectCode = code
 
 
 def sign(sk: Ed25519PrivateKey, body: dict[str, Any], kid: str) -> SignedEnvelope:

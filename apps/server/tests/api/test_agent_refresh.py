@@ -1,6 +1,6 @@
 """POST /api/v1/token/refresh end to end: rotation, reuse (S7), one 401 for every failure (F4.5).
 
-Owner: SV-Server · Task: T-011
+Owner: SV-Server · Task: T-011, T-012
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import pytest
 from fastapi import FastAPI
 from ogk_core.protocol.messages import TokenPair
 from ogk_server.api.problems import PROBLEM_JSON
+from ogk_server.application.ports import DeviceRecord
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import AuditLog, Device
@@ -98,8 +99,21 @@ async def test_s7_refresh_reuse_over_http(db: Database, call: Call, issue_code: 
     assert reuse.ip == THIEF_IP  # the real client address, not the proxy's
 
 
+async def test_s7_refresh_reuse_evicts_the_device_from_the_status_cache(
+    app: FastAPI, call: Call, issue_code: Any, family: Family
+) -> None:
+    """T-012: the app's unit of work evicts on commit, so the revoke is not hidden by a cached status."""
+    first = await _paired(call, issue_code, family)
+    device = DeviceRecord(id=uuid.UUID(first["device_id"]), child_id=family.child_id, status="active")
+    cache = app.state.device_cache
+    cache.put(device, cache.epoch)  # as if the device had just sent a heartbeat
+    await _refresh(call, first["refresh_token"])
+    _assert_401(await _refresh(call, first["refresh_token"]))
+    assert cache.get(device.id) is None
+
+
 # The revoked device's still-valid access token is refused by current_device: tests/auth/test_deps.py
-# (no agent route uses current_device before T-012's heartbeat).
+# (and end to end through POST /heartbeat in tests/api/test_agent_heartbeat.py, T-012).
 
 
 # --- 401 / 422 -------------------------------------------------------------------------------
