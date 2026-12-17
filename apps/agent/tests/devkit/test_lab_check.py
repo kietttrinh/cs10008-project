@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import subprocess
 from collections.abc import Sequence
+from pathlib import Path
 
 import pytest
 from devkit import lab_check
@@ -18,12 +19,14 @@ from devkit.lab_check import (
     ARP_FIELDS,
     DNS_FIELDS,
     TCP_FIELDS,
+    WIRE_FIELDS,
     Check,
     Outcome,
     Record,
     RunResult,
     check_l1,
     check_l2,
+    check_l2dot,
     check_l3,
     check_l8,
     check_l9a,
@@ -35,6 +38,8 @@ from devkit.lab_check import (
     parse_arp,
     parse_dns,
     parse_tcp,
+    parse_wire,
+    read_resolver_log,
     render,
 )
 
@@ -1203,6 +1208,469 @@ def test_t056_l9b_control_may_hold_several_flows_if_one_completes() -> None:
     assert _l9b("", control).outcome is Outcome.PASS
 
 
+# --------------------------------------------------------------------------- L2dot
+
+RESOLVER_IP = "192.168.56.10"
+DOT_NAME = "t064-ab12.test"
+DOT_LOG = [f"QUERY dot {DOT_NAME} A"]
+
+
+def wire_row(
+    frame: int,
+    src: str,
+    dst: str,
+    *,
+    transport: str = "tcp",
+    sport: int = 51000,
+    dport: int = 853,
+    syn: int = 0,
+    ack: int = 0,
+    tls: str = "",
+    ext: str = "",
+    qname: str = "",
+    stream: int = 0,
+    length: int = 100,
+    cap: int | None = None,
+    icmp: str = "",
+    drops: int | str = "",
+    rec: str = "",
+) -> str:
+    """One row in `WIRE_FIELDS` order; an address with a colon goes into the IPv6 columns.
+
+    `icmp` is the ICMP type; the ports, flags and DNS cells then describe the packet QUOTED inside
+    the ICMP message, exactly as tshark prints them.
+    """
+    v6 = ":" in src
+    ports = (sport, dport) if transport == "tcp" else ("", "")
+    uports = (sport, dport) if transport == "udp" else ("", "")
+    flags = (syn, ack) if transport == "tcp" else ("", "")
+    return _row(
+        frame,
+        length,
+        length if cap is None else cap,
+        drops,
+        "" if v6 else src,
+        "" if v6 else dst,
+        src if v6 else "",
+        dst if v6 else "",
+        stream if transport == "tcp" else "",
+        *ports,
+        *uports,
+        *flags,
+        "" if v6 else icmp,
+        icmp if v6 else "",
+        tls,
+        ext,
+        rec,
+        qname,
+    )
+
+
+def _dot_flow(*, ext: str = "10,13", hello: bool = True, stream: int = 0, app: str = "both") -> list[str]:
+    """A good DoT connection: handshake, ClientHello, then application data in the `app` directions.
+
+    `app` is "both", "client", "server" or "none" (who sent TLS record type 23 after the hello).
+    """
+    rows = [
+        wire_row(1, CLIENT_IP, RESOLVER_IP, syn=1, stream=stream),
+        wire_row(2, RESOLVER_IP, CLIENT_IP, sport=853, dport=51000, syn=1, ack=1, stream=stream),
+        wire_row(3, CLIENT_IP, RESOLVER_IP, ack=1, stream=stream),
+    ]
+    if hello:
+        rows.append(wire_row(4, CLIENT_IP, RESOLVER_IP, ack=1, tls="1", ext=ext, rec="22", stream=stream))
+    rows.append(wire_row(5, RESOLVER_IP, CLIENT_IP, sport=853, dport=51000, ack=1, tls="2", rec="22", stream=stream))
+    if app in {"both", "client"}:
+        rows.append(wire_row(6, CLIENT_IP, RESOLVER_IP, ack=1, rec="23", stream=stream))
+    if app in {"both", "server"}:
+        rows.append(wire_row(7, RESOLVER_IP, CLIENT_IP, sport=853, dport=51000, ack=1, rec="23", stream=stream))
+    return rows
+
+
+def _l2dot(*rows: str, log: list[str] | None = None, name: str = DOT_NAME, ip: str = RESOLVER_IP) -> Check:
+    return check_l2dot(parse_wire(_text(*rows)), ip, name, DOT_LOG if log is None else log)
+
+
+def test_t064_l2dot_passes_on_handshake_hello_without_sni_and_a_dot_log_line() -> None:
+    verdict = _l2dot(*_dot_flow())
+    assert verdict.outcome is Outcome.PASS
+    assert verdict.name == "l2dot"
+    assert f"{RESOLVER_IP}:853" in verdict.detail
+
+
+@pytest.mark.parametrize("transport", ["udp", "tcp"])
+def test_t064_l2dot_fails_on_port_53_traffic_leaving_the_pc(transport: str) -> None:
+    leak = wire_row(9, CLIENT_IP, "8.8.8.8", transport=transport, sport=40000, dport=53)
+    verdict = _l2dot(*_dot_flow(), leak)
+    assert verdict.outcome is Outcome.FAIL
+    assert "port-53" in verdict.detail
+    assert "9" in verdict.detail
+
+
+def test_t064_l2dot_fails_on_ipv6_port_53_traffic() -> None:
+    leak = wire_row(9, "2001:db8::50", "2001:db8::1", transport="udp", sport=40000, dport=53)
+    verdict = _l2dot(*_dot_flow(), leak)
+    assert verdict.outcome is Outcome.FAIL
+    assert "port-53" in verdict.detail
+
+
+def test_t064_l2dot_a_reply_from_the_resolver_with_source_port_53_is_not_a_violation() -> None:
+    reply = wire_row(9, RESOLVER_IP, CLIENT_IP, transport="udp", sport=53, dport=40000)
+    assert _l2dot(*_dot_flow(), reply).outcome is Outcome.PASS
+
+
+def test_t064_l2dot_port_53_towards_the_resolver_itself_is_still_a_violation() -> None:
+    leak = wire_row(9, CLIENT_IP, RESOLVER_IP, transport="udp", sport=40000, dport=53)
+    assert _l2dot(*_dot_flow(), leak).outcome is Outcome.FAIL
+
+
+def test_t064_l2dot_port_53_traffic_on_loopback_is_ignored() -> None:
+    local = wire_row(9, "127.0.0.1", "127.0.0.1", transport="udp", sport=40000, dport=53)
+    assert _l2dot(*_dot_flow(), local).outcome is Outcome.PASS
+
+
+def test_t064_l2dot_fails_when_the_question_is_readable_off_the_pc() -> None:
+    # Not on port 53 (a tunnel or odd port), but the name itself is readable.
+    odd = wire_row(9, CLIENT_IP, RESOLVER_IP, transport="udp", sport=40000, dport=5353, qname=DOT_NAME)
+    verdict = _l2dot(*_dot_flow(), odd)
+    assert verdict.outcome is Outcome.FAIL
+    assert "readable" in verdict.detail
+    assert "9" in verdict.detail
+
+
+def test_t064_l2dot_a_readable_question_on_loopback_is_ignored() -> None:
+    local = wire_row(9, "127.0.0.1", "127.0.0.1", transport="udp", sport=40000, dport=5353, qname=DOT_NAME)
+    assert _l2dot(*_dot_flow(), local).outcome is Outcome.PASS
+
+
+def test_t064_l2dot_a_readable_question_for_another_name_does_not_fail_this_check() -> None:
+    other = wire_row(9, CLIENT_IP, RESOLVER_IP, transport="udp", sport=40000, dport=5353, qname="other.test")
+    assert _l2dot(*_dot_flow(), other).outcome is Outcome.PASS
+
+
+def test_t064_l2dot_fails_when_the_client_hello_carries_a_server_name_extension() -> None:
+    verdict = _l2dot(*_dot_flow(ext="0,10,13"))
+    assert verdict.outcome is Outcome.FAIL
+    assert "frame 4" in verdict.detail
+    assert "server_name" in verdict.detail
+
+
+def test_t064_l2dot_a_client_hello_with_other_extensions_only_passes() -> None:
+    assert _l2dot(*_dot_flow(ext="10,13,16,43")).outcome is Outcome.PASS
+    assert _l2dot(*_dot_flow(ext="")).outcome is Outcome.PASS
+
+
+def test_t064_l2dot_fails_when_the_resolver_log_shows_the_name_over_udp() -> None:
+    verdict = _l2dot(*_dot_flow(), log=[*DOT_LOG, f"QUERY udp {DOT_NAME} A"])
+    assert verdict.outcome is Outcome.FAIL
+    assert "UDP" in verdict.detail
+
+
+def test_t064_l2dot_a_udp_log_line_with_another_type_token_is_ignored() -> None:
+    assert _l2dot(*_dot_flow(), log=[*DOT_LOG, f"QUERY udp {DOT_NAME} HTTPS"]).outcome is Outcome.PASS
+
+
+def test_t064_l2dot_a_udp_log_line_for_another_name_is_not_a_failure() -> None:
+    assert _l2dot(*_dot_flow(), log=[*DOT_LOG, "QUERY udp other.test A"]).outcome is Outcome.PASS
+
+
+def test_t064_l2dot_a_failure_wins_over_a_missing_handshake() -> None:
+    leak = wire_row(9, CLIENT_IP, "8.8.8.8", transport="udp", sport=40000, dport=53)
+    assert _l2dot(leak).outcome is Outcome.FAIL
+    assert _l2dot(log=[f"QUERY udp {DOT_NAME} A"]).outcome is Outcome.FAIL
+
+
+def test_t064_l2dot_capture_started_late_without_the_syn_is_inconclusive() -> None:
+    verdict = _l2dot(*_dot_flow()[1:])
+    assert verdict.outcome is Outcome.INCONCLUSIVE
+    assert "handshake" in verdict.detail
+
+
+def test_t064_l2dot_handshake_without_a_client_hello_is_inconclusive() -> None:
+    verdict = _l2dot(*_dot_flow(hello=False))
+    assert verdict.outcome is Outcome.INCONCLUSIVE
+    assert "ClientHello" in verdict.detail
+
+
+def test_t064_l2dot_a_client_hello_to_another_server_does_not_count() -> None:
+    other = wire_row(4, CLIENT_IP, "192.168.56.99", ack=1, tls="1")
+    rows = [*_dot_flow(hello=False), other]
+    assert _l2dot(*rows).outcome is Outcome.INCONCLUSIVE
+
+
+@pytest.mark.parametrize(
+    "log",
+    [
+        [],
+        ["QUERY dot other.test A"],
+        ["QUERY dot x.test AAAA"],
+        [f"QUERY dot {DOT_NAME} AAAA"],
+        [f"QUERY dot {DOT_NAME} HTTPS"],
+        [f"QUERY dot {DOT_NAME}"],
+        [f"QUERY dot {DOT_NAME} A extra"],
+    ],
+)
+def test_t064_l2dot_a_log_without_the_dot_line_is_inconclusive(log: list[str]) -> None:
+    verdict = _l2dot(*_dot_flow(), log=log)
+    assert verdict.outcome is Outcome.INCONCLUSIVE
+    assert "resolver log" in verdict.detail
+
+
+def test_t064_l2dot_name_match_ignores_case_and_a_trailing_dot() -> None:
+    log = [f"QUERY dot {DOT_NAME.upper()}. A"]
+    assert _l2dot(*_dot_flow(), log=log).outcome is Outcome.PASS
+    assert _l2dot(*_dot_flow(), name=DOT_NAME.upper() + ".").outcome is Outcome.PASS
+
+
+def test_t064_l2dot_a_comma_list_in_the_source_address_takes_the_first_element() -> None:
+    rows = parse_wire(
+        _text(*_dot_flow(), wire_row(9, "192.168.1.50,10.0.0.1", "8.8.8.8", transport="udp", sport=1, dport=53))
+    )
+    assert rows[-1].src == "192.168.1.50"
+    assert check_l2dot(rows, RESOLVER_IP, DOT_NAME, DOT_LOG).outcome is Outcome.FAIL
+
+
+def test_t064_l2dot_a_udp_aaaa_log_line_is_also_a_failure() -> None:
+    assert _l2dot(*_dot_flow(), log=[*DOT_LOG, f"QUERY udp {DOT_NAME} AAAA"]).outcome is Outcome.FAIL
+
+
+def test_t064_l2dot_dropped_packets_are_inconclusive() -> None:
+    verdict = _l2dot(*_dot_flow(), wire_row(9, CLIENT_IP, "8.8.8.8", transport="udp", dport=5000, drops=3))
+    assert verdict.outcome is Outcome.INCONCLUSIVE
+    assert "dropped packet" in verdict.detail
+    assert "truncated" not in verdict.detail and "snaplen" not in verdict.detail
+
+
+def test_t064_l2dot_a_zero_or_blank_drop_count_is_fine() -> None:
+    assert (
+        _l2dot(*_dot_flow(), wire_row(9, CLIENT_IP, "8.8.8.8", transport="udp", dport=5000, drops=0)).outcome
+        is Outcome.PASS
+    )
+
+
+def test_t064_l2dot_a_leak_still_fails_when_packets_were_dropped() -> None:
+    leak = wire_row(9, CLIENT_IP, "8.8.8.8", transport="udp", sport=40000, dport=53, drops=2)
+    assert _l2dot(*_dot_flow(), leak).outcome is Outcome.FAIL
+
+
+@pytest.mark.parametrize("app", ["none", "client", "server"])
+def test_t064_l2dot_a_connection_without_application_data_both_ways_is_inconclusive(app: str) -> None:
+    verdict = _l2dot(*_dot_flow(app=app))
+    assert verdict.outcome is Outcome.INCONCLUSIVE
+    assert "no application data both ways" in verdict.detail
+
+
+def test_t064_l2dot_application_data_on_another_connection_does_not_count() -> None:
+    other = [
+        wire_row(20, CLIENT_IP, RESOLVER_IP, ack=1, rec="23", stream=1, sport=51001),
+        wire_row(21, RESOLVER_IP, CLIENT_IP, sport=853, dport=51001, ack=1, rec="23", stream=1),
+    ]
+    assert _l2dot(*_dot_flow(app="none"), *other).outcome is Outcome.INCONCLUSIVE
+
+
+def test_t064_l2dot_a_record_list_with_application_data_among_others_counts() -> None:
+    mixed = [
+        wire_row(6, CLIENT_IP, RESOLVER_IP, ack=1, rec="22,23"),
+        wire_row(7, RESOLVER_IP, CLIENT_IP, sport=853, dport=51000, ack=1, rec="23,23"),
+    ]
+    assert _l2dot(*_dot_flow(app="none"), *mixed).outcome is Outcome.PASS
+
+
+def test_t064_l2dot_truncated_frames_are_inconclusive() -> None:
+    cut = wire_row(9, CLIENT_IP, "8.8.8.8", transport="udp", sport=40000, dport=5000, length=200, cap=96)
+    verdict = _l2dot(*_dot_flow(), cut)
+    assert verdict.outcome is Outcome.INCONCLUSIVE
+    assert "cut 1 frame(s) short" in verdict.detail
+    assert "snaplen" in verdict.detail
+
+
+def test_t064_l2dot_a_leak_still_fails_when_frames_are_truncated() -> None:
+    leak = wire_row(9, CLIENT_IP, "8.8.8.8", transport="udp", sport=40000, dport=53, length=200, cap=96)
+    assert _l2dot(*_dot_flow(), leak).outcome is Outcome.FAIL
+
+
+def test_t064_l2dot_handshake_and_hello_on_different_connections_are_inconclusive() -> None:
+    handshake = _dot_flow(hello=False, stream=0)
+    hello = wire_row(8, CLIENT_IP, RESOLVER_IP, ack=1, tls="1", ext="10", rec="22", stream=1, sport=51001)
+    verdict = _l2dot(*handshake, hello)
+    assert verdict.outcome is Outcome.INCONCLUSIVE
+    assert "no single TCP connection" in verdict.detail
+
+
+def test_t064_l2dot_passes_when_one_of_several_connections_is_complete() -> None:
+    other = [
+        wire_row(20, CLIENT_IP, RESOLVER_IP, syn=1, stream=1, sport=51001),
+        wire_row(21, CLIENT_IP, RESOLVER_IP, ack=1, tls="1", ext="10", rec="22", stream=1, sport=51001),
+    ]
+    assert _l2dot(*other, *_dot_flow(stream=0)).outcome is Outcome.PASS
+
+
+def test_t064_l2dot_an_icmp_error_quoting_inbound_port_53_is_not_a_leak() -> None:
+    # The VM sends "port unreachable" (ICMP type 3). tshark fills the port and DNS cells from the
+    # QUOTED inbound UDP/53 packet, so a naive reader would think the VM sent to port 53.
+    quote = wire_row(
+        9, CLIENT_IP, "203.0.113.7", transport="udp", sport=40000, dport=53, icmp="3", qname=DOT_NAME, tls="1", ext="0"
+    )
+    assert _l2dot(*_dot_flow(), quote).outcome is Outcome.PASS
+    quote6 = wire_row(10, "2001:db8::50", "2001:db8::7", transport="udp", sport=1, dport=53, icmp="1")
+    assert _l2dot(*_dot_flow(), quote6).outcome is Outcome.PASS
+
+
+def test_t064_l2dot_matches_the_resolver_across_ipv6_spellings() -> None:
+    ip = "2001:0DB8:0:0:0:0:0:53"
+    client = "2001:db8::50"
+    flow = [
+        wire_row(1, client, "2001:db8::53", syn=1),
+        wire_row(2, "2001:db8::53", client, sport=853, dport=51000, syn=1, ack=1),
+        wire_row(3, client, "2001:db8::53", ack=1),
+        wire_row(4, client, "2001:db8::53", ack=1, tls="1", ext="10", rec="22"),
+        wire_row(5, client, "2001:db8::53", ack=1, rec="23"),
+        wire_row(6, "2001:db8::53", client, sport=853, dport=51000, ack=1, rec="23"),
+    ]
+    assert _l2dot(*flow, ip=ip).outcome is Outcome.PASS
+    reply = wire_row(9, "2001:db8::53", client, transport="udp", sport=53, dport=40000)
+    assert _l2dot(*flow, reply, ip=ip).outcome is Outcome.PASS
+    leak = wire_row(9, client, "2001:db8::99", transport="udp", sport=40000, dport=53)
+    assert _l2dot(*flow, leak, ip=ip).outcome is Outcome.FAIL
+
+
+def test_t064_l2dot_matches_a_scoped_link_local_resolver_address() -> None:
+    flow = [
+        wire_row(1, "fe80::50", "fe80::53", syn=1),
+        wire_row(2, "fe80::53", "fe80::50", sport=853, dport=51000, syn=1, ack=1),
+        wire_row(3, "fe80::50", "fe80::53", ack=1),
+        wire_row(4, "fe80::50", "fe80::53", ack=1, tls="1", ext="10", rec="22"),
+        wire_row(5, "fe80::50", "fe80::53", ack=1, rec="23"),
+        wire_row(6, "fe80::53", "fe80::50", sport=853, dport=51000, ack=1, rec="23"),
+    ]
+    assert _l2dot(*flow, ip="fe80::53%12").outcome is Outcome.PASS
+
+
+def test_t064_l2dot_a_missing_log_is_inconclusive_but_never_hides_a_packet_failure() -> None:
+    rows = parse_wire(_text(*_dot_flow()))
+    verdict = check_l2dot(rows, RESOLVER_IP, DOT_NAME, None, log_path="r.log")
+    assert verdict.outcome is Outcome.INCONCLUSIVE
+    assert "cannot read the resolver log r.log" in verdict.detail
+    leak = parse_wire(_text(*_dot_flow(), wire_row(9, CLIENT_IP, "8.8.8.8", transport="udp", sport=1, dport=53)))
+    assert check_l2dot(leak, RESOLVER_IP, DOT_NAME, None).outcome is Outcome.FAIL
+
+
+def test_t064_parse_wire_reads_fields_and_drops_bad_lines() -> None:
+    text = _text(
+        wire_row(7, CLIENT_IP, RESOLVER_IP, syn=1),
+        wire_row(8, "2001:db8::50", "2001:db8::1", transport="udp", sport=40000, dport=53, qname="a.test,b.test"),
+        _row("x", *[""] * (len(WIRE_FIELDS) - 1)),  # frame number is not an integer
+        "1\t2\t3",  # wrong cell count
+    )
+    first, second = parse_wire(text)
+    assert (first.frame, first.src, first.transport, first.sport, first.dport, first.syn) == (
+        7,
+        CLIENT_IP,
+        "tcp",
+        51000,
+        853,
+        True,
+    )
+    assert (second.src, second.dst, second.transport, second.dport) == ("2001:db8::50", "2001:db8::1", "udp", 53)
+    assert second.qnames == ("a.test", "b.test")
+    assert (first.stream, first.truncated, second.truncated) == (0, False, False)
+    assert (first.dropped, first.record_types) == (0, ())
+
+
+def test_t064_parse_wire_marks_a_frame_whose_captured_length_is_short() -> None:
+    cut, whole = parse_wire(
+        _text(wire_row(1, CLIENT_IP, RESOLVER_IP, length=300, cap=96), wire_row(2, CLIENT_IP, RESOLVER_IP))
+    )
+    assert cut.truncated and not whole.truncated
+
+
+def test_t064_parse_wire_blanks_the_quoted_fields_of_an_icmp_packet() -> None:
+    (row,) = parse_wire(
+        _text(
+            wire_row(
+                1, CLIENT_IP, "8.8.8.8", transport="udp", dport=53, icmp="3", qname="a.test", tls="1", ext="0", rec="23"
+            )
+        )
+    )
+    assert (row.transport, row.sport, row.dport, row.tls_types, row.ext_types, row.qnames, row.record_types) == (
+        "",
+        None,
+        None,
+        (),
+        (),
+        (),
+        (),
+    )
+
+
+def test_t064_parse_wire_reads_the_drop_count_and_tls_record_types() -> None:
+    (row,) = parse_wire(_text(wire_row(1, CLIENT_IP, RESOLVER_IP, drops=4, rec="22,23")))
+    assert (row.dropped, row.record_types) == (4, (22, 23))
+
+
+def test_t064_read_resolver_log_decodes_by_byte_order_mark(tmp_path: Path) -> None:
+    line = f"QUERY dot {DOT_NAME} A\r\n"
+    files = {
+        "le.log": b"\xff\xfe" + line.encode("utf-16-le"),
+        "be.log": b"\xfe\xff" + line.encode("utf-16-be"),
+        "bom8.log": b"\xef\xbb\xbf" + line.encode(),
+        "plain.log": line.encode(),
+    }
+    for name, data in files.items():
+        (tmp_path / name).write_bytes(data)
+        assert read_resolver_log(str(tmp_path / name)) == [line.strip()], name
+
+
+def test_t064_read_resolver_log_returns_none_when_unreadable(tmp_path: Path) -> None:
+    assert read_resolver_log(str(tmp_path / "missing.log")) is None
+
+
+def test_t064_main_l2dot_reads_a_utf16_log_and_returns_0(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    log = tmp_path / "resolver.log"
+    log.write_bytes(b"\xff\xfe" + f"QUERY dot {DOT_NAME} A\r\n".encode("utf-16-le"))
+    runner = _fake_runner({"cap": _text(*_dot_flow())})
+    argv = ["l2dot", "--capture", "cap", "--resolver-ip", RESOLVER_IP, "--name", DOT_NAME, "--resolver-log", str(log)]
+    assert main(argv, runner=runner) == 0
+    assert capsys.readouterr().out.startswith("PASS l2dot")
+
+
+def test_t064_main_l2dot_missing_log_file_is_inconclusive(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    runner = _fake_runner({"cap": _text(*_dot_flow())})
+    argv = ["l2dot", "--capture", "cap", "--resolver-ip", RESOLVER_IP, "--name", DOT_NAME]
+    argv += ["--resolver-log", str(tmp_path / "nope.log")]
+    assert main(argv, runner=runner) == 2
+    assert "cannot read the resolver log" in capsys.readouterr().out
+
+
+def test_t064_main_l2dot_a_missing_log_does_not_hide_a_leak(tmp_path: Path) -> None:
+    leak = wire_row(9, CLIENT_IP, "8.8.8.8", transport="udp", sport=40000, dport=53)
+    runner = _fake_runner({"cap": _text(*_dot_flow(), leak)})
+    argv = ["l2dot", "--capture", "cap", "--resolver-ip", RESOLVER_IP, "--name", DOT_NAME]
+    assert main([*argv, "--resolver-log", str(tmp_path / "nope.log")], runner=runner) == 1
+
+
+def test_t064_main_l2dot_runner_error_is_inconclusive(tmp_path: Path) -> None:
+    log = tmp_path / "resolver.log"
+    log.write_text(f"QUERY dot {DOT_NAME} A\n", encoding="utf-8")
+    argv = [
+        "l2dot",
+        "--capture",
+        "missing",
+        "--resolver-ip",
+        RESOLVER_IP,
+        "--name",
+        DOT_NAME,
+        "--resolver-log",
+        str(log),
+    ]
+    assert main(argv, runner=_fake_runner({})) == 2
+
+
+def test_t064_main_l2dot_requires_all_options() -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        main(["l2dot", "--capture", "cap"], runner=_fake_runner({}))
+    assert excinfo.value.code == 2
+
+
 # --------------------------------------------------------------------------- CLI
 
 
@@ -1212,7 +1680,7 @@ def _fake_runner(texts: dict[str, str]) -> lab_check.Runner:
     def _run(path: str, fields: Sequence[str]) -> RunResult:
         if path not in texts:
             return RunResult(error=f"no such file: {path}")
-        expected = {len(DNS_FIELDS): "dns", len(ARP_FIELDS): "arp", len(TCP_FIELDS): "tcp"}
+        expected = {len(DNS_FIELDS): "dns", len(ARP_FIELDS): "arp", len(TCP_FIELDS): "tcp", len(WIRE_FIELDS): "wire"}
         assert len(fields) in expected
         return RunResult(text=texts[path])
 
@@ -1359,6 +1827,12 @@ def test_t056_default_runner_uses_an_argument_list_without_a_shell(monkeypatch: 
     assert args[:3] == ["/usr/bin/tshark", "-r", "capture.pcapng"]
     assert "-T" in args
     assert "-n" in args  # no name resolution: the checker must never trigger DNS lookups
+    # Reassembly: a ClientHello or DNS message split over several segments is still seen whole.
+    assert [args[i + 1] for i, a in enumerate(args) if a == "-o"] == [
+        "tcp.desegment_tcp_streams:TRUE",
+        "tcp.reassemble_out_of_order:TRUE",
+        "tls.desegment_ssl_records:TRUE",
+    ]
     assert "separator=/t" in args
     assert "occurrence=a" in args
     assert [args[i + 1] for i, a in enumerate(args) if a == "-e"] == list(ARP_FIELDS)

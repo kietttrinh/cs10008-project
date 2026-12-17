@@ -39,10 +39,16 @@
 | Băm mã ghép đôi (`enroll_code`) | Ghép đôi máy mới với đúng trẻ, hoặc thêm một trẻ khác vào máy đã ghép đôi | SHA-256 (không lưu mã gốc) | Hiệu lực 10 phút, dùng 1 lần; xóa cùng trẻ | Không ai |
 | Yêu cầu đăng ký (`signup_request`: email đã mã hóa, HMAC của email, băm token, ngôn ngữ, thời điểm tạo, hết hạn, đã dùng) | Xác minh người đăng ký đọc được hộp thư của email đó trước khi tạo tài khoản, để không ai đăng ký được bằng email của người khác (T-085) | Email: AES-256-GCM, tra cứu bằng HMAC; token: chỉ lưu SHA-256 | Link hết hạn sau 15 phút, dùng một lần; email mã hóa bị xóa ngay khi link được dùng; dòng dữ liệu giữ 24 giờ kể từ lúc tạo (để đếm giới hạn 3 mail mỗi địa chỉ và 50 mail mỗi ngày), rồi xóa trong ngày kế tiếp cùng email mã hóa nếu link chưa dùng | Không ai |
 | Mã đặt lại mật khẩu (`password_reset`: băm token, thời điểm tạo, hết hạn, đã dùng) | Cho phụ huynh tự đặt lại mật khẩu qua link gửi email (T-085) | Chỉ lưu SHA-256 (link không được lưu ở server) | Link hết hạn sau 5 phút, dùng một lần; dòng dữ liệu giữ 24 giờ kể từ lúc tạo (để đếm giới hạn 20 mail/ngày), rồi xóa trong ngày kế tiếp | Không ai |
+| Lần cuối thấy thiết bị (`device.last_seen`) | Cảnh báo "máy im lặng N phút" | Không cần mã hóa (chỉ là thời điểm) | Ghi đè mỗi heartbeat; xóa cùng thiết bị | Phụ huynh |
+| Phiên bản policy máy đang chạy (`device.last_policy_version`) | Phát hiện máy kẹt ở policy cũ | Không cần mã hóa (một con số) | Ghi đè mỗi heartbeat; xóa cùng thiết bị | Phụ huynh |
+| Phiên bản agent (`device.agent_version`) | Hỗ trợ kỹ thuật: biết máy đang cài bản nào | Không cần mã hóa | Ghi đè mỗi heartbeat; xóa cùng thiết bị | Phụ huynh |
+| Cờ cảnh báo của heartbeat gần nhất (`device.last_flags`, ví dụ `clock_tamper`, `tray_unavailable`) | Báo phụ huynh khi đồng hồ máy bị chỉnh hoặc tray bị đóng | Chỉ là mã cố định, không chứa nội dung | Ghi đè mỗi heartbeat, không giữ lịch sử; xóa cùng thiết bị | Phụ huynh (cờ do chính máy của trẻ tạo ra) |
 | *(T-084)* Chủ sở hữu thiết bị (`device.parent_id`) | Máy thuộc về phụ huynh đã ghép đôi nó, nên xóa một trẻ không bao giờ xóa máy hay dữ liệu của anh/chị/em | Id tài khoản nội bộ | Đến khi gỡ thiết bị hoặc xóa tài khoản | Không hiển thị |
 | *(T-084)* Việc gỡ một trẻ khỏi máy đang chờ hoàn tất (`device_removal`: `device_id`, `child_id`, `created_at`, id của lệnh gửi gần nhất, `done_at`) | Bảo đảm máy xóa dữ liệu của trẻ trên máy sau khi gỡ liên kết hoặc xóa trẻ, kể cả khi máy đang offline, bằng một lệnh có chữ ký | Chỉ có id nội bộ | Đến khi máy báo đã dọn xong (dòng đã xong bị xóa ở lần chạy dọn dữ liệu hằng ngày), hoặc đến khi thiết bị bị thu hồi; ghép đôi lại cùng trẻ đó thì dòng đang chờ bị xóa ngay | Phụ huynh |
 | *(T-084)* Liên kết giữa thiết bị và trẻ (`device_profile`: `device_id`, `child_id`, `created_at`) | Nhiều trẻ có thể dùng chung một máy và một trẻ có thể dùng nhiều máy; kiểm tra sự kiện hoặc lệnh nêu đúng trẻ thật sự dùng máy đó. **Không chứa tên tài khoản Windows hay SID** | Chỉ có id nội bộ | Đến khi xóa trẻ, thiết bị hoặc liên kết | Phụ huynh |
 | *(T-084)* Trẻ được lệnh nhắm tới (`command.child_id`) | Lệnh khóa, thêm giờ hoặc xóa dữ liệu chỉ tác động lên một trẻ (là một phần của lệnh đã ký) | Id nội bộ | Như lệnh | Không hiển thị |
+
+Heartbeat (khoảng mỗi phút) còn gửi `state`, `used_today_sec`, `budget_used`, `outbox_len`, `mono_uptime_sec`, `wall_clock_skew_sec`: server chỉ kiểm tra rồi bỏ, **không lưu**. Thời gian dùng máy được tính từ sự kiện (§1). Khi cờ `clock_tamper` vừa bật, server ghi một dòng nhật ký kiểm toán `device.clock_tamper_detected` (không có độ lệch giờ, không có IP; §4).
 
 Cookie `ogk_lang` (`vi`/`en`, 1 năm) chỉ lưu lựa chọn ngôn ngữ ở trang đăng nhập; không dùng để theo dõi.
 
@@ -81,11 +87,11 @@ Khi phụ huynh đăng ký hoặc yêu cầu đặt lại mật khẩu (T-085), 
 | `old_value`, `new_value` | Biết luật thay đổi thế nào | 1 năm | Phụ huynh; trẻ |
 | `prev_hash`, `hash` | Phát hiện sửa/xóa nhật ký | 1 năm | Không hiển thị |
 
-Dòng `device.clock_tamper_detected` do hệ thống ghi khi máy của trẻ báo đồng hồ bị chỉnh: chỉ có mã thiết bị và thời điểm (không có độ lệch giờ, không có IP), tối đa 1 dòng/giờ/máy. Như mọi dòng nhật ký, nó được giữ 1 năm kể cả khi máy bị gỡ. Trẻ xem được dòng này cùng các thay đổi luật của mình (NT5).
+Dòng `device.clock_tamper_detected` do hệ thống ghi khi máy của trẻ báo đồng hồ bị chỉnh: chỉ có mã thiết bị và thời điểm (không có độ lệch giờ, không có IP), tối đa 1 dòng/giờ/máy. Như mọi dòng nhật ký, nó được giữ 1 năm kể cả khi máy bị gỡ. Trẻ được dự định xem dòng này cùng các thay đổi luật của mình (NT5); hiện chưa có màn hình tray hay trang nhật ký nào hiển thị nó, nên cho tới khi có task làm việc đó, trẻ chưa thấy được những gì được báo cáo.
 
 Dòng `policy.quota_updated` và `policy.schedule_updated` do phụ huynh sửa luật tạo ra (T-020): mỗi dòng chứa quota hoặc lưới lịch cũ và mới, id tài khoản và IP của phụ huynh, và số phiên bản mới. Như mọi dòng nhật ký, chúng được giữ 1 năm kể cả sau khi trẻ bị xóa, vì là bằng chứng ai đã đổi luật và khi nào (NT5). IP được giữ vì cùng lý do với cột `ip` ở trên: phát hiện một người lạ dùng tài khoản phụ huynh để đổi luật. Trẻ xem được các dòng này nhưng không thấy IP.
 
-Dòng `device.deprovisioned` do hệ thống ghi khi một máy không còn hồ sơ trẻ nào xác nhận đã dọn xong dữ liệu trên máy và server thu hồi máy đó (T-084 §3.10): chỉ có mã thiết bị và thời điểm (không có IP, không có dữ liệu sử dụng), mỗi máy một dòng. Như mọi dòng nhật ký, nó được giữ 1 năm kể cả khi máy bị gỡ; phụ huynh xem được.
+*(T-084, T-094)* Dòng `device.deprovisioned` sẽ do hệ thống ghi khi server thu hồi một máy **idle**, tức máy không còn hồ sơ trẻ nào mà mọi lệnh `deprovision` có chữ ký đều có kết quả `done`, hoặc máy đã idle 30 ngày (T-084 §3.10). Không heartbeat nào thu hồi máy. Dòng này chỉ có mã thiết bị và thời điểm (không có IP, không có dữ liệu sử dụng), mỗi máy một dòng. Như mọi dòng nhật ký, nó được giữ 1 năm kể cả khi máy bị gỡ; phụ huynh xem được.
 
 Với thao tác chạy qua CLI trên server, audit ghi `actor_role = system` và tên user Linux của người vận hành (`operator`), để biết ai chịu trách nhiệm (T-085). Không có tài khoản admin.
 
@@ -108,7 +114,9 @@ IPC `PolicyChanges` và góc nhìn của trẻ trên trang nhật ký kiểm to�
 | Refresh token và dấu băm khi đang xoay token (`secrets/refresh_token.bin`, `secrets/refresh_uncertain.bin` trên Windows, mã hóa bằng DPAPI) | Xác thực thiết bị và tránh dùng lại token khi chưa rõ kết quả xoay | Thay token khi xoay thành công. Xóa dấu băm khi biết kết quả an toàn; nếu kết quả chưa rõ thì giữ dấu băm. Access token chỉ nằm trong bộ nhớ. Được xóa khi gỡ cài đặt bằng bộ cài đặt dự kiến ở T-060 (script gỡ dịch vụ dùng khi phát triển hiện vẫn giữ lại thư mục dữ liệu). Lệnh `purge` giữ lại cả hai tệp vì chúng là thông tin xác thực của thiết bị chứ không phải dữ liệu của trẻ |
 | Cache SHA-256 file thực thi (`path, size, mtime, hash`) | Không băm lại file lớn | Đến khi gỡ cài đặt |
 | Cache DNS (RAM) | Tăng tốc | Theo TTL, mất khi tắt máy |
-| Log kỹ thuật (không chứa `subject`) | Gỡ lỗi | 5 file × 2 MB xoay vòng |
+| Log kỹ thuật (không chứa `subject`; chỉ có mã sự kiện cố định, ví dụ `dot_fallback`, `dot_pin_mismatch`, `dot_connected`; không bao giờ có tên truy vấn, địa chỉ resolver hay pin) | Gỡ lỗi | 5 file × 2 MB xoay vòng |
+| Cài đặt DNS-over-TLS tùy chọn trong `%ProgramData%\OGK\config.toml` (`dot_mode`, `dot_server` = địa chỉ IP của resolver, `dot_pin_sha256` = hash của khóa công khai của nó) | Mã hóa chặng tới resolver của gia đình và ghim khóa của nó (T-064); do phụ huynh hoặc quản trị viên đặt, tài khoản Standard không sửa được file (T-053); **không bao giờ gửi lên server** | Đến khi gỡ cài đặt; phụ huynh/quản trị viên xem được |
+| Bộ nhớ "không có DoT" (theo từng địa chỉ resolver) | Không thử lại resolver đã không trả lời DoT ở mọi truy vấn | 10 phút, chỉ trong RAM, mất khi khởi động lại |
 | Ngôn ngữ tray của trẻ (`%APPDATA%\OGK\prefs.json`) | Hiển thị đúng ngôn ngữ trẻ chọn; **không gửi lên server**, phụ huynh không ép được | Đến khi gỡ cài đặt |
 | Nhật ký thay đổi quy tắc, mỗi trẻ một tệp (`rule_changes\<child_id>.jsonl`): mã quy tắc, số liệu, tên miền và ứng dụng bị chặn, phán quyết theo danh mục và mức SafeSearch, tên hiển thị của phụ huynh, thời điểm phát hành policy và bản chụp quy tắc để so sánh (gồm mã băm file thực thi) | Trẻ xem được cha mẹ đã thay đổi quy tắc nào, kể cả khi mất mạng | Giữ tối đa 100 mục mới nhất cho mỗi trẻ. Lệnh `purge` giữ lại tệp vì tệp lưu quy tắc. Tray của một trẻ chỉ đọc tệp của trẻ đó. Xóa khi trẻ bị gỡ liên kết hoặc khi gỡ cài đặt |
 | Tin nhắn giữa tray và service qua kênh cục bộ (named pipe): trạng thái, thời gian còn lại, số giây đã dùng hôm nay theo từng chương trình, mã lý do, tên ứng dụng hoặc tên miền bị chặn, số giây không thao tác, tên file chương trình đang dùng, lời xin của trẻ | Hiển thị cho trẻ và đếm giờ đúng; **kênh này không gửi gì ra khỏi máy** | Chỉ trong bộ nhớ, kênh này không lưu |
@@ -116,6 +124,8 @@ IPC `PolicyChanges` và góc nhìn của trẻ trên trang nhật ký kiểm to�
 ## 6. Những gì OGK **KHÔNG BAO GIỜ** thu thập
 
 Tên tài khoản Windows (chỉ SID của tài khoản được giữ, trên máy, trong ánh xạ ở §5; cả hai không bao giờ rời khỏi máy) · URL đầy đủ · tiêu đề cửa sổ · nội dung tin nhắn/email/tài liệu · phím gõ · ảnh chụp màn hình · camera/micro · vị trí · danh bạ · lịch sử trình duyệt chi tiết · MAC/serial thiết bị thô · nội dung truy vấn tìm kiếm.
+
+Các câu hỏi DNS đi tới resolver mà mạng của gia đình dùng; DoT tùy chọn (§5) chỉ mã hóa chặng đó, resolver vẫn thấy các câu hỏi, và OGK không có resolver cài sẵn.
 
 ## 7. Quyền của phụ huynh và trẻ
 
