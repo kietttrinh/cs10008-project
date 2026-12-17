@@ -171,6 +171,115 @@ The suite only passes when the filter itself answers. A name that the upstream r
 
 Run it on the VM and paste the results before the PR leaves Draft. The scoring rules and the exit codes are covered offline by `apps/agent/tests/devkit/test_dns_suite.py` and `apps/agent/tests/service/test_dns_suite_integration.py` (the real `DnsGuard` over UDP with an in-memory upstream).
 
+### T-064 DNS-over-TLS to the upstream resolver (`dot_mode`)
+
+Goal: show on a real Windows machine that the agent's upstream queries leave inside TLS on TCP 853, that `strict` never falls back to port 53, and that the settings cannot be changed by a Standard account. Background and limits: `docs/specs/T-064.md` and `docs/en/03_NETWORK_ANALYSIS.md` §5.7.1. Use the disposable test VM and **elevated** PowerShell windows (Run as administrator) unless a step says otherwise.
+
+Prerequisites:
+- **The lab resolver runs on its own address, on an isolated network.** Run it on a second VM (or on the host through a host-only adapter) that has its own adapter address, reachable from the agent VM. A second VM with its own reachable adapter address is fine; another loopback address on the agent VM is NOT, because loopback traffic never appears on the adapter capture that steps 3 and 4 read. Both machines sit on a virtual network with **no route to the Internet** (host-only or internal switch, no NAT, no bridge), and the VM adapter's resolver list contains lab-owned addresses only, so no lookup that Windows makes in the background can reach a real third party. For steps 2 to 4 the lab address must **not** be in either DoH list: `doh-apply` reads `%ProgramData%\OGK\doh_endpoints.csv` first and then `data/doh_endpoints.csv`, and the T-052 rules block 443 and 853 to the listed addresses for every program; step 5 lists it on purpose. The address must be one of the resolvers of the VM's adapter. On the resolver machine open inbound **TCP 853** and **UDP 53** in its firewall. A third-party firewall that drops 853 makes the lab `INCONCLUSIVE`, not a pass.
+- **Only one VM? Run the lab resolver on the host that is on the same private network as the VM** (for example the laptop on the same Tailscale network). Use the host's own address on that network as `<ip>`, and read the captures of steps 3 and 4 on the VM adapter that carries that network (in Wireshark: the Tailscale interface, which shows the inner packets, so the DoT handshake and its encrypted records are visible). The host has no isolated switch, so the isolation rule above is only met through the adapter's resolver list: the VM adapter's list must contain the lab address and nothing else, and the lab resolver answers only `.test`, `.example` and `.invalid`. On macOS an ordinary user can bind TCP 853 and UDP 53 on the wildcard address, so start it with `--listen 0.0.0.0 --allow-wildcard` (it then answers on every interface of the host: run it only for the lab and stop it afterwards). On a host with a firewall, allow inbound TCP 853 and UDP 53 for the lab only. This variant was checked on macOS for the resolver alone (pinned DoT with the right key answers, a wrong key is refused before any DNS byte); the capture on the VM side has not been run yet.
+- The resolver machine has the repository and `uv sync --all-packages --python 3.12` (the tool needs `cryptography` and `dnslib`).
+- Wireshark on the VM, with the capture started **before** the first query of each step (a connection that is already open is not captured from its handshake).
+
+1. **Start the lab resolver** (Administrator PowerShell on the resolver machine, repository root). The zone file has one record per line, `name address`; only names under `.test`, `.example` or `.invalid` are accepted. Write one name per step below so every step uses a fresh name:
+
+   ```powershell
+   @"
+   one.lab.test 192.0.2.10
+   two.lab.test 192.0.2.11
+   three.lab.test 192.0.2.12
+   four.lab.test 192.0.2.13
+   five.lab.test 192.0.2.14
+   six.lab.test 192.0.2.15
+   "@ | Set-Content -Encoding ascii lab.zone
+   $env:Path = "$(Join-Path (Resolve-Path .venv).Path 'Scripts');$env:Path"
+   python apps/agent/devkit/dot_test_server.py --listen <ip> --zone-file lab.zone | Tee-Object -FilePath resolver.log
+   ```
+
+   Replace `<ip>` with the resolver's own address. The tool listens on TCP 853 and UDP 53 on that address, has no upstream resolver, and prints one line per start and per question (`Tee-Object` also saves them to `resolver.log` for the automated check of step 3; on a Linux or macOS host use `| tee resolver.log`):
+
+   ```text
+   PIN <64 hex characters>
+   DOT listening <ip>:853
+   UDP listening <ip>:53
+   QUERY dot one.lab.test A
+   ```
+
+   Copy the 64 hex characters of the `PIN` line: it is the SHA-256 of the server certificate's public key (SubjectPublicKeyInfo), the value for `dot_pin_sha256`. The certificate is self-signed and is made again at every start, so **the pin changes whenever the tool restarts**; use `--cert-file` and `--key-file` (a PEM pair) to keep one key across the restart in step 4. Without them the lab makes its own certificate and key at every start. To make a pair yourself (a shell with OpenSSL, for example Git Bash; in Git Bash set `MSYS_NO_PATHCONV=1` first):
+
+   ```sh
+   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -keyout lab.key -out lab.crt -days 30 -subj "/CN=lab-resolver.test"
+   openssl x509 -in lab.crt -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256
+   ```
+
+   The second command prints the pin of that certificate. This is also how a parent gets the pin of a real resolver, from the running server (use a shell with `</dev/null`, such as Git Bash, WSL or Linux):
+
+   ```sh
+   openssl s_client -connect <ip>:853 </dev/null | openssl x509 -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256
+   ```
+
+   The pin is the **lowercase hex** of SHA-256 over the DER SubjectPublicKeyInfo (take the 64 hex characters after `=`); it is not the base64 form of RFC 7469 that some tools print. Switches: `--no-dot` serves UDP only (a stopped TLS listener), `--no-udp` serves DoT only.
+
+2. **Make the lab address the VM's upstream and set the mode.** On the VM, point the adapter at the lab resolver (the agent takes its upstream list from the adapter's resolvers, T-031). Then create the demo data once and stop it, edit its `config.toml`, and start the demo again with `-Resume` so the file is kept:
+
+   ```powershell
+   Set-DnsClientServerAddress -InterfaceAlias "<adapter name>" -ServerAddresses "<ip>"
+   .\apps\agent\devkit\demo_run.ps1 -QuotaMinutes 30      # first run: creates the data folder; stop it with Ctrl+C
+   notepad "$env:LOCALAPPDATA\OGK-demo\OGK\config.toml"   # add the three lines below, keep child_id
+   .\apps\agent\devkit\demo_run.ps1 -QuotaMinutes 30 -Resume
+   ```
+
+   Strict example (`dot_server` must be one of the adapter's resolvers; one or two pins; `dot_server` and a pin are refused unless the mode is `strict`):
+
+   ```toml
+   dot_mode = "strict"
+   dot_server = "<ip>"
+   dot_pin_sha256 = ["<PIN from the server>"]
+   ```
+
+   For the `opportunistic` runs use only `dot_mode = "opportunistic"` (no `dot_server`, no pin). A bad value or a pin without `strict` makes the agent log `dot_config_invalid`; ordinary names then get `SERVFAIL`, while the NT6 names (OGK server, emergency domains) still resolve in clear text; it never silently falls back to clear text for an ordinary name. Query through the agent with `Resolve-DnsName <name> -Server 127.0.0.1 -DnsOnly` and look for the events with `Select-String dot_ "$env:LOCALAPPDATA\OGK-demo\OGK\logs\agent.log"`. After a change of `config.toml` or of the pin, stop the demo with Ctrl+C and start it again with `-Resume`.
+
+3. **Strict capture.** `resolver.log` must hold this run only: if the resolver already answered questions, restart it, and unless it runs with the `--cert-file`/`--key-file` pair (see the note above) put the new `PIN` it prints into `config.toml`, because a restart without the pair makes a new key. Put `dot_mode = "strict"` and the right pin in `config.toml` and stop the demo (Ctrl+C). Create the capture folder (`New-Item -ItemType Directory -Force "$env:TEMP\ogk-labs" | Out-Null`) and start the Wireshark capture on the VM adapter **with no capture filter** and full frames: a filtered or cut capture cannot prove that nothing went to port 53. Only then start the demo again with `-Resume` (the agent may open its DoT connection at once, and that handshake must be in the capture) and run `Resolve-DnsName one.lab.test -Server 127.0.0.1 -Type A -DnsOnly`. Expected: the answer `192.0.2.10`; the resolver prints `QUERY dot one.lab.test A`; the capture shows TCP 853 and a TLS handshake and no readable question. Read it with these display filters:
+   - Positive: `tls.handshake.type == 1 && tcp.dstport == 853` matches a ClientHello, and `tls.handshake.extension.type == 0` (the server_name extension, even an empty one) matches none of them: the agent sends no SNI.
+   - Port 53 from the agent: `(udp.dstport == 53 || tcp.dstport == 53) && !icmp && !icmpv6 && (ip.src == <vm ip> || ipv6.src == <vm ipv6>)` is empty (an ICMP error only quotes another packet's ports) (use the VM's own addresses, IPv4 **and** IPv6; the queries from `Resolve-DnsName` to `127.0.0.1` are loopback and are not part of this).
+   - No readable question: do not search for the string `one.lab.test`: a name is stored as length-prefixed labels (`3one3lab4test`), so the dotted string never appears in raw DNS bytes and "not found" would always be true. Use `dns.qry.name` and `frame contains "lab"` instead, and keep a **positive control**: the clear-text query for `three.lab.test` in step 4 must match `dns.qry.name == "three.lab.test"` and `frame contains "lab"`, which shows that these filters can see a clear question in your capture. In this step they match nothing (a stray `frame contains "lab"` hit inside an encrypted packet is a coincidence; check that `dns.qry.name` is empty).
+   - In TLS 1.3 the server certificate is encrypted, so the capture does not show the certificate or the pin; the agent log (`dot_connected`, or `dot_pin_mismatch` on a wrong pin) is the evidence for the pin check.
+
+4. **Stop only the TLS listener.** On the resolver machine stop the tool and start it again with `--no-dot` (UDP/53 keeps running; add `--cert-file`/`--key-file` earlier if the pin must stay the same). With `strict`, resolve `two.lab.test`: expected `SERVFAIL` (`DNS server failure`), and **no** UDP/53 or TCP/53 packet from the VM. Then set `dot_mode = "opportunistic"` (remove `dot_server` and the pin), restart the demo and resolve `three.lab.test`: expected the clear-text answer `192.0.2.12` (the resolver prints `QUERY udp three.lab.test A`) and **exactly one** `dot_fallback` line in the agent log. A second name inside the next 10 minutes goes straight to UDP without another `dot_fallback` or a new 853 attempt.
+
+5. **A listed upstream, with both firewall policies.** Stay on the isolated network and keep the lab-owned address from step 2 as the adapter's only resolver; no real public resolver address is used anywhere in this procedure. Make that address a "listed" one by writing a test list to `%ProgramData%\OGK\doh_endpoints.csv` (the provisioned list, which `doh-apply` reads before the checkout's `data/doh_endpoints.csv`; remove it again at the end):
+
+   ```
+   host,ip,note
+   lab-resolver.test,<lab ip>,lab-owned responder for T-064
+   ```
+
+   Step 4 left the resolver without its TLS listener: start it again without `--no-dot`, and unless it runs with the `--cert-file`/`--key-file` pair put the new `PIN` into `config.toml`. First show that DoT still works: with `strict` and the **correct** pin, step 3 gives the answer. Then apply the T-052 rules (`doh-apply`, see that section) and prove the block: `Test-NetConnection <lab ip> -Port 853` now reports `TcpTestSucceeded : False`. Expected: `strict` (with `dot_server` set to that address and the correct pin; a wrong pin would also give `SERVFAIL` and would prove nothing about the firewall) answers `SERVFAIL` for an ordinary name; the capture shows **no TCP 853 SYN** from the VM (a Windows outbound block rule fails the connection locally, before a packet leaves); `opportunistic` falls back to clear text and logs `dot_fallback`. On this build `doh-apply` also installs T-081's port-853 rules for every destination (T-081 P1 is merged), so the block seen here comes from those rules as well as from the listed-address rule; a listed-versus-unlisted comparison needs the family-upstream exemption that T-081 promises, which is not built yet. Undo with `doh-restore`, delete the test list, then `dns-restore`.
+
+6. **Standard account.** Sign in as a Standard (non-administrator) account and try to edit or replace `C:\ProgramData\OGK\config.toml` (the installed path that the T-053 ACL protects, not the demo copy under `%LOCALAPPDATA%`): expected access denied, so a child cannot switch DoT off or swap the pin. If the file or the ACL is not there yet on this build, record that as the result instead of a pass.
+
+T-081 note: T-081's hardening adds `OGK block DoT TCP 853` and `OGK block DoT UDP 853` for **all programs** and every non-loopback destination, with no exemption today (port 53 is blocked per listed program only: browsers, nslookup, curl, PowerShell). `python.exe` is not exempt by any rule. T-081's spec promises an exemption for the optional family DoT upstream, but it is not implemented yet, so DoT to `dot_server` works only once a follow-up change to T-081's rules adds it (planned: `strict` only, TCP 853 only); until then the hardening makes `strict` answer `SERVFAIL` for ordinary names and `opportunistic` always fall back. Run this lab **before** applying that hardening and record that in the result.
+
+**Automated check of step 3 (`lab_check.py l2dot`).** Save the step 3 capture (Wireshark: File → Save As) as `$env:TEMP\ogk-labs\l2dot.pcapng`. Stop the resolver with Ctrl+C so that `Tee-Object` closes `resolver.log`, and copy the file to the VM as `$env:TEMP\ogk-labs\resolver.log` (outside the repository) **before** step 4 starts the resolver again and overwrites it. Then run:
+
+```powershell
+uv run python apps/agent/devkit/lab_check.py l2dot --capture "$env:TEMP\ogk-labs\l2dot.pcapng" --resolver-ip <ip> --name one.lab.test --resolver-log "$env:TEMP\ogk-labs\resolver.log"
+```
+
+PASS needs one TCP connection to `<ip>:853` with a full handshake, a TLS ClientHello without a server_name (SNI) extension and encrypted application data both ways, no packet sent to port 53 over IPv4 or IPv6, no readable question for the name, no frame cut short or dropped, and the line `QUERY dot one.lab.test A` in the resolver log. A port-53 packet, a readable question, an SNI or a `QUERY udp` line for the name is FAIL, even when other evidence is missing. A capture that starts after the handshake, runs on the wrong adapter, cuts or drops frames, a connection closed before any data, or a log that is missing or lacks the `A` line, is `INCONCLUSIVE`, never a pass. The checker runs `tshark` with TCP and TLS reassembly forced on, so a ClientHello split over several segments is still read. Step 4 is still read by hand from the capture and the resolver's output.
+
+Known limits to report honestly: a home router rarely speaks DoT, so on most family networks `opportunistic` ends in the fallback and real value needs a DoT-capable resolver; `opportunistic` does not stop an active man-in-the-middle; DoT protects only the agent to resolver hop (the resolver still sees every question); `strict` with a roaming laptop gives `SERVFAIL` for ordinary names on another network while the NT6 names (OGK server, emergency domains) still resolve through the clear-text fallback, counted as `dot_nt6_fallback`. Also report: `strict` has no negative cache, so with port 853 silently dropped (not refused) every ordinary query waits up to 0.8 s, serialised behind a lock, before `SERVFAIL`, at or above the Windows stub's retry of about 1 s (step 4 with `--no-dot` gives an instant RST and never shows this); queries share one connection, so a slow resolver or a page load of about 100 queries over a resolver with a WAN-sized RTT can exceed the 4.0 s queueing budget: a query that only waited then gets `SERVFAIL` (`dot_busy`) in both modes and is never sent in clear text (a burst costs availability, not privacy); pipelining (RFC 7766 §6.2.1.1) is the remedy and is out of scope.
+
+Revert after the lab (on the agent VM, elevated):
+
+```powershell
+Set-DnsClientServerAddress -InterfaceAlias "<adapter name>" -ResetServerAddresses
+Remove-Item "$env:ProgramData\OGK\doh_endpoints.csv" -ErrorAction SilentlyContinue   # the test list of step 5
+.\.venv\Scripts\python.exe -I -m ogk_agent.service dns-restore
+```
+
+Also run `doh-restore` if step 5 is not finished, and stop the lab resolver. Never run this lab on the child's PC or on any family PC: it changes the machine's DNS settings and firewall rules.
+
 ### T-010 policy core
 
 1. From the repository folder in PowerShell, prepare the venv and check that it can load the policy time zone.
@@ -520,6 +629,52 @@ Use the VM's local console (not Remote Desktop: the pipe accepts only the consol
 
 Paste back: the test results, the stand-in output and the codes found in `agent.log`. Do not paste account names or session numbers.
 
+### T-090 TodayReport and the per-program ledger
+
+Run these steps at the VM's local console from the repository root. Use a fresh test data folder so earlier use does not affect the totals.
+
+1. Run the unit and wiring tests.
+
+   ```powershell
+   .\.venv\Scripts\python.exe -m pytest packages/ogk_core/tests apps/agent/tests/modules apps/agent/tests/ipc apps/agent/tests/devkit/test_tray_stub.py apps/agent/tests/service/test_connected_wiring.py -q
+   ```
+
+2. Follow T-015 step 2 to copy `game.exe` and start the agent in elevated PowerShell without `--dev-tray`. Use `OGK-t090` in the test data folder name. When signing the policy, give yourself enough quota for the restarts (for example, 15 minutes) and omit `--block-app` so the meter can count time spent using the program.
+
+3. In a normal PowerShell in the child's console session, run the stand-in.
+
+   ```powershell
+   .\.venv\Scripts\python.exe apps\agent\devkit\tray_stub.py --ask-today
+   ```
+
+   Expect `received=today items=<n> seconds=<sum>` immediately after `received=status`. Run `& "$env:PUBLIC\game.exe" -n 60 127.0.0.1` and keep using the PC for about a minute. The stand-in asks again every 30 seconds. Expect the sum of the items' seconds to grow and match the agent's `used_sec` for the same sample. Read the used time from the service's status file in elevated PowerShell. The pipe status and the status file have their own refresh times, so compare samples taken at the same point in the test.
+
+   ```powershell
+   (Get-Content -Raw "$data\status.json" | ConvertFrom-Json).used_sec
+   ```
+
+4. Stop the stand-in with Ctrl+C and start it again with `--ask-today` on the same day. Expect the first report to include the earlier seconds.
+
+5. Stop the agent cleanly with Ctrl+C and restart it with the same `$data`. The stand-in reconnects. Expect the ledger to survive because the agent saves it in `state.json`. Check the file's access rules in elevated PowerShell.
+
+   ```powershell
+   icacls "$data\state.json"
+   ```
+
+   Expect only SYSTEM and Administrators to have read access. If another account or group has read access, record the ACL check as failed without pasting names. Inherited access is a known residual risk until T-060/T-053 harden the data folder.
+
+6. Use the connected-agent setup under **T-014 / T-045 / T-053 connected agent** with a fresh test folder. Start the stand-in with `--ask-today` and build up some usage before the quota expires. Stop the stand-in, wait at least 30 seconds for counting to stop and the agent to save, then take the first sample. At the dev server's `/docs`, send `{"kind":"purge"}` to `POST /dev/commands` with the test admin token and check for `done` in `GET /dev/acks`. Compare the following fields before and after the signed purge. Expect `HasProgramLedger` to change from `True` to `False` and `UsedSeconds` to stay the same. A later tray report can still show aggregate time from the retained counters.
+
+   ```powershell
+   $saved = Get-Content -Raw "$data\state.json" | ConvertFrom-Json
+   [pscustomobject]@{
+       HasProgramLedger = "usage_by_subject" -in $saved.PSObject.Properties.Name
+       UsedSeconds = $saved.used_today_sec
+   }
+   ```
+
+Paste back the test results, the `received=status` and `received=today` lines, the sample used seconds, the ACL pass/fail result, and the purge result. Omit account names, session numbers and program names.
+
 ### Scripted demo scenarios
 
 When testing over Remote Desktop, you can run `demo_run.ps1` in one window and let `apps/agent/devkit/demo_auto.py` drive the verification checks in a second window without manual typing or watching a stopwatch by hand. Every status sample and the final `NAME | PASS/FAIL | detail` table are printed to the console and appended to `%LOCALAPPDATA%\OGK-demo\OGK\auto_report.txt`.
@@ -600,6 +755,48 @@ The local rule-change log lives at `%LOCALAPPDATA%\OGK-demo\OGK\rule_changes.jso
    ```powershell
    icacls "$env:ProgramData\OGK"
    ```
+
+### T-014 / T-045 / T-053 connected agent
+
+Use a disposable Windows VM and the local console. From the repository root in elevated PowerShell, prepare a fresh data folder. The access rules protect machine-scope DPAPI secrets and give the service and administrators access to the folder.
+
+```powershell
+$py = ".\.venv\Scripts\python.exe"
+$env:PYTHONPATH = (Resolve-Path "apps\agent").Path
+$env:ProgramData = Join-Path $env:LOCALAPPDATA "OGK-connected-test"
+$data = Join-Path $env:ProgramData "OGK"
+$secrets = Join-Path $data "secrets"
+$ca = Join-Path $env:ProgramData "ca"
+$state = Join-Path $env:ProgramData "server.json"
+New-Item -ItemType Directory -Path $data -Force | Out-Null
+icacls $data /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F'
+icacls $data /setowner '*S-1-5-32-544'
+New-Item -ItemType Directory -Path $secrets | Out-Null
+icacls $secrets /setowner '*S-1-5-32-544'
+& $py -m devkit.make_dev_ca --out $ca
+& $py -m devkit.provision --data-dir $data --state $state --server-url https://127.0.0.1:8443 `
+    --ca-file "$ca\ca.pem" --pin-file "$ca\pin.txt"
+& $py -m devkit.dev_server --state $state --cert "$ca\server.pem" --key "$ca\server.key"
+```
+
+In a second elevated PowerShell at the repository root, use the same data folder and run the agent with its named pipe. In a third PowerShell on the same desktop, run the stand-in and look for `connected` and `received=status`.
+
+```powershell
+# Agent window
+$env:ProgramData = Join-Path $env:LOCALAPPDATA "OGK-connected-test"
+.\.venv\Scripts\python.exe -m ogk_agent.service debug
+
+# Tray window
+.\.venv\Scripts\python.exe apps\agent\devkit\tray_stub.py
+```
+
+Use the server's `/docs` at `https://127.0.0.1:8443/docs` with the test CA trusted by the test client. Send the console's admin token in `X-Dev-Token`. Publish a policy through `POST /dev/policy` with the provisioned child ID. The dev server signs it. Then send `{"kind":"add_minutes","minutes":15}` and `{"kind":"lock"}` to `POST /dev/commands`. Check `GET /dev/acks` for one `done` per command. With the tray closed, an enforcement command should report `gate_closed`. Trigger a blocked app while the tray is connected and check `GET /dev/events/count` after the next sync.
+
+Check that `$data\secrets\refresh_token.bin` exists and a Standard account cannot read it. With the agent stopped, change the configured SPKI pin to a different valid test pin and restart. Expect `tls_pin_mismatch` and no authenticated WebSocket upgrade or HTTP request at the server. Restore the pin, stop the agent and tray with Ctrl+C, and run the DNS restore command from the agent window.
+
+```powershell
+.\.venv\Scripts\python.exe -m ogk_agent.service dns-restore
+```
 
 ## 5. Known traps
 

@@ -3,14 +3,15 @@
 Pure functions, no I/O. Only codes and parameters cross the pipe: the tray turns them into
 Vietnamese or English text itself.
 
-Owner: SV-Client · Task: T-015
+Owner: SV-Client · Task: T-015, T-090
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Literal
 
+from ogk_core.domain.today_usage import UsageRow
 from ogk_core.protocol import ipc
 
 from ogk_agent.service.bus_messages import ChildRequested, ForegroundReported, LockShown, UserInput
@@ -91,3 +92,14 @@ def status_update(snapshot: Mapping[str, object]) -> ipc.StatusUpdate:
             "policy_version": snapshot["policy_version"],
         }
     )
+
+
+def today_report(rows: Sequence[UsageRow]) -> ipc.TodayReport:
+    """Validate the meter's rows and reject reports that cannot travel in one frame."""
+    report = ipc.TodayReport(
+        items=[ipc.TodayItem(subject=row.subject, category=row.category, seconds=row.seconds) for row in rows]
+    )
+    # The four-byte length header does not count toward the body limit.
+    if len(ipc.frame(report)) - 4 > ipc.MAX_FRAME:
+        raise ValueError("IPC message too large")
+    return report

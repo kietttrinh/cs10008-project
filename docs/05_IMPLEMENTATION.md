@@ -211,27 +211,38 @@ Chạy: `uv run uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000 --proxy
 
 ```python
 class PublishPolicy:
-    """Application service: 1 transaction = tăng version + ký + audit + tạo nudge."""
+    """Application service: 1 transaction = kiểm tra version + ký + lưu + audit; nudge chạy sau commit."""
 
-    def __init__(self, uow: UnitOfWork, signer: PolicySigner, hub: CommandHub, clock: Clock): ...
+    def __init__(self, uow: UnitOfWork, signer: PolicySigner, nudger: PolicyNudger, clock: Clock): ...
 
-    async def __call__(self, actor: Actor, child_id: UUID, change: PolicyChange, ip: str) -> SignedPolicy:
+    async def __call__(
+        self, actor: Actor, child_id: UUID, edit: PolicyEdit, base_version: int, ip: str | None
+    ) -> PublishResult:
+        if actor.role != "parent":
+            raise NotFound  # chỉ phụ huynh đặt luật (NT4)
         async with self.uow as u:
-            child = await u.children.get_owned(child_id, actor)  # chống IDOR
-            old = await u.policies.latest(child.id)
-            body = old.apply(change).bump_version(
-                issued_at=self.clock.now(), expires_in=timedelta(days=7), set_by=actor.display
-            )
-            signed = self.signer.sign(body)
-            await u.policies.add(signed)
-            await u.audit.append(
-                actor, ip, "policy.update", target=str(child.id), old=old.diff_view(), new=body.diff_view()
-            )
+            child = await u.children.get_owned(child_id, actor)  # chống IDOR, trước khi lộ bất kỳ version nào
+            latest = await u.policies.latest(child.id, actor)
+            current = latest.version if latest else 0
+            unchanged = latest is not None and same_settings(latest.body, edit)
+            if base_version > current or (base_version < current and not unchanged):
+                raise PolicyConflict(current)  # 409: có người lưu trước
+            if unchanged:  # form gửi lại, hoặc retry sau khi mất 200
+                return PublishResult(current, changed=False)
+            body = next_body(base, edit, policy_id=uuid4(), version=current + 1, issued_at=now, display=actor.display)
+            new = NewPolicy(id=..., version=current + 1, body=body, signature=self.signer.sign(body), kid=self.signer.kid, ...)
+            await u.policies.add(child, new)  # UNIQUE(child_id, version): chốt chặn cuối
+            for action, old, changed in audit_changes(latest_body, body):  # mỗi nhóm thay đổi một dòng
+                await u.audit.append(actor, ip, action, f"child:{child.id}", old, changed)
             await u.commit()
-        for d in await self.uow.devices.of_child(child.id):
-            await self.hub.nudge(d.id, "refresh_policy")  # WS, không chờ
-        return signed
+        await self._nudge(child.id, new.version)  # sau commit; tối đa 1 giây, lỗi chỉ ghi log, không ném
+        return PublishResult(new.version, changed=True)
 ```
+
+- `base_version` là version trang dashboard đang giữ (`GetScheduleSettings` trả về dưới tên `policy_version`; 0 nếu trẻ chưa có policy). Version cũ là conflict, trừ khi nội dung gửi lên đúng bằng bản đang áp dụng.
+- `next_body` sao chép body mới nhất, chỉ thay quota và hai lưới, đóng dấu `set_by` và thời gian, rồi kiểm tra kết quả bằng `PolicyBody` strict của chính agent **trước khi** ký. Mọi thứ task này không sửa được giữ nguyên.
+- Với cơ sở dữ liệu không có `BEGIN IMMEDIATE` (PostgreSQL), thua cuộc đua sẽ ra `VersionTaken` từ `policies.add`; use case đổi nó thành cùng `PolicyConflict`.
+- **Gia hạn (F4.7).** Policy đã ký hết hạn sau 7 ngày kể từ lúc phát hành, nên một gia đình không bao giờ sửa luật sẽ có mọi máy báo `policy_expired` từ ngày 8. `RenewPolicies` (chạy mỗi giờ bởi `workers/policy_renewal.py`, khởi động trong lifespan của server; `OGK_POLICY_RENEWAL_SEC`, 0 là tắt) lấy mọi trẻ có policy mới nhất hết hạn trong vòng 3 ngày và lưu `version + 1` với **cùng luật**: `renewed_body` chỉ đổi `policy_id`, `version`, `issued_at` và `expires_at`, nên `set_by` và `created_by` vẫn là của phụ huynh và không có gì được ghi audit như một thay đổi luật. Đó là một version mới, không bao giờ ký lại, nên ngưỡng chống rollback của agent vẫn đúng. Việc chạy theo từng trẻ, máy có online hay không không quan trọng: máy từng offline thấy `latest_policy_version` cao hơn ở heartbeat kế tiếp. Mỗi trẻ một transaction; phụ huynh lưu trước thì thắng (`VersionTaken` → bỏ qua); một trẻ hỏng được ghi log theo id và không chặn các trẻ còn lại. Nếu việc nền chết 7 ngày thì mọi policy đều hết hạn.
 
 ### 3.3 Ingest sự kiện idempotent
 
@@ -261,7 +272,7 @@ async def append(self, actor, ip, action, target, old, new):
     self.s.add(AuditRow(**row, prev_hash=prev, hash=h))
 ```
 
-`verify_chain()` duyệt từ đầu, tính lại — dùng trong test và nút "Kiểm tra toàn vẹn nhật ký" trên dashboard admin.
+`verify_chain()` duyệt từ đầu, tính lại — dùng trong test và lệnh CLI `ogk_admin verify-audit` của bên vận hành (T-085, T-047).
 
 ### 3.5 Retention 90 ngày
 
@@ -536,7 +547,11 @@ trong lô mà máy chủ xác nhận là `accepted` hoặc `duplicate`.
 `SyncApi` giới hạn kích thước phản hồi. `TokenStore` chỉ giữ access token trong bộ nhớ. Các yêu cầu
 cùng gặp 401 với một access token dùng chung một lần làm mới. Refresh token mới được lưu qua
 `SecretStore` trước khi dùng access token mới. Nếu lần gửi lại vẫn gặp 401, client báo
-`sync_unauthorized` và chờ theo cơ chế backoff.
+`sync_unauthorized` và chờ theo cơ chế backoff. Nếu chính kho bí mật bị lỗi (`SecretStoreError`, ví dụ tệp
+token sao chép từ máy khác mà DPAPI không giải mã được, hoặc thư mục secrets không đọc hay ghi được), client
+báo `sync_secret_unavailable`, đây là lỗi cục bộ chứ không phải lỗi mạng, và dùng cùng cơ chế backoff nên lỗi
+thoáng qua sẽ tự hết ở lần thử sau. Token không giải mã được cần một thông tin xác thực mới (ghép đôi lại
+thiết bị, khi bộ cài đặt T-060 đã có); lỗi thư mục cần khôi phục thư mục và quyền truy cập của nó.
 
 ### 4.8 CommandChannel — WebSocket
 

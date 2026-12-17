@@ -1,6 +1,6 @@
-"""Shared server fixtures: a migrated-schema SQLite file per test and a family seeder.
+"""Shared server fixtures: a migrated-schema SQLite file per test, a family seeder, a policy row.
 
-Owner: SV-Server · Task: T-011
+Owner: SV-Server · Task: T-011, T-012
 """
 
 from __future__ import annotations
@@ -10,13 +10,14 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import SCHEMA_REVISION, Database
-from ogk_server.infra.models import Base, Child, Device, Parent
+from ogk_server.infra.models import Base, Child, Device, Parent, Policy
 from sqlalchemy import text
 
 
@@ -85,3 +86,38 @@ def seed(db: Database) -> Seed:
             return Family(parent.id, child.id, device.id)
 
     return _seed
+
+
+POLICY_ISSUED = datetime(2026, 12, 8, 9, 0, tzinfo=UTC)
+AddPolicy = Callable[..., Awaitable[None]]
+
+
+@pytest.fixture
+def add_policy(db: Database) -> AddPolicy:
+    """``await add_policy(child_id, version)`` → one ``policy`` row, until T-020 publishes real ones.
+
+    ``body``, ``signature`` and ``kid`` default to placeholders: enough for version lookups.
+    """
+
+    async def _add(
+        child_id: uuid.UUID,
+        version: int,
+        body: dict[str, Any] | None = None,
+        signature: bytes | None = None,
+        kid: str = "srv-2026-12",
+    ) -> None:
+        async with db.sessions() as session, session.begin():
+            session.add(
+                Policy(
+                    child_id=child_id,
+                    version=version,
+                    body=body if body is not None else {"version": version},
+                    signature=signature if signature is not None else bytes([version % 256]) * 64,
+                    kid=kid,
+                    issued_at=POLICY_ISSUED,
+                    expires_at=POLICY_ISSUED + timedelta(days=7),
+                    created_by=uuid.uuid4(),
+                )
+            )
+
+    return _add

@@ -22,12 +22,14 @@ from ogk_agent.service.sync_tls import PinMismatch, make_client, make_tls_contex
 
 @asynccontextmanager
 async def tls_peer(
-    bundle: DevCaBundle, monkeypatch: pytest.MonkeyPatch, *, loopback: bool
+    bundle: DevCaBundle, monkeypatch: pytest.MonkeyPatch, *, loopback: bool, prefer_http2: bool = False
 ) -> AsyncIterator[tuple[int, asyncio.Future[bytes]]]:
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     # In TLS 1.2 the server completes its handshake before the client checks the pin.
     context.maximum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(bundle.server_pem, bundle.server_key)
+    if prefer_http2:
+        context.set_alpn_protocols(["h2", "http/1.1"])
     received = asyncio.get_running_loop().create_future()
 
     async def receive(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -72,7 +74,18 @@ async def socket_pair(
         assert (host, port) == ("127.0.0.1", 443)
         return AnyIOStream(await SocketStream.from_socket(local))
 
+    create_connection = loop.create_connection
+
+    async def connect_websocket(
+        factory: Callable[[], asyncio.BaseProtocol], host: str | None = None, port: int | None = None, **options: Any
+    ) -> tuple[asyncio.BaseTransport, asyncio.BaseProtocol]:
+        if host is None:
+            return await create_connection(factory, **options)
+        assert (host, port) == ("127.0.0.1", 443)
+        return await create_connection(factory, sock=local, **options)
+
     monkeypatch.setattr(AnyIOBackend, "connect_tcp", connect_tcp)
+    monkeypatch.setattr(loop, "create_connection", connect_websocket)
     try:
         yield
     finally:
@@ -135,3 +148,62 @@ def test_f5_blocking_tls_cannot_defer_the_pin_check(tmp_path: Path) -> None:
     local, peer = socket.socketpair()
     with local, peer, pytest.raises(ValueError, match="tls_handshake_required"):
         context.wrap_socket(local, server_hostname="localhost", do_handshake_on_connect=False)
+
+
+@pytest.mark.parametrize("loopback", [True, False], ids=["loopback", "socketpair"])
+async def test_wrong_websocket_pin_sends_no_application_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, loopback: bool
+) -> None:
+    from ogk_agent.modules.command_channel import websocket_connect
+    from ogk_agent.service.connected_wiring import command_url, make_transport
+
+    bundle = generate_dev_ca(tmp_path / "server")
+    wrong = generate_dev_ca(tmp_path / "wrong")
+    async with tls_peer(bundle, monkeypatch, loopback=loopback) as (port, received):
+        config = AgentConfig(server_url=f"https://127.0.0.1:{port}", ca_file=str(bundle.ca_pem), spki_pins=[wrong.pin])
+        client, context = make_transport(config, "1.0")
+        async with client:
+            with pytest.raises(PinMismatch, match="tls_pin_mismatch"):
+                async with websocket_connect(
+                    command_url(config), ssl_context=context, headers={"Authorization": "Bearer test"}
+                ):
+                    pytest.fail("a mismatched leaf pin allowed the WebSocket to open")
+        assert await asyncio.wait_for(received, 5) == b""
+
+
+async def test_plain_websocket_requires_explicit_loopback_development() -> None:
+    from ogk_agent.service.config import ConfigError
+    from ogk_agent.service.connected_wiring import command_url
+
+    assert command_url(AgentConfig(server_url="http://[::1]:8443", allow_insecure_dev=True)) == (
+        "ws://[::1]:8443/api/v1/ws/agent"
+    )
+    with pytest.raises(ConfigError):
+        command_url(AgentConfig(server_url="http://127.0.0.1"))
+    with pytest.raises(ConfigError):
+        command_url(AgentConfig(server_url="http://example.test", allow_insecure_dev=True))
+
+
+async def test_http_client_may_use_http2_while_the_websocket_context_stays_http11(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ogk_agent.service.connected_wiring import make_transport
+
+    bundle = generate_dev_ca(tmp_path / "server")
+    async with tls_peer(bundle, monkeypatch, loopback=True, prefer_http2=True) as (port, received):
+        config = AgentConfig(server_url=f"https://127.0.0.1:{port}", ca_file=str(bundle.ca_pem), spki_pins=[bundle.pin])
+        client, context = make_transport(config, "1.0")
+        assert context is not None
+        async with client:
+            task = asyncio.create_task(client.post("heartbeat"))
+            try:
+                # The HTTP client multiplexes over HTTP/2 when the server offers it.
+                assert (await asyncio.wait_for(received, 5)).startswith(b"PRI * HTTP/2.0")
+            finally:
+                await asyncio.gather(task, return_exceptions=True)
+        # The WebSocket context asks for HTTP/1.1 only, because an upgrade does not exist in HTTP/2.
+        _reader, writer = await asyncio.open_connection("127.0.0.1", port, ssl=context, server_hostname="127.0.0.1")
+        try:
+            assert writer.get_extra_info("ssl_object").selected_alpn_protocol() == "http/1.1"
+        finally:
+            writer.close()

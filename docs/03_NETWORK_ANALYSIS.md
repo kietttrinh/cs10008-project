@@ -98,11 +98,15 @@ Request/response có dòng khởi đầu, header, body `[2-26]`…`[2-30]`. OGK 
 | **304 Not Modified** | `GET /policy` với `If-None-Match` trùng | Giữ policy cache, không tải lại |
 | 401 | Access token hết hạn | Gọi `/token/refresh` rồi thử lại 1 lần |
 | 401 `invalid_refresh` | Refresh token lạ / hết hạn / bị dùng lại (S7) / thiết bị đã bị thu hồi | **Không** thử lại: thiết bị phải ghép đôi lại |
+| 403 `device_mismatch` | Heartbeat có `device_id` khác thiết bị trong token | Lỗi lập trình ở agent: ghi log, không gửi lại cùng nội dung |
 | 404 | Không sở hữu tài nguyên (thay vì 403) | — (chống dò ID) |
 | 404 / 409 / 410 (ghép đôi) | Mã không tồn tại / đã dùng / hết hạn (`enroll_code_not_found` / `enroll_code_used` / `enroll_code_expired`) | Hiện thông báo cho phụ huynh |
+| 404 `no_policy` | `GET /policy` khi trẻ chưa có policy | Không xảy ra nếu agent làm theo heartbeat (`latest_policy_version: 0` thì không tải) |
+| 401 `not_authenticated` | API phụ huynh khi không có phiên hợp lệ (mọi route phụ huynh cho tới T-050) | Dashboard: chuyển tới trang đăng nhập |
+| 409 `policy_conflict` (+ `current_version`) | `PUT /children/{cid}/policy` có `base_version` không phải mới nhất và nội dung khác bản đang áp dụng: tab khác đã lưu trước | Dashboard: tải lại cài đặt (retry sau khi mất 200 không phải conflict: nhận 200 `changed:false`) |
 | 413 | Lô sự kiện quá lớn | Chia đôi lô |
 | 422 | Sai lược đồ (trường lạ) | Ghi log lỗi, bỏ sự kiện hỏng |
-| 429 | Vượt rate limit (`/enroll`: 5/phút/IP) | Tôn trọng header `Retry-After` (+ jitter); request bị 429 không tiêu mã/token |
+| 429 | Vượt rate limit (`/enroll`: 5/phút/IP; heartbeat: 12/phút/thiết bị, burst 6; `GET /policy`: 6/phút/thiết bị, burst 3; API phụ huynh: 60/phút/IP, tính trước khi xác thực) | Tôn trọng header `Retry-After` (+ jitter); request bị 429 không tiêu mã/token, và không làm cạn bucket. *Hiện chỉ phía gọi `/enroll` làm vậy; sync client biến mọi 429 khác thành `sync_offline` và dùng backoff riêng (khoảng 1, 2, 4 s). Tôn trọng `Retry-After` ở `GET /policy` và heartbeat là việc tiếp theo của SV-Client (T-014).* |
 | 5xx | Lỗi server (OGK trả problem+json `internal_error`; 502/504 của Caddy thì body không phải JSON) | Backoff lũy thừa + jitter, giữ outbox |
 
 ### 3.3 Conditional GET cho chính sách
@@ -118,7 +122,7 @@ HTTP/2 304
 etag: "0192aaa1-0000-7000-8000-00000000a001:v41"
 ```
 
-`ETag` mang id của trẻ vì một máy có thể giữ policy của nhiều trẻ (T-084): `"v5"` trần của một trẻ không bao giờ được khớp với phiên bản 5 của trẻ khác.
+`ETag` mang id của trẻ khi request có `?child_id=`, vì một máy có thể giữ policy của nhiều trẻ (T-084): `"v5"` trần của một trẻ không bao giờ được khớp với phiên bản 5 của trẻ khác. Agent có một hồ sơ vẫn gọi `GET /policy` không kèm `child_id` và gửi `If-None-Match: "v41"`; server trả đúng dạng đó (`etag: "v41"`) nên 304 vẫn khớp (xem spec T-012, quyết định Q6). Hai dạng không bao giờ khớp nhau. Server kiểm tra trẻ có được gắn với máy **trước** khi so `If-None-Match`: trẻ không được gắn luôn nhận 404 (`no_policy`), kể cả khi `If-None-Match` là `*` hay khớp, nên 304 không lộ phiên bản của trẻ khác.
 
 Kết hợp với `policy_version` trong heartbeat, agent gần như **không bao giờ tải policy thừa** (policy ~2–8 KB).
 
@@ -334,10 +338,11 @@ DnsGuard tự phân giải đích (không hard-code IP vì có thể thay đổi
 | Mối đe dọa | Tầng | Biện pháp của DnsGuard |
 |-----------|------|----------------------|
 | Giả mạo/đầu độc phản hồi (đoán ID 16 bit + cổng) | 7/4 | **ID ngẫu nhiên** (`secrets.randbits(16)`) + **cổng nguồn ngẫu nhiên** cho mỗi truy vấn upstream; kiểm tra question trong phản hồi khớp truy vấn |
-| Rò rỉ truy vấn của trẻ trên đường truyền (Confidentiality) | 7 | Tùy chọn **DoT 853** tới resolver tin cậy do gia đình chọn (vd resolver của router); ngoại lệ tường lửa cho resolver này chưa làm (T-082), nên sau `doh-apply` nó cũng bị chặn |
+| Rò rỉ truy vấn của trẻ trên đường truyền (Confidentiality) | 7 | **DoT 853** đã được hiện thực thành cài đặt cục bộ `dot_mode` (mặc định `off`, `opportunistic`, `strict`) kèm pin SPKI; chỉ đi tới các địa chỉ resolver mà proxy vốn đã dùng làm upstream. Mỗi chế độ bảo vệ gì và giới hạn của nó: §5.7.1 |
+| Qua DoT, biện pháp "cổng nguồn ngẫu nhiên" không còn | 4 | Một kết nối TCP chỉ có một cổng nguồn, nên khả năng chống giả mạo đến từ **TLS** (và các kiểm tra phản hồi: ID, question), không đến từ việc ngẫu nhiên hóa cổng |
 | DDoS vào DNS `[2-83]` | — | Proxy chỉ nghe loopback, không mở ra LAN → không thành open resolver/khuếch đại |
 | Trẻ tự đổi DNS | 3 | Tài khoản Standard không đổi được cấu hình adapter |
-| DNS hard-code trong app (vd `8.8.8.8`) | 3/4 | Firewall chặn UDP/TCP 853 ra ngoài cho mọi chương trình, và UDP/TCP 53 chỉ cho **các trình duyệt và công cụ đã liệt kê** (chặn cổng 53 cho mọi chương trình trừ agent thì chưa làm) |
+| DNS hard-code trong app (vd `8.8.8.8`) | 3/4 | Firewall chặn UDP/TCP 53 và 853 ra ngoài cho **mọi chương trình trừ** `ogk-service.exe` (mục tiêu thiết kế; theo T-081 hiện đã hiện thực, 853 bị chặn cho mọi chương trình và chưa có ngoại lệ, còn cổng 53 chỉ bị chặn cho các chương trình trong danh sách, xem §5.7.1) |
 | **DoH** (DNS trong HTTPS 443 — không thể phân biệt bằng cổng) | 7 | (1) canary `use-application-dns.net` → NXDOMAIN (Firefox tự tắt DoH); (2) registry policy Chrome/Edge `DnsOverHttpsMode=off`, Firefox `DNSOverHTTPS.Enabled=false`; (3) chặn qua DNS các miền endpoint DoH đã biết (`dns.google`, `cloudflare-dns.com`, `dns.quad9.net`…); (4) firewall chặn IP của các endpoint này ở 443 |
 | IPv6 bỏ qua lọc (DNS nhận qua RA/RDNSS, DHCPv6) | 3 | Đặt DNS IPv6 của mọi adapter = `::1`; DnsGuard nghe `[::1]:53`; chặn trả `::` cho AAAA |
 | "Smart multi-homed name resolution" của Windows hỏi song song mọi adapter | 7 | Đặt DNS loopback trên **tất cả** adapter; bật policy `DisableSmartNameResolution` |
@@ -361,6 +366,41 @@ Các phép thử được chạy trên máy thử nghiệm Windows 10 vào ngày
 | Adapter mạng ảo (virtual adapter) | Adapter mới được `DnsConfigModule` trỏ về loopback (`127.0.0.1` / `::1`) trong vòng 30 s; cờ thông báo tray `virtual_adapter` chưa xây dựng (P2) | **Chưa đo** |
 | Tài khoản Admin, Safe Mode, live USB, mạng khác, truy cập IP trực tiếp / tự chạy resolver, Tor, ECH | Ngoài phạm vi của ứng dụng đồng hành chạy ở user-space trên tài khoản trẻ em Standard không dùng driver nhân hay giải mã TLS (mục cấm 2 và 4) | **Không bị chặn** (ngoài phạm vi; trên tài khoản Standard, việc đổi DNS của adapter và các lệnh `sc query`/`stop`/`config`/`delete` lên service phát triển đều bị từ chối với lỗi "Access is denied") |
 
+### 5.7.1 DNS-over-TLS tới resolver upstream (T-064)
+
+DoT (RFC 7858) gói truy vấn DNS upstream của proxy trong TLS trên cổng TCP 853. Nó chỉ bảo vệ **chặng agent → resolver**: bản thân resolver vẫn thấy mọi câu hỏi. Cài đặt nằm trong `config.toml` cục bộ (`dot_mode`, `dot_server`, `dot_pin_sha256`), nên không đổi policy đã ký và không đổi giao thức với server. DoT chỉ che phần chữ của câu hỏi DNS. IP đích, SNI của các kết nối TLS của chính trẻ, thời điểm, lượng dữ liệu và việc có một phiên DoT tới resolver vẫn nhìn thấy được. `strict` và cài đặt DoT không hợp lệ có thể cắt **toàn bộ** DNS thông thường của trẻ (xem các giới hạn bên dưới); cả hai là lựa chọn tự nguyện do phụ huynh hoặc quản trị viên đặt trong `config.toml`, không bao giờ là mặc định.
+
+| Chế độ | Bảo vệ gì | Khi lỗi | Kẻ tấn công vẫn làm được gì |
+|---|---|---|---|
+| `off` (mặc định) | không thêm gì; vẫn UDP/53 như hiện nay (TCP/53 khi `TC=1`) | — | đọc và giả mạo truy vấn upstream trên đường truyền |
+| `opportunistic` | các câu hỏi trước **kẻ quan sát thụ động** (thử DoT trước, theo từng địa chỉ) | quay về UDP/53 tới cùng địa chỉ, nhớ "không có DoT" trong 10 phút, đếm `dot_fallback` | không xác thực resolver: chặn cổng 853 là ép được truy vấn dạng rõ (hạ cấp), và kẻ man-in-the-middle chủ động có thể kết thúc TLS bằng chứng chỉ bất kỳ rồi giả mạo câu trả lời |
+| `strict` | câu hỏi và câu trả lời trước **kẻ tấn công chủ động**, nhưng chỉ với một resolver (`dot_server`) mà phụ huynh đã ghim khóa qua kênh tin cậy (SHA-256 của SPKI, một hoặc hai pin để đổi khóa được); pin được kiểm tra **trước byte DNS đầu tiên** | `SERVFAIL` với tên thông thường; **không bao giờ dùng cổng 53** | không đọc hay giả mạo được lưu lượng tới resolver đã ghim; vẫn chặn được nó (khi đó tên của trẻ bị lỗi: đây là từ chối dịch vụ, không phải rò rỉ) |
+
+Tên NT6 trong `strict` (server OGK và các miền khẩn cấp) thử DoT đã ghim trước và, khi DoT lỗi **bất kỳ kiểu nào** (vắng mặt, không tới được, lỗi bắt tay, lệch pin), quay về dạng rõ qua danh sách upstream hiện tại; việc quay về này được đếm bằng `dot_nt6_fallback`. Lý do: (a) lệch pin là dấu hiệu bình thường của việc di chuyển mạng (hai mạng nhà đều có thể dùng router `192.168.1.1` với khóa khác nhau) và trẻ không được mất đường tới server hay truy cập khẩn cấp; (b) danh sách chỉ gồm host của server OGK, các miền khẩn cấp và cổng trường nếu bản cài đặt cung cấp danh sách riêng của nó, nên truy vấn dạng rõ không để lộ tên thông thường nào của trẻ; tuy vậy nó vẫn cho người quan sát trên đường truyền biết rằng gia đình này dùng OGK, ở host server nào, và cổng trường nào, vào thời điểm đó, dù không có kết nối nào theo sau, nên đây là một chi phí được nêu rõ chứ không phải "không lộ gì"; (c) câu trả lời dạng rõ bị giả mạo không thể mạo danh server, vì kết nối của chính agent tới server được thiết kế để xác thực bằng khóa server đã ghim (T-053). Liên kết agent-server đã ghim đó là một **phụ thuộc, chưa phải bảo vệ đã được kiểm chứng**: client đồng bộ chưa được hiện thực trong bản checkout này, nên lý do (c) chỉ đúng khi T-053 và client đã có và đã được kiểm thử. Tên thông thường không bao giờ đi đường này. "Resolver của chính gia đình" là một **quy tắc triển khai** (phụ huynh trỏ máy tới resolver do mình kiểm soát và ghim nó); mã chỉ bảo đảm DoT đi tới các địa chỉ đã có trong danh sách upstream (T-031), không bao giờ tới resolver công cộng cài sẵn.
+
+Chi phí của DoT (RFC 7766, 8310, 8467):
+
+| Tầng | Hạng mục | Chi phí |
+|---|---|---|
+| 7 | Thông điệp DNS | giữ nguyên thông điệp, thêm tiền tố độ dài 2 byte (RFC 7766) |
+| 7 | Padding | padding EDNS(0) cho truy vấn tới bội số của 128 byte (RFC 8467): độ dài chính xác của tên chỉ được che **trong một nhóm 128 byte**; các truy vấn cùng nhóm có cùng kích thước, các truy vấn khác nhóm vẫn khác kích thước, nên kích thước không trở nên không phân biệt được. Phần này chỉ áp dụng cho **truy vấn**: câu trả lời lặp lại câu hỏi, còn padding cho câu trả lời (RFC 8467 §4.1, khối 468 byte) là việc của resolver (server lab không padding), nên người quan sát đọc kích thước record vẫn ước lượng được độ dài tên từ các câu trả lời |
+| 6/5 | TLS record | mỗi record có header 5 byte và tag AEAD 16 byte; TLS 1.3 thêm 1 byte loại nội dung bên trong, TLS 1.2 AES-GCM thêm nonce tường minh 8 byte; vài chục byte cho mỗi thông điệp |
+| 4 | Kết nối mới (đường đã đo) | mỗi kết nối mới chạy bắt tay TLS đầy đủ (không dùng lại phiên): 1 RTT TCP `[3-104]`, rồi một RTT TLS `[2-56]` trước byte DNS đầu tiên; không gửi dữ liệu 0-RTT |
+| 4 | Tùy chọn của giao thức (không phải đường đã đo) | bắt tay đầy đủ TLS 1.2 cần 2 RTT TLS, còn nối lại phiên rút gọn của TLS 1.2 giảm xuống 1; nối lại phiên PSK của TLS 1.3 không dùng 0-RTT vẫn tốn 1 RTT (chỉ tiết kiệm việc truyền chứng chỉ và chữ ký); dữ liệu sớm 0-RTT có thể gửi truy vấn ngay ở lượt bay đầu nhưng không được bật |
+| 4 | Kết nối bền vững | một kết nối cho mỗi địa chỉ, mỗi lúc một truy vấn; mỗi truy vấn sau tốn 1 RTT; kết nối rảnh được đóng trong khoảng **30 s đến 37,5 s** sau lần dùng cuối (quy tắc của ứng dụng, không phải TCP keep-alive: tác vụ dọn dẹp thức dậy mỗi idle/4 = 7,5 s; đóng kết nối `[3-106]`). Server lab ngắt client rảnh ở giây 30 trước, bằng cách hủy kết nối (không có `close_notify`), nên bản bắt gói thấy FIN/RST của server và truy vấn kế tiếp kết nối lại qua một lần thử lại do kết nối cũ, không dùng cổng 53 |
+| 4 | Truy vấn đầu sau khi rảnh | phải trả chi phí thiết lập; với resolver trong LAN khoảng 1 ms mỗi RTT |
+
+Tương tác với firewall và các giới hạn:
+- `doh-apply` (T-052) chỉ chặn TCP/UDP 443 và 853 tới các địa chỉ có trong `doh_endpoints` (trước hết là `%ProgramData%\OGK\doh_endpoints.csv` đã cung cấp, sau đó `data/doh_endpoints.csv`), cho mọi chương trình.
+- Phần tăng cường của T-081 thêm các quy tắc `OGK block DoT TCP 853` và `OGK block DoT UDP 853` cho **mọi chương trình** và mọi đích không phải loopback, hiện **không có ngoại lệ nào**; cổng 53 chỉ bị chặn theo từng chương trình trong danh sách (trình duyệt, nslookup, curl, PowerShell). `python.exe` không được miễn bởi quy tắc nào. Spec của T-081 hứa một ngoại lệ cho upstream DoT tùy chọn của gia đình, nhưng nó chưa được hiện thực.
+- **Phụ thuộc và quy tắc thứ tự merge:** DoT tới `dot_server` đã cấu hình chỉ hoạt động khi quy tắc 853 của T-081 miễn cho địa chỉ đó, nên cần một thay đổi tiếp theo trên quy tắc của T-081 để miễn địa chỉ đó (đã quyết định: chỉ chế độ `strict`, chỉ TCP 853, UDP 853 vẫn bị chặn). Cho đến lúc đó, bật phần tăng cường của T-081 làm `strict` trả `SERVFAIL` cho tên thông thường và `opportunistic` luôn quay về dạng rõ; về sau `opportunistic` vẫn ở trạng thái quay về dạng rõ vì không có một `dot_server` cụ thể để miễn. Mọi chương trình trên máy đều tới được địa chỉ được miễn, nên đó phải là resolver mà gia đình tin là có lọc.
+- Nếu resolver của gia đình nằm trong các địa chỉ của `doh_endpoints` (ví dụ `8.8.8.8` nhận từ DHCP), DoT tới nó bị T-052 chặn: `strict` lỗi (`SERVFAIL`) còn `opportunistic` quay về dạng rõ (`dot_fallback`).
+- `strict` không có cache âm: khi cổng 853 bị chặn kiểu blackhole, mỗi truy vấn thông thường chờ kết nối tới 0,8 s (xếp hàng sau khóa) rồi mới `SERVFAIL`, bằng hoặc hơn lần thử lại khoảng 1 s của stub resolver Windows. Kết nối bị từ chối (RST tức thì, như trong lab với `--no-dot`) không bao giờ cho thấy điều này.
+- Chặn đầu hàng (head-of-line blocking): các truy vấn dùng chung một kết nối và được trả lời lần lượt. Resolver chậm, hoặc một lần tải trang khoảng 100 truy vấn tới resolver có RTT cỡ WAN, có thể vượt ngân sách chờ hàng đợi (4,0 s); truy vấn chỉ chờ mà chưa hề lên đường truyền khi đó nhận `SERVFAIL` (`dot_busy`) ở cả hai chế độ và không bao giờ bị gửi dạng rõ, nên đợt tải cao làm giảm tính sẵn sàng chứ không làm lộ riêng tư; lần thử lại của bộ phân giải Windows thường thành công khi hàng đợi vơi. Pipelining nhiều truy vấn trên một kết nối (RFC 7766 §6.2.1.1) là cách khắc phục và nằm ngoài phạm vi.
+- Giới hạn khi di chuyển của `strict`: ở mạng khác (không có `dot_server` trong danh sách upstream, hoặc khóa khác sau cùng một địa chỉ) tên thông thường nhận `SERVFAIL` cho tới khi phụ huynh đổi cài đặt; nếu máy hay di chuyển, hãy dùng `opportunistic` hoặc `off`.
+
+Thiết kế đầy đủ, tiêu chí nghiệm thu và kế hoạch kiểm thử: `docs/specs/T-064.md`.
+
 ### 5.7b Khi DnsGuard chết thì sao?
 
 Windows trỏ DNS về 127.0.0.1 mà không có ai nghe → mọi truy vấn lỗi → mất Internet (fail-closed). Supervisor khởi động lại module trong < 5 s; SCM khởi động lại cả service nếu tiến trình chết. Khi **gỡ cài đặt**, installer khôi phục DNS cũ (DHCP) — nếu không làm, máy sẽ "mất mạng" sau gỡ: lỗi kinh điển của các phần mềm lọc DNS.
@@ -375,7 +415,7 @@ domain_query  subject=vnexpress.net  ts=09:00  duration_sec=1260  (= số phút 
 
 `duration_sec` ở đây là *ước lượng thời gian hoạt động* (số khoảng 1 phút có truy vấn) — ghi rõ ý nghĩa trong `PRIVACY.md`. Giảm hàng nghìn sự kiện/ngày xuống vài chục.
 
-**Trên máy dùng chung cho nhiều trẻ (T-084, đề xuất).** DNS chạy ở tầng 7 qua loopback, nên proxy chỉ thấy một câu hỏi chứ không thấy người dùng Windows, và `Dnscache` (svchost) lưu cache câu trả lời cho cả máy. Vì vậy OGK áp dụng quy tắc của **hồ sơ đang dùng console** cho các truy vấn mới (một snapshot bất biến được hoán đổi, kèm xóa cache của proxy và xả cache resolver của Windows, mỗi khi đổi hồ sơ hoặc đổi quy tắc) và chỉ ghi `domain_query` khi có một trẻ đã được ánh xạ đang dùng máy, phiên không bị khóa, cổng tray đang mở và có input trong 300 s gần nhất; truy vấn ngược, `SRV`/`TXT`, `*.arpa`, `*.local`, tên một nhãn, tên thuộc NT6 và tên đã bị chặn không được ghi. Khi tài khoản của phụ huynh (hoặc một danh tính chưa xác định được) đang dùng console, truy vấn được chuyển tiếp không lọc và không ghi. Các giới hạn chúng tôi nêu rõ: khi không có driver callout trong kernel thì `domain_query` chỉ là **xấp xỉ** (một dịch vụ hoặc chương trình do người dùng khác để chạy có thể bị gán cho trẻ đang dùng máy); việc xả cache không xóa cache riêng của trình duyệt hay một kết nối HTTP/2 hoặc QUIC đang mở; cấu hình firewall toàn máy và DoH của trình duyệt vẫn áp dụng cho tài khoản của phụ huynh. Việc gán theo từng tiến trình (ETW, `GetExtendedUdpTable`) và DNS theo từng người dùng (WFP `ALE_USER_ID`, NRPT) đã được đánh giá và bị loại: spec `docs/specs/T-084.md` D2.
+**Trên máy dùng chung cho nhiều trẻ (T-084).** DNS chạy ở tầng 7 qua loopback, nên proxy chỉ thấy một câu hỏi chứ không thấy người dùng Windows, và `Dnscache` (svchost) lưu cache câu trả lời cho cả máy. Vì vậy OGK áp dụng quy tắc của **hồ sơ đang dùng console** cho các truy vấn mới (một snapshot bất biến được hoán đổi, kèm xóa cache của proxy và xả cache resolver của Windows, mỗi khi đổi hồ sơ hoặc đổi quy tắc) và chỉ ghi `domain_query` khi có một trẻ đã được ánh xạ đang dùng máy, phiên không bị khóa, cổng tray đang mở và có input trong 300 s gần nhất; truy vấn ngược, `SRV`/`TXT`, `*.arpa`, `*.local`, tên một nhãn, tên thuộc NT6 và tên đã bị chặn không được ghi. Khi tài khoản của phụ huynh (hoặc một danh tính chưa xác định được) đang dùng console, truy vấn được chuyển tiếp không lọc và không ghi. Các giới hạn chúng tôi nêu rõ: khi không có driver callout trong kernel thì `domain_query` chỉ là **xấp xỉ** (một dịch vụ hoặc chương trình do người dùng khác để chạy có thể bị gán cho trẻ đang dùng máy); việc xả cache không xóa cache riêng của trình duyệt hay một kết nối HTTP/2 hoặc QUIC đang mở; cấu hình firewall toàn máy và DoH của trình duyệt vẫn áp dụng cho tài khoản của phụ huynh. Việc gán theo từng tiến trình (ETW, `GetExtendedUdpTable`) và DNS theo từng người dùng (WFP `ALE_USER_ID`, NRPT) đã được đánh giá và bị loại: spec `docs/specs/T-084.md` D2.
 
 ## 6. Bảo mật kênh — TLS 1.3 và certificate pinning
 
@@ -618,24 +658,30 @@ sequenceDiagram
 
 ### 10.2 Ngân sách chính sách (≤ 60 s)
 
-1. Phụ huynh lưu → server đẩy WS `refresh_policy` (nudge) → agent `GET /policy` ngay → **thường < 1 s**.
-2. Dự phòng khi WS đứt: heartbeat với chu kỳ **55 s ± 5 s** (danh nghĩa "60 s" nhưng luôn ≤ 60) → độ trễ tệ nhất ≤ 60 s + 1 RTT.
+1. Phụ huynh lưu (`PUT /api/v1/children/{cid}/policy`: 1 RTT trên kết nối đang mở của dashboard; server ghi version + 1, ký và audit trong một transaction SQLite, khoảng 1 ms cộng thời gian commit). Sau commit server đẩy WS `refresh_policy` (nudge, T-044) → agent `GET /policy` ngay → **thường < 1 s**. *Tới khi có T-044, nudge không làm gì (`NoPolicyNudge`): mục 2 là đường duy nhất.*
+2. Dự phòng khi WS đứt (và đến khi có T-044 thì luôn đứt): agent gửi heartbeat mỗi **10 s** (`SyncClient`: nhịp nhanh khi kênh lệnh đứt) → thời gian chờ trung bình ≈ 5 s, tệ nhất ≈ 10 s + 1,5 RTT + thời gian truyền. Khi WS sống mà nudge bị mất thì nhịp là 50–60 s (hoặc `next_heartbeat_sec` của server, 10–300 s), nên chờ trung bình ≈ 28 s và tệ nhất ≈ 60 s + 1,5 RTT + thời gian truyền. Thời gian truyền: policy điển hình 7 KB nằm gọn trong cửa sổ khởi đầu (IW10, `[3-119]`…`[3-122]`) và chỉ thêm dưới 1 ms truyền; mức trần 20 000 domain (≈ 1,7 MB) cần khoảng 7 RTT của slow start cộng 1,3 s ở 10 Mbps, tức ≈ 12 s sau nhịp 10 s (≈ 62 s sau nhịp 60 s).
+3. Nếu `GET /policy` lỗi (429, hết thời gian chờ, 5xx), agent thử lại theo backoff của riêng nó (1, 2, 4 … 50 s, có jitter; agent **không** đọc `Retry-After`); ở mỗi heartbeat agent so `latest_policy_version` với version đang áp dụng (không so với heartbeat trước), nên một lần tải hỏng sẽ được thử lại đến khi thành công. Agent đúng hiếm khi chạm giới hạn (heartbeat tối đa 1 lần/10 s, policy chỉ khi version đổi). Cho tới khi SV-Client (T-014) làm agent tôn trọng `Retry-After`, một `GET /policy` cứ lỗi sẽ được thử lại theo backoff riêng của agent (khoảng 1, 2, 4 s), nên request thứ 4 trong khoảng 8 s nhận 429; bucket đầy lại và lần thử kế tiếp thành công. Việc tải theo mức (level-triggered): dù lưu bao nhiêu lần giữa hai heartbeat, agent chỉ tải bản mới nhất, một lần.
+4. API phụ huynh giới hạn 60 request/phút theo IP, tính **trước** khi xác thực: khi server nằm trên VPS, điện thoại phụ huynh và máy của trẻ sau cùng một NAT nhà dùng chung bucket này (T-050 thêm bucket theo phiên sau đăng nhập). `PUT` idempotent: retry sau khi mất 200 nhận 200 `changed:false`, không phải lỗi.
 
 ### 10.3 Ngân sách băng thông một ngày (máy dùng 24 h, trường hợp xấu nhất)
 
 | Hạng mục | Tính | MB/ngày |
 |---------|------|---------|
-| Heartbeat | 1 440–1 570 × ~0.9 KB | 1.3–1.4 |
+| Heartbeat (WS sống, nhịp 50–60 s) | 1 440–1 570 × ~0.9 KB | 1.3–1.4 |
 | WS ping/pong | 3 456 × ~0.22 KB | 0.75 |
 | Events (đã gom) | ~300 sự kiện × ~120 B, gzip | < 0.05 |
-| Policy (khi đổi) | vài lần × 5 KB | < 0.05 |
+| Policy (khi đổi) | vài lần × 5–8 KB mỗi thiết bị (cả body đã ký mỗi lần lưu; 2 000 domain ≈ 170 KB, mức trần 20 000 ≈ 1,7 MB) | < 0.05 (điển hình) |
 | Làm mới token | 96 × ~0.93 KB (trên kết nối HTTP/2 sẵn có) | ≈ 0.09 |
 | DNS upstream | Có cũng như không có OGK (cache còn giảm bớt) | — |
-| **Tổng** | | **≈ 2.3 MB** (< 3 MB mục tiêu G6) |
+| **Tổng, WS sống** | | **≈ 2.3 MB** (< 3 MB mục tiêu G6) |
+
+**WS đứt (mọi máy cho đến T-044).** Agent gửi heartbeat mỗi 10 s nên 8 640 × 0,885 KB ≈ **7,6 MB/ngày** chỉ riêng heartbeat; cộng sự kiện, policy và làm mới token (không có ping/pong WS) thì tổng ≈ **7,8 MB/ngày**. Tổng 2,3 MB của G6 vì vậy chỉ đúng khi WS sống; trước T-044 mức này bị vượt theo thiết kế và bản demo phải nói rõ. (Giới hạn heartbeat 12/phút/thiết bị, burst 6 không bị chạm: 6 nhịp mỗi phút.)
+
+Danh sách domain lớn làm thay đổi dòng Policy: hai lần lưu một danh sách 20 000 domain đã vượt G6, nên việc ít lưu là quan trọng ở đó. Caddy `encode` không giúp được agent vì agent gửi `Accept-Encoding: identity`, nên cả body đi qua đường truyền (số đo của T-020: chữ ký phủ cả body nên không thể gửi phần chênh lệch nếu không đổi giao thức).
 
 Muốn giảm thêm: tăng ping lên 45 s nếu router cho phép, hoặc chỉ mở WS khi máy có người dùng.
 
-**Nhiều hồ sơ trên một máy (T-084, đề xuất).** Máy một hồ sơ gửi heartbeat như trên, không đổi. Khi có nhiều hồ sơ, request thêm `active_child_id` và `policy_versions`, response thêm `latest_policy_versions`; mỗi hồ sơ thêm tốn 42 B ở mỗi chiều. Đo trên các payload ví dụ ở [02 §6.1](02_ARCHITECTURE.md) (JSON nén gọn, 535 B overhead truyền tải mỗi nhịp, 1 570 nhịp và 0.94 MB lưu lượng khác mỗi ngày, 24 h trên Ethernet):
+**Nhiều hồ sơ trên một máy (T-084).** Máy một hồ sơ gửi heartbeat như trên, không đổi. Khi có nhiều hồ sơ, request thêm `active_child_id` và `policy_versions`, response thêm `latest_policy_versions`; mỗi hồ sơ thêm tốn 42 B ở mỗi chiều. Đo trên các payload ví dụ ở [02 §6.1](02_ARCHITECTURE.md) (JSON nén gọn, 535 B overhead truyền tải mỗi nhịp, 1 570 nhịp và 0.94 MB lưu lượng khác mỗi ngày, 24 h trên Ethernet):
 
 | Số hồ sơ trên máy | Request | Response | Mỗi nhịp | MB/ngày |
 |---|---|---|---|---|
@@ -674,6 +720,10 @@ Muốn giảm thêm: tăng ping lên 45 s nếu router cho phép, hoặc chỉ m
 | L8 ARP | Ethernet | `arp` | Xóa ARP cache (`arp -d *`), quan sát request broadcast/reply |
 | L9 DoH bị chặn | Ethernet | `tls.handshake.extensions_server_name contains "dns"` | Có ClientHello tới `cloudflare-dns.com` nào lọt không? |
 | L10 Offline/online | Ethernet | `http2 && frame contains "events"` | Rút mạng 5 phút, cắm lại: lô sự kiện gửi mấy request, kích thước, có gửi trùng không |
+| L11 Heartbeat + 304 (chỉ trong lab) | Ethernet | `tcp.port == 443 && http2.type in {0 1}` | Kích thước HPACK của heartbeat thứ 2; 304 có frame DATA không; ETag còn là `"v1"` sau khi Caddy nén không; request nào bị 429 và `retry-after` bằng bao nhiêu |
+| L12 Lưu → giao (T-020, chỉ trong lab) | Loopback của server (Caddy → Uvicorn, HTTP/1.1 thuần, không cần giải mã) | `tcp.port == 8000 && http && (http.request.uri contains "/api/v1/" \|\| http.response)` | Phát hành bằng `OGK_ENV=dev uv run python tools/dev_enroll_code.py --publish --quota 3 3` và ghi lại thời điểm T0. (1) Tìm phản hồi heartbeat đầu tiên mang `latest_policy_version` mới và `GET /policy` 200 ngay sau đó: sau T0 bao lâu (trước T-044 WS đứt nên kỳ vọng trung bình ≈ 5 s và ≤ 10 s + 1,5 RTT, không phải 28 s hay 60 s), bao nhiêu phần của độ trễ là chờ heartbeat, RTT và thời gian truyền (`Content-Length` / tốc độ đường truyền)? Vì sao server không đẩy được ngay tại T0 (NAT, chưa có nudge trước T-044)? (2) So `If-None-Match` với `ETag` và 200 này với một 304 trước đó: phụ huynh đổi khoảng 10 byte, có bao nhiêu byte và đoạn TCP đi qua đường truyền, body có nằm trong IW10 không, vì sao không gửi phần chênh lệch (chữ ký phủ cả body)? (3) Phát hành 3 3, 4 4 và 5 5 trong vòng 10 s, rồi 5 5 lần nữa: agent gửi bao nhiêu `GET /policy` và nhận version nào, lần chạy thứ 4 in gì, có SYN nào giữa lúc phát hành và lúc giao không, vì sao không có 429? |
+
+Quy trình, script sinh traffic và script kiểm capture cho lab L1–L3, L8, L9: `docs/guides/WIRESHARK_LABS.md`.
 
 Code bật keylog **chỉ khi** biến môi trường `OGK_DEV=1` (và bản release bị build loại bỏ):
 
@@ -696,6 +746,7 @@ if settings.dev and (path := os.getenv("SSLKEYLOGFILE")):
 | F4 Heartbeat | 7 + 4 | Persistent HTTP, ETag/304 | `[2-25]`, `[2-48]` |
 | F4 Lệnh khẩn | 7 + 4 + 3 | WebSocket, ping, NAT traversal | `[4-64]`…`[4-68]`, `[3-104]` |
 | F4 Ghép đôi | 7 | REST + token, mã trạng thái 404/409/410/429 | `[2-26]`…`[2-30]`, `[2-32]` |
+| F1.1–F1.2 Sửa luật | 7 | `PUT` + đồng thời lạc quan (`base_version`, 409), version mới có chữ ký, giao qua heartbeat + ETag | `[2-26]`…`[2-30]`, `[2-48]`, `[1-47]`…`[1-49]` |
 | F5 Kênh truyền | 5/6 (TLS) | TLS 1.3, ALPN, SNI, pinning | `[2-16]`, `[2-56]`, `[1-60]`…`[1-64]` |
 | F5 Phiên | 7 | Cookie HttpOnly/Secure/SameSite | `[2-32]`…`[2-41]` |
 | Mạng lab | 3 + 2 | DHCP, ARP, subnet, IPv6 | `[4-44]`…`[4-57]`, `[4-70]`, `[6-44]`…`[6-47]` |

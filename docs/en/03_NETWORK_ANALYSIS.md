@@ -1,4 +1,4 @@
-<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: cb67012185997daaef86e274bc7b44a5e29e126d8903773cd6df50086cc567a8 — update this file whenever the source changes -->
+<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 316aac23aafc9d1414b9d3415b69ebf21b7dade1114c32ba4f6e5b2fc38d03aa — update this file whenever the source changes -->
 # 03 — Analysing the project from a Computer Networks perspective
 
 > This is the **main grading focus** ("systems and network programming techniques"). Each OGK feature is dissected along the layered model, with real byte counts and references to the lecture slides of **Kurose & Ross, *Computer Networking: A Top-Down Approach*, v9.0** in the form `[Ch-slide]`, e.g. `[2-76]` = Chapter 2, slide 76.
@@ -99,11 +99,15 @@ Requests/responses have a start line, headers and a body `[2-26]`…`[2-30]`. OG
 | **304 Not Modified** | `GET /policy` with a matching `If-None-Match` | Keep the cached policy, do not download again |
 | 401 | Access token expired | Call `/token/refresh` and retry once |
 | 401 `invalid_refresh` | Refresh token unknown / expired / reused (S7) / device revoked | Do **not** retry: the device must re-pair |
+| 403 `device_mismatch` | Heartbeat whose `device_id` differs from the token's device | Agent bug: log it, do not resend the same body |
 | 404 | Resource not owned (instead of 403) | — (anti ID-probing) |
 | 404 / 409 / 410 (pairing) | Code unknown / already used / expired (`enroll_code_not_found` / `enroll_code_used` / `enroll_code_expired`) | Show a message to the parent |
+| 404 `no_policy` | `GET /policy` while the child has no policy | Does not happen if the agent follows the heartbeat (`latest_policy_version: 0` → no download) |
+| 401 `not_authenticated` | Parent API without a valid session (every parent route until T-050) | Dashboard: go to the login page |
+| 409 `policy_conflict` (+ `current_version`) | `PUT /children/{cid}/policy` whose `base_version` is not the latest and whose settings differ from those in force: another tab saved first | Dashboard: reload the settings (a retry whose 200 was lost is not a conflict: it gets 200 `changed:false`) |
 | 413 | Event batch too large | Split the batch in half |
 | 422 | Schema error (unknown field) | Log the error, drop the broken event |
-| 429 | Rate limit exceeded (`/enroll`: 5/min/IP) | Respect the `Retry-After` header (+ jitter); a 429 consumes no code or token |
+| 429 | Rate limit exceeded (`/enroll`: 5/min/IP; heartbeat: 12/min/device, burst 6; `GET /policy`: 6/min/device, burst 3; parent API: 60/min/IP, counted before authentication) | Respect the `Retry-After` header (+ jitter); a 429 consumes no code or token, and does not use up the bucket. *Today only `/enroll`'s client does; the sync client turns any other 429 into `sync_offline` and uses its own backoff (about 1, 2, 4 s). Honouring `Retry-After` on `GET /policy` and heartbeat is an SV-Client follow-up (T-014).* |
 | 5xx | Server error (OGK returns problem+json `internal_error`; Caddy's 502/504 bodies are not JSON) | Exponential backoff + jitter, keep the outbox |
 
 ### 3.3 Conditional GET for policies
@@ -119,7 +123,7 @@ HTTP/2 304
 etag: "0192aaa1-0000-7000-8000-00000000a001:v41"
 ```
 
-The `ETag` carries the child id because one PC can hold several children's policies (T-084): a bare `"v5"` of one child must never match another child's version 5.
+The `ETag` carries the child id when the request has `?child_id=`, because one PC can hold several children's policies (T-084): a bare `"v5"` of one child must never match another child's version 5. A single-profile agent still calls `GET /policy` without `child_id` and sends `If-None-Match: "v41"`; the server answers in that same form (`etag: "v41"`), so its 304 still matches (spec T-012, decision Q6). The two forms never match each other. The server checks that the child is bound to the device **before** it compares `If-None-Match`: an unbound child always gets 404 (`no_policy`), even with `If-None-Match: *` or a matching tag, so a 304 never reveals another child's version.
 
 Combined with `policy_version` in the heartbeat, the agent almost **never downloads a policy unnecessarily** (policy ~2–8 KB).
 
@@ -335,10 +339,11 @@ DnsGuard resolves the target itself (no hard-coded IPs because they can change) 
 | Threat | Layer | DnsGuard countermeasure |
 |-----------|------|----------------------|
 | Response spoofing/poisoning (guessing the 16-bit ID + port) | 7/4 | **Random ID** (`secrets.randbits(16)`) + **random source port** for every upstream query; check that the question in the reply matches the query |
-| Leaking the child's queries on the wire (Confidentiality) | 7 | Optional **DoT 853** to a trusted resolver chosen by the family (e.g. the router's resolver); the firewall exception for it is not built yet (T-082), so after `doh-apply` it is blocked too |
+| Leaking the child's queries on the wire (Confidentiality) | 7 | **DoT 853** is implemented as the local setting `dot_mode` (`off` by default, `opportunistic`, `strict`) with SPKI pins; it goes only to the resolver addresses the proxy already uses upstream. What each mode protects and its limits: §5.7.1 |
+| Over DoT the "random source port" protection no longer exists | 4 | One TCP connection has one source port, so spoofing resistance comes from **TLS** (and the reply checks: ID, question), not from port randomness |
 | DDoS against DNS `[2-83]` | — | The proxy listens only on loopback, not on the LAN → cannot become an open resolver/amplifier |
 | The child changes DNS | 3 | A Standard account cannot change adapter configuration |
-| DNS hard-coded in an app (e.g. `8.8.8.8`) | 3/4 | The firewall blocks outbound UDP/TCP 853 for every program, and UDP/TCP 53 for the **listed browsers and tools** only (blocking 53 for every program except the agent is not built) |
+| DNS hard-coded in an app (e.g. `8.8.8.8`) | 3/4 | The firewall blocks outbound UDP/TCP 53 and 853 for **every program except** `ogk-service.exe` (design target; as implemented by T-081 today, 853 is blocked for all programs with no exemption yet and port 53 only for listed programs, see §5.7.1) |
 | **DoH** (DNS inside HTTPS 443 — cannot be told apart by port) | 7 | (1) canary `use-application-dns.net` → NXDOMAIN (Firefox turns DoH off by itself); (2) registry policy Chrome/Edge `DnsOverHttpsMode=off`, Firefox `DNSOverHTTPS.Enabled=false`; (3) block known DoH endpoint domains via DNS (`dns.google`, `cloudflare-dns.com`, `dns.quad9.net`…); (4) the firewall blocks these endpoints' IPs on 443 |
 | IPv6 bypasses filtering (DNS learned via RA/RDNSS, DHCPv6) | 3 | Set the IPv6 DNS of every adapter = `::1`; DnsGuard listens on `[::1]:53`; blocked AAAA answers return `::` |
 | Windows "Smart multi-homed name resolution" queries every adapter in parallel | 7 | Set loopback DNS on **all** adapters; enable the `DisableSmartNameResolution` policy |
@@ -362,6 +367,41 @@ Probes were run on a Windows 10 test machine on 2026-11-30 with the agent runnin
 | Virtual adapters | New adapters are pointed to loopback (`127.0.0.1` / `::1`) by `DnsConfigModule` within 30 s; tray notice flag `virtual_adapter` is not built yet (P2) | **Not measured** |
 | Admin account, safe mode, live USB, another network, direct IP / custom resolver, Tor, ECH | Out of scope for a user-space parental companion on a Standard child account without a kernel driver or TLS decryption (forbidden list items 2 and 4) | **Not blocked** (out of scope; on the Standard child account, changing adapter DNS and `sc query`/`stop`/`config`/`delete` on the development service were blocked with "Access is denied") |
 
+### 5.7.1 DNS-over-TLS upstream (T-064)
+
+DoT (RFC 7858) wraps the proxy's upstream DNS query in TLS on TCP port 853. It protects **only the hop agent → resolver**: the resolver still sees every question. The setting lives in the local `config.toml` (`dot_mode`, `dot_server`, `dot_pin_sha256`), so there is no change to the signed policy or to the protocol with the server. DoT hides the DNS question text only. Destination IPs, the SNI of the child's own TLS connections, timing, volume and the existence of a DoT session to the resolver remain visible. `strict` and an invalid DoT setting can cut **all** ordinary DNS for the child (see the limits below); both are an opt-in choice made by the parent or administrator in `config.toml`, never a default.
+
+| Mode | What it protects | On failure | What an attacker can still do |
+|---|---|---|---|
+| `off` (default) | nothing new; today's UDP/53 (with TCP/53 on `TC=1`) | — | read and forge upstream queries on the path |
+| `opportunistic` | the questions against a **passive observer** (DoT first, per address) | falls back to UDP/53 for the same address, remembers "no DoT" for 10 minutes, counts `dot_fallback` | does not authenticate the resolver: blocking port 853 forces clear text (a downgrade), and an active man-in-the-middle can terminate TLS with any certificate and forge answers |
+| `strict` | the questions and the answers against an **active attacker**, but only for the one resolver (`dot_server`) whose key the parent pinned through a trusted channel (SHA-256 of the SPKI, one or two pins so the key can be rotated); the pin is checked **before the first DNS byte** | `SERVFAIL` for ordinary names; **never port 53** | cannot read or forge the traffic to the pinned resolver; can still block it (the child's names then fail, which is a denial, not a leak) |
+
+NT6 names in `strict` (the OGK server and the emergency domains) try the pinned DoT first and, on **any** DoT failure (absent, unreachable, handshake error, pin mismatch), fall back to clear text through the current upstream list; the fallback is counted as `dot_nt6_fallback`. Reasons: (a) a mismatch is the normal signature of roaming (two home networks can both use a router at `192.168.1.1` with different keys) and the child must not lose the server or emergency access; (b) the list holds only the OGK server host, the emergency domains and any school portal that the installation supplies in its own list, so the clear-text lookup exposes no ordinary name of the child; it does still tell an on-path observer that this family runs OGK, at which server host, and which school portal, at that time, even though no connection follows, so this is a stated cost and not "nothing"; (c) a forged clear answer should not be able to impersonate the server, because the agent's own connection to the server is meant to be authenticated by the pinned server key (T-053). That pinned agent-to-server link is a **dependency, not yet verified protection**: the sync client is not implemented in this checkout, so reason (c) holds only once T-053 and the client exist and have been tested. Ordinary names never take this path. "The family's own resolver" is a **deployment rule** (the parent points the PC at a resolver they control and pins it); the code only guarantees that DoT goes to the addresses already in the upstream list (T-031), never to a built-in public resolver.
+
+Cost of DoT (RFC 7766, 8310, 8467):
+
+| Layer | Item | Cost |
+|---|---|---|
+| 7 | DNS message | the same message plus a 2-byte length prefix (RFC 7766) |
+| 7 | Padding | EDNS(0) padding of the query to a multiple of 128 bytes (RFC 8467): the exact name length is hidden only **within one 128-byte bucket**; queries in the same bucket have the same size, queries in different buckets still differ, so sizes are not made indistinguishable. This covers the **query** only: the reply echoes the question, and padding the response (RFC 8467 §4.1, 468-byte blocks) is the resolver's job (the lab server does not pad), so an observer who reads record sizes can still estimate the name length from the replies |
+| 6/5 | TLS records | per record a 5-byte header and a 16-byte AEAD tag; TLS 1.3 adds one inner content-type byte, TLS 1.2 AES-GCM an 8-byte explicit nonce; a few tens of bytes per message |
+| 4 | New connection (measured path) | every new connection runs a full TLS handshake (no session is reused): 1 TCP RTT `[3-104]`, then one TLS RTT `[2-56]` before the first DNS byte; no 0-RTT data is sent |
+| 4 | Protocol options (not the measured path) | a TLS 1.2 full handshake needs 2 TLS RTT, and TLS 1.2 abbreviated resumption brings that to 1; TLS 1.3 PSK resumption without 0-RTT still costs 1 RTT (it saves only the certificate transfer and the signature); 0-RTT early data could send the query in the first flight, but it is not enabled |
+| 4 | Persistent connection | one connection per address, one query at a time; each later query costs 1 RTT; an idle connection is closed between **30 s and 37.5 s** after its last use (an application rule, not TCP keep-alive: the reaper wakes every idle/4 = 7.5 s; teardown `[3-106]`). The lab server drops idle clients at 30 s first by aborting the connection (no `close_notify`), so a capture shows the server's FIN/RST and the next query reconnects through the one stale-connection retry, without port 53 |
+| 4 | First query after idle | pays the setup; on a LAN resolver about 1 ms per RTT |
+
+Firewall interaction and limits:
+- `doh-apply` (T-052) blocks TCP/UDP 443 and 853 only to the addresses listed in `doh_endpoints` (the provisioned `%ProgramData%\OGK\doh_endpoints.csv` first, then `data/doh_endpoints.csv`), for every program.
+- T-081's hardening adds the rules `OGK block DoT TCP 853` and `OGK block DoT UDP 853` for **all programs** and every non-loopback destination, with **no exemption** today; port 53 is blocked per listed program only (browsers, nslookup, curl, PowerShell). `python.exe` is not exempt by any rule. T-081's spec promises an exemption for the optional family DoT upstream, but it is not implemented yet.
+- **Dependency and merge-order rule:** DoT to the configured `dot_server` works only when T-081's 853 rule exempts that address, so a follow-up change to T-081's rules must exempt it (decided: `strict` mode only, TCP 853 only, UDP 853 stays blocked). Until then, enabling the T-081 hardening makes `strict` answer `SERVFAIL` for ordinary names and `opportunistic` always fall back to clear text, and `opportunistic` stays in the fallback even afterwards because it has no single `dot_server` to exempt. Any program on the PC can reach the exempt address, so it must be a resolver the family trusts to filter.
+- If the family's resolver is one of the addresses listed in `doh_endpoints` (for example `8.8.8.8` from DHCP), DoT to it is blocked by T-052: `strict` fails (`SERVFAIL`) and `opportunistic` falls back (`dot_fallback`).
+- No negative cache in `strict`: with port 853 blackholed, every ordinary query waits up to 0.8 s for the connection (serialised behind the lock) before `SERVFAIL`, which is at or above the Windows stub resolver's retry of about 1 s. A refused connection (an instant RST, as in the lab with `--no-dot`) never shows this.
+- Head-of-line blocking: queries share one connection and are answered one at a time. A slow resolver, or a page load of about 100 queries over a resolver with a WAN-sized RTT, can exceed the queueing budget (4.0 s); a query that only waited and never reached the wire then gets `SERVFAIL` (`dot_busy`) in both modes and is never sent in clear text, so a burst costs availability, not privacy; the Windows stub's own retry usually succeeds once the queue drains. Pipelining several queries on one connection (RFC 7766 §6.2.1.1) is the remedy and is out of scope.
+- Roaming limit of `strict`: on another network (no `dot_server` in the upstream list, or another key behind the same address) ordinary names get `SERVFAIL` until the parent changes the setting; use `opportunistic` or `off` if the PC roams a lot.
+
+Full design, acceptance criteria and test plan: `docs/specs/T-064.md`.
+
 ### 5.7b What if DnsGuard dies?
 
 Windows points DNS at 127.0.0.1 with nobody listening → every query fails → no Internet (fail-closed). The Supervisor restarts the module in < 5 s; the SCM restarts the whole service if the process dies. On **uninstall**, the installer restores the previous DNS (DHCP) — otherwise the PC "loses the network" after uninstalling: a classic bug of DNS filtering software.
@@ -376,7 +416,7 @@ domain_query  subject=vnexpress.net  ts=09:00  duration_sec=1260  (= number of m
 
 `duration_sec` here is an *estimate of active time* (the number of 1-minute intervals with queries) — its meaning is stated in `PRIVACY.md`. This reduces thousands of events per day to a few dozen.
 
-**On a PC shared by several children (T-084, proposal).** DNS runs at layer 7 over loopback, so the proxy sees a question, not the Windows user, and `Dnscache` (svchost) caches answers for the whole machine. OGK therefore applies the **active console profile's** rules to new queries (an immutable snapshot swapped, with the proxy cache cleared and the Windows resolver cache flushed, at every profile or rule change) and records `domain_query` only while a mapped child is active, the session is unlocked, the tray gate is open and input was seen in the last 300 s; reverse lookups, `SRV`/`TXT`, `*.arpa`, `*.local`, single-label names, NT6 names and already blocked names are not recorded. While the parent's account (or an unresolved identity) is on the console, queries are forwarded unfiltered and unrecorded. Limits we state openly: without a kernel callout driver a `domain_query` is an **approximation** (a service or a program left running by another user can be attributed to the active child); a flush does not clear a browser's own cache or an open HTTP/2 or QUIC connection; machine-wide firewall and browser DoH settings still apply to the parent's account. Per-process attribution (ETW, `GetExtendedUdpTable`) and per-user DNS (WFP `ALE_USER_ID`, NRPT) were evaluated and rejected: spec `docs/specs/T-084.md` D2.
+**On a PC shared by several children (T-084).** DNS runs at layer 7 over loopback, so the proxy sees a question, not the Windows user, and `Dnscache` (svchost) caches answers for the whole machine. OGK therefore applies the **active console profile's** rules to new queries (an immutable snapshot swapped, with the proxy cache cleared and the Windows resolver cache flushed, at every profile or rule change) and records `domain_query` only while a mapped child is active, the session is unlocked, the tray gate is open and input was seen in the last 300 s; reverse lookups, `SRV`/`TXT`, `*.arpa`, `*.local`, single-label names, NT6 names and already blocked names are not recorded. While the parent's account (or an unresolved identity) is on the console, queries are forwarded unfiltered and unrecorded. Limits we state openly: without a kernel callout driver a `domain_query` is an **approximation** (a service or a program left running by another user can be attributed to the active child); a flush does not clear a browser's own cache or an open HTTP/2 or QUIC connection; machine-wide firewall and browser DoH settings still apply to the parent's account. Per-process attribution (ETW, `GetExtendedUdpTable`) and per-user DNS (WFP `ALE_USER_ID`, NRPT) were evaluated and rejected: spec `docs/specs/T-084.md` D2.
 
 ## 6. Channel security — TLS 1.3 and certificate pinning
 
@@ -619,24 +659,30 @@ Nodal delay = processing + queuing + transmission + propagation `[1-47]`…`[1-4
 
 ### 10.2 Policy budget (≤ 60 s)
 
-1. The parent saves → the server pushes WS `refresh_policy` (nudge) → the agent does `GET /policy` immediately → **usually < 1 s**.
-2. Fallback when the WS is broken: heartbeat every **55 s ± 5 s** (nominally "60 s" but always ≤ 60) → worst-case delay ≤ 60 s + 1 RTT.
+1. The parent saves (`PUT /api/v1/children/{cid}/policy`: 1 RTT on the dashboard's open connection; the server writes version + 1, signs it and audits it in one SQLite transaction, about 1 ms plus the commit). After the commit the server pushes WS `refresh_policy` (nudge, T-044) → the agent does `GET /policy` immediately → **usually < 1 s**. *Until T-044 the nudge does nothing (`NoPolicyNudge`): item 2 is the only path.*
+2. Fallback when the WS is broken (and until T-044 it always is): the agent beats every **10 s** (`SyncClient`: fast beat while the command channel is down) → mean wait ≈ 5 s, worst case ≈ 10 s + 1.5 RTT + transmission time. With the WS up and a lost nudge the beat is 50–60 s (or the server's `next_heartbeat_sec`, 10–300 s), so mean wait ≈ 28 s and worst case ≈ 60 s + 1.5 RTT + transmission time. Transmission: a typical 7 KB policy fits the initial window (IW10, `[3-119]`…`[3-122]`) and adds well under 1 ms of transmission; the cap of 20 000 domains (≈ 1.7 MB) needs about 7 RTTs of slow start plus 1.3 s at 10 Mbps, so ≈ 12 s after the 10 s beat (≈ 62 s after the 60 s beat).
+3. If `GET /policy` fails (429, timeout, 5xx), the agent retries with its own backoff (1, 2, 4 … 50 s, jittered; it does **not** read `Retry-After`); on every heartbeat it compares `latest_policy_version` with the version it has applied (not with the previous heartbeat), so a failed download is retried until it succeeds. A correct agent rarely reaches the limits (heartbeat at most 1 per 10 s, policy only when the version changes). Until the SV-Client follow-up (T-014) makes the agent honour `Retry-After`, a `GET /policy` that keeps failing is retried with the agent's own backoff (about 1, 2, 4 s), so its 4th request within about 8 s gets a 429; the bucket then refills and the next attempt succeeds. Downloads are level-triggered: however many saves happen between two heartbeats, the agent downloads only the newest version, once.
+4. The parent API is limited to 60 requests/min per client IP, counted **before** authentication: with the server on a VPS, the parent's phone and the child's PC behind the same home NAT share that bucket (T-050 adds a per-session bucket after login). `PUT` is idempotent: a retry whose 200 was lost gets 200 `changed:false`, not an error.
 
 ### 10.3 Daily bandwidth budget (PC used 24 h, worst case)
 
 | Item | Calculation | MB/day |
 |---------|------|---------|
-| Heartbeat | 1 440–1 570 × ~0.9 KB | 1.3–1.4 |
+| Heartbeat (WS up, 50–60 s beat) | 1 440–1 570 × ~0.9 KB | 1.3–1.4 |
 | WS ping/pong | 3 456 × ~0.22 KB | 0.75 |
 | Events (aggregated) | ~300 events × ~120 B, gzip | < 0.05 |
-| Policy (when changed) | a few times × 5 KB | < 0.05 |
+| Policy (when changed) | a few times × 5–8 KB per device (the whole signed body every save; 2 000 domains ≈ 170 KB, the 20 000 cap ≈ 1.7 MB) | < 0.05 (typical) |
 | Token refresh | 96 × ~0.93 KB (on the existing HTTP/2 connection) | ≈ 0.09 |
 | Upstream DNS | Same with or without OGK (the cache even reduces it) | — |
-| **Total** | | **≈ 2.3 MB** (< 3 MB, goal G6) |
+| **Total, WS up** | | **≈ 2.3 MB** (< 3 MB, goal G6) |
+
+**WS down (every PC until T-044).** The agent beats every 10 s, so 8 640 × 0.885 KB ≈ **7.6 MB/day** of heartbeats; with events, policy and token refresh (no WS ping/pong) the total is ≈ **7.8 MB/day**. The G6 total of 2.3 MB therefore holds only with the WS up; before T-044 it is exceeded by design, and the demo must say so. (The heartbeat limit, 12/min/device with burst 6, is not reached: 6 beats a minute.)
+
+Large domain lists change the Policy row: two saves of a 20 000-domain list already exceed G6, so few saves matter there. Caddy's `encode` does not help the agent, which sends `Accept-Encoding: identity`, so the whole body crosses the wire (T-020 measurement: a signature covers the whole body, so a delta is not possible without a protocol change).
 
 To reduce further: raise the ping to 45 s if the router allows it, or open the WS only while someone is using the PC.
 
-**Several profiles on one PC (T-084, proposal).** A PC with one profile sends the heartbeat above unchanged. With several profiles the request adds `active_child_id` and `policy_versions` and the response adds `latest_policy_versions`; each extra profile costs 42 B in each direction. Measured on the example payloads of [02 §6.1](02_ARCHITECTURE.md) (compact JSON, 535 B of transport overhead per beat, 1 570 beats and 0.94 MB of other traffic a day, 24 h on Ethernet):
+**Several profiles on one PC (T-084).** A PC with one profile sends the heartbeat above unchanged. With several profiles the request adds `active_child_id` and `policy_versions` and the response adds `latest_policy_versions`; each extra profile costs 42 B in each direction. Measured on the example payloads of [02 §6.1](02_ARCHITECTURE.md) (compact JSON, 535 B of transport overhead per beat, 1 570 beats and 0.94 MB of other traffic a day, 24 h on Ethernet):
 
 | Profiles on the PC | Request | Response | Per beat | MB/day |
 |---|---|---|---|---|
@@ -675,6 +721,10 @@ These are normal-operation figures (1 570 beats a day; the 535 B covers HTTP/2, 
 | L8 ARP | Ethernet | `arp` | Clear the ARP cache (`arp -d *`), observe the broadcast request/reply |
 | L9 DoH blocked | Ethernet | `tls.handshake.extensions_server_name contains "dns"` | Does any ClientHello to `cloudflare-dns.com` get through? |
 | L10 Offline/online | Ethernet | `http2 && frame contains "events"` | Unplug the network for 5 minutes, plug back in: how many requests does the event batch take, what size, any duplicates? |
+| L11 Heartbeat + 304 (lab only) | Ethernet | `tcp.port == 443 && http2.type in {0 1}` | HPACK size of the 2nd heartbeat; does the 304 have a DATA frame; is the ETag still `"v1"` after Caddy compression; which request gets 429 and what is `retry-after` |
+| L12 Save → delivery (T-020, lab only) | Server loopback (Caddy → Uvicorn, plain HTTP/1.1, no decryption) | `tcp.port == 8000 && http && (http.request.uri contains "/api/v1/" \|\| http.response)` | Publish with `OGK_ENV=dev uv run python tools/dev_enroll_code.py --publish --quota 3 3` and note the time T0. (1) Find the first heartbeat response with the new `latest_policy_version` and the `GET /policy` 200 that follows it: how long after T0 (before T-044 the WS is down, so expect ≈ 5 s on average and ≤ 10 s + 1.5 RTT, not 28 s or 60 s), and how much of the delay is waiting for the heartbeat, RTT and transmission time (`Content-Length` / link rate)? Why can the server not push it at T0 (NAT, no nudge before T-044)? (2) Compare `If-None-Match` with `ETag` and this 200 with an earlier 304: the parent changed about 10 bytes, how many bytes and TCP segments crossed the wire, does the body fit in IW10, why no delta (the signature covers the whole body)? (3) Publish 3 3, 4 4 and 5 5 within 10 s, then 5 5 again: how many `GET /policy` does the agent send and which version arrives, what does the 4th run print, is there a SYN between publish and delivery, why is there no 429? |
+
+Procedure, traffic script and capture checker for labs L1–L3, L8 and L9: `docs/guides/WIRESHARK_LABS.md`.
 
 Code that enables the keylog **only when** the environment variable `OGK_DEV=1` is set (and is stripped from release builds):
 
@@ -697,6 +747,7 @@ if settings.dev and (path := os.getenv("SSLKEYLOGFILE")):
 | F4 Heartbeat | 7 + 4 | Persistent HTTP, ETag/304 | `[2-25]`, `[2-48]` |
 | F4 Urgent commands | 7 + 4 + 3 | WebSocket, ping, NAT traversal | `[4-64]`…`[4-68]`, `[3-104]` |
 | F4 Pairing | 7 | REST + token, status codes 404/409/410/429 | `[2-26]`…`[2-30]`, `[2-32]` |
+| F1.1–F1.2 Rule editing | 7 | `PUT` + optimistic concurrency (`base_version`, 409), new signed version, delivered by heartbeat + ETag | `[2-26]`…`[2-30]`, `[2-48]`, `[1-47]`…`[1-49]` |
 | F5 Transport channel | 5/6 (TLS) | TLS 1.3, ALPN, SNI, pinning | `[2-16]`, `[2-56]`, `[1-60]`…`[1-64]` |
 | F5 Session | 7 | Cookie HttpOnly/Secure/SameSite | `[2-32]`…`[2-41]` |
 | Lab network | 3 + 2 | DHCP, ARP, subnet, IPv6 | `[4-44]`…`[4-57]`, `[4-70]`, `[6-44]`…`[6-47]` |

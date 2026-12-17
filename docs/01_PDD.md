@@ -37,7 +37,7 @@ Phụ huynh cần một công cụ giúp con dùng máy tính có giới hạn (
 
 - Không đọc nội dung tin nhắn, email, tài liệu; không chụp màn hình; không ghi phím; không lưu URL đầy đủ hay tiêu đề cửa sổ.
 - Không ẩn tiến trình/dịch vụ, không rootkit, không chống gỡ kiểu mã độc.
-- Không gửi dữ liệu tới bên thứ ba (không analytics, không crash reporter cloud).
+- Không gửi dữ liệu tới bên thứ ba (không analytics, không crash reporter cloud). Ngoại lệ duy nhất (cả nhóm quyết định 2026-12-13): thư đăng ký và thư đặt lại mật khẩu của phụ huynh trong bản demo được gửi qua Gmail SMTP; lý do và dữ liệu ghi trong `PRIVACY.md`. Dữ liệu của trẻ không bao giờ nằm trong các thư này.
 - Không hỗ trợ macOS/Android/iOS trong phạm vi đồ án.
 - Không giải mã HTTPS (không MITM proxy) — lọc ở tầng DNS là đủ cho mục tiêu và tôn trọng quyền riêng tư.
 - Không thử nghiệm trên trẻ thật hay máy người khác khi chưa có đồng ý; không dùng tên miền người lớn thật trong dữ liệu kiểm thử.
@@ -49,7 +49,7 @@ Phụ huynh cần một công cụ giúp con dùng máy tính có giới hạn (
 | **Phụ huynh – chị Lan, 38 tuổi** | Bận rộn, không rành kỹ thuật | Cài đặt 5 phút, xem báo cáo trên điện thoại, duyệt "xin thêm giờ" bằng 1 chạm | Điện thoại Android, trình duyệt Chrome |
 | **Trẻ – bé An, 9 tuổi** | Học lớp 4, dùng máy học online và chơi game | Biết còn bao nhiêu phút, hiểu vì sao bị chặn, xin thêm giờ khi đang làm bài | Laptop Windows 11, tài khoản Standard |
 | **Trẻ – bé Minh, 13 tuổi** | Rành máy, thử lách luật | Muốn được tôn trọng, có quyền khiếu nại "chặn nhầm" | PC Windows 10 |
-| **Admin – thầy Hùng** | Quản trị server phòng lab/trường | Cài server, sao lưu, xem audit, thu hồi thiết bị | Linux VPS |
+| **Admin – thầy Hùng** | Quản trị server phòng lab/trường | Cài server, sao lưu, xem audit, thu hồi thiết bị (qua CLI trên server, không có tài khoản trên dashboard) | Linux VPS |
 
 ## 4. Nguyên tắc thiết kế bắt buộc (NT1–NT6) → Biểu hiện trong sản phẩm
 
@@ -106,11 +106,11 @@ Ký hiệu mức: **[M]** Bắt buộc · **[S]** Nên có · **[C]** Có thì t
 
 | ID | Mức | Yêu cầu | Nghiệm thu |
 |----|-----|---------|-----------|
-| F4.1 | M | Mô hình 1 phụ huynh : n trẻ : m thiết bị; một máy có thể do nhiều trẻ dùng chung (mỗi trẻ một tài khoản Windows) và một trẻ có thể dùng nhiều máy (T-084, đề xuất) | ERD + test: 2 trẻ × 2 máy, một máy gắn với 2 trẻ, một trẻ gắn với 2 máy |
+| F4.1 | M | Mô hình 1 phụ huynh : n trẻ : m thiết bị; một máy có thể do nhiều trẻ dùng chung (mỗi trẻ một tài khoản Windows) và một trẻ có thể dùng nhiều máy (T-084) | ERD + test: 2 trẻ × 2 máy, một máy gắn với 2 trẻ, một trẻ gắn với 2 máy |
 | F4.2 | M | Thay đổi chính sách hiệu lực ≤ 60 s; lệnh khẩn ≤ 5 s | Đo bằng script `tools/latency_probe.py` |
 | F4.3 | M | Chính sách có `version` tăng dần và chữ ký toàn vẹn; agent từ chối policy bị sửa hoặc cũ hơn | Sửa 1 byte → agent từ chối, giữ policy cũ, báo lỗi ở heartbeat |
 | F4.4 | M | Audit log mọi thay đổi: ai, lúc nào, IP nào, giá trị cũ/mới; trẻ xem được | Audit append-only, có chuỗi băm (hash chain) |
-| F4.5 | M | Ghép đôi bằng mã 8 ký tự, hạn 10 phút (ghi nhận đồng ý của cha mẹ — NĐ 13/2023); cùng loại mã này cũng dùng để thêm một hồ sơ trẻ khác vào máy đã ghép đôi (T-084, đề xuất) | Mã dùng 1 lần; hết hạn → 410 Gone |
+| F4.5 | M | Ghép đôi bằng mã 8 ký tự, hạn 10 phút (ghi nhận đồng ý của cha mẹ — NĐ 13/2023); cùng loại mã này cũng dùng để thêm một hồ sơ trẻ khác vào máy đã ghép đôi (T-084) | Mã dùng 1 lần; hết hạn → 410 Gone |
 | F4.6 | M | Heartbeat 60 s; lệnh khẩn qua WebSocket; chế độ ngoại tuyến + đồng bộ lô idempotent | Rút dây mạng 10 phút → cắm lại → không trùng, không mất sự kiện |
 | F4.7 | M | Chính sách hết hạn sau N ngày mất kết nối: nhóm chọn **Degraded-safe** (xem §7) | Giả lập 8 ngày offline → chuyển chế độ đúng thiết kế |
 
@@ -135,12 +135,12 @@ Chi tiết ở [`04_SECURITY_CIA.md`](04_SECURITY_CIA.md). Tóm tắt yêu cầu
 
 | Hạng mục | Yêu cầu |
 |----------|---------|
-| Xác thực phụ huynh | Argon2id; mật khẩu ≥ 10 ký tự; khóa 15 phút sau 5 lần sai; rate-limit theo IP; TOTP (điểm cộng) |
+| Xác thực phụ huynh | Phụ huynh tự đăng ký bằng email + mật khẩu, sau khi xác minh email bằng link gửi qua email (15 phút, dùng một lần; đăng ký mở, tổ chức vận hành server có thể đóng; cần SMTP; T-085); quên mật khẩu thì đặt lại qua link gửi email (5 phút, dùng một lần; T-085); Argon2id; mật khẩu ≥ 10 ký tự; khóa 15 phút sau 5 lần sai; rate-limit theo IP; TOTP (điểm cộng) |
 | Phiên | Cookie `HttpOnly; Secure; SameSite=Lax`; hạn 12 h; logout hủy phiên server-side; CSRF cho mọi request ghi |
 | Kênh truyền | TLS 1.2+ (khuyến nghị 1.3); agent **ghim SPKI** của server, sai → từ chối |
 | Định danh thiết bị | Access token 15 phút + refresh token xoay vòng; gắn `device_id`; danh sách thu hồi |
 | Lưu trữ | AES-GCM cho trường nhạy cảm; khóa từ biến môi trường (server) / DPAPI (agent); băm bí mật thiết bị |
-| Phân quyền | `parent`, `child-view`, `admin`; kiểm tra sở hữu **ở tầng truy vấn** (chống IDOR) |
+| Phân quyền | `parent`, `child-view`; kiểm tra sở hữu **ở tầng truy vấn** (chống IDOR). Không có tài khoản admin: bên vận hành dùng CLI trên server, chạy bằng user hệ thống `ogk` qua `sudo`, và ứng dụng không trả dữ liệu của trẻ cho bên vận hành (T-085) |
 | Đặc quyền cục bộ | Trẻ dùng tài khoản Standard; `C:\ProgramData\OGK` ACL chỉ SYSTEM + Administrators ghi |
 | Chống lạm dụng | Không chế độ ẩn; không có icon → agent tự dừng cưỡng chế |
 
@@ -156,6 +156,7 @@ sequenceDiagram
     participant S as Server
     participant A as Agent (máy trẻ)
     actor C as Trẻ
+    P->>D: Lần đầu: nhập email, mở link trong thư (15 phút), chọn tên con sẽ thấy và mật khẩu — T-085
     P->>D: Đăng nhập, "Thêm thiết bị cho An"
     D->>S: POST /api/v1/enroll-codes {child_id}
     S-->>D: code = "K7QM-2XPA" (hạn 10 phút, 1 lần)
@@ -209,7 +210,7 @@ Lập luận khi vấn đáp: *Fail-open hoàn toàn* biến "rút dây mạng" 
 
 1. Đọc nội dung tin nhắn, email, tài liệu.
 2. Ẩn tiến trình, ẩn dịch vụ, rootkit, chống gỡ kiểu mã độc.
-3. Gửi dữ liệu tới dịch vụ bên thứ ba.
+3. Gửi dữ liệu tới dịch vụ bên thứ ba. Ngoại lệ duy nhất: thư đăng ký và đặt lại mật khẩu trong bản demo qua Gmail SMTP (`PRIVACY.md`).
 4. Thử nghiệm trên trẻ thật hoặc máy người khác khi chưa đồng ý.
 5. Dùng tên miền nội dung người lớn thật trong bộ kiểm thử (dùng `*.example`, `*.test`, `*.invalid` theo RFC 2606/6761, hoặc miền nhóm tự đăng ký).
 
