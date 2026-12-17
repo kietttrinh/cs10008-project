@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: 68d53d2dedfe318021ff7ed5490120586a617e8c0e0a366a272a67dd3c90a2f2 — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: d0f1b511cc7a3555c1c3b8078007e9d425ce50f71564fce8929fe17e241e2784 — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -21,7 +21,7 @@ flowchart LR
     direction TB
     CADDY["Caddy :443<br/>TLS 1.3, HTTP/2, HSTS"]
     API["ogk-server<br/>FastAPI + Uvicorn :8000 (127.0.0.1)"]
-    WRK["Workers (asyncio tasks)<br/>retention, rollup"]
+    WRK["Workers (asyncio tasks)<br/>retention, rollup, policy renewal"]
     DB2[("ogk.db SQLite WAL<br/>→ PostgreSQL when scaling")]
     CADDY --> API --> DB2
     WRK --> DB2
@@ -99,7 +99,7 @@ ogk/
 │   │   │   ├── web/                # Dashboard (Jinja2 templates, HTMX partials)
 │   │   │   ├── application/        # Use cases: PublishPolicy, IngestEvents, ApproveRequest…
 │   │   │   ├── infra/              # SQLAlchemy repos, WS hub, rate limiter, mailer(off)
-│   │   │   ├── workers/            # retention purge, daily rollup
+│   │   │   ├── workers/            # retention purge, daily rollup, hourly policy renewal
 │   │   │   └── main.py             # composition root (DI)
 │   │   ├── migrations/             # Alembic
 │   │   └── tests/
@@ -521,7 +521,7 @@ Prefix `/api/v1`. Errors follow **RFC 9457 Problem Details** (`application/probl
 | POST | `/commands/{id}/ack` | Agent | Confirm execution | 204 |
 | POST | `/requests` | Agent (on behalf of the child) | Ask for time / report a wrong block | 201 |
 | GET | `/children/{cid}/report?range=week` | Parent, child-view | Report (ownership checked) | 200 / 404 (not 403 — avoids revealing existence) |
-| PUT | `/children/{cid}/policy` | Parent | Edit → server bumps the version, signs, audits, pushes WS `refresh_policy` | 200 |
+| PUT | `/children/{cid}/policy` | Parent + CSRF | Edit the quotas and the 7×48 schedule: body `{base_version, quota_min{weekday,weekend}, schedule{weekday,weekend}}` (strict integers 0–1440; each grid exactly 56 base64 characters). The server builds a new version from the latest one (everything else carried over), signs it with the policy key, audits each changed group (`policy.quota_updated`, `policy.schedule_updated`) in the same transaction, then pushes WS `refresh_policy` after the commit (T-044; until then the agent gets it by heartbeat within ≤ 60 s). `base_version` = the version the page holds (0 if the child has no policy yet); settings already equal to those in force, including a retry after a lost 200 → 200 `changed:false`, nothing written. Only 7 of the 14 grid rows count (Mon–Fri are read from the `weekday` grid, Sat–Sun from the `weekend` grid, as the agent does), so a request that differs only in the other 7 rows is also 200 `changed:false` | 200 `{version, changed}` / 401 `not_authenticated` / 404 / 409 `policy_conflict` (+ `current_version`) / 422 / 429 (60/min/IP, `Retry-After`) |
 | POST | `/devices/{did}/commands` | Parent | Urgent command; the body names a `child_id` that must be bound to the device (T-084) | 202 |
 | GET | `/children/{cid}/audit` | Parent, child-view | Rule change log | 200 |
 | DELETE | `/children/{cid}/data` | Parent | Delete all of the child's data | 202 |
