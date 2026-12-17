@@ -1,4 +1,4 @@
-<!-- source: PRIVACY.md sha256: 111be2b3efc5666ef1f233aa6323848638cb0efc5e980ee5c3805bfc821109df — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: a0a6e7ef1f82531edef7929e9e370e0467fee1f87266b38fdadd2588fd52d124 — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
@@ -27,6 +27,7 @@
 | Parent email | Login | AES-256-GCM + HMAC for lookup | Until the account is deleted | The parent themselves; the operator, through the server CLI (only when providing support) |
 | Parent's display name (`parent.account_name_enc`, e.g. "Mẹ") | Tell the child who set a rule / locked the PC (NT4: "Rule set by **Mom**") **without revealing the email or the id** | AES-256-GCM | Until the account is deleted | Parent; child |
 | Command issuer (`command.created_by`) | Know who sent a lock / add-time command (NT4, accountability) | Internal account id (not the email); NULL once the account is deleted | Same as the command | Not displayed (the child only sees the display name above) |
+| The child's signed rules on the server (table `policy`: quotas, 7×48 schedule, per-category budgets, allowed or blocked applications (name, hash) and domains, category verdicts, SafeSearch level, the parent's display name in `set_by`, the publisher `created_by`) | Send the signed rules to the child's PC (`GET /policy`); know which rule an event happened under (NT4). Every edit by a parent is a new version; old versions are never modified. About every 4 days the server also stores a renewal version with exactly the same rules so the policy does not expire (F4.7); a renewal is not audited | Ed25519 signature (tamper-evident); `created_by` is an internal account id, not the email | Latest version: until the child is deleted. Older versions: 90 days after a newer version replaced them (matches event retention), then deleted automatically (planned for T-046, not coded yet: until then the older versions stay in the table) | Parent; child (the rules on their PC and the change log) |
 | Password hash | Authentication | Argon2id (irreversible) | Until the account is deleted | Nobody |
 | TOTP secret | Two-factor authentication | AES-256-GCM | Until 2FA is turned off | Nobody |
 | Child's display name | Shown on the dashboard | AES-256-GCM | Until the child is deleted | Parent; child |
@@ -88,6 +89,8 @@ When a parent registers or asks for a password reset (T-085), their email addres
 | `prev_hash`, `hash` | Detect modified/deleted log entries | 1 year | Not displayed |
 
 The `device.clock_tamper_detected` row is written by the system when the child's PC reports that its clock was changed: it holds only the device id and the time (no clock skew, no IP), at most 1 row per hour per device. Like every audit row it is kept 1 year, even after the device is removed. The child is meant to see it together with the changes to their own rules (NT5); no tray or audit-page screen shows it yet, so until a task delivers that the child cannot see what is reported.
+
+The `policy.quota_updated` and `policy.schedule_updated` rows are written when a parent edits the rules (T-020): each holds the old and new quota or schedule grid, the parent's account id and IP, and the new version number. Like every audit row they are kept 1 year even after the child is deleted, because they are the evidence of who changed the rules and when (NT5). The IP is kept for the same reason as the `ip` column above: to notice a stranger using a parent account to change the rules. The child can see these rows but not the IP.
 
 *(T-084, T-094)* The `device.deprovisioned` row will be written by the system when the server revokes an idle PC, that is a PC with no child profile left whose every signed `deprovision` command has the result `done`, or that has been idle for 30 days (T-084 §3.10). No heartbeat revokes a device. It holds only the device id and the time (no IP, no usage data), one row per device. Like every audit row it is kept 1 year, even after the device is removed; the parent can see it.
 

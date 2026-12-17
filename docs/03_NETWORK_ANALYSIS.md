@@ -102,9 +102,11 @@ Request/response có dòng khởi đầu, header, body `[2-26]`…`[2-30]`. OGK 
 | 404 | Không sở hữu tài nguyên (thay vì 403) | — (chống dò ID) |
 | 404 / 409 / 410 (ghép đôi) | Mã không tồn tại / đã dùng / hết hạn (`enroll_code_not_found` / `enroll_code_used` / `enroll_code_expired`) | Hiện thông báo cho phụ huynh |
 | 404 `no_policy` | `GET /policy` khi trẻ chưa có policy | Không xảy ra nếu agent làm theo heartbeat (`latest_policy_version: 0` thì không tải) |
+| 401 `not_authenticated` | API phụ huynh khi không có phiên hợp lệ (mọi route phụ huynh cho tới T-050) | Dashboard: chuyển tới trang đăng nhập |
+| 409 `policy_conflict` (+ `current_version`) | `PUT /children/{cid}/policy` có `base_version` không phải mới nhất và nội dung khác bản đang áp dụng: tab khác đã lưu trước | Dashboard: tải lại cài đặt (retry sau khi mất 200 không phải conflict: nhận 200 `changed:false`) |
 | 413 | Lô sự kiện quá lớn | Chia đôi lô |
 | 422 | Sai lược đồ (trường lạ) | Ghi log lỗi, bỏ sự kiện hỏng |
-| 429 | Vượt rate limit (`/enroll`: 5/phút/IP; heartbeat: 12/phút/thiết bị, burst 6; `GET /policy`: 6/phút/thiết bị, burst 3) | Tôn trọng header `Retry-After` (+ jitter); request bị 429 không tiêu mã/token, và không làm cạn bucket. *Hiện chỉ phía gọi `/enroll` làm vậy; sync client biến mọi 429 khác thành `sync_offline` và dùng backoff riêng (khoảng 1, 2, 4 s). Tôn trọng `Retry-After` ở `GET /policy` và heartbeat là việc tiếp theo của SV-Client (T-014).* |
+| 429 | Vượt rate limit (`/enroll`: 5/phút/IP; heartbeat: 12/phút/thiết bị, burst 6; `GET /policy`: 6/phút/thiết bị, burst 3; API phụ huynh: 60/phút/IP, tính trước khi xác thực) | Tôn trọng header `Retry-After` (+ jitter); request bị 429 không tiêu mã/token, và không làm cạn bucket. *Hiện chỉ phía gọi `/enroll` làm vậy; sync client biến mọi 429 khác thành `sync_offline` và dùng backoff riêng (khoảng 1, 2, 4 s). Tôn trọng `Retry-After` ở `GET /policy` và heartbeat là việc tiếp theo của SV-Client (T-014).* |
 | 5xx | Lỗi server (OGK trả problem+json `internal_error`; 502/504 của Caddy thì body không phải JSON) | Backoff lũy thừa + jitter, giữ outbox |
 
 ### 3.3 Conditional GET cho chính sách
@@ -656,21 +658,26 @@ sequenceDiagram
 
 ### 10.2 Ngân sách chính sách (≤ 60 s)
 
-1. Phụ huynh lưu → server đẩy WS `refresh_policy` (nudge) → agent `GET /policy` ngay → **thường < 1 s**.
-2. Dự phòng khi WS đứt: heartbeat với chu kỳ **55 s ± 5 s** (danh nghĩa "60 s" nhưng luôn ≤ 60) → độ trễ tệ nhất ≤ 60 s + 1 RTT.
-3. Nếu `GET /policy` lỗi (429 kèm `Retry-After` ≤ 10 s, hết thời gian chờ, 5xx), agent thử lại; ở mỗi heartbeat agent so `latest_policy_version` với version đang áp dụng (không so với heartbeat trước), nên một lần tải hỏng sẽ được thử lại muộn nhất ở heartbeat kế tiếp. Agent đúng hiếm khi chạm giới hạn (heartbeat tối đa 1 lần/10 s, policy chỉ khi version đổi). Cho tới khi SV-Client (T-014) làm agent tôn trọng `Retry-After`, một `GET /policy` cứ lỗi sẽ được thử lại theo backoff riêng của agent (khoảng 1, 2, 4 s), nên request thứ 4 trong khoảng 8 s nhận 429; bucket đầy lại và lần thử kế tiếp thành công.
+1. Phụ huynh lưu (`PUT /api/v1/children/{cid}/policy`: 1 RTT trên kết nối đang mở của dashboard; server ghi version + 1, ký và audit trong một transaction SQLite, khoảng 1 ms cộng thời gian commit). Sau commit server đẩy WS `refresh_policy` (nudge, T-044) → agent `GET /policy` ngay → **thường < 1 s**. *Tới khi có T-044, nudge không làm gì (`NoPolicyNudge`): mục 2 là đường duy nhất.*
+2. Dự phòng khi WS đứt (và đến khi có T-044 thì luôn đứt): agent gửi heartbeat mỗi **10 s** (`SyncClient`: nhịp nhanh khi kênh lệnh đứt) → thời gian chờ trung bình ≈ 5 s, tệ nhất ≈ 10 s + 1,5 RTT + thời gian truyền. Khi WS sống mà nudge bị mất thì nhịp là 50–60 s (hoặc `next_heartbeat_sec` của server, 10–300 s), nên chờ trung bình ≈ 28 s và tệ nhất ≈ 60 s + 1,5 RTT + thời gian truyền. Thời gian truyền: policy điển hình 7 KB nằm gọn trong cửa sổ khởi đầu (IW10, `[3-119]`…`[3-122]`) và chỉ thêm dưới 1 ms truyền; mức trần 20 000 domain (≈ 1,7 MB) cần khoảng 7 RTT của slow start cộng 1,3 s ở 10 Mbps, tức ≈ 12 s sau nhịp 10 s (≈ 62 s sau nhịp 60 s).
+3. Nếu `GET /policy` lỗi (429, hết thời gian chờ, 5xx), agent thử lại theo backoff của riêng nó (1, 2, 4 … 50 s, có jitter; agent **không** đọc `Retry-After`); ở mỗi heartbeat agent so `latest_policy_version` với version đang áp dụng (không so với heartbeat trước), nên một lần tải hỏng sẽ được thử lại đến khi thành công. Agent đúng hiếm khi chạm giới hạn (heartbeat tối đa 1 lần/10 s, policy chỉ khi version đổi). Cho tới khi SV-Client (T-014) làm agent tôn trọng `Retry-After`, một `GET /policy` cứ lỗi sẽ được thử lại theo backoff riêng của agent (khoảng 1, 2, 4 s), nên request thứ 4 trong khoảng 8 s nhận 429; bucket đầy lại và lần thử kế tiếp thành công. Việc tải theo mức (level-triggered): dù lưu bao nhiêu lần giữa hai heartbeat, agent chỉ tải bản mới nhất, một lần.
+4. API phụ huynh giới hạn 60 request/phút theo IP, tính **trước** khi xác thực: khi server nằm trên VPS, điện thoại phụ huynh và máy của trẻ sau cùng một NAT nhà dùng chung bucket này (T-050 thêm bucket theo phiên sau đăng nhập). `PUT` idempotent: retry sau khi mất 200 nhận 200 `changed:false`, không phải lỗi.
 
 ### 10.3 Ngân sách băng thông một ngày (máy dùng 24 h, trường hợp xấu nhất)
 
 | Hạng mục | Tính | MB/ngày |
 |---------|------|---------|
-| Heartbeat | 1 440–1 570 × ~0.9 KB | 1.3–1.4 |
+| Heartbeat (WS sống, nhịp 50–60 s) | 1 440–1 570 × ~0.9 KB | 1.3–1.4 |
 | WS ping/pong | 3 456 × ~0.22 KB | 0.75 |
 | Events (đã gom) | ~300 sự kiện × ~120 B, gzip | < 0.05 |
-| Policy (khi đổi) | vài lần × 5 KB | < 0.05 |
+| Policy (khi đổi) | vài lần × 5–8 KB mỗi thiết bị (cả body đã ký mỗi lần lưu; 2 000 domain ≈ 170 KB, mức trần 20 000 ≈ 1,7 MB) | < 0.05 (điển hình) |
 | Làm mới token | 96 × ~0.93 KB (trên kết nối HTTP/2 sẵn có) | ≈ 0.09 |
 | DNS upstream | Có cũng như không có OGK (cache còn giảm bớt) | — |
-| **Tổng** | | **≈ 2.3 MB** (< 3 MB mục tiêu G6) |
+| **Tổng, WS sống** | | **≈ 2.3 MB** (< 3 MB mục tiêu G6) |
+
+**WS đứt (mọi máy cho đến T-044).** Agent gửi heartbeat mỗi 10 s nên 8 640 × 0,885 KB ≈ **7,6 MB/ngày** chỉ riêng heartbeat; cộng sự kiện, policy và làm mới token (không có ping/pong WS) thì tổng ≈ **7,8 MB/ngày**. Tổng 2,3 MB của G6 vì vậy chỉ đúng khi WS sống; trước T-044 mức này bị vượt theo thiết kế và bản demo phải nói rõ. (Giới hạn heartbeat 12/phút/thiết bị, burst 6 không bị chạm: 6 nhịp mỗi phút.)
+
+Danh sách domain lớn làm thay đổi dòng Policy: hai lần lưu một danh sách 20 000 domain đã vượt G6, nên việc ít lưu là quan trọng ở đó. Caddy `encode` không giúp được agent vì agent gửi `Accept-Encoding: identity`, nên cả body đi qua đường truyền (số đo của T-020: chữ ký phủ cả body nên không thể gửi phần chênh lệch nếu không đổi giao thức).
 
 Muốn giảm thêm: tăng ping lên 45 s nếu router cho phép, hoặc chỉ mở WS khi máy có người dùng.
 
@@ -714,6 +721,7 @@ Muốn giảm thêm: tăng ping lên 45 s nếu router cho phép, hoặc chỉ m
 | L9 DoH bị chặn | Ethernet | `tls.handshake.extensions_server_name contains "dns"` | Có ClientHello tới `cloudflare-dns.com` nào lọt không? |
 | L10 Offline/online | Ethernet | `http2 && frame contains "events"` | Rút mạng 5 phút, cắm lại: lô sự kiện gửi mấy request, kích thước, có gửi trùng không |
 | L11 Heartbeat + 304 (chỉ trong lab) | Ethernet | `tcp.port == 443 && http2.type in {0 1}` | Kích thước HPACK của heartbeat thứ 2; 304 có frame DATA không; ETag còn là `"v1"` sau khi Caddy nén không; request nào bị 429 và `retry-after` bằng bao nhiêu |
+| L12 Lưu → giao (T-020, chỉ trong lab) | Loopback của server (Caddy → Uvicorn, HTTP/1.1 thuần, không cần giải mã) | `tcp.port == 8000 && http && (http.request.uri contains "/api/v1/" \|\| http.response)` | Phát hành bằng `OGK_ENV=dev uv run python tools/dev_enroll_code.py --publish --quota 3 3` và ghi lại thời điểm T0. (1) Tìm phản hồi heartbeat đầu tiên mang `latest_policy_version` mới và `GET /policy` 200 ngay sau đó: sau T0 bao lâu (trước T-044 WS đứt nên kỳ vọng trung bình ≈ 5 s và ≤ 10 s + 1,5 RTT, không phải 28 s hay 60 s), bao nhiêu phần của độ trễ là chờ heartbeat, RTT và thời gian truyền (`Content-Length` / tốc độ đường truyền)? Vì sao server không đẩy được ngay tại T0 (NAT, chưa có nudge trước T-044)? (2) So `If-None-Match` với `ETag` và 200 này với một 304 trước đó: phụ huynh đổi khoảng 10 byte, có bao nhiêu byte và đoạn TCP đi qua đường truyền, body có nằm trong IW10 không, vì sao không gửi phần chênh lệch (chữ ký phủ cả body)? (3) Phát hành 3 3, 4 4 và 5 5 trong vòng 10 s, rồi 5 5 lần nữa: agent gửi bao nhiêu `GET /policy` và nhận version nào, lần chạy thứ 4 in gì, có SYN nào giữa lúc phát hành và lúc giao không, vì sao không có 429? |
 
 Quy trình, script sinh traffic và script kiểm capture cho lab L1–L3, L8, L9: `docs/guides/WIRESHARK_LABS.md`.
 
@@ -738,6 +746,7 @@ if settings.dev and (path := os.getenv("SSLKEYLOGFILE")):
 | F4 Heartbeat | 7 + 4 | Persistent HTTP, ETag/304 | `[2-25]`, `[2-48]` |
 | F4 Lệnh khẩn | 7 + 4 + 3 | WebSocket, ping, NAT traversal | `[4-64]`…`[4-68]`, `[3-104]` |
 | F4 Ghép đôi | 7 | REST + token, mã trạng thái 404/409/410/429 | `[2-26]`…`[2-30]`, `[2-32]` |
+| F1.1–F1.2 Sửa luật | 7 | `PUT` + đồng thời lạc quan (`base_version`, 409), version mới có chữ ký, giao qua heartbeat + ETag | `[2-26]`…`[2-30]`, `[2-48]`, `[1-47]`…`[1-49]` |
 | F5 Kênh truyền | 5/6 (TLS) | TLS 1.3, ALPN, SNI, pinning | `[2-16]`, `[2-56]`, `[1-60]`…`[1-64]` |
 | F5 Phiên | 7 | Cookie HttpOnly/Secure/SameSite | `[2-32]`…`[2-41]` |
 | Mạng lab | 3 + 2 | DHCP, ARP, subnet, IPv6 | `[4-44]`…`[4-57]`, `[4-70]`, `[6-44]`…`[6-47]` |
