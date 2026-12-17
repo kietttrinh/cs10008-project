@@ -9,7 +9,7 @@ schema revision this code expects (02 §9).
 Run: ``uv run uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000`` with the ``OGK_*``
 variables set (see ``settings.py``) and the schema migrated by Alembic.
 
-Owner: SV-Server · Task: T-001, T-011, T-012, T-020
+Owner: SV-Server · Task: T-001, T-011, T-012, T-020, T-050
 """
 
 from __future__ import annotations
@@ -31,6 +31,7 @@ from ogk_server.application.profiles import SingleChildBindings
 from ogk_server.application.renew_policies import RenewPolicies
 from ogk_server.auth.device_cache import DeviceStatusCache
 from ogk_server.auth.device_tokens import DeviceTokenService
+from ogk_server.auth.email_lookup import EmailHasher
 from ogk_server.infra.clock import SystemClock
 from ogk_server.infra.db import SCHEMA_REVISION, Database
 from ogk_server.infra.nudger import NoPolicyNudge
@@ -109,6 +110,7 @@ def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
     state.tokens = DeviceTokenService(keys.token, clock)
     state.bindings = SingleChildBindings()  # T-094 replaces it with a query over device_profile
     state.device_cache = DeviceStatusCache(clock)  # current_device reads it; get_uow evicts revokes into it
+    state.email_hasher = EmailHasher(keys.lookup)
     # What agents pin to verify policies and commands: the *policy* key, never the token key.
     state.server_pubkey = base64.b64encode(keys.policy.private.public_key().public_bytes_raw()).decode()
     state.policy_kid = keys.policy.kid
