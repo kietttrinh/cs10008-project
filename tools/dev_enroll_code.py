@@ -1,30 +1,38 @@
 """Dev-only: print a pairing code, so pairing can be demoed before the dashboard exists (T-011).
 
-    uv run python tools/dev_enroll_code.py --demo              # demo parent + child "An" (reused)
-    uv run python tools/dev_enroll_code.py --child <child-id>  # an existing child
-    uv run python tools/dev_enroll_code.py --demo-policy       # next signed policy of the demo child
-    uv run python tools/dev_enroll_code.py --publish --quota 3 3 [--night-lock | --all-open]
+    OGK_ENV=dev uv run python tools/dev_enroll_code.py --demo              # demo parent + child "An"
+    OGK_ENV=dev uv run python tools/dev_enroll_code.py --child <child-id>  # an existing child
+    OGK_ENV=dev uv run python tools/dev_enroll_code.py --demo-policy       # next signed policy of the demo child
+    OGK_ENV=dev uv run python tools/dev_enroll_code.py --publish --quota 3 3 [--night-lock | --all-open]
+
+Every command runs **only** with ``OGK_ENV=dev`` exactly (spec T-050 §2): a server started without
+``OGK_ENV`` is closed, and real codes and policies come from the parent's dashboard, not from a
+shell on the server.
 
 ``--demo-policy`` (T-012) stands in for the parent's policy editor (T-020): it builds the body
 with the shared ``PolicyBody``, signs it with the server's policy key (``OGK_POLICY_KEY_FILE`` /
 ``OGK_POLICY_KID``, the key the agents pinned at pairing) and stores it as the next version, so
 the VM demo can show heartbeat → ``GET /policy`` 200 → 304, and again 200 after a second run.
-It runs only with ``OGK_ENV=dev`` (fail closed); pairing codes still only refuse ``prod`` (T-050).
 
 ``--publish`` (T-020) is the parent's edit of the quotas and the 7×48 grids, through the real
 ``PublishPolicy`` use case (version check, validation, signature, audit row) as the demo parent
 "Mẹ": ``--quota WEEKDAY WEEKEND`` (minutes) and/or ``--night-lock`` / ``--all-open``. What is not
 given stays as the latest policy has it, so run it after ``--demo-policy`` to keep the demo rules.
-``--quota 3 3`` is the F1.1 acceptance setting. Same ``OGK_ENV=dev`` rule and server key settings.
+``--quota 3 3`` is the F1.1 acceptance setting. Same server key settings as ``--demo-policy``.
 
-The code is issued through the real use case (``IssueEnrollCode``) on behalf of the child's parent,
-so pairing records that parent's consent exactly as the dashboard will (T-050 ``/enroll-codes``).
+The code is issued through the real use case (``IssueEnrollCode``) on behalf of the child's
+parent, with the current ``CONSENT_VERSION``, so pairing records that parent's consent exactly as
+the dashboard will (T-050 ``/enroll-codes``).
+
+The demo parent (``demo-parent@ogk.example``) can log in: its ``email_hash`` uses the server's
+lookup key (``OGK_LOOKUP_KEY_FILE``, the same file as the server) and its password comes from
+``OGK_DEMO_PASSWORD`` or a prompt; there is no fixed password in the repository. Setting
+``OGK_DEMO_PASSWORD`` again replaces the demo parent's password.
 Reads ``OGK_DATABASE_URL`` (default ``sqlite+aiosqlite:///./ogk.db``); run ``alembic upgrade head``
-first. Refuses ``OGK_ENV=prod``: real codes come from the parent, not from a shell on the server.
-Demo data uses the reserved ``.example`` domain (forbidden list 5) and placeholder "encrypted"
-fields until AES-GCM exists (T-051).
+first. Demo data uses the reserved ``.example`` domain (forbidden list 5); ``*_enc`` fields are
+plain text until AES-GCM exists (T-051).
 
-Owner: SV-Server · Task: T-011, T-012, T-020
+Owner: SV-Server · Task: T-011, T-012, T-020, T-050
 """
 
 from __future__ import annotations
@@ -32,7 +40,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
-import hashlib
+import getpass
 import os
 import sys
 import uuid
@@ -43,17 +51,21 @@ from typing import Any
 from ogk_core.crypto.signing import sign
 from ogk_core.domain.schedule import MINUTES_PER_DAY, Schedule
 from ogk_core.protocol.messages import PolicyBody
+from ogk_server.application.emails import normalise_email
 from ogk_server.application.enroll import CONSENT_VERSION, ENROLL_CODE_TTL, IssueEnrollCode
 from ogk_server.application.policy_edit import PolicyEdit
 from ogk_server.application.ports import Actor
 from ogk_server.application.publish_policy import PolicyConflict, PublishPolicy, PublishResult
+from ogk_server.auth.email_lookup import EmailHasher
+from ogk_server.auth.passwords import PasswordService
 from ogk_server.infra.clock import SystemClock
 from ogk_server.infra.db import Database
+from ogk_server.infra.field_cipher import PlainFieldCipher
 from ogk_server.infra.models import Child, Parent, Policy
 from ogk_server.infra.nudger import NoPolicyNudge
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.uow import SqlUnitOfWork
-from ogk_server.settings import KeyFileError, Settings, SigningKey, load_signing_key
+from ogk_server.settings import LOOKUP_KEY_LEN, KeyFileError, Settings, SigningKey, load_raw_key, load_signing_key
 from ogk_server.web.schedule_settings import GetScheduleSettings
 from pydantic import ValidationError
 from sqlalchemy import func, make_url, select
@@ -65,23 +77,72 @@ DEMO_PARENT_DISPLAY = "Mẹ"  # shown to the child as "set by" (NT4)
 DEMO_POLICY_LIFETIME = timedelta(days=7)
 
 
-async def _demo_family(db: Database) -> tuple[uuid.UUID, uuid.UUID]:
-    """(parent_id, child_id) of the demo family, created on first use and reused afterwards."""
-    email_hash = hashlib.sha256(DEMO_EMAIL.encode()).hexdigest()
+class DemoSetupError(Exception):
+    """The demo parent cannot be set up (no lookup key, no password); the message says why."""
+
+
+async def _demo_family(db: Database, email_hash: str, pw_hash: str | None) -> tuple[uuid.UUID, uuid.UUID]:
+    """(parent_id, child_id) of the demo family, created on first use and reused afterwards.
+
+    ``pw_hash`` replaces the demo parent's password when given; a new demo parent needs one.
+    """
+    cipher = PlainFieldCipher()  # AES-GCM adapter: T-051
     async with db.sessions() as session, session.begin():
         parent = await session.scalar(select(Parent).where(Parent.email_hash == email_hash))
         if parent is None:
+            if pw_hash is None:
+                raise DemoSetupError("a new demo parent needs a password")
             parent = Parent(
-                email_enc="dev-placeholder", email_hash=email_hash, pw_hash="!", account_name_enc=DEMO_PARENT_DISPLAY
+                email_enc=cipher.encrypt(normalise_email(DEMO_EMAIL)),
+                email_hash=email_hash,
+                pw_hash=pw_hash,
+                account_name_enc=cipher.encrypt(DEMO_PARENT_DISPLAY),
             )
             session.add(parent)
             await session.flush()
+        elif pw_hash is not None:
+            parent.pw_hash = pw_hash
         child = await session.scalar(select(Child).where(Child.parent_id == parent.id).limit(1))
         if child is None:
-            child = Child(parent_id=parent.id, display_name_enc="An", birth_year=DEMO_BIRTH_YEAR)
+            child = Child(parent_id=parent.id, display_name_enc=cipher.encrypt("An"), birth_year=DEMO_BIRTH_YEAR)
             session.add(child)
             await session.flush()
         return parent.id, child.id
+
+
+def _demo_email_hash() -> str:
+    """``email_hash`` with the server's lookup key, so the demo parent can log in to that server."""
+    path = os.environ.get("OGK_LOOKUP_KEY_FILE")
+    if not path:
+        raise DemoSetupError("set OGK_LOOKUP_KEY_FILE to the server's lookup key file")
+    try:
+        return EmailHasher(load_raw_key(Path(path), LOOKUP_KEY_LEN)).hash(DEMO_EMAIL)
+    except KeyFileError as error:
+        raise DemoSetupError(str(error)) from None
+
+
+async def _demo_pw_hash(new_parent: bool) -> str | None:
+    """Argon2id hash of ``OGK_DEMO_PASSWORD``, or of a typed password for a new demo parent."""
+    password = os.environ.get("OGK_DEMO_PASSWORD")
+    if password is None and new_parent:
+        password = getpass.getpass("Password for the demo parent (demo-parent@ogk.example): ")
+    if password is None:
+        return None
+    if not password:
+        raise DemoSetupError("the demo password must not be empty")
+    return await PasswordService().hash(password)
+
+
+async def _demo_exists(db: Database, email_hash: str) -> bool:
+    async with db.sessions() as session:
+        return await session.scalar(select(Parent.id).where(Parent.email_hash == email_hash)) is not None
+
+
+async def _ensure_demo_family(db: Database) -> tuple[uuid.UUID, uuid.UUID]:
+    """The demo family, with a parent who can log in (``--demo``, ``--demo-policy``, ``--publish``)."""
+    email_hash = _demo_email_hash()
+    pw_hash = await _demo_pw_hash(new_parent=not await _demo_exists(db, email_hash))
+    return await _demo_family(db, email_hash, pw_hash)
 
 
 async def _parent_of(db: Database, child_id: uuid.UUID) -> uuid.UUID | None:
@@ -94,7 +155,7 @@ async def issue(database_url: str, child_id: uuid.UUID | None) -> tuple[str, uui
     db = Database(database_url)
     try:
         if child_id is None:
-            parent_id, child_id = await _demo_family(db)
+            parent_id, child_id = await _ensure_demo_family(db)
         else:
             found = await _parent_of(db, child_id)
             if found is None:
@@ -144,7 +205,7 @@ async def publish_demo_policy(database_url: str, key: SigningKey) -> tuple[int, 
     """Sign and store the demo child's next policy version; (version, child_id)."""
     db = Database(database_url)
     try:
-        parent_id, child_id = await _demo_family(db)
+        parent_id, child_id = await _ensure_demo_family(db)
         issued_at = SystemClock().wall().replace(microsecond=0)
         async with db.sessions() as session, session.begin():
             latest = await session.scalar(select(func.max(Policy.version)).where(Policy.child_id == child_id))
@@ -178,7 +239,7 @@ async def publish_edit(
     """
     db = Database(database_url)
     try:
-        parent_id, child_id = await _demo_family(db)
+        parent_id, child_id = await _ensure_demo_family(db)
         actor = Actor.parent(parent_id, display=DEMO_PARENT_DISPLAY)
         clock = SystemClock()
         current = await GetScheduleSettings(SqlUnitOfWork(db.read_sessions, clock, read_only=True))(actor, child_id)
@@ -288,15 +349,22 @@ def _publish(database_url: str, args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse(argv)
-    if os.environ.get("OGK_ENV") == "prod":
-        print("refused: OGK_ENV=prod — pairing codes and policies come from the parent's dashboard", file=sys.stderr)
+    if os.environ.get("OGK_ENV") != "dev":
+        # Fail closed: the server treats anything but dev as prod, and --demo-policy / --publish sign
+        # with the key every agent pins.
+        print(
+            "refused: runs only with OGK_ENV=dev — real pairing codes and policies come from the parent's dashboard",
+            file=sys.stderr,
+        )
         return 2
-    if (args.demo_policy or args.publish) and os.environ.get("OGK_ENV") != "dev":
-        # Fail closed: it signs with the key every agent pins; the server treats anything else as prod.
-        flag = "--demo-policy" if args.demo_policy else "--publish"
-        print(f"refused: {flag} runs only with OGK_ENV=dev (it signs with the server's policy key)", file=sys.stderr)
+    try:
+        return _run(args, _database_url())
+    except DemoSetupError as error:
+        print(f"cannot set up the demo parent: {error}", file=sys.stderr)
         return 2
-    database_url = _database_url()
+
+
+def _run(args: argparse.Namespace, database_url: str) -> int:
     if args.publish:
         return _publish(database_url, args)
     if args.demo_policy:

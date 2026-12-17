@@ -1,4 +1,4 @@
-"""Tests for tools/dev_enroll_code.py (dev-only pairing code, demo policy, publish). Owner: SV-Server · Task: T-011, T-012, T-020."""
+"""Tests for tools/dev_enroll_code.py (dev-only pairing code, demo policy, publish). Owner: SV-Server · Task: T-011, T-012, T-020, T-050."""
 
 from __future__ import annotations
 
@@ -8,15 +8,19 @@ import importlib.util
 import os
 import pathlib
 import re
+import sys
 import uuid
 from datetime import UTC, timedelta
 
 import pytest
+from argon2 import PasswordHasher
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from ogk_core.crypto.signing import verify
 from ogk_core.domain.policy_parser import parse_policy_body
 from ogk_core.domain.schedule import Schedule
 from ogk_core.protocol.messages import SignedEnvelope, normalize_enroll_code
+from ogk_server.auth.email_lookup import EmailHasher
+from ogk_server.auth.passwords import PasswordService
 from ogk_server.infra.models import AuditLog, Base, Child, EnrollCode, Parent, Policy
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
@@ -32,6 +36,23 @@ CODE = re.compile(
 )  # anchored: a UUID like …-4652-1234-… also looks like a code
 
 
+LOOKUP_KEY = os.urandom(32)
+DEMO_PW = "demo password 2026"  # test-only
+
+
+@pytest.fixture(autouse=True)
+def dev_environment(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """What a developer sets: OGK_ENV=dev, the server's lookup key, a demo password."""
+    key = tmp_path / "lookup.key"
+    key.write_bytes(LOOKUP_KEY)
+    key.chmod(0o600)
+    monkeypatch.setenv("OGK_ENV", "dev")
+    monkeypatch.setenv("OGK_LOOKUP_KEY_FILE", str(key))
+    monkeypatch.setenv("OGK_DEMO_PASSWORD", DEMO_PW)
+    cheap = PasswordHasher(time_cost=1, memory_cost=8, parallelism=1)  # the real parameters are slow
+    monkeypatch.setattr(tool, "PasswordService", lambda: PasswordService(cheap))
+
+
 @pytest.fixture
 def database(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib.Path:
     """A migrated-schema SQLite file that the tool finds through OGK_DATABASE_URL."""
@@ -40,7 +61,6 @@ def database(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib
     Base.metadata.create_all(engine)
     engine.dispose()
     monkeypatch.setenv("OGK_DATABASE_URL", f"sqlite+aiosqlite:///{path}")
-    monkeypatch.delenv("OGK_ENV", raising=False)
     return path
 
 
@@ -83,7 +103,7 @@ def test_demo_data_uses_a_reserved_domain(database: pathlib.Path) -> None:
     assert "ogk.example" in tool.DEMO_EMAIL
     tool.main(["--demo"])
     (parent,) = _rows(database, Parent)
-    assert parent.email_hash == hashlib.sha256(tool.DEMO_EMAIL.encode()).hexdigest()
+    assert parent.email_enc == tool.DEMO_EMAIL
 
 
 def test_code_for_an_existing_child_is_issued_by_its_parent(
@@ -103,14 +123,86 @@ def test_unknown_child_is_an_error(database: pathlib.Path, capsys: pytest.Captur
     assert _rows(database, EnrollCode) == []
 
 
-def test_refuses_to_run_in_production(
-    database: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize("env", [None, "", "prod", "production", "staging", "DEV", "dev "])
+def test_dev_cli_refuses_without_ogk_env_dev(
+    database: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], env: str | None
 ) -> None:
-    """Real codes come from the parent's dashboard (T-050), never from a shell on the server."""
-    monkeypatch.setenv("OGK_ENV", "prod")
+    """Only OGK_ENV=dev exactly: a server host without OGK_ENV is closed (spec T-050 §2)."""
+    if env is None:
+        monkeypatch.delenv("OGK_ENV")
+    else:
+        monkeypatch.setenv("OGK_ENV", env)
     assert tool.main(["--demo"]) == 2
-    assert "prod" in capsys.readouterr().err
+    assert "OGK_ENV=dev" in capsys.readouterr().err
     assert _rows(database, Parent) == []
+
+
+def test_refuses_pairing_codes_for_a_child_too(database: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    tool.main(["--demo"])
+    (child,) = _rows(database, Child)
+    monkeypatch.setenv("OGK_ENV", "prod")
+    assert tool.main(["--child", str(child.id)]) == 2
+    assert len(_rows(database, EnrollCode)) == 1
+
+
+def test_demo_parent_can_log_in_with_the_server_lookup_key_and_demo_password(database: pathlib.Path) -> None:
+    assert tool.main(["--demo"]) == 0
+    (parent,) = _rows(database, Parent)
+    assert parent.email_hash == EmailHasher(LOOKUP_KEY).hash(tool.DEMO_EMAIL)
+    assert PasswordHasher().verify(parent.pw_hash, DEMO_PW)
+    assert DEMO_PW not in parent.pw_hash
+
+
+def test_demo_password_is_asked_when_not_in_the_environment(
+    database: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OGK_DEMO_PASSWORD")
+    monkeypatch.setattr(tool.getpass, "getpass", lambda prompt: "typed at the prompt")
+    assert tool.main(["--demo"]) == 0
+    (parent,) = _rows(database, Parent)
+    assert PasswordHasher().verify(parent.pw_hash, "typed at the prompt")
+
+
+def test_existing_demo_parent_keeps_its_password_without_a_new_one(
+    database: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tool.main(["--demo"])
+    monkeypatch.delenv("OGK_DEMO_PASSWORD")
+    monkeypatch.setattr(tool.getpass, "getpass", lambda prompt: pytest.fail("must not prompt"))
+    assert tool.main(["--demo"]) == 0
+    (parent,) = _rows(database, Parent)
+    assert PasswordHasher().verify(parent.pw_hash, DEMO_PW)
+
+
+def test_demo_password_can_be_replaced(database: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    tool.main(["--demo"])
+    monkeypatch.setenv("OGK_DEMO_PASSWORD", "another demo password")
+    tool.main(["--demo"])
+    (parent,) = _rows(database, Parent)
+    assert PasswordHasher().verify(parent.pw_hash, "another demo password")
+
+
+@pytest.mark.parametrize(
+    "problem",
+    ["missing", pytest.param("unsafe", marks=pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes"))],
+)
+def test_demo_needs_the_server_lookup_key(
+    database: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], problem: str
+) -> None:
+    if problem == "missing":
+        monkeypatch.delenv("OGK_LOOKUP_KEY_FILE")
+    else:
+        pathlib.Path(os.environ["OGK_LOOKUP_KEY_FILE"]).chmod(0o644)
+    assert tool.main(["--demo"]) == 2
+    assert "cannot set up the demo parent" in capsys.readouterr().err
+    assert _rows(database, Parent) == []
+
+
+def test_issued_code_is_audited_with_the_current_consent_version(database: pathlib.Path) -> None:
+    tool.main(["--demo"])
+    (row,) = _rows(database, AuditLog)
+    assert row.action == "device.enroll_code_issued"
+    assert row.new_value["consent_version"] == tool.CONSENT_VERSION
 
 
 @pytest.mark.parametrize("argv", [[], ["--demo", "--child", str(uuid.uuid4())], ["--child", "not-a-uuid"]])
@@ -138,7 +230,6 @@ def test_warns_when_falling_back_to_the_default_database(
     engine.dispose()
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("OGK_DATABASE_URL", raising=False)
-    monkeypatch.delenv("OGK_ENV", raising=False)
     assert tool.main(["--demo"]) == 0
     captured = capsys.readouterr()
     assert "OGK_DATABASE_URL" in captured.err and "./ogk.db" in captured.err
@@ -175,10 +266,6 @@ def policy_key(database: pathlib.Path, tmp_path: pathlib.Path, monkeypatch: pyte
         path.chmod(0o600)
         monkeypatch.setenv(f"OGK_{name.upper()}_KEY_FILE", str(path))
         keys[name] = key
-    lookup = tmp_path / "lookup.key"
-    lookup.write_bytes(os.urandom(32))
-    lookup.chmod(0o600)
-    monkeypatch.setenv("OGK_LOOKUP_KEY_FILE", str(lookup))
     monkeypatch.setenv("OGK_PUBLIC_ORIGIN", "http://127.0.0.1:8000")
     monkeypatch.setenv("OGK_TOKEN_KID", "tok-2026-12")
     monkeypatch.setenv("OGK_POLICY_KID", POLICY_KID)
