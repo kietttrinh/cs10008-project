@@ -13,16 +13,19 @@ import json
 import os
 import re
 import secrets
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from ipaddress import ip_address, ip_network
 from pathlib import Path, PureWindowsPath
+from subprocess import TimeoutExpired
 from tempfile import NamedTemporaryFile
 from typing import Any, Protocol, TypedDict
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError, model_validator
 
-from ogk_agent.platform.ports import DohBackupError, DohBlocker, DohEndpoint, DohStatus, WriterLock
+from ogk_agent.platform.ports import DohBackupError, DohBlocker, DohEndpoint, DohStatus, DotRuleStatus, WriterLock
+from ogk_agent.platform.windows.address_ranges import Address, exclude_address, validate_exempt_address
 from ogk_agent.platform.windows.commandrun import (
     CommandRunner,
     PowerShell,
@@ -91,13 +94,12 @@ _SYSTEM_PROGRAMS = (
     r"SysWOW64\WindowsPowerShell\v1.0\powershell.exe",
 )
 # Leave 127.0.0.0/8 and ::1 available so these programs can still query the local agent.
-_NON_LOOPBACK = address_list(
-    (
-        "0.0.0.0-126.255.255.255",
-        "128.0.0.0-255.255.255.255",
-        "::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
-    )
+_NON_LOOPBACK_RANGES = (
+    ("0.0.0.0", "126.255.255.255"),  # noqa: S104 - lower bound of a block range
+    ("128.0.0.0", "255.255.255.255"),
+    ("::2", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"),
 )
+_NON_LOOPBACK = address_list([f"{first}-{last}" for first, last in _NON_LOOPBACK_RANGES])
 
 
 @dataclass(frozen=True, slots=True)
@@ -385,7 +387,10 @@ def _group_addresses(endpoints: Sequence[DohEndpoint]) -> dict[str, list[str]]:
         if not endpoint.ips:
             raise ValueError("Expected at least one address per DoH endpoint")
         for raw_address in endpoint.ips:
-            address = checked_address(raw_address)
+            try:
+                address = checked_address(raw_address)
+            except ValueError:
+                raise ValueError("Invalid DoH endpoint address") from None
             comparable = getattr(address, "ipv4_mapped", None) or address
             if not comparable.is_loopback:
                 groups.setdefault(host.lower(), []).append(str(address))
@@ -427,10 +432,23 @@ def _dns_programs(environ: Mapping[str, str], is_file: Callable[[PureWindowsPath
     return list(dict.fromkeys(programs))
 
 
-def _rule_plan(groups: dict[str, list[str]], programs: Sequence[PureWindowsPath]) -> list[_Rule]:
+def _tcp_dot_remotes(exempt: Address) -> str:
+    """Build the TCP block around one resolver, keeping the original loopback gaps.
+
+    Owner: SV-Client · Task: T-082
+    """
+    ranges = ((ip_address(first), ip_address(last)) for first, last in _NON_LOOPBACK_RANGES)
+    return address_list(
+        [str(first) if first == last else f"{first}-{last}" for first, last in exclude_address(ranges, exempt)]
+    )
+
+
+def _rule_plan(
+    groups: dict[str, list[str]], programs: Sequence[PureWindowsPath], *, dot_exempt: Address | None = None
+) -> list[_Rule]:
     """Build the checked rules before touching either the firewall or registry.
 
-    Owner: SV-Client · Task: T-081
+    Owner: SV-Client · Tasks: T-081, T-082
     """
     plan = []
     for host, addresses in groups.items():
@@ -439,10 +457,17 @@ def _rule_plan(groups: dict[str, list[str]], programs: Sequence[PureWindowsPath]
             plan.append(_Rule(checked_name(f"{_RULE_PREFIX}DoH {host} {protocol} 443"), protocol, "443", remotes))
     for protocol in ("TCP", "UDP"):
         name = checked_name(f"{_RULE_PREFIX}DoT {protocol} 853")
-        plan.append(_Rule(name, protocol, "853", _NON_LOOPBACK))
+        remotes = _tcp_dot_remotes(dot_exempt) if protocol == "TCP" and dot_exempt is not None else _NON_LOOPBACK
+        plan.append(_Rule(name, protocol, "853", remotes))
         for path in programs:
             name = checked_name(f"{_RULE_PREFIX}DNS {path.name} {protocol} 53")
             plan.append(_Rule(name, protocol, "53", _NON_LOOPBACK, checked_program_path(path)))
+    if dot_exempt is not None:
+        # The global block has a gap, so these executables need their own block at that address.
+        remotes = address_list([str(dot_exempt)])
+        for path in programs:
+            name = checked_name(f"{_RULE_PREFIX}DoT {path.name} TCP 853")
+            plan.append(_Rule(name, "TCP", "853", remotes, checked_program_path(path)))
     return plan
 
 
@@ -576,6 +601,34 @@ def _check_enabled(rows: Sequence[Mapping[str, Any]], rules: Sequence[_Rule]) ->
         raise RuntimeError(_ENABLE_UNCONFIRMED)
 
 
+def _rule_key(rule: _Rule) -> tuple[Any, ...]:
+    """Describe a planned 853 rule in the same comparable shape as `_row_key`.
+
+    Owner: SV-Client · Task: T-082
+    """
+    program = None if rule.program is None else PureWindowsPath(rule.program)
+    return (
+        rule.name.casefold(),
+        rule.protocol.casefold(),
+        (rule.port,),
+        _normalise_remote(_remote_items(rule.remotes)),
+        program,
+    )
+
+
+def _row_key(row: Mapping[str, Any], environ: Mapping[str, str]) -> tuple[Any, ...]:
+    """Describe one live rule row; an unparseable address or program raises and is judged a mismatch.
+
+    Owner: SV-Client · Task: T-082
+    """
+    program, name, protocol = row.get("Program"), row.get("DisplayName"), row.get("Protocol")
+    if not isinstance(program, str) or not isinstance(name, str) or not isinstance(protocol, str):
+        raise TypeError("Unexpected rule row")
+    path = None if program.casefold() == "any" else PureWindowsPath(_expand_variables(program, environ))
+    ports = tuple(item.casefold() for item in _as_texts(row.get("RemotePort")))
+    return name.casefold(), protocol.casefold(), ports, _normalise_remote(_as_texts(row.get("RemoteAddress"))), path
+
+
 class _RuleStore(Protocol):
     """The few firewall operations that `apply` needs, so a test can fail any one of them.
 
@@ -617,6 +670,22 @@ _DESCRIBE_RULE = (
     " Enabled = $r.Enabled.ToString(); Action = $r.Action.ToString(); Direction = $r.Direction.ToString();"
     " Profile = $r.Profile.ToString(); Protocol = $p.Protocol; RemotePort = $p.RemotePort;"
     " RemoteAddress = $a.RemoteAddress; Program = $f.Program } }"
+)
+
+# Every enabled DoT rule that OGK owns, read from the effective policy. Wildcard `*` also matches the
+# per-program names (`OGK block DoT <exe> TCP 853`). `Where-Object` drops look-alike rules of other apps.
+_ACTIVE_DOT_RULES = (
+    *allow_missing(
+        "Get-NetFirewallRule", "-PolicyStore", "ActiveStore", "-DisplayName", "'OGK block DoT *'", "-Enabled", "True"
+    ),
+    "|",
+    "Where-Object",
+    f"{{ {_OWNED} }}",
+    "|",
+    "ForEach-Object",
+    "{ $r = $_; $p = $r | Get-NetFirewallPortFilter; $a = $r | Get-NetFirewallAddressFilter;"
+    " $f = $r | Get-NetFirewallApplicationFilter; [pscustomobject]@{ DisplayName = $r.DisplayName;"
+    " Protocol = $p.Protocol; RemotePort = $p.RemotePort; RemoteAddress = $a.RemoteAddress; Program = $f.Program } }",
 )
 
 
@@ -858,18 +927,33 @@ class WindowsDohBlocker(DohBlocker):
             self._restore_policies(saved, _PROXY_POLICIES, proxy_keys)
             self._backup.put(_BACKUP_KEY, saved)
 
-    def apply(self, endpoints: Sequence[DohEndpoint], *, allow_proxy: bool = False) -> None:
+    def apply(
+        self, endpoints: Sequence[DohEndpoint], *, allow_proxy: bool = False, dot_server: str | None = None
+    ) -> None:
         """Check the plan, save the originals, replace the rules as one generation, then set the policies.
 
-        Owner: SV-Client · Tasks: T-081, T-083
+        Owner: SV-Client · Tasks: T-081, T-082, T-083
         """
-        plan = _rule_plan(_group_addresses(endpoints), _dns_programs(self._environ, self._is_file))
+        target = validate_exempt_address(dot_server) if dot_server is not None else None
+        plan = _rule_plan(
+            _group_addresses(endpoints),
+            _dns_programs(self._environ, self._is_file),
+            dot_exempt=None if isinstance(target, str) else target,
+        )
         rules = self._numbered(plan)
         policies = _DNS_POLICIES if allow_proxy else _DNS_POLICIES + _PROXY_POLICIES
-        with self._lock.acquire():
-            saved = self._save_policies(policies)
-            self._replace_rules(self._reserve(plan, rules))
-            self._write_policies(policies, saved, allow_proxy)
+        try:
+            with self._lock.acquire():
+                saved = self._save_policies(policies)
+                self._replace_rules(self._reserve(plan, rules))
+                self._write_policies(policies, saved, allow_proxy)
+        except TimeoutExpired:
+            # A subprocess timeout includes the command, including addresses and executable paths.
+            raise RuntimeError("doh_apply_failed") from None
+        except OSError as exc:
+            if exc.filename is not None:
+                raise RuntimeError("doh_apply_failed") from None
+            raise
 
     def restore(self) -> None:
         """Undo the firewall (every generation and legacy rule) and the policies saved by any version.
@@ -884,6 +968,31 @@ class WindowsDohBlocker(DohBlocker):
                 pending: PolicyBackup = {"values": saved["values"].copy(), "created_keys": saved["created_keys"]}
                 self._restore_policies(pending, _DNS_POLICIES + _PROXY_POLICIES, set(saved["created_keys"]))
                 self._backup.put(_BACKUP_KEY, None)
+
+    def dot_exemption_status(self, address: str | None) -> DotRuleStatus:
+        """Compare every enabled DoT rule with the plan that `apply` builds for this resolver.
+
+        `None` means "no exemption wanted", so a hole left by an earlier strict apply shows up as a
+        mismatch. The check reads the effective policy and takes no writer lock.
+
+        Owner: SV-Client · Task: T-082
+        """
+        target = None if address is None else validate_exempt_address(address)
+        if isinstance(target, str):
+            # Loopback would subtract nothing and look like a full block, so refuse it up front.
+            return "mismatch"
+        try:
+            rows = self._shell.rows(*_ACTIVE_DOT_RULES)
+            if not rows:
+                return "missing"
+            programs = _dns_programs(self._environ, self._is_file)
+            expected = [rule for rule in _rule_plan({}, programs, dot_exempt=target) if rule.port == "853"]
+            # A Counter, not a dict by name: System32 and SysWOW64 rules can share a display name.
+            same = Counter(_row_key(row, self._environ) for row in rows) == Counter(map(_rule_key, expected))
+        except Exception:
+            # Provider errors can contain the arguments. Only the fixed status leaves this method.
+            return "mismatch"
+        return "ok" if same else "mismatch"
 
     def status(self) -> DohStatus:
         """Count enabled rules by kind and list matching policies without showing their data.

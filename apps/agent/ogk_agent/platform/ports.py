@@ -374,13 +374,18 @@ class DohStatus:
     dns_rules: int = 0
 
 
+type DotRuleStatus = Literal["ok", "mismatch", "missing"]
+
+
 class DohBlocker(Protocol):
     """Closes the DNS-over-HTTPS side doors. Everything OGK creates is named `OGK ...`."""
 
-    def apply(self, endpoints: Sequence[DohEndpoint], *, allow_proxy: bool = False) -> None:
-        """Apply DNS protections and optionally leave browser proxies enabled.
+    def apply(
+        self, endpoints: Sequence[DohEndpoint], *, allow_proxy: bool = False, dot_server: str | None = None
+    ) -> None:
+        """Apply DNS protections with optional browser proxies and a strict DoT resolver.
 
-        Owner: SV-Client · Task: T-081
+        Owner: SV-Client · Tasks: T-081, T-082
         """
 
     def restore(self) -> None:
@@ -390,6 +395,12 @@ class DohBlocker(Protocol):
         """
 
     def status(self) -> DohStatus: ...
+
+    def dot_exemption_status(self, address: str | None) -> DotRuleStatus:
+        """Compare the active 853 rules with the plan for this resolver (`None`: no exemption) without changing them.
+
+        Owner: SV-Client · Task: T-082
+        """
 
 
 # ---------------------------------------------------------------- port 53 owner (T-031)

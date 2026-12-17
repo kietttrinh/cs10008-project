@@ -972,3 +972,295 @@ def test_t083_a_registry_failure_after_the_swap_keeps_the_new_rules_and_a_retry_
     assert_converged(harness, unrelated)
     assert harness.blocker.status().browser_policies  # every policy was applied and reads back
     assert len(registry.values) == 13
+
+
+@pytest.mark.parametrize(
+    ("literal", "v4_endpoints", "v6_endpoints"),
+    [
+        ("192.0.2.1", ("192.0.2.0", "192.0.2.2"), ()),
+        ("2001:db8::53", (), ("2001:db8::52", "2001:db8::54")),
+    ],
+)
+def test_t082_strict_plan_exempts_only_one_tcp_target_and_reblocks_listed_programs(
+    literal: str,
+    v4_endpoints: tuple[str, ...],
+    v6_endpoints: tuple[str, ...],
+) -> None:
+    from ipaddress import ip_address
+
+    from ogk_agent.platform.windows.firewall import _dns_programs, _remote_items, _rule_plan
+
+    programs = _dns_programs({"ProgramFiles": r"C:\Apps", "SystemRoot": r"C:\Windows"}, lambda _: True)
+    groups = {"one.test": [literal]}
+    baseline = _rule_plan(groups, programs)
+    assert _rule_plan(groups, programs, dot_exempt=None) == baseline
+    plan = _rule_plan(groups, programs, dot_exempt=ip_address(literal))
+    tcp = next(rule for rule in plan if rule.name == "OGK block DoT TCP 853")
+    expected = next(rule for rule in baseline if rule.name == tcp.name)
+    extra = [rule for rule in plan if rule.port == "853" and rule.program is not None]
+    assert [rule for rule in plan if rule != tcp and rule not in extra] == [
+        rule for rule in baseline if rule != expected
+    ]
+    assert [(rule.name, rule.program) for rule in extra] == [
+        (f"OGK block DoT {path.name} TCP 853", str(path)) for path in programs
+    ]
+    assert all(rule.protocol == "TCP" and _remote_items(rule.remotes) == [literal] for rule in extra)
+    version, removed = ip_address(literal).version, int(ip_address(literal))
+    before = _normalise_remote(_remote_items(expected.remotes))
+    span = next((v, a, b) for v, a, b in before if v == version and a <= removed <= b)
+    assert _normalise_remote(_remote_items(tcp.remotes)) == (before - {span}) | {
+        (version, span[1], removed - 1),
+        (version, removed + 1, span[2]),
+    }
+    assert all(endpoint in tcp.remotes for endpoint in v4_endpoints + v6_endpoints)
+
+
+def test_t082_refused_target_preserves_the_full_plan() -> None:
+    harness = start_state("old-generation")
+    before = list(harness.store.owned_rules().values())
+    harness.blocker.apply(ENDPOINTS, dot_server="::ffff:192.0.2.1")
+    after = list(harness.store.owned_rules().values())
+    assert [{**rule, "group": ""} for rule in after] == [{**rule, "group": ""} for rule in before]
+
+
+def test_t082_failed_strict_apply_preserves_protection_until_retry() -> None:
+    harness = start_state("old-generation")
+    before = harness.store.owned_rules().copy()
+    harness.store.arm(3)
+    with pytest.raises(InjectedFault):
+        harness.blocker.apply(ENDPOINTS, dot_server="192.0.2.1")
+    assert harness.store.owned_rules() == before
+
+    harness.store.heal()
+    harness.blocker.apply(ENDPOINTS, dot_server="192.0.2.1")
+    assert harness.store.enabled_ids() == harness.new_ids()
+    tcp = next(rule for rule in harness.store.owned_rules().values() if rule["display"] == "OGK block DoT TCP 853")
+    assert "128.0.0.0-192.0.2.0" in tcp["remotes"]
+
+
+PROGRAM_ENV = {"ProgramFiles": r"C:\Apps", "SystemRoot": r"C:\Windows"}
+
+
+def live_dot_rows(exempt: str | None) -> list[dict[str, Any]]:
+    """Describe the enabled 853 rules the way Windows reports them after a matching apply.
+
+    Owner: SV-Client · Task: T-082
+    """
+    from ipaddress import ip_address
+
+    from ogk_agent.platform.windows.firewall import _dns_programs, _remote_items, _rule_plan
+
+    programs = _dns_programs(PROGRAM_ENV, lambda _: True)
+    plan = _rule_plan({}, programs, dot_exempt=None if exempt is None else ip_address(exempt))
+    return [
+        {
+            "DisplayName": rule.name,
+            "Protocol": rule.protocol,
+            "RemotePort": rule.port,
+            "RemoteAddress": _remote_items(rule.remotes),
+            "Program": rule.program or "Any",
+        }
+        for rule in plan
+        if rule.port == "853"
+    ]
+
+
+def readback(rows: object, address: str | None) -> tuple[str, RecordingRunner]:
+    runner = RecordingRunner(json.dumps(rows) if rows is not None else "")
+    blocker = WindowsDohBlocker(runner=runner, environ=PROGRAM_ENV, is_file=lambda _: True)
+    return blocker.dot_exemption_status(address), runner  # type: ignore[arg-type]
+
+
+def drop_one_program_rule(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return rows[:-1]  # the last rule is a per-program rule
+
+
+def drop_one_of_two_same_named_rules(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    # System32 and SysWOW64 give two rules with the same display name; a name-keyed check misses one.
+    twin = next(row for row in rows if "nslookup.exe" in row["DisplayName"])
+    return [row for row in rows if row is not twin]
+
+
+def program_rule_to_other_address(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [*rows[:-1], {**rows[-1], "RemoteAddress": ["198.51.100.9"]}]
+
+
+def udp_rule_with_a_hole(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    tcp = next(row for row in rows if row["Protocol"] == "TCP" and row["Program"] == "Any")
+    return [{**row, "RemoteAddress": tcp["RemoteAddress"]} if row["Protocol"] == "UDP" else row for row in rows]
+
+
+def tcp_rule_without_a_hole(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    udp = next(row for row in rows if row["Protocol"] == "UDP")
+    return [
+        {**row, "RemoteAddress": udp["RemoteAddress"]} if row["Protocol"] == "TCP" and row["Program"] == "Any" else row
+        for row in rows
+    ]
+
+
+def duplicate_global_rule(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [*rows, rows[0]]
+
+
+def program_rule_for_other_executable(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [*rows[:-1], {**rows[-1], "Program": r"C:\Elsewhere\other.exe"}]
+
+
+MISMATCHES = [
+    drop_one_program_rule,
+    drop_one_of_two_same_named_rules,
+    program_rule_to_other_address,
+    udp_rule_with_a_hole,
+    tcp_rule_without_a_hole,
+    duplicate_global_rule,
+    program_rule_for_other_executable,
+]
+
+
+@pytest.mark.parametrize("address", ["192.0.2.1", "2001:db8::53", None])
+def test_t082_readback_accepts_exactly_the_planned_853_rules(address: str | None) -> None:
+    assert readback(live_dot_rows(address), address)[0] == "ok"
+
+
+@pytest.mark.parametrize("break_rows", MISMATCHES)
+def test_t082_readback_rejects_every_other_set_of_853_rules(
+    break_rows: Callable[[list[dict[str, Any]]], list[dict[str, Any]]],
+) -> None:
+    assert readback(break_rows(live_dot_rows("192.0.2.1")), "192.0.2.1")[0] == "mismatch"
+
+
+def test_t082_readback_of_the_full_block_differs_from_an_exemption_and_the_other_way_round() -> None:
+    assert readback(live_dot_rows(None), "192.0.2.1")[0] == "mismatch"  # exempt wanted, not installed
+    assert readback(live_dot_rows("192.0.2.1"), None)[0] == "mismatch"  # a stale hole under a full-block plan
+    assert readback(live_dot_rows("192.0.2.1"), "192.0.2.2")[0] == "mismatch"  # another resolver
+
+
+def test_t082_readback_without_enabled_rules_is_missing() -> None:
+    assert readback(None, "192.0.2.1")[0] == "missing"
+    assert readback(None, None)[0] == "missing"
+
+
+@pytest.mark.parametrize("refused", ["127.0.0.1", "::1", "::ffff:192.0.2.1", "169.254.0.1", "name.test", "0.0.0.0"])
+def test_t082_readback_refuses_an_ineligible_address_without_running_a_command(refused: str) -> None:
+    # Loopback would subtract nothing and look like a full block, so the address is checked first.
+    status, runner = readback(live_dot_rows(None), refused)
+    assert status == "mismatch" and runner.calls == []
+
+
+def test_t082_readback_only_queries_owned_enabled_rules() -> None:
+    status, runner = readback(live_dot_rows("2001:db8::53"), "2001:db8::53")
+    assert status == "ok"
+    (command,) = runner.calls
+    assert ("-PolicyStore", "ActiveStore") == command[command.index("-PolicyStore") :][:2]
+    assert ("-Enabled", "True") == command[command.index("-Enabled") :][:2]
+    assert "'OGK block DoT *'" in command
+    where = command.index("Where-Object")  # only rules in our own groups, never a look-alike
+    assert "OGK-hard-" in command[where + 1]
+    assert "Get-NetFirewallAddressFilter" in " ".join(command)
+    assert "2001:db8::53" not in " ".join(command)
+
+
+def spans_without(remotes: list[str], literal: str) -> frozenset[tuple[int, int, int]]:
+    """The address spans of a rule after taking one address out, computed with plain integers."""
+    from ipaddress import ip_address
+
+    removed, version = int(ip_address(literal)), ip_address(literal).version
+    result = set()
+    for kind, first, last in _normalise_remote(remotes):
+        if kind == version and first <= removed <= last:
+            result |= {(kind, first, removed - 1)} if first < removed else set()
+            result |= {(kind, removed + 1, last)} if removed < last else set()
+        else:
+            result.add((kind, first, last))
+    return frozenset(result)
+
+
+@pytest.mark.parametrize(
+    "literal",
+    [
+        "128.0.0.1",  # leaves the single address 128.0.0.0 as a bare entry
+        "126.255.255.255",  # the last address of the first range: nothing remains above it
+        "192.0.2.1",
+        "2001:db8::53",
+    ],
+)
+def test_t082_strict_apply_with_listed_programs_passes_the_staged_check(literal: str) -> None:
+    """Run the whole apply with per-program rules, so the staged read-back sees every new rule shape.
+
+    Owner: SV-Client · Task: T-082
+    """
+    harness = Harness(environ=PROGRAM_ENV, is_file=lambda _: True)
+    harness.blocker.apply(ENDPOINTS, dot_server=literal)  # raises doh_stage_mismatch if a rule shape is rejected
+    enabled = {rule["display"]: rule for rule in harness.store.owned_rules().values() if rule["enabled"]}
+    global_tcp = enabled["OGK block DoT TCP 853"]
+    program_rules = [
+        rule
+        for rule in harness.store.rules.values()
+        if rule["port"] == "853" and rule["program"] != "Any" and rule["enabled"]
+    ]
+    assert len(program_rules) == 10  # 4 browsers + 3 system tools, each in System32 and SysWOW64
+    assert all(rule["protocol"] == "TCP" and rule["remotes"] == [literal] for rule in program_rules)
+    # Same names for System32 and SysWOW64 copies: both rules exist, not one.
+    assert [rule["display"] for rule in program_rules].count("OGK block DoT nslookup.exe TCP 853") == 2
+    baseline = {"0.0.0.0-126.255.255.255", "128.0.0.0-255.255.255.255", "::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"}
+    assert _normalise_remote(global_tcp["remotes"]) == spans_without(list(baseline), literal)
+    assert _normalise_remote(enabled["OGK block DoT UDP 853"]["remotes"]) == _normalise_remote(list(baseline))
+    if literal == "128.0.0.1":
+        assert "128.0.0.0" in global_tcp["remotes"]  # the one-address piece is written as a bare address
+
+
+def test_t082_ipv6_boundary_pieces_pass_the_staged_check() -> None:
+    """No valid IPv6 resolver sits next to `::2`, so the plan is built directly for that edge."""
+    from ipaddress import ip_address
+
+    from ogk_agent.platform.windows.firewall import _check_staged, _dns_programs, _rule_plan
+
+    harness = Harness(environ=PROGRAM_ENV, is_file=lambda _: True)
+    plan = _rule_plan({}, _dns_programs(PROGRAM_ENV, lambda _: True), dot_exempt=ip_address("::3"))
+    rules = harness.blocker._numbered(plan)
+    harness.store.stage(rules[0].group, rules)
+    _check_staged(harness.store.staged(rules[0].group), rules, PROGRAM_ENV)
+    tcp = next(rule for rule in rules if rule.name == "OGK block DoT TCP 853")
+    assert "'::2'" in tcp.remotes  # a one-address piece below the exempt address
+
+
+def test_t082_provider_exception_exposes_no_arguments(capsys: pytest.CaptureFixture[str]) -> None:
+    from subprocess import TimeoutExpired
+
+    class TimedOut(RecordingRunner):
+        """Simulate a timeout whose exception includes private command arguments.
+
+        Owner: SV-Client · Task: T-082
+        """
+
+        def run(self, args: Sequence[str], *, timeout: float = 20.0) -> CommandResult:
+            raise TimeoutExpired([*args, "2001:db8::53", r"C:\Private", "ab" * 32], timeout)
+
+    blocker = WindowsDohBlocker(runner=TimedOut())
+    assert blocker.dot_exemption_status("2001:db8::53") == "mismatch"
+    assert capsys.readouterr() == ("", "")
+
+
+def test_t082_apply_timeout_raises_only_a_fixed_code() -> None:
+    from subprocess import TimeoutExpired
+
+    class StageTimeout(RecordingRunner):
+        """Time out while the runner holds the proposed firewall command.
+
+        Owner: SV-Client · Task: T-082
+        """
+
+        def run(self, args: Sequence[str], *, timeout: float = 20.0) -> CommandResult:
+            if "New-NetFirewallRule" in args:
+                raise TimeoutExpired(list(args), timeout)
+            return CommandResult(0, "", "")
+
+    blocker = WindowsDohBlocker(
+        runner=StageTimeout(),
+        writer_lock=FakeWriterLock(),
+        backup_store=MemoryBackup(),
+        registry=MemoryRegistry(),
+    )
+    with pytest.raises(RuntimeError, match=r"^doh_apply_failed$") as caught:
+        blocker.apply(ENDPOINTS, dot_server="192.0.2.1")
+    assert caught.value.__suppress_context__
