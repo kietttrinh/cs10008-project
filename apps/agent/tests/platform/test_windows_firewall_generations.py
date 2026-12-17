@@ -1264,3 +1264,33 @@ def test_t082_apply_timeout_raises_only_a_fixed_code() -> None:
     with pytest.raises(RuntimeError, match=r"^doh_apply_failed$") as caught:
         blocker.apply(ENDPOINTS, dot_server="192.0.2.1")
     assert caught.value.__suppress_context__
+
+
+# ---- a mismatch names the field, never the value (diagnosis on a real PC) ---------------------
+
+
+def test_t083_a_mismatch_logs_the_field_and_the_address_forms_but_no_value() -> None:
+    from structlog.testing import capture_logs
+
+    harness = program_harness()
+    harness.store.tamper = lambda rows: [{**row, "RemoteAddress": ["10.0.0.0/255.0.0.0", "Any"]} for row in rows]
+    with capture_logs() as logs, pytest.raises(RuntimeError, match=r"^doh_stage_mismatch$"):
+        harness.blocker.apply(ENDPOINTS)
+    found = [entry for entry in logs if entry["event"] == "firewall_stage_mismatch"]
+    assert found and found[0]["code"] == "remote_address"
+    assert found[0]["kind"] == "mask+word"
+    assert "10.0.0.0" not in repr(logs)
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "field"),
+    [("Profile", "Domain", "state"), ("Protocol", "UDP", "protocol"), ("RemotePort", "53", "remote_port")],
+)
+def test_t083_each_field_of_a_mismatch_is_named(key: str, value: str, field: str) -> None:
+    from structlog.testing import capture_logs
+
+    harness = program_harness()
+    harness.store.tamper = lambda rows: [{**row, key: value} for row in rows]
+    with capture_logs() as logs, pytest.raises(RuntimeError, match=r"^doh_stage_mismatch$"):
+        harness.blocker.apply(ENDPOINTS)
+    assert [entry["code"] for entry in logs if entry["event"] == "firewall_stage_mismatch"][:1] == [field]
