@@ -125,6 +125,15 @@ class NewPolicy:
 
 
 @dataclass(frozen=True)
+class DeviceSummary:
+    """What the operator may see of a device: no host name, no child, no parent (spec T-085 §3.10)."""
+
+    id: uuid.UUID
+    status: str
+    last_seen: datetime | None
+
+
+@dataclass(frozen=True)
 class EnrollCodeRecord:
     code_hash: str  # SHA-256 hex of the canonical 8-character code; the code itself is never stored
     child_id: uuid.UUID
@@ -301,6 +310,10 @@ class DeviceRepo(Protocol):
         """
         ...
 
+    async def list_all(self, actor: Actor) -> list[DeviceSummary]:
+        """Every device, for the operator CLI (``system`` only, else ``NotFound``)."""
+        ...
+
     async def revoke(self, device_id: uuid.UUID, actor: Actor) -> bool:
         """Set an active device to ``revoked``; True only if this call changed it (so audit once).
 
@@ -342,6 +355,10 @@ class RefreshTokenRepo(Protocol):
 
     async def mark_used(self, token_hash: str) -> bool:
         """Atomic ``UPDATE … WHERE used = false``: True for exactly one caller (single use)."""
+        ...
+
+    async def delete_of_device(self, device_id: uuid.UUID) -> int:
+        """Delete every refresh token of a device (operator revocation); how many."""
         ...
 
     async def revoke_family(self, family_id: uuid.UUID) -> None:

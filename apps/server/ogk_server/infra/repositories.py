@@ -24,6 +24,7 @@ from ogk_server.application.ports import (
     ChildRecord,
     DeviceHealth,
     DeviceRecord,
+    DeviceSummary,
     EnrollCodeRecord,
     NewPolicy,
     NotFound,
@@ -104,6 +105,12 @@ class SqlDeviceRepo:
         if replaced is not None:
             self.revoked.add(replaced)
         return replaced
+
+    async def list_all(self, actor: Actor) -> list[DeviceSummary]:
+        if actor.role != "system":
+            raise NotFound
+        rows = await self._s.execute(select(Device.id, Device.status, Device.last_seen).order_by(Device.id))
+        return [DeviceSummary(row.id, row.status, row.last_seen) for row in rows]
 
     async def revoke(self, device_id: uuid.UUID, actor: Actor) -> bool:
         """Active → revoked, ownership checked in the UPDATE itself (04 §5.5). True if it changed."""
@@ -194,6 +201,11 @@ class SqlRefreshTokenRepo:
         """Single use: of two concurrent callers only one matches ``used = false`` (rowcount 1)."""
         stmt = update(RefreshToken).where(RefreshToken.token_hash == token_hash, RefreshToken.used.is_(False))
         return await _changed_one(self._s, stmt.values(used=True))
+
+    async def delete_of_device(self, device_id: uuid.UUID) -> int:
+        stmt = delete(RefreshToken).where(RefreshToken.device_id == device_id)
+        result = cast(CursorResult[Any], await self._s.execute(stmt.execution_options(synchronize_session=False)))
+        return result.rowcount
 
     async def revoke_family(self, family_id: uuid.UUID) -> None:
         await self._s.execute(update(RefreshToken).where(RefreshToken.family_id == family_id).values(used=True))
