@@ -20,6 +20,7 @@ from pathlib import Path, PureWindowsPath
 from tempfile import NamedTemporaryFile
 from typing import Any, Protocol, TypedDict
 
+import structlog
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError, model_validator
 
 from ogk_agent.platform.ports import DohBackupError, DohBlocker, DohEndpoint, DohStatus, WriterLock
@@ -37,6 +38,8 @@ from ogk_agent.platform.windows.commandrun import (
 from ogk_agent.platform.windows.writer_lock import FileWriterLock
 from ogk_agent.service.paths import service_data_dir
 from ogk_agent.store.atomic import replace_with_retry
+
+log = structlog.get_logger()
 
 type RegistryValue = tuple[str | int | bytes | list[str] | None, int]
 type BrowserPolicy = tuple[str, str, RegistryValue]
@@ -532,36 +535,59 @@ def _program_matches(actual: Any, expected: str | None, environ: Mapping[str, st
     return PureWindowsPath(_expand_variables(actual, environ)) == PureWindowsPath(expected)  # case-insensitive
 
 
-def _row_matches(row: Mapping[str, Any], rule: _Rule, environ: Mapping[str, str]) -> bool:
-    """Compare every field that decides what the rule blocks; extra properties are not examined."""
+def _address_form(item: str) -> str:
+    """The spelling of one remote address, without the address itself (for the mismatch log)."""
+    text = item.strip()
+    if "-" in text:
+        return "range"
+    if "/" in text:
+        return "mask" if "." in text.split("/", 1)[1] else "cidr"
+    try:
+        return f"ipv{ip_address(text).version}"
+    except ValueError:
+        return "word"
+
+
+def _row_mismatch(row: Mapping[str, Any], rule: _Rule, environ: Mapping[str, str]) -> str | None:
+    """The first field that differs from the plan, or None; extra properties are not examined."""
 
     def text(key: str) -> str | None:
         value = row.get(key)
         return value.casefold() if isinstance(value, str) else None
 
-    return (
-        (text("Enabled"), text("Action"), text("Direction"), text("Profile")) == ("false", "block", "outbound", "any")
-        and text("Protocol") == rule.protocol.casefold()
-        and [item.casefold() for item in _as_texts(row.get("RemotePort"))] == [rule.port]
-        and _program_matches(row.get("Program"), rule.program, environ)
-        and _normalise_remote(_as_texts(row.get("RemoteAddress"))) == _normalise_remote(_remote_items(rule.remotes))
-    )
+    if (text("Enabled"), text("Action"), text("Direction"), text("Profile")) != ("false", "block", "outbound", "any"):
+        return "state"
+    if text("Protocol") != rule.protocol.casefold():
+        return "protocol"
+    if [item.casefold() for item in _as_texts(row.get("RemotePort"))] != [rule.port]:
+        return "remote_port"
+    if not _program_matches(row.get("Program"), rule.program, environ):
+        return "program"
+    try:
+        same = _normalise_remote(_as_texts(row.get("RemoteAddress"))) == _normalise_remote(_remote_items(rule.remotes))
+    except (ValueError, TypeError):  # an address form that cannot be parsed is not a match
+        same = False
+    return None if same else "remote_address"
 
 
 def _check_staged(rows: Sequence[Mapping[str, Any]], rules: Sequence[_Rule], environ: Mapping[str, str]) -> None:
     """Fail with a fixed code unless the staged rules are exactly the planned ones.
 
+    The log names the first differing field (and, for addresses, only their spelling) so a
+    failure on a real PC can be diagnosed without writing addresses or paths to the log.
+
     Owner: SV-Client · Task: T-083
     """
     by_name = {row.get("Name"): row for row in rows}
     if len(by_name) != len(rows) or set(by_name) != {rule.rule_id for rule in rules}:
+        log.warning("firewall_stage_mismatch", code="names", count=len(rows))
         raise RuntimeError(_STAGE_MISMATCH)
-    try:
-        matches = all(_row_matches(by_name[rule.rule_id], rule, environ) for rule in rules)
-    except (ValueError, TypeError):  # an address form that cannot be parsed is not a match
-        matches = False
-    if not matches:
-        raise RuntimeError(_STAGE_MISMATCH)
+    for rule in rules:
+        field = _row_mismatch(by_name[rule.rule_id], rule, environ)
+        if field is not None:
+            forms = sorted({_address_form(item) for item in _as_texts(by_name[rule.rule_id].get("RemoteAddress"))})
+            log.warning("firewall_stage_mismatch", code=field, count=rule.ordinal, kind="+".join(forms))
+            raise RuntimeError(_STAGE_MISMATCH)
 
 
 def _check_enabled(rows: Sequence[Mapping[str, Any]], rules: Sequence[_Rule]) -> None:

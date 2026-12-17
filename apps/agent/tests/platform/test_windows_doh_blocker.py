@@ -304,8 +304,15 @@ def test_restore_keeps_an_empty_key_that_existed_before_apply() -> None:
 
 def test_rules_use_exact_powershell_arguments() -> None:
     runner, backup = FakeRunner(), MemoryBackup()
+    # No program counts as installed, so the plan does not depend on the machine running the test
+    # (a Windows CI runner has Chrome, which adds per-program rules).
     blocker = WindowsDohBlocker(
-        runner=runner, backup_store=backup, registry=FakeRegistry(backup), generation=lambda: "00000000000a"
+        runner=runner,
+        backup_store=backup,
+        registry=FakeRegistry(backup),
+        generation=lambda: "00000000000a",
+        environ={},
+        is_file=lambda _path: False,
     )
     blocker.apply(ENDPOINTS)
 
