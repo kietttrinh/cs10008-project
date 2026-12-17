@@ -20,6 +20,7 @@ import os
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 
+import structlog
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from ogk_core.domain.clock import Clock
@@ -35,6 +36,7 @@ from ogk_server.auth.email_lookup import EmailHasher
 from ogk_server.infra.body_limit import BodySizeLimit
 from ogk_server.infra.clock import SystemClock
 from ogk_server.infra.db import SCHEMA_REVISION, Database
+from ogk_server.infra.logging_setup import configure_logging
 from ogk_server.infra.nudger import NoPolicyNudge
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.rate_limit import TokenBucketLimiter
@@ -96,16 +98,21 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
 def _lifespan(settings: Settings | None, clock: Clock | None) -> Lifespan:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        active = settings if settings is not None else Settings()
-        _wire(app, active, clock if clock is not None else SystemClock())
-        renewal = _start_renewal(app, active)
+        current = settings if settings is not None else Settings()
+        previous = structlog.get_config()
+        configure_logging(current.log_level)  # JSON, allowlisted keys, INFO by default
+        renewal: asyncio.Task[None] | None = None
         try:
+            _wire(app, current, clock if clock is not None else SystemClock())
+            renewal = _start_renewal(app, current)
             yield
         finally:
             if renewal is not None:
                 renewal.cancel()
                 await asyncio.gather(renewal, return_exceptions=True)
-            await app.state.db.dispose()
+            if getattr(app.state, "db", None) is not None:
+                await app.state.db.dispose()
+            structlog.configure(**previous)  # the process-wide config is the app's only while it runs
 
     return lifespan
 
