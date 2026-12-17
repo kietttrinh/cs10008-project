@@ -9,14 +9,14 @@ adapters live in ``infra/``. Usage, as in 05 §3.2::
         ...
         await u.commit()  # leaving the block without commit rolls everything back
 
-Owner: SV-Server · Task: T-011, T-012, T-020
+Owner: SV-Server · Task: T-011, T-012, T-020, T-050
 """
 
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from types import TracebackType
 from typing import Any, Literal, Protocol, Self, get_args
 
@@ -134,6 +134,28 @@ class EnrollCodeRecord:
 
 
 @dataclass(frozen=True)
+class ParentRecord:
+    """A dashboard account as login and the session dependency need it. ``*_enc`` go through ``FieldCipher``."""
+
+    id: uuid.UUID
+    role: str  # "parent"; any other stored value (the schema still allows "admin") cannot log in
+    locale: str
+    account_name_enc: str
+    pw_hash: str = field(repr=False)
+    totp_enabled: bool  # always False before T-099; login refuses such an account (fail closed)
+    failed_logins: int
+    locked_until: datetime | None
+
+
+@dataclass(frozen=True)
+class SessionRecord:
+    id_hash: str  # SHA-256 of the cookie's session id; the id itself is never stored
+    parent_id: uuid.UUID
+    expires_at: datetime
+    csrf_secret: str = field(repr=False)
+
+
+@dataclass(frozen=True)
 class RefreshTokenRecord:
     token_hash: str  # SHA-256 hex; the token itself is never stored
     device_id: uuid.UUID
@@ -146,6 +168,75 @@ class ChildRepo(Protocol):
     async def get_owned(self, child_id: uuid.UUID, actor: Actor) -> ChildRecord:
         """The child if ``actor`` may see it; ``NotFound`` otherwise. There is no ``get`` without an actor."""
         ...
+
+    async def add(self, actor: Actor, display_name_enc: str, birth_year: int, age_preset: str) -> ChildRecord:
+        """A new child of ``actor`` (parent only, else ``NotFound``); ``parent_id`` comes from the actor."""
+        ...
+
+    async def count_of(self, actor: Actor) -> int:
+        """How many children ``actor`` has (parent only, else ``NotFound``)."""
+        ...
+
+
+class ParentRepo(Protocol):
+    """Accounts. Login runs before there is an actor, so the login methods take the id it found."""
+
+    async def get_by_email_hash(self, email_hash: str) -> ParentRecord | None:
+        """The one lookup without an actor: it is how the actor is established (like ``get_active``)."""
+        ...
+
+    async def get(self, actor: Actor) -> ParentRecord:
+        """The actor's own account (parent only); ``NotFound`` otherwise."""
+        ...
+
+    async def record_failure(
+        self, parent_id: uuid.UUID, now: datetime, max_failures: int, lock_for: timedelta
+    ) -> datetime | None:
+        """One atomic ``UPDATE … RETURNING``: count a wrong password; the ``locked_until`` it set, if any.
+
+        A lock that has expired starts a new count. The ``max_failures``-th failure sets
+        ``locked_until = now + lock_for`` and resets the count, so parallel failures cannot pass it.
+        """
+        ...
+
+    async def reset_failures(self, parent_id: uuid.UUID) -> None: ...
+
+    async def set_pw_hash(self, parent_id: uuid.UUID, pw_hash: str) -> None:
+        """Replace the password hash (rehash at login; T-085 password reset)."""
+        ...
+
+    async def unlock(self, parent_id: uuid.UUID, actor: Actor) -> bool:
+        """Operator CLI (``system`` only, else ``NotFound``): clear the failed-login lock and nothing else."""
+        ...
+
+
+class SessionRepo(Protocol):
+    """Parent sessions, found by ``SHA256(session id)``: the hash is the credential."""
+
+    async def add_if_hash_matches(
+        self, parent_id: uuid.UUID, expected_pw_hash: str, id_hash: str, expires_at: datetime, csrf_secret: str
+    ) -> bool:
+        """Insert the session only if ``parent.pw_hash`` still equals ``expected_pw_hash`` (compare-and-set,
+        spec T-085 §3.14): a password reset committed after the verification blocks the login."""
+        ...
+
+    async def get(self, id_hash: str) -> SessionRecord | None: ...
+
+    async def delete(self, id_hash: str) -> None: ...
+
+    async def delete_all_of(self, parent_id: uuid.UUID) -> int:
+        """Every session of the parent (T-085 password reset); how many were deleted."""
+        ...
+
+    async def delete_expired_of(self, parent_id: uuid.UUID, now: datetime) -> int: ...
+
+
+class FieldCipher(Protocol):
+    """Encryption of the ``*_enc`` columns (04 §4.1). Identity until T-051 adds AES-256-GCM."""
+
+    def encrypt(self, plaintext: str) -> str: ...
+
+    def decrypt(self, stored: str) -> str: ...
 
 
 class ProfileBindings(Protocol):
@@ -338,6 +429,8 @@ class UnitOfWork(Protocol):
     """One business operation = one transaction (02 §4.5). Not re-entrant; one per request."""
 
     children: ChildRepo
+    parents: ParentRepo
+    sessions: SessionRepo
     devices: DeviceRepo
     enroll_codes: EnrollCodeRepo
     refresh_tokens: RefreshTokenRepo

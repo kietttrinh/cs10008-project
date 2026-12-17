@@ -1,15 +1,16 @@
 """Actor: who performs an action. Its shape is checked once, at construction (04 §5.5).
 
-Owner: SV-Server · Task: T-011, T-020
+Owner: SV-Server · Task: T-011, T-020, T-050
 """
 
 from __future__ import annotations
 
 import dataclasses
 import uuid
+from datetime import UTC, datetime
 
 import pytest
-from ogk_server.application.ports import Actor
+from ogk_server.application.ports import Actor, ParentRecord, SessionRecord, UnitOfWork
 
 ID = uuid.UUID("0192f0c4-0000-7000-8000-000000000001")
 
@@ -57,3 +58,15 @@ def test_f1_1_actor_display_only_for_parents() -> None:
     for role_kwargs in ({"role": "system"}, {"role": "child-view", "child_id": ID}):
         with pytest.raises(ValueError, match="actor"):
             Actor(display="Mẹ", **role_kwargs)  # type: ignore[arg-type]
+
+
+def test_records_never_show_secrets_in_repr() -> None:
+    """A record logged or printed by mistake must not leak a password hash or a CSRF secret."""
+    parent = ParentRecord(ID, "parent", "vi", "Mẹ", "$argon2id$secret-hash", False, 0, None)
+    session = SessionRecord("a" * 64, ID, datetime(2026, 12, 17, tzinfo=UTC), "csrf-secret-value")
+    assert "secret-hash" not in repr(parent)
+    assert "csrf-secret-value" not in repr(session)
+
+
+def test_unit_of_work_port_lists_the_t050_repositories() -> None:
+    assert {"parents", "sessions"} <= set(UnitOfWork.__annotations__)
