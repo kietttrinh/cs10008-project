@@ -1,6 +1,6 @@
 """Audit log append: hash chain SHA256(prev_hash || JCS(row)), genesis = 32 zero bytes (05 §3.4).
 
-Owner: SV-Server · Task: T-011
+Owner: SV-Server · Task: T-011, T-012
 """
 
 from __future__ import annotations
@@ -125,3 +125,27 @@ async def test_f4_4_concurrent_appends_keep_one_linear_chain(db: Database, clock
     assert len(rows) == 10
     assert rows[0].prev_hash == GENESIS
     assert all(rows[i].prev_hash == rows[i - 1].hash for i in range(1, 10))
+
+
+# --- exists_since (T-012: throttle the clock_tamper audit) -------------------------------------
+
+
+async def _exists_since(db: Database, clock: FixedClock, action: str, target: str, since: datetime) -> bool:
+    async with db.sessions() as session:
+        return await SqlAuditRepo(session, clock).exists_since(action, target, since)
+
+
+async def test_f1_5_exists_since_finds_a_recent_row_of_that_action_and_target(db: Database, clock: FixedClock) -> None:
+    await _append(db, clock, actor=Actor.system(), ip=None, action="device.clock_tamper_detected", target="device:a")
+    assert await _exists_since(db, clock, "device.clock_tamper_detected", "device:a", START - timedelta(hours=1))
+    assert await _exists_since(db, clock, "device.clock_tamper_detected", "device:a", START)  # boundary included
+    assert not await _exists_since(db, clock, "device.clock_tamper_detected", "device:b", START - timedelta(hours=1))
+    assert not await _exists_since(db, clock, "consent_recorded", "device:a", START - timedelta(hours=1))
+
+
+async def test_f1_5_exists_since_ignores_older_rows(db: Database, clock: FixedClock) -> None:
+    await _append(db, clock, actor=Actor.system(), ip=None, action="device.clock_tamper_detected", target="device:a")
+    clock.advance(timedelta(hours=2))
+    assert not await _exists_since(
+        db, clock, "device.clock_tamper_detected", "device:a", clock.wall() - timedelta(hours=1)
+    )

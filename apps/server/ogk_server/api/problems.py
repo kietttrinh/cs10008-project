@@ -5,7 +5,7 @@ Clients (the agent, the tray's translations) switch on ``code`` and never parse 
 Validation errors list *where* the input is wrong (``loc``, ``type``, ``msg``) but never echo the
 input itself: it may be a pairing code or a token.
 
-Owner: SV-Server · Task: T-011
+Owner: SV-Server · Task: T-011, T-012
 """
 
 from __future__ import annotations
@@ -21,6 +21,8 @@ from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ogk_server.application.enroll import EnrollCodeExpired, EnrollCodeNotFound, EnrollCodeUsed, EnrollError
+from ogk_server.application.heartbeat import DeviceMismatch, DeviceNotActive, HeartbeatError
+from ogk_server.application.policy_sync import ChildIdRequired, NoPolicy
 from ogk_server.application.ports import NotFound
 from ogk_server.application.tokens import InvalidRefresh
 
@@ -46,6 +48,22 @@ async def _enroll_error(_request: Request, exc: Exception) -> JSONResponse:
     if not isinstance(exc, EnrollError):  # a real check: asserts vanish under -O
         raise exc
     return problem(_ENROLL_STATUS.get(type(exc), 400), exc.code)
+
+
+async def _heartbeat_error(_request: Request, exc: Exception) -> JSONResponse:
+    if isinstance(exc, DeviceNotActive):  # revoked after authentication: the same 401 as current_device
+        return problem(401, exc.code, headers={"WWW-Authenticate": 'Bearer error="invalid_token"'})
+    if isinstance(exc, DeviceMismatch):
+        return problem(403, exc.code)
+    raise exc
+
+
+async def _no_policy(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(404, "no_policy")
+
+
+async def _child_id_required(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(400, "child_id_required")
 
 
 async def _invalid_refresh(_request: Request, _exc: Exception) -> JSONResponse:
@@ -109,7 +127,10 @@ async def _unexpected(_request: Request, _exc: Exception) -> JSONResponse:
 def install_problem_handlers(app: FastAPI) -> None:
     """Map every error the API can raise to a problem+json response."""
     app.add_exception_handler(EnrollError, _enroll_error)
+    app.add_exception_handler(HeartbeatError, _heartbeat_error)
     app.add_exception_handler(InvalidRefresh, _invalid_refresh)
+    app.add_exception_handler(NoPolicy, _no_policy)
+    app.add_exception_handler(ChildIdRequired, _child_id_required)
     app.add_exception_handler(NotFound, _not_found)
     app.add_exception_handler(RateLimited, _rate_limited)
     app.add_exception_handler(RequestValidationError, _validation)

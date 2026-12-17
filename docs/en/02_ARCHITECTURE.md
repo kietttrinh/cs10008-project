@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: c63473a2a898466989a1f07b63ec027985dba8bd90fb237f2410be79106e3dfd — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: 68d53d2dedfe318021ff7ed5490120586a617e8c0e0a366a272a67dd3c90a2f2 — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -384,6 +384,9 @@ erDiagram
     bytes agent_pubkey
     text hostname_enc
     ts last_seen
+    int last_policy_version
+    text agent_version
+    json last_flags
     text status "active|revoked"
   }
   DEVICE_PROFILE {
@@ -513,7 +516,7 @@ Prefix `/api/v1`. Errors follow **RFC 9457 Problem Details** (`application/probl
 | DELETE | `/devices/{did}/profiles/{cid}` | Parent + CSRF | Unbind the child from the PC and record a `device_removal(did, cid)` row; the PC then receives a signed `deprovision` for that child and deletes that child's local data. Unbinding the PC's **last** child leaves the device **idle** (active, zero bindings); it is revoked only after the PC reports every `deprovision` done (spec T-084 §3.10, D10.2) | 204 |
 | POST | `/token/refresh` | Agent | Rotate the refresh token (reuse detected → revoke the whole family + the device); every token failure = 401 `invalid_refresh` | 200 / 401 / 422 |
 | POST | `/heartbeat` | Agent | Status + `policy_version` → `latest_version`, `pending_commands`, `server_time`. With several bound profiles it also carries `active_child_id` and `policy_versions` and the response `latest_policy_versions` (T-084, §6.1) | 200 |
-| GET | `/policy?child_id=<cid>` | Agent | Signed policy of one child; supports `If-None-Match` (`ETag: "<child_id>:v<n>"`). `child_id` may be omitted only when exactly one child is bound; several bound and none given → 400 `child_id_required` | 200 / 304 / 400 / 404 |
+| GET | `/policy?child_id=<cid>` | Agent | Signed policy of one child; supports `If-None-Match`. With `child_id` the tag is `ETag: "<child_id>:v<n>"`; without it `ETag: "v<n>"`, the form the agent already sends, and the two forms never match each other. `child_id` may be omitted only when exactly one child is bound; several bound and none given → 400 `child_id_required`. A child that is not bound to this device (or has no policy yet) → 404 `no_policy`; this check runs **before** `If-None-Match`, so a `304` never confirms the version of an unbound child | 200 / 304 / 400 / 404 / 422 |
 | POST | `/events:batch` | Agent | ≤ 500 events, gzip; returns the list of accepted `eid`s | 200 / 413 / 422 |
 | POST | `/commands/{id}/ack` | Agent | Confirm execution | 204 |
 | POST | `/requests` | Agent (on behalf of the child) | Ask for time / report a wrong block | 201 |
@@ -543,11 +546,13 @@ Prefix `/api/v1`. Errors follow **RFC 9457 Problem Details** (`application/probl
 }
 ```
 
+`flags` accepts only `clock_tamper`, `tls_pin_mismatch`, `policy_expired`, `tray_unavailable`, `policy_invalid`, `policy_cache_error`, `state_corrupt`, `state_tampered`; at most 16, no duplicates. `budget_used` has at most 64 categories. The server stores only `policy_version`, `agent_version` and `flags` (overwritten, `PRIVACY.md`); the other fields are validated, then dropped.
+
 **Heartbeat response:**
 
 ```json
 {"server_time": "2026-10-27T09:15:02Z", "latest_policy_version": 42,
- "pending_commands": [], "next_heartbeat_sec": 60}
+ "pending_commands": []}
 ```
 
 **Heartbeat with several bound profiles (T-084).** A device with one profile sends exactly the payload above. With several, the request adds two fields (≈ 400 bytes for two profiles) and the response one:
@@ -583,6 +588,7 @@ The agent checks: valid signature, its own `device_id`, a `child_id` that is bou
 ```json
 {
   "body": {
+    "schema_version": 1,
     "policy_id": "0192…", "child_id": "0192…", "version": 42,
     "issued_at": "2026-10-27T09:00:00Z", "expires_at": "2026-11-03T09:00:00Z",
     "tz": "Asia/Ho_Chi_Minh",
@@ -605,6 +611,7 @@ The agent checks: valid signature, its own `device_id`, a `child_id` that is bou
 - The agent rejects it if: the signature is wrong, `kid` is not in the pinned key set, `version ≤ current_version` (anti-**rollback**), or `child_id` differs.
 - **One policy per child (T-084).** The policy belongs to one child and is the same signed document on every PC that child uses; quota, schedule, budgets, apps and domains are therefore set once per child profile. The agent keeps `version` and the rollback floor **per child** and rejects a policy whose `child_id` is not bound to this PC. The body format is unchanged (`schema_version` stays 1).
 - **The 7×48 schedule = 336 bits = 42 bytes** — small, compared with bit operations, only 56 characters in base64.
+- `schema_version` is currently **1**. The agent rejects unknown fields in `body`, so a new field needs a higher `schema_version` and an agent parser change first. Server and agent share one model (`ogk_core.protocol.messages.PolicyBody`). `GET /policy` returns the stored signature as is, with `ETag` `"v<version>"`.
 
 ## 7. Protocol flows (mandatory specification in the report)
 

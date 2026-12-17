@@ -1,4 +1,4 @@
-<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 9afd20d7117509bdb4a63ba365b0069c561717c4aae02f6ed9f6f7053dcdb7a6 — update this file whenever the source changes -->
+<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 50f415a47f039c6249b30522a73da1c82347fc39590600824e03711162228b63 — update this file whenever the source changes -->
 # 03 — Analysing the project from a Computer Networks perspective
 
 > This is the **main grading focus** ("systems and network programming techniques"). Each OGK feature is dissected along the layered model, with real byte counts and references to the lecture slides of **Kurose & Ross, *Computer Networking: A Top-Down Approach*, v9.0** in the form `[Ch-slide]`, e.g. `[2-76]` = Chapter 2, slide 76.
@@ -99,11 +99,13 @@ Requests/responses have a start line, headers and a body `[2-26]`…`[2-30]`. OG
 | **304 Not Modified** | `GET /policy` with a matching `If-None-Match` | Keep the cached policy, do not download again |
 | 401 | Access token expired | Call `/token/refresh` and retry once |
 | 401 `invalid_refresh` | Refresh token unknown / expired / reused (S7) / device revoked | Do **not** retry: the device must re-pair |
+| 403 `device_mismatch` | Heartbeat whose `device_id` differs from the token's device | Agent bug: log it, do not resend the same body |
 | 404 | Resource not owned (instead of 403) | — (anti ID-probing) |
 | 404 / 409 / 410 (pairing) | Code unknown / already used / expired (`enroll_code_not_found` / `enroll_code_used` / `enroll_code_expired`) | Show a message to the parent |
+| 404 `no_policy` | `GET /policy` while the child has no policy | Does not happen if the agent follows the heartbeat (`latest_policy_version: 0` → no download) |
 | 413 | Event batch too large | Split the batch in half |
 | 422 | Schema error (unknown field) | Log the error, drop the broken event |
-| 429 | Rate limit exceeded (`/enroll`: 5/min/IP) | Respect the `Retry-After` header (+ jitter); a 429 consumes no code or token |
+| 429 | Rate limit exceeded (`/enroll`: 5/min/IP; heartbeat: 12/min/device, burst 6; `GET /policy`: 6/min/device, burst 3) | Respect the `Retry-After` header (+ jitter); a 429 consumes no code or token, and does not use up the bucket. *Today only `/enroll`'s client does; the sync client turns any other 429 into `sync_offline` and uses its own backoff (about 1, 2, 4 s). Honouring `Retry-After` on `GET /policy` and heartbeat is an SV-Client follow-up (T-014).* |
 | 5xx | Server error (OGK returns problem+json `internal_error`; Caddy's 502/504 bodies are not JSON) | Exponential backoff + jitter, keep the outbox |
 
 ### 3.3 Conditional GET for policies
@@ -119,7 +121,7 @@ HTTP/2 304
 etag: "0192aaa1-0000-7000-8000-00000000a001:v41"
 ```
 
-The `ETag` carries the child id because one PC can hold several children's policies (T-084): a bare `"v5"` of one child must never match another child's version 5.
+The `ETag` carries the child id when the request has `?child_id=`, because one PC can hold several children's policies (T-084): a bare `"v5"` of one child must never match another child's version 5. A single-profile agent still calls `GET /policy` without `child_id` and sends `If-None-Match: "v41"`; the server answers in that same form (`etag: "v41"`), so its 304 still matches (spec T-012, decision Q6). The two forms never match each other. The server checks that the child is bound to the device **before** it compares `If-None-Match`: an unbound child always gets 404 (`no_policy`), even with `If-None-Match: *` or a matching tag, so a 304 never reveals another child's version.
 
 Combined with `policy_version` in the heartbeat, the agent almost **never downloads a policy unnecessarily** (policy ~2–8 KB).
 
@@ -657,6 +659,7 @@ Nodal delay = processing + queuing + transmission + propagation `[1-47]`…`[1-4
 
 1. The parent saves → the server pushes WS `refresh_policy` (nudge) → the agent does `GET /policy` immediately → **usually < 1 s**.
 2. Fallback when the WS is broken: heartbeat every **55 s ± 5 s** (nominally "60 s" but always ≤ 60) → worst-case delay ≤ 60 s + 1 RTT.
+3. If `GET /policy` fails (429 with `Retry-After` ≤ 10 s, timeout, 5xx), the agent retries; on every heartbeat it compares `latest_policy_version` with the version it has applied (not with the previous heartbeat), so a failed download is retried at the latest on the next heartbeat. A correct agent rarely reaches the limits (heartbeat at most 1 per 10 s, policy only when the version changes). Until the SV-Client follow-up (T-014) makes the agent honour `Retry-After`, a `GET /policy` that keeps failing is retried with the agent's own backoff (about 1, 2, 4 s), so its 4th request within about 8 s gets a 429; the bucket then refills and the next attempt succeeds.
 
 ### 10.3 Daily bandwidth budget (PC used 24 h, worst case)
 
@@ -711,6 +714,7 @@ These are normal-operation figures (1 570 beats a day; the 535 B covers HTTP/2, 
 | L8 ARP | Ethernet | `arp` | Clear the ARP cache (`arp -d *`), observe the broadcast request/reply |
 | L9 DoH blocked | Ethernet | `tls.handshake.extensions_server_name contains "dns"` | Does any ClientHello to `cloudflare-dns.com` get through? |
 | L10 Offline/online | Ethernet | `http2 && frame contains "events"` | Unplug the network for 5 minutes, plug back in: how many requests does the event batch take, what size, any duplicates? |
+| L11 Heartbeat + 304 (lab only) | Ethernet | `tcp.port == 443 && http2.type in {0 1}` | HPACK size of the 2nd heartbeat; does the 304 have a DATA frame; is the ETag still `"v1"` after Caddy compression; which request gets 429 and what is `retry-after` |
 
 Procedure, traffic script and capture checker for labs L1–L3, L8 and L9: `docs/guides/WIRESHARK_LABS.md`.
 

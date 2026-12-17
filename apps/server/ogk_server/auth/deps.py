@@ -4,17 +4,23 @@ A valid JWT is not enough: the device must still exist and be ``active``, so a d
 re-pairing or by refresh-token reuse (S7) is locked out immediately, not when its 15-minute
 token expires. The device id comes only from the verified token, never from the request body or
 path, so one device can never act as another (anti-IDOR). Every failure is the same 401.
-The 30 s status cache of 04 §5.3 is left to T-012, when heartbeat traffic makes it matter.
+A device seen in the last 30 s is answered from ``DeviceStatusCache`` (04 §5.3, T-012), so a
+heartbeat does not read the ``device`` table; a revoke evicts it on commit, so revocation still
+takes effect on the next request.
 
-Owner: SV-Server · Task: T-011
+Owner: SV-Server · Task: T-011, T-012
 """
 
 from __future__ import annotations
 
+import uuid
+
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.security.utils import get_authorization_scheme_param
 
 from ogk_server.application.ports import DeviceRecord, UnitOfWork
+from ogk_server.auth.device_cache import DeviceStatusCache
 from ogk_server.auth.device_tokens import DeviceTokenService, InvalidAccessToken
 from ogk_server.infra.uow import get_read_uow
 
@@ -27,6 +33,22 @@ def _unauthorized() -> HTTPException:
         detail="invalid_token",
         headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},  # RFC 6750 §3
     )
+
+
+def verified_device_id(request: Request) -> uuid.UUID:
+    """The device id of a valid Bearer access token: signature and expiry only, no database.
+
+    For checks that must run before the body is read (``POST /heartbeat``'s bucket). It does not
+    say the device is still active: the route still depends on ``current_device``.
+    """
+    scheme, token = get_authorization_scheme_param(request.headers.get("Authorization"))
+    if scheme.lower() != "bearer" or not token:
+        raise _unauthorized()
+    tokens: DeviceTokenService = request.app.state.tokens
+    try:
+        return tokens.verify_access(token)
+    except InvalidAccessToken:
+        raise _unauthorized() from None
 
 
 async def current_device(
@@ -42,8 +64,14 @@ async def current_device(
         device_id = tokens.verify_access(credentials.credentials)
     except InvalidAccessToken:
         raise _unauthorized() from None
+    cache: DeviceStatusCache | None = getattr(request.app.state, "device_cache", None)
+    if cache is not None and (cached := cache.get(device_id)) is not None:
+        return cached
+    epoch = cache.epoch if cache is not None else 0  # before the read: a revoke during it voids put()
     async with uow:
         device = await uow.devices.get_active(device_id)
     if device is None:
         raise _unauthorized()
+    if cache is not None:
+        cache.put(device, epoch)
     return device

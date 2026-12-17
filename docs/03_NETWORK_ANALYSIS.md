@@ -98,11 +98,13 @@ Request/response có dòng khởi đầu, header, body `[2-26]`…`[2-30]`. OGK 
 | **304 Not Modified** | `GET /policy` với `If-None-Match` trùng | Giữ policy cache, không tải lại |
 | 401 | Access token hết hạn | Gọi `/token/refresh` rồi thử lại 1 lần |
 | 401 `invalid_refresh` | Refresh token lạ / hết hạn / bị dùng lại (S7) / thiết bị đã bị thu hồi | **Không** thử lại: thiết bị phải ghép đôi lại |
+| 403 `device_mismatch` | Heartbeat có `device_id` khác thiết bị trong token | Lỗi lập trình ở agent: ghi log, không gửi lại cùng nội dung |
 | 404 | Không sở hữu tài nguyên (thay vì 403) | — (chống dò ID) |
 | 404 / 409 / 410 (ghép đôi) | Mã không tồn tại / đã dùng / hết hạn (`enroll_code_not_found` / `enroll_code_used` / `enroll_code_expired`) | Hiện thông báo cho phụ huynh |
+| 404 `no_policy` | `GET /policy` khi trẻ chưa có policy | Không xảy ra nếu agent làm theo heartbeat (`latest_policy_version: 0` thì không tải) |
 | 413 | Lô sự kiện quá lớn | Chia đôi lô |
 | 422 | Sai lược đồ (trường lạ) | Ghi log lỗi, bỏ sự kiện hỏng |
-| 429 | Vượt rate limit (`/enroll`: 5/phút/IP) | Tôn trọng header `Retry-After` (+ jitter); request bị 429 không tiêu mã/token |
+| 429 | Vượt rate limit (`/enroll`: 5/phút/IP; heartbeat: 12/phút/thiết bị, burst 6; `GET /policy`: 6/phút/thiết bị, burst 3) | Tôn trọng header `Retry-After` (+ jitter); request bị 429 không tiêu mã/token, và không làm cạn bucket. *Hiện chỉ phía gọi `/enroll` làm vậy; sync client biến mọi 429 khác thành `sync_offline` và dùng backoff riêng (khoảng 1, 2, 4 s). Tôn trọng `Retry-After` ở `GET /policy` và heartbeat là việc tiếp theo của SV-Client (T-014).* |
 | 5xx | Lỗi server (OGK trả problem+json `internal_error`; 502/504 của Caddy thì body không phải JSON) | Backoff lũy thừa + jitter, giữ outbox |
 
 ### 3.3 Conditional GET cho chính sách
@@ -118,7 +120,7 @@ HTTP/2 304
 etag: "0192aaa1-0000-7000-8000-00000000a001:v41"
 ```
 
-`ETag` mang id của trẻ vì một máy có thể giữ policy của nhiều trẻ (T-084): `"v5"` trần của một trẻ không bao giờ được khớp với phiên bản 5 của trẻ khác.
+`ETag` mang id của trẻ khi request có `?child_id=`, vì một máy có thể giữ policy của nhiều trẻ (T-084): `"v5"` trần của một trẻ không bao giờ được khớp với phiên bản 5 của trẻ khác. Agent có một hồ sơ vẫn gọi `GET /policy` không kèm `child_id` và gửi `If-None-Match: "v41"`; server trả đúng dạng đó (`etag: "v41"`) nên 304 vẫn khớp (xem spec T-012, quyết định Q6). Hai dạng không bao giờ khớp nhau. Server kiểm tra trẻ có được gắn với máy **trước** khi so `If-None-Match`: trẻ không được gắn luôn nhận 404 (`no_policy`), kể cả khi `If-None-Match` là `*` hay khớp, nên 304 không lộ phiên bản của trẻ khác.
 
 Kết hợp với `policy_version` trong heartbeat, agent gần như **không bao giờ tải policy thừa** (policy ~2–8 KB).
 
@@ -656,6 +658,7 @@ sequenceDiagram
 
 1. Phụ huynh lưu → server đẩy WS `refresh_policy` (nudge) → agent `GET /policy` ngay → **thường < 1 s**.
 2. Dự phòng khi WS đứt: heartbeat với chu kỳ **55 s ± 5 s** (danh nghĩa "60 s" nhưng luôn ≤ 60) → độ trễ tệ nhất ≤ 60 s + 1 RTT.
+3. Nếu `GET /policy` lỗi (429 kèm `Retry-After` ≤ 10 s, hết thời gian chờ, 5xx), agent thử lại; ở mỗi heartbeat agent so `latest_policy_version` với version đang áp dụng (không so với heartbeat trước), nên một lần tải hỏng sẽ được thử lại muộn nhất ở heartbeat kế tiếp. Agent đúng hiếm khi chạm giới hạn (heartbeat tối đa 1 lần/10 s, policy chỉ khi version đổi). Cho tới khi SV-Client (T-014) làm agent tôn trọng `Retry-After`, một `GET /policy` cứ lỗi sẽ được thử lại theo backoff riêng của agent (khoảng 1, 2, 4 s), nên request thứ 4 trong khoảng 8 s nhận 429; bucket đầy lại và lần thử kế tiếp thành công.
 
 ### 10.3 Ngân sách băng thông một ngày (máy dùng 24 h, trường hợp xấu nhất)
 
@@ -710,6 +713,7 @@ Muốn giảm thêm: tăng ping lên 45 s nếu router cho phép, hoặc chỉ m
 | L8 ARP | Ethernet | `arp` | Xóa ARP cache (`arp -d *`), quan sát request broadcast/reply |
 | L9 DoH bị chặn | Ethernet | `tls.handshake.extensions_server_name contains "dns"` | Có ClientHello tới `cloudflare-dns.com` nào lọt không? |
 | L10 Offline/online | Ethernet | `http2 && frame contains "events"` | Rút mạng 5 phút, cắm lại: lô sự kiện gửi mấy request, kích thước, có gửi trùng không |
+| L11 Heartbeat + 304 (chỉ trong lab) | Ethernet | `tcp.port == 443 && http2.type in {0 1}` | Kích thước HPACK của heartbeat thứ 2; 304 có frame DATA không; ETag còn là `"v1"` sau khi Caddy nén không; request nào bị 429 và `retry-after` bằng bao nhiêu |
 
 Quy trình, script sinh traffic và script kiểm capture cho lab L1–L3, L8, L9: `docs/guides/WIRESHARK_LABS.md`.
 

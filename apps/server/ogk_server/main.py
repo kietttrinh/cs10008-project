@@ -25,6 +25,8 @@ from ogk_core.domain.clock import Clock
 
 from ogk_server.api.problems import install_problem_handlers, problem
 from ogk_server.api.v1.agent import router as agent_router
+from ogk_server.application.profiles import SingleChildBindings
+from ogk_server.auth.device_cache import DeviceStatusCache
 from ogk_server.auth.device_tokens import DeviceTokenService
 from ogk_server.infra.clock import SystemClock
 from ogk_server.infra.db import SCHEMA_REVISION, Database
@@ -34,6 +36,10 @@ from ogk_server.web.routes import router as web_router
 
 ENROLL_PER_MINUTE = 5  # 04 §5.2
 REFRESH_PER_MINUTE = 60  # spec T-011 §8: room for ~40 PCs behind one NAT refreshing at once
+HEARTBEAT_PER_MINUTE = 12  # spec T-012 §8 Q4: the agent retries every 10 s while its WebSocket is down
+HEARTBEAT_BURST = 6
+POLICY_PER_MINUTE = 6  # review T-012 sec #1: a download follows a heartbeat that said "newer"
+POLICY_BURST = 3
 
 Lifespan = Callable[[FastAPI], AbstractAsyncContextManager[None]]
 
@@ -87,12 +93,20 @@ def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
     state.clock = clock
     state.db = Database(settings.database_url)
     state.tokens = DeviceTokenService(keys.token, clock)
+    state.bindings = SingleChildBindings()  # T-094 replaces it with a query over device_profile
+    state.device_cache = DeviceStatusCache(clock)  # current_device reads it; get_uow evicts revokes into it
     # What agents pin to verify policies and commands: the *policy* key, never the token key.
     state.server_pubkey = base64.b64encode(keys.policy.private.public_key().public_bytes_raw()).decode()
     state.policy_kid = keys.policy.kid
     state.trusted_proxies = settings.trusted_proxies
     state.enroll_limiter = TokenBucketLimiter(capacity=ENROLL_PER_MINUTE, period_sec=60, clock=clock)
     state.refresh_limiter = TokenBucketLimiter(capacity=REFRESH_PER_MINUTE, period_sec=60, clock=clock)
+    state.heartbeat_limiter = TokenBucketLimiter(  # per device: 6 at once, then one every 5 s
+        capacity=HEARTBEAT_BURST, period_sec=60 * HEARTBEAT_BURST / HEARTBEAT_PER_MINUTE, clock=clock
+    )
+    state.policy_limiter = TokenBucketLimiter(  # per device: 3 at once, then one every 10 s
+        capacity=POLICY_BURST, period_sec=60 * POLICY_BURST / POLICY_PER_MINUTE, clock=clock
+    )
 
 
 async def _readiness(request: Request) -> dict[str, str] | JSONResponse:

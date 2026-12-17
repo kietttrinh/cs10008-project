@@ -75,6 +75,31 @@ class DeviceRecord:
 
 
 @dataclass(frozen=True)
+class DeviceHealth:
+    """What the last heartbeat said about the device; stored overwritten, never as history (PRIVACY.md).
+
+    Owner: SV-Server · Task: T-012
+    """
+
+    policy_version: int
+    agent_version: str
+    flags: frozenset[str]
+
+
+@dataclass(frozen=True)
+class PolicyRecord:
+    """A signed policy as stored: ``signature`` is Ed25519 over JCS(``body``) with the key ``kid``.
+
+    Owner: SV-Server · Task: T-012
+    """
+
+    version: int
+    body: dict[str, Any]
+    signature: bytes
+    kid: str
+
+
+@dataclass(frozen=True)
 class EnrollCodeRecord:
     code_hash: str  # SHA-256 hex of the canonical 8-character code; the code itself is never stored
     child_id: uuid.UUID
@@ -95,6 +120,18 @@ class RefreshTokenRecord:
 class ChildRepo(Protocol):
     async def get_owned(self, child_id: uuid.UUID, actor: Actor) -> ChildRecord:
         """The child if ``actor`` may see it; ``NotFound`` otherwise. There is no ``get`` without an actor."""
+        ...
+
+
+class ProfileBindings(Protocol):
+    """Which children a device serves (spec T-084 §3.1: the table ``device_profile``).
+
+    ``async`` because the real answer is a database read. Until T-094 adds that table the only
+    implementation is ``application.profiles.SingleChildBindings``, a shim over ``device.child_id``.
+    """
+
+    async def bound_children(self, device: DeviceRecord) -> tuple[uuid.UUID, ...]:
+        """The children bound to the (active, authenticated) ``device``, in a stable order; empty = idle."""
         ...
 
 
@@ -123,6 +160,17 @@ class DeviceRepo(Protocol):
 
         ``system``/``admin``: any device; ``parent``: only devices of their children (else False,
         nothing changes); other roles: ``NotFound``.
+        """
+        ...
+
+    async def record_heartbeat(
+        self, device_id: uuid.UUID, seen_at: datetime, health: DeviceHealth
+    ) -> DeviceHealth | None:
+        """Set ``last_seen`` and overwrite the health snapshot; return the *previous* one.
+
+        ``None`` means this is the device's first heartbeat. The device id comes from a verified
+        token; if the device is no longer ``active`` (revoked meanwhile), ``NotFound`` and nothing
+        is written.
         """
         ...
 
@@ -159,6 +207,23 @@ class RefreshTokenRepo(Protocol):
         ...
 
 
+class PolicyRepo(Protocol):
+    """Signed policies of a child, scoped by actor in the query (04 §5.5). T-020 adds ``add``.
+
+    ``parent``: own children; ``child-view``: its own child; other roles (``admin``, ``system``):
+    ``NotFound``: the operator reads no policy through the application (T-085 §3.10).
+    A child the actor may not see looks exactly like a child without a policy.
+    """
+
+    async def latest_version(self, child_id: uuid.UUID, actor: Actor) -> int:
+        """The highest ``version``, or 0 when there is none (heartbeat ``latest_policy_version``)."""
+        ...
+
+    async def latest(self, child_id: uuid.UUID, actor: Actor) -> PolicyRecord | None:
+        """The policy with the highest ``version``, or ``None`` (``GET /policy`` → 404)."""
+        ...
+
+
 class AuditRepo(Protocol):
     async def append(
         self,
@@ -170,6 +235,10 @@ class AuditRepo(Protocol):
         new: dict[str, Any] | None = None,
     ) -> None:
         """Append one hash-chained row (05 §3.4); only ``parent``/``admin``/``system`` actors. No floats."""
+        ...
+
+    async def exists_since(self, action: str, target: str, since: datetime) -> bool:
+        """True if a row with this ``action`` and ``target`` was written at ``since`` or later (T-012)."""
         ...
 
 
@@ -195,6 +264,7 @@ class UnitOfWork(Protocol):
     devices: DeviceRepo
     enroll_codes: EnrollCodeRepo
     refresh_tokens: RefreshTokenRepo
+    policies: PolicyRepo
     audit: AuditRepo
 
     async def __aenter__(self) -> Self: ...

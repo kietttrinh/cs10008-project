@@ -6,6 +6,7 @@ Owner: SV-Server · Task: T-006
 from __future__ import annotations
 
 import io
+import re
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -74,12 +75,34 @@ def test_downgrade_base_removes_everything_and_upgrade_again(alembic_cfg: Config
 
 
 def _ddl(engine: Engine) -> dict[str, list[str]]:
-    """Schema as SQLite stores it: one sorted list of DDL lines per table/index (order-insensitive)."""
+    """Schema as SQLite stores it: per table/index, its sorted parts (order- and layout-insensitive)."""
     with engine.connect() as conn:
         rows = conn.execute(
             text("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL AND name <> 'alembic_version'")
         ).all()
-    return {name: sorted(line.strip().rstrip(",") for line in sql.splitlines()) for name, sql in rows}
+    return {name: _ddl_parts(sql) for name, sql in rows}
+
+
+def _ddl_parts(sql: str) -> list[str]:
+    """Split ``CREATE TABLE`` into its columns and constraints; keep other statements whole.
+
+    Layout is not schema: ``ALTER TABLE … ADD COLUMN`` puts new columns on one line, and a table
+    rebuilt by a batch migration gets a quoted name. Everything else (types, CHECKs, defaults,
+    partial-index ``WHERE``) is still compared.
+    """
+    sql = re.sub(r'^CREATE TABLE "(\w+)"', r"CREATE TABLE \1", " ".join(sql.split()))
+    if not sql.startswith("CREATE TABLE "):
+        return [sql]
+    head, _, body = sql.partition("(")
+    parts, depth, current = [], 0, ""
+    for char in body.removesuffix(")"):
+        depth += {"(": 1, ")": -1}.get(char, 0)
+        if char == "," and depth == 0:
+            parts.append(current.strip())
+            current = ""
+        else:
+            current += char
+    return [head.strip(), *sorted([*parts, current.strip()])]
 
 
 def test_migration_ddl_equals_models_ddl(alembic_cfg: Config, engine: Engine, tmp_path: Path) -> None:
@@ -109,3 +132,33 @@ def test_migration_renders_valid_postgresql(monkeypatch: pytest.MonkeyPatch) -> 
 def test_the_app_expects_the_current_head(alembic_cfg: Config) -> None:
     """``/readyz`` compares the database with ``SCHEMA_REVISION``: bump it with every new migration."""
     assert ScriptDirectory.from_config(alembic_cfg).get_current_head() == SCHEMA_REVISION
+
+
+# --- T-012: device health snapshot (spec T-012 §3, decision Q2) ----------------------------
+
+T011_HEAD = "793ccf94cc2f"
+HEALTH_COLUMNS = {"last_policy_version", "agent_version", "last_flags"}
+
+
+def test_f4_6_device_health_columns_are_nullable(alembic_cfg: Config, engine: Engine) -> None:
+    """Devices paired before T-012 have no heartbeat yet: every new column starts empty."""
+    command.upgrade(alembic_cfg, "head")
+    columns = {c["name"]: c for c in inspect(engine).get_columns("device")}
+    assert HEALTH_COLUMNS <= set(columns)
+    assert all(columns[name]["nullable"] for name in HEALTH_COLUMNS)
+
+
+def test_f4_6_device_health_downgrade_restores_the_t011_table(
+    alembic_cfg: Config, engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SQLite drops a column by rebuilding the table: the partial unique index must survive it."""
+    command.upgrade(alembic_cfg, "head")
+    command.downgrade(alembic_cfg, T011_HEAD)
+    reference_url = f"sqlite:///{tmp_path / 't011.db'}"
+    monkeypatch.setenv("OGK_DATABASE_URL", reference_url)  # env.py reads the target from here
+    command.upgrade(alembic_cfg, T011_HEAD)
+    reference = create_engine(reference_url)
+    try:
+        assert _ddl(engine) == _ddl(reference)
+    finally:
+        reference.dispose()

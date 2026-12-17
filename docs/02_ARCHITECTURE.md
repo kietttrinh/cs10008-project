@@ -383,6 +383,9 @@ erDiagram
     bytes agent_pubkey
     text hostname_enc
     ts last_seen
+    int last_policy_version
+    text agent_version
+    json last_flags
     text status "active|revoked"
   }
   DEVICE_PROFILE {
@@ -512,7 +515,7 @@ Tiền tố `/api/v1`. Lỗi trả theo **RFC 9457 Problem Details** (`applicati
 | DELETE | `/devices/{did}/profiles/{cid}` | Phụ huynh + CSRF | Gỡ liên kết trẻ khỏi máy và ghi một dòng `device_removal(did, cid)`; sau đó máy nhận một lệnh `deprovision` **có chữ ký** cho trẻ đó và xóa dữ liệu của trẻ đó trên máy. Gỡ liên kết **cuối cùng** của máy thì thiết bị chuyển sang trạng thái **chờ dọn** (vẫn hoạt động, không còn liên kết nào); thiết bị chỉ bị thu hồi sau khi máy báo mọi lệnh `deprovision` đã xong (spec T-084 §3.10, D10.2) | 204 |
 | POST | `/token/refresh` | Agent | Xoay vòng refresh token (phát hiện tái sử dụng → thu hồi cả họ + thu hồi thiết bị); mọi lỗi token = 401 `invalid_refresh` | 200 / 401 / 422 |
 | POST | `/heartbeat` | Agent | Trạng thái + `policy_version` → `latest_version`, `pending_commands`, `server_time`. Khi có nhiều hồ sơ được gắn, nó còn mang `active_child_id` và `policy_versions`, và phản hồi có `latest_policy_versions` (T-084, §6.1) | 200 |
-| GET | `/policy?child_id=<cid>` | Agent | Policy đã ký của một trẻ; hỗ trợ `If-None-Match` (`ETag: "<child_id>:v<n>"`). Chỉ được bỏ `child_id` khi đúng một trẻ được gắn; nhiều trẻ được gắn mà không có `child_id` → 400 `child_id_required` | 200 / 304 / 400 / 404 |
+| GET | `/policy?child_id=<cid>` | Agent | Policy đã ký của một trẻ; hỗ trợ `If-None-Match`. Có `child_id` thì `ETag: "<child_id>:v<n>"`; không có thì `ETag: "v<n>"` như agent đang gửi, và hai dạng không bao giờ khớp nhau. Chỉ được bỏ `child_id` khi đúng một trẻ được gắn; nhiều trẻ được gắn mà không có `child_id` → 400 `child_id_required`. Trẻ không được gắn với máy này (hoặc chưa có policy) → 404 `no_policy`; việc kiểm tra này chạy **trước** `If-None-Match`, nên `304` không bao giờ xác nhận phiên bản của trẻ không được gắn | 200 / 304 / 400 / 404 / 422 |
 | POST | `/events:batch` | Agent | ≤ 500 sự kiện, gzip; trả danh sách `eid` đã nhận | 200 / 413 / 422 |
 | POST | `/commands/{id}/ack` | Agent | Xác nhận đã thực thi | 204 |
 | POST | `/requests` | Agent (thay trẻ) | Xin giờ / báo chặn nhầm | 201 |
@@ -542,11 +545,13 @@ Tiền tố `/api/v1`. Lỗi trả theo **RFC 9457 Problem Details** (`applicati
 }
 ```
 
+`flags` chỉ nhận các mã `clock_tamper`, `tls_pin_mismatch`, `policy_expired`, `tray_unavailable`, `policy_invalid`, `policy_cache_error`, `state_corrupt`, `state_tampered`; tối đa 16, không trùng. `budget_used` tối đa 64 danh mục. Server chỉ lưu `policy_version`, `agent_version`, `flags` (ghi đè, `PRIVACY.md`); các trường còn lại chỉ được kiểm tra rồi bỏ.
+
 **Heartbeat response:**
 
 ```json
 {"server_time": "2026-10-27T09:15:02Z", "latest_policy_version": 42,
- "pending_commands": [], "next_heartbeat_sec": 60}
+ "pending_commands": []}
 ```
 
 **Heartbeat với nhiều hồ sơ được gắn (T-084).** Thiết bị có một hồ sơ gửi đúng payload ở trên. Khi có nhiều hồ sơ, request thêm hai trường (≈ 400 byte cho hai hồ sơ) và phản hồi thêm một trường:
@@ -582,6 +587,7 @@ Agent kiểm tra: chữ ký đúng, `device_id` của mình, `child_id` đã đ�
 ```json
 {
   "body": {
+    "schema_version": 1,
     "policy_id": "0192…", "child_id": "0192…", "version": 42,
     "issued_at": "2026-10-27T09:00:00Z", "expires_at": "2026-11-03T09:00:00Z",
     "tz": "Asia/Ho_Chi_Minh",
@@ -604,6 +610,7 @@ Agent kiểm tra: chữ ký đúng, `device_id` của mình, `child_id` đã đ�
 - Agent từ chối nếu: chữ ký sai, `kid` không có trong bộ khóa ghim, `version ≤ version_hiện_tại` (chống **rollback**), `child_id` khác.
 - **Mỗi trẻ một policy (T-084).** Policy thuộc về một trẻ và là cùng một tài liệu đã ký trên mọi máy mà trẻ đó dùng; vì vậy hạn mức, lịch, ngân sách, app và tên miền chỉ cần đặt một lần cho mỗi hồ sơ trẻ. Agent giữ `version` và ngưỡng chống rollback **theo từng trẻ** và từ chối policy có `child_id` chưa được gắn vào máy này. Định dạng body không đổi (`schema_version` vẫn là 1).
 - **Lịch 7×48 = 336 bit = 42 byte** — nhỏ, so sánh bằng phép bit, base64 chỉ 56 ký tự.
+- `schema_version` hiện là **1**. Agent từ chối trường lạ trong `body`, nên muốn thêm trường phải tăng `schema_version` và sửa parser của agent trước. Server và agent dùng chung một model (`ogk_core.protocol.messages.PolicyBody`). `GET /policy` trả nguyên chữ ký đã lưu, `ETag` là `"v<version>"`.
 
 ## 7. Các luồng giao thức (đặc tả bắt buộc trong báo cáo)
 
