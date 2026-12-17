@@ -7,7 +7,7 @@ not push the next allowed request further away. The table is bounded (``max_keys
 distinct addresses evicts idle/old buckets instead of growing memory.
 
 State lives in RAM, per process: correct for the single Uvicorn worker of 02 §1; resets on restart.
-T-011 uses it for ``/enroll`` only (5/min/IP, 04 §5.2); the general middleware is T-050.
+The buckets and the route class that applies them before the body is read: ``api/limits.py``.
 
 Owner: SV-Server · Task: T-011 (bucket), T-050 (middleware)
 """

@@ -49,6 +49,9 @@ HEARTBEAT_BURST = 6
 POLICY_PER_MINUTE = 6  # review T-012 sec #1: a download follows a heartbeat that said "newer"
 POLICY_BURST = 3
 PARENT_PER_MINUTE = 60  # 04 §5.2: the parent API, per IP
+LOGIN_PER_MINUTE = 10  # 04 §5.2, /auth/login only
+PARENT_IP_PER_MINUTE = 300  # parent API before authentication (spec T-050 Q6)
+SESSION_PER_MINUTE = 60  # parent API per session after authentication
 
 Lifespan = Callable[[FastAPI], AbstractAsyncContextManager[None]]
 
@@ -126,6 +129,9 @@ def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
     state.policy_limiter = TokenBucketLimiter(  # per device: 3 at once, then one every 10 s
         capacity=POLICY_BURST, period_sec=60 * POLICY_BURST / POLICY_PER_MINUTE, clock=clock
     )
+    state.login_limiter = TokenBucketLimiter(capacity=LOGIN_PER_MINUTE, period_sec=60, clock=clock)
+    state.parent_ip_limiter = TokenBucketLimiter(capacity=PARENT_IP_PER_MINUTE, period_sec=60, clock=clock)
+    state.session_limiter = TokenBucketLimiter(capacity=SESSION_PER_MINUTE, period_sec=60, clock=clock)
 
 
 def _start_renewal(app: FastAPI, settings: Settings) -> asyncio.Task[None] | None:
