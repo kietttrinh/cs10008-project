@@ -1,4 +1,4 @@
-<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 8e02b7c99ffa836af4a553488a17f39e9d22d9cfed8d0509ecd8f34948c8be82 — update this file whenever the source changes -->
+<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: f7347dd3dd2b98c864bf007d9d33ebe479f5be9a79258c0684503f8f4556bbd4 — update this file whenever the source changes -->
 # 03 — Analysing the project from a Computer Networks perspective
 
 > This is the **main grading focus** ("systems and network programming techniques"). Each OGK feature is dissected along the layered model, with real byte counts and references to the lecture slides of **Kurose & Ross, *Computer Networking: A Top-Down Approach*, v9.0** in the form `[Ch-slide]`, e.g. `[2-76]` = Chapter 2, slide 76.
@@ -624,23 +624,25 @@ Nodal delay = processing + queuing + transmission + propagation `[1-47]`…`[1-4
 ### 10.2 Policy budget (≤ 60 s)
 
 1. The parent saves (`PUT /api/v1/children/{cid}/policy`: 1 RTT on the dashboard's open connection; the server writes version + 1, signs it and audits it in one SQLite transaction, about 1 ms plus the commit). After the commit the server pushes WS `refresh_policy` (nudge, T-044) → the agent does `GET /policy` immediately → **usually < 1 s**. *Until T-044 the nudge does nothing (`NoPolicyNudge`): item 2 is the only path.*
-2. Fallback when the WS is broken (or not built yet): heartbeat every **55 s ± 5 s** (nominally "60 s" but always ≤ 60) → mean wait ≈ 28 s, worst case ≤ 60 s. Total worst case ≈ 60 s + 1.5 RTT + transmission time: a typical 7 KB policy fits the initial window (IW10, `[3-119]`…`[3-122]`) and adds well under 1 ms of transmission; the cap of 20 000 domains (≈ 1.7 MB) needs about 7 RTTs of slow start plus 1.3 s at 10 Mbps, so ≈ 62 s.
-3. If `GET /policy` fails (429 with `Retry-After` ≤ 10 s, timeout, 5xx), the agent retries; on every heartbeat it compares `latest_policy_version` with the version it has applied (not with the previous heartbeat), so a failed download is retried at the latest on the next heartbeat. A correct agent never reaches the limits (heartbeat at most 1 per 10 s, policy only when the version changes). Downloads are level-triggered: however many saves happen between two heartbeats, the agent downloads only the newest version, once.
+2. Fallback when the WS is broken (and until T-044 it always is): the agent beats every **10 s** (`SyncClient`: fast beat while the command channel is down) → mean wait ≈ 5 s, worst case ≈ 10 s + 1.5 RTT + transmission time. With the WS up and a lost nudge the beat is 50–60 s (or the server's `next_heartbeat_sec`, 10–300 s), so mean wait ≈ 28 s and worst case ≈ 60 s + 1.5 RTT + transmission time. Transmission: a typical 7 KB policy fits the initial window (IW10, `[3-119]`…`[3-122]`) and adds well under 1 ms of transmission; the cap of 20 000 domains (≈ 1.7 MB) needs about 7 RTTs of slow start plus 1.3 s at 10 Mbps, so ≈ 12 s after the 10 s beat (≈ 62 s after the 60 s beat).
+3. If `GET /policy` fails (429, timeout, 5xx), the agent retries with its own backoff (1, 2, 4 … 50 s, jittered; it does **not** read `Retry-After`); on every heartbeat it compares `latest_policy_version` with the version it has applied (not with the previous heartbeat), so a failed download is retried until it succeeds. A correct agent never reaches the limits (heartbeat at most 1 per 10 s, policy only when the version changes). Downloads are level-triggered: however many saves happen between two heartbeats, the agent downloads only the newest version, once.
 4. The parent API is limited to 60 requests/min per client IP, counted **before** authentication: with the server on a VPS, the parent's phone and the child's PC behind the same home NAT share that bucket (T-050 adds a per-session bucket after login). `PUT` is idempotent: a retry whose 200 was lost gets 200 `changed:false`, not an error.
 
 ### 10.3 Daily bandwidth budget (PC used 24 h, worst case)
 
 | Item | Calculation | MB/day |
 |---------|------|---------|
-| Heartbeat | 1 440–1 570 × ~0.9 KB | 1.3–1.4 |
+| Heartbeat (WS up, 50–60 s beat) | 1 440–1 570 × ~0.9 KB | 1.3–1.4 |
 | WS ping/pong | 3 456 × ~0.22 KB | 0.75 |
 | Events (aggregated) | ~300 events × ~120 B, gzip | < 0.05 |
 | Policy (when changed) | a few times × 5–8 KB per device (the whole signed body every save; 2 000 domains ≈ 170 KB, the 20 000 cap ≈ 1.7 MB) | < 0.05 (typical) |
 | Token refresh | 96 × ~0.93 KB (on the existing HTTP/2 connection) | ≈ 0.09 |
 | Upstream DNS | Same with or without OGK (the cache even reduces it) | — |
-| **Total** | | **≈ 2.3 MB** (< 3 MB, goal G6) |
+| **Total, WS up** | | **≈ 2.3 MB** (< 3 MB, goal G6) |
 
-Large domain lists change the Policy row: two saves of a 20 000-domain list already exceed G6, so Caddy's `encode` (zstd/gzip) and few saves matter there (T-020 measurement: a signature covers the whole body, so a delta is not possible without a protocol change).
+**WS down (every PC until T-044).** The agent beats every 10 s, so 8 640 × 0.885 KB ≈ **7.6 MB/day** of heartbeats; with events, policy and token refresh (no WS ping/pong) the total is ≈ **7.8 MB/day**. The G6 total of 2.3 MB therefore holds only with the WS up; before T-044 it is exceeded by design, and the demo must say so. (The heartbeat limit, 12/min/device with burst 6, is not reached: 6 beats a minute.)
+
+Large domain lists change the Policy row: two saves of a 20 000-domain list already exceed G6, so few saves matter there. Caddy's `encode` does not help the agent, which sends `Accept-Encoding: identity`, so the whole body crosses the wire (T-020 measurement: a signature covers the whole body, so a delta is not possible without a protocol change).
 
 To reduce further: raise the ping to 45 s if the router allows it, or open the WS only while someone is using the PC.
 
@@ -684,7 +686,7 @@ These are normal-operation figures (1 570 beats a day; the 535 B covers HTTP/2, 
 | L9 DoH blocked | Ethernet | `tls.handshake.extensions_server_name contains "dns"` | Does any ClientHello to `cloudflare-dns.com` get through? |
 | L10 Offline/online | Ethernet | `http2 && frame contains "events"` | Unplug the network for 5 minutes, plug back in: how many requests does the event batch take, what size, any duplicates? |
 | L11 Heartbeat + 304 (lab only) | Ethernet | `tcp.port == 443 && http2.type in {0 1}` | HPACK size of the 2nd heartbeat; does the 304 have a DATA frame; is the ETag still `"v1"` after Caddy compression; which request gets 429 and what is `retry-after` |
-| L12 Save → delivery (T-020, lab only) | Server loopback (Caddy → Uvicorn, plain HTTP/1.1, no decryption) | `tcp.port == 8000 && http && (http.request.uri contains "/api/v1/" \|\| http.response)` | Publish with `OGK_ENV=dev uv run python tools/dev_enroll_code.py --publish --quota 3 3` and note the time T0. (1) Find the first heartbeat response with the new `latest_policy_version` and the `GET /policy` 200 that follows it: how long after T0, is it ≤ 60 s, and how much of the delay is waiting for the heartbeat, RTT and transmission time (`Content-Length` / link rate)? Why can the server not push it at T0 (NAT, no nudge before T-044)? (2) Compare `If-None-Match` with `ETag` and this 200 with an earlier 304: the parent changed about 10 bytes, how many bytes and TCP segments crossed the wire, does the body fit in IW10, why no delta (the signature covers the whole body)? (3) Publish 3 3, 4 4 and 5 5 within 10 s, then 5 5 again: how many `GET /policy` does the agent send and which version arrives, what does the 4th run print, is there a SYN between publish and delivery, why is there no 429? |
+| L12 Save → delivery (T-020, lab only) | Server loopback (Caddy → Uvicorn, plain HTTP/1.1, no decryption) | `tcp.port == 8000 && http && (http.request.uri contains "/api/v1/" \|\| http.response)` | Publish with `OGK_ENV=dev uv run python tools/dev_enroll_code.py --publish --quota 3 3` and note the time T0. (1) Find the first heartbeat response with the new `latest_policy_version` and the `GET /policy` 200 that follows it: how long after T0 (before T-044 the WS is down, so expect ≈ 5 s on average and ≤ 10 s + 1.5 RTT, not 28 s or 60 s), and how much of the delay is waiting for the heartbeat, RTT and transmission time (`Content-Length` / link rate)? Why can the server not push it at T0 (NAT, no nudge before T-044)? (2) Compare `If-None-Match` with `ETag` and this 200 with an earlier 304: the parent changed about 10 bytes, how many bytes and TCP segments crossed the wire, does the body fit in IW10, why no delta (the signature covers the whole body)? (3) Publish 3 3, 4 4 and 5 5 within 10 s, then 5 5 again: how many `GET /policy` does the agent send and which version arrives, what does the 4th run print, is there a SYN between publish and delivery, why is there no 429? |
 
 Procedure, traffic script and capture checker for labs L1–L3, L8 and L9: `docs/guides/WIRESHARK_LABS.md`.
 
