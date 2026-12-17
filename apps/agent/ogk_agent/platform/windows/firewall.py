@@ -515,9 +515,12 @@ def _checked_rule(rule: _Rule) -> _Rule:
 
 
 def _as_texts(value: Any) -> list[str]:
+    """A list from the readback: a JSON list, or the comma-joined text that `_DESCRIBE_RULE` writes."""
     if value is None:
         return []
-    return [str(item) for item in value] if isinstance(value, list) else [str(value)]
+    if isinstance(value, list):
+        return [str(item) for item in value]
+    return [item for item in str(value).split(",") if item] or [""]
 
 
 def _expand_variables(path: str, environ: Mapping[str, str]) -> str:
@@ -636,13 +639,15 @@ _OWNED = f"({_OWNED_GROUP} -or {_OWNED_LEGACY})"
 _REMOVE_EACH = ("|", "ForEach-Object", "{ Remove-NetFirewallRule -InputObject $_ }")
 _STORE = ("-PolicyStore", "PersistentStore")
 # `$r` keeps the rule while the filter cmdlets run in nested pipelines; `.ToString()` turns CIM enums
-# into text because Windows PowerShell 5.1 would serialise them as numbers.
+# into text because Windows PowerShell 5.1 would serialise them as numbers. Port and address lists are
+# joined with commas here: at ConvertTo-Json's default depth Windows PowerShell 5.1 writes a nested list
+# as one space-separated string (seen on a real Windows runner), so the list must not depend on depth.
 _DESCRIBE_RULE = (
     "{ $r = $_; $p = $r | Get-NetFirewallPortFilter; $a = $r | Get-NetFirewallAddressFilter;"
     " $f = $r | Get-NetFirewallApplicationFilter; [pscustomobject]@{ Name = $r.Name;"
     " Enabled = $r.Enabled.ToString(); Action = $r.Action.ToString(); Direction = $r.Direction.ToString();"
-    " Profile = $r.Profile.ToString(); Protocol = $p.Protocol; RemotePort = $p.RemotePort;"
-    " RemoteAddress = $a.RemoteAddress; Program = $f.Program } }"
+    " Profile = $r.Profile.ToString(); Protocol = $p.Protocol; RemotePort = (@($p.RemotePort) -join ',');"
+    " RemoteAddress = (@($a.RemoteAddress) -join ','); Program = $f.Program } }"
 )
 
 
