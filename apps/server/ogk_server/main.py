@@ -32,13 +32,14 @@ from ogk_server.application.renew_policies import RenewPolicies
 from ogk_server.auth.device_cache import DeviceStatusCache
 from ogk_server.auth.device_tokens import DeviceTokenService
 from ogk_server.auth.email_lookup import EmailHasher
+from ogk_server.infra.body_limit import BodySizeLimit
 from ogk_server.infra.clock import SystemClock
 from ogk_server.infra.db import SCHEMA_REVISION, Database
 from ogk_server.infra.nudger import NoPolicyNudge
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.rate_limit import TokenBucketLimiter
 from ogk_server.infra.uow import SqlUnitOfWork
-from ogk_server.settings import Settings, load_server_keys
+from ogk_server.settings import DEFAULT_MAX_BODY_BYTES, Settings, load_server_keys
 from ogk_server.web.routes import router as web_router
 from ogk_server.workers.policy_renewal import PolicyRenewalWorker
 
@@ -72,6 +73,11 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
         lifespan=_lifespan(settings, clock),
     )
     install_problem_handlers(app)
+    app.add_middleware(
+        BodySizeLimit,
+        max_bytes=lambda: getattr(app.state, "max_body_bytes", DEFAULT_MAX_BODY_BYTES),
+        too_large=problem(413, "payload_too_large"),
+    )
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
@@ -120,6 +126,7 @@ def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
     state.policy_signer = Ed25519PolicySigner(keys.policy)  # the policy key only, never the token key
     state.policy_nudger = NoPolicyNudge()  # T-044 puts the WebSocket hub here
     state.trusted_proxies = settings.trusted_proxies
+    state.max_body_bytes = settings.max_body_bytes
     state.enroll_limiter = TokenBucketLimiter(capacity=ENROLL_PER_MINUTE, period_sec=60, clock=clock)
     state.parent_limiter = TokenBucketLimiter(capacity=PARENT_PER_MINUTE, period_sec=60, clock=clock)
     state.refresh_limiter = TokenBucketLimiter(capacity=REFRESH_PER_MINUTE, period_sec=60, clock=clock)
