@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import csv
 import ipaddress
+import json
 from collections import Counter
 from pathlib import Path
 
@@ -137,3 +138,31 @@ def test_f2_6_doh_list_covers_the_addresses_the_provider_names_resolve_to(host: 
     with DOH_ENDPOINTS_CSV.open(encoding="utf-8", newline="") as handle:
         rows = [row for row in csv.reader(handle) if row and not row[0].startswith("#")]
     assert [host, address] in [row[:2] for row in rows[1:]]
+
+
+FAKE_UPSTREAM_SUFFIXES = (".example", ".test", ".invalid", ".lan", ".example.edu.vn")
+NT6_ALLOWLIST_JSON = ROOT / "data" / "nt6_allowlist.json"
+
+
+def test_t092_allow_rows_must_exist_upstream() -> None:
+    """An allow row with a reserved or fictional name gets NXDOMAIN upstream, so the suite cannot show 0/20.
+
+    The NT6 names (`school.example.edu.vn`, `ogk.lan`, ...) are fictional too: they belong in
+    `nt6_allowlist.json` and in the guard tests, not in the live DNS suite.
+    """
+    _, rows = _read_csv_with_header(TEST_DOMAINS_CSV)
+    for row in rows:
+        if row["expected"] == "allow":
+            assert not row["domain"].endswith(FAKE_UPSTREAM_SUFFIXES), (
+                f"allow row {row['domain']!r} does not exist upstream: replace it with a real, resolvable name"
+            )
+
+
+def test_t092_nt6_names_in_the_suite_are_never_expected_blocked() -> None:
+    """Whatever the NT6 allowlist names must never be a to-block row (NT6 is never blocked)."""
+    nt6 = {name.lower() for name in json.loads(NT6_ALLOWLIST_JSON.read_text(encoding="utf-8"))["domains"]}
+    _, rows = _read_csv_with_header(TEST_DOMAINS_CSV)
+    for row in rows:
+        domain = row["domain"]
+        covered = any(domain == name or domain.endswith("." + name) for name in nt6)
+        assert not (covered and row["expected"] == "block"), f"{domain!r} is under an NT6 name but is expected=block"

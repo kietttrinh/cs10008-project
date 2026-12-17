@@ -131,6 +131,46 @@ Use a disposable test VM: the commands add Windows Firewall rules and machine-wi
 
 7. Stop the agent with Ctrl+C, then give the adapters their DNS settings back with `.\.venv\Scripts\python.exe -I -m ogk_agent.service dns-restore`. For a VM with the service installed, use `sc.exe sdshow OGKService` and `icacls "$env:ProgramData\OGK"` to confirm that the Standard child account has neither service stop rights nor write access to the data folder.
 
+### T-092 F2.3 and F2.6 DNS suite (`dns_suite.py`)
+
+The suite only passes when the filter itself answers. A name that the upstream resolver rejects (NXDOMAIN) does not count as blocked, and an allow name that does not exist upstream fails the run, so the VM needs working internet and a **signed policy that blocks the to-block names**. Everything runs in a **normal** PowerShell window on the VM desktop, from the repository root, after `uv sync --all-packages --python 3.12`.
+
+1. Sign a policy that blocks the to-block names and write the agent's `config.toml`. `--print-sign-args` leaves out the DoH hosts (the agent blocks them from `doh_endpoints.csv`) and subdomains (their signed parent rule must catch them) and names them on stderr. If the data is invalid the command exits with 2 and prints the reason on stderr.
+
+   ```powershell
+   $root = Join-Path $env:LOCALAPPDATA "OGK-T092-test"
+   if (Test-Path $root) { throw "Remove $root before a new run." }
+   $data = Join-Path $root "OGK"
+   $signArgs = (uv run python apps/agent/devkit/dns_suite.py --print-sign-args) -split ' '
+   if ($LASTEXITCODE -ne 0) { throw "dns_suite.py --print-sign-args failed: fix data/test_domains.csv" }
+   uv run python apps/agent/devkit/sign_policy.py --now --version 1 @signArgs --out "$data"
+   if ($LASTEXITCODE -ne 0) { throw "sign_policy.py failed (a folder that already has keys.json makes it exit 2)" }
+   $child = (Get-Content -Raw (Join-Path $data "policy.json") | ConvertFrom-Json).body.child_id
+   "child_id = `"$child`"" | Set-Content -Encoding ascii (Join-Path $data "config.toml")
+   ```
+
+2. Start the agent with the test tray in this window and leave it open. Expect the `DEV TRAY STAND-IN` banner and `state=running`, and `policy_activated` in `%ProgramData%\OGK\logs\agent.log` under `$root`.
+
+   ```powershell
+   $env:Path = "$(Join-Path (Resolve-Path .venv).Path 'Scripts');$env:Path"
+   $env:ProgramData = $root
+   python -m ogk_agent.service debug --dev-tray
+   ```
+
+3. In a **second** window run the suite (it queries `127.0.0.1:53`):
+
+   ```powershell
+   uv run python apps/agent/devkit/dns_suite.py
+   ```
+
+   Expect exit code 0 (`$LASTEXITCODE`), `Strict to-block figure (test plan): 30/30`, `DoH hosts blocked: 5/5`, `False positives: 0`, `Unresolvable allow rows: 0`, `No answer: 0` and four `PASS` lines for SafeSearch. Paste the whole report.
+
+4. Prove that the suite can fail. Stop the agent, remove the folder (`Remove-Item -Recurse -Force $root`), start the agent again without a policy (so it only forwards) and run the suite. Expect exit code 1 and all 30 to-block rows listed as `NOT BLOCKED`: the `.example` and `.test` ones with `NXDOMAIN` (the upstream answered, not the filter) and the DoH hosts with a real address. Before T-092 this run printed 25 of 30 as blocked. With a policy active but without block names, the five DoH hosts are still sinkholed (25 `NOT BLOCKED`, `DoH hosts blocked: 5/5`), which shows that the DoH list works on its own.
+
+5. If the suite prints `invalid test data` (exit code 2), the CSV differs from the test plan: fix `data/test_domains.csv`, never the suite. If it prints `UNRESOLVABLE`, replace that name with a real one. Clean up with `dns-restore` as in the T-052 section and `Remove-Item -Recurse -Force $root`.
+
+Run it on the VM and paste the results before the PR leaves Draft. The scoring rules and the exit codes are covered offline by `apps/agent/tests/devkit/test_dns_suite.py` and `apps/agent/tests/service/test_dns_suite_integration.py` (the real `DnsGuard` over UDP with an in-memory upstream).
+
 ### T-010 policy core
 
 1. From the repository folder in PowerShell, prepare the venv and check that it can load the policy time zone.
