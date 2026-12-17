@@ -114,8 +114,9 @@ def test_f4_6_heartbeat_rejects_bad_agent_versions(version: str) -> None:
     ("field", "good", "bad"),
     [
         ("policy_version", INT32_MAX, INT32_MAX + 1),  # fits the policy.version column
-        ("wall_clock_skew_sec", m.MAX_CLOCK_SKEW_SEC, m.MAX_CLOCK_SKEW_SEC + 1),
-        ("wall_clock_skew_sec", -m.MAX_CLOCK_SKEW_SEC, -m.MAX_CLOCK_SKEW_SEC - 1),
+        ("wall_clock_skew_sec", INT32_MAX, INT32_MAX + 1),  # the whole int32 range: a diagnostic, never stored
+        ("wall_clock_skew_sec", -INT32_MAX, -INT32_MAX - 1),
+        ("wall_clock_skew_sec", 11 * 366 * 86_400, INT32_MAX + 1),  # >10 years is still reported (T-012 review)
         ("outbox_len", INT32_MAX, INT32_MAX + 1),
         ("mono_uptime_sec", INT32_MAX, INT32_MAX + 1),
     ],
@@ -263,8 +264,16 @@ def test_f4_6_single_profile_serialization_has_no_new_keys() -> None:
 
 def test_f4_6_multi_profile_serialization_keeps_an_explicit_null_active_child() -> None:
     """With the map present, ``active_child_id: null`` means "no mapped child is active", not "unknown"."""
-    wire = json.loads(m.Heartbeat.model_validate(_body(policy_versions={})).model_dump_json())
+    wire = json.loads(m.Heartbeat.model_validate(_body(policy_versions={}, active_child_id=None)).model_dump_json())
     assert wire["policy_versions"] == {} and wire["active_child_id"] is None
+
+
+def test_f4_6_serialization_preserves_that_active_child_id_was_absent() -> None:
+    """Absent and ``null`` mean different things to the server (``model_fields_set``): never turn one into the other."""
+    wire = json.loads(m.Heartbeat.model_validate(_body(policy_versions={})).model_dump_json())
+    assert wire["policy_versions"] == {} and "active_child_id" not in wire
+    again = m.Heartbeat.model_validate_json(m.Heartbeat.model_validate(_body(policy_versions={})).model_dump_json())
+    assert "active_child_id" not in again.model_fields_set
 
 
 # --- The contract marker and the batch receipt (T-084 §3.2) -----------------------------------

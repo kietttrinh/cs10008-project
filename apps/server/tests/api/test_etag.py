@@ -62,6 +62,29 @@ def test_f4_6_if_none_match_tolerates_a_compression_suffix(header: str) -> None:
     assert if_none_match_hits(header, '"v3"')
 
 
+@pytest.mark.parametrize(
+    "header",
+    ['"x,*,y"', '"x,*"', '"*"', '*, "v1"', '"v1", *', '"v1",*,"v2"', '"a,"v3"'],
+    ids=[
+        "star in a tag",
+        "star ends a tag",
+        "quoted star",
+        "star then a tag",
+        "tag then star",
+        "star in a list",
+        "stray quote",
+    ],
+)
+def test_f4_6_if_none_match_star_only_alone_and_commas_inside_quotes_stay(header: str) -> None:
+    """RFC 9110 §13.1.2: ``*`` is the whole value, never a list member; a comma inside quotes is not a separator."""
+    assert not if_none_match_hits(header, '"v3"')
+
+
+def test_f4_6_if_none_match_split_outside_quotes_still_finds_a_later_tag() -> None:
+    assert if_none_match_hits('"a,b", "v3"', '"v3"')
+    assert if_none_match_hits(" * ", '"v3"')
+
+
 @pytest.mark.parametrize("header", ['"v3-foo"', '"v3-gzip-gzip"', '"v30-gzip"', '"-gzip"'])
 def test_f4_6_if_none_match_other_suffixes_miss(header: str) -> None:
     assert not if_none_match_hits(header, '"v3"')

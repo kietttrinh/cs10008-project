@@ -63,7 +63,6 @@ HeartbeatFlag = Literal[
 """Warnings the agent reports. Agreed with SV-Client; a new one is added here and deployed on the server first."""
 
 INT32_MAX = 2**31 - 1  # policy.version is a 32-bit column; also caps counters that are never stored
-MAX_CLOCK_SKEW_SEC = 10 * 366 * 86_400  # ±10 years: anything larger is a broken clock, not a skew
 CATEGORY_PATTERN = r"^[a-z][a-z0-9_]{0,31}$"  # same rule as a policy budget's category
 AGENT_VERSION_PATTERN = r"^[0-9A-Za-z.+-]{1,32}$"  # e.g. "1.2.3", "0.1.0+dev"; stored on the device row
 MAX_BUDGET_ENTRIES = 64  # a policy has at most 64 budgets
@@ -100,7 +99,9 @@ class Heartbeat(BaseModel):
     budget_used: dict[Category, DaySeconds] = Field(default_factory=dict, max_length=MAX_BUDGET_ENTRIES)
     outbox_len: int = Field(ge=0, le=INT32_MAX)
     mono_uptime_sec: int = Field(ge=0, le=INT32_MAX)
-    wall_clock_skew_sec: int = Field(ge=-MAX_CLOCK_SKEW_SEC, le=MAX_CLOCK_SKEW_SEC)
+    wall_clock_skew_sec: int = Field(
+        ge=-INT32_MAX, le=INT32_MAX
+    )  # diagnostic, not stored; a huge skew must still arrive
     flags: list[HeartbeatFlag] = Field(default_factory=list, max_length=16)
     active_child_id: uuid.UUID | None = None
     policy_versions: dict[uuid.UUID, PolicyVersion] | None = Field(default=None, max_length=MAX_PROFILES_PER_DEVICE)
@@ -117,13 +118,16 @@ class Heartbeat(BaseModel):
         """A PC with one profile sends today's bytes: the two new keys appear only when they carry something.
 
         The agent dumps the whole model, so without this every beat would grow by ~45 bytes of ``null``.
-        ``active_child_id: null`` is kept when the map is present: it then means "no mapped child is active".
+        ``active_child_id: null`` is kept only when it was set explicitly: it means "no mapped child is
+        active", while a missing key means "revision 1 agent" to the server (``model_fields_set``).
         """
         data: dict[str, Any] = handler(self)
         if self.policy_versions is None:
             data.pop("policy_versions", None)
             if self.active_child_id is None:
                 data.pop("active_child_id", None)
+        elif "active_child_id" not in self.model_fields_set:
+            data.pop("active_child_id", None)
         return data
 
 
