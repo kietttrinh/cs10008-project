@@ -14,13 +14,12 @@ from __future__ import annotations
 import hashlib
 import hmac
 import secrets
-from datetime import timedelta
 from urllib.parse import urlsplit
 
+from ogk_server.application.login import SESSION_TTL
 from ogk_server.settings import canonical_origin
 
 SESSION_COOKIE = "ogk_sid"
-SESSION_TTL = timedelta(hours=12)  # absolute lifetime, also checked server-side (expires_at)
 _SESSION_ATTRS = "Path=/; HttpOnly; Secure; SameSite=Lax"
 
 
@@ -37,6 +36,19 @@ def hash_session_id(sid: str) -> str:
 def new_csrf_secret() -> str:
     """The per-session synchronizer token (43 characters, fits ``session.csrf_secret``)."""
     return secrets.token_urlsafe(32)
+
+
+class SessionIdService:
+    """Implements ``application.ports.SessionIds`` with the functions above."""
+
+    def new(self) -> tuple[str, str]:
+        return new_session_id()
+
+    def hash(self, sid: str) -> str:
+        return hash_session_id(sid)
+
+    def new_csrf_secret(self) -> str:
+        return new_csrf_secret()
 
 
 def csrf_matches(expected: str, given: str | None) -> bool:

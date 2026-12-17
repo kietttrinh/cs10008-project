@@ -231,6 +231,36 @@ class SessionRepo(Protocol):
     async def delete_expired_of(self, parent_id: uuid.UUID, now: datetime) -> int: ...
 
 
+class PasswordChecker(Protocol):
+    """Argon2id verification off the event loop (``auth.passwords.PasswordService``)."""
+
+    async def verify(self, stored: str, password: str) -> tuple[bool, str | None]:
+        """``(ok, new_hash)``: ``new_hash`` is a rehash with today's parameters, when needed."""
+        ...
+
+    async def verify_dummy(self, password: str) -> None:
+        """Spend the time of one verification when there is no usable account."""
+        ...
+
+
+class EmailLookup(Protocol):
+    """``auth.email_lookup.EmailHasher``: keyed hash of the normalised email (``parent.email_hash``)."""
+
+    def hash(self, email: str) -> str: ...
+
+
+class SessionIds(Protocol):
+    """Session id and CSRF secret generation (``auth.sessions.SessionIdService``)."""
+
+    def new(self) -> tuple[str, str]:
+        """``(sid, sha256_hex)``: the cookie gets ``sid``, the database the hash."""
+        ...
+
+    def hash(self, sid: str) -> str: ...
+
+    def new_csrf_secret(self) -> str: ...
+
+
 class FieldCipher(Protocol):
     """Encryption of the ``*_enc`` columns (04 §4.1). Identity until T-051 adds AES-256-GCM."""
 
