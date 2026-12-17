@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: d0f1b511cc7a3555c1c3b8078007e9d425ce50f71564fce8929fe17e241e2784 — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: 0a106713417521e9bf9c9d5ecc49f375ac78400ecc03eff5f5b4e7dfeba5249d — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -501,7 +501,7 @@ Prefix `/api/v1`. Errors follow **RFC 9457 Problem Details** (`application/probl
 
 | Method | Path | Caller | Description | Status codes |
 |--------|------|--------|-------|--------|
-| POST | `/auth/login` | Parent | Log in (+TOTP) → set session cookie | 200 / 401 / 423 (locked) / 429 |
+| POST | `/auth/login` | Parent | Log in → set session cookie (T-050; the TOTP second step: T-099) | 200 / 401 / 423 (locked) / 429 |
 | POST | `/auth/logout` | Parent | Destroy the session server-side | 204 |
 | GET | `/register`, `/complete-signup` (web pages, no `/api/v1` prefix) | Anonymous | Email page (with a hidden trap field) and the page to choose the display name and password; set the pre-session CSRF cookie `__Host-ogk_pre`. The signup token is after `#` in the link, so it is never sent to the server (T-085) | 200 / 404 (registration closed or SMTP not configured) |
 | POST | `/auth/register` | Anonymous + pre-session CSRF | `{email, locale?, homepage}` → the answer is always the same and touches no database; the lookup and the mail run in the background: if the email has no account, no live link and the quotas allow it (3 mails per address, 50 mails per day), mails a single-use link valid 15 minutes. A filled `homepage` trap field, or a submit less than 2 s after the page was served, is dropped silently (T-085) | 202 / 403 / 404 (closed) / 422 / 429 (10/hour/IP) |

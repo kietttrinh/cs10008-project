@@ -500,7 +500,7 @@ Tiền tố `/api/v1`. Lỗi trả theo **RFC 9457 Problem Details** (`applicati
 
 | Method | Path | Ai gọi | Mô tả | Mã trả |
 |--------|------|--------|-------|--------|
-| POST | `/auth/login` | Phụ huynh | Đăng nhập (+TOTP) → set cookie phiên | 200 / 401 / 423 (đang khóa) / 429 |
+| POST | `/auth/login` | Phụ huynh | Đăng nhập → set cookie phiên (T-050; bước TOTP thứ hai: T-099) | 200 / 401 / 423 (đang khóa) / 429 |
 | POST | `/auth/logout` | Phụ huynh | Hủy phiên server-side | 204 |
 | GET | `/register`, `/complete-signup` (trang web, không có tiền tố `/api/v1`) | Ẩn danh | Trang nhập email (có ô bẫy ẩn) và trang chọn tên hiển thị + mật khẩu; đặt cookie CSRF trước phiên `__Host-ogk_pre`. Token đăng ký nằm sau `#` trong link nên không được gửi lên server (T-085) | 200 / 404 (đăng ký đã đóng hoặc chưa cấu hình SMTP) |
 | POST | `/auth/register` | Ẩn danh + CSRF trước phiên | `{email, locale?, homepage}` → luôn trả cùng một kết quả và không đụng tới cơ sở dữ liệu; việc tra cứu và gửi mail chạy nền: nếu email chưa có tài khoản, chưa có link còn hạn và còn hạn mức (3 mail/địa chỉ, 50 mail/ngày) thì gửi link dùng một lần, hạn 15 phút. Ô bẫy `homepage` có dữ liệu hoặc gửi sớm hơn 2 giây sau khi tải trang thì bỏ qua im lặng (T-085) | 202 / 403 / 404 (đã đóng) / 422 / 429 (10/giờ/IP) |

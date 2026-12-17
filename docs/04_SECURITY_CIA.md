@@ -91,7 +91,7 @@ Mỗi mũi tên đi qua ranh giới = phải có xác thực + kiểm tra đầu
 | TLS 1.3 + pinning | 5/6 | Không đọc được nội dung trên dây |
 | Tối thiểu dữ liệu (NT2) | Thiết kế | Không thu thập = không thể lộ. eTLD+1 thay vì URL |
 | AES-256-GCM trường nhạy cảm | Lưu trữ | Nonce 96 bit ngẫu nhiên mỗi lần; AAD = `table:column:row_id` để không "chuyển" ciphertext sang dòng khác |
-| Email lookup bằng HMAC | Lưu trữ | `email_hash = HMAC(k_lookup, lower(email))` để đăng nhập mà không giải mã toàn bảng |
+| Email lookup bằng HMAC | Lưu trữ | `email_hash = HMAC(k_lookup, normalise_email(email))` (NFKC → bỏ khoảng trắng hai đầu → casefold, một hàm duy nhất cho đăng nhập, đăng ký và đặt lại mật khẩu; T-050) để đăng nhập mà không giải mã toàn bảng |
 | Chống IDOR ở tầng truy vấn | Ứng dụng | Không chỉ ẩn nút |
 | Retention 90 ngày + xóa theo yêu cầu | Vòng đời | Dữ liệu không tồn tại thì không thể lộ |
 | Agent: DPAPI (machine scope) cho private key thiết bị + refresh token | Host | Copy file sang máy khác không giải mã được |
@@ -145,7 +145,7 @@ Khi email không tồn tại vẫn chạy `ph.verify` với một hash giả →
 
 ### 5.2 Khóa tạm và rate limit
 
-- Theo **tài khoản**: `failed_logins ≥ 5` → `locked_until = now + 15 phút` → 423 Locked. Lỗi nhập mã TOTP có bộ đếm và thời gian khóa **riêng** (T-050). Đặt lại mật khẩu qua email và lệnh `unlock-parent` chỉ xóa khóa do sai mật khẩu, không đụng tới khóa TOTP (T-085).
+- Theo **tài khoản**: `failed_logins ≥ 5` → `locked_until = now + 15 phút` → 423 Locked. Lỗi nhập mã TOTP có bộ đếm và thời gian khóa **riêng** (T-099). Đặt lại mật khẩu qua email và lệnh `unlock-parent` chỉ xóa khóa do sai mật khẩu, không đụng tới khóa TOTP (T-085).
 - Theo **IP**: token bucket 10 request/phút cho `/auth/*`, 60/phút cho API phụ huynh; `/enroll` 5/phút; `/token/refresh` 60/phút (đủ cho ~40 máy sau một NAT refresh cùng lúc; với cả hai, giới hạn được kiểm tra trước khi đọc body, và 429 ở refresh nghĩa là token chưa bị xoay). `/auth/register` có bucket riêng 10/giờ (`OGK_SIGNUP_PER_IP_HOUR`), tách khỏi đăng nhập (cho 10 lần liên tiếp, sau đó mỗi 6 phút thêm một lần, vì mỗi yêu cầu có thể tốn một mail); `/auth/register/confirm` 10/phút. Mỗi địa chỉ một link đăng ký còn hạn và tối đa 3 mail đăng ký/ngày (T-085). Quên mật khẩu: `request` 5/phút/IP; mỗi tài khoản chỉ một link còn hạn (yêu cầu mới không xóa link đó, nên tối đa 1 mail mỗi 5 phút) và tối đa 20 mail/ngày; `confirm` 10/phút/IP (T-085). Hạn mức mail toàn server, tách theo luồng: 50 mail đăng ký và 100 mail đặt lại trong 24 giờ; hết hạn mức thì không gửi, vẫn trả 202, ghi WARNING và audit `mail.quota_exhausted` (T-085).
 - Theo **thiết bị** (theo `device_id` trong token, không theo IP, vì nhiều máy có thể chung một NAT): heartbeat 12/phút, burst 6 (agent thử lại mỗi 10 s khi mất WebSocket nên 2/phút là quá chặt); `GET /policy` 6/phút, burst 3 (bucket riêng, tải policy không tốn lượt heartbeat); events 10/phút.
 - Lưu ý sau reverse proxy: IP thật lấy từ `X-Forwarded-For` **chỉ khi** request đến từ Caddy (127.0.0.1) — nếu không, kẻ tấn công tự đặt header để né rate limit. Nếu proxy thật không nằm trong `OGK_TRUSTED_PROXIES` thì mọi client dùng chung một bucket: `X-Forwarded-For` đầu tiên đến từ peer không tin cậy được ghi một WARNING `forwarded_for_untrusted_peer` (T-085).
