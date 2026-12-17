@@ -14,6 +14,7 @@ Owner: SV-Server · Task: T-001, T-011, T-012, T-020
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import os
 from collections.abc import AsyncIterator, Callable
@@ -27,6 +28,7 @@ from ogk_server.api.problems import install_problem_handlers, problem
 from ogk_server.api.v1.agent import router as agent_router
 from ogk_server.api.v1.parent import router as parent_router
 from ogk_server.application.profiles import SingleChildBindings
+from ogk_server.application.renew_policies import RenewPolicies
 from ogk_server.auth.device_cache import DeviceStatusCache
 from ogk_server.auth.device_tokens import DeviceTokenService
 from ogk_server.infra.clock import SystemClock
@@ -34,8 +36,10 @@ from ogk_server.infra.db import SCHEMA_REVISION, Database
 from ogk_server.infra.nudger import NoPolicyNudge
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.rate_limit import TokenBucketLimiter
+from ogk_server.infra.uow import SqlUnitOfWork
 from ogk_server.settings import Settings, load_server_keys
 from ogk_server.web.routes import router as web_router
+from ogk_server.workers.policy_renewal import PolicyRenewalWorker
 
 ENROLL_PER_MINUTE = 5  # 04 §5.2
 REFRESH_PER_MINUTE = 60  # spec T-011 §8: room for ~40 PCs behind one NAT refreshing at once
@@ -82,10 +86,15 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
 def _lifespan(settings: Settings | None, clock: Clock | None) -> Lifespan:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        _wire(app, settings if settings is not None else Settings(), clock if clock is not None else SystemClock())
+        active = settings if settings is not None else Settings()
+        _wire(app, active, clock if clock is not None else SystemClock())
+        renewal = _start_renewal(app, active)
         try:
             yield
         finally:
+            if renewal is not None:
+                renewal.cancel()
+                await asyncio.gather(renewal, return_exceptions=True)
             await app.state.db.dispose()
 
     return lifespan
@@ -115,6 +124,17 @@ def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
     state.policy_limiter = TokenBucketLimiter(  # per device: 3 at once, then one every 10 s
         capacity=POLICY_BURST, period_sec=60 * POLICY_BURST / POLICY_PER_MINUTE, clock=clock
     )
+
+
+def _start_renewal(app: FastAPI, settings: Settings) -> asyncio.Task[None] | None:
+    """The hourly policy renewal (F4.7); ``OGK_POLICY_RENEWAL_SEC=0`` turns it off."""
+    if settings.policy_renewal_sec == 0:
+        return None
+    state = app.state
+    renew = RenewPolicies(
+        SqlUnitOfWork(state.db.sessions, state.clock), state.policy_signer, state.policy_nudger, state.clock
+    )
+    return asyncio.create_task(PolicyRenewalWorker(renew, settings.policy_renewal_sec).run())
 
 
 async def _readiness(request: Request) -> dict[str, str] | JSONResponse:

@@ -144,8 +144,13 @@ class PublishPolicy:
         )
 
     async def _nudge(self, child_id: uuid.UUID, version: int) -> None:
-        try:
-            async with asyncio.timeout(NUDGE_TIMEOUT_SEC):
-                await self._nudger.policy_published(child_id, version)
-        except Exception:  # includes TimeoutError: the policy is committed; the heartbeat still delivers it (F4.2)
-            log.warning("policy_nudge_failed", child_id=str(child_id), version=version)
+        await nudge_policy(self._nudger, child_id, version)
+
+
+async def nudge_policy(nudger: PolicyNudger, child_id: uuid.UUID, version: int) -> None:
+    """Tell the child's PCs about ``version`` after its commit; gives up after 1 s and never raises."""
+    try:
+        async with asyncio.timeout(NUDGE_TIMEOUT_SEC):
+            await nudger.policy_published(child_id, version)
+    except Exception:  # includes TimeoutError: the policy is committed; the heartbeat still delivers it (F4.2)
+        log.warning("policy_nudge_failed", child_id=str(child_id), version=version)

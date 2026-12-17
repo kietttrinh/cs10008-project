@@ -15,7 +15,7 @@ import uuid
 from datetime import datetime
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, Select, delete, func, select, update
+from sqlalchemy import CursorResult, Select, and_, delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -29,6 +29,7 @@ from ogk_server.application.ports import (
     NotFound,
     PolicyRecord,
     RefreshTokenRecord,
+    RenewablePolicy,
     VersionTaken,
 )
 from ogk_server.infra.models import Child, Device, EnrollCode, Policy, RefreshToken
@@ -231,6 +232,22 @@ class SqlPolicyRepo:
             if taken is None:
                 raise
             raise VersionTaken from None
+
+    async def expiring(self, before: datetime, actor: Actor, limit: int) -> list[RenewablePolicy]:
+        """The latest row of every child, kept if it expires before ``before``; for the system actor only."""
+        if actor.role != "system":
+            raise NotFound
+        newest = select(Policy.child_id, func.max(Policy.version).label("version")).group_by(Policy.child_id).subquery()
+        stmt = (
+            select(Policy.version, Policy.body, Policy.created_by, Child.id, Child.parent_id)
+            .join(newest, and_(Policy.child_id == newest.c.child_id, Policy.version == newest.c.version))
+            .join(Child, Child.id == Policy.child_id)
+            .where(Policy.expires_at < before)
+            .order_by(Policy.expires_at, Policy.child_id)
+            .limit(limit)
+        )
+        rows = (await self._s.execute(stmt)).all()
+        return [RenewablePolicy(ChildRecord(r.id, r.parent_id), r.version, r.body, r.created_by) for r in rows]
 
 
 def _scoped[T](stmt: Select[T], child_id: uuid.UUID, actor: Actor) -> Select[T]:

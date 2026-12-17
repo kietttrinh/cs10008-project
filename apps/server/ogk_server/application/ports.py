@@ -234,6 +234,19 @@ class RefreshTokenRepo(Protocol):
         ...
 
 
+@dataclass(frozen=True)
+class RenewablePolicy:
+    """The latest policy of a child whose ``expires_at`` is near, with what a renewal copies from it.
+
+    Owner: SV-Server · Task: T-020
+    """
+
+    child: ChildRecord
+    version: int
+    body: dict[str, Any]
+    created_by: uuid.UUID  # the parent who published the rules; a renewal keeps it (the rules are still theirs)
+
+
 class PolicyRepo(Protocol):
     """Signed policies of a child, scoped by actor in the query (04 §5.5); ``add`` is T-020.
 
@@ -256,6 +269,14 @@ class PolicyRepo(Protocol):
         So a caller cannot insert a policy for a child it has not checked (anti-IDOR by type, T-020).
         ``UNIQUE(child_id, version)`` is the last line of defence against two writers: a taken version
         raises ``VersionTaken``, and the transaction stays usable (the insert runs in a savepoint).
+        """
+        ...
+
+    async def expiring(self, before: datetime, actor: Actor, limit: int) -> list[RenewablePolicy]:
+        """Children whose **latest** policy expires before ``before``, soonest first, at most ``limit``.
+
+        Only for the ``system`` actor (the renewal job); any other role gets ``NotFound``, so no
+        request path can list other families' children.
         """
         ...
 

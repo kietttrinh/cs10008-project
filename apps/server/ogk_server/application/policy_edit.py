@@ -127,6 +127,20 @@ def next_body(
     return PolicyBody.model_validate(body, strict=True).model_dump(mode="json")
 
 
+def renewed_body(base: JsonObject, *, policy_id: uuid.UUID, version: int, issued_at: datetime) -> JsonObject:
+    """``base`` with a new identity, version and lifetime, and **nothing else** changed (T-020 renewal).
+
+    The rules, and ``set_by`` (who set them, and when), stay as the parent left them: the child must
+    not see "rule changed" for a policy that only got a later ``expires_at``. Validated like ``next_body``.
+    """
+    body = copy.deepcopy(base)
+    body["policy_id"] = str(policy_id)
+    body["version"] = version
+    body["issued_at"] = _rfc3339(issued_at)
+    body["expires_at"] = _rfc3339(issued_at + POLICY_LIFETIME)
+    return PolicyBody.model_validate(body, strict=True).model_dump(mode="json")
+
+
 def _quota_summary(body: JsonObject) -> JsonObject:
     """Keys named like the ``ScheduleVM`` fields, so T-047 can show them without renaming."""
     return {"quota_weekday_min": body["quota_min"]["weekday"], "quota_weekend_min": body["quota_min"]["weekend"]}

@@ -23,6 +23,7 @@ from ogk_server.application.policy_edit import (
     default_policy_body,
     effective_rows,
     next_body,
+    renewed_body,
     same_settings,
 )
 
@@ -219,3 +220,15 @@ def test_f1_1_audit_values_are_json_without_floats() -> None:
     for _, old_value, new_value in audit_changes(old, new):
         jcs(old_value)  # TypeError on a float: the audit hash uses JCS
         jcs(new_value)
+
+
+def test_f4_7_renewed_body_changes_only_identity_version_and_lifetime() -> None:
+    base = _next(_rich_base(), _edit())
+    later = ISSUED + timedelta(days=5)
+    renewed = renewed_body(base, policy_id=uuid.uuid4(), version=43, issued_at=later.replace(microsecond=7))
+    assert {key for key in base if base[key] != renewed[key]} == {"policy_id", "version", "issued_at", "expires_at"}
+    assert renewed["issued_at"] == "2026-12-14T08:30:15Z"  # whole seconds, like next_body
+    assert renewed["expires_at"] == "2026-12-21T08:30:15Z"
+    assert renewed["set_by"] == base["set_by"]  # the parent who set the rules, and when
+    PolicyBody.model_validate(renewed, strict=True)
+    assert base["version"] == 42  # the input is not changed
