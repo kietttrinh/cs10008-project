@@ -11,6 +11,7 @@ import hashlib
 import os
 import re
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from typing import TYPE_CHECKING
 from unittest.mock import AsyncMock, MagicMock
@@ -19,6 +20,8 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from ogk_core.protocol.messages import CROCKFORD_ALPHABET, EnrollRequest, EnrollResponse, normalize_enroll_code
 from ogk_server.application.enroll import (
+    CONSENT_VERSION,
+    ConsentOutdated,
     EnrollCodeExpired,
     EnrollCodeNotFound,
     EnrollCodeUsed,
@@ -42,9 +45,18 @@ if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=i
 DISPLAY = re.compile(rf"^[{CROCKFORD_ALPHABET}]{{4}}-[{CROCKFORD_ALPHABET}]{{4}}$")
 
 
+Issue = Callable[[Actor, uuid.UUID], Awaitable[str]]
+
+
 @pytest.fixture
-def issue(db: Database, clock: FixedClock) -> IssueEnrollCode:
-    return IssueEnrollCode(SqlUnitOfWork(db.sessions, clock), clock)
+def issue(db: Database, clock: FixedClock) -> Issue:
+    """``await issue(actor, child_id)`` → the code, with the current consent version."""
+    use_case = IssueEnrollCode(SqlUnitOfWork(db.sessions, clock), clock)
+
+    async def _issue(actor: Actor, child_id: uuid.UUID) -> str:
+        return (await use_case(actor, child_id, CONSENT_VERSION, IP)).code
+
+    return _issue
 
 
 async def _codes(db: Database) -> list[EnrollCode]:
@@ -55,9 +67,7 @@ async def _codes(db: Database) -> list[EnrollCode]:
 # --- IssueEnrollCode -------------------------------------------------------------------------
 
 
-async def test_f4_5_issue_code_format_and_hash_only(
-    db: Database, clock: FixedClock, issue: IssueEnrollCode, seed: Seed
-) -> None:
+async def test_f4_5_issue_code_format_and_hash_only(db: Database, clock: FixedClock, issue: Issue, seed: Seed) -> None:
     """8 Crockford characters shown as XXXX-XXXX; only SHA256(canonical code) is stored, 10 minutes."""
     family = await seed()
     code = await issue(Actor.parent(family.parent_id), family.child_id)
@@ -69,15 +79,13 @@ async def test_f4_5_issue_code_format_and_hash_only(
     assert row.expires_at == clock.wall() + timedelta(minutes=10)
 
 
-async def test_f4_5_issued_codes_are_random(issue: IssueEnrollCode, seed: Seed) -> None:
+async def test_f4_5_issued_codes_are_random(issue: Issue, seed: Seed) -> None:
     family = await seed()
     codes = {await issue(Actor.parent(family.parent_id), family.child_id) for _ in range(20)}
     assert len(codes) == 20
 
 
-async def test_f4_5_parent_cannot_issue_a_code_for_another_family(
-    db: Database, issue: IssueEnrollCode, seed: Seed
-) -> None:
+async def test_f4_5_parent_cannot_issue_a_code_for_another_family(db: Database, issue: Issue, seed: Seed) -> None:
     """404, not 403 (04 §5.5): attaching a PC to someone else's child must be impossible."""
     family, other = await seed(), await seed()
     with pytest.raises(NotFound):
@@ -85,13 +93,51 @@ async def test_f4_5_parent_cannot_issue_a_code_for_another_family(
     assert await _codes(db) == []
 
 
-async def test_f4_5_only_a_parent_can_consent_to_pairing(db: Database, issue: IssueEnrollCode, seed: Seed) -> None:
+async def test_f4_5_only_a_parent_can_consent_to_pairing(db: Database, issue: Issue, seed: Seed) -> None:
     """A code is the parent's consent (Decree 13/2023): the child's own view may not create one."""
     family = await seed()
     for actor in (Actor.child_view(family.child_id), Actor.system()):
         with pytest.raises(NotFound):
             await issue(actor, family.child_id)
     assert await _codes(db) == []
+
+
+async def test_f4_5_enroll_code_issued_is_audited_with_actor_and_consent(
+    db: Database, clock: FixedClock, seed: Seed
+) -> None:
+    """Repudiation (spec T-050 §5): who issued the code, from where, and which notice they accepted."""
+    family = await seed()
+    use_case = IssueEnrollCode(SqlUnitOfWork(db.sessions, clock), clock)
+    issued = await use_case(Actor.parent(family.parent_id), family.child_id, CONSENT_VERSION, IP)
+    assert issued.expires_at == clock.wall() + timedelta(minutes=10)
+    assert issued.code not in repr(issued)
+    (row,) = await _audit(db)
+    assert (row.action, row.actor_role, row.actor_id, row.ip, row.target) == (
+        "device.enroll_code_issued",
+        "parent",
+        family.parent_id,
+        IP,
+        f"child:{family.child_id}",
+    )
+    assert row.new_value == {"expires_at": issued.expires_at.isoformat(), "consent_version": CONSENT_VERSION}
+    code = issued.code.replace("-", "")
+    assert all(code not in str(value) for value in (row.new_value, row.old_value, row.target))
+
+
+@pytest.mark.parametrize("version", ["2026-01-01", "", "x" * 40])
+async def test_f4_5_outdated_consent_gives_no_code(db: Database, clock: FixedClock, seed: Seed, version: str) -> None:
+    family = await seed()
+    use_case = IssueEnrollCode(SqlUnitOfWork(db.sessions, clock), clock)
+    with pytest.raises(ConsentOutdated):
+        await use_case(Actor.parent(family.parent_id), family.child_id, version, IP)
+    assert await _codes(db) == [] and await _audit(db) == []
+
+
+async def test_f4_5_code_for_another_family_writes_no_audit(db: Database, issue: Issue, seed: Seed) -> None:
+    family, other = await seed(), await seed()
+    with pytest.raises(NotFound):
+        await issue(Actor.parent(other.parent_id), family.child_id)
+    assert await _audit(db) == []
 
 
 # --- EnrollDevice ----------------------------------------------------------------------------
@@ -133,7 +179,7 @@ async def family(seed: Seed) -> Family:
 
 
 @pytest.fixture
-async def code(issue: IssueEnrollCode, family: Family) -> str:
+async def code(issue: Issue, family: Family) -> str:
     return await issue(Actor.parent(family.parent_id), family.child_id)
 
 
@@ -165,7 +211,7 @@ async def test_f4_5_enrolled_device_can_refresh_its_tokens(
 
 
 async def test_enroll_code_expiry_and_single_use(
-    db: Database, clock: FixedClock, tokens: DeviceTokenService, issue: IssueEnrollCode, family: Family, code: str
+    db: Database, clock: FixedClock, tokens: DeviceTokenService, issue: Issue, family: Family, code: str
 ) -> None:
     """Name from docs/06. Expired at exactly 10 minutes (410); a second use is always 409."""
     clock.advance(timedelta(minutes=10))
@@ -194,7 +240,7 @@ async def test_f4_5_failed_enroll_writes_nothing(
     with pytest.raises(EnrollCodeExpired):
         await _enroll(db, clock, tokens)(_request(code), IP)
     assert len(await _devices(db, family.child_id)) == 1
-    assert await _audit(db) == []
+    assert [e.action for e in await _audit(db)] == ["device.enroll_code_issued"]  # issuing only, no consent
     async with db.sessions() as session:
         assert (await session.scalars(select(RefreshToken))).all() == []
     (row,) = await _codes(db)
@@ -228,11 +274,11 @@ async def test_f4_5_concurrent_enroll_only_one_wins(
     results = await asyncio.gather(attempt("a" * 64), attempt("b" * 64))
     assert sorted(type(r).__name__ for r in results) == ["EnrollCodeUsed", "EnrollResponse"]
     assert len(await _devices(db, family.child_id)) == 2  # seeded + one
-    assert [e.action for e in await _audit(db)] == ["consent_recorded"]
+    assert [e.action for e in await _audit(db)] == ["device.enroll_code_issued", "consent_recorded"]
 
 
 async def test_f4_5_reenroll_same_fingerprint_revokes_old_device(
-    db: Database, clock: FixedClock, tokens: DeviceTokenService, issue: IssueEnrollCode, family: Family, code: str
+    db: Database, clock: FixedClock, tokens: DeviceTokenService, issue: Issue, family: Family, code: str
 ) -> None:
     """Reinstall on the same PC: the old device and its tokens stop working, a new device takes over."""
     old = await _enroll(db, clock, tokens)(_request(code), IP)
@@ -261,7 +307,8 @@ async def test_f4_5_consent_recorded_in_audit_chain(
         await uow.audit.append(Actor.system(), None, "earlier_event", "test")
         await uow.commit()
     response = await _enroll(db, clock, tokens)(_request(code), IP)
-    earlier, consent = await _audit(db)
+    issued, earlier, consent = await _audit(db)
+    assert issued.action == "device.enroll_code_issued"
     assert consent.prev_hash == earlier.hash
     assert (consent.action, consent.actor_role, consent.actor_id) == ("consent_recorded", "parent", family.parent_id)
     assert (consent.ip, consent.target, consent.ts) == (IP, f"child:{family.child_id}", clock.wall())

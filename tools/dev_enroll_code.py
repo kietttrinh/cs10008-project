@@ -43,7 +43,7 @@ from typing import Any
 from ogk_core.crypto.signing import sign
 from ogk_core.domain.schedule import MINUTES_PER_DAY, Schedule
 from ogk_core.protocol.messages import PolicyBody
-from ogk_server.application.enroll import ENROLL_CODE_TTL, IssueEnrollCode
+from ogk_server.application.enroll import CONSENT_VERSION, ENROLL_CODE_TTL, IssueEnrollCode
 from ogk_server.application.policy_edit import PolicyEdit
 from ogk_server.application.ports import Actor
 from ogk_server.application.publish_policy import PolicyConflict, PublishPolicy, PublishResult
@@ -101,8 +101,9 @@ async def issue(database_url: str, child_id: uuid.UUID | None) -> tuple[str, uui
                 raise LookupError(child_id)
             parent_id = found
         clock = SystemClock()
-        code = await IssueEnrollCode(SqlUnitOfWork(db.sessions, clock), clock)(Actor.parent(parent_id), child_id)
-        return code, child_id
+        use_case = IssueEnrollCode(SqlUnitOfWork(db.sessions, clock), clock)
+        issued = await use_case(Actor.parent(parent_id), child_id, CONSENT_VERSION, None)
+        return issued.code, child_id
     finally:
         await db.dispose()
 

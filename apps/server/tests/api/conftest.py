@@ -14,7 +14,7 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import FastAPI
-from ogk_server.application.enroll import IssueEnrollCode
+from ogk_server.application.enroll import CONSENT_VERSION, IssueEnrollCode
 from ogk_server.application.ports import Actor
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
@@ -80,7 +80,7 @@ def issue_code(db: Database, clock: FixedClock) -> Callable[[Family], Awaitable[
 
     async def _issue(family: Family) -> str:
         use_case = IssueEnrollCode(SqlUnitOfWork(db.sessions, clock), clock)
-        return await use_case(Actor.parent(family.parent_id), family.child_id)
+        return (await use_case(Actor.parent(family.parent_id), family.child_id, CONSENT_VERSION, None)).code
 
     return _issue
 
