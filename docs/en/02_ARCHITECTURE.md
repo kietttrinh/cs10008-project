@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: 11700776218edd2a5fe9efd718bff05ac31b0da746eee1bcf8db1387e0a66cc6 — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: d0f1b511cc7a3555c1c3b8078007e9d425ce50f71564fce8929fe17e241e2784 — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -21,7 +21,7 @@ flowchart LR
     direction TB
     CADDY["Caddy :443<br/>TLS 1.3, HTTP/2, HSTS"]
     API["ogk-server<br/>FastAPI + Uvicorn :8000 (127.0.0.1)"]
-    WRK["Workers (asyncio tasks)<br/>retention, rollup"]
+    WRK["Workers (asyncio tasks)<br/>retention, rollup, policy renewal"]
     DB2[("ogk.db SQLite WAL<br/>→ PostgreSQL when scaling")]
     CADDY --> API --> DB2
     WRK --> DB2
@@ -99,7 +99,7 @@ ogk/
 │   │   │   ├── web/                # Dashboard (Jinja2 templates, HTMX partials)
 │   │   │   ├── application/        # Use cases: PublishPolicy, IngestEvents, ApproveRequest…
 │   │   │   ├── infra/              # SQLAlchemy repos, WS hub, rate limiter, mailer(off)
-│   │   │   ├── workers/            # retention purge, daily rollup
+│   │   │   ├── workers/            # retention purge, daily rollup, hourly policy renewal
 │   │   │   └── main.py             # composition root (DI)
 │   │   ├── migrations/             # Alembic
 │   │   └── tests/

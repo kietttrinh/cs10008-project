@@ -20,7 +20,7 @@ flowchart LR
     direction TB
     CADDY["Caddy :443<br/>TLS 1.3, HTTP/2, HSTS"]
     API["ogk-server<br/>FastAPI + Uvicorn :8000 (127.0.0.1)"]
-    WRK["Workers (asyncio tasks)<br/>retention, rollup"]
+    WRK["Workers (asyncio tasks)<br/>retention, rollup, gia hạn policy"]
     DB2[("ogk.db SQLite WAL<br/>→ PostgreSQL khi scale")]
     CADDY --> API --> DB2
     WRK --> DB2
@@ -98,7 +98,7 @@ ogk/
 │   │   │   ├── web/                # Dashboard (Jinja2 templates, HTMX partials)
 │   │   │   ├── application/        # Use cases: PublishPolicy, IngestEvents, ApproveRequest…
 │   │   │   ├── infra/              # SQLAlchemy repos, WS hub, rate limiter, mailer(off)
-│   │   │   ├── workers/            # retention purge, daily rollup
+│   │   │   ├── workers/            # retention purge, daily rollup, gia hạn policy mỗi giờ
 │   │   │   └── main.py             # composition root (DI)
 │   │   ├── migrations/             # Alembic
 │   │   └── tests/

@@ -1,4 +1,4 @@
-<!-- source: docs/05_IMPLEMENTATION.md sha256: edd0b55bd14f7c81e1a683be3c1a61be196cc94a4714a7283712817e07ac448f — update this file whenever the source changes -->
+<!-- source: docs/05_IMPLEMENTATION.md sha256: 01fdf22c7d581dcace79cb8461f90672830f0063631477a0754e117c108fbb21 — update this file whenever the source changes -->
 # 05 — Detailed implementation guide
 
 > From a blank machine to the demo. Each step has concrete commands, skeleton code and a "Definition of Done". The core has been moved into `packages/` and `apps/` and **its tests already pass** (the originals are still kept in [`reference/`](../../reference/)) (pytest, Linux) for the core: domain (schedule, time counting, clock-tamper protection), DnsGuard (UDP+TCP, pipeline, SafeSearch, cache) and server (idempotent ingest, anti-IDOR, command signing, WebSocket). The parts that call Windows APIs (service, WMI, DPAPI, firewall, tray) are skeletons that **must be tried out on Windows** during implementation.
@@ -243,6 +243,7 @@ class PublishPolicy:
 - `base_version` is the version the dashboard page holds (`GetScheduleSettings` returns it as `policy_version`; 0 if the child has no policy). A stale one is a conflict, unless the request equals the settings already in force.
 - `next_body` copies the latest body, replaces only the quotas and the two grids, stamps `set_by` and the times, and validates the result with the agent's own strict `PolicyBody` **before** it is signed. Everything the task does not edit is carried over unchanged.
 - Where the database has no `BEGIN IMMEDIATE` (PostgreSQL), a lost race ends in `VersionTaken` from `policies.add`, which the use case turns into the same `PolicyConflict`.
+- **Renewal (F4.7).** A signed policy ends 7 days after it was issued, and a family that never edits its rules would otherwise have every PC report `policy_expired` from day 8. `RenewPolicies` (run hourly by `workers/policy_renewal.py`, started in the server's lifespan; `OGK_POLICY_RENEWAL_SEC`, 0 turns it off) takes every child whose latest policy ends within 3 days and stores `version + 1` with **the same rules**: `renewed_body` changes only `policy_id`, `version`, `issued_at` and `expires_at`, so `set_by` and `created_by` stay the parent's and nothing is audited as a rule change. It is a new version, never a re-sign, so the agent's rollback floor holds. It runs per child whether or not a PC is online: a PC that was offline sees the higher `latest_policy_version` at its next heartbeat. One transaction per child; a parent who saved first wins (`VersionTaken` → skipped); one broken child is logged by id and does not stop the rest. If the job stays down for 7 days every policy expires.
 
 ### 3.3 Idempotent event ingest
 
