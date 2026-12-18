@@ -2,9 +2,11 @@
 
 Buckets (``main.py`` builds them; in RAM, one Uvicorn worker, 02 §1): ``/enroll`` 5/min/IP,
 ``/token/refresh`` 60/min/IP, ``/auth/login`` 10/min/IP, the parent API 300/min/IP before
-authentication and 60/min per **session** after it. A family shares one public IPv4 behind NAT:
-with only a per-IP limit, a child on the same Wi-Fi could use up the parent's budget, so a
-logged-in parent is limited by their own session (spec T-050 §4). IPv6 clients count per ``/64``.
+authentication and 60/min per **session** after it. A family shares one public IPv4 behind NAT,
+so the per-IP bucket is generous and only guards against floods; the per-session bucket is the
+real per-parent limit. Every request from that NAT still takes a token from the IP bucket first:
+a device on the same network sending more than 300/min delays a logged-in parent by
+``Retry-After`` seconds (residual risk, spec T-050 R8). IPv6 clients count per ``/64``.
 
 Owner: SV-Server · Task: T-011, T-012, T-020, T-050
 """
