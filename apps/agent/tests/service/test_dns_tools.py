@@ -16,6 +16,18 @@ from ogk_agent.service.config import ConfigError
 from ogk_agent.service.dns_tools import diagnose, doh_apply, doh_restore
 
 
+@pytest.fixture(autouse=True)
+def _keep_win32_data_dir_in_tmp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Point `PROGRAMDATA` at the test folder for every test in this module.
+
+    Why: several commands here run with `platform="win32"` on macOS or Linux, where
+    `PROGRAMDATA` is unset. The data folder then falls back to the literal `C:\\ProgramData`,
+    which outside Windows is a relative folder name, so the test run created a stray
+    `C:\\ProgramData/OGK` folder in the working directory.
+    """
+    monkeypatch.setenv("PROGRAMDATA", str(tmp_path))
+
+
 def no_service() -> FakeServiceEntry:
     pytest.fail("a maintenance command must not start the service framework")
 

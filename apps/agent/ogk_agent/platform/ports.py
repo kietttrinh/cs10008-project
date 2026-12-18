@@ -388,10 +388,20 @@ class DohBlocker(Protocol):
         Owner: SV-Client · Tasks: T-081, T-082
         """
 
-    def restore(self) -> None:
+    def restore(self, *, clear_backup: bool = True) -> None:
         """Remove OGK block rules and put back the browser values saved by apply.
 
-        Owner: SV-Client · Task: T-081
+        When `clear_backup` is False, the saved policy snapshot stays on disk so an
+        uninstaller can keep it until its deletion gate has passed.
+
+        Owner: SV-Client · Tasks: T-081, T-060
+        """
+
+    @property
+    def unrestored_policies(self) -> tuple[str, ...]:
+        """Names of browser policies left untouched by the latest `restore()` because they changed.
+
+        Owner: SV-Client · Task: T-060
         """
 
     def status(self) -> DohStatus: ...

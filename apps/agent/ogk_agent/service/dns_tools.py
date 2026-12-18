@@ -7,13 +7,47 @@ import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from ogk_agent.modules.dns_config import DnsBackup, DnsBackupError, restore_adapters
+from ogk_agent.modules.dns_config import (
+    DnsBackup,
+    DnsBackupError,
+    RestoreReport,
+    restore_adapters_report,
+)
 from ogk_agent.platform.ports import DohBlocker, DohEndpoint, DohStatus, PortOwnerProbe, SystemDnsConfigurator
 from ogk_agent.platform.windows.address_ranges import validate_exempt_address
 from ogk_agent.service.config import ConfigError, load_config_lenient
 
 RESTORE_ATTEMPTS = 4
 RESTORE_PAUSE_SEC = 2.0
+
+
+def dns_restore_report(
+    configurator: SystemDnsConfigurator,
+    backup: DnsBackup,
+    *,
+    attempts: int = RESTORE_ATTEMPTS,
+    pause_sec: float = RESTORE_PAUSE_SEC,
+    sleep: Callable[[float], None] | None = None,
+) -> RestoreReport:
+    """Restore saved adapter settings with retries and report both restored and unmatched counts.
+
+    Windows sometimes answers a CIM query with "Call cancelled" for a few seconds (seen on the
+    test machine right after a process was stopped). Restoring is safe to repeat (it only sets
+    the saved values again), so a failed attempt is retried a few times before giving up. A
+    damaged backup file is NOT retried: that needs a person.
+
+    Owner: SV-Client · Task: T-060
+    """
+    for attempt in range(attempts):
+        try:
+            return restore_adapters_report(configurator, backup)
+        except DnsBackupError:
+            raise
+        except Exception:
+            if attempt == attempts - 1:
+                raise
+            (sleep or time.sleep)(pause_sec)  # looked up late so tests can replace it
+    return RestoreReport(0, 0)  # unreachable: the loop returns or raises
 
 
 def dns_restore(
@@ -24,23 +58,8 @@ def dns_restore(
     pause_sec: float = RESTORE_PAUSE_SEC,
     sleep: Callable[[float], None] | None = None,
 ) -> int:
-    """Return the number of adapter families restored from the saved settings.
-
-    Windows sometimes answers a CIM query with "Call cancelled" for a few seconds (seen on the
-    test machine right after a process was stopped). Restoring is safe to repeat (it only sets
-    the saved values again), so a failed attempt is retried a few times before giving up. A
-    damaged backup file is NOT retried: that needs a person.
-    """
-    for attempt in range(attempts):
-        try:
-            return restore_adapters(configurator, backup)
-        except DnsBackupError:
-            raise
-        except Exception:
-            if attempt == attempts - 1:
-                raise
-            (sleep or time.sleep)(pause_sec)  # looked up late so tests can replace it
-    return 0  # unreachable: the loop returns or raises
+    """Return the number of adapter families restored from the saved settings."""
+    return dns_restore_report(configurator, backup, attempts=attempts, pause_sec=pause_sec, sleep=sleep).restored
 
 
 def doh_apply(
@@ -67,7 +86,7 @@ def doh_apply(
         return None
 
 
-def doh_restore(blocker: DohBlocker) -> int | None:
+def doh_restore(blocker: DohBlocker, *, clear_backup: bool = True) -> int | None:
     """Restore firewall rules and browser policies; return the removed rule count, or None if counting failed.
 
     Counting is best effort: if `status()` fails before or after (for example a transient
@@ -77,7 +96,10 @@ def doh_restore(blocker: DohBlocker) -> int | None:
         before: int | None = blocker.status().firewall_rules
     except Exception:
         before = None
-    blocker.restore()
+    if clear_backup:
+        blocker.restore()
+    else:
+        blocker.restore(clear_backup=False)
     if before is None:
         return None
     try:

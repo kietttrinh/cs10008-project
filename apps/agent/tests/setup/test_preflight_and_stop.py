@@ -1,0 +1,227 @@
+"""TDD tests for `setup preflight` and `setup stop` (T-060).
+
+Owner: SV-Client · Task: T-060
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from pathlib import Path
+
+from ogk_agent.modules.dns_config import BACKUP_FILENAME, DnsBackup
+from ogk_agent.platform.fake.dns_config import FakeDnsConfigurator
+from ogk_agent.platform.fake.setup_host import FakeSetupHost
+from ogk_agent.platform.ports import AdapterDns
+from ogk_agent.platform.setup_ports import SID_ADMINISTRATORS, SID_SYSTEM, PathSecurity, ServiceInfo
+from ogk_agent.setup.preflight import run_preflight
+from ogk_agent.setup.stop import run_stop
+
+
+def _adapter(servers: tuple[str, ...], *, index: int = 1, dhcp: bool = True) -> AdapterDns:
+    return AdapterDns(index=index, alias="Ethernet", family="ipv4", up=True, dhcp=dhcp, servers=servers)
+
+
+def test_t060_preflight_passes_for_clean_machine(tmp_path: Path, make_bundle: Callable[..., Path]) -> None:
+    install_dir = tmp_path / "Program Files" / "OGK"
+    data_dir = tmp_path / "ProgramData" / "OGK"
+    host = FakeSetupHost(elevated=True, accounts={"kid": "standard"})
+    dns = FakeDnsConfigurator([_adapter(("192.168.1.1",))])
+    bundle = make_bundle()
+
+    result = run_preflight(
+        host=host,
+        dns_configurator=dns,
+        child_account="kid",
+        install_dir=install_dir,
+        data_dir=data_dir,
+        bundle_dir=bundle,
+    )
+
+    assert result.exit_code == 0
+    assert result.result_code == "ok"
+    # Phase A changes nothing on disk.
+    assert not install_dir.exists()
+    assert not data_dir.exists()
+
+
+def test_t060_preflight_refuses_non_elevated(tmp_path: Path) -> None:
+    host = FakeSetupHost(elevated=False, accounts={"kid": "standard"})
+    result = run_preflight(
+        host=host,
+        dns_configurator=FakeDnsConfigurator(),
+        child_account="kid",
+        install_dir=tmp_path / "pf",
+        data_dir=tmp_path / "pd",
+    )
+    assert result.exit_code == 1
+    assert result.result_code == "not_elevated"
+
+
+def test_t060_preflight_refuses_admin_child_account(tmp_path: Path) -> None:
+    host = FakeSetupHost(elevated=True, accounts={"kid": "admin"})
+    result = run_preflight(
+        host=host,
+        dns_configurator=FakeDnsConfigurator(),
+        child_account="kid",
+        install_dir=tmp_path / "pf",
+        data_dir=tmp_path / "pd",
+    )
+    assert result.exit_code == 1
+    assert result.result_code == "child_is_admin"
+
+
+def test_t060_preflight_refuses_missing_child_account(tmp_path: Path) -> None:
+    host = FakeSetupHost(elevated=True, accounts={})
+    result = run_preflight(
+        host=host,
+        dns_configurator=FakeDnsConfigurator(),
+        child_account="nobody",
+        install_dir=tmp_path / "pf",
+        data_dir=tmp_path / "pd",
+    )
+    assert result.exit_code == 1
+    assert result.result_code == "child_not_found"
+
+
+def test_t060_preflight_refuses_foreign_service_bin_path(tmp_path: Path) -> None:
+    install_dir = tmp_path / "Program Files" / "OGK"
+    host = FakeSetupHost(
+        elevated=True,
+        accounts={"kid": "standard"},
+        service=ServiceInfo(exists=True, bin_path=r'"C:\OtherApp\other.exe"'),
+    )
+    result = run_preflight(
+        host=host,
+        dns_configurator=FakeDnsConfigurator(),
+        child_account="kid",
+        install_dir=install_dir,
+        data_dir=tmp_path / "pd",
+    )
+    assert result.exit_code == 1
+    assert result.result_code == "service_conflict"
+
+
+def test_t060_preflight_accepts_existing_ogk_service_on_upgrade(tmp_path: Path) -> None:
+    install_dir = tmp_path / "Program Files" / "OGK"
+    data_dir = tmp_path / "ProgramData" / "OGK"
+    data_dir.mkdir(parents=True)
+    expected_exe = install_dir / "ogk-service" / "ogk-service.exe"
+    host = FakeSetupHost(
+        elevated=True,
+        accounts={"kid": "standard"},
+        service=ServiceInfo(exists=True, bin_path=f'"{expected_exe}"'),
+    )
+    # On upgrade, loopback DNS owned by OGK (with backup present) is allowed.
+    dns = FakeDnsConfigurator([_adapter(("127.0.0.1",), dhcp=False)])
+    DnsBackup(data_dir / BACKUP_FILENAME).save_if_absent([_adapter(("8.8.8.8",), dhcp=False)])
+
+    result = run_preflight(
+        host=host,
+        dns_configurator=dns,
+        child_account="kid",
+        install_dir=install_dir,
+        data_dir=data_dir,
+    )
+    assert result.exit_code == 0
+    assert result.result_code == "ok"
+
+
+def test_t060_preflight_refuses_mixed_ogk_and_foreign_loopback_adapters(tmp_path: Path) -> None:
+    """Item 19: an existing backup only exempts adapters that match a backup entry."""
+    install_dir = tmp_path / "Program Files" / "OGK"
+    data_dir = tmp_path / "ProgramData" / "OGK"
+    data_dir.mkdir(parents=True)
+    expected_exe = install_dir / "ogk-service" / "ogk-service.exe"
+    host = FakeSetupHost(
+        elevated=True,
+        accounts={"kid": "standard"},
+        service=ServiceInfo(exists=True, bin_path=f'"{expected_exe}"'),
+    )
+    # Backup only knows about adapter 1 (GUID aaaa-1111).
+    DnsBackup(data_dir / BACKUP_FILENAME).save_if_absent(
+        [AdapterDns(index=1, alias="Ethernet", family="ipv4", up=True, dhcp=False, servers=("8.8.8.8",))],
+        guids={1: "aaaa-1111"},
+    )
+    # Current machine has adapter 1 on loopback (OGK's) AND adapter 2 on loopback (foreign!).
+    dns = FakeDnsConfigurator(
+        [
+            AdapterDns(index=1, alias="Ethernet", family="ipv4", up=True, dhcp=False, servers=("127.0.0.1",)),
+            AdapterDns(index=2, alias="VPN", family="ipv4", up=True, dhcp=False, servers=("127.0.0.1",)),
+        ],
+        guids={1: "aaaa-1111", 2: "bbbb-2222"},
+    )
+
+    result = run_preflight(
+        host=host,
+        dns_configurator=dns,
+        child_account="kid",
+        install_dir=install_dir,
+        data_dir=data_dir,
+    )
+    assert result.exit_code == 1
+    assert result.result_code == "loopback_conflict"
+
+
+def test_t060_preflight_refuses_reparse_or_writable_or_untrusted_path(tmp_path: Path) -> None:
+    install_dir = tmp_path / "pf"
+    data_dir = tmp_path / "pd"
+    bad_cases = [
+        PathSecurity(exists=True, is_reparse=True, owner_sid=SID_SYSTEM, non_admin_writable=False),
+        PathSecurity(exists=True, is_reparse=False, owner_sid="S-1-5-21-999-1001", non_admin_writable=False),
+        PathSecurity(exists=True, is_reparse=False, owner_sid=SID_ADMINISTRATORS, non_admin_writable=True),
+    ]
+    for sec in bad_cases:
+        host = FakeSetupHost(elevated=True, accounts={"kid": "standard"}, path_security={data_dir: sec})
+        result = run_preflight(
+            host=host,
+            dns_configurator=FakeDnsConfigurator(),
+            child_account="kid",
+            install_dir=install_dir,
+            data_dir=data_dir,
+        )
+        assert result.exit_code == 1
+        assert result.result_code == "unsafe_path"
+
+
+def test_t060_preflight_refuses_foreign_loopback_dns(tmp_path: Path) -> None:
+    host = FakeSetupHost(elevated=True, accounts={"kid": "standard"})
+    dns = FakeDnsConfigurator([_adapter(("127.0.0.1",), dhcp=False)])
+    result = run_preflight(
+        host=host,
+        dns_configurator=dns,
+        child_account="kid",
+        install_dir=tmp_path / "pf",
+        data_dir=tmp_path / "pd",
+    )
+    assert result.exit_code == 1
+    assert result.result_code == "loopback_conflict"
+
+
+def test_t060_preflight_refuses_invalid_bundle(tmp_path: Path) -> None:
+    host = FakeSetupHost(elevated=True, accounts={"kid": "standard"})
+    empty_bundle = tmp_path / "empty_bundle"
+    empty_bundle.mkdir()
+    result = run_preflight(
+        host=host,
+        dns_configurator=FakeDnsConfigurator(),
+        child_account="kid",
+        install_dir=tmp_path / "pf",
+        data_dir=tmp_path / "pd",
+        bundle_dir=empty_bundle,
+    )
+    assert result.exit_code == 1
+    assert result.result_code == "bundle_invalid"
+
+
+def test_t060_stop_clears_failure_actions_stops_service_and_tray(tmp_path: Path) -> None:
+    install_dir = tmp_path / "Program Files" / "OGK"
+    host = FakeSetupHost(
+        elevated=True,
+        service=ServiceInfo(exists=True, state="RUNNING", pid=1234),
+    )
+    result = run_stop(host=host, install_dir=install_dir)
+    assert result.exit_code == 0
+    assert result.result_code == "ok"
+    names = [call[0] for call in host.calls]
+    assert names.index("clear_failure_actions") < names.index("stop_service") < names.index("stop_tray_processes")
+    assert host.stopped_tray_paths == [install_dir / "ogk-tray" / "ogk-tray.exe"]
