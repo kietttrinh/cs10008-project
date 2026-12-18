@@ -20,7 +20,14 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from ogk_server.application.enroll import EnrollCodeExpired, EnrollCodeNotFound, EnrollCodeUsed, EnrollError
+from ogk_server.application.children import BirthYearOutOfRange, ChildLimitReached
+from ogk_server.application.enroll import (
+    ConsentOutdated,
+    EnrollCodeExpired,
+    EnrollCodeNotFound,
+    EnrollCodeUsed,
+    EnrollError,
+)
 from ogk_server.application.heartbeat import DeviceMismatch, DeviceNotActive, HeartbeatError
 from ogk_server.application.login import AccountLocked, InvalidCredentials, NotAuthenticated
 from ogk_server.application.policy_sync import ChildIdRequired, NoPolicy
@@ -97,6 +104,19 @@ async def _account_locked(_request: Request, exc: Exception) -> JSONResponse:
     return problem(423, "account_locked", headers={"Retry-After": str(exc.retry_after)})
 
 
+async def _child_limit(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(409, ChildLimitReached.code, limit=ChildLimitReached.limit)
+
+
+async def _age_out_of_range(_request: Request, _exc: Exception) -> JSONResponse:
+    """The age check needs the server's year, so it runs in the use case; same shape as other 422s."""
+    return problem(422, "invalid_request", errors=[{"loc": ["body", "birth_year"], "type": "age_out_of_range"}])
+
+
+async def _consent_outdated(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(409, "consent_outdated")  # the parent saw an older privacy notice: show it again
+
+
 async def _csrf_failed(_request: Request, _exc: Exception) -> JSONResponse:
     return problem(403, "csrf_failed")
 
@@ -162,6 +182,9 @@ def install_problem_handlers(app: FastAPI) -> None:
     app.add_exception_handler(CsrfFailed, _csrf_failed)
     app.add_exception_handler(InvalidCredentials, _invalid_credentials)
     app.add_exception_handler(AccountLocked, _account_locked)
+    app.add_exception_handler(ChildLimitReached, _child_limit)
+    app.add_exception_handler(BirthYearOutOfRange, _age_out_of_range)
+    app.add_exception_handler(ConsentOutdated, _consent_outdated)
     app.add_exception_handler(NotFound, _not_found)
     app.add_exception_handler(PolicyConflict, _policy_conflict)
     app.add_exception_handler(RateLimited, _rate_limited)
