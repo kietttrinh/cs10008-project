@@ -15,7 +15,9 @@ Owner: SV-Client · Task: T-015
 from __future__ import annotations
 
 import contextlib
+import ctypes
 from collections.abc import Iterator
+from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import PureWindowsPath
 from typing import Any, Protocol
@@ -67,6 +69,10 @@ class PipePeerCalls(Protocol):
 
     def client_pid(self, pipe: object) -> int: ...
 
+    def client_session(self, pipe: object) -> int: ...
+
+    def system_filetime(self) -> int: ...
+
     def open_process(self, pid: int, access: int) -> Any: ...
 
     def image(self, handle: Any) -> str: ...
@@ -83,6 +89,25 @@ class _Win32PeerCalls(Win32ProcessImage):
         import win32pipe
 
         return int(win32pipe.GetNamedPipeClientProcessId(pipe))
+
+    def client_session(self, pipe: object) -> int:
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        query = kernel.GetNamedPipeClientSessionId
+        query.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.ULONG))
+        query.restype = wintypes.BOOL
+        session = wintypes.ULONG()
+        if not query(int(pipe), ctypes.byref(session)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return int(session.value)
+
+    def system_filetime(self) -> int:
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        query = kernel.GetSystemTimeAsFileTime
+        query.argtypes = (ctypes.POINTER(wintypes.FILETIME),)
+        query.restype = None
+        now = wintypes.FILETIME()
+        query(ctypes.byref(now))
+        return (now.dwHighDateTime << 32) | now.dwLowDateTime
 
 
 class Win32PipeApi(NamedPipeApi):
@@ -105,6 +130,7 @@ class Win32PipeApi(NamedPipeApi):
         self._win32 = win32  # optional fake Win32 surface for platform-neutral tests
         self._image_path = image_path
         self._peer_calls = peer_calls if peer_calls is not None else _Win32PeerCalls()
+        self._connected_at: int | None = None
 
     def create(self) -> object:
         win32 = self._win32 if self._win32 is not None else _load_win32_create_surface()
@@ -146,17 +172,22 @@ class Win32PipeApi(NamedPipeApi):
         import win32event
         import win32pipe
 
+        self._connected_at = None
         while win32event.WaitForSingleObject(abort, 0) != win32event.WAIT_OBJECT_0:
             with _overlapped() as overlapped:
                 code = _started(lambda: win32pipe.ConnectNamedPipe(pipe, overlapped))
                 if code == _ERROR_PIPE_CONNECTED:
+                    self._connected_at = self._peer_calls.system_filetime()
                     return True
                 if code == _ERROR_NO_DATA:
                     self.disconnect(pipe)
                     continue
                 if code not in (0, _ERROR_IO_PENDING):
                     raise OSError("pipe_connect_failed")
-                return _finish(pipe, overlapped, abort) is not None
+                if _finish(pipe, overlapped, abort) is None:
+                    return False
+                self._connected_at = self._peer_calls.system_filetime()
+                return True
         return False
 
     def read(self, pipe: object, size: int, abort: object) -> bytes | None:
@@ -191,16 +222,23 @@ class Win32PipeApi(NamedPipeApi):
         if self._image_path is None:
             return None
         calls = self._peer_calls
+        connected_at = self._connected_at if self._connected_at is not None else calls.system_filetime()
         try:
             pid = calls.client_pid(pipe)
+            pipe_session = calls.client_session(pipe)
             handle = calls.open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)
             try:
                 # Read the image and creation time from the same process handle so Hello
                 # can match the instance supervised by the service, even if a PID is reused.
                 if calls.client_pid(pipe) != pid or calls.image(handle).casefold() != str(self._image_path).casefold():
                     return None
+                created = calls.creation_time(handle)
+                if created > connected_at:
+                    return None
                 session = calls.session_of_pid(pid)
-                return None if session is None else PipePeer(session, pid, calls.creation_time(handle))
+                if session is None or session != pipe_session:
+                    return None
+                return PipePeer(session, pid, created)
             finally:
                 calls.close(handle)
         except Exception as error:
@@ -212,6 +250,7 @@ class Win32PipeApi(NamedPipeApi):
         import pywintypes
         import win32pipe
 
+        self._connected_at = None
         with contextlib.suppress(pywintypes.error):  # nothing was connected
             win32pipe.DisconnectNamedPipe(pipe)
 

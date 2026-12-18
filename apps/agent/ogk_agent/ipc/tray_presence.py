@@ -24,6 +24,7 @@ from ogk_agent.service.event_bus import EventBus
 log = structlog.get_logger()
 
 HelloAdmission = Callable[[int, int, int], Awaitable[bool]]
+HelloCommit = Callable[[int, int, int], bool]
 
 
 class TrayPresence:
@@ -38,10 +39,12 @@ class TrayPresence:
         sessions: SessionInfo,
         *,
         admit_hello: HelloAdmission | None = None,
+        commit_hello: HelloCommit | None = None,
     ) -> None:
         self._bus = bus
         self._sessions = sessions
         self._admit_hello = admit_hello
+        self._commit_hello = commit_hello
         self._lock = asyncio.Lock()
         self._owner: TrayLink | None = None
         self._pending: set[TrayLink] = set()
@@ -83,6 +86,8 @@ class TrayPresence:
                         log.warning("pipe_second_tray")
                         return False
                     self._drop_owner()
+                if not self._commit(link, session):
+                    return False
                 link.set_session_locked(session in self._locked_sessions)
                 self._owner = link
                 event = TrayConnected(session, link.peer_pid, link.peer_creation_time)
@@ -91,6 +96,14 @@ class TrayPresence:
             return self.owns(link)
         finally:
             self._pending.discard(link)
+
+    def _commit(self, link: TrayLink, session: int) -> bool:
+        if self._commit_hello is None:
+            return True
+        pid, created = link.peer_pid, link.peer_creation_time
+        if pid is None or created is None:
+            return False
+        return self._commit_hello(session, pid, created)
 
     async def _admitted(self, link: TrayLink, session: int, deadline: float) -> bool:
         if self._admit_hello is None:
@@ -148,7 +161,7 @@ class TrayPresence:
     def _drop_owner(self) -> asyncio.Task[None]:
         owner, self._owner = self._owner, None
         assert owner is not None
-        return self._enqueue(lambda: self._close_and_publish_loss(owner))
+        return self._enqueue(lambda: self._publish_loss_and_close(owner))
 
     def _enqueue(self, announce: Callable[[], Awaitable[None]]) -> asyncio.Task[None]:
         # A lost tray must be announced after its connection, even if the caller is cancelled.
@@ -162,9 +175,9 @@ class TrayPresence:
         task = self._announcement = asyncio.create_task(publish_in_order(), name="ogk-tray-presence")
         return task
 
-    async def _close_and_publish_loss(self, owner: TrayLink) -> None:
+    async def _publish_loss_and_close(self, owner: TrayLink) -> None:
         try:
-            await owner.close()
-        finally:
-            # Even a failing close must release the owner and close the enforcement gate.
+            # Close the enforcement gate as soon as loss is known, before transport cleanup waits.
             await self._bus.publish(TrayLost(owner.session_id if owner.peer_pid is not None else None))
+        finally:
+            await owner.close()

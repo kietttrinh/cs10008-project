@@ -22,7 +22,9 @@ from ogk_agent.service.event_bus import EventBus
 log = structlog.get_logger()
 _BACKOFF = (1, 2, 4)
 _HELLO_SEC = 10.0
+_STABLE_SEC = 10.0
 _LAUNCH_SEC = 15.0
+_CALL_TIMEOUT_SEC = 5.0
 _RECOVERY_SEC = 30.0
 _PROCESS_POLL_SEC = 0.25
 _TERMINATION_SEC = 2.0
@@ -60,6 +62,7 @@ class TraySupervisor(Module):
         self._creation_time: int | None = None
         self._retired: tuple[int, int, int | None] | None = None
         self._deadline: float | None = None
+        self._connected_at: float | None = None
         self._launching = False
         self._connected = self._greeted = False
         self._failures = 0
@@ -100,14 +103,14 @@ class TraySupervisor(Module):
 
     def _begin(self, session: int) -> None:
         self._session = session
-        self._pid = self._deadline = self._creation_time = None
+        self._pid = self._deadline = self._creation_time = self._connected_at = None
         self._connected = self._greeted = False
         self._launching = True
         self._task = asyncio.create_task(self._run(session), name="tray-supervisor")
 
     async def _leave(self) -> None:
         task, self._task = self._task, None
-        self._session = self._pid = self._deadline = self._creation_time = None
+        self._session = self._pid = self._deadline = self._creation_time = self._connected_at = None
         self._connected = self._greeted = self._launching = False
         self._failures = 0
         self._changed.set()
@@ -142,15 +145,26 @@ class TraySupervisor(Module):
             return event.session_id == self._sessions.logged_on_console_session()
         return event.session_id == self._sessions.active_console_session()
 
+    def commit_hello(self, session: int, pid: int, creation_time: int) -> bool:
+        """Re-check the active launch under the presence lock and mark it connected atomically."""
+        if not self._matches_hello(session, pid, creation_time):
+            return False
+        self._mark_connected()
+        return True
+
     async def _on_connected(self, event: TrayConnected) -> None:
         if event.pid is None:
             accepted = self._active(event.session_id)
         else:
             accepted = self._matches_hello(event.session_id, event.pid, event.creation_time)
         if accepted:
-            self._connected = self._greeted = True
-            self._failures = 0
-            self._changed.set()
+            self._mark_connected()
+
+    def _mark_connected(self) -> None:
+        self._connected = self._greeted = True
+        if self._connected_at is None:
+            self._connected_at = self.ctx.clock.monotonic()
+        self._changed.set()
 
     async def _on_lost(self, event: TrayLost) -> None:
         self.request_recovery(event.session_id)
@@ -166,9 +180,19 @@ class TraySupervisor(Module):
         while self._active(session) and self._launching:
             self._changed.clear()
             await self._changed.wait()
-        if not self._matches_hello(session, pid, creation_time) or not await self._is_running(pid):
+        if not self._matches_hello(session, pid, creation_time) or not await self._check_alive(pid):
             return False
         return self._matches_hello(session, pid, creation_time)
+
+    async def _check_alive(self, pid: int) -> bool:
+        check = asyncio.create_task(self._is_running(pid))
+        check.add_done_callback(lambda _task: self._changed.set())
+        deadline = self.ctx.clock.monotonic() + _CALL_TIMEOUT_SEC
+        await self._wait_until(deadline, lambda: not check.done())
+        if not check.done():
+            log.warning("tray_process_check_failed", code="call_timeout")
+            return False
+        return check.result()
 
     def _matches_hello(self, session: int, pid: int, creation_time: int | None) -> bool:
         return (
@@ -200,12 +224,14 @@ class TraySupervisor(Module):
             if self._failures >= 3:
                 base = started if recovering else self.ctx.clock.monotonic()
                 await self._wait_until(base + _RECOVERY_SEC, lambda: self._failures >= 3 and self._active(session))
-            elif outcome == "exited":
+            elif outcome in ("exited", "quick_lost"):
                 await self._delay(2, session)
 
-    async def _attempt(self, session: int) -> Literal["failed", "exited", "lost"]:
+    async def _attempt(self, session: int) -> Literal["failed", "exited", "lost", "quick_lost"]:
         """Try once, with short retries only while the user token is becoming ready."""
         self._greeted = self._connected
+        if not self._connected:
+            self._connected_at = None
         result = await self._launch(session)
         for delay in _BACKOFF:
             if result.status != "not_ready" or not self._active(session):
@@ -221,17 +247,19 @@ class TraySupervisor(Module):
     async def _launch(self, session: int) -> LaunchResult:
         self._launching = True
         try:
-            if self._operation is not None:
-                # The previous worker still owns its attempt until it returns and cleans up.
-                await asyncio.shield(asyncio.gather(self._operation, return_exceptions=True))
+            await self._await_operation()
             if not self._active(session):
                 return LaunchResult("fault", "console_changed")
             result = await self._wait_for_launch(session)
-            if result.status == "launched":
+            self._pid = self._creation_time = self._deadline = None
+            if (
+                result.status == "launched"
+                and result.pid is not None
+                and result.creation_time is not None
+                and self._retired != (session, result.pid, result.creation_time)
+            ):
                 self._retired = None
-            self._pid, self._creation_time = result.pid, result.creation_time
-            self._deadline = None
-            if result.pid is not None and self._retired != (session, result.pid, result.creation_time):
+                self._pid, self._creation_time = result.pid, result.creation_time
                 self._deadline = self.ctx.clock.monotonic() + _HELLO_SEC
             return result
         finally:
@@ -262,7 +290,36 @@ class TraySupervisor(Module):
         attempt.ready.set_result(result)
         self._changed.set()
         if not await attempt.claimed and result.status == "launched" and result.pid is not None:
-            await self._end_process(result.pid)
+            await self._cleanup_abandoned(session, result.pid, result.creation_time)
+
+    async def _cleanup_abandoned(self, session: int, pid: int, creation_time: int | None) -> None:
+        self._retired = (session, pid, creation_time)
+        if not await self._end_process(pid):
+            return
+        deadline = self.ctx.clock.monotonic() + _TERMINATION_SEC
+        while self.ctx.clock.monotonic() < deadline:
+            if not await self._check_alive(pid):
+                return
+            await self._wait_change(min(deadline - self.ctx.clock.monotonic(), _PROCESS_POLL_SEC))
+            if not self._running:
+                return
+
+    async def _await_operation(self) -> None:
+        if self._operation is not None:
+            # The previous worker still owns its attempt until it returns and cleans up.
+            await asyncio.shield(asyncio.gather(self._operation, return_exceptions=True))
+
+    async def _bounded_operation[T](
+        self, work: Coroutine[Any, Any, T], *, default: T, log_event: str
+    ) -> tuple[bool, T]:
+        await self._await_operation()
+        operation = self._track_operation(work)
+        deadline = self.ctx.clock.monotonic() + _CALL_TIMEOUT_SEC
+        await self._wait_until(deadline, lambda: not operation.done())
+        if not operation.done():
+            log.warning(log_event, code="call_timeout")
+            return False, default
+        return True, operation.result()
 
     def _track_operation[T](self, work: Coroutine[Any, Any, T]) -> asyncio.Task[T]:
         task = self._operation = asyncio.create_task(work)
@@ -272,6 +329,7 @@ class TraySupervisor(Module):
     def _clear_operation(self, task: asyncio.Task[Any]) -> None:
         if self._operation is task:
             self._operation = None
+            self._changed.set()
 
     async def _call_launcher(self, session: int, cancelled: Event) -> LaunchResult:
         try:
@@ -295,14 +353,18 @@ class TraySupervisor(Module):
             return False
         return True
 
-    async def _watch(self, session: int, pid: int) -> Literal["failed", "exited", "lost"]:
+    async def _watch(self, session: int, pid: int) -> Literal["failed", "exited", "lost", "quick_lost"]:
         while self._active(session) and self._deadline is not None and not self._greeted:
-            now = self.ctx.clock.monotonic()
-            if now >= self._deadline:
+            if self.ctx.clock.monotonic() >= self._deadline:
                 break
-            alive = await self._is_running(pid)
+            checked, alive = await self._bounded_operation(
+                self._is_running(pid), default=True, log_event="tray_process_check_failed"
+            )
             if self._greeted:
                 break
+            if not checked:
+                self._retire(session, pid)
+                return "failed"
             if not alive:
                 self._retire(session, pid)
                 return "exited"
@@ -310,26 +372,47 @@ class TraySupervisor(Module):
         greeted = self._greeted
         self._deadline = None
         while self._active(session) and self._connected:
+            self._check_stable()
             await self._wait_change(_PROCESS_POLL_SEC)
+        stable = greeted and self._check_stable()
+        terminated = True
         if self._active(session):
             self._retire(session, pid)
-            await self._terminate(session, pid)
-        return "lost" if greeted else "failed"
+            terminated = await self._terminate(session, pid)
+        if not greeted or not terminated:
+            return "failed"
+        return "lost" if stable else "quick_lost"
 
-    async def _terminate(self, session: int, pid: int) -> None:
-        operation = self._track_operation(self._end_process(pid))
-        if not await asyncio.shield(operation):
-            return
+    def _check_stable(self) -> bool:
+        if self._connected_at is None or self.ctx.clock.monotonic() - self._connected_at < _STABLE_SEC:
+            return False
+        self._failures = 0
+        return True
+
+    async def _terminate(self, session: int, pid: int) -> bool:
+        completed, terminated = await self._bounded_operation(
+            self._end_process(pid), default=False, log_event="tray_terminate_failed"
+        )
+        if not completed:
+            return False
+        if not terminated:
+            return True
         # TerminateProcess can return before Windows has finished closing the process.
         deadline = self.ctx.clock.monotonic() + _TERMINATION_SEC
         while self._active(session) and self.ctx.clock.monotonic() < deadline:
-            if not await self._is_running(pid):
-                return
+            checked, alive = await self._bounded_operation(
+                self._is_running(pid), default=True, log_event="tray_process_check_failed"
+            )
+            if not checked:
+                return False
+            if not alive:
+                return True
             await self._delay(_PROCESS_POLL_SEC, session)
+        return True
 
     def _retire(self, session: int, pid: int) -> None:
         self._retired = (session, pid, self._creation_time)
-        self._pid = self._deadline = self._creation_time = None
+        self._pid = self._deadline = self._creation_time = self._connected_at = None
 
     async def _delay(self, seconds: float, session: int) -> None:
         await self._wait_until(self.ctx.clock.monotonic() + seconds, lambda: self._active(session))

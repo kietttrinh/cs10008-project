@@ -113,14 +113,15 @@ async def test_t101_gives_up_without_hello_then_recovers_and_can_give_up_again(h
     assert len(h.outages) == 1
     await h.advance(20)
     await h.event(TrayConnected(CHILD, h.launcher.last_pid, h.launcher.last_creation_time))
+    await h.advance(10)
     await h.event(TrayLost(CHILD))
     for _ in range(3):
         await h.advance(10)
     assert len(h.outages) == 2
 
 
-async def test_t101_adopted_silent_instance_is_terminated_and_late_hello_refused(h: Harness) -> None:
-    h.launcher.results = [LaunchResult("already_running", "running", 41)]
+async def test_t101_silent_instance_is_terminated_and_late_hello_refused(h: Harness) -> None:
+    h.launcher.results = [LaunchResult("launched", "ok", 41)]
     await h.supervisor.start()
     await settle()
     assert await h.supervisor.accepts_hello(CHILD, 41, 1)
@@ -141,6 +142,7 @@ async def test_t101_early_exit_waits_two_seconds_and_lost_tray_is_replaced(h: Ha
     assert h.launcher.launched_sessions == [CHILD, CHILD]
     new_pid = h.launcher.last_pid
     await h.event(TrayConnected(CHILD, new_pid, h.launcher.creation_times[new_pid]))
+    await h.advance(10)
     await h.event(TrayLost(CHILD))
     assert h.launcher.terminated_pids == [new_pid]
     assert len(h.launcher.launched_sessions) == 3
@@ -195,12 +197,13 @@ async def test_t101_faults_and_launcher_exceptions_count_without_fast_retries(h:
     assert (await h.supervisor.health()).code == "ok"
 
 
-async def test_t101_brief_success_resets_failures_and_foreign_events_leave_console_alone(h: Harness) -> None:
+async def test_t101_stable_success_resets_failures_and_foreign_events_leave_console_alone(h: Harness) -> None:
     await h.supervisor.start()
     await settle()
     for _ in range(4):
         pid = h.launcher.last_pid
         await h.event(TrayConnected(CHILD, pid, h.launcher.creation_times[pid]))
+        await h.advance(10)
         await h.event(SessionChanged("logoff", CHILD + 1))
         await h.event(TrayLost(CHILD + 1))
         assert h.launcher.last_pid == pid
@@ -252,6 +255,7 @@ async def test_t101_waits_for_asynchronous_termination_before_relaunch(h: Harnes
     await settle()
     pid = h.launcher.last_pid
     await h.event(TrayConnected(CHILD, pid, h.launcher.creation_times[pid]))
+    await h.advance(10)
     await h.event(TrayLost(CHILD))
     assert h.launcher.terminated_pids == [pid]
     assert h.launcher.launched_sessions == [CHILD]
@@ -347,3 +351,120 @@ async def test_t101_reused_pid_cannot_greet(h: Harness) -> None:
     pid = h.launcher.last_pid
     assert not await h.supervisor.admit_hello(CHILD, pid, 999)
     assert not h.supervisor._connected
+
+
+async def test_t101_rapid_disconnects_after_hello_backoff_and_report_outage(h: Harness) -> None:
+    """Three quick losses within 10 s of Hello wait 2 s each and end in TrayUnavailable."""
+    await h.supervisor.start()
+    await settle()
+    for expected in (1, 2):
+        pid = h.launcher.last_pid
+        await h.event(TrayConnected(CHILD, pid, h.launcher.creation_times[pid]))
+        await h.event(TrayLost(CHILD))
+        assert len(h.launcher.launched_sessions) == expected
+        await h.advance(1.75)
+        assert len(h.launcher.launched_sessions) == expected
+        await h.advance(0.25)
+        assert len(h.launcher.launched_sessions) == expected + 1
+    pid = h.launcher.last_pid
+    await h.event(TrayConnected(CHILD, pid, h.launcher.creation_times[pid]))
+    await h.event(TrayLost(CHILD))
+    assert h.outages == [TrayUnavailable("tray_unavailable")]
+    assert (await h.supervisor.health()).code == "tray_unavailable"
+    await h.advance(29)
+    assert len(h.launcher.launched_sessions) == 3
+
+
+async def test_t101_stalled_is_running_bounds_attempt_reports_outage_and_stops_within_budget(h: Harness) -> None:
+    from ogk_agent.service.supervisor import SupervisorConfig
+
+    release = asyncio.Event()
+
+    async def hang_is_running(_pid: int) -> bool:
+        await release.wait()
+        return True
+
+    h.launcher.is_running = hang_is_running
+    try:
+        await h.supervisor.start()
+        await settle()
+        for attempt in range(1, 4):
+            await h.advance(4.5)
+            assert h.supervisor._failures == attempt - 1
+            await h.advance(0.5)
+            assert h.supervisor._failures == attempt
+            assert len(h.launcher.launched_sessions) == attempt
+            if attempt < 3:
+                previous, release = release, asyncio.Event()
+                previous.set()
+                await settle()
+        assert h.outages == [TrayUnavailable("tray_unavailable")]
+        await asyncio.wait_for(h.supervisor.stop(), SupervisorConfig().stop_timeout)
+        assert not release.is_set()
+    finally:
+        release.set()
+        await settle()
+
+
+async def test_t101_stalled_terminate_counts_as_failure_blocks_relaunch_and_stops_within_budget(h: Harness) -> None:
+    from ogk_agent.service.supervisor import SupervisorConfig
+
+    release = asyncio.Event()
+
+    async def hang_terminate(pid: int) -> None:
+        h.launcher.terminated_pids.append(pid)
+        await release.wait()
+        h.launcher.live_pids.discard(pid)
+
+    h.launcher.terminate = hang_terminate
+    try:
+        await h.supervisor.start()
+        await settle()
+        for attempt in range(1, 4):
+            pid = h.launcher.last_pid
+            await h.event(TrayConnected(CHILD, pid, h.launcher.creation_times[pid]))
+            await h.event(TrayLost(CHILD))
+            await h.advance(4.5)
+            assert h.supervisor._failures == attempt - 1
+            await h.advance(0.5)
+            assert h.supervisor._failures == attempt
+            assert len(h.launcher.launched_sessions) == attempt
+            if attempt < 3:
+                previous, release = release, asyncio.Event()
+                previous.set()
+                await settle()
+        assert h.outages == [TrayUnavailable("tray_unavailable")]
+        await asyncio.wait_for(h.supervisor.stop(), SupervisorConfig().stop_timeout)
+        assert not release.is_set()
+    finally:
+        release.set()
+        await settle()
+
+
+async def test_t101_abandoned_launch_waits_for_exit_and_retires_pid(h: Harness) -> None:
+    """An unclaimed late process is terminated, waited on up to 2 s, and retired before relaunch."""
+    release = asyncio.Event()
+
+    async def slow_first_launch(_session: int) -> None:
+        if len(h.launcher.launched_sessions) == 1:
+            await release.wait()
+
+    async def async_terminate(pid: int) -> None:
+        h.launcher.terminated_pids.append(pid)
+
+    h.launcher.on_launch = slow_first_launch
+    h.launcher.terminate = async_terminate
+    await h.supervisor.start()
+    await settle()
+    await h.advance(15)
+    assert h.supervisor._failures == 1
+    release.set()
+    await settle()
+    assert h.launcher.terminated_pids == [1]
+    assert h.supervisor._retired == (CHILD, 1, 1)
+    assert h.launcher.launched_sessions == [CHILD]
+    await h.advance(1.75)
+    assert h.launcher.launched_sessions == [CHILD]
+    h.launcher.live_pids.discard(1)
+    await h.advance(0.25)
+    assert h.launcher.launched_sessions == [CHILD, CHILD]

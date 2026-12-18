@@ -64,12 +64,12 @@ class LockPresenter(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class LaunchResult:
-    """Outcome of one launch call, with the identity of the tray found or started.
+    """Outcome of one launch call, with the identity of the tray started.
 
     Owner: SV-Client · Task: T-101
     """
 
-    status: Literal["launched", "already_running", "not_ready", "fault"]
+    status: Literal["launched", "not_ready", "fault"]
     code: str
     pid: int | None = None
     creation_time: int | None = None
@@ -82,7 +82,7 @@ class TrayLauncher(Protocol):
     """
 
     async def launch_in_session(self, session_id: int, *, cancelled: Event | None = None) -> LaunchResult:
-        """Launch or find the tray in the requested session."""
+        """Launch the tray in the requested session."""
 
     async def is_running(self, pid: int) -> bool:
         """Check whether the pinned process is still alive."""

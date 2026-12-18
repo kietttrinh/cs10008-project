@@ -22,7 +22,7 @@ from ogk_agent.ipc import tray_messages
 from ogk_agent.ipc.pipe_server import PipeConnection, PipeNameTaken, PipeServer
 from ogk_agent.ipc.tray_conversation import TrayConversation
 from ogk_agent.ipc.tray_link import TrayLink
-from ogk_agent.ipc.tray_presence import HelloAdmission, TrayPresence
+from ogk_agent.ipc.tray_presence import HelloAdmission, HelloCommit, TrayPresence
 from ogk_agent.ipc.tray_status import StatusFeed, StatusProvider, TodayFeed, TodayProvider
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
 from ogk_agent.platform.session_signals import SessionInfo
@@ -88,10 +88,11 @@ class TrayBridge(Module):
         timings: BridgeTimings = BridgeTimings(),
         queue_size: int = _QUEUE_SIZE,
         admit_hello: HelloAdmission | None = None,
+        commit_hello: HelloCommit | None = None,
     ) -> None:
         super().__init__(bus, ctx)
         self._server = server
-        self._presence = TrayPresence(bus, sessions, admit_hello=admit_hello)
+        self._presence = TrayPresence(bus, sessions, admit_hello=admit_hello, commit_hello=commit_hello)
         self._feed = StatusFeed(ctx.clock, status, self.send, interval_sec=timings.status_sec)
         self._today = TodayFeed(ctx.clock, today, self.send, interval_sec=timings.status_sec)
         self._send_lock_now = send_lock_now  # False in overlay mode: the coordinator shows the lock

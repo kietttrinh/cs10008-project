@@ -144,3 +144,48 @@ def test_t101_pin_follows_reparse_point_to_check_final_path(monkeypatch: pytest.
     )
     Win32FileSecurity().open(EXE, pin=True)
     assert create.call_args.args[5] & 0x00200000 == 0
+
+
+@pytest.mark.parametrize(("winerror", "expected"), [(2, "image_missing"), (3, "image_missing"), (5, "access_denied")])
+async def test_t101_win32_attributes_uses_getfileattributesw_and_maps_errors(
+    monkeypatch: pytest.MonkeyPatch, winerror: int, expected: str
+) -> None:
+    import ctypes
+    from unittest.mock import Mock
+
+    from ogk_agent.platform.windows.file_owner import Win32FileSecurity
+    from ogk_agent.platform.windows.tray_launcher import WtsTrayLauncher
+
+    from apps.agent.tests.platform.test_t101_tray_launcher import Win32Fake
+
+    class FakeWinError(OSError):
+        def __init__(self, code: int) -> None:
+            super().__init__(code, "win32")
+            self.winerror = code
+
+    kernel = Mock()
+    kernel.GetFileAttributesW.return_value = 0xFFFFFFFF
+    monkeypatch.setattr(ctypes, "WinDLL", lambda name, use_last_error=False: kernel, raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: winerror, raising=False)
+    monkeypatch.setattr(ctypes, "WinError", FakeWinError, raising=False)
+
+    with pytest.raises(FakeWinError) as raised:
+        Win32FileSecurity().attributes(EXE)
+    assert raised.value.winerror == winerror
+    kernel.GetFileAttributesW.assert_called_once_with(str(EXE))
+
+    api = Win32Fake()
+    result = await WtsTrayLauncher(
+        EXE, api=api, pin=lambda path: pin_tray_image(path, Win32FileSecurity())
+    ).launch_in_session(7)
+    assert (result.status, result.code) == ("fault", expected)
+
+
+@pytest.mark.parametrize("sentinel", [-1, 0xFFFFFFFF])
+def test_t101_checked_attributes_rejects_invalid_attribute_sentinel(sentinel: int) -> None:
+    class BrokenAttributes(FileApi):
+        def attributes(self, path: PureWindowsPath) -> int:
+            return sentinel
+
+    with pytest.raises(ImageRefused, match="invalid_attributes"), pin_tray_image(EXE, BrokenAttributes()):
+        pytest.fail("invalid attributes accepted")

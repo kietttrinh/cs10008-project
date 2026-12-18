@@ -15,9 +15,22 @@ EXE = PureWindowsPath(r"C:\Program Files\OGK\ogk-tray\ogk-tray.exe")
 
 
 class PeerCalls:
-    def __init__(self, pid_again: int, image: str) -> None:
+    def __init__(
+        self,
+        pid_again: int,
+        image: str,
+        *,
+        created: int = 100,
+        now: int = 200,
+        pipe_session: int = 7,
+        pid_session: int = 7,
+    ) -> None:
         self.pids = deque((20, pid_again))
         self.image_path = image
+        self.created = created
+        self.now = now
+        self.pipe_session = pipe_session
+        self.pid_session = pid_session
         self.opened = False
         self.closed = False
         self.images = 0
@@ -26,6 +39,12 @@ class PeerCalls:
         pid = self.pids.popleft()
         assert self.opened == (len(self.pids) == 0)
         return pid
+
+    def client_session(self, pipe: object) -> int:
+        return self.pipe_session
+
+    def system_filetime(self) -> int:
+        return self.now
 
     def open_process(self, pid: int, access: int) -> object:
         assert (pid, access) == (20, 0x1000)
@@ -39,11 +58,11 @@ class PeerCalls:
 
     def session_of_pid(self, pid: int) -> int:
         assert pid == 20 and self.opened and not self.closed
-        return 7
+        return self.pid_session
 
     def creation_time(self, handle: object) -> int:
         assert handle is self and self.opened and not self.closed
-        return 100
+        return self.created
 
     def close(self, handle: object) -> None:
         assert handle is self and self.opened and not self.closed
@@ -81,3 +100,38 @@ def test_t101_pipe_peer_captures_creation_time_from_held_handle() -> None:
 
     peer = Win32PipeApi(image_path=EXE, peer_calls=TimedPeerCalls(20, str(EXE))).client_peer(object())
     assert peer is not None and peer.creation_time == 123
+
+
+def test_t101_rejects_peer_created_after_pipe_connected(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    from types import SimpleNamespace
+
+    calls = PeerCalls(20, str(EXE), created=201, now=200)
+    api = Win32PipeApi(image_path=EXE, peer_calls=calls)
+
+    class _Overlapped:
+        hEvent: object = None
+
+    class _Event:
+        def Close(self) -> None:
+            pass
+
+    monkeypatch.setitem(sys.modules, "pywintypes", SimpleNamespace(OVERLAPPED=_Overlapped, error=OSError))
+    monkeypatch.setitem(
+        sys.modules,
+        "win32event",
+        SimpleNamespace(WAIT_OBJECT_0=0, WaitForSingleObject=lambda *_a: 1, CreateEvent=lambda *_a: _Event()),
+    )
+    monkeypatch.setitem(sys.modules, "win32pipe", SimpleNamespace(ConnectNamedPipe=lambda *_a: 535))
+
+    assert api.connect(object(), object())
+    calls.now = 300  # later time must not override the time captured at connect
+    assert api.client_peer(object()) is None
+    assert calls.closed
+
+
+def test_t101_rejects_peer_when_pipe_session_differs_from_pid_session() -> None:
+    calls = PeerCalls(20, str(EXE), pipe_session=8, pid_session=7)
+    api = Win32PipeApi(image_path=EXE, peer_calls=calls)
+    assert api.client_peer(object()) is None
+    assert calls.closed

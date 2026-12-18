@@ -100,6 +100,7 @@ async def test_nt1_the_wired_bridge_reports_the_meter_status() -> None:
     agent = build(server)
     bridge = module_of(agent, TrayBridge)
     bridge._presence._admit_hello = None
+    bridge._presence._commit_hello = None
     await bridge.start()
     try:
         client = await connect(server)
@@ -120,7 +121,9 @@ async def test_f1_1_each_lock_mode_sends_its_own_message_only(
     (tmp_path / "config.toml").write_text(f'lock_mode = "{mode}"\n', encoding="utf-8")
     server = FakePipeServer()
     agent = build(server)
-    module_of(agent, TrayBridge)._presence._admit_hello = None
+    bridge = module_of(agent, TrayBridge)
+    bridge._presence._admit_hello = None
+    bridge._presence._commit_hello = None
     started = [m for m in agent.modules if isinstance(m, TrayBridge | LockCoordinator)]
     for module in started:
         await module.start()
@@ -150,6 +153,7 @@ async def test_nt1_logoff_reaches_the_coordinator_before_the_bridge(tmp_path: Pa
 
     agent.bus.subscribe(TrayLost, record_session)
     bridge._presence._admit_hello = None
+    bridge._presence._commit_hello = None
     await bridge.start()
     await coordinator.start()
     try:
@@ -168,11 +172,14 @@ async def test_t101_supervises_both_modes_and_stops_before_the_bridge(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
     from ogk_agent.modules.tray_supervisor import TraySupervisor
+    from ogk_agent.platform.fake.clock import FakeClock
     from ogk_agent.platform.fake.lock_screen import FakeTrayLauncher
     from ogk_agent.service import tray_wiring
 
     launcher = FakeTrayLauncher()
+    clock = FakeClock()
     monkeypatch.setattr(tray_wiring, "_tray_launcher", lambda: launcher)
+    monkeypatch.setattr(agent_module, "SystemClock", lambda: clock)
     (tmp_path / "config.toml").write_text(f'lock_mode = "{mode}"\n', encoding="utf-8")
     server = FakePipeServer()
     agent = build(server)
@@ -185,6 +192,7 @@ async def test_t101_supervises_both_modes_and_stops_before_the_bridge(
         await until(lambda: launcher.launched_sessions == [1])
         first = await connect(server, pid=launcher.last_pid, creation_time=launcher.last_creation_time)
         await first.next_message()
+        clock.advance(10)
         first.client_close()
         await until(lambda: launcher.launched_sessions == [1, 1])
         second = await connect(server, pid=launcher.last_pid, creation_time=launcher.last_creation_time)
@@ -241,35 +249,55 @@ async def test_t101_expired_hello_never_opens_gate_when_replacement_is_pending(
         await bridge.stop()
 
 
-async def test_t101_already_running_tray_can_greet_as_soon_as_the_pipe_listens(
+async def test_t101_expired_deadline_after_admission_drops_link_without_publishing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """If the Hello deadline expires after admit_hello returns True, adopt must not publish TrayConnected."""
     from ogk_agent.modules.tray_supervisor import TraySupervisor
+    from ogk_agent.platform.fake.clock import FakeClock
     from ogk_agent.platform.fake.lock_screen import FakeTrayLauncher
-    from ogk_agent.platform.ports import LaunchResult
     from ogk_agent.service import tray_wiring
+    from ogk_agent.service.bus_messages import TrayConnected
+    from ogk_agent.service.gate import EnforcementGate
 
     launcher = FakeTrayLauncher()
-    launcher.results = [LaunchResult("already_running", "running", 42)]
+    clock = FakeClock()
     monkeypatch.setattr(tray_wiring, "_tray_launcher", lambda: launcher)
+    monkeypatch.setattr(agent_module, "SystemClock", lambda: clock)
     server = FakePipeServer()
     agent = build(server)
-    bridge = module_of(agent, TrayBridge)
-    supervisor = module_of(agent, TraySupervisor)
+    bridge, supervisor = module_of(agent, TrayBridge), module_of(agent, TraySupervisor)
+    gate = EnforcementGate(FakeSessionInfo(active=1))
+    gate.attach(agent.bus)
+    connected: list[TrayConnected] = []
+    agent.bus.subscribe(TrayConnected, lambda event: _append(connected, event))
+
+    real_admit = supervisor.admit_hello
+
+    async def admit_then_expire(session: int, pid: int, created: int) -> bool:
+        allowed = await real_admit(session, pid, created)
+        assert allowed
+        clock.advance(10)
+        supervisor._changed.set()
+        await until(lambda: 1 in launcher.terminated_pids)
+        return allowed
+
+    bridge._presence._admit_hello = admit_then_expire
     await bridge.start()
+    await supervisor.start()
     try:
-        client = server.connect(1, peer_pid=42, peer_creation_time=1)
-        client.client_send_message(ipc.Hello(session_id=1, tray_version="1"))
-        await until(lambda: server.accepts >= 2)
-        # Let the conversation process Hello while the supervisor has yet to start.
-        for _ in range(8):
-            await asyncio.sleep(0)
-        assert not client.closed.is_set()
-        await supervisor.start()
-        assert isinstance(await client.next_message(), ipc.StatusUpdate)
+        await until(lambda: supervisor._deadline is not None)
+        client = await connect(server, pid=1, creation_time=1)
+        await until(client.closed.is_set)
+        assert not gate.is_open
+        assert connected == []
     finally:
         await supervisor.stop()
         await bridge.stop()
+
+
+async def _append(items: list[object], item: object) -> None:
+    items.append(item)
 
 
 @pytest.mark.parametrize("action", ["stop", "logoff"])
@@ -287,6 +315,7 @@ async def test_t101_hello_admission_does_not_block_bridge_lifecycle(action: str)
     agent = build(server)
     bridge = module_of(agent, TrayBridge)
     bridge._presence._admit_hello = stalled_admission
+    bridge._presence._commit_hello = None
     await bridge.start()
     client = server.connect(1, peer_pid=42, peer_creation_time=1)
     client.client_send_message(ipc.Hello(session_id=1, tray_version="1"))
@@ -315,6 +344,7 @@ async def test_t101_hello_publish_finishes_after_read_timeout() -> None:
     agent = build(server)
     bridge = module_of(agent, TrayBridge)
     bridge._presence._admit_hello = allow
+    bridge._presence._commit_hello = None
     bridge._timings = BridgeTimings(hello_sec=0.02)
     agent.bus.subscribe(TrayConnected, slow_subscriber)
     await bridge.start()
@@ -334,4 +364,54 @@ async def test_t101_missing_peer_pid_is_refused_when_admission_is_required() -> 
         client = await connect(server)
         await until(client.closed.is_set)
     finally:
+        await bridge.stop()
+
+
+async def test_t101_independently_started_tray_cannot_open_gate_and_is_replaced(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A genuine tray not started by this supervisor must be terminated and replaced, never admitted."""
+    from ogk_agent.modules.tray_supervisor import TraySupervisor
+    from ogk_agent.platform.windows.tray_launcher import TokenIdentity, WtsTrayLauncher
+    from ogk_agent.service import tray_wiring
+    from ogk_agent.service.gate import EnforcementGate
+
+    from apps.agent.tests.platform.test_t101_tray_launcher import EXE, Win32Fake
+
+    class SessionOneWin32(Win32Fake):
+        def __init__(self) -> None:
+            super().__init__()
+            self.identity = TokenIdentity(1, 0, 8192)
+            self.processes = {12: (1, str(EXE), True)}
+            self.creation_times = {12: 10, "process": 20, 42: 20}
+
+        def active_console_session(self) -> int:
+            return 1
+
+        def create_process(self, *args: object) -> tuple[object, object, int]:
+            process, thread, pid = super().create_process(*args)
+            self.processes[pid] = (1, str(EXE), True)
+            return process, thread, pid
+
+    api = SessionOneWin32()
+    launcher = WtsTrayLauncher(EXE, api=api, pin=api.pin)
+    monkeypatch.setattr(tray_wiring, "_tray_launcher", lambda: launcher)
+    server = FakePipeServer()
+    agent = build(server)
+    bridge = module_of(agent, TrayBridge)
+    supervisor = module_of(agent, TraySupervisor)
+    gate = EnforcementGate(FakeSessionInfo(active=1))
+    gate.attach(agent.bus)
+    await bridge.start()
+    await supervisor.start()
+    try:
+        rogue = await connect(server, pid=12, creation_time=10)
+        await until(rogue.closed.is_set)
+        assert not gate.is_open
+        assert ("terminate", 12) in api.events
+        fresh = await connect(server, pid=42, creation_time=20)
+        assert isinstance(await fresh.next_message(), ipc.StatusUpdate)
+        assert gate.is_open
+    finally:
+        await supervisor.stop()
         await bridge.stop()

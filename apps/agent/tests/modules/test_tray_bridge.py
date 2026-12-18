@@ -262,7 +262,7 @@ async def test_nt1_closed_tray_is_lost_immediately_while_locked(silent_tray: Har
     await h.bus.publish(SessionChanged("lock", CHILD))
     client.client_close()
     assert await h.event() == TrayLost()
-    assert client.closed.is_set()
+    await closed(client)
 
 
 async def test_nt1_logoff_clears_the_session_lock(silent_tray: Harness) -> None:
@@ -787,3 +787,26 @@ async def test_nt5_a_query_reply_counts_as_sent_so_a_stale_tray_is_corrected(h: 
     await h.bridge.tick()
     assert isinstance(await client.next_message(), ipc.StatusUpdate)
     assert (await client.next_message()).items[0].seconds == 1  # type: ignore[union-attr]
+
+
+async def test_t101_gate_closes_before_transport_close_finishes(h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Loss must close the NT1 gate immediately even if transport cleanup is still pending."""
+    client = await h.tray()
+    assert h.gate.is_open
+    closing = asyncio.Event()
+    allow_close = asyncio.Event()
+    real_close = client.close
+
+    async def slow_close() -> None:
+        closing.set()
+        await allow_close.wait()
+        await real_close()
+
+    monkeypatch.setattr(client, "close", slow_close)
+    try:
+        client.client_close()
+        await asyncio.wait_for(closing.wait(), _GUARD_SEC)
+        assert not h.gate.is_open
+        assert await h.event() == TrayLost()
+    finally:
+        allow_close.set()

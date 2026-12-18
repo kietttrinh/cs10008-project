@@ -42,6 +42,7 @@ _TRUSTED_OWNERS = {
 }
 _DIRECTORY = 0x10
 _REPARSE_POINT = 0x400
+_INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
 _INHERIT_ONLY = 0x08
 _ALLOW, _DENY = 0, 1
 # File writes, delete-child, generic write/all, delete, write-DACL and write-owner.
@@ -130,6 +131,8 @@ def _check_bundle[Handle](api: FileSecurityApi[Handle], exe: PureWindowsPath) ->
 def _checked_attributes[Handle](api: FileSecurityApi[Handle], path: PureWindowsPath) -> int:
     # Resolving first would hide the junction we need to reject.
     attributes = api.attributes(path)
+    if attributes < 0 or attributes == _INVALID_FILE_ATTRIBUTES:
+        raise ImageRefused("invalid_attributes")
     if attributes & _REPARSE_POINT:
         raise ImageRefused("reparse_point")
     return attributes
@@ -164,9 +167,14 @@ class Win32FileSecurity:
     """
 
     def attributes(self, path: PureWindowsPath) -> int:
-        import win32file
-
-        return int(win32file.GetFileAttributes(str(path)))
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        query = kernel.GetFileAttributesW
+        query.argtypes = (wintypes.LPCWSTR,)
+        query.restype = wintypes.DWORD
+        value = int(query(str(path)))
+        if value == _INVALID_FILE_ATTRIBUTES:
+            raise ctypes.WinError(ctypes.get_last_error() or 2)
+        return value
 
     def children(self, path: PureWindowsPath) -> list[PureWindowsPath]:
         with os.scandir(str(path)) as entries:

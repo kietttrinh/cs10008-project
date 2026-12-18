@@ -14,7 +14,8 @@ from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import PureWindowsPath
 from threading import Event, Thread
-from typing import Any, Literal, Protocol
+from time import monotonic, sleep
+from typing import Any, Protocol
 
 import structlog
 
@@ -30,6 +31,8 @@ log = structlog.get_logger()
 _PRIVILEGES = ("SeTcbPrivilege", "SeAssignPrimaryTokenPrivilege", "SeIncreaseQuotaPrivilege")
 _CREATE_UNICODE_ENVIRONMENT = 0x00000400
 _MEDIUM_INTEGRITY = 8192
+_ABANDON_WAIT_SEC = 2.0
+_ABANDON_POLL_SEC = 0.05
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,8 +60,6 @@ class TrayWin32Api(Protocol):
     def enable_privileges(self, token: Any, privileges: tuple[str, ...]) -> tuple[int, Any]: ...
 
     def restore_privileges(self, token: Any, previous: Any) -> None: ...
-
-    def process_token(self, handle: Any) -> Any: ...
 
     def system_root(self) -> str: ...
 
@@ -155,12 +156,21 @@ class WtsTrayLauncher:
             result = self._launch(session, cancelled)
             if cancelled is not None and cancelled.is_set() and result.status == "launched" and result.pid is not None:
                 # The event loop may already be closing. End the exact process from this worker.
-                self._check_process(result.pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE)
+                self._end_abandoned(result.pid)
                 result = LaunchResult("fault", "launch_cancelled")
         except Exception as error:
             output.set_exception(error)
         else:
             output.set_result(result)
+
+    def _end_abandoned(self, pid: int) -> None:
+        terminated = self._check_process(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE)
+        if terminated:
+            deadline = monotonic() + _ABANDON_WAIT_SEC
+            while monotonic() < deadline and self._check_process(pid, PROCESS_QUERY_LIMITED_INFORMATION):
+                sleep(min(_ABANDON_POLL_SEC, max(0.0, deadline - monotonic())))
+        if self._owned is not None and self._owned[0] == pid:
+            self._owned = None
 
     async def is_running(self, pid: int) -> bool:
         return await asyncio.to_thread(self._check_process, pid, PROCESS_QUERY_LIMITED_INFORMATION)
@@ -176,9 +186,8 @@ class WtsTrayLauncher:
             with ExitStack() as cleanup:
                 with _step("tray_image_check"):
                     cleanup.enter_context(self._pin(self._exe))
-                running = self._find_running(session)
-                if running is not None:
-                    return running
+                # Never adopt a pre-existing tray: replace any unowned pinned instance in the session.
+                self._terminate_unowned(session)
                 self._enable_privileges(cleanup)
                 with _step("WTSQueryUserToken"):
                     token = self._api.user_token(session)
@@ -249,57 +258,43 @@ class WtsTrayLauncher:
         cleanup.callback(self._api.close, process)
         cleanup.callback(self._api.close, thread)
         try:
-            return self._record_process(process, pid, session, "launched", "ok")
+            return self._record_process(process, pid, session)
         except _Win32Failure:
             # The original handle still identifies the exact process we just created.
             with _step("TerminateProcess"):
                 self._api.terminate(process)
             raise
 
-    def _find_running(self, session: int) -> LaunchResult | None:
+    def _terminate_unowned(self, session: int) -> None:
         with _step("EnumProcesses"):
             pids = self._api.pids()
         for pid in pids:
             if self._api.session_of_pid(pid) == session:
-                result = self._inspect_candidate(pid, session)
-                if result is not None:
-                    return result
-        return None
+                identity = self._candidate_identity(pid, session)
+                if identity is not None and identity != self._owned:
+                    self._check_identity(identity, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE)
 
-    def _inspect_candidate(self, pid: int, session: int) -> LaunchResult | None:
+    def _candidate_identity(self, pid: int, session: int) -> tuple[int, int, int] | None:
         try:
             with _step("OpenProcess"):
                 handle = self._api.open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)
         except _Win32Failure:
             return None
         try:
-            try:
-                if self._api.session_of_pid(pid) != session or not self._matches_image(handle):
-                    return None
-            except _Win32Failure:
+            if self._api.session_of_pid(pid) != session or not self._matches_image(handle):
                 return None
-            with _step("OpenProcessToken"):
-                token = self._api.process_token(handle)
-            try:
-                with _step("GetTokenInformation"):
-                    refusal = _token_refusal(self._api.token_identity(token), session)
-                if refusal is not None:
-                    return self._refuse(refusal)
-                if self._api.active_console_session() != session:
-                    return LaunchResult("fault", "console_changed")
-                return self._record_process(handle, pid, session, "already_running", "running")
-            finally:
-                self._api.close(token)
+            with _step("GetProcessTimes"):
+                return (pid, session, self._api.creation_time(handle))
+        except _Win32Failure:
+            return None
         finally:
             self._api.close(handle)
 
-    def _record_process(
-        self, handle: Any, pid: int, session: int, status: Literal["launched", "already_running"], code: str
-    ) -> LaunchResult:
+    def _record_process(self, handle: Any, pid: int, session: int) -> LaunchResult:
         with _step("GetProcessTimes"):
             created = self._api.creation_time(handle)
         self._owned = (pid, session, created)
-        return LaunchResult(status, code, pid, created)
+        return LaunchResult("launched", "ok", pid, created)
 
     def _matches_image(self, handle: Any) -> bool:
         with _step("QueryFullProcessImageNameW"):
@@ -312,13 +307,17 @@ class WtsTrayLauncher:
         owned = self._owned
         if owned is None or owned[0] != pid:
             return False
+        return self._check_identity(owned, access)
+
+    def _check_identity(self, expected: tuple[int, int, int], access: int) -> bool:
+        pid = expected[0]
         try:
             with _step("OpenProcess"):
                 handle = self._api.open_process(pid, access)
             try:
                 with _step("GetProcessTimes"):
                     created = self._api.creation_time(handle)
-                if (pid, self._api.session_of_pid(pid), created) != owned or not self._matches_image(handle):
+                if (pid, self._api.session_of_pid(pid), created) != expected or not self._matches_image(handle):
                     return False
                 if access & PROCESS_TERMINATE:
                     with _step("TerminateProcess"):
@@ -445,12 +444,6 @@ class Win32TrayApi(Win32ProcessImage):
         # Read last error immediately, including on TRUE (ERROR_NOT_ALL_ASSIGNED).
         number = ctypes.get_last_error()
         return number if success else number or 1314
-
-    def process_token(self, handle: Any) -> Any:
-        import win32con
-        import win32security
-
-        return win32security.OpenProcessToken(handle, win32con.TOKEN_QUERY)
 
     def system_root(self) -> str:
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)

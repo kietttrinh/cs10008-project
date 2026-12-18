@@ -67,11 +67,6 @@ class Win32Fake:
         assert token in self.handles
         self.step("restore", token, previous)
 
-    def process_token(self, handle: object) -> object:
-        assert handle in self.handles
-        self.handles.add("candidate")
-        return "candidate"
-
     def creation_time(self, handle: int) -> int:
         assert handle in self.handles
         return self.creation_times.get(handle, 10)
@@ -199,17 +194,18 @@ async def test_t101_closes_handles_and_classifies_each_failure_step(step: str, n
         assert not any(event[0] == "user_token" for event in api.events)
 
 
-async def test_t101_lookalike_does_not_count_and_termination_rechecks_image() -> None:
+async def test_t101_lookalike_does_not_count_and_unowned_genuine_is_replaced() -> None:
     api = Win32Fake()
     api.processes = {10: (7, r"C:\Elsewhere\ogk-tray.exe", True), 11: (8, str(EXE), True)}
     launcher = WtsTrayLauncher(EXE, api=api, pin=api.pin)
     assert (await launcher.launch_in_session(7)).status == "launched"
     api.processes[12] = (7, str(EXE).lower(), True)
-    assert await launcher.launch_in_session(7) == LaunchResult("already_running", "running", 12, 10)
+    api.processes[42] = (7, str(EXE), True)
+    assert await launcher.launch_in_session(7) == LaunchResult("launched", "ok", 42, 10)
     assert ("open_process", 12, 0x1000) in api.events
     await launcher.terminate(10)
-    await launcher.terminate(12)
-    assert [event for event in api.events if event[0] == "terminate"] == [("terminate", 12)]
+    await launcher.terminate(42)
+    assert [event for event in api.events if event[0] == "terminate"] == [("terminate", 12), ("terminate", 42)]
     assert not api.handles
 
 
@@ -259,41 +255,19 @@ async def test_t101_scrubs_user_environment_before_launch() -> None:
     assert not {"pYtHoNpAtH", "_PyI_APPLICATION_HOME_DIR", "_MeIpAsS2", "Path"} & env.keys()
 
 
-async def test_t101_adoption_requires_pinned_bundle() -> None:
-    api = Win32Fake()
-    api.processes[12] = (7, str(EXE), True)
-    api.failure = ("pin", 5)
-    assert (await WtsTrayLauncher(EXE, api=api, pin=api.pin).launch_in_session(7)).status == "fault"
-
-
-@pytest.mark.parametrize(
-    ("identity", "code"),
-    [
-        (TokenIdentity(7, 1, 8192), "token_elevated"),
-        (TokenIdentity(8, 0, 8192), "token_session"),
-        (TokenIdentity(7, 0, 12288), "token_integrity"),
-    ],
-)
-async def test_t101_adoption_checks_process_token(identity: TokenIdentity, code: str) -> None:
-    api = Win32Fake()
-    api.processes[12] = (7, str(EXE), True)
-    api.identity = identity
-    assert await WtsTrayLauncher(EXE, api=api, pin=api.pin).launch_in_session(7) == LaunchResult("fault", code)
-    assert not api.handles and not api.launch_args
-
-
 @pytest.mark.parametrize("changed", ["creation_time", "session"])
 async def test_t101_reused_pid_cannot_be_watched_or_terminated(changed: str) -> None:
     api = Win32Fake()
-    api.processes[12] = (7, str(EXE), True)
     launcher = WtsTrayLauncher(EXE, api=api, pin=api.pin)
-    assert (await launcher.launch_in_session(7)).status == "already_running"
+    result = await launcher.launch_in_session(7)
+    assert result == LaunchResult("launched", "ok", 42, 10)
+    api.processes[42] = (7, str(EXE), True)
     if changed == "creation_time":
-        api.creation_times[12] = 100
+        api.creation_times[42] = 100
     else:
-        api.processes[12] = (8, str(EXE), True)
-    assert not await launcher.is_running(12)
-    await launcher.terminate(12)
+        api.processes[42] = (8, str(EXE), True)
+    assert not await launcher.is_running(42)
+    await launcher.terminate(42)
     assert not any(event[0] == "terminate" for event in api.events)
 
 
@@ -353,21 +327,32 @@ async def test_t101_native_launch_worker_can_be_abandoned_at_shutdown() -> None:
     assert api.worker_is_daemon
 
 
-async def test_t101_adoption_rechecks_console_after_reading_candidate_token() -> None:
-    class MovingConsole(Win32Fake):
+async def test_t101_cancelled_late_launch_waits_for_exit_and_clears_owned(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ogk_agent.platform.windows import tray_launcher
+
+    cancelled = threading.Event()
+    monkeypatch.setattr(tray_launcher, "_ABANDON_POLL_SEC", 0.0, raising=False)
+
+    class LateCancel(Win32Fake):
         def __init__(self) -> None:
             super().__init__()
-            self.console = 7
+            self.alive_checks = 0
 
-        def active_console_session(self) -> int:
-            return self.console
+        def create_process(self, *args: object) -> tuple[object, object, int]:
+            process, thread, pid = super().create_process(*args)
+            self.processes[pid] = (7, str(EXE), True)
+            cancelled.set()
+            return process, thread, pid
 
-        def token_identity(self, token: object) -> TokenIdentity:
-            self.console = 8
-            return super().token_identity(token)
+        def alive(self, handle: int) -> bool:
+            self.alive_checks += 1
+            return self.alive_checks < 3
 
-    api = MovingConsole()
-    api.processes[12] = (7, str(EXE), True)
-    result = await WtsTrayLauncher(EXE, api=api, pin=api.pin).launch_in_session(7)
-    assert result == LaunchResult("fault", "console_changed")
+    api = LateCancel()
+    launcher = WtsTrayLauncher(EXE, api=api, pin=api.pin)
+    result = await launcher.launch_in_session(7, cancelled=cancelled)
+    assert result == LaunchResult("fault", "launch_cancelled")
+    assert ("terminate", 42) in api.events
+    assert api.alive_checks == 3
+    assert launcher._owned is None
     assert not api.handles

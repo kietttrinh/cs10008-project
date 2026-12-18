@@ -50,16 +50,13 @@ def build_tray_modules(
     """
     supervisor = TraySupervisor(bus, ctx, launcher=_tray_launcher(), sessions=sessions)
     presenter = PipeLockPresenter()
-    coordinator: LockCoordinator | None = None
-    if lock_mode == "overlay":
-        coordinator = LockCoordinator(
-            bus,
-            ctx,
-            presenter=presenter,
-            request_tray=supervisor.request_recovery,
-            gate=gate,
-            session_info=sessions,
+    coordinator = (
+        LockCoordinator(
+            bus, ctx, presenter=presenter, request_tray=supervisor.request_recovery, gate=gate, session_info=sessions
         )
+        if lock_mode == "overlay"
+        else None
+    )
     bridge = TrayBridge(
         bus,
         ctx,
@@ -70,6 +67,7 @@ def build_tray_modules(
         send_lock_now=lock_mode == "windows",
         timings=BridgeTimings(hello_sec=10),
         admit_hello=supervisor.admit_hello,
+        commit_hello=supervisor.commit_hello,
     )
     if coordinator is None:
         return [bridge, supervisor]
