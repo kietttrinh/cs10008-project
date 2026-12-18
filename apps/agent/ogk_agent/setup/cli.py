@@ -21,6 +21,7 @@ import structlog
 from ogk_agent.modules.dns_config import BACKUP_FILENAME, DnsBackup
 from ogk_agent.platform.ports import DohBlocker, SecretStore, SystemDnsConfigurator
 from ogk_agent.platform.setup_ports import SetupHost
+from ogk_agent.service.logging_setup import drop_private_keys
 from ogk_agent.service.paths import resolve_service_data_dir
 from ogk_agent.setup.apply import run_apply
 from ogk_agent.setup.preflight import run_preflight
@@ -75,8 +76,19 @@ def _reconfigure_utf8_streams() -> None:
 
 
 def _configure_stderr_logging() -> None:
-    """Route structlog to stderr so only bilingual catalog lines and RESULT reach stdout."""
+    """Route structlog to stderr so only bilingual catalog lines and RESULT reach stdout.
+
+    The processor chain is set in full, never inherited: a chain left by the service's stdlib setup would pass
+    `extra=` to `PrintLogger` and crash the step, and the privacy filter must run here as it does in the service
+    (no path or user name in a log line).
+    """
     structlog.configure(
+        processors=[
+            structlog.processors.add_log_level,
+            structlog.processors.TimeStamper(fmt="iso", utc=True),
+            drop_private_keys,
+            structlog.processors.KeyValueRenderer(key_order=["timestamp", "level", "event"], drop_missing=True),
+        ],
         wrapper_class=structlog.make_filtering_bound_logger(logging.INFO),
         logger_factory=lambda *_args: structlog.PrintLogger(file=sys.stderr),
         cache_logger_on_first_use=False,

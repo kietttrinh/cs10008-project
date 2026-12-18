@@ -344,3 +344,20 @@ def test_t060_bundle_ignores_a_ca_that_is_a_symlink(tmp_path: Path) -> None:
     with pytest.raises(BundleError) as exc:
         _resolve_ca_file(bundle, "ca.pem", PurePosixPath)
     assert exc.value.code == "bundle_missing_ca"
+
+
+def test_t060_bundle_refuses_a_ca_name_that_escapes_the_bundle(tmp_path: Path) -> None:
+    """On Windows, `bundle / "C:\\\\x\\\\y.pem"` drops `bundle`: a name that is a whole path must never be joined."""
+    outside = tmp_path / "host-secret.pem"
+    outside.write_text("not a CA", encoding="utf-8")
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+
+    class WholePathName(PurePosixPath):
+        @property
+        def name(self) -> str:  # what PurePosixPath gives for a Windows path: the whole string
+            return str(outside)
+
+    with pytest.raises(BundleError) as exc:
+        _resolve_ca_file(bundle, "ignored", WholePathName)
+    assert exc.value.code == "bundle_missing_ca"

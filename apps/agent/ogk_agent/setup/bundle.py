@@ -126,7 +126,11 @@ def _resolve_ca_file(bundle_dir: Path, ca_file_value: str | None, flavour: type[
         return None
     for name in (flavour(ca_file_value).name, "ca.pem"):
         candidate = bundle_dir / name
-        if name and not candidate.is_symlink() and candidate.is_file():
+        # A name that is itself a path (for example a Windows path read with POSIX rules) would replace or leave
+        # `bundle_dir` when joined, so the file must sit directly in the bundle.
+        if not name or candidate.parent != bundle_dir:
+            continue
+        if not candidate.is_symlink() and candidate.is_file():
             return candidate
     raise BundleError("bundle_missing_ca")
 

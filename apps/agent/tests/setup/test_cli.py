@@ -8,6 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+import structlog
 from ogk_agent.platform.fake.dns_config import FakeDnsConfigurator
 from ogk_agent.platform.fake.firewall import FakeDohBlocker
 from ogk_agent.platform.fake.secrets import FakeSecretStore
@@ -213,3 +214,36 @@ def test_t060_cli_structlog_writes_to_stderr_not_stdout(tmp_path: Path, capsys: 
     assert out_lines[-1] == "RESULT ok"
     assert "setup_preflight_ok" not in captured.out
     assert "setup_preflight_ok" in captured.err
+
+
+def test_t060_cli_logging_does_not_depend_on_an_earlier_structlog_configuration(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The setup CLI must set its own processor chain: a chain left by the service's stdlib setup adds `extra`."""
+    structlog.configure(
+        processors=[structlog.stdlib.add_log_level, structlog.stdlib.ProcessorFormatter.wrap_for_formatter],
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        wrapper_class=structlog.stdlib.BoundLogger,
+    )
+    code = run_setup_cli(
+        ["preflight", "--child", "kid"],
+        platform="win32",
+        host=FakeSetupHost(elevated=True, accounts={"kid": "standard"}),
+        dns_configurator=FakeDnsConfigurator(),
+        install_dir=tmp_path / "pf",
+        data_dir=tmp_path / "pd",
+    )
+    assert code == 0
+    assert "setup_preflight_ok" in capsys.readouterr().err
+
+
+def test_t060_cli_logging_keeps_only_allowed_keys(capsys: pytest.CaptureFixture[str]) -> None:
+    """Setup logs go through the same privacy filter as the service: a path or user name never reaches stderr."""
+    from ogk_agent.setup.cli import _configure_stderr_logging
+
+    _configure_stderr_logging()
+    structlog.get_logger().info("setup_probe", code="ok", path="C:\\Users\\kid\\secret")
+    err = capsys.readouterr().err
+    assert "setup_probe" in err
+    assert "code" in err
+    assert "secret" not in err
