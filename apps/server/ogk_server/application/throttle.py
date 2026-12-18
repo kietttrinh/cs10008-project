@@ -4,7 +4,8 @@ A real account locks for 15 minutes after 5 wrong passwords (stored in ``parent`
 with no account never locked, an attacker could tell "registered" from "not registered" by
 sending 6 attempts. This throttle gives unknown emails (and accounts that may not log in) the same
 behaviour, in RAM, keyed by ``email_hash``. Bounded like ``TokenBucketLimiter``: a flood of
-distinct emails evicts the oldest entries. Monotonic time; resets on restart (spec T-050 R4).
+distinct emails evicts the oldest entries, unlocked ones first (a locked entry goes only when
+every entry is locked). Monotonic time; resets on restart (spec T-050 R4).
 
 Owner: SV-Server · Task: T-050
 """
@@ -45,13 +46,24 @@ class UnknownAccountThrottle:
             return 0
         return max(1, math.ceil(left))
 
-    def record_failure(self, key: str) -> None:
-        """Count one failure; the ``max_failures``-th locks the key, like ``ParentRepo.record_failure``."""
-        self.locked_for(key)  # drops an expired lock first
+    def record_failure(self, key: str) -> int:
+        """Count one failure; the ``max_failures``-th locks the key, like ``ParentRepo.record_failure``.
+
+        Returns the seconds left if the key is locked (this failure included), else 0. A failure
+        during a lock changes nothing, so a burst can neither count on nor extend the lock.
+        """
+        if wait := self.locked_for(key):  # also drops an expired lock first
+            return wait
         entry = self._entries.pop(key, None) or _Entry(0, 0)
         entry.failures += 1
         if entry.failures >= self._max_failures:
             entry.failures, entry.locked_until = 0, self._clock.monotonic() + self._lock_sec
         self._entries[key] = entry  # most recently used last
+        self._evict_if_full()
+        return self.locked_for(key)
+
+    def _evict_if_full(self) -> None:
+        """Oldest unlocked entries go first: a flood of one-shot emails must not flush a lock."""
         while len(self._entries) > self._max_keys:
-            del self._entries[next(iter(self._entries))]
+            victim = next((k for k, e in self._entries.items() if e.locked_until == 0), None)
+            del self._entries[victim if victim is not None else next(iter(self._entries))]

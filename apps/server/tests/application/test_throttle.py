@@ -60,3 +60,31 @@ def test_memory_is_bounded(clock: FixedClock) -> None:
     for key in "abcde":
         throttle.record_failure(key)
     assert len(throttle) == 3
+
+
+def test_record_failure_returns_the_wait_once_locked(throttle: UnknownAccountThrottle) -> None:
+    """Like ``ParentRepo.record_failure``: the failure that sets the lock already reports it (login → 423)."""
+    assert [throttle.record_failure("h") for _ in range(5)] == [0, 0, 0, 0, 900]
+
+
+def test_failures_during_the_lock_neither_count_nor_extend_it(
+    throttle: UnknownAccountThrottle, clock: FixedClock
+) -> None:
+    for _ in range(5):
+        throttle.record_failure("h")
+    clock.advance(timedelta(minutes=1))
+    assert [throttle.record_failure("h") for _ in range(6)] == [840] * 6
+    clock.advance(timedelta(minutes=14))
+    assert throttle.locked_for("h") == 0
+
+
+def test_f5_a_key_flood_cannot_evict_a_locked_email(clock: FixedClock) -> None:
+    """Security review L2: a real account's lock is in the DB, so an unknown email's lock must not be
+    flushed out by one-shot failures for random emails (else 401 vs 423 would tell them apart)."""
+    throttle = UnknownAccountThrottle(clock, max_failures=5, lock_sec=900, max_keys=3)
+    for _ in range(5):
+        throttle.record_failure("target")
+    for i in range(50):
+        throttle.record_failure(f"random-{i}")
+    assert throttle.locked_for("target") == 900
+    assert len(throttle) == 3
