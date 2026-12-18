@@ -20,6 +20,7 @@ PRIVACY = Path(__file__).resolve().parents[4] / "PRIVACY.md"
 PRIVACY_SHA256 = {
     "2026-12-17": "a0a6e7ef1f82531edef7929e9e370e0467fee1f87266b38fdadd2588fd52d124",  # pragma: allowlist secret
     "2026-12-18": "c7cbefd6fb8c6b435d5a94c876d4c2b9deb1e2cfcb28409969c35df1a741bb80",  # pragma: allowlist secret
+    "2026-12-18-t049": "32d1d0322030a7288ad2243a7792c5d7ae6137ccfa34d7e83d0fe654f18e6bf4",  # pragma: allowlist secret
 }
 
 
