@@ -140,12 +140,13 @@ def test_t060_iss_uses_only_messages_it_defines_or_the_generated_file_defines(tm
 
 
 def test_t060_iss_wizard_strings_come_from_the_catalogs(tmp_path: Path) -> None:
-    """Every `Ui*` text is rendered from the VI/EN catalogs; only the silent-install refusal stays inline."""
+    """Every `Ui*` text is rendered from the VI/EN catalogs; none is defined inline in the script."""
     used_ui = {name for name in re.findall(r"CustomMessage\('(\w+)'\)", TEXT) if name.startswith("Ui")}
     own, generated = _own_and_generated_messages(tmp_path)
 
-    assert own == {"UiSilentRefused"}  # needed before messages.iss exists, so it is the one inline text
-    assert used_ui - {"UiSilentRefused"} <= generated
+    assert not {name for name in own if name.startswith("Ui")}  # `messages.iss` is included before any code runs
+    assert "UiSilentRefused" in used_ui  # still shown by InitializeSetup
+    assert used_ui <= generated
 
 
 def test_t060_iss_includes_the_generated_messages() -> None:
@@ -240,3 +241,42 @@ def test_t060_iss_remove_passes_the_verify_host() -> None:
     assert re.search(r'^\s*#define VerifyHost "example\.com"', TEXT, re.M)
     body = _body("CurUninstallStepChanged")
     assert '--verify-host "{#VerifyHost}"' in body
+
+
+# --- review round 2: optional bundle folder, capture error, trailing slashes -----------------------------------
+
+
+def test_t060_iss_bundle_folder_is_free_text_with_a_browse_button() -> None:
+    """A folder-picker page validates its edit before NextButtonClick, so a blank folder would be refused."""
+    code = "\n".join(_code_lines())
+    assert "CreateInputDirPage" not in code
+    assert "TInputDirWizardPage" not in code
+    init = _body("InitializeWizard")
+    assert "CreateInputQueryPage(ChildPage.ID" in init  # the bundle page is a plain text page
+    assert "BundlePage: TInputQueryWizardPage" in code
+    assert "TNewButton.Create" in init
+    assert "OnClick" in init
+    assert "BrowseForFolder" in _body("BrowseForBundle")
+
+
+def test_t060_iss_bundle_folder_may_be_empty_but_must_exist_when_given() -> None:
+    body = _body("NextButtonClick")
+    bundle = body[body.index("BundlePage.ID") :]
+    assert "<> ''" in bundle  # the empty value is allowed
+    assert "DirExists(Bundle)" in bundle
+    assert "UiBundleMissing" in bundle
+
+
+def test_t060_iss_capture_error_is_a_failed_capture() -> None:
+    """A step that printed `RESULT ok` but whose capture reported an error must not count as done."""
+    body = _body("RunSetupStep")
+    assert "Output.Error" in body
+    assert body.index("Output.Error") < body.index("ReadStepOutput")
+    assert body.index("Output.Error") < body.index("STEP_NOT_RUN")
+
+
+def test_t060_iss_trim_slash_strips_every_trailing_backslash() -> None:
+    body = _body("TrimSlash")
+    assert "RemoveBackslash" not in body  # it removes only one
+    assert re.search(r"\bwhile\b", body)
+    assert "'\\'" in body

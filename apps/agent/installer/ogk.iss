@@ -85,10 +85,9 @@ Type: filesandordirs; Name: "{app}"
 [CustomMessages]
 ; Every wizard text (the `Ui*` names: page titles, labels, refusals, the failure texts) comes from the VI and EN
 ; catalogs: `setup texts` writes them into the generated messages.iss below, so a wording change is made once, in
-; the catalogs.  The only text kept here is the bilingual silent-install refusal: it has to exist before
-; messages.iss is generated (it is the first text InitializeSetup can show), so it is written by hand.  Inno's own
-; wizard chrome (Next, Cancel, ...) comes from Default.isl.
-UiSilentRefused=OGK cần sự đồng ý của phụ huynh trong chính lần cài này, nên không thể cài ở chế độ im lặng. / OGK needs the guardian's consent during this very run, so a silent install is not possible.
+; the catalogs.  That includes the silent-install refusal: the include is compiled in before any Pascal code, such
+; as InitializeSetup, can run.  No text is written by hand here.  Inno's own wizard chrome (Next, Cancel, the
+; Browse button, ...) comes from Default.isl.
 
 ; The texts generated from the catalogs at build time (consent accept line, done texts, service name, every Ui*
 ; wizard text).  Without this line CustomMessage('OgkConsentAccept') would fail on the first page.
@@ -111,7 +110,7 @@ const
 
 var
   ChildPage: TInputQueryWizardPage;  // asks for the child's Windows account name
-  BundlePage: TInputDirWizardPage;   // asks for the optional provisioning folder
+  BundlePage: TInputQueryWizardPage; // asks for the optional provisioning folder (free text, may stay empty)
   IsUpgradeRun: Boolean;             // True when OGK was already installed when this run started
   StageExe: String;                  // the staged ogk-service.exe used for the preflight
   ApplyFailed: Boolean;              // True when `setup apply` failed, so the last page must not say "done"
@@ -119,10 +118,13 @@ var
 
 // --- small helpers -----------------------------------------------------------------------------------------
 
-// Remove a trailing backslash so a quoted path never ends in \" (which would swallow the closing quote).
+// Remove EVERY trailing backslash so a quoted path never ends in \" (which would swallow the closing quote).
+// RemoveBackslash takes off only one, so "C:\bundle\\" would still end in a backslash.
 function TrimSlash(const Path: String): String;
 begin
-  Result := RemoveBackslash(Trim(Path));
+  Result := Trim(Path);
+  while (Result <> '') and (Result[Length(Result)] = '\') do
+    Delete(Result, Length(Result), 1);
 end;
 
 // True when Text contains any character of Bad.  Used to reject names that could break a command line.
@@ -205,6 +207,10 @@ begin
   except
     Launched := False;  // a missing exe or a capture failure may raise instead of returning False
   end;
+  // Output.Error is the capture's own error code.  A step that printed "RESULT ok" but whose capture failed
+  // cannot be trusted (its output may be cut), so it takes the same path as a step that could not be started.
+  if Launched and (Output.Error <> 0) then
+    Launched := False;
   if not Launched then
   begin
     StepText := CustomMessage('UiStepNotRun');
@@ -253,8 +259,20 @@ begin
   end;
 end;
 
+// The "Browse..." button of the provisioning page: pick a folder and put it into the text box.
+procedure BrowseForBundle(Sender: TObject);
+var
+  Folder: String;
+begin
+  Folder := TrimSlash(BundlePage.Values[0]);
+  if BrowseForFolder(CustomMessage('UiBundleLabel'), Folder, False) then
+    BundlePage.Values[0] := TrimSlash(Folder);
+end;
+
 // Build our two pages and name the consent radio buttons.  Nothing is changed on the PC here.
 procedure InitializeWizard;
+var
+  BrowseButton: TNewButton;
 begin
   // The license page is the consent page; its two radio buttons say what the parent agrees to.
   WizardForm.LicenseAcceptedRadio.Caption := CustomMessage('OgkConsentAccept');
@@ -264,10 +282,20 @@ begin
   ChildPage := CreateInputQueryPage(wpLicense, CustomMessage('UiChildTitle'), CustomMessage('UiChildDescription'), '');
   ChildPage.Add(CustomMessage('UiChildLabel'), False);
 
-  // Page 2: an optional folder made by the provisioning tool (config, keys, CA file, refresh token).
-  BundlePage := CreateInputDirPage(ChildPage.ID, CustomMessage('UiBundleTitle'), CustomMessage('UiBundleDescription'),
-    '', False, '');
-  BundlePage.Add(CustomMessage('UiBundleLabel'));
+  // Page 2: an optional folder made by the provisioning tool (config, keys, CA file, refresh token).  It is a plain
+  // text page, not Inno's folder-picker page: that one rejects an empty value before NextButtonClick runs, so the
+  // folder could not really be optional (an upgrade needs none).  NextButtonClick checks it instead.
+  BundlePage := CreateInputQueryPage(ChildPage.ID, CustomMessage('UiBundleTitle'), CustomMessage('UiBundleDescription'),
+    '');
+  BundlePage.Add(CustomMessage('UiBundleLabel'), False);
+  BrowseButton := TNewButton.Create(WizardForm);
+  BrowseButton.Parent := BundlePage.Surface;
+  BrowseButton.Caption := SetupMessage(msgButtonWizardBrowse);
+  BrowseButton.Left := BundlePage.Edits[0].Left;
+  BrowseButton.Top := BundlePage.Edits[0].Top + BundlePage.Edits[0].Height + ScaleY(8);
+  BrowseButton.Width := WizardForm.NextButton.Width;
+  BrowseButton.Height := WizardForm.NextButton.Height;
+  BrowseButton.OnClick := @BrowseForBundle;
 end;
 
 // Check what the parent typed before letting the wizard move on.

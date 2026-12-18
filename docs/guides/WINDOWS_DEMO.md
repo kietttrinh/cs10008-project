@@ -20,7 +20,7 @@ Rules for every run:
 - **Parent isolation (T-101 O2).** The parent's own Administrator session is also a console session, so OGK enforces its rules on it if the parent stays signed in while the child's rows run. **The parent logs out before the child's rows** and only signs in again to read results or to run an Administrator command.
 - Run elevated commands in an elevated PowerShell window of the parent account. The child's rows run in the child's own session.
 - The tray (SV-UI) and its launcher (T-101) are separate tasks. Until PR #95 (the live tray bridge) and T-101 are merged, the F1/F2/S10 rows cannot pass and are marked **open**. This is a recorded limit, not a hidden failure.
-- Python tools run on the dev machine against the Target VM's address, or on the Lab VM. The Target VM has no Python.
+- Python tools run on the dev machine (against the lab server) or on the Lab VM. The Target VM has no Python. The DNS suite (A07) must run on the Lab VM, against loopback.
 
 ## 2. Build, install and first checks
 
@@ -40,7 +40,7 @@ Run these in order. The lab server holds the **only** policy signing key that th
 Use `<work>` for a scratch folder on the dev machine (for example `$env:TEMP\ogk-lab`) and `<dev-address>` for the address the Target VM reaches the dev machine on.
 
 1. Make the development CA, the server certificate and the pin: `uv run python apps/agent/devkit/make_dev_ca.py --out <work>\ca --host <dev-address>`. It writes `ca.pem`, `server.pem`, `server.key` and `pin.txt`.
-2. Make the provisioning folder and register the device: `uv run python apps/agent/devkit/provision.py --data-dir <work>\bundle --state <work>\state.json --server-url https://<dev-address>:8443 --ca-file <work>\ca\ca.pem --pin-file <work>\ca\pin.txt --child-id 00000000-0000-4000-8000-0000000000c1`. The fixed child id is the one `sign_policy.py` uses by default, so a policy it builds fits this device. Run `provision.py` on a non-Windows dev machine, or accept that on Windows it seals the refresh token with DPAPI for the **dev machine**, which the Target VM cannot read.
+2. Make the provisioning folder and register the device: `uv run python apps/agent/devkit/provision.py --data-dir <work>\bundle --state <work>\state.json --server-url https://<dev-address>:8443 --ca-file <work>\ca\ca.pem --pin-file <work>\ca\pin.txt --child-id 00000000-0000-4000-8000-0000000000c1 --for-installer`. The fixed child id is the one `sign_policy.py` uses by default, so a policy it builds fits this device. `--for-installer` writes the refresh token as a plain `secrets\refresh_token` file **whatever the OS** (without it, a Windows dev machine would seal the token with DPAPI for the dev machine, which the Target VM cannot read). The folder therefore holds a **plaintext token**: handle it as in step 6.
 3. **Copy the CA into the provisioning folder:** `Copy-Item <work>\ca\ca.pem <work>\bundle\ca.pem`. `config.toml` names the CA by the dev machine's path, which does not exist on the Target VM; the wizard takes the CA from the folder (it looks for a file with that name, then `ca.pem`).
 4. Start the lab server with the same state file, and note the admin token it prints: `uv run python apps/agent/devkit/dev_server.py --host <dev-address> --port 8443 --cert <work>\ca\server.pem --key <work>\ca\server.key --state <work>\state.json`. Leave it running. Set `$env:OGK_DEV_TOKEN` to the printed token in a second window.
 5. Publish the first policy through the server, so that it is signed with the server's key: build a policy body in a **separate** folder (`sign_policy.py` also writes its own `keys.json` there, which is never used), then post the body to the server.
@@ -52,15 +52,23 @@ Use `<work>` for a scratch folder on the dev machine (for example `$env:TEMP\ogk
    ```
 
    Expected: the server answers with the signed envelope (`"kid"`, `"sig"`). A later policy needs a higher `--version`; the server answers 409 `policy_version_must_increase` otherwise.
-6. Copy `<work>\bundle` to the Target VM. Its refresh token is sealed with DPAPI **on the Target VM** during the install, so a copy of the sealed result cannot be read on another PC. The agent fetches the policy from the lab server after the install (the sync takes at most 60 s; row V04 watches for it).
+6. Move `<work>\bundle` to the Target VM, into an **administrator-only staging folder**, never a shared folder. On the Target VM, as the parent in an elevated PowerShell window, create the folder and lock it before the copy:
+
+   ```powershell
+   New-Item -ItemType Directory C:\OGK-stage | Out-Null
+   icacls C:\OGK-stage /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+   ```
+
+   Then copy the folder in (so it ends up as `C:\OGK-stage\bundle`). The wizard seals the refresh token with DPAPI **on the Target VM** during the install, so the copy under `ProgramData\OGK\secrets` cannot be read on another PC. **Delete the transferred bundle right after a successful install** (section 2.3 step 4, row V15): it still holds the plaintext token. The agent fetches the policy from the lab server after the install (the sync takes at most 60 s; row V04 watches for it).
 
 ### 2.3 Install (Target VM, parent account)
 
 Run `OGK-Setup.exe` (accept the administrator prompt). Walk the pages and record what you see:
 
 1. The consent page shows Vietnamese then English and the accept option "I am the parent or legal guardian of this child and I agree". Its text also tells the parent that **enforcement is suspended while the tray is absent** (NT1: no tray, no enforcement), which is the behaviour rows A13 and the no-tray rows check. Choose "I do not agree" and cancel once: nothing is changed (row **V02**).
-2. Run the setup again, accept, enter the child's Windows account name, choose the provisioning folder.
+2. Run the setup again, accept, enter the child's Windows account name, choose the provisioning folder `C:\OGK-stage\bundle` (type it or use the Browse button; the box may be left empty, for example on an upgrade).
 3. Wait for the finish page. Run the first-install checks of rows **V01**, **V03**, **V04**.
+4. **Delete the staged bundle** (it holds the plaintext token), then check row **V15**: `Remove-Item -Recurse -Force C:\OGK-stage`. Do this only after the install succeeded; if it failed, keep the folder for the retry and delete it as soon as a retry succeeds.
 
 ## 3. The acceptance rows
 
@@ -84,6 +92,7 @@ Run `OGK-Setup.exe` (accept the administrator prompt). Walk the pages and record
 | V12 | Declined upgrade | Target VM (parent) | V01 done | Note the service PID, adapter DNS and a hash of `ogk-service.exe`; run the wizard again and decline the consent | Service PID, adapter DNS and file hashes before = after | |
 | V13 | Upgrade keeps state | Target VM (parent) | V01 done; a newer build of the installer | Note device id, policy version, seen-command list and `dns_backup.json`; run the newer wizard to the end | They are byte-identical before and after; the service is `RUNNING` | |
 | V14 | Failed upgrade copy (known limit) | Target VM (parent) | V01 done | Lock one installed file (open it in an editor that locks it), run the upgrade | The wizard reports the failure; the service stays stopped and DNS fails closed until the setup is run again or `ogk-service.exe dns-restore` is run. Record the observation | |
+| V15 | Provisioning bundle deleted | Target VM (parent) | V01 done; step 4 of 2.3 done | `Test-Path C:\OGK-stage`; also look in every other place the bundle was copied or downloaded to (for example the Downloads folder, a transfer share, the dev machine's `<work>\bundle` for lab hygiene) | `False` for the staging folder; no copy of the bundle (it holds a plaintext `refresh_token`) remains on the Target VM | |
 
 ### 3.2 Recovery, resources and cleanup rows
 
@@ -94,7 +103,7 @@ Run `OGK-Setup.exe` (accept the administrator prompt). Walk the pages and record
 | V22 | Resources, 10 minutes idle (G5) | Target VM (parent) | V01 done; child idle | `Get-Counter '\Process(ogk-service)\% Processor Time' -SampleInterval 5 -MaxSamples 120`; Task Manager, Details, working set of `ogk-service` and `ogk-tray` | CPU below 1 %; RAM below 60 MB (service) and 80 MB (tray) | |
 | V23a | Disconnected adapter (cable unplugged) | Target VM (parent) | V01 done; a second adapter whose cable or virtual link can be unplugged | Unplug the second adapter, then uninstall (section 5); plug it back | The adapter is restored while unplugged; after plugging it back it is not on loopback and has its original DNS | |
 | V23b | Disabled or renamed adapter | Target VM (parent) | V01 done; a second adapter | Disable one adapter in Network Connections (it may vanish from the DNS cmdlets) and rename another; start the uninstall | The restore matches the renamed adapter by GUID. A backup entry that matches no adapter (the disabled one) is reported and the uninstall **stops before deleting anything**; re-enable the adapter, run the uninstall again, and it succeeds with none on loopback | |
-| V24 | Foreign names untouched | Target VM (parent) | V01 done; lab step 4 applied | Create a foreign firewall rule named `OGK VPN`; change one browser policy value OGK wrote (for example `DnsOverHttpsMode` for Edge); uninstall | Both are left; the changed policy is reported | |
+| V24 | Foreign names untouched | Target VM (parent) | V01 done; lab step 4 applied | Create two foreign firewall rules: `New-NetFirewallRule -DisplayName "OGK VPN" -Direction Outbound -Action Allow` (ungrouped, name outside the `OGK block ` prefix) and `New-NetFirewallRule -DisplayName "OGK block VPN" -Group "Other Vendor VPN" -Direction Outbound -Action Allow` (another product's group, a look-alike name); change one browser policy value OGK wrote (for example `DnsOverHttpsMode` for Edge); uninstall | Both rules are left (the grouped look-alike is not owned: OGK owns only an `OGK-hard-*` group or an **ungrouped** rule named `OGK block ...`); the changed policy is reported | |
 | V25 | Uninstall stops when a restore fails | Target VM (parent) | V01 done | `sc.exe stop OGKService`; save a copy of `C:\ProgramData\OGK\dns_backup.json`; overwrite the original with the text `[{}]` (a damaged backup); start the uninstall | The uninstaller shows the failure message and stops; every file is still there; after the saved copy is put back, running the uninstaller again succeeds | |
 | V26 | Orphaned PowerShell write | Target VM (parent) | V01 done | `sc.exe stop OGKService` then start the uninstall at once; wait 30 s | Adapter DNS has no loopback afterwards | |
 | V27 | Junction refusal | Target VM (parent) | Clean snapshot | Make `C:\ProgramData\OGK` a junction to a benign folder, run the wizard | Preflight refuses; the target folder's contents and ACL are unchanged | |
@@ -102,6 +111,15 @@ Run `OGK-Setup.exe` (accept the administrator prompt). Walk the pages and record
 ### 3.3 Mandatory acceptance rows (from `06_TEST_PLAN.md` §2 and §5)
 
 These rows run after V01. F1, F2 and S10 rows need the tray bridge (PR #95) and the tray launcher (T-101); until then mark them **open**.
+
+**Why A07 runs on the Lab VM.** The production DNS guard listens only on `127.0.0.1` and `::1`, so a query sent from the dev machine to the Target VM's address cannot measure OGK filtering (it would reach no OGK listener). The suite is therefore run **locally, against loopback, on the Lab VM** (the one with Python), where the installed service answers. The clean Target VM keeps only the local `Resolve-DnsName` check. A policy that covers the block rows is built and published like 2.2 step 5, with a higher `--version` and one `--block-domain` per `block` row of `data/test_domains.csv`:
+
+```powershell
+$blockArgs = Get-Content data\test_domains.csv | Where-Object { $_ -notmatch '^(#|domain,)' -and $_ -match ',block\s*$' } | ForEach-Object { '--block-domain'; ($_ -split ',')[0] }
+uv run python apps/agent/devkit/sign_policy.py --version <n> --tz Asia/Ho_Chi_Minh @blockArgs --out <work>\policy-dns
+```
+
+Post its `body` to the lab server as in 2.2 step 5 and wait for the Lab VM to apply it (`ogk-service.exe status` shows the new version). Without that policy the suite measures nothing.
 
 | ID | Requirement | Host | Prerequisites | Steps | Expected observation | Measured |
 |---|---|---|---|---|---|---|
@@ -111,7 +129,7 @@ These rows run after V01. F1, F2 and S10 rows need the tray bridge (PR #95) and 
 | A04 | F1.4 warnings | Target VM (child) | A01 prerequisites | Watch the toasts of A01 | Toasts at 10, 5 and 1 minute, then a 60 s countdown | |
 | A05 | F1.5 clock back 3 hours | Target VM (parent for the command) | A01 prerequisites | `Set-Date (Get-Date).AddHours(-3)` as the parent | The quota does not grow; `clock_tamper` appears in the heartbeat and the audit | |
 | A06 | F2.1/F2.2 renamed executable | Target VM (child) | A01 prerequisites; the notepad hash blocked | `copy C:\Windows\System32\notepad.exe C:\Users\<child>\game.exe`, start it | It is identified as Notepad; a blocked app is terminated within 1 s and the reason window shows the category and who set it | |
-| A07 | F2.3 / G4 DNS filtering | Dev machine against the Target VM's address, or the Lab VM; plus `Resolve-DnsName` on the Target VM | V01; the Target VM's port 53 reachable from the dev machine, or run on the Lab VM | `uv run python apps/agent/devkit/dns_suite.py --server <target-address>`; on the Target VM `Resolve-DnsName <blocked name from data/test_domains.csv>` | At least 95 % of the domains to block are blocked and none of the education domains; the report names the denominator used (30 + 20 today; the PDD text says 50) | |
+| A07 | F2.3 / G4 DNS filtering | Lab VM (suite, run locally); `Resolve-DnsName` on the clean Target VM | The OGK service **installed and running** on the Lab VM (V01 steps); an **active tray gate** (the installed tray, or the dev tray on the Lab VM only); a **signed policy that covers the CSV block rows** (see below) | On the Lab VM: `uv run python apps/agent/devkit/dns_suite.py --server 127.0.0.1`. On the clean Target VM: `Resolve-DnsName <blocked name from data/test_domains.csv>` and `Resolve-DnsName wikipedia.org` | At least 95 % of the domains to block are blocked and none of the education domains; the report names the denominator used (30 + 20 today; the PDD text says 50). On the Target VM the blocked name fails and the education name resolves | |
 | A08 | F2.5 SafeSearch | Target VM | V01 | `nslookup www.google.com 127.0.0.1`; open a Google search in a browser | CNAME `forcesafesearch.google.com`; the page shows that SafeSearch is on (screenshot) | |
 | A09 | F2.6 DoH | Target VM | Lab step 4 applied | Firefox with DoH on; `curl --doh-url https://cloudflare-dns.com/dns-query https://www.example.com` | Nothing gets through; the canary name is NXDOMAIN. Then undo lab step 4 | |
 | A10 | F4.2 / G2 policy within 60 s | Dev machine (sign) + Target VM | V07 | Build and publish 20 policy versions (2.2 step 5, a higher `--version` each time); note when `ogk-service.exe status` shows each | p99 at most 60 s | |
@@ -131,7 +149,7 @@ The wizard does **not** switch on the DoH firewall rules and browser policies, b
 1. Apply (elevated, parent account): `& "C:\Program Files\OGK\ogk-service\ogk-service.exe" doh-apply`. Expected: it prints the rule and policy counts.
 2. Check: `& "C:\Program Files\OGK\ogk-service\ogk-service.exe" diagnose` and `Get-NetFirewallRule -Group "OGK-hard-*" | Measure-Object`. Expected: DoH, DoT and DNS rules present; the Edge, Chrome, Brave and Firefox policy values set. Run rows A09 now.
 3. Undo: `& "C:\Program Files\OGK\ogk-service\ogk-service.exe" doh-restore`.
-4. Check the undo: `Get-NetFirewallRule -Group "OGK-hard-*"` finds nothing; `Get-NetFirewallRule -DisplayName "OGK block *"` finds nothing; the browser policy values equal what they were before step 1 (a value an administrator changed in between is left and reported by the uninstaller). Write the observation in the Measured column.
+4. Check the undo: no **owned** rule is left, using the production predicate (an `OGK-hard-*` group, or an ungrouped rule named `OGK block ...`): `Get-NetFirewallRule | Where-Object { ($_.Group -like 'OGK-hard-*') -or ([string]::IsNullOrEmpty($_.Group) -and $_.DisplayName -like 'OGK block *') }` finds nothing. The browser policy values equal what they were before step 1 (a value an administrator changed in between is left and reported by the uninstaller). Write the observation in the Measured column.
 
 | Step | Expected | Measured |
 |---|---|---|
@@ -149,34 +167,84 @@ The wizard does **not** switch on the DoH firewall rules and browser policies, b
 |---|---|---|---|---|
 | U01 | Service gone | `sc.exe query OGKService` | Error 1060 | |
 | U02 | DNS as before | `Get-DnsClientServerAddress` on every adapter (including disconnected ones) | Equal to the values noted before the install; none on `127.0.0.1` or `::1` | |
-| U03 | No OGK firewall rule | `Get-NetFirewallRule -DisplayName "OGK block *"` and `-Group "OGK-hard-*"` | None (foreign rules such as `OGK VPN` remain) | |
+| U03 | No OGK firewall rule | The production ownership predicate: `Get-NetFirewallRule \| Where-Object { ($_.Group -like 'OGK-hard-*') -or ([string]::IsNullOrEmpty($_.Group) -and $_.DisplayName -like 'OGK block *') }`; then `Get-NetFirewallRule -DisplayName "OGK VPN", "OGK block VPN"` | The first command finds nothing. The second still finds both foreign rules of V24 (`OGK VPN`, and the look-alike `OGK block VPN` in another product's group), which must survive | |
 | U04 | Policies | The browser policy keys under `HKLM:\SOFTWARE\Policies` | No OGK value (or the reported ones an administrator changed) | |
 | U05 | Files | `Test-Path "C:\Program Files\OGK"`, `Test-Path "C:\ProgramData\OGK"` | `False` for both | |
 | U06 | `prefs.json` | Look for the tray's `prefs.json` under every profile's `AppData\Roaming\OGK` | None | |
 
 ## 6. Manual recovery
 
-Use this only if the uninstaller cannot run `ogk-service.exe` (the files were damaged or quarantined). Run these in an elevated PowerShell window:
+Use this only if the uninstaller cannot finish (the files were damaged or quarantined). **The order matters: restore first, verify, and delete the data last.** `C:\ProgramData\OGK` holds the backups (`dns_backup.json`, `doh_backup.json`, `install_state.json`) that every restore reads; deleting it early makes a wrong state permanent. Run these in an elevated PowerShell window:
 
-1. Give every adapter its DNS from DHCP again. List them with `netsh interface ip show dnsservers`, then for each adapter name:
-
-   ```powershell
-   netsh interface ip set dnsservers name="<adapter name>" source=dhcp
-   netsh interface ipv6 set dnsservers name="<adapter name>" source=dhcp
-   ```
-
-   Static servers that were set before OGK are not restored by this; type them again if you know them.
-2. Stop and delete the service:
+1. **Stop and disable the service**, so nothing rewrites DNS while you work:
 
    ```powershell
    sc.exe config OGKService start= disabled
    sc.exe stop OGKService
-   sc.exe delete OGKService
    ```
 
-3. Remove OGK's firewall rules: `Remove-NetFirewallRule -Group "OGK-hard-*"` and, for the older names, `Get-NetFirewallRule -DisplayName "OGK block *" | Remove-NetFirewallRule`. Never use a wider filter such as `OGK *`.
-4. Delete `C:\Program Files\OGK` and `C:\ProgramData\OGK` (take ownership first with `takeown /f <folder> /r /d y` if access is denied).
-5. Check: `Resolve-DnsName www.wikipedia.org` works and `sc.exe query OGKService` says 1060.
+2. **Restore the owned settings from the saved state.**
+
+   - **If `ogk-service.exe` still runs**, let it do the work (it reads the backups):
+
+     ```powershell
+     & "C:\Program Files\OGK\ogk-service\ogk-service.exe" dns-restore
+     & "C:\Program Files\OGK\ogk-service\ogk-service.exe" doh-restore
+     ```
+
+     Then restore `HideFastUserSwitching` by hand as in the last bullet below (only `setup remove` does it for you).
+   - **Otherwise, do it by hand.**
+     - *Adapters:* list them with `netsh interface ip show dnsservers`, then for each adapter name:
+
+       ```powershell
+       netsh interface ip set dnsservers name="<adapter name>" source=dhcp
+       netsh interface ipv6 set dnsservers name="<adapter name>" source=dhcp
+       ```
+
+       Static servers that were set before OGK are listed in `C:\ProgramData\OGK\dns_backup.json`; type them again if you need them.
+     - *Firewall rules:* remove only the rules OGK owns, with the production predicate (an `OGK-hard-*` group, or an **ungrouped** rule whose display name starts with `OGK block `). Never use a wider filter such as `OGK *`: a rule such as `OGK block VPN` in another product's group is not ours.
+
+       ```powershell
+       $owned = { ($_.Group -like 'OGK-hard-*') -or ([string]::IsNullOrEmpty($_.Group) -and $_.DisplayName -like 'OGK block *') }
+       Get-NetFirewallRule | Where-Object $owned | Select-Object DisplayName, Group    # look first
+       Get-NetFirewallRule | Where-Object $owned | Remove-NetFirewallRule
+       ```
+
+     - *Browser policy values OGK wrote* (remove these and nothing else; if `doh_backup.json` shows that a value existed before OGK, put that value back instead of deleting it):
+
+       ```powershell
+       $values = @(
+         @('Google\Chrome', 'DnsOverHttpsMode'), @('Google\Chrome', 'BuiltInDnsClientEnabled'), @('Google\Chrome', 'ProxySettings'),
+         @('Microsoft\Edge', 'DnsOverHttpsMode'), @('Microsoft\Edge', 'BuiltInDnsClientEnabled'), @('Microsoft\Edge', 'ProxySettings'),
+         @('BraveSoftware\Brave', 'DnsOverHttpsMode'), @('BraveSoftware\Brave', 'BuiltInDnsClientEnabled'), @('BraveSoftware\Brave', 'ProxySettings'),
+         @('Mozilla\Firefox\DNSOverHTTPS', 'Enabled'), @('Mozilla\Firefox\DNSOverHTTPS', 'Locked'),
+         @('Mozilla\Firefox\Proxy', 'Mode'), @('Mozilla\Firefox\Proxy', 'Locked')
+       )
+       foreach ($v in $values) { Remove-ItemProperty -Path "HKLM:\SOFTWARE\Policies\$($v[0])" -Name $v[1] -ErrorAction SilentlyContinue }
+       ```
+
+     - *`HideFastUserSwitching`:* read `Get-Content C:\ProgramData\OGK\install_state.json`. If it says the value did not exist (`"existed": false`), delete it; otherwise set it back to the saved data:
+
+       ```powershell
+       $key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+       Remove-ItemProperty -Path $key -Name HideFastUserSwitching -ErrorAction SilentlyContinue        # saved "existed": false
+       Set-ItemProperty -Path $key -Name HideFastUserSwitching -Value <saved data> -Type DWord         # saved "existed": true
+       ```
+
+3. **Verify DNS and the policies** before anything is deleted:
+   - `Get-DnsClientServerAddress` shows no adapter (disconnected ones included) on `127.0.0.1` or `::1`; `Resolve-DnsName www.wikipedia.org` works.
+   - The firewall command with `$owned` above finds nothing.
+   - The registry values of the list above are absent (`Get-ItemProperty` finds none of them), and `HideFastUserSwitching` matches the saved state.
+4. **Only now delete the service and the files.** Take ownership first with `takeown /f <folder> /r /d y` if access is denied:
+
+   ```powershell
+   sc.exe delete OGKService
+   Remove-Item -Recurse -Force "C:\Program Files\OGK"
+   Remove-Item -Recurse -Force "C:\ProgramData\OGK"
+   ```
+
+   Then check that `sc.exe query OGKService` says 1060.
+5. **If any check in step 3 fails, keep the backups:** do not delete `C:\ProgramData\OGK` (copy it somewhere safe first if the disk is going to be wiped), fix the failing item, and run step 3 again.
 
 ## 7. Known limits (for the report)
 
