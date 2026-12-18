@@ -271,6 +271,9 @@ def test_t060_iss_capture_error_is_a_failed_capture() -> None:
     """A step that printed `RESULT ok` but whose capture reported an error must not count as done."""
     body = _body("RunSetupStep")
     assert "Output.Error" in body
+    # TExecOutput.Error is a Boolean in Inno Setup 6.4: comparing it with 0 does not compile.
+    assert "Output.Error <>" not in body
+    assert "and Output.Error then" in body
     assert body.index("Output.Error") < body.index("ReadStepOutput")
     assert body.index("Output.Error") < body.index("STEP_NOT_RUN")
 

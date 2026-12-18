@@ -114,7 +114,9 @@ def test_t060_preflight_accepts_existing_ogk_service_on_upgrade(tmp_path: Path) 
     )
     # On upgrade, loopback DNS owned by OGK (with backup present) is allowed.
     dns = FakeDnsConfigurator([_adapter(("127.0.0.1",), dhcp=False)])
-    DnsBackup(data_dir / BACKUP_FILENAME).save_if_absent([_adapter(("8.8.8.8",), dhcp=False)])
+    backup = DnsBackup(data_dir / BACKUP_FILENAME)
+    backup.save_if_absent([_adapter(("8.8.8.8",), dhcp=False)])
+    backup.mark_pointed([_adapter(("8.8.8.8",), dhcp=False)])  # the service marks before it points (round 2)
 
     result = run_preflight(
         host=host,
@@ -231,7 +233,7 @@ def test_t060_stop_clears_failure_actions_stops_service_and_tray(tmp_path: Path)
 # ------------------------------------------------------------------------------------------ review round 2
 
 
-def _preflight_on_upgrade(tmp_path: Path, current: AdapterDns, *, guid: str = "aaaa-1111") -> str:
+def _preflight_on_upgrade(tmp_path: Path, current: AdapterDns, *, guid: str = "aaaa-1111", pointed: bool = True) -> str:
     """Run preflight on an upgrade where `current` carries the GUID that the backup already knows."""
     install_dir = tmp_path / "Program Files" / "OGK"
     data_dir = tmp_path / "ProgramData" / "OGK"
@@ -245,6 +247,8 @@ def _preflight_on_upgrade(tmp_path: Path, current: AdapterDns, *, guid: str = "a
         [AdapterDns(index=1, alias="Ethernet", family=current.family, up=True, dhcp=False, servers=("192.0.2.9",))],
         guids={1: guid},
     )
+    if pointed:
+        DnsBackup(data_dir / BACKUP_FILENAME).mark_pointed([current], guids={current.index: guid})
     return run_preflight(
         host=host,
         dns_configurator=FakeDnsConfigurator([current], guids={current.index: guid}),
@@ -281,3 +285,9 @@ def test_t060_preflight_refuses_ipv4_loopback_written_on_an_ipv6_entry(tmp_path:
     """Each family has its own OGK address: 127.0.0.1 on an IPv6 entry is not what OGK writes there."""
     current = AdapterDns(index=1, alias="Ethernet", family="ipv6", up=True, dhcp=False, servers=("127.0.0.1",))
     assert _preflight_on_upgrade(tmp_path, current) == "loopback_conflict"
+
+
+def test_t060_preflight_refuses_loopback_on_a_backed_up_adapter_that_ogk_never_pointed(tmp_path: Path) -> None:
+    """Remove restores only pointed entries, so accepting this adapter would end the uninstall in loopback_remains."""
+    current = AdapterDns(index=1, alias="Ethernet", family="ipv4", up=True, dhcp=False, servers=("127.0.0.1",))
+    assert _preflight_on_upgrade(tmp_path, current, pointed=False) == "loopback_conflict"

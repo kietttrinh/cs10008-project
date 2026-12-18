@@ -187,11 +187,14 @@ def _same_adapter(entry: _SavedAdapter, adapter: AdapterDns, guid: str | None) -
 
 
 def backup_matches_adapter(saved: Sequence[_SavedAdapter], adapter: AdapterDns, guid: str | None) -> bool:
-    """Return True when any saved backup entry matches `adapter` (by GUID or legacy key).
+    """Return True when a saved entry that OGK pointed at loopback matches `adapter` (by GUID or legacy key).
+
+    An entry OGK never pointed does not count: restore skips it, so an adapter that someone else set to loopback
+    would never be given back and the uninstall would stop at `loopback_remains`.
 
     Owner: SV-Client · Task: T-060
     """
-    return any(_same_adapter(entry, adapter, guid) for entry in saved)
+    return any(entry.pointed and _same_adapter(entry, adapter, guid) for entry in saved)
 
 
 class DnsBackup:

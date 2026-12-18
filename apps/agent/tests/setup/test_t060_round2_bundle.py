@@ -10,7 +10,7 @@ import json
 import tomllib
 from collections.abc import Callable
 from datetime import UTC, datetime
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pytest
 from devkit import provision
@@ -18,7 +18,7 @@ from ogk_agent.platform.fake.secrets import FakeSecretStore
 from ogk_agent.platform.fake.setup_host import FakeSetupHost
 from ogk_agent.service.status import StatusWriter
 from ogk_agent.setup.apply import run_apply
-from ogk_agent.setup.bundle import BundleError, apply_bundle, validate_bundle
+from ogk_agent.setup.bundle import BundleError, _resolve_ca_file, apply_bundle, validate_bundle
 from ogk_agent.store.pinned_keys import load_pinned_keys
 
 _WINDOWS_DATA_DIR = PureWindowsPath(r"C:\ProgramData\OGK")
@@ -322,3 +322,25 @@ def test_t060_pending_provisioning_without_a_bundle_stops_with_a_code(
 
     assert (code, result) == (1, "provision_incomplete")
     assert "start_service" not in [call[0] for call in host.calls]
+
+
+def test_t060_bundle_never_reads_a_ca_from_outside_the_bundle(tmp_path: Path) -> None:
+    """A hostile bundle must not make the installer copy an arbitrary host file into ogk-ca.pem."""
+    outside = tmp_path / "host-secret.pem"
+    outside.write_text("not a CA", encoding="utf-8")
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    with pytest.raises(BundleError) as exc:
+        _resolve_ca_file(bundle, str(outside), PurePosixPath)
+    assert exc.value.code == "bundle_missing_ca"
+
+
+def test_t060_bundle_ignores_a_ca_that_is_a_symlink(tmp_path: Path) -> None:
+    outside = tmp_path / "host-secret.pem"
+    outside.write_text("not a CA", encoding="utf-8")
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    (bundle / "ca.pem").symlink_to(outside)
+    with pytest.raises(BundleError) as exc:
+        _resolve_ca_file(bundle, "ca.pem", PurePosixPath)
+    assert exc.value.code == "bundle_missing_ca"

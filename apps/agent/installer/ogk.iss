@@ -207,9 +207,10 @@ begin
   except
     Launched := False;  // a missing exe or a capture failure may raise instead of returning False
   end;
-  // Output.Error is the capture's own error code.  A step that printed "RESULT ok" but whose capture failed
-  // cannot be trusted (its output may be cut), so it takes the same path as a step that could not be started.
-  if Launched and (Output.Error <> 0) then
+  // Output.Error (a Boolean) is True when capturing the output failed.  A step that printed "RESULT ok" but whose
+  // capture failed cannot be trusted (its output may be cut), so it takes the same path as a step that could not
+  // be started.
+  if Launched and Output.Error then
     Launched := False;
   if not Launched then
   begin

@@ -119,17 +119,15 @@ def _resolve_ca_file(bundle_dir: Path, ca_file_value: str | None, flavour: type[
     """Find the CA inside the bundle first: by the file name in `ca_file` (read with `flavour`), then `ca.pem`.
 
     The name is taken with Windows rules by default, which split on both `\\` and `/`, so a path written on
-    macOS, Linux or Windows gives the same file name. Only as a last resort is the written path itself tried.
+    macOS, Linux or Windows gives the same file name. The CA is never read from outside the bundle, and a link
+    inside it is refused: otherwise a crafted bundle could copy any file of this PC into `ogk-ca.pem`.
     """
     if ca_file_value is None:
         return None
     for name in (flavour(ca_file_value).name, "ca.pem"):
         candidate = bundle_dir / name
-        if name and candidate.is_file():
+        if name and not candidate.is_symlink() and candidate.is_file():
             return candidate
-    direct = Path(ca_file_value)
-    if direct.is_file():
-        return direct
     raise BundleError("bundle_missing_ca")
 
 
