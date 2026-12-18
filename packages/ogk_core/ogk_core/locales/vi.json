@@ -80,7 +80,7 @@
   "common.cancel": "Hủy",
   "request.send": "Gửi bố mẹ",
   "request.more_time.title": "Xin thêm giờ",
-  "request.more_time.subtitle": "Chọn số phút và lý do để gửi tới bố mẹ.",
+  "request.more_time.subtitle": "Chọn số phút và lý do. Bố mẹ sẽ xem yêu cầu này và quyết định.",
   "request.more_time.minutes_label": "Số phút muốn xin",
   "request.more_time.minute_chip": "+{minutes} phút",
   "request.more_time.reason_label": "Lý do",
@@ -88,13 +88,15 @@
   "request.reason.unfinished": "Chưa làm xong việc",
   "request.reason.other": "Lý do khác",
   "request.wrong_block.title": "Báo chặn nhầm",
-  "request.wrong_block.subtitle": "Nhập tên trang web hoặc ứng dụng con nghĩ bị chặn nhầm.",
+  "request.wrong_block.subtitle": "Nhập tên miền hoặc tên ứng dụng (.exe). Bố mẹ sẽ xem yêu cầu này và quyết định.",
   "request.wrong_block.subject_label": "Trang web hoặc ứng dụng",
   "request.wrong_block.subject_placeholder": "Ví dụ: study.example hoặc calc.exe",
+  "request.wrong_block.invalid_subject": "Chỉ nhập tên miền (vd: study.example) hoặc tên ứng dụng (vd: calc.exe), không dán URL hay khoảng trắng.",
   "request.status.pending": "Đã gửi yêu cầu tới bố mẹ. Chờ bố mẹ duyệt nhé.",
+  "request.status.pending_timeout": "Chưa thấy phản hồi — con có thể hỏi bố mẹ hoặc gửi lại nhé.",
   "request.status.wrong_block_sent": "Đã gửi báo cáo chặn nhầm cho {subject} tới bố mẹ!",
   "request.status.approved_minutes": {
-    "other": "Bố mẹ đã đồng ý cộng thêm {count} phút!"
+    "other": "Bố mẹ đã đồng ý cộng thêm {formatted} phút!"
   },
   "request.status.approved_subject": "Bố mẹ đã duyệt yêu cầu mở cho {subject}!",
   "request.status.approved_generic": "Bố mẹ đã đồng ý yêu cầu của con!",

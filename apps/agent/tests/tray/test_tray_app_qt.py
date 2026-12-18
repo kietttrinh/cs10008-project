@@ -59,12 +59,14 @@ def test_f6_2_popup_retranslates_live_and_emits_signals(qapp, tmp_path):
     assert app.popup.headline_label.text() == "42 minutes left today"
     assert "Ask for more time" in app.popup.request_buttons["more_time"].text()
 
-    requests: list[tuple[str, str]] = []
+    submitted: list[object] = []
     views: list[str] = []
-    app.child_request.connect(lambda kind, subj: requests.append((kind, subj)))
+    app.child_request_submitted.connect(submitted.append)
     app.open_view.connect(views.append)
     app.popup.request_buttons["more_time"].click()
-    assert requests == [("more_time", "")] and not app.popup.isVisible()
+    assert app.request_dialog.isVisible() and not app.popup.isVisible()
+    assert submitted == []  # opening the dialog never sends a request before the child clicks Send
+    app.request_dialog.dismiss()
 
     app.toggle_popup()
     app.popup.view_buttons["rules"].click()
@@ -146,12 +148,13 @@ def test_nt4_blocked_window_opens_retranslates_and_emits_requests(qapp, tmp_path
     assert win.close_btn.text() == "Close"
     assert win.close_btn.accessibleName() == "Close"
 
-    requests: list[tuple[str, str]] = []
-    app.child_request.connect(lambda kind, subj: requests.append((kind, subj)))
+    submitted: list[object] = []
+    app.child_request_submitted.connect(submitted.append)
     win.wrong_block_btn.click()
-    assert requests == [("wrong_block", "example-game.test")] and not win.isVisible()
+    assert not win.isVisible()
     assert app.request_dialog.isVisible()
     assert app.request_dialog.subject_input.text() == "example-game.test"
+    assert submitted == []
     app.request_dialog.dismiss()
 
 
@@ -316,10 +319,12 @@ def test_f1_4_grace_window_opens_retranslates_and_dismisses(qapp, tmp_path):
     assert win.done_btn.text() == "I've saved my work"
     assert win.more_time_btn.text() == "Ask for more time"
 
-    requests: list[tuple[str, str]] = []
-    app.child_request.connect(lambda kind, subj: requests.append((kind, subj)))
+    submitted: list[object] = []
+    app.child_request_submitted.connect(submitted.append)
     win.more_time_btn.click()
-    assert requests == [("more_time", "")]
+    assert app.request_dialog.isVisible()
+    assert submitted == []
+    app.request_dialog.dismiss()
 
     app.handle(ipc.LockNow(decision=decision))
     assert not win.isVisible()
@@ -469,12 +474,21 @@ def test_nt3_request_dialog_opens_submits_and_shows_update(qapp, tmp_path):
     assert dlg.isVisible()
     assert dlg.title_label.text() == "Xin thêm giờ"
     assert dlg.send_btn.isEnabled()
+    assert dlg.cancel_btn.text() == "Hủy"
 
+    # Opening then pressing Esc must emit no request at all
+    qapp.sendEvent(dlg, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier))
+    assert not dlg.isVisible()
+    assert submitted == []
+
+    # Re-open and submit
+    app.open_request("more_time")
     dlg.minute_buttons[30].click()
     dlg.reason_buttons["unfinished"].click()
     dlg.send_btn.click()
     assert submitted == [ipc.ChildRequest(kind="more_time", minutes=30, reason="unfinished")]
     assert not dlg.send_btn.isEnabled()
+    assert dlg.cancel_btn.text() == "Đóng"
     assert not dlg.status_label.isHidden()
     assert "Chờ bố mẹ duyệt" in dlg.status_label.text()
 
@@ -493,33 +507,60 @@ def test_nt3_request_dialog_opens_submits_and_shows_update(qapp, tmp_path):
     app.switch("en")
     assert dlg.isVisible()
     assert dlg.title_label.text() == "Ask for more time"
+    assert dlg.cancel_btn.text() == "Close"
     assert dlg.minute_buttons[30].isChecked()
     assert dlg.reason_buttons["unfinished"].isChecked()
     assert not dlg.send_btn.isEnabled()
     assert "Waiting" in dlg.status_label.text()
 
-    # Incoming approved RequestUpdate updates the inline banner and unlocks future requests
-    app.handle(ipc.RequestUpdate(request_id="r1", status="approved", minutes=30))
-    assert "+30 minutes!" in dlg.status_label.text()
+    # Kind-less update must NOT unlock more_time_pending
+    app.handle(ipc.RequestUpdate(request_id="r0", status="rejected", kind=None))
+    assert dlg.presenter.more_time_pending is True
+    assert not dlg.send_btn.isEnabled()
 
-    # Esc dismisses the dialog
+    # Incoming approved RequestUpdate updates inline banner, unlocks send_btn, and suppresses duplicate toast
+    toasts: list[tuple[str, str]] = []
+    app.icon.showMessage = lambda title, body, *_args: toasts.append((title, body))  # type: ignore[method-assign]
+    app.handle(ipc.RequestUpdate(request_id="r1", status="approved", kind="more_time", minutes=30))
+    assert "+30 minutes!" in dlg.status_label.text()
+    assert dlg.presenter.more_time_pending is False
+    assert dlg.send_btn.isEnabled()
+    assert toasts == []  # suppressed while dialog is visible
+
+    # Esc dismisses the dialog; toast IS shown when dialog is closed
     more_time_h = dlg.sizeHint().height()
     qapp.sendEvent(dlg, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier))
     assert not dlg.isVisible()
+    app.handle(ipc.RequestUpdate(request_id="r2", status="approved", kind="more_time", minutes=15))
+    assert len(toasts) == 1
 
-    # wrong_block mode shrinks height cleanly, requires non-empty subject, supports Enter submit, and resets input
+    # Bridge disconnect unlocks any pending more_time lock
+    app.open_request("more_time")
+    dlg.send_btn.click()
+    assert dlg.presenter.more_time_pending is True
+    app.on_disconnected()
+    assert dlg.presenter.more_time_pending is False
+    assert dlg.send_btn.isEnabled()
+    dlg.dismiss()
+
+    # wrong_block mode rejects URLs/free text, shrinks height cleanly, accepts domain, and resets input
     app.open_request("wrong_block")
     assert dlg.isVisible()
     assert dlg.sizeHint().height() < more_time_h
     assert dlg.height() == dlg.sizeHint().height()
     assert not dlg.send_btn.isEnabled()
+    dlg.subject_input.setText("https://study.example/page?a=1")
+    assert not dlg.send_btn.isEnabled()
+    assert not dlg.subject_hint_label.isHidden()
     dlg.subject_input.setText("study.example")
     assert dlg.send_btn.isEnabled()
+    assert dlg.subject_hint_label.isHidden()
     dlg.subject_input.returnPressed.emit()
     assert submitted[-1] == ipc.ChildRequest(kind="wrong_block", subject="study.example", minutes=0, reason=None)
     assert dlg.subject_input.text() == ""
     assert not dlg.status_label.isHidden()
     assert "study.example" in dlg.status_label.text()
+    assert dlg.cancel_btn.text() == "Close"
     assert not dlg.send_btn.isEnabled()
     assert dlg.height() >= dlg.card.height() + 16
     assert dlg.height() >= dlg.sizeHint().height()
@@ -528,13 +569,16 @@ def test_nt3_request_dialog_opens_submits_and_shows_update(qapp, tmp_path):
 
 def test_nt3_request_dialog_plain_text_escapes_html(qapp, tmp_path):
     from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QLabel
 
     _tr, _prefs, app = _make(tmp_path, "en")
     app.open_request("wrong_block", subject="<b>evil</b>.test")
-    app.handle(ipc.RequestUpdate(request_id="r1", status="approved", subject="<b>evil</b>.test\r\nspoof"))
+    app.handle(
+        ipc.RequestUpdate(request_id="r1", status="approved", kind="wrong_block", subject="<b>evil</b>.test\r\nspoof")
+    )
     dlg = app.request_dialog
-    assert dlg.status_label.textFormat() == Qt.TextFormat.PlainText
-    assert dlg.title_label.textFormat() == Qt.TextFormat.PlainText
+    for lbl in dlg.findChildren(QLabel):
+        assert lbl.textFormat() == Qt.TextFormat.PlainText
     assert "<b>evil</b>.test" in dlg.status_label.text()
     assert "\n" not in dlg.status_label.text() and "\r" not in dlg.status_label.text()
     dlg.dismiss()

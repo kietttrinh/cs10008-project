@@ -6,7 +6,7 @@ Owner: SV-UI · Task: T-049
 from __future__ import annotations
 
 from ogk_core.protocol import ipc
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QCursor, QGuiApplication, QKeyEvent
 from PySide6.QtWidgets import (
     QFrame,
@@ -27,6 +27,10 @@ from tray.windows.request_presenter import (
     RequestSnapshot,
 )
 
+_MAX_CARD_WIDTH = 400
+_MIN_CARD_WIDTH = 260
+_TTL_POLL_MS = 1000
+
 _STYLESHEET = """
 QFrame#card {
     background-color: #FFFFFF;
@@ -37,30 +41,35 @@ QFrame#card {
 QLabel#titleLabel { font-size: 13.5pt; font-weight: 700; color: #0F172A; }
 QLabel#subtitleLabel { font-size: 9.5pt; color: #475569; }
 QLabel#fieldLabel { font-size: 9.5pt; font-weight: 600; color: #1E293B; }
+QLabel#hintLabel { font-size: 8.5pt; color: #B45309; }
 QPushButton#chipBtn {
     background-color: #F1F5F9;
     color: #0F172A;
     border: 1px solid #CBD5E1;
     border-radius: 9px;
     padding: 8px 10px;
+    min-height: 40px;
     font-size: 9.5pt;
     font-weight: 600;
 }
 QPushButton#chipBtn:hover { background-color: #E2E8F0; }
+QPushButton#chipBtn:focus { border: 2px solid #1D4ED8; }
 QPushButton#chipBtn:checked {
     background-color: #2563EB;
     color: #FFFFFF;
     border-color: #2563EB;
 }
+QPushButton#chipBtn:checked:focus { border: 2px solid #1E3A8A; }
 QLineEdit#subjectInput {
     background-color: #F8FAFC;
     color: #0F172A;
     border: 1px solid #CBD5E1;
     border-radius: 9px;
     padding: 8px 10px;
+    min-height: 24px;
     font-size: 10pt;
 }
-QLineEdit#subjectInput:focus { border-color: #2563EB; background-color: #FFFFFF; }
+QLineEdit#subjectInput:focus { border: 2px solid #2563EB; background-color: #FFFFFF; }
 QLabel#statusBanner {
     border-radius: 9px;
     padding: 8px 10px;
@@ -68,13 +77,14 @@ QLabel#statusBanner {
     font-weight: 600;
 }
 QLabel#statusBanner[status="pending"] { background-color: #EFF6FF; color: #1E40AF; border: 1px solid #BFDBFE; }
+QLabel#statusBanner[status="timeout"] { background-color: #FEF3C7; color: #92400E; border: 1px solid #FDE68A; }
 QLabel#statusBanner[status="sent"] { background-color: #DCFCE7; color: #166534; border: 1px solid #86EFAC; }
 QLabel#statusBanner[status="approved"] { background-color: #DCFCE7; color: #166534; border: 1px solid #86EFAC; }
 QLabel#statusBanner[status="rejected"] { background-color: #FEF3C7; color: #92400E; border: 1px solid #FDE68A; }
 QPushButton#sendBtn {
     background-color: #2563EB;
     color: #FFFFFF;
-    border: none;
+    border: 2px solid transparent;
     border-radius: 10px;
     padding: 10px 16px;
     font-size: 10pt;
@@ -82,6 +92,7 @@ QPushButton#sendBtn {
     min-height: 40px;
 }
 QPushButton#sendBtn:hover { background-color: #1D4ED8; }
+QPushButton#sendBtn:focus { border: 2px solid #1E3A8A; }
 QPushButton#sendBtn:disabled { background-color: #94A3B8; color: #F8FAFC; }
 QPushButton#cancelBtn {
     background-color: #E2E8F0;
@@ -94,6 +105,7 @@ QPushButton#cancelBtn {
     min-height: 40px;
 }
 QPushButton#cancelBtn:hover { background-color: #CBD5E1; }
+QPushButton#cancelBtn:focus { border: 2px solid #1D4ED8; }
 """
 
 
@@ -110,6 +122,9 @@ class RequestDialog(QWidget):
         self.setStyleSheet(_STYLESHEET)
         self.minute_buttons: dict[int, QPushButton] = {}
         self.reason_buttons: dict[str, QPushButton] = {}
+        self._ttl_timer = QTimer(self)
+        self._ttl_timer.setInterval(_TTL_POLL_MS)
+        self._ttl_timer.timeout.connect(self._on_ttl_tick)
         self._build_ui()
         self._apply(self.presenter.snapshot())
 
@@ -118,7 +133,7 @@ class RequestDialog(QWidget):
         outer.setContentsMargins(8, 8, 8, 8)
         self.card = QFrame(self)
         self.card.setObjectName("card")
-        self.card.setFixedWidth(400)
+        self.card.setFixedWidth(_MAX_CARD_WIDTH)
         outer.addWidget(self.card)
 
         col = QVBoxLayout(self.card)
@@ -199,26 +214,34 @@ class RequestDialog(QWidget):
         self.subject_input.setMaxLength(MAX_SUBJECT_LEN)
         self.subject_input.textChanged.connect(self._on_subject_changed)
         self.subject_input.returnPressed.connect(self._on_send)
+
+        self.subject_hint_label = QLabel("", self.wrong_block_panel)
+        self.subject_hint_label.setObjectName("hintLabel")
+        self.subject_hint_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.subject_hint_label.setWordWrap(True)
+
         col.addWidget(self.subject_label)
         col.addWidget(self.subject_input)
+        col.addWidget(self.subject_hint_label)
         return self.wrong_block_panel
 
     def _build_actions(self) -> QHBoxLayout:
         row = QHBoxLayout()
         row.setSpacing(8)
+        self.send_btn = QPushButton("", self.card)
+        self.send_btn.setObjectName("sendBtn")
+        self.send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.send_btn.clicked.connect(self._on_send)
+
         self.cancel_btn = QPushButton("", self.card)
         self.cancel_btn.setObjectName("cancelBtn")
         self.cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.cancel_btn.clicked.connect(self.dismiss)
 
-        self.send_btn = QPushButton("", self.card)
-        self.send_btn.setObjectName("sendBtn")
-        self.send_btn.setDefault(True)
-        self.send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.send_btn.clicked.connect(self._on_send)
-
         row.addWidget(self.cancel_btn, 1)
         row.addWidget(self.send_btn, 2)
+        QWidget.setTabOrder(self.subject_input, self.send_btn)
+        QWidget.setTabOrder(self.send_btn, self.cancel_btn)
         return row
 
     def _select_minutes(self, minutes: int) -> None:
@@ -235,6 +258,18 @@ class RequestDialog(QWidget):
         self._apply(snap)
         if req is not None:
             self.request_submitted.emit(req)
+
+    def _on_ttl_tick(self) -> None:
+        snap = self.presenter.check_timeout()
+        if snap is not None:
+            self._apply(snap)
+
+    def _sync_ttl_timer(self) -> None:
+        if self.isVisible() and self.presenter.more_time_pending:
+            if not self._ttl_timer.isActive():
+                self._ttl_timer.start()
+        elif self._ttl_timer.isActive():
+            self._ttl_timer.stop()
 
     def _apply(self, snap: RequestSnapshot, *, sync_input: bool = True) -> None:
         self.title_label.setText(snap.title)
@@ -261,6 +296,8 @@ class RequestDialog(QWidget):
         self.subject_input.setEnabled(snap.inputs_enabled)
         if sync_input and self.subject_input.text() != snap.subject:
             self.subject_input.setText(snap.subject)
+        self.subject_hint_label.setText(snap.subject_hint)
+        self.subject_hint_label.setVisible(bool(snap.subject_hint))
 
         self.status_label.setText(snap.status_text)
         self.status_label.setProperty("status", snap.status_kind)
@@ -272,8 +309,13 @@ class RequestDialog(QWidget):
         self.send_btn.setEnabled(snap.can_send)
         self.cancel_btn.setText(snap.cancel_label)
         self._fit_size()
+        self._sync_ttl_timer()
 
     def _fit_size(self) -> None:
+        screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+        if screen is not None:
+            avail_w = screen.availableGeometry().width()
+            self.card.setFixedWidth(max(_MIN_CARD_WIDTH, min(_MAX_CARD_WIDTH, avail_w - 32)))
         if (card_lay := self.card.layout()) is not None:
             card_lay.invalidate()
             card_lay.activate()
@@ -302,6 +344,7 @@ class RequestDialog(QWidget):
         self.show()
         self._fit_size()
         self._center_on_active_screen()
+        self._sync_ttl_timer()
         self.raise_()
         self.activateWindow()
         if kind == "wrong_block":
@@ -313,14 +356,27 @@ class RequestDialog(QWidget):
         """Apply incoming RequestUpdate to the inline banner (if open or pending)."""
         self._apply(self.presenter.apply_update(msg))
 
+    def on_disconnected(self) -> None:
+        """Release local pending lock when the service pipe disconnects."""
+        self._apply(self.presenter.on_disconnected())
+
     def retranslate(self) -> None:
         self._apply(self.presenter.snapshot(), sync_input=False)
 
     def dismiss(self) -> None:
+        self._ttl_timer.stop()
         self.hide()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() == Qt.Key.Key_Escape:
             self.dismiss()
+            event.accept()
+            return
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if self.focusWidget() is self.cancel_btn:
+                self.dismiss()
+            elif self.send_btn.isEnabled():
+                self._on_send()
+            event.accept()
             return
         super().keyPressEvent(event)

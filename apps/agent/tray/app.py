@@ -101,9 +101,12 @@ class TrayApp(QObject):
             self.child_request.emit(name, "")
 
     def open_request(self, kind: RequestKind, subject: str = "") -> None:
-        """Open RequestDialog for the child and emit child_request(kind, subject)."""
+        """Open RequestDialog for the child; requests leave the tray only via child_request_submitted."""
         self.request_dialog.open_request(kind, subject)
-        self.child_request.emit(kind, subject)
+
+    def on_disconnected(self) -> None:
+        """Release local pending request lock when the service bridge disconnects."""
+        self.request_dialog.on_disconnected()
 
     def _on_menu_view(self, name: str) -> None:
         if name == "today":
@@ -148,7 +151,9 @@ class TrayApp(QObject):
             self.icon.setToolTip(effect.tooltip)
         self.popup.refresh(self.presenter.popup_snapshot())
         if effect.toast is not None:
-            self.icon.showMessage(*effect.toast, self.icon.icon())
+            suppress_toast = isinstance(msg, ipc.RequestUpdate) and self.request_dialog.isVisible()
+            if not suppress_toast:
+                self.icon.showMessage(*effect.toast, self.icon.icon())
         if effect.blocked is not None:
             self.blocked_window.open_decision(effect.blocked)
         if effect.grace is not None:
