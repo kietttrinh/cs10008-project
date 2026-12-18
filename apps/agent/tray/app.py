@@ -18,6 +18,7 @@ from tray.prefs import PrefsStore
 from tray.presenter import TrayPresenter
 from tray.windows.blocked_presenter import BlockedPresenter
 from tray.windows.blocked_window import BlockedWindow
+from tray.windows.changes_presenter import ChangesPresenter
 from tray.windows.grace_presenter import GracePresenter
 from tray.windows.grace_window import GraceWindow
 from tray.windows.today_presenter import TodayPresenter
@@ -48,6 +49,7 @@ class TrayApp(QObject):
         super().__init__(parent)
         self.tr, self.presenter, self.prefs = tr, presenter, prefs
         self.today_presenter = TodayPresenter(tr)
+        self.changes_presenter = ChangesPresenter(tr)
         tray_icon = load_tray_icon()
         self.icon = QSystemTrayIcon(tray_icon, self)
         self.menu = QMenu()
@@ -92,6 +94,8 @@ class TrayApp(QObject):
     def _on_menu_view(self, name: str) -> None:
         if name == "today":
             self.popup.show_today_near(self.icon.geometry())
+        elif name == "changes":
+            self.popup.show_changes_near(self.icon.geometry())
         self.open_view.emit(name)
 
     def _on_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
@@ -113,6 +117,7 @@ class TrayApp(QObject):
         self.popup.refresh(self.presenter.popup_snapshot())
         self.blocked_window.retranslate()
         self.popup.refresh_today(self.today_presenter.snapshot())
+        self.popup.refresh_changes(self.changes_presenter.snapshot())
         self.grace_window.retranslate()
 
     def switch(self, code: str) -> None:
@@ -124,6 +129,8 @@ class TrayApp(QObject):
             self.popup.refresh_today(self.today_presenter.update_status(msg))
         elif isinstance(msg, ipc.TodayReport):
             self.popup.refresh_today(self.today_presenter.update_report(msg))
+        elif isinstance(msg, ipc.PolicyChanges):
+            self.popup.refresh_changes(self.changes_presenter.update(msg))
         effect = self.presenter.handle(msg)
         if effect is None:
             return

@@ -86,6 +86,74 @@
   },
   "today.used_and_left": "{used} phút · còn {left} phút",
   "today.note.great_study": "Tuyệt vời!",
+  "changes.empty": "Chưa có thay đổi luật nào được ghi nhận.",
+  "changes.local_note": "Bản lưu trên máy này (tối đa 100 mục mới nhất).",
+  "changes.actor.system": "Hệ thống",
+  "changes.group.title": {
+    "other": "{count} thay đổi"
+  },
+  "changes.detail.actor": "Người thực hiện: {actor}",
+  "changes.detail.time": "Thời gian: {time}",
+  "changes.detail.target": "Áp dụng cho: {target}",
+  "changes.detail.schedule_slots": "Chi tiết lịch: mở thêm {opened}, đóng bớt {closed}",
+  "changes.detail.merged": "Tổng hợp nhiều thay đổi (phiên bản {from_ver} → {to_ver}).",
+  "changes.detail.merged_generic": "Tổng hợp nhiều thay đổi.",
+  "changes.detail.actor_assumed": "Tên người thực hiện được suy ra từ thay đổi gần nhất.",
+  "changes.detail.toggle_show": "Xem chi tiết",
+  "changes.detail.toggle_hide": "Ẩn chi tiết",
+  "changes.day_type.weekday": "ngày thường",
+  "changes.day_type.weekend": "cuối tuần",
+  "changes.day.0": "Thứ Hai",
+  "changes.day.1": "Thứ Ba",
+  "changes.day.2": "Thứ Tư",
+  "changes.day.3": "Thứ Năm",
+  "changes.day.4": "Thứ Sáu",
+  "changes.day.5": "Thứ Bảy",
+  "changes.day.6": "Chủ Nhật",
+  "changes.safesearch.strict": "chặt",
+  "changes.safesearch.moderate": "vừa",
+  "changes.safesearch.off": "tắt",
+  "changes.action.first_applied": "Đã áp dụng bộ luật đầu tiên.",
+  "changes.action.quota_updated": "Đổi hạn mức {day_type}: {from_min} → {to_min} phút.",
+  "changes.action.schedule_updated": "Đã cập nhật lịch giờ dùng máy.",
+  "changes.action.schedule_day": "Đã cập nhật lịch {day}.",
+  "changes.action.budget_updated": "Đổi giới hạn nhóm {category}: {from_min} → {to_min} phút.",
+  "changes.action.budget_set": "Đặt giới hạn nhóm {category}: {to_min} phút.",
+  "changes.action.budget_removed": "Đã gỡ giới hạn nhóm {category}.",
+  "changes.action.budget_updated_many": {
+    "other": "Đã cập nhật giới hạn cho {count} nhóm."
+  },
+  "changes.action.domain_blocked": "Đã chặn trang {target}.",
+  "changes.action.domain_blocked_many": {
+    "other": "Đã chặn {count} trang web."
+  },
+  "changes.action.domain_unblocked": "Đã bỏ chặn trang {target}.",
+  "changes.action.domain_unblocked_many": {
+    "other": "Đã bỏ chặn {count} trang web."
+  },
+  "changes.action.app_blocked": "Đã chặn ứng dụng {target}.",
+  "changes.action.app_blocked_many": {
+    "other": "Đã chặn {count} ứng dụng."
+  },
+  "changes.action.app_unblocked": "Đã bỏ chặn ứng dụng {target}.",
+  "changes.action.app_unblocked_many": {
+    "other": "Đã bỏ chặn {count} ứng dụng."
+  },
+  "changes.action.category_blocked": "Đã chặn nhóm {category}.",
+  "changes.action.category_blocked_many": {
+    "other": "Đã chặn {count} nhóm."
+  },
+  "changes.action.category_unblocked": "Đã bỏ chặn nhóm {category}.",
+  "changes.action.category_unblocked_many": {
+    "other": "Đã bỏ chặn {count} nhóm."
+  },
+  "changes.action.safesearch_updated": "Đổi SafeSearch: {from_level} → {to_level}.",
+  "changes.action.add_minutes": {
+    "other": "Đã cộng thêm {count} phút."
+  },
+  "changes.action.lock": "Đã khóa máy.",
+  "changes.action.unlock": "Đã mở khóa máy.",
+  "changes.action.unknown": "Đã cập nhật luật.",
   "service.display_name": "OGK – Hỗ trợ quản lý thời gian dùng máy (hiển thị công khai)",
   "service.description": "Áp dụng luật do phụ huynh đặt. Biểu tượng khay luôn hiển thị. Xem C:\\ProgramData\\OGK\\README.txt"
 }
