@@ -1,6 +1,14 @@
-"""Rate limiting shared by the API routers: a token bucket checked before FastAPI reads the body.
+"""Per-client rate limits that run before the body is read (04 §5.2), shared by every router.
 
-Owner: SV-Server · Task: T-011, T-012, T-020
+Buckets (``main.py`` builds them; in RAM, one Uvicorn worker, 02 §1): ``/enroll`` 5/min/IP,
+``/token/refresh`` 60/min/IP, ``/auth/login`` 10/min/IP, the parent API 300/min/IP before
+authentication and 60/min per **session** after it. A family shares one public IPv4 behind NAT,
+so the per-IP bucket is generous and only guards against floods; the per-session bucket is the
+real per-parent limit. Every request from that NAT still takes a token from the IP bucket first:
+a device on the same network sending more than 300/min delays a logged-in parent by
+``Retry-After`` seconds (residual risk, spec T-050 R8). IPv6 clients count per ``/64``.
+
+Owner: SV-Server · Task: T-011, T-012, T-020, T-050
 """
 
 from __future__ import annotations
@@ -11,17 +19,36 @@ from typing import Any
 from fastapi import Request, Response
 from fastapi.routing import APIRoute
 
-from ogk_server.api.client_ip import client_ip
+from ogk_server.api.client_ip import client_ip, rate_limit_key
 from ogk_server.api.problems import RateLimited
 from ogk_server.infra.rate_limit import TokenBucketLimiter
+
+
+def _take(limiter: TokenBucketLimiter, key: str) -> None:
+    wait = limiter.acquire(key)
+    if wait:
+        raise RateLimited(retry_after=wait)
 
 
 async def rate_limit(request: Request, limiter: TokenBucketLimiter) -> None:
     """``async`` on purpose: on the event loop ``acquire`` runs atomically, the token bucket (a dict,
     no lock) cannot be raced."""
-    wait = limiter.acquire(await client_ip(request))
-    if wait:
-        raise RateLimited(retry_after=wait)
+    _take(limiter, rate_limit_key(await client_ip(request)))
+
+
+async def login_rate_limit(request: Request) -> None:
+    """10 ``POST /auth/login`` per minute per client (04 §5.2); the T-085 routes have their own buckets."""
+    await rate_limit(request, request.app.state.login_limiter)
+
+
+async def parent_ip_rate_limit(request: Request) -> None:
+    """300 parent-API requests per minute per client before authentication (cheap, before the body)."""
+    await rate_limit(request, request.app.state.parent_ip_limiter)
+
+
+async def session_rate_limit(request: Request, session_key: str) -> None:
+    """60 parent-API requests per minute per session, after the session dependency found it."""
+    _take(request.app.state.session_limiter, session_key)
 
 
 def limited_before_the_body(limit: Callable[[Request], Awaitable[None]]) -> type[APIRoute]:

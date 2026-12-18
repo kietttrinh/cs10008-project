@@ -163,7 +163,8 @@ class AuditPageVM:
 class LoginVM:
     error_code: str | None = None
     locked_until: str | None = None
-    require_totp: bool = False
+    require_totp: bool = False  # True only from T-099 (second login step)
+    csrf_token: str = ""  # pre-session token for <meta name="csrf-token"> → X-CSRF-Token of the login POST (T-050)
 
 
 @dataclass(frozen=True)

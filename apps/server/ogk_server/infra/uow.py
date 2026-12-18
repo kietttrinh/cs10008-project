@@ -8,7 +8,7 @@ block the repositories are removed, so they cannot be used outside a transaction
 T-012: a commit that revoked devices evicts them from the ``DeviceStatusCache`` right after it
 succeeds, so no use case can forget to, and a rolled-back revoke evicts nothing.
 
-Owner: SV-Server · Task: T-011, T-012
+Owner: SV-Server · Task: T-011, T-012, T-050
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from ogk_core.domain.clock import Clock
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ogk_server.auth.device_cache import DeviceStatusCache
+from ogk_server.infra.account_repos import SqlParentRepo, SqlSessionRepo
 from ogk_server.infra.audit import SqlAuditRepo
 from ogk_server.infra.repositories import (
     SqlChildRepo,
@@ -30,13 +31,15 @@ from ogk_server.infra.repositories import (
     SqlRefreshTokenRepo,
 )
 
-_REPOS = ("children", "devices", "enroll_codes", "refresh_tokens", "policies", "audit")
+_REPOS = ("children", "parents", "sessions", "devices", "enroll_codes", "refresh_tokens", "policies", "audit")
 
 
 class SqlUnitOfWork:
     """Implements ``application.ports.UnitOfWork``. One instance per request; not re-entrant."""
 
     children: SqlChildRepo
+    parents: SqlParentRepo
+    sessions: SqlSessionRepo
     devices: SqlDeviceRepo
     enroll_codes: SqlEnrollCodeRepo
     refresh_tokens: SqlRefreshTokenRepo
@@ -66,6 +69,8 @@ class SqlUnitOfWork:
             raise RuntimeError("unit of work already in use (not re-entrant)")
         self._session = self._sessions()
         self.children = SqlChildRepo(self._session)
+        self.parents = SqlParentRepo(self._session)
+        self.sessions = SqlSessionRepo(self._session)
         self.devices = SqlDeviceRepo(self._session)
         self.enroll_codes = SqlEnrollCodeRepo(self._session)
         self.refresh_tokens = SqlRefreshTokenRepo(self._session)
