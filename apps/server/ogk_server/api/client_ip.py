@@ -5,13 +5,17 @@ and from the **right**: each proxy appends the address it saw, so the left part 
 client chose to send. Walking right to left and skipping trusted proxies gives the first address
 no client can forge. Anything unreadable falls back to the peer itself.
 
-Owner: SV-Server · Task: T-011
+Rate limits key IPv6 clients by their ``/64`` (``rate_limit_key``): one home or phone usually gets
+a whole ``/64`` and can pick any address in it, so a per-address key would give it 2^64 buckets.
+The audit log keeps the exact address.
+
+Owner: SV-Server · Task: T-011, T-050
 """
 
 from __future__ import annotations
 
 from collections.abc import Collection
-from ipaddress import IPv4Address, IPv6Address, ip_address
+from ipaddress import IPv4Address, IPv6Address, IPv6Network, ip_address
 
 from fastapi import Request
 
@@ -49,6 +53,14 @@ def real_client_ip(peer: str | None, x_forwarded_for: str | None, trusted_proxie
         if address not in trusted_proxies:
             return str(address)
     return str(peer_ip)
+
+
+def rate_limit_key(ip: str) -> str:
+    """The rate-limit bucket of an address from ``real_client_ip``: IPv6 → its ``/64``, else unchanged."""
+    address = _parse(ip)
+    if isinstance(address, IPv6Address):
+        return str(IPv6Network((address, 64), strict=False))
+    return ip
 
 
 async def client_ip(request: Request) -> str:
