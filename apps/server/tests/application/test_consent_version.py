@@ -19,7 +19,7 @@ PRIVACY = Path(__file__).resolve().parents[4] / "PRIVACY.md"
 # CONSENT_VERSION in application/enroll.py to the date of the change and add its hash here.
 PRIVACY_SHA256 = {
     "2026-12-17": "a0a6e7ef1f82531edef7929e9e370e0467fee1f87266b38fdadd2588fd52d124",  # pragma: allowlist secret
-    "2026-12-18": "26ecf50bf5a8fd17bdbd8fa7149eee069a5c0c745bbcf18eea5a8be1334cb827",  # pragma: allowlist secret
+    "2026-12-18": "c7cbefd6fb8c6b435d5a94c876d4c2b9deb1e2cfcb28409969c35df1a741bb80",  # pragma: allowlist secret
 }
 
 
