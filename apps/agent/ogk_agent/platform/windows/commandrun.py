@@ -111,6 +111,22 @@ def checked_name(value: str) -> str:
     return value
 
 
+def checked_group(value: str) -> str:
+    """Allow only plain text in a firewall group name, with the same rules as `checked_name`.
+
+    Owner: SV-Client · Task: T-083
+    """
+    return checked_name(value)
+
+
+def checked_rule_name(value: str) -> str:
+    """Allow only plain text in a firewall rule `-Name`, with the same rules as `checked_name`.
+
+    Owner: SV-Client · Task: T-083
+    """
+    return checked_name(value)
+
+
 def checked_address(value: str, *, allow_scope: bool = False) -> IPv4Address | IPv6Address:
     """Limit IPv6 zones to numeric Windows interface indexes, which are safe to quote."""
     if not isinstance(value, str):

@@ -10,10 +10,10 @@ from ogk_agent.platform.fake.diagnose import FakePortOwnerProbe
 from ogk_agent.platform.fake.dns_config import FakeDnsConfigurator
 from ogk_agent.platform.fake.firewall import FakeDohBlocker
 from ogk_agent.platform.fake.service_entry import FakeServiceEntry
-from ogk_agent.platform.ports import AdapterDns, DohBackupError, DohEndpoint, DohStatus, PortOwner
+from ogk_agent.platform.ports import AdapterDns, DohBackupError, DohBusyError, DohEndpoint, DohStatus, PortOwner
 from ogk_agent.service import __main__ as entry
 from ogk_agent.service.config import ConfigError
-from ogk_agent.service.dns_tools import diagnose, doh_restore
+from ogk_agent.service.dns_tools import diagnose, doh_apply, doh_restore
 
 
 def no_service() -> FakeServiceEntry:
@@ -310,11 +310,63 @@ class _HalfwayBlocker(FakeDohBlocker):
         raise RuntimeError(r"New-NetFirewallRule failed at C:\secret\path for 192.0.2.53")
 
 
-def test_f2_6_doh_apply_failure_says_how_to_undo_it(program_data: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_t083_a_failed_apply_says_no_protection_was_removed_and_to_run_it_again(
+    program_data: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     assert run_doh_apply(doh_blocker=_HalfwayBlocker(), load_doh_endpoints=lambda _data_dir: FIVE_ENDPOINTS) == 1
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err == 'doh_apply_failed\nrun "doh-restore" to undo a partial change\n'
+    assert captured.err == 'doh_apply_failed\nno protection was removed; run "doh-apply" again\n'
+    assert "doh-restore" not in captured.err  # restore would remove all the hardening
+    assert "secret" not in captured.err and "192.0.2.53" not in captured.err  # NT2: no path, address or raw text
+
+
+class _BusyBlocker(FakeDohBlocker):
+    """Another `doh-apply` or `doh-restore` holds the writer lock."""
+
+    def apply(self, endpoints: object, *, allow_proxy: bool = False) -> None:
+        raise DohBusyError
+
+    def restore(self) -> None:
+        raise DohBusyError
+
+
+def test_t083_apply_with_a_busy_lock_prints_the_fixed_code_only(
+    program_data: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert run_doh_apply(doh_blocker=_BusyBlocker(), load_doh_endpoints=lambda _d: FIVE_ENDPOINTS) == 1
+    captured = capsys.readouterr()
+    assert (captured.out, captured.err) == ("", "doh_apply_busy\n")
+
+
+def test_t083_restore_with_a_busy_lock_prints_the_fixed_code_only(capsys: pytest.CaptureFixture[str]) -> None:
+    result = entry.main(
+        ["ogk-service", "doh-restore"], platform="win32", load_entry=no_service, doh_blocker=_BusyBlocker()
+    )
+    captured = capsys.readouterr()
+    assert (result, captured.out, captured.err) == (1, "", "doh_apply_busy\n")
+
+
+class _StatusFailsAfterApply(FakeDohBlocker):
+    def status(self) -> DohStatus:
+        raise RuntimeError(r"Get-NetFirewallRule failed at C:\secret\path")
+
+
+def test_t083_a_failing_status_after_a_finished_apply_is_reported_separately_and_exits_zero(
+    program_data: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    blocker = _StatusFailsAfterApply()
+    assert run_doh_apply(doh_blocker=blocker, load_doh_endpoints=lambda _d: FIVE_ENDPOINTS) == 0
+    captured = capsys.readouterr()
+    assert (captured.out, captured.err) == ("doh_applied\n", "doh_status_failed\n")
+    assert blocker.endpoints == list(FIVE_ENDPOINTS)  # the apply itself ran
+
+
+def test_t083_doh_apply_returns_none_when_only_the_status_query_fails() -> None:
+    assert doh_apply(_StatusFailsAfterApply(), FIVE_ENDPOINTS) is None
+    assert doh_apply(FakeDohBlocker(), FIVE_ENDPOINTS) is not None
+    with pytest.raises(RuntimeError):
+        doh_apply(_HalfwayBlocker(), FIVE_ENDPOINTS)  # a failed apply is never hidden
 
 
 def test_t081_doh_apply_reads_allow_proxy_from_config(program_data: Path, capsys: pytest.CaptureFixture[str]) -> None:
