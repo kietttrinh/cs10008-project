@@ -18,14 +18,21 @@ from collections.abc import Mapping
 from pathlib import Path
 
 
+def resolve_service_data_dir(*, platform: str = sys.platform, environ: Mapping[str, str] = os.environ) -> Path:
+    """Return the agent's data folder path WITHOUT creating it on disk.
+
+    Owner: SV-Client · Task: T-060
+    """
+    if platform == "win32":
+        return Path(environ.get("PROGRAMDATA", r"C:\ProgramData")) / "OGK"
+    return Path(tempfile.gettempdir()) / "ogk-debug"
+
+
 def service_data_dir(*, platform: str = sys.platform, environ: Mapping[str, str] = os.environ) -> Path:
     """Return the agent's data folder, created if missing.
 
     Owner: SV-Client · Task: T-013
     """
-    if platform == "win32":
-        folder = Path(environ.get("PROGRAMDATA", r"C:\ProgramData")) / "OGK"
-    else:
-        folder = Path(tempfile.gettempdir()) / "ogk-debug"
+    folder = resolve_service_data_dir(platform=platform, environ=environ)
     folder.mkdir(parents=True, exist_ok=True)
     return folder

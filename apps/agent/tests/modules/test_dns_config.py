@@ -68,7 +68,7 @@ async def test_f2_3_backup_written_once(tmp_path: Path) -> None:
     path = tmp_path / "dns_backup.json"
     first = path.read_bytes()
     assert json.loads(first) == [
-        {"index": 1, "alias": "LAN", "family": "ipv4", "dhcp": True, "servers": ["192.0.2.53"]},
+        {"index": 1, "alias": "LAN", "family": "ipv4", "dhcp": True, "servers": ["192.0.2.53"], "pointed": True},
     ]
     assert ("set_servers", 1, "ipv4", LOOPBACK) in fake.calls
     fake.calls.clear()
@@ -167,7 +167,9 @@ async def test_f2_3_reapply_restores_loopback(tmp_path: Path) -> None:
 async def test_f2_3_restore_from_backup_dhcp_and_static(tmp_path: Path) -> None:
     absent = replace(STATIC, index=3, alias="Removed")
     path = tmp_path / "dns_backup.json"
-    DnsBackup(path).save_if_absent([DHCP, STATIC, absent])
+    backup = DnsBackup(path)
+    backup.save_if_absent([DHCP, STATIC, absent])
+    backup.mark_pointed([DHCP, STATIC, absent])  # what the running service did before it wrote to them
     fake = FakeDnsConfigurator([DHCP, STATIC])
     fake.set_servers(1, "ipv4", LOOPBACK)
     fake.set_servers(2, "ipv4", LOOPBACK)
@@ -190,7 +192,9 @@ async def test_f2_3_restore_resets_an_adapter_that_had_no_dns_configured(tmp_pat
     configured", which is what a reset gives back.
     """
     empty = replace(STATIC, index=5, alias="Virtual", servers=())
-    DnsBackup(tmp_path / "dns_backup.json").save_if_absent([empty])
+    backup = DnsBackup(tmp_path / "dns_backup.json")
+    backup.save_if_absent([empty])
+    backup.mark_pointed([empty])
     fake = FakeDnsConfigurator([empty])
     fake.set_servers(5, "ipv4", LOOPBACK)
     fake.calls.clear()
@@ -240,9 +244,9 @@ def test_f2_3_backup_never_stores_loopback_as_the_original(
     """An adapter already on loopback must come back from DHCP, never go back to loopback."""
     poisoned = AdapterDns(4, "Left on loopback", family, True, False, servers)  # type: ignore[arg-type]
     DnsBackup(tmp_path / "dns_backup.json").save_if_absent([poisoned])
-    assert saved_file(tmp_path) == [
-        {"index": 4, "alias": "Left on loopback", "family": family, "dhcp": True, "servers": []}
-    ]
+    (entry,) = saved_file(tmp_path)
+    entry.pop("pointed")  # whether it counts as pointed is covered by the T-060 round 2 tests
+    assert entry == {"index": 4, "alias": "Left on loopback", "family": family, "dhcp": True, "servers": []}
 
 
 def test_f2_3_backup_keeps_real_servers_next_to_a_loopback_one(tmp_path: Path) -> None:
@@ -278,7 +282,14 @@ def test_f2_3_add_missing_appends_only_new_adapters_and_never_edits_old_ones(tmp
     assert backup.add_missing([changed_dhcp, STATIC]) == 1
     assert saved_file(tmp_path) == [
         *first,
-        {"index": 2, "alias": "Wi-Fi", "family": "ipv4", "dhcp": False, "servers": ["198.51.100.53"]},
+        {
+            "index": 2,
+            "alias": "Wi-Fi",
+            "family": "ipv4",
+            "dhcp": False,
+            "servers": ["198.51.100.53"],
+            "pointed": False,
+        },
     ]
     before = backup.path.read_bytes()
     assert backup.add_missing([DHCP, STATIC]) == 0

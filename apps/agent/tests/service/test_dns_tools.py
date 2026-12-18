@@ -10,10 +10,22 @@ from ogk_agent.platform.fake.diagnose import FakePortOwnerProbe
 from ogk_agent.platform.fake.dns_config import FakeDnsConfigurator
 from ogk_agent.platform.fake.firewall import FakeDohBlocker
 from ogk_agent.platform.fake.service_entry import FakeServiceEntry
-from ogk_agent.platform.ports import AdapterDns, DohBackupError, DohEndpoint, DohStatus, PortOwner
+from ogk_agent.platform.ports import AdapterDns, DohBackupError, DohBusyError, DohEndpoint, DohStatus, PortOwner
 from ogk_agent.service import __main__ as entry
 from ogk_agent.service.config import ConfigError
-from ogk_agent.service.dns_tools import diagnose, doh_restore
+from ogk_agent.service.dns_tools import diagnose, doh_apply, doh_restore
+
+
+@pytest.fixture(autouse=True)
+def _keep_win32_data_dir_in_tmp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Point `PROGRAMDATA` at the test folder for every test in this module.
+
+    Why: several commands here run with `platform="win32"` on macOS or Linux, where
+    `PROGRAMDATA` is unset. The data folder then falls back to the literal `C:\\ProgramData`,
+    which outside Windows is a relative folder name, so the test run created a stray
+    `C:\\ProgramData/OGK` folder in the working directory.
+    """
+    monkeypatch.setenv("PROGRAMDATA", str(tmp_path))
 
 
 def no_service() -> FakeServiceEntry:
@@ -45,6 +57,7 @@ def test_dns_restore_prints_count(tmp_path: Path, capsys: pytest.CaptureFixture[
     fake.set_servers(7, "ipv4", ("127.0.0.1",))
     backup = DnsBackup(tmp_path / "dns_backup.json")
     backup.save_if_absent([adapter])
+    backup.mark_pointed([adapter])  # the running service pointed it at loopback
     assert (
         entry.main(
             ["ogk-service", "dns-restore"],
@@ -212,6 +225,7 @@ def test_dns_restore_retries_a_transient_failure(tmp_path: Path) -> None:
     original = AdapterDns(1, "Ethernet", "ipv4", True, True, ("192.0.2.1",))
     backup = DnsBackup(tmp_path / "dns_backup.json")
     backup.save_if_absent([original])
+    backup.mark_pointed([original])
     configurator = _FlakyConfigurator([original], failures=2)
     configurator.set_servers(1, "ipv4", ("127.0.0.1",))
     sleeps: list[float] = []
@@ -310,11 +324,63 @@ class _HalfwayBlocker(FakeDohBlocker):
         raise RuntimeError(r"New-NetFirewallRule failed at C:\secret\path for 192.0.2.53")
 
 
-def test_f2_6_doh_apply_failure_says_how_to_undo_it(program_data: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_t083_a_failed_apply_says_no_protection_was_removed_and_to_run_it_again(
+    program_data: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     assert run_doh_apply(doh_blocker=_HalfwayBlocker(), load_doh_endpoints=lambda _data_dir: FIVE_ENDPOINTS) == 1
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err == 'doh_apply_failed\nrun "doh-restore" to undo a partial change\n'
+    assert captured.err == 'doh_apply_failed\nno protection was removed; run "doh-apply" again\n'
+    assert "doh-restore" not in captured.err  # restore would remove all the hardening
+    assert "secret" not in captured.err and "192.0.2.53" not in captured.err  # NT2: no path, address or raw text
+
+
+class _BusyBlocker(FakeDohBlocker):
+    """Another `doh-apply` or `doh-restore` holds the writer lock."""
+
+    def apply(self, endpoints: object, *, allow_proxy: bool = False) -> None:
+        raise DohBusyError
+
+    def restore(self) -> None:
+        raise DohBusyError
+
+
+def test_t083_apply_with_a_busy_lock_prints_the_fixed_code_only(
+    program_data: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert run_doh_apply(doh_blocker=_BusyBlocker(), load_doh_endpoints=lambda _d: FIVE_ENDPOINTS) == 1
+    captured = capsys.readouterr()
+    assert (captured.out, captured.err) == ("", "doh_apply_busy\n")
+
+
+def test_t083_restore_with_a_busy_lock_prints_the_fixed_code_only(capsys: pytest.CaptureFixture[str]) -> None:
+    result = entry.main(
+        ["ogk-service", "doh-restore"], platform="win32", load_entry=no_service, doh_blocker=_BusyBlocker()
+    )
+    captured = capsys.readouterr()
+    assert (result, captured.out, captured.err) == (1, "", "doh_apply_busy\n")
+
+
+class _StatusFailsAfterApply(FakeDohBlocker):
+    def status(self) -> DohStatus:
+        raise RuntimeError(r"Get-NetFirewallRule failed at C:\secret\path")
+
+
+def test_t083_a_failing_status_after_a_finished_apply_is_reported_separately_and_exits_zero(
+    program_data: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    blocker = _StatusFailsAfterApply()
+    assert run_doh_apply(doh_blocker=blocker, load_doh_endpoints=lambda _d: FIVE_ENDPOINTS) == 0
+    captured = capsys.readouterr()
+    assert (captured.out, captured.err) == ("doh_applied\n", "doh_status_failed\n")
+    assert blocker.endpoints == list(FIVE_ENDPOINTS)  # the apply itself ran
+
+
+def test_t083_doh_apply_returns_none_when_only_the_status_query_fails() -> None:
+    assert doh_apply(_StatusFailsAfterApply(), FIVE_ENDPOINTS) is None
+    assert doh_apply(FakeDohBlocker(), FIVE_ENDPOINTS) is not None
+    with pytest.raises(RuntimeError):
+        doh_apply(_HalfwayBlocker(), FIVE_ENDPOINTS)  # a failed apply is never hidden
 
 
 def test_t081_doh_apply_reads_allow_proxy_from_config(program_data: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -338,7 +404,7 @@ def test_t081_doh_apply_with_a_bad_config_prints_the_code_and_changes_nothing(
     def unknown_code(_path: Path) -> None:
         raise ConfigError(r"cannot read C:\ProgramData\OGK\config.toml")  # type: ignore[arg-type]
 
-    monkeypatch.setattr(entry, "load_config", unknown_code)
+    monkeypatch.setattr(entry, "load_config_lenient", unknown_code)
     assert run_doh_apply(doh_blocker=blocker, load_doh_endpoints=lambda _: FIVE_ENDPOINTS) == 1
     assert capsys.readouterr() == ("", "config_error\n")
     assert blocker.calls == []
@@ -390,3 +456,173 @@ def test_nt1_doh_commands_never_print_an_unknown_error_text(capsys: pytest.Captu
 
     result = entry.main(["ogk-service", "doh-restore"], platform="win32", load_entry=no_service, doh_blocker=Blocker())
     assert result == 1 and capsys.readouterr().err == "backup_error\n"
+
+
+@pytest.mark.parametrize(
+    ("settings", "server", "notice"),
+    [
+        ('dot_mode = "off"', None, ""),
+        ('dot_mode = "opportunistic"', None, ""),
+        ('dot_mode = "strict"\ndot_server = "10.0.0.53"', "10.0.0.53", ""),
+        ('dot_mode = "strict"\ndot_server = "::ffff:192.0.2.53"', None, "ipv4_mapped"),
+        ('dot_mode = "strict"\ndot_server = "10.0.0.53"\ndot_typo = true', None, "config_bad_value"),
+    ],
+)
+def test_t082_apply_uses_only_valid_strict_config(
+    program_data: Path,
+    capsys: pytest.CaptureFixture[str],
+    settings: str,
+    server: str | None,
+    notice: str,
+) -> None:
+    program_data.mkdir()
+    config = program_data / "config.toml"
+    pin = "ab" * 32
+    pins = f'\ndot_pin_sha256 = ["{pin}"]' if "dot_server" in settings else ""
+    config.write_text(settings + pins + "\nallow_proxy = true\n", encoding="utf-8")
+    blocker = FakeDohBlocker()
+    assert run_doh_apply(doh_blocker=blocker, load_doh_endpoints=lambda _: FIVE_ENDPOINTS) == 0
+    out, err = capsys.readouterr()
+    assert blocker.dot_server == server
+    assert out == "rules=12 policies=8\n"
+    assert err == (f"dot_exemption_skipped reason={notice}\n" if notice else "")
+    assert all(value not in out + err for value in ("10.0.0.53", "192.0.2.53", pin, str(config)))
+
+
+def test_t082_bad_dot_pin_applies_full_block_without_echoing_values(
+    program_data: Path,
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    program_data.mkdir()
+    config = program_data / "config.toml"
+    address, pin = "10.0.0.53", "private-pin-text"
+    config.write_text(
+        f'dot_mode = "strict"\ndot_server = "{address}"\ndot_pin_sha256 = ["{pin}"]\n',
+        encoding="utf-8",
+    )
+    blocker = FakeDohBlocker()
+    assert run_doh_apply(doh_blocker=blocker, load_doh_endpoints=lambda _: FIVE_ENDPOINTS) == 0
+    out, err = capsys.readouterr()
+    assert blocker.dot_server is None
+    assert (out, err) == ("rules=12 policies=13\n", "dot_exemption_skipped reason=config_bad_value\n")
+    assert all(value not in out + err + caplog.text for value in (address, pin, str(config)))
+
+
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_t082_base_error_aborts_even_if_dot_config_is_invalid(
+    program_data: Path,
+    capsys: pytest.CaptureFixture[str],
+    unreadable: bool,
+) -> None:
+    program_data.mkdir()
+    config = program_data / "config.toml"
+    if unreadable:
+        config.mkdir()
+    else:
+        config.write_text('allow_proxy = "yes"\ndot_mode = "typo"\n', encoding="utf-8")
+    blocker = FakeDohBlocker()
+    assert run_doh_apply(doh_blocker=blocker, load_doh_endpoints=lambda _: FIVE_ENDPOINTS) == 1
+    assert capsys.readouterr() == ("", "config_unreadable\n" if unreadable else "config_bad_value\n")
+    assert blocker.calls == []
+
+
+STRICT = 'dot_mode = "strict"\ndot_server = "10.0.0.53"'
+FULL = "full block"  # what `doh-apply` installs when no exemption is wanted
+
+
+@pytest.mark.parametrize(
+    ("settings", "installed", "status"),
+    [
+        # Not strict: report the mode, unless an old exemption is still in the firewall.
+        ('dot_mode = "off"', None, "not_strict"),
+        ('dot_mode = "off"', FULL, "not_strict"),
+        ('dot_mode = "off"', "10.0.0.53", "mismatch"),
+        ('dot_mode = "opportunistic"', FULL, "not_strict"),
+        ('dot_mode = "opportunistic"', "10.0.0.53", "mismatch"),
+        # Refused settings: the apply installs the full block, so a leftover hole is a mismatch.
+        ('dot_mode = "strict"', None, "refused"),
+        ('dot_mode = "strict"', FULL, "refused"),
+        ('dot_mode = "strict"', "10.0.0.53", "mismatch"),
+        ('dot_mode = "strict"\ndot_server = "::ffff:192.0.2.53"', FULL, "refused"),
+        ('dot_mode = "strict"\ndot_server = "::ffff:192.0.2.53"', "10.0.0.53", "mismatch"),
+        ('dot_mode = "strict"\ndot_server = "10.0.0.53"\ndot_pin_sha256 = ["bad"]', FULL, "refused"),
+        ('dot_mode = "strict"\ndot_server = "10.0.0.53"\ndot_pin_sha256 = ["bad"]', "10.0.0.53", "mismatch"),
+        ('allow_proxy = "yes"', FULL, "refused"),
+        ('allow_proxy = "yes"', "10.0.0.53", "mismatch"),
+        # Strict and valid: the firewall must hold exactly this resolver.
+        (STRICT, None, "missing"),
+        (STRICT, "10.0.0.53", "ok"),
+        (STRICT, "10.0.0.54", "mismatch"),
+        (STRICT, FULL, "mismatch"),
+    ],
+)
+def test_t082_diagnose_reports_exactly_one_exemption_status(
+    program_data: Path,
+    capsys: pytest.CaptureFixture[str],
+    settings: str,
+    installed: str | None,
+    status: str,
+) -> None:
+    program_data.mkdir()
+    config = program_data / "config.toml"
+    pin = "ab" * 32
+    needs_pin = "dot_server" in settings and "dot_pin_sha256" not in settings
+    config.write_text(settings + (f'\ndot_pin_sha256 = ["{pin}"]' if needs_pin else ""), encoding="utf-8")
+    blocker = FakeDohBlocker()
+    if installed is not None:
+        blocker.apply(FIVE_ENDPOINTS, dot_server=None if installed == FULL else installed)
+        blocker.calls.clear()
+    assert (
+        entry.main(
+            ["ogk-service", "diagnose"],
+            platform="win32",
+            load_entry=no_service,
+            port_probe=FakePortOwnerProbe(),
+            doh_blocker=blocker,
+        )
+        == 0
+    )
+    out, err = capsys.readouterr()
+    assert [line for line in out.splitlines() if line.startswith("dot_exemption=")] == [f"dot_exemption={status}"]
+    assert not err
+    assert all(value not in out for value in ("10.0.0.53", "10.0.0.54", "192.0.2.53", pin, str(config)))
+    # The firewall is read in every branch, so a stale hole cannot hide behind a mode label.
+    assert blocker.calls == [("status",), ("dot_exemption_status",)]
+
+
+@pytest.mark.parametrize(
+    ("programs", "dot_server", "dot_rules"),
+    [(0, None, 2), (3, None, 2), (0, "10.0.0.53", 2), (3, "10.0.0.53", 5)],
+)
+def test_t082_fake_counts_the_per_program_dot_rules_only_when_an_exemption_is_set(
+    programs: int, dot_server: str | None, dot_rules: int
+) -> None:
+    blocker = FakeDohBlocker(program_count=programs)
+    blocker.apply(FIVE_ENDPOINTS, dot_server=dot_server)
+    status = blocker.status()
+    assert status.dot_rules == dot_rules
+    assert status.firewall_rules == status.doh_rules + dot_rules
+
+
+def test_t082_fake_exemption_status_matches_the_real_blocker_contract() -> None:
+    blocker = FakeDohBlocker()
+    assert blocker.dot_exemption_status(None) == "missing"
+    blocker.apply(FIVE_ENDPOINTS, dot_server="10.0.0.53")
+    assert blocker.dot_exemption_status("10.0.0.53") == "ok"
+    assert blocker.dot_exemption_status(None) == "mismatch"  # a hole is not a full block
+    assert blocker.dot_exemption_status("127.0.0.1") == "mismatch"  # an ineligible address never matches
+    blocker.apply(FIVE_ENDPOINTS)
+    assert blocker.dot_exemption_status(None) == "ok"
+    assert blocker.dot_exemption_status("10.0.0.53") == "mismatch"
+    assert blocker.dot_exemption_status("127.0.0.1") == "mismatch"  # even if the full block is installed
+
+
+def test_t082_startup_does_not_load_the_firewall_blocker(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_if_loaded(_platform: str) -> FakeDohBlocker:
+        pytest.fail("service startup must not read the firewall")
+
+    monkeypatch.setattr(entry, "_load_doh_blocker", fail_if_loaded)
+    service = FakeServiceEntry()
+    assert entry.main(["ogk-service"], platform="win32", load_entry=lambda: service) == 0
+    assert service.calls == [("run_under_scm",)]
