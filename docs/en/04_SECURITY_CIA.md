@@ -1,4 +1,4 @@
-<!-- source: docs/04_SECURITY_CIA.md sha256: 662a0cd8cbc766999fb6505fcf04ef60100ad0decc7d89a2636f46faf0f1dbcb — update this file whenever the source changes -->
+<!-- source: docs/04_SECURITY_CIA.md sha256: 1c5490cb7219daecf0dce713dfd4bd9860c036aec478dd7927f30862f6785ee5 — update this file whenever the source changes -->
 # 04 — Security through the CIA model and the threat model
 
 > **C**onfidentiality · **I**ntegrity · **A**vailability. Each measure below states which letter it protects, which threat it counters, and how it is tested. Lecture Chapter 1 `[1-60]`…`[1-64]` introduces the "bad guys": eavesdropping, identity spoofing, denial of service — we use them as the frame.
@@ -148,7 +148,7 @@ When the email does not exist, `ph.verify` still runs against a dummy hash → i
 
 - Per **account**: `failed_logins ≥ 5` → `locked_until = now + 15 minutes` → 423 Locked. Wrong TOTP codes have their **own** counter and lockout (T-050). A password reset by email and the `unlock-parent` command clear only the password lockout, never the TOTP lockout (T-085).
 - Per **IP**: token bucket of 10 requests/minute for `/auth/*`, 60/minute for the parent API; `/enroll` 5/minute; `/token/refresh` 60/minute (enough for ~40 PCs behind one NAT refreshing at once; for both, the limit is checked before the body is read, and a 429 on refresh means the token was not rotated). `/auth/register` has its own bucket of 10/hour (`OGK_SIGNUP_PER_IP_HOUR`), separate from login (a burst of 10, then one more every 6 minutes, because each request can cost a mail); `/auth/register/confirm` 10/minute. One live signup link per address and at most 3 signup mails per address per day (T-085). Password reset: `request` 5/minute/IP; one live link per account (a new request never deletes it, so at most one mail every 5 minutes) and at most 20 mails/day; `confirm` 10/minute/IP (T-085). Server-wide mail quotas, separate per flow: 50 signup mails and 100 reset mails in 24 hours; past a quota nothing is sent, the answer is still 202, and a WARNING and the audit row `mail.quota_exhausted` are written (T-085).
-- Per **device**: heartbeat 2/minute, events 10/minute.
+- Per **device** (by the token's `device_id`, not by IP, since many PCs can share one NAT): heartbeat 12/minute, burst 6 (the agent retries every 10 s while its WebSocket is down, so 2/minute was too strict); `GET /policy` 6/minute, burst 3 (its own bucket, so a download never costs a heartbeat); events 10/minute.
 - Note behind a reverse proxy: the real IP is taken from `X-Forwarded-For` **only when** the request comes from Caddy (127.0.0.1) — otherwise an attacker sets the header themselves to dodge the rate limit. If the real proxy is not in `OGK_TRUSTED_PROXIES`, every client shares one bucket: the first `X-Forwarded-For` from an untrusted peer logs one WARNING `forwarded_for_untrusted_peer` (T-085).
 
 ### 5.3 Device tokens
