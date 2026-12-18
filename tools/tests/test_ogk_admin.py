@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import os
 import pathlib
 
@@ -92,7 +93,7 @@ def test_revoke_device(database: pathlib.Path, capsys: pytest.CaptureFixture[str
 
 
 def test_unlock_parent(database: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
-    assert tool.main(["unlock-parent", "--email", EMAIL]) == 0
+    assert tool.main(["unlock-parent"], stdin=io.StringIO(EMAIL + "\n")) == 0
     assert [p.failed_logins for p in _rows(database, Parent)] == [0]
     assert [r.action for r in _rows(database, AuditLog)] == ["account.unlocked"]
 
@@ -100,9 +101,9 @@ def test_unlock_parent(database: pathlib.Path, capsys: pytest.CaptureFixture[str
 def test_unlock_of_an_unknown_email_prints_the_same_line(
     database: pathlib.Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    tool.main(["unlock-parent", "--email", EMAIL])
+    tool.main(["unlock-parent"], stdin=io.StringIO(EMAIL + "\n"))
     known = capsys.readouterr().out
-    tool.main(["unlock-parent", "--email", "nobody@ogk.example"])
+    tool.main(["unlock-parent"], stdin=io.StringIO("nobody@ogk.example\n"))
     assert capsys.readouterr().out == known
 
 
@@ -110,7 +111,7 @@ def test_cli_prints_no_secrets(database: pathlib.Path, capsys: pytest.CaptureFix
     (device,) = _rows(database, Device)
     (parent,) = _rows(database, Parent)
     tool.main(["list-devices"])
-    tool.main(["unlock-parent", "--email", EMAIL])
+    tool.main(["unlock-parent"], stdin=io.StringIO(EMAIL + "\n"))
     tool.main(["revoke-device", str(device.id)])
     captured = capsys.readouterr()
     printed = captured.out + captured.err
@@ -118,7 +119,10 @@ def test_cli_prints_no_secrets(database: pathlib.Path, capsys: pytest.CaptureFix
         assert secret not in printed
 
 
-@pytest.mark.parametrize("argv", [[], ["revoke-device"], ["revoke-device", "nope"], ["unlock-parent"], ["admin"]])
+BAD_ARGV = [[], ["revoke-device"], ["revoke-device", "nope"], ["unlock-parent", "--email", EMAIL], ["admin"]]
+
+
+@pytest.mark.parametrize("argv", BAD_ARGV)
 def test_bad_arguments(argv: list[str]) -> None:
     with pytest.raises(SystemExit) as caught:
         tool.main(argv)
@@ -129,3 +133,21 @@ def test_refuses_to_run_without_the_server_environment(database: pathlib.Path, m
     monkeypatch.delenv("OGK_LOOKUP_KEY_FILE")
     with pytest.raises(ValidationError, match="lookup_key_file"):
         tool.main(["list-devices"])
+
+
+def test_f5_unlock_parent_takes_the_email_on_stdin_not_argv(
+    database: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Privacy review: a command-line argument lands in the sudo log, ``ps`` and shell history, so the
+    parent's email is read from standard input instead (no prompt when stdin is not a terminal)."""
+    with pytest.raises(SystemExit) as caught:
+        tool.main(["unlock-parent", EMAIL])
+    assert caught.value.code == 2
+    assert tool.main(["unlock-parent"], stdin=io.StringIO("  " + EMAIL + "  \n")) == 0
+    assert [p.failed_logins for p in _rows(database, Parent)] == [0]
+    assert EMAIL not in capsys.readouterr().out
+
+
+def test_unlock_parent_with_no_email_on_stdin_fails(database: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert tool.main(["unlock-parent"], stdin=io.StringIO("")) == 2
+    assert [r.action for r in _rows(database, AuditLog)] == []

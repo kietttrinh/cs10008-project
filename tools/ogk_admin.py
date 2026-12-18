@@ -4,7 +4,10 @@ Run on the server host as the service user, with the server's ``OGK_*`` environm
 
     sudo -u ogk uv run python tools/ogk_admin.py list-devices
     sudo -u ogk uv run python tools/ogk_admin.py revoke-device <device-id>
-    sudo -u ogk uv run python tools/ogk_admin.py unlock-parent --email <email>
+    sudo -u ogk uv run python tools/ogk_admin.py unlock-parent      # then type the email
+
+``unlock-parent`` reads the parent's email from standard input, never from the command line: an
+argument would land in the sudo log, ``ps`` and the shell history (privacy review of T-050).
 
 Every change is audited as actor ``system`` with ``via = "cli"`` and ``operator = $SUDO_USER``.
 Nothing printed or logged contains an email, a hash, a token or a code. Later tasks add
@@ -18,7 +21,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+import sys
 import uuid
+from typing import TextIO
 
 from ogk_server.application.operator import ListDevices, RevokeDevice, UnlockParent
 from ogk_server.auth.email_lookup import EmailHasher
@@ -34,12 +39,11 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
     commands.add_parser("list-devices", help="id, status and last_seen of every device")
     revoke = commands.add_parser("revoke-device", help="revoke one device (it must pair again)")
     revoke.add_argument("device_id", type=uuid.UUID)
-    unlock = commands.add_parser("unlock-parent", help="clear the failed-login lock of one account")
-    unlock.add_argument("--email", required=True)
+    commands.add_parser("unlock-parent", help="clear the failed-login lock of one account (email on stdin)")
     return parser.parse_args(argv)
 
 
-async def _run(args: argparse.Namespace, settings: Settings) -> list[str]:
+async def _run(args: argparse.Namespace, settings: Settings, email: str = "") -> list[str]:
     db = Database(settings.database_url)
     clock = SystemClock()
     sudo_user = os.environ.get("SUDO_USER")
@@ -56,15 +60,27 @@ async def _run(args: argparse.Namespace, settings: Settings) -> list[str]:
                 else f"no active device {args.device_id}"
             ]
         emails = EmailHasher(load_raw_key(settings.lookup_key_file, LOOKUP_KEY_LEN))
-        await UnlockParent(uow, emails, sudo_user)(args.email)
+        await UnlockParent(uow, emails, sudo_user)(email)
         return ["done: if this account was locked, it is unlocked"]  # same line for an unknown email
     finally:
         await db.dispose()
 
 
-def main(argv: list[str] | None = None) -> int:
+def _read_email(stdin: TextIO) -> str:
+    if stdin.isatty():
+        print("parent email: ", end="", file=sys.stderr, flush=True)
+    return stdin.readline().strip()
+
+
+def main(argv: list[str] | None = None, stdin: TextIO | None = None) -> int:
     args = _parse(argv)
-    for line in asyncio.run(_run(args, Settings())):
+    email = ""
+    if args.command == "unlock-parent":
+        email = _read_email(stdin or sys.stdin)
+        if not email:
+            print("ogk_admin: no email on standard input", file=sys.stderr)
+            return 2
+    for line in asyncio.run(_run(args, Settings(), email)):
         print(line)
     return 0
 
