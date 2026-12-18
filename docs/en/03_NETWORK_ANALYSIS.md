@@ -1,4 +1,4 @@
-<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 9afd20d7117509bdb4a63ba365b0069c561717c4aae02f6ed9f6f7053dcdb7a6 — update this file whenever the source changes -->
+<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 3edfe72d5d8c0166e356ee226560848ae51aacaa027886e18bf3730934331f51 — update this file whenever the source changes -->
 # 03 — Analysing the project from a Computer Networks perspective
 
 > This is the **main grading focus** ("systems and network programming techniques"). Each OGK feature is dissected along the layered model, with real byte counts and references to the lecture slides of **Kurose & Ross, *Computer Networking: A Top-Down Approach*, v9.0** in the form `[Ch-slide]`, e.g. `[2-76]` = Chapter 2, slide 76.
@@ -99,11 +99,19 @@ Requests/responses have a start line, headers and a body `[2-26]`…`[2-30]`. OG
 | **304 Not Modified** | `GET /policy` with a matching `If-None-Match` | Keep the cached policy, do not download again |
 | 401 | Access token expired | Call `/token/refresh` and retry once |
 | 401 `invalid_refresh` | Refresh token unknown / expired / reused (S7) / device revoked | Do **not** retry: the device must re-pair |
+| 403 `device_mismatch` | Heartbeat whose `device_id` differs from the token's device | Agent bug: log it, do not resend the same body |
 | 404 | Resource not owned (instead of 403) | — (anti ID-probing) |
 | 404 / 409 / 410 (pairing) | Code unknown / already used / expired (`enroll_code_not_found` / `enroll_code_used` / `enroll_code_expired`) | Show a message to the parent |
-| 413 | Event batch too large | Split the batch in half |
+| 404 `no_policy` | `GET /policy` while the child has no policy | Does not happen if the agent follows the heartbeat (`latest_policy_version: 0` → no download) |
+| 401 `not_authenticated` | Parent API with no, an unknown or an expired `ogk_sid` | Dashboard: go to the login page |
+| 401 `invalid_credentials` | Login with a wrong password, an unknown email or a non-parent account (same body, same Argon2 time) | Dashboard: show the error |
+| 403 `csrf_failed` | A parent write without the right `X-CSRF-Token`, or with `Origin` ≠ `OGK_PUBLIC_ORIGIN` | Dashboard: reload the page |
+| 423 `account_locked` | 5 wrong passwords in a row → locked for 15 minutes, per account or per unknown email; the 5th failure already answers 423 | Wait `Retry-After`; never retry automatically |
+| 409 `child_limit` / `consent_outdated` | 10 children already / the parent agreed to an older privacy notice | Dashboard: show the message / show the notice again |
+| 409 `policy_conflict` (+ `current_version`) | `PUT /children/{cid}/policy` whose `base_version` is not the latest and whose settings differ from those in force: another tab saved first | Dashboard: reload the settings (a retry whose 200 was lost is not a conflict: it gets 200 `changed:false`) |
+| 413 | Event batch too large, or any request body over 256 KiB (Caddy and the app's `BodySizeLimit`, `payload_too_large`) | Split the batch in half |
 | 422 | Schema error (unknown field) | Log the error, drop the broken event |
-| 429 | Rate limit exceeded (`/enroll`: 5/min/IP) | Respect the `Retry-After` header (+ jitter); a 429 consumes no code or token |
+| 429 | Rate limit exceeded (`/enroll`: 5/min/IP; heartbeat: 12/min/device, burst 6; `GET /policy`: 6/min/device, burst 3; `/auth/login`: 10/min/IP; parent API: 300/min/IP before the body is read, then 60/min per session; IPv6 clients count per /64) | Respect the `Retry-After` header (+ jitter); a 429 consumes no code or token, and does not use up the bucket. *Today only `/enroll`'s client does; the sync client turns any other 429 into `sync_offline` and uses its own backoff (about 1, 2, 4 s). Honouring `Retry-After` on `GET /policy` and heartbeat is an SV-Client follow-up (T-014).* |
 | 5xx | Server error (OGK returns problem+json `internal_error`; Caddy's 502/504 bodies are not JSON) | Exponential backoff + jitter, keep the outbox |
 
 ### 3.3 Conditional GET for policies
@@ -119,7 +127,7 @@ HTTP/2 304
 etag: "0192aaa1-0000-7000-8000-00000000a001:v41"
 ```
 
-The `ETag` carries the child id because one PC can hold several children's policies (T-084): a bare `"v5"` of one child must never match another child's version 5.
+The `ETag` carries the child id when the request has `?child_id=`, because one PC can hold several children's policies (T-084): a bare `"v5"` of one child must never match another child's version 5. A single-profile agent still calls `GET /policy` without `child_id` and sends `If-None-Match: "v41"`; the server answers in that same form (`etag: "v41"`), so its 304 still matches (spec T-012, decision Q6). The two forms never match each other. The server checks that the child is bound to the device **before** it compares `If-None-Match`: an unbound child always gets 404 (`no_policy`), even with `If-None-Match: *` or a matching tag, so a 304 never reveals another child's version.
 
 Combined with `policy_version` in the heartbeat, the agent almost **never downloads a policy unnecessarily** (policy ~2–8 KB).
 
@@ -139,6 +147,8 @@ Set-Cookie: ogk_sid=<256-bit random>; Path=/; HttpOnly; Secure; SameSite=Lax; Ma
 | `Max-Age=43200` | 12 hours; the server also stores `expires_at` and destroys it on logout |
 
 The server only stores the **hash** of the session id → a leaked DB still cannot be used to hijack sessions.
+
+Before login there is no session (T-050): `GET /login` sets `__Host-ogk_pre` (random nonce, `Secure; HttpOnly; SameSite=Strict; Path=/`, `Max-Age=3600`), and the page sends a token bound to it in `X-CSRF-Token`; the `POST` must also carry `Origin` = `OGK_PUBLIC_ORIGIN`. Both are checked before the body is read. Login always issues a **fresh** `ogk_sid` (a cookie the browser already had is never reused, so no session fixation) and clears `__Host-ogk_pre`. After login, `GET /api/v1/auth/session` gives the dashboard its CSRF token for every write.
 
 ### 3.4b Multilingual support from an HTTP perspective (content negotiation)
 
@@ -533,7 +543,7 @@ When the laptop joins the network, **DHCP DORA** (Discover → Offer → Request
 
 ### 8.4 IPv6
 
-Many Vietnamese ISPs already hand out IPv6. A dual-stack machine learns IPv6 DNS via RA (RDNSS) or DHCPv6 → **completely bypasses** the filter if only IPv4 is configured. Handled in §5.7. The IPv6 datagram `[4-70]` has a fixed 40 B header and no fragmentation at routers → PMTUD matters even more.
+Many Vietnamese ISPs already hand out IPv6. A dual-stack machine learns IPv6 DNS via RA (RDNSS) or DHCPv6 → **completely bypasses** the filter if only IPv4 is configured. Handled in §5.7. On the server, rate limits key an IPv6 client by its /64, because one home can pick any address inside its prefix (T-050). The IPv6 datagram `[4-70]` has a fixed 40 B header and no fragmentation at routers → PMTUD matters even more.
 
 ### 8.5 The IPv4 format and relevant fields
 
@@ -655,20 +665,26 @@ Nodal delay = processing + queuing + transmission + propagation `[1-47]`…`[1-4
 
 ### 10.2 Policy budget (≤ 60 s)
 
-1. The parent saves → the server pushes WS `refresh_policy` (nudge) → the agent does `GET /policy` immediately → **usually < 1 s**.
-2. Fallback when the WS is broken: heartbeat every **55 s ± 5 s** (nominally "60 s" but always ≤ 60) → worst-case delay ≤ 60 s + 1 RTT.
+1. The parent saves (`PUT /api/v1/children/{cid}/policy`: 1 RTT on the dashboard's open connection; the server writes version + 1, signs it and audits it in one SQLite transaction, about 1 ms plus the commit). After the commit the server pushes WS `refresh_policy` (nudge, T-044) → the agent does `GET /policy` immediately → **usually < 1 s**. *Until T-044 the nudge does nothing (`NoPolicyNudge`): item 2 is the only path.*
+2. Fallback when the WS is broken (and until T-044 it always is): the agent beats every **10 s** (`SyncClient`: fast beat while the command channel is down) → mean wait ≈ 5 s, worst case ≈ 10 s + 1.5 RTT + transmission time. With the WS up and a lost nudge the beat is 50–60 s (or the server's `next_heartbeat_sec`, 10–300 s), so mean wait ≈ 28 s and worst case ≈ 60 s + 1.5 RTT + transmission time. Transmission: a typical 7 KB policy fits the initial window (IW10, `[3-119]`…`[3-122]`) and adds well under 1 ms of transmission; the cap of 20 000 domains (≈ 1.7 MB) needs about 7 RTTs of slow start plus 1.3 s at 10 Mbps, so ≈ 12 s after the 10 s beat (≈ 62 s after the 60 s beat).
+3. If `GET /policy` fails (429, timeout, 5xx), the agent retries with its own backoff (1, 2, 4 … 50 s, jittered; it does **not** read `Retry-After`); on every heartbeat it compares `latest_policy_version` with the version it has applied (not with the previous heartbeat), so a failed download is retried until it succeeds. A correct agent rarely reaches the limits (heartbeat at most 1 per 10 s, policy only when the version changes). Until the SV-Client follow-up (T-014) makes the agent honour `Retry-After`, a `GET /policy` that keeps failing is retried with the agent's own backoff (about 1, 2, 4 s), so its 4th request within about 8 s gets a 429; the bucket then refills and the next attempt succeeds. Downloads are level-triggered: however many saves happen between two heartbeats, the agent downloads only the newest version, once.
+4. The parent API allows 300 requests/min per client IP before the body is read, then 60/min per session (T-050). Behind one NAT (family, school, CGNAT) every device shares the per-IP bucket, and it is checked first, so heavy traffic from a neighbour can still delay a logged-in parent by `Retry-After` seconds. `PUT` is idempotent: a retry whose 200 was lost gets 200 `changed:false`, not an error. `POST /children` and `POST /enroll-codes` are not: the dashboard must not retry them automatically.
 
 ### 10.3 Daily bandwidth budget (PC used 24 h, worst case)
 
 | Item | Calculation | MB/day |
 |---------|------|---------|
-| Heartbeat | 1 440–1 570 × ~0.9 KB | 1.3–1.4 |
+| Heartbeat (WS up, 50–60 s beat) | 1 440–1 570 × ~0.9 KB | 1.3–1.4 |
 | WS ping/pong | 3 456 × ~0.22 KB | 0.75 |
 | Events (aggregated) | ~300 events × ~120 B, gzip | < 0.05 |
-| Policy (when changed) | a few times × 5 KB | < 0.05 |
+| Policy (when changed) | a few times × 5–8 KB per device (the whole signed body every save; 2 000 domains ≈ 170 KB, the 20 000 cap ≈ 1.7 MB) | < 0.05 (typical) |
 | Token refresh | 96 × ~0.93 KB (on the existing HTTP/2 connection) | ≈ 0.09 |
 | Upstream DNS | Same with or without OGK (the cache even reduces it) | — |
-| **Total** | | **≈ 2.3 MB** (< 3 MB, goal G6) |
+| **Total, WS up** | | **≈ 2.3 MB** (< 3 MB, goal G6) |
+
+**WS down (every PC until T-044).** The agent beats every 10 s, so 8 640 × 0.885 KB ≈ **7.6 MB/day** of heartbeats; with events, policy and token refresh (no WS ping/pong) the total is ≈ **7.8 MB/day**. The G6 total of 2.3 MB therefore holds only with the WS up; before T-044 it is exceeded by design, and the demo must say so. (The heartbeat limit, 12/min/device with burst 6, is not reached: 6 beats a minute.)
+
+Large domain lists change the Policy row: two saves of a 20 000-domain list already exceed G6, so few saves matter there. Caddy's `encode` does not help the agent, which sends `Accept-Encoding: identity`, so the whole body crosses the wire (T-020 measurement: a signature covers the whole body, so a delta is not possible without a protocol change).
 
 To reduce further: raise the ping to 45 s if the router allows it, or open the WS only while someone is using the PC.
 
@@ -695,6 +711,10 @@ These are normal-operation figures (1 570 beats a day; the 535 B covers HTTP/2, 
 | SQLite WAL, batched writes every 5 s | Little disk I/O |
 | 1 Hz time-counting tick using `monotonic()` | No CPU cost, immune to clock changes |
 
+### 10.5 Parent login budget (T-050)
+
+On an open HTTP/2 connection a login costs 1 RTT plus Argon2id (100–300 ms, at most 2 run in parallel) ≈ **0.15–0.4 s**. A cold start adds TCP + TLS + `GET /login` ≈ 3 RTT. Bytes on Ethernet: request ≈ 366 B (68 B JSON, the rest HPACK headers with the cookie and `X-CSRF-Token`, HTTP/2 frame headers, TLS record, TCP, IP), response ≈ 280 B (`{}` plus two `Set-Cookie`), ≈ 0.8 KB per login with the ACKs; a typical parent day (one handshake, login, about 20 API calls) ≈ 25–30 KB, negligible next to the agent's traffic (§10.3). Worst case: the Argon2 queue has no cap yet, so a flood of logins from many /64s delays every login (spec T-050 R7). A 423 means waiting up to 900 s; a login 429 carries `Retry-After` ≤ 6 s.
+
 ## 11. Wireshark labs
 
 > Only perform these on the team's own machines in the lab. Do not capture packets on other people's networks.
@@ -711,6 +731,9 @@ These are normal-operation figures (1 570 beats a day; the 535 B covers HTTP/2, 
 | L8 ARP | Ethernet | `arp` | Clear the ARP cache (`arp -d *`), observe the broadcast request/reply |
 | L9 DoH blocked | Ethernet | `tls.handshake.extensions_server_name contains "dns"` | Does any ClientHello to `cloudflare-dns.com` get through? |
 | L10 Offline/online | Ethernet | `http2 && frame contains "events"` | Unplug the network for 5 minutes, plug back in: how many requests does the event batch take, what size, any duplicates? |
+| L11 Heartbeat + 304 (lab only) | Ethernet | `tcp.port == 443 && http2.type in {0 1}` | HPACK size of the 2nd heartbeat; does the 304 have a DATA frame; is the ETag still `"v1"` after Caddy compression; which request gets 429 and what is `retry-after` |
+| L12 Save → delivery (T-020, lab only) | Server loopback (Caddy → Uvicorn, plain HTTP/1.1, no decryption) | `tcp.port == 8000 && http && (http.request.uri contains "/api/v1/" \|\| http.response)` | Publish with `OGK_ENV=dev uv run python tools/dev_enroll_code.py --publish --quota 3 3` and note the time T0. (1) Find the first heartbeat response with the new `latest_policy_version` and the `GET /policy` 200 that follows it: how long after T0 (before T-044 the WS is down, so expect ≈ 5 s on average and ≤ 10 s + 1.5 RTT, not 28 s or 60 s), and how much of the delay is waiting for the heartbeat, RTT and transmission time (`Content-Length` / link rate)? Why can the server not push it at T0 (NAT, no nudge before T-044)? (2) Compare `If-None-Match` with `ETag` and this 200 with an earlier 304: the parent changed about 10 bytes, how many bytes and TCP segments crossed the wire, does the body fit in IW10, why no delta (the signature covers the whole body)? (3) Publish 3 3, 4 4 and 5 5 within 10 s, then 5 5 again: how many `GET /policy` does the agent send and which version arrives, what does the 4th run print, is there a SYN between publish and delivery, why is there no 429? |
+| L13 Parent login (T-050, lab only) | Ethernet/Wi-Fi of the parent's browser; Caddy `tls internal` on `ogk.test` (`/etc/hosts`), `OGK_PUBLIC_ORIGIN=https://ogk.test`, demo account from `tools/dev_enroll_code.py`; start the browser with `SSLKEYLOGFILE` and load the key log in Wireshark | `tcp.port == 443 && (tls.handshake.type in {1 2} \|\| http2.headers.path contains "/auth/" \|\| http2.headers.set_cookie)` | (1) Frame sizes of the login POST's HEADERS and DATA and of the 200 response: which header fields are HPACK literals and which are indexed, how big is the next `GET /auth/session` HEADERS, what is the payload efficiency (compare with §10.5)? (2) Time from the POST's DATA frame to the response HEADERS (≈ Argon2) against the SYN→SYN-ACK RTT; send 5 wrong passwords: which attempt gets 423 and what is `retry-after`; is an unknown email answered faster (it must not be)? (3) Send 11 logins within 60 s from two browsers on the same host: what `retry-after` does the 429 carry? While logged in, send more than 300 requests/min with `curl` and no cookie from the same host: does the logged-in browser get 429 too? Explain with NAT (§10.2 item 4). |
 
 Procedure, traffic script and capture checker for labs L1–L3, L8 and L9: `docs/guides/WIRESHARK_LABS.md`.
 
@@ -735,6 +758,7 @@ if settings.dev and (path := os.getenv("SSLKEYLOGFILE")):
 | F4 Heartbeat | 7 + 4 | Persistent HTTP, ETag/304 | `[2-25]`, `[2-48]` |
 | F4 Urgent commands | 7 + 4 + 3 | WebSocket, ping, NAT traversal | `[4-64]`…`[4-68]`, `[3-104]` |
 | F4 Pairing | 7 | REST + token, status codes 404/409/410/429 | `[2-26]`…`[2-30]`, `[2-32]` |
+| F1.1–F1.2 Rule editing | 7 | `PUT` + optimistic concurrency (`base_version`, 409), new signed version, delivered by heartbeat + ETag | `[2-26]`…`[2-30]`, `[2-48]`, `[1-47]`…`[1-49]` |
 | F5 Transport channel | 5/6 (TLS) | TLS 1.3, ALPN, SNI, pinning | `[2-16]`, `[2-56]`, `[1-60]`…`[1-64]` |
 | F5 Session | 7 | Cookie HttpOnly/Secure/SameSite | `[2-32]`…`[2-41]` |
 | Lab network | 3 + 2 | DHCP, ARP, subnet, IPv6 | `[4-44]`…`[4-57]`, `[4-70]`, `[6-44]`…`[6-47]` |
