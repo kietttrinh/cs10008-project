@@ -1,14 +1,12 @@
 """Parent API (dashboard backend): ``PUT /children/{child_id}/policy`` — set quotas and the 7×48 grids (F1.1, F1.2).
 
 Routes are thin: validate the body (Pydantic, ``extra="forbid"``, strict), rate-limit per IP before
-the body is read, call one use case, return its result. The parent comes from ``current_parent``
-(always 401 until T-050); the client address is audited, never taken from the body. Logs carry ids
-and outcomes only: never the rules, the grids or the parent's name.
+the body is read (300/min), call one use case, return its result. The parent comes from
+``current_parent``, which also checks CSRF + ``Origin`` and the per-session bucket (T-050); the
+client address is audited, never taken from the body. Logs carry ids and outcomes only: never the
+rules, the grids or the parent's name.
 
-CSRF: this is a cookie-authenticated ``PUT``, so T-050 must add the synchronizer token + ``Origin``
-check together with the session. Until then the route is closed (401), which is why it is safe to wait.
-
-Owner: SV-Server · Task: T-020
+Owner: SV-Server · Task: T-020, T-050
 """
 
 from __future__ import annotations
@@ -23,7 +21,7 @@ from ogk_core.protocol.messages import INT32_MAX
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 from ogk_server.api.client_ip import client_ip
-from ogk_server.api.limits import limited_before_the_body, rate_limit
+from ogk_server.api.limits import limited_before_the_body, parent_ip_rate_limit
 from ogk_server.application.policy_edit import PolicyEdit
 from ogk_server.application.ports import Actor, UnitOfWork
 from ogk_server.application.publish_policy import PublishPolicy
@@ -33,12 +31,7 @@ from ogk_server.infra.uow import get_uow
 log = structlog.get_logger(__name__)
 
 
-async def parent_rate_limit(request: Request) -> None:
-    """60 parent-API requests per minute per client IP (04 §5.2); runs before the body is read."""
-    await rate_limit(request, request.app.state.parent_limiter)
-
-
-router = APIRouter(route_class=limited_before_the_body(parent_rate_limit))
+router = APIRouter(route_class=limited_before_the_body(parent_ip_rate_limit))
 
 
 def _valid_grid(text: str) -> str:

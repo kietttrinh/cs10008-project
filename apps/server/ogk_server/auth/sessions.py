@@ -20,7 +20,12 @@ from ogk_server.application.login import SESSION_TTL
 from ogk_server.settings import canonical_origin
 
 SESSION_COOKIE = "ogk_sid"
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})  # every other method must pass the CSRF check
 _SESSION_ATTRS = "Path=/; HttpOnly; Secure; SameSite=Lax"
+
+
+class CsrfFailed(Exception):
+    """403 ``csrf_failed``: missing or wrong ``X-CSRF-Token``, or an ``Origin`` that is not the dashboard's."""
 
 
 def new_session_id() -> tuple[str, str]:

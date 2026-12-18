@@ -1,12 +1,15 @@
 """Fixtures for end-to-end API tests: the real app with its real lifespan, on the test database.
 
-Owner: SV-Server · Task: T-011
+Owner: SV-Server · Task: T-011, T-050
 """
 
 from __future__ import annotations
 
 import os
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass, field
+from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -15,9 +18,12 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import FastAPI
 from ogk_server.application.enroll import CONSENT_VERSION, IssueEnrollCode
+from ogk_server.application.login import SESSION_TTL
 from ogk_server.application.ports import Actor
+from ogk_server.auth.sessions import SESSION_COOKIE, new_csrf_secret, new_session_id
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
+from ogk_server.infra.models import ParentSession
 from ogk_server.infra.uow import SqlUnitOfWork
 from ogk_server.main import create_app
 from ogk_server.settings import Settings
@@ -95,3 +101,41 @@ def call(app: FastAPI) -> Call:
             return await client.request(method, path, **kwargs)
 
     return _call
+
+
+@dataclass(frozen=True)
+class ParentLogin:
+    """A parent session opened straight in the database (what a successful login leaves behind)."""
+
+    sid: str = field(repr=False)
+    csrf: str = field(repr=False)
+
+    def headers(self, *, csrf: str | None = "own", origin: str | None = PUBLIC_ORIGIN) -> dict[str, str]:
+        """Cookie + ``Origin`` + ``X-CSRF-Token`` as the dashboard sends them; ``None`` leaves one out."""
+        headers = {"Cookie": f"{SESSION_COOKIE}={self.sid}"}
+        if origin is not None:
+            headers["Origin"] = origin
+        if csrf is not None:
+            headers["X-CSRF-Token"] = self.csrf if csrf == "own" else csrf
+        return headers
+
+
+OpenSession = Callable[..., Awaitable[ParentLogin]]
+
+
+@pytest.fixture
+def open_session(db: Database, clock: FixedClock) -> OpenSession:
+    """``await open_session(parent_id)`` → a logged-in session of that parent (12 h unless ``lifetime``)."""
+
+    async def _open(parent_id: uuid.UUID, lifetime: timedelta = SESSION_TTL) -> ParentLogin:
+        sid, id_hash = new_session_id()
+        csrf = new_csrf_secret()
+        async with db.sessions() as session, session.begin():
+            session.add(
+                ParentSession(
+                    id_hash=id_hash, parent_id=parent_id, expires_at=clock.wall() + lifetime, csrf_secret=csrf
+                )
+            )
+        return ParentLogin(sid, csrf)
+
+    return _open

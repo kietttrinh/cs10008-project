@@ -36,6 +36,7 @@ from ogk_server.auth.email_lookup import EmailHasher
 from ogk_server.infra.body_limit import BodySizeLimit
 from ogk_server.infra.clock import SystemClock
 from ogk_server.infra.db import SCHEMA_REVISION, Database
+from ogk_server.infra.field_cipher import PlainFieldCipher
 from ogk_server.infra.logging_setup import configure_logging
 from ogk_server.infra.nudger import NoPolicyNudge
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
@@ -51,7 +52,6 @@ HEARTBEAT_PER_MINUTE = 12  # spec T-012 §8 Q4: the agent retries every 10 s whi
 HEARTBEAT_BURST = 6
 POLICY_PER_MINUTE = 6  # review T-012 sec #1: a download follows a heartbeat that said "newer"
 POLICY_BURST = 3
-PARENT_PER_MINUTE = 60  # 04 §5.2: the parent API, per IP
 LOGIN_PER_MINUTE = 10  # 04 §5.2, /auth/login only
 PARENT_IP_PER_MINUTE = 300  # parent API before authentication (spec T-050 Q6)
 SESSION_PER_MINUTE = 60  # parent API per session after authentication
@@ -127,6 +127,8 @@ def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
     state.bindings = SingleChildBindings()  # T-094 replaces it with a query over device_profile
     state.device_cache = DeviceStatusCache(clock)  # current_device reads it; get_uow evicts revokes into it
     state.email_hasher = EmailHasher(keys.lookup)
+    state.field_cipher = PlainFieldCipher()  # AES-256-GCM adapter: T-051
+    state.public_origin = settings.public_origin  # CSRF Origin check; never the request's Host (02 §9)
     # What agents pin to verify policies and commands: the *policy* key, never the token key.
     state.server_pubkey = base64.b64encode(keys.policy.private.public_key().public_bytes_raw()).decode()
     state.policy_kid = keys.policy.kid
@@ -135,7 +137,6 @@ def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
     state.trusted_proxies = settings.trusted_proxies
     state.max_body_bytes = settings.max_body_bytes
     state.enroll_limiter = TokenBucketLimiter(capacity=ENROLL_PER_MINUTE, period_sec=60, clock=clock)
-    state.parent_limiter = TokenBucketLimiter(capacity=PARENT_PER_MINUTE, period_sec=60, clock=clock)
     state.refresh_limiter = TokenBucketLimiter(capacity=REFRESH_PER_MINUTE, period_sec=60, clock=clock)
     state.heartbeat_limiter = TokenBucketLimiter(  # per device: 6 at once, then one every 5 s
         capacity=HEARTBEAT_BURST, period_sec=60 * HEARTBEAT_BURST / HEARTBEAT_PER_MINUTE, clock=clock

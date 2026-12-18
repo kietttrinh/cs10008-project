@@ -5,7 +5,7 @@ Clients (the agent, the tray's translations) switch on ``code`` and never parse 
 Validation errors list *where* the input is wrong (``loc``, ``type``, ``msg``) but never echo the
 input itself: it may be a pairing code or a token.
 
-Owner: SV-Server · Task: T-011, T-012, T-020
+Owner: SV-Server · Task: T-011, T-012, T-020, T-050
 """
 
 from __future__ import annotations
@@ -22,11 +22,12 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ogk_server.application.enroll import EnrollCodeExpired, EnrollCodeNotFound, EnrollCodeUsed, EnrollError
 from ogk_server.application.heartbeat import DeviceMismatch, DeviceNotActive, HeartbeatError
+from ogk_server.application.login import NotAuthenticated
 from ogk_server.application.policy_sync import ChildIdRequired, NoPolicy
 from ogk_server.application.ports import NotFound
 from ogk_server.application.publish_policy import PolicyConflict
 from ogk_server.application.tokens import InvalidRefresh
-from ogk_server.auth.deps import NotAuthenticated
+from ogk_server.auth.sessions import CsrfFailed
 
 PROBLEM_JSON = "application/problem+json"
 _ENROLL_STATUS: dict[type[EnrollError], int] = {EnrollCodeNotFound: 404, EnrollCodeUsed: 409, EnrollCodeExpired: 410}
@@ -84,6 +85,10 @@ async def _policy_conflict(_request: Request, exc: Exception) -> JSONResponse:
 
 async def _not_authenticated(_request: Request, _exc: Exception) -> JSONResponse:
     return problem(401, "not_authenticated")
+
+
+async def _csrf_failed(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(403, "csrf_failed")
 
 
 async def _rate_limited(_request: Request, exc: Exception) -> JSONResponse:
@@ -144,6 +149,7 @@ def install_problem_handlers(app: FastAPI) -> None:
     app.add_exception_handler(NoPolicy, _no_policy)
     app.add_exception_handler(ChildIdRequired, _child_id_required)
     app.add_exception_handler(NotAuthenticated, _not_authenticated)
+    app.add_exception_handler(CsrfFailed, _csrf_failed)
     app.add_exception_handler(NotFound, _not_found)
     app.add_exception_handler(PolicyConflict, _policy_conflict)
     app.add_exception_handler(RateLimited, _rate_limited)
