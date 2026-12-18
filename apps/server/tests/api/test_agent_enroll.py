@@ -20,7 +20,7 @@ from ogk_core.protocol.messages import EnrollResponse
 from ogk_server.api.client_ip import client_ip
 from ogk_server.api.problems import PROBLEM_JSON
 from ogk_server.api.v1.agent import enroll_rate_limit, refresh_rate_limit
-from ogk_server.application.enroll import IssueEnrollCode
+from ogk_server.application.enroll import CONSENT_VERSION, IssueEnrollCode
 from ogk_server.application.ports import Actor
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
@@ -41,9 +41,10 @@ AGENT_IP = "203.0.113.7"
 
 
 async def _issue(db: Database, clock: FixedClock, family: Family) -> str:
-    return await IssueEnrollCode(SqlUnitOfWork(db.sessions, clock), clock)(
-        Actor.parent(family.parent_id), family.child_id
+    issued = await IssueEnrollCode(SqlUnitOfWork(db.sessions, clock), clock)(
+        Actor.parent(family.parent_id), family.child_id, CONSENT_VERSION, None
     )
+    return issued.code
 
 
 def _body(code: str, fingerprint: str = "f" * 64, **extra: Any) -> dict[str, Any]:
@@ -181,7 +182,7 @@ async def test_f4_5_behind_caddy_each_client_has_its_own_limit(
     code = await _issue(db, clock, family)
     assert (await _post(app, _body(code), peer="127.0.0.1", headers={"X-Forwarded-For": AGENT_IP})).status_code == 201
     async with db.sessions() as session:
-        (consent,) = (await session.scalars(select(AuditLog))).all()
+        (consent,) = (await session.scalars(select(AuditLog).where(AuditLog.action == "consent_recorded"))).all()
     assert consent.ip == AGENT_IP
 
 
