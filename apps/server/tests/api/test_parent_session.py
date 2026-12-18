@@ -197,3 +197,31 @@ async def test_f5_parent_api_is_limited_per_ip_after_300_before_the_body(call: C
         )
     _assert_problem(await call("PUT", _path(family.child_id), json={}, peer=PARENT_IP), 429, "rate_limited")
     assert (await call("PUT", _path(family.child_id), json={}, peer="198.51.100.21")).status_code == 401
+
+
+# --- the CSRF matrix: every unsafe parent route --------------------------------------------------
+
+
+def _unsafe_routes(family: Family) -> list[tuple[str, str, dict[str, Any] | None]]:
+    return [
+        ("PUT", _path(family.child_id), _body()),
+        ("POST", "/api/v1/children", {"display_name": "Bình", "birth_year": 2017}),
+        ("POST", "/api/v1/enroll-codes", {"child_id": str(family.child_id), "consent_version": "2026-12-17"}),
+        ("POST", "/api/v1/auth/logout", None),
+    ]
+
+
+async def test_f5_write_without_csrf_is_403(call: Call, family: Family, login: ParentLogin, db: Database) -> None:
+    for method, path, body in _unsafe_routes(family):
+        for csrf in (None, "wrong"):
+            response = await call(method, path, json=body, headers=login.headers(csrf=csrf), peer=PARENT_IP)
+            _assert_problem(response, 403, "csrf_failed")
+    assert await _written(db) == (0, 0)
+
+
+async def test_f5_cross_origin_post_is_403(call: Call, family: Family, login: ParentLogin, db: Database) -> None:
+    for method, path, body in _unsafe_routes(family):
+        for origin in ("https://evil.example", None):
+            response = await call(method, path, json=body, headers=login.headers(origin=origin), peer=PARENT_IP)
+            _assert_problem(response, 403, "csrf_failed")
+    assert await _written(db) == (0, 0)

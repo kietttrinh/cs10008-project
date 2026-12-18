@@ -293,7 +293,7 @@ async def test_f5_rehash_on_login_when_parameters_are_weaker(
     assert stored is not None and "t=2" in stored and "m=16" in stored
 
 
-async def test_f5_login_logs_no_email_password_or_cookie(call: Call, account: Parent) -> None:
+async def test_f5_no_secret_or_email_in_logs(call: Call, account: Parent) -> None:
     with capture_logs() as events:
         sid = _sid(await _login(call))
         await _login(call, secret=WRONG_PW)
@@ -310,3 +310,19 @@ async def test_f5_expired_sessions_are_deleted_at_login(
     await _login(call)
     async with db.sessions() as session:
         assert await session.scalar(select(func.count()).select_from(ParentSession)) == 1
+
+
+async def test_f5_no_plaintext_secrets_in_db(call: Call, app: FastAPI, account: Parent, db: Database) -> None:
+    """A leaked database holds no password, no session id and no email in the lookup column.
+
+    ``email_enc`` and ``account_name_enc`` are still clear text until T-051 (spec T-050 §8 R3).
+    """
+    sid = _sid(await _login(call))
+    async with db.sessions() as session:
+        parent = await session.get(Parent, account.id)
+        rows = list(await session.scalars(select(ParentSession)))
+    assert parent is not None
+    assert parent.pw_hash.startswith("$argon2id$") and RIGHT_PW not in parent.pw_hash
+    assert parent.email_hash == app.state.email_hasher.hash(EMAIL)  # keyed HMAC, not a plain SHA-256
+    assert parent.email_hash != hashlib.sha256(EMAIL.encode()).hexdigest()
+    assert [r.id_hash for r in rows] == [hash_session_id(sid)] and sid not in repr([r.id_hash for r in rows])
