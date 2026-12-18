@@ -1,11 +1,15 @@
 """Fixtures for end-to-end API tests: the real app with its real lifespan, on the test database.
 
-Owner: SV-Server · Task: T-011
+Owner: SV-Server · Task: T-011, T-050
 """
 
 from __future__ import annotations
 
+import os
+import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass, field
+from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -13,10 +17,13 @@ import httpx
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import FastAPI
-from ogk_server.application.enroll import IssueEnrollCode
+from ogk_server.application.enroll import CONSENT_VERSION, IssueEnrollCode
+from ogk_server.application.login import SESSION_TTL
 from ogk_server.application.ports import Actor
+from ogk_server.auth.sessions import SESSION_COOKIE, new_csrf_secret, new_session_id
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
+from ogk_server.infra.models import ParentSession
 from ogk_server.infra.uow import SqlUnitOfWork
 from ogk_server.main import create_app
 from ogk_server.settings import Settings
@@ -25,18 +32,29 @@ if TYPE_CHECKING:
     from conftest import Family, Seed
 
 AGENT_IP = "203.0.113.7"
+PUBLIC_ORIGIN = "https://ogk.test"  # the dashboard origin the CSRF checks compare against (T-050)
 
 Call = Callable[..., Awaitable[httpx.Response]]
 
 
-def _key_file(path: Path) -> Path:
-    path.write_bytes(Ed25519PrivateKey.generate().private_bytes_raw())
+def _raw_file(path: Path, raw: bytes) -> Path:
+    path.write_bytes(raw)
     path.chmod(0o600)
     return path
 
 
+def _key_file(path: Path) -> Path:
+    return _raw_file(path, Ed25519PrivateKey.generate().private_bytes_raw())
+
+
 @pytest.fixture
-def settings(tmp_path: Path, db: Database) -> Settings:
+def log_level() -> str:
+    """``OGK_LOG_LEVEL`` of the test server; a test that checks DEBUG lines parametrizes it."""
+    return "INFO"
+
+
+@pytest.fixture
+def settings(tmp_path: Path, db: Database, log_level: str) -> Settings:
     """Points at the same SQLite file as the `db` fixture, which already holds the schema."""
     return Settings(
         database_url=f"sqlite+aiosqlite:///{tmp_path / 'ogk.db'}",
@@ -44,6 +62,9 @@ def settings(tmp_path: Path, db: Database) -> Settings:
         token_kid="tok-2026-11",
         policy_key_file=_key_file(tmp_path / "policy.key"),
         policy_kid="srv-2026-11",
+        lookup_key_file=_raw_file(tmp_path / "lookup.key", os.urandom(32)),
+        public_origin=PUBLIC_ORIGIN,
+        log_level=log_level,
     )
 
 
@@ -65,7 +86,7 @@ def issue_code(db: Database, clock: FixedClock) -> Callable[[Family], Awaitable[
 
     async def _issue(family: Family) -> str:
         use_case = IssueEnrollCode(SqlUnitOfWork(db.sessions, clock), clock)
-        return await use_case(Actor.parent(family.parent_id), family.child_id)
+        return (await use_case(Actor.parent(family.parent_id), family.child_id, CONSENT_VERSION, None)).code
 
     return _issue
 
@@ -80,3 +101,41 @@ def call(app: FastAPI) -> Call:
             return await client.request(method, path, **kwargs)
 
     return _call
+
+
+@dataclass(frozen=True)
+class ParentLogin:
+    """A parent session opened straight in the database (what a successful login leaves behind)."""
+
+    sid: str = field(repr=False)
+    csrf: str = field(repr=False)
+
+    def headers(self, *, csrf: str | None = "own", origin: str | None = PUBLIC_ORIGIN) -> dict[str, str]:
+        """Cookie + ``Origin`` + ``X-CSRF-Token`` as the dashboard sends them; ``None`` leaves one out."""
+        headers = {"Cookie": f"{SESSION_COOKIE}={self.sid}"}
+        if origin is not None:
+            headers["Origin"] = origin
+        if csrf is not None:
+            headers["X-CSRF-Token"] = self.csrf if csrf == "own" else csrf
+        return headers
+
+
+OpenSession = Callable[..., Awaitable[ParentLogin]]
+
+
+@pytest.fixture
+def open_session(db: Database, clock: FixedClock) -> OpenSession:
+    """``await open_session(parent_id)`` → a logged-in session of that parent (12 h unless ``lifetime``)."""
+
+    async def _open(parent_id: uuid.UUID, lifetime: timedelta = SESSION_TTL) -> ParentLogin:
+        sid, id_hash = new_session_id()
+        csrf = new_csrf_secret()
+        async with db.sessions() as session, session.begin():
+            session.add(
+                ParentSession(
+                    id_hash=id_hash, parent_id=parent_id, expires_at=clock.wall() + lifetime, csrf_secret=csrf
+                )
+            )
+        return ParentLogin(sid, csrf)
+
+    return _open

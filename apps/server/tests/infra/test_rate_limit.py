@@ -1,6 +1,6 @@
 """Token bucket per key on the monotonic clock (04 §5.2: /enroll 5 per minute per IP).
 
-Owner: SV-Server · Task: T-011
+Owner: SV-Server · Task: T-011, T-050
 """
 
 from __future__ import annotations
@@ -62,3 +62,28 @@ def test_f4_5_memory_stays_bounded(clock: FixedClock) -> None:
     for i in range(1000):
         limiter.acquire(f"10.0.{i // 256}.{i % 256}")
     assert len(limiter) <= 100
+
+
+def test_f5_a_refilled_bucket_is_forgotten(clock: FixedClock) -> None:
+    """PRIVACY §2: an IP (or session hash) stays in RAM only while its bucket is not full again,
+    at most ``period_sec`` after its last request. A full bucket and no bucket behave the same."""
+    limiter = _limiter(clock)
+    for key in ("192.0.2.1", "192.0.2.2"):
+        for _ in range(5):
+            limiter.acquire(key)
+    clock.advance(timedelta(seconds=30))
+    for _ in range(5):
+        limiter.acquire("192.0.2.3")
+    assert len(limiter) == 3  # half refilled: still remembered
+    clock.advance(timedelta(seconds=31))
+    limiter.acquire("192.0.2.4")
+    assert len(limiter) == 2  # .1 and .2 are full again and gone; .3 is not full yet
+
+
+def test_f5_an_emptied_bucket_is_kept_until_it_refills(clock: FixedClock) -> None:
+    limiter = _limiter(clock)
+    for _ in range(5):
+        limiter.acquire("a")
+    clock.advance(timedelta(seconds=59))
+    limiter.acquire("b")
+    assert limiter.acquire("a") == 0 and len(limiter) == 2
