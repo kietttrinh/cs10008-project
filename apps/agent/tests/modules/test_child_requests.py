@@ -359,8 +359,10 @@ async def test_nt1_slow_store_write_does_not_starve_the_pipe(make: Callable[...,
         await asyncio.wait_for(h.bus.publish(MORE_TIME), 0.5)  # the handler only enqueues
         await h.until(entered.is_set)
         before = ticks
-        await asyncio.sleep(0.1)
-        assert ticks - before > 10  # the loop kept running while the write was blocked
+        # The loop must keep running while the write is blocked (the store waits up to 3 s). Wait for the ticks
+        # instead of counting them in a fixed 0.1 s: Windows timers tick every ~15.6 ms, so a 1 ms sleep can take
+        # 16 ms there and a fixed window holds only 6-10 ticks even when nothing is starved.
+        await h.until(lambda: ticks - before > 10, within=1.5)
         assert h.answers == []  # still not stored, so still not answered
         assert h.server.bodies == []  # and, above all, not sent: a POST before the write is a lost request
     finally:
