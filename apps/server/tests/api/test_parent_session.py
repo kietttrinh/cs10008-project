@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from ogk_core.domain.schedule import Schedule
 from ogk_server.api.problems import PROBLEM_JSON
+from ogk_server.application.enroll import CONSENT_VERSION
 from ogk_server.auth.sessions import hash_session_id
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import AuditLog, Parent, ParentSession, Policy
@@ -206,7 +207,7 @@ def _unsafe_routes(family: Family) -> list[tuple[str, str, dict[str, Any] | None
     return [
         ("PUT", _path(family.child_id), _body()),
         ("POST", "/api/v1/children", {"display_name": "Bình", "birth_year": 2017}),
-        ("POST", "/api/v1/enroll-codes", {"child_id": str(family.child_id), "consent_version": "2026-12-17"}),
+        ("POST", "/api/v1/enroll-codes", {"child_id": str(family.child_id), "consent_version": CONSENT_VERSION}),
         ("POST", "/api/v1/auth/logout", None),
     ]
 
