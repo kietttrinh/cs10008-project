@@ -22,7 +22,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ogk_server.application.enroll import EnrollCodeExpired, EnrollCodeNotFound, EnrollCodeUsed, EnrollError
 from ogk_server.application.heartbeat import DeviceMismatch, DeviceNotActive, HeartbeatError
-from ogk_server.application.login import NotAuthenticated
+from ogk_server.application.login import AccountLocked, InvalidCredentials, NotAuthenticated
 from ogk_server.application.policy_sync import ChildIdRequired, NoPolicy
 from ogk_server.application.ports import NotFound
 from ogk_server.application.publish_policy import PolicyConflict
@@ -85,6 +85,16 @@ async def _policy_conflict(_request: Request, exc: Exception) -> JSONResponse:
 
 async def _not_authenticated(_request: Request, _exc: Exception) -> JSONResponse:
     return problem(401, "not_authenticated")
+
+
+async def _invalid_credentials(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(401, "invalid_credentials")  # the same body for every reason (no account enumeration)
+
+
+async def _account_locked(_request: Request, exc: Exception) -> JSONResponse:
+    if not isinstance(exc, AccountLocked):  # a real check: asserts vanish under -O
+        raise exc
+    return problem(423, "account_locked", headers={"Retry-After": str(exc.retry_after)})
 
 
 async def _csrf_failed(_request: Request, _exc: Exception) -> JSONResponse:
@@ -150,6 +160,8 @@ def install_problem_handlers(app: FastAPI) -> None:
     app.add_exception_handler(ChildIdRequired, _child_id_required)
     app.add_exception_handler(NotAuthenticated, _not_authenticated)
     app.add_exception_handler(CsrfFailed, _csrf_failed)
+    app.add_exception_handler(InvalidCredentials, _invalid_credentials)
+    app.add_exception_handler(AccountLocked, _account_locked)
     app.add_exception_handler(NotFound, _not_found)
     app.add_exception_handler(PolicyConflict, _policy_conflict)
     app.add_exception_handler(RateLimited, _rate_limited)

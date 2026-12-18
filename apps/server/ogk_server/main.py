@@ -27,12 +27,17 @@ from ogk_core.domain.clock import Clock
 
 from ogk_server.api.problems import install_problem_handlers, problem
 from ogk_server.api.v1.agent import router as agent_router
+from ogk_server.api.v1.auth import login_router as auth_login_router
+from ogk_server.api.v1.auth import router as auth_router
 from ogk_server.api.v1.parent import router as parent_router
+from ogk_server.application.login import new_unknown_account_throttle
 from ogk_server.application.profiles import SingleChildBindings
 from ogk_server.application.renew_policies import RenewPolicies
 from ogk_server.auth.device_cache import DeviceStatusCache
 from ogk_server.auth.device_tokens import DeviceTokenService
 from ogk_server.auth.email_lookup import EmailHasher
+from ogk_server.auth.passwords import PasswordService
+from ogk_server.auth.presession import PreSessionCsrf
 from ogk_server.infra.body_limit import BodySizeLimit
 from ogk_server.infra.clock import SystemClock
 from ogk_server.infra.db import SCHEMA_REVISION, Database
@@ -43,6 +48,7 @@ from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.rate_limit import TokenBucketLimiter
 from ogk_server.infra.uow import SqlUnitOfWork
 from ogk_server.settings import DEFAULT_MAX_BODY_BYTES, Settings, load_server_keys
+from ogk_server.web.routes import pages as web_pages
 from ogk_server.web.routes import router as web_router
 from ogk_server.workers.policy_renewal import PolicyRenewalWorker
 
@@ -91,7 +97,10 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
 
     app.include_router(agent_router, prefix="/api/v1")
     app.include_router(parent_router, prefix="/api/v1")
+    app.include_router(auth_login_router, prefix="/api/v1")
+    app.include_router(auth_router, prefix="/api/v1")
     app.include_router(web_router)
+    app.include_router(web_pages)
     return app
 
 
@@ -128,6 +137,9 @@ def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
     state.device_cache = DeviceStatusCache(clock)  # current_device reads it; get_uow evicts revokes into it
     state.email_hasher = EmailHasher(keys.lookup)
     state.field_cipher = PlainFieldCipher()  # AES-256-GCM adapter: T-051
+    state.passwords = PasswordService()  # Argon2id in worker threads behind one shared limiter
+    state.unknown_accounts = new_unknown_account_throttle(clock)  # emails without an account lock too
+    state.presession = PreSessionCsrf(clock)  # login form CSRF; its key lives in RAM only
     state.public_origin = settings.public_origin  # CSRF Origin check; never the request's Host (02 §9)
     # What agents pin to verify policies and commands: the *policy* key, never the token key.
     state.server_pubkey = base64.b64encode(keys.policy.private.public_key().public_bytes_raw()).decode()
