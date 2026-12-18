@@ -22,11 +22,17 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import PureWindowsPath
+from time import monotonic, sleep
 from typing import Any
 
+import structlog
+
 from ogk_agent.ipc.pipe_server import FrameEnd, PipeClosed, read_exactly, read_frame
-from ogk_agent.platform.ports import NamedPipeApi
+from ogk_agent.platform.ports import NamedPipeApi, PipePeer
 from ogk_agent.platform.windows.pipe_api import Win32PipeApi
+
+log = structlog.get_logger()
 
 _WORKERS = 3  # at most: one connect, or one read plus one write
 
@@ -42,6 +48,7 @@ class WindowsPipeConnection:
         api: NamedPipeApi,
         executor: ThreadPoolExecutor,
         pipe: object,
+        peer: PipePeer,
         *,
         on_closed: Callable[[], None],
     ) -> None:
@@ -49,14 +56,22 @@ class WindowsPipeConnection:
         self._executor = executor
         self._pipe = pipe
         self._on_closed = on_closed
-        self._session_id = api.client_session(pipe)  # asked of the OS, once, at connect time
+        self._peer = peer
         self._abort = api.new_signal()
         self._pending: set[asyncio.Future[Any]] = set()
         self._closing: asyncio.Task[None] | None = None
 
     @property
     def session_id(self) -> int | None:
-        return self._session_id
+        return self._peer.session_id
+
+    @property
+    def peer_pid(self) -> int | None:
+        return self._peer.pid
+
+    @property
+    def peer_creation_time(self) -> int | None:
+        return self._peer.creation_time
 
     async def read_frame(self) -> bytes | FrameEnd:
         return await read_frame(lambda size: read_exactly(self._read_some, size))
@@ -111,8 +126,10 @@ class _Instance:
         self.executor = ThreadPoolExecutor(max_workers=_WORKERS, thread_name_prefix="ogk-pipe")
         self.free = asyncio.Event()  # set while no client holds the instance
         self.free.set()
-        self.connecting: asyncio.Future[bool] | None = None
+        self.accept_lock = asyncio.Lock()
+        self.connecting: asyncio.Future[PipePeer | None] | None = None
         self.connection: WindowsPipeConnection | None = None
+        self.last_refusal_log = float("-inf")
 
 
 class WindowsPipeServer:
@@ -121,9 +138,9 @@ class WindowsPipeServer:
     Owner: SV-Client · Task: T-015
     """
 
-    def __init__(self, api: NamedPipeApi | None = None) -> None:
+    def __init__(self, api: NamedPipeApi | None = None, *, image_path: PureWindowsPath | None = None) -> None:
         # Building the object touches no Windows API; `start` is the first call.
-        self._api: NamedPipeApi = api if api is not None else Win32PipeApi()
+        self._api: NamedPipeApi = api if api is not None else Win32PipeApi(image_path=image_path)
         self._instance: _Instance | None = None
 
     async def start(self) -> None:
@@ -134,14 +151,22 @@ class WindowsPipeServer:
         instance = self._instance
         if instance is None:
             raise PipeClosed
-        await instance.free.wait()
-        if self._instance is not instance or not await self._connect(instance):
-            raise PipeClosed
-        instance.free.clear()
-        instance.connection = WindowsPipeConnection(
-            self._api, instance.executor, instance.pipe, on_closed=instance.free.set
-        )
-        return instance.connection
+        async with instance.accept_lock:
+            await instance.free.wait()
+            if self._instance is not instance:
+                raise PipeClosed
+            peer = await self._connect(instance)
+            if peer is None or self._instance is not instance:
+                raise PipeClosed
+            try:
+                instance.connection = WindowsPipeConnection(
+                    self._api, instance.executor, instance.pipe, peer, on_closed=instance.free.set
+                )
+            except Exception:
+                self._api.disconnect(instance.pipe)
+                raise
+            instance.free.clear()
+            return instance.connection
 
     async def stop(self) -> None:
         instance, self._instance = self._instance, None
@@ -158,16 +183,35 @@ class WindowsPipeServer:
         self._api.close(instance.pipe)
         instance.executor.shutdown(wait=True)  # every call has returned, so this is immediate
 
-    async def _connect(self, instance: _Instance) -> bool:
-        """Wait for a client; a cancelled wait keeps the pending call for the next `accept`."""
+    async def _connect(self, instance: _Instance) -> PipePeer | None:
+        """Keep the worker result for the next accept if this waiter is cancelled."""
         if instance.connecting is None:
             instance.connecting = asyncio.get_running_loop().run_in_executor(
-                instance.executor, self._api.connect, instance.pipe, instance.stop_signal
+                instance.executor, self._accept_peer, instance
             )
-        future = instance.connecting
         try:
-            connected = await asyncio.shield(future)
-        finally:
-            if future.done():
-                instance.connecting = None
-        return connected and self._instance is instance
+            peer = await asyncio.shield(instance.connecting)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            instance.connecting = None
+            raise
+        instance.connecting = None
+        return peer
+
+    def _accept_peer(self, instance: _Instance) -> PipePeer | None:
+        """Free the sole pipe instance immediately if the client image is wrong."""
+        refusals = 0
+        while self._api.connect(instance.pipe, instance.stop_signal):
+            peer = self._api.client_peer(instance.pipe)
+            if peer is not None:
+                return peer
+            self._api.disconnect(instance.pipe)
+            refusals += 1
+            now = monotonic()
+            if now - instance.last_refusal_log >= 10:
+                log.warning("pipe_peer_refused", code="peer_unverified", count=refusals)
+                instance.last_refusal_log = now
+            if refusals > 20:
+                sleep(0.05)
+        return None

@@ -5,6 +5,7 @@ Owner: SV-Client · Task: T-090
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from pathlib import Path
 
@@ -15,9 +16,8 @@ from ogk_agent.platform.fake.dns_config import FakeDnsConfigurator
 from ogk_agent.platform.fake.pipe import FakePipeConnection, FakePipeServer
 from ogk_agent.platform.fake.session import FakeSessionInfo
 from ogk_agent.service import agent as agent_module
-from ogk_agent.service.bus_messages import LockRequested, SessionChanged
+from ogk_agent.service.bus_messages import LockRequested, SessionChanged, TrayLost
 from ogk_core.protocol import ipc
-from structlog.testing import capture_logs
 
 from apps.agent.tests.modules.test_tray_bridge import until
 
@@ -46,22 +46,24 @@ def module_of[T](agent: agent_module.Agent, kind: type[T]) -> T:
     return next(module for module in agent.modules if isinstance(module, kind))
 
 
-async def connect(server: FakePipeServer) -> FakePipeConnection:
-    client = server.connect(1)
+async def connect(
+    server: FakePipeServer, *, pid: int | None = None, creation_time: int | None = None
+) -> FakePipeConnection:
+    client = server.connect(1, peer_pid=pid, peer_creation_time=creation_time)
     client.client_send_message(ipc.Hello(session_id=1, tray_version="1"))
     return client
 
 
 def test_nt1_the_windows_agent_serves_the_pipe_and_leaves_the_coordinator_out() -> None:
     agent = build(FakePipeServer())
-    assert names(agent)[-1] == "tray_bridge"
+    assert names(agent)[-2:] == ["tray_bridge", "tray_supervisor"]
     assert "lock_coordinator" not in names(agent)
 
 
 def test_f1_1_overlay_mode_wires_the_coordinator_after_the_bridge(tmp_path: Path) -> None:
     (tmp_path / "config.toml").write_text('lock_mode = "overlay"\n', encoding="utf-8")
     # Modules stop in reverse order: the coordinator clears the screen while the pipe still works.
-    assert names(build(FakePipeServer()))[-2:] == ["tray_bridge", "lock_coordinator"]
+    assert names(build(FakePipeServer()))[-3:] == ["tray_bridge", "tray_supervisor", "lock_coordinator"]
 
 
 @pytest.mark.parametrize("platform", ["darwin", "linux"])
@@ -97,6 +99,7 @@ async def test_nt1_the_wired_bridge_reports_the_meter_status() -> None:
     server = FakePipeServer()
     agent = build(server)
     bridge = module_of(agent, TrayBridge)
+    bridge._presence._admit_hello = None
     await bridge.start()
     try:
         client = await connect(server)
@@ -117,6 +120,7 @@ async def test_f1_1_each_lock_mode_sends_its_own_message_only(
     (tmp_path / "config.toml").write_text(f'lock_mode = "{mode}"\n', encoding="utf-8")
     server = FakePipeServer()
     agent = build(server)
+    module_of(agent, TrayBridge)._presence._admit_hello = None
     started = [m for m in agent.modules if isinstance(m, TrayBridge | LockCoordinator)]
     for module in started:
         await module.start()
@@ -139,16 +143,195 @@ async def test_nt1_logoff_reaches_the_coordinator_before_the_bridge(tmp_path: Pa
     server = FakePipeServer()
     agent = build(server)
     bridge, coordinator = module_of(agent, TrayBridge), module_of(agent, LockCoordinator)
+    ended_sessions: list[int | None] = []
+
+    async def record_session(_event: TrayLost) -> None:
+        ended_sessions.append(coordinator._session_id)
+
+    agent.bus.subscribe(TrayLost, record_session)
+    bridge._presence._admit_hello = None
     await bridge.start()
     await coordinator.start()
     try:
         client = await connect(server)
         await client.next_message()
-        with capture_logs() as logs:
-            await agent.bus.publish(SessionChanged("logoff", 1))
-            await until(client.closed.is_set)
-        # A relaunch attempt would log a refusal: the coordinator had already forgotten the session.
-        assert "lock_tray_relaunch_refused" not in [entry["event"] for entry in logs]
+        await agent.bus.publish(SessionChanged("logoff", 1))
+        await until(client.closed.is_set)
+        assert ended_sessions == [None]
     finally:
         await coordinator.stop()
+        await bridge.stop()
+
+
+@pytest.mark.parametrize("mode", ["windows", "overlay"])
+async def test_t101_supervises_both_modes_and_stops_before_the_bridge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    from ogk_agent.modules.tray_supervisor import TraySupervisor
+    from ogk_agent.platform.fake.lock_screen import FakeTrayLauncher
+    from ogk_agent.service import tray_wiring
+
+    launcher = FakeTrayLauncher()
+    monkeypatch.setattr(tray_wiring, "_tray_launcher", lambda: launcher)
+    (tmp_path / "config.toml").write_text(f'lock_mode = "{mode}"\n', encoding="utf-8")
+    server = FakePipeServer()
+    agent = build(server)
+    bridge = module_of(agent, TrayBridge)
+    supervisor = module_of(agent, TraySupervisor)
+    assert agent.modules.index(bridge) < agent.modules.index(supervisor)
+    await bridge.start()
+    await supervisor.start()
+    try:
+        await until(lambda: launcher.launched_sessions == [1])
+        first = await connect(server, pid=launcher.last_pid, creation_time=launcher.last_creation_time)
+        await first.next_message()
+        first.client_close()
+        await until(lambda: launcher.launched_sessions == [1, 1])
+        second = await connect(server, pid=launcher.last_pid, creation_time=launcher.last_creation_time)
+        await second.next_message()
+        await agent.bus.publish(SessionChanged("logoff", 1))
+        await until(second.closed.is_set)
+        assert launcher.launched_sessions == [1, 1]
+        await agent.bus.publish(SessionChanged("logon", 1))
+        await until(lambda: launcher.launched_sessions == [1, 1, 1])
+        third = await connect(server, pid=launcher.last_pid, creation_time=launcher.last_creation_time)
+        await third.next_message()
+    finally:
+        await supervisor.stop()
+        await bridge.stop()
+    assert launcher.launched_sessions == [1, 1, 1]
+
+
+async def test_t101_expired_hello_never_opens_gate_when_replacement_is_pending(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ogk_agent.modules.tray_supervisor import TraySupervisor
+    from ogk_agent.platform.fake.clock import FakeClock
+    from ogk_agent.platform.fake.lock_screen import FakeTrayLauncher
+    from ogk_agent.service import tray_wiring
+    from ogk_agent.service.gate import EnforcementGate
+
+    launcher = FakeTrayLauncher()
+    monkeypatch.setattr(tray_wiring, "_tray_launcher", lambda: launcher)
+    server = FakePipeServer()
+    clock = FakeClock()
+    monkeypatch.setattr(agent_module, "SystemClock", lambda: clock)
+    agent = build(server)
+    bridge = module_of(agent, TrayBridge)
+    supervisor = module_of(agent, TraySupervisor)
+    gate = EnforcementGate(FakeSessionInfo(active=1))
+    gate.attach(agent.bus)
+    await bridge.start()
+    await supervisor.start()
+    try:
+        await until(lambda: supervisor._deadline is not None)
+        clock.advance(10)
+        supervisor._changed.set()
+        await until(lambda: launcher.last_pid == 2)
+        old = server.connect(1, peer_pid=1, peer_creation_time=1)
+        old.client_send_message(ipc.Hello(session_id=1, tray_version="1"))
+        await until(old.closed.is_set)
+        assert not gate.is_open
+        current = server.connect(1, peer_pid=2, peer_creation_time=2)
+        current.client_send_message(ipc.Hello(session_id=1, tray_version="1"))
+        await current.next_message()
+        assert gate.is_open
+    finally:
+        await supervisor.stop()
+        await bridge.stop()
+
+
+async def test_t101_already_running_tray_can_greet_as_soon_as_the_pipe_listens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ogk_agent.modules.tray_supervisor import TraySupervisor
+    from ogk_agent.platform.fake.lock_screen import FakeTrayLauncher
+    from ogk_agent.platform.ports import LaunchResult
+    from ogk_agent.service import tray_wiring
+
+    launcher = FakeTrayLauncher()
+    launcher.results = [LaunchResult("already_running", "running", 42)]
+    monkeypatch.setattr(tray_wiring, "_tray_launcher", lambda: launcher)
+    server = FakePipeServer()
+    agent = build(server)
+    bridge = module_of(agent, TrayBridge)
+    supervisor = module_of(agent, TraySupervisor)
+    await bridge.start()
+    try:
+        client = server.connect(1, peer_pid=42, peer_creation_time=1)
+        client.client_send_message(ipc.Hello(session_id=1, tray_version="1"))
+        await until(lambda: server.accepts >= 2)
+        # Let the conversation process Hello while the supervisor has yet to start.
+        for _ in range(8):
+            await asyncio.sleep(0)
+        assert not client.closed.is_set()
+        await supervisor.start()
+        assert isinstance(await client.next_message(), ipc.StatusUpdate)
+    finally:
+        await supervisor.stop()
+        await bridge.stop()
+
+
+@pytest.mark.parametrize("action", ["stop", "logoff"])
+async def test_t101_hello_admission_does_not_block_bridge_lifecycle(action: str) -> None:
+    from ogk_agent.service.supervisor import SupervisorConfig
+
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def stalled_admission(*_identity: int) -> bool:
+        entered.set()
+        await release.wait()
+        return True
+
+    server = FakePipeServer()
+    agent = build(server)
+    bridge = module_of(agent, TrayBridge)
+    bridge._presence._admit_hello = stalled_admission
+    await bridge.start()
+    client = server.connect(1, peer_pid=42, peer_creation_time=1)
+    client.client_send_message(ipc.Hello(session_id=1, tray_version="1"))
+    await until(entered.is_set)
+    try:
+        operation = bridge.stop() if action == "stop" else agent.bus.publish(SessionChanged("logoff", 1))
+        await asyncio.wait_for(operation, SupervisorConfig().stop_timeout)
+        release.set()
+        await until(client.closed.is_set)
+    finally:
+        release.set()
+        await bridge.stop()
+
+
+async def test_t101_hello_publish_finishes_after_read_timeout() -> None:
+    from ogk_agent.modules.tray_bridge import BridgeTimings
+    from ogk_agent.service.bus_messages import TrayConnected
+
+    async def allow(*_identity: int) -> bool:
+        return True
+
+    async def slow_subscriber(_event: TrayConnected) -> None:
+        await asyncio.sleep(0.05)
+
+    server = FakePipeServer()
+    agent = build(server)
+    bridge = module_of(agent, TrayBridge)
+    bridge._presence._admit_hello = allow
+    bridge._timings = BridgeTimings(hello_sec=0.02)
+    agent.bus.subscribe(TrayConnected, slow_subscriber)
+    await bridge.start()
+    try:
+        client = server.connect(1, peer_pid=42, peer_creation_time=1)
+        client.client_send_message(ipc.Hello(session_id=1, tray_version="1"))
+        assert isinstance(await client.next_message(), ipc.StatusUpdate)
+    finally:
+        await bridge.stop()
+
+
+async def test_t101_missing_peer_pid_is_refused_when_admission_is_required() -> None:
+    server = FakePipeServer()
+    bridge = module_of(build(server), TrayBridge)
+    await bridge.start()
+    try:
+        client = await connect(server)
+        await until(client.closed.is_set)
+    finally:
         await bridge.stop()

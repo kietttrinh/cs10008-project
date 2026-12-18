@@ -14,6 +14,7 @@ from ogk_agent.modules.base import AgentContext
 from ogk_agent.modules.lock_coordinator import LockCoordinator, LockState
 from ogk_agent.modules.tray_bridge import BridgeTimings, TrayBridge
 from ogk_agent.modules.tray_launcher import UnavailableTrayLauncher
+from ogk_agent.modules.tray_supervisor import TraySupervisor
 from ogk_agent.platform.fake.clock import FakeClock
 from ogk_agent.platform.fake.lock_screen import FakeTrayLauncher
 from ogk_agent.platform.fake.pipe import FakePipeConnection, FakePipeServer
@@ -58,7 +59,7 @@ async def test_nt1_show_fails_and_clear_is_silent_without_a_tray(bound: bool) ->
 
 
 async def test_nt1_the_placeholder_launcher_says_it_cannot_launch() -> None:
-    assert await UnavailableTrayLauncher().launch_in_session(CHILD) is False
+    assert (await UnavailableTrayLauncher().launch_in_session(CHILD)).status == "fault"
 
 
 class Overlay:
@@ -73,11 +74,12 @@ class Overlay:
         ctx = AgentContext(clock, TrustedTime(clock), tmp_path)
         presenter = PipeLockPresenter()
         self.launcher = FakeTrayLauncher()
+        self.supervisor = TraySupervisor(self.bus, ctx, launcher=self.launcher, sessions=self.sessions)
         self.coordinator = LockCoordinator(
             self.bus,
             ctx,
             presenter=presenter,
-            launcher=self.launcher,
+            request_tray=self.supervisor.request_recovery,
             gate=gate,
             session_info=self.sessions,
             tick_interval_sec=3600.0,
@@ -116,9 +118,12 @@ class Overlay:
 async def overlay(tmp_path: Path) -> AsyncIterator[Overlay]:
     wired = Overlay(tmp_path)
     await wired.bridge.start()
+    await wired.supervisor.start()
+    await until(lambda: wired.launcher.launched_sessions == [CHILD])
     await wired.coordinator.start()
     yield wired
     await wired.coordinator.stop()
+    await wired.supervisor.stop()
     await wired.bridge.stop()
 
 
@@ -155,7 +160,7 @@ async def test_nt1_logoff_does_not_relaunch_the_tray_in_the_ended_session(overla
     await client.next_message()
     await overlay.bus.publish(SessionChanged("logoff", CHILD))
     assert overlay.connected == [TrayConnected(CHILD), TrayLost()]
-    assert overlay.launcher.launched_sessions == []  # the coordinator forgot the session first
+    assert overlay.launcher.launched_sessions == [CHILD]  # only the initial launch
 
 
 async def test_nt1_a_lost_tray_is_relaunched_and_the_lock_returns(overlay: Overlay) -> None:
@@ -165,7 +170,7 @@ async def test_nt1_a_lost_tray_is_relaunched_and_the_lock_returns(overlay: Overl
     await overlay.bus.publish(LockRequested("parent_lock", "Parent"))
     assert isinstance(await client.next_message(), ipc.ShowLockScreen)
     client.client_close()
-    await until(lambda: overlay.launcher.launched_sessions == [CHILD])
+    await until(lambda: overlay.launcher.launched_sessions == [CHILD, CHILD])
     replacement = await overlay.tray()
     assert await replacement.next_message() == ipc.ClearLockScreen(generation=1)  # nothing is replayed
     assert await replacement.next_message() == ipc.TodayReport(items=[])

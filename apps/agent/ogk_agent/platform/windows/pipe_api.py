@@ -17,10 +17,12 @@ from __future__ import annotations
 import contextlib
 from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Any
+from pathlib import PureWindowsPath
+from typing import Any, Protocol
 
 from ogk_agent.ipc.pipe_server import PipeNameTaken
-from ogk_agent.platform.ports import NamedPipeApi
+from ogk_agent.platform.ports import NamedPipeApi, PipePeer
+from ogk_agent.platform.windows.process_image import PROCESS_QUERY_LIMITED_INFORMATION, Win32ProcessImage
 
 PIPE_NAME = r"\\.\pipe\ogk"
 # SYSTEM: everything. Interactive users (IU): 0x12019b = read and write data, attributes and
@@ -57,16 +59,52 @@ def _load_win32_create_surface() -> _Win32CreateSurface:
     return _Win32CreateSurface(pywintypes, win32file, win32pipe, win32security)
 
 
+class PipePeerCalls(Protocol):
+    """The kernel calls needed to verify a connected peer.
+
+    Owner: SV-Client · Task: T-101
+    """
+
+    def client_pid(self, pipe: object) -> int: ...
+
+    def open_process(self, pid: int, access: int) -> Any: ...
+
+    def image(self, handle: Any) -> str: ...
+
+    def creation_time(self, handle: Any) -> int: ...
+
+    def session_of_pid(self, pid: int) -> int | None: ...
+
+    def close(self, handle: Any) -> None: ...
+
+
+class _Win32PeerCalls(Win32ProcessImage):
+    def client_pid(self, pipe: object) -> int:
+        import win32pipe
+
+        return int(win32pipe.GetNamedPipeClientProcessId(pipe))
+
+
 class Win32PipeApi(NamedPipeApi):
     """`NamedPipeApi` on Windows. Errors become `OSError` with a fixed code.
 
     Owner: SV-Client · Task: T-015
     """
 
-    def __init__(self, *, name: str = PIPE_NAME, sddl: str = PIPE_SDDL, win32: Any = None) -> None:
+    def __init__(
+        self,
+        *,
+        name: str = PIPE_NAME,
+        sddl: str = PIPE_SDDL,
+        win32: Any = None,
+        image_path: PureWindowsPath | None = None,
+        peer_calls: PipePeerCalls | None = None,
+    ) -> None:
         self._name = name
         self._sddl = sddl
         self._win32 = win32  # optional fake Win32 surface for platform-neutral tests
+        self._image_path = image_path
+        self._peer_calls = peer_calls if peer_calls is not None else _Win32PeerCalls()
 
     def create(self) -> object:
         win32 = self._win32 if self._win32 is not None else _load_win32_create_surface()
@@ -145,18 +183,30 @@ class Win32PipeApi(NamedPipeApi):
                 return False
             return _finish(pipe, overlapped, abort) == len(data)
 
-    def client_session(self, pipe: object) -> int | None:
-        """PID of the client as the kernel knows it, then the session of that process."""
-        import pywintypes
-        import win32pipe
+    def client_peer(self, pipe: object) -> PipePeer | None:
+        """Verify the image before accepting any messages from the pipe.
 
-        from ogk_agent.platform.windows.session import WtsSessionInfo
-
-        try:
-            pid = win32pipe.GetNamedPipeClientProcessId(pipe)
-        except pywintypes.error:
+        Owner: SV-Client · Task: T-101
+        """
+        if self._image_path is None:
             return None
-        return WtsSessionInfo().session_of_pid(pid)
+        calls = self._peer_calls
+        try:
+            pid = calls.client_pid(pipe)
+            handle = calls.open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION)
+            try:
+                # Read the image and creation time from the same process handle so Hello
+                # can match the instance supervised by the service, even if a PID is reused.
+                if calls.client_pid(pipe) != pid or calls.image(handle).casefold() != str(self._image_path).casefold():
+                    return None
+                session = calls.session_of_pid(pid)
+                return None if session is None else PipePeer(session, pid, calls.creation_time(handle))
+            finally:
+                calls.close(handle)
+        except Exception as error:
+            if isinstance(error, OSError) or hasattr(error, "winerror"):
+                return None
+            raise
 
     def disconnect(self, pipe: object) -> None:
         import pywintypes

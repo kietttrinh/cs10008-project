@@ -18,6 +18,7 @@ import pytest
 from ogk_agent.modules.base import AgentContext
 from ogk_agent.modules.lock_coordinator import LockCoordinator, LockState
 from ogk_agent.modules.screen_time import ScreenTimeMeter
+from ogk_agent.modules.tray_supervisor import TraySupervisor
 from ogk_agent.platform.fake.clock import FakeClock
 from ogk_agent.platform.fake.lock_screen import FakeLockPresenter, FakeTrayLauncher
 from ogk_agent.platform.fake.session import FakeSessionInfo
@@ -71,11 +72,12 @@ class Stack:
             session_info=self.sessions,
             tick_interval_sec=3600.0,  # tests call tick_once() themselves
         )
+        self.supervisor = TraySupervisor(self.bus, self.ctx, launcher=FakeTrayLauncher(), sessions=self.sessions)
         self.coordinator = LockCoordinator(
             self.bus,
             self.ctx,
             presenter=self.presenter,
-            launcher=FakeTrayLauncher(),
+            request_tray=self.supervisor.request_recovery,
             gate=self.gate,
             session_info=self.sessions,
             tick_interval_sec=3600.0,
@@ -119,10 +121,12 @@ class Stack:
             self.clock.w = wall
             self.ctx.trusted_time.sync(wall)
         await self.meter.start()
+        await self.supervisor.start()
         await self.coordinator.start()
 
     async def stop(self) -> None:
         await self.coordinator.stop()
+        await self.supervisor.stop()
         await self.meter.stop()
         self.bus.close()
 
@@ -169,6 +173,9 @@ class Stack:
     async def run(self, seconds: float, *, step: float = 1.0) -> None:
         for _ in range(round(seconds / step)):
             self.clock.advance(step)
+            self.supervisor._changed.set()
+            for _ in range(12):
+                await asyncio.sleep(0)
             await self.bus.publish(UserInput(0))
             await self.meter.tick_once()
             await self.coordinator.tick()
