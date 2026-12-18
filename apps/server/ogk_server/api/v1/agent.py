@@ -5,7 +5,7 @@ Routes are thin: validate the body (Pydantic, ``extra="forbid"``), rate-limit, c
 return its message. Errors are raised by the use cases and rendered as problem+json
 (``api/problems.py``). Logs carry ids and outcomes only: never a code, a token or a header.
 
-Owner: SV-Server · Task: T-011, T-012, T-040
+Owner: SV-Server · Task: T-011, T-012, T-040, T-050
 """
 
 from __future__ import annotations

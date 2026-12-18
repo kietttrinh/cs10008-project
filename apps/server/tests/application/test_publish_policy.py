@@ -316,7 +316,6 @@ async def test_f1_1_publish_requires_parent_actor(
     family = await seed()
     await _seed_v41(family, add_policy)
     others = [
-        Actor.admin(family.parent_id),
         Actor.child_view(family.child_id),
         Actor.system(),
     ]

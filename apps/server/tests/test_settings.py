@@ -1,6 +1,6 @@
-"""Server settings from OGK_* variables and loading of the two Ed25519 keys (token vs policy).
+"""Server settings from OGK_* variables and loading of the server keys (token, policy, lookup).
 
-Owner: SV-Server · Task: T-011
+Owner: SV-Server · Task: T-011, T-050
 """
 
 from __future__ import annotations
@@ -13,7 +13,14 @@ from pathlib import Path
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat
-from ogk_server.settings import KeyFileError, Settings, load_server_keys, load_signing_key
+from ogk_server.settings import (
+    KeyFileError,
+    Settings,
+    canonical_origin,
+    load_raw_key,
+    load_server_keys,
+    load_signing_key,
+)
 from pydantic import ValidationError
 
 posix_only = pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes; Windows uses ACLs")
@@ -33,11 +40,14 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
         "OGK_TOKEN_KID": "tok-2026-11",
         "OGK_POLICY_KEY_FILE": str(_write_key(tmp_path / "policy.key")),
         "OGK_POLICY_KID": "srv-2026-11",
+        "OGK_LOOKUP_KEY_FILE": str(_write_key(tmp_path / "lookup.key", os.urandom(32))),
+        "OGK_PUBLIC_ORIGIN": "https://ogk.example",
     }
     for name, value in values.items():
         monkeypatch.setenv(name, value)
     monkeypatch.delenv("OGK_DATABASE_URL", raising=False)
-    monkeypatch.delenv("OGK_TRUSTED_PROXIES", raising=False)
+    for name in ("OGK_TRUSTED_PROXIES", "OGK_LOG_LEVEL", "OGK_MAX_BODY_BYTES"):
+        monkeypatch.delenv(name, raising=False)
     return values
 
 
@@ -50,10 +60,23 @@ def test_settings_read_ogk_environment_with_safe_defaults(env: dict[str, str]) -
     assert settings.policy_kid == "srv-2026-11"
     assert settings.database_url == "sqlite+aiosqlite:///./ogk.db"
     assert settings.trusted_proxies == frozenset({IPv4Address("127.0.0.1")})  # Caddy on the same host
+    assert settings.lookup_key_file == Path(env["OGK_LOOKUP_KEY_FILE"])
+    assert settings.public_origin == "https://ogk.example"
+    assert (settings.log_level, settings.max_body_bytes) == ("INFO", 262_144)  # never DEBUG by default
 
 
-@pytest.mark.parametrize("missing", ["OGK_TOKEN_KEY_FILE", "OGK_TOKEN_KID", "OGK_POLICY_KEY_FILE", "OGK_POLICY_KID"])
-def test_settings_require_both_keys_and_their_kids(
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "OGK_TOKEN_KEY_FILE",
+        "OGK_TOKEN_KID",
+        "OGK_POLICY_KEY_FILE",
+        "OGK_POLICY_KID",
+        "OGK_LOOKUP_KEY_FILE",
+        "OGK_PUBLIC_ORIGIN",  # login checks Origin against it (spec T-050 §3)
+    ],
+)
+def test_settings_require_every_key_and_the_public_origin(
     env: dict[str, str], monkeypatch: pytest.MonkeyPatch, missing: str
 ) -> None:
     """No built-in key: a server must never start with a default (and thus public) secret."""
@@ -73,6 +96,10 @@ def test_settings_parse_trusted_proxies_as_ip_addresses(env: dict[str, str], mon
         ("OGK_TRUSTED_PROXIES", '["caddy.local"]'),  # a host name is not an address: no DNS lookups here
         ("OGK_TOKEN_KID", "tok 2026"),
         ("OGK_POLICY_KID", "k" * 33),  # policy.kid is String(32)
+        ("OGK_LOG_LEVEL", "TRACE"),
+        ("OGK_LOG_LEVEL", "ERROR"),  # would hide the WARNINGs the security tests rely on
+        ("OGK_MAX_BODY_BYTES", "0"),
+        ("OGK_MAX_BODY_BYTES", "999999999"),
     ],
 )
 def test_settings_reject_malformed_values(
@@ -93,6 +120,63 @@ def test_settings_are_immutable(env: dict[str, str]) -> None:
     settings = Settings()
     with pytest.raises(ValidationError):
         settings.token_kid = "other"  # type: ignore[misc]
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "https://ogk.example",
+        "https://dash.ogk.example:8443",
+        "http://127.0.0.1:8000",  # local development without TLS
+        "http://localhost:8000",
+        "http://[::1]:8000",
+    ],
+)
+def test_settings_accept_a_canonical_public_origin(
+    env: dict[str, str], monkeypatch: pytest.MonkeyPatch, origin: str
+) -> None:
+    monkeypatch.setenv("OGK_PUBLIC_ORIGIN", origin)
+    assert Settings().public_origin == origin
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "http://ogk.example",  # a real host without TLS: cookies and passwords in clear text
+        "https://ogk.example/",  # a browser's Origin never has a path, not even "/"
+        "https://ogk.example/dashboard",
+        "https://OGK.example",  # browsers send the host in lower case
+        "https://ogk.example:443",  # browsers drop the default port
+        "https://ogk.example?x=1",
+        "https://ogk.example#top",
+        "https://user@ogk.example",
+        "ogk.example",
+        "ftp://ogk.example",
+        "https://ogk.example:99999",
+        "",
+    ],
+)
+def test_settings_refuse_a_public_origin_a_browser_would_never_send(
+    env: dict[str, str], monkeypatch: pytest.MonkeyPatch, origin: str
+) -> None:
+    monkeypatch.setenv("OGK_PUBLIC_ORIGIN", origin)
+    with pytest.raises(ValidationError, match="OGK_PUBLIC_ORIGIN"):
+        Settings()
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("https://Ogk.Example", "https://ogk.example"),
+        ("https://ogk.example:443", "https://ogk.example"),
+        ("http://[::1]:80", "http://[::1]"),
+        ("https://ogk.example/", None),
+        ("null", None),  # what a sandboxed page sends
+        ("https://ogk.example:x", None),
+    ],
+)
+def test_canonical_origin(value: str, expected: str | None) -> None:
+    assert canonical_origin(value) == expected
 
 
 # --- load_signing_key ------------------------------------------------------------------------
@@ -154,18 +238,49 @@ def test_key_errors_never_reveal_key_bytes(tmp_path: Path) -> None:
     assert raw.hex() not in str(caught.value) and repr(raw) not in str(caught.value)
 
 
+# --- load_raw_key (lookup key) ---------------------------------------------------------------
+
+
+def test_load_raw_key_reads_exactly_the_requested_length(tmp_path: Path) -> None:
+    raw = os.urandom(32)
+    assert load_raw_key(_write_key(tmp_path / "k", raw), 32) == raw
+
+
+@posix_only
+def test_settings_refuse_unsafe_lookup_key(env: dict[str, str]) -> None:
+    """Spec T-050 §5: the lookup key is a secret like the signing keys; the server must not start."""
+    Path(env["OGK_LOOKUP_KEY_FILE"]).chmod(0o644)
+    with pytest.raises(KeyFileError, match="owner only"):
+        load_server_keys(Settings())
+
+
+@pytest.mark.parametrize("length", [16, 31, 64])
+def test_lookup_key_must_be_32_raw_bytes(env: dict[str, str], length: int) -> None:
+    _write_key(Path(env["OGK_LOOKUP_KEY_FILE"]), b"k" * length)
+    with pytest.raises(KeyFileError, match="32 raw bytes"):
+        load_server_keys(Settings())
+
+
+def test_missing_lookup_key_stops_the_server(env: dict[str, str]) -> None:
+    Path(env["OGK_LOOKUP_KEY_FILE"]).unlink()
+    with pytest.raises(KeyFileError, match="not found"):
+        load_server_keys(Settings())
+
+
 # --- load_server_keys ------------------------------------------------------------------------
 
 
 def test_load_server_keys_returns_both_keys_with_their_kids(env: dict[str, str]) -> None:
     keys = load_server_keys(Settings())
     assert (keys.token.kid, keys.policy.kid) == ("tok-2026-11", "srv-2026-11")
+    assert keys.lookup == Path(env["OGK_LOOKUP_KEY_FILE"]).read_bytes()
     assert keys.token.private.public_key().public_bytes_raw() != keys.policy.private.public_key().public_bytes_raw()
 
 
 def test_server_keys_never_show_private_keys_in_repr(env: dict[str, str]) -> None:
     keys = load_server_keys(Settings())
     assert "Ed25519PrivateKey" not in repr(keys)
+    assert repr(keys.lookup) not in repr(keys) and "lookup" not in repr(keys)
 
 
 def test_f4_5_token_and_policy_keys_must_be_different(env: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> None:
