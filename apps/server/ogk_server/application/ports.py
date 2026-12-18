@@ -201,10 +201,11 @@ class ParentRepo(Protocol):
     async def record_failure(
         self, parent_id: uuid.UUID, now: datetime, max_failures: int, lock_for: timedelta
     ) -> datetime | None:
-        """One atomic ``UPDATE … RETURNING``: count a wrong password; the ``locked_until`` it set, if any.
+        """One atomic ``UPDATE … RETURNING``: count a wrong password; ``locked_until`` if the account is locked.
 
         A lock that has expired starts a new count. The ``max_failures``-th failure sets
         ``locked_until = now + lock_for`` and resets the count, so parallel failures cannot pass it.
+        While a lock is running the row is left as is (no count, no extension) and its end is returned.
         """
         ...
 
@@ -223,10 +224,18 @@ class SessionRepo(Protocol):
     """Parent sessions, found by ``SHA256(session id)``: the hash is the credential."""
 
     async def add_if_hash_matches(
-        self, parent_id: uuid.UUID, expected_pw_hash: str, id_hash: str, expires_at: datetime, csrf_secret: str
+        self,
+        parent_id: uuid.UUID,
+        expected_pw_hash: str,
+        id_hash: str,
+        expires_at: datetime,
+        csrf_secret: str,
+        *,
+        now: datetime,
     ) -> bool:
         """Insert the session only if ``parent.pw_hash`` still equals ``expected_pw_hash`` (compare-and-set,
-        spec T-085 §3.14): a password reset committed after the verification blocks the login."""
+        spec T-085 §3.14) and the account is not locked at ``now``: a password reset or a lock committed
+        after the verification blocks the login."""
         ...
 
     async def get(self, id_hash: str) -> SessionRecord | None: ...

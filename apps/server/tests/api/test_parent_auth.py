@@ -201,8 +201,9 @@ async def test_f5_unknown_email_and_wrong_password_look_the_same(call: Call, acc
 async def test_f5_lockout_after_5_failures_even_with_right_password(
     call: Call, account: Parent, clock: FixedClock
 ) -> None:
-    for _ in range(5):
+    for _ in range(4):
         _assert_problem(await _login(call, secret=WRONG_PW), 401, "invalid_credentials")
+    _assert_problem(await _login(call, secret=WRONG_PW), 423, "account_locked")  # the 5th failure sets the lock
     locked = await _login(call)
     _assert_problem(locked, 423, "account_locked")
     assert 1 <= int(locked.headers["Retry-After"]) <= 15 * 60
@@ -212,8 +213,9 @@ async def test_f5_lockout_after_5_failures_even_with_right_password(
 
 
 async def test_f5_unknown_email_locks_like_a_real_one(call: Call) -> None:
-    for _ in range(5):
+    for _ in range(4):
         _assert_problem(await _login(call, email="nobody@ogk.example"), 401, "invalid_credentials")
+    _assert_problem(await _login(call, email="nobody@ogk.example"), 423, "account_locked")  # 5th sets the lock
     locked = await _login(call, email="nobody@ogk.example")
     _assert_problem(locked, 423, "account_locked")
     assert int(locked.headers["Retry-After"]) >= 1

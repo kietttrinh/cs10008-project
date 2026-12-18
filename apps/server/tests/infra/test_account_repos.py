@@ -112,6 +112,21 @@ async def test_after_the_lock_expires_a_new_count_starts(db: Database, clock: Fi
     assert (row.failed_logins, row.locked_until) == (1, None)
 
 
+async def test_f5_failures_during_the_lock_neither_count_nor_extend_it(
+    db: Database, clock: FixedClock, seed: Seed
+) -> None:
+    """Guesses already past the lock check (a burst) still report the lock and cannot push it further."""
+    family = await seed()
+    for _ in range(5):
+        await _fail(db, clock, family.parent_id)
+    until = clock.wall() + LOCK
+    clock.advance(timedelta(minutes=1))
+    for _ in range(6):
+        assert await _fail(db, clock, family.parent_id) == until
+    row = await _parent_row(db, family.parent_id)
+    assert (row.failed_logins, row.locked_until) == (0, until)
+
+
 async def test_f5_parallel_failures_cannot_exceed_5(db: Database, clock: FixedClock, seed: Seed) -> None:
     """Five wrong passwords at the same moment: one atomic UPDATE each, so the fifth locks."""
     family = await seed()
@@ -158,7 +173,7 @@ async def _add_session(
 ) -> bool:
     async with SqlUnitOfWork(db.sessions, clock) as u:
         added = await u.sessions.add_if_hash_matches(
-            family.parent_id, expected, id_hash, clock.wall() + timedelta(hours=ttl), "csrf"
+            family.parent_id, expected, id_hash, clock.wall() + timedelta(hours=ttl), "csrf", now=clock.wall()
         )
         await u.commit()
     return added
@@ -259,3 +274,12 @@ async def test_parent_and_session_repositories_are_gone_after_the_block(uow: Sql
         _ = uow.parents
     with pytest.raises(AttributeError):
         _ = uow.sessions
+
+
+async def test_f5_no_session_is_added_while_the_account_is_locked(db: Database, clock: FixedClock, seed: Seed) -> None:
+    """The lock is checked again inside the insert: a right guess verified during a burst gets nothing."""
+    family = await seed()
+    await _set(db, family.parent_id, locked_until=clock.wall() + LOCK)
+    assert await _add_session(db, clock, family, "x") is False
+    clock.advance(LOCK)
+    assert await _add_session(db, clock, family, "x") is True  # an expired lock does not block

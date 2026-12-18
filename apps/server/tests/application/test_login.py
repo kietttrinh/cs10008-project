@@ -116,6 +116,14 @@ async def _fail_times(login: PasswordLogin, n: int, email: str = EMAIL) -> None:
             await login(email, "wrong password")
 
 
+async def _lock(login: PasswordLogin, email: str = EMAIL) -> None:
+    """Five wrong passwords: four 401s, then the fifth sets the lock and already answers 423."""
+    await _fail_times(login, 4, email)
+    with pytest.raises(AccountLocked) as locked:
+        await login(email, "wrong password")
+    assert locked.value.retry_after == 15 * 60
+
+
 # --- PasswordLogin ---------------------------------------------------------------------------
 
 
@@ -168,7 +176,7 @@ async def test_f5_admin_role_row_cannot_log_in(
 async def test_f5_lockout_after_5_failures_even_with_right_password(
     db: Database, clock: FixedClock, login: PasswordLogin, passwords: SpyPasswords, parent_id: uuid.UUID
 ) -> None:
-    await _fail_times(login, 5)
+    await _lock(login)
     verified = passwords.verified
     with pytest.raises(AccountLocked) as locked:
         await login(EMAIL, RIGHT_PW)
@@ -183,17 +191,43 @@ async def test_f5_lockout_after_5_failures_even_with_right_password(
 async def test_f5_lock_ends_after_15_minutes_with_5_new_attempts(
     db: Database, clock: FixedClock, login: PasswordLogin, parent_id: uuid.UUID
 ) -> None:
-    await _fail_times(login, 5)
+    await _lock(login)
     clock.advance(timedelta(minutes=15))
     await _fail_times(login, 4)  # a new count: four more do not lock
     assert isinstance(await login(EMAIL, RIGHT_PW), LoggedIn)
 
 
 async def test_f5_unknown_email_locks_like_a_real_one(login: PasswordLogin, parent_id: uuid.UUID) -> None:
-    await _fail_times(login, 5, "nobody@ogk.example")
+    await _lock(login, "nobody@ogk.example")
     with pytest.raises(AccountLocked) as locked:
         await login("nobody@ogk.example", RIGHT_PW)
     assert locked.value.retry_after == 15 * 60
+
+
+class LockDuringVerify(PasswordService):
+    """A burst: other guesses lock the account while this one is being verified."""
+
+    def __init__(self, db: Database, parent_id: uuid.UUID, clock: FixedClock) -> None:
+        super().__init__(HASHER)
+        self._db, self._parent_id, self._clock = db, parent_id, clock
+
+    async def verify(self, stored: str, password: str) -> tuple[bool, str | None]:
+        result = await super().verify(stored, password)
+        await _set(self._db, self._parent_id, failed_logins=0, locked_until=self._clock.wall() + timedelta(minutes=15))
+        return result
+
+
+@pytest.mark.parametrize("password", [RIGHT_PW, "wrong password"])
+async def test_f5_guesses_past_the_lock_check_all_get_423_and_no_session(
+    db: Database, clock: FixedClock, throttle: UnknownAccountThrottle, parent_id: uuid.UUID, password: str
+) -> None:
+    """Security review M1: the lock set during the burst wins, and right and wrong guesses look the same."""
+    login = _login(db, clock, LockDuringVerify(db, parent_id, clock), throttle)
+    with pytest.raises(AccountLocked) as locked:
+        await login(EMAIL, password)
+    assert locked.value.retry_after == 15 * 60
+    assert await _sessions(db) == []
+    assert (await _parent(db, parent_id)).failed_logins == 0  # the lock was neither counted on nor extended
 
 
 async def test_f5_weaker_hash_is_replaced_at_login(

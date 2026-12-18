@@ -4,8 +4,12 @@
 pre-session CSRF token and validation already ran in the route): lock check (account or
 unknown-email throttle) → read-only lookup by ``email_hash`` → Argon2 verify in a worker thread
 (dummy when there is no usable account) → failure: one atomic ``record_failure``; success: one
-write transaction that inserts the session only if ``pw_hash`` is unchanged (compare-and-set),
-clears the counter, stores a rehash and drops expired sessions.
+write transaction that inserts the session only if ``pw_hash`` is unchanged (compare-and-set) and
+the account is not locked, clears the counter, stores a rehash and drops expired sessions.
+
+The lock is read before Argon2 only to skip the work; it is enforced again in the write. Guesses
+that passed the first check together (a burst) all get 423 once a parallel guess has set the lock,
+right or wrong, so the burst learns nothing; the failure that sets the lock answers 423 too.
 
 Unknown email, wrong password and a role other than ``parent`` give the same ``InvalidCredentials``
 after the same Argon2 work, so status, body and timing do not reveal whether an account exists.
@@ -19,6 +23,7 @@ import math
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from typing import NoReturn
 
 import structlog
 from ogk_core.domain.clock import Clock
@@ -99,11 +104,12 @@ class PasswordLogin:
             raise AccountLocked(_seconds_until(parent.locked_until, now))
         if parent is None or parent.role != "parent":
             await self._passwords.verify_dummy(password)
-            self._unknown.record_failure(email_hash)
+            if wait := self._unknown.record_failure(email_hash):
+                raise AccountLocked(wait)
             raise InvalidCredentials
         ok, new_hash = await self._passwords.verify(parent.pw_hash, password)
         if not ok:
-            await self._record_failure(parent)
+            await self._record_failure(parent)  # 423 once the account is locked, this failure included
             raise InvalidCredentials
         if parent.totp_enabled:  # fail closed until T-099: never a session without the second factor
             log.warning("login_totp_not_supported", parent_id=str(parent.id))
@@ -112,8 +118,11 @@ class PasswordLogin:
 
     async def _record_failure(self, parent: ParentRecord) -> None:
         async with self._uow as u:
-            await u.parents.record_failure(parent.id, self._clock.wall(), MAX_FAILURES, LOCK_FOR)
+            now = self._clock.wall()
+            locked_until = await u.parents.record_failure(parent.id, now, MAX_FAILURES, LOCK_FOR)
             await u.commit()
+        if locked_until is not None:  # set now, or by a parallel guess while this one was verified
+            raise AccountLocked(_seconds_until(locked_until, now))
 
     async def _open_session(self, parent: ParentRecord, new_hash: str | None) -> LoggedIn:
         sid, id_hash = self._ids.new()  # always fresh: a cookie the browser sent is never adopted
@@ -121,16 +130,25 @@ class PasswordLogin:
         async with self._uow as u:
             now = self._clock.wall()
             added = await u.sessions.add_if_hash_matches(
-                parent.id, parent.pw_hash, id_hash, now + SESSION_TTL, csrf_secret
+                parent.id, parent.pw_hash, id_hash, now + SESSION_TTL, csrf_secret, now=now
             )
-            if not added:  # the password changed since it was verified (spec T-085 §3.14)
-                raise InvalidCredentials
+            if not added:
+                await self._refuse(u, parent.id, now)
             await u.parents.reset_failures(parent.id)
             if new_hash is not None:
                 await u.parents.set_pw_hash(parent.id, new_hash)
             await u.sessions.delete_expired_of(parent.id, now)
             await u.commit()
         return LoggedIn(sid, csrf_secret)
+
+    @staticmethod
+    async def _refuse(u: UnitOfWork, parent_id: uuid.UUID, now: datetime) -> NoReturn:
+        """Why the insert was refused, read in the same transaction: a lock set by a parallel guess
+        (423, as for a wrong guess, so a burst cannot tell right from wrong) or a password reset (401)."""
+        current = await u.parents.get(Actor.parent(parent_id))
+        if current.locked_until is not None and current.locked_until > now:
+            raise AccountLocked(_seconds_until(current.locked_until, now))
+        raise InvalidCredentials  # the password changed since it was verified (spec T-085 §3.14)
 
 
 def _seconds_until(moment: datetime, now: datetime) -> int:

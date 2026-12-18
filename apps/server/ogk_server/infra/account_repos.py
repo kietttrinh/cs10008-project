@@ -3,9 +3,11 @@
 Login runs before an actor exists, so the account is found by ``email_hash`` and the login
 writes take the id it found. Everything that must not race is one statement: the failure counter
 (``record_failure``, a single ``UPDATE … RETURNING``) and the session insert, which happens only
-if the password hash is still the one that was verified (``add_if_hash_matches``, an
-``INSERT … SELECT … WHERE pw_hash = :verified``; spec T-085 §3.14). Writes run in the Unit of
-Work's ``BEGIN IMMEDIATE`` transaction, so no other writer runs between check and write.
+if the password hash is still the one that was verified and the account is not locked
+(``add_if_hash_matches``, an ``INSERT … SELECT … WHERE pw_hash = :verified AND not locked``;
+spec T-085 §3.14), so a right guess verified during a burst cannot slip past a lock set meanwhile.
+Writes run in the Unit of Work's ``BEGIN IMMEDIATE`` transaction, so no other writer runs between
+check and write.
 
 Owner: SV-Server · Task: T-050
 """
@@ -16,7 +18,7 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, and_, case, delete, insert, literal, select, update
+from sqlalchemy import CursorResult, and_, case, delete, insert, literal, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ogk_server.application.ports import Actor, NotFound, ParentRecord, SessionRecord
@@ -66,16 +68,18 @@ class SqlParentRepo:
     async def record_failure(
         self, parent_id: uuid.UUID, now: datetime, max_failures: int, lock_for: timedelta
     ) -> datetime | None:
-        """Count one failure atomically; lock on the ``max_failures``-th (count back to 0)."""
+        """Count one failure atomically; lock on the ``max_failures``-th (count back to 0); a locked row stays as is."""
+        locked = and_(Parent.locked_until.is_not(None), Parent.locked_until > now)
         lock_expired = and_(Parent.locked_until.is_not(None), Parent.locked_until <= now)
         count = case((lock_expired, 0), else_=Parent.failed_logins) + 1
         locks_now = count >= max_failures
         stmt = (
             update(Parent)
             .where(Parent.id == parent_id)
-            .values(
-                failed_logins=case((locks_now, 0), else_=count),
+            .values(  # while locked nothing changes: a burst can neither count nor extend the lock
+                failed_logins=case((locked, Parent.failed_logins), (locks_now, 0), else_=count),
                 locked_until=case(
+                    (locked, Parent.locked_until),
                     (locks_now, literal(now + lock_for, UTCDateTime())),
                     (lock_expired, None),
                     else_=Parent.locked_until,
@@ -111,10 +115,18 @@ class SqlSessionRepo:
         self._s = session
 
     async def add_if_hash_matches(
-        self, parent_id: uuid.UUID, expected_pw_hash: str, id_hash: str, expires_at: datetime, csrf_secret: str
+        self,
+        parent_id: uuid.UUID,
+        expected_pw_hash: str,
+        id_hash: str,
+        expires_at: datetime,
+        csrf_secret: str,
+        *,
+        now: datetime,
     ) -> bool:
+        unlocked = or_(Parent.locked_until.is_(None), Parent.locked_until <= now)
         source = select(literal(id_hash), Parent.id, literal(expires_at, UTCDateTime()), literal(csrf_secret)).where(
-            Parent.id == parent_id, Parent.pw_hash == expected_pw_hash
+            Parent.id == parent_id, Parent.pw_hash == expected_pw_hash, unlocked
         )
         stmt = insert(ParentSession).from_select(["id_hash", "parent_id", "expires_at", "csrf_secret"], source)
         result = cast(CursorResult[Any], await self._s.execute(stmt))
