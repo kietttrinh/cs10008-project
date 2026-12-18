@@ -1,6 +1,6 @@
 """The client's real IP behind Caddy: X-Forwarded-For only from a trusted proxy (04 §5.2).
 
-Owner: SV-Server · Task: T-011
+Owner: SV-Server · Task: T-011, T-050
 """
 
 from __future__ import annotations
@@ -8,7 +8,7 @@ from __future__ import annotations
 from ipaddress import IPv4Address, IPv6Address, ip_address
 
 import pytest
-from ogk_server.api.client_ip import real_client_ip
+from ogk_server.api.client_ip import rate_limit_key, real_client_ip
 
 CADDY = frozenset({IPv4Address("127.0.0.1"), IPv6Address("::1")})
 
@@ -56,3 +56,19 @@ def test_f4_5_result_is_always_a_valid_address_or_unknown() -> None:
 def test_f4_5_ipv4_mapped_addresses_are_plain_ipv4(peer: str, xff: str | None, expected: str) -> None:
     """Uvicorn bound to `::` reports IPv4 peers as ::ffff:a.b.c.d: still the same trusted proxy / client."""
     assert real_client_ip(peer, xff, CADDY) == expected
+
+
+@pytest.mark.parametrize(
+    ("ip", "key"),
+    [
+        ("203.0.113.7", "203.0.113.7"),  # IPv4: one address, one bucket
+        ("2001:db8:1:2::7", "2001:db8:1:2::/64"),
+        ("2001:db8:1:2:ffff:ffff:ffff:ffff", "2001:db8:1:2::/64"),  # same /64: same bucket
+        ("2001:db8:1:3::7", "2001:db8:1:3::/64"),
+        ("::1", "::/64"),
+        ("unknown", "unknown"),
+    ],
+)
+def test_ipv6_clients_are_rate_limited_per_64(ip: str, key: str) -> None:
+    """A home or phone gets a whole /64 and may pick any address in it (spec T-050 §2)."""
+    assert rate_limit_key(ip) == key

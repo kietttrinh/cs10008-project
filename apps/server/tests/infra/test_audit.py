@@ -99,7 +99,7 @@ async def test_f4_4_system_actor_has_no_account_id(db: Database, clock: FixedClo
 
 
 async def test_f4_4_child_view_cannot_write_the_audit_log(db: Database, clock: FixedClock) -> None:
-    """The child only reads the log (NT5); audit rows record parents, admins and the system."""
+    """The child only reads the log (NT5); audit rows record parents and the system."""
     with pytest.raises(ValueError, match="child-view"):
         await _append(db, clock, actor=Actor.child_view(uuid.uuid4()))
     assert await _rows(db) == []
