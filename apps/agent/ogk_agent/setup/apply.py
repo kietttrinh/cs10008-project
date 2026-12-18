@@ -28,7 +28,7 @@ from ogk_agent.platform.ports import SecretStore
 from ogk_agent.platform.setup_ports import REG_DWORD, SetupHost, SetupHostError
 from ogk_agent.service.identity import SERVICE_NAME, service_texts
 from ogk_agent.service.status import StatusUnavailable, read_status
-from ogk_agent.setup.bundle import BundleError, apply_bundle, validate_bundle
+from ogk_agent.setup.bundle import BundleError, apply_bundle, provisioning_pending, validate_bundle
 from ogk_agent.setup.install_state import (
     INSTALL_STATE_FILENAME,
     InstallStateError,
@@ -50,14 +50,24 @@ def _provision_if_needed(
     reprovision: bool,
     secret_store: SecretStore,
 ) -> None:
-    """Provision on fresh install or `--reprovision`; keep existing enrollment on upgrade."""
-    # Treat the install as fresh if config.toml OR the sealed refresh token is missing.
-    is_fresh = not (data_dir / "config.toml").is_file() or secret_store.load("refresh_token") is None
-    if bundle_dir is not None and (is_fresh or reprovision):
-        validated = validate_bundle(bundle_dir)
+    """Provision on a fresh install, an interrupted provisioning or `--reprovision`; else keep the enrollment.
+
+    Freshness is read from the files on disk (no `config.toml`, or a `provision.pending` marker left by an
+    interrupted run). Without a bundle the secret store is never opened. With a bundle, a missing sealed token
+    also counts as fresh, so the bundle can repair it. An interrupted provisioning with no bundle to finish it
+    stops with a code instead of starting a half-provisioned service.
+    """
+    needs_provisioning = reprovision or not (data_dir / "config.toml").is_file() or provisioning_pending(data_dir)
+    if bundle_dir is not None and not needs_provisioning:
+        needs_provisioning = secret_store.load("refresh_token") is None
+    if bundle_dir is not None and needs_provisioning:
+        validated = validate_bundle(bundle_dir, data_dir=data_dir)
         apply_bundle(validated, data_dir=data_dir, secret_store=secret_store)
         host.lock_secrets_dir(data_dir / "secrets")
-    elif (data_dir / "secrets").is_dir():
+        return
+    if bundle_dir is None and provisioning_pending(data_dir):
+        raise BundleError("provision_incomplete")
+    if (data_dir / "secrets").is_dir():
         # Ensure `secrets` is locked even when upgrading without reprovisioning.
         host.lock_secrets_dir(data_dir / "secrets")
 

@@ -1,6 +1,8 @@
 """`setup remove`: strict-order uninstall that restores every setting before deleting (spec §0b, §2.4).
 
 Strict order (any failure in steps 1-4 aborts with exit 1 BEFORE anything is deleted):
+0. If `OGKService` exists with an image path other than the pinned OGK path, stop with `service_conflict` and touch
+   nothing (checked again right before step 5). A service already `DELETE_PENDING` skips disable and stop.
 1. Disable `OGKService`, clear failure actions, stop service (wait for PID exit), stop pinned tray.
 2. Restore DNS via `dns_restore`, restore DoH/browser policies via `doh_restore`, and sweep any
    remaining OGK firewall rules (`OGK-hard-*` group or `OGK block ` prefix only).
@@ -9,13 +11,15 @@ Strict order (any failure in steps 1-4 aborts with exit 1 BEFORE anything is del
    and left untouched.
 4. Verify BEFORE deleting (deletion gate — any failure exits 1 with nothing deleted):
    - no adapter (including disconnected and renamed ones) is left on loopback DNS;
-   - no DNS backup entry is unmatched (if any is, report it so the backup survives);
+   - no DNS backup entry that OGK pointed at loopback (`pointed`) is unmatched, DHCP or static (if any is,
+     report it so the backup survives);
    - an ordinary OS DNS lookup succeeds.
 5. Delete `OGKService` (wait out `DELETE_PENDING`), take ownership of `ProgramData\\OGK` (including
    `secrets`) and delete `ProgramData\\OGK`.
 6. Enumerate user profiles from `ProfileList`; refuse reparse points at every level (`AppData`,
    `Roaming`, `OGK`, `prefs.json`); delete only the regular file `prefs.json` and remove `OGK`
-   if empty.
+   if empty. This step runs after everything is gone, so it never aborts: a failure is reported as
+   `prefs_cleanup_skipped` and the next profile is tried.
 
 Owner: SV-Client · Task: T-060
 """
@@ -34,18 +38,43 @@ from ogk_agent.platform.setup_ports import REG_DWORD, SetupHost, SetupHostError
 from ogk_agent.service.dns_tools import dns_restore_report, doh_restore
 from ogk_agent.service.identity import SERVICE_NAME
 from ogk_agent.setup.install_state import INSTALL_STATE_FILENAME, InstallStateError, load_install_state
-from ogk_agent.setup.result import TRAY_SUBPATH, StepResult, has_loopback_adapter
+from ogk_agent.setup.result import (
+    SERVICE_SUBPATH,
+    TRAY_SUBPATH,
+    StepResult,
+    has_loopback_adapter,
+    normalize_bin_path,
+)
 
 log = structlog.get_logger()
 DEFAULT_VERIFY_HOST = "example.com"
 DNS_VERIFY_ATTEMPTS = 5
 DNS_VERIFY_PAUSE_SEC = 2.0
+_DELETE_PENDING = "DELETE_PENDING"
+
+
+def _service_conflict(host: SetupHost, install_dir: Path) -> StepResult | None:
+    """Refuse to touch an `OGKService` whose image path is not the pinned OGK path (another program, or a swap).
+
+    A service already marked for deletion (`DELETE_PENDING`) reports no image path and accepts no change, so there
+    is nothing to protect there. Checked before the first SCM change and again right before the delete.
+    """
+    service = host.query_service(SERVICE_NAME)
+    if not service.exists or service.state == _DELETE_PENDING:
+        return None
+    if normalize_bin_path(service.bin_path) == normalize_bin_path(str(install_dir / SERVICE_SUBPATH)):
+        return None
+    log.warning("setup_remove_aborted", code="service_conflict")
+    return StepResult(1, "service_conflict", "installer.conflict", {"reason": "service_conflict"})
 
 
 def _stop_enforcement(host: SetupHost, install_dir: Path) -> None:
-    """Step 1: disable, clear recovery, stop service and wait for PID exit, stop pinned tray."""
+    """Step 1: disable, clear recovery, stop service and wait for PID exit, stop pinned tray.
+
+    A service that is already `DELETE_PENDING` (error 1072) cannot be disabled or stopped: skip those two and go on.
+    """
     service = host.query_service(SERVICE_NAME)
-    if service.exists:
+    if service.exists and service.state != _DELETE_PENDING:
         host.set_service_disabled(SERVICE_NAME)
         host.clear_failure_actions(SERVICE_NAME)
         host.stop_service(SERVICE_NAME, timeout_sec=30.0)
@@ -77,26 +106,45 @@ def _restore_hide_fast_user_switching(host: SetupHost, data_dir: Path, reported:
         host.write_hide_fast_user_switching(saved.reg_type, saved.data)
 
 
+def _cleanup_one_profile(host: SetupHost, profile_root: Path) -> None:
+    """Delete `prefs.json` of one profile unless any level on the way is a reparse point."""
+    app_data = profile_root / "AppData"
+    roaming = app_data / "Roaming"
+    ogk_dir = roaming / "OGK"
+    prefs = ogk_dir / "prefs.json"
+    # Check every level, including the profile root itself, for a junction/symlink.
+    if any(host.inspect_path(level).is_reparse for level in (profile_root, app_data, roaming, ogk_dir, prefs)):
+        log.warning("setup_remove_reparse_skipped", code="reparse_point_skipped")
+        return
+    if prefs.is_file() and not prefs.is_symlink():
+        prefs.unlink(missing_ok=True)
+    if ogk_dir.is_dir() and not any(ogk_dir.iterdir()):
+        ogk_dir.rmdir()
+
+
 def _cleanup_user_prefs(host: SetupHost, reported: list[str]) -> None:
-    """Step 6: delete only regular `prefs.json` files across user profiles, refusing reparse points."""
-    for profile_root in host.list_user_profile_dirs():
-        app_data = profile_root / "AppData"
-        roaming = app_data / "Roaming"
-        ogk_dir = roaming / "OGK"
-        prefs = ogk_dir / "prefs.json"
-        # Check every level, including the profile root itself, for a junction/symlink.
-        if any(host.inspect_path(level).is_reparse for level in (profile_root, app_data, roaming, ogk_dir, prefs)):
-            log.warning("setup_remove_reparse_skipped", code="reparse_point_skipped")
-            continue
+    """Step 6: delete only regular `prefs.json` files across user profiles, refusing reparse points.
+
+    This runs after the service and the data are already gone, so it must never abort: any failure (the profile
+    list, an inspection, a file in use) is reported as `prefs_cleanup_skipped` and the next profile is tried.
+    The profile path is never logged (NT2).
+    """
+    try:
+        profiles = host.list_user_profile_dirs()
+    except Exception:
+        profiles = []
+        _report_prefs_skipped(reported)
+    for profile_root in profiles:
         try:
-            if prefs.is_file() and not prefs.is_symlink():
-                prefs.unlink(missing_ok=True)
-            if ogk_dir.is_dir() and not any(ogk_dir.iterdir()):
-                ogk_dir.rmdir()
-        except OSError:
-            # Never log the profile path (NT2); service and data are already removed, so report and continue.
-            log.warning("setup_remove_prefs_skipped", code="prefs_cleanup_skipped")
-            reported.append("prefs_cleanup_skipped")
+            _cleanup_one_profile(host, profile_root)
+        except Exception:
+            _report_prefs_skipped(reported)
+
+
+def _report_prefs_skipped(reported: list[str]) -> None:
+    log.warning("setup_remove_prefs_skipped", code="prefs_cleanup_skipped")
+    if "prefs_cleanup_skipped" not in reported:
+        reported.append("prefs_cleanup_skipped")
 
 
 def _delete_service_and_data(host: SetupHost, data_dir: Path) -> None:
@@ -155,6 +203,54 @@ def _verify_before_delete(
     return None
 
 
+def _restore_and_verify(
+    host: SetupHost,
+    *,
+    dns_configurator: SystemDnsConfigurator,
+    dns_backup: DnsBackup,
+    doh_blocker: DohBlocker,
+    install_dir: Path,
+    data_dir: Path,
+    verify_host: str,
+    sleep: Callable[[float], None],
+    reported: list[str],
+) -> StepResult | None:
+    """Steps 1 to 4: stop, restore everything, then the deletion gate. A non-None result means: delete nothing."""
+    if (conflict := _service_conflict(host, install_dir)) is not None:
+        return conflict
+    _stop_enforcement(host, install_dir)
+    restore_report = dns_restore_report(dns_configurator, dns_backup)
+    doh_restore(doh_blocker, clear_backup=False)
+    reported.extend(doh_blocker.unrestored_policies)
+    host.remove_ogk_firewall_rules()
+    _restore_hide_fast_user_switching(host, data_dir, reported)
+    gate_error = _verify_before_delete(host, dns_configurator, restore_report, verify_host, sleep=sleep)
+    if gate_error is not None:
+        return gate_error
+    return _service_conflict(host, install_dir)  # again, right before the delete
+
+
+def _remove_success(reported: list[str]) -> StepResult:
+    """The success result: plain `ok`, or `ok_reported` listing what was left alone (changed by someone else)."""
+    if reported:
+        detail = ", ".join(reported)
+        log.info("setup_remove_ok", code="ok_reported", count=len(reported))
+        return StepResult(0, "ok_reported", "installer.uninstall.reported", {"detail": detail})
+    log.info("setup_remove_ok", code="ok")
+    return StepResult(0, "ok", "installer.uninstall.done")
+
+
+def _remove_failure(exc: Exception) -> StepResult:
+    """Map a failure to exit 1: a known error keeps its fixed code, anything else is a plain `remove_failed`."""
+    if isinstance(exc, SetupHostError | DnsBackupError | DohBackupError | DohBusyError):
+        code = getattr(exc, "code", str(exc)) or "remove_failed"
+        log.warning("setup_remove_failed", code=code)
+    else:
+        code = "remove_failed"
+        log.warning("setup_remove_failed", code=code, error_type=type(exc).__name__)
+    return StepResult(1, code, "installer.uninstall.failed", {"code": code})
+
+
 def run_remove(
     *,
     host: SetupHost,
@@ -174,28 +270,21 @@ def run_remove(
     try:
         if not host.is_elevated():
             return StepResult(1, "not_elevated", "installer.not_elevated")
-        _stop_enforcement(host, install_dir)
-        restore_report = dns_restore_report(dns_configurator, dns_backup)
-        doh_restore(doh_blocker, clear_backup=False)
-        reported.extend(doh_blocker.unrestored_policies)
-        host.remove_ogk_firewall_rules()
-        _restore_hide_fast_user_switching(host, data_dir, reported)
-        if (
-            gate_error := _verify_before_delete(host, dns_configurator, restore_report, verify_host, sleep=sleep)
-        ) is not None:
-            return gate_error
+        refusal = _restore_and_verify(
+            host,
+            dns_configurator=dns_configurator,
+            dns_backup=dns_backup,
+            doh_blocker=doh_blocker,
+            install_dir=install_dir,
+            data_dir=data_dir,
+            verify_host=verify_host,
+            sleep=sleep,
+            reported=reported,
+        )
+        if refusal is not None:
+            return refusal
         _delete_service_and_data(host, data_dir)
         _cleanup_user_prefs(host, reported)
-    except (SetupHostError, DnsBackupError, DohBackupError, DohBusyError) as exc:
-        code = getattr(exc, "code", str(exc)) or "remove_failed"
-        log.warning("setup_remove_failed", code=code)
-        return StepResult(1, code, "installer.uninstall.failed", {"code": code})
     except Exception as exc:
-        log.warning("setup_remove_failed", code="remove_failed", error_type=type(exc).__name__)
-        return StepResult(1, "remove_failed", "installer.uninstall.failed", {"code": "remove_failed"})
-    if reported:
-        detail = ", ".join(reported)
-        log.info("setup_remove_ok", code="ok_reported", count=len(reported))
-        return StepResult(0, "ok_reported", "installer.uninstall.reported", {"detail": detail})
-    log.info("setup_remove_ok", code="ok")
-    return StepResult(0, "ok", "installer.uninstall.done")
+        return _remove_failure(exc)
+    return _remove_success(reported)

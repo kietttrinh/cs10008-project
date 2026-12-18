@@ -14,7 +14,13 @@ from pathlib import Path
 
 import structlog
 
-from ogk_agent.modules.dns_config import BACKUP_FILENAME, DnsBackup, adapter_guids_of, backup_matches_adapter
+from ogk_agent.modules.dns_config import (
+    BACKUP_FILENAME,
+    DnsBackup,
+    adapter_guids_of,
+    backup_matches_adapter,
+    is_ogk_loopback,
+)
 from ogk_agent.platform.ports import SystemDnsConfigurator
 from ogk_agent.platform.setup_ports import SetupHost, SetupHostError
 from ogk_agent.service.identity import SERVICE_NAME
@@ -74,19 +80,20 @@ def _check_loopback_and_bundle(
     is_ogk_upgrade: bool,
     bundle_dir: Path | None,
 ) -> StepResult | None:
-    """Refuse any foreign loopback resolver per adapter and validate the optional bundle."""
+    """Refuse any loopback resolver OGK did not write, per adapter, and validate the optional bundle."""
     adapters = dns_configurator.adapters()
     guids = adapter_guids_of(dns_configurator)
     saved = (DnsBackup(data_dir / BACKUP_FILENAME).load() or []) if is_ogk_upgrade else []
     for adapter in adapters:
         if not any(is_loopback_address(server) for server in adapter.servers):
             continue
-        if not backup_matches_adapter(saved, adapter, guids.get(adapter.index)):
+        # OGK's own only when the adapter is in the backup AND its servers are exactly what OGK writes.
+        if not (backup_matches_adapter(saved, adapter, guids.get(adapter.index)) and is_ogk_loopback(adapter)):
             log.warning("setup_preflight_failed", code="loopback_conflict")
             return StepResult(1, "loopback_conflict", "installer.conflict", {"reason": "loopback_conflict"})
     if bundle_dir is not None:
         try:
-            validate_bundle(bundle_dir)
+            validate_bundle(bundle_dir, data_dir=data_dir)
         except BundleError as exc:
             log.warning("setup_preflight_failed", code=exc.code)
             return StepResult(1, "bundle_invalid", "installer.bundle_invalid")

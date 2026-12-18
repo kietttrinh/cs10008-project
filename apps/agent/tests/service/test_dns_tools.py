@@ -57,6 +57,7 @@ def test_dns_restore_prints_count(tmp_path: Path, capsys: pytest.CaptureFixture[
     fake.set_servers(7, "ipv4", ("127.0.0.1",))
     backup = DnsBackup(tmp_path / "dns_backup.json")
     backup.save_if_absent([adapter])
+    backup.mark_pointed([adapter])  # the running service pointed it at loopback
     assert (
         entry.main(
             ["ogk-service", "dns-restore"],
@@ -224,6 +225,7 @@ def test_dns_restore_retries_a_transient_failure(tmp_path: Path) -> None:
     original = AdapterDns(1, "Ethernet", "ipv4", True, True, ("192.0.2.1",))
     backup = DnsBackup(tmp_path / "dns_backup.json")
     backup.save_if_absent([original])
+    backup.mark_pointed([original])
     configurator = _FlakyConfigurator([original], failures=2)
     configurator.set_servers(1, "ipv4", ("127.0.0.1",))
     sleeps: list[float] = []

@@ -15,6 +15,7 @@ from ogk_agent.platform.ports import AdapterDns
 from ogk_agent.platform.setup_ports import PathSecurity, RegistryValue, ServiceInfo
 from ogk_agent.setup.install_state import INSTALL_STATE_FILENAME, SavedRegValue, save_install_state_if_absent
 from ogk_agent.setup.remove import run_remove
+from ogk_agent.setup.result import SERVICE_SUBPATH, StepResult
 
 
 def _adapter(servers: tuple[str, ...], *, index: int = 1, dhcp: bool = False, up: bool = True) -> AdapterDns:
@@ -29,6 +30,7 @@ def test_t060_remove_executes_strict_order_and_cleans_up(tmp_path: Path) -> None
     # Set up DNS backup (original 8.8.8.8; currently on loopback 127.0.0.1).
     backup = DnsBackup(data_dir / BACKUP_FILENAME)
     backup.save_if_absent([_adapter(("8.8.8.8",))])
+    backup.mark_pointed([_adapter(("8.8.8.8",))])  # the running service pointed it at loopback
     dns = FakeDnsConfigurator([_adapter(("127.0.0.1",))])
     doh = FakeDohBlocker()
 
@@ -44,7 +46,7 @@ def test_t060_remove_executes_strict_order_and_cleans_up(tmp_path: Path) -> None
 
     host = FakeSetupHost(
         elevated=True,
-        service=ServiceInfo(exists=True, state="RUNNING", pid=555),
+        service=_ogk_service(install_dir),
         hide_fast_user_switching=dword_value(1),
         dns_lookup_ok=True,
         profile_dirs=[profile],
@@ -91,7 +93,7 @@ def test_t060_remove_aborts_before_delete_if_loopback_remains(tmp_path: Path) ->
     dns = FakeDnsConfigurator([_adapter(("127.0.0.1",), up=False)])
     host = FakeSetupHost(
         elevated=True,
-        service=ServiceInfo(exists=True, state="RUNNING", pid=555),
+        service=_ogk_service(tmp_path / "pf"),
         profile_dirs=[profile],
     )
 
@@ -125,14 +127,14 @@ def test_t060_remove_aborts_before_delete_if_renamed_adapter_stays_on_loopback(t
     # Old backup without GUID recorded "Ethernet", but the adapter was renamed to "Ethernet 2"
     # while still pointing at loopback 127.0.0.1.
     backup = DnsBackup(data_dir / BACKUP_FILENAME)
-    backup.save_if_absent(
-        [AdapterDns(index=1, alias="Ethernet", family="ipv4", up=True, dhcp=False, servers=("8.8.8.8",))]
-    )
+    original = AdapterDns(index=1, alias="Ethernet", family="ipv4", up=True, dhcp=False, servers=("8.8.8.8",))
+    backup.save_if_absent([original])
+    backup.mark_pointed([original])
     renamed = AdapterDns(index=1, alias="Ethernet 2", family="ipv4", up=True, dhcp=False, servers=("127.0.0.1",))
     dns = FakeDnsConfigurator([renamed])
     host = FakeSetupHost(
         elevated=True,
-        service=ServiceInfo(exists=True, state="RUNNING", pid=555),
+        service=_ogk_service(tmp_path / "pf"),
         profile_dirs=[profile],
     )
 
@@ -167,6 +169,7 @@ def test_t060_remove_aborts_before_delete_if_dns_backup_has_unmatched_entry(tmp_
     usb = AdapterDns(index=2, alias="USB LAN", family="ipv4", up=False, dhcp=False, servers=("1.1.1.1",))
     backup = DnsBackup(data_dir / BACKUP_FILENAME)
     backup.save_if_absent([eth, usb], guids={1: "aaaa-1111", 2: "bbbb-2222"})
+    backup.mark_pointed([eth, usb], guids={1: "aaaa-1111", 2: "bbbb-2222"})  # OGK pointed both
     backup_bytes_before = (data_dir / BACKUP_FILENAME).read_bytes()
 
     # Only Ethernet is currently present (on loopback before restore); USB LAN is missing.
@@ -176,7 +179,7 @@ def test_t060_remove_aborts_before_delete_if_dns_backup_has_unmatched_entry(tmp_
     )
     host = FakeSetupHost(
         elevated=True,
-        service=ServiceInfo(exists=True, state="RUNNING", pid=555),
+        service=_ogk_service(tmp_path / "pf"),
         dns_lookup_ok=True,
         profile_dirs=[profile],
     )
@@ -215,7 +218,7 @@ def test_t060_remove_aborts_before_delete_if_dns_lookup_fails(tmp_path: Path) ->
     dns = FakeDnsConfigurator([_adapter(("8.8.8.8",))])
     host = FakeSetupHost(
         elevated=True,
-        service=ServiceInfo(exists=True, state="RUNNING", pid=555),
+        service=_ogk_service(tmp_path / "pf"),
         dns_lookup_ok=False,
         profile_dirs=[profile],
     )
@@ -331,16 +334,15 @@ def test_t060_remove_restores_disconnected_and_renamed_adapter_by_guid_and_passe
     data_dir = tmp_path / "ProgramData" / "OGK"
     data_dir.mkdir(parents=True)
     backup = DnsBackup(data_dir / BACKUP_FILENAME)
-    backup.save_if_absent(
-        [AdapterDns(index=1, alias="Ethernet", family="ipv4", up=True, dhcp=False, servers=("8.8.8.8",))],
-        guids={1: "aaaa-1111"},
-    )
+    original = AdapterDns(index=1, alias="Ethernet", family="ipv4", up=True, dhcp=False, servers=("8.8.8.8",))
+    backup.save_if_absent([original], guids={1: "aaaa-1111"})
+    backup.mark_pointed([original], guids={1: "aaaa-1111"})
     # Same GUID, but now renamed, renumbered, disconnected, and still pointing at loopback.
     dns = FakeDnsConfigurator(
         [AdapterDns(index=9, alias="Office LAN", family="ipv4", up=False, dhcp=False, servers=("127.0.0.1",))],
         guids={9: "aaaa-1111"},
     )
-    host = FakeSetupHost(elevated=True, service=ServiceInfo(exists=True, state="RUNNING", pid=555), dns_lookup_ok=True)
+    host = FakeSetupHost(elevated=True, service=_ogk_service(tmp_path / "pf"), dns_lookup_ok=True)
 
     result = run_remove(
         host=host,
@@ -434,8 +436,9 @@ def test_t060_remove_keeps_doh_backup_when_dns_gate_aborts(tmp_path: Path) -> No
     usb = AdapterDns(index=2, alias="USB LAN", family="ipv4", up=False, dhcp=False, servers=("1.1.1.1",))
     dns_backup = DnsBackup(data_dir / BACKUP_FILENAME)
     dns_backup.save_if_absent([eth, usb], guids={1: "aaaa-1111", 2: "bbbb-2222"})
+    dns_backup.mark_pointed([eth, usb], guids={1: "aaaa-1111", 2: "bbbb-2222"})
     dns = FakeDnsConfigurator([eth], guids={1: "aaaa-1111"})
-    host = FakeSetupHost(elevated=True, service=ServiceInfo(exists=True, state="RUNNING", pid=555), dns_lookup_ok=True)
+    host = FakeSetupHost(elevated=True, service=_ogk_service(tmp_path / "pf"), dns_lookup_ok=True)
 
     result = run_remove(
         host=host,
@@ -592,7 +595,7 @@ def test_t060_remove_succeeds_under_locked_secrets_failure_model(tmp_path: Path)
     data_dir = tmp_path / "ProgramData" / "OGK"
     secrets_dir = data_dir / "secrets"
     secrets_dir.mkdir(parents=True)
-    host = FakeSetupHost(elevated=True, service=ServiceInfo(exists=True, state="RUNNING", pid=555), dns_lookup_ok=True)
+    host = FakeSetupHost(elevated=True, service=_ogk_service(tmp_path / "pf"), dns_lookup_ok=True)
     host.lock_secrets_dir(secrets_dir)
 
     result = run_remove(
@@ -605,4 +608,152 @@ def test_t060_remove_succeeds_under_locked_secrets_failure_model(tmp_path: Path)
     )
 
     assert result.exit_code == 0
+    assert not data_dir.exists()
+
+
+# ------------------------------------------------------------------------------------------ review round 2
+
+
+def _ogk_service(install_dir: Path, *, state: str = "RUNNING", pid: int | None = 555) -> ServiceInfo:
+    """An `OGKService` registered at the pinned, quoted image path of `install_dir`."""
+    return ServiceInfo(exists=True, bin_path=f'"{install_dir / SERVICE_SUBPATH}"', state=state, pid=pid)
+
+
+def _remove(host: FakeSetupHost, tmp_path: Path, data_dir: Path, dns: FakeDnsConfigurator | None = None) -> StepResult:
+    return run_remove(
+        host=host,
+        dns_configurator=dns or FakeDnsConfigurator([_adapter(("8.8.8.8",))]),
+        dns_backup=DnsBackup(data_dir / BACKUP_FILENAME),
+        doh_blocker=FakeDohBlocker(),
+        install_dir=tmp_path / "pf",
+        data_dir=data_dir,
+        sleep=lambda _s: None,
+    )
+
+
+def test_t060_remove_step6_never_aborts_when_a_profile_cannot_be_inspected(tmp_path: Path) -> None:
+    """Item 5: step 6 runs after the service and data are gone, so a failing profile is only reported."""
+    data_dir = tmp_path / "ProgramData" / "OGK"
+    data_dir.mkdir(parents=True)
+    profile = tmp_path / "Users" / "kid"
+    profile.mkdir(parents=True)
+    host = FakeSetupHost(
+        elevated=True,
+        service=_ogk_service(tmp_path / "pf"),
+        profile_dirs=[profile],
+        failures={"inspect_path": "path_attributes_failed"},
+    )
+
+    result = _remove(host, tmp_path, data_dir)
+
+    assert (result.exit_code, result.result_code) == (0, "ok_reported")
+    assert "prefs_cleanup_skipped" in str(result.params["detail"])
+    assert host.service.exists is False
+    assert not data_dir.exists()
+
+
+def test_t060_remove_step6_never_aborts_when_the_profile_list_cannot_be_read(tmp_path: Path) -> None:
+    data_dir = tmp_path / "ProgramData" / "OGK"
+    data_dir.mkdir(parents=True)
+    host = FakeSetupHost(
+        elevated=True,
+        service=_ogk_service(tmp_path / "pf"),
+        failures={"list_user_profile_dirs": "profile_list_failed"},
+    )
+
+    result = _remove(host, tmp_path, data_dir)
+
+    assert (result.exit_code, result.result_code) == (0, "ok_reported")
+    assert "prefs_cleanup_skipped" in str(result.params["detail"])
+    assert not data_dir.exists()
+
+
+def test_t060_remove_skips_disable_and_stop_for_a_service_already_pending_delete(tmp_path: Path) -> None:
+    """Item 8: a DELETE_PENDING service (error 1072) cannot be changed or stopped; carry on, no image-path conflict."""
+    data_dir = tmp_path / "ProgramData" / "OGK"
+    data_dir.mkdir(parents=True)
+    host = FakeSetupHost(elevated=True, service=ServiceInfo(exists=True, state="DELETE_PENDING", bin_path=None))
+
+    result = _remove(host, tmp_path, data_dir)
+
+    names = [call[0] for call in host.calls]
+    assert (result.exit_code, result.result_code) == (0, "ok")
+    assert "set_service_disabled" not in names
+    assert "clear_failure_actions" not in names
+    assert "stop_service" not in names
+    assert "delete_service" in names  # the wait for the SCM to finish still happens
+    assert not data_dir.exists()
+
+
+def test_t060_remove_stops_with_service_conflict_when_the_image_path_is_not_ogk(tmp_path: Path) -> None:
+    """Item 9: another program registered under the name `OGKService`; touch nothing, not even DNS."""
+    data_dir = tmp_path / "ProgramData" / "OGK"
+    data_dir.mkdir(parents=True)
+    backup = DnsBackup(data_dir / BACKUP_FILENAME)
+    backup.save_if_absent([_adapter(("8.8.8.8",))])
+    before = (data_dir / BACKUP_FILENAME).read_bytes()
+    host = FakeSetupHost(
+        elevated=True,
+        service=ServiceInfo(exists=True, bin_path=r'"C:\Tools\other-service.exe"', state="RUNNING", pid=9),
+    )
+    dns = FakeDnsConfigurator([_adapter(("127.0.0.1",))])
+
+    result = _remove(host, tmp_path, data_dir, dns)
+
+    names = [call[0] for call in host.calls]
+    assert (result.exit_code, result.result_code) == (1, "service_conflict")
+    assert not {"set_service_disabled", "clear_failure_actions", "stop_service", "delete_service"} & set(names)
+    assert not any(call[0] in ("set_servers", "reset_to_dhcp") for call in dns.calls)
+    assert (data_dir / BACKUP_FILENAME).read_bytes() == before
+    assert host.service.exists is True
+
+
+def test_t060_remove_rechecks_the_image_path_before_deleting_the_service(tmp_path: Path) -> None:
+    """Item 9: the path is checked again right before the delete; a swapped registration is never deleted."""
+    data_dir = tmp_path / "ProgramData" / "OGK"
+    data_dir.mkdir(parents=True)
+
+    class _SwappingHost(FakeSetupHost):
+        def verify_dns_lookup(self, hostname: str) -> bool:
+            # After the first check passed and the gate is being verified, someone re-registers the service.
+            self.service = ServiceInfo(exists=True, bin_path=r'"C:\Tools\other-service.exe"', state="STOPPED")
+            return super().verify_dns_lookup(hostname)
+
+    host = _SwappingHost(elevated=True, service=_ogk_service(tmp_path / "pf"))
+
+    result = _remove(host, tmp_path, data_dir)
+
+    assert (result.exit_code, result.result_code) == (1, "service_conflict")
+    assert "delete_service" not in [call[0] for call in host.calls]
+    assert data_dir.exists()
+
+
+def test_t060_remove_gate_blocks_on_an_unmatched_pointed_dhcp_entry(tmp_path: Path) -> None:
+    """Round 2 rule: a pointed adapter that cannot be found may still be on loopback, DHCP or not."""
+    data_dir = tmp_path / "ProgramData" / "OGK"
+    data_dir.mkdir(parents=True)
+    gone = _adapter(("192.0.2.53",), index=4, dhcp=True)
+    backup = DnsBackup(data_dir / BACKUP_FILENAME)
+    backup.save_if_absent([gone], guids={4: "cccc-3333"})
+    backup.mark_pointed([gone], guids={4: "cccc-3333"})
+    host = FakeSetupHost(elevated=True, service=_ogk_service(tmp_path / "pf"))
+
+    result = _remove(host, tmp_path, data_dir, FakeDnsConfigurator([]))
+
+    assert (result.exit_code, result.result_code) == (1, "dns_backup_unmatched")
+    assert data_dir.exists()
+    assert "delete_service" not in [call[0] for call in host.calls]
+
+
+def test_t060_remove_gate_ignores_an_unmatched_entry_that_ogk_never_pointed(tmp_path: Path) -> None:
+    data_dir = tmp_path / "ProgramData" / "OGK"
+    data_dir.mkdir(parents=True)
+    hidden = _adapter(("198.51.100.53",), index=4, dhcp=False, up=False)
+    backup = DnsBackup(data_dir / BACKUP_FILENAME)
+    backup.save_if_absent([hidden], guids={4: "cccc-3333"})  # recorded, never pointed
+    host = FakeSetupHost(elevated=True, service=_ogk_service(tmp_path / "pf"))
+
+    result = _remove(host, tmp_path, data_dir, FakeDnsConfigurator([]))
+
+    assert (result.exit_code, result.result_code) == (0, "ok")
     assert not data_dir.exists()

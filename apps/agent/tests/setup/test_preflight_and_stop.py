@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 
+import pytest
 from ogk_agent.modules.dns_config import BACKUP_FILENAME, DnsBackup
 from ogk_agent.platform.fake.dns_config import FakeDnsConfigurator
 from ogk_agent.platform.fake.setup_host import FakeSetupHost
@@ -225,3 +226,58 @@ def test_t060_stop_clears_failure_actions_stops_service_and_tray(tmp_path: Path)
     names = [call[0] for call in host.calls]
     assert names.index("clear_failure_actions") < names.index("stop_service") < names.index("stop_tray_processes")
     assert host.stopped_tray_paths == [install_dir / "ogk-tray" / "ogk-tray.exe"]
+
+
+# ------------------------------------------------------------------------------------------ review round 2
+
+
+def _preflight_on_upgrade(tmp_path: Path, current: AdapterDns, *, guid: str = "aaaa-1111") -> str:
+    """Run preflight on an upgrade where `current` carries the GUID that the backup already knows."""
+    install_dir = tmp_path / "Program Files" / "OGK"
+    data_dir = tmp_path / "ProgramData" / "OGK"
+    data_dir.mkdir(parents=True)
+    host = FakeSetupHost(
+        elevated=True,
+        accounts={"kid": "standard"},
+        service=ServiceInfo(exists=True, bin_path=f'"{install_dir / "ogk-service" / "ogk-service.exe"}"'),
+    )
+    DnsBackup(data_dir / BACKUP_FILENAME).save_if_absent(
+        [AdapterDns(index=1, alias="Ethernet", family=current.family, up=True, dhcp=False, servers=("192.0.2.9",))],
+        guids={1: guid},
+    )
+    return run_preflight(
+        host=host,
+        dns_configurator=FakeDnsConfigurator([current], guids={current.index: guid}),
+        child_account="kid",
+        install_dir=install_dir,
+        data_dir=data_dir,
+    ).result_code
+
+
+def test_t060_preflight_refuses_a_foreign_loopback_on_a_backed_up_adapter(tmp_path: Path) -> None:
+    """Item 10: the adapter is in the backup, but 127.0.0.53 is not what OGK writes, so it is somebody else's."""
+    current = AdapterDns(index=1, alias="Ethernet", family="ipv4", up=True, dhcp=False, servers=("127.0.0.53",))
+    assert _preflight_on_upgrade(tmp_path, current) == "loopback_conflict"
+
+
+def test_t060_preflight_refuses_loopback_mixed_with_a_real_server_on_a_backed_up_adapter(tmp_path: Path) -> None:
+    mixed = ("127.0.0.1", "9.9.9.9")
+    current = AdapterDns(index=1, alias="Ethernet", family="ipv4", up=True, dhcp=False, servers=mixed)
+    assert _preflight_on_upgrade(tmp_path, current) == "loopback_conflict"
+
+
+@pytest.mark.parametrize(
+    ("family", "servers"),
+    [("ipv4", ("127.0.0.1",)), ("ipv6", ("::1",)), ("ipv6", ("::1%12",))],
+)
+def test_t060_preflight_accepts_exactly_the_loopback_configuration_ogk_writes(
+    tmp_path: Path, family: str, servers: tuple[str, ...]
+) -> None:
+    current = AdapterDns(index=1, alias="Ethernet", family=family, up=True, dhcp=False, servers=servers)  # type: ignore[arg-type]
+    assert _preflight_on_upgrade(tmp_path, current) == "ok"
+
+
+def test_t060_preflight_refuses_ipv4_loopback_written_on_an_ipv6_entry(tmp_path: Path) -> None:
+    """Each family has its own OGK address: 127.0.0.1 on an IPv6 entry is not what OGK writes there."""
+    current = AdapterDns(index=1, alias="Ethernet", family="ipv6", up=True, dhcp=False, servers=("127.0.0.1",))
+    assert _preflight_on_upgrade(tmp_path, current) == "loopback_conflict"

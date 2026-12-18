@@ -4,6 +4,7 @@ The build itself needs Windows, PyInstaller and Inno Setup, so it is verified on
 decisions that can be wrong without any tool installed are tested.
 """
 
+import ast
 import importlib.util
 import sys
 from pathlib import Path, PureWindowsPath
@@ -130,3 +131,46 @@ def test_t060_privacy_texts_are_staged_beside_the_exe(tmp_path: Path) -> None:
 
 def test_t060_build_data_folder_name_matches_the_service() -> None:
     assert build.BUNDLED_DATA_DIR == resources.BUNDLED_DATA_DIR
+
+
+# Modules that the frozen service deliberately keeps OUT of its import graph (development stand-ins).
+_INTENTIONALLY_NOT_FROZEN = ("ogk_agent.service.dev_tray", "devkit.")
+
+
+def _dynamic_module_names(*roots: Path) -> set[str]:
+    """Collect string-literal module names that code loads by name: `_mod("x")` and `import_module("x")`.
+
+    PyInstaller finds modules by reading `import` statements, so a name that only appears inside a string is
+    invisible to it and must be listed with `--hidden-import`.
+    """
+    found: set[str] = set()
+    for root in roots:
+        for source in root.rglob("*.py"):
+            for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
+                if not isinstance(node, ast.Call) or not node.args:
+                    continue
+                func = node.func
+                called = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+                first = node.args[0]
+                if called in ("_mod", "import_module") and isinstance(first, ast.Constant):
+                    if isinstance(first.value, str):
+                        found.add(first.value)
+    return {name for name in found if not name.startswith(_INTENTIONALLY_NOT_FROZEN)}
+
+
+def test_t060_service_hidden_imports_cover_every_module_loaded_by_name() -> None:
+    """Review round 2, item 1: `WindowsSetupHost._mod("win32net")` is invisible to PyInstaller's import scan."""
+    agent_root = Path(__file__).resolve().parents[2]
+    names = _dynamic_module_names(agent_root / "ogk_agent")
+
+    assert {"win32net", "win32netcon", "ntsecuritycon"} <= names  # the scan really sees the setup host
+    hidden = set(_pairs(build.service_pyinstaller_args(REPO), "--hidden-import"))
+    assert names <= hidden, f"missing --hidden-import for {sorted(names - hidden)}"
+
+
+def test_t060_tray_hidden_imports_cover_every_module_the_tray_loads_by_name() -> None:
+    agent_root = Path(__file__).resolve().parents[2]
+    names = _dynamic_module_names(agent_root / "tray")
+
+    hidden = set(_pairs(build.tray_pyinstaller_args(REPO), "--hidden-import"))
+    assert names <= hidden, f"missing --hidden-import for {sorted(names - hidden)}"

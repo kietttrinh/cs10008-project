@@ -7,9 +7,15 @@ for the target PC):
 - `secrets/refresh_token` or `refresh_token` (plain UTF-8 token to seal into DPAPI)
 - optional `ca.pem` (or the CA file referenced by `ca_file` inside the bundle)
 
+A bundle may be made on another machine (macOS, Linux or another Windows PC), so the `ca_file` path inside it is
+never trusted or validated as it stands: the CA is found inside the bundle by file name, copied to the reserved
+`ogk-ca.pem`, `ca_file` is rewritten to the installed absolute path, and only that final config is validated and
+installed (exactly the text that was validated).
+
 During `setup apply`, the refresh token is sealed with the target machine's
 `SecretStore` (DPAPI local-machine scope on Windows) and no plaintext copy is
-left behind in `ProgramData\\OGK`.
+left behind in `ProgramData\\OGK`. A `provision.pending` marker is written first and removed last, so an
+interrupted update is re-run on the next apply (the config is the last file, replaced atomically).
 
 Owner: SV-Client · Task: T-060
 """
@@ -17,17 +23,20 @@ Owner: SV-Client · Task: T-060
 from __future__ import annotations
 
 import json
+import os
 import re
-import shutil
+import tomllib
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePath, PureWindowsPath
 
 from ogk_agent.platform.ports import SecretStore, SecretStoreError
-from ogk_agent.service.config import ConfigError, load_config
+from ogk_agent.service.config import ConfigError, parse_config_lenient
+from ogk_agent.store.atomic import replace_with_retry
 from ogk_agent.store.pinned_keys import PinnedKeysError, load_pinned_keys
 
 _REFRESH_KEY = "refresh_token"
 RESERVED_CA_FILENAME = "ogk-ca.pem"
+PROVISION_PENDING_FILENAME = "provision.pending"
 _MAX_TOKEN_BYTES = 4096
 _CA_LINE_RE = re.compile(r"^ca_file\s*=.*$", re.MULTILINE)
 
@@ -47,15 +56,26 @@ class BundleError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class ValidatedBundle:
-    """Verified paths and refresh token bytes from a provisioning folder.
+    """Verified paths, the FINAL config text and the refresh token bytes from a provisioning folder.
+
+    `config_text` is the config exactly as it will be installed (`ca_file` already points at the installed CA);
+    it was validated with the ordinary config checks, and `apply_bundle` writes these very characters.
 
     Owner: SV-Client · Task: T-060
     """
 
-    config_path: Path
+    config_text: str
     keys_path: Path
     ca_path: Path | None
     refresh_token: bytes
+
+
+def provisioning_pending(data_dir: Path) -> bool:
+    """True when an earlier provisioning was interrupted (its marker is still in `data_dir`).
+
+    Owner: SV-Client · Task: T-060
+    """
+    return (data_dir / PROVISION_PENDING_FILENAME).is_file()
 
 
 def _find_refresh_token_file(bundle_dir: Path) -> Path | None:
@@ -82,26 +102,69 @@ def _read_refresh_token(path: Path) -> bytes:
     return token
 
 
-def _resolve_ca_file(bundle_dir: Path, ca_file_value: str | None) -> Path | None:
-    """Locate the CA certificate file when `config.toml` specifies `ca_file`."""
+def _bundle_ca_value(config_text: str) -> str | None:
+    """The raw `ca_file` text of the bundle config, read WITHOUT validating it (it may name another machine's path)."""
+    try:
+        value = tomllib.loads(config_text).get("ca_file")
+    except (ValueError, RecursionError) as exc:
+        raise BundleError("bundle_invalid_config") from exc
+    if value is None:
+        return None
+    if not isinstance(value, str) or "\x00" in value:
+        raise BundleError("bundle_invalid_config")
+    return value
+
+
+def _resolve_ca_file(bundle_dir: Path, ca_file_value: str | None, flavour: type[PurePath]) -> Path | None:
+    """Find the CA inside the bundle first: by the file name in `ca_file` (read with `flavour`), then `ca.pem`.
+
+    The name is taken with Windows rules by default, which split on both `\\` and `/`, so a path written on
+    macOS, Linux or Windows gives the same file name. Only as a last resort is the written path itself tried.
+    """
     if ca_file_value is None:
         return None
-    # Prefer a CA file shipped inside the bundle folder (matching by filename or `ca.pem`).
-    by_name = bundle_dir / Path(ca_file_value).name
-    if by_name.is_file():
-        return by_name
-    fallback = bundle_dir / "ca.pem"
-    if fallback.is_file():
-        return fallback
+    for name in (flavour(ca_file_value).name, "ca.pem"):
+        candidate = bundle_dir / name
+        if name and candidate.is_file():
+            return candidate
     direct = Path(ca_file_value)
     if direct.is_file():
         return direct
     raise BundleError("bundle_missing_ca")
 
 
-def validate_bundle(bundle_dir: Path) -> ValidatedBundle:
-    """Check that `bundle_dir` contains valid config, pinned keys, CA (if used) and refresh token.
+def _final_config_text(source_text: str, installed_ca: PurePath | None) -> str:
+    """Point `ca_file` at the installed CA copy (JSON string escaping is valid TOML), then check the result."""
+    if installed_ca is None:
+        return source_text
+    replacement = f"ca_file = {json.dumps(str(installed_ca))}"
+    final = _CA_LINE_RE.sub(lambda _match: replacement, source_text, count=1)
+    if _bundle_ca_value(final) != str(installed_ca):
+        raise BundleError("bundle_invalid_config")  # the key was written in a form the line rewrite cannot see
+    return final
 
+
+def _check_final_config(text: str) -> None:
+    """Run the ordinary config checks on the final text; any problem, DoT settings included, refuses the bundle."""
+    try:
+        _config, dot_error = parse_config_lenient(text.encode("utf-8"))
+    except ConfigError as exc:
+        raise BundleError("bundle_invalid_config") from exc
+    if dot_error is not None:
+        raise BundleError("bundle_invalid_config")
+
+
+def validate_bundle(
+    bundle_dir: Path,
+    *,
+    data_dir: PurePath,
+    path_flavour: type[PurePath] = PureWindowsPath,
+) -> ValidatedBundle:
+    """Check that `bundle_dir` holds valid config, pinned keys, CA (if used) and refresh token.
+
+    Builds the final config once: the CA is found inside the bundle, `ca_file` is rewritten to the installed copy
+    (`data_dir / ogk-ca.pem`) and THAT text is validated, so a path from another machine never reaches the
+    ordinary checks. `path_flavour` says how the foreign `ca_file` text is read (tests inject it).
     Changes nothing on disk; safe to call during `setup preflight`.
 
     Owner: SV-Client · Task: T-060
@@ -118,20 +181,44 @@ def validate_bundle(bundle_dir: Path) -> ValidatedBundle:
     if token_path is None:
         raise BundleError("bundle_missing_token")
     try:
-        config = load_config(config_path)
-    except ConfigError as exc:
+        source_text = config_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
         raise BundleError("bundle_invalid_config") from exc
+    ca_path = _resolve_ca_file(bundle_dir, _bundle_ca_value(source_text), path_flavour)
+    config_text = _final_config_text(source_text, None if ca_path is None else data_dir / RESERVED_CA_FILENAME)
+    _check_final_config(config_text)
     try:
         load_pinned_keys(keys_path)
     except PinnedKeysError as exc:
         raise BundleError("bundle_invalid_keys") from exc
-    ca_path = _resolve_ca_file(bundle_dir, config.ca_file)
     token = _read_refresh_token(token_path)
-    return ValidatedBundle(config_path=config_path, keys_path=keys_path, ca_path=ca_path, refresh_token=token)
+    return ValidatedBundle(config_text=config_text, keys_path=keys_path, ca_path=ca_path, refresh_token=token)
+
+
+def _write_atomic(destination: Path, data: bytes) -> None:
+    """Write `data` to a flushed sibling temporary file, then replace `destination` with it in one step.
+
+    A reader (or a restart after a power loss) sees the old file or the whole new one, never half of it. The
+    temporary file sits in the same folder so the replace stays on one volume.
+    """
+    temporary = destination.with_name(destination.name + ".tmp")
+    try:
+        with temporary.open("wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        replace_with_retry(temporary, destination)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def apply_bundle(bundle: ValidatedBundle, *, data_dir: Path, secret_store: SecretStore) -> None:
-    """Copy config, keys and CA into `data_dir`, seal the refresh token, and remove any plain copy.
+    """Install keys and CA, seal the refresh token, then write the validated config LAST and atomically.
+
+    A `provision.pending` marker is written first and removed last: if the run is cut anywhere in between, the
+    next `setup apply` sees the marker and provisions again (also for an update that was started with
+    `--reprovision`, where the old config would otherwise look complete).
 
     The caller must have already hardened `data_dir` before calling this function,
     and must lock `data_dir / "secrets"` to SYSTEM-only afterwards.
@@ -140,21 +227,13 @@ def apply_bundle(bundle: ValidatedBundle, *, data_dir: Path, secret_store: Secre
     """
     secrets_dir = data_dir / "secrets"
     secrets_dir.mkdir(parents=True, exist_ok=True)
+    marker = data_dir / PROVISION_PENDING_FILENAME
+    _write_atomic(marker, b"provisioning in progress\n")
 
-    dest_ca: Path | None = None
     if bundle.ca_path is not None:
-        # Copy to a fixed reserved filename so a bundle CA can never overwrite a backup file.
-        dest_ca = data_dir / RESERVED_CA_FILENAME
-        shutil.copyfile(bundle.ca_path, dest_ca)
-
-    config_text = bundle.config_path.read_text(encoding="utf-8")
-    if dest_ca is not None:
-        # Point `ca_file` at the installed copy inside ProgramData\OGK so removing the
-        # temporary provisioning folder does not break TLS later.
-        replacement = f"ca_file = {json.dumps(str(dest_ca.resolve()))}"
-        config_text = _CA_LINE_RE.sub(lambda _match: replacement, config_text, count=1)
-
-    shutil.copyfile(bundle.keys_path, data_dir / "keys.json")
+        # A fixed reserved filename: a bundle CA can never overwrite a backup file.
+        _write_atomic(data_dir / RESERVED_CA_FILENAME, bundle.ca_path.read_bytes())
+    _write_atomic(data_dir / "keys.json", bundle.keys_path.read_bytes())
     try:
         secret_store.save(_REFRESH_KEY, bundle.refresh_token)
     except SecretStoreError as exc:
@@ -164,5 +243,6 @@ def apply_bundle(bundle: ValidatedBundle, *, data_dir: Path, secret_store: Secre
     for leftover in (data_dir / "refresh_token", secrets_dir / "refresh_token"):
         leftover.unlink(missing_ok=True)
 
-    # Write `config.toml` LAST so an interrupted provisioning leaves the install fresh for retry.
-    (data_dir / "config.toml").write_text(config_text, encoding="utf-8")
+    # `config.toml` LAST: until it is replaced, the old state (or a fresh install) is retried on the next run.
+    _write_atomic(data_dir / "config.toml", bundle.config_text.encode("utf-8"))
+    marker.unlink(missing_ok=True)

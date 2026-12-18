@@ -26,6 +26,10 @@ from ogk_agent.store.atomic import replace_with_retry
 log = structlog.get_logger()
 BACKUP_FILENAME = "dns_backup.json"
 _LOOPBACK = {"ipv4": ("127.0.0.1",), "ipv6": ("::1",)}
+# What Windows lists as the IPv6 resolvers of an adapter that has none configured (deprecated site-local addresses).
+_WINDOWS_DEFAULT_V6 = frozenset(
+    ipaddress.ip_address(text) for text in ("fec0:0:0:ffff::1", "fec0:0:0:ffff::2", "fec0:0:0:ffff::3")
+)
 
 
 class DnsBackupError(ValueError):
@@ -37,6 +41,11 @@ class _SavedAdapter(BaseModel):
 
     `interface_guid` (T-060) is the Windows adapter GUID, which survives a rename and a new interface
     index. It is optional: a backup written by an older build has none and still loads.
+
+    `pointed` (T-060) says OGK pointed this adapter at the loopback proxy. Restore writes only `pointed` entries
+    and the uninstall gate counts an unmatched entry only when it is `pointed`, so an adapter OGK never touched
+    (hidden, pseudo, disconnected) can neither be overwritten nor block the uninstall. A backup from an older
+    build has no field and loads as `True`: the safe default is "OGK may have pointed it".
     """
 
     model_config = ConfigDict(extra="forbid", strict=True)
@@ -47,6 +56,7 @@ class _SavedAdapter(BaseModel):
     dhcp: bool
     servers: tuple[str, ...]
     interface_guid: str | None = Field(default=None, max_length=64)
+    pointed: bool = True
 
 
 _BACKUP_FORMAT = TypeAdapter(list[_SavedAdapter])
@@ -64,6 +74,32 @@ def _is_loopback(value: str) -> bool:
     """Say whether a server is our own proxy address (127.x, ::1); unreadable text is not."""
     try:
         return _ip(value).is_loopback
+    except ValueError:
+        return False
+
+
+def _is_placeholder(value: str) -> bool:
+    """Our own loopback, or a Windows default IPv6 resolver: shown by the OS, never a server somebody typed."""
+    try:
+        address = _ip(value)
+    except ValueError:
+        return False
+    return address.is_loopback or address in _WINDOWS_DEFAULT_V6
+
+
+def is_ogk_loopback(adapter: AdapterDns) -> bool:
+    """True when the adapter's servers are exactly what OGK writes for its family: `127.0.0.1` or `::1`.
+
+    Any other loopback address (`127.0.0.53`), or a loopback next to a real server, is somebody else's setting.
+    A zone suffix (`::1%12`) is ignored.
+
+    Owner: SV-Client · Task: T-060
+    """
+    wanted = _LOOPBACK[adapter.family]
+    try:
+        return len(adapter.servers) == len(wanted) and all(
+            _ip(server) == _ip(expected) for server, expected in zip(adapter.servers, wanted, strict=True)
+        )
     except ValueError:
         return False
 
@@ -113,18 +149,24 @@ def _original_of(adapter: AdapterDns, guid: str | None = None) -> _SavedAdapter:
     Loopback is what OGK itself writes. If it ever ended up in the backup, a restore would
     copy it back and leave the machine pointing at a proxy that is not running. An adapter
     that shows only loopback is therefore stored as "back to DHCP", which a reset can always
-    do. Real servers listed next to a loopback one are kept.
+    do. Real servers listed next to a loopback one are kept. The Windows default IPv6 resolvers
+    (`fec0:0:0:ffff::1` to `::3`) are what the OS shows when nothing is configured, so they count
+    as "no static servers" in the same way.
+
+    A new entry starts as not `pointed`, except an adapter found on OGK's exact loopback setting (a lost or
+    older backup): OGK evidently pointed it, so restore must be allowed to give it back.
     """
-    real = tuple(server for server in adapter.servers if not _is_loopback(server))
-    only_loopback = bool(adapter.servers) and not real
+    real = tuple(server for server in adapter.servers if not _is_placeholder(server))
+    only_placeholders = bool(adapter.servers) and not real
     normalized_guid = normalize_guid(guid) if isinstance(guid, str) else ""
     return _SavedAdapter(
         index=adapter.index,
         alias=adapter.alias,
         family=adapter.family,
-        dhcp=adapter.dhcp or only_loopback,
+        dhcp=adapter.dhcp or only_placeholders,
         servers=real,
         interface_guid=normalized_guid or None,
+        pointed=is_ogk_loopback(adapter),
     )
 
 
@@ -198,6 +240,28 @@ class DnsBackup:
             replace_with_retry(self._stage([*saved, *added], Path(directory)), self.path)
         return len(added)
 
+    def mark_pointed(self, adapters: Sequence[AdapterDns], guids: Mapping[int, str] | None = None) -> int:
+        """Record that OGK is about to point these adapters at loopback; return how many entries changed.
+
+        Call this BEFORE the write: if the process dies right after the adapter was changed, the entry must
+        already say `pointed`, or a restore would skip an adapter that is on loopback. Marking an adapter that
+        is then not written is harmless (restore only sets its saved original again). Only the flag changes,
+        never `servers` or `dhcp`, and once true it stays true.
+        """
+        saved = self.load() or []
+        known = _normalize_guid_map(guids)
+        marked = [
+            entry.model_copy(update={"pointed": True})
+            if not entry.pointed and any(_same_adapter(entry, a, known.get(a.index)) for a in adapters)
+            else entry
+            for entry in saved
+        ]
+        changed = sum(1 for before, after in zip(saved, marked, strict=True) if before.pointed != after.pointed)
+        if changed:
+            with TemporaryDirectory(prefix=".dns-backup-", dir=self.path.parent) as directory:
+                replace_with_retry(self._stage(marked, Path(directory)), self.path)
+        return changed
+
     @staticmethod
     def _stage(saved: Sequence[_SavedAdapter], directory: Path) -> Path:
         """Write the whole file somewhere private first, so readers never see half of it."""
@@ -242,7 +306,8 @@ def restore_adapters_report(configurator: SystemDnsConfigurator, backup: DnsBack
 
     An unmatched entry is never deleted: the adapter may be unplugged or disabled right now, and a later
     restore (or the uninstaller's check) must still be able to see it. Matching is by adapter GUID first,
-    so a renamed or renumbered adapter is found, and it covers disconnected adapters.
+    so a renamed or renumbered adapter is found, and it covers disconnected adapters. Only entries that OGK
+    pointed at loopback (`pointed`) are written back or counted as unmatched.
 
     Owner: SV-Client · Task: T-060
     """
@@ -257,10 +322,12 @@ def restore_adapters_report(configurator: SystemDnsConfigurator, backup: DnsBack
         for entry in saved:
             target = next((a for a in current if _same_adapter(entry, a, guids.get(a.index))), None)
             if target is None:
-                # Only count an unmatched entry when it has static servers to restore; DHCP-only has none.
-                if not entry.dhcp and entry.servers:
+                # Counts only when OGK pointed the adapter (DHCP or static alike): it may still be on loopback.
+                if entry.pointed:
                     unmatched += 1
                 continue
+            if not entry.pointed:
+                continue  # OGK never wrote to this adapter: leave whatever it has now untouched
             _restore_entry(configurator, entry, target)
             restored += 1
     finally:
@@ -272,8 +339,8 @@ def restore_adapters_report(configurator: SystemDnsConfigurator, backup: DnsBack
 
 def _restore_entry(configurator: SystemDnsConfigurator, entry: _SavedAdapter, target: AdapterDns) -> None:
     """Give one adapter family back its saved settings, using the adapter's CURRENT index."""
-    # A saved loopback address (an older build or a damaged file) is never copied back.
-    usable = tuple(server for server in entry.servers if not _is_loopback(server))
+    # A saved loopback address or Windows default resolver (an older build or a damaged file) is never copied back.
+    usable = tuple(server for server in entry.servers if not _is_placeholder(server))
     if entry.dhcp or not usable:
         # "Nothing configured" (an empty list set by hand, typical for a VPN adapter) is
         # restored by a reset too: setting an empty list is not possible, and skipping it
@@ -485,7 +552,10 @@ class DnsConfigModule(Module):
             # unplugged right now, even when nothing else needs a change): its original settings are saved
             # before anything is written to it.
             self.backup.add_missing(adapters, guids)
-            saved = self.backup.load() or []
+        if changes:
+            # Before any write: a crash after the write must still leave these adapters restorable.
+            self.backup.mark_pointed(changes, guids)
+        saved = self.backup.load() or []
         return changes, select_upstreams(self.configurator, static=static_upstreams(saved, adapters, guids))
 
     def _apply(self, changes: Sequence[AdapterDns]) -> None:

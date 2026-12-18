@@ -18,7 +18,7 @@ import socket
 import subprocess
 import time
 from collections.abc import Callable, Iterator, Sequence
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 import psutil
@@ -58,7 +58,11 @@ _WRITE_ACCESS_MASK = (
     | 0x10000000  # GENERIC_ALL
 )
 
+# ACE flag: the entry only applies to children of the folder (for example CREATOR OWNER), not to the folder itself.
+_INHERIT_ONLY_ACE = 0x08
+
 _ERROR_FILE_NOT_FOUND = 2
+_ERROR_INVALID_PARAMETER = 87
 _ERROR_PATH_NOT_FOUND = 3
 _ERROR_SERVICE_ALREADY_RUNNING = 1056
 _ERROR_SERVICE_DOES_NOT_EXIST = 1060
@@ -80,6 +84,16 @@ _REMOVE_FIREWALL_PS = (
     "if ($rules.Count -gt 0) { $rules | Remove-NetFirewallRule -ErrorAction Stop }; "
     "Write-Output $rules.Count"
 )
+
+
+def _powershell_path() -> str:
+    """Full path of the system PowerShell, so a planted `powershell.exe` on `PATH` is never run elevated.
+
+    `subprocess` does not expand `%SystemRoot%`, so the folder is read from the environment (`SystemRoot`, then
+    `windir`) with `C:\\Windows` as the last resort.
+    """
+    root = os.environ.get("SystemRoot") or os.environ.get("windir") or r"C:\Windows"
+    return str(PureWindowsPath(root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
 
 
 def _service_state_name(state_code: int, win32service: Any) -> str:
@@ -276,24 +290,33 @@ class WindowsSetupHost:
                 if entry.is_dir(follow_symlinks=False):
                     stack.append(child)
 
-    def _wait_pid_exit(self, pid: int, timeout_sec: float) -> None:
-        """Wait until process `pid` exits using `WaitForSingleObject` on a SYNCHRONIZE handle."""
+    def _open_exit_handle(self, pid: int) -> object | None:
+        """Open a SYNCHRONIZE handle on the service process while its pid is still known.
+
+        Opening it BEFORE the stop request is sent keeps the pid from being recycled by another process
+        before we wait. Error 87 ("the parameter is incorrect") means no such process: it already exited, so
+        there is nothing to wait for (None). Any other failure, access denied included, says nothing about
+        whether the process ended, so it is an error.
+        """
         if pid <= 0:
-            return
+            return None
         win32api = self._mod("win32api")
         win32con = self._mod("win32con")
+        try:
+            handle: object = win32api.OpenProcess(win32con.SYNCHRONIZE, False, pid)
+        except Exception as exc:
+            if getattr(exc, "winerror", None) == _ERROR_INVALID_PARAMETER:
+                return None
+            raise SetupHostError("service_pid_open_failed") from exc
+        return handle
+
+    def _wait_exit_handle(self, handle: object | None, timeout_sec: float) -> None:
+        """Wait on the handle taken before the stop; raise unless the process confirmed its exit."""
+        if handle is None:
+            return
         win32event = self._mod("win32event")
-        try:
-            handle = win32api.OpenProcess(win32con.SYNCHRONIZE, False, pid)
-        except Exception:
-            return  # Process already exited before we opened it.
-        try:
-            ms = max(0, int(timeout_sec * 1000))
-            res = win32event.WaitForSingleObject(handle, ms)
-            if res != win32event.WAIT_OBJECT_0:
-                raise SetupHostError("service_pid_timeout")
-        finally:
-            win32api.CloseHandle(handle)
+        if win32event.WaitForSingleObject(handle, max(0, int(timeout_sec * 1000))) != win32event.WAIT_OBJECT_0:
+            raise SetupHostError("service_pid_timeout")
 
     def is_elevated(self) -> bool:
         try:
@@ -355,8 +378,8 @@ class WindowsSetupHost:
         if dacl is None:
             return True
         for idx in range(dacl.GetAceCount()):
-            (ace_type, _flags), mask, sid = dacl.GetAce(idx)
-            if ace_type == win32security.ACCESS_DENIED_ACE_TYPE:
+            (ace_type, flags), mask, sid = dacl.GetAce(idx)
+            if ace_type == win32security.ACCESS_DENIED_ACE_TYPE or int(flags) & _INHERIT_ONLY_ACE:
                 continue
             if ace_type != win32security.ACCESS_ALLOWED_ACE_TYPE:
                 return True
@@ -521,28 +544,34 @@ class WindowsSetupHost:
         win32service = self._mod("win32service")
 
         deadline = self._monotonic() + timeout_sec
-        scm = win32service.OpenSCManager(None, None, win32service.SC_MANAGER_CONNECT)
+        exit_handle: object | None = None
         try:
-            svc = win32service.OpenService(scm, name, win32service.SERVICE_STOP | win32service.SERVICE_QUERY_STATUS)
+            scm = win32service.OpenSCManager(None, None, win32service.SC_MANAGER_CONNECT)
             try:
-                pid = self._request_and_wait_stop(svc, win32service, pywintypes, deadline)
+                svc = win32service.OpenService(scm, name, win32service.SERVICE_STOP | win32service.SERVICE_QUERY_STATUS)
+                try:
+                    status = win32service.QueryServiceStatusEx(svc)
+                    exit_handle = self._open_exit_handle(int(status.get("ProcessId", 0)))  # before STOP is sent
+                    self._request_and_wait_stop(svc, int(status["CurrentState"]), win32service, pywintypes, deadline)
+                finally:
+                    win32service.CloseServiceHandle(svc)
+            except SetupHostError:
+                raise
+            except Exception as exc:
+                raise SetupHostError("service_stop_failed") from exc
             finally:
-                win32service.CloseServiceHandle(svc)
-        except SetupHostError:
-            raise
-        except Exception as exc:
-            raise SetupHostError("service_stop_failed") from exc
+                win32service.CloseServiceHandle(scm)
+            self._wait_exit_handle(exit_handle, max(0.0, deadline - self._monotonic()))
         finally:
-            win32service.CloseServiceHandle(scm)
-        self._wait_pid_exit(pid, max(0.0, deadline - self._monotonic()))
+            if exit_handle is not None:
+                self._mod("win32api").CloseHandle(exit_handle)
 
-    def _request_and_wait_stop(self, svc: object, win32service: Any, pywintypes: Any, deadline: float) -> int:
+    def _request_and_wait_stop(
+        self, svc: object, state: int, win32service: Any, pywintypes: Any, deadline: float
+    ) -> None:
         """Send STOP unless already STOP_PENDING, ignore 1061/1062, and wait for STOPPED."""
-        status = win32service.QueryServiceStatusEx(svc)
-        pid = int(status.get("ProcessId", 0))
-        state = int(status["CurrentState"])
         if state == win32service.SERVICE_STOPPED:
-            return pid
+            return
         if state != win32service.SERVICE_STOP_PENDING:
             try:
                 win32service.ControlService(svc, win32service.SERVICE_CONTROL_STOP)
@@ -553,7 +582,6 @@ class WindowsSetupHost:
             if self._monotonic() >= deadline:
                 raise SetupHostError("service_stop_timeout")
             self._sleep(0.25)
-        return pid
 
     def stop_tray_processes(self, expected_exe: Path) -> int:
         ps = self._psutil
@@ -700,15 +728,7 @@ class WindowsSetupHost:
         deadline = self._monotonic() + timeout_sec
         scm = win32service.OpenSCManager(None, None, win32service.SC_MANAGER_CONNECT)
         try:
-            svc = win32service.OpenService(scm, name, win32con.DELETE)
-            try:
-                try:
-                    win32service.DeleteService(svc)
-                except pywintypes.error as exc:
-                    if exc.winerror != _ERROR_SERVICE_MARKED_FOR_DELETE:
-                        raise
-            finally:
-                win32service.CloseServiceHandle(svc)
+            self._request_delete(scm, name, win32service, win32con, pywintypes)
         except Exception as exc:
             raise SetupHostError("service_delete_failed") from exc
         finally:
@@ -717,6 +737,23 @@ class WindowsSetupHost:
             if self._monotonic() >= deadline:
                 raise SetupHostError("service_delete_timeout")
             self._sleep(0.25)
+
+    @staticmethod
+    def _request_delete(scm: object, name: str, win32service: Any, win32con: Any, pywintypes: Any) -> None:
+        """Ask the SCM to delete `name`; a service already marked for deletion (1072) is fine, just wait for it."""
+        try:
+            svc = win32service.OpenService(scm, name, win32con.DELETE)
+        except pywintypes.error as exc:
+            if exc.winerror == _ERROR_SERVICE_MARKED_FOR_DELETE:
+                return
+            raise
+        try:
+            win32service.DeleteService(svc)
+        except pywintypes.error as exc:
+            if exc.winerror != _ERROR_SERVICE_MARKED_FOR_DELETE:
+                raise
+        finally:
+            win32service.CloseServiceHandle(svc)
 
     def read_hide_fast_user_switching(self) -> RegistryValue:
         winreg = self._mod("winreg")
@@ -759,7 +796,7 @@ class WindowsSetupHost:
     def remove_ogk_firewall_rules(self) -> int:
         try:
             proc = subprocess.run(  # noqa: S603
-                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", _REMOVE_FIREWALL_PS],  # noqa: S607
+                [_powershell_path(), "-NoProfile", "-NonInteractive", "-Command", _REMOVE_FIREWALL_PS],
                 capture_output=True,
                 text=True,
                 timeout=30,

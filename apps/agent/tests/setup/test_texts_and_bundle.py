@@ -5,6 +5,7 @@ Owner: SV-Client · Task: T-060
 
 from __future__ import annotations
 
+import tomllib
 from collections.abc import Callable
 from pathlib import Path
 
@@ -53,7 +54,7 @@ def test_t060_provision_seals_with_target_store(tmp_path: Path, make_bundle: Cal
     data_dir.mkdir(parents=True)
     secrets = FakeSecretStore()
 
-    validated = validate_bundle(bundle)
+    validated = validate_bundle(bundle, data_dir=data_dir)
     apply_bundle(validated, data_dir=data_dir, secret_store=secrets)
 
     assert (data_dir / "config.toml").is_file()
@@ -64,14 +65,15 @@ def test_t060_provision_seals_with_target_store(tmp_path: Path, make_bundle: Cal
     assert not (data_dir / "refresh_token").exists()
     assert not (data_dir / "secrets" / "refresh_token").exists()
     # Copied config.toml must point ca_file at the installed copy inside data_dir.
-    assert str((data_dir / "ogk-ca.pem").resolve()) in (data_dir / "config.toml").read_text(encoding="utf-8")
+    installed = tomllib.loads((data_dir / "config.toml").read_text(encoding="utf-8"))
+    assert installed["ca_file"] == str(data_dir / "ogk-ca.pem")
 
 
 def test_t060_bundle_rejects_missing_files(tmp_path: Path) -> None:
     empty_dir = tmp_path / "empty"
     empty_dir.mkdir()
     with pytest.raises(BundleError) as exc:
-        validate_bundle(empty_dir)
+        validate_bundle(empty_dir, data_dir=tmp_path)
     assert exc.value.code == "bundle_missing_config"
 
 
@@ -103,7 +105,15 @@ def test_t060_setup_texts_emits_all_wizard_ui_messages(tmp_path: Path) -> None:
     )
     for name in expected_ui:
         assert f"\n{name}=" in messages_text, f"missing {name} in messages.iss"
-    assert "\nUiSilentRefused=" not in messages_text
+
+
+def test_t060_setup_texts_emits_the_silent_install_refusal_from_the_catalogs(tmp_path: Path) -> None:
+    """Review round 2, item 13: the wizard's silent-install refusal comes from the catalogs, not from ogk.iss."""
+    _consent_path, messages_path = render_setup_texts(tmp_path / "out")
+    lines = messages_path.read_text(encoding="utf-8-sig").splitlines()
+    line = next(entry for entry in lines if entry.startswith("UiSilentRefused="))
+    assert "chế độ im lặng" in line  # Vietnamese first
+    assert "silent install" in line  # then English
 
 
 def test_t060_consent_and_finish_texts_state_nt1_tray_suspension(tmp_path: Path) -> None:

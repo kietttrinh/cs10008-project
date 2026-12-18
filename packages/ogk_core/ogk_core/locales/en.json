@@ -139,5 +139,6 @@
   "installer.ui.apply_failed_upgrade": "The upgrade did not finish. Do NOT uninstall OGK (it would delete the enrollment). Run this setup again. If DNS does not work, run: ogk-service.exe dns-restore.",
   "installer.ui.rollback_failed": "Rollback uninstall did not finish. See the \"Manual recovery\" section of docs\\guides\\WINDOWS_DEMO.md. Exit code:",
   "installer.ui.finish_failed": "The OGK installation did NOT finish. See the message shown before this page.",
-  "installer.ui.remove_aborted": "The uninstall stopped before deleting any file. You can run it again."
+  "installer.ui.remove_aborted": "The uninstall stopped before deleting any file. You can run it again.",
+  "installer.ui.silent_refused": "OGK needs the guardian's consent during this very run, so a silent install is not possible."
 }

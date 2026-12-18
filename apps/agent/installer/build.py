@@ -36,6 +36,21 @@ _SEP = ";"
 # The sub-folder of the bundle that `ogk_agent.service.resources` searches (its BUNDLED_DATA_DIR constant).
 # Repeated here, not imported, so this script has no dependency on the agent package; a unit test compares both.
 BUNDLED_DATA_DIR = "data"
+# Modules that `WindowsSetupHost` loads by NAME (`self._mod("win32net")`). PyInstaller only follows `import`
+# statements, so without `--hidden-import` they are missing from the frozen exe and `setup preflight` fails there.
+# A unit test scans the source for such names and checks that every one is listed here.
+DYNAMIC_HIDDEN_IMPORTS = (
+    "ntsecuritycon",
+    "pywintypes",
+    "win32api",
+    "win32con",
+    "win32event",
+    "win32net",
+    "win32netcon",
+    "win32security",
+    "win32service",
+    "winreg",
+)
 MIN_INNO = "6.4"
 ISCC_ENV = "ISCC"
 
@@ -57,13 +72,14 @@ def _data_arg(source: PurePath, destination: str) -> list[str]:
 def service_pyinstaller_args(repo: PurePath) -> list[str]:
     """PyInstaller arguments for the service.
 
-    Why each option: `win32timezone` is imported by pywin32 at run time, so PyInstaller cannot see it;
+    Why each option: `win32timezone` is imported by pywin32 at run time, so PyInstaller cannot see it, and the
+    setup host's pywin32 modules are loaded by name (`DYNAMIC_HIDDEN_IMPORTS`);
     `tzdata` and Babel carry data files that Windows does not provide (no system time-zone database, no
     CLDR locale data); the package metadata is read by `importlib.metadata.version("ogk-agent")`; the data
     files and the locale catalogs go where `resources.py` and `ogk_core.i18n` look for them.
     """
     args = ["--noconfirm", "--onedir", "--name", SERVICE_NAME]
-    for hidden in ("win32timezone", "tzdata"):
+    for hidden in ("win32timezone", "tzdata", *DYNAMIC_HIDDEN_IMPORTS):
         args += ["--hidden-import", hidden]
     for package in ("babel", "tzdata"):
         args += ["--collect-data", package]

@@ -131,5 +131,6 @@
   "installer.ui.apply_failed_upgrade": "Nâng cấp chưa hoàn tất. KHÔNG gỡ OGK (sẽ mất dữ liệu đăng ký). Hãy chạy lại bộ cài. Nếu DNS không hoạt động, chạy: ogk-service.exe dns-restore.",
   "installer.ui.rollback_failed": "Không thể hoàn tất quá trình gỡ để khôi phục. Xem mục \"Manual recovery\" trong docs\\guides\\WINDOWS_DEMO.md. Mã thoát:",
   "installer.ui.finish_failed": "Cài đặt OGK CHƯA hoàn tất. Xem thông báo trước đó.",
-  "installer.ui.remove_aborted": "Gỡ cài đặt đã dừng, chưa xoá tệp nào. Có thể chạy lại."
+  "installer.ui.remove_aborted": "Gỡ cài đặt đã dừng, chưa xoá tệp nào. Có thể chạy lại.",
+  "installer.ui.silent_refused": "OGK cần sự đồng ý của phụ huynh trong chính lần cài này, nên không thể cài ở chế độ im lặng."
 }

@@ -94,10 +94,9 @@ def test_t060_cli_remove_reports_unmatched_backup_and_forwards_verify_host(
     data_dir = tmp_path / "pd"
     data_dir.mkdir()
     backup = DnsBackup(data_dir / BACKUP_FILENAME)
-    backup.save_if_absent(
-        [AdapterDns(index=2, alias="USB", family="ipv4", up=False, dhcp=False, servers=("1.1.1.1",))],
-        guids={2: "bbbb-2222"},
-    )
+    usb = AdapterDns(index=2, alias="USB", family="ipv4", up=False, dhcp=False, servers=("1.1.1.1",))
+    backup.save_if_absent([usb], guids={2: "bbbb-2222"})
+    backup.mark_pointed([usb], guids={2: "bbbb-2222"})  # OGK pointed it, so its absence blocks the uninstall
     host = FakeSetupHost(elevated=True)
     code = run_setup_cli(
         ["remove", "--verify-host", "lab.example.test"],

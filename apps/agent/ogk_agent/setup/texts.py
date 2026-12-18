@@ -55,7 +55,8 @@ def _build_consent_text(tr_vi: Translator, tr_en: Translator) -> str:
 
 
 # Mapping from Inno Setup `[CustomMessages]` `Ui*` names to `installer.ui.*` catalog keys.
-# `UiSilentRefused` stays inline in `ogk.iss` (it is needed before `messages.iss` is generated).
+# `UiSilentRefused` is rendered here too: the `#include` of `messages.iss` is compiled into the installer before
+# `InitializeSetup` (which shows it) runs, so no inline copy is needed in `ogk.iss`.
 WIZARD_UI_MESSAGES: tuple[tuple[str, str], ...] = (
     ("UiChildTitle", "installer.ui.child_title"),
     ("UiChildDescription", "installer.ui.child_description"),
@@ -77,6 +78,7 @@ WIZARD_UI_MESSAGES: tuple[tuple[str, str], ...] = (
     ("UiRollbackFailed", "installer.ui.rollback_failed"),
     ("UiFinishFailed", "installer.ui.finish_failed"),
     ("UiRemoveAborted", "installer.ui.remove_aborted"),
+    ("UiSilentRefused", "installer.ui.silent_refused"),
 )
 
 

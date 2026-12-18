@@ -491,3 +491,180 @@ def test_t060_stop_tray_processes_kills_on_timeout(tmp_path: Path) -> None:
     host = WindowsSetupHost(psutil_mod=fake_psutil)
     assert host.stop_tray_processes(tray_exe) == 1
     assert events == ["terminate", "wait", "kill", "wait"]
+
+
+# ---------------------------------------------------------------- Review round 2
+
+
+def test_t060_firewall_cleanup_calls_powershell_by_full_system32_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Item 6: a `PATH` lookup could run a planted powershell.exe as Administrator; use the fixed path."""
+    seen: list[list[str]] = []
+
+    def fake_run(args: list[str], **_kwargs: Any) -> SimpleNamespace:
+        seen.append(list(args))
+        return SimpleNamespace(returncode=0, stdout="3\n")
+
+    monkeypatch.setenv("SystemRoot", r"C:\Windows")
+    monkeypatch.setattr("ogk_agent.platform.windows.setup_host.subprocess.run", fake_run)
+
+    assert WindowsSetupHost().remove_ogk_firewall_rules() == 3
+    assert seen[0][0] == r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+
+
+def _dacl_security(aces: list[tuple[tuple[int, int], int, str]]) -> SimpleNamespace:
+    """Fake `win32security` whose file DACL holds `aces` as `((type, flags), mask, sid)` tuples."""
+    dacl = SimpleNamespace(GetAceCount=lambda: len(aces), GetAce=lambda index: aces[index])
+    descriptor = SimpleNamespace(GetSecurityDescriptorDacl=lambda: dacl)
+    return SimpleNamespace(
+        DACL_SECURITY_INFORMATION=4,
+        ACCESS_ALLOWED_ACE_TYPE=0,
+        ACCESS_DENIED_ACE_TYPE=1,
+        GetFileSecurity=lambda _path, _info: descriptor,
+        ConvertSidToStringSid=lambda sid: sid,
+    )
+
+
+_GENERIC_ALL = 0x10000000
+_CREATOR_OWNER = "S-1-3-0"
+
+
+def test_t060_inherit_only_creator_owner_ace_is_not_a_writer(tmp_path: Path) -> None:
+    """Item 2: an inherit-only ACE grants nothing on the folder itself, only on files created inside it."""
+    inherit_only = 0x08
+    security = _dacl_security(
+        [
+            ((0, 0), 0x1F01FF, SID_SYSTEM),
+            ((0, 0), 0x1F01FF, SID_ADMINISTRATORS),
+            ((0, 0x03 | inherit_only), _GENERIC_ALL, _CREATOR_OWNER),
+        ]
+    )
+    assert WindowsSetupHost._is_non_admin_writable(tmp_path, security) is False
+
+
+def test_t060_creator_owner_ace_without_inherit_only_flag_is_a_writer(tmp_path: Path) -> None:
+    """The counter case: the same ACE applied to the folder itself does let a non-admin write."""
+    security = _dacl_security([((0, 0x03), _GENERIC_ALL, _CREATOR_OWNER)])
+    assert WindowsSetupHost._is_non_admin_writable(tmp_path, security) is True
+
+
+def _stop_fakes(
+    *,
+    open_process: Any,
+    wait_result: int = 0,
+    events: list[str] | None = None,
+) -> dict[str, Any]:
+    """Fake pywin32 modules for `stop_service` of a RUNNING service with pid 4242; `events` records the call order."""
+    log = events if events is not None else []
+    states = [4, 3, 1]  # RUNNING (first query for the pid), then STOP_PENDING, then STOPPED
+
+    def query_status(_svc: object) -> dict[str, int]:
+        return {"CurrentState": states.pop(0) if len(states) > 1 else states[0], "ProcessId": 4242}
+
+    def control_service(_svc: object, _ctrl: int) -> None:
+        log.append("ControlService")
+
+    def wait_for_single_object(handle: object, _ms: int) -> int:
+        log.append(f"Wait({handle})")
+        return wait_result
+
+    win32service = SimpleNamespace(
+        SC_MANAGER_CONNECT=1,
+        SERVICE_STOP=32,
+        SERVICE_QUERY_STATUS=4,
+        SERVICE_STOPPED=1,
+        SERVICE_STOP_PENDING=3,
+        SERVICE_RUNNING=4,
+        SERVICE_CONTROL_STOP=1,
+        OpenSCManager=lambda _m, _d, _a: "SCM",
+        OpenService=lambda _scm, _name, _acc: "SVC",
+        QueryServiceStatusEx=query_status,
+        ControlService=control_service,
+        CloseServiceHandle=lambda _h: None,
+    )
+    win32api = SimpleNamespace(OpenProcess=open_process, CloseHandle=lambda h: log.append(f"Close({h})"))
+    win32con = SimpleNamespace(SYNCHRONIZE=0x00100000)
+    win32event = SimpleNamespace(WAIT_OBJECT_0=0, WaitForSingleObject=wait_for_single_object)
+    return {
+        "win32service": win32service,
+        "win32api": win32api,
+        "win32con": win32con,
+        "win32event": win32event,
+        "pywintypes": _fake_pywintypes(),
+        "sleep": lambda _s: None,
+    }
+
+
+def test_t060_stop_service_opens_the_process_handle_before_sending_stop_and_waits_on_it() -> None:
+    """Item 11: the handle is taken while the pid is known, so a recycled pid can never be waited on."""
+    events: list[str] = []
+
+    def open_process(access: int, inherit: bool, pid: int) -> str:
+        assert (access, inherit, pid) == (0x00100000, False, 4242)
+        events.append("OpenProcess")
+        return "H4242"
+
+    WindowsSetupHost(**_stop_fakes(open_process=open_process, events=events)).stop_service("OGKService")
+
+    assert events == ["OpenProcess", "ControlService", "Wait(H4242)", "Close(H4242)"]
+
+
+def test_t060_stop_service_treats_error_87_as_already_exited() -> None:
+    """Error 87 (no such process) means the process is gone: that counts as exited, nothing to wait for."""
+
+    def open_process(_access: int, _inherit: bool, _pid: int) -> str:
+        raise _FakeWinError(87, "OpenProcess", "The parameter is incorrect.")
+
+    events: list[str] = []
+    WindowsSetupHost(**_stop_fakes(open_process=open_process, events=events)).stop_service("OGKService")
+    assert not any(event.startswith("Wait") for event in events)
+
+
+def test_t060_stop_service_access_denied_on_the_process_is_an_error_not_an_exit() -> None:
+    """Access denied says nothing about whether the process ended, so it must not be read as exited."""
+
+    def open_process(_access: int, _inherit: bool, _pid: int) -> str:
+        raise _FakeWinError(5, "OpenProcess", "Access is denied.")
+
+    events: list[str] = []
+    host = WindowsSetupHost(**_stop_fakes(open_process=open_process, events=events))
+    with pytest.raises(SetupHostError, match="service_pid_open_failed"):
+        host.stop_service("OGKService")
+    assert "ControlService" not in events  # refused before anything was changed
+
+
+def test_t060_stop_service_wait_timeout_is_an_error_and_the_handle_is_closed() -> None:
+    events: list[str] = []
+    host = WindowsSetupHost(**_stop_fakes(open_process=lambda *_a: "H4242", wait_result=0x102, events=events))
+    with pytest.raises(SetupHostError, match="service_pid_timeout"):
+        host.stop_service("OGKService")
+    assert events[-1] == "Close(H4242)"
+
+
+def test_t060_delete_service_goes_on_to_wait_when_the_service_is_already_marked_for_delete() -> None:
+    """Item 8: opening a DELETE_PENDING service for DELETE fails with 1072; that is not a failure, just wait."""
+    open_results = {0x00010000: 1072}  # OpenService(DELETE) -> 1072 ("marked for deletion")
+    query_errors = [1072, 1060]
+
+    def open_service(_scm: object, _name: str, access: int) -> str:
+        err = open_results.get(access)
+        if err is None:
+            err = query_errors.pop(0)
+        raise _FakeWinError(err, "OpenService", "service state")
+
+    win32service = SimpleNamespace(
+        SC_MANAGER_CONNECT=1,
+        SERVICE_QUERY_CONFIG=1,
+        SERVICE_QUERY_STATUS=4,
+        OpenSCManager=lambda _m, _d, _a: "SCM",
+        OpenService=open_service,
+        CloseServiceHandle=lambda _h: None,
+    )
+    host = WindowsSetupHost(
+        win32service=win32service,
+        win32con=SimpleNamespace(DELETE=0x00010000),
+        pywintypes=_fake_pywintypes(),
+        sleep=lambda _s: None,
+    )
+
+    host.delete_service("OGKService", timeout_sec=5.0)  # must not raise
+    assert query_errors == []
