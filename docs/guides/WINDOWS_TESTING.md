@@ -534,17 +534,19 @@ Use the VM's local console with a Windows Standard account. Start the stand-in i
 
 ### T-079 lock coordinator
 
-From the repository root on Windows, run the coordinator tests with the fake presenter and launcher.
+From the repository root on Windows, run the coordinator tests with the fake presenter.
 
 ```powershell
 uv run pytest apps/agent/tests/modules/test_lock_coordinator.py -q
 ```
 
-The tests cover state transitions, acknowledgement and unlock races, simulated relaunch and give-up, and the enforcement gate. T-015 wires the coordinator into the agent when `config.toml` has `lock_mode = "overlay"`. The real tray window and the tray launcher are still pending.
+The tests cover state transitions, acknowledgement and unlock races, and the enforcement gate. The coordinator runs in `lock_mode = "overlay"`. T-101 owns relaunch and give-up in both modes.
 
 Once the real tray window is available, use a Windows VM with a Standard child account. Check that the real window appears, terminate the tray and verify that it relaunches and restores the overlay, press Ctrl+Alt+Del while the overlay is up, and verify that approving more time clears the overlay within 5 seconds. These checks require the integrated build.
 
 ### T-015 named pipe and tray stand-in
+
+The scripted stand-in commands below describe the original development setup. With T-101, use the installed LocalSystem service and a stand-in frozen and installed at the pinned path for positive pipe checks. A script run under the development interpreter is now a wrong-image peer. Use the T-101 checklist for launch and recovery.
 
 Use the VM's local console (not Remote Desktop: the pipe accepts only the console session, and `OGK_DEV_ANY_SESSION` applies only to `--dev-tray`) and a Windows Standard account for the child. Run the commands from the repository folder after `uv sync --all-packages --python 3.12`; the child account needs read access to it.
 
@@ -583,11 +585,34 @@ Use the VM's local console (not Remote Desktop: the pipe accepts only the consol
 
 7. Other session (needs a second local account): with no stand-in running, switch user without signing the child out and run the stand-in from the child's background session (for example from a scheduled task or a delayed start). Expect no `connected` state to last and `pipe_session_refused` in `agent.log`.
 
-8. Overlay mode: add `lock_mode = "overlay"` on a new line of `config.toml`, sign the policy again with `--version 2`, and restart both. Expect `received=lock_screen` instead of `received=lock`; the stand-in only acknowledges, so nothing is drawn or locked. Close it and expect `lock_tray_relaunch_refused`, then `lock_tray_unavailable` in `agent.log` (the launcher cannot start a tray yet).
+8. Overlay mode: add `lock_mode = "overlay"` on a new line of `config.toml`, sign the policy again with `--version 2`, and restart both. Expect `received=lock_screen` instead of `received=lock`; the stand-in only acknowledges, so nothing is drawn or locked. Use the T-101 checklist to verify replacement after loss of the tray.
 
 9. Clean shutdown: with the stand-in connected, press Ctrl+C in the agent window. It must exit within a few seconds with no `python.exe` of the agent left, and the stand-in prints `disconnected`. Repeat steps 3 and 9 with the installed service (T-013 scripts) so that the pipe is created by SYSTEM. Finish with `.\.venv\Scripts\python.exe -m ogk_agent.service dns-restore` (same `$env:ProgramData`) and remove the test folder and `game.exe`.
 
 Paste back: the test results, the stand-in output and the codes found in `agent.log`. Do not paste account names or session numbers.
+
+### T-101 Tray launch and recovery
+
+Use the Windows 10 VM's basic console with the installed LocalSystem service and live tray. RDP and enhanced sessions exercise a different desktop. For launcher and pipe debugging before the live tray is ready, freeze the repository's tray stand-in as an `asInvoker` executable and install it at the pinned path in a disposable VM. Use the admin account to prepare fixtures while the service and tray are stopped. Confirm that the build is installed in 64-bit Program Files with protected permissions and that its frozen manifest requests `asInvoker`.
+
+| Behaviour | How | Observable pass condition |
+|---|---|---|
+| Logon starts the tray | Log on as the Standard child. | Icon visible in the notification area within 10 seconds of the desktop appearing. |
+| Kill and relaunch in both lock modes | In each mode, end `ogk-tray.exe` with Task Manager as the Standard child. | New tray process and usable icon within 10 seconds. Record the time from kill to usable icon separately from logon. |
+| Missing image | As admin, stop service and tray, move the exe aside, start the service, then log on as the child. Use a snapshot before `doh-apply` or run `doh-restore` first. | No tray. Parent sees `SUSPENDED_NO_UI` with `tray_unavailable`. Record each probe separately. The blocked app starts and stays running, a policy-denied DNS name is allowed, and a due lock leaves the desktop unlocked. |
+| Recovery after restoring the image | Restore the exe at the same path. | Tray starts on the 30-second recovery cadence, the gate opens and enforcement resumes. |
+| Split-token administrator | Log on as an administrator and inspect the tray in Process Explorer. | Tray runs at medium integrity with elevation disabled. |
+| Split-token administrator with a full token | Log on as a split-token administrator. If `WTSQueryUserToken` returns the full token, check the launch result and enforcement state. | The service refuses the launch with `token_elevated` or `token_integrity` and suspends enforcement under NT1. This is the safe result. |
+| Non-ASCII profile | Log on as the child using a profile name with accented characters. | Tray starts and connects. |
+| Lookalike peer | Use a renamed tray stand-in outside the install directory in the same console session. Use `devkit/pipe_squat.py` separately to check that another server cannot claim the name while the service listens. | Lookalike client is dropped on connect, the gate stays closed while the real tray is absent, and the real tray can connect. |
+| Hung tray | Suspend the tray in Process Explorer before its `Hello`. | It sends no `Hello`. The supervisor terminates and replaces it on schedule. |
+| Qt plugin environment | Set `QT_PLUGIN_PATH` to a marker plugin's directory in the child's user environment, then log on again. | Process Explorer's module list shows that the marker plugin is absent from the tray process. |
+| Qt offscreen environment | Set `QT_QPA_PLATFORM=offscreen` in the child's `HKCU\Environment`, then log on again. | The tray icon is visible in the notification area. |
+| Logon screen | Boot to the logon screen and wait 60 seconds. | Zero launch attempts and zero `TrayUnavailable` events. |
+| Explorer restart (O1) | With a healthy pipe, end and restart `explorer.exe`. | Record whether the icon returns and the state of the gate. The gate currently stays open while the icon is absent if the pipe stays healthy. |
+| Parent session (O2) | Log on as the parent on the basic console. | Record that the tray starts and enforcement applies to the parent until T-084 maps accounts to profiles. |
+
+Record only timings, event codes and pass conditions. Stop the service before upgrading the tray bundle.
 
 ### T-090 TodayReport and the per-program ledger
 

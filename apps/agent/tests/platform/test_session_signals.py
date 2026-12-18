@@ -197,3 +197,26 @@ def test_f4_6_filter_tracks_new_console_after_accepting_departure() -> None:
     assert flt.accept(SessionChanged(kind="console_disconnect", session_id=1))
     fake.set_active(None)
     assert flt.accept(SessionChanged(kind="logoff", session_id=2))
+
+
+@pytest.mark.parametrize(("state", "name", "expected"), [(0, "Bé", 7), (0, "", None), (4, "Bé", None)])
+def test_t101_startup_checks_active_console_state_and_nonempty_username(
+    state: int, name: str, expected: int | None
+) -> None:
+    from types import SimpleNamespace
+
+    from ogk_agent.platform.windows.session import WtsSessionInfo
+
+    def query(server: int, session: int, field: int) -> int | str:
+        assert (server, session) == (0, 7)
+        return {8: state, 5: name}[field]
+
+    wts = SimpleNamespace(
+        WTSGetActiveConsoleSessionId=lambda: 7,
+        WTS_CURRENT_SERVER_HANDLE=0,
+        WTSConnectState=8,
+        WTSActive=0,
+        WTSUserName=5,
+        WTSQuerySessionInformation=query,
+    )
+    assert WtsSessionInfo(wts=wts).logged_on_console_session() == expected
