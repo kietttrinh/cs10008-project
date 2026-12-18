@@ -1,4 +1,4 @@
-<!-- source: PRIVACY.md sha256: c7cbefd6fb8c6b435d5a94c876d4c2b9deb1e2cfcb28409969c35df1a741bb80 — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: 32d1d0322030a7288ad2243a7792c5d7ae6137ccfa34d7e83d0fe654f18e6bf4 — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
@@ -78,7 +78,7 @@ When a parent registers or asks for a password reset (T-085), their email addres
 | Field | Purpose | Retention | Who can see it |
 |--------|---------|----------|--------|
 | `kind` (`more_time` / `wrong_block`) | NT3 — the child has a voice | 90 days | Parent; child |
-| `subject` (blocked domain/application) | The parent knows what the child is appealing | 90 days | Parent; child |
+| `subject` (blocked domain/application; the child may type it in the wrong-block form, validated to accept only a bare hostname or `*.exe` name and reject full URLs or spaces) | The parent knows what the child is appealing | 90 days | Parent; child |
 | `minutes` | Number of extra minutes requested | 90 days | Parent; child |
 | `reason` (one of `homework` / `unfinished` / `other`, only for `more_time`) | Why more time is requested — **the child picks from a list and types no text**, so no free-form text is collected | 90 days | Parent; child |
 | `device_id` | Know which device receives the extra time when the parent approves | 90 days | Not displayed |
