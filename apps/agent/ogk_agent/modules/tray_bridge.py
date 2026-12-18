@@ -33,6 +33,8 @@ from ogk_agent.service.bus_messages import (
     LockRequested,
     PolicyActivated,
     QuotaWarning,
+    RequestAnswered,
+    RequestOffered,
     SessionChanged,
     UnlockGranted,
 )
@@ -109,6 +111,7 @@ class TrayBridge(Module):
             self.bus.subscribe(event_type, self._on_notice)
         self.bus.subscribe(PolicyActivated, self._on_policy)
         self.bus.subscribe(UnlockGranted, self._on_unlock)
+        self.bus.subscribe(RequestAnswered, self._on_request_answered)
         self.bus.subscribe(SessionChanged, self._presence.session_changed)
 
     async def start(self) -> None:
@@ -220,6 +223,19 @@ class TrayBridge(Module):
                 return ipc.ShowBlocked(decision=view)
             case _:
                 return None
+
+    async def _on_request_answered(self, event: RequestAnswered) -> None:
+        """Show the child what became of a request. The bridge only forwards: the service decided.
+
+        An answer meant for another session is dropped here (it could carry another child's subject).
+        `RequestOffered` is published only when the message was really queued for the tray, because
+        the service keeps a decision until a tray has heard it.
+        """
+        session = self._presence.owner_session()
+        if session is None or (event.session_id is not None and event.session_id != session):
+            return
+        if self.send(tray_messages.request_update(event)):
+            await self.bus.publish(RequestOffered(event.request_id, session))
 
     async def _on_policy(self, event: PolicyActivated) -> None:
         # Remembered even before start(): the cached policy is announced while modules start.
