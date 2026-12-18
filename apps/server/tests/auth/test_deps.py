@@ -1,13 +1,13 @@
 """current_device: Bearer access token → an existing, active device; everything else is 401.
 
-Owner: SV-Server · Task: T-011
+Owner: SV-Server · Task: T-011, T-012
 """
 
 from __future__ import annotations
 
 import asyncio
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import httpx
@@ -15,12 +15,16 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi import Depends, FastAPI
 from ogk_server.api.problems import PROBLEM_JSON, install_problem_handlers
-from ogk_server.application.ports import DeviceRecord
+from ogk_server.application.ports import Actor, DeviceRecord
 from ogk_server.auth.deps import current_device
+from ogk_server.auth.device_cache import DeviceStatusCache
 from ogk_server.auth.device_tokens import DeviceTokenService
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
+from ogk_server.infra.models import Device
+from ogk_server.infra.uow import SqlUnitOfWork
 from ogk_server.settings import SigningKey
+from sqlalchemy import update
 
 if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=importlib
     from conftest import HoldWriteLock, Seed
@@ -33,10 +37,14 @@ def tokens() -> DeviceTokenService:
     return DeviceTokenService(SigningKey("tok-2026-11", Ed25519PrivateKey.generate()), FixedClock(START))
 
 
-async def _get_me(db: Database, tokens: DeviceTokenService, headers: dict[str, str]) -> httpx.Response:
+async def _get_me(
+    db: Database, tokens: DeviceTokenService, headers: dict[str, str], cache: DeviceStatusCache | None = None
+) -> httpx.Response:
     app = FastAPI()
     install_problem_handlers(app)
     app.state.db, app.state.tokens, app.state.clock = db, tokens, FixedClock(START)
+    if cache is not None:
+        app.state.device_cache = cache
 
     @app.get("/me")
     async def me(device: DeviceRecord = Depends(current_device)) -> dict[str, str]:  # noqa: B008 (FastAPI idiom)
@@ -112,3 +120,49 @@ async def test_f4_5_authentication_does_not_wait_for_the_write_lock(
     async with hold_write_lock():
         response = await asyncio.wait_for(_get_me(db, tokens, _bearer(tokens.issue_access(family.device_id))), 2.0)
     assert response.status_code == 200
+
+
+# --- Status cache (T-012) --------------------------------------------------------------------
+
+
+async def _revoke_behind_the_cache(db: Database, device_id: uuid.UUID) -> None:
+    """Change the table without telling the cache: only a request that reads the table notices."""
+    async with db.sessions() as session, session.begin():
+        await session.execute(update(Device).where(Device.id == device_id).values(status="revoked"))
+
+
+async def test_f4_6_recently_seen_device_does_not_read_the_device_table(
+    db: Database, seed: Seed, tokens: DeviceTokenService
+) -> None:
+    clock = FixedClock(START)
+    cache = DeviceStatusCache(clock, ttl_sec=30)
+    family = await seed()
+    headers = _bearer(tokens.issue_access(family.device_id))
+    assert (await _get_me(db, tokens, headers, cache)).status_code == 200
+    await _revoke_behind_the_cache(db, family.device_id)
+    assert (await _get_me(db, tokens, headers, cache)).status_code == 200  # served from the cache
+    clock.advance(timedelta(seconds=30))
+    _assert_401(await _get_me(db, tokens, headers, cache))  # expired: read again, now revoked
+
+
+async def test_f4_6_revoked_device_rejected_immediately_despite_cache(
+    db: Database, seed: Seed, tokens: DeviceTokenService
+) -> None:
+    """A revoke through the unit of work (re-pairing, token reuse) takes effect on the next request."""
+    clock = FixedClock(START)
+    cache = DeviceStatusCache(clock)
+    family = await seed()
+    headers = _bearer(tokens.issue_access(family.device_id))
+    assert (await _get_me(db, tokens, headers, cache)).status_code == 200
+    async with SqlUnitOfWork(db.sessions, clock, device_cache=cache) as uow:
+        assert await uow.devices.revoke(family.device_id, Actor.system())
+        await uow.commit()
+    _assert_401(await _get_me(db, tokens, headers, cache))
+
+
+async def test_f4_6_rejected_device_is_not_cached(db: Database, seed: Seed, tokens: DeviceTokenService) -> None:
+    cache = DeviceStatusCache(FixedClock(START))
+    family = await seed(device_status="revoked")
+    _assert_401(await _get_me(db, tokens, _bearer(tokens.issue_access(family.device_id)), cache))
+    _assert_401(await _get_me(db, tokens, _bearer(tokens.issue_access(uuid.uuid4())), cache))
+    assert len(cache) == 0

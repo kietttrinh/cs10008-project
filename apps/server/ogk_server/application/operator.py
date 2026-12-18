@@ -1,0 +1,80 @@
+"""Use cases of the organization's operator, run from ``tools/ogk_admin.py`` as actor ``system``.
+
+There is no admin account (spec T-085 §3.10 item 2): the operator runs the CLI on the server as
+the ``ogk`` system user (``sudo -u ogk``). Each change is audited with ``via = "cli"`` and the
+Linux user who ran ``sudo`` (``operator``); the sudo log is the authoritative record. The parent
+sees these rows in their audit view (NT5). No command shows children's data, emails or secrets.
+
+Owner: SV-Server · Task: T-050
+"""
+
+from __future__ import annotations
+
+import re
+import uuid
+
+from ogk_server.application.ports import Actor, DeviceSummary, EmailLookup, UnitOfWork
+
+_LINUX_USER = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+
+
+def operator_note(sudo_user: str | None) -> dict[str, str | None]:
+    """The audit ``new`` value of an operator action; an odd ``SUDO_USER`` is recorded as None."""
+    operator = sudo_user if sudo_user is not None and _LINUX_USER.fullmatch(sudo_user) else None
+    return {"via": "cli", "operator": operator}
+
+
+class ListDevices:
+    """id, status and ``last_seen`` of every device, nothing else."""
+
+    def __init__(self, reader: UnitOfWork) -> None:
+        self._reader = reader
+
+    async def __call__(self) -> list[DeviceSummary]:
+        async with self._reader as r:
+            return await r.devices.list_all(Actor.system())
+
+
+class RevokeDevice:
+    """Revoke one device and delete its refresh tokens: it must pair again (04 §5.3).
+
+    The CLI is another process: it cannot evict the device from the server's in-memory
+    ``DeviceStatusCache``. Refresh fails at once (tokens deleted); a current access token still
+    passes until that cache entry expires, at most its 30 s TTL (04 §5.3 "30 s cache").
+    """
+
+    def __init__(self, uow: UnitOfWork, sudo_user: str | None) -> None:
+        self._uow = uow
+        self._note = operator_note(sudo_user)
+
+    async def __call__(self, device_id: uuid.UUID) -> bool:
+        """True if the device was active and is now revoked; False if unknown or already revoked."""
+        async with self._uow as u:
+            if not await u.devices.revoke(device_id, Actor.system()):
+                return False
+            await u.refresh_tokens.delete_of_device(device_id)
+            await u.audit.append(Actor.system(), None, "device.revoked", f"device:{device_id}", new=self._note)
+            await u.commit()
+        return True
+
+
+class UnlockParent:
+    """Clear the failed-login lock of one account and nothing else.
+
+    No TOTP state, no session, no device; it never unlocks a child's PC. An unknown email writes
+    nothing, and the caller prints the same line, so the CLI does not confirm who has an account.
+    """
+
+    def __init__(self, uow: UnitOfWork, emails: EmailLookup, sudo_user: str | None) -> None:
+        self._uow = uow
+        self._emails = emails
+        self._note = operator_note(sudo_user)
+
+    async def __call__(self, email: str) -> None:
+        async with self._uow as u:
+            parent = await u.parents.get_by_email_hash(self._emails.hash(email))
+            if parent is None:
+                return
+            await u.parents.unlock(parent.id, Actor.system())
+            await u.audit.append(Actor.system(), None, "account.unlocked", f"parent:{parent.id}", new=self._note)
+            await u.commit()
