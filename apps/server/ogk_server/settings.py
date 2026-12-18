@@ -1,11 +1,13 @@
-"""Server configuration from ``OGK_*`` environment variables, and loading of the two Ed25519 keys.
+"""Server configuration from ``OGK_*`` environment variables, and loading of the server's keys.
 
-Two separate keys (spec T-011 §5): the *token* key signs device access JWTs and never leaves the
-server; the *policy* key signs policies and commands, and agents pin its public key (ADR-0002).
-A leak of one must not compromise the other. A key file holds the raw 32-byte private key, is
-readable by its owner only (``chmod 600``) and is never committed (04 §5.1).
+Two separate signing keys (spec T-011 §5): the *token* key signs device access JWTs and never
+leaves the server; the *policy* key signs policies and commands, and agents pin its public key
+(ADR-0002). A leak of one must not compromise the other. A third key, the *lookup* key, is the
+HMAC key of ``parent.email_hash`` (spec T-050 D2): without it a leaked database cannot be used to
+confirm an email. A key file holds 32 raw bytes, is readable by its owner only (``chmod 600``)
+and is never committed (04 §5.1).
 
-Owner: SV-Server · Task: T-011
+Owner: SV-Server · Task: T-011, T-050
 """
 
 from __future__ import annotations
@@ -15,6 +17,8 @@ import stat
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address
 from pathlib import Path
+from typing import Literal
+from urllib.parse import urlsplit
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from ogk_core.protocol.messages import KID_PATTERN
@@ -23,6 +27,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
 
 ED25519_RAW_KEY_LEN = 32
+LOOKUP_KEY_LEN = 32  # HMAC-SHA256 key of the email lookup hash (spec T-050 D2)
+DEFAULT_MAX_BODY_BYTES = 262_144  # the Caddy ``request_body max_size`` of 05 §3
+_LOCAL_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})  # plain http allowed: local development only
+_DEFAULT_PORTS = {"http": 80, "https": 443}
 
 
 class KeyFileError(ValueError):
@@ -47,6 +55,12 @@ class Settings(BaseSettings):
     trusted_proxies: frozenset[IPvAnyAddress] = frozenset({IPv4Address("127.0.0.1")})
     # Seconds between policy renewal rounds (F4.7, spec T-020 §8); 0 turns the job off.
     policy_renewal_sec: int = Field(default=3600, ge=0, le=86_400)
+    lookup_key_file: Path
+    # The dashboard's origin, e.g. ``https://ogk.example``: the CSRF ``Origin`` check (T-050) and the
+    # links in mails (T-085) use it, never the request's Host header (02 §9).
+    public_origin: str
+    log_level: Literal["DEBUG", "INFO", "WARNING"] = "INFO"
+    max_body_bytes: int = Field(default=DEFAULT_MAX_BODY_BYTES, ge=1024, le=16 * 1024 * 1024)
 
     @field_validator("database_url")
     @classmethod
@@ -56,6 +70,38 @@ class Settings(BaseSettings):
         if url.get_backend_name() == "sqlite" and _sqlite_in_memory(url.database, url.query.get("mode")):
             raise ValueError("an in-memory SQLite database is refused: set OGK_DATABASE_URL to a file")
         return value
+
+    @field_validator("public_origin")
+    @classmethod
+    def _canonical_origin(cls, value: str) -> str:
+        """Exactly what a browser sends in ``Origin``, so the CSRF check is a plain string compare."""
+        if canonical_origin(value) != value:
+            raise ValueError("OGK_PUBLIC_ORIGIN must be a canonical origin such as https://ogk.example")
+        host = urlsplit(value).hostname
+        if not value.startswith("https://") and host not in _LOCAL_HOSTS:
+            raise ValueError("OGK_PUBLIC_ORIGIN must use https (plain http only for 127.0.0.1, ::1, localhost)")
+        return value
+
+
+def canonical_origin(value: str) -> str | None:
+    """``scheme://host[:port]`` as a browser serializes it (lower case, no default port); None if not an origin.
+
+    Anything else (a path, even ``/``, a query, a fragment, user info) means it is not an origin.
+    """
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+    except ValueError:
+        return None
+    host = parts.hostname
+    if parts.scheme not in _DEFAULT_PORTS or not host or parts.username is not None or parts.password is not None:
+        return None
+    if parts.path or parts.query or parts.fragment or value.endswith(("?", "#")):
+        return None
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None and port != _DEFAULT_PORTS[parts.scheme]:
+        netloc = f"{netloc}:{port}"
+    return f"{parts.scheme}://{netloc}"
 
 
 def _sqlite_in_memory(database: str | None, mode: object) -> bool:
@@ -73,14 +119,20 @@ class SigningKey:
 
 @dataclass(frozen=True)
 class ServerKeys:
-    """The two server keys, loaded once by the composition root (``main.py``)."""
+    """The server keys, loaded once by the composition root (``main.py``)."""
 
     token: SigningKey
     policy: SigningKey
+    lookup: bytes = field(repr=False)  # HMAC key of parent.email_hash
 
 
 def load_signing_key(path: Path) -> Ed25519PrivateKey:
-    """Read a raw 32-byte Ed25519 private key; on POSIX refuse a file others can read.
+    """Read a raw 32-byte Ed25519 private key file (see ``load_raw_key``)."""
+    return Ed25519PrivateKey.from_private_bytes(load_raw_key(path, ED25519_RAW_KEY_LEN))
+
+
+def load_raw_key(path: Path, length: int) -> bytes:
+    """Read a key file of exactly ``length`` raw bytes; on POSIX refuse a file others can read.
 
     ``fstat`` on the open file (not ``stat`` on the path) so the checked file is the one read.
     Windows has no POSIX modes; protect the file with an ACL there (SYSTEM/Administrators only).
@@ -92,7 +144,7 @@ def load_signing_key(path: Path) -> Ed25519PrivateKey:
                 raise KeyFileError(f"key file is not a regular file: {path}")
             if os.name == "posix" and info.st_mode & 0o077:
                 raise KeyFileError(f"key file must be readable by its owner only (chmod 600): {path}")
-            raw = file.read(ED25519_RAW_KEY_LEN + 1)  # one extra byte reveals a too-long file
+            raw = file.read(length + 1)  # one extra byte reveals a too-long file
     except FileNotFoundError:
         raise KeyFileError(f"key file not found: {path}") from None
     except IsADirectoryError:
@@ -101,20 +153,20 @@ def load_signing_key(path: Path) -> Ed25519PrivateKey:
         if path.is_dir():  # Windows raises PermissionError, not IsADirectoryError, for a folder
             raise KeyFileError(f"key file is not a regular file: {path}") from None
         raise KeyFileError(f"key file cannot be read by the server user: {path}") from None
-    if len(raw) != ED25519_RAW_KEY_LEN:
-        raise KeyFileError(f"key file must hold exactly 32 raw bytes: {path}")
-    return Ed25519PrivateKey.from_private_bytes(raw)
+    if len(raw) != length:
+        raise KeyFileError(f"key file must hold exactly {length} raw bytes: {path}")
+    return raw
 
 
 def load_server_keys(settings: Settings) -> ServerKeys:
-    """Load the token and policy keys; refuse if they share a kid or are the same key."""
+    """Load the token, policy and lookup keys; refuse if the two signing keys share a kid or a key."""
     if settings.token_kid == settings.policy_kid:
         raise KeyFileError("token_kid and policy_kid must differ")
     token = SigningKey(settings.token_kid, load_signing_key(settings.token_key_file))
     policy = SigningKey(settings.policy_kid, load_signing_key(settings.policy_key_file))
     if _public_bytes(token.private) == _public_bytes(policy.private):
         raise KeyFileError("the token key and the policy key must be two different keys")
-    return ServerKeys(token=token, policy=policy)
+    return ServerKeys(token=token, policy=policy, lookup=load_raw_key(settings.lookup_key_file, LOOKUP_KEY_LEN))
 
 
 def _public_bytes(key: Ed25519PrivateKey) -> bytes:

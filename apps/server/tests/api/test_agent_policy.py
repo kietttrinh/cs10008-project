@@ -301,6 +301,7 @@ async def test_f4_6_policy_does_not_wait_for_the_write_lock(
     assert response.status_code == 200
 
 
+@pytest.mark.parametrize("log_level", ["DEBUG"])
 async def test_f4_6_policy_logs_ids_only(
     app: FastAPI, call: Call, family: Family, add_policy: AddPolicy, caplog: pytest.LogCaptureFixture
 ) -> None:
