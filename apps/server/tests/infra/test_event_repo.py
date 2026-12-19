@@ -16,6 +16,7 @@ from ogk_server.infra.models import UsageEvent
 from ogk_server.infra.repositories import SqlEventRepo
 from sqlalchemy import func, select
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.exc import IntegrityError
 
 if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=importlib
     from conftest import Family, Seed
@@ -128,3 +129,13 @@ def test_f3_1_postgresql_statement_is_on_conflict_do_nothing_returning() -> None
     stmt = SqlEventRepo.insert_statement(postgresql.dialect(), [{"eid": uuid.uuid4()}])
     sql = str(stmt.compile(dialect=postgresql.dialect()))
     assert "ON CONFLICT (eid) DO NOTHING RETURNING" in sql.replace("\n", " ")
+
+
+async def test_f3_1_failed_insert_never_puts_event_values_in_the_error(db: Database, seed: Seed) -> None:
+    """A database error is logged with its traceback: it must not carry subject/child_id (CLAUDE.md, ARCH §9)."""
+    family = await seed()
+    bad = EventRow(**{**_row(family).__dict__, "device_id": uuid.uuid4(), "subject": "secret-site.example"})
+    with pytest.raises(IntegrityError) as caught:
+        await _add(db, [bad], Actor.child_view(family.child_id))  # unknown device: foreign key fails
+    text = str(caught.value)
+    assert "secret-site.example" not in text and str(family.child_id) not in text and str(bad.eid) not in text

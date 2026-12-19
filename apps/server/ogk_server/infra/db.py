@@ -16,7 +16,10 @@ Two kinds of session (spec T-011 §8):
   device, rejecting an unknown refresh token) never wait for the write lock. A write attempted on
   one fails with "readonly" instead of silently racing.
 
-Owner: SV-Server · Task: T-011
+``hide_parameters=True`` (T-040 review): a failed statement's error, which ends up in the server
+log with its traceback, shows the SQL but never the bound values (a child's events, tokens, hashes).
+
+Owner: SV-Server · Task: T-011, T-040
 """
 
 from __future__ import annotations
@@ -38,7 +41,7 @@ class Database:
     """Owns the async engine and the session factory; created once by the composition root."""
 
     def __init__(self, url: str) -> None:
-        self.engine: AsyncEngine = create_async_engine(url)
+        self.engine: AsyncEngine = create_async_engine(url, hide_parameters=True)
         enable_sqlite_foreign_keys(self.engine.sync_engine)
         _begin_immediate_on_sqlite(self.engine)
         # expire_on_commit=False: reading an attribute after commit must not trigger lazy async I/O.
