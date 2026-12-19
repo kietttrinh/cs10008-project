@@ -58,6 +58,16 @@ class HeartbeatStatus:
 
 @dataclass(slots=True)
 class _FlushState:
+    """What the event upload remembers between rounds (spec T-102 §3.3).
+
+    `limit` is the next batch size; `size_limit` is the largest size the server accepted after a 413.
+    `search_end` is the last eid of a batch that got a 422 while its broken row is being searched for;
+    `plain_retry_end` the same for a gzip batch waiting for its plain retry. `not_before` is the
+    monotonic time before which a 429 forbids uploads.
+
+    Owner: SV-Client · Task: T-102
+    """
+
     limit: int = _DEFAULT_BATCH_LIMIT
     size_limit: int = _DEFAULT_BATCH_LIMIT
     search_end: str | None = None
@@ -75,7 +85,10 @@ class EventsRefused(Exception):
 
 
 class _EventBudgetExhausted(Exception):
-    """The next event request belongs to the next heartbeat round."""
+    """The next event request belongs to the next heartbeat round (ten requests a round, spec T-102 AC6).
+
+    Owner: SV-Client · Task: T-102
+    """
 
 
 class SyncClient(Module):
@@ -358,7 +371,14 @@ class SyncClient(Module):
         head = str(batch[0].eid)
         search_end, plain_end = self._flush.search_end, self._flush.plain_retry_end
         if search_end is not None and head > search_end:
+            # The failing batch has left the queue without a row being isolated (evicted, rejected, or the 422
+            # did not repeat). Its halved size must not throttle the rows behind it, so go back to the size
+            # limit and read the batch again at that size.
             self._flush.search_end = None
+            if self._flush.limit < self._flush.size_limit:
+                self._flush.limit = self._flush.size_limit
+                batch = self._outbox.batch(self._flush.limit)
+                head = str(batch[0].eid)
         if plain_end is not None and head > plain_end:
             self._flush.plain_retry_end = None
         ends = [end for end in (self._flush.search_end, self._flush.plain_retry_end) if end is not None]
@@ -434,6 +454,13 @@ class SyncClient(Module):
 
 
 def _valid_event_indexes(body: bytes, size: int) -> set[int]:
+    """Read the row numbers a 422 names, keeping only safe ones (spec T-102 §3.3).
+
+    A body that is not JSON, a `loc` outside `["body", "events", i]`, a JSON boolean or an index outside the
+    batch is ignored, so the caller falls back to halving instead of dropping a row on a guess.
+
+    Owner: SV-Client · Task: T-102
+    """
     try:
         data = json.loads(body)
     except (ValueError, RecursionError):

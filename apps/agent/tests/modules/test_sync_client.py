@@ -1229,9 +1229,63 @@ async def test_t102_422_search_ends_when_the_broken_row_is_evicted(tmp_path: Pat
     async with http_client(respond) as client:
         sync = module(tmp_path, api(client), outbox)
         await sync.sync_once()
-    assert sizes == [2, 1, 1]
-    assert search_ends == [None, None, None]
+    # The search ended without isolating a row, so the halved limit must not throttle the rows behind it.
+    assert sizes == [2, 2]
+    assert search_ends == [None, None]
     assert sync._flush.limit == 500
+
+
+async def test_t102_rows_added_during_a_search_wait_until_it_ends(tmp_path: Path, outbox: Outbox) -> None:
+    """A newer row sorts after the failing batch, so it cannot enter the search window or move the broken row."""
+    for value in range(4):
+        outbox.add(event(value))
+    batches: list[list[int]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/heartbeat"):
+            return answer()
+        ids = _sent_event_ids(request)
+        values = [UUID(eid).int for eid in ids]
+        batches.append(values)
+        if len(batches) == 1:
+            outbox.add(event(9))  # recorded while the first request is in flight
+        if 3 in values:
+            return _invalid_events(["body", "events"])
+        return _accept_events(ids)
+
+    async with http_client(respond) as client:
+        await module(tmp_path, api(client), outbox).sync_once()
+    # The first request is gzipped and retried plain once (gzip not yet confirmed); then the search narrows.
+    assert batches == [[0, 1, 2, 3], [0, 1, 2, 3], [0, 1], [2, 3], [2], [3], [9]]
+    assert outbox.count() == 0
+
+
+async def test_t102_413_during_a_search_keeps_the_search_and_the_smaller_size(tmp_path: Path, outbox: Outbox) -> None:
+    """A 413 lowers the size limit but must not end the search for the broken row."""
+    for value in range(8):
+        outbox.add(event(value))
+    batches: list[list[int]] = []
+    stored: list[int] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/heartbeat"):
+            return answer()
+        ids = _sent_event_ids(request)
+        values = [UUID(eid).int for eid in ids]
+        batches.append(values)
+        if len(values) == 4:
+            return httpx.Response(413, text="<html>too large</html>")
+        if 6 in values:
+            return _invalid_events(["body", "events"])
+        stored.extend(values)
+        return _accept_events(ids)
+
+    async with http_client(respond) as client:
+        sync = module(tmp_path, api(client), outbox)
+        await sync.sync_once()
+    assert batches == [list(range(8))] * 2 + [[0, 1, 2, 3], [0, 1], [2, 3], [4, 5], [6, 7], [6], [7]]
+    assert stored == [0, 1, 2, 3, 4, 5, 7]
+    assert sync._flush.limit == 500  # the outbox is empty again, so the limits reset
 
 
 async def test_t102_plain_422_before_any_gzip_drops_the_broken_row(tmp_path: Path, outbox: Outbox) -> None:
