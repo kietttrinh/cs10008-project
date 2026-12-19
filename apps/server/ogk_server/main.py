@@ -54,6 +54,7 @@ from ogk_server.settings import DEFAULT_MAX_BODY_BYTES, Settings, load_server_ke
 from ogk_server.web.routes import pages as web_pages
 from ogk_server.web.routes import router as web_router
 from ogk_server.workers.policy_renewal import PolicyRenewalWorker
+from ogk_server.workers.socket_sweeper import SocketSweeper
 
 ENROLL_PER_MINUTE = 5  # 04 §5.2
 REFRESH_PER_MINUTE = 60  # spec T-011 §8: room for ~40 PCs behind one NAT refreshing at once
@@ -121,14 +122,22 @@ def _lifespan(settings: Settings | None, clock: Clock | None) -> Lifespan:
         previous = structlog.get_config()
         configure_logging(current.log_level)  # JSON, allowlisted keys, INFO by default
         renewal: asyncio.Task[None] | None = None
+        sweeper: asyncio.Task[None] | None = None
         try:
             _wire(app, current, clock if clock is not None else SystemClock())
             renewal = _start_renewal(app, current)
+            sweeper = asyncio.create_task(
+                SocketSweeper(
+                    app.state.command_hub,
+                    lambda: SqlUnitOfWork(app.state.db.read_sessions, app.state.clock, read_only=True),
+                ).run()
+            )
             yield
         finally:
-            if renewal is not None:
-                renewal.cancel()
-                await asyncio.gather(renewal, return_exceptions=True)
+            for task in (renewal, sweeper):
+                if task is not None:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
             await _stop_sockets(app)
             if getattr(app.state, "db", None) is not None:
                 await app.state.db.dispose()

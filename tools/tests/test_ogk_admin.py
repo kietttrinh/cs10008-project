@@ -86,7 +86,10 @@ def test_revoke_device(database: pathlib.Path, capsys: pytest.CaptureFixture[str
     assert tool.main(["revoke-device", str(device.id)]) == 0
     assert tool.main(["revoke-device", str(device.id)]) == 0
     out = capsys.readouterr().out
-    assert out == f"revoked {device.id} (the server refuses it within 30 s)\nno active device {device.id}\n"
+    assert (
+        out
+        == f"revoked {device.id} (the server refuses it within 30 s and closes its open WebSocket within 30 s)\nno active device {device.id}\n"
+    )
     assert [d.status for d in _rows(database, Device)] == ["revoked"]
     (row,) = _rows(database, AuditLog)
     assert (row.action, row.new_value) == ("device.revoked", {"via": "cli", "operator": "alice"})

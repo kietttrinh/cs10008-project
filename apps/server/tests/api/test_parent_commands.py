@@ -232,3 +232,18 @@ async def test_f4_2_command_status_other_parent_404(
     assert (
         await call("GET", f"/api/v1/devices/{family.device_id}/commands/{sent['cmd_id']}", peer=PARENT_IP)
     ).status_code == 401
+
+
+async def test_f4_2_send_command_foreign_404_does_not_consume_bucket(
+    call: Call, family: Family, login: ParentLogin, seed: Seed, open_session: OpenSession, pusher: RecordingPusher
+) -> None:
+    """Another parent's refused requests must not use up the real parent's per-device tokens."""
+    stranger = await seed()
+    stranger_login = await open_session(stranger.parent_id)
+    body = {"child_id": str(stranger.child_id), "kind": "lock"}
+    for _ in range(8):
+        response = await call(
+            "POST", _path(family.device_id), json=body, headers=stranger_login.headers(), peer=PARENT_IP
+        )
+        _assert_problem(response, 404, "not_found")
+    assert (await _send(call, login, family)).status_code == 202

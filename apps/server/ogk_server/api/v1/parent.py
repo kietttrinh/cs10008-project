@@ -182,12 +182,17 @@ async def command_device(
     device_id: uuid.UUID,
     request: Request,
     actor: Actor = Depends(current_parent),  # noqa: B008
+    reader: UnitOfWork = Depends(get_read_uow),  # noqa: B008
 ) -> Actor:
     """The logged-in parent, after the per-device send bucket: 5 at once, then 1 per 30 s (spec T-044 D7).
+
+    Ownership is checked first (404), so a stranger's requests never use up someone else's bucket.
 
     Per device, not per parent: the agent keeps each used command id for 65 minutes and refuses every
     command once 512 are stored, so what one PC can be sent must stay bounded whoever sends it.
     """
+    async with reader as uow:
+        await uow.devices.get_owned(device_id, actor)
     wait = request.app.state.command_limiter.acquire(str(device_id))
     if wait:
         raise RateLimited(retry_after=wait)

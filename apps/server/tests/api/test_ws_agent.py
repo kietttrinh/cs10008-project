@@ -19,6 +19,7 @@ from ogk_core.protocol.messages import CommandBody, SignedEnvelope
 from ogk_server.application.ports import Actor
 from ogk_server.infra.models import Command
 from ogk_server.infra.uow import SqlUnitOfWork
+from ogk_server.workers.socket_sweeper import close_revoked
 from sqlalchemy import func, select
 from structlog.testing import capture_logs
 from websockets.asyncio.client import ClientConnection, connect
@@ -225,3 +226,15 @@ async def test_f4_2_nudge_is_ephemeral(
     )
     assert ack.status_code == 204
     await ws.close()
+
+
+async def test_f4_2_ws_closed_on_cli_revoke(app: FastAPI, base_url: str, family: Family, db: Database) -> None:
+    """The operator CLI is another process with no hub: the sweeper closes the socket of a revoked device."""
+    ws = await _open(base_url, app, family.device_id)
+    async with SqlUnitOfWork(db.sessions, app.state.clock) as cli:  # no command_hub, as in tools/ogk_admin.py
+        assert await cli.devices.revoke(family.device_id, Actor.system()) is True
+        await cli.commit()
+    assert app.state.command_hub.is_connected(family.device_id)  # nothing closed it yet
+    reader = SqlUnitOfWork(db.read_sessions, app.state.clock, read_only=True)
+    assert await close_revoked(app.state.command_hub, reader) == 1
+    assert await _closed_with(ws) == 4403

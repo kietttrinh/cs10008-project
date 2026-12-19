@@ -41,6 +41,7 @@ ALLOWED_KEYS: frozenset[str] = frozenset(
         "changed",
         # Urgent commands (T-044): the command kind is one of a fixed list, ``pushed`` a boolean.
         "kind",
+        "closed",
         "pushed",
     }
 )

@@ -155,6 +155,9 @@ class InMemoryCommandHub:
         """The connected devices that serve ``child_id`` (the nudge goes to each of them)."""
         return [d for d, conn in self._by_device.items() if child_id in conn.children and not conn.closing]
 
+    def connected_ids(self) -> list[uuid.UUID]:
+        return [d for d, conn in self._by_device.items() if not conn.closing]
+
     def is_connected(self, device_id: uuid.UUID) -> bool:
         conn = self._by_device.get(device_id)
         return conn is not None and not conn.closing
