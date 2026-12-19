@@ -13,6 +13,7 @@ from __future__ import annotations
 from typing import Any, Protocol
 
 JsonObject = dict[str, Any]
+AuditChange = tuple[str, JsonObject | None, JsonObject]  # (action, old, new)
 
 
 class RuleRejected(Exception):

@@ -20,7 +20,8 @@ from datetime import UTC, datetime, timedelta
 from ogk_core.domain.schedule import Schedule
 from ogk_core.protocol.messages import PolicyBody
 
-from ogk_server.application.policy_changes import JsonObject, PolicyChange
+from ogk_server.application.policy_changes import AuditChange, JsonObject, PolicyChange
+from ogk_server.application.rule_audit import rule_audit_changes
 
 POLICY_QUOTA_UPDATED = "policy.quota_updated"  # the T-075 RuleChangeCode, so parent and child logs agree
 POLICY_SCHEDULE_UPDATED = "policy.schedule_updated"
@@ -33,8 +34,6 @@ _PLACEHOLDER_EXPIRY = "1970-01-08T00:00:00Z"
 
 _ROW_BYTES = 6  # one day = 48 half-hour cells = 6 bytes
 _WEEKDAY_ROWS = 5  # Mon-Fri read the ``weekday`` grid; Sat-Sun read the ``weekend`` grid (Policy.schedule_for)
-
-AuditChange = tuple[str, JsonObject | None, JsonObject]  # (action, old, new)
 
 
 @dataclass(frozen=True)
@@ -162,8 +161,11 @@ def _schedule_key(body: JsonObject) -> object:
     return _effective(body["schedule"])
 
 
-def audit_changes(old_body: JsonObject | None, new_body: JsonObject) -> list[AuditChange]:
+def audit_changes(old_body: JsonObject | None, new_body: JsonObject, *, list_rules: bool = True) -> list[AuditChange]:
     """One ``(action, old, new)`` per group (quota, schedule) that differs; ``old`` is ``None`` for a first policy.
+
+    Rule groups (categories, budgets, domains, apps, SafeSearch) follow, one row per changed rule
+    (``rule_audit.py``); ``list_rules=False`` leaves out the domain and app rows.
 
     The schedule group differs only when one of the 7 effective rows does (see ``effective_rows``).
 
@@ -179,4 +181,6 @@ def audit_changes(old_body: JsonObject | None, new_body: JsonObject) -> list[Aud
             continue
         old = None if old_body is None else summary(old_body)
         changes.append((action, old, {**summary(new_body), **version}))
+    if old_body is not None:  # a first policy has nothing to compare with: no per-rule rows (spec T-032 §2)
+        changes += rule_audit_changes(old_body, new_body, list_rules=list_rules)
     return changes
