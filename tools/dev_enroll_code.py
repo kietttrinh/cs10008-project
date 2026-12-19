@@ -423,7 +423,7 @@ def _rule(database_url: str, args: argparse.Namespace) -> int:
         make_change: Callable[[PresetCatalog], PolicyChange] = lambda source: ApplyPreset(args.preset, source)  # noqa: E731
     elif args.domain is not None:
         suffix, category, verdict = args.domain
-        make_change = lambda source: SetDomainRule(suffix, category, verdict, source.nt6)  # noqa: E731
+        make_change = lambda source: SetDomainRule(suffix, category, verdict, source.nt6, source.domain_keys)  # noqa: E731
     else:
         digest, verdict = args.app_hash
         make_change = lambda _source: SetAppRule(digest, "dev-app.exe", "uncategorized", verdict)  # noqa: E731

@@ -356,3 +356,17 @@ async def test_f2_4_rule_routes_log_ids_only(call: Call, mother: Family, add_pol
     text = repr(logs)
     assert "secret-site" not in text and "secretgame" not in text and HASH not in text and "Mẹ" not in text
     assert any(event.get("event") == "policy_published" for event in logs)
+
+
+async def test_f2_4_custom_rule_cap_is_409(call: Call, mother: Family, add_policy: AddPolicy, db: Database) -> None:
+    domains = [{"suffix": f"d{i}.example", "category": "games", "verdict": "limit"} for i in range(500)]
+    await _seed_v41(mother, add_policy, domains=domains)
+    root = f"{BASE}/{mother.child_id}/domains"
+    _assert_problem(
+        await call("PUT", f"{root}/one-more.example", json={"category": "games", "verdict": "limit"}),
+        409,
+        "rule_limit_reached",
+    )
+    assert (await call("PUT", f"{root}/d0.example", json={"category": "games", "verdict": "block"})).status_code == 200
+    assert (await call("DELETE", f"{root}/d1.example")).status_code == 200
+    assert len(await _policies(db)) == 3  # v41, the replacement and the removal; the refused one wrote nothing

@@ -32,3 +32,12 @@ class PresetCatalog:
     catalog: Catalog
     nt6: Nt6List
     presets: dict[str, dict[str, CategoryPreset]] = field(default_factory=lambda: dict(PRESETS))
+
+    @property
+    def domain_keys(self) -> frozenset[str]:
+        """Suffixes of the catalog: rules for these never count against the parent's own-rule cap."""
+        return frozenset(entry.key for entry in self.catalog.domains)
+
+    @property
+    def app_keys(self) -> frozenset[str]:
+        return frozenset(f"name:{entry.key}" for entry in self.catalog.apps)  # the ``app_key`` of a name rule

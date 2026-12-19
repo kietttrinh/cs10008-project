@@ -12,10 +12,12 @@ from typing import Any
 import pytest
 from ogk_core.protocol.messages import PolicyBody
 from ogk_server.application.catalog import Catalog, CatalogEntry, Nt6List
-from ogk_server.application.policy_changes import RuleRejected, is_noop
+from ogk_server.application.policy_changes import RuleLimitReached, RuleRejected, is_noop
 from ogk_server.application.policy_edit import default_policy_body
 from ogk_server.application.presets import PresetCatalog
 from ogk_server.application.rule_changes import (
+    MAX_CUSTOM_APPS,
+    MAX_CUSTOM_DOMAINS,
     ApplyPreset,
     Chain,
     RemoveAppRule,
@@ -198,3 +200,34 @@ def test_f2_4_preset_summary_counts_added_and_skipped_rules() -> None:
 def test_f4_1_chain_applies_in_order() -> None:
     out = Chain((SetSafeSearch("off"), SetCategoryRule("social", "block", None))).apply(_base())
     assert out["safesearch"] == "off" and out["category_verdicts"]["social"] == "block"
+
+
+def _domains(count: int) -> list[dict[str, str]]:
+    return [{"suffix": f"d{i}.example", "category": "games", "verdict": "limit"} for i in range(count)]
+
+
+def test_f2_4_custom_domain_cap_counts_only_rules_outside_the_catalog() -> None:
+    full = _base(domains=_domains(MAX_CUSTOM_DOMAINS))
+    with pytest.raises(RuleLimitReached):
+        SetDomainRule("one-more.example", "games", "limit", NT6).apply(full)
+    assert SetDomainRule("d0.example", "games", "block", NT6).apply(full)  # replacing one of mine is fine
+    known = frozenset({"wiki.example"})
+    assert SetDomainRule("wiki.example", "education", "allow", NT6, known).apply(full)  # a catalog row is not counted
+    catalog_rule = {"suffix": "wiki.example", "category": "education", "verdict": "allow"}
+    assert SetDomainRule("one-more.example", "games", "limit", NT6, known).apply(
+        _base(domains=[catalog_rule, *_domains(MAX_CUSTOM_DOMAINS - 1)])
+    )  # the catalog rule does not use up a slot
+    assert RemoveDomainRule("d0.example").apply(full)["domains"]  # removing is always allowed
+
+
+def test_f2_4_custom_app_cap_is_separate_and_applies_to_hash_and_name_rules() -> None:
+    apps = [
+        {"sha256": None, "name": f"a{i}.exe", "category": "games", "verdict": "limit"} for i in range(MAX_CUSTOM_APPS)
+    ]
+    full = _base(apps=apps)
+    with pytest.raises(RuleLimitReached):
+        SetAppRule(None, "extra.exe", "games", "limit").apply(full)
+    with pytest.raises(RuleLimitReached):
+        SetAppRule(HASH, "extra.exe", "games", "block").apply(full)
+    assert SetAppRule(None, "A0.exe", "games", "block").apply(full)  # the same name: a replacement
+    assert SetDomainRule("x.example", "games", "limit", NT6).apply(full)  # domains have their own cap

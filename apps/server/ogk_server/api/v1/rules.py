@@ -144,7 +144,7 @@ async def put_domain(
     child_id: uuid.UUID, suffix: Suffix, body: RuleInput, actor: Parent, ip: Ip, use_case: Publish, presets: Presets
 ) -> PublishResponse:
     """422 ``nt6_protected`` for ``block``/``limit`` on an NT6 domain or one under it."""
-    change = SetDomainRule(suffix, body.category, body.verdict, presets.nt6)
+    change = SetDomainRule(suffix, body.category, body.verdict, presets.nt6, presets.domain_keys)
     return await _publish(use_case, actor, child_id, change, None, ip, "domain")
 
 
@@ -157,9 +157,15 @@ async def delete_domain(
 
 @router.put("/children/{child_id}/apps/by-hash/{sha256}", response_model=PublishResponse)
 async def put_app_by_hash(
-    child_id: uuid.UUID, sha256: Sha256, body: AppByHashInput, actor: Parent, ip: Ip, use_case: Publish
+    child_id: uuid.UUID,
+    sha256: Sha256,
+    body: AppByHashInput,
+    actor: Parent,
+    ip: Ip,
+    use_case: Publish,
+    presets: Presets,
 ) -> PublishResponse:
-    change = SetAppRule(sha256, body.name, body.category, body.verdict)
+    change = SetAppRule(sha256, body.name, body.category, body.verdict, presets.app_keys)
     return await _publish(use_case, actor, child_id, change, None, ip, "app")
 
 
@@ -172,9 +178,9 @@ async def delete_app_by_hash(
 
 @router.put("/children/{child_id}/apps/by-name/{exe}", response_model=PublishResponse)
 async def put_app_by_name(
-    child_id: uuid.UUID, exe: ExePath, body: RuleInput, actor: Parent, ip: Ip, use_case: Publish
+    child_id: uuid.UUID, exe: ExePath, body: RuleInput, actor: Parent, ip: Ip, use_case: Publish, presets: Presets
 ) -> PublishResponse:
-    change = SetAppRule(None, exe, body.category, body.verdict)
+    change = SetAppRule(None, exe, body.category, body.verdict, presets.app_keys)
     return await _publish(use_case, actor, child_id, change, None, ip, "app")
 
 

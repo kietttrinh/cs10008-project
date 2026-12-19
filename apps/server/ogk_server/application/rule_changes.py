@@ -15,9 +15,25 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from ogk_server.application.catalog import Nt6List, Verdict, normalise_suffix
-from ogk_server.application.policy_changes import JsonObject, PolicyChange, RuleRejected
+from ogk_server.application.policy_changes import JsonObject, PolicyChange, RuleLimitReached, RuleRejected
 from ogk_server.application.presets import PresetCatalog
 from ogk_server.application.rule_audit import app_key, domain_key
+
+# Rules a parent adds beyond the catalog. Every edit stores a whole new policy, so without a cap one
+# account could grow its body to the wire limit (20 000 domains ≈ 5 MB) and fill the shared disk.
+MAX_CUSTOM_DOMAINS = 500
+MAX_CUSTOM_APPS = 200
+
+
+def _check_room(
+    rules: list[JsonObject], key_of: Callable[[JsonObject], str], key: str, known: frozenset[str], cap: int
+) -> None:
+    """``RuleLimitReached`` if ``key`` is a new rule outside the catalog and the parent's own rules are at ``cap``."""
+    keys = {key_of(rule) for rule in rules}
+    if key in keys or key in known:
+        return  # a replacement, or a catalog row: neither adds to the parent's own rules
+    if sum(1 for existing in keys if existing not in known) >= cap:
+        raise RuleLimitReached
 
 
 @dataclass(frozen=True)
@@ -61,11 +77,13 @@ class SetDomainRule:
     category: str
     verdict: Verdict
     nt6: Nt6List
+    known: frozenset[str] = frozenset()  # catalog suffixes: not counted against ``MAX_CUSTOM_DOMAINS``
 
     def apply(self, body: JsonObject) -> JsonObject:
         suffix = normalise_suffix(self.suffix)
         if self.verdict != "allow" and self.nt6.protects(suffix):
             raise RuleRejected("nt6_protected")
+        _check_room(body["domains"], domain_key, suffix, self.known, MAX_CUSTOM_DOMAINS)
         out = copy.deepcopy(body)
         rule = {"suffix": suffix, "category": self.category, "verdict": self.verdict}
         out["domains"] = _put(out["domains"], rule, lambda r: domain_key(r) == suffix)
@@ -91,8 +109,11 @@ class SetAppRule:
     name: str
     category: str
     verdict: Verdict
+    known: frozenset[str] = frozenset()  # catalog name keys: not counted against ``MAX_CUSTOM_APPS``
 
     def apply(self, body: JsonObject) -> JsonObject:
+        rule = {"sha256": self.sha256, "name": self.name}
+        _check_room(body["apps"], app_key, app_key(rule), self.known, MAX_CUSTOM_APPS)
         out = copy.deepcopy(body)
         rule = {"sha256": self.sha256, "name": self.name, "category": self.category, "verdict": self.verdict}
         out["apps"] = _put(out["apps"], rule, lambda r: app_key(r) == app_key(rule))
