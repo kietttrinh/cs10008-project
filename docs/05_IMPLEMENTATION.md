@@ -96,7 +96,10 @@ ogk.lan, 192.168.1.10 {
     protocols tls1.3
   }
   encode zstd gzip
-  request_body { max_size 256KB }
+  @events path /api/v1/events:batch
+  @not_events not path /api/v1/events:batch
+  request_body @not_events { max_size 256KB }
+  request_body @events { max_size 600KiB }   # T-040: app tự giới hạn body ở 512 KiB (413 problem+json)
   reverse_proxy 127.0.0.1:8000 {
     header_up X-Real-IP {remote_host}
   }

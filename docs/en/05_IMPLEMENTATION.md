@@ -1,4 +1,4 @@
-<!-- source: docs/05_IMPLEMENTATION.md sha256: 01fdf22c7d581dcace79cb8461f90672830f0063631477a0754e117c108fbb21 — update this file whenever the source changes -->
+<!-- source: docs/05_IMPLEMENTATION.md sha256: 14a3df912205feb718d857ff585d726953592cbd4251aa1ae0c254714c627293 — update this file whenever the source changes -->
 # 05 — Detailed implementation guide
 
 > From a blank machine to the demo. Each step has concrete commands, skeleton code and a "Definition of Done". The core has been moved into `packages/` and `apps/` and **its tests already pass** (the originals are still kept in [`reference/`](../../reference/)) (pytest, Linux) for the core: domain (schedule, time counting, clock-tamper protection), DnsGuard (UDP+TCP, pipeline, SafeSearch, cache) and server (idempotent ingest, anti-IDOR, command signing, WebSocket). The parts that call Windows APIs (service, WMI, DPAPI, firewall, tray) are skeletons that **must be tried out on Windows** during implementation.
@@ -97,7 +97,10 @@ ogk.lan, 192.168.1.10 {
     protocols tls1.3
   }
   encode zstd gzip
-  request_body { max_size 256KB }
+  @events path /api/v1/events:batch
+  @not_events not path /api/v1/events:batch
+  request_body @not_events { max_size 256KB }
+  request_body @events { max_size 600KiB }   # T-040: the app itself caps the body at 512 KiB (413 problem+json)
   reverse_proxy 127.0.0.1:8000 {
     header_up X-Real-IP {remote_host}
   }
