@@ -10,7 +10,9 @@ from datetime import UTC, timedelta
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from ogk_core.protocol.messages import Heartbeat
+from ogk_server.application.command_envelope import CommandSigner
 from ogk_server.application.heartbeat import (
     CLOCK_TAMPER_AUDIT_WINDOW,
     DeviceMismatch,
@@ -21,8 +23,11 @@ from ogk_server.application.ports import DeviceRecord
 from ogk_server.application.profiles import SingleChildBindings
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
+from ogk_server.infra.field_cipher import PlainFieldCipher
 from ogk_server.infra.models import AuditLog, Device
+from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.uow import SqlUnitOfWork
+from ogk_server.settings import SigningKey
 from sqlalchemy import select, update
 
 if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=importlib
@@ -31,9 +36,15 @@ if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=i
 TAMPER = "device.clock_tamper_detected"
 
 
+def command_signer() -> CommandSigner:
+    """A signer with a throwaway key: these tests only look at the response, not at the signatures."""
+    key = SigningKey("srv-test", Ed25519PrivateKey.generate())
+    return CommandSigner(Ed25519PolicySigner(key), PlainFieldCipher())
+
+
 @pytest.fixture
 def record(db: Database, clock: FixedClock) -> RecordHeartbeat:
-    return RecordHeartbeat(SqlUnitOfWork(db.sessions, clock), clock, SingleChildBindings())
+    return RecordHeartbeat(SqlUnitOfWork(db.sessions, clock), clock, SingleChildBindings(), command_signer())
 
 
 @pytest.fixture
@@ -123,7 +134,7 @@ async def test_f4_6_server_time_is_taken_after_the_commit(
         clock.advance(timedelta(seconds=2))
 
     monkeypatch.setattr(SqlUnitOfWork, "commit", slow_commit)
-    response = await RecordHeartbeat(SqlUnitOfWork(db.sessions, clock), clock, SingleChildBindings())(
+    response = await RecordHeartbeat(SqlUnitOfWork(db.sessions, clock), clock, SingleChildBindings(), command_signer())(
         _device(family), _heartbeat(family)
     )
     row = await _row(db, family.device_id)
@@ -158,11 +169,11 @@ async def test_f1_5_clock_tamper_raised_again_after_the_window_is_audited_again(
 ) -> None:
     """The previous flags come from the table, so a server restart (new use case) changes nothing."""
     for flags in (["clock_tamper"], ["clock_tamper"], []):
-        await RecordHeartbeat(SqlUnitOfWork(db.sessions, clock), clock, SingleChildBindings())(
+        await RecordHeartbeat(SqlUnitOfWork(db.sessions, clock), clock, SingleChildBindings(), command_signer())(
             _device(family), _heartbeat(family, flags=flags)
         )
     clock.advance(CLOCK_TAMPER_AUDIT_WINDOW + timedelta(seconds=1))  # a row exactly one window old still counts
-    await RecordHeartbeat(SqlUnitOfWork(db.sessions, clock), clock, SingleChildBindings())(
+    await RecordHeartbeat(SqlUnitOfWork(db.sessions, clock), clock, SingleChildBindings(), command_signer())(
         _device(family), _heartbeat(family, flags=["clock_tamper"])
     )
     assert len(await _tamper_audits(db)) == 2
