@@ -16,23 +16,29 @@ from typing import Annotated
 
 import structlog
 from fastapi import APIRouter, Depends, Query, Request, Response, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from ogk_core.protocol.messages import (
     EnrollRequest,
     EnrollResponse,
+    EventBatch,
+    EventBatchReceipt,
     Heartbeat,
     HeartbeatResponse,
     SignedEnvelope,
     TokenPair,
     TokenRefreshRequest,
 )
+from pydantic import ValidationError
 
+from ogk_server.api.body import MAX_BATCH_BYTES, BodyRejected, read_json_body
 from ogk_server.api.client_ip import client_ip
 from ogk_server.api.etag import if_none_match_hits, policy_etag
 from ogk_server.api.limits import limited_before_the_body, rate_limit
 from ogk_server.api.problems import RateLimited
 from ogk_server.application.enroll import EnrollDevice
 from ogk_server.application.heartbeat import HeartbeatError, RecordHeartbeat
+from ogk_server.application.ingest_events import IngestEvents
 from ogk_server.application.policy_sync import GetLatestPolicy, PolicyNotModified
 from ogk_server.application.ports import DeviceRecord, UnitOfWork
 from ogk_server.application.tokens import RefreshDeviceTokens
@@ -181,6 +187,54 @@ async def policy(
     return JSONResponse(envelope.model_dump(mode="json"), headers=headers)
 
 
+async def events_rate_limit(request: Request) -> None:
+    """10 batches/min per device, burst 10 (04 §5, spec T-040 Q3), checked before the body is read.
+
+    Token verified first (signature and expiry, no database): a bad token is 401 and never reaches
+    a bucket. Per device, not IP: a school NAT puts many PCs behind one address. Malformed bodies
+    count too.
+    """
+    wait = request.app.state.events_limiter.acquire(str(verified_device_id(request)))
+    if wait:
+        raise RateLimited(retry_after=wait)
+
+
+events_router = APIRouter(route_class=limited_before_the_body(events_rate_limit))
+
+
+def get_ingest_events(request: Request, uow: UnitOfWork = Depends(get_uow)) -> IngestEvents:  # noqa: B008
+    return IngestEvents(uow, request.app.state.clock, request.app.state.bindings)
+
+
+def _parse_batch(raw: bytes) -> EventBatch:
+    """Validate the body; 501+ events is 413 (the agent splits the batch), any other error 422."""
+    try:
+        return EventBatch.model_validate_json(raw)
+    except ValidationError as exc:
+        errors = exc.errors(include_url=False, include_context=False, include_input=False)
+        if any(e["type"] == "too_long" and e["loc"] == ("events",) for e in errors):
+            raise BodyRejected(413, "batch_too_large") from None
+        raise RequestValidationError([{**e, "loc": ("body", *e["loc"])} for e in errors]) from None
+
+
+@events_router.post("/events:batch", response_model=EventBatchReceipt)
+async def events_batch(
+    request: Request,
+    device: DeviceRecord = Depends(current_device),  # noqa: B008
+    use_case: IngestEvents = Depends(get_ingest_events),  # noqa: B008
+) -> EventBatchReceipt:
+    """Upload usage events: 200 + receipt (accepted / duplicate / rejected by ``eid``).
+
+    The body (plain JSON or gzip, ≤ 512 KiB) is read here, after the token and the bucket, so a
+    bad token or a flood never makes the server buffer it. Errors: 400 ``invalid_gzip``, 401, 413
+    ``batch_too_large`` (body or 501+ events: split the batch), 415, 422 (never echoes the input),
+    429. Logged by the use case: counts only, never a ``subject``, ``eid`` or ``child_id``.
+    """
+    batch = _parse_batch(await read_json_body(request, MAX_BATCH_BYTES))
+    return await use_case(device, batch)
+
+
 router.include_router(enroll_router)
 router.include_router(refresh_router)
 router.include_router(heartbeat_router)
+router.include_router(events_router)

@@ -47,6 +47,8 @@ HEARTBEAT_PER_MINUTE = 12  # spec T-012 §8 Q4: the agent retries every 10 s whi
 HEARTBEAT_BURST = 6
 POLICY_PER_MINUTE = 6  # review T-012 sec #1: a download follows a heartbeat that said "newer"
 POLICY_BURST = 3
+EVENTS_PER_MINUTE = 10  # 04 §5, spec T-040 Q3: a long outbox (100 batches) drains in about 10 minutes
+EVENTS_BURST = 10
 PARENT_PER_MINUTE = 60  # 04 §5.2: the parent API, per IP
 
 Lifespan = Callable[[FastAPI], AbstractAsyncContextManager[None]]
@@ -123,6 +125,9 @@ def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
     )
     state.policy_limiter = TokenBucketLimiter(  # per device: 3 at once, then one every 10 s
         capacity=POLICY_BURST, period_sec=60 * POLICY_BURST / POLICY_PER_MINUTE, clock=clock
+    )
+    state.events_limiter = TokenBucketLimiter(  # per device: 10 at once, then one every 6 s
+        capacity=EVENTS_BURST, period_sec=60 * EVENTS_BURST / EVENTS_PER_MINUTE, clock=clock
     )
 
 
