@@ -254,7 +254,7 @@ async def test_f4_7_only_the_system_actor_may_list_expiring_policies(
     db: Database, clock: FixedClock, seed: Seed
 ) -> None:
     family = await seed()
-    for actor in (Actor.parent(family.parent_id), Actor.child_view(family.child_id), Actor.admin(family.parent_id)):
+    for actor in (Actor.parent(family.parent_id), Actor.child_view(family.child_id)):
         async with SqlUnitOfWork(db.sessions, clock) as uow:
             with pytest.raises(NotFound):
                 await uow.policies.expiring(clock.wall() + timedelta(days=99), actor, BATCH)

@@ -152,11 +152,19 @@ async def test_f3_1_naive_ts_rejected_not_500(
 
 
 async def test_f3_1_401_before_the_body(call: Call, app: FastAPI, family: Family, clock: FixedClock) -> None:
-    big = b'{"events": [], "pad": "' + b"x" * 2_000_000 + b'"}'
+    """A bad token is refused before the body is read: 200 KB (under the wire limit) gets 401."""
+    big = b'{"events": [], "pad": "' + b"x" * 200_000 + b'"}'
     for headers in ({}, {"Authorization": "Bearer forged"}):
         response = await call("POST", PATH, content=big, headers=JSON_HEADERS | headers)
         _problem(response, 401, "invalid_token")
         assert response.headers["WWW-Authenticate"].startswith("Bearer")
+
+
+async def test_f3_1_2_mb_body_is_refused_before_authentication(call: Call) -> None:
+    """Past 256 KiB on the wire T-050's BodySizeLimit answers first, from Content-Length alone."""
+    huge = b'{"events": [], "pad": "' + b"x" * 2_000_000 + b'"}'
+    response = await call("POST", PATH, content=huge, headers=JSON_HEADERS | {"Authorization": "Bearer forged"})
+    _problem(response, 413, "payload_too_large")
 
 
 async def test_f3_1_revoked_device_is_401(call: Call, app: FastAPI, seed: Seed, clock: FixedClock) -> None:
@@ -210,9 +218,10 @@ async def test_f3_1_not_json_is_422(app: FastAPI, call: Call, family: Family) ->
 
 
 async def test_f3_1_body_over_limit_is_413(app: FastAPI, call: Call, family: Family) -> None:
-    body = b'{"events": [], "pad": "' + b"x" * 600_000 + b'"}'
+    """Over 256 KiB on the wire: the app-wide BodySizeLimit (T-050) refuses it, whatever the route."""
+    body = b'{"events": [], "pad": "' + b"x" * 300_000 + b'"}'
     response = await call("POST", PATH, content=body, headers=JSON_HEADERS | _bearer(app, family.device_id))
-    _problem(response, 413, "batch_too_large")
+    _problem(response, 413, "payload_too_large")
 
 
 async def test_f3_1_gzip_body_accepted(

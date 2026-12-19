@@ -1,0 +1,79 @@
+"""Server logging: JSON lines through structlog, a level from ``OGK_LOG_LEVEL``, an allowlist of keys.
+
+Logs must never carry an email, a password, a cookie, a token, a pairing code or a ``subject``
+(02 §9, 04 "Logs containing personal data"). An **allowlist** keeps only the keys listed below,
+at every level: a key someone adds later is dropped by default instead of leaking (the agent does
+the same, ``ogk_agent/service/logging_setup.py``). A test scans every ``log.<level>(...)`` call of
+the server, so a new key forces a decision here. The default level is INFO: DEBUG lines such as
+one per heartbeat are not written unless asked for.
+
+Owner: SV-Server · Task: T-050
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Mapping, MutableMapping
+from typing import Any
+
+import structlog
+
+ALLOWED_KEYS: frozenset[str] = frozenset(
+    {
+        # structlog's own fields: message name, level, time.
+        "event",
+        "level",
+        "timestamp",
+        # Ids (UUIDs) of rows, never names or emails.
+        "device_id",
+        "parent_id",
+        "child_id",
+        # Fixed machine codes such as "invalid_refresh" (never a pairing code: those are not logged).
+        "code",
+        # Policy version, HTTP or row status: numbers or one value of a fixed enumeration.
+        "version",
+        "status",
+        # Counts of a renewal round and whether a publish changed anything: integers, a boolean.
+        "renewed",
+        "skipped",
+        "failed",
+        "changed",
+        # Counts of one events batch (T-040): integers only, never an eid, subject or ts.
+        "accepted",
+        "duplicate",
+        "rejected",
+        "child_not_bound",
+        "ts_out_of_window",
+    }
+)
+
+
+def keep_allowed_keys(_logger: Any, _method: str, event_dict: MutableMapping[str, Any]) -> dict[str, Any]:
+    """Structlog processor: only ``ALLOWED_KEYS``, values reduced to plain JSON scalars."""
+    return {key: _scalar(value) for key, value in event_dict.items() if key in ALLOWED_KEYS}
+
+
+def _scalar(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return "url_redacted" if "://" in value else value
+    if isinstance(value, Mapping):
+        return "value_redacted"  # nested data could hide any key
+    return "value_redacted"  # repr() of an object may contain a path, a name or a secret
+
+
+def configure_logging(level: str = "INFO") -> None:
+    """Configure structlog for the server process (called by ``main.py`` at startup)."""
+    structlog.configure(
+        processors=[
+            structlog.contextvars.merge_contextvars,
+            structlog.processors.add_log_level,
+            structlog.processors.TimeStamper(fmt="iso", utc=True),
+            keep_allowed_keys,
+            structlog.processors.JSONRenderer(),
+        ],
+        wrapper_class=structlog.make_filtering_bound_logger(logging.getLevelNamesMapping()[level]),
+        logger_factory=structlog.PrintLoggerFactory(),
+        cache_logger_on_first_use=False,
+    )

@@ -111,12 +111,11 @@ async def test_f3_1_add_new_refuses_a_row_of_another_child(db: Database, seed: S
     assert await _count(db) == 0
 
 
-@pytest.mark.parametrize("role", ["parent", "admin", "system"])
+@pytest.mark.parametrize("role", ["parent", "system"])
 async def test_f3_1_add_new_only_for_a_child_view_actor(db: Database, seed: Seed, role: str) -> None:
     family = await seed()
     actor = {
         "parent": Actor.parent(family.parent_id),
-        "admin": Actor.admin(family.parent_id),
         "system": Actor.system(),
     }[role]
     with pytest.raises(NotFound):

@@ -9,7 +9,7 @@ schema revision this code expects (02 §9).
 Run: ``uv run uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000`` with the ``OGK_*``
 variables set (see ``settings.py``) and the schema migrated by Alembic.
 
-Owner: SV-Server · Task: T-001, T-011, T-012, T-020
+Owner: SV-Server · Task: T-001, T-011, T-012, T-020, T-050
 """
 
 from __future__ import annotations
@@ -20,25 +20,36 @@ import os
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 
+import structlog
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from ogk_core.domain.clock import Clock
 
 from ogk_server.api.problems import install_problem_handlers, problem
 from ogk_server.api.v1.agent import router as agent_router
+from ogk_server.api.v1.auth import login_router as auth_login_router
+from ogk_server.api.v1.auth import router as auth_router
 from ogk_server.api.v1.parent import router as parent_router
+from ogk_server.application.login import new_unknown_account_throttle
 from ogk_server.application.profiles import SingleChildBindings
 from ogk_server.application.renew_policies import RenewPolicies
 from ogk_server.auth.device_cache import DeviceStatusCache
 from ogk_server.auth.device_tokens import DeviceTokenService
+from ogk_server.auth.email_lookup import EmailHasher
+from ogk_server.auth.passwords import PasswordService
+from ogk_server.auth.presession import PreSessionCsrf
+from ogk_server.infra.body_limit import BodySizeLimit
 from ogk_server.infra.clock import SystemClock
 from ogk_server.infra.db import SCHEMA_REVISION, Database
 from ogk_server.infra.event_quota import DailyEventQuota
+from ogk_server.infra.field_cipher import PlainFieldCipher
+from ogk_server.infra.logging_setup import configure_logging
 from ogk_server.infra.nudger import NoPolicyNudge
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.rate_limit import TokenBucketLimiter
 from ogk_server.infra.uow import SqlUnitOfWork
-from ogk_server.settings import Settings, load_server_keys
+from ogk_server.settings import DEFAULT_MAX_BODY_BYTES, Settings, load_server_keys
+from ogk_server.web.routes import pages as web_pages
 from ogk_server.web.routes import router as web_router
 from ogk_server.workers.policy_renewal import PolicyRenewalWorker
 
@@ -50,7 +61,9 @@ POLICY_PER_MINUTE = 6  # review T-012 sec #1: a download follows a heartbeat tha
 POLICY_BURST = 3
 EVENTS_PER_MINUTE = 10  # 04 §5, spec T-040 Q3: a long outbox (100 batches) drains in about 10 minutes
 EVENTS_BURST = 10
-PARENT_PER_MINUTE = 60  # 04 §5.2: the parent API, per IP
+LOGIN_PER_MINUTE = 10  # 04 §5.2, /auth/login only
+PARENT_IP_PER_MINUTE = 300  # parent API before authentication (spec T-050 Q6)
+SESSION_PER_MINUTE = 60  # parent API per session after authentication
 
 Lifespan = Callable[[FastAPI], AbstractAsyncContextManager[None]]
 
@@ -71,6 +84,11 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
         lifespan=_lifespan(settings, clock),
     )
     install_problem_handlers(app)
+    app.add_middleware(
+        BodySizeLimit,
+        max_bytes=lambda: getattr(app.state, "max_body_bytes", DEFAULT_MAX_BODY_BYTES),
+        too_large=problem(413, "payload_too_large"),
+    )
 
     @app.get("/healthz")
     async def healthz() -> dict[str, str]:
@@ -82,23 +100,31 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
 
     app.include_router(agent_router, prefix="/api/v1")
     app.include_router(parent_router, prefix="/api/v1")
+    app.include_router(auth_login_router, prefix="/api/v1")
+    app.include_router(auth_router, prefix="/api/v1")
     app.include_router(web_router)
+    app.include_router(web_pages)
     return app
 
 
 def _lifespan(settings: Settings | None, clock: Clock | None) -> Lifespan:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        active = settings if settings is not None else Settings()
-        _wire(app, active, clock if clock is not None else SystemClock())
-        renewal = _start_renewal(app, active)
+        current = settings if settings is not None else Settings()
+        previous = structlog.get_config()
+        configure_logging(current.log_level)  # JSON, allowlisted keys, INFO by default
+        renewal: asyncio.Task[None] | None = None
         try:
+            _wire(app, current, clock if clock is not None else SystemClock())
+            renewal = _start_renewal(app, current)
             yield
         finally:
             if renewal is not None:
                 renewal.cancel()
                 await asyncio.gather(renewal, return_exceptions=True)
-            await app.state.db.dispose()
+            if getattr(app.state, "db", None) is not None:
+                await app.state.db.dispose()
+            structlog.configure(**previous)  # the process-wide config is the app's only while it runs
 
     return lifespan
 
@@ -112,14 +138,20 @@ def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
     state.tokens = DeviceTokenService(keys.token, clock)
     state.bindings = SingleChildBindings()  # T-094 replaces it with a query over device_profile
     state.device_cache = DeviceStatusCache(clock)  # current_device reads it; get_uow evicts revokes into it
+    state.email_hasher = EmailHasher(keys.lookup)
+    state.field_cipher = PlainFieldCipher()  # AES-256-GCM adapter: T-051
+    state.passwords = PasswordService()  # Argon2id in worker threads behind one shared limiter
+    state.unknown_accounts = new_unknown_account_throttle(clock)  # emails without an account lock too
+    state.presession = PreSessionCsrf(clock)  # login form CSRF; its key lives in RAM only
+    state.public_origin = settings.public_origin  # CSRF Origin check; never the request's Host (02 §9)
     # What agents pin to verify policies and commands: the *policy* key, never the token key.
     state.server_pubkey = base64.b64encode(keys.policy.private.public_key().public_bytes_raw()).decode()
     state.policy_kid = keys.policy.kid
     state.policy_signer = Ed25519PolicySigner(keys.policy)  # the policy key only, never the token key
     state.policy_nudger = NoPolicyNudge()  # T-044 puts the WebSocket hub here
     state.trusted_proxies = settings.trusted_proxies
+    state.max_body_bytes = settings.max_body_bytes
     state.enroll_limiter = TokenBucketLimiter(capacity=ENROLL_PER_MINUTE, period_sec=60, clock=clock)
-    state.parent_limiter = TokenBucketLimiter(capacity=PARENT_PER_MINUTE, period_sec=60, clock=clock)
     state.refresh_limiter = TokenBucketLimiter(capacity=REFRESH_PER_MINUTE, period_sec=60, clock=clock)
     state.heartbeat_limiter = TokenBucketLimiter(  # per device: 6 at once, then one every 5 s
         capacity=HEARTBEAT_BURST, period_sec=60 * HEARTBEAT_BURST / HEARTBEAT_PER_MINUTE, clock=clock
@@ -131,6 +163,9 @@ def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
     state.events_limiter = TokenBucketLimiter(  # per device: 10 at once, then one every 6 s
         capacity=EVENTS_BURST, period_sec=60 * EVENTS_BURST / EVENTS_PER_MINUTE, clock=clock
     )
+    state.login_limiter = TokenBucketLimiter(capacity=LOGIN_PER_MINUTE, period_sec=60, clock=clock)
+    state.parent_ip_limiter = TokenBucketLimiter(capacity=PARENT_IP_PER_MINUTE, period_sec=60, clock=clock)
+    state.session_limiter = TokenBucketLimiter(capacity=SESSION_PER_MINUTE, period_sec=60, clock=clock)
 
 
 def _start_renewal(app: FastAPI, settings: Settings) -> asyncio.Task[None] | None:

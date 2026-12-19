@@ -159,14 +159,17 @@ def _receipt(
 
 
 def _log(device: DeviceRecord, receipt: EventBatchReceipt, reasons: Counter[str]) -> None:
-    counts = {"accepted": len(receipt.accepted), "duplicate": len(receipt.duplicate), "rejected": len(receipt.rejected)}
-    if receipt.rejected:
+    """Explicit keys only: logging_setup's allowlist test scans every keyword of every log call."""
+    accepted, duplicate, rejected = len(receipt.accepted), len(receipt.duplicate), len(receipt.rejected)
+    if rejected:
         log.info(
             "events_rejected",
             device_id=str(device.id),
+            accepted=accepted,
+            duplicate=duplicate,
+            rejected=rejected,
             child_not_bound=reasons[CHILD_NOT_BOUND],
             ts_out_of_window=reasons[TS_OUT_OF_WINDOW],
-            **counts,
         )
     else:
-        log.debug("events_ingested", device_id=str(device.id), **counts)
+        log.debug("events_ingested", device_id=str(device.id), accepted=accepted, duplicate=duplicate, rejected=0)

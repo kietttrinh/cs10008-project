@@ -21,7 +21,9 @@ import zlib
 
 from fastapi import Request
 
-MAX_BATCH_BYTES = 512 * 1024  # largest legal batch is ≈ 270 KB (500 events × 253-char subject), so 2× headroom
+# The wire size is already capped at 256 KiB by T-050's BodySizeLimit middleware (and Caddy); this cap bounds
+# the *inflated* size of a gzip body (largest legal batch ≈ 270 KB plain: 500 events × 253-char subject).
+MAX_BATCH_BYTES = 512 * 1024
 _GZIP_WBITS = 16 + zlib.MAX_WBITS  # gzip wrapper only (RFC 1952)
 
 

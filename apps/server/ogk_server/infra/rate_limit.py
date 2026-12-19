@@ -3,11 +3,13 @@
 ``capacity`` requests are allowed in a burst; one token comes back every ``period_sec / capacity``
 seconds. Time is the injected clock's *monotonic* time, so changing the system clock can neither
 refill a bucket nor lock a client out. Refused requests do not consume anything, so hammering does
-not push the next allowed request further away. The table is bounded (``max_keys``): a flood of
-distinct addresses evicts idle/old buckets instead of growing memory.
+not push the next allowed request further away. A bucket that is full again is forgotten (it acts
+like no bucket), so a key stays in RAM at most ``period_sec`` after its last request, checked at the
+next request. The table is also bounded (``max_keys``): a flood of distinct addresses evicts
+idle/old buckets instead of growing memory.
 
 State lives in RAM, per process: correct for the single Uvicorn worker of 02 §1; resets on restart.
-T-011 uses it for ``/enroll`` only (5/min/IP, 04 §5.2); the general middleware is T-050.
+The buckets and the route class that applies them before the body is read: ``api/limits.py``.
 
 Owner: SV-Server · Task: T-011 (bucket), T-050 (middleware)
 """
@@ -48,8 +50,22 @@ class TokenBucketLimiter:
         )
         allowed = tokens >= 1 - _EPSILON
         self._buckets[key] = _Bucket(tokens - 1 if allowed else tokens, now)
+        self._forget_refilled(now)
         self._evict_if_full(now)
         return 0 if allowed else max(1, math.ceil((1 - tokens) / self._rate - _EPSILON))
+
+    def _forget_refilled(self, now: float) -> None:
+        """Drop buckets that are full again, oldest first (the dict is in last-use order).
+
+        A full bucket allows exactly what a missing one does, so forgetting it changes nothing, and
+        a key (an IP, a session hash) stays in RAM at most ``period_sec`` after its last request
+        (PRIVACY §2). Stops at the first bucket still refilling: amortised O(1) per request.
+        """
+        while self._buckets:
+            key, bucket = next(iter(self._buckets.items()))
+            if bucket.tokens + (now - bucket.at) * self._rate < self._capacity - _EPSILON:
+                return
+            del self._buckets[key]
 
     def _evict_if_full(self, now: float) -> None:
         if len(self._buckets) <= self._max_keys:

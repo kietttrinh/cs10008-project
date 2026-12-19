@@ -54,11 +54,6 @@ async def test_child_view_gets_only_its_own_child(db: Database, seed: Seed) -> N
         await _get_child(db, other.child_id, Actor.child_view(family.child_id))
 
 
-async def test_admin_gets_any_child(db: Database, seed: Seed) -> None:
-    family = await seed()
-    assert (await _get_child(db, family.child_id, Actor.admin(uuid.uuid4()))).id == family.child_id
-
-
 async def test_system_actor_gets_no_child(db: Database, seed: Seed) -> None:
     """Only the roles listed in 04 §5.5 may read a child; anything else is refused."""
     family = await seed()
@@ -66,9 +61,10 @@ async def test_system_actor_gets_no_child(db: Database, seed: Seed) -> None:
         await _get_child(db, family.child_id, Actor.system())
 
 
-async def test_unknown_child_is_not_found(db: Database) -> None:
+async def test_unknown_child_is_not_found(db: Database, seed: Seed) -> None:
+    family = await seed()
     with pytest.raises(NotFound):
-        await _get_child(db, uuid.uuid4(), Actor.admin(uuid.uuid4()))
+        await _get_child(db, uuid.uuid4(), Actor.parent(family.parent_id))
 
 
 # --- DeviceRepo.get_active -------------------------------------------------------------------
