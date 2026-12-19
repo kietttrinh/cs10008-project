@@ -28,6 +28,10 @@ from ogk_server.application.catalog import (
 _HEADER = ["domain_or_exe", "category", "age_preset_6_11"]
 _HOSTNAME = re.compile(HOSTNAME_PATTERN)
 _FILE = "categories.csv"
+# A catalog must leave room under the policy limits (20 000 domains, 2 000 apps) for the parent's own
+# rules and stay a small body: a bigger one is a release bug and stops the server (spec T-032 §8).
+MAX_CATALOG_DOMAINS = 5000
+MAX_CATALOG_APPS = 500
 
 
 class CatalogError(Exception):
@@ -79,7 +83,10 @@ def load_catalog(path: Path) -> Catalog:
                 raise CatalogError(f"{_FILE} line {line}")
             seen.add((entry.kind, entry.key))
             entries.append(entry)
-    return Catalog(tuple(entries))
+    catalog = Catalog(tuple(entries))
+    if len(catalog.domains) > MAX_CATALOG_DOMAINS or len(catalog.apps) > MAX_CATALOG_APPS:
+        raise CatalogError(f"{_FILE} has too many rows")
+    return catalog
 
 
 def load_nt6(path: Path) -> Nt6List:

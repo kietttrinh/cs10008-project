@@ -166,3 +166,12 @@ async def test_f4_7_add_accepts_the_system_actor_for_renewal(db: Database, seed:
     family = await seed()
     await _add(db, ChildRecord(family.child_id, family.parent_id), _new_policy(1, family.parent_id), Actor.system())
     assert (await _latest(db, family.child_id, Actor.parent(family.parent_id)))[0] == 1
+
+
+async def test_f4_1_add_with_a_forged_child_record_is_not_found(db: Database, seed: Seed) -> None:
+    """The owner comes from the database: a hand-built record naming the stranger as owner does not pass."""
+    family, stranger = await seed(), await seed()
+    forged = ChildRecord(family.child_id, stranger.parent_id)
+    with pytest.raises(NotFound):
+        await _add(db, forged, _new_policy(1, stranger.parent_id), Actor.parent(stranger.parent_id))
+    assert (await _latest(db, family.child_id, Actor.parent(family.parent_id)))[0] == 0

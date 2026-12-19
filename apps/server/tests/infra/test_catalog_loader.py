@@ -80,3 +80,12 @@ def test_nt6_file_rejects_bad_content(tmp_path: Path, text: str) -> None:
     path.write_text(text, encoding="utf-8")
     with pytest.raises(CatalogError):
         load_nt6(path)
+
+
+def test_f2_4_catalog_over_limit_refuses_to_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("ogk_server.infra.catalog_loader.MAX_CATALOG_DOMAINS", 2)
+    with pytest.raises(CatalogError, match="too many rows"):
+        load_catalog(_csv(tmp_path, "a.example,games,limit\nb.example,games,limit\nc.example,games,limit\n"))
+    monkeypatch.setattr("ogk_server.infra.catalog_loader.MAX_CATALOG_APPS", 1)
+    with pytest.raises(CatalogError, match="too many rows"):
+        load_catalog(_csv(tmp_path, "a.exe,games,limit\nb.exe,games,limit\n"))

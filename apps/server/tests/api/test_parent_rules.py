@@ -246,7 +246,9 @@ async def test_f2_4_preset_with_a_stale_base_version_is_409(
 # --- refusals ------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("suffix", ["moet.gov.vn", "portal.moet.gov.vn"])
+@pytest.mark.parametrize(
+    "suffix", ["moet.gov.vn", "portal.moet.gov.vn", "MOET.GOV.VN", "moet.gov.vn.", "Portal.Moet.Gov.Vn.."]
+)
 @pytest.mark.parametrize("verdict", ["block", "limit"])
 async def test_f2_3_block_nt6_domain_is_422(
     call: Call, mother: Family, add_policy: AddPolicy, db: Database, suffix: str, verdict: str
