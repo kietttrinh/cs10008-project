@@ -235,12 +235,17 @@ class SqlPolicyRepo:
         row = (await self._s.execute(stmt)).one_or_none()
         return None if row is None else PolicyRecord(row.version, row.body, row.signature, row.kid)
 
-    async def add(self, child: ChildRecord, policy: NewPolicy) -> None:
+    async def add(self, actor: Actor, child: ChildRecord, policy: NewPolicy) -> None:
         """Insert one row; ``VersionTaken`` if ``(child_id, version)`` already exists.
+
+        Only the child's own parent, or ``system`` (policy renewal), may add: anyone else is ``NotFound``
+        (04 §5.5), so a caller that built a ``ChildRecord`` by hand still cannot write for another family.
 
         The insert runs in a savepoint, so after a failure the outer transaction is still usable
         (PostgreSQL aborts it otherwise). Any other integrity error (a bad row) is re-raised.
         """
+        if not (actor.role == "system" or (actor.role == "parent" and actor.id == child.parent_id)):
+            raise NotFound
         row = Policy(
             id=policy.id,
             child_id=child.id,

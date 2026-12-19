@@ -94,7 +94,7 @@ class PublishPolicy:
                 # older version). No version, no audit, no nudge; idempotent like any PUT.
                 return PublishResult(current, False)
             new = self._builder.next(actor, child, latest, edit)
-            await uow.policies.add(child, new)
+            await uow.policies.add(actor, child, new)
             for action, old, changed in audit_changes(None if latest is None else latest.body, new.body):
                 await uow.audit.append(actor, ip, action, f"child:{child.id}", old, changed)
             await uow.commit()

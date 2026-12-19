@@ -70,7 +70,7 @@ class CreateChild:
                 raise ChildLimitReached
             child = await u.children.add(actor, self._cipher.encrypt(display_name), birth_year, preset)
             policy = self._builder.first(actor, child)
-            await u.policies.add(child, policy)
+            await u.policies.add(actor, child, policy)
             new = {"age_preset": preset, "policy_version": policy.version}
             await u.audit.append(actor, ip, CHILD_CREATED, f"child:{child.id}", None, new)
             await u.commit()
