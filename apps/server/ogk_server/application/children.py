@@ -20,12 +20,12 @@ from ogk_server.application.policy_builder import FIRST_EDIT, PolicyBuilder
 from ogk_server.application.policy_edit import default_policy_body
 from ogk_server.application.ports import Actor, FieldCipher, NotFound, UnitOfWork
 from ogk_server.application.presets import PresetCatalog
+from ogk_server.application.publish_policy import PRESET_APPLIED
 from ogk_server.application.rule_changes import ApplyPreset, Chain
 
 MAX_CHILDREN = 10  # per parent account (spec T-050 Q6)
 MIN_AGE, MAX_AGE = 3, 17  # accepted ages, from the birth year and the server's year
 CHILD_CREATED = "child.created"
-PRESET_APPLIED = "policy.preset_applied"
 
 
 class ChildLimitReached(Exception):

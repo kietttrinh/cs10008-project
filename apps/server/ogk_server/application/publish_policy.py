@@ -20,11 +20,12 @@ from ogk_core.domain.clock import Clock
 
 from ogk_server.application.policy_builder import PolicyBuilder
 from ogk_server.application.policy_changes import PolicyChange, is_noop
-from ogk_server.application.policy_edit import audit_changes
+from ogk_server.application.policy_edit import audit_changes, default_policy_body
 from ogk_server.application.ports import Actor, NotFound, PolicyNudger, PolicySigner, UnitOfWork, VersionTaken
 
 log = structlog.get_logger(__name__)
 
+PRESET_APPLIED = "policy.preset_applied"
 NUDGE_TIMEOUT_SEC = 1.0  # a stuck WebSocket must not hold the parent's answer; the heartbeat delivers anyway
 
 
@@ -95,8 +96,15 @@ class PublishPolicy:
                 return PublishResult(current, False)
             new = self._builder.next(actor, child, latest, edit)
             await uow.policies.add(actor, child, new)
-            for action, old, changed in audit_changes(None if latest is None else latest.body, new.body):
+            old_body = None if latest is None else latest.body
+            summary_of = getattr(edit, "audit_summary", None)  # a preset: one summary row, not hundreds
+            for action, old, changed in audit_changes(old_body, new.body, list_rules=summary_of is None):
                 await uow.audit.append(actor, ip, action, f"child:{child.id}", old, changed)
+            if summary_of is not None:
+                summary = summary_of(default_policy_body(child.id) if old_body is None else old_body)
+                await uow.audit.append(
+                    actor, ip, PRESET_APPLIED, f"child:{child.id}", None, {**summary, "policy_version": new.version}
+                )
             await uow.commit()
         return PublishResult(new.version, True)
 
