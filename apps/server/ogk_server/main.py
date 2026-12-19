@@ -31,6 +31,7 @@ from ogk_server.api.v1.auth import login_router as auth_login_router
 from ogk_server.api.v1.auth import router as auth_router
 from ogk_server.api.v1.parent import router as parent_router
 from ogk_server.application.login import new_unknown_account_throttle
+from ogk_server.application.presets import PresetCatalog
 from ogk_server.application.profiles import SingleChildBindings
 from ogk_server.application.renew_policies import RenewPolicies
 from ogk_server.auth.device_cache import DeviceStatusCache
@@ -39,6 +40,7 @@ from ogk_server.auth.email_lookup import EmailHasher
 from ogk_server.auth.passwords import PasswordService
 from ogk_server.auth.presession import PreSessionCsrf
 from ogk_server.infra.body_limit import BodySizeLimit
+from ogk_server.infra.catalog_loader import load_catalog, load_nt6
 from ogk_server.infra.clock import SystemClock
 from ogk_server.infra.db import SCHEMA_REVISION, Database
 from ogk_server.infra.field_cipher import PlainFieldCipher
@@ -145,6 +147,7 @@ def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
     state.server_pubkey = base64.b64encode(keys.policy.private.public_key().public_bytes_raw()).decode()
     state.policy_kid = keys.policy.kid
     state.policy_signer = Ed25519PolicySigner(keys.policy)  # the policy key only, never the token key
+    state.preset_catalog = PresetCatalog(load_catalog(settings.categories_file), load_nt6(settings.nt6_file))
     state.policy_nudger = NoPolicyNudge()  # T-044 puts the WebSocket hub here
     state.trusted_proxies = settings.trusted_proxies
     state.max_body_bytes = settings.max_body_bytes

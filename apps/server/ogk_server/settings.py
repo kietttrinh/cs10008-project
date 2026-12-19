@@ -37,6 +37,9 @@ class KeyFileError(ValueError):
     """A key file is missing, readable by others, or not a raw Ed25519 key. Never carries key bytes."""
 
 
+_DATA_DIR = Path(__file__).resolve().parents[3] / "data"  # the repo's data/ folder
+
+
 class Settings(BaseSettings):
     """Server settings, read once at startup from ``OGK_*`` variables (02 §9). Immutable.
 
@@ -59,6 +62,9 @@ class Settings(BaseSettings):
     # The dashboard's origin, e.g. ``https://ogk.example``: the CSRF ``Origin`` check (T-050) and the
     # links in mails (T-085) use it, never the request's Host header (02 §9).
     public_origin: str
+    # The built-in catalog and the NT6 allowlist (T-032): read once at startup, a bad file stops the server.
+    categories_file: Path = _DATA_DIR / "categories.csv"
+    nt6_file: Path = _DATA_DIR / "nt6_allowlist.json"
     log_level: Literal["DEBUG", "INFO", "WARNING"] = "INFO"
     max_body_bytes: int = Field(default=DEFAULT_MAX_BODY_BYTES, ge=1024, le=16 * 1024 * 1024)
 

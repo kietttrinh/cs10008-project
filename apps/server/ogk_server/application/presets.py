@@ -8,7 +8,9 @@ Owner: SV-Server · Task: T-032
 
 from __future__ import annotations
 
-from ogk_server.application.catalog import Verdict
+from dataclasses import dataclass, field
+
+from ogk_server.application.catalog import Catalog, Nt6List, Verdict
 
 CategoryPreset = tuple[Verdict, int | None]  # (verdict, daily budget in minutes or None = no limit)
 
@@ -21,3 +23,12 @@ PRESET_6_11: dict[str, CategoryPreset] = {
     "uncategorized": ("allow", None),
 }
 PRESETS: dict[str, dict[str, CategoryPreset]] = {"6-11": PRESET_6_11}
+
+
+@dataclass(frozen=True)
+class PresetCatalog:
+    """Everything a preset needs, loaded once at startup and shared by ``CreateChild`` and the preset route."""
+
+    catalog: Catalog
+    nt6: Nt6List
+    presets: dict[str, dict[str, CategoryPreset]] = field(default_factory=lambda: dict(PRESETS))
