@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: 12a1ad781fc0b80495e5badcc655de3d70f50ccfa1b8670fcc8cf52e6d8d3157 — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: 066b25447a3a89bd484457a990bc5a79b90c9c9008f248cbf2d19a2c6d31845b — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -519,7 +519,7 @@ Prefix `/api/v1`. Errors follow **RFC 9457 Problem Details** (`application/probl
 | POST | `/token/refresh` | Agent | Rotate the refresh token (reuse detected → revoke the whole family + the device); every token failure = 401 `invalid_refresh` | 200 / 401 / 422 |
 | POST | `/heartbeat` | Agent | Status + `policy_version` → `latest_version`, `pending_commands`, `server_time`. With several bound profiles it also carries `active_child_id` and `policy_versions` and the response `latest_policy_versions` (T-084, §6.1) | 200 |
 | GET | `/policy?child_id=<cid>` | Agent | Signed policy of one child; supports `If-None-Match`. With `child_id` the tag is `ETag: "<child_id>:v<n>"`; without it `ETag: "v<n>"`, the form the agent already sends, and the two forms never match each other. `child_id` may be omitted only when exactly one child is bound; several bound and none given → 400 `child_id_required`. A child that is not bound to this device (or has no policy yet) → 404 `no_policy`; this check runs **before** `If-None-Match`, so a `304` never confirms the version of an unbound child | 200 / 304 / 400 / 404 / 422 |
-| POST | `/events:batch` | Agent | ≤ 500 events, gzip; returns the list of accepted `eid`s | 200 / 413 / 422 |
+| POST | `/events:batch` | Agent | ≤ 500 events, plain JSON or gzip (`Content-Encoding: gzip`; body ≤ 256 KiB on the wire, like every route, and ≤ 512 KiB once inflated). Idempotent by `eid`; returns `{accepted, duplicate, rejected}`, three lists of `eid`s (`rejected` = stored nowhere, do not resend: a child not bound to this device, or a `ts` more than 10 min ahead of server time or older than 90 days). `device_id` is taken from the token, not the body. 429 `rate_limited` (10/min/device, burst 10) or `event_quota_exceeded` (20 000 accepted events per device per UTC day) | 200 / 400 / 401 / 413 / 415 / 422 / 429 |
 | POST | `/commands/{id}/ack` | Agent | Confirm execution | 204 |
 | POST | `/requests` | Agent (on behalf of the child) | Ask for time / report a wrong block | 201 |
 | GET | `/children/{cid}/report?range=week` | Parent, child-view | Report (ownership checked) | 200 / 404 (not 403 — avoids revealing existence) |

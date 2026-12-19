@@ -108,9 +108,11 @@ Request/response có dòng khởi đầu, header, body `[2-26]`…`[2-30]`. OGK 
 | 423 `account_locked` | Sai mật khẩu 5 lần liên tiếp → khóa 15 phút, theo tài khoản hoặc theo email không tồn tại; lần sai thứ 5 đã trả 423 | Chờ `Retry-After`; không bao giờ tự thử lại |
 | 409 `child_limit` / `consent_outdated` | Đã có 10 trẻ / phụ huynh đồng ý với bản thông báo quyền riêng tư cũ | Dashboard: hiện thông báo / hiện lại bản thông báo |
 | 409 `policy_conflict` (+ `current_version`) | `PUT /children/{cid}/policy` có `base_version` không phải mới nhất và nội dung khác bản đang áp dụng: tab khác đã lưu trước | Dashboard: tải lại cài đặt (retry sau khi mất 200 không phải conflict: nhận 200 `changed:false`) |
-| 413 | Lô sự kiện quá lớn, hoặc body của bất kỳ request nào quá 256 KiB (Caddy và `BodySizeLimit` của ứng dụng, `payload_too_large`) | Chia đôi lô |
-| 422 | Sai lược đồ (trường lạ) | Ghi log lỗi, bỏ sự kiện hỏng |
-| 429 | Vượt rate limit (`/enroll`: 5/phút/IP; heartbeat: 12/phút/thiết bị, burst 6; `GET /policy`: 6/phút/thiết bị, burst 3; `/auth/login`: 10/phút/IP; API phụ huynh: 300/phút/IP trước khi đọc body, sau đó 60/phút theo phiên; client IPv6 tính theo /64) | Tôn trọng header `Retry-After` (+ jitter); request bị 429 không tiêu mã/token, và không làm cạn bucket. *Hiện chỉ phía gọi `/enroll` làm vậy; sync client biến mọi 429 khác thành `sync_offline` và dùng backoff riêng (khoảng 1, 2, 4 s). Tôn trọng `Retry-After` ở `GET /policy` và heartbeat là việc tiếp theo của SV-Client (T-014).* |
+| 400 `invalid_gzip` | `POST /events:batch` với luồng gzip hỏng (sai CRC, bị cắt, thừa byte) | Lỗi lập trình ở agent: không gửi lại đúng các byte đó |
+| 413 `batch_too_large` / `payload_too_large` | Lô sự kiện quá lớn: hơn 500 sự kiện, hoặc body gzip quá 512 KiB sau khi giải nén (`batch_too_large`); hoặc body của bất kỳ request nào quá 256 KiB trên đường truyền (Caddy và `BodySizeLimit` của ứng dụng, `payload_too_large`, trả trước khi xác thực). Lô thô chỉ chạm 256 KiB trong trường hợp xấu nhất (500 sự kiện với subject 253 ký tự ≈ 270 KB); gzip loại bỏ trường hợp này | Chia đôi lô |
+| 415 `unsupported_encoding` / `unsupported_media_type` | `POST /events:batch` có `Content-Encoding` khác `gzip` / `identity`, hoặc `Content-Type` khác `application/json` | Lỗi lập trình ở agent: gửi JSON thuần hoặc gzip với `application/json` |
+| 422 | Sai lược đồ (trường lạ). Với `POST /events:batch` cả lô bị từ chối, không lưu gì; `errors[].loc` (`["body", "events", <i>, …]`) chỉ ra dòng hỏng | Ghi log lỗi, bỏ sự kiện hỏng. *Hiện sync client gửi lại đúng lô đó (việc tiếp theo của SV-Client, T-014)* |
+| 429 | Vượt rate limit (`/enroll`: 5/phút/IP; heartbeat: 12/phút/thiết bị, burst 6; `GET /policy`: 6/phút/thiết bị, burst 3; `POST /events:batch`: 10/phút/thiết bị, burst 10, và mã `event_quota_exceeded` khi một máy đã được nhận 20 000 sự kiện trong ngày UTC, `Retry-After` tới nửa đêm; `/auth/login`: 10/phút/IP; API phụ huynh: 300/phút/IP trước khi đọc body, sau đó 60/phút theo phiên; client IPv6 tính theo /64) | Tôn trọng header `Retry-After` (+ jitter); request bị 429 không tiêu mã/token, và không làm cạn bucket. *Hiện chỉ phía gọi `/enroll` làm vậy; sync client biến mọi 429 khác thành `sync_offline` và dùng backoff riêng (khoảng 1, 2, 4 s). Tôn trọng `Retry-After` ở `GET /policy`, heartbeat và `POST /events:batch` là việc tiếp theo của SV-Client (T-014): xả một outbox dài sẽ gặp 429 sau 10 lô, rồi backoff tăng tới 50–60 s thay vì 6 s như server yêu cầu.* |
 | 5xx | Lỗi server (OGK trả problem+json `internal_error`; 502/504 của Caddy thì body không phải JSON) | Backoff lũy thừa + jitter, giữ outbox |
 
 ### 3.3 Conditional GET cho chính sách
@@ -478,7 +480,7 @@ Câu hỏi vấn đáp: *"Server có 200 agent, cùng cổng 443, làm sao phân
 
 | Tiêu chí `[2-12]`…`[2-14]` | DNS (UDP) | API/WS (TCP) |
 |---------------------------|-----------|--------------|
-| Kích thước | 30–500 B | 0.3–60 KB |
+| Kích thước | 30–500 B | 0.3–145 KB |
 | Cần tin cậy | Mất thì hỏi lại, rẻ | Mất lệnh khóa/sự kiện là sai nghiệp vụ |
 | Thứ tự | Không quan trọng | Quan trọng (stream HTTP/2) |
 | Độ trễ | 1 RTT, không bắt tay | Bắt tay 1 lần, sau đó dùng lại |
@@ -488,7 +490,7 @@ Câu hỏi vấn đáp: *"Server có 200 agent, cùng cổng 443, làm sao phân
 
 - **3-way handshake** `[3-104]` + **đóng kết nối** `[3-106]`: chỉ xảy ra khi khởi động/mất mạng nhờ keep-alive.
 - **Flow control** `[3-93]`…`[3-98]`: nếu server chậm, `rwnd` nhỏ lại, agent tự chậm — không làm gì thêm. Nhưng **ứng dụng** cũng phải có "flow control": giới hạn lô 500 sự kiện, 413 thì chia đôi.
-- **Congestion control** `[3-119]`…`[3-122]`: lô sự kiện 500 bản ghi ≈ 60 KB JSON → gzip ≈ 8–10 KB → **lọt trong cửa sổ khởi đầu** IW10 (10 × 1 460 B = 14.6 KB) → gửi trong **1 RTT**, không cần đợi slow start tăng cửa sổ. Đây là lý do chọn ngưỡng 500 và nén gzip.
+- **Congestion control** `[3-119]`…`[3-122]`: lô sự kiện 500 bản ghi ≈ 145 KB JSON (≈ 290 B mỗi sự kiện, đã đo: riêng bốn UUID đã 152 B) → gzip ≈ 14,6 KB (các UUID lặp lại) → **vừa sát cửa sổ khởi đầu** IW10 (10 × 1 460 B = 14.6 KB) → gửi trong **1 RTT** (2 RTT nếu cửa sổ đã co lại sau lúc rảnh), không cần đợi slow start tăng cửa sổ; nếu không nén, cùng lô đó cần 10 + 20 + 40 + 80 đoạn, tức **4 RTT**. *Agent chưa nén gzip (việc tiếp theo của SV-Client, T-014), nên hiện một lô đầy đi đường 4 RTT. Gzip vừa IW10 nhờ `eid` UUIDv7 của agent (đo được ≈ 11–15 KB); với `eid` ngẫu nhiên sẽ là ≈ 17,5 KB.* Đây là lý do chọn ngưỡng 500 và nén gzip.
 - **Nagle + delayed ACK**: ghi nhỏ liên tiếp có thể bị trễ ~40–200 ms. Với WS lệnh khẩn đặt `TCP_NODELAY` (websockets/uvicorn mặc định đã bật).
 - **RTT và timeout** `[3-86]`: `TimeoutInterval = EstimatedRTT + 4·DevRTT`. OGK đặt timeout ứng dụng cố định đủ rộng: connect 5 s, read 10 s, và *heartbeat bị coi là trễ* nếu > 3 × RTT trung bình → ghi metric.
 - **Fairness** `[3-138]`…: agent dùng TCP chuẩn, lưu lượng nhỏ → không ảnh hưởng mạng gia đình.
@@ -675,11 +677,11 @@ sequenceDiagram
 |---------|------|---------|
 | Heartbeat (WS sống, nhịp 50–60 s) | 1 440–1 570 × ~0.9 KB | 1.3–1.4 |
 | WS ping/pong | 3 456 × ~0.22 KB | 0.75 |
-| Events (đã gom) | ~300 sự kiện × ~120 B, gzip | < 0.05 |
+| Events | ~300 sự kiện × ~290 B = 87 KB thô, ≈ 9 KB gzip, cộng receipt ≈ 12 KB, nếu gửi thành vài lô lớn. Agent hiện tại gửi ở mọi vòng đồng bộ có sự kiện (≈ 150–300 request mỗi ngày × ≈ 0,9 KB header và khung + ≈ 330 B mỗi sự kiện) | < 0.1 khi gom lô; 0.24–0.37 hiện tại |
 | Policy (khi đổi) | vài lần × 5–8 KB mỗi thiết bị (cả body đã ký mỗi lần lưu; 2 000 domain ≈ 170 KB, mức trần 20 000 ≈ 1,7 MB) | < 0.05 (điển hình) |
 | Làm mới token | 96 × ~0.93 KB (trên kết nối HTTP/2 sẵn có) | ≈ 0.09 |
 | DNS upstream | Có cũng như không có OGK (cache còn giảm bớt) | — |
-| **Tổng, WS sống** | | **≈ 2.3 MB** (< 3 MB mục tiêu G6) |
+| **Tổng, WS sống** | | **≈ 2.3 MB** khi gom lô sự kiện (< 3 MB mục tiêu G6); **≈ 2.5–2.7 MB** với cách gửi mỗi vòng hiện tại |
 
 **WS đứt (mọi máy cho đến T-044).** Agent gửi heartbeat mỗi 10 s nên 8 640 × 0,885 KB ≈ **7,6 MB/ngày** chỉ riêng heartbeat; cộng sự kiện, policy và làm mới token (không có ping/pong WS) thì tổng ≈ **7,8 MB/ngày**. Tổng 2,3 MB của G6 vì vậy chỉ đúng khi WS sống; trước T-044 mức này bị vượt theo thiết kế và bản demo phải nói rõ. (Giới hạn heartbeat 12/phút/thiết bị, burst 6 không bị chạm: 6 nhịp mỗi phút.)
 
@@ -697,7 +699,7 @@ Muốn giảm thêm: tăng ping lên 45 s nếu router cho phép, hoặc chỉ m
 | 4 | 483 B | 305 B | 1.32 KB | 3.02 (vượt G6) |
 | 8 | 651 B | 473 B | 1.66 KB | 3.54 (vượt G6) |
 
-Đây là số liệu khi vận hành bình thường (1 570 nhịp mỗi ngày; 535 B gồm khung HTTP/2, TLS, TCP, IP, Ethernet và ACK). Ở nhịp nhanh nhất cho phép (50 s, 1 728 nhịp mỗi ngày), 3 hồ sơ cho 3.08 MB/ngày và 2 hồ sơ cho 2.94 MB/ngày. Vậy G6 đạt được với tối đa 3 hồ sơ trên mỗi máy khi vận hành bình thường (2 hồ sơ ở nhịp nhanh nhất); muốn nâng giới hạn thì cần ping 45 s hoặc một heartbeat chỉ gửi `policy_versions` khi nó thay đổi (spec `docs/specs/T-084.md` D9).
+Đây là số liệu khi vận hành bình thường (1 570 nhịp mỗi ngày; 535 B gồm khung HTTP/2, TLS, TCP, IP, Ethernet và ACK). Ở nhịp nhanh nhất cho phép (50 s, 1 728 nhịp mỗi ngày), 3 hồ sơ cho 3.08 MB/ngày và 2 hồ sơ cho 2.94 MB/ngày. Vậy G6 đạt được với tối đa 3 hồ sơ trên mỗi máy khi vận hành bình thường (2 hồ sơ ở nhịp nhanh nhất), với điều kiện sự kiện được gom lô. Với cách gửi sự kiện mỗi vòng hiện tại thì cộng thêm 0.19–0.32 MB/ngày vào mọi dòng: 2 hồ sơ thành ≈ 2.9–3.1 MB và 3 hồ sơ ≈ 3.1–3.2 MB (vượt G6), nên G6 với 3 hồ sơ còn cần agent gom lô khi gửi (việc tiếp theo của SV-Client, T-014); muốn nâng giới hạn thì cần ping 45 s hoặc một heartbeat chỉ gửi `policy_versions` khi nó thay đổi (spec `docs/specs/T-084.md` D9).
 
 ### 10.4 Tài nguyên máy trẻ
 
@@ -729,7 +731,7 @@ Trên một kết nối HTTP/2 đang mở, một lần đăng nhập tốn 1 RTT
 | L7 Keep-alive vs không | Ethernet | `tcp.flags.syn == 1` | Chạy 10 phút ở 2 chế độ, so số SYN và tổng byte (Statistics → Conversations) |
 | L8 ARP | Ethernet | `arp` | Xóa ARP cache (`arp -d *`), quan sát request broadcast/reply |
 | L9 DoH bị chặn | Ethernet | `tls.handshake.extensions_server_name contains "dns"` | Có ClientHello tới `cloudflare-dns.com` nào lọt không? |
-| L10 Offline/online | Ethernet | `http2 && frame contains "events"` | Rút mạng 5 phút, cắm lại: lô sự kiện gửi mấy request, kích thước, có gửi trùng không |
+| L10 Offline/online (T-040) | Loopback của server (Caddy → Uvicorn, HTTP/1.1 thuần, không cần giải mã) | `tcp.port == 8000 && (http.request.uri contains "events:batch" \|\| http.response)` | Rút mạng 5 phút, cắm lại: có bao nhiêu `POST /api/v1/events:batch`, `Content-Length` và `Content-Encoding` là gì, mỗi receipt lớn bao nhiêu, có `duplicate` hay 429 không (`Retry-After`, và khoảng cách thật trước lần gửi kế)? Trên card mạng của agent (`tcp.port == 443`) chỉ thấy kích thước và thời điểm: khung HTTP/2 đã mã hóa, và `frame contains` không thấy được `:path` đã mã hóa Huffman |
 | L11 Heartbeat + 304 (chỉ trong lab) | Ethernet | `tcp.port == 443 && http2.type in {0 1}` | Kích thước HPACK của heartbeat thứ 2; 304 có frame DATA không; ETag còn là `"v1"` sau khi Caddy nén không; request nào bị 429 và `retry-after` bằng bao nhiêu |
 | L12 Lưu → giao (T-020, chỉ trong lab) | Loopback của server (Caddy → Uvicorn, HTTP/1.1 thuần, không cần giải mã) | `tcp.port == 8000 && http && (http.request.uri contains "/api/v1/" \|\| http.response)` | Phát hành bằng `OGK_ENV=dev uv run python tools/dev_enroll_code.py --publish --quota 3 3` và ghi lại thời điểm T0. (1) Tìm phản hồi heartbeat đầu tiên mang `latest_policy_version` mới và `GET /policy` 200 ngay sau đó: sau T0 bao lâu (trước T-044 WS đứt nên kỳ vọng trung bình ≈ 5 s và ≤ 10 s + 1,5 RTT, không phải 28 s hay 60 s), bao nhiêu phần của độ trễ là chờ heartbeat, RTT và thời gian truyền (`Content-Length` / tốc độ đường truyền)? Vì sao server không đẩy được ngay tại T0 (NAT, chưa có nudge trước T-044)? (2) So `If-None-Match` với `ETag` và 200 này với một 304 trước đó: phụ huynh đổi khoảng 10 byte, có bao nhiêu byte và đoạn TCP đi qua đường truyền, body có nằm trong IW10 không, vì sao không gửi phần chênh lệch (chữ ký phủ cả body)? (3) Phát hành 3 3, 4 4 và 5 5 trong vòng 10 s, rồi 5 5 lần nữa: agent gửi bao nhiêu `GET /policy` và nhận version nào, lần chạy thứ 4 in gì, có SYN nào giữa lúc phát hành và lúc giao không, vì sao không có 429? |
 | L13 Đăng nhập phụ huynh (T-050, chỉ trong lab) | Ethernet/Wi-Fi của trình duyệt phụ huynh; Caddy `tls internal` trên `ogk.test` (`/etc/hosts`), `OGK_PUBLIC_ORIGIN=https://ogk.test`, tài khoản demo từ `tools/dev_enroll_code.py`; mở trình duyệt với `SSLKEYLOGFILE` và nạp key log vào Wireshark | `tcp.port == 443 && (tls.handshake.type in {1 2} \|\| http2.headers.path contains "/auth/" \|\| http2.headers.set_cookie)` | (1) Kích thước frame HEADERS và DATA của POST đăng nhập và của phản hồi 200: trường header nào là literal HPACK, trường nào đã được đánh chỉ mục, HEADERS của `GET /auth/session` kế tiếp lớn bao nhiêu, hiệu suất payload là bao nhiêu (so với §10.5)? (2) Thời gian từ frame DATA của POST tới HEADERS của phản hồi (≈ Argon2) so với RTT SYN→SYN-ACK; gửi 5 mật khẩu sai: lần nào nhận 423 và `retry-after` là bao nhiêu; email không tồn tại có được trả lời nhanh hơn không (không được phép)? (3) Gửi 11 lần đăng nhập trong 60 s từ hai trình duyệt trên cùng máy: 429 mang `retry-after` bao nhiêu? Khi đang đăng nhập, dùng `curl` gửi hơn 300 request/phút không có cookie từ cùng máy: trình duyệt đã đăng nhập có bị 429 không? Giải thích bằng NAT (§10.2 mục 4). |

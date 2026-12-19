@@ -1,4 +1,4 @@
-<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 3edfe72d5d8c0166e356ee226560848ae51aacaa027886e18bf3730934331f51 — update this file whenever the source changes -->
+<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: b00e0f24feede385740e5b16046db13b6cf69d0e39b241c87db1ce0ca2705fe6 — update this file whenever the source changes -->
 # 03 — Analysing the project from a Computer Networks perspective
 
 > This is the **main grading focus** ("systems and network programming techniques"). Each OGK feature is dissected along the layered model, with real byte counts and references to the lecture slides of **Kurose & Ross, *Computer Networking: A Top-Down Approach*, v9.0** in the form `[Ch-slide]`, e.g. `[2-76]` = Chapter 2, slide 76.
@@ -109,9 +109,11 @@ Requests/responses have a start line, headers and a body `[2-26]`…`[2-30]`. OG
 | 423 `account_locked` | 5 wrong passwords in a row → locked for 15 minutes, per account or per unknown email; the 5th failure already answers 423 | Wait `Retry-After`; never retry automatically |
 | 409 `child_limit` / `consent_outdated` | 10 children already / the parent agreed to an older privacy notice | Dashboard: show the message / show the notice again |
 | 409 `policy_conflict` (+ `current_version`) | `PUT /children/{cid}/policy` whose `base_version` is not the latest and whose settings differ from those in force: another tab saved first | Dashboard: reload the settings (a retry whose 200 was lost is not a conflict: it gets 200 `changed:false`) |
-| 413 | Event batch too large, or any request body over 256 KiB (Caddy and the app's `BodySizeLimit`, `payload_too_large`) | Split the batch in half |
-| 422 | Schema error (unknown field) | Log the error, drop the broken event |
-| 429 | Rate limit exceeded (`/enroll`: 5/min/IP; heartbeat: 12/min/device, burst 6; `GET /policy`: 6/min/device, burst 3; `/auth/login`: 10/min/IP; parent API: 300/min/IP before the body is read, then 60/min per session; IPv6 clients count per /64) | Respect the `Retry-After` header (+ jitter); a 429 consumes no code or token, and does not use up the bucket. *Today only `/enroll`'s client does; the sync client turns any other 429 into `sync_offline` and uses its own backoff (about 1, 2, 4 s). Honouring `Retry-After` on `GET /policy` and heartbeat is an SV-Client follow-up (T-014).* |
+| 400 `invalid_gzip` | `POST /events:batch` with a broken gzip stream (bad CRC, truncated, trailing bytes) | Agent bug: do not resend the same bytes |
+| 413 `batch_too_large` / `payload_too_large` | Event batch too large: more than 500 events, or a gzip body over 512 KiB once inflated (`batch_too_large`); or any request body over 256 KiB on the wire (Caddy and the app's `BodySizeLimit`, `payload_too_large`, answered before authentication). A plain batch reaches 256 KiB only in the worst case (500 events with 253-character subjects ≈ 270 KB); gzip removes it | Split the batch in half |
+| 415 `unsupported_encoding` / `unsupported_media_type` | `POST /events:batch` with a `Content-Encoding` other than `gzip` / `identity`, or a `Content-Type` other than `application/json` | Agent bug: send plain JSON or gzip as `application/json` |
+| 422 | Schema error (unknown field). For `POST /events:batch` the whole batch is refused and nothing is stored; `errors[].loc` (`["body", "events", <i>, …]`) points at the broken row | Log the error, drop the broken event. *Today the sync client retries the same batch (SV-Client follow-up, T-014)* |
+| 429 | Rate limit exceeded (`/enroll`: 5/min/IP; heartbeat: 12/min/device, burst 6; `GET /policy`: 6/min/device, burst 3; `POST /events:batch`: 10/min/device, burst 10, and code `event_quota_exceeded` once a device has had 20 000 events accepted in the UTC day, with `Retry-After` up to midnight; `/auth/login`: 10/min/IP; parent API: 300/min/IP before the body is read, then 60/min per session; IPv6 clients count per /64) | Respect the `Retry-After` header (+ jitter); a 429 consumes no code or token, and does not use up the bucket. *Today only `/enroll`'s client does; the sync client turns any other 429 into `sync_offline` and uses its own backoff (about 1, 2, 4 s). Honouring `Retry-After` on `GET /policy`, heartbeat and `POST /events:batch` is an SV-Client follow-up (T-014): draining a long outbox hits 429 after 10 batches, and the backoff then grows to 50–60 s instead of the 6 s the server asks for.* |
 | 5xx | Server error (OGK returns problem+json `internal_error`; Caddy's 502/504 bodies are not JSON) | Exponential backoff + jitter, keep the outbox |
 
 ### 3.3 Conditional GET for policies
@@ -479,7 +481,7 @@ Oral-defense question: *"The server has 200 agents on the same port 443 — how 
 
 | Criterion `[2-12]`…`[2-14]` | DNS (UDP) | API/WS (TCP) |
 |---------------------------|-----------|--------------|
-| Size | 30–500 B | 0.3–60 KB |
+| Size | 30–500 B | 0.3–145 KB |
 | Reliability needed | Lost → ask again, cheap | A lost lock command/event is a business error |
 | Ordering | Unimportant | Important (HTTP/2 streams) |
 | Latency | 1 RTT, no handshake | One handshake, then reused |
@@ -489,7 +491,7 @@ Oral-defense question: *"The server has 200 agents on the same port 443 — how 
 
 - **3-way handshake** `[3-104]` + **connection teardown** `[3-106]`: only happen at startup/after network loss thanks to keep-alive.
 - **Flow control** `[3-93]`…`[3-98]`: if the server is slow, `rwnd` shrinks and the agent slows down by itself — nothing extra to do. But the **application** also needs "flow control": a 500-event batch limit, split in half on 413.
-- **Congestion control** `[3-119]`…`[3-122]`: a 500-record event batch ≈ 60 KB of JSON → gzip ≈ 8–10 KB → **fits within the initial window** IW10 (10 × 1 460 B = 14.6 KB) → sent in **1 RTT**, no need to wait for slow start to grow the window. This is why the 500 threshold and gzip were chosen.
+- **Congestion control** `[3-119]`…`[3-122]`: a 500-record event batch ≈ 145 KB of JSON (≈ 290 B per event, measured: four UUIDs alone are 152 B) → gzip ≈ 14.6 KB (the UUIDs repeat) → **only just fits within the initial window** IW10 (10 × 1 460 B = 14.6 KB) → sent in **1 RTT** (2 if the window shrank after idle), no need to wait for slow start to grow the window; plain, the same batch needs 10 + 20 + 40 + 80 segments, i.e. **4 RTT**. *The agent does not gzip yet (SV-Client follow-up, T-014), so today a full batch takes the 4 RTT path. Gzip fits IW10 thanks to the agent's UUIDv7 `eid`s (≈ 11–15 KB measured); with random `eid`s it would be ≈ 17.5 KB.* This is why the 500 threshold and gzip were chosen.
 - **Nagle + delayed ACK**: consecutive small writes can be delayed ~40–200 ms. For the urgent-command WS, set `TCP_NODELAY` (websockets/uvicorn already enable it by default).
 - **RTT and timeout** `[3-86]`: `TimeoutInterval = EstimatedRTT + 4·DevRTT`. OGK sets fixed, generous application timeouts: connect 5 s, read 10 s, and a *heartbeat is considered late* if > 3 × average RTT → recorded as a metric.
 - **Fairness** `[3-138]`…: the agent uses standard TCP with tiny traffic → no impact on the home network.
@@ -676,11 +678,11 @@ Nodal delay = processing + queuing + transmission + propagation `[1-47]`…`[1-4
 |---------|------|---------|
 | Heartbeat (WS up, 50–60 s beat) | 1 440–1 570 × ~0.9 KB | 1.3–1.4 |
 | WS ping/pong | 3 456 × ~0.22 KB | 0.75 |
-| Events (aggregated) | ~300 events × ~120 B, gzip | < 0.05 |
+| Events | ~300 events × ~290 B = 87 KB plain, ≈ 9 KB gzip, plus a receipt of ≈ 12 KB, if they go up in a few large batches. Today's agent flushes on every sync round that has events (≈ 150–300 requests a day × ≈ 0.9 KB of headers and framing + ≈ 330 B per event) | < 0.1 batched; 0.24–0.37 today |
 | Policy (when changed) | a few times × 5–8 KB per device (the whole signed body every save; 2 000 domains ≈ 170 KB, the 20 000 cap ≈ 1.7 MB) | < 0.05 (typical) |
 | Token refresh | 96 × ~0.93 KB (on the existing HTTP/2 connection) | ≈ 0.09 |
 | Upstream DNS | Same with or without OGK (the cache even reduces it) | — |
-| **Total, WS up** | | **≈ 2.3 MB** (< 3 MB, goal G6) |
+| **Total, WS up** | | **≈ 2.3 MB** with batched events (< 3 MB, goal G6); **≈ 2.5–2.7 MB** with today's per-round flushes |
 
 **WS down (every PC until T-044).** The agent beats every 10 s, so 8 640 × 0.885 KB ≈ **7.6 MB/day** of heartbeats; with events, policy and token refresh (no WS ping/pong) the total is ≈ **7.8 MB/day**. The G6 total of 2.3 MB therefore holds only with the WS up; before T-044 it is exceeded by design, and the demo must say so. (The heartbeat limit, 12/min/device with burst 6, is not reached: 6 beats a minute.)
 
@@ -698,7 +700,7 @@ To reduce further: raise the ping to 45 s if the router allows it, or open the W
 | 4 | 483 B | 305 B | 1.32 KB | 3.02 (above G6) |
 | 8 | 651 B | 473 B | 1.66 KB | 3.54 (above G6) |
 
-These are normal-operation figures (1 570 beats a day; the 535 B covers HTTP/2, TLS, TCP, IP, Ethernet framing and the ACK). At the fastest allowed beat (50 s, 1 728 a day) 3 profiles give 3.08 MB/day and 2 profiles 2.94 MB/day. So G6 holds up to 3 profiles per PC in normal operation (2 at the fastest beat); a larger limit needs the 45 s ping or a heartbeat that sends `policy_versions` only when it changed (spec `docs/specs/T-084.md` D9).
+These are normal-operation figures (1 570 beats a day; the 535 B covers HTTP/2, TLS, TCP, IP, Ethernet framing and the ACK). At the fastest allowed beat (50 s, 1 728 a day) 3 profiles give 3.08 MB/day and 2 profiles 2.94 MB/day. So G6 holds up to 3 profiles per PC in normal operation (2 at the fastest beat), as long as events go up in batches. With today's per-round event flushes add 0.19–0.32 MB/day to every row: 2 profiles then give ≈ 2.9–3.1 MB and 3 profiles ≈ 3.1–3.2 MB (above G6), so G6 with 3 profiles also needs the agent to batch its flushes (SV-Client follow-up, T-014); a larger limit needs the 45 s ping or a heartbeat that sends `policy_versions` only when it changed (spec `docs/specs/T-084.md` D9).
 
 ### 10.4 Child PC resources
 
@@ -730,7 +732,7 @@ On an open HTTP/2 connection a login costs 1 RTT plus Argon2id (100–300 ms, at
 | L7 Keep-alive vs not | Ethernet | `tcp.flags.syn == 1` | Run 10 minutes in both modes, compare the number of SYNs and total bytes (Statistics → Conversations) |
 | L8 ARP | Ethernet | `arp` | Clear the ARP cache (`arp -d *`), observe the broadcast request/reply |
 | L9 DoH blocked | Ethernet | `tls.handshake.extensions_server_name contains "dns"` | Does any ClientHello to `cloudflare-dns.com` get through? |
-| L10 Offline/online | Ethernet | `http2 && frame contains "events"` | Unplug the network for 5 minutes, plug back in: how many requests does the event batch take, what size, any duplicates? |
+| L10 Offline/online (T-040) | Server loopback (Caddy → Uvicorn, plain HTTP/1.1, no decryption) | `tcp.port == 8000 && (http.request.uri contains "events:batch" \|\| http.response)` | Unplug the network for 5 minutes, plug back in: how many `POST /api/v1/events:batch` follow, with which `Content-Length` and `Content-Encoding`, how big is each receipt, any `duplicate` or 429 (`Retry-After`, and the real gap before the next try)? On the agent's NIC (`tcp.port == 443`) only sizes and timing are visible: the HTTP/2 frames are encrypted, and `frame contains` cannot see a Huffman-coded `:path` |
 | L11 Heartbeat + 304 (lab only) | Ethernet | `tcp.port == 443 && http2.type in {0 1}` | HPACK size of the 2nd heartbeat; does the 304 have a DATA frame; is the ETag still `"v1"` after Caddy compression; which request gets 429 and what is `retry-after` |
 | L12 Save → delivery (T-020, lab only) | Server loopback (Caddy → Uvicorn, plain HTTP/1.1, no decryption) | `tcp.port == 8000 && http && (http.request.uri contains "/api/v1/" \|\| http.response)` | Publish with `OGK_ENV=dev uv run python tools/dev_enroll_code.py --publish --quota 3 3` and note the time T0. (1) Find the first heartbeat response with the new `latest_policy_version` and the `GET /policy` 200 that follows it: how long after T0 (before T-044 the WS is down, so expect ≈ 5 s on average and ≤ 10 s + 1.5 RTT, not 28 s or 60 s), and how much of the delay is waiting for the heartbeat, RTT and transmission time (`Content-Length` / link rate)? Why can the server not push it at T0 (NAT, no nudge before T-044)? (2) Compare `If-None-Match` with `ETag` and this 200 with an earlier 304: the parent changed about 10 bytes, how many bytes and TCP segments crossed the wire, does the body fit in IW10, why no delta (the signature covers the whole body)? (3) Publish 3 3, 4 4 and 5 5 within 10 s, then 5 5 again: how many `GET /policy` does the agent send and which version arrives, what does the 4th run print, is there a SYN between publish and delivery, why is there no 429? |
 | L13 Parent login (T-050, lab only) | Ethernet/Wi-Fi of the parent's browser; Caddy `tls internal` on `ogk.test` (`/etc/hosts`), `OGK_PUBLIC_ORIGIN=https://ogk.test`, demo account from `tools/dev_enroll_code.py`; start the browser with `SSLKEYLOGFILE` and load the key log in Wireshark | `tcp.port == 443 && (tls.handshake.type in {1 2} \|\| http2.headers.path contains "/auth/" \|\| http2.headers.set_cookie)` | (1) Frame sizes of the login POST's HEADERS and DATA and of the 200 response: which header fields are HPACK literals and which are indexed, how big is the next `GET /auth/session` HEADERS, what is the payload efficiency (compare with §10.5)? (2) Time from the POST's DATA frame to the response HEADERS (≈ Argon2) against the SYN→SYN-ACK RTT; send 5 wrong passwords: which attempt gets 423 and what is `retry-after`; is an unknown email answered faster (it must not be)? (3) Send 11 logins within 60 s from two browsers on the same host: what `retry-after` does the 429 carry? While logged in, send more than 300 requests/min with `curl` and no cookie from the same host: does the logged-in browser get 429 too? Explain with NAT (§10.2 item 4). |
