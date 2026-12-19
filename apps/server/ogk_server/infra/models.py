@@ -44,6 +44,7 @@ from sqlalchemy import (
     MetaData,
     PrimaryKeyConstraint,
     String,
+    Text,
     UniqueConstraint,
     Uuid,
     event,
@@ -82,6 +83,7 @@ REQUEST_STATUSES = ("pending", "approved", "rejected")
 REQUEST_REASONS = ("homework", "unfinished", "other")
 COMMAND_KINDS = ("lock", "unlock", "add_minutes", "purge", "refresh_policy")  # 02 §4.5
 COMMAND_STATUSES = ("pending", "acked", "expired")
+COMMAND_RESULTS = ("done", "rejected")  # what the agent answered in its ack
 AUDIT_ACTOR_ROLES = ("parent", "admin", "system")  # system = automatic worker
 SUBJECT_MAX = 253  # same limit as ogk_core.domain.events.UsageEvent.subject (max DNS name length)
 URL_ONLY_CHARS = "/?#:"  # appear in URLs, never in an app name or an eTLD+1
@@ -374,12 +376,19 @@ class Command(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     device_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("device.id", ondelete="CASCADE"), nullable=False)
+    child_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("child.id", ondelete="CASCADE"), nullable=False)
     kind: Mapped[str] = mapped_column(String(20), nullable=False)
     args: Mapped[dict[str, Any]] = mapped_column(JsonType, nullable=False, default=dict)
     created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("parent.id", ondelete="SET NULL"), index=True)
+    # The sender's display name, AES-GCM like ``parent.account_name_enc``. Copied here so the signed
+    # command can be rebuilt byte for byte after the parent renames or deletes the account. NULL = system.
+    actor_display_enc: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=_utcnow)
+    not_after: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
     acked_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     status: Mapped[str] = mapped_column(String(10), nullable=False, default="pending", server_default="pending")
+    result: Mapped[str | None] = mapped_column(String(10))  # the agent's answer; NULL until acked
+    code: Mapped[str | None] = mapped_column(String(32))  # reason code of the answer, e.g. "gate_closed"
 
     __table_args__ = (
         CheckConstraint(_in("kind", COMMAND_KINDS), name="kind"),
@@ -388,7 +397,9 @@ class Command(Base):
             "(status = 'acked' AND acked_at IS NOT NULL) OR (status <> 'acked' AND acked_at IS NULL)",
             name="acked_consistent",
         ),
-        Index("ix_command_device_id_status", "device_id", "status"),  # pending commands for the heartbeat
+        CheckConstraint(_in("result", COMMAND_RESULTS), name="result"),
+        CheckConstraint("result IS NULL OR status = 'acked'", name="result_needs_ack"),
+        Index("ix_command_device_id_status_not_after", "device_id", "status", "not_after"),  # heartbeat
     )
 
 

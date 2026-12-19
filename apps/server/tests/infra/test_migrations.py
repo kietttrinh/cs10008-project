@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import io
 import re
+import uuid
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -21,6 +22,7 @@ from ogk_server.infra.models import Base
 from sqlalchemy import Engine, create_engine, inspect, text
 
 SERVER_DIR = Path(__file__).resolve().parents[2]
+BEFORE_T044 = "c1aee2860fb3"  # pragma: allowlist secret (Alembic revision id)
 
 
 @pytest.fixture
@@ -162,3 +164,43 @@ def test_f4_6_device_health_downgrade_restores_the_t011_table(
         assert _ddl(engine) == _ddl(reference)
     finally:
         reference.dispose()
+
+
+def test_f4_2_command_migration_backfills_existing_rows(alembic_cfg: Config, engine: Engine) -> None:
+    """A command row from before T-044 gets the child of its device and ``created_at + 5 min``."""
+    command.upgrade(alembic_cfg, BEFORE_T044)
+    ids = {name: str(uuid.uuid4()).replace("-", "") for name in ("parent", "child", "device", "cmd")}
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO parent (id, email_enc, email_hash, account_name_enc, pw_hash)"
+                " VALUES (:parent, 'e', :h, 'n', 'p')"
+            ),
+            {**ids, "h": "a" * 64},
+        )
+        conn.execute(
+            text("INSERT INTO child (id, parent_id, display_name_enc, birth_year) VALUES (:child, :parent, 'c', 2016)"),
+            ids,
+        )
+        conn.execute(
+            text(
+                "INSERT INTO device (id, child_id, fingerprint_hash, agent_pubkey)"
+                " VALUES (:device, :child, :h, zeroblob(32))"
+            ),
+            {**ids, "h": "b" * 64},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO command (id, device_id, kind, args, created_at, status)"
+                " VALUES (:cmd, :device, 'lock', '{}', '2026-12-01 10:00:00', 'pending')"
+            ),
+            ids,
+        )
+    command.upgrade(alembic_cfg, "head")
+    with engine.connect() as conn:
+        row = conn.execute(text("SELECT child_id, not_after, result, code FROM command")).one()
+    assert row[0].replace("-", "") == ids["child"]
+    assert str(row[1]).startswith("2026-12-01 10:05:00")
+    assert (row[2], row[3]) == (None, None)
+    command.downgrade(alembic_cfg, BEFORE_T044)
+    assert "child_id" not in {c["name"] for c in inspect(engine).get_columns("command")}
