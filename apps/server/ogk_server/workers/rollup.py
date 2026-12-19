@@ -47,8 +47,7 @@ class RollupWorker:
             round_no += 1
             days = window_days(round_no)
             try:
-                report = await self._roll_up(days)
-                log.info("rollup_round", days=days, children=report.children, failed=report.failed)
+                await self._roll_up(days)  # a quiet success: children that failed were logged by id
             except Exception:  # not CancelledError: that is a BaseException and ends the loop
-                log.error("rollup_round_failed", days=days)
+                log.error("rollup_round_failed")
             await self._sleep(self._interval)
