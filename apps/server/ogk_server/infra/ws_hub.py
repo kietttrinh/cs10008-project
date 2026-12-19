@@ -32,7 +32,7 @@ CLOSE_REVOKED = 4403
 CLOSE_POLICY = 1008
 CLOSE_TOO_SLOW = 1013
 CLOSE_GOING_AWAY = 1001
-QUEUE_SIZE = 8  # frames waiting for one agent; commands are rare, so a full queue means a stuck peer
+QUEUE_SIZE = 24  # room for the replay of 20 pending commands on connect plus a few new frames; full = stuck peer
 SEND_TIMEOUT_SEC = 5.0
 
 

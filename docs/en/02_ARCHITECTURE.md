@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: a014404c5d3b8ca2bea32474bd9481cd0f610d99958a78ea5a6b83aebeae23d0 — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: 1e769fa030c5a131c1c500e7f984baf2d673a5d9e81c70974645b4527e3ddb97 — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -532,7 +532,7 @@ Prefix `/api/v1`. Errors follow **RFC 9457 Problem Details** (`application/probl
 | GET | `/devices/{did}/commands/{cmd_id}` | Parent | Command state: `{cmd_id, kind, status: pending, acked or expired, result, code, created_at, acked_at, not_after}`; `expired` is computed once `not_after` passed without an ack. Codes only, no text (T-044) | 200 / 404 |
 | GET | `/children/{cid}/audit` | Parent, child-view | Rule change log | 200 |
 | DELETE | `/children/{cid}/data` | Parent | Delete all of the child's data | 202 |
-| WS | `/ws/agent` | Agent | Urgent command channel. Access token in the `Authorization` header, checked **before** `accept()` (a refusal is HTTP 403, no 101). Authenticated at the handshake only, not closed when the token expires. Close codes: `4000` replaced by a newer connection of the same device, `4403` device revoked, `1008` the agent sent data (it never should), `1013` too slow, `1001` server shutting down. 6 connects/min per device (T-044) | 101 / 403 |
+| WS | `/ws/agent` | Agent | Urgent command channel. Access token in the `Authorization` header, checked **before** `accept()` (a refusal is HTTP 403, no 101). Authenticated at the handshake only, not closed when the token expires. Close codes: `4000` replaced by a newer connection of the same device, `4403` device revoked, `1008` the agent sent data (it never should), `1013` too slow, `1012` sent by Uvicorn when the server stops. 6 connects/min per device (T-044) | 101 / 403 |
 
 **Parent routes (T-050):** authenticated by the `ogk_sid` cookie and never by a Bearer token; agent routes use a Bearer token and have no CSRF check (04 §6). The `current_parent` dependency loads an unexpired session, takes one token from the **per-session** bucket (60/min), and for every method except GET/HEAD/OPTIONS checks `X-CSRF-Token` against the session's secret and `Origin` (or `Referer`) against `OGK_PUBLIC_ORIGIN`, else 403 `csrf_failed`. Before reading the body, the parent API allows 300 requests per minute per IP (IPv6 counted per /64). Every route answers 413 `payload_too_large` when the body exceeds `OGK_MAX_BODY_BYTES`.
 

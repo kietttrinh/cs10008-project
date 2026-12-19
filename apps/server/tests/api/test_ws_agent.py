@@ -238,3 +238,15 @@ async def test_f4_2_ws_closed_on_cli_revoke(app: FastAPI, base_url: str, family:
     reader = SqlUnitOfWork(db.read_sessions, app.state.clock, read_only=True)
     assert await close_revoked(app.state.command_hub, reader) == 1
     assert await _closed_with(ws) == 4403
+
+
+async def test_f4_2_ws_replays_pending_commands_on_connect(
+    app: FastAPI, base_url: str, call: Call, family: Family, login: ParentLogin
+) -> None:
+    """A command sent while the PC had no socket reaches it at once when it connects, not at the next heartbeat."""
+    sent = await _send_command(call, login, family, kind="add_minutes", minutes=5)
+    assert (sent.status_code, sent.json()["pushed"]) == (202, False)
+    ws = await _open(base_url, app, family.device_id)
+    envelope = SignedEnvelope.model_validate_json(await asyncio.wait_for(ws.recv(), 3))
+    assert envelope.body["cmd_id"] == sent.json()["cmd_id"]
+    await ws.close()

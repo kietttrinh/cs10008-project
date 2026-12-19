@@ -24,6 +24,7 @@ import structlog
 from fastapi import APIRouter, WebSocket
 from fastapi.security.utils import get_authorization_scheme_param
 
+from ogk_server.application.heartbeat import MAX_PENDING
 from ogk_server.application.ports import DeviceRecord
 from ogk_server.auth.deps import active_device
 from ogk_server.auth.device_tokens import InvalidAccessToken
@@ -65,6 +66,7 @@ async def agent_socket(websocket: WebSocket) -> None:
     if previous is not None:
         previous.request_close(CLOSE_SUPERSEDED)  # the newest connection wins: the old one may be a dead socket
     sender = asyncio.create_task(conn.run())
+    await _replay_pending(websocket, conn)
     log.info("agent_socket_open", device_id=str(device.id))
     try:
         await _read_until_closed(websocket, sender)
@@ -75,6 +77,24 @@ async def agent_socket(websocket: WebSocket) -> None:
             await asyncio.wait_for(sender, timeout=3)
         sender.cancel()
         log.info("agent_socket_closed", device_id=str(device.id))
+
+
+async def _replay_pending(websocket: WebSocket, conn: AgentConnection) -> None:
+    """Queue the device's unacknowledged commands right after it connects (spec T-044, net review).
+
+    A command sent while the PC was between connections, or into a half-open socket, would otherwise wait
+    for the next 55 s heartbeat. Registered first, read second: a command sent in between reaches the
+    connection by push and may arrive twice, which the agent answers as a harmless replay. Best effort.
+    """
+    state = websocket.app.state
+    try:
+        reader = SqlUnitOfWork(state.db.read_sessions, state.clock, read_only=True)
+        async with reader as uow:
+            pending = await uow.commands.pending_for_device(conn.device_id, state.clock.wall(), MAX_PENDING)
+        for record in pending:
+            conn.enqueue(state.command_signer.sign(record).model_dump_json())
+    except Exception:  # the heartbeat still carries them
+        log.warning("agent_socket_replay_failed", device_id=str(conn.device_id))
 
 
 async def _read_until_closed(websocket: WebSocket, sender: asyncio.Task[None]) -> None:

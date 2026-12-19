@@ -1,4 +1,4 @@
-<!-- source: docs/05_IMPLEMENTATION.md sha256: e8dfdde23f236184e7b07441dd247b77d5c3800e1047092aa55e34377f45529b — update this file whenever the source changes -->
+<!-- source: docs/05_IMPLEMENTATION.md sha256: 8f47a4926956284ee4af8a7f8cddc1ef6ac3b305914c0166fabcf24dedc74fbe — update this file whenever the source changes -->
 # 05 — Detailed implementation guide
 
 > From a blank machine to the demo. Each step has concrete commands, skeleton code and a "Definition of Done". The core has been moved into `packages/` and `apps/` and **its tests already pass** (the originals are still kept in [`reference/`](../../reference/)) (pytest, Linux) for the core: domain (schedule, time counting, clock-tamper protection), DnsGuard (UDP+TCP, pipeline, SafeSearch, cache) and server (idempotent ingest, anti-IDOR, command signing, WebSocket). The parts that call Windows APIs (service, WMI, DPAPI, firewall, tray) are skeletons that **must be tried out on Windows** during implementation.
@@ -100,6 +100,7 @@ ogk.lan, 192.168.1.10 {
   request_body { max_size 256KB }
   reverse_proxy 127.0.0.1:8000 {
     header_up X-Real-IP {remote_host}
+    stream_close_delay 5m   # a `caddy reload` keeps WebSockets for up to 5 more minutes instead of closing them all at once (T-044)
   }
   import security_headers   # see 04_SECURITY_CIA §5.7
 }

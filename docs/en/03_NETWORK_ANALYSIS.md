@@ -1,4 +1,4 @@
-<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 06ddba48b143a0cab5dc32ca583df3515d220497e0869ce728ae674ea0791606 — update this file whenever the source changes -->
+<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: cd23733b29b06443d7dd9c9ffef10e78718dac71b509bf000f0a38a1657370ef — update this file whenever the source changes -->
 # 03 — Analysing the project from a Computer Networks perspective
 
 > This is the **main grading focus** ("systems and network programming techniques"). Each OGK feature is dissected along the layered model, with real byte counts and references to the lecture slides of **Kurose & Ross, *Computer Networking: A Top-Down Approach*, v9.0** in the form `[Ch-slide]`, e.g. `[2-76]` = Chapter 2, slide 76.
@@ -176,7 +176,7 @@ Requirement: urgent commands take effect **≤ 5 s**. HTTP is *pull* (the client
 | Polling every 5 s | ≤ 5 s | 17 280 requests/day | Wasteful, and still right at the threshold |
 | Long-polling | ~RTT | 1 pending request, reopened after every command/timeout | OK, complicated on the proxy side |
 | Server-Sent Events | ~RTT | 1 open HTTP connection | One-way server→client only; fine if nothing needs to go back |
-| **WebSocket** (chosen) | ~½ RTT | 1 TCP connection, ping ~6 B | Bidirectional, small frames, standard RFC 6455 |
+| **WebSocket** (chosen) | ~½ RTT | 1 TCP connection, ping ~10 B | Bidirectional, small frames, standard RFC 6455 |
 
 ### 4.2 The Upgrade handshake — over HTTP/1.1
 
@@ -213,7 +213,7 @@ opcode: 0x1 text · 0x2 binary · 0x8 close · 0x9 ping · 0xA pong
 ```
 
 - An `add_minutes` command ~ 300 B of JSON → 4 B header (len 126 + 16 bit) on the server side.
-- A client→server **ping**: 2 B header + 4 B mask = **6 B** (+22 TLS +20 TCP +20 IP +18 Ethernet ≈ 86 B on the wire).
+- A client→server **ping**: 2 B header + 4 B mask + 4 B payload (a random id) = **10 B** (+22 TLS +20 TCP +20 IP +18 Ethernet ≈ 90 B on the wire); the server's pong is 6 B (≈ 86 B). An `add_minutes` command is ≈ 430 B of JSON (measured: `lock` 412 B, ≤ 0.5 KB with a 64-character `actor_display`).
 - Why must the client *mask*? So that an attacker cannot inject bytes that look like an HTTP request into an intermediate proxy (cache poisoning attack) — a lesson about *middleboxes* `[4-88]`.
 
 ### 4.4 Keeping the connection alive: 25 s ping
@@ -640,7 +640,7 @@ sequenceDiagram
   L->>S: TCP + TLS (ALPN http/1.1) + GET /ws/agent Upgrade
   S-->>L: 101 Switching Protocols
   loop every 25 s
-    L->>S: WS ping (6 B)
+    L->>S: WS ping (10 B)
     S-->>L: WS pong
   end
   Note over S: The parent taps "Lock now"
@@ -662,6 +662,7 @@ Nodal delay = processing + queuing + transmission + propagation `[1-47]`…`[1-4
 | Tray: `LockWorkStation()` | 50–300 ms | 50–300 ms | Windows animation |
 | **Typical total** | **≈ 0.1–0.4 s** | **≈ 0.2–0.5 s** | ≪ 5 s |
 | Bad case: WS currently broken | ≤ 10 s (fast 10 s heartbeat) | | Reported honestly in the report; probability reduced by the 25 s ping + fast reconnect on network change |
+| Bad case: half-open WS (NAT mapping dropped, Wi-Fi roam, PC resumed from sleep) | ≤ 45 s for the agent's ping to notice, plus 1–2 s reconnect; on reconnect the server sends the pending commands at once | | Does not meet 5 s in this case; `pushed: true` only means queued, the dashboard must rely on the status route |
 
 **Worked example (for the oral defense):** a 400 B packet on 100 Mbps Wi-Fi: d_trans = 400 × 8 / 10⁸ = **32 µs**; over 10 m: d_prop = 10 / (2×10⁸) = **0.05 µs** → on a LAN, **software processing** accounts for almost all the delay, not the link.
 
@@ -670,7 +671,7 @@ Nodal delay = processing + queuing + transmission + propagation `[1-47]`…`[1-4
 1. The parent saves (`PUT /api/v1/children/{cid}/policy`: 1 RTT on the dashboard's open connection; the server writes version + 1, signs it and audits it in one SQLite transaction, about 1 ms plus the commit). After the commit the server pushes WS `refresh_policy` (nudge, T-044) → the agent does `GET /policy` immediately → **usually < 1 s**. The nudge is a signed `refresh_policy` command, not stored in the database and merged to at most one per 15 s per child, so three saves within 15 s send two nudges; the third is delayed by at most 15 s, still ≪ 60 s.
 2. Fallback when the WS is broken: the agent beats every **10 s** (`SyncClient`: fast beat while the command channel is down) → mean wait ≈ 5 s, worst case ≈ 10 s + 1.5 RTT + transmission time. With the WS up and a lost nudge the beat is 50–60 s (or the server's `next_heartbeat_sec`, 10–300 s), so mean wait ≈ 28 s and worst case ≈ 60 s + 1.5 RTT + transmission time. Transmission: a typical 7 KB policy fits the initial window (IW10, `[3-119]`…`[3-122]`) and adds well under 1 ms of transmission; the cap of 20 000 domains (≈ 1.7 MB) needs about 7 RTTs of slow start plus 1.3 s at 10 Mbps, so ≈ 12 s after the 10 s beat (≈ 62 s after the 60 s beat).
 3. If `GET /policy` fails (429, timeout, 5xx), the agent retries with its own backoff (1, 2, 4 … 50 s, jittered; it does **not** read `Retry-After`); on every heartbeat it compares `latest_policy_version` with the version it has applied (not with the previous heartbeat), so a failed download is retried until it succeeds. A correct agent rarely reaches the limits (heartbeat at most 1 per 10 s, policy only when the version changes). Until the SV-Client follow-up (T-014) makes the agent honour `Retry-After`, a `GET /policy` that keeps failing is retried with the agent's own backoff (about 1, 2, 4 s), so its 4th request within about 8 s gets a 429; the bucket then refills and the next attempt succeeds. Downloads are level-triggered: however many saves happen between two heartbeats, the agent downloads only the newest version, once.
-4. The parent API allows 300 requests/min per client IP before the body is read, then 60/min per session (T-050). Behind one NAT (family, school, CGNAT) every device shares the per-IP bucket, and it is checked first, so heavy traffic from a neighbour can still delay a logged-in parent by `Retry-After` seconds. `PUT` is idempotent: a retry whose 200 was lost gets 200 `changed:false`, not an error. `POST /children` and `POST /enroll-codes` are not: the dashboard must not retry them automatically.
+4. The parent API allows 300 requests/min per client IP before the body is read, then 60/min per session (T-050). Behind one NAT (family, school, CGNAT) every device shares the per-IP bucket, and it is checked first, so heavy traffic from a neighbour can still delay a logged-in parent by `Retry-After` seconds. `PUT` is idempotent: a retry whose 200 was lost gets 200 `changed:false`, not an error. `POST /children`, `POST /enroll-codes` and `POST /devices/{did}/commands` are not (resending `add_minutes` adds the time twice): the dashboard must not retry them automatically.
 
 ### 10.3 Daily bandwidth budget (PC used 24 h, worst case)
 
@@ -691,17 +692,17 @@ Large domain lists change the Policy row: two saves of a 20 000-domain list alre
 
 To reduce further: raise the ping to 45 s if the router allows it, or open the WS only while someone is using the PC.
 
-**Several profiles on one PC (T-084).** A PC with one profile sends the heartbeat above unchanged. With several profiles the request adds `active_child_id` and `policy_versions` and the response adds `latest_policy_versions`; each extra profile costs 42 B in each direction. Measured on the example payloads of [02 §6.1](02_ARCHITECTURE.md) (compact JSON, 535 B of transport overhead per beat, 1 570 beats and 0.94 MB of other traffic a day, 24 h on Ethernet):
+**Several profiles on one PC (T-084).** A PC with one profile sends the heartbeat above unchanged. With several profiles the request adds `active_child_id` and `policy_versions` and the response adds `latest_policy_versions`; each extra profile costs 42 B in each direction. Measured on the example payloads of [02 §6.1](02_ARCHITECTURE.md) (compact JSON, 535 B of transport overhead per beat, 1 570 beats and 1.09 MB of other traffic a day (including the 0.15 MB server ping), 24 h on Ethernet):
 
 | Profiles on the PC | Request | Response | Per beat | MB/day |
 |---|---|---|---|---|
-| 1 | 239 B | 111 B | 885 B | 2.33 |
-| 2 | 399 B | 221 B | 1.16 KB | 2.75 |
-| 3 | 441 B | 263 B | 1.24 KB | 2.89 |
-| 4 | 483 B | 305 B | 1.32 KB | 3.02 (above G6) |
-| 8 | 651 B | 473 B | 1.66 KB | 3.54 (above G6) |
+| 1 | 239 B | 111 B | 885 B | 2.48 |
+| 2 | 399 B | 221 B | 1.16 KB | 2.90 |
+| 3 | 441 B | 263 B | 1.24 KB | 3.04 (above G6) |
+| 4 | 483 B | 305 B | 1.32 KB | 3.17 (above G6) |
+| 8 | 651 B | 473 B | 1.66 KB | 3.69 (above G6) |
 
-These are normal-operation figures (1 570 beats a day; the 535 B covers HTTP/2, TLS, TCP, IP, Ethernet framing and the ACK). At the fastest allowed beat (50 s, 1 728 a day) 3 profiles give 3.08 MB/day and 2 profiles 2.94 MB/day. So G6 holds up to 3 profiles per PC in normal operation (2 at the fastest beat); a larger limit needs the 45 s ping or a heartbeat that sends `policy_versions` only when it changed (spec `docs/specs/T-084.md` D9).
+These are normal-operation figures (1 570 beats a day; the 535 B covers HTTP/2, TLS, TCP, IP, Ethernet framing and the ACK). At the fastest allowed beat (50 s, 1 728 a day) 2 profiles give 3.09 MB/day and 1 profile 2.62 MB/day. So G6 holds up to 2 profiles per PC in normal operation (1 at the fastest beat); a larger limit needs a 300 s server ping (`--ws-ping-interval 300`, about 0.06 MB/day, a dead agent found within ≤ 320 s, 3 profiles ≈ 2.95 MB), the 45 s agent ping or a heartbeat that sends `policy_versions` only when it changed (spec `docs/specs/T-084.md` D9).
 
 ### 10.4 Child PC resources
 

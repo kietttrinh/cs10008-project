@@ -99,6 +99,7 @@ ogk.lan, 192.168.1.10 {
   request_body { max_size 256KB }
   reverse_proxy 127.0.0.1:8000 {
     header_up X-Real-IP {remote_host}
+    stream_close_delay 5m   # `caddy reload` giữ các WebSocket thêm 5 phút thay vì đóng hết cùng lúc (T-044)
   }
   import security_headers   # xem 04_SECURITY_CIA §5.7
 }
