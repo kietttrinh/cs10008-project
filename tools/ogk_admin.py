@@ -55,7 +55,7 @@ async def _run(args: argparse.Namespace, settings: Settings, email: str = "") ->
         if args.command == "revoke-device":
             changed = await RevokeDevice(uow, sudo_user)(args.device_id)
             return [
-                f"revoked {args.device_id} (the server refuses it within 30 s)"
+                f"revoked {args.device_id} (the server refuses it within 30 s and closes its open WebSocket within 30 s)"
                 if changed
                 else f"no active device {args.device_id}"
             ]

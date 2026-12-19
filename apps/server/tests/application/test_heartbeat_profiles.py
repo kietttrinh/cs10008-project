@@ -15,19 +15,30 @@ import uuid
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from ogk_core.protocol.messages import CONTRACT_VERSION, Heartbeat
+from ogk_server.application.command_envelope import CommandSigner
 from ogk_server.application.heartbeat import RecordHeartbeat
 from ogk_server.application.ports import DeviceRecord
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
+from ogk_server.infra.field_cipher import PlainFieldCipher
 from ogk_server.infra.models import AuditLog, Device
+from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.uow import SqlUnitOfWork
+from ogk_server.settings import SigningKey
 from sqlalchemy import select
 
 if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=importlib
     from conftest import AddPolicy, Family, Seed
 
 DEPROVISIONED = "device.deprovisioned"
+
+
+def command_signer() -> CommandSigner:
+    """A signer with a throwaway key: these tests only look at the response, not at the signatures."""
+    key = SigningKey("srv-test", Ed25519PrivateKey.generate())
+    return CommandSigner(Ed25519PolicySigner(key), PlainFieldCipher())
 
 
 class FakeBindings:
@@ -39,7 +50,7 @@ class FakeBindings:
 
 
 def _use_case(db: Database, clock: FixedClock, *children: uuid.UUID) -> RecordHeartbeat:
-    return RecordHeartbeat(SqlUnitOfWork(db.sessions, clock), clock, FakeBindings(*children))
+    return RecordHeartbeat(SqlUnitOfWork(db.sessions, clock), clock, FakeBindings(*children), command_signer())
 
 
 def _device(family: Family) -> DeviceRecord:

@@ -28,6 +28,7 @@ ALLOWED_KEYS: frozenset[str] = frozenset(
         "device_id",
         "parent_id",
         "child_id",
+        "cmd_id",
         # Fixed machine codes such as "invalid_refresh" (never a pairing code: those are not logged).
         "code",
         # Policy version, HTTP or row status: numbers or one value of a fixed enumeration.
@@ -38,6 +39,10 @@ ALLOWED_KEYS: frozenset[str] = frozenset(
         "skipped",
         "failed",
         "changed",
+        # Urgent commands (T-044): the command kind is one of a fixed list, ``pushed`` a boolean.
+        "kind",
+        "closed",
+        "pushed",
     }
 )
 

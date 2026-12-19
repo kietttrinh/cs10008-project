@@ -138,7 +138,8 @@ def _wrong_block(ctx: Ctx, **kw: Any) -> ChildRequest:
 
 
 def _command(ctx: Ctx, **kw: Any) -> Command:
-    return Command(**{"device_id": ctx.device_id, "kind": "lock", "created_by": ctx.parent_id, **kw})
+    base = {"device_id": ctx.device_id, "child_id": ctx.child_id, "kind": "lock", "created_by": ctx.parent_id}
+    return Command(**{**base, "not_after": NOW + timedelta(minutes=5), **kw})
 
 
 def _audit(ctx: Ctx, **kw: Any) -> AuditLog:
@@ -239,6 +240,9 @@ CASES: list[tuple[str, Factory, dict[str, Any], str]] = [
     ("command.status", _command, {"status": "lost"}, "ck_command_status"),
     ("command.acked without acked_at", _command, {"status": "acked"}, "ck_command_acked_consistent"),
     ("command.pending with acked_at", _command, {"acked_at": NOW}, "ck_command_acked_consistent"),
+    ("command.result", _command, {"status": "acked", "acked_at": NOW, "result": "ok"}, "ck_command_result"),
+    ("command.result without ack", _command, {"result": "done"}, "ck_command_result_needs_ack"),
+    ("command.child FK", _command, {"child_id": uuid.uuid4()}, "FOREIGN KEY"),
     ("command.issuer FK", _command, {"created_by": uuid.uuid4()}, "FOREIGN KEY"),
     # audit_log
     ("audit.actor_role", _audit, {"actor_role": "child-view"}, "ck_audit_log_actor_role"),

@@ -1,0 +1,103 @@
+"""Wire models of an urgent command (F4.2, T-044): the body the server signs and the agent's ack."""
+
+from __future__ import annotations
+
+import uuid
+from typing import Any
+
+import pytest
+from ogk_core.protocol.messages import COMMAND_KINDS, CommandAck, CommandArgs, CommandBody
+from pydantic import ValidationError
+
+CMD = str(uuid.uuid4())
+DEVICE = str(uuid.uuid4())
+CHILD = str(uuid.uuid4())
+
+
+def _body(**changes: Any) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "cmd_id": CMD,
+        "device_id": DEVICE,
+        "kind": "lock",
+        "args": {},
+        "issued_at": "2026-12-19T10:00:00Z",
+        "not_after": "2026-12-19T10:05:00Z",
+    }
+    body.update(changes)
+    return body
+
+
+def test_f4_2_command_kinds_are_the_five_known() -> None:
+    assert COMMAND_KINDS == ("lock", "unlock", "add_minutes", "refresh_policy", "purge")
+
+
+@pytest.mark.parametrize(
+    ("kind", "args"),
+    [
+        ("lock", {}),
+        ("unlock", {}),
+        ("unlock", {"minutes": 30}),
+        ("add_minutes", {"minutes": 15}),
+        ("refresh_policy", {}),
+    ],
+)
+def test_f4_2_command_body_valid(kind: str, args: dict[str, int]) -> None:
+    assert CommandBody.model_validate(_body(kind=kind, args=args)).kind == kind
+
+
+def test_f4_2_command_body_child_and_actor_are_optional() -> None:
+    plain = CommandBody.model_validate(_body())
+    assert plain.child_id is None
+    assert plain.actor_display is None
+    full = CommandBody.model_validate(_body(child_id=CHILD, actor_display="Mẹ"))
+    assert (full.child_id, full.actor_display) == (CHILD, "Mẹ")
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"child_id": "not-a-uuid"},
+        {"actor_display": ""},
+        {"actor_display": "   "},
+        {"actor_display": "x" * 65},
+        {"extra": 1},
+        {"cmd_id": CMD.replace("-", "")},
+        {"issued_at": "2026-12-19T10:00:00"},
+        {"issued_at": 0},
+        {"kind": "Lock"},
+        {"kind": "add_minutes"},  # minutes required
+        {"kind": "lock", "args": {"minutes": 5}},
+        {"kind": "add_minutes", "args": {"minutes": 0}},
+        {"kind": "add_minutes", "args": {"minutes": 241}},
+        {"kind": "add_minutes", "args": {"minutes": "15"}},
+        {"kind": "add_minutes", "args": {"minutes": True}},
+        {"kind": "unlock", "args": {"minutes": None}},
+    ],
+)
+def test_f4_2_command_body_refused(changes: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        CommandBody.model_validate(_body(**changes))
+
+
+def test_f4_2_command_body_unknown_but_well_formed_kind_parses() -> None:
+    assert CommandBody.model_validate(_body(kind="reboot_now")).kind == "reboot_now"
+
+
+def test_f4_2_command_args_are_strict() -> None:
+    assert CommandArgs.model_validate({}).minutes is None
+    with pytest.raises(ValidationError):
+        CommandArgs.model_validate({"minutes": 5, "x": 1})
+
+
+def test_f4_2_command_ack_model() -> None:
+    assert CommandAck.model_validate({"result": "done", "code": ""}).result == "done"
+    assert CommandAck.model_validate({"result": "rejected", "code": "gate_closed"}).code == "gate_closed"
+    for bad in (
+        {"result": "ok", "code": ""},
+        {"result": "done", "code": "Gate"},
+        {"result": "done", "code": "a" * 33},
+        {"result": "done", "code": "", "extra": 1},
+        {"result": "done"},
+    ):
+        with pytest.raises(ValidationError):
+            CommandAck.model_validate(bad)

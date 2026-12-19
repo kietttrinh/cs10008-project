@@ -30,6 +30,8 @@ from ogk_server.api.v1.agent import router as agent_router
 from ogk_server.api.v1.auth import login_router as auth_login_router
 from ogk_server.api.v1.auth import router as auth_router
 from ogk_server.api.v1.parent import router as parent_router
+from ogk_server.api.v1.ws import router as ws_router
+from ogk_server.application.command_envelope import CommandSigner
 from ogk_server.application.login import new_unknown_account_throttle
 from ogk_server.application.profiles import SingleChildBindings
 from ogk_server.application.renew_policies import RenewPolicies
@@ -43,14 +45,16 @@ from ogk_server.infra.clock import SystemClock
 from ogk_server.infra.db import SCHEMA_REVISION, Database
 from ogk_server.infra.field_cipher import PlainFieldCipher
 from ogk_server.infra.logging_setup import configure_logging
-from ogk_server.infra.nudger import NoPolicyNudge
+from ogk_server.infra.nudger import HubPolicyNudger
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.rate_limit import TokenBucketLimiter
 from ogk_server.infra.uow import SqlUnitOfWork
+from ogk_server.infra.ws_hub import CLOSE_GOING_AWAY, InMemoryCommandHub
 from ogk_server.settings import DEFAULT_MAX_BODY_BYTES, Settings, load_server_keys
 from ogk_server.web.routes import pages as web_pages
 from ogk_server.web.routes import router as web_router
 from ogk_server.workers.policy_renewal import PolicyRenewalWorker
+from ogk_server.workers.socket_sweeper import SocketSweeper
 
 ENROLL_PER_MINUTE = 5  # 04 §5.2
 REFRESH_PER_MINUTE = 60  # spec T-011 §8: room for ~40 PCs behind one NAT refreshing at once
@@ -58,6 +62,12 @@ HEARTBEAT_PER_MINUTE = 12  # spec T-012 §8 Q4: the agent retries every 10 s whi
 HEARTBEAT_BURST = 6
 POLICY_PER_MINUTE = 6  # review T-012 sec #1: a download follows a heartbeat that said "newer"
 POLICY_BURST = 3
+COMMAND_BURST = 5  # per device: 5 at once, then one every 30 s (spec T-044 D7)
+COMMAND_REFILL_SEC = 30
+ACK_PER_MINUTE = 30  # per device (spec T-044 D7)
+ACK_BURST = 10
+WS_CONNECT_PER_MINUTE = 6  # per device (spec T-044 D7): a reconnect storm after a server restart
+WS_CONNECT_BURST = 3
 LOGIN_PER_MINUTE = 10  # 04 §5.2, /auth/login only
 PARENT_IP_PER_MINUTE = 300  # parent API before authentication (spec T-050 Q6)
 SESSION_PER_MINUTE = 60  # parent API per session after authentication
@@ -97,6 +107,7 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
 
     app.include_router(agent_router, prefix="/api/v1")
     app.include_router(parent_router, prefix="/api/v1")
+    app.include_router(ws_router, prefix="/api/v1")
     app.include_router(auth_login_router, prefix="/api/v1")
     app.include_router(auth_router, prefix="/api/v1")
     app.include_router(web_router)
@@ -111,19 +122,39 @@ def _lifespan(settings: Settings | None, clock: Clock | None) -> Lifespan:
         previous = structlog.get_config()
         configure_logging(current.log_level)  # JSON, allowlisted keys, INFO by default
         renewal: asyncio.Task[None] | None = None
+        sweeper: asyncio.Task[None] | None = None
         try:
             _wire(app, current, clock if clock is not None else SystemClock())
             renewal = _start_renewal(app, current)
+            sweeper = asyncio.create_task(
+                SocketSweeper(
+                    app.state.command_hub,
+                    lambda: SqlUnitOfWork(app.state.db.read_sessions, app.state.clock, read_only=True),
+                ).run()
+            )
             yield
         finally:
-            if renewal is not None:
-                renewal.cancel()
-                await asyncio.gather(renewal, return_exceptions=True)
+            for task in (renewal, sweeper):
+                if task is not None:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            await _stop_sockets(app)
             if getattr(app.state, "db", None) is not None:
                 await app.state.db.dispose()
             structlog.configure(**previous)  # the process-wide config is the app's only while it runs
 
     return lifespan
+
+
+async def _stop_sockets(app: FastAPI) -> None:
+    """Graceful shutdown: drop the nudges still waiting and close every agent socket with ``1001``."""
+    nudger = getattr(app.state, "policy_nudger", None)
+    if isinstance(nudger, HubPolicyNudger):
+        await nudger.aclose()
+    hub = getattr(app.state, "command_hub", None)
+    if hub is not None:
+        hub.close_all(CLOSE_GOING_AWAY)
+        await asyncio.sleep(0)  # let the sender tasks start their close
 
 
 def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
@@ -145,7 +176,10 @@ def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
     state.server_pubkey = base64.b64encode(keys.policy.private.public_key().public_bytes_raw()).decode()
     state.policy_kid = keys.policy.kid
     state.policy_signer = Ed25519PolicySigner(keys.policy)  # the policy key only, never the token key
-    state.policy_nudger = NoPolicyNudge()  # T-044 puts the WebSocket hub here
+    state.command_signer = CommandSigner(state.policy_signer, state.field_cipher)  # same key and kid as policies
+    state.command_hub = InMemoryCommandHub()  # one process: the agents' WebSockets (--workers 1, 02 §2)
+    state.command_pusher = state.command_hub
+    state.policy_nudger = HubPolicyNudger(state.command_hub, state.command_signer, clock)
     state.trusted_proxies = settings.trusted_proxies
     state.max_body_bytes = settings.max_body_bytes
     state.enroll_limiter = TokenBucketLimiter(capacity=ENROLL_PER_MINUTE, period_sec=60, clock=clock)
@@ -155,6 +189,15 @@ def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
     )
     state.policy_limiter = TokenBucketLimiter(  # per device: 3 at once, then one every 10 s
         capacity=POLICY_BURST, period_sec=60 * POLICY_BURST / POLICY_PER_MINUTE, clock=clock
+    )
+    state.ack_limiter = TokenBucketLimiter(  # per device: 10 at once, then one every 2 s
+        capacity=ACK_BURST, period_sec=60 * ACK_BURST / ACK_PER_MINUTE, clock=clock
+    )
+    state.ws_connect_limiter = TokenBucketLimiter(  # per device: 3 at once, then one every 10 s
+        capacity=WS_CONNECT_BURST, period_sec=60 * WS_CONNECT_BURST / WS_CONNECT_PER_MINUTE, clock=clock
+    )
+    state.command_limiter = TokenBucketLimiter(  # per device: the agent keeps 512 used command ids (D7)
+        capacity=COMMAND_BURST, period_sec=COMMAND_BURST * COMMAND_REFILL_SEC, clock=clock
     )
     state.login_limiter = TokenBucketLimiter(capacity=LOGIN_PER_MINUTE, period_sec=60, clock=clock)
     state.parent_ip_limiter = TokenBucketLimiter(capacity=PARENT_IP_PER_MINUTE, period_sec=60, clock=clock)

@@ -25,6 +25,8 @@ SK = Ed25519PrivateKey.generate()
 KID = "srv-test"
 DEVICE = "0192f0c4-7a1e-4c3b-9a55-1f2e3d4c5b6a"
 OTHER_DEVICE = "0192f0c4-7a1e-4c3b-9a55-000000000000"
+CHILD = "0192f0c4-7a1e-4c3b-9a55-0000000000c1"
+OTHER_CHILD = "0192f0c4-7a1e-4c3b-9a55-0000000000c2"
 CMD = "0192f0d1-0000-4000-8000-000000000001"
 KINDS = frozenset({"lock", "unlock", "add_minutes", "refresh_policy", "purge"})
 
@@ -44,6 +46,7 @@ class Rig:
             trusted_time=self.trusted,
             seen=self.seen,
             knows_kind=KINDS.__contains__,
+            child_id=CHILD,
         )
 
     def now(self) -> datetime:
@@ -164,6 +167,15 @@ def test_f4_2_args_refused_for_kinds_without_args(rig: Rig, kind: str) -> None:
 
 def test_f4_2_command_wrong_device_ignored(rig: Rig) -> None:
     assert rig.check(rig.body(device_id=OTHER_DEVICE)) == CommandRejected("wrong_device")
+
+
+def test_f4_2_command_wrong_child_reported(rig: Rig) -> None:
+    assert rig.check(rig.body(child_id=OTHER_CHILD)) == CommandRejected("wrong_child", cmd_id=CMD, report=True)
+
+
+def test_f4_2_command_own_child_or_no_child_accepted(rig: Rig) -> None:
+    assert isinstance(rig.check(rig.body(child_id=CHILD, actor_display="Mẹ")), CommandAccepted)
+    assert isinstance(rig.check(rig.body(cmd_id="0192f0d1-0000-4000-8000-000000000002")), CommandAccepted)
 
 
 def test_f4_2_command_refused_before_server_time_is_known(tmp_path: Path) -> None:

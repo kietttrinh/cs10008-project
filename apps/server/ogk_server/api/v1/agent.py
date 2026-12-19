@@ -5,7 +5,7 @@ Routes are thin: validate the body (Pydantic, ``extra="forbid"``), rate-limit, c
 return its message. Errors are raised by the use cases and rendered as problem+json
 (``api/problems.py``). Logs carry ids and outcomes only: never a code, a token or a header.
 
-Owner: SV-Server · Task: T-011, T-012, T-040, T-050
+Owner: SV-Server · Task: T-011, T-012, T-040, T-044, T-050
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ import structlog
 from fastapi import APIRouter, Depends, Query, Request, Response, status
 from fastapi.responses import JSONResponse
 from ogk_core.protocol.messages import (
+    CommandAck,
     EnrollRequest,
     EnrollResponse,
     Heartbeat,
@@ -31,6 +32,7 @@ from ogk_server.api.client_ip import client_ip
 from ogk_server.api.etag import if_none_match_hits, policy_etag
 from ogk_server.api.limits import limited_before_the_body, rate_limit
 from ogk_server.api.problems import RateLimited
+from ogk_server.application.ack_command import AckCommand
 from ogk_server.application.enroll import EnrollDevice
 from ogk_server.application.heartbeat import HeartbeatError, RecordHeartbeat
 from ogk_server.application.policy_sync import GetLatestPolicy, PolicyNotModified
@@ -111,7 +113,8 @@ async def heartbeat_rate_limit(request: Request) -> None:
 
 
 def get_record_heartbeat(request: Request, uow: UnitOfWork = Depends(get_uow)) -> RecordHeartbeat:  # noqa: B008
-    return RecordHeartbeat(uow, request.app.state.clock, request.app.state.bindings)
+    state = request.app.state
+    return RecordHeartbeat(uow, state.clock, state.bindings, state.command_signer)
 
 
 heartbeat_router = APIRouter(route_class=limited_before_the_body(heartbeat_rate_limit))
@@ -135,6 +138,36 @@ async def heartbeat(
         raise
     log.debug("heartbeat_recorded", device_id=str(device.id))
     return response
+
+
+async def ack_rate_limit(request: Request) -> None:
+    """30/min per device, burst 10 (spec T-044 D7), before the body is read; same order as the heartbeat's."""
+    wait = request.app.state.ack_limiter.acquire(str(verified_device_id(request)))
+    if wait:
+        raise RateLimited(retry_after=wait)
+
+
+ack_router = APIRouter(route_class=limited_before_the_body(ack_rate_limit))
+
+
+def get_ack_command(request: Request, uow: UnitOfWork = Depends(get_uow)) -> AckCommand:  # noqa: B008
+    return AckCommand(uow, request.app.state.clock)
+
+
+@ack_router.post("/commands/{cmd_id}/ack", status_code=status.HTTP_204_NO_CONTENT)
+async def ack_command(
+    cmd_id: uuid.UUID,
+    body: CommandAck,
+    device: DeviceRecord = Depends(current_device),  # noqa: B008
+    use_case: AckCommand = Depends(get_ack_command),  # noqa: B008
+) -> Response:
+    """What the agent did with a command: 204 always (also for an unknown, foreign or already acked id).
+
+    401 no valid token; 422 bad body (``result`` not ``done``/``rejected``, ``code`` not ``[a-z_]{0,32}``,
+    an extra field); 429. Only the authenticated device's own row can change, and the first answer wins.
+    """
+    await use_case(device, cmd_id, body)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 def get_latest_policy(request: Request, uow: UnitOfWork = Depends(get_read_uow)) -> GetLatestPolicy:  # noqa: B008
@@ -184,3 +217,4 @@ async def policy(
 router.include_router(enroll_router)
 router.include_router(refresh_router)
 router.include_router(heartbeat_router)
+router.include_router(ack_router)

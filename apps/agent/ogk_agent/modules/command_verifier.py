@@ -33,6 +33,7 @@ CommandRejectCode = Literal[
     "unknown_kid",
     "malformed",
     "wrong_device",
+    "wrong_child",
     "time_unknown",
     "expired",
     "replay",
@@ -67,7 +68,7 @@ class CommandRejected:
 
 
 class CommandVerifier:
-    """Checks in a fixed order: signature, shape, device, server time, expiry, replay, kind.
+    """Checks in a fixed order: signature, shape, device, child, server time, expiry, replay, kind.
 
     Owner: SV-Client · Task: T-045
     """
@@ -80,9 +81,11 @@ class CommandVerifier:
         trusted_time: TrustedTime,
         seen: SeenCommands,
         knows_kind: Callable[[str], bool],
+        child_id: str | None = None,
     ) -> None:
         self._pinned = pinned
         self._device_id = device_id.lower()
+        self._child_id = child_id.lower() if child_id else None
         self._time = trusted_time
         self._seen = seen
         self._knows_kind = knows_kind
@@ -107,6 +110,9 @@ class CommandVerifier:
             return CommandRejected("malformed")
         if not hmac.compare_digest(body.device_id.encode(), self._device_id.encode()):  # (3) right device
             return CommandRejected("wrong_device")
+        if body.child_id is not None and self._child_id is not None:  # (3b) right child
+            if not hmac.compare_digest(body.child_id.encode(), self._child_id.encode()):
+                return CommandRejected("wrong_child", body.cmd_id, report=True)
         refusal = self._check_expiry(body)  # (4)
         if refusal is not None:
             return refusal
