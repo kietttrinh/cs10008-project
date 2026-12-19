@@ -25,13 +25,24 @@ from ogk_server.infra.account_repos import SqlParentRepo, SqlSessionRepo
 from ogk_server.infra.audit import SqlAuditRepo
 from ogk_server.infra.repositories import (
     SqlChildRepo,
+    SqlCommandRepo,
     SqlDeviceRepo,
     SqlEnrollCodeRepo,
     SqlPolicyRepo,
     SqlRefreshTokenRepo,
 )
 
-_REPOS = ("children", "parents", "sessions", "devices", "enroll_codes", "refresh_tokens", "policies", "audit")
+_REPOS = (
+    "children",
+    "parents",
+    "sessions",
+    "devices",
+    "enroll_codes",
+    "refresh_tokens",
+    "policies",
+    "commands",
+    "audit",
+)
 
 
 class SqlUnitOfWork:
@@ -44,6 +55,7 @@ class SqlUnitOfWork:
     enroll_codes: SqlEnrollCodeRepo
     refresh_tokens: SqlRefreshTokenRepo
     policies: SqlPolicyRepo
+    commands: SqlCommandRepo
     audit: SqlAuditRepo
 
     def __init__(
@@ -75,6 +87,7 @@ class SqlUnitOfWork:
         self.enroll_codes = SqlEnrollCodeRepo(self._session)
         self.refresh_tokens = SqlRefreshTokenRepo(self._session)
         self.policies = SqlPolicyRepo(self._session)
+        self.commands = SqlCommandRepo(self._session)
         self.audit = SqlAuditRepo(self._session, self._clock)
         return self
 
