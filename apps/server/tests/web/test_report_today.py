@@ -11,11 +11,11 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from ogk_server.application.ports import Actor, NotFound
-from ogk_server.application.reports import ONLINE_WINDOW, GetChildToday
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import ChildRequest, DailyRollup, Device
 from ogk_server.infra.uow import SqlUnitOfWork
+from ogk_server.web.reports import ONLINE_WINDOW, GetChildToday
 from ogk_server.web.viewmodels import DeviceVM, RequestVM, UsageItem
 from sqlalchemy import update
 
