@@ -104,9 +104,11 @@ Request/response có dòng khởi đầu, header, body `[2-26]`…`[2-30]`. OGK 
 | 404 `no_policy` | `GET /policy` khi trẻ chưa có policy | Không xảy ra nếu agent làm theo heartbeat (`latest_policy_version: 0` thì không tải) |
 | 401 `not_authenticated` | API phụ huynh khi không có phiên hợp lệ (mọi route phụ huynh cho tới T-050) | Dashboard: chuyển tới trang đăng nhập |
 | 409 `policy_conflict` (+ `current_version`) | `PUT /children/{cid}/policy` có `base_version` không phải mới nhất và nội dung khác bản đang áp dụng: tab khác đã lưu trước | Dashboard: tải lại cài đặt (retry sau khi mất 200 không phải conflict: nhận 200 `changed:false`) |
-| 413 | Lô sự kiện quá lớn | Chia đôi lô |
+| 400 `invalid_gzip` | `POST /events:batch` với luồng gzip hỏng (sai CRC, bị cắt, thừa byte) | Lỗi lập trình ở agent: không gửi lại đúng các byte đó |
+| 413 `batch_too_large` | Lô sự kiện quá lớn: hơn 500 sự kiện, hoặc body quá 512 KiB (cả sau khi giải nén gzip) | Chia đôi lô |
+| 415 `unsupported_encoding` / `unsupported_media_type` | `POST /events:batch` có `Content-Encoding` khác `gzip` / `identity`, hoặc `Content-Type` khác `application/json` | Lỗi lập trình ở agent: gửi JSON thuần hoặc gzip với `application/json` |
 | 422 | Sai lược đồ (trường lạ) | Ghi log lỗi, bỏ sự kiện hỏng |
-| 429 | Vượt rate limit (`/enroll`: 5/phút/IP; heartbeat: 12/phút/thiết bị, burst 6; `GET /policy`: 6/phút/thiết bị, burst 3; API phụ huynh: 60/phút/IP, tính trước khi xác thực) | Tôn trọng header `Retry-After` (+ jitter); request bị 429 không tiêu mã/token, và không làm cạn bucket. *Hiện chỉ phía gọi `/enroll` làm vậy; sync client biến mọi 429 khác thành `sync_offline` và dùng backoff riêng (khoảng 1, 2, 4 s). Tôn trọng `Retry-After` ở `GET /policy` và heartbeat là việc tiếp theo của SV-Client (T-014).* |
+| 429 | Vượt rate limit (`/enroll`: 5/phút/IP; heartbeat: 12/phút/thiết bị, burst 6; `GET /policy`: 6/phút/thiết bị, burst 3; `POST /events:batch`: 10/phút/thiết bị, burst 10; API phụ huynh: 60/phút/IP, tính trước khi xác thực) | Tôn trọng header `Retry-After` (+ jitter); request bị 429 không tiêu mã/token, và không làm cạn bucket. *Hiện chỉ phía gọi `/enroll` làm vậy; sync client biến mọi 429 khác thành `sync_offline` và dùng backoff riêng (khoảng 1, 2, 4 s). Tôn trọng `Retry-After` ở `GET /policy` và heartbeat là việc tiếp theo của SV-Client (T-014).* |
 | 5xx | Lỗi server (OGK trả problem+json `internal_error`; 502/504 của Caddy thì body không phải JSON) | Backoff lũy thừa + jitter, giữ outbox |
 
 ### 3.3 Conditional GET cho chính sách
@@ -472,7 +474,7 @@ Câu hỏi vấn đáp: *"Server có 200 agent, cùng cổng 443, làm sao phân
 
 | Tiêu chí `[2-12]`…`[2-14]` | DNS (UDP) | API/WS (TCP) |
 |---------------------------|-----------|--------------|
-| Kích thước | 30–500 B | 0.3–60 KB |
+| Kích thước | 30–500 B | 0.3–145 KB |
 | Cần tin cậy | Mất thì hỏi lại, rẻ | Mất lệnh khóa/sự kiện là sai nghiệp vụ |
 | Thứ tự | Không quan trọng | Quan trọng (stream HTTP/2) |
 | Độ trễ | 1 RTT, không bắt tay | Bắt tay 1 lần, sau đó dùng lại |
@@ -482,7 +484,7 @@ Câu hỏi vấn đáp: *"Server có 200 agent, cùng cổng 443, làm sao phân
 
 - **3-way handshake** `[3-104]` + **đóng kết nối** `[3-106]`: chỉ xảy ra khi khởi động/mất mạng nhờ keep-alive.
 - **Flow control** `[3-93]`…`[3-98]`: nếu server chậm, `rwnd` nhỏ lại, agent tự chậm — không làm gì thêm. Nhưng **ứng dụng** cũng phải có "flow control": giới hạn lô 500 sự kiện, 413 thì chia đôi.
-- **Congestion control** `[3-119]`…`[3-122]`: lô sự kiện 500 bản ghi ≈ 60 KB JSON → gzip ≈ 8–10 KB → **lọt trong cửa sổ khởi đầu** IW10 (10 × 1 460 B = 14.6 KB) → gửi trong **1 RTT**, không cần đợi slow start tăng cửa sổ. Đây là lý do chọn ngưỡng 500 và nén gzip.
+- **Congestion control** `[3-119]`…`[3-122]`: lô sự kiện 500 bản ghi ≈ 145 KB JSON (≈ 290 B mỗi sự kiện, đã đo: riêng bốn UUID đã 152 B) → gzip ≈ 14,6 KB (các UUID lặp lại) → **vừa sát cửa sổ khởi đầu** IW10 (10 × 1 460 B = 14.6 KB) → gửi trong **1 RTT** (2 RTT nếu cửa sổ đã co lại sau lúc rảnh), không cần đợi slow start tăng cửa sổ; nếu không nén, cùng lô đó cần 10 + 20 + 40 + 80 đoạn, tức **4 RTT**. Đây là lý do chọn ngưỡng 500 và nén gzip.
 - **Nagle + delayed ACK**: ghi nhỏ liên tiếp có thể bị trễ ~40–200 ms. Với WS lệnh khẩn đặt `TCP_NODELAY` (websockets/uvicorn mặc định đã bật).
 - **RTT và timeout** `[3-86]`: `TimeoutInterval = EstimatedRTT + 4·DevRTT`. OGK đặt timeout ứng dụng cố định đủ rộng: connect 5 s, read 10 s, và *heartbeat bị coi là trễ* nếu > 3 × RTT trung bình → ghi metric.
 - **Fairness** `[3-138]`…: agent dùng TCP chuẩn, lưu lượng nhỏ → không ảnh hưởng mạng gia đình.
@@ -669,7 +671,7 @@ sequenceDiagram
 |---------|------|---------|
 | Heartbeat (WS sống, nhịp 50–60 s) | 1 440–1 570 × ~0.9 KB | 1.3–1.4 |
 | WS ping/pong | 3 456 × ~0.22 KB | 0.75 |
-| Events (đã gom) | ~300 sự kiện × ~120 B, gzip | < 0.05 |
+| Events (đã gom) | ~300 sự kiện × ~290 B = 87 KB thô, ≈ 9 KB gzip, cộng receipt ≈ 12 KB | < 0.1 |
 | Policy (khi đổi) | vài lần × 5–8 KB mỗi thiết bị (cả body đã ký mỗi lần lưu; 2 000 domain ≈ 170 KB, mức trần 20 000 ≈ 1,7 MB) | < 0.05 (điển hình) |
 | Làm mới token | 96 × ~0.93 KB (trên kết nối HTTP/2 sẵn có) | ≈ 0.09 |
 | DNS upstream | Có cũng như không có OGK (cache còn giảm bớt) | — |

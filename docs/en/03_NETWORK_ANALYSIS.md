@@ -1,4 +1,4 @@
-<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 316aac23aafc9d1414b9d3415b69ebf21b7dade1114c32ba4f6e5b2fc38d03aa — update this file whenever the source changes -->
+<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 54bdc95e0a3c0cf3d6bf5206d3a1074d8efbf6c322e5806432539e3707376843 — update this file whenever the source changes -->
 # 03 — Analysing the project from a Computer Networks perspective
 
 > This is the **main grading focus** ("systems and network programming techniques"). Each OGK feature is dissected along the layered model, with real byte counts and references to the lecture slides of **Kurose & Ross, *Computer Networking: A Top-Down Approach*, v9.0** in the form `[Ch-slide]`, e.g. `[2-76]` = Chapter 2, slide 76.
@@ -105,9 +105,11 @@ Requests/responses have a start line, headers and a body `[2-26]`…`[2-30]`. OG
 | 404 `no_policy` | `GET /policy` while the child has no policy | Does not happen if the agent follows the heartbeat (`latest_policy_version: 0` → no download) |
 | 401 `not_authenticated` | Parent API without a valid session (every parent route until T-050) | Dashboard: go to the login page |
 | 409 `policy_conflict` (+ `current_version`) | `PUT /children/{cid}/policy` whose `base_version` is not the latest and whose settings differ from those in force: another tab saved first | Dashboard: reload the settings (a retry whose 200 was lost is not a conflict: it gets 200 `changed:false`) |
-| 413 | Event batch too large | Split the batch in half |
+| 400 `invalid_gzip` | `POST /events:batch` with a broken gzip stream (bad CRC, truncated, trailing bytes) | Agent bug: do not resend the same bytes |
+| 413 `batch_too_large` | Event batch too large: more than 500 events, or a body over 512 KiB (also after inflating gzip) | Split the batch in half |
+| 415 `unsupported_encoding` / `unsupported_media_type` | `POST /events:batch` with a `Content-Encoding` other than `gzip` / `identity`, or a `Content-Type` other than `application/json` | Agent bug: send plain JSON or gzip as `application/json` |
 | 422 | Schema error (unknown field) | Log the error, drop the broken event |
-| 429 | Rate limit exceeded (`/enroll`: 5/min/IP; heartbeat: 12/min/device, burst 6; `GET /policy`: 6/min/device, burst 3; parent API: 60/min/IP, counted before authentication) | Respect the `Retry-After` header (+ jitter); a 429 consumes no code or token, and does not use up the bucket. *Today only `/enroll`'s client does; the sync client turns any other 429 into `sync_offline` and uses its own backoff (about 1, 2, 4 s). Honouring `Retry-After` on `GET /policy` and heartbeat is an SV-Client follow-up (T-014).* |
+| 429 | Rate limit exceeded (`/enroll`: 5/min/IP; heartbeat: 12/min/device, burst 6; `GET /policy`: 6/min/device, burst 3; `POST /events:batch`: 10/min/device, burst 10; parent API: 60/min/IP, counted before authentication) | Respect the `Retry-After` header (+ jitter); a 429 consumes no code or token, and does not use up the bucket. *Today only `/enroll`'s client does; the sync client turns any other 429 into `sync_offline` and uses its own backoff (about 1, 2, 4 s). Honouring `Retry-After` on `GET /policy` and heartbeat is an SV-Client follow-up (T-014).* |
 | 5xx | Server error (OGK returns problem+json `internal_error`; Caddy's 502/504 bodies are not JSON) | Exponential backoff + jitter, keep the outbox |
 
 ### 3.3 Conditional GET for policies
@@ -473,7 +475,7 @@ Oral-defense question: *"The server has 200 agents on the same port 443 — how 
 
 | Criterion `[2-12]`…`[2-14]` | DNS (UDP) | API/WS (TCP) |
 |---------------------------|-----------|--------------|
-| Size | 30–500 B | 0.3–60 KB |
+| Size | 30–500 B | 0.3–145 KB |
 | Reliability needed | Lost → ask again, cheap | A lost lock command/event is a business error |
 | Ordering | Unimportant | Important (HTTP/2 streams) |
 | Latency | 1 RTT, no handshake | One handshake, then reused |
@@ -483,7 +485,7 @@ Oral-defense question: *"The server has 200 agents on the same port 443 — how 
 
 - **3-way handshake** `[3-104]` + **connection teardown** `[3-106]`: only happen at startup/after network loss thanks to keep-alive.
 - **Flow control** `[3-93]`…`[3-98]`: if the server is slow, `rwnd` shrinks and the agent slows down by itself — nothing extra to do. But the **application** also needs "flow control": a 500-event batch limit, split in half on 413.
-- **Congestion control** `[3-119]`…`[3-122]`: a 500-record event batch ≈ 60 KB of JSON → gzip ≈ 8–10 KB → **fits within the initial window** IW10 (10 × 1 460 B = 14.6 KB) → sent in **1 RTT**, no need to wait for slow start to grow the window. This is why the 500 threshold and gzip were chosen.
+- **Congestion control** `[3-119]`…`[3-122]`: a 500-record event batch ≈ 145 KB of JSON (≈ 290 B per event, measured: four UUIDs alone are 152 B) → gzip ≈ 14.6 KB (the UUIDs repeat) → **only just fits within the initial window** IW10 (10 × 1 460 B = 14.6 KB) → sent in **1 RTT** (2 if the window shrank after idle), no need to wait for slow start to grow the window; plain, the same batch needs 10 + 20 + 40 + 80 segments, i.e. **4 RTT**. This is why the 500 threshold and gzip were chosen.
 - **Nagle + delayed ACK**: consecutive small writes can be delayed ~40–200 ms. For the urgent-command WS, set `TCP_NODELAY` (websockets/uvicorn already enable it by default).
 - **RTT and timeout** `[3-86]`: `TimeoutInterval = EstimatedRTT + 4·DevRTT`. OGK sets fixed, generous application timeouts: connect 5 s, read 10 s, and a *heartbeat is considered late* if > 3 × average RTT → recorded as a metric.
 - **Fairness** `[3-138]`…: the agent uses standard TCP with tiny traffic → no impact on the home network.
@@ -670,7 +672,7 @@ Nodal delay = processing + queuing + transmission + propagation `[1-47]`…`[1-4
 |---------|------|---------|
 | Heartbeat (WS up, 50–60 s beat) | 1 440–1 570 × ~0.9 KB | 1.3–1.4 |
 | WS ping/pong | 3 456 × ~0.22 KB | 0.75 |
-| Events (aggregated) | ~300 events × ~120 B, gzip | < 0.05 |
+| Events (aggregated) | ~300 events × ~290 B = 87 KB plain, ≈ 9 KB gzip, plus a receipt of ≈ 12 KB | < 0.1 |
 | Policy (when changed) | a few times × 5–8 KB per device (the whole signed body every save; 2 000 domains ≈ 170 KB, the 20 000 cap ≈ 1.7 MB) | < 0.05 (typical) |
 | Token refresh | 96 × ~0.93 KB (on the existing HTTP/2 connection) | ≈ 0.09 |
 | Upstream DNS | Same with or without OGK (the cache even reduces it) | — |
