@@ -1,4 +1,4 @@
-<!-- source: PRIVACY.md sha256: c7cbefd6fb8c6b435d5a94c876d4c2b9deb1e2cfcb28409969c35df1a741bb80 — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: ddfc396ab619fc668132e3d2243a47d747645f592f74c95899a93a7fd48e42eb — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
@@ -19,6 +19,7 @@
 | `duration_sec` | `1260` | Compute total time; for `domain_query` it is an *estimate of active seconds in that hour* (number of minutes with queries × 60) | 90 days | Parent; child |
 | `policy_id` | UUID | Know which rule the event happened under (explains "why was this blocked" — NT4) | 90 days | Parent; child |
 | `eid` *(transport metadata)* | UUIDv7 | Deduplication key when resyncing after a network outage; **contains no personal information** | Same as the event | Not displayed |
+| Daily totals (table `daily_rollup`: `child_id`, `day`, `type`, `subject`, `total_sec`, `count`) | Derived from `usage_event` every 5 minutes (same `child_id`, `type`, `subject`, plus a sum of seconds and a count; `day` is the day in the policy's time zone) so the dashboard shows the daily/weekly report and the top 10 in under 1 second with 90 days of data. **No new field is collected**: these are sums of the fields above | 90 days, same as the events (deletion job: T-046, not written yet) | The child's parent; the child |
 
 ## 2. Accounts and devices
 
