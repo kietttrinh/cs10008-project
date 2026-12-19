@@ -391,9 +391,9 @@ _ISO_WITH_OFFSET = re.compile(
 
 
 def _canonical_uuid(value: str) -> str:
-    """Accept only the 36-character lower-case form, so one id cannot be spelled in several ways."""
+    """Accept only the 36-character form (no braces or bare hex); upper case is folded to lower case."""
     parsed = str(uuid.UUID(value))
-    if parsed != value.lower() or parsed != value:
+    if parsed != value.lower():
         raise ValueError("uuid_not_canonical")
     return parsed
 

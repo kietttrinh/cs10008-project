@@ -56,13 +56,12 @@ def test_f4_2_command_body_child_and_actor_are_optional() -> None:
 @pytest.mark.parametrize(
     "changes",
     [
-        {"child_id": CHILD.upper()},
         {"child_id": "not-a-uuid"},
         {"actor_display": ""},
         {"actor_display": "   "},
         {"actor_display": "x" * 65},
         {"extra": 1},
-        {"cmd_id": CMD.upper()},
+        {"cmd_id": CMD.replace("-", "")},
         {"issued_at": "2026-12-19T10:00:00"},
         {"issued_at": 0},
         {"kind": "Lock"},
