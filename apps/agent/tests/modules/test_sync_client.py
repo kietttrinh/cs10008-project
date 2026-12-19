@@ -1689,3 +1689,69 @@ async def test_t102_gzip_fallback_keeps_its_batch_at_the_round_limit(
         await sync.sync_once()
     assert sent == [("gzip", sent[0][1]), (None, sent[0][1]), (None, [str(event(9).eid)])]
     assert outbox.count() == 0
+
+
+@pytest.mark.parametrize("status", [413, 429])
+async def test_t102_large_proxy_page_on_413_or_429_is_not_read(tmp_path: Path, outbox: Outbox, status: int) -> None:
+    """Only the status and `Retry-After` matter here; a 70 KB HTML page must not turn into `sync_offline`."""
+    for value in range(3):
+        outbox.add(event(value))
+    sizes: list[int] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/heartbeat"):
+            return answer()
+        ids = _sent_event_ids(request)
+        sizes.append(len(ids))
+        if len(sizes) == 1:
+            return httpx.Response(status, headers={"Retry-After": "6"}, text="<html>" + "x" * 70_000 + "</html>")
+        return _accept_events(ids)
+
+    async with http_client(respond) as client:
+        sync = module(tmp_path, api(client), outbox)
+        await sync.sync_once()
+    if status == 413:
+        assert sizes == [3, 1, 1, 1]  # halved, then drained
+    else:
+        assert sizes == [3]  # deferred by Retry-After, not treated as offline
+        assert sync._flush.not_before == pytest.approx(sync.ctx.clock.monotonic() + 6)
+    # sync_once returned normally: before the fix the oversized page raised InvalidResponse ("sync_offline").
+
+
+class _SlowEventsApi:
+    """Answers every batch after a delay, like a slow but healthy server."""
+
+    def __init__(self, delay: float) -> None:
+        self.delay = delay
+        self.posts = 0
+
+    async def post_events(self, content: bytes, *, gzip: bool, before_post: Callable[[], None] | None = None) -> object:
+        from ogk_agent.service.sync_api import EventsAnswer
+
+        if before_post is not None:
+            before_post()
+        self.posts += 1
+        await asyncio.sleep(self.delay)
+        raw = __import__("gzip").decompress(content) if gzip else content
+        ids = [item["eid"] for item in json.loads(raw)["events"]]
+        return EventsAnswer(200, json.dumps({"accepted": ids, "duplicate": []}).encode(), None)
+
+
+async def test_t102_slow_uploads_stop_at_the_round_time_budget(
+    tmp_path: Path, outbox: Outbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ten slow requests in a row must not hold back the next heartbeat (F4.2); unsent rows simply stay queued."""
+    from ogk_agent.modules import sync_client as sync_module
+
+    monkeypatch.setattr(sync_module, "_FLUSH_BUDGET_SEC", 0.25)
+    for value in range(5):
+        outbox.add(event(value))
+    slow = _SlowEventsApi(delay=0.1)
+    sync = module(tmp_path, slow, outbox)  # type: ignore[arg-type]
+    sync._flush.limit = 1
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    await sync._flush_events()
+    assert loop.time() - started < 0.4
+    assert slow.posts < 5
+    assert outbox.count() >= 5 - slow.posts  # an interrupted request leaves its row queued for a resend

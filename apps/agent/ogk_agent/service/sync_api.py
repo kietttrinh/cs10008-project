@@ -164,6 +164,10 @@ class SyncApi:
                     raise InvalidResponse("events_status")
                 if not (events and 400 <= status < 500):
                     response.raise_for_status()
+                if status in {413, 429}:
+                    # Only the status and Retry-After matter. A proxy's HTML page can be larger than the reply
+                    # limit; reading it would turn "split the batch" or "wait" into a false "offline".
+                    return EventsAnswer(status, b"", response.headers.get("Retry-After"))
                 return EventsAnswer(status, await _read_bounded(response, limit), response.headers.get("Retry-After"))
             finally:
                 await response.aclose()

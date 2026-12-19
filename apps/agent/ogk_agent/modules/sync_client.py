@@ -39,6 +39,9 @@ _HEARTBEAT_REPLY_BYTES = 256 * 1024
 _DEFAULT_BATCH_LIMIT = 500
 _EVENT_POSTS_PER_ROUND = 10
 _GZIP_THRESHOLD = 1024
+# Event uploads share the heartbeat round. A slow server must not delay the next heartbeat, and with it
+# urgent commands and policy delivery within 60 s (F4.2), so the uploads of one round stop after this long.
+_FLUSH_BUDGET_SEC = 20.0
 _WIRE_FLAGS = ("clock_tamper", "policy_expired", "tls_pin_mismatch", "tray_unavailable")
 
 
@@ -335,15 +338,25 @@ class SyncClient(Module):
                 raise _EventBudgetExhausted
             remaining -= 1
 
+        deadline = asyncio.get_running_loop().time() + _FLUSH_BUDGET_SEC
         while remaining:
             batch = self._next_event_batch()
             if not batch:
                 self._reset_batch_limits()
                 return
+            budget = asyncio.timeout_at(deadline)
             try:
-                answer = await self._post_event_batch(batch, spend_post)
+                async with budget:
+                    answer = await self._post_event_batch(batch, spend_post)
             except _EventBudgetExhausted:
                 break
+            except TimeoutError:
+                if not budget.expired():
+                    raise  # the request's own timeout: a network fault, as before
+                # Out of time for this round. The rows of an interrupted request stay queued and are sent again;
+                # the server stores each eid once, so a resend never duplicates an event.
+                log.info("sync_events_paused", code="flush_budget")
+                return
             if not self._apply_event_answer(batch, answer):
                 return
         if self._outbox.count() == 0:
