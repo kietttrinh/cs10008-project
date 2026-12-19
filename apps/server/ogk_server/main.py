@@ -45,11 +45,11 @@ from ogk_server.infra.clock import SystemClock
 from ogk_server.infra.db import SCHEMA_REVISION, Database
 from ogk_server.infra.field_cipher import PlainFieldCipher
 from ogk_server.infra.logging_setup import configure_logging
-from ogk_server.infra.nudger import NoPolicyNudge
+from ogk_server.infra.nudger import HubPolicyNudger
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.rate_limit import TokenBucketLimiter
 from ogk_server.infra.uow import SqlUnitOfWork
-from ogk_server.infra.ws_hub import InMemoryCommandHub
+from ogk_server.infra.ws_hub import CLOSE_GOING_AWAY, InMemoryCommandHub
 from ogk_server.settings import DEFAULT_MAX_BODY_BYTES, Settings, load_server_keys
 from ogk_server.web.routes import pages as web_pages
 from ogk_server.web.routes import router as web_router
@@ -129,11 +129,23 @@ def _lifespan(settings: Settings | None, clock: Clock | None) -> Lifespan:
             if renewal is not None:
                 renewal.cancel()
                 await asyncio.gather(renewal, return_exceptions=True)
+            await _stop_sockets(app)
             if getattr(app.state, "db", None) is not None:
                 await app.state.db.dispose()
             structlog.configure(**previous)  # the process-wide config is the app's only while it runs
 
     return lifespan
+
+
+async def _stop_sockets(app: FastAPI) -> None:
+    """Graceful shutdown: drop the nudges still waiting and close every agent socket with ``1001``."""
+    nudger = getattr(app.state, "policy_nudger", None)
+    if isinstance(nudger, HubPolicyNudger):
+        await nudger.aclose()
+    hub = getattr(app.state, "command_hub", None)
+    if hub is not None:
+        hub.close_all(CLOSE_GOING_AWAY)
+        await asyncio.sleep(0)  # let the sender tasks start their close
 
 
 def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
@@ -158,7 +170,7 @@ def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
     state.command_signer = CommandSigner(state.policy_signer, state.field_cipher)  # same key and kid as policies
     state.command_hub = InMemoryCommandHub()  # one process: the agents' WebSockets (--workers 1, 02 §2)
     state.command_pusher = state.command_hub
-    state.policy_nudger = NoPolicyNudge()  # T-044 puts the WebSocket hub here
+    state.policy_nudger = HubPolicyNudger(state.command_hub, state.command_signer, clock)
     state.trusted_proxies = settings.trusted_proxies
     state.max_body_bytes = settings.max_body_bytes
     state.enroll_limiter = TokenBucketLimiter(capacity=ENROLL_PER_MINUTE, period_sec=60, clock=clock)

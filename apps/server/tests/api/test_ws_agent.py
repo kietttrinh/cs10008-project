@@ -16,9 +16,12 @@ import pytest
 import uvicorn
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from ogk_core.crypto.signing import verify
+from ogk_core.domain.schedule import Schedule
 from ogk_core.protocol.messages import CommandBody, SignedEnvelope
 from ogk_server.application.ports import Actor
+from ogk_server.infra.models import Command
 from ogk_server.infra.uow import SqlUnitOfWork
+from sqlalchemy import func, select
 from structlog.testing import capture_logs
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
@@ -99,7 +102,8 @@ async def test_f4_2_ws_rejects_bad_token_before_accept(
     revoked = await seed(device_status="revoked")
     expired = _auth(app, family.device_id)
     clock.advance(timedelta(hours=1))  # the 15-minute token is now past its expiry
-    forged = {"Authorization": "Bearer " + _auth(app, family.device_id)["Authorization"][7:-4] + "AAAA"}
+    head, payload, _ = _auth(app, family.device_id)["Authorization"].removeprefix("Bearer ").split(".")
+    forged = {"Authorization": f"Bearer {head}.{payload}.{base64.urlsafe_b64encode(bytes(64)).rstrip(b'=').decode()}"}
     token_text = expired["Authorization"].removeprefix("Bearer ")
     with capture_logs() as logs:
         for headers in (
@@ -184,3 +188,59 @@ async def test_f4_2_ws_oversized_frame_refused(app: FastAPI, base_url: str, fami
     ws = await _open(base_url, app, family.device_id)
     await ws.send("x" * 20_000)  # above ws_max_size (16 KiB)
     assert await _closed_with(ws) == 1009
+
+
+# ---- the refresh_policy nudge -------------------------------------------------------------------
+def _policy_body(base_version: int) -> dict[str, Any]:
+    night = Schedule.night_lock().to_b64()
+    return {
+        "base_version": base_version,
+        "quota_min": {"weekday": 90, "weekend": 150},
+        "schedule": {"weekday": night, "weekend": night},
+    }
+
+
+async def _publish(call: Call, login: ParentLogin, family: Family, base_version: int) -> httpx.Response:
+    return await call(
+        "PUT", f"/api/v1/children/{family.child_id}/policy", json=_policy_body(base_version),
+        headers=login.headers(), peer=PARENT_IP,
+    )  # fmt: skip
+
+
+async def test_f4_2_nudge_on_publish(
+    app: FastAPI, base_url: str, call: Call, family: Family, login: ParentLogin, db: Database
+) -> None:
+    """The first save after connecting reaches the PC as a signed refresh_policy; the parent's 200 does not wait."""
+    ws = await _open(base_url, app, family.device_id)
+    response = await _publish(call, login, family, 0)
+    assert (response.status_code, response.json()["changed"]) == (200, True)
+    envelope = SignedEnvelope.model_validate_json(await asyncio.wait_for(ws.recv(), 3))
+    pinned = {app.state.policy_kid: Ed25519PublicKey.from_public_bytes(base64.b64decode(app.state.server_pubkey))}
+    body = CommandBody.model_validate(verify(pinned, envelope))
+    assert (body.kind, body.device_id, body.child_id, body.actor_display) == (
+        "refresh_policy", str(family.device_id), str(family.child_id), None,
+    )  # fmt: skip
+    await ws.close()
+
+
+async def test_f4_2_nudge_is_ephemeral(
+    app: FastAPI, base_url: str, call: Call, family: Family, login: ParentLogin, db: Database
+) -> None:
+    """Nothing is stored for a nudge, the heartbeat does not carry it, and its ack is still answered 204."""
+    ws = await _open(base_url, app, family.device_id)
+    assert (await _publish(call, login, family, 0)).status_code == 200
+    envelope = SignedEnvelope.model_validate_json(await asyncio.wait_for(ws.recv(), 3))
+    async with db.sessions() as session:
+        assert await session.scalar(select(func.count()).select_from(Command)) == 0
+    beat = {
+        "device_id": str(family.device_id), "agent_version": "0.3.1", "policy_version": 0, "state": "ACTIVE",
+        "used_today_sec": 0, "budget_used": {}, "outbox_len": 0, "mono_uptime_sec": 60, "wall_clock_skew_sec": 0,
+        "flags": [],
+    }  # fmt: skip
+    headers = _auth(app, family.device_id)
+    assert (await call("POST", "/api/v1/heartbeat", json=beat, headers=headers)).json()["pending_commands"] == []
+    ack = await call(
+        "POST", f"/api/v1/commands/{envelope.body['cmd_id']}/ack", json={"result": "done", "code": ""}, headers=headers
+    )
+    assert ack.status_code == 204
+    await ws.close()
