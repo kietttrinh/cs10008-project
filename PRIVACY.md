@@ -18,6 +18,7 @@
 | `duration_sec` | `1260` | Tính tổng thời gian; với `domain_query` là *ước lượng số giây có hoạt động trong giờ đó* (số phút có truy vấn × 60) | 90 ngày | Phụ huynh; trẻ |
 | `policy_id` | UUID | Biết sự kiện xảy ra dưới luật nào (giải thích "vì sao bị chặn" — NT4) | 90 ngày | Phụ huynh; trẻ |
 | `eid` *(metadata vận chuyển)* | UUIDv7 | Khóa chống trùng khi đồng bộ lại sau mất mạng; **không chứa thông tin cá nhân** | Cùng sự kiện | Không hiển thị |
+| Tổng hợp theo ngày (bảng `daily_rollup`: `child_id`, `day`, `type`, `subject`, `total_sec`, `count`) | Suy ra từ `usage_event` cứ 5 phút một lần (cùng `child_id`, `type`, `subject`, cộng thêm tổng giây và số lần; `day` là ngày theo múi giờ của luật) để bảng điều khiển hiện báo cáo ngày/tuần, top 10 dưới 1 giây dù có 90 ngày dữ liệu. **Không có trường mới nào được thu thập**, chỉ là số liệu cộng lại từ các trường ở trên | 90 ngày, cùng thời hạn với sự kiện (job xóa: T-046, chưa viết) | Phụ huynh của trẻ; trẻ |
 
 ## 2. Tài khoản và thiết bị
 
