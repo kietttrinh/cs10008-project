@@ -15,7 +15,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from ogk_server.application.catalog import Nt6List, Verdict, normalise_suffix
-from ogk_server.application.policy_changes import JsonObject, RuleRejected
+from ogk_server.application.policy_changes import JsonObject, PolicyChange, RuleRejected
+from ogk_server.application.presets import PresetCatalog
 from ogk_server.application.rule_audit import app_key, domain_key
 
 
@@ -123,3 +124,61 @@ def _put(rules: list[JsonObject], rule: JsonObject, same_key: Callable[[JsonObje
     if not placed:
         out.append(rule)
     return out
+
+
+@dataclass(frozen=True)
+class Chain:
+    """Several changes applied in order (``CreateChild``: no restriction first, then the preset)."""
+
+    changes: tuple[PolicyChange, ...]
+
+    def apply(self, body: JsonObject) -> JsonObject:
+        for change in self.changes:
+            body = change.apply(body)
+        return body
+
+
+@dataclass(frozen=True)
+class ApplyPreset:
+    """An age preset: the six category verdicts and budgets, then the catalog's rules the body lacks.
+
+    The parent wins (spec T-032 Q2): a rule already in the body, by suffix or by file name, is never
+    overwritten, so applying twice changes nothing the second time. A catalog row that would block or
+    limit a domain on the NT6 allowlist is skipped.
+    """
+
+    preset: str
+    source: PresetCatalog
+
+    def apply(self, body: JsonObject) -> JsonObject:
+        out = copy.deepcopy(body)
+        for category, (verdict, budget_min) in self.source.presets[self.preset].items():
+            out = SetCategoryRule(category, verdict, budget_min).apply(out)
+        added_domains, added_apps, _ = self._missing(out)
+        out["domains"] += added_domains
+        out["apps"] += added_apps
+        return out
+
+    def audit_summary(self, base: JsonObject) -> JsonObject:
+        """The one ``policy.preset_applied`` row: counts only, never the hundreds of rules."""
+        domains, apps, skipped = self._missing(base)  # the categories do not change which rules are missing
+        return {"preset": self.preset, "domains_added": len(domains), "apps_added": len(apps), "skipped_nt6": skipped}
+
+    def _missing(self, body: JsonObject) -> tuple[list[JsonObject], list[JsonObject], int]:
+        have_domains = {domain_key(rule) for rule in body["domains"]}
+        have_apps = {app_key(rule) for rule in body["apps"]}
+        domains: list[JsonObject] = []
+        apps: list[JsonObject] = []
+        skipped = 0
+        for entry in self.source.catalog.domains:
+            if entry.key in have_domains:
+                continue
+            if entry.verdict != "allow" and self.source.nt6.protects(entry.key):
+                skipped += 1
+                continue
+            domains.append({"suffix": entry.key, "category": entry.category, "verdict": entry.verdict})
+        for entry in self.source.catalog.apps:
+            rule = {"sha256": None, "name": entry.key, "category": entry.category, "verdict": entry.verdict}
+            if app_key(rule) not in have_apps:
+                apps.append(rule)
+        return domains, apps, skipped

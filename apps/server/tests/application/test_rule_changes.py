@@ -11,10 +11,13 @@ from typing import Any
 
 import pytest
 from ogk_core.protocol.messages import PolicyBody
-from ogk_server.application.catalog import Nt6List
+from ogk_server.application.catalog import Catalog, CatalogEntry, Nt6List
 from ogk_server.application.policy_changes import RuleRejected, is_noop
 from ogk_server.application.policy_edit import default_policy_body
+from ogk_server.application.presets import PresetCatalog
 from ogk_server.application.rule_changes import (
+    ApplyPreset,
+    Chain,
     RemoveAppRule,
     RemoveDomainRule,
     SetAppRule,
@@ -127,3 +130,71 @@ def test_f2_1_remove_app_rule_by_hash_or_by_name_touches_only_that_one() -> None
     assert [r["sha256"] for r in RemoveAppRule(HASH, "game.exe").apply(base)["apps"]] == [None]
     assert [r["sha256"] for r in RemoveAppRule(None, "GAME.exe").apply(base)["apps"]] == [HASH]
     assert is_noop(RemoveAppRule("c" * 64, "game.exe"), base)
+
+
+CATALOG = Catalog(
+    (
+        CatalogEntry("wiki.example", "domain", "education", "allow"),
+        CatalogEntry("chat.example", "domain", "social", "limit"),
+        CatalogEntry("moet.gov.vn", "domain", "education", "limit"),  # NT6 + limit: skipped
+        CatalogEntry("portal.moet.gov.vn", "domain", "education", "allow"),  # NT6 but allow: kept
+        CatalogEntry("game.exe", "app", "games", "limit"),
+    )
+)
+PRESET = PresetCatalog(CATALOG, NT6)
+
+
+def test_f2_4_apply_preset_sets_categories_budgets_and_the_missing_catalog_rules() -> None:
+    base = _base(
+        budgets=[{"category": "adult", "minutes": 5}, {"category": "custom_cat", "minutes": 7}],
+        category_verdicts={"custom_cat": "limit", "uncategorized": "allow"},
+    )
+    out = ApplyPreset("6-11", PRESET).apply(base)
+    assert out["category_verdicts"] == {
+        "custom_cat": "limit",  # outside the six: kept
+        "education": "allow",
+        "entertainment": "limit",
+        "games": "limit",
+        "social": "block",
+        "adult": "block",
+        "uncategorized": "allow",
+    }
+    budgets = {b["category"]: b["minutes"] for b in out["budgets"]}
+    assert budgets == {"custom_cat": 7, "entertainment": 60, "games": 45}  # adult has no budget in the preset
+    assert [r["suffix"] for r in out["domains"]] == ["wiki.example", "chat.example", "portal.moet.gov.vn"]
+    assert out["apps"] == [{"sha256": None, "name": "game.exe", "category": "games", "verdict": "limit"}]
+    assert out["quota_min"] == base["quota_min"] and out["safesearch"] == base["safesearch"]
+
+
+def test_f2_4_apply_preset_never_overwrites_a_parent_rule_and_is_idempotent() -> None:
+    mine = {"suffix": "chat.example", "category": "social", "verdict": "allow"}
+    base = _base(
+        domains=[mine],
+        apps=[{"sha256": None, "name": "GAME.exe", "category": "games", "verdict": "block"}],
+    )
+    out = ApplyPreset("6-11", PRESET).apply(base)
+    assert mine in out["domains"] and sum(r["suffix"] == "chat.example" for r in out["domains"]) == 1
+    assert [r["verdict"] for r in out["apps"]] == ["block"]  # the parent's name rule stays
+    assert is_noop(ApplyPreset("6-11", PRESET), out)  # applying again changes nothing
+
+
+def test_f2_4_apply_preset_does_not_mutate_its_input_and_the_result_is_a_valid_policy() -> None:
+    base = _base()
+    snapshot = copy.deepcopy(base)
+    out = ApplyPreset("6-11", PRESET).apply(base)
+    assert base == snapshot
+    PolicyBody.model_validate(out, strict=True)
+
+
+def test_f2_4_preset_summary_counts_added_and_skipped_rules() -> None:
+    assert ApplyPreset("6-11", PRESET).audit_summary(_base()) == {
+        "preset": "6-11",
+        "domains_added": 3,
+        "apps_added": 1,
+        "skipped_nt6": 1,
+    }
+
+
+def test_f4_1_chain_applies_in_order() -> None:
+    out = Chain((SetSafeSearch("off"), SetCategoryRule("social", "block", None))).apply(_base())
+    assert out["safesearch"] == "off" and out["category_verdicts"]["social"] == "block"
