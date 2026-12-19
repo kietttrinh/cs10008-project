@@ -6,7 +6,7 @@ server can never sign something an agent would reject. T-020 edits only the quot
 7×48 grids; everything else in the latest body (time zone, budgets, apps, domains, verdicts,
 SafeSearch) is carried over unchanged.
 
-Owner: SV-Server · Task: T-020
+Owner: SV-Server · Task: T-020, T-032
 """
 
 from __future__ import annotations
@@ -16,10 +16,11 @@ import copy
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
 
 from ogk_core.domain.schedule import Schedule
 from ogk_core.protocol.messages import PolicyBody
+
+from ogk_server.application.policy_changes import JsonObject, PolicyChange
 
 POLICY_QUOTA_UPDATED = "policy.quota_updated"  # the T-075 RuleChangeCode, so parent and child logs agree
 POLICY_SCHEDULE_UPDATED = "policy.schedule_updated"
@@ -33,7 +34,6 @@ _PLACEHOLDER_EXPIRY = "1970-01-08T00:00:00Z"
 _ROW_BYTES = 6  # one day = 48 half-hour cells = 6 bytes
 _WEEKDAY_ROWS = 5  # Mon-Fri read the ``weekday`` grid; Sat-Sun read the ``weekend`` grid (Policy.schedule_for)
 
-JsonObject = dict[str, Any]
 AuditChange = tuple[str, JsonObject | None, JsonObject]  # (action, old, new)
 
 
@@ -45,6 +45,19 @@ class PolicyEdit:
     quota_weekend: int
     schedule_weekday: Schedule
     schedule_weekend: Schedule
+
+    def apply(self, body: JsonObject) -> JsonObject:
+        """``body`` with the quotas and both grids replaced; every other field carried over."""
+        out = copy.deepcopy(body)
+        out["quota_min"] = {"weekday": self.quota_weekday, "weekend": self.quota_weekend}
+        out["schedule"] = {"weekday": self.schedule_weekday.to_b64(), "weekend": self.schedule_weekend.to_b64()}
+        return out
+
+    def same_as(self, body: JsonObject) -> bool:
+        """True if this edit changes neither the quotas nor an effective schedule row of ``body``."""
+        return body["quota_min"] == {"weekday": self.quota_weekday, "weekend": self.quota_weekend} and _effective(
+            body["schedule"]
+        ) == effective_rows(self.schedule_weekday.to_b64(), self.schedule_weekend.to_b64())
 
 
 def _rfc3339(at: datetime) -> str:
@@ -94,35 +107,26 @@ def _effective(schedule: JsonObject) -> tuple[bytes, ...]:
     return effective_rows(schedule["weekday"], schedule["weekend"])
 
 
-def same_settings(body: JsonObject, edit: PolicyEdit) -> bool:
-    """True if ``edit`` would change neither the quotas nor an effective schedule row of ``body`` (a no-op publish)."""
-    return body["quota_min"] == {"weekday": edit.quota_weekday, "weekend": edit.quota_weekend} and _effective(
-        body["schedule"]
-    ) == effective_rows(edit.schedule_weekday.to_b64(), edit.schedule_weekend.to_b64())
-
-
 def next_body(
     base: JsonObject,
-    edit: PolicyEdit,
+    change: PolicyChange,
     *,
     policy_id: uuid.UUID,
     version: int,
     issued_at: datetime,
     display: str,
 ) -> JsonObject:
-    """``base`` with the edited fields replaced and the new identity, version and author stamped.
+    """``change`` applied to ``base`` and the new identity, version and author stamped.
 
     ``base`` is never changed. Raises pydantic's ``ValidationError`` if the result is not a valid
     strict ``PolicyBody`` (for example a blank ``display``): nothing invalid is ever signed.
     """
-    body = copy.deepcopy(base)
+    body = change.apply(base)
     stamp = _rfc3339(issued_at)
     body["policy_id"] = str(policy_id)
     body["version"] = version
     body["issued_at"] = stamp
     body["expires_at"] = _rfc3339(issued_at + POLICY_LIFETIME)
-    body["quota_min"] = {"weekday": edit.quota_weekday, "weekend": edit.quota_weekend}
-    body["schedule"] = {"weekday": edit.schedule_weekday.to_b64(), "weekend": edit.schedule_weekend.to_b64()}
     body["set_by"] = {"display": display, "at": stamp}
     return PolicyBody.model_validate(body, strict=True).model_dump(mode="json")
 

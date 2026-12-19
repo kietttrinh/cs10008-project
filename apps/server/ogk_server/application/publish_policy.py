@@ -19,7 +19,8 @@ import structlog
 from ogk_core.domain.clock import Clock
 
 from ogk_server.application.policy_builder import PolicyBuilder
-from ogk_server.application.policy_edit import PolicyEdit, audit_changes, same_settings
+from ogk_server.application.policy_changes import is_noop
+from ogk_server.application.policy_edit import PolicyEdit, audit_changes
 from ogk_server.application.ports import Actor, NotFound, PolicyNudger, PolicySigner, UnitOfWork, VersionTaken
 
 log = structlog.get_logger(__name__)
@@ -81,7 +82,7 @@ class PublishPolicy:
             child = await uow.children.get_owned(child_id, actor)
             latest = await uow.policies.latest(child_id, actor)
             current = 0 if latest is None else latest.version
-            unchanged = latest is not None and same_settings(latest.body, edit)
+            unchanged = latest is not None and is_noop(edit, latest.body)
             if base_version > current or (base_version < current and not unchanged):
                 raise PolicyConflict(current)
             if unchanged:
