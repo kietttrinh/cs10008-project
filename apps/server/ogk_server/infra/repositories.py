@@ -22,9 +22,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ogk_server.application.ports import (
     Actor,
+    ChildProfile,
     ChildRecord,
     DeviceHealth,
     DeviceRecord,
+    DeviceRow,
     DeviceSummary,
     EnrollCodeRecord,
     EventRow,
@@ -33,9 +35,20 @@ from ogk_server.application.ports import (
     PolicyRecord,
     RefreshTokenRecord,
     RenewablePolicy,
+    RequestRecord,
+    UsageTotal,
     VersionTaken,
 )
-from ogk_server.infra.models import Child, DailyRollup, Device, EnrollCode, Policy, RefreshToken, UsageEvent
+from ogk_server.infra.models import (
+    Child,
+    ChildRequest,
+    DailyRollup,
+    Device,
+    EnrollCode,
+    Policy,
+    RefreshToken,
+    UsageEvent,
+)
 
 
 class SqlChildRepo:
@@ -345,6 +358,64 @@ class SqlRollupRepo:
             await self._s.execute(insert(DailyRollup), rows)
 
 
+class SqlReportRepo:
+    """Read side of the parent report. Every method first proves the actor may see the child (404 otherwise)."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._s = session
+
+    async def totals(
+        self, child_id: uuid.UUID, first: date, last: date, types: frozenset[str], actor: Actor
+    ) -> list[UsageTotal]:
+        """Range scan of the primary key ``(child_id, day, type, subject)``: small, whatever the history."""
+        await self._owned(child_id, actor)
+        stmt = select(
+            DailyRollup.day, DailyRollup.type, DailyRollup.subject, DailyRollup.total_sec, DailyRollup.count
+        ).where(
+            DailyRollup.child_id == child_id,
+            DailyRollup.day >= first,
+            DailyRollup.day <= last,
+            DailyRollup.type.in_(sorted(types)),
+        )
+        return [UsageTotal(r.day, r.type, r.subject, r.total_sec, r.count) for r in await self._s.execute(stmt)]
+
+    async def pending_requests(self, child_id: uuid.UUID, limit: int, actor: Actor) -> list[RequestRecord]:
+        await self._owned(child_id, actor)
+        stmt = (
+            select(ChildRequest)
+            .where(ChildRequest.child_id == child_id, ChildRequest.status == "pending")
+            .order_by(ChildRequest.created_at, ChildRequest.eid)
+            .limit(limit)
+        )
+        rows = await self._s.scalars(stmt)
+        return [RequestRecord(r.eid, r.kind, r.subject, r.minutes, r.reason, r.status, r.created_at) for r in rows]
+
+    async def devices(self, child_id: uuid.UUID, actor: Actor) -> list[DeviceRow]:
+        await self._owned(child_id, actor)
+        stmt = (
+            select(Device.id, Device.hostname_enc, Device.last_seen, Device.last_policy_version, Device.last_flags)
+            .where(Device.child_id == child_id, Device.status == "active")
+            .order_by(Device.id)
+        )
+        return [
+            DeviceRow(r.id, r.hostname_enc, r.last_seen, r.last_policy_version, tuple(r.last_flags or ()))
+            for r in await self._s.execute(stmt)
+        ]
+
+    async def profile(self, child_id: uuid.UUID, actor: Actor) -> ChildProfile:
+        stmt = select(Child.display_name_enc).where(Child.id == child_id)
+        stmt = _owned_child(stmt, actor)
+        name = (await self._s.execute(stmt)).scalar_one_or_none()
+        if name is None:
+            raise NotFound
+        return ChildProfile(name)
+
+    async def _owned(self, child_id: uuid.UUID, actor: Actor) -> None:
+        stmt = _owned_child(select(Child.id).where(Child.id == child_id), actor)
+        if (await self._s.execute(stmt)).first() is None:
+            raise NotFound  # not yours and does not exist look the same (404)
+
+
 def _scoped[T](stmt: Select[T], child_id: uuid.UUID, actor: Actor) -> Select[T]:
     """Policies of ``child_id`` that ``actor`` may see; a child out of scope simply has none."""
     stmt = stmt.where(Policy.child_id == child_id)
@@ -365,3 +436,12 @@ def _system_only(actor: Actor) -> None:
     """The rollup reads every family's events: no request path may call it (like ``PolicyRepo.expiring``)."""
     if actor.role != "system":
         raise NotFound
+
+
+def _owned_child[T](stmt: Select[T], actor: Actor) -> Select[T]:
+    """Restrict a query on ``child`` to what ``actor`` may see (parent: own children; child-view: itself)."""
+    if actor.role == "parent":
+        return stmt.where(Child.parent_id == actor.id)
+    if actor.role == "child-view":
+        return stmt.where(Child.id == actor.child_id)
+    raise NotFound  # system and any other role read no child's report (no admin bypass, T-050)
