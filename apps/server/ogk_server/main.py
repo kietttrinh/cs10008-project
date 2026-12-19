@@ -48,7 +48,7 @@ from ogk_server.infra.nudger import NoPolicyNudge
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.rate_limit import TokenBucketLimiter
 from ogk_server.infra.uow import SqlUnitOfWork
-from ogk_server.infra.ws_hub import NoCommandPusher
+from ogk_server.infra.ws_hub import InMemoryCommandHub
 from ogk_server.settings import DEFAULT_MAX_BODY_BYTES, Settings, load_server_keys
 from ogk_server.web.routes import pages as web_pages
 from ogk_server.web.routes import router as web_router
@@ -152,7 +152,8 @@ def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
     state.policy_kid = keys.policy.kid
     state.policy_signer = Ed25519PolicySigner(keys.policy)  # the policy key only, never the token key
     state.command_signer = CommandSigner(state.policy_signer, state.field_cipher)  # same key and kid as policies
-    state.command_pusher = NoCommandPusher()  # replaced by the WebSocket hub in T-044 step 13
+    state.command_hub = InMemoryCommandHub()  # one process: the agents' WebSockets (--workers 1, 02 §2)
+    state.command_pusher = state.command_hub
     state.policy_nudger = NoPolicyNudge()  # T-044 puts the WebSocket hub here
     state.trusted_proxies = settings.trusted_proxies
     state.max_body_bytes = settings.max_body_bytes
