@@ -21,7 +21,7 @@ CATEGORIES = ("education", "entertainment", "social", "games", "adult", UNCATEGO
 TOP_N = 10
 
 
-def _zone(tz: str) -> ZoneInfo:
+def zone_of(tz: str) -> ZoneInfo:
     try:
         return ZoneInfo(tz)
     except (ZoneInfoNotFoundError, ValueError, OSError):
@@ -30,7 +30,7 @@ def _zone(tz: str) -> ZoneInfo:
 
 def local_day(at: datetime, tz: str) -> date:
     """The calendar day of the aware instant ``at`` in the time zone ``tz`` (never the server's own zone)."""
-    return at.astimezone(_zone(tz)).date()
+    return at.astimezone(zone_of(tz)).date()
 
 
 @dataclass(frozen=True)
