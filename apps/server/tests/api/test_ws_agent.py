@@ -8,12 +8,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import uuid
-from collections.abc import AsyncIterator
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 import pytest
-import uvicorn
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from ogk_core.crypto.signing import verify
 from ogk_core.domain.schedule import Schedule
@@ -38,23 +36,6 @@ if TYPE_CHECKING:
     Call = Callable[..., Awaitable[httpx.Response]]
 
 PARENT_IP = "198.51.100.60"
-
-
-@pytest.fixture
-async def base_url(app: FastAPI) -> AsyncIterator[str]:
-    """The app on 127.0.0.1 with the production WebSocket limits (spec T-044 D8)."""
-    config = uvicorn.Config(
-        app, host="127.0.0.1", port=0, log_level="warning", lifespan="off",
-        ws_ping_interval=120, ws_ping_timeout=20, ws_max_size=16384,
-    )  # fmt: skip
-    server = uvicorn.Server(config)
-    task = asyncio.create_task(server.serve())
-    while not server.started:  # noqa: ASYNC110 (uvicorn offers no event for "listening")
-        await asyncio.sleep(0.01)
-    port = server.servers[0].sockets[0].getsockname()[1]
-    yield f"ws://127.0.0.1:{port}/api/v1/ws/agent"
-    server.should_exit = True
-    await task
 
 
 def _auth(app: FastAPI, device_id: uuid.UUID) -> dict[str, str]:

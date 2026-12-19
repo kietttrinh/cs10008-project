@@ -28,6 +28,7 @@ from ogk_server.api.client_ip import client_ip
 from ogk_server.api.limits import limited_before_the_body, parent_ip_rate_limit
 from ogk_server.api.problems import RateLimited
 from ogk_server.application.children import CreateChild
+from ogk_server.application.command_status import GetCommandStatus
 from ogk_server.application.enroll import IssueEnrollCode
 from ogk_server.application.policy_builder import PolicyBuilder
 from ogk_server.application.policy_edit import PolicyEdit
@@ -35,7 +36,7 @@ from ogk_server.application.ports import Actor, UnitOfWork
 from ogk_server.application.publish_policy import PublishPolicy
 from ogk_server.application.send_command import SendCommand
 from ogk_server.auth.deps import current_parent
-from ogk_server.infra.uow import get_uow
+from ogk_server.infra.uow import get_read_uow, get_uow
 
 log = structlog.get_logger(__name__)
 
@@ -141,6 +142,19 @@ class SendCommandResponse(BaseModel):
     pushed: bool  # False: the PC is not connected now; its next heartbeat delivers the command
 
 
+class CommandStatusResponse(BaseModel):
+    """Codes only (no translated text): the dashboard maps ``status``/``result``/``code`` with ``t()``."""
+
+    cmd_id: uuid.UUID
+    kind: str
+    status: Literal["pending", "acked", "expired"]
+    result: Literal["done", "rejected"] | None
+    code: str | None
+    created_at: str
+    acked_at: str | None
+    not_after: str
+
+
 def _rfc3339(at: datetime) -> str:
     return at.strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -197,6 +211,34 @@ async def send_command(
     sent = await use_case(actor, device_id, body.child_id, body.kind, body.minutes, ip)
     log.info("command_sent", cmd_id=str(sent.cmd_id), kind=body.kind, pushed=sent.pushed)
     return SendCommandResponse(cmd_id=sent.cmd_id, not_after=_rfc3339(sent.not_after), pushed=sent.pushed)
+
+
+def get_command_status(request: Request, uow: UnitOfWork = Depends(get_read_uow)) -> GetCommandStatus:  # noqa: B008
+    return GetCommandStatus(uow, request.app.state.clock)
+
+
+@router.get("/devices/{device_id}/commands/{cmd_id}", response_model=CommandStatusResponse)
+async def command_status(
+    device_id: uuid.UUID,
+    cmd_id: uuid.UUID,
+    actor: Actor = Depends(current_parent),  # noqa: B008
+    use_case: GetCommandStatus = Depends(get_command_status),  # noqa: B008
+) -> CommandStatusResponse:
+    """200 with the command's state; 404 for a device or command that is not yours (or does not exist).
+
+    ``status`` is ``expired`` once ``not_after`` has passed without an answer. Codes only.
+    """
+    record = (await use_case(actor, device_id, cmd_id)).command
+    return CommandStatusResponse(
+        cmd_id=record.id,
+        kind=record.kind,
+        status=record.status,  # type: ignore[arg-type]
+        result=record.result,  # type: ignore[arg-type]
+        code=record.code,
+        created_at=_rfc3339(record.created_at),
+        acked_at=None if record.acked_at is None else _rfc3339(record.acked_at),
+        not_after=_rfc3339(record.not_after),
+    )
 
 
 @router.post("/children", status_code=201, response_model=CreateChildResponse)

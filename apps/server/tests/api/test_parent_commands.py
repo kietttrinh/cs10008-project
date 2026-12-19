@@ -179,3 +179,56 @@ async def test_f4_2_send_command_rate_limited_per_device(
     assert 1 <= int(response.headers["retry-after"]) <= 30
     clock.advance(timedelta(seconds=31))
     assert (await _send(call, login, family)).status_code == 202
+
+
+# ---- GET /devices/{did}/commands/{cmd_id} -----------------------------------------------------
+async def _status(call: Call, login: ParentLogin, device_id: uuid.UUID, cmd_id: str) -> httpx.Response:
+    return await call("GET", f"/api/v1/devices/{device_id}/commands/{cmd_id}", headers=login.headers(), peer=PARENT_IP)
+
+
+async def test_f4_2_command_status(
+    app: FastAPI, call: Call, family: Family, login: ParentLogin, pusher: RecordingPusher, clock: FixedClock
+) -> None:
+    sent = (await _send(call, login, family, {"child_id": str(family.child_id), "kind": "unlock"})).json()
+    body = (await _status(call, login, family.device_id, sent["cmd_id"])).json()
+    created = clock.wall().strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert body == {
+        "cmd_id": sent["cmd_id"], "kind": "unlock", "status": "pending", "result": None, "code": None,
+        "created_at": created, "acked_at": None, "not_after": sent["not_after"],
+    }  # fmt: skip
+    device_token = {"Authorization": f"Bearer {app.state.tokens.issue_access(family.device_id)}"}
+    ack = {"result": "rejected", "code": "gate_closed"}
+    assert (
+        await call("POST", f"/api/v1/commands/{sent['cmd_id']}/ack", json=ack, headers=device_token)
+    ).status_code == 204
+    done = (await _status(call, login, family.device_id, sent["cmd_id"])).json()
+    assert (done["status"], done["result"], done["code"], done["acked_at"]) == (
+        "acked",
+        "rejected",
+        "gate_closed",
+        created,
+    )
+
+
+async def test_f4_2_command_status_expired_is_computed(
+    call: Call, family: Family, login: ParentLogin, pusher: RecordingPusher, clock: FixedClock
+) -> None:
+    sent = (await _send(call, login, family)).json()
+    clock.advance(timedelta(minutes=5))
+    assert (await _status(call, login, family.device_id, sent["cmd_id"])).json()["status"] == "expired"
+
+
+async def test_f4_2_command_status_other_parent_404(
+    call: Call, family: Family, login: ParentLogin, seed: Seed, open_session: OpenSession, pusher: RecordingPusher
+) -> None:
+    sent = (await _send(call, login, family)).json()
+    other = await seed()
+    other_login = await open_session(other.parent_id)
+    _assert_problem(await _status(call, other_login, family.device_id, sent["cmd_id"]), 404, "not_found")
+    _assert_problem(
+        await _status(call, other_login, other.device_id, sent["cmd_id"]), 404, "not_found"
+    )  # right owner, wrong device
+    _assert_problem(await _status(call, login, family.device_id, str(uuid.uuid4())), 404, "not_found")
+    assert (
+        await call("GET", f"/api/v1/devices/{family.device_id}/commands/{sent['cmd_id']}", peer=PARENT_IP)
+    ).status_code == 401
