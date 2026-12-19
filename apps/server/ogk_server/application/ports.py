@@ -17,7 +17,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from types import TracebackType
 from typing import Any, Literal, Protocol, Self
 
@@ -312,6 +312,14 @@ class EventRepo(Protocol):
         never both report the same ``eid`` as new.
         """
         ...
+
+
+class EventQuota(Protocol):
+    """Accepted usage events per device per server day (``infra.event_quota.DailyEventQuota``, T-040)."""
+
+    def exhausted(self, device_id: uuid.UUID, day: date) -> bool: ...
+
+    def add(self, device_id: uuid.UUID, day: date, accepted: int) -> None: ...
 
 
 class AuditRepo(Protocol):
