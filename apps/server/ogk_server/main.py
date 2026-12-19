@@ -9,7 +9,7 @@ schema revision this code expects (02 §9).
 Run: ``uv run uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000`` with the ``OGK_*``
 variables set (see ``settings.py``) and the schema migrated by Alembic.
 
-Owner: SV-Server · Task: T-001, T-011, T-012, T-020, T-050
+Owner: SV-Server · Task: T-001, T-011, T-012, T-020, T-041, T-050
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ from ogk_server.api.v1.parent import router as parent_router
 from ogk_server.application.login import new_unknown_account_throttle
 from ogk_server.application.profiles import SingleChildBindings
 from ogk_server.application.renew_policies import RenewPolicies
+from ogk_server.application.rollup import RollUpUsage
 from ogk_server.auth.device_cache import DeviceStatusCache
 from ogk_server.auth.device_tokens import DeviceTokenService
 from ogk_server.auth.email_lookup import EmailHasher
@@ -51,6 +52,7 @@ from ogk_server.settings import DEFAULT_MAX_BODY_BYTES, Settings, load_server_ke
 from ogk_server.web.routes import pages as web_pages
 from ogk_server.web.routes import router as web_router
 from ogk_server.workers.policy_renewal import PolicyRenewalWorker
+from ogk_server.workers.rollup import RollupWorker
 
 ENROLL_PER_MINUTE = 5  # 04 §5.2
 REFRESH_PER_MINUTE = 60  # spec T-011 §8: room for ~40 PCs behind one NAT refreshing at once
@@ -110,15 +112,15 @@ def _lifespan(settings: Settings | None, clock: Clock | None) -> Lifespan:
         current = settings if settings is not None else Settings()
         previous = structlog.get_config()
         configure_logging(current.log_level)  # JSON, allowlisted keys, INFO by default
-        renewal: asyncio.Task[None] | None = None
+        workers: list[asyncio.Task[None]] = []
         try:
             _wire(app, current, clock if clock is not None else SystemClock())
-            renewal = _start_renewal(app, current)
+            workers = [t for t in (_start_renewal(app, current), _start_rollup(app, current)) if t is not None]
             yield
         finally:
-            if renewal is not None:
-                renewal.cancel()
-                await asyncio.gather(renewal, return_exceptions=True)
+            for worker in workers:
+                worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
             if getattr(app.state, "db", None) is not None:
                 await app.state.db.dispose()
             structlog.configure(**previous)  # the process-wide config is the app's only while it runs
@@ -170,6 +172,16 @@ def _start_renewal(app: FastAPI, settings: Settings) -> asyncio.Task[None] | Non
         SqlUnitOfWork(state.db.sessions, state.clock), state.policy_signer, state.policy_nudger, state.clock
     )
     return asyncio.create_task(PolicyRenewalWorker(renew, settings.policy_renewal_sec).run())
+
+
+def _start_rollup(app: FastAPI, settings: Settings) -> asyncio.Task[None] | None:
+    """The daily rollup for the parent report (F3.2); ``OGK_ROLLUP_SEC=0`` turns it off."""
+    if settings.rollup_sec == 0:
+        return None
+    state = app.state
+    reads = SqlUnitOfWork(state.db.read_sessions, state.clock, read_only=True)  # reads never queue for the write lock
+    roll_up = RollUpUsage(SqlUnitOfWork(state.db.sessions, state.clock), state.clock, reads)
+    return asyncio.create_task(RollupWorker(roll_up, settings.rollup_sec).run())
 
 
 async def _readiness(request: Request) -> dict[str, str] | JSONResponse:

@@ -67,3 +67,9 @@ def test_healthz_and_demo_route():
     c = TestClient(app)
     assert c.get("/healthz").json() == {"status": "ok"}
     assert c.get("/web/demo/child-today").json()["name"] == "An"
+
+
+def test_f3_2_new_data_flags_default_to_true_so_fixtures_still_load():
+    """T-041 contract change: the flags have defaults, the fixtures need no edit."""
+    today, week = load_child_today(), load_week()
+    assert (today.has_app_data, today.has_web_data, week.has_app_data) == (True, True, True)
