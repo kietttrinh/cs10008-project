@@ -212,3 +212,58 @@ async def test_f3_2_rollup_uses_the_system_actor(
     monkeypatch.setattr(SqlRollupRepo, "children_with_events", spy)
     await roll_up(2)
     assert seen == [Actor.system()]
+
+
+async def test_f3_2_rollup_clamps_absurd_totals(db: Database, seed: Seed, roll_up: RollUpUsage) -> None:
+    """25 000 events of 86 400 s would overflow a 32-bit column and roll back the child's report for good."""
+    family = await seed()
+    async with db.sessions() as session, session.begin():
+        session.add_all(
+            UsageEvent(
+                eid=uuid.uuid4(),
+                ts=NOW,
+                device_id=family.device_id,
+                child_id=family.child_id,
+                type="app_stop",
+                subject="a.exe",
+                duration_sec=86_400,
+                policy_id=uuid.uuid4(),
+            )
+            for _ in range(25_000)
+        )
+    assert await roll_up(2) == RollupReport(children=1, failed=0)
+    assert await _rows(db, family.child_id) == {(date(2026, 12, 19), "app_stop", "a.exe"): (2**31 - 1, 25_000)}
+
+
+async def test_f3_2_rollup_reads_with_the_read_unit_of_work(
+    db: Database, seed: Seed, now_clock: FixedClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Reads and grouping happen outside the write transaction; the write unit of work only replaces."""
+    family = await seed()
+    await _event(db, family, NOW)
+    writes, reads = SqlUnitOfWork(db.sessions, now_clock), SqlUnitOfWork(db.read_sessions, now_clock, read_only=True)
+    used: list[str] = []
+    for name in ("children_with_events", "policy_tz", "events", "replace"):
+        original = getattr(SqlRollupRepo, name)
+
+        async def spy(self: SqlRollupRepo, *args: object, _o: object = original, _n: str = name) -> object:
+            used.append(_n)
+            return await _o(self, *args)  # type: ignore[operator]
+
+        monkeypatch.setattr(SqlRollupRepo, name, spy)
+    await RollUpUsage(writes, now_clock, reads)(2)
+    assert used == ["children_with_events", "policy_tz", "events", "replace"]
+    assert len(await _rows(db, family.child_id)) == 1
+
+
+async def test_f3_2_rollup_does_not_hold_the_write_lock_while_reading(
+    db: Database, seed: Seed, now_clock: FixedClock, hold_write_lock: object
+) -> None:
+    """With a writer in a transaction, the read phase still runs; only the final replace needs the lock."""
+    family = await seed()
+    await _event(db, family, NOW)
+    reads = SqlUnitOfWork(db.read_sessions, now_clock, read_only=True)
+    async with reads as u:  # a read session is not blocked by an open write transaction (WAL)
+        async with hold_write_lock():  # type: ignore[operator]
+            found = await u.rollups.children_with_events(NOW - timedelta(days=3), Actor.system())
+    assert found == [family.child_id]

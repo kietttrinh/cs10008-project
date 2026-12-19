@@ -9,17 +9,20 @@ Owner: SV-Server · Task: T-041
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 import structlog
 from ogk_core.domain.clock import Clock
+from ogk_core.protocol.messages import INT32_MAX
 
 from ogk_server.application.policy_edit import DEFAULT_TZ
-from ogk_server.application.ports import Actor, UnitOfWork
+from ogk_server.application.ports import Actor, EventRow, UnitOfWork
 from ogk_server.application.reports import local_day, zone_of
 
 log = structlog.get_logger(__name__)
@@ -38,16 +41,36 @@ def day_start(day: date, zone: ZoneInfo) -> datetime:
     return datetime.combine(day, time(), tzinfo=zone)
 
 
+PAUSE_SEC = 0.02  # between children: lets heartbeats and uploads take SQLite's write lock (spec T-041 §8.2)
+
+
+def group_events(rows: Sequence[EventRow], tz: str) -> Totals:
+    """Sum seconds and count events per ``(local day, type, subject)``; clamped to the 32-bit columns.
+
+    Pure CPU work: the use case runs it in a thread so a big window never stalls the event loop.
+    """
+    totals: defaultdict[tuple[date, str, str], tuple[int, int]] = defaultdict(lambda: (0, 0))
+    for row in rows:
+        key = (local_day(row.ts, tz), row.type, row.subject)
+        sec, count = totals[key]
+        totals[key] = (min(sec + row.duration_sec, INT32_MAX), min(count + 1, INT32_MAX))
+    return dict(totals)
+
+
 class RollUpUsage:
-    def __init__(self, uow: UnitOfWork, clock: Clock) -> None:
+    """``read_uow`` (optional, a read-only unit of work) serves the reads, so only the short
+    DELETE + INSERT of a child holds the write lock; without it ``uow`` does both."""
+
+    def __init__(self, uow: UnitOfWork, clock: Clock, read_uow: UnitOfWork | None = None) -> None:
         self._uow = uow
+        self._read = read_uow if read_uow is not None else uow
         self._clock = clock
 
     async def __call__(self, days: int) -> RollupReport:
         """Recompute the last ``days`` local days of every child that has events in that time."""
         now = self._clock.wall()
         since = now - timedelta(days=days + 1)  # +1 day: covers any time zone offset
-        async with self._uow as u:
+        async with self._read as u:
             children = await u.rollups.children_with_events(since, Actor.system())
         failed = 0
         for child_id in children:
@@ -56,21 +79,20 @@ class RollUpUsage:
             except Exception:  # not CancelledError; one family's problem must not stop the others
                 log.error("rollup_child_failed", child_id=str(child_id))
                 failed += 1
+            await asyncio.sleep(PAUSE_SEC)
         return RollupReport(children=len(children), failed=failed)
 
     async def _one(self, child_id: uuid.UUID, now: datetime, days: int) -> None:
+        """Read and group outside the write lock; a late event only leaves the totals one round stale."""
         system = Actor.system()
-        async with self._uow as u:
-            tz = await u.rollups.policy_tz(child_id, system) or DEFAULT_TZ
-            zone = zone_of(tz)
+        async with self._read as r:
+            tz = await r.rollups.policy_tz(child_id, system) or DEFAULT_TZ
             last = local_day(now, tz)
             first = last - timedelta(days=days - 1)
-            start, end = day_start(first, zone), day_start(last + timedelta(days=1), zone)
-            rows = await u.rollups.events(child_id, start, end, system)
-            totals: defaultdict[tuple[date, str, str], tuple[int, int]] = defaultdict(lambda: (0, 0))
-            for row in rows:
-                key = (local_day(row.ts, tz), row.type, row.subject)
-                sec, count = totals[key]
-                totals[key] = (sec + row.duration_sec, count + 1)
+            start = day_start(first, zone_of(tz))
+            end = day_start(last + timedelta(days=1), zone_of(tz))
+            rows = await r.rollups.events(child_id, start, end, system)
+        totals = await asyncio.to_thread(group_events, rows, tz)
+        async with self._uow as u:
             await u.rollups.replace(child_id, first, last, totals, system)
             await u.commit()
