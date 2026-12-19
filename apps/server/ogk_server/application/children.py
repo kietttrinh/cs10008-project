@@ -6,7 +6,7 @@ parent's children (at most 10) → insert the child (``parent_id`` from the acto
 preset is derived from the birth year and the **server's** year, never sent by the client. The
 audit row holds no name and no year (NT2): ``{age_preset, policy_version}`` only.
 
-Owner: SV-Server · Task: T-050
+Owner: SV-Server · Task: T-050, T-032
 """
 
 from __future__ import annotations
@@ -16,12 +16,16 @@ from dataclasses import dataclass
 
 from ogk_core.domain.clock import Clock
 
-from ogk_server.application.policy_builder import PolicyBuilder
+from ogk_server.application.policy_builder import FIRST_EDIT, PolicyBuilder
+from ogk_server.application.policy_edit import default_policy_body
 from ogk_server.application.ports import Actor, FieldCipher, NotFound, UnitOfWork
+from ogk_server.application.presets import PresetCatalog
+from ogk_server.application.rule_changes import ApplyPreset, Chain
 
 MAX_CHILDREN = 10  # per parent account (spec T-050 Q6)
 MIN_AGE, MAX_AGE = 3, 17  # accepted ages, from the birth year and the server's year
 CHILD_CREATED = "child.created"
+PRESET_APPLIED = "policy.preset_applied"
 
 
 class ChildLimitReached(Exception):
@@ -51,11 +55,14 @@ def age_preset(age: int) -> str:
 
 
 class CreateChild:
-    def __init__(self, uow: UnitOfWork, builder: PolicyBuilder, cipher: FieldCipher, clock: Clock) -> None:
+    def __init__(
+        self, uow: UnitOfWork, builder: PolicyBuilder, cipher: FieldCipher, clock: Clock, presets: PresetCatalog
+    ) -> None:
         self._uow = uow
         self._builder = builder
         self._cipher = cipher
         self._clock = clock
+        self._presets = presets
 
     async def __call__(self, actor: Actor, display_name: str, birth_year: int, ip: str | None) -> CreatedChild:
         """Raises ``NotFound`` (not a parent), ``BirthYearOutOfRange``, ``ChildLimitReached``."""
@@ -69,9 +76,15 @@ class CreateChild:
             if await u.children.count_of(actor) >= MAX_CHILDREN:
                 raise ChildLimitReached
             child = await u.children.add(actor, self._cipher.encrypt(display_name), birth_year, preset)
-            policy = self._builder.first(actor, child)
+            applied = ApplyPreset(preset, self._presets) if preset in self._presets.presets else None
+            policy = self._builder.first(actor, child, FIRST_EDIT if applied is None else Chain((FIRST_EDIT, applied)))
             await u.policies.add(actor, child, policy)
             new = {"age_preset": preset, "policy_version": policy.version}
             await u.audit.append(actor, ip, CHILD_CREATED, f"child:{child.id}", None, new)
+            if applied is not None:  # one summary row: the catalog's rules are not listed one by one
+                summary = applied.audit_summary(FIRST_EDIT.apply(default_policy_body(child.id)))
+                await u.audit.append(
+                    actor, ip, PRESET_APPLIED, f"child:{child.id}", None, {**summary, "policy_version": policy.version}
+                )
             await u.commit()
         return CreatedChild(child.id, preset)
