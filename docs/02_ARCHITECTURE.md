@@ -440,9 +440,13 @@ erDiagram
     text kind
     json args
     uuid created_by FK "người gửi (NT4)"
+    text actor_display_enc "tên người gửi, mã hóa; NULL với lệnh hệ thống (T-044)"
     ts created_at
+    ts not_after "created_at + 5 phút (T-044)"
     ts acked_at
     text status
+    text result "done | rejected, NULL tới khi ack (T-044)"
+    text code "mã lý do, ví dụ gate_closed (T-044)"
   }
   AUDIT_LOG {
     int seq PK
@@ -519,14 +523,15 @@ Tiền tố `/api/v1`. Lỗi trả theo **RFC 9457 Problem Details** (`applicati
 | POST | `/heartbeat` | Agent | Trạng thái + `policy_version` → `latest_version`, `pending_commands`, `server_time`. Khi có nhiều hồ sơ được gắn, nó còn mang `active_child_id` và `policy_versions`, và phản hồi có `latest_policy_versions` (T-084, §6.1) | 200 |
 | GET | `/policy?child_id=<cid>` | Agent | Policy đã ký của một trẻ; hỗ trợ `If-None-Match`. Có `child_id` thì `ETag: "<child_id>:v<n>"`; không có thì `ETag: "v<n>"` như agent đang gửi, và hai dạng không bao giờ khớp nhau. Chỉ được bỏ `child_id` khi đúng một trẻ được gắn; nhiều trẻ được gắn mà không có `child_id` → 400 `child_id_required`. Trẻ không được gắn với máy này (hoặc chưa có policy) → 404 `no_policy`; việc kiểm tra này chạy **trước** `If-None-Match`, nên `304` không bao giờ xác nhận phiên bản của trẻ không được gắn | 200 / 304 / 400 / 404 / 422 |
 | POST | `/events:batch` | Agent | ≤ 500 sự kiện, gzip; trả danh sách `eid` đã nhận | 200 / 413 / 422 |
-| POST | `/commands/{id}/ack` | Agent | Xác nhận đã thực thi | 204 |
+| POST | `/commands/{id}/ack` | Agent | Báo kết quả: body `{result: `done` hoặc `rejected`, code: "^[a-z_]{0,32}$"}`. **Luôn 204**, kể cả id lạ, của máy khác hay đã ack (chỉ dòng của chính máy gọi mới đổi, câu trả lời đầu tiên thắng; không lộ tồn tại, T-044 D4). 30/phút mỗi máy | 204 / 422 / 429 |
 | POST | `/requests` | Agent (thay trẻ) | Xin giờ / báo chặn nhầm | 201 |
 | GET | `/children/{cid}/report?range=week` | Phụ huynh, child-view | Báo cáo (kiểm tra sở hữu) | 200 / 404 (không phải 403 — tránh lộ tồn tại) |
 | PUT | `/children/{cid}/policy` | Phụ huynh + CSRF | Sửa quota và lịch 7×48: body `{base_version, quota_min{weekday,weekend}, schedule{weekday,weekend}}` (số nguyên chặt 0–1440; mỗi lưới đúng 56 ký tự base64). Server tạo version mới từ bản mới nhất (các phần khác giữ nguyên), ký bằng khóa policy, ghi audit mỗi nhóm thay đổi (`policy.quota_updated`, `policy.schedule_updated`) trong cùng một transaction, rồi đẩy WS `refresh_policy` sau commit (T-044; trước đó agent nhận qua heartbeat trong ≤ 60 s). `base_version` = version trang đang giữ (0 nếu trẻ chưa có policy); nội dung đã bằng bản đang áp dụng, kể cả retry sau khi mất 200 → 200 `changed:false`, không ghi gì. Chỉ 7 trong 14 hàng của hai lưới có hiệu lực (T2–T6 đọc từ lưới `weekday`, T7–CN đọc từ lưới `weekend`, đúng như agent), nên request chỉ khác ở 7 hàng còn lại cũng là 200 `changed:false` | 200 `{version, changed}` / 401 `not_authenticated` / 403 `csrf_failed` / 404 / 409 `policy_conflict` (+ `current_version`) / 422 / 429 (`Retry-After`) |
-| POST | `/devices/{did}/commands` | Phụ huynh | Lệnh khẩn; body nêu một `child_id` phải đã được gắn vào thiết bị (T-084) | 202 |
+| POST | `/devices/{did}/commands` | Phụ huynh + CSRF | Lệnh khẩn: body `{child_id, kind: `lock`, `unlock` hoặc `add_minutes`, minutes?}`; `child_id` phải đã được gắn vào thiết bị (T-084). `minutes` 1–240: bắt buộc với `add_minutes`, tùy chọn với `unlock` (độ dài mở một khung giờ đang đóng, mặc định 15), cấm với `lock`. Tên người gửi lấy từ phiên, không bao giờ từ body. Lệnh sống 5 phút. Tối đa 5 lệnh liên tiếp rồi 1 lệnh/30 s mỗi thiết bị | 202 `{cmd_id, not_after, pushed}` / 404 / 422 / 429 |
+| GET | `/devices/{did}/commands/{cmd_id}` | Phụ huynh | Trạng thái lệnh: `{cmd_id, kind, status: `pending`, `acked` hoặc `expired`, result, code, created_at, acked_at, not_after}`; `expired` được tính khi quá `not_after` mà chưa ack. Chỉ trả mã, không trả văn bản (T-044) | 200 / 404 |
 | GET | `/children/{cid}/audit` | Phụ huynh, child-view | Nhật ký thay đổi luật | 200 |
 | DELETE | `/children/{cid}/data` | Phụ huynh | Xóa toàn bộ dữ liệu của con | 202 |
-| WS | `/ws/agent` | Agent | Kênh lệnh khẩn (auth bằng access token trong subprotocol/header) | 101 |
+| WS | `/ws/agent` | Agent | Kênh lệnh khẩn. Access token trong header `Authorization`, kiểm **trước** `accept()` (từ chối = HTTP 403, không có 101). Chỉ xác thực lúc bắt tay, không đóng khi token hết hạn. Mã đóng: `4000` bị kết nối mới hơn của cùng máy thay, `4403` máy bị thu hồi, `1008` agent gửi dữ liệu (không bao giờ nên), `1013` quá chậm, `1001` server tắt. 6 lần kết nối/phút mỗi máy (T-044) | 101 / 403 |
 
 **Route phụ huynh (T-050):** xác thực bằng cookie `ogk_sid` và không bao giờ nhận Bearer; route agent dùng Bearer và không có kiểm tra CSRF (04 §6). Dependency `current_parent` lấy phiên chưa hết hạn, rồi lấy một token của bucket **theo phiên** (60/phút), và với mọi method trừ GET/HEAD/OPTIONS thì kiểm `X-CSRF-Token` với bí mật của phiên và `Origin` (hoặc `Referer`) với `OGK_PUBLIC_ORIGIN`, sai thì 403 `csrf_failed`. Trước khi đọc body, parent API giới hạn 300 request/phút cho mỗi IP (IPv6 tính theo /64). Mọi route trả 413 `payload_too_large` khi body vượt `OGK_MAX_BODY_BYTES`.
 
@@ -583,6 +588,8 @@ Tiền tố `/api/v1`. Lỗi trả theo **RFC 9457 Problem Details** (`applicati
           "issued_at": "2026-10-27T09:16:10Z", "not_after": "2026-10-27T09:21:10Z"},
  "alg": "Ed25519", "kid": "srv-2026-10", "sig": "base64(sign(JCS(body)))"}
 ```
+
+`actor_display` là tên hiển thị của phụ huynh gửi lệnh (NT4), lấy từ phiên và được ký; lệnh hệ thống (`refresh_policy`, `purge`) không có trường này. `unlock` có thể kèm `args.minutes`. Server luôn ký `child_id`; agent chấp nhận body có hoặc không có `child_id` và, khi có, từ chối lệnh không phải của trẻ của mình bằng `wrong_child`.
 
 Agent kiểm tra: chữ ký đúng, `device_id` của mình, `child_id` đã được gắn vào máy này (T-084), `not_after` chưa qua (chống replay), `cmd_id` chưa thực thi (idempotent) → thực thi cho trẻ đó → `POST /commands/{id}/ack`. "Đã được gắn" nghĩa là tập hồ sơ trên máy của agent, không bao giờ là map của server. `deprovision` là loại lệnh duy nhất được nhận cho một trẻ đang được gắn trên máy, đang có trong dấu xóa (tombstone) hoặc đã bị xóa xong (hai trường hợp sau trả `done`); mọi loại lệnh khác vẫn bị từ chối với trẻ chưa được gắn (spec T-084 §3.10).
 
@@ -657,7 +664,7 @@ Chu kỳ danh nghĩa "60 s" nhưng thực tế **55 ± 5 s** để độ trễ t
 
 ### 7.3 Lệnh khẩn qua WebSocket (≤ 5 s)
 
-Agent **chủ động** mở kết nối WSS tới server và giữ mở (server không thể chủ động kết nối vào máy trẻ vì máy trẻ nằm sau NAT — xem phân tích ở [`03 §6`](03_NETWORK_ANALYSIS.md)). Ping 25 s giữ ánh xạ NAT. Mất kết nối → reconnect backoff lũy thừa có jitter (1, 2, 4, … tối đa 30 s), đồng thời heartbeat giảm xuống 10 s cho tới khi WS lên lại → vẫn đảm bảo lệnh tới trong thời gian chấp nhận được.
+Agent **chủ động** mở kết nối WSS tới server và giữ mở (server không thể chủ động kết nối vào máy trẻ vì máy trẻ nằm sau NAT — xem phân tích ở [`03 §6`](03_NETWORK_ANALYSIS.md)). Ping 25 s giữ ánh xạ NAT. Server chỉ xác thực lúc bắt tay (không đóng khi token hết hạn, vì agent chỉ xoay token sau HTTP 401) và đóng ngay bằng `4403` khi máy bị thu hồi. Khi phụ huynh lưu luật, server đẩy thêm một lệnh `refresh_policy` có chữ ký (sống 5 phút, không lưu DB, không có `actor_display`, gộp tối đa một lệnh mỗi 15 s cho mỗi trẻ) để luật tới máy trong khoảng một giây. Mất kết nối → reconnect backoff lũy thừa có jitter (1, 2, 4, … tối đa 30 s), đồng thời heartbeat giảm xuống 10 s cho tới khi WS lên lại → vẫn đảm bảo lệnh tới trong thời gian chấp nhận được.
 
 **Lệnh được định tuyến theo trẻ (T-084).** `lock` chỉ có tác dụng nếu trẻ đó đang hoạt động (nếu không, agent ack là không áp dụng); `unlock` và `add_minutes` tác động lên sổ giờ của trẻ đó dù một trẻ khác đang đăng nhập; `refresh_policy` chỉ cập nhật cache của trẻ đó; `purge` (xóa lịch sử) chỉ xóa các dòng outbox và cache rollup cục bộ của trẻ đó; liên kết, policy đã ký, ngưỡng rollback, bộ đếm hạn mức hôm nay và nhật ký thay đổi luật vẫn giữ. Gỡ một trẻ khỏi máy là một lệnh khác, `deprovision` (có chữ ký, cho một trẻ, được ký lại ở mỗi lần gửi, §6.1): lệnh này xóa policy, ngưỡng rollback, bộ đếm, nhật ký thay đổi luật, ánh xạ và các dòng outbox của trẻ đó, và khi không còn hồ sơ nào thì máy ngừng áp dụng luật.
 

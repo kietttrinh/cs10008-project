@@ -74,19 +74,20 @@ class SendCommand:
         """Raises ``NotFound`` (404) for a device the parent does not own, a revoked one, or a child not bound to it."""
         if actor.role != "parent" or actor.id is None:
             raise NotFound  # only a parent sends commands; the operator has no child data (T-050)
-        command = self._new_command(actor, child_id, kind, minutes)
+        command = self._new_command(actor, actor.id, child_id, kind, minutes)
         await self._store(actor, device_id, command, minutes, ip)
         return SendResult(command.id, command.not_after, self._push(device_id, command))
 
-    def _new_command(self, actor: Actor, child_id: uuid.UUID, kind: str, minutes: int | None) -> NewCommand:
-        assert actor.id is not None
+    def _new_command(
+        self, actor: Actor, sender: uuid.UUID, child_id: uuid.UUID, kind: str, minutes: int | None
+    ) -> NewCommand:
         now = self._clock.wall().replace(microsecond=0)  # whole seconds: the signed times round-trip exactly
         return NewCommand(
             id=uuid.uuid4(),
             child_id=child_id,
             kind=kind,
             args={} if minutes is None else {"minutes": minutes},
-            created_by=actor.id,
+            created_by=sender,
             actor_display_enc=None if actor.display is None else self._cipher.encrypt(actor.display),
             created_at=now,
             not_after=now + COMMAND_LIFETIME,

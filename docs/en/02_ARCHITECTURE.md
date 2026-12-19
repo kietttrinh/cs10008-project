@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: 12a1ad781fc0b80495e5badcc655de3d70f50ccfa1b8670fcc8cf52e6d8d3157 — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: a014404c5d3b8ca2bea32474bd9481cd0f610d99958a78ea5a6b83aebeae23d0 — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -441,9 +441,13 @@ erDiagram
     text kind
     json args
     uuid created_by FK "issuer (NT4)"
+    text actor_display_enc "sender's name, encrypted; NULL for system commands (T-044)"
     ts created_at
+    ts not_after "created_at + 5 minutes (T-044)"
     ts acked_at
     text status
+    text result "done | rejected, NULL until acked (T-044)"
+    text code "reason code, e.g. gate_closed (T-044)"
   }
   AUDIT_LOG {
     int seq PK
@@ -520,14 +524,15 @@ Prefix `/api/v1`. Errors follow **RFC 9457 Problem Details** (`application/probl
 | POST | `/heartbeat` | Agent | Status + `policy_version` → `latest_version`, `pending_commands`, `server_time`. With several bound profiles it also carries `active_child_id` and `policy_versions` and the response `latest_policy_versions` (T-084, §6.1) | 200 |
 | GET | `/policy?child_id=<cid>` | Agent | Signed policy of one child; supports `If-None-Match`. With `child_id` the tag is `ETag: "<child_id>:v<n>"`; without it `ETag: "v<n>"`, the form the agent already sends, and the two forms never match each other. `child_id` may be omitted only when exactly one child is bound; several bound and none given → 400 `child_id_required`. A child that is not bound to this device (or has no policy yet) → 404 `no_policy`; this check runs **before** `If-None-Match`, so a `304` never confirms the version of an unbound child | 200 / 304 / 400 / 404 / 422 |
 | POST | `/events:batch` | Agent | ≤ 500 events, gzip; returns the list of accepted `eid`s | 200 / 413 / 422 |
-| POST | `/commands/{id}/ack` | Agent | Confirm execution | 204 |
+| POST | `/commands/{id}/ack` | Agent | Report the outcome: body `{result: done or rejected, code: "^[a-z_]{0,32}$"}`. **Always 204**, also for an unknown id, another device's or an already acked one (only the caller's own row changes, the first answer wins; reveals nothing, T-044 D4). 30/min per device | 204 / 422 / 429 |
 | POST | `/requests` | Agent (on behalf of the child) | Ask for time / report a wrong block | 201 |
 | GET | `/children/{cid}/report?range=week` | Parent, child-view | Report (ownership checked) | 200 / 404 (not 403 — avoids revealing existence) |
 | PUT | `/children/{cid}/policy` | Parent + CSRF | Edit the quotas and the 7×48 schedule: body `{base_version, quota_min{weekday,weekend}, schedule{weekday,weekend}}` (strict integers 0–1440; each grid exactly 56 base64 characters). The server builds a new version from the latest one (everything else carried over), signs it with the policy key, audits each changed group (`policy.quota_updated`, `policy.schedule_updated`) in the same transaction, then pushes WS `refresh_policy` after the commit (T-044; until then the agent gets it by heartbeat within ≤ 60 s). `base_version` = the version the page holds (0 if the child has no policy yet); settings already equal to those in force, including a retry after a lost 200 → 200 `changed:false`, nothing written. Only 7 of the 14 grid rows count (Mon–Fri are read from the `weekday` grid, Sat–Sun from the `weekend` grid, as the agent does), so a request that differs only in the other 7 rows is also 200 `changed:false` | 200 `{version, changed}` / 401 `not_authenticated` / 403 `csrf_failed` / 404 / 409 `policy_conflict` (+ `current_version`) / 422 / 429 (`Retry-After`) |
-| POST | `/devices/{did}/commands` | Parent | Urgent command; the body names a `child_id` that must be bound to the device (T-084) | 202 |
+| POST | `/devices/{did}/commands` | Parent + CSRF | Urgent command: body `{child_id, kind: lock, unlock or add_minutes, minutes?}`; `child_id` must be bound to the device (T-084). `minutes` 1–240: required for `add_minutes`, optional for `unlock` (length of the override of a closed schedule slot, default 15), forbidden for `lock`. The sender's name comes from the session, never from the body. A command lives 5 minutes. At most 5 commands in a row, then 1 per 30 s per device | 202 `{cmd_id, not_after, pushed}` / 404 / 422 / 429 |
+| GET | `/devices/{did}/commands/{cmd_id}` | Parent | Command state: `{cmd_id, kind, status: pending, acked or expired, result, code, created_at, acked_at, not_after}`; `expired` is computed once `not_after` passed without an ack. Codes only, no text (T-044) | 200 / 404 |
 | GET | `/children/{cid}/audit` | Parent, child-view | Rule change log | 200 |
 | DELETE | `/children/{cid}/data` | Parent | Delete all of the child's data | 202 |
-| WS | `/ws/agent` | Agent | Urgent command channel (auth with the access token in the subprotocol/header) | 101 |
+| WS | `/ws/agent` | Agent | Urgent command channel. Access token in the `Authorization` header, checked **before** `accept()` (a refusal is HTTP 403, no 101). Authenticated at the handshake only, not closed when the token expires. Close codes: `4000` replaced by a newer connection of the same device, `4403` device revoked, `1008` the agent sent data (it never should), `1013` too slow, `1001` server shutting down. 6 connects/min per device (T-044) | 101 / 403 |
 
 **Parent routes (T-050):** authenticated by the `ogk_sid` cookie and never by a Bearer token; agent routes use a Bearer token and have no CSRF check (04 §6). The `current_parent` dependency loads an unexpired session, takes one token from the **per-session** bucket (60/min), and for every method except GET/HEAD/OPTIONS checks `X-CSRF-Token` against the session's secret and `Origin` (or `Referer`) against `OGK_PUBLIC_ORIGIN`, else 403 `csrf_failed`. Before reading the body, the parent API allows 300 requests per minute per IP (IPv6 counted per /64). Every route answers 413 `payload_too_large` when the body exceeds `OGK_MAX_BODY_BYTES`.
 
@@ -584,6 +589,8 @@ Prefix `/api/v1`. Errors follow **RFC 9457 Problem Details** (`application/probl
           "issued_at": "2026-10-27T09:16:10Z", "not_after": "2026-10-27T09:21:10Z"},
  "alg": "Ed25519", "kid": "srv-2026-10", "sig": "base64(sign(JCS(body)))"}
 ```
+
+`actor_display` is the display name of the parent who sent the command (NT4), taken from the session and signed; system commands (`refresh_policy`, `purge`) have none. `unlock` may carry `args.minutes`. The server always signs `child_id`; the agent accepts a body with or without it and, when present, refuses a command for another child with `wrong_child`.
 
 The agent checks: valid signature, its own `device_id`, a `child_id` that is bound to this PC (T-084), `not_after` not passed (anti-replay), `cmd_id` not yet executed (idempotent) → execute for that child → `POST /commands/{id}/ack`. "Bound" means the agent's local profile set, never the server's map. `deprovision` is the one kind accepted for a child that is locally bound, listed in the clean-up tombstone, or already gone (the last two answer `done`); every other kind is still refused for a child that is not bound (spec T-084 §3.10).
 
@@ -658,7 +665,7 @@ The nominal period is "60 s" but in practice it is **55 ± 5 s** so that the wor
 
 ### 7.3 Urgent commands over WebSocket (≤ 5 s)
 
-The agent **actively** opens a WSS connection to the server and keeps it open (the server cannot initiate a connection to the child's PC because it sits behind NAT — see the analysis in [`03 §6`](03_NETWORK_ANALYSIS.md)). A 25 s ping keeps the NAT mapping alive. On disconnect → reconnect with exponential backoff and jitter (1, 2, 4, … up to 30 s), while the heartbeat drops to 10 s until the WS is back up → commands still arrive within an acceptable time.
+The agent **actively** opens a WSS connection to the server and keeps it open (the server cannot initiate a connection to the child's PC because it sits behind NAT — see the analysis in [`03 §6`](03_NETWORK_ANALYSIS.md)). A 25 s ping keeps the NAT mapping alive. The server authenticates only at the handshake (it does not close when the token expires, because the agent rotates its token only after an HTTP 401) and closes at once with `4403` when the device is revoked. When a parent saves the rules the server also pushes a signed `refresh_policy` command (5-minute life, not stored in the database, no `actor_display`, merged to at most one per 15 s per child) so the rules reach the PC in about a second. On disconnect → reconnect with exponential backoff and jitter (1, 2, 4, … up to 30 s), while the heartbeat drops to 10 s until the WS is back up → commands still arrive within an acceptable time.
 
 **Commands are routed by child (T-084).** `lock` acts only if that child is the active one (otherwise the agent acknowledges it as not applicable); `unlock` and `add_minutes` act on that child's ledger even if another child is logged in; `refresh_policy` updates only that child's cache; `purge` (clear history) deletes only that child's outbox rows and local rollup cache; the binding, signed policy, rollback floor, today's quota counters and rule-change log stay. Removing a child from the PC is a different command, `deprovision` (signed, one child, re-signed at every delivery, §6.1): it deletes that child's policy, floor, counters, rule-change log, mapping and outbox rows, and when no profile is left the PC stops enforcing.
 

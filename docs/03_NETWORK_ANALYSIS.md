@@ -221,6 +221,8 @@ TCP keepalive của Windows mặc định **2 giờ** → quá chậm để (a) 
 
 Chi phí: 3 456 ping/ngày × (86 + 82 + ACK 54) B ≈ **0.75 MB/ngày**.
 
+Phía server cũng ping: mặc định Uvicorn ping mỗi **20 s**, thêm khoảng **0,95 MB/ngày** mỗi máy và làm hỏng G6. Vì vậy server chạy với `--ws-ping-interval 120 --ws-ping-timeout 20` (khoảng 0,15 MB/ngày): agent đã ping 25 s để giữ NAT, ping của server chỉ để phát hiện agent chết, trong khoảng 140 s. `--ws-max-size 16384` giới hạn frame (lệnh khoảng 0,5 KB, agent không bao giờ gửi dữ liệu).
+
 ### 4.5 Ack ở tầng ứng dụng
 
 TCP đảm bảo byte tới *socket* của agent, **không** đảm bảo agent đã *thực thi* lệnh (agent có thể crash ngay sau khi nhận). Vì vậy mỗi lệnh có `cmd_id`, agent `POST /commands/{id}/ack` sau khi thực thi; chưa ack thì lệnh vẫn nằm trong `pending_commands` của heartbeat → **end-to-end argument**: độ tin cậy phải đảm bảo ở đầu cuối, không chỉ ở tầng dưới (liên hệ rdt `[3-40]`…`[3-67]`: sender giữ bản sao cho tới khi nhận ACK).
@@ -664,8 +666,8 @@ sequenceDiagram
 
 ### 10.2 Ngân sách chính sách (≤ 60 s)
 
-1. Phụ huynh lưu (`PUT /api/v1/children/{cid}/policy`: 1 RTT trên kết nối đang mở của dashboard; server ghi version + 1, ký và audit trong một transaction SQLite, khoảng 1 ms cộng thời gian commit). Sau commit server đẩy WS `refresh_policy` (nudge, T-044) → agent `GET /policy` ngay → **thường < 1 s**. *Tới khi có T-044, nudge không làm gì (`NoPolicyNudge`): mục 2 là đường duy nhất.*
-2. Dự phòng khi WS đứt (và đến khi có T-044 thì luôn đứt): agent gửi heartbeat mỗi **10 s** (`SyncClient`: nhịp nhanh khi kênh lệnh đứt) → thời gian chờ trung bình ≈ 5 s, tệ nhất ≈ 10 s + 1,5 RTT + thời gian truyền. Khi WS sống mà nudge bị mất thì nhịp là 50–60 s (hoặc `next_heartbeat_sec` của server, 10–300 s), nên chờ trung bình ≈ 28 s và tệ nhất ≈ 60 s + 1,5 RTT + thời gian truyền. Thời gian truyền: policy điển hình 7 KB nằm gọn trong cửa sổ khởi đầu (IW10, `[3-119]`…`[3-122]`) và chỉ thêm dưới 1 ms truyền; mức trần 20 000 domain (≈ 1,7 MB) cần khoảng 7 RTT của slow start cộng 1,3 s ở 10 Mbps, tức ≈ 12 s sau nhịp 10 s (≈ 62 s sau nhịp 60 s).
+1. Phụ huynh lưu (`PUT /api/v1/children/{cid}/policy`: 1 RTT trên kết nối đang mở của dashboard; server ghi version + 1, ký và audit trong một transaction SQLite, khoảng 1 ms cộng thời gian commit). Sau commit server đẩy WS `refresh_policy` (nudge, T-044) → agent `GET /policy` ngay → **thường < 1 s**. Nudge là lệnh `refresh_policy` có chữ ký, không lưu DB, gộp tối đa một lệnh mỗi 15 s cho mỗi trẻ, nên ba lần lưu trong 15 s chỉ gửi hai nudge; lần thứ ba bị trễ tối đa 15 s, vẫn ≪ 60 s.
+2. Dự phòng khi WS đứt: agent gửi heartbeat mỗi **10 s** (`SyncClient`: nhịp nhanh khi kênh lệnh đứt) → thời gian chờ trung bình ≈ 5 s, tệ nhất ≈ 10 s + 1,5 RTT + thời gian truyền. Khi WS sống mà nudge bị mất thì nhịp là 50–60 s (hoặc `next_heartbeat_sec` của server, 10–300 s), nên chờ trung bình ≈ 28 s và tệ nhất ≈ 60 s + 1,5 RTT + thời gian truyền. Thời gian truyền: policy điển hình 7 KB nằm gọn trong cửa sổ khởi đầu (IW10, `[3-119]`…`[3-122]`) và chỉ thêm dưới 1 ms truyền; mức trần 20 000 domain (≈ 1,7 MB) cần khoảng 7 RTT của slow start cộng 1,3 s ở 10 Mbps, tức ≈ 12 s sau nhịp 10 s (≈ 62 s sau nhịp 60 s).
 3. Nếu `GET /policy` lỗi (429, hết thời gian chờ, 5xx), agent thử lại theo backoff của riêng nó (1, 2, 4 … 50 s, có jitter; agent **không** đọc `Retry-After`); ở mỗi heartbeat agent so `latest_policy_version` với version đang áp dụng (không so với heartbeat trước), nên một lần tải hỏng sẽ được thử lại đến khi thành công. Agent đúng hiếm khi chạm giới hạn (heartbeat tối đa 1 lần/10 s, policy chỉ khi version đổi). Cho tới khi SV-Client (T-014) làm agent tôn trọng `Retry-After`, một `GET /policy` cứ lỗi sẽ được thử lại theo backoff riêng của agent (khoảng 1, 2, 4 s), nên request thứ 4 trong khoảng 8 s nhận 429; bucket đầy lại và lần thử kế tiếp thành công. Việc tải theo mức (level-triggered): dù lưu bao nhiêu lần giữa hai heartbeat, agent chỉ tải bản mới nhất, một lần.
 4. API phụ huynh cho 300 request/phút theo IP trước khi đọc body, sau đó 60/phút theo phiên (T-050). Sau cùng một NAT (gia đình, trường học, CGNAT) mọi thiết bị dùng chung bucket theo IP, và bucket này được kiểm trước, nên lưu lượng lớn từ một thiết bị khác vẫn có thể làm phụ huynh đã đăng nhập phải chờ `Retry-After` giây. `PUT` idempotent: retry sau khi mất 200 nhận 200 `changed:false`, không phải lỗi. `POST /children` và `POST /enroll-codes` thì không: dashboard không được tự thử lại hai request này.
 
@@ -674,14 +676,15 @@ sequenceDiagram
 | Hạng mục | Tính | MB/ngày |
 |---------|------|---------|
 | Heartbeat (WS sống, nhịp 50–60 s) | 1 440–1 570 × ~0.9 KB | 1.3–1.4 |
-| WS ping/pong | 3 456 × ~0.22 KB | 0.75 |
+| WS ping/pong của agent (25 s) | 3 456 × ~0.22 KB | 0.75 |
+| Ping của server (120 s) | 720 × ~0.2 KB | 0.15 |
 | Events (đã gom) | ~300 sự kiện × ~120 B, gzip | < 0.05 |
 | Policy (khi đổi) | vài lần × 5–8 KB mỗi thiết bị (cả body đã ký mỗi lần lưu; 2 000 domain ≈ 170 KB, mức trần 20 000 ≈ 1,7 MB) | < 0.05 (điển hình) |
 | Làm mới token | 96 × ~0.93 KB (trên kết nối HTTP/2 sẵn có) | ≈ 0.09 |
 | DNS upstream | Có cũng như không có OGK (cache còn giảm bớt) | — |
-| **Tổng, WS sống** | | **≈ 2.3 MB** (< 3 MB mục tiêu G6) |
+| **Tổng, WS sống** | | **≈ 2.4 MB** (< 3 MB mục tiêu G6) |
 
-**WS đứt (mọi máy cho đến T-044).** Agent gửi heartbeat mỗi 10 s nên 8 640 × 0,885 KB ≈ **7,6 MB/ngày** chỉ riêng heartbeat; cộng sự kiện, policy và làm mới token (không có ping/pong WS) thì tổng ≈ **7,8 MB/ngày**. Tổng 2,3 MB của G6 vì vậy chỉ đúng khi WS sống; trước T-044 mức này bị vượt theo thiết kế và bản demo phải nói rõ. (Giới hạn heartbeat 12/phút/thiết bị, burst 6 không bị chạm: 6 nhịp mỗi phút.)
+**WS đứt.** Agent gửi heartbeat mỗi 10 s nên 8 640 × 0,885 KB ≈ **7,6 MB/ngày** chỉ riêng heartbeat; cộng sự kiện, policy và làm mới token (không có ping/pong WS) thì tổng ≈ **7,8 MB/ngày**. Tổng 2,4 MB của G6 vì vậy chỉ đúng khi WS sống; khi WS đứt kéo dài mức này bị vượt theo thiết kế và bản demo phải nói rõ. (Giới hạn heartbeat 12/phút/thiết bị, burst 6 không bị chạm: 6 nhịp mỗi phút.)
 
 Danh sách domain lớn làm thay đổi dòng Policy: hai lần lưu một danh sách 20 000 domain đã vượt G6, nên việc ít lưu là quan trọng ở đó. Caddy `encode` không giúp được agent vì agent gửi `Accept-Encoding: identity`, nên cả body đi qua đường truyền (số đo của T-020: chữ ký phủ cả body nên không thể gửi phần chênh lệch nếu không đổi giao thức).
 
@@ -725,7 +728,7 @@ Trên một kết nối HTTP/2 đang mở, một lần đăng nhập tốn 1 RTT
 | L3 SafeSearch | Loopback | `dns.qry.name contains "google"` | Thấy CNAME `forcesafesearch.google.com`? |
 | L4 TCP + TLS | Ethernet | `tcp.port == 443 && ip.addr == 192.168.1.10` | Đếm RTT của SYN/SYN-ACK; tìm ClientHello: SNI, ALPN, key_share |
 | L5 Giải mã TLS (chỉ lab) | Ethernet | như L4 | Đặt `SSLKEYLOGFILE` cho agent bản dev → Wireshark *(Preferences → TLS → (Pre)-Master-Secret log)* → thấy HTTP/2 HEADERS/DATA, HPACK |
-| L6 WebSocket | Ethernet | `websocket` (sau khi giải mã) | Tìm frame `101`, opcode ping 0x9/pong 0xA, bit MASK |
+| L6 WebSocket | Ethernet | `websocket` (sau khi giải mã) | Tìm frame `101`, opcode ping 0x9/pong 0xA, bit MASK. Gửi một lệnh khóa từ dashboard: tìm frame text (opcode 0x1, server → agent, không MASK, khoảng 0,45 KB) và đo thời gian từ POST đến frame (T-044). Thu hồi thiết bị bằng CLI hoặc kết nối lại để thấy frame close mang mã `4403` / `4000` |
 | L7 Keep-alive vs không | Ethernet | `tcp.flags.syn == 1` | Chạy 10 phút ở 2 chế độ, so số SYN và tổng byte (Statistics → Conversations) |
 | L8 ARP | Ethernet | `arp` | Xóa ARP cache (`arp -d *`), quan sát request broadcast/reply |
 | L9 DoH bị chặn | Ethernet | `tls.handshake.extensions_server_name contains "dns"` | Có ClientHello tới `cloudflare-dns.com` nào lọt không? |

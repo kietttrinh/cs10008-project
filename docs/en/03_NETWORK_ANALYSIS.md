@@ -1,4 +1,4 @@
-<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 3edfe72d5d8c0166e356ee226560848ae51aacaa027886e18bf3730934331f51 — update this file whenever the source changes -->
+<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 06ddba48b143a0cab5dc32ca583df3515d220497e0869ce728ae674ea0791606 — update this file whenever the source changes -->
 # 03 — Analysing the project from a Computer Networks perspective
 
 > This is the **main grading focus** ("systems and network programming techniques"). Each OGK feature is dissected along the layered model, with real byte counts and references to the lecture slides of **Kurose & Ross, *Computer Networking: A Top-Down Approach*, v9.0** in the form `[Ch-slide]`, e.g. `[2-76]` = Chapter 2, slide 76.
@@ -221,6 +221,8 @@ opcode: 0x1 text · 0x2 binary · 0x8 close · 0x9 ping · 0xA pong
 Windows TCP keepalive defaults to **2 hours** → far too slow to (a) detect a dead server, (b) keep the NAT mapping (home routers may drop idle TCP mappings after a few minutes; carrier CGNAT is even shorter). So an application-layer ping runs every **25 s**, with a **20 s** pong timeout → a broken connection is detected in ≤ 45 s, reconnect backoff 1→30 s.
 
 Cost: 3 456 pings/day × (86 + 82 + ACK 54) B ≈ **0.75 MB/day**.
+
+The server pings too: Uvicorn's default is every **20 s**, which adds about **0.95 MB/day** per PC and breaks G6. So the server runs with `--ws-ping-interval 120 --ws-ping-timeout 20` (about 0.15 MB/day): the agent already pings every 25 s to keep the NAT mapping, so the server's ping only detects a dead agent, within about 140 s. `--ws-max-size 16384` caps the frame size (a command is about 0.5 KB and the agent never sends data).
 
 ### 4.5 Application-layer acks
 
@@ -665,8 +667,8 @@ Nodal delay = processing + queuing + transmission + propagation `[1-47]`…`[1-4
 
 ### 10.2 Policy budget (≤ 60 s)
 
-1. The parent saves (`PUT /api/v1/children/{cid}/policy`: 1 RTT on the dashboard's open connection; the server writes version + 1, signs it and audits it in one SQLite transaction, about 1 ms plus the commit). After the commit the server pushes WS `refresh_policy` (nudge, T-044) → the agent does `GET /policy` immediately → **usually < 1 s**. *Until T-044 the nudge does nothing (`NoPolicyNudge`): item 2 is the only path.*
-2. Fallback when the WS is broken (and until T-044 it always is): the agent beats every **10 s** (`SyncClient`: fast beat while the command channel is down) → mean wait ≈ 5 s, worst case ≈ 10 s + 1.5 RTT + transmission time. With the WS up and a lost nudge the beat is 50–60 s (or the server's `next_heartbeat_sec`, 10–300 s), so mean wait ≈ 28 s and worst case ≈ 60 s + 1.5 RTT + transmission time. Transmission: a typical 7 KB policy fits the initial window (IW10, `[3-119]`…`[3-122]`) and adds well under 1 ms of transmission; the cap of 20 000 domains (≈ 1.7 MB) needs about 7 RTTs of slow start plus 1.3 s at 10 Mbps, so ≈ 12 s after the 10 s beat (≈ 62 s after the 60 s beat).
+1. The parent saves (`PUT /api/v1/children/{cid}/policy`: 1 RTT on the dashboard's open connection; the server writes version + 1, signs it and audits it in one SQLite transaction, about 1 ms plus the commit). After the commit the server pushes WS `refresh_policy` (nudge, T-044) → the agent does `GET /policy` immediately → **usually < 1 s**. The nudge is a signed `refresh_policy` command, not stored in the database and merged to at most one per 15 s per child, so three saves within 15 s send two nudges; the third is delayed by at most 15 s, still ≪ 60 s.
+2. Fallback when the WS is broken: the agent beats every **10 s** (`SyncClient`: fast beat while the command channel is down) → mean wait ≈ 5 s, worst case ≈ 10 s + 1.5 RTT + transmission time. With the WS up and a lost nudge the beat is 50–60 s (or the server's `next_heartbeat_sec`, 10–300 s), so mean wait ≈ 28 s and worst case ≈ 60 s + 1.5 RTT + transmission time. Transmission: a typical 7 KB policy fits the initial window (IW10, `[3-119]`…`[3-122]`) and adds well under 1 ms of transmission; the cap of 20 000 domains (≈ 1.7 MB) needs about 7 RTTs of slow start plus 1.3 s at 10 Mbps, so ≈ 12 s after the 10 s beat (≈ 62 s after the 60 s beat).
 3. If `GET /policy` fails (429, timeout, 5xx), the agent retries with its own backoff (1, 2, 4 … 50 s, jittered; it does **not** read `Retry-After`); on every heartbeat it compares `latest_policy_version` with the version it has applied (not with the previous heartbeat), so a failed download is retried until it succeeds. A correct agent rarely reaches the limits (heartbeat at most 1 per 10 s, policy only when the version changes). Until the SV-Client follow-up (T-014) makes the agent honour `Retry-After`, a `GET /policy` that keeps failing is retried with the agent's own backoff (about 1, 2, 4 s), so its 4th request within about 8 s gets a 429; the bucket then refills and the next attempt succeeds. Downloads are level-triggered: however many saves happen between two heartbeats, the agent downloads only the newest version, once.
 4. The parent API allows 300 requests/min per client IP before the body is read, then 60/min per session (T-050). Behind one NAT (family, school, CGNAT) every device shares the per-IP bucket, and it is checked first, so heavy traffic from a neighbour can still delay a logged-in parent by `Retry-After` seconds. `PUT` is idempotent: a retry whose 200 was lost gets 200 `changed:false`, not an error. `POST /children` and `POST /enroll-codes` are not: the dashboard must not retry them automatically.
 
@@ -675,14 +677,15 @@ Nodal delay = processing + queuing + transmission + propagation `[1-47]`…`[1-4
 | Item | Calculation | MB/day |
 |---------|------|---------|
 | Heartbeat (WS up, 50–60 s beat) | 1 440–1 570 × ~0.9 KB | 1.3–1.4 |
-| WS ping/pong | 3 456 × ~0.22 KB | 0.75 |
+| Agent WS ping/pong (25 s) | 3 456 × ~0.22 KB | 0.75 |
+| Server ping (120 s) | 720 × ~0.2 KB | 0.15 |
 | Events (aggregated) | ~300 events × ~120 B, gzip | < 0.05 |
 | Policy (when changed) | a few times × 5–8 KB per device (the whole signed body every save; 2 000 domains ≈ 170 KB, the 20 000 cap ≈ 1.7 MB) | < 0.05 (typical) |
 | Token refresh | 96 × ~0.93 KB (on the existing HTTP/2 connection) | ≈ 0.09 |
 | Upstream DNS | Same with or without OGK (the cache even reduces it) | — |
-| **Total, WS up** | | **≈ 2.3 MB** (< 3 MB, goal G6) |
+| **Total, WS up** | | **≈ 2.4 MB** (< 3 MB, goal G6) |
 
-**WS down (every PC until T-044).** The agent beats every 10 s, so 8 640 × 0.885 KB ≈ **7.6 MB/day** of heartbeats; with events, policy and token refresh (no WS ping/pong) the total is ≈ **7.8 MB/day**. The G6 total of 2.3 MB therefore holds only with the WS up; before T-044 it is exceeded by design, and the demo must say so. (The heartbeat limit, 12/min/device with burst 6, is not reached: 6 beats a minute.)
+**WS down.** The agent beats every 10 s, so 8 640 × 0.885 KB ≈ **7.6 MB/day** of heartbeats; with events, policy and token refresh (no WS ping/pong) the total is ≈ **7.8 MB/day**. The G6 total of 2.4 MB therefore holds only with the WS up; with the WS down for long it is exceeded by design, and the demo must say so. (The heartbeat limit, 12/min/device with burst 6, is not reached: 6 beats a minute.)
 
 Large domain lists change the Policy row: two saves of a 20 000-domain list already exceed G6, so few saves matter there. Caddy's `encode` does not help the agent, which sends `Accept-Encoding: identity`, so the whole body crosses the wire (T-020 measurement: a signature covers the whole body, so a delta is not possible without a protocol change).
 
@@ -726,7 +729,7 @@ On an open HTTP/2 connection a login costs 1 RTT plus Argon2id (100–300 ms, at
 | L3 SafeSearch | Loopback | `dns.qry.name contains "google"` | Do you see the CNAME `forcesafesearch.google.com`? |
 | L4 TCP + TLS | Ethernet | `tcp.port == 443 && ip.addr == 192.168.1.10` | Measure the SYN/SYN-ACK RTT; find the ClientHello: SNI, ALPN, key_share |
 | L5 TLS decryption (lab only) | Ethernet | same as L4 | Set `SSLKEYLOGFILE` for the dev build of the agent → Wireshark *(Preferences → TLS → (Pre)-Master-Secret log)* → see HTTP/2 HEADERS/DATA, HPACK |
-| L6 WebSocket | Ethernet | `websocket` (after decryption) | Find the `101` frame, ping opcode 0x9/pong 0xA, the MASK bit |
+| L6 WebSocket | Ethernet | `websocket` (after decryption) | Find the `101` frame, ping opcode 0x9/pong 0xA, the MASK bit. Send a lock from the dashboard: find the text frame (opcode 0x1, server → agent, unmasked, about 0.45 KB) and measure the time from the POST to the frame (T-044). Revoke the device with the CLI or reconnect to see the close frame carrying `4403` / `4000` |
 | L7 Keep-alive vs not | Ethernet | `tcp.flags.syn == 1` | Run 10 minutes in both modes, compare the number of SYNs and total bytes (Statistics → Conversations) |
 | L8 ARP | Ethernet | `arp` | Clear the ARP cache (`arp -d *`), observe the broadcast request/reply |
 | L9 DoH blocked | Ethernet | `tls.handshake.extensions_server_name contains "dns"` | Does any ClientHello to `cloudflare-dns.com` get through? |

@@ -1,4 +1,4 @@
-<!-- source: docs/05_IMPLEMENTATION.md sha256: 01fdf22c7d581dcace79cb8461f90672830f0063631477a0754e117c108fbb21 — update this file whenever the source changes -->
+<!-- source: docs/05_IMPLEMENTATION.md sha256: 6fb72c9d48655d03709295c6a023b06ff6cb69a656fae3e756c82e2143c4fd87 — update this file whenever the source changes -->
 # 05 — Detailed implementation guide
 
 > From a blank machine to the demo. Each step has concrete commands, skeleton code and a "Definition of Done". The core has been moved into `packages/` and `apps/` and **its tests already pass** (the originals are still kept in [`reference/`](../../reference/)) (pytest, Linux) for the core: domain (schedule, time counting, clock-tamper protection), DnsGuard (UDP+TCP, pipeline, SafeSearch, cache) and server (idempotent ingest, anti-IDOR, command signing, WebSocket). The parts that call Windows APIs (service, WMI, DPAPI, firewall, tray) are skeletons that **must be tried out on Windows** during implementation.
@@ -204,7 +204,7 @@ app.add_middleware(RateLimitMiddleware)
 app.add_middleware(CSRFMiddleware, exempt_prefixes=("/api/v1/heartbeat", "/api/v1/events", "/ws"))
 ```
 
-Run: `uv run uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1 --ws-ping-interval 25 --ws-ping-timeout 20`
+Run: `uv run uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1 --workers 1 --ws-ping-interval 120 --ws-ping-timeout 20 --ws-max-size 16384`
 
 `--proxy-headers` (on by default in Uvicorn) already replaces the client address with the value from `X-Forwarded-For` before the app reads it, so `--forwarded-allow-ips` must list **exactly the addresses** in `OGK_TRUSTED_PROXIES` (default `127.0.0.1`, i.e. Caddy). With `'*'`, a client could choose the IP used for rate limiting and audit.
 
@@ -297,7 +297,7 @@ class RetentionWorker:
 
 - 1 Uvicorn worker → an in-RAM `dict[device_id, WebSocket]` is enough (≤ a few hundred devices).
 - For several workers / several servers: replace `InMemoryHub` with `RedisHub` (pub/sub) — same `CommandHub` interface.
-- WS authentication: the agent sends the access token in the `Authorization` header during the handshake (the `websockets` library supports `additional_headers`); the server checks it **before** `accept()`; if the token expires while connected → the server sends close code `4401`, the agent refreshes and reconnects.
+- WS authentication (T-044): the agent sends the access token in the `Authorization` header during the handshake (the `websockets` library supports `additional_headers`); the server checks it **before** `accept()` (a refusal is HTTP 403, nothing is registered). Authenticated at the handshake only: the socket is **not** closed when the token expires, because the agent reuses its stored token and rotates it only after an HTTP 401, so closing at expiry would leave the PC without a channel for 10–20 s every 15 minutes (breaking the G3 p99) and cost 96 extra TLS handshakes a day. Instead: revoking a device closes it at once with `4403` (hooked to the revoking commit, next to the device-cache eviction); a new connection of the same device replaces the old one, which is closed with `4000`; data from the agent closes with `1008`. Limit: the operator CLI runs in its own process, so it cannot close an open socket (new commands are still refused because the device is revoked).
 
 ### 3.7 Dashboard (HTMX)
 
@@ -691,7 +691,7 @@ User=ogk
 WorkingDirectory=/opt/ogk
 EnvironmentFile=/etc/ogk/env          # OGK_TOKEN_KEY_FILE/_KID, OGK_POLICY_KEY_FILE/_KID, OGK_DATA_KEY, OGK_DATABASE_URL, OGK_TRUSTED_PROXIES (chmod 600)
 # --forwarded-allow-ips must equal OGK_TRUSTED_PROXIES (see §3.1)
-ExecStart=/opt/ogk/.venv/bin/uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1 --ws-ping-interval 25 --ws-ping-timeout 20
+ExecStart=/opt/ogk/.venv/bin/uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1 --workers 1 --ws-ping-interval 120 --ws-ping-timeout 20 --ws-max-size 16384
 Restart=always
 NoNewPrivileges=true
 ProtectSystem=strict

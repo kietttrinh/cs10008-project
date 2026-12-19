@@ -203,7 +203,7 @@ app.add_middleware(RateLimitMiddleware)
 app.add_middleware(CSRFMiddleware, exempt_prefixes=("/api/v1/heartbeat", "/api/v1/events", "/ws"))
 ```
 
-Chạy: `uv run uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1 --ws-ping-interval 25 --ws-ping-timeout 20`
+Chạy: `uv run uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1 --workers 1 --ws-ping-interval 120 --ws-ping-timeout 20 --ws-max-size 16384`
 
 `--proxy-headers` (Uvicorn bật sẵn theo mặc định) đã thay địa chỉ client bằng giá trị trong `X-Forwarded-For` trước khi app đọc, nên `--forwarded-allow-ips` phải liệt kê **đúng các địa chỉ** trong `OGK_TRUSTED_PROXIES` (mặc định `127.0.0.1`, tức Caddy). Đặt `'*'` thì client tự chọn được IP dùng cho rate limit và audit.
 
@@ -296,7 +296,7 @@ class RetentionWorker:
 
 - 1 worker Uvicorn → `dict[device_id, WebSocket]` trong RAM là đủ (≤ vài trăm thiết bị).
 - Muốn nhiều worker / nhiều server: thay `InMemoryHub` bằng `RedisHub` (pub/sub) — cùng interface `CommandHub`.
-- Xác thực WS: agent gửi access token trong header `Authorization` lúc handshake (thư viện `websockets` hỗ trợ `additional_headers`); server kiểm **trước** `accept()`; token hết hạn trong lúc kết nối → server gửi close code `4401`, agent refresh rồi nối lại.
+- Xác thực WS (T-044): agent gửi access token trong header `Authorization` lúc handshake (thư viện `websockets` hỗ trợ `additional_headers`); server kiểm **trước** `accept()` (từ chối = HTTP 403, không đăng ký gì). Chỉ xác thực lúc bắt tay: **không** đóng khi token hết hạn, vì agent dùng lại token đã lưu và chỉ xoay sau HTTP 401, nên đóng lúc hết hạn sẽ để máy mất kênh 10–20 s mỗi 15 phút (phá G3 p99) và tốn thêm 96 lần bắt tay TLS mỗi ngày. Thay vào đó: thu hồi máy → đóng ngay `4403` (gắn vào commit thu hồi, cùng chỗ xóa cache thiết bị); kết nối mới của cùng máy thay kết nối cũ, đóng cũ bằng `4000`; agent gửi dữ liệu → `1008`. Giới hạn: CLI vận hành chạy ở tiến trình riêng nên không đóng được socket đang mở (lệnh mới vẫn bị chặn vì máy đã thu hồi).
 
 ### 3.7 Dashboard (HTMX)
 
@@ -684,7 +684,7 @@ User=ogk
 WorkingDirectory=/opt/ogk
 EnvironmentFile=/etc/ogk/env          # OGK_TOKEN_KEY_FILE/_KID, OGK_POLICY_KEY_FILE/_KID, OGK_DATA_KEY, OGK_DATABASE_URL, OGK_TRUSTED_PROXIES (chmod 600)
 # --forwarded-allow-ips phải trùng OGK_TRUSTED_PROXIES (xem §3.1)
-ExecStart=/opt/ogk/.venv/bin/uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1 --ws-ping-interval 25 --ws-ping-timeout 20
+ExecStart=/opt/ogk/.venv/bin/uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1 --workers 1 --ws-ping-interval 120 --ws-ping-timeout 20 --ws-max-size 16384
 Restart=always
 NoNewPrivileges=true
 ProtectSystem=strict
