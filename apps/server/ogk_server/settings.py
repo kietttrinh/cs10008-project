@@ -37,7 +37,7 @@ class KeyFileError(ValueError):
     """A key file is missing, readable by others, or not a raw Ed25519 key. Never carries key bytes."""
 
 
-_DATA_DIR = Path(__file__).resolve().parents[3] / "data"  # the repo's data/ folder
+DATA_DIR = Path(__file__).resolve().parents[3] / "data"  # the repo's data/ folder
 
 
 class Settings(BaseSettings):
@@ -63,8 +63,8 @@ class Settings(BaseSettings):
     # links in mails (T-085) use it, never the request's Host header (02 §9).
     public_origin: str
     # The built-in catalog and the NT6 allowlist (T-032): read once at startup, a bad file stops the server.
-    categories_file: Path = _DATA_DIR / "categories.csv"
-    nt6_file: Path = _DATA_DIR / "nt6_allowlist.json"
+    categories_file: Path = DATA_DIR / "categories.csv"
+    nt6_file: Path = DATA_DIR / "nt6_allowlist.json"
     log_level: Literal["DEBUG", "INFO", "WARNING"] = "INFO"
     max_body_bytes: int = Field(default=DEFAULT_MAX_BODY_BYTES, ge=1024, le=16 * 1024 * 1024)
 

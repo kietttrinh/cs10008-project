@@ -447,3 +447,64 @@ def test_f1_1_publish_arguments_are_checked(argv: list[str]) -> None:
     with pytest.raises(SystemExit) as caught:
         tool.main(argv)
     assert caught.value.code == 2
+
+
+# --- --preset, --domain, --app-hash (T-032): the rule use cases, before the dashboard page ----------
+
+
+def test_f2_4_preset_publishes_the_6_11_preset_with_one_summary_row(
+    database: pathlib.Path, policy_key: Ed25519PrivateKey, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert tool.main(["--preset", "6-11"]) == 0
+    body = _latest(database).body
+    assert body["category_verdicts"]["social"] == "block" and body["set_by"]["display"] == tool.DEMO_PARENT_DISPLAY
+    assert "olm.vn" in {rule["suffix"] for rule in body["domains"]}  # a row of data/categories.csv
+    assert [row.action for row in _rows(database, AuditLog)][-1] == "policy.preset_applied"
+    capsys.readouterr()
+    assert tool.main(["--preset", "6-11"]) == 0  # again: idempotent
+    assert len(_rows(database, Policy)) == 1 and "unchanged" in capsys.readouterr().out
+
+
+def test_f2_3_domain_publishes_a_rule_and_nt6_is_refused(
+    database: pathlib.Path, policy_key: Ed25519PrivateKey, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert tool.main(["--domain", "chat.example", "social", "block"]) == 0
+    assert _latest(database).body["domains"] == [{"suffix": "chat.example", "category": "social", "verdict": "block"}]
+    capsys.readouterr()
+    assert tool.main(["--domain", "moet.gov.vn", "education", "block"]) == 1  # NT6: never blocked
+    assert "nt6_protected" in capsys.readouterr().err
+    assert len(_rows(database, Policy)) == 1
+
+
+def test_f2_1_app_hash_publishes_a_hash_rule(database: pathlib.Path, policy_key: Ed25519PrivateKey) -> None:
+    digest = "cd" * 32
+    assert tool.main(["--app-hash", digest, "block"]) == 0
+    (rule,) = _latest(database).body["apps"]
+    assert (rule["sha256"], rule["verdict"], rule["name"].endswith(".exe")) == (digest, "block", True)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--domain", "chat.example", "cooking", "block"],
+        ["--domain", "com", "social", "block"],
+        ["--app-hash", "xyz", "block"],
+        ["--app-hash", "cd" * 32, "maybe"],
+        ["--preset", "12-15"],
+    ],
+)
+def test_f2_4_bad_rule_arguments_are_refused_before_anything_runs(
+    database: pathlib.Path, policy_key: Ed25519PrivateKey, argv: list[str]
+) -> None:
+    with pytest.raises(SystemExit):
+        tool.main(argv)
+    assert _rows(database, Policy) == []
+
+
+@pytest.mark.parametrize("argv", [["--preset", "6-11"], ["--domain", "chat.example", "social", "block"]])
+def test_f2_4_rule_flags_refused_without_ogk_env_dev(
+    database: pathlib.Path, policy_key: Ed25519PrivateKey, monkeypatch: pytest.MonkeyPatch, argv: list[str]
+) -> None:
+    monkeypatch.delenv("OGK_ENV", raising=False)
+    assert tool.main(argv) == 2
+    assert _rows(database, Policy) == []
