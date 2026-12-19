@@ -9,6 +9,7 @@ Owner: SV-Server · Task: T-032
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import cached_property
 
 from ogk_server.application.catalog import Catalog, Nt6List, Verdict
 
@@ -33,11 +34,11 @@ class PresetCatalog:
     nt6: Nt6List
     presets: dict[str, dict[str, CategoryPreset]] = field(default_factory=lambda: dict(PRESETS))
 
-    @property
+    @cached_property
     def domain_keys(self) -> frozenset[str]:
         """Suffixes of the catalog: rules for these never count against the parent's own-rule cap."""
         return frozenset(entry.key for entry in self.catalog.domains)
 
-    @property
+    @cached_property
     def app_keys(self) -> frozenset[str]:
         return frozenset(f"name:{entry.key}" for entry in self.catalog.apps)  # the ``app_key`` of a name rule

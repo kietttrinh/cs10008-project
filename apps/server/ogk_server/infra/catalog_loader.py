@@ -28,10 +28,10 @@ from ogk_server.application.catalog import (
 _HEADER = ["domain_or_exe", "category", "age_preset_6_11"]
 _HOSTNAME = re.compile(HOSTNAME_PATTERN)
 _FILE = "categories.csv"
-# A catalog must leave room under the policy limits (20 000 domains, 2 000 apps) for the parent's own
-# rules and stay a small body: a bigger one is a release bug and stops the server (spec T-032 §8).
-MAX_CATALOG_DOMAINS = 5000
-MAX_CATALOG_APPS = 500
+# The catalog goes into every 6-11 child's v1 and is downloaded by the agent without compression, in
+# 30 s, body included: it must stay small (spec T-032 §4). A bigger file is a release bug.
+MAX_CATALOG_DOMAINS = 1000  # ≈ 90 KB of signed body: a policy this size still downloads in a few RTT (net-review)
+MAX_CATALOG_APPS = 200
 
 
 class CatalogError(Exception):
