@@ -6,6 +6,7 @@ Owner: SV-Server · Task: T-044
 from __future__ import annotations
 
 import base64
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -19,7 +20,7 @@ from ogk_agent.platform.fake.clock import FakeClock
 from ogk_agent.store.seen_commands import SeenCommands
 from ogk_core.crypto.signing import sign, verify
 from ogk_core.domain.clock import TrustedTime
-from ogk_core.protocol.messages import COMMAND_KINDS, CommandBody
+from ogk_core.protocol.messages import COMMAND_KINDS, CommandAck, CommandBody
 from ogk_server.application.command_envelope import CommandSigner, wire_time
 from ogk_server.application.ports import CommandRecord
 from ogk_server.infra.field_cipher import PlainFieldCipher
@@ -161,3 +162,10 @@ def test_f4_2_contract_tampered_command_is_refused(tmp_path: Path) -> None:
     env.body["args"] = {"minutes": 240}
     verdict = verifier.check(env)
     assert isinstance(verdict, CommandRejected) and verdict.code == "bad_signature"
+
+
+def test_f4_2_contract_ack_body() -> None:
+    """The agent's ``acknowledge`` writes exactly ``json.dumps({"result", "code"})`` (connected_wiring.py)."""
+    sent = json.dumps({"result": "rejected", "code": "gate_closed"}).encode("utf-8")
+    ack = CommandAck.model_validate_json(sent)
+    assert (ack.result, ack.code) == ("rejected", "gate_closed")
