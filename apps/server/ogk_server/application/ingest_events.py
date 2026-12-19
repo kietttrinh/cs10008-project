@@ -9,41 +9,70 @@ not bound to the authenticated device, or its ``ts`` has no UTC offset, lies mor
 token's, never the body's (Q2). Logs carry counts only: never an ``eid``, ``ts``, ``subject`` or
 ``child_id`` (CLAUDE.md, ARCH §9).
 
+Daily quota (security review M1): once a device has had ``EventQuota``'s limit of events stored on
+the current server day (UTC), every batch is refused with ``EventQuotaExceeded`` (429 until the
+next UTC midnight) before anything is written; the first refusal of the day is audited
+(``device.event_quota_exceeded``, device id only) and logged at WARNING. Only newly stored rows
+count, so a correct agent's retries and rejected rows never use it up.
+
 Owner: SV-Server · Task: T-040
 """
 
 from __future__ import annotations
 
+import math
 import uuid
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import structlog
 from ogk_core.domain.clock import Clock
 from ogk_core.domain.events import UsageEvent
 from ogk_core.protocol.messages import EventBatch, EventBatchReceipt
 
-from ogk_server.application.ports import Actor, DeviceRecord, EventRow, ProfileBindings, UnitOfWork
+from ogk_server.application.ports import (
+    Actor,
+    DeviceRecord,
+    EventQuota,
+    EventRow,
+    ProfileBindings,
+    UnitOfWork,
+)
 
 FUTURE_SKEW = timedelta(minutes=10)
 RETENTION = timedelta(days=90)  # PRIVACY.md §1: events older than this are never kept
 
 CHILD_NOT_BOUND = "child_not_bound"
 TS_OUT_OF_WINDOW = "ts_out_of_window"
+EVENT_QUOTA_AUDIT = "device.event_quota_exceeded"
 
 log = structlog.get_logger(__name__)
 
 
+class EventQuotaExceeded(Exception):
+    """The device's events for today are used up: 429 with ``Retry-After`` = seconds to next UTC midnight."""
+
+    code = "event_quota_exceeded"
+
+    def __init__(self, retry_after: int) -> None:
+        super().__init__(self.code)
+        self.retry_after = retry_after
+
+
 class IngestEvents:
-    def __init__(self, uow: UnitOfWork, clock: Clock, bindings: ProfileBindings) -> None:
+    def __init__(self, uow: UnitOfWork, clock: Clock, bindings: ProfileBindings, quota: EventQuota) -> None:
         self._uow = uow
         self._clock = clock
         self._bindings = bindings
+        self._quota = quota
 
     async def __call__(self, device: DeviceRecord, batch: EventBatch) -> EventBatchReceipt:
         """``device`` comes from the verified token. Returns accepted / duplicate / rejected, in request order."""
-        bound = set(await self._bindings.bound_children(device))
         now = self._clock.wall()
+        day = now.astimezone(UTC).date()
+        if self._quota.exhausted(device.id, day):
+            await self._refuse(device, now)
+        bound = set(await self._bindings.bound_children(device))
         rejected: dict[uuid.UUID, str] = {}  # eid → reason
         rows: dict[uuid.UUID, EventRow] = {}
         for event in batch.events:
@@ -54,6 +83,7 @@ class IngestEvents:
             else:
                 rows[event.eid] = _row(event, device)
         inserted = await self._store(list(rows.values()))
+        self._quota.add(device.id, day, len(inserted))
         receipt = _receipt(batch, rows, rejected, inserted)
         _log(device, receipt, Counter(rejected.values()))
         return receipt
@@ -71,6 +101,18 @@ class IngestEvents:
                 inserted |= await uow.events.add_new(child_rows, Actor.child_view(child_id))
             await uow.commit()
         return inserted
+
+    async def _refuse(self, device: DeviceRecord, now: datetime) -> None:
+        """Audit and log the first refusal of the server day, then raise ``EventQuotaExceeded``."""
+        midnight = datetime.combine(now.astimezone(UTC).date(), datetime.min.time(), UTC)
+        target = f"device:{device.id}"
+        async with self._uow as uow:
+            if not await uow.audit.exists_since(EVENT_QUOTA_AUDIT, target, midnight):
+                await uow.audit.append(Actor.system(), None, EVENT_QUOTA_AUDIT, target)
+                await uow.commit()
+                log.warning("event_quota_exceeded", device_id=str(device.id))
+        retry_after = math.ceil((midnight + timedelta(days=1) - now).total_seconds())
+        raise EventQuotaExceeded(retry_after=max(1, retry_after))
 
 
 def _refusal(child_id: uuid.UUID, ts: datetime, bound: set[uuid.UUID], now: datetime) -> str | None:

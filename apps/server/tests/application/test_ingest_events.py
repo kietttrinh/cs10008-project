@@ -13,11 +13,19 @@ from typing import TYPE_CHECKING
 import pytest
 from ogk_core.domain.events import UsageEvent
 from ogk_core.protocol.messages import EventBatch
-from ogk_server.application.ingest_events import FUTURE_SKEW, RETENTION, IngestEvents
+from ogk_server.application.ingest_events import (
+    EVENT_QUOTA_AUDIT,
+    FUTURE_SKEW,
+    RETENTION,
+    EventQuotaExceeded,
+    IngestEvents,
+)
 from ogk_server.application.ports import DeviceRecord
 from ogk_server.application.profiles import SingleChildBindings
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
+from ogk_server.infra.event_quota import DailyEventQuota
+from ogk_server.infra.models import AuditLog
 from ogk_server.infra.models import UsageEvent as UsageEventRow
 from ogk_server.infra.uow import SqlUnitOfWork
 from sqlalchemy import select
@@ -44,7 +52,7 @@ async def family(seed: Seed) -> Family:
 
 @pytest.fixture
 def ingest(db: Database, clock: FixedClock) -> IngestEvents:
-    return IngestEvents(SqlUnitOfWork(db.sessions, clock), clock, SingleChildBindings())
+    return IngestEvents(SqlUnitOfWork(db.sessions, clock), clock, SingleChildBindings(), DailyEventQuota())
 
 
 def _device(family: Family) -> DeviceRecord:
@@ -143,7 +151,7 @@ async def test_ingest_rejects_another_familys_child_like_an_unknown_one(
 
 
 async def test_ingest_idle_device_rejects_everything(db: Database, clock: FixedClock, family: Family) -> None:
-    ingest = IngestEvents(SqlUnitOfWork(db.sessions, clock), clock, _Bindings())
+    ingest = IngestEvents(SqlUnitOfWork(db.sessions, clock), clock, _Bindings(), DailyEventQuota())
     event = _event(family)
     receipt = await ingest(_device(family), _batch(event))
     assert receipt.rejected == [event.eid]
@@ -153,7 +161,9 @@ async def test_ingest_idle_device_rejects_everything(db: Database, clock: FixedC
 async def test_ingest_stores_rows_of_two_bound_children(db: Database, clock: FixedClock, seed: Seed) -> None:
     first = await seed()
     second = await seed()
-    ingest = IngestEvents(SqlUnitOfWork(db.sessions, clock), clock, _Bindings(first.child_id, second.child_id))
+    ingest = IngestEvents(
+        SqlUnitOfWork(db.sessions, clock), clock, _Bindings(first.child_id, second.child_id), DailyEventQuota()
+    )
     # a device of `first` also bound to the second child (T-084 profiles); device_id must stay the token's
     a, b = _event(first), _event(first, child_id=second.child_id)
     receipt = await ingest(_device(first), _batch(a, b))
@@ -207,7 +217,10 @@ async def test_f3_1_concurrent_batches_store_once(db: Database, clock: FixedCloc
     """A retry while the first request still runs: each eid is accepted in exactly one answer."""
     events = [_event(family, clock=clock) for _ in range(50)]
     batch = _batch(*events)
-    runs = [IngestEvents(SqlUnitOfWork(db.sessions, clock), clock, SingleChildBindings()) for _ in range(2)]
+    runs = [
+        IngestEvents(SqlUnitOfWork(db.sessions, clock), clock, SingleChildBindings(), DailyEventQuota())
+        for _ in range(2)
+    ]
     first, second = await asyncio.gather(*(run(_device(family), batch) for run in runs))
     expected = sorted(e.eid for e in events)
     assert sorted(first.accepted + second.accepted) == expected
@@ -216,7 +229,7 @@ async def test_f3_1_concurrent_batches_store_once(db: Database, clock: FixedCloc
 
 
 async def test_f3_1_logs_counts_only(db: Database, clock: FixedClock, family: Family) -> None:
-    ingest = IngestEvents(SqlUnitOfWork(db.sessions, clock), clock, SingleChildBindings())
+    ingest = IngestEvents(SqlUnitOfWork(db.sessions, clock), clock, SingleChildBindings(), DailyEventQuota())
     stranger = _event(family, child_id=uuid.uuid4())
     stale = _event(family, ts=clock.wall() - RETENTION - timedelta(days=1))
     good = _event(family)
@@ -231,8 +244,69 @@ async def test_f3_1_logs_counts_only(db: Database, clock: FixedClock, family: Fa
 
 
 async def test_f3_1_successful_batch_logs_debug_counts(db: Database, clock: FixedClock, family: Family) -> None:
-    ingest = IngestEvents(SqlUnitOfWork(db.sessions, clock), clock, SingleChildBindings())
+    ingest = IngestEvents(SqlUnitOfWork(db.sessions, clock), clock, SingleChildBindings(), DailyEventQuota())
     with capture_logs() as logs:
         await ingest(_device(family), _batch(_event(family), _event(family)))
     assert [(e["log_level"], e["event"]) for e in logs] == [("debug", "events_ingested")]
     assert (logs[0]["accepted"], logs[0]["duplicate"], logs[0]["rejected"]) == (2, 0, 0)
+
+
+# --- daily quota (security review M1) ---------------------------------------------------------
+
+
+def _quota_ingest(db: Database, clock: FixedClock, limit: int) -> IngestEvents:
+    return IngestEvents(SqlUnitOfWork(db.sessions, clock), clock, SingleChildBindings(), DailyEventQuota(limit=limit))
+
+
+async def _audit_rows(db: Database) -> list[tuple[str, str]]:
+    async with db.sessions() as session:
+        return [(r.action, r.target) for r in (await session.execute(select(AuditLog))).scalars()]
+
+
+async def test_f3_1_daily_quota_refuses_the_next_batch(db: Database, clock: FixedClock, family: Family) -> None:
+    ingest = _quota_ingest(db, clock, limit=3)
+    await ingest(_device(family), _batch(*[_event(family) for _ in range(3)]))
+    with pytest.raises(EventQuotaExceeded) as caught:
+        await ingest(_device(family), _batch(_event(family)))
+    assert caught.value.retry_after == 53_098  # 09:15:02 UTC → next UTC midnight
+    assert len(await _stored(db)) == 3
+
+
+async def test_f3_1_daily_quota_counts_only_stored_rows(db: Database, clock: FixedClock, family: Family) -> None:
+    """A resent batch (duplicates) and rejected rows never use up the quota of a correct agent."""
+    ingest = _quota_ingest(db, clock, limit=3)
+    batch = _batch(_event(family), _event(family))
+    for _ in range(3):
+        await ingest(_device(family), batch)
+    await ingest(_device(family), _batch(*[_event(family, child_id=uuid.uuid4()) for _ in range(5)]))
+    receipt = await ingest(_device(family), _batch(_event(family)))
+    assert len(receipt.accepted) == 1
+
+
+async def test_f3_1_daily_quota_audits_once_per_day(db: Database, clock: FixedClock, family: Family) -> None:
+    ingest = _quota_ingest(db, clock, limit=1)
+    await ingest(_device(family), _batch(_event(family)))
+    with capture_logs() as logs:
+        for _ in range(3):
+            with pytest.raises(EventQuotaExceeded):
+                await ingest(_device(family), _batch(_event(family)))
+    assert await _audit_rows(db) == [(EVENT_QUOTA_AUDIT, f"device:{family.device_id}")]
+    assert [(e["log_level"], e["event"]) for e in logs] == [("warning", "event_quota_exceeded")]
+
+
+async def test_f3_1_daily_quota_reopens_the_next_day(db: Database, clock: FixedClock, family: Family) -> None:
+    ingest = _quota_ingest(db, clock, limit=1)
+    await ingest(_device(family), _batch(_event(family)))
+    with pytest.raises(EventQuotaExceeded):
+        await ingest(_device(family), _batch(_event(family)))
+    clock.advance(timedelta(seconds=53_098))
+    receipt = await ingest(_device(family), _batch(_event(family, clock=clock)))
+    assert len(receipt.accepted) == 1
+
+
+async def test_f3_1_daily_quota_is_per_device(db: Database, clock: FixedClock, family: Family, seed: Seed) -> None:
+    ingest = _quota_ingest(db, clock, limit=1)
+    other = await seed()
+    await ingest(_device(family), _batch(_event(family)))
+    receipt = await ingest(_device(other), _batch(_event(other)))
+    assert len(receipt.accepted) == 1

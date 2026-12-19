@@ -1,4 +1,4 @@
-<!-- source: PRIVACY.md sha256: a0a6e7ef1f82531edef7929e9e370e0467fee1f87266b38fdadd2588fd52d124 — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: 38092ffa13e24e4a7065ca8304f50f6f04448053bc767bed2912134e2bfdab6c — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
@@ -89,6 +89,8 @@ When a parent registers or asks for a password reset (T-085), their email addres
 | `prev_hash`, `hash` | Detect modified/deleted log entries | 1 year | Not displayed |
 
 The `device.clock_tamper_detected` row is written by the system when the child's PC reports that its clock was changed: it holds only the device id and the time (no clock skew, no IP), at most 1 row per hour per device. Like every audit row it is kept 1 year, even after the device is removed. The child is meant to see it together with the changes to their own rules (NT5); no tray or audit-page screen shows it yet, so until a task delivers that the child cannot see what is reported.
+
+The `device.event_quota_exceeded` row is written by the system when a PC has had more than 20 000 events accepted in one day (server UTC day; about 300 a day is normal), i.e. a broken agent or a device token used to upload fake data (T-040): it holds only the device id and the time (no event, no IP), at most 1 row per day per device. Events past the cap are **not stored**. Like every audit row it is kept 1 year, even after the device is removed, and no screen shows it yet (as for the row above).
 
 The `policy.quota_updated` and `policy.schedule_updated` rows are written when a parent edits the rules (T-020): each holds the old and new quota or schedule grid, the parent's account id and IP, and the new version number. Like every audit row they are kept 1 year even after the child is deleted, because they are the evidence of who changed the rules and when (NT5). The IP is kept for the same reason as the `ip` column above: to notice a stranger using a parent account to change the rules. The child can see these rows but not the IP.
 

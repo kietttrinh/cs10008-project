@@ -23,6 +23,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from ogk_server.api.body import BodyRejected
 from ogk_server.application.enroll import EnrollCodeExpired, EnrollCodeNotFound, EnrollCodeUsed, EnrollError
 from ogk_server.application.heartbeat import DeviceMismatch, DeviceNotActive, HeartbeatError
+from ogk_server.application.ingest_events import EventQuotaExceeded
 from ogk_server.application.policy_sync import ChildIdRequired, NoPolicy
 from ogk_server.application.ports import NotFound
 from ogk_server.application.publish_policy import PolicyConflict
@@ -89,6 +90,12 @@ async def _body_rejected(_request: Request, exc: Exception) -> JSONResponse:
     return problem(exc.status, exc.code)  # 400 / 413 / 415; never an echo of the body
 
 
+async def _event_quota_exceeded(_request: Request, exc: Exception) -> JSONResponse:
+    if not isinstance(exc, EventQuotaExceeded):  # a real check: asserts vanish under -O
+        raise exc
+    return problem(429, exc.code, headers={"Retry-After": str(exc.retry_after)})
+
+
 async def _not_authenticated(_request: Request, _exc: Exception) -> JSONResponse:
     return problem(401, "not_authenticated")
 
@@ -147,6 +154,7 @@ def install_problem_handlers(app: FastAPI) -> None:
     """Map every error the API can raise to a problem+json response."""
     app.add_exception_handler(EnrollError, _enroll_error)
     app.add_exception_handler(BodyRejected, _body_rejected)
+    app.add_exception_handler(EventQuotaExceeded, _event_quota_exceeded)
     app.add_exception_handler(HeartbeatError, _heartbeat_error)
     app.add_exception_handler(InvalidRefresh, _invalid_refresh)
     app.add_exception_handler(NoPolicy, _no_policy)

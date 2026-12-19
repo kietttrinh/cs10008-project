@@ -18,6 +18,7 @@ from ogk_core.protocol.messages import EventBatch, EventBatchReceipt
 from ogk_server.api.problems import PROBLEM_JSON
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
+from ogk_server.infra.event_quota import DailyEventQuota
 from ogk_server.infra.models import UsageEvent as UsageEventRow
 from sqlalchemy import func, select
 from structlog.testing import capture_logs
@@ -338,3 +339,20 @@ async def test_f3_1_logs_counts_only(app: FastAPI, call: Call, clock: FixedClock
     assert any(e["event"] == "events_rejected" and e["child_not_bound"] == 1 for e in logs)
     for value in (stranger["eid"], stranger["child_id"], stranger["ts"], "secret.exe"):
         assert value not in text
+
+
+# --- daily quota (security review M1) ---------------------------------------------------------
+
+
+async def test_f3_1_event_flood_hits_the_daily_quota(
+    app: FastAPI, call: Call, db: Database, clock: FixedClock, family: Family, seed: Seed
+) -> None:
+    """A device sending fresh eids past its daily cap gets 429 until midnight; others are unaffected."""
+    app.state.event_quota = DailyEventQuota(limit=4)
+    assert (await _send(call, app, family, [_event(family, clock) for _ in range(4)])).status_code == 200
+    refused = await _send(call, app, family, [_event(family, clock)])
+    _problem(refused, 429, "event_quota_exceeded")
+    assert refused.headers["Retry-After"] == "53098"
+    assert await _count(db) == 4
+    other = await seed()
+    assert (await _send(call, app, other, [_event(other, clock)])).status_code == 200
