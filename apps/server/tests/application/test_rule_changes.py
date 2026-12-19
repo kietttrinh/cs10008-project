@@ -9,10 +9,19 @@ import copy
 import uuid
 from typing import Any
 
+import pytest
 from ogk_core.protocol.messages import PolicyBody
-from ogk_server.application.policy_changes import is_noop
+from ogk_server.application.catalog import Nt6List
+from ogk_server.application.policy_changes import RuleRejected, is_noop
 from ogk_server.application.policy_edit import default_policy_body
-from ogk_server.application.rule_changes import SetCategoryRule, SetSafeSearch
+from ogk_server.application.rule_changes import (
+    RemoveAppRule,
+    RemoveDomainRule,
+    SetAppRule,
+    SetCategoryRule,
+    SetDomainRule,
+    SetSafeSearch,
+)
 
 CHILD = uuid.UUID("0192f0c4-7a1e-7c3b-9a55-1f2e3d4c5b6a")
 
@@ -61,3 +70,60 @@ def test_f2_5_set_safesearch() -> None:
     assert out["safesearch"] == "moderate"
     assert _only_changed(base, out) == {"safesearch"}
     assert is_noop(SetSafeSearch("strict"), base)
+
+
+NT6 = Nt6List(frozenset({"moet.gov.vn"}))
+HASH = "b" * 64
+
+
+def test_f2_3_set_domain_rule_adds_and_replaces_one_rule_per_suffix() -> None:
+    base = _base(domains=[{"suffix": "a.example", "category": "games", "verdict": "limit"}])
+    out = SetDomainRule("B.Example.", "social", "block", NT6).apply(base)  # case and trailing dot are normalised
+    assert out["domains"][-1] == {"suffix": "b.example", "category": "social", "verdict": "block"}
+    again = SetDomainRule("a.example", "games", "block", NT6).apply(out)
+    assert [r["verdict"] for r in again["domains"]] == ["block", "block"]  # replaced in place, no duplicate
+    assert _only_changed(base, out) == {"domains"}
+
+
+def test_f2_3_set_domain_rule_removes_duplicates_of_the_same_suffix() -> None:
+    twin = {"suffix": "a.example", "category": "games", "verdict": "limit"}
+    out = SetDomainRule("a.example", "games", "allow", NT6).apply(_base(domains=[twin, twin]))
+    assert out["domains"] == [{"suffix": "a.example", "category": "games", "verdict": "allow"}]
+
+
+def test_f2_3_nt6_refuses_block_and_limit_but_not_allow_and_not_a_parent_domain() -> None:
+    for verdict in ("block", "limit"):
+        for suffix in ("moet.gov.vn", "portal.moet.gov.vn"):
+            with pytest.raises(RuleRejected) as raised:
+                SetDomainRule(suffix, "education", verdict, NT6).apply(_base())  # type: ignore[arg-type]
+            assert raised.value.code == "nt6_protected"
+    assert SetDomainRule("moet.gov.vn", "education", "allow", NT6).apply(_base())["domains"]
+    assert SetDomainRule("gov.vn", "adult", "block", NT6).apply(_base())["domains"]  # a parent of an NT6 entry
+
+
+def test_f2_3_remove_domain_rule_and_removing_an_absent_one_is_a_noop() -> None:
+    base = _base(domains=[{"suffix": "a.example", "category": "games", "verdict": "limit"}])
+    assert RemoveDomainRule("A.example").apply(base)["domains"] == []
+    assert is_noop(RemoveDomainRule("zzz.example"), base)
+    assert is_noop(SetDomainRule("a.example", "games", "limit", NT6), base)
+
+
+def test_f2_1_app_rules_by_hash_and_by_name_coexist() -> None:
+    base = _base()
+    by_name = SetAppRule(None, "Game.exe", "games", "limit").apply(base)
+    both = SetAppRule(HASH, "game.exe", "games", "block").apply(by_name)
+    assert [(r["sha256"], r["verdict"]) for r in both["apps"]] == [(None, "limit"), (HASH, "block")]
+    replaced = SetAppRule(None, "GAME.EXE", "games", "block").apply(both)  # the name key is case-folded
+    assert [(r["sha256"], r["verdict"]) for r in replaced["apps"]] == [(None, "block"), (HASH, "block")]
+
+
+def test_f2_1_remove_app_rule_by_hash_or_by_name_touches_only_that_one() -> None:
+    base = _base(
+        apps=[
+            {"sha256": None, "name": "game.exe", "category": "games", "verdict": "limit"},
+            {"sha256": HASH, "name": "game.exe", "category": "games", "verdict": "block"},
+        ]
+    )
+    assert [r["sha256"] for r in RemoveAppRule(HASH, "game.exe").apply(base)["apps"]] == [None]
+    assert [r["sha256"] for r in RemoveAppRule(None, "GAME.exe").apply(base)["apps"]] == [HASH]
+    assert is_noop(RemoveAppRule("c" * 64, "game.exe"), base)

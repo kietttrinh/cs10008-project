@@ -34,11 +34,11 @@ def _by_key(rules: list[JsonObject], key: Callable[[JsonObject], str]) -> dict[s
     return {key(rule): rule for rule in rules}  # the last rule for a key wins, as on the PC
 
 
-def _domain_key(rule: JsonObject) -> str:
+def domain_key(rule: JsonObject) -> str:
     return str(rule["suffix"]).lower().rstrip(".")
 
 
-def _app_key(rule: JsonObject) -> str:
+def app_key(rule: JsonObject) -> str:
     sha = rule.get("sha256")
     return f"hash:{sha}" if sha else f"name:{str(rule['name']).casefold()}"
 
@@ -106,15 +106,15 @@ def rule_audit_changes(old: JsonObject, new: JsonObject, *, list_rules: bool = T
     rows = _category_rows(old, new, version) + _budget_rows(old, new, version)
     if list_rules:
         rows += _rule_rows(
-            _by_key(old["domains"], _domain_key),
-            _by_key(new["domains"], _domain_key),
+            _by_key(old["domains"], domain_key),
+            _by_key(new["domains"], domain_key),
             (DOMAIN_BLOCKED, DOMAIN_UNBLOCKED, DOMAIN_RULE_UPDATED),
             ("suffix", "category", "verdict"),
             version,
         )
         rows += _rule_rows(
-            _by_key(old["apps"], _app_key),
-            _by_key(new["apps"], _app_key),
+            _by_key(old["apps"], app_key),
+            _by_key(new["apps"], app_key),
             (APP_BLOCKED, APP_UNBLOCKED, APP_RULE_UPDATED),
             ("name", "sha256", "category", "verdict"),
             version,
