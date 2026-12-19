@@ -5,7 +5,7 @@ Clients (the agent, the tray's translations) switch on ``code`` and never parse 
 Validation errors list *where* the input is wrong (``loc``, ``type``, ``msg``) but never echo the
 input itself: it may be a pairing code or a token.
 
-Owner: SV-Server · Task: T-011, T-012, T-020
+Owner: SV-Server · Task: T-011, T-012, T-020, T-040
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from ogk_server.api.body import BodyRejected
 from ogk_server.application.enroll import EnrollCodeExpired, EnrollCodeNotFound, EnrollCodeUsed, EnrollError
 from ogk_server.application.heartbeat import DeviceMismatch, DeviceNotActive, HeartbeatError
 from ogk_server.application.policy_sync import ChildIdRequired, NoPolicy
@@ -82,6 +83,12 @@ async def _policy_conflict(_request: Request, exc: Exception) -> JSONResponse:
     return problem(409, exc.code, current_version=exc.current_version)
 
 
+async def _body_rejected(_request: Request, exc: Exception) -> JSONResponse:
+    if not isinstance(exc, BodyRejected):  # a real check: asserts vanish under -O
+        raise exc
+    return problem(exc.status, exc.code)  # 400 / 413 / 415; never an echo of the body
+
+
 async def _not_authenticated(_request: Request, _exc: Exception) -> JSONResponse:
     return problem(401, "not_authenticated")
 
@@ -139,6 +146,7 @@ async def _unexpected(_request: Request, _exc: Exception) -> JSONResponse:
 def install_problem_handlers(app: FastAPI) -> None:
     """Map every error the API can raise to a problem+json response."""
     app.add_exception_handler(EnrollError, _enroll_error)
+    app.add_exception_handler(BodyRejected, _body_rejected)
     app.add_exception_handler(HeartbeatError, _heartbeat_error)
     app.add_exception_handler(InvalidRefresh, _invalid_refresh)
     app.add_exception_handler(NoPolicy, _no_policy)
