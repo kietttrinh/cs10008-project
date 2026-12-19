@@ -1,4 +1,5 @@
-"""Parent API (dashboard backend): quotas and grids (F1.1, F1.2), child profiles (F4.1), pairing codes (F4.5).
+"""Parent API (dashboard backend): quotas and grids (F1.1, F1.2), child profiles (F4.1), pairing codes (F4.5),
+the daily and weekly report (F3.2).
 
 ``PUT /children/{child_id}/policy`` (T-020), ``POST /children`` and ``POST /enroll-codes`` (T-050).
 
@@ -8,7 +9,7 @@ the body is read (300/min), call one use case, return its result. The parent com
 client address is audited, never taken from the body. Logs carry ids and outcomes only: never the
 rules, the grids or the parent's name.
 
-Owner: SV-Server · Task: T-020, T-050
+Owner: SV-Server · Task: T-020, T-041, T-050
 """
 
 from __future__ import annotations
@@ -33,7 +34,9 @@ from ogk_server.application.policy_edit import PolicyEdit
 from ogk_server.application.ports import Actor, UnitOfWork
 from ogk_server.application.publish_policy import PublishPolicy
 from ogk_server.auth.deps import current_parent
-from ogk_server.infra.uow import get_uow
+from ogk_server.infra.uow import get_read_uow, get_uow
+from ogk_server.web.reports import GetChildToday, GetWeekReport
+from ogk_server.web.viewmodels import ChildTodayVM, WeekVM
 
 log = structlog.get_logger(__name__)
 
@@ -130,6 +133,15 @@ def get_issue_enroll_code(request: Request, uow: UnitOfWork = Depends(get_uow)) 
     return IssueEnrollCode(uow, request.app.state.clock)
 
 
+def get_child_today(request: Request, uow: UnitOfWork = Depends(get_read_uow)) -> GetChildToday:  # noqa: B008
+    state = request.app.state
+    return GetChildToday(uow, state.field_cipher, state.clock)
+
+
+def get_week_report(request: Request, uow: UnitOfWork = Depends(get_read_uow)) -> GetWeekReport:  # noqa: B008
+    return GetWeekReport(uow, request.app.state.clock)
+
+
 @router.post("/children", status_code=201, response_model=CreateChildResponse)
 async def create_child(
     body: CreateChildRequest,
@@ -183,3 +195,31 @@ async def put_policy(
     result = await use_case(actor, child_id, edit, body.base_version, ip)
     log.info("policy_published", child_id=str(child_id), version=result.version, changed=result.changed)
     return PublishResponse(version=result.version, changed=result.changed)
+
+
+@router.get("/children/{child_id}/report/today", response_model=ChildTodayVM)
+async def report_today(
+    child_id: uuid.UUID,
+    response: Response,
+    actor: Actor = Depends(current_parent),  # noqa: B008
+    use_case: GetChildToday = Depends(get_child_today),  # noqa: B008
+) -> ChildTodayVM:
+    """The child's day: time used against the quota, top 10 apps and sites, blocks, requests, PCs.
+
+    404 not your child (same body as an unknown id); 401 no session; 429 too many requests.
+    Read from ``daily_rollup``, so it can trail the child's PC by one rollup round (5 minutes).
+    """
+    response.headers["Cache-Control"] = "no-store"  # a child's activity is never kept by a shared phone's cache
+    return await use_case(actor, child_id)
+
+
+@router.get("/children/{child_id}/report/week", response_model=WeekVM)
+async def report_week(
+    child_id: uuid.UUID,
+    response: Response,
+    actor: Actor = Depends(current_parent),  # noqa: B008
+    use_case: GetWeekReport = Depends(get_week_report),  # noqa: B008
+) -> WeekVM:
+    """The last 7 local days: seconds per day and per category (all six categories always present)."""
+    response.headers["Cache-Control"] = "no-store"
+    return await use_case(actor, child_id)
