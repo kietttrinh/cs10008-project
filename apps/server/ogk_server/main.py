@@ -30,6 +30,7 @@ from ogk_server.api.v1.agent import router as agent_router
 from ogk_server.api.v1.auth import login_router as auth_login_router
 from ogk_server.api.v1.auth import router as auth_router
 from ogk_server.api.v1.parent import router as parent_router
+from ogk_server.api.v1.ws import router as ws_router
 from ogk_server.application.command_envelope import CommandSigner
 from ogk_server.application.login import new_unknown_account_throttle
 from ogk_server.application.profiles import SingleChildBindings
@@ -64,6 +65,8 @@ COMMAND_BURST = 5  # per device: 5 at once, then one every 30 s (spec T-044 D7)
 COMMAND_REFILL_SEC = 30
 ACK_PER_MINUTE = 30  # per device (spec T-044 D7)
 ACK_BURST = 10
+WS_CONNECT_PER_MINUTE = 6  # per device (spec T-044 D7): a reconnect storm after a server restart
+WS_CONNECT_BURST = 3
 LOGIN_PER_MINUTE = 10  # 04 §5.2, /auth/login only
 PARENT_IP_PER_MINUTE = 300  # parent API before authentication (spec T-050 Q6)
 SESSION_PER_MINUTE = 60  # parent API per session after authentication
@@ -103,6 +106,7 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
 
     app.include_router(agent_router, prefix="/api/v1")
     app.include_router(parent_router, prefix="/api/v1")
+    app.include_router(ws_router, prefix="/api/v1")
     app.include_router(auth_login_router, prefix="/api/v1")
     app.include_router(auth_router, prefix="/api/v1")
     app.include_router(web_router)
@@ -167,6 +171,9 @@ def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
     )
     state.ack_limiter = TokenBucketLimiter(  # per device: 10 at once, then one every 2 s
         capacity=ACK_BURST, period_sec=60 * ACK_BURST / ACK_PER_MINUTE, clock=clock
+    )
+    state.ws_connect_limiter = TokenBucketLimiter(  # per device: 3 at once, then one every 10 s
+        capacity=WS_CONNECT_BURST, period_sec=60 * WS_CONNECT_BURST / WS_CONNECT_PER_MINUTE, clock=clock
     )
     state.command_limiter = TokenBucketLimiter(  # per device: the agent keeps 512 used command ids (D7)
         capacity=COMMAND_BURST, period_sec=COMMAND_BURST * COMMAND_REFILL_SEC, clock=clock
