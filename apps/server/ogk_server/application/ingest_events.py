@@ -81,9 +81,7 @@ def _refusal(child_id: uuid.UUID, ts: datetime, bound: set[uuid.UUID], now: date
     return None
 
 
-def _row(event: object, device: DeviceRecord) -> EventRow:
-
-    assert isinstance(event, UsageEvent)
+def _row(event: UsageEvent, device: DeviceRecord) -> EventRow:
     return EventRow(
         eid=event.eid,
         ts=event.ts,
