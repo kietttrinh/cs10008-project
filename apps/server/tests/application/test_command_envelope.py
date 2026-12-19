@@ -1,0 +1,163 @@
+"""CommandSigner: a stored command always signs to the same bytes, and the agent accepts them.
+
+Owner: SV-Server · Task: T-044
+"""
+
+from __future__ import annotations
+
+import base64
+import uuid
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import get_args
+
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from ogk_agent.modules.command_registry import CommandKind
+from ogk_agent.modules.command_verifier import CommandAccepted, CommandRejected, CommandVerifier
+from ogk_agent.platform.fake.clock import FakeClock
+from ogk_agent.store.seen_commands import SeenCommands
+from ogk_core.crypto.signing import sign, verify
+from ogk_core.domain.clock import TrustedTime
+from ogk_core.protocol.messages import COMMAND_KINDS, CommandBody
+from ogk_server.application.command_envelope import CommandSigner, wire_time
+from ogk_server.application.ports import CommandRecord
+from ogk_server.infra.field_cipher import PlainFieldCipher
+from ogk_server.infra.models import COMMAND_KINDS as MODEL_KINDS
+
+KEY = Ed25519PrivateKey.generate()
+KID = "srv-test"
+NOW = datetime(2026, 12, 19, 10, 0, 0, 123456, tzinfo=UTC)
+DEVICE, CHILD = uuid.uuid4(), uuid.uuid4()
+
+
+class _Signer:
+    kid = KID
+
+    def sign(self, body: dict[str, object]) -> bytes:
+        return base64.b64decode(sign(KEY, body, KID).sig)
+
+
+class _Cipher:
+    """Visible in the test: an ``enc:`` prefix, so a missing decrypt shows up."""
+
+    def encrypt(self, plaintext: str) -> str:
+        return f"enc:{plaintext}"
+
+    def decrypt(self, stored: str) -> str:
+        assert stored.startswith("enc:")
+        return stored.removeprefix("enc:")
+
+
+def _record(**changes: object) -> CommandRecord:
+    base: dict[str, object] = {
+        "id": uuid.uuid4(),
+        "device_id": DEVICE,
+        "child_id": CHILD,
+        "kind": "add_minutes",
+        "args": {"minutes": 15},
+        "created_by": uuid.uuid4(),
+        "actor_display_enc": "enc:Mẹ",
+        "created_at": NOW,
+        "not_after": NOW + timedelta(minutes=5),
+        "status": "pending",
+        "result": None,
+        "code": None,
+        "acked_at": None,
+    }
+    return CommandRecord(**{**base, **changes})  # type: ignore[arg-type]
+
+
+def _signer() -> CommandSigner:
+    return CommandSigner(_Signer(), _Cipher())
+
+
+def test_f4_2_command_kinds_match_everywhere() -> None:
+
+    assert COMMAND_KINDS == tuple(get_args(CommandKind))
+    assert set(COMMAND_KINDS) == set(MODEL_KINDS)
+
+
+def test_f4_2_wire_time_is_whole_seconds_utc_z() -> None:
+    assert wire_time(NOW) == "2026-12-19T10:00:00Z"
+    assert wire_time(datetime(2026, 12, 19, 17, 0, tzinfo=UTC).astimezone()) == "2026-12-19T17:00:00Z"
+
+
+def test_f4_2_command_envelope_deterministic() -> None:
+    record = _record()
+    first, second = _signer().sign(record), _signer().sign(record)
+    assert first.model_dump_json() == second.model_dump_json()
+    assert first.body == {
+        "cmd_id": str(record.id),
+        "device_id": str(DEVICE),
+        "child_id": str(CHILD),
+        "kind": "add_minutes",
+        "args": {"minutes": 15},
+        "actor_display": "Mẹ",
+        "issued_at": "2026-12-19T10:00:00Z",
+        "not_after": "2026-12-19T10:05:00Z",
+    }
+
+
+def test_f4_2_system_command_has_no_actor_display() -> None:
+    record = _record(kind="refresh_policy", args={}, created_by=None, actor_display_enc=None)
+    assert "actor_display" not in _signer().body(record)
+
+
+def test_f4_2_sign_system_is_ephemeral_and_unsigned_by_a_person() -> None:
+    env = _signer().sign_system("refresh_policy", DEVICE, CHILD, NOW)
+    body = CommandBody.model_validate(verify({KID: KEY.public_key()}, env))
+    assert (body.kind, body.child_id, body.actor_display) == ("refresh_policy", str(CHILD), None)
+    assert wire_time(body.not_after) == "2026-12-19T10:05:00Z"
+    assert _signer().sign_system("refresh_policy", DEVICE, CHILD, NOW).body["cmd_id"] != env.body["cmd_id"]
+
+
+def test_f4_2_plain_cipher_is_accepted_too() -> None:
+    record = _record(actor_display_enc="Bố")
+    assert CommandSigner(_Signer(), PlainFieldCipher()).body(record)["actor_display"] == "Bố"
+
+
+# ---- contract: what the server signs is what the agent accepts ----------------------------------
+def _agent_verifier(folder: Path, child_id: uuid.UUID = CHILD) -> tuple[CommandVerifier, FakeClock]:
+    clock = FakeClock()
+    trusted = TrustedTime(clock)
+    trusted.sync(NOW)
+    verifier = CommandVerifier(
+        {KID: KEY.public_key()},
+        device_id=str(DEVICE),
+        trusted_time=trusted,
+        seen=SeenCommands(folder / "seen.json", trusted.now),
+        knows_kind=set(COMMAND_KINDS).__contains__,
+        child_id=str(child_id),
+    )
+    return verifier, clock
+
+
+@pytest.mark.parametrize(
+    ("kind", "args"),
+    [("lock", {}), ("unlock", {}), ("unlock", {"minutes": 30}), ("add_minutes", {"minutes": 15})],
+)
+def test_f4_2_contract_agent_accepts_server_command(tmp_path: Path, kind: str, args: dict[str, int]) -> None:
+    verifier, _ = _agent_verifier(tmp_path)
+    verdict = verifier.check(_signer().sign(_record(kind=kind, args=args)))
+    assert isinstance(verdict, CommandAccepted), verdict
+    assert verdict.command.actor_display == "Mẹ"
+
+
+def test_f4_2_contract_agent_accepts_the_nudge(tmp_path: Path) -> None:
+    verifier, _ = _agent_verifier(tmp_path)
+    assert isinstance(verifier.check(_signer().sign_system("refresh_policy", DEVICE, CHILD, NOW)), CommandAccepted)
+
+
+def test_f4_2_contract_agent_refuses_a_command_for_another_child(tmp_path: Path) -> None:
+    verifier, _ = _agent_verifier(tmp_path, child_id=uuid.uuid4())
+    verdict = verifier.check(_signer().sign(_record()))
+    assert isinstance(verdict, CommandRejected) and verdict.code == "wrong_child"
+
+
+def test_f4_2_contract_tampered_command_is_refused(tmp_path: Path) -> None:
+    verifier, _ = _agent_verifier(tmp_path)
+    env = _signer().sign(_record(kind="add_minutes", args={"minutes": 15}))
+    env.body["args"] = {"minutes": 240}
+    verdict = verifier.check(env)
+    assert isinstance(verdict, CommandRejected) and verdict.code == "bad_signature"
