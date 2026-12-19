@@ -29,9 +29,20 @@ from ogk_server.infra.repositories import (
     SqlEnrollCodeRepo,
     SqlPolicyRepo,
     SqlRefreshTokenRepo,
+    SqlRollupRepo,
 )
 
-_REPOS = ("children", "parents", "sessions", "devices", "enroll_codes", "refresh_tokens", "policies", "audit")
+_REPOS = (
+    "children",
+    "parents",
+    "sessions",
+    "devices",
+    "enroll_codes",
+    "refresh_tokens",
+    "policies",
+    "rollups",
+    "audit",
+)
 
 
 class SqlUnitOfWork:
@@ -44,6 +55,7 @@ class SqlUnitOfWork:
     enroll_codes: SqlEnrollCodeRepo
     refresh_tokens: SqlRefreshTokenRepo
     policies: SqlPolicyRepo
+    rollups: SqlRollupRepo
     audit: SqlAuditRepo
 
     def __init__(
@@ -75,6 +87,7 @@ class SqlUnitOfWork:
         self.enroll_codes = SqlEnrollCodeRepo(self._session)
         self.refresh_tokens = SqlRefreshTokenRepo(self._session)
         self.policies = SqlPolicyRepo(self._session)
+        self.rollups = SqlRollupRepo(self._session)
         self.audit = SqlAuditRepo(self._session, self._clock)
         return self
 
