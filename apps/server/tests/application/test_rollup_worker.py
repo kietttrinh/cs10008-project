@@ -54,3 +54,14 @@ async def test_f3_2_worker_survives_a_failed_round() -> None:
         await _run(roll_up, 3)
     assert seen == [90, 2, 2]
     assert [e["event"] for e in logs if e["log_level"] == "error"] == ["rollup_round_failed"]
+
+
+def test_f3_2_seven_day_round_is_about_hourly_whatever_the_interval() -> None:
+    assert RollupWorker(_never, 300)._week_every == 12
+    assert RollupWorker(_never, 10)._week_every == 360  # a demo at 10 s still folds a week once an hour
+    assert RollupWorker(_never, 3600)._week_every == 1
+    assert [window_days(n, 1) for n in (1, 2, 3)] == [90, 7, 7]
+
+
+async def _never(days: int) -> RollupReport:
+    return RollupReport(children=0, failed=0)

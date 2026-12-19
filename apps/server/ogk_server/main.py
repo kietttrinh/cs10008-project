@@ -179,7 +179,8 @@ def _start_rollup(app: FastAPI, settings: Settings) -> asyncio.Task[None] | None
     if settings.rollup_sec == 0:
         return None
     state = app.state
-    roll_up = RollUpUsage(SqlUnitOfWork(state.db.sessions, state.clock), state.clock)
+    reads = SqlUnitOfWork(state.db.read_sessions, state.clock, read_only=True)  # reads never queue for the write lock
+    roll_up = RollUpUsage(SqlUnitOfWork(state.db.sessions, state.clock), state.clock, reads)
     return asyncio.create_task(RollupWorker(roll_up, settings.rollup_sec).run())
 
 

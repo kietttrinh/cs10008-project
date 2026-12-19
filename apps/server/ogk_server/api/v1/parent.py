@@ -207,7 +207,7 @@ async def report_today(
     """The child's day: time used against the quota, top 10 apps and sites, blocks, requests, PCs.
 
     404 not your child (same body as an unknown id); 401 no session; 429 too many requests.
-    Read from ``daily_rollup``, so it can trail the child's PC by one rollup round (5 minutes).
+    Read from ``daily_rollup``, so it can trail the child's PC by about 6 minutes (next heartbeat + one round).
     """
     response.headers["Cache-Control"] = "no-store"  # a child's activity is never kept by a shared phone's cache
     return await use_case(actor, child_id)
