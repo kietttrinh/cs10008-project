@@ -23,6 +23,15 @@ class RuleRejected(Exception):
         self.code = code
 
 
+class RuleLimitReached(Exception):
+    """The change would make the policy longer than the signed format allows (409 ``rule_limit_reached``).
+
+    Carries no text of the input: the rules are what a family blocks.
+    """
+
+    code = "rule_limit_reached"
+
+
 class PolicyChange(Protocol):
     def apply(self, body: JsonObject) -> JsonObject:
         """A new body with this change applied; ``body`` is never mutated. May raise ``RuleRejected``."""

@@ -19,8 +19,8 @@ import structlog
 from ogk_core.domain.clock import Clock
 
 from ogk_server.application.policy_builder import PolicyBuilder
-from ogk_server.application.policy_changes import is_noop
-from ogk_server.application.policy_edit import PolicyEdit, audit_changes
+from ogk_server.application.policy_changes import PolicyChange, is_noop
+from ogk_server.application.policy_edit import audit_changes
 from ogk_server.application.ports import Actor, NotFound, PolicyNudger, PolicySigner, UnitOfWork, VersionTaken
 
 log = structlog.get_logger(__name__)
@@ -51,9 +51,13 @@ class PublishPolicy:
         self._nudger = nudger
 
     async def __call__(
-        self, actor: Actor, child_id: uuid.UUID, edit: PolicyEdit, base_version: int, ip: str | None
+        self, actor: Actor, child_id: uuid.UUID, edit: PolicyChange, base_version: int | None, ip: str | None
     ) -> PublishResult:
         """Publish ``edit`` as the child's next policy; ``base_version`` is the version the parent saw.
+
+        ``base_version=None`` applies ``edit`` on the latest version without a version check: for
+        single-rule edits, which name one key and so never overwrite another tab's change (spec T-032 Q3).
+        ``RuleRejected`` (422) and ``RuleLimitReached`` (409) are raised before anything is written.
 
         Raises ``NotFound`` (not the parent's child, or not a parent: 404, 04 §5.5) before
         ``PolicyConflict`` (``base_version`` is stale), so a stranger learns nothing about versions.
@@ -75,7 +79,7 @@ class PublishPolicy:
             return await uow.policies.latest_version(child_id, actor)
 
     async def _publish(
-        self, actor: Actor, child_id: uuid.UUID, edit: PolicyEdit, base_version: int, ip: str | None
+        self, actor: Actor, child_id: uuid.UUID, edit: PolicyChange, base_version: int | None, ip: str | None
     ) -> PublishResult:
         """One transaction: store the next version, or report the latest one if ``edit`` changes nothing."""
         async with self._uow as uow:
@@ -83,7 +87,7 @@ class PublishPolicy:
             latest = await uow.policies.latest(child_id, actor)
             current = 0 if latest is None else latest.version
             unchanged = latest is not None and is_noop(edit, latest.body)
-            if base_version > current or (base_version < current and not unchanged):
+            if base_version is not None and (base_version > current or (base_version < current and not unchanged)):
                 raise PolicyConflict(current)
             if unchanged:
                 # Already in force: a resent form, or a retry whose 200 was lost (the page still shows the

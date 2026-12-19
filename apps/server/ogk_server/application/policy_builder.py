@@ -17,7 +17,7 @@ from ogk_core.domain.clock import Clock
 from ogk_core.domain.schedule import MINUTES_PER_DAY, Schedule
 from pydantic import ValidationError
 
-from ogk_server.application.policy_changes import PolicyChange
+from ogk_server.application.policy_changes import PolicyChange, RuleLimitReached
 from ogk_server.application.policy_edit import POLICY_LIFETIME, PolicyEdit, default_policy_body, next_body
 from ogk_server.application.ports import Actor, ChildRecord, NewPolicy, PolicyRecord, PolicySigner
 
@@ -47,7 +47,9 @@ class PolicyBuilder:
         version = 1 if latest is None else latest.version + 1
         try:
             body = next_body(base, change, policy_id=policy_id, version=version, issued_at=issued_at, display=display)
-        except ValidationError:  # its text quotes the input (names, stored fields) and would reach the logs
+        except ValidationError as error:  # its text quotes the input (names, stored fields) and would reach the logs
+            if any(item["type"] == "too_long" for item in error.errors()):
+                raise RuleLimitReached from None  # apps / domains / budgets past the signed format's limits
             raise ValueError("invalid policy body") from None
         return NewPolicy(
             id=policy_id,
