@@ -382,6 +382,8 @@ class TokenRefreshRequest(BaseModel):
 COMMAND_KINDS = ("lock", "unlock", "add_minutes", "refresh_policy", "purge")
 """Kinds the server may create; the agent's registry and ``infra.models`` keep the same list (a test checks it)."""
 MAX_COMMAND_MINUTES = 240
+MAX_ACTOR_DISPLAY = 64
+"""Characters (not bytes) of ``actor_display``; the server cuts a longer session name to this (review #123)."""
 _MINUTES_REQUIRED = frozenset({"add_minutes"})
 _MINUTES_FORBIDDEN = frozenset({"lock", "refresh_policy", "purge"})
 # `[0-9]` instead of `\d`, which also matches digits of other scripts.
@@ -440,7 +442,7 @@ class CommandBody(BaseModel):
     child_id: _CanonicalUuid | None = None
     kind: str = Field(pattern=r"^[a-z_]{1,32}$")
     args: CommandArgs
-    actor_display: Annotated[str, Field(min_length=1, max_length=64)] | None = None
+    actor_display: Annotated[str, Field(min_length=1, max_length=MAX_ACTOR_DISPLAY)] | None = None
     issued_at: _CommandTime
     not_after: _CommandTime
 

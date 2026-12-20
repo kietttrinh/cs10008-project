@@ -135,6 +135,32 @@ async def test_f4_2_send_command_without_a_display_name_signs_none(db: Database,
     assert "actor_display" not in pusher.sent[0][1].body
 
 
+@pytest.mark.parametrize(
+    ("display", "signed"),
+    [
+        ("A" * 65, "A" * 64),  # longer than the agent's limit: cut, never refused (the PC must still lock)
+        ("Ba Nội " + "ă" * 60, "Ba Nội " + "ă" * 57),  # counted in characters, not bytes
+        ("  Mẹ  ", "Mẹ"),
+        ("", None),
+        ("   \t", None),  # a blank name is dropped: the agent shows its own fallback
+    ],
+    ids=["65_chars", "vietnamese_65_chars", "padded", "empty", "blank"],
+)
+async def test_f4_2_send_command_display_fits_the_agent(
+    db: Database, seed: Seed, display: str, signed: str | None
+) -> None:
+    """Review #123 item 3: the agent drops a body whose name breaks 1–64 visible characters, with no ack."""
+    family = await seed()
+    pusher = RecordingPusher(db)
+    await _use_case(db, pusher)(_parent(family, display), family.device_id, family.child_id, "lock", None, IP)
+    [(_, envelope)] = pusher.sent
+    body = CommandBody.model_validate(verify({KID: KEY.public_key()}, envelope))
+    assert body.actor_display == signed
+    async with db.read_sessions() as session:
+        row = (await session.execute(select(Command))).scalar_one()
+    assert row.actor_display_enc == (None if signed is None else f"enc:{signed}")
+
+
 async def test_f4_2_send_command_idor_404(db: Database, seed: Seed) -> None:
     family, other = await seed(), await seed()
     revoked = await seed(device_status="revoked")

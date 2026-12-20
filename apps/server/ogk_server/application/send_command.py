@@ -5,7 +5,8 @@ audit row → commit. Only after the commit is the command signed and pushed to 
 an ack can never arrive for a row that does not exist yet. The push only queues a frame and can never
 fail the request: if the PC is not connected, the next heartbeat carries the same signed command.
 
-The sender's name comes from the session's ``Actor``, never from the request body (NT4).
+The sender's name comes from the session's ``Actor``, never from the request body (NT4). It is fitted to
+the agent's ``CommandBody`` before signing: a name the agent refuses would drop the whole command.
 
 Owner: SV-Server · Task: T-044
 """
@@ -19,6 +20,7 @@ from typing import Literal
 
 import structlog
 from ogk_core.domain.clock import Clock
+from ogk_core.protocol.messages import MAX_ACTOR_DISPLAY
 
 from ogk_server.application.command_envelope import COMMAND_LIFETIME, CommandSigner
 from ogk_server.application.ports import (
@@ -36,6 +38,16 @@ log = structlog.get_logger(__name__)
 
 ParentCommandKind = Literal["lock", "unlock", "add_minutes"]
 AUDIT_ACTION = "command.issued"
+
+
+def display_for_child(display: str | None) -> str | None:
+    """The session name as the agent accepts it: trimmed, at most ``MAX_ACTOR_DISPLAY`` characters, else ``None``.
+
+    Cut, never refused: refusing would leave the parent unable to lock the PC because of their own name.
+    A blank name becomes ``None`` and the lock screen shows its fallback text (review #123, item 3).
+    """
+    name = (display or "").strip()[:MAX_ACTOR_DISPLAY].rstrip()
+    return name or None
 
 
 @dataclass(frozen=True)
@@ -88,10 +100,14 @@ class SendCommand:
             kind=kind,
             args={} if minutes is None else {"minutes": minutes},
             created_by=sender,
-            actor_display_enc=None if actor.display is None else self._cipher.encrypt(actor.display),
+            actor_display_enc=self._encrypted_display(actor.display),
             created_at=now,
             not_after=now + COMMAND_LIFETIME,
         )
+
+    def _encrypted_display(self, display: str | None) -> str | None:
+        name = display_for_child(display)
+        return None if name is None else self._cipher.encrypt(name)
 
     async def _store(
         self, actor: Actor, device_id: uuid.UUID, command: NewCommand, minutes: int | None, ip: str | None
