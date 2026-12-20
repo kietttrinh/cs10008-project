@@ -58,6 +58,11 @@ class LiveTrayController:
             return
         self._safe_send(ipc.QueryView(view=cast(Literal["today", "rules", "changes"], view)))
 
+    def on_request_submitted(self, req: object) -> None:
+        """Forward a validated ChildRequest emitted by RequestDialog as-is."""
+        if isinstance(req, ipc.ChildRequest):
+            self._safe_send(req)
+
     def on_request(self, kind: str, subject: str = "") -> None:
         """Forward a child request click as ChildRequest."""
         if kind not in _VALID_REQUESTS:

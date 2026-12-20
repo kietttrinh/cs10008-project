@@ -57,8 +57,9 @@ class LivePipeAdapter(QObject):
         self.message_received.connect(tray.handle, Qt.ConnectionType.QueuedConnection)
         self.connected.connect(self._on_connected, Qt.ConnectionType.QueuedConnection)
         self.disconnected.connect(self.report_timer.stop, Qt.ConnectionType.QueuedConnection)
+        self.disconnected.connect(tray.on_disconnected, Qt.ConnectionType.QueuedConnection)
         tray.open_view.connect(self.controller.on_view)
-        tray.child_request.connect(self.controller.on_request)
+        tray.child_request_submitted.connect(self.controller.on_request_submitted)
 
     def _on_connected(self) -> None:
         self.controller.report_once()
