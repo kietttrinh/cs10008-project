@@ -30,8 +30,17 @@ class FakePipeConnection:
     Owner: SV-Client · Task: T-015
     """
 
-    def __init__(self, session_id: int | None, *, capacity: int = 0) -> None:
+    def __init__(
+        self,
+        session_id: int | None,
+        *,
+        capacity: int = 0,
+        peer_pid: int | None = None,
+        peer_creation_time: int | None = None,
+    ) -> None:
         self._session_id = session_id
+        self._peer_pid = peer_pid
+        self._peer_creation_time = peer_creation_time
         self._inbound: asyncio.Queue[bytes] = asyncio.Queue()
         self._buffer = bytearray()
         self.delivered: asyncio.Queue[bytes] = asyncio.Queue(maxsize=capacity)
@@ -40,6 +49,14 @@ class FakePipeConnection:
     @property
     def session_id(self) -> int | None:
         return self._session_id
+
+    @property
+    def peer_pid(self) -> int | None:
+        return self._peer_pid
+
+    @property
+    def peer_creation_time(self) -> int | None:
+        return self._peer_creation_time
 
     def client_send(self, data: bytes) -> None:
         self._inbound.put_nowait(data)
@@ -112,8 +129,17 @@ class FakePipeServer:
             self._waiting = asyncio.Queue()
             self.running = True
 
-    def connect(self, session_id: int | None, *, capacity: int = 0) -> FakePipeConnection:
-        connection = FakePipeConnection(session_id, capacity=capacity)
+    def connect(
+        self,
+        session_id: int | None,
+        *,
+        capacity: int = 0,
+        peer_pid: int | None = None,
+        peer_creation_time: int | None = None,
+    ) -> FakePipeConnection:
+        connection = FakePipeConnection(
+            session_id, capacity=capacity, peer_pid=peer_pid, peer_creation_time=peer_creation_time
+        )
         self._connections.append(connection)
         self._waiting.put_nowait(connection)
         return connection

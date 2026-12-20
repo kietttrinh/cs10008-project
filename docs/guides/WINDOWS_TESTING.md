@@ -127,9 +127,84 @@ Use a disposable test VM: the commands add Windows Firewall rules and machine-wi
    Get-NetFirewallRule -DisplayName "OGK*"
    ```
 
-   If `doh-apply` prints `doh_apply_failed`, run `doh-restore` before trying again.
+   If `doh-apply` prints `doh_apply_failed`, run `doh-apply` again: it builds the new rule set next to the old one, checks it and only then removes the old one, so a failure never removes protection. Do not run `doh-restore` after a failed apply; it removes all hardening and is only for switching the protections off. `doh_apply_busy` means another `doh-apply` or `doh-restore` is running.
+
+   T-083 checks on the VM (Administrator): the rules of one apply share the group `OGK-hard-<id>` (`Get-NetFirewallRule -PolicyStore PersistentStore | Where-Object Group -like "OGK-hard-*"`); after a second `doh-apply` only one such group is left. Read back one rule and confirm the program path and remote address spelling match the plan: `Get-NetFirewallRule -Group "OGK-hard-*" | Get-NetFirewallApplicationFilter`, `... | Get-NetFirewallAddressFilter`. Create an unrelated rule and a legacy `OGK block DoH legacy` rule without a group, run `doh-apply`, and confirm only the unrelated rule and the new group remain. Kill `doh-apply` once while it is adding rules and once while it is removing the old rules, run it again after each kill, and probe a fresh TCP and UDP connection to a blocked port throughout: the old protection must hold until the new set is enabled. Run two `doh-apply` windows at once: the second prints `doh_apply_busy`.
 
 7. Stop the agent with Ctrl+C, then give the adapters their DNS settings back with `.\.venv\Scripts\python.exe -I -m ogk_agent.service dns-restore`. For a VM with the service installed, use `sc.exe sdshow OGKService` and `icacls "$env:ProgramData\OGK"` to confirm that the Standard child account has neither service stop rights nor write access to the data folder.
+
+### T-092 F2.3 and F2.6 DNS suite (`dns_suite.py`)
+
+The suite only passes when the filter itself answers. A name that the upstream resolver rejects (NXDOMAIN) does not count as blocked, and an allow name that does not exist upstream fails the run, so the VM needs working internet and a **signed policy that blocks the to-block names**. Everything runs in a **normal** PowerShell window on the VM desktop, from the repository root, after `uv sync --all-packages --python 3.12`. The suite ends with a `RESULT: PASS` or `RESULT: FAIL (<reasons>)` line that always matches the exit code (0, 1, or 2 for unusable test data).
+
+**The negative baseline (step 4) is mandatory. A positive run without it is void.** Why: the suite counts a name as blocked when both answers are `0.0.0.0` and `::`, and it cannot tell who wrote that sinkhole. A filtering upstream resolver (a family DNS service, a router with parental control) can answer `0.0.0.0` by itself, and the run would then credit OGK with blocks it did not make. Run step 4 on the same VM and network first or right after step 3: only if every to-block row is `NOT BLOCKED` without a policy does the positive run show OGK's own work.
+
+1. Sign a policy that blocks the to-block names and write the agent's `config.toml`. `--print-sign-args` leaves out the DoH hosts (the agent blocks them from `doh_endpoints.csv`) and subdomains (their signed parent rule must catch them) and names them on stderr. If the data is invalid (for example the five `doh` rows differ from `data/doh_endpoints.csv`) the command exits with 2 and prints the reason on stderr. The variables are set outside the script block so that they survive it; inside, `$ErrorActionPreference = 'Stop'` makes the first `throw` end the whole block, which a pasted multi-line sequence would otherwise not do.
+
+   ```powershell
+   $root = Join-Path $env:LOCALAPPDATA "OGK-T092-test"
+   $data = Join-Path $root "OGK"
+   & {
+       $ErrorActionPreference = 'Stop'
+       if (Test-Path $root) { throw "Remove $root before a new run." }
+       $signArgs = (uv run python apps/agent/devkit/dns_suite.py --print-sign-args) -split ' '
+       if ($LASTEXITCODE -ne 0) { throw "dns_suite.py --print-sign-args failed: fix data/test_domains.csv" }
+       uv run python apps/agent/devkit/sign_policy.py --now --version 1 @signArgs --out "$data"
+       if ($LASTEXITCODE -ne 0) { throw "sign_policy.py failed (a folder that already has keys.json makes it exit 2)" }
+       $child = (Get-Content -Raw (Join-Path $data "policy.json") | ConvertFrom-Json).body.child_id
+       "child_id = `"$child`"" | Set-Content -Encoding ascii (Join-Path $data "config.toml")
+   }
+   ```
+
+2. Start the agent with the test tray in this window and leave it open. The window's `ProgramData` is redirected to `$root`, so the original value is saved first and put back in the cleanup. Expect the `DEV TRAY STAND-IN` banner and `state=running`, and `policy_activated` in `%ProgramData%\OGK\logs\agent.log` under `$root`.
+
+   ```powershell
+   $oldPD = $env:ProgramData
+   $env:Path = "$(Join-Path (Resolve-Path .venv).Path 'Scripts');$env:Path"
+   $env:ProgramData = $root
+   python -m ogk_agent.service debug --dev-tray
+   ```
+
+3. In a **second** window run the suite (it queries `127.0.0.1:53`):
+
+   ```powershell
+   uv run python apps/agent/devkit/dns_suite.py
+   ```
+
+   Expect exit code 0 (`$LASTEXITCODE`), `Strict to-block figure (test plan): 30/30`, `DoH hosts blocked: 5/5`, `False positives: 0`, `Unresolvable allow rows: 0`, `No answer: 0 (...)`, four `PASS` lines for SafeSearch and the last line `RESULT: PASS`. Paste the whole report. A `No answer` line names the cause (timeouts, rcode errors such as `A=servfail, AAAA=refused`, or other).
+
+4. **Mandatory baseline: prove that the suite can fail.** Stop the agent with Ctrl+C. Give the adapters their DNS settings back **first**, in the window where `ProgramData` still points at `$root` (that is where the DNS backup is), and delete the folder **only if `dns-restore` succeeded**. Deleting `$root` first, or after a failed restore, would throw the backup away and leave a statically configured adapter pointing at loopback, so the next start would answer SERVFAIL instead of the expected negative result. The check is on one line so that a pasted block cannot run the delete after a failure:
+
+   ```powershell
+   .\.venv\Scripts\python.exe -I -m ogk_agent.service dns-restore
+   if ($LASTEXITCODE -eq 0) { Remove-Item -Recurse -Force $root } else { Write-Warning "dns-restore failed (exit $LASTEXITCODE): $root is kept because it holds the DNS backup. Do not delete it; see the note below." }
+   ```
+
+   Then start the agent again **in the same window, without a policy** (it only forwards). Run only this command: the PATH and `ProgramData` are still set from step 2, and repeating the whole step 2 block would overwrite `$oldPD` with the redirected value, so the cleanup could never put the real one back.
+
+   ```powershell
+   python -m ogk_agent.service debug --dev-tray
+   ```
+
+   In the second window run the suite again. Expect exit code 1, `RESULT: FAIL (...)` and all 30 to-block rows listed as `NOT BLOCKED`: the `.example` and `.test` ones with `NXDOMAIN` (the upstream answered, not the filter) and the DoH hosts with a real address. If any to-block group counts a block here (for example `social: 1/8` instead of `0/8`), the upstream resolver sinkholes that name by itself and the positive run of step 3 is void: change the upstream or the network and repeat both runs. Before T-092 this run printed 25 of 30 as blocked. With a policy active but without block names, the five DoH hosts are still sinkholed (25 `NOT BLOCKED`, `DoH hosts blocked: 5/5`), which shows that the DoH list works on its own.
+
+   Note, not yet verified on a VM: whether `dns-restore` needs an elevated window, and that a failed restore really leaves `$root` and its backup in place. Both are checked in the VM run. If `dns-restore` prints an access error, do not delete anything. In the first window print the folder with `$root`, then open an Administrator window and paste that **absolute path** (a new window has no `$root`), for example:
+
+   ```powershell
+   $env:ProgramData = 'C:\Users\<you>\AppData\Local\OGK-T092-test'   # the value that `$root` printed
+   & 'C:\<path to the repository>\.venv\Scripts\python.exe' -I -m ogk_agent.service dns-restore
+   ```
+
+   When it prints success, go back to the first window and run the two lines above again. Write the finding into this note.
+
+5. If the suite prints `invalid test data` (exit code 2), the CSV differs from the test plan: fix `data/test_domains.csv`, never the suite. If it prints `UNRESOLVABLE`, replace that name with a real one. Clean up in this order: stop the agent, `dns-restore` (while `ProgramData` is still `$root`), delete the folder and put the variable back, the last two **only if the restore succeeded**:
+
+   ```powershell
+   .\.venv\Scripts\python.exe -I -m ogk_agent.service dns-restore
+   if ($LASTEXITCODE -eq 0) { Remove-Item -Recurse -Force $root; $env:ProgramData = $oldPD } else { Write-Warning "dns-restore failed (exit $LASTEXITCODE): $root and ProgramData are left as they are so that you can retry." }
+   ```
+
+Run it on the VM and paste the results before the PR leaves Draft. The scoring rules and the exit codes are covered offline by `apps/agent/tests/devkit/test_dns_suite.py` and `apps/agent/tests/service/test_dns_suite_integration.py` (the real `DnsGuard` over UDP with an in-memory upstream, including a full `main()` run that exits 0 with the demo policy and 1 without a policy).
 
 ### T-064 DNS-over-TLS to the upstream resolver (`dot_mode`)
 
@@ -534,17 +609,19 @@ Use the VM's local console with a Windows Standard account. Start the stand-in i
 
 ### T-079 lock coordinator
 
-From the repository root on Windows, run the coordinator tests with the fake presenter and launcher.
+From the repository root on Windows, run the coordinator tests with the fake presenter.
 
 ```powershell
 uv run pytest apps/agent/tests/modules/test_lock_coordinator.py -q
 ```
 
-The tests cover state transitions, acknowledgement and unlock races, simulated relaunch and give-up, and the enforcement gate. T-015 wires the coordinator into the agent when `config.toml` has `lock_mode = "overlay"`. The real tray window and the tray launcher are still pending.
+The tests cover state transitions, acknowledgement and unlock races, and the enforcement gate. The coordinator runs in `lock_mode = "overlay"`. T-101 owns relaunch and give-up in both modes.
 
 Once the real tray window is available, use a Windows VM with a Standard child account. Check that the real window appears, terminate the tray and verify that it relaunches and restores the overlay, press Ctrl+Alt+Del while the overlay is up, and verify that approving more time clears the overlay within 5 seconds. These checks require the integrated build.
 
 ### T-015 named pipe and tray stand-in
+
+The scripted stand-in commands below describe the original development setup. With T-101, use the installed LocalSystem service and a stand-in frozen and installed at the pinned path for positive pipe checks. A script run under the development interpreter is now a wrong-image peer. Use the T-101 checklist for launch and recovery.
 
 Use the VM's local console (not Remote Desktop: the pipe accepts only the console session, and `OGK_DEV_ANY_SESSION` applies only to `--dev-tray`) and a Windows Standard account for the child. Run the commands from the repository folder after `uv sync --all-packages --python 3.12`; the child account needs read access to it.
 
@@ -583,11 +660,34 @@ Use the VM's local console (not Remote Desktop: the pipe accepts only the consol
 
 7. Other session (needs a second local account): with no stand-in running, switch user without signing the child out and run the stand-in from the child's background session (for example from a scheduled task or a delayed start). Expect no `connected` state to last and `pipe_session_refused` in `agent.log`.
 
-8. Overlay mode: add `lock_mode = "overlay"` on a new line of `config.toml`, sign the policy again with `--version 2`, and restart both. Expect `received=lock_screen` instead of `received=lock`; the stand-in only acknowledges, so nothing is drawn or locked. Close it and expect `lock_tray_relaunch_refused`, then `lock_tray_unavailable` in `agent.log` (the launcher cannot start a tray yet).
+8. Overlay mode: add `lock_mode = "overlay"` on a new line of `config.toml`, sign the policy again with `--version 2`, and restart both. Expect `received=lock_screen` instead of `received=lock`; the stand-in only acknowledges, so nothing is drawn or locked. Use the T-101 checklist to verify replacement after loss of the tray.
 
 9. Clean shutdown: with the stand-in connected, press Ctrl+C in the agent window. It must exit within a few seconds with no `python.exe` of the agent left, and the stand-in prints `disconnected`. Repeat steps 3 and 9 with the installed service (T-013 scripts) so that the pipe is created by SYSTEM. Finish with `.\.venv\Scripts\python.exe -m ogk_agent.service dns-restore` (same `$env:ProgramData`) and remove the test folder and `game.exe`.
 
 Paste back: the test results, the stand-in output and the codes found in `agent.log`. Do not paste account names or session numbers.
+
+### T-101 Tray launch and recovery
+
+Use the Windows 10 VM's basic console with the installed LocalSystem service and live tray. RDP and enhanced sessions exercise a different desktop. For launcher and pipe debugging before the live tray is ready, freeze the repository's tray stand-in as an `asInvoker` executable and install it at the pinned path in a disposable VM. Use the admin account to prepare fixtures while the service and tray are stopped. Confirm that the build is installed in 64-bit Program Files with protected permissions and that its frozen manifest requests `asInvoker`.
+
+| Behaviour | How | Observable pass condition |
+|---|---|---|
+| Logon starts the tray | Log on as the Standard child. | Icon visible in the notification area within 10 seconds of the desktop appearing. |
+| Kill and relaunch in both lock modes | In each mode, end `ogk-tray.exe` with Task Manager as the Standard child. | New tray process and usable icon within 10 seconds. Record the time from kill to usable icon separately from logon. |
+| Missing image | As admin, stop service and tray, move the exe aside, start the service, then log on as the child. Use a snapshot before `doh-apply` or run `doh-restore` first. | No tray. Parent sees `SUSPENDED_NO_UI` with `tray_unavailable`. Record each probe separately. The blocked app starts and stays running, a policy-denied DNS name is allowed, and a due lock leaves the desktop unlocked. |
+| Recovery after restoring the image | Restore the exe at the same path. | Tray starts on the 30-second recovery cadence, the gate opens and enforcement resumes. |
+| Split-token administrator | Log on as an administrator and inspect the tray in Process Explorer. | Tray runs at medium integrity with elevation disabled. |
+| Split-token administrator with a full token | Log on as a split-token administrator. If `WTSQueryUserToken` returns the full token, check the launch result and enforcement state. | The service refuses the launch with `token_elevated` or `token_integrity` and suspends enforcement under NT1. This is the safe result. |
+| Non-ASCII profile | Log on as the child using a profile name with accented characters. | Tray starts and connects. |
+| Lookalike peer | Use a renamed tray stand-in outside the install directory in the same console session. Use `devkit/pipe_squat.py` separately to check that another server cannot claim the name while the service listens. | Lookalike client is dropped on connect, the gate stays closed while the real tray is absent, and the real tray can connect. |
+| Hung tray | Suspend the tray in Process Explorer before its `Hello`. | It sends no `Hello`. The supervisor terminates and replaces it on schedule. |
+| Qt plugin environment | Set `QT_PLUGIN_PATH` to a marker plugin's directory in the child's user environment, then log on again. | Process Explorer's module list shows that the marker plugin is absent from the tray process. |
+| Qt offscreen environment | Set `QT_QPA_PLATFORM=offscreen` in the child's `HKCU\Environment`, then log on again. | The tray icon is visible in the notification area. |
+| Logon screen | Boot to the logon screen and wait 60 seconds. | Zero launch attempts and zero `TrayUnavailable` events. |
+| Explorer restart (O1) | With a healthy pipe, end and restart `explorer.exe`. | Record whether the icon returns and the state of the gate. The gate currently stays open while the icon is absent if the pipe stays healthy. |
+| Parent session (O2) | Log on as the parent on the basic console. | Record that the tray starts and enforcement applies to the parent until T-084 maps accounts to profiles. |
+
+Record only timings, event codes and pass conditions. Stop the service before upgrading the tray bundle.
 
 ### T-090 TodayReport and the per-program ledger
 

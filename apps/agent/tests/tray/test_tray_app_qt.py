@@ -452,6 +452,44 @@ def test_f1_4_grace_window_drag_moves_position(qapp, tmp_path):
     win.dismiss()
 
 
+def test_f1_3_qt_lock_workstation_and_thread_safe_bridge_wiring(qapp, tmp_path):
+    import threading
+
+    from tray.__main__ import LivePipeAdapter
+    from tray.app import TrayApp
+    from tray.bridge import NamedPipeBridge
+    from tray.desktop import FakeDesktopMonitor
+    from tray.prefs import PrefsStore
+    from tray.presenter import TrayPresenter
+
+    tr = Translator(locale="en")
+    prefs = PrefsStore(tmp_path / "prefs.json")
+    desktop = FakeDesktopMonitor(idle_sec=4, fg_exe="notepad.exe")
+    app = TrayApp(tr, TrayPresenter(tr), prefs, on_lock=desktop.lock)
+
+    decision = ipc.DecisionView(kind="quota", subject="", category="", reason_code="quota_exhausted", set_by="Mom")
+    app.handle(ipc.ShowLockScreen(generation=1, decision=decision))
+    assert desktop.lock_calls == 0
+
+    app.handle(ipc.LockNow(decision=decision))
+    assert desktop.lock_calls == 1
+
+    # Verify a message emitted from a worker thread safely updates TrayApp on the Qt thread.
+    bridge = NamedPipeBridge(transport_factory=lambda: None, session_id=1)  # type: ignore[arg-type,return-value]
+    adapter = LivePipeAdapter(app, bridge, desktop)
+    worker = threading.Thread(
+        target=lambda: adapter.message_received.emit(
+            ipc.StatusUpdate(phase="ACTIVE", remaining_sec=600, quota_sec=3600)
+        )
+    )
+    worker.start()
+    worker.join(timeout=2)
+    qapp.processEvents()
+
+    assert app.icon.toolTip() == "10 minutes left today"
+    adapter.stop()
+
+
 def test_nt4_blocked_window_dismissed_on_grace_and_lock(qapp, tmp_path):
     _tr, _prefs, app = _make(tmp_path, "en")
     domain_decision = ipc.DecisionView(
