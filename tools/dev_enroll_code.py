@@ -4,6 +4,9 @@
     OGK_ENV=dev uv run python tools/dev_enroll_code.py --child <child-id>  # an existing child
     OGK_ENV=dev uv run python tools/dev_enroll_code.py --demo-policy       # next signed policy of the demo child
     OGK_ENV=dev uv run python tools/dev_enroll_code.py --publish --quota 3 3 [--night-lock | --all-open]
+    OGK_ENV=dev uv run python tools/dev_enroll_code.py --preset 6-11       # the age preset (T-032)
+    OGK_ENV=dev uv run python tools/dev_enroll_code.py --domain chat.example social block
+    OGK_ENV=dev uv run python tools/dev_enroll_code.py --app-hash <sha256> block
 
 Every command runs **only** with ``OGK_ENV=dev`` exactly (spec T-050 §2): a server started without
 ``OGK_ENV`` is closed, and real codes and policies come from the parent's dashboard, not from a
@@ -42,8 +45,10 @@ import asyncio
 import base64
 import getpass
 import os
+import re
 import sys
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -51,13 +56,18 @@ from typing import Any
 from ogk_core.crypto.signing import sign
 from ogk_core.domain.schedule import MINUTES_PER_DAY, Schedule
 from ogk_core.protocol.messages import PolicyBody
+from ogk_server.application.catalog import CATEGORIES, VERDICTS
 from ogk_server.application.emails import normalise_email
 from ogk_server.application.enroll import CONSENT_VERSION, ENROLL_CODE_TTL, IssueEnrollCode
+from ogk_server.application.policy_changes import PolicyChange, RuleLimitReached, RuleRejected
 from ogk_server.application.policy_edit import PolicyEdit
 from ogk_server.application.ports import Actor
+from ogk_server.application.presets import PRESETS, PresetCatalog
 from ogk_server.application.publish_policy import PolicyConflict, PublishPolicy, PublishResult
+from ogk_server.application.rule_changes import ApplyPreset, SetAppRule, SetDomainRule
 from ogk_server.auth.email_lookup import EmailHasher
 from ogk_server.auth.passwords import PasswordService
+from ogk_server.infra.catalog_loader import load_catalog, load_nt6
 from ogk_server.infra.clock import SystemClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.field_cipher import PlainFieldCipher
@@ -65,7 +75,16 @@ from ogk_server.infra.models import Child, Parent, Policy
 from ogk_server.infra.nudger import NoPolicyNudge
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.uow import SqlUnitOfWork
-from ogk_server.settings import LOOKUP_KEY_LEN, KeyFileError, Settings, SigningKey, load_raw_key, load_signing_key
+from ogk_server.settings import (
+    DATA_DIR,
+    LOOKUP_KEY_LEN,
+    KeyFileError,
+    Settings,
+    SigningKey,
+    load_raw_key,
+    load_signing_key,
+)
+from ogk_server.web.rules_page import GetRulesPage
 from ogk_server.web.schedule_settings import GetScheduleSettings
 from pydantic import ValidationError
 from sqlalchemy import func, make_url, select
@@ -255,6 +274,30 @@ async def publish_edit(
         await db.dispose()
 
 
+async def publish_change(
+    database_url: str, key: SigningKey, make_change: Callable[[PresetCatalog], PolicyChange], *, versioned: bool
+) -> tuple[PublishResult, uuid.UUID]:
+    """Publish one rule change as the demo parent, through the real ``PublishPolicy`` (T-032).
+
+    ``versioned`` posts the version just read as ``base_version`` (the preset, like its route); a
+    single-rule edit passes ``None`` and applies on the latest version, like its route.
+    """
+    source = PresetCatalog(load_catalog(DATA_DIR / "categories.csv"), load_nt6(DATA_DIR / "nt6_allowlist.json"))
+    db = Database(database_url)
+    try:
+        parent_id, child_id = await _ensure_demo_family(db)
+        actor = Actor.parent(parent_id, display=DEMO_PARENT_DISPLAY)
+        clock = SystemClock()
+        base_version = None
+        if versioned:
+            page = await GetRulesPage(SqlUnitOfWork(db.read_sessions, clock, read_only=True))(actor, child_id)
+            base_version = page.policy_version
+        publish = PublishPolicy(SqlUnitOfWork(db.sessions, clock), Ed25519PolicySigner(key), NoPolicyNudge(), clock)
+        return await publish(actor, child_id, make_change(source), base_version, None), child_id
+    finally:
+        await db.dispose()
+
+
 def _server_policy_key() -> SigningKey | None:
     """The policy key from the server's own ``OGK_*`` settings; None (and a message) if unusable."""
     try:
@@ -288,6 +331,16 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
     target.add_argument("--child", type=uuid.UUID, help="id of an existing child")
     target.add_argument("--demo-policy", action="store_true", help="sign and store the demo child's next policy")
     target.add_argument("--publish", action="store_true", help="publish the demo child's quotas/grids (PublishPolicy)")
+    target.add_argument("--preset", choices=sorted(PRESETS), help="apply an age preset to the demo child's policy")
+    target.add_argument(
+        "--domain",
+        nargs=3,
+        metavar=("SUFFIX", "CATEGORY", "VERDICT"),
+        help="set the demo child's rule for a domain (NT6 domains are refused)",
+    )
+    target.add_argument(
+        "--app-hash", nargs=2, metavar=("SHA256", "VERDICT"), help="set a rule for an executable by its SHA-256"
+    )
     parser.add_argument(
         "--quota", nargs=2, type=_minutes, metavar=("WEEKDAY", "WEEKEND"), help="daily minutes, with --publish"
     )
@@ -300,7 +353,22 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
         parser.error("--quota, --night-lock and --all-open need --publish")
     if args.publish and not edits:
         parser.error("--publish needs --quota and/or --night-lock / --all-open")
+    _check_rule_arguments(parser, args)
     return args
+
+
+def _check_rule_arguments(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Refuse a bad ``--domain`` / ``--app-hash`` before anything runs (the use case validates again)."""
+    if args.domain is not None:
+        suffix, category, verdict = args.domain
+        if category not in CATEGORIES or verdict not in VERDICTS or "." not in suffix.strip("."):
+            parser.error(
+                "--domain needs SUFFIX (two labels or more), a CATEGORY of the six and ALLOW/BLOCK/LIMIT in lower case"
+            )
+    if args.app_hash is not None:
+        digest, verdict = args.app_hash
+        if not re.fullmatch(r"[0-9a-f]{64}", digest) or verdict not in VERDICTS:
+            parser.error("--app-hash needs 64 lower-case hex digits and a VERDICT (allow, block, limit)")
 
 
 def _minutes(text: str) -> int:
@@ -347,6 +415,34 @@ def _publish(database_url: str, args: argparse.Namespace) -> int:
     return 0
 
 
+def _rule(database_url: str, args: argparse.Namespace) -> int:
+    key = _server_policy_key()
+    if key is None:
+        return 2
+    if args.preset is not None:
+        make_change: Callable[[PresetCatalog], PolicyChange] = lambda source: ApplyPreset(args.preset, source)  # noqa: E731
+    elif args.domain is not None:
+        suffix, category, verdict = args.domain
+        make_change = lambda source: SetDomainRule(suffix, category, verdict, source.nt6, source.domain_keys)  # noqa: E731
+    else:
+        digest, verdict = args.app_hash
+        make_change = lambda _source: SetAppRule(digest, "dev-app.exe", "uncategorized", verdict)  # noqa: E731
+    try:
+        result, child_id = asyncio.run(
+            publish_change(database_url, key, make_change, versioned=args.preset is not None)
+        )
+    except PolicyConflict as conflict:
+        print(f"conflict: someone published v{conflict.current_version} meanwhile; run it again", file=sys.stderr)
+        return 1
+    except (RuleRejected, RuleLimitReached) as refused:
+        print(f"refused: {refused.code}", file=sys.stderr)
+        return 1
+    state = "published" if result.changed else "unchanged, nothing published"
+    print(f"Policy v{result.version} for child {child_id}: {state} (kid {key.kid})")
+    print(f"db: {describe_database(database_url)}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parse(argv)
     if os.environ.get("OGK_ENV") != "dev":
@@ -367,6 +463,8 @@ def main(argv: list[str] | None = None) -> int:
 def _run(args: argparse.Namespace, database_url: str) -> int:
     if args.publish:
         return _publish(database_url, args)
+    if args.preset is not None or args.domain is not None or args.app_hash is not None:
+        return _rule(database_url, args)
     if args.demo_policy:
         return _demo_policy(database_url)
     try:

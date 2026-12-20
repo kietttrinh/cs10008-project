@@ -15,6 +15,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from ogk_core.crypto.signing import verify
 from ogk_core.domain.policy_parser import parse_policy_body
 from ogk_core.protocol.messages import SignedEnvelope
+from ogk_server.application.catalog import Catalog, CatalogEntry, Nt6List
 from ogk_server.application.children import (
     MAX_CHILDREN,
     BirthYearOutOfRange,
@@ -24,6 +25,7 @@ from ogk_server.application.children import (
 )
 from ogk_server.application.policy_builder import PolicyBuilder
 from ogk_server.application.ports import Actor, NotFound
+from ogk_server.application.presets import PresetCatalog
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.field_cipher import PlainFieldCipher
@@ -39,6 +41,17 @@ if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=i
 KID = "srv-2026-12"
 IP = "198.51.100.40"
 YEAR = 2026  # the clock fixture's year
+PRESET = PresetCatalog(
+    Catalog(
+        (
+            CatalogEntry("kids.example", "domain", "education", "allow"),
+            CatalogEntry("chat.example", "domain", "social", "limit"),
+            CatalogEntry("moet.gov.vn", "domain", "education", "limit"),  # NT6 and limit: skipped
+            CatalogEntry("game.exe", "app", "games", "limit"),
+        )
+    ),
+    Nt6List(frozenset({"moet.gov.vn"})),
+)
 
 
 @pytest.fixture
@@ -49,7 +62,7 @@ def private_key() -> Ed25519PrivateKey:
 @pytest.fixture
 def create(db: Database, clock: FixedClock, private_key: Ed25519PrivateKey) -> CreateChild:
     builder = PolicyBuilder(Ed25519PolicySigner(SigningKey(KID, private_key)), clock)
-    return CreateChild(SqlUnitOfWork(db.sessions, clock), builder, PlainFieldCipher(), clock)
+    return CreateChild(SqlUnitOfWork(db.sessions, clock), builder, PlainFieldCipher(), clock, PRESET)
 
 
 async def _rows(db: Database, model: type) -> list:  # type: ignore[type-arg]
@@ -117,7 +130,7 @@ async def test_f4_1_create_child_signs_policy_v1_with_the_parents_name(
 async def test_f4_1_create_child_is_audited_without_name_or_year(create: CreateChild, seed: Seed, db: Database) -> None:
     family = await seed()
     created = await create(Actor.parent(family.parent_id, display="Mẹ"), "Bình", YEAR - 9, IP)
-    (row,) = await _rows(db, AuditLog)
+    (row,) = [r for r in await _rows(db, AuditLog) if r.action == "child.created"]
     assert (row.action, row.target, row.actor_id, row.ip) == (
         "child.created",
         f"child:{created.child_id}",
@@ -146,7 +159,8 @@ async def test_f4_1_child_limit_409(create: CreateChild, seed: Seed, db: Databas
     with pytest.raises(ChildLimitReached):
         await create(actor, "Một nữa", YEAR - 9, IP)
     assert await _count(db, Child) == MAX_CHILDREN
-    assert await _count(db, AuditLog) == MAX_CHILDREN - 1
+    # the refused child left nothing: nine created children, each with child.created + policy.preset_applied
+    assert await _count(db, AuditLog) == 2 * (MAX_CHILDREN - 1)
 
 
 async def test_f4_1_limit_counts_only_the_actors_children(create: CreateChild, seed: Seed) -> None:
@@ -169,3 +183,65 @@ async def test_f4_1_parent_without_display_name_writes_nothing(create: CreateChi
     with pytest.raises(ValueError, match="display name"):
         await create(Actor.parent(family.parent_id), "Bình", YEAR - 9, IP)
     assert (await _count(db, Child), await _count(db, Policy), await _count(db, AuditLog)) == (1, 0, 0)
+
+
+async def _v1(db: Database, child_id: uuid.UUID) -> Policy:
+    (policy,) = [p for p in await _rows(db, Policy) if p.child_id == child_id]
+    return policy
+
+
+async def test_f4_1_create_child_6_11_gets_preset_v1(create: CreateChild, seed: Seed, db: Database) -> None:
+    family = await seed()
+    created = await create(Actor.parent(family.parent_id, display="Mẹ"), "Bình", YEAR - 8, IP)
+    body = (await _v1(db, created.child_id)).body
+    assert body["category_verdicts"]["social"] == "block" and body["category_verdicts"]["education"] == "allow"
+    assert {b["category"]: b["minutes"] for b in body["budgets"]} == {"entertainment": 60, "games": 45}
+    assert [r["suffix"] for r in body["domains"]] == ["kids.example", "chat.example"]  # the NT6 + limit row is skipped
+    assert [r["name"] for r in body["apps"]] == ["game.exe"]
+    assert body["quota_min"] == {"weekday": 1440, "weekend": 1440}  # the preset does not touch the time quota
+    parsed = parse_policy_body(body)
+    assert parsed.evaluate_domain("chat.example").reason_code == "category_blocked"  # limit follows the blocked group
+    assert parsed.evaluate_domain("moet.gov.vn").verdict.value == "allow"  # NT6: no rule, never blocked
+
+
+@pytest.mark.parametrize("age", [5, 12, 15, 16])
+async def test_f4_1_create_child_12_15_and_custom_are_unchanged(
+    create: CreateChild, seed: Seed, db: Database, age: int
+) -> None:
+    family = await seed()
+    created = await create(Actor.parent(family.parent_id, display="Mẹ"), "Bình", YEAR - age, IP)
+    body = (await _v1(db, created.child_id)).body
+    assert body["category_verdicts"] == {"uncategorized": "allow"}
+    assert (body["budgets"], body["domains"], body["apps"]) == ([], [], [])
+    assert [r.action for r in await _rows(db, AuditLog)] == ["child.created"]
+
+
+async def test_f4_1_create_child_preset_audit_row_has_counts_only(
+    create: CreateChild, seed: Seed, db: Database
+) -> None:
+    family = await seed()
+    created = await create(Actor.parent(family.parent_id, display="Mẹ"), "Bình", YEAR - 8, IP)
+    rows = {r.action: r for r in await _rows(db, AuditLog)}
+    assert set(rows) == {"child.created", "policy.preset_applied"}
+    row = rows["policy.preset_applied"]
+    assert (row.target, row.actor_id, row.ip, row.old_value) == (
+        f"child:{created.child_id}",
+        family.parent_id,
+        IP,
+        None,
+    )
+    assert row.new_value == {
+        "preset": "6-11",
+        "domains_added": 2,
+        "apps_added": 1,
+        "skipped_nt6": 1,
+        "policy_version": 1,
+    }
+
+
+async def test_f4_1_create_child_preset_v1_set_by_parent(create: CreateChild, seed: Seed, db: Database) -> None:
+    family = await seed()
+    created = await create(Actor.parent(family.parent_id, display="Mẹ"), "Bình", YEAR - 8, IP)
+    policy = await _v1(db, created.child_id)
+    assert policy.body["set_by"]["display"] == "Mẹ"
+    assert parse_policy_body(policy.body).set_by_display == "Mẹ"  # what the child sees on a block (NT4)
