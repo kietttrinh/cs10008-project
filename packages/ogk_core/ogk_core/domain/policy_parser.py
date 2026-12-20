@@ -5,113 +5,15 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Annotated, Any, Literal, cast
+from typing import Any, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
-
-from ogk_core.domain.policy import (
-    DEFAULT_RULE_REGISTRY,
-    HOSTNAME_MAX_LENGTH,
-    HOSTNAME_PATTERN,
-    AppRule,
-    DomainRule,
-    Policy,
-    ProcessInfo,
-    Verdict,
-)
-from ogk_core.domain.schedule import B64_LENGTH, MINUTES_PER_DAY, Schedule
+from ogk_core.domain.policy import DEFAULT_RULE_REGISTRY, AppRule, DomainRule, Policy, Verdict
+from ogk_core.domain.schedule import Schedule
 from ogk_core.protocol import canonical
 
-Category = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,31}$")]
-Identifier = Annotated[str, Field(min_length=1, max_length=128)]
-Timestamp = Annotated[str, Field(min_length=1, max_length=64)]
-Quota = Annotated[int, Field(ge=0, le=MINUTES_PER_DAY)]
-EncodedSchedule = Annotated[str, Field(min_length=B64_LENGTH, max_length=B64_LENGTH)]
-Hash = Annotated[str, Field(pattern=r"^[0-9a-fA-F]{64}$"), AfterValidator(str.lower)]
-VerdictText = Literal["allow", "block", "limit"]
-Hostname = Annotated[str, Field(min_length=1, max_length=HOSTNAME_MAX_LENGTH, pattern=HOSTNAME_PATTERN)]
-
-
-class _WireModel(BaseModel):
-    # Signed fields must already have the right types, since coercion can change their meaning.
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-
-class _QuotaData(_WireModel):
-    weekday: Quota
-    weekend: Quota
-
-
-class _ScheduleData(_WireModel):
-    weekday: EncodedSchedule
-    weekend: EncodedSchedule
-
-
-class _BudgetData(_WireModel):
-    category: Category
-    minutes: Quota | None
-
-
-class _AppData(_WireModel):
-    sha256: Hash | None = None
-    name: Annotated[str, Field(max_length=255)]
-    category: Category
-    verdict: VerdictText
-
-    @field_validator("name")
-    @classmethod
-    def _file_name(cls, name: str) -> str:
-        # A name-only rule must use the same file name format as the process it can match.
-        return ProcessInfo(name, None).exe_name
-
-
-class _DomainData(_WireModel):
-    suffix: Hostname
-    category: Category
-    verdict: VerdictText
-
-
-class _SetByData(_WireModel):
-    display: Annotated[str, Field(min_length=1, max_length=64)]
-    at: Timestamp
-
-    @field_validator("display")
-    @classmethod
-    def _nonblank_display(cls, display: str) -> str:
-        # A restriction needs a visible name so the child knows who set it.
-        if not display.strip():
-            raise ValueError("display must contain a visible name")
-        return display
-
-
-class _PolicyBody(_WireModel):
-    schema_version: Annotated[int, Field(ge=1, le=1)] = 1
-    policy_id: Identifier
-    child_id: Identifier
-    version: Annotated[int, Field(ge=1)]
-    issued_at: Timestamp
-    expires_at: Timestamp
-    # An IANA name only (letters, digits, "_", "+", "-", up to three "/" parts). The pattern also keeps
-    # hostile text out of `ZoneInfo`, which on Windows turns it into a file path and can fail with
-    # PermissionError or OSError instead of a "not found" error (found by the fuzz test on Windows).
-    tz: Annotated[str, Field(pattern=r"^[A-Za-z][A-Za-z0-9_+\-]*(/[A-Za-z0-9_+\-]+){0,2}$", max_length=64)]
-    quota_min: _QuotaData
-    schedule: _ScheduleData
-    budgets: Annotated[list[_BudgetData], Field(max_length=64)]
-    apps: Annotated[list[_AppData], Field(max_length=2000)]
-    domains: Annotated[list[_DomainData], Field(max_length=20000)]
-    category_verdicts: dict[Category, VerdictText]
-    safesearch: Literal["off", "moderate", "strict"]
-    set_by: _SetByData
-
-    @field_validator("budgets")
-    @classmethod
-    def _unique_budget_categories(cls, budgets: list[_BudgetData]) -> list[_BudgetData]:
-        """Reject competing limits so the order of entries cannot decide a child's allowance."""
-        if len({budget.category for budget in budgets}) != len(budgets):
-            raise ValueError("each category must have at most one budget")
-        return budgets
+# The wire model is shared with the server (T-012): one definition in the agent <-> server contract.
+from ogk_core.protocol.messages import PolicyBody, PolicyDomain
 
 
 class PolicyParseError(ValueError):
@@ -138,7 +40,7 @@ def parse_policy_body(body: dict[str, Any], *, exempt_domains: Iterable[str] = (
 def parse_policy_body_with_report(body: dict[str, Any], *, exempt_domains: Iterable[str] = ()) -> ParseResult:
     """Return the policy and the suffixes dropped to keep exempt domains reachable."""
     try:
-        data = _PolicyBody.model_validate(body)
+        data = PolicyBody.model_validate(body)
         canonical.jcs(body)
         issued_at = _utc_timestamp(data.issued_at)
         expires_at = _utc_timestamp(data.expires_at)
@@ -195,8 +97,8 @@ def _suffixes(name: str) -> Iterator[str]:
 
 
 def _filter_exempt_domains(
-    rules: list[_DomainData], exempt_domains: Iterable[str]
-) -> tuple[list[_DomainData], list[str]]:
+    rules: list[PolicyDomain], exempt_domains: Iterable[str]
+) -> tuple[list[PolicyDomain], list[str]]:
     exempt = {name.lower().rstrip(".") for name in exempt_domains}
     exempt_or_parent = {suffix for name in exempt for suffix in _suffixes(name)}
     kept = []

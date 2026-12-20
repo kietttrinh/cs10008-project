@@ -1,7 +1,11 @@
 """Dashboard routes. Owner: SV-Server (logic) · Template: SV-UI (Task: T-025).
 
 The /web/demo/* routes only use fixtures so SV-UI can build and test the UI before real use cases
-are wired (T-041 / T-050).
+are wired (T-041 / T-020).
+
+``GET /login`` (T-050 / T-025) issues the login form's pre-session CSRF token (purpose ``login``),
+sets the ``__Host-ogk_pre`` cookie it is bound to, and renders ``login.html`` with ``LoginVM`` and
+``Cache-Control: no-store``.
 """
 
 from __future__ import annotations
@@ -14,11 +18,12 @@ from pathlib import Path
 
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.datastructures import FormData
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from ogk_core.domain.schedule import Schedule
 from ogk_core.i18n.translator import Translator
 
+from ogk_server.auth.presession import LOGIN, PreSessionCsrf
 from ogk_server.web.viewmodels import (
     ChildSummaryVM,
     LayoutVM,
@@ -36,8 +41,8 @@ templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
 _CSRF_COOKIE = "ogk_demo_csrf"
 _LOGIN_ERROR_KEYS: dict[str, str] = {
-    "invalid_credentials": "dash.login.err.invalid_credentials",
-    "invalid_totp": "dash.login.err.invalid_totp",
+    "invalid_credentials": "auth.error.invalid_credentials",
+    "csrf_failed": "auth.error.csrf_failed",
 }
 _STATIC_MEDIA_TYPES: dict[str, str] = {
     ".css": "text/css; charset=utf-8",
@@ -45,10 +50,11 @@ _STATIC_MEDIA_TYPES: dict[str, str] = {
 }
 
 router = APIRouter(prefix="/web")
+pages = APIRouter()
 
 
 def _translator(lang: str | None) -> Translator:
-    return Translator(locale=lang or "vi")
+    return Translator(locale="en" if lang == "en" else "vi")
 
 
 def _csrf_token(request: Request) -> tuple[str, bool]:
@@ -110,6 +116,36 @@ def _parse_budgets(form: FormData, base_budgets: dict[str, int | None]) -> dict[
     return updated
 
 
+@pages.get("/login", response_class=HTMLResponse)
+async def login_page(request: Request, lang: str | None = None) -> HTMLResponse:
+    """Render login.html with a fresh pre-session CSRF token and its cookie (never cached)."""
+    chosen_lang = lang or request.cookies.get("ogk_lang") or "vi"
+    tr = _translator(chosen_lang)
+    presession: PreSessionCsrf = request.app.state.presession
+    cookie, token = presession.issue(LOGIN)
+    vm = LoginVM(csrf_token=token)
+    response = templates.TemplateResponse(
+        request=request,
+        name="login.html",
+        context={
+            "vm": vm,
+            "error_key": None,
+            "t": tr.t,
+            "fmt": tr,
+            "lang": tr.locale,
+            "csrf_token": token,
+            "login_action": "/api/v1/auth/login",
+            "next_url": f"/web/demo/schedule?lang={tr.locale}",
+            "use_api_login": True,
+            "active_nav": "login",
+            "hide_nav": True,
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+    response.headers.append("set-cookie", PreSessionCsrf.cookie(cookie))
+    return response
+
+
 @router.get("/static/{filename:path}")
 async def web_static(filename: str) -> FileResponse:
     """Serve self-hosted CSS/JS assets strictly confined to STATIC_DIR."""
@@ -124,9 +160,9 @@ async def web_static(filename: str) -> FileResponse:
 
 
 @router.get("/demo/child-today")
-async def demo_child_today() -> dict:
+async def demo_child_today() -> JSONResponse:
     # TODO(T-072): return TemplateResponse("child.html", {"vm": vm, "t": tr.t, "fmt": tr, "lang": loc})
-    return asdict(load_child_today())
+    return JSONResponse(asdict(load_child_today()))
 
 
 @router.get("/demo/login", response_class=HTMLResponse)
@@ -140,8 +176,8 @@ async def demo_login(
     tr = _translator(lang)
     token, is_new = _csrf_token(request)
     formatted_lock = _parse_locked_until(locked_until, tr)
-    vm = LoginVM(error_code=error, locked_until=formatted_lock, require_totp=bool(totp))
-    error_key = _LOGIN_ERROR_KEYS.get(error, "dash.login.err.unknown") if error else None
+    vm = LoginVM(error_code=error, locked_until=formatted_lock, require_totp=bool(totp), csrf_token=token)
+    error_key = _LOGIN_ERROR_KEYS.get(error, "auth.error.invalid_credentials") if error else None
     resp = templates.TemplateResponse(
         request=request,
         name="login.html",
@@ -152,6 +188,9 @@ async def demo_login(
             "fmt": tr,
             "lang": tr.locale,
             "csrf_token": token,
+            "login_action": f"/web/demo/login?lang={tr.locale}",
+            "next_url": f"/web/demo/schedule?lang={tr.locale}",
+            "use_api_login": False,
             "active_nav": "login",
             "hide_nav": True,
         },
@@ -168,9 +207,9 @@ _DEMO_EMAIL = "parent@ogk.example"
 async def demo_login_post(
     request: Request,
     lang: str = "vi",
-    email: str = Form(...),
-    password: str = Form(...),
-    csrf_token: str = Form(""),
+    email: str = Form(..., max_length=254),
+    password: str = Form(..., max_length=128),
+    csrf_token: str = Form("", max_length=128),
 ) -> RedirectResponse | HTMLResponse:
     token = _verify_csrf(request, csrf_token)
     tr = _translator(lang)
@@ -180,12 +219,15 @@ async def demo_login_post(
             name="login.html",
             status_code=401,
             context={
-                "vm": LoginVM(error_code="invalid_credentials"),
-                "error_key": "dash.login.err.invalid_credentials",
+                "vm": LoginVM(error_code="invalid_credentials", csrf_token=token),
+                "error_key": "auth.error.invalid_credentials",
                 "t": tr.t,
                 "fmt": tr,
                 "lang": tr.locale,
                 "csrf_token": token,
+                "login_action": f"/web/demo/login?lang={tr.locale}",
+                "next_url": f"/web/demo/schedule?lang={tr.locale}",
+                "use_api_login": False,
                 "active_nav": "login",
                 "hide_nav": True,
             },
@@ -223,9 +265,9 @@ async def demo_schedule_post(
     lang: str = "vi",
     quota_weekday_min: int = Form(...),
     quota_weekend_min: int = Form(...),
-    weekday_b64: str = Form(...),
-    weekend_b64: str = Form(...),
-    csrf_token: str = Form(""),
+    weekday_b64: str = Form(..., max_length=64),
+    weekend_b64: str = Form(..., max_length=64),
+    csrf_token: str = Form("", max_length=128),
 ) -> HTMLResponse:
     token = _verify_csrf(request, csrf_token)
     if not (0 <= quota_weekday_min <= 1440 and 0 <= quota_weekend_min <= 1440):

@@ -9,48 +9,56 @@ adapters live in ``infra/``. Usage, as in 05 §3.2::
         ...
         await u.commit()  # leaving the block without commit rolls everything back
 
-Owner: SV-Server · Task: T-011
+Owner: SV-Server · Task: T-011, T-012, T-020, T-050
 """
 
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from types import TracebackType
-from typing import Any, Literal, Protocol, Self
+from typing import Any, Literal, Protocol, Self, get_args
 
-ActorRole = Literal["parent", "admin", "child-view", "system"]
+# No admin role (spec T-085 §3.10 item 2, T-050): the operator uses the server CLI as ``system``.
+ActorRole = Literal["parent", "child-view", "system"]
 
 
 class NotFound(Exception):
     """The row does not exist *or* this actor may not see it. Both are a 404 (04 §5.5)."""
 
 
+class VersionTaken(Exception):
+    """``PolicyRepo.add``: another writer already stored this ``(child, version)`` (a lost race, T-020)."""
+
+
 @dataclass(frozen=True)
 class Actor:
     """Who performs an action, decided once by authentication and never widened afterwards.
 
-    ``parent``/``admin``: a dashboard account (``id``). ``child-view``: read-only view of one child,
-    derived from a device access token (``child_id``). ``system``: an automatic job (no id).
+    ``parent``: a dashboard account (``id``) that may carry the ``display`` name the child sees as
+    "rule set by" (NT4; T-050 fills it from the decrypted account name). ``child-view``: read-only
+    view of one child, derived from a device access token (``child_id``). ``system``: an automatic
+    job or the operator CLI (no id). Any other role, ``"admin"`` included, cannot be built (06 S15).
     """
 
     role: ActorRole
     id: uuid.UUID | None = None
     child_id: uuid.UUID | None = None
+    display: str | None = None
 
     def __post_init__(self) -> None:
-        has_account = self.role in ("parent", "admin")
+        if self.role not in get_args(ActorRole):
+            raise ValueError(f"unknown actor role {self.role!r}")
+        has_account = self.role == "parent"
         if has_account != (self.id is not None) or (self.role == "child-view") != (self.child_id is not None):
             raise ValueError(f"incoherent actor for role {self.role!r}")
+        if self.display is not None and self.role != "parent":
+            raise ValueError(f"incoherent actor for role {self.role!r}: only a parent has a display name")
 
     @classmethod
-    def parent(cls, account_id: uuid.UUID) -> Actor:
-        return cls(role="parent", id=account_id)
-
-    @classmethod
-    def admin(cls, account_id: uuid.UUID) -> Actor:
-        return cls(role="admin", id=account_id)
+    def parent(cls, account_id: uuid.UUID, display: str | None = None) -> Actor:
+        return cls(role="parent", id=account_id, display=display)
 
     @classmethod
     def child_view(cls, child_id: uuid.UUID) -> Actor:
@@ -75,12 +83,85 @@ class DeviceRecord:
 
 
 @dataclass(frozen=True)
+class DeviceHealth:
+    """What the last heartbeat said about the device; stored overwritten, never as history (PRIVACY.md).
+
+    Owner: SV-Server · Task: T-012
+    """
+
+    policy_version: int
+    agent_version: str
+    flags: frozenset[str]
+
+
+@dataclass(frozen=True)
+class PolicyRecord:
+    """A signed policy as stored: ``signature`` is Ed25519 over JCS(``body``) with the key ``kid``.
+
+    Owner: SV-Server · Task: T-012
+    """
+
+    version: int
+    body: dict[str, Any]
+    signature: bytes
+    kid: str
+
+
+@dataclass(frozen=True)
+class NewPolicy:
+    """A signed policy ready to store. ``body`` already holds the same ``id``, ``version`` and times.
+
+    Owner: SV-Server · Task: T-020
+    """
+
+    id: uuid.UUID  # equals body["policy_id"]
+    version: int
+    body: dict[str, Any]
+    signature: bytes  # 64 bytes, Ed25519 over JCS(body)
+    kid: str
+    issued_at: datetime  # whole seconds, equal to body["issued_at"]
+    expires_at: datetime
+    created_by: uuid.UUID  # the parent who published it
+
+
+@dataclass(frozen=True)
+class DeviceSummary:
+    """What the operator may see of a device: no host name, no child, no parent (spec T-085 §3.10)."""
+
+    id: uuid.UUID
+    status: str
+    last_seen: datetime | None
+
+
+@dataclass(frozen=True)
 class EnrollCodeRecord:
     code_hash: str  # SHA-256 hex of the canonical 8-character code; the code itself is never stored
     child_id: uuid.UUID
     parent_id: uuid.UUID  # the parent who issued it: whose consent pairing records (Decree 13/2023)
     expires_at: datetime
     used_at: datetime | None
+
+
+@dataclass(frozen=True)
+class ParentRecord:
+    """A dashboard account as login and the session dependency need it. ``*_enc`` go through ``FieldCipher``."""
+
+    id: uuid.UUID
+    role: str  # "parent"; any other stored value (the schema still allows "admin") cannot log in
+    locale: str
+    account_name_enc: str
+    pw_hash: str = field(repr=False)
+    totp_enabled: bool  # always False before T-099; login refuses such an account (fail closed)
+    failed_logins: int
+    locked_until: datetime | None
+
+
+@dataclass(frozen=True)
+class SessionRecord:
+    id_hash: str  # SHA-256 of the cookie's session id; the id itself is never stored
+    parent_id: uuid.UUID
+    expires_at: datetime
+    csrf_secret: str = field(repr=False)
 
 
 @dataclass(frozen=True)
@@ -95,6 +176,126 @@ class RefreshTokenRecord:
 class ChildRepo(Protocol):
     async def get_owned(self, child_id: uuid.UUID, actor: Actor) -> ChildRecord:
         """The child if ``actor`` may see it; ``NotFound`` otherwise. There is no ``get`` without an actor."""
+        ...
+
+    async def add(self, actor: Actor, display_name_enc: str, birth_year: int, age_preset: str) -> ChildRecord:
+        """A new child of ``actor`` (parent only, else ``NotFound``); ``parent_id`` comes from the actor."""
+        ...
+
+    async def count_of(self, actor: Actor) -> int:
+        """How many children ``actor`` has (parent only, else ``NotFound``)."""
+        ...
+
+
+class ParentRepo(Protocol):
+    """Accounts. Login runs before there is an actor, so the login methods take the id it found."""
+
+    async def get_by_email_hash(self, email_hash: str) -> ParentRecord | None:
+        """The one lookup without an actor: it is how the actor is established (like ``get_active``)."""
+        ...
+
+    async def get(self, actor: Actor) -> ParentRecord:
+        """The actor's own account (parent only); ``NotFound`` otherwise."""
+        ...
+
+    async def record_failure(
+        self, parent_id: uuid.UUID, now: datetime, max_failures: int, lock_for: timedelta
+    ) -> datetime | None:
+        """One atomic ``UPDATE … RETURNING``: count a wrong password; ``locked_until`` if the account is locked.
+
+        A lock that has expired starts a new count. The ``max_failures``-th failure sets
+        ``locked_until = now + lock_for`` and resets the count, so parallel failures cannot pass it.
+        While a lock is running the row is left as is (no count, no extension) and its end is returned.
+        """
+        ...
+
+    async def reset_failures(self, parent_id: uuid.UUID) -> None: ...
+
+    async def set_pw_hash(self, parent_id: uuid.UUID, pw_hash: str) -> None:
+        """Replace the password hash (rehash at login; T-085 password reset)."""
+        ...
+
+    async def unlock(self, parent_id: uuid.UUID, actor: Actor) -> bool:
+        """Operator CLI (``system`` only, else ``NotFound``): clear the failed-login lock and nothing else."""
+        ...
+
+
+class SessionRepo(Protocol):
+    """Parent sessions, found by ``SHA256(session id)``: the hash is the credential."""
+
+    async def add_if_hash_matches(
+        self,
+        parent_id: uuid.UUID,
+        expected_pw_hash: str,
+        id_hash: str,
+        expires_at: datetime,
+        csrf_secret: str,
+        *,
+        now: datetime,
+    ) -> bool:
+        """Insert the session only if ``parent.pw_hash`` still equals ``expected_pw_hash`` (compare-and-set,
+        spec T-085 §3.14) and the account is not locked at ``now``: a password reset or a lock committed
+        after the verification blocks the login."""
+        ...
+
+    async def get(self, id_hash: str) -> SessionRecord | None: ...
+
+    async def delete(self, id_hash: str) -> None: ...
+
+    async def delete_all_of(self, parent_id: uuid.UUID) -> int:
+        """Every session of the parent (T-085 password reset); how many were deleted."""
+        ...
+
+    async def delete_expired_of(self, parent_id: uuid.UUID, now: datetime) -> int: ...
+
+
+class PasswordChecker(Protocol):
+    """Argon2id verification off the event loop (``auth.passwords.PasswordService``)."""
+
+    async def verify(self, stored: str, password: str) -> tuple[bool, str | None]:
+        """``(ok, new_hash)``: ``new_hash`` is a rehash with today's parameters, when needed."""
+        ...
+
+    async def verify_dummy(self, password: str) -> None:
+        """Spend the time of one verification when there is no usable account."""
+        ...
+
+
+class EmailLookup(Protocol):
+    """``auth.email_lookup.EmailHasher``: keyed hash of the normalised email (``parent.email_hash``)."""
+
+    def hash(self, email: str) -> str: ...
+
+
+class SessionIds(Protocol):
+    """Session id and CSRF secret generation (``auth.sessions.SessionIdService``)."""
+
+    def new(self) -> tuple[str, str]:
+        """``(sid, sha256_hex)``: the cookie gets ``sid``, the database the hash."""
+        ...
+
+    def hash(self, sid: str) -> str: ...
+
+    def new_csrf_secret(self) -> str: ...
+
+
+class FieldCipher(Protocol):
+    """Encryption of the ``*_enc`` columns (04 §4.1). Identity until T-051 adds AES-256-GCM."""
+
+    def encrypt(self, plaintext: str) -> str: ...
+
+    def decrypt(self, stored: str) -> str: ...
+
+
+class ProfileBindings(Protocol):
+    """Which children a device serves (spec T-084 §3.1: the table ``device_profile``).
+
+    ``async`` because the real answer is a database read. Until T-094 adds that table the only
+    implementation is ``application.profiles.SingleChildBindings``, a shim over ``device.child_id``.
+    """
+
+    async def bound_children(self, device: DeviceRecord) -> tuple[uuid.UUID, ...]:
+        """The children bound to the (active, authenticated) ``device``, in a stable order; empty = idle."""
         ...
 
 
@@ -118,11 +319,26 @@ class DeviceRepo(Protocol):
         """
         ...
 
+    async def list_all(self, actor: Actor) -> list[DeviceSummary]:
+        """Every device, for the operator CLI (``system`` only, else ``NotFound``)."""
+        ...
+
     async def revoke(self, device_id: uuid.UUID, actor: Actor) -> bool:
         """Set an active device to ``revoked``; True only if this call changed it (so audit once).
 
-        ``system``/``admin``: any device; ``parent``: only devices of their children (else False,
-        nothing changes); other roles: ``NotFound``.
+        ``system`` (operator CLI, pairing): any device; ``parent``: only devices of their children
+        (else False, nothing changes); other roles: ``NotFound``.
+        """
+        ...
+
+    async def record_heartbeat(
+        self, device_id: uuid.UUID, seen_at: datetime, health: DeviceHealth
+    ) -> DeviceHealth | None:
+        """Set ``last_seen`` and overwrite the health snapshot; return the *previous* one.
+
+        ``None`` means this is the device's first heartbeat. The device id comes from a verified
+        token; if the device is no longer ``active`` (revoked meanwhile), ``NotFound`` and nothing
+        is written.
         """
         ...
 
@@ -150,12 +366,63 @@ class RefreshTokenRepo(Protocol):
         """Atomic ``UPDATE … WHERE used = false``: True for exactly one caller (single use)."""
         ...
 
+    async def delete_of_device(self, device_id: uuid.UUID) -> int:
+        """Delete every refresh token of a device (operator revocation); how many."""
+        ...
+
     async def revoke_family(self, family_id: uuid.UUID) -> None:
         """Make every token of the family unusable (reuse detected, 04 §5.3)."""
         ...
 
     async def purge_expired(self, now: datetime, limit: int) -> int:
         """Delete at most ``limit`` tokens with ``expires_at <= now`` (PRIVACY.md: 30 days); return how many."""
+        ...
+
+
+@dataclass(frozen=True)
+class RenewablePolicy:
+    """The latest policy of a child whose ``expires_at`` is near, with what a renewal copies from it.
+
+    Owner: SV-Server · Task: T-020
+    """
+
+    child: ChildRecord
+    version: int
+    body: dict[str, Any]
+    created_by: uuid.UUID  # the parent who published the rules; a renewal keeps it (the rules are still theirs)
+
+
+class PolicyRepo(Protocol):
+    """Signed policies of a child, scoped by actor in the query (04 §5.5); ``add`` is T-020.
+
+    ``parent``: own children; ``child-view``: its own child; ``system``:
+    ``NotFound``: the operator reads no policy through the application (T-085 §3.10).
+    A child the actor may not see looks exactly like a child without a policy.
+    """
+
+    async def latest_version(self, child_id: uuid.UUID, actor: Actor) -> int:
+        """The highest ``version``, or 0 when there is none (heartbeat ``latest_policy_version``)."""
+        ...
+
+    async def latest(self, child_id: uuid.UUID, actor: Actor) -> PolicyRecord | None:
+        """The policy with the highest ``version``, or ``None`` (``GET /policy`` → 404)."""
+        ...
+
+    async def add(self, actor: Actor, child: ChildRecord, policy: NewPolicy) -> None:
+        """Store a new version. Takes a ``ChildRecord``, which only ``children.get_owned`` makes.
+
+        So a caller cannot insert a policy for a child it has not checked (anti-IDOR by type, T-020).
+        ``UNIQUE(child_id, version)`` is the last line of defence against two writers: a taken version
+        raises ``VersionTaken``, and the transaction stays usable (the insert runs in a savepoint).
+        """
+        ...
+
+    async def expiring(self, before: datetime, actor: Actor, limit: int) -> list[RenewablePolicy]:
+        """Children whose **latest** policy expires before ``before``, soonest first, at most ``limit``.
+
+        Only for the ``system`` actor (the renewal job); any other role gets ``NotFound``, so no
+        request path can list other families' children.
+        """
         ...
 
 
@@ -169,8 +436,34 @@ class AuditRepo(Protocol):
         old: dict[str, Any] | None = None,
         new: dict[str, Any] | None = None,
     ) -> None:
-        """Append one hash-chained row (05 §3.4); only ``parent``/``admin``/``system`` actors. No floats."""
+        """Append one hash-chained row (05 §3.4); only ``parent``/``system`` actors. No floats."""
         ...
+
+    async def exists_since(self, action: str, target: str, since: datetime) -> bool:
+        """True if a row with this ``action`` and ``target`` was written at ``since`` or later (T-012)."""
+        ...
+
+
+class PolicySigner(Protocol):
+    """Signs a policy body with the server's *policy* key; the use case never sees the private key."""
+
+    kid: str
+
+    def sign(self, body: dict[str, Any]) -> bytes:
+        """64-byte Ed25519 signature over JCS(``body``)."""
+        ...
+
+
+class PolicyNudger(Protocol):
+    """Tells a child's connected PCs that a new policy exists (WebSocket ``refresh_policy``, T-044).
+
+    Best effort: called after the commit, and a failure is logged, never raised to the parent. The
+    heartbeat delivers the policy within 60 s anyway (F4.2). The caller gives up after about one
+    second, so an adapter should only queue the frames, never wait on a slow connection; and it
+    should merge several nudges for one child (``GET /policy`` allows a burst of 3 per device).
+    """
+
+    async def policy_published(self, child_id: uuid.UUID, version: int) -> None: ...
 
 
 class TokenIssuer(Protocol):
@@ -192,9 +485,12 @@ class UnitOfWork(Protocol):
     """One business operation = one transaction (02 §4.5). Not re-entrant; one per request."""
 
     children: ChildRepo
+    parents: ParentRepo
+    sessions: SessionRepo
     devices: DeviceRepo
     enroll_codes: EnrollCodeRepo
     refresh_tokens: RefreshTokenRepo
+    policies: PolicyRepo
     audit: AuditRepo
 
     async def __aenter__(self) -> Self: ...
