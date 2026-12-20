@@ -335,3 +335,52 @@ def test_f5_migration_refuses_offline(monkeypatch: pytest.MonkeyPatch) -> None:
     cfg.attributes["configure_logger"] = False
     with pytest.raises(RuntimeError, match="live database"):
         command.upgrade(cfg, f"{T012_HEAD}:head", sql=True)
+
+
+def test_f5_migration_refuses_the_lookup_key(
+    alembic_cfg: Config, engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sealing every row with the lookup key would leave a database the server refuses to open."""
+    command.upgrade(alembic_cfg, T012_HEAD)
+    _clear_rows(engine)
+    before = _state(engine)
+    monkeypatch.setenv("OGK_LOOKUP_KEY_FILE", os.environ["OGK_DATA_KEY_FILE"])
+    with pytest.raises(RuntimeError, match="lookup key"):
+        command.upgrade(alembic_cfg, "head")
+    assert _state(engine) == before
+
+
+def test_f5_downgrade_with_a_bad_value_leaves_the_database_untouched(alembic_cfg: Config, engine: Engine) -> None:
+    """Every value is decrypted before the first change: one bad row stops the downgrade cleanly."""
+    command.upgrade(alembic_cfg, T012_HEAD)
+    _clear_rows(engine)
+    command.upgrade(alembic_cfg, "head")
+    with engine.begin() as conn:  # a year moved from the other child: does not decrypt for this row
+        other = conn.execute(text("SELECT birth_year_enc FROM child WHERE id = :i"), {"i": CID2.hex}).scalar_one()
+        conn.execute(text("UPDATE child SET birth_year_enc = :v WHERE id = :i"), {"v": other, "i": CID.hex})
+    before = _state(engine)
+    with pytest.raises(RuntimeError, match=r"child\.birth_year_enc does not decrypt"):
+        command.downgrade(alembic_cfg, T012_HEAD)
+    assert _state(engine) == before
+
+
+def test_f5_upgrade_refuses_a_row_it_cannot_update(alembic_cfg: Config, engine: Engine) -> None:
+    """An id written outside the ORM (hyphenated text) would be skipped and stay clear text: refuse."""
+    command.upgrade(alembic_cfg, T012_HEAD)
+    _clear_rows(engine)
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE device SET id = :h WHERE id = :i"), {"h": str(DID), "i": DID.hex})
+    with pytest.raises(RuntimeError, match=r"device\.hostname_enc: a row was not updated"):
+        command.upgrade(alembic_cfg, "head")
+
+
+def test_f5_migrated_database_file_has_no_clear_text(alembic_cfg: Config, engine: Engine, db_url: str) -> None:
+    """S11 on an upgraded database: the clear values do not survive in the file or its WAL."""
+    command.upgrade(alembic_cfg, T012_HEAD)
+    _clear_rows(engine)
+    command.upgrade(alembic_cfg, "head")
+    engine.dispose()
+    path = Path(db_url.removeprefix("sqlite:///"))
+    raw = b"".join(p.read_bytes() for p in (path, path.with_name(path.name + "-wal")) if p.exists())
+    for clear in ("lan@example.test", "Mẹ Lan", "Bố Hải", "Bình", "AN-PC", TOTP):
+        assert clear.encode("utf-8") not in raw, clear
