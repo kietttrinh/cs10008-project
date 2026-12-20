@@ -77,6 +77,39 @@ async def test_f3_2_rollup_day_boundary_uses_the_policy_tz(
     }
 
 
+@pytest.mark.parametrize(
+    ("tz", "start", "end", "first", "last"),
+    [  # NOW = 10:00 on 12-19 in Ho Chi Minh (UTC+7), 19:00 on 12-18 in Los Angeles (UTC-8)
+        ("Asia/Ho_Chi_Minh", datetime(2026, 12, 17, 17, tzinfo=UTC), datetime(2026, 12, 19, 17, tzinfo=UTC), 18, 19),
+        ("America/Los_Angeles", datetime(2026, 12, 17, 8, tzinfo=UTC), datetime(2026, 12, 19, 8, tzinfo=UTC), 17, 18),
+    ],
+)
+async def test_f3_2_rollup_window_edges_are_local_midnights(
+    db: Database,
+    seed: Seed,
+    add_policy: AddPolicy,
+    roll_up: RollUpUsage,
+    tz: str,
+    start: datetime,
+    end: datetime,
+    first: int,
+    last: int,
+) -> None:
+    """A 2-day window is [local midnight of yesterday, local midnight of tomorrow), not UTC midnights."""
+    family = await seed()
+    await add_policy(family.child_id, 1, body={"tz": tz})
+    second = timedelta(seconds=1)
+    await _event(db, family, start - second, subject="before.exe")
+    await _event(db, family, start, subject="first.exe")
+    await _event(db, family, end - second, subject="last.exe")
+    await _event(db, family, end, subject="after.exe")
+    await roll_up(2)
+    assert await _rows(db, family.child_id) == {
+        (date(2026, 12, first), "app_stop", "first.exe"): (30, 1),
+        (date(2026, 12, last), "app_stop", "last.exe"): (30, 1),
+    }
+
+
 async def test_f3_2_rollup_sums_and_counts_by_day_type_subject(db: Database, seed: Seed, roll_up: RollUpUsage) -> None:
     family = await seed()
     for minute in (0, 1, 2):
@@ -140,8 +173,7 @@ async def test_f3_2_rollup_removes_a_day_whose_events_are_gone(db: Database, see
     await _event(db, family, NOW)
     await roll_up(2)
     async with db.sessions() as session, session.begin():
-        await session.execute(delete(UsageEvent).where(UsageEvent.child_id == family.child_id))
-        await session.execute(delete(DailyRollup).where(DailyRollup.child_id == family.child_id))
+        await session.execute(delete(UsageEvent).where(UsageEvent.child_id == family.child_id))  # rollup rows stay
     await _event(db, family, NOW - timedelta(hours=1), subject="b.exe")
     await roll_up(2)
     assert list(await _rows(db, family.child_id)) == [(date(2026, 12, 19), "app_stop", "b.exe")]
