@@ -26,7 +26,15 @@ from pathlib import Path
 from typing import get_args
 
 from ogk_agent.modules.dns_config import BACKUP_FILENAME, DnsBackup, DnsBackupError
-from ogk_agent.platform.ports import DohBackupError, DohBlocker, DohEndpoint, PortOwnerProbe, SystemDnsConfigurator
+from ogk_agent.platform.ports import (
+    DOH_BUSY_CODE,
+    DohBackupError,
+    DohBlocker,
+    DohBusyError,
+    DohEndpoint,
+    PortOwnerProbe,
+    SystemDnsConfigurator,
+)
 from ogk_agent.service.config import ConfigError, ErrorCode, load_config
 from ogk_agent.service.dns_tools import diagnose, diagnose_protections, dns_restore, doh_apply, doh_restore
 from ogk_agent.service.host import ServiceEntry
@@ -150,7 +158,7 @@ def _config_code(error: ConfigError) -> str:
 def _run_doh_apply(platform: str, blocker: DohBlocker | None, load_endpoints: EndpointLoader | None) -> int:
     """Load the endpoint list and proxy setting before touching the machine.
 
-    Owner: SV-Client · Task: T-081
+    Owner: SV-Client · Tasks: T-081, T-083
     """
     try:
         data_dir = service_data_dir(platform=platform)
@@ -164,12 +172,20 @@ def _run_doh_apply(platform: str, blocker: DohBlocker | None, load_endpoints: En
             print(_config_code(exc), file=sys.stderr)
             return 1
         status = doh_apply(blocker or _load_doh_blocker(platform), endpoints, allow_proxy=config.allow_proxy)
+    except DohBusyError:  # another writer holds the lock and nothing was changed
+        print(DOH_BUSY_CODE, file=sys.stderr)
+        return 1
     except DohBackupError as exc:  # a fixed code, and nothing was changed from the damaged file
         print(_backup_code(exc), file=sys.stderr)
         return 1
     except Exception:  # Command errors can include paths or addresses in their messages.
-        print('doh_apply_failed\nrun "doh-restore" to undo a partial change', file=sys.stderr)
+        # Rules are only removed after the new set is verified and enabled, so restoring would only remove protection.
+        print('doh_apply_failed\nno protection was removed; run "doh-apply" again', file=sys.stderr)
         return 1
+    if status is None:  # the apply finished; only the report failed
+        print("doh_applied")
+        print("doh_status_failed", file=sys.stderr)
+        return 0
     print(f"rules={status.firewall_rules} policies={len(status.browser_policies)}")
     return 0
 
@@ -201,6 +217,9 @@ def _run_dns_command(
         else:
             print(*diagnose(port_probe or _load_port_probe(platform)), sep="\n")
             print(*diagnose_protections(doh_blocker or _load_doh_blocker(platform)), sep="\n")
+    except DohBusyError:
+        print(DOH_BUSY_CODE, file=sys.stderr)
+        return 1
     except (DnsBackupError, DohBackupError) as exc:
         print(_backup_code(exc), file=sys.stderr)
         return 1
