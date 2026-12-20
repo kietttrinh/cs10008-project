@@ -15,6 +15,7 @@ from ogk_server.infra.db import Database
 from ogk_server.infra.models import DailyRollup, UsageEvent
 from ogk_server.main import create_app
 from ogk_server.settings import Settings
+from ogk_server.workers import rollup as rollup_worker
 from pydantic import ValidationError
 from sqlalchemy import func, select
 
@@ -44,7 +45,10 @@ async def _rollup_rows(db: Database) -> int:
         return await session.scalar(select(func.count()).select_from(DailyRollup)) or 0
 
 
-async def test_f3_2_server_rolls_up_at_startup(settings: Settings, clock: FixedClock, db: Database, seed: Seed) -> None:
+async def test_f3_2_server_rolls_up_at_startup(
+    settings: Settings, clock: FixedClock, db: Database, seed: Seed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(rollup_worker, "STARTUP_DELAY_SEC", 0.0)  # the real 45 s wait is pinned in test_rollup_worker
     await _seed_event(db, seed, clock)
     app = create_app(settings, clock=clock)
     async with app.router.lifespan_context(app):

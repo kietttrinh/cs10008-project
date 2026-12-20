@@ -1,4 +1,4 @@
-"""RollupWorker: window cadence (90 days once, 7 days hourly, 2 days otherwise) and survival.
+"""RollupWorker: window cadence (90 days until caught up, 7 days hourly, 2 days otherwise) and survival.
 
 Owner: SV-Server · Task: T-041
 """
@@ -9,12 +9,13 @@ import asyncio
 
 import pytest
 from ogk_server.application.rollup import RollupReport
-from ogk_server.workers.rollup import RollupWorker, window_days
+from ogk_server.workers.rollup import STARTUP_DELAY_SEC, RollupWorker, window_days
 from structlog.testing import capture_logs
 
 
 def test_f3_2_window_cadence() -> None:
     assert [window_days(n) for n in range(1, 26)] == [90] + [2] * 10 + [7] + [2] * 11 + [7, 2]
+    assert [window_days(n, caught_up=False) for n in (1, 2, 12)] == [90, 90, 90]
 
 
 async def _run(roll_up: object, rounds: int) -> list[float]:
@@ -26,7 +27,7 @@ async def _run(roll_up: object, rounds: int) -> list[float]:
             raise asyncio.CancelledError
 
     with pytest.raises(asyncio.CancelledError):
-        await RollupWorker(roll_up, 300, sleep).run()  # type: ignore[arg-type]
+        await RollupWorker(roll_up, 300, sleep, startup_delay_sec=45).run()  # type: ignore[arg-type]
     return sleeps
 
 
@@ -37,7 +38,7 @@ async def test_f3_2_worker_runs_each_round_with_its_window() -> None:
         seen.append(days)
         return RollupReport(children=1, failed=0)
 
-    assert await _run(roll_up, 13) == [300] * 13
+    assert await _run(roll_up, 14) == [45] + [300] * 13
     assert seen == [90] + [2] * 10 + [7, 2]
 
 
@@ -46,14 +47,42 @@ async def test_f3_2_worker_survives_a_failed_round() -> None:
 
     async def roll_up(days: int) -> RollupReport:
         seen.append(days)
-        if len(seen) == 2:
+        if len(seen) == 3:
             raise RuntimeError("database is locked")
         return RollupReport(children=0, failed=0)
 
     with capture_logs() as logs:
-        await _run(roll_up, 3)
-    assert seen == [90, 2, 2]
+        await _run(roll_up, 5)
+    assert seen == [90, 2, 2, 2]  # caught up in round 1: a later failure does not restart the 90 days
     assert [e["event"] for e in logs if e["log_level"] == "error"] == ["rollup_round_failed"]
+
+
+@pytest.mark.parametrize(
+    "outcomes",
+    [
+        [RuntimeError("database is locked"), RuntimeError("database is locked")],
+        [RollupReport(children=3, failed=1), RollupReport(children=3, failed=2)],
+    ],
+)
+async def test_f3_2_catch_up_repeats_until_a_round_has_no_failure(outcomes: list[object]) -> None:
+    seen: list[int] = []
+
+    async def roll_up(days: int) -> RollupReport:
+        seen.append(days)
+        outcome = outcomes[len(seen) - 1] if len(seen) <= len(outcomes) else RollupReport(children=3, failed=0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        assert isinstance(outcome, RollupReport)
+        return outcome
+
+    with capture_logs():
+        await _run(roll_up, 6)
+    assert seen == [90, 90, 90, 2, 2]
+
+
+def test_f3_2_first_round_waits_for_the_agents_back_from_backoff() -> None:
+    assert RollupWorker(_never, 300)._startup_delay == STARTUP_DELAY_SEC
+    assert 30 <= STARTUP_DELAY_SEC <= 60
 
 
 def test_f3_2_seven_day_round_is_about_hourly_whatever_the_interval() -> None:
