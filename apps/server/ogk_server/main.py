@@ -24,6 +24,7 @@ import structlog
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from ogk_core.domain.clock import Clock
+from starlette.datastructures import State
 
 from ogk_server.api.problems import install_problem_handlers, problem
 from ogk_server.api.v1.agent import router as agent_router
@@ -187,6 +188,11 @@ def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
     state.policy_nudger = HubPolicyNudger(state.command_hub, state.command_signer, clock)
     state.trusted_proxies = settings.trusted_proxies
     state.max_body_bytes = settings.max_body_bytes
+    _wire_limiters(state, clock)
+
+
+def _wire_limiters(state: State, clock: Clock) -> None:
+    """The in-RAM token buckets: per device for agents, per IP / session / email for the dashboard."""
     state.enroll_limiter = TokenBucketLimiter(capacity=ENROLL_PER_MINUTE, period_sec=60, clock=clock)
     state.refresh_limiter = TokenBucketLimiter(capacity=REFRESH_PER_MINUTE, period_sec=60, clock=clock)
     state.heartbeat_limiter = TokenBucketLimiter(  # per device: 6 at once, then one every 5 s
