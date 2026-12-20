@@ -47,7 +47,7 @@ def database(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib
         )
         session.add(parent)
         session.flush()
-        child = Child(parent_id=parent.id, display_name_enc="An", birth_year=2016)
+        child = Child(parent_id=parent.id, display_name_enc="An", birth_year_enc="2016")
         session.add(child)
         session.flush()
         session.add(Device(child_id=child.id, fingerprint_hash="f" * 64, agent_pubkey=b"k" * 32, hostname_enc="AN-PC"))

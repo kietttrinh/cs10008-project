@@ -101,7 +101,8 @@ def seed(db: Database, field_cipher: AesGcmFieldCipher) -> Seed:
             session.add(parent)
             await session.flush()
             name_enc = field_cipher.encrypt(EncryptedColumn.CHILD_DISPLAY_NAME, cid, "enc")
-            child = Child(id=cid, parent_id=parent.id, display_name_enc=name_enc, birth_year=2016)
+            year_enc = field_cipher.encrypt(EncryptedColumn.CHILD_BIRTH_YEAR, cid, "2016")
+            child = Child(id=cid, parent_id=parent.id, display_name_enc=name_enc, birth_year_enc=year_enc)
             session.add(child)
             await session.flush()
             fingerprint = secrets.token_hex(32)  # unique: at most one active device per machine

@@ -233,13 +233,13 @@ async def test_parent_adds_a_child_of_their_own(db: Database, seed: Seed, uow: S
     actor = Actor.parent(family.parent_id)
     async with uow:
         chosen = uuid.uuid4()  # the use case picks the id, so the encrypted name can be bound to it (T-051)
-        child = await uow.children.add(actor, chosen, "sealed-name", 2017, "6-11")
+        child = await uow.children.add(actor, chosen, "sealed-name", "sealed-year", "6-11")
         assert await uow.children.count_of(actor) == 2
         await uow.commit()
     assert child.id == chosen and child.parent_id == family.parent_id and isinstance(child, ChildRecord)
     async with db.sessions() as session:
         row = (await session.scalars(select(Child).where(Child.id == child.id))).one()
-    assert (row.display_name_enc, row.birth_year, row.age_preset) == ("sealed-name", 2017, "6-11")
+    assert (row.display_name_enc, row.birth_year_enc, row.age_preset) == ("sealed-name", "sealed-year", "6-11")
 
 
 async def test_count_of_is_per_parent(seed: Seed, uow: SqlUnitOfWork) -> None:
@@ -254,7 +254,7 @@ async def test_only_a_parent_can_add_or_count_children(seed: Seed, uow: SqlUnitO
     async with uow:
         for actor in (Actor.system(), Actor.child_view(family.child_id)):
             with pytest.raises(NotFound):
-                await uow.children.add(actor, uuid.uuid4(), "sealed-name", 2017, "6-11")
+                await uow.children.add(actor, uuid.uuid4(), "sealed-name", "sealed-year", "6-11")
             with pytest.raises(NotFound):
                 await uow.children.count_of(actor)
 

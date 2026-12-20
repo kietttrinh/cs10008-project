@@ -1,12 +1,14 @@
 """Alembic migrations build exactly the schema described by ``ogk_server.infra.models``.
 
-Owner: SV-Server · Task: T-006
+Owner: SV-Server · Task: T-006, T-051
 """
 
 from __future__ import annotations
 
 import io
+import os
 import re
+import uuid
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -16,17 +18,26 @@ from alembic.autogenerate import compare_metadata
 from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
+from ogk_server.application.ports import EncryptedColumn, FieldDecryptError
 from ogk_server.infra.db import SCHEMA_REVISION
+from ogk_server.infra.field_cipher import AesGcmFieldCipher
 from ogk_server.infra.models import Base
-from sqlalchemy import Engine, create_engine, inspect, text
+from sqlalchemy import Engine, Integer, LargeBinary, String, Uuid, column, create_engine, inspect, table, text
 
 SERVER_DIR = Path(__file__).resolve().parents[2]
+
+
+DATA_KEY = os.urandom(32)
 
 
 @pytest.fixture
 def db_url(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
     url = f"sqlite:///{tmp_path / 'ogk_test.db'}"
     monkeypatch.setenv("OGK_DATABASE_URL", url)
+    key = tmp_path / "data.key"  # the T-051 revision encrypts existing rows with the server's data key
+    key.write_bytes(DATA_KEY)
+    key.chmod(0o600)
+    monkeypatch.setenv("OGK_DATA_KEY_FILE", str(key))
     return url
 
 
@@ -117,12 +128,15 @@ def test_migration_ddl_equals_models_ddl(alembic_cfg: Config, engine: Engine, tm
 
 
 def test_migration_renders_valid_postgresql(monkeypatch: pytest.MonkeyPatch) -> None:
-    """docs/02 §2 plans PostgreSQL for production: the offline SQL must be valid there too."""
+    """docs/02 §2 plans PostgreSQL for production: the offline SQL must be valid there too.
+
+    Up to the T-012 head: the T-051 revision encrypts rows, so it refuses offline mode.
+    """
     monkeypatch.setenv("OGK_DATABASE_URL", "postgresql://ogk@localhost/ogk")
     out = io.StringIO()
     cfg = Config(str(SERVER_DIR / "alembic.ini"), output_buffer=out)
     cfg.attributes["configure_logger"] = False
-    command.upgrade(cfg, "head", sql=True)
+    command.upgrade(cfg, T012_HEAD, sql=True)
     sql = out.getvalue()
     assert "used BOOLEAN DEFAULT false NOT NULL" in sql  # not "DEFAULT 0" (rejected by PostgreSQL)
     assert "JSONB" in sql
@@ -136,7 +150,8 @@ def test_the_app_expects_the_current_head(alembic_cfg: Config) -> None:
 
 # --- T-012: device health snapshot (spec T-012 §3, decision Q2) ----------------------------
 
-T011_HEAD = "793ccf94cc2f"
+T011_HEAD = "793ccf94cc2f"  # pragma: allowlist secret (Alembic revision id)
+T012_HEAD = "c1aee2860fb3"  # pragma: allowlist secret (Alembic revision id)
 HEALTH_COLUMNS = {"last_policy_version", "agent_version", "last_flags"}
 
 
@@ -162,3 +177,161 @@ def test_f4_6_device_health_downgrade_restores_the_t011_table(
         assert _ddl(engine) == _ddl(reference)
     finally:
         reference.dispose()
+
+
+# --- T-051: the clear-text rows are encrypted (spec T-051 §2.6) ------------------------------
+
+TOTP = "JBSWY3DPEHPK3PXP"  # pragma: allowlist secret (well-known RFC example, test only)
+_PARENT = table(
+    "parent",
+    column("id", Uuid),
+    column("email_enc", String),
+    column("email_hash", String),
+    column("account_name_enc", String),
+    column("pw_hash", String),
+    column("totp_secret_enc", String),
+)
+_CHILD = table(
+    "child",
+    column("id", Uuid),
+    column("parent_id", Uuid),
+    column("display_name_enc", String),
+    column("birth_year", Integer),
+)
+_DEVICE = table(
+    "device",
+    column("id", Uuid),
+    column("child_id", Uuid),
+    column("fingerprint_hash", String),
+    column("agent_pubkey", LargeBinary),
+    column("hostname_enc", String),
+)
+PID, PID2, CID, CID2, DID = (uuid.uuid4() for _ in range(5))
+
+
+def _parent(pid: uuid.UUID, email: str, name: str, totp: str | None) -> dict[str, object]:
+    return {
+        "id": pid,
+        "email_enc": email,
+        "email_hash": pid.hex * 2,
+        "account_name_enc": name,
+        "pw_hash": "x",
+        "totp_secret_enc": totp,
+    }
+
+
+def _clear_rows(engine: Engine) -> None:
+    """Two families as T-050 wrote them: clear text, one TOTP secret and one hostname, the rest NULL."""
+    with engine.begin() as conn:
+        conn.execute(
+            _PARENT.insert(),
+            [_parent(PID, "lan@example.test", "Mẹ Lan", TOTP), _parent(PID2, "hai@example.test", "Bố Hải", None)],
+        )
+        conn.execute(
+            _CHILD.insert(),
+            [
+                {"id": CID, "parent_id": PID, "display_name_enc": "Bình", "birth_year": 2017},
+                {"id": CID2, "parent_id": PID2, "display_name_enc": "An", "birth_year": 2016},
+            ],
+        )
+        device = {"id": DID, "child_id": CID, "fingerprint_hash": "f" * 64, "agent_pubkey": b"k" * 32}
+        conn.execute(_DEVICE.insert(), {**device, "hostname_enc": "AN-PC"})
+
+
+def _all(engine: Engine, sql: str) -> list[tuple[object, ...]]:
+    with engine.connect() as conn:
+        return [tuple(row) for row in conn.execute(text(sql))]
+
+
+def _by_id(engine: Engine, sql: str) -> dict[uuid.UUID, tuple[object, ...]]:
+    """Rows keyed by id; SQLite keeps a UUID as 32 hex characters."""
+    return {uuid.UUID(str(row[0])): row[1:] for row in _all(engine, sql)}
+
+
+def test_f5_migration_encrypts_existing_rows(alembic_cfg: Config, engine: Engine) -> None:
+    command.upgrade(alembic_cfg, T012_HEAD)
+    _clear_rows(engine)
+    command.upgrade(alembic_cfg, "head")
+    cipher = AesGcmFieldCipher(DATA_KEY)
+    parents = _by_id(engine, "SELECT id, email_enc, account_name_enc, totp_secret_enc FROM parent")
+    email, name, totp = (str(value) for value in parents[PID])
+    assert "lan@" not in email and "Mẹ" not in name and TOTP not in totp
+    assert cipher.decrypt(EncryptedColumn.PARENT_EMAIL, PID, email) == "lan@example.test"
+    assert cipher.decrypt(EncryptedColumn.PARENT_ACCOUNT_NAME, PID, name) == "Mẹ Lan"
+    assert cipher.decrypt(EncryptedColumn.PARENT_TOTP, PID, totp) == TOTP
+    assert cipher.decrypt(EncryptedColumn.PARENT_ACCOUNT_NAME, PID2, str(parents[PID2][1])) == "Bố Hải"
+    assert parents[PID2][2] is None  # NULL stays NULL
+    children = _by_id(engine, "SELECT id, display_name_enc, birth_year_enc FROM child")
+    assert cipher.decrypt(EncryptedColumn.CHILD_DISPLAY_NAME, CID, str(children[CID][0])) == "Bình"
+    assert cipher.decrypt(EncryptedColumn.CHILD_BIRTH_YEAR, CID, str(children[CID][1])) == "2017"
+    assert cipher.decrypt(EncryptedColumn.CHILD_BIRTH_YEAR, CID2, str(children[CID2][1])) == "2016"
+    assert "birth_year" not in {c["name"] for c in inspect(engine).get_columns("child")}
+    ((hostname,),) = _all(engine, "SELECT hostname_enc FROM device")
+    assert cipher.decrypt(EncryptedColumn.DEVICE_HOSTNAME, DID, str(hostname)) == "AN-PC"
+    with pytest.raises(FieldDecryptError):  # bound to its own row: the other child's year does not open here
+        cipher.decrypt(EncryptedColumn.CHILD_BIRTH_YEAR, CID, str(children[CID2][1]))
+
+
+def test_f5_migration_downgrade_restores_clear_text(
+    alembic_cfg: Config, engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    command.upgrade(alembic_cfg, T012_HEAD)
+    _clear_rows(engine)
+    command.upgrade(alembic_cfg, "head")
+    command.downgrade(alembic_cfg, T012_HEAD)
+    parents = _by_id(engine, "SELECT id, email_enc, account_name_enc, totp_secret_enc FROM parent")
+    assert parents == {PID: ("lan@example.test", "Mẹ Lan", TOTP), PID2: ("hai@example.test", "Bố Hải", None)}
+    assert _by_id(engine, "SELECT id, display_name_enc, birth_year FROM child") == {
+        CID: ("Bình", 2017),
+        CID2: ("An", 2016),
+    }
+    assert _all(engine, "SELECT hostname_enc FROM device") == [("AN-PC",)]
+    reference_url = f"sqlite:///{tmp_path / 't012.db'}"
+    monkeypatch.setenv("OGK_DATABASE_URL", reference_url)
+    command.upgrade(alembic_cfg, T012_HEAD)
+    reference = create_engine(reference_url)
+    try:
+        assert _ddl(engine) == _ddl(reference)  # the integer column and its CHECK are back
+    finally:
+        reference.dispose()
+
+
+def _state(engine: Engine) -> tuple[object, ...]:
+    return (
+        _ddl(engine),
+        _all(engine, "SELECT * FROM parent"),
+        _all(engine, "SELECT * FROM child"),
+        _all(engine, "SELECT version_num FROM alembic_version"),
+    )
+
+
+@pytest.mark.parametrize("problem", ["unset", "missing", "short", "unsafe"])
+def test_f5_migration_needs_key_before_writing(
+    alembic_cfg: Config, engine: Engine, monkeypatch: pytest.MonkeyPatch, problem: str
+) -> None:
+    command.upgrade(alembic_cfg, T012_HEAD)
+    _clear_rows(engine)
+    before = _state(engine)
+    key = Path(os.environ["OGK_DATA_KEY_FILE"])
+    if problem == "unset":
+        monkeypatch.delenv("OGK_DATA_KEY_FILE")
+    elif problem == "missing":
+        key.unlink()
+    elif problem == "short":
+        key.write_bytes(b"k" * 16)
+    elif os.name == "posix":
+        key.chmod(0o644)
+    else:
+        pytest.skip("POSIX modes only")
+    with pytest.raises(RuntimeError, match="OGK_DATA_KEY_FILE"):
+        command.upgrade(alembic_cfg, "head")
+    assert _state(engine) == before
+    assert before[-1] == [(T012_HEAD,)]
+
+
+def test_f5_migration_refuses_offline(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OGK_DATABASE_URL", "postgresql://ogk@localhost/ogk")
+    cfg = Config(str(SERVER_DIR / "alembic.ini"), output_buffer=io.StringIO())
+    cfg.attributes["configure_logger"] = False
+    with pytest.raises(RuntimeError, match="live database"):
+        command.upgrade(cfg, f"{T012_HEAD}:head", sql=True)

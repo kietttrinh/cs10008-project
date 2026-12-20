@@ -103,9 +103,10 @@ async def test_f4_1_create_child_stores_the_child_under_the_actor(
     async with db.sessions() as session:
         child = await session.get(Child, created.child_id)
     assert child is not None
-    assert (child.parent_id, child.birth_year, child.age_preset) == (family.parent_id, YEAR - 9, "6-11")
-    assert child.display_name_enc != "Bình"  # T-051: AES-256-GCM, bound to this child's id
+    assert (child.parent_id, child.age_preset) == (family.parent_id, "6-11")
+    assert child.display_name_enc != "Bình" and str(YEAR - 9) not in child.birth_year_enc  # T-051: AES-256-GCM
     assert field_cipher.decrypt(EncryptedColumn.CHILD_DISPLAY_NAME, child.id, child.display_name_enc) == "Bình"
+    assert field_cipher.decrypt(EncryptedColumn.CHILD_BIRTH_YEAR, child.id, child.birth_year_enc) == str(YEAR - 9)
 
 
 async def test_f4_1_create_child_signs_policy_v1_with_the_parents_name(

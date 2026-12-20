@@ -138,7 +138,8 @@ async def _demo_family(
 def _demo_child(cipher: AesGcmFieldCipher, parent_id: uuid.UUID) -> Child:
     cid = uuid.uuid4()
     name_enc = cipher.encrypt(EncryptedColumn.CHILD_DISPLAY_NAME, cid, "An")
-    return Child(id=cid, parent_id=parent_id, display_name_enc=name_enc, birth_year=DEMO_BIRTH_YEAR)
+    year_enc = cipher.encrypt(EncryptedColumn.CHILD_BIRTH_YEAR, cid, str(DEMO_BIRTH_YEAR))
+    return Child(id=cid, parent_id=parent_id, display_name_enc=name_enc, birth_year_enc=year_enc)
 
 
 def _demo_cipher() -> AesGcmFieldCipher:

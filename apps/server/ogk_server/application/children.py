@@ -1,10 +1,11 @@
 """``CreateChild`` (F4.1, T-084): a parent adds a child profile; it gets a signed policy v1 at once.
 
 One write transaction (the SQLite write lock, so the count and the insert cannot race): count the
-parent's children (at most 10) → insert the child (``parent_id`` from the actor, the name through
-``FieldCipher``) → policy v1 built by ``PolicyBuilder.first`` → audit ``child.created``. The age
-preset is derived from the birth year and the **server's** year, never sent by the client. The
-audit row holds no name and no year (NT2): ``{age_preset, policy_version}`` only.
+parent's children (at most 10) → insert the child (``parent_id`` from the actor, the name and the
+birth year encrypted through ``FieldCipher`` for the id chosen here, spec T-051 D1) → policy v1
+built by ``PolicyBuilder.first`` → audit ``child.created``. The age preset is derived from the
+birth year and the **server's** year, never sent by the client. The audit row holds no name and
+no year (NT2): ``{age_preset, policy_version}`` only.
 
 Owner: SV-Server · Task: T-050, T-032, T-051
 """
@@ -77,7 +78,8 @@ class CreateChild:
                 raise ChildLimitReached
             child_id = uuid.uuid4()  # chosen here: the encrypted name is bound to it (spec T-051 D1)
             name_enc = self._cipher.encrypt(EncryptedColumn.CHILD_DISPLAY_NAME, child_id, display_name)
-            child = await u.children.add(actor, child_id, name_enc, birth_year, preset)
+            year_enc = self._cipher.encrypt(EncryptedColumn.CHILD_BIRTH_YEAR, child_id, str(birth_year))
+            child = await u.children.add(actor, child_id, name_enc, year_enc, preset)
             applied = ApplyPreset(preset, self._presets) if preset in self._presets.presets else None
             policy = self._builder.first(actor, child, FIRST_EDIT if applied is None else Chain((FIRST_EDIT, applied)))
             await u.policies.add(actor, child, policy)

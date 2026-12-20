@@ -180,11 +180,11 @@ class ChildRepo(Protocol):
         ...
 
     async def add(
-        self, actor: Actor, child_id: uuid.UUID, display_name_enc: str, birth_year: int, age_preset: str
+        self, actor: Actor, child_id: uuid.UUID, display_name_enc: str, birth_year_enc: str, age_preset: str
     ) -> ChildRecord:
         """A new child ``child_id`` of ``actor`` (parent only, else ``NotFound``); ``parent_id`` comes from the actor.
 
-        ``child_id`` is chosen by the use case so the encrypted name can be bound to it (spec T-051 D1).
+        ``child_id`` is chosen by the use case so the encrypted name and year are bound to it (spec T-051 D1).
         """
         ...
 
