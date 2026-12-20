@@ -45,6 +45,7 @@ import argparse
 import asyncio
 import base64
 import getpass
+import hmac
 import os
 import re
 import sys
@@ -142,24 +143,25 @@ def _demo_child(cipher: AesGcmFieldCipher, parent_id: uuid.UUID) -> Child:
     return Child(id=cid, parent_id=parent_id, display_name_enc=name_enc, birth_year_enc=year_enc)
 
 
-def _demo_cipher() -> AesGcmFieldCipher:
-    """The server's data key, so the server can decrypt the demo family's ``*_enc`` fields."""
-    path = os.environ.get("OGK_DATA_KEY_FILE")
-    if not path:
-        raise DemoSetupError("set OGK_DATA_KEY_FILE to the server's data key file")
-    try:
-        return AesGcmFieldCipher(load_raw_key(Path(path), DATA_KEY_LEN))
-    except KeyFileError as error:
-        raise DemoSetupError(str(error)) from None
+def _demo_keys() -> tuple[str, AesGcmFieldCipher]:
+    """The server's lookup and data keys: the demo parent's ``email_hash`` and the field cipher.
+
+    Same files as the server, so the demo parent can log in and the server decrypts the demo
+    family's ``*_enc`` fields; the two keys must differ, as the server checks (spec T-051).
+    """
+    lookup = _server_key("OGK_LOOKUP_KEY_FILE", "lookup", LOOKUP_KEY_LEN)
+    data = _server_key("OGK_DATA_KEY_FILE", "data", DATA_KEY_LEN)
+    if hmac.compare_digest(lookup, data):
+        raise DemoSetupError("OGK_DATA_KEY_FILE holds the lookup key: use the server's data key")
+    return EmailHasher(lookup).hash(DEMO_EMAIL), AesGcmFieldCipher(data)
 
 
-def _demo_email_hash() -> str:
-    """``email_hash`` with the server's lookup key, so the demo parent can log in to that server."""
-    path = os.environ.get("OGK_LOOKUP_KEY_FILE")
+def _server_key(variable: str, name: str, length: int) -> bytes:
+    path = os.environ.get(variable)
     if not path:
-        raise DemoSetupError("set OGK_LOOKUP_KEY_FILE to the server's lookup key file")
+        raise DemoSetupError(f"set {variable} to the server's {name} key file")
     try:
-        return EmailHasher(load_raw_key(Path(path), LOOKUP_KEY_LEN)).hash(DEMO_EMAIL)
+        return load_raw_key(Path(path), length)
     except KeyFileError as error:
         raise DemoSetupError(str(error)) from None
 
@@ -183,8 +185,7 @@ async def _demo_exists(db: Database, email_hash: str) -> bool:
 
 async def _ensure_demo_family(db: Database) -> tuple[uuid.UUID, uuid.UUID]:
     """The demo family, with a parent who can log in (``--demo``, ``--demo-policy``, ``--publish``)."""
-    email_hash = _demo_email_hash()
-    cipher = _demo_cipher()  # both keys are checked before anything is written
+    email_hash, cipher = _demo_keys()  # both keys are checked before anything is written
     pw_hash = await _demo_pw_hash(new_parent=not await _demo_exists(db, email_hash))
     return await _demo_family(db, cipher, email_hash, pw_hash)
 

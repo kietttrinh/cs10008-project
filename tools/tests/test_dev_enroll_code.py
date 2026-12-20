@@ -123,6 +123,15 @@ def test_f5_dev_tool_encrypts(database: pathlib.Path) -> None:
     assert cipher.decrypt(EncryptedColumn.CHILD_DISPLAY_NAME, child.id, child.display_name_enc) == "An"
 
 
+def test_f5_dev_tool_refuses_the_lookup_key_as_data_key(
+    database: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("OGK_DATA_KEY_FILE", os.environ["OGK_LOOKUP_KEY_FILE"])
+    assert tool.main(["--demo"]) == 2
+    assert "lookup key" in capsys.readouterr().err
+    assert _rows(database, Parent) == []
+
+
 @pytest.mark.parametrize(
     "problem",
     ["missing", pytest.param("unsafe", marks=pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes"))],
