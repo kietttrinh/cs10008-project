@@ -15,6 +15,7 @@ from typing import Any
 from ogk_core.domain.schedule import Schedule
 from ogk_core.protocol.canonical import jcs
 from ogk_core.protocol.messages import PolicyBody
+from ogk_server.application.policy_changes import is_noop
 from ogk_server.application.policy_edit import (
     POLICY_QUOTA_UPDATED,
     POLICY_SCHEDULE_UPDATED,
@@ -24,7 +25,6 @@ from ogk_server.application.policy_edit import (
     effective_rows,
     next_body,
     renewed_body,
-    same_settings,
 )
 
 CHILD = uuid.UUID("0192f0c4-7a1e-7c3b-9a55-1f2e3d4c5b6a")
@@ -122,11 +122,11 @@ def test_f1_1_next_body_refuses_a_blank_display_name() -> None:
 
 def test_f1_1_same_settings_compares_quotas_and_both_grids() -> None:
     body = _next(_rich_base(), _edit())
-    assert same_settings(body, _edit())
-    assert not same_settings(body, _edit(weekday=91))
-    assert not same_settings(body, _edit(weekend=151))
-    assert not same_settings(body, PolicyEdit(90, 150, OPEN, NIGHT))
-    assert not same_settings(body, PolicyEdit(90, 150, NIGHT, OPEN))
+    assert is_noop(_edit(), body)
+    assert not is_noop(_edit(weekday=91), body)
+    assert not is_noop(_edit(weekend=151), body)
+    assert not is_noop(PolicyEdit(90, 150, OPEN, NIGHT), body)
+    assert not is_noop(PolicyEdit(90, 150, NIGHT, OPEN), body)
 
 
 FRI, SAT = 4, 5  # Monday is 0
@@ -153,7 +153,7 @@ def test_f1_2_a_change_in_an_ignored_row_is_no_change() -> None:
     fri_in_weekend = PolicyEdit(90, 150, NIGHT, NIGHT.with_slot(FRI, MIDDAY, open_=False))
     for ignored in (sat_in_weekday, fri_in_weekend):
         assert (ignored.schedule_weekday, ignored.schedule_weekend) != (NIGHT, NIGHT)  # the grids do differ
-        assert same_settings(base, ignored)
+        assert is_noop(ignored, base)
         assert audit_changes(base, _next(_rich_base(), ignored, version=43)) == []
 
 
@@ -164,7 +164,7 @@ def test_f1_2_a_change_in_an_effective_row_is_a_change() -> None:
         PolicyEdit(90, 150, NIGHT.with_slot(FRI, MIDDAY, open_=False), NIGHT),
         PolicyEdit(90, 150, NIGHT, NIGHT.with_slot(SAT, MIDDAY, open_=False)),
     ):
-        assert not same_settings(base, edit)
+        assert not is_noop(edit, base)
         changes = audit_changes(base, _next(_rich_base(), edit, version=43))
         assert [action for action, _, _ in changes] == [POLICY_SCHEDULE_UPDATED]
 
@@ -232,3 +232,20 @@ def test_f4_7_renewed_body_changes_only_identity_version_and_lifetime() -> None:
     assert renewed["set_by"] == base["set_by"]  # the parent who set the rules, and when
     PolicyBody.model_validate(renewed, strict=True)
     assert base["version"] == 42  # the input is not changed
+
+
+def test_f1_1_policy_edit_apply_replaces_only_quotas_and_grids() -> None:
+    base = _rich_base()
+    before = copy.deepcopy(base)
+    out = _edit(weekday=91).apply(base)
+    assert base == before  # never mutates its input
+    assert out["quota_min"] == {"weekday": 91, "weekend": 150}
+    assert {k: v for k, v in out.items() if k not in ("quota_min", "schedule")} == {
+        k: v for k, v in base.items() if k not in ("quota_min", "schedule")
+    }
+
+
+def test_f1_1_policy_edit_same_as_matches_is_noop() -> None:
+    body = _rich_base()
+    assert _edit().same_as(body) == is_noop(_edit(), body)
+    assert not _edit(weekday=91).same_as(body)

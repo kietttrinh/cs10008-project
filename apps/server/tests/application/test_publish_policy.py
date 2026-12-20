@@ -20,6 +20,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from ogk_core.crypto.signing import verify
 from ogk_core.domain.schedule import Schedule
 from ogk_core.protocol.messages import PolicyBody, SignedEnvelope
+from ogk_server.application.policy_changes import RuleLimitReached, RuleRejected
 from ogk_server.application.policy_edit import PolicyEdit, default_policy_body, next_body
 from ogk_server.application.ports import Actor, NotFound, PolicyRecord
 from ogk_server.application.publish_policy import PolicyConflict, PublishPolicy, PublishResult
@@ -528,3 +529,67 @@ async def test_f4_2_slow_nudge_does_not_hold_the_answer(
     assert result == PublishResult(42, True)
     assert [p.version for p in await _policies(db, family.child_id)] == [41, 42]
     assert [entry["event"] for entry in logs] == ["policy_nudge_failed"]
+
+
+class _AddDomains:
+    """A fake change: appends ``count`` domain rules (``.example`` only, CLAUDE.md rule 5)."""
+
+    def __init__(self, count: int) -> None:
+        self._count = count
+
+    def apply(self, body: dict[str, Any]) -> dict[str, Any]:
+        out = dict(body)
+        out["domains"] = [
+            *body["domains"],
+            *({"suffix": f"d{i}.example", "category": "games", "verdict": "limit"} for i in range(self._count)),
+        ]
+        return out
+
+
+class _Refuse:
+    def apply(self, body: dict[str, Any]) -> dict[str, Any]:
+        raise RuleRejected("nt6_protected")
+
+
+async def test_f2_4_no_base_version_applies_on_the_latest_version(
+    publish: PublishPolicy, seed: Seed, add_policy: AddPolicy, db: Database
+) -> None:
+    family = await seed()
+    await _seed_v41(family, add_policy)
+    result = await publish(_parent(family), family.child_id, _AddDomains(2), None, IP)
+    assert result == PublishResult(42, True)
+    assert len((await _policies(db, family.child_id))[-1].body["domains"]) == 3  # the seeded one + 2
+
+
+async def test_f2_4_a_change_that_changes_nothing_is_not_published(
+    publish: PublishPolicy, seed: Seed, add_policy: AddPolicy, db: Database
+) -> None:
+    family = await seed()
+    await _seed_v41(family, add_policy)
+    result = await publish(_parent(family), family.child_id, _AddDomains(0), None, IP)
+    assert result == PublishResult(41, False)
+    assert len(await _policies(db, family.child_id)) == 1
+
+
+async def test_f2_3_a_rejected_change_writes_nothing_and_does_not_nudge(
+    publish: PublishPolicy, seed: Seed, add_policy: AddPolicy, db: Database, nudger: RecordingNudger
+) -> None:
+    family = await seed()
+    await _seed_v41(family, add_policy)
+    with pytest.raises(RuleRejected) as raised:
+        await publish(_parent(family), family.child_id, _Refuse(), None, IP)
+    assert raised.value.code == "nt6_protected"
+    assert len(await _policies(db, family.child_id)) == 1
+    assert nudger.calls == []
+
+
+async def test_f2_4_rule_limit_reached_writes_nothing(
+    publish: PublishPolicy, seed: Seed, add_policy: AddPolicy, db: Database, nudger: RecordingNudger
+) -> None:
+    family = await seed()
+    await _seed_v41(family, add_policy)
+    with pytest.raises(RuleLimitReached) as raised:
+        await publish(_parent(family), family.child_id, _AddDomains(20_000), None, IP)  # 20 001 > 20 000
+    assert "example" not in str(raised.value)  # the text never carries rule input
+    assert len(await _policies(db, family.child_id)) == 1
+    assert nudger.calls == []

@@ -17,6 +17,7 @@ from ogk_core.domain.clock import Clock
 from ogk_core.domain.schedule import MINUTES_PER_DAY, Schedule
 from pydantic import ValidationError
 
+from ogk_server.application.policy_changes import PolicyChange, RuleLimitReached
 from ogk_server.application.policy_edit import POLICY_LIFETIME, PolicyEdit, default_policy_body, next_body
 from ogk_server.application.ports import Actor, ChildRecord, NewPolicy, PolicyRecord, PolicySigner
 
@@ -31,11 +32,11 @@ class PolicyBuilder:
         self._signer = signer
         self._clock = clock
 
-    def first(self, actor: Actor, child: ChildRecord) -> NewPolicy:
+    def first(self, actor: Actor, child: ChildRecord, change: PolicyChange = FIRST_EDIT) -> NewPolicy:
         """Version 1 of a new child (``POST /children``)."""
-        return self.next(actor, child, None, FIRST_EDIT)
+        return self.next(actor, child, None, change)
 
-    def next(self, actor: Actor, child: ChildRecord, latest: PolicyRecord | None, edit: PolicyEdit) -> NewPolicy:
+    def next(self, actor: Actor, child: ChildRecord, latest: PolicyRecord | None, change: PolicyChange) -> NewPolicy:
         """The next signed policy. ``issued_at`` has whole seconds so the body and the column agree."""
         display = _display(actor)
         issued_at = self._clock.wall().replace(microsecond=0)
@@ -45,8 +46,10 @@ class PolicyBuilder:
         policy_id = uuid.uuid4()
         version = 1 if latest is None else latest.version + 1
         try:
-            body = next_body(base, edit, policy_id=policy_id, version=version, issued_at=issued_at, display=display)
-        except ValidationError:  # its text quotes the input (names, stored fields) and would reach the logs
+            body = next_body(base, change, policy_id=policy_id, version=version, issued_at=issued_at, display=display)
+        except ValidationError as error:  # its text quotes the input (names, stored fields) and would reach the logs
+            if any(item["type"] == "too_long" for item in error.errors()):
+                raise RuleLimitReached from None  # apps / domains / budgets past the signed format's limits
             raise ValueError("invalid policy body") from None
         return NewPolicy(
             id=policy_id,
