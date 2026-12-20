@@ -142,3 +142,67 @@ async def test_f4_2_hub_devices_of_and_close_all() -> None:
     assert hub.devices_of(other_child) == [b]
     hub.close_all(1001)
     assert hub.devices_of(CHILD) == [] and not hub.is_connected(b)
+
+
+def _frame(cmd_id: str, issued_at: str, kind: str = "lock") -> str:
+    body = {"cmd_id": cmd_id, "kind": kind, "issued_at": issued_at}
+    return SignedEnvelope(body=body, kid="srv-test", sig="c2ln").model_dump_json()
+
+
+def _kinds(socket: FakeSocket) -> list[str]:
+    return [SignedEnvelope.model_validate_json(frame).body["kind"] for frame in socket.sent]
+
+
+async def test_f4_2_ws_push_during_replay_waits_for_older_pending() -> None:
+    """Review #123 item 4: an unlock pushed while the pending lock is being read must not overtake it."""
+    socket = FakeSocket()
+    conn = _conn(socket)
+    task = await _run(conn)
+    conn.hold()
+    assert conn.enqueue(_frame("u", "2026-12-19T10:00:30Z", "unlock")) is True  # pushed during the replay read
+    await asyncio.sleep(0.01)
+    assert socket.sent == []  # held, not sent ahead of the replay
+    conn.release([_frame("l", "2026-12-19T10:00:00Z", "lock")])
+    await asyncio.sleep(0.01)
+    assert _kinds(socket) == ["lock", "unlock"]
+    conn.request_close(1000)
+    await task
+
+
+async def test_f4_2_ws_release_drops_duplicates_and_sorts_by_issued_at() -> None:
+    socket = FakeSocket()
+    conn = _conn(socket)
+    task = await _run(conn)
+    conn.hold()
+    conn.enqueue(_frame("b", "2026-12-19T10:00:20Z", "unlock"))  # also committed before the replay read
+    conn.enqueue(_frame("a", "2026-12-19T10:00:10Z", "add_minutes"))  # committed later than b, issued earlier
+    conn.release([_frame("l", "2026-12-19T10:00:00Z", "lock"), _frame("b", "2026-12-19T10:00:20Z", "unlock")])
+    await asyncio.sleep(0.01)
+    assert _kinds(socket) == ["lock", "add_minutes", "unlock"]
+    conn.enqueue(_frame("n", "2026-12-19T10:00:40Z", "refresh_policy"))  # after release: straight to the queue
+    await asyncio.sleep(0.01)
+    assert _kinds(socket)[-1] == "refresh_policy"
+    conn.request_close(1000)
+    await task
+
+
+async def test_f4_2_ws_close_during_replay_sends_nothing() -> None:
+    socket = FakeSocket()
+    conn = _conn(socket)
+    conn.hold()
+    conn.enqueue(_frame("u", "2026-12-19T10:00:30Z", "unlock"))
+    conn.request_close(CLOSE_SUPERSEDED)
+    conn.release([_frame("l", "2026-12-19T10:00:00Z")])
+    await conn.run()
+    assert (socket.sent, socket.closed) == ([], [CLOSE_SUPERSEDED])
+
+
+async def test_f4_2_ws_too_many_held_frames_close_the_connection() -> None:
+    socket = FakeSocket()
+    conn = _conn(socket, queue_size=2)
+    conn.hold()
+    assert conn.enqueue(_frame("1", "2026-12-19T10:00:01Z")) is True
+    assert conn.enqueue(_frame("2", "2026-12-19T10:00:02Z")) is True
+    assert conn.enqueue(_frame("3", "2026-12-19T10:00:03Z")) is False  # a stuck replay is a stuck peer
+    await conn.run()
+    assert socket.closed == [CLOSE_TOO_SLOW]

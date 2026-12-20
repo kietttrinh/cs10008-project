@@ -62,6 +62,7 @@ async def agent_socket(websocket: WebSocket) -> None:
     children = await state.bindings.bound_children(device)
     await websocket.accept()
     conn = AgentConnection(device.id, children, websocket)
+    conn.hold()  # pushes wait for the replay below, so a new unlock never overtakes an older pending lock
     previous = state.command_hub.register(conn)
     if previous is not None:
         previous.request_close(CLOSE_SUPERSEDED)  # the newest connection wins: the old one may be a dead socket
@@ -83,18 +84,20 @@ async def _replay_pending(websocket: WebSocket, conn: AgentConnection) -> None:
     """Queue the device's unacknowledged commands right after it connects (spec T-044, net review).
 
     A command sent while the PC was between connections, or into a half-open socket, would otherwise wait
-    for the next 55 s heartbeat. Registered first, read second: a command sent in between reaches the
-    connection by push and may arrive twice, which the agent answers as a harmless replay. Best effort.
+    for the next 55 s heartbeat. Registered first, read second: a command pushed in between is held by the
+    connection, then sent once and in ``issued_at`` order with the replayed ones (review #123). Best effort.
     """
     state = websocket.app.state
+    frames: list[str] = []
     try:
         reader = SqlUnitOfWork(state.db.read_sessions, state.clock, read_only=True)
         async with reader as uow:
             pending = await uow.commands.pending_for_device(conn.device_id, state.clock.wall(), MAX_PENDING)
-        for record in pending:
-            conn.enqueue(state.command_signer.sign(record).model_dump_json())
+        frames = [state.command_signer.sign(record).model_dump_json() for record in pending]
     except Exception:  # the heartbeat still carries them
         log.warning("agent_socket_replay_failed", device_id=str(conn.device_id))
+    finally:
+        conn.release(frames)  # always: a held push must never stay held
 
 
 async def _read_until_closed(websocket: WebSocket, sender: asyncio.Task[None]) -> None:

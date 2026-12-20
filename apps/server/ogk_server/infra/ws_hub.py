@@ -18,6 +18,7 @@ Owner: SV-Server · Task: T-044
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from collections.abc import Iterable
 from typing import Protocol
@@ -68,12 +69,35 @@ class AgentConnection:
         self._socket = socket
         self._queue: asyncio.Queue[str | _Close] = asyncio.Queue(maxsize=queue_size)
         self._send_timeout = send_timeout
+        self._queue_size = queue_size
+        self._held: list[str] | None = None  # frames pushed while the pending commands are being replayed
         self.closing = False
+
+    def hold(self) -> None:
+        """Keep pushed frames aside until ``release``: the replay of older pending commands goes first."""
+        self._held = []
+
+    def release(self, replayed: list[str]) -> None:
+        """Queue the replayed frames and the held ones, each command once, oldest ``issued_at`` first.
+
+        Without this an ``unlock`` pushed during the replay read could reach the agent before the older
+        pending ``lock``, and the child would end up locked (review #123, item 4).
+        """
+        held, self._held = self._held or [], None
+        for frame in _in_issue_order(replayed + held):
+            if not self.enqueue(frame):
+                return
 
     def enqueue(self, frame: str) -> bool:
         """Queue one text frame; False (and the connection is closed) when it is closing or the queue is full."""
         if self.closing:
             return False
+        if self._held is not None:
+            if len(self._held) >= self._queue_size:
+                self.request_close(CLOSE_TOO_SLOW)
+                return False
+            self._held.append(frame)
+            return True
         try:
             self._queue.put_nowait(frame)
         except asyncio.QueueFull:
@@ -86,6 +110,7 @@ class AgentConnection:
         if self.closing:
             return
         self.closing = True
+        self._held = None
         while not self._queue.empty():
             self._queue.get_nowait()  # a closing socket delivers nothing more: the heartbeat will
         self._queue.put_nowait(_Close(code))
@@ -114,6 +139,20 @@ class AgentConnection:
                 await self._socket.close(code)
         except Exception:  # already closed, or the peer does not answer: nothing more to do
             log.debug("agent_socket_close_failed", code=code)
+
+
+def _in_issue_order(frames: list[str]) -> list[str]:
+    """First copy of each ``cmd_id``, sorted by ``issued_at`` (UTC ``Z`` text sorts as time; stable on ties)."""
+    seen: set[str] = set()
+    unique: list[tuple[str, str]] = []
+    for frame in frames:
+        body = json.loads(frame).get("body", {})
+        cmd_id = str(body.get("cmd_id", ""))
+        if cmd_id in seen:
+            continue  # the replay read already saw a command that was also pushed
+        seen.add(cmd_id)
+        unique.append((str(body.get("issued_at", "")), frame))
+    return [frame for _, frame in sorted(unique, key=lambda item: item[0])]
 
 
 class InMemoryCommandHub:
