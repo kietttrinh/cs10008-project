@@ -310,3 +310,70 @@ async def test_f3_1_daily_quota_is_per_device(db: Database, clock: FixedClock, f
     await ingest(_device(family), _batch(_event(family)))
     receipt = await ingest(_device(other), _batch(_event(other)))
     assert len(receipt.accepted) == 1
+
+
+# --- review PR #115: quota edge cases and rejected rows ---------------------------------------
+
+
+async def test_f3_1_pure_resend_at_the_cap_gets_its_receipt_not_429(
+    db: Database, clock: FixedClock, family: Family
+) -> None:
+    """A lost 200 at exactly the cap: the retry holds only known eids, so it is answered, not refused."""
+    ingest = _quota_ingest(db, clock, limit=3)
+    batch = _batch(*[_event(family, clock=clock) for _ in range(3)])
+    first = await ingest(_device(family), batch)
+    again = await ingest(_device(family), batch)
+    assert again.accepted == [] and again.duplicate == first.accepted
+    mixed = _batch(*batch.events, _event(family, clock=clock))
+    with pytest.raises(EventQuotaExceeded):  # one genuinely new row past the cap
+        await ingest(_device(family), mixed)
+    assert len(await _stored(db)) == 3
+
+
+async def test_f3_1_concurrent_batches_cannot_overshoot_the_quota(
+    db: Database, clock: FixedClock, family: Family
+) -> None:
+    quota = DailyEventQuota(limit=100)
+    runs = [IngestEvents(SqlUnitOfWork(db.sessions, clock), clock, SingleChildBindings(), quota) for _ in range(10)]
+    results = await asyncio.gather(
+        *(run(_device(family), _batch(*[_event(family, clock=clock) for _ in range(50)])) for run in runs),
+        return_exceptions=True,
+    )
+    assert sum(isinstance(r, EventQuotaExceeded) for r in results) == 8
+    assert len(await _stored(db)) == 100
+
+
+async def test_f3_1_failed_write_gives_the_reservation_back(
+    db: Database, clock: FixedClock, family: Family, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ingest = _quota_ingest(db, clock, limit=2)
+
+    async def boom(*_args: object, **_kwargs: object) -> set[uuid.UUID]:
+        raise RuntimeError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ingest, "_store", boom)
+        with pytest.raises(RuntimeError):
+            await ingest(_device(family), _batch(_event(family), _event(family)))
+    assert len((await ingest(_device(family), _batch(_event(family), _event(family)))).accepted) == 2
+
+
+async def test_f3_1_rejected_eid_that_already_exists_stays_a_duplicate_of_the_stored_row(
+    ingest: IngestEvents, db: Database, clock: FixedClock, family: Family
+) -> None:
+    """Stored first, later resent with an out-of-window ts: judged on the new copy (rejected), row untouched."""
+    stored = _event(family, clock=clock)
+    await ingest(_device(family), _batch(stored))
+    stale = _event(family, eid=stored.eid, ts=clock.wall() - timedelta(days=200))
+    receipt = await ingest(_device(family), _batch(stale))
+    assert receipt.rejected == [stored.eid]
+    assert [row.ts.replace(tzinfo=UTC) for row in await _stored(db)] == [stored.ts]
+
+
+async def test_f3_1_same_eid_twice_first_copy_rejected(ingest: IngestEvents, db: Database, family: Family) -> None:
+    eid = uuid.uuid4()
+    bad = _event(family, eid=eid, child_id=uuid.uuid4())
+    good = _event(family, eid=eid)
+    receipt = await ingest(_device(family), _batch(bad, good))
+    assert receipt.rejected == [eid] and receipt.duplicate == [eid] and receipt.accepted == []
+    assert await _stored(db) == []

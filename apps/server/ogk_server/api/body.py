@@ -45,7 +45,10 @@ async def read_json_body(request: Request, limit: int) -> bytes:
     media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     if media_type != "application/json":
         raise BodyRejected(415, "unsupported_media_type")
-    encoding = request.headers.get("content-encoding", "identity").strip().lower() or "identity"
+    values = request.headers.getlist("content-encoding")
+    if len(values) > 1:  # "gzip" + "gzip", or any stacking: never guess which one counts
+        raise BodyRejected(415, "unsupported_encoding")
+    encoding = values[0].strip().lower() or "identity" if values else "identity"
     if encoding not in ("identity", "gzip"):
         raise BodyRejected(415, "unsupported_encoding")
     raw = await _read_limited(request, limit)

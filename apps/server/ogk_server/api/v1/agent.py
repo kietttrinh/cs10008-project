@@ -202,9 +202,13 @@ async def events_rate_limit(request: Request) -> None:
 events_router = APIRouter(route_class=limited_before_the_body(events_rate_limit))
 
 
-def get_ingest_events(request: Request, uow: UnitOfWork = Depends(get_uow)) -> IngestEvents:  # noqa: B008
+def get_ingest_events(
+    request: Request,
+    uow: UnitOfWork = Depends(get_uow),  # noqa: B008
+    reader: UnitOfWork = Depends(get_read_uow),  # noqa: B008  (quota lookups never wait for the write lock)
+) -> IngestEvents:
     state = request.app.state
-    return IngestEvents(uow, state.clock, state.bindings, state.event_quota)
+    return IngestEvents(uow, state.clock, state.bindings, state.event_quota, reader)
 
 
 def _parse_batch(raw: bytes) -> EventBatch:
@@ -226,10 +230,12 @@ async def events_batch(
 ) -> EventBatchReceipt:
     """Upload usage events: 200 + receipt (accepted / duplicate / rejected by ``eid``).
 
-    The body (plain JSON or gzip, ≤ 512 KiB) is read here, after the token and the bucket, so a
-    bad token or a flood never makes the server buffer it. Errors: 400 ``invalid_gzip``, 401, 413
-    ``batch_too_large`` (body or 501+ events: split the batch), 415, 422 (never echoes the input),
-    429 ``rate_limited`` (bucket) or ``event_quota_exceeded`` (daily cap, until the next UTC midnight).
+    The body (plain JSON or gzip, ≤ 512 KiB inflated) is read here, after the token and the bucket.
+    The one exception is a chunked body, which ``BodySizeLimit`` buffers up to 256 KiB before any
+    authentication; a body with a ``Content-Length`` over that is refused without being read.
+    Errors: 400 ``invalid_gzip``, 401, 413 ``batch_too_large`` (body or 501+ events: split the batch),
+    415, 422 (never echoes the input), 429 ``rate_limited`` (bucket) or
+    ``event_quota_exceeded`` (daily cap, until the next UTC midnight).
     Logged by the use case: counts only, never a ``subject``, ``eid`` or ``child_id``.
     """
     batch = _parse_batch(await read_json_body(request, MAX_BATCH_BYTES))

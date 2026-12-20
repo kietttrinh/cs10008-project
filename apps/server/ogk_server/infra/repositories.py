@@ -324,6 +324,14 @@ class SqlEventRepo:
             inserted.update(result.scalars())
         return inserted
 
+    async def existing(self, eids: Sequence[uuid.UUID]) -> set[uuid.UUID]:
+        """The ``eid``s among ``eids`` that are already stored."""
+        found: set[uuid.UUID] = set()
+        for start in range(0, len(eids), self.CHUNK):
+            stmt = select(UsageEvent.eid).where(UsageEvent.eid.in_(eids[start : start + self.CHUNK]))
+            found.update((await self._s.execute(stmt)).scalars())
+        return found
+
 
 def _event_values(row: EventRow) -> dict[str, Any]:
     return {

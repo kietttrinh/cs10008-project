@@ -167,10 +167,15 @@ def _safe_errors(raw: Sequence[Any]) -> list[dict[str, Any]]:
     Dropped (review PR #50): ``msg`` (English free text), ``input``/``ctx`` (client data), the
     client-chosen key of an unknown field (``extra_forbidden``) and anything below the top-level
     field (e.g. a dict key). Duplicates merged and the list capped, so 300 unknown keys stay short.
+    One exception: the integer position in a list (``["body", "events", 7]``) is the server's own
+    count, not client data, so it is kept; the agent drops exactly that row (T-102).
     """
     errors: list[dict[str, Any]] = []
     for error in raw:
-        loc = list(error["loc"])[:1] if error["type"] == "extra_forbidden" else list(error["loc"])[:2]
+        full = list(error["loc"])
+        if error["type"] == "extra_forbidden":
+            full = full[:-1]  # the last element is the client-chosen key
+        loc = full[:3] if len(full) > 2 and type(full[2]) is int else full[:2]
         entry = {"loc": loc, "type": error["type"]}
         if entry not in errors:
             errors.append(entry)

@@ -164,7 +164,7 @@ def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
     state.policy_limiter = TokenBucketLimiter(  # per device: 3 at once, then one every 10 s
         capacity=POLICY_BURST, period_sec=60 * POLICY_BURST / POLICY_PER_MINUTE, clock=clock
     )
-    state.event_quota = DailyEventQuota()  # 20 000 accepted events per device per UTC day (T-040 sec M1)
+    state.event_quota = DailyEventQuota()  # 60 000 accepted events per device per UTC day (T-040 sec M1)
     state.events_limiter = TokenBucketLimiter(  # per device: 10 at once, then one every 6 s
         capacity=EVENTS_BURST, period_sec=60 * EVENTS_BURST / EVENTS_PER_MINUTE, clock=clock
     )

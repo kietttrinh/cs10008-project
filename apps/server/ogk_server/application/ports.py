@@ -458,13 +458,21 @@ class EventRepo(Protocol):
         """
         ...
 
+    async def existing(self, eids: Sequence[uuid.UUID]) -> set[uuid.UUID]:
+        """The ``eid``s among ``eids`` already stored (a read; used to tell a pure resend from new rows)."""
+        ...
+
 
 class EventQuota(Protocol):
     """Accepted usage events per device per server day (``infra.event_quota.DailyEventQuota``, T-040)."""
 
-    def exhausted(self, device_id: uuid.UUID, day: date) -> bool: ...
+    def reserve(self, device_id: uuid.UUID, day: date, count: int) -> bool:
+        """Atomically count ``count`` events if they fit; False (nothing counted) if they would not."""
+        ...
 
-    def add(self, device_id: uuid.UUID, day: date, accepted: int) -> None: ...
+    def release(self, device_id: uuid.UUID, day: date, count: int) -> None:
+        """Give back reserved events that were not stored."""
+        ...
 
 
 class AuditRepo(Protocol):

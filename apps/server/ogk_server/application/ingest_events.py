@@ -9,11 +9,13 @@ not bound to the authenticated device, or its ``ts`` has no UTC offset, lies mor
 token's, never the body's (Q2). Logs carry counts only: never an ``eid``, ``ts``, ``subject`` or
 ``child_id`` (CLAUDE.md, ARCH §9).
 
-Daily quota (security review M1): once a device has had ``EventQuota``'s limit of events stored on
-the current server day (UTC), every batch is refused with ``EventQuotaExceeded`` (429 until the
-next UTC midnight) before anything is written; the first refusal of the day is audited
-(``device.event_quota_exceeded``, device id only) and logged at WARNING. Only newly stored rows
-count, so a correct agent's retries and rejected rows never use it up.
+Daily quota (security review M1): a batch first reserves its rows against ``EventQuota`` (atomic,
+so concurrent batches cannot overshoot). If they do not fit, the rows whose ``eid`` is already
+stored are not counted: a pure resend still gets its 200 receipt (all ``duplicate``) even at the
+cap, which keeps a lost 200 from becoming a 429. Only when genuinely new rows do not fit is the
+batch refused with ``EventQuotaExceeded`` (429 until the next UTC midnight) before anything is
+written; the first refusal of the day is audited (``device.event_quota_exceeded``, device id
+only) and logged at WARNING. Rows given back (duplicates, a failed write) are released.
 
 Owner: SV-Server · Task: T-040
 """
@@ -23,7 +25,7 @@ from __future__ import annotations
 import math
 import uuid
 from collections import Counter
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import structlog
 from ogk_core.domain.clock import Clock
@@ -60,8 +62,17 @@ class EventQuotaExceeded(Exception):
 
 
 class IngestEvents:
-    def __init__(self, uow: UnitOfWork, clock: Clock, bindings: ProfileBindings, quota: EventQuota) -> None:
+    def __init__(
+        self,
+        uow: UnitOfWork,
+        clock: Clock,
+        bindings: ProfileBindings,
+        quota: EventQuota,
+        reader: UnitOfWork | None = None,
+    ) -> None:
+        """``reader``: a read-only unit of work for the lookups that must not take the write lock."""
         self._uow = uow
+        self._reader = reader if reader is not None else uow
         self._clock = clock
         self._bindings = bindings
         self._quota = quota
@@ -70,8 +81,6 @@ class IngestEvents:
         """``device`` comes from the verified token. Returns accepted / duplicate / rejected, in request order."""
         now = self._clock.wall()
         day = now.astimezone(UTC).date()
-        if self._quota.exhausted(device.id, day):
-            await self._refuse(device, now)
         bound = set(await self._bindings.bound_children(device))
         rejected: dict[uuid.UUID, str] = {}  # eid → reason
         rows: dict[uuid.UUID, EventRow] = {}
@@ -82,11 +91,28 @@ class IngestEvents:
                 rejected[event.eid] = reason
             else:
                 rows[event.eid] = _row(event, device)
-        inserted = await self._store(list(rows.values()))
-        self._quota.add(device.id, day, len(inserted))
+        reserved = await self._reserve(device, day, now, list(rows.values()))
+        try:
+            inserted = await self._store(list(rows.values()))
+        except BaseException:
+            self._quota.release(device.id, day, reserved)
+            raise
+        self._quota.release(device.id, day, max(0, reserved - len(inserted)))
         receipt = _receipt(batch, rows, rejected, inserted)
         _log(device, receipt, Counter(rejected.values()))
         return receipt
+
+    async def _reserve(self, device: DeviceRecord, day: date, now: datetime, rows: list[EventRow]) -> int:
+        """Reserve quota for the rows that are new; refuse (429) only if those do not fit."""
+        if self._quota.reserve(device.id, day, len(rows)):
+            return len(rows)
+        async with self._reader as uow:
+            known = await uow.events.existing([r.eid for r in rows])
+        fresh = len(rows) - len(known)
+        if fresh <= 0 or self._quota.reserve(device.id, day, fresh):
+            return max(fresh, 0)
+        await self._refuse(device, now)
+        raise AssertionError("unreachable: _refuse always raises")  # pragma: no cover
 
     async def _store(self, rows: list[EventRow]) -> set[uuid.UUID]:
         """One write transaction; per bound child (≤ 3, T-084) one insert scoped to that child's view."""
@@ -106,11 +132,14 @@ class IngestEvents:
         """Audit and log the first refusal of the server day, then raise ``EventQuotaExceeded``."""
         midnight = datetime.combine(now.astimezone(UTC).date(), datetime.min.time(), UTC)
         target = f"device:{device.id}"
-        async with self._uow as uow:
-            if not await uow.audit.exists_since(EVENT_QUOTA_AUDIT, target, midnight):
-                await uow.audit.append(Actor.system(), None, EVENT_QUOTA_AUDIT, target)
-                await uow.commit()
-                log.warning("event_quota_exceeded", device_id=str(device.id))
+        async with self._reader as uow:  # read first: a repeated 429 never takes the write lock
+            audited = await uow.audit.exists_since(EVENT_QUOTA_AUDIT, target, midnight)
+        if not audited:
+            async with self._uow as uow:
+                if not await uow.audit.exists_since(EVENT_QUOTA_AUDIT, target, midnight):  # re-check under the lock
+                    await uow.audit.append(Actor.system(), None, EVENT_QUOTA_AUDIT, target)
+                    await uow.commit()
+                    log.warning("event_quota_exceeded", device_id=str(device.id))
         retry_after = math.ceil((midnight + timedelta(days=1) - now).total_seconds())
         raise EventQuotaExceeded(retry_after=max(1, retry_after))
 

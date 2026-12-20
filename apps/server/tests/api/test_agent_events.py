@@ -365,3 +365,26 @@ async def test_f3_1_event_flood_hits_the_daily_quota(
     assert await _count(db) == 4
     other = await seed()
     assert (await _send(call, app, other, [_event(other, clock)])).status_code == 200
+
+
+# --- review PR #115 -----------------------------------------------------------------------------
+
+
+async def test_f3_1_422_points_at_the_bad_row_without_client_data(
+    app: FastAPI, call: Call, clock: FixedClock, family: Family
+) -> None:
+    """The agent drops exactly the row named by ``loc[2]``: a position the server counted, not client text."""
+    rows = [_event(family, clock), _event(family, clock), _event(family, clock, secret_key="x")]
+    response = await _send(call, app, family, rows)
+    _problem(response, 422, "invalid_request")
+    assert response.json()["errors"] == [{"loc": ["body", "events", 2], "type": "extra_forbidden"}]
+    rows = [_event(family, clock), _event(family, clock, duration_sec=-1)]
+    errors = (await _send(call, app, family, rows)).json()["errors"]
+    assert errors == [{"loc": ["body", "events", 1], "type": "greater_than_equal"}]
+
+
+async def test_f3_1_501_events_with_an_invalid_row_is_413(
+    app: FastAPI, call: Call, clock: FixedClock, family: Family
+) -> None:
+    rows = [_event(family, clock) for _ in range(500)] + [_event(family, clock, type="keylog")]
+    _problem(await _send(call, app, family, rows), 413, "batch_too_large")

@@ -138,3 +138,13 @@ async def test_f3_1_problem_body_never_echoes_the_input(client: httpx.AsyncClien
 def test_f3_1_body_rejected_carries_status_and_code() -> None:
     error = BodyRejected(413, "batch_too_large")
     assert (error.status, error.code) == (413, "batch_too_large")
+
+
+async def test_f3_1_two_content_encoding_headers_are_415(client: httpx.AsyncClient) -> None:
+    """``gzip`` on one header line and ``identity`` on another must not slip past as one value."""
+    response = await client.post(
+        "/echo",
+        content=b"{}",
+        headers=[(k, v) for k, v in JSON.items()] + [("Content-Encoding", "gzip"), ("Content-Encoding", "identity")],
+    )
+    assert (response.status_code, _code(response)) == (415, "unsupported_encoding")

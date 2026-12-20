@@ -138,3 +138,12 @@ async def test_f3_1_failed_insert_never_puts_event_values_in_the_error(db: Datab
         await _add(db, [bad], Actor.child_view(family.child_id))  # unknown device: foreign key fails
     text = str(caught.value)
     assert "secret-site.example" not in text and str(family.child_id) not in text and str(bad.eid) not in text
+
+
+async def test_f3_1_existing_lists_only_stored_eids(db: Database, seed: Seed) -> None:
+    family = await seed()
+    stored, unknown = _row(family), uuid.uuid4()
+    await _add(db, [stored], Actor.child_view(family.child_id))
+    async with db.sessions() as session:
+        assert await SqlEventRepo(session).existing([stored.eid, unknown]) == {stored.eid}
+        assert await SqlEventRepo(session).existing([]) == set()
