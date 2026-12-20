@@ -313,6 +313,17 @@ def test_f5_data_key_differs_from_lookup_key(
         load_server_keys(Settings())
 
 
+@pytest.mark.parametrize("signing", ["OGK_TOKEN_KEY_FILE", "OGK_POLICY_KEY_FILE"])
+def test_f5_data_key_must_differ_from_signing_keys(
+    env: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, signing: str
+) -> None:
+    """An Ed25519 seed is also 32 raw bytes: the same file must never be both a signing and the data key."""
+    copy = _write_key(tmp_path / "copy.key", Path(env[signing]).read_bytes())
+    monkeypatch.setenv("OGK_DATA_KEY_FILE", str(copy))
+    with pytest.raises(KeyFileError, match="the data key must differ from the signing keys"):
+        load_server_keys(Settings())
+
+
 def test_f5_load_server_keys_returns_the_data_key(env: dict[str, str]) -> None:
     keys = load_server_keys(Settings())
     assert keys.data == Path(env["OGK_DATA_KEY_FILE"]).read_bytes()

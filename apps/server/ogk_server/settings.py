@@ -170,7 +170,7 @@ def load_raw_key(path: Path, length: int) -> bytes:
 
 
 def load_server_keys(settings: Settings) -> ServerKeys:
-    """Load the four keys; refuse two signing keys that share a kid or a key, or data key = lookup key."""
+    """Load the four keys; refuse two signing keys that share a kid or a key, or a data key equal to another."""
     if settings.token_kid == settings.policy_kid:
         raise KeyFileError("token_kid and policy_kid must differ")
     token = SigningKey(settings.token_kid, load_signing_key(settings.token_key_file))
@@ -181,6 +181,8 @@ def load_server_keys(settings: Settings) -> ServerKeys:
     data = load_raw_key(settings.data_key_file, DATA_KEY_LEN)
     if hmac.compare_digest(data, lookup):
         raise KeyFileError("the data key and the lookup key must be two different keys")
+    if any(hmac.compare_digest(data, key.private.private_bytes_raw()) for key in (token, policy)):
+        raise KeyFileError("the data key must differ from the signing keys")
     return ServerKeys(token=token, policy=policy, lookup=lookup, data=data)
 
 
