@@ -39,8 +39,10 @@ ALLOWED_KEYS: frozenset[str] = frozenset(
         "skipped",
         "failed",
         "changed",
-        # Urgent commands (T-044): the command kind is one of a fixed list, ``pushed`` a boolean.
+        # A fixed enumeration, never free text: which kind of rule route ran ("domain", "app", "category",
+        # "safesearch", "preset", T-032) or which urgent command was sent (T-044).
         "kind",
+        # Urgent commands (T-044): ``pushed`` is a boolean, ``closed`` a WebSocket close code.
         "closed",
         "pushed",
     }

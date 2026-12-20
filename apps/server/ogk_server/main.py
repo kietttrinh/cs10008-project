@@ -30,9 +30,11 @@ from ogk_server.api.v1.agent import router as agent_router
 from ogk_server.api.v1.auth import login_router as auth_login_router
 from ogk_server.api.v1.auth import router as auth_router
 from ogk_server.api.v1.parent import router as parent_router
+from ogk_server.api.v1.rules import router as rules_router
 from ogk_server.api.v1.ws import router as ws_router
 from ogk_server.application.command_envelope import CommandSigner
 from ogk_server.application.login import new_unknown_account_throttle
+from ogk_server.application.presets import PresetCatalog
 from ogk_server.application.profiles import SingleChildBindings
 from ogk_server.application.renew_policies import RenewPolicies
 from ogk_server.auth.device_cache import DeviceStatusCache
@@ -41,6 +43,7 @@ from ogk_server.auth.email_lookup import EmailHasher
 from ogk_server.auth.passwords import PasswordService
 from ogk_server.auth.presession import PreSessionCsrf
 from ogk_server.infra.body_limit import BodySizeLimit
+from ogk_server.infra.catalog_loader import load_catalog, load_nt6
 from ogk_server.infra.clock import SystemClock
 from ogk_server.infra.db import SCHEMA_REVISION, Database
 from ogk_server.infra.field_cipher import PlainFieldCipher
@@ -108,6 +111,7 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
     app.include_router(agent_router, prefix="/api/v1")
     app.include_router(parent_router, prefix="/api/v1")
     app.include_router(ws_router, prefix="/api/v1")
+    app.include_router(rules_router, prefix="/api/v1")
     app.include_router(auth_login_router, prefix="/api/v1")
     app.include_router(auth_router, prefix="/api/v1")
     app.include_router(web_router)
@@ -176,6 +180,7 @@ def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
     state.server_pubkey = base64.b64encode(keys.policy.private.public_key().public_bytes_raw()).decode()
     state.policy_kid = keys.policy.kid
     state.policy_signer = Ed25519PolicySigner(keys.policy)  # the policy key only, never the token key
+    state.preset_catalog = PresetCatalog(load_catalog(settings.categories_file), load_nt6(settings.nt6_file))
     state.command_signer = CommandSigner(state.policy_signer, state.field_cipher)  # same key and kid as policies
     state.command_hub = InMemoryCommandHub()  # one process: the agents' WebSockets (--workers 1, 02 §2)
     state.command_pusher = state.command_hub
