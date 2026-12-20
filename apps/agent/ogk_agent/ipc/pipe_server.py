@@ -43,6 +43,14 @@ class PipeConnection(Protocol):
     def session_id(self) -> int | None:
         """Windows session of the client process, as the OS reports it (never as the client claims)."""
 
+    @property
+    def peer_pid(self) -> int | None:
+        """OS-verified tray process ID, available on the production Windows pipe."""
+
+    @property
+    def peer_creation_time(self) -> int | None:
+        """Creation time taken from the same process handle as the verified image."""
+
     async def read_frame(self) -> bytes | FrameEnd:
         """The body of the next frame, or why there will be none."""
 
