@@ -682,7 +682,7 @@ After=network.target
 [Service]
 User=ogk
 WorkingDirectory=/opt/ogk
-EnvironmentFile=/etc/ogk/env          # OGK_TOKEN_KEY_FILE/_KID, OGK_POLICY_KEY_FILE/_KID, OGK_DATA_KEY, OGK_DATABASE_URL, OGK_TRUSTED_PROXIES (chmod 600)
+EnvironmentFile=/etc/ogk/env          # OGK_TOKEN_KEY_FILE/_KID, OGK_POLICY_KEY_FILE/_KID, OGK_DATA_KEY_FILE, OGK_LOOKUP_KEY_FILE, OGK_DATABASE_URL, OGK_TRUSTED_PROXIES (chmod 600)
 # --forwarded-allow-ips phải trùng OGK_TRUSTED_PROXIES (xem §3.1)
 ExecStart=/opt/ogk/.venv/bin/uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1 --ws-ping-interval 25 --ws-ping-timeout 20
 Restart=always
