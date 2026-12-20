@@ -36,6 +36,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, time, timedelta, tzinfo
 from zoneinfo import ZoneInfo
 
+from ogk_core.domain.budgets import MAX_CHARGE_SEC
+
 SUBJECT_OTHER = "other"  # row that holds every program after the first MAX_SUBJECTS of a bucket
 MAX_SUBJECTS = 29  # own rows per bucket and context; with `other` at most 30 rows
 MAX_CARRY = 256  # remainders kept; an evicted one loses less than a second
@@ -88,25 +90,27 @@ class UsageBuckets:
     def __init__(self) -> None:
         self._open: dict[tuple[datetime, BucketContext], _Bucket] = {}
         self._carry: dict[tuple[BucketContext, str], float] = {}
-        self._last: datetime | None = None  # trusted instant of the previous charge
+        self._last: datetime | None = None  # trusted instant of the previous tick, even when it counted no usage
 
     def charge(self, context: BucketContext, subject: str, delta: float, now: datetime) -> list[ClosedBucket]:
         """Add `delta` counted seconds that ended at `now`; return the rows that closed because of it."""
         now = now.astimezone(UTC)
-        if not math.isfinite(delta) or delta <= 0:
-            return self.close_due(now)
-        if self._last is not None and now < self._last:
+        previous = self._last
+        if previous is not None and now < previous:
             self._open.clear()  # the clock went back: these buckets could carry a future `ts`
             self._carry.clear()
-            self._last = None
+            previous = None
+        self._last = now  # an idle tick still tells us where the next interval can begin
+        if not math.isfinite(delta) or delta <= 0:
+            return self.close_due(now)
+        delta = min(delta, MAX_CHARGE_SEC)
         closed = self._flush_other_contexts(context)
         zone = ZoneInfo(context.zone)
-        gap = None if self._last is None else (now - self._last).total_seconds()
+        gap = None if previous is None else (now - previous).total_seconds()
         if gap is None or gap + _CLOCK_TOLERANCE_SEC < delta:
             self._add(context, zone, subject, now, delta)  # the whole delta goes to the bucket of `now`
         else:
             self._add_interval(context, zone, subject, now - timedelta(seconds=delta), now, delta)
-        self._last = now
         return closed + self.close_due(now)
 
     def close_due(self, now: datetime) -> list[ClosedBucket]:

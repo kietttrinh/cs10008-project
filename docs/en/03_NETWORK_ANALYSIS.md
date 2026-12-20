@@ -1,4 +1,4 @@
-<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 88b4ece65c0884887dca92c24aa4cd248f125d1b574823daa3c0de8906c18f65 — update this file whenever the source changes -->
+<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 94f3442d29a1f64fe1c26c58b08cb0bffe2e1500b83391e17e6d0e26e35e68a2 — update this file whenever the source changes -->
 # 03 — Analysing the project from a Computer Networks perspective
 
 > This is the **main grading focus** ("systems and network programming techniques"). Each OGK feature is dissected along the layered model, with real byte counts and references to the lecture slides of **Kurose & Ross, *Computer Networking: A Top-Down Approach*, v9.0** in the form `[Ch-slide]`, e.g. `[2-76]` = Chapter 2, slide 76.
@@ -428,7 +428,7 @@ domain_query  subject=vnexpress.net  ts=09:00  duration_sec=1260  (= number of m
 
 ### 5.9 `app_stop` and the bucket rule (producer contract, T-103)
 
-Both `app_stop` (foreground time per program) and `domain_query` (§5.8) are sent as **buckets**: `ts` is the start of a window `[start, end)` in UTC that ends at the next full UTC hour **or** at the next local midnight of the policy time zone, whichever comes first. The server puts a whole row on the local day of its `ts` (`local_day(ts, tz)`), so a row must never span two days: in Asia/Kathmandu (UTC+5:45) local midnight is 18:15 UTC, which cuts a UTC hour in two.
+Both `app_stop` (foreground time per program, produced today) and `domain_query` (§5.8, Stage 2, planned and not shipped yet) use **buckets**: `ts` is the start of a window `[start, end)` in UTC that ends at the next full UTC hour **or** at the next local midnight of the policy time zone, whichever comes first. Once the server side (T-040, T-041) is integrated, the server puts a whole row on the local day of its `ts` (`local_day(ts, tz)`), so a row must never span two days: in Asia/Kathmandu (UTC+5:45) local midnight is 18:15 UTC, which cuts a UTC hour in two.
 
 ```
 app_stop  subject=minecraft.exe  ts=02:00Z (09:00 local)  duration_sec=2400
@@ -437,13 +437,13 @@ app_stop  subject=minecraft.exe  ts=02:00Z (09:00 local)  duration_sec=2400
 | Rule | Why |
 |---|---|
 | `duration_sec` = whole seconds the meter counted for that program in the bucket; the fraction is carried to the next bucket | The report adds rows up; losing a second per row would drift |
-| A tick that crosses a bucket end is split at the end; if the clock jumped, the whole tick goes to the bucket of `now`; if it went back, the open buckets are dropped | A row must not claim time that did not happen, nor carry a `ts` in the future (the server rejects `ts` more than 10 minutes ahead) |
-| Nothing is counted before the clock has met the server once | The first sync may set the clock back |
-| At most 30 rows per bucket (first 29 programs, then `other`) | A fake tray cannot flood the outbox |
+| A tick that crosses a bucket end is split at the end; if there is no previous tick baseline or the gap between ticks is shorter than the counted delta by more than 50 ms, the whole tick goes to the bucket of `now`; if the clock went back, open buckets and carried fractions are discarded | A row must not claim time that did not happen, nor carry a `ts` in the future (once T-040 is integrated, the server rejects `ts` more than 10 minutes ahead) |
+| Before the first server time, the PC can still count local time but does not record `app_stop` | The first sync may set the clock back |
+| At most 30 rows per flushed bucket for the same child, policy and time zone (up to 29 distinct labels including `unknown`, plus at most one `other` row; a policy change, suspend or restart can emit additional rows with the same `ts`) | A fake tray cannot flood the outbox |
 | One transaction writes all rows of a flush | Stopping the service must finish inside the supervisor's 3 s |
-| Traffic: ≈ 250 B per row, typically 3 to 10 rows an hour; ≤ 5 520 rows in the worst day | Inside the server's 20 000 events per device per day |
+| Traffic: ≈ 250 B per row, typically 3 to 10 rows an hour; two-stage estimate ≤ 5 520 rows in the worst day | Inside the 20 000 events per device per day limit once T-040 is integrated |
 
-The report on the parent's dashboard therefore lags by up to one hour plus the server's rollup interval; the child's own tray shows exact seconds. A policy time-zone change flushes the open buckets; rows already uploaded keep their `ts` and the server reads old rows in the latest zone, so a bucket captured in the old zone can straddle a boundary of the new one (accepted).
+Once the server side (T-040, T-041) is integrated, the report on the parent's dashboard lags by the bucket window plus sync and rollup timing, and offline periods can delay delivery further; the child's tray shows only today's local count and never reads server events. A policy time-zone change flushes the open buckets; rows already uploaded keep their `ts` and once T-041 is integrated the server reads old rows in the latest zone, so a bucket captured in the old zone can straddle a boundary of the new one (accepted).
 
 ## 6. Channel security — TLS 1.3 and certificate pinning
 

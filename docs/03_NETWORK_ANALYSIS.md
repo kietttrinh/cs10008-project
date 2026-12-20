@@ -427,7 +427,7 @@ domain_query  subject=vnexpress.net  ts=09:00  duration_sec=1260  (= số phút 
 
 ### 5.9 `app_stop` và quy tắc khung giờ (hợp đồng của bên tạo sự kiện, T-103)
 
-Cả `app_stop` (thời gian tiền cảnh theo chương trình) và `domain_query` (§5.8) được gửi theo **khung giờ**: `ts` là thời điểm bắt đầu của cửa sổ `[start, end)` theo UTC, kết thúc ở giờ UTC tròn kế tiếp **hoặc** ở nửa đêm giờ địa phương của múi giờ chính sách, tùy cái nào đến trước. Máy chủ xếp cả một dòng vào ngày địa phương của `ts` (`local_day(ts, tz)`), nên một dòng không bao giờ được nằm trên hai ngày: ở Asia/Kathmandu (UTC+5:45) nửa đêm địa phương là 18:15 UTC, cắt đôi một giờ UTC.
+Cả `app_stop` (thời gian tiền cảnh theo chương trình, hiện đã được tạo) và `domain_query` (§5.8, Giai đoạn 2, đã lên kế hoạch và chưa triển khai) đều dùng **khung giờ**: `ts` là thời điểm bắt đầu của cửa sổ `[start, end)` theo UTC, kết thúc ở giờ UTC tròn kế tiếp **hoặc** ở nửa đêm giờ địa phương của múi giờ chính sách, tùy cái nào đến trước. Khi phía máy chủ (T-040, T-041) được tích hợp, máy chủ xếp cả một dòng vào ngày địa phương của `ts` (`local_day(ts, tz)`), nên một dòng không bao giờ được nằm trên hai ngày: ở Asia/Kathmandu (UTC+5:45) nửa đêm địa phương là 18:15 UTC, cắt đôi một giờ UTC.
 
 ```
 app_stop  subject=minecraft.exe  ts=02:00Z (09:00 địa phương)  duration_sec=2400
@@ -436,13 +436,13 @@ app_stop  subject=minecraft.exe  ts=02:00Z (09:00 địa phương)  duration_sec
 | Quy tắc | Vì sao |
 |---|---|
 | `duration_sec` = số giây nguyên đồng hồ tính cho chương trình đó trong khung giờ; phần lẻ được cộng sang khung giờ kế tiếp | Báo cáo cộng các dòng lại; mất một giây mỗi dòng sẽ làm lệch |
-| Một nhịp đo vắt qua cuối khung giờ thì được cắt tại đó; nếu đồng hồ nhảy tới, cả nhịp đo thuộc khung giờ của `now`; nếu đồng hồ lùi, các khung giờ đang mở bị bỏ | Một dòng không được nhận thời gian chưa xảy ra, cũng không mang `ts` ở tương lai (máy chủ từ chối `ts` sớm hơn 10 phút) |
-| Chưa đếm gì trước khi đồng hồ gặp máy chủ lần đầu | Lần đồng bộ đầu có thể đặt đồng hồ lùi lại |
-| Tối đa 30 dòng mỗi khung giờ (29 chương trình đầu, rồi `other`) | Khay giả không thể làm ngập outbox |
+| Một nhịp đo vắt qua cuối khung giờ thì được cắt tại đó; nếu chưa có mốc đo trước đó hoặc khoảng cách giữa hai nhịp ngắn hơn thời lượng vừa đo quá 50 ms, toàn bộ thời lượng của nhịp được đưa vào khung chứa `now`; nếu đồng hồ lùi, bộ đếm đang mở và phần giây lẻ bị bỏ | Một dòng không được nhận thời gian chưa xảy ra, cũng không mang `ts` ở tương lai (khi tích hợp T-040, máy chủ từ chối `ts` sớm hơn 10 phút) |
+| Trước khi nhận giờ máy chủ lần đầu, máy vẫn có thể đếm thời gian cục bộ nhưng chưa ghi `app_stop` | Lần đồng bộ đầu có thể đặt đồng hồ lùi lại |
+| Tối đa 30 dòng mỗi lần ghi khung giờ cho cùng trẻ, chính sách và múi giờ (tối đa 29 nhãn riêng, kể cả `unknown`, và tối đa 1 dòng `other`; đổi chính sách, máy ngủ hoặc khởi động lại có thể tạo thêm dòng cùng `ts`) | Khay giả không thể làm ngập outbox |
 | Một giao dịch ghi mọi dòng của một lần xả | Dừng dịch vụ phải xong trong 3 giây của supervisor |
-| Lưu lượng: ≈ 250 B mỗi dòng, thường 3 đến 10 dòng mỗi giờ; ≤ 5 520 dòng trong ngày xấu nhất | Nằm trong hạn mức 20 000 sự kiện mỗi thiết bị mỗi ngày của máy chủ |
+| Lưu lượng: ≈ 250 B mỗi dòng, thường 3 đến 10 dòng mỗi giờ; ước lượng cả hai giai đoạn ≤ 5 520 dòng trong ngày xấu nhất | Nằm trong hạn mức 20 000 sự kiện mỗi thiết bị mỗi ngày khi tích hợp T-040 |
 
-Vì vậy báo cáo trên dashboard của phụ huynh chậm tối đa một giờ cộng chu kỳ rollup của máy chủ; khay của trẻ hiển thị số giây chính xác. Đổi múi giờ của chính sách sẽ xả các khung giờ đang mở; các dòng đã tải lên giữ nguyên `ts` và máy chủ đọc dòng cũ theo múi giờ mới nhất, nên một khung giờ ghi theo múi giờ cũ có thể vắt qua ranh giới của múi giờ mới (chấp nhận).
+Khi phía máy chủ (T-040, T-041) được tích hợp, báo cáo trên dashboard của phụ huynh chậm theo kích thước khung giờ, chu kỳ đồng bộ và tổng hợp của máy chủ, và có thể chậm thêm khi máy ngoại tuyến; khay của trẻ chỉ hiển thị sổ đếm cục bộ của hôm nay và không bao giờ đọc sự kiện từ máy chủ. Đổi múi giờ của chính sách sẽ xả các khung giờ đang mở; các dòng đã tải lên giữ nguyên `ts` và khi T-041 được tích hợp, máy chủ đọc dòng cũ theo múi giờ mới nhất, nên một khung giờ ghi theo múi giờ cũ có thể vắt qua ranh giới của múi giờ mới (chấp nhận).
 
 ## 6. Bảo mật kênh — TLS 1.3 và certificate pinning
 

@@ -22,6 +22,7 @@ from ogk_core.domain.usage_buckets import BucketContext, ClosedBucket, UsageBuck
 
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
 from ogk_agent.modules.screen_time_overrides import ParentOverrides
+from ogk_agent.modules.subjects import usage_subject
 from ogk_agent.platform.session_signals import ActiveSessionFilter, SessionInfo
 from ogk_agent.service.bus_messages import (
     BudgetExhausted,
@@ -408,7 +409,8 @@ class ScreenTimeMeter(Module):
             return
         try:
             context = BucketContext(policy.child_id, policy.policy_id, policy.tz.key)
-            closed = self._buckets.charge(context, self._subject or "unknown", delta, trusted.now())
+            # Clean names before they can take separate slots in the same bucket.
+            closed = self._buckets.charge(context, usage_subject(self._subject), delta, trusted.now())
         except Exception:  # a bucket bug must never stop the budget charge
             log.warning("usage_bucket_charge_failed")
             return

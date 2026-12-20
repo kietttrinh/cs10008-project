@@ -81,6 +81,46 @@ def test_f3_1_app_stop_delta_split_at_boundary() -> None:
     assert by_start(closed) == {utc("2026-12-19T16:00:00"): 4, utc("2026-12-19T17:00:00"): 2}
 
 
+def test_f3_1_idle_tick_sets_baseline_before_midnight() -> None:
+    buckets = UsageBuckets()
+    assert buckets.charge(CTX, "a.exe", 0, utc("2026-12-19T16:59:57")) == []
+    closed = buckets.charge(CTX, "a.exe", 5, utc("2026-12-19T17:00:02"))
+    closed += buckets.flush_all()
+    assert by_start(closed) == {utc("2026-12-19T16:00:00"): 3, utc("2026-12-19T17:00:00"): 2}
+
+
+def test_f1_5_idle_step_back_discards_open_buckets_and_carry() -> None:
+    buckets = UsageBuckets()
+    buckets.charge(CTX, "a.exe", 0.7, utc("2026-12-19T11:59:59"))
+    assert buckets.close_due(utc("2026-12-19T12:00:00")) == []
+    assert buckets.charge(CTX, "a.exe", 60, utc("2026-12-19T12:00:00")) == []
+    assert buckets.charge(CTX, "a.exe", 0, utc("2026-12-19T10:00:00")) == []
+    assert buckets.flush_all() == []
+    # A new fraction would make a whole second if the pre-correction remainder survived.
+    buckets.charge(CTX, "a.exe", 0.4, utc("2026-12-19T10:00:01"))
+    assert buckets.flush_all() == []
+
+
+def test_f3_1_single_charge_is_capped_at_one_hour() -> None:
+    buckets = UsageBuckets()
+    buckets.charge(CTX, "a.exe", 1, utc("2026-12-19T09:29:59"))
+    closed = buckets.charge(CTX, "b.exe", 7200, utc("2026-12-19T11:30:00"))
+    closed += buckets.flush_all()
+    # A long interval could otherwise fill several buckets even though each row is capped.
+    assert by_start([row for row in closed if row.subject == "b.exe"]) == {
+        utc("2026-12-19T10:00:00"): 1800,
+        utc("2026-12-19T11:00:00"): 1800,
+    }
+
+
+def test_f3_1_reanchored_charge_cannot_exceed_a_short_bucket() -> None:
+    context = BucketContext("child-1", "policy-1", "Asia/Kathmandu")
+    buckets = UsageBuckets()
+    # The first charge is placed in one bucket, and this bucket ends at local midnight after 15 minutes.
+    buckets.charge(context, "a.exe", 1200, utc("2026-12-19T18:10:00"))
+    assert by_start(buckets.flush_all()) == {utc("2026-12-19T18:00:00"): 900}
+
+
 def test_f1_5_bucket_reanchors_on_clock_jump() -> None:
     """A gap smaller than the delta puts the whole delta on the bucket of `now`; nothing is invented."""
     buckets = UsageBuckets()
@@ -216,8 +256,14 @@ def test_nt2_discard_drops_open_buckets_and_carry() -> None:
 def test_nt2_discard_by_child_keeps_the_other_child() -> None:
     other = BucketContext("child-2", "policy-9", HCM)
     buckets = UsageBuckets()
-    run_ticks(buckets, utc("2026-12-19T09:00:00"), 60)
-    buckets.charge(other, "b.exe", 3.0, utc("2026-12-19T09:00:03"))  # flushes child-1 first
+    buckets.charge(CTX, "a.exe", 1, utc("2026-12-19T09:00:01"))
+    # Charging a new context flushes the old one, so only child-2 can still have open buckets.
+    closed = buckets.charge(other, "b.exe", 3, utc("2026-12-19T09:00:04"))
+    assert [(row.context.child_id, row.seconds) for row in closed] == [("child-1", 1)]
+    buckets.discard("child-1")
+    assert buckets.flush_all() == [ClosedBucket(other, "b.exe", utc("2026-12-19T09:00:00"), 3)]
+
+    buckets.charge(other, "b.exe", 3, utc("2026-12-19T09:00:07"))
     buckets.discard("child-2")
     assert buckets.flush_all() == []
 

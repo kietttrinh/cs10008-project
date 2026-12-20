@@ -108,6 +108,18 @@ def test_t103_add_many_writes_every_row_once_and_ignores_duplicates(queue: Outbo
     assert queue.batch() == [event(1), event(2), event(3)]
 
 
+def test_t103_add_many_rolls_back_when_the_second_insert_fails(queue: Outbox) -> None:
+    # Fail only after the first insert is visible inside the transaction. ABORT leaves rollback to the caller.
+    queue.open().execute(
+        """CREATE TEMP TRIGGER reject_second_insert BEFORE INSERT ON outbox
+        WHEN (SELECT count(*) FROM outbox) = 1
+        BEGIN SELECT RAISE(ABORT, 'second insert rejected'); END"""
+    )
+    with pytest.raises(sqlite3.IntegrityError, match="second insert rejected"):
+        queue.add_many([event(1), event(2)])
+    assert queue.count() == 0
+
+
 def test_t103_add_many_applies_the_cap_once_after_all_rows(queue: Outbox, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(outbox_module, "_MAX_ROWS", 3)
     queue.add_many([event(number) for number in range(1, 6)])

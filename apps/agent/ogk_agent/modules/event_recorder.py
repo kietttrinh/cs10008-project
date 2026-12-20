@@ -13,10 +13,11 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 import structlog
 from ogk_core.domain.events import EventType, UsageEvent
 from ogk_core.domain.policy import HOSTNAME_MAX_LENGTH, HOSTNAME_PATTERN, AppRule, DomainRule, ProcessInfo
-from ogk_core.domain.usage_buckets import SUBJECT_OTHER, ClosedBucket
+from ogk_core.domain.usage_buckets import ClosedBucket
 
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
 from ogk_agent.modules.dns_guard.pipeline import Verdict
+from ogk_agent.modules.subjects import SUBJECT_UNKNOWN, app_subject, usage_subject
 from ogk_agent.service.bus_messages import (
     AppBlocked,
     ChildRequested,
@@ -31,12 +32,10 @@ from ogk_agent.store.outbox import Outbox
 from ogk_agent.store.uuid7 import UUID7Generator
 
 log = structlog.get_logger()
-SUBJECT_UNKNOWN = "unknown"  # metered time whose foreground program is not known or not a safe exe name
 _REPEAT_LIMIT_SEC = 60
 # The lock coordinator also treats five seconds without a periodic request as stale.
 _LOCK_IDLE_SEC = 5
 _HOSTNAME = re.compile(HOSTNAME_PATTERN, re.ASCII)
-_UNSAFE_SUBJECT = re.compile(r"[^A-Za-z0-9._ -]")
 
 
 def make_dns_block_publisher(bus: EventBus) -> Callable[[str, Verdict], None]:
@@ -57,17 +56,6 @@ def _domain_subject(name: str) -> str | None:
     return None
 
 
-def _app_subject(name: str) -> str | None:
-    # A path or URL could turn into a convincing label if its separators were stripped.
-    if any(char in name for char in "/\\:?#@\0\r\n\t"):
-        return None
-    name = name.strip()
-    if not name.lower().endswith((".exe", ".com")):
-        return None
-    stem = _UNSAFE_SUBJECT.sub("", name[:-4]).strip(" .")
-    return stem[:249].rstrip() + name[-4:] if stem else None
-
-
 def _uuid(value: str | UUID | None) -> UUID | None:
     if isinstance(value, UUID) or value is None:
         return value
@@ -80,14 +68,6 @@ def _uuid(value: str | UUID | None) -> UUID | None:
 def _policy_uuid(policy_id: str | UUID) -> UUID:
     """A policy id that is not a UUID (the local safe default) gets a stable UUID derived from its text."""
     return _uuid(policy_id) or uuid5(NAMESPACE_URL, f"ogk:policy:{policy_id}")
-
-
-def _usage_subject(subject: str) -> str:
-    """Exe file name, lower-cased; the two reserved words pass; anything else becomes `unknown` (NT2)."""
-    if subject in (SUBJECT_UNKNOWN, SUBJECT_OTHER):
-        return subject
-    clean = _app_subject(subject)
-    return clean.lower() if clean is not None else SUBJECT_UNKNOWN
 
 
 class EventRecorder(Module):
@@ -153,7 +133,7 @@ class EventRecorder(Module):
             return
         match event:
             case AppBlocked(exe_name=name):
-                self._record_throttled("blocked_app", _app_subject(name) or "unknown")
+                self._record_throttled("blocked_app", app_subject(name) or SUBJECT_UNKNOWN)
             case DomainBlocked(domain=domain):
                 self._record_throttled("blocked_domain", _domain_subject(domain) or "unknown")
             case QuotaWarning():
@@ -180,12 +160,12 @@ class EventRecorder(Module):
             if domain_rule is not None:
                 return _domain_subject(domain_rule.suffix) or "wrong_block"
         # Only keep an app name when it matches a rule in the active policy, to avoid leaking free text.
-        app = _app_subject(event.subject)
+        app = app_subject(event.subject)
         if app is not None:
             proc = ProcessInfo(app, None)
             app_rule = next((rule for rule in self._app_rules if rule.matches(proc)), None)
             if app_rule is not None:
-                return _app_subject(app_rule.exe_name) or "wrong_block"
+                return app_subject(app_rule.exe_name) or "wrong_block"
         return "wrong_block"
 
     def record_usage(self, buckets: Sequence[ClosedBucket]) -> None:
@@ -211,7 +191,7 @@ class EventRecorder(Module):
                     device_id=self._device_id,
                     child_id=child_id,
                     type="app_stop",
-                    subject=_usage_subject(bucket.subject),
+                    subject=usage_subject(bucket.subject, allow_other=True),
                     duration_sec=min(bucket.seconds, 86400),
                     policy_id=_policy_uuid(bucket.context.policy_id),
                 )

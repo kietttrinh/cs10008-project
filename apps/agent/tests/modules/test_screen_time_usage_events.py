@@ -11,17 +11,20 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 import pytest
 from ogk_agent.modules import screen_time
 from ogk_agent.modules.base import AgentContext
+from ogk_agent.modules.event_recorder import EventRecorder
 from ogk_agent.platform.fake.clock import FakeClock
 from ogk_agent.platform.fake.session import FakeSessionInfo
 from ogk_agent.service.bus_messages import ForegroundChanged, PolicyActivated, PowerEvent, SessionChanged, UserInput
 from ogk_agent.service.event_bus import EventBus
 from ogk_agent.service.gate import EnforcementGate
 from ogk_agent.service.status import StatusWriter
+from ogk_agent.store.outbox import Outbox
 from ogk_agent.store.state_store import StateStore
 from ogk_core.domain.clock import TrustedTime
 from ogk_core.domain.offline import NORMAL_RULES
@@ -139,6 +142,84 @@ async def test_f3_1_app_stop_charged_with_meter_delta_only(runtime: Runtime) -> 
     ]
 
 
+async def test_nt2_invalid_names_share_one_bucket_slot(runtime: Runtime) -> None:
+    module = await runtime.boot()
+    await runtime.activate()
+    for number in range(29):
+        name = f"C:/Games/private-{number}.exe" if number % 2 else f"Private Window {number}"
+        await runtime.use(name, 1)
+    await runtime.use("minecraft.exe", 1)
+    await module.stop()
+    assert [(row.subject, row.seconds) for row in runtime.rows] == [("minecraft.exe", 1), ("unknown", 29)]
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "expected"),
+    [("Cafe!.exe", "Cafe.exe", "cafe.exe"), ("", "bad", "unknown")],
+)
+async def test_nt2_equivalent_names_share_one_row(runtime: Runtime, first: str, second: str, expected: str) -> None:
+    module = await runtime.boot()
+    await runtime.activate()
+    await runtime.use(first, 1)
+    await runtime.use(second, 1)
+    await module.stop()
+    assert [(row.subject, row.seconds) for row in runtime.rows] == [(expected, 2)]
+
+
+async def test_nt2_subject_length_is_checked_after_sanitising(runtime: Runtime) -> None:
+    module = await runtime.boot()
+    await runtime.activate()
+    stem = "a" * 60
+    await runtime.use(stem + "!.exe", 1)  # cleaned to the same name as the next line
+    await runtime.use(stem + ".exe", 1)
+    # Truncating before the length check could hide the tail of this name and leave only a short prefix.
+    await runtime.use("a" + " " * 260 + "b.exe", 1)
+    await module.stop()
+    assert sorted((row.subject, row.seconds) for row in runtime.rows) == [(stem + ".exe", 2), ("unknown", 1)]
+
+
+async def test_nt2_a_program_called_other_is_not_the_overflow_row(runtime: Runtime) -> None:
+    module = await runtime.boot()
+    await runtime.activate()
+    await runtime.use("other", 2)  # not an exe name: it must not pose as the overflow row
+    await runtime.use("x" * 61 + ".exe", 1)  # 65 characters is a legal name and keeps its own row
+    await module.stop()
+    assert [(row.subject, row.seconds) for row in runtime.rows] == [("unknown", 2), ("x" * 61 + ".exe", 1)]
+
+
+@pytest.mark.parametrize("foreground", [None, ""])
+async def test_nt2_missing_foreground_is_recorded_as_unknown(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch, foreground: str | None
+) -> None:
+    module = await runtime.boot()
+    await runtime.activate()
+    # Before a foreground notification, the meter may have no program name to attach to counted time.
+    if foreground == "":
+        monkeypatch.setattr(module, "_subject", foreground)
+    await runtime.tick()
+    await module.stop()
+    assert [(row.subject, row.seconds) for row in runtime.rows] == [("unknown", 1)]
+
+
+def test_f3_1_usage_sink_skips_nonpositive_rows(runtime: Runtime, tmp_path: Path) -> None:
+    child = UUID(int=1)
+    context = BucketContext(str(child), "policy", HCM)
+    outbox = Outbox(tmp_path / "outbox.db")
+    try:
+        recorder = EventRecorder(runtime.bus, runtime.ctx, outbox, device_id=UUID(int=2), child_id=child)
+        # The sink rejects empty rows even if a caller supplies one, so it cannot mark a report as having data.
+        recorder.record_usage(
+            [
+                ClosedBucket(context, "a.exe", START, 0),
+                ClosedBucket(context, "b.exe", START, -1),
+                ClosedBucket(context, "c.exe", START, 1),
+            ]
+        )
+        assert [(row.subject, row.duration_sec) for row in outbox.batch()] == [("c.exe", 1)]
+    finally:
+        outbox.close()
+
+
 async def test_f3_1_event_seconds_equal_the_t090_ledger(runtime: Runtime) -> None:
     module = await runtime.boot()
     await runtime.activate()
@@ -176,6 +257,24 @@ async def test_f3_1_open_buckets_flushed_on_stop(runtime: Runtime) -> None:
     assert runtime.flushes == []  # the bucket is still open
     await module.stop()
     assert [seconds_by_subject(flush) for flush in runtime.flushes] == [{"a.exe": 10}]
+
+
+async def test_f3_1_stop_saves_before_flushing_usage(runtime: Runtime, monkeypatch: pytest.MonkeyPatch) -> None:
+    module = await runtime.boot()
+    await runtime.activate()
+    await runtime.use("a.exe", 10)
+    calls: list[str] = []
+
+    def save() -> None:
+        calls.append("save")
+
+    def sink(_rows: Sequence[ClosedBucket]) -> None:
+        calls.append("flush")
+
+    monkeypatch.setattr(module, "_save", save)
+    module.set_usage_sink(sink)
+    await module.stop()
+    assert calls == ["save", "flush"]
 
 
 async def test_f3_1_supervisor_restart_flushes_once_then_starts_fresh(runtime: Runtime) -> None:
