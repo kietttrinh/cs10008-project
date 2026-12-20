@@ -5,6 +5,7 @@ Owner: SV-UI · Task: T-016, T-070, T-071
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 from ogk_core.i18n.translator import Translator
@@ -43,10 +44,16 @@ class TrayApp(QObject):
     child_request = Signal(str, str)
 
     def __init__(
-        self, tr: Translator, presenter: TrayPresenter, prefs: PrefsStore, parent: QObject | None = None
+        self,
+        tr: Translator,
+        presenter: TrayPresenter,
+        prefs: PrefsStore,
+        parent: QObject | None = None,
+        on_lock: Callable[[], object] | None = None,
     ) -> None:
         super().__init__(parent)
         self.tr, self.presenter, self.prefs = tr, presenter, prefs
+        self._on_lock = on_lock
         self.today_presenter = TodayPresenter(tr)
         tray_icon = load_tray_icon()
         self.icon = QSystemTrayIcon(tray_icon, self)
@@ -140,6 +147,8 @@ class TrayApp(QObject):
         if effect.close_grace:
             self.blocked_window.dismiss()
             self.grace_window.dismiss()
+        if effect.lock_workstation and self._on_lock is not None:
+            self._on_lock()
 
     def show(self) -> None:
         self.icon.show()

@@ -1,8 +1,8 @@
 """ogk-tray entry point: QApplication + Translator + TrayApp.
 
-Run live (idle until service pipe is wired in T-015/T-022): uv run python -m tray
+Run live (connects to service pipe \\\\.\\pipe\\ogk): uv run python -m tray
 Run demo (replays FakeServiceBridge demo_script()): uv run python -m tray --demo
-Owner: SV-UI · Task: T-016
+Owner: SV-UI · Task: T-016, T-022
 """
 
 from __future__ import annotations
@@ -10,19 +10,78 @@ from __future__ import annotations
 import argparse
 import signal
 import sys
+import threading
 
+import structlog
 from ogk_core.i18n.translator import Translator
 from ogk_core.protocol import ipc
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
 from tray.app import TrayApp, load_tray_icon
+from tray.bridge import NamedPipeBridge
+from tray.desktop import DesktopMonitor, FakeDesktopMonitor, WindowsDesktopMonitor
 from tray.fake_bridge import demo_script
+from tray.live import LiveTrayController
 from tray.prefs import PrefsStore, default_prefs_path, initial_locale
 from tray.presenter import TrayPresenter
 
 DEMO_INTERVAL_MS = 3000
 GRACE_DEMO_HOLD_MS = 15000
+REPORT_INTERVAL_MS = 1000
+log = structlog.get_logger(__name__)
+
+
+class LivePipeAdapter(QObject):
+    """Marshals NamedPipeBridge worker-thread callbacks onto the Qt main thread. Owner: SV-UI · Task: T-022"""
+
+    message_received = Signal(object)
+    connected = Signal()
+    disconnected = Signal()
+
+    def __init__(
+        self,
+        tray: TrayApp,
+        bridge: NamedPipeBridge,
+        desktop: DesktopMonitor,
+        parent: QObject | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.bridge = bridge
+        self.controller = LiveTrayController(bridge, desktop)
+        self._thread: threading.Thread | None = None
+        self.report_timer = QTimer(self)
+        self.report_timer.setInterval(REPORT_INTERVAL_MS)
+        self.report_timer.timeout.connect(self.controller.report_once)
+
+        self.message_received.connect(tray.handle, Qt.ConnectionType.QueuedConnection)
+        self.connected.connect(self._on_connected, Qt.ConnectionType.QueuedConnection)
+        self.disconnected.connect(self.report_timer.stop, Qt.ConnectionType.QueuedConnection)
+        tray.open_view.connect(self.controller.on_view)
+        tray.child_request.connect(self.controller.on_request)
+
+    def _on_connected(self) -> None:
+        self.controller.report_once()
+        self.report_timer.start()
+
+    def start(self) -> None:
+        self._thread = threading.Thread(
+            target=self.bridge.run_loop,
+            kwargs={
+                "on_message": self.message_received.emit,
+                "on_connect": self.connected.emit,
+                "on_disconnect": self.disconnected.emit,
+            },
+            name="ogk-tray-pipe",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self.report_timer.stop()
+        self.bridge.stop()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
 
 
 def _set_windows_app_id() -> None:
@@ -38,7 +97,7 @@ def _set_windows_app_id() -> None:
 
 def _start_demo_timer(tray: TrayApp) -> QTimer:
     script = iter(demo_script())
-    timer = QTimer()
+    timer = QTimer(tray)
     timer.setInterval(DEMO_INTERVAL_MS)
 
     def tick() -> None:
@@ -72,9 +131,20 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     prefs = PrefsStore(default_prefs_path())
     tr = Translator(locale=initial_locale(prefs))
-    tray = TrayApp(tr, TrayPresenter(tr), prefs)
+    desktop: DesktopMonitor = WindowsDesktopMonitor() if sys.platform == "win32" else FakeDesktopMonitor()
+    tray = TrayApp(tr, TrayPresenter(tr), prefs, on_lock=None if args.demo else desktop.lock)
     tray.show()
-    _demo_timer = _start_demo_timer(tray) if args.demo else None
+    if args.demo:
+        _demo_timer = _start_demo_timer(tray)
+    else:
+        try:
+            bridge = NamedPipeBridge()
+        except OSError as exc:
+            log.error("tray.bridge_init_failed", error_type=type(exc).__name__)
+            return 1
+        adapter = LivePipeAdapter(tray, bridge, desktop, parent=tray)
+        app.aboutToQuit.connect(adapter.stop)
+        adapter.start()
     return app.exec()
 
 

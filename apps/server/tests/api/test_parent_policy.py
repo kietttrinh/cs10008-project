@@ -1,8 +1,9 @@
 """PUT /api/v1/children/{child_id}/policy end to end: validation, ownership, conflict, rate limit, delivery.
 
-``current_parent`` always answers 401 until T-050 brings sessions, so tests override it with an actor.
+Most tests override ``current_parent`` with an actor; the session, CSRF and ``Origin`` checks it
+does since T-050 are tested in ``test_parent_session.py``.
 
-Owner: SV-Server · Task: T-020
+Owner: SV-Server · Task: T-020, T-050
 """
 
 from __future__ import annotations
@@ -234,8 +235,9 @@ async def test_f1_1_put_policy_rejects_a_body_that_is_not_json(call: Call, mothe
 
 
 async def test_f1_1_put_policy_rate_limited(call: Call, family: Family) -> None:
-    """60 parent-API requests per minute per IP (04 §5.2); counted before the session is checked."""
-    statuses = [(await call("PUT", _path(family.child_id), json={}, peer=PARENT_IP)).status_code for _ in range(60)]
+    """300 parent-API requests per minute per IP before the session is checked (spec T-050 Q6); a
+    logged-in parent then has their own 60/min per session (``test_parent_session.py``)."""
+    statuses = [(await call("PUT", _path(family.child_id), json={}, peer=PARENT_IP)).status_code for _ in range(300)]
     assert set(statuses) == {401}
     limited = await call("PUT", _path(family.child_id), json={}, peer=PARENT_IP)
     _assert_problem(limited, 429, "rate_limited")

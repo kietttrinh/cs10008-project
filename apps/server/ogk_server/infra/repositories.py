@@ -6,7 +6,7 @@ loaded at all; "not yours" and "does not exist" are the same ``NotFound`` (→ 4
 There is deliberately no ``get(child_id)`` without an actor: it cannot be forgotten.
 Repositories return plain records, never ORM rows, so use cases stay free of SQLAlchemy.
 
-Owner: SV-Server · Task: T-006, T-011, T-012, T-020
+Owner: SV-Server · Task: T-006, T-011, T-012, T-020, T-050
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from ogk_server.application.ports import (
     ChildRecord,
     DeviceHealth,
     DeviceRecord,
+    DeviceSummary,
     EnrollCodeRecord,
     NewPolicy,
     NotFound,
@@ -40,18 +41,37 @@ class SqlChildRepo:
         self._s = session
 
     async def get_owned(self, child_id: uuid.UUID, actor: Actor) -> ChildRecord:
-        """The child if ``actor`` may see it (parent: own children; child-view: itself; admin: all)."""
+        """The child if ``actor`` may see it (parent: own children; child-view: itself)."""
         stmt = select(Child.id, Child.parent_id).where(Child.id == child_id)
         if actor.role == "parent":
             stmt = stmt.where(Child.parent_id == actor.id)
         elif actor.role == "child-view":
             stmt = stmt.where(Child.id == actor.child_id)
-        elif actor.role != "admin":
-            raise NotFound
+        else:
+            raise NotFound  # system and any other role read no child (no admin bypass, T-050)
         row = (await self._s.execute(stmt)).one_or_none()
         if row is None:
             raise NotFound  # 404, not 403: does not reveal that child_id exists
         return ChildRecord(id=row.id, parent_id=row.parent_id)
+
+    async def add(self, actor: Actor, display_name_enc: str, birth_year: int, age_preset: str) -> ChildRecord:
+        """A child of the acting parent: ``parent_id`` is the actor's, never taken from the request.
+
+        ``birth_year`` stays a plain integer until T-051 (spec T-050 D10): this is its only writer.
+        """
+        if actor.role != "parent" or actor.id is None:
+            raise NotFound
+        child = Child(
+            parent_id=actor.id, display_name_enc=display_name_enc, birth_year=birth_year, age_preset=age_preset
+        )
+        self._s.add(child)
+        await self._s.flush()
+        return ChildRecord(id=child.id, parent_id=child.parent_id)
+
+    async def count_of(self, actor: Actor) -> int:
+        if actor.role != "parent":
+            raise NotFound
+        return await self._s.scalar(select(func.count()).select_from(Child).where(Child.parent_id == actor.id)) or 0
 
 
 class SqlDeviceRepo:
@@ -86,12 +106,18 @@ class SqlDeviceRepo:
             self.revoked.add(replaced)
         return replaced
 
+    async def list_all(self, actor: Actor) -> list[DeviceSummary]:
+        if actor.role != "system":
+            raise NotFound
+        rows = await self._s.execute(select(Device.id, Device.status, Device.last_seen).order_by(Device.id))
+        return [DeviceSummary(row.id, row.status, row.last_seen) for row in rows]
+
     async def revoke(self, device_id: uuid.UUID, actor: Actor) -> bool:
         """Active → revoked, ownership checked in the UPDATE itself (04 §5.5). True if it changed."""
         stmt = update(Device).where(Device.id == device_id, Device.status == "active").values(status="revoked")
         if actor.role == "parent":
             stmt = stmt.where(Device.child_id.in_(select(Child.id).where(Child.parent_id == actor.id)))
-        elif actor.role not in ("admin", "system"):
+        elif actor.role != "system":
             raise NotFound
         changed = await _changed_one(self._s, stmt)
         if changed:
@@ -176,6 +202,11 @@ class SqlRefreshTokenRepo:
         stmt = update(RefreshToken).where(RefreshToken.token_hash == token_hash, RefreshToken.used.is_(False))
         return await _changed_one(self._s, stmt.values(used=True))
 
+    async def delete_of_device(self, device_id: uuid.UUID) -> int:
+        stmt = delete(RefreshToken).where(RefreshToken.device_id == device_id)
+        result = cast(CursorResult[Any], await self._s.execute(stmt.execution_options(synchronize_session=False)))
+        return result.rowcount
+
     async def revoke_family(self, family_id: uuid.UUID) -> None:
         await self._s.execute(update(RefreshToken).where(RefreshToken.family_id == family_id).values(used=True))
 
@@ -204,12 +235,24 @@ class SqlPolicyRepo:
         row = (await self._s.execute(stmt)).one_or_none()
         return None if row is None else PolicyRecord(row.version, row.body, row.signature, row.kid)
 
-    async def add(self, child: ChildRecord, policy: NewPolicy) -> None:
+    async def _require_writer(self, actor: Actor, child_id: uuid.UUID) -> None:
+        if actor.role == "system":
+            return
+        owner = await self._s.scalar(select(Child.parent_id).where(Child.id == child_id))
+        if actor.role != "parent" or owner is None or owner != actor.id:
+            raise NotFound
+
+    async def add(self, actor: Actor, child: ChildRecord, policy: NewPolicy) -> None:
         """Insert one row; ``VersionTaken`` if ``(child_id, version)`` already exists.
+
+        Only the child's own parent, or ``system`` (policy renewal), may add: anyone else is ``NotFound``
+        (04 §5.5). The owner is read from the database, not from the ``ChildRecord`` the caller passed,
+        so a record built by hand cannot write for another family.
 
         The insert runs in a savepoint, so after a failure the outer transaction is still usable
         (PostgreSQL aborts it otherwise). Any other integrity error (a bad row) is re-raised.
         """
+        await self._require_writer(actor, child.id)
         row = Policy(
             id=policy.id,
             child_id=child.id,

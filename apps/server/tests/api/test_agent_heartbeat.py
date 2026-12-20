@@ -262,6 +262,7 @@ async def test_f4_6_heartbeat_unauthenticated_malformed_json_is_401(call: Call, 
 # --- Logs ------------------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("log_level", ["DEBUG"])
 async def test_f4_6_heartbeat_logs_ids_only(
     app: FastAPI, call: Call, family: Family, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -271,6 +272,13 @@ async def test_f4_6_heartbeat_logs_ids_only(
     assert [(e["event"], e["log_level"]) for e in events] == [("heartbeat_recorded", "debug")]
     assert events[0]["device_id"] == str(family.device_id)
     assert "secret_category" not in repr(events) + caplog.text
+
+
+async def test_f4_6_heartbeat_writes_no_log_at_the_default_level(app: FastAPI, call: Call, family: Family) -> None:
+    """At ``OGK_LOG_LEVEL=INFO`` (the default) the DEBUG line per heartbeat is not written (T-050)."""
+    with capture_logs() as events:
+        await _beat(call, app, family.device_id)
+    assert events == []
 
 
 # --- Revision 2: several profiles (spec T-012 §2, T-084 §3.2) -------------------------------
