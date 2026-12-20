@@ -37,7 +37,7 @@
 | T-031 | F2.3 | 4 | Client | Cấu hình DNS adapter IPv4+IPv6, upstream từ DHCP, khôi phục khi gỡ | T-005 |
 | T-032 | F2.4 | 4 | Server | Import `categories.csv` vào policy, API quản lý danh sách app/miền | T-020 |
 | T-033 | F2.5 | 4 | Client | SafeSearch ✅ — kiểm chứng trên Windows bằng `nslookup` và trình duyệt | T-031 |
-| T-034 | F2.3,F2.4 | 4 | UI | `data/categories.csv` (≥ 200 mục) + `data/test_domains.csv` (50 + 20) — Client duyệt | — |
+| T-034 | F2.3,F2.4 | 4 | UI | `data/categories.csv` (≥ 200 mục) + `data/test_domains.csv` (60 dòng: 20 giáo dục + 10 giải trí + 8 MXH + 7 game + 5 DoH + 10 mô phỏng) — Client duyệt | — |
 | T-035 | F2.2,NT4 | 4 | UI | Cửa sổ lý do chặn (tray) + trang quản lý danh sách app/miền (dashboard) | T-016, T-032 |
 | T-040 | F3.1 | 5 | Server | `POST /events:batch` idempotent, gzip, ghi đè device/child theo token | T-012 |
 | T-041 | F3.2 | 5 | Server | Rollup worker + use case báo cáo ngày/tuần, top 10 → view model | T-040 |
