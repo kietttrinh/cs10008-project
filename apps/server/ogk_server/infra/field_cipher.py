@@ -2,8 +2,8 @@
 
 ``AesGcmFieldCipher`` stores ``base64(nonce 12 B ‖ ciphertext ‖ tag 16 B)`` with AAD
 ``table:column:row_id``, so a value copied to another row or column does not decrypt. The key is
-``OGK_DATA_KEY_FILE`` (``settings.load_server_keys``). ``PlainFieldCipher`` (identity, spec T-050
-§8 R3) stays only until the callers move to the column-aware port.
+``OGK_DATA_KEY_FILE`` (``settings.load_server_keys``). It replaces T-050's identity cipher
+(spec T-050 §8 R3); the rows written in clear text are encrypted by the T-051 migration.
 
 Owner: SV-Server · Task: T-050 (identity), T-051 (AES-256-GCM)
 """
@@ -43,13 +43,3 @@ class AesGcmFieldCipher:
 def _aad(column: EncryptedColumn, row_id: uuid.UUID) -> bytes:
     """``table:column:row_id``; ``str(UUID)`` is always lowercase with hyphens."""
     return f"{column.value}:{row_id}".encode("ascii")
-
-
-class PlainFieldCipher:
-    """Identity cipher (no encryption yet). Implements ``application.ports.FieldCipher``."""
-
-    def encrypt(self, plaintext: str) -> str:
-        return plaintext
-
-    def decrypt(self, stored: str) -> str:
-        return stored

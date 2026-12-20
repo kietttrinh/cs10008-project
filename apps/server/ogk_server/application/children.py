@@ -6,7 +6,7 @@ parent's children (at most 10) → insert the child (``parent_id`` from the acto
 preset is derived from the birth year and the **server's** year, never sent by the client. The
 audit row holds no name and no year (NT2): ``{age_preset, policy_version}`` only.
 
-Owner: SV-Server · Task: T-050, T-032
+Owner: SV-Server · Task: T-050, T-032, T-051
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from ogk_core.domain.clock import Clock
 
 from ogk_server.application.policy_builder import FIRST_EDIT, PolicyBuilder
 from ogk_server.application.policy_edit import default_policy_body
-from ogk_server.application.ports import Actor, FieldCipher, NotFound, UnitOfWork
+from ogk_server.application.ports import Actor, EncryptedColumn, FieldCipher, NotFound, UnitOfWork
 from ogk_server.application.presets import PresetCatalog
 from ogk_server.application.publish_policy import PRESET_APPLIED
 from ogk_server.application.rule_changes import ApplyPreset, Chain
@@ -75,7 +75,9 @@ class CreateChild:
         async with self._uow as u:
             if await u.children.count_of(actor) >= MAX_CHILDREN:
                 raise ChildLimitReached
-            child = await u.children.add(actor, self._cipher.encrypt(display_name), birth_year, preset)
+            child_id = uuid.uuid4()  # chosen here: the encrypted name is bound to it (spec T-051 D1)
+            name_enc = self._cipher.encrypt(EncryptedColumn.CHILD_DISPLAY_NAME, child_id, display_name)
+            child = await u.children.add(actor, child_id, name_enc, birth_year, preset)
             applied = ApplyPreset(preset, self._presets) if preset in self._presets.presets else None
             policy = self._builder.first(actor, child, FIRST_EDIT if applied is None else Chain((FIRST_EDIT, applied)))
             await u.policies.add(actor, child, policy)

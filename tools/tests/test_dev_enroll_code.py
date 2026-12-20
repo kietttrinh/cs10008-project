@@ -19,8 +19,10 @@ from ogk_core.crypto.signing import verify
 from ogk_core.domain.policy_parser import parse_policy_body
 from ogk_core.domain.schedule import Schedule
 from ogk_core.protocol.messages import SignedEnvelope, normalize_enroll_code
+from ogk_server.application.ports import EncryptedColumn
 from ogk_server.auth.email_lookup import EmailHasher
 from ogk_server.auth.passwords import PasswordService
+from ogk_server.infra.field_cipher import AesGcmFieldCipher
 from ogk_server.infra.models import AuditLog, Base, Child, EnrollCode, Parent, Policy
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
@@ -105,7 +107,36 @@ def test_demo_data_uses_a_reserved_domain(database: pathlib.Path) -> None:
     assert "ogk.example" in tool.DEMO_EMAIL
     tool.main(["--demo"])
     (parent,) = _rows(database, Parent)
-    assert parent.email_enc == tool.DEMO_EMAIL
+    assert (
+        AesGcmFieldCipher(DATA_KEY).decrypt(EncryptedColumn.PARENT_EMAIL, parent.id, parent.email_enc)
+        == tool.DEMO_EMAIL
+    )
+
+
+def test_f5_dev_tool_encrypts(database: pathlib.Path) -> None:
+    """T-051: the demo family is encrypted with the server's data key, so the server can read it."""
+    tool.main(["--demo"])
+    (parent,), (child,) = _rows(database, Parent), _rows(database, Child)
+    cipher = AesGcmFieldCipher(DATA_KEY)
+    assert tool.DEMO_EMAIL not in parent.email_enc and "Mẹ" not in parent.account_name_enc
+    assert cipher.decrypt(EncryptedColumn.PARENT_ACCOUNT_NAME, parent.id, parent.account_name_enc) == "Mẹ"
+    assert cipher.decrypt(EncryptedColumn.CHILD_DISPLAY_NAME, child.id, child.display_name_enc) == "An"
+
+
+@pytest.mark.parametrize(
+    "problem",
+    ["missing", pytest.param("unsafe", marks=pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes"))],
+)
+def test_f5_dev_tool_needs_data_key(
+    database: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], problem: str
+) -> None:
+    if problem == "missing":
+        monkeypatch.delenv("OGK_DATA_KEY_FILE")
+    else:
+        pathlib.Path(os.environ["OGK_DATA_KEY_FILE"]).chmod(0o644)
+    assert tool.main(["--demo"]) == 2
+    assert "cannot set up the demo parent" in capsys.readouterr().err
+    assert _rows(database, Parent) == [] and _rows(database, Child) == []
 
 
 def test_code_for_an_existing_child_is_issued_by_its_parent(

@@ -29,7 +29,7 @@ from fastapi.security.utils import get_authorization_scheme_param
 
 from ogk_server.api.limits import session_rate_limit
 from ogk_server.application.login import CurrentSession, NotAuthenticated, SessionContext
-from ogk_server.application.ports import Actor, DeviceRecord, FieldCipher, UnitOfWork
+from ogk_server.application.ports import Actor, DeviceRecord, FieldCipher, UnitOfWork, parent_display_name
 from ogk_server.auth.device_cache import DeviceStatusCache
 from ogk_server.auth.device_tokens import DeviceTokenService, InvalidAccessToken
 from ogk_server.auth.sessions import (
@@ -93,7 +93,7 @@ async def current_parent(
 ) -> Actor:
     """The logged-in parent as an ``Actor`` carrying the name the child sees as "set by" (NT4)."""
     cipher: FieldCipher = request.app.state.field_cipher
-    return Actor.parent(context.parent.id, display=cipher.decrypt(context.parent.account_name_enc))
+    return Actor.parent(context.parent.id, display=parent_display_name(cipher, context.parent))
 
 
 def verified_device_id(request: Request) -> uuid.UUID:

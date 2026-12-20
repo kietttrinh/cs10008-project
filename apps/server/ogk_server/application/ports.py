@@ -179,8 +179,13 @@ class ChildRepo(Protocol):
         """The child if ``actor`` may see it; ``NotFound`` otherwise. There is no ``get`` without an actor."""
         ...
 
-    async def add(self, actor: Actor, display_name_enc: str, birth_year: int, age_preset: str) -> ChildRecord:
-        """A new child of ``actor`` (parent only, else ``NotFound``); ``parent_id`` comes from the actor."""
+    async def add(
+        self, actor: Actor, child_id: uuid.UUID, display_name_enc: str, birth_year: int, age_preset: str
+    ) -> ChildRecord:
+        """A new child ``child_id`` of ``actor`` (parent only, else ``NotFound``); ``parent_id`` comes from the actor.
+
+        ``child_id`` is chosen by the use case so the encrypted name can be bound to it (spec T-051 D1).
+        """
         ...
 
     async def count_of(self, actor: Actor) -> int:
@@ -307,11 +312,20 @@ class FieldDecryptError(Exception):
 
 
 class FieldCipher(Protocol):
-    """Encryption of the ``*_enc`` columns (04 §4.1). Identity until T-051 adds AES-256-GCM."""
+    """Encryption of the ``*_enc`` columns (04 §4.1): AES-256-GCM bound to ``column`` and ``row_id``.
 
-    def encrypt(self, plaintext: str) -> str: ...
+    A use case that inserts a row generates its id first, so the value is sealed before the insert
+    (spec T-051 D1). ``decrypt`` raises ``FieldDecryptError``; it never returns the stored text.
+    """
 
-    def decrypt(self, stored: str) -> str: ...
+    def encrypt(self, column: EncryptedColumn, row_id: uuid.UUID, plaintext: str) -> str: ...
+
+    def decrypt(self, column: EncryptedColumn, row_id: uuid.UUID, stored: str) -> str: ...
+
+
+def parent_display_name(cipher: FieldCipher, parent: ParentRecord) -> str:
+    """The name the parent chose (e.g. "Mẹ"), what the child sees as "set by" (NT4)."""
+    return cipher.decrypt(EncryptedColumn.PARENT_ACCOUNT_NAME, parent.id, parent.account_name_enc)
 
 
 class ProfileBindings(Protocol):
