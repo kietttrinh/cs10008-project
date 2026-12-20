@@ -1,6 +1,6 @@
 """Actor-scoped repositories: who may read which child (04 §5.5) and device authentication.
 
-Owner: SV-Server · Task: T-011
+Owner: SV-Server · Task: T-011, T-012
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ import pytest
 from ogk_server.application.ports import (
     Actor,
     ChildRecord,
+    DeviceHealth,
     DeviceRecord,
     EnrollCodeRecord,
     NotFound,
@@ -53,11 +54,6 @@ async def test_child_view_gets_only_its_own_child(db: Database, seed: Seed) -> N
         await _get_child(db, other.child_id, Actor.child_view(family.child_id))
 
 
-async def test_admin_gets_any_child(db: Database, seed: Seed) -> None:
-    family = await seed()
-    assert (await _get_child(db, family.child_id, Actor.admin(uuid.uuid4()))).id == family.child_id
-
-
 async def test_system_actor_gets_no_child(db: Database, seed: Seed) -> None:
     """Only the roles listed in 04 §5.5 may read a child; anything else is refused."""
     family = await seed()
@@ -65,9 +61,10 @@ async def test_system_actor_gets_no_child(db: Database, seed: Seed) -> None:
         await _get_child(db, family.child_id, Actor.system())
 
 
-async def test_unknown_child_is_not_found(db: Database) -> None:
+async def test_unknown_child_is_not_found(db: Database, seed: Seed) -> None:
+    family = await seed()
     with pytest.raises(NotFound):
-        await _get_child(db, uuid.uuid4(), Actor.admin(uuid.uuid4()))
+        await _get_child(db, uuid.uuid4(), Actor.parent(family.parent_id))
 
 
 # --- DeviceRepo.get_active -------------------------------------------------------------------
@@ -119,6 +116,60 @@ async def test_child_view_cannot_revoke_a_device(db: Database, seed: Seed) -> No
     with pytest.raises(NotFound):
         await _revoke(db, family.device_id, Actor.child_view(family.child_id))
     assert await _get_device(db, family.device_id) is not None
+
+
+# --- DeviceRepo.record_heartbeat (T-012) -----------------------------------------------------
+
+SEEN = datetime(2026, 12, 8, 9, 15, 2, tzinfo=UTC)
+HEALTH = DeviceHealth(policy_version=3, agent_version="1.0", flags=frozenset({"tray_unavailable", "clock_tamper"}))
+
+
+async def _heartbeat(
+    db: Database, device_id: uuid.UUID, seen_at: datetime, health: DeviceHealth
+) -> DeviceHealth | None:
+    async with db.sessions() as session, session.begin():
+        return await SqlDeviceRepo(session).record_heartbeat(device_id, seen_at, health)
+
+
+async def _stored(db: Database, device_id: uuid.UUID) -> Device:
+    async with db.sessions() as session:
+        device = await session.get(Device, device_id)
+        assert device is not None
+        return device
+
+
+async def test_f4_6_first_heartbeat_has_no_previous_snapshot(db: Database, seed: Seed) -> None:
+    family = await seed()
+    assert await _heartbeat(db, family.device_id, SEEN, HEALTH) is None
+    device = await _stored(db, family.device_id)
+    assert (device.last_seen, device.last_policy_version, device.agent_version) == (SEEN, 3, "1.0")
+    assert device.last_flags == ["clock_tamper", "tray_unavailable"]  # sorted: stable JSON, easy to compare
+
+
+async def test_f4_6_heartbeat_returns_the_previous_snapshot_and_overwrites_it(db: Database, seed: Seed) -> None:
+    """The use case compares old and new flags to audit a newly raised clock_tamper once (spec §8 Q2/Q3)."""
+    family = await seed()
+    await _heartbeat(db, family.device_id, SEEN, HEALTH)
+    later = DeviceHealth(policy_version=4, agent_version="1.1", flags=frozenset())
+    assert await _heartbeat(db, family.device_id, SEEN + timedelta(minutes=1), later) == HEALTH
+    device = await _stored(db, family.device_id)
+    assert (device.last_seen, device.last_policy_version, device.agent_version, device.last_flags) == (
+        SEEN + timedelta(minutes=1),
+        4,
+        "1.1",
+        [],
+    )
+
+
+async def test_f4_6_heartbeat_of_a_revoked_or_unknown_device_writes_nothing(db: Database, seed: Seed) -> None:
+    """Revoked between authentication and the write (re-pairing, token reuse): refuse, do not touch it."""
+    revoked = await seed(device_status="revoked")
+    with pytest.raises(NotFound):
+        await _heartbeat(db, revoked.device_id, SEEN, HEALTH)
+    device = await _stored(db, revoked.device_id)
+    assert (device.last_seen, device.last_policy_version, device.last_flags) == (None, None, None)
+    with pytest.raises(NotFound):
+        await _heartbeat(db, uuid.uuid4(), SEEN, HEALTH)
 
 
 # --- RefreshTokenRepo ------------------------------------------------------------------------

@@ -4,19 +4,45 @@ A valid JWT is not enough: the device must still exist and be ``active``, so a d
 re-pairing or by refresh-token reuse (S7) is locked out immediately, not when its 15-minute
 token expires. The device id comes only from the verified token, never from the request body or
 path, so one device can never act as another (anti-IDOR). Every failure is the same 401.
-The 30 s status cache of 04 §5.3 is left to T-012, when heartbeat traffic makes it matter.
+A device seen in the last 30 s is answered from ``DeviceStatusCache`` (04 §5.3, T-012), so a
+heartbeat does not read the ``device`` table; a revoke evicts it on commit, so revocation still
+takes effect on the next request.
 
-Owner: SV-Server · Task: T-011
+``current_parent`` is the parent counterpart (T-050, 04 §5.1, §5.6): the ``ogk_sid`` cookie → the
+SHA-256 of the id → a session row that has not expired → an account with role ``parent`` →
+``Actor.parent(id, display=<account name>)``. The same dependency takes a token from the
+**per-session** bucket (60/min) and, on any method other than GET/HEAD/OPTIONS, checks
+``X-CSRF-Token`` against the session's secret and ``Origin`` (or ``Referer``) against
+``OGK_PUBLIC_ORIGIN``. A parent route cannot get the actor without passing CSRF (spec T-050 D5).
+Parent routes accept no Bearer token and agent routes no cookie (04 §6).
+
+Owner: SV-Server · Task: T-011, T-012, T-020, T-050
 """
 
 from __future__ import annotations
 
+import uuid
+
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.security.utils import get_authorization_scheme_param
 
-from ogk_server.application.ports import DeviceRecord, UnitOfWork
+from ogk_server.api.limits import session_rate_limit
+from ogk_server.application.login import CurrentSession, NotAuthenticated, SessionContext
+from ogk_server.application.ports import Actor, DeviceRecord, FieldCipher, UnitOfWork
+from ogk_server.auth.device_cache import DeviceStatusCache
 from ogk_server.auth.device_tokens import DeviceTokenService, InvalidAccessToken
-from ogk_server.infra.uow import get_read_uow
+from ogk_server.auth.sessions import (
+    SAFE_METHODS,
+    SESSION_COOKIE,
+    CsrfFailed,
+    SessionIdService,
+    csrf_matches,
+    origin_matches,
+)
+from ogk_server.infra.uow import get_read_uow, get_uow
+
+__all__ = ["NotAuthenticated", "current_device", "current_parent", "current_session", "verified_device_id"]
 
 _bearer = HTTPBearer(auto_error=False)  # we raise our own uniform 401 instead of FastAPI's 403
 
@@ -27,6 +53,63 @@ def _unauthorized() -> HTTPException:
         detail="invalid_token",
         headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},  # RFC 6750 §3
     )
+
+
+def get_current_session(
+    request: Request,
+    uow: UnitOfWork = Depends(get_uow),  # noqa: B008  (deletes an expired row)
+    reader: UnitOfWork = Depends(get_read_uow),  # noqa: B008  (the lookup never waits for the write lock)
+) -> CurrentSession:
+    return CurrentSession(uow, reader, SessionIdService(), request.app.state.clock)
+
+
+async def current_session(
+    request: Request,
+    lookup: CurrentSession = Depends(get_current_session),  # noqa: B008
+) -> SessionContext:
+    """The logged-in parent's session; 401 ``not_authenticated``, 429 per session, 403 ``csrf_failed``.
+
+    The bucket is taken before the CSRF check, so requests that then fail it still count.
+    """
+    context = await lookup(request.cookies.get(SESSION_COOKIE))
+    await session_rate_limit(request, context.session.id_hash)
+    if request.method not in SAFE_METHODS:
+        _check_csrf(request, context.session.csrf_secret)
+    return context
+
+
+def _check_csrf(request: Request, csrf_secret: str) -> None:
+    """``Origin``/``Referer`` = ``OGK_PUBLIC_ORIGIN`` and ``X-CSRF-Token`` = the session's secret (04 §5.6)."""
+    same_origin = origin_matches(
+        request.headers.get("origin"), request.headers.get("referer"), request.app.state.public_origin
+    )
+    if not same_origin or not csrf_matches(csrf_secret, request.headers.get("x-csrf-token")):
+        raise CsrfFailed
+
+
+async def current_parent(
+    request: Request,
+    context: SessionContext = Depends(current_session),  # noqa: B008
+) -> Actor:
+    """The logged-in parent as an ``Actor`` carrying the name the child sees as "set by" (NT4)."""
+    cipher: FieldCipher = request.app.state.field_cipher
+    return Actor.parent(context.parent.id, display=cipher.decrypt(context.parent.account_name_enc))
+
+
+def verified_device_id(request: Request) -> uuid.UUID:
+    """The device id of a valid Bearer access token: signature and expiry only, no database.
+
+    For checks that must run before the body is read (``POST /heartbeat``'s bucket). It does not
+    say the device is still active: the route still depends on ``current_device``.
+    """
+    scheme, token = get_authorization_scheme_param(request.headers.get("Authorization"))
+    if scheme.lower() != "bearer" or not token:
+        raise _unauthorized()
+    tokens: DeviceTokenService = request.app.state.tokens
+    try:
+        return tokens.verify_access(token)
+    except InvalidAccessToken:
+        raise _unauthorized() from None
 
 
 async def current_device(
@@ -42,8 +125,14 @@ async def current_device(
         device_id = tokens.verify_access(credentials.credentials)
     except InvalidAccessToken:
         raise _unauthorized() from None
+    cache: DeviceStatusCache | None = getattr(request.app.state, "device_cache", None)
+    if cache is not None and (cached := cache.get(device_id)) is not None:
+        return cached
+    epoch = cache.epoch if cache is not None else 0  # before the read: a revoke during it voids put()
     async with uow:
         device = await uow.devices.get_active(device_id)
     if device is None:
         raise _unauthorized()
+    if cache is not None:
+        cache.put(device, epoch)
     return device

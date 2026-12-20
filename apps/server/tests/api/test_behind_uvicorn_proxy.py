@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 import pytest
-from ogk_server.application.enroll import IssueEnrollCode
+from ogk_server.application.enroll import CONSENT_VERSION, IssueEnrollCode
 from ogk_server.application.ports import Actor
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
@@ -85,10 +85,11 @@ async def test_garbage_in_xff_does_not_give_fresh_buckets(post: Post) -> None:
 async def test_behind_caddy_the_audited_ip_is_the_agents(
     post: Post, db: Database, clock: FixedClock, family: Family
 ) -> None:
-    code = await IssueEnrollCode(SqlUnitOfWork(db.sessions, clock), clock)(
-        Actor.parent(family.parent_id), family.child_id
+    issued = await IssueEnrollCode(SqlUnitOfWork(db.sessions, clock), clock)(
+        Actor.parent(family.parent_id), family.child_id, CONSENT_VERSION, None
     )
+    code = issued.code
     assert (await post(CADDY, f"198.51.100.1, {AGENT}", _body(code))).status_code == 201
     async with db.sessions() as session:
-        (consent,) = (await session.scalars(select(AuditLog))).all()
+        (consent,) = (await session.scalars(select(AuditLog).where(AuditLog.action == "consent_recorded"))).all()
     assert consent.ip == AGENT

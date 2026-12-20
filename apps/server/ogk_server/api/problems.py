@@ -5,7 +5,7 @@ Clients (the agent, the tray's translations) switch on ``code`` and never parse 
 Validation errors list *where* the input is wrong (``loc``, ``type``, ``msg``) but never echo the
 input itself: it may be a pairing code or a token.
 
-Owner: SV-Server · Task: T-011
+Owner: SV-Server · Task: T-011, T-012, T-020, T-050, T-032
 """
 
 from __future__ import annotations
@@ -20,9 +20,22 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from ogk_server.application.enroll import EnrollCodeExpired, EnrollCodeNotFound, EnrollCodeUsed, EnrollError
+from ogk_server.application.children import BirthYearOutOfRange, ChildLimitReached
+from ogk_server.application.enroll import (
+    ConsentOutdated,
+    EnrollCodeExpired,
+    EnrollCodeNotFound,
+    EnrollCodeUsed,
+    EnrollError,
+)
+from ogk_server.application.heartbeat import DeviceMismatch, DeviceNotActive, HeartbeatError
+from ogk_server.application.login import AccountLocked, InvalidCredentials, NotAuthenticated
+from ogk_server.application.policy_changes import RuleLimitReached, RuleRejected
+from ogk_server.application.policy_sync import ChildIdRequired, NoPolicy
 from ogk_server.application.ports import NotFound
+from ogk_server.application.publish_policy import PolicyConflict
 from ogk_server.application.tokens import InvalidRefresh
+from ogk_server.auth.sessions import CsrfFailed
 
 PROBLEM_JSON = "application/problem+json"
 _ENROLL_STATUS: dict[type[EnrollError], int] = {EnrollCodeNotFound: 404, EnrollCodeUsed: 409, EnrollCodeExpired: 410}
@@ -48,12 +61,75 @@ async def _enroll_error(_request: Request, exc: Exception) -> JSONResponse:
     return problem(_ENROLL_STATUS.get(type(exc), 400), exc.code)
 
 
+async def _heartbeat_error(_request: Request, exc: Exception) -> JSONResponse:
+    if isinstance(exc, DeviceNotActive):  # revoked after authentication: the same 401 as current_device
+        return problem(401, exc.code, headers={"WWW-Authenticate": 'Bearer error="invalid_token"'})
+    if isinstance(exc, DeviceMismatch):
+        return problem(403, exc.code)
+    raise exc
+
+
+async def _no_policy(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(404, "no_policy")
+
+
+async def _child_id_required(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(400, "child_id_required")
+
+
 async def _invalid_refresh(_request: Request, _exc: Exception) -> JSONResponse:
     return problem(401, "invalid_refresh")
 
 
 async def _not_found(_request: Request, _exc: Exception) -> JSONResponse:
     return problem(404, "not_found")  # not owned or absent: the same answer (04 §5.5)
+
+
+async def _policy_conflict(_request: Request, exc: Exception) -> JSONResponse:
+    if not isinstance(exc, PolicyConflict):  # a real check: asserts vanish under -O
+        raise exc
+    return problem(409, exc.code, current_version=exc.current_version)
+
+
+async def _not_authenticated(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(401, "not_authenticated")
+
+
+async def _invalid_credentials(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(401, "invalid_credentials")  # the same body for every reason (no account enumeration)
+
+
+async def _account_locked(_request: Request, exc: Exception) -> JSONResponse:
+    if not isinstance(exc, AccountLocked):  # a real check: asserts vanish under -O
+        raise exc
+    return problem(423, "account_locked", headers={"Retry-After": str(exc.retry_after)})
+
+
+async def _rule_rejected(_request: Request, exc: Exception) -> JSONResponse:
+    if not isinstance(exc, RuleRejected):  # a real check: asserts vanish under -O
+        raise exc
+    return problem(422, exc.code)  # ``nt6_protected``: the allowlist is never blocked (NT6)
+
+
+async def _rule_limit(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(409, RuleLimitReached.code)
+
+
+async def _child_limit(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(409, ChildLimitReached.code, limit=ChildLimitReached.limit)
+
+
+async def _age_out_of_range(_request: Request, _exc: Exception) -> JSONResponse:
+    """The age check needs the server's year, so it runs in the use case; same shape as other 422s."""
+    return problem(422, "invalid_request", errors=[{"loc": ["body", "birth_year"], "type": "age_out_of_range"}])
+
+
+async def _consent_outdated(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(409, "consent_outdated")  # the parent saw an older privacy notice: show it again
+
+
+async def _csrf_failed(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(403, "csrf_failed")
 
 
 async def _rate_limited(_request: Request, exc: Exception) -> JSONResponse:
@@ -109,8 +185,21 @@ async def _unexpected(_request: Request, _exc: Exception) -> JSONResponse:
 def install_problem_handlers(app: FastAPI) -> None:
     """Map every error the API can raise to a problem+json response."""
     app.add_exception_handler(EnrollError, _enroll_error)
+    app.add_exception_handler(HeartbeatError, _heartbeat_error)
     app.add_exception_handler(InvalidRefresh, _invalid_refresh)
+    app.add_exception_handler(NoPolicy, _no_policy)
+    app.add_exception_handler(ChildIdRequired, _child_id_required)
+    app.add_exception_handler(NotAuthenticated, _not_authenticated)
+    app.add_exception_handler(CsrfFailed, _csrf_failed)
+    app.add_exception_handler(InvalidCredentials, _invalid_credentials)
+    app.add_exception_handler(AccountLocked, _account_locked)
+    app.add_exception_handler(ChildLimitReached, _child_limit)
+    app.add_exception_handler(BirthYearOutOfRange, _age_out_of_range)
+    app.add_exception_handler(ConsentOutdated, _consent_outdated)
     app.add_exception_handler(NotFound, _not_found)
+    app.add_exception_handler(PolicyConflict, _policy_conflict)
+    app.add_exception_handler(RuleRejected, _rule_rejected)
+    app.add_exception_handler(RuleLimitReached, _rule_limit)
     app.add_exception_handler(RateLimited, _rate_limited)
     app.add_exception_handler(RequestValidationError, _validation)
     app.add_exception_handler(StarletteHTTPException, _http_error)

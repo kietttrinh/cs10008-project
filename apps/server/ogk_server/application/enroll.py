@@ -10,7 +10,11 @@ failure rolls all of it back. Order of checks: unknown → 404, used → 409 (a 
 409, even once expired), expired → 410. Concurrent claims are serialized (``BEGIN IMMEDIATE``),
 and the conditional ``mark_used`` lets exactly one of them win.
 
-Owner: SV-Server · Task: T-011
+Issuing a code records who issued it and which version of the privacy notice (``PRIVACY.md``) the
+parent accepted: audit ``device.enroll_code_issued`` in the same transaction (spec T-050 §2). A
+parent who saw an older notice gets ``ConsentOutdated`` and no code.
+
+Owner: SV-Server · Task: T-011, T-050
 """
 
 from __future__ import annotations
@@ -18,6 +22,7 @@ from __future__ import annotations
 import hashlib
 import secrets
 import uuid
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
 from ogk_core.domain.clock import Clock
@@ -27,6 +32,19 @@ from ogk_server.application.ports import Actor, EnrollCodeRecord, NotFound, Toke
 from ogk_server.application.tokens import issue_token_pair
 
 ENROLL_CODE_TTL = timedelta(minutes=10)
+# Version of PRIVACY.md the parent must have seen before pairing (Decree 13/2023). A test pins the
+# file's SHA-256 per version: changing PRIVACY.md fails it until this is bumped.
+CONSENT_VERSION = "2026-12-19"
+
+
+class ConsentOutdated(Exception):
+    """409 ``consent_outdated``: the parent accepted an older privacy notice than the current one."""
+
+
+@dataclass(frozen=True)
+class IssuedCode:
+    code: str = field(repr=False)  # shown once to the parent, never stored, logged or audited
+    expires_at: datetime
 
 
 class EnrollError(Exception):
@@ -56,24 +74,34 @@ def enroll_code_hash(canonical_code: str) -> str:
 
 
 class IssueEnrollCode:
-    """A parent (or admin) creates a pairing code for one of their children."""
+    """A parent creates a pairing code for one of their children (the parent's consent)."""
 
     def __init__(self, uow: UnitOfWork, clock: Clock) -> None:
         self._uow = uow
         self._clock = clock
 
-    async def __call__(self, actor: Actor, child_id: uuid.UUID) -> str:
+    async def __call__(self, actor: Actor, child_id: uuid.UUID, consent_version: str, ip: str | None) -> IssuedCode:
         """The code to show the parent, ``XXXX-XXXX``. ``NotFound`` if the actor may not pair this child."""
-        if actor.role not in ("parent", "admin"):
-            raise NotFound  # only a parent can consent; the child's own view cannot
+        if actor.role != "parent":
+            raise NotFound  # only a parent can consent: not the child's view, not the system
+        if consent_version != CONSENT_VERSION:
+            raise ConsentOutdated
         code = "".join(secrets.choice(CROCKFORD_ALPHABET) for _ in range(ENROLL_CODE_LEN))
         async with self._uow as uow:
             child = await uow.children.get_owned(child_id, actor)
             now = self._clock.wall()
-            await uow.enroll_codes.add(enroll_code_hash(code), child.id, now, now + ENROLL_CODE_TTL)
+            expires_at = now + ENROLL_CODE_TTL
+            await uow.enroll_codes.add(enroll_code_hash(code), child.id, now, expires_at)
+            await uow.audit.append(
+                actor,
+                ip,
+                "device.enroll_code_issued",
+                f"child:{child.id}",
+                new={"expires_at": expires_at.isoformat(), "consent_version": consent_version},
+            )
             await uow.commit()
         half = ENROLL_CODE_LEN // 2
-        return f"{code[:half]}-{code[half:]}"
+        return IssuedCode(f"{code[:half]}-{code[half:]}", expires_at)
 
 
 class EnrollDevice:
