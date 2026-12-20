@@ -38,6 +38,9 @@ ALLOWED_KEYS: frozenset[str] = frozenset(
         "skipped",
         "failed",
         "changed",
+        # Which kind of rule route ran ("domain", "app", "category", "safesearch", "preset"): a fixed
+        # enumeration, never the rule itself (T-032).
+        "kind",
     }
 )
 
