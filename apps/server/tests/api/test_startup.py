@@ -5,10 +5,13 @@ Owner: SV-Server · Task: T-050
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 import structlog
 from fastapi import FastAPI
 from ogk_server.auth.email_lookup import EmailHasher
+from ogk_server.infra.catalog_loader import CatalogError
 from ogk_server.infra.logging_setup import keep_allowed_keys
 from ogk_server.main import create_app
 from ogk_server.settings import KeyFileError, Settings
@@ -32,3 +35,19 @@ async def test_logging_is_configured_while_the_server_runs_and_restored_after(se
     async with app.router.lifespan_context(app):
         assert keep_allowed_keys in structlog.get_config()["processors"]
     assert structlog.get_config() == before
+
+
+async def test_f2_4_startup_loads_the_catalog_and_the_nt6_list(app: FastAPI) -> None:
+    preset_catalog = app.state.preset_catalog
+    assert preset_catalog.catalog.entries
+    assert preset_catalog.nt6.protects("moet.gov.vn")  # data/nt6_allowlist.json
+    assert set(preset_catalog.presets) == {"6-11"}
+
+
+async def test_f2_4_server_does_not_start_with_a_broken_catalog(settings: Settings, tmp_path: Path) -> None:
+    broken = tmp_path / "categories.csv"
+    broken.write_text("domain_or_exe,category,age_preset_6_11\nx.example,cooking,allow\n", encoding="utf-8")
+    app = create_app(settings.model_copy(update={"categories_file": broken}))
+    with pytest.raises(CatalogError, match="line 2"):
+        async with app.router.lifespan_context(app):
+            pass
