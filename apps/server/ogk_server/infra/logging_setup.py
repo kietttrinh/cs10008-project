@@ -44,6 +44,9 @@ ALLOWED_KEYS: frozenset[str] = frozenset(
         "rejected",
         "child_not_bound",
         "ts_out_of_window",
+        # Which kind of rule route ran ("domain", "app", "category", "safesearch", "preset"): a fixed
+        # enumeration, never the rule itself (T-032).
+        "kind",
     }
 )
 

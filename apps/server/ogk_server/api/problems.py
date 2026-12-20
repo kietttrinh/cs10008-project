@@ -5,7 +5,7 @@ Clients (the agent, the tray's translations) switch on ``code`` and never parse 
 Validation errors list *where* the input is wrong (``loc``, ``type``, ``msg``) but never echo the
 input itself: it may be a pairing code or a token.
 
-Owner: SV-Server · Task: T-011, T-012, T-020, T-040, T-050
+Owner: SV-Server · Task: T-011, T-012, T-020, T-032, T-040, T-050
 """
 
 from __future__ import annotations
@@ -32,6 +32,7 @@ from ogk_server.application.enroll import (
 from ogk_server.application.heartbeat import DeviceMismatch, DeviceNotActive, HeartbeatError
 from ogk_server.application.ingest_events import EventQuotaExceeded
 from ogk_server.application.login import AccountLocked, InvalidCredentials, NotAuthenticated
+from ogk_server.application.policy_changes import RuleLimitReached, RuleRejected
 from ogk_server.application.policy_sync import ChildIdRequired, NoPolicy
 from ogk_server.application.ports import NotFound
 from ogk_server.application.publish_policy import PolicyConflict
@@ -116,6 +117,16 @@ async def _account_locked(_request: Request, exc: Exception) -> JSONResponse:
     if not isinstance(exc, AccountLocked):  # a real check: asserts vanish under -O
         raise exc
     return problem(423, "account_locked", headers={"Retry-After": str(exc.retry_after)})
+
+
+async def _rule_rejected(_request: Request, exc: Exception) -> JSONResponse:
+    if not isinstance(exc, RuleRejected):  # a real check: asserts vanish under -O
+        raise exc
+    return problem(422, exc.code)  # ``nt6_protected``: the allowlist is never blocked (NT6)
+
+
+async def _rule_limit(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(409, RuleLimitReached.code)
 
 
 async def _child_limit(_request: Request, _exc: Exception) -> JSONResponse:
@@ -203,6 +214,8 @@ def install_problem_handlers(app: FastAPI) -> None:
     app.add_exception_handler(ConsentOutdated, _consent_outdated)
     app.add_exception_handler(NotFound, _not_found)
     app.add_exception_handler(PolicyConflict, _policy_conflict)
+    app.add_exception_handler(RuleRejected, _rule_rejected)
+    app.add_exception_handler(RuleLimitReached, _rule_limit)
     app.add_exception_handler(RateLimited, _rate_limited)
     app.add_exception_handler(RequestValidationError, _validation)
     app.add_exception_handler(StarletteHTTPException, _http_error)
