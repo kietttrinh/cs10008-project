@@ -408,7 +408,7 @@ class PolicyRepo(Protocol):
         """The policy with the highest ``version``, or ``None`` (``GET /policy`` → 404)."""
         ...
 
-    async def add(self, child: ChildRecord, policy: NewPolicy) -> None:
+    async def add(self, actor: Actor, child: ChildRecord, policy: NewPolicy) -> None:
         """Store a new version. Takes a ``ChildRecord``, which only ``children.get_owned`` makes.
 
         So a caller cannot insert a policy for a child it has not checked (anti-IDOR by type, T-020).
