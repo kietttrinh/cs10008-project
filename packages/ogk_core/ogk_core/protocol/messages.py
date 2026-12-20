@@ -386,6 +386,9 @@ MAX_ACTOR_DISPLAY = 64
 """Characters (not bytes) of ``actor_display``; the server cuts a longer session name to this (review #123)."""
 _MINUTES_REQUIRED = frozenset({"add_minutes"})
 _MINUTES_FORBIDDEN = frozenset({"lock", "refresh_policy", "purge"})
+# A parent's command is always for one child (T-084): without it a PC with several profiles cannot tell
+# whose screen to lock. Device-wide commands (`purge`) and the nudge may still leave it out.
+_CHILD_REQUIRED = frozenset({"lock", "unlock", "add_minutes"})
 # `[0-9]` instead of `\d`, which also matches digits of other scripts.
 _ISO_WITH_OFFSET = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?(Z|[+-][0-9]{2}:[0-9]{2})"
@@ -430,9 +433,10 @@ class CommandBody(BaseModel):
     """What the server signs for an urgent command (02 §6.1). ``strict``: "15" or ``true`` is not a number.
 
     ``kind`` is any short lower-case word, not the list of known names: a well-formed but unknown
-    kind must reach the agent's ``unknown_kind`` check. ``child_id`` (the child the command is for)
-    and ``actor_display`` (the sending parent's name, NT4) are optional: the agent accepts a body
-    without them, and the server leaves ``actor_display`` out of system commands.
+    kind must reach the agent's ``unknown_kind`` check. ``child_id`` (the child the command is for) is
+    required for the parent's ``lock``, ``unlock`` and ``add_minutes`` (T-084; review #123, item 5) and
+    optional for the others. ``actor_display`` (the sending parent's name, NT4) is optional: the server
+    leaves it out of system commands.
     """
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
@@ -459,6 +463,8 @@ class CommandBody(BaseModel):
             raise ValueError("minutes_required")
         if self.kind in _MINUTES_FORBIDDEN and self.args.minutes is not None:
             raise ValueError("minutes_not_allowed")
+        if self.kind in _CHILD_REQUIRED and self.child_id is None:
+            raise ValueError("child_id_required")
         return self
 
 

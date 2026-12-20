@@ -56,6 +56,7 @@ class Rig:
         base: dict[str, Any] = {
             "cmd_id": CMD,
             "device_id": DEVICE,
+            "child_id": CHILD,
             "kind": "lock",
             "args": {},
             "issued_at": self.now().isoformat(),
@@ -173,9 +174,19 @@ def test_f4_2_command_wrong_child_reported(rig: Rig) -> None:
     assert rig.check(rig.body(child_id=OTHER_CHILD)) == CommandRejected("wrong_child", cmd_id=CMD, report=True)
 
 
-def test_f4_2_command_own_child_or_no_child_accepted(rig: Rig) -> None:
+def test_f4_2_command_own_child_accepted_and_device_wide_may_omit_it(rig: Rig) -> None:
     assert isinstance(rig.check(rig.body(child_id=CHILD, actor_display="Mẹ")), CommandAccepted)
-    assert isinstance(rig.check(rig.body(cmd_id="0192f0d1-0000-4000-8000-000000000002")), CommandAccepted)
+    no_child = rig.body(cmd_id="0192f0d1-0000-4000-8000-000000000002", kind="refresh_policy")
+    del no_child["child_id"]
+    assert isinstance(rig.check(no_child), CommandAccepted)
+
+
+@pytest.mark.parametrize("kind", ["lock", "unlock", "add_minutes"])
+def test_f4_2_parent_command_without_child_is_malformed(rig: Rig, kind: str) -> None:
+    """T-084: a parent's command names its child (review #123, item 5)."""
+    body = rig.body(kind=kind, args={"minutes": 5} if kind == "add_minutes" else {})
+    del body["child_id"]
+    assert rig.check(body) == CommandRejected("malformed")
 
 
 def test_f4_2_command_refused_before_server_time_is_known(tmp_path: Path) -> None:

@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: 90d6f7bd4d25db3bc2c14536957b4e24e70563222f95b19cd10a7e22d34d180d — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: 1f78b90503e617f6aabd95dd233b4d0c1628b0a671066c0444780df0b2aef8d6 — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -595,7 +595,7 @@ Prefix `/api/v1`. Errors follow **RFC 9457 Problem Details** (`application/probl
  "alg": "Ed25519", "kid": "srv-2026-10", "sig": "base64(sign(JCS(body)))"}
 ```
 
-`actor_display` is the display name of the parent who sent the command (NT4), taken from the session and signed; system commands (`refresh_policy`, `purge`) have none. `unlock` may carry `args.minutes`. The server always signs `child_id`; the agent accepts a body with or without it and, when present, refuses a command for another child with `wrong_child`.
+`actor_display` is the display name of the parent who sent the command (NT4), taken from the session and signed; the server trims it and cuts it to at most 64 characters, and leaves the field out for a blank name, because the agent drops the whole command when the name is invalid. System commands (`refresh_policy`, `purge`) have none. `unlock` may carry `args.minutes`. `child_id` is required for `lock`, `unlock` and `add_minutes` (without it the agent drops the command as `malformed`) and optional for `refresh_policy` and `purge`; the server always signs it, and the agent refuses a command for another child with `wrong_child`.
 
 The agent checks: valid signature, its own `device_id`, a `child_id` that is bound to this PC (T-084), `not_after` not passed (anti-replay), `cmd_id` not yet executed (idempotent) → execute for that child → `POST /commands/{id}/ack`. "Bound" means the agent's local profile set, never the server's map. `deprovision` is the one kind accepted for a child that is locally bound, listed in the clean-up tombstone, or already gone (the last two answer `done`); every other kind is still refused for a child that is not bound (spec T-084 §3.10).
 

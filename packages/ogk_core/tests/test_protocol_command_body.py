@@ -18,6 +18,7 @@ def _body(**changes: Any) -> dict[str, Any]:
     body: dict[str, Any] = {
         "cmd_id": CMD,
         "device_id": DEVICE,
+        "child_id": CHILD,
         "kind": "lock",
         "args": {},
         "issued_at": "2026-12-19T10:00:00Z",
@@ -45,12 +46,29 @@ def test_f4_2_command_body_valid(kind: str, args: dict[str, int]) -> None:
     assert CommandBody.model_validate(_body(kind=kind, args=args)).kind == kind
 
 
-def test_f4_2_command_body_child_and_actor_are_optional() -> None:
+def _without_child(**changes: Any) -> dict[str, Any]:
+    body = _body(**changes)
+    del body["child_id"]
+    return body
+
+
+def test_f4_2_command_body_actor_is_optional() -> None:
     plain = CommandBody.model_validate(_body())
-    assert plain.child_id is None
-    assert plain.actor_display is None
-    full = CommandBody.model_validate(_body(child_id=CHILD, actor_display="Mẹ"))
-    assert (full.child_id, full.actor_display) == (CHILD, "Mẹ")
+    assert (plain.child_id, plain.actor_display) == (CHILD, None)
+    full = CommandBody.model_validate(_body(actor_display="Mẹ"))
+    assert full.actor_display == "Mẹ"
+
+
+@pytest.mark.parametrize(("kind", "args"), [("lock", {}), ("unlock", {}), ("add_minutes", {"minutes": 5})])
+def test_f4_2_parent_command_requires_child_id(kind: str, args: dict[str, int]) -> None:
+    """T-084: a PC with several profiles must know whose screen a parent's command is for (review #123)."""
+    with pytest.raises(ValidationError, match="child_id_required"):
+        CommandBody.model_validate(_without_child(kind=kind, args=args))
+
+
+@pytest.mark.parametrize("kind", ["refresh_policy", "purge", "reboot_now"])
+def test_f4_2_device_wide_command_may_omit_child_id(kind: str) -> None:
+    assert CommandBody.model_validate(_without_child(kind=kind)).child_id is None
 
 
 @pytest.mark.parametrize(

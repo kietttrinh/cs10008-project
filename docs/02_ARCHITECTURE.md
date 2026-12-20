@@ -594,7 +594,7 @@ Tiền tố `/api/v1`. Lỗi trả theo **RFC 9457 Problem Details** (`applicati
  "alg": "Ed25519", "kid": "srv-2026-10", "sig": "base64(sign(JCS(body)))"}
 ```
 
-`actor_display` là tên hiển thị của phụ huynh gửi lệnh (NT4), lấy từ phiên và được ký; lệnh hệ thống (`refresh_policy`, `purge`) không có trường này. `unlock` có thể kèm `args.minutes`. Server luôn ký `child_id`; agent chấp nhận body có hoặc không có `child_id` và, khi có, từ chối lệnh không phải của trẻ của mình bằng `wrong_child`.
+`actor_display` là tên hiển thị của phụ huynh gửi lệnh (NT4), lấy từ phiên và được ký; server bỏ khoảng trắng hai đầu và cắt còn tối đa 64 ký tự, tên rỗng thì bỏ trường này, vì agent loại cả lệnh nếu tên không hợp lệ. Lệnh hệ thống (`refresh_policy`, `purge`) không có trường này. `unlock` có thể kèm `args.minutes`. `child_id` bắt buộc với `lock`, `unlock` và `add_minutes` (thiếu thì agent loại lệnh là `malformed`), tùy chọn với `refresh_policy` và `purge`; server luôn ký `child_id`, và agent từ chối lệnh không phải của trẻ của mình bằng `wrong_child`.
 
 Agent kiểm tra: chữ ký đúng, `device_id` của mình, `child_id` đã được gắn vào máy này (T-084), `not_after` chưa qua (chống replay), `cmd_id` chưa thực thi (idempotent) → thực thi cho trẻ đó → `POST /commands/{id}/ack`. "Đã được gắn" nghĩa là tập hồ sơ trên máy của agent, không bao giờ là map của server. `deprovision` là loại lệnh duy nhất được nhận cho một trẻ đang được gắn trên máy, đang có trong dấu xóa (tombstone) hoặc đã bị xóa xong (hai trường hợp sau trả `done`); mọi loại lệnh khác vẫn bị từ chối với trẻ chưa được gắn (spec T-084 §3.10).
 
