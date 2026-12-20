@@ -93,7 +93,7 @@ class RenewPolicies:
         )
         try:
             async with self._uow as uow:
-                await uow.policies.add(item.child, new)
+                await uow.policies.add(Actor.system(), item.child, new)
                 await uow.commit()
         except VersionTaken:
             return False
