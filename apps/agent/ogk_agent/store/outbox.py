@@ -25,7 +25,7 @@ _CORRUPTION_CODES = (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
 _DOMAIN_QUERY = "CASE WHEN json_valid(body) THEN json_extract(body, '$.type') END = 'domain_query'"
 log = structlog.get_logger()
 
-type _DomainGroup = tuple[datetime, str, UUID, UUID, UUID]
+type _DomainGroup = tuple[datetime, str, UUID, UUID, UUID]  # (bucket start `ts` in UTC, subject, device, child, policy)
 
 
 class _IntegrityError(sqlite3.DatabaseError):
@@ -112,10 +112,17 @@ class Outbox:
 
     def add(self, event: UsageEvent) -> None:
         """Commit the event and any capacity changes in the same transaction."""
+        self.add_many([event])
+
+    def add_many(self, events: Iterable[UsageEvent]) -> None:
+        """Commit several events and the capacity change once, so a flush is one transaction (T-103)."""
+        rows = [(str(event.eid), event.model_dump_json(), self._clock()) for event in events]
+        if not rows:
+            return
         with self._db:
-            self._db.execute(
+            self._db.executemany(
                 "INSERT INTO outbox(eid, body, created_mono, offered) VALUES (?, ?, ?, 0) ON CONFLICT(eid) DO NOTHING",
-                (str(event.eid), event.model_dump_json(), self._clock()),
+                rows,
             )
             if self.count() > _MAX_ROWS:
                 if self._compact_skip > 0:
@@ -140,13 +147,10 @@ class Outbox:
             if event is None:
                 removed.append(eid)
                 continue
-            # Convert before rounding so equivalent timestamps with different offsets share an hour.
-            hour = (
-                event.ts.replace(tzinfo=event.ts.tzinfo or UTC)
-                .astimezone(UTC)
-                .replace(minute=0, second=0, microsecond=0)
-            )
-            key = hour, event.subject, event.device_id, event.child_id, event.policy_id
+            # Merge only rows of the same bucket start (the exact `ts`, compared in UTC). A UTC hour can hold two
+            # local days (Asia/Kathmandu midnight is 18:15 UTC), so rows of one hour must not merge (T-103).
+            start = event.ts.replace(tzinfo=event.ts.tzinfo or UTC).astimezone(UTC)
+            key = start, event.subject, event.device_id, event.child_id, event.policy_id
             first = groups.get(key)
             if first is None:
                 groups[key] = event

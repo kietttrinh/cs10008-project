@@ -425,6 +425,25 @@ domain_query  subject=vnexpress.net  ts=09:00  duration_sec=1260  (= số phút 
 
 **Trên máy dùng chung cho nhiều trẻ (T-084).** DNS chạy ở tầng 7 qua loopback, nên proxy chỉ thấy một câu hỏi chứ không thấy người dùng Windows, và `Dnscache` (svchost) lưu cache câu trả lời cho cả máy. Vì vậy OGK áp dụng quy tắc của **hồ sơ đang dùng console** cho các truy vấn mới (một snapshot bất biến được hoán đổi, kèm xóa cache của proxy và xả cache resolver của Windows, mỗi khi đổi hồ sơ hoặc đổi quy tắc) và chỉ ghi `domain_query` khi có một trẻ đã được ánh xạ đang dùng máy, phiên không bị khóa, cổng tray đang mở và có input trong 300 s gần nhất; truy vấn ngược, `SRV`/`TXT`, `*.arpa`, `*.local`, tên một nhãn, tên thuộc NT6 và tên đã bị chặn không được ghi. Khi tài khoản của phụ huynh (hoặc một danh tính chưa xác định được) đang dùng console, truy vấn được chuyển tiếp không lọc và không ghi. Các giới hạn chúng tôi nêu rõ: khi không có driver callout trong kernel thì `domain_query` chỉ là **xấp xỉ** (một dịch vụ hoặc chương trình do người dùng khác để chạy có thể bị gán cho trẻ đang dùng máy); việc xả cache không xóa cache riêng của trình duyệt hay một kết nối HTTP/2 hoặc QUIC đang mở; cấu hình firewall toàn máy và DoH của trình duyệt vẫn áp dụng cho tài khoản của phụ huynh. Việc gán theo từng tiến trình (ETW, `GetExtendedUdpTable`) và DNS theo từng người dùng (WFP `ALE_USER_ID`, NRPT) đã được đánh giá và bị loại: spec `docs/specs/T-084.md` D2.
 
+### 5.9 `app_stop` và quy tắc khung giờ (hợp đồng của bên tạo sự kiện, T-103)
+
+Cả `app_stop` (thời gian tiền cảnh theo chương trình) và `domain_query` (§5.8) được gửi theo **khung giờ**: `ts` là thời điểm bắt đầu của cửa sổ `[start, end)` theo UTC, kết thúc ở giờ UTC tròn kế tiếp **hoặc** ở nửa đêm giờ địa phương của múi giờ chính sách, tùy cái nào đến trước. Máy chủ xếp cả một dòng vào ngày địa phương của `ts` (`local_day(ts, tz)`), nên một dòng không bao giờ được nằm trên hai ngày: ở Asia/Kathmandu (UTC+5:45) nửa đêm địa phương là 18:15 UTC, cắt đôi một giờ UTC.
+
+```
+app_stop  subject=minecraft.exe  ts=02:00Z (09:00 địa phương)  duration_sec=2400
+```
+
+| Quy tắc | Vì sao |
+|---|---|
+| `duration_sec` = số giây nguyên đồng hồ tính cho chương trình đó trong khung giờ; phần lẻ được cộng sang khung giờ kế tiếp | Báo cáo cộng các dòng lại; mất một giây mỗi dòng sẽ làm lệch |
+| Một nhịp đo vắt qua cuối khung giờ thì được cắt tại đó; nếu đồng hồ nhảy tới, cả nhịp đo thuộc khung giờ của `now`; nếu đồng hồ lùi, các khung giờ đang mở bị bỏ | Một dòng không được nhận thời gian chưa xảy ra, cũng không mang `ts` ở tương lai (máy chủ từ chối `ts` sớm hơn 10 phút) |
+| Chưa đếm gì trước khi đồng hồ gặp máy chủ lần đầu | Lần đồng bộ đầu có thể đặt đồng hồ lùi lại |
+| Tối đa 30 dòng mỗi khung giờ (29 chương trình đầu, rồi `other`) | Khay giả không thể làm ngập outbox |
+| Một giao dịch ghi mọi dòng của một lần xả | Dừng dịch vụ phải xong trong 3 giây của supervisor |
+| Lưu lượng: ≈ 250 B mỗi dòng, thường 3 đến 10 dòng mỗi giờ; ≤ 5 520 dòng trong ngày xấu nhất | Nằm trong hạn mức 20 000 sự kiện mỗi thiết bị mỗi ngày của máy chủ |
+
+Vì vậy báo cáo trên dashboard của phụ huynh chậm tối đa một giờ cộng chu kỳ rollup của máy chủ; khay của trẻ hiển thị số giây chính xác. Đổi múi giờ của chính sách sẽ xả các khung giờ đang mở; các dòng đã tải lên giữ nguyên `ts` và máy chủ đọc dòng cũ theo múi giờ mới nhất, nên một khung giờ ghi theo múi giờ cũ có thể vắt qua ranh giới của múi giờ mới (chấp nhận).
+
 ## 6. Bảo mật kênh — TLS 1.3 và certificate pinning
 
 TCP/UDP "trần" không mã hóa — mật khẩu đi dạng rõ `[2-16]`. TLS cung cấp **bảo mật (C), toàn vẹn (I), xác thực server** trên TCP.

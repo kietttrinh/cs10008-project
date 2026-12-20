@@ -6,11 +6,14 @@ Owner: SV-Client · Task: T-014
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+import sqlite3
+from collections.abc import Callable, Sequence
 from uuid import NAMESPACE_URL, UUID, uuid5
 
+import structlog
 from ogk_core.domain.events import EventType, UsageEvent
 from ogk_core.domain.policy import HOSTNAME_MAX_LENGTH, HOSTNAME_PATTERN, AppRule, DomainRule, ProcessInfo
+from ogk_core.domain.usage_buckets import SUBJECT_OTHER, ClosedBucket
 
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
 from ogk_agent.modules.dns_guard.pipeline import Verdict
@@ -27,6 +30,8 @@ from ogk_agent.service.event_bus import EventBus
 from ogk_agent.store.outbox import Outbox
 from ogk_agent.store.uuid7 import UUID7Generator
 
+log = structlog.get_logger()
+SUBJECT_UNKNOWN = "unknown"  # metered time whose foreground program is not known or not a safe exe name
 _REPEAT_LIMIT_SEC = 60
 # The lock coordinator also treats five seconds without a periodic request as stale.
 _LOCK_IDLE_SEC = 5
@@ -70,6 +75,19 @@ def _uuid(value: str | UUID | None) -> UUID | None:
         return UUID(value)
     except ValueError:
         return None
+
+
+def _policy_uuid(policy_id: str | UUID) -> UUID:
+    """A policy id that is not a UUID (the local safe default) gets a stable UUID derived from its text."""
+    return _uuid(policy_id) or uuid5(NAMESPACE_URL, f"ogk:policy:{policy_id}")
+
+
+def _usage_subject(subject: str) -> str:
+    """Exe file name, lower-cased; the two reserved words pass; anything else becomes `unknown` (NT2)."""
+    if subject in (SUBJECT_UNKNOWN, SUBJECT_OTHER):
+        return subject
+    clean = _app_subject(subject)
+    return clean.lower() if clean is not None else SUBJECT_UNKNOWN
 
 
 class EventRecorder(Module):
@@ -127,7 +145,7 @@ class EventRecorder(Module):
         # Policy changes must apply even while collection is stopped.
         if isinstance(event, PolicyActivated):
             policy = event.policy
-            self._policy_id = _uuid(policy.policy_id) or uuid5(NAMESPACE_URL, f"ogk:policy:{policy.policy_id}")
+            self._policy_id = _policy_uuid(policy.policy_id)
             self._domain_rules = policy.domain_rules
             self._app_rules = policy.app_rules
             return
@@ -169,6 +187,39 @@ class EventRecorder(Module):
             if app_rule is not None:
                 return _app_subject(app_rule.exe_name) or "wrong_block"
         return "wrong_block"
+
+    def record_usage(self, buckets: Sequence[ClosedBucket]) -> None:
+        """Write one `app_stop` row per closed bucket, all in one transaction (T-103).
+
+        Called directly by the screen-time meter (not over the bus: the bus closes first at shutdown and a
+        message could not say whose usage it was). Each bucket carries the child and policy that were active
+        when its seconds were counted, so a later policy change cannot relabel them. A bucket without a
+        usable child id is skipped. A failed write drops these seconds and never touches enforcement.
+        """
+        if self._device_id is None:
+            return
+        now = self.ctx.trusted_time.now()
+        events: list[UsageEvent] = []
+        for bucket in buckets:
+            child_id = _uuid(bucket.context.child_id)
+            if child_id is None or bucket.seconds <= 0:
+                continue
+            events.append(
+                UsageEvent(
+                    eid=self._new_id(now),
+                    ts=bucket.start,
+                    device_id=self._device_id,
+                    child_id=child_id,
+                    type="app_stop",
+                    subject=_usage_subject(bucket.subject),
+                    duration_sec=min(bucket.seconds, 86400),
+                    policy_id=_policy_uuid(bucket.context.policy_id),
+                )
+            )
+        try:
+            self._outbox.add_many(events)
+        except sqlite3.Error:
+            log.warning("outbox_write_failed")  # a code only: the error text could contain a program name
 
     def _record_throttled(self, kind: EventType, subject: str) -> None:
         now = self.ctx.clock.monotonic()

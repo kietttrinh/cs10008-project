@@ -303,6 +303,29 @@ async def test_nt2_purge_clears_ledger_keeps_counters(production: Path, monkeypa
         assert str(purge.body["cmd_id"]) in (production / "seen_commands.json").read_text(encoding="utf-8")
 
 
+async def test_f3_1_wired_meter_writes_app_stop_to_the_outbox(
+    production: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = FakeClock(datetime.now(UTC))
+    monkeypatch.setattr(agent_module, "SystemClock", lambda: clock)
+    async with provisioned(production, monkeypatch, loopback=False) as rig, enforcing(rig):
+        meter = next(module for module in rig.agent.modules if isinstance(module, ScreenTimeMeter))
+        if not meter.ctx.trusted_time.has_server_time():
+            meter.ctx.trusted_time.sync(clock.wall())  # the usage rows only use a clock that has met the server
+        await rig.agent.bus.publish(ForegroundChanged("Game.exe", "games"))
+        for _ in range(6):
+            await rig.agent.bus.publish(UserInput(0))
+            clock.advance(5)
+            await meter.tick_once()
+        await meter.stop()  # a graceful stop flushes the open bucket into the outbox
+        outbox = Outbox(production / "outbox.sqlite3")
+        try:
+            rows = [(event.type, event.subject, event.duration_sec) for event in outbox.batch()]
+        finally:
+            outbox.close()
+        assert ("app_stop", "game.exe", 30) in rows
+
+
 async def test_nt2_purge_is_not_acknowledged_when_the_ledger_cannot_be_saved(
     production: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime, time, timedelta
 from typing import Literal
 
@@ -18,6 +18,7 @@ from ogk_core.domain.offline import NORMAL_RULES, EffectiveRules, night_schedule
 from ogk_core.domain.policy import Policy
 from ogk_core.domain.screen_time import MeterOutput, Phase, UsageMeter
 from ogk_core.domain.today_usage import TodayUsage, UsageRow
+from ogk_core.domain.usage_buckets import BucketContext, ClosedBucket, UsageBuckets
 
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
 from ogk_agent.modules.screen_time_overrides import ParentOverrides
@@ -119,6 +120,10 @@ class ScreenTimeMeter(Module):
         self._meter = UsageMeter(self.ctx.trusted_time, _NO_QUOTA, today=lambda: self._day)
         self._budgets = CategoryBudgets()
         self._usage = TodayUsage()  # display-only: no decision, status file or log ever reads it
+        # Hourly buckets for `app_stop` events (T-103). Fed with the same delta as the ledger and the budgets,
+        # emptied into the recorder through `_usage_sink`; nothing here is read by any decision either.
+        self._buckets = UsageBuckets()
+        self._usage_sink: Callable[[Sequence[ClosedBucket]], None] | None = None
         self._loaded_corrupt = False  # True: `used` is a "quota spent" marker, not real use
         self._restored = False  # True once `_restore` has loaded the state file
         self._mono_since_reset = 0.0
@@ -228,6 +233,7 @@ class ScreenTimeMeter(Module):
         finally:
             self._advance_monotonic(self.ctx.clock.monotonic())
             self._save()
+            self._flush_usage_buckets()  # after the save, so a slow write cannot delay the counters
             self._task = None
 
     async def health(self) -> HealthReport:
@@ -376,6 +382,7 @@ class ScreenTimeMeter(Module):
             self._usage.charge(self._subject, category, delta)
         except Exception:  # display-only: a ledger bug must never stop the budget charge below
             log.warning("usage_ledger_charge_failed")
+        self._charge_usage_buckets(delta)
         crossed = self._policy is not None and category is not None and self._budgets.charge(category, delta)
         if reset:
             await self.bus.publish(BudgetsChanged(frozenset()))
@@ -385,6 +392,44 @@ class ScreenTimeMeter(Module):
         # A zero-minute budget is already exhausted before any use on the new day.
         if exhausted:
             await self.bus.publish(BudgetsChanged(exhausted))
+
+    def set_usage_sink(self, sink: Callable[[Sequence[ClosedBucket]], None] | None) -> None:
+        """Choose where closed hourly buckets go (the event recorder). `None` keeps events off."""
+        self._usage_sink = sink
+
+    def _charge_usage_buckets(self, delta: float) -> None:
+        """Add this tick's seconds to the hourly buckets; a zero delta still lets an elapsed bucket close.
+
+        Only on a clock that has met the server: the first sync may set the clock back, and the server rejects an
+        event dated in the future. With no policy there is no child or policy id, so there is nothing to label.
+        """
+        policy, trusted = self._policy, self.ctx.trusted_time
+        if policy is None or not trusted.has_server_time():
+            return
+        try:
+            context = BucketContext(policy.child_id, policy.policy_id, policy.tz.key)
+            closed = self._buckets.charge(context, self._subject or "unknown", delta, trusted.now())
+        except Exception:  # a bucket bug must never stop the budget charge
+            log.warning("usage_bucket_charge_failed")
+            return
+        self._emit_usage(closed)
+
+    def _flush_usage_buckets(self) -> None:
+        """Close every open bucket now (stop, suspend, a new policy)."""
+        try:
+            closed = self._buckets.flush_all()
+        except Exception:
+            log.warning("usage_bucket_flush_failed")
+            return
+        self._emit_usage(closed)
+
+    def _emit_usage(self, closed: Sequence[ClosedBucket]) -> None:
+        if not closed or self._usage_sink is None:
+            return
+        try:
+            self._usage_sink(closed)
+        except Exception:  # the seconds are dropped, never retried in memory; enforcement is unaffected
+            log.warning("usage_sink_failed")  # a code only: the error text could contain a program name
 
     def _forced_lock(self, policy: Policy, local_now: datetime, rules: EffectiveRules) -> TickLock | None:
         """Pick the reason the PC must be locked right now, regardless of quota."""
@@ -559,6 +604,7 @@ class ScreenTimeMeter(Module):
         Clearing history must not grant free time. The cleared ledger is saved at once, and if that save
         fails this raises, so the signed purge command is not acknowledged while the old ledger is on disk.
         """
+        self._buckets.discard()  # a parent who deletes the data must not see open buckets reappear (T-103)
         if not self._restored:
             # Default counters would overwrite the real ones on disk and hand out free time.
             raise OSError("ledger_not_restored")
@@ -595,6 +641,7 @@ class ScreenTimeMeter(Module):
         }
 
     async def _on_policy(self, event: PolicyActivated) -> None:
+        self._flush_usage_buckets()  # seconds already counted keep the old policy id (and zone)
         policy = event.policy
         local_now = policy.local(self.ctx.trusted_time.now())
         if not self._day_known:
@@ -656,6 +703,7 @@ class ScreenTimeMeter(Module):
             self._advance_monotonic(self.ctx.clock.monotonic())
             self._suspended = True
             self._save()
+            self._flush_usage_buckets()
         elif event.kind == "resume":
             # Re-anchor even if the service missed the suspend event.
             self._last_mono = self.ctx.clock.monotonic()
