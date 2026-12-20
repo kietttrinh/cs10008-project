@@ -5,12 +5,14 @@ Owner: SV-Server · Task: T-041
 
 from __future__ import annotations
 
+import asyncio
 import uuid
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import pytest
 from ogk_server.application.ports import Actor, EventRow, NotFound
+from ogk_server.infra import repositories
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import DailyRollup, UsageEvent
 from ogk_server.infra.repositories import SqlRollupRepo
@@ -81,6 +83,29 @@ async def test_f3_2_events_half_open_window_of_one_child(db: Database, seed: See
     async with db.read_sessions() as session:
         rows = await SqlRollupRepo(session).events(family.child_id, T0, T1, SYSTEM)
     assert rows == [EventRow(T0, "app_stop", "in.exe", 30)]
+
+
+async def test_f3_2_events_read_in_chunks_keep_every_row_in_order(
+    db: Database, seed: Seed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A long window is read a chunk at a time, yielding to the event loop after each (review #121)."""
+    monkeypatch.setattr(repositories, "EVENT_CHUNK", 2)
+    yields = 0
+    real_sleep = asyncio.sleep
+
+    async def counting_sleep(delay: float) -> None:
+        nonlocal yields
+        yields += 1
+        await real_sleep(delay)
+
+    family = await seed()
+    for minute in range(5):
+        await _event(db, family, T0 - timedelta(minutes=minute), subject=f"{minute}.exe")
+    monkeypatch.setattr(asyncio, "sleep", counting_sleep)
+    async with db.read_sessions() as session:
+        rows = await SqlRollupRepo(session).events(family.child_id, T0 - timedelta(hours=1), T1, SYSTEM)
+    assert [r.subject for r in rows] == ["4.exe", "3.exe", "2.exe", "1.exe", "0.exe"]
+    assert yields == 3  # chunks of 2, 2, 1
 
 
 async def test_f3_2_replace_deletes_only_the_window_of_that_child(db: Database, seed: Seed) -> None:

@@ -11,6 +11,7 @@ Owner: SV-Server · Task: T-006, T-011, T-012, T-020, T-041, T-050
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Mapping
 from datetime import date, datetime
@@ -308,6 +309,9 @@ class SqlPolicyRepo:
         return [RenewablePolicy(ChildRecord(r.id, r.parent_id), r.version, r.body, r.created_by) for r in rows]
 
 
+EVENT_CHUNK = 1_000  # rows per chunk of SqlRollupRepo.events: a few ms of loop time each
+
+
 class SqlRollupRepo:
     """Reads ``usage_event`` and rewrites ``daily_rollup`` for the rollup worker: ``system`` only (T-041)."""
 
@@ -327,14 +331,23 @@ class SqlRollupRepo:
         return tz if isinstance(tz, str) else None
 
     async def events(self, child_id: uuid.UUID, start: datetime, end: datetime, actor: Actor) -> list[EventRow]:
-        """``start <= ts < end`` through ``ix_usage_event_child_id_ts``."""
+        """``start <= ts < end`` through ``ix_usage_event_child_id_ts``, read in chunks.
+
+        Turning rows into Python objects runs on the event loop: 270k rows in one go stalled it about
+        0.7 s (measured), so each chunk ends with a yield and heartbeats are served in between.
+        """
         _system_only(actor)
         stmt = (
             select(UsageEvent.ts, UsageEvent.type, UsageEvent.subject, UsageEvent.duration_sec)
             .where(UsageEvent.child_id == child_id, UsageEvent.ts >= start, UsageEvent.ts < end)
             .order_by(UsageEvent.ts)
         )
-        return [EventRow(r.ts, r.type, r.subject, r.duration_sec) for r in await self._s.execute(stmt)]
+        rows: list[EventRow] = []
+        result = await self._s.stream(stmt)
+        async for chunk in result.partitions(EVENT_CHUNK):
+            rows.extend(EventRow(r.ts, r.type, r.subject, r.duration_sec) for r in chunk)
+            await asyncio.sleep(0)
+        return rows
 
     async def replace(
         self,
