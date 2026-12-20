@@ -84,7 +84,7 @@ apps/server/ogk_server/web/ Dashboard phụ huynh
 apps/server/tests/web/
 
 data/categories.csv         ≥ 200 mục phân loại (Client duyệt)
-data/test_domains.csv       70 tên miền kiểm thử (Client duyệt)
+data/test_domains.csv       60 tên miền kiểm thử (Client duyệt)
 ```
 
 ### Giáp ranh: hai bên cùng làm, cùng duyệt
@@ -130,7 +130,7 @@ GitHub tự yêu cầu đúng người review theo `.github/CODEOWNERS`; nhãn `
 2. **Tray:** icon luôn hiện, tooltip "Còn X phút", menu; toast 10/5/1 phút; cửa sổ ân hạn 60 s; cửa sổ lý do chặn (cái gì, vì sao, ai đặt, em làm được gì); "Hôm nay em đã dùng gì"; "Bố mẹ đã thay đổi gì"; xin giờ và báo chặn nhầm; đổi ngôn ngữ khi đang chạy.
 3. **Phía tray của IPC:** `bridge.py`; đo idle, báo tên exe đang mở, gọi `LockWorkStation` khi service yêu cầu.
 4. **Dashboard:** đăng nhập, thêm trẻ/thiết bị, form quota, **lưới lịch 7×48**, danh sách app/miền, nút Khóa ngay/Cộng 15 phút, duyệt yêu cầu, biểu đồ, audit, xóa dữ liệu, nút VI/EN. Ưu tiên màn hình 360 px.
-5. **Dữ liệu:** `categories.csv` (≥ 200 mục), `test_domains.csv` (70 miền, không dùng miền người lớn thật).
+5. **Dữ liệu:** `categories.csv` (≥ 200 mục), `test_domains.csv` (60 miền, không dùng miền người lớn thật).
 6. **QA và demo:** checklist UX + accessibility, ảnh VI/EN, chạy test plan, dàn dựng D1–D5, quay video dự phòng.
 7. **Báo cáo:** `06_TEST_PLAN`, `08_I18N`, `PRIVACY.md`; `03` §3.4b content negotiation.
 

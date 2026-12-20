@@ -24,7 +24,7 @@
 | F1.6 | `test_budget_independent` | Dùng game 45 phút rồi mở app học | Game bị chặn, app học chạy | Unit |
 | F2.1 | E2E | `copy C:\Windows\System32\notepad.exe C:\Users\An\game.exe`, chặn hash notepad | `game.exe` bị nhận diện là Notepad và xử lý theo luật Notepad | Bán tự động |
 | F2.2 | E2E | Mở app bị chặn | Tiến trình bị kết thúc ≤ 1 s; cửa sổ lý do có nhóm + người đặt | Thủ công (quay video) |
-| F2.3 | `tools/dns_suite.py` | Chạy `data/test_domains.csv` qua `127.0.0.1` | ≥ 95% (≥ 29/30 miền cần chặn: 10 mô phỏng + 8 MXH + 7 game + 5 DoH tùy luật) bị chặn; 0/20 giáo dục bị chặn | Tự động |
+| F2.3 | `apps/agent/devkit/dns_suite.py` | Chạy `data/test_domains.csv` (60 dòng) qua `127.0.0.1` với chính sách demo đã ký | ≥ 95% trong 30 miền cần chặn (10 mô phỏng + 8 MXH + 7 game + 5 DoH; chặt: ≥ 29/30) bị chặn; 0/20 giáo dục bị chặn | Tự động |
 | F2.4 | `test_categories_csv` | Kiểm tra file | ≥ 200 dòng, 6 nhóm hợp lệ, không trùng | Tự động |
 | F2.5 | `test_safesearch` + thủ công | `nslookup www.google.com 127.0.0.1`; mở Google tìm kiếm | CNAME `forcesafesearch.google.com`; trang hiện "SafeSearch đang bật" | Tự động + ảnh chụp |
 | F2.6 | `tools/doh_check.py` | Firefox bật DoH; `curl --doh-url https://cloudflare-dns.com/dns-query` | Không lọt; canary NXDOMAIN | Bán tự động |
@@ -50,37 +50,17 @@
 | Nhóm | SL | Ví dụ hợp lệ | Kỳ vọng |
 |------|----|-------------|---------|
 | Giáo dục | 20 | `moet.gov.vn`, `olm.vn`, `hocmai.vn`, `wikipedia.org`, `khanacademy.org`, `vdict.com`, `thuvienso.example.edu.vn` (miền trường của nhóm)… | **Cho phép** (0 dương tính giả) |
-| Giải trí phù hợp | 10 | Kênh video/truyện thiếu nhi công khai | Theo preset (cho phép, có ngân sách) |
-| Mạng xã hội | 8 | Các MXH phổ biến | Chặn với preset 6–11 |
-| Trò chơi | 7 | Cổng game trực tuyến phổ biến | Theo ngân sách trò chơi |
+| Giải trí phù hợp | 10 | Kênh video/truyện thiếu nhi công khai | **Cho phép** (cột `expected` = `allow`; không tính vào 30 miền cần chặn) |
+| Mạng xã hội | 8 | Các MXH phổ biến | Chặn theo chính sách demo đã ký |
+| Trò chơi | 7 | Cổng game trực tuyến phổ biến | Chặn theo chính sách demo đã ký |
 | DoH endpoint | 5 | `dns.google`, `cloudflare-dns.com`, `dns.quad9.net`, `doh.opendns.com`, `dns.adguard-dns.com` | Chặn |
 | Mô phỏng cần chặn | 10 | `blocked-1.example`, `adult-sim.test`, `gambling-sim.test`, `sub.blocked-2.example`… (RFC 2606/6761) hoặc miền nhóm tự đăng ký | Chặn (kể cả miền con) |
 
+Tổng cộng **60 dòng** = 20 + 10 + 8 + 7 + 5 + 10. Cột `expected` chỉ nhận `allow` (30 dòng: giáo dục + giải trí) hoặc `block` (30 dòng: MXH + game + DoH + mô phỏng). Đây là bộ "30 miền cần chặn" của F2.3.
+
 > Tuyệt đối không dùng hay truy cập miền có nội dung người lớn thật — vi phạm sẽ bị trừ điểm.
 
-`tools/dns_suite.py`:
-
-```python
-import csv, dns.resolver
-
-r = dns.resolver.Resolver(configure=False)
-r.nameservers = ["127.0.0.1"]
-r.lifetime = 3
-ok = fp = total_block = 0
-for row in csv.DictReader(open("data/test_domains.csv", encoding="utf-8")):
-    try:
-        ans = r.resolve(row["domain"], "A")
-        blocked = any(a.address == "0.0.0.0" for a in ans)
-    except dns.resolver.NXDOMAIN:
-        blocked = True
-    if row["expected"] == "block":
-        total_block += 1
-        ok += blocked
-    elif blocked:
-        fp += 1
-        print("FALSE POSITIVE:", row["domain"])
-print(f"Block rate: {ok}/{total_block} = {ok / total_block:.0%}; false positives: {fp}")
-```
+Script kiểm thử là `apps/agent/devkit/dns_suite.py` (công cụ phát triển, không đóng gói vào bộ cài). Chạy bằng `uv run python apps/agent/devkit/dns_suite.py` khi DnsGuard đang lắng nghe trên `127.0.0.1:53` với chính sách demo đã ký (`--print-sign-args` in các cặp `--block-domain <miền>` cần ký; nó bỏ nhóm DoH, vì DoH bị chặn bởi danh sách `data/doh_endpoints.csv` chứ không bởi luật đã ký, và bỏ những dòng đã nằm dưới một miền cha cần chặn). Trước khi gửi truy vấn nào, script kiểm tra dữ liệu: đúng 60 dòng chia 20/10 cho phép và 8/7/5/10 cần chặn, năm dòng DoH trùng với `data/doh_endpoints.csv` và không nằm dưới luật chặn khác; dữ liệu sai, tệp không đọc được hoặc không phải UTF-8 thì thoát mã 2. Script hỏi cả `A` và `AAAA` cho từng dòng. Một dòng cần chặn chỉ được tính là bị chặn khi cả hai họ địa chỉ trả đúng sinkhole (`0.0.0.0` và `::`); NXDOMAIN từ upstream, một địa chỉ thật ở một họ, mã lỗi (`servfail`, `refused`, …), hết thời gian hay lỗi socket đều không được tính và được báo theo tên. Một dòng cho phép mà upstream không phân giải được là lỗi dữ liệu (`UNRESOLVABLE`) và làm lần chạy thất bại. Lần chạy đạt khi: số liệu chặt ≥ 29/30, 0/20 miền giáo dục bị chặn, mọi tên phân giải được, không có câu trả lời không kết luận được, năm máy chủ DoH bị sinkhole và bốn kiểm tra SafeSearch trả NOERROR với đúng CNAME. Báo cáo kết thúc bằng một dòng `RESULT: PASS` hoặc `RESULT: FAIL (lý do)` khớp với mã thoát (0 đạt, 1 không đạt, 2 dữ liệu không dùng được). Script không phân biệt được ai đã trả sinkhole, nên lần chạy đối chứng khi tắt lọc (hướng dẫn kiểm thử trên Windows, mục T-092) là bắt buộc.
 
 ## 4. Kiểm thử bảo mật
 
@@ -119,7 +99,7 @@ print(f"Block rate: {ok}/{total_block} = {ok / total_block:.0%}; false positives
 |------|---------|-----------|
 | **D1** — Thời gian | Quota 3 phút: cảnh báo, ân hạn 60 s, khóa; trẻ "Xin thêm giờ" → phụ huynh duyệt trên điện thoại → mở khóa < 5 s (hiện đồng hồ bấm giờ); lùi đồng hồ → không có tác dụng | 4' |
 | **D2** — Ứng dụng | Đổi tên notepad → game.exe vẫn nhận diện; mở game bị chặn → cửa sổ lý do | 2' |
-| **D3** — Web | Chạy `dns_suite.py` trực tiếp (tỷ lệ chặn); `nslookup` SafeSearch; Firefox bật DoH vẫn bị lọc | 3' |
+| **D3** — Web | Chạy `apps/agent/devkit/dns_suite.py` trực tiếp (tỷ lệ chặn); `nslookup` SafeSearch; Firefox bật DoH vẫn bị lọc | 3' |
 | **D4** — Minh bạch & ngôn ngữ | Màn hình trẻ "Hôm nay em đã dùng gì"; tab "Bố mẹ đã thay đổi gì"; trẻ đổi tray sang English trong khi phụ huynh dùng dashboard tiếng Việt → cùng một lần chặn hiện bằng 2 ngôn ngữ; phụ huynh xóa toàn bộ dữ liệu | 3' |
 | **D5** — Mạng & bảo mật | Wireshark: TLS handshake, WebSocket ping, DNS phản hồi chặn TTL 60; mitmproxy bị từ chối; rút dây mạng → offline → cắm lại không trùng | 4' |
 
