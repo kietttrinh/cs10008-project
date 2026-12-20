@@ -5,7 +5,7 @@ Clients (the agent, the tray's translations) switch on ``code`` and never parse 
 Validation errors list *where* the input is wrong (``loc``, ``type``, ``msg``) but never echo the
 input itself: it may be a pairing code or a token.
 
-Owner: SV-Server · Task: T-011, T-012, T-020, T-050, T-032
+Owner: SV-Server · Task: T-011, T-012, T-020, T-050, T-032, T-041
 """
 
 from __future__ import annotations
@@ -51,8 +51,10 @@ class RateLimited(Exception):
 
 
 def problem(status: int, code: str, headers: dict[str, str] | None = None, **extra: Any) -> JSONResponse:
+    """An error is never worth caching: ``no-store`` keeps a shared phone or a proxy from replaying it."""
     body = {"type": "about:blank", "title": HTTPStatus(status).phrase, "status": status, "code": code, **extra}
-    return JSONResponse(body, status_code=status, headers=headers, media_type=PROBLEM_JSON)
+    merged = {"Cache-Control": "no-store", **(headers or {})}
+    return JSONResponse(body, status_code=status, headers=merged, media_type=PROBLEM_JSON)
 
 
 async def _enroll_error(_request: Request, exc: Exception) -> JSONResponse:

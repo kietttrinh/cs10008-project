@@ -46,6 +46,7 @@ def _login(app: FastAPI, actor: Actor) -> None:
 def _assert_problem(response: httpx.Response, status: int, code: str) -> None:
     assert response.status_code == status, response.text
     assert response.headers["content-type"] == PROBLEM_JSON
+    assert response.headers["cache-control"] == "no-store"  # an error is not cached either (review #121)
     assert response.json()["code"] == code
 
 
@@ -121,7 +122,9 @@ async def test_f3_2_report_bad_child_id_is_422(call: Call, mother: Family, kind:
 
 @pytest.mark.parametrize("kind", KINDS)
 async def test_f3_2_report_without_a_session_401(call: Call, family: Family, kind: str) -> None:
-    assert (await call("GET", _path(family.child_id, kind), peer=PARENT_IP)).status_code == 401
+    response = await call("GET", _path(family.child_id, kind), peer=PARENT_IP)
+    assert response.status_code == 401
+    assert response.headers["cache-control"] == "no-store"
 
 
 @pytest.mark.parametrize("kind", KINDS)
