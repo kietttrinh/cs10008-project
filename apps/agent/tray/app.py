@@ -21,6 +21,8 @@ from tray.windows.blocked_presenter import BlockedPresenter
 from tray.windows.blocked_window import BlockedWindow
 from tray.windows.grace_presenter import GracePresenter
 from tray.windows.grace_window import GraceWindow
+from tray.windows.lock_presenter import LockScreenPresenter
+from tray.windows.lock_window import LockScreenWindow
 from tray.windows.request_dialog import RequestDialog
 from tray.windows.request_presenter import RequestKind, RequestPresenter
 from tray.windows.today_presenter import TodayPresenter
@@ -45,6 +47,7 @@ class TrayApp(QObject):
     open_view = Signal(str)
     child_request = Signal(str, str)
     child_request_submitted = Signal(object)
+    lock_screen_shown = Signal(int)
 
     def __init__(
         self,
@@ -77,6 +80,10 @@ class TrayApp(QObject):
         self.grace_window.more_time_clicked.connect(lambda: self.open_request("more_time"))
         self.request_dialog = RequestDialog(RequestPresenter(tr))
         self.request_dialog.request_submitted.connect(self.child_request_submitted.emit)
+        self.lock_window = LockScreenWindow(LockScreenPresenter(tr))
+        self.lock_window.more_time_clicked.connect(lambda: self.open_request("more_time"))
+        self.lock_window.switch_lang_clicked.connect(self.switch)
+        self.lock_window.lock_shown.connect(self.lock_screen_shown.emit)
         self.icon.activated.connect(self._on_activated)
         tr.on_change(lambda _loc: self.retranslate())
         self.retranslate()
@@ -112,8 +119,9 @@ class TrayApp(QObject):
         self.request_dialog.open_request(kind, subject)
 
     def on_disconnected(self) -> None:
-        """Release local pending request lock when the service bridge disconnects."""
+        """Release local pending lock and dismiss overlay lock when the service bridge disconnects."""
         self.request_dialog.on_disconnected()
+        self.lock_window.on_disconnected()
 
     def _on_menu_view(self, name: str) -> None:
         if name == "today":
@@ -141,6 +149,7 @@ class TrayApp(QObject):
         self.popup.refresh_today(self.today_presenter.snapshot())
         self.grace_window.retranslate()
         self.request_dialog.retranslate()
+        self.lock_window.retranslate()
 
     def switch(self, code: str) -> None:
         self.tr.set_locale(code)
@@ -171,6 +180,11 @@ class TrayApp(QObject):
             self.grace_window.dismiss()
         if effect.request_update is not None:
             self.request_dialog.show_update(effect.request_update)
+            self.lock_window.show_request_update(effect.request_update)
+        if effect.show_lock_screen is not None:
+            self.lock_window.show_lock(effect.show_lock_screen)
+        if effect.clear_lock_screen is not None:
+            self.lock_window.clear_lock(effect.clear_lock_screen)
         if effect.lock_workstation and self._on_lock is not None:
             self._on_lock()
 

@@ -63,6 +63,11 @@ class LiveTrayController:
         if isinstance(req, ipc.ChildRequest):
             self._safe_send(req)
 
+    def on_lock_shown(self, generation: int) -> None:
+        """Confirm that the lock screen of `generation` is visible (T-079 / T-080)."""
+        if generation >= 1:
+            self._safe_send(ipc.LockScreenShown(generation=generation))
+
     def on_request(self, kind: str, subject: str = "") -> None:
         """Forward a child request click as ChildRequest."""
         if kind not in _VALID_REQUESTS:

@@ -56,6 +56,8 @@ class TrayEffect:
     close_grace: bool = False
     request_update: ipc.RequestUpdate | None = None
     lock_workstation: bool = False
+    show_lock_screen: ipc.ShowLockScreen | None = None
+    clear_lock_screen: ipc.ClearLockScreen | None = None
 
 
 @dataclass(frozen=True)
@@ -129,11 +131,11 @@ class TrayPresenter:
             return TrayEffect(close_grace=True, lock_workstation=True)
         if isinstance(msg, ipc.ShowLockScreen):
             self.phase = "LOCKED"
-            return TrayEffect(close_grace=True)
+            return TrayEffect(close_grace=True, show_lock_screen=msg)
         if isinstance(msg, ipc.ClearLockScreen):
             if self.phase == "LOCKED":
                 self.phase = "IDLE"
-            return TrayEffect(close_grace=True)
+            return TrayEffect(close_grace=True, clear_lock_screen=msg)
         if isinstance(msg, ipc.RequestUpdate):
             toast = (self.tr.t("app.name"), format_update_message(self.tr, msg)) if msg.status != "pending" else None
             return TrayEffect(toast=toast, request_update=msg)

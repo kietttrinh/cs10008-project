@@ -118,6 +118,14 @@
   },
   "today.used_and_left": "{used} min · {left} min left",
   "today.note.great_study": "Great job!",
+  "lock.title": "This computer is paused",
+  "lock.set_by": "Rule set by {set_by}.",
+  "lock.ask_more_time": "Ask for more time",
+  "lock.emergency.heading": "Emergency & child help (always available)",
+  "lock.emergency.body": "National Child Protection Hotline: 111 · Police: 113 · Fire: 114 · Ambulance: 115",
+  "lock.help.heading": "Always-allowed help sites (NT6):",
+  "lock.help.panel_body": "{domain} is always allowed even while the computer is paused. If you need urgent help, call 111 (National Child Protection Hotline), 113, 114, or 115.",
+  "lock.secondary_notice": "OGK · This computer is paused (see primary screen)",
   "service.display_name": "OGK – Computer-time management support (publicly visible)",
   "service.description": "Applies the rules set by the parents. The tray icon is always visible. See C:\\ProgramData\\OGK\\README.txt"
 }
