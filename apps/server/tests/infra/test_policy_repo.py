@@ -86,9 +86,9 @@ def _new_policy(version: int, created_by: uuid.UUID, body: dict[str, object] | N
     )
 
 
-async def _add(db: Database, child: ChildRecord, policy: NewPolicy) -> None:
+async def _add(db: Database, child: ChildRecord, policy: NewPolicy, actor: Actor | None = None) -> None:
     async with db.sessions() as session:
-        await SqlPolicyRepo(session).add(child, policy)
+        await SqlPolicyRepo(session).add(actor or Actor.parent(child.parent_id), child, policy)
         await session.commit()
 
 
@@ -133,8 +133,10 @@ async def test_f1_1_add_after_a_taken_version_leaves_the_session_usable(db: Data
     async with db.sessions() as session:
         repo = SqlPolicyRepo(session)
         with pytest.raises(VersionTaken):
-            await repo.add(child, _new_policy(1, family.parent_id))
-        await repo.add(child, _new_policy(2, family.parent_id))  # same transaction, still works
+            await repo.add(Actor.parent(family.parent_id), child, _new_policy(1, family.parent_id))
+        await repo.add(
+            Actor.parent(family.parent_id), child, _new_policy(2, family.parent_id)
+        )  # same transaction, still works
         await session.commit()
     assert (await _latest(db, family.child_id, Actor.parent(family.parent_id)))[0] == 2
 
@@ -148,3 +150,28 @@ async def test_f1_1_add_keeps_older_versions(db: Database, seed: Seed) -> None:
     async with db.sessions() as session:
         versions = sorted((await session.scalars(select(Policy.version))).all())
     assert versions == [1, 2]
+
+
+async def test_f4_1_add_refuses_a_child_of_another_parent_and_a_non_writer(db: Database, seed: Seed) -> None:
+    family, stranger = await seed(), await seed()
+    child = ChildRecord(family.child_id, family.parent_id)
+    policy = _new_policy(1, family.parent_id)
+    for actor in (Actor.parent(stranger.parent_id), Actor.child_view(family.child_id)):
+        with pytest.raises(NotFound):
+            await _add(db, child, policy, actor)
+    assert (await _latest(db, family.child_id, Actor.parent(family.parent_id)))[0] == 0  # nothing was stored
+
+
+async def test_f4_7_add_accepts_the_system_actor_for_renewal(db: Database, seed: Seed) -> None:
+    family = await seed()
+    await _add(db, ChildRecord(family.child_id, family.parent_id), _new_policy(1, family.parent_id), Actor.system())
+    assert (await _latest(db, family.child_id, Actor.parent(family.parent_id)))[0] == 1
+
+
+async def test_f4_1_add_with_a_forged_child_record_is_not_found(db: Database, seed: Seed) -> None:
+    """The owner comes from the database: a hand-built record naming the stranger as owner does not pass."""
+    family, stranger = await seed(), await seed()
+    forged = ChildRecord(family.child_id, stranger.parent_id)
+    with pytest.raises(NotFound):
+        await _add(db, forged, _new_policy(1, stranger.parent_id), Actor.parent(stranger.parent_id))
+    assert (await _latest(db, family.child_id, Actor.parent(family.parent_id)))[0] == 0
