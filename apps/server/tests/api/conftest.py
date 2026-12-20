@@ -63,6 +63,7 @@ def settings(tmp_path: Path, db: Database, log_level: str) -> Settings:
         policy_key_file=_key_file(tmp_path / "policy.key"),
         policy_kid="srv-2026-11",
         lookup_key_file=_raw_file(tmp_path / "lookup.key", os.urandom(32)),
+        data_key_file=_raw_file(tmp_path / "data.key", os.urandom(32)),
         public_origin=PUBLIC_ORIGIN,
         log_level=log_level,
     )

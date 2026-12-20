@@ -37,17 +37,19 @@ CODE = re.compile(
 
 
 LOOKUP_KEY = os.urandom(32)
+DATA_KEY = os.urandom(32)
 DEMO_PW = "demo password 2026"  # test-only
 
 
 @pytest.fixture(autouse=True)
 def dev_environment(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """What a developer sets: OGK_ENV=dev, the server's lookup key, a demo password."""
-    key = tmp_path / "lookup.key"
-    key.write_bytes(LOOKUP_KEY)
-    key.chmod(0o600)
+    """What a developer sets: OGK_ENV=dev, the server's lookup and data keys, a demo password."""
+    for name, raw in (("OGK_LOOKUP_KEY_FILE", LOOKUP_KEY), ("OGK_DATA_KEY_FILE", DATA_KEY)):
+        key = tmp_path / f"{name.lower()}.key"
+        key.write_bytes(raw)
+        key.chmod(0o600)
+        monkeypatch.setenv(name, str(key))
     monkeypatch.setenv("OGK_ENV", "dev")
-    monkeypatch.setenv("OGK_LOOKUP_KEY_FILE", str(key))
     monkeypatch.setenv("OGK_DEMO_PASSWORD", DEMO_PW)
     cheap = PasswordHasher(time_cost=1, memory_cost=8, parallelism=1)  # the real parameters are slow
     monkeypatch.setattr(tool, "PasswordService", lambda: PasswordService(cheap))

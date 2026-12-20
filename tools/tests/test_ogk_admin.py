@@ -59,6 +59,7 @@ def database(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib
         "OGK_POLICY_KEY_FILE": _key(tmp_path / "p.key", Ed25519PrivateKey.generate().private_bytes_raw()),
         "OGK_POLICY_KID": "srv-2026-12",
         "OGK_LOOKUP_KEY_FILE": _key(tmp_path / "l.key", LOOKUP_KEY),
+        "OGK_DATA_KEY_FILE": _key(tmp_path / "d.key", os.urandom(32)),
         "OGK_PUBLIC_ORIGIN": "https://ogk.example",
         "SUDO_USER": "alice",
     }

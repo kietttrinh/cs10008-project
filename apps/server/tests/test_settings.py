@@ -41,6 +41,7 @@ def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
         "OGK_POLICY_KEY_FILE": str(_write_key(tmp_path / "policy.key")),
         "OGK_POLICY_KID": "srv-2026-11",
         "OGK_LOOKUP_KEY_FILE": str(_write_key(tmp_path / "lookup.key", os.urandom(32))),
+        "OGK_DATA_KEY_FILE": str(_write_key(tmp_path / "data.key", os.urandom(32))),
         "OGK_PUBLIC_ORIGIN": "https://ogk.example",
     }
     for name, value in values.items():
@@ -61,6 +62,7 @@ def test_settings_read_ogk_environment_with_safe_defaults(env: dict[str, str]) -
     assert settings.database_url == "sqlite+aiosqlite:///./ogk.db"
     assert settings.trusted_proxies == frozenset({IPv4Address("127.0.0.1")})  # Caddy on the same host
     assert settings.lookup_key_file == Path(env["OGK_LOOKUP_KEY_FILE"])
+    assert settings.data_key_file == Path(env["OGK_DATA_KEY_FILE"])
     assert settings.public_origin == "https://ogk.example"
     assert (settings.log_level, settings.max_body_bytes) == ("INFO", 262_144)  # never DEBUG by default
 
@@ -73,6 +75,7 @@ def test_settings_read_ogk_environment_with_safe_defaults(env: dict[str, str]) -
         "OGK_POLICY_KEY_FILE",
         "OGK_POLICY_KID",
         "OGK_LOOKUP_KEY_FILE",
+        "OGK_DATA_KEY_FILE",  # AES-256-GCM of the *_enc columns (T-051): test_f5_data_key_required
         "OGK_PUBLIC_ORIGIN",  # login checks Origin against it (spec T-050 §3)
     ],
 )
@@ -265,6 +268,55 @@ def test_missing_lookup_key_stops_the_server(env: dict[str, str]) -> None:
     Path(env["OGK_LOOKUP_KEY_FILE"]).unlink()
     with pytest.raises(KeyFileError, match="not found"):
         load_server_keys(Settings())
+
+
+# --- data key (T-051) ------------------------------------------------------------------------
+
+
+def test_f5_data_key_required(env: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OGK_DATA_KEY_FILE")
+    with pytest.raises(ValidationError, match="data_key_file"):
+        Settings()
+
+
+@posix_only
+def test_f5_data_key_file_must_be_owner_only(env: dict[str, str]) -> None:
+    Path(env["OGK_DATA_KEY_FILE"]).chmod(0o640)
+    with pytest.raises(KeyFileError, match="owner only"):
+        load_server_keys(Settings())
+
+
+@pytest.mark.parametrize("length", [0, 16, 31, 33, 64])
+def test_f5_data_key_must_be_32_raw_bytes(env: dict[str, str], length: int) -> None:
+    _write_key(Path(env["OGK_DATA_KEY_FILE"]), b"d" * length)
+    with pytest.raises(KeyFileError, match="32 raw bytes"):
+        load_server_keys(Settings())
+
+
+def test_f5_data_key_file_rules(env: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    Path(env["OGK_DATA_KEY_FILE"]).unlink()
+    with pytest.raises(KeyFileError, match="not found") as caught:
+        load_server_keys(Settings())
+    assert env["OGK_DATA_KEY_FILE"] in str(caught.value)
+    monkeypatch.setenv("OGK_DATA_KEY_FILE", str(tmp_path))  # a folder
+    with pytest.raises(KeyFileError, match="not a regular file"):
+        load_server_keys(Settings())
+
+
+def test_f5_data_key_differs_from_lookup_key(
+    env: dict[str, str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One leaked key must not open both the email lookup and the encrypted columns."""
+    copy = _write_key(tmp_path / "copy.key", Path(env["OGK_LOOKUP_KEY_FILE"]).read_bytes())
+    monkeypatch.setenv("OGK_DATA_KEY_FILE", str(copy))
+    with pytest.raises(KeyFileError, match="the data key and the lookup key must be two different keys"):
+        load_server_keys(Settings())
+
+
+def test_f5_load_server_keys_returns_the_data_key(env: dict[str, str]) -> None:
+    keys = load_server_keys(Settings())
+    assert keys.data == Path(env["OGK_DATA_KEY_FILE"]).read_bytes()
+    assert repr(keys.data) not in repr(keys) and "data=" not in repr(keys)
 
 
 # --- load_server_keys ------------------------------------------------------------------------
