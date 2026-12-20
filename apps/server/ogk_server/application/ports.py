@@ -9,7 +9,7 @@ adapters live in ``infra/``. Usage, as in 05 §3.2::
         ...
         await u.commit()  # leaving the block without commit rolls everything back
 
-Owner: SV-Server · Task: T-011, T-012, T-020, T-050
+Owner: SV-Server · Task: T-011, T-012, T-020, T-050, T-051
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from enum import StrEnum
 from types import TracebackType
 from typing import Any, Literal, Protocol, Self, get_args
 
@@ -277,6 +278,32 @@ class SessionIds(Protocol):
     def hash(self, sid: str) -> str: ...
 
     def new_csrf_secret(self) -> str: ...
+
+
+class EncryptedColumn(StrEnum):
+    """Every encrypted column, as the ``table:column`` part of its AAD (04 §4.1). A closed list.
+
+    T-085 adds ``signup_request:email_enc``; the value never changes once rows use it.
+    """
+
+    PARENT_EMAIL = "parent:email_enc"
+    PARENT_ACCOUNT_NAME = "parent:account_name_enc"
+    PARENT_TOTP = "parent:totp_secret_enc"  # pragma: allowlist secret (column name, not a secret)
+    CHILD_DISPLAY_NAME = "child:display_name_enc"
+    CHILD_BIRTH_YEAR = "child:birth_year_enc"
+    DEVICE_HOSTNAME = "device:hostname_enc"
+
+
+class FieldDecryptError(Exception):
+    """A stored value that does not decrypt (tampered, moved from another row, wrong key).
+
+    Carries the column only: never the row id, the stored text or the key. The API answers 500 and
+    never shows the stored text instead (spec T-051 D6).
+    """
+
+    def __init__(self, column: EncryptedColumn) -> None:
+        super().__init__(f"cannot decrypt {column.value}")
+        self.column = column
 
 
 class FieldCipher(Protocol):
