@@ -1,6 +1,6 @@
 """Async database access: SQLite pragmas and session behaviour (requests go through get_uow).
 
-Owner: SV-Server · Task: T-011
+Owner: SV-Server · Task: T-011, T-050
 """
 
 from __future__ import annotations
@@ -92,3 +92,26 @@ async def test_write_sessions_are_not_left_read_only(db: Database) -> None:
         await reader.execute(text("SELECT 1"))
     async with db.sessions() as writer, writer.begin():
         await writer.execute(text("DELETE FROM device"))
+
+
+# --- No bound values in error messages (T-050) -----------------------------------------------
+
+
+async def test_f5_db_error_message_hides_bound_values(db: Database) -> None:
+    """A failed INSERT's message reaches uvicorn's traceback log, outside the structlog allowlist.
+
+    Until T-051 the bound values are clear-text emails and names, plus password and session
+    hashes, so the engine must leave them out of ``DBAPIError`` text (``hide_parameters``).
+    """
+    marker = "marker-value-that-must-not-leak"
+    async with db.sessions() as session:
+        session.add(_parent())
+        await session.commit()
+    with pytest.raises(IntegrityError) as caught:
+        async with db.sessions() as session:
+            duplicate = _parent()
+            duplicate.account_name_enc = marker
+            session.add(duplicate)
+            await session.commit()
+    assert marker not in str(caught.value)
+    assert "a" * 64 not in str(caught.value)
