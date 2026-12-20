@@ -1,11 +1,13 @@
 """DesktopMonitor: child-session idle time, foreground .exe name (NT2), and LockWorkStation (F1.3).
 
+Delegates Win32 API calls to ``ogk_agent.platform.windows`` (``WindowsLocker`` + ``WindowsForegroundReader``)
+so no Win32 desktop code is duplicated outside ``platform/windows/``.
+
 Owner: SV-UI · Task: T-022
 """
 
 from __future__ import annotations
 
-import ctypes
 import sys
 from typing import Protocol, runtime_checkable
 
@@ -37,60 +39,63 @@ class DesktopMonitor(Protocol):
     def lock(self) -> None: ...
 
 
+class _LockerPort(Protocol):
+    def sample_activity(self) -> tuple[int | None, int | None]: ...
+    def lock(self) -> None: ...
+
+
+class _ForegroundPort(Protocol):
+    def exe_name(self) -> str | None: ...
+
+
 class WindowsDesktopMonitor:
-    """Win32 desktop monitor (user32/kernel32/psutil); never reads window titles (NT2). Owner: SV-UI · Task: T-022"""
+    """Thin tray adapter over ogk_agent.platform.windows (WindowsLocker + WindowsForegroundReader).
+
+    Owner: SV-UI · Task: T-022
+    """
+
+    def __init__(
+        self,
+        *,
+        locker: _LockerPort | None = None,
+        foreground: _ForegroundPort | None = None,
+    ) -> None:
+        if locker is None and sys.platform == "win32":
+            from ogk_agent.platform.windows.lock import WindowsLocker
+
+            locker = WindowsLocker()
+        if foreground is None and sys.platform == "win32":
+            from ogk_agent.platform.windows.foreground import WindowsForegroundReader
+
+            foreground = WindowsForegroundReader()
+        self._locker = locker
+        self._foreground = foreground
 
     def idle_seconds(self) -> int | None:
-        if sys.platform != "win32":
+        """Return idle seconds on the interactive desktop, or None when locked (UOI_IO) / unavailable."""
+        if self._locker is None:
             return None
-        from ctypes import wintypes
-
-        class _LastInputInfo(ctypes.Structure):
-            _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
-
-        info = _LastInputInfo()
-        info.cbSize = ctypes.sizeof(_LastInputInfo)
         try:
-            ok = ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info))
-            if not ok:
-                return None
-            kernel32 = ctypes.windll.kernel32
-            kernel32.GetTickCount.restype = wintypes.DWORD
-            now_tick = int(kernel32.GetTickCount())
-            return tick_delta_ms(now_tick, int(info.dwTime)) // 1000
+            idle_sec, _asleep = self._locker.sample_activity()
+            return idle_sec
         except (AttributeError, OSError):
             return None
 
     def foreground_exe(self) -> str | None:
-        if sys.platform != "win32":
+        """Return normalized foreground '<name>.exe' (NT2: no title, no path) or None."""
+        if self._foreground is None:
             return None
-        from ctypes import wintypes
-
-        import psutil
-
         try:
-            user32 = ctypes.windll.user32
-            user32.GetForegroundWindow.restype = wintypes.HWND
-            user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
-            hwnd = user32.GetForegroundWindow()
-            if not hwnd:
-                return None
-            pid = wintypes.DWORD()
-            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            if not pid.value:
-                return None
-            return normalize_exe_name(str(psutil.Process(pid.value).name()))
-        except (AttributeError, OSError, psutil.Error):
+            return normalize_exe_name(self._foreground.exe_name())
+        except (AttributeError, OSError):
             return None
 
     def lock(self) -> None:
-        if sys.platform != "win32":
+        """Call LockWorkStation() via WindowsLocker; never silently skipped on idle errors."""
+        if self._locker is None:
             return
-        if self.idle_seconds() is None:
-            return  # desktop already locked
         try:
-            if not ctypes.windll.user32.LockWorkStation():
-                log.warning("desktop.lock_failed", error_type="LockWorkStationReturnedFalse")
+            self._locker.lock()
         except (AttributeError, OSError) as exc:
             log.warning("desktop.lock_failed", error_type=type(exc).__name__)
 

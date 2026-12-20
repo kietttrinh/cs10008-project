@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 
 import pytest
+import structlog.testing
 from ogk_core.i18n.translator import Translator
 from ogk_core.protocol import ipc
 from tray.desktop import FakeDesktopMonitor, WindowsDesktopMonitor, tick_delta_ms
@@ -25,6 +26,29 @@ class _FakeBridge:
 
     def stop(self) -> None:
         self.stopped = True
+
+
+class _StubLocker:
+    def __init__(self, idle: int | None = 5, *, fail_lock: bool = False) -> None:
+        self.idle = idle
+        self.fail_lock = fail_lock
+        self.lock_calls = 0
+
+    def sample_activity(self) -> tuple[int | None, int | None]:
+        return self.idle, 0
+
+    def lock(self) -> None:
+        self.lock_calls += 1
+        if self.fail_lock:
+            raise OSError("lock_workstation_failed")
+
+
+class _StubForeground:
+    def __init__(self, exe: str | None = "Code.EXE") -> None:
+        self.exe = exe
+
+    def exe_name(self) -> str | None:
+        return self.exe
 
 
 def test_f1_3_tray_presenter_emits_lock_workstation_on_lock_now() -> None:
@@ -67,13 +91,16 @@ def test_nt2_live_controller_reports_idle_and_exe_only() -> None:
 
 
 def test_nt1_live_controller_ignores_disconnected_send_and_invalid_exe() -> None:
-    # Disconnected bridge must never raise out of a timer or Qt slot.
+    # Disconnected bridge must never raise out of a timer or Qt slot and must log send_failed.
     bridge = _FakeBridge(fail_send=ConnectionError("not connected"))
     desktop = FakeDesktopMonitor(idle_sec=3, fg_exe="notepad.exe")
     ctrl = LiveTrayController(bridge, desktop)
-    ctrl.report_once()
-    ctrl.on_view("today")
-    ctrl.on_request("more_time")
+    with structlog.testing.capture_logs() as cap:
+        ctrl.report_once()
+        ctrl.on_view("today")
+        ctrl.on_request("more_time")
+    assert bridge.sent == []
+    assert [e["event"] for e in cap] == ["live_tray.send_failed"] * 4
 
     # Full paths or non-.exe names must never be sent (NT2).
     ok_bridge = _FakeBridge()
@@ -105,6 +132,26 @@ def test_f1_3_idle_delta_handles_32bit_wraparound() -> None:
     assert tick_delta_ms(now_tick=5000, last_tick=2000) == 3000
     # Across 2**32 ms (~49.7 days) wraparound: 0xFFFFFFFF - 0xFFFFFF00 + 1 + 0x10 = 0x110 (272 ms).
     assert tick_delta_ms(now_tick=0x10, last_tick=0xFFFFFF00) == 0x110
+
+
+def test_f1_3_windows_desktop_monitor_delegates_and_never_skips_lock() -> None:
+    locker = _StubLocker(idle=None)
+    fg = _StubForeground("Code.EXE")
+    mon = WindowsDesktopMonitor(locker=locker, foreground=fg)
+
+    # Locked desktop (UOI_IO -> None) returns None for idle_seconds, yet lock() still invokes locker.lock().
+    assert mon.idle_seconds() is None
+    assert mon.foreground_exe() == "Code.exe"
+    mon.lock()
+    assert locker.lock_calls == 1
+
+    # Failed LockWorkStation logs desktop.lock_failed rather than raising.
+    failing = _StubLocker(idle=10, fail_lock=True)
+    mon_fail = WindowsDesktopMonitor(locker=failing, foreground=fg)
+    with structlog.testing.capture_logs() as cap:
+        mon_fail.lock()
+    assert failing.lock_calls == 1
+    assert any(e["event"] == "desktop.lock_failed" for e in cap)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows desktop monitor smoke test")

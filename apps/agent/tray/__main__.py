@@ -12,6 +12,7 @@ import signal
 import sys
 import threading
 
+import structlog
 from ogk_core.i18n.translator import Translator
 from ogk_core.protocol import ipc
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
@@ -28,6 +29,7 @@ from tray.presenter import TrayPresenter
 DEMO_INTERVAL_MS = 3000
 GRACE_DEMO_HOLD_MS = 15000
 REPORT_INTERVAL_MS = 1000
+log = structlog.get_logger(__name__)
 
 
 class LivePipeAdapter(QObject):
@@ -135,7 +137,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.demo:
         _demo_timer = _start_demo_timer(tray)
     else:
-        adapter = LivePipeAdapter(tray, NamedPipeBridge(), desktop, parent=tray)
+        try:
+            bridge = NamedPipeBridge()
+        except OSError as exc:
+            log.error("tray.bridge_init_failed", error_type=type(exc).__name__)
+            return 1
+        adapter = LivePipeAdapter(tray, bridge, desktop, parent=tray)
         app.aboutToQuit.connect(adapter.stop)
         adapter.start()
     return app.exec()
