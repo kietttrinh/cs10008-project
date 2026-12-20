@@ -30,3 +30,8 @@ def test_consent_version_matches_privacy_md() -> None:
     assert hashlib.sha256(text).hexdigest() == PRIVACY_SHA256.get(CONSENT_VERSION), (
         "PRIVACY.md changed: bump CONSENT_VERSION (application/enroll.py) and add the new hash here"
     )
+
+
+def test_consent_version_is_the_newest_pin() -> None:
+    """A text change takes a new, later version: re-pinning an old one would let an old consent pass."""
+    assert max(PRIVACY_SHA256) == CONSENT_VERSION

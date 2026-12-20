@@ -90,8 +90,11 @@ async def test_f4_5_enroll_code_for_other_parents_child_is_404(
     assert await _codes(db) == 0
 
 
-async def test_f4_5_outdated_consent_is_409(call: Call, family: Family, login: ParentLogin, db: Database) -> None:
-    response = await _issue(call, login, {"child_id": str(family.child_id), "consent_version": "2026-01-01"})
+@pytest.mark.parametrize("version", ["2026-01-01", "2026-12-19"])  # 2026-12-19 = the T-032 text, before daily_rollup
+async def test_f4_5_outdated_consent_is_409(
+    call: Call, family: Family, login: ParentLogin, db: Database, version: str
+) -> None:
+    response = await _issue(call, login, {"child_id": str(family.child_id), "consent_version": version})
     _assert_problem(response, 409, "consent_outdated")
     assert await _codes(db) == 0
 
