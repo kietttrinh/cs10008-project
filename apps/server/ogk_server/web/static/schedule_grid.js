@@ -82,9 +82,12 @@
       btn.setAttribute("aria-pressed", open ? "true" : "false");
     };
 
+    let lastPointer = "";
+
     for (const btn of cells) {
       btn.addEventListener("pointerdown", (ev) => {
-        if (ev.pointerType !== "mouse") return;
+        lastPointer = ev.pointerType || "";
+        if (lastPointer !== "mouse") return;
         ev.preventDefault();
         painting = true;
         paintValue = btn.getAttribute("aria-pressed") !== "true";
@@ -99,7 +102,7 @@
       });
       btn.addEventListener("click", (ev) => {
         // Mouse clicks were already handled on pointerdown; touch/pen taps toggle here so horizontal scroll never flips cells.
-        if (ev.detail !== 0 && ev.pointerType === "mouse") return;
+        if (ev.detail !== 0 && lastPointer === "mouse") return;
         setRovingTab(cells, btn);
         setCell(btn, btn.getAttribute("aria-pressed") !== "true");
         syncHidden();
