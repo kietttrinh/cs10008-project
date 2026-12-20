@@ -12,14 +12,29 @@
   </div>
   {% endif %}
 
-  {% if error_key %}
-  <div class="toast toast-error" role="alert">
-    {{ t(error_key) }}
+  <div class="toast toast-error" role="alert" data-login-error {% if not error_key %}hidden{% endif %}>
+    {% if error_key %}{{ t(error_key) }}{% endif %}
   </div>
-  {% endif %}
 
-  <form method="post" action="/web/demo/login?lang={{ lang }}" hx-post="/web/demo/login?lang={{ lang }}" hx-headers='{"X-CSRF-Token": "{{ csrf_token }}"}'>
+  <form
+    method="post"
+    action="{{ login_action }}"
+    {% if use_api_login %}
+    data-api-login="1"
+    data-next-url="{{ next_url }}"
+    data-err-invalid-credentials="{{ t('auth.error.invalid_credentials') }}"
+    data-err-account-locked="{{ t('auth.error.account_locked', minutes='{minutes}') }}"
+    data-err-rate-limited="{{ t('auth.error.rate_limited', seconds='{seconds}') }}"
+    data-err-csrf-failed="{{ t('auth.error.csrf_failed') }}"
+    data-err-network="{{ t('dash.err.network') }}"
+    {% else %}
+    hx-post="{{ login_action }}"
+    hx-headers='{"X-CSRF-Token": "{{ csrf_token }}"}'
+    {% endif %}
+  >
+    {% if not use_api_login %}
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    {% endif %}
     <div class="field">
       <label for="login-email">{{ t('dash.login.email') }}</label>
       <input id="login-email" name="email" type="email" autocomplete="username" required maxlength="254">
@@ -42,4 +57,9 @@
     <a class="auth-link" href="#register" aria-disabled="true">{{ t('dash.login.register') }}</a>
   </div>
 </section>
+{% endblock %}
+{% block scripts %}
+{% if use_api_login %}
+<script src="/web/static/login.js" defer></script>
+{% endif %}
 {% endblock %}

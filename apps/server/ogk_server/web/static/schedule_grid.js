@@ -46,11 +46,20 @@
     banner.textContent = message;
   }
 
-  function moveFocus(panel, day, slot) {
+  function setRovingTab(cells, activeBtn) {
+    for (const c of cells) {
+      c.setAttribute("tabindex", c === activeBtn ? "0" : "-1");
+    }
+  }
+
+  function moveFocus(panel, cells, day, slot) {
     const nextDay = Math.max(0, Math.min(6, day));
     const nextSlot = Math.max(0, Math.min(47, slot));
     const target = panel.querySelector(`.sched-cell[data-day="${nextDay}"][data-slot="${nextSlot}"]`);
-    if (target) target.focus();
+    if (target) {
+      setRovingTab(cells, target);
+      target.focus();
+    }
   }
 
   function bindSchedulePanel(panel) {
@@ -64,6 +73,7 @@
 
     const syncHidden = () => {
       const b64 = encodeGridToB64(cells);
+      // Both hidden fields carry the full 7x48 bitset; the server reads Mon-Fri from weekday_b64 and Sat-Sun from weekend_b64.
       if (weekdayInput) weekdayInput.value = b64;
       if (weekendInput) weekendInput.value = b64;
     };
@@ -74,15 +84,24 @@
 
     for (const btn of cells) {
       btn.addEventListener("pointerdown", (ev) => {
+        if (ev.pointerType !== "mouse") return;
         ev.preventDefault();
         painting = true;
         paintValue = btn.getAttribute("aria-pressed") !== "true";
+        setRovingTab(cells, btn);
         setCell(btn, paintValue);
         syncHidden();
       });
-      btn.addEventListener("pointerenter", () => {
-        if (!painting) return;
+      btn.addEventListener("pointerenter", (ev) => {
+        if (!painting || ev.pointerType !== "mouse") return;
         setCell(btn, paintValue);
+        syncHidden();
+      });
+      btn.addEventListener("click", (ev) => {
+        // Mouse clicks were already handled on pointerdown; touch/pen taps toggle here so horizontal scroll never flips cells.
+        if (ev.detail !== 0 && ev.pointerType === "mouse") return;
+        setRovingTab(cells, btn);
+        setCell(btn, btn.getAttribute("aria-pressed") !== "true");
         syncHidden();
       });
       btn.addEventListener("keydown", (ev) => {
@@ -94,16 +113,16 @@
           syncHidden();
         } else if (ev.key === "ArrowRight") {
           ev.preventDefault();
-          moveFocus(panel, day, slot + 1);
+          moveFocus(panel, cells, day, slot + 1);
         } else if (ev.key === "ArrowLeft") {
           ev.preventDefault();
-          moveFocus(panel, day, slot - 1);
+          moveFocus(panel, cells, day, slot - 1);
         } else if (ev.key === "ArrowDown") {
           ev.preventDefault();
-          moveFocus(panel, day + 1, slot);
+          moveFocus(panel, cells, day + 1, slot);
         } else if (ev.key === "ArrowUp") {
           ev.preventDefault();
-          moveFocus(panel, day - 1, slot);
+          moveFocus(panel, cells, day - 1, slot);
         }
       });
     }
@@ -140,18 +159,23 @@
         syncHidden();
         const url = form.getAttribute("hx-post") || form.getAttribute("action") || window.location.href;
         const body = new URLSearchParams(new FormData(form));
-        const resp = await fetch(url, {
-          method: "POST",
-          headers: { "X-CSRF-Token": csrfToken(), "HX-Request": "true" },
-          body,
-        });
-        if (!resp.ok) {
-          showInlineError(panel, panel.dataset.errMsg || "Error");
-          return;
+        try {
+          const resp = await fetch(url, {
+            method: "POST",
+            headers: { "X-CSRF-Token": csrfToken(), "HX-Request": "true" },
+            body,
+          });
+          if (!resp.ok) {
+            const msg = resp.status === 403 ? panel.dataset.errCsrf : panel.dataset.errMsg;
+            showInlineError(panel, msg || "");
+            return;
+          }
+          const html = await resp.text();
+          panel.outerHTML = html;
+          bindSchedulePanel(document.getElementById("schedule-panel"));
+        } catch (_err) {
+          showInlineError(panel, panel.dataset.errNetwork || "");
         }
-        const html = await resp.text();
-        panel.outerHTML = html;
-        bindSchedulePanel(document.getElementById("schedule-panel"));
       });
     }
   }

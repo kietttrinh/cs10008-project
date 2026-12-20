@@ -61,13 +61,18 @@ async def account(app: FastAPI, db: Database) -> Parent:
     return parent
 
 
+_CSRF_META = re.compile(r'<meta\s+name="csrf-token"\s+content="([^"]+)"')
+
+
 async def _login_page(call: Call, peer: str = PARENT_IP) -> tuple[str, str]:
     """``GET /login`` → (pre-session cookie value, token)."""
     page = await call("GET", "/login", peer=peer)
     assert page.status_code == 200, page.text
     match = PRE_COOKIE.fullmatch(page.headers["set-cookie"])
     assert match, page.headers["set-cookie"]
-    return match.group(1), page.json()["csrf_token"]
+    meta = _CSRF_META.search(page.text)
+    assert meta, page.text
+    return match.group(1), meta.group(1)
 
 
 async def _login(
@@ -122,8 +127,12 @@ async def test_f5_login_page_sets_the_presession_cookie_and_token(call: Call) ->
 
 async def test_f5_login_page_answers_the_login_view_model(call: Call) -> None:
     page = await call("GET", "/login")
-    assert set(page.json()) == {"error_code", "locked_until", "require_totp", "csrf_token"}
-    assert page.json()["require_totp"] is False  # T-099
+    assert page.status_code == 200
+    assert "text/html" in page.headers["content-type"]
+    assert page.headers["cache-control"] == "no-store"
+    assert _CSRF_META.search(page.text) is not None
+    assert 'action="/api/v1/auth/login"' in page.text
+    assert 'name="totp_code"' not in page.text  # T-099
 
 
 # --- POST /auth/login: success ----------------------------------------------------------------

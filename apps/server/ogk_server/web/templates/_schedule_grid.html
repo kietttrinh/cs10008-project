@@ -1,5 +1,10 @@
 {# _schedule_grid.html — Owner: SV-UI · Task: T-025. Quota form + 7x48 schedule grid partial. #}
-<div id="schedule-panel" data-err-msg="{{ t('dash.schedule.err_invalid') }}">
+<div
+  id="schedule-panel"
+  data-err-msg="{{ t('dash.schedule.err_invalid') }}"
+  data-err-csrf="{{ t('auth.error.csrf_failed') }}"
+  data-err-network="{{ t('dash.err.network') }}"
+>
   {% if partial_toast %}{% set toast = partial_toast %}{% include '_toast.html' %}{% endif %}
   <form
     method="post"
@@ -90,7 +95,7 @@
                 <button
                   class="sched-cell"
                   type="button"
-                  data-cell="{{ day_idx }}-{{ slot_idx }}"
+                  tabindex="{{ '0' if day_idx == 0 and slot_idx == 0 else '-1' }}"
                   data-day="{{ day_idx }}"
                   data-slot="{{ slot_idx }}"
                   aria-pressed="{{ 'true' if is_open else 'false' }}"
