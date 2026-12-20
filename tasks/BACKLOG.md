@@ -62,6 +62,7 @@
 | T-057 | — | 6 | Server | Lab Wireshark L4–L7, L10 (TCP/TLS, giải mã, WebSocket, keep-alive, offline) | T-044 |
 | T-058 | — | 6 | UI | Lab content negotiation (`Accept-Language`, `Vary`) + HTMX request/response | T-072 |
 | T-060 | — | 7 | Client | Đóng gói PyInstaller onedir + installer Inno Setup + gỡ sạch | all |
+| T-101 | #112 | 7 | Client | Khởi chạy và giám sát tray trong phiên console Windows để bảo đảm NT1 | all |
 | T-061 | — | 7 | Server | Pen-test nội bộ S1–S12, backup, đo độ trễ (`latency_probe.py`) | all |
 | T-062 | — | 7 | UI | Chạy toàn bộ test plan, ảnh VI/EN 360 px, dàn dựng và quay video demo D1–D5 | all |
 | T-063 | F1.7 | 7 | Server+UI | (Có thì tốt) Thưởng giờ theo nhiệm vụ | T-044 |

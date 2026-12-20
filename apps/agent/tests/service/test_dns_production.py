@@ -44,7 +44,7 @@ def test_production_dns_module_order(platform: str, configure_builder: None) -> 
             "dns_guard",
             "dns_config",
         ]
-        expected.append("tray_bridge")
+        expected.extend(("tray_bridge", "tray_supervisor"))
         assert guard_of(agent)._listen == (("127.0.0.1", 53), ("::1", 53))
     assert [module.name for module in agent.modules] == expected
 
