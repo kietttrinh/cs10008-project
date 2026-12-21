@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:  # only for the type checker; avoids an import cycle at run time
     from ogk_core.domain.policy import Policy
+    from ogk_core.protocol.ipc import RequestReason
     from ogk_core.protocol.messages import SignedEnvelope
 
 # ---------------------------------------------------------------- policy
@@ -114,11 +115,45 @@ class ChildRequested:
 
     Only a request: nothing is granted until a signed command from a parent arrives.
     `subject` is an app name or a domain, and may be empty for a request about time.
+    `reason` is the coded reason of a `more_time` request. `session_id` is the Windows session
+    of the tray connection that sent it, taken from the OS and never from the tray (T-100).
     """
 
     kind: Literal["more_time", "wrong_block"]
     subject: str
     minutes: int
+    reason: RequestReason | None = None
+    session_id: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RequestAnswered:
+    """The service tells the tray what became of a child's request (module to tray bridge).
+
+    The fields mirror `ipc.RequestUpdate`; the bridge turns this into that message. Only codes
+    travel here: `reason_code` is a short machine code such as `unsent` or `rate_limited`,
+    never a sentence. `session_id` is the tray session that should receive it (T-100).
+    """
+
+    request_id: str
+    status: Literal["pending", "approved", "rejected"]
+    kind: Literal["more_time", "wrong_block"] | None = None
+    subject: str = ""
+    minutes: int | None = None
+    reason_code: str = ""
+    session_id: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RequestOffered:
+    """The tray bridge really queued a `RequestAnswered` for the tray of `session_id` (tray bridge to service).
+
+    Only this proves a decision reached a tray; publishing the answer alone does not (the bridge
+    drops it when no tray is connected or the session is another one). T-100.
+    """
+
+    request_id: str
+    session_id: int
 
 
 @dataclass(frozen=True, slots=True)

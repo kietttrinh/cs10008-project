@@ -9,25 +9,33 @@ Owner: SV-Client · Task: T-081
 from collections.abc import Sequence
 from ipaddress import ip_address
 
-from ogk_agent.platform.ports import DohEndpoint, DohStatus
+from ogk_agent.platform.ports import DohEndpoint, DohStatus, DotRuleStatus
+from ogk_agent.platform.windows.address_ranges import validate_exempt_address
 
 
 class FakeDohBlocker:
     """Remember the endpoints written by this blocker."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, program_count: int = 0) -> None:
+        # How many listed programs the real blocker would find; each gets its own TCP 853 rule in strict mode.
+        self._program_count = program_count
         self.endpoints: list[DohEndpoint] = []
+        self.dot_server: str | None = None
         self.calls: list[tuple[object, ...]] = []
         self._browser_policies: tuple[str, ...] = ()
         self._applied = False
 
-    def apply(self, endpoints: Sequence[DohEndpoint], *, allow_proxy: bool = False) -> None:
+    def apply(
+        self, endpoints: Sequence[DohEndpoint], *, allow_proxy: bool = False, dot_server: str | None = None
+    ) -> None:
         """Model the browser policies without inspecting the host's registry.
 
         Owner: SV-Client · Task: T-081
         """
         self.calls.append(("apply", tuple(endpoints)))
         self.endpoints = list(endpoints)
+        target = validate_exempt_address(dot_server) if dot_server is not None else None
+        self.dot_server = str(target) if target is not None and not isinstance(target, str) else None
         self._applied = True
         self._browser_policies = (
             *(
@@ -50,13 +58,14 @@ class FakeDohBlocker:
     def restore(self) -> None:
         self.calls.append(("restore",))
         self.endpoints.clear()
+        self.dot_server = None
         self._applied = False
         self._browser_policies = ()
 
     def status(self) -> DohStatus:
-        """Report two rules per host and two DoT rules after apply.
+        """Report two rules per host, two DoT rules and, with an exemption, one more per listed program.
 
-        Owner: SV-Client · Task: T-081
+        Owner: SV-Client · Tasks: T-081, T-082
         """
         self.calls.append(("status",))
         hosts = {
@@ -65,5 +74,20 @@ class FakeDohBlocker:
             if any(not ip_address(address).is_loopback for address in endpoint.ips)
         }
         doh_rules = 2 * len(hosts)
-        dot_rules = 2 if self._applied else 0
+        dot_rules = 0
+        if self._applied:
+            dot_rules = 2 + (self._program_count if self.dot_server is not None else 0)
         return DohStatus(doh_rules + dot_rules, self._browser_policies, doh_rules=doh_rules, dot_rules=dot_rules)
+
+    def dot_exemption_status(self, address: str | None) -> DotRuleStatus:
+        """Compare the wanted resolver (`None`: no exemption) with the last applied fake rule.
+
+        Owner: SV-Client · Task: T-082
+        """
+        self.calls.append(("dot_exemption_status",))
+        wanted = None if address is None else validate_exempt_address(address)
+        if isinstance(wanted, str):
+            return "mismatch"  # an ineligible address can never be what apply installed
+        if not self._applied:
+            return "missing"
+        return "ok" if self.dot_server == (None if wanted is None else str(wanted)) else "mismatch"

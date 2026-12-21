@@ -35,8 +35,16 @@ from ogk_agent.platform.ports import (
     PortOwnerProbe,
     SystemDnsConfigurator,
 )
-from ogk_agent.service.config import ConfigError, ErrorCode, load_config
-from ogk_agent.service.dns_tools import diagnose, diagnose_protections, dns_restore, doh_apply, doh_restore
+from ogk_agent.platform.windows.address_ranges import validate_exempt_address
+from ogk_agent.service.config import AgentConfig, ConfigError, ErrorCode, load_config_lenient
+from ogk_agent.service.dns_tools import (
+    diagnose,
+    diagnose_dot_exemption,
+    diagnose_protections,
+    dns_restore,
+    doh_apply,
+    doh_restore,
+)
 from ogk_agent.service.host import ServiceEntry
 from ogk_agent.service.paths import service_data_dir
 from ogk_agent.service.resources import find_doh_endpoints
@@ -155,6 +163,21 @@ def _config_code(error: ConfigError) -> str:
     return text if text in get_args(ErrorCode) else "config_error"
 
 
+def _dot_server_for_apply(config: AgentConfig, dot_error: str | None) -> str | None:
+    """Keep the full block on DoT errors and report a fixed reason code.
+
+    Owner: SV-Client · Task: T-082
+    """
+    if dot_error is not None:
+        print("dot_exemption_skipped reason=config_bad_value", file=sys.stderr)
+    elif config.dot_mode == "strict" and config.dot_server is not None:
+        target = validate_exempt_address(config.dot_server)
+        if not isinstance(target, str):
+            return str(target)
+        print(f"dot_exemption_skipped reason={target}", file=sys.stderr)
+    return None
+
+
 def _run_doh_apply(platform: str, blocker: DohBlocker | None, load_endpoints: EndpointLoader | None) -> int:
     """Load the endpoint list and proxy setting before touching the machine.
 
@@ -167,11 +190,16 @@ def _run_doh_apply(platform: str, blocker: DohBlocker | None, load_endpoints: En
             print("doh_apply_failed: no endpoints", file=sys.stderr)
             return 1
         try:
-            config = load_config(data_dir / "config.toml")
+            config, dot_error = load_config_lenient(data_dir / "config.toml")
         except ConfigError as exc:  # nothing was changed yet, so there is nothing to restore
             print(_config_code(exc), file=sys.stderr)
             return 1
-        status = doh_apply(blocker or _load_doh_blocker(platform), endpoints, allow_proxy=config.allow_proxy)
+        status = doh_apply(
+            blocker or _load_doh_blocker(platform),
+            endpoints,
+            allow_proxy=config.allow_proxy,
+            dot_server=_dot_server_for_apply(config, dot_error),
+        )
     except DohBusyError:  # another writer holds the lock and nothing was changed
         print(DOH_BUSY_CODE, file=sys.stderr)
         return 1
@@ -188,6 +216,19 @@ def _run_doh_apply(platform: str, blocker: DohBlocker | None, load_endpoints: En
         return 0
     print(f"rules={status.firewall_rules} policies={len(status.browser_policies)}")
     return 0
+
+
+def _run_diagnose(platform: str, probe: PortOwnerProbe | None, blocker: DohBlocker) -> None:
+    """Show the exemption status even if the older diagnostics fail.
+
+    Owner: SV-Client · Task: T-082
+    """
+    try:
+        print(*diagnose(probe or _load_port_probe(platform)), sep="\n")
+        print(*diagnose_protections(blocker), sep="\n")
+    finally:
+        config_path = service_data_dir(platform=platform) / "config.toml"
+        print(diagnose_dot_exemption(blocker, config_path))
 
 
 def _run_dns_command(
@@ -215,8 +256,7 @@ def _run_dns_command(
             restored = doh_restore(doh_blocker or _load_doh_blocker(platform))
             print(f"restored={'unknown' if restored is None else restored}")
         else:
-            print(*diagnose(port_probe or _load_port_probe(platform)), sep="\n")
-            print(*diagnose_protections(doh_blocker or _load_doh_blocker(platform)), sep="\n")
+            _run_diagnose(platform, port_probe, doh_blocker or _load_doh_blocker(platform))
     except DohBusyError:
         print(DOH_BUSY_CODE, file=sys.stderr)
         return 1

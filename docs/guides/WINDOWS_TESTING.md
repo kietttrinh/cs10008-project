@@ -211,7 +211,7 @@ Run it on the VM and paste the results before the PR leaves Draft. The scoring r
 Goal: show on a real Windows machine that the agent's upstream queries leave inside TLS on TCP 853, that `strict` never falls back to port 53, and that the settings cannot be changed by a Standard account. Background and limits: `docs/specs/T-064.md` and `docs/en/03_NETWORK_ANALYSIS.md` §5.7.1. Use the disposable test VM and **elevated** PowerShell windows (Run as administrator) unless a step says otherwise.
 
 Prerequisites:
-- **The lab resolver runs on its own address, on an isolated network.** Run it on a second VM (or on the host through a host-only adapter) that has its own adapter address, reachable from the agent VM. A second VM with its own reachable adapter address is fine; another loopback address on the agent VM is NOT, because loopback traffic never appears on the adapter capture that steps 3 and 4 read. Both machines sit on a virtual network with **no route to the Internet** (host-only or internal switch, no NAT, no bridge), and the VM adapter's resolver list contains lab-owned addresses only, so no lookup that Windows makes in the background can reach a real third party. For steps 2 to 4 the lab address must **not** be in either DoH list: `doh-apply` reads `%ProgramData%\OGK\doh_endpoints.csv` first and then `data/doh_endpoints.csv`, and the T-052 rules block 443 and 853 to the listed addresses for every program; step 5 lists it on purpose. The address must be one of the resolvers of the VM's adapter. On the resolver machine open inbound **TCP 853** and **UDP 53** in its firewall. A third-party firewall that drops 853 makes the lab `INCONCLUSIVE`, not a pass.
+- **The lab resolver runs on its own address, on an isolated network.** Run it on a second VM (or on the host through a host-only adapter) that has its own adapter address, reachable from the agent VM. A second VM with its own reachable adapter address is fine; another loopback address on the agent VM is NOT, because loopback traffic never appears on the adapter capture that steps 3 and 4 read. Both machines sit on a virtual network with **no route to the Internet** (host-only or internal switch, no NAT, no bridge), and the VM adapter's resolver list contains lab-owned addresses only, so no lookup that Windows makes in the background can reach a real third party. Run steps 2 to 4 before applying hardening so the capture tests the transport on its own. The address must be one of the resolvers of the VM's adapter. On the resolver machine open inbound **TCP 853** and **UDP 53** in its firewall. A third-party firewall that drops 853 makes the lab `INCONCLUSIVE`, not a pass.
 - **Only one VM? Run the lab resolver on the host that is on the same private network as the VM** (for example the laptop on the same Tailscale network). Use the host's own address on that network as `<ip>`, and read the captures of steps 3 and 4 on the VM adapter that carries that network (in Wireshark: the Tailscale interface, which shows the inner packets, so the DoT handshake and its encrypted records are visible). The host has no isolated switch, so the isolation rule above is only met through the adapter's resolver list: the VM adapter's list must contain the lab address and nothing else, and the lab resolver answers only `.test`, `.example` and `.invalid`. On macOS an ordinary user can bind TCP 853 and UDP 53 on the wildcard address, so start it with `--listen 0.0.0.0 --allow-wildcard` (it then answers on every interface of the host: run it only for the lab and stop it afterwards). On a host with a firewall, allow inbound TCP 853 and UDP 53 for the lab only. This variant was checked on macOS for the resolver alone (pinned DoT with the right key answers, a wrong key is refused before any DNS byte); the capture on the VM side has not been run yet.
 - The resolver machine has the repository and `uv sync --all-packages --python 3.12` (the tool needs `cryptography` and `dnslib`).
 - Wireshark on the VM, with the capture started **before** the first query of each step (a connection that is already open is not captured from its handshake).
@@ -282,18 +282,9 @@ Prerequisites:
 
 4. **Stop only the TLS listener.** On the resolver machine stop the tool and start it again with `--no-dot` (UDP/53 keeps running; add `--cert-file`/`--key-file` earlier if the pin must stay the same). With `strict`, resolve `two.lab.test`: expected `SERVFAIL` (`DNS server failure`), and **no** UDP/53 or TCP/53 packet from the VM. Then set `dot_mode = "opportunistic"` (remove `dot_server` and the pin), restart the demo and resolve `three.lab.test`: expected the clear-text answer `192.0.2.12` (the resolver prints `QUERY udp three.lab.test A`) and **exactly one** `dot_fallback` line in the agent log. A second name inside the next 10 minutes goes straight to UDP without another `dot_fallback` or a new 853 attempt.
 
-5. **A listed upstream, with both firewall policies.** Stay on the isolated network and keep the lab-owned address from step 2 as the adapter's only resolver; no real public resolver address is used anywhere in this procedure. Make that address a "listed" one by writing a test list to `%ProgramData%\OGK\doh_endpoints.csv` (the provisioned list, which `doh-apply` reads before the checkout's `data/doh_endpoints.csv`; remove it again at the end):
-
-   ```
-   host,ip,note
-   lab-resolver.test,<lab ip>,lab-owned responder for T-064
-   ```
-
-   Step 4 left the resolver without its TLS listener: start it again without `--no-dot`, and unless it runs with the `--cert-file`/`--key-file` pair put the new `PIN` into `config.toml`. First show that DoT still works: with `strict` and the **correct** pin, step 3 gives the answer. Then apply the T-052 rules (`doh-apply`, see that section) and prove the block: `Test-NetConnection <lab ip> -Port 853` now reports `TcpTestSucceeded : False`. Expected: `strict` (with `dot_server` set to that address and the correct pin; a wrong pin would also give `SERVFAIL` and would prove nothing about the firewall) answers `SERVFAIL` for an ordinary name; the capture shows **no TCP 853 SYN** from the VM (a Windows outbound block rule fails the connection locally, before a packet leaves); `opportunistic` falls back to clear text and logs `dot_fallback`. On this build `doh-apply` also installs T-081's port-853 rules for every destination (T-081 P1 is merged), so the block seen here comes from those rules as well as from the listed-address rule; a listed-versus-unlisted comparison needs the family-upstream exemption that T-081 promises, which is not built yet. Undo with `doh-restore`, delete the test list, then `dns-restore`.
+5. **A listed upstream with firewall hardening.** Follow the T-082 VM procedure below with the lab resolver included in the provisioned DoH list. This checks that the same address can be exempt on TCP 853 while its port 443 rules remain in force.
 
 6. **Standard account.** Sign in as a Standard (non-administrator) account and try to edit or replace `C:\ProgramData\OGK\config.toml` (the installed path that the T-053 ACL protects, not the demo copy under `%LOCALAPPDATA%`): expected access denied, so a child cannot switch DoT off or swap the pin. If the file or the ACL is not there yet on this build, record that as the result instead of a pass.
-
-T-081 note: T-081's hardening adds `OGK block DoT TCP 853` and `OGK block DoT UDP 853` for **all programs** and every non-loopback destination, with no exemption today (port 53 is blocked per listed program only: browsers, nslookup, curl, PowerShell). `python.exe` is not exempt by any rule. T-081's spec promises an exemption for the optional family DoT upstream, but it is not implemented yet, so DoT to `dot_server` works only once a follow-up change to T-081's rules adds it (planned: `strict` only, TCP 853 only); until then the hardening makes `strict` answer `SERVFAIL` for ordinary names and `opportunistic` always fall back. Run this lab **before** applying that hardening and record that in the result.
 
 **Automated check of step 3 (`lab_check.py l2dot`).** Save the step 3 capture (Wireshark: File → Save As) as `$env:TEMP\ogk-labs\l2dot.pcapng`. Stop the resolver with Ctrl+C so that `Tee-Object` closes `resolver.log`, and copy the file to the VM as `$env:TEMP\ogk-labs\resolver.log` (outside the repository) **before** step 4 starts the resolver again and overwrites it. Then run:
 
@@ -309,11 +300,53 @@ Revert after the lab (on the agent VM, elevated):
 
 ```powershell
 Set-DnsClientServerAddress -InterfaceAlias "<adapter name>" -ResetServerAddresses
-Remove-Item "$env:ProgramData\OGK\doh_endpoints.csv" -ErrorAction SilentlyContinue   # the test list of step 5
 .\.venv\Scripts\python.exe -I -m ogk_agent.service dns-restore
 ```
 
-Also run `doh-restore` if step 5 is not finished, and stop the lab resolver. Never run this lab on the child's PC or on any family PC: it changes the machine's DNS settings and firewall rules.
+If you ran step 5, follow the T-082 revert steps, then stop the lab resolver. Never run this lab on the child's PC or on any family PC: it changes the machine's DNS settings and firewall rules.
+
+### T-082 Strict DoT firewall exemption
+
+Use the installed service on a disposable VM and the isolated resolver lab from T-064. Run the procedure once with IPv4 and once with IPv6. For each run, use two lab-owned addresses, A and B, with a live TLS listener on TCP 853 at each address. Set A as the VM adapter's upstream before starting the service. Use fresh `.test` names and start a capture before each set of probes. For the upgrade check, begin with T-052's per-endpoint hardening on a separate VM snapshot and confirm that re-applying below removes its old per-endpoint 853 rules.
+
+1. Back up the installed configuration and provisioned DoH list. In `%ProgramData%\OGK\config.toml`, keep the base settings and set the following values. Use a global or private unicast literal for A, for example an RFC 1918 address or the Tailscale IPv6 ULA (`fd7a:115c:a1e0::/48`). Link-local addresses and the carrier-grade NAT range `100.64.0.0/10` (which includes the IPv4 addresses Tailscale hands out) are ineligible: the agent refuses them and keeps the full 853 block. If the lab network only offers `100.x` addresses, use its IPv6 address for A.
+
+   ```toml
+   dot_mode = "strict"
+   dot_server = "<A>"
+   dot_pin_sha256 = ["<SPKI SHA-256 hex for A>"]
+   ```
+
+   Optionally add A to the provisioned `doh_endpoints.csv` with a lab-only hostname to verify the 443 rules coexist with the exemption. Keep local configuration values out of the test report.
+
+2. Before applying hardening, run the listed-program probes from step 4 as a Standard account. Confirm the TCP handshake reaches A for both tools and reaches B for the connectivity probe. A TCP handshake is the positive control. The DoT listener can reject plain DNS from nslookup or an HTTP request from curl after the handshake. Use a lab listener and a datagram capture to show that a UDP 853 probe can reach each address before measuring a block.
+
+3. As Administrator, run the commands below from the checkout. Read back the rules with `Get-NetFirewallAddressFilter`. The global TCP filter should cover the previous non-loopback ranges with A removed. The UDP filter should still cover A and B. Each installed port-53 executable path should have a corresponding TCP 853 block with A as its single remote address. If A is listed for DoH, its TCP and UDP 443 rules should still be present.
+
+   ```powershell
+   .\.venv\Scripts\python.exe -I -m ogk_agent.service doh-apply
+   Get-NetFirewallRule -PolicyStore ActiveStore -Enabled True -DisplayName 'OGK block DoT *853' |
+     ForEach-Object {
+       $_.DisplayName
+       $_ | Get-NetFirewallAddressFilter | Select-Object -ExpandProperty RemoteAddress
+     }
+   .\.venv\Scripts\python.exe -I -m ogk_agent.service diagnose
+   ```
+
+   Expect `dot_exemption=ok`. As Administrator, restart the installed service to start a fresh TLS session. From the Standard account, query a fresh lab name with `Resolve-DnsName <name> -Server 127.0.0.1 -Type A -DnsOnly`. Require a successful answer, a TCP 853 TLS handshake to A, and the matching DoT query at the resolver. Confirm the capture has no upstream port 53 traffic for that query.
+
+4. Still as a Standard account, test the system copies of nslookup and curl against A. Use brackets around an IPv6 literal in the curl URL. Require no SYN to A from either tool and a failed connection. Check that TCP 853 to B and UDP 853 to A and B are blocked too. Compare with the positive controls from step 2.
+
+   ```powershell
+   @('set vc', 'set port=853', '<fresh-name.lab.test>', 'exit') |
+     & "$env:SystemRoot\System32\nslookup.exe" - <A>
+   & "$env:SystemRoot\System32\curl.exe" --verbose --connect-timeout 3 'https://<A>:853/'
+   Test-NetConnection <B> -Port 853
+   ```
+
+5. As Administrator, change `dot_mode` to `off`, remove `dot_server` and `dot_pin_sha256`, and re-run elevated `doh-apply`, then run `diagnose`. Expect `dot_exemption=not_strict` (a leftover exemption would show `dot_exemption=mismatch`) and confirm a fresh TCP probe to A is blocked. After changing `dot_mode` or `dot_server`, always re-run elevated `doh-apply`. A move to a network that reuses the same private address leaves the old exemption in place until re-apply. Unlisted executables can reach A while the exemption is active.
+
+6. Revert on the VM as Administrator. Run `doh-restore`, restore the configuration and DoH list backups, and re-apply only if the VM originally had OGK hardening. Restart the service with its original settings, restore the adapter DNS configuration, and stop the lab resolver. Keep address-filter output on the VM.
 
 ### T-010 policy core
 
