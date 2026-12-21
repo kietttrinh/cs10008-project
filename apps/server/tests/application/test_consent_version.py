@@ -21,7 +21,8 @@ PRIVACY_SHA256 = {
     "2026-12-17": "a0a6e7ef1f82531edef7929e9e370e0467fee1f87266b38fdadd2588fd52d124",  # pragma: allowlist secret
     "2026-12-18": "c7cbefd6fb8c6b435d5a94c876d4c2b9deb1e2cfcb28409969c35df1a741bb80",  # pragma: allowlist secret
     "2026-12-19": "9f968bc781bc435fdaf050ba12d93eb3a30b6cfd373465d344ebf7b72a95b6a7",  # pragma: allowlist secret
-    "2026-12-22": "ea00b41c972c6770fcd043ad93f8900b5df9936fcb1589e9ab279d7e6243c5d6",  # pragma: allowlist secret
+    "2026-12-20": "2df8721cf6a2168327a833ca41e9788003c0045370aeb92a14af33338b58acb4",  # pragma: allowlist secret
+    "2026-12-22": "b64feb3655ab0e26129ac6306e6c4e852b8c47e7c81c2d32b90474f427d27b5f",  # pragma: allowlist secret
 }
 
 

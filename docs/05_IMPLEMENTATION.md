@@ -621,17 +621,13 @@ Service gửi cho tray các thông điệp `StatusUpdate`, `Warn(minutes)`, `Sho
 
 ### 4.11 Khởi chạy và giám sát tray (NT1)
 
-```python
-class TrayLauncher(Module):
-    async def ensure_tray(self, session_id: int) -> None:
-        for attempt in range(3):
-            if await self.ipc.wait_hello(session_id, timeout=10):
-                self.state.tray_ok = True
-                return
-            self.platform.launch_in_session(session_id, TRAY_EXE)  # WTSQueryUserToken + CreateProcessAsUser
-        self.state.tray_ok = False
-        await self.bus.publish(EnforcementSuspended(reason="tray_unavailable"))  # NT1: không UI → không cưỡng chế
-```
+Dịch vụ LocalSystem khởi chạy `ogk-tray.exe` đã cài đặt trong phiên console vật lý. Khi dịch vụ khởi động, phiên phải đang hoạt động và đã có người dùng đăng nhập. Sự kiện đăng nhập hoặc kết nối vào console cũng có thể bắt đầu giám sát. Việc tạo tiến trình Windows chạy trên luồng riêng. Bộ khởi chạy kiểm tra token chính của người dùng thuộc đúng phiên, chưa nâng quyền và có mức toàn vẹn tối đa là medium. Tray chạy trên màn hình nền hiển thị, giữ thông tin hồ sơ và ngôn ngữ của người dùng, đồng thời giới hạn đường dẫn plugin Qt vào bộ cài.
+
+Bộ cài cố định tệp tại `%ProgramW6432%\OGK\ogk-tray\ogk-tray.exe`, dùng `%ProgramFiles%` nếu thiếu `ProgramW6432`. Bộ khởi chạy kiểm tra reparse point trên từng thành phần đường dẫn gốc và trong cả thư mục tray. Nó kiểm tra chủ sở hữu và quyền ghi của tệp thực thi, bộ cài tray và các thư mục cha đến Program Files. Trong lúc tạo tiến trình, tệp thực thi được giữ mở, chặn chia sẻ quyền ghi hoặc xóa, và đường dẫn cuối được kiểm tra qua handle. Sau khi khởi chạy, ACL của thư mục cài đặt bảo vệ bộ tệp. Phải dừng dịch vụ trước khi nâng cấp. Named pipe kiểm tra đường dẫn tệp thực thi của tiến trình kết nối qua handle trước khi đọc khung dữ liệu, đồng thời vẫn yêu cầu đúng phiên console.
+
+`TraySupervisor` phụ trách khởi chạy trong cả hai chế độ khóa. Nó chờ tối đa 10 giây để tiến trình được chọn gửi `Hello`. Nếu token hoặc môi trường chưa sẵn sàng, nó thử lại sau các khoảng chờ 1, 2 và 4 giây. Lỗi khởi chạy được tính ngay, còn tiến trình thoát sớm được thử lại sau 2 giây. Nếu tray ngừng phản hồi hoặc quá hạn gửi lời chào, bộ giám sát kiểm tra lại tệp thực thi qua handle trước khi kết thúc tiến trình và khởi chạy bản thay thế. Sau ba lần thất bại liên tiếp, nó phát `TrayUnavailable("tray_unavailable")` một lần rồi thử lại mỗi 30 giây. Lời chào hợp lệ hoặc sự kiện đăng nhập hay kết nối console đặt lại bộ đếm lỗi. Đăng xuất, ngắt kết nối console và dừng dịch vụ hủy các khoảng chờ. `LockCoordinator` điều khiển màn hình phủ và yêu cầu bộ giám sát khôi phục khi mất tray.
+
+Cổng thực thi mở khi nhận `Hello` hợp lệ. Khi cổng đóng, việc thực thi chính sách tạm dừng (`SUSPENDED_NO_UI`). Explorer có thể khởi động lại làm mất biểu tượng trong khi pipe vẫn hoạt động. Cần một giao thức báo trạng thái sẵn sàng riêng để đóng cổng trong tình huống này. Trước khi T-084 ánh xạ tài khoản vào hồ sơ, chính sách áp dụng cho phiên console, kể cả khi phụ huynh đang đăng nhập tại đó. Xem [danh sách kiểm thử trên Windows](guides/WINDOWS_TESTING.md#t-101-tray-launch-and-recovery).
 
 ### 4.12 Tray UI (PySide6)
 

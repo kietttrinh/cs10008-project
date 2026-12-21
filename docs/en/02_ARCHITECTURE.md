@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: d0ebc00df91e6d5893504281210aa36d6aa05149e979f8e8bfbc8109aa28b8a6 — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: 7c42df16bb95f690da5151e5d8230ee48d4a72b02e218b21864bd6bcd7b1a46a — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -123,7 +123,7 @@ ogk/
 │       └── tests/
 ├── data/
 │   ├── categories.csv              # ≥ 200 entries, 6 categories
-│   ├── test_domains.csv            # 50 + 20 domains per the appendix
+│   ├── test_domains.csv            # 60 domains: 20 education + 10 entertainment + 8 social + 7 games + 5 DoH + 10 simulated
 │   └── nt6_allowlist.json          # Permanent exemptions (signed with the release)
 ├── tools/                          # latency_probe.py, clock_tamper_test.ps1, pcap labs
 ├── docs/                           # This documentation

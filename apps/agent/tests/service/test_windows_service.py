@@ -137,6 +137,7 @@ def test_f4_6_windows_production_agent_starts_runtime_without_dev_tray(
         "dns_guard",
         "dns_config",
         "tray_bridge",
+        "tray_supervisor",
     ]
     assert agent.ctx.data_dir == tmp_path / "OGK"
     assert agent.ctx.data_dir.is_dir()

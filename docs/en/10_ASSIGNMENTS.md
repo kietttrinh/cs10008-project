@@ -1,4 +1,4 @@
-<!-- source: docs/10_ASSIGNMENTS.md sha256: e78109cf8582d50856dbc00b46273cfff809cbc40b33d8ba542f9c478d421e1d — update this file whenever the source changes -->
+<!-- source: docs/10_ASSIGNMENTS.md sha256: a41b6f01ca1cebed9c3de0c4184e845565580a6519d986910ab114e372444ce2 — update this file whenever the source changes -->
 # 10 — Assignments: Client · Server · UI
 
 | Role | Responsible for | Runs on | Main assignment requirements |
@@ -85,7 +85,7 @@ apps/server/ogk_server/web/ Parent dashboard
 apps/server/tests/web/
 
 data/categories.csv         ≥ 200 classification entries (Client approves)
-data/test_domains.csv       70 test domains (Client approves)
+data/test_domains.csv       60 test domains (Client approves)
 ```
 
 ### Boundaries: both sides work on them, both approve
@@ -131,7 +131,7 @@ GitHub automatically requests the right reviewers from `.github/CODEOWNERS`; the
 2. **Tray:** icon always visible, tooltip "X minutes left", menu; toasts at 10/5/1 minutes; 60 s grace-period window; block-reason window (what, why, who set it, what you can do); "What I used today"; "What my parents changed"; asking for time and reporting wrong blocks; switching language at runtime.
 3. **Tray side of the IPC:** `bridge.py`; measure idle time, report the open exe name, call `LockWorkStation` when the service asks.
 4. **Dashboard:** login, add children/devices, quota form, **7×48 schedule grid**, app/domain lists, Lock now/Add 15 minutes buttons, request approval, charts, audit, data deletion, VI/EN button. Prioritize 360 px screens.
-5. **Data:** `categories.csv` (≥ 200 entries), `test_domains.csv` (70 domains, no real adult domains).
+5. **Data:** `categories.csv` (≥ 200 entries), `test_domains.csv` (60 domains, no real adult domains).
 6. **QA and demo:** UX + accessibility checklist, VI/EN screenshots, running the test plan, staging D1–D5, recording backup videos.
 7. **Report:** `06_TEST_PLAN`, `08_I18N`, `PRIVACY.md`; `03` §3.4b content negotiation.
 
