@@ -6,7 +6,7 @@ Owner: SV-UI · Task: T-077
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime, tzinfo
+from datetime import datetime, tzinfo
 from typing import TypeGuard
 
 from ogk_core.i18n.translator import Translator
@@ -117,7 +117,7 @@ class ChangesPresenter:
         try:
             return ts.astimezone(self._display_tz)
         except (OverflowError, OSError, ValueError):
-            return ts.astimezone(UTC)
+            return ts
 
     def _category_label(self, raw: object) -> str | None:
         if not isinstance(raw, str) or not raw:
@@ -234,12 +234,15 @@ class ChangesPresenter:
 
     def _build_groups(self, items_and_rows: list[tuple[ipc.AuditItemView, ChangeRow]]) -> tuple[ChangeGroup, ...]:
         runs: list[tuple[str, str, list[ChangeRow]]] = []
-        for idx, (item, row) in enumerate(items_and_rows):
+        seen_counts: dict[str, int] = {}
+        for item, row in items_and_rows:
             batch_id = f"{item.ts.isoformat()}|{item.actor_display}"
             if runs and runs[-1][0] == batch_id:
                 runs[-1][2].append(row)
             else:
-                runs.append((batch_id, f"{batch_id}#{idx}", [row]))
+                occ = seen_counts.get(batch_id, 0)
+                seen_counts[batch_id] = occ + 1
+                runs.append((batch_id, f"{batch_id}#{occ}", [row]))
 
         groups: list[ChangeGroup] = []
         for _batch_id, key, group_rows in runs:

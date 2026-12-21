@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import (
     QFrame,
@@ -279,7 +279,7 @@ class ChangesView(QWidget):
             )
             self.row_widgets.append(card)
             self._rows_layout.insertWidget(idx, card)
-        self.scroll.verticalScrollBar().setValue(scroll_pos)
+        QTimer.singleShot(0, lambda pos=scroll_pos: self.scroll.verticalScrollBar().setValue(pos))
 
 
 ChangesWindow = ChangesView

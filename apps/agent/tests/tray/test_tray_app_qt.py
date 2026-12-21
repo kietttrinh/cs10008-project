@@ -532,9 +532,48 @@ def test_nt5_changes_tab_switches_inline_inside_popup_and_retranslates(qapp, tmp
     assert any("60 → 90 min" in text for text in en_details)
     assert "System · 2026-04-15 18:00" in cv.row_widgets[1].meta_label.text()
 
+    # Prepending a new change at the top must keep the previously expanded card open
+    app.handle(
+        ipc.PolicyChanges(
+            items=[
+                ipc.AuditItemView(
+                    ts=datetime(2026, 4, 15, 13, 0, tzinfo=UTC),
+                    actor_display="Bố",
+                    action_code="command.add_minutes",
+                    target="",
+                    params={"minutes": 10},
+                ),
+                ipc.AuditItemView(
+                    ts=datetime(2026, 4, 15, 12, 30, tzinfo=UTC),
+                    actor_display="Mẹ",
+                    action_code="policy.quota_updated",
+                    target="",
+                    params={"day_type": "weekday", "from_min": 60, "to_min": 90},
+                ),
+                ipc.AuditItemView(
+                    ts=datetime(2026, 4, 15, 12, 30, tzinfo=UTC),
+                    actor_display="Mẹ",
+                    action_code="policy.domain_blocked",
+                    target="example-game.test",
+                    params={},
+                ),
+                ipc.AuditItemView(
+                    ts=datetime(2026, 4, 15, 11, 0, tzinfo=UTC),
+                    actor_display="",
+                    action_code="policy.first_applied",
+                    target="",
+                    params={},
+                ),
+            ]
+        )
+    )
+    assert len(cv.row_widgets) == 3
+    assert cv.row_widgets[0].detail_panel.isHidden()  # newly prepended card starts collapsed
+    assert not cv.row_widgets[1].detail_panel.isHidden()  # shifted card stays expanded!
+
     # Click again to collapse
-    cv.row_widgets[0].toggle_btn.click()
-    assert cv.row_widgets[0].detail_panel.isHidden()
+    cv.row_widgets[1].toggle_btn.click()
+    assert cv.row_widgets[1].detail_panel.isHidden()
 
     cv.back_btn.click()
     assert app.popup.isVisible()

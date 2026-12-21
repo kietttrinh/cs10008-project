@@ -206,7 +206,7 @@ def test_f6_2_changes_presenter_retranslates_live() -> None:
 
 def test_nt5_changes_presenter_loading_vs_empty_and_bad_timestamp() -> None:
     tr = Translator(locale="en")
-    presenter = ChangesPresenter(tr)
+    presenter = ChangesPresenter(tr, display_tz=UTC)
     before = presenter.snapshot()
     assert not before.has_items
     assert before.empty_text == "Loading…"
@@ -215,21 +215,29 @@ def test_nt5_changes_presenter_loading_vs_empty_and_bad_timestamp() -> None:
     assert not after_empty.has_items
     assert after_empty.empty_text == "No rule changes recorded yet."
 
-    # Extreme year 1 / 9999 must not raise OverflowError/OSError on astimezone()
+    # Extreme year 1 (+05:00) and year 9999 (-05:00) overflow even UTC conversion; must format original ts safely
     extreme = presenter.update(
         ipc.PolicyChanges(
             items=[
                 ipc.AuditItemView(
-                    ts=datetime(1, 1, 1, 0, 0, tzinfo=UTC),
+                    ts=datetime(1, 1, 1, 0, 0, tzinfo=timezone(timedelta(hours=5))),
                     actor_display="Mom",
                     action_code="command.lock",
                     target="",
                     params={"actor_assumed": True},
-                )
+                ),
+                ipc.AuditItemView(
+                    ts=datetime(9999, 12, 31, 23, 59, tzinfo=timezone(timedelta(hours=-5))),
+                    actor_display="Dad",
+                    action_code="command.unlock",
+                    target="",
+                    params={},
+                ),
             ]
         )
     )
     assert extreme.rows[0].time_text == "0001-01-01 00:00"
+    assert extreme.rows[1].time_text == "9999-12-31 23:59"
     assert any("assumed" in line.lower() for line in extreme.rows[0].detail_lines)
     assert not tr.missing
 
