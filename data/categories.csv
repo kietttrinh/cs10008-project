@@ -121,8 +121,8 @@ reddit.com,social,block
 pinterest.com,social,block
 tumblr.com,social,block
 linkedin.com,social,block
-zalo.me,social,limit
-chat.zalo.me,social,limit
+zalo.me,social,allow
+chat.zalo.me,social,allow
 telegram.org,social,block
 web.telegram.org,social,block
 discord.com,social,block
@@ -131,7 +131,7 @@ web.whatsapp.com,social,block
 line.me,social,block
 viber.com,social,block
 discord.exe,social,block
-zalo.exe,social,limit
+zalo.exe,social,allow
 telegram.exe,social,block
 example-game.test,games,limit
 roblox.com,games,limit

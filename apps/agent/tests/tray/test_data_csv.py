@@ -14,6 +14,7 @@ VALID_CATEGORIES = frozenset({"education", "entertainment", "social", "games", "
 VALID_PRESETS = frozenset({"allow", "limit", "block"})
 SAFE_TEST_SUFFIXES = (".example", ".test")
 SEARCH_ENGINE_HOSTS = ("google.com", "google.com.vn", "bing.com", "duckduckgo.com")
+ZALO_ENTRIES = ("zalo.me", "chat.zalo.me", "zalo.exe")
 
 
 def _read_csv_rows(path: Path) -> tuple[list[str], list[dict[str, str]]]:
@@ -24,7 +25,11 @@ def _read_csv_rows(path: Path) -> tuple[list[str], list[dict[str, str]]]:
     ]
     reader = csv.DictReader(lines)
     assert reader.fieldnames is not None
-    return list(reader.fieldnames), list(reader)
+    rows = list(reader)
+    for idx, row in enumerate(rows, start=2):
+        assert None not in row, f"Extra columns at row {idx}"
+        assert all(val is not None for val in row.values()), f"Missing columns at row {idx}"
+    return list(reader.fieldnames), rows
 
 
 def _is_safe_simulated(value: str) -> bool:
@@ -61,6 +66,9 @@ def test_f2_4_categories_csv_schema_and_count() -> None:
 
     for host in SEARCH_ENGINE_HOSTS:
         assert by_key[host][1] == "allow", f"Search engine {host!r} must be allow so SafeSearch can apply"
+
+    for entry in ZALO_ENTRIES:
+        assert by_key[entry][1] == "allow", f"Zalo entry {entry!r} must be allow (exception over social block)"
 
 
 def test_f2_4_no_real_adult_domains() -> None:
