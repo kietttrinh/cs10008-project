@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 
 import httpx
 from ogk_core.protocol.messages import TokenPair
@@ -17,6 +18,7 @@ from ogk_agent.service.sync_tls import PinMismatch
 from ogk_agent.store.tokens import AccessToken, RefreshUncertain, TokenStore, Unauthorized
 
 _TOKEN_RESPONSE_LIMIT = 16 * 1024
+_BATCH_REPLY_BYTES = 64 * 1024
 _RESPONSE_TIMEOUT = 30
 
 
@@ -25,6 +27,18 @@ class InvalidResponse(Exception):
 
     Owner: SV-Client · Task: T-014
     """
+
+
+@dataclass(frozen=True, slots=True)
+class EventsAnswer:
+    """Keep the HTTP status, bounded body and retry hint for a batch.
+
+    Owner: SV-Client · Task: T-102
+    """
+
+    status: int
+    body: bytes
+    retry_after: str | None
 
 
 class SyncApi:
@@ -55,12 +69,48 @@ class SyncApi:
         headers: Mapping[str, str] | None = None,
     ) -> tuple[int, bytes]:
         """Send one authenticated request, with at most one retry after a 401."""
+        result = await self._request(method, path, limit=limit, content=content, headers=headers)
+        return result.status, result.body
+
+    async def post_events(
+        self, content: bytes, *, gzip: bool, before_post: Callable[[], None] | None = None
+    ) -> EventsAnswer:
+        """Send an event batch and let the sync client handle its 4xx responses.
+
+        Call `before_post` before each attempt so a 401 retry also counts toward the round limit.
+
+        Owner: SV-Client · Task: T-102
+        """
+        headers = {"Content-Encoding": "gzip"} if gzip else None
+        return await self._request(
+            "POST",
+            "/events:batch",
+            limit=_BATCH_REPLY_BYTES,
+            content=content,
+            headers=headers,
+            events=True,
+            before_send=before_post,
+        )
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        limit: int,
+        content: bytes | None,
+        headers: Mapping[str, str] | None,
+        events: bool = False,
+        before_send: Callable[[], None] | None = None,
+    ) -> EventsAnswer:
         access = await self.access()
         fields = httpx.Headers(headers)
         for attempt in range(2):
+            if before_send is not None:
+                before_send()
             fields["Authorization"] = f"Bearer {access.value}"
-            result = await self._send(method, path, limit=limit, content=content, headers=fields)
-            if result[0] != 401:
+            result = await self._send(method, path, limit=limit, content=content, headers=fields, events=events)
+            if result.status != 401:
                 return result
             if attempt == 0:
                 access = await self.access(rejected=access)
@@ -69,12 +119,12 @@ class SyncApi:
     async def _refresh(self, secret: str) -> TokenPair:
         content = json.dumps({"refresh_token": secret}).encode("utf-8")
         try:
-            status, body = await self._send("POST", "/token/refresh", limit=_TOKEN_RESPONSE_LIMIT, content=content)
-            if status == 401:
+            result = await self._send("POST", "/token/refresh", limit=_TOKEN_RESPONSE_LIMIT, content=content)
+            if result.status == 401:
                 raise Unauthorized("sync_unauthorized")
-            if status != 200:
+            if result.status != 200:
                 raise InvalidResponse("refresh_status")
-            return TokenPair.model_validate_json(body)
+            return TokenPair.model_validate_json(result.body)
         except httpx.HTTPStatusError as exc:
             # 4xx (other than 401) and 503 mean the server did not rotate the token, so retry is safe.
             if _is_retryable_refresh_status(exc.response.status_code):
@@ -93,7 +143,8 @@ class SyncApi:
         limit: int,
         content: bytes | None = None,
         headers: httpx.Headers | None = None,
-    ) -> tuple[int, bytes]:
+        events: bool = False,
+    ) -> EventsAnswer:
         fields = httpx.Headers(headers)
         fields["Accept-Encoding"] = "identity"
         if content is not None:
@@ -106,10 +157,18 @@ class SyncApi:
         async with asyncio.timeout(_RESPONSE_TIMEOUT):
             response = await self._client.send(request, stream=True, follow_redirects=False, auth=None)
             try:
-                if response.status_code in {304, 401}:
-                    return response.status_code, b""
-                response.raise_for_status()
-                return response.status_code, await _read_bounded(response, limit)
+                status = response.status_code
+                if status == 401 or (status == 304 and not events):
+                    return EventsAnswer(status, b"", None)
+                if events and 200 < status < 400:
+                    raise InvalidResponse("events_status")
+                if not (events and 400 <= status < 500):
+                    response.raise_for_status()
+                if status in {413, 429}:
+                    # Only the status and Retry-After matter. A proxy's HTML page can be larger than the reply
+                    # limit; reading it would turn "split the batch" or "wait" into a false "offline".
+                    return EventsAnswer(status, b"", response.headers.get("Retry-After"))
+                return EventsAnswer(status, await _read_bounded(response, limit), response.headers.get("Retry-After"))
             finally:
                 await response.aclose()
 

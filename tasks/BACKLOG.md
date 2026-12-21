@@ -40,6 +40,7 @@
 | T-034 | F2.3,F2.4 | 4 | UI | `data/categories.csv` (≥ 200 mục) + `data/test_domains.csv` (60 dòng: 20 giáo dục + 10 giải trí + 8 MXH + 7 game + 5 DoH + 10 mô phỏng) — Client duyệt | — |
 | T-035 | F2.2,NT4 | 4 | UI | Cửa sổ lý do chặn (tray) + trang quản lý danh sách app/miền (dashboard) | T-016, T-032 |
 | T-040 | F3.1 | 5 | Server | `POST /events:batch` idempotent, gzip, ghi đè device/child theo token | T-012 |
+| T-102 | F3.1,F4.6,NT2 | 7 | Client | Handle event receipts and upload errors, cap requests per heartbeat round, and send gzip batches with plain JSON fallback (spec `docs/specs/T-102.md`) | T-014 |
 | T-041 | F3.2 | 5 | Server | Rollup worker + use case báo cáo ngày/tuần, top 10 → view model | T-040 |
 | T-042 | F3.3,NT5 | 5 | UI | Tray "Hôm nay em đã dùng gì" (từ `TodayReport`) | T-016 |
 | T-043 | F3.2 | 5 | UI | Dashboard: biểu đồ Chart.js, top 10, số lần chặn, danh sách yêu cầu | T-041 |
