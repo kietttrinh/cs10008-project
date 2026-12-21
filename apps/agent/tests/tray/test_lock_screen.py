@@ -7,7 +7,12 @@ from ogk_core.protocol import ipc
 from tray.desktop import FakeDesktopMonitor
 from tray.live import LiveTrayController
 from tray.presenter import TrayPresenter
-from tray.windows.lock_presenter import EMERGENCY_NUMBERS, LockScreenPresenter, load_nt6_help_domains
+from tray.windows.lock_presenter import (
+    EMERGENCY_NUMBERS,
+    LockScreenPresenter,
+    is_allowed_help_url,
+    load_nt6_help_domains,
+)
 
 
 class _FakeBridge:
@@ -100,11 +105,43 @@ def test_nt6_lock_presenter_always_shows_emergency_and_nt6() -> None:
     assert "111.gov.vn" in domains
     for loc in ("vi", "en"):
         tr = Translator(locale=loc)
-        snap = LockScreenPresenter(tr).snapshot()
+        p = LockScreenPresenter(tr)
+        snap = p.snapshot()
         for num in EMERGENCY_NUMBERS:
             assert num in snap.emergency_body, (loc, num)
         assert "111.gov.vn" in snap.help_domains
+
+        # Parent can add a school site, but can never remove mandatory NT6 domains
+        updated = p.set_extra_help_domains(["school.edu.vn", "https://bad.url/path", "111.gov.vn"])
+        assert "111.gov.vn" in updated.help_domains
+        assert "school.edu.vn" in updated.help_domains
+        assert len([d for d in updated.help_domains if d == "111.gov.vn"]) == 1
+        assert all("bad.url" not in d for d in updated.help_domains)
+
+        # Clearing extra domains still preserves all mandatory NT6 domains
+        cleared = p.set_extra_help_domains([])
+        assert "111.gov.vn" in cleared.help_domains
+        assert "school.edu.vn" not in cleared.help_domains
         assert not tr.missing
+
+
+def test_nt6_restricted_help_url_allowlist() -> None:
+    allowed = ("111.gov.vn", "school.edu.vn")
+    assert is_allowed_help_url("about:blank", allowed) is True
+    assert is_allowed_help_url("https://111.gov.vn/", allowed) is True
+    assert is_allowed_help_url("https://portal.school.edu.vn/help?a=1", allowed) is True
+
+    # Reject non-HTTPS, external hosts, suffix spoofing, credentials, and JS/file schemes
+    for bad in (
+        "http://111.gov.vn/",
+        "https://evil111.gov.vn/",
+        "https://111.gov.vn.evil.test/",
+        "https://user:pass@111.gov.vn/",  # pragma: allowlist secret
+        "javascript:alert(1)",
+        "file:///C:/Windows/win.ini",
+        "https://youtube.com/",
+    ):
+        assert is_allowed_help_url(bad, allowed) is False, bad
 
 
 def test_nt1_tray_presenter_and_live_controller_lock_screen_flow() -> None:

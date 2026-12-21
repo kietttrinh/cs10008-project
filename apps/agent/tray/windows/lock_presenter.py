@@ -6,8 +6,11 @@ Owner: SV-UI · Task: T-080
 from __future__ import annotations
 
 import json
+import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from ogk_core.i18n.translator import Translator, render_decision
 from ogk_core.protocol import ipc
@@ -17,18 +20,47 @@ from tray.windows.request_presenter import format_update_message
 EMERGENCY_NUMBERS: tuple[str, ...] = ("111", "113", "114", "115")
 _DEFAULT_NT6_DOMAINS: tuple[str, ...] = ("111.gov.vn", "moet.gov.vn")
 _DEFAULT_NT6_PATH = Path(__file__).resolve().parents[4] / "data" / "nt6_allowlist.json"
+_MAX_EXTRA_HELP_DOMAINS = 10
+_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
+
+
+def _normalize_help_domain(raw: str) -> str | None:
+    cleaned = raw.strip().lower().rstrip(".")
+    if not cleaned or len(cleaned) > 253 or not _HOST_RE.match(cleaned):
+        return None
+    return cleaned
 
 
 def load_nt6_help_domains(path: Path | None = None) -> tuple[str, ...]:
-    """Load always-allowed NT6 help domains from data/nt6_allowlist.json with a safe fallback."""
+    """Load mandatory always-allowed NT6 help domains from data/nt6_allowlist.json."""
     target = path or _DEFAULT_NT6_PATH
     try:
         raw = json.loads(target.read_text(encoding="utf-8"))
         domains = raw.get("domains", []) if isinstance(raw, dict) else []
-        cleaned = tuple(d.strip() for d in domains if isinstance(d, str) and d.strip())
+        cleaned = tuple(d for item in domains if isinstance(item, str) and (d := _normalize_help_domain(item)))
         return cleaned or _DEFAULT_NT6_DOMAINS
     except (OSError, ValueError, TypeError):
         return _DEFAULT_NT6_DOMAINS
+
+
+def is_allowed_help_url(url: str, allowed_domains: Iterable[str]) -> bool:
+    """Allow only https:// URLs whose host equals or is a subdomain of an allowed help domain."""
+    if url == "about:blank":
+        return True
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https" or parsed.username or parsed.password:
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    for domain in allowed_domains:
+        norm = _normalize_help_domain(domain)
+        if norm and (host == norm or host.endswith(f".{norm}")):
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -49,6 +81,7 @@ class LockSnapshot:
     help_heading: str
     help_domains: tuple[str, ...]
     selected_help_domain: str
+    selected_help_url: str
     help_panel_body: str
     close_help_label: str
     secondary_notice: str
@@ -62,12 +95,42 @@ class LockScreenPresenter:
 
     def __init__(self, tr: Translator, *, nt6_domains: tuple[str, ...] | None = None) -> None:
         self.tr = tr
-        self._nt6_domains = tuple(nt6_domains) if nt6_domains else load_nt6_help_domains()
+        base = (
+            tuple(d for item in nt6_domains if (d := _normalize_help_domain(item)))
+            if nt6_domains
+            else load_nt6_help_domains()
+        )
+        self._mandatory_domains: tuple[str, ...] = base or _DEFAULT_NT6_DOMAINS
+        self._extra_domains: tuple[str, ...] = ()
         self.active: bool = False
         self.generation: int = 0
         self.decision: ipc.DecisionView | None = None
         self.selected_help_domain: str = ""
         self._last_request_update: ipc.RequestUpdate | None = None
+
+    @property
+    def help_domains(self) -> tuple[str, ...]:
+        """Mandatory NT6 domains (cannot be removed) plus any parent-added extra domains."""
+        return self._mandatory_domains + self._extra_domains
+
+    def set_extra_help_domains(self, domains: Iterable[str]) -> LockSnapshot:
+        """Add parent-configured help domains (e.g. school site); mandatory NT6 domains stay locked."""
+        mandatory = set(self._mandatory_domains)
+        extras: list[str] = []
+        seen: set[str] = set()
+        for raw in domains:
+            if not isinstance(raw, str):
+                continue
+            norm = _normalize_help_domain(raw)
+            if norm and norm not in mandatory and norm not in seen:
+                extras.append(norm)
+                seen.add(norm)
+                if len(extras) >= _MAX_EXTRA_HELP_DOMAINS:
+                    break
+        self._extra_domains = tuple(extras)
+        if self.selected_help_domain and self.selected_help_domain not in self.help_domains:
+            self.selected_help_domain = ""
+        return self.snapshot()
 
     def apply_show(self, msg: ipc.ShowLockScreen) -> LockSnapshot | None:
         """Accept ShowLockScreen unless its generation is older than the current generation."""
@@ -104,13 +167,14 @@ class LockScreenPresenter:
         return self.snapshot()
 
     def select_help_domain(self, domain: str) -> LockSnapshot:
-        """Open inline NT6 help panel for an allowlisted domain."""
-        if domain in self._nt6_domains:
-            self.selected_help_domain = domain
+        """Open embedded help view only for a domain in the allowed help list."""
+        norm = _normalize_help_domain(domain)
+        if norm and norm in self.help_domains:
+            self.selected_help_domain = norm
         return self.snapshot()
 
     def close_help_panel(self) -> LockSnapshot:
-        """Close the inline NT6 help panel."""
+        """Close the embedded help view and return to the lock card."""
         self.selected_help_domain = ""
         return self.snapshot()
 
@@ -127,6 +191,7 @@ class LockScreenPresenter:
             req_text = format_update_message(self.tr, self._last_request_update)
         else:
             req_kind, req_text = "", ""
+        selected_url = f"https://{self.selected_help_domain}/" if self.selected_help_domain else ""
         help_body = (
             self.tr.t("lock.help.panel_body", domain=self.selected_help_domain) if self.selected_help_domain else ""
         )
@@ -143,8 +208,9 @@ class LockScreenPresenter:
             emergency_heading=self.tr.t("lock.emergency.heading"),
             emergency_body=self.tr.t("lock.emergency.body"),
             help_heading=self.tr.t("lock.help.heading"),
-            help_domains=self._nt6_domains,
+            help_domains=self.help_domains,
             selected_help_domain=self.selected_help_domain,
+            selected_help_url=selected_url,
             help_panel_body=help_body,
             close_help_label=self.tr.t("common.close"),
             secondary_notice=self.tr.t("lock.secondary_notice"),

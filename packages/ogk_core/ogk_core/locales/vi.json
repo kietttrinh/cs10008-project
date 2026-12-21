@@ -116,7 +116,7 @@
   "lock.emergency.heading": "Số khẩn cấp & hỗ trợ trẻ em (luôn hiển thị)",
   "lock.emergency.body": "Tổng đài Quốc gia bảo vệ trẻ em: 111 · Công an: 113 · Cứu hỏa: 114 · Cấp cứu: 115",
   "lock.help.heading": "Trang hỗ trợ được phép truy cập (NT6):",
-  "lock.help.panel_body": "Trang {domain} luôn được phép truy cập ngay cả khi máy khóa. Nếu con cần giúp đỡ khẩn cấp, hãy gọi 111 (Tổng đài Quốc gia bảo vệ trẻ em), 113, 114 hoặc 115.",
+  "lock.help.panel_body": "Trình xem web nhúng hiện không khả dụng trên máy này cho trang {domain}. Nếu con cần hỗ trợ khẩn cấp, hãy gọi miễn phí 24/7 tới Tổng đài Quốc gia bảo vệ trẻ em 111, hoặc 113, 114, 115.",
   "lock.secondary_notice": "OGK · Máy tính đang tạm khóa (xem màn hình chính)",
   "service.display_name": "OGK – Hỗ trợ quản lý thời gian dùng máy (hiển thị công khai)",
   "service.description": "Áp dụng luật do phụ huynh đặt. Biểu tượng khay luôn hiển thị. Xem C:\\ProgramData\\OGK\\README.txt"

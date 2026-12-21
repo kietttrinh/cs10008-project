@@ -124,7 +124,7 @@
   "lock.emergency.heading": "Emergency & child help (always available)",
   "lock.emergency.body": "National Child Protection Hotline: 111 · Police: 113 · Fire: 114 · Ambulance: 115",
   "lock.help.heading": "Always-allowed help sites (NT6):",
-  "lock.help.panel_body": "{domain} is always allowed even while the computer is paused. If you need urgent help, call 111 (National Child Protection Hotline), 113, 114, or 115.",
+  "lock.help.panel_body": "The embedded web viewer is not available on this PC for {domain}. If you need urgent help, call the free 24/7 National Child Protection Hotline 111, or 113, 114, 115.",
   "lock.secondary_notice": "OGK · This computer is paused (see primary screen)",
   "service.display_name": "OGK – Computer-time management support (publicly visible)",
   "service.description": "Applies the rules set by the parents. The tray icon is always visible. See C:\\ProgramData\\OGK\\README.txt"

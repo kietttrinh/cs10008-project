@@ -716,13 +716,19 @@ def test_nt1_lock_window_show_ack_help_panel_ask_more_time_and_clear(qapp, tmp_p
     assert not close_ev.isAccepted()
     assert win.isVisible()
 
-    # Inline NT6 help panel opens on chip click and closes cleanly
+    # Inline NT6 help panel opens on chip click (no URL input / address bar) and closes cleanly
+    from PySide6.QtWidgets import QLineEdit
+
+    win._enable_web_view = False  # avoid spawning Chromium subprocess in offscreen CI tests
+    assert win.findChildren(QLineEdit) == []
     assert win.help_panel.isHidden()
     win.help_buttons["111.gov.vn"].click()
     assert not win.help_panel.isHidden()
-    assert "111.gov.vn" in win.help_panel_body.text()
+    assert win.card.isHidden()
+    assert win.help_panel_title.text() == "111.gov.vn"
     win.close_help_btn.click()
     assert win.help_panel.isHidden()
+    assert not win.card.isHidden()
 
     # Clicking "Ask for more time" opens RequestDialog (T-049) on top without unlocking
     win.more_time_btn.click()
