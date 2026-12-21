@@ -358,7 +358,7 @@ async def test_f3_1_failed_write_gives_the_reservation_back(
     assert len((await ingest(_device(family), _batch(_event(family), _event(family)))).accepted) == 2
 
 
-async def test_f3_1_rejected_eid_that_already_exists_stays_a_duplicate_of_the_stored_row(
+async def test_f3_1_rejected_eid_that_already_exists_leaves_the_stored_row_untouched(
     ingest: IngestEvents, db: Database, clock: FixedClock, family: Family
 ) -> None:
     """Stored first, later resent with an out-of-window ts: judged on the new copy (rejected), row untouched."""
