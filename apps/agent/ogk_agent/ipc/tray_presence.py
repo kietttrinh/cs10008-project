@@ -59,6 +59,13 @@ class TrayPresence:
         """True only for the session at the physical console, asked fresh every time."""
         return session_id is not None and session_id == self._sessions.active_console_session()
 
+    def owner_session(self) -> int | None:
+        """The session of the tray that is connected and still at the console, or None."""
+        owner = self._owner
+        if owner is None or not self.is_console(owner.session_id):
+            return None
+        return owner.session_id
+
     def owns(self, link: TrayLink) -> bool:
         """True while `link` is the tray and its session is still at the console."""
         return self._owner is link and self.is_console(link.session_id)
