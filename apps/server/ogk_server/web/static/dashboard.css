@@ -81,18 +81,30 @@ body {
   gap: 4px;
 }
 
+.topbar-lang {
+  margin-left: auto;
+}
+
 .lang-pill {
   padding: 4px 8px;
   border-radius: 7px;
   border: 1px solid var(--border);
   background: var(--surface-muted);
   color: var(--text-muted);
+  font-family: inherit;
   font-size: 0.8rem;
   font-weight: 700;
   text-decoration: none;
+  cursor: pointer;
 }
 
-.lang-pill[aria-current="true"] {
+.lang-pill:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.lang-pill[aria-current="true"],
+.lang-pill[aria-pressed="true"] {
   background: var(--primary);
   color: #ffffff;
   border-color: var(--primary);
