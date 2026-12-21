@@ -31,6 +31,8 @@ from ogk_agent.service.bus_messages import (
     LockShown,
     PolicyActivated,
     QuotaWarning,
+    RequestAnswered,
+    RequestOffered,
     SessionChanged,
     TrayConnected,
     TrayLost,
@@ -262,7 +264,7 @@ async def test_nt1_closed_tray_is_lost_immediately_while_locked(silent_tray: Har
     await h.bus.publish(SessionChanged("lock", CHILD))
     client.client_close()
     assert await h.event() == TrayLost()
-    assert client.closed.is_set()
+    await closed(client)
 
 
 async def test_nt1_logoff_clears_the_session_lock(silent_tray: Harness) -> None:
@@ -389,7 +391,54 @@ async def test_nt1_lock_acknowledgement_carries_the_connection_session(h: Harnes
 async def test_nt3_child_request_is_published(h: Harness) -> None:
     client = await h.tray()
     client.client_send_message(ipc.ChildRequest(kind="more_time", minutes=15, reason="homework"))
-    assert await h.event() == ChildRequested("more_time", "", 15)
+    assert await h.event() == ChildRequested("more_time", "", 15, "homework", CHILD)
+
+
+async def test_nt3_request_answer_reaches_the_tray_as_a_request_update(h: Harness) -> None:
+    client = await h.tray()
+    await h.bus.publish(RequestAnswered("req-1", "rejected", "wrong_block", "games.test", None, "not_blocked", CHILD))
+    assert await client.next_message() == ipc.RequestUpdate(
+        request_id="req-1", status="rejected", kind="wrong_block", subject="games.test", reason_code="not_blocked"
+    )
+    await h.bus.publish(RequestAnswered("req-2", "pending", "more_time", "", 15, "", CHILD))
+    assert await client.next_message() == ipc.RequestUpdate(
+        request_id="req-2", status="pending", kind="more_time", minutes=15
+    )
+
+
+async def test_nt3_bridge_says_offered_only_when_it_queued_the_answer(h: Harness) -> None:
+    offered: list[RequestOffered] = []
+
+    async def note(event: RequestOffered) -> None:
+        offered.append(event)
+
+    h.bus.subscribe(RequestOffered, note)
+    await h.bus.publish(RequestAnswered("req-0", "pending", "more_time", "", 15, "", CHILD))  # no tray yet
+    assert offered == []
+    client = await h.tray()
+    await h.bus.publish(RequestAnswered("req-1", "rejected", "more_time", "", None, "unsent", CHILD))
+    assert isinstance(await client.next_message(), ipc.RequestUpdate)
+    assert offered == [RequestOffered("req-1", CHILD)]
+
+
+async def test_nt3_answer_for_another_session_is_not_sent_to_this_tray(h: Harness) -> None:
+    offered: list[RequestOffered] = []
+
+    async def note(event: RequestOffered) -> None:
+        offered.append(event)
+
+    h.bus.subscribe(RequestOffered, note)
+    client = await h.tray()
+    await h.bus.publish(RequestAnswered("req-1", "pending", "wrong_block", "games.test", None, "", OTHER))
+    await h.bus.publish(RequestAnswered("req-2", "pending", "more_time", "", 5, "", CHILD))
+    update = await client.next_message()
+    assert isinstance(update, ipc.RequestUpdate) and update.request_id == "req-2"  # req-1 never arrived
+    assert [event.request_id for event in offered] == ["req-2"]
+
+
+async def test_nt3_request_answer_without_a_tray_is_dropped_quietly(h: Harness) -> None:
+    await h.bus.publish(RequestAnswered("req-1", "pending", "more_time", "", 15, "", CHILD))  # must not raise
+    assert h.bridge.send(ipc.Warn(minutes_left=1)) is False
 
 
 @pytest.mark.parametrize(
@@ -787,3 +836,26 @@ async def test_nt5_a_query_reply_counts_as_sent_so_a_stale_tray_is_corrected(h: 
     await h.bridge.tick()
     assert isinstance(await client.next_message(), ipc.StatusUpdate)
     assert (await client.next_message()).items[0].seconds == 1  # type: ignore[union-attr]
+
+
+async def test_t101_gate_closes_before_transport_close_finishes(h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Loss must close the NT1 gate immediately even if transport cleanup is still pending."""
+    client = await h.tray()
+    assert h.gate.is_open
+    closing = asyncio.Event()
+    allow_close = asyncio.Event()
+    real_close = client.close
+
+    async def slow_close() -> None:
+        closing.set()
+        await allow_close.wait()
+        await real_close()
+
+    monkeypatch.setattr(client, "close", slow_close)
+    try:
+        client.client_close()
+        await asyncio.wait_for(closing.wait(), _GUARD_SEC)
+        assert not h.gate.is_open
+        assert await h.event() == TrayLost()
+    finally:
+        allow_close.set()

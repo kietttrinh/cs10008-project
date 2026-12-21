@@ -74,19 +74,16 @@ class TrayConversation:
         if not self._presence.is_console(session_id):
             log.warning("pipe_session_refused")  # before reading: a foreign client gets no time
             return False
-        hello = await self._first_message()
-        if not isinstance(hello, ipc.Hello) or hello.session_id != session_id:
-            log.warning("pipe_hello_refused")
-            return False
-        return await self._presence.adopt(self._link)
-
-    async def _first_message(self) -> ipc.TrayToService | None:
+        deadline = asyncio.get_running_loop().time() + self._hello_timeout
         try:
-            async with asyncio.timeout(self._hello_timeout):
-                frame = await self._link.read_frame()
+            async with asyncio.timeout_at(deadline):
+                hello = self._decode(await self._link.read_frame())
+            if isinstance(hello, ipc.Hello) and hello.session_id == session_id:
+                return await self._presence.adopt(self._link, deadline=deadline)
         except TimeoutError:
-            return None
-        return self._decode(frame)
+            pass
+        log.warning("pipe_hello_refused")
+        return False
 
     async def _listen(self) -> None:
         while True:

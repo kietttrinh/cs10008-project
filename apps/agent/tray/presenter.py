@@ -52,6 +52,7 @@ class TrayEffect:
     blocked: ipc.ShowBlocked | None = None
     grace: ipc.GraceStart | None = None
     close_grace: bool = False
+    lock_workstation: bool = False
 
 
 @dataclass(frozen=True)
@@ -122,7 +123,7 @@ class TrayPresenter:
             return TrayEffect(grace=msg)
         if isinstance(msg, ipc.LockNow):
             self.phase = "LOCKED"
-            return TrayEffect(close_grace=True)
+            return TrayEffect(close_grace=True, lock_workstation=True)
         if isinstance(msg, ipc.ShowLockScreen):
             self.phase = "LOCKED"
             return TrayEffect(close_grace=True)

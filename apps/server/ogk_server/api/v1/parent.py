@@ -123,7 +123,13 @@ def get_publish_policy(request: Request, uow: UnitOfWork = Depends(get_uow)) -> 
 
 def get_create_child(request: Request, uow: UnitOfWork = Depends(get_uow)) -> CreateChild:  # noqa: B008
     state = request.app.state
-    return CreateChild(uow, PolicyBuilder(state.policy_signer, state.clock), state.field_cipher, state.clock)
+    return CreateChild(
+        uow,
+        PolicyBuilder(state.policy_signer, state.clock),
+        state.field_cipher,
+        state.clock,
+        state.preset_catalog,
+    )
 
 
 def get_issue_enroll_code(request: Request, uow: UnitOfWork = Depends(get_uow)) -> IssueEnrollCode:  # noqa: B008

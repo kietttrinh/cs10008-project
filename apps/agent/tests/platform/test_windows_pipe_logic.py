@@ -190,3 +190,62 @@ async def test_nt1_bridge_over_the_windows_server_opens_and_closes_the_gate(
     assert await asyncio.wait_for(events.get(), _GUARD_SEC) == TrayLost()
     assert api.open_handles == set()
     assert pipe_threads() == []
+
+
+async def test_t101_lookalike_peer_is_dropped_without_a_read_and_keeps_gate_closed(
+    tmp_path: Path, api: FakeNamedPipeApi
+) -> None:
+    from ogk_agent.service.gate import EnforcementGate
+
+    bus = EventBus()
+    changes: asyncio.Queue[TrayConnected] = asyncio.Queue()
+    sessions = FakeSessionInfo(active=1)
+    gate = EnforcementGate(sessions)
+    gate.attach(bus)
+    bus.subscribe(TrayConnected, changes.put)
+    clock = FakeClock()
+    bridge = TrayBridge(
+        bus,
+        AgentContext(clock, TrustedTime(clock), tmp_path),
+        server=WindowsPipeServer(api),
+        sessions=sessions,
+        status=lambda: {},
+        today=lambda: [],
+        send_lock_now=True,
+    )
+    await bridge.start()
+    try:
+        api.client_connect(session_id=1, image_matches=False)
+        await seen(api, lambda: api.disconnects == 1)
+        assert (api.read_calls, gate.is_open) == (0, False)
+        api.client_connect(session_id=1)
+        api.client_send(HELLO)
+        assert await asyncio.wait_for(changes.get(), _GUARD_SEC) == TrayConnected(1)
+        assert gate.is_open
+    finally:
+        await bridge.stop()
+
+
+async def test_t101_refused_peers_are_counted_and_throttled(
+    server: WindowsPipeServer, api: FakeNamedPipeApi, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    from ogk_agent.platform.windows import pipe
+
+    warn, pause = Mock(), Mock()
+    clock = Mock(side_effect=[0.0] * 21 + [10.0] * 2)
+    monkeypatch.setattr(pipe, "log", Mock(warning=warn), raising=False)
+    monkeypatch.setattr(pipe, "sleep", pause, raising=False)
+    monkeypatch.setattr(pipe, "monotonic", clock, raising=False)
+    for _ in range(23):
+        api.client_connect(image_matches=False)
+    api.client_connect()
+    connection = await asyncio.wait_for(server.accept(), _GUARD_SEC)
+    assert [call.args for call in warn.call_args_list] == [("pipe_peer_refused",)] * 2
+    assert [call.kwargs for call in warn.call_args_list] == [
+        {"code": "peer_unverified", "count": 1},
+        {"code": "peer_unverified", "count": 22},
+    ]
+    assert [call.args for call in pause.call_args_list] == [(0.05,)] * 3
+    await connection.close()

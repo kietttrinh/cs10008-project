@@ -1,6 +1,6 @@
 """The shared atomic replace: transient Windows "access denied" is retried, a real one is reported.
 
-Owner: SV-Client · Task: T-010
+Owner: SV-Client · Tasks: T-010, T-100
 """
 
 from __future__ import annotations
@@ -11,7 +11,8 @@ from pathlib import Path
 
 import pytest
 from ogk_agent.service.status import StatusWriter
-from ogk_agent.store.atomic import replace_with_retry
+from ogk_agent.store.atomic import read_bytes_with_retry, replace_with_retry
+from ogk_agent.store.request_store import RequestStore
 from ogk_agent.store.state_store import AgentState, StateStore
 
 
@@ -85,3 +86,53 @@ def test_status_writer_survives_a_transient_access_denied(tmp_path: Path, monkey
     }
     StatusWriter(path).write(snapshot, updated_at=datetime(2026, 11, 29, 8, 0, tzinfo=UTC))
     assert path.exists()
+
+
+def _flaky_open(monkeypatch: pytest.MonkeyPatch, target: Path, failures: int) -> dict[str, int]:
+    """Make opening `target` fail with "access denied" a number of times (T-100)."""
+    real = Path.open
+    left = {"failures": failures, "calls": 0}
+
+    def open_(self: Path, *args: object, **kwargs: object):  # type: ignore[no-untyped-def]
+        if self == target:
+            left["calls"] += 1
+            if left["failures"]:
+                left["failures"] -= 1
+                raise PermissionError(13, "Access is denied")
+        return real(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "open", open_)
+    monkeypatch.setattr("ogk_agent.store.atomic.time.sleep", lambda _s: None)
+    return left
+
+
+def test_t100_a_read_during_a_replace_is_retried(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    target = tmp_path / "a.json"
+    target.write_bytes(b"0123456789")
+    calls = _flaky_open(monkeypatch, target, failures=2)
+    assert read_bytes_with_retry(target, limit=4) == b"01234"
+    assert calls["calls"] == 3
+
+
+def test_t100_a_permanent_read_denial_is_raised(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    target = tmp_path / "a.json"
+    target.write_bytes(b"x")
+    calls = _flaky_open(monkeypatch, target, failures=100)
+    with pytest.raises(PermissionError):
+        read_bytes_with_retry(target, limit=4, attempts=3)
+    assert calls["calls"] == 3
+
+
+def test_t100_a_missing_file_is_not_retried(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError):
+        read_bytes_with_retry(tmp_path / "absent.json", limit=4)
+
+
+def test_t100_request_store_load_survives_a_read_during_a_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = RequestStore(tmp_path / "requests.json")
+    store.save([])
+    _flaky_open(monkeypatch, tmp_path / "requests.json", failures=2)
+    assert store.load() == []
+    assert store.health_code == "ok"
