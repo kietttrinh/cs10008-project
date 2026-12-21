@@ -5,7 +5,7 @@ Clients (the agent, the tray's translations) switch on ``code`` and never parse 
 Validation errors list *where* the input is wrong (``loc``, ``type``, ``msg``) but never echo the
 input itself: it may be a pairing code or a token.
 
-Owner: SV-Server · Task: T-011, T-012, T-020, T-032, T-040, T-050
+Owner: SV-Server · Task: T-011, T-012, T-020, T-032, T-040, T-050, T-051
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from collections.abc import Sequence
 from http import HTTPStatus
 from typing import Any
 
+import structlog
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -34,12 +35,13 @@ from ogk_server.application.ingest_events import EventQuotaExceeded
 from ogk_server.application.login import AccountLocked, InvalidCredentials, NotAuthenticated
 from ogk_server.application.policy_changes import RuleLimitReached, RuleRejected
 from ogk_server.application.policy_sync import ChildIdRequired, NoPolicy
-from ogk_server.application.ports import NotFound
+from ogk_server.application.ports import FieldDecryptError, NotFound
 from ogk_server.application.publish_policy import PolicyConflict
 from ogk_server.application.tokens import InvalidRefresh
 from ogk_server.auth.sessions import CsrfFailed
 
 PROBLEM_JSON = "application/problem+json"
+_log = structlog.get_logger(__name__)
 _ENROLL_STATUS: dict[type[EnrollError], int] = {EnrollCodeNotFound: 404, EnrollCodeUsed: 409, EnrollCodeExpired: 410}
 _CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
@@ -193,6 +195,16 @@ async def _http_error(_request: Request, exc: Exception) -> JSONResponse:
     return problem(exc.status_code, code, headers=getattr(exc, "headers", None))
 
 
+async def _field_decrypt_failed(_request: Request, exc: Exception) -> JSONResponse:
+    """A stored value that does not decrypt (tampered, moved, wrong key): a bare 500 (spec T-051 D6).
+
+    The log names the column only (``code``); never the row, the stored text or the key.
+    """
+    column = exc.column.value if isinstance(exc, FieldDecryptError) else "unknown"
+    _log.error("field_decrypt_failed", code=column)
+    return problem(500, "internal_error")
+
+
 async def _unexpected(_request: Request, _exc: Exception) -> JSONResponse:
     """Anything else (e.g. "database is locked"): a bare 500, never the exception text or a path.
 
@@ -218,6 +230,7 @@ def install_problem_handlers(app: FastAPI) -> None:
     app.add_exception_handler(BirthYearOutOfRange, _age_out_of_range)
     app.add_exception_handler(ConsentOutdated, _consent_outdated)
     app.add_exception_handler(NotFound, _not_found)
+    app.add_exception_handler(FieldDecryptError, _field_decrypt_failed)
     app.add_exception_handler(PolicyConflict, _policy_conflict)
     app.add_exception_handler(RuleRejected, _rule_rejected)
     app.add_exception_handler(RuleLimitReached, _rule_limit)

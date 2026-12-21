@@ -58,15 +58,21 @@ class SqlChildRepo:
             raise NotFound  # 404, not 403: does not reveal that child_id exists
         return ChildRecord(id=row.id, parent_id=row.parent_id)
 
-    async def add(self, actor: Actor, display_name_enc: str, birth_year: int, age_preset: str) -> ChildRecord:
+    async def add(
+        self, actor: Actor, child_id: uuid.UUID, display_name_enc: str, birth_year_enc: str, age_preset: str
+    ) -> ChildRecord:
         """A child of the acting parent: ``parent_id`` is the actor's, never taken from the request.
 
-        ``birth_year`` stays a plain integer until T-051 (spec T-050 D10): this is its only writer.
+        Both values arrive encrypted (``FieldCipher``, spec T-051): this is the only writer of a child row.
         """
         if actor.role != "parent" or actor.id is None:
             raise NotFound
         child = Child(
-            parent_id=actor.id, display_name_enc=display_name_enc, birth_year=birth_year, age_preset=age_preset
+            id=child_id,
+            parent_id=actor.id,
+            display_name_enc=display_name_enc,
+            birth_year_enc=birth_year_enc,
+            age_preset=age_preset,
         )
         self._s.add(child)
         await self._s.flush()
