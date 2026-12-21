@@ -5,20 +5,32 @@ Owner: SV-Client · Tasks: T-014, T-045
 
 from __future__ import annotations
 
+import gzip
+import json
 import tomllib
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from devkit.dev_server import DevServerState, create_app
 from devkit.make_dev_ca import generate_dev_ca
 from devkit.provision import DevFileSecretStore, provision_device
 from fastapi.testclient import TestClient
+from ogk_agent.modules.base import AgentContext
+from ogk_agent.modules.sync_client import HeartbeatStatus, SyncClient
+from ogk_agent.platform.fake.clock import FakeClock
 from ogk_agent.platform.fake.secrets import FakeSecretStore
+from ogk_agent.service.event_bus import EventBus
+from ogk_agent.service.sync_api import SyncApi
+from ogk_agent.store.outbox import Outbox
 from ogk_agent.store.pinned_keys import load_pinned_keys
+from ogk_agent.store.tokens import TokenStore
 from ogk_core.crypto.signing import verify
+from ogk_core.domain.clock import TrustedTime
+from ogk_core.domain.events import UsageEvent
 from ogk_core.protocol.messages import SignedEnvelope, TokenPair
 
 
@@ -120,7 +132,7 @@ def test_f4_2_event_batch_deduplicates_by_eid() -> None:
         headers=headers,
     )
     assert first.status_code == 200
-    assert first.json() == {"accepted": [str(eid1), str(eid2)], "duplicate": []}
+    assert first.json() == {"accepted": [str(eid1), str(eid2)], "duplicate": [], "rejected": []}
 
     # Resending eid1 alongside a fresh event marks eid1 as duplicate without double-counting.
     eid3 = uuid.uuid4()
@@ -130,7 +142,7 @@ def test_f4_2_event_batch_deduplicates_by_eid() -> None:
         headers=headers,
     )
     assert second.status_code == 200
-    assert second.json() == {"accepted": [str(eid3)], "duplicate": [str(eid1)]}
+    assert second.json() == {"accepted": [str(eid3)], "duplicate": [str(eid1)], "rejected": []}
 
     count_resp = client.get("/dev/events/count", headers=_admin_headers(state.admin_token))
     assert count_resp.status_code == 200
@@ -351,3 +363,104 @@ def test_windows_provision_cli_stores_token_through_dpapi(tmp_path: Path, monkey
     )
     assert fake.load("refresh_token")
     assert not (data_dir / "secrets" / "refresh_token").exists()
+
+
+def test_t102_dev_server_accepts_gzip_batches() -> None:
+    """Fresh and repeated events both get a receipt after decompression."""
+    _, client, device_id, child_id, access_token, _ = _make_server()
+    event_data = _sample_event(device_id, child_id)
+    raw = json.dumps({"events": [event_data]}).encode()
+    headers = {**_agent_headers(access_token), "Content-Encoding": "gzip", "Content-Type": "application/json"}
+    # A gzip file can contain multiple members, so the size limit covers all of them.
+    compressed = gzip.compress(raw[:40], compresslevel=6, mtime=0) + gzip.compress(raw[40:], compresslevel=6, mtime=0)
+    fresh = client.post("/api/v1/events:batch", content=compressed, headers=headers)
+    repeat = client.post("/api/v1/events:batch", content=compressed, headers=headers)
+    assert fresh.status_code == repeat.status_code == 200
+    assert fresh.json() == {"accepted": [event_data["eid"]], "duplicate": [], "rejected": []}
+    assert repeat.json() == {"accepted": [], "duplicate": [event_data["eid"]], "rejected": []}
+
+
+@pytest.mark.parametrize(
+    ("encodings", "status_code"),
+    [(("gzip",), 413), (("br",), 415), (("identity",), 415), (("gzip, br",), 415), (("gzip", "br"), 415)],
+)
+def test_t102_dev_server_refuses_oversized_gzip_and_other_encodings(
+    encodings: tuple[str, ...], status_code: int
+) -> None:
+    """Bound the inflated body and reject encodings the lab server cannot read."""
+    state, client, _, _, access_token, _ = _make_server()
+    headers = [*_agent_headers(access_token).items(), ("Content-Type", "application/json")]
+    headers.extend(("Content-Encoding", encoding) for encoding in encodings)
+    content = gzip.compress(b" " * (512 * 1024), compresslevel=6, mtime=0) + gzip.compress(b" ")
+    result = client.post("/api/v1/events:batch", content=content, headers=headers)
+    assert result.status_code == status_code
+    assert state.seen_events == {}
+
+
+def test_t102_dev_server_allows_exactly_512_kib_after_inflating() -> None:
+    """The maximum legal decoded size is inclusive."""
+    _, client, device_id, child_id, access_token, _ = _make_server()
+    raw = json.dumps({"events": [_sample_event(device_id, child_id)]}).encode()
+    content = gzip.compress(raw.ljust(512 * 1024), compresslevel=6, mtime=0)
+    headers = {**_agent_headers(access_token), "Content-Encoding": "gzip", "Content-Type": "application/json"}
+    assert client.post("/api/v1/events:batch", content=content, headers=headers).status_code == 200
+
+
+@pytest.mark.parametrize("content", [b"invalid gzip", gzip.compress(b"{}", compresslevel=6, mtime=0)[:-3]])
+def test_t102_dev_server_refuses_broken_gzip(content: bytes) -> None:
+    """A truncated or unreadable stream cannot enter the outbox receipt."""
+    _, client, _, _, access_token, _ = _make_server()
+    headers = {**_agent_headers(access_token), "Content-Encoding": "gzip", "Content-Type": "application/json"}
+    assert client.post("/api/v1/events:batch", content=content, headers=headers).status_code == 422
+
+
+def _lab_sync(
+    client: httpx.AsyncClient, outbox: Outbox, tmp_path: Path, device_id: uuid.UUID, refresh_token: str
+) -> SyncClient:
+    secrets = FakeSecretStore()
+    secrets.save("refresh_token", refresh_token.encode())
+    clock = FakeClock(datetime.now(UTC))
+    ctx = AgentContext(clock, TrustedTime(clock), tmp_path)
+
+    async def ignore_command(_command: SignedEnvelope) -> None:
+        pass
+
+    return SyncClient(
+        EventBus(),
+        ctx,
+        SyncApi(client, TokenStore(secrets)),
+        outbox,
+        device_id=device_id,
+        agent_version="1.0",
+        status=lambda: HeartbeatStatus("ACTIVE", 0, {}, 1),
+        command_down=lambda: False,
+        handle_command=ignore_command,
+    )
+
+
+async def test_t102_sync_with_dev_server_over_gzip(tmp_path: Path) -> None:
+    """The normal agent drains several events through the lab server on its first attempt."""
+    state = DevServerState()
+    device_id, child_id = uuid.uuid4(), uuid.uuid4()
+    _, refresh_token = state.register_device(device_id, child_id)
+    outbox = Outbox(tmp_path / "outbox.db")
+    encodings: list[str | None] = []
+
+    async def record(request: httpx.Request) -> None:
+        if request.url.path.endswith("/events:batch"):
+            encodings.append(request.headers.get("Content-Encoding"))
+
+    try:
+        for _ in range(8):
+            outbox.add(UsageEvent.model_validate(_sample_event(device_id, child_id)))
+        async with httpx.AsyncClient(
+            base_url="https://server.example.test/api/v1/",
+            transport=httpx.ASGITransport(app=create_app(state)),
+            event_hooks={"request": [record]},
+        ) as client:
+            await _lab_sync(client, outbox, tmp_path, device_id, refresh_token).sync_once()
+        assert outbox.count() == 0
+        assert len(state.seen_events) == 8
+        assert encodings == ["gzip"]
+    finally:
+        outbox.close()

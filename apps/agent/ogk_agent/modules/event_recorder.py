@@ -5,19 +5,18 @@ Owner: SV-Client · Task: T-014
 
 from __future__ import annotations
 
-import re
 import sqlite3
 from collections.abc import Callable, Sequence
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 import structlog
 from ogk_core.domain.events import EventType, UsageEvent
-from ogk_core.domain.policy import HOSTNAME_MAX_LENGTH, HOSTNAME_PATTERN, AppRule, DomainRule, ProcessInfo
+from ogk_core.domain.policy import AppRule, DomainRule, ProcessInfo
 from ogk_core.domain.usage_buckets import ClosedBucket
 
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
 from ogk_agent.modules.dns_guard.pipeline import Verdict
-from ogk_agent.modules.subjects import SUBJECT_UNKNOWN, app_subject, usage_subject
+from ogk_agent.modules.subjects import normalize_domain, sanitize_app_name, usage_subject
 from ogk_agent.service.bus_messages import (
     AppBlocked,
     ChildRequested,
@@ -35,7 +34,6 @@ log = structlog.get_logger()
 _REPEAT_LIMIT_SEC = 60
 # The lock coordinator also treats five seconds without a periodic request as stale.
 _LOCK_IDLE_SEC = 5
-_HOSTNAME = re.compile(HOSTNAME_PATTERN, re.ASCII)
 
 
 def make_dns_block_publisher(bus: EventBus) -> Callable[[str, Verdict], None]:
@@ -43,17 +41,10 @@ def make_dns_block_publisher(bus: EventBus) -> Callable[[str, Verdict], None]:
 
     def on_block(_qname: str, verdict: Verdict) -> None:
         # The DNS handler can return its reply without waiting for any subscribers.
-        if verdict.blocked and (suffix := _domain_subject(verdict.rule_suffix)):
+        if verdict.blocked and (suffix := normalize_domain(verdict.rule_suffix)):
             bus.publish_nowait(DomainBlocked(suffix, verdict.category, verdict.reason, verdict.set_by))
 
     return on_block
-
-
-def _domain_subject(name: str) -> str | None:
-    subject = name.lower().rstrip(".")
-    if len(subject) <= HOSTNAME_MAX_LENGTH and _HOSTNAME.fullmatch(subject):
-        return subject
-    return None
 
 
 def _uuid(value: str | UUID | None) -> UUID | None:
@@ -133,9 +124,9 @@ class EventRecorder(Module):
             return
         match event:
             case AppBlocked(exe_name=name):
-                self._record_throttled("blocked_app", app_subject(name) or SUBJECT_UNKNOWN)
+                self._record_throttled("blocked_app", sanitize_app_name(name) or "unknown")
             case DomainBlocked(domain=domain):
-                self._record_throttled("blocked_domain", _domain_subject(domain) or "unknown")
+                self._record_throttled("blocked_domain", normalize_domain(domain) or "unknown")
             case QuotaWarning():
                 self._record("quota_warning", "quota")
             case LockRequested():
@@ -150,7 +141,7 @@ class EventRecorder(Module):
     def _request_subject(self, event: ChildRequested) -> str:
         if event.kind == "more_time":
             return "more_time"
-        domain = _domain_subject(event.subject)
+        domain = normalize_domain(event.subject)
         if domain is not None:
             domain_rule = max(
                 (rule for rule in self._domain_rules if rule.matches(domain)),
@@ -158,14 +149,14 @@ class EventRecorder(Module):
                 default=None,
             )
             if domain_rule is not None:
-                return _domain_subject(domain_rule.suffix) or "wrong_block"
+                return normalize_domain(domain_rule.suffix) or "wrong_block"
         # Only keep an app name when it matches a rule in the active policy, to avoid leaking free text.
-        app = app_subject(event.subject)
+        app = sanitize_app_name(event.subject)
         if app is not None:
             proc = ProcessInfo(app, None)
             app_rule = next((rule for rule in self._app_rules if rule.matches(proc)), None)
             if app_rule is not None:
-                return app_subject(app_rule.exe_name) or "wrong_block"
+                return sanitize_app_name(app_rule.exe_name) or "wrong_block"
         return "wrong_block"
 
     def record_usage(self, buckets: Sequence[ClosedBucket]) -> None:

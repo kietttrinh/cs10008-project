@@ -32,3 +32,24 @@ def replace_with_retry(source: Path, destination: Path, *, attempts: int = 8, pa
             if attempt == attempts - 1:
                 raise
             time.sleep(pause_s * (attempt + 1))
+
+
+def read_bytes_with_retry(path: Path, *, limit: int, attempts: int = 8, pause_s: float = 0.02) -> bytes:
+    """Read at most `limit` + 1 bytes, retrying the same transient Windows "access denied".
+
+    The reader side of `replace_with_retry`: on Windows, opening a file while another
+    thread is moving a new copy over it fails for a moment. A missing file is not
+    retried (`FileNotFoundError` goes to the caller); the last denial is raised.
+    Reading one byte past `limit` lets the caller tell "exactly full" from "too big".
+
+    Owner: SV-Client · Task: T-100
+    """
+    for attempt in range(attempts):
+        try:
+            with path.open("rb") as handle:
+                return handle.read(limit + 1)
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(pause_s * (attempt + 1))
+    raise AssertionError("unreachable")  # pragma: no cover - the loop returns or raises
