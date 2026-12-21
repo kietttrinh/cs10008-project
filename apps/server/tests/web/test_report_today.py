@@ -10,9 +10,10 @@ from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from ogk_server.application.ports import Actor, NotFound
+from ogk_server.application.ports import Actor, EncryptedColumn, NotFound
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
+from ogk_server.infra.field_cipher import AesGcmFieldCipher
 from ogk_server.infra.models import ChildRequest, DailyRollup, Device
 from ogk_server.infra.uow import SqlUnitOfWork
 from ogk_server.web.reports import ONLINE_WINDOW, GetChildToday
@@ -32,22 +33,14 @@ BODY: dict[str, Any] = {
 }
 
 
-class MarkCipher:
-    def encrypt(self, plaintext: str) -> str:
-        return f"enc:{plaintext}"
-
-    def decrypt(self, stored: str) -> str:
-        return f"dec({stored})"
-
-
 @pytest.fixture
 def now_clock() -> FixedClock:
     return FixedClock(NOW)
 
 
 @pytest.fixture
-def today(db: Database, now_clock: FixedClock) -> GetChildToday:
-    return GetChildToday(SqlUnitOfWork(db.read_sessions, now_clock, read_only=True), MarkCipher(), now_clock)
+def today(db: Database, now_clock: FixedClock, field_cipher: AesGcmFieldCipher) -> GetChildToday:
+    return GetChildToday(SqlUnitOfWork(db.read_sessions, now_clock, read_only=True), field_cipher, now_clock)
 
 
 async def _row(
@@ -70,7 +63,7 @@ async def test_f3_2_today_used_quota_and_top_lists(
     await _row(db, family.child_id, "domain_query", "other.example", 600)  # tie: by subject
     vm = await today(Actor.parent(family.parent_id), family.child_id)
     assert vm.child_id == str(family.child_id)
-    assert vm.name == "dec(enc)"
+    assert vm.name == "enc"  # decrypted with the child-name column and the child id (T-051)
     assert vm.quota_sec == 120 * 60  # Saturday → weekend quota
     assert vm.used_sec == 5000 + sum(100 + i for i in range(12))  # app_stop only (D1)
     assert len(vm.top_apps) == 10
@@ -83,11 +76,13 @@ async def test_f3_2_today_used_quota_and_top_lists(
     assert (vm.has_app_data, vm.has_web_data) == (True, True)
 
 
-async def test_f3_2_today_weekday_quota(db: Database, seed: Seed, add_policy: AddPolicy) -> None:
+async def test_f3_2_today_weekday_quota(
+    db: Database, seed: Seed, add_policy: AddPolicy, field_cipher: AesGcmFieldCipher
+) -> None:
     family = await seed()
     await add_policy(family.child_id, 1, body=BODY)
     friday = FixedClock(NOW - timedelta(days=1))
-    use_case = GetChildToday(SqlUnitOfWork(db.read_sessions, friday, read_only=True), MarkCipher(), friday)
+    use_case = GetChildToday(SqlUnitOfWork(db.read_sessions, friday, read_only=True), field_cipher, friday)
     assert (await use_case(Actor.parent(family.parent_id), family.child_id)).quota_sec == 90 * 60
 
 
@@ -173,11 +168,14 @@ async def test_f3_2_device_online_window(
     assert device.last_seen == ("" if seen is None else seen.isoformat(timespec="seconds"))
 
 
-async def test_f3_2_today_hostname_goes_through_the_cipher(db: Database, seed: Seed, today: GetChildToday) -> None:
+async def test_f3_2_today_hostname_goes_through_the_cipher(
+    db: Database, seed: Seed, today: GetChildToday, field_cipher: AesGcmFieldCipher
+) -> None:
     family = await seed()
+    stored = field_cipher.encrypt(EncryptedColumn.DEVICE_HOSTNAME, family.device_id, "pc-1")
     async with db.sessions() as session, session.begin():
-        await session.execute(update(Device).where(Device.id == family.device_id).values(hostname_enc="x"))
-    assert (await today(Actor.parent(family.parent_id), family.child_id)).devices[0].hostname == "dec(x)"
+        await session.execute(update(Device).where(Device.id == family.device_id).values(hostname_enc=stored))
+    assert (await today(Actor.parent(family.parent_id), family.child_id)).devices[0].hostname == "pc-1"
 
 
 async def test_f3_2_today_pending_requests_at_most_20(db: Database, seed: Seed, today: GetChildToday) -> None:

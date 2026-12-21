@@ -22,7 +22,7 @@ from ogk_core.domain.clock import Clock
 from ogk_core.protocol.messages import INT32_MAX
 
 from ogk_server.application.policy_edit import DEFAULT_TZ
-from ogk_server.application.ports import Actor, EventRow, UnitOfWork
+from ogk_server.application.ports import Actor, RollupEvent, UnitOfWork
 from ogk_server.application.reports import local_day, zone_of
 
 log = structlog.get_logger(__name__)
@@ -44,7 +44,7 @@ def day_start(day: date, zone: ZoneInfo) -> datetime:
 PAUSE_SEC = 0.02  # between children: lets heartbeats and uploads take SQLite's write lock (spec T-041 §8.2)
 
 
-def group_events(rows: Sequence[EventRow], tz: str) -> Totals:
+def group_events(rows: Sequence[RollupEvent], tz: str) -> Totals:
     """Sum seconds and count events per ``(local day, type, subject)``; clamped to the 32-bit columns.
 
     Pure CPU work: the use case runs it in a thread so a big window never stalls the event loop.

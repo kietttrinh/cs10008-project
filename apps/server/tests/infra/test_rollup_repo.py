@@ -11,7 +11,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import pytest
-from ogk_server.application.ports import Actor, EventRow, NotFound
+from ogk_server.application.ports import Actor, NotFound, RollupEvent
 from ogk_server.infra import repositories
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import DailyRollup, UsageEvent
@@ -82,7 +82,7 @@ async def test_f3_2_events_half_open_window_of_one_child(db: Database, seed: See
     await _event(db, other, T0, subject="leak.exe")
     async with db.read_sessions() as session:
         rows = await SqlRollupRepo(session).events(family.child_id, T0, T1, SYSTEM)
-    assert rows == [EventRow(T0, "app_stop", "in.exe", 30)]
+    assert rows == [RollupEvent(T0, "app_stop", "in.exe", 30)]
 
 
 async def test_f3_2_events_read_in_chunks_keep_every_row_in_order(

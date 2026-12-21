@@ -107,7 +107,7 @@ class CreateChildResponse(BaseModel):
 
 class EnrollCodeRequest(_Strict):
     child_id: Annotated[uuid.UUID, Field(strict=False)]  # a JSON string, parsed as a UUID
-    consent_version: Annotated[str, Field(min_length=1, max_length=32)]  # the PRIVACY.md version the parent saw
+    consent_version: Annotated[str, Field(min_length=1, max_length=32)]  # label of the current PRIVACY.md (T-105)
 
 
 class EnrollCodeResponse(BaseModel):

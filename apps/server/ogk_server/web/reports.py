@@ -17,7 +17,14 @@ from typing import Any
 from ogk_core.domain.clock import Clock
 
 from ogk_server.application.policy_edit import DEFAULT_TZ
-from ogk_server.application.ports import Actor, DeviceRow, FieldCipher, RequestRecord, UnitOfWork
+from ogk_server.application.ports import (
+    Actor,
+    DeviceRow,
+    EncryptedColumn,
+    FieldCipher,
+    RequestRecord,
+    UnitOfWork,
+)
 from ogk_server.application.reports import CATEGORIES, UNCATEGORIZED, CategoryIndex, local_day, top_n
 from ogk_server.web.viewmodels import ChildTodayVM, DeviceVM, RequestVM, UsageItem, WeekVM
 
@@ -55,7 +62,9 @@ def _device_vm(d: DeviceRow, cipher: FieldCipher, now: datetime) -> DeviceVM:
     seen = d.last_seen
     return DeviceVM(
         id=str(d.id),
-        hostname="" if d.hostname_enc is None else cipher.decrypt(d.hostname_enc),
+        hostname=""
+        if d.hostname_enc is None
+        else cipher.decrypt(EncryptedColumn.DEVICE_HOSTNAME, d.id, d.hostname_enc),
         online=seen is not None and now - seen <= ONLINE_WINDOW,
         last_seen="" if seen is None else _iso(seen),
         policy_version=d.policy_version,
@@ -89,7 +98,7 @@ class GetChildToday:
         webs = {t.subject: t.total_sec for t in totals if t.type == WEB}
         return ChildTodayVM(
             child_id=str(child_id),
-            name=self._cipher.decrypt(profile.display_name_enc),
+            name=self._cipher.decrypt(EncryptedColumn.CHILD_DISPLAY_NAME, child_id, profile.display_name_enc),
             used_sec=sum(apps.values()),
             quota_sec=_quota_sec(body, day),
             top_apps=[UsageItem(s, index.app(s), sec) for s, sec in top_n(apps)],

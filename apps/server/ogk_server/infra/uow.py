@@ -8,7 +8,7 @@ block the repositories are removed, so they cannot be used outside a transaction
 T-012: a commit that revoked devices evicts them from the ``DeviceStatusCache`` right after it
 succeeds, so no use case can forget to, and a rolled-back revoke evicts nothing.
 
-Owner: SV-Server · Task: T-011, T-012, T-050
+Owner: SV-Server · Task: T-011, T-012, T-040, T-050
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ from ogk_server.infra.repositories import (
     SqlChildRepo,
     SqlDeviceRepo,
     SqlEnrollCodeRepo,
+    SqlEventRepo,
     SqlPolicyRepo,
     SqlRefreshTokenRepo,
     SqlReportRepo,
@@ -41,6 +42,7 @@ _REPOS = (
     "enroll_codes",
     "refresh_tokens",
     "policies",
+    "events",
     "rollups",
     "reports",
     "audit",
@@ -57,6 +59,7 @@ class SqlUnitOfWork:
     enroll_codes: SqlEnrollCodeRepo
     refresh_tokens: SqlRefreshTokenRepo
     policies: SqlPolicyRepo
+    events: SqlEventRepo
     rollups: SqlRollupRepo
     reports: SqlReportRepo
     audit: SqlAuditRepo
@@ -90,6 +93,7 @@ class SqlUnitOfWork:
         self.enroll_codes = SqlEnrollCodeRepo(self._session)
         self.refresh_tokens = SqlRefreshTokenRepo(self._session)
         self.policies = SqlPolicyRepo(self._session)
+        self.events = SqlEventRepo(self._session)
         self.rollups = SqlRollupRepo(self._session)
         self.reports = SqlReportRepo(self._session)
         self.audit = SqlAuditRepo(self._session, self._clock)

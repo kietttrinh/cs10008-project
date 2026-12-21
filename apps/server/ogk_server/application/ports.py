@@ -9,15 +9,16 @@ adapters live in ``infra/``. Usage, as in 05 §3.2::
         ...
         await u.commit()  # leaving the block without commit rolls everything back
 
-Owner: SV-Server · Task: T-011, T-012, T-020, T-041, T-050
+Owner: SV-Server · Task: T-011, T-012, T-020, T-040, T-041, T-050, T-051
 """
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from enum import StrEnum
 from types import TracebackType
 from typing import Any, Literal, Protocol, Self, get_args
 
@@ -175,7 +176,7 @@ class RefreshTokenRecord:
 
 
 @dataclass(frozen=True)
-class EventRow:
+class RollupEvent:
     """One ``usage_event`` as the rollup reads it: no ``eid``, device or policy (spec T-041 §3.2)."""
 
     ts: datetime
@@ -227,8 +228,13 @@ class ChildRepo(Protocol):
         """The child if ``actor`` may see it; ``NotFound`` otherwise. There is no ``get`` without an actor."""
         ...
 
-    async def add(self, actor: Actor, display_name_enc: str, birth_year: int, age_preset: str) -> ChildRecord:
-        """A new child of ``actor`` (parent only, else ``NotFound``); ``parent_id`` comes from the actor."""
+    async def add(
+        self, actor: Actor, child_id: uuid.UUID, display_name_enc: str, birth_year_enc: str, age_preset: str
+    ) -> ChildRecord:
+        """A new child ``child_id`` of ``actor`` (parent only, else ``NotFound``); ``parent_id`` comes from the actor.
+
+        ``child_id`` is chosen by the use case so the encrypted name and year are bound to it (spec T-051 D1).
+        """
         ...
 
     async def count_of(self, actor: Actor) -> int:
@@ -328,12 +334,47 @@ class SessionIds(Protocol):
     def new_csrf_secret(self) -> str: ...
 
 
+class EncryptedColumn(StrEnum):
+    """Every encrypted column, as the ``table:column`` part of its AAD (04 §4.1). A closed list.
+
+    T-085 adds ``signup_request:email_enc``; the value never changes once rows use it.
+    """
+
+    PARENT_EMAIL = "parent:email_enc"
+    PARENT_ACCOUNT_NAME = "parent:account_name_enc"
+    PARENT_TOTP = "parent:totp_secret_enc"  # pragma: allowlist secret (column name, not a secret)
+    CHILD_DISPLAY_NAME = "child:display_name_enc"
+    CHILD_BIRTH_YEAR = "child:birth_year_enc"
+    DEVICE_HOSTNAME = "device:hostname_enc"
+
+
+class FieldDecryptError(Exception):
+    """A stored value that does not decrypt (tampered, moved from another row, wrong key).
+
+    Carries the column only: never the row id, the stored text or the key. The API answers 500 and
+    never shows the stored text instead (spec T-051 D6).
+    """
+
+    def __init__(self, column: EncryptedColumn) -> None:
+        super().__init__(f"cannot decrypt {column.value}")
+        self.column = column
+
+
 class FieldCipher(Protocol):
-    """Encryption of the ``*_enc`` columns (04 §4.1). Identity until T-051 adds AES-256-GCM."""
+    """Encryption of the ``*_enc`` columns (04 §4.1): AES-256-GCM bound to ``column`` and ``row_id``.
 
-    def encrypt(self, plaintext: str) -> str: ...
+    A use case that inserts a row generates its id first, so the value is sealed before the insert
+    (spec T-051 D1). ``decrypt`` raises ``FieldDecryptError``; it never returns the stored text.
+    """
 
-    def decrypt(self, stored: str) -> str: ...
+    def encrypt(self, column: EncryptedColumn, row_id: uuid.UUID, plaintext: str) -> str: ...
+
+    def decrypt(self, column: EncryptedColumn, row_id: uuid.UUID, stored: str) -> str: ...
+
+
+def parent_display_name(cipher: FieldCipher, parent: ParentRecord) -> str:
+    """The name the parent chose (e.g. "Mẹ"), what the child sees as "set by" (NT4)."""
+    return cipher.decrypt(EncryptedColumn.PARENT_ACCOUNT_NAME, parent.id, parent.account_name_enc)
 
 
 class ProfileBindings(Protocol):
@@ -475,6 +516,54 @@ class PolicyRepo(Protocol):
         ...
 
 
+@dataclass(frozen=True)
+class EventRow:
+    """One usage event ready to store: the 7 fields of F3 + ``eid`` (PRIVACY.md §1).
+
+    ``device_id`` is the authenticated device's, never the body's (T-040 Q2).
+
+    Owner: SV-Server · Task: T-040
+    """
+
+    eid: uuid.UUID
+    ts: datetime  # timezone-aware
+    device_id: uuid.UUID
+    child_id: uuid.UUID
+    type: str
+    subject: str  # app name or eTLD+1 (NT2)
+    duration_sec: int
+    policy_id: uuid.UUID
+
+
+class EventRepo(Protocol):
+    """Usage events (``usage_event``), written only for the child of a ``child-view`` actor (04 §5.5)."""
+
+    async def add_new(self, rows: Sequence[EventRow], actor: Actor) -> set[uuid.UUID]:
+        """Insert the rows whose ``eid`` is new; return those ``eid``s (the rest already existed).
+
+        Only a ``child-view`` actor, and every row must belong to ``actor.child_id``: otherwise
+        ``NotFound`` and nothing is written (anti-IDOR). Atomic per row, so two concurrent calls
+        never both report the same ``eid`` as new.
+        """
+        ...
+
+    async def existing(self, eids: Sequence[uuid.UUID]) -> set[uuid.UUID]:
+        """The ``eid``s among ``eids`` already stored (a read; used to tell a pure resend from new rows)."""
+        ...
+
+
+class EventQuota(Protocol):
+    """Accepted usage events per device per server day (``infra.event_quota.DailyEventQuota``, T-040)."""
+
+    def reserve(self, device_id: uuid.UUID, day: date, count: int) -> bool:
+        """Atomically count ``count`` events if they fit; False (nothing counted) if they would not."""
+        ...
+
+    def release(self, device_id: uuid.UUID, day: date, count: int) -> None:
+        """Give back reserved events that were not stored."""
+        ...
+
+
 class RollupRepo(Protocol):
     """Reads ``usage_event`` and rewrites ``daily_rollup`` (T-041). ``system`` only, else ``NotFound``."""
 
@@ -486,7 +575,7 @@ class RollupRepo(Protocol):
         """``tz`` of the child's latest policy body, or ``None`` when there is no policy."""
         ...
 
-    async def events(self, child_id: uuid.UUID, start: datetime, end: datetime, actor: Actor) -> list[EventRow]:
+    async def events(self, child_id: uuid.UUID, start: datetime, end: datetime, actor: Actor) -> list[RollupEvent]:
         """The child's events with ``start <= ts < end``."""
         ...
 
@@ -585,6 +674,7 @@ class UnitOfWork(Protocol):
     enroll_codes: EnrollCodeRepo
     refresh_tokens: RefreshTokenRepo
     policies: PolicyRepo
+    events: EventRepo
     rollups: RollupRepo
     reports: ReportRepo
     audit: AuditRepo

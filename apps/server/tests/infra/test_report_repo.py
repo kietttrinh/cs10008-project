@@ -10,8 +10,9 @@ from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING
 
 import pytest
-from ogk_server.application.ports import Actor, ChildProfile, DeviceRow, NotFound, UsageTotal
+from ogk_server.application.ports import Actor, DeviceRow, EncryptedColumn, NotFound, UsageTotal
 from ogk_server.infra.db import Database
+from ogk_server.infra.field_cipher import AesGcmFieldCipher
 from ogk_server.infra.models import ChildRequest, DailyRollup, Device
 from ogk_server.infra.repositories import SqlReportRepo
 from sqlalchemy import update
@@ -109,11 +110,11 @@ async def test_f3_2_device_never_seen_has_no_snapshot(db: Database, seed: Seed) 
     assert rows == [DeviceRow(family.device_id, None, None, None, ())]
 
 
-async def test_f3_2_profile_is_the_display_name(db: Database, seed: Seed) -> None:
+async def test_f3_2_profile_is_the_display_name(db: Database, seed: Seed, field_cipher: AesGcmFieldCipher) -> None:
     family = await seed()
     async with db.read_sessions() as session:
         profile = await SqlReportRepo(session).profile(family.child_id, Actor.parent(family.parent_id))
-    assert profile == ChildProfile("enc")
+    assert field_cipher.decrypt(EncryptedColumn.CHILD_DISPLAY_NAME, family.child_id, profile.display_name_enc) == "enc"
 
 
 async def test_f3_2_report_repo_refuses_a_non_owner(db: Database, seed: Seed) -> None:
@@ -142,8 +143,8 @@ async def test_f3_2_report_repo_refuses_a_non_owner(db: Database, seed: Seed) ->
             await repo.profile(uuid.uuid4(), Actor.parent(mine.parent_id))
 
 
-async def test_f3_2_child_view_reads_its_own_child(db: Database, seed: Seed) -> None:
+async def test_f3_2_child_view_reads_its_own_child(db: Database, seed: Seed, field_cipher: AesGcmFieldCipher) -> None:
     family = await seed()
     async with db.read_sessions() as session:
         profile = await SqlReportRepo(session).profile(family.child_id, Actor.child_view(family.child_id))
-    assert profile == ChildProfile("enc")
+    assert field_cipher.decrypt(EncryptedColumn.CHILD_DISPLAY_NAME, family.child_id, profile.display_name_enc) == "enc"

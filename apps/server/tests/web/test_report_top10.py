@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 from ogk_server.application.ports import Actor
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
+from ogk_server.infra.field_cipher import AesGcmFieldCipher
 from ogk_server.infra.models import DailyRollup
 from ogk_server.infra.uow import SqlUnitOfWork
 from ogk_server.web.reports import GetChildToday, GetWeekReport
@@ -28,14 +29,6 @@ NOW = datetime(2026, 12, 19, 3, 0, tzinfo=UTC)
 TODAY = date(2026, 12, 19)
 DAYS, APPS, DOMAINS = 90, 60, 150
 BUDGET_SEC = 1.0
-
-
-class PlainCipher:
-    def encrypt(self, plaintext: str) -> str:
-        return plaintext
-
-    def decrypt(self, stored: str) -> str:
-        return stored
 
 
 def _app_sec(index: int, day: int) -> int:
@@ -63,7 +56,7 @@ def _row(child_id: uuid.UUID, day: date, type_: str, subject: str, sec: int, cou
     return {"child_id": child_id, "day": day, "type": type_, "subject": subject, "total_sec": sec, "count": count}
 
 
-async def test_f3_2_report_top10(db: Database, seed: Seed) -> None:
+async def test_f3_2_report_top10(db: Database, seed: Seed, field_cipher: AesGcmFieldCipher) -> None:
     mine, other = await seed(), await seed()
     async with db.sessions() as session, session.begin():
         await session.execute(insert(DailyRollup), _rows(mine.child_id) + _rows(other.child_id, factor=10))
@@ -72,7 +65,7 @@ async def test_f3_2_report_top10(db: Database, seed: Seed) -> None:
     actor = Actor.parent(mine.parent_id)
 
     started = time.perf_counter()
-    today = await GetChildToday(uow, PlainCipher(), clock)(actor, mine.child_id)
+    today = await GetChildToday(uow, field_cipher, clock)(actor, mine.child_id)
     today_sec = time.perf_counter() - started
     started = time.perf_counter()
     week = await GetWeekReport(uow, clock)(actor, mine.child_id)

@@ -16,7 +16,11 @@ Two kinds of session (spec T-011 §8):
   device, rejecting an unknown refresh token) never wait for the write lock. A write attempted on
   one fails with "readonly" instead of silently racing.
 
-Owner: SV-Server · Task: T-011, T-050
+``hide_parameters=True`` (T-050, T-040 review): a failed statement's error, which ends up in the
+server log with its traceback, shows the SQL but never the bound values (a child's events, emails,
+names, tokens, hashes).
+
+Owner: SV-Server · Task: T-011, T-040, T-050
 """
 
 from __future__ import annotations
@@ -28,7 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async
 
 from ogk_server.infra.models import enable_sqlite_foreign_keys
 
-SCHEMA_REVISION = "c1aee2860fb3"  # pragma: allowlist secret (Alembic revision id)
+SCHEMA_REVISION = "2bdfe649c67d"  # pragma: allowlist secret (Alembic revision id)
 """Alembic head this code expects; ``/readyz`` compares it with ``alembic_version`` (a test keeps it in sync)."""
 
 _READ_ONLY = "ogk_read_only"  # execution option set on the engine behind ``read_sessions``
@@ -39,7 +43,7 @@ class Database:
 
     def __init__(self, url: str) -> None:
         # hide_parameters: a DBAPIError's text reaches uvicorn's traceback log, outside the structlog
-        # allowlist, and its bound values are emails, names and hashes (clear text until T-051).
+        # allowlist, and its bound values are emails, names, hashes and children's events (T-040).
         self.engine: AsyncEngine = create_async_engine(url, hide_parameters=True)
         enable_sqlite_foreign_keys(self.engine.sync_engine)
         _begin_immediate_on_sqlite(self.engine)

@@ -80,7 +80,7 @@ async def test_f5_session_cookie_makes_the_parent_the_actor(
         policy = await session.scalar(select(Policy))
         actors = set(await session.scalars(select(AuditLog.actor_id)))
     assert policy is not None
-    assert policy.body["set_by"]["display"] == "enc"  # the account name, through FieldCipher (plain until T-051)
+    assert policy.body["set_by"]["display"] == "enc"  # the account name, decrypted through FieldCipher (T-051)
     assert actors == {family.parent_id}
 
 
