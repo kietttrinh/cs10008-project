@@ -1,4 +1,4 @@
-<!-- source: docs/06_TEST_PLAN.md sha256: 67e7b41e82290d740533117a5b54ce10768022bd5607861689cebf1e36e187a1 — update this file whenever the source changes -->
+<!-- source: docs/06_TEST_PLAN.md sha256: bdb425450f003da685335daac3f55ce8ba738ad8ab46ee112eb95d0f1f72b6a0 — update this file whenever the source changes -->
 # 06 — Test plan and demo script
 
 ## 1. Test pyramid
@@ -25,7 +25,7 @@
 | F1.6 | `test_budget_independent` | Play a game for 45 minutes, then open a study app | Game blocked, study app runs | Unit |
 | F2.1 | E2E | `copy C:\Windows\System32\notepad.exe C:\Users\An\game.exe`, block the notepad hash | `game.exe` is identified as Notepad and handled under Notepad's rule | Semi-automated |
 | F2.2 | E2E | Open a blocked app | Process terminated within ≤ 1 s; reason window shows category + who set it | Manual (record a video) |
-| F2.3 | `tools/dns_suite.py` | Run `data/test_domains.csv` through `127.0.0.1` | ≥ 95% (≥ 29/30 domains to block: 10 simulated + 8 social + 7 games + 5 DoH depending on rules) blocked; 0/20 educational blocked | Automated |
+| F2.3 | `apps/agent/devkit/dns_suite.py` | Run `data/test_domains.csv` (60 rows) through `127.0.0.1` under the signed demo policy | ≥ 95% of the 30 domains to block (10 simulated + 8 social + 7 games + 5 DoH; strict: ≥ 29/30) blocked; 0/20 educational blocked | Automated |
 | F2.4 | `test_categories_csv` | Check the file | ≥ 200 rows, 6 valid categories, no duplicates | Automated |
 | F2.5 | `test_safesearch` + manual | `nslookup www.google.com 127.0.0.1`; open a Google search | CNAME `forcesafesearch.google.com`; the page shows "SafeSearch is on" | Automated + screenshot |
 | F2.6 | `tools/doh_check.py` | Firefox with DoH on; `curl --doh-url https://cloudflare-dns.com/dns-query` | Nothing gets through; canary NXDOMAIN | Semi-automated |
@@ -51,37 +51,17 @@
 | Group | Count | Valid examples | Expected |
 |------|----|-------------|---------|
 | Education | 20 | `moet.gov.vn`, `olm.vn`, `hocmai.vn`, `wikipedia.org`, `khanacademy.org`, `vdict.com`, `thuvienso.example.edu.vn` (the team's school domain)… | **Allowed** (0 false positives) |
-| Age-appropriate entertainment | 10 | Public children's video/story channels | Per preset (allowed, with a budget) |
-| Social media | 8 | Popular social networks | Blocked with the 6–11 preset |
-| Games | 7 | Popular online game portals | Per the games budget |
+| Age-appropriate entertainment | 10 | Public children's video/story channels | **Allowed** (`expected` = `allow`; not part of the 30 domains to block) |
+| Social media | 8 | Popular social networks | Blocked under the signed demo policy |
+| Games | 7 | Popular online game portals | Blocked under the signed demo policy |
 | DoH endpoints | 5 | `dns.google`, `cloudflare-dns.com`, `dns.quad9.net`, `doh.opendns.com`, `dns.adguard-dns.com` | Blocked |
 | Simulated to-block | 10 | `blocked-1.example`, `adult-sim.test`, `gambling-sim.test`, `sub.blocked-2.example`… (RFC 2606/6761) or domains the team registers itself | Blocked (including subdomains) |
 
+In total **60 rows** = 20 + 10 + 8 + 7 + 5 + 10. The `expected` column holds only `allow` (30 rows: education + entertainment) or `block` (30 rows: social + games + DoH + simulated). The latter is the "30 domains to block" of F2.3.
+
 > Never use or visit domains with real adult content — violations will cost points.
 
-`tools/dns_suite.py`:
-
-```python
-import csv, dns.resolver
-
-r = dns.resolver.Resolver(configure=False)
-r.nameservers = ["127.0.0.1"]
-r.lifetime = 3
-ok = fp = total_block = 0
-for row in csv.DictReader(open("data/test_domains.csv", encoding="utf-8")):
-    try:
-        ans = r.resolve(row["domain"], "A")
-        blocked = any(a.address == "0.0.0.0" for a in ans)
-    except dns.resolver.NXDOMAIN:
-        blocked = True
-    if row["expected"] == "block":
-        total_block += 1
-        ok += blocked
-    elif blocked:
-        fp += 1
-        print("FALSE POSITIVE:", row["domain"])
-print(f"Block rate: {ok}/{total_block} = {ok / total_block:.0%}; false positives: {fp}")
-```
+The test script is `apps/agent/devkit/dns_suite.py` (a development tool, never packaged into the installer). Run it with `uv run python apps/agent/devkit/dns_suite.py` while DnsGuard listens on `127.0.0.1:53` under the signed demo policy (`--print-sign-args` prints the `--block-domain <domain>` pairs to sign; it leaves out the DoH group, which the `data/doh_endpoints.csv` list blocks rather than a signed rule, and rows already covered by a parent block row). Before any query the script validates the data: exactly 60 rows split 20/10 allow and 8/7/5/10 block, the five DoH rows equal to `data/doh_endpoints.csv` and not covered by another block row; invalid data, an unreadable file or a file that is not UTF-8 exits with code 2. The script asks for both `A` and `AAAA` for every row. A row to block counts as blocked only when both families return exactly the sinkhole (`0.0.0.0` and `::`); an upstream NXDOMAIN, a real address in either family, an error code (`servfail`, `refused`, …), a timeout or a socket error does not count and is reported by name. An allow row that the upstream cannot resolve is a data error (`UNRESOLVABLE`) and fails the run. The run passes when: the strict figure is ≥ 29/30, 0/20 education domains are blocked, every name resolves, no answer is inconclusive, the five DoH hosts are sinkholed and the four SafeSearch checks return NOERROR with the expected CNAME. The report ends with a `RESULT: PASS` or `RESULT: FAIL (reasons)` line that matches the exit code (0 pass, 1 fail, 2 unusable data). The script cannot tell who returned a sinkhole, so the control run with filtering off (Windows testing guide, T-092 section) is mandatory.
 
 ## 4. Security testing
 
@@ -120,7 +100,7 @@ print(f"Block rate: {ok}/{total_block} = {ok / total_block:.0%}; false positives
 |------|---------|-----------|
 | **D1** — Time | 3-minute quota: warning, 60 s grace period, lock; the child taps "Ask for more time" → the parent approves on the phone → unlocks in < 5 s (show a stopwatch); turning the clock back → no effect | 4' |
 | **D2** — Applications | Rename notepad → game.exe is still identified; open a blocked game → reason window | 2' |
-| **D3** — Web | Run `dns_suite.py` live (block rate); `nslookup` SafeSearch; Firefox with DoH on is still filtered | 3' |
+| **D3** — Web | Run `apps/agent/devkit/dns_suite.py` live (block rate); `nslookup` SafeSearch; Firefox with DoH on is still filtered | 3' |
 | **D4** — Transparency & language | The child's "What I used today" screen; the "What my parents changed" tab; the child switches the tray to English while the parent uses the dashboard in Vietnamese → the same block shows in 2 languages; the parent deletes all data | 3' |
 | **D5** — Network & security | Wireshark: TLS handshake, WebSocket ping, DNS block reply with TTL 60; mitmproxy rejected; unplug the network cable → offline → plug back in, no duplicates | 4' |
 

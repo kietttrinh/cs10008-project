@@ -15,12 +15,14 @@ import sys
 import threading
 import time
 import uuid
+from pathlib import PureWindowsPath
 
 import pytest
 from ogk_agent.ipc.pipe_server import FrameEnd, PipeClosed, PipeNameTaken
 from ogk_agent.platform.windows.pipe import WindowsPipeServer
 from ogk_agent.platform.windows.pipe_api import PIPE_SDDL, Win32PipeApi
 from ogk_agent.platform.windows.pipe_client import Win32PipeClient
+from ogk_agent.platform.windows.process_image import PROCESS_QUERY_LIMITED_INFORMATION, Win32ProcessImage
 from ogk_core.protocol import ipc
 
 pytestmark = [pytest.mark.windows, pytest.mark.skipif(sys.platform != "win32", reason="needs Windows named pipes")]
@@ -34,7 +36,14 @@ def _name() -> str:
 
 
 def _server(name: str, sddl: str = _TEST_SDDL) -> WindowsPipeServer:
-    return WindowsPipeServer(Win32PipeApi(name=name, sddl=sddl))
+    # The process image can differ from sys.executable when a venv uses a launcher executable.
+    processes = Win32ProcessImage()
+    handle = processes.open_process(os.getpid(), PROCESS_QUERY_LIMITED_INFORMATION)
+    try:
+        image = PureWindowsPath(processes.image(handle))
+    finally:
+        processes.close(handle)
+    return WindowsPipeServer(Win32PipeApi(name=name, sddl=sddl, image_path=image))
 
 
 def _receive(client: Win32PipeClient, size: int) -> bytes:
