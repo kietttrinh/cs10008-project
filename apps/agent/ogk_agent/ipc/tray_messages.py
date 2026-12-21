@@ -14,7 +14,13 @@ from typing import Literal
 from ogk_core.domain.today_usage import UsageRow
 from ogk_core.protocol import ipc
 
-from ogk_agent.service.bus_messages import ChildRequested, ForegroundReported, LockShown, UserInput
+from ogk_agent.service.bus_messages import (
+    ChildRequested,
+    ForegroundReported,
+    LockShown,
+    RequestAnswered,
+    UserInput,
+)
 
 DecisionKind = Literal["app", "domain", "schedule", "quota"]
 
@@ -23,6 +29,7 @@ DecisionKind = Literal["app", "domain", "schedule", "quota"]
 _SUBJECT_MAX = 253
 _CODE_MAX = 64
 _CATEGORY_MAX = 32
+_REQUEST_ID_MAX = 64
 _MAX_WARN_MIN = 60
 _MAX_GRACE_SEC = 300
 
@@ -48,10 +55,22 @@ def bus_event(message: ipc.TrayToService, session_id: int) -> object | None:
             return UserInput(idle_sec)
         case ipc.ForegroundApp(exe=exe):
             return ForegroundReported(exe)
-        case ipc.ChildRequest(kind=kind, subject=subject, minutes=minutes):
-            return ChildRequested(kind, subject, minutes)  # the coded reason is wired by T-048/T-049
+        case ipc.ChildRequest(kind=kind, subject=subject, minutes=minutes, reason=reason):
+            return ChildRequested(kind, subject, minutes, reason, session_id)
         case _:
             return None
+
+
+def request_update(answer: RequestAnswered) -> ipc.RequestUpdate:
+    """The tray message for what became of a child's request. Codes only; long values are cut."""
+    return ipc.RequestUpdate(
+        request_id=answer.request_id[:_REQUEST_ID_MAX],
+        status=answer.status,
+        kind=answer.kind,
+        subject=answer.subject[:_SUBJECT_MAX],
+        minutes=answer.minutes,
+        reason_code=answer.reason_code[:_CODE_MAX],
+    )
 
 
 def decision_view(
