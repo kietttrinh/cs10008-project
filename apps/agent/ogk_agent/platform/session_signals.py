@@ -121,6 +121,10 @@ class SessionInfo(Protocol):
         """Id of the session at the physical console, or None when nobody is there."""
         ...
 
+    def logged_on_console_session(self) -> int | None:
+        """Return the active console session only once a user is logged on."""
+        ...
+
     def session_of_pid(self, pid: int) -> int | None:
         """Session id a process runs in, or None when the process is gone."""
         ...
