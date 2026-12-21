@@ -9,14 +9,15 @@ adapters live in ``infra/``. Usage, as in 05 §3.2::
         ...
         await u.commit()  # leaving the block without commit rolls everything back
 
-Owner: SV-Server · Task: T-011, T-012, T-020, T-050, T-051
+Owner: SV-Server · Task: T-011, T-012, T-020, T-040, T-050, T-051
 """
 
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from enum import StrEnum
 from types import TracebackType
 from typing import Any, Literal, Protocol, Self, get_args
@@ -467,6 +468,54 @@ class PolicyRepo(Protocol):
         ...
 
 
+@dataclass(frozen=True)
+class EventRow:
+    """One usage event ready to store: the 7 fields of F3 + ``eid`` (PRIVACY.md §1).
+
+    ``device_id`` is the authenticated device's, never the body's (T-040 Q2).
+
+    Owner: SV-Server · Task: T-040
+    """
+
+    eid: uuid.UUID
+    ts: datetime  # timezone-aware
+    device_id: uuid.UUID
+    child_id: uuid.UUID
+    type: str
+    subject: str  # app name or eTLD+1 (NT2)
+    duration_sec: int
+    policy_id: uuid.UUID
+
+
+class EventRepo(Protocol):
+    """Usage events (``usage_event``), written only for the child of a ``child-view`` actor (04 §5.5)."""
+
+    async def add_new(self, rows: Sequence[EventRow], actor: Actor) -> set[uuid.UUID]:
+        """Insert the rows whose ``eid`` is new; return those ``eid``s (the rest already existed).
+
+        Only a ``child-view`` actor, and every row must belong to ``actor.child_id``: otherwise
+        ``NotFound`` and nothing is written (anti-IDOR). Atomic per row, so two concurrent calls
+        never both report the same ``eid`` as new.
+        """
+        ...
+
+    async def existing(self, eids: Sequence[uuid.UUID]) -> set[uuid.UUID]:
+        """The ``eid``s among ``eids`` already stored (a read; used to tell a pure resend from new rows)."""
+        ...
+
+
+class EventQuota(Protocol):
+    """Accepted usage events per device per server day (``infra.event_quota.DailyEventQuota``, T-040)."""
+
+    def reserve(self, device_id: uuid.UUID, day: date, count: int) -> bool:
+        """Atomically count ``count`` events if they fit; False (nothing counted) if they would not."""
+        ...
+
+    def release(self, device_id: uuid.UUID, day: date, count: int) -> None:
+        """Give back reserved events that were not stored."""
+        ...
+
+
 class AuditRepo(Protocol):
     async def append(
         self,
@@ -532,6 +581,7 @@ class UnitOfWork(Protocol):
     enroll_codes: EnrollCodeRepo
     refresh_tokens: RefreshTokenRepo
     policies: PolicyRepo
+    events: EventRepo
     audit: AuditRepo
 
     async def __aenter__(self) -> Self: ...
