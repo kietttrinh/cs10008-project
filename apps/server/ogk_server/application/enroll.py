@@ -34,7 +34,7 @@ from ogk_server.application.tokens import issue_token_pair
 ENROLL_CODE_TTL = timedelta(minutes=10)
 # Version of PRIVACY.md the parent must have seen before pairing (Decree 13/2023). A test pins the
 # file's SHA-256 per version: changing PRIVACY.md fails it until this is bumped.
-CONSENT_VERSION = "2026-12-20"
+CONSENT_VERSION = "2026-12-21"
 
 
 class ConsentOutdated(Exception):

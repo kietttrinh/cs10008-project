@@ -22,7 +22,7 @@ from ogk_agent.ipc import tray_messages
 from ogk_agent.ipc.pipe_server import PipeConnection, PipeNameTaken, PipeServer
 from ogk_agent.ipc.tray_conversation import TrayConversation
 from ogk_agent.ipc.tray_link import TrayLink
-from ogk_agent.ipc.tray_presence import TrayPresence
+from ogk_agent.ipc.tray_presence import HelloAdmission, HelloCommit, TrayPresence
 from ogk_agent.ipc.tray_status import StatusFeed, StatusProvider, TodayFeed, TodayProvider
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
 from ogk_agent.platform.session_signals import SessionInfo
@@ -33,6 +33,8 @@ from ogk_agent.service.bus_messages import (
     LockRequested,
     PolicyActivated,
     QuotaWarning,
+    RequestAnswered,
+    RequestOffered,
     SessionChanged,
     UnlockGranted,
 )
@@ -87,10 +89,12 @@ class TrayBridge(Module):
         send_lock_now: bool,
         timings: BridgeTimings = BridgeTimings(),
         queue_size: int = _QUEUE_SIZE,
+        admit_hello: HelloAdmission | None = None,
+        commit_hello: HelloCommit | None = None,
     ) -> None:
         super().__init__(bus, ctx)
         self._server = server
-        self._presence = TrayPresence(bus, sessions)
+        self._presence = TrayPresence(bus, sessions, admit_hello=admit_hello, commit_hello=commit_hello)
         self._feed = StatusFeed(ctx.clock, status, self.send, interval_sec=timings.status_sec)
         self._today = TodayFeed(ctx.clock, today, self.send, interval_sec=timings.status_sec)
         self._send_lock_now = send_lock_now  # False in overlay mode: the coordinator shows the lock
@@ -109,6 +113,7 @@ class TrayBridge(Module):
             self.bus.subscribe(event_type, self._on_notice)
         self.bus.subscribe(PolicyActivated, self._on_policy)
         self.bus.subscribe(UnlockGranted, self._on_unlock)
+        self.bus.subscribe(RequestAnswered, self._on_request_answered)
         self.bus.subscribe(SessionChanged, self._presence.session_changed)
 
     async def start(self) -> None:
@@ -220,6 +225,19 @@ class TrayBridge(Module):
                 return ipc.ShowBlocked(decision=view)
             case _:
                 return None
+
+    async def _on_request_answered(self, event: RequestAnswered) -> None:
+        """Show the child what became of a request. The bridge only forwards: the service decided.
+
+        An answer meant for another session is dropped here (it could carry another child's subject).
+        `RequestOffered` is published only when the message was really queued for the tray, because
+        the service keeps a decision until a tray has heard it.
+        """
+        session = self._presence.owner_session()
+        if session is None or (event.session_id is not None and event.session_id != session):
+            return
+        if self.send(tray_messages.request_update(event)):
+            await self.bus.publish(RequestOffered(event.request_id, session))
 
     async def _on_policy(self, event: PolicyActivated) -> None:
         # Remembered even before start(): the cached policy is announced while modules start.
