@@ -94,6 +94,7 @@
   "request.wrong_block.invalid_subject": "Chỉ nhập tên miền (vd: study.example) hoặc tên ứng dụng (vd: calc.exe), không dán URL hay khoảng trắng.",
   "request.status.pending": "Đã gửi yêu cầu tới bố mẹ. Chờ bố mẹ duyệt nhé.",
   "request.status.pending_timeout": "Chưa thấy phản hồi — con có thể hỏi bố mẹ hoặc gửi lại nhé.",
+  "request.status.send_failed": "Không kết nối được với OGK lúc này. Con thử gửi lại nhé.",
   "request.status.wrong_block_sent": "Đã gửi báo cáo chặn nhầm cho {subject} tới bố mẹ!",
   "request.status.approved_minutes": {
     "other": "Bố mẹ đã đồng ý cộng thêm {formatted} phút!"

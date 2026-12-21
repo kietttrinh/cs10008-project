@@ -16,7 +16,7 @@ from ogk_core.i18n.translator import Translator
 from ogk_core.protocol import ipc
 
 RequestKind = Literal["more_time", "wrong_block"]
-StatusKind = Literal["", "pending", "timeout", "sent", "approved", "rejected"]
+StatusKind = Literal["", "pending", "timeout", "error", "sent", "approved", "rejected"]
 
 MINUTE_PRESETS: tuple[int, ...] = (15, 30, 45, 60)
 REASONS: tuple[ipc.RequestReason, ...] = ("homework", "unfinished", "other")
@@ -107,6 +107,7 @@ class RequestPresenter:
         self._pending_since: float | None = None
         self._pending_request_id: str | None = None
         self._pending_timed_out: bool = False
+        self._send_failed_kind: RequestKind | None = None
         self._wrong_block_sent_subject: str = ""
         self._last_updates: dict[RequestKind, ipc.RequestUpdate | None] = {
             "more_time": None,
@@ -134,6 +135,19 @@ class RequestPresenter:
     def on_disconnected(self) -> RequestSnapshot:
         """Release local more_time pending lock when the service pipe disconnects."""
         self._clear_pending(timed_out=False)
+        self._send_failed_kind = None
+        if (upd := self._last_updates["more_time"]) is not None and upd.status == "pending":
+            self._last_updates["more_time"] = None
+        return self.snapshot()
+
+    def mark_send_failed(self, kind: RequestKind) -> RequestSnapshot:
+        """Release lock / clear fake sent state and show a retryable error when pipe send fails."""
+        if kind == "more_time":
+            self._clear_pending(timed_out=False)
+        else:
+            self._wrong_block_sent_subject = ""
+        self._last_updates[kind] = None
+        self._send_failed_kind = kind
         return self.snapshot()
 
     def open(self, kind: RequestKind, subject: str = "") -> RequestSnapshot:
@@ -141,6 +155,8 @@ class RequestPresenter:
         self._refresh_pending_expiry()
         self.kind = kind
         self._wrong_block_sent_subject = ""
+        if self._send_failed_kind == kind:
+            self._send_failed_kind = None
         if kind == "more_time":
             if not self.more_time_pending:
                 self.minutes = MINUTE_PRESETS[0]
@@ -169,6 +185,8 @@ class RequestPresenter:
         if self.subject:
             self._wrong_block_sent_subject = ""
             self._last_updates["wrong_block"] = None
+            if self._send_failed_kind == "wrong_block":
+                self._send_failed_kind = None
         return self.snapshot()
 
     def build_request(self) -> ipc.ChildRequest | None:
@@ -191,6 +209,8 @@ class RequestPresenter:
         if req is None:
             return None, self.snapshot()
         self._last_updates[req.kind] = None
+        if self._send_failed_kind == req.kind:
+            self._send_failed_kind = None
         if req.kind == "more_time":
             self.more_time_pending = True
             self._pending_since = self._clock()
@@ -225,6 +245,8 @@ class RequestPresenter:
 
     def _status_view(self) -> tuple[StatusKind, str]:
         self._refresh_pending_expiry()
+        if self._send_failed_kind == self.kind:
+            return "error", self.tr.t("request.status.send_failed")
         if self.kind == "more_time" and self.more_time_pending:
             return "pending", self.tr.t("request.status.pending")
         if self.kind == "more_time" and self._pending_timed_out:
