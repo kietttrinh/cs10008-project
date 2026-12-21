@@ -1,16 +1,11 @@
-"""WTS: which session is at the console, and which session a process runs in.
+"""WTS session queries used by the gate, process monitor and T-101 tray launcher.
 
-Only the two pywin32 calls live here; the "no session" conversion is the pure
-`normalise_session_id` (tested on any OS). The fake is `platform/fake/session.py`.
-Launching the tray with CreateProcessAsUser is a later task (T-022 / T-023).
-
-Owner: SV-Client - Task: T-021
+Owner: SV-Client · Task: T-101
 """
 
 from __future__ import annotations
 
-import pywintypes
-import win32ts
+from typing import Any
 
 from ogk_agent.platform.session_signals import SessionInfo, normalise_session_id
 
@@ -18,16 +13,49 @@ __all__ = ["SessionInfo", "WtsSessionInfo"]
 
 
 class WtsSessionInfo:
-    """`SessionInfo` port backed by the Windows Terminal Services API.
+    """Ask Windows which session owns the physical console or a process.
 
-    Owner: SV-Client - Task: T-021
+    Owner: SV-Client · Task: T-101
     """
 
+    def __init__(self, *, wts: Any = None) -> None:
+        self._wts = wts
+
+    def _api(self) -> Any:
+        if self._wts is not None:
+            return self._wts
+        import win32ts
+
+        return win32ts
+
     def active_console_session(self) -> int | None:
-        return normalise_session_id(win32ts.WTSGetActiveConsoleSessionId())
+        return normalise_session_id(self._api().WTSGetActiveConsoleSessionId())
+
+    def logged_on_console_session(self) -> int | None:
+        """An attached Winlogon session becomes eligible only when it has a user.
+
+        Owner: SV-Client · Task: T-101
+        """
+        session = self.active_console_session()
+        if session is None:
+            return None
+        wts = self._api()
+        try:
+            server = wts.WTS_CURRENT_SERVER_HANDLE
+            if wts.WTSQuerySessionInformation(server, session, wts.WTSConnectState) != wts.WTSActive:
+                return None
+            # The name answers only whether logon finished. It is never stored or logged.
+            if wts.WTSQuerySessionInformation(server, session, wts.WTSUserName):
+                return session
+        except Exception as error:
+            if not isinstance(error, OSError) and not hasattr(error, "winerror"):
+                raise
+        return None
 
     def session_of_pid(self, pid: int) -> int | None:
         try:
-            return normalise_session_id(win32ts.ProcessIdToSessionId(pid))
-        except pywintypes.error:  # no such process, or access denied
-            return None
+            return normalise_session_id(self._api().ProcessIdToSessionId(pid))
+        except Exception as error:
+            if isinstance(error, OSError) or hasattr(error, "winerror"):
+                return None
+            raise

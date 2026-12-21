@@ -37,9 +37,10 @@
 | T-031 | F2.3 | 4 | Client | Cấu hình DNS adapter IPv4+IPv6, upstream từ DHCP, khôi phục khi gỡ | T-005 |
 | T-032 | F2.4 | 4 | Server | Import `categories.csv` vào policy, API quản lý danh sách app/miền | T-020 |
 | T-033 | F2.5 | 4 | Client | SafeSearch ✅ — kiểm chứng trên Windows bằng `nslookup` và trình duyệt | T-031 |
-| T-034 | F2.3,F2.4 | 4 | UI | `data/categories.csv` (≥ 200 mục) + `data/test_domains.csv` (50 + 20) — Client duyệt | — |
+| T-034 | F2.3,F2.4 | 4 | UI | `data/categories.csv` (≥ 200 mục) + `data/test_domains.csv` (60 dòng: 20 giáo dục + 10 giải trí + 8 MXH + 7 game + 5 DoH + 10 mô phỏng) — Client duyệt | — |
 | T-035 | F2.2,NT4 | 4 | UI | Cửa sổ lý do chặn (tray) + trang quản lý danh sách app/miền (dashboard) | T-016, T-032 |
 | T-040 | F3.1 | 5 | Server | `POST /events:batch` idempotent, gzip, ghi đè device/child theo token | T-012 |
+| T-102 | F3.1,F4.6,NT2 | 7 | Client | Handle event receipts and upload errors, cap requests per heartbeat round, and send gzip batches with plain JSON fallback (spec `docs/specs/T-102.md`) | T-014 |
 | T-041 | F3.2 | 5 | Server | Rollup worker + use case báo cáo ngày/tuần, top 10 → view model | T-040 |
 | T-042 | F3.3,NT5 | 5 | UI | Tray "Hôm nay em đã dùng gì" (từ `TodayReport`) | T-016 |
 | T-043 | F3.2 | 5 | UI | Dashboard: biểu đồ Chart.js, top 10, số lần chặn, danh sách yêu cầu | T-041 |
@@ -62,6 +63,7 @@
 | T-057 | — | 6 | Server | Lab Wireshark L4–L7, L10 (TCP/TLS, giải mã, WebSocket, keep-alive, offline) | T-044 |
 | T-058 | — | 6 | UI | Lab content negotiation (`Accept-Language`, `Vary`) + HTMX request/response | T-072 |
 | T-060 | — | 7 | Client | Đóng gói PyInstaller onedir + installer Inno Setup + gỡ sạch | all |
+| T-101 | #112 | 7 | Client | Khởi chạy và giám sát tray trong phiên console Windows để bảo đảm NT1 | all |
 | T-061 | — | 7 | Server | Pen-test nội bộ S1–S12, backup, đo độ trễ (`latency_probe.py`) | all |
 | T-062 | — | 7 | UI | Chạy toàn bộ test plan, ảnh VI/EN 360 px, dàn dựng và quay video demo D1–D5 | all |
 | T-063 | F1.7 | 7 | Server+UI | (Có thì tốt) Thưởng giờ theo nhiệm vụ | T-044 |
@@ -82,3 +84,4 @@
 | T-096 | F5,F6 | — | UI | **(ĐỀ XUẤT, chờ SV-UI xác nhận)** Trang đăng ký phụ huynh (bước 1 nhập email, bước 2 `/complete-signup` chọn tên và mật khẩu), quên mật khẩu và đặt mật khẩu mới; ô bẫy ẩn `homepage` trên hai form gửi mail; một script đọc token trong `#` dùng chung cho hai trang mở từ link; ẩn liên kết "Tạo tài khoản" khi đăng ký đóng (`LoginVM.registration_open`); HTMX hiện lỗi 400/403/422/429; chuỗi VI/EN (spec `docs/specs/T-085.md` §10) | T-025, T-085 |
 | T-097 | F5,NT4 | — | Client (+UI) | **(ĐỀ XUẤT, chờ SV-Client xác nhận)** Agent không bao giờ bỏ chính sách đã ký chỉ vì `set_by.display` không hợp lệ: kiểm chữ ký trước, tên sai (kể cả rỗng) thành dấu hiệu dự phòng hiển thị `t("rule.set_by.fallback")`, kể cả mục lịch sử cũ, không ghi chuỗi lạ vào log hay `rule_diff`; `lock_now` hiện người ra lệnh đã ký thay cho tác giả chính sách (đụng T-078, T-045, T-080; đổi `ipc.py` thì nhãn `contract`) (spec `docs/specs/T-085.md` §9 mục 1–2) | T-085 |
 | T-099 | F5 | — | Server (+UI) | TOTP và mã khôi phục cho phụ huynh (tách khỏi T-050 ngày 2026-12-17, làm sau T-085): bật/tắt TOTP (RFC 6238, không nhận lại mã của một bước đã dùng), 10 mã khôi phục dùng một lần (chỉ lưu SHA-256, tạo bộ mới thì bộ cũ hết hiệu lực); đăng nhập hai bước (hàng phiên `mfa_pending`, cookie riêng hạn 5 phút); bộ đếm lỗi TOTP và thời gian khóa **tách riêng** khỏi `failed_logins`/`locked_until` (đặt lại mật khẩu và `unlock-parent` không đụng tới); compare-and-set `pw_hash` khi tạo hàng `mfa_pending`, bước nhập mã nâng hàng pending thành phiên trong một transaction, chỉ khi hàng còn tồn tại (spec T-085 §3.14); lệnh CLI `disable-totp --email` (chuyển từ T-085, dùng mail `mail.totp_disabled` của T-085); các test TOTP của spec T-085 §2.2 và §2.3 | T-050, T-085 |
+| T-100 | NT3,F4.2 | 5 | Client | **(ĐỀ XUẤT, chờ SV-Client xác nhận)** Phía service của yêu cầu từ trẻ (NT3): nhận `ChildRequest` từ tray, giữ nguyên `reason` và `minutes` (hiện `ChildRequested` bỏ `reason`), gắn yêu cầu với trẻ của phiên Windows theo T-084 (không tin `child_id` từ tray), kiểm lại `subject` chỉ là tên miền hoặc tên `*.exe` trước khi gửi, gửi lên server qua T-048 (`eid` UUIDv7 để gửi lại không tạo bản trùng) bằng outbox khi mất mạng; chặn spam (một `more_time` đang chờ cho mỗi trẻ, giới hạn `wrong_block`); phát `RequestUpdate` về tray (`pending` khi đã nhận, `approved`/`rejected` khi server quyết định, kèm `kind`) để tray nhả khóa chờ; không đổi schema sự kiện, cập nhật `PRIVACY.md` nếu cần (phát hiện khi review PR #101: không module nào của agent phát `RequestUpdate`, nên khóa chờ của tray không bao giờ nhả; tray phải chỉ gửi `child_request_submitted`) | T-015, T-048, T-049 |

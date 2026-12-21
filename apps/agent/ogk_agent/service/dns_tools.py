@@ -74,7 +74,7 @@ def doh_apply(
     A failed apply raises. A failing status query after a finished apply gives None, so the caller
     can report it separately instead of calling the finished apply a failure.
 
-    Owner: SV-Client · Tasks: T-081, T-083
+    Owner: SV-Client · Tasks: T-081, T-082, T-083
     """
     if dot_server is None:
         blocker.apply(endpoints, allow_proxy=allow_proxy)
