@@ -90,11 +90,15 @@ class TrayConnected:
     """The tray said Hello on the pipe: a visible UI exists, so enforcement may start (NT1)."""
 
     session_id: int
+    pid: int | None = None
+    creation_time: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class TrayLost:
     """The tray pipe closed or the tray stopped answering: enforcement must stop (NT1)."""
+
+    session_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

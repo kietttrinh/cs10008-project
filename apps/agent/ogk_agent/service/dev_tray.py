@@ -147,6 +147,9 @@ class CurrentSessionAsConsole:
 
         return self._real.session_of_pid(os.getpid())
 
+    def logged_on_console_session(self) -> int | None:
+        return self.active_console_session()
+
     def session_of_pid(self, pid: int) -> int | None:
         return self._real.session_of_pid(pid)
 

@@ -47,6 +47,14 @@ class TrayLink:
     def session_id(self) -> int | None:
         return self._connection.session_id
 
+    @property
+    def peer_pid(self) -> int | None:
+        return self._connection.peer_pid
+
+    @property
+    def peer_creation_time(self) -> int | None:
+        return self._connection.peer_creation_time
+
     def start(self) -> None:
         if self._writer is None and not self._closed:
             self._writer = asyncio.create_task(self._write(), name="ogk-tray-writer")

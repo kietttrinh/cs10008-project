@@ -14,7 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from ogk_agent.ipc.pipe_server import PipeNameTaken
-from ogk_agent.platform.ports import NamedPipeApi
+from ogk_agent.platform.ports import NamedPipeApi, PipePeer
 
 _GUARD_SEC = 5.0  # a call that never ends fails the test instead of hanging it
 
@@ -25,7 +25,7 @@ class _Handle:
 
     kind: str
     is_set: bool = False
-    session_id: int | None = None
+    peer: PipePeer | None = None
 
 
 class FakeNamedPipeApi(NamedPipeApi):
@@ -44,15 +44,15 @@ class FakeNamedPipeApi(NamedPipeApi):
         self.connect_calls = self.read_calls = self.write_calls = 0
         self.pending_calls = 0  # blocking calls that have not returned yet
         self._changed = threading.Condition()
-        self._clients: deque[int | None] = deque()
+        self._clients: deque[PipePeer | None] = deque()
         self._inbound = bytearray()
         self._client_gone = False
 
     # ------------------------------------------------------------- the client side
 
-    def client_connect(self, session_id: int | None = 1) -> None:
+    def client_connect(self, session_id: int | None = 1, *, image_matches: bool = True) -> None:
         with self._changed:
-            self._clients.append(session_id)
+            self._clients.append(PipePeer(session_id) if image_matches else None)
             self._changed.notify_all()
 
     def client_send(self, data: bytes) -> None:
@@ -97,7 +97,7 @@ class FakeNamedPipeApi(NamedPipeApi):
             self._block(lambda: stop.is_set or bool(self._clients))
             if stop.is_set:
                 return False
-            handle.session_id = self._clients.popleft()
+            handle.peer = self._clients.popleft()
             self._client_gone = False
             return True
 
@@ -125,14 +125,15 @@ class FakeNamedPipeApi(NamedPipeApi):
             self.written.append(data)
             return True
 
-    def client_session(self, pipe: object) -> int | None:
-        return self._handle(pipe).session_id
+    def client_peer(self, pipe: object) -> PipePeer | None:
+        return self._handle(pipe).peer
 
     def disconnect(self, pipe: object) -> None:
-        self._handle(pipe).session_id = None
+        self._handle(pipe).peer = None
         with self._changed:
             self.disconnects += 1
             self._inbound.clear()
+            self._changed.notify_all()
 
     def close(self, handle: object) -> None:
         self.open_handles.remove(self._handle(handle))
