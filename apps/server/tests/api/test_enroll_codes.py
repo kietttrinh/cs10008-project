@@ -90,7 +90,8 @@ async def test_f4_5_enroll_code_for_other_parents_child_is_404(
     assert await _codes(db) == 0
 
 
-@pytest.mark.parametrize("version", ["2026-01-01", "2026-12-19"])  # 2026-12-19 = the T-032 text, before daily_rollup
+# 2026-12-19 and 2026-12-20 are the T-032 and T-100 texts, before the daily_rollup row.
+@pytest.mark.parametrize("version", ["2026-01-01", "2026-12-19", "2026-12-20"])
 async def test_f4_5_outdated_consent_is_409(
     call: Call, family: Family, login: ParentLogin, db: Database, version: str
 ) -> None:
