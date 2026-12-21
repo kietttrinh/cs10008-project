@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import hashlib
 import re
+import uuid
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 import pytest
 from argon2 import PasswordHasher
 from ogk_server.api.problems import PROBLEM_JSON
+from ogk_server.application.ports import EncryptedColumn
 from ogk_server.auth.passwords import PasswordService
 from ogk_server.auth.sessions import hash_session_id
 from ogk_server.infra.db import Database
@@ -27,6 +29,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     import httpx
+    from conftest import Seed
     from fastapi import FastAPI
     from ogk_server.infra.clock import FixedClock
 
@@ -49,13 +52,15 @@ def cheap_argon2(app: FastAPI) -> None:
 
 @pytest.fixture
 async def account(app: FastAPI, db: Database) -> Parent:
-    """Lan's account, created as T-085 will: HMAC email hash, Argon2id hash, name through FieldCipher."""
+    """Lan's account, created as T-085 will: HMAC email hash, Argon2id hash, AES-GCM email and name."""
+    pid, cipher = uuid.uuid4(), app.state.field_cipher
     async with db.sessions() as session, session.begin():
         parent = Parent(
-            email_enc=EMAIL,
+            id=pid,
+            email_enc=cipher.encrypt(EncryptedColumn.PARENT_EMAIL, pid, EMAIL),
             email_hash=app.state.email_hasher.hash(EMAIL),
             pw_hash=CHEAP.hash(RIGHT_PW),
-            account_name_enc="Mẹ Lan",
+            account_name_enc=cipher.encrypt(EncryptedColumn.PARENT_ACCOUNT_NAME, pid, "Mẹ Lan"),
         )
         session.add(parent)
     return parent
@@ -169,6 +174,31 @@ async def test_f5_session_endpoint_gives_name_locale_and_csrf_token(call: Call, 
     assert response.status_code == 200, response.text
     (row,) = await _sessions(db)
     assert response.json() == {"account_name": "Mẹ Lan", "locale": "vi", "csrf_token": row.csrf_secret}
+
+
+async def test_f5_session_decrypts_account_name(call: Call, account: Parent, db: Database) -> None:
+    """T-051: the stored name is AES-GCM ciphertext; the dashboard still gets the clear name."""
+    async with db.sessions() as session:
+        stored = await session.scalar(select(Parent.account_name_enc).where(Parent.id == account.id))
+    assert stored is not None and "Mẹ" not in stored
+    sid = _sid(await _login(call))
+    response = await call("GET", "/api/v1/auth/session", headers={"Cookie": f"ogk_sid={sid}"}, peer=PARENT_IP)
+    assert response.json()["account_name"] == "Mẹ Lan"
+
+
+async def test_f5_tampered_field_is_500_not_fallback(call: Call, account: Parent, db: Database, seed: Seed) -> None:
+    """A name moved from another parent's row (or edited by hand) never shows: 500, column-only log."""
+    other = await seed()
+    async with db.sessions() as session, session.begin():
+        foreign = await session.scalar(select(Parent.account_name_enc).where(Parent.id == other.parent_id))
+        await session.execute(update(Parent).where(Parent.id == account.id).values(account_name_enc=foreign))
+    sid = _sid(await _login(call))
+    with capture_logs() as logs:
+        response = await call("GET", "/api/v1/auth/session", headers={"Cookie": f"ogk_sid={sid}"}, peer=PARENT_IP)
+    _assert_problem(response, 500, "internal_error")
+    assert set(response.json()) == {"type", "title", "status", "code"}  # no stored text, no detail
+    failed = [entry for entry in logs if entry["event"] == "field_decrypt_failed"]
+    assert failed == [{"event": "field_decrypt_failed", "code": "parent:account_name_enc", "log_level": "error"}]
 
 
 async def test_f5_session_endpoint_without_cookie_is_401(call: Call) -> None:
@@ -324,10 +354,7 @@ async def test_f5_expired_sessions_are_deleted_at_login(
 
 
 async def test_f5_no_plaintext_secrets_in_db(call: Call, app: FastAPI, account: Parent, db: Database) -> None:
-    """A leaked database holds no password, no session id and no email in the lookup column.
-
-    ``email_enc`` and ``account_name_enc`` are still clear text until T-051 (spec T-050 §8 R3).
-    """
+    """A leaked database holds no password, no session id, and no email or name in clear text (T-051)."""
     sid = _sid(await _login(call))
     async with db.sessions() as session:
         parent = await session.get(Parent, account.id)
@@ -336,4 +363,5 @@ async def test_f5_no_plaintext_secrets_in_db(call: Call, app: FastAPI, account: 
     assert parent.pw_hash.startswith("$argon2id$") and RIGHT_PW not in parent.pw_hash
     assert parent.email_hash == app.state.email_hasher.hash(EMAIL)  # keyed HMAC, not a plain SHA-256
     assert parent.email_hash != hashlib.sha256(EMAIL.encode()).hexdigest()
+    assert EMAIL not in parent.email_enc and "Mẹ" not in parent.account_name_enc  # AES-256-GCM (T-051)
     assert [r.id_hash for r in rows] == [hash_session_id(sid)] and sid not in repr([r.id_hash for r in rows])

@@ -9,7 +9,7 @@ adapters live in ``infra/``. Usage, as in 05 §3.2::
         ...
         await u.commit()  # leaving the block without commit rolls everything back
 
-Owner: SV-Server · Task: T-011, T-012, T-020, T-050
+Owner: SV-Server · Task: T-011, T-012, T-020, T-050, T-051
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from enum import StrEnum
 from types import TracebackType
 from typing import Any, Literal, Protocol, Self, get_args
 
@@ -178,8 +179,13 @@ class ChildRepo(Protocol):
         """The child if ``actor`` may see it; ``NotFound`` otherwise. There is no ``get`` without an actor."""
         ...
 
-    async def add(self, actor: Actor, display_name_enc: str, birth_year: int, age_preset: str) -> ChildRecord:
-        """A new child of ``actor`` (parent only, else ``NotFound``); ``parent_id`` comes from the actor."""
+    async def add(
+        self, actor: Actor, child_id: uuid.UUID, display_name_enc: str, birth_year_enc: str, age_preset: str
+    ) -> ChildRecord:
+        """A new child ``child_id`` of ``actor`` (parent only, else ``NotFound``); ``parent_id`` comes from the actor.
+
+        ``child_id`` is chosen by the use case so the encrypted name and year are bound to it (spec T-051 D1).
+        """
         ...
 
     async def count_of(self, actor: Actor) -> int:
@@ -279,12 +285,47 @@ class SessionIds(Protocol):
     def new_csrf_secret(self) -> str: ...
 
 
+class EncryptedColumn(StrEnum):
+    """Every encrypted column, as the ``table:column`` part of its AAD (04 §4.1). A closed list.
+
+    T-085 adds ``signup_request:email_enc``; the value never changes once rows use it.
+    """
+
+    PARENT_EMAIL = "parent:email_enc"
+    PARENT_ACCOUNT_NAME = "parent:account_name_enc"
+    PARENT_TOTP = "parent:totp_secret_enc"  # pragma: allowlist secret (column name, not a secret)
+    CHILD_DISPLAY_NAME = "child:display_name_enc"
+    CHILD_BIRTH_YEAR = "child:birth_year_enc"
+    DEVICE_HOSTNAME = "device:hostname_enc"
+
+
+class FieldDecryptError(Exception):
+    """A stored value that does not decrypt (tampered, moved from another row, wrong key).
+
+    Carries the column only: never the row id, the stored text or the key. The API answers 500 and
+    never shows the stored text instead (spec T-051 D6).
+    """
+
+    def __init__(self, column: EncryptedColumn) -> None:
+        super().__init__(f"cannot decrypt {column.value}")
+        self.column = column
+
+
 class FieldCipher(Protocol):
-    """Encryption of the ``*_enc`` columns (04 §4.1). Identity until T-051 adds AES-256-GCM."""
+    """Encryption of the ``*_enc`` columns (04 §4.1): AES-256-GCM bound to ``column`` and ``row_id``.
 
-    def encrypt(self, plaintext: str) -> str: ...
+    A use case that inserts a row generates its id first, so the value is sealed before the insert
+    (spec T-051 D1). ``decrypt`` raises ``FieldDecryptError``; it never returns the stored text.
+    """
 
-    def decrypt(self, stored: str) -> str: ...
+    def encrypt(self, column: EncryptedColumn, row_id: uuid.UUID, plaintext: str) -> str: ...
+
+    def decrypt(self, column: EncryptedColumn, row_id: uuid.UUID, stored: str) -> str: ...
+
+
+def parent_display_name(cipher: FieldCipher, parent: ParentRecord) -> str:
+    """The name the parent chose (e.g. "Mẹ"), what the child sees as "set by" (NT4)."""
+    return cipher.decrypt(EncryptedColumn.PARENT_ACCOUNT_NAME, parent.id, parent.account_name_enc)
 
 
 class ProfileBindings(Protocol):

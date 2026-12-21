@@ -4,14 +4,16 @@ Two separate signing keys (spec T-011 §5): the *token* key signs device access 
 leaves the server; the *policy* key signs policies and commands, and agents pin its public key
 (ADR-0002). A leak of one must not compromise the other. A third key, the *lookup* key, is the
 HMAC key of ``parent.email_hash`` (spec T-050 D2): without it a leaked database cannot be used to
-confirm an email. A key file holds 32 raw bytes, is readable by its owner only (``chmod 600``)
-and is never committed (04 §5.1).
+confirm an email. A fourth key, the *data* key, encrypts the ``*_enc`` columns with AES-256-GCM
+(spec T-051); it must differ from the lookup key, so one leaked file never opens both. A key file
+holds 32 raw bytes, is readable by its owner only (``chmod 600``) and is never committed (04 §5.1).
 
-Owner: SV-Server · Task: T-011, T-050
+Owner: SV-Server · Task: T-011, T-050, T-051
 """
 
 from __future__ import annotations
 
+import hmac
 import os
 import stat
 from dataclasses import dataclass, field
@@ -28,6 +30,7 @@ from sqlalchemy.engine import make_url
 
 ED25519_RAW_KEY_LEN = 32
 LOOKUP_KEY_LEN = 32  # HMAC-SHA256 key of the email lookup hash (spec T-050 D2)
+DATA_KEY_LEN = 32  # AES-256-GCM key of the *_enc columns (spec T-051)
 DEFAULT_MAX_BODY_BYTES = 262_144  # the Caddy ``request_body max_size`` of 05 §3
 _LOCAL_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})  # plain http allowed: local development only
 _DEFAULT_PORTS = {"http": 80, "https": 443}
@@ -59,6 +62,7 @@ class Settings(BaseSettings):
     # Seconds between policy renewal rounds (F4.7, spec T-020 §8); 0 turns the job off.
     policy_renewal_sec: int = Field(default=3600, ge=0, le=86_400)
     lookup_key_file: Path
+    data_key_file: Path  # AES-256-GCM of the *_enc columns (spec T-051 D4)
     # The dashboard's origin, e.g. ``https://ogk.example``: the CSRF ``Origin`` check (T-050) and the
     # links in mails (T-085) use it, never the request's Host header (02 §9).
     public_origin: str
@@ -130,6 +134,7 @@ class ServerKeys:
     token: SigningKey
     policy: SigningKey
     lookup: bytes = field(repr=False)  # HMAC key of parent.email_hash
+    data: bytes = field(repr=False)  # AES-256-GCM key of the *_enc columns
 
 
 def load_signing_key(path: Path) -> Ed25519PrivateKey:
@@ -165,14 +170,20 @@ def load_raw_key(path: Path, length: int) -> bytes:
 
 
 def load_server_keys(settings: Settings) -> ServerKeys:
-    """Load the token, policy and lookup keys; refuse if the two signing keys share a kid or a key."""
+    """Load the four keys; refuse two signing keys that share a kid or a key, or a data key equal to another."""
     if settings.token_kid == settings.policy_kid:
         raise KeyFileError("token_kid and policy_kid must differ")
     token = SigningKey(settings.token_kid, load_signing_key(settings.token_key_file))
     policy = SigningKey(settings.policy_kid, load_signing_key(settings.policy_key_file))
     if _public_bytes(token.private) == _public_bytes(policy.private):
         raise KeyFileError("the token key and the policy key must be two different keys")
-    return ServerKeys(token=token, policy=policy, lookup=load_raw_key(settings.lookup_key_file, LOOKUP_KEY_LEN))
+    lookup = load_raw_key(settings.lookup_key_file, LOOKUP_KEY_LEN)
+    data = load_raw_key(settings.data_key_file, DATA_KEY_LEN)
+    if hmac.compare_digest(data, lookup):
+        raise KeyFileError("the data key and the lookup key must be two different keys")
+    if any(hmac.compare_digest(data, key.private.private_bytes_raw()) for key in (token, policy)):
+        raise KeyFileError("the data key must differ from the signing keys")
+    return ServerKeys(token=token, policy=policy, lookup=lookup, data=data)
 
 
 def _public_bytes(key: Ed25519PrivateKey) -> bytes:
