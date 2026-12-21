@@ -5,6 +5,7 @@ Owner: SV-Client · Task: T-015, T-090
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
 from typing import Literal
 
@@ -13,11 +14,14 @@ from ogk_agent.ipc.pipe_server import PipeServer
 from ogk_agent.ipc.tray_status import StatusProvider, TodayProvider
 from ogk_agent.modules.base import AgentContext, Module
 from ogk_agent.modules.lock_coordinator import LockCoordinator
-from ogk_agent.modules.tray_bridge import TrayBridge
+from ogk_agent.modules.tray_bridge import BridgeTimings, TrayBridge
 from ogk_agent.modules.tray_launcher import UnavailableTrayLauncher
+from ogk_agent.modules.tray_supervisor import TraySupervisor
+from ogk_agent.platform.ports import TrayLauncher
 from ogk_agent.platform.session_signals import SessionInfo
 from ogk_agent.service.event_bus import EventBus
 from ogk_agent.service.gate import EnforcementGate
+from ogk_agent.service.paths import tray_exe_path
 
 PipeServerFactory = Callable[[], PipeServer]
 
@@ -26,7 +30,7 @@ def windows_pipe_server() -> PipeServer:
     """The production pipe. Imported here so other systems never load the Windows adapter."""
     from ogk_agent.platform.windows.pipe import WindowsPipeServer
 
-    return WindowsPipeServer()
+    return WindowsPipeServer(image_path=tray_exe_path())
 
 
 def build_tray_modules(
@@ -40,28 +44,44 @@ def build_tray_modules(
     lock_mode: Literal["windows", "overlay"],
     server: PipeServer,
 ) -> list[Module]:
-    """The bridge, plus the lock coordinator in overlay mode.
+    """Build the tray supervisor before the bridge, then start it after the pipe opens.
 
-    Two orders matter here. The coordinator is BUILT first so it hears of a logoff before the
-    bridge publishes `TrayLost` (otherwise it would try to relaunch the tray in a session
-    that has ended). It is listed LAST so it stops first (modules stop in reverse order) and
-    can still clear the lock screen over the pipe.
+    Owner: SV-Client · Task: T-101
     """
+    supervisor = TraySupervisor(bus, ctx, launcher=_tray_launcher(), sessions=sessions)
     presenter = PipeLockPresenter()
-    coordinator: LockCoordinator | None = None
-    if lock_mode == "overlay":
-        coordinator = LockCoordinator(
-            bus,
-            ctx,
-            presenter=presenter,
-            launcher=UnavailableTrayLauncher(),
-            gate=gate,
-            session_info=sessions,
+    coordinator = (
+        LockCoordinator(
+            bus, ctx, presenter=presenter, request_tray=supervisor.request_recovery, gate=gate, session_info=sessions
         )
+        if lock_mode == "overlay"
+        else None
+    )
     bridge = TrayBridge(
-        bus, ctx, server=server, sessions=sessions, status=status, today=today, send_lock_now=lock_mode == "windows"
+        bus,
+        ctx,
+        server=server,
+        sessions=sessions,
+        status=status,
+        today=today,
+        send_lock_now=lock_mode == "windows",
+        timings=BridgeTimings(hello_sec=10),
+        admit_hello=supervisor.admit_hello,
+        commit_hello=supervisor.commit_hello,
     )
     if coordinator is None:
-        return [bridge]
+        return [bridge, supervisor]
     presenter.bind(bridge.send)
-    return [bridge, coordinator]
+    return [bridge, supervisor, coordinator]
+
+
+def _tray_launcher() -> TrayLauncher:
+    """Choose the platform's tray launcher.
+
+    Owner: SV-Client · Task: T-101
+    """
+    if sys.platform == "win32" and (exe := tray_exe_path()) is not None:
+        from ogk_agent.platform.windows.tray_launcher import WtsTrayLauncher
+
+        return WtsTrayLauncher(exe)
+    return UnavailableTrayLauncher()

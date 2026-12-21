@@ -9,8 +9,10 @@ Owner: SV-Client · Task: T-079
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
+from threading import Event
 
-from ogk_agent.platform.ports import LockPresenter, LockScreenRequest, TrayLauncher
+from ogk_agent.platform.ports import LaunchResult, LockPresenter, LockScreenRequest, TrayLauncher
 
 
 class FakeLockPresenter(LockPresenter):
@@ -75,35 +77,42 @@ class FakeLockPresenter(LockPresenter):
 
 
 class FakeTrayLauncher(TrayLauncher):
-    """Records `launch_in_session` calls and can be told to return False or raise.
+    """Record calls and return scripted outcomes, or simulate a new process by default.
 
-    Owner: SV-Client · Task: T-079
+    Owner: SV-Client · Task: T-101
     """
 
-    def __init__(
-        self,
-        *,
-        result: bool = True,
-        on_launch: Callable[[int], Awaitable[None]] | None = None,
-    ) -> None:
+    def __init__(self) -> None:
         self.launched_sessions: list[int] = []
-        self.result = result
-        self.results: list[bool | Exception] = []
-        self.raise_on_launch: Exception | None = None
-        self.on_launch = on_launch
+        self.terminated_pids: list[int] = []
+        self.results: list[LaunchResult | Exception] = []
+        self.live_pids: set[int] = set()
+        self.last_pid = 0
+        self.last_creation_time = 0
+        self.creation_times: dict[int, int] = {}
+        self.on_launch: Callable[[int], Awaitable[None]] | None = None
 
-    async def launch_in_session(self, session_id: int) -> bool:
-        """Record `session_id` and return the scripted outcome or raise."""
+    async def launch_in_session(self, session_id: int, *, cancelled: Event | None = None) -> LaunchResult:
         self.launched_sessions.append(session_id)
-        if self.results:
-            outcome = self.results.pop(0)
-            if isinstance(outcome, Exception):
-                raise outcome
-            if outcome and self.on_launch is not None:
-                await self.on_launch(session_id)
-            return outcome
-        if self.raise_on_launch is not None:
-            raise self.raise_on_launch
-        if self.result and self.on_launch is not None:
+        if self.on_launch is not None:
             await self.on_launch(session_id)
-        return self.result
+        outcome = self.results.pop(0) if self.results else LaunchResult("launched", "ok", self.last_pid + 1)
+        if isinstance(outcome, Exception):
+            raise outcome
+        if outcome.pid is not None:
+            self.live_pids.add(outcome.pid)
+            self.last_pid = outcome.pid
+            created = outcome.creation_time
+            if created is None:
+                created = self.last_creation_time + 1
+            self.last_creation_time = created
+            self.creation_times[outcome.pid] = created
+            outcome = replace(outcome, creation_time=created)
+        return outcome
+
+    async def is_running(self, pid: int) -> bool:
+        return pid in self.live_pids
+
+    async def terminate(self, pid: int) -> None:
+        self.terminated_pids.append(pid)
+        self.live_pids.discard(pid)
