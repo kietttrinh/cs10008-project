@@ -118,7 +118,7 @@
     "one": "{count} saved DNS backup entry did not match any current adapter. The backup was kept and no files were deleted. Enable any disabled network adapter and run the uninstall again, or follow \"Manual recovery\" in the demo guide.",
     "other": "{count} saved DNS backup entries did not match any current adapter. The backup was kept and no files were deleted. Enable any disabled network adapter and run the uninstall again, or follow \"Manual recovery\" in the demo guide."
   },
-  "installer.uninstall.dns_verify_failed": "Ordinary DNS lookup failed after restore. No files were deleted.",
+  "installer.uninstall.dns_verify_failed": "Ordinary DNS lookup failed after restore. No files were deleted. Connect this PC to the network, then run the uninstall again.",
   "installer.usage": "Invalid setup command usage.",
   "installer.ui.child_title": "Child account",
   "installer.ui.child_description": "Enter the child's Windows account.",

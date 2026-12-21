@@ -110,7 +110,7 @@
   "installer.uninstall.backup_unmatched": {
     "other": "Có {count} mục sao lưu DNS không khớp với card mạng hiện có. Bản sao lưu được giữ lại và không có tệp nào bị xóa. Hãy bật lại card mạng đang bị tắt rồi gỡ cài đặt lại, hoặc làm theo mục \"Manual recovery\" trong hướng dẫn demo."
   },
-  "installer.uninstall.dns_verify_failed": "Kiểm tra phân giải DNS thông thường không thành công sau khi khôi phục. Không có tệp nào bị xóa.",
+  "installer.uninstall.dns_verify_failed": "Kiểm tra phân giải DNS thông thường không thành công sau khi khôi phục. Không có tệp nào bị xóa. Hãy kết nối máy với mạng rồi chạy gỡ cài đặt lại.",
   "installer.usage": "Cách dùng lệnh setup không hợp lệ.",
   "installer.ui.child_title": "Tài khoản của trẻ",
   "installer.ui.child_description": "Chọn tài khoản Windows của trẻ.",
