@@ -25,6 +25,7 @@ from ogk_core.domain.schedule import Schedule
 from ogk_core.i18n.translator import SUPPORTED, Translator
 
 from ogk_server.auth.presession import LOGIN, PRE_COOKIE, PreSessionCsrf
+from ogk_server.web.demo_rules import apply_demo_rule_action
 from ogk_server.web.i18n import (
     LANG_COOKIE,
     LANG_COOKIE_MAX_AGE,
@@ -41,6 +42,7 @@ from ogk_server.web.viewmodels import (
     ScheduleVM,
     ToastVM,
     load_child_today,
+    load_rules,
     load_schedule,
 )
 
@@ -362,6 +364,59 @@ async def demo_schedule_post(
             "fmt": tr,
             "lang": loc,
             "csrf_token": token,
+        },
+    )
+    return apply_i18n_headers(resp, loc)
+
+
+@router.get("/demo/rules", response_class=HTMLResponse)
+async def demo_rules_get(request: Request, lang: str | None = None) -> HTMLResponse:
+    loc = request_locale(request, query_lang=lang)
+    tr = tr_for(loc)
+    token, is_new = _csrf_token(request)
+    vm = load_rules()
+    resp = templates.TemplateResponse(
+        request=request,
+        name="rules.html",
+        context={
+            "vm": vm,
+            "layout": _demo_layout(tr, vm.child_id),
+            "t": tr.t,
+            "fmt": tr,
+            "lang": loc,
+            "csrf_token": token,
+            "next_path": current_next_url(request),
+            "use_api_rules": False,
+            "active_nav": "rules",
+        },
+    )
+    if is_new:
+        resp.set_cookie(_CSRF_COOKIE, token, httponly=True, samesite="lax")
+    return apply_i18n_headers(resp, loc)
+
+
+@router.post("/demo/rules", response_class=HTMLResponse)
+async def demo_rules_post(
+    request: Request,
+    lang: str | None = None,
+    csrf_token: str = Form("", max_length=128),
+) -> HTMLResponse:
+    token = _verify_csrf(request, csrf_token)
+    loc = request_locale(request, query_lang=lang)
+    tr = tr_for(loc)
+    form = await request.form()
+    vm = apply_demo_rule_action(load_rules(), form)
+    resp = templates.TemplateResponse(
+        request=request,
+        name="_rules.html",
+        context={
+            "vm": vm,
+            "partial_toast": ToastVM(level="success", message_key="dash.rules.saved"),
+            "t": tr.t,
+            "fmt": tr,
+            "lang": loc,
+            "csrf_token": token,
+            "use_api_rules": False,
         },
     )
     return apply_i18n_headers(resp, loc)

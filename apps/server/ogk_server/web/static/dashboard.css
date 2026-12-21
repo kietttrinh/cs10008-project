@@ -343,3 +343,76 @@ input:focus {
   justify-content: flex-end;
   gap: 10px;
 }
+
+.page-head, .section-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.version-pill, .cat-badge, .hash-badge, .verdict-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+
+.version-pill, .cat-badge { background: var(--surface-muted); color: var(--text-muted); border: 1px solid var(--border); }
+.hash-badge { background: #f8fafc; color: #334155; border: 1px solid var(--border-soft); font-family: monospace; }
+.verdict-allow { background: var(--success-bg); color: var(--success-text); }
+.verdict-limit { background: var(--warn-bg); color: var(--warn-text); }
+.verdict-block { background: var(--error-bg); color: var(--error-text); }
+
+.rules-top-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 12px;
+}
+
+.rule-box { display: flex; flex-direction: column; gap: 8px; }
+.inline-controls, .rule-controls, .rule-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+
+.rule-list { display: flex; flex-direction: column; gap: 8px; }
+.rule-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: 9px;
+  background: var(--bg);
+}
+
+.rule-subject { font-weight: 700; word-break: break-word; }
+.filter-input {
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font: inherit;
+  min-width: 150px;
+}
+
+.rule-add-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.rule-add-form input[type="text"], .rule-add-form select, .rule-controls select, .rule-controls input[type="number"], .inline-controls select {
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font: inherit;
+  background: var(--surface);
+  color: var(--text);
+}
+
+.rule-add-form input[type="text"] { flex: 1 1 180px; }
+.rule-controls input[type="number"] { width: 155px; }
