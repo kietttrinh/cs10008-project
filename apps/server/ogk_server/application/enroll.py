@@ -10,11 +10,12 @@ failure rolls all of it back. Order of checks: unknown → 404, used → 409 (a 
 409, even once expired), expired → 410. Concurrent claims are serialized (``BEGIN IMMEDIATE``),
 and the conditional ``mark_used`` lets exactly one of them win.
 
-Issuing a code records who issued it and which version of the privacy notice (``PRIVACY.md``) the
-parent accepted: audit ``device.enroll_code_issued`` in the same transaction (spec T-050 §2). A
-parent who saw an older notice gets ``ConsentOutdated`` and no code.
+Issuing a code records who issued it and the label of the ``PRIVACY.md`` the server runs with
+(``CONSENT_VERSION``, first 16 hex of its SHA-256): audit ``device.enroll_code_issued`` in the same
+transaction (spec T-050 §2, T-105). A request carrying any other label (a page built before
+``PRIVACY.md`` changed) gets ``ConsentOutdated`` and no code.
 
-Owner: SV-Server · Task: T-011, T-050
+Owner: SV-Server · Task: T-011, T-050, T-105
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ import secrets
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from pathlib import Path
 
 from ogk_core.domain.clock import Clock
 from ogk_core.protocol.messages import CROCKFORD_ALPHABET, ENROLL_CODE_LEN, EnrollRequest, EnrollResponse
@@ -32,13 +34,27 @@ from ogk_server.application.ports import Actor, EnrollCodeRecord, NotFound, Toke
 from ogk_server.application.tokens import issue_token_pair
 
 ENROLL_CODE_TTL = timedelta(minutes=10)
-# Version of PRIVACY.md the parent must have seen before pairing (Decree 13/2023). A test pins the
-# file's SHA-256 per version: changing PRIVACY.md fails it until this is bumped.
-CONSENT_VERSION = "2026-12-23"
+PRIVACY_FILE = Path(__file__).resolve().parents[4] / "PRIVACY.md"  # repo root, like settings.DATA_DIR
+CONSENT_LABEL_LEN = 16
+
+
+def consent_version_of(privacy: bytes) -> str:
+    """Label of one exact PRIVACY.md text: the first 16 hex of its SHA-256 (CRLF counted as LF)."""
+    return hashlib.sha256(privacy.replace(b"\r\n", b"\n")).hexdigest()[:CONSENT_LABEL_LEN]
+
+
+def load_consent_version(path: Path) -> str:
+    """Label of the file at ``path``; a missing file raises, so the server does not start without it."""
+    return consent_version_of(path.read_bytes())
+
+
+# Label of the PRIVACY.md the server runs with, computed rather than written by hand, so editing
+# PRIVACY.md never needs a code change and the label cannot drift from the text (spec T-105).
+CONSENT_VERSION = load_consent_version(PRIVACY_FILE)
 
 
 class ConsentOutdated(Exception):
-    """409 ``consent_outdated``: the parent accepted an older privacy notice than the current one."""
+    """409 ``consent_outdated``: the request carries a label other than the current ``CONSENT_VERSION``."""
 
 
 @dataclass(frozen=True)
