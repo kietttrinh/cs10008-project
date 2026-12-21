@@ -228,6 +228,22 @@ async def test_f2_3_status_reports_closed_listener() -> None:
         await srv.aclose()
 
 
+def count_attempts(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Record one entry per bind attempt, including attempts that fail at the UDP step.
+
+    Owner: SV-Client · Task: T-104
+    """
+    real_open = DnsServer._open
+    attempts: list[int] = []
+
+    async def counted(self: DnsServer) -> None:
+        attempts.append(1)
+        await real_open(self)
+
+    monkeypatch.setattr(DnsServer, "_open", counted)
+    return attempts
+
+
 @pytest.mark.parametrize("code", [errno.EADDRINUSE, errno.EACCES])
 async def test_f2_3_port_zero_start_retries_when_tcp_cannot_use_the_udp_number(
     monkeypatch: pytest.MonkeyPatch, code: int
@@ -252,28 +268,57 @@ async def test_f2_3_port_zero_start_retries_when_tcp_cannot_use_the_udp_number(
     await srv.start()
     try:
         # Two injected failures, then real binds: Windows may also refuse a number for TCP for real,
-        # and that costs one more attempt within the limit of five.
-        assert 3 <= len(calls) <= 5
+        # and every such refusal costs one more attempt within the overall limit.
+        assert 3 <= len(calls) <= DnsServer._PORT_ZERO_TRIES + DnsServer._RANDOM_PORT_TRIES
         assert srv.port != 0 and srv.status() == (True, True)
     finally:
         await srv.aclose()
     assert_udp_port_free(srv.port)  # nothing from the failed attempts was left open
 
 
-async def test_f2_3_port_zero_start_gives_up_after_five_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_f2_3_port_zero_start_gives_up_after_bounded_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
     """The retry is bounded: a permanently broken TCP stack must fail the start, not loop for ever."""
-    calls: list[int] = []
 
     async def always_busy(*args, **kwargs):
-        calls.append(1)
         raise OSError(errno.EADDRINUSE, "simulated: TCP port busy")
 
     monkeypatch.setattr(asyncio, "start_server", always_busy)
+    attempts = count_attempts(monkeypatch)
     srv = make_server(0)
     with pytest.raises(OSError):
         await srv.start()
-    assert len(calls) == 5
+    assert len(attempts) == DnsServer._PORT_ZERO_TRIES + DnsServer._RANDOM_PORT_TRIES
     assert srv.status() == (False, False)
+    assert srv.port == 0  # a later start() asks for "any port" again
+
+
+async def test_t104_port_zero_start_steps_out_of_a_reserved_block(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows hands out ephemeral numbers in sequence, so every OS-picked number can fall in one reserved block.
+
+    Seen on the Windows CI runner: five OS-picked UDP numbers in a row (49833-49837) were all refused for TCP
+    with WinError 10013, and the start failed. Random numbers from a wide range below the Windows ephemeral
+    range step out of such a block. The fake refuses TCP for the OS-pick attempts by their order, not by port
+    range: Linux hands out numbers from 32768, which overlaps the random range.
+    """
+    real_start_server = asyncio.start_server
+    attempts = count_attempts(monkeypatch)
+
+    async def reserved_for_os_picks(*args, **kwargs):
+        if len(attempts) <= DnsServer._PORT_ZERO_TRIES:
+            raise OSError(errno.EACCES, "simulated: WinError 10013, number reserved for TCP")
+        return await real_start_server(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "start_server", reserved_for_os_picks)
+    srv = make_server(0)
+    await srv.start()
+    try:
+        low, high = DnsServer._RANDOM_PORT_RANGE
+        assert len(attempts) > DnsServer._PORT_ZERO_TRIES  # the OS picks were all tried first
+        assert low <= srv.port < high
+        assert srv.status() == (True, True)
+    finally:
+        await srv.aclose()
+    assert_udp_port_free(srv.port)
 
 
 async def test_f2_3_fixed_port_start_does_not_retry(busy_tcp_port: int, monkeypatch: pytest.MonkeyPatch) -> None:

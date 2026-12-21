@@ -496,7 +496,12 @@ class DnsServer:
             if not self.closed.done():
                 self.closed.set_result(None)
 
-    _PORT_ZERO_TRIES = 5
+    _PORT_ZERO_TRIES = 5  # numbers the OS picks for "any port" before random numbers are tried
+    # Windows hands out ephemeral numbers in sequence and reserves whole blocks of them for TCP or for UDP, so every
+    # OS pick can land in one block (WinError 10013 on CI, T-104). Random numbers from a wide range below the
+    # ephemeral range step out of any such block. Only "any port" (tests) uses this; the service asks for 53.
+    _RANDOM_PORT_TRIES = 50
+    _RANDOM_PORT_RANGE = (20_000, 48_000)
     TCP_IDLE_SECONDS = 10.0  # a TCP client that sends nothing for this long is dropped
     MAX_TCP_CLIENTS = 64  # more simultaneous TCP clients than this are closed at once
     # Every UDP query is one task and, on a cache miss, one upstream socket. Without a ceiling any local program
@@ -529,28 +534,39 @@ class DnsServer:
         """Open UDP then TCP on the same port; on any failure close what was opened.
 
         Asked for port 0 ("any free port"), the OS picks the UDP number and TCP must reuse it. That number can be
-        unusable for TCP (a leftover connection in TIME_WAIT, or on Windows a number reserved for TCP), so up to
-        `_PORT_ZERO_TRIES` numbers are tried. A specific port is never replaced: the caller gets it or an error.
+        unusable for TCP (a leftover connection in TIME_WAIT, or on Windows a number reserved for TCP), so
+        `_PORT_ZERO_TRIES` OS picks are tried, then `_RANDOM_PORT_TRIES` random numbers. A specific port is never
+        replaced: the caller gets it or an error.
 
-        Owner: SV-Client · Task: T-005
+        Owner: SV-Client · Tasks: T-005, T-104
         """
         if self.udp is not None or self.tcp is not None:
             raise RuntimeError("DnsServer is already started")
         any_port = self.port == 0
+        candidates = self._any_port_candidates() if any_port else [self.port]
         try:
-            for attempt in range(self._PORT_ZERO_TRIES if any_port else 1):
+            for attempt, candidate in enumerate(candidates):
+                self.port = candidate
                 try:
                     await self._open()
                     return
                 except OSError as exc:
                     unusable = exc.errno in (errno.EADDRINUSE, errno.EACCES)  # Windows says EACCES if reserved
-                    if not any_port or not unusable or attempt == self._PORT_ZERO_TRIES - 1:
+                    if not any_port or not unusable or attempt == len(candidates) - 1:
                         raise
-                    self.port = 0  # forget the unusable number and let the OS pick another one
         except BaseException:
             if any_port:
                 self.port = 0  # a later start() on this object must ask for "any port" again
             raise
+
+    @classmethod
+    def _any_port_candidates(cls) -> list[int]:
+        """Port numbers to try for "any port": 0 (the OS picks) a few times, then random numbers.
+
+        Owner: SV-Client · Task: T-104
+        """
+        low, high = cls._RANDOM_PORT_RANGE
+        return [0] * cls._PORT_ZERO_TRIES + [low + secrets.randbelow(high - low) for _ in range(cls._RANDOM_PORT_TRIES)]
 
     async def _open(self) -> None:
         """One attempt: UDP, then TCP on the same port. Any failure (even a cancel) closes what was opened."""
