@@ -24,11 +24,11 @@ from ogk_server.application.children import (
     age_preset,
 )
 from ogk_server.application.policy_builder import PolicyBuilder
-from ogk_server.application.ports import Actor, NotFound
+from ogk_server.application.ports import Actor, EncryptedColumn, NotFound
 from ogk_server.application.presets import PresetCatalog
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
-from ogk_server.infra.field_cipher import PlainFieldCipher
+from ogk_server.infra.field_cipher import AesGcmFieldCipher
 from ogk_server.infra.models import AuditLog, Child, Policy
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.uow import SqlUnitOfWork
@@ -60,9 +60,11 @@ def private_key() -> Ed25519PrivateKey:
 
 
 @pytest.fixture
-def create(db: Database, clock: FixedClock, private_key: Ed25519PrivateKey) -> CreateChild:
+def create(
+    db: Database, clock: FixedClock, private_key: Ed25519PrivateKey, field_cipher: AesGcmFieldCipher
+) -> CreateChild:
     builder = PolicyBuilder(Ed25519PolicySigner(SigningKey(KID, private_key)), clock)
-    return CreateChild(SqlUnitOfWork(db.sessions, clock), builder, PlainFieldCipher(), clock, PRESET)
+    return CreateChild(SqlUnitOfWork(db.sessions, clock), builder, field_cipher, clock, PRESET)
 
 
 async def _rows(db: Database, model: type) -> list:  # type: ignore[type-arg]
@@ -93,7 +95,7 @@ def test_f4_1_age_preset_from_age(age: int, preset: str) -> None:
 
 
 async def test_f4_1_create_child_stores_the_child_under_the_actor(
-    create: CreateChild, seed: Seed, db: Database
+    create: CreateChild, seed: Seed, db: Database, field_cipher: AesGcmFieldCipher
 ) -> None:
     family = await seed()
     created = await create(Actor.parent(family.parent_id, display="Mẹ"), "Bình", YEAR - 9, IP)
@@ -101,12 +103,10 @@ async def test_f4_1_create_child_stores_the_child_under_the_actor(
     async with db.sessions() as session:
         child = await session.get(Child, created.child_id)
     assert child is not None
-    assert (child.parent_id, child.display_name_enc, child.birth_year, child.age_preset) == (
-        family.parent_id,
-        "Bình",  # through FieldCipher: plain until T-051
-        YEAR - 9,
-        "6-11",
-    )
+    assert (child.parent_id, child.age_preset) == (family.parent_id, "6-11")
+    assert child.display_name_enc != "Bình" and str(YEAR - 9) not in child.birth_year_enc  # T-051: AES-256-GCM
+    assert field_cipher.decrypt(EncryptedColumn.CHILD_DISPLAY_NAME, child.id, child.display_name_enc) == "Bình"
+    assert field_cipher.decrypt(EncryptedColumn.CHILD_BIRTH_YEAR, child.id, child.birth_year_enc) == str(YEAR - 9)
 
 
 async def test_f4_1_create_child_signs_policy_v1_with_the_parents_name(

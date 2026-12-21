@@ -23,7 +23,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 from ogk_server.api.limits import limited_before_the_body, login_rate_limit, parent_ip_rate_limit
 from ogk_server.application.emails import EMAIL_MAX_BYTES, is_valid_email, normalise_email
 from ogk_server.application.login import Logout, PasswordLogin, SessionContext
-from ogk_server.application.ports import FieldCipher, UnitOfWork
+from ogk_server.application.ports import FieldCipher, UnitOfWork, parent_display_name
 from ogk_server.auth.deps import current_session
 from ogk_server.auth.presession import LOGIN, PRE_COOKIE, PreSessionCsrf
 from ogk_server.auth.sessions import (
@@ -110,7 +110,7 @@ async def session_info(
     cipher: FieldCipher = request.app.state.field_cipher
     response.headers.update(NO_STORE)
     return SessionResponse(
-        account_name=cipher.decrypt(context.parent.account_name_enc),
+        account_name=parent_display_name(cipher, context.parent),
         locale=context.parent.locale,
         csrf_token=context.session.csrf_secret,
     )

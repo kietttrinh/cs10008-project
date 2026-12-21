@@ -185,14 +185,12 @@ class Child(Base):
         ForeignKey("parent.id", ondelete="CASCADE"), nullable=False, index=True
     )
     display_name_enc: Mapped[str] = mapped_column(String(400), nullable=False)
-    birth_year: Mapped[int] = mapped_column(Integer, nullable=False)  # purpose stated in PRIVACY.md
+    # The year as a decimal string, AES-256-GCM like every *_enc column (T-084 D7, T-051): 4 bytes → 44
+    # characters. Purpose stated in PRIVACY.md; the 3–17 age rule is checked before the insert.
+    birth_year_enc: Mapped[str] = mapped_column(String(64), nullable=False)
     age_preset: Mapped[str] = mapped_column(String(10), nullable=False, default="6-11", server_default="6-11")
 
-    __table_args__ = (
-        # Fixed range; the exact age check (against the current year) is done in Pydantic
-        CheckConstraint("birth_year BETWEEN 2000 AND 2100", name="birth_year_range"),
-        CheckConstraint(_in("age_preset", AGE_PRESETS), name="age_preset"),
-    )
+    __table_args__ = (CheckConstraint(_in("age_preset", AGE_PRESETS), name="age_preset"),)
 
 
 # ---------------------------------------------------------------------------
