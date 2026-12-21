@@ -60,8 +60,12 @@ def migrated_engine(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Engine
     url = f"sqlite:///{tmp_path_factory.mktemp('db') / 'constraints.db'}"
     cfg = Config(str(SERVER_DIR / "alembic.ini"))
     cfg.attributes["configure_logger"] = False
+    key = tmp_path_factory.mktemp("key") / "data.key"  # the T-051 revision needs the data key
+    key.write_bytes(os.urandom(32))
+    key.chmod(0o600)
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("OGK_DATABASE_URL", url)
+        mp.setenv("OGK_DATA_KEY_FILE", str(key))
         command.upgrade(cfg, "head")
     eng = create_engine(url)
     enable_sqlite_foreign_keys(eng)
@@ -75,7 +79,7 @@ def ctx(migrated_engine: Engine) -> Ctx:
         p = Parent(email_enc="e", email_hash=_h64(), pw_hash="h", account_name_enc="enc")
         s.add(p)
         s.flush()
-        c = Child(parent_id=p.id, display_name_enc="e", birth_year=2016)
+        c = Child(parent_id=p.id, display_name_enc="e", birth_year_enc="y")
         s.add(c)
         s.flush()
         d = Device(child_id=c.id, fingerprint_hash=_h64(), agent_pubkey=b"k" * 32)
@@ -97,7 +101,7 @@ def _parent(ctx: Ctx, **kw: Any) -> Parent:
 
 
 def _child(ctx: Ctx, **kw: Any) -> Child:
-    return Child(**{"parent_id": ctx.parent_id, "display_name_enc": "e", "birth_year": 2016, **kw})
+    return Child(**{"parent_id": ctx.parent_id, "display_name_enc": "e", "birth_year_enc": "y", **kw})
 
 
 def _device(ctx: Ctx, **kw: Any) -> Device:
@@ -184,7 +188,13 @@ CASES: list[tuple[str, Factory, dict[str, Any], str]] = [
         r"NOT NULL constraint failed: parent\.account_name_enc",
     ),
     # child
-    ("child.birth_year", _child, {"birth_year": 1999}, "ck_child_birth_year_range"),
+    # birth_year is AES-GCM since T-051: no range CHECK any more, the 3-17 rule runs before the insert
+    (
+        "child.birth year required",
+        _child,
+        {"birth_year_enc": None},
+        r"NOT NULL constraint failed: child\.birth_year_enc",
+    ),
     ("child.age_preset", _child, {"age_preset": "16-18"}, "ck_child_age_preset"),
     ("child.parent FK", _child, {"parent_id": uuid.uuid4()}, "FOREIGN KEY"),
     # device
