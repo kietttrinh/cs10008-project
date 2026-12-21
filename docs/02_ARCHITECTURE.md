@@ -122,7 +122,7 @@ ogk/
 │       └── tests/
 ├── data/
 │   ├── categories.csv              # ≥ 200 mục, 6 nhóm
-│   ├── test_domains.csv            # 50 + 20 miền theo phụ lục
+│   ├── test_domains.csv            # 60 miền: 20 giáo dục + 10 giải trí + 8 MXH + 7 game + 5 DoH + 10 mô phỏng
 │   └── nt6_allowlist.json          # Miễn chặn vĩnh viễn (ký cùng bản phát hành)
 ├── tools/                          # latency_probe.py, clock_tamper_test.ps1, pcap labs
 ├── docs/                           # Tài liệu này
