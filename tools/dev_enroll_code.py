@@ -33,9 +33,10 @@ lookup key (``OGK_LOOKUP_KEY_FILE``, the same file as the server) and its passwo
 ``OGK_DEMO_PASSWORD`` again replaces the demo parent's password.
 Reads ``OGK_DATABASE_URL`` (default ``sqlite+aiosqlite:///./ogk.db``); run ``alembic upgrade head``
 first. Demo data uses the reserved ``.example`` domain (forbidden list 5); ``*_enc`` fields are
-plain text until AES-GCM exists (T-051).
+encrypted with the server's data key (``OGK_DATA_KEY_FILE``, the same file as the server, T-051),
+so the server can decrypt them.
 
-Owner: SV-Server · Task: T-011, T-012, T-020, T-050
+Owner: SV-Server · Task: T-011, T-012, T-020, T-050, T-051
 """
 
 from __future__ import annotations
@@ -44,6 +45,7 @@ import argparse
 import asyncio
 import base64
 import getpass
+import hmac
 import os
 import re
 import sys
@@ -61,7 +63,7 @@ from ogk_server.application.emails import normalise_email
 from ogk_server.application.enroll import CONSENT_VERSION, ENROLL_CODE_TTL, IssueEnrollCode
 from ogk_server.application.policy_changes import PolicyChange, RuleLimitReached, RuleRejected
 from ogk_server.application.policy_edit import PolicyEdit
-from ogk_server.application.ports import Actor
+from ogk_server.application.ports import Actor, EncryptedColumn
 from ogk_server.application.presets import PRESETS, PresetCatalog
 from ogk_server.application.publish_policy import PolicyConflict, PublishPolicy, PublishResult
 from ogk_server.application.rule_changes import ApplyPreset, SetAppRule, SetDomainRule
@@ -70,13 +72,14 @@ from ogk_server.auth.passwords import PasswordService
 from ogk_server.infra.catalog_loader import load_catalog, load_nt6
 from ogk_server.infra.clock import SystemClock
 from ogk_server.infra.db import Database
-from ogk_server.infra.field_cipher import PlainFieldCipher
+from ogk_server.infra.field_cipher import AesGcmFieldCipher
 from ogk_server.infra.models import Child, Parent, Policy
 from ogk_server.infra.nudger import NoPolicyNudge
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.uow import SqlUnitOfWork
 from ogk_server.settings import (
     DATA_DIR,
+    DATA_KEY_LEN,
     LOOKUP_KEY_LEN,
     KeyFileError,
     Settings,
@@ -97,25 +100,29 @@ DEMO_POLICY_LIFETIME = timedelta(days=7)
 
 
 class DemoSetupError(Exception):
-    """The demo parent cannot be set up (no lookup key, no password); the message says why."""
+    """The demo parent cannot be set up (no lookup or data key, no password); the message says why."""
 
 
-async def _demo_family(db: Database, email_hash: str, pw_hash: str | None) -> tuple[uuid.UUID, uuid.UUID]:
+async def _demo_family(
+    db: Database, cipher: AesGcmFieldCipher, email_hash: str, pw_hash: str | None
+) -> tuple[uuid.UUID, uuid.UUID]:
     """(parent_id, child_id) of the demo family, created on first use and reused afterwards.
 
-    ``pw_hash`` replaces the demo parent's password when given; a new demo parent needs one.
+    ``pw_hash`` replaces the demo parent's password when given; a new demo parent needs one. Ids
+    are chosen before the insert: each encrypted value is bound to its row (spec T-051 D1).
     """
-    cipher = PlainFieldCipher()  # AES-GCM adapter: T-051
     async with db.sessions() as session, session.begin():
         parent = await session.scalar(select(Parent).where(Parent.email_hash == email_hash))
         if parent is None:
             if pw_hash is None:
                 raise DemoSetupError("a new demo parent needs a password")
+            pid = uuid.uuid4()
             parent = Parent(
-                email_enc=cipher.encrypt(normalise_email(DEMO_EMAIL)),
+                id=pid,
+                email_enc=cipher.encrypt(EncryptedColumn.PARENT_EMAIL, pid, normalise_email(DEMO_EMAIL)),
                 email_hash=email_hash,
                 pw_hash=pw_hash,
-                account_name_enc=cipher.encrypt(DEMO_PARENT_DISPLAY),
+                account_name_enc=cipher.encrypt(EncryptedColumn.PARENT_ACCOUNT_NAME, pid, DEMO_PARENT_DISPLAY),
             )
             session.add(parent)
             await session.flush()
@@ -123,19 +130,38 @@ async def _demo_family(db: Database, email_hash: str, pw_hash: str | None) -> tu
             parent.pw_hash = pw_hash
         child = await session.scalar(select(Child).where(Child.parent_id == parent.id).limit(1))
         if child is None:
-            child = Child(parent_id=parent.id, display_name_enc=cipher.encrypt("An"), birth_year=DEMO_BIRTH_YEAR)
+            child = _demo_child(cipher, parent.id)
             session.add(child)
             await session.flush()
         return parent.id, child.id
 
 
-def _demo_email_hash() -> str:
-    """``email_hash`` with the server's lookup key, so the demo parent can log in to that server."""
-    path = os.environ.get("OGK_LOOKUP_KEY_FILE")
+def _demo_child(cipher: AesGcmFieldCipher, parent_id: uuid.UUID) -> Child:
+    cid = uuid.uuid4()
+    name_enc = cipher.encrypt(EncryptedColumn.CHILD_DISPLAY_NAME, cid, "An")
+    year_enc = cipher.encrypt(EncryptedColumn.CHILD_BIRTH_YEAR, cid, str(DEMO_BIRTH_YEAR))
+    return Child(id=cid, parent_id=parent_id, display_name_enc=name_enc, birth_year_enc=year_enc)
+
+
+def _demo_keys() -> tuple[str, AesGcmFieldCipher]:
+    """The server's lookup and data keys: the demo parent's ``email_hash`` and the field cipher.
+
+    Same files as the server, so the demo parent can log in and the server decrypts the demo
+    family's ``*_enc`` fields; the two keys must differ, as the server checks (spec T-051).
+    """
+    lookup = _server_key("OGK_LOOKUP_KEY_FILE", "lookup", LOOKUP_KEY_LEN)
+    data = _server_key("OGK_DATA_KEY_FILE", "data", DATA_KEY_LEN)
+    if hmac.compare_digest(lookup, data):
+        raise DemoSetupError("OGK_DATA_KEY_FILE holds the lookup key: use the server's data key")
+    return EmailHasher(lookup).hash(DEMO_EMAIL), AesGcmFieldCipher(data)
+
+
+def _server_key(variable: str, name: str, length: int) -> bytes:
+    path = os.environ.get(variable)
     if not path:
-        raise DemoSetupError("set OGK_LOOKUP_KEY_FILE to the server's lookup key file")
+        raise DemoSetupError(f"set {variable} to the server's {name} key file")
     try:
-        return EmailHasher(load_raw_key(Path(path), LOOKUP_KEY_LEN)).hash(DEMO_EMAIL)
+        return load_raw_key(Path(path), length)
     except KeyFileError as error:
         raise DemoSetupError(str(error)) from None
 
@@ -159,9 +185,9 @@ async def _demo_exists(db: Database, email_hash: str) -> bool:
 
 async def _ensure_demo_family(db: Database) -> tuple[uuid.UUID, uuid.UUID]:
     """The demo family, with a parent who can log in (``--demo``, ``--demo-policy``, ``--publish``)."""
-    email_hash = _demo_email_hash()
+    email_hash, cipher = _demo_keys()  # both keys are checked before anything is written
     pw_hash = await _demo_pw_hash(new_parent=not await _demo_exists(db, email_hash))
-    return await _demo_family(db, email_hash, pw_hash)
+    return await _demo_family(db, cipher, email_hash, pw_hash)
 
 
 async def _parent_of(db: Database, child_id: uuid.UUID) -> uuid.UUID | None:

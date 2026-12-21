@@ -1,4 +1,4 @@
-<!-- source: docs/04_SECURITY_CIA.md sha256: 4d11db894761c22a3bbd0371374ae61844d3bc249155ddc63bc4dd27d6f2759b — update this file whenever the source changes -->
+<!-- source: docs/04_SECURITY_CIA.md sha256: 8dd6f3f0856db21ba0b882d6c67a12acc56f04160380b21fae2f1a12d0ac0630 — update this file whenever the source changes -->
 # 04 — Security through the CIA model and the threat model
 
 > **C**onfidentiality · **I**ntegrity · **A**vailability. Each measure below states which letter it protects, which threat it counters, and how it is tested. Lecture Chapter 1 `[1-60]`…`[1-64]` introduces the "bad guys": eavesdropping, identity spoofing, denial of service — we use them as the frame.
@@ -58,7 +58,7 @@ Every arrow that crosses a boundary = must have authentication + input validatio
 | I | Downgrade or forged answers when DoT is on (`opportunistic`) | Active attacker on the path to the resolver | C, I | `strict` never uses port 53 for ordinary names; the SPKI pin is checked before the first DNS byte; invalid DoT settings fail closed (`SERVFAIL`, never clear text, except the NT6 names and the exact OGK server name, which still resolve in clear text); `opportunistic` documents that it does not authenticate | `test_t064_strict_never_uses_port_53`, `test_t064_wrong_key_server_receives_zero_dns_bytes`, `test_t064_invalid_dot_config_fails_closed_through_service_startup`; lab `l2dot` (pending #69) |
 | I | **IDOR**: parent A reads the report of B's child by changing `child_id` | Another parent | C | The repository always filters `WHERE child.parent_id = :current_user` at the **query layer**; returns 404 | Automated test with 2 accounts |
 | I | Account enumeration through registration | Anyone | C | The signup and forgot-password requests always answer the same 202; the handler touches no database; no mail goes to an email that already has an account (T-085) | Register an existing email → 202, no mail |
-| I | Server DB leak | Someone with server access | C | AES-256-GCM for email/name/hostname; key in env; session/refresh tokens hashed | Read the DB file → no clear-text data |
+| I | Server DB leak | Someone with server access | C | AES-256-GCM for email/name/birth year/hostname; key in a separate file outside the DB (`OGK_DATA_KEY_FILE`); session/refresh tokens hashed | Read the DB file → no clear-text data |
 | I | The operator (shell on the server) reads children's data | Operator | C | No admin account; the application gives the CLI no children's data; only the `ogk` user reads the DB and key files (mode 600); one Linux account per operator, CLI run through `sudo -u ogk`; sudo log + `operator` in the audit. **Residual:** root or the `ogk` user can still read everything (T-085) | A user without the sudo right runs the CLI → cannot read the DB |
 | I | Logs containing personal data | Operator | C | structlog keeps only allowlisted keys (`keep_allowed_keys`, T-050); SQLAlchemy engine with `hide_parameters=True`, so DB error tracebacks hold no values; the email for `ogk_admin unlock-parent` is read from stdin, so it is not in the sudo log | Test that the log contains no email; test that a DB error holds no values |
 | I | XSS on the dashboard | Someone injecting a malicious domain into `subject` | C, I | Jinja2 autoescape; CSP `default-src 'self'`; `subject` only allows valid domain-name characters | Send subject `<script>` → 422 |
@@ -91,7 +91,7 @@ Every arrow that crosses a boundary = must have authentication + input validatio
 |----------|-----------|----------|
 | TLS 1.3 + pinning | 5/6 | Content cannot be read on the wire |
 | Data minimization (NT2) | Design | Not collected = cannot leak. eTLD+1 instead of URLs |
-| AES-256-GCM for sensitive fields | Storage | Random 96-bit nonce every time; AAD = `table:column:row_id` so ciphertext cannot be "moved" to another row |
+| AES-256-GCM for sensitive fields | Storage | Random 96-bit nonce every time; AAD = `table:column:row_id` so ciphertext cannot be "moved" to another row or column; stored as `base64(nonce 12 B ‖ ciphertext ‖ tag 16 B)`; 32-byte key in the file `OGK_DATA_KEY_FILE` (mode 600, different from the lookup key), backed up separately from the DB backups; a value that fails to decrypt gives a 500, the stored text is never returned instead; no key rotation in this version (T-051) |
 | Email lookup via HMAC | Storage | `email_hash = HMAC(k_lookup, normalise_email(email))` (NFKC → strip → casefold, one function for login, registration and password reset; T-050) to log in without decrypting the whole table |
 | Anti-IDOR at the query layer | Application | Not just hiding buttons |
 | 90-day retention + deletion on request | Lifecycle | Data that does not exist cannot leak |
