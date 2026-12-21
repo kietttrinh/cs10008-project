@@ -1,0 +1,10 @@
+{# schedule.html — Owner: SV-UI · Task: T-025. Quota & 7x48 schedule page (ScheduleVM). #}
+{% extends 'base.html' %}
+{% block title %}{{ t('dash.schedule.title') }} · {{ t('app.name') }}{% endblock %}
+{% block content %}
+<h1>{{ t('dash.schedule.title') }}</h1>
+{% include '_schedule_grid.html' %}
+{% endblock %}
+{% block scripts %}
+<script src="/web/static/schedule_grid.js" defer></script>
+{% endblock %}
