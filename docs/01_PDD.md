@@ -27,7 +27,7 @@ Phụ huynh cần một công cụ giúp con dùng máy tính có giới hạn (
 | G1 | Giới hạn thời gian chính xác | Sai số đồng hồ sử dụng | ≤ ±30 s / giờ |
 | G2 | Phản hồi cấu hình nhanh | Thay đổi chính sách → hiệu lực trên máy trẻ | ≤ 60 s (p99) |
 | G3 | Lệnh khẩn gần tức thời | Khóa ngay / cộng giờ → hiệu lực | ≤ 5 s (p99), thực tế LAN < 500 ms |
-| G4 | Lọc web hiệu quả | Tỷ lệ chặn bộ 50 miền / dương tính giả bộ 20 miền giáo dục | ≥ 95% / 0 |
+| G4 | Lọc web hiệu quả | Tỷ lệ chặn 30 miền cần chặn của bộ 60 miền / dương tính giả bộ 20 miền giáo dục | ≥ 95% / 0 |
 | G5 | Nhẹ | CPU trung bình agent khi rảnh / RAM service | < 1% / < 60 MB |
 | G6 | Tiết kiệm mạng | Lưu lượng nền agent ↔ server | < 3 MB/ngày |
 | G7 | Bảo mật | Không có lỗ hổng mức High trong review (IDOR, CSRF, MITM, giả mạo policy) | 0 |
@@ -84,7 +84,7 @@ Ký hiệu mức: **[M]** Bắt buộc · **[S]** Nên có · **[C]** Có thì t
 |----|-----|-----------|---------------------|
 | F2.1 | M | Danh sách cho phép/chặn ứng dụng theo tên tiến trình **và SHA-256** tệp thực thi | Đổi tên `notepad.exe` → `game.exe` vẫn nhận diện đúng là Notepad |
 | F2.2 | M | Khi chặn: kết thúc tiến trình và hiện cửa sổ giải thích | Quan sát trong demo; sự kiện `blocked_app` |
-| F2.3 | M | Lọc web bằng DNS proxy cục bộ 127.0.0.1:53 (và `[::1]:53`), chặn theo miền và mọi miền con | ≥ 95% bộ 50 miền; 0 dương tính giả/20 miền giáo dục |
+| F2.3 | M | Lọc web bằng DNS proxy cục bộ 127.0.0.1:53 (và `[::1]:53`), chặn theo miền và mọi miền con | ≥ 95% trong 30 miền cần chặn của bộ 60 miền (10 mô phỏng + 8 mạng xã hội + 7 trò chơi + 5 DoH, dưới chính sách demo đã ký; chặt: ≥ 29/30); 0/20 miền giáo dục bị chặn |
 | F2.4 | M | Phân loại 6 nhóm: giáo dục, giải trí, mạng xã hội, trò chơi, không phù hợp lứa tuổi, chưa phân loại; preset 6–11 tuổi | Bảng ≥ 200 mục nộp kèm (`data/categories.csv`) |
 | F2.5 | M | Cưỡng chế SafeSearch bằng DNS (CNAME tới `forcesafesearch.google.com`, `strict.bing.com`, `restrict.youtube.com`, `safe.duckduckgo.com`) | `nslookup www.google.com 127.0.0.1` trả CNAME forcesafesearch; trình duyệt hiện "SafeSearch bật" |
 | F2.6 | S | Phát hiện và vô hiệu DNS-over-HTTPS (DoH) / DNS-over-TLS (DoT) | 5 endpoint DoH trong bộ test bị chặn; canary `use-application-dns.net` → NXDOMAIN; policy trình duyệt tắt DoH |
