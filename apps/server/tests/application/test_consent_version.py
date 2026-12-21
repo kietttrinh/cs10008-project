@@ -18,6 +18,17 @@ from ogk_server.application.enroll import CONSENT_VERSION, PRIVACY_FILE, consent
 
 REPO_PRIVACY = Path(__file__).resolve().parents[4] / "PRIVACY.md"
 
+# Date labels used before T-105, already stored in audit rows (`device.enroll_code_issued`): the
+# full SHA-256 of the PRIVACY.md (LF) each one named. Frozen history: never add to it, so editing
+# PRIVACY.md never touches this file. To read the text of a label, hash `git log -- PRIVACY.md`.
+LEGACY_CONSENT_LABELS = {
+    "2026-12-17": "a0a6e7ef1f82531edef7929e9e370e0467fee1f87266b38fdadd2588fd52d124",  # pragma: allowlist secret
+    "2026-12-18": "c7cbefd6fb8c6b435d5a94c876d4c2b9deb1e2cfcb28409969c35df1a741bb80",  # pragma: allowlist secret
+    "2026-12-19": "9f968bc781bc435fdaf050ba12d93eb3a30b6cfd373465d344ebf7b72a95b6a7",  # pragma: allowlist secret
+    "2026-12-20": "2df8721cf6a2168327a833ca41e9788003c0045370aeb92a14af33338b58acb4",  # pragma: allowlist secret
+    "2026-12-22": "b64feb3655ab0e26129ac6306e6c4e852b8c47e7c81c2d32b90474f427d27b5f",  # pragma: allowlist secret
+}
+
 
 def test_f5_consent_version_is_privacy_hash() -> None:
     expected = hashlib.sha256(REPO_PRIVACY.read_bytes().replace(b"\r\n", b"\n")).hexdigest()[:16]
@@ -44,3 +55,10 @@ def test_f5_load_consent_version_reads_the_file(tmp_path: Path) -> None:
     notice = tmp_path / "PRIVACY.md"
     notice.write_bytes(b"# notice\r\n")
     assert load_consent_version(notice) == consent_version_of(b"# notice\n")
+
+
+def test_f5_legacy_consent_labels_are_frozen() -> None:
+    assert len(LEGACY_CONSENT_LABELS) == 5  # history only: a new PRIVACY.md text gets a computed label
+    assert all(re.fullmatch(r"2026-12-\d\d", label) for label in LEGACY_CONSENT_LABELS)
+    assert all(re.fullmatch(r"[0-9a-f]{64}", digest) for digest in LEGACY_CONSENT_LABELS.values())
+    assert CONSENT_VERSION not in LEGACY_CONSENT_LABELS  # an old page's date label gets 409, never a code
