@@ -44,7 +44,7 @@ from ogk_server.infra.body_limit import BodySizeLimit
 from ogk_server.infra.catalog_loader import load_catalog, load_nt6
 from ogk_server.infra.clock import SystemClock
 from ogk_server.infra.db import SCHEMA_REVISION, Database
-from ogk_server.infra.field_cipher import PlainFieldCipher
+from ogk_server.infra.field_cipher import AesGcmFieldCipher
 from ogk_server.infra.logging_setup import configure_logging
 from ogk_server.infra.nudger import NoPolicyNudge
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
@@ -140,7 +140,7 @@ def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
     state.bindings = SingleChildBindings()  # T-094 replaces it with a query over device_profile
     state.device_cache = DeviceStatusCache(clock)  # current_device reads it; get_uow evicts revokes into it
     state.email_hasher = EmailHasher(keys.lookup)
-    state.field_cipher = PlainFieldCipher()  # AES-256-GCM adapter: T-051
+    state.field_cipher = AesGcmFieldCipher(keys.data)  # the *_enc columns (04 §4.1, T-051)
     state.passwords = PasswordService()  # Argon2id in worker threads behind one shared limiter
     state.unknown_accounts = new_unknown_account_throttle(clock)  # emails without an account lock too
     state.presession = PreSessionCsrf(clock)  # login form CSRF; its key lives in RAM only

@@ -1,6 +1,6 @@
 """Shared server fixtures: a migrated-schema SQLite file per test, a family seeder, a policy row.
 
-Owner: SV-Server · Task: T-011, T-012
+Owner: SV-Server · Task: T-011, T-012, T-051
 """
 
 from __future__ import annotations
@@ -15,10 +15,25 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from ogk_server.application.ports import EncryptedColumn
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import SCHEMA_REVISION, Database
+from ogk_server.infra.field_cipher import AesGcmFieldCipher
 from ogk_server.infra.models import Base, Child, Device, Parent, Policy
 from sqlalchemy import text
+
+TEST_DATA_KEY = bytes(range(0x40, 0x60))  # 32 bytes; the API tests' settings write it to OGK_DATA_KEY_FILE
+
+
+@pytest.fixture
+def data_key() -> bytes:
+    """The AES-256-GCM key of the test server (T-051): seeded rows and the app use the same one."""
+    return TEST_DATA_KEY
+
+
+@pytest.fixture
+def field_cipher(data_key: bytes) -> AesGcmFieldCipher:
+    return AesGcmFieldCipher(data_key)
 
 
 @pytest.fixture
@@ -67,15 +82,27 @@ Seed = Callable[..., Awaitable[Family]]
 
 
 @pytest.fixture
-def seed(db: Database) -> Seed:
-    """``await seed()`` → a new parent with one child and one device (``device_status`` to change it)."""
+def seed(db: Database, field_cipher: AesGcmFieldCipher) -> Seed:
+    """``await seed()`` → a new parent with one child and one device (``device_status`` to change it).
+
+    The parent's and the child's names are both ``"enc"``, encrypted as the server writes them.
+    """
 
     async def _seed(device_status: str = "active") -> Family:
+        pid, cid = uuid.uuid4(), uuid.uuid4()
         async with db.sessions() as session, session.begin():
-            parent = Parent(email_enc="enc", email_hash=secrets.token_hex(32), pw_hash="x", account_name_enc="enc")
+            parent = Parent(
+                id=pid,
+                email_enc=field_cipher.encrypt(EncryptedColumn.PARENT_EMAIL, pid, f"{pid.hex[:8]}@example.test"),
+                email_hash=secrets.token_hex(32),
+                pw_hash="x",
+                account_name_enc=field_cipher.encrypt(EncryptedColumn.PARENT_ACCOUNT_NAME, pid, "enc"),
+            )
             session.add(parent)
             await session.flush()
-            child = Child(parent_id=parent.id, display_name_enc="enc", birth_year=2016)
+            name_enc = field_cipher.encrypt(EncryptedColumn.CHILD_DISPLAY_NAME, cid, "enc")
+            year_enc = field_cipher.encrypt(EncryptedColumn.CHILD_BIRTH_YEAR, cid, "2016")
+            child = Child(id=cid, parent_id=parent.id, display_name_enc=name_enc, birth_year_enc=year_enc)
             session.add(child)
             await session.flush()
             fingerprint = secrets.token_hex(32)  # unique: at most one active device per machine
