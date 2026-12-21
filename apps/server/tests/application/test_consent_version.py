@@ -27,6 +27,7 @@ LEGACY_CONSENT_LABELS = {
     "2026-12-19": "9f968bc781bc435fdaf050ba12d93eb3a30b6cfd373465d344ebf7b72a95b6a7",  # pragma: allowlist secret
     "2026-12-20": "2df8721cf6a2168327a833ca41e9788003c0045370aeb92a14af33338b58acb4",  # pragma: allowlist secret
     "2026-12-22": "b64feb3655ab0e26129ac6306e6c4e852b8c47e7c81c2d32b90474f427d27b5f",  # pragma: allowlist secret
+    "2026-12-23": "e5d02703a95bd879457d5ede8bab89d96e0d5448176f20c3942d776e2f7f9ab0",  # pragma: allowlist secret
 }
 
 
@@ -58,7 +59,7 @@ def test_f5_load_consent_version_reads_the_file(tmp_path: Path) -> None:
 
 
 def test_f5_legacy_consent_labels_are_frozen() -> None:
-    assert len(LEGACY_CONSENT_LABELS) == 5  # history only: a new PRIVACY.md text gets a computed label
+    assert len(LEGACY_CONSENT_LABELS) == 6  # history only: a new PRIVACY.md text gets a computed label
     assert all(re.fullmatch(r"2026-12-\d\d", label) for label in LEGACY_CONSENT_LABELS)
     assert all(re.fullmatch(r"[0-9a-f]{64}", digest) for digest in LEGACY_CONSENT_LABELS.values())
     assert CONSENT_VERSION not in LEGACY_CONSENT_LABELS  # an old page's date label gets 409, never a code
