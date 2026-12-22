@@ -17,7 +17,6 @@ from ogk_core.crypto.signing import verify
 from ogk_core.protocol.messages import CommandBody, SignedEnvelope
 from ogk_server.application.command_envelope import CommandSigner
 from ogk_server.application.ports import Actor, EncryptedColumn, NotFound
-from ogk_server.application.profiles import SingleChildBindings
 from ogk_server.application.send_command import SendCommand
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
@@ -72,7 +71,11 @@ class RecordingPusher:
 def _use_case(db: Database, pusher: RecordingPusher) -> SendCommand:
     signer = CommandSigner(Ed25519PolicySigner(SigningKey(KID, KEY)), _Cipher())
     return SendCommand(
-        SqlUnitOfWork(db.sessions, FixedClock(NOW)), signer, pusher, SingleChildBindings(), _Cipher(), FixedClock(NOW)
+        SqlUnitOfWork(db.sessions, FixedClock(NOW)),
+        signer,
+        pusher,
+        _Cipher(),
+        FixedClock(NOW),
     )
 
 

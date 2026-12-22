@@ -6,7 +6,7 @@ loaded at all; "not yours" and "does not exist" are the same ``NotFound`` (→ 4
 There is deliberately no ``get(child_id)`` without an actor: it cannot be forgotten.
 Repositories return plain records, never ORM rows, so use cases stay free of SQLAlchemy.
 
-Owner: SV-Server · Task: T-006, T-011, T-012, T-020, T-040, T-041, T-044, T-050
+Owner: SV-Server · Task: T-006, T-011, T-012, T-020, T-040, T-041, T-044, T-050, T-094
 """
 
 from __future__ import annotations
@@ -39,6 +39,7 @@ from ogk_server.application.ports import (
     NotFound,
     PolicyRecord,
     RefreshTokenRecord,
+    RemovalRecord,
     RenewablePolicy,
     RequestRecord,
     RollupEvent,
@@ -51,6 +52,8 @@ from ogk_server.infra.models import (
     Command,
     DailyRollup,
     Device,
+    DeviceProfile,
+    DeviceRemoval,
     EnrollCode,
     Policy,
     RefreshToken,
@@ -109,31 +112,33 @@ class SqlDeviceRepo:
 
     async def get_active(self, device_id: uuid.UUID) -> DeviceRecord | None:
         """Authenticate the device id of a verified access token: the device if it is ``active``."""
-        stmt = select(Device.id, Device.child_id, Device.status).where(
+        stmt = select(Device.id, Device.parent_id, Device.status).where(
             Device.id == device_id, Device.status == "active"
         )
         row = (await self._s.execute(stmt)).one_or_none()
-        return None if row is None else DeviceRecord(id=row.id, child_id=row.child_id, status=row.status)
+        return None if row is None else DeviceRecord(id=row.id, parent_id=row.parent_id, status=row.status)
 
     async def get_owned(self, device_id: uuid.UUID, actor: Actor) -> DeviceRecord:
-        """An ``active`` device of one of the parent's children; the ownership test is in the query."""
+        """An ``active`` device the parent owns; the ownership test is in the query."""
         if actor.role != "parent":
             raise NotFound  # the operator and a child-view send no commands (no admin bypass, T-050)
-        stmt = select(Device.id, Device.child_id, Device.status).where(
-            Device.id == device_id,
-            Device.status == "active",
-            Device.child_id.in_(select(Child.id).where(Child.parent_id == actor.id)),
+        stmt = select(Device.id, Device.parent_id, Device.status).where(
+            Device.id == device_id, Device.status == "active", Device.parent_id == actor.id
         )
         row = (await self._s.execute(stmt)).one_or_none()
         if row is None:
             raise NotFound  # 404, not 403: does not reveal that device_id exists
-        return DeviceRecord(id=row.id, child_id=row.child_id, status=row.status)
+        return DeviceRecord(id=row.id, parent_id=row.parent_id, status=row.status)
 
-    async def add(self, child_id: uuid.UUID, fingerprint_hash: str, agent_pubkey: bytes) -> DeviceRecord:
-        device = Device(child_id=child_id, fingerprint_hash=fingerprint_hash, agent_pubkey=agent_pubkey)
+    async def add(
+        self, parent_id: uuid.UUID, child_id: uuid.UUID, fingerprint_hash: str, agent_pubkey: bytes
+    ) -> DeviceRecord:
+        device = Device(parent_id=parent_id, fingerprint_hash=fingerprint_hash, agent_pubkey=agent_pubkey)
         self._s.add(device)
         await self._s.flush()
-        return DeviceRecord(id=device.id, child_id=device.child_id, status=device.status)
+        self._s.add(DeviceProfile(device_id=device.id, child_id=child_id))
+        await self._s.flush()
+        return DeviceRecord(id=device.id, parent_id=device.parent_id, status=device.status)
 
     async def revoke_active_by_fingerprint(self, fingerprint_hash: str) -> uuid.UUID | None:
         """Reinstall: revoke the machine's active device (at most one, by the partial unique index)."""
@@ -145,7 +150,7 @@ class SqlDeviceRepo:
         )
         replaced = (await self._s.execute(stmt.execution_options(synchronize_session="fetch"))).scalar_one_or_none()
         if replaced is not None:
-            self.revoked.add(replaced)
+            await self._revoked(replaced)
         return replaced
 
     async def list_all(self, actor: Actor) -> list[DeviceSummary]:
@@ -154,17 +159,34 @@ class SqlDeviceRepo:
         rows = await self._s.execute(select(Device.id, Device.status, Device.last_seen).order_by(Device.id))
         return [DeviceSummary(row.id, row.status, row.last_seen) for row in rows]
 
+    async def idle_before(self, cutoff: datetime, limit: int) -> list[uuid.UUID]:
+        stmt = _idle_stmt(cutoff).order_by(Device.id).limit(limit)
+        return list((await self._s.scalars(stmt)).all())
+
+    async def is_idle(self, device_id: uuid.UUID, cutoff: datetime) -> bool:
+        stmt = _idle_stmt(cutoff).where(Device.id == device_id)
+        return (await self._s.scalar(stmt)) is not None
+
+    async def lock_active(self, device_id: uuid.UUID) -> bool:
+        return (await self._s.scalar(_lock_device_stmt(device_id))) is not None
+
     async def revoke(self, device_id: uuid.UUID, actor: Actor) -> bool:
         """Active → revoked, ownership checked in the UPDATE itself (04 §5.5). True if it changed."""
         stmt = update(Device).where(Device.id == device_id, Device.status == "active").values(status="revoked")
         if actor.role == "parent":
-            stmt = stmt.where(Device.child_id.in_(select(Child.id).where(Child.parent_id == actor.id)))
+            stmt = stmt.where(Device.parent_id == actor.id)
         elif actor.role != "system":
             raise NotFound
         changed = await _changed_one(self._s, stmt)
         if changed:
-            self.revoked.add(device_id)
+            await self._revoked(device_id)
         return changed
+
+    async def _revoked(self, device_id: uuid.UUID) -> None:
+        """Every revoke path ends here: a status change does not cascade, so drop the join rows (T-094)."""
+        await self._s.execute(delete(DeviceProfile).where(DeviceProfile.device_id == device_id))
+        await self._s.execute(delete(DeviceRemoval).where(DeviceRemoval.device_id == device_id))
+        self.revoked.add(device_id)
 
     async def record_heartbeat(
         self, device_id: uuid.UUID, seen_at: datetime, health: DeviceHealth
@@ -175,23 +197,156 @@ class SqlDeviceRepo:
         Safe from races: the write unit of work holds SQLite's write lock (``BEGIN IMMEDIATE``).
         """
         active = (Device.id == device_id, Device.status == "active")
-        stmt = select(Device.last_policy_version, Device.agent_version, Device.last_flags).where(*active)
-        row = (await self._s.execute(stmt)).one_or_none()
+        old = select(Device.agent_version, Device.last_flags, Device.last_seen).where(*active)
+        row = (await self._s.execute(old)).one_or_none()
         if row is None:
             raise NotFound
         await self._s.execute(
             update(Device)
             .where(*active)
-            .values(
-                last_seen=seen_at,
-                last_policy_version=health.policy_version,
-                agent_version=health.agent_version,
-                last_flags=sorted(health.flags),
-            )
+            .values(last_seen=seen_at, agent_version=health.agent_version, last_flags=sorted(health.flags))
         )
-        if row.last_policy_version is None:
-            return None  # first heartbeat: the three columns are always written together
-        return DeviceHealth(row.last_policy_version, row.agent_version, frozenset(row.last_flags or ()))
+        if row.agent_version is None:
+            return None  # first heartbeat: the columns are always written together
+        return DeviceHealth(row.agent_version, frozenset(row.last_flags or ()), last_seen=row.last_seen)
+
+
+def _idle_stmt(cutoff: datetime) -> Select[tuple[uuid.UUID]]:
+    """Active, no binding, silent since ``cutoff`` (never seen: counted from the latest removal)."""
+    latest = (
+        select(DeviceRemoval.device_id, func.max(DeviceRemoval.created_at).label("at"))
+        .group_by(DeviceRemoval.device_id)
+        .subquery()
+    )
+    bound = select(DeviceProfile.device_id).where(DeviceProfile.device_id == Device.id).exists()
+    return (
+        select(Device.id)
+        .outerjoin(latest, latest.c.device_id == Device.id)
+        .where(Device.status == "active", ~bound, func.coalesce(Device.last_seen, latest.c.at) <= cutoff)
+    )
+
+
+def _lock_device_stmt(device_id: uuid.UUID) -> Select[tuple[uuid.UUID]]:
+    """``SELECT … FOR UPDATE`` on PostgreSQL; SQLite drops the clause (its write transaction is exclusive)."""
+    return select(Device.id).where(Device.id == device_id, Device.status == "active").with_for_update()
+
+
+class SqlProfileRepo:
+    """``device_profile`` (T-084 §3.1). Owner: SV-Server · Task: T-094"""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._s = session
+
+    async def bound_children(self, device_id: uuid.UUID) -> tuple[uuid.UUID, ...]:
+        stmt = (
+            select(DeviceProfile.child_id)
+            .join(Device, Device.id == DeviceProfile.device_id)
+            .where(DeviceProfile.device_id == device_id, Device.status == "active")
+            .order_by(DeviceProfile.child_id)
+        )
+        return tuple(await self._s.scalars(stmt))
+
+    async def unbind(self, device_id: uuid.UUID, child_id: uuid.UUID, actor: Actor) -> bool:
+        if actor.role != "parent":
+            raise NotFound
+        owned = select(Device.id).where(Device.id == device_id, Device.status == "active", Device.parent_id == actor.id)
+        stmt = delete(DeviceProfile).where(
+            DeviceProfile.device_id == device_id, DeviceProfile.child_id == child_id, DeviceProfile.device_id.in_(owned)
+        )
+        return await _changed_one(self._s, stmt)
+
+    async def record_versions(self, device_id: uuid.UUID, versions: Mapping[uuid.UUID, int]) -> None:
+        for child_id, version in versions.items():
+            await self._s.execute(
+                update(DeviceProfile)
+                .where(DeviceProfile.device_id == device_id, DeviceProfile.child_id == child_id)
+                .values(last_policy_version=version)
+            )
+
+
+class SqlRemovalRepo:
+    """``device_removal`` (T-084 §3.10). Owner: SV-Server · Task: T-094"""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._s = session
+
+    async def upsert(self, device_id: uuid.UUID, child_id: uuid.UUID, now: datetime) -> None:
+        reset = {"created_at": now, "last_cmd_id": None, "last_issued_at": None, "rejected_at": None, "done_at": None}
+        insert = postgresql.insert if self._s.get_bind().dialect.name == "postgresql" else sqlite.insert
+        stmt = insert(DeviceRemoval).values(device_id=device_id, child_id=child_id, **reset)
+        await self._s.execute(stmt.on_conflict_do_update(index_elements=["device_id", "child_id"], set_=reset))
+
+    async def delete_pending(self, device_id: uuid.UUID, child_id: uuid.UUID) -> bool:
+        stmt = delete(DeviceRemoval).where(
+            DeviceRemoval.device_id == device_id, DeviceRemoval.child_id == child_id, DeviceRemoval.done_at.is_(None)
+        )
+        return await _changed_one(self._s, stmt)
+
+    async def open_for_device(self, device_id: uuid.UUID) -> list[RemovalRecord]:
+        stmt = (
+            select(DeviceRemoval)
+            .where(DeviceRemoval.device_id == device_id, DeviceRemoval.done_at.is_(None))
+            .order_by(DeviceRemoval.created_at, DeviceRemoval.child_id)
+        )
+        return [_removal_record(row) for row in await self._s.scalars(stmt)]
+
+    async def mint(
+        self,
+        device_id: uuid.UUID,
+        child_id: uuid.UUID,
+        old_cmd_id: uuid.UUID | None,
+        new_cmd_id: uuid.UUID,
+        now: datetime,
+    ) -> bool:
+        last = DeviceRemoval.last_cmd_id.is_(None) if old_cmd_id is None else DeviceRemoval.last_cmd_id == old_cmd_id
+        stmt = (
+            update(DeviceRemoval)
+            .where(
+                DeviceRemoval.device_id == device_id,
+                DeviceRemoval.child_id == child_id,
+                DeviceRemoval.done_at.is_(None),
+                last,
+            )
+            .values(last_cmd_id=new_cmd_id, last_issued_at=now, rejected_at=None)
+        )
+        return await _changed_one(self._s, stmt)
+
+    async def close(
+        self, device_id: uuid.UUID, cmd_id: uuid.UUID, result: str, code: str, now: datetime
+    ) -> RemovalRecord | None:
+        if result == "done":
+            values: dict[str, Any] = {"done_at": now}
+        else:  # a refused command is never sent again; only a refusal other than "expired" waits (D3)
+            values = {"last_cmd_id": None, "last_issued_at": None, "rejected_at": None if code == "expired" else now}
+        stmt = (
+            update(DeviceRemoval)
+            .where(
+                DeviceRemoval.device_id == device_id,
+                DeviceRemoval.last_cmd_id == cmd_id,
+                DeviceRemoval.done_at.is_(None),
+            )
+            .values(**values)
+            .returning(DeviceRemoval)
+        )
+        row = (await self._s.execute(stmt.execution_options(synchronize_session="fetch"))).scalar_one_or_none()
+        return None if row is None else _removal_record(row)
+
+    async def clear_wait(self, device_id: uuid.UUID) -> None:
+        await self._s.execute(
+            update(DeviceRemoval)
+            .where(DeviceRemoval.device_id == device_id, DeviceRemoval.done_at.is_(None))
+            .values(rejected_at=None)
+        )
+
+    async def open_count(self, device_id: uuid.UUID) -> int:
+        stmt = select(func.count()).where(DeviceRemoval.device_id == device_id, DeviceRemoval.done_at.is_(None))
+        return int(await self._s.scalar(stmt) or 0)
+
+
+def _removal_record(row: DeviceRemoval) -> RemovalRecord:
+    return RemovalRecord(
+        row.device_id, row.child_id, row.created_at, row.last_cmd_id, row.last_issued_at, row.rejected_at, row.done_at
+    )
 
 
 class SqlEnrollCodeRepo:
@@ -481,8 +636,11 @@ class SqlReportRepo:
     async def devices(self, child_id: uuid.UUID, actor: Actor) -> list[DeviceRow]:
         await self._owned(child_id, actor)
         stmt = (
-            select(Device.id, Device.hostname_enc, Device.last_seen, Device.last_policy_version, Device.last_flags)
-            .where(Device.child_id == child_id, Device.status == "active")
+            select(
+                Device.id, Device.hostname_enc, Device.last_seen, DeviceProfile.last_policy_version, Device.last_flags
+            )
+            .join(DeviceProfile, DeviceProfile.device_id == Device.id)
+            .where(DeviceProfile.child_id == child_id, Device.status == "active")
             .order_by(Device.id)
         )
         return [
@@ -561,9 +719,15 @@ class SqlCommandRepo:
         await self._s.flush()
 
     async def pending_for_device(self, device_id: uuid.UUID, now: datetime, limit: int) -> list[CommandRecord]:
+        """Only for a child still bound to the PC: an unbinding cancels what was queued for it (review #140)."""
+        bound = (
+            select(DeviceProfile.child_id)
+            .where(DeviceProfile.device_id == Command.device_id, DeviceProfile.child_id == Command.child_id)
+            .exists()
+        )
         stmt = (
             select(Command)
-            .where(Command.device_id == device_id, Command.status == "pending", Command.not_after > now)
+            .where(Command.device_id == device_id, Command.status == "pending", Command.not_after > now, bound)
             .order_by(Command.created_at, Command.id)
             .limit(limit)
         )

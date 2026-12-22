@@ -8,7 +8,7 @@ block the repositories are removed, so they cannot be used outside a transaction
 T-012: a commit that revoked devices evicts them from the ``DeviceStatusCache`` right after it
 succeeds, so no use case can forget to, and a rolled-back revoke evicts nothing.
 
-Owner: SV-Server · Task: T-011, T-012, T-040, T-044, T-050
+Owner: SV-Server · Task: T-011, T-012, T-040, T-044, T-050, T-094
 """
 
 from __future__ import annotations
@@ -30,7 +30,9 @@ from ogk_server.infra.repositories import (
     SqlEnrollCodeRepo,
     SqlEventRepo,
     SqlPolicyRepo,
+    SqlProfileRepo,
     SqlRefreshTokenRepo,
+    SqlRemovalRepo,
     SqlReportRepo,
     SqlRollupRepo,
 )
@@ -41,6 +43,8 @@ _REPOS = (
     "parents",
     "sessions",
     "devices",
+    "profiles",
+    "removals",
     "enroll_codes",
     "refresh_tokens",
     "policies",
@@ -59,6 +63,8 @@ class SqlUnitOfWork:
     parents: SqlParentRepo
     sessions: SqlSessionRepo
     devices: SqlDeviceRepo
+    profiles: SqlProfileRepo
+    removals: SqlRemovalRepo
     enroll_codes: SqlEnrollCodeRepo
     refresh_tokens: SqlRefreshTokenRepo
     policies: SqlPolicyRepo
@@ -97,6 +103,8 @@ class SqlUnitOfWork:
         self.parents = SqlParentRepo(self._session)
         self.sessions = SqlSessionRepo(self._session)
         self.devices = SqlDeviceRepo(self._session)
+        self.profiles = SqlProfileRepo(self._session)
+        self.removals = SqlRemovalRepo(self._session)
         self.enroll_codes = SqlEnrollCodeRepo(self._session)
         self.refresh_tokens = SqlRefreshTokenRepo(self._session)
         self.policies = SqlPolicyRepo(self._session)

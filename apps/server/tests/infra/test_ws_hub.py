@@ -1,6 +1,6 @@
 """``InMemoryCommandHub`` and ``AgentConnection`` with a fake socket (spec T-044 §2 "Deliver").
 
-Owner: SV-Server · Task: T-044
+Owner: SV-Server · Task: T-044, T-094
 """
 
 from __future__ import annotations
@@ -142,6 +142,15 @@ async def test_f4_2_hub_devices_of_and_close_all() -> None:
     assert hub.devices_of(other_child) == [b]
     hub.close_all(1001)
     assert hub.devices_of(CHILD) == [] and not hub.is_connected(b)
+
+
+def test_f4_1_hub_forget_child_stops_nudges_for_an_unbound_child() -> None:
+    """T-094: after unbinding, ``devices_of(child)`` no longer lists the PC; its other children stay."""
+    hub, sibling = InMemoryCommandHub(), uuid.uuid4()
+    hub.register(AgentConnection(DEVICE, (CHILD, sibling), FakeSocket()))
+    hub.forget_child(DEVICE, CHILD)
+    hub.forget_child(uuid.uuid4(), CHILD)  # a device without a socket: nothing to do
+    assert (hub.devices_of(CHILD), hub.devices_of(sibling)) == ([], [DEVICE])
 
 
 def _frame(cmd_id: str, issued_at: str, kind: str = "lock") -> str:
