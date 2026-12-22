@@ -1,4 +1,4 @@
-<!-- source: PRIVACY.md sha256: b64feb3655ab0e26129ac6306e6c4e852b8c47e7c81c2d32b90474f427d27b5f — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: ad498fa8db8540fe604331981732a9488ab0b70e55d98233103cf95dfd94a24a — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
@@ -19,6 +19,7 @@
 | `duration_sec` | `1260` | Compute total time; for `domain_query` it is an *estimate of active seconds in that hour* (number of minutes with queries × 60) | 90 days | Parent; child |
 | `policy_id` | UUID | Know which rule the event happened under (explains "why was this blocked" — NT4) | 90 days | Parent; child |
 | `eid` *(transport metadata)* | UUIDv7 | Deduplication key when resyncing after a network outage; **contains no personal information** | Same as the event | Not displayed |
+| Daily totals (table `daily_rollup`: `child_id`, `day`, `type`, `subject`, `total_sec`, `count`) | Derived from `usage_event` every 5 minutes (same `child_id`, `type`, `subject`, plus a sum of seconds and a count; `day` is the day in the policy's time zone) so the dashboard shows the daily/weekly report and the top 10 in under 1 second with 90 days of data. **No new field is collected**: these are sums of the fields above | 90 days, same as the events (planned for T-046, not coded yet: until then the rows stay in the table) | Parent (the report on the dashboard). The child is meant to see their own totals on the "What I used today" screen (NT5, F3.3); no tray screen reads this table yet, so until a task delivers that the child cannot see it |
 
 ## 2. Accounts and devices
 
@@ -42,7 +43,7 @@
 | Pairing code hash (`enroll_code`) | Pair a new device with the right child, or add another child to a paired PC | SHA-256 (the code itself is not stored) | Valid 10 minutes, single use; deleted with the child | Nobody |
 | Signup request (`signup_request`: encrypted email, HMAC of the email, token hash, language, creation, expiry, use times) | Check that the person registering can read that mailbox before the account is created, so nobody can register with someone else's email (T-085) | Email: AES-256-GCM, looked up by HMAC; token: SHA-256 only | The link expires after 15 minutes and works once; the encrypted email is removed as soon as the link is used; the row is kept 24 hours after creation (to count the limits of 3 mails per address and 50 mails per day), then deleted within the following day, with the encrypted email if the link was not used | Nobody |
 | Password reset token (`password_reset`: token hash, creation, expiry, use times) | Let the parent reset their password through an emailed link (T-085) | SHA-256 only (the link itself is not stored on the server) | The link expires after 5 minutes and works once; the row is kept 24 hours after creation (to count the limit of 20 mails per day), then deleted within the following day | Nobody |
-| Last time the device was seen (`device.last_seen`) | "Device silent for N minutes" alert | No encryption needed (a timestamp) | Overwritten at each heartbeat; deleted with the device | Parent |
+| Last time the device was seen (`device.last_seen`) | "Device silent for N minutes" alert; the dashboard's online indicator (seen within the last 3 minutes) | No encryption needed (a timestamp) | Overwritten at each heartbeat; deleted with the device | Parent |
 | Policy version running on the device (`device.last_policy_version`) | Detect a device stuck on an old policy | No encryption needed (a number) | Overwritten at each heartbeat; deleted with the device | Parent |
 | Agent version (`device.agent_version`) | Support: know which build is installed | No encryption needed | Overwritten at each heartbeat; deleted with the device | Parent |
 | Warning flags of the last heartbeat (`device.last_flags`, e.g. `clock_tamper`, `tray_unavailable`) | Tell the parent when the PC clock was changed or the tray was closed | Fixed codes only, no content | Overwritten at each heartbeat, no history; deleted with the device | Parent (the flags come from the child's own PC) |
@@ -96,6 +97,8 @@ When a parent registers or asks for a password reset (T-085), their email addres
 | `prev_hash`, `hash` | Detect modified/deleted log entries | 1 year | Not displayed |
 
 The `device.clock_tamper_detected` row is written by the system when the child's PC reports that its clock was changed: it holds only the device id and the time (no clock skew, no IP), at most 1 row per hour per device. Like every audit row it is kept 1 year, even after the device is removed. The child is meant to see it together with the changes to their own rules (NT5); no tray or audit-page screen shows it yet, so until a task delivers that the child cannot see what is reported.
+
+The `device.event_quota_exceeded` row is written by the system when a batch from a PC would take its accepted events of the day (server UTC day) past 60 000 (about 300 a day is normal), i.e. a broken agent or a device token used to upload fake data (T-040): it holds only the device id and the time (no event, no IP), at most 1 row per day per device. The batch is refused whole and **not stored**; the agent's resend after UTC midnight is accepted. Like every audit row it is kept 1 year, even after the device is removed, and no screen shows it yet (as for the row above).
 
 The `policy.quota_updated` and `policy.schedule_updated` rows are written when a parent edits the rules (T-020): each holds the old and new quota or schedule grid, the parent's account id and IP, and the new version number. Like every audit row they are kept 1 year even after the child is deleted, because they are the evidence of who changed the rules and when (NT5). The IP is kept for the same reason as the `ip` column above: to notice a stranger using a parent account to change the rules. The child can see these rows but not the IP.
 

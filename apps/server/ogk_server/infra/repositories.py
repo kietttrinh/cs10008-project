@@ -6,34 +6,53 @@ loaded at all; "not yours" and "does not exist" are the same ``NotFound`` (→ 4
 There is deliberately no ``get(child_id)`` without an actor: it cannot be forgotten.
 Repositories return plain records, never ORM rows, so use cases stay free of SQLAlchemy.
 
-Owner: SV-Server · Task: T-006, T-011, T-012, T-020, T-050
+Owner: SV-Server · Task: T-006, T-011, T-012, T-020, T-040, T-041, T-050
 """
 
 from __future__ import annotations
 
+import asyncio
 import uuid
-from datetime import datetime
+from collections.abc import Mapping, Sequence
+from datetime import date, datetime
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, Select, and_, delete, func, select, update
+from sqlalchemy import CursorResult, Select, and_, delete, func, insert, select, update
+from sqlalchemy.dialects import postgresql, sqlite
+from sqlalchemy.engine import Dialect
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ogk_server.application.ports import (
     Actor,
+    ChildProfile,
     ChildRecord,
     DeviceHealth,
     DeviceRecord,
+    DeviceRow,
     DeviceSummary,
     EnrollCodeRecord,
+    EventRow,
     NewPolicy,
     NotFound,
     PolicyRecord,
     RefreshTokenRecord,
     RenewablePolicy,
+    RequestRecord,
+    RollupEvent,
+    UsageTotal,
     VersionTaken,
 )
-from ogk_server.infra.models import Child, Device, EnrollCode, Policy, RefreshToken
+from ogk_server.infra.models import (
+    Child,
+    ChildRequest,
+    DailyRollup,
+    Device,
+    EnrollCode,
+    Policy,
+    RefreshToken,
+    UsageEvent,
+)
 
 
 class SqlChildRepo:
@@ -299,6 +318,175 @@ class SqlPolicyRepo:
         return [RenewablePolicy(ChildRecord(r.id, r.parent_id), r.version, r.body, r.created_by) for r in rows]
 
 
+class SqlEventRepo:
+    """Usage events: one ``INSERT … ON CONFLICT (eid) DO NOTHING RETURNING eid`` per chunk (T-040)."""
+
+    CHUNK = 500  # 500 rows × 8 columns = 4 000 parameters, under SQLite's 32 766
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._s = session
+
+    @staticmethod
+    def insert_statement(dialect: Dialect, values: list[dict[str, Any]]) -> Any:
+        """The idempotent insert for ``dialect`` (SQLite or PostgreSQL); atomic per row on both."""
+        insert = postgresql.insert if dialect.name == "postgresql" else sqlite.insert
+        stmt = insert(UsageEvent).values(values)
+        return stmt.on_conflict_do_nothing(index_elements=["eid"]).returning(UsageEvent.eid)
+
+    async def add_new(self, rows: Sequence[EventRow], actor: Actor) -> set[uuid.UUID]:
+        """Insert rows with a new ``eid``; return those. Only the child-view actor's own child (04 §5.5)."""
+        if actor.role != "child-view" or any(r.child_id != actor.child_id for r in rows):
+            raise NotFound
+        dialect = self._s.get_bind().dialect
+        inserted: set[uuid.UUID] = set()
+        for start in range(0, len(rows), self.CHUNK):
+            values = [_event_values(r) for r in rows[start : start + self.CHUNK]]
+            result = await self._s.execute(self.insert_statement(dialect, values))
+            inserted.update(result.scalars())
+        return inserted
+
+    async def existing(self, eids: Sequence[uuid.UUID]) -> set[uuid.UUID]:
+        """The ``eid``s among ``eids`` that are already stored."""
+        found: set[uuid.UUID] = set()
+        for start in range(0, len(eids), self.CHUNK):
+            stmt = select(UsageEvent.eid).where(UsageEvent.eid.in_(eids[start : start + self.CHUNK]))
+            found.update((await self._s.execute(stmt)).scalars())
+        return found
+
+
+def _event_values(row: EventRow) -> dict[str, Any]:
+    return {
+        "eid": row.eid,
+        "ts": row.ts,
+        "device_id": row.device_id,
+        "child_id": row.child_id,
+        "type": row.type,
+        "subject": row.subject,
+        "duration_sec": row.duration_sec,
+        "policy_id": row.policy_id,
+    }
+
+
+EVENT_CHUNK = 1_000  # rows per chunk of SqlRollupRepo.events: a few ms of loop time each
+
+
+class SqlRollupRepo:
+    """Reads ``usage_event`` and rewrites ``daily_rollup`` for the rollup worker: ``system`` only (T-041)."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._s = session
+
+    async def children_with_events(self, since: datetime, actor: Actor) -> list[uuid.UUID]:
+        _system_only(actor)
+        stmt = select(UsageEvent.child_id).where(UsageEvent.ts >= since).distinct().order_by(UsageEvent.child_id)
+        return list((await self._s.execute(stmt)).scalars())
+
+    async def policy_tz(self, child_id: uuid.UUID, actor: Actor) -> str | None:
+        _system_only(actor)
+        stmt = select(Policy.body).where(Policy.child_id == child_id).order_by(Policy.version.desc()).limit(1)
+        body = (await self._s.execute(stmt)).scalar_one_or_none()
+        tz = body.get("tz") if isinstance(body, dict) else None
+        return tz if isinstance(tz, str) else None
+
+    async def events(self, child_id: uuid.UUID, start: datetime, end: datetime, actor: Actor) -> list[RollupEvent]:
+        """``start <= ts < end`` through ``ix_usage_event_child_id_ts``, read in chunks.
+
+        Turning rows into Python objects runs on the event loop: 270k rows in one go stalled it about
+        0.7 s (measured), so each chunk ends with a yield and heartbeats are served in between.
+        """
+        _system_only(actor)
+        stmt = (
+            select(UsageEvent.ts, UsageEvent.type, UsageEvent.subject, UsageEvent.duration_sec)
+            .where(UsageEvent.child_id == child_id, UsageEvent.ts >= start, UsageEvent.ts < end)
+            .order_by(UsageEvent.ts)
+        )
+        rows: list[RollupEvent] = []
+        result = await self._s.stream(stmt)
+        async for chunk in result.partitions(EVENT_CHUNK):
+            rows.extend(RollupEvent(r.ts, r.type, r.subject, r.duration_sec) for r in chunk)
+            await asyncio.sleep(0)
+        return rows
+
+    async def replace(
+        self,
+        child_id: uuid.UUID,
+        first: date,
+        last: date,
+        totals: Mapping[tuple[date, str, str], tuple[int, int]],
+        actor: Actor,
+    ) -> None:
+        """Delete the window's rows, insert the recomputed ones; the caller's transaction makes it atomic."""
+        _system_only(actor)
+        gone = delete(DailyRollup).where(
+            DailyRollup.child_id == child_id, DailyRollup.day >= first, DailyRollup.day <= last
+        )
+        await self._s.execute(gone.execution_options(synchronize_session=False))
+        rows = [
+            {"child_id": child_id, "day": day, "type": type_, "subject": subject, "total_sec": sec, "count": count}
+            for (day, type_, subject), (sec, count) in totals.items()
+        ]
+        if rows:
+            await self._s.execute(insert(DailyRollup), rows)
+
+
+class SqlReportRepo:
+    """Read side of the parent report. Every method first proves the actor may see the child (404 otherwise)."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._s = session
+
+    async def totals(
+        self, child_id: uuid.UUID, first: date, last: date, types: frozenset[str], actor: Actor
+    ) -> list[UsageTotal]:
+        """Range scan of the primary key ``(child_id, day, type, subject)``: small, whatever the history."""
+        await self._owned(child_id, actor)
+        stmt = select(
+            DailyRollup.day, DailyRollup.type, DailyRollup.subject, DailyRollup.total_sec, DailyRollup.count
+        ).where(
+            DailyRollup.child_id == child_id,
+            DailyRollup.day >= first,
+            DailyRollup.day <= last,
+            DailyRollup.type.in_(sorted(types)),
+        )
+        return [UsageTotal(r.day, r.type, r.subject, r.total_sec, r.count) for r in await self._s.execute(stmt)]
+
+    async def pending_requests(self, child_id: uuid.UUID, limit: int, actor: Actor) -> list[RequestRecord]:
+        await self._owned(child_id, actor)
+        stmt = (
+            select(ChildRequest)
+            .where(ChildRequest.child_id == child_id, ChildRequest.status == "pending")
+            .order_by(ChildRequest.created_at, ChildRequest.eid)
+            .limit(limit)
+        )
+        rows = await self._s.scalars(stmt)
+        return [RequestRecord(r.eid, r.kind, r.subject, r.minutes, r.reason, r.status, r.created_at) for r in rows]
+
+    async def devices(self, child_id: uuid.UUID, actor: Actor) -> list[DeviceRow]:
+        await self._owned(child_id, actor)
+        stmt = (
+            select(Device.id, Device.hostname_enc, Device.last_seen, Device.last_policy_version, Device.last_flags)
+            .where(Device.child_id == child_id, Device.status == "active")
+            .order_by(Device.id)
+        )
+        return [
+            DeviceRow(r.id, r.hostname_enc, r.last_seen, r.last_policy_version, tuple(r.last_flags or ()))
+            for r in await self._s.execute(stmt)
+        ]
+
+    async def profile(self, child_id: uuid.UUID, actor: Actor) -> ChildProfile:
+        stmt = select(Child.display_name_enc).where(Child.id == child_id)
+        stmt = _owned_child(stmt, actor)
+        name = (await self._s.execute(stmt)).scalar_one_or_none()
+        if name is None:
+            raise NotFound
+        return ChildProfile(name)
+
+    async def _owned(self, child_id: uuid.UUID, actor: Actor) -> None:
+        stmt = _owned_child(select(Child.id).where(Child.id == child_id), actor)
+        if (await self._s.execute(stmt)).first() is None:
+            raise NotFound  # not yours and does not exist look the same (404)
+
+
 def _scoped[T](stmt: Select[T], child_id: uuid.UUID, actor: Actor) -> Select[T]:
     """Policies of ``child_id`` that ``actor`` may see; a child out of scope simply has none."""
     stmt = stmt.where(Policy.child_id == child_id)
@@ -313,3 +501,18 @@ async def _changed_one(session: AsyncSession, stmt: Any) -> bool:
     """Run an UPDATE (ORM objects in the session are refreshed) and say whether one row changed."""
     result = cast(CursorResult[Any], await session.execute(stmt.execution_options(synchronize_session="fetch")))
     return result.rowcount == 1
+
+
+def _system_only(actor: Actor) -> None:
+    """The rollup reads every family's events: no request path may call it (like ``PolicyRepo.expiring``)."""
+    if actor.role != "system":
+        raise NotFound
+
+
+def _owned_child[T](stmt: Select[T], actor: Actor) -> Select[T]:
+    """Restrict a query on ``child`` to what ``actor`` may see (parent: own children; child-view: itself)."""
+    if actor.role == "parent":
+        return stmt.where(Child.parent_id == actor.id)
+    if actor.role == "child-view":
+        return stmt.where(Child.id == actor.child_id)
+    raise NotFound  # system and any other role read no child's report (no admin bypass, T-050)

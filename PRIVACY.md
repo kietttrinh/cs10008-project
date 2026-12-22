@@ -18,6 +18,7 @@
 | `duration_sec` | `1260` | Tính tổng thời gian; với `domain_query` là *ước lượng số giây có hoạt động trong giờ đó* (số phút có truy vấn × 60) | 90 ngày | Phụ huynh; trẻ |
 | `policy_id` | UUID | Biết sự kiện xảy ra dưới luật nào (giải thích "vì sao bị chặn" — NT4) | 90 ngày | Phụ huynh; trẻ |
 | `eid` *(metadata vận chuyển)* | UUIDv7 | Khóa chống trùng khi đồng bộ lại sau mất mạng; **không chứa thông tin cá nhân** | Cùng sự kiện | Không hiển thị |
+| Tổng hợp theo ngày (bảng `daily_rollup`: `child_id`, `day`, `type`, `subject`, `total_sec`, `count`) | Suy ra từ `usage_event` cứ 5 phút một lần (cùng `child_id`, `type`, `subject`, cộng thêm tổng giây và số lần; `day` là ngày theo múi giờ của luật) để bảng điều khiển hiện báo cáo ngày/tuần, top 10 dưới 1 giây dù có 90 ngày dữ liệu. **Không có trường mới nào được thu thập**, chỉ là số liệu cộng lại từ các trường ở trên | 90 ngày, cùng thời hạn với sự kiện (đã lên kế hoạch ở T-046, chưa có code: đến lúc đó các dòng vẫn nằm trong bảng) | Phụ huynh (báo cáo trên bảng điều khiển). Trẻ được dự định xem tổng của chính mình trên màn hình "Hôm nay em đã dùng gì" (NT5, F3.3); hiện chưa có màn hình tray nào đọc bảng này, nên cho tới khi có task làm việc đó, trẻ chưa thấy được |
 
 ## 2. Tài khoản và thiết bị
 
@@ -41,7 +42,7 @@
 | Băm mã ghép đôi (`enroll_code`) | Ghép đôi máy mới với đúng trẻ, hoặc thêm một trẻ khác vào máy đã ghép đôi | SHA-256 (không lưu mã gốc) | Hiệu lực 10 phút, dùng 1 lần; xóa cùng trẻ | Không ai |
 | Yêu cầu đăng ký (`signup_request`: email đã mã hóa, HMAC của email, băm token, ngôn ngữ, thời điểm tạo, hết hạn, đã dùng) | Xác minh người đăng ký đọc được hộp thư của email đó trước khi tạo tài khoản, để không ai đăng ký được bằng email của người khác (T-085) | Email: AES-256-GCM, tra cứu bằng HMAC; token: chỉ lưu SHA-256 | Link hết hạn sau 15 phút, dùng một lần; email mã hóa bị xóa ngay khi link được dùng; dòng dữ liệu giữ 24 giờ kể từ lúc tạo (để đếm giới hạn 3 mail mỗi địa chỉ và 50 mail mỗi ngày), rồi xóa trong ngày kế tiếp cùng email mã hóa nếu link chưa dùng | Không ai |
 | Mã đặt lại mật khẩu (`password_reset`: băm token, thời điểm tạo, hết hạn, đã dùng) | Cho phụ huynh tự đặt lại mật khẩu qua link gửi email (T-085) | Chỉ lưu SHA-256 (link không được lưu ở server) | Link hết hạn sau 5 phút, dùng một lần; dòng dữ liệu giữ 24 giờ kể từ lúc tạo (để đếm giới hạn 20 mail/ngày), rồi xóa trong ngày kế tiếp | Không ai |
-| Lần cuối thấy thiết bị (`device.last_seen`) | Cảnh báo "máy im lặng N phút" | Không cần mã hóa (chỉ là thời điểm) | Ghi đè mỗi heartbeat; xóa cùng thiết bị | Phụ huynh |
+| Lần cuối thấy thiết bị (`device.last_seen`) | Cảnh báo "máy im lặng N phút"; chấm "đang trực tuyến" trên bảng điều khiển (thấy trong 3 phút gần nhất) | Không cần mã hóa (chỉ là thời điểm) | Ghi đè mỗi heartbeat; xóa cùng thiết bị | Phụ huynh |
 | Phiên bản policy máy đang chạy (`device.last_policy_version`) | Phát hiện máy kẹt ở policy cũ | Không cần mã hóa (một con số) | Ghi đè mỗi heartbeat; xóa cùng thiết bị | Phụ huynh |
 | Phiên bản agent (`device.agent_version`) | Hỗ trợ kỹ thuật: biết máy đang cài bản nào | Không cần mã hóa | Ghi đè mỗi heartbeat; xóa cùng thiết bị | Phụ huynh |
 | Cờ cảnh báo của heartbeat gần nhất (`device.last_flags`, ví dụ `clock_tamper`, `tray_unavailable`) | Báo phụ huynh khi đồng hồ máy bị chỉnh hoặc tray bị đóng | Chỉ là mã cố định, không chứa nội dung | Ghi đè mỗi heartbeat, không giữ lịch sử; xóa cùng thiết bị | Phụ huynh (cờ do chính máy của trẻ tạo ra) |
@@ -95,6 +96,8 @@ Khi phụ huynh đăng ký hoặc yêu cầu đặt lại mật khẩu (T-085), 
 | `prev_hash`, `hash` | Phát hiện sửa/xóa nhật ký | 1 năm | Không hiển thị |
 
 Dòng `device.clock_tamper_detected` do hệ thống ghi khi máy của trẻ báo đồng hồ bị chỉnh: chỉ có mã thiết bị và thời điểm (không có độ lệch giờ, không có IP), tối đa 1 dòng/giờ/máy. Như mọi dòng nhật ký, nó được giữ 1 năm kể cả khi máy bị gỡ. Trẻ được dự định xem dòng này cùng các thay đổi luật của mình (NT5); hiện chưa có màn hình tray hay trang nhật ký nào hiển thị nó, nên cho tới khi có task làm việc đó, trẻ chưa thấy được những gì được báo cáo.
+
+Dòng `device.event_quota_exceeded` do hệ thống ghi khi một lô của một máy sẽ đẩy số sự kiện được nhận trong ngày (giờ UTC của server) vượt 60 000 (bình thường khoảng 300/ngày), tức là agent bị lỗi hoặc token của máy bị dùng để gửi dữ liệu giả (T-040): chỉ có mã thiết bị và thời điểm (không có sự kiện, không có IP), tối đa 1 dòng/ngày/máy. Lô bị từ chối nguyên vẹn và **không được lưu**; agent gửi lại sau nửa đêm UTC thì được nhận. Như mọi dòng nhật ký, nó được giữ 1 năm kể cả khi máy bị gỡ, và chưa có màn hình nào hiển thị nó (như dòng ở trên).
 
 Dòng `policy.quota_updated` và `policy.schedule_updated` do phụ huynh sửa luật tạo ra (T-020): mỗi dòng chứa quota hoặc lưới lịch cũ và mới, id tài khoản và IP của phụ huynh, và số phiên bản mới. Như mọi dòng nhật ký, chúng được giữ 1 năm kể cả sau khi trẻ bị xóa, vì là bằng chứng ai đã đổi luật và khi nào (NT5). IP được giữ vì cùng lý do với cột `ip` ở trên: phát hiện một người lạ dùng tài khoản phụ huynh để đổi luật. Trẻ xem được các dòng này nhưng không thấy IP.
 
