@@ -16,17 +16,22 @@ device toggling the flag cannot flood the append-only log (review T-012 sec #3).
 ``server_time`` is read after the commit: a commit that waited for the write lock must not hand
 the agent a time from before the wait.
 
-Owner: SV-Server · Task: T-012
+``pending_commands`` carries the device's unacknowledged, unexpired commands (at most ``MAX_PENDING``,
+oldest first), each rebuilt from its row so it is byte for byte the frame the WebSocket pushed (T-044).
+
+Owner: SV-Server · Task: T-012, T-044
 """
 
 from __future__ import annotations
 
 import uuid
 from datetime import timedelta
+from typing import Any
 
 from ogk_core.domain.clock import Clock
 from ogk_core.protocol.messages import CONTRACT_VERSION, Heartbeat, HeartbeatResponse
 
+from ogk_server.application.command_envelope import CommandSigner
 from ogk_server.application.ports import (
     Actor,
     DeviceHealth,
@@ -36,6 +41,7 @@ from ogk_server.application.ports import (
     UnitOfWork,
 )
 
+MAX_PENDING = 20  # commands listed in one heartbeat answer
 CLOCK_TAMPER = "clock_tamper"
 CLOCK_TAMPER_AUDIT = "device.clock_tamper_detected"
 CLOCK_TAMPER_AUDIT_WINDOW = timedelta(hours=1)
@@ -63,10 +69,11 @@ class DeviceNotActive(HeartbeatError):
 
 
 class RecordHeartbeat:
-    def __init__(self, uow: UnitOfWork, clock: Clock, bindings: ProfileBindings) -> None:
+    def __init__(self, uow: UnitOfWork, clock: Clock, bindings: ProfileBindings, signer: CommandSigner) -> None:
         self._uow = uow
         self._clock = clock
         self._bindings = bindings
+        self._signer = signer
 
     async def __call__(self, device: DeviceRecord, hb: Heartbeat) -> HeartbeatResponse:
         """``device`` comes from the verified token; ``hb.device_id`` must match it (anti-IDOR)."""
@@ -82,20 +89,24 @@ class RecordHeartbeat:
             versions = {child: await uow.policies.latest_version(child, Actor.child_view(child)) for child in children}
             if CLOCK_TAMPER in health.flags and (previous is None or CLOCK_TAMPER not in previous.flags):
                 await self._audit_clock_tamper(uow, device)
+            pending = await uow.commands.pending_for_device(device.id, self._clock.wall(), MAX_PENDING)
             await uow.commit()
-        return self._response(hb, children, versions)
+        return self._response(hb, children, versions, [self._signer.sign(c).model_dump(mode="json") for c in pending])
 
     def _response(
-        self, hb: Heartbeat, children: tuple[uuid.UUID, ...], versions: dict[uuid.UUID, int]
+        self,
+        hb: Heartbeat,
+        children: tuple[uuid.UUID, ...],
+        versions: dict[uuid.UUID, int],
+        pending: list[dict[str, Any]],
     ) -> HeartbeatResponse:
         """``server_time`` is read here, after the commit. The map is set only when the spec says so."""
         # pending_commands and contract set explicitly: the route serializes with exclude_unset
-        # (T-044 fills pending_commands)
         extra = {"latest_policy_versions": versions} if hb.policy_versions is not None or not children else {}
         return HeartbeatResponse(
             server_time=self._clock.wall(),
             latest_policy_version=_active_version(hb, children, versions),
-            pending_commands=[],
+            pending_commands=pending,
             contract=CONTRACT_VERSION,
             **extra,
         )

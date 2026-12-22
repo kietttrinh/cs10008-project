@@ -175,7 +175,7 @@ def _fill_child(s: Session, parent: Parent, tag: str) -> Child:
         s.add_all([
             UsageEvent(eid=uuid.uuid4(), ts=now, device_id=dev.id, child_id=child.id, type="app_start",
                        subject="notepad.exe", policy_id=policy.id),
-            Command(device_id=dev.id, kind="lock"),
+            Command(device_id=dev.id, child_id=child.id, kind="lock", not_after=now + timedelta(minutes=5)),
             RefreshToken(token_hash=(f"{tag}{n}" + "t" * 64)[:64], device_id=dev.id, family_id=uuid.uuid4(),
                          expires_at=now + timedelta(days=30)),
             _request(dev),
@@ -237,7 +237,10 @@ def test_nt4_command_records_its_issuer_and_survives_issuer_deletion(engine: Eng
         admin = Parent(email_enc="enc", email_hash="b" * 64, pw_hash="argon2id$x", account_name_enc="enc", role="admin")
         s.add(admin)
         s.flush()
-        cmd = Command(device_id=dev.id, kind="lock", created_by=admin.id)
+        cmd = Command(
+            device_id=dev.id, child_id=dev.child_id, kind="lock", created_by=admin.id,
+            not_after=datetime(2026, 1, 1, tzinfo=UTC),
+        )  # fmt: skip
         s.add(cmd)
         s.commit()
         assert cmd.created_by == admin.id
