@@ -344,6 +344,7 @@ erDiagram
   PARENT ||--o{ DEVICE : "sở hữu"
   CHILD ||--o{ DEVICE_PROFILE : "dùng"
   DEVICE ||--o{ DEVICE_PROFILE : "phục vụ"
+  DEVICE ||--o{ DEVICE_REMOVAL : "dọn dữ liệu"
   CHILD ||--o{ POLICY : "áp dụng"
   DEVICE ||--o{ USAGE_EVENT : "gửi"
   CHILD ||--o{ CHILD_REQUEST : "gửi"
@@ -383,7 +384,6 @@ erDiagram
     bytes agent_pubkey
     text hostname_enc
     ts last_seen
-    int last_policy_version
     text agent_version
     json last_flags
     text status "active|revoked"
@@ -392,6 +392,16 @@ erDiagram
     uuid device_id PK "FK"
     uuid child_id PK "FK"
     ts created_at
+    int last_policy_version "theo từng trẻ và máy (T-094)"
+  }
+  DEVICE_REMOVAL {
+    uuid device_id PK "FK"
+    uuid child_id PK "không FK: còn sau khi xóa trẻ (T-094)"
+    ts created_at
+    uuid last_cmd_id "lệnh deprovision gửi gần nhất"
+    ts last_issued_at "NULL cùng lúc với last_cmd_id"
+    ts rejected_at "chờ 1 giờ sau khi bị từ chối"
+    ts done_at
   }
   ENROLL_CODE {
     text code_hash PK "SHA-256"
@@ -519,12 +529,12 @@ Tiền tố `/api/v1`. Lỗi trả theo **RFC 9457 Problem Details** (`applicati
 | POST | `/enroll` | Agent | Đổi mã lấy `device_id` + token + public key ký policy (`server_pubkey`, `kid`) + `server_time`; tạo thiết bị (chủ sở hữu = phụ huynh của mã) và `device_profile` đầu tiên | 201 / 404 (mã không tồn tại) / 409 (đã dùng) / 410 (hết hạn) / 422 / 429 (5/phút/IP, `Retry-After`) |
 | POST | `/children` | Phụ huynh + CSRF | Tạo hồ sơ trẻ `{display_name, birth_year}` → `{child_id, age_preset}` và policy v1 đã ký (tên phụ huynh trong `set_by`); `parent_id` lấy từ phiên. `display_name` 1–32 ký tự sau NFC, không có ký tự điều khiển; tuổi 3–17 tính theo năm của server; preset 6–11, 12–15, còn lại `custom`; audit `child.created` không có tên hay năm sinh (T-084, T-050). Với tuổi 6–11, v1 đã mang preset 6–11 (xem `POST /children/{cid}/preset`) và thêm một dòng audit `policy.preset_applied` (T-032) | 201 / 401 / 403 / 409 `child_limit` (tối đa 10 trẻ) / 422 |
 | POST | `/devices/{did}/profiles` | Agent (Bearer của thiết bị) | Gắn thêm một trẻ vào máy này (`{did}` phải là thiết bị đã xác thực, nếu không thì 404 và mã vẫn chưa dùng) bằng mã dùng 1 lần (cùng phụ huynh, trong giới hạn số hồ sơ mỗi thiết bị) → `{child_id}`; sau đó policy được lấy bằng `GET /policy?child_id=` (T-084) | 201 / 200 (đã gắn) / 401 / 404 (mã không tồn tại hoặc thuộc gia đình khác) / 409 / 410 / 422 / 429 |
-| DELETE | `/devices/{did}/profiles/{cid}` | Phụ huynh + CSRF | Gỡ liên kết trẻ khỏi máy và ghi một dòng `device_removal(did, cid)`; sau đó máy nhận một lệnh `deprovision` **có chữ ký** cho trẻ đó và xóa dữ liệu của trẻ đó trên máy. Gỡ liên kết **cuối cùng** của máy thì thiết bị chuyển sang trạng thái **chờ dọn** (vẫn hoạt động, không còn liên kết nào); thiết bị chỉ bị thu hồi sau khi máy báo mọi lệnh `deprovision` đã xong (spec T-084 §3.10, D10.2) | 204 |
+| DELETE | `/devices/{did}/profiles/{cid}` | Phụ huynh + CSRF | Gỡ liên kết trẻ khỏi máy và ghi một dòng `device_removal(did, cid)`; sau đó máy nhận một lệnh `deprovision` **có chữ ký** cho trẻ đó và xóa dữ liệu của trẻ đó trên máy. Gỡ liên kết **cuối cùng** của máy thì thiết bị chuyển sang trạng thái **chờ dọn** (vẫn hoạt động, không còn liên kết nào); thiết bị bị thu hồi sau khi máy báo mọi lệnh `deprovision` đã xong, hoặc sau 30 ngày không có heartbeat (spec T-084 §3.10, D10.2; T-094). 404 với máy không phải của mình, đã thu hồi, hoặc trẻ không được gắn vào máy đó (kể cả đã gỡ rồi) | 204 / 401 / 403 / 404 / 422 / 429 |
 | POST | `/token/refresh` | Agent | Xoay vòng refresh token (phát hiện tái sử dụng → thu hồi cả họ + thu hồi thiết bị); mọi lỗi token = 401 `invalid_refresh` | 200 / 401 / 422 |
 | POST | `/heartbeat` | Agent | Trạng thái + `policy_version` → `latest_version`, `pending_commands`, `server_time`. Khi có nhiều hồ sơ được gắn, nó còn mang `active_child_id` và `policy_versions`, và phản hồi có `latest_policy_versions` (T-084, §6.1) | 200 |
 | GET | `/policy?child_id=<cid>` | Agent | Policy đã ký của một trẻ; hỗ trợ `If-None-Match`. Có `child_id` thì `ETag: "<child_id>:v<n>"`; không có thì `ETag: "v<n>"` như agent đang gửi, và hai dạng không bao giờ khớp nhau. Chỉ được bỏ `child_id` khi đúng một trẻ được gắn; nhiều trẻ được gắn mà không có `child_id` → 400 `child_id_required`. Trẻ không được gắn với máy này (hoặc chưa có policy) → 404 `no_policy`; việc kiểm tra này chạy **trước** `If-None-Match`, nên `304` không bao giờ xác nhận phiên bản của trẻ không được gắn | 200 / 304 / 400 / 404 / 422 |
 | POST | `/events:batch` | Agent | ≤ 500 sự kiện, JSON thuần hoặc gzip (`Content-Encoding: gzip`; body ≤ 256 KiB trên đường truyền như mọi route, và ≤ 512 KiB sau khi giải nén). Idempotent theo `eid`; trả `{accepted, duplicate, rejected}`, ba danh sách `eid` (`rejected` = không lưu ở đâu cả, đừng gửi lại: trẻ không gắn với thiết bị này, hoặc `ts` lớn hơn giờ server quá 10 phút hay cũ hơn 90 ngày). `device_id` lấy từ token, không lấy từ body. 429 `rate_limited` (10/phút/thiết bị, burst 10) hoặc `event_quota_exceeded` (20 000 sự kiện được nhận mỗi thiết bị mỗi ngày UTC) | 200 / 400 / 401 / 413 / 415 / 422 / 429 |
-| POST | `/commands/{id}/ack` | Agent | Báo kết quả: body `{result: `done` hoặc `rejected`, code: "^[a-z_]{0,32}$"}`. **Luôn 204**, kể cả id lạ, của máy khác hay đã ack (chỉ dòng của chính máy gọi mới đổi, câu trả lời đầu tiên thắng; không lộ tồn tại, T-044 D4). 30/phút mỗi máy | 204 / 422 / 429 |
+| POST | `/commands/{id}/ack` | Agent | Báo kết quả: body `{result: `done` hoặc `rejected`, code: "^[a-z_]{0,32}$"}`. **Luôn 204**, kể cả id lạ, của máy khác hay đã ack (chỉ dòng của chính máy gọi mới đổi, câu trả lời đầu tiên thắng; không lộ tồn tại, T-044 D4). Id không phải lệnh đã lưu có thể là một `deprovision`: nó đóng lần gỡ đó của máy gọi, và `done` cuối cùng của một máy idle thì thu hồi máy (T-094). 30/phút mỗi máy | 204 / 422 / 429 |
 | POST | `/requests` | Agent (thay trẻ) | Xin giờ / báo chặn nhầm | 201 |
 | GET | `/children/{cid}/report/today` | Phụ huynh | Báo cáo ngày (T-041): `ChildTodayVM` — thời gian dùng (chỉ `app_stop`) so với quota hôm nay, top 10 ứng dụng và trang web kèm nhóm, số lần chặn, yêu cầu đang chờ (≤ 20), thiết bị. Đọc từ `daily_rollup`, **cập nhật theo giờ**: agent gửi thời gian dùng ứng dụng theo từng khối `app_stop` một giờ (T-103), nên ô này có thể chậm hơn máy của trẻ tối đa một khối (1 giờ) cộng lần tải lên cùng heartbeat kế tiếp (≤ 60 s) và một vòng tổng hợp (≤ 5 phút), lâu hơn khi máy offline. Quota được áp trên máy của trẻ, không dựa vào ô này. `Cache-Control: no-store`. `has_app_data`/`has_web_data` = false khi chưa có dữ liệu loại đó | 200 / 401 / 404 (không phải 403, cùng nội dung với id không tồn tại) / 429 |
 | GET | `/children/{cid}/report/week` | Phụ huynh | Báo cáo tuần (T-041): `WeekVM` — 7 ngày cục bộ kết thúc hôm nay, giây mỗi ngày và theo nhóm (luôn đủ 6 nhóm). `Cache-Control: no-store` | 200 / 401 / 404 / 429 |
@@ -599,6 +609,8 @@ Tiền tố `/api/v1`. Lỗi trả theo **RFC 9457 Problem Details** (`applicati
 `actor_display` là tên hiển thị của phụ huynh gửi lệnh (NT4), lấy từ phiên và được ký; server bỏ khoảng trắng hai đầu và cắt còn tối đa 64 ký tự, tên rỗng thì bỏ trường này, vì agent loại cả lệnh nếu tên không hợp lệ. Lệnh hệ thống (`refresh_policy`, `purge`) không có trường này. `unlock` có thể kèm `args.minutes`. `child_id` bắt buộc với `lock`, `unlock` và `add_minutes` (thiếu thì agent loại lệnh là `malformed`), tùy chọn với `refresh_policy` và `purge`; server luôn ký `child_id`, và agent từ chối lệnh không phải của trẻ của mình bằng `wrong_child`.
 
 Agent kiểm tra: chữ ký đúng, `device_id` của mình, `child_id` đã được gắn vào máy này (T-084), `not_after` chưa qua (chống replay), `cmd_id` chưa thực thi (idempotent) → thực thi cho trẻ đó → `POST /commands/{id}/ack`. "Đã được gắn" nghĩa là tập hồ sơ trên máy của agent, không bao giờ là map của server. `deprovision` là loại lệnh duy nhất được nhận cho một trẻ đang được gắn trên máy, đang có trong dấu xóa (tombstone) hoặc đã bị xóa xong (hai trường hợp sau trả `done`); mọi loại lệnh khác vẫn bị từ chối với trẻ chưa được gắn (spec T-084 §3.10).
+
+**Gửi `deprovision` (T-094).** Server ký lệnh từ dòng `device_removal` mỗi lần gửi; lệnh không có `actor_display`, không có `minutes`, và bắt buộc có `child_id`. Lệnh đứng đầu `pending_commands` và đầu lượt gửi lại qua WebSocket, tổng cộng tối đa 20 lệnh. Trước `not_after` (5 phút) mọi đường gửi đều dùng cùng `cmd_id` và cùng các byte; sau đó heartbeat kế tiếp tạo `cmd_id` mới (cập nhật có điều kiện, nên hai heartbeat đồng thời chỉ tạo một lần); lượt gửi lại qua WebSocket không bao giờ tạo lệnh. Lệnh đã bị từ chối không bao giờ được gửi lại: sau `rejected` + `expired` thì heartbeat kế tiếp tạo lệnh mới ngay; sau mọi mã khác (`unknown_kind`, `malformed`, …) lần thử sau chờ 1 giờ, và hết chờ khi heartbeat báo `agent_version` mới.
 
 ### 6.2 Định dạng chính sách đã ký
 

@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: 6e20a3b13929147b62f99b21bc5cd834a343aafb62bd9fa0fada6d8ed0610e21 — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: d50ac7e1c326afbfdb2742fd928e1f3f5a7ee2b64f59b690e05ba01df7590eb8 — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -345,6 +345,7 @@ erDiagram
   PARENT ||--o{ DEVICE : "owns"
   CHILD ||--o{ DEVICE_PROFILE : "uses"
   DEVICE ||--o{ DEVICE_PROFILE : "serves"
+  DEVICE ||--o{ DEVICE_REMOVAL : "cleans up"
   CHILD ||--o{ POLICY : "applies"
   DEVICE ||--o{ USAGE_EVENT : "sends"
   CHILD ||--o{ CHILD_REQUEST : "sends"
@@ -384,7 +385,6 @@ erDiagram
     bytes agent_pubkey
     text hostname_enc
     ts last_seen
-    int last_policy_version
     text agent_version
     json last_flags
     text status "active|revoked"
@@ -393,6 +393,16 @@ erDiagram
     uuid device_id PK "FK"
     uuid child_id PK "FK"
     ts created_at
+    int last_policy_version "per child and PC (T-094)"
+  }
+  DEVICE_REMOVAL {
+    uuid device_id PK "FK"
+    uuid child_id PK "no FK: outlives the child (T-094)"
+    ts created_at
+    uuid last_cmd_id "last deprovision sent"
+    ts last_issued_at "NULL together with last_cmd_id"
+    ts rejected_at "wait 1 h after a refusal"
+    ts done_at
   }
   ENROLL_CODE {
     text code_hash PK "SHA-256"
@@ -520,12 +530,12 @@ Prefix `/api/v1`. Errors follow **RFC 9457 Problem Details** (`application/probl
 | POST | `/enroll` | Agent | Exchange the code for `device_id` + tokens + the policy-signing public key (`server_pubkey`, `kid`) + `server_time`; creates the device (owner = the code's parent) and its first `device_profile` | 201 / 404 (unknown code) / 409 (already used) / 410 (expired) / 422 / 429 (5/min/IP, `Retry-After`) |
 | POST | `/children` | Parent + CSRF | Create a child profile `{display_name, birth_year}` → `{child_id, age_preset}` and a signed policy v1 (the parent's name in `set_by`); `parent_id` comes from the session. `display_name` is 1–32 characters after NFC, with no control characters; age 3–17 counted from the server's year; preset 6–11, 12–15, otherwise `custom`; audit `child.created` without the name or birth year (T-084, T-050). For age 6–11 the v1 already carries the 6–11 preset (see `POST /children/{cid}/preset`) and one extra audit row `policy.preset_applied` (T-032) | 201 / 401 / 403 / 409 `child_limit` (at most 10 children) / 422 |
 | POST | `/devices/{did}/profiles` | Agent (device Bearer) | Bind another child to this PC (`{did}` must be the authenticated device, else 404 and the code stays unused) with a single-use code (same parent, within the per-device cap) → `{child_id}`; the policy is fetched afterwards with `GET /policy?child_id=` (T-084) | 201 / 200 (already bound) / 401 / 404 (unknown code or other family) / 409 / 410 / 422 / 429 |
-| DELETE | `/devices/{did}/profiles/{cid}` | Parent + CSRF | Unbind the child from the PC and record a `device_removal(did, cid)` row; the PC then receives a signed `deprovision` for that child and deletes that child's local data. Unbinding the PC's **last** child leaves the device **idle** (active, zero bindings); it is revoked only after the PC reports every `deprovision` done (spec T-084 §3.10, D10.2) | 204 |
+| DELETE | `/devices/{did}/profiles/{cid}` | Parent + CSRF | Unbind the child from the PC and record a `device_removal(did, cid)` row; the PC then receives a signed `deprovision` for that child and deletes that child's local data. Unbinding the PC's **last** child leaves the device **idle** (active, zero bindings); it is revoked after the PC reports every `deprovision` done, or after 30 days without a heartbeat (spec T-084 §3.10, D10.2; T-094). 404 for a device that is not yours, revoked, or a child that is not bound to it (also: already unbound) | 204 / 401 / 403 / 404 / 422 / 429 |
 | POST | `/token/refresh` | Agent | Rotate the refresh token (reuse detected → revoke the whole family + the device); every token failure = 401 `invalid_refresh` | 200 / 401 / 422 |
 | POST | `/heartbeat` | Agent | Status + `policy_version` → `latest_version`, `pending_commands`, `server_time`. With several bound profiles it also carries `active_child_id` and `policy_versions` and the response `latest_policy_versions` (T-084, §6.1) | 200 |
 | GET | `/policy?child_id=<cid>` | Agent | Signed policy of one child; supports `If-None-Match`. With `child_id` the tag is `ETag: "<child_id>:v<n>"`; without it `ETag: "v<n>"`, the form the agent already sends, and the two forms never match each other. `child_id` may be omitted only when exactly one child is bound; several bound and none given → 400 `child_id_required`. A child that is not bound to this device (or has no policy yet) → 404 `no_policy`; this check runs **before** `If-None-Match`, so a `304` never confirms the version of an unbound child | 200 / 304 / 400 / 404 / 422 |
 | POST | `/events:batch` | Agent | ≤ 500 events, plain JSON or gzip (`Content-Encoding: gzip`; body ≤ 256 KiB on the wire, like every route, and ≤ 512 KiB once inflated). Idempotent by `eid`; returns `{accepted, duplicate, rejected}`, three lists of `eid`s (`rejected` = stored nowhere, do not resend: a child not bound to this device, or a `ts` more than 10 min ahead of server time or older than 90 days). `device_id` is taken from the token, not the body. 429 `rate_limited` (10/min/device, burst 10) or `event_quota_exceeded` (20 000 accepted events per device per UTC day) | 200 / 400 / 401 / 413 / 415 / 422 / 429 |
-| POST | `/commands/{id}/ack` | Agent | Report the outcome: body `{result: done or rejected, code: "^[a-z_]{0,32}$"}`. **Always 204**, also for an unknown id, another device's or an already acked one (only the caller's own row changes, the first answer wins; reveals nothing, T-044 D4). 30/min per device | 204 / 422 / 429 |
+| POST | `/commands/{id}/ack` | Agent | Report the outcome: body `{result: done or rejected, code: "^[a-z_]{0,32}$"}`. **Always 204**, also for an unknown id, another device's or an already acked one (only the caller's own row changes, the first answer wins; reveals nothing, T-044 D4). An id that is no stored command may be a `deprovision`: it closes that removal of the caller's PC, and the last `done` of an idle PC revokes it (T-094). 30/min per device | 204 / 422 / 429 |
 | POST | `/requests` | Agent (on behalf of the child) | Ask for time / report a wrong block | 201 |
 | GET | `/children/{cid}/report/today` | Parent | Day report (T-041): `ChildTodayVM` — time used (`app_stop` only) against today's quota, top 10 apps and web sites with their category, number of blocks, pending requests (≤ 20), devices. Read from `daily_rollup`, **updated hourly**: the agent sends application time in hourly `app_stop` buckets (T-103), so the tile can trail the child's PC by up to one bucket (1 h) plus the upload with the next heartbeat (≤ 60 s) and one rollup round (≤ 5 minutes), more while a PC is offline. The quota is enforced on the PC, not from this tile. `Cache-Control: no-store`. `has_app_data`/`has_web_data` = false when that kind of data has not arrived | 200 / 401 / 404 (not 403, same body as an unknown id) / 429 |
 | GET | `/children/{cid}/report/week` | Parent | Week report (T-041): `WeekVM` — the 7 local days ending today, seconds per day and per category (all six categories always present). `Cache-Control: no-store` | 200 / 401 / 404 / 429 |
@@ -600,6 +610,8 @@ Prefix `/api/v1`. Errors follow **RFC 9457 Problem Details** (`application/probl
 `actor_display` is the display name of the parent who sent the command (NT4), taken from the session and signed; the server trims it and cuts it to at most 64 characters, and leaves the field out for a blank name, because the agent drops the whole command when the name is invalid. System commands (`refresh_policy`, `purge`) have none. `unlock` may carry `args.minutes`. `child_id` is required for `lock`, `unlock` and `add_minutes` (without it the agent drops the command as `malformed`) and optional for `refresh_policy` and `purge`; the server always signs it, and the agent refuses a command for another child with `wrong_child`.
 
 The agent checks: valid signature, its own `device_id`, a `child_id` that is bound to this PC (T-084), `not_after` not passed (anti-replay), `cmd_id` not yet executed (idempotent) → execute for that child → `POST /commands/{id}/ack`. "Bound" means the agent's local profile set, never the server's map. `deprovision` is the one kind accepted for a child that is locally bound, listed in the clean-up tombstone, or already gone (the last two answer `done`); every other kind is still refused for a child that is not bound (spec T-084 §3.10).
+
+**Delivering `deprovision` (T-094).** The server signs it from the `device_removal` row each time; it has no `actor_display` and no `minutes`, and `child_id` is required. It comes first in `pending_commands` and in the WebSocket replay, at most 20 commands in all. Until `not_after` (5 minutes) every path sends the same `cmd_id` and bytes; after that the next heartbeat mints a fresh `cmd_id` (a conditional update, so two concurrent heartbeats mint once); the replay never mints. A refused command is never sent again: after `rejected` + `expired` the next heartbeat mints at once; after any other code (`unknown_kind`, `malformed`, …) the next try waits 1 hour, and the wait ends when the heartbeat reports a new `agent_version`.
 
 ### 6.2 Signed policy format
 
