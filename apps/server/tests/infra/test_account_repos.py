@@ -14,7 +14,6 @@ import pytest
 from ogk_server.application.ports import Actor, ChildRecord, NotFound, SessionRecord
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
-from ogk_server.infra.field_cipher import PlainFieldCipher
 from ogk_server.infra.models import Child, Parent, ParentSession
 from ogk_server.infra.uow import SqlUnitOfWork
 from sqlalchemy import select, update
@@ -233,13 +232,14 @@ async def test_parent_adds_a_child_of_their_own(db: Database, seed: Seed, uow: S
     family = await seed()
     actor = Actor.parent(family.parent_id)
     async with uow:
-        child = await uow.children.add(actor, "An", 2017, "6-11")
+        chosen = uuid.uuid4()  # the use case picks the id, so the encrypted name can be bound to it (T-051)
+        child = await uow.children.add(actor, chosen, "sealed-name", "sealed-year", "6-11")
         assert await uow.children.count_of(actor) == 2
         await uow.commit()
-    assert child.parent_id == family.parent_id and isinstance(child, ChildRecord)
+    assert child.id == chosen and child.parent_id == family.parent_id and isinstance(child, ChildRecord)
     async with db.sessions() as session:
         row = (await session.scalars(select(Child).where(Child.id == child.id))).one()
-    assert (row.display_name_enc, row.birth_year, row.age_preset) == ("An", 2017, "6-11")
+    assert (row.display_name_enc, row.birth_year_enc, row.age_preset) == ("sealed-name", "sealed-year", "6-11")
 
 
 async def test_count_of_is_per_parent(seed: Seed, uow: SqlUnitOfWork) -> None:
@@ -254,17 +254,12 @@ async def test_only_a_parent_can_add_or_count_children(seed: Seed, uow: SqlUnitO
     async with uow:
         for actor in (Actor.system(), Actor.child_view(family.child_id)):
             with pytest.raises(NotFound):
-                await uow.children.add(actor, "An", 2017, "6-11")
+                await uow.children.add(actor, uuid.uuid4(), "sealed-name", "sealed-year", "6-11")
             with pytest.raises(NotFound):
                 await uow.children.count_of(actor)
 
 
-# --- FieldCipher / Unit of Work --------------------------------------------------------------
-
-
-def test_plain_field_cipher_is_the_identity_until_t051() -> None:
-    cipher = PlainFieldCipher()
-    assert cipher.decrypt(cipher.encrypt("Mẹ")) == cipher.encrypt("Mẹ") == "Mẹ"
+# --- Unit of Work --------------------------------------------------------------
 
 
 async def test_parent_and_session_repositories_are_gone_after_the_block(uow: SqlUnitOfWork) -> None:

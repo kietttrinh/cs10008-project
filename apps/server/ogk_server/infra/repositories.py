@@ -6,16 +6,19 @@ loaded at all; "not yours" and "does not exist" are the same ``NotFound`` (→ 4
 There is deliberately no ``get(child_id)`` without an actor: it cannot be forgotten.
 Repositories return plain records, never ORM rows, so use cases stay free of SQLAlchemy.
 
-Owner: SV-Server · Task: T-006, T-011, T-012, T-020, T-050
+Owner: SV-Server · Task: T-006, T-011, T-012, T-020, T-040, T-050
 """
 
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any, cast
 
 from sqlalchemy import CursorResult, Select, and_, delete, func, select, update
+from sqlalchemy.dialects import postgresql, sqlite
+from sqlalchemy.engine import Dialect
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,6 +29,7 @@ from ogk_server.application.ports import (
     DeviceRecord,
     DeviceSummary,
     EnrollCodeRecord,
+    EventRow,
     NewPolicy,
     NotFound,
     PolicyRecord,
@@ -33,7 +37,7 @@ from ogk_server.application.ports import (
     RenewablePolicy,
     VersionTaken,
 )
-from ogk_server.infra.models import Child, Device, EnrollCode, Policy, RefreshToken
+from ogk_server.infra.models import Child, Device, EnrollCode, Policy, RefreshToken, UsageEvent
 
 
 class SqlChildRepo:
@@ -54,15 +58,21 @@ class SqlChildRepo:
             raise NotFound  # 404, not 403: does not reveal that child_id exists
         return ChildRecord(id=row.id, parent_id=row.parent_id)
 
-    async def add(self, actor: Actor, display_name_enc: str, birth_year: int, age_preset: str) -> ChildRecord:
+    async def add(
+        self, actor: Actor, child_id: uuid.UUID, display_name_enc: str, birth_year_enc: str, age_preset: str
+    ) -> ChildRecord:
         """A child of the acting parent: ``parent_id`` is the actor's, never taken from the request.
 
-        ``birth_year`` stays a plain integer until T-051 (spec T-050 D10): this is its only writer.
+        Both values arrive encrypted (``FieldCipher``, spec T-051): this is the only writer of a child row.
         """
         if actor.role != "parent" or actor.id is None:
             raise NotFound
         child = Child(
-            parent_id=actor.id, display_name_enc=display_name_enc, birth_year=birth_year, age_preset=age_preset
+            id=child_id,
+            parent_id=actor.id,
+            display_name_enc=display_name_enc,
+            birth_year_enc=birth_year_enc,
+            age_preset=age_preset,
         )
         self._s.add(child)
         await self._s.flush()
@@ -291,6 +301,55 @@ class SqlPolicyRepo:
         )
         rows = (await self._s.execute(stmt)).all()
         return [RenewablePolicy(ChildRecord(r.id, r.parent_id), r.version, r.body, r.created_by) for r in rows]
+
+
+class SqlEventRepo:
+    """Usage events: one ``INSERT … ON CONFLICT (eid) DO NOTHING RETURNING eid`` per chunk (T-040)."""
+
+    CHUNK = 500  # 500 rows × 8 columns = 4 000 parameters, under SQLite's 32 766
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._s = session
+
+    @staticmethod
+    def insert_statement(dialect: Dialect, values: list[dict[str, Any]]) -> Any:
+        """The idempotent insert for ``dialect`` (SQLite or PostgreSQL); atomic per row on both."""
+        insert = postgresql.insert if dialect.name == "postgresql" else sqlite.insert
+        stmt = insert(UsageEvent).values(values)
+        return stmt.on_conflict_do_nothing(index_elements=["eid"]).returning(UsageEvent.eid)
+
+    async def add_new(self, rows: Sequence[EventRow], actor: Actor) -> set[uuid.UUID]:
+        """Insert rows with a new ``eid``; return those. Only the child-view actor's own child (04 §5.5)."""
+        if actor.role != "child-view" or any(r.child_id != actor.child_id for r in rows):
+            raise NotFound
+        dialect = self._s.get_bind().dialect
+        inserted: set[uuid.UUID] = set()
+        for start in range(0, len(rows), self.CHUNK):
+            values = [_event_values(r) for r in rows[start : start + self.CHUNK]]
+            result = await self._s.execute(self.insert_statement(dialect, values))
+            inserted.update(result.scalars())
+        return inserted
+
+    async def existing(self, eids: Sequence[uuid.UUID]) -> set[uuid.UUID]:
+        """The ``eid``s among ``eids`` that are already stored."""
+        found: set[uuid.UUID] = set()
+        for start in range(0, len(eids), self.CHUNK):
+            stmt = select(UsageEvent.eid).where(UsageEvent.eid.in_(eids[start : start + self.CHUNK]))
+            found.update((await self._s.execute(stmt)).scalars())
+        return found
+
+
+def _event_values(row: EventRow) -> dict[str, Any]:
+    return {
+        "eid": row.eid,
+        "ts": row.ts,
+        "device_id": row.device_id,
+        "child_id": row.child_id,
+        "type": row.type,
+        "subject": row.subject,
+        "duration_sec": row.duration_sec,
+        "policy_id": row.policy_id,
+    }
 
 
 def _scoped[T](stmt: Select[T], child_id: uuid.UUID, actor: Actor) -> Select[T]:

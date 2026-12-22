@@ -49,7 +49,7 @@ def _device(s: Session) -> Device:
     parent = _parent()
     s.add(parent)
     s.flush()
-    child = Child(parent_id=parent.id, display_name_enc="enc", birth_year=2016)
+    child = Child(parent_id=parent.id, display_name_enc="enc", birth_year_enc="enc")
     s.add(child)
     s.flush()
     dev = Device(child_id=child.id, fingerprint_hash="f" * 64, agent_pubkey=b"k" * 32)
@@ -155,7 +155,7 @@ def test_deleting_a_device_deletes_its_child_requests(engine: Engine) -> None:
 def _fill_child(s: Session, parent: Parent, tag: str) -> Child:
     """One child with 2 devices, and one row in every table that hangs off a child or device."""
     now = datetime.now(UTC)
-    child = Child(parent_id=parent.id, display_name_enc=f"enc-{tag}", birth_year=2016)
+    child = Child(parent_id=parent.id, display_name_enc=f"enc-{tag}", birth_year_enc="enc")
     s.add(child)
     s.flush()
     policy = Policy(
