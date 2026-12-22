@@ -19,7 +19,7 @@ the agent a time from before the wait.
 ``pending_commands`` carries the device's unacknowledged, unexpired commands (at most ``MAX_PENDING``,
 oldest first), each rebuilt from its row so it is byte for byte the frame the WebSocket pushed (T-044).
 
-Owner: SV-Server · Task: T-012, T-044
+Owner: SV-Server · Task: T-012, T-044, T-094
 """
 
 from __future__ import annotations
@@ -79,13 +79,14 @@ class RecordHeartbeat:
         """``device`` comes from the verified token; ``hb.device_id`` must match it (anti-IDOR)."""
         if hb.device_id != device.id:
             raise DeviceMismatch
-        health = DeviceHealth(hb.policy_version, hb.agent_version, frozenset(hb.flags))
+        health = DeviceHealth(hb.agent_version, frozenset(hb.flags))
         async with self._uow as uow:
             try:
                 previous = await uow.devices.record_heartbeat(device.id, self._clock.wall(), health)
             except NotFound:
                 raise DeviceNotActive from None
             children = await self._bindings.bound_children(device)
+            await uow.profiles.record_versions(device.id, _reported_versions(hb, children))
             versions = {child: await uow.policies.latest_version(child, Actor.child_view(child)) for child in children}
             if CLOCK_TAMPER in health.flags and (previous is None or CLOCK_TAMPER not in previous.flags):
                 await self._audit_clock_tamper(uow, device)
@@ -128,3 +129,14 @@ def _active_version(hb: Heartbeat, children: tuple[uuid.UUID, ...], versions: di
     if "active_child_id" in hb.model_fields_set:
         return 0
     return versions[children[0]] if len(children) == 1 else 0
+
+
+def _reported_versions(hb: Heartbeat, children: tuple[uuid.UUID, ...]) -> dict[uuid.UUID, int]:
+    """What to store on each binding (T-012 Q7, T-094): the map as sent, or the scalar of a one-child PC.
+
+    The scalar of a PC with several children is the *active* child's version: storing it would record
+    which child was at the PC, so it is dropped. Unbound ids in the map are ignored by the repository.
+    """
+    if hb.policy_versions is not None:
+        return dict(hb.policy_versions)
+    return {children[0]: hb.policy_version} if len(children) == 1 else {}

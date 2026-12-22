@@ -13,7 +13,7 @@ import pytest
 from ogk_server.application.ports import Actor, DeviceRow, EncryptedColumn, NotFound, UsageTotal
 from ogk_server.infra.db import Database
 from ogk_server.infra.field_cipher import AesGcmFieldCipher
-from ogk_server.infra.models import ChildRequest, DailyRollup, Device
+from ogk_server.infra.models import ChildRequest, DailyRollup, Device, DeviceProfile
 from ogk_server.infra.repositories import SqlReportRepo
 from sqlalchemy import update
 
@@ -92,11 +92,14 @@ async def test_f3_2_devices_active_only_with_health_snapshot(db: Database, seed:
         await session.execute(
             update(Device)
             .where(Device.id == family.device_id)
-            .values(last_seen=seen, last_policy_version=7, last_flags=["dns_tamper", "clock_tamper"])
+            .values(last_seen=seen, last_flags=["dns_tamper", "clock_tamper"])
+        )
+        await session.execute(
+            update(DeviceProfile).where(DeviceProfile.device_id == family.device_id).values(last_policy_version=7)
         )
     async with db.sessions() as session, session.begin():
         session.add(
-            Device(child_id=family.child_id, fingerprint_hash="f" * 64, agent_pubkey=b"k" * 32, status="revoked")
+            Device(parent_id=family.parent_id, fingerprint_hash="f" * 64, agent_pubkey=b"k" * 32, status="revoked")
         )
     async with db.read_sessions() as session:
         rows = await SqlReportRepo(session).devices(family.child_id, Actor.parent(family.parent_id))

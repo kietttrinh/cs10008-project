@@ -21,11 +21,11 @@ from ogk_server.application.heartbeat import (
     RecordHeartbeat,
 )
 from ogk_server.application.ports import DeviceRecord
-from ogk_server.application.profiles import SingleChildBindings
+from ogk_server.infra.bindings import SqlProfileBindings
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.field_cipher import AesGcmFieldCipher
-from ogk_server.infra.models import AuditLog, Device
+from ogk_server.infra.models import AuditLog, Device, DeviceProfile
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.uow import SqlUnitOfWork
 from ogk_server.settings import SigningKey
@@ -45,7 +45,9 @@ def command_signer() -> CommandSigner:
 
 @pytest.fixture
 def record(db: Database, clock: FixedClock) -> RecordHeartbeat:
-    return RecordHeartbeat(SqlUnitOfWork(db.sessions, clock), clock, SingleChildBindings(), command_signer())
+    return RecordHeartbeat(
+        SqlUnitOfWork(db.sessions, clock), clock, SqlProfileBindings(db.read_sessions), command_signer()
+    )
 
 
 @pytest.fixture
@@ -54,7 +56,7 @@ async def family(seed: Seed) -> Family:
 
 
 def _device(family: Family) -> DeviceRecord:
-    return DeviceRecord(id=family.device_id, child_id=family.child_id, status="active")
+    return DeviceRecord(id=family.device_id, parent_id=family.parent_id, status="active")
 
 
 def _heartbeat(family: Family, **overrides: Any) -> Heartbeat:
@@ -78,6 +80,15 @@ async def _row(db: Database, device_id: uuid.UUID) -> Device:
         return await session.get_one(Device, device_id)
 
 
+async def _binding_version(db: Database, family: Family) -> int | None:
+    async with db.sessions() as session:
+        return await session.scalar(
+            select(DeviceProfile.last_policy_version).where(
+                DeviceProfile.device_id == family.device_id, DeviceProfile.child_id == family.child_id
+            )
+        )
+
+
 async def _tamper_audits(db: Database) -> list[AuditLog]:
     async with db.sessions() as session:
         return list((await session.scalars(select(AuditLog).where(AuditLog.action == TAMPER))).all())
@@ -94,7 +105,8 @@ async def test_f4_6_heartbeat_overwrites_the_snapshot_and_last_seen(
     await record(_device(family), _heartbeat(family, policy_version=3, agent_version="0.3.2", flags=["policy_invalid"]))
     row = await _row(db, family.device_id)
     assert row.last_seen is not None and row.last_seen.replace(tzinfo=UTC) == clock.wall()
-    assert (row.last_policy_version, row.agent_version, row.last_flags) == (3, "0.3.2", ["policy_invalid"])
+    assert (row.agent_version, row.last_flags) == ("0.3.2", ["policy_invalid"])
+    assert await _binding_version(db, family) == 3  # one binding: the scalar is stored on it (T-094)
 
 
 async def test_f4_6_heartbeat_reports_the_latest_policy_of_the_device_child(
@@ -135,9 +147,9 @@ async def test_f4_6_server_time_is_taken_after_the_commit(
         clock.advance(timedelta(seconds=2))
 
     monkeypatch.setattr(SqlUnitOfWork, "commit", slow_commit)
-    response = await RecordHeartbeat(SqlUnitOfWork(db.sessions, clock), clock, SingleChildBindings(), command_signer())(
-        _device(family), _heartbeat(family)
-    )
+    response = await RecordHeartbeat(
+        SqlUnitOfWork(db.sessions, clock), clock, SqlProfileBindings(db.read_sessions), command_signer()
+    )(_device(family), _heartbeat(family))
     row = await _row(db, family.device_id)
     assert response.server_time == clock.wall()
     assert row.last_seen is not None and row.last_seen.replace(tzinfo=UTC) == clock.wall() - timedelta(seconds=2)
@@ -170,13 +182,13 @@ async def test_f1_5_clock_tamper_raised_again_after_the_window_is_audited_again(
 ) -> None:
     """The previous flags come from the table, so a server restart (new use case) changes nothing."""
     for flags in (["clock_tamper"], ["clock_tamper"], []):
-        await RecordHeartbeat(SqlUnitOfWork(db.sessions, clock), clock, SingleChildBindings(), command_signer())(
-            _device(family), _heartbeat(family, flags=flags)
-        )
+        await RecordHeartbeat(
+            SqlUnitOfWork(db.sessions, clock), clock, SqlProfileBindings(db.read_sessions), command_signer()
+        )(_device(family), _heartbeat(family, flags=flags))
     clock.advance(CLOCK_TAMPER_AUDIT_WINDOW + timedelta(seconds=1))  # a row exactly one window old still counts
-    await RecordHeartbeat(SqlUnitOfWork(db.sessions, clock), clock, SingleChildBindings(), command_signer())(
-        _device(family), _heartbeat(family, flags=["clock_tamper"])
-    )
+    await RecordHeartbeat(
+        SqlUnitOfWork(db.sessions, clock), clock, SqlProfileBindings(db.read_sessions), command_signer()
+    )(_device(family), _heartbeat(family, flags=["clock_tamper"]))
     assert len(await _tamper_audits(db)) == 2
 
 
@@ -215,7 +227,7 @@ async def test_f4_6_heartbeat_for_another_device_is_refused(
         await record(_device(family), _heartbeat(other, flags=["clock_tamper"]))
     for device_id in (family.device_id, other.device_id):
         row = await _row(db, device_id)
-        assert (row.last_seen, row.last_policy_version) == (None, None)
+        assert (row.last_seen, row.agent_version) == (None, None)
     assert await _tamper_audits(db) == []
 
 
@@ -228,7 +240,7 @@ async def test_f4_6_heartbeat_of_a_device_revoked_meanwhile_is_refused(
     with pytest.raises(DeviceNotActive):
         await record(_device(family), _heartbeat(family, flags=["clock_tamper"]))
     row = await _row(db, family.device_id)
-    assert (row.last_seen, row.last_policy_version) == (None, None)
+    assert (row.last_seen, row.agent_version) == (None, None)
     assert await _tamper_audits(db) == []
 
 

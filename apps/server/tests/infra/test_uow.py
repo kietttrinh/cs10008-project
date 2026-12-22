@@ -73,7 +73,7 @@ async def test_repositories_work_inside_the_block(seed: Seed, uow: SqlUnitOfWork
         child = await uow.children.get_owned(family.child_id, Actor.parent(family.parent_id))
         device = await uow.devices.get_active(family.device_id)
     assert child.id == family.child_id
-    assert device is not None and device.child_id == family.child_id
+    assert device is not None and device.parent_id == family.parent_id
 
 
 async def test_repositories_are_gone_after_the_block(uow: SqlUnitOfWork) -> None:
@@ -161,7 +161,7 @@ def cache(clock: FixedClock) -> DeviceStatusCache:
 async def _cached(cache: DeviceStatusCache, seed: Seed) -> DeviceRecord:
     """A seeded active device, already in the cache as if it had just authenticated."""
     family = await seed()
-    device = DeviceRecord(id=family.device_id, child_id=family.child_id, status="active")
+    device = DeviceRecord(id=family.device_id, parent_id=family.parent_id, status="active")
     cache.put(device, cache.epoch)
     return device
 
@@ -183,7 +183,7 @@ async def test_f4_6_committed_re_pairing_evicts_the_replaced_device(
 ) -> None:
     family = await seed()
     async with SqlUnitOfWork(db.sessions, clock, device_cache=cache) as uow:
-        old = await uow.devices.add(family.child_id, "f" * 64, b"k" * 32)
+        old = await uow.devices.add(family.parent_id, family.child_id, "f" * 64, b"k" * 32)
         await uow.commit()
     cache.put(old, cache.epoch)
     async with SqlUnitOfWork(db.sessions, clock, device_cache=cache) as uow:

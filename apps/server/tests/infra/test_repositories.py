@@ -20,11 +20,18 @@ from ogk_server.application.ports import (
     RefreshTokenRecord,
 )
 from ogk_server.infra.db import Database
-from ogk_server.infra.models import Device
-from ogk_server.infra.repositories import SqlChildRepo, SqlDeviceRepo, SqlEnrollCodeRepo, SqlRefreshTokenRepo
+from ogk_server.infra.models import Device, DeviceProfile, DeviceRemoval
+from ogk_server.infra.repositories import (
+    SqlChildRepo,
+    SqlDeviceRepo,
+    SqlEnrollCodeRepo,
+    SqlProfileRepo,
+    SqlRefreshTokenRepo,
+)
+from sqlalchemy import func, select, update
 
 if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=importlib
-    from conftest import Family, Seed
+    from conftest import AddSibling, Family, Seed
 
 # --- ChildRepo.get_owned ---------------------------------------------------------------------
 
@@ -78,7 +85,7 @@ async def _get_device(db: Database, device_id: uuid.UUID) -> DeviceRecord | None
 async def test_active_device_is_found(db: Database, seed: Seed) -> None:
     family: Family = await seed()
     assert await _get_device(db, family.device_id) == DeviceRecord(
-        id=family.device_id, child_id=family.child_id, status="active"
+        id=family.device_id, parent_id=family.parent_id, status="active"
     )
 
 
@@ -121,7 +128,7 @@ async def test_child_view_cannot_revoke_a_device(db: Database, seed: Seed) -> No
 # --- DeviceRepo.record_heartbeat (T-012) -----------------------------------------------------
 
 SEEN = datetime(2026, 12, 8, 9, 15, 2, tzinfo=UTC)
-HEALTH = DeviceHealth(policy_version=3, agent_version="1.0", flags=frozenset({"tray_unavailable", "clock_tamper"}))
+HEALTH = DeviceHealth(agent_version="1.0", flags=frozenset({"tray_unavailable", "clock_tamper"}))
 
 
 async def _heartbeat(
@@ -142,7 +149,7 @@ async def test_f4_6_first_heartbeat_has_no_previous_snapshot(db: Database, seed:
     family = await seed()
     assert await _heartbeat(db, family.device_id, SEEN, HEALTH) is None
     device = await _stored(db, family.device_id)
-    assert (device.last_seen, device.last_policy_version, device.agent_version) == (SEEN, 3, "1.0")
+    assert (device.last_seen, device.agent_version) == (SEEN, "1.0")
     assert device.last_flags == ["clock_tamper", "tray_unavailable"]  # sorted: stable JSON, easy to compare
 
 
@@ -150,15 +157,10 @@ async def test_f4_6_heartbeat_returns_the_previous_snapshot_and_overwrites_it(db
     """The use case compares old and new flags to audit a newly raised clock_tamper once (spec §8 Q2/Q3)."""
     family = await seed()
     await _heartbeat(db, family.device_id, SEEN, HEALTH)
-    later = DeviceHealth(policy_version=4, agent_version="1.1", flags=frozenset())
+    later = DeviceHealth(agent_version="1.1", flags=frozenset())
     assert await _heartbeat(db, family.device_id, SEEN + timedelta(minutes=1), later) == HEALTH
     device = await _stored(db, family.device_id)
-    assert (device.last_seen, device.last_policy_version, device.agent_version, device.last_flags) == (
-        SEEN + timedelta(minutes=1),
-        4,
-        "1.1",
-        [],
-    )
+    assert (device.last_seen, device.agent_version, device.last_flags) == (SEEN + timedelta(minutes=1), "1.1", [])
 
 
 async def test_f4_6_heartbeat_of_a_revoked_or_unknown_device_writes_nothing(db: Database, seed: Seed) -> None:
@@ -167,7 +169,7 @@ async def test_f4_6_heartbeat_of_a_revoked_or_unknown_device_writes_nothing(db: 
     with pytest.raises(NotFound):
         await _heartbeat(db, revoked.device_id, SEEN, HEALTH)
     device = await _stored(db, revoked.device_id)
-    assert (device.last_seen, device.last_policy_version, device.last_flags) == (None, None, None)
+    assert (device.last_seen, device.agent_version, device.last_flags) == (None, None, None)
     with pytest.raises(NotFound):
         await _heartbeat(db, uuid.uuid4(), SEEN, HEALTH)
 
@@ -260,8 +262,9 @@ async def test_purge_expired_keeps_a_used_token_until_it_expires(db: Database, s
 async def test_add_device_creates_an_active_device(db: Database, seed: Seed) -> None:
     family = await seed()
     async with db.sessions() as session, session.begin():
-        device = await SqlDeviceRepo(session).add(family.child_id, "e" * 64, b"p" * 32)
-    assert device.child_id == family.child_id and device.status == "active"
+        device = await SqlDeviceRepo(session).add(family.parent_id, family.child_id, "e" * 64, b"p" * 32)
+    assert device.parent_id == family.parent_id and device.status == "active"
+    assert await _bound(db, device.id) == (family.child_id,)  # the first binding (T-094)
     async with db.sessions() as session:
         row = await session.get_one(Device, device.id)
     assert (row.fingerprint_hash, row.agent_pubkey) == ("e" * 64, b"p" * 32)
@@ -276,7 +279,7 @@ async def test_revoke_by_fingerprint_frees_the_machine_for_a_new_pairing(db: Dat
         repo = SqlDeviceRepo(session)
         assert await repo.revoke_active_by_fingerprint(fingerprint) == family.device_id
         assert await repo.revoke_active_by_fingerprint(fingerprint) is None  # nothing active any more
-        await repo.add(family.child_id, fingerprint, b"p" * 32)  # no unique-index conflict now
+        await repo.add(family.parent_id, family.child_id, fingerprint, b"p" * 32)  # no unique-index conflict now
     assert await _get_device(db, family.device_id) is None
 
 
@@ -319,3 +322,59 @@ async def test_enroll_code_mark_used_succeeds_exactly_once(db: Database, seed: S
         assert await repo.mark_used("c" * 64, used_at) is False
     code = await _code(db)
     assert code is not None and code.used_at == used_at
+
+
+# --- ProfileRepo and the revoke clean-up (T-094) ---------------------------------------------
+
+
+async def _bound(db: Database, device_id: uuid.UUID) -> tuple[uuid.UUID, ...]:
+    async with db.sessions() as session:
+        return await SqlProfileRepo(session).bound_children(device_id)
+
+
+async def test_f4_1_bound_children_are_ordered_and_active_only(
+    db: Database, seed: Seed, add_sibling: AddSibling
+) -> None:
+    family = await seed()
+    sibling = await add_sibling(family)
+    assert await _bound(db, family.device_id) == tuple(sorted((family.child_id, sibling)))
+    async with db.sessions() as session, session.begin():
+        await session.execute(update(Device).where(Device.id == family.device_id).values(status="revoked"))
+    assert await _bound(db, family.device_id) == ()  # a revoked device serves nobody, rows or not
+
+
+async def test_f4_1_unbind_checks_ownership_in_the_statement(db: Database, seed: Seed) -> None:
+    family, other = await seed(), await seed()
+    async with db.sessions() as session, session.begin():
+        repo = SqlProfileRepo(session)
+        assert await repo.unbind(family.device_id, family.child_id, Actor.parent(other.parent_id)) is False
+        assert await repo.unbind(family.device_id, other.child_id, Actor.parent(family.parent_id)) is False
+        with pytest.raises(NotFound):
+            await repo.unbind(family.device_id, family.child_id, Actor.system())
+        assert await repo.unbind(family.device_id, family.child_id, Actor.parent(family.parent_id)) is True
+        assert await repo.unbind(family.device_id, family.child_id, Actor.parent(family.parent_id)) is False
+    assert await _bound(db, family.device_id) == ()
+
+
+async def test_f4_1_record_versions_ignores_unbound_children(db: Database, seed: Seed) -> None:
+    family = await seed()
+    async with db.sessions() as session, session.begin():
+        await SqlProfileRepo(session).record_versions(family.device_id, {family.child_id: 5, uuid.uuid4(): 9})
+    async with db.sessions() as session:
+        rows = (await session.execute(select(DeviceProfile.child_id, DeviceProfile.last_policy_version))).all()
+    assert [tuple(r) for r in rows] == [(family.child_id, 5)]
+
+
+async def test_f4_1_revoke_deletes_bindings_and_removals(db: Database, seed: Seed) -> None:
+    """A status change does not cascade: every revoke path drops the join rows itself."""
+    family, again = await seed(), await seed()
+    async with db.sessions() as session, session.begin():
+        session.add(DeviceRemoval(device_id=family.device_id, child_id=uuid.uuid4(), created_at=SEEN))
+        session.add(DeviceRemoval(device_id=again.device_id, child_id=uuid.uuid4(), created_at=SEEN))
+    assert await _revoke(db, family.device_id, Actor.system()) is True
+    async with db.sessions() as session, session.begin():
+        fingerprint = (await session.get_one(Device, again.device_id)).fingerprint_hash
+        assert await SqlDeviceRepo(session).revoke_active_by_fingerprint(fingerprint) == again.device_id
+    async with db.sessions() as session:
+        for table in (DeviceProfile, DeviceRemoval):
+            assert (await session.scalar(select(func.count()).select_from(table))) == 0, table.__tablename__

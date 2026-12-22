@@ -81,8 +81,13 @@ class ChildRecord:
 
 @dataclass(frozen=True)
 class DeviceRecord:
+    """An authenticated device. Its children are in ``device_profile`` (``ProfileBindings``), not here.
+
+    Owner: SV-Server · Task: T-011, T-094
+    """
+
     id: uuid.UUID
-    child_id: uuid.UUID
+    parent_id: uuid.UUID
     status: str
 
 
@@ -90,10 +95,11 @@ class DeviceRecord:
 class DeviceHealth:
     """What the last heartbeat said about the device; stored overwritten, never as history (PRIVACY.md).
 
-    Owner: SV-Server · Task: T-012
+    The policy version is per child and stored on ``device_profile`` (``ProfileRepo.record_versions``).
+
+    Owner: SV-Server · Task: T-012, T-094
     """
 
-    policy_version: int
     agent_version: str
     flags: frozenset[str]
 
@@ -422,8 +428,8 @@ def parent_display_name(cipher: FieldCipher, parent: ParentRecord) -> str:
 class ProfileBindings(Protocol):
     """Which children a device serves (spec T-084 §3.1: the table ``device_profile``).
 
-    ``async`` because the real answer is a database read. Until T-094 adds that table the only
-    implementation is ``application.profiles.SingleChildBindings``, a shim over ``device.child_id``.
+    ``async`` because the answer is a database read (``infra.bindings.SqlProfileBindings``, T-094).
+    A revoked device has no binding left: every revoke deletes its rows.
     """
 
     async def bound_children(self, device: DeviceRecord) -> tuple[uuid.UUID, ...]:
@@ -440,16 +446,21 @@ class DeviceRepo(Protocol):
         ...
 
     async def get_owned(self, device_id: uuid.UUID, actor: Actor) -> DeviceRecord:
-        """The ``active`` device of one of the parent's children; ``NotFound`` for anything else
+        """An ``active`` device the parent owns (``device.parent_id``); ``NotFound`` for anything else
         (another family's device, a revoked one, any other role). No ``get`` by id without an actor."""
         ...
 
-    async def add(self, child_id: uuid.UUID, fingerprint_hash: str, agent_pubkey: bytes) -> DeviceRecord:
-        """A new ``active`` device of ``child_id`` (pairing)."""
+    async def add(
+        self, parent_id: uuid.UUID, child_id: uuid.UUID, fingerprint_hash: str, agent_pubkey: bytes
+    ) -> DeviceRecord:
+        """Pairing: a new ``active`` device owned by ``parent_id`` and its first binding, ``child_id``."""
         ...
 
     async def revoke_active_by_fingerprint(self, fingerprint_hash: str) -> uuid.UUID | None:
         """Reinstall on the same machine: revoke its active device, if any, and return its id.
+
+        Like every revoke it deletes the device's bindings and removal rows (T-084 D10.1: siblings are
+        not carried over to the new device).
 
         System action during pairing; the fingerprint is ``SHA256(MachineGuid || install_salt)``
         (02 §7.1), which only that machine can produce.
@@ -463,8 +474,10 @@ class DeviceRepo(Protocol):
     async def revoke(self, device_id: uuid.UUID, actor: Actor) -> bool:
         """Set an active device to ``revoked``; True only if this call changed it (so audit once).
 
-        ``system`` (operator CLI, pairing): any device; ``parent``: only devices of their children
-        (else False, nothing changes); other roles: ``NotFound``.
+        ``system`` (operator CLI, pairing): any device; ``parent``: only their own devices
+        (else False, nothing changes); other roles: ``NotFound``. A revoke deletes the device's
+        ``device_profile`` and ``device_removal`` rows in the same transaction (T-094), because a status
+        change does not trigger the cascade.
         """
         ...
 
@@ -477,6 +490,28 @@ class DeviceRepo(Protocol):
         token; if the device is no longer ``active`` (revoked meanwhile), ``NotFound`` and nothing
         is written.
         """
+        ...
+
+
+class ProfileRepo(Protocol):
+    """``device_profile``: which children a device serves (T-084 §3.1).
+
+    Owner: SV-Server · Task: T-094
+    """
+
+    async def bound_children(self, device_id: uuid.UUID) -> tuple[uuid.UUID, ...]:
+        """The children bound to an **active** device, ordered by id; empty = idle or revoked."""
+        ...
+
+    async def unbind(self, device_id: uuid.UUID, child_id: uuid.UUID, actor: Actor) -> bool:
+        """Delete one binding of an active device the ``parent`` owns. False when no row matched.
+
+        Ownership is checked in the statement itself; any role but ``parent`` raises ``NotFound``.
+        """
+        ...
+
+    async def record_versions(self, device_id: uuid.UUID, versions: Mapping[uuid.UUID, int]) -> None:
+        """Store each child's reported policy version on its binding; ids that are not bound are ignored."""
         ...
 
 
@@ -752,6 +787,7 @@ class UnitOfWork(Protocol):
     parents: ParentRepo
     sessions: SessionRepo
     devices: DeviceRepo
+    profiles: ProfileRepo
     enroll_codes: EnrollCodeRepo
     refresh_tokens: RefreshTokenRepo
     policies: PolicyRepo

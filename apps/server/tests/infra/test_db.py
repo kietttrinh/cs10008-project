@@ -42,9 +42,9 @@ async def test_file_database_uses_wal(db: Database) -> None:
         assert (await session.execute(text("PRAGMA journal_mode"))).scalar_one() == "wal"
 
 
-async def test_a_device_for_a_missing_child_is_refused(db: Database) -> None:
+async def test_a_device_for_a_missing_parent_is_refused(db: Database) -> None:
     async with db.sessions() as session, session.begin():
-        session.add(Device(child_id=uuid.uuid4(), fingerprint_hash="f" * 64, agent_pubkey=b"k" * 32))
+        session.add(Device(parent_id=uuid.uuid4(), fingerprint_hash="f" * 64, agent_pubkey=b"k" * 32))
         with pytest.raises(IntegrityError):
             await session.flush()
 

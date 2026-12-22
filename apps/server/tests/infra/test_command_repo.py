@@ -21,7 +21,7 @@ NOW = datetime(2026, 12, 19, 10, 0, 0, tzinfo=UTC)
 
 
 def _device(family: Family) -> DeviceRecord:
-    return DeviceRecord(id=family.device_id, child_id=family.child_id, status="active")
+    return DeviceRecord(id=family.device_id, parent_id=family.parent_id, status="active")
 
 
 def _new(family: Family, *, age: int = 0, life: int = 300, kind: str = "lock", **kw: object) -> NewCommand:
@@ -97,7 +97,7 @@ async def test_f4_2_command_repo_pending_filters(db: Database, seed: Seed) -> No
         await SqlCommandRepo(session).ack(acked.id, family.device_id, "done", "", NOW)
     async with db.sessions() as session, session.begin():  # another device's command, same table
         await SqlCommandRepo(session).add(
-            DeviceRecord(other.device_id, other.child_id, "active"), _new(other, kind="unlock")
+            DeviceRecord(other.device_id, other.parent_id, "active"), _new(other, kind="unlock")
         )
     async with db.sessions() as session:
         repo = SqlCommandRepo(session)

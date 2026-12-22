@@ -9,7 +9,7 @@ schema revision this code expects (02 §9).
 Run: ``uv run uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000`` with the ``OGK_*``
 variables set (see ``settings.py``) and the schema migrated by Alembic.
 
-Owner: SV-Server · Task: T-001, T-011, T-012, T-020, T-041, T-050
+Owner: SV-Server · Task: T-001, T-011, T-012, T-020, T-041, T-050, T-094
 """
 
 from __future__ import annotations
@@ -36,7 +36,6 @@ from ogk_server.api.v1.ws import router as ws_router
 from ogk_server.application.command_envelope import CommandSigner
 from ogk_server.application.login import new_unknown_account_throttle
 from ogk_server.application.presets import PresetCatalog
-from ogk_server.application.profiles import SingleChildBindings
 from ogk_server.application.renew_policies import RenewPolicies
 from ogk_server.application.rollup import RollUpUsage
 from ogk_server.auth.device_cache import DeviceStatusCache
@@ -44,6 +43,7 @@ from ogk_server.auth.device_tokens import DeviceTokenService
 from ogk_server.auth.email_lookup import EmailHasher
 from ogk_server.auth.passwords import PasswordService
 from ogk_server.auth.presession import PreSessionCsrf
+from ogk_server.infra.bindings import SqlProfileBindings
 from ogk_server.infra.body_limit import BodySizeLimit
 from ogk_server.infra.catalog_loader import load_catalog, load_nt6
 from ogk_server.infra.clock import SystemClock
@@ -167,7 +167,7 @@ def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
     state.clock = clock
     state.db = Database(settings.database_url)
     state.tokens = DeviceTokenService(keys.token, clock)
-    state.bindings = SingleChildBindings()  # T-094 replaces it with a query over device_profile
+    state.bindings = SqlProfileBindings(state.db.read_sessions)  # device_profile (T-094)
     state.device_cache = DeviceStatusCache(clock)  # current_device reads it; get_uow evicts revokes into it
     state.email_hasher = EmailHasher(keys.lookup)
     state.field_cipher = AesGcmFieldCipher(keys.data)  # the *_enc columns (04 §4.1, T-051)

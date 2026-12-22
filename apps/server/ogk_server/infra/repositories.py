@@ -6,7 +6,7 @@ loaded at all; "not yours" and "does not exist" are the same ``NotFound`` (→ 4
 There is deliberately no ``get(child_id)`` without an actor: it cannot be forgotten.
 Repositories return plain records, never ORM rows, so use cases stay free of SQLAlchemy.
 
-Owner: SV-Server · Task: T-006, T-011, T-012, T-020, T-040, T-041, T-044, T-050
+Owner: SV-Server · Task: T-006, T-011, T-012, T-020, T-040, T-041, T-044, T-050, T-094
 """
 
 from __future__ import annotations
@@ -51,6 +51,8 @@ from ogk_server.infra.models import (
     Command,
     DailyRollup,
     Device,
+    DeviceProfile,
+    DeviceRemoval,
     EnrollCode,
     Policy,
     RefreshToken,
@@ -109,31 +111,33 @@ class SqlDeviceRepo:
 
     async def get_active(self, device_id: uuid.UUID) -> DeviceRecord | None:
         """Authenticate the device id of a verified access token: the device if it is ``active``."""
-        stmt = select(Device.id, Device.child_id, Device.status).where(
+        stmt = select(Device.id, Device.parent_id, Device.status).where(
             Device.id == device_id, Device.status == "active"
         )
         row = (await self._s.execute(stmt)).one_or_none()
-        return None if row is None else DeviceRecord(id=row.id, child_id=row.child_id, status=row.status)
+        return None if row is None else DeviceRecord(id=row.id, parent_id=row.parent_id, status=row.status)
 
     async def get_owned(self, device_id: uuid.UUID, actor: Actor) -> DeviceRecord:
-        """An ``active`` device of one of the parent's children; the ownership test is in the query."""
+        """An ``active`` device the parent owns; the ownership test is in the query."""
         if actor.role != "parent":
             raise NotFound  # the operator and a child-view send no commands (no admin bypass, T-050)
-        stmt = select(Device.id, Device.child_id, Device.status).where(
-            Device.id == device_id,
-            Device.status == "active",
-            Device.child_id.in_(select(Child.id).where(Child.parent_id == actor.id)),
+        stmt = select(Device.id, Device.parent_id, Device.status).where(
+            Device.id == device_id, Device.status == "active", Device.parent_id == actor.id
         )
         row = (await self._s.execute(stmt)).one_or_none()
         if row is None:
             raise NotFound  # 404, not 403: does not reveal that device_id exists
-        return DeviceRecord(id=row.id, child_id=row.child_id, status=row.status)
+        return DeviceRecord(id=row.id, parent_id=row.parent_id, status=row.status)
 
-    async def add(self, child_id: uuid.UUID, fingerprint_hash: str, agent_pubkey: bytes) -> DeviceRecord:
-        device = Device(child_id=child_id, fingerprint_hash=fingerprint_hash, agent_pubkey=agent_pubkey)
+    async def add(
+        self, parent_id: uuid.UUID, child_id: uuid.UUID, fingerprint_hash: str, agent_pubkey: bytes
+    ) -> DeviceRecord:
+        device = Device(parent_id=parent_id, fingerprint_hash=fingerprint_hash, agent_pubkey=agent_pubkey)
         self._s.add(device)
         await self._s.flush()
-        return DeviceRecord(id=device.id, child_id=device.child_id, status=device.status)
+        self._s.add(DeviceProfile(device_id=device.id, child_id=child_id))
+        await self._s.flush()
+        return DeviceRecord(id=device.id, parent_id=device.parent_id, status=device.status)
 
     async def revoke_active_by_fingerprint(self, fingerprint_hash: str) -> uuid.UUID | None:
         """Reinstall: revoke the machine's active device (at most one, by the partial unique index)."""
@@ -145,7 +149,7 @@ class SqlDeviceRepo:
         )
         replaced = (await self._s.execute(stmt.execution_options(synchronize_session="fetch"))).scalar_one_or_none()
         if replaced is not None:
-            self.revoked.add(replaced)
+            await self._revoked(replaced)
         return replaced
 
     async def list_all(self, actor: Actor) -> list[DeviceSummary]:
@@ -158,13 +162,19 @@ class SqlDeviceRepo:
         """Active → revoked, ownership checked in the UPDATE itself (04 §5.5). True if it changed."""
         stmt = update(Device).where(Device.id == device_id, Device.status == "active").values(status="revoked")
         if actor.role == "parent":
-            stmt = stmt.where(Device.child_id.in_(select(Child.id).where(Child.parent_id == actor.id)))
+            stmt = stmt.where(Device.parent_id == actor.id)
         elif actor.role != "system":
             raise NotFound
         changed = await _changed_one(self._s, stmt)
         if changed:
-            self.revoked.add(device_id)
+            await self._revoked(device_id)
         return changed
+
+    async def _revoked(self, device_id: uuid.UUID) -> None:
+        """Every revoke path ends here: a status change does not cascade, so drop the join rows (T-094)."""
+        await self._s.execute(delete(DeviceProfile).where(DeviceProfile.device_id == device_id))
+        await self._s.execute(delete(DeviceRemoval).where(DeviceRemoval.device_id == device_id))
+        self.revoked.add(device_id)
 
     async def record_heartbeat(
         self, device_id: uuid.UUID, seen_at: datetime, health: DeviceHealth
@@ -175,23 +185,50 @@ class SqlDeviceRepo:
         Safe from races: the write unit of work holds SQLite's write lock (``BEGIN IMMEDIATE``).
         """
         active = (Device.id == device_id, Device.status == "active")
-        stmt = select(Device.last_policy_version, Device.agent_version, Device.last_flags).where(*active)
-        row = (await self._s.execute(stmt)).one_or_none()
+        row = (await self._s.execute(select(Device.agent_version, Device.last_flags).where(*active))).one_or_none()
         if row is None:
             raise NotFound
         await self._s.execute(
             update(Device)
             .where(*active)
-            .values(
-                last_seen=seen_at,
-                last_policy_version=health.policy_version,
-                agent_version=health.agent_version,
-                last_flags=sorted(health.flags),
-            )
+            .values(last_seen=seen_at, agent_version=health.agent_version, last_flags=sorted(health.flags))
         )
-        if row.last_policy_version is None:
-            return None  # first heartbeat: the three columns are always written together
-        return DeviceHealth(row.last_policy_version, row.agent_version, frozenset(row.last_flags or ()))
+        if row.agent_version is None:
+            return None  # first heartbeat: the columns are always written together
+        return DeviceHealth(row.agent_version, frozenset(row.last_flags or ()))
+
+
+class SqlProfileRepo:
+    """``device_profile`` (T-084 §3.1). Owner: SV-Server · Task: T-094"""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._s = session
+
+    async def bound_children(self, device_id: uuid.UUID) -> tuple[uuid.UUID, ...]:
+        stmt = (
+            select(DeviceProfile.child_id)
+            .join(Device, Device.id == DeviceProfile.device_id)
+            .where(DeviceProfile.device_id == device_id, Device.status == "active")
+            .order_by(DeviceProfile.child_id)
+        )
+        return tuple(await self._s.scalars(stmt))
+
+    async def unbind(self, device_id: uuid.UUID, child_id: uuid.UUID, actor: Actor) -> bool:
+        if actor.role != "parent":
+            raise NotFound
+        owned = select(Device.id).where(Device.id == device_id, Device.status == "active", Device.parent_id == actor.id)
+        stmt = delete(DeviceProfile).where(
+            DeviceProfile.device_id == device_id, DeviceProfile.child_id == child_id, DeviceProfile.device_id.in_(owned)
+        )
+        return await _changed_one(self._s, stmt)
+
+    async def record_versions(self, device_id: uuid.UUID, versions: Mapping[uuid.UUID, int]) -> None:
+        for child_id, version in versions.items():
+            await self._s.execute(
+                update(DeviceProfile)
+                .where(DeviceProfile.device_id == device_id, DeviceProfile.child_id == child_id)
+                .values(last_policy_version=version)
+            )
 
 
 class SqlEnrollCodeRepo:
@@ -481,8 +518,11 @@ class SqlReportRepo:
     async def devices(self, child_id: uuid.UUID, actor: Actor) -> list[DeviceRow]:
         await self._owned(child_id, actor)
         stmt = (
-            select(Device.id, Device.hostname_enc, Device.last_seen, Device.last_policy_version, Device.last_flags)
-            .where(Device.child_id == child_id, Device.status == "active")
+            select(
+                Device.id, Device.hostname_enc, Device.last_seen, DeviceProfile.last_policy_version, Device.last_flags
+            )
+            .join(DeviceProfile, DeviceProfile.device_id == Device.id)
+            .where(DeviceProfile.child_id == child_id, Device.status == "active")
             .order_by(Device.id)
         )
         return [

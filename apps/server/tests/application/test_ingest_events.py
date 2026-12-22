@@ -21,7 +21,7 @@ from ogk_server.application.ingest_events import (
     IngestEvents,
 )
 from ogk_server.application.ports import DeviceRecord
-from ogk_server.application.profiles import SingleChildBindings
+from ogk_server.infra.bindings import SqlProfileBindings
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.event_quota import DailyEventQuota
@@ -52,11 +52,13 @@ async def family(seed: Seed) -> Family:
 
 @pytest.fixture
 def ingest(db: Database, clock: FixedClock) -> IngestEvents:
-    return IngestEvents(SqlUnitOfWork(db.sessions, clock), clock, SingleChildBindings(), DailyEventQuota())
+    return IngestEvents(
+        SqlUnitOfWork(db.sessions, clock), clock, SqlProfileBindings(db.read_sessions), DailyEventQuota()
+    )
 
 
 def _device(family: Family) -> DeviceRecord:
-    return DeviceRecord(id=family.device_id, child_id=family.child_id, status="active")
+    return DeviceRecord(id=family.device_id, parent_id=family.parent_id, status="active")
 
 
 def _event(
@@ -218,7 +220,7 @@ async def test_f3_1_concurrent_batches_store_once(db: Database, clock: FixedCloc
     events = [_event(family, clock=clock) for _ in range(50)]
     batch = _batch(*events)
     runs = [
-        IngestEvents(SqlUnitOfWork(db.sessions, clock), clock, SingleChildBindings(), DailyEventQuota())
+        IngestEvents(SqlUnitOfWork(db.sessions, clock), clock, SqlProfileBindings(db.read_sessions), DailyEventQuota())
         for _ in range(2)
     ]
     first, second = await asyncio.gather(*(run(_device(family), batch) for run in runs))
@@ -229,7 +231,9 @@ async def test_f3_1_concurrent_batches_store_once(db: Database, clock: FixedCloc
 
 
 async def test_f3_1_logs_counts_only(db: Database, clock: FixedClock, family: Family) -> None:
-    ingest = IngestEvents(SqlUnitOfWork(db.sessions, clock), clock, SingleChildBindings(), DailyEventQuota())
+    ingest = IngestEvents(
+        SqlUnitOfWork(db.sessions, clock), clock, SqlProfileBindings(db.read_sessions), DailyEventQuota()
+    )
     stranger = _event(family, child_id=uuid.uuid4())
     stale = _event(family, ts=clock.wall() - RETENTION - timedelta(days=1))
     good = _event(family)
@@ -244,7 +248,9 @@ async def test_f3_1_logs_counts_only(db: Database, clock: FixedClock, family: Fa
 
 
 async def test_f3_1_successful_batch_logs_debug_counts(db: Database, clock: FixedClock, family: Family) -> None:
-    ingest = IngestEvents(SqlUnitOfWork(db.sessions, clock), clock, SingleChildBindings(), DailyEventQuota())
+    ingest = IngestEvents(
+        SqlUnitOfWork(db.sessions, clock), clock, SqlProfileBindings(db.read_sessions), DailyEventQuota()
+    )
     with capture_logs() as logs:
         await ingest(_device(family), _batch(_event(family), _event(family)))
     assert [(e["log_level"], e["event"]) for e in logs] == [("debug", "events_ingested")]
@@ -255,7 +261,9 @@ async def test_f3_1_successful_batch_logs_debug_counts(db: Database, clock: Fixe
 
 
 def _quota_ingest(db: Database, clock: FixedClock, limit: int) -> IngestEvents:
-    return IngestEvents(SqlUnitOfWork(db.sessions, clock), clock, SingleChildBindings(), DailyEventQuota(limit=limit))
+    return IngestEvents(
+        SqlUnitOfWork(db.sessions, clock), clock, SqlProfileBindings(db.read_sessions), DailyEventQuota(limit=limit)
+    )
 
 
 async def _audit_rows(db: Database) -> list[tuple[str, str]]:
@@ -334,7 +342,10 @@ async def test_f3_1_concurrent_batches_cannot_overshoot_the_quota(
     db: Database, clock: FixedClock, family: Family
 ) -> None:
     quota = DailyEventQuota(limit=100)
-    runs = [IngestEvents(SqlUnitOfWork(db.sessions, clock), clock, SingleChildBindings(), quota) for _ in range(10)]
+    runs = [
+        IngestEvents(SqlUnitOfWork(db.sessions, clock), clock, SqlProfileBindings(db.read_sessions), quota)
+        for _ in range(10)
+    ]
     results = await asyncio.gather(
         *(run(_device(family), _batch(*[_event(family, clock=clock) for _ in range(50)])) for run in runs),
         return_exceptions=True,
