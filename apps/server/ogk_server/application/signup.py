@@ -7,6 +7,12 @@ a mail never take the SQLite write lock. Then one write transaction repeats the 
 row (``SHA-256(token)`` and the encrypted email) and commits; only then is the mail handed over.
 No "you already have an account" mail is ever sent.
 
+``ConfirmSignup`` (``POST /auth/register/confirm``): token shape → read-only lookup → display name
+and password rules → Argon2id (worker thread, shared limiter) → one write transaction that claims
+the token, inserts the parent (the UNIQUE ``email_hash`` is the last guard), appends the audit row
+(no IP) and opens a fresh session. A bad token costs no Argon2 and takes no write lock; bad input is
+refused before hashing and leaves the token unused, so the parent can correct it.
+
 Owner: SV-Server · Task: T-085
 """
 
@@ -16,17 +22,25 @@ import uuid
 from datetime import datetime, timedelta
 
 from ogk_core.domain.clock import Clock
+from ogk_core.protocol.display_name import validate_display_name
 
-from ogk_server.application.email_links import build_link, new_token
+from ogk_server.application.email_links import build_link, new_token, token_hash, well_formed_token
 from ogk_server.application.emails import normalise_email
+from ogk_server.application.login import SESSION_TTL, LoggedIn
 from ogk_server.application.mail_jobs import MailQuota
 from ogk_server.application.mail_messages import MailTexts
+from ogk_server.application.password_rules import check_new_password
 from ogk_server.application.ports import (
     Actor,
     EmailLookup,
+    EmailTaken,
     EncryptedColumn,
     FieldCipher,
     MailSender,
+    NewParent,
+    PasswordHasher,
+    SessionIds,
+    SignupLinkRecord,
     UnitOfWork,
 )
 
@@ -110,3 +124,69 @@ async def _address_free(u: UnitOfWork, email_hash: str, now: datetime) -> bool:
     if await u.signup_requests.has_live(email_hash, now):
         return False
     return await u.signup_requests.count_for_email_since(email_hash, now - WINDOW) < MAILS_PER_ADDRESS_DAY
+
+
+class SignupLinkInvalid(Exception):
+    """400 ``signup_link_invalid``: unknown, used, expired or malformed token, or the email got an account."""
+
+
+class ConfirmSignup:
+    """Create the account of a proven email and log the parent in; returns the new session."""
+
+    def __init__(
+        self,
+        uow: UnitOfWork,
+        reader: UnitOfWork,
+        cipher: FieldCipher,
+        passwords: PasswordHasher,
+        ids: SessionIds,
+        clock: Clock,
+    ) -> None:
+        self._uow, self._reader = uow, reader
+        self._cipher, self._passwords, self._ids = cipher, passwords, ids
+        self._clock = clock
+
+    async def __call__(self, token: str, password: str, account_name: str) -> LoggedIn:
+        if not well_formed_token(token):
+            raise SignupLinkInvalid
+        digest = token_hash(token)
+        async with self._reader as r:
+            link = await r.signup_requests.find_live(digest, self._clock.wall())
+        if link is None or link.email_enc is None:
+            raise SignupLinkInvalid
+        email = self._cipher.decrypt(EncryptedColumn.SIGNUP_REQUEST_EMAIL, link.id, link.email_enc)
+        name = validate_display_name(account_name)  # DisplayNameError → 422
+        check_new_password(password, email=email, display_name=name)  # PasswordRuleError → 422
+        pw_hash = await self._passwords.hash(password)  # before the write lock (§3.3 step 8)
+        return await self._create(digest, link, email, name, pw_hash)
+
+    async def _create(self, digest: str, link: SignupLinkRecord, email: str, name: str, pw_hash: str) -> LoggedIn:
+        parent_id = uuid.uuid4()
+        sid, id_hash = self._ids.new()  # always fresh: no session fixation
+        csrf_secret = self._ids.new_csrf_secret()
+        async with self._uow as u:
+            now = self._clock.wall()
+            if not await u.signup_requests.claim(digest, now):
+                raise SignupLinkInvalid  # another confirm won, or the link expired meanwhile
+            try:
+                await u.parents.add(self._new_parent(parent_id, link, email, name, pw_hash))
+            except EmailTaken:
+                raise SignupLinkInvalid from None  # leaving the block rolls the claim back too
+            await u.audit.append(Actor.parent(parent_id), None, "parent.registered", f"parent:{parent_id}")
+            expires_at = now + SESSION_TTL
+            await u.sessions.add_if_hash_matches(parent_id, pw_hash, id_hash, expires_at, csrf_secret, now=now)
+            await u.commit()
+        return LoggedIn(sid, csrf_secret)
+
+    def _new_parent(
+        self, parent_id: uuid.UUID, link: SignupLinkRecord, email: str, name: str, pw_hash: str
+    ) -> NewParent:
+        """Encrypt for the new row: the AAD binds each value to ``parent:<column>:<id>`` (T-051 D1)."""
+        return NewParent(
+            id=parent_id,
+            email_enc=self._cipher.encrypt(EncryptedColumn.PARENT_EMAIL, parent_id, email),
+            email_hash=link.email_hash,
+            account_name_enc=self._cipher.encrypt(EncryptedColumn.PARENT_ACCOUNT_NAME, parent_id, name),
+            pw_hash=pw_hash,
+            locale=link.locale,
+        )
