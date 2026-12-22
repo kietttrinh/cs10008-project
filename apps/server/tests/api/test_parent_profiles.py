@@ -160,8 +160,10 @@ async def test_f4_1_unbind_push_failure_still_204(
 ) -> None:
     """The commit is what counts: a push that raises is logged and the heartbeat delivers the command."""
     app.state.command_pusher = BrokenPusher()
+    app.state.command_hub.register(AgentConnection(family.device_id, (family.child_id,), IdleSocket()))
     assert (await _unbind(call, login, family.device_id, family.child_id)).status_code == 204
     assert await _count(db, DeviceRemoval) == 1
+    assert app.state.command_hub.devices_of(family.child_id) == []  # forgotten even though the push raised
 
 
 async def test_f4_1_last_unbind_makes_device_idle_end_to_end(

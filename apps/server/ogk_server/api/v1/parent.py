@@ -259,8 +259,11 @@ def _deliver_unbind(request: Request, device_id: uuid.UUID, child_id: uuid.UUID,
     """Push the ``deprovision`` and stop policy nudges for the child on the live socket. Never raises."""
     state = request.app.state
     try:
-        state.command_pusher.push(device_id, envelope)
         state.command_hub.forget_child(device_id, child_id)
+    except Exception:
+        log.warning("profile_unbound_forget_failed", device_id=str(device_id))
+    try:
+        state.command_pusher.push(device_id, envelope)
     except Exception:
         log.warning("profile_unbound_push_failed", device_id=str(device_id))
 

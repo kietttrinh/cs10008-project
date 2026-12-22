@@ -117,7 +117,8 @@ class RemovalDelivery:
         return [self._sign(row) for row in rows if not _waiting(row, now) and _current(row, now)]
 
     def _sign(self, row: RemovalRecord) -> SignedEnvelope:
-        assert row.last_cmd_id is not None and row.last_issued_at is not None
+        if row.last_cmd_id is None or row.last_issued_at is None:  # callers pass current rows only
+            raise ValueError("removal has no command to sign")
         return self._signer.sign_removal(row.device_id, row.child_id, row.last_cmd_id, row.last_issued_at)
 
 
