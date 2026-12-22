@@ -3,7 +3,7 @@
 The fake only models what OGK itself created. Whether restore leaves other rules alone is a
 property of the real blocker's name filter, tested in `test_windows_doh_blocker.py`.
 
-Owner: SV-Client · Task: T-081
+Owner: SV-Client · Tasks: T-081, T-060
 """
 
 from collections.abc import Sequence
@@ -24,6 +24,17 @@ class FakeDohBlocker:
         self.calls: list[tuple[object, ...]] = []
         self._browser_policies: tuple[str, ...] = ()
         self._applied = False
+        self._scripted_changed: tuple[str, ...] = ()
+        self._unrestored: tuple[str, ...] = ()
+
+    @property
+    def unrestored_policies(self) -> tuple[str, ...]:
+        """Names the latest `restore()` left alone (scripted with `script_changed_policies`)."""
+        return self._unrestored
+
+    def script_changed_policies(self, *names: str) -> None:
+        """Pretend an administrator changed these policy values after apply, so restore must leave them."""
+        self._scripted_changed = names
 
     def apply(
         self, endpoints: Sequence[DohEndpoint], *, allow_proxy: bool = False, dot_server: str | None = None
@@ -55,12 +66,13 @@ class FakeDohBlocker:
                 "Firefox/Proxy/Locked",
             )
 
-    def restore(self) -> None:
+    def restore(self, *, clear_backup: bool = True) -> None:
         self.calls.append(("restore",))
         self.endpoints.clear()
         self.dot_server = None
         self._applied = False
         self._browser_policies = ()
+        self._unrestored, self._scripted_changed = self._scripted_changed, ()
 
     def status(self) -> DohStatus:
         """Report two rules per host, two DoT rules and, with an exemption, one more per listed program.

@@ -1,9 +1,9 @@
 """Keep adapter DNS settings in memory so tests never change the host.
 
-Owner: SV-Client · Task: T-031
+Owner: SV-Client · Tasks: T-031, T-060
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Literal
 
@@ -19,17 +19,21 @@ class FakeDnsConfigurator:
         *,
         upstreams: Sequence[str] = (),
         gateways: Sequence[str] = (),
+        guids: Mapping[int, str] | None = None,
     ) -> None:
         self.upstreams = list(upstreams)
         self.gateways = list(gateways)
         self.calls: list[tuple[object, ...]] = []
         self._adapters: dict[tuple[int, str], AdapterDns] = {}
         self._leases: dict[tuple[int, str], tuple[str, ...]] = {}
+        self._guids: dict[int, str] = dict(guids or {})
         for adapter in adapters:
             self.add_adapter(adapter)
 
-    def add_adapter(self, adapter: AdapterDns) -> None:
-        """Script an adapter arriving after startup, with its own DNS settings."""
+    def add_adapter(self, adapter: AdapterDns, *, guid: str | None = None) -> None:
+        """Script an adapter arriving after startup, with its own DNS settings (and its GUID, if known)."""
+        if guid is not None:
+            self._guids[adapter.index] = guid
         key = (adapter.index, adapter.family)
         self._adapters[key] = adapter
         self._leases[key] = adapter.servers if adapter.dhcp else ()
@@ -37,6 +41,10 @@ class FakeDnsConfigurator:
     def adapters(self) -> list[AdapterDns]:
         self.calls.append(("adapters",))
         return list(self._adapters.values())
+
+    def adapter_guids(self) -> dict[int, str]:
+        """Interface index to adapter GUID. Not logged in `calls`: it is a lookup, not a Windows command."""
+        return dict(self._guids)
 
     def set_servers(self, index: int, family: Literal["ipv4", "ipv6"], servers: tuple[str, ...]) -> None:
         self.calls.append(("set_servers", index, family, servers))
