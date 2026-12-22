@@ -34,6 +34,7 @@ from ogk_server.application.enroll import (
 from ogk_server.application.heartbeat import DeviceMismatch, DeviceNotActive, HeartbeatError
 from ogk_server.application.ingest_events import EventQuotaExceeded
 from ogk_server.application.login import AccountLocked, InvalidCredentials, NotAuthenticated
+from ogk_server.application.password_reset import ResetLinkInvalid
 from ogk_server.application.password_rules import PasswordRuleError
 from ogk_server.application.policy_changes import RuleLimitReached, RuleRejected
 from ogk_server.application.policy_sync import ChildIdRequired, NoPolicy
@@ -153,6 +154,10 @@ async def _signup_link_invalid(_request: Request, _exc: Exception) -> JSONRespon
     return problem(400, "signup_link_invalid")  # unknown, used, expired, malformed or taken: one code
 
 
+async def _reset_link_invalid(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(400, "reset_link_invalid")  # unknown, used, expired, malformed or gone: one code
+
+
 async def _password_rule(_request: Request, exc: Exception) -> JSONResponse:
     if not isinstance(exc, PasswordRuleError):  # a real check: asserts vanish under -O
         raise exc
@@ -246,6 +251,7 @@ def install_problem_handlers(app: FastAPI) -> None:
     app.add_exception_handler(NotAuthenticated, _not_authenticated)
     app.add_exception_handler(CsrfFailed, _csrf_failed)
     app.add_exception_handler(SignupLinkInvalid, _signup_link_invalid)
+    app.add_exception_handler(ResetLinkInvalid, _reset_link_invalid)
     app.add_exception_handler(PasswordRuleError, _password_rule)
     app.add_exception_handler(DisplayNameError, _display_name)
     app.add_exception_handler(InvalidCredentials, _invalid_credentials)

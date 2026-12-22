@@ -31,6 +31,8 @@ from ogk_server.api.v1.agent import router as agent_router
 from ogk_server.api.v1.auth import login_router as auth_login_router
 from ogk_server.api.v1.auth import router as auth_router
 from ogk_server.api.v1.parent import router as parent_router
+from ogk_server.api.v1.password_reset import confirm_router as reset_confirm_router
+from ogk_server.api.v1.password_reset import request_router as reset_request_router
 from ogk_server.api.v1.rules import router as rules_router
 from ogk_server.api.v1.signup import confirm_router as signup_confirm_router
 from ogk_server.api.v1.signup import request_router as signup_request_router
@@ -88,7 +90,9 @@ EVENTS_BURST = 10
 LOGIN_PER_MINUTE = 10  # 04 §5.2, /auth/login only
 PARENT_IP_PER_MINUTE = 300  # parent API before authentication (spec T-050 Q6)
 SESSION_PER_MINUTE = 60  # parent API per session after authentication
-SIGNUP_CONFIRM_PER_MINUTE = 10  # the /auth/* figure of 04 §5.2 (spec T-085 §3.8)
+SIGNUP_CONFIRM_PER_MINUTE = 10
+RESET_REQUEST_PER_MINUTE = 5  # spec T-085 §2.2
+RESET_CONFIRM_PER_MINUTE = 10  # the /auth/* figure of 04 §5.2 (spec T-085 §3.8)
 
 log = structlog.get_logger(__name__)
 
@@ -133,6 +137,8 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
     app.include_router(auth_router, prefix="/api/v1")
     app.include_router(signup_request_router, prefix="/api/v1")
     app.include_router(signup_confirm_router, prefix="/api/v1")
+    app.include_router(reset_request_router, prefix="/api/v1")
+    app.include_router(reset_confirm_router, prefix="/api/v1")
     app.include_router(web_router)
     app.include_router(web_pages)
     return app
@@ -225,6 +231,8 @@ def _wire_mail(state: State, settings: Settings, clock: Clock) -> None:
         capacity=settings.signup_per_ip_hour, period_sec=3600, clock=clock
     )
     state.signup_confirm_limiter = TokenBucketLimiter(capacity=SIGNUP_CONFIRM_PER_MINUTE, period_sec=60, clock=clock)
+    state.reset_request_limiter = TokenBucketLimiter(capacity=RESET_REQUEST_PER_MINUTE, period_sec=60, clock=clock)
+    state.reset_confirm_limiter = TokenBucketLimiter(capacity=RESET_CONFIRM_PER_MINUTE, period_sec=60, clock=clock)
 
 
 def _smtp_sender(settings: Settings, clock: Clock) -> SmtpMailSender | None:

@@ -18,7 +18,7 @@ from __future__ import annotations
 import hmac
 import secrets
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from fastapi import APIRouter, Form, HTTPException, Request
@@ -29,7 +29,16 @@ from jinja2 import TemplateNotFound
 from ogk_core.domain.schedule import Schedule
 from ogk_core.i18n.translator import Translator
 
-from ogk_server.auth.presession import LOGIN, SIGNUP_CONFIRM, SIGNUP_REQUEST, PreSessionCsrf
+from ogk_server.application.password_reset import RESET_TTL
+from ogk_server.application.signup import SIGNUP_TTL
+from ogk_server.auth.presession import (
+    LOGIN,
+    RESET_CONFIRM,
+    RESET_REQUEST,
+    SIGNUP_CONFIRM,
+    SIGNUP_REQUEST,
+    PreSessionCsrf,
+)
 from ogk_server.web.viewmodels import (
     AnonymousFormVM,
     ChildSummaryVM,
@@ -159,6 +168,12 @@ async def login_page(request: Request, lang: str | None = None) -> HTMLResponse:
 
 
 _NO_STORE = {"Cache-Control": "no-store"}
+
+
+def _minutes(ttl: timedelta) -> int:
+    return int(ttl.total_seconds() // 60)
+
+
 _LINK_PAGE = {**_NO_STORE, "Referrer-Policy": "no-referrer"}
 
 
@@ -200,7 +215,7 @@ async def register_page(request: Request) -> HTMLResponse:
         purpose=SIGNUP_REQUEST,
         template="register.html",
         enabled=request.app.state.registration_open,
-        link_minutes=15,
+        link_minutes=_minutes(SIGNUP_TTL),
         link_page=False,
     )
 
@@ -213,7 +228,33 @@ async def complete_signup_page(request: Request) -> HTMLResponse:
         purpose=SIGNUP_CONFIRM,
         template="complete_signup.html",
         enabled=request.app.state.registration_open,
-        link_minutes=15,
+        link_minutes=_minutes(SIGNUP_TTL),
+        link_page=True,
+    )
+
+
+@pages.get("/forgot-password", response_class=HTMLResponse)
+async def forgot_password_page(request: Request) -> HTMLResponse:
+    """Step 1 of a reset: the email and the hidden ``homepage`` field (spec T-085 §3.12)."""
+    return anonymous_form_page(
+        request,
+        purpose=RESET_REQUEST,
+        template="forgot_password.html",
+        enabled=request.app.state.mail_enabled,
+        link_minutes=_minutes(RESET_TTL),
+        link_page=False,
+    )
+
+
+@pages.get("/reset-password", response_class=HTMLResponse)
+async def reset_password_page(request: Request) -> HTMLResponse:
+    """Step 2 of a reset: the new password twice; the token is in the fragment (spec T-085 §3.15)."""
+    return anonymous_form_page(
+        request,
+        purpose=RESET_CONFIRM,
+        template="reset_password.html",
+        enabled=request.app.state.mail_enabled,
+        link_minutes=_minutes(RESET_TTL),
         link_page=True,
     )
 
