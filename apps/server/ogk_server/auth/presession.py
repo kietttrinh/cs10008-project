@@ -7,7 +7,7 @@ embeds ``token = b64url(issued) "." b64url(HMAC-SHA256(csrf_key, purpose|nonce|i
 from the cookie and its own purpose. A token of another form, older than one hour, or from the
 future is refused. ``csrf_key`` lives only in RAM: a restart expires the open pages (reload).
 
-Owner: SV-Server · Task: T-050
+Owner: SV-Server · Task: T-050 (login), T-085 (the four signup and reset forms)
 """
 
 from __future__ import annotations
@@ -22,7 +22,12 @@ from ogk_core.domain.clock import Clock
 
 PRE_COOKIE = "__Host-ogk_pre"
 PRE_TTL_SEC = 3600
-LOGIN = "login"  # T-085 registers signup-request, signup-confirm, reset-request, reset-confirm
+LOGIN = "login"
+SIGNUP_REQUEST = "signup-request"  # the four anonymous forms of T-085 (spec T-085 §3.7)
+SIGNUP_CONFIRM = "signup-confirm"
+RESET_REQUEST = "reset-request"
+RESET_CONFIRM = "reset-confirm"
+ALL_PURPOSES = frozenset({LOGIN, SIGNUP_REQUEST, SIGNUP_CONFIRM, RESET_REQUEST, RESET_CONFIRM})
 _NONCE_LEN = 32
 _ISSUED_LEN = 8
 _PRE_ATTRS = "Path=/; HttpOnly; Secure; SameSite=Strict"
