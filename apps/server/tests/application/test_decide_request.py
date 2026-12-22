@@ -259,7 +259,7 @@ async def test_nt3_second_different_decision_is_409(db: Database, seed: Seed) ->
     with pytest.raises(RequestRefused) as refused:
         await _decide(db, RecordingPusher(db))(_parent(family), family.child_id, eid, "approved", IP)
     assert (refused.value.status, refused.value.code, refused.value.extra) == (
-        409, "request_closed", {"status": "rejected"},
+        409, "request_closed", {"request_status": "rejected"},
     )  # fmt: skip
 
 
@@ -284,7 +284,7 @@ async def test_nt3_late_approve_is_refused(db: Database, seed: Seed) -> None:
     late = CREATED + timedelta(minutes=30)
     with pytest.raises(RequestRefused) as refused:
         await _decide(db, pusher, now=late)(_parent(family), family.child_id, eid, "approved", IP)
-    assert (refused.value.code, refused.value.extra) == ("request_closed", {"status": "rejected"})
+    assert (refused.value.code, refused.value.extra) == ("request_closed", {"request_status": "rejected"})
     row = await _row(db, eid)
     [cmd] = await _commands(db)
     assert (row.status, row.decision_code, row.cmd_id) == ("rejected", "expired", cmd.id)

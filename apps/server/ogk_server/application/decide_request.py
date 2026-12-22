@@ -103,7 +103,7 @@ class DecideRequest:
         if outcome.policy_version is not None:
             await self._publisher.nudge(row.child_id, outcome.policy_version)
         if outcome.closed:
-            raise RequestRefused(409, "request_closed", status=outcome.status)
+            raise RequestRefused(409, "request_closed", request_status=outcome.status)
         log.info("child_request_decided", status=outcome.status, kind=row.kind, pushed=pushed)
         return DecideResult(outcome.status, outcome.command.id if outcome.command else None, pushed)
 
@@ -111,7 +111,7 @@ class DecideRequest:
     def _repeat(row: StoredRequest, decision: Decision) -> DecideResult:
         if row.status == decision and row.decision_code == BY_PARENT:
             return DecideResult(row.status, row.cmd_id, pushed=False)  # a lost 200: nothing new
-        raise RequestRefused(409, "request_closed", status=row.status)
+        raise RequestRefused(409, "request_closed", request_status=row.status)
 
     async def _expire(self, uow: UnitOfWork, actor: Actor, row: StoredRequest, now: datetime) -> _Outcome:
         expired, command, device = await expire_request(uow, self._commands, self._bindings, row, now)
@@ -160,7 +160,7 @@ class DecideRequest:
 async def _lost_race(uow: UnitOfWork, actor: Actor, row: StoredRequest) -> None:
     """Another transaction decided first: answer with its outcome; leaving without commit drops our writes."""
     winner = await uow.requests.get_owned(row.child_id, row.eid, actor)
-    raise RequestRefused(409, "request_closed", status=winner.status)
+    raise RequestRefused(409, "request_closed", request_status=winner.status)
 
 
 def _audit(row: StoredRequest, command: NewCommand | None) -> dict[str, Any]:

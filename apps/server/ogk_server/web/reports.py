@@ -111,6 +111,22 @@ class GetChildToday:
         )
 
 
+class ListPendingRequests:
+    """The pending child requests of one child, oldest first, at most 20 (NT3, spec T-048 §2.2).
+
+    The dashboard asks for it every few seconds (D7), so it reads one indexed query and nothing else.
+    """
+
+    def __init__(self, uow: UnitOfWork) -> None:
+        self._uow = uow
+
+    async def __call__(self, actor: Actor, child_id: uuid.UUID) -> list[RequestVM]:
+        """``NotFound`` when ``actor`` does not own ``child_id`` (or there is no such child)."""
+        async with self._uow as u:
+            requests = await u.reports.pending_requests(child_id, MAX_PENDING, actor)
+        return [_request_vm(r) for r in requests]
+
+
 class GetWeekReport:
     """The 7-day chart of one child: time per local day and per category (``app_stop`` time only, D1)."""
 

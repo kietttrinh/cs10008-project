@@ -14,22 +14,28 @@ Owner: SV-Server · Task: T-020, T-041, T-044, T-050
 
 from __future__ import annotations
 
+import dataclasses
+import hashlib
+import json
 import unicodedata
 import uuid
 from datetime import datetime
 from typing import Annotated, Literal
 
 import structlog
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, Header, Request, Response
+from fastapi.responses import JSONResponse
 from ogk_core.domain.schedule import B64_LENGTH, MINUTES_PER_DAY, Schedule
 from ogk_core.protocol.messages import INT32_MAX, MAX_COMMAND_MINUTES
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
 from ogk_server.api.client_ip import client_ip
+from ogk_server.api.etag import if_none_match_hits
 from ogk_server.api.limits import limited_before_the_body, parent_ip_rate_limit
 from ogk_server.api.problems import RateLimited
 from ogk_server.application.children import CreateChild
 from ogk_server.application.command_status import GetCommandStatus
+from ogk_server.application.decide_request import DecideRequest
 from ogk_server.application.enroll import IssueEnrollCode
 from ogk_server.application.policy_builder import PolicyBuilder
 from ogk_server.application.policy_edit import PolicyEdit
@@ -38,7 +44,7 @@ from ogk_server.application.publish_policy import PublishPolicy
 from ogk_server.application.send_command import SendCommand
 from ogk_server.auth.deps import current_parent
 from ogk_server.infra.uow import get_read_uow, get_uow
-from ogk_server.web.reports import GetChildToday, GetWeekReport
+from ogk_server.web.reports import GetChildToday, GetWeekReport, ListPendingRequests
 from ogk_server.web.viewmodels import ChildTodayVM, WeekVM
 
 log = structlog.get_logger(__name__)
@@ -345,3 +351,74 @@ async def report_week(
     """The last 7 local days: seconds per day and per category (all six categories always present)."""
     response.headers["Cache-Control"] = "no-store"
     return await use_case(actor, child_id)
+
+
+# ---------- child requests (NT3, T-048) ----------
+class DecisionRequest(_Strict):
+    decision: Literal["approved", "rejected"]
+
+
+class DecisionResponse(BaseModel):
+    status: str
+    cmd_id: uuid.UUID | None  # None: a reject after the PC was removed (nothing to tell it)
+    pushed: bool
+
+
+def get_pending_requests(request: Request, uow: UnitOfWork = Depends(get_read_uow)) -> ListPendingRequests:  # noqa: B008
+    return ListPendingRequests(uow)
+
+
+def get_decide_request(request: Request, uow: UnitOfWork = Depends(get_uow)) -> DecideRequest:  # noqa: B008
+    state = request.app.state
+    return DecideRequest(
+        uow,
+        state.command_signer,
+        state.command_pusher,
+        state.bindings,
+        state.field_cipher,
+        state.clock,
+        PublishPolicy(uow, state.policy_signer, state.policy_nudger, state.clock),
+        state.preset_catalog,
+    )
+
+
+@router.get("/children/{child_id}/requests", response_model=None)
+async def pending_requests(
+    child_id: uuid.UUID,
+    actor: Actor = Depends(current_parent),  # noqa: B008
+    if_none_match: Annotated[str | None, Header()] = None,
+    use_case: ListPendingRequests = Depends(get_pending_requests),  # noqa: B008
+) -> Response:
+    """The child's pending requests: 200 ``{"items": [RequestVM]}``, oldest first, at most 20.
+
+    ``ETag`` is a hash of the list, so the dashboard's poll every few seconds (spec T-048 D7) is mostly a
+    304 with no body. 404 not your child (same body as an unknown id); 401; 429.
+    """
+    items = [dataclasses.asdict(vm) for vm in await use_case(actor, child_id)]
+    raw = json.dumps({"items": items}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    tag = f'"{hashlib.sha256(raw).hexdigest()[:32]}"'
+    headers = {"ETag": tag, "Cache-Control": "no-store"}
+    if if_none_match_hits(if_none_match, tag):
+        return Response(status_code=304, headers=headers)
+    return Response(raw, media_type="application/json", headers=headers)
+
+
+@router.post("/children/{child_id}/requests/{request_id}/decision", response_model=DecisionResponse)
+async def decide_request(
+    child_id: uuid.UUID,
+    request_id: uuid.UUID,
+    body: DecisionRequest,
+    actor: Actor = Depends(current_parent),  # noqa: B008
+    ip: str = Depends(client_ip),
+    use_case: DecideRequest = Depends(get_decide_request),  # noqa: B008
+) -> JSONResponse:
+    """Approve or reject one child request: 200 ``{status, cmd_id, pushed}``.
+
+    An approved ``more_time`` sends ``add_minutes`` with the minutes asked; an approved ``wrong_block`` also
+    allows its domain or app in a new policy version. The same decision again answers the stored one.
+    401; 403 ``csrf_failed``; 404 not your child or request; 409 ``request_closed`` (+ ``request_status``: decided
+    or expired), ``device_unavailable`` (approve after the PC was removed), ``rule_limit_reached``; 422; 429.
+    """
+    result = await use_case(actor, child_id, request_id, body.decision, ip)
+    out = DecisionResponse(status=result.status, cmd_id=result.cmd_id, pushed=result.pushed)
+    return JSONResponse(out.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
