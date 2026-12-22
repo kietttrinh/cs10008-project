@@ -187,9 +187,8 @@ async def test_f3_2_today_pending_requests_at_most_20(db: Database, seed: Seed, 
                     eid=uuid.uuid4(),
                     child_id=family.child_id,
                     device_id=family.device_id,
-                    kind="more_time",
-                    minutes=5,
-                    reason="other",
+                    kind="wrong_block",  # one pending `more_time` per child (T-048 D4)
+                    subject=f"site{i}.test",
                     status="pending",
                     created_at=NOW - timedelta(minutes=i),
                 )

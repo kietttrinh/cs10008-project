@@ -81,7 +81,11 @@ def _signer() -> CommandSigner:
 def test_f4_2_command_kinds_match_everywhere() -> None:
 
     assert COMMAND_KINDS == tuple(get_args(CommandKind))
-    assert set(COMMAND_KINDS) == set(MODEL_KINDS)
+
+
+def test_nt3_stored_kinds_are_agent_kinds_plus_request_decided() -> None:
+    """The table also stores ``request_decided`` (spec T-048 D6) before the agent's registry knows it."""
+    assert set(MODEL_KINDS) == set(COMMAND_KINDS) | {REQUEST_DECIDED}
 
 
 def test_f4_2_wire_time_is_whole_seconds_utc_z() -> None:

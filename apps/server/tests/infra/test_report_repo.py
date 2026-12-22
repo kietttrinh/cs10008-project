@@ -29,20 +29,27 @@ async def _rollup(db: Database, child_id: uuid.UUID, day: date, type_: str, subj
         session.add(DailyRollup(child_id=child_id, day=day, type=type_, subject=subject, total_sec=sec, count=n))
 
 
-async def _request(db: Database, family: Family, minute: int, status: str = "pending") -> uuid.UUID:
+async def _request(
+    db: Database, family: Family, minute: int, status: str = "pending", *, report: bool = False
+) -> uuid.UUID:
+    """A `more_time` request, or with ``report`` a `wrong_block` (one pending `more_time` per child, T-048 D4)."""
     eid = uuid.uuid4()
+    kind_fields: dict[str, object] = (
+        {"kind": "wrong_block", "subject": "a.test"}
+        if report
+        else {"kind": "more_time", "minutes": 15, "reason": "homework"}
+    )
     async with db.sessions() as session, session.begin():
         session.add(
             ChildRequest(
                 eid=eid,
                 child_id=family.child_id,
                 device_id=family.device_id,
-                kind="more_time",
-                minutes=15,
-                reason="homework",
+                **kind_fields,
                 status=status,
                 created_at=datetime(2026, 12, 19, 8, minute, tzinfo=UTC),
                 decided_at=None if status == "pending" else datetime(2026, 12, 19, 9, 0, tzinfo=UTC),
+                decision_code=None if status == "pending" else "by_parent",
             )
         )
     return eid
@@ -66,7 +73,7 @@ async def test_f3_2_totals_filter_by_child_days_and_types(db: Database, seed: Se
 async def test_f3_2_pending_requests_oldest_first_limited(db: Database, seed: Seed) -> None:
     family = await seed()
     late, early, _decided = (
-        await _request(db, family, 30),
+        await _request(db, family, 30, report=True),
         await _request(db, family, 5),
         await _request(db, family, 1, "approved"),
     )
