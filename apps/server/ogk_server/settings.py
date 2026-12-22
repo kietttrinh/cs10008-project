@@ -61,6 +61,8 @@ class Settings(BaseSettings):
     trusted_proxies: frozenset[IPvAnyAddress] = frozenset({IPv4Address("127.0.0.1")})
     # Seconds between policy renewal rounds (F4.7, spec T-020 §8); 0 turns the job off.
     policy_renewal_sec: int = Field(default=3600, ge=0, le=86_400)
+    # Seconds between daily-rollup rounds (F3.2, spec T-041); 0 turns the worker off.
+    rollup_sec: int = Field(default=300, ge=0, le=3_600)
     lookup_key_file: Path
     data_key_file: Path  # AES-256-GCM of the *_enc columns (spec T-051 D4)
     # The dashboard's origin, e.g. ``https://ogk.example``: the CSRF ``Origin`` check (T-050) and the
