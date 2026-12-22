@@ -319,6 +319,7 @@ class DevServerState:
         body: dict[str, Any] = {
             "cmd_id": str(cmd_id),
             "device_id": str(device.device_id),
+            "child_id": str(device.child_id),  # required for lock/unlock/add_minutes (review #123)
             "kind": kind,
             "args": args,
             "issued_at": now.isoformat(),

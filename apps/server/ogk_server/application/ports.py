@@ -9,7 +9,7 @@ adapters live in ``infra/``. Usage, as in 05 §3.2::
         ...
         await u.commit()  # leaving the block without commit rolls everything back
 
-Owner: SV-Server · Task: T-011, T-012, T-020, T-040, T-041, T-047, T-050, T-051
+Owner: SV-Server · Task: T-011, T-012, T-020, T-040, T-041, T-044, T-047, T-050, T-051
 """
 
 from __future__ import annotations
@@ -21,6 +21,8 @@ from datetime import date, datetime, timedelta
 from enum import StrEnum
 from types import TracebackType
 from typing import Any, Literal, Protocol, Self, get_args
+
+from ogk_core.protocol.messages import SignedEnvelope
 
 # No admin role (spec T-085 §3.10 item 2, T-050): the operator uses the server CLI as ``system``.
 ActorRole = Literal["parent", "child-view", "system"]
@@ -138,6 +140,45 @@ class NewPolicy:
     issued_at: datetime  # whole seconds, equal to body["issued_at"]
     expires_at: datetime
     created_by: uuid.UUID  # the parent who published it
+
+
+@dataclass(frozen=True)
+class CommandRecord:
+    """An urgent command as stored. ``actor_display_enc`` is the sender's name, still encrypted.
+
+    Owner: SV-Server · Task: T-044
+    """
+
+    id: uuid.UUID
+    device_id: uuid.UUID
+    child_id: uuid.UUID
+    kind: str
+    args: dict[str, Any]
+    created_by: uuid.UUID | None  # NULL: a system command, or a sender whose account was deleted
+    actor_display_enc: str | None
+    created_at: datetime
+    not_after: datetime
+    status: str  # "pending" | "acked" | "expired" (``expired`` is only ever computed, see GetCommandStatus)
+    result: str | None  # "done" | "rejected", set with the ack
+    code: str | None
+    acked_at: datetime | None
+
+
+@dataclass(frozen=True)
+class NewCommand:
+    """A command ready to store (``pending``). ``not_after`` is whole seconds, like ``created_at``.
+
+    Owner: SV-Server · Task: T-044
+    """
+
+    id: uuid.UUID
+    child_id: uuid.UUID
+    kind: str
+    args: dict[str, Any]
+    created_by: uuid.UUID
+    actor_display_enc: str | None
+    created_at: datetime
+    not_after: datetime
 
 
 @dataclass(frozen=True)
@@ -364,6 +405,7 @@ class EncryptedColumn(StrEnum):
     CHILD_DISPLAY_NAME = "child:display_name_enc"
     CHILD_BIRTH_YEAR = "child:birth_year_enc"
     DEVICE_HOSTNAME = "device:hostname_enc"
+    COMMAND_ACTOR_DISPLAY = "command:actor_display_enc"  # T-044: the sender's name the child sees (NT4)
 
 
 class FieldDecryptError(Exception):
@@ -413,6 +455,11 @@ class DeviceRepo(Protocol):
 
         The one lookup without an actor, because it is how the actor is established (like a login).
         """
+        ...
+
+    async def get_owned(self, device_id: uuid.UUID, actor: Actor) -> DeviceRecord:
+        """The ``active`` device of one of the parent's children; ``NotFound`` for anything else
+        (another family's device, a revoked one, any other role). No ``get`` by id without an actor."""
         ...
 
     async def add(self, child_id: uuid.UUID, fingerprint_hash: str, agent_pubkey: bytes) -> DeviceRecord:
@@ -683,6 +730,40 @@ class ReportRepo(Protocol):
     async def profile(self, child_id: uuid.UUID, actor: Actor) -> ChildProfile: ...
 
 
+class CommandRepo(Protocol):
+    """Urgent commands. Every read is bound to a device the caller already authenticated or owns."""
+
+    async def add(self, device: DeviceRecord, command: NewCommand) -> None:
+        """Store a ``pending`` command. Takes a ``DeviceRecord``, which only ``devices.get_owned`` hands
+        a parent (anti-IDOR by type, as ``PolicyRepo.add``)."""
+        ...
+
+    async def pending_for_device(self, device_id: uuid.UUID, now: datetime, limit: int) -> list[CommandRecord]:
+        """``pending`` commands of the device with ``not_after > now``, oldest first, at most ``limit``."""
+        ...
+
+    async def ack(self, cmd_id: uuid.UUID, device_id: uuid.UUID, result: str, code: str, now: datetime) -> bool:
+        """One conditional ``UPDATE … WHERE id AND device_id AND status <> 'acked'``: the first answer wins.
+        An expired but not yet acked row is acked too (the truth wins over the lazy expiry).
+        True if this call changed a row; the caller must not reveal that to the agent (D4)."""
+        ...
+
+    async def get_owned(self, cmd_id: uuid.UUID, device: DeviceRecord) -> CommandRecord:
+        """The command if it belongs to ``device`` (already checked as owned); ``NotFound`` otherwise."""
+        ...
+
+
+class CommandPusher(Protocol):
+    """Hands a signed command to the WebSocket of a connected device (``infra.ws_hub``, T-044).
+
+    ``push`` only queues the frame: it never waits on the network, so a slow or dead agent cannot
+    hold up the parent's request. ``False`` means "not delivered now" (no connection, full queue):
+    the command stays ``pending`` and the next heartbeat carries it.
+    """
+
+    def push(self, device_id: uuid.UUID, envelope: SignedEnvelope) -> bool: ...
+
+
 class AuditRepo(Protocol):
     async def append(
         self,
@@ -766,6 +847,7 @@ class UnitOfWork(Protocol):
     enroll_codes: EnrollCodeRepo
     refresh_tokens: RefreshTokenRepo
     policies: PolicyRepo
+    commands: CommandRepo
     events: EventRepo
     rollups: RollupRepo
     reports: ReportRepo
