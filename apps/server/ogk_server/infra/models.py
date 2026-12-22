@@ -202,7 +202,11 @@ class Device(Base):
     __tablename__ = "device"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
-    child_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("child.id", ondelete="CASCADE"), nullable=False, index=True)
+    # The owner (T-084 §3.1, T-094): a PC belongs to the family, not to one child, so deleting a child
+    # never deletes a PC its sibling still uses. Which children it serves is in `device_profile`.
+    parent_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("parent.id", ondelete="CASCADE"), nullable=False, index=True
+    )
     # SHA256(MachineGuid || install_salt): the raw MAC/serial is never stored (NT2, 02 §7.1)
     fingerprint_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     agent_pubkey: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)  # Ed25519
@@ -210,8 +214,8 @@ class Device(Base):
     last_seen: Mapped[datetime | None] = mapped_column(UTCDateTime())
     status: Mapped[str] = mapped_column(String(10), nullable=False, default="active", server_default="active")
     # Health snapshot of the last heartbeat (T-012, PRIVACY.md §2): overwritten each time, no history,
-    # no usage data. NULL until the first heartbeat. Bounds are enforced by the `Heartbeat` model.
-    last_policy_version: Mapped[int | None] = mapped_column(Integer)  # spot a device stuck on an old policy
+    # no usage data. NULL until the first heartbeat. Bounds are enforced by the `Heartbeat` model. The
+    # policy version is per child, so it lives on `device_profile` (T-012 Q7, T-094).
     agent_version: Mapped[str | None] = mapped_column(String(32))
     last_flags: Mapped[list[str] | None] = mapped_column(JsonType)  # sorted HeartbeatFlag values
 
@@ -228,6 +232,53 @@ class Device(Base):
             sqlite_where=text("status = 'active'"),
         ),
     )
+
+
+# ---------------------------------------------------------------------------
+# DEVICE_PROFILE (T-084 §3.1, T-094): which children a PC serves
+# ---------------------------------------------------------------------------
+class DeviceProfile(Base):
+    """One child bound to one PC. Application rule: the child's parent owns the device (same family).
+
+    No Windows account name or SID: the account → child map stays on the PC (T-084 §3.4).
+    """
+
+    __tablename__ = "device_profile"
+
+    device_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("device.id", ondelete="CASCADE"), primary_key=True)
+    child_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("child.id", ondelete="CASCADE"), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=_utcnow)
+    # The child's policy version the PC last reported (T-012 Q7): spot a PC stuck on an old policy.
+    last_policy_version: Mapped[int | None] = mapped_column(Integer)
+
+    __table_args__ = (
+        CheckConstraint("last_policy_version IS NULL OR last_policy_version >= 0", name="last_policy_version"),
+        Index("ix_device_profile_child_id", "child_id"),  # fan-out, purge, the child's device list
+    )
+
+
+# ---------------------------------------------------------------------------
+# DEVICE_REMOVAL (T-084 §3.10, T-094): a child the PC must still erase
+# ---------------------------------------------------------------------------
+class DeviceRemoval(Base):
+    """Drives the signed ``deprovision`` command until the PC reports ``done``.
+
+    ``child_id`` has **no** foreign key: the row must outlive the deletion of the child. The command
+    is rebuilt from ``last_cmd_id`` + ``last_issued_at`` (same bytes until it expires, D2);
+    ``rejected_at`` delays the next try after a refusal (D3).
+    """
+
+    __tablename__ = "device_removal"
+
+    device_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("device.id", ondelete="CASCADE"), primary_key=True)
+    child_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    last_cmd_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    last_issued_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    rejected_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    done_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+    __table_args__ = (CheckConstraint("(last_cmd_id IS NULL) = (last_issued_at IS NULL)", name="last_cmd_consistent"),)
 
 
 # ---------------------------------------------------------------------------

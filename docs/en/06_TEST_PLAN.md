@@ -1,4 +1,4 @@
-<!-- source: docs/06_TEST_PLAN.md sha256: bdb425450f003da685335daac3f55ce8ba738ad8ab46ee112eb95d0f1f72b6a0 — update this file whenever the source changes -->
+<!-- source: docs/06_TEST_PLAN.md sha256: bf0c7665231eb0249dfb7aef5965ff89ceb7f08c4094c9315f53a211d2c505b4 — update this file whenever the source changes -->
 # 06 — Test plan and demo script
 
 ## 1. Test pyramid
@@ -34,6 +34,7 @@
 | F3.4 | `test_purge_all_child_data` + E2E | Press "Delete everything" | 0 rows on the server; agent outbox empty after ack | Automated + E2E |
 | F3.4 | `test_retention_90_days` | Insert events from 91 days ago, run the worker | Deleted; 89-day-old ones remain | Automated |
 | F4.1 | `test_1_parent_n_children_m_devices` | 2 children × 2 PCs | Reports split correctly | Automated |
+| F4.1 | `test_f4_1_unbind_records_removal_and_pushes`, `test_f4_1_last_unbind_makes_device_idle_end_to_end`, `test_f4_1_unbind_heartbeat_ack_revokes_end_to_end`, `test_idle_device_expires` (T-094) | Unbind one of two children from a PC; then unbind the last one; the PC acks the signed `deprovision` `done`; an idle PC silent for 30 days | Sibling kept; idle PC: empty policy map, its `deprovision` first, no policy, events refused; after `done` the next request is 401 and the socket closes 4403; 29 d 23 h kept, 30 d revoked | Automated ✅ |
 | F4.2 | `tools/latency_probe.py` | Change the policy 20 times, send lock 20 times, measure until the agent acks | p99 policy ≤ 60 s; p99 command ≤ 5 s | Automated |
 | F4.3 | `test_policy_tamper_rejected`, `test_policy_rollback_rejected` | Change 1 byte / send an old version | Rejected, old policy kept | Automated |
 | F4.4 | `test_audit_chain_detects_edit` | Modify 1 audit row in the DB | `verify_chain()` reports the position | Automated |
@@ -69,7 +70,7 @@ The test script is `apps/agent/devkit/dns_suite.py` (a development tool, never p
 |---|---------|--------------------|---------|
 | S1 | MITM agent ↔ server | `mitmproxy --mode transparent` + ARP spoofing inside a separate lab VLAN (team machines only) | The agent refuses the connection, `tls_pin_mismatch` flag |
 | S2 | Login brute force | Script with 20 wrong attempts | 6th attempt: 423 Locked; IP over the threshold: 429 |
-| S3 | IDOR | Account A calls `/children/{B's_id}/report`, `/devices/{id_B}/commands` | 404 |
+| S3 | IDOR | Account A calls `/children/{B's_id}/report`, `/devices/{id_B}/commands`, `DELETE /devices/{id_B}/profiles/{cid}` | 404 |
 | S4 | CSRF | An HTML page on another origin POSTs to `/web/devices/x/unlock` | 403 |
 | S5 | Policy cache tampering | Admin edits `policy.json` in ProgramData | `PolicyRejected` |
 | S6 | Command replay | Resend an already-used `add_minutes` command | Ignored (cmd_id already executed / past `not_after`) |
@@ -83,6 +84,7 @@ The test script is `apps/agent/devkit/dns_suite.py` (a development tool, never p
 | S14 | Password-reset abuse | Request a reset for an email with and without an account; reuse a token; use a token after 6 minutes; send a malformed token; send a forged `Host`; 20 requests in a row for one account while the owner holds a link; reset the password of an account with TOTP enabled | Same 202 for both; used, expired or malformed token → 400 and the server does not hash the password; the link always uses `OGK_PUBLIC_ORIGIN`; the owner's link still works, one mail per 5 minutes, at most 20 mails per day; the TOTP code is still required after the reset |
 | S15 | Leftover admin branches | Call `get_owned`, create a pairing code and revoke a device with an `admin` actor; log in with a `parent` row whose `role = "admin"` | An `admin` actor cannot be built (`ValueError`), so no call reaches a repository, and no repository has an `admin` branch left; the login fails like a wrong password (T-050) |
 | S16 | Draining the mail quota and bots submitting forms | Script registering 60 different emails from several IPs; 10 signup requests for one address; submit a form with the hidden `homepage` field filled in; submit a form 1 s after the page loads; then request a password reset for a real account | Only 50 signup mails are sent, with one `mail.quota_exhausted` audit row; one address gets 1 mail (at most 3 a day); trapped submits → 202, no mail; the reset mail is still sent |
+| S17 | Another PC closes a removal (T-094) | PC B acks with `done` the `cmd_id` of a `deprovision` sent to PC A (`test_deprovision_ack_from_other_device_ignored`) | 204 (no oracle); A's removal stays open and A is not revoked |
 
 ## 5. Performance and resource measurement
 

@@ -50,7 +50,9 @@ def database(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib
         child = Child(parent_id=parent.id, display_name_enc="An", birth_year_enc="2016")
         session.add(child)
         session.flush()
-        session.add(Device(child_id=child.id, fingerprint_hash="f" * 64, agent_pubkey=b"k" * 32, hostname_enc="AN-PC"))
+        session.add(
+            Device(parent_id=parent.id, fingerprint_hash="f" * 64, agent_pubkey=b"k" * 32, hostname_enc="AN-PC")
+        )
     engine.dispose()
     env = {
         "OGK_DATABASE_URL": f"sqlite+aiosqlite:///{path}",

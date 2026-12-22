@@ -33,6 +33,7 @@
 | F3.4 | `test_purge_all_child_data` + E2E | Bấm "Xóa toàn bộ" | 0 dòng ở server; outbox agent rỗng sau ack | Tự động + E2E |
 | F3.4 | `test_retention_90_days` | Chèn sự kiện 91 ngày trước, chạy worker | Bị xóa; 89 ngày còn | Tự động |
 | F4.1 | `test_1_parent_n_children_m_devices` | 2 trẻ × 2 máy | Báo cáo tách đúng | Tự động |
+| F4.1 | `test_f4_1_unbind_records_removal_and_pushes`, `test_f4_1_last_unbind_makes_device_idle_end_to_end`, `test_f4_1_unbind_heartbeat_ack_revokes_end_to_end`, `test_idle_device_expires` (T-094) | Gỡ một trong hai trẻ khỏi một máy; rồi gỡ trẻ cuối cùng; máy ack lệnh `deprovision` có chữ ký là `done`; một máy idle im lặng 30 ngày | Trẻ còn lại giữ nguyên; máy idle: map policy rỗng, lệnh `deprovision` của nó đứng đầu, không có policy, sự kiện bị từ chối; sau `done` thì yêu cầu kế tiếp nhận 401 và socket đóng 4403; 29 ngày 23 giờ thì giữ, 30 ngày thì thu hồi | Tự động ✅ |
 | F4.2 | `tools/latency_probe.py` | Đổi policy 20 lần, gửi lock 20 lần, đo đến khi agent ack | p99 policy ≤ 60 s; p99 lệnh ≤ 5 s | Tự động |
 | F4.3 | `test_policy_tamper_rejected`, `test_policy_rollback_rejected` | Sửa 1 byte / gửi version cũ | Từ chối, giữ policy cũ | Tự động |
 | F4.4 | `test_audit_chain_detects_edit` | Sửa 1 dòng audit trong DB | `verify_chain()` báo vị trí | Tự động |
@@ -68,7 +69,7 @@ Script kiểm thử là `apps/agent/devkit/dns_suite.py` (công cụ phát tri�
 |---|---------|--------------------|---------|
 | S1 | MITM agent ↔ server | `mitmproxy --mode transparent` + ARP spoof trong VLAN lab riêng (chỉ máy của nhóm) | Agent từ chối kết nối, cờ `tls_pin_mismatch` |
 | S2 | Brute force đăng nhập | Script 20 lần sai | Lần 6: 423 Locked; IP vượt ngưỡng: 429 |
-| S3 | IDOR | Tài khoản A gọi `/children/{id_của_B}/report`, `/devices/{id_B}/commands` | 404 |
+| S3 | IDOR | Tài khoản A gọi `/children/{id_của_B}/report`, `/devices/{id_B}/commands`, `DELETE /devices/{id_B}/profiles/{cid}` | 404 |
 | S4 | CSRF | Trang HTML ở origin khác POST tới `/web/devices/x/unlock` | 403 |
 | S5 | Sửa policy cache | Admin sửa `policy.json` trong ProgramData | `PolicyRejected` |
 | S6 | Replay lệnh | Gửi lại lệnh `add_minutes` đã dùng | Bỏ qua (cmd_id đã thực thi / quá `not_after`) |
@@ -82,6 +83,7 @@ Script kiểm thử là `apps/agent/devkit/dns_suite.py` (công cụ phát tri�
 | S14 | Lạm dụng quên mật khẩu | Yêu cầu đặt lại cho email có và không có tài khoản; dùng lại một token; dùng token sau 6 phút; gửi token sai định dạng; gửi `Host` giả; 20 yêu cầu liên tiếp cho một tài khoản trong lúc chủ tài khoản đang có link; đặt lại mật khẩu của tài khoản đã bật TOTP | Cùng phản hồi 202 cho cả hai; token đã dùng, hết hạn hoặc sai định dạng → 400, server không băm mật khẩu; link luôn về `OGK_PUBLIC_ORIGIN`; link của chủ vẫn dùng được, chỉ một mail mỗi 5 phút, tối đa 20 mail/ngày; sau khi đặt lại vẫn phải nhập mã TOTP |
 | S15 | Nhánh admin còn sót | Gọi `get_owned`, tạo mã ghép nối và thu hồi thiết bị bằng actor `admin`; đăng nhập bằng một dòng `parent` có `role = "admin"` | Không dựng được actor `admin` (`ValueError`), nên không lời gọi nào tới được repository, và repository không còn nhánh `admin`; đăng nhập thất bại như sai mật khẩu (T-050) |
 | S16 | Làm cạn hạn mức mail và bot gửi form | Script đăng ký 60 email khác nhau từ nhiều IP; 10 yêu cầu đăng ký cho cùng một địa chỉ; gửi form có điền ô ẩn `homepage`; gửi form 1 giây sau khi tải trang; sau đó yêu cầu đặt lại mật khẩu cho một tài khoản có thật | Chỉ 50 mail đăng ký được gửi, có một dòng audit `mail.quota_exhausted`; cùng một địa chỉ chỉ nhận 1 mail (tối đa 3/ngày); form dính bẫy → 202, không có mail; mail đặt lại mật khẩu vẫn được gửi |
+| S17 | Máy khác đóng một lần gỡ (T-094) | Máy B ack `done` cho `cmd_id` của lệnh `deprovision` gửi tới máy A (`test_deprovision_ack_from_other_device_ignored`) | 204 (không lộ gì); lần gỡ của A vẫn mở và A không bị thu hồi |
 
 ## 5. Đo hiệu năng và tài nguyên
 

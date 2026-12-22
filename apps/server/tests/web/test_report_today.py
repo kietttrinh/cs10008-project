@@ -14,7 +14,7 @@ from ogk_server.application.ports import Actor, EncryptedColumn, NotFound
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.field_cipher import AesGcmFieldCipher
-from ogk_server.infra.models import ChildRequest, DailyRollup, Device
+from ogk_server.infra.models import ChildRequest, DailyRollup, Device, DeviceProfile
 from ogk_server.infra.uow import SqlUnitOfWork
 from ogk_server.web.reports import ONLINE_WINDOW, GetChildToday
 from ogk_server.web.viewmodels import DeviceVM, RequestVM, UsageItem
@@ -140,7 +140,10 @@ async def test_f3_2_today_pending_requests_and_devices(db: Database, seed: Seed,
         await session.execute(
             update(Device)
             .where(Device.id == family.device_id)
-            .values(last_seen=NOW - timedelta(minutes=2), last_policy_version=4, last_flags=["dns_tamper"])
+            .values(last_seen=NOW - timedelta(minutes=2), last_flags=["dns_tamper"])
+        )
+        await session.execute(
+            update(DeviceProfile).where(DeviceProfile.device_id == family.device_id).values(last_policy_version=4)
         )
     vm = await today(Actor.parent(family.parent_id), family.child_id)
     assert vm.pending_requests == [

@@ -1,6 +1,6 @@
 """Shared server fixtures: a migrated-schema SQLite file per test, a family seeder, a policy row.
 
-Owner: SV-Server · Task: T-011, T-012, T-051
+Owner: SV-Server · Task: T-011, T-012, T-051, T-094
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from ogk_server.application.ports import EncryptedColumn
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import SCHEMA_REVISION, Database
 from ogk_server.infra.field_cipher import AesGcmFieldCipher
-from ogk_server.infra.models import Base, Child, Device, Parent, Policy
+from ogk_server.infra.models import Base, Child, Device, DeviceProfile, Parent, Policy
 from sqlalchemy import text
 
 TEST_DATA_KEY = bytes(range(0x40, 0x60))  # 32 bytes; the API tests' settings write it to OGK_DATA_KEY_FILE
@@ -83,7 +83,7 @@ Seed = Callable[..., Awaitable[Family]]
 
 @pytest.fixture
 def seed(db: Database, field_cipher: AesGcmFieldCipher) -> Seed:
-    """``await seed()`` → a new parent with one child and one device (``device_status`` to change it).
+    """``await seed()`` → a new parent with one child and one device bound to it (``device_status`` to change it).
 
     The parent's and the child's names are both ``"enc"``, encrypted as the server writes them.
     """
@@ -106,13 +106,38 @@ def seed(db: Database, field_cipher: AesGcmFieldCipher) -> Seed:
             session.add(child)
             await session.flush()
             fingerprint = secrets.token_hex(32)  # unique: at most one active device per machine
-            device = Device(child_id=child.id, fingerprint_hash=fingerprint, agent_pubkey=b"k" * 32)
+            device = Device(parent_id=parent.id, fingerprint_hash=fingerprint, agent_pubkey=b"k" * 32)
             device.status = device_status
             session.add(device)
             await session.flush()
+            if device_status == "active":  # a revoked device serves nobody (T-094)
+                session.add(DeviceProfile(device_id=device.id, child_id=child.id))
             return Family(parent.id, child.id, device.id)
 
     return _seed
+
+
+AddSibling = Callable[..., Awaitable[uuid.UUID]]
+
+
+@pytest.fixture
+def add_sibling(db: Database, field_cipher: AesGcmFieldCipher) -> AddSibling:
+    """``await add_sibling(family)`` → a second child of the same parent, bound to the family's device.
+
+    ``device_id`` binds it to another device of the same parent instead.
+    """
+
+    async def _add(family: Family, device_id: uuid.UUID | None = None) -> uuid.UUID:
+        cid = uuid.uuid4()
+        async with db.sessions() as session, session.begin():
+            name_enc = field_cipher.encrypt(EncryptedColumn.CHILD_DISPLAY_NAME, cid, "sib")
+            year_enc = field_cipher.encrypt(EncryptedColumn.CHILD_BIRTH_YEAR, cid, "2018")
+            session.add(Child(id=cid, parent_id=family.parent_id, display_name_enc=name_enc, birth_year_enc=year_enc))
+            await session.flush()
+            session.add(DeviceProfile(device_id=device_id or family.device_id, child_id=cid))
+        return cid
+
+    return _add
 
 
 POLICY_ISSUED = datetime(2026, 12, 8, 9, 0, tzinfo=UTC)

@@ -34,13 +34,13 @@ from ogk_server.application.tokens import InvalidRefresh, RefreshDeviceTokens
 from ogk_server.auth.device_tokens import DeviceTokenService
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
-from ogk_server.infra.models import AuditLog, Device, EnrollCode, RefreshToken
+from ogk_server.infra.models import AuditLog, Device, DeviceProfile, DeviceRemoval, EnrollCode, RefreshToken
 from ogk_server.infra.uow import SqlUnitOfWork
 from ogk_server.settings import SigningKey
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=importlib
-    from conftest import Family, Seed
+    from conftest import AddSibling, Family, Seed
 
 DISPLAY = re.compile(rf"^[{CROCKFORD_ALPHABET}]{{4}}-[{CROCKFORD_ALPHABET}]{{4}}$")
 
@@ -163,9 +163,15 @@ def _request(code: str, fingerprint: str = "f" * 64) -> EnrollRequest:
     )
 
 
-async def _devices(db: Database, child_id: uuid.UUID) -> list[Device]:
+async def _devices(db: Database, parent_id: uuid.UUID) -> list[Device]:
+    """Every device the parent owns (T-094: a device belongs to the family, not to one child)."""
     async with db.sessions() as session:
-        return list((await session.scalars(select(Device).where(Device.child_id == child_id))).all())
+        return list((await session.scalars(select(Device).where(Device.parent_id == parent_id))).all())
+
+
+async def _bindings(db: Database) -> set[tuple[uuid.UUID, uuid.UUID]]:
+    async with db.sessions() as session:
+        return {(r.device_id, r.child_id) for r in (await session.execute(select(DeviceProfile))).scalars()}
 
 
 async def _audit(db: Database) -> list[AuditLog]:
@@ -193,8 +199,9 @@ async def test_f4_5_enroll_happy_path(
     assert (response.server_pubkey, response.kid, response.server_time) == (SERVER_PUBKEY, SERVER_KID, clock.wall())
     assert tokens.verify_access(response.access_token) == response.device_id
     assert (response.access_expires_in, response.refresh_expires_in) == (900, 30 * 24 * 3600)
-    new = {d.id: d for d in await _devices(db, family.child_id)}[response.device_id]
+    new = {d.id: d for d in await _devices(db, family.parent_id)}[response.device_id]
     assert (new.status, new.fingerprint_hash) == ("active", "f" * 64)
+    assert (response.device_id, family.child_id) in await _bindings(db)  # test_f4_5_enroll_writes_first_binding
     (row,) = await _codes(db)
     assert row.used_at == clock.wall()
 
@@ -224,7 +231,7 @@ async def test_enroll_code_expiry_and_single_use(
     clock.advance(timedelta(minutes=10))
     with pytest.raises(EnrollCodeUsed):  # used and expired: still 409
         await _enroll(db, clock, tokens)(_request(fresh), IP)
-    assert len(await _devices(db, family.child_id)) == 2  # the seeded one + the single success
+    assert len(await _devices(db, family.parent_id)) == 2  # the seeded one + the single success
 
 
 async def test_f4_5_unknown_code(db: Database, clock: FixedClock, tokens: DeviceTokenService) -> None:
@@ -239,7 +246,7 @@ async def test_f4_5_failed_enroll_writes_nothing(
     clock.advance(timedelta(minutes=10))
     with pytest.raises(EnrollCodeExpired):
         await _enroll(db, clock, tokens)(_request(code), IP)
-    assert len(await _devices(db, family.child_id)) == 1
+    assert len(await _devices(db, family.parent_id)) == 1
     assert [e.action for e in await _audit(db)] == ["device.enroll_code_issued"]  # issuing only, no consent
     async with db.sessions() as session:
         assert (await session.scalars(select(RefreshToken))).all() == []
@@ -273,7 +280,7 @@ async def test_f4_5_concurrent_enroll_only_one_wins(
 
     results = await asyncio.gather(attempt("a" * 64), attempt("b" * 64))
     assert sorted(type(r).__name__ for r in results) == ["EnrollCodeUsed", "EnrollResponse"]
-    assert len(await _devices(db, family.child_id)) == 2  # seeded + one
+    assert len(await _devices(db, family.parent_id)) == 2  # seeded + one
     assert [e.action for e in await _audit(db)] == ["device.enroll_code_issued", "consent_recorded"]
 
 
@@ -284,7 +291,7 @@ async def test_f4_5_reenroll_same_fingerprint_revokes_old_device(
     old = await _enroll(db, clock, tokens)(_request(code), IP)
     second = await issue(Actor.parent(family.parent_id), family.child_id)
     new = await _enroll(db, clock, tokens)(_request(second), IP)
-    status = {d.id: d.status for d in await _devices(db, family.child_id)}
+    status = {d.id: d.status for d in await _devices(db, family.parent_id)}
     assert (status[old.device_id], status[new.device_id]) == ("revoked", "active")
     with pytest.raises(InvalidRefresh):
         await RefreshDeviceTokens(
@@ -348,3 +355,24 @@ async def test_f4_5_enroll_losing_the_claim_race_is_409(clock: FixedClock, token
         await enroll(_request("K7QM-2XPA"), IP)
     uow.devices.add.assert_not_awaited()
     uow.commit.assert_not_awaited()
+
+
+async def test_f4_5_reinstall_drops_sibling_bindings(
+    db: Database,
+    clock: FixedClock,
+    tokens: DeviceTokenService,
+    issue: Issue,
+    family: Family,
+    code: str,
+    add_sibling: AddSibling,
+) -> None:
+    """T-084 D10.1: the reinstalled PC gets only the code's child; the sibling is re-added with a code."""
+    old = await _enroll(db, clock, tokens)(_request(code), IP)
+    sibling = await add_sibling(family, old.device_id)
+    async with db.sessions() as session, session.begin():
+        session.add(DeviceRemoval(device_id=old.device_id, child_id=uuid.uuid4(), created_at=clock.wall()))
+    new = await _enroll(db, clock, tokens)(_request(await issue(Actor.parent(family.parent_id), sibling)), IP)
+    bound = {pair for pair in await _bindings(db) if family.device_id not in pair}
+    assert bound == {(new.device_id, sibling)}  # nothing left on the old device, the new one has the code's child
+    async with db.sessions() as session:
+        assert await session.scalar(select(func.count()).select_from(DeviceRemoval)) == 0
