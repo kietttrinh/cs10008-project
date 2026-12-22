@@ -21,6 +21,7 @@ from __future__ import annotations
 import re
 
 from ogk_core.domain.policy import HOSTNAME_MAX_LENGTH, HOSTNAME_PATTERN
+from ogk_core.domain.usage_buckets import SUBJECT_OTHER
 
 _HOSTNAME = re.compile(HOSTNAME_PATTERN, re.ASCII)
 _UNSAFE_SUBJECT = re.compile(r"[^A-Za-z0-9._ -]")
@@ -28,6 +29,8 @@ _UNSAFE_SUBJECT = re.compile(r"[^A-Za-z0-9._ -]")
 _EXE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.exe", re.ASCII | re.IGNORECASE)
 # The same limit as the stored subject (`StoredRequest.subject`), so a name that passes here always fits there.
 _EXE_MAX_LENGTH = 253
+SUBJECT_UNKNOWN = "unknown"  # metered time whose foreground program is not known or not a safe exe name
+_MAX_USAGE_SUBJECT_LENGTH = 253  # the event schema limit; longer names become `unknown`, never truncated
 
 
 def normalize_domain(name: str) -> str | None:
@@ -38,8 +41,11 @@ def normalize_domain(name: str) -> str | None:
     return None
 
 
-def sanitize_app_name(name: str) -> str | None:
-    """Clean an exe name for a usage event; None when it looks like a path or a URL."""
+def sanitize_app_name(name: str, *, truncate: bool = True) -> str | None:
+    """Clean an exe name for a usage event; None when it looks like a path or a URL.
+
+    `truncate=False` keeps the whole stem (used for usage rows, where a cut name could merge two programs).
+    """
     # A path or URL could turn into a convincing label if its separators were stripped.
     if any(char in name for char in "/\\:?#@\0\r\n\t"):
         return None
@@ -47,7 +53,9 @@ def sanitize_app_name(name: str) -> str | None:
     if not name.lower().endswith((".exe", ".com")):
         return None
     stem = _UNSAFE_SUBJECT.sub("", name[:-4]).strip(" .")
-    return stem[:249].rstrip() + name[-4:] if stem else None
+    if truncate:
+        stem = stem[:249].rstrip()  # leave room for the extension within the event schema's 253 characters
+    return stem + name[-4:] if stem else None
 
 
 def strict_host(value: str) -> str | None:
@@ -76,3 +84,20 @@ def fold_subject(value: str) -> str:
     some non-ASCII letters (the Kelvin sign) would turn into plain ASCII when lower-cased.
     """
     return value.lower() if value.isascii() else value
+
+
+def usage_subject(subject: str | None, *, allow_other: bool = False) -> str:
+    """Return the same label for every spelling that belongs in one usage row (T-103).
+
+    `other` is the overflow row that only `UsageBuckets` creates, so a raw foreground name of `other` must not pass
+    before bucketing; the recorder passes `allow_other=True` for rows the buckets have already folded.
+    """
+    if subject is None:
+        return SUBJECT_UNKNOWN
+    if subject == SUBJECT_UNKNOWN or (allow_other and subject == SUBJECT_OTHER):
+        return subject
+    clean = sanitize_app_name(subject, truncate=False)
+    # Reject long names so two different programs cannot end up sharing a truncated name.
+    if clean is None or len(clean) > _MAX_USAGE_SUBJECT_LENGTH:
+        return SUBJECT_UNKNOWN
+    return clean.lower()

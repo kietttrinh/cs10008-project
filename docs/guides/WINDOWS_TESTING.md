@@ -768,6 +768,31 @@ Run these steps at the VM's local console from the repository root. Use a fresh 
 
 Paste back the test results, the `received=status` and `received=today` lines, the sample used seconds, the ACL pass/fail result, and the purge result. Omit account names, session numbers and program names.
 
+### T-103 `app_stop` events (hourly usage rows)
+
+The agent writes one `app_stop` row per program per hour (see 03 §5.9). The production bucket is 3 600 s and cannot be changed, so these steps check the unit and wiring tests and then look at the rows after a graceful stop. Use a fresh test data folder.
+
+1. Run the unit, agent and wiring tests.
+
+   ```powershell
+   .\.venv\Scripts\python.exe -m pytest packages/ogk_core/tests/test_usage_buckets.py apps/agent/tests/modules/test_screen_time_usage_events.py apps/agent/tests/modules/test_event_recorder.py apps/agent/tests/store apps/agent/tests/service/test_connected_wiring.py -q
+   ```
+
+2. Use the connected-agent setup under **T-014 / T-045 / T-053 connected agent** (the clock must have met the server once, so wait for the first heartbeat). Run `& "$env:PUBLIC\game.exe" -n 60 127.0.0.1` in the child's session for about two minutes, then stop the agent cleanly with Ctrl+C (a graceful stop writes the open bucket).
+
+3. Read the queued rows without a program name in your notes.
+
+   ```powershell
+   $db = "$data\outbox.sqlite3"
+   & .\.venv\Scripts\python.exe -c "import sqlite3,json,sys; rows=[json.loads(b) for (b,) in sqlite3.connect(sys.argv[1]).execute('select body from outbox')]; print([(r['type'], r['duration_sec']) for r in rows if r['type']=='app_stop'])" $db
+   ```
+
+   Expect one `app_stop` row whose seconds are about the time you used the program (the row's `ts` is the start of the hour, in UTC).
+
+4. Start the agent again, use the program for a minute, then run the purge command from the dashboard or the dev server. Expect no `app_stop` row for that minute in the outbox afterwards.
+
+Paste back the test results, the number of `app_stop` rows and their seconds, and the purge result. Omit account names, session numbers and program names.
+
 ### Scripted demo scenarios
 
 When testing over Remote Desktop, you can run `demo_run.ps1` in one window and let `apps/agent/devkit/demo_auto.py` drive the verification checks in a second window without manual typing or watching a stopwatch by hand. Every status sample and the final `NAME | PASS/FAIL | detail` table are printed to the console and appended to `%LOCALAPPDATA%\OGK-demo\OGK\auto_report.txt`.

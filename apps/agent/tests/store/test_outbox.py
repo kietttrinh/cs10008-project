@@ -69,7 +69,7 @@ def test_f4_6_crash_mid_flush_resends(path: Path) -> None:
 def test_f4_6_outbox_cap_aggregates_domain_queries(queue: Outbox, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(outbox_module, "_MAX_ROWS", 5)
     first = event(2, type="domain_query", subject="games.test", duration_sec=3300)
-    local_time = (START + timedelta(minutes=12)).astimezone(timezone(timedelta(hours=7)))
+    local_time = START.astimezone(timezone(timedelta(hours=7)))  # the same instant written with another offset
     second = event(3, type="domain_query", subject="games.test", duration_sec=600, ts=local_time)
     next_hour = event(4, type="domain_query", subject="games.test", ts=START + timedelta(hours=1))
     other_policy = event(5, type="domain_query", subject="games.test", policy_id=UUID(int=4))
@@ -85,6 +85,46 @@ def test_f4_6_outbox_cap_aggregates_domain_queries(queue: Outbox, monkeypatch: p
         other_subject,
         event(7),
     ]
+
+
+def test_t103_outbox_compaction_only_merges_rows_of_the_same_bucket_start(
+    queue: Outbox, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two rows in one UTC hour but with different `ts` may sit on two local days (Kathmandu midnight is 18:15Z)."""
+    monkeypatch.setattr(outbox_module, "_MAX_ROWS", 3)
+    kathmandu_evening = datetime(2026, 12, 2, 18, 0, tzinfo=UTC)
+    after_midnight = datetime(2026, 12, 2, 18, 15, tzinfo=UTC)
+    before = event(2, type="domain_query", subject="games.test", duration_sec=600, ts=kathmandu_evening)
+    after = event(3, type="domain_query", subject="games.test", duration_sec=600, ts=after_midnight)
+    for row in (event(1), before, after, event(4)):
+        queue.add(row)
+    assert queue.batch() == [before, after, event(4)]  # nothing merged: the oldest row went instead
+
+
+def test_t103_add_many_writes_every_row_once_and_ignores_duplicates(queue: Outbox) -> None:
+    queue.add_many([event(1), event(2), event(2), event(3)])
+    queue.add_many([])
+    assert queue.count() == 3
+    assert queue.batch() == [event(1), event(2), event(3)]
+
+
+def test_t103_add_many_rolls_back_when_the_second_insert_fails(queue: Outbox) -> None:
+    # Fail only after the first insert is visible inside the transaction. ABORT leaves rollback to the caller.
+    queue.open().execute(
+        """CREATE TEMP TRIGGER reject_second_insert BEFORE INSERT ON outbox
+        WHEN (SELECT count(*) FROM outbox) = 1
+        BEGIN SELECT RAISE(ABORT, 'second insert rejected'); END"""
+    )
+    with pytest.raises(sqlite3.IntegrityError, match="second insert rejected"):
+        queue.add_many([event(1), event(2)])
+    assert queue.count() == 0
+
+
+def test_t103_add_many_applies_the_cap_once_after_all_rows(queue: Outbox, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(outbox_module, "_MAX_ROWS", 3)
+    queue.add_many([event(number) for number in range(1, 6)])
+    assert queue.count() == 3
+    assert queue.batch() == [event(3), event(4), event(5)]
 
 
 def test_f4_6_outbox_default_cap_drops_the_oldest_row(queue: Outbox, path: Path) -> None:
