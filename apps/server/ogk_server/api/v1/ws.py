@@ -87,8 +87,9 @@ async def _replay_pending(websocket: WebSocket, conn: AgentConnection) -> None:
     A command sent while the PC was between connections, or into a half-open socket, would otherwise wait
     for the next 55 s heartbeat. Registered first, read second: a command pushed in between is held by the
     connection, then sent once and in ``issued_at`` order with the replayed ones (review #123). Best effort.
-    Unexpired ``deprovision`` commands go first and count against ``MAX_PENDING`` (T-094); this read-only
-    transaction never mints one, the next heartbeat does.
+    Unexpired ``deprovision`` commands are picked first, so they count first against ``MAX_PENDING`` (T-094),
+    but are sent in that same ``issued_at`` order; this read-only transaction never mints one, the next
+    heartbeat does.
     """
     state = websocket.app.state
     frames: list[str] = []
