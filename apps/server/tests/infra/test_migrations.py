@@ -1,6 +1,6 @@
 """Alembic migrations build exactly the schema described by ``ogk_server.infra.models``.
 
-Owner: SV-Server · Task: T-006, T-051
+Owner: SV-Server · Task: T-006, T-044, T-051
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from ogk_server.infra.models import Base
 from sqlalchemy import Engine, Integer, LargeBinary, String, Uuid, column, create_engine, inspect, table, text
 
 SERVER_DIR = Path(__file__).resolve().parents[2]
+BEFORE_T044 = "2bdfe649c67d"  # pragma: allowlist secret (Alembic revision id: T-051, the one before T-044)
 
 
 DATA_KEY = os.urandom(32)
@@ -177,6 +178,48 @@ def test_f4_6_device_health_downgrade_restores_the_t011_table(
         assert _ddl(engine) == _ddl(reference)
     finally:
         reference.dispose()
+
+
+def test_f4_2_command_migration_backfills_existing_rows(alembic_cfg: Config, engine: Engine) -> None:
+    """A command row from before T-044 gets the child of its device and ``created_at + 5 min``."""
+    command.upgrade(alembic_cfg, BEFORE_T044)
+    ids = {name: str(uuid.uuid4()).replace("-", "") for name in ("parent", "child", "device", "cmd")}
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO parent (id, email_enc, email_hash, account_name_enc, pw_hash)"
+                " VALUES (:parent, 'e', :h, 'n', 'p')"
+            ),
+            {**ids, "h": "a" * 64},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO child (id, parent_id, display_name_enc, birth_year_enc) VALUES (:child, :parent, 'c', 'y')"
+            ),
+            ids,
+        )
+        conn.execute(
+            text(
+                "INSERT INTO device (id, child_id, fingerprint_hash, agent_pubkey)"
+                " VALUES (:device, :child, :h, zeroblob(32))"
+            ),
+            {**ids, "h": "b" * 64},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO command (id, device_id, kind, args, created_at, status)"
+                " VALUES (:cmd, :device, 'lock', '{}', '2026-12-01 10:00:00', 'pending')"
+            ),
+            ids,
+        )
+    command.upgrade(alembic_cfg, "head")
+    with engine.connect() as conn:
+        row = conn.execute(text("SELECT child_id, not_after, result, code FROM command")).one()
+    assert row[0].replace("-", "") == ids["child"]
+    assert str(row[1]).startswith("2026-12-01 10:05:00")
+    assert (row[2], row[3]) == (None, None)
+    command.downgrade(alembic_cfg, BEFORE_T044)
+    assert "child_id" not in {c["name"] for c in inspect(engine).get_columns("command")}
 
 
 # --- T-051: the clear-text rows are encrypted (spec T-051 §2.6) ------------------------------
@@ -354,7 +397,7 @@ def test_f5_downgrade_with_a_bad_value_leaves_the_database_untouched(alembic_cfg
     """Every value is decrypted before the first change: one bad row stops the downgrade cleanly."""
     command.upgrade(alembic_cfg, T012_HEAD)
     _clear_rows(engine)
-    command.upgrade(alembic_cfg, "head")
+    command.upgrade(alembic_cfg, BEFORE_T044)  # the T-051 revision alone: later revisions downgrade first
     with engine.begin() as conn:  # a year moved from the other child: does not decrypt for this row
         other = conn.execute(text("SELECT birth_year_enc FROM child WHERE id = :i"), {"i": CID2.hex}).scalar_one()
         conn.execute(text("UPDATE child SET birth_year_enc = :v WHERE id = :i"), {"v": other, "i": CID.hex})

@@ -6,7 +6,7 @@ loaded at all; "not yours" and "does not exist" are the same ``NotFound`` (→ 4
 There is deliberately no ``get(child_id)`` without an actor: it cannot be forgotten.
 Repositories return plain records, never ORM rows, so use cases stay free of SQLAlchemy.
 
-Owner: SV-Server · Task: T-006, T-011, T-012, T-020, T-040, T-041, T-050
+Owner: SV-Server · Task: T-006, T-011, T-012, T-020, T-040, T-041, T-044, T-050
 """
 
 from __future__ import annotations
@@ -27,12 +27,14 @@ from ogk_server.application.ports import (
     Actor,
     ChildProfile,
     ChildRecord,
+    CommandRecord,
     DeviceHealth,
     DeviceRecord,
     DeviceRow,
     DeviceSummary,
     EnrollCodeRecord,
     EventRow,
+    NewCommand,
     NewPolicy,
     NotFound,
     PolicyRecord,
@@ -46,6 +48,7 @@ from ogk_server.application.ports import (
 from ogk_server.infra.models import (
     Child,
     ChildRequest,
+    Command,
     DailyRollup,
     Device,
     EnrollCode,
@@ -111,6 +114,20 @@ class SqlDeviceRepo:
         )
         row = (await self._s.execute(stmt)).one_or_none()
         return None if row is None else DeviceRecord(id=row.id, child_id=row.child_id, status=row.status)
+
+    async def get_owned(self, device_id: uuid.UUID, actor: Actor) -> DeviceRecord:
+        """An ``active`` device of one of the parent's children; the ownership test is in the query."""
+        if actor.role != "parent":
+            raise NotFound  # the operator and a child-view send no commands (no admin bypass, T-050)
+        stmt = select(Device.id, Device.child_id, Device.status).where(
+            Device.id == device_id,
+            Device.status == "active",
+            Device.child_id.in_(select(Child.id).where(Child.parent_id == actor.id)),
+        )
+        row = (await self._s.execute(stmt)).one_or_none()
+        if row is None:
+            raise NotFound  # 404, not 403: does not reveal that device_id exists
+        return DeviceRecord(id=row.id, child_id=row.child_id, status=row.status)
 
     async def add(self, child_id: uuid.UUID, fingerprint_hash: str, agent_pubkey: bytes) -> DeviceRecord:
         device = Device(child_id=child_id, fingerprint_hash=fingerprint_hash, agent_pubkey=agent_pubkey)
@@ -501,6 +518,71 @@ async def _changed_one(session: AsyncSession, stmt: Any) -> bool:
     """Run an UPDATE (ORM objects in the session are refreshed) and say whether one row changed."""
     result = cast(CursorResult[Any], await session.execute(stmt.execution_options(synchronize_session="fetch")))
     return result.rowcount == 1
+
+
+def _command_record(row: Command) -> CommandRecord:
+    return CommandRecord(
+        id=row.id,
+        device_id=row.device_id,
+        child_id=row.child_id,
+        kind=row.kind,
+        args=dict(row.args),
+        created_by=row.created_by,
+        actor_display_enc=row.actor_display_enc,
+        created_at=row.created_at,
+        not_after=row.not_after,
+        status=row.status,
+        result=row.result,
+        code=row.code,
+        acked_at=row.acked_at,
+    )
+
+
+class SqlCommandRepo:
+    """Urgent commands (T-044). Every query carries the device id, so no row of another device is reachable."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._s = session
+
+    async def add(self, device: DeviceRecord, command: NewCommand) -> None:
+        self._s.add(
+            Command(
+                id=command.id,
+                device_id=device.id,
+                child_id=command.child_id,
+                kind=command.kind,
+                args=command.args,
+                created_by=command.created_by,
+                actor_display_enc=command.actor_display_enc,
+                created_at=command.created_at,
+                not_after=command.not_after,
+            )
+        )
+        await self._s.flush()
+
+    async def pending_for_device(self, device_id: uuid.UUID, now: datetime, limit: int) -> list[CommandRecord]:
+        stmt = (
+            select(Command)
+            .where(Command.device_id == device_id, Command.status == "pending", Command.not_after > now)
+            .order_by(Command.created_at, Command.id)
+            .limit(limit)
+        )
+        return [_command_record(row) for row in (await self._s.execute(stmt)).scalars()]
+
+    async def ack(self, cmd_id: uuid.UUID, device_id: uuid.UUID, result: str, code: str, now: datetime) -> bool:
+        stmt = (
+            update(Command)
+            .where(Command.id == cmd_id, Command.device_id == device_id, Command.status != "acked")
+            .values(status="acked", result=result, code=code, acked_at=now)
+        )
+        return await _changed_one(self._s, stmt)
+
+    async def get_owned(self, cmd_id: uuid.UUID, device: DeviceRecord) -> CommandRecord:
+        stmt = select(Command).where(Command.id == cmd_id, Command.device_id == device.id)
+        row = (await self._s.execute(stmt)).scalar_one_or_none()
+        if row is None:
+            raise NotFound
+        return _command_record(row)
 
 
 def _system_only(actor: Actor) -> None:

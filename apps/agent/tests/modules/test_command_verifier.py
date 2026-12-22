@@ -25,6 +25,8 @@ SK = Ed25519PrivateKey.generate()
 KID = "srv-test"
 DEVICE = "0192f0c4-7a1e-4c3b-9a55-1f2e3d4c5b6a"
 OTHER_DEVICE = "0192f0c4-7a1e-4c3b-9a55-000000000000"
+CHILD = "0192f0c4-7a1e-4c3b-9a55-0000000000c1"
+OTHER_CHILD = "0192f0c4-7a1e-4c3b-9a55-0000000000c2"
 CMD = "0192f0d1-0000-4000-8000-000000000001"
 KINDS = frozenset({"lock", "unlock", "add_minutes", "refresh_policy", "purge"})
 
@@ -44,6 +46,7 @@ class Rig:
             trusted_time=self.trusted,
             seen=self.seen,
             knows_kind=KINDS.__contains__,
+            child_id=CHILD,
         )
 
     def now(self) -> datetime:
@@ -53,6 +56,7 @@ class Rig:
         base: dict[str, Any] = {
             "cmd_id": CMD,
             "device_id": DEVICE,
+            "child_id": CHILD,
             "kind": "lock",
             "args": {},
             "issued_at": self.now().isoformat(),
@@ -164,6 +168,25 @@ def test_f4_2_args_refused_for_kinds_without_args(rig: Rig, kind: str) -> None:
 
 def test_f4_2_command_wrong_device_ignored(rig: Rig) -> None:
     assert rig.check(rig.body(device_id=OTHER_DEVICE)) == CommandRejected("wrong_device")
+
+
+def test_f4_2_command_wrong_child_reported(rig: Rig) -> None:
+    assert rig.check(rig.body(child_id=OTHER_CHILD)) == CommandRejected("wrong_child", cmd_id=CMD, report=True)
+
+
+def test_f4_2_command_own_child_accepted_and_device_wide_may_omit_it(rig: Rig) -> None:
+    assert isinstance(rig.check(rig.body(child_id=CHILD, actor_display="Mẹ")), CommandAccepted)
+    no_child = rig.body(cmd_id="0192f0d1-0000-4000-8000-000000000002", kind="refresh_policy")
+    del no_child["child_id"]
+    assert isinstance(rig.check(no_child), CommandAccepted)
+
+
+@pytest.mark.parametrize("kind", ["lock", "unlock", "add_minutes"])
+def test_f4_2_parent_command_without_child_is_malformed(rig: Rig, kind: str) -> None:
+    """T-084: a parent's command names its child (review #123, item 5)."""
+    body = rig.body(kind=kind, args={"minutes": 5} if kind == "add_minutes" else {})
+    del body["child_id"]
+    assert rig.check(body) == CommandRejected("malformed")
 
 
 def test_f4_2_command_refused_before_server_time_is_known(tmp_path: Path) -> None:
