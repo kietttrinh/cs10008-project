@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING
 import pytest
 from argon2 import PasswordHasher
 from ogk_server.application.email_links import new_token
-from ogk_server.application.mail_jobs import MailJobQueue
+from ogk_server.application.mail_jobs import MailOutbox
 from ogk_server.application.mail_messages import MailTexts
 from ogk_server.application.password_reset import RESET_TTL, ConfirmPasswordReset, ResetLinkInvalid
 from ogk_server.application.password_rules import PasswordRuleError
@@ -30,8 +30,6 @@ from ogk_server.infra.uow import SqlUnitOfWork
 from sqlalchemy import func, select, update
 
 if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=importlib
-    from collections.abc import AsyncIterator
-
     from conftest import Family, HoldWriteLock, Seed
 
 NEW_PW = "a brand new phrase"  # test value, not a secret
@@ -64,12 +62,8 @@ def mailer() -> FakeMailSender:
 
 
 @pytest.fixture
-async def jobs() -> AsyncIterator[MailJobQueue]:
-    """The queue with its worker running, as the app lifespan starts it."""
-    queue = MailJobQueue()
-    worker = asyncio.create_task(queue.run())
-    yield queue
-    worker.cancel()
+def outbox(mailer: FakeMailSender) -> MailOutbox:
+    return MailOutbox(mailer)
 
 
 def _confirm(
@@ -77,17 +71,15 @@ def _confirm(
     clock: FixedClock,
     cipher: AesGcmFieldCipher,
     passwords: SpyHasher,
-    mailer: FakeMailSender,
-    jobs: MailJobQueue,
+    outbox: MailOutbox,
 ) -> ConfirmPasswordReset:
     return ConfirmPasswordReset(
         SqlUnitOfWork(db.sessions, clock),
         SqlUnitOfWork(db.read_sessions, clock, read_only=True),
         cipher,
         passwords,
-        mailer,
+        outbox,
         MailTexts("Asia/Ho_Chi_Minh", "help@org.example"),
-        jobs,
         clock,
     )
 
@@ -98,10 +90,9 @@ def confirm(
     clock: FixedClock,
     field_cipher: AesGcmFieldCipher,
     passwords: SpyHasher,
-    mailer: FakeMailSender,
-    jobs: MailJobQueue,
+    outbox: MailOutbox,
 ) -> ConfirmPasswordReset:
-    return _confirm(db, clock, field_cipher, passwords, mailer, jobs)
+    return _confirm(db, clock, field_cipher, passwords, outbox)
 
 
 @pytest.fixture
@@ -155,7 +146,7 @@ async def test_f5_reset_confirm_replaces_password(
     confirm: ConfirmPasswordReset,
     family: Family,
     clock: FixedClock,
-    jobs: MailJobQueue,
+    outbox: MailOutbox,
     mailer: FakeMailSender,
 ) -> None:
     await _open_session(db, clock, family.parent_id)
@@ -173,7 +164,7 @@ async def test_f5_reset_confirm_replaces_password(
     assert [(a.action, a.actor_role, a.actor_id, a.target, a.ip) for a in audits] == [
         ("parent.password_reset", "parent", family.parent_id, f"parent:{family.parent_id}", IP)
     ]
-    await jobs.drain()
+    await outbox.drain()
     (mail,) = mailer.sent
     assert (mail.purpose, mail.subject) == ("password_changed", "OGK: mật khẩu đã được đổi")
     assert mail.to.endswith("@example.test")
@@ -248,12 +239,11 @@ async def test_reset_confirm_concurrent_claim(
     clock: FixedClock,
     field_cipher: AesGcmFieldCipher,
     passwords: SpyHasher,
-    mailer: FakeMailSender,
-    jobs: MailJobQueue,
+    outbox: MailOutbox,
     family: Family,
 ) -> None:
     token = await _link(db, clock, family.parent_id)
-    first, second = (_confirm(db, clock, field_cipher, passwords, mailer, jobs) for _ in range(2))
+    first, second = (_confirm(db, clock, field_cipher, passwords, outbox) for _ in range(2))
     results = await asyncio.gather(first(token, NEW_PW, IP), second(token, NEW_PW, IP), return_exceptions=True)
     assert sorted(type(r).__name__ for r in results) == ["NoneType", "ResetLinkInvalid"]
     assert await _count(db, AuditLog) == 1

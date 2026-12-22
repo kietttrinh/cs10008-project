@@ -10,12 +10,13 @@ Owner: SV-Server · Task: T-085
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import pytest
 from ogk_server.application.email_links import token_hash
-from ogk_server.application.mail_jobs import MailQuota
+from ogk_server.application.mail_jobs import MailOutbox, MailQuota
 from ogk_server.application.mail_messages import MailTexts
 from ogk_server.application.password_reset import RESET_TTL, RequestPasswordReset
 from ogk_server.application.signup import RequestSignup
@@ -53,25 +54,36 @@ def mailer() -> FakeMailSender:
     return FakeMailSender()
 
 
+class _Drained:
+    """The job, then a wait for the mails it posted to the outbox (sends no longer run inside a job)."""
+
+    def __init__(self, job: Callable[..., Awaitable[None]], outbox: MailOutbox) -> None:
+        self._job, self._outbox = job, outbox
+
+    async def __call__(self, *args: str) -> None:
+        await self._job(*args)
+        await self._outbox.drain()
+
+
 def _job(
     db: Database, clock: FixedClock, hasher: EmailHasher, mailer: FakeMailSender, texts: MailTexts, quota: int = 100
-) -> RequestPasswordReset:
-    return RequestPasswordReset(
+) -> _Drained:
+    outbox = MailOutbox(mailer)
+    job = RequestPasswordReset(
         SqlUnitOfWork(db.sessions, clock),
         SqlUnitOfWork(db.read_sessions, clock, read_only=True),
         hasher,
-        mailer,
+        outbox,
         texts,
         MailQuota("reset", quota),
         clock,
         ORIGIN,
     )
+    return _Drained(job, outbox)
 
 
 @pytest.fixture
-def job(
-    db: Database, clock: FixedClock, hasher: EmailHasher, mailer: FakeMailSender, texts: MailTexts
-) -> RequestPasswordReset:
+def job(db: Database, clock: FixedClock, hasher: EmailHasher, mailer: FakeMailSender, texts: MailTexts) -> _Drained:
     return _job(db, clock, hasher, mailer, texts)
 
 
@@ -90,7 +102,7 @@ async def _rows(db: Database) -> list[PasswordReset]:
 
 
 async def test_f5_reset_request_sends_link(
-    db: Database, job: RequestPasswordReset, mailer: FakeMailSender, clock: FixedClock, seed: Seed, hasher: EmailHasher
+    db: Database, job: _Drained, mailer: FakeMailSender, clock: FixedClock, seed: Seed, hasher: EmailHasher
 ) -> None:
     parent_id = await _account(db, seed, hasher)
     await job("Lan@Example.test")
@@ -110,22 +122,18 @@ async def test_f5_reset_request_sends_link(
     assert mailer.deadlines == [row.expires_at]
 
 
-async def test_f5_reset_request_unknown_email_is_generic(
-    db: Database, job: RequestPasswordReset, mailer: FakeMailSender
-) -> None:
+async def test_f5_reset_request_unknown_email_is_generic(db: Database, job: _Drained, mailer: FakeMailSender) -> None:
     await job(EMAIL)
     assert await _rows(db) == [] and mailer.sent == []
 
 
-async def test_f5_reset_unknown_email_takes_no_write_lock(
-    job: RequestPasswordReset, hold_write_lock: HoldWriteLock
-) -> None:
+async def test_f5_reset_unknown_email_takes_no_write_lock(job: _Drained, hold_write_lock: HoldWriteLock) -> None:
     async with hold_write_lock():
         await asyncio.wait_for(job(EMAIL), timeout=2)  # would wait for the lock if it wrote
 
 
 async def test_f5_reset_request_with_live_link_takes_no_write_lock(
-    db: Database, job: RequestPasswordReset, seed: Seed, hasher: EmailHasher, hold_write_lock: HoldWriteLock
+    db: Database, job: _Drained, seed: Seed, hasher: EmailHasher, hold_write_lock: HoldWriteLock
 ) -> None:
     await _account(db, seed, hasher)
     await job(EMAIL)
@@ -134,7 +142,7 @@ async def test_f5_reset_request_with_live_link_takes_no_write_lock(
 
 
 async def test_reset_attacker_cannot_invalidate_owner_link(
-    db: Database, job: RequestPasswordReset, mailer: FakeMailSender, clock: FixedClock, seed: Seed, hasher: EmailHasher
+    db: Database, job: _Drained, mailer: FakeMailSender, clock: FixedClock, seed: Seed, hasher: EmailHasher
 ) -> None:
     await _account(db, seed, hasher)
     await job(EMAIL)
@@ -149,7 +157,7 @@ async def test_reset_attacker_cannot_invalidate_owner_link(
 
 
 async def test_f5_reset_rate_limited_per_account(
-    db: Database, job: RequestPasswordReset, mailer: FakeMailSender, clock: FixedClock, seed: Seed, hasher: EmailHasher
+    db: Database, job: _Drained, mailer: FakeMailSender, clock: FixedClock, seed: Seed, hasher: EmailHasher
 ) -> None:
     await _account(db, seed, hasher)
     for _ in range(20):
@@ -191,17 +199,19 @@ async def test_mail_quota_per_flow_independent(
     field_cipher: AesGcmFieldCipher,
 ) -> None:
     """Signup rows never count against the reset quota (§3.18 "Why per flow")."""
-    signup = RequestSignup(
+    signup_outbox = MailOutbox(mailer)
+    signup_job = RequestSignup(
         SqlUnitOfWork(db.sessions, clock),
         SqlUnitOfWork(db.read_sessions, clock, read_only=True),
         hasher,
         field_cipher,
-        mailer,
+        signup_outbox,
         texts,
         MailQuota("signup", 1),
         clock,
         ORIGIN,
     )
+    signup = _Drained(signup_job, signup_outbox)
     await signup("new1@example.test", "vi")
     await signup("new2@example.test", "vi")  # signup quota used up
     await _account(db, seed, hasher)
@@ -210,7 +220,7 @@ async def test_mail_quota_per_flow_independent(
 
 
 async def test_f5_reset_request_skips_a_non_parent_role(
-    db: Database, job: RequestPasswordReset, mailer: FakeMailSender, seed: Seed, hasher: EmailHasher
+    db: Database, job: _Drained, mailer: FakeMailSender, seed: Seed, hasher: EmailHasher
 ) -> None:
     """An account login refuses (a stored role other than ``parent``) gets no link either."""
     parent_id = await _account(db, seed, hasher)

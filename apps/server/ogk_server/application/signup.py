@@ -4,7 +4,8 @@
 already answered 202. It first looks everything up **read-only** (an account with this email, a
 live link, 3 mails to this address in 24 hours, the server-wide quota), so requests that cannot get
 a mail never take the SQLite write lock. Then one write transaction repeats the checks, stores the
-row (``SHA-256(token)`` and the encrypted email) and commits; only then is the mail handed over.
+row (``SHA-256(token)`` and the encrypted email) and commits; only then is the mail posted to the
+outbox (the job does not wait for SMTP, sec-review L1).
 No "you already have an account" mail is ever sent.
 
 ``ConfirmSignup`` (``POST /auth/register/confirm``): token shape → read-only lookup → display name
@@ -27,7 +28,7 @@ from ogk_core.protocol.display_name import validate_display_name
 from ogk_server.application.email_links import build_link, new_token, token_hash, well_formed_token
 from ogk_server.application.emails import normalise_email
 from ogk_server.application.login import SESSION_TTL, LoggedIn
-from ogk_server.application.mail_jobs import MailQuota
+from ogk_server.application.mail_jobs import MailOutbox, MailQuota
 from ogk_server.application.mail_messages import MailTexts
 from ogk_server.application.password_rules import check_new_password
 from ogk_server.application.ports import (
@@ -36,7 +37,6 @@ from ogk_server.application.ports import (
     EmailTaken,
     EncryptedColumn,
     FieldCipher,
-    MailSender,
     NewParent,
     PasswordHasher,
     SessionIds,
@@ -59,7 +59,7 @@ class RequestSignup:
         reader: UnitOfWork,
         emails: EmailLookup,
         cipher: FieldCipher,
-        mailer: MailSender,
+        outbox: MailOutbox,
         texts: MailTexts,
         quota: MailQuota,
         clock: Clock,
@@ -67,7 +67,7 @@ class RequestSignup:
     ) -> None:
         self._uow, self._reader = uow, reader
         self._emails, self._cipher = emails, cipher
-        self._mailer, self._texts, self._quota = mailer, texts, quota
+        self._outbox, self._texts, self._quota = outbox, texts, quota
         self._clock = clock
         self._origin = public_origin
 
@@ -82,7 +82,7 @@ class RequestSignup:
             return
         link = build_link(self._origin, SIGNUP_PATH, token)
         minutes = int(SIGNUP_TTL.total_seconds() // 60)
-        await self._mailer.send(self._texts.signup(email, locale, link, minutes=minutes), not_after=expires_at)
+        self._outbox.post(self._texts.signup(email, locale, link, minutes=minutes), expires_at)  # no SMTP wait (L1)
 
     async def _may_send(self, email_hash: str) -> bool:
         """Read-only: no account, no live link, under both limits. Reports an exhausted quota once."""

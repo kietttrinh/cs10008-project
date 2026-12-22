@@ -61,7 +61,7 @@ def _request_reset(request: Request) -> RequestPasswordReset:
         SqlUnitOfWork(s.db.sessions, s.clock),
         SqlUnitOfWork(s.db.read_sessions, s.clock, read_only=True),
         s.email_hasher,
-        s.mailer,
+        s.mail_outbox,
         s.mail_texts,
         s.reset_quota,
         s.clock,
@@ -89,9 +89,8 @@ async def confirm_reset(body: ResetConfirmIn, request: Request) -> JSONResponse:
         SqlUnitOfWork(s.db.read_sessions, s.clock, read_only=True),
         s.field_cipher,
         s.passwords,
-        s.mailer,
+        s.mail_outbox,
         s.mail_texts,
-        s.mail_jobs,
         s.clock,
     )
     await use_case(body.token, body.new_password, await client_ip(request))

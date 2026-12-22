@@ -19,6 +19,7 @@ import pytest
 from argon2 import PasswordHasher
 from jinja2 import ChoiceLoader, DictLoader
 from ogk_server.api.problems import PROBLEM_JSON
+from ogk_server.application.mail_jobs import MailOutbox
 from ogk_server.application.ports import EncryptedColumn
 from ogk_server.auth.passwords import PasswordService
 from ogk_server.auth.presession import LOGIN, RESET_CONFIRM, RESET_REQUEST, SIGNUP_REQUEST
@@ -73,6 +74,7 @@ def settings(settings: Settings, mail_settings: dict[str, Any]) -> Settings:
 def mailer(app: FastAPI) -> FakeMailSender:
     fake = FakeMailSender()
     app.state.mailer = fake
+    app.state.mail_outbox = MailOutbox(fake)
     app.state.passwords = PasswordService(CHEAP)
     return fake
 
@@ -94,6 +96,12 @@ async def account(app: FastAPI, db: Database) -> uuid.UUID:
     return pid
 
 
+async def _drain(app: FastAPI) -> None:
+    """Run the queued jobs, then wait for the mails they posted."""
+    await app.state.mail_jobs.drain()
+    await app.state.mail_outbox.drain()
+
+
 def _form(app: FastAPI, clock: FixedClock, purpose: str, *, wait: float = 2) -> dict[str, str]:
     cookie, token = app.state.presession.issue(purpose)
     clock.advance(timedelta(seconds=wait))
@@ -111,7 +119,7 @@ async def _confirm(call: Call, app: FastAPI, clock: FixedClock, body: dict[str, 
 
 async def _link_token(call: Call, app: FastAPI, clock: FixedClock, mailer: FakeMailSender) -> str:
     assert (await _request(call, app, clock, {"email": EMAIL})).status_code == 202
-    await app.state.mail_jobs.drain()
+    await _drain(app)
     match = LINK.search(mailer.sent[-1].body)
     assert match, mailer.sent[-1].body
     return match.group(1)
@@ -144,7 +152,7 @@ async def test_f5_reset_request_sends_link(
     assert (response.status_code, response.json()) == (202, {"status": "reset_requested"})
     assert response.headers["cache-control"] == "no-store"
     assert await _reset_rows(db) == 0 and mailer.sent == []  # the handler only queued
-    await app.state.mail_jobs.drain()
+    await _drain(app)
     (mail,) = mailer.sent
     assert (mail.to, mail.purpose, mail.subject) == (EMAIL, "reset", "OGK: reset your password")
     assert LINK.search(mail.body)
@@ -156,7 +164,7 @@ async def test_f5_reset_request_unknown_email_is_generic(
 ) -> None:
     response = await _request(call, app, clock, {"email": "nobody@ogk.example"})
     assert (response.status_code, response.json()) == (202, {"status": "reset_requested"})
-    await app.state.mail_jobs.drain()
+    await _drain(app)
     assert mailer.sent == [] and await _reset_rows(db) == 0
 
 
@@ -165,7 +173,7 @@ async def test_f5_reset_link_ignores_host_header(
 ) -> None:
     forged = {"Host": "evil.invalid", "X-Forwarded-Host": "evil.invalid", "X-Forwarded-Proto": "http"}
     assert (await _request(call, app, clock, {"email": EMAIL}, extra=forged)).status_code == 202
-    await app.state.mail_jobs.drain()
+    await _drain(app)
     assert LINK.search(mailer.sent[0].body)
     assert "evil.invalid" not in mailer.sent[0].body
 
@@ -183,7 +191,7 @@ async def test_f5_mail_forms_honeypot_and_time_trap(
     headers = _form(app, clock, RESET_REQUEST, wait=wait)
     response = await _request(call, app, clock, {"email": EMAIL, **extra}, headers=headers)
     assert (response.status_code, response.json()) == (202, {"status": "reset_requested"})
-    await app.state.mail_jobs.drain()
+    await _drain(app)
     assert mailer.sent == []
 
 
@@ -236,7 +244,7 @@ async def test_f5_reset_confirm_replaces_password(
     async with db.sessions() as session:
         audit = (await session.scalars(select(AuditLog))).one()
     assert (audit.action, audit.ip, audit.target) == ("parent.password_reset", PARENT_IP, f"parent:{account}")
-    await app.state.mail_jobs.drain()
+    await _drain(app)
     assert [m.purpose for m in mailer.sent] == ["reset", "password_changed"]
     assert (await _login(call, app, clock, OLD_PW)).status_code == 401
     assert (await _login(call, app, clock, NEW_PW)).status_code == 200
@@ -296,7 +304,7 @@ async def test_f5_reset_logs_no_secrets(
     with capture_logs() as logs:
         token = await _link_token(call, app, clock, mailer)
         await _confirm(call, app, clock, {"token": token, "new_password": NEW_PW})
-        await app.state.mail_jobs.drain()
+        await _drain(app)
     text = repr(logs)
     assert "parent_password_reset" in text
     for secret in (EMAIL, token, NEW_PW, "reset-password#", PARENT_IP):

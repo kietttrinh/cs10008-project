@@ -19,6 +19,7 @@ import pytest
 from argon2 import PasswordHasher
 from jinja2 import ChoiceLoader, DictLoader
 from ogk_server.api.problems import PROBLEM_JSON
+from ogk_server.application.mail_jobs import MailOutbox
 from ogk_server.application.ports import EncryptedColumn
 from ogk_server.auth.passwords import PasswordService
 from ogk_server.auth.presession import LOGIN, RESET_CONFIRM, SIGNUP_CONFIRM, SIGNUP_REQUEST
@@ -70,8 +71,15 @@ def settings(settings: Settings, mail_settings: dict[str, Any]) -> Settings:
 def mailer(app: FastAPI) -> FakeMailSender:
     fake = FakeMailSender()
     app.state.mailer = fake
+    app.state.mail_outbox = MailOutbox(fake)
     app.state.passwords = PasswordService(CHEAP)
     return fake
+
+
+async def _drain(app: FastAPI) -> None:
+    """Run the queued jobs, then wait for the mails they posted."""
+    await app.state.mail_jobs.drain()
+    await app.state.mail_outbox.drain()
 
 
 def _form(app: FastAPI, clock: FixedClock, purpose: str, *, wait: float = 2) -> dict[str, str]:
@@ -89,7 +97,7 @@ async def _register(call: Call, app: FastAPI, clock: FixedClock, body: dict[str,
 async def _link_token(call: Call, app: FastAPI, clock: FixedClock, mailer: FakeMailSender) -> str:
     response = await _register(call, app, clock, {"email": EMAIL, "locale": "vi"})
     assert response.status_code == 202, response.text
-    await app.state.mail_jobs.drain()
+    await _drain(app)
     match = LINK.search(mailer.sent[-1].body)
     assert match, mailer.sent[-1].body
     return match.group(1)
@@ -123,7 +131,7 @@ async def test_f5_register_answers_202_and_queues_one_link_mail(
     assert response.headers["cache-control"] == "no-store"
     assert mailer.sent == []  # the handler only queues
     assert await _count(db, SignupRequest) == 0
-    await app.state.mail_jobs.drain()
+    await _drain(app)
     assert [m.to for m in mailer.sent] == [EMAIL]
     assert mailer.sent[0].purpose == "signup"
     assert LINK.search(mailer.sent[0].body)
@@ -146,7 +154,7 @@ async def test_f5_register_existing_email_gets_the_same_202_and_no_mail(
         )
     response = await _register(call, app, clock, {"email": EMAIL})
     assert (response.status_code, response.json()) == (202, {"status": "signup_requested"})
-    await app.state.mail_jobs.drain()
+    await _drain(app)
     assert mailer.sent == []
 
 
@@ -157,7 +165,7 @@ async def test_f5_register_traps_answer_202_and_queue_nothing(
     headers = _form(app, clock, SIGNUP_REQUEST, wait=wait)
     response = await _register(call, app, clock, {"email": EMAIL, **extra}, headers=headers)
     assert (response.status_code, response.json()) == (202, {"status": "signup_requested"})
-    await app.state.mail_jobs.drain()
+    await _drain(app)
     assert mailer.sent == []
 
 
@@ -204,7 +212,7 @@ async def test_f5_register_csrf_matrix_is_403(
         del headers["Cookie"]
     response = await _register(call, app, clock, {"email": EMAIL}, headers=headers)
     _assert_problem(response, 403, "csrf_failed")
-    await app.state.mail_jobs.drain()
+    await _drain(app)
     assert mailer.sent == []
 
 
@@ -213,7 +221,7 @@ async def test_f5_register_logs_carry_no_email(
 ) -> None:
     with capture_logs() as logs:
         await _register(call, app, clock, {"email": EMAIL})
-        await app.state.mail_jobs.drain()
+        await _drain(app)
     assert "lan" not in repr(logs)
     assert mailer.sent
 

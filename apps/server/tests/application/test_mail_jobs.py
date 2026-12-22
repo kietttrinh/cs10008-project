@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from datetime import UTC, datetime
 
 import pytest
 from ogk_server.application.email_links import build_link, new_token, token_hash, well_formed_token
-from ogk_server.application.mail_jobs import QUEUE_MAX, MailJobQueue, MailQuota
+from ogk_server.application.mail_jobs import OUTBOX_MAX, QUEUE_MAX, MailJobQueue, MailOutbox, MailQuota
+from ogk_server.application.ports import OutgoingMail
 from structlog.testing import capture_logs
 
 # --- tokens and links ------------------------------------------------------------------------
@@ -114,3 +116,101 @@ def test_mail_quota_per_flow_independent() -> None:
     signup, reset = MailQuota("signup", limit=50), MailQuota("reset", limit=100)
     assert signup.check(50)[0] is False
     assert reset.check(50)[0] is True
+
+
+# --- outbox (sec-review L1) ------------------------------------------------------------------
+
+
+class SlowSender:
+    """A ``MailSender`` that holds each mail until ``release`` is set."""
+
+    def __init__(self) -> None:
+        self.release = asyncio.Event()
+        self.sent: list[OutgoingMail] = []
+        self.deadlines: list[datetime | None] = []
+
+    async def send(self, mail: OutgoingMail, not_after: datetime | None) -> bool:
+        await self.release.wait()
+        self.sent.append(mail)
+        self.deadlines.append(not_after)
+        return True
+
+
+def _mail(to: str = "lan@ogk.example") -> OutgoingMail:
+    return OutgoingMail(to=to, subject="s", body="b", purpose="signup")
+
+
+async def test_mail_job_queue_not_blocked_by_send() -> None:
+    """Sec-review L1: a job that sends a mail must not delay the next job, or delivery timing would
+    tell an observer which email has an account."""
+    sender = SlowSender()
+    outbox = MailOutbox(sender)
+    queue = MailJobQueue()
+    worker = asyncio.create_task(queue.run())
+    order: list[str] = []
+
+    async def sends_mail() -> None:
+        order.append("first")
+        outbox.post(_mail(), None)
+
+    async def sends_nothing() -> None:
+        order.append("second")
+
+    queue.submit(sends_mail)
+    queue.submit(sends_nothing)
+    await asyncio.wait_for(queue.drain(), timeout=1)  # the slow mail is still pending
+    assert order == ["first", "second"] and sender.sent == []
+    sender.release.set()
+    await outbox.drain()
+    assert [m.to for m in sender.sent] == ["lan@ogk.example"]
+    worker.cancel()
+
+
+async def test_mail_outbox_sends_in_parallel_with_their_deadlines() -> None:
+    sender = SlowSender()
+    outbox = MailOutbox(sender)
+    deadline = datetime(2026, 12, 22, 10, 0, tzinfo=UTC)
+    assert outbox.post(_mail("a@ogk.example"), deadline) and outbox.post(_mail("b@ogk.example"), None)
+    await asyncio.sleep(0)
+    sender.release.set()
+    await outbox.drain()
+    assert sorted(m.to for m in sender.sent) == ["a@ogk.example", "b@ogk.example"]
+    assert sorted(sender.deadlines, key=str) == sorted([deadline, None], key=str)
+
+
+async def test_mail_outbox_full_drops_the_mail() -> None:
+    assert OUTBOX_MAX == 100
+    sender = SlowSender()
+    outbox = MailOutbox(sender, limit=2)
+    with capture_logs() as logs:
+        assert outbox.post(_mail(), None) and outbox.post(_mail(), None)
+        assert outbox.post(_mail(), None) is False
+    assert [e["event"] for e in logs] == ["mail_outbox_full"]
+    assert "lan@" not in repr(logs)
+    sender.release.set()
+    await outbox.drain()
+    assert len(sender.sent) == 2
+
+
+async def test_mail_outbox_a_raising_sender_is_logged_by_class_only() -> None:
+    class Broken:
+        async def send(self, mail: OutgoingMail, not_after: datetime | None) -> bool:
+            raise RuntimeError("lan@ogk.example refused")
+
+    outbox = MailOutbox(Broken())
+    with capture_logs() as logs:
+        outbox.post(_mail(), None)
+        await outbox.drain()
+    assert [(e["event"], e.get("error_class")) for e in logs] == [("mail_send_failed", "RuntimeError")]
+    assert "lan@" not in repr(logs)
+
+
+async def test_mail_outbox_close_cancels_pending_sends() -> None:
+    sender = SlowSender()
+    outbox = MailOutbox(sender)
+    outbox.post(_mail(), None)
+    await asyncio.sleep(0)
+    await outbox.close()
+    sender.release.set()
+    await asyncio.sleep(0)
+    assert sender.sent == []

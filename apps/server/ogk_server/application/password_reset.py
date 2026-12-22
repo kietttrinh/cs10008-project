@@ -6,7 +6,8 @@ account with this email that login accepts, a live link, 20 links for this accou
 server-wide quota), so an unknown email never takes the SQLite write lock. Then one write
 transaction repeats the checks and stores ``SHA-256(token)``; only then is the mail handed over, to
 the normalised address that was typed (same HMAC as the stored one, so ``email_enc`` is not
-decrypted), in the parent's locale. A live link is never replaced: anyone may know the email.
+decrypted), in the parent's locale, through the outbox (no SMTP wait in the job, sec-review L1).
+A live link is never replaced: anyone may know the email.
 
 ``ConfirmPasswordReset`` (``POST /auth/password-reset/confirm``): token shape → read-only lookup of
 the link and its account → password rules against that account's email and display name →
@@ -14,7 +15,7 @@ Argon2id (worker thread, shared limiter) → one write transaction that claims t
 ``pw_hash``, clears the password lockout, deletes every session of the parent (a login in flight
 then fails its compare-and-set) and the unused pairing codes of its children, and appends the audit
 row with the IP. TOTP and device tokens are left alone (§3.14). The "password changed" notice (no
-link) is queued, so a slow SMTP server never holds the response. The parent is not logged in.
+link) goes to the outbox, so a slow SMTP server never holds the response. The parent is not logged in.
 
 Owner: SV-Server · Task: T-085
 """
@@ -28,7 +29,7 @@ from ogk_core.domain.clock import Clock
 
 from ogk_server.application.email_links import build_link, new_token, token_hash, well_formed_token
 from ogk_server.application.emails import normalise_email
-from ogk_server.application.mail_jobs import MailJobQueue, MailQuota
+from ogk_server.application.mail_jobs import MailOutbox, MailQuota
 from ogk_server.application.mail_messages import MailTexts
 from ogk_server.application.password_rules import check_new_password
 from ogk_server.application.ports import (
@@ -36,9 +37,7 @@ from ogk_server.application.ports import (
     EmailLookup,
     EncryptedColumn,
     FieldCipher,
-    MailSender,
     NotFound,
-    OutgoingMail,
     ParentRecord,
     PasswordHasher,
     UnitOfWork,
@@ -59,7 +58,7 @@ class RequestPasswordReset:
         uow: UnitOfWork,
         reader: UnitOfWork,
         emails: EmailLookup,
-        mailer: MailSender,
+        outbox: MailOutbox,
         texts: MailTexts,
         quota: MailQuota,
         clock: Clock,
@@ -67,7 +66,7 @@ class RequestPasswordReset:
     ) -> None:
         self._uow, self._reader = uow, reader
         self._emails = emails
-        self._mailer, self._texts, self._quota = mailer, texts, quota
+        self._outbox, self._texts, self._quota = outbox, texts, quota
         self._clock = clock
         self._origin = public_origin
 
@@ -82,7 +81,9 @@ class RequestPasswordReset:
             return
         link = build_link(self._origin, RESET_PATH, token)
         minutes = int(RESET_TTL.total_seconds() // 60)
-        await self._mailer.send(self._texts.reset(email, parent.locale, link, minutes=minutes), not_after=expires_at)
+        self._outbox.post(
+            self._texts.reset(email, parent.locale, link, minutes=minutes), expires_at
+        )  # no SMTP wait (L1)
 
     async def _may_send(self, email_hash: str) -> ParentRecord | None:
         """Read-only: the account, if it may get a link now. Reports an exhausted quota once."""
@@ -136,14 +137,13 @@ class ConfirmPasswordReset:
         reader: UnitOfWork,
         cipher: FieldCipher,
         passwords: PasswordHasher,
-        mailer: MailSender,
+        outbox: MailOutbox,
         texts: MailTexts,
-        jobs: MailJobQueue,
         clock: Clock,
     ) -> None:
         self._uow, self._reader = uow, reader
         self._cipher, self._passwords = cipher, passwords
-        self._mailer, self._texts, self._jobs = mailer, texts, jobs
+        self._outbox, self._texts = outbox, texts
         self._clock = clock
 
     async def __call__(self, token: str, new_password: str, ip: str | None) -> None:
@@ -156,7 +156,7 @@ class ConfirmPasswordReset:
         pw_hash = await self._passwords.hash(new_password)  # before the write lock (§3.14 step 8)
         changed_at = await self._replace(digest, parent.id, pw_hash, ip)
         mail = self._texts.password_changed(email, parent.locale, changed_at)
-        self._jobs.submit(lambda: self._send(mail))
+        self._outbox.post(mail, None)
 
     async def _lookup(self, digest: str) -> tuple[ParentRecord, str]:
         """Read-only: the live link's account and its email, or ``ResetLinkInvalid``."""
@@ -185,6 +185,3 @@ class ConfirmPasswordReset:
             await u.audit.append(Actor.parent(parent_id), ip, "parent.password_reset", f"parent:{parent_id}")
             await u.commit()
         return now
-
-    async def _send(self, mail: OutgoingMail) -> None:
-        await self._mailer.send(mail, not_after=None)

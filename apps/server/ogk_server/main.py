@@ -39,7 +39,7 @@ from ogk_server.api.v1.signup import request_router as signup_request_router
 from ogk_server.api.v1.ws import router as ws_router
 from ogk_server.application.command_envelope import CommandSigner
 from ogk_server.application.login import new_unknown_account_throttle
-from ogk_server.application.mail_jobs import MailJobQueue, MailQuota
+from ogk_server.application.mail_jobs import MailJobQueue, MailOutbox, MailQuota
 from ogk_server.application.mail_messages import MailTexts
 from ogk_server.application.mail_rows import SweepMailRows
 from ogk_server.application.presets import PresetCatalog
@@ -169,6 +169,8 @@ def _lifespan(settings: Settings | None, clock: Clock | None) -> Lifespan:
             for worker in workers:
                 worker.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
+            if getattr(app.state, "mail_outbox", None) is not None:
+                await app.state.mail_outbox.close()
             await _stop_sockets(app)
             if getattr(app.state, "db", None) is not None:
                 await app.state.db.dispose()
@@ -225,6 +227,7 @@ def _wire_mail(state: State, settings: Settings, clock: Clock) -> None:
     if settings.registration == "open" and not settings.mail_enabled:
         log.warning("registration_closed_no_smtp")  # the email cannot be proven without mail (§3.4)
     state.mailer = _smtp_sender(settings, clock)
+    state.mail_outbox = None if state.mailer is None else MailOutbox(state.mailer)  # jobs never wait for SMTP
     state.mail_texts = MailTexts(settings.mail_timezone, settings.operator_contact or "")
     state.mail_jobs = MailJobQueue()
     state.signup_quota = MailQuota("signup", settings.mail_quota_signup_day)

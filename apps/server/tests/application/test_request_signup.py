@@ -6,12 +6,13 @@ Owner: SV-Server · Task: T-085
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import pytest
 from ogk_server.application.email_links import token_hash
-from ogk_server.application.mail_jobs import MailQuota
+from ogk_server.application.mail_jobs import MailOutbox, MailQuota
 from ogk_server.application.mail_messages import MailTexts
 from ogk_server.application.ports import EncryptedColumn
 from ogk_server.application.signup import SIGNUP_TTL, RequestSignup
@@ -47,6 +48,17 @@ def mailer() -> FakeMailSender:
     return FakeMailSender()
 
 
+class _Drained:
+    """The job, then a wait for the mails it posted to the outbox (sends no longer run inside a job)."""
+
+    def __init__(self, job: Callable[..., Awaitable[None]], outbox: MailOutbox) -> None:
+        self._job, self._outbox = job, outbox
+
+    async def __call__(self, *args: str) -> None:
+        await self._job(*args)
+        await self._outbox.drain()
+
+
 def _job(
     db: Database,
     clock: FixedClock,
@@ -55,18 +67,20 @@ def _job(
     mailer: FakeMailSender,
     texts: MailTexts,
     quota: int = 50,
-) -> RequestSignup:
-    return RequestSignup(
+) -> _Drained:
+    outbox = MailOutbox(mailer)
+    job = RequestSignup(
         SqlUnitOfWork(db.sessions, clock),
         SqlUnitOfWork(db.read_sessions, clock, read_only=True),
         hasher,
         cipher,
-        mailer,
+        outbox,
         texts,
         MailQuota("signup", quota),
         clock,
         ORIGIN,
     )
+    return _Drained(job, outbox)
 
 
 @pytest.fixture
@@ -77,7 +91,7 @@ def job(
     field_cipher: AesGcmFieldCipher,
     mailer: FakeMailSender,
     texts: MailTexts,
-) -> RequestSignup:
+) -> _Drained:
     return _job(db, clock, hasher, field_cipher, mailer, texts)
 
 
@@ -88,7 +102,7 @@ async def _rows(db: Database) -> list[SignupRequest]:
 
 async def test_f5_signup_request_sends_link(
     db: Database,
-    job: RequestSignup,
+    job: _Drained,
     mailer: FakeMailSender,
     clock: FixedClock,
     hasher: EmailHasher,
@@ -115,7 +129,7 @@ async def test_f5_signup_request_sends_link(
 
 
 async def test_f5_signup_request_existing_email_is_silent(
-    db: Database, job: RequestSignup, mailer: FakeMailSender, seed: Seed, hasher: EmailHasher
+    db: Database, job: _Drained, mailer: FakeMailSender, seed: Seed, hasher: EmailHasher
 ) -> None:
     family = await seed()
     async with db.sessions() as s, s.begin():
@@ -125,7 +139,7 @@ async def test_f5_signup_request_existing_email_is_silent(
 
 
 async def test_f5_signup_request_for_existing_email_takes_no_write_lock(
-    db: Database, job: RequestSignup, seed: Seed, hasher: EmailHasher, hold_write_lock: HoldWriteLock
+    db: Database, job: _Drained, seed: Seed, hasher: EmailHasher, hold_write_lock: HoldWriteLock
 ) -> None:
     family = await seed()
     async with db.sessions() as s, s.begin():
@@ -135,7 +149,7 @@ async def test_f5_signup_request_for_existing_email_takes_no_write_lock(
 
 
 async def test_signup_link_never_replaced(
-    db: Database, job: RequestSignup, mailer: FakeMailSender, clock: FixedClock
+    db: Database, job: _Drained, mailer: FakeMailSender, clock: FixedClock
 ) -> None:
     await job(EMAIL, "vi")
     clock.advance(SIGNUP_TTL - timedelta(seconds=1))
@@ -148,7 +162,7 @@ async def test_signup_link_never_replaced(
 
 
 async def test_f5_signup_mail_limits_per_address(
-    db: Database, job: RequestSignup, mailer: FakeMailSender, clock: FixedClock
+    db: Database, job: _Drained, mailer: FakeMailSender, clock: FixedClock
 ) -> None:
     for _ in range(3):
         await job(EMAIL, "vi")

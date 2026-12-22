@@ -6,6 +6,12 @@ time (the database work never runs in parallel). The queue holds at most 100 job
 drops the new job (the client still got its 202) and logs ``mail_queue_full``. Jobs are lost on a
 restart: the pages tell the parent to ask again if no mail arrives.
 
+``MailOutbox``: a job never waits for SMTP. It posts its mail here and ends, and each mail is sent
+by its own task (the sender still allows only 2 SMTP sessions at once). Otherwise a job that sends
+a mail would hold the single worker for a TLS session and its retries, and the delivery time of a
+later mail would tell an observer whether an earlier email had an account (sec-review L1). At most
+100 mails wait; more are dropped with ``mail_outbox_full``.
+
 ``MailQuota``: a server-wide daily limit per flow (signup 50, reset 100), counted from the rows of
 the last 24 hours. Reaching it is reported once (WARNING + an audit row written by the caller),
 not again until the count falls below the limit. Logs never carry an address, a token or an IP.
@@ -17,12 +23,14 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 
 import structlog
 
-from ogk_server.application.ports import MailPurpose
+from ogk_server.application.ports import MailPurpose, MailSender, OutgoingMail
 
 QUEUE_MAX = 100
+OUTBOX_MAX = 100
 
 Job = Callable[[], Awaitable[None]]
 log = structlog.get_logger(__name__)
@@ -57,6 +65,46 @@ class MailJobQueue:
     async def drain(self) -> None:
         """Wait until every queued job has run (tests, shutdown)."""
         await self._queue.join()
+
+
+class MailOutbox:
+    """Fire-and-forget mail: one task per mail, at most ``limit`` pending; failures logged by class."""
+
+    def __init__(self, mailer: MailSender, limit: int = OUTBOX_MAX) -> None:
+        self._mailer = mailer
+        self._limit = limit
+        self._tasks: set[asyncio.Task[None]] = set()
+
+    def post(self, mail: OutgoingMail, not_after: datetime | None) -> bool:
+        """Start sending ``mail`` without waiting; False (and one WARNING) when too many are pending."""
+        if len(self._pending()) >= self._limit:
+            log.warning("mail_outbox_full")
+            return False
+        self._tasks.add(asyncio.create_task(self._send(mail, not_after)))
+        return True
+
+    def _pending(self) -> set[asyncio.Task[None]]:
+        """Forget finished sends (pruned here, not by a done-callback) and return the rest."""
+        self._tasks = {task for task in self._tasks if not task.done()}
+        return self._tasks
+
+    async def _send(self, mail: OutgoingMail, not_after: datetime | None) -> None:
+        try:
+            await self._mailer.send(mail, not_after)
+        except Exception as exc:  # the sender logs SMTP failures itself; this is anything else
+            log.error("mail_send_failed", error_class=type(exc).__name__)
+
+    async def drain(self) -> None:
+        """Wait until every pending mail is sent or given up (tests)."""
+        while pending := self._pending():
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    async def close(self) -> None:
+        """Cancel the pending mails (server shutdown); they are lost, as queued jobs are."""
+        pending = self._pending()
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
 
 
 class MailQuota:

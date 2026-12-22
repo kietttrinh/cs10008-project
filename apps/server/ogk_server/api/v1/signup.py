@@ -96,7 +96,7 @@ def _request_signup(request: Request) -> RequestSignup:
         SqlUnitOfWork(s.db.read_sessions, s.clock, read_only=True),
         s.email_hasher,
         s.field_cipher,
-        s.mailer,
+        s.mail_outbox,
         s.mail_texts,
         s.signup_quota,
         s.clock,
