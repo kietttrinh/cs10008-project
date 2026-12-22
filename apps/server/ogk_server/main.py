@@ -73,6 +73,8 @@ COMMAND_BURST = 5  # per device: 5 at once, then one every 30 s (spec T-044 D7)
 COMMAND_REFILL_SEC = 30
 ACK_PER_MINUTE = 30  # per device (spec T-044 D7)
 ACK_BURST = 10
+REQUEST_PER_MINUTE = 6  # per device: a child request (spec T-048 §2.1); the agent itself spaces reports 30 s
+REQUEST_BURST = 6
 WS_CONNECT_PER_MINUTE = 6  # per device (spec T-044 D7): a reconnect storm after a server restart
 WS_CONNECT_BURST = 3
 EVENTS_PER_MINUTE = 10  # 04 §5, spec T-040 Q3: a long outbox (100 batches) drains in about 10 minutes
@@ -201,6 +203,9 @@ def _wire_limiters(state: State, clock: Clock) -> None:
     )
     state.ack_limiter = TokenBucketLimiter(  # per device: 10 at once, then one every 2 s
         capacity=ACK_BURST, period_sec=60 * ACK_BURST / ACK_PER_MINUTE, clock=clock
+    )
+    state.request_limiter = TokenBucketLimiter(  # per device: 6 at once, then one every 10 s
+        capacity=REQUEST_BURST, period_sec=60 * REQUEST_BURST / REQUEST_PER_MINUTE, clock=clock
     )
     state.ws_connect_limiter = TokenBucketLimiter(  # per device: 3 at once, then one every 10 s
         capacity=WS_CONNECT_BURST, period_sec=60 * WS_CONNECT_BURST / WS_CONNECT_PER_MINUTE, clock=clock

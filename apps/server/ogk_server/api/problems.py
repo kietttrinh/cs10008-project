@@ -37,6 +37,7 @@ from ogk_server.application.policy_changes import RuleLimitReached, RuleRejected
 from ogk_server.application.policy_sync import ChildIdRequired, NoPolicy
 from ogk_server.application.ports import FieldDecryptError, NotFound
 from ogk_server.application.publish_policy import PolicyConflict
+from ogk_server.application.requests import RequestRefused
 from ogk_server.application.tokens import InvalidRefresh
 from ogk_server.auth.sessions import CsrfFailed
 
@@ -150,6 +151,12 @@ async def _csrf_failed(_request: Request, _exc: Exception) -> JSONResponse:
     return problem(403, "csrf_failed")
 
 
+async def _request_refused(_request: Request, exc: Exception) -> JSONResponse:
+    if not isinstance(exc, RequestRefused):  # a real check: asserts vanish under -O
+        raise exc
+    return problem(exc.status, exc.code)  # a code only: never the subject of the request (NT2)
+
+
 async def _rate_limited(_request: Request, exc: Exception) -> JSONResponse:
     if not isinstance(exc, RateLimited):  # a real check: asserts vanish under -O
         raise exc
@@ -237,6 +244,7 @@ def install_problem_handlers(app: FastAPI) -> None:
     app.add_exception_handler(RuleRejected, _rule_rejected)
     app.add_exception_handler(RuleLimitReached, _rule_limit)
     app.add_exception_handler(RateLimited, _rate_limited)
+    app.add_exception_handler(RequestRefused, _request_refused)
     app.add_exception_handler(RequestValidationError, _validation)
     app.add_exception_handler(StarletteHTTPException, _http_error)
     app.add_exception_handler(Exception, _unexpected)
