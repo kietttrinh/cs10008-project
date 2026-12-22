@@ -704,9 +704,15 @@ class SqlCommandRepo:
         await self._s.flush()
 
     async def pending_for_device(self, device_id: uuid.UUID, now: datetime, limit: int) -> list[CommandRecord]:
+        """Only for a child still bound to the PC: an unbinding cancels what was queued for it (review #140)."""
+        bound = (
+            select(DeviceProfile.child_id)
+            .where(DeviceProfile.device_id == Command.device_id, DeviceProfile.child_id == Command.child_id)
+            .exists()
+        )
         stmt = (
             select(Command)
-            .where(Command.device_id == device_id, Command.status == "pending", Command.not_after > now)
+            .where(Command.device_id == device_id, Command.status == "pending", Command.not_after > now, bound)
             .order_by(Command.created_at, Command.id)
             .limit(limit)
         )

@@ -1,6 +1,6 @@
 """SqlCommandRepo and SqlDeviceRepo.get_owned: ownership in the query, delivery filters, first ack wins.
 
-Owner: SV-Server · Task: T-044
+Owner: SV-Server · Task: T-044, T-094
 """
 
 from __future__ import annotations
@@ -12,10 +12,12 @@ from typing import TYPE_CHECKING
 import pytest
 from ogk_server.application.ports import Actor, DeviceRecord, NewCommand, NotFound
 from ogk_server.infra.db import Database
+from ogk_server.infra.models import DeviceProfile
 from ogk_server.infra.repositories import SqlCommandRepo, SqlDeviceRepo
+from sqlalchemy import delete
 
 if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=importlib
-    from conftest import Family, Seed
+    from conftest import AddSibling, Family, Seed
 
 NOW = datetime(2026, 12, 19, 10, 0, 0, tzinfo=UTC)
 
@@ -110,6 +112,26 @@ async def test_f4_2_command_repo_pending_filters(db: Database, seed: Seed) -> No
 
 
 # ---- ack --------------------------------------------------------------------------------------
+async def test_f4_1_pending_skips_commands_of_an_unbound_child(
+    db: Database, seed: Seed, add_sibling: AddSibling
+) -> None:
+    """Review #140 item 1: a lock queued for a child before the unbinding is never delivered after it."""
+    family = await seed()
+    sibling = await add_sibling(family)
+    gone, kept = _new(family), _new(family, child_id=sibling)
+    await _add(db, family, gone)
+    await _add(db, family, kept)
+    async with db.sessions() as session, session.begin():
+        await session.execute(
+            delete(DeviceProfile).where(
+                DeviceProfile.device_id == family.device_id, DeviceProfile.child_id == family.child_id
+            )
+        )
+    async with db.sessions() as session:
+        pending = await SqlCommandRepo(session).pending_for_device(family.device_id, NOW, 20)
+    assert [record.id for record in pending] == [kept.id]
+
+
 async def test_f4_2_command_repo_ack_first_wins(db: Database, seed: Seed) -> None:
     family = await seed()
     command = _new(family)

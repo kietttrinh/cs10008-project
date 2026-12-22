@@ -287,6 +287,24 @@ async def test_f4_1_deprovision_listed_first(
     assert response.latest_policy_versions is None  # Minh still bound: a one-map-less PC gets no map
 
 
+async def test_f4_1_unbind_stops_the_childs_queued_commands(db: Database, clock: FixedClock, seed: Seed) -> None:
+    """Review #140 item 1: the heartbeat no longer delivers a lock queued for the child just unbound."""
+    family = await seed()
+    async with SqlUnitOfWork(db.sessions, clock) as uow:
+        device = await uow.devices.get_owned(family.device_id, Actor.parent(family.parent_id))
+        now = clock.wall().replace(microsecond=0)
+        await uow.commands.add(
+            device,
+            NewCommand(
+                uuid.uuid4(), family.child_id, "lock", {}, family.parent_id, None, now, now + timedelta(minutes=5)
+            ),
+        )
+        await uow.commit()
+    await _unbind(db, clock)(Actor.parent(family.parent_id), family.device_id, family.child_id, IP)
+    response = await _record(db, clock)(_device(family), _beat(family))
+    assert [c["body"]["kind"] for c in response.pending_commands] == ["deprovision"]
+
+
 async def test_f4_1_last_unbind_heartbeat_answers_empty_map_and_the_command(
     db: Database, clock: FixedClock, seed: Seed
 ) -> None:
