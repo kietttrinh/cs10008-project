@@ -1,39 +1,305 @@
-"""Dashboard routes. Owner: SV-Server (logic) · Template: SV-UI.
+"""Dashboard routes. Owner: SV-Server (logic) · Template: SV-UI (Task: T-025).
 
-The /web/demo/* routes only use fixtures so SV-UI can build the UI first — delete them once the real use cases
-are done (T-041).
+The /web/demo/* routes only use fixtures so SV-UI can build and test the UI before real use cases
+are wired (T-041 / T-020).
 
-``GET /login`` (T-050) issues the login form's pre-session CSRF token (purpose ``login``), sets the
-``__Host-ogk_pre`` cookie it is bound to and hands the token over in ``LoginVM.csrf_token``. Until
-SV-UI renders ``login.html`` (T-025) it answers the view model as JSON, like the demo routes.
+``GET /login`` (T-050 / T-025) issues the login form's pre-session CSRF token (purpose ``login``),
+sets the ``__Host-ogk_pre`` cookie it is bound to, and renders ``login.html`` with ``LoginVM`` and
+``Cache-Control: no-store``.
 """
 
 from __future__ import annotations
 
+import hmac
+import secrets
 from dataclasses import asdict
+from datetime import datetime
+from pathlib import Path
 
-from fastapi import APIRouter, Request
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, Form, HTTPException, Request
+from fastapi.datastructures import FormData
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.templating import Jinja2Templates
+from ogk_core.domain.schedule import Schedule
+from ogk_core.i18n.translator import Translator
 
 from ogk_server.auth.presession import LOGIN, PreSessionCsrf
-from ogk_server.web.viewmodels import LoginVM, load_child_today
+from ogk_server.web.viewmodels import (
+    ChildSummaryVM,
+    LayoutVM,
+    LoginVM,
+    ScheduleVM,
+    ToastVM,
+    load_child_today,
+    load_schedule,
+)
+
+WEB_DIR = Path(__file__).resolve().parent
+TEMPLATES_DIR = WEB_DIR / "templates"
+STATIC_DIR = (WEB_DIR / "static").resolve()
+templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+
+_CSRF_COOKIE = "ogk_demo_csrf"
+_LOGIN_ERROR_KEYS: dict[str, str] = {
+    "invalid_credentials": "auth.error.invalid_credentials",
+    "csrf_failed": "auth.error.csrf_failed",
+}
+_STATIC_MEDIA_TYPES: dict[str, str] = {
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+}
 
 router = APIRouter(prefix="/web")
 pages = APIRouter()
 
 
-@pages.get("/login")
-async def login_page(request: Request) -> JSONResponse:
-    """The login page's data: a fresh pre-session token and its cookie (never cached)."""
+def _translator(lang: str | None) -> Translator:
+    return Translator(locale="en" if lang == "en" else "vi")
+
+
+def _csrf_token(request: Request) -> tuple[str, bool]:
+    existing = request.cookies.get(_CSRF_COOKIE)
+    if existing and len(existing) >= 16:
+        return existing, False
+    return secrets.token_urlsafe(32), True
+
+
+def _verify_csrf(request: Request, form_token: str = "") -> str:
+    cookie_token = request.cookies.get(_CSRF_COOKIE, "")
+    candidate = request.headers.get("X-CSRF-Token", "") or form_token
+    if not cookie_token or not candidate or not hmac.compare_digest(candidate, cookie_token):
+        raise HTTPException(status_code=403, detail="csrf_invalid")
+    return cookie_token
+
+
+def _parse_locked_until(raw: str | None, tr: Translator) -> str | None:
+    if not raw or len(raw) > 64:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return tr.dt(dt)
+
+
+def _demo_layout(tr: Translator, active_child_id: str) -> LayoutVM:
+    today = load_child_today()
+    child = ChildSummaryVM(id=today.child_id, name=today.name, age_preset="6-11")
+    loc = "en" if tr.locale == "en" else "vi"
+    return LayoutVM(children=[child], active_child_id=active_child_id, locale=loc)
+
+
+def _schedule_matrix(vm: ScheduleVM) -> list[list[bool]]:
+    weekday = Schedule.from_b64(vm.weekday_b64)
+    weekend = Schedule.from_b64(vm.weekend_b64)
+    return [[(weekday if day < 5 else weekend).is_open(day, slot) for slot in range(48)] for day in range(7)]
+
+
+def _parse_budgets(form: FormData, base_budgets: dict[str, int | None]) -> dict[str, int | None]:
+    updated: dict[str, int | None] = {}
+    for cat, default_val in base_budgets.items():
+        key = f"budget_{cat}"
+        if key not in form:
+            updated[cat] = default_val
+            continue
+        raw = str(form.get(key, "")).strip()
+        if not raw:
+            updated[cat] = None
+            continue
+        try:
+            mins = int(raw)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="invalid_budget") from exc
+        if not (0 <= mins <= 1440):
+            raise HTTPException(status_code=422, detail="budget_out_of_range")
+        updated[cat] = mins
+    return updated
+
+
+@pages.get("/login", response_class=HTMLResponse)
+async def login_page(request: Request, lang: str | None = None) -> HTMLResponse:
+    """Render login.html with a fresh pre-session CSRF token and its cookie (never cached)."""
+    chosen_lang = lang or request.cookies.get("ogk_lang") or "vi"
+    tr = _translator(chosen_lang)
     presession: PreSessionCsrf = request.app.state.presession
     cookie, token = presession.issue(LOGIN)
-    # TODO(T-025): TemplateResponse("login.html", {"vm": vm, ...}) with the same cookie and headers
-    response = JSONResponse(asdict(LoginVM(csrf_token=token)), headers={"Cache-Control": "no-store"})
+    vm = LoginVM(csrf_token=token)
+    response = templates.TemplateResponse(
+        request=request,
+        name="login.html",
+        context={
+            "vm": vm,
+            "error_key": None,
+            "t": tr.t,
+            "fmt": tr,
+            "lang": tr.locale,
+            "csrf_token": token,
+            "login_action": "/api/v1/auth/login",
+            "next_url": f"/web/demo/schedule?lang={tr.locale}",
+            "use_api_login": True,
+            "active_nav": "login",
+            "hide_nav": True,
+        },
+        headers={"Cache-Control": "no-store"},
+    )
     response.headers.append("set-cookie", PreSessionCsrf.cookie(cookie))
     return response
 
 
+@router.get("/static/{filename:path}")
+async def web_static(filename: str) -> FileResponse:
+    """Serve self-hosted CSS/JS assets strictly confined to STATIC_DIR."""
+    candidate = (STATIC_DIR / filename).resolve()
+    try:
+        candidate.relative_to(STATIC_DIR)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="not_found") from exc
+    if not candidate.is_file() or candidate.suffix not in _STATIC_MEDIA_TYPES:
+        raise HTTPException(status_code=404, detail="not_found")
+    return FileResponse(candidate, media_type=_STATIC_MEDIA_TYPES[candidate.suffix])
+
+
 @router.get("/demo/child-today")
-async def demo_child_today() -> dict:
+async def demo_child_today() -> JSONResponse:
     # TODO(T-072): return TemplateResponse("child.html", {"vm": vm, "t": tr.t, "fmt": tr, "lang": loc})
-    return asdict(load_child_today())
+    return JSONResponse(asdict(load_child_today()))
+
+
+@router.get("/demo/login", response_class=HTMLResponse)
+async def demo_login(
+    request: Request,
+    lang: str = "vi",
+    error: str | None = None,
+    totp: int = 0,
+    locked_until: str | None = None,
+) -> HTMLResponse:
+    tr = _translator(lang)
+    token, is_new = _csrf_token(request)
+    formatted_lock = _parse_locked_until(locked_until, tr)
+    vm = LoginVM(error_code=error, locked_until=formatted_lock, require_totp=bool(totp), csrf_token=token)
+    error_key = _LOGIN_ERROR_KEYS.get(error, "auth.error.invalid_credentials") if error else None
+    resp = templates.TemplateResponse(
+        request=request,
+        name="login.html",
+        context={
+            "vm": vm,
+            "error_key": error_key,
+            "t": tr.t,
+            "fmt": tr,
+            "lang": tr.locale,
+            "csrf_token": token,
+            "login_action": f"/web/demo/login?lang={tr.locale}",
+            "next_url": f"/web/demo/schedule?lang={tr.locale}",
+            "use_api_login": False,
+            "active_nav": "login",
+            "hide_nav": True,
+        },
+    )
+    if is_new:
+        resp.set_cookie(_CSRF_COOKIE, token, httponly=True, samesite="lax")
+    return resp
+
+
+_DEMO_EMAIL = "parent@ogk.example"
+
+
+@router.post("/demo/login", response_model=None)
+async def demo_login_post(
+    request: Request,
+    lang: str = "vi",
+    email: str = Form(..., max_length=254),
+    password: str = Form(..., max_length=128),
+    csrf_token: str = Form("", max_length=128),
+) -> RedirectResponse | HTMLResponse:
+    token = _verify_csrf(request, csrf_token)
+    tr = _translator(lang)
+    if email.strip().lower() != _DEMO_EMAIL or not password:
+        return templates.TemplateResponse(
+            request=request,
+            name="login.html",
+            status_code=401,
+            context={
+                "vm": LoginVM(error_code="invalid_credentials", csrf_token=token),
+                "error_key": "auth.error.invalid_credentials",
+                "t": tr.t,
+                "fmt": tr,
+                "lang": tr.locale,
+                "csrf_token": token,
+                "login_action": f"/web/demo/login?lang={tr.locale}",
+                "next_url": f"/web/demo/schedule?lang={tr.locale}",
+                "use_api_login": False,
+                "active_nav": "login",
+                "hide_nav": True,
+            },
+        )
+    return RedirectResponse(url=f"/web/demo/schedule?lang={tr.locale}", status_code=303)
+
+
+@router.get("/demo/schedule", response_class=HTMLResponse)
+async def demo_schedule_get(request: Request, lang: str = "vi") -> HTMLResponse:
+    tr = _translator(lang)
+    token, is_new = _csrf_token(request)
+    vm = load_schedule()
+    resp = templates.TemplateResponse(
+        request=request,
+        name="schedule.html",
+        context={
+            "vm": vm,
+            "layout": _demo_layout(tr, vm.child_id),
+            "grid": _schedule_matrix(vm),
+            "t": tr.t,
+            "fmt": tr,
+            "lang": tr.locale,
+            "csrf_token": token,
+            "active_nav": "schedule",
+        },
+    )
+    if is_new:
+        resp.set_cookie(_CSRF_COOKIE, token, httponly=True, samesite="lax")
+    return resp
+
+
+@router.post("/demo/schedule", response_class=HTMLResponse)
+async def demo_schedule_post(
+    request: Request,
+    lang: str = "vi",
+    quota_weekday_min: int = Form(...),
+    quota_weekend_min: int = Form(...),
+    weekday_b64: str = Form(..., max_length=64),
+    weekend_b64: str = Form(..., max_length=64),
+    csrf_token: str = Form("", max_length=128),
+) -> HTMLResponse:
+    token = _verify_csrf(request, csrf_token)
+    if not (0 <= quota_weekday_min <= 1440 and 0 <= quota_weekend_min <= 1440):
+        raise HTTPException(status_code=422, detail="quota_out_of_range")
+    try:
+        Schedule.from_b64(weekday_b64)
+        Schedule.from_b64(weekend_b64)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="invalid_schedule") from exc
+
+    tr, base = _translator(lang), load_schedule()
+    budgets = _parse_budgets(await request.form(), base.category_budgets)
+    vm = ScheduleVM(
+        child_id=base.child_id,
+        weekday_b64=weekday_b64,
+        weekend_b64=weekend_b64,
+        quota_weekday_min=quota_weekday_min,
+        quota_weekend_min=quota_weekend_min,
+        tz=base.tz,
+        policy_version=base.policy_version + 1,
+        category_budgets=budgets,
+    )
+    return templates.TemplateResponse(
+        request=request,
+        name="_schedule_grid.html",
+        context={
+            "vm": vm,
+            "grid": _schedule_matrix(vm),
+            "partial_toast": ToastVM(level="success", message_key="dash.schedule.saved"),
+            "t": tr.t,
+            "fmt": tr,
+            "lang": tr.locale,
+            "csrf_token": token,
+        },
+    )
