@@ -8,6 +8,14 @@ transaction repeats the checks and stores ``SHA-256(token)``; only then is the m
 the normalised address that was typed (same HMAC as the stored one, so ``email_enc`` is not
 decrypted), in the parent's locale. A live link is never replaced: anyone may know the email.
 
+``ConfirmPasswordReset`` (``POST /auth/password-reset/confirm``): token shape → read-only lookup of
+the link and its account → password rules against that account's email and display name →
+Argon2id (worker thread, shared limiter) → one write transaction that claims the token, replaces
+``pw_hash``, clears the password lockout, deletes every session of the parent (a login in flight
+then fails its compare-and-set) and the unused pairing codes of its children, and appends the audit
+row with the IP. TOTP and device tokens are left alone (§3.14). The "password changed" notice (no
+link) is queued, so a slow SMTP server never holds the response. The parent is not logged in.
+
 Owner: SV-Server · Task: T-085
 """
 
@@ -18,11 +26,24 @@ from datetime import datetime, timedelta
 
 from ogk_core.domain.clock import Clock
 
-from ogk_server.application.email_links import build_link, new_token
+from ogk_server.application.email_links import build_link, new_token, token_hash, well_formed_token
 from ogk_server.application.emails import normalise_email
-from ogk_server.application.mail_jobs import MailQuota
+from ogk_server.application.mail_jobs import MailJobQueue, MailQuota
 from ogk_server.application.mail_messages import MailTexts
-from ogk_server.application.ports import Actor, EmailLookup, MailSender, ParentRecord, UnitOfWork
+from ogk_server.application.password_rules import check_new_password
+from ogk_server.application.ports import (
+    Actor,
+    EmailLookup,
+    EncryptedColumn,
+    FieldCipher,
+    MailSender,
+    NotFound,
+    OutgoingMail,
+    ParentRecord,
+    PasswordHasher,
+    UnitOfWork,
+    parent_display_name,
+)
 
 RESET_TTL = timedelta(minutes=5)
 RESET_PATH = "/reset-password"
@@ -100,3 +121,70 @@ async def _account_free(u: UnitOfWork, parent_id: uuid.UUID, now: datetime) -> b
     if await u.password_resets.has_live(parent_id, now):
         return False
     return await u.password_resets.count_for_parent_since(parent_id, now - WINDOW) < MAILS_PER_ACCOUNT_DAY
+
+
+class ResetLinkInvalid(Exception):
+    """400 ``reset_link_invalid``: unknown, used, expired or malformed token, or the account is gone."""
+
+
+class ConfirmPasswordReset:
+    """Replace the password of the account a live reset link belongs to (returns nothing: no login)."""
+
+    def __init__(
+        self,
+        uow: UnitOfWork,
+        reader: UnitOfWork,
+        cipher: FieldCipher,
+        passwords: PasswordHasher,
+        mailer: MailSender,
+        texts: MailTexts,
+        jobs: MailJobQueue,
+        clock: Clock,
+    ) -> None:
+        self._uow, self._reader = uow, reader
+        self._cipher, self._passwords = cipher, passwords
+        self._mailer, self._texts, self._jobs = mailer, texts, jobs
+        self._clock = clock
+
+    async def __call__(self, token: str, new_password: str, ip: str | None) -> None:
+        if not well_formed_token(token):
+            raise ResetLinkInvalid
+        digest = token_hash(token)
+        parent, email = await self._lookup(digest)
+        name = parent_display_name(self._cipher, parent)
+        check_new_password(new_password, email=email, display_name=name)  # PasswordRuleError → 422
+        pw_hash = await self._passwords.hash(new_password)  # before the write lock (§3.14 step 8)
+        changed_at = await self._replace(digest, parent.id, pw_hash, ip)
+        mail = self._texts.password_changed(email, parent.locale, changed_at)
+        self._jobs.submit(lambda: self._send(mail))
+
+    async def _lookup(self, digest: str) -> tuple[ParentRecord, str]:
+        """Read-only: the live link's account and its email, or ``ResetLinkInvalid``."""
+        async with self._reader as r:
+            link = await r.password_resets.find_live(digest, self._clock.wall())
+            if link is None:
+                raise ResetLinkInvalid
+            try:
+                parent = await r.parents.get(Actor.parent(link.parent_id))  # the link stands for the parent
+            except NotFound:
+                raise ResetLinkInvalid from None
+            email_enc = await r.parents.get_email_enc(parent.id)
+        if email_enc is None:
+            raise ResetLinkInvalid
+        return parent, self._cipher.decrypt(EncryptedColumn.PARENT_EMAIL, parent.id, email_enc)
+
+    async def _replace(self, digest: str, parent_id: uuid.UUID, pw_hash: str, ip: str | None) -> datetime:
+        async with self._uow as u:
+            now = self._clock.wall()
+            if not await u.password_resets.claim(digest, now):
+                raise ResetLinkInvalid  # another confirm won, or the link expired meanwhile
+            await u.parents.set_pw_hash(parent_id, pw_hash)
+            await u.parents.reset_failures(parent_id)  # the password lockout only; TOTP's stays (T-099)
+            await u.sessions.delete_all_of(parent_id)
+            await u.enroll_codes.delete_unused_for_parent(parent_id)
+            await u.audit.append(Actor.parent(parent_id), ip, "parent.password_reset", f"parent:{parent_id}")
+            await u.commit()
+        return now
+
+    async def _send(self, mail: OutgoingMail) -> None:
+        await self._mailer.send(mail, not_after=None)
