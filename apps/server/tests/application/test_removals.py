@@ -1,0 +1,192 @@
+"""Unbinding a child and delivering its signed ``deprovision`` (T-094, T-084 §3.10, decisions D2/D3).
+
+Owner: SV-Server · Task: T-094
+"""
+
+from __future__ import annotations
+
+import base64
+import uuid
+from datetime import timedelta
+from typing import TYPE_CHECKING
+
+import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from ogk_core.crypto.signing import sign, verify
+from ogk_core.protocol.messages import CommandBody, SignedEnvelope
+from ogk_server.application.command_envelope import CommandSigner
+from ogk_server.application.ports import Actor, EncryptedColumn, NotFound
+from ogk_server.application.profiles import UnbindProfile
+from ogk_server.application.removals import REMOVAL_RETRY, RemovalDelivery
+from ogk_server.infra.clock import FixedClock
+from ogk_server.infra.db import Database
+from ogk_server.infra.models import AuditLog, DeviceProfile, DeviceRemoval
+from ogk_server.infra.uow import SqlUnitOfWork
+from sqlalchemy import func, select
+
+if TYPE_CHECKING:
+    from conftest import AddSibling, Family, Seed
+
+KEY = Ed25519PrivateKey.generate()
+KID = "srv-test"
+IP = "198.51.100.7"
+
+
+class _Signer:
+    kid = KID
+
+    def sign(self, body: dict[str, object]) -> bytes:
+        return base64.b64decode(sign(KEY, body, KID).sig)
+
+
+class _NoCipher:
+    def encrypt(self, column: EncryptedColumn, row_id: uuid.UUID, plaintext: str) -> str:
+        raise AssertionError("deprovision has no actor_display")
+
+    def decrypt(self, column: EncryptedColumn, row_id: uuid.UUID, stored: str) -> str:
+        raise AssertionError("deprovision has no actor_display")
+
+
+SIGNER = CommandSigner(_Signer(), _NoCipher())
+
+
+def _unbind(db: Database, clock: FixedClock) -> UnbindProfile:
+    return UnbindProfile(SqlUnitOfWork(db.sessions, clock), SIGNER, clock)
+
+
+async def _deliver(db: Database, clock: FixedClock, device_id: uuid.UUID) -> list[SignedEnvelope]:
+    async with SqlUnitOfWork(db.sessions, clock) as uow:
+        envelopes = await RemovalDelivery(SIGNER).for_heartbeat(uow, device_id, clock.wall())
+        await uow.commit()
+    return envelopes
+
+
+async def _replay(db: Database, clock: FixedClock, device_id: uuid.UUID) -> list[SignedEnvelope]:
+    async with SqlUnitOfWork(db.read_sessions, clock, read_only=True) as reader:
+        return await RemovalDelivery(SIGNER).for_replay(reader, device_id, clock.wall())
+
+
+async def _close(db: Database, clock: FixedClock, family: Family, cmd_id: str, result: str, code: str) -> None:
+    async with SqlUnitOfWork(db.sessions, clock) as uow:
+        await uow.removals.close(family.device_id, uuid.UUID(cmd_id), result, code, clock.wall())
+        await uow.commit()
+
+
+def _body(envelope: SignedEnvelope) -> CommandBody:
+    return CommandBody.model_validate(verify({KID: KEY.public_key()}, envelope))
+
+
+async def _count(db: Database, table: type) -> int:
+    async with db.sessions() as session:
+        return int(await session.scalar(select(func.count()).select_from(table)) or 0)
+
+
+# --- UnbindProfile ------------------------------------------------------------------------------
+
+
+async def test_f4_1_unbind_records_removal_and_returns_the_command(
+    db: Database, clock: FixedClock, seed: Seed, add_sibling: AddSibling
+) -> None:
+    family = await seed()
+    sibling = await add_sibling(family)
+    result = await _unbind(db, clock)(Actor.parent(family.parent_id), family.device_id, family.child_id, IP)
+    body = _body(result.envelope)
+    assert (body.kind, body.child_id, body.device_id) == ("deprovision", str(family.child_id), str(family.device_id))
+    assert result.device_idle is False
+    async with db.sessions() as session:
+        bound = (await session.scalars(select(DeviceProfile.child_id))).all()
+        removal = await session.scalar(select(DeviceRemoval))
+        audit = (await session.scalars(select(AuditLog))).all()
+    assert bound == [sibling]
+    assert removal is not None and str(removal.last_cmd_id) == body.cmd_id
+    (row,) = audit
+    assert (row.action, row.target, row.ip, row.actor_role) == (
+        "device.profile_unbound",
+        f"child:{family.child_id}",
+        IP,
+        "parent",
+    )
+    assert row.new_value == {"device_id": str(family.device_id), "device_idle": False}
+
+
+async def test_f4_1_last_unbind_makes_device_idle(db: Database, clock: FixedClock, seed: Seed) -> None:
+    family = await seed()
+    result = await _unbind(db, clock)(Actor.parent(family.parent_id), family.device_id, family.child_id, IP)
+    assert result.device_idle is True
+    assert await _count(db, DeviceProfile) == 0
+
+
+async def test_f4_1_unbind_foreign_or_unbound_is_not_found(db: Database, clock: FixedClock, seed: Seed) -> None:
+    family, other = await seed(), await seed()
+    revoked = await seed(device_status="revoked")
+    cases = [
+        (Actor.parent(other.parent_id), family.device_id, family.child_id),  # another family's PC
+        (Actor.parent(family.parent_id), uuid.uuid4(), family.child_id),  # unknown PC
+        (Actor.parent(family.parent_id), family.device_id, other.child_id),  # child not bound here
+        (Actor.parent(revoked.parent_id), revoked.device_id, revoked.child_id),  # revoked PC
+    ]
+    for actor, device_id, child_id in cases:
+        with pytest.raises(NotFound):
+            await _unbind(db, clock)(actor, device_id, child_id, IP)
+    unbind = _unbind(db, clock)
+    await unbind(Actor.parent(family.parent_id), family.device_id, family.child_id, IP)
+    with pytest.raises(NotFound):  # already unbound
+        await unbind(Actor.parent(family.parent_id), family.device_id, family.child_id, IP)
+    assert (await _count(db, DeviceRemoval), await _count(db, AuditLog)) == (1, 1)
+
+
+# --- RemovalDelivery (D2, D3) -------------------------------------------------------------------
+
+
+async def test_f4_1_deprovision_resent_identically_until_expiry(db: Database, clock: FixedClock, seed: Seed) -> None:
+    family = await seed()
+    first = (await _unbind(db, clock)(Actor.parent(family.parent_id), family.device_id, family.child_id, IP)).envelope
+    clock.advance(timedelta(minutes=4, seconds=59))
+    for envelopes in (await _deliver(db, clock, family.device_id), await _replay(db, clock, family.device_id)):
+        assert [e.model_dump_json() for e in envelopes] == [first.model_dump_json()]
+
+
+async def test_f4_1_deprovision_reminted_after_expiry(db: Database, clock: FixedClock, seed: Seed) -> None:
+    family = await seed()
+    first = (await _unbind(db, clock)(Actor.parent(family.parent_id), family.device_id, family.child_id, IP)).envelope
+    clock.advance(timedelta(minutes=5))
+    assert await _replay(db, clock, family.device_id) == []  # the replay never mints
+    (second,) = await _deliver(db, clock, family.device_id)
+    assert second.body["cmd_id"] != first.body["cmd_id"]
+    assert _body(second).issued_at == clock.wall().replace(microsecond=0)
+
+
+async def test_f4_1_rejected_deprovision_waits_an_hour(db: Database, clock: FixedClock, seed: Seed) -> None:
+    family = await seed()
+    first = (await _unbind(db, clock)(Actor.parent(family.parent_id), family.device_id, family.child_id, IP)).envelope
+    await _close(db, clock, family, first.body["cmd_id"], "rejected", "unknown_kind")
+    clock.advance(REMOVAL_RETRY - timedelta(seconds=1))
+    assert await _deliver(db, clock, family.device_id) == []
+    clock.advance(timedelta(seconds=1))
+    (again,) = await _deliver(db, clock, family.device_id)
+    assert again.body["cmd_id"] != first.body["cmd_id"]
+
+
+async def test_f4_1_expired_deprovision_reminted_at_once(db: Database, clock: FixedClock, seed: Seed) -> None:
+    """The agent says "expired" although the server thinks it is not: re-mint now, no wait (D3)."""
+    family = await seed()
+    first = (await _unbind(db, clock)(Actor.parent(family.parent_id), family.device_id, family.child_id, IP)).envelope
+    await _close(db, clock, family, first.body["cmd_id"], "rejected", "expired")
+    (again,) = await _deliver(db, clock, family.device_id)
+    assert again.body["cmd_id"] != first.body["cmd_id"]
+    await _close(db, clock, family, first.body["cmd_id"], "done", "")  # a late done for the cleared id
+    assert await _count(db, DeviceRemoval) == 1
+    async with db.sessions() as session:
+        assert (await session.scalars(select(DeviceRemoval.done_at))).one() is None
+
+
+async def test_deleted_child_still_gets_deprovision(db: Database, clock: FixedClock, seed: Seed) -> None:
+    family = await seed()
+    await _unbind(db, clock)(Actor.parent(family.parent_id), family.device_id, family.child_id, IP)
+    async with db.sessions() as session, session.begin():
+        from ogk_server.infra.models import Child
+
+        await session.delete(await session.get_one(Child, family.child_id))
+    clock.advance(timedelta(minutes=10))
+    (envelope,) = await _deliver(db, clock, family.device_id)
+    assert _body(envelope).child_id == str(family.child_id)
