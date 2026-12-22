@@ -249,3 +249,24 @@ def test_f4_6_outbox_clear_fails_when_the_rebuild_finds_the_database_busy(queue:
         queue._db.set_trace_callback(None)
         assert writer.in_transaction
         assert queue.count() == 0
+
+
+def test_t106_holds_all_tells_a_purged_or_partly_confirmed_batch_from_a_queued_one(tmp_path: Path) -> None:
+    """The sync client asks this before it sends bytes that it kept in memory."""
+    box = Outbox(tmp_path / "outbox.sqlite3")
+    try:
+        events = [event(value) for value in range(1, 5)]
+        for item in events:
+            box.add(item)
+        eids = [item.eid for item in events]
+        assert box.holds_all([])
+        assert box.holds_all(eids)
+        assert box.holds_all(str(eid) for eid in eids[:2])
+        assert box.holds_all(str(eid).upper() for eid in eids)  # the same IDs, spelled in capitals
+        box.delete([eids[1]])  # one row confirmed: the old batch is no longer whole
+        assert not box.holds_all(eids)
+        assert box.holds_all([eids[0], eids[2]])
+        box.clear()
+        assert not box.holds_all(eids)
+    finally:
+        box.close()
