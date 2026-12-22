@@ -16,14 +16,18 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from ogk_core.crypto.signing import verify
 from ogk_core.protocol.messages import CommandBody, SignedEnvelope
+from ogk_server.application import rule_changes
+from ogk_server.application.catalog import Catalog, CatalogEntry, Nt6List
 from ogk_server.application.command_envelope import CommandSigner
 from ogk_server.application.decide_request import DecideRequest
 from ogk_server.application.ports import Actor, DeviceRecord, EncryptedColumn, NotFound
+from ogk_server.application.presets import PresetCatalog
 from ogk_server.application.profiles import SingleChildBindings
+from ogk_server.application.publish_policy import PublishPolicy
 from ogk_server.application.requests import RequestRefused
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
-from ogk_server.infra.models import AuditLog, ChildRequest, Command, Device
+from ogk_server.infra.models import AuditLog, ChildRequest, Command, Device, Policy
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.uow import SqlUnitOfWork
 from ogk_server.settings import SigningKey
@@ -64,29 +68,48 @@ class RecordingPusher:
         return True
 
 
+class RecordingNudger:
+    def __init__(self) -> None:
+        self.calls: list[tuple[uuid.UUID, int]] = []
+
+    async def policy_published(self, child_id: uuid.UUID, version: int) -> None:
+        self.calls.append((child_id, version))
+
+
+PRESETS = PresetCatalog(Catalog((CatalogEntry("arcade.exe", "app", "games", "block"),)), Nt6List(frozenset()))
+
+
 class NoBindings:
     async def bound_children(self, device: DeviceRecord) -> tuple[uuid.UUID, ...]:
         return ()
 
 
-def _decide(db: Database, pusher: RecordingPusher, *, now: datetime = NOW, bindings: object = None) -> DecideRequest:
+def _decide(
+    db: Database,
+    pusher: RecordingPusher,
+    *,
+    now: datetime = NOW,
+    bindings: object = None,
+    nudger: RecordingNudger | None = None,
+) -> DecideRequest:
     clock = FixedClock(now)
-    signer = CommandSigner(Ed25519PolicySigner(SigningKey(KID, KEY)), _Cipher())
+    policy_signer = Ed25519PolicySigner(SigningKey(KID, KEY))
+    uow = SqlUnitOfWork(db.sessions, clock)
     return DecideRequest(
-        SqlUnitOfWork(db.sessions, clock),
-        signer,
+        uow,
+        CommandSigner(policy_signer, _Cipher()),
         pusher,
         bindings or SingleChildBindings(),  # type: ignore[arg-type]
         _Cipher(),
         clock,
+        PublishPolicy(uow, policy_signer, nudger or RecordingNudger(), clock),
+        PRESETS,
     )
 
 
-async def _request(db: Database, family: Family, kind: str = "more_time") -> uuid.UUID:
+async def _request(db: Database, family: Family, kind: str = "more_time", subject: str = "games.example") -> uuid.UUID:
     eid = uuid.uuid4()
-    fields: dict[str, object] = (
-        {"minutes": 15, "reason": "homework"} if kind == "more_time" else {"subject": "games.example"}
-    )
+    fields: dict[str, object] = {"minutes": 15, "reason": "homework"} if kind == "more_time" else {"subject": subject}
     async with db.sessions() as session, session.begin():
         session.add(
             ChildRequest(
@@ -167,12 +190,56 @@ async def test_nt3_approve_more_time_sends_add_minutes_with_request_id(db: Datab
     assert (body.kind, body.args.minutes, body.args.request_id) == ("add_minutes", 15, str(eid))
 
 
-async def test_nt3_approve_wrong_block_sends_request_decided(db: Database, seed: Seed) -> None:
+async def _latest_policy(db: Database) -> Policy:
+    async with db.read_sessions() as session:
+        return (await session.execute(select(Policy).order_by(Policy.version.desc()).limit(1))).scalar_one()
+
+
+async def test_nt3_approve_wrong_block_allows_domain(db: Database, seed: Seed) -> None:
     family = await seed()
     eid = await _request(db, family, "wrong_block")
-    await _decide(db, RecordingPusher(db))(_parent(family), family.child_id, eid, "approved", IP)
+    nudger, pusher = RecordingNudger(), RecordingPusher(db)
+    await _decide(db, pusher, nudger=nudger)(_parent(family), family.child_id, eid, "approved", IP)
     [cmd] = await _commands(db)
     assert (cmd.kind, cmd.args["decision"], cmd.args["reason_code"]) == ("request_decided", "approved", "by_parent")
+    policy = await _latest_policy(db)
+    assert policy.body["domains"] == [{"suffix": "games.example", "category": "uncategorized", "verdict": "allow"}]
+    assert policy.body["set_by"]["display"] == "Mẹ"  # NT4: the child sees who allowed it
+    actions = [a.action for a in await _audit(db)]
+    assert actions[-1] == "request.approved" and len(actions) >= 2  # the rule rows of the change come first
+    assert (await _audit(db))[-1].new_value["policy_version"] == policy.version == 1
+    assert nudger.calls == [(family.child_id, 1)]
+
+
+async def test_nt3_approve_wrong_block_allows_app_by_name(db: Database, seed: Seed) -> None:
+    family = await seed()
+    eid = await _request(db, family, "wrong_block", subject="arcade.exe")
+    await _decide(db, RecordingPusher(db))(_parent(family), family.child_id, eid, "approved", IP)
+    assert (await _latest_policy(db)).body["apps"] == [
+        {"sha256": None, "name": "arcade.exe", "category": "games", "verdict": "allow"}
+    ]
+
+
+async def test_nt3_reject_wrong_block_changes_no_policy(db: Database, seed: Seed) -> None:
+    family = await seed()
+    eid = await _request(db, family, "wrong_block")
+    nudger = RecordingNudger()
+    await _decide(db, RecordingPusher(db), nudger=nudger)(_parent(family), family.child_id, eid, "rejected", IP)
+    async with db.read_sessions() as session:
+        assert await session.scalar(select(func.count()).select_from(Policy)) == 0
+    assert nudger.calls == []
+
+
+async def test_nt3_approve_wrong_block_rule_limit_writes_nothing(
+    db: Database, seed: Seed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(rule_changes, "MAX_CUSTOM_DOMAINS", 0)
+    family = await seed()
+    eid = await _request(db, family, "wrong_block")
+    with pytest.raises(rule_changes.RuleLimitReached):
+        await _decide(db, RecordingPusher(db))(_parent(family), family.child_id, eid, "approved", IP)
+    assert (await _row(db, eid)).status == "pending"
+    assert (await _commands(db), await _audit(db)) == ([], [])
 
 
 async def test_nt3_decision_is_idempotent(db: Database, seed: Seed) -> None:

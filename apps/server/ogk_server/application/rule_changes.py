@@ -203,3 +203,41 @@ class ApplyPreset:
             if app_key(rule) not in have_apps:
                 apps.append(rule)
         return domains, apps, skipped
+
+
+@dataclass(frozen=True)
+class AllowSubject:
+    """An approved "blocked by mistake" report (NT3, spec T-048 D2): allow exactly that domain or app.
+
+    A host: the rule of that suffix becomes ``allow``, keeping its category (else the catalog's, else
+    ``uncategorized``). An ``.exe``: every app rule with that file name becomes ``allow``, by hash and by
+    name, since a hash rule wins on the PC and would keep blocking; with none, a by-name ``allow`` rule
+    is added. Allowing never touches the NT6 list. The usual own-rule caps apply.
+    """
+
+    subject: str
+    source: PresetCatalog
+
+    def apply(self, body: JsonObject) -> JsonObject:
+        if self.subject.lower().endswith(".exe"):
+            return self._allow_app(body)
+        suffix = normalise_suffix(self.subject)
+        category = next((r["category"] for r in body["domains"] if domain_key(r) == suffix), None)
+        category = category or self._catalog_category("domain", suffix)
+        change = SetDomainRule(suffix, category, "allow", self.source.nt6, self.source.domain_keys)
+        return change.apply(body)
+
+    def _allow_app(self, body: JsonObject) -> JsonObject:
+        name = self.subject.casefold()
+        matching = [rule for rule in body["apps"] if str(rule["name"]).casefold() == name]
+        if not matching:
+            category = self._catalog_category("app", name)
+            return SetAppRule(None, self.subject, category, "allow", self.source.app_keys).apply(body)
+        for rule in matching:
+            change = SetAppRule(rule.get("sha256"), rule["name"], rule["category"], "allow", self.source.app_keys)
+            body = change.apply(body)
+        return body
+
+    def _catalog_category(self, kind: str, key: str) -> str:
+        entries = self.source.catalog.domains if kind == "domain" else self.source.catalog.apps
+        return next((entry.category for entry in entries if entry.key == key), "uncategorized")

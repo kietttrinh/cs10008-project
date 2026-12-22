@@ -84,32 +84,51 @@ class PublishPolicy:
     ) -> PublishResult:
         """One transaction: store the next version, or report the latest one if ``edit`` changes nothing."""
         async with self._uow as uow:
-            child = await uow.children.get_owned(child_id, actor)
-            latest = await uow.policies.latest(child_id, actor)
-            current = 0 if latest is None else latest.version
-            unchanged = latest is not None and is_noop(edit, latest.body)
-            if base_version is not None and (base_version > current or (base_version < current and not unchanged)):
-                raise PolicyConflict(current)
-            if unchanged:
-                # Already in force: a resent form, or a retry whose 200 was lost (the page still shows the
-                # older version). No version, no audit, no nudge; idempotent like any PUT.
-                return PublishResult(current, False)
-            new = self._builder.next(actor, child, latest, edit)
-            await uow.policies.add(actor, child, new)
-            old_body = None if latest is None else latest.body
-            summary_of = getattr(edit, "audit_summary", None)  # a preset: one summary row, not hundreds
-            for action, old, changed in audit_changes(old_body, new.body, list_rules=summary_of is None):
-                await uow.audit.append(actor, ip, action, f"child:{child.id}", old, changed)
-            if summary_of is not None:
-                summary = summary_of(default_policy_body(child.id) if old_body is None else old_body)
-                await uow.audit.append(
-                    actor, ip, PRESET_APPLIED, f"child:{child.id}", None, {**summary, "policy_version": new.version}
-                )
-            await uow.commit()
+            result = await self.publish_in(uow, actor, child_id, edit, base_version, ip)
+            if result.changed:
+                await uow.commit()
+        return result
+
+    async def publish_in(
+        self,
+        uow: UnitOfWork,
+        actor: Actor,
+        child_id: uuid.UUID,
+        edit: PolicyChange,
+        base_version: int | None,
+        ip: str | None,
+    ) -> PublishResult:
+        """The work of one publish inside a unit of work the caller holds and commits (an approved child
+        request, spec T-048 §3.3). Same checks and audit rows; the caller nudges after its commit."""
+        child = await uow.children.get_owned(child_id, actor)
+        latest = await uow.policies.latest(child_id, actor)
+        current = 0 if latest is None else latest.version
+        unchanged = latest is not None and is_noop(edit, latest.body)
+        if base_version is not None and (base_version > current or (base_version < current and not unchanged)):
+            raise PolicyConflict(current)
+        if unchanged:
+            # Already in force: a resent form, or a retry whose 200 was lost (the page still shows the
+            # older version). No version, no audit, no nudge; idempotent like any PUT.
+            return PublishResult(current, False)
+        new = self._builder.next(actor, child, latest, edit)
+        await uow.policies.add(actor, child, new)
+        old_body = None if latest is None else latest.body
+        summary_of = getattr(edit, "audit_summary", None)  # a preset: one summary row, not hundreds
+        for action, old, changed in audit_changes(old_body, new.body, list_rules=summary_of is None):
+            await uow.audit.append(actor, ip, action, f"child:{child.id}", old, changed)
+        if summary_of is not None:
+            summary = summary_of(default_policy_body(child.id) if old_body is None else old_body)
+            await uow.audit.append(
+                actor, ip, PRESET_APPLIED, f"child:{child.id}", None, {**summary, "policy_version": new.version}
+            )
         return PublishResult(new.version, True)
 
     async def _nudge(self, child_id: uuid.UUID, version: int) -> None:
         await nudge_policy(self._nudger, child_id, version)
+
+    async def nudge(self, child_id: uuid.UUID, version: int) -> None:
+        """For a caller of ``publish_in``, after its commit: best effort, never raises."""
+        await self._nudge(child_id, version)
 
 
 async def nudge_policy(nudger: PolicyNudger, child_id: uuid.UUID, version: int) -> None:

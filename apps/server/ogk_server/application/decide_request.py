@@ -29,6 +29,8 @@ from ogk_server.application.ports import (
     StoredRequest,
     UnitOfWork,
 )
+from ogk_server.application.presets import PresetCatalog
+from ogk_server.application.publish_policy import PublishPolicy, PublishResult
 from ogk_server.application.request_commands import (
     DecisionCommands,
     expire_request,
@@ -37,6 +39,7 @@ from ogk_server.application.request_commands import (
     serving_device,
 )
 from ogk_server.application.requests import RequestRefused
+from ogk_server.application.rule_changes import AllowSubject
 
 log = structlog.get_logger(__name__)
 
@@ -57,6 +60,7 @@ class _Outcome:
     command: NewCommand | None
     device: DeviceRecord | None
     closed: bool = False  # True: the request had expired; the caller answers 409 after the commit
+    policy_version: int | None = None  # an approved report published this version: nudge after the commit
 
 
 class DecideRequest:
@@ -68,13 +72,18 @@ class DecideRequest:
         bindings: ProfileBindings,
         cipher: FieldCipher,
         clock: Clock,
+        publisher: PublishPolicy,
+        presets: PresetCatalog,
     ) -> None:
+        """``publisher`` and ``presets``: an approved ``wrong_block`` allows its subject (D2)."""
         self._uow = uow
         self._signer = signer
         self._pusher = pusher
         self._bindings = bindings
         self._commands = DecisionCommands(cipher)
         self._clock = clock
+        self._publisher = publisher
+        self._presets = presets
 
     async def __call__(
         self, actor: Actor, child_id: uuid.UUID, request_id: uuid.UUID, decision: Decision, ip: str | None
@@ -91,6 +100,8 @@ class DecideRequest:
                 outcome = await self._decide(uow, actor, row, decision, now, ip)
             await uow.commit()
         pushed = self._push(outcome)
+        if outcome.policy_version is not None:
+            await self._publisher.nudge(row.child_id, outcome.policy_version)
         if outcome.closed:
             raise RequestRefused(409, "request_closed", status=outcome.status)
         log.info("child_request_decided", status=outcome.status, kind=row.kind, pushed=pushed)
@@ -114,13 +125,26 @@ class DecideRequest:
         device = await serving_device(uow, self._bindings, row, actor)
         if device is None and decision == "approved":
             raise RequestRefused(409, "device_unavailable")  # the request stays pending until it expires
+        published = await self._allow(uow, actor, row, ip) if decision == "approved" else None
         command = None if device is None else self._command_for(actor, row, decision, now)
         if device is not None and command is not None:
             await uow.commands.add(device, command)
         if not await uow.requests.decide(row.eid, decision, BY_PARENT, command.id if command else None, now):
             await _lost_race(uow, actor, row)
-        await uow.audit.append(actor, ip, f"request.{decision}", f"child:{row.child_id}", None, _audit(row, command))
-        return _Outcome(decision, command, device)
+        audit = _audit(row, command) | ({} if published is None else {"policy_version": published.version})
+        await uow.audit.append(actor, ip, f"request.{decision}", f"child:{row.child_id}", None, audit)
+        nudge = published.version if published is not None and published.changed else None
+        return _Outcome(decision, command, device, policy_version=nudge)
+
+    async def _allow(self, uow: UnitOfWork, actor: Actor, row: StoredRequest, ip: str | None) -> PublishResult | None:
+        """An approved report: the next signed policy allows its subject, in this transaction (D2).
+
+        ``RuleLimitReached`` (409) leaves before anything is written. ``None`` for a ``more_time``.
+        """
+        if row.kind != "wrong_block" or row.subject is None:
+            return None
+        change = AllowSubject(row.subject, self._presets)
+        return await self._publisher.publish_in(uow, actor, row.child_id, change, None, ip)
 
     def _command_for(self, actor: Actor, row: StoredRequest, decision: Decision, now: datetime) -> NewCommand:
         if decision == "approved" and row.kind == "more_time":
