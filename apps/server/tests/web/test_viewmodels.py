@@ -4,6 +4,7 @@ from fastapi.testclient import TestClient
 from ogk_core.domain.schedule import Schedule
 from ogk_server.main import app
 from ogk_server.web.viewmodels import (
+    AuditPageVM,
     ChildSummaryVM,
     EnrollCodeVM,
     LayoutVM,
@@ -48,6 +49,7 @@ def test_all_dashboard_fixtures_and_vms():
     assert audit.chain_valid and audit.entries[0].action_code == "policy.quota_updated"
     assert {e.action_code for e in audit.entries} >= {"command.add_minutes", "command.unlock", "command.lock"}
     assert audit.entries[-1].actor_display is None and audit.entries[-1].new_summary == {}
+    assert audit.next_before_seq is None  # the fixture is the last page (T-047 D4)
 
     nav = LayoutVM(
         children=[ChildSummaryVM(id=sched.child_id, name="An", age_preset="6-11")], active_child_id=sched.child_id
@@ -67,3 +69,9 @@ def test_healthz_and_demo_route():
     c = TestClient(app)
     assert c.get("/healthz").json() == {"status": "ok"}
     assert c.get("/web/demo/child-today").json()["name"] == "An"
+
+
+def test_f4_4_audit_page_next_before_seq_defaults_to_none_and_round_trips() -> None:
+    """Contract B (T-047 D4): an older consumer that never sets the field still builds the view model."""
+    assert AuditPageVM(child_id="c").next_before_seq is None
+    assert AuditPageVM(child_id="c", next_before_seq=41).next_before_seq == 41
