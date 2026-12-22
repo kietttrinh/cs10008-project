@@ -6,33 +6,58 @@ Owner: SV-Server · Task: T-048
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from ogk_core.protocol.messages import ChildRequestUpload
-from ogk_server.application.ports import DeviceRecord
+from ogk_server.application.command_envelope import CommandSigner
+from ogk_server.application.ports import DeviceRecord, EncryptedColumn
+from ogk_server.application.request_commands import MORE_TIME_TTL
 from ogk_server.application.requests import MAX_PENDING_REPORTS, RequestRefused, SubmitRequest
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import ChildRequest, DeviceProfile
+from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.uow import SqlUnitOfWork
+from ogk_server.settings import SigningKey
 from sqlalchemy import delete, func, select
 from structlog.testing import capture_logs
 
 if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=importlib
     from conftest import Family, Seed
+    from ogk_core.protocol.messages import SignedEnvelope
 
 NOW = datetime(2026, 12, 22, 10, 0, 0, 250000, tzinfo=UTC)
+KEY = Ed25519PrivateKey.generate()
 
 
 def _device(family: Family) -> DeviceRecord:
     return DeviceRecord(id=family.device_id, parent_id=family.parent_id, status="active")
 
 
-def _submit(db: Database) -> SubmitRequest:
-    clock = FixedClock(NOW)
-    return SubmitRequest(SqlUnitOfWork(db.sessions, clock), clock)
+class _Cipher:
+    def encrypt(self, column: EncryptedColumn, row_id: uuid.UUID, plaintext: str) -> str:
+        return f"enc:{row_id}:{plaintext}"
+
+    def decrypt(self, column: EncryptedColumn, row_id: uuid.UUID, stored: str) -> str:
+        return stored.removeprefix(f"enc:{row_id}:")
+
+
+class RecordingPusher:
+    def __init__(self) -> None:
+        self.sent: list[tuple[uuid.UUID, SignedEnvelope]] = []
+
+    def push(self, device_id: uuid.UUID, envelope: SignedEnvelope) -> bool:
+        self.sent.append((device_id, envelope))
+        return True
+
+
+def _submit(db: Database, now: datetime = NOW, pusher: RecordingPusher | None = None) -> SubmitRequest:
+    clock = FixedClock(now)
+    signer = CommandSigner(Ed25519PolicySigner(SigningKey("srv-test", KEY)), _Cipher())
+    return SubmitRequest(SqlUnitOfWork(db.sessions, clock), signer, pusher or RecordingPusher(), _Cipher(), clock)
 
 
 def _more_time(child_id: uuid.UUID, **changes: Any) -> ChildRequestUpload:
@@ -128,6 +153,28 @@ async def test_nt3_one_pending_more_time_per_child(db: Database, seed: Seed) -> 
     with pytest.raises(RequestRefused) as refused:
         await _submit(db)(_device(family), _more_time(family.child_id))
     assert (refused.value.status, refused.value.code) == (409, "request_pending")
+
+
+async def test_nt3_stale_pending_more_time_is_expired_first(db: Database, seed: Seed) -> None:
+    """Review #142: a pending `more_time` past its 30 minutes, not yet swept, no longer blocks a new one.
+
+    It is closed as the sweep would close it (rejected/expired plus a pushed ``request_decided``), then
+    the new request is stored. One second earlier the old request still counts.
+    """
+    family = await seed()
+    old = _more_time(family.child_id)
+    await _submit(db)(_device(family), old)
+    with pytest.raises(RequestRefused) as refused:
+        await _submit(db, NOW + MORE_TIME_TTL - timedelta(seconds=1))(_device(family), _more_time(family.child_id))
+    assert refused.value.code == "request_pending"
+    pusher = RecordingPusher()
+    result = await _submit(db, NOW + MORE_TIME_TTL, pusher)(_device(family), _more_time(family.child_id))
+    assert result.created and result.reply.wire() == {"status": "pending"}
+    rows = {str(r.eid): (r.status, r.decision_code) for r in await _rows(db)}
+    assert rows[old.eid] == ("rejected", "expired") and len(rows) == 2
+    [(device_id, envelope)] = pusher.sent
+    assert device_id == family.device_id
+    assert (envelope.body["kind"], envelope.body["args"]["request_id"]) == ("request_decided", old.eid)
 
 
 async def test_nt3_pending_wrong_block_cap(db: Database, seed: Seed) -> None:

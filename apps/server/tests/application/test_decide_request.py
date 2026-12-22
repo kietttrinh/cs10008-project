@@ -355,7 +355,10 @@ async def test_nt3_decision_in_the_same_second_as_the_request(db: Database, seed
     )
     clock = FixedClock(sent)
     device = DeviceRecord(id=family.device_id, parent_id=family.parent_id, status="active")
-    await SubmitRequest(SqlUnitOfWork(db.sessions, clock), clock)(device, upload)
+    signer = CommandSigner(Ed25519PolicySigner(SigningKey(KID, KEY)), _Cipher())
+    await SubmitRequest(SqlUnitOfWork(db.sessions, clock), signer, RecordingPusher(db), _Cipher(), clock)(
+        device, upload
+    )
     eid = uuid.UUID(upload.eid)
     assert (await _row(db, eid)).created_at == CREATED
     decided = sent + timedelta(microseconds=200_000)

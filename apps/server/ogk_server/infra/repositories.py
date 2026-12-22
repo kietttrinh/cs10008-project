@@ -827,6 +827,13 @@ class SqlRequestRepo:
         )
         return await self._s.scalar(stmt) or 0
 
+    async def pending_more_time(self, child_id: uuid.UUID) -> StoredRequest | None:
+        stmt = select(ChildRequest).where(
+            ChildRequest.child_id == child_id, ChildRequest.kind == "more_time", ChildRequest.status == "pending"
+        )
+        row = (await self._s.execute(stmt)).scalar_one_or_none()
+        return None if row is None else _stored_request(row)
+
     async def get_owned(self, child_id: uuid.UUID, request_id: uuid.UUID, actor: Actor) -> StoredRequest:
         if actor.role != "parent":
             raise NotFound  # a child-view or the operator decides nothing (no admin bypass, T-050)

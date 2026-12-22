@@ -12,18 +12,24 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 
 import structlog
 from ogk_core.domain.clock import Clock
 from ogk_core.protocol.messages import ChildRequestReply, ChildRequestUpload
 
+from ogk_server.application.command_envelope import CommandSigner
 from ogk_server.application.ports import (
+    CommandPusher,
     DeviceRecord,
+    FieldCipher,
+    NewCommand,
     NewRequest,
     RequestPending,
     StoredRequest,
     UnitOfWork,
 )
+from ogk_server.application.request_commands import DecisionCommands, expire_request, expires_at, push_after_commit
 
 log = structlog.get_logger(__name__)
 
@@ -61,13 +67,20 @@ def _same_request(device: DeviceRecord, new: NewRequest, row: StoredRequest) -> 
 
 
 class SubmitRequest:
-    def __init__(self, uow: UnitOfWork, clock: Clock) -> None:
+    def __init__(
+        self, uow: UnitOfWork, signer: CommandSigner, pusher: CommandPusher, cipher: FieldCipher, clock: Clock
+    ) -> None:
+        """``signer``, ``pusher`` and ``cipher``: a stale pending ``more_time`` is expired first, as the sweep would."""
         self._uow = uow
+        self._signer = signer
+        self._pusher = pusher
+        self._commands = DecisionCommands(cipher)
         self._clock = clock
 
     async def __call__(self, device: DeviceRecord, body: ChildRequestUpload) -> SubmitResult:
         """Raises ``RequestRefused``: 404 ``child_not_bound``; 409 ``eid_conflict`` / ``request_pending`` /
         ``too_many_pending``."""
+        now = self._clock.wall().replace(microsecond=0)  # whole seconds, like every decision time (review #142)
         new = NewRequest(
             eid=uuid.UUID(body.eid),
             child_id=uuid.UUID(body.child_id),
@@ -75,17 +88,12 @@ class SubmitRequest:
             subject=body.subject,
             minutes=body.minutes,
             reason=body.reason,
-            # whole seconds, like every decision time (signed), so ``decided_at >= created_at`` holds even when
-            # the parent answers within the same second (review #142)
-            created_at=self._clock.wall().replace(microsecond=0),
+            created_at=now,
         )
         async with self._uow as uow:
             if new.child_id not in await uow.profiles.bound_children(device.id):  # in the write transaction
                 raise RequestRefused(404, "child_not_bound")
-            try:
-                created, row = await uow.requests.add(device, new)
-            except RequestPending:
-                raise RequestRefused(409, "request_pending") from None
+            created, row, expired = await self._insert(uow, device, new, now)
             if not created:
                 return self._repeat(device, new, row)
             if new.kind == "wrong_block" and await uow.requests.count_pending(new.child_id, new.kind) > (
@@ -93,8 +101,33 @@ class SubmitRequest:
             ):
                 raise RequestRefused(409, "too_many_pending")  # leaving without commit drops the insert
             await uow.commit()
+        if expired is not None:
+            push_after_commit(self._pusher, self._signer, *expired)
         log.info("child_request_received", kind=new.kind, device_id=str(device.id))
         return SubmitResult(True, ChildRequestReply(status="pending"))
+
+    async def _insert(
+        self, uow: UnitOfWork, device: DeviceRecord, new: NewRequest, now: datetime
+    ) -> tuple[bool, StoredRequest, tuple[uuid.UUID, NewCommand] | None]:
+        """Store ``new``; a pending ``more_time`` past its 30 minutes (not swept yet) is expired first (review #142).
+
+        Returns ``(created, row, expired)``: ``expired`` is the device and ``request_decided`` to push after
+        the commit. Raises ``RequestRefused`` 409 ``request_pending`` while the pending one is still live.
+        """
+        try:
+            created, row = await uow.requests.add(device, new)
+            return created, row, None
+        except RequestPending:
+            stale = await uow.requests.pending_more_time(new.child_id)
+            if stale is None or now < expires_at(stale):
+                raise RequestRefused(409, "request_pending") from None
+        done, command, served = await expire_request(uow, self._commands, stale, now)
+        try:
+            created, row = await uow.requests.add(device, new)
+        except RequestPending:  # someone else's request took the slot in between
+            raise RequestRefused(409, "request_pending") from None
+        expired = (served.id, command) if done and command is not None and served is not None else None
+        return created, row, expired
 
     @staticmethod
     def _repeat(device: DeviceRecord, new: NewRequest, row: StoredRequest) -> SubmitResult:

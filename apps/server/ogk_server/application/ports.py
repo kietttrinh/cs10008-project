@@ -926,6 +926,10 @@ class RequestRepo(Protocol):
 
     async def count_pending(self, child_id: uuid.UUID, kind: str) -> int: ...
 
+    async def pending_more_time(self, child_id: uuid.UUID) -> StoredRequest | None:
+        """The child's one pending ``more_time`` (the partial unique index allows no second), if any."""
+        ...
+
     async def get_owned(self, child_id: uuid.UUID, request_id: uuid.UUID, actor: Actor) -> StoredRequest:
         """The request if it is ``child_id``'s and ``actor`` is that child's parent; ``NotFound`` otherwise."""
         ...
