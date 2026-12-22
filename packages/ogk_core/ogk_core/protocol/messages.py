@@ -80,7 +80,7 @@ PolicyVersion = Annotated[StrictInt, Field(ge=0, le=INT32_MAX)]
 class Heartbeat(BaseModel):
     """What the agent reports about every minute (02 §6.1). Server input → ``extra="forbid"`` and bounded.
 
-    Only ``policy_version``, ``agent_version`` and ``flags`` are stored (overwritten, PRIVACY.md);
+    Only ``agent_version``, ``flags`` and the policy versions are stored (overwritten, PRIVACY.md);
     the other fields are validated, never stored.
 
     Several profiles on one PC (spec T-084 §3.2): a PC that never had a second profile omits
@@ -90,7 +90,9 @@ class Heartbeat(BaseModel):
     mapped child is active). Absent (``None``) and empty (``{}``) differ on purpose, and the two
     fields are a pair: the serializer keeps ``active_child_id`` only when it was set. An empty map
     is a hint that the PC serves no child: it only pauses sync and never erases or revokes anything;
-    erasure needs the signed ``deprovision`` command (T-084 §3.10, T-094). Neither field is stored.
+    erasure needs the signed ``deprovision`` command (T-084 §3.10, T-094). ``active_child_id`` is never
+    stored; each version of ``policy_versions`` overwrites that binding's ``last_policy_version``, and
+    the scalar ``policy_version`` is stored only for a PC with one bound child (T-094).
     """
 
     model_config = ConfigDict(extra="forbid")
