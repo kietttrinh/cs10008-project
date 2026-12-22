@@ -478,6 +478,17 @@ class DeviceRepo(Protocol):
         ``cutoff``: the idle timeout (T-094). At most ``limit``, by id."""
         ...
 
+    async def is_idle(self, device_id: uuid.UUID, cutoff: datetime) -> bool:
+        """``idle_before``'s test for one device: asked again after ``lock_active`` (review #140)."""
+        ...
+
+    async def lock_active(self, device_id: uuid.UUID) -> bool:
+        """Lock an active device's row until the commit (PostgreSQL ``FOR UPDATE``). False if not active.
+
+        Taken before deciding to revoke an idle PC, so two ``done`` acks or an ack and the idle sweep
+        cannot both miss, or both make, the decision (review #140)."""
+        ...
+
     async def revoke(self, device_id: uuid.UUID, actor: Actor) -> bool:
         """Set an active device to ``revoked``; True only if this call changed it (so audit once).
 

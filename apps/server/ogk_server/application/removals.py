@@ -84,8 +84,12 @@ class ExpireIdleDevices:
 
     async def __call__(self) -> int:
         revoked = 0
+        cutoff = self._clock.wall() - IDLE_TIMEOUT
         async with self._uow as uow:
-            for device_id in await uow.devices.idle_before(self._clock.wall() - IDLE_TIMEOUT, IDLE_BATCH):
+            for device_id in await uow.devices.idle_before(cutoff, IDLE_BATCH):
+                # lock, then ask again: a heartbeat committed since the first read keeps the PC (review #140)
+                if not await uow.devices.lock_active(device_id) or not await uow.devices.is_idle(device_id, cutoff):
+                    continue
                 revoked += await retire_device(uow, device_id, IDLE_EXPIRED, new={"idle_since_days": IDLE_TIMEOUT.days})
             await uow.commit()
         if revoked:

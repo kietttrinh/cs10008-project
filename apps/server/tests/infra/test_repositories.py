@@ -28,7 +28,7 @@ from ogk_server.infra.repositories import (
     SqlProfileRepo,
     SqlRefreshTokenRepo,
 )
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, update
 
 if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=importlib
     from conftest import AddSibling, Family, Seed
@@ -379,3 +379,37 @@ async def test_f4_1_revoke_deletes_bindings_and_removals(db: Database, seed: See
     async with db.sessions() as session:
         for table in (DeviceProfile, DeviceRemoval):
             assert (await session.scalar(select(func.count()).select_from(table))) == 0, table.__tablename__
+
+
+async def test_f4_1_lock_active_device(db: Database, seed: Seed) -> None:
+    """Review #140: the ``done`` ack and the idle sweep lock the PC's row before deciding to revoke it."""
+    family, revoked = await seed(), await seed(device_status="revoked")
+    async with db.sessions() as session, session.begin():
+        repo = SqlDeviceRepo(session)
+        assert await repo.lock_active(family.device_id) is True
+        assert await repo.lock_active(revoked.device_id) is False
+        assert await repo.lock_active(uuid.uuid4()) is False
+
+
+def test_f4_1_device_lock_is_for_update_on_postgresql() -> None:
+    from ogk_server.infra.repositories import _lock_device_stmt
+    from sqlalchemy.dialects import postgresql
+
+    assert "FOR UPDATE" in str(_lock_device_stmt(uuid.uuid4()).compile(dialect=postgresql.dialect()))
+
+
+async def test_f4_1_is_idle_rechecks_one_device(db: Database, seed: Seed) -> None:
+    """After the lock the sweep asks again: a heartbeat or a binding since the first read keeps the PC."""
+    family = await seed()
+    async with db.sessions() as session, session.begin():
+        await session.execute(delete(DeviceProfile).where(DeviceProfile.device_id == family.device_id))
+        session.add(DeviceRemoval(device_id=family.device_id, child_id=family.child_id, created_at=SEEN))
+    cutoff = SEEN + timedelta(days=1)
+    async with db.sessions() as session:
+        assert await SqlDeviceRepo(session).is_idle(family.device_id, cutoff) is True
+    async with db.sessions() as session, session.begin():
+        await session.execute(
+            update(Device).where(Device.id == family.device_id).values(last_seen=cutoff + timedelta(1))
+        )
+    async with db.sessions() as session:
+        assert await SqlDeviceRepo(session).is_idle(family.device_id, cutoff) is False

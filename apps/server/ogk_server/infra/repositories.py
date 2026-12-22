@@ -160,20 +160,15 @@ class SqlDeviceRepo:
         return [DeviceSummary(row.id, row.status, row.last_seen) for row in rows]
 
     async def idle_before(self, cutoff: datetime, limit: int) -> list[uuid.UUID]:
-        latest = (
-            select(DeviceRemoval.device_id, func.max(DeviceRemoval.created_at).label("at"))
-            .group_by(DeviceRemoval.device_id)
-            .subquery()
-        )
-        bound = select(DeviceProfile.device_id).where(DeviceProfile.device_id == Device.id).exists()
-        stmt = (
-            select(Device.id)
-            .outerjoin(latest, latest.c.device_id == Device.id)
-            .where(Device.status == "active", ~bound, func.coalesce(Device.last_seen, latest.c.at) <= cutoff)
-            .order_by(Device.id)
-            .limit(limit)
-        )
+        stmt = _idle_stmt(cutoff).order_by(Device.id).limit(limit)
         return list((await self._s.scalars(stmt)).all())
+
+    async def is_idle(self, device_id: uuid.UUID, cutoff: datetime) -> bool:
+        stmt = _idle_stmt(cutoff).where(Device.id == device_id)
+        return (await self._s.scalar(stmt)) is not None
+
+    async def lock_active(self, device_id: uuid.UUID) -> bool:
+        return (await self._s.scalar(_lock_device_stmt(device_id))) is not None
 
     async def revoke(self, device_id: uuid.UUID, actor: Actor) -> bool:
         """Active → revoked, ownership checked in the UPDATE itself (04 §5.5). True if it changed."""
@@ -214,6 +209,26 @@ class SqlDeviceRepo:
         if row.agent_version is None:
             return None  # first heartbeat: the columns are always written together
         return DeviceHealth(row.agent_version, frozenset(row.last_flags or ()), last_seen=row.last_seen)
+
+
+def _idle_stmt(cutoff: datetime) -> Select[tuple[uuid.UUID]]:
+    """Active, no binding, silent since ``cutoff`` (never seen: counted from the latest removal)."""
+    latest = (
+        select(DeviceRemoval.device_id, func.max(DeviceRemoval.created_at).label("at"))
+        .group_by(DeviceRemoval.device_id)
+        .subquery()
+    )
+    bound = select(DeviceProfile.device_id).where(DeviceProfile.device_id == Device.id).exists()
+    return (
+        select(Device.id)
+        .outerjoin(latest, latest.c.device_id == Device.id)
+        .where(Device.status == "active", ~bound, func.coalesce(Device.last_seen, latest.c.at) <= cutoff)
+    )
+
+
+def _lock_device_stmt(device_id: uuid.UUID) -> Select[tuple[uuid.UUID]]:
+    """``SELECT … FOR UPDATE`` on PostgreSQL; SQLite drops the clause (its write transaction is exclusive)."""
+    return select(Device.id).where(Device.id == device_id, Device.status == "active").with_for_update()
 
 
 class SqlProfileRepo:

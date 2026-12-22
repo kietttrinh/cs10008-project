@@ -38,6 +38,7 @@ class AckCommand:
         async with self._uow as uow:
             changed = await uow.commands.ack(cmd_id, device.id, ack.result, ack.code, now)
             if not changed:
+                await uow.devices.lock_active(device.id)  # acks of one PC decide its revoke one at a time
                 removal = await uow.removals.close(device.id, cmd_id, ack.result, ack.code, now)
                 changed = removal is not None
                 if removal is not None and removal.done_at is not None and await finished(uow, device.id):
