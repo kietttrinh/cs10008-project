@@ -26,9 +26,11 @@ from ogk_server.application.ports import (
     UnitOfWork,
 )
 from ogk_server.application.reports import CATEGORIES, UNCATEGORIZED, CategoryIndex, local_day, top_n
+from ogk_server.application.requests import MAX_PENDING_REPORTS
 from ogk_server.web.viewmodels import ChildTodayVM, DeviceVM, RequestVM, UsageItem, WeekVM
 
-MAX_PENDING = 20
+# Every request that can be pending at once: the report cap plus the one `more_time` (spec T-048 D4).
+MAX_PENDING = MAX_PENDING_REPORTS + 1
 WEEK_DAYS = 7
 ONLINE_WINDOW = timedelta(minutes=3)  # three missed heartbeats at 60 s (spec T-041 D5); T-044 may replace it
 APP, WEB = "app_stop", "domain_query"

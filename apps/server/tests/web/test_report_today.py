@@ -178,7 +178,7 @@ async def test_f3_2_today_hostname_goes_through_the_cipher(
     assert (await today(Actor.parent(family.parent_id), family.child_id)).devices[0].hostname == "pc-1"
 
 
-async def test_f3_2_today_pending_requests_at_most_20(db: Database, seed: Seed, today: GetChildToday) -> None:
+async def test_f3_2_today_pending_requests_at_most_21(db: Database, seed: Seed, today: GetChildToday) -> None:
     family = await seed()
     async with db.sessions() as session, session.begin():
         for i in range(25):
@@ -193,7 +193,9 @@ async def test_f3_2_today_pending_requests_at_most_20(db: Database, seed: Seed, 
                     created_at=NOW - timedelta(minutes=i),
                 )
             )
-    assert len((await today(Actor.parent(family.parent_id), family.child_id)).pending_requests) == 20
+    assert (
+        len((await today(Actor.parent(family.parent_id), family.child_id)).pending_requests) == 21
+    )  # 20 reports + 1 `more_time`
 
 
 async def test_f3_2_report_other_parent_404(db: Database, seed: Seed, today: GetChildToday) -> None:
@@ -214,3 +216,25 @@ async def test_f3_2_today_does_not_leak_another_child(db: Database, seed: Seed, 
     await _row(db, other.child_id, "app_stop", "leak.exe", 77)
     vm = await today(Actor.parent(mine.parent_id), mine.child_id)
     assert (vm.used_sec, vm.top_apps, vm.has_app_data) == (0, [], False)
+
+
+async def test_nt3_pending_more_time_shown_after_20_reports(db: Database, seed: Seed, today: GetChildToday) -> None:
+    """20 pending reports (the cap, T-048 D4) never push the child's newer ``more_time`` off the page."""
+    family = await seed()
+    asked = uuid.uuid4()
+    async with db.sessions() as session, session.begin():
+        for i in range(20):
+            session.add(
+                ChildRequest(
+                    eid=uuid.uuid4(), child_id=family.child_id, device_id=family.device_id, kind="wrong_block",
+                    subject=f"site{i}.test", status="pending", created_at=NOW - timedelta(hours=1, minutes=i),
+                )
+            )  # fmt: skip
+        session.add(
+            ChildRequest(
+                eid=asked, child_id=family.child_id, device_id=family.device_id, kind="more_time", minutes=15,
+                reason="homework", status="pending", created_at=NOW,
+            )
+        )  # fmt: skip
+    shown = (await today(Actor.parent(family.parent_id), family.child_id)).pending_requests
+    assert str(asked) in [r.id for r in shown]
