@@ -12,7 +12,7 @@ Close codes (spec T-044 D2): ``4000`` superseded by a newer connection of the sa
 the device was revoked, ``1008`` the agent sent data (it never does), ``1013`` too slow, ``1001`` the
 server is shutting down.
 
-Owner: SV-Server · Task: T-044
+Owner: SV-Server · Task: T-044, T-094
 """
 
 from __future__ import annotations
@@ -193,6 +193,12 @@ class InMemoryCommandHub:
     def devices_of(self, child_id: uuid.UUID) -> list[uuid.UUID]:
         """The connected devices that serve ``child_id`` (the nudge goes to each of them)."""
         return [d for d, conn in self._by_device.items() if child_id in conn.children and not conn.closing]
+
+    def forget_child(self, device_id: uuid.UUID, child_id: uuid.UUID) -> None:
+        """Drop ``child_id`` from the device's live connection after an unbinding (T-094): no more nudges."""
+        conn = self._by_device.get(device_id)
+        if conn is not None:
+            conn.children = tuple(c for c in conn.children if c != child_id)
 
     def connected_ids(self) -> list[uuid.UUID]:
         return [d for d, conn in self._by_device.items() if not conn.closing]
