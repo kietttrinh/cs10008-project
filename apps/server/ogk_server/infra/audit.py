@@ -98,6 +98,11 @@ class _ChainWalk:
         )
 
 
+def hidden_ip(actor: Actor, ip: str | None) -> str | None:
+    """The parent's IP never reaches the child's view (PRIVACY.md §4), whoever calls the repository."""
+    return None if actor.role == "child-view" else ip
+
+
 class SqlAuditRepo:
     """Implements ``application.ports.AuditRepo``; writes inside the caller's unit of work."""
 
@@ -151,14 +156,27 @@ class SqlAuditRepo:
         if not 1 <= limit <= MAX_PAGE:
             raise ValueError(f"limit must be 1..{MAX_PAGE}")
         targets = await self._targets_of(actor, child_id)
-        stmt = select(AuditLog).where(AuditLog.target.in_(targets)).order_by(AuditLog.seq.desc()).limit(limit + 1)
-        if before_seq is not None:
-            stmt = stmt.where(AuditLog.seq < before_seq)
-        found = list((await self._s.scalars(stmt)).all())
+        found: list[AuditLog] = []
+        for target in targets:  # one ordered index range per target (a sort over an IN list would read them all)
+            stmt = select(AuditLog).where(AuditLog.target == target).order_by(AuditLog.seq.desc()).limit(limit + 1)
+            if before_seq is not None:
+                stmt = stmt.where(AuditLog.seq < before_seq)
+            found.extend((await self._s.scalars(stmt)).all())
+        found = sorted(found, key=lambda r: r.seq, reverse=True)[: limit + 1]
         shown = found[:limit]
         intact = await self._links_ok(shown)
         rows = tuple(
-            AuditRow(r.seq, r.ts, r.actor_id, r.actor_role, r.ip, r.action, r.target, r.old_value, r.new_value)
+            AuditRow(
+                r.seq,
+                r.ts,
+                r.actor_id,
+                r.actor_role,
+                hidden_ip(actor, r.ip),
+                r.action,
+                r.target,
+                r.old_value,
+                r.new_value,
+            )
             for r in shown
         )
         for r in found:
@@ -188,6 +206,8 @@ class SqlAuditRepo:
             return True
         if any(row_hash(r.prev_hash, row_content(r)) != r.hash for r in shown):
             return False
+        # read first: a row appended meanwhile then shows up as a successor, never as a false alarm
+        first, last = (await self._s.execute(select(func.min(AuditLog.seq), func.max(AuditLog.seq)))).one()
         hashes = (
             await self._s.execute(
                 select(AuditLog.hash, AuditLog.seq).where(AuditLog.hash.in_([r.prev_hash for r in shown]))
@@ -200,7 +220,6 @@ class SqlAuditRepo:
         ).all()
         before = {h: seq for h, seq in hashes}
         after = {h: seq for h, seq in successors}
-        first, last = (await self._s.execute(select(func.min(AuditLog.seq), func.max(AuditLog.seq)))).one()
         return all(self._linked(r, before, after, first, last) for r in shown)
 
     @staticmethod

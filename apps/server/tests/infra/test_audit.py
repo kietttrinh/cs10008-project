@@ -191,3 +191,39 @@ async def test_f4_4_audit_insert_still_allowed(db: Database, clock: FixedClock) 
     await _append(db, clock)
     await _append(db, clock, action="child.created")
     assert [r.action for r in await _rows(db)] == ["consent_recorded", "child.created"]
+
+
+async def test_f4_4_audit_replace_refused(db: Database, clock: FixedClock) -> None:
+    """SQLite's ``INSERT OR REPLACE`` deletes the old row without a DELETE trigger unless recursive
+    triggers are on (security review of T-047): replacing by ``seq`` or by ``hash`` must be refused."""
+    await _append(db, clock)
+    (row,) = await _rows(db)
+    for conflict in (f"seq = {row.seq}", "hash = hash"):  # the same primary key / the same unique hash
+        with pytest.raises(IntegrityError, match="audit_log is append-only"):
+            async with db.sessions() as session, session.begin():
+                await session.execute(
+                    text(
+                        "INSERT OR REPLACE INTO audit_log "
+                        "(seq, ts, actor_id, actor_role, action, target, prev_hash, hash) "
+                        "SELECT seq, ts, actor_id, actor_role, 'FORGED', target, prev_hash, hash FROM audit_log "
+                        f"WHERE {conflict}"
+                    )
+                )
+    (after,) = await _rows(db)
+    assert after.action == "consent_recorded"
+
+
+async def test_f4_4_audit_page_repo_hides_ip_from_child_view(db: Database, clock: FixedClock) -> None:
+    """Defence in depth: the repository itself never hands the parent's IP to the child's view."""
+    from ogk_server.infra.models import Child, Parent
+
+    pid, cid = uuid.uuid4(), uuid.uuid4()
+    async with db.sessions() as session, session.begin():
+        session.add(Parent(id=pid, email_enc="e", email_hash="h" * 64, pw_hash="x", account_name_enc="n"))
+        await session.flush()
+        session.add(Child(id=cid, parent_id=pid, display_name_enc="c", birth_year_enc="y"))
+    await _append(db, clock, target=f"child:{cid}")
+    async with db.sessions() as session:
+        repo = SqlAuditRepo(session, clock)
+        page = await repo.page_for_child(Actor.child_view(cid), cid)
+    assert [r.ip for r in page.rows] == [None]

@@ -21,7 +21,7 @@ from alembic.script import ScriptDirectory
 from ogk_server.application.ports import EncryptedColumn, FieldDecryptError
 from ogk_server.infra.db import SCHEMA_REVISION
 from ogk_server.infra.field_cipher import AesGcmFieldCipher
-from ogk_server.infra.models import Base
+from ogk_server.infra.models import AUDIT_TRIGGERS_POSTGRESQL, Base
 from sqlalchemy import Engine, Integer, LargeBinary, String, Uuid, column, create_engine, inspect, table, text
 
 SERVER_DIR = Path(__file__).resolve().parents[2]
@@ -431,3 +431,8 @@ def test_f4_4_audit_triggers_render_valid_postgresql(monkeypatch: pytest.MonkeyP
     assert "LANGUAGE plpgsql" in sql
     assert "RAISE EXCEPTION 'audit_log is append-only'" in sql
     assert sql.count("FOR EACH ROW EXECUTE FUNCTION audit_log_refuse_change()") == 2
+    # row triggers do not fire on TRUNCATE: a statement trigger refuses it (security review of T-047)
+    assert "BEFORE TRUNCATE ON audit_log FOR EACH STATEMENT" in sql
+    for statement in AUDIT_TRIGGERS_POSTGRESQL:  # the migration carries the same text as models.py
+        assert statement in sql
+    assert "CREATE INDEX ix_audit_log_target_seq ON audit_log (target, seq)" in sql

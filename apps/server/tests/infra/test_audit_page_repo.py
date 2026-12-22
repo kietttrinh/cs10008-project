@@ -16,7 +16,7 @@ from ogk_server.infra.audit import SqlAuditRepo
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import AuditLog
-from sqlalchemy import Executable, delete, select, update
+from sqlalchemy import Executable, delete, select, text, update
 
 if TYPE_CHECKING:
     from conftest import Family, Seed
@@ -184,3 +184,43 @@ async def test_f4_4_audit_page_read_only(db: Database, clock: FixedClock, seed: 
     await _page(db, clock, Actor.parent(fam.parent_id), fam.child_id)
     async with db.sessions() as session:
         assert (await session.scalar(select(AuditLog.seq).order_by(AuditLog.seq.desc()).limit(1))) == before
+
+
+async def test_f4_4_audit_page_query_does_not_sort(db: Database) -> None:
+    """One target at a time reads ``(target, seq)`` in order: no temporary sort of the child's rows."""
+    async with db.sessions() as session:
+        plan = await session.execute(
+            text(
+                "EXPLAIN QUERY PLAN SELECT seq FROM audit_log "
+                "WHERE target = 'child:a' AND seq < 100 ORDER BY seq DESC LIMIT 51"
+            )
+        )
+        details = " | ".join(str(row[3]).upper() for row in plan)
+    assert "IX_AUDIT_LOG_TARGET_SEQ" in details
+    assert "TEMP B-TREE" not in details
+
+
+async def test_f4_4_audit_page_merges_the_targets_of_a_child_newest_first(
+    db: Database, clock: FixedClock, seed: Seed
+) -> None:
+    """Child row, device rows and a second device interleave by ``seq``; ``limit`` cuts the merged list."""
+    fam = await seed()
+    mom = Actor.parent(fam.parent_id)
+    order = [
+        await _append(db, clock, mom, f"child:{fam.child_id}"),
+        await _append(db, clock, Actor.system(), f"device:{fam.device_id}", "device.clock_tamper_detected"),
+        await _append(db, clock, mom, f"child:{fam.child_id}"),
+        await _append(db, clock, Actor.system(), f"device:{fam.device_id}", "device.clock_tamper_detected"),
+    ]
+    page = await _page(db, clock, mom, fam.child_id, limit=3)
+    assert [r.seq for r in page.rows] == order[:0:-1][:3] and page.has_more
+    assert [r.seq for r in (await _page(db, clock, mom, fam.child_id, before_seq=order[1])).rows] == [order[0]]
+
+
+async def test_f4_4_audit_page_repo_hides_ip_from_child_view_but_not_the_parent(
+    db: Database, clock: FixedClock, seed: Seed
+) -> None:
+    fam = await seed()
+    await _append(db, clock, Actor.parent(fam.parent_id), f"child:{fam.child_id}")
+    assert [r.ip for r in (await _page(db, clock, Actor.parent(fam.parent_id), fam.child_id)).rows] == ["203.0.113.7"]
+    assert [r.ip for r in (await _page(db, clock, Actor.child_view(fam.child_id), fam.child_id)).rows] == [None]

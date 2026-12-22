@@ -430,6 +430,7 @@ class AuditLog(Base):
         Index("uq_audit_log_prev_hash", "prev_hash", unique=True),
         Index("ix_audit_log_actor_id_ts", "actor_id", "ts"),
         Index("ix_audit_log_target_ts", "target", "ts"),  # the child's "What my parents changed" tab
+        Index("ix_audit_log_target_seq", "target", "seq"),  # audit page: keyset paging by seq without a sort (T-047)
     )
 
 
@@ -449,6 +450,8 @@ AUDIT_TRIGGERS_POSTGRESQL = (
     "FOR EACH ROW EXECUTE FUNCTION audit_log_refuse_change()",
     "CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log "
     "FOR EACH ROW EXECUTE FUNCTION audit_log_refuse_change()",
+    "CREATE TRIGGER audit_log_no_truncate BEFORE TRUNCATE ON audit_log "
+    "FOR EACH STATEMENT EXECUTE FUNCTION audit_log_refuse_change()",
 )
 
 for _stmt in AUDIT_TRIGGERS_SQLITE:
@@ -538,4 +541,7 @@ def enable_sqlite_foreign_keys(engine: Engine) -> None:
         cur = dbapi_conn.cursor()
         cur.execute("PRAGMA foreign_keys=ON")
         cur.execute("PRAGMA journal_mode=WAL")
+        # INSERT OR REPLACE deletes the old row only through the DELETE trigger when this is on, so the
+        # audit_log append-only trigger also stops a replace (security review of T-047)
+        cur.execute("PRAGMA recursive_triggers=ON")
         cur.close()
