@@ -13,7 +13,8 @@ from typing import TYPE_CHECKING
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from ogk_core.crypto.signing import sign, verify
-from ogk_core.protocol.messages import CommandBody, Heartbeat, SignedEnvelope
+from ogk_core.protocol.messages import CommandAck, CommandBody, Heartbeat, SignedEnvelope
+from ogk_server.application.ack_command import AckCommand
 from ogk_server.application.command_envelope import CommandSigner
 from ogk_server.application.heartbeat import RecordHeartbeat
 from ogk_server.application.ports import Actor, DeviceRecord, EncryptedColumn, NewCommand, NotFound
@@ -22,7 +23,7 @@ from ogk_server.application.removals import REMOVAL_RETRY, RemovalDelivery
 from ogk_server.infra.bindings import SqlProfileBindings
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
-from ogk_server.infra.models import AuditLog, DeviceProfile, DeviceRemoval
+from ogk_server.infra.models import AuditLog, Device, DeviceProfile, DeviceRemoval, RefreshToken
 from ogk_server.infra.uow import SqlUnitOfWork
 from sqlalchemy import func, select
 
@@ -259,3 +260,109 @@ async def test_f4_1_agent_upgrade_clears_removal_wait(db: Database, clock: Fixed
     upgraded = await record(_device(family), _beat(family, "0.4.0"))
     (command,) = upgraded.pending_commands
     assert command["body"]["kind"] == "deprovision" and command["body"]["cmd_id"] != first.body["cmd_id"]
+
+
+# --- the agent's ack ----------------------------------------------------------------------------
+
+
+async def _ack(
+    db: Database, clock: FixedClock, family: Family, cmd_id: str, result: str = "done", code: str = ""
+) -> None:
+    await AckCommand(SqlUnitOfWork(db.sessions, clock), clock)(
+        _device(family), uuid.UUID(cmd_id), CommandAck(result=result, code=code)
+    )  # type: ignore[arg-type]
+
+
+async def _status(db: Database, device_id: uuid.UUID) -> str:
+    async with db.sessions() as session:
+        return str(await session.scalar(select(Device.status).where(Device.id == device_id)))
+
+
+async def _add_token(db: Database, device_id: uuid.UUID, clock: FixedClock) -> None:
+    async with db.sessions() as session, session.begin():
+        session.add(
+            RefreshToken(token_hash=uuid.uuid4().hex * 2, device_id=device_id, family_id=uuid.uuid4(),
+                         expires_at=clock.wall() + timedelta(days=30))
+        )  # fmt: skip
+
+
+async def test_deprovision_ack_closes_removal(
+    db: Database, clock: FixedClock, seed: Seed, add_sibling: AddSibling
+) -> None:
+    family = await seed()
+    await add_sibling(family)  # keeps the PC bound, so only the removal changes
+    first = (await _unbind(db, clock)(Actor.parent(family.parent_id), family.device_id, family.child_id, IP)).envelope
+    await _ack(db, clock, family, str(uuid.uuid4()))  # an unknown id: nothing
+    assert await _count_open(db, family.device_id) == 1
+    await _ack(db, clock, family, first.body["cmd_id"])
+    clock.advance(timedelta(minutes=1))
+    await _ack(db, clock, family, first.body["cmd_id"])  # a repeat changes nothing
+    async with db.sessions() as session:
+        removal = await session.scalar(select(DeviceRemoval))
+    assert removal is not None and removal.done_at is not None
+    assert removal.done_at == clock.wall() - timedelta(minutes=1)
+
+
+async def test_deprovision_ack_revokes(db: Database, clock: FixedClock, seed: Seed) -> None:
+    family = await seed()
+    await _add_token(db, family.device_id, clock)
+    envelope = (
+        await _unbind(db, clock)(Actor.parent(family.parent_id), family.device_id, family.child_id, IP)
+    ).envelope
+    await _ack(db, clock, family, envelope.body["cmd_id"])
+    assert await _status(db, family.device_id) == "revoked"
+    assert (await _count(db, RefreshToken), await _count(db, DeviceRemoval), await _count(db, DeviceProfile)) == (
+        0,
+        0,
+        0,
+    )
+    async with db.sessions() as session:
+        audit = (await session.scalars(select(AuditLog).order_by(AuditLog.seq))).all()
+    last = audit[-1]
+    assert (last.action, last.target, last.ip, last.actor_role) == (
+        "device.deprovisioned", f"device:{family.device_id}", None, "system",
+    )  # fmt: skip
+
+
+async def test_f4_1_done_with_sibling_left_keeps_device(
+    db: Database, clock: FixedClock, seed: Seed, add_sibling: AddSibling
+) -> None:
+    family = await seed()
+    await add_sibling(family)
+    envelope = (
+        await _unbind(db, clock)(Actor.parent(family.parent_id), family.device_id, family.child_id, IP)
+    ).envelope
+    await _ack(db, clock, family, envelope.body["cmd_id"])
+    assert await _status(db, family.device_id) == "active"
+    assert await _count(db, DeviceProfile) == 1
+
+
+async def test_f4_1_done_with_another_removal_open_keeps_device(
+    db: Database, clock: FixedClock, seed: Seed, add_sibling: AddSibling
+) -> None:
+    """Idle, but the PC still owes the other child's ``done``: revoke only after the last one."""
+    family = await seed()
+    sibling = await add_sibling(family)
+    unbind, parent = _unbind(db, clock), Actor.parent(family.parent_id)
+    first = (await unbind(parent, family.device_id, family.child_id, IP)).envelope
+    second = (await unbind(parent, family.device_id, sibling, IP)).envelope
+    await _ack(db, clock, family, first.body["cmd_id"])
+    assert await _status(db, family.device_id) == "active"
+    await _ack(db, clock, family, second.body["cmd_id"])
+    assert await _status(db, family.device_id) == "revoked"
+
+
+async def test_deprovision_ack_from_other_device_ignored(db: Database, clock: FixedClock, seed: Seed) -> None:
+    family, other = await seed(), await seed()
+    envelope = (
+        await _unbind(db, clock)(Actor.parent(family.parent_id), family.device_id, family.child_id, IP)
+    ).envelope
+    await _ack(db, clock, other, envelope.body["cmd_id"])  # another PC presents this cmd_id
+    assert (await _status(db, family.device_id), await _status(db, other.device_id)) == ("active", "active")
+    assert await _count_open(db, family.device_id) == 1
+
+
+async def _count_open(db: Database, device_id: uuid.UUID) -> int:
+    async with db.sessions() as session:
+        stmt = select(func.count()).where(DeviceRemoval.device_id == device_id, DeviceRemoval.done_at.is_(None))
+        return int(await session.scalar(stmt) or 0)

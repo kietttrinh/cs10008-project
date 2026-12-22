@@ -212,3 +212,20 @@ def _event(family: Family, clock: FixedClock) -> dict[str, Any]:
         "duration_sec": 0,
         "policy_id": str(uuid.uuid4()),
     }
+
+
+async def test_f4_1_unbind_heartbeat_ack_revokes_end_to_end(
+    app: FastAPI, call: Call, family: Family, login: ParentLogin, pusher: RecordingPusher
+) -> None:
+    """Unbind → the heartbeat carries the command → ack ``done`` → the PC's next request is 401, socket 4403."""
+    conn = AgentConnection(family.device_id, (family.child_id,), IdleSocket())
+    app.state.command_hub.register(conn)
+    assert (await _unbind(call, login, family.device_id, family.child_id)).status_code == 204
+    bearer = {"Authorization": f"Bearer {app.state.tokens.issue_access(family.device_id)}"}
+    beat = await call("POST", "/api/v1/heartbeat", json=_heartbeat(family), headers=bearer)
+    (command,) = beat.json()["pending_commands"]
+    ack = {"result": "done", "code": ""}
+    acked = await call("POST", f"/api/v1/commands/{command['body']['cmd_id']}/ack", json=ack, headers=bearer)
+    assert acked.status_code == 204
+    assert (await call("POST", "/api/v1/heartbeat", json=_heartbeat(family), headers=bearer)).status_code == 401
+    assert conn.closing and not app.state.command_hub.is_connected(family.device_id)

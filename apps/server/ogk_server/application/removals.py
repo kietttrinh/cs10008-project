@@ -22,7 +22,7 @@ from datetime import datetime, timedelta
 from ogk_core.protocol.messages import SignedEnvelope
 
 from ogk_server.application.command_envelope import COMMAND_LIFETIME, CommandSigner
-from ogk_server.application.ports import RemovalRecord, UnitOfWork
+from ogk_server.application.ports import Actor, RemovalRecord, UnitOfWork
 
 REMOVAL_RETRY = timedelta(hours=1)  # wait after a refusal that an immediate retry would repeat (D3)
 IDLE_TIMEOUT = timedelta(days=30)  # the refresh-token lifetime: an idle PC silent that long is revoked
@@ -39,6 +39,27 @@ async def remove_binding(
     cmd_id = uuid.uuid4()
     await uow.removals.mint(device_id, child_id, None, cmd_id, now)
     return signer.sign_removal(device_id, child_id, cmd_id, now)
+
+
+DEPROVISIONED = "device.deprovisioned"  # the last removal is done on an idle PC
+IDLE_EXPIRED = "device.idle_expired"  # an idle PC silent for IDLE_TIMEOUT
+
+
+async def finished(uow: UnitOfWork, device_id: uuid.UUID) -> bool:
+    """Idle (no binding) and every removal done: nothing is left for this PC to do."""
+    return not await uow.profiles.bound_children(device_id) and await uow.removals.open_count(device_id) == 0
+
+
+async def retire_device(uow: UnitOfWork, device_id: uuid.UUID, action: str) -> bool:
+    """Revoke an idle PC for the system, delete its refresh tokens, audit ``action``. False if not active.
+
+    ``devices.revoke`` drops the join rows; the commit evicts the cache and closes the socket (4403).
+    """
+    if not await uow.devices.revoke(device_id, Actor.system()):
+        return False
+    await uow.refresh_tokens.delete_of_device(device_id)
+    await uow.audit.append(Actor.system(), None, action, f"device:{device_id}")
+    return True
 
 
 class RemovalDelivery:
