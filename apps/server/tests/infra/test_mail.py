@@ -10,6 +10,7 @@ from __future__ import annotations
 import smtplib
 import ssl
 import time
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from typing import Any, ClassVar
@@ -168,8 +169,9 @@ class FakeSmtp:
     def login(self, user: str, password: str) -> None:
         self.calls.append(f"login:{user}")
 
-    def send_message(self, message: EmailMessage) -> None:
+    def send_message(self, message: EmailMessage, *, to_addrs: list[str] | None = None) -> None:
         self.calls.append("send")
+        self.to_addrs = to_addrs
 
 
 @pytest.fixture
@@ -214,3 +216,15 @@ async def test_f5_fake_mail_sender_records_and_fails_on_demand() -> None:
     fake.fail = True
     assert await fake.send(MAIL, None) is False
     assert fake.sent == [MAIL]
+
+
+def test_smtp_envelope_is_exactly_mail_to(fake_smtp: type[FakeSmtp]) -> None:
+    """Sec-review M1: the RCPT TO list is the one checked address, never parsed again from ``To``."""
+    smtp_deliver(CONFIG, build_message(CONFIG.sender, MAIL))
+    assert fake_smtp.instances[-1].to_addrs == [MAIL.to]
+
+
+@pytest.mark.parametrize("to", ["x<attacker@evil.example>", "a@b.example,root"])
+def test_build_message_refuses_more_than_one_plain_address(to: str) -> None:
+    with pytest.raises(ValueError, match="plain address"):
+        build_message(CONFIG.sender, replace(MAIL, to=to))

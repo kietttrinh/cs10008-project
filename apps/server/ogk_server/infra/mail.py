@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from email.message import EmailMessage
 from email.policy import SMTP as SMTP_POLICY
+from email.utils import getaddresses
 from typing import Literal
 
 import anyio
@@ -55,7 +56,10 @@ Sleep = Callable[[float], Awaitable[None]]
 
 
 def build_message(sender: str, mail: OutgoingMail) -> EmailMessage:
-    """A plain-text message; raises ``ValueError`` if a header value holds CR or LF."""
+    """A plain-text message; raises ``ValueError`` if a header value holds CR or LF, or if ``to`` is not
+    exactly one plain address (sec-review M1)."""
+    if getaddresses([mail.to]) != [("", mail.to)]:
+        raise ValueError("recipient must be one plain address")
     message = EmailMessage(policy=SMTP_POLICY)
     message["From"] = sender
     message["To"] = mail.to
@@ -78,7 +82,7 @@ def smtp_deliver(config: SmtpConfig, message: EmailMessage) -> None:
             server.starttls(context=context)
         if config.username is not None and config.password is not None:
             server.login(config.username, config.password)
-        server.send_message(message)
+        server.send_message(message, to_addrs=[str(message["To"])])  # the envelope is never re-parsed
 
 
 class SmtpMailSender:

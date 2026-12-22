@@ -163,7 +163,13 @@ async def test_f5_register_traps_answer_202_and_queue_nothing(
 
 @pytest.mark.parametrize(
     "body",
-    [{"email": "no-at-sign"}, {"email": EMAIL, "locale": "fr"}, {"email": EMAIL, "admin": True}, {"email": 5}],
+    [
+        {"email": "no-at-sign"},
+        {"email": "x<attacker@evil.example>"},  # sec-review M1
+        {"email": EMAIL, "locale": "fr"},
+        {"email": EMAIL, "admin": True},
+        {"email": 5},
+    ],
 )
 async def test_f5_register_bad_body_is_422(
     call: Call, app: FastAPI, clock: FixedClock, mailer: FakeMailSender, body: dict[str, Any]

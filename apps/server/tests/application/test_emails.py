@@ -56,3 +56,23 @@ def test_invalid_emails(email: str) -> None:
 
 def test_254_bytes_is_the_limit() -> None:
     assert is_valid_email("a" * 242 + "@ogk.example")
+
+
+@pytest.mark.parametrize(
+    "email",
+    [
+        "x<attacker@evil.example>",
+        "root,postmaster,a@evil.example",
+        "a@b.example,root",
+        "victim@school.example,",
+        "victim@school.example;",
+        '"a"@ogk.example',
+        "a(comment)@ogk.example",
+        "a@[127.0.0.1]",
+        "a:b@ogk.example",
+        "a\\b@ogk.example",
+    ],
+)
+def test_email_shape_rejects_header_syntax(email: str) -> None:
+    """Sec-review M1 (T-085): only a plain address, so the mail goes to exactly the address hashed."""
+    assert not is_valid_email(normalise_email(email))
