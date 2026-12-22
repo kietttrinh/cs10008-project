@@ -224,3 +224,24 @@ async def test_f4_4_audit_page_repo_hides_ip_from_child_view_but_not_the_parent(
     await _append(db, clock, Actor.parent(fam.parent_id), f"child:{fam.child_id}")
     assert [r.ip for r in (await _page(db, clock, Actor.parent(fam.parent_id), fam.child_id)).rows] == ["203.0.113.7"]
     assert [r.ip for r in (await _page(db, clock, Actor.child_view(fam.child_id), fam.child_id)).rows] == [None]
+
+
+async def test_f4_4_audit_page_hides_the_operator_name_from_the_family(
+    db: Database, clock: FixedClock, seed: Seed
+) -> None:
+    """Option C (2026-12-22): a family sees that the organization acted (``via = "cli"``), not which employee.
+
+    The stored row keeps ``operator`` (internal accountability, with the sudo log) and the chain stays intact.
+    """
+    fam = await seed()
+    async with db.sessions() as session, session.begin():
+        await SqlAuditRepo(session, clock).append(
+            Actor.system(), None, "device.revoked", f"device:{fam.device_id}", new={"via": "cli", "operator": "alice"}
+        )
+    for actor in (Actor.parent(fam.parent_id), Actor.child_view(fam.child_id)):
+        page = await _page(db, clock, actor, fam.child_id)
+        assert [(r.action, r.new_value) for r in page.rows] == [("device.revoked", {"via": "cli"})]
+        assert page.chain_intact
+    async with db.sessions() as session:
+        stored = await session.scalar(select(AuditLog.new_value))
+    assert stored == {"via": "cli", "operator": "alice"}

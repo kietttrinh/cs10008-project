@@ -103,6 +103,21 @@ def hidden_ip(actor: Actor, ip: str | None) -> str | None:
     return None if actor.role == "child-view" else ip
 
 
+OPERATOR_KEY = "operator"  # ``application.operator.operator_note``: the Linux user who ran the CLI
+
+
+def for_family(value: JsonObject | None) -> JsonObject | None:
+    """A stored ``old_value``/``new_value`` as a family may see it: without the operator's user name.
+
+    The family learns that the organization acted (``via = "cli"``), not which employee (spec T-047,
+    option C, 2026-12-22). The stored row keeps the name: with the sudo log it is the organization's
+    internal accountability, and the hash chain covers the row as written.
+    """
+    if value is None or OPERATOR_KEY not in value:
+        return value
+    return {key: item for key, item in value.items() if key != OPERATOR_KEY}
+
+
 class SqlAuditRepo:
     """Implements ``application.ports.AuditRepo``; writes inside the caller's unit of work."""
 
@@ -174,8 +189,8 @@ class SqlAuditRepo:
                 hidden_ip(actor, r.ip),
                 r.action,
                 r.target,
-                r.old_value,
-                r.new_value,
+                for_family(r.old_value),
+                for_family(r.new_value),
             )
             for r in shown
         )

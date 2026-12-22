@@ -3,7 +3,8 @@
 There is no admin account (spec T-085 §3.10 item 2): the operator runs the CLI on the server as
 the ``ogk`` system user (``sudo -u ogk``). Each change is audited with ``via = "cli"`` and the
 Linux user who ran ``sudo`` (``operator``); the sudo log is the authoritative record. The parent
-sees these rows in their audit view (NT5). No command shows children's data, emails or secrets.
+sees these rows in their audit view (NT5), without the ``operator`` name: the family learns that
+the organization acted, not which employee (T-047, option C). No command shows children's data, emails or secrets.
 
 Owner: SV-Server · Task: T-047, T-050
 """
