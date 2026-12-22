@@ -85,10 +85,12 @@ async def test_f4_1_rejected_sets_a_wait_but_expired_clears_the_command(db: Data
     async with db.sessions() as session, session.begin():
         await SqlRemovalRepo(session).close(family.device_id, cmd, "rejected", "unknown_kind", T0)  # type: ignore[arg-type]
     (row,) = await _open(db, family.device_id)
-    assert (row.last_cmd_id, row.rejected_at) == (cmd, T0)
+    assert (row.last_cmd_id, row.last_issued_at, row.rejected_at) == (None, None, T0)  # never re-sent, waits
     async with db.sessions() as session, session.begin():
         await SqlRemovalRepo(session).clear_wait(family.device_id)  # agent upgraded
-    cmd = await _mint(db, family.device_id, family.child_id, cmd, T0)
+    (row,) = await _open(db, family.device_id)
+    assert row.rejected_at is None
+    cmd = await _mint(db, family.device_id, family.child_id, None, T0)
     async with db.sessions() as session, session.begin():
         await SqlRemovalRepo(session).close(family.device_id, cmd, "rejected", "expired", T0)  # type: ignore[arg-type]
     (row,) = await _open(db, family.device_id)

@@ -569,8 +569,9 @@ class RemovalRepo(Protocol):
     ) -> RemovalRecord | None:
         """Apply the agent's answer to the open removal whose last command is ``cmd_id`` on ``device_id``.
 
-        ``done`` sets ``done_at``; ``rejected`` + ``expired`` clears the command so the next delivery
-        mints at once; any other ``rejected`` sets ``rejected_at`` (D3). None when no row matched.
+        ``done`` sets ``done_at``. ``rejected`` clears the command (a refused one is never re-sent); with
+        a code other than ``expired`` it also sets ``rejected_at``, so the next one waits (D3). None when
+        no row matched.
         """
         ...
 

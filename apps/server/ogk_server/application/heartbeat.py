@@ -18,6 +18,7 @@ the agent a time from before the wait.
 
 ``pending_commands`` carries the device's unacknowledged, unexpired commands (at most ``MAX_PENDING``,
 oldest first), each rebuilt from its row so it is byte for byte the frame the WebSocket pushed (T-044).
+The signed ``deprovision`` of every open ``device_removal`` comes first (T-094, ``removals.py``).
 
 Owner: SV-Server · Task: T-012, T-044, T-094
 """
@@ -29,7 +30,7 @@ from datetime import timedelta
 from typing import Any
 
 from ogk_core.domain.clock import Clock
-from ogk_core.protocol.messages import CONTRACT_VERSION, Heartbeat, HeartbeatResponse
+from ogk_core.protocol.messages import CONTRACT_VERSION, Heartbeat, HeartbeatResponse, SignedEnvelope
 
 from ogk_server.application.command_envelope import CommandSigner
 from ogk_server.application.ports import (
@@ -40,6 +41,7 @@ from ogk_server.application.ports import (
     ProfileBindings,
     UnitOfWork,
 )
+from ogk_server.application.removals import RemovalDelivery
 
 MAX_PENDING = 20  # commands listed in one heartbeat answer
 CLOCK_TAMPER = "clock_tamper"
@@ -74,6 +76,7 @@ class RecordHeartbeat:
         self._clock = clock
         self._bindings = bindings
         self._signer = signer
+        self._removals = RemovalDelivery(signer)
 
     async def __call__(self, device: DeviceRecord, hb: Heartbeat) -> HeartbeatResponse:
         """``device`` comes from the verified token; ``hb.device_id`` must match it (anti-IDOR)."""
@@ -90,9 +93,23 @@ class RecordHeartbeat:
             versions = {child: await uow.policies.latest_version(child, Actor.child_view(child)) for child in children}
             if CLOCK_TAMPER in health.flags and (previous is None or CLOCK_TAMPER not in previous.flags):
                 await self._audit_clock_tamper(uow, device)
-            pending = await uow.commands.pending_for_device(device.id, self._clock.wall(), MAX_PENDING)
+            commands = await self._pending(uow, device, health, previous)
             await uow.commit()
-        return self._response(hb, children, versions, [self._signer.sign(c).model_dump(mode="json") for c in pending])
+        return self._response(hb, children, versions, [c.model_dump(mode="json") for c in commands])
+
+    async def _pending(
+        self, uow: UnitOfWork, device: DeviceRecord, health: DeviceHealth, previous: DeviceHealth | None
+    ) -> list[SignedEnvelope]:
+        """``deprovision`` first (T-094), then the stored commands of T-044, at most ``MAX_PENDING`` in all.
+
+        A new agent version may now know ``deprovision``: the wait after its refusals ends (D3).
+        """
+        now = self._clock.wall()
+        if previous is not None and previous.agent_version != health.agent_version:
+            await uow.removals.clear_wait(device.id)
+        removals = (await self._removals.for_heartbeat(uow, device.id, now))[:MAX_PENDING]
+        stored = await uow.commands.pending_for_device(device.id, now, MAX_PENDING - len(removals))
+        return [*removals, *(self._signer.sign(c) for c in stored)]
 
     def _response(
         self,

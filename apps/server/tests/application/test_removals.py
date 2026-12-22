@@ -13,11 +13,13 @@ from typing import TYPE_CHECKING
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from ogk_core.crypto.signing import sign, verify
-from ogk_core.protocol.messages import CommandBody, SignedEnvelope
+from ogk_core.protocol.messages import CommandBody, Heartbeat, SignedEnvelope
 from ogk_server.application.command_envelope import CommandSigner
-from ogk_server.application.ports import Actor, EncryptedColumn, NotFound
+from ogk_server.application.heartbeat import RecordHeartbeat
+from ogk_server.application.ports import Actor, DeviceRecord, EncryptedColumn, NewCommand, NotFound
 from ogk_server.application.profiles import UnbindProfile
 from ogk_server.application.removals import REMOVAL_RETRY, RemovalDelivery
+from ogk_server.infra.bindings import SqlProfileBindings
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import AuditLog, DeviceProfile, DeviceRemoval
@@ -190,3 +192,70 @@ async def test_deleted_child_still_gets_deprovision(db: Database, clock: FixedCl
     clock.advance(timedelta(minutes=10))
     (envelope,) = await _deliver(db, clock, family.device_id)
     assert _body(envelope).child_id == str(family.child_id)
+
+
+# --- in the heartbeat ---------------------------------------------------------------------------
+
+
+def _record(db: Database, clock: FixedClock) -> RecordHeartbeat:
+    return RecordHeartbeat(SqlUnitOfWork(db.sessions, clock), clock, SqlProfileBindings(db.read_sessions), SIGNER)
+
+
+def _beat(family: Family, agent_version: str = "0.3.1") -> Heartbeat:
+    return Heartbeat(
+        device_id=family.device_id,
+        agent_version=agent_version,
+        policy_version=0,
+        state="IDLE",
+        used_today_sec=0,
+        outbox_len=0,
+        mono_uptime_sec=60,
+        wall_clock_skew_sec=0,
+    )
+
+
+def _device(family: Family) -> DeviceRecord:
+    return DeviceRecord(id=family.device_id, parent_id=family.parent_id, status="active")
+
+
+async def test_f4_1_deprovision_listed_first(
+    db: Database, clock: FixedClock, seed: Seed, add_sibling: AddSibling
+) -> None:
+    family = await seed()
+    sibling = await add_sibling(family)
+    async with SqlUnitOfWork(db.sessions, clock) as uow:  # a parent's lock for the sibling, sent earlier
+        device = await uow.devices.get_owned(family.device_id, Actor.parent(family.parent_id))
+        now = clock.wall().replace(microsecond=0)
+        await uow.commands.add(
+            device,
+            NewCommand(uuid.uuid4(), sibling, "lock", {}, family.parent_id, None, now, now + timedelta(minutes=5)),
+        )
+        await uow.commit()
+    first = (await _unbind(db, clock)(Actor.parent(family.parent_id), family.device_id, family.child_id, IP)).envelope
+    response = await _record(db, clock)(_device(family), _beat(family))
+    kinds = [c["body"]["kind"] for c in response.pending_commands]
+    assert kinds == ["deprovision", "lock"]
+    assert response.pending_commands[0] == first.model_dump(mode="json")
+    assert response.latest_policy_versions is None  # Minh still bound: a one-map-less PC gets no map
+
+
+async def test_f4_1_last_unbind_heartbeat_answers_empty_map_and_the_command(
+    db: Database, clock: FixedClock, seed: Seed
+) -> None:
+    family = await seed()
+    await _unbind(db, clock)(Actor.parent(family.parent_id), family.device_id, family.child_id, IP)
+    response = await _record(db, clock)(_device(family), _beat(family))
+    assert response.latest_policy_versions == {}
+    assert [c["body"]["kind"] for c in response.pending_commands] == ["deprovision"]
+
+
+async def test_f4_1_agent_upgrade_clears_removal_wait(db: Database, clock: FixedClock, seed: Seed) -> None:
+    family = await seed()
+    record = _record(db, clock)
+    await record(_device(family), _beat(family, "0.3.1"))  # a previous heartbeat with the old version
+    first = (await _unbind(db, clock)(Actor.parent(family.parent_id), family.device_id, family.child_id, IP)).envelope
+    await _close(db, clock, family, first.body["cmd_id"], "rejected", "unknown_kind")
+    assert (await record(_device(family), _beat(family, "0.3.1"))).pending_commands == []  # waiting
+    upgraded = await record(_device(family), _beat(family, "0.4.0"))
+    (command,) = upgraded.pending_commands
+    assert command["body"]["kind"] == "deprovision" and command["body"]["cmd_id"] != first.body["cmd_id"]

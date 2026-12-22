@@ -284,10 +284,8 @@ class SqlRemovalRepo:
     ) -> RemovalRecord | None:
         if result == "done":
             values: dict[str, Any] = {"done_at": now}
-        elif code == "expired":
-            values = {"last_cmd_id": None, "last_issued_at": None}
-        else:
-            values = {"rejected_at": now}
+        else:  # a refused command is never sent again; only a refusal other than "expired" waits (D3)
+            values = {"last_cmd_id": None, "last_issued_at": None, "rejected_at": None if code == "expired" else now}
         stmt = (
             update(DeviceRemoval)
             .where(
