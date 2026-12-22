@@ -415,7 +415,7 @@ class SessionIds(Protocol):
 class EncryptedColumn(StrEnum):
     """Every encrypted column, as the ``table:column`` part of its AAD (04 §4.1). A closed list.
 
-    T-085 adds ``signup_request:email_enc``; the value never changes once rows use it.
+    The value never changes once rows use it.
     """
 
     PARENT_EMAIL = "parent:email_enc"
@@ -425,6 +425,7 @@ class EncryptedColumn(StrEnum):
     CHILD_BIRTH_YEAR = "child:birth_year_enc"
     DEVICE_HOSTNAME = "device:hostname_enc"
     COMMAND_ACTOR_DISPLAY = "command:actor_display_enc"  # T-044: the sender's name the child sees (NT4)
+    SIGNUP_REQUEST_EMAIL = "signup_request:email_enc"  # T-085: re-encrypted for the parent row at confirm
 
 
 class FieldDecryptError(Exception):
