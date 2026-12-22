@@ -136,6 +136,9 @@ class SqlAuditRepo:
                 return walk.report()
             last_seq = rows[-1].seq
 
+    async def hash_of(self, seq: int) -> bytes | None:
+        return await self._s.scalar(select(AuditLog.hash).where(AuditLog.seq == seq))
+
     async def page_for_child(
         self, actor: Actor, child_id: uuid.UUID, before_seq: int | None = None, limit: int = 50
     ) -> AuditPage:

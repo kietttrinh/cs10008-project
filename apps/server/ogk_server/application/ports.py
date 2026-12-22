@@ -611,6 +611,10 @@ class AuditRepo(Protocol):
         """Walk the whole chain in ``seq`` order, ``batch`` rows at a time, and report the first break (T-047)."""
         ...
 
+    async def hash_of(self, seq: int) -> bytes | None:
+        """The ``hash`` stored for row ``seq``, or ``None`` if there is none (anchor check, T-047 D8)."""
+        ...
+
     async def page_for_child(
         self, actor: Actor, child_id: uuid.UUID, before_seq: int | None = None, limit: int = 50
     ) -> AuditPage:
