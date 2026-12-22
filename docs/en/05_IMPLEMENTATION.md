@@ -1,4 +1,4 @@
-<!-- source: docs/05_IMPLEMENTATION.md sha256: 4324457e2179a3daf795ed4b3f8db01e73a35c603c7c5d73e1027fddb551dd30 — update this file whenever the source changes -->
+<!-- source: docs/05_IMPLEMENTATION.md sha256: 79a94a283f2e340091b4fcf734234c6ec41197dc323952bbcc5c7c8de8d39822 — update this file whenever the source changes -->
 # 05 — Detailed implementation guide
 
 > From a blank machine to the demo. Each step has concrete commands, skeleton code and a "Definition of Done". The core has been moved into `packages/` and `apps/` and **its tests already pass** (the originals are still kept in [`reference/`](../../reference/)) (pytest, Linux) for the core: domain (schedule, time counting, clock-tamper protection), DnsGuard (UDP+TCP, pipeline, SafeSearch, cache) and server (idempotent ingest, anti-IDOR, command signing, WebSocket). The parts that call Windows APIs (service, WMI, DPAPI, firewall, tray) are skeletons that **must be tried out on Windows** during implementation.
@@ -274,7 +274,7 @@ async def append(self, actor, ip, action, target, old, new):
     self.s.add(AuditRow(**row, prev_hash=prev, hash=h))
 ```
 
-`verify_chain()` walks from the start and recomputes — used in tests and by the operator's CLI command `ogk_admin verify-audit` (T-085, T-047).
+`verify_chain()` walks from the start in `seq` order, 1 000 rows at a time, and recomputes with the same `row_content()` / `row_hash()`; it names the first broken row and why: `bad_genesis` (rows cut from the start), `link_broken` (a row deleted, or the row before it rewritten with a recomputed hash), `hash_mismatch` (the row edited). It is used in tests and by the operator's CLI command `ogk_admin verify-audit` (T-085, T-047), which prints only counts, `seq` numbers and the last hash (exit 0 intact, 1 broken). `--anchor SEQ:HASH` also checks a `seq:hash` printed by an earlier run, which catches a rewritten or cut-off tail. Deployment: run it from cron and send the printed line to a host or immutable store the organization owns, never only on the server (the same idea as a SQL Server Ledger digest).
 
 ### 3.5 90-day retention
 

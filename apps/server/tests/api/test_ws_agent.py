@@ -17,6 +17,7 @@ from ogk_core.crypto.signing import verify
 from ogk_core.domain.schedule import Schedule
 from ogk_core.protocol.messages import CommandBody, SignedEnvelope
 from ogk_server.application.ports import Actor
+from ogk_server.application.profiles import UnbindProfile
 from ogk_server.infra.models import Command
 from ogk_server.infra.uow import SqlUnitOfWork
 from ogk_server.workers.socket_sweeper import close_revoked
@@ -29,7 +30,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     import httpx
-    from conftest import Family, OpenSession, ParentLogin, Seed
+    from conftest import AddSibling, Family, OpenSession, ParentLogin, Seed
     from fastapi import FastAPI
     from ogk_server.infra.clock import FixedClock
     from ogk_server.infra.db import Database
@@ -249,4 +250,22 @@ async def test_f4_2_ws_replays_pending_commands_on_connect(
     ws = await _open(base_url, app, family.device_id)
     envelope = SignedEnvelope.model_validate_json(await asyncio.wait_for(ws.recv(), 3))
     assert envelope.body["cmd_id"] == sent.json()["cmd_id"]
+    await ws.close()
+
+
+async def test_f4_1_ws_replays_deprovision_first(
+    app: FastAPI, base_url: str, call: Call, family: Family, login: ParentLogin, add_sibling: AddSibling
+) -> None:
+    """An unbinding made while the PC had no socket: its ``deprovision`` comes first on connect (T-094)."""
+    sibling = await add_sibling(family)
+    sent = await _send_command(call, login, family, kind="add_minutes", minutes=5)
+    state = app.state
+    unbind = UnbindProfile(SqlUnitOfWork(state.db.sessions, state.clock), state.command_signer, state.clock)
+    removed = await unbind(Actor.parent(family.parent_id), family.device_id, sibling, PARENT_IP)
+    ws = await _open(base_url, app, family.device_id)
+    first = SignedEnvelope.model_validate_json(await asyncio.wait_for(ws.recv(), 3))
+    second = SignedEnvelope.model_validate_json(await asyncio.wait_for(ws.recv(), 3))
+    assert first == removed.envelope
+    assert (first.body["kind"], first.body["child_id"]) == ("deprovision", str(sibling))
+    assert second.body["cmd_id"] == sent.json()["cmd_id"]
     await ws.close()

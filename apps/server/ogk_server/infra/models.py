@@ -31,6 +31,7 @@ from datetime import UTC, date, datetime
 from typing import Any
 
 from sqlalchemy import (
+    DDL,
     JSON,
     BigInteger,
     Boolean,
@@ -204,7 +205,11 @@ class Device(Base):
     __tablename__ = "device"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
-    child_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("child.id", ondelete="CASCADE"), nullable=False, index=True)
+    # The owner (T-084 §3.1, T-094): a PC belongs to the family, not to one child, so deleting a child
+    # never deletes a PC its sibling still uses. Which children it serves is in `device_profile`.
+    parent_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("parent.id", ondelete="CASCADE"), nullable=False, index=True
+    )
     # SHA256(MachineGuid || install_salt): the raw MAC/serial is never stored (NT2, 02 §7.1)
     fingerprint_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     agent_pubkey: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)  # Ed25519
@@ -212,8 +217,8 @@ class Device(Base):
     last_seen: Mapped[datetime | None] = mapped_column(UTCDateTime())
     status: Mapped[str] = mapped_column(String(10), nullable=False, default="active", server_default="active")
     # Health snapshot of the last heartbeat (T-012, PRIVACY.md §2): overwritten each time, no history,
-    # no usage data. NULL until the first heartbeat. Bounds are enforced by the `Heartbeat` model.
-    last_policy_version: Mapped[int | None] = mapped_column(Integer)  # spot a device stuck on an old policy
+    # no usage data. NULL until the first heartbeat. Bounds are enforced by the `Heartbeat` model. The
+    # policy version is per child, so it lives on `device_profile` (T-012 Q7, T-094).
     agent_version: Mapped[str | None] = mapped_column(String(32))
     last_flags: Mapped[list[str] | None] = mapped_column(JsonType)  # sorted HeartbeatFlag values
 
@@ -230,6 +235,53 @@ class Device(Base):
             sqlite_where=text("status = 'active'"),
         ),
     )
+
+
+# ---------------------------------------------------------------------------
+# DEVICE_PROFILE (T-084 §3.1, T-094): which children a PC serves
+# ---------------------------------------------------------------------------
+class DeviceProfile(Base):
+    """One child bound to one PC. Application rule: the child's parent owns the device (same family).
+
+    No Windows account name or SID: the account → child map stays on the PC (T-084 §3.4).
+    """
+
+    __tablename__ = "device_profile"
+
+    device_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("device.id", ondelete="CASCADE"), primary_key=True)
+    child_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("child.id", ondelete="CASCADE"), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=_utcnow)
+    # The child's policy version the PC last reported (T-012 Q7): spot a PC stuck on an old policy.
+    last_policy_version: Mapped[int | None] = mapped_column(Integer)
+
+    __table_args__ = (
+        CheckConstraint("last_policy_version IS NULL OR last_policy_version >= 0", name="last_policy_version"),
+        Index("ix_device_profile_child_id", "child_id"),  # fan-out, purge, the child's device list
+    )
+
+
+# ---------------------------------------------------------------------------
+# DEVICE_REMOVAL (T-084 §3.10, T-094): a child the PC must still erase
+# ---------------------------------------------------------------------------
+class DeviceRemoval(Base):
+    """Drives the signed ``deprovision`` command until the PC reports ``done``.
+
+    ``child_id`` has **no** foreign key: the row must outlive the deletion of the child. The command
+    is rebuilt from ``last_cmd_id`` + ``last_issued_at`` (same bytes until it expires, D2);
+    ``rejected_at`` delays the next try after a refusal (D3).
+    """
+
+    __tablename__ = "device_removal"
+
+    device_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("device.id", ondelete="CASCADE"), primary_key=True)
+    child_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    last_cmd_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    last_issued_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    rejected_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    done_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+    __table_args__ = (CheckConstraint("(last_cmd_id IS NULL) = (last_issued_at IS NULL)", name="last_cmd_consistent"),)
 
 
 # ---------------------------------------------------------------------------
@@ -429,7 +481,9 @@ class AuditLog(Base):
 
     hash = SHA256(prev_hash || JCS(row content)); the first row has prev_hash = 32 zero bytes.
     - No FK CASCADE: deleting a parent/child must NOT delete the log.
-    - Never UPDATE/DELETE this table (enforced in the DB by a trigger in T-047; today by convention).
+    - Never UPDATE/DELETE this table: two triggers refuse both with "audit_log is append-only" (T-047,
+      ``AUDIT_TRIGGERS_SQLITE`` / ``AUDIT_TRIGGERS_POSTGRESQL`` below; the Alembic revision carries a copy).
+      They stop bugs and SQL injection, not someone who can drop them: the hash chain covers that.
     - old_value/new_value never contain usage data, passwords, emails or secrets.
     """
 
@@ -458,7 +512,40 @@ class AuditLog(Base):
         Index("uq_audit_log_prev_hash", "prev_hash", unique=True),
         Index("ix_audit_log_actor_id_ts", "actor_id", "ts"),
         Index("ix_audit_log_target_ts", "target", "ts"),  # the child's "What my parents changed" tab
+        Index("ix_audit_log_target_seq", "target", "seq"),  # audit page: keyset paging by seq without a sort (T-047)
     )
+
+
+# Append-only triggers (F4.4, T-047). The migration ``audit_log_append_only`` carries the same text
+# (revisions stay free of app imports); test_migrations compares the two paths.
+AUDIT_APPEND_ONLY_MESSAGE = "audit_log is append-only"
+AUDIT_TRIGGERS_SQLITE = (
+    "CREATE TRIGGER audit_log_no_update BEFORE UPDATE ON audit_log "
+    "BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END",
+    "CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log "
+    "BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END",
+)
+AUDIT_TRIGGERS_POSTGRESQL = (
+    "CREATE FUNCTION audit_log_refuse_change() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+    "RAISE EXCEPTION 'audit_log is append-only' USING ERRCODE = 'integrity_constraint_violation'; END $$",
+    "CREATE TRIGGER audit_log_no_update BEFORE UPDATE ON audit_log "
+    "FOR EACH ROW EXECUTE FUNCTION audit_log_refuse_change()",
+    "CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log "
+    "FOR EACH ROW EXECUTE FUNCTION audit_log_refuse_change()",
+    "CREATE TRIGGER audit_log_no_truncate BEFORE TRUNCATE ON audit_log "
+    "FOR EACH STATEMENT EXECUTE FUNCTION audit_log_refuse_change()",
+)
+
+# The names ``verify-audit`` expects (review #138): a dropped trigger is reported, not silently trusted.
+AUDIT_TRIGGER_NAMES = {
+    "sqlite": ("audit_log_no_delete", "audit_log_no_update"),
+    "postgresql": ("audit_log_no_delete", "audit_log_no_truncate", "audit_log_no_update"),
+}
+
+for _stmt in AUDIT_TRIGGERS_SQLITE:
+    event.listen(AuditLog.__table__, "after_create", DDL(_stmt).execute_if(dialect="sqlite"))
+for _stmt in AUDIT_TRIGGERS_POSTGRESQL:
+    event.listen(AuditLog.__table__, "after_create", DDL(_stmt).execute_if(dialect="postgresql"))
 
 
 # ---------------------------------------------------------------------------
@@ -542,4 +629,7 @@ def enable_sqlite_foreign_keys(engine: Engine) -> None:
         cur = dbapi_conn.cursor()
         cur.execute("PRAGMA foreign_keys=ON")
         cur.execute("PRAGMA journal_mode=WAL")
+        # INSERT OR REPLACE deletes the old row only through the DELETE trigger when this is on, so the
+        # audit_log append-only trigger also stops a replace (security review of T-047)
+        cur.execute("PRAGMA recursive_triggers=ON")
         cur.close()

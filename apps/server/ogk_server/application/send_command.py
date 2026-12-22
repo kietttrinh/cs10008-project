@@ -8,7 +8,7 @@ fail the request: if the PC is not connected, the next heartbeat carries the sam
 The sender's name comes from the session's ``Actor``, never from the request body (NT4). It is fitted to
 the agent's ``CommandBody`` before signing: a name the agent refuses would drop the whole command.
 
-Owner: SV-Server · Task: T-044
+Owner: SV-Server · Task: T-044, T-094
 """
 
 from __future__ import annotations
@@ -31,7 +31,6 @@ from ogk_server.application.ports import (
     FieldCipher,
     NewCommand,
     NotFound,
-    ProfileBindings,
     UnitOfWork,
 )
 
@@ -64,14 +63,12 @@ class SendCommand:
         uow: UnitOfWork,
         signer: CommandSigner,
         pusher: CommandPusher,
-        bindings: ProfileBindings,
         cipher: FieldCipher,
         clock: Clock,
     ) -> None:
         self._uow = uow
         self._signer = signer
         self._pusher = pusher
-        self._bindings = bindings
         self._cipher = cipher
         self._clock = clock
 
@@ -116,7 +113,7 @@ class SendCommand:
     ) -> None:
         async with self._uow as uow:
             device = await uow.devices.get_owned(device_id, actor)
-            if command.child_id not in await self._bindings.bound_children(device):
+            if command.child_id not in await uow.profiles.bound_children(device.id):  # in the write transaction
                 raise NotFound  # a child of this parent, but not served by this PC (or someone else's child)
             await uow.commands.add(device, command)
             new = {"kind": command.kind, "device_id": str(device.id), "cmd_id": str(command.id)}

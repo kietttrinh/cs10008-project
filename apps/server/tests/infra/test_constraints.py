@@ -82,7 +82,7 @@ def ctx(migrated_engine: Engine) -> Ctx:
         c = Child(parent_id=p.id, display_name_enc="e", birth_year_enc="y")
         s.add(c)
         s.flush()
-        d = Device(child_id=c.id, fingerprint_hash=_h64(), agent_pubkey=b"k" * 32)
+        d = Device(parent_id=p.id, fingerprint_hash=_h64(), agent_pubkey=b"k" * 32)
         pol = _policy(Ctx(p.id, c.id, uuid.uuid4(), uuid.uuid4()), version=1)
         s.add_all([d, pol])
         s.commit()
@@ -105,7 +105,7 @@ def _child(ctx: Ctx, **kw: Any) -> Child:
 
 
 def _device(ctx: Ctx, **kw: Any) -> Device:
-    return Device(**{"child_id": ctx.child_id, "fingerprint_hash": _h64(), "agent_pubkey": b"k" * 32, **kw})
+    return Device(**{"parent_id": ctx.parent_id, "fingerprint_hash": _h64(), "agent_pubkey": b"k" * 32, **kw})
 
 
 def _enroll(ctx: Ctx, **kw: Any) -> EnrollCode:

@@ -1,12 +1,13 @@
 """Find the data lists (NT6 allowlist, DoH endpoints) in an installation or a source checkout.
 
-Owner: SV-Client · Task: T-021, T-052
+Owner: SV-Client · Task: T-021, T-052, T-060
 """
 
 from __future__ import annotations
 
 import csv
 import ipaddress
+import itertools
 import json
 import re
 import sys
@@ -21,6 +22,8 @@ from ogk_agent.service.config import normalize_host
 from ogk_agent.service.paths import service_data_dir
 
 log = structlog.get_logger()
+# Sub-folder of a frozen build that holds the data files. `installer/build.py` copies them to this very name.
+BUNDLED_DATA_DIR = "data"
 _FILENAME = "nt6_allowlist.json"
 _DOH_FILENAME = "doh_endpoints.csv"
 _DOH_HEADER = ["host", "ip", "note"]
@@ -81,7 +84,7 @@ def find_doh_endpoints(data_dir: Path | None = None) -> tuple[DohEndpoint, ...]:
     Owner: SV-Client · Task: T-052
     """
     folder = data_dir if data_dir is not None else service_data_dir()
-    for candidate in (folder / _DOH_FILENAME, *_checkout_files(_DOH_FILENAME)):
+    for candidate in (folder / _DOH_FILENAME, *_bundled_files(_DOH_FILENAME)):
         try:
             with candidate.open("rb") as file:
                 raw = file.read(_MAX_DOH_BYTES + 1)
@@ -124,7 +127,29 @@ def _parse_doh_list(text: str) -> tuple[DohEndpoint, ...]:
 
 
 def _checkout_allowlists() -> Iterator[Path]:
-    return _checkout_files(_FILENAME)
+    return _bundled_files(_FILENAME)
+
+
+def _bundled_files(filename: str) -> Iterator[Path]:
+    """Where a shipped data file can be: an installed (frozen) build first, then a source checkout."""
+    return itertools.chain(_frozen_files(filename), _checkout_files(filename))
+
+
+def _frozen_files(filename: str) -> Iterator[Path]:
+    """`data/<filename>` inside a PyInstaller build: the bundle folder, then the folder of the exe.
+
+    Why: a frozen exe has no repository above it, so the checkout search finds nothing. `sys.frozen` is
+    set only by PyInstaller; on a source checkout this yields nothing, so a stray `sys._MEIPASS` cannot add
+    a search folder. The provisioned folder is still tried before these (see the callers).
+
+    Owner: SV-Client · Task: T-060
+    """
+    if not getattr(sys, "frozen", False):
+        return
+    bundle = getattr(sys, "_MEIPASS", None)  # onedir builds unpack to the `_internal` folder
+    if isinstance(bundle, str) and bundle:
+        yield Path(bundle) / BUNDLED_DATA_DIR / filename
+    yield Path(sys.executable).resolve().parent / BUNDLED_DATA_DIR / filename
 
 
 def _checkout_files(filename: str) -> Iterator[Path]:

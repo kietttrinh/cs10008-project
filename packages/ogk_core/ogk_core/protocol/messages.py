@@ -81,7 +81,7 @@ PolicyVersion = Annotated[StrictInt, Field(ge=0, le=INT32_MAX)]
 class Heartbeat(BaseModel):
     """What the agent reports about every minute (02 §6.1). Server input → ``extra="forbid"`` and bounded.
 
-    Only ``policy_version``, ``agent_version`` and ``flags`` are stored (overwritten, PRIVACY.md);
+    Only ``agent_version``, ``flags`` and the policy versions are stored (overwritten, PRIVACY.md);
     the other fields are validated, never stored.
 
     Several profiles on one PC (spec T-084 §3.2): a PC that never had a second profile omits
@@ -91,7 +91,9 @@ class Heartbeat(BaseModel):
     mapped child is active). Absent (``None``) and empty (``{}``) differ on purpose, and the two
     fields are a pair: the serializer keeps ``active_child_id`` only when it was set. An empty map
     is a hint that the PC serves no child: it only pauses sync and never erases or revokes anything;
-    erasure needs the signed ``deprovision`` command (T-084 §3.10, T-094). Neither field is stored.
+    erasure needs the signed ``deprovision`` command (T-084 §3.10, T-094). ``active_child_id`` is never
+    stored; each version of ``policy_versions`` overwrites that binding's ``last_policy_version``, and
+    the scalar ``policy_version`` is stored only for a PC with one bound child (T-094).
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -387,14 +389,19 @@ COMMAND_KINDS = ("lock", "unlock", "add_minutes", "refresh_policy", "purge")
 REQUEST_DECIDED = "request_decided"
 """The parent's (or the expiry's) answer to a child request (NT3, T-048). Not in ``COMMAND_KINDS`` until the
 agent's registry knows it (spec T-048 D6): today's agent answers ``unknown_kind``."""
+DEPROVISION = "deprovision"
+"""Erase one child from a PC (T-084 §3.10, T-094). Signed again at each delivery from ``device_removal``."""
+SYSTEM_COMMAND_KINDS = (DEPROVISION,)
+"""Kinds only the server creates: never sent by a parent and never stored in the ``command`` table."""
 MAX_COMMAND_MINUTES = 240
 MAX_ACTOR_DISPLAY = 64
 """Characters (not bytes) of ``actor_display``; the server cuts a longer session name to this (review #123)."""
 _MINUTES_REQUIRED = frozenset({"add_minutes"})
-_MINUTES_FORBIDDEN = frozenset({"lock", "refresh_policy", "purge", REQUEST_DECIDED})
+_MINUTES_FORBIDDEN = frozenset({"lock", "refresh_policy", "purge", REQUEST_DECIDED, DEPROVISION})
 # A parent's command is always for one child (T-084): without it a PC with several profiles cannot tell
-# whose screen to lock. Device-wide commands (`purge`) and the nudge may still leave it out.
-_CHILD_REQUIRED = frozenset({"lock", "unlock", "add_minutes", REQUEST_DECIDED})
+# whose screen to lock. `deprovision` names the one child to erase. Device-wide commands (`purge`) and
+# the nudge may still leave it out.
+_CHILD_REQUIRED = frozenset({"lock", "unlock", "add_minutes", REQUEST_DECIDED, DEPROVISION})
 # Which child request a command answers (T-048 D1): an approved `more_time` comes as `add_minutes`.
 _REQUEST_ID_ALLOWED = frozenset({"add_minutes", REQUEST_DECIDED})
 DECISION_CODE_PATTERN = r"^[a-z_]{1,32}$"

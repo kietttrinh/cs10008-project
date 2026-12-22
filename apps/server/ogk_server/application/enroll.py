@@ -15,7 +15,7 @@ Issuing a code records who issued it and the label of the ``PRIVACY.md`` the ser
 transaction (spec T-050 §2, T-105). A request carrying any other label (a page built before
 ``PRIVACY.md`` changed) gets ``ConsentOutdated`` and no code.
 
-Owner: SV-Server · Task: T-011, T-050, T-105
+Owner: SV-Server · Task: T-011, T-050, T-094, T-105
 """
 
 from __future__ import annotations
@@ -135,7 +135,9 @@ class EnrollDevice:
             now = self._clock.wall()
             code = await self._claim(uow, enroll_code_hash(req.code), now)  # req.code is canonical
             replaced = await uow.devices.revoke_active_by_fingerprint(req.fingerprint_hash)
-            device = await uow.devices.add(code.child_id, req.fingerprint_hash, req.agent_pubkey_bytes())
+            device = await uow.devices.add(
+                code.parent_id, code.child_id, req.fingerprint_hash, req.agent_pubkey_bytes()
+            )
             pair = await issue_token_pair(uow, self._tokens, self._clock, device.id, uuid.uuid4())
             await uow.audit.append(
                 Actor.parent(code.parent_id),  # the parent who issued the code gave the consent

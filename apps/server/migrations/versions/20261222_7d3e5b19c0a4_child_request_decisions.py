@@ -6,7 +6,7 @@ unique index: one pending ``more_time`` per child. ``command.kind`` also allows 
 Existing decided rows (none: no route decided anything before T-048) get ``by_parent``.
 
 Revision ID: 7d3e5b19c0a4
-Revises: 4a1c0d9e7b52
+Revises: 7e3a91c4d5b2
 Create Date: 2026-12-22 21:10:00
 
 Owner: SV-Server · Task: T-048
@@ -18,7 +18,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "7d3e5b19c0a4"  # pragma: allowlist secret (Alembic revision id, not a secret)
-down_revision: str | Sequence[str] | None = "4a1c0d9e7b52"  # pragma: allowlist secret
+down_revision: str | Sequence[str] | None = "7e3a91c4d5b2"  # pragma: allowlist secret (Alembic revision id)
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

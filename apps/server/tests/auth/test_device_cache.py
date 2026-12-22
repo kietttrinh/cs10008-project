@@ -20,7 +20,7 @@ def clock() -> FixedClock:
 
 
 def _device(status: str = "active") -> DeviceRecord:
-    return DeviceRecord(id=uuid.uuid4(), child_id=uuid.uuid4(), status=status)
+    return DeviceRecord(id=uuid.uuid4(), parent_id=uuid.uuid4(), status=status)
 
 
 def _put(cache: DeviceStatusCache, device: DeviceRecord) -> None:

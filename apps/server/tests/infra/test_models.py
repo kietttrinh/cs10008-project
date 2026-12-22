@@ -1,6 +1,6 @@
 """Behaviour of the SQLAlchemy models on SQLite (time zones, idempotency keys, cascades).
 
-Owner: SV-Server · Task: T-006
+Owner: SV-Server · Task: T-006, T-094
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from ogk_server.infra.models import (
     Command,
     DailyRollup,
     Device,
+    DeviceProfile,
     EnrollCode,
     Parent,
     Policy,
@@ -27,7 +28,7 @@ from ogk_server.infra.models import (
 )
 from sqlalchemy import Engine, create_engine, func, select
 from sqlalchemy.exc import IntegrityError, StatementError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
 ICT = timezone(timedelta(hours=7))  # Asia/Ho_Chi_Minh
 
@@ -52,16 +53,25 @@ def _device(s: Session) -> Device:
     child = Child(parent_id=parent.id, display_name_enc="enc", birth_year_enc="enc")
     s.add(child)
     s.flush()
-    dev = Device(child_id=child.id, fingerprint_hash="f" * 64, agent_pubkey=b"k" * 32)
+    dev = Device(parent_id=parent.id, fingerprint_hash="f" * 64, agent_pubkey=b"k" * 32)
     s.add(dev)
     s.flush()
+    s.add(DeviceProfile(device_id=dev.id, child_id=child.id))
+    s.flush()
     return dev
+
+
+def _child(dev: Device) -> uuid.UUID:
+    """The one child ``_device`` bound to ``dev``."""
+    session = object_session(dev)
+    assert session is not None
+    return session.scalars(select(DeviceProfile.child_id).where(DeviceProfile.device_id == dev.id)).one()
 
 
 def _request(dev: Device, eid: uuid.UUID | None = None) -> ChildRequest:
     return ChildRequest(
         eid=eid or uuid.uuid4(),
-        child_id=dev.child_id,
+        child_id=_child(dev),
         device_id=dev.id,
         kind="more_time",
         minutes=15,
@@ -70,7 +80,7 @@ def _request(dev: Device, eid: uuid.UUID | None = None) -> ChildRequest:
 
 
 def _report(dev: Device) -> ChildRequest:
-    return ChildRequest(eid=uuid.uuid4(), child_id=dev.child_id, device_id=dev.id, kind="wrong_block", subject="a.test")
+    return ChildRequest(eid=uuid.uuid4(), child_id=_child(dev), device_id=dev.id, kind="wrong_block", subject="a.test")
 
 
 # --- UTCDateTime ----------------------------------------------------------------------------
@@ -173,9 +183,10 @@ def _fill_child(s: Session, parent: Parent, tag: str) -> Child:
     ])  # fmt: skip
     s.flush()
     for n in range(2):
-        dev = Device(child_id=child.id, fingerprint_hash=(f"{tag}{n}" + "f" * 64)[:64], agent_pubkey=b"k" * 32)
+        dev = Device(parent_id=parent.id, fingerprint_hash=(f"{tag}{n}" + "f" * 64)[:64], agent_pubkey=b"k" * 32)
         s.add(dev)
         s.flush()
+        s.add(DeviceProfile(device_id=dev.id, child_id=child.id))
         s.add_all([
             UsageEvent(eid=uuid.uuid4(), ts=now, device_id=dev.id, child_id=child.id, type="app_start",
                        subject="notepad.exe", policy_id=policy.id),
@@ -189,24 +200,22 @@ def _fill_child(s: Session, parent: Parent, tag: str) -> Child:
 
 
 def _rows_of(s: Session, child_id: uuid.UUID) -> dict[str, int]:
-    """Number of rows per table that belong to one child (directly or through its devices)."""
-    device_ids = select(Device.id).where(Device.child_id == child_id)
+    """Number of rows per table that belong to one child. Its PCs belong to the parent (T-094)."""
     counts = {
-        "device": s.scalar(select(func.count()).where(Device.child_id == child_id)),
+        "device_profile": s.scalar(select(func.count()).where(DeviceProfile.child_id == child_id)),
         "policy": s.scalar(select(func.count()).where(Policy.child_id == child_id)),
         "enroll_code": s.scalar(select(func.count()).where(EnrollCode.child_id == child_id)),
         "daily_rollup": s.scalar(select(func.count()).where(DailyRollup.child_id == child_id)),
-        "usage_event": s.scalar(select(func.count()).where(UsageEvent.device_id.in_(device_ids))),
-        "command": s.scalar(select(func.count()).where(Command.device_id.in_(device_ids))),
-        "refresh_token": s.scalar(select(func.count()).where(RefreshToken.device_id.in_(device_ids))),
-        "child_request": s.scalar(select(func.count()).where(ChildRequest.device_id.in_(device_ids))),
+        "usage_event": s.scalar(select(func.count()).where(UsageEvent.child_id == child_id)),
+        "command": s.scalar(select(func.count()).where(Command.child_id == child_id)),
+        "child_request": s.scalar(select(func.count()).where(ChildRequest.child_id == child_id)),
     }
     return {table: n or 0 for table, n in counts.items()}
 
 
 FULL_CHILD = {
-    "device": 2, "policy": 1, "enroll_code": 1, "daily_rollup": 1,
-    "usage_event": 2, "command": 2, "refresh_token": 2, "child_request": 2,
+    "device_profile": 2, "policy": 1, "enroll_code": 1, "daily_rollup": 1,
+    "usage_event": 2, "command": 2, "child_request": 2,
 }  # fmt: skip
 
 
@@ -229,6 +238,31 @@ def test_f4_1_two_children_two_devices_each(engine: Engine) -> None:
         assert s.get(Child, a_id) is None
         assert set(_rows_of(s, a_id).values()) == {0}  # nothing of child A is left (F3.4)
         assert _rows_of(s, b.id) == FULL_CHILD  # child B is untouched
+        # The PCs belong to the parent: they and their tokens survive, idle until they deprovision (T-094)
+        assert s.scalar(select(func.count()).select_from(Device)) == 4
+        assert s.scalar(select(func.count()).select_from(RefreshToken)) == 4
+
+
+def test_f4_1_two_children_one_shared_device(engine: Engine) -> None:
+    """Deleting An removes An's binding only: the shared PC, its tokens and Minh's binding stay (T-084 §2)."""
+    with Session(engine) as s:
+        dev = _device(s)
+        parent_id, an = dev.parent_id, _child(dev)
+        minh = Child(parent_id=parent_id, display_name_enc="enc", birth_year_enc="enc")
+        s.add(minh)
+        s.flush()
+        s.add_all([
+            DeviceProfile(device_id=dev.id, child_id=minh.id),
+            RefreshToken(token_hash="t" * 64, device_id=dev.id, family_id=uuid.uuid4(),
+                         expires_at=datetime.now(UTC) + timedelta(days=30)),
+        ])  # fmt: skip
+        s.commit()
+        s.delete(s.get(Child, an))
+        s.commit()
+        bound = s.scalars(select(DeviceProfile.child_id).where(DeviceProfile.device_id == dev.id)).all()
+        assert bound == [minh.id]
+        assert s.get(Device, dev.id) is not None
+        assert s.scalar(select(func.count()).select_from(RefreshToken)) == 1
 
 
 # --- Command issuer (NT4: who set the rule / sent the command) -------------------------------
@@ -242,7 +276,7 @@ def test_nt4_command_records_its_issuer_and_survives_issuer_deletion(engine: Eng
         s.add(admin)
         s.flush()
         cmd = Command(
-            device_id=dev.id, child_id=dev.child_id, kind="lock", created_by=admin.id,
+            device_id=dev.id, child_id=_child(dev), kind="lock", created_by=admin.id,
             not_after=datetime(2026, 1, 1, tzinfo=UTC),
         )  # fmt: skip
         s.add(cmd)
@@ -271,7 +305,7 @@ def test_f4_3_policy_body_round_trip_keeps_the_signed_jcs_bytes(engine: Engine) 
     with Session(engine) as s:
         dev = _device(s)
         pol = Policy(
-            child_id=dev.child_id, version=1, body=body, signature=b"s" * 64, kid="srv-test",
+            child_id=_child(dev), version=1, body=body, signature=b"s" * 64, kid="srv-test",
             issued_at=now, expires_at=now + timedelta(days=7), created_by=uuid.uuid4(),
         )  # fmt: skip
         s.add(pol)

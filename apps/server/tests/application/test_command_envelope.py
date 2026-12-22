@@ -1,6 +1,6 @@
 """CommandSigner: a stored command always signs to the same bytes, and the agent accepts them.
 
-Owner: SV-Server · Task: T-044
+Owner: SV-Server · Task: T-044, T-094
 """
 
 from __future__ import annotations
@@ -21,7 +21,14 @@ from ogk_agent.platform.fake.clock import FakeClock
 from ogk_agent.store.seen_commands import SeenCommands
 from ogk_core.crypto.signing import sign, verify
 from ogk_core.domain.clock import TrustedTime
-from ogk_core.protocol.messages import COMMAND_KINDS, REQUEST_DECIDED, CommandAck, CommandBody
+from ogk_core.protocol.messages import (
+    COMMAND_KINDS,
+    DEPROVISION,
+    REQUEST_DECIDED,
+    SYSTEM_COMMAND_KINDS,
+    CommandAck,
+    CommandBody,
+)
 from ogk_server.application.command_envelope import CommandSigner, wire_time
 from ogk_server.application.ports import CommandRecord, EncryptedColumn, FieldDecryptError
 from ogk_server.infra.field_cipher import AesGcmFieldCipher
@@ -207,3 +214,44 @@ def test_nt3_contract_today_agent_handles_new_commands(tmp_path: Path) -> None:
     grant = verifier.check(_signer().sign(_record(args={"minutes": 15, "request_id": request_id})))
     assert isinstance(grant, CommandAccepted), grant
     assert (grant.command.args.minutes, grant.command.args.request_id) == (15, request_id)
+# ---- deprovision (T-094): rebuilt from the removal row, same bytes until it expires -------------
+
+
+def test_f4_1_sign_removal_is_deterministic_and_validates() -> None:
+    cmd_id = uuid.uuid4()
+    first = _signer().sign_removal(DEVICE, CHILD, cmd_id, NOW)
+    assert first.model_dump_json() == _signer().sign_removal(DEVICE, CHILD, cmd_id, NOW).model_dump_json()
+    assert first.body == {
+        "cmd_id": str(cmd_id),
+        "device_id": str(DEVICE),
+        "child_id": str(CHILD),
+        "kind": "deprovision",
+        "args": {},
+        "issued_at": "2026-12-19T10:00:00Z",
+        "not_after": "2026-12-19T10:05:00Z",
+    }  # no actor_display: a system command
+    body = CommandBody.model_validate(verify({KID: KEY.public_key()}, first))
+    assert (body.kind, body.child_id) == (DEPROVISION, str(CHILD))
+
+
+def test_f4_1_contract_agent_accepts_deprovision_once_it_knows_the_kind(tmp_path: Path) -> None:
+    clock = FakeClock()
+    trusted = TrustedTime(clock)
+    trusted.sync(NOW)
+    verifier = CommandVerifier(
+        {KID: KEY.public_key()},
+        device_id=str(DEVICE),
+        trusted_time=trusted,
+        seen=SeenCommands(tmp_path / "seen.json", trusted.now),
+        knows_kind={*COMMAND_KINDS, *SYSTEM_COMMAND_KINDS}.__contains__,
+        child_id=str(CHILD),
+    )
+    assert isinstance(verifier.check(_signer().sign_removal(DEVICE, CHILD, uuid.uuid4(), NOW)), CommandAccepted)
+
+
+def test_f4_1_contract_agent_without_the_kind_reports_unknown_kind(tmp_path: Path) -> None:
+    """Today's agent (no `deprovision` yet, SV-Client's follow-up) erases nothing and says so: D3 waits."""
+    verifier, _ = _agent_verifier(tmp_path)
+    verdict = verifier.check(_signer().sign_removal(DEVICE, CHILD, uuid.uuid4(), NOW))
+    assert isinstance(verdict, CommandRejected)
+    assert (verdict.code, verdict.report) == ("unknown_kind", True)
