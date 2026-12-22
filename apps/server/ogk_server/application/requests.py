@@ -32,12 +32,13 @@ MAX_PENDING_REPORTS = 20  # pending `wrong_block` per child (spec T-048 §2.1), 
 
 
 class RequestRefused(Exception):
-    """A child request the server refuses on purpose: ``status`` 404 / 409, ``code`` for the problem body."""
+    """A request refused on purpose: ``status`` 404 / 409, ``code`` and ``extra`` (codes only) for the problem body."""
 
-    def __init__(self, status: int, code: str) -> None:
+    def __init__(self, http_status: int, code: str, **extra: str) -> None:
         super().__init__(code)
-        self.status = status
+        self.status = http_status
         self.code = code
+        self.extra = extra
 
 
 @dataclass(frozen=True)

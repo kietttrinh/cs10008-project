@@ -154,7 +154,7 @@ async def _csrf_failed(_request: Request, _exc: Exception) -> JSONResponse:
 async def _request_refused(_request: Request, exc: Exception) -> JSONResponse:
     if not isinstance(exc, RequestRefused):  # a real check: asserts vanish under -O
         raise exc
-    return problem(exc.status, exc.code)  # a code only: never the subject of the request (NT2)
+    return problem(exc.status, exc.code, **exc.extra)  # codes only: never the subject of the request (NT2)
 
 
 async def _rate_limited(_request: Request, exc: Exception) -> JSONResponse:
