@@ -41,6 +41,7 @@ from ogk_server.application.command_envelope import CommandSigner
 from ogk_server.application.login import new_unknown_account_throttle
 from ogk_server.application.mail_jobs import MailJobQueue, MailQuota
 from ogk_server.application.mail_messages import MailTexts
+from ogk_server.application.mail_rows import SweepMailRows
 from ogk_server.application.presets import PresetCatalog
 from ogk_server.application.removals import ExpireIdleDevices
 from ogk_server.application.renew_policies import RenewPolicies
@@ -69,6 +70,7 @@ from ogk_server.settings import DEFAULT_MAX_BODY_BYTES, Settings, load_server_ke
 from ogk_server.web.routes import pages as web_pages
 from ogk_server.web.routes import router as web_router
 from ogk_server.workers.idle_devices import IdleDeviceWorker
+from ogk_server.workers.mail_rows import MailRowSweeper
 from ogk_server.workers.policy_renewal import PolicyRenewalWorker
 from ogk_server.workers.rollup import RollupWorker
 from ogk_server.workers.socket_sweeper import SocketSweeper
@@ -159,6 +161,7 @@ def _lifespan(settings: Settings | None, clock: Clock | None) -> Lifespan:
                 _start_idle_sweep(app, current),
                 _start_sweeper(app),
                 asyncio.create_task(app.state.mail_jobs.run()),  # one worker: mail jobs run one at a time
+                _start_mail_row_sweep(app),
             )
             workers = [t for t in started if t is not None]
             yield
@@ -305,6 +308,13 @@ def _start_idle_sweep(app: FastAPI, settings: Settings) -> asyncio.Task[None] | 
     state = app.state
     uow = SqlUnitOfWork(state.db.sessions, state.clock, device_cache=state.device_cache, command_hub=state.command_hub)
     return asyncio.create_task(IdleDeviceWorker(ExpireIdleDevices(uow, state.clock), settings.idle_sweep_sec).run())
+
+
+def _start_mail_row_sweep(app: FastAPI) -> asyncio.Task[None]:
+    """Deletes signup and reset rows older than 24 hours, once an hour (T-085 D5)."""
+    state = app.state
+    sweep = SweepMailRows(SqlUnitOfWork(state.db.sessions, state.clock), state.clock)
+    return asyncio.create_task(MailRowSweeper(sweep).run())
 
 
 def _start_sweeper(app: FastAPI) -> asyncio.Task[None]:
