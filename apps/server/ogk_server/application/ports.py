@@ -515,6 +515,72 @@ class ProfileRepo(Protocol):
         ...
 
 
+@dataclass(frozen=True)
+class RemovalRecord:
+    """One ``device_removal`` row: a child the PC must still erase (T-084 §3.10).
+
+    Owner: SV-Server · Task: T-094
+    """
+
+    device_id: uuid.UUID
+    child_id: uuid.UUID
+    created_at: datetime
+    last_cmd_id: uuid.UUID | None
+    last_issued_at: datetime | None
+    rejected_at: datetime | None
+    done_at: datetime | None
+
+
+class RemovalRepo(Protocol):
+    """``device_removal``: drives the signed ``deprovision`` until the PC reports ``done`` (T-094).
+
+    Written only by the server itself (unbind, ack, heartbeat): no actor, the callers already checked
+    who may touch the device.
+    """
+
+    async def upsert(self, device_id: uuid.UUID, child_id: uuid.UUID, now: datetime) -> None:
+        """Open (or re-open) the removal of the pair: ``created_at = now``, every other column cleared."""
+        ...
+
+    async def delete_pending(self, device_id: uuid.UUID, child_id: uuid.UUID) -> bool:
+        """A new bind of the pair cancels its open removal (for ``POST /devices/{did}/profiles``)."""
+        ...
+
+    async def open_for_device(self, device_id: uuid.UUID) -> list[RemovalRecord]:
+        """The removals of the device with ``done_at IS NULL``, oldest first."""
+        ...
+
+    async def mint(
+        self,
+        device_id: uuid.UUID,
+        child_id: uuid.UUID,
+        old_cmd_id: uuid.UUID | None,
+        new_cmd_id: uuid.UUID,
+        now: datetime,
+    ) -> bool:
+        """Record a new command for an open removal if its last one is still ``old_cmd_id`` (no race).
+
+        Sets ``last_cmd_id``, ``last_issued_at = now`` and clears ``rejected_at``. True if it won.
+        """
+        ...
+
+    async def close(
+        self, device_id: uuid.UUID, cmd_id: uuid.UUID, result: str, code: str, now: datetime
+    ) -> RemovalRecord | None:
+        """Apply the agent's answer to the open removal whose last command is ``cmd_id`` on ``device_id``.
+
+        ``done`` sets ``done_at``; ``rejected`` + ``expired`` clears the command so the next delivery
+        mints at once; any other ``rejected`` sets ``rejected_at`` (D3). None when no row matched.
+        """
+        ...
+
+    async def clear_wait(self, device_id: uuid.UUID) -> None:
+        """The agent changed version: stop waiting after its refusals (D3)."""
+        ...
+
+    async def open_count(self, device_id: uuid.UUID) -> int: ...
+
+
 class EnrollCodeRepo(Protocol):
     """Rows are found only by ``SHA256(code)``: knowing the code is the authorization."""
 
@@ -788,6 +854,7 @@ class UnitOfWork(Protocol):
     sessions: SessionRepo
     devices: DeviceRepo
     profiles: ProfileRepo
+    removals: RemovalRepo
     enroll_codes: EnrollCodeRepo
     refresh_tokens: RefreshTokenRepo
     policies: PolicyRepo

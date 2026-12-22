@@ -39,6 +39,7 @@ from ogk_server.application.ports import (
     NotFound,
     PolicyRecord,
     RefreshTokenRecord,
+    RemovalRecord,
     RenewablePolicy,
     RequestRecord,
     RollupEvent,
@@ -229,6 +230,93 @@ class SqlProfileRepo:
                 .where(DeviceProfile.device_id == device_id, DeviceProfile.child_id == child_id)
                 .values(last_policy_version=version)
             )
+
+
+class SqlRemovalRepo:
+    """``device_removal`` (T-084 §3.10). Owner: SV-Server · Task: T-094"""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._s = session
+
+    async def upsert(self, device_id: uuid.UUID, child_id: uuid.UUID, now: datetime) -> None:
+        reset = {"created_at": now, "last_cmd_id": None, "last_issued_at": None, "rejected_at": None, "done_at": None}
+        insert = postgresql.insert if self._s.get_bind().dialect.name == "postgresql" else sqlite.insert
+        stmt = insert(DeviceRemoval).values(device_id=device_id, child_id=child_id, **reset)
+        await self._s.execute(stmt.on_conflict_do_update(index_elements=["device_id", "child_id"], set_=reset))
+
+    async def delete_pending(self, device_id: uuid.UUID, child_id: uuid.UUID) -> bool:
+        stmt = delete(DeviceRemoval).where(
+            DeviceRemoval.device_id == device_id, DeviceRemoval.child_id == child_id, DeviceRemoval.done_at.is_(None)
+        )
+        return await _changed_one(self._s, stmt)
+
+    async def open_for_device(self, device_id: uuid.UUID) -> list[RemovalRecord]:
+        stmt = (
+            select(DeviceRemoval)
+            .where(DeviceRemoval.device_id == device_id, DeviceRemoval.done_at.is_(None))
+            .order_by(DeviceRemoval.created_at, DeviceRemoval.child_id)
+        )
+        return [_removal_record(row) for row in await self._s.scalars(stmt)]
+
+    async def mint(
+        self,
+        device_id: uuid.UUID,
+        child_id: uuid.UUID,
+        old_cmd_id: uuid.UUID | None,
+        new_cmd_id: uuid.UUID,
+        now: datetime,
+    ) -> bool:
+        last = DeviceRemoval.last_cmd_id.is_(None) if old_cmd_id is None else DeviceRemoval.last_cmd_id == old_cmd_id
+        stmt = (
+            update(DeviceRemoval)
+            .where(
+                DeviceRemoval.device_id == device_id,
+                DeviceRemoval.child_id == child_id,
+                DeviceRemoval.done_at.is_(None),
+                last,
+            )
+            .values(last_cmd_id=new_cmd_id, last_issued_at=now, rejected_at=None)
+        )
+        return await _changed_one(self._s, stmt)
+
+    async def close(
+        self, device_id: uuid.UUID, cmd_id: uuid.UUID, result: str, code: str, now: datetime
+    ) -> RemovalRecord | None:
+        if result == "done":
+            values: dict[str, Any] = {"done_at": now}
+        elif code == "expired":
+            values = {"last_cmd_id": None, "last_issued_at": None}
+        else:
+            values = {"rejected_at": now}
+        stmt = (
+            update(DeviceRemoval)
+            .where(
+                DeviceRemoval.device_id == device_id,
+                DeviceRemoval.last_cmd_id == cmd_id,
+                DeviceRemoval.done_at.is_(None),
+            )
+            .values(**values)
+            .returning(DeviceRemoval)
+        )
+        row = (await self._s.execute(stmt.execution_options(synchronize_session="fetch"))).scalar_one_or_none()
+        return None if row is None else _removal_record(row)
+
+    async def clear_wait(self, device_id: uuid.UUID) -> None:
+        await self._s.execute(
+            update(DeviceRemoval)
+            .where(DeviceRemoval.device_id == device_id, DeviceRemoval.done_at.is_(None))
+            .values(rejected_at=None)
+        )
+
+    async def open_count(self, device_id: uuid.UUID) -> int:
+        stmt = select(func.count()).where(DeviceRemoval.device_id == device_id, DeviceRemoval.done_at.is_(None))
+        return int(await self._s.scalar(stmt) or 0)
+
+
+def _removal_record(row: DeviceRemoval) -> RemovalRecord:
+    return RemovalRecord(
+        row.device_id, row.child_id, row.created_at, row.last_cmd_id, row.last_issued_at, row.rejected_at, row.done_at
+    )
 
 
 class SqlEnrollCodeRepo:

@@ -32,6 +32,7 @@ from ogk_server.infra.repositories import (
     SqlPolicyRepo,
     SqlProfileRepo,
     SqlRefreshTokenRepo,
+    SqlRemovalRepo,
     SqlReportRepo,
     SqlRollupRepo,
 )
@@ -61,6 +62,7 @@ class SqlUnitOfWork:
     sessions: SqlSessionRepo
     devices: SqlDeviceRepo
     profiles: SqlProfileRepo
+    removals: SqlRemovalRepo
     enroll_codes: SqlEnrollCodeRepo
     refresh_tokens: SqlRefreshTokenRepo
     policies: SqlPolicyRepo
@@ -100,6 +102,7 @@ class SqlUnitOfWork:
         self.sessions = SqlSessionRepo(self._session)
         self.devices = SqlDeviceRepo(self._session)
         self.profiles = SqlProfileRepo(self._session)
+        self.removals = SqlRemovalRepo(self._session)
         self.enroll_codes = SqlEnrollCodeRepo(self._session)
         self.refresh_tokens = SqlRefreshTokenRepo(self._session)
         self.policies = SqlPolicyRepo(self._session)
