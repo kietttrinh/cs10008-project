@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -22,8 +23,8 @@ from ogk_core.crypto.signing import sign, verify
 from ogk_core.domain.clock import TrustedTime
 from ogk_core.protocol.messages import COMMAND_KINDS, CommandAck, CommandBody
 from ogk_server.application.command_envelope import CommandSigner, wire_time
-from ogk_server.application.ports import CommandRecord
-from ogk_server.infra.field_cipher import PlainFieldCipher
+from ogk_server.application.ports import CommandRecord, EncryptedColumn, FieldDecryptError
+from ogk_server.infra.field_cipher import AesGcmFieldCipher
 from ogk_server.infra.models import COMMAND_KINDS as MODEL_KINDS
 
 KEY = Ed25519PrivateKey.generate()
@@ -40,25 +41,29 @@ class _Signer:
 
 
 class _Cipher:
-    """Visible in the test: an ``enc:`` prefix, so a missing decrypt shows up."""
+    """Visible in the test: ``enc:<row id>:<name>``, so a missing decrypt or a wrong row id shows up (T-051 AAD)."""
 
-    def encrypt(self, plaintext: str) -> str:
-        return f"enc:{plaintext}"
+    def encrypt(self, column: EncryptedColumn, row_id: uuid.UUID, plaintext: str) -> str:
+        assert column is EncryptedColumn.COMMAND_ACTOR_DISPLAY
+        return f"enc:{row_id}:{plaintext}"
 
-    def decrypt(self, stored: str) -> str:
-        assert stored.startswith("enc:")
-        return stored.removeprefix("enc:")
+    def decrypt(self, column: EncryptedColumn, row_id: uuid.UUID, stored: str) -> str:
+        assert column is EncryptedColumn.COMMAND_ACTOR_DISPLAY
+        prefix = f"enc:{row_id}:"
+        assert stored.startswith(prefix)
+        return stored.removeprefix(prefix)
 
 
 def _record(**changes: object) -> CommandRecord:
+    cmd_id = changes.pop("id", None) or uuid.uuid4()
     base: dict[str, object] = {
-        "id": uuid.uuid4(),
+        "id": cmd_id,
         "device_id": DEVICE,
         "child_id": CHILD,
         "kind": "add_minutes",
         "args": {"minutes": 15},
         "created_by": uuid.uuid4(),
-        "actor_display_enc": "enc:Mẹ",
+        "actor_display_enc": f"enc:{cmd_id}:Mẹ",
         "created_at": NOW,
         "not_after": NOW + timedelta(minutes=5),
         "status": "pending",
@@ -113,9 +118,18 @@ def test_f4_2_sign_system_is_ephemeral_and_unsigned_by_a_person() -> None:
     assert _signer().sign_system("refresh_policy", DEVICE, CHILD, NOW).body["cmd_id"] != env.body["cmd_id"]
 
 
-def test_f4_2_plain_cipher_is_accepted_too() -> None:
-    record = _record(actor_display_enc="Bố")
-    assert CommandSigner(_Signer(), PlainFieldCipher()).body(record)["actor_display"] == "Bố"
+def test_f4_2_actor_display_decrypts_with_the_real_cipher() -> None:
+    cipher, cmd_id = AesGcmFieldCipher(os.urandom(32)), uuid.uuid4()
+    record = _record(id=cmd_id, actor_display_enc=cipher.encrypt(EncryptedColumn.COMMAND_ACTOR_DISPLAY, cmd_id, "Bố"))
+    assert CommandSigner(_Signer(), cipher).body(record)["actor_display"] == "Bố"
+
+
+def test_f4_2_actor_display_of_another_command_does_not_decrypt() -> None:
+    """T-051 AAD: a name copied from another command row fails, it is never signed as is."""
+    cipher = AesGcmFieldCipher(os.urandom(32))
+    moved = cipher.encrypt(EncryptedColumn.COMMAND_ACTOR_DISPLAY, uuid.uuid4(), "Bố")
+    with pytest.raises(FieldDecryptError):
+        CommandSigner(_Signer(), cipher).body(_record(actor_display_enc=moved))
 
 
 # ---- contract: what the server signs is what the agent accepts ----------------------------------

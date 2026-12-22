@@ -270,6 +270,23 @@ async def test_f4_6_recorder_throttles_child_requests_on_monotonic_time(runtime:
     ]
 
 
+async def test_nt3_event_recorder_unchanged(runtime: Runtime) -> None:
+    # The request now also carries a coded reason and the session. The usage event must not change:
+    # same type, same subject rule, same 60 s throttle, same seven fields.
+    await runtime.recorder.start()
+    app_rule = AppRule("app:game.exe", "games", RuleVerdict.BLOCK, "Parent", None, "Game.exe")
+    await runtime.activate(app_rules=(app_rule,))
+    await runtime.bus.publish(ChildRequested("more_time", "", 15, "homework", 3))
+    await runtime.bus.publish(ChildRequested("more_time", "", 15, "other", 3))  # inside 60 s: throttled
+    await runtime.bus.publish(ChildRequested("wrong_block", "game.exe", 0, None, 3))
+    rows = runtime.outbox.batch()
+    assert [(row.type, row.subject) for row in rows] == [
+        ("unlock_request", "more_time"),
+        ("unlock_request", "Game.exe"),
+    ]
+    assert "reason" not in rows[0].model_dump() and "session_id" not in rows[0].model_dump()
+
+
 @pytest.mark.parametrize(("device", "child"), [(None, CHILD), (DEVICE, None)])
 async def test_nt2_recorder_requires_both_ids(runtime: Runtime, device: UUID | None, child: UUID | None) -> None:
     bus = EventBus()

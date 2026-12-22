@@ -77,9 +77,8 @@ class EnforcementGate:
         self._session_id = event.session_id
         self.open()
 
-    async def _on_tray_lost(self, _event: TrayLost) -> None:
-        # TrayLost has no session ID, so it refers to whichever tray opened the gate.
-        if self._is_open:
+    async def _on_tray_lost(self, event: TrayLost) -> None:
+        if event.session_id is None or event.session_id == self._session_id:
             self.close()
 
     async def _on_session_changed(self, event: SessionChanged) -> None:

@@ -17,7 +17,7 @@ from typing import Any
 
 from ogk_core.protocol.messages import SignedEnvelope
 
-from ogk_server.application.ports import CommandRecord, FieldCipher, PolicySigner
+from ogk_server.application.ports import CommandRecord, EncryptedColumn, FieldCipher, PolicySigner
 
 COMMAND_LIFETIME = timedelta(minutes=5)  # every command T-044 creates (03 §10.1)
 
@@ -46,7 +46,9 @@ class CommandSigner:
             "not_after": wire_time(record.not_after),
         }
         if record.actor_display_enc is not None:  # NT4: the child sees who sent it; system commands have none
-            body["actor_display"] = self._cipher.decrypt(record.actor_display_enc)
+            body["actor_display"] = self._cipher.decrypt(
+                EncryptedColumn.COMMAND_ACTOR_DISPLAY, record.id, record.actor_display_enc
+            )
         return body
 
     def sign(self, record: CommandRecord) -> SignedEnvelope:

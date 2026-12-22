@@ -1,4 +1,4 @@
-<!-- source: docs/01_PDD.md sha256: 8a0dfb97ccf71828afad33f9edc364a5951619d69b1f30bc530a3d1429932b85 — update this file whenever the source changes -->
+<!-- source: docs/01_PDD.md sha256: f56f550446e6b47898599529e8623ba335809f252d730e715b5c1dd7164fba78 — update this file whenever the source changes -->
 # 01 — Product Design Document (PDD)
 
 **Product:** OGK (Oversight-Guided Kids) — an application that helps manage children's computer use
@@ -28,7 +28,7 @@ Parents need a tool that helps their children use the computer within limits (ti
 | G1 | Accurate time limits | Usage clock error | ≤ ±30 s / hour |
 | G2 | Fast configuration response | Policy change → in effect on the child's PC | ≤ 60 s (p99) |
 | G3 | Near-instant urgent commands | Lock now / add time → in effect | ≤ 5 s (p99), in practice on LAN < 500 ms |
-| G4 | Effective web filtering | Block rate on the 50-domain set / false positives on the 20 education domains | ≥ 95% / 0 |
+| G4 | Effective web filtering | Block rate on the 30 domains to block in the 60-domain set / false positives on the 20 education domains | ≥ 95% / 0 |
 | G5 | Lightweight | Average agent CPU when idle / service RAM | < 1% / < 60 MB |
 | G6 | Network-frugal | Background agent ↔ server traffic | < 3 MB/day |
 | G7 | Secure | No High-severity vulnerability in review (IDOR, CSRF, MITM, policy forgery) | 0 |
@@ -85,7 +85,7 @@ Priority notation: **[M]** Must · **[S]** Should · **[C]** Could. Each require
 |----|-----|-----------|---------------------|
 | F2.1 | M | Allow/block lists for apps by process name **and SHA-256** of the executable | Renaming `notepad.exe` → `game.exe` is still correctly identified as Notepad |
 | F2.2 | M | When blocking: terminate the process and show an explanation window | Observed in the demo; `blocked_app` event |
-| F2.3 | M | Web filtering via a local DNS proxy on 127.0.0.1:53 (and `[::1]:53`), blocking a domain and all its subdomains | ≥ 95% of the 50-domain set; 0 false positives / 20 education domains |
+| F2.3 | M | Web filtering via a local DNS proxy on 127.0.0.1:53 (and `[::1]:53`), blocking a domain and all its subdomains | ≥ 95% of the 30 domains to block in the 60-domain set (10 simulated + 8 social + 7 games + 5 DoH, under the signed demo policy; strict: ≥ 29/30); 0/20 education domains blocked |
 | F2.4 | M | 6 categories: education, entertainment, social media, games, not age-appropriate, uncategorized; preset for ages 6–11 | Table of ≥ 200 entries submitted (`data/categories.csv`) |
 | F2.5 | M | Enforce SafeSearch via DNS (CNAME to `forcesafesearch.google.com`, `strict.bing.com`, `restrict.youtube.com`, `safe.duckduckgo.com`) | `nslookup www.google.com 127.0.0.1` returns the forcesafesearch CNAME; the browser shows "SafeSearch on" |
 | F2.6 | S | Detect and disable DNS-over-HTTPS (DoH) / DNS-over-TLS (DoT) | The 5 DoH endpoints in the test set are blocked; canary `use-application-dns.net` → NXDOMAIN; browser policy disables DoH |

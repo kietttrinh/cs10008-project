@@ -260,9 +260,11 @@ class EventBatch(BaseModel):
 class EventBatchReceipt(BaseModel):
     """The answer to ``POST /events:batch``, by ``eid``. Read by the agent → ``extra="ignore"``.
 
-    ``rejected`` (spec T-084 §3.2) lists rows of a child not bound to the device: stored nowhere,
-    and the agent drops them instead of retrying, so one stale row never blocks a sibling's uploads.
-    An older agent ignores the key. Filled by T-040.
+    ``rejected`` (spec T-084 §3.2) lists rows the server will never store: a child not bound to the
+    device (``child_not_bound``), or a ``ts`` without UTC offset, more than 10 minutes ahead or older
+    than 90 days (``ts_out_of_window``, spec T-040 Q1). The agent drops them for good instead of
+    retrying, so one stale row never blocks a sibling's uploads. An older agent ignores the key.
+    Filled by T-040.
     """
 
     model_config = ConfigDict(extra="ignore")

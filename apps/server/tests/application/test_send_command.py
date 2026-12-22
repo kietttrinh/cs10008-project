@@ -16,7 +16,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from ogk_core.crypto.signing import verify
 from ogk_core.protocol.messages import CommandBody, SignedEnvelope
 from ogk_server.application.command_envelope import CommandSigner
-from ogk_server.application.ports import Actor, NotFound
+from ogk_server.application.ports import Actor, EncryptedColumn, NotFound
 from ogk_server.application.profiles import SingleChildBindings
 from ogk_server.application.send_command import SendCommand
 from ogk_server.infra.clock import FixedClock
@@ -37,11 +37,17 @@ NOW = datetime(2026, 12, 19, 10, 0, 0, 987654, tzinfo=UTC)
 
 
 class _Cipher:
-    def encrypt(self, plaintext: str) -> str:
-        return f"enc:{plaintext}"
+    """Visible in the test: ``enc:<row id>:<name>``, so a missing decrypt or a wrong row id shows up (T-051 AAD)."""
 
-    def decrypt(self, stored: str) -> str:
-        return stored.removeprefix("enc:")
+    def encrypt(self, column: EncryptedColumn, row_id: uuid.UUID, plaintext: str) -> str:
+        assert column is EncryptedColumn.COMMAND_ACTOR_DISPLAY
+        return f"enc:{row_id}:{plaintext}"
+
+    def decrypt(self, column: EncryptedColumn, row_id: uuid.UUID, stored: str) -> str:
+        assert column is EncryptedColumn.COMMAND_ACTOR_DISPLAY
+        prefix = f"enc:{row_id}:"
+        assert stored.startswith(prefix)
+        return stored.removeprefix(prefix)
 
 
 class RecordingPusher:
@@ -115,7 +121,7 @@ async def test_f4_2_send_command_actor_display(db: Database, seed: Seed) -> None
     await _use_case(db, pusher)(_parent(family, "Mẹ"), family.device_id, family.child_id, "unlock", 30, IP)
     async with db.read_sessions() as session:
         row = (await session.execute(select(Command))).scalar_one()
-    assert row.actor_display_enc == "enc:Mẹ"
+    assert row.actor_display_enc == f"enc:{row.id}:Mẹ"  # sealed to its own command id
     [(_, envelope)] = pusher.sent
     body = CommandBody.model_validate(verify({KID: KEY.public_key()}, envelope))
     assert (body.actor_display, body.args.minutes, body.child_id) == ("Mẹ", 30, str(family.child_id))
@@ -158,7 +164,7 @@ async def test_f4_2_send_command_display_fits_the_agent(
     assert body.actor_display == signed
     async with db.read_sessions() as session:
         row = (await session.execute(select(Command))).scalar_one()
-    assert row.actor_display_enc == (None if signed is None else f"enc:{signed}")
+    assert row.actor_display_enc == (None if signed is None else f"enc:{row.id}:{signed}")
 
 
 async def test_f4_2_send_command_idor_404(db: Database, seed: Seed) -> None:

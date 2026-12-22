@@ -1,4 +1,4 @@
-<!-- source: docs/05_IMPLEMENTATION.md sha256: 8f47a4926956284ee4af8a7f8cddc1ef6ac3b305914c0166fabcf24dedc74fbe — update this file whenever the source changes -->
+<!-- source: docs/05_IMPLEMENTATION.md sha256: 4324457e2179a3daf795ed4b3f8db01e73a35c603c7c5d73e1027fddb551dd30 — update this file whenever the source changes -->
 # 05 — Detailed implementation guide
 
 > From a blank machine to the demo. Each step has concrete commands, skeleton code and a "Definition of Done". The core has been moved into `packages/` and `apps/` and **its tests already pass** (the originals are still kept in [`reference/`](../../reference/)) (pytest, Linux) for the core: domain (schedule, time counting, clock-tamper protection), DnsGuard (UDP+TCP, pipeline, SafeSearch, cache) and server (idempotent ingest, anti-IDOR, command signing, WebSocket). The parts that call Windows APIs (service, WMI, DPAPI, firewall, tray) are skeletons that **must be tried out on Windows** during implementation.
@@ -629,17 +629,13 @@ To create the pipe with an ACL using pywin32, call `win32pipe.CreateNamedPipe(r"
 
 ### 4.11 Launching and supervising the tray (NT1)
 
-```python
-class TrayLauncher(Module):
-    async def ensure_tray(self, session_id: int) -> None:
-        for attempt in range(3):
-            if await self.ipc.wait_hello(session_id, timeout=10):
-                self.state.tray_ok = True
-                return
-            self.platform.launch_in_session(session_id, TRAY_EXE)  # WTSQueryUserToken + CreateProcessAsUser
-        self.state.tray_ok = False
-        await self.bus.publish(EnforcementSuspended(reason="tray_unavailable"))  # NT1: no UI → no enforcement
-```
+The LocalSystem service starts the installed `ogk-tray.exe` on the physical console. On service start, the session must be active and have a logged-on user. A console logon or connect can also start supervision. Windows process creation runs on a worker thread. The launcher checks that the user's primary token belongs to that session, is non-elevated and has at most medium integrity. It launches on the visible desktop with the user's profile and locale and restricts Qt's plugin paths to the installed bundle.
+
+The installer pins the image at `%ProgramW6432%\OGK\ogk-tray\ogk-tray.exe`, using `%ProgramFiles%` if `ProgramW6432` is absent. The launcher checks for reparse points along the unresolved path and throughout the tray bundle. It checks the owner and write permissions on the executable, its bundle and its parents through Program Files. The executable stays open without write or delete sharing during process creation, and its final path is checked by handle. The installer folder's ACL protects the bundle after launch. Stop the service before upgrading. The named pipe checks the connecting process's image by handle before reading a frame and still requires a matching console session.
+
+`TraySupervisor` owns launches in both lock modes. It waits up to 10 seconds for a `Hello` from the selected process. A token or environment that is still becoming ready is retried after waits of 1, 2 and 4 seconds. A launch fault counts immediately, and an early process exit is retried after 2 seconds. If a tray stops responding or misses its greeting, the supervisor checks its image again by handle before terminating it and starting a replacement. After three consecutive failures it publishes `TrayUnavailable("tray_unavailable")` once and retries every 30 seconds. An accepted greeting or a console logon or connect resets the failure count. Logoff, console disconnect and service stop cancel pending waits. `LockCoordinator` drives the overlay and asks the supervisor to recover after a tray loss.
+
+The gate opens on an accepted `Hello`. A closed gate suspends enforcement (`SUSPENDED_NO_UI`). Explorer can restart and leave a healthy pipe but remove the icon. A separate readiness contract is needed to close the gate in that case. Until T-084 maps accounts to profiles, enforcement follows the console session, including when the parent is logged on there. See the [Windows acceptance checklist](../guides/WINDOWS_TESTING.md#t-101-tray-launch-and-recovery).
 
 ### 4.12 Tray UI (PySide6)
 
@@ -690,7 +686,7 @@ After=network.target
 [Service]
 User=ogk
 WorkingDirectory=/opt/ogk
-EnvironmentFile=/etc/ogk/env          # OGK_TOKEN_KEY_FILE/_KID, OGK_POLICY_KEY_FILE/_KID, OGK_DATA_KEY, OGK_DATABASE_URL, OGK_TRUSTED_PROXIES (chmod 600)
+EnvironmentFile=/etc/ogk/env          # OGK_TOKEN_KEY_FILE/_KID, OGK_POLICY_KEY_FILE/_KID, OGK_DATA_KEY_FILE, OGK_LOOKUP_KEY_FILE, OGK_DATABASE_URL, OGK_TRUSTED_PROXIES (chmod 600)
 # --forwarded-allow-ips must equal OGK_TRUSTED_PROXIES (see §3.1)
 ExecStart=/opt/ogk/.venv/bin/uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1 --workers 1 --ws-ping-interval 120 --ws-ping-timeout 20 --ws-max-size 16384
 Restart=always

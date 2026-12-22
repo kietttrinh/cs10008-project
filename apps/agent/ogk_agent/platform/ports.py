@@ -20,6 +20,7 @@ from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Event
 from typing import Literal, Protocol
 
 # ---------------------------------------------------------------- lock screen (T-079)
@@ -62,17 +63,48 @@ class LockPresenter(Protocol):
         """Ask the user-session UI to dismiss the lock screen up to `generation`."""
 
 
-class TrayLauncher(Protocol):
-    """Starts the user-session tray process inside a specific Windows session.
+@dataclass(frozen=True, slots=True)
+class LaunchResult:
+    """Outcome of one launch call, with the identity of the tray started.
 
-    Owner: SV-Client · Task: T-079
+    Owner: SV-Client · Task: T-101
     """
 
-    async def launch_in_session(self, session_id: int) -> bool:
-        """Launch the tray in `session_id`; return True if the process was started."""
+    status: Literal["launched", "not_ready", "fault"]
+    code: str
+    pid: int | None = None
+    creation_time: int | None = None
+
+
+class TrayLauncher(Protocol):
+    """Start and manage the pinned tray process.
+
+    Owner: SV-Client · Task: T-101
+    """
+
+    async def launch_in_session(self, session_id: int, *, cancelled: Event | None = None) -> LaunchResult:
+        """Launch the tray in the requested session."""
+
+    async def is_running(self, pid: int) -> bool:
+        """Check whether the pinned process is still alive."""
+
+    async def terminate(self, pid: int) -> None:
+        """End the process only after verifying its image and recorded identity."""
 
 
 # ---------------------------------------------------------------- named pipe (T-015)
+
+
+@dataclass(frozen=True, slots=True)
+class PipePeer:
+    """Identity captured from a connected client after its image was verified.
+
+    Owner: SV-Client · Task: T-101
+    """
+
+    session_id: int | None
+    pid: int | None = None
+    creation_time: int | None = None
 
 
 class NamedPipeApi(Protocol):
@@ -103,8 +135,8 @@ class NamedPipeApi(Protocol):
     def write(self, pipe: object, data: bytes, abort: object) -> bool:
         """True only when all of `data` was written."""
 
-    def client_session(self, pipe: object) -> int | None:
-        """Windows session of the connected client process, or None when unknown."""
+    def client_peer(self, pipe: object) -> PipePeer | None:
+        """Return the verified peer, or None when its identity cannot be trusted."""
 
     def disconnect(self, pipe: object) -> None:
         """Drop the client so the instance can be connected again. Never raises."""
@@ -374,13 +406,18 @@ class DohStatus:
     dns_rules: int = 0
 
 
+type DotRuleStatus = Literal["ok", "mismatch", "missing"]
+
+
 class DohBlocker(Protocol):
     """Closes the DNS-over-HTTPS side doors. Everything OGK creates is named `OGK ...`."""
 
-    def apply(self, endpoints: Sequence[DohEndpoint], *, allow_proxy: bool = False) -> None:
-        """Apply DNS protections and optionally leave browser proxies enabled.
+    def apply(
+        self, endpoints: Sequence[DohEndpoint], *, allow_proxy: bool = False, dot_server: str | None = None
+    ) -> None:
+        """Apply DNS protections with optional browser proxies and a strict DoT resolver.
 
-        Owner: SV-Client · Task: T-081
+        Owner: SV-Client · Tasks: T-081, T-082
         """
 
     def restore(self) -> None:
@@ -390,6 +427,12 @@ class DohBlocker(Protocol):
         """
 
     def status(self) -> DohStatus: ...
+
+    def dot_exemption_status(self, address: str | None) -> DotRuleStatus:
+        """Compare the active 853 rules with the plan for this resolver (`None`: no exemption) without changing them.
+
+        Owner: SV-Client · Task: T-082
+        """
 
 
 # ---------------------------------------------------------------- port 53 owner (T-031)

@@ -17,6 +17,7 @@ class FakeSessionInfo:
     """
 
     def __init__(self, active: int | None = None, pids: Mapping[int, int] | None = None) -> None:
+        self.logged_on = True
         self._active = active
         self._pids: dict[int, int] = dict(pids or {})  # copied: later edits by the caller must not leak in
 
@@ -32,6 +33,9 @@ class FakeSessionInfo:
 
     def active_console_session(self) -> int | None:
         return self._active
+
+    def logged_on_console_session(self) -> int | None:
+        return self._active if self.logged_on else None
 
     def session_of_pid(self, pid: int) -> int | None:
         return self._pids.get(pid)

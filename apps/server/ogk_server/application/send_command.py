@@ -27,6 +27,7 @@ from ogk_server.application.ports import (
     Actor,
     CommandPusher,
     CommandRecord,
+    EncryptedColumn,
     FieldCipher,
     NewCommand,
     NotFound,
@@ -94,20 +95,21 @@ class SendCommand:
         self, actor: Actor, sender: uuid.UUID, child_id: uuid.UUID, kind: str, minutes: int | None
     ) -> NewCommand:
         now = self._clock.wall().replace(microsecond=0)  # whole seconds: the signed times round-trip exactly
+        cmd_id = uuid.uuid4()  # chosen first: the sender's name is sealed to this row (spec T-051 D1)
         return NewCommand(
-            id=uuid.uuid4(),
+            id=cmd_id,
             child_id=child_id,
             kind=kind,
             args={} if minutes is None else {"minutes": minutes},
             created_by=sender,
-            actor_display_enc=self._encrypted_display(actor.display),
+            actor_display_enc=self._encrypted_display(cmd_id, actor.display),
             created_at=now,
             not_after=now + COMMAND_LIFETIME,
         )
 
-    def _encrypted_display(self, display: str | None) -> str | None:
+    def _encrypted_display(self, cmd_id: uuid.UUID, display: str | None) -> str | None:
         name = display_for_child(display)
-        return None if name is None else self._cipher.encrypt(name)
+        return None if name is None else self._cipher.encrypt(EncryptedColumn.COMMAND_ACTOR_DISPLAY, cmd_id, name)
 
     async def _store(
         self, actor: Actor, device_id: uuid.UUID, command: NewCommand, minutes: int | None, ip: str | None

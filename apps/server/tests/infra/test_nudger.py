@@ -6,6 +6,7 @@ Owner: SV-Server · Task: T-044
 from __future__ import annotations
 
 import asyncio
+import os
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -13,7 +14,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from ogk_core.protocol.messages import SignedEnvelope
 from ogk_server.application.command_envelope import CommandSigner
 from ogk_server.infra.clock import FixedClock
-from ogk_server.infra.field_cipher import PlainFieldCipher
+from ogk_server.infra.field_cipher import AesGcmFieldCipher
 from ogk_server.infra.nudger import NUDGE_WINDOW_SEC, HubPolicyNudger
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.settings import SigningKey
@@ -63,7 +64,7 @@ def _build(connected: dict[uuid.UUID, list[uuid.UUID]]) -> tuple[HubPolicyNudger
     clock = FixedClock(datetime(2026, 12, 19, 10, 0, 0, tzinfo=UTC))
     hub, timers = FakeHub(connected), Timers(clock)
     signer = CommandSigner(
-        Ed25519PolicySigner(SigningKey("srv-test", Ed25519PrivateKey.generate())), PlainFieldCipher()
+        Ed25519PolicySigner(SigningKey("srv-test", Ed25519PrivateKey.generate())), AesGcmFieldCipher(os.urandom(32))
     )
     return HubPolicyNudger(hub, signer, clock, sleep=timers.sleep), hub, clock, timers  # type: ignore[arg-type]
 

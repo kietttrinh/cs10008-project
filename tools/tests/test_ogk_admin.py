@@ -47,7 +47,7 @@ def database(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib
         )
         session.add(parent)
         session.flush()
-        child = Child(parent_id=parent.id, display_name_enc="An", birth_year=2016)
+        child = Child(parent_id=parent.id, display_name_enc="An", birth_year_enc="2016")
         session.add(child)
         session.flush()
         session.add(Device(child_id=child.id, fingerprint_hash="f" * 64, agent_pubkey=b"k" * 32, hostname_enc="AN-PC"))
@@ -59,6 +59,7 @@ def database(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib
         "OGK_POLICY_KEY_FILE": _key(tmp_path / "p.key", Ed25519PrivateKey.generate().private_bytes_raw()),
         "OGK_POLICY_KID": "srv-2026-12",
         "OGK_LOOKUP_KEY_FILE": _key(tmp_path / "l.key", LOOKUP_KEY),
+        "OGK_DATA_KEY_FILE": _key(tmp_path / "d.key", os.urandom(32)),
         "OGK_PUBLIC_ORIGIN": "https://ogk.example",
         "SUDO_USER": "alice",
     }

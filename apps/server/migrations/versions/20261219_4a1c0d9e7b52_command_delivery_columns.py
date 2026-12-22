@@ -5,7 +5,7 @@ backfilled: the child of the command's device, and ``created_at + 5 minutes``. B
 the table on SQLite; PostgreSQL gets plain ALTERs.
 
 Revision ID: 4a1c0d9e7b52
-Revises: c1aee2860fb3
+Revises: 2bdfe649c67d
 Create Date: 2026-12-19 14:02:11
 
 Owner: SV-Server · Task: T-044
@@ -17,7 +17,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "4a1c0d9e7b52"  # pragma: allowlist secret (Alembic revision id, not a secret)
-down_revision: str | Sequence[str] | None = "c1aee2860fb3"  # pragma: allowlist secret
+down_revision: str | Sequence[str] | None = "2bdfe649c67d"  # pragma: allowlist secret
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

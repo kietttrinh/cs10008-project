@@ -56,7 +56,7 @@ def log_level() -> str:
 
 
 @pytest.fixture
-def settings(tmp_path: Path, db: Database, log_level: str) -> Settings:
+def settings(tmp_path: Path, db: Database, log_level: str, data_key: bytes) -> Settings:
     """Points at the same SQLite file as the `db` fixture, which already holds the schema."""
     return Settings(
         database_url=f"sqlite+aiosqlite:///{tmp_path / 'ogk.db'}",
@@ -65,6 +65,7 @@ def settings(tmp_path: Path, db: Database, log_level: str) -> Settings:
         policy_key_file=_key_file(tmp_path / "policy.key"),
         policy_kid="srv-2026-11",
         lookup_key_file=_raw_file(tmp_path / "lookup.key", os.urandom(32)),
+        data_key_file=_raw_file(tmp_path / "data.key", data_key),
         public_origin=PUBLIC_ORIGIN,
         log_level=log_level,
     )

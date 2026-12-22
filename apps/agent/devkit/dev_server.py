@@ -15,6 +15,7 @@ import hmac
 import json
 import secrets
 import uuid
+import zlib
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -30,6 +31,7 @@ from fastapi import (
     FastAPI,
     Header,
     HTTPException,
+    Request,
     Response,
     WebSocket,
     WebSocketDisconnect,
@@ -39,8 +41,8 @@ from fastapi import (
 from fastapi.responses import JSONResponse
 from ogk_core.crypto.signing import sign
 from ogk_core.domain.events import UsageEvent
-from ogk_core.protocol.messages import EventBatch, Heartbeat, HeartbeatResponse, SignedEnvelope
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from ogk_core.protocol.messages import EventBatch, EventBatchReceipt, Heartbeat, HeartbeatResponse, SignedEnvelope
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 log = structlog.get_logger()
 
@@ -48,6 +50,8 @@ CommandKind = Literal["lock", "unlock", "add_minutes", "refresh_policy", "purge"
 _ACCESS_EXPIRES_SEC = 900
 _REFRESH_EXPIRES_SEC = 30 * 24 * 3600
 _COMMAND_TTL = timedelta(minutes=5)
+_MAX_INFLATED_BATCH = 512 * 1024
+_GZIP_WINDOW_BITS = 16 + zlib.MAX_WBITS
 
 
 class CommandAckIn(BaseModel):
@@ -421,26 +425,65 @@ def _register_sync_routes(router: APIRouter, state: DevServerState) -> None:
         return JSONResponse(content=state.current_policy.model_dump(mode="json"), headers={"ETag": etag})
 
 
-def _register_event_and_ack_routes(router: APIRouter, state: DevServerState) -> None:
-    """Register event batch ingestion and command acknowledgement routes."""
+async def _inflate_event_body(request: Request) -> bytes:
+    inflated = bytearray()
+    decoder = zlib.decompressobj(_GZIP_WINDOW_BITS)
+    try:
+        async for chunk in request.stream():
+            while chunk:
+                if decoder.eof:
+                    decoder = zlib.decompressobj(_GZIP_WINDOW_BITS)
+                # Read one byte past the remaining allowance so an oversized body is detected at once.
+                inflated.extend(decoder.decompress(chunk, _MAX_INFLATED_BATCH + 1 - len(inflated)))
+                if len(inflated) > _MAX_INFLATED_BATCH:
+                    raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail="event_batch_too_large")
+                chunk = decoder.unused_data
+    except zlib.error:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="invalid_gzip") from None
+    if not decoder.eof:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="invalid_gzip")
+    return bytes(inflated)
+
+
+async def _read_event_batch(request: Request) -> EventBatch:
+    encodings = request.headers.getlist("Content-Encoding")
+    if not encodings:
+        body = await request.body()
+    elif len(encodings) == 1 and encodings[0].lower() == "gzip":
+        body = await _inflate_event_body(request)
+    else:
+        raise HTTPException(status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, detail="event_batch_encoding")
+    try:
+        return EventBatch.model_validate_json(body)
+    except ValidationError:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="invalid_event_batch") from None
+
+
+def _register_event_route(router: APIRouter, state: DevServerState) -> None:
+    """Register the event batch ingestion route."""
 
     @router.post("/events:batch")
     async def ingest_events(
-        batch: EventBatch,
+        request: Request,
         authorization: Annotated[str | None, Header()] = None,
-    ) -> dict[str, list[str]]:
+    ) -> EventBatchReceipt:
         device = _require_device(state, authorization)
-        accepted: list[str] = []
-        duplicate: list[str] = []
+        batch = await _read_event_batch(request)
+        accepted: list[uuid.UUID] = []
+        duplicate: list[uuid.UUID] = []
         for event in batch.events:
             if event.device_id != device.device_id or event.child_id != device.child_id:
                 raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="event_owner_mismatch")
             if event.eid in state.seen_events:
-                duplicate.append(str(event.eid))
+                duplicate.append(event.eid)
             else:
                 state.seen_events[event.eid] = event
-                accepted.append(str(event.eid))
-        return {"accepted": accepted, "duplicate": duplicate}
+                accepted.append(event.eid)
+        return EventBatchReceipt(accepted=accepted, duplicate=duplicate)
+
+
+def _register_ack_route(router: APIRouter, state: DevServerState) -> None:
+    """Register the command acknowledgement route."""
 
     @router.post("/commands/{cmd_id}/ack", status_code=status.HTTP_204_NO_CONTENT)
     async def ack_command(
@@ -507,7 +550,8 @@ def _build_agent_router(state: DevServerState) -> APIRouter:
     """Build `/api/v1` routes matching the shared agent-server wire contract."""
     router = APIRouter(prefix="/api/v1")
     _register_sync_routes(router, state)
-    _register_event_and_ack_routes(router, state)
+    _register_event_route(router, state)
+    _register_ack_route(router, state)
     _register_request_auth_ws_routes(router, state)
     return router
 

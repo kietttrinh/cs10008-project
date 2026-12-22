@@ -11,6 +11,7 @@ Owner: SV-Server · Task: T-012
 
 from __future__ import annotations
 
+import os
 import uuid
 from typing import TYPE_CHECKING, Any
 
@@ -22,7 +23,7 @@ from ogk_server.application.heartbeat import RecordHeartbeat
 from ogk_server.application.ports import DeviceRecord
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
-from ogk_server.infra.field_cipher import PlainFieldCipher
+from ogk_server.infra.field_cipher import AesGcmFieldCipher
 from ogk_server.infra.models import AuditLog, Device
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.uow import SqlUnitOfWork
@@ -38,7 +39,7 @@ DEPROVISIONED = "device.deprovisioned"
 def command_signer() -> CommandSigner:
     """A signer with a throwaway key: these tests only look at the response, not at the signatures."""
     key = SigningKey("srv-test", Ed25519PrivateKey.generate())
-    return CommandSigner(Ed25519PolicySigner(key), PlainFieldCipher())
+    return CommandSigner(Ed25519PolicySigner(key), AesGcmFieldCipher(os.urandom(32)))
 
 
 class FakeBindings:
