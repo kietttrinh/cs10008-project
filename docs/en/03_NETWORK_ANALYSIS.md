@@ -1,4 +1,4 @@
-<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 1ce4867b6881e6cc08e77c169f9c02b762d7573e510c7ffccd8a42b9338795c7 — update this file whenever the source changes -->
+<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 5960c87c7196f8224a31061f8289ede8dcafdaa34b8f2ef4f44a942cb3827114 — update this file whenever the source changes -->
 # 03 — Analysing the project from a Computer Networks perspective
 
 > This is the **main grading focus** ("systems and network programming techniques"). Each OGK feature is dissected along the layered model, with real byte counts and references to the lecture slides of **Kurose & Ross, *Computer Networking: A Top-Down Approach*, v9.0** in the form `[Ch-slide]`, e.g. `[2-76]` = Chapter 2, slide 76.
@@ -714,9 +714,9 @@ Nodal delay = processing + queuing + transmission + propagation `[1-47]`…`[1-4
 | `deprovision` (T-094, per removal) | 393 B JSON once (WS frame 477 B on Ethernet, 82 % payload), plus ≈ 0.35 KB ack; an agent without the kind refuses with `unknown_kind` and gets it once an hour: 24 × (393 B + ack) ≈ 18 KB/day; an agent that drops it without answering gets it on the ≈ 6 beats of its 5-minute life once an hour: 24 × 6 × 393 B ≈ 57 KB/day | < 0.06 |
 | Token refresh | 96 × ~0.93 KB (on the existing HTTP/2 connection) | ≈ 0.09 |
 | Upstream DNS | Same with or without OGK (the cache even reduces it) | — |
-| **Total, WS up** | | **≈ 2.85 MB** with batched events (< 3 MB, goal G6, with little margin); **≈ 3.1–3.3 MB** with today's per-round flushes (above G6) |
+| **Total, WS up** | | **≈ 2.94 MB** with batched events (1 570 beats + pings + events + token refresh, the same figure as the 1-profile row below; < 3 MB, goal G6, with little margin: a day with a policy change or a removal adds up to ≈ 0.1 MB); **≈ 3.1–3.3 MB** with today's per-round flushes (above G6) |
 
-**WS down.** The agent beats every 10 s, so 8 640 × 1.18 KB ≈ **10.2 MB/day** of heartbeats; with events, policy and token refresh (no WS ping/pong) the total is ≈ **10.4 MB/day**. The G6 total of 2.85 MB therefore holds only with the WS up; with the WS down for long it is exceeded by design, and the demo must say so. (The heartbeat limit, 12/min/device with burst 6, is not reached: 6 beats a minute.)
+**WS down.** The agent beats every 10 s, so 8 640 × 1.18 KB ≈ **10.2 MB/day** of heartbeats; with events, policy and token refresh (no WS ping/pong) the total is ≈ **10.4 MB/day**. The G6 total of 2.94 MB therefore holds only with the WS up; with the WS down for long it is exceeded by design, and the demo must say so. (The heartbeat limit, 12/min/device with burst 6, is not reached: 6 beats a minute.)
 
 Large lists change the Policy row: about 15 downloads of a policy at the server's caps (≈ 0.16 MB each) in one day already push the WS-up total past G6, so few saves matter there. Caddy's `encode` does not help the agent, which sends `Accept-Encoding: identity`, so the whole body crosses the wire (T-020 measurement: a signature covers the whole body, so a delta is not possible without a protocol change).
 

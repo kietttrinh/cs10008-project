@@ -84,7 +84,7 @@ Khi phụ huynh đăng ký hoặc yêu cầu đặt lại mật khẩu (T-085), 
 | Trường | Mục đích | Thời hạn | Ai xem |
 |--------|---------|----------|--------|
 | `kind` (`more_time` / `wrong_block`) | NT3 — trẻ có tiếng nói | 90 ngày | Phụ huynh; trẻ |
-| `subject` (miền/ứng dụng bị chặn) | Phụ huynh biết trẻ khiếu nại cái gì | 90 ngày | Phụ huynh; trẻ |
+| `subject` (miền/ứng dụng bị chặn: **tên host đầy đủ hoặc chỉ tên file `.exe`, không bao giờ là URL, đường dẫn hay tiêu đề cửa sổ**) | Phụ huynh biết trẻ khiếu nại cái gì | 90 ngày | Phụ huynh; trẻ |
 | `minutes` | Số phút xin thêm | 90 ngày | Phụ huynh; trẻ |
 | `reason` (một trong `homework` / `unfinished` / `other`, chỉ với `more_time`) | Lý do xin thêm giờ — **trẻ chọn từ danh sách, không tự gõ chữ**, nên không thu văn bản tự do | 90 ngày | Phụ huynh; trẻ |
 | `device_id` | Biết gửi thêm giờ tới máy nào khi phụ huynh duyệt | 90 ngày | Không hiển thị |

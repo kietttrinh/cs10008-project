@@ -713,9 +713,9 @@ sequenceDiagram
 | `deprovision` (T-094, mỗi lần gỡ) | 393 B JSON một lần (khung WS 477 B trên Ethernet, 82 % là dữ liệu), cộng ack ≈ 0.35 KB; agent chưa biết loại lệnh này từ chối bằng `unknown_kind` và nhận lại mỗi giờ: 24 × (393 B + ack) ≈ 18 KB/ngày; agent bỏ lệnh mà không trả lời thì nhận lệnh trên ≈ 6 nhịp trong 5 phút sống của nó, mỗi giờ một lần: 24 × 6 × 393 B ≈ 57 KB/ngày | < 0.06 |
 | Làm mới token | 96 × ~0.93 KB (trên kết nối HTTP/2 sẵn có) | ≈ 0.09 |
 | DNS upstream | Có cũng như không có OGK (cache còn giảm bớt) | — |
-| **Tổng, WS sống** | | **≈ 2.85 MB** khi gom lô sự kiện (< 3 MB mục tiêu G6, còn rất ít dư); **≈ 3.1–3.3 MB** với cách gửi mỗi vòng hiện tại (vượt G6) |
+| **Tổng, WS sống** | | **≈ 2.94 MB** khi gom lô sự kiện (1 570 nhịp + ping + sự kiện + làm mới token, cùng con số với dòng 1 hồ sơ ở bảng dưới; < 3 MB mục tiêu G6, còn rất ít dư: ngày có đổi policy hoặc gỡ trẻ cộng thêm tới ≈ 0,1 MB); **≈ 3.1–3.3 MB** với cách gửi mỗi vòng hiện tại (vượt G6) |
 
-**WS đứt.** Agent gửi heartbeat mỗi 10 s nên 8 640 × 1,18 KB ≈ **10,2 MB/ngày** chỉ riêng heartbeat; cộng sự kiện, policy và làm mới token (không có ping/pong WS) thì tổng ≈ **10,4 MB/ngày**. Tổng 2,85 MB của G6 vì vậy chỉ đúng khi WS sống; khi WS đứt kéo dài mức này bị vượt theo thiết kế và bản demo phải nói rõ. (Giới hạn heartbeat 12/phút/thiết bị, burst 6 không bị chạm: 6 nhịp mỗi phút.)
+**WS đứt.** Agent gửi heartbeat mỗi 10 s nên 8 640 × 1,18 KB ≈ **10,2 MB/ngày** chỉ riêng heartbeat; cộng sự kiện, policy và làm mới token (không có ping/pong WS) thì tổng ≈ **10,4 MB/ngày**. Tổng 2,94 MB của G6 vì vậy chỉ đúng khi WS sống; khi WS đứt kéo dài mức này bị vượt theo thiết kế và bản demo phải nói rõ. (Giới hạn heartbeat 12/phút/thiết bị, burst 6 không bị chạm: 6 nhịp mỗi phút.)
 
 Danh sách lớn làm thay đổi dòng Policy: khoảng 15 lần tải một policy ở mức trần của server (mỗi lần ≈ 0,16 MB) trong một ngày đã đẩy tổng khi WS sống vượt G6, nên việc ít lưu là quan trọng ở đó. Caddy `encode` không giúp được agent vì agent gửi `Accept-Encoding: identity`, nên cả body đi qua đường truyền (số đo của T-020: chữ ký phủ cả body nên không thể gửi phần chênh lệch nếu không đổi giao thức).
 
