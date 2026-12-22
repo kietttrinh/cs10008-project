@@ -10,7 +10,9 @@ Order of spec T-084 §3.1, tested on a database with rows:
 
 ``command.child_id`` was already added by T-044 (``4a1c0d9e7b52``). The downgrade refuses, and changes
 nothing, unless every device has exactly one binding: a PC with several children, or a revoked PC
-(no binding left), cannot get its single ``child_id`` back. It is meant for development only.
+(no binding left), cannot get its single ``child_id`` back. It also refuses while a ``device_removal``
+is open: dropping it would leave a child's data on a PC with nothing left to erase it. It is meant for
+development only.
 
 Revision ID: f002f7072264
 Revises: 4a1c0d9e7b52
@@ -106,6 +108,9 @@ def downgrade() -> None:
     )
     if bad.scalar_one():
         raise RuntimeError("downgrade refused: some devices do not have exactly one bound child (T-094)")
+    open_removals = op.get_bind().execute(sa.text("SELECT count(*) FROM device_removal WHERE done_at IS NULL"))
+    if open_removals.scalar_one():
+        raise RuntimeError("downgrade refused: open device removals, a PC must still erase a child (T-094)")
     with op.batch_alter_table("device", schema=None) as batch_op:
         batch_op.add_column(sa.Column("child_id", sa.Uuid(), nullable=True))
         batch_op.add_column(sa.Column("last_policy_version", sa.Integer(), nullable=True))

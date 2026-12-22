@@ -543,3 +543,23 @@ def test_f4_1_migration_downgrade_refuses_multi_binding(alembic_cfg: Config, eng
     with pytest.raises(RuntimeError, match="exactly one bound child"):
         command.downgrade(alembic_cfg, BEFORE_T094)
     assert "device_profile" in _tables(engine)
+
+
+def test_f4_1_migration_downgrade_refuses_open_removals(alembic_cfg: Config, engine: Engine) -> None:
+    """Review #140: an open ``device_removal`` (a PC that must still erase a child) is never dropped silently."""
+    command.upgrade(alembic_cfg, BEFORE_T094)
+    _seed_before_t094(engine)
+    command.upgrade(alembic_cfg, "head")
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM device WHERE id = :d"), {"d": D_AN_OLD})  # every PC has one binding
+        conn.execute(
+            text("INSERT INTO device_removal (device_id, child_id, created_at) VALUES (:d, :c, CURRENT_TIMESTAMP)"),
+            {"d": D_AN, "c": uuid.uuid4().hex},
+        )
+    with pytest.raises(RuntimeError, match="open device removals"):
+        command.downgrade(alembic_cfg, BEFORE_T094)
+    assert "device_removal" in _tables(engine)
+    with engine.begin() as conn:  # a finished removal may go
+        conn.execute(text("UPDATE device_removal SET done_at = CURRENT_TIMESTAMP"))
+    command.downgrade(alembic_cfg, BEFORE_T094)
+    assert "device_removal" not in _tables(engine)
