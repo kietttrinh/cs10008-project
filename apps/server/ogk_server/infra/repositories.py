@@ -159,6 +159,22 @@ class SqlDeviceRepo:
         rows = await self._s.execute(select(Device.id, Device.status, Device.last_seen).order_by(Device.id))
         return [DeviceSummary(row.id, row.status, row.last_seen) for row in rows]
 
+    async def idle_before(self, cutoff: datetime, limit: int) -> list[uuid.UUID]:
+        latest = (
+            select(DeviceRemoval.device_id, func.max(DeviceRemoval.created_at).label("at"))
+            .group_by(DeviceRemoval.device_id)
+            .subquery()
+        )
+        bound = select(DeviceProfile.device_id).where(DeviceProfile.device_id == Device.id).exists()
+        stmt = (
+            select(Device.id)
+            .outerjoin(latest, latest.c.device_id == Device.id)
+            .where(Device.status == "active", ~bound, func.coalesce(Device.last_seen, latest.c.at) <= cutoff)
+            .order_by(Device.id)
+            .limit(limit)
+        )
+        return list((await self._s.scalars(stmt)).all())
+
     async def revoke(self, device_id: uuid.UUID, actor: Actor) -> bool:
         """Active → revoked, ownership checked in the UPDATE itself (04 §5.5). True if it changed."""
         stmt = update(Device).where(Device.id == device_id, Device.status == "active").values(status="revoked")

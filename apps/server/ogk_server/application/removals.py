@@ -18,14 +18,20 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime, timedelta
+from typing import Any
 
+import structlog
+from ogk_core.domain.clock import Clock
 from ogk_core.protocol.messages import SignedEnvelope
 
 from ogk_server.application.command_envelope import COMMAND_LIFETIME, CommandSigner
 from ogk_server.application.ports import Actor, RemovalRecord, UnitOfWork
 
+log = structlog.get_logger(__name__)
+
 REMOVAL_RETRY = timedelta(hours=1)  # wait after a refusal that an immediate retry would repeat (D3)
 IDLE_TIMEOUT = timedelta(days=30)  # the refresh-token lifetime: an idle PC silent that long is revoked
+IDLE_BATCH = 100  # idle PCs revoked in one round; a full round runs the next one at once
 
 
 async def remove_binding(
@@ -50,7 +56,7 @@ async def finished(uow: UnitOfWork, device_id: uuid.UUID) -> bool:
     return not await uow.profiles.bound_children(device_id) and await uow.removals.open_count(device_id) == 0
 
 
-async def retire_device(uow: UnitOfWork, device_id: uuid.UUID, action: str) -> bool:
+async def retire_device(uow: UnitOfWork, device_id: uuid.UUID, action: str, new: dict[str, Any] | None = None) -> bool:
     """Revoke an idle PC for the system, delete its refresh tokens, audit ``action``. False if not active.
 
     ``devices.revoke`` drops the join rows; the commit evicts the cache and closes the socket (4403).
@@ -58,8 +64,31 @@ async def retire_device(uow: UnitOfWork, device_id: uuid.UUID, action: str) -> b
     if not await uow.devices.revoke(device_id, Actor.system()):
         return False
     await uow.refresh_tokens.delete_of_device(device_id)
-    await uow.audit.append(Actor.system(), None, action, f"device:{device_id}")
+    await uow.audit.append(Actor.system(), None, action, f"device:{device_id}", new=new)
     return True
+
+
+class ExpireIdleDevices:
+    """Revoke idle PCs silent for ``IDLE_TIMEOUT``, at most ``IDLE_BATCH`` a round (D4). Returns the count.
+
+    An idle PC always has a removal row (it became idle by an unbinding; a cleaned one is revoked at
+    once), so a PC that never sent a heartbeat counts from its latest removal. Silence counts, not
+    refusals: an agent that heartbeats without knowing ``deprovision`` stays idle (spec §5).
+    """
+
+    def __init__(self, uow: UnitOfWork, clock: Clock) -> None:
+        self._uow = uow
+        self._clock = clock
+
+    async def __call__(self) -> int:
+        revoked = 0
+        async with self._uow as uow:
+            for device_id in await uow.devices.idle_before(self._clock.wall() - IDLE_TIMEOUT, IDLE_BATCH):
+                revoked += await retire_device(uow, device_id, IDLE_EXPIRED, new={"idle_since_days": IDLE_TIMEOUT.days})
+            await uow.commit()
+        if revoked:
+            log.info("idle_devices_expired", revoked=revoked)
+        return revoked
 
 
 class RemovalDelivery:

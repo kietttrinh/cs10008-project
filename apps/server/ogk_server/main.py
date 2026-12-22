@@ -36,6 +36,7 @@ from ogk_server.api.v1.ws import router as ws_router
 from ogk_server.application.command_envelope import CommandSigner
 from ogk_server.application.login import new_unknown_account_throttle
 from ogk_server.application.presets import PresetCatalog
+from ogk_server.application.removals import ExpireIdleDevices
 from ogk_server.application.renew_policies import RenewPolicies
 from ogk_server.application.rollup import RollUpUsage
 from ogk_server.auth.device_cache import DeviceStatusCache
@@ -59,6 +60,7 @@ from ogk_server.infra.ws_hub import CLOSE_GOING_AWAY, InMemoryCommandHub
 from ogk_server.settings import DEFAULT_MAX_BODY_BYTES, Settings, load_server_keys
 from ogk_server.web.routes import pages as web_pages
 from ogk_server.web.routes import router as web_router
+from ogk_server.workers.idle_devices import IdleDeviceWorker
 from ogk_server.workers.policy_renewal import PolicyRenewalWorker
 from ogk_server.workers.rollup import RollupWorker
 from ogk_server.workers.socket_sweeper import SocketSweeper
@@ -134,7 +136,12 @@ def _lifespan(settings: Settings | None, clock: Clock | None) -> Lifespan:
         workers: list[asyncio.Task[None]] = []
         try:
             _wire(app, current, clock if clock is not None else SystemClock())
-            started = (_start_renewal(app, current), _start_rollup(app, current), _start_sweeper(app))
+            started = (
+                _start_renewal(app, current),
+                _start_rollup(app, current),
+                _start_idle_sweep(app, current),
+                _start_sweeper(app),
+            )
             workers = [t for t in started if t is not None]
             yield
         finally:
@@ -236,6 +243,15 @@ def _start_rollup(app: FastAPI, settings: Settings) -> asyncio.Task[None] | None
     reads = SqlUnitOfWork(state.db.read_sessions, state.clock, read_only=True)  # reads never queue for the write lock
     roll_up = RollUpUsage(SqlUnitOfWork(state.db.sessions, state.clock), state.clock, reads)
     return asyncio.create_task(RollupWorker(roll_up, settings.rollup_sec).run())
+
+
+def _start_idle_sweep(app: FastAPI, settings: Settings) -> asyncio.Task[None] | None:
+    """Revokes idle PCs silent for 30 days (T-094 D4); ``OGK_IDLE_SWEEP_SEC=0`` turns it off."""
+    if settings.idle_sweep_sec == 0:
+        return None
+    state = app.state
+    uow = SqlUnitOfWork(state.db.sessions, state.clock, device_cache=state.device_cache, command_hub=state.command_hub)
+    return asyncio.create_task(IdleDeviceWorker(ExpireIdleDevices(uow, state.clock), settings.idle_sweep_sec).run())
 
 
 def _start_sweeper(app: FastAPI) -> asyncio.Task[None]:

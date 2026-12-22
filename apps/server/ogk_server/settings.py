@@ -8,7 +8,7 @@ confirm an email. A fourth key, the *data* key, encrypts the ``*_enc`` columns w
 (spec T-051); it must differ from the lookup key, so one leaked file never opens both. A key file
 holds 32 raw bytes, is readable by its owner only (``chmod 600``) and is never committed (04 §5.1).
 
-Owner: SV-Server · Task: T-011, T-050, T-051
+Owner: SV-Server · Task: T-011, T-050, T-051, T-094
 """
 
 from __future__ import annotations
@@ -63,6 +63,8 @@ class Settings(BaseSettings):
     policy_renewal_sec: int = Field(default=3600, ge=0, le=86_400)
     # Seconds between daily-rollup rounds (F3.2, spec T-041); 0 turns the worker off.
     rollup_sec: int = Field(default=300, ge=0, le=3_600)
+    # Seconds between idle-device rounds (F4.1, spec T-094 D4); 0 turns the worker off.
+    idle_sweep_sec: int = Field(default=3600, ge=0, le=86_400)
     lookup_key_file: Path
     data_key_file: Path  # AES-256-GCM of the *_enc columns (spec T-051 D4)
     # The dashboard's origin, e.g. ``https://ogk.example``: the CSRF ``Origin`` check (T-050) and the

@@ -5,9 +5,10 @@ Owner: SV-Server · Task: T-094
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
 import pytest
@@ -19,12 +20,13 @@ from ogk_server.application.command_envelope import CommandSigner
 from ogk_server.application.heartbeat import RecordHeartbeat
 from ogk_server.application.ports import Actor, DeviceRecord, EncryptedColumn, NewCommand, NotFound
 from ogk_server.application.profiles import UnbindProfile
-from ogk_server.application.removals import REMOVAL_RETRY, RemovalDelivery
+from ogk_server.application.removals import IDLE_BATCH, IDLE_TIMEOUT, REMOVAL_RETRY, ExpireIdleDevices, RemovalDelivery
 from ogk_server.infra.bindings import SqlProfileBindings
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import AuditLog, Device, DeviceProfile, DeviceRemoval, RefreshToken
 from ogk_server.infra.uow import SqlUnitOfWork
+from ogk_server.workers.idle_devices import IdleDeviceWorker
 from sqlalchemy import func, select
 
 if TYPE_CHECKING:
@@ -366,3 +368,92 @@ async def _count_open(db: Database, device_id: uuid.UUID) -> int:
     async with db.sessions() as session:
         stmt = select(func.count()).where(DeviceRemoval.device_id == device_id, DeviceRemoval.done_at.is_(None))
         return int(await session.scalar(stmt) or 0)
+
+
+# --- idle timeout -------------------------------------------------------------------------------
+
+
+async def _set_last_seen(db: Database, device_id: uuid.UUID, at: datetime | None) -> None:
+    async with db.sessions() as session, session.begin():
+        (await session.get_one(Device, device_id)).last_seen = at
+
+
+async def _expire(db: Database, clock: FixedClock) -> int:
+    return await ExpireIdleDevices(SqlUnitOfWork(db.sessions, clock), clock)()
+
+
+async def test_idle_device_expires(db: Database, clock: FixedClock, seed: Seed, add_sibling: AddSibling) -> None:
+    idle, recent, bound = await seed(), await seed(), await seed()
+    for family in (idle, recent):
+        await _unbind(db, clock)(Actor.parent(family.parent_id), family.device_id, family.child_id, IP)
+    await _add_token(db, idle.device_id, clock)
+    await _set_last_seen(db, idle.device_id, clock.wall() - IDLE_TIMEOUT)  # exactly 30 days: expired
+    await _set_last_seen(db, recent.device_id, clock.wall() - IDLE_TIMEOUT + timedelta(hours=1))  # 29 d 23 h
+    await _set_last_seen(db, bound.device_id, clock.wall() - timedelta(days=90))  # silent, but still bound
+    assert await _expire(db, clock) == 1
+    statuses = [await _status(db, f.device_id) for f in (idle, recent, bound)]
+    assert statuses == ["revoked", "active", "active"]
+    assert await _count(db, RefreshToken) == 0
+    async with db.sessions() as session:
+        removals = set((await session.scalars(select(DeviceRemoval.device_id))).all())
+        last = await session.scalar(select(AuditLog).order_by(AuditLog.seq.desc()).limit(1))
+    assert removals == {recent.device_id}
+    assert last is not None
+    assert (last.action, last.target, last.ip, last.actor_role, last.new_value) == (
+        "device.idle_expired", f"device:{idle.device_id}", None, "system", {"idle_since_days": 30},
+    )  # fmt: skip
+    assert await _expire(db, clock) == 0  # nothing left
+
+
+async def test_f4_1_never_seen_idle_device_counts_from_its_latest_removal(
+    db: Database, clock: FixedClock, seed: Seed, add_sibling: AddSibling
+) -> None:
+    family = await seed()
+    sibling = await add_sibling(family)
+    unbind, parent = _unbind(db, clock), Actor.parent(family.parent_id)
+    await unbind(parent, family.device_id, family.child_id, IP)
+    clock.advance(timedelta(days=10))
+    await unbind(parent, family.device_id, sibling, IP)  # the latest removal: 10 days later
+    await _set_last_seen(db, family.device_id, None)
+    clock.advance(IDLE_TIMEOUT - timedelta(minutes=1))
+    assert await _expire(db, clock) == 0
+    clock.advance(timedelta(minutes=1))
+    assert await _expire(db, clock) == 1
+
+
+async def test_f4_1_idle_worker_survives_errors() -> None:
+    rounds = 0
+
+    async def expire() -> int:
+        nonlocal rounds
+        rounds += 1
+        if rounds == 1:
+            raise RuntimeError("database is locked")
+        return 0
+
+    slept: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        if rounds == 2:
+            raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await IdleDeviceWorker(expire, 3600, sleep).run()
+    assert (rounds, slept) == (2, [3600, 3600])
+
+
+async def test_f4_1_idle_worker_goes_on_after_a_full_batch() -> None:
+    counts = [IDLE_BATCH, 3]
+    slept: list[float] = []
+
+    async def expire() -> int:
+        return counts.pop(0)
+
+    async def sleep(seconds: float) -> None:
+        slept.append(seconds)
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await IdleDeviceWorker(expire, 3600, sleep).run()
+    assert (counts, slept) == ([], [3600])

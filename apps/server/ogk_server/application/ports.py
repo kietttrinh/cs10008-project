@@ -471,6 +471,11 @@ class DeviceRepo(Protocol):
         """Every device, for the operator CLI (``system`` only, else ``NotFound``)."""
         ...
 
+    async def idle_before(self, cutoff: datetime, limit: int) -> list[uuid.UUID]:
+        """Active devices with no binding whose last heartbeat (or, never seen, latest removal) is at or before
+        ``cutoff``: the idle timeout (T-094). At most ``limit``, by id."""
+        ...
+
     async def revoke(self, device_id: uuid.UUID, actor: Actor) -> bool:
         """Set an active device to ``revoked``; True only if this call changed it (so audit once).
 
