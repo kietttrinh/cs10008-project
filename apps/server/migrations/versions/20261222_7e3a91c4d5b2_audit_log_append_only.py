@@ -13,7 +13,7 @@ will relax the DELETE trigger to rows older than 365 days. A later revision that
 ``audit_log`` (``batch_alter_table``) must drop and recreate these triggers.
 
 Revision ID: 7e3a91c4d5b2
-Revises: 2bdfe649c67d
+Revises: f002f7072264
 Create Date: 2026-12-22 12:00:00
 
 Owner: SV-Server · Task: T-047
@@ -24,7 +24,7 @@ from collections.abc import Sequence
 from alembic import op
 
 revision: str = "7e3a91c4d5b2"  # pragma: allowlist secret (Alembic revision id, not a secret)
-down_revision: str | Sequence[str] | None = "2bdfe649c67d"  # pragma: allowlist secret (Alembic revision id)
+down_revision: str | Sequence[str] | None = "f002f7072264"  # pragma: allowlist secret (Alembic revision id)
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
