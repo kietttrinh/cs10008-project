@@ -186,7 +186,7 @@ def get_issue_enroll_code(request: Request, uow: UnitOfWork = Depends(get_uow)) 
 
 def get_send_command(request: Request, uow: UnitOfWork = Depends(get_uow)) -> SendCommand:  # noqa: B008
     state = request.app.state
-    return SendCommand(uow, state.command_signer, state.command_pusher, state.bindings, state.field_cipher, state.clock)
+    return SendCommand(uow, state.command_signer, state.command_pusher, state.field_cipher, state.clock)
 
 
 async def command_device(

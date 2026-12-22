@@ -18,7 +18,6 @@ from ogk_core.protocol.messages import CommandBody, SignedEnvelope
 from ogk_server.application.command_envelope import CommandSigner
 from ogk_server.application.ports import Actor, EncryptedColumn, NotFound
 from ogk_server.application.send_command import SendCommand
-from ogk_server.infra.bindings import SqlProfileBindings
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import AuditLog, Command
@@ -75,7 +74,6 @@ def _use_case(db: Database, pusher: RecordingPusher) -> SendCommand:
         SqlUnitOfWork(db.sessions, FixedClock(NOW)),
         signer,
         pusher,
-        SqlProfileBindings(db.read_sessions),
         _Cipher(),
         FixedClock(NOW),
     )
