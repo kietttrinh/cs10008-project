@@ -9,7 +9,11 @@ Rate limits key IPv6 clients by their ``/64`` (``rate_limit_key``): one home or 
 a whole ``/64`` and can pick any address in it, so a per-address key would give it 2^64 buckets.
 The audit log keeps the exact address.
 
-Owner: SV-Server · Task: T-011, T-050
+A request whose ``X-Forwarded-For`` comes from a peer that is not trusted logs one WARNING
+``forwarded_for_untrusted_peer`` per process (no address): behind a proxy missing from
+``OGK_TRUSTED_PROXIES`` every client shares the proxy's bucket (spec T-085 §3.8).
+
+Owner: SV-Server · Task: T-011, T-050, T-085
 """
 
 from __future__ import annotations
@@ -17,9 +21,12 @@ from __future__ import annotations
 from collections.abc import Collection
 from ipaddress import IPv4Address, IPv6Address, IPv6Network, ip_address
 
+import structlog
 from fastapi import Request
 
 IPAddress = IPv4Address | IPv6Address
+log = structlog.get_logger(__name__)
+_warned_untrusted = False
 
 
 def _parse(text: str) -> IPAddress | None:
@@ -44,7 +51,10 @@ def real_client_ip(peer: str | None, x_forwarded_for: str | None, trusted_proxie
     peer_ip = _parse(peer) if peer is not None else None
     if peer_ip is None:
         return "unknown"
-    if peer_ip not in trusted_proxies or not x_forwarded_for:
+    if not x_forwarded_for:
+        return str(peer_ip)
+    if peer_ip not in trusted_proxies:
+        _warn_untrusted_once()
         return str(peer_ip)
     for hop in reversed(x_forwarded_for.split(",")):
         address = _parse(hop)
@@ -53,6 +63,13 @@ def real_client_ip(peer: str | None, x_forwarded_for: str | None, trusted_proxie
         if address not in trusted_proxies:
             return str(address)
     return str(peer_ip)
+
+
+def _warn_untrusted_once() -> None:
+    global _warned_untrusted
+    if not _warned_untrusted:
+        _warned_untrusted = True
+        log.warning("forwarded_for_untrusted_peer")
 
 
 def rate_limit_key(ip: str) -> str:

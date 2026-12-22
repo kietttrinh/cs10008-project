@@ -6,6 +6,11 @@ are wired (T-041 / T-020).
 ``GET /login`` (T-050 / T-025) issues the login form's pre-session CSRF token (purpose ``login``),
 sets the ``__Host-ogk_pre`` cookie it is bound to, and renders ``login.html`` with ``LoginVM`` and
 ``Cache-Control: no-store``.
+
+T-085 pages (``/register``, ``/complete-signup``; ``/forgot-password`` and ``/reset-password``):
+each issues the pre-session token of its form and renders ``AnonymousFormVM``. The templates are
+SV-UI's (T-096); until a template exists its page answers 404 (spec T-085 §0 D1). A link page
+gets ``Referrer-Policy: no-referrer`` too: its token travels in the URL fragment.
 """
 
 from __future__ import annotations
@@ -20,11 +25,13 @@ from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.datastructures import FormData
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
+from jinja2 import TemplateNotFound
 from ogk_core.domain.schedule import Schedule
 from ogk_core.i18n.translator import Translator
 
-from ogk_server.auth.presession import LOGIN, PreSessionCsrf
+from ogk_server.auth.presession import LOGIN, SIGNUP_CONFIRM, SIGNUP_REQUEST, PreSessionCsrf
 from ogk_server.web.viewmodels import (
+    AnonymousFormVM,
     ChildSummaryVM,
     LayoutVM,
     LoginVM,
@@ -123,7 +130,12 @@ async def login_page(request: Request, lang: str | None = None) -> HTMLResponse:
     tr = _translator(chosen_lang)
     presession: PreSessionCsrf = request.app.state.presession
     cookie, token = presession.issue(LOGIN)
-    vm = LoginVM(csrf_token=token)
+    state = request.app.state
+    vm = LoginVM(
+        csrf_token=token,
+        registration_open=getattr(state, "registration_open", False),
+        password_reset_available=getattr(state, "mail_enabled", False),
+    )
     response = templates.TemplateResponse(
         request=request,
         name="login.html",
@@ -144,6 +156,66 @@ async def login_page(request: Request, lang: str | None = None) -> HTMLResponse:
     )
     response.headers.append("set-cookie", PreSessionCsrf.cookie(cookie))
     return response
+
+
+_NO_STORE = {"Cache-Control": "no-store"}
+_LINK_PAGE = {**_NO_STORE, "Referrer-Policy": "no-referrer"}
+
+
+def anonymous_form_page(
+    request: Request, *, purpose: str, template: str, enabled: bool, link_minutes: int, link_page: bool
+) -> HTMLResponse:
+    """A page holding one anonymous T-085 form: 404 when its flow is off or its template is missing."""
+    if not enabled:
+        raise HTTPException(status_code=404, detail="not_found")
+    try:
+        templates.env.get_template(template)
+    except TemplateNotFound:
+        raise HTTPException(status_code=404, detail="not_found") from None  # T-096 adds the template
+    tr = _translator(request.cookies.get("ogk_lang"))
+    presession: PreSessionCsrf = request.app.state.presession
+    cookie, token = presession.issue(purpose)
+    response = templates.TemplateResponse(
+        request=request,
+        name=template,
+        context={
+            "vm": AnonymousFormVM(csrf_token=token, link_minutes=link_minutes),
+            "t": tr.t,
+            "fmt": tr,
+            "lang": tr.locale,
+            "csrf_token": token,
+            "hide_nav": True,
+        },
+        headers=_LINK_PAGE if link_page else _NO_STORE,
+    )
+    response.headers.append("set-cookie", PreSessionCsrf.cookie(cookie))
+    return response
+
+
+@pages.get("/register", response_class=HTMLResponse)
+async def register_page(request: Request) -> HTMLResponse:
+    """Step 1 of signup: the email and the hidden ``homepage`` field (spec T-085 §3.2)."""
+    return anonymous_form_page(
+        request,
+        purpose=SIGNUP_REQUEST,
+        template="register.html",
+        enabled=request.app.state.registration_open,
+        link_minutes=15,
+        link_page=False,
+    )
+
+
+@pages.get("/complete-signup", response_class=HTMLResponse)
+async def complete_signup_page(request: Request) -> HTMLResponse:
+    """Step 2 of signup: display name and password; the token is in the fragment (spec T-085 §3.15)."""
+    return anonymous_form_page(
+        request,
+        purpose=SIGNUP_CONFIRM,
+        template="complete_signup.html",
+        enabled=request.app.state.registration_open,
+        link_minutes=15,
+        link_page=True,
+    )
 
 
 @router.get("/static/{filename:path}")

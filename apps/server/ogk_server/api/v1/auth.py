@@ -56,7 +56,7 @@ login_router = APIRouter(route_class=limited_before_the_body(login_guard))
 router = APIRouter(route_class=limited_before_the_body(parent_ip_rate_limit))
 
 
-def _email(value: str) -> str:
+def email_shape(value: str) -> str:
     """The T-085 §3.5 shape check on the normalised form; the use case normalises again to hash it."""
     if not is_valid_email(normalise_email(value)):
         raise ValueError("invalid email")
@@ -66,7 +66,7 @@ def _email(value: str) -> str:
 class LoginRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    email: Annotated[str, Field(min_length=3, max_length=EMAIL_MAX_BYTES), AfterValidator(_email)]
+    email: Annotated[str, Field(min_length=3, max_length=EMAIL_MAX_BYTES), AfterValidator(email_shape)]
     password: Annotated[str, Field(min_length=1, max_length=PASSWORD_MAX)]
 
 

@@ -5,7 +5,7 @@ Clients (the agent, the tray's translations) switch on ``code`` and never parse 
 Validation errors list *where* the input is wrong (``loc``, ``type``, ``msg``) but never echo the
 input itself: it may be a pairing code or a token.
 
-Owner: SV-Server · Task: T-011, T-012, T-020, T-032, T-040, T-041, T-050, T-051
+Owner: SV-Server · Task: T-011, T-012, T-020, T-032, T-040, T-041, T-050, T-051, T-085
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ import structlog
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from ogk_core.protocol.display_name import DisplayNameError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ogk_server.api.body import BodyRejected
@@ -33,10 +34,12 @@ from ogk_server.application.enroll import (
 from ogk_server.application.heartbeat import DeviceMismatch, DeviceNotActive, HeartbeatError
 from ogk_server.application.ingest_events import EventQuotaExceeded
 from ogk_server.application.login import AccountLocked, InvalidCredentials, NotAuthenticated
+from ogk_server.application.password_rules import PasswordRuleError
 from ogk_server.application.policy_changes import RuleLimitReached, RuleRejected
 from ogk_server.application.policy_sync import ChildIdRequired, NoPolicy
 from ogk_server.application.ports import FieldDecryptError, NotFound
 from ogk_server.application.publish_policy import PolicyConflict
+from ogk_server.application.signup import SignupLinkInvalid
 from ogk_server.application.tokens import InvalidRefresh
 from ogk_server.auth.sessions import CsrfFailed
 
@@ -146,6 +149,22 @@ async def _consent_outdated(_request: Request, _exc: Exception) -> JSONResponse:
     return problem(409, "consent_outdated")  # the page was built for an older PRIVACY.md: reload it
 
 
+async def _signup_link_invalid(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(400, "signup_link_invalid")  # unknown, used, expired, malformed or taken: one code
+
+
+async def _password_rule(_request: Request, exc: Exception) -> JSONResponse:
+    if not isinstance(exc, PasswordRuleError):  # a real check: asserts vanish under -O
+        raise exc
+    return problem(422, exc.code)  # ``password_length`` / ``password_same``; the value is never echoed
+
+
+async def _display_name(_request: Request, exc: Exception) -> JSONResponse:
+    if not isinstance(exc, DisplayNameError):  # a real check: asserts vanish under -O
+        raise exc
+    return problem(422, f"name_{exc.code}")  # ``name_invalid`` / ``name_reserved`` (spec T-085 §3.6)
+
+
 async def _csrf_failed(_request: Request, _exc: Exception) -> JSONResponse:
     return problem(403, "csrf_failed")
 
@@ -226,6 +245,9 @@ def install_problem_handlers(app: FastAPI) -> None:
     app.add_exception_handler(ChildIdRequired, _child_id_required)
     app.add_exception_handler(NotAuthenticated, _not_authenticated)
     app.add_exception_handler(CsrfFailed, _csrf_failed)
+    app.add_exception_handler(SignupLinkInvalid, _signup_link_invalid)
+    app.add_exception_handler(PasswordRuleError, _password_rule)
+    app.add_exception_handler(DisplayNameError, _display_name)
     app.add_exception_handler(InvalidCredentials, _invalid_credentials)
     app.add_exception_handler(AccountLocked, _account_locked)
     app.add_exception_handler(ChildLimitReached, _child_limit)
