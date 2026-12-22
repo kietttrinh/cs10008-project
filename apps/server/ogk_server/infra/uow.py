@@ -43,6 +43,8 @@ _REPOS = (
     "parents",
     "sessions",
     "devices",
+    "profiles",
+    "removals",
     "enroll_codes",
     "refresh_tokens",
     "policies",

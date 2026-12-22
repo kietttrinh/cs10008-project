@@ -86,6 +86,17 @@ async def test_repositories_are_gone_after_the_block(uow: SqlUnitOfWork) -> None
         _ = uow.policies
 
 
+async def test_every_repository_is_gone_after_the_block(uow: SqlUnitOfWork) -> None:
+    """Review #140: each repository the class declares (``profiles``, ``removals`` included) is removed."""
+    names = list(SqlUnitOfWork.__annotations__)
+    assert {"profiles", "removals"} <= set(names)
+    async with uow:
+        pass
+    for name in names:
+        with pytest.raises(AttributeError):
+            getattr(uow, name)
+
+
 async def test_policies_are_reachable_inside_the_block(seed: Seed, uow: SqlUnitOfWork) -> None:
     """T-012: the heartbeat and GET /policy read the child's latest policy through the unit of work."""
     family = await seed()
