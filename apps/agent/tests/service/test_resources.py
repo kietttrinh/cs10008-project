@@ -1,5 +1,6 @@
 """Exercise real resource files in provisioned and checkout layouts."""
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -179,3 +180,85 @@ def test_t064_server_url_host_returns_only_a_valid_dns_host_name(url: object, ex
     from ogk_agent.service import resources
 
     assert resources.server_url_host(url) == expected
+
+
+# ---------------------------------------------------------------- T-060: frozen (installed) layout
+
+
+def _fake_frozen_install(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, Path]:
+    """Pretend to run from a PyInstaller onedir build; return (provisioned, bundle data, exe-side data).
+
+    The module's own `__file__` is moved to an empty tree so the real checkout's `data/` folder (which the
+    tests do run inside) cannot answer. Without that, these tests would pass even with no frozen lookup.
+    """
+    from ogk_agent.service import resources
+
+    nowhere = tmp_path / "nowhere" / "ogk_agent" / "service" / "resources.py"
+    monkeypatch.setattr(resources, "__file__", str(nowhere))
+    install = tmp_path / "Program Files" / "OGK" / "ogk-service"
+    bundle = install / "_internal"
+    (bundle / "data").mkdir(parents=True)
+    (install / "data").mkdir()
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(bundle), raising=False)
+    monkeypatch.setattr(sys, "executable", str(install / "ogk-service.exe"))
+    provisioned = tmp_path / "provisioned"
+    provisioned.mkdir()
+    return provisioned, bundle / "data", install / "data"
+
+
+def test_t060_frozen_resources_found(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ogk_agent.service import resources
+
+    provisioned, bundle_data, _ = _fake_frozen_install(tmp_path, monkeypatch)
+    (bundle_data / "nt6_allowlist.json").write_text('{"domains":["frozen.test"]}', encoding="utf-8")
+    (bundle_data / "doh_endpoints.csv").write_text("host,ip,note\nfrozen.resolver.test,192.0.2.9,x\n", encoding="utf-8")
+
+    assert resources.find_nt6_allowlist(provisioned) == frozenset({"frozen.test"})
+    assert resources.find_doh_endpoints(provisioned) == (DohEndpoint("frozen.resolver.test", ("192.0.2.9",)),)
+
+
+def test_t060_frozen_resources_next_to_the_exe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ogk_agent.service import resources
+
+    provisioned, _, exe_data = _fake_frozen_install(tmp_path, monkeypatch)
+    (exe_data / "nt6_allowlist.json").write_text('{"domains":["beside-exe.test"]}', encoding="utf-8")
+    (exe_data / "doh_endpoints.csv").write_text("host,ip,note\nbeside.resolver.test,192.0.2.8,x\n", encoding="utf-8")
+
+    assert resources.find_nt6_allowlist(provisioned) == frozenset({"beside-exe.test"})
+    assert resources.find_doh_endpoints(provisioned) == (DohEndpoint("beside.resolver.test", ("192.0.2.8",)),)
+
+
+def test_t060_frozen_lookup_order_is_provisioned_then_bundle_then_exe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ogk_agent.service import resources
+
+    provisioned, bundle_data, exe_data = _fake_frozen_install(tmp_path, monkeypatch)
+    (exe_data / "nt6_allowlist.json").write_text('{"domains":["exe.test"]}', encoding="utf-8")
+    (bundle_data / "nt6_allowlist.json").write_text('{"domains":["bundle.test"]}', encoding="utf-8")
+    (provisioned / "nt6_allowlist.json").write_text('{"domains":["provisioned.test"]}', encoding="utf-8")
+
+    assert resources.find_nt6_allowlist(provisioned) == frozenset({"provisioned.test"})
+    (provisioned / "nt6_allowlist.json").unlink()
+    assert resources.find_nt6_allowlist(provisioned) == frozenset({"bundle.test"})
+    (bundle_data / "nt6_allowlist.json").unlink()
+    assert resources.find_nt6_allowlist(provisioned) == frozenset({"exe.test"})
+
+
+def test_t060_not_frozen_ignores_the_frozen_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A stray `sys._MEIPASS` on a source checkout must not add a search folder."""
+    from ogk_agent.service import resources
+
+    provisioned, bundle_data, _ = _fake_frozen_install(tmp_path, monkeypatch)
+    monkeypatch.delattr(sys, "frozen")
+    (bundle_data / "nt6_allowlist.json").write_text('{"domains":["bundle.test"]}', encoding="utf-8")
+
+    assert resources.find_nt6_allowlist(provisioned) == frozenset()
+
+
+def test_t060_data_subfolder_name_is_shared_with_the_build() -> None:
+    """The build copies the data files to this sub-folder of the bundle; one constant keeps both in step."""
+    from ogk_agent.service import resources
+
+    assert resources.BUNDLED_DATA_DIR == "data"
