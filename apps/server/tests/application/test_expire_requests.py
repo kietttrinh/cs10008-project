@@ -13,7 +13,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from ogk_server.application.command_envelope import CommandSigner
 from ogk_server.application.expire_requests import ExpireRequests, ExpiryReport
-from ogk_server.application.ports import EncryptedColumn
+from ogk_server.application.ports import EncryptedColumn, ProfileBindings
 from ogk_server.application.profiles import SingleChildBindings
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
@@ -51,12 +51,18 @@ class RecordingPusher:
         return True
 
 
-def _expire(db: Database, pusher: RecordingPusher, *, now: datetime = NOW, batch: int = 500) -> ExpireRequests:
+def _expire(
+    db: Database,
+    pusher: RecordingPusher,
+    *,
+    now: datetime = NOW,
+    batch: int = 500,
+    bindings: ProfileBindings | None = None,
+) -> ExpireRequests:
     clock = FixedClock(now)
     signer = CommandSigner(Ed25519PolicySigner(SigningKey("srv-test", KEY)), _Cipher())
-    return ExpireRequests(
-        SqlUnitOfWork(db.sessions, clock), signer, pusher, SingleChildBindings(), _Cipher(), clock, batch
-    )
+    serving = bindings if bindings is not None else SingleChildBindings()
+    return ExpireRequests(SqlUnitOfWork(db.sessions, clock), signer, pusher, serving, _Cipher(), clock, batch)
 
 
 async def _request(db: Database, family: Family, kind: str, age: timedelta, **fields: object) -> uuid.UUID:
@@ -139,8 +145,8 @@ async def test_nt3_expiry_that_loses_the_race_stores_no_command(
     assert (await _commands(db), pusher.sent, (await _row(db, eid)).status) == ([], [], "pending")
 
 
-async def test_nt3_undelivered_approval_sends_not_delivered_once(db: Database, seed: Seed) -> None:
-    family = await seed()
+async def _undelivered_approval(db: Database, family: Family) -> uuid.UUID:
+    """An approved ``more_time`` whose ``add_minutes`` passed ``not_after`` five minutes ago, never acked."""
     eid = await _request(db, family, "more_time", timedelta(minutes=20))
     grant = uuid.uuid4()
     async with db.sessions() as session, session.begin():
@@ -163,6 +169,12 @@ async def test_nt3_undelivered_approval_sends_not_delivered_once(db: Database, s
             NOW - timedelta(minutes=10),
             grant,
         )
+    return eid
+
+
+async def test_nt3_undelivered_approval_sends_not_delivered_once(db: Database, seed: Seed) -> None:
+    family = await seed()
+    eid = await _undelivered_approval(db, family)
     pusher = RecordingPusher()
     assert (await _expire(db, pusher)()).notices == 1
     assert (await _expire(db, pusher)()).notices == 0
@@ -174,6 +186,19 @@ async def test_nt3_undelivered_approval_sends_not_delivered_once(db: Database, s
         {"request_id": str(eid), "decision": "rejected", "reason_code": "not_delivered"},
     )
     assert len(pusher.sent) == 1
+
+
+class _Unbound:
+    async def bound_children(self, device: object) -> tuple[uuid.UUID, ...]:
+        return ()  # the PC no longer serves the child
+
+
+async def test_nt3_skipped_notices_do_not_keep_the_worker_busy(db: Database, seed: Seed) -> None:
+    """A full batch of follow-ups that cannot be sent (child moved off the PC) waits for the next interval."""
+    family = await seed()
+    await _undelivered_approval(db, family)
+    report = await _expire(db, RecordingPusher(), batch=1, bindings=_Unbound())()
+    assert report == ExpiryReport(expired=0, notices=0, more=False)
 
 
 # ---- worker ------------------------------------------------------------------------------------

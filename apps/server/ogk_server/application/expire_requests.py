@@ -1,6 +1,6 @@
 """``ExpireRequests``: one round of the child-request worker (NT3, spec T-048 §2.3, D3).
 
-* A pending ``more_time`` older than 30 minutes, or a ``wrong_block`` older than 24 hours, becomes
+* A pending ``more_time`` at least 30 minutes old, or a ``wrong_block`` at least 24 hours old, becomes
   ``rejected`` / ``expired``, with a system ``request_decided`` so the child's tray stops waiting.
 * An approved ``more_time`` whose ``add_minutes`` expired unacknowledged (the PC was offline) gets one
   ``request_decided`` ``rejected`` / ``not_delivered``; the request itself stays ``approved``.
@@ -86,7 +86,8 @@ class ExpireRequests:
             push_after_commit(self._pusher, self._signer, device_id, command)
         if due or late:
             log.info("child_requests_swept", expired=len(due), notices=len(notices))
-        return ExpiryReport(len(due), len(notices), more=self._batch in (len(due), len(late)))
+        # Every due row is closed; a follow-up is skipped while its PC is gone and must not count as work left.
+        return ExpiryReport(len(due), len(notices), more=self._batch in (len(due), len(notices)))
 
     async def _expire(self, uow: UnitOfWork, row: StoredRequest, now: datetime) -> Push | None:
         done, command, device = await expire_request(uow, self._commands, self._bindings, row, now)
