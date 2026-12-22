@@ -70,3 +70,7 @@ def test_records_never_show_secrets_in_repr() -> None:
 
 def test_unit_of_work_port_lists_the_t050_repositories() -> None:
     assert {"parents", "sessions"} <= set(UnitOfWork.__annotations__)
+
+
+def test_unit_of_work_port_lists_the_t041_repositories() -> None:
+    assert {"rollups", "reports"} <= set(UnitOfWork.__annotations__)

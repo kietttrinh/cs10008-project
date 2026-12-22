@@ -68,6 +68,7 @@ async def test_f4_5_errors_are_problem_json_with_a_stable_code(name: str, status
     response = await _call("GET", f"/raise/{name}")
     assert response.status_code == status
     assert response.headers["content-type"] == PROBLEM_JSON
+    assert response.headers["cache-control"] == "no-store"
     body = response.json()
     assert (body["status"], body["code"], body["type"]) == (status, code, "about:blank")
     assert body["title"]  # the HTTP reason phrase, e.g. "Conflict"
@@ -76,6 +77,7 @@ async def test_f4_5_errors_are_problem_json_with_a_stable_code(name: str, status
 async def test_f4_5_rate_limited_says_when_to_retry() -> None:
     response = await _call("GET", "/raise/limited")
     assert response.headers["Retry-After"] == "12"
+    assert response.headers["Cache-Control"] == "no-store"  # extra headers keep the default
 
 
 async def test_f4_5_invalid_token_keeps_the_bearer_challenge() -> None:
@@ -123,6 +125,7 @@ async def test_f4_5_validation_errors_are_bounded() -> None:
 async def test_f4_5_malformed_json_is_422_problem() -> None:
     response = await _call("POST", "/enroll", content=b"{not json", headers={"content-type": "application/json"})
     assert response.status_code == 422 and response.json()["code"] == "invalid_request"
+    assert response.headers["cache-control"] == "no-store"
 
 
 async def test_unexpected_errors_are_problem_json_without_details() -> None:
@@ -133,4 +136,5 @@ async def test_unexpected_errors_are_problem_json_without_details() -> None:
     assert response.status_code == 500
     assert response.headers["content-type"] == PROBLEM_JSON
     assert response.json()["code"] == "internal_error"
+    assert response.headers["cache-control"] == "no-store"
     assert "locked" not in response.text and "/srv" not in response.text

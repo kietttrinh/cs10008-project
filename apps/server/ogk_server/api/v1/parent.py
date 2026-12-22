@@ -1,4 +1,5 @@
-"""Parent API (dashboard backend): quotas and grids (F1.1, F1.2), child profiles (F4.1), pairing codes (F4.5).
+"""Parent API (dashboard backend): quotas and grids (F1.1, F1.2), child profiles (F4.1), pairing codes (F4.5),
+the daily and weekly report (F3.2).
 
 ``PUT /children/{child_id}/policy`` (T-020), ``POST /children`` and ``POST /enroll-codes`` (T-050).
 
@@ -8,7 +9,7 @@ the body is read (300/min), call one use case, return its result. The parent com
 client address is audited, never taken from the body. Logs carry ids and outcomes only: never the
 rules, the grids or the parent's name.
 
-Owner: SV-Server · Task: T-020, T-050
+Owner: SV-Server · Task: T-020, T-041, T-044, T-050
 """
 
 from __future__ import annotations
@@ -16,24 +17,29 @@ from __future__ import annotations
 import unicodedata
 import uuid
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 
 import structlog
 from fastapi import APIRouter, Depends, Request, Response
 from ogk_core.domain.schedule import B64_LENGTH, MINUTES_PER_DAY, Schedule
-from ogk_core.protocol.messages import INT32_MAX
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+from ogk_core.protocol.messages import INT32_MAX, MAX_COMMAND_MINUTES
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
 from ogk_server.api.client_ip import client_ip
 from ogk_server.api.limits import limited_before_the_body, parent_ip_rate_limit
+from ogk_server.api.problems import RateLimited
 from ogk_server.application.children import CreateChild
+from ogk_server.application.command_status import GetCommandStatus
 from ogk_server.application.enroll import IssueEnrollCode
 from ogk_server.application.policy_builder import PolicyBuilder
 from ogk_server.application.policy_edit import PolicyEdit
 from ogk_server.application.ports import Actor, UnitOfWork
 from ogk_server.application.publish_policy import PublishPolicy
+from ogk_server.application.send_command import SendCommand
 from ogk_server.auth.deps import current_parent
-from ogk_server.infra.uow import get_uow
+from ogk_server.infra.uow import get_read_uow, get_uow
+from ogk_server.web.reports import GetChildToday, GetWeekReport
+from ogk_server.web.viewmodels import ChildTodayVM, WeekVM
 
 log = structlog.get_logger(__name__)
 
@@ -112,6 +118,46 @@ class EnrollCodeResponse(BaseModel):
     expires_at: str  # RFC 3339 UTC, whole seconds
 
 
+class SendCommandRequest(_Strict):
+    """Lock, unlock or add time. The sender's name is never in the body: it comes from the session (NT4).
+
+    ``purge`` and ``refresh_policy`` are not accepted: only the server's own jobs create them.
+    ``minutes``: required for ``add_minutes``; for ``unlock`` the length of the override of a closed
+    schedule slot (the agent uses 15 when absent); not allowed for ``lock``.
+    """
+
+    child_id: Annotated[uuid.UUID, Field(strict=False)]  # a JSON string, parsed as a UUID
+    kind: Literal["lock", "unlock", "add_minutes"]
+    minutes: Annotated[int, Field(ge=1, le=MAX_COMMAND_MINUTES)] | None = None
+
+    @model_validator(mode="after")
+    def _minutes_match_kind(self) -> SendCommandRequest:
+        if self.kind == "add_minutes" and self.minutes is None:
+            raise ValueError("minutes_required")
+        if self.kind == "lock" and self.minutes is not None:
+            raise ValueError("minutes_not_allowed")
+        return self
+
+
+class SendCommandResponse(BaseModel):
+    cmd_id: uuid.UUID
+    not_after: str  # RFC 3339 UTC, whole seconds
+    pushed: bool  # False: the PC is not connected now; its next heartbeat delivers the command
+
+
+class CommandStatusResponse(BaseModel):
+    """Codes only (no translated text): the dashboard maps ``status``/``result``/``code`` with ``t()``."""
+
+    cmd_id: uuid.UUID
+    kind: str
+    status: Literal["pending", "acked", "expired"]
+    result: Literal["done", "rejected"] | None
+    code: str | None
+    created_at: str
+    acked_at: str | None
+    not_after: str
+
+
 def _rfc3339(at: datetime) -> str:
     return at.strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -134,6 +180,88 @@ def get_create_child(request: Request, uow: UnitOfWork = Depends(get_uow)) -> Cr
 
 def get_issue_enroll_code(request: Request, uow: UnitOfWork = Depends(get_uow)) -> IssueEnrollCode:  # noqa: B008
     return IssueEnrollCode(uow, request.app.state.clock)
+
+
+def get_send_command(request: Request, uow: UnitOfWork = Depends(get_uow)) -> SendCommand:  # noqa: B008
+    state = request.app.state
+    return SendCommand(uow, state.command_signer, state.command_pusher, state.bindings, state.field_cipher, state.clock)
+
+
+async def command_device(
+    device_id: uuid.UUID,
+    request: Request,
+    actor: Actor = Depends(current_parent),  # noqa: B008
+    reader: UnitOfWork = Depends(get_read_uow),  # noqa: B008
+) -> Actor:
+    """The logged-in parent, after the per-device send bucket: 5 at once, then 1 per 30 s (spec T-044 D7).
+
+    Ownership is checked first (404), so a stranger's requests never use up someone else's bucket.
+
+    Per device, not per parent: the agent keeps each used command id for 65 minutes and refuses every
+    command once 512 are stored, so what one PC can be sent must stay bounded whoever sends it.
+    """
+    async with reader as uow:
+        await uow.devices.get_owned(device_id, actor)
+    wait = request.app.state.command_limiter.acquire(str(device_id))
+    if wait:
+        raise RateLimited(retry_after=wait)
+    return actor
+
+
+@router.post("/devices/{device_id}/commands", status_code=202, response_model=SendCommandResponse)
+async def send_command(
+    device_id: uuid.UUID,
+    body: SendCommandRequest,
+    actor: Actor = Depends(command_device),  # noqa: B008
+    ip: str = Depends(client_ip),
+    use_case: SendCommand = Depends(get_send_command),  # noqa: B008
+) -> SendCommandResponse:
+    """Lock / unlock / add time: 202 ``{cmd_id, not_after, pushed}``.
+
+    401 no session; 403 ``csrf_failed``; 404 not your device, revoked, or the child is not bound to it;
+    422 bad input; 429 too many commands for this device. The command is stored and audited before it
+    is signed and pushed; ``pushed: false`` is normal (the PC is offline) and the heartbeat delivers it.
+    """
+    sent = await use_case(actor, device_id, body.child_id, body.kind, body.minutes, ip)
+    log.info("command_sent", cmd_id=str(sent.cmd_id), kind=body.kind, pushed=sent.pushed)
+    return SendCommandResponse(cmd_id=sent.cmd_id, not_after=_rfc3339(sent.not_after), pushed=sent.pushed)
+
+
+def get_command_status(request: Request, uow: UnitOfWork = Depends(get_read_uow)) -> GetCommandStatus:  # noqa: B008
+    return GetCommandStatus(uow, request.app.state.clock)
+
+
+@router.get("/devices/{device_id}/commands/{cmd_id}", response_model=CommandStatusResponse)
+async def command_status(
+    device_id: uuid.UUID,
+    cmd_id: uuid.UUID,
+    actor: Actor = Depends(current_parent),  # noqa: B008
+    use_case: GetCommandStatus = Depends(get_command_status),  # noqa: B008
+) -> CommandStatusResponse:
+    """200 with the command's state; 404 for a device or command that is not yours (or does not exist).
+
+    ``status`` is ``expired`` once ``not_after`` has passed without an answer. Codes only.
+    """
+    record = (await use_case(actor, device_id, cmd_id)).command
+    return CommandStatusResponse(
+        cmd_id=record.id,
+        kind=record.kind,
+        status=record.status,  # type: ignore[arg-type]
+        result=record.result,  # type: ignore[arg-type]
+        code=record.code,
+        created_at=_rfc3339(record.created_at),
+        acked_at=None if record.acked_at is None else _rfc3339(record.acked_at),
+        not_after=_rfc3339(record.not_after),
+    )
+
+
+def get_child_today(request: Request, uow: UnitOfWork = Depends(get_read_uow)) -> GetChildToday:  # noqa: B008
+    state = request.app.state
+    return GetChildToday(uow, state.field_cipher, state.clock)
+
+
+def get_week_report(request: Request, uow: UnitOfWork = Depends(get_read_uow)) -> GetWeekReport:  # noqa: B008
+    return GetWeekReport(uow, request.app.state.clock)
 
 
 @router.post("/children", status_code=201, response_model=CreateChildResponse)
@@ -189,3 +317,31 @@ async def put_policy(
     result = await use_case(actor, child_id, edit, body.base_version, ip)
     log.info("policy_published", child_id=str(child_id), version=result.version, changed=result.changed)
     return PublishResponse(version=result.version, changed=result.changed)
+
+
+@router.get("/children/{child_id}/report/today", response_model=ChildTodayVM)
+async def report_today(
+    child_id: uuid.UUID,
+    response: Response,
+    actor: Actor = Depends(current_parent),  # noqa: B008
+    use_case: GetChildToday = Depends(get_child_today),  # noqa: B008
+) -> ChildTodayVM:
+    """The child's day: time used against the quota, top 10 apps and sites, blocks, requests, PCs.
+
+    404 not your child (same body as an unknown id); 401 no session; 429 too many requests.
+    Read from ``daily_rollup``, so it can trail the child's PC by about 6 minutes (next heartbeat + one round).
+    """
+    response.headers["Cache-Control"] = "no-store"  # a child's activity is never kept by a shared phone's cache
+    return await use_case(actor, child_id)
+
+
+@router.get("/children/{child_id}/report/week", response_model=WeekVM)
+async def report_week(
+    child_id: uuid.UUID,
+    response: Response,
+    actor: Actor = Depends(current_parent),  # noqa: B008
+    use_case: GetWeekReport = Depends(get_week_report),  # noqa: B008
+) -> WeekVM:
+    """The last 7 local days: seconds per day and per category (all six categories always present)."""
+    response.headers["Cache-Control"] = "no-store"
+    return await use_case(actor, child_id)
