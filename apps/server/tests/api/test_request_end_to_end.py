@@ -21,7 +21,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from ogk_core.crypto.signing import verify
 from ogk_core.protocol.messages import CommandBody, SignedEnvelope
 from ogk_server.application.expire_requests import ExpireRequests
+from ogk_server.infra.models import AuditLog
 from ogk_server.infra.uow import SqlUnitOfWork
+from sqlalchemy import select
+from structlog.testing import capture_logs
 from websockets.asyncio.client import ClientConnection, connect
 
 if TYPE_CHECKING:
@@ -138,3 +141,72 @@ async def test_nt3_end_to_end_more_time_expired(
     assert again.json() == {"status": "rejected", "reason_code": "expired"}
     late = await _decide(call, login, family, eid, "approved")
     assert (late.status_code, late.json()["code"], late.json()["request_status"]) == (409, "request_closed", "rejected")
+
+
+def _beat_body(family: Family) -> dict[str, Any]:
+    return {
+        "device_id": str(family.device_id),
+        "agent_version": "0.3.1",
+        "policy_version": 0,
+        "state": "ACTIVE",
+        "used_today_sec": 0,
+        "budget_used": {},
+        "outbox_len": 0,
+        "mono_uptime_sec": 60,
+        "wall_clock_skew_sec": 0,
+        "flags": [],
+    }
+
+
+async def _pending_kinds(call: Call, app: FastAPI, family: Family) -> list[tuple[str, str]]:
+    response = await call("POST", "/api/v1/heartbeat", json=_beat_body(family), headers=_agent_headers(app, family))
+    assert response.status_code == 200
+    bodies = [SignedEnvelope.model_validate(item).body for item in response.json()["pending_commands"]]
+    return [(body["cmd_id"], body["kind"]) for body in bodies]
+
+
+async def test_nt3_request_decided_redelivered_by_heartbeat_until_acked(
+    app: FastAPI, call: Call, family: Family, login: ParentLogin
+) -> None:
+    """Review #142: with no WebSocket the answer rides every heartbeat until the agent acks it."""
+    eid = str(uuid.uuid4())
+    assert (await _ask(call, app, family, eid, kind="wrong_block", subject="homework.example")).status_code == 201
+    decided = await _decide(call, login, family, eid, "rejected")
+    assert (decided.status_code, decided.json()["pushed"]) == (200, False)
+    cmd_id = decided.json()["cmd_id"]
+    for _ in range(2):  # the same command each time, not a new one
+        assert await _pending_kinds(call, app, family) == [(cmd_id, "request_decided")]
+    ack = {"result": "rejected", "code": "unknown_kind"}  # what today's agent answers (spec T-048 D6)
+    acked = await call("POST", f"/api/v1/commands/{cmd_id}/ack", json=ack, headers=_agent_headers(app, family))
+    assert acked.status_code == 204
+    assert await _pending_kinds(call, app, family) == []
+
+
+async def test_nt3_subject_never_in_logs_audit_or_problems(
+    app: FastAPI, call: Call, family: Family, login: ParentLogin, db: Database, clock: FixedClock
+) -> None:
+    """Review #142: the reported host is in the request row and the rule rows only (PRIVACY section 4)."""
+    reported = "reported-host.example"
+    with capture_logs() as logs:
+        eids = [str(uuid.uuid4()) for _ in range(3)]
+        for eid in eids:
+            assert (await _ask(call, app, family, eid, kind="wrong_block", subject=reported)).status_code == 201
+        clash = await _ask(call, app, family, eids[0], kind="wrong_block", subject="other-" + reported)
+        assert clash.status_code == 409
+        approved = await _decide(call, login, family, eids[0], "approved")
+        rejected = await _decide(call, login, family, eids[1], "rejected")
+        late = await _decide(call, login, family, eids[1], "approved")  # 409 request_closed
+        clock.advance(timedelta(hours=24))
+        state = app.state
+        sweep = ExpireRequests(
+            SqlUnitOfWork(db.sessions, clock), state.command_signer, state.command_pusher, state.field_cipher, clock
+        )
+        assert (await sweep()).expired == 1
+    assert (approved.status_code, rejected.status_code, late.status_code) == (200, 200, 409)
+    for response in (clash, approved, rejected, late):
+        assert "reported-host" not in response.text
+    assert "reported-host" not in repr(logs)
+    async with db.read_sessions() as session:
+        rows = (await session.execute(select(AuditLog).where(AuditLog.action.like("request.%")))).scalars().all()
+    assert sorted(row.action for row in rows) == ["request.approved", "request.rejected"]
+    assert all("reported-host" not in repr((row.target, row.old_value, row.new_value)) for row in rows)
