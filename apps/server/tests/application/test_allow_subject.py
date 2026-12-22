@@ -51,12 +51,19 @@ def test_nt3_allow_domain_keeps_rule_category_then_catalog() -> None:
     assert out["domains"] == [{"suffix": "video.example", "category": "entertainment", "verdict": "allow"}]
 
 
-def test_nt3_allow_app_rewrites_hash_and_name_rules() -> None:
+def test_nt3_allow_app_changes_the_name_rule_never_a_hash_rule() -> None:
+    """Review #142, option B: a hash rule is the parent's choice for one exact file and stays as it is."""
     by_hash = {"sha256": SHA, "name": "Game.exe", "category": "games", "verdict": "block"}
     by_name = {"sha256": None, "name": "game.exe", "category": "games", "verdict": "limit"}
     other = {"sha256": None, "name": "chat.exe", "category": "social", "verdict": "block"}
     out = _valid(AllowSubject("game.exe", PRESETS).apply(_base(apps=[by_hash, by_name, other])))
-    assert out["apps"] == [{**by_hash, "verdict": "allow"}, {**by_name, "verdict": "allow"}, other]
+    assert out["apps"] == [by_hash, {**by_name, "verdict": "allow"}, other]
+
+
+def test_nt3_allow_app_next_to_a_hash_block_adds_a_name_rule() -> None:
+    by_hash = {"sha256": SHA, "name": "arcade.exe", "category": "games", "verdict": "block"}
+    out = _valid(AllowSubject("arcade.exe", PRESETS).apply(_base(apps=[by_hash])))
+    assert out["apps"] == [by_hash, {"sha256": None, "name": "arcade.exe", "category": "games", "verdict": "allow"}]
 
 
 def test_nt3_allow_new_app_by_name_with_catalog_category() -> None:

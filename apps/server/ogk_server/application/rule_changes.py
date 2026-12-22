@@ -210,9 +210,10 @@ class AllowSubject:
     """An approved "blocked by mistake" report (NT3, spec T-048 D2): allow exactly that domain or app.
 
     A host: the rule of that suffix becomes ``allow``, keeping its category (else the catalog's, else
-    ``uncategorized``). An ``.exe``: every app rule with that file name becomes ``allow``, by hash and by
-    name, since a hash rule wins on the PC and would keep blocking; with none, a by-name ``allow`` rule
-    is added. Allowing never touches the NT6 list. The usual own-rule caps apply.
+    ``uncategorized``). An ``.exe``: the by-name rule of that file name becomes ``allow`` (added if there is
+    none). A by-hash rule is never touched: it is the parent's choice for one exact file and keeps winning
+    on the PC (review #142, option B). A by-name allow also lets a renamed file through; doc 04 records
+    that risk. Allowing never touches the NT6 list. The usual own-rule caps apply.
     """
 
     subject: str
@@ -229,14 +230,12 @@ class AllowSubject:
 
     def _allow_app(self, body: JsonObject) -> JsonObject:
         name = self.subject.casefold()
-        matching = [rule for rule in body["apps"] if str(rule["name"]).casefold() == name]
-        if not matching:
-            category = self._catalog_category("app", name)
-            return SetAppRule(None, self.subject, category, "allow", self.source.app_keys).apply(body)
-        for rule in matching:
-            change = SetAppRule(rule.get("sha256"), rule["name"], rule["category"], "allow", self.source.app_keys)
-            body = change.apply(body)
-        return body
+        by_name = next(
+            (rule for rule in body["apps"] if not rule.get("sha256") and str(rule["name"]).casefold() == name), None
+        )
+        label = self.subject if by_name is None else by_name["name"]
+        category = self._catalog_category("app", name) if by_name is None else by_name["category"]
+        return SetAppRule(None, label, category, "allow", self.source.app_keys).apply(body)
 
     def _catalog_category(self, kind: str, key: str) -> str:
         entries = self.source.catalog.domains if kind == "domain" else self.source.catalog.apps
