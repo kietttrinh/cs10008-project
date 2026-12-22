@@ -36,6 +36,9 @@
 | F4.2 | `tools/latency_probe.py` | Đổi policy 20 lần, gửi lock 20 lần, đo đến khi agent ack | p99 policy ≤ 60 s; p99 lệnh ≤ 5 s | Tự động |
 | F4.3 | `test_policy_tamper_rejected`, `test_policy_rollback_rejected` | Sửa 1 byte / gửi version cũ | Từ chối, giữ policy cũ | Tự động |
 | F4.4 | `test_audit_chain_detects_edit` | Sửa 1 dòng audit trong DB | `verify_chain()` báo vị trí | Tự động |
+| F4.4 | `test_f4_4_audit_update_refused`, `…_delete_refused`, `…_replace_refused` | `UPDATE`, `DELETE`, `INSERT OR REPLACE` trên `audit_log` | Trigger từ chối, dòng không đổi (T-047) | Tự động |
+| F4.4 | `test_f4_4_cli_verify_anchor` | Cắt đuôi sau khi đã ghi `seq:hash` | `ogk_admin verify-audit --anchor` thoát mã 1 (T-047) | Tự động |
+| F4.4 | `test_f4_4_audit_page_not_owner_404`, `test_f4_4_audit_page_child_view_hides_ip` | Trẻ của gia đình khác; góc nhìn của trẻ | 404; trẻ không thấy IP (T-047) | Tự động |
 | F4.5 | `test_enroll_code_expiry_and_single_use` | Dùng mã sau 10 phút / dùng 2 lần | 410 / 409 | Tự động |
 | F4.6 | `test_offline_sync_no_duplicates` + E2E | Rút mạng 10 phút, dùng máy, cắm lại | Số sự kiện server = số sự kiện agent sinh; gửi lại không trùng | Tự động ✅ (idempotent) + E2E |
 | F4.7 | `test_degraded_safe_after_7_days` | Giả lập 8 ngày | Lọc giữ; quota mềm; lịch đêm giữ | Tự động |
