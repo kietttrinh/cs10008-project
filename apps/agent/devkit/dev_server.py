@@ -13,6 +13,7 @@ import argparse
 import base64
 import hmac
 import json
+import re
 import secrets
 import uuid
 import zlib
@@ -41,6 +42,7 @@ from fastapi import (
 from fastapi.responses import JSONResponse
 from ogk_core.crypto.signing import sign
 from ogk_core.domain.events import UsageEvent
+from ogk_core.domain.policy import HOSTNAME_PATTERN
 from ogk_core.protocol.messages import EventBatch, EventBatchReceipt, Heartbeat, HeartbeatResponse, SignedEnvelope
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
@@ -62,13 +64,55 @@ class CommandAckIn(BaseModel):
     code: str = Field(default="", max_length=64)
 
 
-class ChildRequestIn(BaseModel):
-    """Payload sent by the agent when the child asks for time or reports a wrong block."""
+_REQUEST_EXE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.exe", re.ASCII | re.IGNORECASE)
+_REQUEST_HOST = re.compile(HOSTNAME_PATTERN, re.ASCII)
+_CANONICAL_UUID = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
 
-    model_config = ConfigDict(extra="forbid")
+
+class ChildRequestIn(BaseModel):
+    """Payload of `POST /requests`, a stand-in for the server's `ChildRequestUpload` (T-048, spec T-100 §3.4).
+
+    The real server refuses extra keys, explicit nulls and a field that does not belong to the kind, so this
+    stand-in does too: a body the agent can send here is a body the real server accepts, and the other way
+    round. Keep it in step with `ogk_core.protocol.messages` once that module has the real model.
+
+    Owner: SV-Client · Tasks: T-100
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    eid: Annotated[str, Field(pattern=_CANONICAL_UUID)]
+    child_id: Annotated[str, Field(pattern=_CANONICAL_UUID)]
     kind: Literal["more_time", "wrong_block"]
-    subject: str = Field(min_length=1, max_length=253)
-    minutes: int = Field(default=0, ge=0, le=480)
+    subject: Annotated[str, Field(max_length=253)] | None = None
+    minutes: Annotated[int, Field(ge=1, le=240)] | None = None
+    reason: Literal["homework", "unfinished", "other"] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_explicit_null(cls, data: Any) -> Any:
+        if isinstance(data, dict) and any(value is None for value in data.values()):
+            raise ValueError("explicit_null")
+        return data
+
+    @model_validator(mode="after")
+    def _fields_match_kind(self) -> ChildRequestIn:
+        if self.kind == "more_time":
+            if self.minutes is None or self.reason is None or self.subject is not None:
+                raise ValueError("more_time_fields")
+        elif self.subject is None or self.minutes is not None or self.reason is not None:
+            raise ValueError("wrong_block_fields")
+        elif not self._is_host_or_exe(self.subject):
+            raise ValueError("subject_not_host_or_exe")
+        return self
+
+    @staticmethod
+    def _is_host_or_exe(value: str) -> bool:
+        if not value.isascii() or not value:
+            return False
+        if _REQUEST_EXE.fullmatch(value):
+            return True
+        return "." in value and _REQUEST_HOST.fullmatch(value) is not None
 
 
 class TokenRefreshIn(BaseModel):
@@ -370,6 +414,13 @@ class DevServerState:
         return state
 
 
+def _problem(code_status: int, code: str) -> JSONResponse:
+    """An RFC 7807 answer like the real server's: the agent tells a refusal from a missing route by this type."""
+    return JSONResponse(
+        {"status": code_status, "code": code}, status_code=code_status, media_type="application/problem+json"
+    )
+
+
 def _require_device(state: DevServerState, auth_header: str | None) -> DeviceRecord:
     device = state.authenticate_access(auth_header)
     if device is None:
@@ -509,21 +560,22 @@ def _register_ack_route(router: APIRouter, state: DevServerState) -> None:
 def _register_request_auth_ws_routes(router: APIRouter, state: DevServerState) -> None:
     """Register child requests, refresh token rotation, and agent WebSocket routes."""
 
-    @router.post("/requests", status_code=status.HTTP_201_CREATED)
+    @router.post("/requests")
     async def create_request(
-        body: ChildRequestIn,
+        request: Request,
         authorization: Annotated[str | None, Header()] = None,
-    ) -> dict[str, str]:
+    ) -> JSONResponse:
         device = _require_device(state, authorization)
-        state.child_requests.append(
-            {
-                "device_id": str(device.device_id),
-                "child_id": str(device.child_id),
-                "kind": body.kind,
-                "minutes": body.minutes,
-            }
-        )
-        return {"status": "received"}
+        try:
+            body = ChildRequestIn.model_validate_json(await request.body())
+        except ValidationError:
+            return _problem(status.HTTP_422_UNPROCESSABLE_CONTENT, "invalid_request")
+        if body.child_id != str(device.child_id):
+            return _problem(status.HTTP_404_NOT_FOUND, "child_not_bound")
+        if any(item["eid"] == body.eid for item in state.child_requests):
+            return JSONResponse({"status": "pending"}, status_code=status.HTTP_200_OK)  # same eid: the stored state
+        state.child_requests.append({"device_id": str(device.device_id), **body.model_dump(exclude_none=True)})
+        return JSONResponse({"status": "pending"}, status_code=status.HTTP_201_CREATED)
 
     @router.post("/token/refresh", response_model=TokenPairOut)
     async def refresh_token(body: TokenRefreshIn) -> TokenPairOut:

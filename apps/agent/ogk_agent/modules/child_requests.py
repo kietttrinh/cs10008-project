@@ -258,9 +258,15 @@ class ChildRequestService(Module):
         """A wrong-block report must name something blocked here, and it is kept under THAT name."""
         subject = event.subject
         # Ask "is it an exe name?" first: "game.exe" is also shaped like a host name, but no real domain ends in .exe.
-        canonical = self._blocked.match_exe(subject) if strict_exe(subject) else self._blocked.match_host(subject)
+        is_exe = strict_exe(subject) is not None
+        canonical = self._blocked.match_exe(subject) if is_exe else self._blocked.match_host(subject)
         if canonical is None:
             await self._reject(event, "not_blocked")
+        elif not _reportable(canonical, is_exe=is_exe):
+            # The matched rule name can be wider than what the server accepts (a one-label suffix such as
+            # "test" is a legal policy rule, but `POST /requests` needs a dotted host). Refuse it here, before
+            # it is stored and before it uses a rate-limit slot, instead of sending it for a 422 later.
+            await self._reject(event, "refused")
         elif (code := self._limit(canonical)) is not None:
             await self._reject(event, code)
         else:
@@ -572,6 +578,15 @@ def _well_formed(event: ChildRequested) -> bool:
         return 1 <= event.minutes <= MAX_MORE_TIME_MIN and event.reason is not None and event.subject == ""
     clean = strict_host(event.subject) or strict_exe(event.subject)
     return event.minutes == 0 and event.reason is None and clean is not None
+
+
+def _reportable(subject: str, *, is_exe: bool) -> bool:
+    """True when the matched name passes the same strict check the child's own text passed.
+
+    The service stores and sends the RULE's name, not the typed text, so that name must also be
+    something the server's request contract accepts (a dotted host or a bare `name.exe`).
+    """
+    return (strict_exe(subject) if is_exe else strict_host(subject)) is not None
 
 
 def _forgettable(entry: StoredRequest, now: datetime) -> bool:

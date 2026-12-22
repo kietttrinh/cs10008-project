@@ -306,6 +306,32 @@ async def test_nt3_wrong_block_is_accepted_when_a_rule_or_a_recent_block_matches
     assert h.answers[-1].reason_code == "not_blocked"
 
 
+async def test_nt3_wrong_block_with_an_unreportable_rule_name_is_refused_locally(
+    make: Callable[..., Harness],
+) -> None:
+    """A rule suffix with one label ("test") is legal in a policy but is not a host the server accepts.
+
+    The report is answered `refused` at once, nothing is stored or sent, and the refused report does
+    not use up the 30 s spacing: the next valid report is accepted straight away.
+    """
+    h = make()
+    wide = DomainRule("domain:test", "games", RuleVerdict.BLOCK, "Parent", "test")
+    narrow = DomainRule("domain:rule.example", "games", RuleVerdict.BLOCK, "Parent", "rule.example")
+    await h.activate_policy(rules=(wide, narrow))
+    await h.service.start()
+    await h.bus.publish(wrong_block("school.test"))
+    await h.until(lambda: len(h.answers) == 1)
+    assert (h.answers[0].status, h.answers[0].reason_code, h.answers[0].subject) == (
+        "rejected",
+        "refused",
+        "school.test",  # the child's own text, as for every other refusal
+    )
+    assert h.entries() == [] and h.server.bodies == []
+    await h.bus.publish(wrong_block("sub.rule.example"))
+    await h.until(lambda: len(h.answers) == 2)
+    assert (h.answers[1].status, h.answers[1].subject) == ("pending", "rule.example")
+
+
 async def test_nt3_recent_blocks_expire_after_a_day(make: Callable[..., Harness]) -> None:
     h = make()
     await h.bus.publish(blocked("seen.test"))
