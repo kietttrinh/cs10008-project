@@ -309,6 +309,42 @@ async def test_f4_1_agent_upgrade_clears_removal_wait(db: Database, clock: Fixed
     assert command["body"]["kind"] == "deprovision" and command["body"]["cmd_id"] != first.body["cmd_id"]
 
 
+async def test_f4_1_agent_upgrade_retries_a_delivered_expired_deprovision_at_once(
+    db: Database, clock: FixedClock, seed: Seed
+) -> None:
+    """Review #140 item 2: a new agent version must not close the old version's unanswered command as a
+    refusal and start a fresh hour-long wait right after ``clear_wait`` ended the previous one (D3)."""
+    family = await seed()
+    record = _record(db, clock)
+    first = (await _unbind(db, clock)(Actor.parent(family.parent_id), family.device_id, family.child_id, IP)).envelope
+    assert len((await record(_device(family), _beat(family, "0.3.1"))).pending_commands) == 1  # delivered
+    clock.advance(timedelta(minutes=5))
+    (command,) = (await record(_device(family), _beat(family, "0.4.0"))).pending_commands
+    assert command["body"]["kind"] == "deprovision" and command["body"]["cmd_id"] != first.body["cmd_id"]
+
+
+class _TickingClock(FixedClock):
+    """Every ``wall()`` read is a millisecond later, like the real clock between two statements."""
+
+    def wall(self) -> datetime:
+        now = super().wall()
+        self.advance(timedelta(milliseconds=1))
+        return now
+
+
+async def test_f4_1_heartbeat_reads_the_clock_once_for_delivery(db: Database, clock: FixedClock, seed: Seed) -> None:
+    """Review #140: ``last_seen`` and the minted ``issued_at`` share one ``now``, else a re-minted command
+    looks undelivered by the next heartbeat and an unanswered one is re-minted every 5 minutes."""
+    family = await seed()
+    ticking = _TickingClock(clock.wall())
+    record = RecordHeartbeat(SqlUnitOfWork(db.sessions, ticking), ticking, SqlProfileBindings(db.read_sessions), SIGNER)
+    await _unbind(db, ticking)(Actor.parent(family.parent_id), family.device_id, family.child_id, IP)
+    ticking.advance(timedelta(minutes=6))  # the first command expired before any heartbeat: re-minted now
+    assert len((await record(_device(family), _beat(family))).pending_commands) == 1
+    ticking.advance(timedelta(minutes=5))
+    assert (await record(_device(family), _beat(family))).pending_commands == []  # had it, silent: wait
+
+
 # --- the agent's ack ----------------------------------------------------------------------------
 
 

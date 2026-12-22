@@ -8,8 +8,8 @@ Several profiles (spec T-084 §3.2, §3.10): the response lists the bound childr
 ``latest_policy_versions`` when the request carried ``policy_versions`` and always for an idle
 device (no binding), and every response carries ``contract: CONTRACT_VERSION``. No heartbeat
 revokes a device: the map is only a hint, and an empty ``policy_versions`` is no acknowledgement
-(T-084 §3.10, second revision of D10.2). Revoking an idle device once every signed ``deprovision``
-is done comes with ``device_removal`` in T-094.
+(T-084 §3.10, second revision of D10.2): an idle device is revoked by the ``done`` ack of its last
+signed ``deprovision`` (``AckCommand``) or after 30 days of silence (``ExpireIdleDevices``), T-094.
 "Newly" is decided against the stored snapshot, not memory, so a server restart does not audit
 the same flag twice; and at most one row per device per ``CLOCK_TAMPER_AUDIT_WINDOW``, so a
 device toggling the flag cannot flood the append-only log (review T-012 sec #3).
@@ -26,7 +26,7 @@ Owner: SV-Server · Task: T-012, T-044, T-094
 from __future__ import annotations
 
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from ogk_core.domain.clock import Clock
@@ -83,31 +83,39 @@ class RecordHeartbeat:
         if hb.device_id != device.id:
             raise DeviceMismatch
         health = DeviceHealth(hb.agent_version, frozenset(hb.flags))
+        now = self._clock.wall()  # one instant for last_seen, minting and the audit window (review #140)
         async with self._uow as uow:
             try:
-                previous = await uow.devices.record_heartbeat(device.id, self._clock.wall(), health)
+                previous = await uow.devices.record_heartbeat(device.id, now, health)
             except NotFound:
                 raise DeviceNotActive from None
             children = await self._bindings.bound_children(device)
             await uow.profiles.record_versions(device.id, _reported_versions(hb, children))
             versions = {child: await uow.policies.latest_version(child, Actor.child_view(child)) for child in children}
             if CLOCK_TAMPER in health.flags and (previous is None or CLOCK_TAMPER not in previous.flags):
-                await self._audit_clock_tamper(uow, device)
-            commands = await self._pending(uow, device, health, previous)
+                await self._audit_clock_tamper(uow, device, now)
+            commands = await self._pending(uow, device, health, previous, now)
             await uow.commit()
         return self._response(hb, children, versions, [c.model_dump(mode="json") for c in commands])
 
     async def _pending(
-        self, uow: UnitOfWork, device: DeviceRecord, health: DeviceHealth, previous: DeviceHealth | None
+        self,
+        uow: UnitOfWork,
+        device: DeviceRecord,
+        health: DeviceHealth,
+        previous: DeviceHealth | None,
+        now: datetime,
     ) -> list[SignedEnvelope]:
         """``deprovision`` first (T-094), then the stored commands of T-044, at most ``MAX_PENDING`` in all.
 
-        A new agent version may now know ``deprovision``: the wait after its refusals ends (D3).
+        A new agent version may now know ``deprovision``: the wait after its refusals ends (D3), and the
+        old version's silence about a delivered command is no refusal of the new one, so the expired
+        command is re-minted at once instead of starting a new wait (review #140).
         """
-        now = self._clock.wall()
-        if previous is not None and previous.agent_version != health.agent_version:
+        upgraded = previous is not None and previous.agent_version != health.agent_version
+        if upgraded:
             await uow.removals.clear_wait(device.id)
-        seen = None if previous is None else previous.last_seen
+        seen = None if previous is None or upgraded else previous.last_seen
         removals = (await self._removals.for_heartbeat(uow, device.id, now, seen))[:MAX_PENDING]
         stored = await uow.commands.pending_for_device(device.id, now, MAX_PENDING - len(removals))
         return [*removals, *(self._signer.sign(c) for c in stored)]
@@ -130,9 +138,9 @@ class RecordHeartbeat:
             **extra,
         )
 
-    async def _audit_clock_tamper(self, uow: UnitOfWork, device: DeviceRecord) -> None:
+    async def _audit_clock_tamper(self, uow: UnitOfWork, device: DeviceRecord, now: datetime) -> None:
         target = f"device:{device.id}"
-        if not await uow.audit.exists_since(CLOCK_TAMPER_AUDIT, target, self._clock.wall() - CLOCK_TAMPER_AUDIT_WINDOW):
+        if not await uow.audit.exists_since(CLOCK_TAMPER_AUDIT, target, now - CLOCK_TAMPER_AUDIT_WINDOW):
             await uow.audit.append(Actor.system(), None, CLOCK_TAMPER_AUDIT, target)
 
 
