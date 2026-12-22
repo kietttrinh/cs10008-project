@@ -5,13 +5,15 @@ the ``ogk`` system user (``sudo -u ogk``). Each change is audited with ``via = "
 Linux user who ran ``sudo`` (``operator``); the sudo log is the authoritative record. The parent
 sees these rows in their audit view (NT5). No command shows children's data, emails or secrets.
 
-Owner: SV-Server · Task: T-050
+Owner: SV-Server · Task: T-050, T-085
 """
 
 from __future__ import annotations
 
 import re
 import uuid
+
+from ogk_core.domain.clock import Clock
 
 from ogk_server.application.ports import Actor, DeviceSummary, EmailLookup, UnitOfWork
 
@@ -77,4 +79,34 @@ class UnlockParent:
                 return
             await u.parents.unlock(parent.id, Actor.system())
             await u.audit.append(Actor.system(), None, "account.unlocked", f"parent:{parent.id}", new=self._note)
+            await u.commit()
+
+
+class ResetMailLimits:
+    """Let one address get mail again: delete its used and expired link rows (spec T-085 §2.3, D7, D8).
+
+    With an account, its ``password_reset`` rows go (the per-account 20/day count); without one, the
+    address's ``signup_request`` rows (the 3/day count). A live link stays, and no link or mail is
+    made. One audit row either way (target ``parent:<id>`` or ``mail:signup``, never the email), and
+    the caller prints the same line, so the CLI does not confirm who has an account.
+    """
+
+    def __init__(self, uow: UnitOfWork, emails: EmailLookup, clock: Clock, sudo_user: str | None) -> None:
+        self._uow = uow
+        self._emails = emails
+        self._clock = clock
+        self._note = operator_note(sudo_user)
+
+    async def __call__(self, email: str) -> None:
+        email_hash = self._emails.hash(email)
+        async with self._uow as u:
+            now = self._clock.wall()
+            parent = await u.parents.get_by_email_hash(email_hash)
+            if parent is not None:
+                await u.password_resets.delete_spent_for_parent(parent.id, now)
+                target = f"parent:{parent.id}"
+            else:
+                await u.signup_requests.delete_spent_for_email(email_hash, now)
+                target = "mail:signup"
+            await u.audit.append(Actor.system(), None, "account.mail_limits_reset", target, new=self._note)
             await u.commit()

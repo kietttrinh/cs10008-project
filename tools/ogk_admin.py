@@ -5,15 +5,19 @@ Run on the server host as the service user, with the server's ``OGK_*`` environm
     sudo -u ogk uv run python tools/ogk_admin.py list-devices
     sudo -u ogk uv run python tools/ogk_admin.py revoke-device <device-id>
     sudo -u ogk uv run python tools/ogk_admin.py unlock-parent      # then type the email
+    echo lan@example.test | sudo -u ogk uv run python tools/ogk_admin.py reset-limit
 
-``unlock-parent`` reads the parent's email from standard input, never from the command line: an
-argument would land in the sudo log, ``ps`` and the shell history (privacy review of T-050).
+``unlock-parent`` and ``reset-limit`` read the email from standard input, never from the command
+line: an argument would land in the sudo log, ``ps`` and the shell history (privacy review of
+T-050, spec T-085 D7). ``reset-limit`` lets one address get signup or reset mail again: it deletes
+the used and expired link rows the per-address and per-account limits count, keeps a live link, and
+sends nothing.
 
 Every change is audited as actor ``system`` with ``via = "cli"`` and ``operator = $SUDO_USER``.
 Nothing printed or logged contains an email, a hash, a token or a code. Later tasks add
-``verify-audit`` (T-047), ``delete-account`` (T-046), ``reset-limit`` (T-085), ``disable-totp`` (T-099).
+``verify-audit`` (T-047), ``delete-account`` (T-046), ``disable-totp`` (T-099).
 
-Owner: SV-Server · Task: T-050
+Owner: SV-Server · Task: T-050, T-085
 """
 
 from __future__ import annotations
@@ -25,7 +29,7 @@ import sys
 import uuid
 from typing import TextIO
 
-from ogk_server.application.operator import ListDevices, RevokeDevice, UnlockParent
+from ogk_server.application.operator import ListDevices, ResetMailLimits, RevokeDevice, UnlockParent
 from ogk_server.auth.email_lookup import EmailHasher
 from ogk_server.infra.clock import SystemClock
 from ogk_server.infra.db import Database
@@ -40,7 +44,11 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
     revoke = commands.add_parser("revoke-device", help="revoke one device (it must pair again)")
     revoke.add_argument("device_id", type=uuid.UUID)
     commands.add_parser("unlock-parent", help="clear the failed-login lock of one account (email on stdin)")
+    commands.add_parser("reset-limit", help="let one address get signup or reset mail again (email on stdin)")
     return parser.parse_args(argv)
+
+
+EMAIL_COMMANDS = frozenset({"unlock-parent", "reset-limit"})
 
 
 async def _run(args: argparse.Namespace, settings: Settings, email: str = "") -> list[str]:
@@ -60,6 +68,9 @@ async def _run(args: argparse.Namespace, settings: Settings, email: str = "") ->
                 else f"no active device {args.device_id}"
             ]
         emails = EmailHasher(load_raw_key(settings.lookup_key_file, LOOKUP_KEY_LEN))
+        if args.command == "reset-limit":
+            await ResetMailLimits(uow, emails, clock, sudo_user)(email)
+            return ["done: this address can get signup or reset mail again once its live link, if any, expires"]
         await UnlockParent(uow, emails, sudo_user)(email)
         return ["done: if this account was locked, it is unlocked"]  # same line for an unknown email
     finally:
@@ -75,7 +86,7 @@ def _read_email(stdin: TextIO) -> str:
 def main(argv: list[str] | None = None, stdin: TextIO | None = None) -> int:
     args = _parse(argv)
     email = ""
-    if args.command == "unlock-parent":
+    if args.command in EMAIL_COMMANDS:
         email = _read_email(stdin or sys.stdin)
         if not email:
             print("ogk_admin: no email on standard input", file=sys.stderr)

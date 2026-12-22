@@ -1,4 +1,4 @@
-"""Tests for tools/ogk_admin.py (operator CLI). Owner: SV-Server · Task: T-050."""
+"""Tests for tools/ogk_admin.py (operator CLI). Owner: SV-Server · Task: T-050, T-085."""
 
 from __future__ import annotations
 
@@ -6,11 +6,12 @@ import importlib.util
 import io
 import os
 import pathlib
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from ogk_server.auth.email_lookup import EmailHasher
-from ogk_server.infra.models import AuditLog, Base, Child, Device, Parent
+from ogk_server.infra.models import AuditLog, Base, Child, Device, Parent, PasswordReset, SignupRequest
 from pydantic import ValidationError
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
@@ -119,13 +120,22 @@ def test_cli_prints_no_secrets(database: pathlib.Path, capsys: pytest.CaptureFix
     tool.main(["list-devices"])
     tool.main(["unlock-parent"], stdin=io.StringIO(EMAIL + "\n"))
     tool.main(["revoke-device", str(device.id)])
+    tool.main(["reset-limit"], stdin=io.StringIO(EMAIL + "\n"))
     captured = capsys.readouterr()
     printed = captured.out + captured.err
     for secret in (EMAIL, parent.email_hash, parent.pw_hash, "AN-PC", "An", "Mẹ", str(parent.id)):
         assert secret not in printed
 
 
-BAD_ARGV = [[], ["revoke-device"], ["revoke-device", "nope"], ["unlock-parent", "--email", EMAIL], ["admin"]]
+BAD_ARGV = [
+    [],
+    ["revoke-device"],
+    ["revoke-device", "nope"],
+    ["unlock-parent", "--email", EMAIL],
+    ["reset-limit", "--email", EMAIL],
+    ["reset-limit", EMAIL],
+    ["admin"],
+]
 
 
 @pytest.mark.parametrize("argv", BAD_ARGV)
@@ -157,3 +167,61 @@ def test_f5_unlock_parent_takes_the_email_on_stdin_not_argv(
 def test_unlock_parent_with_no_email_on_stdin_fails(database: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert tool.main(["unlock-parent"], stdin=io.StringIO("")) == 2
     assert [r.action for r in _rows(database, AuditLog)] == []
+
+
+def _add(path: pathlib.Path, *rows: object) -> None:
+    engine = create_engine(f"sqlite:///{path}")
+    with Session(engine) as session, session.begin():
+        session.add_all(rows)
+    engine.dispose()
+
+
+def test_cli_reset_limit_clears_counters_keeps_live_link(
+    database: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (parent,) = _rows(database, Parent)
+    now = datetime.now(UTC)  # the CLI runs on the system clock
+    spent = [
+        PasswordReset(
+            parent_id=parent.id,
+            token_hash=f"{n:064x}",
+            created_at=now - timedelta(hours=2, minutes=n),
+            expires_at=now - timedelta(hours=1),
+        )
+        for n in range(20)
+    ]
+    live = PasswordReset(
+        parent_id=parent.id, token_hash="f" * 64, created_at=now, expires_at=now + timedelta(minutes=5)
+    )
+    _add(database, *spent, live)
+    assert tool.main(["reset-limit"], stdin=io.StringIO(EMAIL + "\n")) == 0
+    assert [r.token_hash for r in _rows(database, PasswordReset)] == ["f" * 64]
+    (row,) = _rows(database, AuditLog)
+    assert (row.action, row.target, row.new_value) == (
+        "account.mail_limits_reset",
+        f"parent:{parent.id}",
+        {"via": "cli", "operator": "alice"},
+    )
+
+
+def test_cli_reset_limit_signup_address(database: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
+    email_hash = EmailHasher(LOOKUP_KEY).hash("new@ogk.example")
+    now = datetime.now(UTC)
+    old = now - timedelta(hours=2)
+    _add(
+        database,
+        SignupRequest(
+            email_hash=email_hash, locale="vi", token_hash="a" * 64, created_at=old, expires_at=now, used_at=old
+        ),
+    )
+    tool.main(["reset-limit"], stdin=io.StringIO(EMAIL + "\n"))
+    known = capsys.readouterr().out
+    assert tool.main(["reset-limit"], stdin=io.StringIO("New@ogk.example\n")) == 0
+    assert capsys.readouterr().out == known  # the same line: the CLI does not confirm an account
+    assert _rows(database, SignupRequest) == []
+    assert [r.target for r in _rows(database, AuditLog)] == [f"parent:{_rows(database, Parent)[0].id}", "mail:signup"]
+
+
+def test_cli_reset_limit_with_no_email_on_stdin_fails(database: pathlib.Path) -> None:
+    assert tool.main(["reset-limit"], stdin=io.StringIO("\n")) == 2
+    assert _rows(database, AuditLog) == []
