@@ -141,7 +141,7 @@ async def _age_out_of_range(_request: Request, _exc: Exception) -> JSONResponse:
 
 
 async def _consent_outdated(_request: Request, _exc: Exception) -> JSONResponse:
-    return problem(409, "consent_outdated")  # the parent saw an older privacy notice: show it again
+    return problem(409, "consent_outdated")  # the page was built for an older PRIVACY.md: reload it
 
 
 async def _csrf_failed(_request: Request, _exc: Exception) -> JSONResponse:
