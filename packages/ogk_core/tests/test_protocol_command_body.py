@@ -119,3 +119,27 @@ def test_f4_2_command_ack_model() -> None:
     ):
         with pytest.raises(ValidationError):
             CommandAck.model_validate(bad)
+
+
+# ---- deprovision: a kind only the server creates (T-094, spec T-084 §3.10) ----------------------
+
+
+def test_f4_1_system_command_kinds() -> None:
+    from ogk_core.protocol.messages import DEPROVISION, SYSTEM_COMMAND_KINDS
+
+    assert SYSTEM_COMMAND_KINDS == (DEPROVISION,) == ("deprovision",)
+    assert DEPROVISION not in COMMAND_KINDS  # never stored in `command`, never sent by a parent
+
+
+def test_f4_1_deprovision_body_validates() -> None:
+    body = CommandBody.model_validate(_body(kind="deprovision"))
+    assert (body.kind, body.child_id, body.args.minutes, body.actor_display) == ("deprovision", CHILD, None, None)
+
+
+@pytest.mark.parametrize(
+    ("changes", "error"),
+    [({"child_id": None}, "child_id_required"), ({"args": {"minutes": 5}}, "minutes_not_allowed")],
+)
+def test_f4_1_deprovision_names_one_child_and_takes_no_minutes(changes: dict[str, Any], error: str) -> None:
+    with pytest.raises(ValidationError, match=error):
+        CommandBody.model_validate(_body(kind="deprovision", **changes))

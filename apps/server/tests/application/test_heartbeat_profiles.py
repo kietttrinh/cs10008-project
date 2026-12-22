@@ -3,10 +3,10 @@
 No heartbeat revokes a device: the empty map is only a hint (T-084 §3.10, D10.2 second revision);
 the revocation once every signed ``deprovision`` is done comes with ``device_removal`` in T-094.
 
-Until T-094 the real bindings are the single-child shim, so these tests drive the use case with a
-fake ``ProfileBindings`` that returns 0, 1 or 3 children.
+Most tests drive the use case with a fake ``ProfileBindings`` that returns 0, 1 or 3 children; the
+per-binding policy version (T-094) uses the real ``device_profile`` table.
 
-Owner: SV-Server · Task: T-012
+Owner: SV-Server · Task: T-012, T-094
 """
 
 from __future__ import annotations
@@ -21,17 +21,18 @@ from ogk_core.protocol.messages import CONTRACT_VERSION, Heartbeat
 from ogk_server.application.command_envelope import CommandSigner
 from ogk_server.application.heartbeat import RecordHeartbeat
 from ogk_server.application.ports import DeviceRecord
+from ogk_server.infra.bindings import SqlProfileBindings
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.field_cipher import AesGcmFieldCipher
-from ogk_server.infra.models import AuditLog, Device
+from ogk_server.infra.models import AuditLog, Device, DeviceProfile
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.uow import SqlUnitOfWork
 from ogk_server.settings import SigningKey
 from sqlalchemy import select
 
 if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=importlib
-    from conftest import AddPolicy, Family, Seed
+    from conftest import AddPolicy, AddSibling, Family, Seed
 
 DEPROVISIONED = "device.deprovisioned"
 
@@ -55,7 +56,7 @@ def _use_case(db: Database, clock: FixedClock, *children: uuid.UUID) -> RecordHe
 
 
 def _device(family: Family) -> DeviceRecord:
-    return DeviceRecord(id=family.device_id, child_id=family.child_id, status="active")
+    return DeviceRecord(id=family.device_id, parent_id=family.parent_id, status="active")
 
 
 def _heartbeat(family: Family, **overrides: Any) -> Heartbeat:
@@ -162,17 +163,33 @@ async def test_f4_6_key_absent_means_the_only_bound_child_else_zero(
     ).latest_policy_version == 0
 
 
-async def test_f4_6_heartbeat_map_not_stored(
-    db: Database, clock: FixedClock, trio: tuple[Family, Family, Family, Family]
-) -> None:
-    """Only the scalar ``policy_version`` (the active child's) reaches the device row (PRIVACY)."""
-    own, a, b, _ = trio
-    hb = _heartbeat(own, policy_version=5, active_child_id=a.child_id, policy_versions={a.child_id: 5, b.child_id: 7})
-    await _use_case(db, clock, a.child_id, b.child_id)(_device(own), hb)
+async def _versions(db: Database, device_id: uuid.UUID) -> dict[uuid.UUID, int | None]:
     async with db.sessions() as session:
-        row = await session.get_one(Device, own.device_id)
-    assert row.last_policy_version == 5
-    assert str(b.child_id) not in str(row.last_flags)
+        rows = await session.execute(
+            select(DeviceProfile.child_id, DeviceProfile.last_policy_version).where(
+                DeviceProfile.device_id == device_id
+            )
+        )
+        return {cid: version for cid, version in rows}
+
+
+async def test_f4_1_policy_version_per_binding(
+    db: Database, clock: FixedClock, seed: Seed, add_sibling: AddSibling
+) -> None:
+    """T-012 Q7: the map is stored per binding, the scalar only for a one-child PC (else it says who is active)."""
+    own = await seed()
+    use_case = RecordHeartbeat(
+        SqlUnitOfWork(db.sessions, clock), clock, SqlProfileBindings(db.read_sessions), command_signer()
+    )
+    await use_case(_device(own), _heartbeat(own, policy_version=4))
+    assert await _versions(db, own.device_id) == {own.child_id: 4}  # scalar, one binding
+    sibling = await add_sibling(own)
+    await use_case(_device(own), _heartbeat(own, policy_version=9))
+    assert await _versions(db, own.device_id) == {own.child_id: 4, sibling: None}  # scalar, two bindings: dropped
+    stranger = uuid.uuid4()
+    hb = _heartbeat(own, active_child_id=sibling, policy_versions={own.child_id: 5, sibling: 7, stranger: 1})
+    await use_case(_device(own), hb)
+    assert await _versions(db, own.device_id) == {own.child_id: 5, sibling: 7}  # the map; the stranger ignored
 
 
 # --- idle device and deprovisioning -------------------------------------------------------------

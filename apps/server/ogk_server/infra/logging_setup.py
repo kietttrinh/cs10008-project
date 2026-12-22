@@ -7,7 +7,7 @@ the same, ``ogk_agent/service/logging_setup.py``). A test scans every ``log.<lev
 the server, so a new key forces a decision here. The default level is INFO: DEBUG lines such as
 one per heartbeat are not written unless asked for.
 
-Owner: SV-Server · Task: T-050
+Owner: SV-Server · Task: T-050, T-094
 """
 
 from __future__ import annotations
@@ -51,6 +51,10 @@ ALLOWED_KEYS: frozenset[str] = frozenset(
         # Urgent commands (T-044): ``pushed`` is a boolean, ``closed`` a WebSocket close code.
         "closed",
         "pushed",
+        # Unbinding a child (T-094): a boolean, whether the device has no child left; ``revoked`` an integer,
+        # the idle PCs revoked in one round.
+        "device_idle",
+        "revoked",
         # How many rows an audit page returned (T-047): an integer, never a row, an id or a value.
         "rows",
     }

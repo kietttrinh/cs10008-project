@@ -2,7 +2,8 @@
 the daily and weekly report (F3.2), the audit log (F4.4).
 
 ``PUT /children/{child_id}/policy`` (T-020), ``POST /children`` and ``POST /enroll-codes`` (T-050),
-``GET /children/{child_id}/report/today`` and ``/report/week`` (T-041), ``GET /children/{child_id}/audit`` (T-047).
+``DELETE /devices/{device_id}/profiles/{child_id}`` (T-094), ``GET /children/{child_id}/report/today`` and
+``/report/week`` (T-041), ``GET /children/{child_id}/audit`` (T-047).
 
 Routes are thin: validate the body (Pydantic, ``extra="forbid"``, strict), rate-limit per IP before
 the body is read (300/min), call one use case, return its result. The parent comes from
@@ -10,7 +11,7 @@ the body is read (300/min), call one use case, return its result. The parent com
 client address is audited, never taken from the body. Logs carry ids and outcomes only: never the
 rules, the grids or the parent's name.
 
-Owner: SV-Server · Task: T-020, T-041, T-044, T-047, T-050
+Owner: SV-Server · Task: T-020, T-041, T-044, T-047, T-050, T-094
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ from typing import Annotated, Literal
 import structlog
 from fastapi import APIRouter, Depends, Query, Request, Response
 from ogk_core.domain.schedule import B64_LENGTH, MINUTES_PER_DAY, Schedule
-from ogk_core.protocol.messages import INT32_MAX, MAX_COMMAND_MINUTES
+from ogk_core.protocol.messages import INT32_MAX, MAX_COMMAND_MINUTES, SignedEnvelope
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
 from ogk_server.api.client_ip import client_ip
@@ -35,6 +36,7 @@ from ogk_server.application.enroll import IssueEnrollCode
 from ogk_server.application.policy_builder import PolicyBuilder
 from ogk_server.application.policy_edit import PolicyEdit
 from ogk_server.application.ports import Actor, UnitOfWork
+from ogk_server.application.profiles import UnbindProfile
 from ogk_server.application.publish_policy import PublishPolicy
 from ogk_server.application.send_command import SendCommand
 from ogk_server.auth.deps import current_parent
@@ -199,7 +201,7 @@ def get_issue_enroll_code(request: Request, uow: UnitOfWork = Depends(get_uow)) 
 
 def get_send_command(request: Request, uow: UnitOfWork = Depends(get_uow)) -> SendCommand:  # noqa: B008
     state = request.app.state
-    return SendCommand(uow, state.command_signer, state.command_pusher, state.bindings, state.field_cipher, state.clock)
+    return SendCommand(uow, state.command_signer, state.command_pusher, state.field_cipher, state.clock)
 
 
 async def command_device(
@@ -240,6 +242,45 @@ async def send_command(
     sent = await use_case(actor, device_id, body.child_id, body.kind, body.minutes, ip)
     log.info("command_sent", cmd_id=str(sent.cmd_id), kind=body.kind, pushed=sent.pushed)
     return SendCommandResponse(cmd_id=sent.cmd_id, not_after=_rfc3339(sent.not_after), pushed=sent.pushed)
+
+
+def get_unbind_profile(request: Request, uow: UnitOfWork = Depends(get_uow)) -> UnbindProfile:  # noqa: B008
+    state = request.app.state
+    return UnbindProfile(uow, state.command_signer, state.clock)
+
+
+@router.delete("/devices/{device_id}/profiles/{child_id}", status_code=204, response_class=Response)
+async def unbind_profile(
+    device_id: uuid.UUID,
+    child_id: uuid.UUID,
+    request: Request,
+    actor: Actor = Depends(current_parent),  # noqa: B008
+    ip: str = Depends(client_ip),
+    use_case: UnbindProfile = Depends(get_unbind_profile),  # noqa: B008
+) -> Response:
+    """Unbind a child from a PC (F4.1, T-094): 204, no body.
+
+    401 no session; 403 ``csrf_failed``; 404 not your device, revoked, or the child is not bound to it
+    (also: already unbound); 422 a malformed id; 429 too many requests. The binding, the removal and its
+    first ``deprovision`` are committed together; the push afterwards is best effort, the heartbeat
+    delivers anyway.
+    """
+    result = await use_case(actor, device_id, child_id, ip)
+    _deliver_unbind(request, device_id, child_id, result.envelope)
+    return Response(status_code=204)
+
+
+def _deliver_unbind(request: Request, device_id: uuid.UUID, child_id: uuid.UUID, envelope: SignedEnvelope) -> None:
+    """Push the ``deprovision`` and stop policy nudges for the child on the live socket. Never raises."""
+    state = request.app.state
+    try:
+        state.command_hub.forget_child(device_id, child_id)
+    except Exception:
+        log.warning("profile_unbound_forget_failed", device_id=str(device_id))
+    try:
+        state.command_pusher.push(device_id, envelope)
+    except Exception:
+        log.warning("profile_unbound_push_failed", device_id=str(device_id))
 
 
 def get_command_status(request: Request, uow: UnitOfWork = Depends(get_read_uow)) -> GetCommandStatus:  # noqa: B008
