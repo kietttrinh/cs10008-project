@@ -15,15 +15,15 @@ from typing import TYPE_CHECKING
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from ogk_core.crypto.signing import verify
-from ogk_core.protocol.messages import CommandBody, SignedEnvelope
+from ogk_core.protocol.messages import ChildRequestUpload, CommandBody, SignedEnvelope
 from ogk_server.application import rule_changes
 from ogk_server.application.catalog import Catalog, CatalogEntry, Nt6List
 from ogk_server.application.command_envelope import CommandSigner
 from ogk_server.application.decide_request import DecideRequest
-from ogk_server.application.ports import Actor, EncryptedColumn, NotFound
+from ogk_server.application.ports import Actor, DeviceRecord, EncryptedColumn, NotFound
 from ogk_server.application.presets import PresetCatalog
 from ogk_server.application.publish_policy import PublishPolicy
-from ogk_server.application.requests import RequestRefused
+from ogk_server.application.requests import RequestRefused, SubmitRequest
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import AuditLog, ChildRequest, Command, Device, DeviceProfile, Policy
@@ -334,3 +334,31 @@ async def test_nt3_decision_idor_404(db: Database, seed: Seed) -> None:
     async with db.read_sessions() as session:
         assert await session.scalar(select(func.count()).select_from(Command)) == 0
     assert (await _row(db, eid)).status == "pending"
+
+
+async def test_nt3_decision_in_the_same_second_as_the_request(db: Database, seed: Seed) -> None:
+    """Review #142: a request sent at 10:00:00.7 and decided at 10:00:00.9 is a 200, not a 500.
+
+    The decision time is cut to whole seconds (signed times round-trip), so the request time is too;
+    otherwise ``decided_at`` (10:00:00) would come before ``created_at`` and break ``decided_after_created``.
+    """
+    family = await seed()
+    sent = CREATED + timedelta(microseconds=700_000)
+    upload = ChildRequestUpload.model_validate(
+        {
+            "eid": str(uuid.uuid4()),
+            "child_id": str(family.child_id),
+            "kind": "more_time",
+            "minutes": 15,
+            "reason": "other",
+        }
+    )
+    clock = FixedClock(sent)
+    device = DeviceRecord(id=family.device_id, parent_id=family.parent_id, status="active")
+    await SubmitRequest(SqlUnitOfWork(db.sessions, clock), clock)(device, upload)
+    eid = uuid.UUID(upload.eid)
+    assert (await _row(db, eid)).created_at == CREATED
+    decided = sent + timedelta(microseconds=200_000)
+    result = await _decide(db, RecordingPusher(db), now=decided)(_parent(family), family.child_id, eid, "approved", IP)
+    assert result.status == "approved"
+    assert (await _row(db, eid)).decided_at == CREATED

@@ -71,7 +71,7 @@ async def test_nt3_post_request_creates_pending(db: Database, seed: Seed) -> Non
         15,
         "homework",
     )
-    assert row.created_at == NOW
+    assert row.created_at == NOW.replace(microsecond=0)  # whole seconds, like the decision time (review #142)
 
 
 async def test_nt3_post_request_child_must_be_bound(db: Database, seed: Seed) -> None:

@@ -75,7 +75,9 @@ class SubmitRequest:
             subject=body.subject,
             minutes=body.minutes,
             reason=body.reason,
-            created_at=self._clock.wall(),
+            # whole seconds, like every decision time (signed), so ``decided_at >= created_at`` holds even when
+            # the parent answers within the same second (review #142)
+            created_at=self._clock.wall().replace(microsecond=0),
         )
         async with self._uow as uow:
             if new.child_id not in await uow.profiles.bound_children(device.id):  # in the write transaction
