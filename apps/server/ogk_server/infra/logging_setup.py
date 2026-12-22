@@ -55,6 +55,8 @@ ALLOWED_KEYS: frozenset[str] = frozenset(
         # the idle PCs revoked in one round.
         "device_idle",
         "revoked",
+        # How many rows an audit page returned (T-047): an integer, never a row, an id or a value.
+        "rows",
         # Mail flows (T-085): trap counters (integers), which flow ("signup", "reset", "password_changed")
         # and the class name of an SMTP failure (e.g. "SMTPAuthenticationError"); never an address or a link.
         "honeypot",

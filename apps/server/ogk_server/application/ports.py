@@ -9,7 +9,7 @@ adapters live in ``infra/``. Usage, as in 05 §3.2::
         ...
         await u.commit()  # leaving the block without commit rolls everything back
 
-Owner: SV-Server · Task: T-011, T-012, T-020, T-040, T-041, T-044, T-050, T-051, T-085
+Owner: SV-Server · Task: T-011, T-012, T-020, T-040, T-041, T-044, T-047, T-050, T-051, T-085
 """
 
 from __future__ import annotations
@@ -77,6 +77,20 @@ class Actor:
 class ChildRecord:
     id: uuid.UUID
     parent_id: uuid.UUID
+
+
+@dataclass(frozen=True)
+class ChildNames:
+    """The encrypted display names an audit page shows: the child's and its owner's (T-047 D5).
+
+    ``*_enc`` go through ``FieldCipher`` with ``EncryptedColumn.CHILD_DISPLAY_NAME`` /
+    ``PARENT_ACCOUNT_NAME`` and the row id (``child_id`` / ``parent_id``).
+    """
+
+    child_id: uuid.UUID
+    child_name_enc: str
+    parent_id: uuid.UUID
+    parent_name_enc: str
 
 
 @dataclass(frozen=True)
@@ -310,6 +324,10 @@ class ChildProfile:
 class ChildRepo(Protocol):
     async def get_owned(self, child_id: uuid.UUID, actor: Actor) -> ChildRecord:
         """The child if ``actor`` may see it; ``NotFound`` otherwise. There is no ``get`` without an actor."""
+        ...
+
+    async def names_of(self, child_id: uuid.UUID, actor: Actor) -> ChildNames:
+        """The child's and its owner's encrypted names if ``actor`` may see the child; ``NotFound`` otherwise."""
         ...
 
     async def add(
@@ -863,6 +881,62 @@ class EventQuota(Protocol):
         ...
 
 
+ChainBreak = Literal["hash_mismatch", "link_broken", "bad_genesis"]
+
+
+@dataclass(frozen=True)
+class ChainReport:
+    """Result of walking the audit hash chain (``AuditRepo.verify_chain``, F4.4).
+
+    ``rows``, ``first_seq``, ``last_seq`` and ``last_hash`` describe the intact prefix of the chain
+    (all of it when ``ok``; ``None`` when that prefix is empty). ``last_hash`` is what the operator
+    records as an anchor. When the chain is broken, ``broken_seq`` is the first row that fails and
+    ``reason`` says why: ``bad_genesis`` (the first row does not link to 32 zero bytes: rows were cut
+    from the start), ``link_broken`` (its ``prev_hash`` is not the hash of the row before it: a row
+    was deleted, or the row before was rewritten with a recomputed hash), ``hash_mismatch`` (its
+    content no longer hashes to its ``hash``: the row was edited). Holds no row content.
+
+    Owner: SV-Server · Task: T-047
+    """
+
+    ok: bool
+    rows: int
+    first_seq: int | None
+    last_seq: int | None
+    last_hash: bytes | None
+    broken_seq: int | None
+    reason: ChainBreak | None
+
+
+@dataclass(frozen=True)
+class AuditRow:
+    """One stored audit row without its hashes (what a page may show, T-047)."""
+
+    seq: int
+    ts: datetime  # timezone-aware, UTC
+    actor_id: uuid.UUID | None
+    actor_role: str
+    ip: str | None
+    action: str
+    target: str
+    old_value: dict[str, Any] | None
+    new_value: dict[str, Any] | None
+
+
+@dataclass(frozen=True)
+class AuditPage:
+    """A page of a child's audit rows, newest first.
+
+    ``has_more``: older rows exist (the next page starts below the last ``seq`` shown).
+    ``chain_intact``: every shown row hashes to its ``hash`` and links to its two neighbours in the
+    whole chain (family-wide check of the neighbours' hashes only, never their content).
+    """
+
+    rows: tuple[AuditRow, ...]
+    has_more: bool
+    chain_intact: bool
+
+
 class RollupRepo(Protocol):
     """Reads ``usage_event`` and rewrites ``daily_rollup`` (T-041). ``system`` only, else ``NotFound``."""
 
@@ -957,6 +1031,31 @@ class AuditRepo(Protocol):
 
     async def exists_since(self, action: str, target: str, since: datetime) -> bool:
         """True if a row with this ``action`` and ``target`` was written at ``since`` or later (T-012)."""
+        ...
+
+    async def verify_chain(self, batch: int = 1000) -> ChainReport:
+        """Walk the whole chain in ``seq`` order, ``batch`` rows at a time, and report the first break (T-047)."""
+        ...
+
+    async def hash_of(self, seq: int) -> bytes | None:
+        """The ``hash`` stored for row ``seq``, or ``None`` if there is none (anchor check, T-047 D8)."""
+        ...
+
+    async def missing_triggers(self) -> tuple[str, ...]:
+        """Names of the append-only triggers (T-047 D1) no longer installed; ``()`` when all are there."""
+        ...
+
+    async def page_for_child(
+        self, actor: Actor, child_id: uuid.UUID, before_seq: int | None = None, limit: int = 50
+    ) -> AuditPage:
+        """The rows about ``child_id``, newest first, ``seq < before_seq``: ``child:<id>`` and ``device:<d>``.
+
+        For the parent, ``<d>`` is every PC of the family, removed or shared ones included; for the
+        ``child-view``, only the PCs bound to that child now (review #138 B3).
+
+        ``limit`` is 1–100. Only the child's own parent, or the ``child-view`` of that child, may read
+        it: anyone else gets ``NotFound`` (04 §5.5). No admin branch (T-085 §3.10 item 2).
+        """
         ...
 
 

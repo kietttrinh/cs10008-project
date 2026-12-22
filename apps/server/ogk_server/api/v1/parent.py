@@ -1,8 +1,9 @@
 """Parent API (dashboard backend): quotas and grids (F1.1, F1.2), child profiles (F4.1), pairing codes (F4.5),
-the daily and weekly report (F3.2).
+the daily and weekly report (F3.2), the audit log (F4.4).
 
 ``PUT /children/{child_id}/policy`` (T-020), ``POST /children`` and ``POST /enroll-codes`` (T-050),
-``DELETE /devices/{device_id}/profiles/{child_id}`` (T-094).
+``DELETE /devices/{device_id}/profiles/{child_id}`` (T-094), ``GET /children/{child_id}/report/today`` and
+``/report/week`` (T-041), ``GET /children/{child_id}/audit`` (T-047).
 
 Routes are thin: validate the body (Pydantic, ``extra="forbid"``, strict), rate-limit per IP before
 the body is read (300/min), call one use case, return its result. The parent comes from
@@ -10,7 +11,7 @@ the body is read (300/min), call one use case, return its result. The parent com
 client address is audited, never taken from the body. Logs carry ids and outcomes only: never the
 rules, the grids or the parent's name.
 
-Owner: SV-Server · Task: T-020, T-041, T-044, T-050, T-094
+Owner: SV-Server · Task: T-020, T-041, T-044, T-047, T-050, T-094
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ from datetime import datetime
 from typing import Annotated, Literal
 
 import structlog
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from ogk_core.domain.schedule import B64_LENGTH, MINUTES_PER_DAY, Schedule
 from ogk_core.protocol.messages import INT32_MAX, MAX_COMMAND_MINUTES, SignedEnvelope
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
@@ -40,8 +41,9 @@ from ogk_server.application.publish_policy import PublishPolicy
 from ogk_server.application.send_command import SendCommand
 from ogk_server.auth.deps import current_parent
 from ogk_server.infra.uow import get_read_uow, get_uow
+from ogk_server.web.audit_page import DEFAULT_LIMIT, GetAuditPage
 from ogk_server.web.reports import GetChildToday, GetWeekReport
-from ogk_server.web.viewmodels import ChildTodayVM, WeekVM
+from ogk_server.web.viewmodels import AuditPageVM, ChildTodayVM, WeekVM
 
 log = structlog.get_logger(__name__)
 
@@ -178,6 +180,19 @@ def get_create_child(request: Request, uow: UnitOfWork = Depends(get_uow)) -> Cr
         state.clock,
         state.preset_catalog,
     )
+
+
+class AuditQuery(BaseModel):
+    """Query of the audit page: unknown parameters are refused (422), the bounds are the spec's (T-047 D4)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    limit: int = Field(DEFAULT_LIMIT, ge=1, le=100)
+    before_seq: int | None = Field(None, ge=1, le=2**63 - 1)
+
+
+def get_audit_page(request: Request, uow: UnitOfWork = Depends(get_read_uow)) -> GetAuditPage:  # noqa: B008
+    return GetAuditPage(uow, request.app.state.field_cipher)
 
 
 def get_issue_enroll_code(request: Request, uow: UnitOfWork = Depends(get_uow)) -> IssueEnrollCode:  # noqa: B008
@@ -358,6 +373,26 @@ async def put_policy(
     result = await use_case(actor, child_id, edit, body.base_version, ip)
     log.info("policy_published", child_id=str(child_id), version=result.version, changed=result.changed)
     return PublishResponse(version=result.version, changed=result.changed)
+
+
+@router.get("/children/{child_id}/audit", response_model=AuditPageVM)
+async def get_audit(
+    child_id: uuid.UUID,
+    response: Response,
+    query: Annotated[AuditQuery, Query()],
+    actor: Actor = Depends(current_parent),  # noqa: B008
+    use_case: GetAuditPage = Depends(get_audit_page),  # noqa: B008
+) -> AuditPageVM:
+    """The change log about a child, newest first, ``limit`` (1-100, default 50) rows per page.
+
+    Pass ``next_before_seq`` of an answer as ``before_seq`` to get the next older page (``null`` =
+    last page). 401 no session; 404 not your child; 422 bad query; 429 too many requests. No CSRF
+    token (GET); the answer is never cached. Logs carry the number of rows, never their content.
+    """
+    page = await use_case(actor, child_id, query.before_seq, query.limit)
+    response.headers["Cache-Control"] = "no-store"
+    log.info("audit_page_read", rows=len(page.entries))
+    return page
 
 
 @router.get("/children/{child_id}/report/today", response_model=ChildTodayVM)

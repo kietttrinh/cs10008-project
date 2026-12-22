@@ -6,7 +6,7 @@ loaded at all; "not yours" and "does not exist" are the same ``NotFound`` (→ 4
 There is deliberately no ``get(child_id)`` without an actor: it cannot be forgotten.
 Repositories return plain records, never ORM rows, so use cases stay free of SQLAlchemy.
 
-Owner: SV-Server · Task: T-006, T-011, T-012, T-020, T-040, T-041, T-044, T-050, T-094
+Owner: SV-Server · Task: T-006, T-011, T-012, T-020, T-040, T-041, T-044, T-047, T-050, T-094
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ogk_server.application.ports import (
     Actor,
+    ChildNames,
     ChildProfile,
     ChildRecord,
     CommandRecord,
@@ -55,6 +56,7 @@ from ogk_server.infra.models import (
     DeviceProfile,
     DeviceRemoval,
     EnrollCode,
+    Parent,
     Policy,
     RefreshToken,
     UsageEvent,
@@ -78,6 +80,24 @@ class SqlChildRepo:
         if row is None:
             raise NotFound  # 404, not 403: does not reveal that child_id exists
         return ChildRecord(id=row.id, parent_id=row.parent_id)
+
+    async def names_of(self, child_id: uuid.UUID, actor: Actor) -> ChildNames:
+        """Child and owner names (encrypted), for the audit page; one join, scoped like ``get_owned``."""
+        stmt = (
+            select(Child.id, Child.display_name_enc, Parent.id.label("pid"), Parent.account_name_enc)
+            .join(Parent, Parent.id == Child.parent_id)
+            .where(Child.id == child_id)
+        )
+        if actor.role == "parent":
+            stmt = stmt.where(Child.parent_id == actor.id)
+        elif actor.role == "child-view":
+            stmt = stmt.where(Child.id == actor.child_id)
+        else:
+            raise NotFound  # no admin / system read of a family's names
+        row = (await self._s.execute(stmt)).one_or_none()
+        if row is None:
+            raise NotFound
+        return ChildNames(row.id, row.display_name_enc, row.pid, row.account_name_enc)
 
     async def add(
         self, actor: Actor, child_id: uuid.UUID, display_name_enc: str, birth_year_enc: str, age_preset: str

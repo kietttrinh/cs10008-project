@@ -273,7 +273,7 @@ async def append(self, actor, ip, action, target, old, new):
     self.s.add(AuditRow(**row, prev_hash=prev, hash=h))
 ```
 
-`verify_chain()` duyệt từ đầu, tính lại — dùng trong test và lệnh CLI `ogk_admin verify-audit` của bên vận hành (T-085, T-047).
+`verify_chain()` duyệt từ đầu theo `seq`, mỗi lần 1 000 dòng, tính lại bằng đúng `row_content()` / `row_hash()`; nó báo dòng hỏng đầu tiên và lý do: `bad_genesis` (dòng bị cắt từ đầu), `link_broken` (một dòng bị xóa, hoặc dòng trước bị viết lại kèm hash tính lại), `hash_mismatch` (dòng bị sửa). Hàm này dùng trong test và lệnh CLI `ogk_admin verify-audit` của bên vận hành (T-085, T-047); lệnh chỉ in số dòng, `seq` và hash cuối (mã thoát 0 nếu nguyên vẹn, 1 nếu hỏng). `--anchor SEQ:HASH` kiểm tra thêm một `seq:hash` đã in ở lần chạy trước, nhờ đó phát hiện đuôi bị viết lại hoặc bị cắt. Triển khai: chạy bằng cron và gửi dòng kết quả sang một máy hoặc kho bất biến do tổ chức sở hữu, không chỉ để trên server (cùng ý tưởng với digest của SQL Server Ledger).
 
 ### 3.5 Retention 90 ngày
 

@@ -11,7 +11,16 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from ogk_server.auth.email_lookup import EmailHasher
-from ogk_server.infra.models import AuditLog, Base, Child, Device, Parent, PasswordReset, SignupRequest
+from ogk_server.infra.models import (
+    AUDIT_TRIGGERS_SQLITE,
+    AuditLog,
+    Base,
+    Child,
+    Device,
+    Parent,
+    PasswordReset,
+    SignupRequest,
+)
 from pydantic import ValidationError
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
@@ -167,6 +176,129 @@ def test_f5_unlock_parent_takes_the_email_on_stdin_not_argv(
 def test_unlock_parent_with_no_email_on_stdin_fails(database: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert tool.main(["unlock-parent"], stdin=io.StringIO("")) == 2
     assert [r.action for r in _rows(database, AuditLog)] == []
+
+
+# --- verify-audit (T-047) -----------------------------------------------------------------------
+
+
+def _two_audit_rows(database: pathlib.Path) -> None:
+    """Two real rows written by the CLI itself (`device.revoked`, `account.unlocked`)."""
+    (device,) = _rows(database, Device)
+    assert tool.main(["revoke-device", str(device.id)]) == 0
+    assert tool.main(["unlock-parent"], stdin=io.StringIO(EMAIL + "\n")) == 0
+
+
+def _tamper(path: pathlib.Path, sql: str, restore: bool = True) -> None:
+    """Rewrite history as someone with a shell would: drop the append-only triggers, edit, and put the
+    triggers back to cover the tracks (``restore=False`` leaves them dropped)."""
+    engine = create_engine(f"sqlite:///{path}")
+    with engine.begin() as conn:
+        conn.exec_driver_sql("DROP TRIGGER audit_log_no_update")
+        conn.exec_driver_sql("DROP TRIGGER audit_log_no_delete")
+        conn.exec_driver_sql(sql)
+        for statement in AUDIT_TRIGGERS_SQLITE if restore else ():
+            conn.exec_driver_sql(statement)
+    engine.dispose()
+
+
+def _verify_line(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, str]:
+    capsys.readouterr()
+    code = tool.main(["verify-audit", *argv])
+    return code, capsys.readouterr().out
+
+
+def test_f4_4_cli_verify_ok(database: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
+    code, out = _verify_line(capsys)
+    assert (code, out) == (0, "audit chain OK: 0 rows\n")
+    _two_audit_rows(database)
+    first, last = _rows(database, AuditLog)
+    code, out = _verify_line(capsys)
+    assert code == 0
+    assert out == f"audit chain OK: 2 rows, seq {first.seq}-{last.seq}, last hash {last.hash.hex()}\n"
+
+
+def test_f4_4_cli_verify_broken(database: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _two_audit_rows(database)
+    first, _ = _rows(database, AuditLog)
+    _tamper(database, f"UPDATE audit_log SET new_value = '{{}}' WHERE seq = {first.seq}")
+    code, out = _verify_line(capsys)
+    assert (code, out) == (1, f"audit chain BROKEN at seq {first.seq}: hash_mismatch\n")
+
+
+def test_f4_4_cli_verify_anchor(database: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """An anchor noted earlier catches a rewritten suffix and a cut tail, which no chain can see by itself."""
+    _two_audit_rows(database)
+    _, last = _rows(database, AuditLog)
+    anchor = f"{last.seq}:{last.hash.hex()}"
+    code, out = _verify_line(capsys, "--anchor", anchor)
+    assert (code, out.splitlines()[-1]) == (0, f"anchor OK at seq {last.seq}")
+    # a cut tail: the anchored row is gone, the shorter chain is still consistent
+    _tamper(database, f"DELETE FROM audit_log WHERE seq = {last.seq}")
+    code, out = _verify_line(capsys)
+    assert code == 0
+    code, out = _verify_line(capsys, "--anchor", anchor)
+    assert (code, out.splitlines()[-1]) == (1, f"anchor mismatch at seq {last.seq}")
+
+
+def test_f4_4_cli_verify_anchor_with_another_hash(database: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _two_audit_rows(database)
+    _, last = _rows(database, AuditLog)
+    code, out = _verify_line(capsys, "--anchor", f"{last.seq}:{'ab' * 32}")
+    assert (code, out.splitlines()[-1]) == (1, f"anchor mismatch at seq {last.seq}")
+
+
+@pytest.mark.parametrize("anchor", ["", "5", "5:", "x:" + "ab" * 32, "0:" + "ab" * 32, "5:" + "zz" * 32, "5:abcd"])
+def test_f4_4_cli_verify_malformed_anchor_is_a_usage_error(anchor: str, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as caught:
+        tool.main(["verify-audit", "--anchor", anchor])
+    assert caught.value.code == 2
+    assert "usage" in capsys.readouterr().err.lower()
+
+
+def test_f4_4_cli_verify_prints_no_row_data(database: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """The operator gets counts, sequence numbers and hashes, never a family's data (T-085 §3.10 item 2)."""
+    _two_audit_rows(database)
+    rows = _rows(database, AuditLog)
+    _, out = _verify_line(capsys)
+    _tamper(database, f"UPDATE audit_log SET ip = '203.0.113.9' WHERE seq = {rows[0].seq}")
+    _, broken = _verify_line(capsys)
+    for printed in (out, broken):
+        for row in rows:
+            for secret in (row.action, row.target, str(row.actor_id), "alice", "203.0.113.9", "cli"):
+                assert secret not in printed
+    assert [r.action for r in _rows(database, AuditLog)] == ["device.revoked", "account.unlocked"]  # wrote nothing
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["new_value = '{\"m\": 1.5}'", "new_value = 'not json {'", "ts = 'yesterday-ish'"],
+    ids=["float", "not_json", "garbage_ts"],
+)
+def test_f4_4_cli_verify_reports_a_row_it_cannot_read(
+    database: pathlib.Path, capsys: pytest.CaptureFixture[str], value: str
+) -> None:
+    """A hand-edited value is one ``hash_mismatch`` line: no traceback, the value never echoed (review #138 item 5)."""
+    _two_audit_rows(database)
+    first, _ = _rows(database, AuditLog)
+    _tamper(database, f"UPDATE audit_log SET {value} WHERE seq = {first.seq}")
+    code = tool.main(["verify-audit"])
+    out, err = capsys.readouterr()
+    assert (code, out.splitlines()[-1]) == (1, f"audit chain BROKEN at seq {first.seq}: hash_mismatch")
+    for echoed in ("1.5", "not json", "yesterday-ish", "Traceback"):
+        assert echoed not in out + err
+
+
+def test_f4_4_cli_verify_reports_a_dropped_trigger(database: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """An intact chain with an append-only trigger gone still exits 1 and names the trigger (review #138)."""
+    _two_audit_rows(database)
+    _tamper(database, "SELECT 1", restore=False)  # drops both triggers, changes no row
+    code, out = _verify_line(capsys)
+    assert code == 1
+    assert out.splitlines()[0].startswith("audit chain OK: 2 rows")
+    assert out.splitlines()[-1] == "append-only triggers MISSING: audit_log_no_delete, audit_log_no_update"
+
+
+# --- reset-limit (T-085) -------------------------------------------------------------------------
 
 
 def _add(path: pathlib.Path, *rows: object) -> None:

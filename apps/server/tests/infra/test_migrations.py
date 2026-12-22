@@ -21,7 +21,7 @@ from alembic.script import ScriptDirectory
 from ogk_server.application.ports import EncryptedColumn, FieldDecryptError
 from ogk_server.infra.db import SCHEMA_REVISION
 from ogk_server.infra.field_cipher import AesGcmFieldCipher
-from ogk_server.infra.models import Base
+from ogk_server.infra.models import AUDIT_TRIGGERS_POSTGRESQL, Base
 from sqlalchemy import Engine, Integer, LargeBinary, String, Uuid, column, create_engine, inspect, table, text
 
 SERVER_DIR = Path(__file__).resolve().parents[2]
@@ -563,3 +563,54 @@ def test_f4_1_migration_downgrade_refuses_open_removals(alembic_cfg: Config, eng
         conn.execute(text("UPDATE device_removal SET done_at = CURRENT_TIMESTAMP"))
     command.downgrade(alembic_cfg, BEFORE_T094)
     assert "device_removal" not in _tables(engine)
+
+
+# --- T-047: audit_log is append-only ------------------------------------------------------------
+
+T094_HEAD = "f002f7072264"  # pragma: allowlist secret (Alembic revision id)
+
+
+def _triggers(engine: Engine) -> set[str]:
+    return {
+        name
+        for (name,) in _all(engine, "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'audit_log'")
+    }
+
+
+def test_f4_4_triggers_match_migration(alembic_cfg: Config, engine: Engine, tmp_path: Path) -> None:
+    """Upgrade creates both triggers, identical to ``create_all`` (``test_migration_ddl_equals_models_ddl``)."""
+    command.upgrade(alembic_cfg, "head")
+    assert _triggers(engine) == {"audit_log_no_update", "audit_log_no_delete"}
+    models_engine = create_engine(f"sqlite:///{tmp_path / 'models.db'}")
+    Base.metadata.create_all(models_engine)
+    try:
+        assert _triggers(models_engine) == _triggers(engine)
+        assert _ddl(models_engine) == _ddl(engine)
+    finally:
+        models_engine.dispose()
+
+
+def test_f4_4_audit_triggers_downgrade_removes_them(alembic_cfg: Config, engine: Engine) -> None:
+    command.upgrade(alembic_cfg, "head")
+    command.downgrade(alembic_cfg, T094_HEAD)
+    assert _triggers(engine) == set()
+    command.upgrade(alembic_cfg, "head")
+    assert len(_triggers(engine)) == 2
+
+
+def test_f4_4_audit_triggers_render_valid_postgresql(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Offline SQL of the T-047 revision alone (the earlier T-051 one refuses offline mode)."""
+    monkeypatch.setenv("OGK_DATABASE_URL", "postgresql://ogk@localhost/ogk")
+    out = io.StringIO()
+    cfg = Config(str(SERVER_DIR / "alembic.ini"), output_buffer=out)
+    cfg.attributes["configure_logger"] = False
+    command.upgrade(cfg, f"{T094_HEAD}:head", sql=True)
+    sql = out.getvalue()
+    assert "LANGUAGE plpgsql" in sql
+    assert "RAISE EXCEPTION 'audit_log is append-only'" in sql
+    assert sql.count("FOR EACH ROW EXECUTE FUNCTION audit_log_refuse_change()") == 2
+    # row triggers do not fire on TRUNCATE: a statement trigger refuses it (security review of T-047)
+    assert "BEFORE TRUNCATE ON audit_log FOR EACH STATEMENT" in sql
+    for statement in AUDIT_TRIGGERS_POSTGRESQL:  # the migration carries the same text as models.py
+        assert statement in sql
+    assert "CREATE INDEX ix_audit_log_target_seq ON audit_log (target, seq)" in sql

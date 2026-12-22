@@ -3,19 +3,23 @@
 There is no admin account (spec T-085 §3.10 item 2): the operator runs the CLI on the server as
 the ``ogk`` system user (``sudo -u ogk``). Each change is audited with ``via = "cli"`` and the
 Linux user who ran ``sudo`` (``operator``); the sudo log is the authoritative record. The parent
-sees these rows in their audit view (NT5). No command shows children's data, emails or secrets.
+sees ``device.revoked`` on the child's audit page (NT5), without the ``operator`` name: the family
+learns that the organization acted, not which employee (T-047, option C). ``account.unlocked`` and
+``account.mail_limits_reset`` (target ``parent:<id>`` or ``mail:signup``) are on no page yet: the audit
+page lists ``child:`` and ``device:`` rows only (review #138). No command shows children's data, emails or secrets.
 
-Owner: SV-Server · Task: T-050, T-085
+Owner: SV-Server · Task: T-047, T-050, T-085
 """
 
 from __future__ import annotations
 
 import re
 import uuid
+from dataclasses import dataclass
 
 from ogk_core.domain.clock import Clock
 
-from ogk_server.application.ports import Actor, DeviceSummary, EmailLookup, UnitOfWork
+from ogk_server.application.ports import Actor, ChainReport, DeviceSummary, EmailLookup, UnitOfWork
 
 _LINUX_USER = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 
@@ -80,6 +84,43 @@ class UnlockParent:
             await u.parents.unlock(parent.id, Actor.system())
             await u.audit.append(Actor.system(), None, "account.unlocked", f"parent:{parent.id}", new=self._note)
             await u.commit()
+
+
+@dataclass(frozen=True)
+class AuditVerification:
+    """What ``verify-audit`` found: the chain report and, if an anchor was given, whether it still holds."""
+
+    report: ChainReport
+    anchor_seq: int | None = None
+    anchor_ok: bool | None = None  # None when no anchor was given
+    missing_triggers: tuple[str, ...] = ()  # append-only triggers no longer installed (review #138)
+
+    @property
+    def ok(self) -> bool:
+        return self.report.ok and self.anchor_ok is not False and not self.missing_triggers
+
+
+class VerifyAudit:
+    """Walk the whole audit chain and optionally check an anchor noted earlier (T-047, D8).
+
+    An anchor is ``(seq, hash)`` printed by an earlier run and kept *outside* the server. It catches
+    what a chain cannot see by itself: a suffix rewritten with recomputed hashes, or a cut tail.
+    It also reports append-only triggers that were dropped (a writer could then edit rows again).
+    Read-only, writes no audit row, and the result holds no row content: the operator gets counts,
+    sequence numbers and hashes (T-085 §3.10 item 2).
+    """
+
+    def __init__(self, reader: UnitOfWork) -> None:
+        self._reader = reader
+
+    async def __call__(self, anchor: tuple[int, bytes] | None = None) -> AuditVerification:
+        async with self._reader as r:
+            report = await r.audit.verify_chain()
+            missing = await r.audit.missing_triggers()
+            if anchor is None:
+                return AuditVerification(report, missing_triggers=missing)
+            seq, expected = anchor
+            return AuditVerification(report, seq, await r.audit.hash_of(seq) == expected, missing)
 
 
 class ResetMailLimits:
