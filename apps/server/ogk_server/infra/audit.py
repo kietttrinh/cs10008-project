@@ -22,7 +22,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ogk_server.application.ports import Actor, AuditPage, AuditRow, ChainBreak, ChainReport, NotFound
-from ogk_server.infra.models import AUDIT_ACTOR_ROLES, AuditLog, Child, Device
+from ogk_server.infra.models import AUDIT_ACTOR_ROLES, AuditLog, Child, Device, DeviceProfile
 
 GENESIS_HASH = b"\0" * 32
 MAX_PAGE = 100  # rows per audit page (spec T-047 D4)
@@ -165,7 +165,7 @@ class SqlAuditRepo:
         """One page of the rows about a child, with the integrity of what is shown (F4.4, D2, D4).
 
         ``audit_log`` has no ``child_id``: a row belongs to the child when its target is
-        ``child:<id>`` or ``device:<d>`` for a device of the child (active or revoked). Keyset
+        ``child:<id>`` or ``device:<d>`` for a PC of the family (``_targets_of``). Keyset
         paging on ``seq`` (constant cost at any depth); one extra row only tells ``has_more``.
         """
         if not 1 <= limit <= MAX_PAGE:
@@ -199,17 +199,24 @@ class SqlAuditRepo:
         return AuditPage(rows, has_more=len(found) > limit, chain_intact=intact)
 
     async def _targets_of(self, actor: Actor, child_id: uuid.UUID) -> list[str]:
-        """``child:<id>`` and ``device:<d>`` for the child's devices; ``NotFound`` unless ``actor`` may see it."""
+        """``child:<id>`` and the ``device:<d>`` targets ``actor`` may see; ``NotFound`` unless it may see the child.
+
+        A PC belongs to the family (T-084 §3.1) and T-094 deletes its ``device_profile`` rows on unbind
+        or revoke, while the ``device`` row stays. So the parent sees every PC of the family, removed or
+        shared ones included (review #138 B3); a child's own view only the PCs bound to it now.
+        """
         if actor.role == "parent":
             owned = select(Child.id).where(Child.id == child_id, Child.parent_id == actor.id)
+            devices = select(Device.id).where(Device.parent_id == actor.id)
         elif actor.role == "child-view" and actor.child_id == child_id:
             owned = select(Child.id).where(Child.id == child_id)
+            devices = select(DeviceProfile.device_id).where(DeviceProfile.child_id == child_id)
         else:
             raise NotFound  # system and any other role: no read path (T-085 §3.10 item 2)
         if await self._s.scalar(owned) is None:
             raise NotFound
-        devices = (await self._s.scalars(select(Device.id).where(Device.child_id == child_id))).all()
-        return [f"child:{child_id}", *(f"device:{d}" for d in devices)]
+        found = (await self._s.scalars(devices)).all()
+        return [f"child:{child_id}", *(f"device:{d}" for d in found)]
 
     async def _links_ok(self, shown: list[AuditLog]) -> bool:
         """Each shown row hashes to its ``hash`` and links to the rows just before and after it.

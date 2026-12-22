@@ -15,11 +15,11 @@ from ogk_server.application.ports import Actor, AuditPage, NotFound
 from ogk_server.infra.audit import SqlAuditRepo
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
-from ogk_server.infra.models import AuditLog
+from ogk_server.infra.models import AuditLog, Device, DeviceProfile
 from sqlalchemy import Executable, delete, select, text, update
 
 if TYPE_CHECKING:
-    from conftest import Family, Seed
+    from conftest import AddSibling, Family, Seed
 
 Tamper = Callable[[Database, Executable], Awaitable[None]]
 START = datetime(2026, 12, 22, 9, 0, 0, tzinfo=UTC)
@@ -71,6 +71,50 @@ async def test_f4_4_audit_page_includes_the_rows_of_a_revoked_device(
     seq = await _append(db, clock, Actor.system(), f"device:{fam.device_id}", "device.revoked")
     page = await _page(db, clock, Actor.parent(fam.parent_id), fam.child_id)
     assert [r.seq for r in page.rows] == [seq]
+
+
+async def _family_device(db: Database, fam: Family) -> uuid.UUID:
+    """A second PC of the same parent, bound to no child yet."""
+    async with db.sessions() as session, session.begin():
+        device = Device(parent_id=fam.parent_id, fingerprint_hash=uuid.uuid4().hex * 2, agent_pubkey=b"k" * 32)
+        session.add(device)
+        await session.flush()
+        return device.id
+
+
+async def test_f4_4_audit_page_keeps_the_rows_of_an_unbound_device(db: Database, clock: FixedClock, seed: Seed) -> None:
+    """T-094 deletes the profile on unbind: the parent still sees the PC's rows (review #138 B3)."""
+    fam = await seed()
+    seq = await _append(db, clock, Actor.system(), f"device:{fam.device_id}", "device.clock_tamper_detected")
+    async with db.sessions() as session, session.begin():
+        await session.execute(delete(DeviceProfile).where(DeviceProfile.device_id == fam.device_id))
+    idle = await _append(db, clock, Actor.system(), f"device:{fam.device_id}", "device.idle_expired")
+    page = await _page(db, clock, Actor.parent(fam.parent_id), fam.child_id)
+    assert [r.seq for r in page.rows] == [idle, seq]
+    assert (await _page(db, clock, Actor.child_view(fam.child_id), fam.child_id)).rows == ()
+
+
+async def test_f4_4_audit_page_shows_a_shared_device_on_every_child_page(
+    db: Database, clock: FixedClock, seed: Seed, add_sibling: AddSibling
+) -> None:
+    fam = await seed()
+    sibling = await add_sibling(fam)
+    seq = await _append(db, clock, Actor.system(), f"device:{fam.device_id}", "device.clock_tamper_detected")
+    for child in (fam.child_id, sibling):
+        assert [r.seq for r in (await _page(db, clock, Actor.parent(fam.parent_id), child)).rows] == [seq]
+        assert [r.seq for r in (await _page(db, clock, Actor.child_view(child), child)).rows] == [seq]
+
+
+async def test_f4_4_audit_page_child_view_never_sees_a_sibling_device(
+    db: Database, clock: FixedClock, seed: Seed, add_sibling: AddSibling
+) -> None:
+    """The parent page lists every PC of the family; a child's own view only the PCs bound to it (D3, B3)."""
+    fam = await seed()
+    other_pc = await _family_device(db, fam)
+    await add_sibling(fam, device_id=other_pc)
+    seq = await _append(db, clock, Actor.system(), f"device:{other_pc}", "device.event_quota_exceeded")
+    assert [r.seq for r in (await _page(db, clock, Actor.parent(fam.parent_id), fam.child_id)).rows] == [seq]
+    assert (await _page(db, clock, Actor.child_view(fam.child_id), fam.child_id)).rows == ()
 
 
 async def test_f4_4_audit_page_not_owner_404(db: Database, clock: FixedClock, seed: Seed) -> None:

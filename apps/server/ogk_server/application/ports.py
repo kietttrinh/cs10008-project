@@ -912,7 +912,10 @@ class AuditRepo(Protocol):
     async def page_for_child(
         self, actor: Actor, child_id: uuid.UUID, before_seq: int | None = None, limit: int = 50
     ) -> AuditPage:
-        """The rows about ``child_id`` (``child:<id>`` and its devices), newest first, ``seq < before_seq``.
+        """The rows about ``child_id``, newest first, ``seq < before_seq``: ``child:<id>`` and ``device:<d>``.
+
+        For the parent, ``<d>`` is every PC of the family, removed or shared ones included; for the
+        ``child-view``, only the PCs bound to that child now (review #138 B3).
 
         ``limit`` is 1–100. Only the child's own parent, or the ``child-view`` of that child, may read
         it: anyone else gets ``NotFound`` (04 §5.5). No admin branch (T-085 §3.10 item 2).
