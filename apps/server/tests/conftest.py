@@ -20,7 +20,7 @@ from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import SCHEMA_REVISION, Database
 from ogk_server.infra.field_cipher import AesGcmFieldCipher
 from ogk_server.infra.models import Base, Child, Device, Parent, Policy
-from sqlalchemy import text
+from sqlalchemy import Executable, text
 
 TEST_DATA_KEY = bytes(range(0x40, 0x60))  # 32 bytes; the API tests' settings write it to OGK_DATA_KEY_FILE
 
@@ -53,6 +53,26 @@ async def db(tmp_path: Path) -> AsyncIterator[Database]:
         await conn.execute(text("INSERT INTO alembic_version VALUES (:rev)"), {"rev": SCHEMA_REVISION})
     yield database
     await database.dispose()
+
+
+TamperAudit = Callable[[Database, Executable], Awaitable[None]]
+
+
+@pytest.fixture
+def tamper_audit() -> TamperAudit:
+    """``await tamper_audit(db, stmt)``: rewrite ``audit_log`` as someone with a shell would.
+
+    Drops the append-only triggers first (T-047), so the hash chain is tested as the second line
+    of defence. Only the test database loses them.
+    """
+
+    async def _tamper(database: Database, stmt: Executable) -> None:
+        async with database.sessions() as session, session.begin():
+            await session.execute(text("DROP TRIGGER IF EXISTS audit_log_no_update"))
+            await session.execute(text("DROP TRIGGER IF EXISTS audit_log_no_delete"))
+            await session.execute(stmt)
+
+    return _tamper
 
 
 HoldWriteLock = Callable[[], AbstractAsyncContextManager[None]]

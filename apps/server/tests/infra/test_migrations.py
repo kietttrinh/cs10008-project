@@ -358,6 +358,7 @@ def test_f5_downgrade_with_a_bad_value_leaves_the_database_untouched(alembic_cfg
     with engine.begin() as conn:  # a year moved from the other child: does not decrypt for this row
         other = conn.execute(text("SELECT birth_year_enc FROM child WHERE id = :i"), {"i": CID2.hex}).scalar_one()
         conn.execute(text("UPDATE child SET birth_year_enc = :v WHERE id = :i"), {"v": other, "i": CID.hex})
+    command.downgrade(alembic_cfg, T051_HEAD)  # the T-047 revision (audit triggers) sits above T-051
     before = _state(engine)
     with pytest.raises(RuntimeError, match=r"child\.birth_year_enc does not decrypt"):
         command.downgrade(alembic_cfg, T012_HEAD)
@@ -384,3 +385,49 @@ def test_f5_migrated_database_file_has_no_clear_text(alembic_cfg: Config, engine
     raw = b"".join(p.read_bytes() for p in (path, path.with_name(path.name + "-wal")) if p.exists())
     for clear in ("lan@example.test", "Mẹ Lan", "Bố Hải", "Bình", "AN-PC", TOTP):
         assert clear.encode("utf-8") not in raw, clear
+
+
+# --- T-047: audit_log is append-only ------------------------------------------------------------
+
+T051_HEAD = "2bdfe649c67d"  # pragma: allowlist secret (Alembic revision id)
+
+
+def _triggers(engine: Engine) -> set[str]:
+    return {
+        name
+        for (name,) in _all(engine, "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'audit_log'")
+    }
+
+
+def test_f4_4_triggers_match_migration(alembic_cfg: Config, engine: Engine, tmp_path: Path) -> None:
+    """Upgrade creates both triggers, identical to ``create_all`` (``test_migration_ddl_equals_models_ddl``)."""
+    command.upgrade(alembic_cfg, "head")
+    assert _triggers(engine) == {"audit_log_no_update", "audit_log_no_delete"}
+    models_engine = create_engine(f"sqlite:///{tmp_path / 'models.db'}")
+    Base.metadata.create_all(models_engine)
+    try:
+        assert _triggers(models_engine) == _triggers(engine)
+        assert _ddl(models_engine) == _ddl(engine)
+    finally:
+        models_engine.dispose()
+
+
+def test_f4_4_audit_triggers_downgrade_removes_them(alembic_cfg: Config, engine: Engine) -> None:
+    command.upgrade(alembic_cfg, "head")
+    command.downgrade(alembic_cfg, T051_HEAD)
+    assert _triggers(engine) == set()
+    command.upgrade(alembic_cfg, "head")
+    assert len(_triggers(engine)) == 2
+
+
+def test_f4_4_audit_triggers_render_valid_postgresql(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Offline SQL of the T-047 revision alone (the earlier T-051 one refuses offline mode)."""
+    monkeypatch.setenv("OGK_DATABASE_URL", "postgresql://ogk@localhost/ogk")
+    out = io.StringIO()
+    cfg = Config(str(SERVER_DIR / "alembic.ini"), output_buffer=out)
+    cfg.attributes["configure_logger"] = False
+    command.upgrade(cfg, f"{T051_HEAD}:head", sql=True)
+    sql = out.getvalue()
+    assert "LANGUAGE plpgsql" in sql
+    assert "RAISE EXCEPTION 'audit_log is append-only'" in sql
+    assert sql.count("FOR EACH ROW EXECUTE FUNCTION audit_log_refuse_change()") == 2
