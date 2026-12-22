@@ -11,13 +11,16 @@ Run on the server host as the service user, with the server's ``OGK_*`` environm
 argument would land in the sudo log, ``ps`` and the shell history (privacy review of T-050).
 
 ``verify-audit`` walks the whole audit hash chain and prints only counts, sequence numbers and the
-last hash (never an action, target, value, IP or id): exit 0 intact, 1 broken. Note the printed
+last hash (never an action, target, value, IP or id): exit 0 intact, 1 broken or with an append-only
+trigger missing (it names the trigger). Note the printed
 ``seq:hash`` somewhere **outside** this server (cron + a host or store the organization owns) and
 pass it as ``--anchor`` later: it also catches a rewritten or cut-off tail, which the chain alone
 cannot (spec T-047 D8). A malformed anchor is a usage error (exit 2).
 
 Every change is audited as actor ``system`` with ``via = "cli"`` and ``operator = $SUDO_USER``.
-Nothing printed or logged contains an email, a hash, a token or a code. Later tasks add
+Nothing printed or logged contains an email, an email or password hash, a token or a code; the only
+hashes printed are audit-chain row hashes from ``verify-audit``, which are integrity data, not secrets
+(review #138). Later tasks add
 ``delete-account`` (T-046), ``reset-limit`` (T-085), ``disable-totp`` (T-099).
 
 Owner: SV-Server · Task: T-047, T-050
@@ -80,6 +83,8 @@ def _verification_lines(result: AuditVerification) -> list[str]:
             if result.anchor_ok
             else f"anchor mismatch at seq {result.anchor_seq}"
         )
+    if result.missing_triggers:
+        lines.append(f"append-only triggers MISSING: {', '.join(result.missing_triggers)}")
     return lines
 
 
@@ -94,7 +99,7 @@ async def _run(args: argparse.Namespace, settings: Settings, email: str = "") ->
             return [f"{d.id}  {d.status}  {d.last_seen.isoformat() if d.last_seen else '-'}" for d in devices], 0
         if args.command == "verify-audit":
             result = await VerifyAudit(SqlUnitOfWork(db.read_sessions, clock, read_only=True))(args.anchor)
-            return _verification_lines(result), 0 if result.report.ok and result.anchor_ok is not False else 1
+            return _verification_lines(result), 0 if result.ok else 1
         uow = SqlUnitOfWork(db.sessions, clock)
         if args.command == "revoke-device":
             changed = await RevokeDevice(uow, sudo_user)(args.device_id)

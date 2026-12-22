@@ -344,3 +344,15 @@ async def test_f4_4_audit_page_hides_the_operator_name_from_the_family(
     async with db.sessions() as session:
         stored = await session.scalar(select(AuditLog.new_value))
     assert stored == {"via": "cli", "operator": "alice"}
+
+
+async def test_f4_4_audit_page_hides_the_token_family_id(db: Database, clock: FixedClock, seed: Seed) -> None:
+    """``token_reuse_detected`` stores the refresh-token family id: internal, not shown (review #138)."""
+    fam = await seed()
+    async with db.sessions() as session, session.begin():
+        await SqlAuditRepo(session, clock).append(
+            Actor.system(), None, "token_reuse_detected", f"device:{fam.device_id}", new={"family_id": "f-1"}
+        )
+    page = await _page(db, clock, Actor.parent(fam.parent_id), fam.child_id)
+    assert [(r.action, r.new_value) for r in page.rows] == [("token_reuse_detected", {})]
+    assert page.chain_intact

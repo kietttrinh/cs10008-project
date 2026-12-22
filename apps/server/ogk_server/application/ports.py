@@ -909,6 +909,10 @@ class AuditRepo(Protocol):
         """The ``hash`` stored for row ``seq``, or ``None`` if there is none (anchor check, T-047 D8)."""
         ...
 
+    async def missing_triggers(self) -> tuple[str, ...]:
+        """Names of the append-only triggers (T-047 D1) no longer installed; ``()`` when all are there."""
+        ...
+
     async def page_for_child(
         self, actor: Actor, child_id: uuid.UUID, before_seq: int | None = None, limit: int = 50
     ) -> AuditPage:

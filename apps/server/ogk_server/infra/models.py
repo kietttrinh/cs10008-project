@@ -516,6 +516,12 @@ AUDIT_TRIGGERS_POSTGRESQL = (
     "FOR EACH STATEMENT EXECUTE FUNCTION audit_log_refuse_change()",
 )
 
+# The names ``verify-audit`` expects (review #138): a dropped trigger is reported, not silently trusted.
+AUDIT_TRIGGER_NAMES = {
+    "sqlite": ("audit_log_no_delete", "audit_log_no_update"),
+    "postgresql": ("audit_log_no_delete", "audit_log_no_truncate", "audit_log_no_update"),
+}
+
 for _stmt in AUDIT_TRIGGERS_SQLITE:
     event.listen(AuditLog.__table__, "after_create", DDL(_stmt).execute_if(dialect="sqlite"))
 for _stmt in AUDIT_TRIGGERS_POSTGRESQL:

@@ -18,11 +18,11 @@ from typing import Any
 
 from ogk_core.domain.clock import Clock
 from ogk_core.protocol.canonical import jcs
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ogk_server.application.ports import Actor, AuditPage, AuditRow, ChainBreak, ChainReport, NotFound
-from ogk_server.infra.models import AUDIT_ACTOR_ROLES, AuditLog, Child, Device, DeviceProfile
+from ogk_server.infra.models import AUDIT_ACTOR_ROLES, AUDIT_TRIGGER_NAMES, AuditLog, Child, Device, DeviceProfile
 
 GENESIS_HASH = b"\0" * 32
 MAX_PAGE = 100  # rows per audit page (spec T-047 D4)
@@ -122,18 +122,21 @@ def hidden_ip(actor: Actor, ip: str | None) -> str | None:
 
 
 OPERATOR_KEY = "operator"  # ``application.operator.operator_note``: the Linux user who ran the CLI
+# Keys of a stored value the family never sees: the operator's user name (option C) and the internal
+# refresh-token family id of ``token_reuse_detected`` (review #138), which means nothing to a parent.
+HIDDEN_FROM_FAMILY = frozenset({OPERATOR_KEY, "family_id"})
 
 
 def for_family(value: JsonObject | None) -> JsonObject | None:
-    """A stored ``old_value``/``new_value`` as a family may see it: without the operator's user name.
+    """A stored ``old_value``/``new_value`` as a family may see it: without ``HIDDEN_FROM_FAMILY`` keys.
 
     The family learns that the organization acted (``via = "cli"``), not which employee (spec T-047,
-    option C, 2026-12-22). The stored row keeps the name: with the sudo log it is the organization's
-    internal accountability, and the hash chain covers the row as written.
+    option C, 2026-12-22). The stored row keeps every key: with the sudo log the operator name is the
+    organization's internal accountability, and the hash chain covers the row as written.
     """
-    if value is None or OPERATOR_KEY not in value:
+    if value is None or HIDDEN_FROM_FAMILY.isdisjoint(value):
         return value
-    return {key: item for key, item in value.items() if key != OPERATOR_KEY}
+    return {key: item for key, item in value.items() if key not in HIDDEN_FROM_FAMILY}
 
 
 class SqlAuditRepo:
@@ -211,6 +214,16 @@ class SqlAuditRepo:
 
     async def hash_of(self, seq: int) -> bytes | None:
         return await self._s.scalar(select(AuditLog.hash).where(AuditLog.seq == seq))
+
+    async def missing_triggers(self) -> tuple[str, ...]:
+        """The append-only triggers (D1) that are no longer on ``audit_log``, sorted; ``()`` when all are there."""
+        dialect = self._s.bind.dialect.name
+        if dialect == "sqlite":
+            sql = "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'audit_log'"
+        else:
+            sql = "SELECT tgname FROM pg_trigger WHERE tgrelid = 'audit_log'::regclass AND NOT tgisinternal"
+        present = set((await self._s.scalars(text(sql))).all())
+        return tuple(name for name in AUDIT_TRIGGER_NAMES[dialect] if name not in present)
 
     async def page_for_child(
         self, actor: Actor, child_id: uuid.UUID, before_seq: int | None = None, limit: int = 50

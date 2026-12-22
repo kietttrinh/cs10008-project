@@ -180,3 +180,12 @@ async def test_f4_4_verify_chain_reports_a_row_it_cannot_read(
 async def test_f4_4_verify_chain_rejects_a_bad_batch_size(db: Database, clock: FixedClock) -> None:
     with pytest.raises(ValueError, match="batch"):
         await _verify(db, clock, batch=0)
+
+
+async def test_f4_4_missing_triggers_names_a_dropped_trigger(db: Database, clock: FixedClock) -> None:
+    async with db.sessions() as session:
+        assert await SqlAuditRepo(session, clock).missing_triggers() == ()
+    async with db.sessions() as session, session.begin():
+        await session.execute(text("DROP TRIGGER audit_log_no_delete"))
+    async with db.sessions() as session:
+        assert await SqlAuditRepo(session, clock).missing_triggers() == ("audit_log_no_delete",)

@@ -10,7 +10,7 @@ import pathlib
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from ogk_server.auth.email_lookup import EmailHasher
-from ogk_server.infra.models import AuditLog, Base, Child, Device, Parent
+from ogk_server.infra.models import AUDIT_TRIGGERS_SQLITE, AuditLog, Base, Child, Device, Parent
 from pydantic import ValidationError
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
@@ -169,13 +169,16 @@ def _two_audit_rows(database: pathlib.Path) -> None:
     assert tool.main(["unlock-parent"], stdin=io.StringIO(EMAIL + "\n")) == 0
 
 
-def _tamper(path: pathlib.Path, sql: str) -> None:
-    """Rewrite history as someone with a shell would: drop the append-only triggers, then edit."""
+def _tamper(path: pathlib.Path, sql: str, restore: bool = True) -> None:
+    """Rewrite history as someone with a shell would: drop the append-only triggers, edit, and put the
+    triggers back to cover the tracks (``restore=False`` leaves them dropped)."""
     engine = create_engine(f"sqlite:///{path}")
     with engine.begin() as conn:
         conn.exec_driver_sql("DROP TRIGGER audit_log_no_update")
         conn.exec_driver_sql("DROP TRIGGER audit_log_no_delete")
         conn.exec_driver_sql(sql)
+        for statement in AUDIT_TRIGGERS_SQLITE if restore else ():
+            conn.exec_driver_sql(statement)
     engine.dispose()
 
 
@@ -264,3 +267,13 @@ def test_f4_4_cli_verify_reports_a_row_it_cannot_read(
     assert (code, out.splitlines()[-1]) == (1, f"audit chain BROKEN at seq {first.seq}: hash_mismatch")
     for echoed in ("1.5", "not json", "yesterday-ish", "Traceback"):
         assert echoed not in out + err
+
+
+def test_f4_4_cli_verify_reports_a_dropped_trigger(database: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """An intact chain with an append-only trigger gone still exits 1 and names the trigger (review #138)."""
+    _two_audit_rows(database)
+    _tamper(database, "SELECT 1", restore=False)  # drops both triggers, changes no row
+    code, out = _verify_line(capsys)
+    assert code == 1
+    assert out.splitlines()[0].startswith("audit chain OK: 2 rows")
+    assert out.splitlines()[-1] == "append-only triggers MISSING: audit_log_no_delete, audit_log_no_update"
