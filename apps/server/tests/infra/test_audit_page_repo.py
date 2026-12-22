@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from ogk_server.application.ports import Actor, AuditPage, NotFound
-from ogk_server.infra.audit import SqlAuditRepo
+from ogk_server.infra.audit import SqlAuditRepo, row_content, row_hash
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import AuditLog, Device, DeviceProfile
@@ -219,6 +219,61 @@ async def test_f4_4_audit_page_chain_invalid_when_the_head_is_cut(
     await _append(db, clock, Actor.parent(fam.parent_id), f"child:{fam.child_id}")
     await tamper_audit(db, delete(AuditLog).where(AuditLog.seq == first))
     assert not (await _page(db, clock, Actor.parent(fam.parent_id), fam.child_id)).chain_intact
+
+
+async def test_f4_4_audit_page_chain_invalid_when_the_next_row_does_not_link(
+    db: Database, clock: FixedClock, seed: Seed, tamper_audit: Tamper
+) -> None:
+    """The row just after the newest shown one points elsewhere: the successor check fails (review #138 item 7)."""
+    fam, other = await seed(), await seed()
+    await _append(db, clock, Actor.parent(fam.parent_id), f"child:{fam.child_id}")
+    after = await _append(db, clock, Actor.parent(other.parent_id), f"child:{other.child_id}")
+    await tamper_audit(db, update(AuditLog).where(AuditLog.seq == after).values(prev_hash=b"\x02" * 32))
+    assert not (await _page(db, clock, Actor.parent(fam.parent_id), fam.child_id)).chain_intact
+
+
+async def test_f4_4_audit_page_links_only_to_the_next_row_in_seq(
+    db: Database, clock: FixedClock, seed: Seed, tamper_audit: Tamper
+) -> None:
+    """``c`` is rewritten to link to ``a``, skipping ``b`` that still sits between them (review #138 item 6)."""
+    fam, (a, b, c) = await _three(db, clock, seed)
+    async with db.sessions() as session:
+        a_hash = await session.scalar(select(AuditLog.hash).where(AuditLog.seq == a))
+    assert a_hash is not None
+    await tamper_audit(db, update(AuditLog).where(AuditLog.seq == b).values(prev_hash=b"\x03" * 32))
+    await tamper_audit(db, update(AuditLog).where(AuditLog.seq == c).values(prev_hash=a_hash))
+    async with db.sessions() as session:
+        edited = await session.get_one(AuditLog, c)
+        new_hash = row_hash(a_hash, row_content(edited))
+    await tamper_audit(db, update(AuditLog).where(AuditLog.seq == c).values(hash=new_hash))
+    assert not (await _page(db, clock, Actor.parent(fam.parent_id), fam.child_id)).chain_intact
+
+
+async def test_f4_4_audit_page_has_no_more_at_exactly_limit_rows(db: Database, clock: FixedClock, seed: Seed) -> None:
+    fam = await seed()
+    for _ in range(2):
+        await _append(db, clock, Actor.parent(fam.parent_id), f"child:{fam.child_id}")
+    page = await _page(db, clock, Actor.parent(fam.parent_id), fam.child_id, limit=2)
+    assert (len(page.rows), page.has_more) == (2, False)
+
+
+UNREADABLE = {
+    "float": "UPDATE audit_log SET new_value = '{\"m\": 1.5}' WHERE seq = :s",
+    "not_json": "UPDATE audit_log SET new_value = 'not json {' WHERE seq = :s",
+    "garbage_ts": "UPDATE audit_log SET ts = 'yesterday-ish' WHERE seq = :s",
+}
+
+
+@pytest.mark.parametrize("sql", UNREADABLE.values(), ids=UNREADABLE.keys())
+async def test_f4_4_audit_page_flags_a_row_it_cannot_read(
+    db: Database, clock: FixedClock, seed: Seed, tamper_audit: Tamper, sql: str
+) -> None:
+    """A hand-edited value is a broken chain on the page, not a 500 (review #138 item 5)."""
+    fam, (a, _, c) = await _three(db, clock, seed)
+    await tamper_audit(db, text(sql).bindparams(s=a))
+    page = await _page(db, clock, Actor.parent(fam.parent_id), fam.child_id)
+    assert not page.chain_intact
+    assert c in [r.seq for r in page.rows]
 
 
 async def test_f4_4_audit_page_read_only(db: Database, clock: FixedClock, seed: Seed) -> None:

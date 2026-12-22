@@ -18,7 +18,7 @@ from ogk_server.infra.audit import GENESIS_HASH, SqlAuditRepo, row_content, row_
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import AuditLog
-from sqlalchemy import Executable, delete, select, update
+from sqlalchemy import Executable, delete, insert, select, text, update
 
 START = datetime(2026, 12, 22, 9, 0, 0, tzinfo=UTC)
 Tamper = Callable[[Database, Executable], Awaitable[None]]
@@ -139,6 +139,42 @@ async def test_f4_4_verify_chain_batches(db: Database, clock: FixedClock, tamper
     small = await _verify(db, clock, batch=2)
     assert small == await _verify(db, clock)
     assert (small.broken_seq, small.reason) == (rows[3].seq, "hash_mismatch")
+
+
+@pytest.mark.parametrize("seq", [0, -5])
+async def test_f4_4_verify_chain_walks_rows_below_one(
+    db: Database, clock: FixedClock, tamper_audit: Tamper, seq: int
+) -> None:
+    """A row slipped in below the first one is walked too, never skipped (review #138 item 4)."""
+    await _fill(db, clock, 2)
+    prev = b"\x01" * 32  # GENESIS_HASH is taken: ``prev_hash`` is unique
+    forged = AuditLog(ts=START, actor_role="system", action="forged", target="child:x", prev_hash=prev)
+    values = {"seq": seq, "ts": START, "actor_role": "system", "action": "forged", "target": "child:x"}
+    values |= {"prev_hash": prev, "hash": row_hash(prev, row_content(forged))}
+    await tamper_audit(db, insert(AuditLog).values(**values))
+    for batch in (1, 1000):
+        report = await _verify(db, clock, batch)
+        assert (report.ok, report.broken_seq, report.reason, report.rows) == (False, seq, "bad_genesis", 0)
+
+
+UNREADABLE = {
+    "float": "UPDATE audit_log SET new_value = '{\"m\": 1.5}' WHERE seq = :s",
+    "not_json": "UPDATE audit_log SET new_value = 'not json {' WHERE seq = :s",
+    "garbage_ts": "UPDATE audit_log SET ts = 'yesterday-ish' WHERE seq = :s",
+}
+
+
+@pytest.mark.parametrize("sql", UNREADABLE.values(), ids=UNREADABLE.keys())
+async def test_f4_4_verify_chain_reports_a_row_it_cannot_read(
+    db: Database, clock: FixedClock, tamper_audit: Tamper, sql: str
+) -> None:
+    """A value ``append`` never writes is an edit: reported at that row, never raised (review #138 item 5)."""
+    rows = await _fill(db, clock, 4)
+    await tamper_audit(db, text(sql).bindparams(s=rows[2].seq))
+    for batch in (1, 2, 1000):
+        report = await _verify(db, clock, batch)
+        assert (report.ok, report.broken_seq, report.reason) == (False, rows[2].seq, "hash_mismatch")
+        assert (report.rows, report.last_seq) == (2, rows[1].seq)
 
 
 async def test_f4_4_verify_chain_rejects_a_bad_batch_size(db: Database, clock: FixedClock) -> None:

@@ -245,3 +245,22 @@ def test_f4_4_cli_verify_prints_no_row_data(database: pathlib.Path, capsys: pyte
             for secret in (row.action, row.target, str(row.actor_id), "alice", "203.0.113.9", "cli"):
                 assert secret not in printed
     assert [r.action for r in _rows(database, AuditLog)] == ["device.revoked", "account.unlocked"]  # wrote nothing
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["new_value = '{\"m\": 1.5}'", "new_value = 'not json {'", "ts = 'yesterday-ish'"],
+    ids=["float", "not_json", "garbage_ts"],
+)
+def test_f4_4_cli_verify_reports_a_row_it_cannot_read(
+    database: pathlib.Path, capsys: pytest.CaptureFixture[str], value: str
+) -> None:
+    """A hand-edited value is one ``hash_mismatch`` line: no traceback, the value never echoed (review #138 item 5)."""
+    _two_audit_rows(database)
+    first, _ = _rows(database, AuditLog)
+    _tamper(database, f"UPDATE audit_log SET {value} WHERE seq = {first.seq}")
+    code = tool.main(["verify-audit"])
+    out, err = capsys.readouterr()
+    assert (code, out.splitlines()[-1]) == (1, f"audit chain BROKEN at seq {first.seq}: hash_mismatch")
+    for echoed in ("1.5", "not json", "yesterday-ish", "Traceback"):
+        assert echoed not in out + err

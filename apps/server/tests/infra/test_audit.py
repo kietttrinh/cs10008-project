@@ -195,18 +195,24 @@ async def test_f4_4_audit_insert_still_allowed(db: Database, clock: FixedClock) 
 
 async def test_f4_4_audit_replace_refused(db: Database, clock: FixedClock) -> None:
     """SQLite's ``INSERT OR REPLACE`` deletes the old row without a DELETE trigger unless recursive
-    triggers are on (security review of T-047): replacing by ``seq`` or by ``hash`` must be refused."""
+    triggers are on (security review of T-047). A conflict on any unique column must be refused: the
+    same ``seq``, or a new ``seq`` reusing the ``hash`` or the ``prev_hash`` (review #138 item 7)."""
     await _append(db, clock)
     (row,) = await _rows(db)
-    for conflict in (f"seq = {row.seq}", "hash = hash"):  # the same primary key / the same unique hash
+    fresh = "X'" + "07" * 32 + "'"
+    for seq, prev_hash, hash_ in (
+        ("seq", "prev_hash", fresh),  # the same primary key
+        ("seq + 1", fresh, "hash"),  # a new row with the stored hash
+        ("seq + 1", "prev_hash", fresh),  # a new row with the stored prev_hash
+    ):
         with pytest.raises(IntegrityError, match="audit_log is append-only"):
             async with db.sessions() as session, session.begin():
                 await session.execute(
                     text(
                         "INSERT OR REPLACE INTO audit_log "
                         "(seq, ts, actor_id, actor_role, action, target, prev_hash, hash) "
-                        "SELECT seq, ts, actor_id, actor_role, 'FORGED', target, prev_hash, hash FROM audit_log "
-                        f"WHERE {conflict}"
+                        f"SELECT {seq}, ts, actor_id, actor_role, 'FORGED', target, {prev_hash}, {hash_} "
+                        f"FROM audit_log WHERE seq = {row.seq}"
                     )
                 )
     (after,) = await _rows(db)

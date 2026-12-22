@@ -18,7 +18,7 @@ from typing import Any
 
 from ogk_core.domain.clock import Clock
 from ogk_core.protocol.canonical import jcs
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ogk_server.application.ports import Actor, AuditPage, AuditRow, ChainBreak, ChainReport, NotFound
@@ -37,6 +37,20 @@ def row_content(row: AuditLog) -> JsonObject:
 
 def row_hash(prev_hash: bytes, content: JsonObject) -> bytes:
     return hashlib.sha256(prev_hash + jcs(content)).digest()
+
+
+# What a hand-edited value raises on load or on hashing: a float (``jcs``), text that is not JSON
+# (``JSONDecodeError`` is a ``ValueError``), a timestamp that does not parse. ``append`` never writes
+# such a value, so the row was edited: report it, never crash (review #138 item 5).
+_UNREADABLE = (TypeError, ValueError)
+
+
+def hash_ok(row: AuditLog) -> bool:
+    """``row`` still hashes to its ``hash``; False also when its content no longer hashes at all."""
+    try:
+        return row_hash(row.prev_hash, row_content(row)) == row.hash
+    except _UNREADABLE:
+        return False
 
 
 def _content(
@@ -77,13 +91,17 @@ class _ChainWalk:
         if row.prev_hash != expected_prev:
             self._broken = (row.seq, "bad_genesis" if self._last_hash is None else "link_broken")
             return False
-        if row_hash(row.prev_hash, row_content(row)) != row.hash:
+        if not hash_ok(row):
             self._broken = (row.seq, "hash_mismatch")
             return False
         self._rows += 1
         self._first_seq = row.seq if self._first_seq is None else self._first_seq
         self._last_seq, self._last_hash = row.seq, row.hash
         return True
+
+    def unreadable(self, seq: int) -> None:
+        """The row at ``seq`` holds a value that no longer loads: it was edited."""
+        self._broken = (seq, "hash_mismatch")
 
     def report(self) -> ChainReport:
         broken = self._broken
@@ -144,17 +162,52 @@ class SqlAuditRepo:
         if batch < 1:
             raise ValueError("batch must be at least 1")
         walk = _ChainWalk()
-        last_seq = 0
+        after: int | None = None  # no lower bound: a row forged with seq <= 0 is walked too (review #138 item 4)
         while True:
-            stmt = select(AuditLog).where(AuditLog.seq > last_seq).order_by(AuditLog.seq).limit(batch)
-            rows = list((await self._s.scalars(stmt)).all())
-            for row in rows:
+            stmt = select(AuditLog.seq).order_by(AuditLog.seq).limit(batch)
+            if after is not None:
+                stmt = stmt.where(AuditLog.seq > after)
+            seqs = list((await self._s.scalars(stmt)).all())
+            rows = await self._load(seqs)
+            for seq in seqs:
+                row = rows[seq]
+                if row is None:
+                    walk.unreadable(seq)
+                    return walk.report()
                 if not walk.accept(row):
                     return walk.report()
-                self._s.expunge(row)
-            if len(rows) < batch:
+            self._forget_rows()
+            if len(seqs) < batch:
                 return walk.report()
-            last_seq = rows[-1].seq
+            after = seqs[-1]
+
+    async def _load(self, seqs: list[int]) -> dict[int, AuditLog | None]:
+        """The rows with these ``seq``; ``None`` for one whose stored values no longer load.
+
+        One query; row by row only when that query fails, to find which row it was.
+        """
+        if not seqs:
+            return {}
+        try:
+            return {r.seq: r for r in await self._rows_with(seqs)}
+        except _UNREADABLE:
+            self._forget_rows()
+        found: dict[int, AuditLog | None] = {}
+        for seq in seqs:
+            try:
+                found[seq] = (await self._rows_with([seq]))[0]
+            except _UNREADABLE:
+                self._forget_rows()
+                found[seq] = None
+        return found
+
+    async def _rows_with(self, seqs: list[int]) -> list[AuditLog]:
+        return list((await self._s.scalars(select(AuditLog).where(AuditLog.seq.in_(seqs)))).all())
+
+    def _forget_rows(self) -> None:
+        """Drop loaded audit rows from the session: memory stays flat and nothing can flush them."""
+        for obj in [o for o in self._s.identity_map.values() if isinstance(o, AuditLog)]:
+            self._s.expunge(obj)
 
     async def hash_of(self, seq: int) -> bytes | None:
         return await self._s.scalar(select(AuditLog.hash).where(AuditLog.seq == seq))
@@ -171,15 +224,16 @@ class SqlAuditRepo:
         if not 1 <= limit <= MAX_PAGE:
             raise ValueError(f"limit must be 1..{MAX_PAGE}")
         targets = await self._targets_of(actor, child_id)
-        found: list[AuditLog] = []
+        seqs: list[int] = []
         for target in targets:  # one ordered index range per target (a sort over an IN list would read them all)
-            stmt = select(AuditLog).where(AuditLog.target == target).order_by(AuditLog.seq.desc()).limit(limit + 1)
+            stmt = select(AuditLog.seq).where(AuditLog.target == target).order_by(AuditLog.seq.desc()).limit(limit + 1)
             if before_seq is not None:
                 stmt = stmt.where(AuditLog.seq < before_seq)
-            found.extend((await self._s.scalars(stmt)).all())
-        found = sorted(found, key=lambda r: r.seq, reverse=True)[: limit + 1]
-        shown = found[:limit]
-        intact = await self._links_ok(shown)
+            seqs.extend((await self._s.scalars(stmt)).all())
+        seqs = sorted(seqs, reverse=True)[: limit + 1]
+        loaded = await self._load(seqs[:limit])
+        shown = [row for seq in seqs[:limit] if (row := loaded[seq]) is not None]
+        intact = len(shown) == len(loaded) and await self._links_ok(shown)  # an unreadable row was edited
         rows = tuple(
             AuditRow(
                 r.seq,
@@ -194,9 +248,8 @@ class SqlAuditRepo:
             )
             for r in shown
         )
-        for r in found:
-            self._s.expunge(r)
-        return AuditPage(rows, has_more=len(found) > limit, chain_intact=intact)
+        self._forget_rows()
+        return AuditPage(rows, has_more=len(seqs) > limit, chain_intact=intact)
 
     async def _targets_of(self, actor: Actor, child_id: uuid.UUID) -> list[str]:
         """``child:<id>`` and the ``device:<d>`` targets ``actor`` may see; ``NotFound`` unless it may see the child.
@@ -219,38 +272,30 @@ class SqlAuditRepo:
         return [f"child:{child_id}", *(f"device:{d}" for d in found)]
 
     async def _links_ok(self, shown: list[AuditLog]) -> bool:
-        """Each shown row hashes to its ``hash`` and links to the rows just before and after it.
+        """Each shown row hashes to its ``hash`` and links to the rows just before and after it in ``seq``.
 
-        Two queries on the unique ``hash`` / ``prev_hash`` indexes read only those two columns of the
-        neighbours (never their content, which may belong to another family).
+        One statement, so one consistent read even while rows are appended: per shown row, the
+        ``hash`` of the row just before and the ``prev_hash`` of the row just after, each a primary
+        key seek. Only those two columns of the neighbours are read (never their content, which may
+        belong to another family).
         """
         if not shown:
             return True
-        if any(row_hash(r.prev_hash, row_content(r)) != r.hash for r in shown):
+        if not all(hash_ok(r) for r in shown):
             return False
-        # read first: a row appended meanwhile then shows up as a successor, never as a false alarm
-        first, last = (await self._s.execute(select(func.min(AuditLog.seq), func.max(AuditLog.seq)))).one()
-        hashes = (
-            await self._s.execute(
-                select(AuditLog.hash, AuditLog.seq).where(AuditLog.hash.in_([r.prev_hash for r in shown]))
-            )
-        ).all()
-        successors = (
-            await self._s.execute(
-                select(AuditLog.prev_hash, AuditLog.seq).where(AuditLog.prev_hash.in_([r.hash for r in shown]))
-            )
-        ).all()
-        before = {h: seq for h, seq in hashes}
-        after = {h: seq for h, seq in successors}
-        return all(self._linked(r, before, after, first, last) for r in shown)
+        columns = []
+        for r in shown:
+            before = select(AuditLog.hash).where(AuditLog.seq < r.seq).order_by(AuditLog.seq.desc()).limit(1)
+            after = select(AuditLog.prev_hash).where(AuditLog.seq > r.seq).order_by(AuditLog.seq).limit(1)
+            columns += [before.scalar_subquery(), after.scalar_subquery()]
+        found = (await self._s.execute(select(*columns))).one()
+        return all(self._linked(r, found[2 * i], found[2 * i + 1]) for i, r in enumerate(shown))
 
     @staticmethod
-    def _linked(row: AuditLog, before: dict[bytes, int], after: dict[bytes, int], first: int, last: int) -> bool:
-        if row.prev_hash == GENESIS_HASH:
-            behind_ok = row.seq == first  # the very first row of the log
-        else:
-            behind_ok = before.get(row.prev_hash, row.seq) < row.seq  # a row with that hash, earlier in the log
-        ahead_ok = after[row.hash] > row.seq if row.hash in after else row.seq == last
+    def _linked(row: AuditLog, before: bytes | None, after: bytes | None) -> bool:
+        """``before``/``after``: the neighbours' ``hash``/``prev_hash`` (``None``: no such row)."""
+        behind_ok = row.prev_hash == (GENESIS_HASH if before is None else before)
+        ahead_ok = after is None or after == row.hash  # the newest row has no successor yet
         return behind_ok and ahead_ok
 
     async def append(
