@@ -31,6 +31,7 @@ from datetime import UTC, date, datetime
 from typing import Any
 
 from sqlalchemy import (
+    DDL,
     JSON,
     BigInteger,
     Boolean,
@@ -460,7 +461,9 @@ class AuditLog(Base):
 
     hash = SHA256(prev_hash || JCS(row content)); the first row has prev_hash = 32 zero bytes.
     - No FK CASCADE: deleting a parent/child must NOT delete the log.
-    - Never UPDATE/DELETE this table (enforced in the DB by a trigger in T-047; today by convention).
+    - Never UPDATE/DELETE this table: two triggers refuse both with "audit_log is append-only" (T-047,
+      ``AUDIT_TRIGGERS_SQLITE`` / ``AUDIT_TRIGGERS_POSTGRESQL`` below; the Alembic revision carries a copy).
+      They stop bugs and SQL injection, not someone who can drop them: the hash chain covers that.
     - old_value/new_value never contain usage data, passwords, emails or secrets.
     """
 
@@ -489,7 +492,40 @@ class AuditLog(Base):
         Index("uq_audit_log_prev_hash", "prev_hash", unique=True),
         Index("ix_audit_log_actor_id_ts", "actor_id", "ts"),
         Index("ix_audit_log_target_ts", "target", "ts"),  # the child's "What my parents changed" tab
+        Index("ix_audit_log_target_seq", "target", "seq"),  # audit page: keyset paging by seq without a sort (T-047)
     )
+
+
+# Append-only triggers (F4.4, T-047). The migration ``audit_log_append_only`` carries the same text
+# (revisions stay free of app imports); test_migrations compares the two paths.
+AUDIT_APPEND_ONLY_MESSAGE = "audit_log is append-only"
+AUDIT_TRIGGERS_SQLITE = (
+    "CREATE TRIGGER audit_log_no_update BEFORE UPDATE ON audit_log "
+    "BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END",
+    "CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log "
+    "BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END",
+)
+AUDIT_TRIGGERS_POSTGRESQL = (
+    "CREATE FUNCTION audit_log_refuse_change() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+    "RAISE EXCEPTION 'audit_log is append-only' USING ERRCODE = 'integrity_constraint_violation'; END $$",
+    "CREATE TRIGGER audit_log_no_update BEFORE UPDATE ON audit_log "
+    "FOR EACH ROW EXECUTE FUNCTION audit_log_refuse_change()",
+    "CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log "
+    "FOR EACH ROW EXECUTE FUNCTION audit_log_refuse_change()",
+    "CREATE TRIGGER audit_log_no_truncate BEFORE TRUNCATE ON audit_log "
+    "FOR EACH STATEMENT EXECUTE FUNCTION audit_log_refuse_change()",
+)
+
+# The names ``verify-audit`` expects (review #138): a dropped trigger is reported, not silently trusted.
+AUDIT_TRIGGER_NAMES = {
+    "sqlite": ("audit_log_no_delete", "audit_log_no_update"),
+    "postgresql": ("audit_log_no_delete", "audit_log_no_truncate", "audit_log_no_update"),
+}
+
+for _stmt in AUDIT_TRIGGERS_SQLITE:
+    event.listen(AuditLog.__table__, "after_create", DDL(_stmt).execute_if(dialect="sqlite"))
+for _stmt in AUDIT_TRIGGERS_POSTGRESQL:
+    event.listen(AuditLog.__table__, "after_create", DDL(_stmt).execute_if(dialect="postgresql"))
 
 
 # ---------------------------------------------------------------------------
@@ -573,4 +609,7 @@ def enable_sqlite_foreign_keys(engine: Engine) -> None:
         cur = dbapi_conn.cursor()
         cur.execute("PRAGMA foreign_keys=ON")
         cur.execute("PRAGMA journal_mode=WAL")
+        # INSERT OR REPLACE deletes the old row only through the DELETE trigger when this is on, so the
+        # audit_log append-only trigger also stops a replace (security review of T-047)
+        cur.execute("PRAGMA recursive_triggers=ON")
         cur.close()

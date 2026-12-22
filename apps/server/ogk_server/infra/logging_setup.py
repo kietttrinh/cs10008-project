@@ -55,6 +55,8 @@ ALLOWED_KEYS: frozenset[str] = frozenset(
         # the idle PCs revoked in one round.
         "device_idle",
         "revoked",
+        # How many rows an audit page returned (T-047): an integer, never a row, an id or a value.
+        "rows",
     }
 )
 

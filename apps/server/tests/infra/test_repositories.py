@@ -54,6 +54,21 @@ async def test_another_parent_gets_not_found(db: Database, seed: Seed) -> None:
         await _get_child(db, family.child_id, Actor.parent(other.parent_id))
 
 
+async def test_f4_4_names_of_is_scoped_like_get_owned(db: Database, seed: Seed) -> None:
+    """ChildRepo.names_of (T-047): the owner and the child's own view read the names; nobody else does."""
+    family, other = await seed(), await seed()
+    async with db.sessions() as session:
+        repo = SqlChildRepo(session)
+        for actor in (Actor.parent(family.parent_id), Actor.child_view(family.child_id)):
+            names = await repo.names_of(family.child_id, actor)
+            assert (names.child_id, names.parent_id) == (family.child_id, family.parent_id)
+        for stranger in (Actor.parent(other.parent_id), Actor.child_view(other.child_id), Actor.system()):
+            with pytest.raises(NotFound):
+                await repo.names_of(family.child_id, stranger)
+        with pytest.raises(NotFound):
+            await repo.names_of(uuid.uuid4(), Actor.parent(family.parent_id))
+
+
 async def test_child_view_gets_only_its_own_child(db: Database, seed: Seed) -> None:
     family, other = await seed(), await seed()
     assert (await _get_child(db, family.child_id, Actor.child_view(family.child_id))).id == family.child_id
