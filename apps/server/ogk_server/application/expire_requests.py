@@ -90,7 +90,9 @@ class ExpireRequests:
 
     async def _expire(self, uow: UnitOfWork, row: StoredRequest, now: datetime) -> Push | None:
         done, command, device = await expire_request(uow, self._commands, self._bindings, row, now)
-        return (device.id, command) if done and command is not None and device is not None else None
+        if not done:  # decided between the select and the update: roll back, or its command would be kept
+            raise RuntimeError("expiry raced")  # the next round no longer selects it
+        return (device.id, command) if command is not None and device is not None else None
 
     async def _notice(self, uow: UnitOfWork, row: StoredRequest, now: datetime) -> Push | None:
         """The one ``not_delivered`` follow-up; skipped (and found again next round) while the PC is gone."""

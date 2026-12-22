@@ -19,6 +19,7 @@ from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import AuditLog, ChildRequest, Command
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
+from ogk_server.infra.repositories import SqlRequestRepo
 from ogk_server.infra.uow import SqlUnitOfWork
 from ogk_server.settings import SigningKey
 from ogk_server.workers.request_expiry import RequestExpiryWorker
@@ -119,6 +120,23 @@ async def test_nt3_expiry_batch_reports_more(db: Database, seed: Seed) -> None:
         await _request(db, family, "wrong_block", timedelta(days=2), subject=f"s{i}.example")
     assert (await _expire(db, RecordingPusher(), batch=2)()) == ExpiryReport(expired=2, notices=0, more=True)
     assert (await _expire(db, RecordingPusher(), batch=2)()) == ExpiryReport(expired=1, notices=0, more=False)
+
+
+async def test_nt3_expiry_that_loses_the_race_stores_no_command(
+    db: Database, seed: Seed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The parent decided between the select and the update: no orphan ``expired`` command is kept or sent."""
+    family = await seed()
+    eid = await _request(db, family, "more_time", timedelta(hours=1))
+
+    async def lost(*_: object) -> bool:
+        return False
+
+    monkeypatch.setattr(SqlRequestRepo, "decide", lost)
+    pusher = RecordingPusher()
+    with pytest.raises(RuntimeError, match="expiry raced"):
+        await _expire(db, pusher)()
+    assert (await _commands(db), pusher.sent, (await _row(db, eid)).status) == ([], [], "pending")
 
 
 async def test_nt3_undelivered_approval_sends_not_delivered_once(db: Database, seed: Seed) -> None:
