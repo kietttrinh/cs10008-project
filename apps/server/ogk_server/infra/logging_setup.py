@@ -47,6 +47,8 @@ ALLOWED_KEYS: frozenset[str] = frozenset(
         # Which kind of rule route ran ("domain", "app", "category", "safesearch", "preset"): a fixed
         # enumeration, never the rule itself (T-032).
         "kind",
+        # How many rows an audit page returned (T-047): an integer, never a row, an id or a value.
+        "rows",
     }
 )
 
