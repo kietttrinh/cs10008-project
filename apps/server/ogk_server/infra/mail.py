@@ -6,15 +6,21 @@ connection and command has a 10 s timeout, and at most two SMTP sessions run at 
 or hung server cannot tie up the worker threads. Messages are built with ``EmailMessage`` and
 ``email.policy.SMTP``: headers are set through the API, so a value with CR/LF cannot add a header.
 
-A failed attempt is retried after 1 s, 5 s and 25 s, but never past ``not_after`` (the token's
-expiry: a late link is useless). A final failure logs the purpose and the error class only, never
-the address or the body (which holds the link).
+A temporary failure (a 4xx reply, a disconnect, a timeout) is retried after about 1 s, 5 s and 25 s
+(±20 % jitter, so mails refused together do not retry together), but never past ``not_after`` (the
+token's expiry: a late link is useless), also checked once a session is free. A permanent failure
+(a 5xx reply such as a revoked App Password, no STARTTLS, a bad certificate) is not retried. A final
+failure logs the purpose and the error class only, never the address or the body (which holds the
+link). Each message carries ``Date`` and ``Message-ID``, and EHLO sends the host of
+``OGK_PUBLIC_ORIGIN``, never the machine's own name (net-review of T-085).
 
 Owner: SV-Server · Task: T-085
 """
 
 from __future__ import annotations
 
+import ipaddress
+import secrets
 import smtplib
 import ssl
 from collections.abc import Awaitable, Callable
@@ -22,8 +28,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from email.message import EmailMessage
 from email.policy import SMTP as SMTP_POLICY
-from email.utils import getaddresses
+from email.utils import format_datetime, getaddresses, make_msgid
 from typing import Literal
+from urllib.parse import urlsplit
 
 import anyio
 import anyio.to_thread
@@ -35,6 +42,7 @@ from ogk_server.application.ports import OutgoingMail
 SMTP_TIMEOUT_SEC = 10
 MAX_SESSIONS = 2
 RETRY_DELAYS_SEC = (1, 5, 25)
+JITTER = 0.2  # each delay is scaled by a random factor in [0.8, 1.2]
 
 log = structlog.get_logger(__name__)
 
@@ -49,13 +57,32 @@ class SmtpConfig:
     username: str | None
     password: str | None = field(repr=False)
     sender: str
+    ehlo_name: str | None = None  # ``ehlo_name(OGK_PUBLIC_ORIGIN)``; None only in tests
+
+
+class LinkExpired(Exception):
+    """The link of a waiting mail expired before a session was free: the mail is not sent."""
+
+
+def ehlo_name(public_origin: str) -> str:
+    """The EHLO argument: the origin's host name, or an address literal (RFC 5321 §4.1.3)."""
+    host = urlsplit(public_origin).hostname or "localhost"
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    return f"[{address}]" if address.version == 4 else f"[IPv6:{address}]"
+
+
+def retry_jitter(delay: float) -> float:
+    return delay * (1 - JITTER + 2 * JITTER * secrets.SystemRandom().random())
 
 
 Transport = Callable[[SmtpConfig, EmailMessage], None]
 Sleep = Callable[[float], Awaitable[None]]
 
 
-def build_message(sender: str, mail: OutgoingMail) -> EmailMessage:
+def build_message(sender: str, mail: OutgoingMail, now: datetime) -> EmailMessage:
     """A plain-text message; raises ``ValueError`` if a header value holds CR or LF, or if ``to`` is not
     exactly one plain address (sec-review M1)."""
     if getaddresses([mail.to]) != [("", mail.to)]:
@@ -64,6 +91,8 @@ def build_message(sender: str, mail: OutgoingMail) -> EmailMessage:
     message["From"] = sender
     message["To"] = mail.to
     message["Subject"] = mail.subject
+    message["Date"] = format_datetime(now)  # server clock (RFC 5322 requires Date)
+    message["Message-ID"] = make_msgid(domain=sender.rsplit("@", 1)[-1])  # never getfqdn()
     message["Auto-Submitted"] = "auto-generated"  # RFC 3834: no auto-replies to this mail
     message.set_content(mail.body)
     return message
@@ -74,9 +103,11 @@ def smtp_deliver(config: SmtpConfig, message: EmailMessage) -> None:
     context = ssl.create_default_context()
     server: smtplib.SMTP
     if config.security == "tls":
-        server = smtplib.SMTP_SSL(config.host, config.port, timeout=SMTP_TIMEOUT_SEC, context=context)
+        server = smtplib.SMTP_SSL(
+            config.host, config.port, timeout=SMTP_TIMEOUT_SEC, local_hostname=config.ehlo_name, context=context
+        )
     else:
-        server = smtplib.SMTP(config.host, config.port, timeout=SMTP_TIMEOUT_SEC)
+        server = smtplib.SMTP(config.host, config.port, timeout=SMTP_TIMEOUT_SEC, local_hostname=config.ehlo_name)
     with server:
         if config.security == "starttls":
             server.starttls(context=context)
@@ -89,36 +120,56 @@ class SmtpMailSender:
     """Implements ``application.ports.MailSender``. Never raises."""
 
     def __init__(
-        self, config: SmtpConfig, clock: Clock, transport: Transport = smtp_deliver, sleep: Sleep = anyio.sleep
+        self,
+        config: SmtpConfig,
+        clock: Clock,
+        transport: Transport = smtp_deliver,
+        sleep: Sleep = anyio.sleep,
+        jitter: Callable[[float], float] = retry_jitter,
     ) -> None:
         self._config = config
         self._clock = clock
         self._transport = transport
         self._sleep = sleep
+        self._jitter = jitter
         self._sessions = anyio.Semaphore(MAX_SESSIONS)
 
     async def send(self, mail: OutgoingMail, not_after: datetime | None) -> bool:
         try:
-            message = build_message(self._config.sender, mail)
+            message = build_message(self._config.sender, mail, self._clock.wall())
         except ValueError as exc:
             return _failed(mail, exc)
-        error: Exception | None = await self._attempt(message)
-        for delay in RETRY_DELAYS_SEC:
+        error: Exception | None = await self._attempt(message, not_after)
+        for base in RETRY_DELAYS_SEC:
             if error is None:
                 return True
-            if not_after is not None and self._clock.wall() + timedelta(seconds=delay) >= not_after:
+            delay = self._jitter(base)
+            if _permanent(error) or (
+                not_after is not None and self._clock.wall() + timedelta(seconds=delay) >= not_after
+            ):
                 break
             await self._sleep(delay)
-            error = await self._attempt(message)
+            error = await self._attempt(message, not_after)
         return True if error is None else _failed(mail, error)
 
-    async def _attempt(self, message: EmailMessage) -> Exception | None:
+    async def _attempt(self, message: EmailMessage, not_after: datetime | None) -> Exception | None:
         async with self._sessions:
+            if not_after is not None and self._clock.wall() >= not_after:
+                return LinkExpired()  # waited for a session past the link's expiry
             try:
                 await anyio.to_thread.run_sync(self._transport, self._config, message)
             except (smtplib.SMTPException, OSError) as exc:  # OSError covers timeouts and TLS errors
                 return exc
         return None
+
+
+def _permanent(error: Exception) -> bool:
+    """A failure that a retry within a minute cannot fix: 5xx replies, no STARTTLS, a bad certificate."""
+    if isinstance(error, LinkExpired | smtplib.SMTPNotSupportedError | ssl.SSLCertVerificationError):
+        return True
+    if isinstance(error, smtplib.SMTPRecipientsRefused):
+        return all(code >= 500 for code, _ in error.recipients.values())
+    return isinstance(error, smtplib.SMTPResponseException) and error.smtp_code >= 500
 
 
 def _failed(mail: OutgoingMail, error: Exception) -> bool:

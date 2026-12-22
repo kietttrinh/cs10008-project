@@ -78,7 +78,7 @@ class MailOutbox:
     def post(self, mail: OutgoingMail, not_after: datetime | None) -> bool:
         """Start sending ``mail`` without waiting; False (and one WARNING) when too many are pending."""
         if len(self._pending()) >= self._limit:
-            log.warning("mail_outbox_full")
+            log.warning("mail_outbox_full", purpose=mail.purpose)  # the link row stays; no mail for it
             return False
         self._tasks.add(asyncio.create_task(self._send(mail, not_after)))
         return True

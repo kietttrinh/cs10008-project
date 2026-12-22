@@ -60,7 +60,7 @@ from ogk_server.infra.db import SCHEMA_REVISION, Database
 from ogk_server.infra.event_quota import DailyEventQuota
 from ogk_server.infra.field_cipher import AesGcmFieldCipher
 from ogk_server.infra.logging_setup import configure_logging
-from ogk_server.infra.mail import SmtpConfig, SmtpMailSender
+from ogk_server.infra.mail import SmtpConfig, SmtpMailSender, ehlo_name
 from ogk_server.infra.nudger import HubPolicyNudger
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.rate_limit import TokenBucketLimiter
@@ -251,6 +251,7 @@ def _smtp_sender(settings: Settings, clock: Clock) -> SmtpMailSender | None:
         username=settings.smtp_username,
         password=load_smtp_password(settings),  # mode-600 file, like the key files
         sender=settings.smtp_from,
+        ehlo_name=ehlo_name(settings.public_origin),
     )
     return SmtpMailSender(config, clock)
 
