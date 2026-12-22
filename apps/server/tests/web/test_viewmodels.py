@@ -75,3 +75,9 @@ def test_f4_4_audit_page_next_before_seq_defaults_to_none_and_round_trips() -> N
     """Contract B (T-047 D4): an older consumer that never sets the field still builds the view model."""
     assert AuditPageVM(child_id="c").next_before_seq is None
     assert AuditPageVM(child_id="c", next_before_seq=41).next_before_seq == 41
+
+
+def test_f3_2_new_data_flags_default_to_true_so_fixtures_still_load():
+    """T-041 contract change: the flags have defaults, the fixtures need no edit."""
+    today, week = load_child_today(), load_week()
+    assert (today.has_app_data, today.has_web_data, week.has_app_data) == (True, True, True)

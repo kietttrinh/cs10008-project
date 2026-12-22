@@ -9,13 +9,13 @@ adapters live in ``infra/``. Usage, as in 05 §3.2::
         ...
         await u.commit()  # leaving the block without commit rolls everything back
 
-Owner: SV-Server · Task: T-011, T-012, T-020, T-040, T-047, T-050, T-051
+Owner: SV-Server · Task: T-011, T-012, T-020, T-040, T-041, T-047, T-050, T-051
 """
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from enum import StrEnum
@@ -187,6 +187,54 @@ class RefreshTokenRecord:
     family_id: uuid.UUID  # every token rotated from one pairing shares it
     expires_at: datetime
     used: bool
+
+
+@dataclass(frozen=True)
+class RollupEvent:
+    """One ``usage_event`` as the rollup reads it: no ``eid``, device or policy (spec T-041 §3.2)."""
+
+    ts: datetime
+    type: str
+    subject: str
+    duration_sec: int
+
+
+@dataclass(frozen=True)
+class UsageTotal:
+    """One ``daily_rollup`` row: what the report adds up and ranks."""
+
+    day: date
+    type: str
+    subject: str
+    total_sec: int
+    count: int
+
+
+@dataclass(frozen=True)
+class RequestRecord:
+    id: uuid.UUID
+    kind: str
+    subject: str | None
+    minutes: int | None
+    reason: str | None
+    status: str
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class DeviceRow:
+    """An active device for the dashboard. ``hostname_enc`` goes through ``FieldCipher``; NULL until stored."""
+
+    id: uuid.UUID
+    hostname_enc: str | None
+    last_seen: datetime | None
+    policy_version: int | None
+    flags: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ChildProfile:
+    display_name_enc: str
 
 
 class ChildRepo(Protocol):
@@ -590,6 +638,51 @@ class AuditPage:
     chain_intact: bool
 
 
+class RollupRepo(Protocol):
+    """Reads ``usage_event`` and rewrites ``daily_rollup`` (T-041). ``system`` only, else ``NotFound``."""
+
+    async def children_with_events(self, since: datetime, actor: Actor) -> list[uuid.UUID]:
+        """Children with at least one event at ``since`` or later (index ``ix_usage_event_ts``)."""
+        ...
+
+    async def policy_tz(self, child_id: uuid.UUID, actor: Actor) -> str | None:
+        """``tz`` of the child's latest policy body, or ``None`` when there is no policy."""
+        ...
+
+    async def events(self, child_id: uuid.UUID, start: datetime, end: datetime, actor: Actor) -> list[RollupEvent]:
+        """The child's events with ``start <= ts < end``."""
+        ...
+
+    async def replace(
+        self,
+        child_id: uuid.UUID,
+        first: date,
+        last: date,
+        totals: Mapping[tuple[date, str, str], tuple[int, int]],
+        actor: Actor,
+    ) -> None:
+        """Delete the child's rows of ``first..last`` and insert ``totals`` (``(sec, count)``) in their place."""
+        ...
+
+
+class ReportRepo(Protocol):
+    """Read side of the dashboard report. Every method is ``NotFound`` unless ``actor`` owns ``child_id``."""
+
+    async def totals(
+        self, child_id: uuid.UUID, first: date, last: date, types: frozenset[str], actor: Actor
+    ) -> list[UsageTotal]: ...
+
+    async def pending_requests(self, child_id: uuid.UUID, limit: int, actor: Actor) -> list[RequestRecord]:
+        """``status = 'pending'``, oldest first."""
+        ...
+
+    async def devices(self, child_id: uuid.UUID, actor: Actor) -> list[DeviceRow]:
+        """The child's ``active`` devices, in a stable order."""
+        ...
+
+    async def profile(self, child_id: uuid.UUID, actor: Actor) -> ChildProfile: ...
+
+
 class AuditRepo(Protocol):
     async def append(
         self,
@@ -674,6 +767,8 @@ class UnitOfWork(Protocol):
     refresh_tokens: RefreshTokenRepo
     policies: PolicyRepo
     events: EventRepo
+    rollups: RollupRepo
+    reports: ReportRepo
     audit: AuditRepo
 
     async def __aenter__(self) -> Self: ...
