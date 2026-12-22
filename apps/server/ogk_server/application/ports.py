@@ -9,7 +9,7 @@ adapters live in ``infra/``. Usage, as in 05 §3.2::
         ...
         await u.commit()  # leaving the block without commit rolls everything back
 
-Owner: SV-Server · Task: T-011, T-012, T-020, T-040, T-041, T-044, T-050, T-051
+Owner: SV-Server · Task: T-011, T-012, T-020, T-040, T-041, T-044, T-050, T-051, T-085
 """
 
 from __future__ import annotations
@@ -369,6 +369,35 @@ class EmailLookup(Protocol):
     """``auth.email_lookup.EmailHasher``: keyed hash of the normalised email (``parent.email_hash``)."""
 
     def hash(self, email: str) -> str: ...
+
+
+class PasswordHasher(Protocol):
+    """Argon2id hashing off the event loop (``auth.passwords.PasswordService``, spec T-085 §3.3 step 8)."""
+
+    async def hash(self, password: str) -> str: ...
+
+
+MailPurpose = Literal["signup", "reset", "password_changed"]
+
+
+@dataclass(frozen=True)
+class OutgoingMail:
+    """One plain-text mail (spec T-085 §3.16). ``body`` may hold a live link: never logged."""
+
+    to: str = field(repr=False)
+    subject: str
+    body: str = field(repr=False)
+    purpose: MailPurpose
+
+
+class MailSender(Protocol):
+    """``infra.mail.SmtpMailSender`` (tests: ``FakeMailSender``). Never raises.
+
+    ``not_after``: a link mail is not retried once its token has expired (§3.16).
+    Returns True when the SMTP server accepted the message.
+    """
+
+    async def send(self, mail: OutgoingMail, not_after: datetime | None) -> bool: ...
 
 
 class SessionIds(Protocol):
