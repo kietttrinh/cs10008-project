@@ -127,7 +127,6 @@ async def test_nt3_end_to_end_more_time_expired(
         SqlUnitOfWork(db.sessions, clock),
         state.command_signer,
         state.command_pusher,
-        state.bindings,
         state.field_cipher,
         clock,
     )

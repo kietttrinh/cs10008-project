@@ -214,6 +214,8 @@ def test_nt3_contract_today_agent_handles_new_commands(tmp_path: Path) -> None:
     grant = verifier.check(_signer().sign(_record(args={"minutes": 15, "request_id": request_id})))
     assert isinstance(grant, CommandAccepted), grant
     assert (grant.command.args.minutes, grant.command.args.request_id) == (15, request_id)
+
+
 # ---- deprovision (T-094): rebuilt from the removal row, same bytes until it expires -------------
 
 

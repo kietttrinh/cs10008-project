@@ -25,7 +25,6 @@ from ogk_server.application.ports import (
     DeviceRecord,
     FieldCipher,
     NewCommand,
-    ProfileBindings,
     StoredRequest,
     UnitOfWork,
 )
@@ -69,7 +68,6 @@ class DecideRequest:
         uow: UnitOfWork,
         signer: CommandSigner,
         pusher: CommandPusher,
-        bindings: ProfileBindings,
         cipher: FieldCipher,
         clock: Clock,
         publisher: PublishPolicy,
@@ -79,7 +77,6 @@ class DecideRequest:
         self._uow = uow
         self._signer = signer
         self._pusher = pusher
-        self._bindings = bindings
         self._commands = DecisionCommands(cipher)
         self._clock = clock
         self._publisher = publisher
@@ -114,7 +111,7 @@ class DecideRequest:
         raise RequestRefused(409, "request_closed", request_status=row.status)
 
     async def _expire(self, uow: UnitOfWork, actor: Actor, row: StoredRequest, now: datetime) -> _Outcome:
-        expired, command, device = await expire_request(uow, self._commands, self._bindings, row, now)
+        expired, command, device = await expire_request(uow, self._commands, row, now)
         if not expired:
             await _lost_race(uow, actor, row)
         return _Outcome("rejected", command, device, closed=True)
@@ -122,7 +119,7 @@ class DecideRequest:
     async def _decide(
         self, uow: UnitOfWork, actor: Actor, row: StoredRequest, decision: Decision, now: datetime, ip: str | None
     ) -> _Outcome:
-        device = await serving_device(uow, self._bindings, row, actor)
+        device = await serving_device(uow, row, actor)
         if device is None and decision == "approved":
             raise RequestRefused(409, "device_unavailable")  # the request stays pending until it expires
         published = await self._allow(uow, actor, row, ip) if decision == "approved" else None

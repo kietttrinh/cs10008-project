@@ -26,7 +26,6 @@ from ogk_server.application.ports import (
     CommandPusher,
     FieldCipher,
     NewCommand,
-    ProfileBindings,
     StoredRequest,
     UnitOfWork,
 )
@@ -60,7 +59,6 @@ class ExpireRequests:
         uow: UnitOfWork,
         signer: CommandSigner,
         pusher: CommandPusher,
-        bindings: ProfileBindings,
         cipher: FieldCipher,
         clock: Clock,
         batch: int = BATCH,
@@ -68,7 +66,6 @@ class ExpireRequests:
         self._uow = uow
         self._signer = signer
         self._pusher = pusher
-        self._bindings = bindings
         self._commands = DecisionCommands(cipher)
         self._clock = clock
         self._batch = batch
@@ -90,14 +87,14 @@ class ExpireRequests:
         return ExpiryReport(len(due), len(notices), more=self._batch in (len(due), len(notices)))
 
     async def _expire(self, uow: UnitOfWork, row: StoredRequest, now: datetime) -> Push | None:
-        done, command, device = await expire_request(uow, self._commands, self._bindings, row, now)
+        done, command, device = await expire_request(uow, self._commands, row, now)
         if not done:  # decided between the select and the update: roll back, or its command would be kept
             raise RuntimeError("expiry raced")  # the next round no longer selects it
         return (device.id, command) if command is not None and device is not None else None
 
     async def _notice(self, uow: UnitOfWork, row: StoredRequest, now: datetime) -> Push | None:
         """The one ``not_delivered`` follow-up; skipped (and found again next round) while the PC is gone."""
-        device = await serving_device(uow, self._bindings, row, None)
+        device = await serving_device(uow, row, None)
         if device is None:
             return None
         command = self._commands.decided(None, row, "rejected", "not_delivered", now)

@@ -262,11 +262,12 @@ def _start_request_expiry(app: FastAPI, settings: Settings) -> asyncio.Task[None
         SqlUnitOfWork(state.db.sessions, state.clock),
         state.command_signer,
         state.command_pusher,
-        state.bindings,
         state.field_cipher,
         state.clock,
     )
     return asyncio.create_task(RequestExpiryWorker(expire, settings.request_sweep_sec).run())
+
+
 def _start_idle_sweep(app: FastAPI, settings: Settings) -> asyncio.Task[None] | None:
     """Revokes idle PCs silent for 30 days (T-094 D4); ``OGK_IDLE_SWEEP_SEC=0`` turns it off."""
     if settings.idle_sweep_sec == 0:

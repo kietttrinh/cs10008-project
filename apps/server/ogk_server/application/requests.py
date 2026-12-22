@@ -20,7 +20,6 @@ from ogk_core.protocol.messages import ChildRequestReply, ChildRequestUpload
 from ogk_server.application.ports import (
     DeviceRecord,
     NewRequest,
-    ProfileBindings,
     RequestPending,
     StoredRequest,
     UnitOfWork,
@@ -62,9 +61,8 @@ def _same_request(device: DeviceRecord, new: NewRequest, row: StoredRequest) -> 
 
 
 class SubmitRequest:
-    def __init__(self, uow: UnitOfWork, bindings: ProfileBindings, clock: Clock) -> None:
+    def __init__(self, uow: UnitOfWork, clock: Clock) -> None:
         self._uow = uow
-        self._bindings = bindings
         self._clock = clock
 
     async def __call__(self, device: DeviceRecord, body: ChildRequestUpload) -> SubmitResult:
@@ -80,7 +78,7 @@ class SubmitRequest:
             created_at=self._clock.wall(),
         )
         async with self._uow as uow:
-            if new.child_id not in await self._bindings.bound_children(device):
+            if new.child_id not in await uow.profiles.bound_children(device.id):  # in the write transaction
                 raise RequestRefused(404, "child_not_bound")
             try:
                 created, row = await uow.requests.add(device, new)

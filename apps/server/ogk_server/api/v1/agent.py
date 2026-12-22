@@ -289,7 +289,7 @@ request_router = APIRouter(route_class=limited_before_the_body(request_rate_limi
 
 def get_submit_request(request: Request, uow: UnitOfWork = Depends(get_uow)) -> SubmitRequest:  # noqa: B008
     state = request.app.state
-    return SubmitRequest(uow, state.bindings, state.clock)
+    return SubmitRequest(uow, state.clock)
 
 
 @request_router.post("/requests", status_code=status.HTTP_201_CREATED, response_model=None)

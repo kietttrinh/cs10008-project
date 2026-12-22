@@ -13,17 +13,16 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from ogk_server.application.command_envelope import CommandSigner
 from ogk_server.application.expire_requests import ExpireRequests, ExpiryReport
-from ogk_server.application.ports import EncryptedColumn, ProfileBindings
-from ogk_server.application.profiles import SingleChildBindings
+from ogk_server.application.ports import EncryptedColumn
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
-from ogk_server.infra.models import AuditLog, ChildRequest, Command
+from ogk_server.infra.models import AuditLog, ChildRequest, Command, DeviceProfile
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.repositories import SqlRequestRepo
 from ogk_server.infra.uow import SqlUnitOfWork
 from ogk_server.settings import SigningKey
 from ogk_server.workers.request_expiry import RequestExpiryWorker
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from structlog.testing import capture_logs
 
 if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=importlib
@@ -57,12 +56,10 @@ def _expire(
     *,
     now: datetime = NOW,
     batch: int = 500,
-    bindings: ProfileBindings | None = None,
 ) -> ExpireRequests:
     clock = FixedClock(now)
     signer = CommandSigner(Ed25519PolicySigner(SigningKey("srv-test", KEY)), _Cipher())
-    serving = bindings if bindings is not None else SingleChildBindings()
-    return ExpireRequests(SqlUnitOfWork(db.sessions, clock), signer, pusher, serving, _Cipher(), clock, batch)
+    return ExpireRequests(SqlUnitOfWork(db.sessions, clock), signer, pusher, _Cipher(), clock, batch)
 
 
 async def _request(db: Database, family: Family, kind: str, age: timedelta, **fields: object) -> uuid.UUID:
@@ -188,16 +185,18 @@ async def test_nt3_undelivered_approval_sends_not_delivered_once(db: Database, s
     assert len(pusher.sent) == 1
 
 
-class _Unbound:
-    async def bound_children(self, device: object) -> tuple[uuid.UUID, ...]:
-        return ()  # the PC no longer serves the child
+async def _unbind(db: Database, family: Family) -> None:
+    """The parent removes the child from the PC (T-094): its ``device_profile`` row goes."""
+    async with db.sessions() as session, session.begin():
+        await session.execute(delete(DeviceProfile).where(DeviceProfile.device_id == family.device_id))
 
 
 async def test_nt3_skipped_notices_do_not_keep_the_worker_busy(db: Database, seed: Seed) -> None:
     """A full batch of follow-ups that cannot be sent (child moved off the PC) waits for the next interval."""
     family = await seed()
     await _undelivered_approval(db, family)
-    report = await _expire(db, RecordingPusher(), batch=1, bindings=_Unbound())()
+    await _unbind(db, family)
+    report = await _expire(db, RecordingPusher(), batch=1)()
     assert report == ExpiryReport(expired=0, notices=0, more=False)
 
 

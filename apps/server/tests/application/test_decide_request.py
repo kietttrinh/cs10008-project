@@ -20,18 +20,17 @@ from ogk_server.application import rule_changes
 from ogk_server.application.catalog import Catalog, CatalogEntry, Nt6List
 from ogk_server.application.command_envelope import CommandSigner
 from ogk_server.application.decide_request import DecideRequest
-from ogk_server.application.ports import Actor, DeviceRecord, EncryptedColumn, NotFound
+from ogk_server.application.ports import Actor, EncryptedColumn, NotFound
 from ogk_server.application.presets import PresetCatalog
-from ogk_server.application.profiles import SingleChildBindings
 from ogk_server.application.publish_policy import PublishPolicy
 from ogk_server.application.requests import RequestRefused
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
-from ogk_server.infra.models import AuditLog, ChildRequest, Command, Device, Policy
+from ogk_server.infra.models import AuditLog, ChildRequest, Command, Device, DeviceProfile, Policy
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.uow import SqlUnitOfWork
 from ogk_server.settings import SigningKey
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 
 if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=importlib
     from conftest import Family, Seed
@@ -79,9 +78,10 @@ class RecordingNudger:
 PRESETS = PresetCatalog(Catalog((CatalogEntry("arcade.exe", "app", "games", "block"),)), Nt6List(frozenset()))
 
 
-class NoBindings:
-    async def bound_children(self, device: DeviceRecord) -> tuple[uuid.UUID, ...]:
-        return ()
+async def _unbind(db: Database, family: Family) -> None:
+    """The parent removes the child from the PC (T-094): its ``device_profile`` row goes."""
+    async with db.sessions() as session, session.begin():
+        await session.execute(delete(DeviceProfile).where(DeviceProfile.device_id == family.device_id))
 
 
 def _decide(
@@ -89,7 +89,6 @@ def _decide(
     pusher: RecordingPusher,
     *,
     now: datetime = NOW,
-    bindings: object = None,
     nudger: RecordingNudger | None = None,
 ) -> DecideRequest:
     clock = FixedClock(now)
@@ -99,7 +98,6 @@ def _decide(
         uow,
         CommandSigner(policy_signer, _Cipher()),
         pusher,
-        bindings or SingleChildBindings(),  # type: ignore[arg-type]
         _Cipher(),
         clock,
         PublishPolicy(uow, policy_signer, nudger or RecordingNudger(), clock),
@@ -306,14 +304,13 @@ async def test_nt3_report_lives_24_hours(db: Database, seed: Seed) -> None:
 async def test_nt3_approve_with_device_gone_is_409(db: Database, seed: Seed) -> None:
     family = await seed()
     eid = await _request(db, family)
-    for bindings in (NoBindings(), None):
-        if bindings is None:  # then: the device itself is revoked
+    await _unbind(db, family)  # review #142: an unbind between the request and the approval
+    for revoked in (False, True):
+        if revoked:  # then: the device itself is revoked
             async with db.sessions() as session, session.begin():
                 (await session.get_one(Device, family.device_id)).status = "revoked"
         with pytest.raises(RequestRefused) as refused:
-            await _decide(db, RecordingPusher(db), bindings=bindings)(
-                _parent(family), family.child_id, eid, "approved", IP
-            )
+            await _decide(db, RecordingPusher(db))(_parent(family), family.child_id, eid, "approved", IP)
         assert (refused.value.status, refused.value.code) == (409, "device_unavailable")
         assert (await _row(db, eid)).status == "pending"
     result = await _decide(db, RecordingPusher(db))(_parent(family), family.child_id, eid, "rejected", IP)

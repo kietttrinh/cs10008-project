@@ -12,13 +12,12 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from ogk_core.protocol.messages import ChildRequestUpload
 from ogk_server.application.ports import DeviceRecord
-from ogk_server.application.profiles import SingleChildBindings
 from ogk_server.application.requests import MAX_PENDING_REPORTS, RequestRefused, SubmitRequest
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
-from ogk_server.infra.models import ChildRequest
+from ogk_server.infra.models import ChildRequest, DeviceProfile
 from ogk_server.infra.uow import SqlUnitOfWork
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from structlog.testing import capture_logs
 
 if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=importlib
@@ -28,12 +27,12 @@ NOW = datetime(2026, 12, 22, 10, 0, 0, 250000, tzinfo=UTC)
 
 
 def _device(family: Family) -> DeviceRecord:
-    return DeviceRecord(id=family.device_id, child_id=family.child_id, status="active")
+    return DeviceRecord(id=family.device_id, parent_id=family.parent_id, status="active")
 
 
 def _submit(db: Database) -> SubmitRequest:
     clock = FixedClock(NOW)
-    return SubmitRequest(SqlUnitOfWork(db.sessions, clock), SingleChildBindings(), clock)
+    return SubmitRequest(SqlUnitOfWork(db.sessions, clock), clock)
 
 
 def _more_time(child_id: uuid.UUID, **changes: Any) -> ChildRequestUpload:
@@ -79,6 +78,17 @@ async def test_nt3_post_request_child_must_be_bound(db: Database, seed: Seed) ->
     family, other = await seed(), await seed()
     with pytest.raises(RequestRefused) as refused:
         await _submit(db)(_device(family), _more_time(other.child_id))
+    assert (refused.value.status, refused.value.code) == (404, "child_not_bound")
+    assert await _rows(db) == []
+
+
+async def test_nt3_post_request_for_an_unbound_child_is_404(db: Database, seed: Seed) -> None:
+    """Review #142: the binding is read from ``device_profile`` in the write transaction (T-094)."""
+    family = await seed()
+    async with db.sessions() as session, session.begin():
+        await session.execute(delete(DeviceProfile).where(DeviceProfile.device_id == family.device_id))
+    with pytest.raises(RequestRefused) as refused:
+        await _submit(db)(_device(family), _more_time(family.child_id))
     assert (refused.value.status, refused.value.code) == (404, "child_not_bound")
     assert await _rows(db) == []
 

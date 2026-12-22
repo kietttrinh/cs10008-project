@@ -655,7 +655,9 @@ def _family(conn: Connection) -> dict[str, str]:
         {**ids, "h": uuid.uuid4().hex * 2},
     )
     conn.execute(  # T-094: the PC serves the child through a binding, not a ``device.child_id``
-        text("INSERT INTO device_profile (device_id, child_id, created_at) VALUES (:device, :child, CURRENT_TIMESTAMP)"),
+        text(
+            "INSERT INTO device_profile (device_id, child_id, created_at) VALUES (:device, :child, CURRENT_TIMESTAMP)"
+        ),
         ids,
     )
     return ids

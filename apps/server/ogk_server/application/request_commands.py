@@ -28,7 +28,6 @@ from ogk_server.application.ports import (
     FieldCipher,
     NewCommand,
     NotFound,
-    ProfileBindings,
     StoredRequest,
     UnitOfWork,
 )
@@ -110,12 +109,11 @@ def push_after_commit(pusher: CommandPusher, signer: CommandSigner, device_id: u
         return False
 
 
-async def serving_device(
-    uow: UnitOfWork, bindings: ProfileBindings, row: StoredRequest, actor: Actor | None
-) -> DeviceRecord | None:
+async def serving_device(uow: UnitOfWork, row: StoredRequest, actor: Actor | None) -> DeviceRecord | None:
     """The request's PC if it is still active and still serves the child; ``None`` otherwise.
 
-    A parent reads it through ``get_owned`` (anti-IDOR); the system (expiry) through ``get_active``.
+    A parent reads it through ``get_owned`` (anti-IDOR); the system (expiry) through ``get_active``. The
+    binding is read in the caller's write transaction, so an unbind cannot slip in before the commit.
     """
     try:
         device = (
@@ -125,20 +123,20 @@ async def serving_device(
         )
     except NotFound:
         return None
-    if device is None or row.child_id not in await bindings.bound_children(device):
+    if device is None or row.child_id not in await uow.profiles.bound_children(device.id):
         return None
     return device
 
 
 async def expire_request(
-    uow: UnitOfWork, commands: DecisionCommands, bindings: ProfileBindings, row: StoredRequest, now: datetime
+    uow: UnitOfWork, commands: DecisionCommands, row: StoredRequest, now: datetime
 ) -> tuple[bool, NewCommand | None, DeviceRecord | None]:
     """Close an unanswered request as ``rejected`` / ``expired`` with a system ``request_decided`` (D3).
 
     Returns ``(expired, command, device)``; ``expired`` is False when someone decided it first. No audit:
     nobody decided (D8). The caller commits, then pushes the command.
     """
-    device = await serving_device(uow, bindings, row, None)
+    device = await serving_device(uow, row, None)
     command = None if device is None else commands.decided(None, row, "rejected", "expired", now)
     if device is not None and command is not None:
         await uow.commands.add(device, command)

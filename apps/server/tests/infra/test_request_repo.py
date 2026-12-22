@@ -31,7 +31,7 @@ NOW = datetime(2026, 12, 22, 10, 0, 0, tzinfo=UTC)
 
 
 def _device(family: Family) -> DeviceRecord:
-    return DeviceRecord(id=family.device_id, child_id=family.child_id, status="active")
+    return DeviceRecord(id=family.device_id, parent_id=family.parent_id, status="active")
 
 
 def _more_time(family: Family, *, eid: uuid.UUID | None = None, age_min: int = 0) -> NewRequest:

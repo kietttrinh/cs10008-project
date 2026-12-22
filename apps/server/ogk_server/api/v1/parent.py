@@ -450,7 +450,6 @@ def get_decide_request(request: Request, uow: UnitOfWork = Depends(get_uow)) -> 
         uow,
         state.command_signer,
         state.command_pusher,
-        state.bindings,
         state.field_cipher,
         state.clock,
         PublishPolicy(uow, state.policy_signer, state.policy_nudger, state.clock),

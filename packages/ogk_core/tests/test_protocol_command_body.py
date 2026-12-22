@@ -189,6 +189,8 @@ def test_nt3_request_decided_needs_child_id() -> None:
         CommandBody.model_validate(
             _without_child(kind=REQUEST_DECIDED, args={"request_id": REQ, "decision": "approved"})
         )
+
+
 # ---- deprovision: a kind only the server creates (T-094, spec T-084 §3.10) ----------------------
 
 
