@@ -132,5 +132,11 @@
   "today.used_and_left": "{used} phút · còn {left} phút",
   "today.note.great_study": "Tuyệt vời!",
   "service.display_name": "OGK – Hỗ trợ quản lý thời gian dùng máy (hiển thị công khai)",
-  "service.description": "Áp dụng luật do phụ huynh đặt. Biểu tượng khay luôn hiển thị. Xem C:\\ProgramData\\OGK\\README.txt"
+  "service.description": "Áp dụng luật do phụ huynh đặt. Biểu tượng khay luôn hiển thị. Xem C:\\ProgramData\\OGK\\README.txt",
+  "mail.signup.subject": "OGK: hoàn tất đăng ký",
+  "mail.signup.body": "Có người (có thể là bạn) đã dùng email này để đăng ký OGK. Mở link sau bằng trình duyệt của điện thoại trong {minutes} phút, link chỉ dùng được một lần:\n{link}\nNếu bạn không yêu cầu, hãy bỏ qua email này; chưa có tài khoản nào được tạo. OGK không bao giờ hỏi mật khẩu của bạn qua email.",
+  "mail.reset.subject": "OGK: đặt lại mật khẩu",
+  "mail.reset.body": "Có người (có thể là bạn) đã yêu cầu đặt lại mật khẩu OGK. Mở link sau bằng trình duyệt của điện thoại trong {minutes} phút, link chỉ dùng được một lần:\n{link}\nNếu bạn không yêu cầu, hãy bỏ qua email này; mật khẩu của bạn chưa thay đổi. OGK không bao giờ hỏi mật khẩu của bạn qua email.",
+  "mail.password_changed.subject": "OGK: mật khẩu đã được đổi",
+  "mail.password_changed.body": "Mật khẩu tài khoản OGK của bạn vừa được đổi lúc {time}. Nếu không phải bạn, hãy liên hệ ngay bên quản lý OGK của tổ chức: {contact}."
 }

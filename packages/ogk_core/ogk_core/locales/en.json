@@ -139,5 +139,11 @@
   "today.used_and_left": "{used} min · {left} min left",
   "today.note.great_study": "Great job!",
   "service.display_name": "OGK – Computer-time management support (publicly visible)",
-  "service.description": "Applies the rules set by the parents. The tray icon is always visible. See C:\\ProgramData\\OGK\\README.txt"
+  "service.description": "Applies the rules set by the parents. The tray icon is always visible. See C:\\ProgramData\\OGK\\README.txt",
+  "mail.signup.subject": "OGK: finish creating your account",
+  "mail.signup.body": "Someone (probably you) used this email to register with OGK. Open this link in your phone's browser within {minutes} minutes; it works only once:\n{link}\nIf you did not ask for this, ignore this email; no account has been created. OGK never asks for your password by email.",
+  "mail.reset.subject": "OGK: reset your password",
+  "mail.reset.body": "Someone (probably you) asked to reset your OGK password. Open this link in your phone's browser within {minutes} minutes; it works only once:\n{link}\nIf you did not ask for this, ignore this email; your password has not changed. OGK never asks for your password by email.",
+  "mail.password_changed.subject": "OGK: your password was changed",
+  "mail.password_changed.body": "Your OGK password was changed at {time}. If this was not you, contact your organization's OGK operator right away: {contact}."
 }
