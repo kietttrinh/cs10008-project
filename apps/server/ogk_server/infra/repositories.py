@@ -674,8 +674,8 @@ class SqlRequestRepo:
             select(ChildRequest)
             .where(
                 ChildRequest.status == "pending",
-                ((ChildRequest.kind == "more_time") & (ChildRequest.created_at < more_time_before))
-                | ((ChildRequest.kind == "wrong_block") & (ChildRequest.created_at < wrong_block_before)),
+                ((ChildRequest.kind == "more_time") & (ChildRequest.created_at <= more_time_before))
+                | ((ChildRequest.kind == "wrong_block") & (ChildRequest.created_at <= wrong_block_before)),
             )
             .order_by(ChildRequest.created_at, ChildRequest.eid)
             .limit(limit)
@@ -693,6 +693,7 @@ class SqlRequestRepo:
                 Command.kind == "add_minutes",
                 Command.status == "pending",
                 Command.not_after < before,
+                Command.device_id.in_(select(Device.id).where(Device.status == "active")),
             )
             .order_by(ChildRequest.decided_at, ChildRequest.eid)
             .limit(limit)

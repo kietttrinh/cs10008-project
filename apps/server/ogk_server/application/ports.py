@@ -745,12 +745,13 @@ class RequestRepo(Protocol):
     async def due_for_expiry(
         self, actor: Actor, more_time_before: datetime, wrong_block_before: datetime, limit: int
     ) -> list[StoredRequest]:
-        """Pending requests created before the cut-off of their kind, oldest first. ``system`` only."""
+        """Pending requests created at or before the cut-off of their kind (the same instant ``DecideRequest``
+        treats as expired), oldest first. ``system`` only."""
         ...
 
     async def undelivered_approvals(self, actor: Actor, before: datetime, limit: int) -> list[StoredRequest]:
-        """Approved requests whose command is still unacked with ``not_after < before`` and no notice yet:
-        an ``add_minutes`` that never reached the PC (spec T-048 §2.3). ``system`` only."""
+        """Approved requests whose command is still unacked with ``not_after < before``, no notice yet, and
+        an active PC: an ``add_minutes`` that never reached it (spec T-048 §2.3). ``system`` only."""
         ...
 
     async def mark_notice(self, request_id: uuid.UUID, cmd_id: uuid.UUID) -> bool:

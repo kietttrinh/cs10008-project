@@ -63,6 +63,8 @@ class Settings(BaseSettings):
     policy_renewal_sec: int = Field(default=3600, ge=0, le=86_400)
     # Seconds between daily-rollup rounds (F3.2, spec T-041); 0 turns the worker off.
     rollup_sec: int = Field(default=300, ge=0, le=3_600)
+    # Seconds between child-request expiry rounds (NT3, spec T-048 D3); 0 turns the worker off.
+    request_sweep_sec: int = Field(default=60, ge=0, le=3_600)
     lookup_key_file: Path
     data_key_file: Path  # AES-256-GCM of the *_enc columns (spec T-051 D4)
     # The dashboard's origin, e.g. ``https://ogk.example``: the CSRF ``Origin`` check (T-050) and the
