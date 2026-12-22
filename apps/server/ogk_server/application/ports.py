@@ -543,6 +543,35 @@ class ChainReport:
     reason: ChainBreak | None
 
 
+@dataclass(frozen=True)
+class AuditRow:
+    """One stored audit row without its hashes (what a page may show, T-047)."""
+
+    seq: int
+    ts: datetime  # timezone-aware, UTC
+    actor_id: uuid.UUID | None
+    actor_role: str
+    ip: str | None
+    action: str
+    target: str
+    old_value: dict[str, Any] | None
+    new_value: dict[str, Any] | None
+
+
+@dataclass(frozen=True)
+class AuditPage:
+    """A page of a child's audit rows, newest first.
+
+    ``has_more``: older rows exist (the next page starts below the last ``seq`` shown).
+    ``chain_intact``: every shown row hashes to its ``hash`` and links to its two neighbours in the
+    whole chain (family-wide check of the neighbours' hashes only, never their content).
+    """
+
+    rows: tuple[AuditRow, ...]
+    has_more: bool
+    chain_intact: bool
+
+
 class AuditRepo(Protocol):
     async def append(
         self,
@@ -562,6 +591,16 @@ class AuditRepo(Protocol):
 
     async def verify_chain(self, batch: int = 1000) -> ChainReport:
         """Walk the whole chain in ``seq`` order, ``batch`` rows at a time, and report the first break (T-047)."""
+        ...
+
+    async def page_for_child(
+        self, actor: Actor, child_id: uuid.UUID, before_seq: int | None = None, limit: int = 50
+    ) -> AuditPage:
+        """The rows about ``child_id`` (``child:<id>`` and its devices), newest first, ``seq < before_seq``.
+
+        ``limit`` is 1–100. Only the child's own parent, or the ``child-view`` of that child, may read
+        it: anyone else gets ``NotFound`` (04 §5.5). No admin branch (T-085 §3.10 item 2).
+        """
         ...
 
 

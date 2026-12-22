@@ -1,0 +1,186 @@
+"""SqlAuditRepo.page_for_child: a child's audit rows, keyset paging, link check (F4.4, T-047 §2.3).
+
+Owner: SV-Server · Task: T-047
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
+
+import pytest
+from ogk_server.application.ports import Actor, AuditPage, NotFound
+from ogk_server.infra.audit import SqlAuditRepo
+from ogk_server.infra.clock import FixedClock
+from ogk_server.infra.db import Database
+from ogk_server.infra.models import AuditLog
+from sqlalchemy import Executable, delete, select, update
+
+if TYPE_CHECKING:
+    from conftest import Family, Seed
+
+Tamper = Callable[[Database, Executable], Awaitable[None]]
+START = datetime(2026, 12, 22, 9, 0, 0, tzinfo=UTC)
+
+
+@pytest.fixture
+def clock() -> FixedClock:
+    return FixedClock(START)
+
+
+async def _append(
+    db: Database, clock: FixedClock, actor: Actor, target: str, action: str = "policy.quota_updated"
+) -> int:
+    ip = None if actor.role == "system" else "203.0.113.7"
+    async with db.sessions() as session, session.begin():
+        repo = SqlAuditRepo(session, clock)
+        await repo.append(actor, ip, action, target, {"m": 1}, {"m": 2})
+    clock.advance(timedelta(seconds=1))
+    async with db.sessions() as session:
+        return (await session.scalar(select(AuditLog.seq).order_by(AuditLog.seq.desc()).limit(1))) or 0
+
+
+async def _page(
+    db: Database, clock: FixedClock, actor: Actor, child_id: uuid.UUID, before_seq: int | None = None, limit: int = 50
+) -> AuditPage:
+    async with db.sessions() as session:
+        return await SqlAuditRepo(session, clock).page_for_child(actor, child_id, before_seq, limit)
+
+
+async def test_f4_4_audit_page_lists_child_and_device_rows(db: Database, clock: FixedClock, seed: Seed) -> None:
+    lan, other = await seed(), await seed()
+    revoked = await seed(device_status="revoked")
+    parent = Actor.parent(lan.parent_id)
+    s1 = await _append(db, clock, parent, f"child:{lan.child_id}")
+    s2 = await _append(db, clock, Actor.system(), f"device:{lan.device_id}", "device.clock_tamper_detected")
+    await _append(db, clock, Actor.parent(other.parent_id), f"child:{other.child_id}")  # another family
+    await _append(db, clock, Actor.system(), f"device:{other.device_id}", "device.clock_tamper_detected")
+    await _append(db, clock, Actor.system(), f"parent:{lan.parent_id}", "account.unlocked")  # not about a child
+    await _append(db, clock, Actor.system(), f"device:{revoked.device_id}", "device.revoked")
+    page = await _page(db, clock, parent, lan.child_id)
+    assert [r.seq for r in page.rows] == [s2, s1]  # newest first
+    assert (page.has_more, page.chain_intact) == (False, True)
+
+
+async def test_f4_4_audit_page_includes_the_rows_of_a_revoked_device(
+    db: Database, clock: FixedClock, seed: Seed
+) -> None:
+    fam = await seed(device_status="revoked")
+    seq = await _append(db, clock, Actor.system(), f"device:{fam.device_id}", "device.revoked")
+    page = await _page(db, clock, Actor.parent(fam.parent_id), fam.child_id)
+    assert [r.seq for r in page.rows] == [seq]
+
+
+async def test_f4_4_audit_page_not_owner_404(db: Database, clock: FixedClock, seed: Seed) -> None:
+    lan, other = await seed(), await seed()
+    await _append(db, clock, Actor.parent(lan.parent_id), f"child:{lan.child_id}")
+    for actor, child in [
+        (Actor.parent(other.parent_id), lan.child_id),  # another family's child
+        (Actor.parent(lan.parent_id), uuid.uuid4()),  # unknown id
+        (Actor.child_view(other.child_id), lan.child_id),  # another child's view
+        (Actor.system(), lan.child_id),  # the operator gets no family data
+    ]:
+        with pytest.raises(NotFound):
+            await _page(db, clock, actor, child)
+
+
+async def test_f4_4_audit_page_child_view_reads_its_own_child(db: Database, clock: FixedClock, seed: Seed) -> None:
+    fam = await seed()
+    seq = await _append(db, clock, Actor.parent(fam.parent_id), f"child:{fam.child_id}")
+    page = await _page(db, clock, Actor.child_view(fam.child_id), fam.child_id)
+    assert [r.seq for r in page.rows] == [seq]
+
+
+async def test_f4_4_audit_page_pagination(db: Database, clock: FixedClock, seed: Seed) -> None:
+    fam, other = await seed(), await seed()
+    mine: list[int] = []
+    for _ in range(5):
+        mine.append(await _append(db, clock, Actor.parent(fam.parent_id), f"child:{fam.child_id}"))
+        await _append(db, clock, Actor.parent(other.parent_id), f"child:{other.child_id}")  # interleaved
+    parent = Actor.parent(fam.parent_id)
+    first = await _page(db, clock, parent, fam.child_id, limit=2)
+    assert ([r.seq for r in first.rows], first.has_more) == (mine[:2:-1], True)
+    second = await _page(db, clock, parent, fam.child_id, before_seq=first.rows[-1].seq, limit=2)
+    assert ([r.seq for r in second.rows], second.has_more) == ([mine[2], mine[1]], True)
+    last = await _page(db, clock, parent, fam.child_id, before_seq=second.rows[-1].seq, limit=2)
+    assert ([r.seq for r in last.rows], last.has_more) == ([mine[0]], False)
+    assert first.chain_intact and second.chain_intact and last.chain_intact
+
+
+@pytest.mark.parametrize("limit", [0, 101, -1])
+async def test_f4_4_audit_page_rejects_a_bad_limit(db: Database, clock: FixedClock, seed: Seed, limit: int) -> None:
+    fam = await seed()
+    with pytest.raises(ValueError, match="limit"):
+        await _page(db, clock, Actor.parent(fam.parent_id), fam.child_id, limit=limit)
+
+
+async def test_f4_4_audit_page_keeps_old_and_new_values(db: Database, clock: FixedClock, seed: Seed) -> None:
+    fam = await seed()
+    await _append(db, clock, Actor.parent(fam.parent_id), f"child:{fam.child_id}")
+    (row,) = (await _page(db, clock, Actor.parent(fam.parent_id), fam.child_id)).rows
+    assert (row.old_value, row.new_value, row.ip, row.actor_role) == ({"m": 1}, {"m": 2}, "203.0.113.7", "parent")
+    assert row.ts == START
+
+
+async def _three(db: Database, clock: FixedClock, seed: Seed) -> tuple[Family, list[int]]:
+    """Mine, someone else's, mine: the shown rows are not next to each other in the chain."""
+    fam, other = await seed(), await seed()
+    a = await _append(db, clock, Actor.parent(fam.parent_id), f"child:{fam.child_id}")
+    b = await _append(db, clock, Actor.parent(other.parent_id), f"child:{other.child_id}")
+    c = await _append(db, clock, Actor.parent(fam.parent_id), f"child:{fam.child_id}")
+    return fam, [a, b, c]
+
+
+async def test_f4_4_audit_page_chain_valid(db: Database, clock: FixedClock, seed: Seed) -> None:
+    fam, _ = await _three(db, clock, seed)
+    assert (await _page(db, clock, Actor.parent(fam.parent_id), fam.child_id)).chain_intact
+
+
+async def test_f4_4_audit_page_chain_invalid_after_edit(
+    db: Database, clock: FixedClock, seed: Seed, tamper_audit: Tamper
+) -> None:
+    fam, (a, _, _) = await _three(db, clock, seed)
+    await tamper_audit(db, update(AuditLog).where(AuditLog.seq == a).values(ip="198.51.100.9"))
+    assert not (await _page(db, clock, Actor.parent(fam.parent_id), fam.child_id)).chain_intact
+
+
+async def test_f4_4_audit_page_chain_invalid_after_neighbour_deleted(
+    db: Database, clock: FixedClock, seed: Seed, tamper_audit: Tamper
+) -> None:
+    """The row between two shown rows belongs to another family and is deleted: both links break."""
+    fam, (_, b, _) = await _three(db, clock, seed)
+    await tamper_audit(db, delete(AuditLog).where(AuditLog.seq == b))
+    assert not (await _page(db, clock, Actor.parent(fam.parent_id), fam.child_id)).chain_intact
+
+
+async def test_f4_4_audit_page_cannot_see_a_cut_tail(
+    db: Database, clock: FixedClock, seed: Seed, tamper_audit: Tamper
+) -> None:
+    """Rows cut from the very end leave a consistent chain: only an anchor notices (spec §5)."""
+    fam, (a, b, c) = await _three(db, clock, seed)
+    await tamper_audit(db, delete(AuditLog).where(AuditLog.seq.in_([b, c])))
+    page = await _page(db, clock, Actor.parent(fam.parent_id), fam.child_id)
+    assert [r.seq for r in page.rows] == [a]
+    assert page.chain_intact
+
+
+async def test_f4_4_audit_page_chain_invalid_when_the_head_is_cut(
+    db: Database, clock: FixedClock, seed: Seed, tamper_audit: Tamper
+) -> None:
+    """The row before the shown one is deleted: the shown row's ``prev_hash`` points at nothing."""
+    fam, other = await seed(), await seed()
+    first = await _append(db, clock, Actor.parent(other.parent_id), f"child:{other.child_id}")
+    await _append(db, clock, Actor.parent(fam.parent_id), f"child:{fam.child_id}")
+    await tamper_audit(db, delete(AuditLog).where(AuditLog.seq == first))
+    assert not (await _page(db, clock, Actor.parent(fam.parent_id), fam.child_id)).chain_intact
+
+
+async def test_f4_4_audit_page_read_only(db: Database, clock: FixedClock, seed: Seed) -> None:
+    fam, _ = await _three(db, clock, seed)
+    async with db.sessions() as session:
+        before = await session.scalar(select(AuditLog.seq).order_by(AuditLog.seq.desc()).limit(1))
+    await _page(db, clock, Actor.parent(fam.parent_id), fam.child_id)
+    async with db.sessions() as session:
+        assert (await session.scalar(select(AuditLog.seq).order_by(AuditLog.seq.desc()).limit(1))) == before

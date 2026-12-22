@@ -18,13 +18,14 @@ from typing import Any
 
 from ogk_core.domain.clock import Clock
 from ogk_core.protocol.canonical import jcs
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ogk_server.application.ports import Actor, ChainBreak, ChainReport
-from ogk_server.infra.models import AUDIT_ACTOR_ROLES, AuditLog
+from ogk_server.application.ports import Actor, AuditPage, AuditRow, ChainBreak, ChainReport, NotFound
+from ogk_server.infra.models import AUDIT_ACTOR_ROLES, AuditLog, Child, Device
 
 GENESIS_HASH = b"\0" * 32
+MAX_PAGE = 100  # rows per audit page (spec T-047 D4)
 
 JsonObject = dict[str, Any]
 
@@ -134,6 +135,79 @@ class SqlAuditRepo:
             if len(rows) < batch:
                 return walk.report()
             last_seq = rows[-1].seq
+
+    async def page_for_child(
+        self, actor: Actor, child_id: uuid.UUID, before_seq: int | None = None, limit: int = 50
+    ) -> AuditPage:
+        """One page of the rows about a child, with the integrity of what is shown (F4.4, D2, D4).
+
+        ``audit_log`` has no ``child_id``: a row belongs to the child when its target is
+        ``child:<id>`` or ``device:<d>`` for a device of the child (active or revoked). Keyset
+        paging on ``seq`` (constant cost at any depth); one extra row only tells ``has_more``.
+        """
+        if not 1 <= limit <= MAX_PAGE:
+            raise ValueError(f"limit must be 1..{MAX_PAGE}")
+        targets = await self._targets_of(actor, child_id)
+        stmt = select(AuditLog).where(AuditLog.target.in_(targets)).order_by(AuditLog.seq.desc()).limit(limit + 1)
+        if before_seq is not None:
+            stmt = stmt.where(AuditLog.seq < before_seq)
+        found = list((await self._s.scalars(stmt)).all())
+        shown = found[:limit]
+        intact = await self._links_ok(shown)
+        rows = tuple(
+            AuditRow(r.seq, r.ts, r.actor_id, r.actor_role, r.ip, r.action, r.target, r.old_value, r.new_value)
+            for r in shown
+        )
+        for r in found:
+            self._s.expunge(r)
+        return AuditPage(rows, has_more=len(found) > limit, chain_intact=intact)
+
+    async def _targets_of(self, actor: Actor, child_id: uuid.UUID) -> list[str]:
+        """``child:<id>`` and ``device:<d>`` for the child's devices; ``NotFound`` unless ``actor`` may see it."""
+        if actor.role == "parent":
+            owned = select(Child.id).where(Child.id == child_id, Child.parent_id == actor.id)
+        elif actor.role == "child-view" and actor.child_id == child_id:
+            owned = select(Child.id).where(Child.id == child_id)
+        else:
+            raise NotFound  # system and any other role: no read path (T-085 §3.10 item 2)
+        if await self._s.scalar(owned) is None:
+            raise NotFound
+        devices = (await self._s.scalars(select(Device.id).where(Device.child_id == child_id))).all()
+        return [f"child:{child_id}", *(f"device:{d}" for d in devices)]
+
+    async def _links_ok(self, shown: list[AuditLog]) -> bool:
+        """Each shown row hashes to its ``hash`` and links to the rows just before and after it.
+
+        Two queries on the unique ``hash`` / ``prev_hash`` indexes read only those two columns of the
+        neighbours (never their content, which may belong to another family).
+        """
+        if not shown:
+            return True
+        if any(row_hash(r.prev_hash, row_content(r)) != r.hash for r in shown):
+            return False
+        hashes = (
+            await self._s.execute(
+                select(AuditLog.hash, AuditLog.seq).where(AuditLog.hash.in_([r.prev_hash for r in shown]))
+            )
+        ).all()
+        successors = (
+            await self._s.execute(
+                select(AuditLog.prev_hash, AuditLog.seq).where(AuditLog.prev_hash.in_([r.hash for r in shown]))
+            )
+        ).all()
+        before = {h: seq for h, seq in hashes}
+        after = {h: seq for h, seq in successors}
+        first, last = (await self._s.execute(select(func.min(AuditLog.seq), func.max(AuditLog.seq)))).one()
+        return all(self._linked(r, before, after, first, last) for r in shown)
+
+    @staticmethod
+    def _linked(row: AuditLog, before: dict[bytes, int], after: dict[bytes, int], first: int, last: int) -> bool:
+        if row.prev_hash == GENESIS_HASH:
+            behind_ok = row.seq == first  # the very first row of the log
+        else:
+            behind_ok = before.get(row.prev_hash, row.seq) < row.seq  # a row with that hash, earlier in the log
+        ahead_ok = after[row.hash] > row.seq if row.hash in after else row.seq == last
+        return behind_ok and ahead_ok
 
     async def append(
         self,
