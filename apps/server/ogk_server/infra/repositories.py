@@ -375,6 +375,13 @@ class SqlEnrollCodeRepo:
         stmt = update(EnrollCode).where(EnrollCode.code_hash == code_hash, EnrollCode.used_at.is_(None))
         return await _changed_one(self._s, stmt.values(used_at=used_at))
 
+    async def delete_unused_for_parent(self, parent_id: uuid.UUID) -> int:
+        """T-085 password reset: a code issued before the reset must not pair a PC afterwards."""
+        children = select(Child.id).where(Child.parent_id == parent_id)
+        stmt = delete(EnrollCode).where(EnrollCode.used_at.is_(None), EnrollCode.child_id.in_(children))
+        result = cast(CursorResult[Any], await self._s.execute(stmt.execution_options(synchronize_session=False)))
+        return result.rowcount
+
 
 class SqlRefreshTokenRepo:
     """Looked up by ``SHA256(token)`` only; the plain token never reaches the database."""

@@ -208,6 +208,41 @@ class ParentRecord:
 
 
 @dataclass(frozen=True)
+class NewParent:
+    """A parent row created by the signup confirm (T-085). ``*_enc`` already encrypted for ``id``."""
+
+    id: uuid.UUID
+    email_enc: str = field(repr=False)
+    email_hash: str
+    account_name_enc: str = field(repr=False)
+    pw_hash: str = field(repr=False)
+    locale: str
+
+
+class EmailTaken(Exception):
+    """``ParentRepo.add``: an account with this ``email_hash`` already exists (the UNIQUE guard)."""
+
+
+@dataclass(frozen=True)
+class SignupLinkRecord:
+    """A live signup link found by its token hash (T-085 §3.18)."""
+
+    id: uuid.UUID  # the AAD row id of email_enc
+    email_hash: str
+    email_enc: str | None = field(repr=False)
+    locale: str
+    expires_at: datetime
+
+
+@dataclass(frozen=True)
+class ResetLinkRecord:
+    """A live password reset link found by its token hash (T-085 §3.13)."""
+
+    parent_id: uuid.UUID
+    expires_at: datetime
+
+
+@dataclass(frozen=True)
 class SessionRecord:
     id_hash: str  # SHA-256 of the cookie's session id; the id itself is never stored
     parent_id: uuid.UUID
@@ -322,6 +357,69 @@ class ParentRepo(Protocol):
     async def unlock(self, parent_id: uuid.UUID, actor: Actor) -> bool:
         """Operator CLI (``system`` only, else ``NotFound``): clear the failed-login lock and nothing else."""
         ...
+
+    async def add(self, parent: NewParent) -> None:
+        """Insert a new account (T-085 signup confirm); ``EmailTaken`` if the ``email_hash`` is used."""
+        ...
+
+    async def get_email_enc(self, parent_id: uuid.UUID) -> str | None:
+        """The encrypted email of an account found by a reset token (T-085); None if it is gone."""
+        ...
+
+
+class SignupRequestRepo(Protocol):
+    """Signup links (T-085 §3.18). Found by ``email_hash`` or by ``SHA256(token)``; no actor (no account yet)."""
+
+    async def has_live(self, email_hash: str, now: datetime) -> bool: ...
+
+    async def count_for_email_since(self, email_hash: str, since: datetime) -> int: ...
+
+    async def count_since(self, since: datetime) -> int: ...
+
+    async def add(
+        self,
+        row_id: uuid.UUID,
+        email_hash: str,
+        email_enc: str,
+        locale: str,
+        token_hash: str,
+        created_at: datetime,
+        expires_at: datetime,
+    ) -> None: ...
+
+    async def find_live(self, token_hash: str, now: datetime) -> SignupLinkRecord | None: ...
+
+    async def claim(self, token_hash: str, now: datetime) -> bool:
+        """Atomic ``UPDATE … SET used_at, email_enc = NULL WHERE unused AND not expired``: True for one caller."""
+        ...
+
+    async def delete_spent_for_email(self, email_hash: str, now: datetime) -> int:
+        """Used and expired rows of one address (operator ``reset-limit``); the live one stays."""
+        ...
+
+    async def delete_created_before(self, cutoff: datetime) -> int: ...
+
+
+class PasswordResetRepo(Protocol):
+    """Password reset links (T-085 §3.13). Found by ``parent_id`` or by ``SHA256(token)``."""
+
+    async def has_live(self, parent_id: uuid.UUID, now: datetime) -> bool: ...
+
+    async def count_for_parent_since(self, parent_id: uuid.UUID, since: datetime) -> int: ...
+
+    async def count_since(self, since: datetime) -> int: ...
+
+    async def add(self, parent_id: uuid.UUID, token_hash: str, created_at: datetime, expires_at: datetime) -> None: ...
+
+    async def find_live(self, token_hash: str, now: datetime) -> ResetLinkRecord | None: ...
+
+    async def claim(self, token_hash: str, now: datetime) -> bool:
+        """Atomic ``UPDATE … SET used_at WHERE unused AND not expired``: True for exactly one caller."""
+        ...
+
+    async def delete_spent_for_parent(self, parent_id: uuid.UUID, now: datetime) -> int: ...
+
+    async def delete_created_before(self, cutoff: datetime) -> int: ...
 
 
 class SessionRepo(Protocol):
@@ -641,6 +739,10 @@ class EnrollCodeRepo(Protocol):
         """Atomic ``UPDATE … WHERE used_at IS NULL``: True for exactly one caller (single use)."""
         ...
 
+    async def delete_unused_for_parent(self, parent_id: uuid.UUID) -> int:
+        """Every unused pairing code of the parent's children (T-085 password reset)."""
+        ...
+
 
 class RefreshTokenRepo(Protocol):
     """Rows are found only by ``SHA256(token)``: the hash is the credential, so no actor is needed."""
@@ -901,6 +1003,8 @@ class UnitOfWork(Protocol):
     children: ChildRepo
     parents: ParentRepo
     sessions: SessionRepo
+    signup_requests: SignupRequestRepo
+    password_resets: PasswordResetRepo
     devices: DeviceRepo
     profiles: ProfileRepo
     removals: RemovalRepo
