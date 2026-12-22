@@ -28,6 +28,7 @@ ALLOWED_KEYS: frozenset[str] = frozenset(
         "device_id",
         "parent_id",
         "child_id",
+        "cmd_id",
         # Fixed machine codes such as "invalid_refresh" (never a pairing code: those are not logged).
         "code",
         # Policy version, HTTP or row status: numbers or one value of a fixed enumeration.
@@ -44,9 +45,12 @@ ALLOWED_KEYS: frozenset[str] = frozenset(
         "rejected",
         "child_not_bound",
         "ts_out_of_window",
-        # Which kind of rule route ran ("domain", "app", "category", "safesearch", "preset"): a fixed
-        # enumeration, never the rule itself (T-032).
+        # A fixed enumeration, never free text: which kind of rule route ran ("domain", "app", "category",
+        # "safesearch", "preset", T-032) or which urgent command was sent (T-044).
         "kind",
+        # Urgent commands (T-044): ``pushed`` is a boolean, ``closed`` a WebSocket close code.
+        "closed",
+        "pushed",
     }
 )
 

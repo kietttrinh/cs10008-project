@@ -208,6 +208,19 @@ class Outbox:
     def _delete(self, eids: Iterable[str]) -> None:
         self._db.executemany("DELETE FROM outbox WHERE eid = ?", ((eid,) for eid in eids))
 
+    def holds_all(self, eids: Iterable[UUID | str]) -> bool:
+        """True when every one of these event IDs is still queued (a purge or a receipt would have removed it).
+
+        One range query: IDs sort as text in the table, so the batch lies between its smallest and largest ID.
+
+        Owner: SV-Client · Task: T-106
+        """
+        wanted = {str(eid).lower() for eid in eids}  # the table keeps the canonical lower-case text
+        if not wanted:
+            return True
+        rows = self._db.execute("SELECT eid FROM outbox WHERE eid BETWEEN ? AND ?", (min(wanted), max(wanted)))
+        return wanted <= {row[0] for row in rows}
+
     def count(self) -> int:
         """Return the number of queued rows."""
         count: int = self._db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]

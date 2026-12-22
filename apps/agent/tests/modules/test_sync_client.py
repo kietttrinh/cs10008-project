@@ -1639,6 +1639,42 @@ async def test_t102_401_retry_resends_the_same_gzip_bytes(tmp_path: Path, outbox
     assert outbox.count() == 0
 
 
+@pytest.mark.parametrize("answer_status", [415, 401])
+async def test_t106_a_purge_during_a_request_stops_the_second_attempt(
+    tmp_path: Path, outbox: Outbox, answer_status: int
+) -> None:
+    """The plain retry (after 415) and the retry after a token refresh (after 401) send bytes held in memory.
+
+    If the parent's purge command ran while the first request was in flight, those bytes are deleted history and
+    must not leave the PC again.
+    """
+    _add_events(outbox, 1)
+    posts: list[httpx.Request] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/token/refresh"):
+            return token_response("access2")
+        if request.url.path.endswith("/heartbeat"):
+            return answer()
+        posts.append(request)
+        if len(posts) > 1:
+            return _accept_events(_sent_event_ids(request))  # the deleted rows left the PC a second time
+        outbox.clear()  # the purge command runs while this request is in flight
+        return httpx.Response(answer_status)
+
+    async with httpx.AsyncClient(
+        base_url="https://server.example.test/api/v1/", transport=httpx.MockTransport(respond)
+    ) as client:
+        await module(tmp_path, api(client), outbox).sync_once()
+    assert len(posts) == 1
+    assert outbox.count() == 0
+
+
+async def test_t106_rows_still_queued_are_sent_as_before(tmp_path: Path, outbox: Outbox) -> None:
+    """The new check must not stop an ordinary retry: no purge, so the plain retry still goes out."""
+    await _assert_gzip_fallback(tmp_path, outbox, 415)
+
+
 @pytest.mark.parametrize(
     ("headers", "error"),
     [({"Content-Encoding": "gzip"}, "response_encoding"), ({"Content-Length": "65537"}, "response_size")],

@@ -179,7 +179,7 @@ Yêu cầu: lệnh khẩn hiệu lực **≤ 5 s**. HTTP là *pull* (client hỏ
 | Polling 5 s | ≤ 5 s | 17 280 request/ngày | Lãng phí, vẫn sát ngưỡng |
 | Long-polling | ~RTT | 1 request treo, mở lại sau mỗi lệnh/timeout | Ổn, phức tạp phía proxy |
 | Server-Sent Events | ~RTT | 1 kết nối HTTP mở | Chỉ một chiều server→client; tốt nếu không cần gửi ngược |
-| **WebSocket** (chọn) | ~½ RTT | 1 kết nối TCP, ping ~6 B | Hai chiều, frame nhỏ, chuẩn RFC 6455 |
+| **WebSocket** (chọn) | ~½ RTT | 1 kết nối TCP, ping ~10 B | Hai chiều, frame nhỏ, chuẩn RFC 6455 |
 
 ### 4.2 Bắt tay nâng cấp (Upgrade) — chạy trên HTTP/1.1
 
@@ -216,7 +216,7 @@ opcode: 0x1 text · 0x2 binary · 0x8 close · 0x9 ping · 0xA pong
 ```
 
 - Lệnh `add_minutes` ~ 300 B JSON → header 4 B (len 126 + 16 bit) phía server.
-- **Ping** client→server: 2 B header + 4 B mask = **6 B** (+22 TLS +20 TCP +20 IP +18 Ethernet ≈ 86 B trên dây).
+- **Ping** client→server: 2 B header + 4 B mask + 4 B payload (id ngẫu nhiên) = **10 B** (+22 TLS +20 TCP +20 IP +18 Ethernet ≈ 90 B trên dây); pong của server 6 B (≈ 86 B). Một lệnh `add_minutes` ≈ 430 B JSON (đo được: `lock` 412 B, ≤ 0,5 KB với `actor_display` 64 ký tự).
 - Vì sao client phải *mask*? Để kẻ tấn công không chèn được byte trông như HTTP request vào proxy trung gian (tấn công cache poisoning) — một bài học về *middlebox* `[4-88]`.
 
 ### 4.4 Giữ kết nối sống: ping 25 s
@@ -224,6 +224,8 @@ opcode: 0x1 text · 0x2 binary · 0x8 close · 0x9 ping · 0xA pong
 TCP keepalive của Windows mặc định **2 giờ** → quá chậm để (a) phát hiện server chết, (b) giữ ánh xạ NAT (router gia đình có thể xóa ánh xạ TCP nhàn rỗi sau vài phút; CGNAT của nhà mạng còn ngắn hơn). Do đó dùng ping tầng ứng dụng mỗi **25 s**, timeout pong **20 s** → phát hiện đứt trong ≤ 45 s, reconnect backoff 1→30 s.
 
 Chi phí: 3 456 ping/ngày × (86 + 82 + ACK 54) B ≈ **0.75 MB/ngày**.
+
+Phía server cũng ping: mặc định Uvicorn ping mỗi **20 s**, thêm khoảng **0,95 MB/ngày** mỗi máy và làm hỏng G6. Vì vậy server chạy với `--ws-ping-interval 120 --ws-ping-timeout 20` (khoảng 0,15 MB/ngày): agent đã ping 25 s để giữ NAT, ping của server chỉ để phát hiện agent chết, trong khoảng 140 s. `--ws-max-size 16384` giới hạn frame (lệnh khoảng 0,5 KB, agent không bao giờ gửi dữ liệu).
 
 ### 4.5 Ack ở tầng ứng dụng
 
@@ -661,7 +663,7 @@ sequenceDiagram
   L->>S: TCP + TLS (ALPN http/1.1) + GET /ws/agent Upgrade
   S-->>L: 101 Switching Protocols
   loop mỗi 25 s
-    L->>S: WS ping (6 B)
+    L->>S: WS ping (10 B)
     S-->>L: WS pong
   end
   Note over S: Phụ huynh bấm "Khóa ngay"
@@ -683,45 +685,47 @@ sequenceDiagram
 | Tray: `LockWorkStation()` | 50–300 ms | 50–300 ms | Hiệu ứng của Windows |
 | **Tổng điển hình** | **≈ 0.1–0.4 s** | **≈ 0.2–0.5 s** | ≪ 5 s |
 | Trường hợp xấu: WS đang đứt | ≤ 10 s (heartbeat nhanh 10 s) | | Ghi nhận trung thực trong báo cáo; giảm xác suất bằng ping 25 s + reconnect nhanh khi đổi mạng |
+| Trường hợp xấu: WS nửa mở (ánh xạ NAT bị xóa, đổi AP Wi-Fi, máy ngủ dậy) | ≤ 45 s để ping của agent phát hiện, cộng 1–2 s reconnect; khi nối lại server gửi ngay các lệnh đang chờ | | Không đạt 5 s trong trường hợp này; `pushed: true` chỉ nghĩa là đã xếp hàng, dashboard phải dựa vào route trạng thái |
 
 **Tính thử (để vấn đáp):** gói 400 B trên Wi-Fi 100 Mbps: d_trans = 400 × 8 / 10⁸ = **32 µs**; khoảng cách 10 m: d_prop = 10 / (2×10⁸) = **0.05 µs** → trong LAN, độ trễ do **xử lý phần mềm** chiếm gần hết, không phải đường truyền.
 
 ### 10.2 Ngân sách chính sách (≤ 60 s)
 
-1. Phụ huynh lưu (`PUT /api/v1/children/{cid}/policy`: 1 RTT trên kết nối đang mở của dashboard; server ghi version + 1, ký và audit trong một transaction SQLite, khoảng 1 ms cộng thời gian commit). Sau commit server đẩy WS `refresh_policy` (nudge, T-044) → agent `GET /policy` ngay → **thường < 1 s**. *Tới khi có T-044, nudge không làm gì (`NoPolicyNudge`): mục 2 là đường duy nhất.* Các route luật của T-032 (`PUT|DELETE …/domains/{suffix}`, `…/apps/by-hash/{sha256}`, `…/apps/by-name/{exe}`, `PUT …/categories/{category}`, `PUT …/safesearch`, `POST …/preset`) đi cùng đường này: 1 RTT và một transaction (≈ 1,5 ms CPU với catalog 250 dòng, ≈ 30 ms ở mức trần, trong khóa ghi SQLite) lưu nguyên một version mới.
-2. Dự phòng khi WS đứt (và đến khi có T-044 thì luôn đứt): agent gửi heartbeat mỗi **10 s** (`SyncClient`: nhịp nhanh khi kênh lệnh đứt) → thời gian chờ trung bình ≈ 5 s, tệ nhất ≈ 10 s + 1,5 RTT + thời gian truyền. Khi WS sống mà nudge bị mất thì nhịp là 50–60 s (hoặc `next_heartbeat_sec` của server, 10–300 s), nên chờ trung bình ≈ 28 s và tệ nhất ≈ 60 s + 1,5 RTT + thời gian truyền. Thời gian truyền: policy không có danh sách (≈ 1 KB) nằm gọn trong cửa sổ khởi đầu (IW10, `[3-119]`…`[3-122]`) và chỉ thêm dưới 1 ms. Từ T-032 policy của trẻ 6–11 mang theo catalog: với 250 dòng envelope ≈ 19 KB = 13 segment ở MSS 1 460, vượt IW10, nên tải mất 2 RTT thay vì 1 (server bắt đầu lại từ IW10 sau mỗi khoảng nghỉ giữa hai nhịp, `tcp_slow_start_after_idle`), tệ nhất ≈ 10,2 s sau nhịp 10 s. Ở mức trần của server (catalog 1 000 domain + 200 ứng dụng, luật riêng 500 + 200) envelope ≈ 0,16 MB ≈ 115 segment: 4 RTT slow start cộng 0,13 s ở 10 Mb/s, 1,3 s ở 1 Mb/s hoặc 5 s ở 256 kb/s. Agent cho mỗi request tổng cộng 30 s, tính cả body (`sync_api.py`), nên dưới ≈ 40 kb/s policy như vậy không bao giờ tới (việc theo dõi cho SV-Client). Giới hạn 20 000 domain của `PolicyBody` (≈ 1,7 MB) không còn đạt được qua server.
+1. Phụ huynh lưu (`PUT /api/v1/children/{cid}/policy`: 1 RTT trên kết nối đang mở của dashboard; server ghi version + 1, ký và audit trong một transaction SQLite, khoảng 1 ms cộng thời gian commit). Sau commit server đẩy WS `refresh_policy` (nudge, T-044) → agent `GET /policy` ngay → **thường < 1 s**. Nudge là lệnh `refresh_policy` có chữ ký, không lưu DB, gộp tối đa một lệnh mỗi 15 s cho mỗi trẻ, nên ba lần lưu trong 15 s chỉ gửi hai nudge; lần thứ ba bị trễ tối đa 15 s, vẫn ≪ 60 s. Các route luật của T-032 (`PUT|DELETE …/domains/{suffix}`, `…/apps/by-hash/{sha256}`, `…/apps/by-name/{exe}`, `PUT …/categories/{category}`, `PUT …/safesearch`, `POST …/preset`) đi cùng đường này: 1 RTT và một transaction (≈ 1,5 ms CPU với catalog 250 dòng, ≈ 30 ms ở mức trần, trong khóa ghi SQLite) lưu nguyên một version mới.
+2. Dự phòng khi WS đứt: agent gửi heartbeat mỗi **10 s** (`SyncClient`: nhịp nhanh khi kênh lệnh đứt) → thời gian chờ trung bình ≈ 5 s, tệ nhất ≈ 10 s + 1,5 RTT + thời gian truyền. Khi WS sống mà nudge bị mất thì nhịp là 50–60 s (hoặc `next_heartbeat_sec` của server, 10–300 s), nên chờ trung bình ≈ 28 s và tệ nhất ≈ 60 s + 1,5 RTT + thời gian truyền. Thời gian truyền: policy không có danh sách (≈ 1 KB) nằm gọn trong cửa sổ khởi đầu (IW10, `[3-119]`…`[3-122]`) và chỉ thêm dưới 1 ms. Từ T-032 policy của trẻ 6–11 mang theo catalog: với 250 dòng envelope ≈ 19 KB = 13 segment ở MSS 1 460, vượt IW10, nên tải mất 2 RTT thay vì 1 (server bắt đầu lại từ IW10 sau mỗi khoảng nghỉ giữa hai nhịp, `tcp_slow_start_after_idle`), tệ nhất ≈ 10,2 s sau nhịp 10 s. Ở mức trần của server (catalog 1 000 domain + 200 ứng dụng, luật riêng 500 + 200) envelope ≈ 0,16 MB ≈ 115 segment: 4 RTT slow start cộng 0,13 s ở 10 Mb/s, 1,3 s ở 1 Mb/s hoặc 5 s ở 256 kb/s. Agent cho mỗi request tổng cộng 30 s, tính cả body (`sync_api.py`), nên dưới ≈ 40 kb/s policy như vậy không bao giờ tới (việc theo dõi cho SV-Client). Giới hạn 20 000 domain của `PolicyBody` (≈ 1,7 MB) không còn đạt được qua server.
 3. Nếu `GET /policy` lỗi (429, hết thời gian chờ, 5xx), agent thử lại theo backoff của riêng nó (1, 2, 4 … 50 s, có jitter; agent **không** đọc `Retry-After`); ở mỗi heartbeat agent so `latest_policy_version` với version đang áp dụng (không so với heartbeat trước), nên một lần tải hỏng sẽ được thử lại đến khi thành công. Agent đúng hiếm khi chạm giới hạn (heartbeat tối đa 1 lần/10 s, policy chỉ khi version đổi). Cho tới khi SV-Client (T-014) làm agent tôn trọng `Retry-After`, một `GET /policy` cứ lỗi sẽ được thử lại theo backoff riêng của agent (khoảng 1, 2, 4 s), nên request thứ 4 trong khoảng 8 s nhận 429; bucket đầy lại và lần thử kế tiếp thành công. Việc tải theo mức (level-triggered): dù lưu bao nhiêu lần giữa hai heartbeat, agent chỉ tải bản mới nhất, một lần.
-4. API phụ huynh cho 300 request/phút theo IP trước khi đọc body, sau đó 60/phút theo phiên (T-050). Sau cùng một NAT (gia đình, trường học, CGNAT) mọi thiết bị dùng chung bucket theo IP, và bucket này được kiểm trước, nên lưu lượng lớn từ một thiết bị khác vẫn có thể làm phụ huynh đã đăng nhập phải chờ `Retry-After` giây. `PUT` idempotent: retry sau khi mất 200 nhận 200 `changed:false`, không phải lỗi. `POST /children` và `POST /enroll-codes` thì không: dashboard không được tự thử lại hai request này. Các route luật của T-032 không có `base_version` và cũng idempotent (cùng một `PUT` hoặc `DELETE` hai lần → `changed:false`); `POST …/preset` giữ `base_version`, và retry sau khi mất 200 cũng nhận `changed:false`. Không được thử lại 422 `nt6_protected` và 409 `rule_limit_reached`.
+4. API phụ huynh cho 300 request/phút theo IP trước khi đọc body, sau đó 60/phút theo phiên (T-050). Sau cùng một NAT (gia đình, trường học, CGNAT) mọi thiết bị dùng chung bucket theo IP, và bucket này được kiểm trước, nên lưu lượng lớn từ một thiết bị khác vẫn có thể làm phụ huynh đã đăng nhập phải chờ `Retry-After` giây. `PUT` idempotent: retry sau khi mất 200 nhận 200 `changed:false`, không phải lỗi. `POST /children`, `POST /enroll-codes` và `POST /devices/{did}/commands` thì không (gửi lại `add_minutes` sẽ cộng giờ hai lần): dashboard không được tự thử lại các request này. Các route luật của T-032 không có `base_version` và cũng idempotent (cùng một `PUT` hoặc `DELETE` hai lần → `changed:false`); `POST …/preset` giữ `base_version`, và retry sau khi mất 200 cũng nhận `changed:false`. Không được thử lại 422 `nt6_protected` và 409 `rule_limit_reached`.
 
 ### 10.3 Ngân sách băng thông một ngày (máy dùng 24 h, trường hợp xấu nhất)
 
 | Hạng mục | Tính | MB/ngày |
 |---------|------|---------|
 | Heartbeat (WS sống, nhịp 50–60 s) | 1 440–1 570 × ~0.9 KB | 1.3–1.4 |
-| WS ping/pong | 3 456 × ~0.22 KB | 0.75 |
+| WS ping/pong của agent (25 s) | 3 456 × ~0.22 KB | 0.75 |
+| Ping của server (120 s) | 720 × ~0.2 KB | 0.15 |
 | Events | ~300 sự kiện × ~290 B = 90 KB thô, ≈ 11 KB gzip, cộng receipt ≈ 12 KB, nếu gửi thành vài lô lớn. Agent hiện tại gửi ở mọi vòng đồng bộ có sự kiện (≈ 150–300 request mỗi ngày × ≈ 0,9 KB header và khung + ≈ 330 B mỗi sự kiện) | < 0.1 khi gom lô; 0.24–0.37 hiện tại |
 | Policy (khi đổi) | mỗi lần tải, mỗi thiết bị và hồ sơ: ≈ 1 KB khi không có danh sách; ≈ 20 KB cho trẻ 6–11 với catalog 250 dòng (T-032); ≈ 0,16 MB ở mức trần của server; các lần lưu giữa hai nhịp gộp thành một lần tải; mỗi lần gia hạn (~4 ngày) là một lần tải đầy đủ | < 0.05 (điển hình); ≈ 0,4 (20 lần sửa rời nhau, 250 dòng) |
 | Làm mới token | 96 × ~0.93 KB (trên kết nối HTTP/2 sẵn có) | ≈ 0.09 |
 | DNS upstream | Có cũng như không có OGK (cache còn giảm bớt) | — |
-| **Tổng, WS sống** | | **≈ 2.3 MB** khi gom lô sự kiện (< 3 MB mục tiêu G6); **≈ 2.5–2.7 MB** với cách gửi mỗi vòng hiện tại |
+| **Tổng, WS sống** | | **≈ 2.4 MB** khi gom lô sự kiện (< 3 MB mục tiêu G6); **≈ 2.6–2.8 MB** với cách gửi mỗi vòng hiện tại |
 
-**WS đứt (mọi máy cho đến T-044).** Agent gửi heartbeat mỗi 10 s nên 8 640 × 0,885 KB ≈ **7,6 MB/ngày** chỉ riêng heartbeat; cộng sự kiện, policy và làm mới token (không có ping/pong WS) thì tổng ≈ **7,8 MB/ngày**. Tổng 2,3 MB của G6 vì vậy chỉ đúng khi WS sống; trước T-044 mức này bị vượt theo thiết kế và bản demo phải nói rõ. (Giới hạn heartbeat 12/phút/thiết bị, burst 6 không bị chạm: 6 nhịp mỗi phút.)
+**WS đứt.** Agent gửi heartbeat mỗi 10 s nên 8 640 × 0,885 KB ≈ **7,6 MB/ngày** chỉ riêng heartbeat; cộng sự kiện, policy và làm mới token (không có ping/pong WS) thì tổng ≈ **7,8 MB/ngày**. Tổng 2,4 MB của G6 vì vậy chỉ đúng khi WS sống; khi WS đứt kéo dài mức này bị vượt theo thiết kế và bản demo phải nói rõ. (Giới hạn heartbeat 12/phút/thiết bị, burst 6 không bị chạm: 6 nhịp mỗi phút.)
 
 Danh sách lớn làm thay đổi dòng Policy: khoảng 15 lần tải một policy ở mức trần của server (mỗi lần ≈ 0,16 MB) trong một ngày đã đẩy tổng khi WS sống vượt G6, nên việc ít lưu là quan trọng ở đó. Caddy `encode` không giúp được agent vì agent gửi `Accept-Encoding: identity`, nên cả body đi qua đường truyền (số đo của T-020: chữ ký phủ cả body nên không thể gửi phần chênh lệch nếu không đổi giao thức).
 
 Muốn giảm thêm: tăng ping lên 45 s nếu router cho phép, hoặc chỉ mở WS khi máy có người dùng.
 
-**Nhiều hồ sơ trên một máy (T-084).** Máy một hồ sơ gửi heartbeat như trên, không đổi. Khi có nhiều hồ sơ, request thêm `active_child_id` và `policy_versions`, response thêm `latest_policy_versions`; mỗi hồ sơ thêm tốn 42 B ở mỗi chiều. Đo trên các payload ví dụ ở [02 §6.1](02_ARCHITECTURE.md) (JSON nén gọn, 535 B overhead truyền tải mỗi nhịp, 1 570 nhịp và 0.94 MB lưu lượng khác mỗi ngày, 24 h trên Ethernet):
+**Nhiều hồ sơ trên một máy (T-084).** Máy một hồ sơ gửi heartbeat như trên, không đổi. Khi có nhiều hồ sơ, request thêm `active_child_id` và `policy_versions`, response thêm `latest_policy_versions`; mỗi hồ sơ thêm tốn 42 B ở mỗi chiều. Đo trên các payload ví dụ ở [02 §6.1](02_ARCHITECTURE.md) (JSON nén gọn, 535 B overhead truyền tải mỗi nhịp, 1 570 nhịp và 1.09 MB lưu lượng khác mỗi ngày (đã gồm 0.15 MB ping của server), 24 h trên Ethernet):
 
 | Số hồ sơ trên máy | Request | Response | Mỗi nhịp | MB/ngày |
 |---|---|---|---|---|
-| 1 | 239 B | 111 B | 885 B | 2.33 |
-| 2 | 399 B | 221 B | 1.16 KB | 2.75 |
-| 3 | 441 B | 263 B | 1.24 KB | 2.89 |
-| 4 | 483 B | 305 B | 1.32 KB | 3.02 (vượt G6) |
-| 8 | 651 B | 473 B | 1.66 KB | 3.54 (vượt G6) |
+| 1 | 239 B | 111 B | 885 B | 2.48 |
+| 2 | 399 B | 221 B | 1.16 KB | 2.90 |
+| 3 | 441 B | 263 B | 1.24 KB | 3.04 (vượt G6) |
+| 4 | 483 B | 305 B | 1.32 KB | 3.17 (vượt G6) |
+| 8 | 651 B | 473 B | 1.66 KB | 3.69 (vượt G6) |
 
-Đây là số liệu khi vận hành bình thường (1 570 nhịp mỗi ngày; 535 B gồm khung HTTP/2, TLS, TCP, IP, Ethernet và ACK). Ở nhịp nhanh nhất cho phép (50 s, 1 728 nhịp mỗi ngày), 3 hồ sơ cho 3.08 MB/ngày và 2 hồ sơ cho 2.94 MB/ngày. Vậy G6 đạt được với tối đa 3 hồ sơ trên mỗi máy khi vận hành bình thường (2 hồ sơ ở nhịp nhanh nhất), với điều kiện sự kiện được gom lô. Với cách gửi sự kiện mỗi vòng hiện tại thì cộng thêm 0.19–0.32 MB/ngày vào mọi dòng: 2 hồ sơ thành ≈ 2.9–3.1 MB và 3 hồ sơ ≈ 3.1–3.2 MB (vượt G6), nên G6 với 3 hồ sơ còn cần agent gom lô khi gửi (việc tiếp theo của SV-Client, T-014); muốn nâng giới hạn thì cần ping 45 s hoặc một heartbeat chỉ gửi `policy_versions` khi nó thay đổi (spec `docs/specs/T-084.md` D9).
+Đây là số liệu khi vận hành bình thường (1 570 nhịp mỗi ngày; 535 B gồm khung HTTP/2, TLS, TCP, IP, Ethernet và ACK). Ở nhịp nhanh nhất cho phép (50 s, 1 728 nhịp mỗi ngày), 2 hồ sơ cho 3.09 MB/ngày và 1 hồ sơ cho 2.62 MB/ngày. Vậy G6 đạt được với tối đa 2 hồ sơ trên mỗi máy khi vận hành bình thường (1 hồ sơ ở nhịp nhanh nhất), với điều kiện sự kiện được gom lô. Với cách gửi sự kiện mỗi vòng hiện tại thì cộng thêm 0.19–0.32 MB/ngày vào mọi dòng: 1 hồ sơ thành ≈ 2.7–2.8 MB (≈ 2.8–2.9 MB ở nhịp nhanh nhất) và 2 hồ sơ ≈ 3.1–3.2 MB (vượt G6), nên G6 với 2 hồ sơ còn cần agent gom lô khi gửi (việc tiếp theo của SV-Client, T-014); muốn nâng giới hạn thì cần ping server 300 s (`--ws-ping-interval 300`, khoảng 0.06 MB/ngày, phát hiện agent chết trong ≤ 320 s, cho 3 hồ sơ ≈ 2.95 MB), ping agent 45 s hoặc một heartbeat chỉ gửi `policy_versions` khi nó thay đổi (spec `docs/specs/T-084.md` D9).
 
 ### 10.4 Tài nguyên máy trẻ
 
@@ -756,6 +760,14 @@ Chín route của phụ huynh (`POST …/preset`; `PUT …/categories/{category}
 - **Byte/ngày:** 20 lần sửa của phụ huynh ≈ 10 KB. Mỗi thiết bị: 20 lần tải rời nhau × 20 KB ≈ 0,4 MB (250 dòng).
 - **Server:** một lần sửa ≈ 1,4 ms CPU với 250 dòng (sao chép, `PolicyBody` strict, JCS + Ed25519, so khác biệt audit), trong transaction ghi SQLite; mỗi version lưu nguyên body.
 
+### 10.7 Ngân sách báo cáo cho phụ huynh (T-041)
+
+`GET /children/{cid}/report/today` và `/report/week` là hai yêu cầu đọc của phụ huynh, thường gửi cùng lúc thành hai luồng HTTP/2 trên kết nối đang mở của dashboard `[2-49]`. Kích thước đo được (spec T-041): today ≈ 2,3 KB (10 ứng dụng, 10 trang web, 3 yêu cầu, 1 máy; tối đa ≈ 5,7 KB với 20 yêu cầu và 3 máy), week ≈ 0,35 KB; gzip còn ≈ 0,74 / 1,3 / 0,23 KB **nếu** Caddy bật `encode` (repo chưa có Caddyfile). Trên Ethernet phản hồi today ≈ 2,5 KB trong 2 đoạn TCP (hiệu suất payload ≈ 91 %); một lần xem trang (cả hai báo cáo, header yêu cầu và ACK) ≈ 3,5 KB, tức ≈ 80 KB/ngày cho một phụ huynh điển hình. Mọi body đều vừa cửa sổ khởi đầu (IW10) `[3-119]`…`[3-122]`, nên một báo cáo tốn 1 RTT cộng ≈ 10 ms xử lý ở server (vài lần đọc có chỉ mục trên `daily_rollup`, qua phiên chỉ đọc WAL không bao giờ chờ khóa ghi): ≈ 0,2 s trên 4G di động mô phỏng và ≤ 0,45 s trên 3G khi kết nối đã mở; khởi động lạnh cộng thêm DNS + TCP + TLS (3 RTT) và có thể vượt 1 s trên 3G có RTT 300 ms (HTTP/3 bớt một RTT, `[2-54]`…`[2-57]`).
+
+`Cache-Control: no-store` giữ hoạt động của con khỏi bộ nhớ đệm của điện thoại dùng chung, nên không có ETag/304 `[2-48]`: mỗi lần xem tải lại báo cáo, và dashboard không nên tự làm mới nhanh hơn một vòng tổng hợp.
+
+Worker điền `daily_rollup` không gửi gì trên mạng khi cơ sở dữ liệu là tệp SQLite cục bộ; với PostgreSQL ở máy khác, các lần đọc của nó thành lưu lượng app ↔ cơ sở dữ liệu (khoảng 100 B mỗi dòng sự kiện). Nó dùng chung khóa ghi duy nhất của SQLite với heartbeat và tải sự kiện: bản đầu đọc và gom sự kiện ngay trong transaction ghi nên làm một lần ghi khác chậm tới 1,7 s với 20 trẻ sau khi khởi động lại (đo được), vì vậy nay rollup đọc qua phiên chỉ đọc, gom trong một luồng riêng, nghỉ 20 ms giữa các trẻ, và chỉ lệnh DELETE + INSERT cuối cùng giữ khóa `[3-138]`. Luồng riêng không gánh được việc đọc: đổi các dòng thành đối tượng Python vẫn chạy trên event loop, và đọc một lần 270 nghìn dòng của một trẻ làm event loop đứng 0,69 s (đo được, review PR #121), mọi heartbeat và báo cáo đang chờ tiến trình đó đều bị chậm theo. Nay các dòng được đọc theo từng phần 1 000 dòng, nhường event loop sau mỗi phần, và lần đứng lâu nhất còn ≈ 60 ms (đo được, cùng dữ liệu). Sau khi khởi động lại, vòng đầu chờ 45 s để đợt bù 90 ngày không trùng lúc các agent hết backoff và kết nối lại, và các vòng giữ cửa sổ 90 ngày cho tới khi có một vòng xong mà không lỗi. Báo cáo cập nhật theo giờ: thời gian dùng ứng dụng chỉ xuất hiện sau khi agent gửi một khối `app_stop`, mỗi giờ một khối (T-103), nên báo cáo trễ hơn máy của con tối đa một khối (1 giờ) + lần tải lên cùng heartbeat kế tiếp (≤ 60 s) + một vòng tổng hợp (≤ 5 phút).
+
 ## 11. Bài lab Wireshark
 
 > Chỉ thực hiện trên máy của nhóm trong phòng lab. Không bắt gói trên mạng của người khác.
@@ -767,7 +779,7 @@ Chín route của phụ huynh (`POST …/preset`; `PUT …/categories/{category}
 | L3 SafeSearch | Loopback | `dns.qry.name contains "google"` | Thấy CNAME `forcesafesearch.google.com`? |
 | L4 TCP + TLS | Ethernet | `tcp.port == 443 && ip.addr == 192.168.1.10` | Đếm RTT của SYN/SYN-ACK; tìm ClientHello: SNI, ALPN, key_share |
 | L5 Giải mã TLS (chỉ lab) | Ethernet | như L4 | Đặt `SSLKEYLOGFILE` cho agent bản dev → Wireshark *(Preferences → TLS → (Pre)-Master-Secret log)* → thấy HTTP/2 HEADERS/DATA, HPACK |
-| L6 WebSocket | Ethernet | `websocket` (sau khi giải mã) | Tìm frame `101`, opcode ping 0x9/pong 0xA, bit MASK |
+| L6 WebSocket | Ethernet | `websocket` (sau khi giải mã) | Tìm frame `101`, opcode ping 0x9/pong 0xA, bit MASK. Gửi một lệnh khóa từ dashboard: tìm frame text (opcode 0x1, server → agent, không MASK, khoảng 0,45 KB) và đo thời gian từ POST đến frame (T-044). Thu hồi thiết bị bằng CLI hoặc kết nối lại để thấy frame close mang mã `4403` / `4000` |
 | L7 Keep-alive vs không | Ethernet | `tcp.flags.syn == 1` | Chạy 10 phút ở 2 chế độ, so số SYN và tổng byte (Statistics → Conversations) |
 | L8 ARP | Ethernet | `arp` | Xóa ARP cache (`arp -d *`), quan sát request broadcast/reply |
 | L9 DoH bị chặn | Ethernet | `tls.handshake.extensions_server_name contains "dns"` | Có ClientHello tới `cloudflare-dns.com` nào lọt không? |
@@ -776,6 +788,7 @@ Chín route của phụ huynh (`POST …/preset`; `PUT …/categories/{category}
 | L12 Lưu → giao (T-020, chỉ trong lab) | Loopback của server (Caddy → Uvicorn, HTTP/1.1 thuần, không cần giải mã) | `tcp.port == 8000 && http && (http.request.uri contains "/api/v1/" \|\| http.response)` | Phát hành bằng `OGK_ENV=dev uv run python tools/dev_enroll_code.py --publish --quota 3 3` và ghi lại thời điểm T0. (1) Tìm phản hồi heartbeat đầu tiên mang `latest_policy_version` mới và `GET /policy` 200 ngay sau đó: sau T0 bao lâu (trước T-044 WS đứt nên kỳ vọng trung bình ≈ 5 s và ≤ 10 s + 1,5 RTT, không phải 28 s hay 60 s), bao nhiêu phần của độ trễ là chờ heartbeat, RTT và thời gian truyền (`Content-Length` / tốc độ đường truyền)? Vì sao server không đẩy được ngay tại T0 (NAT, chưa có nudge trước T-044)? (2) So `If-None-Match` với `ETag` và 200 này với một 304 trước đó: phụ huynh đổi khoảng 10 byte, có bao nhiêu byte và đoạn TCP đi qua đường truyền, body có nằm trong IW10 không, vì sao không gửi phần chênh lệch (chữ ký phủ cả body)? (3) Phát hành 3 3, 4 4 và 5 5 trong vòng 10 s, rồi 5 5 lần nữa: agent gửi bao nhiêu `GET /policy` và nhận version nào, lần chạy thứ 4 in gì, có SYN nào giữa lúc phát hành và lúc giao không, vì sao không có 429? |
 | L13 Đăng nhập phụ huynh (T-050, chỉ trong lab) | Ethernet/Wi-Fi của trình duyệt phụ huynh; Caddy `tls internal` trên `ogk.test` (`/etc/hosts`), `OGK_PUBLIC_ORIGIN=https://ogk.test`, tài khoản demo từ `tools/dev_enroll_code.py`; mở trình duyệt với `SSLKEYLOGFILE` và nạp key log vào Wireshark | `tcp.port == 443 && (tls.handshake.type in {1 2} \|\| http2.headers.path contains "/auth/" \|\| http2.headers.set_cookie)` | (1) Kích thước frame HEADERS và DATA của POST đăng nhập và của phản hồi 200: trường header nào là literal HPACK, trường nào đã được đánh chỉ mục, HEADERS của `GET /auth/session` kế tiếp lớn bao nhiêu, hiệu suất payload là bao nhiêu (so với §10.5)? (2) Thời gian từ frame DATA của POST tới HEADERS của phản hồi (≈ Argon2) so với RTT SYN→SYN-ACK; gửi 5 mật khẩu sai: lần nào nhận 423 và `retry-after` là bao nhiêu; email không tồn tại có được trả lời nhanh hơn không (không được phép)? (3) Gửi 11 lần đăng nhập trong 60 s từ hai trình duyệt trên cùng máy: 429 mang `retry-after` bao nhiêu? Khi đang đăng nhập, dùng `curl` gửi hơn 300 request/phút không có cookie từ cùng máy: trình duyệt đã đăng nhập có bị 429 không? Giải thích bằng NAT (§10.2 mục 4). |
 | L14 Sửa luật → tải gộp (T-032, chỉ trong lab) | Loopback của server (Caddy → Uvicorn, HTTP/1.1 thuần) và Ethernet của server; chạy server với `OGK_CATEGORIES_FILE` trỏ tới một CSV 250 dòng chỉ gồm tên `*.test` / `*.example` (file 3 dòng nằm gọn trong IW10 nên không thấy hiệu ứng) | loopback: `tcp.port == 8000 && (http.request.uri matches "/api/v1/(heartbeat\|policy\|children/)" \|\| http.response)`; Ethernet: `ip.addr == <agent> && tcp.srcport == 443 && tcp.len > 0` | Ghi T0 và chạy `OGK_ENV=dev uv run python tools/dev_enroll_code.py --preset 6-11`. (1) Tìm heartbeat mang `latest_policy_version` mới và `GET /policy` 200 sau đó: `Content-Length` (ước lượng 18,8 KB), số segment server gửi trong đợt đó (ước lượng 13), số đợt gửi trong Statistics → TCP Stream Graphs → Stevens (ước lượng 2)? `sysctl net.ipv4.tcp_slow_start_after_idle` cho giá trị gì; đặt về 0 và lặp lại: có gì đổi? (2) Trong vòng 10 s chạy `--domain kidsgame.test games block`, `--domain chat.test social block`, `--domain kidsgame.test games allow`, rồi lặp lại lệnh cuối: có bao nhiêu version, agent gửi bao nhiêu `GET /policy` với `If-None-Match` và `ETag` nào, vì sao lệnh thứ 4 không tạo version và không có lần tải, có SYN nào giữa lúc sửa và lúc giao không? (3) So một trẻ tạo ở tuổi 8 (preset trong v1) với một trẻ tạo ở tuổi 16: `Content-Length` và số segment; xác nhận `accept-encoding: identity` và không có `content-encoding`; lưu body và chạy `gzip -c \| wc -c`: có vừa IW10 không? Sau đó thêm `tc qdisc add dev eth0 root tbf rate 256kbit burst 32kbit latency 400ms` và đo thời gian tải ở mức trần. |
+| L15 Báo cáo phụ huynh (T-041, chỉ trong lab) | Loopback của server (Caddy → Uvicorn, HTTP/1.1 thuần) và, để đo byte, Wi-Fi của phụ huynh với trình duyệt mở bằng `SSLKEYLOGFILE` | Loopback: `tcp.port == 8000 && http && (http.request.uri contains "/report/" \|\| http.request.uri contains "/heartbeat" \|\| http.response)`; trình duyệt: `tcp.port == 443 && (http2.headers.path contains "/report/" \|\| http2.type == 0)` | (1) Độ dài frame DATA của `/report/today` so với `Content-Length` trên loopback (≈ 2,3 KB): bao nhiêu bản ghi TLS và đoạn TCP chở nó, hiệu suất payload là bao nhiêu (so với §10.7), có header `content-encoding` không (Caddy `encode` có bật không) và body khi đó lớn bao nhiêu, phản hồi có nằm trong IW10 hay có quãng nghỉ một RTT ở giữa? (2) today và week có cùng một `tcp.stream` với stream id HTTP/2 khác nhau không? Tách thời gian từ HEADERS yêu cầu tới HEADERS phản hồi thành phần mạng (RTT SYN→SYN-ACK) và phần server (`http.time` trên loopback); kiểm tra có `cache-control: no-store` và không có `etag`, rồi bấm Back hoặc tải lại: trình duyệt có gửi lại yêu cầu không? (3) Tạo khoảng 20 trẻ với 90 ngày sự kiện (subject `*.example`) và khởi động lại server; vòng đầu bắt đầu sau ≈ 45 s. Từ giây 45 tới giây 50 gửi `POST /heartbeat` từ agent dev trong lúc tải lại báo cáo: cái nào chậm đi, chậm bao nhiêu, và có quá một phần đọc (≈ 60 ms) không? Giải thích bằng `BEGIN IMMEDIATE` so với đọc WAL, rồi lặp lại với `OGK_ROLLUP_SEC=0`. |
 
 Quy trình, script sinh traffic và script kiểm capture cho lab L1–L3, L8, L9: `docs/guides/WIRESHARK_LABS.md`.
 
@@ -804,6 +817,7 @@ if settings.dev and (path := os.getenv("SSLKEYLOGFILE")):
 | F2.1, F2.3–F2.5 Danh sách luật, preset | 7 + 4 | `PUT`/`DELETE` một luật không có `base_version` (idempotent), `POST` preset có `base_version`; mỗi thay đổi là nguyên một version mới có chữ ký, giao qua heartbeat + ETag; body lớn → slow start | `[2-26]`…`[2-30]`, `[2-48]`, `[3-119]`…`[3-122]`, `[1-47]`…`[1-49]` |
 | F5 Kênh truyền | 5/6 (TLS) | TLS 1.3, ALPN, SNI, pinning | `[2-16]`, `[2-56]`, `[1-60]`…`[1-64]` |
 | F5 Phiên | 7 | Cookie HttpOnly/Secure/SameSite | `[2-32]`…`[2-41]` |
+| F3.2 Báo cáo phụ huynh | 7 + 4 | Hai GET HTTP/2, JSON, `no-store`, IW10; tổng hợp phía server (không qua mạng) | `[2-25]`, `[2-42]`…`[2-52]`, `[3-119]`…`[3-122]`, `[1-47]`…`[1-49]` |
 | Mạng lab | 3 + 2 | DHCP, ARP, subnet, IPv6 | `[4-44]`…`[4-57]`, `[4-70]`, `[6-44]`…`[6-47]` |
 | Wi-Fi | 2 + 1 | CSMA/CA, association | `[7-59]`…`[7-74]`, `[7-100]` |
 | Quản lý | 7 | heartbeat/metrics ~ SNMP | `[5-107]`…`[5-109]` |

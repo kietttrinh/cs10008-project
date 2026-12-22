@@ -9,18 +9,20 @@ adapters live in ``infra/``. Usage, as in 05 §3.2::
         ...
         await u.commit()  # leaving the block without commit rolls everything back
 
-Owner: SV-Server · Task: T-011, T-012, T-020, T-040, T-050, T-051
+Owner: SV-Server · Task: T-011, T-012, T-020, T-040, T-041, T-044, T-050, T-051
 """
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from enum import StrEnum
 from types import TracebackType
 from typing import Any, Literal, Protocol, Self, get_args
+
+from ogk_core.protocol.messages import SignedEnvelope
 
 # No admin role (spec T-085 §3.10 item 2, T-050): the operator uses the server CLI as ``system``.
 ActorRole = Literal["parent", "child-view", "system"]
@@ -127,6 +129,45 @@ class NewPolicy:
 
 
 @dataclass(frozen=True)
+class CommandRecord:
+    """An urgent command as stored. ``actor_display_enc`` is the sender's name, still encrypted.
+
+    Owner: SV-Server · Task: T-044
+    """
+
+    id: uuid.UUID
+    device_id: uuid.UUID
+    child_id: uuid.UUID
+    kind: str
+    args: dict[str, Any]
+    created_by: uuid.UUID | None  # NULL: a system command, or a sender whose account was deleted
+    actor_display_enc: str | None
+    created_at: datetime
+    not_after: datetime
+    status: str  # "pending" | "acked" | "expired" (``expired`` is only ever computed, see GetCommandStatus)
+    result: str | None  # "done" | "rejected", set with the ack
+    code: str | None
+    acked_at: datetime | None
+
+
+@dataclass(frozen=True)
+class NewCommand:
+    """A command ready to store (``pending``). ``not_after`` is whole seconds, like ``created_at``.
+
+    Owner: SV-Server · Task: T-044
+    """
+
+    id: uuid.UUID
+    child_id: uuid.UUID
+    kind: str
+    args: dict[str, Any]
+    created_by: uuid.UUID
+    actor_display_enc: str | None
+    created_at: datetime
+    not_after: datetime
+
+
+@dataclass(frozen=True)
 class DeviceSummary:
     """What the operator may see of a device: no host name, no child, no parent (spec T-085 §3.10)."""
 
@@ -173,6 +214,54 @@ class RefreshTokenRecord:
     family_id: uuid.UUID  # every token rotated from one pairing shares it
     expires_at: datetime
     used: bool
+
+
+@dataclass(frozen=True)
+class RollupEvent:
+    """One ``usage_event`` as the rollup reads it: no ``eid``, device or policy (spec T-041 §3.2)."""
+
+    ts: datetime
+    type: str
+    subject: str
+    duration_sec: int
+
+
+@dataclass(frozen=True)
+class UsageTotal:
+    """One ``daily_rollup`` row: what the report adds up and ranks."""
+
+    day: date
+    type: str
+    subject: str
+    total_sec: int
+    count: int
+
+
+@dataclass(frozen=True)
+class RequestRecord:
+    id: uuid.UUID
+    kind: str
+    subject: str | None
+    minutes: int | None
+    reason: str | None
+    status: str
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class DeviceRow:
+    """An active device for the dashboard. ``hostname_enc`` goes through ``FieldCipher``; NULL until stored."""
+
+    id: uuid.UUID
+    hostname_enc: str | None
+    last_seen: datetime | None
+    policy_version: int | None
+    flags: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ChildProfile:
+    display_name_enc: str
 
 
 class ChildRepo(Protocol):
@@ -298,6 +387,7 @@ class EncryptedColumn(StrEnum):
     CHILD_DISPLAY_NAME = "child:display_name_enc"
     CHILD_BIRTH_YEAR = "child:birth_year_enc"
     DEVICE_HOSTNAME = "device:hostname_enc"
+    COMMAND_ACTOR_DISPLAY = "command:actor_display_enc"  # T-044: the sender's name the child sees (NT4)
 
 
 class FieldDecryptError(Exception):
@@ -347,6 +437,11 @@ class DeviceRepo(Protocol):
 
         The one lookup without an actor, because it is how the actor is established (like a login).
         """
+        ...
+
+    async def get_owned(self, device_id: uuid.UUID, actor: Actor) -> DeviceRecord:
+        """The ``active`` device of one of the parent's children; ``NotFound`` for anything else
+        (another family's device, a revoked one, any other role). No ``get`` by id without an actor."""
         ...
 
     async def add(self, child_id: uuid.UUID, fingerprint_hash: str, agent_pubkey: bytes) -> DeviceRecord:
@@ -516,6 +611,85 @@ class EventQuota(Protocol):
         ...
 
 
+class RollupRepo(Protocol):
+    """Reads ``usage_event`` and rewrites ``daily_rollup`` (T-041). ``system`` only, else ``NotFound``."""
+
+    async def children_with_events(self, since: datetime, actor: Actor) -> list[uuid.UUID]:
+        """Children with at least one event at ``since`` or later (index ``ix_usage_event_ts``)."""
+        ...
+
+    async def policy_tz(self, child_id: uuid.UUID, actor: Actor) -> str | None:
+        """``tz`` of the child's latest policy body, or ``None`` when there is no policy."""
+        ...
+
+    async def events(self, child_id: uuid.UUID, start: datetime, end: datetime, actor: Actor) -> list[RollupEvent]:
+        """The child's events with ``start <= ts < end``."""
+        ...
+
+    async def replace(
+        self,
+        child_id: uuid.UUID,
+        first: date,
+        last: date,
+        totals: Mapping[tuple[date, str, str], tuple[int, int]],
+        actor: Actor,
+    ) -> None:
+        """Delete the child's rows of ``first..last`` and insert ``totals`` (``(sec, count)``) in their place."""
+        ...
+
+
+class ReportRepo(Protocol):
+    """Read side of the dashboard report. Every method is ``NotFound`` unless ``actor`` owns ``child_id``."""
+
+    async def totals(
+        self, child_id: uuid.UUID, first: date, last: date, types: frozenset[str], actor: Actor
+    ) -> list[UsageTotal]: ...
+
+    async def pending_requests(self, child_id: uuid.UUID, limit: int, actor: Actor) -> list[RequestRecord]:
+        """``status = 'pending'``, oldest first."""
+        ...
+
+    async def devices(self, child_id: uuid.UUID, actor: Actor) -> list[DeviceRow]:
+        """The child's ``active`` devices, in a stable order."""
+        ...
+
+    async def profile(self, child_id: uuid.UUID, actor: Actor) -> ChildProfile: ...
+
+
+class CommandRepo(Protocol):
+    """Urgent commands. Every read is bound to a device the caller already authenticated or owns."""
+
+    async def add(self, device: DeviceRecord, command: NewCommand) -> None:
+        """Store a ``pending`` command. Takes a ``DeviceRecord``, which only ``devices.get_owned`` hands
+        a parent (anti-IDOR by type, as ``PolicyRepo.add``)."""
+        ...
+
+    async def pending_for_device(self, device_id: uuid.UUID, now: datetime, limit: int) -> list[CommandRecord]:
+        """``pending`` commands of the device with ``not_after > now``, oldest first, at most ``limit``."""
+        ...
+
+    async def ack(self, cmd_id: uuid.UUID, device_id: uuid.UUID, result: str, code: str, now: datetime) -> bool:
+        """One conditional ``UPDATE … WHERE id AND device_id AND status <> 'acked'``: the first answer wins.
+        An expired but not yet acked row is acked too (the truth wins over the lazy expiry).
+        True if this call changed a row; the caller must not reveal that to the agent (D4)."""
+        ...
+
+    async def get_owned(self, cmd_id: uuid.UUID, device: DeviceRecord) -> CommandRecord:
+        """The command if it belongs to ``device`` (already checked as owned); ``NotFound`` otherwise."""
+        ...
+
+
+class CommandPusher(Protocol):
+    """Hands a signed command to the WebSocket of a connected device (``infra.ws_hub``, T-044).
+
+    ``push`` only queues the frame: it never waits on the network, so a slow or dead agent cannot
+    hold up the parent's request. ``False`` means "not delivered now" (no connection, full queue):
+    the command stays ``pending`` and the next heartbeat carries it.
+    """
+
+    def push(self, device_id: uuid.UUID, envelope: SignedEnvelope) -> bool: ...
+
+
 class AuditRepo(Protocol):
     async def append(
         self,
@@ -581,7 +755,10 @@ class UnitOfWork(Protocol):
     enroll_codes: EnrollCodeRepo
     refresh_tokens: RefreshTokenRepo
     policies: PolicyRepo
+    commands: CommandRepo
     events: EventRepo
+    rollups: RollupRepo
+    reports: ReportRepo
     audit: AuditRepo
 
     async def __aenter__(self) -> Self: ...

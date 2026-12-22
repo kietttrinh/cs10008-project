@@ -42,6 +42,7 @@ from structlog.testing import capture_logs
 SK = Ed25519PrivateKey.generate()
 KID = "srv-test"
 DEVICE = "0192f0c4-7a1e-4c3b-9a55-1f2e3d4c5b6a"
+CHILD = "0192f0c4-7a1e-4c3b-9a55-0000000000c1"
 
 
 class Acks:
@@ -128,6 +129,7 @@ class Rig:
         body = {
             "cmd_id": str(uuid4()),
             "device_id": DEVICE,
+            "child_id": CHILD,  # required for lock/unlock/add_minutes (review #123)
             "kind": kind,
             "args": args or {},
             "issued_at": now.isoformat(),

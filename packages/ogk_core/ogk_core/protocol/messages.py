@@ -22,6 +22,7 @@ from pydantic import (
     StrictInt,
     field_validator,
     model_serializer,
+    model_validator,
 )
 
 from ogk_core.domain.events import UsageEvent
@@ -379,4 +380,100 @@ class TokenRefreshRequest(BaseModel):
     refresh_token: str = Field(pattern=REFRESH_PATTERN, repr=False)
 
 
-# TODO(T-044): CommandBody, CommandArgs, COMMAND_KINDS, CommandAck (spec T-012 §1: moved from T-012)
+# ---------- urgent commands (F4.2, T-044) ----------
+COMMAND_KINDS = ("lock", "unlock", "add_minutes", "refresh_policy", "purge")
+"""Kinds the server may create; the agent's registry and ``infra.models`` keep the same list (a test checks it)."""
+MAX_COMMAND_MINUTES = 240
+MAX_ACTOR_DISPLAY = 64
+"""Characters (not bytes) of ``actor_display``; the server cuts a longer session name to this (review #123)."""
+_MINUTES_REQUIRED = frozenset({"add_minutes"})
+_MINUTES_FORBIDDEN = frozenset({"lock", "refresh_policy", "purge"})
+# A parent's command is always for one child (T-084): without it a PC with several profiles cannot tell
+# whose screen to lock. Device-wide commands (`purge`) and the nudge may still leave it out.
+_CHILD_REQUIRED = frozenset({"lock", "unlock", "add_minutes"})
+# `[0-9]` instead of `\d`, which also matches digits of other scripts.
+_ISO_WITH_OFFSET = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?(Z|[+-][0-9]{2}:[0-9]{2})"
+)
+
+
+def _canonical_uuid(value: str) -> str:
+    """Accept only the 36-character form (no braces or bare hex); upper case is folded to lower case."""
+    parsed = str(uuid.UUID(value))
+    if parsed != value.lower():
+        raise ValueError("uuid_not_canonical")
+    return parsed
+
+
+def _iso_with_offset(value: object) -> datetime:
+    """Only ISO 8601 text with an offset: a bare number or a local time would be a guess."""
+    if not isinstance(value, str) or not _ISO_WITH_OFFSET.fullmatch(value):
+        raise ValueError("time_not_iso_8601_with_offset")
+    return datetime.fromisoformat(value)  # raises ValueError for month 13 or offset +99:00
+
+
+_CanonicalUuid = Annotated[str, Field(max_length=36), AfterValidator(_canonical_uuid)]
+_CommandTime = Annotated[datetime, BeforeValidator(_iso_with_offset)]
+
+
+class CommandArgs(BaseModel):
+    """The only argument a command takes: ``minutes``. The key may be absent, never ``null``."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    minutes: int | None = Field(default=None, ge=1, le=MAX_COMMAND_MINUTES)
+
+    @field_validator("minutes", mode="before")
+    @classmethod
+    def _no_explicit_null(cls, value: object) -> object:
+        if value is None:
+            raise ValueError("minutes_null")
+        return value
+
+
+class CommandBody(BaseModel):
+    """What the server signs for an urgent command (02 §6.1). ``strict``: "15" or ``true`` is not a number.
+
+    ``kind`` is any short lower-case word, not the list of known names: a well-formed but unknown
+    kind must reach the agent's ``unknown_kind`` check. ``child_id`` (the child the command is for) is
+    required for the parent's ``lock``, ``unlock`` and ``add_minutes`` (T-084; review #123, item 5) and
+    optional for the others. ``actor_display`` (the sending parent's name, NT4) is optional: the server
+    leaves it out of system commands.
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    cmd_id: _CanonicalUuid
+    device_id: _CanonicalUuid
+    child_id: _CanonicalUuid | None = None
+    kind: str = Field(pattern=r"^[a-z_]{1,32}$")
+    args: CommandArgs
+    actor_display: Annotated[str, Field(min_length=1, max_length=MAX_ACTOR_DISPLAY)] | None = None
+    issued_at: _CommandTime
+    not_after: _CommandTime
+
+    @field_validator("actor_display")
+    @classmethod
+    def _nonblank_actor(cls, display: str | None) -> str | None:
+        if display is not None and not display.strip():
+            raise ValueError("display must contain a visible name")
+        return display
+
+    @model_validator(mode="after")
+    def _args_match_kind(self) -> CommandBody:
+        if self.kind in _MINUTES_REQUIRED and self.args.minutes is None:
+            raise ValueError("minutes_required")
+        if self.kind in _MINUTES_FORBIDDEN and self.args.minutes is not None:
+            raise ValueError("minutes_not_allowed")
+        if self.kind in _CHILD_REQUIRED and self.child_id is None:
+            raise ValueError("child_id_required")
+        return self
+
+
+class CommandAck(BaseModel):
+    """``POST /commands/{cmd_id}/ack``: what the agent did. ``code`` is empty for ``done``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    result: Literal["done", "rejected"]
+    code: str = Field(pattern=r"^[a-z_]{0,32}$")
