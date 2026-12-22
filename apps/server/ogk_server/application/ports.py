@@ -9,7 +9,7 @@ adapters live in ``infra/``. Usage, as in 05 §3.2::
         ...
         await u.commit()  # leaving the block without commit rolls everything back
 
-Owner: SV-Server · Task: T-011, T-012, T-020, T-040, T-050, T-051
+Owner: SV-Server · Task: T-011, T-012, T-020, T-040, T-047, T-050, T-051
 """
 
 from __future__ import annotations
@@ -516,6 +516,33 @@ class EventQuota(Protocol):
         ...
 
 
+ChainBreak = Literal["hash_mismatch", "link_broken", "bad_genesis"]
+
+
+@dataclass(frozen=True)
+class ChainReport:
+    """Result of walking the audit hash chain (``AuditRepo.verify_chain``, F4.4).
+
+    ``rows``, ``first_seq``, ``last_seq`` and ``last_hash`` describe the intact prefix of the chain
+    (all of it when ``ok``; ``None`` when that prefix is empty). ``last_hash`` is what the operator
+    records as an anchor. When the chain is broken, ``broken_seq`` is the first row that fails and
+    ``reason`` says why: ``bad_genesis`` (the first row does not link to 32 zero bytes: rows were cut
+    from the start), ``link_broken`` (its ``prev_hash`` is not the hash of the row before it: a row
+    was deleted, or the row before was rewritten with a recomputed hash), ``hash_mismatch`` (its
+    content no longer hashes to its ``hash``: the row was edited). Holds no row content.
+
+    Owner: SV-Server · Task: T-047
+    """
+
+    ok: bool
+    rows: int
+    first_seq: int | None
+    last_seq: int | None
+    last_hash: bytes | None
+    broken_seq: int | None
+    reason: ChainBreak | None
+
+
 class AuditRepo(Protocol):
     async def append(
         self,
@@ -531,6 +558,10 @@ class AuditRepo(Protocol):
 
     async def exists_since(self, action: str, target: str, since: datetime) -> bool:
         """True if a row with this ``action`` and ``target`` was written at ``since`` or later (T-012)."""
+        ...
+
+    async def verify_chain(self, batch: int = 1000) -> ChainReport:
+        """Walk the whole chain in ``seq`` order, ``batch`` rows at a time, and report the first break (T-047)."""
         ...
 
 
