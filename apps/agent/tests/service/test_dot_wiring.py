@@ -529,6 +529,7 @@ async def test_t064_stop_closes_upstream_after_the_listeners_and_is_repeatable(
     record_listener_close(monkeypatch, events)
     guard = make_guard(tmp_path, ClosableUpstream(events))
     await guard.start()
+    assert "upstream" not in events  # a retried start closes listeners only, never the upstream
     events.clear()  # a port-0 start that had to retry closes its failed attempt; only stop() counts here
     await guard.stop()
     assert events == ["listener", "upstream"]
@@ -543,6 +544,7 @@ async def test_t064_stop_still_closes_upstream_when_a_listener_close_fails(
     record_listener_close(monkeypatch, events, fail=True)
     guard = make_guard(tmp_path, ClosableUpstream(events, fail=True))
     await guard.start()
+    assert "upstream" not in events
     events.clear()  # as above: a retried start closes its failed attempt
     with pytest.raises(RuntimeError, match="listener_close_failed"):  # the FIRST error is the one reported
         await guard.stop()

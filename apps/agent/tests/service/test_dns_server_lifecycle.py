@@ -231,7 +231,7 @@ async def test_f2_3_status_reports_closed_listener() -> None:
 def count_attempts(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     """Record one entry per bind attempt, including attempts that fail at the UDP step.
 
-    Owner: SV-Client · Task: T-104
+    Owner: SV-Client · Task: T-107
     """
     real_open = DnsServer._open
     attempts: list[int] = []
@@ -292,7 +292,7 @@ async def test_f2_3_port_zero_start_gives_up_after_bounded_attempts(monkeypatch:
     assert srv.port == 0  # a later start() asks for "any port" again
 
 
-async def test_t104_port_zero_start_steps_out_of_a_reserved_block(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_t107_port_zero_start_steps_out_of_a_reserved_block(monkeypatch: pytest.MonkeyPatch) -> None:
     """Windows hands out ephemeral numbers in sequence, so every OS-picked number can fall in one reserved block.
 
     Seen on the Windows CI runner: five OS-picked UDP numbers in a row (49833-49837) were all refused for TCP

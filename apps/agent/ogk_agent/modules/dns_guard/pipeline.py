@@ -498,7 +498,7 @@ class DnsServer:
 
     _PORT_ZERO_TRIES = 5  # numbers the OS picks for "any port" before random numbers are tried
     # Windows hands out ephemeral numbers in sequence and reserves whole blocks of them for TCP or for UDP, so every
-    # OS pick can land in one block (WinError 10013 on CI, T-104). Random numbers from a wide range below the
+    # OS pick can land in one block (WinError 10013 on CI, T-107). Random numbers from a wide range below the
     # ephemeral range step out of any such block. Only "any port" (tests) uses this; the service asks for 53.
     _RANDOM_PORT_TRIES = 50
     _RANDOM_PORT_RANGE = (20_000, 48_000)
@@ -538,7 +538,7 @@ class DnsServer:
         `_PORT_ZERO_TRIES` OS picks are tried, then `_RANDOM_PORT_TRIES` random numbers. A specific port is never
         replaced: the caller gets it or an error.
 
-        Owner: SV-Client · Tasks: T-005, T-104
+        Owner: SV-Client · Tasks: T-005, T-107
         """
         if self.udp is not None or self.tcp is not None:
             raise RuntimeError("DnsServer is already started")
@@ -563,7 +563,7 @@ class DnsServer:
     def _any_port_candidates(cls) -> list[int]:
         """Port numbers to try for "any port": 0 (the OS picks) a few times, then random numbers.
 
-        Owner: SV-Client · Task: T-104
+        Owner: SV-Client · Task: T-107
         """
         low, high = cls._RANDOM_PORT_RANGE
         return [0] * cls._PORT_ZERO_TRIES + [low + secrets.randbelow(high - low) for _ in range(cls._RANDOM_PORT_TRIES)]

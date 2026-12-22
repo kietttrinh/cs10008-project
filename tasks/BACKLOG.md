@@ -41,7 +41,7 @@
 | T-035 | F2.2,NT4 | 4 | UI | Cửa sổ lý do chặn (tray) + trang quản lý danh sách app/miền (dashboard) | T-016, T-032 |
 | T-040 | F3.1 | 5 | Server | `POST /events:batch` idempotent, gzip, ghi đè device/child theo token | T-012 |
 | T-102 | F3.1,F4.6,NT2 | 7 | Client | Handle event receipts and upload errors, cap requests per heartbeat round, and send gzip batches with plain JSON fallback (spec `docs/specs/T-102.md`) | T-014 |
-| T-104 | F2.3 | 7 | Client | Sửa lỗi CI Windows chập chờn: `DnsServer` với cổng 0 thử vài cổng do hệ điều hành chọn rồi chuyển sang cổng ngẫu nhiên, để thoát khối cổng bị Windows dành riêng (WinError 10013) (spec `docs/specs/T-104.md`) | T-005 |
+| T-107 | F2.3 | 7 | Client | Sửa lỗi CI Windows chập chờn: `DnsServer` với cổng 0 thử vài cổng do hệ điều hành chọn rồi chuyển sang cổng ngẫu nhiên, để thoát khối cổng bị Windows dành riêng (WinError 10013) (spec `docs/specs/T-107.md`) | T-005 |
 | T-041 | F3.2 | 5 | Server | Rollup worker + use case báo cáo ngày/tuần, top 10 → view model | T-040 |
 | T-042 | F3.3,NT5 | 5 | UI | Tray "Hôm nay em đã dùng gì" (từ `TodayReport`) | T-016 |
 | T-043 | F3.2 | 5 | UI | Dashboard: biểu đồ Chart.js, top 10, số lần chặn, danh sách yêu cầu | T-041 |
