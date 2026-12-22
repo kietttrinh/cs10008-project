@@ -1,4 +1,4 @@
-<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 7cdb5a8abf80cb21c398be5d6f1a004defe33677a305eef25402affdac8f808b — update this file whenever the source changes -->
+<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 5cffe1813c4127b016cc9355d17079622f60d52973be9aa2645776cedf854574 — update this file whenever the source changes -->
 # 03 — Analysing the project from a Computer Networks perspective
 
 > This is the **main grading focus** ("systems and network programming techniques"). Each OGK feature is dissected along the layered model, with real byte counts and references to the lecture slides of **Kurose & Ross, *Computer Networking: A Top-Down Approach*, v9.0** in the form `[Ch-slide]`, e.g. `[2-76]` = Chapter 2, slide 76.
@@ -432,6 +432,25 @@ domain_query  subject=vnexpress.net  ts=09:00  duration_sec=1260  (= number of m
 `duration_sec` here is an *estimate of active time* (the number of 1-minute intervals with queries) — its meaning is stated in `PRIVACY.md`. This reduces thousands of events per day to a few dozen.
 
 **On a PC shared by several children (T-084).** DNS runs at layer 7 over loopback, so the proxy sees a question, not the Windows user, and `Dnscache` (svchost) caches answers for the whole machine. OGK therefore applies the **active console profile's** rules to new queries (an immutable snapshot swapped, with the proxy cache cleared and the Windows resolver cache flushed, at every profile or rule change) and records `domain_query` only while a mapped child is active, the session is unlocked, the tray gate is open and input was seen in the last 300 s; reverse lookups, `SRV`/`TXT`, `*.arpa`, `*.local`, single-label names, NT6 names and already blocked names are not recorded. While the parent's account (or an unresolved identity) is on the console, queries are forwarded unfiltered and unrecorded. Limits we state openly: without a kernel callout driver a `domain_query` is an **approximation** (a service or a program left running by another user can be attributed to the active child); a flush does not clear a browser's own cache or an open HTTP/2 or QUIC connection; machine-wide firewall and browser DoH settings still apply to the parent's account. Per-process attribution (ETW, `GetExtendedUdpTable`) and per-user DNS (WFP `ALE_USER_ID`, NRPT) were evaluated and rejected: spec `docs/specs/T-084.md` D2.
+
+### 5.9 `app_stop` and the bucket rule (producer contract, T-103)
+
+Both `app_stop` (foreground time per program, produced today) and `domain_query` (§5.8, Stage 2, planned and not shipped yet) use **buckets**: `ts` is the start of a window `[start, end)` in UTC that ends at the next full UTC hour **or** at the next local midnight of the policy time zone, whichever comes first. Once the server side (T-040, T-041) is integrated, the server puts a whole row on the local day of its `ts` (`local_day(ts, tz)`), so a row must never span two days: in Asia/Kathmandu (UTC+5:45) local midnight is 18:15 UTC, which cuts a UTC hour in two.
+
+```
+app_stop  subject=minecraft.exe  ts=02:00Z (09:00 local)  duration_sec=2400
+```
+
+| Rule | Why |
+|---|---|
+| `duration_sec` = whole seconds the meter counted for that program in the bucket; the fraction is carried to the next bucket | The report adds rows up; losing a second per row would drift |
+| A tick that crosses a bucket end is split at the end; if there is no previous tick baseline or the gap between ticks is shorter than the counted delta by more than 50 ms, the whole tick goes to the bucket of `now`; if the clock went back, open buckets and carried fractions are discarded | A row must not claim time that did not happen, nor carry a `ts` in the future (once T-040 is integrated, the server rejects `ts` more than 10 minutes ahead) |
+| Before the first server time, the PC can still count local time but does not record `app_stop` | The first sync may set the clock back |
+| At most 30 rows per flushed bucket for the same child, policy and time zone (up to 29 distinct labels including `unknown`, plus at most one `other` row; a policy change, suspend or restart can emit additional rows with the same `ts`) | A fake tray cannot flood the outbox |
+| One transaction writes all rows of a flush | Stopping the service must finish inside the supervisor's 3 s |
+| Traffic: ≈ 250 B per row, typically 3 to 10 rows an hour; two-stage estimate ≤ 5 520 rows in the worst day | Inside the 20 000 events per device per day limit once T-040 is integrated |
+
+Once the server side (T-040, T-041) is integrated, the report on the parent's dashboard lags by the bucket window plus sync and rollup timing, and offline periods can delay delivery further; the child's tray shows only today's local count and never reads server events. A policy time-zone change flushes the open buckets; rows already uploaded keep their `ts` and once T-041 is integrated the server reads old rows in the latest zone, so a bucket captured in the old zone can straddle a boundary of the new one (accepted).
 
 ## 6. Channel security — TLS 1.3 and certificate pinning
 

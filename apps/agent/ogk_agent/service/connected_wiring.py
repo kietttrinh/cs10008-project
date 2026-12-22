@@ -151,6 +151,7 @@ def build_connected_modules(
     outbox = Outbox(ctx.data_dir / "outbox.sqlite3", clock=ctx.clock.monotonic, open_immediately=False)
     resources = ConnectedResources(bus, ctx, platform=platform, outbox=outbox)
     recorder = EventRecorder(bus, ctx, outbox, device_id=device_id, child_id=child_id)
+    meter.set_usage_sink(recorder.record_usage)  # closed hourly buckets become `app_stop` rows (T-103)
     early: list[Module] = [resources, recorder]
     if not config.server_url or not keys:
         return early, []

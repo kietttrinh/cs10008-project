@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import sqlite3
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -35,6 +36,8 @@ from ogk_core.domain.clock import TrustedTime
 from ogk_core.domain.domain_matcher import SuffixTrie
 from ogk_core.domain.policy import AppRule, DomainRule, safe_default_policy
 from ogk_core.domain.policy import Verdict as RuleVerdict
+from ogk_core.domain.usage_buckets import BucketContext, ClosedBucket
+from structlog.testing import capture_logs
 
 DEVICE, CHILD = UUID(int=1), UUID(int=2)
 APP = AppBlocked("Game.exe", "games", "app_blocked", "Parent")
@@ -336,3 +339,74 @@ async def test_f4_6_recorder_reports_recovered_outbox(tmp_path: Path) -> None:
         assert await run.recorder.health() == HealthReport(ok=True, code="outbox_corrupt_recovered")
     finally:
         run.outbox.close()
+
+
+# --- T-103: app_stop rows from closed usage buckets -------------------------------------------------------------
+
+
+def _closed(
+    subject: str = "minecraft.exe",
+    seconds: int = 2400,
+    *,
+    child: str | None = None,
+    policy: str | None = None,
+    start: datetime = START,
+) -> ClosedBucket:
+    context = BucketContext(child or str(CHILD), policy or str(UUID(int=50)), "Asia/Ho_Chi_Minh")
+    return ClosedBucket(context, subject, start, seconds)
+
+
+async def test_f3_1_app_stop_recorded_with_bucket_start_and_frozen_ids(runtime: Runtime) -> None:
+    await runtime.recorder.start()
+    runtime.recorder.record_usage([_closed(), _closed("chrome.exe", 900, policy="local-policy")])
+    first, second = runtime.outbox.batch()
+    assert (first.type, first.subject, first.duration_sec, first.ts) == ("app_stop", "minecraft.exe", 2400, START)
+    assert first.device_id == DEVICE and first.child_id == CHILD and first.policy_id == UUID(int=50)
+    assert second.policy_id == uuid5(NAMESPACE_URL, "ogk:policy:local-policy")  # same mapping as PolicyActivated
+    assert first.eid.version == 7 and first.eid != second.eid
+
+
+async def test_nt2_app_stop_subject_is_sanitised_again_by_the_recorder(runtime: Runtime) -> None:
+    await runtime.recorder.start()
+    runtime.recorder.record_usage(
+        [_closed(r"c:\users\child\secret.exe"), _closed("Private Document - Window Title"), _closed("Café!!.exe")]
+    )
+    runtime.recorder.record_usage([_closed("unknown"), _closed("other"), _closed("Chrome.EXE")])
+    assert [row.subject for row in runtime.outbox.batch()] == [
+        "unknown",
+        "unknown",
+        "caf.exe",
+        "unknown",
+        "other",
+        "chrome.exe",
+    ]
+
+
+async def test_f3_1_no_bound_child_writes_nothing(runtime: Runtime) -> None:
+    await runtime.recorder.start()
+    runtime.recorder.record_usage([_closed(child="not-a-uuid")])
+    assert runtime.outbox.count() == 0
+
+
+async def test_f1_3_usage_write_failure_is_logged_by_code_and_swallowed(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await runtime.recorder.start()
+
+    def broken(_events: object) -> None:
+        raise sqlite3.OperationalError("disk full: secret-subject")
+
+    monkeypatch.setattr(runtime.outbox, "add_many", broken)
+    with capture_logs() as logs:
+        runtime.recorder.record_usage([_closed("secret-subject.exe")])  # must not raise
+    assert [entry["event"] for entry in logs] == ["outbox_write_failed"]
+    assert "secret-subject" not in repr(logs)
+
+
+async def test_f3_1_usage_rows_are_one_transaction(runtime: Runtime, monkeypatch: pytest.MonkeyPatch) -> None:
+    await runtime.recorder.start()
+    calls: list[int] = []
+    original = runtime.outbox.add_many
+    monkeypatch.setattr(runtime.outbox, "add_many", lambda events: (calls.append(len(list(events))), original(events)))
+    runtime.recorder.record_usage([_closed(f"p{i}.exe", 10 + i) for i in range(30)])
+    assert calls == [30] and runtime.outbox.count() == 30
