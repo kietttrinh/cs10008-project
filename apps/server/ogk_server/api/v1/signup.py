@@ -21,7 +21,7 @@ from fastapi.responses import JSONResponse
 from ogk_core.i18n.translator import negotiate
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
-from ogk_server.api.limits import limited_before_the_body, rate_limit
+from ogk_server.api.limits import limited_before_the_body, rate_limit, refuse_when_busy
 from ogk_server.api.v1.auth import NO_STORE, PASSWORD_MAX, email_shape
 from ogk_server.application.emails import EMAIL_MAX_BYTES
 from ogk_server.application.signup import ConfirmSignup, RequestSignup
@@ -38,8 +38,11 @@ NAME_MAX = 64  # the display-name rule then allows 32 after NFC (§3.6)
 Guard = Callable[[Request], Awaitable[None]]
 
 
-def anonymous_form_guard(purpose: str, limiter: str, enabled: str) -> Guard:
-    """Switch → per-IP bucket → ``Origin`` and pre-session token; stores the token's age for the traps."""
+def anonymous_form_guard(purpose: str, limiter: str, enabled: str, *, hashes: bool = False) -> Guard:
+    """Switch → per-IP bucket → ``Origin`` and pre-session token → (``hashes``) the Argon2 queue (D6).
+
+    Stores the token's age for the traps.
+    """
 
     async def guard(request: Request) -> None:
         state = request.app.state
@@ -51,6 +54,8 @@ def anonymous_form_guard(purpose: str, limiter: str, enabled: str) -> Guard:
         age = presession.verify(purpose, request.cookies.get(PRE_COOKIE), request.headers.get("x-csrf-token"))
         if not same_origin or age is None:
             raise CsrfFailed
+        if hashes:
+            refuse_when_busy(request)
         request.state.form_age = age
 
     return guard
@@ -63,7 +68,7 @@ request_router = APIRouter(
 )
 confirm_router = APIRouter(
     route_class=limited_before_the_body(
-        anonymous_form_guard(SIGNUP_CONFIRM, "signup_confirm_limiter", "registration_open")
+        anonymous_form_guard(SIGNUP_CONFIRM, "signup_confirm_limiter", "registration_open", hashes=True)
     )
 )
 

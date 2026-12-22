@@ -35,7 +35,9 @@ request_router = APIRouter(
     route_class=limited_before_the_body(anonymous_form_guard(RESET_REQUEST, "reset_request_limiter", "mail_enabled"))
 )
 confirm_router = APIRouter(
-    route_class=limited_before_the_body(anonymous_form_guard(RESET_CONFIRM, "reset_confirm_limiter", "mail_enabled"))
+    route_class=limited_before_the_body(
+        anonymous_form_guard(RESET_CONFIRM, "reset_confirm_limiter", "mail_enabled", hashes=True)
+    )
 )
 
 

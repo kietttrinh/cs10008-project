@@ -20,7 +20,12 @@ from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
-from ogk_server.api.limits import limited_before_the_body, login_rate_limit, parent_ip_rate_limit
+from ogk_server.api.limits import (
+    limited_before_the_body,
+    login_rate_limit,
+    parent_ip_rate_limit,
+    refuse_when_busy,
+)
 from ogk_server.application.emails import EMAIL_MAX_BYTES, is_valid_email, normalise_email
 from ogk_server.application.login import Logout, PasswordLogin, SessionContext
 from ogk_server.application.ports import FieldCipher, UnitOfWork, parent_display_name
@@ -50,6 +55,7 @@ async def login_guard(request: Request) -> None:
     age = presession.verify(LOGIN, request.cookies.get(PRE_COOKIE), request.headers.get("x-csrf-token"))
     if not same_origin or age is None:
         raise CsrfFailed
+    refuse_when_busy(request)
 
 
 login_router = APIRouter(route_class=limited_before_the_body(login_guard))

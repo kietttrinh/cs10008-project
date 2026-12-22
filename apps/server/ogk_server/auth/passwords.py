@@ -9,7 +9,10 @@ holding the SQLite write lock.
 ``verify`` and ``verify_dummy`` cost the same, so a login for an email with no usable account
 takes as long as a wrong password (no timing oracle, spec T-050 §2).
 
-Owner: SV-Server · Task: T-050
+``busy()`` is True once 16 calls wait for the limiter (spec T-085 D6): login and the two confirms
+then answer 503 ``server_busy`` instead of queueing without bound (T-050 sec-review L1).
+
+Owner: SV-Server · Task: T-050, T-085
 """
 
 from __future__ import annotations
@@ -27,6 +30,7 @@ MEMORY_COST_KIB = 65_536
 PARALLELISM = 1
 
 ARGON2_LIMITER = anyio.CapacityLimiter(2)  # shared by every flow that hashes or verifies a password
+BUSY_WAITING = 16  # ≈ 16 × 150 ms / 2 ≈ 1.2 s of queue: past that, answer 503 (spec T-085 D6)
 
 
 class PasswordService:
@@ -39,6 +43,10 @@ class PasswordService:
         self._ph = hasher or PasswordHasher(time_cost=TIME_COST, memory_cost=MEMORY_COST_KIB, parallelism=PARALLELISM)
         self._limiter = limiter or ARGON2_LIMITER
         self._dummy_hash: str | None = None  # built on first use: startup stays fast
+
+    def busy(self) -> bool:
+        """True when ``BUSY_WAITING`` calls or more already wait for the limiter."""
+        return self._limiter.statistics().tasks_waiting >= BUSY_WAITING
 
     async def hash(self, password: str) -> str:
         return await anyio.to_thread.run_sync(self._ph.hash, password, limiter=self._limiter)

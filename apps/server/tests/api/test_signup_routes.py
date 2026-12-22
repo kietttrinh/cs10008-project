@@ -21,7 +21,7 @@ from jinja2 import ChoiceLoader, DictLoader
 from ogk_server.api.problems import PROBLEM_JSON
 from ogk_server.application.ports import EncryptedColumn
 from ogk_server.auth.passwords import PasswordService
-from ogk_server.auth.presession import LOGIN, SIGNUP_CONFIRM, SIGNUP_REQUEST
+from ogk_server.auth.presession import LOGIN, RESET_CONFIRM, SIGNUP_CONFIRM, SIGNUP_REQUEST
 from ogk_server.infra.mail import FakeMailSender
 from ogk_server.infra.models import AuditLog, Parent, ParentSession, SignupRequest
 from ogk_server.web import routes as web_routes
@@ -381,3 +381,32 @@ async def test_f5_login_page_shows_the_signup_and_reset_flags(
     monkeypatch.setattr(web_routes.templates, "TemplateResponse", spy)
     assert (await call("GET", "/login", peer=PARENT_IP)).status_code == 200
     assert (seen[0].registration_open, seen[0].password_reset_available) == (shown, shown)
+
+
+# --- D6: a full Argon2 queue -------------------------------------------------------------------
+
+
+async def test_f5_busy_hasher_makes_login_and_both_confirms_503(
+    call: Call, app: FastAPI, clock: FixedClock, mailer: FakeMailSender, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Spec T-085 D6: ``server_busy`` with ``Retry-After: 5`` before any hashing; the mail forms still work."""
+    monkeypatch.setattr(app.state.passwords, "busy", lambda: True)
+    cases = [
+        ("/api/v1/auth/login", LOGIN, {"email": EMAIL, "password": GOOD_PW}),
+        ("/api/v1/auth/register/confirm", SIGNUP_CONFIRM, {"token": "x", "password": GOOD_PW, "account_name": "Lan"}),
+        ("/api/v1/auth/password-reset/confirm", RESET_CONFIRM, {"token": "x", "new_password": GOOD_PW}),
+    ]
+    for path, purpose, body in cases:
+        response = await call("POST", path, json=body, headers=_form(app, clock, purpose), peer=PARENT_IP)
+        _assert_problem(response, 503, "server_busy")
+        assert response.headers["retry-after"] == "5"
+    assert (await _register(call, app, clock, {"email": EMAIL})).status_code == 202  # no hashing there
+
+
+async def test_f5_busy_check_comes_after_csrf(
+    call: Call, app: FastAPI, clock: FixedClock, mailer: FakeMailSender, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(app.state.passwords, "busy", lambda: True)
+    body = {"token": "x", "password": GOOD_PW, "account_name": "Lan"}
+    response = await call("POST", "/api/v1/auth/register/confirm", json=body, peer=PARENT_IP)
+    _assert_problem(response, 403, "csrf_failed")

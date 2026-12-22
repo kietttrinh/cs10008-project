@@ -58,6 +58,10 @@ class RateLimited(Exception):
         self.retry_after = retry_after
 
 
+class ServerBusy(Exception):
+    """Too many password hashes already wait (spec T-085 D6): 503, try again in 5 seconds."""
+
+
 def problem(status: int, code: str, headers: dict[str, str] | None = None, **extra: Any) -> JSONResponse:
     """An error is never worth caching: ``no-store`` keeps a shared phone or a proxy from replaying it."""
     body = {"type": "about:blank", "title": HTTPStatus(status).phrase, "status": status, "code": code, **extra}
@@ -152,6 +156,10 @@ async def _consent_outdated(_request: Request, _exc: Exception) -> JSONResponse:
 
 async def _signup_link_invalid(_request: Request, _exc: Exception) -> JSONResponse:
     return problem(400, "signup_link_invalid")  # unknown, used, expired, malformed or taken: one code
+
+
+async def _server_busy(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(503, "server_busy", headers={"Retry-After": "5"})
 
 
 async def _reset_link_invalid(_request: Request, _exc: Exception) -> JSONResponse:
@@ -265,6 +273,7 @@ def install_problem_handlers(app: FastAPI) -> None:
     app.add_exception_handler(RuleRejected, _rule_rejected)
     app.add_exception_handler(RuleLimitReached, _rule_limit)
     app.add_exception_handler(RateLimited, _rate_limited)
+    app.add_exception_handler(ServerBusy, _server_busy)
     app.add_exception_handler(RequestValidationError, _validation)
     app.add_exception_handler(StarletteHTTPException, _http_error)
     app.add_exception_handler(Exception, _unexpected)

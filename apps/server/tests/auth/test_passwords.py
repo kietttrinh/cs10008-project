@@ -1,6 +1,6 @@
 """PasswordService: Argon2id parameters, verify + rehash, dummy verify, the shared limiter.
 
-Owner: SV-Server · Task: T-050
+Owner: SV-Server · Task: T-050, T-085
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ import time
 import anyio
 import pytest
 from argon2 import PasswordHasher
-from ogk_server.auth.passwords import ARGON2_LIMITER, PasswordService
+from ogk_server.auth.passwords import ARGON2_LIMITER, BUSY_WAITING, PasswordService
 
 CHEAP = PasswordHasher(time_cost=1, memory_cost=8, parallelism=1)  # fast for tests
 
@@ -122,3 +122,28 @@ async def test_at_most_two_hashes_run_at_once() -> None:
 def test_the_limiter_is_shared_and_sized_two() -> None:
     assert ARGON2_LIMITER.total_tokens == 2
     assert isinstance(ARGON2_LIMITER, anyio.CapacityLimiter)
+
+
+async def test_f5_busy_once_16_calls_wait_for_the_limiter() -> None:
+    """Spec T-085 D6: login and both confirms answer 503 instead of queueing without bound."""
+    assert BUSY_WAITING == 16
+    gate = threading.Event()
+
+    class Blocking(PasswordHasher):
+        def hash(self, password: str | bytes, *, salt: bytes | None = None) -> str:
+            gate.wait(5)
+            return "h"
+
+    service = PasswordService(Blocking(time_cost=1, memory_cost=8, parallelism=1), anyio.CapacityLimiter(1))
+    assert service.busy() is False
+    running = [asyncio.create_task(service.hash("x"))]  # holds the only token
+    for _ in range(BUSY_WAITING - 1):
+        running.append(asyncio.create_task(service.hash("x")))
+    await asyncio.sleep(0.05)
+    assert service.busy() is False  # 15 waiting
+    running.append(asyncio.create_task(service.hash("x")))
+    await asyncio.sleep(0.05)
+    assert service.busy() is True  # 16 waiting
+    gate.set()
+    await asyncio.gather(*running)
+    assert service.busy() is False
