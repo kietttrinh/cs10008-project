@@ -11,7 +11,7 @@ after an HTTP 401 and a close would leave it without a channel. A revoked device
 The server only sends. Any data frame from the agent closes the connection (``1008``); pings and
 pongs are answered by the protocol layer. Never logged: the token, a header, a command body.
 
-Owner: SV-Server · Task: T-044
+Owner: SV-Server · Task: T-044, T-094
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ from fastapi.security.utils import get_authorization_scheme_param
 
 from ogk_server.application.heartbeat import MAX_PENDING
 from ogk_server.application.ports import DeviceRecord
+from ogk_server.application.removals import RemovalDelivery
 from ogk_server.auth.deps import active_device
 from ogk_server.auth.device_tokens import InvalidAccessToken
 from ogk_server.infra.uow import SqlUnitOfWork
@@ -86,14 +87,19 @@ async def _replay_pending(websocket: WebSocket, conn: AgentConnection) -> None:
     A command sent while the PC was between connections, or into a half-open socket, would otherwise wait
     for the next 55 s heartbeat. Registered first, read second: a command pushed in between is held by the
     connection, then sent once and in ``issued_at`` order with the replayed ones (review #123). Best effort.
+    Unexpired ``deprovision`` commands go first and count against ``MAX_PENDING`` (T-094); this read-only
+    transaction never mints one, the next heartbeat does.
     """
     state = websocket.app.state
     frames: list[str] = []
     try:
+        now = state.clock.wall()
         reader = SqlUnitOfWork(state.db.read_sessions, state.clock, read_only=True)
         async with reader as uow:
-            pending = await uow.commands.pending_for_device(conn.device_id, state.clock.wall(), MAX_PENDING)
-        frames = [state.command_signer.sign(record).model_dump_json() for record in pending]
+            removals = (await RemovalDelivery(state.command_signer).for_replay(uow, conn.device_id, now))[:MAX_PENDING]
+            pending = await uow.commands.pending_for_device(conn.device_id, now, MAX_PENDING - len(removals))
+        envelopes = [*removals, *(state.command_signer.sign(record) for record in pending)]
+        frames = [envelope.model_dump_json() for envelope in envelopes]
     except Exception:  # the heartbeat still carries them
         log.warning("agent_socket_replay_failed", device_id=str(conn.device_id))
     finally:
