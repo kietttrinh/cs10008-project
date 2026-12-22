@@ -58,15 +58,17 @@ Slide `[1-72]`…`[1-76]` minh họa đóng gói như búp bê Matryoshka: messa
 | Tầng | Thành phần | Byte | Ghi chú |
 |------|-----------|------|---------|
 | Ứng dụng | JSON body heartbeat | ~250 | xem payload ở [02 §6.1](02_ARCHITECTURE.md) |
-| Ứng dụng | HTTP/2 HEADERS frame (9 B header + HPACK) | ~9 + 25 | Từ request thứ 2, HPACK dùng **bảng động** → `:method POST`, `:path /api/v1/heartbeat`, `authorization` chỉ còn vài byte chỉ mục |
+| Ứng dụng | HTTP/2 HEADERS frame (9 B header + HPACK) | ~9 + 316 | Từ request thứ 2, HPACK dùng **bảng động** → `:method POST`, `:path /api/v1/heartbeat` và các trường khác chỉ còn ≈ 11 B chỉ mục. **Riêng `authorization` thì không:** thư viện `h2` bên dưới `httpx` gửi nó ở dạng *never-indexed*, nên nguyên token bearer (≈ 367 ký tự, ≈ 301 B sau mã Huffman) lặp lại ở mọi request (đo với `h2` 4.4.1, xem bên dưới) |
 | Ứng dụng | HTTP/2 DATA frame header | 9 | |
 | Bảo mật | TLS 1.3 record: header 5 + content-type 1 + AEAD tag 16 | 22 | AES-128-GCM / ChaCha20-Poly1305 |
 | Giao vận | TCP header | 20 | Thêm 12 B nếu bật timestamps (Linux mặc định bật, Windows mặc định tắt) |
 | Mạng | IPv4 header | 20 | Protocol = 6 (TCP), TTL = 128 (Windows) |
 | Liên kết | Ethernet II: 14 header + 4 FCS | 18 | Wi-Fi: ~24–30 MAC + 8 LLC/SNAP + 16 CCMP + 4 FCS ≈ 54 |
-| **Tổng** | | **≈ 375 (Ethernet) / ≈ 410 (Wi-Fi)** | Hiệu suất "payload hữu ích" ≈ 250/375 ≈ **67%** |
+| **Tổng** | | **≈ 665 (Ethernet) / ≈ 700 (Wi-Fi)** | Hiệu suất "payload hữu ích" ≈ 250/665 ≈ **38%** |
 
 (Máy một hồ sơ. Trên máy dùng chung cho nhiều trẻ, thân heartbeat tăng thêm 42 B cho mỗi hồ sơ ở mỗi chiều, xem §10.3.)
+
+**Vì sao token không bao giờ được nén.** Nếu một bí mật dùng chung ngữ cảnh nén với dữ liệu mà kẻ tấn công tác động được, kích thước header sau khi nén sẽ làm lộ bí mật đó qua từng lần đoán (tấn công CRIME vào nén TLS, và cùng ý tưởng đó với HPACK). Vì vậy HTTP/2 cho phép bên gửi đánh dấu một trường là *never-indexed* (RFC 7541 §6.2.3), và `h2` mặc định làm vậy với `authorization` và `proxy-authorization`. Cái giá là ≈ 290 B cho mỗi request có xác thực (heartbeat, events, `GET /policy`); làm mới token không gửi token bearer nên không bị ảnh hưởng. Số đo: ba heartbeat trên cùng một kết nối cho khối HPACK 393, 316 và 316 B; nếu token được đưa vào bảng chỉ mục thì sẽ là 392, 11 và 11 B. Dù sao access token cũng đổi mỗi 15 phút, nên đưa vào bảng chỉ mục cũng chỉ tiết kiệm được giữa hai lần làm mới. Lab L11 kiểm con số 316 B trên bản bắt gói.
 
 **So sánh với HTTP/1.1 không keep-alive** (cách làm ngây thơ với `requests.post()` mỗi phút):
 
@@ -74,9 +76,9 @@ Slide `[1-72]`…`[1-76]` minh họa đóng gói như búp bê Matryoshka: messa
 |--|--------------------------|--------------------------------|
 | Bắt tay | 0 RTT (đã có kết nối) | TCP 3-way handshake **1 RTT** `[3-104]` + TLS 1.3 **1 RTT** `[2-56]` |
 | Byte bắt tay | 0 | SYN/SYN-ACK/ACK ~ 3 × 66 B + ClientHello ~ 300 B + ServerHello+Certificate+Verify+Finished ~ 1.5–4 KB + đóng FIN ×4 |
-| Header HTTP | ~25 B (HPACK) | ~250–400 B text lặp lại mỗi lần |
-| Mỗi heartbeat | ≈ 0.9 KB (req + resp + ACK) | ≈ 4–6 KB |
-| Một ngày (1 440 lần) | **≈ 1.3 MB** | ≈ 6–9 MB |
+| Header HTTP | ~316 B (HPACK: ≈ 11 B chỉ mục + token never-indexed) | ~600–700 B text lặp lại mỗi lần (riêng token đã 374 B) |
+| Mỗi heartbeat | ≈ 1.2 KB (req + resp + ACK) | ≈ 4.3–6.3 KB |
+| Một ngày (1 440 lần) | **≈ 1.7 MB** | ≈ 6–9 MB |
 | CPU | Chỉ mã hóa đối xứng | Thêm ECDHE + kiểm chữ ký chứng chỉ mỗi phút |
 | TIME_WAIT ở server | Không | 1 440 socket/ngày/agent ở trạng thái TIME_WAIT `[3-106]` |
 
@@ -700,32 +702,32 @@ sequenceDiagram
 
 | Hạng mục | Tính | MB/ngày |
 |---------|------|---------|
-| Heartbeat (WS sống, nhịp 50–60 s) | 1 440–1 570 × ~0.9 KB | 1.3–1.4 |
+| Heartbeat (WS sống, nhịp 50–60 s) | 1 440–1 570 × ~1.18 KB (trong đó ≈ 0,29 KB là token never-indexed, §2) | 1.7–1.85 |
 | WS ping/pong của agent (25 s) | 3 456 × ~0.22 KB | 0.75 |
 | Ping của server (120 s) | 720 × ~0.2 KB | 0.15 |
-| Events | ~300 sự kiện × ~290 B = 90 KB thô, ≈ 11 KB gzip, cộng receipt ≈ 12 KB, nếu gửi thành vài lô lớn. Agent hiện tại gửi ở mọi vòng đồng bộ có sự kiện (≈ 150–300 request mỗi ngày × ≈ 0,9 KB header và khung + ≈ 330 B mỗi sự kiện) | < 0.1 khi gom lô; 0.24–0.37 hiện tại |
+| Events | ~300 sự kiện × ~290 B = 90 KB thô, ≈ 11 KB gzip, cộng receipt ≈ 12 KB, nếu gửi thành vài lô lớn. Agent hiện tại gửi ở mọi vòng đồng bộ có sự kiện (≈ 150–300 request mỗi ngày × ≈ 1,2 KB header và khung + ≈ 330 B mỗi sự kiện) | < 0.1 khi gom lô; 0.28–0.46 hiện tại |
 | Policy (khi đổi) | mỗi lần tải, mỗi thiết bị và hồ sơ: ≈ 1 KB khi không có danh sách; ≈ 20 KB cho trẻ 6–11 với catalog 250 dòng (T-032); ≈ 0,16 MB ở mức trần của server; các lần lưu giữa hai nhịp gộp thành một lần tải; mỗi lần gia hạn (~4 ngày) là một lần tải đầy đủ | < 0.05 (điển hình); ≈ 0,4 (20 lần sửa rời nhau, 250 dòng) |
 | Làm mới token | 96 × ~0.93 KB (trên kết nối HTTP/2 sẵn có) | ≈ 0.09 |
 | DNS upstream | Có cũng như không có OGK (cache còn giảm bớt) | — |
-| **Tổng, WS sống** | | **≈ 2.4 MB** khi gom lô sự kiện (< 3 MB mục tiêu G6); **≈ 2.6–2.8 MB** với cách gửi mỗi vòng hiện tại |
+| **Tổng, WS sống** | | **≈ 2.85 MB** khi gom lô sự kiện (< 3 MB mục tiêu G6, còn rất ít dư); **≈ 3.1–3.3 MB** với cách gửi mỗi vòng hiện tại (vượt G6) |
 
-**WS đứt.** Agent gửi heartbeat mỗi 10 s nên 8 640 × 0,885 KB ≈ **7,6 MB/ngày** chỉ riêng heartbeat; cộng sự kiện, policy và làm mới token (không có ping/pong WS) thì tổng ≈ **7,8 MB/ngày**. Tổng 2,4 MB của G6 vì vậy chỉ đúng khi WS sống; khi WS đứt kéo dài mức này bị vượt theo thiết kế và bản demo phải nói rõ. (Giới hạn heartbeat 12/phút/thiết bị, burst 6 không bị chạm: 6 nhịp mỗi phút.)
+**WS đứt.** Agent gửi heartbeat mỗi 10 s nên 8 640 × 1,18 KB ≈ **10,2 MB/ngày** chỉ riêng heartbeat; cộng sự kiện, policy và làm mới token (không có ping/pong WS) thì tổng ≈ **10,4 MB/ngày**. Tổng 2,85 MB của G6 vì vậy chỉ đúng khi WS sống; khi WS đứt kéo dài mức này bị vượt theo thiết kế và bản demo phải nói rõ. (Giới hạn heartbeat 12/phút/thiết bị, burst 6 không bị chạm: 6 nhịp mỗi phút.)
 
 Danh sách lớn làm thay đổi dòng Policy: khoảng 15 lần tải một policy ở mức trần của server (mỗi lần ≈ 0,16 MB) trong một ngày đã đẩy tổng khi WS sống vượt G6, nên việc ít lưu là quan trọng ở đó. Caddy `encode` không giúp được agent vì agent gửi `Accept-Encoding: identity`, nên cả body đi qua đường truyền (số đo của T-020: chữ ký phủ cả body nên không thể gửi phần chênh lệch nếu không đổi giao thức).
 
-Muốn giảm thêm: tăng ping lên 45 s nếu router cho phép, hoặc chỉ mở WS khi máy có người dùng.
+Muốn giảm thêm: rút ngắn access token (mọi request có xác thực đều mang nguyên token: claims có `iss` và `iat` mà agent không cần, cộng hai UUID 36 ký tự), gửi heartbeat thành một khung WebSocket khi WS đang sống (không còn header HTTP), tăng ping lên 45 s nếu router cho phép, hoặc chỉ mở WS khi máy có người dùng.
 
-**Nhiều hồ sơ trên một máy (T-084).** Máy một hồ sơ gửi heartbeat như trên, không đổi. Khi có nhiều hồ sơ, request thêm `active_child_id` và `policy_versions`, response thêm `latest_policy_versions`; mỗi hồ sơ thêm tốn 42 B ở mỗi chiều. Đo trên các payload ví dụ ở [02 §6.1](02_ARCHITECTURE.md) (JSON nén gọn, 535 B overhead truyền tải mỗi nhịp, 1 570 nhịp và 1.09 MB lưu lượng khác mỗi ngày (đã gồm 0.15 MB ping của server), 24 h trên Ethernet):
+**Nhiều hồ sơ trên một máy (T-084).** Máy một hồ sơ gửi heartbeat như trên, không đổi. Khi có nhiều hồ sơ, request thêm `active_child_id` và `policy_versions`, response thêm `latest_policy_versions`; mỗi hồ sơ thêm tốn 42 B ở mỗi chiều. Đo trên các payload ví dụ ở [02 §6.1](02_ARCHITECTURE.md) (JSON nén gọn, 826 B overhead truyền tải mỗi nhịp, đã gồm token never-indexed ở §2, 1 570 nhịp và 1.09 MB lưu lượng khác mỗi ngày (đã gồm 0.15 MB ping của server), 24 h trên Ethernet):
 
 | Số hồ sơ trên máy | Request | Response | Mỗi nhịp | MB/ngày |
 |---|---|---|---|---|
-| 1 | 239 B | 111 B | 885 B | 2.48 |
-| 2 | 399 B | 221 B | 1.16 KB | 2.90 |
-| 3 | 441 B | 263 B | 1.24 KB | 3.04 (vượt G6) |
-| 4 | 483 B | 305 B | 1.32 KB | 3.17 (vượt G6) |
-| 8 | 651 B | 473 B | 1.66 KB | 3.69 (vượt G6) |
+| 1 | 239 B | 111 B | 1.18 KB | 2.94 |
+| 2 | 399 B | 221 B | 1.45 KB | 3.36 (vượt G6) |
+| 3 | 441 B | 263 B | 1.53 KB | 3.49 (vượt G6) |
+| 4 | 483 B | 305 B | 1.61 KB | 3.62 (vượt G6) |
+| 8 | 651 B | 473 B | 1.95 KB | 4.15 (vượt G6) |
 
-Đây là số liệu khi vận hành bình thường (1 570 nhịp mỗi ngày; 535 B gồm khung HTTP/2, TLS, TCP, IP, Ethernet và ACK). Ở nhịp nhanh nhất cho phép (50 s, 1 728 nhịp mỗi ngày), 2 hồ sơ cho 3.09 MB/ngày và 1 hồ sơ cho 2.62 MB/ngày. Vậy G6 đạt được với tối đa 2 hồ sơ trên mỗi máy khi vận hành bình thường (1 hồ sơ ở nhịp nhanh nhất), với điều kiện sự kiện được gom lô. Với cách gửi sự kiện mỗi vòng hiện tại thì cộng thêm 0.19–0.32 MB/ngày vào mọi dòng: 1 hồ sơ thành ≈ 2.7–2.8 MB (≈ 2.8–2.9 MB ở nhịp nhanh nhất) và 2 hồ sơ ≈ 3.1–3.2 MB (vượt G6), nên G6 với 2 hồ sơ còn cần agent gom lô khi gửi (việc tiếp theo của SV-Client, T-014); muốn nâng giới hạn thì cần ping server 300 s (`--ws-ping-interval 300`, khoảng 0.06 MB/ngày, phát hiện agent chết trong ≤ 320 s, cho 3 hồ sơ ≈ 2.95 MB), ping agent 45 s hoặc một heartbeat chỉ gửi `policy_versions` khi nó thay đổi (spec `docs/specs/T-084.md` D9).
+Đây là số liệu khi vận hành bình thường (1 570 nhịp mỗi ngày; 826 B gồm khung HTTP/2 kể cả token, TLS, TCP, IP, Ethernet và ACK). Ở nhịp nhanh nhất cho phép (50 s, 1 728 nhịp mỗi ngày), 1 hồ sơ cho 3.12 MB/ngày và 2 hồ sơ cho 3.59 MB/ngày. Vậy G6 chỉ đạt được với máy 1 hồ sơ khi vận hành bình thường (2.94 MB, còn rất ít dư), và chỉ khi sự kiện được gom lô; G6 không đạt ở nhịp nhanh nhất hoặc khi có từ 2 hồ sơ. Với cách gửi sự kiện mỗi vòng hiện tại thì cộng thêm 0.23–0.41 MB/ngày vào mọi dòng: 1 hồ sơ thành ≈ 3.2–3.35 MB (vượt G6). Muốn về lại dưới G6 cần agent gom lô khi gửi (việc tiếp theo của SV-Client, T-014) và ít nhất một trong các cách: rút ngắn access token, gửi heartbeat qua WS khi WS sống, ping server 300 s (`--ws-ping-interval 300`, khoảng 0.06 MB/ngày thay vì 0.15, phát hiện agent chết trong ≤ 320 s), ping agent 45 s, hoặc một heartbeat chỉ gửi `policy_versions` khi nó thay đổi (spec `docs/specs/T-084.md` D9).
 
 ### 10.4 Tài nguyên máy trẻ
 

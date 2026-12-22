@@ -1,4 +1,4 @@
-<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 400ef9dfbbbb5baab2e2d0ead83c5cd7770a8b6f7bdffd4be45a50f0c32f3211 — update this file whenever the source changes -->
+<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 510a9b404fc2020fbf67d9958717b3a2e3d26f8c54d0bfb670cbbfca77085a18 — update this file whenever the source changes -->
 # 03 — Analysing the project from a Computer Networks perspective
 
 > This is the **main grading focus** ("systems and network programming techniques"). Each OGK feature is dissected along the layered model, with real byte counts and references to the lecture slides of **Kurose & Ross, *Computer Networking: A Top-Down Approach*, v9.0** in the form `[Ch-slide]`, e.g. `[2-76]` = Chapter 2, slide 76.
@@ -59,15 +59,17 @@ Slides `[1-72]`…`[1-76]` illustrate encapsulation like Matryoshka dolls: messa
 | Layer | Component | Bytes | Notes |
 |------|-----------|------|---------|
 | Application | Heartbeat JSON body | ~250 | see the payload in [02 §6.1](02_ARCHITECTURE.md) |
-| Application | HTTP/2 HEADERS frame (9 B header + HPACK) | ~9 + 25 | From the 2nd request on, HPACK uses the **dynamic table** → `:method POST`, `:path /api/v1/heartbeat`, `authorization` shrink to a few index bytes |
+| Application | HTTP/2 HEADERS frame (9 B header + HPACK) | ~9 + 316 | From the 2nd request on, HPACK uses the **dynamic table** → `:method POST`, `:path /api/v1/heartbeat` and the other fields shrink to ≈ 11 B of index bytes. **`authorization` never does:** the `h2` library under `httpx` sends it as a *never-indexed* literal, so the whole bearer token (≈ 367 characters, ≈ 301 B after Huffman coding) is repeated in every request (measured with `h2` 4.4.1, see below) |
 | Application | HTTP/2 DATA frame header | 9 | |
 | Security | TLS 1.3 record: header 5 + content-type 1 + AEAD tag 16 | 22 | AES-128-GCM / ChaCha20-Poly1305 |
 | Transport | TCP header | 20 | Plus 12 B if timestamps are enabled (on by default on Linux, off by default on Windows) |
 | Network | IPv4 header | 20 | Protocol = 6 (TCP), TTL = 128 (Windows) |
 | Link | Ethernet II: 14 header + 4 FCS | 18 | Wi-Fi: ~24–30 MAC + 8 LLC/SNAP + 16 CCMP + 4 FCS ≈ 54 |
-| **Total** | | **≈ 375 (Ethernet) / ≈ 410 (Wi-Fi)** | "Useful payload" efficiency ≈ 250/375 ≈ **67%** |
+| **Total** | | **≈ 665 (Ethernet) / ≈ 700 (Wi-Fi)** | "Useful payload" efficiency ≈ 250/665 ≈ **38%** |
 
 (Single-profile PC. On a PC shared by several children the heartbeat body grows by 42 B per profile in each direction, see §10.3.)
+
+**Why the token is never compressed.** If a secret shared a compression context with data an attacker can influence, the size of the compressed headers would leak the secret one guess at a time (the CRIME attack on TLS compression, and the same idea against HPACK). HTTP/2 therefore lets a sender mark a field *never-indexed* (RFC 7541 §6.2.3), and `h2` does so by default for `authorization` and `proxy-authorization`. The cost is ≈ 290 B per authorized request (heartbeat, events, `GET /policy`); the token refresh sends no bearer token and is not affected. Measured: three heartbeats on one connection give HPACK blocks of 393, 316 and 316 B; with the token indexed they would be 392, 11 and 11 B. The access token changes every 15 minutes anyway, so indexing would save the bytes only between two renewals. Lab L11 checks the 316 B in a capture.
 
 **Comparison with HTTP/1.1 without keep-alive** (the naive approach with `requests.post()` every minute):
 
@@ -75,9 +77,9 @@ Slides `[1-72]`…`[1-76]` illustrate encapsulation like Matryoshka dolls: messa
 |--|--------------------------|--------------------------------|
 | Handshake | 0 RTT (connection already exists) | TCP 3-way handshake **1 RTT** `[3-104]` + TLS 1.3 **1 RTT** `[2-56]` |
 | Handshake bytes | 0 | SYN/SYN-ACK/ACK ~ 3 × 66 B + ClientHello ~ 300 B + ServerHello+Certificate+Verify+Finished ~ 1.5–4 KB + closing FIN ×4 |
-| HTTP headers | ~25 B (HPACK) | ~250–400 B of text repeated every time |
-| Per heartbeat | ≈ 0.9 KB (req + resp + ACK) | ≈ 4–6 KB |
-| One day (1 440 times) | **≈ 1.3 MB** | ≈ 6–9 MB |
+| HTTP headers | ~316 B (HPACK: ≈ 11 B of indexes + the never-indexed token) | ~600–700 B of text repeated every time (the token alone is 374 B) |
+| Per heartbeat | ≈ 1.2 KB (req + resp + ACK) | ≈ 4.3–6.3 KB |
+| One day (1 440 times) | **≈ 1.7 MB** | ≈ 6–9 MB |
 | CPU | Symmetric encryption only | Plus ECDHE + certificate signature verification every minute |
 | TIME_WAIT on the server | None | 1 440 sockets/day/agent in TIME_WAIT `[3-106]` |
 
@@ -701,32 +703,32 @@ Nodal delay = processing + queuing + transmission + propagation `[1-47]`…`[1-4
 
 | Item | Calculation | MB/day |
 |---------|------|---------|
-| Heartbeat (WS up, 50–60 s beat) | 1 440–1 570 × ~0.9 KB | 1.3–1.4 |
+| Heartbeat (WS up, 50–60 s beat) | 1 440–1 570 × ~1.18 KB (≈ 0.29 KB of it is the never-indexed token, §2) | 1.7–1.85 |
 | Agent WS ping/pong (25 s) | 3 456 × ~0.22 KB | 0.75 |
 | Server ping (120 s) | 720 × ~0.2 KB | 0.15 |
-| Events | ~300 events × ~290 B = 90 KB plain, ≈ 11 KB gzip, plus a receipt of ≈ 12 KB, if they go up in a few large batches. Today's agent flushes on every sync round that has events (≈ 150–300 requests a day × ≈ 0.9 KB of headers and framing + ≈ 330 B per event) | < 0.1 batched; 0.24–0.37 today |
+| Events | ~300 events × ~290 B = 90 KB plain, ≈ 11 KB gzip, plus a receipt of ≈ 12 KB, if they go up in a few large batches. Today's agent flushes on every sync round that has events (≈ 150–300 requests a day × ≈ 1.2 KB of headers and framing + ≈ 330 B per event) | < 0.1 batched; 0.28–0.46 today |
 | Policy (when changed) | per download, per device and profile: ≈ 1 KB without lists; ≈ 20 KB for a 6–11 child with a 250-row catalog (T-032); ≈ 0.16 MB at the server's caps; saves between two beats coalesce into one download; a renewal (~every 4 days) is a full download | < 0.05 (typical); ≈ 0.4 (20 separate edits, 250 rows) |
 | Token refresh | 96 × ~0.93 KB (on the existing HTTP/2 connection) | ≈ 0.09 |
 | Upstream DNS | Same with or without OGK (the cache even reduces it) | — |
-| **Total, WS up** | | **≈ 2.4 MB** with batched events (< 3 MB, goal G6); **≈ 2.6–2.8 MB** with today's per-round flushes |
+| **Total, WS up** | | **≈ 2.85 MB** with batched events (< 3 MB, goal G6, with little margin); **≈ 3.1–3.3 MB** with today's per-round flushes (above G6) |
 
-**WS down.** The agent beats every 10 s, so 8 640 × 0.885 KB ≈ **7.6 MB/day** of heartbeats; with events, policy and token refresh (no WS ping/pong) the total is ≈ **7.8 MB/day**. The G6 total of 2.4 MB therefore holds only with the WS up; with the WS down for long it is exceeded by design, and the demo must say so. (The heartbeat limit, 12/min/device with burst 6, is not reached: 6 beats a minute.)
+**WS down.** The agent beats every 10 s, so 8 640 × 1.18 KB ≈ **10.2 MB/day** of heartbeats; with events, policy and token refresh (no WS ping/pong) the total is ≈ **10.4 MB/day**. The G6 total of 2.85 MB therefore holds only with the WS up; with the WS down for long it is exceeded by design, and the demo must say so. (The heartbeat limit, 12/min/device with burst 6, is not reached: 6 beats a minute.)
 
 Large lists change the Policy row: about 15 downloads of a policy at the server's caps (≈ 0.16 MB each) in one day already push the WS-up total past G6, so few saves matter there. Caddy's `encode` does not help the agent, which sends `Accept-Encoding: identity`, so the whole body crosses the wire (T-020 measurement: a signature covers the whole body, so a delta is not possible without a protocol change).
 
-To reduce further: raise the ping to 45 s if the router allows it, or open the WS only while someone is using the PC.
+To reduce further: a shorter access token (every authorized request carries it in full: its claims hold `iss` and `iat`, which the agent does not need, plus two 36-character UUIDs), the heartbeat sent as one WebSocket frame while the WS is up (no HTTP headers at all), the ping raised to 45 s if the router allows it, or the WS opened only while someone is using the PC.
 
-**Several profiles on one PC (T-084).** A PC with one profile sends the heartbeat above unchanged. With several profiles the request adds `active_child_id` and `policy_versions` and the response adds `latest_policy_versions`; each extra profile costs 42 B in each direction. Measured on the example payloads of [02 §6.1](02_ARCHITECTURE.md) (compact JSON, 535 B of transport overhead per beat, 1 570 beats and 1.09 MB of other traffic a day (including the 0.15 MB server ping), 24 h on Ethernet):
+**Several profiles on one PC (T-084).** A PC with one profile sends the heartbeat above unchanged. With several profiles the request adds `active_child_id` and `policy_versions` and the response adds `latest_policy_versions`; each extra profile costs 42 B in each direction. Measured on the example payloads of [02 §6.1](02_ARCHITECTURE.md) (compact JSON, 826 B of transport overhead per beat including the never-indexed token of §2, 1 570 beats and 1.09 MB of other traffic a day (including the 0.15 MB server ping), 24 h on Ethernet):
 
 | Profiles on the PC | Request | Response | Per beat | MB/day |
 |---|---|---|---|---|
-| 1 | 239 B | 111 B | 885 B | 2.48 |
-| 2 | 399 B | 221 B | 1.16 KB | 2.90 |
-| 3 | 441 B | 263 B | 1.24 KB | 3.04 (above G6) |
-| 4 | 483 B | 305 B | 1.32 KB | 3.17 (above G6) |
-| 8 | 651 B | 473 B | 1.66 KB | 3.69 (above G6) |
+| 1 | 239 B | 111 B | 1.18 KB | 2.94 |
+| 2 | 399 B | 221 B | 1.45 KB | 3.36 (above G6) |
+| 3 | 441 B | 263 B | 1.53 KB | 3.49 (above G6) |
+| 4 | 483 B | 305 B | 1.61 KB | 3.62 (above G6) |
+| 8 | 651 B | 473 B | 1.95 KB | 4.15 (above G6) |
 
-These are normal-operation figures (1 570 beats a day; the 535 B covers HTTP/2, TLS, TCP, IP, Ethernet framing and the ACK). At the fastest allowed beat (50 s, 1 728 a day) 2 profiles give 3.09 MB/day and 1 profile 2.62 MB/day. So G6 holds up to 2 profiles per PC in normal operation (1 at the fastest beat), as long as events go up in batches. With today's per-round event flushes add 0.19–0.32 MB/day to every row: 1 profile then gives ≈ 2.7–2.8 MB (≈ 2.8–2.9 MB at the fastest beat) and 2 profiles ≈ 3.1–3.2 MB (above G6), so G6 with 2 profiles also needs the agent to batch its flushes (SV-Client follow-up, T-014); a larger limit needs a 300 s server ping (`--ws-ping-interval 300`, about 0.06 MB/day, a dead agent found within ≤ 320 s, 3 profiles ≈ 2.95 MB), the 45 s agent ping or a heartbeat that sends `policy_versions` only when it changed (spec `docs/specs/T-084.md` D9).
+These are normal-operation figures (1 570 beats a day; the 826 B covers HTTP/2 including the token, TLS, TCP, IP, Ethernet framing and the ACK). At the fastest allowed beat (50 s, 1 728 a day) 1 profile gives 3.12 MB/day and 2 profiles 3.59 MB/day. So G6 holds only for a PC with 1 profile in normal operation (2.94 MB, little margin), and only if events go up in batches; it does not hold at the fastest beat or with 2 profiles or more. With today's per-round event flushes add 0.23–0.41 MB/day to every row: 1 profile then gives ≈ 3.2–3.35 MB (above G6). Getting back under G6 needs the agent to batch its flushes (SV-Client follow-up, T-014) and at least one of: a shorter access token, the heartbeat over the WS while it is up, a 300 s server ping (`--ws-ping-interval 300`, about 0.06 MB/day instead of 0.15, a dead agent found within ≤ 320 s), the 45 s agent ping, or a heartbeat that sends `policy_versions` only when it changed (spec `docs/specs/T-084.md` D9).
 
 ### 10.4 Child PC resources
 
