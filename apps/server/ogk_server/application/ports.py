@@ -78,6 +78,20 @@ class ChildRecord:
 
 
 @dataclass(frozen=True)
+class ChildNames:
+    """The encrypted display names an audit page shows: the child's and its owner's (T-047 D5).
+
+    ``*_enc`` go through ``FieldCipher`` with ``EncryptedColumn.CHILD_DISPLAY_NAME`` /
+    ``PARENT_ACCOUNT_NAME`` and the row id (``child_id`` / ``parent_id``).
+    """
+
+    child_id: uuid.UUID
+    child_name_enc: str
+    parent_id: uuid.UUID
+    parent_name_enc: str
+
+
+@dataclass(frozen=True)
 class DeviceRecord:
     id: uuid.UUID
     child_id: uuid.UUID
@@ -178,6 +192,10 @@ class RefreshTokenRecord:
 class ChildRepo(Protocol):
     async def get_owned(self, child_id: uuid.UUID, actor: Actor) -> ChildRecord:
         """The child if ``actor`` may see it; ``NotFound`` otherwise. There is no ``get`` without an actor."""
+        ...
+
+    async def names_of(self, child_id: uuid.UUID, actor: Actor) -> ChildNames:
+        """The child's and its owner's encrypted names if ``actor`` may see the child; ``NotFound`` otherwise."""
         ...
 
     async def add(
