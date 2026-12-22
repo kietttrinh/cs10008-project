@@ -17,7 +17,7 @@ from collections.abc import Mapping, Sequence
 from datetime import date, datetime
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, Select, and_, delete, func, insert, select, update
+from sqlalchemy import CursorResult, Select, and_, delete, exists, func, insert, select, update
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.engine import Dialect
 from sqlalchemy.exc import IntegrityError
@@ -885,6 +885,10 @@ class SqlRequestRepo:
                 Command.status == "pending",
                 Command.not_after < before,
                 Command.device_id.in_(select(Device.id).where(Device.status == "active")),
+                # the PC still serves the child (T-094): an unbound child is never rescanned (review #142)
+                exists().where(
+                    DeviceProfile.device_id == Command.device_id, DeviceProfile.child_id == ChildRequest.child_id
+                ),
             )
             .order_by(ChildRequest.decided_at, ChildRequest.eid)
             .limit(limit)

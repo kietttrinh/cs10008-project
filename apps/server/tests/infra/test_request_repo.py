@@ -22,7 +22,9 @@ from ogk_server.application.ports import (
     StoredRequest,
 )
 from ogk_server.infra.db import Database
+from ogk_server.infra.models import DeviceProfile
 from ogk_server.infra.repositories import SqlCommandRepo, SqlRequestRepo
+from sqlalchemy import delete
 
 if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=importlib
     from conftest import Family, Seed
@@ -232,5 +234,16 @@ async def test_nt3_acked_approval_is_not_undelivered(db: Database, seed: Seed) -
     await _decide(db, row.eid, "approved", "by_parent", cmd)
     async with db.sessions() as session, session.begin():
         await SqlCommandRepo(session).ack(cmd, family.device_id, "done", "", NOW + timedelta(minutes=10))
+    async with db.sessions() as session:
+        assert await SqlRequestRepo(session).undelivered_approvals(Actor.system(), NOW + timedelta(hours=1), 10) == []
+
+
+async def test_nt3_approval_for_an_unbound_child_is_not_undelivered(db: Database, seed: Seed) -> None:
+    """Review #142: a child unbound from a still-active PC is not rescanned every minute (it would fill the batch)."""
+    family = await seed()
+    _, row = await _add(db, family, _more_time(family))
+    await _decide(db, row.eid, "approved", "by_parent", await _command(db, family))
+    async with db.sessions() as session, session.begin():
+        await session.execute(delete(DeviceProfile).where(DeviceProfile.device_id == family.device_id))
     async with db.sessions() as session:
         assert await SqlRequestRepo(session).undelivered_approvals(Actor.system(), NOW + timedelta(hours=1), 10) == []
