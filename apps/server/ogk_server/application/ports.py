@@ -96,12 +96,14 @@ class DeviceHealth:
     """What the last heartbeat said about the device; stored overwritten, never as history (PRIVACY.md).
 
     The policy version is per child and stored on ``device_profile`` (``ProfileRepo.record_versions``).
+    ``last_seen`` is set only on the previous snapshot ``record_heartbeat`` returns: when that heartbeat came.
 
     Owner: SV-Server · Task: T-012, T-094
     """
 
     agent_version: str
     flags: frozenset[str]
+    last_seen: datetime | None = None
 
 
 @dataclass(frozen=True)

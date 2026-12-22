@@ -107,7 +107,8 @@ class RecordHeartbeat:
         now = self._clock.wall()
         if previous is not None and previous.agent_version != health.agent_version:
             await uow.removals.clear_wait(device.id)
-        removals = (await self._removals.for_heartbeat(uow, device.id, now))[:MAX_PENDING]
+        seen = None if previous is None else previous.last_seen
+        removals = (await self._removals.for_heartbeat(uow, device.id, now, seen))[:MAX_PENDING]
         stored = await uow.commands.pending_for_device(device.id, now, MAX_PENDING - len(removals))
         return [*removals, *(self._signer.sign(c) for c in stored)]
 

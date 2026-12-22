@@ -202,7 +202,8 @@ class SqlDeviceRepo:
         Safe from races: the write unit of work holds SQLite's write lock (``BEGIN IMMEDIATE``).
         """
         active = (Device.id == device_id, Device.status == "active")
-        row = (await self._s.execute(select(Device.agent_version, Device.last_flags).where(*active))).one_or_none()
+        old = select(Device.agent_version, Device.last_flags, Device.last_seen).where(*active)
+        row = (await self._s.execute(old)).one_or_none()
         if row is None:
             raise NotFound
         await self._s.execute(
@@ -212,7 +213,7 @@ class SqlDeviceRepo:
         )
         if row.agent_version is None:
             return None  # first heartbeat: the columns are always written together
-        return DeviceHealth(row.agent_version, frozenset(row.last_flags or ()))
+        return DeviceHealth(row.agent_version, frozenset(row.last_flags or ()), last_seen=row.last_seen)
 
 
 class SqlProfileRepo:

@@ -9,7 +9,8 @@ delivers it:
   heartbeat mints a fresh ``cmd_id`` (a conditional update, so two concurrent heartbeats mint once).
 - **D3:** after a ``rejected`` answer (``unknown_kind``, ``malformed``, …) the next try waits
   ``REMOVAL_RETRY``; an ``expired`` answer clears the command so the next heartbeat mints at once; a
-  new agent version ends the wait (``RecordHeartbeat``).
+  new agent version ends the wait (``RecordHeartbeat``). A command that expires unanswered although a
+  heartbeat delivered it counts as such a refusal (net review I1); one the PC never had is re-minted.
 
 Owner: SV-Server · Task: T-094
 """
@@ -31,6 +32,7 @@ log = structlog.get_logger(__name__)
 
 REMOVAL_RETRY = timedelta(hours=1)  # wait after a refusal that an immediate retry would repeat (D3)
 IDLE_TIMEOUT = timedelta(days=30)  # the refresh-token lifetime: an idle PC silent that long is revoked
+UNANSWERED = "unanswered"  # server-side code: the PC had the command and never acked it (net review I1)
 IDLE_BATCH = 100  # idle PCs revoked in one round; a full round runs the next one at once
 
 
@@ -97,14 +99,24 @@ class RemovalDelivery:
     def __init__(self, signer: CommandSigner) -> None:
         self._signer = signer
 
-    async def for_heartbeat(self, uow: UnitOfWork, device_id: uuid.UUID, now: datetime) -> list[SignedEnvelope]:
-        """Reuse an unexpired command, mint one when none is current, skip a removal that is waiting."""
+    async def for_heartbeat(
+        self, uow: UnitOfWork, device_id: uuid.UUID, now: datetime, previous_seen: datetime | None = None
+    ) -> list[SignedEnvelope]:
+        """Reuse an unexpired command, mint one when none is current, skip a removal that is waiting.
+
+        ``previous_seen``: when the PC's previous heartbeat came. If it fell inside the expired command's
+        life, the PC had that command and never answered (a refusal it does not report, such as a bad
+        signature): close it as refused, so the next try waits ``REMOVAL_RETRY`` (net review I1).
+        """
         envelopes: list[SignedEnvelope] = []
         for row in await uow.removals.open_for_device(device_id):
             if _waiting(row, now):
                 continue
             if _current(row, now):
                 envelopes.append(self._sign(row))
+                continue
+            if row.last_cmd_id is not None and _delivered(row, previous_seen):
+                await uow.removals.close(device_id, row.last_cmd_id, "rejected", UNANSWERED, now)
                 continue
             cmd_id = uuid.uuid4()
             if await uow.removals.mint(device_id, row.child_id, row.last_cmd_id, cmd_id, now):
@@ -120,6 +132,12 @@ class RemovalDelivery:
         if row.last_cmd_id is None or row.last_issued_at is None:  # callers pass current rows only
             raise ValueError("removal has no command to sign")
         return self._signer.sign_removal(row.device_id, row.child_id, row.last_cmd_id, row.last_issued_at)
+
+
+def _delivered(row: RemovalRecord, seen: datetime | None) -> bool:
+    """A heartbeat at ``seen`` carried the row's command: it came while the command was current."""
+    issued = row.last_issued_at
+    return issued is not None and seen is not None and issued <= seen < issued + COMMAND_LIFETIME
 
 
 def _waiting(row: RemovalRecord, now: datetime) -> bool:

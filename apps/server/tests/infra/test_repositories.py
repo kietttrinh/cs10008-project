@@ -158,7 +158,8 @@ async def test_f4_6_heartbeat_returns_the_previous_snapshot_and_overwrites_it(db
     family = await seed()
     await _heartbeat(db, family.device_id, SEEN, HEALTH)
     later = DeviceHealth(agent_version="1.1", flags=frozenset())
-    assert await _heartbeat(db, family.device_id, SEEN + timedelta(minutes=1), later) == HEALTH
+    previous = await _heartbeat(db, family.device_id, SEEN + timedelta(minutes=1), later)
+    assert previous == DeviceHealth(HEALTH.agent_version, HEALTH.flags, last_seen=SEEN)  # T-094: the old time too
     device = await _stored(db, family.device_id)
     assert (device.last_seen, device.agent_version, device.last_flags) == (SEEN + timedelta(minutes=1), "1.1", [])
 

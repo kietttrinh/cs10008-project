@@ -59,9 +59,11 @@ def _unbind(db: Database, clock: FixedClock) -> UnbindProfile:
     return UnbindProfile(SqlUnitOfWork(db.sessions, clock), SIGNER, clock)
 
 
-async def _deliver(db: Database, clock: FixedClock, device_id: uuid.UUID) -> list[SignedEnvelope]:
+async def _deliver(
+    db: Database, clock: FixedClock, device_id: uuid.UUID, previous_seen: datetime | None = None
+) -> list[SignedEnvelope]:
     async with SqlUnitOfWork(db.sessions, clock) as uow:
-        envelopes = await RemovalDelivery(SIGNER).for_heartbeat(uow, device_id, clock.wall())
+        envelopes = await RemovalDelivery(SIGNER).for_heartbeat(uow, device_id, clock.wall(), previous_seen)
         await uow.commit()
     return envelopes
 
@@ -159,6 +161,49 @@ async def test_f4_1_deprovision_reminted_after_expiry(db: Database, clock: Fixed
     (second,) = await _deliver(db, clock, family.device_id)
     assert second.body["cmd_id"] != first.body["cmd_id"]
     assert _body(second).issued_at == clock.wall().replace(microsecond=0)
+
+
+async def test_f4_1_unanswered_deprovision_waits_an_hour(db: Database, clock: FixedClock, seed: Seed) -> None:
+    """Net review I1: a PC that had the command and never answered (a refusal it does not report) is
+    treated like a refusal: no re-mint every 5 minutes, the next try in an hour (D3)."""
+    family = await seed()
+    first = (await _unbind(db, clock)(Actor.parent(family.parent_id), family.device_id, family.child_id, IP)).envelope
+    seen = clock.wall() + timedelta(minutes=1)  # a heartbeat inside the command's life delivered it
+    clock.advance(timedelta(minutes=6))
+    assert await _deliver(db, clock, family.device_id, previous_seen=seen) == []
+    async with db.sessions() as session:
+        row = await session.scalar(select(DeviceRemoval))
+    assert row is not None and (row.last_cmd_id, row.rejected_at) == (None, clock.wall())
+    clock.advance(REMOVAL_RETRY - timedelta(seconds=1))
+    assert await _deliver(db, clock, family.device_id) == []
+    clock.advance(timedelta(seconds=1))
+    (second,) = await _deliver(db, clock, family.device_id)
+    assert second.body["cmd_id"] != first.body["cmd_id"]
+
+
+async def test_f4_1_command_missed_while_offline_is_reminted_at_once(
+    db: Database, clock: FixedClock, seed: Seed
+) -> None:
+    """The PC's last heartbeat was before the command was minted: it never had it, so no wait."""
+    family = await seed()
+    seen = clock.wall() - timedelta(minutes=1)
+    first = (await _unbind(db, clock)(Actor.parent(family.parent_id), family.device_id, family.child_id, IP)).envelope
+    clock.advance(timedelta(hours=2))
+    (second,) = await _deliver(db, clock, family.device_id, previous_seen=seen)
+    assert second.body["cmd_id"] != first.body["cmd_id"]
+
+
+async def test_f4_1_heartbeat_treats_unanswered_deprovision_as_refused(
+    db: Database, clock: FixedClock, seed: Seed
+) -> None:
+    family = await seed()
+    record = _record(db, clock)
+    await _unbind(db, clock)(Actor.parent(family.parent_id), family.device_id, family.child_id, IP)
+    assert len((await record(_device(family), _beat(family))).pending_commands) == 1  # delivered
+    clock.advance(timedelta(minutes=5))
+    assert (await record(_device(family), _beat(family))).pending_commands == []  # silent: wait an hour
+    clock.advance(REMOVAL_RETRY)
+    assert len((await record(_device(family), _beat(family))).pending_commands) == 1
 
 
 async def test_f4_1_rejected_deprovision_waits_an_hour(db: Database, clock: FixedClock, seed: Seed) -> None:
