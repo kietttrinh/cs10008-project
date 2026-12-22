@@ -1,4 +1,4 @@
-<!-- source: docs/04_SECURITY_CIA.md sha256: 2fbb71e5bc50612f8fd4eec97697888b286fc9ff81f7ae0949c93623eb54f034 — update this file whenever the source changes -->
+<!-- source: docs/04_SECURITY_CIA.md sha256: b93557fd8450163556130a6d716758bb5f5294ff071e02d6e5ba2ffdc1e9813d — update this file whenever the source changes -->
 # 04 — Security through the CIA model and the threat model
 
 > **C**onfidentiality · **I**ntegrity · **A**vailability. Each measure below states which letter it protects, which threat it counters, and how it is tested. Lecture Chapter 1 `[1-60]`…`[1-64]` introduces the "bad guys": eavesdropping, identity spoofing, denial of service — we use them as the frame.
@@ -247,6 +247,16 @@ The named pipe is created with a security descriptor: SYSTEM full, `INTERACTIVE`
 - The "What my parents changed" screen is always available.
 - The installer shows the computer's user an explanation screen + a checkbox "I am the parent/legal guardian of this device's user".
 - `README`/`PRIVACY.md` state the lawful scope of use clearly.
+
+### 5.10 Audit log integrity (T-047)
+
+- **Two lines of defence.** Database triggers refuse `UPDATE`, `DELETE`, SQLite `INSERT OR REPLACE` and PostgreSQL `TRUNCATE`; if someone drops them, the hash chain `hash = SHA256(prev_hash || JCS(row))` shows the first edited row. `verify-audit` also reports a dropped trigger by name (exit 1).
+- **SQLite `INSERT OR REPLACE`** fires the DELETE trigger only with `PRAGMA recursive_triggers=ON`, which the server sets on its own connections. Another SQLite writer (a manual `sqlite3` shell) does not, so it can replace a row; the chain then shows the break at the next `verify-audit`.
+- **The chain has no key.** Someone who can write the database can rewrite every row from one point to the end with new hashes. Only an anchor (`seq:hash` printed by an earlier `verify-audit`) kept **off the server** catches that, and only for rows up to that `seq`.
+- **`chain_valid` on a page** checks only the shown rows and the rows just before and after them in `seq`. The chain is shared by all families, so tampering with a neighbouring row of another family also shows as "not intact" on this family's page; a row far from the shown ones is checked only by `verify-audit`. The page text must say that the log may have been altered near these rows, not that this family's data was changed (UI text: T-077).
+- **`seq` is one counter for the whole server**, so the gap between two of a family's rows tells roughly how many rows other families wrote meanwhile. Accepted: it reveals a count, no content; hiding it would need one chain per family.
+- **A row that no longer loads** (a float, text that is not JSON, a timestamp that does not parse: values `append` never writes) is reported as `hash_mismatch` at its `seq`, on the page as `chain_valid = false`; the value is never printed.
+- **Deployment.** Run the T-047 migration with the server stopped: building the `(target, seq)` index and the triggers holds the database write lock. PostgreSQL is not tested live yet; dropping `audit_log` there leaves the function `audit_log_refuse_change()` behind.
 
 ## 6. Security review checklist (used by the `security-auditor` agent)
 

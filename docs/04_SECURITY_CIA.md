@@ -247,6 +247,16 @@ Named pipe tạo với security descriptor: SYSTEM full, `INTERACTIVE` chỉ rea
 - Installer hiển thị cho người dùng máy tính màn hình giải thích + checkbox "Tôi là cha mẹ/người giám hộ hợp pháp của người dùng thiết bị này".
 - `README`/`PRIVACY.md` nêu rõ phạm vi sử dụng hợp pháp.
 
+### 5.10 Tính toàn vẹn của nhật ký kiểm toán (T-047)
+
+- **Hai lớp bảo vệ.** Trigger trong DB từ chối `UPDATE`, `DELETE`, `INSERT OR REPLACE` của SQLite và `TRUNCATE` của PostgreSQL; nếu ai đó gỡ trigger, chuỗi hash `hash = SHA256(prev_hash || JCS(row))` chỉ ra dòng đầu tiên bị sửa. `verify-audit` còn báo tên trigger bị gỡ (thoát với mã 1).
+- **`INSERT OR REPLACE` của SQLite** chỉ kích hoạt trigger DELETE khi `PRAGMA recursive_triggers=ON`, server tự bật trên các kết nối của nó. Một tiến trình ghi SQLite khác (shell `sqlite3` chạy tay) thì không, nên có thể thay một dòng; khi đó chuỗi lộ chỗ đứt ở lần `verify-audit` tiếp theo.
+- **Chuỗi không có khóa.** Ai ghi được vào DB có thể viết lại mọi dòng từ một điểm tới cuối với hash mới. Chỉ một mốc neo (`seq:hash` do lần `verify-audit` trước in ra) được giữ **ngoài server** mới phát hiện được, và chỉ cho các dòng tới `seq` đó.
+- **`chain_valid` trên một trang** chỉ kiểm các dòng đang hiển thị và các dòng ngay trước, ngay sau chúng theo `seq`. Chuỗi dùng chung cho mọi gia đình, nên việc sửa một dòng lân cận của gia đình khác cũng hiện "không toàn vẹn" trên trang của gia đình này; dòng ở xa chỉ được `verify-audit` kiểm. Câu chữ trên trang phải nói nhật ký có thể đã bị sửa gần các dòng này, không nói dữ liệu của gia đình này bị sửa (câu chữ UI: T-077).
+- **`seq` là một bộ đếm cho cả server**, nên khoảng cách giữa hai dòng của một gia đình cho biết đại khái gia đình khác đã ghi bao nhiêu dòng trong lúc đó. Chấp nhận: chỉ lộ một con số, không lộ nội dung; muốn giấu thì phải có một chuỗi cho mỗi gia đình.
+- **Dòng không đọc được nữa** (số thực, chuỗi không phải JSON, thời điểm không phân tích được: những giá trị `append` không bao giờ ghi) được báo `hash_mismatch` tại `seq` của nó, trên trang là `chain_valid = false`; giá trị không bao giờ được in ra.
+- **Triển khai.** Chạy migration của T-047 khi server đã dừng: việc tạo chỉ mục `(target, seq)` và trigger giữ khóa ghi của DB. PostgreSQL chưa được thử thật; xóa bảng `audit_log` ở đó vẫn để lại hàm `audit_log_refuse_change()`.
+
 ## 6. Checklist review bảo mật (agent `security-auditor` dùng)
 
 - [ ] Mọi endpoint ghi có CSRF (dashboard) hoặc Bearer (agent), không có cả hai cùng lúc trên một route.
