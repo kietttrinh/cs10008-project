@@ -383,14 +383,19 @@ class TokenRefreshRequest(BaseModel):
 # ---------- urgent commands (F4.2, T-044) ----------
 COMMAND_KINDS = ("lock", "unlock", "add_minutes", "refresh_policy", "purge")
 """Kinds the server may create; the agent's registry and ``infra.models`` keep the same list (a test checks it)."""
+DEPROVISION = "deprovision"
+"""Erase one child from a PC (T-084 §3.10, T-094). Signed again at each delivery from ``device_removal``."""
+SYSTEM_COMMAND_KINDS = (DEPROVISION,)
+"""Kinds only the server creates: never sent by a parent and never stored in the ``command`` table."""
 MAX_COMMAND_MINUTES = 240
 MAX_ACTOR_DISPLAY = 64
 """Characters (not bytes) of ``actor_display``; the server cuts a longer session name to this (review #123)."""
 _MINUTES_REQUIRED = frozenset({"add_minutes"})
-_MINUTES_FORBIDDEN = frozenset({"lock", "refresh_policy", "purge"})
+_MINUTES_FORBIDDEN = frozenset({"lock", "refresh_policy", "purge", DEPROVISION})
 # A parent's command is always for one child (T-084): without it a PC with several profiles cannot tell
-# whose screen to lock. Device-wide commands (`purge`) and the nudge may still leave it out.
-_CHILD_REQUIRED = frozenset({"lock", "unlock", "add_minutes"})
+# whose screen to lock. `deprovision` names the one child to erase. Device-wide commands (`purge`) and
+# the nudge may still leave it out.
+_CHILD_REQUIRED = frozenset({"lock", "unlock", "add_minutes", DEPROVISION})
 # `[0-9]` instead of `\d`, which also matches digits of other scripts.
 _ISO_WITH_OFFSET = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?(Z|[+-][0-9]{2}:[0-9]{2})"
