@@ -298,3 +298,36 @@ def test_t060_a_saved_windows_default_is_never_written_back_as_a_static_server(t
     assert restore_adapters(fake, DnsBackup(path)) == 1
     assert ("reset_to_dhcp", 4, "ipv6") in fake.calls
     assert not any(call[0] == "set_servers" for call in fake.calls)
+
+
+class _FailsOnFirstAdapter(FakeDnsConfigurator):
+    """A virtual or broken adapter whose DNS cannot be written back."""
+
+    def __init__(self, *args: object, broken_index: int, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+        self._broken = broken_index
+
+    def reset_to_dhcp(self, index: int, family: str) -> None:
+        if index == self._broken:
+            raise OSError("simulated: adapter cannot be changed")
+        super().reset_to_dhcp(index, family)  # type: ignore[arg-type]
+
+
+def test_t060_one_failing_adapter_does_not_stop_the_restore_of_the_others(tmp_path: Path) -> None:
+    """The service is already stopped when restore runs, so one bad adapter must not leave the rest on loopback."""
+    backup = DnsBackup(tmp_path / "dns_backup.json")
+    first = replace(LAN, index=1, alias="Virtual")
+    second = replace(LAN, index=2, alias="Ethernet")
+    _save_pointed(backup, [first, second], {1: GUID_LAN, 2: GUID_WIFI})
+    on_loopback = [replace(a, servers=LOOPBACK, dhcp=False) for a in (first, second)]
+    fake = _FailsOnFirstAdapter(on_loopback, guids={1: GUID_LAN, 2: GUID_WIFI}, broken_index=1)
+
+    try:
+        restore_adapters_report(fake, backup)
+    except OSError:
+        pass
+    else:
+        raise AssertionError("the failure must still reach the caller, so the deletion gate does not open")
+
+    assert ("reset_to_dhcp", 2, "ipv4") in fake.calls  # the adapter after the broken one was still restored
+    assert fake.calls[-1] == ("flush",) or ("flush",) in fake.calls

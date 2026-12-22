@@ -26,7 +26,7 @@ import json
 import os
 import re
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePath, PureWindowsPath
 
 from ogk_agent.platform.ports import SecretStore, SecretStoreError
@@ -67,7 +67,7 @@ class ValidatedBundle:
     config_text: str
     keys_path: Path
     ca_path: Path | None
-    refresh_token: bytes
+    refresh_token: bytes = field(repr=False)  # a secret: never in a repr, a traceback or a test report
 
 
 def provisioning_pending(data_dir: Path) -> bool:

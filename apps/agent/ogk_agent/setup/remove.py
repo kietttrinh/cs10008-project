@@ -39,33 +39,22 @@ from ogk_agent.service.dns_tools import dns_restore_report, doh_restore
 from ogk_agent.service.identity import SERVICE_NAME
 from ogk_agent.setup.install_state import INSTALL_STATE_FILENAME, InstallStateError, load_install_state
 from ogk_agent.setup.result import (
-    SERVICE_SUBPATH,
     TRAY_SUBPATH,
     StepResult,
     has_loopback_adapter,
-    normalize_bin_path,
 )
+from ogk_agent.setup.service_guard import DELETE_PENDING, service_conflict
 
 log = structlog.get_logger()
 DEFAULT_VERIFY_HOST = "example.com"
 DNS_VERIFY_ATTEMPTS = 5
 DNS_VERIFY_PAUSE_SEC = 2.0
-_DELETE_PENDING = "DELETE_PENDING"
+_DELETE_PENDING = DELETE_PENDING
 
 
 def _service_conflict(host: SetupHost, install_dir: Path) -> StepResult | None:
-    """Refuse to touch an `OGKService` whose image path is not the pinned OGK path (another program, or a swap).
-
-    A service already marked for deletion (`DELETE_PENDING`) reports no image path and accepts no change, so there
-    is nothing to protect there. Checked before the first SCM change and again right before the delete.
-    """
-    service = host.query_service(SERVICE_NAME)
-    if not service.exists or service.state == _DELETE_PENDING:
-        return None
-    if normalize_bin_path(service.bin_path) == normalize_bin_path(str(install_dir / SERVICE_SUBPATH)):
-        return None
-    log.warning("setup_remove_aborted", code="service_conflict")
-    return StepResult(1, "service_conflict", "installer.conflict", {"reason": "service_conflict"})
+    """Checked before the first SCM change and again right before the delete."""
+    return service_conflict(host, install_dir, event="setup_remove_aborted")
 
 
 def _stop_enforcement(host: SetupHost, install_dir: Path) -> None:
@@ -240,15 +229,19 @@ def _remove_success(reported: list[str]) -> StepResult:
     return StepResult(0, "ok", "installer.uninstall.done")
 
 
-def _remove_failure(exc: Exception) -> StepResult:
-    """Map a failure to exit 1: a known error keeps its fixed code, anything else is a plain `remove_failed`."""
+def _remove_failure(exc: Exception, message_key: str = "installer.uninstall.failed") -> StepResult:
+    """Map a failure to exit 1: a known error keeps its fixed code, anything else is a plain `remove_failed`.
+
+    `message_key` says what the parent reads: the default means "stopped before deleting anything"; step 5 passes
+    `installer.uninstall.incomplete`, because by then the service may already be gone.
+    """
     if isinstance(exc, SetupHostError | DnsBackupError | DohBackupError | DohBusyError):
         code = getattr(exc, "code", str(exc)) or "remove_failed"
         log.warning("setup_remove_failed", code=code)
     else:
         code = "remove_failed"
         log.warning("setup_remove_failed", code=code, error_type=type(exc).__name__)
-    return StepResult(1, code, "installer.uninstall.failed", {"code": code})
+    return StepResult(1, code, message_key, {"code": code})
 
 
 def run_remove(
@@ -283,8 +276,12 @@ def run_remove(
         )
         if refusal is not None:
             return refusal
-        _delete_service_and_data(host, data_dir)
-        _cleanup_user_prefs(host, reported)
     except Exception as exc:
         return _remove_failure(exc)
+    try:
+        _delete_service_and_data(host, data_dir)
+    except Exception as exc:
+        # Settings are already restored, but the service or the data folder may be half removed: say so.
+        return _remove_failure(exc, "installer.uninstall.incomplete")
+    _cleanup_user_prefs(host, reported)  # never raises
     return _remove_success(reported)

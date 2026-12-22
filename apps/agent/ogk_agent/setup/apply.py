@@ -24,7 +24,7 @@ from pathlib import Path
 
 import structlog
 
-from ogk_agent.platform.ports import SecretStore
+from ogk_agent.platform.ports import SecretStore, SecretStoreError
 from ogk_agent.platform.setup_ports import REG_DWORD, SetupHost, SetupHostError
 from ogk_agent.service.identity import SERVICE_NAME, service_texts
 from ogk_agent.service.status import StatusUnavailable, read_status
@@ -36,6 +36,7 @@ from ogk_agent.setup.install_state import (
     save_install_state_if_absent,
 )
 from ogk_agent.setup.result import SERVICE_SUBPATH, StepResult, path_is_safe
+from ogk_agent.setup.service_guard import service_conflict
 
 log = structlog.get_logger()
 DEFAULT_HEALTH_TIMEOUT_SEC = 30.0
@@ -59,7 +60,10 @@ def _provision_if_needed(
     """
     needs_provisioning = reprovision or not (data_dir / "config.toml").is_file() or provisioning_pending(data_dir)
     if bundle_dir is not None and not needs_provisioning:
-        needs_provisioning = secret_store.load("refresh_token") is None
+        try:
+            needs_provisioning = secret_store.load("refresh_token") is None
+        except SecretStoreError:
+            needs_provisioning = True  # a sealed token that cannot be read is as good as missing: the bundle repairs it
     if bundle_dir is not None and needs_provisioning:
         validated = validate_bundle(bundle_dir, data_dir=data_dir)
         apply_bundle(validated, data_dir=data_dir, secret_store=secret_store)
@@ -72,10 +76,13 @@ def _provision_if_needed(
         host.lock_secrets_dir(data_dir / "secrets")
 
 
-def _configure_hide_fast_user_switching(host: SetupHost, data_dir: Path) -> None:
+def _read_hide_fast_user_switching(host: SetupHost) -> SavedRegValue:
+    """Read the pre-install value; a type OGK cannot restore raises here, before the service is registered."""
+    return SavedRegValue.from_registry(host.read_hide_fast_user_switching())
+
+
+def _configure_hide_fast_user_switching(host: SetupHost, data_dir: Path, saved: SavedRegValue) -> None:
     """Save the pre-install value once, then enable `HideFastUserSwitching = 1`."""
-    current = host.read_hide_fast_user_switching()
-    saved = SavedRegValue.from_registry(current)
     save_install_state_if_absent(data_dir / INSTALL_STATE_FILENAME, saved)
     host.write_hide_fast_user_switching(REG_DWORD, 1)
 
@@ -130,9 +137,10 @@ def _execute_apply_steps(
     _provision_if_needed(
         host, data_dir=data_dir, bundle_dir=bundle_dir, reprovision=reprovision, secret_store=secret_store
     )
+    saved_registry = _read_hide_fast_user_switching(host)  # before the service exists: a bad type stops here
     display_name, description = service_texts()
     host.install_or_update_service(SERVICE_NAME, install_dir / SERVICE_SUBPATH, display_name, description)
-    _configure_hide_fast_user_switching(host, data_dir)
+    _configure_hide_fast_user_switching(host, data_dir, saved_registry)
     status_path = data_dir / "status.json"
     # Remove any stale snapshot from an earlier run so health check requires a fresh publication.
     status_path.unlink(missing_ok=True)
@@ -162,9 +170,15 @@ def run_apply(
     Owner: SV-Client · Task: T-060
     """
     try:
+        if reprovision and bundle_dir is None:
+            # Silently keeping the old enrollment would report success for something that was asked and not done.
+            log.warning("setup_apply_refused", code="bundle_required")
+            return StepResult(1, "bundle_required", "installer.apply_failed", {"code": "bundle_required"})
         if (err := _check_apply_preconditions(host, child_account, data_dir)) is not None:
             log.warning("setup_apply_refused", code=err.result_code)
             return err
+        if (conflict := service_conflict(host, install_dir, event="setup_apply_refused")) is not None:
+            return conflict
         return _execute_apply_steps(
             host,
             install_dir=install_dir,

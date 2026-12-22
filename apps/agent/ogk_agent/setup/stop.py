@@ -17,6 +17,7 @@ import structlog
 from ogk_agent.platform.setup_ports import SetupHost, SetupHostError
 from ogk_agent.service.identity import SERVICE_NAME
 from ogk_agent.setup.result import TRAY_SUBPATH, StepResult
+from ogk_agent.setup.service_guard import service_conflict
 
 log = structlog.get_logger()
 STOP_TIMEOUT_SEC = 30.0
@@ -31,6 +32,8 @@ def run_stop(*, host: SetupHost, install_dir: Path, timeout_sec: float = STOP_TI
         if not host.is_elevated():
             log.warning("setup_stop_failed", code="not_elevated")
             return StepResult(1, "not_elevated", "installer.not_elevated")
+        if (conflict := service_conflict(host, install_dir, event="setup_stop_failed")) is not None:
+            return conflict
         service = host.query_service(SERVICE_NAME)
         if service.exists:
             host.clear_failure_actions(SERVICE_NAME)

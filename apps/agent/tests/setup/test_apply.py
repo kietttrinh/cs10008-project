@@ -435,3 +435,89 @@ def test_t060_apply_rerun_succeeds_under_locked_secrets_failure_model(
     )
     assert result.exit_code == 0
     assert secrets_dir in host.locked_dirs
+
+
+def _apply(host: FakeSetupHost, tmp_path: Path, **kwargs: object):  # type: ignore[no-untyped-def]
+    return run_apply(
+        host=host,
+        child_account="kid",
+        install_dir=tmp_path / "Program Files" / "OGK",
+        data_dir=tmp_path / "ProgramData" / "OGK",
+        secret_store=kwargs.pop("secret_store", FakeSecretStore()),  # type: ignore[arg-type]
+        sleep=lambda _s: None,
+        **kwargs,  # type: ignore[arg-type]
+    )
+
+
+def test_t060_apply_refuses_a_service_that_is_not_ours_and_changes_nothing(tmp_path: Path) -> None:
+    """`preflight` ran earlier, but the check is repeated here: a foreign `OGKService` must never be rebound."""
+    from ogk_agent.platform.setup_ports import ServiceInfo
+
+    foreign = ServiceInfo(exists=True, bin_path=r"C:\evil\x.exe", state="RUNNING", pid=9)
+    host = FakeSetupHost(elevated=True, accounts={"kid": "standard"}, service=foreign)
+
+    result = _apply(host, tmp_path)
+
+    assert (result.exit_code, result.result_code) == (1, "service_conflict")
+    names = [call[0] for call in host.calls]
+    assert "install_or_update_service" not in names
+    assert "harden_data_dir" not in names
+
+
+def test_t060_apply_reprovision_without_a_bundle_is_refused_before_any_change(tmp_path: Path) -> None:
+    host = FakeSetupHost(elevated=True, accounts={"kid": "standard"})
+
+    result = _apply(host, tmp_path, reprovision=True)
+
+    assert (result.exit_code, result.result_code) == (1, "bundle_required")
+    assert result.params == {"code": "bundle_required"}
+    assert [call[0] for call in host.calls if call[0] == "harden_data_dir"] == []
+
+
+def test_t060_apply_a_damaged_sealed_token_is_repaired_by_the_bundle(
+    tmp_path: Path, make_bundle: Callable[..., Path]
+) -> None:
+    """An upgrade with a bundle repairs a missing token; a token that cannot even be read counts as missing."""
+    from ogk_agent.platform.ports import SecretStoreError
+
+    data_dir = tmp_path / "ProgramData" / "OGK"
+    data_dir.mkdir(parents=True)
+    (data_dir / "config.toml").write_text('strategy = "degraded_safe"\n', encoding="utf-8")
+    _write_healthy_status(data_dir)
+
+    class DamagedStore(FakeSecretStore):
+        damaged = True
+
+        def load(self, name: str) -> bytes | None:
+            if self.damaged:
+                raise SecretStoreError("secret_decrypt_failed")
+            return super().load(name)
+
+        def save(self, name: str, value: bytes) -> None:
+            self.damaged = False  # writing a new sealed value replaces the damaged one
+            super().save(name, value)
+
+    class StartingHost(FakeSetupHost):
+        def start_service(self, name: str, *, timeout_sec: float = 30.0) -> None:
+            super().start_service(name, timeout_sec=timeout_sec)
+            _write_healthy_status(data_dir)
+
+    store = DamagedStore()
+    host = StartingHost(elevated=True, accounts={"kid": "standard"}, hide_fast_user_switching=dword_value(1))
+
+    result = _apply(host, tmp_path, bundle_dir=make_bundle(refresh_token="repaired-token"), secret_store=store)
+
+    assert (result.exit_code, result.result_code) == (0, "ok")
+    assert store.load("refresh_token") == b"repaired-token"
+
+
+def test_t060_apply_checks_the_registry_value_before_it_registers_the_service(tmp_path: Path) -> None:
+    """A `HideFastUserSwitching` of a type OGK cannot restore must stop apply before the service exists."""
+    odd = RegistryValue(exists=True, reg_type=11, data=1)  # REG_QWORD
+    host = FakeSetupHost(elevated=True, accounts={"kid": "standard"}, hide_fast_user_switching=odd)
+
+    result = _apply(host, tmp_path)
+
+    assert result.exit_code == 1
+    assert host.service.exists is False
+    assert "install_or_update_service" not in [call[0] for call in host.calls]

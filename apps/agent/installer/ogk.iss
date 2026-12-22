@@ -237,13 +237,23 @@ begin
     Result := CustomMessage('UiStepFailedGeneric') + ' ' + IntToStr(Code);
 end;
 
+// The provisioning folder as the command line must carry it: no trailing slash (a slash before the closing quote
+// would escape the quote), except for a drive root such as E:\, which keeps "\." so it stays a real folder
+// ("E:" alone means the current folder of drive E).
+function BundleFolder: String;
+begin
+  Result := TrimSlash(BundlePage.Values[0]);
+  if (Length(Result) = 2) and (Result[2] = ':') then
+    Result := Result + '\.';
+end;
+
 // The command-line part that names the child and (if given) the provisioning folder.  Both are validated on
-// their pages, so quoting them is enough.
+// their pages, so quoting them is enough.  The "=" form keeps a name that starts with "-" from being read as a flag.
 function ChildArguments: String;
 begin
-  Result := '--child "' + Trim(ChildPage.Values[0]) + '"';
-  if TrimSlash(BundlePage.Values[0]) <> '' then
-    Result := Result + ' --bundle "' + TrimSlash(BundlePage.Values[0]) + '"';
+  Result := '--child="' + Trim(ChildPage.Values[0]) + '"';
+  if BundleFolder <> '' then
+    Result := Result + ' --bundle="' + BundleFolder + '"';
 end;
 
 // --- start of the wizard -----------------------------------------------------------------------------------
@@ -322,7 +332,7 @@ begin
   end
   else if CurPageID = BundlePage.ID then
   begin
-    Bundle := TrimSlash(BundlePage.Values[0]);
+    Bundle := BundleFolder;
     // Empty is fine (no provisioning folder).  Otherwise it must be a real folder with no quote in its name.
     if (Bundle <> '') and (ContainsAnyOf(Bundle, '"') or (Length(Bundle) < 4) or (not DirExists(Bundle))) then
     begin

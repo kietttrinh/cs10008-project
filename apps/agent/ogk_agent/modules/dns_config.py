@@ -321,6 +321,7 @@ def restore_adapters_report(configurator: SystemDnsConfigurator, backup: DnsBack
     guids = adapter_guids_of(configurator)
     restored = 0
     unmatched = 0
+    first_error: Exception | None = None
     try:
         for entry in saved:
             target = next((a for a in current if _same_adapter(entry, a, guids.get(a.index))), None)
@@ -331,12 +332,21 @@ def restore_adapters_report(configurator: SystemDnsConfigurator, backup: DnsBack
                 continue
             if not entry.pointed:
                 continue  # OGK never wrote to this adapter: leave whatever it has now untouched
-            _restore_entry(configurator, entry, target)
+            try:
+                _restore_entry(configurator, entry, target)
+            except Exception as exc:
+                # One broken or virtual adapter must not leave the adapters after it on loopback: the caller may
+                # have stopped the service already. Try every entry, then report the first failure.
+                log.warning("dns_restore_entry_failed", error_type=type(exc).__name__)
+                first_error = first_error or exc
+                continue
             restored += 1
     finally:
         configurator.flush()
     if unmatched:
         log.info("dns_restore_skipped", count=unmatched)
+    if first_error is not None:
+        raise first_error  # the deletion gate and the retry loop must still see the failure
     return RestoreReport(restored, unmatched)
 
 

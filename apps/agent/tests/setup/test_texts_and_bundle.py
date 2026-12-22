@@ -132,3 +132,13 @@ def test_t060_consent_and_finish_texts_state_nt1_tray_suspension(tmp_path: Path)
     assert "suspended" in done_line.lower()
     assert "tạm ngưng" in done_line.lower()
     assert "NT1" in done_line
+
+
+def test_t060_a_validated_bundle_never_prints_the_refresh_token(
+    tmp_path: Path, make_bundle: Callable[..., Path]
+) -> None:
+    """A debug print, a pytest failure or a traceback shows `repr(...)`: the token must not be in it."""
+    validated = validate_bundle(make_bundle(refresh_token="secret-token-123"), data_dir=tmp_path / "ProgramData")
+
+    assert "secret-token-123" not in repr(validated)
+    assert "secret-token-123" not in str(validated)

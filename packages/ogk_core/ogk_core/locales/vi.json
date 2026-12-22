@@ -151,6 +151,7 @@
   "installer.uninstall.done": "Đã gỡ cài đặt OGK và khôi phục các thiết lập của máy.",
   "installer.uninstall.reported": "Đã gỡ cài đặt OGK; một số thiết lập được giữ nguyên vì đã thay đổi hoặc không đọc được trạng thái ({detail}).",
   "installer.uninstall.failed": "Gỡ cài đặt đã dừng trước khi xóa tệp để giữ lại bản sao lưu ({code}). Hãy xử lý lỗi và chạy lại.",
+  "installer.uninstall.incomplete": "Gỡ cài đặt chưa hoàn tất ({code}). Cài đặt mạng đã được khôi phục nhưng OGK có thể mới được gỡ một phần. Hãy chạy lại bước gỡ cài đặt.",
   "installer.uninstall.loopback_remains": "Vẫn còn card mạng trỏ DNS về địa chỉ cục bộ sau khi khôi phục. Không có tệp nào bị xóa.",
   "installer.uninstall.backup_unmatched": {
     "other": "Có {count} mục sao lưu DNS không khớp với card mạng hiện có. Bản sao lưu được giữ lại và không có tệp nào bị xóa. Hãy bật lại card mạng đang bị tắt rồi gỡ cài đặt lại, hoặc làm theo mục \"Manual recovery\" trong hướng dẫn demo."

@@ -158,6 +158,7 @@
   "installer.uninstall.done": "OGK has been uninstalled and machine settings were restored.",
   "installer.uninstall.reported": "OGK has been uninstalled; some settings were left untouched because they changed or state could not be read ({detail}).",
   "installer.uninstall.failed": "Uninstall stopped before deleting any files so backups remain ({code}). Fix the issue and run again.",
+  "installer.uninstall.incomplete": "Uninstall did not finish ({code}). Network settings were restored, but OGK may be partly removed. Run the uninstall again.",
   "installer.uninstall.loopback_remains": "At least one network adapter still points to loopback DNS after restore. No files were deleted.",
   "installer.uninstall.backup_unmatched": {
     "one": "{count} saved DNS backup entry did not match any current adapter. The backup was kept and no files were deleted. Enable any disabled network adapter and run the uninstall again, or follow \"Manual recovery\" in the demo guide.",

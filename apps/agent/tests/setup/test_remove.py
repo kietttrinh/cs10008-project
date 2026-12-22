@@ -757,3 +757,41 @@ def test_t060_remove_gate_ignores_an_unmatched_entry_that_ogk_never_pointed(tmp_
 
     assert (result.exit_code, result.result_code) == (0, "ok")
     assert not data_dir.exists()
+
+
+def test_t060_remove_failure_after_the_service_is_deleted_does_not_claim_nothing_was_deleted(tmp_path: Path) -> None:
+    """Step 5 can fail after `OGKService` is gone; the parent must not read "stopped before deleting any files"."""
+    from ogk_agent.platform.setup_ports import SetupHostError
+
+    data_dir = tmp_path / "ProgramData" / "OGK"
+    data_dir.mkdir(parents=True)
+    host = FakeSetupHost(elevated=True, service=_ogk_service(tmp_path / "pf"))
+
+    def locked(_path: Path) -> None:
+        raise SetupHostError("remove_tree_failed")
+
+    host.remove_tree_safe = locked  # type: ignore[method-assign]
+
+    result = _remove(host, tmp_path, data_dir)
+
+    assert "delete_service" in [call[0] for call in host.calls]
+    assert (result.exit_code, result.result_code) == (1, "remove_tree_failed")
+    assert result.message_key == "installer.uninstall.incomplete"
+    assert result.params == {"code": "remove_tree_failed"}
+
+
+def test_t060_remove_failure_before_step_5_still_says_nothing_was_deleted(tmp_path: Path) -> None:
+    data_dir = tmp_path / "ProgramData" / "OGK"
+    data_dir.mkdir(parents=True)
+    host = FakeSetupHost(elevated=True, service=_ogk_service(tmp_path / "pf"))
+
+    def broken(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("simulated: firewall provider failed")
+
+    host.remove_ogk_firewall_rules = broken  # type: ignore[method-assign]
+
+    result = _remove(host, tmp_path, data_dir)
+
+    assert (result.exit_code, result.result_code) == (1, "remove_failed")
+    assert result.message_key == "installer.uninstall.failed"
+    assert "delete_service" not in [call[0] for call in host.calls]

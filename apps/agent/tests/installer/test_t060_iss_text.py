@@ -283,3 +283,23 @@ def test_t060_iss_trim_slash_strips_every_trailing_backslash() -> None:
     assert "RemoveBackslash" not in body  # it removes only one
     assert re.search(r"\bwhile\b", body)
     assert "'\\'" in body
+
+
+def test_t060_iss_child_and_bundle_use_the_equals_form() -> None:
+    """`--child "-kid"` is read by argparse as a flag; `--child="-kid"` is one argument, whatever the name."""
+    body = _body("ChildArguments")
+    assert "'--child=\"'" in body
+    assert "' --bundle=\"'" in body
+    assert '--child "' not in body
+    assert '--bundle "' not in body
+
+
+def test_t060_iss_a_drive_root_is_a_valid_provisioning_folder() -> None:
+    """`E:\\` loses its slash in `TrimSlash` and would be refused as too short, or mean "the current folder of E:".
+
+    A drive root keeps `\\.` so the folder is real and the closing quote is not escaped on the command line.
+    """
+    body = _body("BundleFolder")
+    assert "'\\.'" in body
+    for name in ("ChildArguments", "NextButtonClick"):
+        assert "BundleFolder" in _body(name), name

@@ -15,6 +15,7 @@ from ogk_agent.platform.fake.setup_host import FakeSetupHost
 from ogk_agent.platform.ports import AdapterDns
 from ogk_agent.platform.setup_ports import SID_ADMINISTRATORS, SID_SYSTEM, PathSecurity, ServiceInfo
 from ogk_agent.setup.preflight import run_preflight
+from ogk_agent.setup.result import SERVICE_SUBPATH
 from ogk_agent.setup.stop import run_stop
 
 
@@ -218,10 +219,8 @@ def test_t060_preflight_refuses_invalid_bundle(tmp_path: Path) -> None:
 
 def test_t060_stop_clears_failure_actions_stops_service_and_tray(tmp_path: Path) -> None:
     install_dir = tmp_path / "Program Files" / "OGK"
-    host = FakeSetupHost(
-        elevated=True,
-        service=ServiceInfo(exists=True, state="RUNNING", pid=1234),
-    )
+    ours = ServiceInfo(exists=True, bin_path=f'"{install_dir / SERVICE_SUBPATH}"', state="RUNNING", pid=1234)
+    host = FakeSetupHost(elevated=True, service=ours)
     result = run_stop(host=host, install_dir=install_dir)
     assert result.exit_code == 0
     assert result.result_code == "ok"
@@ -291,3 +290,16 @@ def test_t060_preflight_refuses_loopback_on_a_backed_up_adapter_that_ogk_never_p
     """Remove restores only pointed entries, so accepting this adapter would end the uninstall in loopback_remains."""
     current = AdapterDns(index=1, alias="Ethernet", family="ipv4", up=True, dhcp=False, servers=("127.0.0.1",))
     assert _preflight_on_upgrade(tmp_path, current, pointed=False) == "loopback_conflict"
+
+
+def test_t060_stop_refuses_a_service_that_is_not_ours(tmp_path: Path) -> None:
+    """`stop` must not clear the recovery actions of, or stop, a program that only borrowed the name."""
+    foreign = ServiceInfo(exists=True, bin_path=r"C:\evil\x.exe", state="RUNNING", pid=9)
+    host = FakeSetupHost(elevated=True, service=foreign)
+
+    result = run_stop(host=host, install_dir=tmp_path / "Program Files" / "OGK")
+
+    assert (result.exit_code, result.result_code) == (1, "service_conflict")
+    names = [call[0] for call in host.calls]
+    assert "clear_failure_actions" not in names
+    assert "stop_service" not in names
