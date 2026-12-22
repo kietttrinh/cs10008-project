@@ -6,7 +6,7 @@ import uuid
 from typing import Any
 
 import pytest
-from ogk_core.protocol.messages import COMMAND_KINDS, CommandAck, CommandArgs, CommandBody
+from ogk_core.protocol.messages import COMMAND_KINDS, REQUEST_DECIDED, CommandAck, CommandArgs, CommandBody
 from pydantic import ValidationError
 
 CMD = str(uuid.uuid4())
@@ -119,3 +119,73 @@ def test_f4_2_command_ack_model() -> None:
     ):
         with pytest.raises(ValidationError):
             CommandAck.model_validate(bad)
+
+
+# ---- NT3, T-048: the decision of a child request ------------------------------------------------
+REQ = str(uuid.uuid4())
+
+
+def test_nt3_request_decided_is_outside_the_agent_kinds() -> None:
+    """Server-made until the agent's registry knows it (spec T-048 D6); then SV-Client moves it."""
+    assert REQUEST_DECIDED == "request_decided"
+    assert REQUEST_DECIDED not in COMMAND_KINDS
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"request_id": REQ, "decision": "approved"},
+        {"request_id": REQ, "decision": "rejected", "reason_code": "by_parent"},
+        {"request_id": REQ, "decision": "rejected", "reason_code": "not_delivered"},
+    ],
+)
+def test_nt3_request_decided_args_valid(args: dict[str, str]) -> None:
+    body = CommandBody.model_validate(_body(kind=REQUEST_DECIDED, args=args))
+    assert (body.args.request_id, body.args.decision) == (REQ, args["decision"])
+
+
+def test_nt3_add_minutes_may_carry_request_id() -> None:
+    body = CommandBody.model_validate(_body(kind="add_minutes", args={"minutes": 15, "request_id": REQ}))
+    assert (body.args.minutes, body.args.request_id) == (15, REQ)
+
+
+@pytest.mark.parametrize(
+    ("changes", "code"),
+    [
+        ({"kind": REQUEST_DECIDED, "args": {"decision": "approved"}}, "request_id_required"),
+        ({"kind": REQUEST_DECIDED, "args": {"request_id": REQ}}, "decision_required"),
+        ({"kind": REQUEST_DECIDED, "args": {"request_id": REQ, "decision": "approved", "minutes": 5}}, "minutes_not"),
+        ({"kind": "lock", "args": {"request_id": REQ}}, "request_id_not_allowed"),
+        ({"kind": "unlock", "args": {"minutes": 5, "request_id": REQ}}, "request_id_not_allowed"),
+        ({"kind": "add_minutes", "args": {"minutes": 5, "decision": "approved"}}, "decision_not_allowed"),
+        ({"kind": "add_minutes", "args": {"minutes": 5, "reason_code": "by_parent"}}, "decision_not_allowed"),
+    ],
+)
+def test_nt3_request_decided_args_rules(changes: dict[str, Any], code: str) -> None:
+    with pytest.raises(ValidationError, match=code):
+        CommandBody.model_validate(_body(**changes))
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"request_id": REQ, "decision": "maybe"},
+        {"request_id": "r1", "decision": "approved"},
+        {"request_id": REQ, "decision": "rejected", "reason_code": "Expired"},
+        {"request_id": REQ, "decision": "rejected", "reason_code": "a" * 33},
+        {"request_id": REQ, "decision": "rejected", "reason_code": ""},
+        {"request_id": REQ, "decision": None},
+        {"request_id": None, "decision": "approved"},
+        {"request_id": REQ, "decision": "approved", "reason_code": None},
+    ],
+)
+def test_nt3_request_decided_args_refused(args: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError):
+        CommandBody.model_validate(_body(kind=REQUEST_DECIDED, args=args))
+
+
+def test_nt3_request_decided_needs_child_id() -> None:
+    with pytest.raises(ValidationError, match="child_id_required"):
+        CommandBody.model_validate(
+            _without_child(kind=REQUEST_DECIDED, args={"request_id": REQ, "decision": "approved"})
+        )

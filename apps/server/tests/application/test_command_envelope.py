@@ -21,7 +21,7 @@ from ogk_agent.platform.fake.clock import FakeClock
 from ogk_agent.store.seen_commands import SeenCommands
 from ogk_core.crypto.signing import sign, verify
 from ogk_core.domain.clock import TrustedTime
-from ogk_core.protocol.messages import COMMAND_KINDS, CommandAck, CommandBody
+from ogk_core.protocol.messages import COMMAND_KINDS, REQUEST_DECIDED, CommandAck, CommandBody
 from ogk_server.application.command_envelope import CommandSigner, wire_time
 from ogk_server.application.ports import CommandRecord, EncryptedColumn, FieldDecryptError
 from ogk_server.infra.field_cipher import AesGcmFieldCipher
@@ -183,3 +183,23 @@ def test_f4_2_contract_ack_body() -> None:
     sent = json.dumps({"result": "rejected", "code": "gate_closed"}).encode("utf-8")
     ack = CommandAck.model_validate_json(sent)
     assert (ack.result, ack.code) == ("rejected", "gate_closed")
+
+
+# ---- NT3, T-048: the decision of a child request -------------------------------------------------
+def test_nt3_contract_today_agent_handles_new_commands(tmp_path: Path) -> None:
+    """``request_decided`` parses and verifies but today's registry answers ``unknown_kind``;
+    an ``add_minutes`` that names its request is accepted with its minutes unchanged."""
+    verifier, _ = _agent_verifier(tmp_path)
+    request_id = str(uuid.uuid4())
+    decided = _record(
+        kind=REQUEST_DECIDED, args={"request_id": request_id, "decision": "rejected", "reason_code": "by_parent"}
+    )
+    env = _signer().sign(decided)
+    body = CommandBody.model_validate(verify({KID: KEY.public_key()}, env))
+    assert (body.args.request_id, body.args.decision, body.args.reason_code) == (request_id, "rejected", "by_parent")
+    verdict = verifier.check(env)
+    assert isinstance(verdict, CommandRejected) and verdict.code == "unknown_kind"
+
+    grant = verifier.check(_signer().sign(_record(args={"minutes": 15, "request_id": request_id})))
+    assert isinstance(grant, CommandAccepted), grant
+    assert (grant.command.args.minutes, grant.command.args.request_id) == (15, request_id)
