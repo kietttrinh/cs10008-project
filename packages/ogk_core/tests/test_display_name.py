@@ -28,6 +28,10 @@ ACCEPTED = [
     "Mr. 2",
     "Bố mẹ 4 bé",
     "Ba 789",
+    "Bố 9 Khoa",  # review #145 round 2: "9" no longer reads as "g" ("bo9khoa" held "ogk")
+    "Nhà số 9 Kim",
+    "Cô 9K",
+    "H3th0n9",  # the accepted trade-off of dropping "9"
 ]
 
 
@@ -110,8 +114,8 @@ def test_display_name_mixed_script_rejected() -> None:
         "Hệ thống OGK",
         "Bố mẹ (OGK)",
         "Thế Thông",  # accepted limit: "hethong" once the spaces are gone
-        "Sys7em",  # review #145: 4, 7, 8 and 9 read as letters too
-        "H3th0n9",
+        "Sys7em",  # review #145: "7" reads as "t" too
+        "H3th0ng",
         "5y5t3m",
     ],
 )
