@@ -161,13 +161,24 @@ def test_nt3_request_presenter_pending_ttl_disconnect_and_request_id_matching() 
     assert timed_out.can_send is True
     assert "No reply yet" in timed_out.status_text
 
-    # 5) Bridge disconnect releases pending lock immediately
+    # 5) Bridge disconnect releases pending lock immediately and clears stale pending banner
     p.submit()
     assert p.more_time_pending is True
+    p.apply_update(ipc.RequestUpdate(request_id="req-disc", status="pending", kind="more_time"))
     disconnected = p.on_disconnected()
     assert p.more_time_pending is False
     assert disconnected.can_send is True
     assert disconnected.inputs_enabled is True
+    assert disconnected.status_kind == ""
+
+    # 6) Send failure releases lock and shows retryable error
+    p.submit()
+    assert p.more_time_pending is True
+    failed = p.mark_send_failed("more_time")
+    assert p.more_time_pending is False
+    assert failed.can_send is True
+    assert failed.status_kind == "error"
+    assert "Cannot reach OGK" in failed.status_text
     assert not tr.missing
 
 

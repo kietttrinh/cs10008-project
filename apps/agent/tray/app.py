@@ -123,6 +123,10 @@ class TrayApp(QObject):
         self.request_dialog.on_disconnected()
         self.lock_window.on_disconnected()
 
+    def on_request_send_failed(self, kind: RequestKind) -> None:
+        """Show inline retryable error when a submitted ChildRequest fails to send."""
+        self.request_dialog.show_send_failed(kind)
+
     def _on_menu_view(self, name: str) -> None:
         if name == "today":
             self.popup.show_today_near(self.icon.geometry())
@@ -167,8 +171,12 @@ class TrayApp(QObject):
             self.icon.setToolTip(effect.tooltip)
         self.popup.refresh(self.presenter.popup_snapshot())
         if effect.toast is not None:
-            suppress_toast = isinstance(msg, ipc.RequestUpdate) and self.request_dialog.isVisible()
-            if not suppress_toast:
+            displayed_in_dialog = (
+                isinstance(msg, ipc.RequestUpdate)
+                and self.request_dialog.isVisible()
+                and msg.kind == self.request_dialog.presenter.kind
+            )
+            if not displayed_in_dialog:
                 self.icon.showMessage(*effect.toast, self.icon.icon())
         if effect.blocked is not None:
             self.blocked_window.open_decision(effect.blocked)

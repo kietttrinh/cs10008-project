@@ -541,10 +541,27 @@ def test_nt3_request_dialog_opens_submits_and_shows_update(qapp, tmp_path):
     app.on_disconnected()
     assert dlg.presenter.more_time_pending is False
     assert dlg.send_btn.isEnabled()
+
+    # Pipe send failure unlocks more_time and shows retryable error instead of locking
+    from tray.__main__ import LivePipeAdapter
+    from tray.bridge import NamedPipeBridge
+    from tray.desktop import FakeDesktopMonitor
+
+    disconnected_bridge = NamedPipeBridge(transport_factory=lambda: None, session_id=1)  # type: ignore[arg-type,return-value]
+    adapter = LivePipeAdapter(app, disconnected_bridge, FakeDesktopMonitor())
+    dlg.send_btn.click()
+    assert dlg.presenter.more_time_pending is False
+    assert dlg.send_btn.isEnabled()
+    assert "Cannot reach OGK" in dlg.status_label.text()
+    app.child_request_submitted.disconnect(adapter._on_request_submitted)
+    adapter.stop()
     dlg.dismiss()
 
     # wrong_block mode rejects URLs/free text, shrinks height cleanly, accepts domain, and resets input
     app.open_request("wrong_block")
+    # While wrong_block is visible, an incoming more_time approval MUST still show a tray toast
+    app.handle(ipc.RequestUpdate(request_id="r3", status="approved", kind="more_time", minutes=20))
+    assert len(toasts) == 2
     assert dlg.isVisible()
     assert dlg.sizeHint().height() < more_time_h
     assert dlg.height() == dlg.sizeHint().height()

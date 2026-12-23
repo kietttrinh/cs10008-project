@@ -47,6 +47,7 @@ class LivePipeAdapter(QObject):
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
+        self._tray = tray
         self.bridge = bridge
         self.controller = LiveTrayController(bridge, desktop)
         self._thread: threading.Thread | None = None
@@ -59,8 +60,12 @@ class LivePipeAdapter(QObject):
         self.disconnected.connect(self.report_timer.stop, Qt.ConnectionType.QueuedConnection)
         self.disconnected.connect(tray.on_disconnected, Qt.ConnectionType.QueuedConnection)
         tray.open_view.connect(self.controller.on_view)
-        tray.child_request_submitted.connect(self.controller.on_request_submitted)
+        tray.child_request_submitted.connect(self._on_request_submitted)
         tray.lock_screen_shown.connect(self.controller.on_lock_shown)
+
+    def _on_request_submitted(self, req: object) -> None:
+        if not self.controller.on_request_submitted(req) and isinstance(req, ipc.ChildRequest):
+            self._tray.on_request_send_failed(req.kind)
 
     def _on_connected(self) -> None:
         self.controller.report_once()

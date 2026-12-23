@@ -78,6 +78,7 @@ QLabel#statusBanner {
 }
 QLabel#statusBanner[status="pending"] { background-color: #EFF6FF; color: #1E40AF; border: 1px solid #BFDBFE; }
 QLabel#statusBanner[status="timeout"] { background-color: #FEF3C7; color: #92400E; border: 1px solid #FDE68A; }
+QLabel#statusBanner[status="error"] { background-color: #FEE2E2; color: #991B1B; border: 1px solid #FECACA; }
 QLabel#statusBanner[status="sent"] { background-color: #DCFCE7; color: #166534; border: 1px solid #86EFAC; }
 QLabel#statusBanner[status="approved"] { background-color: #DCFCE7; color: #166534; border: 1px solid #86EFAC; }
 QLabel#statusBanner[status="rejected"] { background-color: #FEF3C7; color: #92400E; border: 1px solid #FDE68A; }
@@ -359,6 +360,10 @@ class RequestDialog(QWidget):
     def on_disconnected(self) -> None:
         """Release local pending lock when the service pipe disconnects."""
         self._apply(self.presenter.on_disconnected())
+
+    def show_send_failed(self, kind: RequestKind) -> None:
+        """Unlock and show an inline retryable error when the pipe send fails."""
+        self._apply(self.presenter.mark_send_failed(kind))
 
     def retranslate(self) -> None:
         self._apply(self.presenter.snapshot(), sync_input=False)

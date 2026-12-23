@@ -144,6 +144,7 @@
   "request.wrong_block.invalid_subject": "Enter only a domain (e.g. study.example) or app name (e.g. calc.exe), with no URL or spaces.",
   "request.status.pending": "Request sent to your parents. Waiting for a reply.",
   "request.status.pending_timeout": "No reply yet — you can ask your parents or send again.",
+  "request.status.send_failed": "Cannot reach OGK right now. Please try again.",
   "request.status.wrong_block_sent": "Sent wrong-block report for {subject} to your parents!",
   "request.status.approved_minutes": {
     "one": "Your parents approved +{formatted} minute!",
