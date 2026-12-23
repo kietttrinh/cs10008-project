@@ -8,7 +8,7 @@ block the repositories are removed, so they cannot be used outside a transaction
 T-012: a commit that revoked devices evicts them from the ``DeviceStatusCache`` right after it
 succeeds, so no use case can forget to, and a rolled-back revoke evicts nothing.
 
-Owner: SV-Server · Task: T-011, T-012, T-040, T-044, T-050, T-094
+Owner: SV-Server · Task: T-011, T-012, T-040, T-044, T-046, T-050, T-094
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from ogk_server.auth.device_cache import DeviceStatusCache
 from ogk_server.infra.account_repos import SqlParentRepo, SqlSessionRepo
 from ogk_server.infra.audit import SqlAuditRepo
+from ogk_server.infra.purge_repos import SqlPurgeRepo
 from ogk_server.infra.repositories import (
     SqlChildRepo,
     SqlCommandRepo,
@@ -34,8 +35,10 @@ from ogk_server.infra.repositories import (
     SqlRefreshTokenRepo,
     SqlRemovalRepo,
     SqlReportRepo,
+    SqlRequestRepo,
     SqlRollupRepo,
 )
+from ogk_server.infra.retention_repos import SqlHistoryRepo, SqlRetentionRepo
 from ogk_server.infra.ws_hub import CLOSE_REVOKED, InMemoryCommandHub
 
 _REPOS = (
@@ -45,10 +48,14 @@ _REPOS = (
     "devices",
     "profiles",
     "removals",
+    "purges",
+    "history",
+    "retention",
     "enroll_codes",
     "refresh_tokens",
     "policies",
     "commands",
+    "requests",
     "events",
     "rollups",
     "reports",
@@ -65,10 +72,14 @@ class SqlUnitOfWork:
     devices: SqlDeviceRepo
     profiles: SqlProfileRepo
     removals: SqlRemovalRepo
+    purges: SqlPurgeRepo
+    history: SqlHistoryRepo
+    retention: SqlRetentionRepo
     enroll_codes: SqlEnrollCodeRepo
     refresh_tokens: SqlRefreshTokenRepo
     policies: SqlPolicyRepo
     commands: SqlCommandRepo
+    requests: SqlRequestRepo
     events: SqlEventRepo
     rollups: SqlRollupRepo
     reports: SqlReportRepo
@@ -105,10 +116,14 @@ class SqlUnitOfWork:
         self.devices = SqlDeviceRepo(self._session)
         self.profiles = SqlProfileRepo(self._session)
         self.removals = SqlRemovalRepo(self._session)
+        self.purges = SqlPurgeRepo(self._session)
+        self.history = SqlHistoryRepo(self._session)
+        self.retention = SqlRetentionRepo(self._session)
         self.enroll_codes = SqlEnrollCodeRepo(self._session)
         self.refresh_tokens = SqlRefreshTokenRepo(self._session)
         self.policies = SqlPolicyRepo(self._session)
         self.commands = SqlCommandRepo(self._session)
+        self.requests = SqlRequestRepo(self._session)
         self.events = SqlEventRepo(self._session)
         self.rollups = SqlRollupRepo(self._session)
         self.reports = SqlReportRepo(self._session)

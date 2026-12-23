@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Callable, Sequence
+from ipaddress import ip_address
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 import structlog
@@ -45,6 +46,17 @@ def make_dns_block_publisher(bus: EventBus) -> Callable[[str, Verdict], None]:
             bus.publish_nowait(DomainBlocked(suffix, verdict.category, verdict.reason, verdict.set_by))
 
     return on_block
+
+
+def _query_subject(name: str) -> str | None:
+    subject = normalize_domain(name)
+    if subject is None or "." not in subject:
+        return None  # Block events can use a one-label suffix, but site usage needs a registrable name.
+    try:
+        ip_address(subject)
+    except ValueError:
+        return subject
+    return None
 
 
 def _uuid(value: str | UUID | None) -> UUID | None:
@@ -167,13 +179,25 @@ class EventRecorder(Module):
         when its seconds were counted, so a later policy change cannot relabel them. A bucket without a
         usable child id is skipped. A failed write drops these seconds and never touches enforcement.
         """
+        self._record_buckets(buckets, "app_stop")
+
+    def record_domain_usage(self, buckets: Sequence[ClosedBucket]) -> None:
+        """Write site activity using the same batch transaction as foreground usage."""
+        self._record_buckets(buckets, "domain_query")
+
+    def _record_buckets(self, buckets: Sequence[ClosedBucket], kind: EventType) -> None:
         if self._device_id is None:
             return
         now = self.ctx.trusted_time.now()
         events: list[UsageEvent] = []
         for bucket in buckets:
             child_id = _uuid(bucket.context.child_id)
-            if child_id is None or bucket.seconds <= 0:
+            subject = (
+                _query_subject(bucket.subject)
+                if kind == "domain_query"
+                else usage_subject(bucket.subject, allow_other=True)
+            )
+            if child_id is None or subject is None or bucket.seconds <= 0:
                 continue
             events.append(
                 UsageEvent(
@@ -181,8 +205,8 @@ class EventRecorder(Module):
                     ts=bucket.start,
                     device_id=self._device_id,
                     child_id=child_id,
-                    type="app_stop",
-                    subject=usage_subject(bucket.subject, allow_other=True),
+                    type=kind,
+                    subject=subject,
                     duration_sec=min(bucket.seconds, 86400),
                     policy_id=_policy_uuid(bucket.context.policy_id),
                 )

@@ -51,12 +51,31 @@ ALLOWED_KEYS: frozenset[str] = frozenset(
         # Urgent commands (T-044): ``pushed`` is a boolean, ``closed`` a WebSocket close code.
         "closed",
         "pushed",
+        # Counts of one child-request expiry round (T-048): integers, never a request id or subject.
+        "expired",
+        "notices",
         # Unbinding a child (T-094): a boolean, whether the device has no child left; ``revoked`` an integer,
         # the idle PCs revoked in one round.
         "device_idle",
         "revoked",
         # How many rows an audit page returned (T-047): an integer, never a row, an id or a value.
         "rows",
+        # T-046, integers only: PCs that must purge a child's queue, uploads refused while a purge is open,
+        # and the rows each step of the retention round deleted (never a row, a subject or a time).
+        "devices",
+        "history",
+        "purge_pending",
+        "events",
+        "rollups",
+        "requests",
+        "policies",
+        "commands",
+        "removals",
+        "sessions",
+        "refresh_tokens",
+        "enroll_codes",
+        "accounts",
+        "audit",
     }
 )
 

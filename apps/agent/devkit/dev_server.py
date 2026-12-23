@@ -16,6 +16,7 @@ import json
 import secrets
 import uuid
 import zlib
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -31,6 +32,7 @@ from fastapi import (
     FastAPI,
     Header,
     HTTPException,
+    Query,
     Request,
     Response,
     WebSocket,
@@ -596,9 +598,23 @@ def _register_dev_read_routes(router: APIRouter, state: DevServerState) -> None:
     async def dev_events_count(
         x_dev_token: Annotated[str | None, Header(alias="X-Dev-Token")] = None,
         authorization: Annotated[str | None, Header()] = None,
-    ) -> dict[str, int]:
+        subject_suffix: Annotated[str | None, Query(min_length=1, max_length=253)] = None,
+    ) -> dict[str, Any]:
+        """Count uploaded events, optionally only those whose subject is `subject_suffix` or a name under it.
+
+        Why the filter: an acceptance row on a real VM uses a reserved name (`news.example`, `notepad.exe`), so
+        the background traffic of the machine cannot satisfy or spoil the row.
+        """
         _require_admin(state, x_dev_token, authorization)
-        return {"count": len(state.seen_events)}
+        events = list(state.seen_events.values())
+        if subject_suffix is not None:
+            wanted = subject_suffix.lower()
+            # Match whole labels: `dailynews.example` must not count for the suffix `news.example`.
+            events = [
+                e for e in events if (subject := str(e.subject).lower()) == wanted or subject.endswith("." + wanted)
+            ]
+        by_type = Counter(str(event.type) for event in events)
+        return {"count": len(events), "by_type": dict(by_type)}
 
     @router.get("/acks")
     async def dev_acks(
