@@ -56,10 +56,10 @@ async def test_f3_4_retention_events_rollups_requests_at_90_days(
     family = await seed()
     now = clock.wall()
     await add_history(family, at=now - 91 * DAY)
-    await add_history(family, at=now - 89 * DAY)
     async with db.sessions() as session, session.begin():  # a decided request is deleted by created_at too (D4)
-        old = (await session.scalars(select(ChildRequest).where(ChildRequest.created_at < now - 90 * DAY))).one()
-        old.status, old.decided_at = "approved", now - 2 * DAY
+        old = (await session.scalars(select(ChildRequest))).one()
+        old.status, old.decided_at, old.decision_code = "approved", now - 2 * DAY, "by_parent"
+    await add_history(family, at=now - 89 * DAY)  # after: T-048 allows one pending `more_time` per child
     report = await _apply(db, clock)()
     assert (report.counts["events"], report.counts["rollups"], report.counts["requests"]) == (1, 1, 1)
     assert await _values(db, UsageEvent.ts) == {now - 89 * DAY}

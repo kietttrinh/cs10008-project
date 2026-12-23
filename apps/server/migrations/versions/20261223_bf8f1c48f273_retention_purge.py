@@ -15,7 +15,7 @@ app imports); ``test_migrations.py`` compares this path with ``create_all``. The
 strict trigger and drops the table and the columns.
 
 Revision ID: bf8f1c48f273
-Revises: 7e3a91c4d5b2
+Revises: 7d3e5b19c0a4
 Create Date: 2026-12-23 12:00:00
 
 Owner: SV-Server · Task: T-046
@@ -27,7 +27,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "bf8f1c48f273"  # pragma: allowlist secret (Alembic revision id, not a secret)
-down_revision: str | Sequence[str] | None = "7e3a91c4d5b2"  # pragma: allowlist secret (Alembic revision id)
+down_revision: str | Sequence[str] | None = "7d3e5b19c0a4"  # pragma: allowlist secret (Alembic revision id)
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

@@ -1,4 +1,4 @@
-<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: e28964bed4531054c2d1d6ac02a4842f1d7216731daa2fe1bb03a95fb0cab904 — update this file whenever the source changes -->
+<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 9a1794f85f37e358f194c155ba2a54f7aa10209c6779c85f8696d71aff81fbdf — update this file whenever the source changes -->
 # 03 — Analysing the project from a Computer Networks perspective
 
 > This is the **main grading focus** ("systems and network programming techniques"). Each OGK feature is dissected along the layered model, with real byte counts and references to the lecture slides of **Kurose & Ross, *Computer Networking: A Top-Down Approach*, v9.0** in the form `[Ch-slide]`, e.g. `[2-76]` = Chapter 2, slide 76.
@@ -59,15 +59,17 @@ Slides `[1-72]`…`[1-76]` illustrate encapsulation like Matryoshka dolls: messa
 | Layer | Component | Bytes | Notes |
 |------|-----------|------|---------|
 | Application | Heartbeat JSON body | ~250 | see the payload in [02 §6.1](02_ARCHITECTURE.md) |
-| Application | HTTP/2 HEADERS frame (9 B header + HPACK) | ~9 + 25 | From the 2nd request on, HPACK uses the **dynamic table** → `:method POST`, `:path /api/v1/heartbeat`, `authorization` shrink to a few index bytes |
+| Application | HTTP/2 HEADERS frame (9 B header + HPACK) | ~9 + 316 | From the 2nd request on, HPACK uses the **dynamic table** → `:method POST`, `:path /api/v1/heartbeat` and the other fields shrink to ≈ 11 B of index bytes. **`authorization` never does:** the `h2` library under `httpx` sends it as a *never-indexed* literal, so the whole bearer token (≈ 367 characters, ≈ 301 B after Huffman coding) is repeated in every request (measured with `h2` 4.4.1, see below) |
 | Application | HTTP/2 DATA frame header | 9 | |
 | Security | TLS 1.3 record: header 5 + content-type 1 + AEAD tag 16 | 22 | AES-128-GCM / ChaCha20-Poly1305 |
 | Transport | TCP header | 20 | Plus 12 B if timestamps are enabled (on by default on Linux, off by default on Windows) |
 | Network | IPv4 header | 20 | Protocol = 6 (TCP), TTL = 128 (Windows) |
 | Link | Ethernet II: 14 header + 4 FCS | 18 | Wi-Fi: ~24–30 MAC + 8 LLC/SNAP + 16 CCMP + 4 FCS ≈ 54 |
-| **Total** | | **≈ 375 (Ethernet) / ≈ 410 (Wi-Fi)** | "Useful payload" efficiency ≈ 250/375 ≈ **67%** |
+| **Total** | | **≈ 665 (Ethernet) / ≈ 700 (Wi-Fi)** | "Useful payload" efficiency ≈ 250/665 ≈ **38%** |
 
 (Single-profile PC. On a PC shared by several children the heartbeat body grows by 42 B per profile in each direction, see §10.3.)
+
+**Why the token is never compressed.** If a secret shared a compression context with data an attacker can influence, the size of the compressed headers would leak the secret one guess at a time (the CRIME attack on TLS compression, and the same idea against HPACK). HTTP/2 therefore lets a sender mark a field *never-indexed* (RFC 7541 §6.2.3), and `h2` does so by default for `authorization` and `proxy-authorization`. The cost is ≈ 290 B per authorized request (heartbeat, events, `GET /policy`); the token refresh sends no bearer token and is not affected. Measured: three heartbeats on one connection give HPACK blocks of 393, 316 and 316 B; with the token indexed they would be 392, 11 and 11 B. The access token changes every 15 minutes anyway, so indexing would save the bytes only between two renewals. Lab L11 checks the 316 B in a capture.
 
 **Comparison with HTTP/1.1 without keep-alive** (the naive approach with `requests.post()` every minute):
 
@@ -75,9 +77,9 @@ Slides `[1-72]`…`[1-76]` illustrate encapsulation like Matryoshka dolls: messa
 |--|--------------------------|--------------------------------|
 | Handshake | 0 RTT (connection already exists) | TCP 3-way handshake **1 RTT** `[3-104]` + TLS 1.3 **1 RTT** `[2-56]` |
 | Handshake bytes | 0 | SYN/SYN-ACK/ACK ~ 3 × 66 B + ClientHello ~ 300 B + ServerHello+Certificate+Verify+Finished ~ 1.5–4 KB + closing FIN ×4 |
-| HTTP headers | ~25 B (HPACK) | ~250–400 B of text repeated every time |
-| Per heartbeat | ≈ 0.9 KB (req + resp + ACK) | ≈ 4–6 KB |
-| One day (1 440 times) | **≈ 1.3 MB** | ≈ 6–9 MB |
+| HTTP headers | ~316 B (HPACK: ≈ 11 B of indexes + the never-indexed token) | ~600–700 B of text repeated every time (the token alone is 374 B) |
+| Per heartbeat | ≈ 1.2 KB (req + resp + ACK) | ≈ 4.3–6.3 KB |
+| One day (1 440 times) | **≈ 1.7 MB** | ≈ 6–9 MB |
 | CPU | Symmetric encryption only | Plus ECDHE + certificate signature verification every minute |
 | TIME_WAIT on the server | None | 1 440 sockets/day/agent in TIME_WAIT `[3-106]` |
 
@@ -707,34 +709,34 @@ Nodal delay = processing + queuing + transmission + propagation `[1-47]`…`[1-4
 
 | Item | Calculation | MB/day |
 |---------|------|---------|
-| Heartbeat (WS up, 50–60 s beat) | 1 440–1 570 × ~0.9 KB | 1.3–1.4 |
+| Heartbeat (WS up, 50–60 s beat) | 1 440–1 570 × ~1.18 KB (≈ 0.29 KB of it is the never-indexed token, §2) | 1.7–1.85 |
 | Agent WS ping/pong (25 s) | 3 456 × ~0.22 KB | 0.75 |
 | Server ping (120 s) | 720 × ~0.2 KB | 0.15 |
-| Events | ~300 events × ~290 B = 90 KB plain, ≈ 11 KB gzip, plus a receipt of ≈ 12 KB, if they go up in a few large batches. Today's agent flushes on every sync round that has events (≈ 150–300 requests a day × ≈ 0.9 KB of headers and framing + ≈ 330 B per event) | < 0.1 batched; 0.24–0.37 today |
+| Events | ~300 events × ~290 B = 90 KB plain, ≈ 11 KB gzip, plus a receipt of ≈ 12 KB, if they go up in a few large batches. Today's agent flushes on every sync round that has events (≈ 150–300 requests a day × ≈ 1.2 KB of headers and framing + ≈ 330 B per event) | < 0.1 batched; 0.28–0.46 today |
 | Policy (when changed) | per download, per device and profile: ≈ 1 KB without lists; ≈ 20 KB for a 6–11 child with a 250-row catalog (T-032); ≈ 0.16 MB at the server's caps; saves between two beats coalesce into one download; a renewal (~every 4 days) is a full download | < 0.05 (typical); ≈ 0.4 (20 separate edits, 250 rows) |
 | `deprovision` (T-094, per removal) | 393 B JSON once (WS frame 477 B on Ethernet, 82 % payload), plus ≈ 0.35 KB ack; an agent without the kind refuses with `unknown_kind` and gets it once an hour: 24 × (393 B + ack) ≈ 18 KB/day; an agent that drops it without answering gets it on the ≈ 6 beats of its 5-minute life once an hour: 24 × 6 × 393 B ≈ 57 KB/day | < 0.06 |
 | `purge` (T-046, per PC and clear) | 387 B JSON once (WS frame 471 B on Ethernet, 82 % payload), plus ≈ 0.35 KB ack; a refusal is retried once an hour: 24 × (471 B + ack) ≈ 20 KB/day; an agent that drops it without answering gets it on every heartbeat, ≈ 0.56 MB/day (WS up) to 3.3 MB/day (WS down) | < 0.03 (≈ 3.3 when dropped silently) |
 | Token refresh | 96 × ~0.93 KB (on the existing HTTP/2 connection) | ≈ 0.09 |
 | Upstream DNS | Same with or without OGK (the cache even reduces it) | — |
-| **Total, WS up** | | **≈ 2.4 MB** with batched events (< 3 MB, goal G6); **≈ 2.6–2.8 MB** with today's per-round flushes |
+| **Total, WS up** | | **≈ 2.94 MB** with batched events (1 570 beats + pings + events + token refresh, the same figure as the 1-profile row below; < 3 MB, goal G6, with little margin: a day with a policy change or a removal adds up to ≈ 0.1 MB); **≈ 3.1–3.3 MB** with today's per-round flushes (above G6) |
 
-**WS down.** The agent beats every 10 s, so 8 640 × 0.885 KB ≈ **7.6 MB/day** of heartbeats; with events, policy and token refresh (no WS ping/pong) the total is ≈ **7.8 MB/day**. The G6 total of 2.4 MB therefore holds only with the WS up; with the WS down for long it is exceeded by design, and the demo must say so. (The heartbeat limit, 12/min/device with burst 6, is not reached: 6 beats a minute.)
+**WS down.** The agent beats every 10 s, so 8 640 × 1.18 KB ≈ **10.2 MB/day** of heartbeats; with events, policy and token refresh (no WS ping/pong) the total is ≈ **10.4 MB/day**. The G6 total of 2.94 MB therefore holds only with the WS up; with the WS down for long it is exceeded by design, and the demo must say so. (The heartbeat limit, 12/min/device with burst 6, is not reached: 6 beats a minute.)
 
 Large lists change the Policy row: about 15 downloads of a policy at the server's caps (≈ 0.16 MB each) in one day already push the WS-up total past G6, so few saves matter there. Caddy's `encode` does not help the agent, which sends `Accept-Encoding: identity`, so the whole body crosses the wire (T-020 measurement: a signature covers the whole body, so a delta is not possible without a protocol change).
 
-To reduce further: raise the ping to 45 s if the router allows it, or open the WS only while someone is using the PC.
+To reduce further: a shorter access token (every authorized request carries it in full: its claims hold `iss` and `iat`, which the agent does not need, plus two 36-character UUIDs), the heartbeat sent as one WebSocket frame while the WS is up (no HTTP headers at all), the ping raised to 45 s if the router allows it, or the WS opened only while someone is using the PC.
 
-**Several profiles on one PC (T-084).** A PC with one profile sends the heartbeat above unchanged. With several profiles the request adds `active_child_id` and `policy_versions` and the response adds `latest_policy_versions`; each extra profile costs 42 B in each direction. Measured on the example payloads of [02 §6.1](02_ARCHITECTURE.md) (compact JSON, 535 B of transport overhead per beat, 1 570 beats and 1.09 MB of other traffic a day (including the 0.15 MB server ping), 24 h on Ethernet):
+**Several profiles on one PC (T-084).** A PC with one profile sends the heartbeat above unchanged. With several profiles the request adds `active_child_id` and `policy_versions` and the response adds `latest_policy_versions`; each extra profile costs 42 B in each direction. Measured on the example payloads of [02 §6.1](02_ARCHITECTURE.md) (compact JSON, 826 B of transport overhead per beat including the never-indexed token of §2, 1 570 beats and 1.09 MB of other traffic a day (including the 0.15 MB server ping), 24 h on Ethernet):
 
 | Profiles on the PC | Request | Response | Per beat | MB/day |
 |---|---|---|---|---|
-| 1 | 239 B | 111 B | 885 B | 2.48 |
-| 2 | 399 B | 221 B | 1.16 KB | 2.90 |
-| 3 | 441 B | 263 B | 1.24 KB | 3.04 (above G6) |
-| 4 | 483 B | 305 B | 1.32 KB | 3.17 (above G6) |
-| 8 | 651 B | 473 B | 1.66 KB | 3.69 (above G6) |
+| 1 | 239 B | 111 B | 1.18 KB | 2.94 |
+| 2 | 399 B | 221 B | 1.45 KB | 3.36 (above G6) |
+| 3 | 441 B | 263 B | 1.53 KB | 3.49 (above G6) |
+| 4 | 483 B | 305 B | 1.61 KB | 3.62 (above G6) |
+| 8 | 651 B | 473 B | 1.95 KB | 4.15 (above G6) |
 
-These are normal-operation figures (1 570 beats a day; the 535 B covers HTTP/2, TLS, TCP, IP, Ethernet framing and the ACK). At the fastest allowed beat (50 s, 1 728 a day) 2 profiles give 3.09 MB/day and 1 profile 2.62 MB/day. So G6 holds up to 2 profiles per PC in normal operation (1 at the fastest beat), as long as events go up in batches. With today's per-round event flushes add 0.19–0.32 MB/day to every row: 1 profile then gives ≈ 2.7–2.8 MB (≈ 2.8–2.9 MB at the fastest beat) and 2 profiles ≈ 3.1–3.2 MB (above G6), so G6 with 2 profiles also needs the agent to batch its flushes (SV-Client follow-up, T-014); a larger limit needs a 300 s server ping (`--ws-ping-interval 300`, about 0.06 MB/day, a dead agent found within ≤ 320 s, 3 profiles ≈ 2.95 MB), the 45 s agent ping or a heartbeat that sends `policy_versions` only when it changed (spec `docs/specs/T-084.md` D9).
+These are normal-operation figures (1 570 beats a day; the 826 B covers HTTP/2 including the token, TLS, TCP, IP, Ethernet framing and the ACK). At the fastest allowed beat (50 s, 1 728 a day) 1 profile gives 3.12 MB/day and 2 profiles 3.59 MB/day. So G6 holds only for a PC with 1 profile in normal operation (2.94 MB, little margin), and only if events go up in batches; it does not hold at the fastest beat or with 2 profiles or more. With today's per-round event flushes add 0.23–0.41 MB/day to every row: 1 profile then gives ≈ 3.2–3.35 MB (above G6). Getting back under G6 needs the agent to batch its flushes (SV-Client follow-up, T-014) and at least one of: a shorter access token, the heartbeat over the WS while it is up, a 300 s server ping (`--ws-ping-interval 300`, about 0.06 MB/day instead of 0.15, a dead agent found within ≤ 320 s), the 45 s agent ping, or a heartbeat that sends `policy_versions` only when it changed (spec `docs/specs/T-084.md` D9).
 
 ### 10.4 Child PC resources
 
@@ -777,6 +779,16 @@ Nine parent routes (`POST …/preset`; `PUT …/categories/{category}`; `PUT|DEL
 
 The worker that fills `daily_rollup` sends nothing on the network while the database is a local SQLite file; with PostgreSQL on another host its reads become app ↔ database traffic (about 100 B per event row). It shares SQLite's single write lock with heartbeats and event uploads: a first version that read and grouped events inside its write transaction delayed a concurrent write by up to 1.7 s with 20 children after a restart (measured), so the rollup now reads through a read-only session, groups in a thread, pauses 20 ms between children, and only the final DELETE + INSERT holds the lock `[3-138]`. The thread does not cover the read itself: turning rows into Python objects runs on the event loop, and 270 k rows of one child read in one go stalled it 0.69 s (measured, review of PR #121), which every heartbeat and report waiting on that process would feel. The rows are now read in chunks of 1 000 with a yield after each, and the worst stall is ≈ 60 ms (measured, same data). After a restart the first round waits 45 s, so the 90-day catch-up does not meet the agents that come back from backoff at the same moment, and the rounds keep the 90-day window until one finishes with no failure. The report is updated hourly: application time appears only after the agent sends an `app_stop` bucket, one per hour (T-103), so it trails the child's PC by up to one bucket (1 h) + the upload with the next heartbeat (≤ 60 s) + one rollup round (≤ 5 min).
 
+### 10.8 Child request budget (T-048)
+
+The tray's "more time" or "blocked by mistake" becomes one `POST /api/v1/requests` from the agent on its pooled HTTP/2 connection `[2-25]`, `[2-49]`. The JSON body is 148 B for `more_time` (151–383 B for `wrong_block`). The HEADERS frame is ≈ 320 B, because the h2 library sends `authorization` as never-indexed, so the device token goes literal every time. That makes ≈ 567 B per request on Ethernet (payload efficiency ≈ 26 %), plus a 20 B reply. The `eid` makes a resend safe: the first copy gets 201, a resend after a lost reply gets 200 with the current state, so the agent's retries (2–60 s backoff with jitter, honouring `Retry-After`) never create a second request `[3-86]`.
+
+The parent's dashboard polls `GET /children/{cid}/requests` every 3 s while the page is visible: ≈ 350 B each way per poll, ≈ 7 KB/min. The route answers `no-store`, so a 304 happens only when the dashboard script keeps the `ETag` and sends `If-None-Match` itself `[2-48]`; the usual answer is an empty list (12 B), so the tag saves little. A request is visible ≤ 3 s + 2 RTT after the click (≈ 3.2 s on 4G), within NT3's 5 s; a cold agent connection adds 2 RTT (TCP + TLS 1.3, `[3-104]`). Each poll takes one token of the parent's session bucket (60/min), so several open tabs could leave the decision POST with a 429: the dashboard polls only while the page is visible.
+
+The answer goes back as a signed command on the agent's WebSocket, pushed right after the commit `[4-64]`…`[4-68]`: 474 B for `add_minutes`, 481 B for a system `request_decided`, 513 B with a parent's name, ≈ 597 B on Ethernet. Tap → tray takes ≈ 0.1–0.5 s. With the socket down, the command waits for the next heartbeat (≤ 10 s + 1.5 RTT); a half-open socket is noticed after ≤ 45 s (ping 25 s + timeout 20 s). Both miss 5 s but stay well inside the 5-minute life of `add_minutes` and the 12-hour life of `request_decided`. An approved report also publishes a new policy: the `refresh_policy` nudge delivers it in < 1 s, the heartbeat in ≤ 60 s + 1.5 RTT (§10.2).
+
+An unanswered request ends after 30 minutes (a report after 24 hours) plus at most one 60 s sweep; an approval that never reached the PC is followed by one `not_delivered` about 8 minutes later (5-minute life + 2-minute grace + the sweep). A typical child (3 time requests and 2 reports a day) costs ≈ 12 KB/day, plus ≈ 20 KB for the policy download of each approved report: far below the daily budget of §10.3. The sweep is one write transaction of at most 500 + 500 rows and shares SQLite's write lock with heartbeats, like the rollup `[3-138]`.
+
 ## 11. Wireshark labs
 
 > Only perform these on the team's own machines in the lab. Do not capture packets on other people's networks.
@@ -799,6 +811,7 @@ The worker that fills `daily_rollup` sends nothing on the network while the data
 | L14 Rule edit → coalesced download (T-032, lab only) | Server loopback (Caddy → Uvicorn, plain HTTP/1.1) and the server's Ethernet; start the server with `OGK_CATEGORIES_FILE` pointing at a 250-row CSV of `*.test` / `*.example` names only (the 3-row file fits IW10 and hides the effect) | loopback: `tcp.port == 8000 && (http.request.uri matches "/api/v1/(heartbeat\|policy\|children/)" \|\| http.response)`; Ethernet: `ip.addr == <agent> && tcp.srcport == 443 && tcp.len > 0` | Note T0 and run `OGK_ENV=dev uv run python tools/dev_enroll_code.py --preset 6-11`. (1) Find the heartbeat with the new `latest_policy_version` and the `GET /policy` 200 after it: `Content-Length` (estimate 18.8 KB), server segments in the burst (estimate 13), flights in Statistics → TCP Stream Graphs → Stevens (estimate 2)? What does `sysctl net.ipv4.tcp_slow_start_after_idle` say; set it to 0 and repeat: what changes? (2) Within 10 s run `--domain kidsgame.test games block`, `--domain chat.test social block`, `--domain kidsgame.test games allow`, then the last command again: how many versions exist, how many `GET /policy` did the agent send with which `If-None-Match` and `ETag`, why does the 4th command create no version and no download, is there a SYN between edit and delivery? (3) Compare a child created at 8 (preset in v1) with one created at 16: `Content-Length` and segments; confirm `accept-encoding: identity` and no `content-encoding`; save the body and run `gzip -c \| wc -c`: would it fit IW10? Then add `tc qdisc add dev eth0 root tbf rate 256kbit burst 32kbit latency 400ms` and time the download at the caps. |
 | L15 Parent report (T-041, lab only) | Server loopback (Caddy → Uvicorn, plain HTTP/1.1) and, for the bytes, the parent's Wi-Fi with the browser started with `SSLKEYLOGFILE` | Loopback: `tcp.port == 8000 && http && (http.request.uri contains "/report/" \|\| http.request.uri contains "/heartbeat" \|\| http.response)`; browser: `tcp.port == 443 && (http2.headers.path contains "/report/" \|\| http2.type == 0)` | (1) Length of the DATA frame of `/report/today` against `Content-Length` on the loopback (≈ 2.3 KB): how many TLS records and TCP segments carry it, what is the payload efficiency (compare with §10.7), is there a `content-encoding` header (is Caddy `encode` on) and how big is the body then, does the response fit in IW10 or is there a one-RTT pause inside it? (2) Are today and week on the same `tcp.stream` with different HTTP/2 stream ids? Split the time from the request HEADERS to the response HEADERS into network (SYN→SYN-ACK RTT) and server (`http.time` on the loopback); check `cache-control: no-store` and no `etag`, then press Back or reload: does the browser send the request again? (3) Seed about 20 children with 90 days of events (`*.example` subjects) and restart the server; the first round starts ≈ 45 s later. From 45 s to 50 s send `POST /heartbeat` from a dev agent while you reload the report: which one slows down and by how much, and is it more than one chunk (≈ 60 ms)? Explain with `BEGIN IMMEDIATE` against WAL reads, then repeat with `OGK_ROLLUP_SEC=0`. |
 | L16 Unbind → `deprovision` → revoke (T-094, lab only) | The agent's NIC with the dev agent's `SSLKEYLOGFILE` loaded (as L5), or the server loopback for plain HTTP (as L10/L12) | `websocket \|\| (tcp.port == 443 && http2.type in {0 1})` | (1) Time from the `DELETE`'s HEADERS to the WS text frame: how much is RTT and how much is server time? Frame length (≈ 397 B with the WS header) and payload efficiency (compare with §10.3)? (2) Block the WS port and unbind again: which heartbeat response carries the command, after how many seconds, and is `cmd_id` the same in every response until `not_after`, then a new one? (3) After the last ack, how long until the `4403` close frame and the FINs, and what does the agent do next? |
+| L17 Child request round trip (T-048, lab only) | Server loopback (Caddy → Uvicorn, plain HTTP/1.1, no decryption) | `tcp.port == 8000 && (http.request.uri contains "/requests" \|\| http.request.uri contains "/ack" \|\| http.request.uri contains "/heartbeat" \|\| websocket)` | (1) Click "more time", then send the same body again with `curl`: compare the 201 and the 200 and their bodies. How long from the POST to the first poll 200 that lists the request? Does the browser ever send `If-None-Match`? (2) Approve: measure the time from the decision POST to the WebSocket frame; check the frame length against 474 B and the FIN, opcode and MASK bits; find the ack POST. (3) Block the agent's WebSocket (firewall the port) and approve: in which heartbeat's `pending_commands` does the command arrive, after how long, and is ≤ 5 s met? Explain with NAT and the 10 s beat. |
 
 Procedure, traffic script and capture checker for labs L1–L3, L8 and L9: `docs/guides/WIRESHARK_LABS.md`.
 
@@ -828,6 +841,7 @@ if settings.dev and (path := os.getenv("SSLKEYLOGFILE")):
 | F5 Transport channel | 5/6 (TLS) | TLS 1.3, ALPN, SNI, pinning | `[2-16]`, `[2-56]`, `[1-60]`…`[1-64]` |
 | F5 Session | 7 | Cookie HttpOnly/Secure/SameSite | `[2-32]`…`[2-41]` |
 | F3.2 Parent report | 7 + 4 | Two HTTP/2 GETs, JSON, `no-store`, IW10; server-side rollup (no network traffic) | `[2-25]`, `[2-42]`…`[2-52]`, `[3-119]`…`[3-122]`, `[1-47]`…`[1-49]` |
+| NT3 Child requests | 7 + 4 | `POST` idempotent by `eid` (201/200), polling with ETag, signed WS push with heartbeat fallback, expiry sweep | `[2-25]`, `[2-48]`, `[2-49]`, `[3-86]`, `[3-104]`, `[4-64]`…`[4-68]` |
 | Lab network | 3 + 2 | DHCP, ARP, subnet, IPv6 | `[4-44]`…`[4-57]`, `[4-70]`, `[6-44]`…`[6-47]` |
 | Wi-Fi | 2 + 1 | CSMA/CA, association | `[7-59]`…`[7-74]`, `[7-100]` |
 | Management | 7 | heartbeat/metrics ~ SNMP | `[5-107]`…`[5-109]` |

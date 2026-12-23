@@ -43,6 +43,7 @@
 | F4.5 | `test_enroll_code_expiry_and_single_use` | Dùng mã sau 10 phút / dùng 2 lần | 410 / 409 | Tự động |
 | F4.6 | `test_offline_sync_no_duplicates` + E2E | Rút mạng 10 phút, dùng máy, cắm lại | Số sự kiện server = số sự kiện agent sinh; gửi lại không trùng | Tự động ✅ (idempotent) + E2E |
 | F4.7 | `test_degraded_safe_after_7_days` | Giả lập 8 ngày | Lọc giữ; quota mềm; lịch đêm giữ | Tự động |
+| NT3 | `test_nt3_end_to_end_more_time_approved`, `test_nt3_end_to_end_wrong_block_rejected`, `test_nt3_end_to_end_more_time_expired` + E2E | Trẻ bấm "xin thêm giờ" (15 phút, làm bài tập) trên tray; phụ huynh duyệt trên điện thoại; làm lại với từ chối, với không trả lời trong 30 phút, và với một báo "chặn nhầm" được duyệt | Yêu cầu hiện trên dashboard ≤ 5 s; tray nhận câu trả lời ≤ 5 s (+15 phút, hoặc "bị từ chối"/"hết hạn"); báo chặn nhầm được duyệt thì trang đó được cho phép từ chính sách kế tiếp (≤ 60 s) | Tự động ✅ (server, qua WebSocket thật) / E2E thủ công (T-049, T-100) |
 | F6.1–F6.7 | `test_f6_*` (7 test, reference) + `check_i18n.py` | Đổi ngôn ngữ, số nhiều, lý do chặn theo người xem, fallback, `Accept-Language`, định dạng | Đúng như [08 §7](08_I18N.md) | Tự động ✅ |
 | F6.2 | E2E tray + dashboard | Mở cửa sổ ân hạn → đổi EN; dashboard đang lọc tuần → bấm EN | Chữ đổi ngay, đếm ngược/bộ lọc giữ nguyên | Thủ công / Playwright |
 | F5 | Xem §4 | | | |
@@ -87,6 +88,7 @@ Script kiểm thử là `apps/agent/devkit/dns_suite.py` (công cụ phát tri�
 | S15 | Nhánh admin còn sót | Gọi `get_owned`, tạo mã ghép nối và thu hồi thiết bị bằng actor `admin`; đăng nhập bằng một dòng `parent` có `role = "admin"` | Không dựng được actor `admin` (`ValueError`), nên không lời gọi nào tới được repository, và repository không còn nhánh `admin`; đăng nhập thất bại như sai mật khẩu (T-050) |
 | S16 | Làm cạn hạn mức mail và bot gửi form | Script đăng ký 60 email khác nhau từ nhiều IP; 10 yêu cầu đăng ký cho cùng một địa chỉ; gửi form có điền ô ẩn `homepage`; gửi form 1 giây sau khi tải trang; sau đó yêu cầu đặt lại mật khẩu cho một tài khoản có thật | Chỉ 50 mail đăng ký được gửi, có một dòng audit `mail.quota_exhausted`; cùng một địa chỉ chỉ nhận 1 mail (tối đa 3/ngày); form dính bẫy → 202, không có mail; mail đặt lại mật khẩu vẫn được gửi |
 | S17 | Máy khác đóng một lần gỡ (T-094) | Máy B ack `done` cho `cmd_id` của lệnh `deprovision` gửi tới máy A (`test_deprovision_ack_from_other_device_ignored`) | 204 (không lộ gì); lần gỡ của A vẫn mở và A không bị thu hồi |
+| S18 | Lạm dụng yêu cầu của trẻ (T-048) | Dùng token máy A gửi yêu cầu cho trẻ chỉ gắn với máy B; dùng lại `eid` của máy B; gửi 7 yêu cầu liên tiếp; với tư cách phụ huynh A, xem và quyết định yêu cầu của con phụ huynh B; duyệt và cho hết hạn một yêu cầu cùng lúc | 404 `child_not_bound`; 409 `eid_conflict`; lần thứ 7 → 429; phụ huynh A nhận 404; máy chỉ nhận đúng một kết quả |
 
 ## 5. Đo hiệu năng và tài nguyên
 

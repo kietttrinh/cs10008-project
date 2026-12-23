@@ -1,4 +1,4 @@
-<!-- source: docs/07_KNOWLEDGE_MAP.md sha256: dc8c632097e0eefb7baf0d7466ac1de42ed079c84282b28a42d7218e17d4635b — update this file whenever the source changes -->
+<!-- source: docs/07_KNOWLEDGE_MAP.md sha256: 087060891f716b938f45b425a672627a4bbf47032a8bfff02e63e14b15456429 — update this file whenever the source changes -->
 # 07 — Knowledge map and oral-defense questions
 
 > For students: what you need to know, where to learn it, where it applies in OGK, and common oral-defense questions with answer hints.
@@ -64,7 +64,7 @@ mindmap
 3. **How does the server send a "lock now" command to a child's PC behind NAT?**
    A connection cannot be opened from outside (NAT has no mapping). The agent opens a WSS connection to the server in advance and keeps it (25 s ping so the NAT mapping does not expire); the server pushes the command over the existing connection. Latency ≈ ½ RTT.
 
-4. **How many bytes does a heartbeat take on the wire? Efficiency?** → [03 §2](03_NETWORK_ANALYSIS.md): ~250 B payload, ~375 B on Ethernet, ~67%; keep-alive saves 4–6 KB each time compared with opening a new connection.
+4. **How many bytes does a heartbeat take on the wire? Efficiency?** → [03 §2](03_NETWORK_ANALYSIS.md): ~250 B payload, ~665 B on Ethernet, ~38% (the bearer token is never compressed by HPACK); keep-alive saves 4–6 KB each time compared with opening a new connection.
 
 5. **Why does DNS use UDP? When does it use TCP?** Small, 1 RTT, no handshake; if lost, ask again. TCP when the response is truncated (TC=1) or for zone transfers. DnsGuard must listen on both.
 
