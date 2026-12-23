@@ -8,7 +8,7 @@ learns that the organization acted, not which employee (T-047, option C). ``acco
 (target ``parent:<id>``) is on no page yet: the audit page lists ``child:`` and ``device:`` rows only
 (review #138). No command shows children's data, emails or secrets.
 
-Owner: SV-Server · Task: T-047, T-050
+Owner: SV-Server · Task: T-046, T-047, T-050
 """
 
 from __future__ import annotations
@@ -90,8 +90,9 @@ class AuditVerification:
 
     report: ChainReport
     anchor_seq: int | None = None
-    anchor_ok: bool | None = None  # None when no anchor was given
+    anchor_ok: bool | None = None  # None when no anchor was given, or when retention deleted its row
     missing_triggers: tuple[str, ...] = ()  # append-only triggers no longer installed (review #138)
+    anchor_pruned: bool = False  # the anchor's row is older than the 1-year retention and was deleted (T-046)
 
     @property
     def ok(self) -> bool:
@@ -103,7 +104,9 @@ class VerifyAudit:
 
     An anchor is ``(seq, hash)`` printed by an earlier run and kept *outside* the server. It catches
     what a chain cannot see by itself: a suffix rewritten with recomputed hashes, or a cut tail.
-    It also reports append-only triggers that were dropped (a writer could then edit rows again).
+    It also reports append-only triggers that were dropped (a writer could then edit rows again). An
+    anchor whose row the 1-year retention deleted is reported as pruned, not as a mismatch (T-046 D3):
+    the chain's start is then checked against the ``audit.retention_pruned`` row instead.
     Read-only, writes no audit row, and the result holds no row content: the operator gets counts,
     sequence numbers and hashes (T-085 §3.10 item 2).
     """
@@ -118,4 +121,8 @@ class VerifyAudit:
             if anchor is None:
                 return AuditVerification(report, missing_triggers=missing)
             seq, expected = anchor
-            return AuditVerification(report, seq, await r.audit.hash_of(seq) == expected, missing)
+            stored = await r.audit.hash_of(seq)
+            pruned = await r.audit.latest_prune()
+            if stored is None and pruned is not None and seq <= pruned[0]:  # gone by retention, not by tampering
+                return AuditVerification(report, seq, None, missing, anchor_pruned=True)
+            return AuditVerification(report, seq, stored == expected, missing)

@@ -77,7 +77,9 @@ def _verification_lines(result: AuditVerification) -> list[str]:
             f"audit chain OK: {report.rows} rows, seq {report.first_seq}-{report.last_seq}, "
             f"last hash {report.last_hash.hex() if report.last_hash else ''}"
         ]
-    if result.anchor_ok is not None:
+    if result.anchor_pruned:
+        lines.append(f"anchor pruned by retention at seq {result.anchor_seq}")
+    elif result.anchor_ok is not None:
         lines.append(
             f"anchor OK at seq {result.anchor_seq}"
             if result.anchor_ok

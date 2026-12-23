@@ -1,16 +1,24 @@
-"""Tests for tools/ogk_admin.py (operator CLI). Owner: SV-Server · Task: T-050."""
+"""Tests for tools/ogk_admin.py (operator CLI). Owner: SV-Server · Task: T-046, T-050."""
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import io
 import os
 import pathlib
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from ogk_server.application.ports import Actor
+from ogk_server.application.retention import STEPS, ApplyRetention
 from ogk_server.auth.email_lookup import EmailHasher
+from ogk_server.infra.audit import SqlAuditRepo
+from ogk_server.infra.clock import FixedClock
+from ogk_server.infra.db import Database
 from ogk_server.infra.models import AUDIT_TRIGGERS_SQLITE, AuditLog, Base, Child, Device, Parent
+from ogk_server.infra.uow import SqlUnitOfWork
 from pydantic import ValidationError
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
@@ -277,3 +285,31 @@ def test_f4_4_cli_verify_reports_a_dropped_trigger(database: pathlib.Path, capsy
     assert code == 1
     assert out.splitlines()[0].startswith("audit chain OK: 2 rows")
     assert out.splitlines()[-1] == "append-only triggers MISSING: audit_log_no_delete, audit_log_no_update"
+
+
+# --- verify-audit after the 1-year retention (T-046 D3) -----------------------------------------
+
+
+async def _pruned_log(database: pathlib.Path) -> str:
+    """A row ~400 days old (its ``seq:hash`` noted then), one of today, then the retention round."""
+    now = datetime(2026, 12, 23, 9, 0, tzinfo=UTC)
+    db = Database(f"sqlite+aiosqlite:///{database}")
+    try:
+        for at in (now - timedelta(days=400), now):
+            async with db.sessions() as session, session.begin():
+                await SqlAuditRepo(session, FixedClock(at)).append(Actor.system(), None, "test.row", "system:t")
+        async with db.sessions() as session:
+            old = (await session.scalars(select(AuditLog).order_by(AuditLog.seq).limit(1))).one()
+            anchor = f"{old.seq}:{old.hash.hex()}"
+        clock = FixedClock(now)
+        await ApplyRetention(SqlUnitOfWork(db.sessions, clock), clock, steps=(("audit", dict(STEPS)["audit"]),))()
+    finally:
+        await db.dispose()
+    return anchor
+
+
+def test_f4_4_cli_verify_anchor_pruned_by_retention(database: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
+    anchor = asyncio.run(_pruned_log(database))
+    code, out = _verify_line(capsys, "--anchor", anchor)
+    assert out.splitlines()[0].startswith("audit chain OK: 2 rows")  # today's row + the anchor row
+    assert (code, out.splitlines()[-1]) == (0, f"anchor pruned by retention at seq {anchor.split(':')[0]}")

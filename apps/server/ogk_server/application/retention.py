@@ -21,7 +21,7 @@ from datetime import datetime, timedelta
 import structlog
 from ogk_core.domain.clock import Clock
 
-from ogk_server.application.ports import Actor, UnitOfWork
+from ogk_server.application.ports import RETENTION_PRUNED, Actor, UnitOfWork
 
 log = structlog.get_logger(__name__)
 
@@ -31,6 +31,7 @@ PAUSE_SEC = 0.02
 HISTORY_KEEP = timedelta(days=90)  # events, daily totals, child requests, replaced policies (PRIVACY §1-3)
 COMMAND_KEEP = timedelta(days=30)  # PRIVACY §2, T-044 §3.4
 CODE_GRACE = timedelta(hours=24)  # an expired pairing code is kept one more day (D5)
+AUDIT_KEEP = timedelta(days=365)  # PRIVACY §4; the database trigger refuses rows younger than 364 days (D3)
 
 Step = Callable[[UnitOfWork, datetime, int], Awaitable[int]]
 
@@ -75,6 +76,15 @@ async def _enroll_codes(u: UnitOfWork, now: datetime, n: int) -> int:
     return await u.retention.delete_expired_codes(now - CODE_GRACE, n, _system())
 
 
+async def _audit(u: UnitOfWork, now: datetime, n: int) -> int:
+    """Oldest rows first, then one chained anchor in the same transaction (D3): the chain stays verifiable."""
+    pruned = await u.audit.prune_before(now - AUDIT_KEEP, n)
+    if pruned.rows and pruned.last_seq is not None and pruned.last_hash is not None:
+        anchor = {"through_seq": pruned.last_seq, "through_hash": pruned.last_hash.hex(), "rows": pruned.rows}
+        await u.audit.append(_system(), None, RETENTION_PRUNED, "system:audit", new=anchor)
+    return pruned.rows
+
+
 STEPS: tuple[tuple[str, Step], ...] = (
     ("events", _events),
     ("rollups", _rollups),
@@ -85,6 +95,7 @@ STEPS: tuple[tuple[str, Step], ...] = (
     ("sessions", _sessions),
     ("refresh_tokens", _refresh_tokens),
     ("enroll_codes", _enroll_codes),
+    ("audit", _audit),  # last: never prunes what this round wrote
 )
 
 
@@ -112,7 +123,11 @@ class ApplyRetention:
         counts: dict[str, int] = {}
         more = False
         for name, step in self._steps:
-            counts[name], full = await self._run(step, now)
+            try:
+                counts[name], full = await self._run(step, now)
+            except Exception:  # not CancelledError; one failing step (a refused audit delete) must not stop the rest
+                log.error("retention_step_failed", code=name)
+                counts[name], full = 0, False
             more = more or full
         _log(counts)
         return RetentionReport(counts, more)

@@ -997,6 +997,18 @@ class CommandPusher(Protocol):
     def push(self, device_id: uuid.UUID, envelope: SignedEnvelope) -> bool: ...
 
 
+@dataclass(frozen=True)
+class PruneResult:
+    """What ``AuditRepo.prune_before`` deleted: how many rows, and the ``seq``/``hash`` of the last one (T-046 D3)."""
+
+    rows: int
+    last_seq: int | None
+    last_hash: bytes | None
+
+
+RETENTION_PRUNED = "audit.retention_pruned"  # the chained anchor row the 1-year retention leaves (T-046 D3)
+
+
 class AuditRepo(Protocol):
     async def append(
         self,
@@ -1015,7 +1027,23 @@ class AuditRepo(Protocol):
         ...
 
     async def verify_chain(self, batch: int = 1000) -> ChainReport:
-        """Walk the whole chain in ``seq`` order, ``batch`` rows at a time, and report the first break (T-047)."""
+        """Walk the whole chain in ``seq`` order, ``batch`` rows at a time, and report the first break (T-047).
+
+        After the 1-year retention (T-046 D3) the first row is no longer the genesis row: it must then link
+        to the ``through_hash`` of the newest ``audit.retention_pruned`` row, otherwise ``bad_genesis``.
+        """
+        ...
+
+    async def prune_before(self, ts: datetime, limit: int) -> PruneResult:
+        """Delete the oldest rows (``seq`` order) written before ``ts``, at most ``limit``, a prefix only (T-046).
+
+        The caller appends the ``audit.retention_pruned`` anchor in the same transaction. The database
+        trigger refuses any row younger than 364 days, whatever the caller asks.
+        """
+        ...
+
+    async def latest_prune(self) -> tuple[int, bytes] | None:
+        """``(through_seq, through_hash)`` of the newest ``audit.retention_pruned`` row, or ``None``."""
         ...
 
     async def hash_of(self, seq: int) -> bytes | None:
