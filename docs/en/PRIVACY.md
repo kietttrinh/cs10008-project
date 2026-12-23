@@ -1,4 +1,4 @@
-<!-- source: PRIVACY.md sha256: 57e2e8c8a1d583b16936433f70c096041c85403b9415762187fbbc0275b24241 — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: 9fe1ffbf390b6f816ac75a98e13589e2560c256ddc42b18ea5da91be59274115 — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
@@ -98,11 +98,9 @@ When a parent registers or asks for a password reset (T-085), their email addres
 | `decision_code` (`by_parent` / `expired`) *(T-048)* | Tell the child whether a parent answered or the request ran out of time (a time request ends after 30 minutes without an answer, a wrong-block report after 24 hours) | 90 days | Parent; child |
 | `cmd_id`, `notice_cmd_id` *(T-048)* | Ids of the signed command that carried the answer to the PC, and of the single "not applied" follow-up sent when approved extra time never reached the PC; **contain no personal information** | Same as the request (emptied when the command is deleted) | Not displayed |
 
-*Retention note:* the job that deletes requests 90 days after they were answered is planned in T-046 and is not coded yet, so until then the rows stay in the table (or are removed when the child is deleted).
+*Retention note (T-046):* the hourly retention job deletes a request 90 days after it was created (`created_at`), whether it is pending, approved or rejected, in batches of 5 000 rows. Requests go earlier if the parent deletes the child's data (§7) or the account is deleted (§2).
 
 **Answer to the child (T-048).** When the parent approves extra time, the server sends the PC a signed `add_minutes` command that also carries the request's `eid` (`request_id`), so the tray can tell the child which request was granted. Every other outcome (rejected, expired, an approved report, or "approved but not applied" when the PC stayed offline) is a signed `request_decided` command holding only the request's `eid`, the outcome (`approved`/`rejected`) and a fixed code (`by_parent`, `expired`, `not_delivered`). It lives 12 hours and is stored in the `command` table like the other commands (same retention, section 2). When a parent decided, it also carries that parent's display name (`command.actor_display_enc`, section 2); an expiry carries no name. Approving a wrong-block report adds an "allow" rule for that domain or application to the child's policy (a new signed version, section 2), exactly as if the parent had added it on the rules page; the rule rows of the audit log record it (section 4).
-
-The hourly retention job (T-046) deletes a request 90 days after it was created, decided or not.
 
 ## 4. Audit log (table `audit_log`)
 

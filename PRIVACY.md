@@ -97,11 +97,9 @@ Khi phụ huynh đăng ký hoặc yêu cầu đặt lại mật khẩu (T-085), 
 | `decision_code` (`by_parent` / `expired`) *(T-048)* | Cho trẻ biết phụ huynh đã trả lời hay yêu cầu đã hết hạn (xin giờ hết hạn sau 30 phút không ai trả lời, báo chặn nhầm sau 24 giờ) | 90 ngày | Phụ huynh; trẻ |
 | `cmd_id`, `notice_cmd_id` *(T-048)* | Id của lệnh có chữ ký mang câu trả lời tới máy, và của thông báo "chưa áp dụng" duy nhất được gửi khi giờ thêm đã duyệt nhưng không tới được máy; **không chứa thông tin cá nhân** | Cùng yêu cầu (để trống khi lệnh bị xóa) | Không hiển thị |
 
-*Ghi chú thời hạn:* job xóa yêu cầu 90 ngày sau khi được trả lời dự kiến làm trong T-046, chưa code, nên tới lúc đó các dòng vẫn nằm trong bảng (hoặc bị xóa khi trẻ bị xóa).
+*Lưu ý thời hạn lưu (T-046):* job lưu giữ chạy mỗi giờ xóa một yêu cầu 90 ngày sau khi nó được tạo (`created_at`), dù đang chờ, đã duyệt hay đã từ chối, theo từng lô 5 000 dòng. Yêu cầu bị xóa sớm hơn khi phụ huynh xóa dữ liệu của trẻ (§7) hoặc khi xóa tài khoản (§2).
 
 **Câu trả lời cho trẻ (T-048).** Khi phụ huynh duyệt thêm giờ, server gửi tới máy lệnh `add_minutes` có chữ ký, kèm `eid` của yêu cầu (`request_id`), để tray báo cho trẻ biết yêu cầu nào đã được cho. Mọi kết quả khác (từ chối, hết hạn, duyệt báo chặn nhầm, hoặc "đã duyệt nhưng chưa áp dụng" khi máy mất mạng suốt thời gian đó) là lệnh `request_decided` có chữ ký, chỉ chứa `eid` của yêu cầu, kết quả (`approved`/`rejected`) và một mã cố định (`by_parent`, `expired`, `not_delivered`). Lệnh sống 12 giờ và được lưu trong bảng `command` như các lệnh khác (cùng thời hạn lưu, mục 2). Khi phụ huynh quyết định, lệnh kèm tên hiển thị của phụ huynh đó (`command.actor_display_enc`, mục 2); lệnh báo hết hạn không kèm tên. Duyệt một báo chặn nhầm sẽ thêm luật "cho phép" miền hoặc ứng dụng đó vào chính sách của trẻ (một phiên bản ký mới, mục 2), y như phụ huynh tự thêm ở trang luật; các dòng luật trong nhật ký kiểm toán ghi lại việc này (mục 4).
-
-Job lưu giữ chạy mỗi giờ (T-046) xóa một yêu cầu 90 ngày sau khi nó được tạo, dù đã có quyết định hay chưa.
 
 ## 4. Nhật ký kiểm toán (bảng `audit_log`)
 
