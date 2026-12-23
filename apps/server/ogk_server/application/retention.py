@@ -1,0 +1,149 @@
+"""``ApplyRetention``: one round of the hourly retention job (F3.4, spec T-046 §3.4).
+
+``PRIVACY.md`` promises how long each kind of row is kept; this round applies those promises in small
+batches. Each step deletes at most ``RETENTION_BATCH`` rows per transaction and pauses ``PAUSE_SEC``
+between batches, so heartbeats and uploads can take SQLite's write lock in between (as in T-041). A
+step runs at most ``MAX_BATCHES`` batches per round; a step that still had a full batch makes the
+worker run the next round at once. ``now`` is the server's wall clock, read once per round (never the
+client's time). The order matters: the audit step runs last, so rows written by the round itself are
+never candidates. Logs carry counts only.
+
+Owner: SV-Server · Task: T-046
+"""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+import structlog
+from ogk_core.domain.clock import Clock
+
+from ogk_server.application.ports import Actor, UnitOfWork
+
+log = structlog.get_logger(__name__)
+
+RETENTION_BATCH = 5_000
+MAX_BATCHES = 20  # per step per round: 100 000 rows, then the worker runs the next round at once
+PAUSE_SEC = 0.02
+HISTORY_KEEP = timedelta(days=90)  # events, daily totals, child requests, replaced policies (PRIVACY §1-3)
+COMMAND_KEEP = timedelta(days=30)  # PRIVACY §2, T-044 §3.4
+CODE_GRACE = timedelta(hours=24)  # an expired pairing code is kept one more day (D5)
+
+Step = Callable[[UnitOfWork, datetime, int], Awaitable[int]]
+
+
+def _system() -> Actor:
+    return Actor.system()
+
+
+async def _events(u: UnitOfWork, now: datetime, n: int) -> int:
+    return await u.retention.delete_events_before(now - HISTORY_KEEP, n, _system())
+
+
+async def _rollups(u: UnitOfWork, now: datetime, n: int) -> int:
+    return await u.retention.delete_rollups_before((now - HISTORY_KEEP).date(), n, _system())
+
+
+async def _requests(u: UnitOfWork, now: datetime, n: int) -> int:
+    return await u.retention.delete_requests_before(now - HISTORY_KEEP, n, _system())
+
+
+async def _policies(u: UnitOfWork, now: datetime, n: int) -> int:
+    return await u.retention.delete_replaced_policies(now - HISTORY_KEEP, n, _system())
+
+
+async def _commands(u: UnitOfWork, now: datetime, n: int) -> int:
+    return await u.retention.delete_commands_before(now - COMMAND_KEEP, n, _system())
+
+
+async def _removals(u: UnitOfWork, now: datetime, n: int) -> int:
+    return await u.retention.delete_done_removals(n, _system())
+
+
+async def _sessions(u: UnitOfWork, now: datetime, n: int) -> int:
+    return await u.retention.delete_expired_sessions(now, n, _system())
+
+
+async def _refresh_tokens(u: UnitOfWork, now: datetime, n: int) -> int:
+    return await u.refresh_tokens.purge_expired(now, n)
+
+
+async def _enroll_codes(u: UnitOfWork, now: datetime, n: int) -> int:
+    return await u.retention.delete_expired_codes(now - CODE_GRACE, n, _system())
+
+
+STEPS: tuple[tuple[str, Step], ...] = (
+    ("events", _events),
+    ("rollups", _rollups),
+    ("requests", _requests),
+    ("policies", _policies),
+    ("commands", _commands),
+    ("removals", _removals),
+    ("sessions", _sessions),
+    ("refresh_tokens", _refresh_tokens),
+    ("enroll_codes", _enroll_codes),
+)
+
+
+@dataclass(frozen=True)
+class RetentionReport:
+    counts: Mapping[str, int]  # rows deleted per step, by step name
+    more: bool  # a step stopped on a full batch: run the next round at once
+
+
+class ApplyRetention:
+    def __init__(
+        self,
+        uow: UnitOfWork,
+        clock: Clock,
+        steps: tuple[tuple[str, Step], ...] = STEPS,
+        batch: int = RETENTION_BATCH,
+    ) -> None:
+        self._uow = uow
+        self._clock = clock
+        self._steps = steps
+        self._batch = batch
+
+    async def __call__(self) -> RetentionReport:
+        now = self._clock.wall()
+        counts: dict[str, int] = {}
+        more = False
+        for name, step in self._steps:
+            counts[name], full = await self._run(step, now)
+            more = more or full
+        _log(counts)
+        return RetentionReport(counts, more)
+
+    async def _run(self, step: Step, now: datetime) -> tuple[int, bool]:
+        """Batches of one step, one transaction each; ``(rows deleted, last batch was full)``."""
+        total = 0
+        for _ in range(MAX_BATCHES):
+            async with self._uow as u:
+                deleted = await step(u, now, self._batch)
+                await u.commit()
+            total += deleted
+            if deleted < self._batch:
+                return total, False
+            await asyncio.sleep(PAUSE_SEC)
+        return total, True
+
+
+def _log(counts: Mapping[str, int]) -> None:
+    """Explicit keys only: logging_setup's allowlist test scans every keyword of every log call."""
+    log.info(
+        "retention_round",
+        events=counts.get("events", 0),
+        rollups=counts.get("rollups", 0),
+        requests=counts.get("requests", 0),
+        policies=counts.get("policies", 0),
+        commands=counts.get("commands", 0),
+        removals=counts.get("removals", 0),
+        sessions=counts.get("sessions", 0),
+        refresh_tokens=counts.get("refresh_tokens", 0),
+        enroll_codes=counts.get("enroll_codes", 0),
+        accounts=counts.get("accounts", 0),
+        audit=counts.get("audit", 0),
+    )

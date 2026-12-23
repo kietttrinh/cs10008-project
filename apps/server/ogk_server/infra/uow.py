@@ -37,7 +37,7 @@ from ogk_server.infra.repositories import (
     SqlReportRepo,
     SqlRollupRepo,
 )
-from ogk_server.infra.retention_repos import SqlHistoryRepo
+from ogk_server.infra.retention_repos import SqlHistoryRepo, SqlRetentionRepo
 from ogk_server.infra.ws_hub import CLOSE_REVOKED, InMemoryCommandHub
 
 _REPOS = (
@@ -49,6 +49,7 @@ _REPOS = (
     "removals",
     "purges",
     "history",
+    "retention",
     "enroll_codes",
     "refresh_tokens",
     "policies",
@@ -71,6 +72,7 @@ class SqlUnitOfWork:
     removals: SqlRemovalRepo
     purges: SqlPurgeRepo
     history: SqlHistoryRepo
+    retention: SqlRetentionRepo
     enroll_codes: SqlEnrollCodeRepo
     refresh_tokens: SqlRefreshTokenRepo
     policies: SqlPolicyRepo
@@ -113,6 +115,7 @@ class SqlUnitOfWork:
         self.removals = SqlRemovalRepo(self._session)
         self.purges = SqlPurgeRepo(self._session)
         self.history = SqlHistoryRepo(self._session)
+        self.retention = SqlRetentionRepo(self._session)
         self.enroll_codes = SqlEnrollCodeRepo(self._session)
         self.refresh_tokens = SqlRefreshTokenRepo(self._session)
         self.policies = SqlPolicyRepo(self._session)

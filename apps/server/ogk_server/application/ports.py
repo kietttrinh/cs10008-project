@@ -701,6 +701,36 @@ class HistoryRepo(Protocol):
         ...
 
 
+class RetentionRepo(Protocol):
+    """Batch deletes of the hourly retention job (T-046 §3.4). ``system`` only, else ``NotFound``.
+
+    Each method deletes at most ``limit`` rows in one statement and returns how many it deleted, so the
+    job holds SQLite's write lock a few milliseconds per batch.
+    """
+
+    async def delete_events_before(self, ts: datetime, limit: int, actor: Actor) -> int: ...
+
+    async def delete_rollups_before(self, day: date, limit: int, actor: Actor) -> int: ...
+
+    async def delete_requests_before(self, ts: datetime, limit: int, actor: Actor) -> int:
+        """``child_request`` rows created before ``ts``, in any status (D4)."""
+        ...
+
+    async def delete_replaced_policies(self, before: datetime, limit: int, actor: Actor) -> int:
+        """Versions replaced by a later version of the same child issued before ``before``; never the latest."""
+        ...
+
+    async def delete_commands_before(self, ts: datetime, limit: int, actor: Actor) -> int: ...
+
+    async def delete_done_removals(self, limit: int, actor: Actor) -> int: ...
+
+    async def delete_expired_sessions(self, now: datetime, limit: int, actor: Actor) -> int: ...
+
+    async def delete_expired_codes(self, before: datetime, limit: int, actor: Actor) -> int:
+        """Pairing codes whose ``expires_at`` is before ``before`` (used or not)."""
+        ...
+
+
 class EnrollCodeRepo(Protocol):
     """Rows are found only by ``SHA256(code)``: knowing the code is the authorization."""
 
@@ -1058,6 +1088,7 @@ class UnitOfWork(Protocol):
     removals: RemovalRepo
     purges: PurgeRepo
     history: HistoryRepo
+    retention: RetentionRepo
     enroll_codes: EnrollCodeRepo
     refresh_tokens: RefreshTokenRepo
     policies: PolicyRepo
