@@ -94,7 +94,6 @@
   "dash.login.submit": "Sign in",
   "dash.lang.switch_vi": "Switch to Vietnamese",
   "dash.lang.switch_en": "Switch to English",
-  "dash.lang.err_invalid": "Unsupported language.",
   "dash.login.forgot": "Forgot password?",
   "dash.login.register": "Sign up",
   "dash.login.locked": "Account temporarily locked until {until}.",

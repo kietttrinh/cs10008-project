@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import hmac
 import secrets
+from collections.abc import Collection
 from dataclasses import asdict
 from datetime import datetime
+from ipaddress import IPv4Address, IPv6Address, ip_address
 from pathlib import Path
 from typing import Literal
 
@@ -91,7 +93,21 @@ def _verify_any_web_csrf(request: Request, form_token: str = "") -> None:
 
 
 def _is_https(request: Request) -> bool:
-    return request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+    if request.url.scheme == "https":
+        return True
+    if request.headers.get("x-forwarded-proto") != "https":
+        return False
+    peer = request.client.host if request.client else None
+    if not peer:
+        return False
+    try:
+        peer_ip = ip_address(peer.strip())
+    except ValueError:
+        return False
+    if isinstance(peer_ip, IPv6Address) and peer_ip.ipv4_mapped is not None:
+        peer_ip = peer_ip.ipv4_mapped
+    trusted: Collection[IPv4Address | IPv6Address] = getattr(request.app.state, "trusted_proxies", frozenset())
+    return peer_ip in trusted
 
 
 def _parse_locked_until(raw: str | None, tr: Translator) -> str | None:
@@ -180,7 +196,7 @@ async def set_locale_pref(
     _verify_any_web_csrf(request, csrf_token)
     if locale not in SUPPORTED:
         raise HTTPException(status_code=422, detail="invalid_locale")
-    # TODO(T-072/SV-Server): persist parent.locale and write pref.locale audit entry when authenticated.
+    # TODO(T-104/SV-Server): persist parent.locale and write audit entry when authenticated.
     resp: RedirectResponse | JSONResponse
     if request.headers.get("x-requested-with") == "fetch":
         resp = JSONResponse({"locale": locale})
