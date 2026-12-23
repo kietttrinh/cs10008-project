@@ -290,3 +290,23 @@ async def test_failed_signup_confirm_keeps_the_unknown_email_lock(
     with pytest.raises(SignupLinkInvalid):
         await confirm("A" * 43, GOOD_PW, "Mẹ")
     assert unknown.locked_for(key) > 0
+
+
+async def test_signup_link_that_expires_while_waiting_for_the_write_lock_is_refused(
+    db: Database,
+    confirm: ConfirmSignup,
+    link,  # type: ignore[no-untyped-def]
+    clock: FixedClock,
+    hold_write_lock: HoldWriteLock,
+) -> None:
+    """Review #145 nit: ``now`` was read before ``BEGIN IMMEDIATE`` waited, so a link expired during the
+    wait was still claimed. The clock is read once the lock is held."""
+    token = await link()
+    async with hold_write_lock():
+        task = asyncio.create_task(confirm(token, GOOD_PW, "Mẹ"))
+        await asyncio.sleep(0.3)  # hashed, now waiting for the lock
+        assert not task.done()
+        clock.advance(SIGNUP_TTL + timedelta(seconds=1))
+    with pytest.raises(SignupLinkInvalid):
+        await asyncio.wait_for(task, timeout=5)
+    assert await _count(db, Parent) == 0

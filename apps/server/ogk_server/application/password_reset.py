@@ -176,6 +176,7 @@ class ConfirmPasswordReset:
 
     async def _replace(self, digest: str, parent_id: uuid.UUID, pw_hash: str, ip: str | None) -> datetime:
         async with self._uow as u:
+            await u.begin()  # wait for the write lock first: a link must not be claimed after it expired
             now = self._clock.wall()
             if not await u.password_resets.claim(digest, now):
                 raise ResetLinkInvalid  # another confirm won, or the link expired meanwhile

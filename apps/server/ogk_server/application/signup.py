@@ -171,6 +171,7 @@ class ConfirmSignup:
         sid, id_hash = self._ids.new()  # always fresh: no session fixation
         csrf_secret = self._ids.new_csrf_secret()
         async with self._uow as u:
+            await u.begin()  # wait for the write lock first: a link must not be claimed after it expired
             now = self._clock.wall()
             if not await u.signup_requests.claim(digest, now):
                 raise SignupLinkInvalid  # another confirm won, or the link expired meanwhile

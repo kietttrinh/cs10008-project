@@ -1127,4 +1127,9 @@ class UnitOfWork(Protocol):
         self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
     ) -> None: ...
 
+    async def begin(self) -> None:
+        """Start the transaction now (on SQLite: wait for the write lock), so a clock read right after
+        it is not older than the lock; otherwise the transaction starts with the first statement."""
+        ...
+
     async def commit(self) -> None: ...

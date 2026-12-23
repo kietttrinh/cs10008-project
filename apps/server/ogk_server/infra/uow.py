@@ -138,6 +138,12 @@ class SqlUnitOfWork:
             finally:
                 await session.close()
 
+    async def begin(self) -> None:
+        """``BEGIN IMMEDIATE`` now (the ``begin`` event of ``infra.db``) instead of at the first statement."""
+        if self._session is None:
+            raise RuntimeError("begin() outside 'async with uow'")
+        await self._session.connection()
+
     async def commit(self) -> None:
         if self._session is None:
             raise RuntimeError("commit() outside 'async with uow'")
