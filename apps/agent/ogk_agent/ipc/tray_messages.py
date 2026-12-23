@@ -9,6 +9,7 @@ Owner: SV-Client · Task: T-015, T-090
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from typing import Literal
@@ -152,7 +153,7 @@ def _is_positive_int(value: RuleParam) -> bool:
 
 _CATEGORY_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,31}")
 _DOMAIN_TARGET = re.compile(HOSTNAME_PATTERN)
-_APP_TARGET = re.compile(r"[^/\\:\x00]+")
+_APP_TARGET = re.compile(r"[^/\\:\x00-\x1f\x7f]+")
 _COMMAND_TARGET = re.compile(r"[^\x00-\x1f\x7f]+")  # no control characters, no line breaks
 
 # Each entry holds a target pattern (None clears the target) and checks for the allowed keys.
@@ -206,6 +207,11 @@ _CHANGE_ALLOWLIST: dict[str, tuple[re.Pattern[str] | None, dict[str, Callable[[R
 }
 
 
+def _has_invisible_control(text: str) -> bool:
+    """True for control (Cc) and formatting (Cf: bidi marks, zero-width) characters."""
+    return any(unicodedata.category(char) in ("Cc", "Cf") for char in text)
+
+
 def _changes_item(view: RuleChangeView) -> ipc.AuditItemView:
     raw_ts = view.get("ts")
     # The wire model also accepts Unix time. Check the stored text first so a number cannot become a date.
@@ -217,6 +223,9 @@ def _changes_item(view: RuleChangeView) -> ipc.AuditItemView:
         # Year 1 with a positive offset has no UTC time; whoever sorts by instant later would crash.
         raise ValueError("Timestamp has no UTC equivalent") from None
     item = ipc.AuditItemView.model_validate(view)
+    if _has_invisible_control(item.actor_display):
+        # The log is a plain file: a forged name with a bidi override could make "Mom" read as something else.
+        raise ValueError("The display name holds control or formatting characters")
     family, _, _ = item.action_code.partition(".")
     family_target, family_checks = _CHANGE_ALLOWLIST.get(f"{family}.*", (None, {}))
     target_pattern, code_checks = _CHANGE_ALLOWLIST.get(item.action_code, (family_target, {}))
@@ -233,6 +242,7 @@ def _changes_item(view: RuleChangeView) -> ipc.AuditItemView:
 
 
 _MAX_CHANGES = 100  # the tray shows at most this many items
+_MAX_EXAMINED = 500  # rows looked at per reply: a forged log of 50 000 bad rows must not stall the service
 
 
 def changes_report(views: Sequence[RuleChangeView], *, total_rejected: int = 0) -> tuple[ipc.PolicyChanges, int]:
@@ -242,9 +252,11 @@ def changes_report(views: Sequence[RuleChangeView], *, total_rejected: int = 0) 
     ones and a huge log is never validated in full. The returned count covers the rows examined.
     """
     items: list[ipc.AuditItemView] = []
+    examined = 0
     for view in views:
-        if len(items) >= _MAX_CHANGES:
-            break  # enough valid rows: the older ones are not examined, so they are not counted as rejected
+        if len(items) >= _MAX_CHANGES or examined >= _MAX_EXAMINED:
+            break  # enough rows, or enough effort: the older ones are not examined and not counted
+        examined += 1
         try:
             items.append(_changes_item(view))
         except ValueError:

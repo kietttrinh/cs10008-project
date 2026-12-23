@@ -305,6 +305,31 @@ def test_nt5_changes_extreme_ts_that_cannot_become_utc_is_skipped(ts: str) -> No
     assert skipped == 1
 
 
+def test_nt5_changes_report_examines_at_most_500_rows() -> None:
+    # A forged log of tens of thousands of bad rows must not keep the event loop busy for long.
+    bad = _audit_view(1)
+    bad["ts"] = "2026-04-15T19:30:00"  # no offset
+    good = _audit_view(2)
+    report, skipped = tray_messages.changes_report([bad] * 600 + [good])
+    assert report.items == []  # the one valid row sits behind the examination limit
+    assert skipped == 500
+
+
+@pytest.mark.parametrize("name", ["Mom\u202eevil", "Mom\x00", "Mom\nCancel", "Mom\u200b"])
+def test_nt5_changes_actor_display_with_control_or_bidi_characters_is_skipped(name: str) -> None:
+    row = _audit_view(1)
+    row["actor_display"] = name
+    report, skipped = tray_messages.changes_report([row])
+    assert report.items == []
+    assert skipped == 1
+
+
+def test_nt5_changes_app_target_with_control_characters_is_cleared() -> None:
+    row = _audit_view(1, target="game\x07.exe")
+    report, _ = tray_messages.changes_report([row])
+    assert report.items[0].target == ""
+
+
 def test_nt5_changes_command_target_rejects_control_characters() -> None:
     row = _audit_view(1)
     row["action_code"] = "command.unlock"
