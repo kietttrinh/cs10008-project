@@ -197,3 +197,41 @@ def test_f5_smtp_password_file_must_not_be_empty_or_huge(smtp: Path) -> None:
 def test_f5_settings_repr_hides_nothing_secret(smtp: Path) -> None:
     """The settings hold the password file path, never the password itself."""
     assert "abcd" not in repr(Settings())
+
+
+@pytest.mark.parametrize(
+    "sender", ["Name<ogk@org.example>", "OGK <ogk@org.example>", "ogk@org.example.", "ogk@ORG.example"]
+)
+def test_smtp_from_must_be_a_plain_address(smtp: Path, monkeypatch: pytest.MonkeyPatch, sender: str) -> None:
+    """Review #145 nit: ``Name<x@y>`` passed and broke the Message-ID domain."""
+    monkeypatch.setenv("OGK_SMTP_FROM", sender)
+    with pytest.raises(ValidationError):
+        Settings()
+
+
+@pytest.mark.parametrize(("port", "security"), [("465", "starttls"), ("587", "tls")])
+def test_smtp_port_and_security_must_match(
+    smtp: Path, monkeypatch: pytest.MonkeyPatch, port: str, security: str
+) -> None:
+    """Review #145 nit: the mismatch would only show up as a timeout or a TLS error on the first mail."""
+    monkeypatch.setenv("OGK_SMTP_PORT", port)
+    monkeypatch.setenv("OGK_SMTP_SECURITY", security)
+    with pytest.raises(ValidationError, match="OGK_SMTP_SECURITY"):
+        Settings()
+
+
+@pytest.mark.parametrize(("port", "security"), [("465", "tls"), ("587", "starttls"), ("2525", "starttls")])
+def test_smtp_port_and_security_that_match(
+    smtp: Path, monkeypatch: pytest.MonkeyPatch, port: str, security: str
+) -> None:
+    monkeypatch.setenv("OGK_SMTP_PORT", port)
+    monkeypatch.setenv("OGK_SMTP_SECURITY", security)
+    assert Settings().smtp_port == int(port)
+
+
+@posix_only
+def test_smtp_password_must_be_ascii(smtp: Path) -> None:
+    """Review #145 nit: ``smtplib`` encodes AUTH as ASCII and raised outside the caught errors."""
+    _write(smtp, "mật khẩu\n".encode())
+    with pytest.raises(KeyFileError, match="ASCII"):
+        load_smtp_password(Settings())

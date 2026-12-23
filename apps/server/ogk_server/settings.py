@@ -33,6 +33,8 @@ from pydantic import Field, IPvAnyAddress, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
 
+from ogk_server.application.emails import is_valid_email
+
 ED25519_RAW_KEY_LEN = 32
 LOOKUP_KEY_LEN = 32  # HMAC-SHA256 key of the email lookup hash (spec T-050 D2)
 DATA_KEY_LEN = 32  # AES-256-GCM key of the *_enc columns (spec T-051)
@@ -137,8 +139,9 @@ class Settings(BaseSettings):
     @field_validator("smtp_from")
     @classmethod
     def _address(cls, value: str | None) -> str | None:
-        if value is not None and (value.count("@") != 1 or not all(value.split("@")) or " " in value):
-            raise ValueError("OGK_SMTP_FROM must be a plain address such as ogk@org.example")
+        """The same shape as a parent's email: ``Name<x@y>`` would break the envelope and Message-ID."""
+        if value is not None and not is_valid_email(value):
+            raise ValueError("OGK_SMTP_FROM must be a plain lower-case address such as ogk@org.example")
         return value
 
     @field_validator("mail_timezone")
@@ -161,7 +164,15 @@ class Settings(BaseSettings):
             raise ValueError("OGK_SMTP_USERNAME and OGK_SMTP_PASSWORD_FILE go together")
         if self.smtp_security == "none" and not _loopback_ip(self.smtp_host):
             raise ValueError("OGK_SMTP_SECURITY=none needs a literal loopback IP address as OGK_SMTP_HOST")
+        expected = _WELL_KNOWN_SMTP_PORTS.get(self.smtp_port)
+        if expected is not None and self.smtp_security != expected:
+            raise ValueError(f"OGK_SMTP_PORT={self.smtp_port} needs OGK_SMTP_SECURITY={expected}")
         return self
+
+
+# Submission ports with a fixed TLS mode (RFC 8314 §3.3, RFC 6409): a mismatch only shows up as a
+# timeout or a TLS error on the first mail, so it is refused at startup (review #145).
+_WELL_KNOWN_SMTP_PORTS: dict[int, Literal["starttls", "tls"]] = {465: "tls", 587: "starttls"}
 
 
 def _loopback_ip(host: str) -> bool:
@@ -241,6 +252,8 @@ def load_smtp_password(settings: Settings) -> str | None:
         raise KeyFileError(f"SMTP password file must be UTF-8 text: {path}") from None
     if not password or len(raw) > SMTP_PASSWORD_MAX_BYTES:
         raise KeyFileError(f"SMTP password file must hold 1 to {SMTP_PASSWORD_MAX_BYTES} bytes: {path}")
+    if not password.isascii():  # smtplib encodes AUTH PLAIN/LOGIN as ASCII and would raise per mail
+        raise KeyFileError(f"SMTP password must be ASCII: {path}")
     return password
 
 
