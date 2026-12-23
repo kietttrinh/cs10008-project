@@ -5,15 +5,18 @@ Owner: SV-Client · Task: T-014
 
 from __future__ import annotations
 
-import re
-from collections.abc import Callable
+import sqlite3
+from collections.abc import Callable, Sequence
 from uuid import NAMESPACE_URL, UUID, uuid5
 
+import structlog
 from ogk_core.domain.events import EventType, UsageEvent
-from ogk_core.domain.policy import HOSTNAME_MAX_LENGTH, HOSTNAME_PATTERN, AppRule, DomainRule, ProcessInfo
+from ogk_core.domain.policy import AppRule, DomainRule, ProcessInfo
+from ogk_core.domain.usage_buckets import ClosedBucket
 
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
 from ogk_agent.modules.dns_guard.pipeline import Verdict
+from ogk_agent.modules.subjects import normalize_domain, sanitize_app_name, usage_subject
 from ogk_agent.service.bus_messages import (
     AppBlocked,
     ChildRequested,
@@ -27,11 +30,10 @@ from ogk_agent.service.event_bus import EventBus
 from ogk_agent.store.outbox import Outbox
 from ogk_agent.store.uuid7 import UUID7Generator
 
+log = structlog.get_logger()
 _REPEAT_LIMIT_SEC = 60
 # The lock coordinator also treats five seconds without a periodic request as stale.
 _LOCK_IDLE_SEC = 5
-_HOSTNAME = re.compile(HOSTNAME_PATTERN, re.ASCII)
-_UNSAFE_SUBJECT = re.compile(r"[^A-Za-z0-9._ -]")
 
 
 def make_dns_block_publisher(bus: EventBus) -> Callable[[str, Verdict], None]:
@@ -39,28 +41,10 @@ def make_dns_block_publisher(bus: EventBus) -> Callable[[str, Verdict], None]:
 
     def on_block(_qname: str, verdict: Verdict) -> None:
         # The DNS handler can return its reply without waiting for any subscribers.
-        if verdict.blocked and (suffix := _domain_subject(verdict.rule_suffix)):
+        if verdict.blocked and (suffix := normalize_domain(verdict.rule_suffix)):
             bus.publish_nowait(DomainBlocked(suffix, verdict.category, verdict.reason, verdict.set_by))
 
     return on_block
-
-
-def _domain_subject(name: str) -> str | None:
-    subject = name.lower().rstrip(".")
-    if len(subject) <= HOSTNAME_MAX_LENGTH and _HOSTNAME.fullmatch(subject):
-        return subject
-    return None
-
-
-def _app_subject(name: str) -> str | None:
-    # A path or URL could turn into a convincing label if its separators were stripped.
-    if any(char in name for char in "/\\:?#@\0\r\n\t"):
-        return None
-    name = name.strip()
-    if not name.lower().endswith((".exe", ".com")):
-        return None
-    stem = _UNSAFE_SUBJECT.sub("", name[:-4]).strip(" .")
-    return stem[:249].rstrip() + name[-4:] if stem else None
 
 
 def _uuid(value: str | UUID | None) -> UUID | None:
@@ -70,6 +54,11 @@ def _uuid(value: str | UUID | None) -> UUID | None:
         return UUID(value)
     except ValueError:
         return None
+
+
+def _policy_uuid(policy_id: str | UUID) -> UUID:
+    """A policy id that is not a UUID (the local safe default) gets a stable UUID derived from its text."""
+    return _uuid(policy_id) or uuid5(NAMESPACE_URL, f"ogk:policy:{policy_id}")
 
 
 class EventRecorder(Module):
@@ -127,7 +116,7 @@ class EventRecorder(Module):
         # Policy changes must apply even while collection is stopped.
         if isinstance(event, PolicyActivated):
             policy = event.policy
-            self._policy_id = _uuid(policy.policy_id) or uuid5(NAMESPACE_URL, f"ogk:policy:{policy.policy_id}")
+            self._policy_id = _policy_uuid(policy.policy_id)
             self._domain_rules = policy.domain_rules
             self._app_rules = policy.app_rules
             return
@@ -135,9 +124,9 @@ class EventRecorder(Module):
             return
         match event:
             case AppBlocked(exe_name=name):
-                self._record_throttled("blocked_app", _app_subject(name) or "unknown")
+                self._record_throttled("blocked_app", sanitize_app_name(name) or "unknown")
             case DomainBlocked(domain=domain):
-                self._record_throttled("blocked_domain", _domain_subject(domain) or "unknown")
+                self._record_throttled("blocked_domain", normalize_domain(domain) or "unknown")
             case QuotaWarning():
                 self._record("quota_warning", "quota")
             case LockRequested():
@@ -152,7 +141,7 @@ class EventRecorder(Module):
     def _request_subject(self, event: ChildRequested) -> str:
         if event.kind == "more_time":
             return "more_time"
-        domain = _domain_subject(event.subject)
+        domain = normalize_domain(event.subject)
         if domain is not None:
             domain_rule = max(
                 (rule for rule in self._domain_rules if rule.matches(domain)),
@@ -160,15 +149,48 @@ class EventRecorder(Module):
                 default=None,
             )
             if domain_rule is not None:
-                return _domain_subject(domain_rule.suffix) or "wrong_block"
+                return normalize_domain(domain_rule.suffix) or "wrong_block"
         # Only keep an app name when it matches a rule in the active policy, to avoid leaking free text.
-        app = _app_subject(event.subject)
+        app = sanitize_app_name(event.subject)
         if app is not None:
             proc = ProcessInfo(app, None)
             app_rule = next((rule for rule in self._app_rules if rule.matches(proc)), None)
             if app_rule is not None:
-                return _app_subject(app_rule.exe_name) or "wrong_block"
+                return sanitize_app_name(app_rule.exe_name) or "wrong_block"
         return "wrong_block"
+
+    def record_usage(self, buckets: Sequence[ClosedBucket]) -> None:
+        """Write one `app_stop` row per closed bucket, all in one transaction (T-103).
+
+        Called directly by the screen-time meter (not over the bus: the bus closes first at shutdown and a
+        message could not say whose usage it was). Each bucket carries the child and policy that were active
+        when its seconds were counted, so a later policy change cannot relabel them. A bucket without a
+        usable child id is skipped. A failed write drops these seconds and never touches enforcement.
+        """
+        if self._device_id is None:
+            return
+        now = self.ctx.trusted_time.now()
+        events: list[UsageEvent] = []
+        for bucket in buckets:
+            child_id = _uuid(bucket.context.child_id)
+            if child_id is None or bucket.seconds <= 0:
+                continue
+            events.append(
+                UsageEvent(
+                    eid=self._new_id(now),
+                    ts=bucket.start,
+                    device_id=self._device_id,
+                    child_id=child_id,
+                    type="app_stop",
+                    subject=usage_subject(bucket.subject, allow_other=True),
+                    duration_sec=min(bucket.seconds, 86400),
+                    policy_id=_policy_uuid(bucket.context.policy_id),
+                )
+            )
+        try:
+            self._outbox.add_many(events)
+        except sqlite3.Error:
+            log.warning("outbox_write_failed")  # a code only: the error text could contain a program name
 
     def _record_throttled(self, kind: EventType, subject: str) -> None:
         now = self.ctx.clock.monotonic()

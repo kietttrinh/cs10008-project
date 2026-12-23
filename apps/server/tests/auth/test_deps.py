@@ -48,7 +48,7 @@ async def _get_me(
 
     @app.get("/me")
     async def me(device: DeviceRecord = Depends(current_device)) -> dict[str, str]:  # noqa: B008 (FastAPI idiom)
-        return {"device_id": str(device.id), "child_id": str(device.child_id)}
+        return {"device_id": str(device.id), "parent_id": str(device.parent_id)}
 
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -71,7 +71,7 @@ async def test_f4_5_active_device_is_let_in(db: Database, seed: Seed, tokens: De
     family = await seed()
     response = await _get_me(db, tokens, _bearer(tokens.issue_access(family.device_id)))
     assert response.status_code == 200
-    assert response.json() == {"device_id": str(family.device_id), "child_id": str(family.child_id)}
+    assert response.json() == {"device_id": str(family.device_id), "parent_id": str(family.parent_id)}
 
 
 async def test_f4_5_access_token_of_revoked_device_rejected(

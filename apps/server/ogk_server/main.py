@@ -9,7 +9,7 @@ schema revision this code expects (02 §9).
 Run: ``uv run uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000`` with the ``OGK_*``
 variables set (see ``settings.py``) and the schema migrated by Alembic.
 
-Owner: SV-Server · Task: T-001, T-011, T-012, T-020, T-050
+Owner: SV-Server · Task: T-001, T-011, T-012, T-020, T-041, T-050, T-094
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ import structlog
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from ogk_core.domain.clock import Clock
+from starlette.datastructures import State
 
 from ogk_server.api.problems import install_problem_handlers, problem
 from ogk_server.api.v1.agent import router as agent_router
@@ -31,29 +32,38 @@ from ogk_server.api.v1.auth import login_router as auth_login_router
 from ogk_server.api.v1.auth import router as auth_router
 from ogk_server.api.v1.parent import router as parent_router
 from ogk_server.api.v1.rules import router as rules_router
+from ogk_server.api.v1.ws import router as ws_router
+from ogk_server.application.command_envelope import CommandSigner
 from ogk_server.application.login import new_unknown_account_throttle
 from ogk_server.application.presets import PresetCatalog
-from ogk_server.application.profiles import SingleChildBindings
+from ogk_server.application.removals import ExpireIdleDevices
 from ogk_server.application.renew_policies import RenewPolicies
+from ogk_server.application.rollup import RollUpUsage
 from ogk_server.auth.device_cache import DeviceStatusCache
 from ogk_server.auth.device_tokens import DeviceTokenService
 from ogk_server.auth.email_lookup import EmailHasher
 from ogk_server.auth.passwords import PasswordService
 from ogk_server.auth.presession import PreSessionCsrf
+from ogk_server.infra.bindings import SqlProfileBindings
 from ogk_server.infra.body_limit import BodySizeLimit
 from ogk_server.infra.catalog_loader import load_catalog, load_nt6
 from ogk_server.infra.clock import SystemClock
 from ogk_server.infra.db import SCHEMA_REVISION, Database
-from ogk_server.infra.field_cipher import PlainFieldCipher
+from ogk_server.infra.event_quota import DailyEventQuota
+from ogk_server.infra.field_cipher import AesGcmFieldCipher
 from ogk_server.infra.logging_setup import configure_logging
-from ogk_server.infra.nudger import NoPolicyNudge
+from ogk_server.infra.nudger import HubPolicyNudger
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.rate_limit import TokenBucketLimiter
 from ogk_server.infra.uow import SqlUnitOfWork
+from ogk_server.infra.ws_hub import CLOSE_GOING_AWAY, InMemoryCommandHub
 from ogk_server.settings import DEFAULT_MAX_BODY_BYTES, Settings, load_server_keys
 from ogk_server.web.routes import pages as web_pages
 from ogk_server.web.routes import router as web_router
+from ogk_server.workers.idle_devices import IdleDeviceWorker
 from ogk_server.workers.policy_renewal import PolicyRenewalWorker
+from ogk_server.workers.rollup import RollupWorker
+from ogk_server.workers.socket_sweeper import SocketSweeper
 
 ENROLL_PER_MINUTE = 5  # 04 §5.2
 REFRESH_PER_MINUTE = 60  # spec T-011 §8: room for ~40 PCs behind one NAT refreshing at once
@@ -61,6 +71,14 @@ HEARTBEAT_PER_MINUTE = 12  # spec T-012 §8 Q4: the agent retries every 10 s whi
 HEARTBEAT_BURST = 6
 POLICY_PER_MINUTE = 6  # review T-012 sec #1: a download follows a heartbeat that said "newer"
 POLICY_BURST = 3
+COMMAND_BURST = 5  # per device: 5 at once, then one every 30 s (spec T-044 D7)
+COMMAND_REFILL_SEC = 30
+ACK_PER_MINUTE = 30  # per device (spec T-044 D7)
+ACK_BURST = 10
+WS_CONNECT_PER_MINUTE = 6  # per device (spec T-044 D7): a reconnect storm after a server restart
+WS_CONNECT_BURST = 3
+EVENTS_PER_MINUTE = 10  # 04 §5, spec T-040 Q3: a long outbox (100 batches) drains in about 10 minutes
+EVENTS_BURST = 10
 LOGIN_PER_MINUTE = 10  # 04 §5.2, /auth/login only
 PARENT_IP_PER_MINUTE = 300  # parent API before authentication (spec T-050 Q6)
 SESSION_PER_MINUTE = 60  # parent API per session after authentication
@@ -100,6 +118,7 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
 
     app.include_router(agent_router, prefix="/api/v1")
     app.include_router(parent_router, prefix="/api/v1")
+    app.include_router(ws_router, prefix="/api/v1")
     app.include_router(rules_router, prefix="/api/v1")
     app.include_router(auth_login_router, prefix="/api/v1")
     app.include_router(auth_router, prefix="/api/v1")
@@ -114,20 +133,38 @@ def _lifespan(settings: Settings | None, clock: Clock | None) -> Lifespan:
         current = settings if settings is not None else Settings()
         previous = structlog.get_config()
         configure_logging(current.log_level)  # JSON, allowlisted keys, INFO by default
-        renewal: asyncio.Task[None] | None = None
+        workers: list[asyncio.Task[None]] = []
         try:
             _wire(app, current, clock if clock is not None else SystemClock())
-            renewal = _start_renewal(app, current)
+            started = (
+                _start_renewal(app, current),
+                _start_rollup(app, current),
+                _start_idle_sweep(app, current),
+                _start_sweeper(app),
+            )
+            workers = [t for t in started if t is not None]
             yield
         finally:
-            if renewal is not None:
-                renewal.cancel()
-                await asyncio.gather(renewal, return_exceptions=True)
+            for worker in workers:
+                worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+            await _stop_sockets(app)
             if getattr(app.state, "db", None) is not None:
                 await app.state.db.dispose()
             structlog.configure(**previous)  # the process-wide config is the app's only while it runs
 
     return lifespan
+
+
+async def _stop_sockets(app: FastAPI) -> None:
+    """Graceful shutdown: drop the nudges still waiting and close every agent socket with ``1001``."""
+    nudger = getattr(app.state, "policy_nudger", None)
+    if isinstance(nudger, HubPolicyNudger):
+        await nudger.aclose()
+    hub = getattr(app.state, "command_hub", None)
+    if hub is not None:
+        hub.close_all(CLOSE_GOING_AWAY)
+        await asyncio.sleep(0)  # let the sender tasks start their close
 
 
 def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
@@ -137,10 +174,10 @@ def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
     state.clock = clock
     state.db = Database(settings.database_url)
     state.tokens = DeviceTokenService(keys.token, clock)
-    state.bindings = SingleChildBindings()  # T-094 replaces it with a query over device_profile
+    state.bindings = SqlProfileBindings(state.db.read_sessions)  # device_profile (T-094)
     state.device_cache = DeviceStatusCache(clock)  # current_device reads it; get_uow evicts revokes into it
     state.email_hasher = EmailHasher(keys.lookup)
-    state.field_cipher = PlainFieldCipher()  # AES-256-GCM adapter: T-051
+    state.field_cipher = AesGcmFieldCipher(keys.data)  # the *_enc columns (04 §4.1, T-051)
     state.passwords = PasswordService()  # Argon2id in worker threads behind one shared limiter
     state.unknown_accounts = new_unknown_account_throttle(clock)  # emails without an account lock too
     state.presession = PreSessionCsrf(clock)  # login form CSRF; its key lives in RAM only
@@ -150,9 +187,17 @@ def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
     state.policy_kid = keys.policy.kid
     state.policy_signer = Ed25519PolicySigner(keys.policy)  # the policy key only, never the token key
     state.preset_catalog = PresetCatalog(load_catalog(settings.categories_file), load_nt6(settings.nt6_file))
-    state.policy_nudger = NoPolicyNudge()  # T-044 puts the WebSocket hub here
+    state.command_signer = CommandSigner(state.policy_signer, state.field_cipher)  # same key and kid as policies
+    state.command_hub = InMemoryCommandHub()  # one process: the agents' WebSockets (--workers 1, 02 §2)
+    state.command_pusher = state.command_hub
+    state.policy_nudger = HubPolicyNudger(state.command_hub, state.command_signer, clock)
     state.trusted_proxies = settings.trusted_proxies
     state.max_body_bytes = settings.max_body_bytes
+    _wire_limiters(state, clock)
+
+
+def _wire_limiters(state: State, clock: Clock) -> None:
+    """The in-RAM token buckets: per device for agents, per IP / session / email for the dashboard."""
     state.enroll_limiter = TokenBucketLimiter(capacity=ENROLL_PER_MINUTE, period_sec=60, clock=clock)
     state.refresh_limiter = TokenBucketLimiter(capacity=REFRESH_PER_MINUTE, period_sec=60, clock=clock)
     state.heartbeat_limiter = TokenBucketLimiter(  # per device: 6 at once, then one every 5 s
@@ -160,6 +205,19 @@ def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
     )
     state.policy_limiter = TokenBucketLimiter(  # per device: 3 at once, then one every 10 s
         capacity=POLICY_BURST, period_sec=60 * POLICY_BURST / POLICY_PER_MINUTE, clock=clock
+    )
+    state.ack_limiter = TokenBucketLimiter(  # per device: 10 at once, then one every 2 s
+        capacity=ACK_BURST, period_sec=60 * ACK_BURST / ACK_PER_MINUTE, clock=clock
+    )
+    state.ws_connect_limiter = TokenBucketLimiter(  # per device: 3 at once, then one every 10 s
+        capacity=WS_CONNECT_BURST, period_sec=60 * WS_CONNECT_BURST / WS_CONNECT_PER_MINUTE, clock=clock
+    )
+    state.command_limiter = TokenBucketLimiter(  # per device: the agent keeps 512 used command ids (D7)
+        capacity=COMMAND_BURST, period_sec=COMMAND_BURST * COMMAND_REFILL_SEC, clock=clock
+    )
+    state.event_quota = DailyEventQuota()  # 60 000 accepted events per device per UTC day (T-040 sec M1)
+    state.events_limiter = TokenBucketLimiter(  # per device: 10 at once, then one every 6 s
+        capacity=EVENTS_BURST, period_sec=60 * EVENTS_BURST / EVENTS_PER_MINUTE, clock=clock
     )
     state.login_limiter = TokenBucketLimiter(capacity=LOGIN_PER_MINUTE, period_sec=60, clock=clock)
     state.parent_ip_limiter = TokenBucketLimiter(capacity=PARENT_IP_PER_MINUTE, period_sec=60, clock=clock)
@@ -175,6 +233,35 @@ def _start_renewal(app: FastAPI, settings: Settings) -> asyncio.Task[None] | Non
         SqlUnitOfWork(state.db.sessions, state.clock), state.policy_signer, state.policy_nudger, state.clock
     )
     return asyncio.create_task(PolicyRenewalWorker(renew, settings.policy_renewal_sec).run())
+
+
+def _start_rollup(app: FastAPI, settings: Settings) -> asyncio.Task[None] | None:
+    """The daily rollup for the parent report (F3.2); ``OGK_ROLLUP_SEC=0`` turns it off."""
+    if settings.rollup_sec == 0:
+        return None
+    state = app.state
+    reads = SqlUnitOfWork(state.db.read_sessions, state.clock, read_only=True)  # reads never queue for the write lock
+    roll_up = RollUpUsage(SqlUnitOfWork(state.db.sessions, state.clock), state.clock, reads)
+    return asyncio.create_task(RollupWorker(roll_up, settings.rollup_sec).run())
+
+
+def _start_idle_sweep(app: FastAPI, settings: Settings) -> asyncio.Task[None] | None:
+    """Revokes idle PCs silent for 30 days (T-094 D4); ``OGK_IDLE_SWEEP_SEC=0`` turns it off."""
+    if settings.idle_sweep_sec == 0:
+        return None
+    state = app.state
+    uow = SqlUnitOfWork(state.db.sessions, state.clock, device_cache=state.device_cache, command_hub=state.command_hub)
+    return asyncio.create_task(IdleDeviceWorker(ExpireIdleDevices(uow, state.clock), settings.idle_sweep_sec).run())
+
+
+def _start_sweeper(app: FastAPI) -> asyncio.Task[None]:
+    """Closes the sockets of revoked devices (T-044 D2); reads never queue for the write lock."""
+    state = app.state
+    return asyncio.create_task(
+        SocketSweeper(
+            state.command_hub, lambda: SqlUnitOfWork(state.db.read_sessions, state.clock, read_only=True)
+        ).run()
+    )
 
 
 async def _readiness(request: Request) -> dict[str, str] | JSONResponse:

@@ -2,12 +2,8 @@
 
 Why this module exists: when screen time is exhausted or the schedule closes, the service
 must ask the user-session tray to display a transparent lock overlay (showing why and who
-set the rule, NT4, plus the ask-for-time button, NT3, and emergency help, NT6). Whenever the
-tray is lost in a known child session, the coordinator tries up to 3 times in a sliding 30 s
-window to relaunch it (fast phase). If the tray still cannot be shown 2 s after the third
-try, the coordinator clears any active lock, publishes `TrayUnavailable("tray_unavailable")`
-once, and keeps trying one launch every 30 s (recovery phase) until a tray connects or the
-session ends (NT1: no hidden mode, never fall back to an opaque lock).
+set the rule, NT4, plus the ask-for-time button, NT3, and emergency help, NT6). The
+TraySupervisor starts and recovers the tray.
 
 The meter owns the life of a lock: it ranks the reasons and repeats the winning one about every
 2 s. This module therefore keeps no lock of its own. A request that is not repeated for 5 s is
@@ -31,7 +27,7 @@ from enum import StrEnum
 import structlog
 
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
-from ogk_agent.platform.ports import LockPresenter, LockScreenRequest, TrayLauncher
+from ogk_agent.platform.ports import LockPresenter, LockScreenRequest
 from ogk_agent.platform.session_signals import SessionInfo
 from ogk_agent.service.bus_messages import (
     LockRequested,
@@ -39,7 +35,6 @@ from ogk_agent.service.bus_messages import (
     SessionChanged,
     TrayConnected,
     TrayLost,
-    TrayUnavailable,
     UnlockGranted,
 )
 from ogk_agent.service.event_bus import EventBus
@@ -51,9 +46,6 @@ _TICK_INTERVAL_SEC = 0.5
 _ACK_TIMEOUT_SEC = 3.0
 _STALE_LOCK_SEC = 5.0
 _GRANT_COOLDOWN_SEC = 5.0
-_RELAUNCH_INTERVAL_SEC = 2.0
-_RELAUNCH_WINDOW_SEC = 30.0
-_MAX_RELAUNCHES = 3
 _CALL_TIMEOUT_SEC = 0.8
 
 
@@ -151,7 +143,7 @@ class LockCoordinator(Module):
     Attach `gate` to the bus BEFORE building this module (handlers run in subscription order)
     and pass the SAME `session_info` the gate got: a `TrayConnected` is accepted only if the
     gate is open and the tray is in the console session, which is the gate's own rule.
-    Between `stop()` and the next `start()` nothing is shown or launched.
+    Between `stop()` and the next `start()` no overlay is shown.
 
     Owner: SV-Client · Task: T-079
     """
@@ -164,8 +156,8 @@ class LockCoordinator(Module):
         ctx: AgentContext,
         *,
         presenter: LockPresenter,
-        launcher: TrayLauncher,
         gate: EnforcementGate,
+        request_tray: Callable[[int | None], None] | None = None,
         session_info: SessionInfo | None = None,
         call_timeout_sec: float = _CALL_TIMEOUT_SEC,
         tick_interval_sec: float = _TICK_INTERVAL_SEC,
@@ -178,10 +170,9 @@ class LockCoordinator(Module):
             show_failed=self._on_show_failed,
             clear_finished=self._on_clear_finished,
         )
-        self._launcher = launcher
         self._gate = gate
+        self._request_tray = request_tray
         self._session_info = session_info
-        self._call_timeout = call_timeout_sec
         self._tick_interval = tick_interval_sec
         self._init_state()
         self._subscribe()
@@ -198,10 +189,7 @@ class LockCoordinator(Module):
         self._grant_filter: tuple[float, str, str] | None = None
         self._session_id: int | None = None
         self._tray_connected = False
-        self._tray_unavailable = False
         self._pending_clear_gen: int | None = None
-        self._launch_times: deque[float] = deque()
-        self._last_recovery_launch_mono: float | None = None
         self._task: asyncio.Task[None] | None = None
 
     @property
@@ -250,11 +238,9 @@ class LockCoordinator(Module):
             await asyncio.gather(task, return_exceptions=True)
 
     async def health(self) -> HealthReport:
-        """Report unhealthy if the background loop crashed or tray gave up."""
+        """Report unhealthy if the background loop crashed."""
         if self._task is not None and self._task.done() and not self._task.cancelled():
             return HealthReport(ok=False, code="tick_stopped")
-        if self._tray_unavailable:
-            return HealthReport(ok=True, code="tray_unavailable")
         return HealthReport(ok=True)
 
     async def _run_loop(self) -> None:
@@ -340,13 +326,9 @@ class LockCoordinator(Module):
         await self._queue.drain()
 
     def _mark_tray_connected(self, session_id: int) -> None:
-        """Record the connected child session and reset any tray outage state."""
+        """Record the session so only its acknowledgements can change the lock."""
         self._session_id = session_id
         self._tray_connected = True
-        if self._tray_unavailable:
-            self._tray_unavailable = False
-            self._launch_times.clear()
-            self._last_recovery_launch_mono = None
 
     def _sync_overlay_on_connect(self, accepted: bool) -> None:
         """Show the active lock again, or send a defensive clear when there is none."""
@@ -367,16 +349,19 @@ class LockCoordinator(Module):
             return False
         return self._session_info is None or session_id == self._session_info.active_console_session()
 
-    async def _on_tray_lost(self, _event: TrayLost) -> None:
-        """Drop the lock with its tray (no clear: nobody is there) and start the relaunch."""
-        launch_session: int | None = None
+    async def _on_tray_lost(self, event: TrayLost) -> None:
+        """Drop the unavailable overlay and notify the tray supervisor.
+
+        Owner: SV-Client · Task: T-101
+        """
         async with self._lock:
+            if event.session_id is not None and event.session_id != self._session_id:
+                return
+            self._session_id = None
             self._tray_connected = False
             self._reset_to_unlocked()
-            if self._running and not self._tray_unavailable:
-                launch_session = self._schedule_relaunch(self.ctx.clock.monotonic())
-        if launch_session is not None:
-            await self._try_launch(launch_session)
+        if self._running and self._request_tray is not None:
+            self._request_tray(event.session_id)
 
     async def _on_session_changed(self, event: SessionChanged) -> None:
         """Forget a session that ended, and its lock, on the same signals that close the gate."""
@@ -390,26 +375,15 @@ class LockCoordinator(Module):
             self._reset_to_unlocked()
 
     async def tick(self) -> None:
-        """Perform all time-based checks: pending clear retry, stale lock, ack timeout, and tray relaunch."""
+        """Retry pending clears and check the age of the lock and its acknowledgement."""
         async with self._lock:
             if not self._running:
                 return
-            launch_session, give_up = self._evaluate_tick(self.ctx.clock.monotonic())
-        if give_up:
-            await self.bus.publish(TrayUnavailable("tray_unavailable"))
-        if launch_session is not None:
-            await self._try_launch(launch_session)
+            if self._pending_clear_gen is not None:
+                self._queue.put(self._pending_clear_gen)
+            if self._tray_connected and self._state is not LockState.UNLOCKED:
+                self._tick_connected(self.ctx.clock.monotonic())
         await self._queue.drain()
-
-    def _evaluate_tick(self, now: float) -> tuple[int | None, bool]:
-        """Queue due commands; return (session to launch the tray in, whether we just gave up)."""
-        if self._pending_clear_gen is not None:
-            self._queue.put(self._pending_clear_gen)
-        if self._tray_connected:
-            if self._state is not LockState.UNLOCKED:
-                self._tick_connected(now)
-            return None, False
-        return self._tick_disconnected(now)
 
     def _tick_connected(self, now: float) -> None:
         """Clear a lock the meter stopped repeating, or show an unacknowledged one again."""
@@ -429,47 +403,6 @@ class LockCoordinator(Module):
         ):
             self._last_shown_attempt_mono = now
             self._queue.put(cur)
-
-    def _tick_disconnected(self, now: float) -> tuple[int | None, bool]:
-        if self._session_id is None:  # no child session to launch in, so nothing has failed
-            return None, False
-        if self._tray_unavailable:
-            if (
-                self._last_recovery_launch_mono is not None
-                and now - self._last_recovery_launch_mono >= _RELAUNCH_WINDOW_SEC
-            ):
-                self._last_recovery_launch_mono = now
-                return self._session_id, False
-            return None, False
-        self._prune_launch_window(now)
-        if self._launch_times and now - self._launch_times[-1] < _RELAUNCH_INTERVAL_SEC:
-            return None, False
-        if len(self._launch_times) < _MAX_RELAUNCHES:
-            return self._schedule_relaunch(now), False
-        self._give_up_fast_phase()
-        return None, True
-
-    def _give_up_fast_phase(self) -> None:
-        """Enter the 30 s recovery phase and clear any lock; nothing is kept for later.
-
-        The meter sends a lock that still holds again once a tray reconnects.
-        """
-        self._tray_unavailable = True
-        self._last_recovery_launch_mono = self._launch_times[-1]
-        if self._current_request is not None:
-            self._clear_and_unlock()
-        log.warning("lock_tray_unavailable")
-
-    def _prune_launch_window(self, now: float) -> None:
-        while self._launch_times and now - self._launch_times[0] >= _RELAUNCH_WINDOW_SEC:
-            self._launch_times.popleft()
-
-    def _schedule_relaunch(self, now: float) -> int | None:
-        self._prune_launch_window(now)
-        if self._session_id is None or len(self._launch_times) >= _MAX_RELAUNCHES:
-            return None
-        self._launch_times.append(now)
-        return self._session_id
 
     def _reset_to_unlocked(self) -> None:
         self._state = LockState.UNLOCKED
@@ -495,16 +428,3 @@ class LockCoordinator(Module):
                     self._pending_clear_gen = None
             elif pending is None or generation > pending:
                 self._pending_clear_gen = generation
-
-    async def _try_launch(self, session_id: int) -> None:
-        if not self._running or session_id != self._session_id:
-            return
-        try:
-            ok = await asyncio.wait_for(self._launcher.launch_in_session(session_id), self._call_timeout)
-        except Exception:  # includes TimeoutError
-            log.warning("lock_tray_relaunch_failed")
-            return
-        if ok:
-            log.info("lock_tray_relaunched")
-        else:
-            log.warning("lock_tray_relaunch_refused")

@@ -39,6 +39,7 @@ from ogk_agent.modules.dns_config import (
     BACKUP_FILENAME,
     DnsBackup,
     DnsConfigModule,
+    adapter_guids_of,
     select_upstreams,
     static_upstreams,
 )
@@ -353,7 +354,8 @@ def _build_dns_modules(
     backup = DnsBackup(ctx.data_dir / BACKUP_FILENAME)
     try:
         # Same order as the adapter pass: hand-set DNS first, so a restart never falls back to DHCP.
-        static = static_upstreams(backup.load() or [], configurator.adapters())
+        adapters = configurator.adapters()
+        static = static_upstreams(backup.load() or [], adapters, adapter_guids_of(configurator))
         servers = select_upstreams(configurator, static=static)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         # The first adapter pass can retry discovery. Until then, forwarding returns SERVFAIL.

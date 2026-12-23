@@ -81,6 +81,9 @@ class ChildTodayVM:
     blocked_count: int = 0
     pending_requests: list[RequestVM] = field(default_factory=list)
     devices: list[DeviceVM] = field(default_factory=list)
+    # False: no app_stop / domain_query row today, so the page says "no data yet" instead of 0 min (T-041).
+    has_app_data: bool = True
+    has_web_data: bool = True
 
 
 @dataclass(frozen=True)
@@ -89,6 +92,7 @@ class WeekVM:
     days: list[str]  # 7 ISO dates
     seconds_per_day: list[int]
     seconds_per_category: dict[str, int]
+    has_app_data: bool = True  # False: no app_stop row in the 7 days (T-041)
 
 
 @dataclass(frozen=True)
@@ -157,6 +161,8 @@ class AuditPageVM:
     child_id: str
     entries: list[AuditEntryVM] = field(default_factory=list)
     chain_valid: bool = True
+    # ``seq`` of the last entry when older rows exist: pass it as ``before_seq`` for the next page (T-047 D4)
+    next_before_seq: int | None = None
 
 
 @dataclass(frozen=True)
@@ -213,4 +219,5 @@ def load_audit(name: str = "audit.json") -> AuditPageVM:
         child_id=d["child_id"],
         entries=[AuditEntryVM(**x) for x in d.get("entries", [])],
         chain_valid=d.get("chain_valid", True),
+        next_before_seq=d.get("next_before_seq"),
     )

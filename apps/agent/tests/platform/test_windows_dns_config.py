@@ -48,7 +48,7 @@ def test_adapter_join_leaves_alias_in_json_and_skips_missing_ipv6() -> None:
         AdapterDns(11, "Wired", "ipv4", True, True, ()),
     ]
     json_arguments = ("|", "ConvertTo-Json", "-Compress")
-    expected = [("Get-NetAdapter", "|", "Select-Object", "InterfaceIndex,Name,Status,InterfaceGuid")]
+    expected = [("Get-NetAdapter", "-IncludeHidden", "|", "Select-Object", "InterfaceIndex,Name,Status,InterfaceGuid")]
     missing = "} catch { if ($_.CategoryInfo.Category -ne 'ObjectNotFound') { throw } } }"
     for family in ("IPv4", "IPv6"):
         expected.extend(

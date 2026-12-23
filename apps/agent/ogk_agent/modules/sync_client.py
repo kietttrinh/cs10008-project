@@ -6,22 +6,25 @@ Owner: SV-Client · Task: T-014
 from __future__ import annotations
 
 import asyncio
+import gzip
+import json
 import random
 import sqlite3
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from uuid import UUID
 
 import httpx
 import structlog
-from ogk_core.protocol.messages import EventBatch, Heartbeat, HeartbeatResponse, SignedEnvelope
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from ogk_core.domain.events import UsageEvent
+from ogk_core.protocol.messages import EventBatch, EventBatchReceipt, Heartbeat, HeartbeatResponse, SignedEnvelope
+from pydantic import ValidationError
 
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
 from ogk_agent.platform.ports import SecretStoreError
 from ogk_agent.service.bus_messages import PolicyReceived, PolicyRejected, ServerContact, StatusChanged
 from ogk_agent.service.event_bus import EventBus
-from ogk_agent.service.sync_api import InvalidResponse, SyncApi
+from ogk_agent.service.sync_api import EventsAnswer, InvalidResponse, SyncApi
 from ogk_agent.service.sync_tls import PinMismatch
 from ogk_agent.service.sync_tls import make_client as make_client
 from ogk_agent.store.outbox import Outbox
@@ -33,7 +36,12 @@ log = structlog.get_logger()
 _HEARTBEAT_BYTES = 2048
 _MAX_BUDGET_ENTRIES = 64  # the server rejects a heartbeat with more budget entries
 _HEARTBEAT_REPLY_BYTES = 256 * 1024
-_BATCH_REPLY_BYTES = 64 * 1024
+_DEFAULT_BATCH_LIMIT = 500
+_EVENT_POSTS_PER_ROUND = 10
+_GZIP_THRESHOLD = 1024
+# Event uploads share the heartbeat round. A slow server must not delay the next heartbeat, and with it
+# urgent commands and policy delivery within 60 s (F4.2), so the uploads of one round stop after this long.
+_FLUSH_BUDGET_SEC = 20.0
 _WIRE_FLAGS = ("clock_tamper", "policy_expired", "tls_pin_mismatch", "tray_unavailable")
 
 
@@ -51,10 +59,46 @@ class HeartbeatStatus:
     flags: frozenset[str] = frozenset()
 
 
-class _BatchReceipt(BaseModel):
-    model_config = ConfigDict(extra="ignore", strict=True)
-    accepted: list[str] = Field(max_length=500)
-    duplicate: list[str] = Field(max_length=500)
+@dataclass(slots=True)
+class _FlushState:
+    """What the event upload remembers between rounds (spec T-102 §3.3).
+
+    `limit` is the next batch size; `size_limit` is the largest size the server accepted after a 413.
+    `search_end` is the last eid of a batch that got a 422 while its broken row is being searched for;
+    `plain_retry_end` the same for a gzip batch waiting for its plain retry. `not_before` is the
+    monotonic time before which a 429 forbids uploads.
+
+    Owner: SV-Client · Task: T-102
+    """
+
+    limit: int = _DEFAULT_BATCH_LIMIT
+    size_limit: int = _DEFAULT_BATCH_LIMIT
+    search_end: str | None = None
+    not_before: float = 0
+    gzip_enabled: bool = True
+    gzip_confirmed: bool = False
+    plain_retry_end: str | None = None
+
+
+class EventsRefused(Exception):
+    """The server refused a batch and the queued rows need to wait for a retry.
+
+    Owner: SV-Client · Task: T-102
+    """
+
+
+class _BatchGone(Exception):
+    """The rows of the batch left the outbox (a purge) while a request was in flight; send nothing more.
+
+    Owner: SV-Client · Task: T-106
+    """
+
+
+class _EventBudgetExhausted(Exception):
+    """The next event request belongs to the next heartbeat round (ten requests a round, spec T-102 AC6).
+
+    Owner: SV-Client · Task: T-102
+    """
 
 
 class SyncClient(Module):
@@ -92,6 +136,7 @@ class SyncClient(Module):
         self._policy_requested = asyncio.Event()
         self._policy_lock = asyncio.Lock()
         self._code = "sync_offline"
+        self._flush = _FlushState()
         self._pin_mismatch = False
         self._flags: frozenset[str] = frozenset()
         # The newest server policy version the engine refused. Memory only: after a restart the
@@ -152,6 +197,8 @@ class SyncClient(Module):
                 self._code = "sync_unauthorized"
             except RefreshUncertain:
                 self._code = "sync_token_uncertain"
+            except EventsRefused:
+                self._code = "sync_events_refused"
             except SecretStoreError:
                 # The stored token cannot be decrypted, read or saved (a file copied from another PC, a locked or
                 # read-only folder). That is a local fault, not a network one, so it gets its own code and the
@@ -287,23 +334,181 @@ class SyncClient(Module):
             self._handing_over = False
 
     async def _flush_events(self) -> None:
-        # Count once so newly recorded events cannot keep the heartbeat loop here forever.
-        remaining = self._outbox.count()
-        while remaining > 0:
-            batch = self._outbox.batch(remaining)
+        if self.ctx.clock.monotonic() < self._flush.not_before:
+            return
+        remaining = _EVENT_POSTS_PER_ROUND
+
+        def spend_post() -> None:
+            nonlocal remaining
+            # An event retry after token refresh also uses a server burst slot.
+            if remaining == 0:
+                raise _EventBudgetExhausted
+            remaining -= 1
+
+        deadline = asyncio.get_running_loop().time() + _FLUSH_BUDGET_SEC
+        while remaining:
+            batch = self._next_event_batch()
             if not batch:
+                self._reset_batch_limits()
                 return
-            content = EventBatch(events=batch).model_dump_json().encode("utf-8")
-            code, body = await self._api.request("POST", "/events:batch", limit=_BATCH_REPLY_BYTES, content=content)
-            if code != 200:
-                raise InvalidResponse("events_status")
-            receipt = _BatchReceipt.model_validate_json(body)
-            confirmed = {str(event.eid) for event in batch}.intersection((*receipt.accepted, *receipt.duplicate))
-            self._outbox.delete(confirmed)
-            if len(confirmed) < len(batch):
-                # Unconfirmed rows stay at the front of the queue. Retry next round.
+            budget = asyncio.timeout_at(deadline)
+            try:
+                async with budget:
+                    answer = await self._post_event_batch(batch, spend_post)
+            except _EventBudgetExhausted:
+                break
+            except _BatchGone:
+                continue  # the next batch is read from the outbox, which no longer holds those rows
+            except TimeoutError:
+                if not budget.expired():
+                    raise  # the request's own timeout: a network fault, as before
+                # Out of time for this round. The rows of an interrupted request stay queued and are sent again;
+                # the server stores each eid once, so a resend never duplicates an event.
+                log.info("sync_events_paused", code="flush_budget")
                 return
-            remaining -= len(batch)
+            if not self._apply_event_answer(batch, answer):
+                return
+        if self._outbox.count() == 0:
+            self._reset_batch_limits()
+
+    async def _post_event_batch(self, batch: list[UsageEvent], spend_post: Callable[[], None]) -> EventsAnswer:
+        raw = EventBatch(events=batch).model_dump_json().encode("utf-8")
+        use_gzip = self._flush.gzip_enabled and len(raw) > _GZIP_THRESHOLD
+        content = gzip.compress(raw, compresslevel=6, mtime=0) if use_gzip else raw
+        eids = [event.eid for event in batch]
+
+        def before_post() -> None:
+            # Runs before every request of this batch: the first, the retry after a token refresh and the plain
+            # retry. The bytes above sit in memory, so a purge that ran meanwhile must stop them here.
+            if not self._outbox.holds_all(eids):
+                raise _BatchGone
+            spend_post()
+
+        answer = await self._api.post_events(content, gzip=use_gzip, before_post=before_post)
+        if use_gzip and answer.status == 200:
+            self._flush.gzip_confirmed = True
+        elif use_gzip and not self._flush.gzip_confirmed and answer.status in {400, 415, 422}:
+            # Save the boundary in case the plain retry has to wait for another round.
+            self._flush.gzip_enabled = False
+            self._flush.plain_retry_end = str(batch[-1].eid)
+            answer = await self._api.post_events(raw, gzip=False, before_post=before_post)
+        self._flush.plain_retry_end = None
+        return answer
+
+    def _next_event_batch(self) -> list[UsageEvent]:
+        batch = self._outbox.batch(self._flush.limit)
+        if not batch:
+            return batch
+        head = str(batch[0].eid)
+        search_end, plain_end = self._flush.search_end, self._flush.plain_retry_end
+        if search_end is not None and head > search_end:
+            # The failing batch has left the queue without a row being isolated (evicted, rejected, or the 422
+            # did not repeat). Its halved size must not throttle the rows behind it, so go back to the size
+            # limit and read the batch again at that size.
+            self._flush.search_end = None
+            if self._flush.limit < self._flush.size_limit:
+                self._flush.limit = self._flush.size_limit
+                batch = self._outbox.batch(self._flush.limit)
+                head = str(batch[0].eid)
+        if plain_end is not None and head > plain_end:
+            self._flush.plain_retry_end = None
+        ends = [end for end in (self._flush.search_end, self._flush.plain_retry_end) if end is not None]
+        if not ends:
+            return batch
+        # Newer rows were not in the failing batch and wait until the retry or search ends.
+        end = min(ends)
+        return [event for event in batch if str(event.eid) <= end]
+
+    def _reset_batch_limits(self) -> None:
+        self._flush.limit = self._flush.size_limit = _DEFAULT_BATCH_LIMIT
+        self._flush.search_end = None
+        self._flush.plain_retry_end = None
+
+    def _apply_event_answer(self, batch: list[UsageEvent], answer: EventsAnswer) -> bool:
+        status = answer.status
+        if status == 200:
+            # Keep any unconfirmed rows at the head and try again next round.
+            return self._apply_receipt(batch, answer.body)
+        if status == 413:
+            self._reduce_batch_size(len(batch))
+            return True
+        if status == 422:
+            self._handle_invalid_events(batch, answer.body)
+            return True
+        if status == 429:
+            self._defer_event_uploads(answer.retry_after)
+            return False
+        if 400 <= status < 500:
+            raise EventsRefused(f"events_{status}")
+        raise InvalidResponse("events_status")
+
+    def _defer_event_uploads(self, retry_after: str | None) -> None:
+        seconds = 60.0
+        if retry_after and retry_after.isascii() and retry_after.isdigit():
+            # Very large values become infinity and are still capped after jitter.
+            seconds = float(retry_after)
+        delay = min(86_400, max(1, seconds * (1 + self._uniform(0, 0.2))))
+        self._flush.not_before = self.ctx.clock.monotonic() + delay
+
+    def _reduce_batch_size(self, size: int) -> None:
+        if size == 1:
+            raise EventsRefused("batch_too_large")
+        self._flush.limit = self._flush.size_limit = size // 2
+
+    def _handle_invalid_events(self, batch: list[UsageEvent], body: bytes) -> None:
+        indexes = _valid_event_indexes(body, len(batch))
+        if indexes:
+            self._drop_events(batch[i].eid for i in indexes)
+        elif len(batch) == 1:
+            self._drop_events((batch[0].eid,))
+            self._flush.search_end = None
+            # A previous 413 still limits how large a request the server will accept.
+            self._flush.limit = self._flush.size_limit
+        else:
+            self._flush.search_end = max(self._flush.search_end or "", str(batch[-1].eid))
+            self._flush.limit = len(batch) // 2
+
+    def _drop_events(self, eids: Iterable[UUID]) -> None:
+        dropped = set(eids)
+        self._outbox.delete(dropped)
+        log.warning("sync_event_dropped", code="invalid_request", count=len(dropped))
+
+    def _apply_receipt(self, batch: list[UsageEvent], body: bytes) -> bool:
+        receipt = EventBatchReceipt.model_validate_json(body)
+        sent = {event.eid for event in batch}
+        rejected = sent.intersection(receipt.rejected)
+        confirmed = sent.intersection(receipt.accepted + receipt.duplicate) | rejected
+        self._outbox.delete(confirmed)
+        if rejected:
+            log.info("sync_events_rejected", count=len(rejected))
+        return confirmed == sent
+
+
+def _valid_event_indexes(body: bytes, size: int) -> set[int]:
+    """Read the row numbers a 422 names, keeping only safe ones (spec T-102 §3.3).
+
+    A body that is not JSON, a `loc` outside `["body", "events", i]`, a JSON boolean or an index outside the
+    batch is ignored, so the caller falls back to halving instead of dropping a row on a guess.
+
+    Owner: SV-Client · Task: T-102
+    """
+    try:
+        data = json.loads(body)
+    except (ValueError, RecursionError):
+        return set()
+    errors = data.get("errors") if isinstance(data, dict) else None
+    if not isinstance(errors, list):
+        return set()
+    indexes: set[int] = set()
+    for error in errors:
+        loc = error.get("loc") if isinstance(error, dict) else None
+        if not isinstance(loc, list) or len(loc) < 3 or loc[:2] != ["body", "events"]:
+            continue
+        index = loc[2]
+        # A JSON boolean is not a row number, even though Python treats it as an integer.
+        if type(index) is int and 0 <= index < size:
+            indexes.add(index)
+    return indexes
 
 
 def _encode_heartbeat(heartbeat: Heartbeat, budgets: Mapping[str, int]) -> bytes:

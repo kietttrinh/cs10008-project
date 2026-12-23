@@ -24,7 +24,7 @@
 | F1.6 | `test_budget_independent` | Dùng game 45 phút rồi mở app học | Game bị chặn, app học chạy | Unit |
 | F2.1 | E2E | `copy C:\Windows\System32\notepad.exe C:\Users\An\game.exe`, chặn hash notepad | `game.exe` bị nhận diện là Notepad và xử lý theo luật Notepad | Bán tự động |
 | F2.2 | E2E | Mở app bị chặn | Tiến trình bị kết thúc ≤ 1 s; cửa sổ lý do có nhóm + người đặt | Thủ công (quay video) |
-| F2.3 | `tools/dns_suite.py` | Chạy `data/test_domains.csv` qua `127.0.0.1` | ≥ 95% (≥ 29/30 miền cần chặn: 10 mô phỏng + 8 MXH + 7 game + 5 DoH tùy luật) bị chặn; 0/20 giáo dục bị chặn | Tự động |
+| F2.3 | `apps/agent/devkit/dns_suite.py` | Chạy `data/test_domains.csv` (60 dòng) qua `127.0.0.1` với chính sách demo đã ký | ≥ 95% trong 30 miền cần chặn (10 mô phỏng + 8 MXH + 7 game + 5 DoH; chặt: ≥ 29/30) bị chặn; 0/20 giáo dục bị chặn | Tự động |
 | F2.4 | `test_categories_csv` | Kiểm tra file | ≥ 200 dòng, 6 nhóm hợp lệ, không trùng | Tự động |
 | F2.5 | `test_safesearch` + thủ công | `nslookup www.google.com 127.0.0.1`; mở Google tìm kiếm | CNAME `forcesafesearch.google.com`; trang hiện "SafeSearch đang bật" | Tự động + ảnh chụp |
 | F2.6 | `tools/doh_check.py` | Firefox bật DoH; `curl --doh-url https://cloudflare-dns.com/dns-query` | Không lọt; canary NXDOMAIN | Bán tự động |
@@ -33,9 +33,13 @@
 | F3.4 | `test_purge_all_child_data` + E2E | Bấm "Xóa toàn bộ" | 0 dòng ở server; outbox agent rỗng sau ack | Tự động + E2E |
 | F3.4 | `test_retention_90_days` | Chèn sự kiện 91 ngày trước, chạy worker | Bị xóa; 89 ngày còn | Tự động |
 | F4.1 | `test_1_parent_n_children_m_devices` | 2 trẻ × 2 máy | Báo cáo tách đúng | Tự động |
+| F4.1 | `test_f4_1_unbind_records_removal_and_pushes`, `test_f4_1_last_unbind_makes_device_idle_end_to_end`, `test_f4_1_unbind_heartbeat_ack_revokes_end_to_end`, `test_idle_device_expires` (T-094) | Gỡ một trong hai trẻ khỏi một máy; rồi gỡ trẻ cuối cùng; máy ack lệnh `deprovision` có chữ ký là `done`; một máy idle im lặng 30 ngày | Trẻ còn lại giữ nguyên; máy idle: map policy rỗng, lệnh `deprovision` của nó đứng đầu, không có policy, sự kiện bị từ chối; sau `done` thì yêu cầu kế tiếp nhận 401 và socket đóng 4403; 29 ngày 23 giờ thì giữ, 30 ngày thì thu hồi | Tự động ✅ |
 | F4.2 | `tools/latency_probe.py` | Đổi policy 20 lần, gửi lock 20 lần, đo đến khi agent ack | p99 policy ≤ 60 s; p99 lệnh ≤ 5 s | Tự động |
 | F4.3 | `test_policy_tamper_rejected`, `test_policy_rollback_rejected` | Sửa 1 byte / gửi version cũ | Từ chối, giữ policy cũ | Tự động |
 | F4.4 | `test_audit_chain_detects_edit` | Sửa 1 dòng audit trong DB | `verify_chain()` báo vị trí | Tự động |
+| F4.4 | `test_f4_4_audit_update_refused`, `…_delete_refused`, `…_replace_refused` | `UPDATE`, `DELETE`, `INSERT OR REPLACE` trên `audit_log` | Trigger từ chối, dòng không đổi (T-047) | Tự động |
+| F4.4 | `test_f4_4_cli_verify_anchor` | Cắt đuôi sau khi đã ghi `seq:hash` | `ogk_admin verify-audit --anchor` thoát mã 1 (T-047) | Tự động |
+| F4.4 | `test_f4_4_audit_page_not_owner_404`, `test_f4_4_audit_page_child_view_hides_ip` | Trẻ của gia đình khác; góc nhìn của trẻ | 404; trẻ không thấy IP (T-047) | Tự động |
 | F4.5 | `test_enroll_code_expiry_and_single_use` | Dùng mã sau 10 phút / dùng 2 lần | 410 / 409 | Tự động |
 | F4.6 | `test_offline_sync_no_duplicates` + E2E | Rút mạng 10 phút, dùng máy, cắm lại | Số sự kiện server = số sự kiện agent sinh; gửi lại không trùng | Tự động ✅ (idempotent) + E2E |
 | F4.7 | `test_degraded_safe_after_7_days` | Giả lập 8 ngày | Lọc giữ; quota mềm; lịch đêm giữ | Tự động |
@@ -50,37 +54,17 @@
 | Nhóm | SL | Ví dụ hợp lệ | Kỳ vọng |
 |------|----|-------------|---------|
 | Giáo dục | 20 | `moet.gov.vn`, `olm.vn`, `hocmai.vn`, `wikipedia.org`, `khanacademy.org`, `vdict.com`, `thuvienso.example.edu.vn` (miền trường của nhóm)… | **Cho phép** (0 dương tính giả) |
-| Giải trí phù hợp | 10 | Kênh video/truyện thiếu nhi công khai | Theo preset (cho phép, có ngân sách) |
-| Mạng xã hội | 8 | Các MXH phổ biến | Chặn với preset 6–11 |
-| Trò chơi | 7 | Cổng game trực tuyến phổ biến | Theo ngân sách trò chơi |
+| Giải trí phù hợp | 10 | Kênh video/truyện thiếu nhi công khai | **Cho phép** (cột `expected` = `allow`; không tính vào 30 miền cần chặn) |
+| Mạng xã hội | 8 | Các MXH phổ biến | Chặn theo chính sách demo đã ký |
+| Trò chơi | 7 | Cổng game trực tuyến phổ biến | Chặn theo chính sách demo đã ký |
 | DoH endpoint | 5 | `dns.google`, `cloudflare-dns.com`, `dns.quad9.net`, `doh.opendns.com`, `dns.adguard-dns.com` | Chặn |
 | Mô phỏng cần chặn | 10 | `blocked-1.example`, `adult-sim.test`, `gambling-sim.test`, `sub.blocked-2.example`… (RFC 2606/6761) hoặc miền nhóm tự đăng ký | Chặn (kể cả miền con) |
 
+Tổng cộng **60 dòng** = 20 + 10 + 8 + 7 + 5 + 10. Cột `expected` chỉ nhận `allow` (30 dòng: giáo dục + giải trí) hoặc `block` (30 dòng: MXH + game + DoH + mô phỏng). Đây là bộ "30 miền cần chặn" của F2.3.
+
 > Tuyệt đối không dùng hay truy cập miền có nội dung người lớn thật — vi phạm sẽ bị trừ điểm.
 
-`tools/dns_suite.py`:
-
-```python
-import csv, dns.resolver
-
-r = dns.resolver.Resolver(configure=False)
-r.nameservers = ["127.0.0.1"]
-r.lifetime = 3
-ok = fp = total_block = 0
-for row in csv.DictReader(open("data/test_domains.csv", encoding="utf-8")):
-    try:
-        ans = r.resolve(row["domain"], "A")
-        blocked = any(a.address == "0.0.0.0" for a in ans)
-    except dns.resolver.NXDOMAIN:
-        blocked = True
-    if row["expected"] == "block":
-        total_block += 1
-        ok += blocked
-    elif blocked:
-        fp += 1
-        print("FALSE POSITIVE:", row["domain"])
-print(f"Block rate: {ok}/{total_block} = {ok / total_block:.0%}; false positives: {fp}")
-```
+Script kiểm thử là `apps/agent/devkit/dns_suite.py` (công cụ phát triển, không đóng gói vào bộ cài). Chạy bằng `uv run python apps/agent/devkit/dns_suite.py` khi DnsGuard đang lắng nghe trên `127.0.0.1:53` với chính sách demo đã ký (`--print-sign-args` in các cặp `--block-domain <miền>` cần ký; nó bỏ nhóm DoH, vì DoH bị chặn bởi danh sách `data/doh_endpoints.csv` chứ không bởi luật đã ký, và bỏ những dòng đã nằm dưới một miền cha cần chặn). Trước khi gửi truy vấn nào, script kiểm tra dữ liệu: đúng 60 dòng chia 20/10 cho phép và 8/7/5/10 cần chặn, năm dòng DoH trùng với `data/doh_endpoints.csv` và không nằm dưới luật chặn khác; dữ liệu sai, tệp không đọc được hoặc không phải UTF-8 thì thoát mã 2. Script hỏi cả `A` và `AAAA` cho từng dòng. Một dòng cần chặn chỉ được tính là bị chặn khi cả hai họ địa chỉ trả đúng sinkhole (`0.0.0.0` và `::`); NXDOMAIN từ upstream, một địa chỉ thật ở một họ, mã lỗi (`servfail`, `refused`, …), hết thời gian hay lỗi socket đều không được tính và được báo theo tên. Một dòng cho phép mà upstream không phân giải được là lỗi dữ liệu (`UNRESOLVABLE`) và làm lần chạy thất bại. Lần chạy đạt khi: số liệu chặt ≥ 29/30, 0/20 miền giáo dục bị chặn, mọi tên phân giải được, không có câu trả lời không kết luận được, năm máy chủ DoH bị sinkhole và bốn kiểm tra SafeSearch trả NOERROR với đúng CNAME. Báo cáo kết thúc bằng một dòng `RESULT: PASS` hoặc `RESULT: FAIL (lý do)` khớp với mã thoát (0 đạt, 1 không đạt, 2 dữ liệu không dùng được). Script không phân biệt được ai đã trả sinkhole, nên lần chạy đối chứng khi tắt lọc (hướng dẫn kiểm thử trên Windows, mục T-092) là bắt buộc.
 
 ## 4. Kiểm thử bảo mật
 
@@ -88,7 +72,7 @@ print(f"Block rate: {ok}/{total_block} = {ok / total_block:.0%}; false positives
 |---|---------|--------------------|---------|
 | S1 | MITM agent ↔ server | `mitmproxy --mode transparent` + ARP spoof trong VLAN lab riêng (chỉ máy của nhóm) | Agent từ chối kết nối, cờ `tls_pin_mismatch` |
 | S2 | Brute force đăng nhập | Script 20 lần sai | Lần 6: 423 Locked; IP vượt ngưỡng: 429 |
-| S3 | IDOR | Tài khoản A gọi `/children/{id_của_B}/report`, `/devices/{id_B}/commands` | 404 |
+| S3 | IDOR | Tài khoản A gọi `/children/{id_của_B}/report`, `/devices/{id_B}/commands`, `DELETE /devices/{id_B}/profiles/{cid}` | 404 |
 | S4 | CSRF | Trang HTML ở origin khác POST tới `/web/devices/x/unlock` | 403 |
 | S5 | Sửa policy cache | Admin sửa `policy.json` trong ProgramData | `PolicyRejected` |
 | S6 | Replay lệnh | Gửi lại lệnh `add_minutes` đã dùng | Bỏ qua (cmd_id đã thực thi / quá `not_after`) |
@@ -102,6 +86,7 @@ print(f"Block rate: {ok}/{total_block} = {ok / total_block:.0%}; false positives
 | S14 | Lạm dụng quên mật khẩu | Yêu cầu đặt lại cho email có và không có tài khoản; dùng lại một token; dùng token sau 6 phút; gửi token sai định dạng; gửi `Host` giả; 20 yêu cầu liên tiếp cho một tài khoản trong lúc chủ tài khoản đang có link; đặt lại mật khẩu của tài khoản đã bật TOTP | Cùng phản hồi 202 cho cả hai; token đã dùng, hết hạn hoặc sai định dạng → 400, server không băm mật khẩu; link luôn về `OGK_PUBLIC_ORIGIN`; link của chủ vẫn dùng được, chỉ một mail mỗi 5 phút, tối đa 20 mail/ngày; sau khi đặt lại vẫn phải nhập mã TOTP |
 | S15 | Nhánh admin còn sót | Gọi `get_owned`, tạo mã ghép nối và thu hồi thiết bị bằng actor `admin`; đăng nhập bằng một dòng `parent` có `role = "admin"` | Không dựng được actor `admin` (`ValueError`), nên không lời gọi nào tới được repository, và repository không còn nhánh `admin`; đăng nhập thất bại như sai mật khẩu (T-050) |
 | S16 | Làm cạn hạn mức mail và bot gửi form | Script đăng ký 60 email khác nhau từ nhiều IP; 10 yêu cầu đăng ký cho cùng một địa chỉ; gửi form có điền ô ẩn `homepage`; gửi form 1 giây sau khi tải trang; sau đó yêu cầu đặt lại mật khẩu cho một tài khoản có thật | Chỉ 50 mail đăng ký được gửi, có một dòng audit `mail.quota_exhausted`; cùng một địa chỉ chỉ nhận 1 mail (tối đa 3/ngày); form dính bẫy → 202, không có mail; mail đặt lại mật khẩu vẫn được gửi |
+| S17 | Máy khác đóng một lần gỡ (T-094) | Máy B ack `done` cho `cmd_id` của lệnh `deprovision` gửi tới máy A (`test_deprovision_ack_from_other_device_ignored`) | 204 (không lộ gì); lần gỡ của A vẫn mở và A không bị thu hồi |
 
 ## 5. Đo hiệu năng và tài nguyên
 
@@ -119,7 +104,7 @@ print(f"Block rate: {ok}/{total_block} = {ok / total_block:.0%}; false positives
 |------|---------|-----------|
 | **D1** — Thời gian | Quota 3 phút: cảnh báo, ân hạn 60 s, khóa; trẻ "Xin thêm giờ" → phụ huynh duyệt trên điện thoại → mở khóa < 5 s (hiện đồng hồ bấm giờ); lùi đồng hồ → không có tác dụng | 4' |
 | **D2** — Ứng dụng | Đổi tên notepad → game.exe vẫn nhận diện; mở game bị chặn → cửa sổ lý do | 2' |
-| **D3** — Web | Chạy `dns_suite.py` trực tiếp (tỷ lệ chặn); `nslookup` SafeSearch; Firefox bật DoH vẫn bị lọc | 3' |
+| **D3** — Web | Chạy `apps/agent/devkit/dns_suite.py` trực tiếp (tỷ lệ chặn); `nslookup` SafeSearch; Firefox bật DoH vẫn bị lọc | 3' |
 | **D4** — Minh bạch & ngôn ngữ | Màn hình trẻ "Hôm nay em đã dùng gì"; tab "Bố mẹ đã thay đổi gì"; trẻ đổi tray sang English trong khi phụ huynh dùng dashboard tiếng Việt → cùng một lần chặn hiện bằng 2 ngôn ngữ; phụ huynh xóa toàn bộ dữ liệu | 3' |
 | **D5** — Mạng & bảo mật | Wireshark: TLS handshake, WebSocket ping, DNS phản hồi chặn TTL 60; mitmproxy bị từ chối; rút dây mạng → offline → cắm lại không trùng | 4' |
 
