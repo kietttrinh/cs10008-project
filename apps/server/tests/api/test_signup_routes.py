@@ -134,13 +134,13 @@ async def test_f5_register_answers_202_and_queues_one_link_mail(
     call: Call, app: FastAPI, clock: FixedClock, db: Database, mailer: FakeMailSender
 ) -> None:
     headers = _form(app, clock, SIGNUP_REQUEST)
-    with no_database(app):  # holds the job back, so the checks below cannot race the worker
+    with no_database(app):  # holds the job back, so the checks inside cannot race the worker
         response = await _register(call, app, clock, {"email": EMAIL, "locale": "en"}, headers=headers)
         assert response.status_code == 202, response.text
         assert response.json() == {"status": "signup_requested"}
         assert response.headers["cache-control"] == "no-store"
-        assert mailer.sent == []  # the handler only queues
-    assert await _count(db, SignupRequest) == 0
+        assert mailer.sent == []  # the handler only queues; the guard proves it wrote no row
+    # No row count here: leaving the block queues the job and the worker may already run it.
     await _drain(app)
     assert [m.to for m in mailer.sent] == [EMAIL]
     assert mailer.sent[0].purpose == "signup"

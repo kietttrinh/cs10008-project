@@ -152,12 +152,12 @@ async def test_f5_reset_request_sends_link(
     call: Call, app: FastAPI, clock: FixedClock, db: Database, mailer: FakeMailSender, account: uuid.UUID
 ) -> None:
     headers = _form(app, clock, RESET_REQUEST)
-    with no_database(app):  # holds the job back, so the checks below cannot race the worker
+    with no_database(app):  # holds the job back, so the checks inside cannot race the worker
         response = await _request(call, app, clock, {"email": "Lan@OGK.example"}, headers=headers)
         assert (response.status_code, response.json()) == (202, {"status": "reset_requested"})
         assert response.headers["cache-control"] == "no-store"
-        assert mailer.sent == []  # the handler only queued
-    assert await _reset_rows(db) == 0
+        assert mailer.sent == []  # the handler only queued; the guard proves it wrote no row
+    # No row count here: leaving the block queues the job and the worker may already run it.
     await _drain(app)
     (mail,) = mailer.sent
     assert (mail.to, mail.purpose, mail.subject) == (EMAIL, "reset", "OGK: reset your password")
