@@ -14,7 +14,10 @@
 >
   {% if partial_toast %}{% set toast = partial_toast %}{% include '_toast.html' %}{% endif %}
   <div class="toast toast-error" role="alert" data-rules-error hidden></div>
-  <p class="transparency-note">{{ t('dash.confirm.visible_to_child') }}</p>
+  <div class="page-head">
+    <p class="transparency-note">{{ t('dash.confirm.visible_to_child') }}</p>
+    <span class="version-pill">{{ t('dash.rules.version', version=vm.policy_version) }}</span>
+  </div>
 
   <section class="card">
     <h2>{{ t('dash.rules.preset_section') }}</h2>

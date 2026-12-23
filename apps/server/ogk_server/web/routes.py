@@ -421,7 +421,8 @@ async def demo_rules_post(
     loc = request_locale(request, query_lang=lang)
     tr = tr_for(loc)
     form = await request.form()
-    vm = apply_demo_rule_action(load_rules(), form)
+    catalog = getattr(request.app.state, "preset_catalog", None)
+    vm = apply_demo_rule_action(load_rules(), form, nt6=catalog.nt6 if catalog is not None else None)
     resp = templates.TemplateResponse(
         request=request,
         name="_rules.html",
