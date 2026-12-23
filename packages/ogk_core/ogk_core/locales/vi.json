@@ -213,6 +213,13 @@
   "request.status.approved_subject": "Bố mẹ đã duyệt yêu cầu mở cho {subject}!",
   "request.status.approved_generic": "Bố mẹ đã đồng ý yêu cầu của con!",
   "request.status.rejected": "Lần này bố mẹ chưa đồng ý yêu cầu nhé.",
+  "request.status.rejected_refused": "Lần này bố mẹ chưa đồng ý yêu cầu nhé.",
+  "request.status.rejected_expired": "Yêu cầu đã hết hạn sau 30 phút chờ phản hồi. Con có thể hỏi bố mẹ hoặc gửi lại nhé.",
+  "request.status.rejected_unsent": "Chưa gửi được yêu cầu lên máy chủ lúc này. Con thử gửi lại sau nhé.",
+  "request.status.rejected_not_blocked": "Trang web hoặc ứng dụng này hiện không nằm trong danh sách bị chặn.",
+  "request.status.rejected_rate_limited": "Con vừa gửi yêu cầu gần đây. Chờ một lát rồi thử lại nhé.",
+  "request.status.rejected_unavailable": "Hệ thống xử lý yêu cầu đang tạm bận. Con thử lại sau nhé.",
+  "request.status.rejected_not_applied": "Bố mẹ đã xem yêu cầu nhưng thay đổi chưa thể áp dụng ngay lúc này.",
   "today.empty": "Chưa có bảng tóm tắt thời gian sử dụng.",
   "today.minutes": {
     "other": "{count} phút"

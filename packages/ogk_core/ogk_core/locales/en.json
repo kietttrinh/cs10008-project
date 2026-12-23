@@ -219,6 +219,13 @@
   "request.status.approved_subject": "Your parents approved the request for {subject}!",
   "request.status.approved_generic": "Your parents approved your request!",
   "request.status.rejected": "Your parents did not approve this request right now.",
+  "request.status.rejected_refused": "Your parents did not approve this request right now.",
+  "request.status.rejected_expired": "This request expired after 30 minutes without a reply. You can ask your parents or try again.",
+  "request.status.rejected_unsent": "Could not deliver your request to the server right now. Please try again later.",
+  "request.status.rejected_not_blocked": "This website or app is not currently blocked.",
+  "request.status.rejected_rate_limited": "You sent a request recently. Please wait a bit before trying again.",
+  "request.status.rejected_unavailable": "The request service is temporarily unavailable. Please try again later.",
+  "request.status.rejected_not_applied": "Your request could not be applied right now.",
   "today.empty": "Usage summary is not available yet.",
   "today.minutes": {
     "one": "{count} minute",

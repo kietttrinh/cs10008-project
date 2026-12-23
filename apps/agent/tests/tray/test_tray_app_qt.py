@@ -190,10 +190,11 @@ def test_nt4_blocked_window_close_hides_cleanly(qapp, tmp_path):
     qapp.sendEvent(win, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier))
     assert not win.isVisible()
 
-    # Empty subject (e.g. schedule/quota) hides wrong_block_btn and never emits empty subject.
+    # Empty subject (e.g. schedule/quota) hides wrong_block_btn and never emits a request.
     empty_subj = ipc.DecisionView(kind="quota", subject="", category="", reason_code="quota_exhausted", set_by="")
-    requests: list[tuple[str, str]] = []
-    app.child_request.connect(lambda kind, subj: requests.append((kind, subj)))
+    requests: list[object] = []
+    assert not hasattr(app, "child_request")
+    app.child_request_submitted.connect(requests.append)
     app.handle(ipc.ShowBlocked(decision=empty_subj))
     assert win.isVisible()
     assert win.wrong_block_btn.isHidden()

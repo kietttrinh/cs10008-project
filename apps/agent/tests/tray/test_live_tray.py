@@ -98,9 +98,10 @@ def test_nt1_live_controller_ignores_disconnected_send_and_invalid_exe() -> None
     with structlog.testing.capture_logs() as cap:
         ctrl.report_once()
         ctrl.on_view("today")
-        ctrl.on_request("more_time")
+        assert ctrl.on_request_submitted(ipc.ChildRequest(kind="more_time", minutes=15, reason="homework")) is False
     assert bridge.sent == []
     assert [e["event"] for e in cap] == ["live_tray.send_failed"] * 4
+    assert not hasattr(ctrl, "on_request")
 
     # Full paths or non-.exe names must never be sent (NT2).
     ok_bridge = _FakeBridge()
@@ -116,14 +117,14 @@ def test_nt3_live_controller_forwards_view_and_request() -> None:
     ctrl.on_view("today")
     ctrl.on_view("rules")
     ctrl.on_view("unknown_view")  # ignored safely
-    ctrl.on_request("more_time")
-    ctrl.on_request("wrong_block", "game.test")
-    ctrl.on_request("unknown_req")  # ignored safely
+    assert ctrl.on_request_submitted(ipc.ChildRequest(kind="more_time", minutes=15, reason="homework")) is True
+    assert ctrl.on_request_submitted(ipc.ChildRequest(kind="wrong_block", subject="game.test")) is True
+    assert ctrl.on_request_submitted("not-a-request") is False
 
     assert bridge.sent == [
         ipc.QueryView(view="today"),
         ipc.QueryView(view="rules"),
-        ipc.ChildRequest(kind="more_time"),
+        ipc.ChildRequest(kind="more_time", minutes=15, reason="homework"),
         ipc.ChildRequest(kind="wrong_block", subject="game.test"),
     ]
 
