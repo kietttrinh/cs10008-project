@@ -550,6 +550,13 @@ class ProfileRepo(Protocol):
         """Store each child's reported policy version on its binding; ids that are not bound are ignored."""
         ...
 
+    async def devices_of(self, child_id: uuid.UUID) -> tuple[uuid.UUID, ...]:
+        """The **active** devices the child is bound to, ordered by id (T-046: who must purge).
+
+        No actor: callers have already proved the child is theirs (``HistoryRepo.clear``) or act as system.
+        """
+        ...
+
 
 @dataclass(frozen=True)
 class RemovalRecord:
@@ -679,6 +686,18 @@ class PurgeRepo(Protocol):
 
     async def delete(self, device_id: uuid.UUID, child_id: uuid.UUID) -> bool:
         """Drop the pair's purge (an unbinding: the ``deprovision`` erases more). True if a row went."""
+        ...
+
+
+class HistoryRepo(Protocol):
+    """A child's history: ``usage_event``, ``daily_rollup``, ``child_request`` (T-046)."""
+
+    async def clear(self, child_id: uuid.UUID, actor: Actor) -> bool:
+        """Delete every history row of the child if ``actor`` is its parent; False (nothing deleted) otherwise.
+
+        Ownership is checked in the transaction first (anti-IDOR, 04 §5.5); any other role is ``NotFound``.
+        The child's profile, policies, bindings, commands and pairing codes stay.
+        """
         ...
 
 
@@ -1038,6 +1057,7 @@ class UnitOfWork(Protocol):
     profiles: ProfileRepo
     removals: RemovalRepo
     purges: PurgeRepo
+    history: HistoryRepo
     enroll_codes: EnrollCodeRepo
     refresh_tokens: RefreshTokenRepo
     policies: PolicyRepo

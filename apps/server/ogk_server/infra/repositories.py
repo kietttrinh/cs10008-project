@@ -283,6 +283,15 @@ class SqlProfileRepo:
                 .values(last_policy_version=version)
             )
 
+    async def devices_of(self, child_id: uuid.UUID) -> tuple[uuid.UUID, ...]:
+        stmt = (
+            select(DeviceProfile.device_id)
+            .join(Device, Device.id == DeviceProfile.device_id)
+            .where(DeviceProfile.child_id == child_id, Device.status == "active")
+            .order_by(DeviceProfile.device_id)
+        )
+        return tuple(await self._s.scalars(stmt))
+
 
 class SqlRemovalRepo:
     """``device_removal`` (T-084 §3.10). Owner: SV-Server · Task: T-094"""
