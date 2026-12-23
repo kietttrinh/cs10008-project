@@ -104,7 +104,7 @@ async def test_s7_refresh_reuse_evicts_the_device_from_the_status_cache(
 ) -> None:
     """T-012: the app's unit of work evicts on commit, so the revoke is not hidden by a cached status."""
     first = await _paired(call, issue_code, family)
-    device = DeviceRecord(id=uuid.UUID(first["device_id"]), child_id=family.child_id, status="active")
+    device = DeviceRecord(id=uuid.UUID(first["device_id"]), parent_id=family.parent_id, status="active")
     cache = app.state.device_cache
     cache.put(device, cache.epoch)  # as if the device had just sent a heartbeat
     await _refresh(call, first["refresh_token"])

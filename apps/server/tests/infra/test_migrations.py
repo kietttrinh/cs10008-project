@@ -1,12 +1,14 @@
 """Alembic migrations build exactly the schema described by ``ogk_server.infra.models``.
 
-Owner: SV-Server · Task: T-006
+Owner: SV-Server · Task: T-006, T-044, T-051, T-094
 """
 
 from __future__ import annotations
 
 import io
+import os
 import re
+import uuid
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -16,17 +18,27 @@ from alembic.autogenerate import compare_metadata
 from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
+from ogk_server.application.ports import EncryptedColumn, FieldDecryptError
 from ogk_server.infra.db import SCHEMA_REVISION
-from ogk_server.infra.models import Base
-from sqlalchemy import Engine, create_engine, inspect, text
+from ogk_server.infra.field_cipher import AesGcmFieldCipher
+from ogk_server.infra.models import AUDIT_TRIGGERS_POSTGRESQL, Base
+from sqlalchemy import Engine, Integer, LargeBinary, String, Uuid, column, create_engine, inspect, table, text
 
 SERVER_DIR = Path(__file__).resolve().parents[2]
+BEFORE_T044 = "2bdfe649c67d"  # pragma: allowlist secret (Alembic revision id: T-051, the one before T-044)
+
+
+DATA_KEY = os.urandom(32)
 
 
 @pytest.fixture
 def db_url(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
     url = f"sqlite:///{tmp_path / 'ogk_test.db'}"
     monkeypatch.setenv("OGK_DATABASE_URL", url)
+    key = tmp_path / "data.key"  # the T-051 revision encrypts existing rows with the server's data key
+    key.write_bytes(DATA_KEY)
+    key.chmod(0o600)
+    monkeypatch.setenv("OGK_DATA_KEY_FILE", str(key))
     return url
 
 
@@ -117,12 +129,15 @@ def test_migration_ddl_equals_models_ddl(alembic_cfg: Config, engine: Engine, tm
 
 
 def test_migration_renders_valid_postgresql(monkeypatch: pytest.MonkeyPatch) -> None:
-    """docs/02 §2 plans PostgreSQL for production: the offline SQL must be valid there too."""
+    """docs/02 §2 plans PostgreSQL for production: the offline SQL must be valid there too.
+
+    Up to the T-012 head: the T-051 revision encrypts rows, so it refuses offline mode.
+    """
     monkeypatch.setenv("OGK_DATABASE_URL", "postgresql://ogk@localhost/ogk")
     out = io.StringIO()
     cfg = Config(str(SERVER_DIR / "alembic.ini"), output_buffer=out)
     cfg.attributes["configure_logger"] = False
-    command.upgrade(cfg, "head", sql=True)
+    command.upgrade(cfg, T012_HEAD, sql=True)
     sql = out.getvalue()
     assert "used BOOLEAN DEFAULT false NOT NULL" in sql  # not "DEFAULT 0" (rejected by PostgreSQL)
     assert "JSONB" in sql
@@ -136,13 +151,17 @@ def test_the_app_expects_the_current_head(alembic_cfg: Config) -> None:
 
 # --- T-012: device health snapshot (spec T-012 §3, decision Q2) ----------------------------
 
-T011_HEAD = "793ccf94cc2f"
+T011_HEAD = "793ccf94cc2f"  # pragma: allowlist secret (Alembic revision id)
+T012_HEAD = "c1aee2860fb3"  # pragma: allowlist secret (Alembic revision id)
 HEALTH_COLUMNS = {"last_policy_version", "agent_version", "last_flags"}
 
 
 def test_f4_6_device_health_columns_are_nullable(alembic_cfg: Config, engine: Engine) -> None:
-    """Devices paired before T-012 have no heartbeat yet: every new column starts empty."""
-    command.upgrade(alembic_cfg, "head")
+    """Devices paired before T-012 have no heartbeat yet: every new column starts empty.
+
+    Checked at the T-012 head: T-094 moved ``last_policy_version`` to ``device_profile``.
+    """
+    command.upgrade(alembic_cfg, T012_HEAD)
     columns = {c["name"]: c for c in inspect(engine).get_columns("device")}
     assert HEALTH_COLUMNS <= set(columns)
     assert all(columns[name]["nullable"] for name in HEALTH_COLUMNS)
@@ -162,3 +181,436 @@ def test_f4_6_device_health_downgrade_restores_the_t011_table(
         assert _ddl(engine) == _ddl(reference)
     finally:
         reference.dispose()
+
+
+def test_f4_2_command_migration_backfills_existing_rows(alembic_cfg: Config, engine: Engine) -> None:
+    """A command row from before T-044 gets the child of its device and ``created_at + 5 min``."""
+    command.upgrade(alembic_cfg, BEFORE_T044)
+    ids = {name: str(uuid.uuid4()).replace("-", "") for name in ("parent", "child", "device", "cmd")}
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO parent (id, email_enc, email_hash, account_name_enc, pw_hash)"
+                " VALUES (:parent, 'e', :h, 'n', 'p')"
+            ),
+            {**ids, "h": "a" * 64},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO child (id, parent_id, display_name_enc, birth_year_enc) VALUES (:child, :parent, 'c', 'y')"
+            ),
+            ids,
+        )
+        conn.execute(
+            text(
+                "INSERT INTO device (id, child_id, fingerprint_hash, agent_pubkey)"
+                " VALUES (:device, :child, :h, zeroblob(32))"
+            ),
+            {**ids, "h": "b" * 64},
+        )
+        conn.execute(
+            text(
+                "INSERT INTO command (id, device_id, kind, args, created_at, status)"
+                " VALUES (:cmd, :device, 'lock', '{}', '2026-12-01 10:00:00', 'pending')"
+            ),
+            ids,
+        )
+    command.upgrade(alembic_cfg, "head")
+    with engine.connect() as conn:
+        row = conn.execute(text("SELECT child_id, not_after, result, code FROM command")).one()
+    assert row[0].replace("-", "") == ids["child"]
+    assert str(row[1]).startswith("2026-12-01 10:05:00")
+    assert (row[2], row[3]) == (None, None)
+    command.downgrade(alembic_cfg, BEFORE_T044)
+    assert "child_id" not in {c["name"] for c in inspect(engine).get_columns("command")}
+
+
+# --- T-051: the clear-text rows are encrypted (spec T-051 §2.6) ------------------------------
+
+TOTP = "JBSWY3DPEHPK3PXP"  # pragma: allowlist secret (well-known RFC example, test only)
+_PARENT = table(
+    "parent",
+    column("id", Uuid),
+    column("email_enc", String),
+    column("email_hash", String),
+    column("account_name_enc", String),
+    column("pw_hash", String),
+    column("totp_secret_enc", String),
+)
+_CHILD = table(
+    "child",
+    column("id", Uuid),
+    column("parent_id", Uuid),
+    column("display_name_enc", String),
+    column("birth_year", Integer),
+)
+_DEVICE = table(
+    "device",
+    column("id", Uuid),
+    column("child_id", Uuid),
+    column("fingerprint_hash", String),
+    column("agent_pubkey", LargeBinary),
+    column("hostname_enc", String),
+)
+PID, PID2, CID, CID2, DID = (uuid.uuid4() for _ in range(5))
+
+
+def _parent(pid: uuid.UUID, email: str, name: str, totp: str | None) -> dict[str, object]:
+    return {
+        "id": pid,
+        "email_enc": email,
+        "email_hash": pid.hex * 2,
+        "account_name_enc": name,
+        "pw_hash": "x",
+        "totp_secret_enc": totp,
+    }
+
+
+def _clear_rows(engine: Engine) -> None:
+    """Two families as T-050 wrote them: clear text, one TOTP secret and one hostname, the rest NULL."""
+    with engine.begin() as conn:
+        conn.execute(
+            _PARENT.insert(),
+            [_parent(PID, "lan@example.test", "Mẹ Lan", TOTP), _parent(PID2, "hai@example.test", "Bố Hải", None)],
+        )
+        conn.execute(
+            _CHILD.insert(),
+            [
+                {"id": CID, "parent_id": PID, "display_name_enc": "Bình", "birth_year": 2017},
+                {"id": CID2, "parent_id": PID2, "display_name_enc": "An", "birth_year": 2016},
+            ],
+        )
+        device = {"id": DID, "child_id": CID, "fingerprint_hash": "f" * 64, "agent_pubkey": b"k" * 32}
+        conn.execute(_DEVICE.insert(), {**device, "hostname_enc": "AN-PC"})
+
+
+def _all(engine: Engine, sql: str) -> list[tuple[object, ...]]:
+    with engine.connect() as conn:
+        return [tuple(row) for row in conn.execute(text(sql))]
+
+
+def _by_id(engine: Engine, sql: str) -> dict[uuid.UUID, tuple[object, ...]]:
+    """Rows keyed by id; SQLite keeps a UUID as 32 hex characters."""
+    return {uuid.UUID(str(row[0])): row[1:] for row in _all(engine, sql)}
+
+
+def test_f5_migration_encrypts_existing_rows(alembic_cfg: Config, engine: Engine) -> None:
+    command.upgrade(alembic_cfg, T012_HEAD)
+    _clear_rows(engine)
+    command.upgrade(alembic_cfg, "head")
+    cipher = AesGcmFieldCipher(DATA_KEY)
+    parents = _by_id(engine, "SELECT id, email_enc, account_name_enc, totp_secret_enc FROM parent")
+    email, name, totp = (str(value) for value in parents[PID])
+    assert "lan@" not in email and "Mẹ" not in name and TOTP not in totp
+    assert cipher.decrypt(EncryptedColumn.PARENT_EMAIL, PID, email) == "lan@example.test"
+    assert cipher.decrypt(EncryptedColumn.PARENT_ACCOUNT_NAME, PID, name) == "Mẹ Lan"
+    assert cipher.decrypt(EncryptedColumn.PARENT_TOTP, PID, totp) == TOTP
+    assert cipher.decrypt(EncryptedColumn.PARENT_ACCOUNT_NAME, PID2, str(parents[PID2][1])) == "Bố Hải"
+    assert parents[PID2][2] is None  # NULL stays NULL
+    children = _by_id(engine, "SELECT id, display_name_enc, birth_year_enc FROM child")
+    assert cipher.decrypt(EncryptedColumn.CHILD_DISPLAY_NAME, CID, str(children[CID][0])) == "Bình"
+    assert cipher.decrypt(EncryptedColumn.CHILD_BIRTH_YEAR, CID, str(children[CID][1])) == "2017"
+    assert cipher.decrypt(EncryptedColumn.CHILD_BIRTH_YEAR, CID2, str(children[CID2][1])) == "2016"
+    assert "birth_year" not in {c["name"] for c in inspect(engine).get_columns("child")}
+    ((hostname,),) = _all(engine, "SELECT hostname_enc FROM device")
+    assert cipher.decrypt(EncryptedColumn.DEVICE_HOSTNAME, DID, str(hostname)) == "AN-PC"
+    with pytest.raises(FieldDecryptError):  # bound to its own row: the other child's year does not open here
+        cipher.decrypt(EncryptedColumn.CHILD_BIRTH_YEAR, CID, str(children[CID2][1]))
+
+
+def test_f5_migration_downgrade_restores_clear_text(
+    alembic_cfg: Config, engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    command.upgrade(alembic_cfg, T012_HEAD)
+    _clear_rows(engine)
+    command.upgrade(alembic_cfg, "head")
+    command.downgrade(alembic_cfg, T012_HEAD)
+    parents = _by_id(engine, "SELECT id, email_enc, account_name_enc, totp_secret_enc FROM parent")
+    assert parents == {PID: ("lan@example.test", "Mẹ Lan", TOTP), PID2: ("hai@example.test", "Bố Hải", None)}
+    assert _by_id(engine, "SELECT id, display_name_enc, birth_year FROM child") == {
+        CID: ("Bình", 2017),
+        CID2: ("An", 2016),
+    }
+    assert _all(engine, "SELECT hostname_enc FROM device") == [("AN-PC",)]
+    reference_url = f"sqlite:///{tmp_path / 't012.db'}"
+    monkeypatch.setenv("OGK_DATABASE_URL", reference_url)
+    command.upgrade(alembic_cfg, T012_HEAD)
+    reference = create_engine(reference_url)
+    try:
+        assert _ddl(engine) == _ddl(reference)  # the integer column and its CHECK are back
+    finally:
+        reference.dispose()
+
+
+def _state(engine: Engine) -> tuple[object, ...]:
+    return (
+        _ddl(engine),
+        _all(engine, "SELECT * FROM parent"),
+        _all(engine, "SELECT * FROM child"),
+        _all(engine, "SELECT version_num FROM alembic_version"),
+    )
+
+
+@pytest.mark.parametrize("problem", ["unset", "missing", "short", "unsafe"])
+def test_f5_migration_needs_key_before_writing(
+    alembic_cfg: Config, engine: Engine, monkeypatch: pytest.MonkeyPatch, problem: str
+) -> None:
+    command.upgrade(alembic_cfg, T012_HEAD)
+    _clear_rows(engine)
+    before = _state(engine)
+    key = Path(os.environ["OGK_DATA_KEY_FILE"])
+    if problem == "unset":
+        monkeypatch.delenv("OGK_DATA_KEY_FILE")
+    elif problem == "missing":
+        key.unlink()
+    elif problem == "short":
+        key.write_bytes(b"k" * 16)
+    elif os.name == "posix":
+        key.chmod(0o644)
+    else:
+        pytest.skip("POSIX modes only")
+    with pytest.raises(RuntimeError, match="OGK_DATA_KEY_FILE"):
+        command.upgrade(alembic_cfg, "head")
+    assert _state(engine) == before
+    assert before[-1] == [(T012_HEAD,)]
+
+
+def test_f5_migration_refuses_offline(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OGK_DATABASE_URL", "postgresql://ogk@localhost/ogk")
+    cfg = Config(str(SERVER_DIR / "alembic.ini"), output_buffer=io.StringIO())
+    cfg.attributes["configure_logger"] = False
+    with pytest.raises(RuntimeError, match="live database"):
+        command.upgrade(cfg, f"{T012_HEAD}:head", sql=True)
+
+
+def test_f5_migration_refuses_the_lookup_key(
+    alembic_cfg: Config, engine: Engine, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sealing every row with the lookup key would leave a database the server refuses to open."""
+    command.upgrade(alembic_cfg, T012_HEAD)
+    _clear_rows(engine)
+    before = _state(engine)
+    monkeypatch.setenv("OGK_LOOKUP_KEY_FILE", os.environ["OGK_DATA_KEY_FILE"])
+    with pytest.raises(RuntimeError, match="lookup key"):
+        command.upgrade(alembic_cfg, "head")
+    assert _state(engine) == before
+
+
+def test_f5_downgrade_with_a_bad_value_leaves_the_database_untouched(alembic_cfg: Config, engine: Engine) -> None:
+    """Every value is decrypted before the first change: one bad row stops the downgrade cleanly."""
+    command.upgrade(alembic_cfg, T012_HEAD)
+    _clear_rows(engine)
+    command.upgrade(alembic_cfg, BEFORE_T044)  # the T-051 revision alone: later revisions downgrade first
+    with engine.begin() as conn:  # a year moved from the other child: does not decrypt for this row
+        other = conn.execute(text("SELECT birth_year_enc FROM child WHERE id = :i"), {"i": CID2.hex}).scalar_one()
+        conn.execute(text("UPDATE child SET birth_year_enc = :v WHERE id = :i"), {"v": other, "i": CID.hex})
+    before = _state(engine)
+    with pytest.raises(RuntimeError, match=r"child\.birth_year_enc does not decrypt"):
+        command.downgrade(alembic_cfg, T012_HEAD)
+    assert _state(engine) == before
+
+
+def test_f5_upgrade_refuses_a_row_it_cannot_update(alembic_cfg: Config, engine: Engine) -> None:
+    """An id written outside the ORM (hyphenated text) would be skipped and stay clear text: refuse."""
+    command.upgrade(alembic_cfg, T012_HEAD)
+    _clear_rows(engine)
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE device SET id = :h WHERE id = :i"), {"h": str(DID), "i": DID.hex})
+    with pytest.raises(RuntimeError, match=r"device\.hostname_enc: a row was not updated"):
+        command.upgrade(alembic_cfg, "head")
+
+
+def test_f5_migrated_database_file_has_no_clear_text(alembic_cfg: Config, engine: Engine, db_url: str) -> None:
+    """S11 on an upgraded database: the clear values do not survive in the file or its WAL."""
+    command.upgrade(alembic_cfg, T012_HEAD)
+    _clear_rows(engine)
+    command.upgrade(alembic_cfg, "head")
+    engine.dispose()
+    path = Path(db_url.removeprefix("sqlite:///"))
+    raw = b"".join(p.read_bytes() for p in (path, path.with_name(path.name + "-wal")) if p.exists())
+    for clear in ("lan@example.test", "Mẹ Lan", "Bố Hải", "Bình", "AN-PC", TOTP):
+        assert clear.encode("utf-8") not in raw, clear
+
+
+# --- T-094: device profiles (spec T-094 §2 "Migration", T-084 §3.1) ---------------------------
+
+BEFORE_T094 = "4a1c0d9e7b52"  # pragma: allowlist secret (Alembic revision id: T-044, the one before T-094)
+P_AN, P_MINH, C_AN, C_MINH, D_AN, D_AN_OLD, D_MINH = (uuid.uuid4().hex for _ in range(7))
+
+
+def _seed_before_t094(engine: Engine) -> None:
+    """Two families: An has an active and a revoked PC, Minh (another parent) one active PC."""
+    with engine.begin() as conn:
+        for pid in (P_AN, P_MINH):
+            conn.execute(
+                text(
+                    "INSERT INTO parent (id, email_enc, email_hash, account_name_enc, pw_hash)"
+                    " VALUES (:p, 'e', :h, 'n', 'x')"
+                ),
+                {"p": pid, "h": pid * 2},
+            )
+        for cid, pid in ((C_AN, P_AN), (C_MINH, P_MINH)):
+            conn.execute(
+                text("INSERT INTO child (id, parent_id, display_name_enc, birth_year_enc) VALUES (:c, :p, 'c', 'y')"),
+                {"c": cid, "p": pid},
+            )
+        for did, cid, status, version in (
+            (D_AN, C_AN, "active", 7),
+            (D_AN_OLD, C_AN, "revoked", 3),
+            (D_MINH, C_MINH, "active", None),
+        ):
+            conn.execute(
+                text(
+                    "INSERT INTO device (id, child_id, fingerprint_hash, agent_pubkey, status, last_policy_version)"
+                    " VALUES (:d, :c, :h, zeroblob(32), :s, :v)"
+                ),
+                {"d": did, "c": cid, "h": did * 2, "s": status, "v": version},
+            )
+        conn.execute(
+            text(
+                "INSERT INTO refresh_token (token_hash, device_id, family_id, expires_at)"
+                " VALUES (:h, :d, :f, '2027-01-01 00:00:00')"
+            ),
+            {"h": "c" * 64, "d": D_AN, "f": uuid.uuid4().hex},
+        )
+
+
+def _hex(value: object) -> str:
+    return str(value).replace("-", "")
+
+
+def test_f4_1_migration_backfills_profiles(alembic_cfg: Config, engine: Engine) -> None:
+    command.upgrade(alembic_cfg, BEFORE_T094)
+    _seed_before_t094(engine)
+    command.upgrade(alembic_cfg, "head")
+    owners = {_hex(d): _hex(p) for d, p in _all(engine, "SELECT id, parent_id FROM device")}
+    assert owners == {D_AN: P_AN, D_AN_OLD: P_AN, D_MINH: P_MINH}
+    profiles = {
+        (_hex(d), _hex(c)): v
+        for d, c, v in _all(engine, "SELECT device_id, child_id, last_policy_version FROM device_profile")
+    }
+    assert profiles == {(D_AN, C_AN): 7, (D_MINH, C_MINH): None}  # none for the revoked PC
+    device_columns = {c["name"] for c in inspect(engine).get_columns("device")}
+    assert not device_columns & {"child_id", "last_policy_version"}
+    assert _all(engine, "SELECT count(*) FROM device_removal") == [(0,)]
+    assert _all(engine, "SELECT count(*) FROM refresh_token") == [(1,)]  # the table rebuild cascaded nothing
+
+
+def test_f4_1_profile_constraints(alembic_cfg: Config, engine: Engine) -> None:
+    command.upgrade(alembic_cfg, "head")
+    insp = inspect(engine)
+    parent_fk = {(fk["referred_table"], fk["options"].get("ondelete")) for fk in insp.get_foreign_keys("device")}
+    assert parent_fk == {("parent", "CASCADE")}
+    assert not {c["name"]: c for c in insp.get_columns("device")}["parent_id"]["nullable"]
+    assert insp.get_pk_constraint("device_profile")["constrained_columns"] == ["device_id", "child_id"]
+    profile_fks = {
+        (fk["referred_table"], fk["options"].get("ondelete")) for fk in insp.get_foreign_keys("device_profile")
+    }
+    assert profile_fks == {("device", "CASCADE"), ("child", "CASCADE")}
+    assert insp.get_pk_constraint("device_removal")["constrained_columns"] == ["device_id", "child_id"]
+    removal_fks = [fk["referred_table"] for fk in insp.get_foreign_keys("device_removal")]
+    assert removal_fks == ["device"]  # no FK on child_id: the row outlives the child
+
+
+def test_f4_1_migration_downgrade_restores_the_single_child(alembic_cfg: Config, engine: Engine) -> None:
+    command.upgrade(alembic_cfg, BEFORE_T094)
+    _seed_before_t094(engine)
+    command.upgrade(alembic_cfg, "head")
+    with engine.begin() as conn:  # the revoked PC has no binding: give it one so the downgrade may run
+        conn.execute(
+            text("INSERT INTO device_profile (device_id, child_id, created_at) VALUES (:d, :c, CURRENT_TIMESTAMP)"),
+            {"d": D_AN_OLD, "c": C_AN},
+        )
+    command.downgrade(alembic_cfg, BEFORE_T094)
+    rows = {_hex(d): (_hex(c), v) for d, c, v in _all(engine, "SELECT id, child_id, last_policy_version FROM device")}
+    assert rows == {D_AN: (C_AN, 7), D_AN_OLD: (C_AN, None), D_MINH: (C_MINH, None)}
+    assert {"device_profile", "device_removal"}.isdisjoint(_tables(engine))
+
+
+def test_f4_1_migration_downgrade_refuses_multi_binding(alembic_cfg: Config, engine: Engine) -> None:
+    command.upgrade(alembic_cfg, BEFORE_T094)
+    _seed_before_t094(engine)
+    command.upgrade(alembic_cfg, "head")  # the revoked PC has no binding
+    with pytest.raises(RuntimeError, match="exactly one bound child"):
+        command.downgrade(alembic_cfg, BEFORE_T094)
+    with engine.begin() as conn:  # and a shared PC: two bindings
+        conn.execute(text("UPDATE child SET parent_id = :p WHERE id = :c"), {"p": P_AN, "c": C_MINH})
+        conn.execute(
+            text("INSERT INTO device_profile (device_id, child_id, created_at) VALUES (:d, :c, CURRENT_TIMESTAMP)"),
+            {"d": D_AN, "c": C_MINH},
+        )
+        conn.execute(text("DELETE FROM device WHERE id = :d"), {"d": D_AN_OLD})
+    with pytest.raises(RuntimeError, match="exactly one bound child"):
+        command.downgrade(alembic_cfg, BEFORE_T094)
+    assert "device_profile" in _tables(engine)
+
+
+def test_f4_1_migration_downgrade_refuses_open_removals(alembic_cfg: Config, engine: Engine) -> None:
+    """Review #140: an open ``device_removal`` (a PC that must still erase a child) is never dropped silently."""
+    command.upgrade(alembic_cfg, BEFORE_T094)
+    _seed_before_t094(engine)
+    command.upgrade(alembic_cfg, "head")
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM device WHERE id = :d"), {"d": D_AN_OLD})  # every PC has one binding
+        conn.execute(
+            text("INSERT INTO device_removal (device_id, child_id, created_at) VALUES (:d, :c, CURRENT_TIMESTAMP)"),
+            {"d": D_AN, "c": uuid.uuid4().hex},
+        )
+    with pytest.raises(RuntimeError, match="open device removals"):
+        command.downgrade(alembic_cfg, BEFORE_T094)
+    assert "device_removal" in _tables(engine)
+    with engine.begin() as conn:  # a finished removal may go
+        conn.execute(text("UPDATE device_removal SET done_at = CURRENT_TIMESTAMP"))
+    command.downgrade(alembic_cfg, BEFORE_T094)
+    assert "device_removal" not in _tables(engine)
+
+
+# --- T-047: audit_log is append-only ------------------------------------------------------------
+
+T094_HEAD = "f002f7072264"  # pragma: allowlist secret (Alembic revision id)
+
+
+def _triggers(engine: Engine) -> set[str]:
+    return {
+        name
+        for (name,) in _all(engine, "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'audit_log'")
+    }
+
+
+def test_f4_4_triggers_match_migration(alembic_cfg: Config, engine: Engine, tmp_path: Path) -> None:
+    """Upgrade creates both triggers, identical to ``create_all`` (``test_migration_ddl_equals_models_ddl``)."""
+    command.upgrade(alembic_cfg, "head")
+    assert _triggers(engine) == {"audit_log_no_update", "audit_log_no_delete"}
+    models_engine = create_engine(f"sqlite:///{tmp_path / 'models.db'}")
+    Base.metadata.create_all(models_engine)
+    try:
+        assert _triggers(models_engine) == _triggers(engine)
+        assert _ddl(models_engine) == _ddl(engine)
+    finally:
+        models_engine.dispose()
+
+
+def test_f4_4_audit_triggers_downgrade_removes_them(alembic_cfg: Config, engine: Engine) -> None:
+    command.upgrade(alembic_cfg, "head")
+    command.downgrade(alembic_cfg, T094_HEAD)
+    assert _triggers(engine) == set()
+    command.upgrade(alembic_cfg, "head")
+    assert len(_triggers(engine)) == 2
+
+
+def test_f4_4_audit_triggers_render_valid_postgresql(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Offline SQL of the T-047 revision alone (the earlier T-051 one refuses offline mode)."""
+    monkeypatch.setenv("OGK_DATABASE_URL", "postgresql://ogk@localhost/ogk")
+    out = io.StringIO()
+    cfg = Config(str(SERVER_DIR / "alembic.ini"), output_buffer=out)
+    cfg.attributes["configure_logger"] = False
+    command.upgrade(cfg, f"{T094_HEAD}:head", sql=True)
+    sql = out.getvalue()
+    assert "LANGUAGE plpgsql" in sql
+    assert "RAISE EXCEPTION 'audit_log is append-only'" in sql
+    assert sql.count("FOR EACH ROW EXECUTE FUNCTION audit_log_refuse_change()") == 2
+    # row triggers do not fire on TRUNCATE: a statement trigger refuses it (security review of T-047)
+    assert "BEFORE TRUNCATE ON audit_log FOR EACH STATEMENT" in sql
+    for statement in AUDIT_TRIGGERS_POSTGRESQL:  # the migration carries the same text as models.py
+        assert statement in sql
+    assert "CREATE INDEX ix_audit_log_target_seq ON audit_log (target, seq)" in sql

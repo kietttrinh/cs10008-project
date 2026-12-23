@@ -5,6 +5,8 @@
     python -m ogk_agent.service start | stop     standard pywin32 commands (Windows)
     dns-restore | diagnose                       DNS maintenance commands (Windows)
     doh-apply | doh-restore                      set or undo the DoH blocking (Windows, elevated)
+    setup texts | preflight | stop | apply | remove
+                                                 installer/uninstaller steps (T-060)
     install / remove                             use the scripts in apps/agent/installer/dev/
 
 With no argument the process expects to have been started BY the Service Control
@@ -315,6 +317,15 @@ def main(
         return run_debug()
     if command == "status":  # reads status.json directly: works on every OS
         return _run_status()
+    if command == "setup":  # T-060 installer/uninstaller subcommands
+        from ogk_agent.setup.cli import run_setup_cli
+
+        return run_setup_cli(
+            args[2:],
+            platform=platform,
+            dns_configurator=dns_configurator,
+            doh_blocker=doh_blocker,
+        )
     if command in ("dns-restore", "doh-apply", "doh-restore", "diagnose"):
         return _run_dns_command(
             command,

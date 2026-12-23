@@ -1,1 +1,6 @@
-{# _toast.html — Owner: SV-UI. All strings via t('key'); data from web/viewmodels.py. TODO: T-020/T-043/T-072 #}
+{# _toast.html — Owner: SV-UI · Task: T-025. Renders ToastVM with autoescaping. #}
+{% if toast %}
+<div class="toast toast-{{ toast.level }}" role="status" aria-live="polite">
+  {{ t(toast.message_key, **toast.params) }}
+</div>
+{% endif %}

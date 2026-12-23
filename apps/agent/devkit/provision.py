@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
 import uuid
 from collections.abc import Sequence
@@ -151,7 +152,34 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pin-file", required=True, type=Path, help="Path to pin.txt from make_dev_ca.py.")
     parser.add_argument("--device-id", type=uuid.UUID, default=None, help="Optional fixed device UUID.")
     parser.add_argument("--child-id", type=uuid.UUID, default=None, help="Optional fixed child UUID.")
+    parser.add_argument(
+        "--for-installer",
+        action="store_true",
+        help=(
+            "Make a bundle for OGK-Setup.exe: always write the refresh token as a PLAIN file named "
+            "`refresh_token` in --data-dir, on any OS (a Windows DPAPI blob cannot be opened on another PC). "
+            "The installer seals it on the target PC. The bundle holds a live secret: move it over a private "
+            "channel only, and delete it after the install."
+        ),
+    )
     return parser
+
+
+_BUNDLE_FILE_NAMES = frozenset({"config.toml", "keys.json", "refresh_token"})
+
+
+def _copy_ca_into_bundle(ca_file: Path, bundle_dir: Path) -> None:
+    """Put the CA into an installer bundle under its own file name, so the target PC finds it there.
+
+    `config.toml` names the CA by this machine's absolute path, which means nothing on the target PC; the installer
+    looks inside the bundle by file name. A CA already in the bundle is left alone, and a name that would clash with
+    another bundle file becomes `ca.pem` (the installer also tries that name).
+    """
+    name = "ca.pem" if ca_file.name in _BUNDLE_FILE_NAMES else ca_file.name
+    target = bundle_dir / name
+    if target.exists() and target.samefile(ca_file):
+        return
+    shutil.copyfile(ca_file, target)
 
 
 def main(argv: Sequence[str] | None = None, *, platform: str = sys.platform) -> int:
@@ -159,7 +187,10 @@ def main(argv: Sequence[str] | None = None, *, platform: str = sys.platform) -> 
     args = build_parser().parse_args(argv)
     pin = args.pin_file.read_text(encoding="utf-8").strip()
     store: SecretStore | None = None
-    if platform == "win32":
+    if args.for_installer:
+        # The plain file `<data-dir>/refresh_token` is what `setup apply` reads; sealing happens on the target PC.
+        store = DevFileSecretStore(args.data_dir)
+    elif platform == "win32":
         from ogk_agent.platform.windows.secrets import DpapiSecretStore
 
         store = DpapiSecretStore(args.data_dir / "secrets")
@@ -173,6 +204,8 @@ def main(argv: Sequence[str] | None = None, *, platform: str = sys.platform) -> 
         child_id=args.child_id,
         secret_store=store,
     )
+    if args.for_installer:
+        _copy_ca_into_bundle(args.ca_file, args.data_dir)
     print(f"Provisioned device {result.device_id} (child {result.child_id}, kid {result.kid}) in {args.data_dir}")
     return 0
 

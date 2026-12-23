@@ -60,8 +60,12 @@ def migrated_engine(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Engine
     url = f"sqlite:///{tmp_path_factory.mktemp('db') / 'constraints.db'}"
     cfg = Config(str(SERVER_DIR / "alembic.ini"))
     cfg.attributes["configure_logger"] = False
+    key = tmp_path_factory.mktemp("key") / "data.key"  # the T-051 revision needs the data key
+    key.write_bytes(os.urandom(32))
+    key.chmod(0o600)
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("OGK_DATABASE_URL", url)
+        mp.setenv("OGK_DATA_KEY_FILE", str(key))
         command.upgrade(cfg, "head")
     eng = create_engine(url)
     enable_sqlite_foreign_keys(eng)
@@ -75,10 +79,10 @@ def ctx(migrated_engine: Engine) -> Ctx:
         p = Parent(email_enc="e", email_hash=_h64(), pw_hash="h", account_name_enc="enc")
         s.add(p)
         s.flush()
-        c = Child(parent_id=p.id, display_name_enc="e", birth_year=2016)
+        c = Child(parent_id=p.id, display_name_enc="e", birth_year_enc="y")
         s.add(c)
         s.flush()
-        d = Device(child_id=c.id, fingerprint_hash=_h64(), agent_pubkey=b"k" * 32)
+        d = Device(parent_id=p.id, fingerprint_hash=_h64(), agent_pubkey=b"k" * 32)
         pol = _policy(Ctx(p.id, c.id, uuid.uuid4(), uuid.uuid4()), version=1)
         s.add_all([d, pol])
         s.commit()
@@ -97,11 +101,11 @@ def _parent(ctx: Ctx, **kw: Any) -> Parent:
 
 
 def _child(ctx: Ctx, **kw: Any) -> Child:
-    return Child(**{"parent_id": ctx.parent_id, "display_name_enc": "e", "birth_year": 2016, **kw})
+    return Child(**{"parent_id": ctx.parent_id, "display_name_enc": "e", "birth_year_enc": "y", **kw})
 
 
 def _device(ctx: Ctx, **kw: Any) -> Device:
-    return Device(**{"child_id": ctx.child_id, "fingerprint_hash": _h64(), "agent_pubkey": b"k" * 32, **kw})
+    return Device(**{"parent_id": ctx.parent_id, "fingerprint_hash": _h64(), "agent_pubkey": b"k" * 32, **kw})
 
 
 def _enroll(ctx: Ctx, **kw: Any) -> EnrollCode:
@@ -138,7 +142,8 @@ def _wrong_block(ctx: Ctx, **kw: Any) -> ChildRequest:
 
 
 def _command(ctx: Ctx, **kw: Any) -> Command:
-    return Command(**{"device_id": ctx.device_id, "kind": "lock", "created_by": ctx.parent_id, **kw})
+    base = {"device_id": ctx.device_id, "child_id": ctx.child_id, "kind": "lock", "created_by": ctx.parent_id}
+    return Command(**{**base, "not_after": NOW + timedelta(minutes=5), **kw})
 
 
 def _audit(ctx: Ctx, **kw: Any) -> AuditLog:
@@ -184,7 +189,13 @@ CASES: list[tuple[str, Factory, dict[str, Any], str]] = [
         r"NOT NULL constraint failed: parent\.account_name_enc",
     ),
     # child
-    ("child.birth_year", _child, {"birth_year": 1999}, "ck_child_birth_year_range"),
+    # birth_year is AES-GCM since T-051: no range CHECK any more, the 3-17 rule runs before the insert
+    (
+        "child.birth year required",
+        _child,
+        {"birth_year_enc": None},
+        r"NOT NULL constraint failed: child\.birth_year_enc",
+    ),
     ("child.age_preset", _child, {"age_preset": "16-18"}, "ck_child_age_preset"),
     ("child.parent FK", _child, {"parent_id": uuid.uuid4()}, "FOREIGN KEY"),
     # device
@@ -239,6 +250,9 @@ CASES: list[tuple[str, Factory, dict[str, Any], str]] = [
     ("command.status", _command, {"status": "lost"}, "ck_command_status"),
     ("command.acked without acked_at", _command, {"status": "acked"}, "ck_command_acked_consistent"),
     ("command.pending with acked_at", _command, {"acked_at": NOW}, "ck_command_acked_consistent"),
+    ("command.result", _command, {"status": "acked", "acked_at": NOW, "result": "ok"}, "ck_command_result"),
+    ("command.result without ack", _command, {"result": "done"}, "ck_command_result_needs_ack"),
+    ("command.child FK", _command, {"child_id": uuid.uuid4()}, "FOREIGN KEY"),
     ("command.issuer FK", _command, {"created_by": uuid.uuid4()}, "FOREIGN KEY"),
     # audit_log
     ("audit.actor_role", _audit, {"actor_role": "child-view"}, "ck_audit_log_actor_role"),
