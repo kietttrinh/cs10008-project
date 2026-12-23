@@ -7,6 +7,7 @@ import uuid
 import pytest
 from ogk_server.application.ports import EncryptedColumn, FieldDecryptError
 from ogk_server.infra.field_cipher import AesGcmFieldCipher
+from ogk_server.infra.models import Base
 
 KEY = bytes(range(32))
 ROW_1 = uuid.UUID("00000000-0000-4000-8000-000000000001")
@@ -68,4 +69,4 @@ def test_f5_cipher_needs_a_32_byte_key() -> None:
 def test_f5_encrypted_columns_are_table_colon_column() -> None:
     for column in EncryptedColumn:
         table, _, name = column.value.partition(":")
-        assert table in {"parent", "child", "device"} and name.endswith("_enc")
+        assert name.endswith("_enc") and name in Base.metadata.tables[table].c  # a real column of the models

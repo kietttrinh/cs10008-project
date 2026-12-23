@@ -16,10 +16,13 @@ from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from typing import ClassVar
 
-from dnslib import AAAA, CNAME, EDNS0, QTYPE, RCODE, RR, A, DNSError, DNSHeader, DNSQuestion, DNSRecord
+import structlog
+from dnslib import AAAA, CLASS, CNAME, EDNS0, OPCODE, QTYPE, RCODE, RR, A, DNSError, DNSHeader, DNSQuestion, DNSRecord
 from ogk_core.domain.domain_matcher import SuffixTrie
 
 from ogk_agent.platform.windows.udp_socket import ignore_port_unreachable
+
+log = structlog.get_logger()
 
 
 @dataclass
@@ -49,6 +52,9 @@ class Ctx:
     qtype: str
     verdict: Verdict
     labels: tuple[bytes, ...] = field(default=())
+    synthetic_block: bool = False
+    # Opaque ticket from `Pipeline.admit`, taken when the query ARRIVED. `None` means "do not report this query".
+    admission: object | None = None
 
     def __post_init__(self) -> None:
         if not self.labels:
@@ -56,6 +62,14 @@ class Ctx:
 
 
 Next = Callable[[Ctx], Awaitable[DNSRecord]]
+# (name, type, blocked, nt6, admission ticket). The ticket is whatever the admit callable returned at arrival.
+QueryObserver = Callable[[str, str, bool, bool, object | None], None]
+# Called once when a query arrives; returns a ticket if reporting may count it, else None.
+QueryAdmit = Callable[[], object | None]
+
+
+# "No ticket was given": `resolve` then takes one itself. Not `None`, because `None` already means "do not count".
+_UNSET: object = object()
 
 
 class DnsFilter(ABC):
@@ -77,7 +91,9 @@ def blocked_reply(req: DNSRecord, ttl: int = 60) -> DNSRecord:
 
 class ValidateFilter(DnsFilter):
     async def handle(self, ctx, nxt):
-        if len(ctx.req.questions) != 1 or len(ctx.qname) > 253:
+        # `qr == 1` means the packet claims to be an answer, not a question: refuse it before any later filter can
+        # block, cache or forward it (and before a blocked_domain event could be written for it).
+        if len(ctx.req.questions) != 1 or len(ctx.qname) > 253 or ctx.req.header.qr == 1:
             r = ctx.req.reply()
             r.header.rcode = RCODE.FORMERR
             return r
@@ -134,6 +150,7 @@ class DohCanaryFilter(DnsFilter):
         if ctx.verdict.reason != "nt6" and ctx.qname.rstrip(".").lower() == "use-application-dns.net":
             r = ctx.req.reply()
             r.header.rcode = RCODE.NXDOMAIN
+            ctx.synthetic_block = True  # The canary reply is local and should never count as a site visit.
             return r
         return await nxt(ctx)
 
@@ -444,23 +461,86 @@ class UdpUpstream:
 
 
 class Pipeline:
-    def __init__(self, filters: list[DnsFilter], terminal: Next):
+    def __init__(self, filters: list[DnsFilter], terminal: Next) -> None:
         self.filters, self.terminal = filters, terminal
+        self.observer: QueryObserver | None = None
+        self.admit: QueryAdmit | None = None
+
+    def _active_filters(self) -> list[DnsFilter]:
+        return self.filters
 
     async def run(self, req: DNSRecord) -> DNSRecord:
+        """Return the reply for callers that do not send it over a transport."""
+        reply, _ = await self.resolve(req)
+        return reply
+
+    async def resolve(self, req: DNSRecord, admission: object = _UNSET) -> tuple[DNSRecord, Ctx | None]:
+        """Keep the filter context until the transport has sent the finished reply.
+
+        `admission` is a ticket the listener already took when the datagram arrived. Without it the ticket is taken
+        here, at the start of the handling.
+        """
         if not req.questions:
             # dnslib invents a "." question for an empty packet, so check the real list ourselves.
             r = req.reply()
             r.header.rcode = RCODE.FORMERR
-            return r
+            return r, None
         ctx = Ctx(req, str(req.q.qname), QTYPE[req.q.qtype], Verdict())
+        ctx.admission = (
+            self.admit_on_arrival() if admission is _UNSET else admission
+        )  # before any await: the filters may take a long time to answer
+        filters = self._active_filters()
 
         async def call(i: int, c: Ctx) -> DNSRecord:
-            if i == len(self.filters):
+            if i == len(filters):
                 return await self.terminal(c)
-            return await self.filters[i].handle(c, lambda c2: call(i + 1, c2))
+            return await filters[i].handle(c, lambda c2: call(i + 1, c2))
 
-        return await call(0, ctx)
+        return await call(0, ctx), ctx
+
+    def admit_on_arrival(self) -> object | None:
+        """Ask reporting whether this query may count, at the moment it arrives, never later.
+
+        Why at arrival: a slow upstream can answer after the screen was unlocked or the data was purged. Judging
+        only when the reply is sent would let a lookup made on a locked screen be counted.
+        """
+        if self.admit is None:
+            return None
+        try:
+            return self.admit()
+        except Exception:
+            log.warning("dns_usage_admit_failed")
+            return None
+
+    def observe_sent_reply(self, ctx: Ctx | None, packet: bytes) -> None:
+        """Check reporting metadata only after transport has sent the reply."""
+        if ctx is None or self.observer is None:
+            return
+        try:
+            rcode = packet[3] & 0x0F  # The low bits of this wire header byte hold the response code.
+            if _ordinary_question(ctx, rcode):
+                self.observer(
+                    ctx.qname,
+                    ctx.qtype,
+                    ctx.verdict.blocked or ctx.synthetic_block,
+                    ctx.verdict.reason == "nt6",
+                    ctx.admission,
+                )
+        except (Exception, asyncio.CancelledError):
+            log.warning("dns_usage_observe_failed")
+
+
+def _ordinary_question(ctx: Ctx, rcode: int) -> bool:
+    # A literal dot inside a wire label looks like a separator in dnslib's printed name.
+    # Reject such labels so a crafted query cannot be recorded under an unrelated site.
+    return (
+        len(ctx.req.questions) == 1
+        and ctx.req.header.qr == 0  # a packet that is itself a response is not a question
+        and ctx.req.header.opcode == OPCODE.QUERY
+        and ctx.req.q.qclass == CLASS.IN
+        and rcode != RCODE.FORMERR
+        and all(label.isascii() and b"." not in label for label in ctx.labels)
+    )
 
 
 class DnsServer:
@@ -496,7 +576,12 @@ class DnsServer:
             if not self.closed.done():
                 self.closed.set_result(None)
 
-    _PORT_ZERO_TRIES = 5
+    _PORT_ZERO_TRIES = 5  # numbers the OS picks for "any port" before random numbers are tried
+    # Windows hands out ephemeral numbers in sequence and reserves whole blocks of them for TCP or for UDP, so every
+    # OS pick can land in one block (WinError 10013 on CI, T-107). Random numbers from a wide range below the
+    # ephemeral range step out of any such block. Only "any port" (tests) uses this; the service asks for 53.
+    _RANDOM_PORT_TRIES = 50
+    _RANDOM_PORT_RANGE = (20_000, 48_000)
     TCP_IDLE_SECONDS = 10.0  # a TCP client that sends nothing for this long is dropped
     MAX_TCP_CLIENTS = 64  # more simultaneous TCP clients than this are closed at once
     # Every UDP query is one task and, on a cache miss, one upstream socket. Without a ceiling any local program
@@ -529,28 +614,39 @@ class DnsServer:
         """Open UDP then TCP on the same port; on any failure close what was opened.
 
         Asked for port 0 ("any free port"), the OS picks the UDP number and TCP must reuse it. That number can be
-        unusable for TCP (a leftover connection in TIME_WAIT, or on Windows a number reserved for TCP), so up to
-        `_PORT_ZERO_TRIES` numbers are tried. A specific port is never replaced: the caller gets it or an error.
+        unusable for TCP (a leftover connection in TIME_WAIT, or on Windows a number reserved for TCP), so
+        `_PORT_ZERO_TRIES` OS picks are tried, then `_RANDOM_PORT_TRIES` random numbers. A specific port is never
+        replaced: the caller gets it or an error.
 
-        Owner: SV-Client · Task: T-005
+        Owner: SV-Client · Tasks: T-005, T-107
         """
         if self.udp is not None or self.tcp is not None:
             raise RuntimeError("DnsServer is already started")
         any_port = self.port == 0
+        candidates = self._any_port_candidates() if any_port else [self.port]
         try:
-            for attempt in range(self._PORT_ZERO_TRIES if any_port else 1):
+            for attempt, candidate in enumerate(candidates):
+                self.port = candidate
                 try:
                     await self._open()
                     return
                 except OSError as exc:
                     unusable = exc.errno in (errno.EADDRINUSE, errno.EACCES)  # Windows says EACCES if reserved
-                    if not any_port or not unusable or attempt == self._PORT_ZERO_TRIES - 1:
+                    if not any_port or not unusable or attempt == len(candidates) - 1:
                         raise
-                    self.port = 0  # forget the unusable number and let the OS pick another one
         except BaseException:
             if any_port:
                 self.port = 0  # a later start() on this object must ask for "any port" again
             raise
+
+    @classmethod
+    def _any_port_candidates(cls) -> list[int]:
+        """Port numbers to try for "any port": 0 (the OS picks) a few times, then random numbers.
+
+        Owner: SV-Client · Task: T-107
+        """
+        low, high = cls._RANDOM_PORT_RANGE
+        return [0] * cls._PORT_ZERO_TRIES + [low + secrets.randbelow(high - low) for _ in range(cls._RANDOM_PORT_TRIES)]
 
     async def _open(self) -> None:
         """One attempt: UDP, then TCP on the same port. Any failure (even a cancel) closes what was opened."""
@@ -579,7 +675,9 @@ class DnsServer:
         """
         if len(self._udp_tasks) >= self.MAX_UDP_IN_FLIGHT:
             return  # Clients can retry. A reply would add work during a flood.
-        task = asyncio.create_task(self._handle_udp(transport, data, addr))
+        # The ticket is taken now, in the receive callback: `create_task` only schedules the handler for a later
+        # turn of the loop, and a lock or a purge in that gap must still count against this datagram.
+        task = asyncio.create_task(self._handle_udp(transport, data, addr, self.p.admit_on_arrival()))
         self._tasks.add(task)
         self._udp_tasks.add(task)
         task.add_done_callback(self._tasks.discard)
@@ -593,24 +691,27 @@ class DnsServer:
             return cls._UDP_MIN
         return max(cls._UDP_MIN, min(sizes[0], cls._UDP_MAX))
 
-    async def _answer(self, req: DNSRecord) -> bytes:
+    async def _answer(self, req: DNSRecord, admission: object = _UNSET) -> tuple[bytes, Ctx | None]:
         """Run the pipeline; any failure becomes a SERVFAIL (a silent drop makes the client wait for a timeout).
 
         Nothing is logged here on purpose: the error text could contain the queried name.
         """
         try:
-            return (await self.p.run(req)).pack()
+            reply, ctx = await self.p.resolve(req, admission)
+            return reply.pack(), ctx
         except Exception:
             r = req.reply()
             r.header.rcode = RCODE.SERVFAIL
-            return r.pack()
+            return r.pack(), None
 
-    async def _handle_udp(self, transport: asyncio.DatagramTransport, data: bytes, addr: tuple[str, int]) -> None:
+    async def _handle_udp(
+        self, transport: asyncio.DatagramTransport, data: bytes, addr: tuple[str, int], admission: object = _UNSET
+    ) -> None:
         try:
             req = DNSRecord.parse(data)
         except Exception:
             return  # garbage → ignore
-        resp = await self._answer(req)
+        resp, ctx = await self._answer(req, admission)
         if len(resp) > self._udp_limit(req):  # too large for this client → truncate, set TC (client retries on TCP)
             r = req.reply()
             r.header.tc = 1
@@ -620,6 +721,7 @@ class DnsServer:
             resp = r.pack()
         if not transport.is_closing():  # skip late replies once the listener has been closed
             transport.sendto(resp, addr)
+            self.p.observe_sent_reply(ctx, resp)
 
     async def _read_frame(self, rd: asyncio.StreamReader) -> bytes:
         """Read one length-prefixed DNS message; every wait is bounded so an idle client cannot hold a slot."""
@@ -643,7 +745,7 @@ class DnsServer:
                     return  # client left or went idle
                 except Exception:
                     return  # unparsable frame: close this connection quietly, nothing is logged
-                resp = await self._answer(req)
+                resp, ctx = await self._answer(req)
                 wr.write(struct.pack("!H", len(resp)) + resp)
                 try:
                     # Bound the write flush so a client that never reads cannot hold a TCP slot forever.
@@ -652,6 +754,7 @@ class DnsServer:
                 except TimeoutError:
                     wr.transport.abort()  # drop unread buffered data immediately; normal close() would wait
                     return
+                self.p.observe_sent_reply(ctx, resp)
         except ConnectionError:
             pass
         finally:

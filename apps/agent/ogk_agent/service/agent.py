@@ -39,6 +39,7 @@ from ogk_agent.modules.dns_config import (
     BACKUP_FILENAME,
     DnsBackup,
     DnsConfigModule,
+    adapter_guids_of,
     select_upstreams,
     static_upstreams,
 )
@@ -244,46 +245,69 @@ def build_production_agent(
 ) -> Agent:
     """Build the production modules around one bus and enforcement gate."""
     platform = sys.platform if platform is None else platform
-    data_dir = service_data_dir(platform=platform)
-    configure_logging(data_dir)
-    exempt_domains = tuple(sorted(find_nt6_allowlist(data_dir)))
-    startup = _load_startup(data_dir)  # config.toml is read ONCE; everything below derives from this snapshot
-    sessions = _production_session_info(platform)
     stand_in = dev_tray and dev_tray_available()
-    if stand_in:
-        sessions = _demo_sessions(sessions)
-    gate = EnforcementGate(session_info=sessions)
-
-    bus, ctx = _build_context(data_dir, SystemClock())
-    gate.attach(bus)  # first subscriber: the gate is up to date before any module reacts
-    # The policy parser gets ONLY the file's NT6 names. The OGK server host is NOT added there: the parser drops every
-    # signed rule that covers an exempt name, which for `ogk.school.example` would also drop a block on
-    # `school.example` and open all of its siblings. The server host is exempt at DNS lookup time instead (exact name).
-    config = startup.config
-    keys = _pinned_keys(data_dir)
+    bus, ctx, gate, sessions = _production_context(platform, stand_in)
+    startup, exempt_domains = _load_startup(ctx.data_dir), tuple(sorted(find_nt6_allowlist(ctx.data_dir)))
+    config, keys = startup.config, _pinned_keys(ctx.data_dir)
     verifier = PolicyVerifier(keys, config.child_id) if config.child_id and keys else None
     modules, meter, engine = _build_policy_modules(
         bus, ctx, gate, sessions, exempt_domains, platform, startup, verifier
     )
-    early, connected = build_connected_modules(
-        bus, ctx, config, platform=platform, keys=keys, meter=meter, engine=engine, gate=gate, secrets=secret_store
-    )
+    guard = None
     if platform == "win32":
-        modules.extend(_build_dns_modules(bus, ctx, gate, exempt_domains, dns_configurator, startup))
+        guard, dns_config = _build_dns_modules(bus, ctx, gate, exempt_domains, dns_configurator, startup)
+        modules.extend((guard, dns_config))
+    early, connected = build_connected_modules(
+        bus,
+        ctx,
+        config,
+        platform=platform,
+        keys=keys,
+        meter=meter,
+        engine=engine,
+        gate=gate,
+        secrets=secret_store,
+        dns_guard=guard,
+        sessions=sessions,
+    )
     if stand_in:
         early.insert(0, _make_dev_tray(bus, ctx, sessions, platform))
     elif platform == "win32":
-        modules += build_tray_modules(
-            bus,
-            ctx,
-            gate,
-            sessions=sessions,
-            status=meter.snapshot,
-            today=meter.today_rows,
-            lock_mode=config.lock_mode,
-            server=pipe_server(),
-        )
+        modules.extend(_windows_tray(bus, ctx, gate, sessions, meter, config, pipe_server))
     return Agent(bus, ctx, [*early, *modules, *connected])
+
+
+def _production_context(platform: str, stand_in: bool) -> tuple[EventBus, AgentContext, EnforcementGate, SessionInfo]:
+    data_dir = service_data_dir(platform=platform)
+    configure_logging(data_dir)
+    sessions = _production_session_info(platform)
+    if stand_in:
+        sessions = _demo_sessions(sessions)
+    bus, ctx = _build_context(data_dir, SystemClock())
+    gate = EnforcementGate(session_info=sessions)
+    gate.attach(bus)  # Subscribers must see the current tray gate when a signal arrives.
+    return bus, ctx, gate, sessions
+
+
+def _windows_tray(
+    bus: EventBus,
+    ctx: AgentContext,
+    gate: EnforcementGate,
+    sessions: SessionInfo,
+    meter: ScreenTimeMeter,
+    config: AgentConfig,
+    pipe_server: PipeServerFactory,
+) -> list[Module]:
+    return build_tray_modules(
+        bus,
+        ctx,
+        gate,
+        sessions=sessions,
+        status=meter.snapshot,
+        today=meter.today_rows,
+        lock_mode=config.lock_mode,
+        server=pipe_server(),
+    )
 
 
 def _demo_sessions(sessions: SessionInfo) -> SessionInfo:
@@ -315,7 +339,7 @@ def _build_policy_modules(
         cache=PolicyCache(data_dir / "policy.json"),
         strategy=strategy,
         standalone=config.standalone,
-        exempt_domains=exempt_domains,
+        exempt_domains=exempt_domains,  # Exact server exemptions apply in DNS, not to whole policy rule suffixes.
         fallback_block_suffixes=(),  # TODO(T-034): Load the fallback category catalog.
     )
     meter = ScreenTimeMeter(
@@ -353,7 +377,8 @@ def _build_dns_modules(
     backup = DnsBackup(ctx.data_dir / BACKUP_FILENAME)
     try:
         # Same order as the adapter pass: hand-set DNS first, so a restart never falls back to DHCP.
-        static = static_upstreams(backup.load() or [], configurator.adapters())
+        adapters = configurator.adapters()
+        static = static_upstreams(backup.load() or [], adapters, adapter_guids_of(configurator))
         servers = select_upstreams(configurator, static=static)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         # The first adapter pass can retry discovery. Until then, forwarding returns SERVFAIL.

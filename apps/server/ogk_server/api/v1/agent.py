@@ -5,7 +5,7 @@ Routes are thin: validate the body (Pydantic, ``extra="forbid"``), rate-limit, c
 return its message. Errors are raised by the use cases and rendered as problem+json
 (``api/problems.py``). Logs carry ids and outcomes only: never a code, a token or a header.
 
-Owner: SV-Server · Task: T-011, T-012, T-040, T-050
+Owner: SV-Server · Task: T-011, T-012, T-040, T-044, T-050
 """
 
 from __future__ import annotations
@@ -16,25 +16,35 @@ from typing import Annotated
 
 import structlog
 from fastapi import APIRouter, Depends, Query, Request, Response, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from ogk_core.protocol.messages import (
+    ChildRequestUpload,
+    CommandAck,
     EnrollRequest,
     EnrollResponse,
+    EventBatch,
+    EventBatchReceipt,
     Heartbeat,
     HeartbeatResponse,
     SignedEnvelope,
     TokenPair,
     TokenRefreshRequest,
 )
+from pydantic import ValidationError
 
+from ogk_server.api.body import MAX_BATCH_BYTES, BodyRejected, read_json_body
 from ogk_server.api.client_ip import client_ip
 from ogk_server.api.etag import if_none_match_hits, policy_etag
 from ogk_server.api.limits import limited_before_the_body, rate_limit
 from ogk_server.api.problems import RateLimited
+from ogk_server.application.ack_command import AckCommand
 from ogk_server.application.enroll import EnrollDevice
 from ogk_server.application.heartbeat import HeartbeatError, RecordHeartbeat
+from ogk_server.application.ingest_events import IngestEvents
 from ogk_server.application.policy_sync import GetLatestPolicy, PolicyNotModified
 from ogk_server.application.ports import DeviceRecord, UnitOfWork
+from ogk_server.application.requests import SubmitRequest
 from ogk_server.application.tokens import RefreshDeviceTokens
 from ogk_server.auth.deps import current_device, verified_device_id
 from ogk_server.infra.uow import get_read_uow, get_uow
@@ -111,7 +121,8 @@ async def heartbeat_rate_limit(request: Request) -> None:
 
 
 def get_record_heartbeat(request: Request, uow: UnitOfWork = Depends(get_uow)) -> RecordHeartbeat:  # noqa: B008
-    return RecordHeartbeat(uow, request.app.state.clock, request.app.state.bindings)
+    state = request.app.state
+    return RecordHeartbeat(uow, state.clock, state.bindings, state.command_signer)
 
 
 heartbeat_router = APIRouter(route_class=limited_before_the_body(heartbeat_rate_limit))
@@ -135,6 +146,36 @@ async def heartbeat(
         raise
     log.debug("heartbeat_recorded", device_id=str(device.id))
     return response
+
+
+async def ack_rate_limit(request: Request) -> None:
+    """30/min per device, burst 10 (spec T-044 D7), before the body is read; same order as the heartbeat's."""
+    wait = request.app.state.ack_limiter.acquire(str(verified_device_id(request)))
+    if wait:
+        raise RateLimited(retry_after=wait)
+
+
+ack_router = APIRouter(route_class=limited_before_the_body(ack_rate_limit))
+
+
+def get_ack_command(request: Request, uow: UnitOfWork = Depends(get_uow)) -> AckCommand:  # noqa: B008
+    return AckCommand(uow, request.app.state.clock)
+
+
+@ack_router.post("/commands/{cmd_id}/ack", status_code=status.HTTP_204_NO_CONTENT)
+async def ack_command(
+    cmd_id: uuid.UUID,
+    body: CommandAck,
+    device: DeviceRecord = Depends(current_device),  # noqa: B008
+    use_case: AckCommand = Depends(get_ack_command),  # noqa: B008
+) -> Response:
+    """What the agent did with a command: 204 always (also for an unknown, foreign or already acked id).
+
+    401 no valid token; 422 bad body (``result`` not ``done``/``rejected``, ``code`` not ``[a-z_]{0,32}``,
+    an extra field); 429. Only the authenticated device's own row can change, and the first answer wins.
+    """
+    await use_case(device, cmd_id, body)
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 def get_latest_policy(request: Request, uow: UnitOfWork = Depends(get_read_uow)) -> GetLatestPolicy:  # noqa: B008
@@ -181,6 +222,98 @@ async def policy(
     return JSONResponse(envelope.model_dump(mode="json"), headers=headers)
 
 
+async def events_rate_limit(request: Request) -> None:
+    """10 batches/min per device, burst 10 (04 §5, spec T-040 Q3), checked before the body is read.
+
+    Token verified first (signature and expiry, no database): a bad token is 401 and never reaches
+    a bucket. Per device, not IP: a school NAT puts many PCs behind one address. Malformed bodies
+    count too.
+    """
+    wait = request.app.state.events_limiter.acquire(str(verified_device_id(request)))
+    if wait:
+        raise RateLimited(retry_after=wait)
+
+
+events_router = APIRouter(route_class=limited_before_the_body(events_rate_limit))
+
+
+def get_ingest_events(
+    request: Request,
+    uow: UnitOfWork = Depends(get_uow),  # noqa: B008
+    reader: UnitOfWork = Depends(get_read_uow),  # noqa: B008  (quota lookups never wait for the write lock)
+) -> IngestEvents:
+    state = request.app.state
+    return IngestEvents(uow, state.clock, state.bindings, state.event_quota, reader)
+
+
+def _parse_batch(raw: bytes) -> EventBatch:
+    """Validate the body; 501+ events is 413 (the agent splits the batch), any other error 422."""
+    try:
+        return EventBatch.model_validate_json(raw)
+    except ValidationError as exc:
+        errors = exc.errors(include_url=False, include_context=False, include_input=False)
+        if any(e["type"] == "too_long" and e["loc"] == ("events",) for e in errors):
+            raise BodyRejected(413, "batch_too_large") from None
+        raise RequestValidationError([{**e, "loc": ("body", *e["loc"])} for e in errors]) from None
+
+
+@events_router.post("/events:batch", response_model=EventBatchReceipt)
+async def events_batch(
+    request: Request,
+    device: DeviceRecord = Depends(current_device),  # noqa: B008
+    use_case: IngestEvents = Depends(get_ingest_events),  # noqa: B008
+) -> EventBatchReceipt:
+    """Upload usage events: 200 + receipt (accepted / duplicate / rejected by ``eid``).
+
+    The body (plain JSON or gzip, ≤ 512 KiB inflated) is read here, after the token and the bucket.
+    The one exception is a chunked body, which ``BodySizeLimit`` buffers up to 256 KiB before any
+    authentication; a body with a ``Content-Length`` over that is refused without being read.
+    Errors: 400 ``invalid_gzip``, 401, 413 ``batch_too_large`` (body or 501+ events: split the batch),
+    415, 422 (never echoes the input), 429 ``rate_limited`` (bucket) or
+    ``event_quota_exceeded`` (daily cap, until the next UTC midnight).
+    Logged by the use case: counts only, never a ``subject``, ``eid`` or ``child_id``.
+    """
+    batch = _parse_batch(await read_json_body(request, MAX_BATCH_BYTES))
+    return await use_case(device, batch)
+
+
+async def request_rate_limit(request: Request) -> None:
+    """Burst 6, then one every 10 s per device (spec T-048 §2.1), before the body; same order as the ack's."""
+    wait = request.app.state.request_limiter.acquire(str(verified_device_id(request)))
+    if wait:
+        raise RateLimited(retry_after=wait)
+
+
+request_router = APIRouter(route_class=limited_before_the_body(request_rate_limit))
+
+
+def get_submit_request(request: Request, uow: UnitOfWork = Depends(get_uow)) -> SubmitRequest:  # noqa: B008
+    state = request.app.state
+    return SubmitRequest(uow, state.command_signer, state.command_pusher, state.field_cipher, state.clock)
+
+
+@request_router.post("/requests", status_code=status.HTTP_201_CREATED, response_model=None)
+async def child_request(
+    body: ChildRequestUpload,
+    device: DeviceRecord = Depends(current_device),  # noqa: B008
+    use_case: SubmitRequest = Depends(get_submit_request),  # noqa: B008
+) -> JSONResponse:
+    """The child asks for time or reports a wrong block (NT3): 201 ``{"status": "pending"}``.
+
+    A repeat of the same request by the same device (a lost answer) is 200 with the stored state:
+    ``pending``, ``approved`` + ``minutes``, or ``rejected`` + ``reason_code``. Errors, all problem bodies:
+    401; 404 ``child_not_bound``; 409 ``eid_conflict`` (the ``eid`` belongs to another device or another
+    request), ``request_pending`` (one pending ``more_time`` per child), ``too_many_pending`` (20 reports);
+    422; 429 ``rate_limited``. ``device_id`` comes from the token, never from the body.
+    """
+    result = await use_case(device, body)
+    code = status.HTTP_201_CREATED if result.created else status.HTTP_200_OK
+    return JSONResponse(result.reply.wire(), status_code=code, headers={"Cache-Control": "no-store"})
+
+
 router.include_router(enroll_router)
 router.include_router(refresh_router)
 router.include_router(heartbeat_router)
+router.include_router(ack_router)
+router.include_router(events_router)
+router.include_router(request_router)

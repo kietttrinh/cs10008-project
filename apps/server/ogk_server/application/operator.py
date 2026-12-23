@@ -3,17 +3,34 @@
 There is no admin account (spec T-085 §3.10 item 2): the operator runs the CLI on the server as
 the ``ogk`` system user (``sudo -u ogk``). Each change is audited with ``via = "cli"`` and the
 Linux user who ran ``sudo`` (``operator``); the sudo log is the authoritative record. The parent
-sees these rows in their audit view (NT5). No command shows children's data, emails or secrets.
+sees ``device.revoked`` on the child's audit page (NT5), without the ``operator`` name: the family
+learns that the organization acted, not which employee (T-047, option C). ``account.unlocked``
+(target ``parent:<id>``) is on no page yet: the audit page lists ``child:`` and ``device:`` rows only
+(review #138). No command shows children's data, emails or secrets.
 
-Owner: SV-Server · Task: T-050
+``delete-account`` (T-046, T-085 §3.10 item 2) works in two phases, so no PC is left half-removed and
+none has to guess from an ambiguous ``401`` (T-084 Rule 2). Phase 1 (``RequestAccountDeletion``) marks
+the account, ends its sessions and pairing codes and unbinds every child from every PC with a signed
+``deprovision``; phase 2 (``DeleteMarkedAccounts``, a step of the retention round) deletes the account
+once every one of its devices is revoked.
+
+Owner: SV-Server · Task: T-046, T-047, T-050
 """
 
 from __future__ import annotations
 
 import re
 import uuid
+from dataclasses import dataclass
+from datetime import date, timedelta
 
-from ogk_server.application.ports import Actor, DeviceSummary, EmailLookup, UnitOfWork
+from ogk_core.domain.clock import Clock
+
+from ogk_server.application.command_envelope import CommandSigner
+from ogk_server.application.ports import Actor, ChainReport, DeviceSummary, EmailLookup, UnitOfWork
+from ogk_server.application.removals import DEPROVISIONED, finished, remove_binding, retire_device
+
+DELETION_REQUESTED = "account.deletion_requested"
 
 _LINUX_USER = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 
@@ -78,3 +95,152 @@ class UnlockParent:
             await u.parents.unlock(parent.id, Actor.system())
             await u.audit.append(Actor.system(), None, "account.unlocked", f"parent:{parent.id}", new=self._note)
             await u.commit()
+
+
+@dataclass(frozen=True)
+class DeletionStatus:
+    """What ``delete-account`` may print: counts and device ids, never a name, a host name or an email."""
+
+    found: bool  # an account with this email exists
+    children: int = 0
+    devices: int = 0  # every device of the family, revoked ones included
+    waiting: tuple[uuid.UUID, ...] = ()  # devices still active: phase 2 waits for them
+    requested: bool = False  # the account is marked for deletion (by this call or an earlier one)
+    marked_now: bool = False  # this call ran phase 1 for the first time
+
+    @property
+    def nothing_to_do(self) -> bool:
+        """Unknown, or marked earlier with no device left: the same line either way (spec T-046 §2)."""
+        return not self.found or (self.requested and not self.marked_now and not self.waiting)
+
+
+class RequestAccountDeletion:
+    """Phase 1 of ``delete-account``; with ``confirm=False`` a dry run that only counts (spec T-046 §2).
+
+    One write transaction: mark the account (login refused from now on), delete its sessions and unused
+    pairing codes, and unbind every child of the family from every PC through ``remove_binding`` (one
+    ``device_removal`` and one signed ``deprovision`` each), so each PC becomes idle, cleans up and is
+    revoked by its ``done`` acks. A PC already idle with nothing left to do is revoked at once. Audited
+    once, as ``account.deletion_requested``. Running it again changes nothing and reports the devices
+    that are still active. The CLI process cannot push over the server's WebSockets: each PC gets its
+    ``deprovision`` at its next heartbeat (about a minute).
+    """
+
+    def __init__(
+        self, uow: UnitOfWork, signer: CommandSigner, emails: EmailLookup, clock: Clock, sudo_user: str | None
+    ) -> None:
+        self._uow = uow
+        self._signer = signer
+        self._emails = emails
+        self._clock = clock
+        self._note = operator_note(sudo_user)
+
+    async def __call__(self, email: str, confirm: bool) -> DeletionStatus:
+        system = Actor.system()
+        async with self._uow as u:
+            parent = await u.parents.get_by_email_hash(self._emails.hash(email))
+            if parent is None:
+                return DeletionStatus(found=False)
+            requested, marked = parent.deletion_requested_at is not None, False
+            if confirm:
+                marked = await self._phase_one(u, parent.id)
+                requested = True
+            status = await _status(u, parent.id, requested, marked)
+            if confirm:
+                if marked:
+                    target = f"parent:{parent.id}"
+                    new = {"devices": len(status.waiting), **self._note}
+                    await u.audit.append(system, None, DELETION_REQUESTED, target, new=new)
+                await u.commit()
+        return status
+
+    async def _phase_one(self, u: UnitOfWork, parent_id: uuid.UUID) -> bool:
+        now = self._clock.wall()
+        system = Actor.system()
+        marked = await u.parents.mark_for_deletion(parent_id, now, system)
+        await u.sessions.delete_all_of(parent_id)
+        await u.enroll_codes.delete_unused_of_parent(parent_id, system)
+        for device_id, child_id in await u.profiles.bindings_of_parent(parent_id, system):
+            await u.profiles.unbind(device_id, child_id, system)
+            await remove_binding(u, self._signer, device_id, child_id, now)
+        for device in await u.devices.of_parent(parent_id, system):
+            if device.status == "active" and await finished(u, device.id):
+                await retire_device(u, device.id, DEPROVISIONED)
+        return marked
+
+
+async def _status(u: UnitOfWork, parent_id: uuid.UUID, requested: bool, marked: bool) -> DeletionStatus:
+    system = Actor.system()
+    devices = await u.devices.of_parent(parent_id, system)
+    waiting = tuple(d.id for d in devices if d.status == "active")
+    children = await u.parents.count_children(parent_id, system)
+    return DeletionStatus(True, children, len(devices), waiting, requested, marked)
+
+
+# The trigger lets a row be deleted only once it is older than 364 days (T-046 D3): an anchor noted more
+# recently than that cannot have lost its row to retention, whatever the database itself claims.
+ANCHOR_PRUNABLE_AFTER = timedelta(days=364)
+
+
+@dataclass(frozen=True)
+class AuditAnchor:
+    """``SEQ:HASH[:DATE]`` kept outside the server; ``noted_on`` is the server's UTC date when it was noted."""
+
+    seq: int
+    hash: bytes
+    noted_on: date | None = None
+
+
+@dataclass(frozen=True)
+class AuditVerification:
+    """What ``verify-audit`` found: the chain report and, if an anchor was given, whether it still holds."""
+
+    report: ChainReport
+    anchor_seq: int | None = None
+    anchor_ok: bool | None = None  # None when no anchor was given, or when retention deleted its row
+    missing_triggers: tuple[str, ...] = ()  # append-only triggers no longer installed (review #138)
+    anchor_pruned: bool = False  # the anchor's row is older than the 1-year retention and was deleted (T-046)
+    today: date | None = None  # the server's UTC date: the operator notes ``seq:hash:today``
+
+    @property
+    def ok(self) -> bool:
+        return self.report.ok and self.anchor_ok is not False and not self.missing_triggers
+
+
+class VerifyAudit:
+    """Walk the whole audit chain and optionally check an anchor noted earlier (T-047, D8).
+
+    An anchor is ``(seq, hash)`` printed by an earlier run and kept *outside* the server. It catches
+    what a chain cannot see by itself: a suffix rewritten with recomputed hashes, or a cut tail.
+    It also reports append-only triggers that were dropped (a writer could then edit rows again). An
+    anchor whose row the 1-year retention deleted is reported as pruned, not as a mismatch (T-046 D3):
+    the chain's start is then checked against the ``audit.retention_pruned`` row instead. "Pruned" rests
+    on the date noted with the anchor, outside the server, never on that row alone: someone who can drop
+    the triggers could forge it (security review M2). Without a date, or with one younger than 364 days,
+    a missing anchor row is a mismatch.
+    Read-only, writes no audit row, and the result holds no row content: the operator gets counts,
+    sequence numbers and hashes (T-085 §3.10 item 2).
+    """
+
+    def __init__(self, reader: UnitOfWork, clock: Clock) -> None:
+        self._reader = reader
+        self._clock = clock
+
+    async def __call__(self, anchor: AuditAnchor | None = None) -> AuditVerification:
+        today = self._clock.wall().date()
+        async with self._reader as r:
+            report = await r.audit.verify_chain()
+            missing = await r.audit.missing_triggers()
+            if anchor is None:
+                return AuditVerification(report, missing_triggers=missing, today=today)
+            stored = await r.audit.hash_of(anchor.seq)
+            if stored is None and await self._prunable(r, anchor, today):  # gone by retention, not by tampering
+                return AuditVerification(report, anchor.seq, None, missing, anchor_pruned=True, today=today)
+            return AuditVerification(report, anchor.seq, stored == anchor.hash, missing, today=today)
+
+    @staticmethod
+    async def _prunable(r: UnitOfWork, anchor: AuditAnchor, today: date) -> bool:
+        if anchor.noted_on is None or anchor.noted_on >= today - ANCHOR_PRUNABLE_AFTER:
+            return False
+        pruned = await r.audit.latest_prune()
+        return pruned is not None and anchor.seq <= pruned[0]

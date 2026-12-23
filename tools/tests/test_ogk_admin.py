@@ -1,16 +1,24 @@
-"""Tests for tools/ogk_admin.py (operator CLI). Owner: SV-Server · Task: T-050."""
+"""Tests for tools/ogk_admin.py (operator CLI). Owner: SV-Server · Task: T-046, T-050."""
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import io
 import os
 import pathlib
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from ogk_server.application.ports import RETENTION_PRUNED, Actor
+from ogk_server.application.retention import STEPS, ApplyRetention
 from ogk_server.auth.email_lookup import EmailHasher
-from ogk_server.infra.models import AuditLog, Base, Child, Device, Parent
+from ogk_server.infra.audit import SqlAuditRepo
+from ogk_server.infra.clock import FixedClock
+from ogk_server.infra.db import Database
+from ogk_server.infra.models import AUDIT_TRIGGERS_SQLITE, AuditLog, Base, Child, Device, DeviceProfile, Parent
+from ogk_server.infra.uow import SqlUnitOfWork
 from pydantic import ValidationError
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
@@ -50,7 +58,9 @@ def database(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> pathlib
         child = Child(parent_id=parent.id, display_name_enc="An", birth_year_enc="2016")
         session.add(child)
         session.flush()
-        session.add(Device(child_id=child.id, fingerprint_hash="f" * 64, agent_pubkey=b"k" * 32, hostname_enc="AN-PC"))
+        session.add(
+            Device(parent_id=parent.id, fingerprint_hash="f" * 64, agent_pubkey=b"k" * 32, hostname_enc="AN-PC")
+        )
     engine.dispose()
     env = {
         "OGK_DATABASE_URL": f"sqlite+aiosqlite:///{path}",
@@ -87,7 +97,10 @@ def test_revoke_device(database: pathlib.Path, capsys: pytest.CaptureFixture[str
     assert tool.main(["revoke-device", str(device.id)]) == 0
     assert tool.main(["revoke-device", str(device.id)]) == 0
     out = capsys.readouterr().out
-    assert out == f"revoked {device.id} (the server refuses it within 30 s)\nno active device {device.id}\n"
+    assert (
+        out
+        == f"revoked {device.id} (the server refuses it within 30 s and closes its open WebSocket within 30 s)\nno active device {device.id}\n"
+    )
     assert [d.status for d in _rows(database, Device)] == ["revoked"]
     (row,) = _rows(database, AuditLog)
     assert (row.action, row.new_value) == ("device.revoked", {"via": "cli", "operator": "alice"})
@@ -152,3 +165,267 @@ def test_f5_unlock_parent_takes_the_email_on_stdin_not_argv(
 def test_unlock_parent_with_no_email_on_stdin_fails(database: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert tool.main(["unlock-parent"], stdin=io.StringIO("")) == 2
     assert [r.action for r in _rows(database, AuditLog)] == []
+
+
+# --- verify-audit (T-047) -----------------------------------------------------------------------
+
+
+def _two_audit_rows(database: pathlib.Path) -> None:
+    """Two real rows written by the CLI itself (`device.revoked`, `account.unlocked`)."""
+    (device,) = _rows(database, Device)
+    assert tool.main(["revoke-device", str(device.id)]) == 0
+    assert tool.main(["unlock-parent"], stdin=io.StringIO(EMAIL + "\n")) == 0
+
+
+def _tamper(path: pathlib.Path, sql: str, restore: bool = True) -> None:
+    """Rewrite history as someone with a shell would: drop the append-only triggers, edit, and put the
+    triggers back to cover the tracks (``restore=False`` leaves them dropped)."""
+    engine = create_engine(f"sqlite:///{path}")
+    with engine.begin() as conn:
+        conn.exec_driver_sql("DROP TRIGGER audit_log_no_update")
+        conn.exec_driver_sql("DROP TRIGGER audit_log_no_delete")
+        conn.exec_driver_sql(sql)
+        for statement in AUDIT_TRIGGERS_SQLITE if restore else ():
+            conn.exec_driver_sql(statement)
+    engine.dispose()
+
+
+def _verify_line(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, str]:
+    capsys.readouterr()
+    code = tool.main(["verify-audit", *argv])
+    return code, capsys.readouterr().out
+
+
+def test_f4_4_cli_verify_ok(database: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
+    code, out = _verify_line(capsys)
+    assert (code, out) == (0, "audit chain OK: 0 rows\n")
+    _two_audit_rows(database)
+    first, last = _rows(database, AuditLog)
+    code, out = _verify_line(capsys)
+    assert code == 0
+    ok, note = out.splitlines()
+    assert ok == f"audit chain OK: 2 rows, seq {first.seq}-{last.seq}, last hash {last.hash.hex()}"
+    seq, digest, day = note.removeprefix("anchor to note: ").split(":")
+    assert (seq, digest) == (str(last.seq), last.hash.hex())
+    assert abs(date.fromisoformat(day) - datetime.now(UTC).date()) <= timedelta(days=1)  # the server's UTC date
+
+
+def test_f4_4_cli_verify_broken(database: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _two_audit_rows(database)
+    first, _ = _rows(database, AuditLog)
+    _tamper(database, f"UPDATE audit_log SET new_value = '{{}}' WHERE seq = {first.seq}")
+    code, out = _verify_line(capsys)
+    assert (code, out) == (1, f"audit chain BROKEN at seq {first.seq}: hash_mismatch\n")
+
+
+def test_f4_4_cli_verify_anchor(database: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """An anchor noted earlier catches a rewritten suffix and a cut tail, which no chain can see by itself."""
+    _two_audit_rows(database)
+    _, last = _rows(database, AuditLog)
+    anchor = f"{last.seq}:{last.hash.hex()}"
+    code, out = _verify_line(capsys, "--anchor", anchor)
+    assert (code, out.splitlines()[-1]) == (0, f"anchor OK at seq {last.seq}")
+    # a cut tail: the anchored row is gone, the shorter chain is still consistent
+    _tamper(database, f"DELETE FROM audit_log WHERE seq = {last.seq}")
+    code, out = _verify_line(capsys)
+    assert code == 0
+    code, out = _verify_line(capsys, "--anchor", anchor)
+    assert (code, out.splitlines()[-1]) == (1, f"anchor mismatch at seq {last.seq}")
+
+
+def test_f4_4_cli_verify_anchor_with_another_hash(database: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _two_audit_rows(database)
+    _, last = _rows(database, AuditLog)
+    code, out = _verify_line(capsys, "--anchor", f"{last.seq}:{'ab' * 32}")
+    assert (code, out.splitlines()[-1]) == (1, f"anchor mismatch at seq {last.seq}")
+
+
+@pytest.mark.parametrize(
+    "anchor",
+    [
+        "", "5", "5:", "x:" + "ab" * 32, "0:" + "ab" * 32, "5:" + "zz" * 32, "5:abcd",
+        "5:" + "ab" * 32 + ":", "5:" + "ab" * 32 + ":2026-13-01", "5:" + "ab" * 32 + ":yesterday",
+    ],
+)  # fmt: skip
+def test_f4_4_cli_verify_malformed_anchor_is_a_usage_error(anchor: str, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as caught:
+        tool.main(["verify-audit", "--anchor", anchor])
+    assert caught.value.code == 2
+    assert "usage" in capsys.readouterr().err.lower()
+
+
+def test_f4_4_cli_verify_prints_no_row_data(database: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """The operator gets counts, sequence numbers and hashes, never a family's data (T-085 §3.10 item 2)."""
+    _two_audit_rows(database)
+    rows = _rows(database, AuditLog)
+    _, out = _verify_line(capsys)
+    _tamper(database, f"UPDATE audit_log SET ip = '203.0.113.9' WHERE seq = {rows[0].seq}")
+    _, broken = _verify_line(capsys)
+    for printed in (out, broken):
+        for row in rows:
+            for secret in (row.action, row.target, str(row.actor_id), "alice", "203.0.113.9", "cli"):
+                assert secret not in printed
+    assert [r.action for r in _rows(database, AuditLog)] == ["device.revoked", "account.unlocked"]  # wrote nothing
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["new_value = '{\"m\": 1.5}'", "new_value = 'not json {'", "ts = 'yesterday-ish'"],
+    ids=["float", "not_json", "garbage_ts"],
+)
+def test_f4_4_cli_verify_reports_a_row_it_cannot_read(
+    database: pathlib.Path, capsys: pytest.CaptureFixture[str], value: str
+) -> None:
+    """A hand-edited value is one ``hash_mismatch`` line: no traceback, the value never echoed (review #138 item 5)."""
+    _two_audit_rows(database)
+    first, _ = _rows(database, AuditLog)
+    _tamper(database, f"UPDATE audit_log SET {value} WHERE seq = {first.seq}")
+    code = tool.main(["verify-audit"])
+    out, err = capsys.readouterr()
+    assert (code, out.splitlines()[-1]) == (1, f"audit chain BROKEN at seq {first.seq}: hash_mismatch")
+    for echoed in ("1.5", "not json", "yesterday-ish", "Traceback"):
+        assert echoed not in out + err
+
+
+def test_f4_4_cli_verify_reports_a_dropped_trigger(database: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """An intact chain with an append-only trigger gone still exits 1 and names the trigger (review #138)."""
+    _two_audit_rows(database)
+    _tamper(database, "SELECT 1", restore=False)  # drops both triggers, changes no row
+    code, out = _verify_line(capsys)
+    assert code == 1
+    assert out.splitlines()[0].startswith("audit chain OK: 2 rows")
+    assert out.splitlines()[-1] == "append-only triggers MISSING: audit_log_no_delete, audit_log_no_update"
+
+
+# --- verify-audit after the 1-year retention (T-046 D3) -----------------------------------------
+
+
+async def _pruned_log(database: pathlib.Path) -> str:
+    """A row ~400 days old (its ``seq:hash:date`` noted then), one of today, then the retention round."""
+    now = datetime(2026, 12, 23, 9, 0, tzinfo=UTC)
+    db = Database(f"sqlite+aiosqlite:///{database}")
+    try:
+        for at in (now - timedelta(days=400), now):
+            async with db.sessions() as session, session.begin():
+                await SqlAuditRepo(session, FixedClock(at)).append(Actor.system(), None, "test.row", "system:t")
+        async with db.sessions() as session:
+            old = (await session.scalars(select(AuditLog).order_by(AuditLog.seq).limit(1))).one()
+            anchor = f"{old.seq}:{old.hash.hex()}:{old.ts.date().isoformat()}"
+        clock = FixedClock(now)
+        await ApplyRetention(SqlUnitOfWork(db.sessions, clock), clock, steps=(("audit", dict(STEPS)["audit"]),))()
+    finally:
+        await db.dispose()
+    return anchor
+
+
+def test_f4_4_cli_verify_anchor_pruned_by_retention(database: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
+    anchor = asyncio.run(_pruned_log(database))
+    code, out = _verify_line(capsys, "--anchor", anchor)
+    assert out.splitlines()[0].startswith("audit chain OK: 2 rows")  # today's row + the anchor row
+    assert (code, out.splitlines()[-1]) == (0, f"anchor pruned by retention at seq {anchor.split(':')[0]}")
+
+
+def test_f4_4_cli_verify_pruned_needs_the_noted_date(
+    database: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Without the date kept outside the server, a missing anchor row is a mismatch (security review M2)."""
+    anchor = asyncio.run(_pruned_log(database)).rsplit(":", 1)[0]
+    code, out = _verify_line(capsys, "--anchor", anchor)
+    assert (code, out.splitlines()[-1]) == (1, f"anchor mismatch at seq {anchor.split(':')[0]}")
+
+
+async def _forge_prune(database: pathlib.Path, through_seq: int) -> None:
+    db = Database(f"sqlite+aiosqlite:///{database}")
+    try:
+        async with db.sessions() as session, session.begin():
+            new = {"through_seq": through_seq, "through_hash": "00" * 32, "rows": 0}  # keeps the chain intact
+            await SqlAuditRepo(session, FixedClock(datetime.now(UTC))).append(
+                Actor.system(), None, RETENTION_PRUNED, "system:audit", new=new
+            )
+    finally:
+        await db.dispose()
+
+
+def test_f4_4_cli_verify_forged_prune_row_does_not_hide_a_cut_tail(
+    database: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Security review M2: someone who can drop the triggers cuts the anchored row and appends a chained
+    ``audit.retention_pruned`` row; a recent anchor date still reports the mismatch."""
+    _two_audit_rows(database)
+    _, last = _rows(database, AuditLog)
+    code, out = _verify_line(capsys)
+    anchor = out.splitlines()[-1].removeprefix("anchor to note: ")
+    _tamper(database, f"DELETE FROM audit_log WHERE seq = {last.seq}")
+    asyncio.run(_forge_prune(database, last.seq))
+    code, out = _verify_line(capsys, "--anchor", anchor)
+    assert out.splitlines()[0].startswith("audit chain OK")  # the forged row is chained: only the anchor sees it
+    assert (code, out.splitlines()[-1]) == (1, f"anchor mismatch at seq {last.seq}")
+
+
+# --- delete-account (T-046, T-085 §3.10 item 2) -------------------------------------------------
+
+
+def _bind(database: pathlib.Path) -> None:
+    """The fixture's PC serves the fixture's child, as a paired PC does."""
+    (device,) = _rows(database, Device)
+    (child,) = _rows(database, Child)
+    engine = create_engine(f"sqlite:///{database}")
+    with Session(engine) as session, session.begin():
+        session.add(DeviceProfile(device_id=device.id, child_id=child.id))
+    engine.dispose()
+
+
+def _delete(capsys: pytest.CaptureFixture[str], *argv: str, email: str = EMAIL) -> tuple[int, str]:
+    capsys.readouterr()
+    code = tool.main(["delete-account", *argv], stdin=io.StringIO(email + "\n"))
+    return code, capsys.readouterr().out
+
+
+def test_f5_cli_delete_account_dry_run(database: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _bind(database)
+    code, out = _delete(capsys)
+    assert code == 0
+    assert out.splitlines() == [
+        "account: 1 children, 1 devices, 1 still active",
+        "nothing changed: run again with --yes to delete this account",
+    ]
+    assert _rows(database, Parent)[0].deletion_requested_at is None
+
+
+def test_f5_cli_delete_account_phase_one(database: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _bind(database)
+    (device,) = _rows(database, Device)
+    code, out = _delete(capsys, "--yes")
+    assert code == 0
+    assert out.splitlines() == [
+        "account: 1 children, 1 devices, 1 still active",
+        "deletion requested: waiting for 1 devices to clean up",
+        f"waiting  {device.id}",
+    ]
+    assert _rows(database, Parent)[0].deletion_requested_at is not None
+    (audit,) = _rows(database, AuditLog)
+    assert (audit.action, audit.new_value) == (
+        "account.deletion_requested",
+        {"devices": 1, "via": "cli", "operator": "alice"},
+    )
+
+
+def test_f5_cli_delete_account_unknown_email(database: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert _delete(capsys, "--yes", email="nobody@ogk.example") == (0, "no account to delete\n")
+    assert _rows(database, AuditLog) == []
+
+
+def test_f5_cli_delete_account_takes_the_email_on_stdin(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        tool.main(["delete-account", EMAIL])  # no positional email: it would land in ps and the sudo log
+    assert tool.main(["delete-account"], stdin=io.StringIO("")) == 2
+
+
+def test_f5_delete_account_output_has_no_pii(database: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _bind(database)
+    _, dry = _delete(capsys)
+    _, done = _delete(capsys, "--yes")
+    _, again = _delete(capsys, "--yes")
+    out = dry + done + again
+    for secret in (EMAIL, "AN-PC", "An", "Mẹ", EmailHasher(LOOKUP_KEY).hash(EMAIL)):
+        assert secret not in out

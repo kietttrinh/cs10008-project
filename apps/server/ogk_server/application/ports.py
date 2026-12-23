@@ -9,17 +9,20 @@ adapters live in ``infra/``. Usage, as in 05 §3.2::
         ...
         await u.commit()  # leaving the block without commit rolls everything back
 
-Owner: SV-Server · Task: T-011, T-012, T-020, T-050, T-051
+Owner: SV-Server · Task: T-011, T-012, T-020, T-040, T-041, T-044, T-046, T-047, T-050, T-051
 """
 
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from enum import StrEnum
 from types import TracebackType
 from typing import Any, Literal, Protocol, Self, get_args
+
+from ogk_core.protocol.messages import SignedEnvelope
 
 # No admin role (spec T-085 §3.10 item 2, T-050): the operator uses the server CLI as ``system``.
 ActorRole = Literal["parent", "child-view", "system"]
@@ -27,6 +30,10 @@ ActorRole = Literal["parent", "child-view", "system"]
 
 class NotFound(Exception):
     """The row does not exist *or* this actor may not see it. Both are a 404 (04 §5.5)."""
+
+
+class RequestPending(Exception):
+    """``RequestRepo.add``: the child already has a pending ``more_time`` (one per child, spec T-048 D4)."""
 
 
 class VersionTaken(Exception):
@@ -77,9 +84,28 @@ class ChildRecord:
 
 
 @dataclass(frozen=True)
-class DeviceRecord:
-    id: uuid.UUID
+class ChildNames:
+    """The encrypted display names an audit page shows: the child's and its owner's (T-047 D5).
+
+    ``*_enc`` go through ``FieldCipher`` with ``EncryptedColumn.CHILD_DISPLAY_NAME`` /
+    ``PARENT_ACCOUNT_NAME`` and the row id (``child_id`` / ``parent_id``).
+    """
+
     child_id: uuid.UUID
+    child_name_enc: str
+    parent_id: uuid.UUID
+    parent_name_enc: str
+
+
+@dataclass(frozen=True)
+class DeviceRecord:
+    """An authenticated device. Its children are in ``device_profile`` (``ProfileBindings``), not here.
+
+    Owner: SV-Server · Task: T-011, T-094
+    """
+
+    id: uuid.UUID
+    parent_id: uuid.UUID
     status: str
 
 
@@ -87,12 +113,15 @@ class DeviceRecord:
 class DeviceHealth:
     """What the last heartbeat said about the device; stored overwritten, never as history (PRIVACY.md).
 
-    Owner: SV-Server · Task: T-012
+    The policy version is per child and stored on ``device_profile`` (``ProfileRepo.record_versions``).
+    ``last_seen`` is set only on the previous snapshot ``record_heartbeat`` returns: when that heartbeat came.
+
+    Owner: SV-Server · Task: T-012, T-094
     """
 
-    policy_version: int
     agent_version: str
     flags: frozenset[str]
+    last_seen: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -126,6 +155,83 @@ class NewPolicy:
 
 
 @dataclass(frozen=True)
+class CommandRecord:
+    """An urgent command as stored. ``actor_display_enc`` is the sender's name, still encrypted.
+
+    Owner: SV-Server · Task: T-044
+    """
+
+    id: uuid.UUID
+    device_id: uuid.UUID
+    child_id: uuid.UUID
+    kind: str
+    args: dict[str, Any]
+    created_by: uuid.UUID | None  # NULL: a system command, or a sender whose account was deleted
+    actor_display_enc: str | None
+    created_at: datetime
+    not_after: datetime
+    status: str  # "pending" | "acked" | "expired" (``expired`` is only ever computed, see GetCommandStatus)
+    result: str | None  # "done" | "rejected", set with the ack
+    code: str | None
+    acked_at: datetime | None
+
+
+@dataclass(frozen=True)
+class NewCommand:
+    """A command ready to store (``pending``). ``not_after`` is whole seconds, like ``created_at``.
+
+    Owner: SV-Server · Task: T-044
+    """
+
+    id: uuid.UUID
+    child_id: uuid.UUID
+    kind: str
+    args: dict[str, Any]
+    created_by: uuid.UUID | None  # None: a system command (the expiry of a child request, T-048)
+    actor_display_enc: str | None
+    created_at: datetime
+    not_after: datetime
+
+
+@dataclass(frozen=True)
+class NewRequest:
+    """A child request as the agent sent it (``POST /requests``); ``device_id`` comes from the token.
+
+    Owner: SV-Server · Task: T-048
+    """
+
+    eid: uuid.UUID
+    child_id: uuid.UUID
+    kind: str  # more_time | wrong_block
+    subject: str | None  # host or exe name, only for wrong_block
+    minutes: int | None  # only for more_time
+    reason: str | None  # only for more_time
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class StoredRequest:
+    """A ``child_request`` row as the T-048 use cases need it. ``subject`` is never logged (NT2).
+
+    Owner: SV-Server · Task: T-048
+    """
+
+    eid: uuid.UUID
+    child_id: uuid.UUID
+    device_id: uuid.UUID
+    kind: str
+    subject: str | None
+    minutes: int | None
+    reason: str | None
+    status: str  # pending | approved | rejected
+    created_at: datetime
+    decided_at: datetime | None
+    decision_code: str | None  # by_parent | expired; None while pending
+    cmd_id: uuid.UUID | None  # the command that carries the decision
+    notice_cmd_id: uuid.UUID | None  # the `not_delivered` follow-up, at most one
+
+
+@dataclass(frozen=True)
 class DeviceSummary:
     """What the operator may see of a device: no host name, no child, no parent (spec T-085 §3.10)."""
 
@@ -155,6 +261,7 @@ class ParentRecord:
     totp_enabled: bool  # always False before T-099; login refuses such an account (fail closed)
     failed_logins: int
     locked_until: datetime | None
+    deletion_requested_at: datetime | None = None  # phase 1 of account deletion (T-046): no login any more
 
 
 @dataclass(frozen=True)
@@ -174,9 +281,69 @@ class RefreshTokenRecord:
     used: bool
 
 
+@dataclass(frozen=True)
+class RollupEvent:
+    """One ``usage_event`` as the rollup reads it: no ``eid``, device or policy (spec T-041 §3.2)."""
+
+    ts: datetime
+    type: str
+    subject: str
+    duration_sec: int
+
+
+@dataclass(frozen=True)
+class UsageTotal:
+    """One ``daily_rollup`` row: what the report adds up and ranks."""
+
+    day: date
+    type: str
+    subject: str
+    total_sec: int
+    count: int
+
+
+@dataclass(frozen=True)
+class RequestRecord:
+    id: uuid.UUID
+    kind: str
+    subject: str | None
+    minutes: int | None
+    reason: str | None
+    status: str
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class DeviceRow:
+    """An active device for the dashboard. ``hostname_enc`` goes through ``FieldCipher``; NULL until stored."""
+
+    id: uuid.UUID
+    hostname_enc: str | None
+    last_seen: datetime | None
+    policy_version: int | None
+    flags: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ChildProfile:
+    display_name_enc: str
+
+
 class ChildRepo(Protocol):
     async def get_owned(self, child_id: uuid.UUID, actor: Actor) -> ChildRecord:
         """The child if ``actor`` may see it; ``NotFound`` otherwise. There is no ``get`` without an actor."""
+        ...
+
+    async def lock(self, child_id: uuid.UUID, actor: Actor) -> bool:
+        """``SELECT … FOR UPDATE`` on the child row (parent: own child; ``system``). False if absent or not owned.
+
+        "Delete all my child's data" and the rollup write take it first, so on PostgreSQL the rollup's
+        "was the history deleted?" check sees a deletion that committed meanwhile (T-046).
+        """
+        ...
+
+    async def names_of(self, child_id: uuid.UUID, actor: Actor) -> ChildNames:
+        """The child's and its owner's encrypted names if ``actor`` may see the child; ``NotFound`` otherwise."""
         ...
 
     async def add(
@@ -223,6 +390,25 @@ class ParentRepo(Protocol):
 
     async def unlock(self, parent_id: uuid.UUID, actor: Actor) -> bool:
         """Operator CLI (``system`` only, else ``NotFound``): clear the failed-login lock and nothing else."""
+        ...
+
+    async def mark_for_deletion(self, parent_id: uuid.UUID, now: datetime, actor: Actor) -> bool:
+        """Phase 1 of account deletion (``system`` only): set ``deletion_requested_at`` if unset. True if set now."""
+        ...
+
+    async def count_children(self, parent_id: uuid.UUID, actor: Actor) -> int:
+        """How many children the account has (``system`` only): a count for the operator, nothing else."""
+        ...
+
+    async def marked_without_active_device(self, limit: int, actor: Actor) -> list[uuid.UUID]:
+        """Phase 2 candidates (``system`` only): accounts marked for deletion with no active device, oldest first."""
+        ...
+
+    async def delete_marked(self, parent_id: uuid.UUID, actor: Actor) -> bool:
+        """Phase 2 (``system`` only): delete the account if it is still marked and has no active device.
+
+        The re-check is in the statement itself; ``ON DELETE CASCADE`` takes every row of the family.
+        """
         ...
 
 
@@ -297,6 +483,7 @@ class EncryptedColumn(StrEnum):
     CHILD_DISPLAY_NAME = "child:display_name_enc"
     CHILD_BIRTH_YEAR = "child:birth_year_enc"
     DEVICE_HOSTNAME = "device:hostname_enc"
+    COMMAND_ACTOR_DISPLAY = "command:actor_display_enc"  # T-044: the sender's name the child sees (NT4)
 
 
 class FieldDecryptError(Exception):
@@ -331,8 +518,8 @@ def parent_display_name(cipher: FieldCipher, parent: ParentRecord) -> str:
 class ProfileBindings(Protocol):
     """Which children a device serves (spec T-084 §3.1: the table ``device_profile``).
 
-    ``async`` because the real answer is a database read. Until T-094 adds that table the only
-    implementation is ``application.profiles.SingleChildBindings``, a shim over ``device.child_id``.
+    ``async`` because the answer is a database read (``infra.bindings.SqlProfileBindings``, T-094).
+    A revoked device has no binding left: every revoke deletes its rows.
     """
 
     async def bound_children(self, device: DeviceRecord) -> tuple[uuid.UUID, ...]:
@@ -348,12 +535,22 @@ class DeviceRepo(Protocol):
         """
         ...
 
-    async def add(self, child_id: uuid.UUID, fingerprint_hash: str, agent_pubkey: bytes) -> DeviceRecord:
-        """A new ``active`` device of ``child_id`` (pairing)."""
+    async def get_owned(self, device_id: uuid.UUID, actor: Actor) -> DeviceRecord:
+        """An ``active`` device the parent owns (``device.parent_id``); ``NotFound`` for anything else
+        (another family's device, a revoked one, any other role). No ``get`` by id without an actor."""
+        ...
+
+    async def add(
+        self, parent_id: uuid.UUID, child_id: uuid.UUID, fingerprint_hash: str, agent_pubkey: bytes
+    ) -> DeviceRecord:
+        """Pairing: a new ``active`` device owned by ``parent_id`` and its first binding, ``child_id``."""
         ...
 
     async def revoke_active_by_fingerprint(self, fingerprint_hash: str) -> uuid.UUID | None:
         """Reinstall on the same machine: revoke its active device, if any, and return its id.
+
+        Like every revoke it deletes the device's bindings, removal and purge rows (T-084 D10.1: siblings are
+        not carried over to the new device).
 
         System action during pairing; the fingerprint is ``SHA256(MachineGuid || install_salt)``
         (02 §7.1), which only that machine can produce.
@@ -364,11 +561,33 @@ class DeviceRepo(Protocol):
         """Every device, for the operator CLI (``system`` only, else ``NotFound``)."""
         ...
 
+    async def of_parent(self, parent_id: uuid.UUID, actor: Actor) -> list[DeviceSummary]:
+        """Every device of one family, by id, for account deletion (``system`` only, else ``NotFound``)."""
+        ...
+
+    async def idle_before(self, cutoff: datetime, limit: int) -> list[uuid.UUID]:
+        """Active devices with no binding whose last heartbeat (or, never seen, latest removal) is at or before
+        ``cutoff``: the idle timeout (T-094). At most ``limit``, by id."""
+        ...
+
+    async def is_idle(self, device_id: uuid.UUID, cutoff: datetime) -> bool:
+        """``idle_before``'s test for one device: asked again after ``lock_active`` (review #140)."""
+        ...
+
+    async def lock_active(self, device_id: uuid.UUID) -> bool:
+        """Lock an active device's row until the commit (PostgreSQL ``FOR UPDATE``). False if not active.
+
+        Taken before deciding to revoke an idle PC, so two ``done`` acks or an ack and the idle sweep
+        cannot both miss, or both make, the decision (review #140)."""
+        ...
+
     async def revoke(self, device_id: uuid.UUID, actor: Actor) -> bool:
         """Set an active device to ``revoked``; True only if this call changed it (so audit once).
 
-        ``system`` (operator CLI, pairing): any device; ``parent``: only devices of their children
-        (else False, nothing changes); other roles: ``NotFound``.
+        ``system`` (operator CLI, pairing): any device; ``parent``: only their own devices
+        (else False, nothing changes); other roles: ``NotFound``. A revoke deletes the device's
+        ``device_profile``, ``device_removal`` (T-094) and ``history_purge`` (T-046) rows in the same
+        transaction, because a status change does not trigger the cascade.
         """
         ...
 
@@ -384,6 +603,227 @@ class DeviceRepo(Protocol):
         ...
 
 
+class ProfileRepo(Protocol):
+    """``device_profile``: which children a device serves (T-084 §3.1).
+
+    Owner: SV-Server · Task: T-094
+    """
+
+    async def bound_children(self, device_id: uuid.UUID) -> tuple[uuid.UUID, ...]:
+        """The children bound to an **active** device, ordered by id; empty = idle or revoked."""
+        ...
+
+    async def unbind(self, device_id: uuid.UUID, child_id: uuid.UUID, actor: Actor) -> bool:
+        """Delete one binding of an active device the ``parent`` owns. False when no row matched.
+
+        Ownership is checked in the statement itself. ``system`` (account deletion, T-046) may unbind any
+        active device; any other role raises ``NotFound``.
+        """
+        ...
+
+    async def bindings_of_parent(self, parent_id: uuid.UUID, actor: Actor) -> list[tuple[uuid.UUID, uuid.UUID]]:
+        """``(device_id, child_id)`` of every binding of the family's active devices (account deletion, T-046).
+
+        ``system`` only; any other role raises ``NotFound``.
+        """
+        ...
+
+    async def record_versions(self, device_id: uuid.UUID, versions: Mapping[uuid.UUID, int]) -> None:
+        """Store each child's reported policy version on its binding; ids that are not bound are ignored."""
+        ...
+
+    async def devices_of(self, child_id: uuid.UUID, actor: Actor) -> tuple[uuid.UUID, ...]:
+        """The **active** devices the child is bound to, ordered by id (T-046: who must purge).
+
+        A parent sees only their own devices (empty for another family's child); ``system`` sees all;
+        any other role raises ``NotFound``.
+        """
+        ...
+
+
+@dataclass(frozen=True)
+class RemovalRecord:
+    """One ``device_removal`` row: a child the PC must still erase (T-084 §3.10).
+
+    Owner: SV-Server · Task: T-094
+    """
+
+    device_id: uuid.UUID
+    child_id: uuid.UUID
+    created_at: datetime
+    last_cmd_id: uuid.UUID | None
+    last_issued_at: datetime | None
+    rejected_at: datetime | None
+    done_at: datetime | None
+
+
+class RemovalRepo(Protocol):
+    """``device_removal``: drives the signed ``deprovision`` until the PC reports ``done`` (T-094).
+
+    Written only by the server itself (unbind, ack, heartbeat): no actor, the callers already checked
+    who may touch the device.
+    """
+
+    async def upsert(self, device_id: uuid.UUID, child_id: uuid.UUID, now: datetime) -> None:
+        """Open (or re-open) the removal of the pair: ``created_at = now``, every other column cleared."""
+        ...
+
+    async def delete_pending(self, device_id: uuid.UUID, child_id: uuid.UUID) -> bool:
+        """A new bind of the pair cancels its open removal (for ``POST /devices/{did}/profiles``)."""
+        ...
+
+    async def open_for_device(self, device_id: uuid.UUID) -> list[RemovalRecord]:
+        """The removals of the device with ``done_at IS NULL``, oldest first."""
+        ...
+
+    async def mint(
+        self,
+        device_id: uuid.UUID,
+        child_id: uuid.UUID,
+        old_cmd_id: uuid.UUID | None,
+        new_cmd_id: uuid.UUID,
+        now: datetime,
+    ) -> bool:
+        """Record a new command for an open removal if its last one is still ``old_cmd_id`` (no race).
+
+        Sets ``last_cmd_id``, ``last_issued_at = now`` and clears ``rejected_at``. True if it won.
+        """
+        ...
+
+    async def close(
+        self, device_id: uuid.UUID, cmd_id: uuid.UUID, result: str, code: str, now: datetime
+    ) -> RemovalRecord | None:
+        """Apply the agent's answer to the open removal whose last command is ``cmd_id`` on ``device_id``.
+
+        ``done`` sets ``done_at``. ``rejected`` clears the command (a refused one is never re-sent); with
+        a code other than ``expired`` it also sets ``rejected_at``, so the next one waits (D3). None when
+        no row matched.
+        """
+        ...
+
+    async def clear_wait(self, device_id: uuid.UUID) -> None:
+        """The agent changed version: stop waiting after its refusals (D3)."""
+        ...
+
+    async def open_count(self, device_id: uuid.UUID) -> int: ...
+
+
+@dataclass(frozen=True)
+class PurgeRecord:
+    """One ``history_purge`` row: a PC that must still clear a child's queued data (T-046).
+
+    Owner: SV-Server · Task: T-046
+    """
+
+    device_id: uuid.UUID
+    child_id: uuid.UUID
+    requested_at: datetime
+    last_cmd_id: uuid.UUID | None
+    last_issued_at: datetime | None
+    rejected_at: datetime | None
+
+
+class PurgeRepo(Protocol):
+    """``history_purge``: drives the signed ``purge`` and closes the ingest gate until ``done`` (T-046).
+
+    The mirror of ``RemovalRepo``, written only by the server itself (the parent's clear-history route
+    after its ownership check, heartbeat, ack, unbind): no actor. ``done`` deletes the row.
+    """
+
+    async def upsert(self, device_id: uuid.UUID, child_id: uuid.UUID, now: datetime) -> None:
+        """Open (or re-open) the purge of the pair: ``requested_at = now``, every other column cleared."""
+        ...
+
+    async def open_for_device(self, device_id: uuid.UUID) -> list[PurgeRecord]:
+        """The device's purges, oldest request first."""
+        ...
+
+    async def open_children(self, device_id: uuid.UUID) -> set[uuid.UUID]:
+        """The children whose uploads from this device are refused now (the ingest gate)."""
+        ...
+
+    async def mint(
+        self,
+        device_id: uuid.UUID,
+        child_id: uuid.UUID,
+        old_cmd_id: uuid.UUID | None,
+        new_cmd_id: uuid.UUID,
+        now: datetime,
+    ) -> bool:
+        """As ``RemovalRepo.mint``: record a new command if the last one is still ``old_cmd_id``."""
+        ...
+
+    async def close(
+        self, device_id: uuid.UUID, cmd_id: uuid.UUID, result: str, code: str, now: datetime
+    ) -> PurgeRecord | None:
+        """Apply the answer to the purge whose last command is ``cmd_id`` on ``device_id``.
+
+        ``done`` deletes the row (the gate opens). ``rejected`` clears the command; a code other than
+        ``expired`` also sets ``rejected_at`` (the next try waits). None when no row matched.
+        """
+        ...
+
+    async def clear_wait(self, device_id: uuid.UUID) -> None:
+        """The agent changed version: stop waiting after its refusals."""
+        ...
+
+    async def delete(self, device_id: uuid.UUID, child_id: uuid.UUID) -> bool:
+        """Drop the pair's purge (an unbinding: the ``deprovision`` erases more). True if a row went."""
+        ...
+
+
+class HistoryRepo(Protocol):
+    """A child's history: ``usage_event``, ``daily_rollup``, ``child_request`` (T-046)."""
+
+    async def start_clear(self, child_id: uuid.UUID, now: datetime, actor: Actor) -> bool:
+        """Mark the child "clearing" and delete its rollups and requests if ``actor`` is its parent.
+
+        False (nothing changed) otherwise. Ownership is checked in the transaction first (anti-IDOR,
+        04 §5.5); any other role is ``NotFound``. The events follow in batches (``delete_cleared_events``).
+        The child's profile, policies, bindings, commands and pairing codes stay.
+        """
+        ...
+
+    async def delete_cleared_events(self, limit: int, actor: Actor, child_id: uuid.UUID | None = None) -> int:
+        """``system`` only: delete up to ``limit`` events of children marked "clearing" (only ``child_id``'s
+        if given); a batch that finds fewer clears the mark, so the child's uploads are accepted again."""
+        ...
+
+    async def clearing_among(self, child_ids: set[uuid.UUID], actor: Actor) -> set[uuid.UUID]:
+        """``system`` only: which of ``child_ids`` still have events being deleted (ingest gate, rollup)."""
+        ...
+
+
+class RetentionRepo(Protocol):
+    """Batch deletes of the hourly retention job (T-046 §3.4). ``system`` only, else ``NotFound``.
+
+    Each method deletes at most ``limit`` rows in one statement and returns how many it deleted, so the
+    job holds SQLite's write lock a few milliseconds per batch.
+    """
+
+    async def delete_events_before(self, ts: datetime, limit: int, actor: Actor) -> int: ...
+
+    async def delete_rollups_before(self, day: date, limit: int, actor: Actor) -> int: ...
+
+    async def delete_requests_before(self, ts: datetime, limit: int, actor: Actor) -> int:
+        """``child_request`` rows created before ``ts``, in any status (D4)."""
+        ...
+
+    async def delete_replaced_policies(self, before: datetime, limit: int, actor: Actor) -> int:
+        """Versions replaced by a later version of the same child issued before ``before``; never the latest."""
+        ...
+
+    async def delete_commands_before(self, ts: datetime, limit: int, actor: Actor) -> int: ...
+
+    async def delete_done_removals(self, limit: int, actor: Actor) -> int: ...
+
+    async def delete_expired_sessions(self, now: datetime, limit: int, actor: Actor) -> int: ...
+
+    async def delete_expired_codes(self, before: datetime, limit: int, actor: Actor) -> int:
+        """Pairing codes whose ``expires_at`` is before ``before`` (used or not)."""
+        ...
+
+
 class EnrollCodeRepo(Protocol):
     """Rows are found only by ``SHA256(code)``: knowing the code is the authorization."""
 
@@ -393,6 +833,13 @@ class EnrollCodeRepo(Protocol):
 
     async def mark_used(self, code_hash: str, used_at: datetime) -> bool:
         """Atomic ``UPDATE … WHERE used_at IS NULL``: True for exactly one caller (single use)."""
+        ...
+
+    async def delete_unused_of_parent(self, parent_id: uuid.UUID, actor: Actor) -> int:
+        """The family's pairing codes not used yet (account deletion, T-046): nobody can pair a PC any more.
+
+        ``system`` only; any other role raises ``NotFound``.
+        """
         ...
 
 
@@ -467,6 +914,244 @@ class PolicyRepo(Protocol):
         ...
 
 
+@dataclass(frozen=True)
+class EventRow:
+    """One usage event ready to store: the 7 fields of F3 + ``eid`` (PRIVACY.md §1).
+
+    ``device_id`` is the authenticated device's, never the body's (T-040 Q2).
+
+    Owner: SV-Server · Task: T-040
+    """
+
+    eid: uuid.UUID
+    ts: datetime  # timezone-aware
+    device_id: uuid.UUID
+    child_id: uuid.UUID
+    type: str
+    subject: str  # app name or eTLD+1 (NT2)
+    duration_sec: int
+    policy_id: uuid.UUID
+
+
+class EventRepo(Protocol):
+    """Usage events (``usage_event``), written only for the child of a ``child-view`` actor (04 §5.5)."""
+
+    async def add_new(self, rows: Sequence[EventRow], actor: Actor) -> set[uuid.UUID]:
+        """Insert the rows whose ``eid`` is new; return those ``eid``s (the rest already existed).
+
+        Only a ``child-view`` actor, and every row must belong to ``actor.child_id``: otherwise
+        ``NotFound`` and nothing is written (anti-IDOR). Atomic per row, so two concurrent calls
+        never both report the same ``eid`` as new.
+        """
+        ...
+
+    async def existing(self, eids: Sequence[uuid.UUID]) -> set[uuid.UUID]:
+        """The ``eid``s among ``eids`` already stored (a read; used to tell a pure resend from new rows)."""
+        ...
+
+
+class EventQuota(Protocol):
+    """Accepted usage events per device per server day (``infra.event_quota.DailyEventQuota``, T-040)."""
+
+    def reserve(self, device_id: uuid.UUID, day: date, count: int) -> bool:
+        """Atomically count ``count`` events if they fit; False (nothing counted) if they would not."""
+        ...
+
+    def release(self, device_id: uuid.UUID, day: date, count: int) -> None:
+        """Give back reserved events that were not stored."""
+        ...
+
+
+ChainBreak = Literal["hash_mismatch", "link_broken", "bad_genesis"]
+
+
+@dataclass(frozen=True)
+class ChainReport:
+    """Result of walking the audit hash chain (``AuditRepo.verify_chain``, F4.4).
+
+    ``rows``, ``first_seq``, ``last_seq`` and ``last_hash`` describe the intact prefix of the chain
+    (all of it when ``ok``; ``None`` when that prefix is empty). ``last_hash`` is what the operator
+    records as an anchor. When the chain is broken, ``broken_seq`` is the first row that fails and
+    ``reason`` says why: ``bad_genesis`` (the first row does not link to 32 zero bytes: rows were cut
+    from the start), ``link_broken`` (its ``prev_hash`` is not the hash of the row before it: a row
+    was deleted, or the row before was rewritten with a recomputed hash), ``hash_mismatch`` (its
+    content no longer hashes to its ``hash``: the row was edited). Holds no row content.
+
+    Owner: SV-Server · Task: T-047
+    """
+
+    ok: bool
+    rows: int
+    first_seq: int | None
+    last_seq: int | None
+    last_hash: bytes | None
+    broken_seq: int | None
+    reason: ChainBreak | None
+
+
+@dataclass(frozen=True)
+class AuditRow:
+    """One stored audit row without its hashes (what a page may show, T-047)."""
+
+    seq: int
+    ts: datetime  # timezone-aware, UTC
+    actor_id: uuid.UUID | None
+    actor_role: str
+    ip: str | None
+    action: str
+    target: str
+    old_value: dict[str, Any] | None
+    new_value: dict[str, Any] | None
+
+
+@dataclass(frozen=True)
+class AuditPage:
+    """A page of a child's audit rows, newest first.
+
+    ``has_more``: older rows exist (the next page starts below the last ``seq`` shown).
+    ``chain_intact``: every shown row hashes to its ``hash`` and links to its two neighbours in the
+    whole chain (family-wide check of the neighbours' hashes only, never their content).
+    """
+
+    rows: tuple[AuditRow, ...]
+    has_more: bool
+    chain_intact: bool
+
+
+class RollupRepo(Protocol):
+    """Reads ``usage_event`` and rewrites ``daily_rollup`` (T-041). ``system`` only, else ``NotFound``."""
+
+    async def children_with_events(self, since: datetime, actor: Actor) -> list[uuid.UUID]:
+        """Children with at least one event at ``since`` or later (index ``ix_usage_event_ts``)."""
+        ...
+
+    async def policy_tz(self, child_id: uuid.UUID, actor: Actor) -> str | None:
+        """``tz`` of the child's latest policy body, or ``None`` when there is no policy."""
+        ...
+
+    async def events(self, child_id: uuid.UUID, start: datetime, end: datetime, actor: Actor) -> list[RollupEvent]:
+        """The child's events with ``start <= ts < end``."""
+        ...
+
+    async def replace(
+        self,
+        child_id: uuid.UUID,
+        first: date,
+        last: date,
+        totals: Mapping[tuple[date, str, str], tuple[int, int]],
+        actor: Actor,
+    ) -> None:
+        """Delete the child's rows of ``first..last`` and insert ``totals`` (``(sec, count)``) in their place."""
+        ...
+
+
+class ReportRepo(Protocol):
+    """Read side of the dashboard report. Every method is ``NotFound`` unless ``actor`` owns ``child_id``."""
+
+    async def totals(
+        self, child_id: uuid.UUID, first: date, last: date, types: frozenset[str], actor: Actor
+    ) -> list[UsageTotal]: ...
+
+    async def pending_requests(self, child_id: uuid.UUID, limit: int, actor: Actor) -> list[RequestRecord]:
+        """``status = 'pending'``, oldest first."""
+        ...
+
+    async def devices(self, child_id: uuid.UUID, actor: Actor) -> list[DeviceRow]:
+        """The child's ``active`` devices, in a stable order."""
+        ...
+
+    async def profile(self, child_id: uuid.UUID, actor: Actor) -> ChildProfile: ...
+
+
+class CommandRepo(Protocol):
+    """Urgent commands. Every read is bound to a device the caller already authenticated or owns."""
+
+    async def add(self, device: DeviceRecord, command: NewCommand) -> None:
+        """Store a ``pending`` command. Takes a ``DeviceRecord``, which only ``devices.get_owned`` hands
+        a parent (anti-IDOR by type, as ``PolicyRepo.add``)."""
+        ...
+
+    async def pending_for_device(self, device_id: uuid.UUID, now: datetime, limit: int) -> list[CommandRecord]:
+        """``pending`` commands of the device with ``not_after > now``, oldest first, at most ``limit``."""
+        ...
+
+    async def ack(self, cmd_id: uuid.UUID, device_id: uuid.UUID, result: str, code: str, now: datetime) -> bool:
+        """One conditional ``UPDATE … WHERE id AND device_id AND status <> 'acked'``: the first answer wins.
+        An expired but not yet acked row is acked too (the truth wins over the lazy expiry).
+        True if this call changed a row; the caller must not reveal that to the agent (D4)."""
+        ...
+
+    async def get_owned(self, cmd_id: uuid.UUID, device: DeviceRecord) -> CommandRecord:
+        """The command if it belongs to ``device`` (already checked as owned); ``NotFound`` otherwise."""
+        ...
+
+
+class RequestRepo(Protocol):
+    """Child requests (NT3, T-048). A parent reaches a request only through its own child."""
+
+    async def add(self, device: DeviceRecord, request: NewRequest) -> tuple[bool, StoredRequest]:
+        """Insert for the authenticated ``device``: ``(True, row)``. If the ``eid`` exists: ``(False, stored row)``,
+        whatever device sent it; the caller compares device and payload (409, never the stored state).
+        ``RequestPending`` if the child already has a pending ``more_time``."""
+        ...
+
+    async def count_pending(self, child_id: uuid.UUID, kind: str) -> int: ...
+
+    async def pending_more_time(self, child_id: uuid.UUID) -> StoredRequest | None:
+        """The child's one pending ``more_time`` (the partial unique index allows no second), if any."""
+        ...
+
+    async def get_owned(self, child_id: uuid.UUID, request_id: uuid.UUID, actor: Actor) -> StoredRequest:
+        """The request if it is ``child_id``'s and ``actor`` is that child's parent; ``NotFound`` otherwise."""
+        ...
+
+    async def decide(
+        self, request_id: uuid.UUID, status: str, code: str, cmd_id: uuid.UUID | None, now: datetime
+    ) -> bool:
+        """One conditional ``UPDATE … WHERE status = 'pending'``: True if this call decided it (one winner)."""
+        ...
+
+    async def due_for_expiry(
+        self, actor: Actor, more_time_before: datetime, wrong_block_before: datetime, limit: int
+    ) -> list[StoredRequest]:
+        """Pending requests created at or before the cut-off of their kind (the same instant ``DecideRequest``
+        treats as expired), oldest first. ``system`` only."""
+        ...
+
+    async def undelivered_approvals(self, actor: Actor, before: datetime, limit: int) -> list[StoredRequest]:
+        """Approved requests whose command is still unacked with ``not_after < before``, no notice yet, and
+        an active PC: an ``add_minutes`` that never reached it (spec T-048 §2.3). ``system`` only."""
+        ...
+
+    async def mark_notice(self, request_id: uuid.UUID, cmd_id: uuid.UUID) -> bool:
+        """Set ``notice_cmd_id`` if it is still NULL; True if this call set it."""
+        ...
+
+
+class CommandPusher(Protocol):
+    """Hands a signed command to the WebSocket of a connected device (``infra.ws_hub``, T-044).
+
+    ``push`` only queues the frame: it never waits on the network, so a slow or dead agent cannot
+    hold up the parent's request. ``False`` means "not delivered now" (no connection, full queue):
+    the command stays ``pending`` and the next heartbeat carries it.
+    """
+
+    def push(self, device_id: uuid.UUID, envelope: SignedEnvelope) -> bool: ...
+
+
+@dataclass(frozen=True)
+class PruneResult:
+    """What ``AuditRepo.prune_before`` deleted: how many rows, and the ``seq``/``hash`` of the last one (T-046 D3)."""
+
+    rows: int
+    last_seq: int | None
+    last_hash: bytes | None
+
+
+RETENTION_PRUNED = "audit.retention_pruned"  # the chained anchor row the 1-year retention leaves (T-046 D3)
+RETENTION_TARGET = "system:audit"  # the anchor row's target: latest_prune reads it by index
+
+
 class AuditRepo(Protocol):
     async def append(
         self,
@@ -482,6 +1167,47 @@ class AuditRepo(Protocol):
 
     async def exists_since(self, action: str, target: str, since: datetime) -> bool:
         """True if a row with this ``action`` and ``target`` was written at ``since`` or later (T-012)."""
+        ...
+
+    async def verify_chain(self, batch: int = 1000) -> ChainReport:
+        """Walk the whole chain in ``seq`` order, ``batch`` rows at a time, and report the first break (T-047).
+
+        After the 1-year retention (T-046 D3) the first row is no longer the genesis row: it must then link
+        to the ``through_hash`` of the newest ``audit.retention_pruned`` row, otherwise ``bad_genesis``.
+        """
+        ...
+
+    async def prune_before(self, ts: datetime, limit: int) -> PruneResult:
+        """Delete the oldest rows (``seq`` order) written before ``ts``, at most ``limit``, a prefix only (T-046).
+
+        The caller appends the ``audit.retention_pruned`` anchor in the same transaction. The database
+        trigger refuses any row younger than 364 days, whatever the caller asks.
+        """
+        ...
+
+    async def latest_prune(self) -> tuple[int, bytes] | None:
+        """``(through_seq, through_hash)`` of the newest ``audit.retention_pruned`` row, or ``None``."""
+        ...
+
+    async def hash_of(self, seq: int) -> bytes | None:
+        """The ``hash`` stored for row ``seq``, or ``None`` if there is none (anchor check, T-047 D8)."""
+        ...
+
+    async def missing_triggers(self) -> tuple[str, ...]:
+        """Names of the append-only triggers (T-047 D1) no longer installed; ``()`` when all are there."""
+        ...
+
+    async def page_for_child(
+        self, actor: Actor, child_id: uuid.UUID, before_seq: int | None = None, limit: int = 50
+    ) -> AuditPage:
+        """The rows about ``child_id``, newest first, ``seq < before_seq``: ``child:<id>`` and ``device:<d>``.
+
+        For the parent, ``<d>`` is every PC of the family, removed or shared ones included; for the
+        ``child-view``, only the PCs bound to that child now (review #138 B3).
+
+        ``limit`` is 1–100. Only the child's own parent, or the ``child-view`` of that child, may read
+        it: anyone else gets ``NotFound`` (04 §5.5). No admin branch (T-085 §3.10 item 2).
+        """
         ...
 
 
@@ -529,9 +1255,19 @@ class UnitOfWork(Protocol):
     parents: ParentRepo
     sessions: SessionRepo
     devices: DeviceRepo
+    profiles: ProfileRepo
+    removals: RemovalRepo
+    purges: PurgeRepo
+    history: HistoryRepo
+    retention: RetentionRepo
     enroll_codes: EnrollCodeRepo
     refresh_tokens: RefreshTokenRepo
     policies: PolicyRepo
+    commands: CommandRepo
+    requests: RequestRepo
+    events: EventRepo
+    rollups: RollupRepo
+    reports: ReportRepo
     audit: AuditRepo
 
     async def __aenter__(self) -> Self: ...

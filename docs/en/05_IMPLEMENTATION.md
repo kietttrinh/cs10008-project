@@ -1,4 +1,4 @@
-<!-- source: docs/05_IMPLEMENTATION.md sha256: c7eaf5d91139321be1592d530f1725d7b2c3ca6c74c67e9b90f0d036ae45f96d — update this file whenever the source changes -->
+<!-- source: docs/05_IMPLEMENTATION.md sha256: 79a94a283f2e340091b4fcf734234c6ec41197dc323952bbcc5c7c8de8d39822 — update this file whenever the source changes -->
 # 05 — Detailed implementation guide
 
 > From a blank machine to the demo. Each step has concrete commands, skeleton code and a "Definition of Done". The core has been moved into `packages/` and `apps/` and **its tests already pass** (the originals are still kept in [`reference/`](../../reference/)) (pytest, Linux) for the core: domain (schedule, time counting, clock-tamper protection), DnsGuard (UDP+TCP, pipeline, SafeSearch, cache) and server (idempotent ingest, anti-IDOR, command signing, WebSocket). The parts that call Windows APIs (service, WMI, DPAPI, firewall, tray) are skeletons that **must be tried out on Windows** during implementation.
@@ -100,6 +100,7 @@ ogk.lan, 192.168.1.10 {
   request_body { max_size 256KB }
   reverse_proxy 127.0.0.1:8000 {
     header_up X-Real-IP {remote_host}
+    stream_close_delay 5m   # a `caddy reload` keeps WebSockets for up to 5 more minutes instead of closing them all at once (T-044)
   }
   import security_headers   # see 04_SECURITY_CIA §5.7
 }
@@ -204,7 +205,7 @@ app.add_middleware(RateLimitMiddleware)
 app.add_middleware(CSRFMiddleware, exempt_prefixes=("/api/v1/heartbeat", "/api/v1/events", "/ws"))
 ```
 
-Run: `uv run uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1 --ws-ping-interval 25 --ws-ping-timeout 20`
+Run: `uv run uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1 --workers 1 --ws-ping-interval 120 --ws-ping-timeout 20 --ws-max-size 16384`
 
 `--proxy-headers` (on by default in Uvicorn) already replaces the client address with the value from `X-Forwarded-For` before the app reads it, so `--forwarded-allow-ips` must list **exactly the addresses** in `OGK_TRUSTED_PROXIES` (default `127.0.0.1`, i.e. Caddy). With `'*'`, a client could choose the IP used for rate limiting and audit.
 
@@ -273,7 +274,7 @@ async def append(self, actor, ip, action, target, old, new):
     self.s.add(AuditRow(**row, prev_hash=prev, hash=h))
 ```
 
-`verify_chain()` walks from the start and recomputes — used in tests and by the operator's CLI command `ogk_admin verify-audit` (T-085, T-047).
+`verify_chain()` walks from the start in `seq` order, 1 000 rows at a time, and recomputes with the same `row_content()` / `row_hash()`; it names the first broken row and why: `bad_genesis` (rows cut from the start), `link_broken` (a row deleted, or the row before it rewritten with a recomputed hash), `hash_mismatch` (the row edited). It is used in tests and by the operator's CLI command `ogk_admin verify-audit` (T-085, T-047), which prints only counts, `seq` numbers and the last hash (exit 0 intact, 1 broken). `--anchor SEQ:HASH` also checks a `seq:hash` printed by an earlier run, which catches a rewritten or cut-off tail. Deployment: run it from cron and send the printed line to a host or immutable store the organization owns, never only on the server (the same idea as a SQL Server Ledger digest).
 
 ### 3.5 90-day retention
 
@@ -297,7 +298,7 @@ class RetentionWorker:
 
 - 1 Uvicorn worker → an in-RAM `dict[device_id, WebSocket]` is enough (≤ a few hundred devices).
 - For several workers / several servers: replace `InMemoryHub` with `RedisHub` (pub/sub) — same `CommandHub` interface.
-- WS authentication: the agent sends the access token in the `Authorization` header during the handshake (the `websockets` library supports `additional_headers`); the server checks it **before** `accept()`; if the token expires while connected → the server sends close code `4401`, the agent refreshes and reconnects.
+- WS authentication (T-044): the agent sends the access token in the `Authorization` header during the handshake (the `websockets` library supports `additional_headers`); the server checks it **before** `accept()` (a refusal is HTTP 403, nothing is registered). Authenticated at the handshake only: the socket is **not** closed when the token expires, because the agent reuses its stored token and rotates it only after an HTTP 401, so closing at expiry would leave the PC without a channel for 10–20 s every 15 minutes (breaking the G3 p99) and cost 96 extra TLS handshakes a day. Instead: revoking a device closes it at once with `4403` (hooked to the revoking commit, next to the device-cache eviction); a new connection of the same device replaces the old one, which is closed with `4000`; data from the agent closes with `1008`. The operator CLI runs in its own process and has no hub, so a background task (`workers/socket_sweeper.py`) re-reads `device.status` of the connected devices every 30 s (bypassing the cache) and closes revoked ones with `4403`; it also covers the gap between the handshake check and the hub registration.
 
 ### 3.7 Dashboard (HTMX)
 
@@ -687,7 +688,7 @@ User=ogk
 WorkingDirectory=/opt/ogk
 EnvironmentFile=/etc/ogk/env          # OGK_TOKEN_KEY_FILE/_KID, OGK_POLICY_KEY_FILE/_KID, OGK_DATA_KEY_FILE, OGK_LOOKUP_KEY_FILE, OGK_DATABASE_URL, OGK_TRUSTED_PROXIES (chmod 600)
 # --forwarded-allow-ips must equal OGK_TRUSTED_PROXIES (see §3.1)
-ExecStart=/opt/ogk/.venv/bin/uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1 --ws-ping-interval 25 --ws-ping-timeout 20
+ExecStart=/opt/ogk/.venv/bin/uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips 127.0.0.1 --workers 1 --ws-ping-interval 120 --ws-ping-timeout 20 --ws-max-size 16384
 Restart=always
 NoNewPrivileges=true
 ProtectSystem=strict
