@@ -69,6 +69,7 @@ class ClearChildHistory:
         """``NotFound`` (404) for a child that is not the parent's; nothing is deleted then."""
         async with self._uow as uow:
             await uow.children.get_owned(child_id, actor)
+            await uow.children.lock(child_id, actor)  # a concurrent rollup write waits, then sees the audit row
             devices = await uow.profiles.devices_of(child_id)
             for device_id in devices:  # before the delete: an upload holding the lock commits first (PostgreSQL)
                 await uow.devices.lock_active(device_id)

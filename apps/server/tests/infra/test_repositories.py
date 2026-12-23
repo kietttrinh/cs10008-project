@@ -421,6 +421,26 @@ def test_f4_1_device_lock_is_for_update_on_postgresql() -> None:
     assert "FOR UPDATE" in str(_lock_device_stmt(uuid.uuid4()).compile(dialect=postgresql.dialect()))
 
 
+async def test_f3_4_lock_child_for_history(db: Database, seed: Seed) -> None:
+    """Security review M1 (T-046): the clear and the rollup write serialise on the child row (PostgreSQL)."""
+    family, other = await seed(), await seed()
+    async with db.sessions() as session, session.begin():
+        repo = SqlChildRepo(session)
+        assert await repo.lock(family.child_id, Actor.parent(family.parent_id)) is True
+        assert await repo.lock(family.child_id, Actor.parent(other.parent_id)) is False
+        assert await repo.lock(family.child_id, Actor.system()) is True
+        assert await repo.lock(uuid.uuid4(), Actor.system()) is False
+        with pytest.raises(NotFound):
+            await repo.lock(family.child_id, Actor.child_view(family.child_id))
+
+
+def test_f3_4_child_lock_is_for_update_on_postgresql() -> None:
+    from ogk_server.infra.repositories import _lock_child_stmt
+    from sqlalchemy.dialects import postgresql
+
+    assert "FOR UPDATE" in str(_lock_child_stmt(uuid.uuid4()).compile(dialect=postgresql.dialect()))
+
+
 async def test_f4_1_is_idle_rechecks_one_device(db: Database, seed: Seed) -> None:
     """After the lock the sweep asks again: a heartbeat or a binding since the first read keeps the PC."""
     family = await seed()

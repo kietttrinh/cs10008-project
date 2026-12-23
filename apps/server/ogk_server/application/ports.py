@@ -292,6 +292,14 @@ class ChildRepo(Protocol):
         """The child if ``actor`` may see it; ``NotFound`` otherwise. There is no ``get`` without an actor."""
         ...
 
+    async def lock(self, child_id: uuid.UUID, actor: Actor) -> bool:
+        """``SELECT … FOR UPDATE`` on the child row (parent: own child; ``system``). False if absent or not owned.
+
+        "Delete all my child's data" and the rollup write take it first, so on PostgreSQL the rollup's
+        "was the history deleted?" check sees a deletion that committed meanwhile (T-046).
+        """
+        ...
+
     async def names_of(self, child_id: uuid.UUID, actor: Actor) -> ChildNames:
         """The child's and its owner's encrypted names if ``actor`` may see the child; ``NotFound`` otherwise."""
         ...

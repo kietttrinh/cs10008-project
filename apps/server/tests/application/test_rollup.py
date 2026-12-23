@@ -16,10 +16,12 @@ from ogk_server.application.history import ClearChildHistory
 from ogk_server.application.policy_edit import DEFAULT_TZ
 from ogk_server.application.ports import Actor
 from ogk_server.application.rollup import RollupReport, RollUpUsage
+from ogk_server.infra.audit import SqlAuditRepo
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import DailyRollup, UsageEvent
-from ogk_server.infra.repositories import SqlRollupRepo
+from ogk_server.infra.repositories import SqlChildRepo, SqlRollupRepo
+from ogk_server.infra.retention_repos import SqlHistoryRepo
 from ogk_server.infra.uow import SqlUnitOfWork
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -366,3 +368,31 @@ async def test_f3_4_stale_rollup_round_writes_nothing_after_delete(
     now_clock.advance(timedelta(minutes=5))
     await RollUpUsage(SqlUnitOfWork(db.sessions, now_clock), now_clock)(2)
     assert await _rows(db, family.child_id) == {}
+
+
+def _spy(monkeypatch: pytest.MonkeyPatch, calls: list[str], cls: type, name: str) -> None:
+    original = getattr(cls, name)
+
+    async def spy(self: object, *args: object, **kwargs: object) -> object:
+        calls.append(name)
+        return await original(self, *args, **kwargs)
+
+    monkeypatch.setattr(cls, name, spy)
+
+
+async def test_f3_4_clear_and_rollup_lock_the_child_first(
+    db: Database, seed: Seed, roll_up: RollUpUsage, now_clock: FixedClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Security review M1: on PostgreSQL (READ COMMITTED) the rollup's check only sees a committed clear
+    if both transactions take the child row first; SQLite already serialises writers."""
+    family = await seed()
+    await _event(db, family, NOW - timedelta(hours=1))
+    calls: list[str] = []
+    _spy(monkeypatch, calls, SqlChildRepo, "lock")
+    _spy(monkeypatch, calls, SqlAuditRepo, "exists_since")
+    _spy(monkeypatch, calls, SqlHistoryRepo, "clear")
+    await roll_up(2)
+    assert calls == ["lock", "exists_since"]
+    calls.clear()
+    await _clear(db, now_clock)(Actor.parent(family.parent_id), family.child_id, None)
+    assert calls == ["lock", "clear"]

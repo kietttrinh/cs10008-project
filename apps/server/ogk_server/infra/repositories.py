@@ -82,6 +82,14 @@ class SqlChildRepo:
             raise NotFound  # 404, not 403: does not reveal that child_id exists
         return ChildRecord(id=row.id, parent_id=row.parent_id)
 
+    async def lock(self, child_id: uuid.UUID, actor: Actor) -> bool:
+        stmt = _lock_child_stmt(child_id)
+        if actor.role == "parent":
+            stmt = stmt.where(Child.parent_id == actor.id)
+        elif actor.role != "system":
+            raise NotFound
+        return (await self._s.scalar(stmt)) is not None
+
     async def names_of(self, child_id: uuid.UUID, actor: Actor) -> ChildNames:
         """Child and owner names (encrypted), for the audit page; one join, scoped like ``get_owned``."""
         stmt = (
@@ -254,6 +262,11 @@ def _idle_stmt(cutoff: datetime) -> Select[tuple[uuid.UUID]]:
         .outerjoin(latest, latest.c.device_id == Device.id)
         .where(Device.status == "active", ~bound, func.coalesce(Device.last_seen, latest.c.at) <= cutoff)
     )
+
+
+def _lock_child_stmt(child_id: uuid.UUID) -> Select[tuple[uuid.UUID]]:
+    """``SELECT … FOR UPDATE`` on PostgreSQL; SQLite drops the clause (its write transaction is exclusive)."""
+    return select(Child.id).where(Child.id == child_id).with_for_update()
 
 
 def _lock_device_stmt(device_id: uuid.UUID) -> Select[tuple[uuid.UUID]]:
