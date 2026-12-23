@@ -79,6 +79,10 @@ def _request(dev: Device, eid: uuid.UUID | None = None) -> ChildRequest:
     )
 
 
+def _report(dev: Device) -> ChildRequest:
+    return ChildRequest(eid=uuid.uuid4(), child_id=_child(dev), device_id=dev.id, kind="wrong_block", subject="a.test")
+
+
 # --- UTCDateTime ----------------------------------------------------------------------------
 
 
@@ -189,7 +193,7 @@ def _fill_child(s: Session, parent: Parent, tag: str) -> Child:
             Command(device_id=dev.id, child_id=child.id, kind="lock", not_after=now + timedelta(minutes=5)),
             RefreshToken(token_hash=(f"{tag}{n}" + "t" * 64)[:64], device_id=dev.id, family_id=uuid.uuid4(),
                          expires_at=now + timedelta(days=30)),
-            _request(dev),
+            _request(dev) if n == 0 else _report(dev),  # one pending `more_time` per child (T-048 D4)
         ])  # fmt: skip
     s.flush()
     return child

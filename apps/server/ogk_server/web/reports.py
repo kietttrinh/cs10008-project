@@ -26,9 +26,11 @@ from ogk_server.application.ports import (
     UnitOfWork,
 )
 from ogk_server.application.reports import CATEGORIES, UNCATEGORIZED, CategoryIndex, local_day, top_n
+from ogk_server.application.requests import MAX_PENDING_REPORTS
 from ogk_server.web.viewmodels import ChildTodayVM, DeviceVM, RequestVM, UsageItem, WeekVM
 
-MAX_PENDING = 20
+# Every request that can be pending at once: the report cap plus the one `more_time` (spec T-048 D4).
+MAX_PENDING = MAX_PENDING_REPORTS + 1
 WEEK_DAYS = 7
 ONLINE_WINDOW = timedelta(minutes=3)  # three missed heartbeats at 60 s (spec T-041 D5); T-044 may replace it
 APP, WEB = "app_stop", "domain_query"
@@ -109,6 +111,22 @@ class GetChildToday:
             has_app_data=bool(apps),
             has_web_data=bool(webs),
         )
+
+
+class ListPendingRequests:
+    """The pending child requests of one child, oldest first, at most 20 (NT3, spec T-048 §2.2).
+
+    The dashboard asks for it every few seconds (D7), so it reads one indexed query and nothing else.
+    """
+
+    def __init__(self, uow: UnitOfWork) -> None:
+        self._uow = uow
+
+    async def __call__(self, actor: Actor, child_id: uuid.UUID) -> list[RequestVM]:
+        """``NotFound`` when ``actor`` does not own ``child_id`` (or there is no such child)."""
+        async with self._uow as u:
+            requests = await u.reports.pending_requests(child_id, MAX_PENDING, actor)
+        return [_request_vm(r) for r in requests]
 
 
 class GetWeekReport:

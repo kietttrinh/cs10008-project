@@ -88,13 +88,19 @@ Khi phụ huynh đăng ký hoặc yêu cầu đặt lại mật khẩu (T-085), 
 | Trường | Mục đích | Thời hạn | Ai xem |
 |--------|---------|----------|--------|
 | `kind` (`more_time` / `wrong_block`) | NT3 — trẻ có tiếng nói | 90 ngày | Phụ huynh; trẻ |
-| `subject` (miền/ứng dụng bị chặn) | Phụ huynh biết trẻ khiếu nại cái gì | 90 ngày | Phụ huynh; trẻ |
+| `subject` (miền/ứng dụng bị chặn: **tên host đầy đủ hoặc chỉ tên file `.exe`, không bao giờ là URL, đường dẫn hay tiêu đề cửa sổ**) | Phụ huynh biết trẻ khiếu nại cái gì | 90 ngày | Phụ huynh; trẻ |
 | `minutes` | Số phút xin thêm | 90 ngày | Phụ huynh; trẻ |
 | `reason` (một trong `homework` / `unfinished` / `other`, chỉ với `more_time`) | Lý do xin thêm giờ — **trẻ chọn từ danh sách, không tự gõ chữ**, nên không thu văn bản tự do | 90 ngày | Phụ huynh; trẻ |
 | `device_id` | Biết gửi thêm giờ tới máy nào khi phụ huynh duyệt | 90 ngày | Không hiển thị |
 | `child_id` *(do service lấy từ liên kết của máy, tray không chọn được)* | Biết yêu cầu của trẻ nào; server kiểm tra trẻ đó thuộc máy gửi | 90 ngày | Phụ huynh |
 | `eid` *(metadata vận chuyển)* | UUIDv7 do agent sinh — chống tạo trùng yêu cầu khi gửi lại sau mất mạng; **chứa thời điểm tạo (mili giây) cùng các bit ngẫu nhiên để đảm bảo duy nhất, không chứa dữ liệu cá nhân** | Cùng yêu cầu | Không hiển thị |
-| `status`, `decided_at` | Phản hồi cho trẻ | 90 ngày | Phụ huynh; trẻ |
+| `status`, `decided_at` | Phản hồi cho trẻ: `pending`, `approved` hoặc `rejected` | 90 ngày | Phụ huynh; trẻ |
+| `decision_code` (`by_parent` / `expired`) *(T-048)* | Cho trẻ biết phụ huynh đã trả lời hay yêu cầu đã hết hạn (xin giờ hết hạn sau 30 phút không ai trả lời, báo chặn nhầm sau 24 giờ) | 90 ngày | Phụ huynh; trẻ |
+| `cmd_id`, `notice_cmd_id` *(T-048)* | Id của lệnh có chữ ký mang câu trả lời tới máy, và của thông báo "chưa áp dụng" duy nhất được gửi khi giờ thêm đã duyệt nhưng không tới được máy; **không chứa thông tin cá nhân** | Cùng yêu cầu (để trống khi lệnh bị xóa) | Không hiển thị |
+
+*Ghi chú thời hạn:* job xóa yêu cầu 90 ngày sau khi được trả lời dự kiến làm trong T-046, chưa code, nên tới lúc đó các dòng vẫn nằm trong bảng (hoặc bị xóa khi trẻ bị xóa).
+
+**Câu trả lời cho trẻ (T-048).** Khi phụ huynh duyệt thêm giờ, server gửi tới máy lệnh `add_minutes` có chữ ký, kèm `eid` của yêu cầu (`request_id`), để tray báo cho trẻ biết yêu cầu nào đã được cho. Mọi kết quả khác (từ chối, hết hạn, duyệt báo chặn nhầm, hoặc "đã duyệt nhưng chưa áp dụng" khi máy mất mạng suốt thời gian đó) là lệnh `request_decided` có chữ ký, chỉ chứa `eid` của yêu cầu, kết quả (`approved`/`rejected`) và một mã cố định (`by_parent`, `expired`, `not_delivered`). Lệnh sống 12 giờ và được lưu trong bảng `command` như các lệnh khác (cùng thời hạn lưu, mục 2). Khi phụ huynh quyết định, lệnh kèm tên hiển thị của phụ huynh đó (`command.actor_display_enc`, mục 2); lệnh báo hết hạn không kèm tên. Duyệt một báo chặn nhầm sẽ thêm luật "cho phép" miền hoặc ứng dụng đó vào chính sách của trẻ (một phiên bản ký mới, mục 2), y như phụ huynh tự thêm ở trang luật; các dòng luật trong nhật ký kiểm toán ghi lại việc này (mục 4).
 
 ## 4. Nhật ký kiểm toán (bảng `audit_log`)
 
@@ -116,6 +122,8 @@ Dòng `policy.quota_updated` và `policy.schedule_updated` do phụ huynh sửa 
 *(T-032)* Các dòng luật được ghi khi phụ huynh sửa luật theo nhóm, miền, ứng dụng hoặc SafeSearch, hoặc áp preset theo tuổi, và một lần khi tạo trẻ 6–11 tuổi kèm preset: `policy.category_blocked`, `policy.category_unblocked`, `policy.category_updated`, `policy.budget_updated`, `policy.domain_blocked`, `policy.domain_unblocked`, `policy.domain_rule_updated`, `policy.app_blocked`, `policy.app_unblocked`, `policy.app_rule_updated`, `policy.safesearch_updated` và `policy.preset_applied`. `old_value` và `new_value` chứa luật phụ huynh đã đặt (đuôi miền, tên file và hash của ứng dụng, nhóm, verdict, ngân sách theo phút) và số phiên bản mới: là luật của chính gia đình, **không bao giờ là trang trẻ đã xem hay ứng dụng trẻ đã chạy**. `policy.preset_applied` chỉ chứa số đếm (số miền và ứng dụng đã thêm, số dòng bị bỏ qua vì thuộc allowlist NT6), không liệt kê hàng trăm luật. Các dòng này được giữ 1 năm kể cả sau khi trẻ bị xóa, nên luật của một gia đình tồn tại lâu hơn các phiên bản policy cũ (xóa 90 ngày sau khi bị thay, mục 2); đó là cái giá của bằng chứng ai đã đổi gì (NT5). Mỗi dòng cũng chứa id tài khoản và IP của phụ huynh như ở trên. Trẻ xem được các dòng này nhưng không thấy IP. Phụ huynh đọc chúng qua API nhật ký (T-047); chưa có màn hình tray hay trang nhật ký nào hiển thị chúng (T-077).
 
 Dòng `command.issued` do phụ huynh bấm Khóa / Mở khóa / Thêm giờ tạo ra (T-044): chứa id tài khoản và IP của phụ huynh, loại lệnh, số phút (nếu có), id thiết bị và id lệnh; không có dữ liệu sử dụng và không có tên. Như mọi dòng nhật ký, được giữ 1 năm kể cả sau khi trẻ bị xóa (NT5). Trẻ xem được dòng này nhưng không thấy IP. Kết quả lệnh nằm ở bảng `command`, không phải nhật ký.
+
+*(T-048)* Dòng `request.approved` và `request.rejected` được ghi khi phụ huynh trả lời yêu cầu của trẻ: id tài khoản và IP của phụ huynh, loại yêu cầu, `eid` của yêu cầu, id thiết bị, id lệnh, số phút được cho (với xin giờ) và, với báo chặn nhầm được duyệt, số phiên bản chính sách mới; **không ghi miền hay ứng dụng** (các dòng luật ghi cùng lúc chứa chính luật đó, như trên). Yêu cầu hết hạn không ghi dòng nào, vì không ai quyết định. Như mọi dòng nhật ký, chúng được giữ 1 năm (NT5); trẻ xem được nhưng không thấy IP.
 
 *(T-094)* Dòng `device.profile_unbound` được ghi khi phụ huynh gỡ một trẻ khỏi một máy: đối tượng là trẻ, dòng có mã tài khoản và IP của phụ huynh, mã thiết bị và cờ có/không `device_idle` (máy không còn trẻ nào); không có dữ liệu sử dụng, không có tên. Như mọi dòng nhật ký, nó được giữ 1 năm kể cả khi trẻ bị xóa (NT5). Trẻ được dự định xem dòng này nhưng không thấy IP; hiện chưa có màn hình tray nào hiển thị nó (T-108). Phụ huynh đọc được nó qua API nhật ký (T-047).
 
