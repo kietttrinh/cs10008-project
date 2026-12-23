@@ -63,6 +63,10 @@ ALLOWED_KEYS: frozenset[str] = frozenset(
         "too_fast",
         "purpose",
         "error_class",
+        # A refused SMTP login (review #145): the reply code (an integer such as 535) and how long all
+        # sending pauses, in seconds; never the user name or the server's message text.
+        "smtp_code",
+        "pause_sec",
     }
 )
 
