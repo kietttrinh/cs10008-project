@@ -1,4 +1,4 @@
-<!-- source: docs/04_SECURITY_CIA.md sha256: 6dea2db588949fc4d8062fc4421153b31a82fbf0a175d5bdb36f47e5b6b77138 — update this file whenever the source changes -->
+<!-- source: docs/04_SECURITY_CIA.md sha256: d7232e6b94b6251e02f22d7579a01aabcb0ff109f7a7b4af32a3ccc558e94835 — update this file whenever the source changes -->
 # 04 — Security through the CIA model and the threat model
 
 > **C**onfidentiality · **I**ntegrity · **A**vailability. Each measure below states which letter it protects, which threat it counters, and how it is tested. Lecture Chapter 1 `[1-60]`…`[1-64]` introduces the "bad guys": eavesdropping, identity spoofing, denial of service — we use them as the frame.
@@ -92,7 +92,7 @@ Every arrow that crosses a boundary = must have authentication + input validatio
 | TLS 1.3 + pinning | 5/6 | Content cannot be read on the wire |
 | Data minimization (NT2) | Design | Not collected = cannot leak. eTLD+1 instead of URLs |
 | AES-256-GCM for sensitive fields | Storage | Random 96-bit nonce every time; AAD = `table:column:row_id` so ciphertext cannot be "moved" to another row or column; stored as `base64(nonce 12 B ‖ ciphertext ‖ tag 16 B)`; 32-byte key in the file `OGK_DATA_KEY_FILE` (mode 600, different from the lookup key), backed up separately from the DB backups; a value that fails to decrypt gives a 500, the stored text is never returned instead; no key rotation in this version (T-051) |
-| Email lookup via HMAC | Storage | `email_hash = HMAC(k_lookup, normalise_email(email))` (NFKC → strip → casefold, one function for login, registration and password reset; T-050) to log in without decrypting the whole table |
+| Email lookup via HMAC | Storage | `email_hash = HMAC(k_lookup, normalise_email(email))` (NFKC → strip → casefold → NFKC again so that it is idempotent, one function for login, registration and password reset; T-050) to log in without decrypting the whole table |
 | Anti-IDOR at the query layer | Application | Not just hiding buttons |
 | 90-day retention + deletion on request | Lifecycle | Data that does not exist cannot leak |
 | Agent: DPAPI (machine scope) for the device private key + refresh token | Host | Copying the file to another PC does not allow decryption |

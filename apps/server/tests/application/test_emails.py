@@ -6,6 +6,8 @@ Owner: SV-Server · Task: T-050
 from __future__ import annotations
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 from ogk_server.application.emails import is_valid_email, normalise_email
 
 
@@ -25,6 +27,20 @@ def test_normalise_email(raw: str, expected: str) -> None:
 
 def test_normalise_email_is_idempotent() -> None:
     once = normalise_email(" Ｌan@OGK.Example ")
+    assert normalise_email(once) == once
+
+
+@pytest.mark.parametrize("raw", ["ß\u0301@example.test", "ẞ\u0301@example.test", "ǰ\u0323@example.test"])
+def test_normalise_email_is_idempotent_after_casefold(raw: str) -> None:
+    """Review #145 round 2, should-fix 3: ``casefold`` can undo NFKC (``ß`` + U+0301 gave ``s s◌́`` once and
+    ``sś`` twice), so signup and reset (which normalise, then hash) disagreed with login (hash only)."""
+    once = normalise_email(raw)
+    assert normalise_email(once) == once
+
+
+@given(st.text(max_size=12))
+def test_normalise_email_is_idempotent_property(raw: str) -> None:
+    once = normalise_email(raw)
     assert normalise_email(once) == once
 
 

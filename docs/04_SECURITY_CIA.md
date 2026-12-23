@@ -91,7 +91,7 @@ Mỗi mũi tên đi qua ranh giới = phải có xác thực + kiểm tra đầu
 | TLS 1.3 + pinning | 5/6 | Không đọc được nội dung trên dây |
 | Tối thiểu dữ liệu (NT2) | Thiết kế | Không thu thập = không thể lộ. eTLD+1 thay vì URL |
 | AES-256-GCM trường nhạy cảm | Lưu trữ | Nonce 96 bit ngẫu nhiên mỗi lần; AAD = `table:column:row_id` để không "chuyển" ciphertext sang dòng hay cột khác; lưu `base64(nonce 12 B ‖ ciphertext ‖ tag 16 B)`; khóa 32 byte ở file `OGK_DATA_KEY_FILE` (quyền 600, khác khóa lookup), sao lưu tách riêng khỏi bản sao lưu DB; giải mã lỗi thì trả 500, không bao giờ trả chuỗi đang lưu; bản này chưa có xoay vòng khóa (T-051) |
-| Email lookup bằng HMAC | Lưu trữ | `email_hash = HMAC(k_lookup, normalise_email(email))` (NFKC → bỏ khoảng trắng hai đầu → casefold, một hàm duy nhất cho đăng nhập, đăng ký và đặt lại mật khẩu; T-050) để đăng nhập mà không giải mã toàn bảng |
+| Email lookup bằng HMAC | Lưu trữ | `email_hash = HMAC(k_lookup, normalise_email(email))` (NFKC → bỏ khoảng trắng hai đầu → casefold → NFKC lần nữa để chạy lại không đổi kết quả, một hàm duy nhất cho đăng nhập, đăng ký và đặt lại mật khẩu; T-050) để đăng nhập mà không giải mã toàn bảng |
 | Chống IDOR ở tầng truy vấn | Ứng dụng | Không chỉ ẩn nút |
 | Retention 90 ngày + xóa theo yêu cầu | Vòng đời | Dữ liệu không tồn tại thì không thể lộ |
 | Agent: DPAPI (machine scope) cho private key thiết bị + refresh token | Host | Copy file sang máy khác không giải mã được |

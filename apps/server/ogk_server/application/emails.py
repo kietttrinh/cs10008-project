@@ -26,8 +26,13 @@ _LDH_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
 
 def normalise_email(value: str) -> str:
-    """``NFKC(value).strip().casefold()``: the stored, compared and hashed form of an email."""
-    return unicodedata.normalize("NFKC", value).strip().casefold()
+    """``NFKC(casefold(NFKC(value).strip()))``: the stored, compared and hashed form of an email.
+
+    The second NFKC makes the function idempotent: ``casefold`` can leave a string that NFKC changes
+    again (``ß`` + U+0301 → ``ss`` + U+0301 → ``sś``), and ``EmailHasher.hash`` normalises once more,
+    so without it a flow that normalises before hashing would hash another string than login does
+    (review #145 round 2). Every one code point followed by one combining mark was checked."""
+    return unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", value).strip().casefold())
 
 
 def is_valid_email(normalised: str) -> bool:
