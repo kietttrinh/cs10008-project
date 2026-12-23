@@ -11,12 +11,18 @@ Owner: SV-Server · Task: T-050, T-085
 
 from __future__ import annotations
 
+import re
 import unicodedata
 
 EMAIL_MAX_BYTES = 254  # RFC 5321 path limit, counted in UTF-8 bytes (not characters)
 # Header syntax (display names, groups, lists, comments, quoting, literals): a mail must go to exactly
 # the address that was checked and hashed, never to one parsed out of it (T-085 sec-review M1).
 _HEADER_SYNTAX = frozenset('<>()[],;:"\\')
+# An RFC 2047 encoded word (``=?utf-8?q?...?=``): the mail header registry decodes it, so the
+# address in ``To`` would differ from the one hashed (review #145 B1).
+_ENCODED_WORD = "=?"
+# One DNS label: ASCII letters, digits and inner hyphens, 1 to 63 characters (RFC 1035 "LDH").
+_LDH_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
 
 def normalise_email(value: str) -> str:
@@ -25,13 +31,14 @@ def normalise_email(value: str) -> str:
 
 
 def is_valid_email(normalised: str) -> bool:
-    """Shape only, on the output of ``normalise_email``: ≤ 254 UTF-8 bytes, one ``@``, both sides
-    non-empty, no whitespace, control/format characters or header syntax (``<>()[],;:"\\``)."""
+    """Shape only, on the output of ``normalise_email``: ≤ 254 UTF-8 bytes, one ``@``, a non-empty
+    local part with no whitespace, control/format characters, header syntax (``<>()[],;:"\\``) or
+    encoded word (``=?``), and a domain of ASCII LDH labels (no trailing dot, no IDN U-labels)."""
     if len(normalised.encode()) > EMAIL_MAX_BYTES or normalised.count("@") != 1:
         return False
     local, domain = normalised.split("@")
-    if not local or not domain:
+    if not local or _ENCODED_WORD in local:
         return False
-    return not any(
-        ch.isspace() or ch in _HEADER_SYNTAX or unicodedata.category(ch) in ("Cc", "Cf") for ch in normalised
-    )
+    if any(ch.isspace() or ch in _HEADER_SYNTAX or unicodedata.category(ch) in ("Cc", "Cf") for ch in local):
+        return False
+    return all(_LDH_LABEL.fullmatch(label) for label in domain.split("."))

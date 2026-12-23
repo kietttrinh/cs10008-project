@@ -76,3 +76,30 @@ def test_254_bytes_is_the_limit() -> None:
 def test_email_shape_rejects_header_syntax(email: str) -> None:
     """Sec-review M1 (T-085): only a plain address, so the mail goes to exactly the address hashed."""
     assert not is_valid_email(normalise_email(email))
+
+
+@pytest.mark.parametrize(
+    "email",
+    [
+        "=?utf-8?q?victim?=@example.test",
+        "victim@=?utf-8?q?example.test?=",
+        "a@=?utf-8?q?x.test=2c_b=40evil.example?=",
+        "a=?b@example.test",
+        "a@example.test.",  # trailing dot: the header registry turns it into ``<>``
+        "a@.example.test",
+        "a@example..test",
+        "a@-example.test",
+        "a@example-.test",
+        "a@exa_mple.test",
+        "a@bücher.example",  # IDN U-label: SMTP would need SMTPUTF8
+        "a@" + "x" * 64 + ".test",  # a label over 63 characters
+    ],
+)
+def test_email_shape_rejects_encoded_words_and_non_ldh_domains(email: str) -> None:
+    """Review #145 B1: every accepted address reaches SMTP exactly as it was hashed."""
+    assert not is_valid_email(normalise_email(email))
+
+
+@pytest.mark.parametrize("email", ["a@x-y.example", "a=b@example.test", "a?b@example.test", "a@" + "x" * 63 + ".test"])
+def test_email_shape_keeps_plain_addresses(email: str) -> None:
+    assert is_valid_email(normalise_email(email))
