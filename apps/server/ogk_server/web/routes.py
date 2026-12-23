@@ -78,9 +78,12 @@ def _translator(lang: str | None) -> Translator:
 
 
 def page_locale(request: Request) -> str:
-    """``?lang=`` > ``ogk_lang`` cookie > ``Accept-Language`` > ``vi`` (an unsupported choice is skipped)."""
-    choice = request.query_params.get("lang") or request.cookies.get("ogk_lang")
-    return negotiate(request.headers.get("accept-language"), choice)
+    """``?lang=`` > ``ogk_lang`` cookie > ``Accept-Language`` > ``vi``; each choice is checked on its own,
+    so an unsupported ``?lang=fr`` falls through to the cookie (review #145 round 2)."""
+    for choice in (request.query_params.get("lang"), request.cookies.get("ogk_lang")):
+        if choice and negotiate(None, choice) == choice.split("-")[0].lower():
+            return negotiate(None, choice)
+    return negotiate(request.headers.get("accept-language"))
 
 
 def _csrf_token(request: Request) -> tuple[str, bool]:

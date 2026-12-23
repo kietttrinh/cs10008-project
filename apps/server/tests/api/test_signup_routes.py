@@ -486,6 +486,7 @@ def lang_templates(monkeypatch: pytest.MonkeyPatch) -> None:
         ("", "en", "vi", "en"),
         ("?lang=vi", "en", "en", "vi"),
         ("?lang=fr", None, "en", "en"),  # an unsupported choice is skipped
+        ("?lang=fr", "en", "vi", "en"),  # review #145 round 2: ... and does not hide a valid cookie
     ],
 )
 async def test_anonymous_pages_follow_lang_and_accept_language(
