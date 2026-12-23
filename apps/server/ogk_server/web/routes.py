@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import hmac
 import secrets
+from collections.abc import Collection
 from dataclasses import asdict
 from datetime import date, datetime
+from ipaddress import IPv4Address, IPv6Address, ip_address
 from pathlib import Path
 from typing import Literal
 
@@ -104,7 +106,21 @@ def _verify_any_web_csrf(request: Request, form_token: str = "") -> None:
 
 
 def _is_https(request: Request) -> bool:
-    return request.url.scheme == "https" or request.headers.get("x-forwarded-proto") == "https"
+    if request.url.scheme == "https":
+        return True
+    if request.headers.get("x-forwarded-proto") != "https":
+        return False
+    peer = request.client.host if request.client else None
+    if not peer:
+        return False
+    try:
+        peer_ip = ip_address(peer.strip())
+    except ValueError:
+        return False
+    if isinstance(peer_ip, IPv6Address) and peer_ip.ipv4_mapped is not None:
+        peer_ip = peer_ip.ipv4_mapped
+    trusted: Collection[IPv4Address | IPv6Address] = getattr(request.app.state, "trusted_proxies", frozenset())
+    return peer_ip in trusted
 
 
 def _parse_locked_until(raw: str | None, tr: Translator) -> str | None:
@@ -193,7 +209,7 @@ async def set_locale_pref(
     _verify_any_web_csrf(request, csrf_token)
     if locale not in SUPPORTED:
         raise HTTPException(status_code=422, detail="invalid_locale")
-    # TODO(T-072/SV-Server): persist parent.locale and write pref.locale audit entry when authenticated.
+    # TODO(T-104/SV-Server): persist parent.locale and write audit entry when authenticated.
     resp: RedirectResponse | JSONResponse
     if request.headers.get("x-requested-with") == "fetch":
         resp = JSONResponse({"locale": locale})
@@ -416,7 +432,8 @@ async def demo_rules_post(
     loc = request_locale(request, query_lang=lang)
     tr = tr_for(loc)
     form = await request.form()
-    vm = apply_demo_rule_action(load_rules(), form)
+    catalog = getattr(request.app.state, "preset_catalog", None)
+    vm = apply_demo_rule_action(load_rules(), form, nt6=catalog.nt6 if catalog is not None else None)
     resp = templates.TemplateResponse(
         request=request,
         name="_rules.html",
@@ -440,13 +457,15 @@ async def demo_today_get(request: Request, day: str | None = None, lang: str | N
     token, is_new = _csrf_token(request)
     vm = load_child_today()
     chosen, _, max_day = resolve_report_date(day, date.today())
+    qlang = loc if lang in SUPPORTED else None
     resp = templates.TemplateResponse(
         request=request,
         name="child.html",
         context={
             "vm": vm,
             "display": present_today(vm, tr),
-            "day_strip": build_day_strip(chosen, max_day, tr),
+            "day_strip": build_day_strip(chosen, max_day, tr, query_lang=qlang),
+            "lang_qs": f"?lang={qlang}" if qlang else "",
             "layout": _demo_layout(tr, vm.child_id),
             "t": tr.t,
             "fmt": tr,
@@ -474,6 +493,7 @@ async def demo_report_week_get(
     max_day = date.today()
     start_sun, _ = resolve_week_start(week, max_day)
     week_vm = shift_week_to_start(load_week(), start_sun)
+    qlang = loc if lang in SUPPORTED else None
     resp = templates.TemplateResponse(
         request=request,
         name="report_week.html",
@@ -481,7 +501,8 @@ async def demo_report_week_get(
             "vm": week_vm,
             "child_name": today.name,
             "display": present_week(week_vm, tr),
-            "week_strip": build_week_strip(start_sun, max_day, tr),
+            "week_strip": build_week_strip(start_sun, max_day, tr, query_lang=qlang),
+            "lang_qs": f"?lang={qlang}" if qlang else "",
             "layout": _demo_layout(tr, today.child_id),
             "t": tr.t,
             "fmt": tr,
@@ -509,6 +530,7 @@ async def demo_request_decide(
         raise HTTPException(status_code=422, detail="invalid_decision")
     loc = request_locale(request, query_lang=lang)
     tr = tr_for(loc)
+    qlang = loc if lang in SUPPORTED else None
     base = load_child_today()
     remaining = [r for r in base.pending_requests if r.id != request_id]
     updated = ChildTodayVM(
@@ -529,6 +551,7 @@ async def demo_request_decide(
         context={
             "display": present_today(updated, tr),
             "partial_toast": ToastVM(level="success", message_key=toast_key),
+            "lang_qs": f"?lang={qlang}" if qlang else "",
             "t": tr.t,
             "fmt": tr,
             "lang": loc,
