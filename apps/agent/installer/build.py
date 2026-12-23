@@ -84,7 +84,7 @@ def service_pyinstaller_args(repo: PurePath) -> list[str]:
     for package in ("babel", "tzdata"):
         args += ["--collect-data", package]
     args += ["--copy-metadata", "ogk-agent", "--copy-metadata", "ogk-core"]
-    for name in ("doh_endpoints.csv", "nt6_allowlist.json"):
+    for name in ("doh_endpoints.csv", "nt6_allowlist.json", "public_suffix_snapshot.dat"):
         args += _data_arg(repo / "data" / name, BUNDLED_DATA_DIR)
     args += _data_arg(repo / "packages" / "ogk_core" / "ogk_core" / "locales", "ogk_core/locales")
     # The source folders, so the build also works when the editable install is not on the import path.
