@@ -235,3 +235,10 @@ def test_smtp_password_must_be_ascii(smtp: Path) -> None:
     _write(smtp, "mật khẩu\n".encode())
     with pytest.raises(KeyFileError, match="ASCII"):
         load_smtp_password(Settings())
+
+
+def test_smtp_username_must_be_ascii(smtp: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review #145 round 2, nit: ``smtplib`` encodes the AUTH user as ASCII too, outside the caught errors."""
+    monkeypatch.setenv("OGK_SMTP_USERNAME", "lân@example.test")
+    with pytest.raises(ValidationError, match="OGK_SMTP_USERNAME must be ASCII"):
+        Settings()

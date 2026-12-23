@@ -144,6 +144,14 @@ class Settings(BaseSettings):
             raise ValueError("OGK_SMTP_FROM must be a plain lower-case address such as ogk@org.example")
         return value
 
+    @field_validator("smtp_username")
+    @classmethod
+    def _ascii_username(cls, value: str | None) -> str | None:
+        """``smtplib`` encodes AUTH PLAIN/LOGIN as ASCII: a non-ASCII user would raise on every mail."""
+        if value is not None and not value.isascii():
+            raise ValueError("OGK_SMTP_USERNAME must be ASCII")
+        return value
+
     @field_validator("mail_timezone")
     @classmethod
     def _timezone(cls, value: str) -> str:
