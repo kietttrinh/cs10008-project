@@ -286,7 +286,7 @@ async def test_f5_reset_confirm_rejects_weak_password(
 
 
 @pytest.mark.parametrize(
-    "body", [{"token": "x" * 257, "new_password": NEW_PW}, {"token": "x", "new_password": "p" * 129}, {"token": "x"}]
+    "body", [{"token": "x" * 257, "new_password": NEW_PW}, {"token": "x", "new_password": "p" * 1025}, {"token": "x"}]
 )
 async def test_f5_reset_confirm_bad_body_is_422(
     call: Call, app: FastAPI, clock: FixedClock, mailer: FakeMailSender, body: dict[str, Any]
@@ -394,3 +394,13 @@ async def test_reset_keeps_totp_so_a_password_alone_cannot_log_in(
     async with db.sessions() as session:
         assert (await session.get_one(Parent, account)).totp_secret_enc == secret
     _assert_problem(await _login(call, app, clock, NEW_PW), 401, "invalid_credentials")
+
+
+@pytest.mark.parametrize("password", ["", SHORT_PW, "p" * 129, "p" * 1024])
+async def test_every_new_password_length_error_is_422_before_the_token(
+    call: Call, app: FastAPI, clock: FixedClock, mailer: FakeMailSender, password: str
+) -> None:
+    """Review #145 nit: §3.14 step 4 checks the length before the token."""
+    _assert_problem(
+        await _confirm(call, app, clock, {"token": "bad", "new_password": password}), 422, "password_length"
+    )

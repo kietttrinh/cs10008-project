@@ -22,8 +22,9 @@ from ogk_core.i18n.translator import negotiate
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 from ogk_server.api.limits import limited_before_the_body, rate_limit, refuse_when_busy
-from ogk_server.api.v1.auth import NO_STORE, PASSWORD_MAX, email_shape
+from ogk_server.api.v1.auth import NEW_PASSWORD_FIELD_MAX, NO_STORE, email_shape
 from ogk_server.application.emails import EMAIL_MAX_BYTES
+from ogk_server.application.password_rules import check_password_length
 from ogk_server.application.signup import ConfirmSignup, RequestSignup
 from ogk_server.auth.form_traps import MailFormTraps
 from ogk_server.auth.presession import PRE_COOKIE, SIGNUP_CONFIRM, SIGNUP_REQUEST, PreSessionCsrf
@@ -33,7 +34,7 @@ from ogk_server.infra.uow import SqlUnitOfWork
 log = structlog.get_logger(__name__)
 TOKEN_MAX = 256  # longer is 422 like any oversized field; shorter but malformed is the generic 400
 HONEYPOT_MAX = 256  # not 0: a bot must not learn from a 422 that the field is a trap
-NAME_MAX = 64  # the display-name rule then allows 32 after NFC (§3.6)
+NAME_MAX = 4 * 32  # input bound only: NFD may spend 3 code points on one Vietnamese letter; 32 after NFC (§3.6)
 
 Guard = Callable[[Request], Awaitable[None]]
 
@@ -85,7 +86,7 @@ class SignupConfirmIn(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     token: str = Field(max_length=TOKEN_MAX)  # shape checked by the use case: same 400 as unknown
-    password: str = Field(min_length=1, max_length=PASSWORD_MAX)  # never stripped; rules → 422 codes
+    password: str = Field(max_length=NEW_PASSWORD_FIELD_MAX)  # never stripped; length and rules → 422 codes
     account_name: str = Field(min_length=1, max_length=NAME_MAX)
 
 
@@ -119,6 +120,7 @@ async def register(body: SignupRequestIn, request: Request) -> JSONResponse:
 @confirm_router.post("/auth/register/confirm", status_code=201)
 async def confirm_signup(body: SignupConfirmIn, request: Request) -> JSONResponse:
     """201 + a new session cookie; 400 ``signup_link_invalid``; 422 with a rule code; 403; 404; 429."""
+    check_password_length(body.password)  # before the token, like every other length error (§3.3 step 4)
     s = request.app.state
     use_case = ConfirmSignup(
         SqlUnitOfWork(s.db.sessions, s.clock),

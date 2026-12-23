@@ -21,10 +21,11 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 from ogk_server.api.client_ip import client_ip
 from ogk_server.api.limits import limited_before_the_body
-from ogk_server.api.v1.auth import NO_STORE, PASSWORD_MAX, email_shape
+from ogk_server.api.v1.auth import NEW_PASSWORD_FIELD_MAX, NO_STORE, email_shape
 from ogk_server.api.v1.signup import HONEYPOT_MAX, TOKEN_MAX, anonymous_form_guard
 from ogk_server.application.emails import EMAIL_MAX_BYTES
 from ogk_server.application.password_reset import ConfirmPasswordReset, RequestPasswordReset
+from ogk_server.application.password_rules import check_password_length
 from ogk_server.auth.form_traps import MailFormTraps
 from ogk_server.auth.presession import RESET_CONFIRM, RESET_REQUEST, PreSessionCsrf
 from ogk_server.infra.uow import SqlUnitOfWork
@@ -52,7 +53,7 @@ class ResetConfirmIn(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     token: str = Field(max_length=TOKEN_MAX)  # shape checked by the use case: same 400 as unknown
-    new_password: str = Field(min_length=1, max_length=PASSWORD_MAX)  # never stripped; rules → 422 codes
+    new_password: str = Field(max_length=NEW_PASSWORD_FIELD_MAX)  # never stripped; length and rules → 422 codes
 
 
 def _request_reset(request: Request) -> RequestPasswordReset:
@@ -83,6 +84,7 @@ async def request_reset(body: ResetRequestIn, request: Request) -> JSONResponse:
 @confirm_router.post("/auth/password-reset/confirm")
 async def confirm_reset(body: ResetConfirmIn, request: Request) -> JSONResponse:
     """200 → the login page; 400 ``reset_link_invalid``; 422 with a rule code; 403; 404; 429."""
+    check_password_length(body.new_password)  # before the token, like every other length error (§3.14 step 4)
     s = request.app.state
     use_case = ConfirmPasswordReset(
         SqlUnitOfWork(s.db.sessions, s.clock),

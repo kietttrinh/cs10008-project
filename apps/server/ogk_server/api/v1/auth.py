@@ -43,6 +43,9 @@ from ogk_server.infra.uow import get_read_uow, get_uow
 
 log = structlog.get_logger(__name__)
 PASSWORD_MAX = 128  # Argon2 hashes any length; the cap bounds the work and the body (spec T-050 §3)
+# A new password field (signup and reset confirms) only bounds the body: 10–128 characters is a rule
+# (422 ``password_length``), checked before the token, not a Pydantic limit (``invalid_request``).
+NEW_PASSWORD_FIELD_MAX = 1024
 NO_STORE = {"Cache-Control": "no-store"}  # a response that sets or reveals a credential is never cached
 
 

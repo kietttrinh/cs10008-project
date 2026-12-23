@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import re
 import threading
+import unicodedata
 import uuid
 from contextlib import contextmanager
 from datetime import timedelta
@@ -319,7 +320,9 @@ async def test_f5_confirm_oversized_fields_are_422(
 ) -> None:
     body = {"token": "x" * 257, "password": GOOD_PW, "account_name": "Lan"}
     assert (await _confirm(call, app, clock, body)).status_code == 422
-    body = {"token": "x", "password": "p" * 129, "account_name": "Lan"}
+    body = {"token": "x", "password": "p" * 1025, "account_name": "Lan"}
+    assert (await _confirm(call, app, clock, body)).status_code == 422
+    body = {"token": "x", "password": GOOD_PW, "account_name": "L" * 129}
     assert (await _confirm(call, app, clock, body)).status_code == 422
 
 
@@ -657,3 +660,23 @@ async def test_password_spaces_are_kept_end_to_end(
     assert confirmed.status_code == 201, confirmed.text
     assert (await _login(call, app, clock, spaced)).status_code == 200
     _assert_problem(await _login(call, app, clock, spaced.strip()), 401, "invalid_credentials")
+
+
+@pytest.mark.parametrize("password", ["", "short", "p" * 129, "p" * 1024])
+async def test_every_password_length_error_is_422_before_the_token(
+    call: Call, app: FastAPI, clock: FixedClock, mailer: FakeMailSender, password: str
+) -> None:
+    """Review #145 nit: a short password with a bad token was 400; empty or 129 was ``invalid_request``."""
+    response = await _confirm(call, app, clock, {"token": "bad", "password": password, "account_name": "Lan"})
+    _assert_problem(response, 422, "password_length")
+
+
+async def test_a_32_letter_vietnamese_name_sent_in_nfd_is_accepted(
+    call: Call, app: FastAPI, clock: FixedClock, mailer: FakeMailSender
+) -> None:
+    """Review #145 nit: NFD spends up to 3 code points on one letter; the 32 limit applies after NFC."""
+    name = unicodedata.normalize("NFD", "Ệ" * 32)
+    assert len(name) == 96
+    token = await _link_token(call, app, clock, mailer)
+    response = await _confirm(call, app, clock, {"token": token, "password": GOOD_PW, "account_name": name})
+    assert response.status_code == 201, response.text

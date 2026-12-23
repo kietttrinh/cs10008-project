@@ -29,10 +29,16 @@ class PasswordRuleError(ValueError):
         self.code: RuleCode = code
 
 
-def check_new_password(password: str, *, email: str, display_name: str) -> None:
-    """Raise ``PasswordRuleError`` if ``password`` breaks a rule; ``email`` in any spelling."""
+def check_password_length(password: str) -> None:
+    """``password_length`` unless 10–128 characters: the routes call it before the token check
+    (spec §3.3 step 4, §3.14 step 4), so every length error is the same 422 (review #145)."""
     if not PASSWORD_MIN <= len(password) <= PASSWORD_MAX:
         raise PasswordRuleError("password_length")
+
+
+def check_new_password(password: str, *, email: str, display_name: str) -> None:
+    """Raise ``PasswordRuleError`` if ``password`` breaks a rule; ``email`` in any spelling."""
+    check_password_length(password)
     normalised = normalise_email(email)
     forbidden = {normalised, normalised.split("@", 1)[0], _fold(display_name)}
     if _fold(password) in forbidden:
