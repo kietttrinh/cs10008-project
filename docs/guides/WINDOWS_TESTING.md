@@ -778,16 +778,16 @@ The agent writes one `app_stop` row per program per hour (see 03 §5.9). The pro
    .\.venv\Scripts\python.exe -m pytest packages/ogk_core/tests/test_usage_buckets.py apps/agent/tests/modules/test_screen_time_usage_events.py apps/agent/tests/modules/test_event_recorder.py apps/agent/tests/store apps/agent/tests/service/test_connected_wiring.py -q
    ```
 
-2. Use the connected-agent setup under **T-014 / T-045 / T-053 connected agent** (the clock must have met the server once, so wait for the first heartbeat). Run `& "$env:PUBLIC\game.exe" -n 60 127.0.0.1` in the child's session for about two minutes, then stop the agent cleanly with Ctrl+C (a graceful stop writes the open bucket).
+2. Use the connected-agent setup under **T-014 / T-045 / T-053 connected agent** (the clock must have met the server once, so wait for the first heartbeat). In the child's session start a windowed program with `Start-Process "$env:SystemRoot\System32\notepad.exe"`, click into it and keep it in the foreground, moving the mouse, for about two minutes (a console program such as `ping.exe` does not work: the foreground window then belongs to the console host or the terminal, so that name would be counted instead). Then stop the agent cleanly with Ctrl+C (a graceful stop writes the open bucket).
 
 3. Read the queued rows without a program name in your notes.
 
    ```powershell
    $db = "$data\outbox.sqlite3"
-   & .\.venv\Scripts\python.exe -c "import sqlite3,json,sys; rows=[json.loads(b) for (b,) in sqlite3.connect(sys.argv[1]).execute('select body from outbox')]; print([(r['type'], r['duration_sec']) for r in rows if r['type']=='app_stop'])" $db
+   & .\.venv\Scripts\python.exe -c "import sqlite3,json,sys; rows=[json.loads(b) for (b,) in sqlite3.connect(sys.argv[1]).execute('select body from outbox')]; mine=[r['duration_sec'] for r in rows if r['type']=='app_stop' and r['subject']=='notepad.exe']; print(len(mine), sum(mine))" $db
    ```
 
-   Expect one `app_stop` row whose seconds are about the time you used the program (the row's `ts` is the start of the hour, in UTC).
+   The command prints two numbers: how many `notepad.exe` rows there are and their total seconds (it never prints another program name). Expect one row whose seconds are about the time you used the program (the row's `ts` is the start of the hour, in UTC).
 
 4. Start the agent again, use the program for a minute, then run the purge command from the dashboard or the dev server. Expect no `app_stop` row for that minute in the outbox afterwards.
 
@@ -814,7 +814,7 @@ The agent writes one `domain_query` row per registrable domain (eTLD+1) per hour
    Start the dev server, agent, and tray stand-in (`tray_stub.py`). Wait for the first heartbeat (so the clock has met the server), an active policy, and fresh user input (move the mouse or press a key), then **stop the dev server** so it does not drain `outbox.sqlite3` before you inspect it. Keep the positive lookups inside one hourly bucket: resolve `www.news.example` through the agent's local DNS endpoint several minutes apart (for example two or three lookups separated by at least one full minute; allowed `A`/`AAAA`/`CNAME` lookups count even if upstream returns `NXDOMAIN` or `SERVFAIL`, or when answered by an isolated lab resolver), then wait until the last queried minute turns over before stopping (the unfinished minute at a flush is dropped):
 
    ```powershell
-   nslookup www.news.example 127.0.0.1
+   nslookup www.news.example. 127.0.0.1
    ```
 
    Stop the agent gracefully with Ctrl+C so the open bucket is flushed to the outbox.
@@ -838,7 +838,7 @@ The agent writes one `domain_query` row per registrable domain (eTLD+1) per hour
    Wait for the first heartbeat, active policy, and fresh user input, then stop the dev server so the queue is preserved. Schedule a delayed lookup for `www.news.example`, lock the screen (`Win+L`) before it runs, wait for the lookup to execute and the minute to pass, then unlock and stop the agent gracefully with Ctrl+C:
 
    ```powershell
-   Start-Sleep -Seconds 15; nslookup www.news.example 127.0.0.1
+   Start-Sleep -Seconds 15; nslookup www.news.example. 127.0.0.1
    ```
 
    Read `$data\outbox.sqlite3` again with the command from step 3. Expect no new `domain_query` row or minute for `news.example` recorded while the screen was locked (the reporting gate is closed when the session is locked).
