@@ -12,7 +12,9 @@ No "you already have an account" mail is ever sent.
 and password rules → Argon2id (worker thread, shared limiter) → one write transaction that claims
 the token, inserts the parent (the UNIQUE ``email_hash`` is the last guard), appends the audit row
 (no IP) and opens a fresh session. A bad token costs no Argon2 and takes no write lock; bad input is
-refused before hashing and leaves the token unused, so the parent can correct it.
+refused before hashing and leaves the token unused, so the parent can correct it. After the commit
+the email's entry in the unknown-account throttle is dropped: wrong logins sent before the account
+existed must not leave it answering 423 (review #145).
 
 Owner: SV-Server · Task: T-085
 """
@@ -43,6 +45,7 @@ from ogk_server.application.ports import (
     SignupLinkRecord,
     UnitOfWork,
 )
+from ogk_server.application.throttle import UnknownAccountThrottle
 
 SIGNUP_TTL = timedelta(minutes=15)
 SIGNUP_PATH = "/complete-signup"
@@ -140,10 +143,12 @@ class ConfirmSignup:
         cipher: FieldCipher,
         passwords: PasswordHasher,
         ids: SessionIds,
+        unknown: UnknownAccountThrottle,
         clock: Clock,
     ) -> None:
         self._uow, self._reader = uow, reader
         self._cipher, self._passwords, self._ids = cipher, passwords, ids
+        self._unknown = unknown
         self._clock = clock
 
     async def __call__(self, token: str, password: str, account_name: str) -> LoggedIn:
@@ -176,6 +181,7 @@ class ConfirmSignup:
             expires_at = now + SESSION_TTL
             await u.sessions.add_if_hash_matches(parent_id, pw_hash, id_hash, expires_at, csrf_secret, now=now)
             await u.commit()
+        self._unknown.forget(link.email_hash)  # the account has its own lock counter from now on
         return LoggedIn(sid, csrf_secret)
 
     def _new_parent(

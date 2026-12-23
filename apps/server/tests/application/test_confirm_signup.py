@@ -15,10 +15,11 @@ import pytest
 from argon2 import PasswordHasher
 from ogk_core.protocol.display_name import DisplayNameError
 from ogk_server.application.email_links import new_token
-from ogk_server.application.login import SESSION_TTL
+from ogk_server.application.login import MAX_FAILURES, SESSION_TTL, new_unknown_account_throttle
 from ogk_server.application.password_rules import PasswordRuleError
 from ogk_server.application.ports import EncryptedColumn
 from ogk_server.application.signup import SIGNUP_TTL, ConfirmSignup, SignupLinkInvalid
+from ogk_server.application.throttle import UnknownAccountThrottle
 from ogk_server.auth.email_lookup import EmailHasher
 from ogk_server.auth.passwords import PasswordService
 from ogk_server.auth.sessions import SessionIdService, hash_session_id
@@ -58,20 +59,38 @@ def passwords() -> SpyHasher:
     return SpyHasher()
 
 
-def _confirm(db: Database, clock: FixedClock, cipher: AesGcmFieldCipher, passwords: SpyHasher) -> ConfirmSignup:
+def _confirm(
+    db: Database,
+    clock: FixedClock,
+    cipher: AesGcmFieldCipher,
+    passwords: SpyHasher,
+    unknown: UnknownAccountThrottle | None = None,
+) -> ConfirmSignup:
     return ConfirmSignup(
         SqlUnitOfWork(db.sessions, clock),
         SqlUnitOfWork(db.read_sessions, clock, read_only=True),
         cipher,
         passwords,
         SessionIdService(),
+        new_unknown_account_throttle(clock) if unknown is None else unknown,  # empty is falsy (__len__)
         clock,
     )
 
 
 @pytest.fixture
-def confirm(db: Database, clock: FixedClock, field_cipher: AesGcmFieldCipher, passwords: SpyHasher) -> ConfirmSignup:
-    return _confirm(db, clock, field_cipher, passwords)
+def unknown(clock: FixedClock) -> UnknownAccountThrottle:
+    return new_unknown_account_throttle(clock)
+
+
+@pytest.fixture
+def confirm(
+    db: Database,
+    clock: FixedClock,
+    field_cipher: AesGcmFieldCipher,
+    passwords: SpyHasher,
+    unknown: UnknownAccountThrottle,
+) -> ConfirmSignup:
+    return _confirm(db, clock, field_cipher, passwords, unknown)
 
 
 @pytest.fixture
@@ -241,3 +260,33 @@ async def test_f5_signup_race_different_emails(
     first, second = (_confirm(db, clock, field_cipher, passwords) for _ in range(2))
     await asyncio.gather(first(a, GOOD_PW, "Mẹ"), second(b, GOOD_PW, "Bố"))
     assert await _count(db, Parent) == 2
+
+
+async def test_signup_confirm_clears_the_unknown_email_lock(
+    confirm: ConfirmSignup,
+    link,  # type: ignore[no-untyped-def]
+    unknown: UnknownAccountThrottle,
+    hasher: EmailHasher,
+) -> None:
+    """Review #145: five wrong logins before the account existed must not lock the new account."""
+    key = hasher.hash(EMAIL)
+    for _ in range(MAX_FAILURES):
+        unknown.record_failure(key)
+    assert unknown.locked_for(key) > 0
+    await confirm(await link(), GOOD_PW, "Mẹ")
+    assert unknown.locked_for(key) == 0 and len(unknown) == 0
+
+
+async def test_failed_signup_confirm_keeps_the_unknown_email_lock(
+    confirm: ConfirmSignup,
+    link,  # type: ignore[no-untyped-def]
+    unknown: UnknownAccountThrottle,
+    hasher: EmailHasher,
+) -> None:
+    key = hasher.hash(EMAIL)
+    for _ in range(MAX_FAILURES):
+        unknown.record_failure(key)
+    await link()
+    with pytest.raises(SignupLinkInvalid):
+        await confirm("A" * 43, GOOD_PW, "Mẹ")
+    assert unknown.locked_for(key) > 0

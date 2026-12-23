@@ -397,6 +397,24 @@ async def test_f5_login_page_shows_the_signup_and_reset_flags(
     assert (seen[0].registration_open, seen[0].password_reset_available) == (shown, shown)
 
 
+async def _login(call: Call, app: FastAPI, clock: FixedClock, password: str, peer: str = PARENT_IP) -> httpx.Response:
+    body = {"email": EMAIL, "password": password}
+    return await call("POST", "/api/v1/auth/login", json=body, headers=_form(app, clock, LOGIN), peer=peer)
+
+
+async def test_wrong_logins_before_signup_do_not_lock_the_new_account(
+    call: Call, app: FastAPI, clock: FixedClock, mailer: FakeMailSender
+) -> None:
+    """Review #145: the unknown-email throttle kept answering 423 for 15 minutes after the signup."""
+    for i in range(5):
+        response = await _login(call, app, clock, "wrong password!", peer=f"198.51.100.{i + 50}")
+    _assert_problem(response, 423, "account_locked")
+    token = await _link_token(call, app, clock, mailer)
+    confirmed = await _confirm(call, app, clock, {"token": token, "password": GOOD_PW, "account_name": "Lan"})
+    assert confirmed.status_code == 201, confirmed.text
+    assert (await _login(call, app, clock, GOOD_PW)).status_code == 200
+
+
 # --- D6: a full Argon2 queue -------------------------------------------------------------------
 
 

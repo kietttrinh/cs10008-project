@@ -126,6 +126,7 @@ async def confirm_signup(body: SignupConfirmIn, request: Request) -> JSONRespons
         s.field_cipher,
         s.passwords,
         SessionIdService(),
+        s.unknown_accounts,
         s.clock,
     )
     result = await use_case(body.token, body.password, body.account_name)
