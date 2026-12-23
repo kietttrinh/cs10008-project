@@ -859,7 +859,7 @@ def test_t083_the_sweep_and_the_remove_all_filters_are_fixed_text_with_explicit_
     store.remove_all()
     sweep, everything = (" ".join(call) for call in runner.calls)
     owned_group = "($_.Group -like 'OGK-hard-*')"
-    legacy = "([string]::IsNullOrEmpty($_.Group) -and $_.DisplayName -like 'OGK *')"
+    legacy = "([string]::IsNullOrEmpty($_.Group) -and $_.DisplayName -like 'OGK block *')"
     assert f"(({owned_group} -and ($_.Group -ne '{GROUP}')) -or {legacy})" in sweep
     assert f"({owned_group} -or {legacy})" in everything
     assert all("-PolicyStore PersistentStore" in text for text in (sweep, everything))

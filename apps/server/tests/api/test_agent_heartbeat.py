@@ -19,7 +19,7 @@ from ogk_core.protocol.messages import HeartbeatResponse
 from ogk_server.api.problems import PROBLEM_JSON
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
-from ogk_server.infra.models import AuditLog, Device
+from ogk_server.infra.models import AuditLog, Device, DeviceProfile
 from sqlalchemy import select
 from structlog.testing import capture_logs
 
@@ -87,7 +87,12 @@ async def test_f4_6_heartbeat_200(
         "contract": 2,  # every response carries it (T-084 §3.2); an older agent ignores it
     }  # no next_heartbeat_sec: the agent keeps its own 55 ± 5 s jitter
     row = await _row(db, family.device_id)
-    assert (row.last_policy_version, row.agent_version, row.last_flags) == (1, "0.3.1", ["tray_unavailable"])
+    assert (row.agent_version, row.last_flags) == ("0.3.1", ["tray_unavailable"])
+    async with db.sessions() as session:
+        stored = await session.scalar(
+            select(DeviceProfile.last_policy_version).where(DeviceProfile.device_id == family.device_id)
+        )
+    assert stored == 1  # on the binding (T-094)
 
 
 async def test_f4_6_server_time_is_fresh_utc_z(app: FastAPI, call: Call, clock: FixedClock, family: Family) -> None:
@@ -337,4 +342,4 @@ async def test_f4_6_active_child_null_with_the_map_gives_version_0(
 async def test_f4_6_heartbeat_map_bounds(app: FastAPI, call: Call, db: Database, family: Family, changes: Any) -> None:
     response = await _beat(call, app, family.device_id, policy_version=7, **changes)
     assert response.status_code == 422
-    assert (await _row(db, family.device_id)).last_policy_version is None  # nothing was written
+    assert (await _row(db, family.device_id)).agent_version is None  # nothing was written

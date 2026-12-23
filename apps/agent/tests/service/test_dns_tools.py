@@ -16,6 +16,18 @@ from ogk_agent.service.config import ConfigError
 from ogk_agent.service.dns_tools import diagnose, doh_apply, doh_restore
 
 
+@pytest.fixture(autouse=True)
+def _keep_win32_data_dir_in_tmp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Point `PROGRAMDATA` at the test folder for every test in this module.
+
+    Why: several commands here run with `platform="win32"` on macOS or Linux, where
+    `PROGRAMDATA` is unset. The data folder then falls back to the literal `C:\\ProgramData`,
+    which outside Windows is a relative folder name, so the test run created a stray
+    `C:\\ProgramData/OGK` folder in the working directory.
+    """
+    monkeypatch.setenv("PROGRAMDATA", str(tmp_path))
+
+
 def no_service() -> FakeServiceEntry:
     pytest.fail("a maintenance command must not start the service framework")
 
@@ -45,6 +57,7 @@ def test_dns_restore_prints_count(tmp_path: Path, capsys: pytest.CaptureFixture[
     fake.set_servers(7, "ipv4", ("127.0.0.1",))
     backup = DnsBackup(tmp_path / "dns_backup.json")
     backup.save_if_absent([adapter])
+    backup.mark_pointed([adapter])  # the running service pointed it at loopback
     assert (
         entry.main(
             ["ogk-service", "dns-restore"],
@@ -212,6 +225,7 @@ def test_dns_restore_retries_a_transient_failure(tmp_path: Path) -> None:
     original = AdapterDns(1, "Ethernet", "ipv4", True, True, ("192.0.2.1",))
     backup = DnsBackup(tmp_path / "dns_backup.json")
     backup.save_if_absent([original])
+    backup.mark_pointed([original])
     configurator = _FlakyConfigurator([original], failures=2)
     configurator.set_servers(1, "ipv4", ("127.0.0.1",))
     sleeps: list[float] = []
