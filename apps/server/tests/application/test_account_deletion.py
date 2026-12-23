@@ -340,3 +340,25 @@ async def test_f5_delete_account_phase_two_repo_is_system_only(db: Database, clo
                 await uow.parents.marked_without_active_device(10, actor)
             with pytest.raises(NotFound):
                 await uow.parents.delete_marked(family.parent_id, actor)
+
+
+async def test_f5_delete_account_phase_two_one_account_per_transaction(
+    db: Database, clock: FixedClock, seed: Seed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Security review L2: each cascade is its own short write transaction (SQLite's lock is shared)."""
+    from ogk_server.infra.account_repos import SqlParentRepo
+
+    families = [await seed(), await seed()]
+    for family in families:
+        await _request(db, clock, family, confirm=True)
+    await _revoke_all(db)
+    limits: list[int] = []
+    original = SqlParentRepo.marked_without_active_device
+
+    async def spy(self: SqlParentRepo, limit: int, actor: Actor) -> list[uuid.UUID]:
+        limits.append(limit)
+        return await original(self, limit, actor)
+
+    monkeypatch.setattr(SqlParentRepo, "marked_without_active_device", spy)
+    assert (await _retention(db, clock))["accounts"] == 2
+    assert limits == [1, 1, 1]  # two accounts, then an empty batch

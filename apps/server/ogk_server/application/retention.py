@@ -31,7 +31,7 @@ PAUSE_SEC = 0.02
 HISTORY_KEEP = timedelta(days=90)  # events, daily totals, child requests, replaced policies (PRIVACY §1-3)
 COMMAND_KEEP = timedelta(days=30)  # PRIVACY §2, T-044 §3.4
 CODE_GRACE = timedelta(hours=24)  # an expired pairing code is kept one more day (D5)
-ACCOUNT_BATCH = 20  # accounts per transaction: each one cascades through its family's rows
+ACCOUNT_BATCH = 1  # accounts per transaction: each one cascades through its family's rows (review L2)
 ACCOUNT_DELETED = "account.deleted"
 AUDIT_KEEP = timedelta(days=365)  # PRIVACY §4; the database trigger refuses rows younger than 364 days (D3)
 
@@ -85,7 +85,7 @@ async def _accounts(u: UnitOfWork, now: datetime, n: int) -> int:
     row per account, target ``parent:<id>``, no email and no name; audit rows about the family stay.
     """
     deleted = 0
-    for parent_id in await u.parents.marked_without_active_device(min(n, ACCOUNT_BATCH), _system()):
+    for parent_id in await u.parents.marked_without_active_device(n, _system()):
         if await u.parents.delete_marked(parent_id, _system()):
             await u.audit.append(_system(), None, ACCOUNT_DELETED, f"parent:{parent_id}")
             deleted += 1
@@ -100,6 +100,9 @@ async def _audit(u: UnitOfWork, now: datetime, n: int) -> int:
         await u.audit.append(_system(), None, RETENTION_PRUNED, "system:audit", new=anchor)
     return pruned.rows
 
+
+# A smaller batch for a step whose one row cascades through many (MAX_BATCHES still bounds a round).
+STEP_BATCH: Mapping[str, int] = {"accounts": ACCOUNT_BATCH}
 
 STEPS: tuple[tuple[str, Step], ...] = (
     ("events", _events),
@@ -141,7 +144,7 @@ class ApplyRetention:
         more = False
         for name, step in self._steps:
             try:
-                counts[name], full = await self._run(step, now)
+                counts[name], full = await self._run(step, now, min(self._batch, STEP_BATCH.get(name, self._batch)))
             except Exception:  # not CancelledError; one failing step (a refused audit delete) must not stop the rest
                 log.error("retention_step_failed", code=name)
                 counts[name], full = 0, False
@@ -150,15 +153,15 @@ class ApplyRetention:
             _log(counts)
         return RetentionReport(counts, more)
 
-    async def _run(self, step: Step, now: datetime) -> tuple[int, bool]:
+    async def _run(self, step: Step, now: datetime, batch: int) -> tuple[int, bool]:
         """Batches of one step, one transaction each; ``(rows deleted, last batch was full)``."""
         total = 0
         for _ in range(MAX_BATCHES):
             async with self._uow as u:
-                deleted = await step(u, now, self._batch)
+                deleted = await step(u, now, batch)
                 await u.commit()
             total += deleted
-            if deleted < self._batch:
+            if deleted < batch:
                 return total, False
             await asyncio.sleep(PAUSE_SEC)
         return total, True
