@@ -99,3 +99,15 @@ def test_no_warning_when_uvicorn_already_resolved_the_peer(monkeypatch: pytest.M
         assert real_client_ip("203.0.113.7", "203.0.113.7", CADDY) == "203.0.113.7"
         assert real_client_ip("203.0.113.7", "10.9.9.9, 203.0.113.7", CADDY) == "203.0.113.7"
     assert logs == []
+
+
+def test_untrusted_peer_warning_compares_with_the_rightmost_untrusted_hop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Review #145 round 2, nit: Uvicorn copies the right-most untrusted hop into the peer, so only that
+    hop means "already resolved"; a peer found further left in the header is still a missing proxy."""
+    monkeypatch.setattr(client_ip, "_warned_untrusted", False)
+    with capture_logs() as logs:
+        assert real_client_ip("203.0.113.7", "203.0.113.7, 127.0.0.1", CADDY) == "203.0.113.7"  # trusted hop skipped
+    assert logs == []
+    with capture_logs() as logs:
+        assert real_client_ip("203.0.113.7", "203.0.113.7, 198.51.100.4", CADDY) == "203.0.113.7"
+    assert [e["event"] for e in logs] == ["forwarded_for_untrusted_peer"]

@@ -12,8 +12,8 @@ The audit log keeps the exact address.
 A request whose ``X-Forwarded-For`` comes from a peer that is not trusted logs one WARNING
 ``forwarded_for_untrusted_peer`` per process (no address): behind a proxy missing from
 ``OGK_TRUSTED_PROXIES`` every client shares the proxy's bucket (spec T-085 §3.8). Not when the peer
-is itself one of the header's hops: Uvicorn's ``--proxy-headers`` has then already put the client's
-address in the peer, which is the correct deployment (review #145).
+is the header's right-most untrusted hop: Uvicorn's ``--proxy-headers`` has then already put the
+client's address in the peer, which is the correct deployment (review #145).
 
 Owner: SV-Server · Task: T-011, T-050, T-085
 """
@@ -56,7 +56,7 @@ def real_client_ip(peer: str | None, x_forwarded_for: str | None, trusted_proxie
     if not x_forwarded_for:
         return str(peer_ip)
     if peer_ip not in trusted_proxies:
-        if peer_ip not in {_parse(hop) for hop in x_forwarded_for.split(",")}:
+        if peer_ip != _rightmost_untrusted(x_forwarded_for, trusted_proxies):
             _warn_untrusted_once()  # a proxy that OGK_TRUSTED_PROXIES does not list
         return str(peer_ip)
     for hop in reversed(x_forwarded_for.split(",")):
@@ -66,6 +66,16 @@ def real_client_ip(peer: str | None, x_forwarded_for: str | None, trusted_proxie
         if address not in trusted_proxies:
             return str(address)
     return str(peer_ip)
+
+
+def _rightmost_untrusted(x_forwarded_for: str, trusted_proxies: Collection[IPAddress]) -> IPAddress | None:
+    """The hop Uvicorn's ``--proxy-headers`` puts in the peer: the right-most one that is not trusted
+    (``None`` when that hop is not an address: Uvicorn copied garbage, already refused above)."""
+    for hop in reversed(x_forwarded_for.split(",")):
+        address = _parse(hop)
+        if address is None or address not in trusted_proxies:
+            return address
+    return None
 
 
 def _warn_untrusted_once() -> None:
