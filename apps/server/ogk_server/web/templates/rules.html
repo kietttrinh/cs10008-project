@@ -1,0 +1,10 @@
+{# rules.html — Owner: SV-UI · Task: T-035. Parent app & domain rules page (RulesPageVM). #}
+{% extends 'base.html' %}
+{% block title %}{{ t('dash.rules.title') }} · {{ t('app.name') }}{% endblock %}
+{% block content %}
+<h1>{{ t('dash.rules.title') }}</h1>
+{% include '_rules.html' %}
+{% endblock %}
+{% block scripts %}
+<script src="/web/static/rules_page.js" defer></script>
+{% endblock %}

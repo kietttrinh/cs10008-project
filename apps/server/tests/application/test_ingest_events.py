@@ -1,6 +1,6 @@
 """IngestEvents: accepted / duplicate / rejected receipt, device from the token, time window (T-040, F3.1).
 
-Owner: SV-Server · Task: T-040
+Owner: SV-Server · Task: T-040, T-046
 """
 
 from __future__ import annotations
@@ -25,10 +25,10 @@ from ogk_server.infra.bindings import SqlProfileBindings
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.event_quota import DailyEventQuota
-from ogk_server.infra.models import AuditLog
+from ogk_server.infra.models import AuditLog, Child
 from ogk_server.infra.models import UsageEvent as UsageEventRow
 from ogk_server.infra.uow import SqlUnitOfWork
-from sqlalchemy import select
+from sqlalchemy import select, update
 from structlog.testing import capture_logs
 
 if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=importlib
@@ -388,3 +388,80 @@ async def test_f3_1_same_eid_twice_first_copy_rejected(ingest: IngestEvents, db:
     receipt = await ingest(_device(family), _batch(bad, good))
     assert receipt.rejected == [eid] and receipt.duplicate == [eid] and receipt.accepted == []
     assert await _stored(db) == []
+
+
+# --- T-046: no upload of a child while its purge on this PC is open -------------------------------
+
+
+async def _open_purge(db: Database, device_id: uuid.UUID, child_id: uuid.UUID, clock: FixedClock) -> None:
+    async with SqlUnitOfWork(db.sessions, clock) as uow:
+        await uow.purges.upsert(device_id, child_id, clock.wall())
+        await uow.commit()
+
+
+async def test_f3_4_gate_rejects_until_done(
+    ingest: IngestEvents, db: Database, clock: FixedClock, family: Family
+) -> None:
+    await _open_purge(db, family.device_id, family.child_id, clock)
+    event = _event(family, clock=clock)
+    with capture_logs() as logs:
+        receipt = await ingest(_device(family), _batch(event))
+    assert (receipt.accepted, receipt.duplicate, receipt.rejected) == ([], [], [event.eid])
+    assert await _stored(db) == []
+    (line,) = [entry for entry in logs if entry["event"] == "events_rejected"]
+    assert line["purge_pending"] == 1
+    async with SqlUnitOfWork(db.sessions, clock) as uow:  # the PC acked its purge "done"
+        await uow.purges.delete(family.device_id, family.child_id)
+        await uow.commit()
+    again = await ingest(_device(family), _batch(_event(family, clock=clock)))
+    assert len(again.accepted) == 1
+
+
+async def test_f3_4_gate_is_per_child_and_per_device(
+    db: Database, clock: FixedClock, family: Family, seed: Seed
+) -> None:
+    sibling = uuid.uuid4()
+    other = await seed()
+    await _open_purge(db, family.device_id, family.child_id, clock)
+    await _open_purge(db, other.device_id, other.child_id, clock)
+    ingest = IngestEvents(
+        SqlUnitOfWork(db.sessions, clock), clock, _Bindings(family.child_id, sibling), DailyEventQuota()
+    )
+    async with db.sessions() as session, session.begin():  # the sibling must exist for the foreign key
+        session.add(Child(id=sibling, parent_id=family.parent_id, display_name_enc="x", birth_year_enc="y"))
+    gated, free = _event(family, clock=clock), _event(family, clock=clock, child_id=sibling)
+    receipt = await ingest(_device(family), _batch(gated, free))
+    assert (receipt.accepted, receipt.rejected) == ([free.eid], [gated.eid])
+
+
+class _PurgeAfterRead:
+    """``ProfileBindings`` that lets a purge commit right after the binding read (T-046 race)."""
+
+    def __init__(self, db: Database, clock: FixedClock, family: Family) -> None:
+        self._db, self._clock, self._family = db, clock, family
+
+    async def bound_children(self, device: DeviceRecord) -> tuple[uuid.UUID, ...]:
+        await _open_purge(self._db, self._family.device_id, self._family.child_id, self._clock)
+        return (self._family.child_id,)
+
+
+async def test_f3_4_gate_checked_in_write_txn(db: Database, clock: FixedClock, family: Family) -> None:
+    ingest = IngestEvents(
+        SqlUnitOfWork(db.sessions, clock), clock, _PurgeAfterRead(db, clock, family), DailyEventQuota()
+    )
+    event = _event(family, clock=clock)
+    receipt = await ingest(_device(family), _batch(event))
+    assert receipt.rejected == [event.eid]
+    assert await _stored(db) == []
+
+
+async def test_f3_4_gate_rejects_while_the_server_still_deletes_events(
+    ingest: IngestEvents, db: Database, clock: FixedClock, family: Family
+) -> None:
+    """Net review I1: the server deletes the events in batches after the gate commits; until the last
+    batch, the child's uploads are refused even from a PC that already acked its purge."""
+    async with db.sessions() as session, session.begin():
+        await session.execute(update(Child).values(history_clearing_since=clock.wall()))
+    event = _event(family, clock=clock)
+    receipt = await ingest(_device(family), _batch(event))
+    assert receipt.rejected == [event.eid] and await _stored(db) == []

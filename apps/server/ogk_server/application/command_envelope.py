@@ -5,7 +5,7 @@ byte for byte the same (Ed25519 is deterministic), and the agent's used-id store
 as a harmless replay. Times are whole seconds in UTC with a ``Z``; ``actor_display`` is decrypted here
 and appears only for a command a parent sent.
 
-Owner: SV-Server · Task: T-044, T-094
+Owner: SV-Server · Task: T-044, T-094, T-046
 """
 
 from __future__ import annotations
@@ -67,20 +67,29 @@ class CommandSigner:
         }
         return self._envelope(body)
 
-    def sign_removal(
-        self, device_id: uuid.UUID, child_id: uuid.UUID, cmd_id: uuid.UUID, issued_at: datetime
+    def sign_row(
+        self, kind: str, device_id: uuid.UUID, child_id: uuid.UUID, cmd_id: uuid.UUID, issued_at: datetime
     ) -> SignedEnvelope:
-        """The ``deprovision`` of a ``device_removal`` row (T-094): same inputs, same bytes (D2)."""
+        """A command re-signed from a row (``deprovision`` T-094, ``purge`` T-046): same inputs, same bytes (D2).
+
+        No ``actor_display``: the server decided to send it, not a parent at that moment.
+        """
         body: dict[str, Any] = {
             "cmd_id": str(cmd_id),
             "device_id": str(device_id),
             "child_id": str(child_id),
-            "kind": DEPROVISION,
+            "kind": kind,
             "args": {},
             "issued_at": wire_time(issued_at),
             "not_after": wire_time(issued_at + COMMAND_LIFETIME),
         }
         return self._envelope(body)
+
+    def sign_removal(
+        self, device_id: uuid.UUID, child_id: uuid.UUID, cmd_id: uuid.UUID, issued_at: datetime
+    ) -> SignedEnvelope:
+        """The ``deprovision`` of a ``device_removal`` row (T-094)."""
+        return self.sign_row(DEPROVISION, device_id, child_id, cmd_id, issued_at)
 
     def _envelope(self, body: dict[str, Any]) -> SignedEnvelope:
         return SignedEnvelope(body=body, kid=self._signer.kid, sig=base64.b64encode(self._signer.sign(body)).decode())

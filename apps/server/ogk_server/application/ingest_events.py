@@ -5,9 +5,11 @@ batch comes back as ``duplicate`` and the agent deletes those rows from its outb
 
 A row is **rejected** (stored nowhere, the agent drops it, spec T-040 Q1) when its ``child_id`` is
 not bound to the authenticated device, or its ``ts`` has no UTC offset, lies more than
-``FUTURE_SKEW`` after server time or is older than ``RETENTION``. ``device_id`` is always the
-token's, never the body's (Q2). Logs carry counts only: never an ``eid``, ``ts``, ``subject`` or
-``child_id`` (CLAUDE.md, ARCH §9).
+``FUTURE_SKEW`` after server time or is older than ``RETENTION``, or while a ``purge`` of that child on
+this device is open (T-046, "Delete all my child's data": the PC's old outbox must not recreate the
+deleted rows; checked inside the write transaction that inserts, so a purge committed after the binding
+read still blocks them). ``device_id`` is always the token's, never the body's (Q2). Logs carry counts
+only: never an ``eid``, ``ts``, ``subject`` or ``child_id`` (CLAUDE.md, ARCH §9).
 
 Daily quota (security review M1): a batch first reserves its rows against ``EventQuota`` (atomic,
 so concurrent batches cannot overshoot). If they do not fit, the rows whose ``eid`` is already
@@ -17,7 +19,7 @@ batch refused with ``EventQuotaExceeded`` (429 until the next UTC midnight) befo
 written; the first refusal of the day is audited (``device.event_quota_exceeded``, device id
 only) and logged at WARNING. Rows given back (duplicates, a failed write) are released.
 
-Owner: SV-Server · Task: T-040
+Owner: SV-Server · Task: T-040, T-046
 """
 
 from __future__ import annotations
@@ -46,6 +48,7 @@ RETENTION = timedelta(days=90)  # PRIVACY.md §1: events older than this are nev
 
 CHILD_NOT_BOUND = "child_not_bound"
 TS_OUT_OF_WINDOW = "ts_out_of_window"
+PURGE_PENDING = "purge_pending"  # server-side reason only: the receipt's ``rejected`` already means "drop it"
 EVENT_QUOTA_AUDIT = "device.event_quota_exceeded"
 
 log = structlog.get_logger(__name__)
@@ -93,11 +96,12 @@ class IngestEvents:
                 rows[event.eid] = _row(event, device)
         reserved = await self._reserve(device, day, now, list(rows.values()))
         try:
-            inserted = await self._store(list(rows.values()))
+            inserted, gated = await self._store(device, list(rows.values()))
         except BaseException:
             self._quota.release(device.id, day, reserved)
             raise
         self._quota.release(device.id, day, max(0, reserved - len(inserted)))
+        rejected.update(dict.fromkeys(gated, PURGE_PENDING))
         receipt = _receipt(batch, rows, rejected, inserted)
         _log(device, receipt, Counter(rejected.values()))
         return receipt
@@ -114,19 +118,30 @@ class IngestEvents:
         await self._refuse(device, now)
         raise AssertionError("unreachable: _refuse always raises")  # pragma: no cover
 
-    async def _store(self, rows: list[EventRow]) -> set[uuid.UUID]:
-        """One write transaction; per bound child (≤ 3, T-084) one insert scoped to that child's view."""
+    async def _store(self, device: DeviceRecord, rows: list[EventRow]) -> tuple[set[uuid.UUID], set[uuid.UUID]]:
+        """One write transaction; per bound child (≤ 3, T-084) one insert scoped to that child's view.
+
+        Returns ``(inserted, gated)``: ``gated`` are the eids of children whose purge on this device is open,
+        or whose events the server is still deleting after a clear.
+        """
         by_child: dict[uuid.UUID, list[EventRow]] = {}
         for row in rows:
             by_child.setdefault(row.child_id, []).append(row)
         inserted: set[uuid.UUID] = set()
+        gated: set[uuid.UUID] = set()
         if not by_child:
-            return inserted
+            return inserted, gated
         async with self._uow as uow:
+            await uow.devices.lock_active(device.id)  # PostgreSQL: serialised with ClearChildHistory (T-046)
+            purging = await uow.purges.open_children(device.id)
+            purging |= await uow.history.clearing_among(set(by_child), Actor.system())  # events still going (I1)
             for child_id, child_rows in by_child.items():
+                if child_id in purging:
+                    gated.update(r.eid for r in child_rows)
+                    continue
                 inserted |= await uow.events.add_new(child_rows, Actor.child_view(child_id))
             await uow.commit()
-        return inserted
+        return inserted, gated
 
     async def _refuse(self, device: DeviceRecord, now: datetime) -> None:
         """Audit and log the first refusal of the server day, then raise ``EventQuotaExceeded``."""
@@ -199,6 +214,7 @@ def _log(device: DeviceRecord, receipt: EventBatchReceipt, reasons: Counter[str]
             rejected=rejected,
             child_not_bound=reasons[CHILD_NOT_BOUND],
             ts_out_of_window=reasons[TS_OUT_OF_WINDOW],
+            purge_pending=reasons[PURGE_PENDING],
         )
     else:
         log.debug("events_ingested", device_id=str(device.id), accepted=accepted, duplicate=duplicate, rejected=0)

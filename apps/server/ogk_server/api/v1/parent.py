@@ -3,7 +3,7 @@ the daily and weekly report (F3.2), the audit log (F4.4).
 
 ``PUT /children/{child_id}/policy`` (T-020), ``POST /children`` and ``POST /enroll-codes`` (T-050),
 ``DELETE /devices/{device_id}/profiles/{child_id}`` (T-094), ``GET /children/{child_id}/report/today`` and
-``/report/week`` (T-041), ``GET /children/{child_id}/audit`` (T-047).
+``/report/week`` (T-041), ``GET /children/{child_id}/audit`` (T-047), ``DELETE /children/{child_id}/data`` (T-046).
 
 Routes are thin: validate the body (Pydantic, ``extra="forbid"``, strict), rate-limit per IP before
 the body is read (300/min), call one use case, return its result. The parent comes from
@@ -11,7 +11,7 @@ the body is read (300/min), call one use case, return its result. The parent com
 client address is audited, never taken from the body. Logs carry ids and outcomes only: never the
 rules, the grids or the parent's name.
 
-Owner: SV-Server · Task: T-020, T-041, T-044, T-047, T-050, T-094
+Owner: SV-Server · Task: T-020, T-041, T-044, T-046, T-047, T-050, T-094
 """
 
 from __future__ import annotations
@@ -39,6 +39,7 @@ from ogk_server.application.children import CreateChild
 from ogk_server.application.command_status import GetCommandStatus
 from ogk_server.application.decide_request import DecideRequest
 from ogk_server.application.enroll import IssueEnrollCode
+from ogk_server.application.history import ClearChildHistory, ClearResult
 from ogk_server.application.policy_builder import PolicyBuilder
 from ogk_server.application.policy_edit import PolicyEdit
 from ogk_server.application.ports import Actor, UnitOfWork
@@ -287,6 +288,45 @@ def _deliver_unbind(request: Request, device_id: uuid.UUID, child_id: uuid.UUID,
         state.command_pusher.push(device_id, envelope)
     except Exception:
         log.warning("profile_unbound_push_failed", device_id=str(device_id))
+
+
+class ClearHistoryResponse(BaseModel):
+    """How many PCs were sent a ``purge`` (server-only model, not in ``messages.py``; spec T-046 D7)."""
+
+    devices: int
+
+
+def get_clear_history(request: Request, uow: UnitOfWork = Depends(get_uow)) -> ClearChildHistory:  # noqa: B008
+    state = request.app.state
+    return ClearChildHistory(uow, state.command_signer, state.clock)
+
+
+@router.delete("/children/{child_id}/data", status_code=202, response_model=ClearHistoryResponse)
+async def clear_child_history(
+    child_id: uuid.UUID,
+    request: Request,
+    actor: Actor = Depends(current_parent),  # noqa: B008
+    ip: str = Depends(client_ip),
+    use_case: ClearChildHistory = Depends(get_clear_history),  # noqa: B008
+) -> ClearHistoryResponse:
+    """The parent's "Delete all my child's data" (F3.4, T-046): 202 ``{devices}``, no request body.
+
+    401 no session; 403 ``csrf_failed``; 404 not your child; 422 a malformed id; 429 too many requests.
+    The history is gone on the server when this answers (the events in short batches after the
+    purges are pushed; if the request dies midway, the retention job finishes them within the hour);
+    each PC clears its queue when its ``purge`` arrives (pushed now, otherwise at its next heartbeat),
+    and its uploads for the child are refused until then.
+    """
+
+    async def push(result: ClearResult) -> None:
+        for device_id, envelope in result.envelopes:
+            try:
+                request.app.state.command_pusher.push(device_id, envelope)
+            except Exception:
+                log.warning("history_purge_push_failed", device_id=str(device_id))
+
+    result = await use_case(actor, child_id, ip, on_committed=push)
+    return ClearHistoryResponse(devices=result.devices)
 
 
 def get_command_status(request: Request, uow: UnitOfWork = Depends(get_read_uow)) -> GetCommandStatus:  # noqa: B008

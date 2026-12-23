@@ -1,1 +1,82 @@
-{# _today.html — Owner: SV-UI. All strings via t('key'); data from web/viewmodels.py. TODO: T-020/T-043/T-072 #}
+{# _today.html — Owner: SV-UI · Task: T-043. Today KPIs, devices, Top 10 apps & websites. #}
+<section class="kpi-grid">
+  <div class="card kpi-card">
+    <span class="muted">{{ t('dash.reports.used_today') }}</span>
+    <strong class="kpi-value">{{ display.used_text }}</strong>
+    <div class="progress-track" role="progressbar" aria-valuenow="{{ display.quota_pct }}" aria-valuemin="0" aria-valuemax="100">
+      <div class="progress-fill" style="width: {{ display.quota_pct }}%"></div>
+    </div>
+    <span class="muted">{{ display.quota_text }}</span>
+  </div>
+
+  <div class="card kpi-card">
+    <span class="muted">{{ t('dash.reports.blocked_today') }}</span>
+    <strong class="kpi-value">{{ display.blocked_text }}</strong>
+  </div>
+</section>
+
+<section class="card">
+  <h2>{{ t('dash.reports.devices_section') }}</h2>
+  {% if display.devices %}
+  <div class="rule-list">
+    {% for dev in display.devices %}
+    <div class="rule-row">
+      <div class="rule-meta">
+        <span class="rule-subject">{{ dev.hostname }}</span>
+        <span class="verdict-badge {{ 'verdict-allow' if dev.online else 'verdict-block' }}">
+          {{ t('dash.reports.device_online') if dev.online else t('dash.reports.device_offline') }}
+        </span>
+        {% if dev.policy_version is not none %}
+        <span class="cat-badge">v{{ dev.policy_version }}</span>
+        {% endif %}
+      </div>
+      <span class="muted">{{ t('dash.reports.device_last_seen', when=dev.last_seen_text) }}</span>
+    </div>
+    {% endfor %}
+  </div>
+  {% else %}
+  <p class="muted">{{ t('dash.reports.no_devices') }}</p>
+  {% endif %}
+</section>
+
+<section class="usage-columns">
+  <div class="card">
+    <h2>{{ t('dash.reports.top_apps') }}</h2>
+    {% if display.top_apps %}
+    <div class="usage-list">
+      {% for item in display.top_apps %}
+      <div class="usage-item">
+        <div class="usage-row-head">
+          <span class="rule-subject">{{ item.subject }}</span>
+          <span class="cat-badge">{{ item.category_label }}</span>
+          <span class="usage-time">{{ item.duration_text }}</span>
+        </div>
+        <div class="bar-track"><div class="bar-fill" style="width: {{ item.percent }}%"></div></div>
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="muted">{{ t('dash.reports.empty_apps') }}</p>
+    {% endif %}
+  </div>
+
+  <div class="card">
+    <h2>{{ t('dash.reports.top_domains') }}</h2>
+    {% if display.top_domains %}
+    <div class="usage-list">
+      {% for item in display.top_domains %}
+      <div class="usage-item">
+        <div class="usage-row-head">
+          <span class="rule-subject">{{ item.subject }}</span>
+          <span class="cat-badge">{{ item.category_label }}</span>
+          <span class="usage-time">{{ item.duration_text }}</span>
+        </div>
+        <div class="bar-track"><div class="bar-fill bar-fill-alt" style="width: {{ item.percent }}%"></div></div>
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="muted">{{ t('dash.reports.empty_domains') }}</p>
+    {% endif %}
+  </div>
+</section>

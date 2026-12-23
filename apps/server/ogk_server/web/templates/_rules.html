@@ -1,1 +1,192 @@
-{# _rules.html — Owner: SV-UI. All strings via t('key'); data from web/viewmodels.py. TODO: T-020/T-043/T-072 #}
+{# _rules.html — Owner: SV-UI · Task: T-035. Rules management partial (RulesPageVM). #}
+<div
+  id="rules-panel"
+  data-child-id="{{ vm.child_id }}"
+  data-policy-version="{{ vm.policy_version }}"
+  data-api-mode="{{ '1' if use_api_rules else '0' }}"
+  data-err-nt6="{{ t('dash.rules.err_nt6') }}"
+  data-err-conflict="{{ t('dash.rules.err_conflict') }}"
+  data-err-limit="{{ t('dash.rules.err_limit') }}"
+  data-err-invalid="{{ t('dash.rules.err_invalid') }}"
+  data-err-csrf="{{ t('auth.error.csrf_failed') }}"
+  data-err-network="{{ t('dash.err.network') }}"
+  data-msg-saved="{{ t('dash.rules.saved') }}"
+>
+  {% if partial_toast %}{% set toast = partial_toast %}{% include '_toast.html' %}{% endif %}
+  <div class="toast toast-error" role="alert" data-rules-error hidden></div>
+  <div class="page-head">
+    <p class="transparency-note">{{ t('dash.confirm.visible_to_child') }}</p>
+    <span class="version-pill">{{ t('dash.rules.version', version=vm.policy_version) }}</span>
+  </div>
+
+  <section class="card">
+    <h2>{{ t('dash.rules.preset_section') }}</h2>
+    <div class="rules-top-grid">
+      <form method="post" action="/web/demo/rules" data-rule-form="preset" class="rule-box">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="rule_action" value="preset">
+        <input type="hidden" name="preset" value="6-11">
+        <input type="hidden" name="base_version" value="{{ vm.policy_version }}">
+        <p class="muted">{{ t('dash.rules.preset_hint') }}</p>
+        <button class="btn btn-secondary" type="submit">{{ t('dash.rules.preset_6_11') }}</button>
+      </form>
+
+      <form method="post" action="/web/demo/rules" data-rule-form="safesearch" class="rule-box">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="rule_action" value="safesearch">
+        <div class="field">
+          <label for="rules-safesearch">{{ t('dash.rules.safesearch_label') }}</label>
+          <div class="inline-controls">
+            <select id="rules-safesearch" name="level">
+              <option value="strict" {% if vm.safesearch == 'strict' %}selected{% endif %}>{{ t('dash.rules.safesearch_strict') }}</option>
+              <option value="moderate" {% if vm.safesearch == 'moderate' %}selected{% endif %}>{{ t('dash.rules.safesearch_moderate') }}</option>
+              <option value="off" {% if vm.safesearch == 'off' %}selected{% endif %}>{{ t('dash.rules.safesearch_off') }}</option>
+            </select>
+            <button class="btn btn-primary" type="submit">{{ t('dash.rules.update') }}</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>{{ t('dash.rules.categories_section') }}</h2>
+    <div class="rule-list">
+      {% for item in vm.categories %}
+      <form method="post" action="/web/demo/rules" data-rule-form="category" class="rule-row">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="rule_action" value="category">
+        <input type="hidden" name="category" value="{{ item.category }}">
+        <span class="rule-subject">{{ t('category.' ~ item.category) }}</span>
+        <div class="rule-controls">
+          <select name="verdict" aria-label="{{ t('category.' ~ item.category) }}">
+            {% for v in ('allow', 'limit', 'block') %}
+            <option value="{{ v }}" {% if item.verdict == v %}selected{% endif %}>{{ t('dash.verdict.' ~ v) }}</option>
+            {% endfor %}
+          </select>
+          <input
+            name="budget_min"
+            type="number"
+            min="0"
+            max="1440"
+            value="{{ item.budget_min if item.budget_min is not none else '' }}"
+            placeholder="{{ t('dash.schedule.budget_unlimited') }}"
+            aria-label="{{ t('category.' ~ item.category) }} {{ t('dash.schedule.minutes_unit') }}"
+          >
+          <button class="btn btn-secondary" type="submit">{{ t('dash.rules.update') }}</button>
+        </div>
+      </form>
+      {% endfor %}
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="section-head">
+      <h2>{{ t('dash.rules.domains_section') }}</h2>
+      <input
+        class="filter-input"
+        type="search"
+        data-filter-list="domains"
+        placeholder="{{ t('dash.rules.filter_placeholder') }}"
+        aria-label="{{ t('dash.rules.domains_section') }}"
+      >
+    </div>
+
+    <form method="post" action="/web/demo/rules" data-rule-form="domain_add" class="rule-add-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="rule_action" value="domain_add">
+      <input name="suffix" type="text" maxlength="253" required placeholder="{{ t('dash.rules.domain_placeholder') }}" aria-label="{{ t('dash.rules.domain_placeholder') }}">
+      <select name="category" aria-label="{{ t('dash.rules.categories_section') }}">
+        {% for cat in ('education', 'entertainment', 'social', 'games', 'adult', 'uncategorized') %}
+        <option value="{{ cat }}">{{ t('category.' ~ cat) }}</option>
+        {% endfor %}
+      </select>
+      <select name="verdict" aria-label="{{ t('dash.rules.domains_section') }}">
+        {% for v in ('allow', 'limit', 'block') %}
+        <option value="{{ v }}">{{ t('dash.verdict.' ~ v) }}</option>
+        {% endfor %}
+      </select>
+      <button class="btn btn-primary" type="submit">{{ t('dash.rules.add') }}</button>
+    </form>
+
+    {% if vm.domains %}
+    <div class="rule-list" data-list="domains">
+      {% for dom in vm.domains %}
+      <div class="rule-row" data-filter-item="{{ dom.suffix }}">
+        <div class="rule-meta">
+          <span class="rule-subject">{{ dom.suffix }}</span>
+          <span class="cat-badge">{{ t('category.' ~ dom.category) }}</span>
+          <span class="verdict-badge verdict-{{ dom.verdict }}">{{ t('dash.verdict.' ~ dom.verdict) }}</span>
+        </div>
+        <form method="post" action="/web/demo/rules" data-rule-form="domain_delete">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="rule_action" value="domain_delete">
+          <input type="hidden" name="suffix" value="{{ dom.suffix }}">
+          <button class="btn btn-secondary" type="submit">{{ t('dash.rules.remove') }}</button>
+        </form>
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="muted">{{ t('dash.rules.empty_domains') }}</p>
+    {% endif %}
+  </section>
+
+  <section class="card">
+    <div class="section-head">
+      <h2>{{ t('dash.rules.apps_section') }}</h2>
+      <input
+        class="filter-input"
+        type="search"
+        data-filter-list="apps"
+        placeholder="{{ t('dash.rules.filter_placeholder') }}"
+        aria-label="{{ t('dash.rules.apps_section') }}"
+      >
+    </div>
+
+    <form method="post" action="/web/demo/rules" data-rule-form="app_add" class="rule-add-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="rule_action" value="app_add">
+      <input name="exe" type="text" maxlength="255" required placeholder="{{ t('dash.rules.app_placeholder') }}" aria-label="{{ t('dash.rules.app_placeholder') }}">
+      <select name="category" aria-label="{{ t('dash.rules.categories_section') }}">
+        {% for cat in ('education', 'entertainment', 'social', 'games', 'adult', 'uncategorized') %}
+        <option value="{{ cat }}">{{ t('category.' ~ cat) }}</option>
+        {% endfor %}
+      </select>
+      <select name="verdict" aria-label="{{ t('dash.rules.apps_section') }}">
+        {% for v in ('allow', 'limit', 'block') %}
+        <option value="{{ v }}">{{ t('dash.verdict.' ~ v) }}</option>
+        {% endfor %}
+      </select>
+      <button class="btn btn-primary" type="submit">{{ t('dash.rules.add') }}</button>
+    </form>
+
+    {% if vm.apps %}
+    <div class="rule-list" data-list="apps">
+      {% for app_item in vm.apps %}
+      <div class="rule-row" data-filter-item="{{ app_item.name }}">
+        <div class="rule-meta">
+          <span class="rule-subject">{{ app_item.name }}</span>
+          {% if app_item.sha256 %}
+          <span class="hash-badge">sha256:{{ app_item.sha256[:8] }}</span>
+          {% endif %}
+          <span class="cat-badge">{{ t('category.' ~ app_item.category) }}</span>
+          <span class="verdict-badge verdict-{{ app_item.verdict }}">{{ t('dash.verdict.' ~ app_item.verdict) }}</span>
+        </div>
+        <form method="post" action="/web/demo/rules" data-rule-form="app_delete">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="rule_action" value="app_delete">
+          <input type="hidden" name="exe" value="{{ app_item.name }}">
+          {% if app_item.sha256 %}
+          <input type="hidden" name="sha256" value="{{ app_item.sha256 }}">
+          {% endif %}
+          <button class="btn btn-secondary" type="submit">{{ t('dash.rules.remove') }}</button>
+        </form>
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <p class="muted">{{ t('dash.rules.empty_apps') }}</p>
+    {% endif %}
+  </section>
+</div>
