@@ -10,16 +10,17 @@
 </head>
 <body>
   <header class="topbar">
-    <a class="brand" href="/web/demo/schedule">{{ t('app.name') }}</a>
+    <a class="brand" href="/web/demo/today">{{ t('app.name') }}</a>
     {% if not hide_nav %}
     {% if layout and layout.children %}
     <div class="lang-switch" role="group" aria-label="{{ t('dash.nav.children') }}">
       {% for child in layout.children %}
-      <a class="lang-pill" href="/web/demo/schedule" {% if child.id == layout.active_child_id %}aria-current="true"{% endif %}>{{ child.name }}</a>
+      <a class="lang-pill" href="/web/demo/today" {% if child.id == layout.active_child_id %}aria-current="true"{% endif %}>{{ child.name }}</a>
       {% endfor %}
     </div>
     {% endif %}
     <nav class="nav-links" aria-label="{{ t('dash.nav.label') }}">
+      <a class="nav-link" href="/web/demo/today" {% if active_nav == 'today' %}aria-current="page"{% endif %}>{{ t('dash.nav.today') }}</a>
       <a class="nav-link" href="/web/demo/schedule" {% if active_nav == 'schedule' %}aria-current="page"{% endif %}>{{ t('dash.nav.schedule') }}</a>
       <a class="nav-link" href="/web/demo/rules" {% if active_nav == 'rules' %}aria-current="page"{% endif %}>{{ t('dash.nav.rules') }}</a>
     </nav>

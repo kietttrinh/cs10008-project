@@ -1,1 +1,40 @@
-{# _requests.html — Owner: SV-UI. All strings via t('key'); data from web/viewmodels.py. TODO: T-020/T-043/T-072 #}
+{# _requests.html — Owner: SV-UI · Task: T-043. Pending child requests list with CSRF-safe demo actions. #}
+<section
+  id="requests-panel"
+  class="card"
+  data-err-csrf="{{ t('auth.error.csrf_failed') }}"
+  data-err-network="{{ t('dash.err.network') }}"
+>
+  <h2>{{ t('dash.reports.requests_section') }}</h2>
+  {% if partial_toast %}{% set toast = partial_toast %}{% include '_toast.html' %}{% endif %}
+  <div class="toast toast-error" role="alert" data-requests-error hidden></div>
+  {% if display.requests %}
+  <div class="rule-list">
+    {% for req in display.requests %}
+    <div class="rule-row">
+      <div class="rule-meta">
+        <span class="rule-subject">{{ req.summary_text }}</span>
+        {% if req.reason_text %}
+        <span class="cat-badge">{{ req.reason_text }}</span>
+        {% endif %}
+        <span class="muted">{{ req.created_text }}</span>
+      </div>
+      <div class="inline-controls">
+        <form method="post" action="/web/demo/requests/{{ req.id }}{{ lang_qs | default('') }}" data-request-form>
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="decision" value="approve">
+          <button class="btn btn-primary" type="submit">{{ t('dash.reports.req_approve') }}</button>
+        </form>
+        <form method="post" action="/web/demo/requests/{{ req.id }}{{ lang_qs | default('') }}" data-request-form>
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="decision" value="reject">
+          <button class="btn btn-secondary" type="submit">{{ t('dash.reports.req_reject') }}</button>
+        </form>
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+  {% else %}
+  <p class="muted">{{ t('dash.reports.no_requests') }}</p>
+  {% endif %}
+</section>
