@@ -19,6 +19,7 @@ from fastapi import APIRouter, Depends, Query, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from ogk_core.protocol.messages import (
+    ChildRequestUpload,
     CommandAck,
     EnrollRequest,
     EnrollResponse,
@@ -43,6 +44,7 @@ from ogk_server.application.heartbeat import HeartbeatError, RecordHeartbeat
 from ogk_server.application.ingest_events import IngestEvents
 from ogk_server.application.policy_sync import GetLatestPolicy, PolicyNotModified
 from ogk_server.application.ports import DeviceRecord, UnitOfWork
+from ogk_server.application.requests import SubmitRequest
 from ogk_server.application.tokens import RefreshDeviceTokens
 from ogk_server.auth.deps import current_device, verified_device_id
 from ogk_server.infra.uow import get_read_uow, get_uow
@@ -275,8 +277,43 @@ async def events_batch(
     return await use_case(device, batch)
 
 
+async def request_rate_limit(request: Request) -> None:
+    """Burst 6, then one every 10 s per device (spec T-048 §2.1), before the body; same order as the ack's."""
+    wait = request.app.state.request_limiter.acquire(str(verified_device_id(request)))
+    if wait:
+        raise RateLimited(retry_after=wait)
+
+
+request_router = APIRouter(route_class=limited_before_the_body(request_rate_limit))
+
+
+def get_submit_request(request: Request, uow: UnitOfWork = Depends(get_uow)) -> SubmitRequest:  # noqa: B008
+    state = request.app.state
+    return SubmitRequest(uow, state.command_signer, state.command_pusher, state.field_cipher, state.clock)
+
+
+@request_router.post("/requests", status_code=status.HTTP_201_CREATED, response_model=None)
+async def child_request(
+    body: ChildRequestUpload,
+    device: DeviceRecord = Depends(current_device),  # noqa: B008
+    use_case: SubmitRequest = Depends(get_submit_request),  # noqa: B008
+) -> JSONResponse:
+    """The child asks for time or reports a wrong block (NT3): 201 ``{"status": "pending"}``.
+
+    A repeat of the same request by the same device (a lost answer) is 200 with the stored state:
+    ``pending``, ``approved`` + ``minutes``, or ``rejected`` + ``reason_code``. Errors, all problem bodies:
+    401; 404 ``child_not_bound``; 409 ``eid_conflict`` (the ``eid`` belongs to another device or another
+    request), ``request_pending`` (one pending ``more_time`` per child), ``too_many_pending`` (20 reports);
+    422; 429 ``rate_limited``. ``device_id`` comes from the token, never from the body.
+    """
+    result = await use_case(device, body)
+    code = status.HTTP_201_CREATED if result.created else status.HTTP_200_OK
+    return JSONResponse(result.reply.wire(), status_code=code, headers={"Cache-Control": "no-store"})
+
+
 router.include_router(enroll_router)
 router.include_router(refresh_router)
 router.include_router(heartbeat_router)
 router.include_router(ack_router)
 router.include_router(events_router)
+router.include_router(request_router)

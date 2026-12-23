@@ -63,7 +63,7 @@ mindmap
 3. **Server làm sao gửi lệnh "khóa ngay" xuống máy trẻ đang sau NAT?**
    Không thể mở kết nối từ ngoài vào (NAT không có ánh xạ). Agent mở sẵn kết nối WSS ra server và giữ nó (ping 25 s để ánh xạ NAT không hết hạn); server đẩy lệnh qua kết nối có sẵn. Độ trễ ≈ ½ RTT.
 
-4. **Một heartbeat có bao nhiêu byte trên dây? Hiệu suất?** → [03 §2](03_NETWORK_ANALYSIS.md): ~250 B payload, ~375 B trên Ethernet, ~67%; keep-alive tiết kiệm 4–6 KB mỗi lần so với mở kết nối mới.
+4. **Một heartbeat có bao nhiêu byte trên dây? Hiệu suất?** → [03 §2](03_NETWORK_ANALYSIS.md): ~250 B payload, ~665 B trên Ethernet, ~38% (token bearer không bao giờ được HPACK nén); keep-alive tiết kiệm 4–6 KB mỗi lần so với mở kết nối mới.
 
 5. **Vì sao DNS dùng UDP? Khi nào dùng TCP?** Nhỏ, 1 RTT, không bắt tay; mất thì hỏi lại. TCP khi phản hồi bị cắt (TC=1) hoặc zone transfer. DnsGuard phải nghe cả hai.
 

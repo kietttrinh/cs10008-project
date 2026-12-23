@@ -34,6 +34,7 @@ from ogk_server.api.v1.parent import router as parent_router
 from ogk_server.api.v1.rules import router as rules_router
 from ogk_server.api.v1.ws import router as ws_router
 from ogk_server.application.command_envelope import CommandSigner
+from ogk_server.application.expire_requests import ExpireRequests
 from ogk_server.application.login import new_unknown_account_throttle
 from ogk_server.application.presets import PresetCatalog
 from ogk_server.application.removals import ExpireIdleDevices
@@ -62,6 +63,7 @@ from ogk_server.web.routes import pages as web_pages
 from ogk_server.web.routes import router as web_router
 from ogk_server.workers.idle_devices import IdleDeviceWorker
 from ogk_server.workers.policy_renewal import PolicyRenewalWorker
+from ogk_server.workers.request_expiry import RequestExpiryWorker
 from ogk_server.workers.rollup import RollupWorker
 from ogk_server.workers.socket_sweeper import SocketSweeper
 
@@ -75,6 +77,8 @@ COMMAND_BURST = 5  # per device: 5 at once, then one every 30 s (spec T-044 D7)
 COMMAND_REFILL_SEC = 30
 ACK_PER_MINUTE = 30  # per device (spec T-044 D7)
 ACK_BURST = 10
+REQUEST_PER_MINUTE = 6  # per device: a child request (spec T-048 §2.1); the agent itself spaces reports 30 s
+REQUEST_BURST = 6
 WS_CONNECT_PER_MINUTE = 6  # per device (spec T-044 D7): a reconnect storm after a server restart
 WS_CONNECT_BURST = 3
 EVENTS_PER_MINUTE = 10  # 04 §5, spec T-040 Q3: a long outbox (100 batches) drains in about 10 minutes
@@ -139,6 +143,7 @@ def _lifespan(settings: Settings | None, clock: Clock | None) -> Lifespan:
             started = (
                 _start_renewal(app, current),
                 _start_rollup(app, current),
+                _start_request_expiry(app, current),
                 _start_idle_sweep(app, current),
                 _start_sweeper(app),
             )
@@ -209,6 +214,9 @@ def _wire_limiters(state: State, clock: Clock) -> None:
     state.ack_limiter = TokenBucketLimiter(  # per device: 10 at once, then one every 2 s
         capacity=ACK_BURST, period_sec=60 * ACK_BURST / ACK_PER_MINUTE, clock=clock
     )
+    state.request_limiter = TokenBucketLimiter(  # per device: 6 at once, then one every 10 s
+        capacity=REQUEST_BURST, period_sec=60 * REQUEST_BURST / REQUEST_PER_MINUTE, clock=clock
+    )
     state.ws_connect_limiter = TokenBucketLimiter(  # per device: 3 at once, then one every 10 s
         capacity=WS_CONNECT_BURST, period_sec=60 * WS_CONNECT_BURST / WS_CONNECT_PER_MINUTE, clock=clock
     )
@@ -243,6 +251,21 @@ def _start_rollup(app: FastAPI, settings: Settings) -> asyncio.Task[None] | None
     reads = SqlUnitOfWork(state.db.read_sessions, state.clock, read_only=True)  # reads never queue for the write lock
     roll_up = RollUpUsage(SqlUnitOfWork(state.db.sessions, state.clock), state.clock, reads)
     return asyncio.create_task(RollupWorker(roll_up, settings.rollup_sec).run())
+
+
+def _start_request_expiry(app: FastAPI, settings: Settings) -> asyncio.Task[None] | None:
+    """Expires unanswered child requests (NT3, spec T-048 D3); ``OGK_REQUEST_SWEEP_SEC=0`` turns it off."""
+    if settings.request_sweep_sec == 0:
+        return None
+    state = app.state
+    expire = ExpireRequests(
+        SqlUnitOfWork(state.db.sessions, state.clock),
+        state.command_signer,
+        state.command_pusher,
+        state.field_cipher,
+        state.clock,
+    )
+    return asyncio.create_task(RequestExpiryWorker(expire, settings.request_sweep_sec).run())
 
 
 def _start_idle_sweep(app: FastAPI, settings: Settings) -> asyncio.Task[None] | None:
