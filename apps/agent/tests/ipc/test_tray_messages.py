@@ -115,6 +115,31 @@ def test_nt5_changes_reply_never_exceeds_100() -> None:
     assert skipped == 1
 
 
+def test_nt5_changes_older_valid_row_backfills_behind_many_invalid_rows() -> None:
+    """A hand-edited log: 300 newer rows fail validation, one older row is fine. It must still be shown."""
+    rows = [_audit_view(index) for index in reversed(range(301))]
+    for row in rows[:300]:
+        row["ts"] = "2026-04-15T19:30:00"  # naive: rejected by the builder, accepted by the store
+    report, skipped = tray_messages.changes_report(rows)
+    assert report.items == [ipc.AuditItemView.model_validate(rows[300])]
+    assert skipped == 300
+
+
+def test_nt5_changes_stops_validating_after_100_valid_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    rows = [_audit_view(index % 1000) for index in range(5000)]
+    seen: list[int] = []
+    real = tray_messages._changes_item
+
+    def counting(view: RuleChangeView) -> ipc.AuditItemView:
+        seen.append(1)
+        return real(view)
+
+    monkeypatch.setattr(tray_messages, "_changes_item", counting)
+    report, skipped = tray_messages.changes_report(rows)
+    assert len(report.items) == 100 and skipped == 0
+    assert len(seen) == 100  # the other 4900 rows were never examined
+
+
 def test_nt5_mixed_log_99_valid_1_naive_ts() -> None:
     rows = [_audit_view(index) for index in reversed(range(100))]
     rows[0]["ts"] = "2026-04-15T19:30:00"

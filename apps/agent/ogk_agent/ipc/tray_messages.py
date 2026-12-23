@@ -232,17 +232,23 @@ def _changes_item(view: RuleChangeView) -> ipc.AuditItemView:
     return item.model_copy(update={"params": params, "target": target})
 
 
+_MAX_CHANGES = 100  # the tray shows at most this many items
+
+
 def changes_report(views: Sequence[RuleChangeView], *, total_rejected: int = 0) -> tuple[ipc.PolicyChanges, int]:
-    """Build one frame from newest-first views and add invalid views to the rejected count."""
+    """Build one frame from newest-first views and add invalid views to the rejected count.
+
+    Rows are examined newest first until 100 valid ones are found, so older valid rows backfill rejected
+    ones and a huge log is never validated in full. The returned count covers the rows examined.
+    """
     items: list[ipc.AuditItemView] = []
     for view in views:
+        if len(items) >= _MAX_CHANGES:
+            break  # enough valid rows: the older ones are not examined, so they are not counted as rejected
         try:
-            item = _changes_item(view)
+            items.append(_changes_item(view))
         except ValueError:
             total_rejected += 1
-            continue
-        if len(items) < 100:
-            items.append(item)
 
     # Removing only the oldest item each time keeps the longest prefix that fits.
     report = ipc.PolicyChanges(items=items)
