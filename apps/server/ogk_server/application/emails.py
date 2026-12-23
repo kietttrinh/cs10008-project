@@ -15,6 +15,9 @@ import re
 import unicodedata
 
 EMAIL_MAX_BYTES = 254  # RFC 5321 path limit, counted in UTF-8 bytes (not characters)
+LOCAL_MAX_BYTES = 64  # RFC 5321 §4.5.3.1.1
+# Source routing (``a%b@relay``, UUCP ``a!b``): such an address names another mailbox (review #145).
+_ROUTING = frozenset("%!")
 # Header syntax (display names, groups, lists, comments, quoting, literals): a mail must go to exactly
 # the address that was checked and hashed, never to one parsed out of it (T-085 sec-review M1).
 _HEADER_SYNTAX = frozenset('<>()[],;:"\\')
@@ -36,14 +39,27 @@ def normalise_email(value: str) -> str:
 
 
 def is_valid_email(normalised: str) -> bool:
-    """Shape only, on the output of ``normalise_email``: ≤ 254 UTF-8 bytes, one ``@``, a non-empty
-    local part with no whitespace, control/format characters, header syntax (``<>()[],;:"\\``) or
-    encoded word (``=?``), and a domain of ASCII LDH labels (no trailing dot, no IDN U-labels)."""
+    """Shape only, on the output of ``normalise_email``: ≤ 254 UTF-8 bytes, one ``@``, a local part of
+    1 to 64 bytes with no whitespace, control/format characters, header syntax (``<>()[],;:"\\``),
+    encoded word (``=?``), routing (``%!``) or empty dot-separated part, and a domain of at least two
+    ASCII LDH labels whose last is not numeric (no trailing dot, no IDN U-labels, no IP address)."""
     if len(normalised.encode()) > EMAIL_MAX_BYTES or normalised.count("@") != 1:
         return False
     local, domain = normalised.split("@")
-    if not local or _ENCODED_WORD in local:
+    return _valid_local(local) and _valid_domain(domain)
+
+
+def _valid_local(local: str) -> bool:
+    if not 1 <= len(local.encode()) <= LOCAL_MAX_BYTES or _ENCODED_WORD in local or "" in local.split("."):
         return False
-    if any(ch.isspace() or ch in _HEADER_SYNTAX or unicodedata.category(ch) in ("Cc", "Cf") for ch in local):
+    return not any(
+        ch.isspace() or ch in _HEADER_SYNTAX or ch in _ROUTING or unicodedata.category(ch) in ("Cc", "Cf")
+        for ch in local
+    )
+
+
+def _valid_domain(domain: str) -> bool:
+    labels = domain.split(".")
+    if len(labels) < 2 or labels[-1].isdigit():
         return False
-    return all(_LDH_LABEL.fullmatch(label) for label in domain.split("."))
+    return all(_LDH_LABEL.fullmatch(label) for label in labels)

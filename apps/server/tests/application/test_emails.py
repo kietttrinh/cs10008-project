@@ -44,7 +44,7 @@ def test_normalise_email_is_idempotent_property(raw: str) -> None:
     assert normalise_email(once) == once
 
 
-@pytest.mark.parametrize("email", ["lan@ogk.example", "a@b", "mẹ.lan@ogk.example", "x+tag@ogk.test"])
+@pytest.mark.parametrize("email", ["lan@ogk.example", "mẹ.lan@ogk.example", "x+tag@ogk.test", "a.b.c@ogk.example"])
 def test_valid_emails(email: str) -> None:
     assert is_valid_email(normalise_email(email))
 
@@ -70,8 +70,34 @@ def test_invalid_emails(email: str) -> None:
     assert not is_valid_email(normalise_email(email))
 
 
+_LONG_DOMAIN = "x" * 63 + "." + "x" * 63 + "." + "x" * 56 + ".test"  # 189 characters
+
+
 def test_254_bytes_is_the_limit() -> None:
-    assert is_valid_email("a" * 242 + "@ogk.example")
+    assert len("a" * 64 + "@" + _LONG_DOMAIN) == 254
+    assert is_valid_email("a" * 64 + "@" + _LONG_DOMAIN)
+    assert not is_valid_email("a" * 64 + "@x" + _LONG_DOMAIN)
+
+
+@pytest.mark.parametrize(
+    "email",
+    [
+        "a" * 65 + "@ogk.example",  # local part over 64 octets (RFC 5321 §4.5.3.1.1)
+        "ệ" * 22 + "@ogk.example",  # 22 characters, 66 UTF-8 octets
+        ".lan@ogk.example",
+        "lan.@ogk.example",
+        "l..an@ogk.example",
+        "a@b",  # single-label domain
+        "a@localhost",
+        "a@ogk.123",  # numeric top-level label: an address, not a name
+        "a@127.0.0.1",
+        "a%b@ogk.example",  # source routing (RFC 5321 §2.3.11 "%-hack", UUCP "!")
+        "a!b@ogk.example",
+    ],
+)
+def test_email_shape_rejects_addresses_that_can_only_bounce(email: str) -> None:
+    """Review #145 round 2, nit: these never reach a mailbox; refuse them before a link is stored."""
+    assert not is_valid_email(normalise_email(email))
 
 
 @pytest.mark.parametrize(
