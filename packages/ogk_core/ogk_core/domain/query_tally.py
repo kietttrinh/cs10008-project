@@ -27,9 +27,11 @@ class QueryTally:
         self.dropped_sites = 0
 
     def observe(self, context: BucketContext, site: str, now: datetime) -> list[ClosedBucket]:
-        """Close elapsed buckets and mark this site's current minute as active."""
+        """Close elapsed buckets and those from other contexts before counting a query."""
         now = now.astimezone(UTC)
         closed = self.close_due(now)
+        # Drop unfinished minutes from the old context so both contexts cannot count the same minute.
+        closed.extend(self._close([key for key in self._open if key[1] != context], now))
         start, end = bucket_bounds(now, ZoneInfo(context.zone))
         bucket = self._open.setdefault((start, context), _QueryBucket(end))
         if site not in bucket.sites and len(bucket.sites) >= _MAX_SITES:

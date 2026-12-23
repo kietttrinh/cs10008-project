@@ -58,8 +58,28 @@ def test_query_tally_discards_only_the_requested_child() -> None:
     tally = QueryTally()
     other = BucketContext("other", "policy", "UTC")
     tally.observe(_CONTEXT, _SITE, _START)
-    tally.observe(other, _SITE, _START)
-    tally.discard(_CONTEXT.child_id)
+    tally.discard(other.child_id)
+    assert tally.close_due(_START + timedelta(hours=1)) == [ClosedBucket(_CONTEXT, _SITE, _START, 60)]
+    tally.observe(other, _SITE, _START + timedelta(hours=1))
+    tally.discard(other.child_id)
+    assert tally.close_due(_START + timedelta(hours=2)) == []
+
+
+def test_query_tally_context_change_drops_the_unfinished_minute() -> None:
+    tally = QueryTally()
+    other = BucketContext("other", "policy", "UTC")
+    tally.observe(_CONTEXT, _SITE, _START)
+    assert tally.observe(other, _SITE, _START) == []
+    assert tally.close_due(_START + timedelta(hours=1)) == [ClosedBucket(other, _SITE, _START, 60)]
+
+
+def test_query_tally_context_change_closes_completed_minutes_immediately() -> None:
+    tally = QueryTally()
+    other = BucketContext("child", "new-policy", "UTC")
+    tally.observe(_CONTEXT, _SITE, _START)
+    now = _START + timedelta(minutes=1)
+    tally.observe(_CONTEXT, _SITE, now)
+    assert tally.observe(other, _SITE, now) == [ClosedBucket(_CONTEXT, _SITE, _START, 60)]
     assert tally.close_due(_START + timedelta(hours=1)) == [ClosedBucket(other, _SITE, _START, 60)]
 
 

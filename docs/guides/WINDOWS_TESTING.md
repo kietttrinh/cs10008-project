@@ -795,16 +795,23 @@ Paste back the test results, the number of `app_stop` rows and their seconds, an
 
 ### T-103 stage 2 domain_query events
 
-The agent writes one `domain_query` row per registrable domain (eTLD+1) per hourly bucket, counting distinct trusted-time minutes with at least one allowed query × 60 (see 03 §5.8 and §5.9). Use a fresh test data folder and reserved test names (`*.example`, `*.test`, `*.invalid`) only.
+The agent writes one `domain_query` row per registrable domain (eTLD+1) per hourly bucket, counting distinct trusted-time minutes with at least one eligible allowed query (`A`, `AAAA` or `CNAME` of class `IN`, counted even if the answer is `NXDOMAIN` or `SERVFAIL`) × 60 (see 03 §5.8 and §5.9). A PC without a valid public-suffix snapshot silently records no site usage. Use a fresh test data folder and reserved test names (`*.example`, `*.test`, `*.invalid`) only.
 
-1. Run the Stage 2 unit and agent tests.
+1. Run the Stage 2 core and agent tests (both `test_registrable.py` and `test_query_tally.py` plus the agent tests).
 
    ```powershell
-   .\.venv\Scripts\python.exe -m pytest packages/ogk_core/tests/test_registrable.py -q
+   .\.venv\Scripts\python.exe -m pytest packages/ogk_core/tests/test_registrable.py packages/ogk_core/tests/test_query_tally.py -q
    .\.venv\Scripts\python.exe -m pytest apps/agent/tests -k "domain_query or query_tally or reporting_gate" -q
    ```
 
-2. Use the connected-agent setup under **T-014 / T-045 / T-053 connected agent** (wait for the first heartbeat so the clock has met the server, with an active policy and the tray stand-in connected). Resolve a reserved test name such as `www.news.example` through the agent's local DNS endpoint several minutes apart (for example two or three lookups separated by at least one full minute), then wait until the current minute turns over before stopping (the unfinished minute at a flush is dropped):
+2. Prepare the connected-agent data folder under **T-014 / T-045 / T-053 connected agent**. Before starting the agent, copy `data\public_suffix_snapshot.dat` to `$data\public_suffix_snapshot.dat` and append a single rule line `example` to that copy (the shipped snapshot has no rule for the reserved `example` TLD, and the agent loads `$data\public_suffix_snapshot.dat` before falling back to the checkout; never edit the tracked `data\public_suffix_snapshot.dat`):
+
+   ```powershell
+   Copy-Item "data\public_suffix_snapshot.dat" "$data\public_suffix_snapshot.dat"
+   Add-Content -Path "$data\public_suffix_snapshot.dat" -Value "example"
+   ```
+
+   Start the dev server, agent, and tray stand-in (`tray_stub.py`). Wait for the first heartbeat (so the clock has met the server), an active policy, and fresh user input (move the mouse or press a key), then **stop the dev server** so it does not drain `outbox.sqlite3` before you inspect it. Keep the positive lookups inside one hourly bucket: resolve `www.news.example` through the agent's local DNS endpoint several minutes apart (for example two or three lookups separated by at least one full minute; allowed `A`/`AAAA`/`CNAME` lookups count even if upstream returns `NXDOMAIN` or `SERVFAIL`, or when answered by an isolated lab resolver), then wait until the last queried minute turns over before stopping (the unfinished minute at a flush is dropped):
 
    ```powershell
    nslookup www.news.example 127.0.0.1
@@ -812,24 +819,31 @@ The agent writes one `domain_query` row per registrable domain (eTLD+1) per hour
 
    Stop the agent gracefully with Ctrl+C so the open bucket is flushed to the outbox.
 
-3. Read the queued `domain_query` rows from `$data\outbox.sqlite3` the same way the `app_stop` section does:
+3. Read the queued `domain_query` rows for the reserved test subject `news.example` from `$data\outbox.sqlite3`:
 
    ```powershell
    $db = "$data\outbox.sqlite3"
-   & .\.venv\Scripts\python.exe -c "import sqlite3,json,sys; rows=[json.loads(b) for (b,) in sqlite3.connect(sys.argv[1]).execute('select body from outbox')]; print([(r['type'], r['subject'], r['duration_sec']) for r in rows if r['type']=='domain_query'])" $db
+   & .\.venv\Scripts\python.exe -c "import sqlite3,json,sys; rows=[json.loads(b) for (b,) in sqlite3.connect(sys.argv[1]).execute('select body from outbox')]; print([(r['type'], r['subject'], r['duration_sec']) for r in rows if r['type']=='domain_query' and r['subject']=='news.example'])" $db
    ```
 
-   Expect one `domain_query` row whose `duration_sec` is a positive multiple of 60 (matching the completed minutes you queried) and whose `subject` has no host label (`news.example`, not `www.news.example`).
+   Expect one `domain_query` row for `news.example` whose `duration_sec` is a positive multiple of 60 (matching the completed minutes you queried) and whose `subject` has no host label (`news.example`, not `www.news.example`).
 
-4. Start the agent again (with the first heartbeat and tray stand-in connected). Schedule a delayed lookup for the same reserved name, lock the screen (`Win+L`) before it runs, wait for the lookup to execute and the minute to pass, then unlock and stop the agent gracefully with Ctrl+C:
+4. For the lock-screen check, restart the dev server and run the connected agent from the VM's **local console** with the dev tray stand-in flag (`debug --dev-tray`, without the external `tray_stub.py`): plain `debug` with `tray_stub.py` receives no Windows lock notification, whereas `--dev-tray` publishes lock and unlock events to `ReportingGate`.
+
+   ```powershell
+   $env:ProgramData = Join-Path $env:LOCALAPPDATA "OGK-connected-test"
+   .\.venv\Scripts\python.exe -m ogk_agent.service debug --dev-tray
+   ```
+
+   Wait for the first heartbeat, active policy, and fresh user input, then stop the dev server so the queue is preserved. Schedule a delayed lookup for `www.news.example`, lock the screen (`Win+L`) before it runs, wait for the lookup to execute and the minute to pass, then unlock and stop the agent gracefully with Ctrl+C:
 
    ```powershell
    Start-Sleep -Seconds 15; nslookup www.news.example 127.0.0.1
    ```
 
-   Read the outbox again with the command from step 3. Expect no new `domain_query` minute recorded while the screen was locked (the reporting gate is closed when the session is locked).
+   Read `$data\outbox.sqlite3` again with the command from step 3. Expect no new `domain_query` row or minute for `news.example` recorded while the screen was locked (the reporting gate is closed when the session is locked).
 
-Paste back the test results, the `domain_query` row count, reserved `subject` and `duration_sec` before and after the lock check. Omit account names and session numbers.
+Paste back the test results, the `domain_query` row count, reserved `subject` and `duration_sec` for `news.example` before and after the lock check. Omit account names and session numbers.
 
 ### Scripted demo scenarios
 

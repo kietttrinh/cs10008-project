@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Sequence
+from datetime import datetime
 
 import structlog
 from ogk_core.domain.query_tally import QueryTally
@@ -37,6 +38,7 @@ class DomainQueryUsage(Module):
         self._suffixes: PublicSuffixes | None = None
         self._tally = QueryTally()
         self._pending: list[ClosedBucket] = []
+        self._last_trusted: datetime | None = None
         self._context: BucketContext | None = None
         self._version = -1
         self._task: asyncio.Task[None] | None = None
@@ -64,12 +66,12 @@ class DomainQueryUsage(Module):
     def observe(self, qname: str, qtype: str, blocked: bool, nt6: bool) -> None:
         """Reduce an eligible query to its site before putting anything in the tally."""
         context, suffixes = self._context, self._suffixes
-        trusted = self.ctx.trusted_time
-        if blocked or nt6 or qtype not in {"A", "AAAA", "CNAME"}:
+        now = self._trusted_now()
+        if now is None or blocked or nt6 or qtype not in {"A", "AAAA", "CNAME"}:
             return
         if self._task is None or self._suspended or context is None or suffixes is None:
             return
-        if not trusted.has_server_time() or not self._gate.open():
+        if not self._gate.open():
             return
         if qname.lower().removesuffix(".").endswith((".arpa", ".local")):
             return
@@ -77,7 +79,7 @@ class DomainQueryUsage(Module):
         if site is None:
             return
         # The timer writes rows outside the reply handler, even if this query closed a bucket.
-        self._pending.extend(self._tally.observe(context, site, trusted.now()))
+        self._pending.extend(self._tally.observe(context, site, now))
 
     def discard(self) -> None:
         """Delete in-flight and closed-but-unwritten rows during a local purge."""
@@ -94,11 +96,10 @@ class DomainQueryUsage(Module):
         self._flush(elapsed_only=True)
 
     def _flush(self, *, elapsed_only: bool = False) -> None:
-        trusted = self.ctx.trusted_time
-        if not trusted.has_server_time():
-            return
         try:
-            now = trusted.now()
+            now = self._trusted_now()
+            if now is None:
+                return
             rows = self._pending
             self._pending = []
             rows.extend(self._tally.close_due(now) if elapsed_only else self._tally.flush_all(now))
@@ -110,6 +111,17 @@ class DomainQueryUsage(Module):
                 self._reported_drops += dropped
         except Exception:
             log.warning("dns_usage_flush_failed")
+
+    def _trusted_now(self) -> datetime | None:
+        trusted = self.ctx.trusted_time
+        if not trusted.has_server_time():
+            return None
+        now = trusted.now()
+        if self._last_trusted is not None and now < self._last_trusted:
+            # Even rows that already closed can have future timestamps after a correction.
+            self.discard()
+        self._last_trusted = now
+        return now
 
     async def _on_policy(self, event: PolicyActivated) -> None:
         policy = event.policy

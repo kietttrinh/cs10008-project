@@ -53,6 +53,13 @@ def test_registrable_with_injected_rules(name: str, expected: str | None) -> Non
     assert registrable_domain(name, _SUFFIXES) == expected
 
 
+def test_registrable_matches_unicode_suffix_rules_against_punycode_names() -> None:
+    suffixes = PublicSuffixes.parse("invalid\nbücher.invalid")
+    # The more specific rule must win even though the shorter suffix also matches.
+    assert registrable_domain("xn--bcher-kva.invalid", suffixes) is None
+    assert registrable_domain("www.shop.xn--bcher-kva.invalid", suffixes) == "shop.xn--bcher-kva.invalid"
+
+
 _LABEL = st.text(alphabet="aAbB012-", min_size=1, max_size=6)
 _NAMES = st.one_of(
     st.text(),
