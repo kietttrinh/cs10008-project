@@ -7,11 +7,11 @@ import importlib.util
 import io
 import os
 import pathlib
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from ogk_server.application.ports import Actor
+from ogk_server.application.ports import RETENTION_PRUNED, Actor
 from ogk_server.application.retention import STEPS, ApplyRetention
 from ogk_server.auth.email_lookup import EmailHasher
 from ogk_server.infra.audit import SqlAuditRepo
@@ -203,7 +203,11 @@ def test_f4_4_cli_verify_ok(database: pathlib.Path, capsys: pytest.CaptureFixtur
     first, last = _rows(database, AuditLog)
     code, out = _verify_line(capsys)
     assert code == 0
-    assert out == f"audit chain OK: 2 rows, seq {first.seq}-{last.seq}, last hash {last.hash.hex()}\n"
+    ok, note = out.splitlines()
+    assert ok == f"audit chain OK: 2 rows, seq {first.seq}-{last.seq}, last hash {last.hash.hex()}"
+    seq, digest, day = note.removeprefix("anchor to note: ").split(":")
+    assert (seq, digest) == (str(last.seq), last.hash.hex())
+    assert abs(date.fromisoformat(day) - datetime.now(UTC).date()) <= timedelta(days=1)  # the server's UTC date
 
 
 def test_f4_4_cli_verify_broken(database: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -236,7 +240,13 @@ def test_f4_4_cli_verify_anchor_with_another_hash(database: pathlib.Path, capsys
     assert (code, out.splitlines()[-1]) == (1, f"anchor mismatch at seq {last.seq}")
 
 
-@pytest.mark.parametrize("anchor", ["", "5", "5:", "x:" + "ab" * 32, "0:" + "ab" * 32, "5:" + "zz" * 32, "5:abcd"])
+@pytest.mark.parametrize(
+    "anchor",
+    [
+        "", "5", "5:", "x:" + "ab" * 32, "0:" + "ab" * 32, "5:" + "zz" * 32, "5:abcd",
+        "5:" + "ab" * 32 + ":", "5:" + "ab" * 32 + ":2026-13-01", "5:" + "ab" * 32 + ":yesterday",
+    ],
+)  # fmt: skip
 def test_f4_4_cli_verify_malformed_anchor_is_a_usage_error(anchor: str, capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as caught:
         tool.main(["verify-audit", "--anchor", anchor])
@@ -291,7 +301,7 @@ def test_f4_4_cli_verify_reports_a_dropped_trigger(database: pathlib.Path, capsy
 
 
 async def _pruned_log(database: pathlib.Path) -> str:
-    """A row ~400 days old (its ``seq:hash`` noted then), one of today, then the retention round."""
+    """A row ~400 days old (its ``seq:hash:date`` noted then), one of today, then the retention round."""
     now = datetime(2026, 12, 23, 9, 0, tzinfo=UTC)
     db = Database(f"sqlite+aiosqlite:///{database}")
     try:
@@ -300,7 +310,7 @@ async def _pruned_log(database: pathlib.Path) -> str:
                 await SqlAuditRepo(session, FixedClock(at)).append(Actor.system(), None, "test.row", "system:t")
         async with db.sessions() as session:
             old = (await session.scalars(select(AuditLog).order_by(AuditLog.seq).limit(1))).one()
-            anchor = f"{old.seq}:{old.hash.hex()}"
+            anchor = f"{old.seq}:{old.hash.hex()}:{old.ts.date().isoformat()}"
         clock = FixedClock(now)
         await ApplyRetention(SqlUnitOfWork(db.sessions, clock), clock, steps=(("audit", dict(STEPS)["audit"]),))()
     finally:
@@ -313,6 +323,43 @@ def test_f4_4_cli_verify_anchor_pruned_by_retention(database: pathlib.Path, caps
     code, out = _verify_line(capsys, "--anchor", anchor)
     assert out.splitlines()[0].startswith("audit chain OK: 2 rows")  # today's row + the anchor row
     assert (code, out.splitlines()[-1]) == (0, f"anchor pruned by retention at seq {anchor.split(':')[0]}")
+
+
+def test_f4_4_cli_verify_pruned_needs_the_noted_date(
+    database: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Without the date kept outside the server, a missing anchor row is a mismatch (security review M2)."""
+    anchor = asyncio.run(_pruned_log(database)).rsplit(":", 1)[0]
+    code, out = _verify_line(capsys, "--anchor", anchor)
+    assert (code, out.splitlines()[-1]) == (1, f"anchor mismatch at seq {anchor.split(':')[0]}")
+
+
+async def _forge_prune(database: pathlib.Path, through_seq: int) -> None:
+    db = Database(f"sqlite+aiosqlite:///{database}")
+    try:
+        async with db.sessions() as session, session.begin():
+            new = {"through_seq": through_seq, "through_hash": "00" * 32, "rows": 0}  # keeps the chain intact
+            await SqlAuditRepo(session, FixedClock(datetime.now(UTC))).append(
+                Actor.system(), None, RETENTION_PRUNED, "system:audit", new=new
+            )
+    finally:
+        await db.dispose()
+
+
+def test_f4_4_cli_verify_forged_prune_row_does_not_hide_a_cut_tail(
+    database: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Security review M2: someone who can drop the triggers cuts the anchored row and appends a chained
+    ``audit.retention_pruned`` row; a recent anchor date still reports the mismatch."""
+    _two_audit_rows(database)
+    _, last = _rows(database, AuditLog)
+    code, out = _verify_line(capsys)
+    anchor = out.splitlines()[-1].removeprefix("anchor to note: ")
+    _tamper(database, f"DELETE FROM audit_log WHERE seq = {last.seq}")
+    asyncio.run(_forge_prune(database, last.seq))
+    code, out = _verify_line(capsys, "--anchor", anchor)
+    assert out.splitlines()[0].startswith("audit chain OK")  # the forged row is chained: only the anchor sees it
+    assert (code, out.splitlines()[-1]) == (1, f"anchor mismatch at seq {last.seq}")
 
 
 # --- delete-account (T-046, T-085 §3.10 item 2) -------------------------------------------------

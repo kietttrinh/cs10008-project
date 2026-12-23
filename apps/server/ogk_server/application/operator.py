@@ -22,6 +22,7 @@ from __future__ import annotations
 import re
 import uuid
 from dataclasses import dataclass
+from datetime import date, timedelta
 
 from ogk_core.domain.clock import Clock
 
@@ -176,6 +177,20 @@ async def _status(u: UnitOfWork, parent_id: uuid.UUID, requested: bool, marked: 
     return DeletionStatus(True, children, len(devices), waiting, requested, marked)
 
 
+# The trigger lets a row be deleted only once it is older than 364 days (T-046 D3): an anchor noted more
+# recently than that cannot have lost its row to retention, whatever the database itself claims.
+ANCHOR_PRUNABLE_AFTER = timedelta(days=364)
+
+
+@dataclass(frozen=True)
+class AuditAnchor:
+    """``SEQ:HASH[:DATE]`` kept outside the server; ``noted_on`` is the server's UTC date when it was noted."""
+
+    seq: int
+    hash: bytes
+    noted_on: date | None = None
+
+
 @dataclass(frozen=True)
 class AuditVerification:
     """What ``verify-audit`` found: the chain report and, if an anchor was given, whether it still holds."""
@@ -185,6 +200,7 @@ class AuditVerification:
     anchor_ok: bool | None = None  # None when no anchor was given, or when retention deleted its row
     missing_triggers: tuple[str, ...] = ()  # append-only triggers no longer installed (review #138)
     anchor_pruned: bool = False  # the anchor's row is older than the 1-year retention and was deleted (T-046)
+    today: date | None = None  # the server's UTC date: the operator notes ``seq:hash:today``
 
     @property
     def ok(self) -> bool:
@@ -198,23 +214,33 @@ class VerifyAudit:
     what a chain cannot see by itself: a suffix rewritten with recomputed hashes, or a cut tail.
     It also reports append-only triggers that were dropped (a writer could then edit rows again). An
     anchor whose row the 1-year retention deleted is reported as pruned, not as a mismatch (T-046 D3):
-    the chain's start is then checked against the ``audit.retention_pruned`` row instead.
+    the chain's start is then checked against the ``audit.retention_pruned`` row instead. "Pruned" rests
+    on the date noted with the anchor, outside the server, never on that row alone: someone who can drop
+    the triggers could forge it (security review M2). Without a date, or with one younger than 364 days,
+    a missing anchor row is a mismatch.
     Read-only, writes no audit row, and the result holds no row content: the operator gets counts,
     sequence numbers and hashes (T-085 §3.10 item 2).
     """
 
-    def __init__(self, reader: UnitOfWork) -> None:
+    def __init__(self, reader: UnitOfWork, clock: Clock) -> None:
         self._reader = reader
+        self._clock = clock
 
-    async def __call__(self, anchor: tuple[int, bytes] | None = None) -> AuditVerification:
+    async def __call__(self, anchor: AuditAnchor | None = None) -> AuditVerification:
+        today = self._clock.wall().date()
         async with self._reader as r:
             report = await r.audit.verify_chain()
             missing = await r.audit.missing_triggers()
             if anchor is None:
-                return AuditVerification(report, missing_triggers=missing)
-            seq, expected = anchor
-            stored = await r.audit.hash_of(seq)
-            pruned = await r.audit.latest_prune()
-            if stored is None and pruned is not None and seq <= pruned[0]:  # gone by retention, not by tampering
-                return AuditVerification(report, seq, None, missing, anchor_pruned=True)
-            return AuditVerification(report, seq, stored == expected, missing)
+                return AuditVerification(report, missing_triggers=missing, today=today)
+            stored = await r.audit.hash_of(anchor.seq)
+            if stored is None and await self._prunable(r, anchor, today):  # gone by retention, not by tampering
+                return AuditVerification(report, anchor.seq, None, missing, anchor_pruned=True, today=today)
+            return AuditVerification(report, anchor.seq, stored == anchor.hash, missing, today=today)
+
+    @staticmethod
+    async def _prunable(r: UnitOfWork, anchor: AuditAnchor, today: date) -> bool:
+        if anchor.noted_on is None or anchor.noted_on >= today - ANCHOR_PRUNABLE_AFTER:
+            return False
+        pruned = await r.audit.latest_prune()
+        return pruned is not None and anchor.seq <= pruned[0]
