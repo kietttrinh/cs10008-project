@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import csv
 import ipaddress
-import itertools
 import json
 import re
 import sys
@@ -54,7 +53,10 @@ def find_nt6_allowlist(data_dir: Path | None = None) -> frozenset[str]:
 
 
 def find_public_suffixes(data_dir: Path) -> PublicSuffixes | None:
-    """Load the offline snapshot: the provisioned data folder, then an installed (frozen) build, then a checkout.
+    """Load the offline snapshot: the provisioned data folder, then either an installed build or a checkout.
+
+    Order: the provisioned data folder first; then, in an installed (frozen) build, only the folders of that
+    build, or, when running from source, the repository checkout. Never both (see `_bundled_files`).
 
     Why the frozen folders: the installed service has no repository above it, so without them every PC that
     ran the installer would silently record no `domain_query` rows (T-103).
@@ -153,8 +155,15 @@ def _checkout_allowlists() -> Iterator[Path]:
 
 
 def _bundled_files(filename: str) -> Iterator[Path]:
-    """Where a shipped data file can be: an installed (frozen) build first, then a source checkout."""
-    return itertools.chain(_frozen_files(filename), _checkout_files(filename))
+    """Where a shipped data file can be: the folders of an installed (frozen) build, or else a source checkout.
+
+    Why not both: a frozen service has no repository above it, but `C:\\data` (or any folder above the install)
+    can be created by a standard user. Searching it would let a child plant a list that the service trusts
+    whenever the bundled copy is missing, so an installed build looks only in its own folders.
+    """
+    if getattr(sys, "frozen", False):
+        return _frozen_files(filename)
+    return _checkout_files(filename)
 
 
 def _frozen_files(filename: str) -> Iterator[Path]:

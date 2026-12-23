@@ -271,6 +271,25 @@ def test_t103_frozen_public_suffix_snapshot_is_found_in_the_same_order_as_the_ot
     assert site("bundled") is None
 
 
+def test_t103_frozen_build_never_reads_a_data_folder_above_the_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A user-writable `C:\\data` above the module must not feed an installed service (T-103 review)."""
+    from ogk_agent.service import resources
+
+    provisioned, _, _ = _fake_frozen_install(tmp_path, monkeypatch)
+    planted = tmp_path / "data"  # what a standard user can create next to the install root
+    planted.mkdir()
+    (planted / "public_suffix_snapshot.dat").write_text("planted\n", encoding="utf-8")
+    (planted / "nt6_allowlist.json").write_text('{"domains":["planted.test"]}', encoding="utf-8")
+    (planted / "doh_endpoints.csv").write_text("host,ip,note\nplanted.test,192.0.2.7,x\n", encoding="utf-8")
+    monkeypatch.setattr(resources, "__file__", str(tmp_path / "ogk_agent" / "service" / "resources.py"))
+
+    assert resources.find_public_suffixes(provisioned) is None
+    assert resources.find_nt6_allowlist(provisioned) == frozenset()
+    assert resources.find_doh_endpoints(provisioned) == ()
+
+
 def test_t060_not_frozen_ignores_the_frozen_folders(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A stray `sys._MEIPASS` on a source checkout must not add a search folder."""
     from ogk_agent.service import resources
