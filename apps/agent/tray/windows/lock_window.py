@@ -145,10 +145,11 @@ def _create_restricted_web_view(parent: QWidget, allowed_fn: Callable[[], tuple[
         return None
 
     class _Nt6RestrictedPage(QWebEnginePage):
-        def acceptNavigationRequest(self, url: QUrl, nav_type: object, is_main_frame: bool) -> bool:
-            return is_allowed_help_url(url.toString(), allowed_fn())
+        def acceptNavigationRequest(self, url: QUrl | str, nav_type: object, is_main_frame: bool) -> bool:
+            raw_url = url.toString() if isinstance(url, QUrl) else url
+            return is_allowed_help_url(raw_url, allowed_fn())
 
-        def createWindow(self, _window_type: object) -> None:
+        def createWindow(self, _window_type: object) -> QWebEnginePage | None:  # type: ignore[override]
             return None
 
     view = QWebEngineView(parent)
@@ -335,7 +336,7 @@ class LockScreenWindow(QWidget):
             return
         while self._help_list_layout.count() > 1:
             item = self._help_list_layout.takeAt(0)
-            if (widget := item.widget()) is not None:
+            if item is not None and (widget := item.widget()) is not None:
                 widget.deleteLater()
         self.help_buttons.clear()
         for idx, domain in enumerate(domains):

@@ -186,11 +186,11 @@ class LockScreenPresenter:
                 reason_body = f"{reason_body} {self.tr.t('lock.set_by', set_by=self.decision.set_by)}"
         else:
             reason_title, reason_body = "", ""
+        req_kind: str = ""
+        req_text = ""
         if self._last_request_update is not None:
             req_kind = self._last_request_update.status
             req_text = format_update_message(self.tr, self._last_request_update)
-        else:
-            req_kind, req_text = "", ""
         selected_url = f"https://{self.selected_help_domain}/" if self.selected_help_domain else ""
         help_body = (
             self.tr.t("lock.help.panel_body", domain=self.selected_help_domain) if self.selected_help_domain else ""
