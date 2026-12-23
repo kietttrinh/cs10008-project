@@ -134,6 +134,7 @@ class ServerNotices(Module):
         # Two cooldowns on the monotonic clock. The 404 hold belongs to the binding (a new child may ask at
         # once); the backoff belongs to the server (switching users must not hammer a struggling server).
         self._unbound_until = 0.0
+        self._unbound_child: str | None = None  # the child the 404 hold belongs to
         self._backoff_until = 0.0
         self._failures = 0
         self._fetch: asyncio.Task[bool] | None = None
@@ -163,7 +164,6 @@ class ServerNotices(Module):
         """Start a new binding: drop the snapshot and the 404 hold. An old request's answer will be discarded."""
         self._generation += 1
         self._snapshot = None
-        self._unbound_until = 0.0
 
     async def start(self) -> None:
         """Allow fetching. The bus subscriptions were made in the constructor, so there is nothing to open."""
@@ -228,6 +228,10 @@ class ServerNotices(Module):
     async def _first_fetch(self) -> None:
         # A random delay spreads the first request of many PCs that started together.
         await self._sleep(self._uniform(0, _FIRST_FETCH_MAX_DELAY_SEC))
+        if self._child_id is None:
+            # The child went away while we waited: keep the trigger for the next policy that names one.
+            self._first_scheduled = False
+            return
         await self.refresh_if_stale()
 
     # ------------------------------------------------------------ one request
@@ -237,7 +241,10 @@ class ServerNotices(Module):
         return self._snapshot is not None and age < max_age_sec
 
     def _cooling_down(self) -> bool:
-        return self.ctx.clock.monotonic() < max(self._unbound_until, self._backoff_until)
+        now = self.ctx.clock.monotonic()
+        # The 404 hold is a fact about one child: another child may ask at once, the same child may not.
+        held = self._unbound_until if self._child_id == self._unbound_child else 0.0
+        return now < max(held, self._backoff_until)
 
     def _start_fetch(self, child_id: str) -> asyncio.Task[bool]:
         self._fetch_generation = self._generation
@@ -251,8 +258,8 @@ class ServerNotices(Module):
             outcome = await self._download(child_id)
         except Exception as error:
             outcome = error
-        if generation != self._generation:
-            return False  # an answer for an old binding changes nothing: no snapshot, no cooldown
+        if generation != self._generation or self._stopped:
+            return False  # an answer for an old binding, or after stop(), changes nothing
         before = (self._snapshot, self.state)
         if isinstance(outcome, Exception):
             self._apply_failure(outcome)
@@ -275,7 +282,9 @@ class ServerNotices(Module):
         self._snapshot = notices
         self._fetched_at = self.ctx.clock.monotonic()
         self._failures = 0
-        self._backoff_until = self._unbound_until = 0.0
+        self._backoff_until = 0.0
+        if self._unbound_child == self._child_id:
+            self._unbound_until, self._unbound_child = 0.0, None  # only this child's own hold ends
         # Only the allowed log keys (NT2): one count for what is shown, one for what the allowlist removed.
         log.info("server_notices_fetched", count=len(notices))
         if dropped:
@@ -286,7 +295,7 @@ class ServerNotices(Module):
         now = self.ctx.clock.monotonic()
         if failure.kind == "unbound":
             self._snapshot = None
-            self._unbound_until = now + _MAX_WAIT_SEC
+            self._unbound_child, self._unbound_until = self._child_id, now + _MAX_WAIT_SEC
         elif failure.kind == "rate":
             # The server's own wait plus jitter, so every PC that was told "60 s" does not return at 60.0 s.
             self._backoff_until = now + failure.wait_sec + self._uniform(0, _RATE_JITTER_SEC)

@@ -58,6 +58,12 @@ async def settle(rounds: int = 12) -> None:
         await asyncio.sleep(0)
 
 
+def httpx_status(code: int) -> httpx.HTTPStatusError:
+    """The error the real `SyncApi` raises for a 4xx or 5xx answer."""
+    request = httpx.Request("GET", "https://server.example.test/api/v1/notices")
+    return httpx.HTTPStatusError("status", request=request, response=httpx.Response(code, request=request))
+
+
 class FakeApi:
     """A stand-in for `SyncApi.request` that records calls and can hold the answer back."""
 
@@ -94,6 +100,7 @@ class Rig:
         self.ranges: list[tuple[float, float]] = []
         self.sleeps: list[float] = []
         self.block_sleep = False
+        self.sleep_gate: asyncio.Event | None = None
         self.module = ServerNotices(self.bus, self.ctx, api=api, uniform=self._uniform, sleep=self._sleep)
 
     def _uniform(self, low: float, high: float) -> float:
@@ -103,6 +110,8 @@ class Rig:
 
     async def _sleep(self, delay: float) -> None:
         self.sleeps.append(delay)
+        if self.sleep_gate is not None:
+            await self.sleep_gate.wait()
         if self.block_sleep:
             await asyncio.Event().wait()
 
@@ -262,6 +271,72 @@ async def test_nt5_notice_first_fetch_waits_for_the_child(tmp_path: Path) -> Non
     await settle()
     assert len(api.calls) == 1
     await rig.module.stop()
+
+
+async def test_nt5_notice_first_fetch_is_kept_when_the_child_vanishes_during_the_delay(tmp_path: Path) -> None:
+    api = FakeApi((200, ONE))
+    rig = Rig(api, tmp_path)
+    rig.sleep_gate = asyncio.Event()
+    await rig.module.start()
+    await rig.bind()
+    await rig.bus.publish(ServerContact(START))
+    await settle()  # the delayed task is now waiting
+    await rig.bind("")  # the PC falls back to the built-in policy: no child
+    rig.sleep_gate.set()
+    await settle()
+    assert api.calls == []  # nothing to ask, and the trigger was not used up
+    await rig.bind()
+    await settle()
+    assert len(api.calls) == 1
+    await rig.module.stop()
+
+
+async def test_nt5_notice_404_hold_follows_the_child_not_the_generation(tmp_path: Path) -> None:
+    api = FakeApi(httpx_status(404), (200, ONE))
+    rig = Rig(api, tmp_path)
+    await rig.bind()
+    await rig.refresh()
+    assert len(api.calls) == 1
+    rig.module.bump_generation()  # a console switch lands on the same child again
+    assert await rig.refresh() is False
+    assert len(api.calls) == 1  # the one-hour hold is a fact about this child, so it stays
+    await rig.bind(OTHER)  # another child is not held
+    await rig.refresh()
+    assert len(api.calls) == 2
+    await rig.bind()  # back to the held child: still held, nothing asked
+    await rig.refresh()
+    assert len(api.calls) == 2
+
+
+async def test_nt5_notice_answer_after_stop_is_not_applied(tmp_path: Path) -> None:
+    class StubbornApi:
+        """A transport that swallows the cancellation and still answers."""
+
+        def __init__(self) -> None:
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def request(self, method: str, path: str, *, limit: int, **_: object) -> tuple[int, bytes]:
+            self.started.set()
+            while not self.release.is_set():
+                try:
+                    await self.release.wait()
+                except asyncio.CancelledError:
+                    continue
+            return 200, ONE
+
+    api = StubbornApi()
+    rig = Rig(api, tmp_path)
+    await rig.module.start()
+    await rig.bind()
+    caller = asyncio.create_task(rig.refresh())
+    await api.started.wait()
+    stopper = asyncio.create_task(rig.module.stop())
+    await settle()
+    api.release.set()
+    await asyncio.gather(stopper, caller)
+    assert rig.module.state == "unavailable"
+    assert rig.module.snapshot() == ()
 
 
 async def test_nt5_notice_first_contact_is_rearmed_after_restart(tmp_path: Path) -> None:
