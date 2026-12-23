@@ -5,7 +5,24 @@
   const form = document.querySelector("[data-lang-form]");
   if (!form) return;
 
+  let bypassing = false;
+
+  function fallbackSubmit(submitter) {
+    bypassing = true;
+    if (typeof form.requestSubmit === "function") {
+      form.requestSubmit(submitter);
+      return;
+    }
+    const hidden = document.createElement("input");
+    hidden.type = "hidden";
+    hidden.name = "locale";
+    hidden.value = submitter.value;
+    form.appendChild(hidden);
+    form.submit();
+  }
+
   form.addEventListener("submit", async (ev) => {
+    if (bypassing) return;
     const submitter = ev.submitter;
     if (!submitter || submitter.name !== "locale") return;
     ev.preventDefault();
@@ -16,20 +33,24 @@
     body.set("locale", submitter.value);
 
     try {
-      const resp = await fetch(form.action, {
+      const resp = await fetch(form.getAttribute("action") || "/web/prefs/locale", {
         method: "POST",
         headers: { "X-CSRF-Token": csrf, "X-Requested-With": "fetch" },
         body,
       });
+      if (resp.status === 403) {
+        window.location.reload();
+        return;
+      }
       if (!resp.ok) {
-        form.submit();
+        fallbackSubmit(submitter);
         return;
       }
       const next = new URL(window.location.href);
       next.searchParams.delete("lang");
       window.location.replace(next.pathname + next.search + next.hash);
     } catch {
-      form.submit();
+      fallbackSubmit(submitter);
     }
   });
 })();
