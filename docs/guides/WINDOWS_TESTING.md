@@ -793,6 +793,44 @@ The agent writes one `app_stop` row per program per hour (see 03 §5.9). The pro
 
 Paste back the test results, the number of `app_stop` rows and their seconds, and the purge result. Omit account names, session numbers and program names.
 
+### T-103 stage 2 domain_query events
+
+The agent writes one `domain_query` row per registrable domain (eTLD+1) per hourly bucket, counting distinct trusted-time minutes with at least one allowed query × 60 (see 03 §5.8 and §5.9). Use a fresh test data folder and reserved test names (`*.example`, `*.test`, `*.invalid`) only.
+
+1. Run the Stage 2 unit and agent tests.
+
+   ```powershell
+   .\.venv\Scripts\python.exe -m pytest packages/ogk_core/tests/test_registrable.py -q
+   .\.venv\Scripts\python.exe -m pytest apps/agent/tests -k "domain_query or query_tally or reporting_gate" -q
+   ```
+
+2. Use the connected-agent setup under **T-014 / T-045 / T-053 connected agent** (wait for the first heartbeat so the clock has met the server, with an active policy and the tray stand-in connected). Resolve a reserved test name such as `www.news.example` through the agent's local DNS endpoint several minutes apart (for example two or three lookups separated by at least one full minute), then wait until the current minute turns over before stopping (the unfinished minute at a flush is dropped):
+
+   ```powershell
+   nslookup www.news.example 127.0.0.1
+   ```
+
+   Stop the agent gracefully with Ctrl+C so the open bucket is flushed to the outbox.
+
+3. Read the queued `domain_query` rows from `$data\outbox.sqlite3` the same way the `app_stop` section does:
+
+   ```powershell
+   $db = "$data\outbox.sqlite3"
+   & .\.venv\Scripts\python.exe -c "import sqlite3,json,sys; rows=[json.loads(b) for (b,) in sqlite3.connect(sys.argv[1]).execute('select body from outbox')]; print([(r['type'], r['subject'], r['duration_sec']) for r in rows if r['type']=='domain_query'])" $db
+   ```
+
+   Expect one `domain_query` row whose `duration_sec` is a positive multiple of 60 (matching the completed minutes you queried) and whose `subject` has no host label (`news.example`, not `www.news.example`).
+
+4. Start the agent again (with the first heartbeat and tray stand-in connected). Schedule a delayed lookup for the same reserved name, lock the screen (`Win+L`) before it runs, wait for the lookup to execute and the minute to pass, then unlock and stop the agent gracefully with Ctrl+C:
+
+   ```powershell
+   Start-Sleep -Seconds 15; nslookup www.news.example 127.0.0.1
+   ```
+
+   Read the outbox again with the command from step 3. Expect no new `domain_query` minute recorded while the screen was locked (the reporting gate is closed when the session is locked).
+
+Paste back the test results, the `domain_query` row count, reserved `subject` and `duration_sec` before and after the lock check. Omit account names and session numbers.
+
 ### Scripted demo scenarios
 
 When testing over Remote Desktop, you can run `demo_run.ps1` in one window and let `apps/agent/devkit/demo_auto.py` drive the verification checks in a second window without manual typing or watching a stopwatch by hand. Every status sample and the final `NAME | PASS/FAIL | detail` table are printed to the console and appended to `%LOCALAPPDATA%\OGK-demo\OGK\auto_report.txt`.

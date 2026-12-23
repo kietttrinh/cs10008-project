@@ -34,6 +34,7 @@ from ogk_agent.modules.dns_guard.pipeline import (
     Next,
     Pipeline,
     PolicyFilter,
+    QueryObserver,
     SafeSearchFilter,
     ValidateFilter,
     Verdict,
@@ -102,12 +103,10 @@ class _SwitchablePipeline(Pipeline):
     def __init__(self, common: list[DnsFilter], enforcement: list[DnsFilter], upstream: Next) -> None:
         super().__init__([*common, *enforcement], terminal=upstream)
         self.enforcing = True
-        self._forwarder = Pipeline(common, terminal=upstream)
+        self._forwarder_filters = common
 
-    async def run(self, req: DNSRecord) -> DNSRecord:
-        if self.enforcing:
-            return await super().run(req)
-        return await self._forwarder.run(req)
+    def _active_filters(self) -> list[DnsFilter]:
+        return self.filters if self.enforcing else self._forwarder_filters
 
 
 def _enforcement_filters(
@@ -318,6 +317,10 @@ class DnsGuard(Module):
         if self._pipeline.enforcing:
             self._policy.rules = rules
         self._cache.clear()  # also invalidates queries that are still waiting for the upstream
+
+    def set_query_observer(self, observer: QueryObserver) -> None:
+        """Connect reporting to both forwarding modes without adding a DNS filter."""
+        self._pipeline.observer = observer
 
     def flush_cache(self) -> None:
         """Forget every cached answer and invalidate queries still waiting for the upstream.

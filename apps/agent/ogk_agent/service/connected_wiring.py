@@ -24,12 +24,16 @@ from ogk_agent.modules.command_channel import ChannelEndpoint, CommandChannel
 from ogk_agent.modules.command_intake import AckResult, CommandIntake
 from ogk_agent.modules.command_registry import bus_registry
 from ogk_agent.modules.command_verifier import CommandVerifier
+from ogk_agent.modules.dns_guard.module import DnsGuard
+from ogk_agent.modules.domain_query_usage import DomainQueryUsage
 from ogk_agent.modules.event_recorder import EventRecorder
 from ogk_agent.modules.policy_engine import PolicyEngine
+from ogk_agent.modules.reporting_gate import ReportingGate
 from ogk_agent.modules.screen_time import ScreenTimeMeter
 from ogk_agent.modules.sync_client import HeartbeatStatus, SyncClient
 from ogk_agent.platform.fake.secrets import FakeSecretStore
 from ogk_agent.platform.ports import SecretStore
+from ogk_agent.platform.session_signals import SessionInfo
 from ogk_agent.service.bus_messages import CommandReceived
 from ogk_agent.service.config import AgentConfig, ConfigError
 from ogk_agent.service.event_bus import EventBus
@@ -143,6 +147,8 @@ def build_connected_modules(
     engine: PolicyEngine,
     gate: EnforcementGate,
     secrets: SecretStore | None,
+    dns_guard: DnsGuard | None = None,
+    sessions: SessionInfo | None = None,
 ) -> tuple[list[Module], list[Module]]:
     """Place the recorder before policy activation and network users after enforcement."""
     device_id, child_id = config.device_id, config.child_id
@@ -152,7 +158,8 @@ def build_connected_modules(
     resources = ConnectedResources(bus, ctx, platform=platform, outbox=outbox)
     recorder = EventRecorder(bus, ctx, outbox, device_id=device_id, child_id=child_id)
     meter.set_usage_sink(recorder.record_usage)  # closed hourly buckets become `app_stop` rows (T-103)
-    early: list[Module] = [resources, recorder]
+    domain_usage = _wire_domain_usage(dns_guard, recorder, sessions) if dns_guard is not None else None
+    early: list[Module] = [resources, recorder, *([domain_usage] if domain_usage is not None else [])]
     if not config.server_url or not keys:
         return early, []
     agent_version = _agent_version()
@@ -164,11 +171,21 @@ def build_connected_modules(
     store = secrets if secrets is not None else _secret_store(ctx.data_dir / "secrets", platform)
     api = SyncApi(client, TokenStore(store))
     resources.client, resources.api = client, api
-    intake = _make_intake(bus, ctx, device_id, keys, api, gate, engine, outbox, meter=meter, child_id=child_id)
+    intake = _make_intake(
+        bus, ctx, device_id, keys, api, gate, engine, outbox, meter=meter, child_id=child_id, domain_usage=domain_usage
+    )
     channel = _make_channel(bus, ctx, config, tls_context, agent_version, api, intake)
     sync = _make_sync(bus, ctx, outbox, api, device_id, agent_version, meter, engine, channel, intake)
-    # Stopping runs in reverse: the channel stops first, so a refresh command cannot reach a stopped sync client.
-    return early, [sync, channel]
+    return early, [sync, channel]  # Reverse shutdown stops commands before they can reach a stopped sync client.
+
+
+def _wire_domain_usage(guard: DnsGuard, recorder: EventRecorder, sessions: SessionInfo | None) -> DomainQueryUsage:
+    # Reverse shutdown stops DNS first, then flushes the tally while the outbox is still open.
+    bus, ctx = recorder.bus, recorder.ctx
+    gate = ReportingGate(bus, ctx.clock.monotonic, session_info=sessions)
+    usage = DomainQueryUsage(bus, ctx, gate, recorder.record_domain_usage)
+    guard.set_query_observer(usage.observe)
+    return usage
 
 
 def _make_intake(
@@ -183,10 +200,12 @@ def _make_intake(
     *,
     meter: ScreenTimeMeter,
     child_id: str | None = None,
+    domain_usage: DomainQueryUsage | None = None,
 ) -> CommandIntake:
     def clear_local_data() -> None:
-        # If the outbox cannot be cleared, leave the usage ledger in place.
-        outbox.clear()
+        outbox.clear()  # If clearing fails, leave the ledgers in place.
+        if domain_usage is not None:
+            domain_usage.discard()
         meter.clear_usage()
 
     registry = bus_registry(bus, clear_outbox=clear_local_data)
@@ -201,14 +220,11 @@ def _make_intake(
     )
 
     def refusal(kind: str) -> str | None:
-        # Allowlist: a kind added later needs a gate and a policy unless listed here.
-        # Purge must always work, because it deletes data.
-        if kind not in ("refresh_policy", "purge"):
-            if not gate.is_open:
-                return "gate_closed"
-            if engine.active_policy is None:
-                return "no_policy"
-        return None
+        if kind in ("refresh_policy", "purge"):  # These commands must also work before enforcement starts.
+            return None
+        if not gate.is_open:
+            return "gate_closed"
+        return "no_policy" if engine.active_policy is None else None
 
     async def acknowledge(cmd_id: str, result: AckResult, code: str) -> None:
         body = json.dumps({"result": result, "code": code}).encode("utf-8")

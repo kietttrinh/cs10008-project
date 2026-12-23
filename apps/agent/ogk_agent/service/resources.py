@@ -16,6 +16,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import structlog
+from ogk_core.domain.registrable import PublicSuffixes
 
 from ogk_agent.platform.ports import DohEndpoint
 from ogk_agent.service.config import normalize_host
@@ -50,6 +51,23 @@ def find_nt6_allowlist(data_dir: Path | None = None) -> frozenset[str]:
         log.warning("nt6_list_invalid", code="nt6_list_invalid")
     log.warning("nt6_list_missing", code="nt6_list_missing")
     return frozenset()
+
+
+def find_public_suffixes(data_dir: Path) -> PublicSuffixes | None:
+    """Load the offline snapshot from the provisioned data folder or a checkout."""
+    filename = "public_suffix_snapshot.dat"
+    for candidate in (data_dir / filename, *_checkout_files(filename)):
+        try:
+            suffixes = PublicSuffixes.parse(candidate.read_text(encoding="utf-8-sig"))
+            if suffixes.rules:
+                return suffixes
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            pass
+        log.warning("public_suffix_snapshot_invalid")
+    log.warning("public_suffix_snapshot_unavailable")
+    return None
 
 
 def server_url_host(url: object) -> str | None:

@@ -16,10 +16,13 @@ from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from typing import ClassVar
 
-from dnslib import AAAA, CNAME, EDNS0, QTYPE, RCODE, RR, A, DNSError, DNSHeader, DNSQuestion, DNSRecord
+import structlog
+from dnslib import AAAA, CLASS, CNAME, EDNS0, OPCODE, QTYPE, RCODE, RR, A, DNSError, DNSHeader, DNSQuestion, DNSRecord
 from ogk_core.domain.domain_matcher import SuffixTrie
 
 from ogk_agent.platform.windows.udp_socket import ignore_port_unreachable
+
+log = structlog.get_logger()
 
 
 @dataclass
@@ -49,6 +52,7 @@ class Ctx:
     qtype: str
     verdict: Verdict
     labels: tuple[bytes, ...] = field(default=())
+    synthetic_block: bool = False
 
     def __post_init__(self) -> None:
         if not self.labels:
@@ -56,6 +60,7 @@ class Ctx:
 
 
 Next = Callable[[Ctx], Awaitable[DNSRecord]]
+QueryObserver = Callable[[str, str, bool, bool], None]
 
 
 class DnsFilter(ABC):
@@ -134,6 +139,7 @@ class DohCanaryFilter(DnsFilter):
         if ctx.verdict.reason != "nt6" and ctx.qname.rstrip(".").lower() == "use-application-dns.net":
             r = ctx.req.reply()
             r.header.rcode = RCODE.NXDOMAIN
+            ctx.synthetic_block = True  # The canary reply is local and should never count as a site visit.
             return r
         return await nxt(ctx)
 
@@ -444,23 +450,59 @@ class UdpUpstream:
 
 
 class Pipeline:
-    def __init__(self, filters: list[DnsFilter], terminal: Next):
+    def __init__(self, filters: list[DnsFilter], terminal: Next) -> None:
         self.filters, self.terminal = filters, terminal
+        self.observer: QueryObserver | None = None
+
+    def _active_filters(self) -> list[DnsFilter]:
+        return self.filters
 
     async def run(self, req: DNSRecord) -> DNSRecord:
+        """Return the reply for callers that do not send it over a transport."""
+        reply, _ = await self.resolve(req)
+        return reply
+
+    async def resolve(self, req: DNSRecord) -> tuple[DNSRecord, Ctx | None]:
+        """Keep the filter context until the transport has sent the finished reply."""
         if not req.questions:
             # dnslib invents a "." question for an empty packet, so check the real list ourselves.
             r = req.reply()
             r.header.rcode = RCODE.FORMERR
-            return r
+            return r, None
         ctx = Ctx(req, str(req.q.qname), QTYPE[req.q.qtype], Verdict())
+        filters = self._active_filters()
 
         async def call(i: int, c: Ctx) -> DNSRecord:
-            if i == len(self.filters):
+            if i == len(filters):
                 return await self.terminal(c)
-            return await self.filters[i].handle(c, lambda c2: call(i + 1, c2))
+            return await filters[i].handle(c, lambda c2: call(i + 1, c2))
 
-        return await call(0, ctx)
+        return await call(0, ctx), ctx
+
+    def observe_sent_reply(self, ctx: Ctx | None, packet: bytes) -> None:
+        """Check reporting metadata only after transport has sent the reply."""
+        if ctx is None or self.observer is None:
+            return
+        try:
+            rcode = packet[3] & 0x0F  # The low bits of this wire header byte hold the response code.
+            if _ordinary_question(ctx, rcode):
+                self.observer(
+                    ctx.qname, ctx.qtype, ctx.verdict.blocked or ctx.synthetic_block, ctx.verdict.reason == "nt6"
+                )
+        except (Exception, asyncio.CancelledError):
+            log.warning("dns_usage_observe_failed")
+
+
+def _ordinary_question(ctx: Ctx, rcode: int) -> bool:
+    # A literal dot inside a wire label looks like a separator in dnslib's printed name.
+    # Reject such labels so a crafted query cannot be recorded under an unrelated site.
+    return (
+        len(ctx.req.questions) == 1
+        and ctx.req.header.opcode == OPCODE.QUERY
+        and ctx.req.q.qclass == CLASS.IN
+        and rcode != RCODE.FORMERR
+        and all(label.isascii() and b"." not in label for label in ctx.labels)
+    )
 
 
 class DnsServer:
@@ -609,24 +651,25 @@ class DnsServer:
             return cls._UDP_MIN
         return max(cls._UDP_MIN, min(sizes[0], cls._UDP_MAX))
 
-    async def _answer(self, req: DNSRecord) -> bytes:
+    async def _answer(self, req: DNSRecord) -> tuple[bytes, Ctx | None]:
         """Run the pipeline; any failure becomes a SERVFAIL (a silent drop makes the client wait for a timeout).
 
         Nothing is logged here on purpose: the error text could contain the queried name.
         """
         try:
-            return (await self.p.run(req)).pack()
+            reply, ctx = await self.p.resolve(req)
+            return reply.pack(), ctx
         except Exception:
             r = req.reply()
             r.header.rcode = RCODE.SERVFAIL
-            return r.pack()
+            return r.pack(), None
 
     async def _handle_udp(self, transport: asyncio.DatagramTransport, data: bytes, addr: tuple[str, int]) -> None:
         try:
             req = DNSRecord.parse(data)
         except Exception:
             return  # garbage → ignore
-        resp = await self._answer(req)
+        resp, ctx = await self._answer(req)
         if len(resp) > self._udp_limit(req):  # too large for this client → truncate, set TC (client retries on TCP)
             r = req.reply()
             r.header.tc = 1
@@ -636,6 +679,7 @@ class DnsServer:
             resp = r.pack()
         if not transport.is_closing():  # skip late replies once the listener has been closed
             transport.sendto(resp, addr)
+            self.p.observe_sent_reply(ctx, resp)
 
     async def _read_frame(self, rd: asyncio.StreamReader) -> bytes:
         """Read one length-prefixed DNS message; every wait is bounded so an idle client cannot hold a slot."""
@@ -659,7 +703,7 @@ class DnsServer:
                     return  # client left or went idle
                 except Exception:
                     return  # unparsable frame: close this connection quietly, nothing is logged
-                resp = await self._answer(req)
+                resp, ctx = await self._answer(req)
                 wr.write(struct.pack("!H", len(resp)) + resp)
                 try:
                     # Bound the write flush so a client that never reads cannot hold a TCP slot forever.
@@ -668,6 +712,7 @@ class DnsServer:
                 except TimeoutError:
                     wr.transport.abort()  # drop unread buffered data immediately; normal close() would wait
                     return
+                self.p.observe_sent_reply(ctx, resp)
         except ConnectionError:
             pass
         finally:
