@@ -11,6 +11,10 @@ T-085 pages (``/register``, ``/complete-signup``; ``/forgot-password`` and ``/re
 each issues the pre-session token of its form and renders ``AnonymousFormVM``. The templates are
 SV-UI's (T-096); until a template exists its page answers 404 (spec T-085 §0 D1). A link page
 gets ``Referrer-Policy: no-referrer`` too: its token travels in the URL fragment.
+
+Page language (``page_locale``, review #145): ``?lang=`` > the ``ogk_lang`` cookie > the browser's
+``Accept-Language`` > ``vi``, for ``/login`` and the four T-085 pages alike, so a page speaks the
+language its mail does (the mail follows ``Accept-Language`` unless the form sends ``locale``).
 """
 
 from __future__ import annotations
@@ -27,7 +31,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.templating import Jinja2Templates
 from jinja2 import TemplateNotFound
 from ogk_core.domain.schedule import Schedule
-from ogk_core.i18n.translator import Translator
+from ogk_core.i18n.translator import Translator, negotiate
 
 from ogk_server.application.password_reset import RESET_TTL
 from ogk_server.application.signup import SIGNUP_TTL
@@ -71,6 +75,12 @@ pages = APIRouter()
 
 def _translator(lang: str | None) -> Translator:
     return Translator(locale="en" if lang == "en" else "vi")
+
+
+def page_locale(request: Request) -> str:
+    """``?lang=`` > ``ogk_lang`` cookie > ``Accept-Language`` > ``vi`` (an unsupported choice is skipped)."""
+    choice = request.query_params.get("lang") or request.cookies.get("ogk_lang")
+    return negotiate(request.headers.get("accept-language"), choice)
 
 
 def _csrf_token(request: Request) -> tuple[str, bool]:
@@ -135,8 +145,7 @@ def _parse_budgets(form: FormData, base_budgets: dict[str, int | None]) -> dict[
 @pages.get("/login", response_class=HTMLResponse)
 async def login_page(request: Request, lang: str | None = None) -> HTMLResponse:
     """Render login.html with a fresh pre-session CSRF token and its cookie (never cached)."""
-    chosen_lang = lang or request.cookies.get("ogk_lang") or "vi"
-    tr = _translator(chosen_lang)
+    tr = _translator(page_locale(request))  # ``lang`` is read there, with the cookie and Accept-Language
     presession: PreSessionCsrf = request.app.state.presession
     cookie, token = presession.issue(LOGIN)
     state = request.app.state
@@ -187,7 +196,7 @@ def anonymous_form_page(
         templates.env.get_template(template)
     except TemplateNotFound:
         raise HTTPException(status_code=404, detail="not_found") from None  # T-096 adds the template
-    tr = _translator(request.cookies.get("ogk_lang"))
+    tr = _translator(page_locale(request))
     presession: PreSessionCsrf = request.app.state.presession
     cookie, token = presession.issue(purpose)
     response = templates.TemplateResponse(

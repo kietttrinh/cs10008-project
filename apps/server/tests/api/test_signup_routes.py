@@ -454,3 +454,45 @@ async def test_busy_after_the_route_check_is_still_503(
     response = await _confirm(call, app, clock, {"token": token, "password": GOOD_PW, "account_name": "Lan"})
     _assert_problem(response, 503, "server_busy")
     assert response.headers["retry-after"] == "5"
+
+
+@pytest.fixture
+def lang_templates(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stand-ins for the four T-096 templates that print only the page language."""
+    names = ("register.html", "complete_signup.html", "forgot_password.html", "reset_password.html")
+    stubs = DictLoader(dict.fromkeys(names, "<html lang={{ lang }}>"))
+    monkeypatch.setattr(web_routes.templates.env, "loader", ChoiceLoader([stubs, web_routes.templates.env.loader]))
+
+
+@pytest.mark.parametrize("path", ["/register", "/complete-signup", "/forgot-password", "/reset-password"])
+@pytest.mark.parametrize(
+    ("query", "cookie", "accept", "expected"),
+    [
+        ("", None, "en-US,en;q=0.9", "en"),  # the browser's language, as the mail uses it
+        ("", None, None, "vi"),
+        ("?lang=en", None, "vi", "en"),  # an explicit choice wins
+        ("", "en", "vi", "en"),
+        ("?lang=vi", "en", "en", "vi"),
+        ("?lang=fr", None, "en", "en"),  # an unsupported choice is skipped
+    ],
+)
+async def test_anonymous_pages_follow_lang_and_accept_language(
+    call: Call,
+    mailer: FakeMailSender,
+    lang_templates: None,
+    path: str,
+    query: str,
+    cookie: str | None,
+    accept: str | None,
+    expected: str,
+) -> None:
+    """Review #145: the pages read only ``ogk_lang`` (set by nothing), so they were always Vietnamese."""
+    headers = {k: v for k, v in {"Accept-Language": accept, "Cookie": cookie and f"ogk_lang={cookie}"}.items() if v}
+    page = await call("GET", path + query, headers=headers, peer=PARENT_IP)
+    assert page.status_code == 200, page.text
+    assert page.text == f"<html lang={expected}>"
+
+
+async def test_login_page_follows_accept_language(call: Call) -> None:
+    page = await call("GET", "/login", headers={"Accept-Language": "en"}, peer=PARENT_IP)
+    assert '<html lang="en">' in page.text
