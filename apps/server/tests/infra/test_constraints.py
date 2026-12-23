@@ -82,7 +82,7 @@ def ctx(migrated_engine: Engine) -> Ctx:
         c = Child(parent_id=p.id, display_name_enc="e", birth_year_enc="y")
         s.add(c)
         s.flush()
-        d = Device(child_id=c.id, fingerprint_hash=_h64(), agent_pubkey=b"k" * 32)
+        d = Device(parent_id=p.id, fingerprint_hash=_h64(), agent_pubkey=b"k" * 32)
         pol = _policy(Ctx(p.id, c.id, uuid.uuid4(), uuid.uuid4()), version=1)
         s.add_all([d, pol])
         s.commit()
@@ -105,7 +105,7 @@ def _child(ctx: Ctx, **kw: Any) -> Child:
 
 
 def _device(ctx: Ctx, **kw: Any) -> Device:
-    return Device(**{"child_id": ctx.child_id, "fingerprint_hash": _h64(), "agent_pubkey": b"k" * 32, **kw})
+    return Device(**{"parent_id": ctx.parent_id, "fingerprint_hash": _h64(), "agent_pubkey": b"k" * 32, **kw})
 
 
 def _enroll(ctx: Ctx, **kw: Any) -> EnrollCode:
@@ -142,7 +142,8 @@ def _wrong_block(ctx: Ctx, **kw: Any) -> ChildRequest:
 
 
 def _command(ctx: Ctx, **kw: Any) -> Command:
-    return Command(**{"device_id": ctx.device_id, "kind": "lock", "created_by": ctx.parent_id, **kw})
+    base = {"device_id": ctx.device_id, "child_id": ctx.child_id, "kind": "lock", "created_by": ctx.parent_id}
+    return Command(**{**base, "not_after": NOW + timedelta(minutes=5), **kw})
 
 
 def _audit(ctx: Ctx, **kw: Any) -> AuditLog:
@@ -249,6 +250,9 @@ CASES: list[tuple[str, Factory, dict[str, Any], str]] = [
     ("command.status", _command, {"status": "lost"}, "ck_command_status"),
     ("command.acked without acked_at", _command, {"status": "acked"}, "ck_command_acked_consistent"),
     ("command.pending with acked_at", _command, {"acked_at": NOW}, "ck_command_acked_consistent"),
+    ("command.result", _command, {"status": "acked", "acked_at": NOW, "result": "ok"}, "ck_command_result"),
+    ("command.result without ack", _command, {"result": "done"}, "ck_command_result_needs_ack"),
+    ("command.child FK", _command, {"child_id": uuid.uuid4()}, "FOREIGN KEY"),
     ("command.issuer FK", _command, {"created_by": uuid.uuid4()}, "FOREIGN KEY"),
     # audit_log
     ("audit.actor_role", _audit, {"actor_role": "child-view"}, "ck_audit_log_actor_role"),

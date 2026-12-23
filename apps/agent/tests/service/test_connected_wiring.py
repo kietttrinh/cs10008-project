@@ -303,6 +303,48 @@ async def test_nt2_purge_clears_ledger_keeps_counters(production: Path, monkeypa
         assert str(purge.body["cmd_id"]) in (production / "seen_commands.json").read_text(encoding="utf-8")
 
 
+def away_from_hour_edge(now: datetime) -> datetime:
+    """A moment at least two minutes from an hour edge, so 30 s of use stay in one hourly bucket.
+
+    With the real clock, a run in the last or first seconds of an hour would split the 30 s into two rows.
+
+    Owner: SV-Client · Task: T-103
+    """
+    into_hour = now.minute * 60 + now.second
+    return now + timedelta(minutes=10) if into_hour < 120 or into_hour > 3480 else now
+
+
+@pytest.mark.parametrize("minute, second", [(59, 45), (0, 5), (59, 59), (0, 0), (30, 0), (2, 0), (58, 0)])
+def test_t103_away_from_hour_edge_keeps_thirty_seconds_in_one_bucket(minute: int, second: int) -> None:
+    now = datetime(2026, 12, 21, 8, minute, second, tzinfo=UTC)
+    start = away_from_hour_edge(now)
+    end = start + timedelta(seconds=30)
+    assert start.replace(minute=0, second=0, microsecond=0) == end.replace(minute=0, second=0, microsecond=0)
+
+
+async def test_f3_1_wired_meter_writes_app_stop_to_the_outbox(
+    production: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = FakeClock(away_from_hour_edge(datetime.now(UTC)))
+    monkeypatch.setattr(agent_module, "SystemClock", lambda: clock)
+    async with provisioned(production, monkeypatch, loopback=False) as rig, enforcing(rig):
+        meter = next(module for module in rig.agent.modules if isinstance(module, ScreenTimeMeter))
+        if not meter.ctx.trusted_time.has_server_time():
+            meter.ctx.trusted_time.sync(clock.wall())  # the usage rows only use a clock that has met the server
+        await rig.agent.bus.publish(ForegroundChanged("Game.exe", "games"))
+        for _ in range(6):
+            await rig.agent.bus.publish(UserInput(0))
+            clock.advance(5)
+            await meter.tick_once()
+        await meter.stop()  # a graceful stop flushes the open bucket into the outbox
+        outbox = Outbox(production / "outbox.sqlite3")
+        try:
+            rows = [(event.type, event.subject, event.duration_sec) for event in outbox.batch()]
+        finally:
+            outbox.close()
+        assert ("app_stop", "game.exe", 30) in rows
+
+
 async def test_nt2_purge_is_not_acknowledged_when_the_ledger_cannot_be_saved(
     production: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

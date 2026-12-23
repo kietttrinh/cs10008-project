@@ -8,7 +8,7 @@ block the repositories are removed, so they cannot be used outside a transaction
 T-012: a commit that revoked devices evicts them from the ``DeviceStatusCache`` right after it
 succeeds, so no use case can forget to, and a rolled-back revoke evicts nothing.
 
-Owner: SV-Server · Task: T-011, T-012, T-050
+Owner: SV-Server · Task: T-011, T-012, T-040, T-044, T-050, T-094
 """
 
 from __future__ import annotations
@@ -25,13 +25,35 @@ from ogk_server.infra.account_repos import SqlParentRepo, SqlSessionRepo
 from ogk_server.infra.audit import SqlAuditRepo
 from ogk_server.infra.repositories import (
     SqlChildRepo,
+    SqlCommandRepo,
     SqlDeviceRepo,
     SqlEnrollCodeRepo,
+    SqlEventRepo,
     SqlPolicyRepo,
+    SqlProfileRepo,
     SqlRefreshTokenRepo,
+    SqlRemovalRepo,
+    SqlReportRepo,
+    SqlRollupRepo,
 )
+from ogk_server.infra.ws_hub import CLOSE_REVOKED, InMemoryCommandHub
 
-_REPOS = ("children", "parents", "sessions", "devices", "enroll_codes", "refresh_tokens", "policies", "audit")
+_REPOS = (
+    "children",
+    "parents",
+    "sessions",
+    "devices",
+    "profiles",
+    "removals",
+    "enroll_codes",
+    "refresh_tokens",
+    "policies",
+    "commands",
+    "events",
+    "rollups",
+    "reports",
+    "audit",
+)
 
 
 class SqlUnitOfWork:
@@ -41,9 +63,15 @@ class SqlUnitOfWork:
     parents: SqlParentRepo
     sessions: SqlSessionRepo
     devices: SqlDeviceRepo
+    profiles: SqlProfileRepo
+    removals: SqlRemovalRepo
     enroll_codes: SqlEnrollCodeRepo
     refresh_tokens: SqlRefreshTokenRepo
     policies: SqlPolicyRepo
+    commands: SqlCommandRepo
+    events: SqlEventRepo
+    rollups: SqlRollupRepo
+    reports: SqlReportRepo
     audit: SqlAuditRepo
 
     def __init__(
@@ -53,15 +81,18 @@ class SqlUnitOfWork:
         *,
         read_only: bool = False,
         device_cache: DeviceStatusCache | None = None,
+        command_hub: InMemoryCommandHub | None = None,
     ) -> None:
         """``read_only=True`` with ``Database.read_sessions``: never takes the write lock, cannot commit.
 
         ``device_cache``: where committed revokes are evicted; None when nothing caches devices.
+        ``command_hub``: its sockets of a revoked device are closed with ``4403`` right after the commit.
         """
         self._sessions = sessions
         self._clock = clock
         self.read_only = read_only
         self._device_cache = device_cache
+        self._command_hub = command_hub
         self._session: AsyncSession | None = None
 
     async def __aenter__(self) -> Self:
@@ -72,9 +103,15 @@ class SqlUnitOfWork:
         self.parents = SqlParentRepo(self._session)
         self.sessions = SqlSessionRepo(self._session)
         self.devices = SqlDeviceRepo(self._session)
+        self.profiles = SqlProfileRepo(self._session)
+        self.removals = SqlRemovalRepo(self._session)
         self.enroll_codes = SqlEnrollCodeRepo(self._session)
         self.refresh_tokens = SqlRefreshTokenRepo(self._session)
         self.policies = SqlPolicyRepo(self._session)
+        self.commands = SqlCommandRepo(self._session)
+        self.events = SqlEventRepo(self._session)
+        self.rollups = SqlRollupRepo(self._session)
+        self.reports = SqlReportRepo(self._session)
         self.audit = SqlAuditRepo(self._session, self._clock)
         return self
 
@@ -98,13 +135,20 @@ class SqlUnitOfWork:
         await self._session.commit()
         if self._device_cache is not None and self.devices.revoked:
             self._device_cache.evict(self.devices.revoked)
+        if self._command_hub is not None and self.devices.revoked:
+            self._command_hub.close_many(self.devices.revoked, CLOSE_REVOKED)  # queues the close, never waits
         self.devices.revoked.clear()  # a later commit in the same block evicts only its own revokes
 
 
 def get_uow(request: Request) -> SqlUnitOfWork:
     """FastAPI dependency: a fresh unit of work on the application's database and clock."""
     state = request.app.state
-    return SqlUnitOfWork(state.db.sessions, state.clock, device_cache=getattr(state, "device_cache", None))
+    return SqlUnitOfWork(
+        state.db.sessions,
+        state.clock,
+        device_cache=getattr(state, "device_cache", None),
+        command_hub=getattr(state, "command_hub", None),
+    )
 
 
 def get_read_uow(request: Request) -> SqlUnitOfWork:

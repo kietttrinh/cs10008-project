@@ -687,8 +687,9 @@ class _RuleStore(Protocol):
 
 
 _OWNED_GROUP = "($_.Group -like 'OGK-hard-*')"
-_OWNED_LEGACY = "([string]::IsNullOrEmpty($_.Group) -and $_.DisplayName -like 'OGK *')"
-_OWNED = f"({_OWNED_GROUP} -or {_OWNED_LEGACY})"
+_OWNED_LEGACY = "([string]::IsNullOrEmpty($_.Group) -and $_.DisplayName -like 'OGK block *')"
+OWNED_FIREWALL_FILTER = f"({_OWNED_GROUP} -or {_OWNED_LEGACY})"
+_OWNED = OWNED_FIREWALL_FILTER
 _REMOVE_EACH = ("|", "ForEach-Object", "{ Remove-NetFirewallRule -InputObject $_ }")
 _STORE = ("-PolicyStore", "PersistentStore")
 # `$r` keeps the rule while the filter cmdlets run in nested pipelines; `.ToString()` turns CIM enums
@@ -813,7 +814,7 @@ def _new_generation() -> str:
 class WindowsDohBlocker(DohBlocker):
     """Manage machine-wide browser policies and Windows DNS firewall rules.
 
-    Owner: SV-Client · Tasks: T-081, T-083
+    Owner: SV-Client · Tasks: T-081, T-083, T-060
     """
 
     def __init__(
@@ -837,6 +838,17 @@ class WindowsDohBlocker(DohBlocker):
         self._is_file = is_file
         self._generation = generation
         self._lock = writer_lock if writer_lock is not None else FileWriterLock(data_dir)
+        self._unrestored: tuple[str, ...] = ()
+
+    @property
+    def unrestored_policies(self) -> tuple[str, ...]:
+        """Names of policy values the latest `restore()` left alone because someone changed them since OGK wrote.
+
+        Same naming as `DohStatus.browser_policies` (for example `Edge/DnsOverHttpsMode`); never the values.
+
+        Owner: SV-Client · Task: T-060
+        """
+        return self._unrestored
 
     def _save_policies(self, policies: Sequence[BrowserPolicy]) -> PolicyBackup:
         """Save new targets before writing them and keep older originals across upgrades.
@@ -862,16 +874,29 @@ class WindowsDohBlocker(DohBlocker):
             self._backup.put(_BACKUP_KEY, updated)
         return updated
 
-    def _restore_policies(self, saved: PolicyBackup, policies: Sequence[BrowserPolicy], keys: set[str]) -> None:
+    def _restore_policies(
+        self, saved: PolicyBackup, policies: Sequence[BrowserPolicy], keys: set[str]
+    ) -> tuple[str, ...]:
         """Restore only saved entries, then delete any now-empty keys we created.
 
-        Owner: SV-Client · Task: T-081
+        A value is put back only while it still holds what OGK wrote. If it already equals the saved
+        original (an interrupted apply never reached it) there is nothing to do. If it is something else, an
+        administrator changed it after OGK wrote it: it is left alone and its name is returned (T-060).
+
+        Owner: SV-Client · Tasks: T-081, T-060
         """
         values = saved["values"]
-        for path, name, _ in policies:
+        changed: list[str] = []
+        for path, name, target in policies:
             key = f"{path}\\{name}"
             if key in values:
                 old = values.pop(key)
+                current = self._registry.read(path, name)
+                if current == (None if old is None else _decode_value(old)):
+                    continue
+                if current != target:
+                    changed.append("/".join((*PureWindowsPath(path).parts[3:], name)))
+                    continue
                 if old is None:
                     self._registry.delete_value(path, name)
                     if self._registry.read(path, name) is not None:
@@ -884,6 +909,7 @@ class WindowsDohBlocker(DohBlocker):
         saved["created_keys"] = [
             path for path in saved["created_keys"] if path not in keys or self._registry.key_exists(path)
         ]
+        return tuple(changed)
 
     def _write_policy(self, path: str, name: str, value: RegistryValue) -> None:
         """Check that Windows stored both the value and its original registry type.
@@ -987,19 +1013,23 @@ class WindowsDohBlocker(DohBlocker):
                 raise RuntimeError("doh_apply_failed") from None
             raise
 
-    def restore(self) -> None:
+    def restore(self, *, clear_backup: bool = True) -> None:
         """Undo the firewall (every generation and legacy rule) and the policies saved by any version.
 
-        Owner: SV-Client · Tasks: T-081, T-083
+        Owner: SV-Client · Tasks: T-081, T-083, T-060
         """
         with self._lock.acquire():
             saved = self._backup.get(_BACKUP_KEY)  # a damaged snapshot stops here, before any change
+            self._unrestored = ()
             self._store.remove_all()
             if saved is not None:
                 # Copy the snapshot so it remains available if a registry operation fails.
                 pending: PolicyBackup = {"values": saved["values"].copy(), "created_keys": saved["created_keys"]}
-                self._restore_policies(pending, _DNS_POLICIES + _PROXY_POLICIES, set(saved["created_keys"]))
-                self._backup.put(_BACKUP_KEY, None)
+                self._unrestored = self._restore_policies(
+                    pending, _DNS_POLICIES + _PROXY_POLICIES, set(saved["created_keys"])
+                )
+                if clear_backup:
+                    self._backup.put(_BACKUP_KEY, None)
 
     def dot_exemption_status(self, address: str | None) -> DotRuleStatus:
         """Compare every enabled DoT rule with the plan that `apply` builds for this resolver.

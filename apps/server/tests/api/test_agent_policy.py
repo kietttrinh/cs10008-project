@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     import httpx
-    from conftest import AddPolicy, Family, HoldWriteLock, Seed
+    from conftest import AddPolicy, AddSibling, Family, HoldWriteLock, Seed
 
     Call = Callable[..., Awaitable[httpx.Response]]
 
@@ -238,19 +238,11 @@ async def test_f4_6_policy_child_id_malformed(app: FastAPI, call: Call, family: 
 
 
 async def test_f4_6_policy_child_id_required_for_several_children(
-    app: FastAPI, call: Call, family: Family, seed: Seed, add_policy: AddPolicy
+    app: FastAPI, call: Call, family: Family, add_sibling: AddSibling, add_policy: AddPolicy
 ) -> None:
-    """Several bindings and no ``child_id``: 400. ``device_profile`` waits for T-094, so swap the shim."""
-    from ogk_server.application.profiles import SingleChildBindings
-
-    other = await seed()
+    """Several bindings (``device_profile``, T-094) and no ``child_id``: 400."""
+    await add_sibling(family)
     await add_policy(family.child_id, 1)
-
-    class Two(SingleChildBindings):
-        async def bound_children(self, device: Any) -> tuple[uuid.UUID, ...]:
-            return (family.child_id, other.child_id)
-
-    app.state.bindings = Two()
     _assert_problem(await _get(call, app, family.device_id), 400, "child_id_required")
     named = await call("GET", f"/api/v1/policy?child_id={family.child_id}", headers=_bearer(app, family.device_id))
     assert named.status_code == 200
