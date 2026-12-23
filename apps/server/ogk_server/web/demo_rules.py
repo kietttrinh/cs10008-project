@@ -86,7 +86,7 @@ def _apply_category(base: RulesPageVM, form: FormData) -> RulesPageVM:
     )
 
 
-def _apply_domain(base: RulesPageVM, action: str, form: FormData) -> RulesPageVM:
+def _apply_domain(base: RulesPageVM, action: str, form: FormData, nt6: Nt6List) -> RulesPageVM:
     suffix = _valid_suffix(str(form.get("suffix", "")))
     if action == "domain_delete":
         domains = [d for d in base.domains if d.suffix != suffix]
@@ -95,7 +95,7 @@ def _apply_domain(base: RulesPageVM, action: str, form: FormData) -> RulesPageVM
         )
     cat = _valid_category(str(form.get("category", "")))
     verdict = _valid_verdict(str(form.get("verdict", "")))
-    if verdict != "allow" and _nt6().protects(suffix):
+    if verdict != "allow" and nt6.protects(suffix):
         raise HTTPException(status_code=422, detail="nt6_protected")
     domains = [d for d in base.domains if d.suffix != suffix]
     domains.append(DomainRuleVM(suffix=suffix, category=cat, verdict=verdict))
@@ -108,7 +108,11 @@ def _apply_app(base: RulesPageVM, action: str, form: FormData) -> RulesPageVM:
     exe = _valid_exe(str(form.get("exe", "")))
     sha = str(form.get("sha256", "")).strip() or None
     if action == "app_delete":
-        apps = [a for a in base.apps if not (a.sha256 == sha if sha else a.name.casefold() == exe.casefold())]
+        apps = [
+            a
+            for a in base.apps
+            if not (a.sha256 == sha if sha else (a.sha256 is None and a.name.casefold() == exe.casefold()))
+        ]
         return RulesPageVM(
             base.child_id, base.policy_version + 1, base.safesearch, list(base.categories), apps, list(base.domains)
         )
@@ -121,9 +125,9 @@ def _apply_app(base: RulesPageVM, action: str, form: FormData) -> RulesPageVM:
     )
 
 
-def apply_demo_rule_action(base: RulesPageVM, form: FormData) -> RulesPageVM:
+def apply_demo_rule_action(base: RulesPageVM, form: FormData, *, nt6: Nt6List | None = None) -> RulesPageVM:
     """Apply one validated demo form action to ``base`` and return the updated ``RulesPageVM``."""
-    action = str(form.get("rule_action") or form.get("action") or "").strip()
+    action = str(form.get("rule_action") or "").strip()
     if action == "preset":
         cats = [CategoryRuleVM(cat, v, b) for cat, (v, b) in PRESET_6_11.items()]
         return RulesPageVM(
@@ -144,7 +148,7 @@ def apply_demo_rule_action(base: RulesPageVM, form: FormData) -> RulesPageVM:
     if action == "category":
         return _apply_category(base, form)
     if action in ("domain_add", "domain_delete"):
-        return _apply_domain(base, action, form)
+        return _apply_domain(base, action, form, nt6 if nt6 is not None else _nt6())
     if action in ("app_add", "app_delete"):
         return _apply_app(base, action, form)
     raise HTTPException(status_code=422, detail="invalid_action")
