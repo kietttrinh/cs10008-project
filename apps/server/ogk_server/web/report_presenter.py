@@ -197,8 +197,15 @@ def shift_week_to_start(vm: WeekVM, start_sun: date) -> WeekVM:
     )
 
 
-def build_day_strip(selected: date, max_day: date, tr: Translator) -> list[DateStripItem]:
+def build_day_strip(
+    selected: date,
+    max_day: date,
+    tr: Translator,
+    *,
+    query_lang: str | None = None,
+) -> list[DateStripItem]:
     """Build 90 scrollable daily items in chronological order (oldest left → newest right)."""
+    suffix = f"&lang={query_lang}" if query_lang else ""
     items: list[DateStripItem] = []
     for offset in range(RETENTION_DAYS - 1, -1, -1):
         d = max_day - timedelta(days=offset)
@@ -209,17 +216,24 @@ def build_day_strip(selected: date, max_day: date, tr: Translator) -> list[DateS
                 top_label=tr.t(f"dash.day.{d.weekday()}"),
                 sub_label=f"{d.day:02d}/{d.month:02d}",
                 selected=(d == selected),
-                url=f"/web/demo/today?day={iso}",
+                url=f"/web/demo/today?day={iso}{suffix}",
             )
         )
     return items
 
 
-def build_week_strip(selected_start: date, max_day: date, tr: Translator) -> list[DateStripItem]:
+def build_week_strip(
+    selected_start: date,
+    max_day: date,
+    tr: Translator,
+    *,
+    query_lang: str | None = None,
+) -> list[DateStripItem]:
     """Build scrollable Sunday–Saturday week items in chronological order (oldest left → newest right)."""
     min_day = max_day - timedelta(days=RETENTION_DAYS - 1)
     cur_sun, cur_sat = week_bounds_sun_sat(max_day)
     sun_lbl, sat_lbl = tr.t("dash.day.6"), tr.t("dash.day.5")
+    suffix = f"&lang={query_lang}" if query_lang else ""
     items: list[DateStripItem] = []
     while cur_sat >= min_day:
         iso = cur_sun.isoformat()
@@ -229,7 +243,7 @@ def build_week_strip(selected_start: date, max_day: date, tr: Translator) -> lis
                 top_label=f"{sun_lbl} {cur_sun.day:02d}/{cur_sun.month:02d}",
                 sub_label=f"{sat_lbl} {cur_sat.day:02d}/{cur_sat.month:02d}",
                 selected=(cur_sun == selected_start),
-                url=f"/web/demo/report-week?week={iso}",
+                url=f"/web/demo/report-week?week={iso}{suffix}",
             )
         )
         cur_sun -= timedelta(days=7)

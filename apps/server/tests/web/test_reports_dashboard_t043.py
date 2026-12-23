@@ -170,3 +170,8 @@ def test_f3_4_report_date_strip_and_sun_sat_weeks() -> None:
     week_resp = client.get("/web/demo/report-week?week=2026-12-13&lang=en")
     assert week_resp.status_code == 200
     assert "data-date-strip" in week_resp.text and "Sun 13/12" in week_resp.text and "Sat 19/12" in week_resp.text
+    # Explicit ?lang=en without ogk_lang cookie is preserved on strip links and request form actions
+    assert "&amp;lang=en" in week_resp.text
+    en_today = client.get("/web/demo/today?lang=en")
+    assert "&amp;lang=en" in en_today.text
+    assert 'action="/web/demo/requests/r1?lang=en"' in en_today.text

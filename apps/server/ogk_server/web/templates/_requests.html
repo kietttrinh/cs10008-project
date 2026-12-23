@@ -20,12 +20,12 @@
         <span class="muted">{{ req.created_text }}</span>
       </div>
       <div class="inline-controls">
-        <form method="post" action="/web/demo/requests/{{ req.id }}" data-request-form>
+        <form method="post" action="/web/demo/requests/{{ req.id }}{{ lang_qs | default('') }}" data-request-form>
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <input type="hidden" name="decision" value="approve">
           <button class="btn btn-primary" type="submit">{{ t('dash.reports.req_approve') }}</button>
         </form>
-        <form method="post" action="/web/demo/requests/{{ req.id }}" data-request-form>
+        <form method="post" action="/web/demo/requests/{{ req.id }}{{ lang_qs | default('') }}" data-request-form>
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <input type="hidden" name="decision" value="reject">
           <button class="btn btn-secondary" type="submit">{{ t('dash.reports.req_reject') }}</button>
