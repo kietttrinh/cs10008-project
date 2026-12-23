@@ -365,3 +365,22 @@ async def test_nt3_decision_in_the_same_second_as_the_request(db: Database, seed
     result = await _decide(db, RecordingPusher(db), now=decided)(_parent(family), family.child_id, eid, "approved", IP)
     assert result.status == "approved"
     assert (await _row(db, eid)).decided_at == CREATED
+
+
+@pytest.mark.parametrize("decision", ["approved", "rejected"])
+async def test_nt3_decision_after_the_server_clock_stepped_back(db: Database, seed: Seed, decision: str) -> None:
+    """Review #142 round 2: NTP steps the clock back 5 s after the request; the decision is a 200, not a 500.
+
+    The stored ``decided_at`` is clamped to the request's ``created_at``, so ``decided_after_created``
+    holds; the command is stamped with the same time.
+    """
+    family = await seed()
+    eid = await _request(db, family)
+    stepped_back = CREATED - timedelta(seconds=5)
+    result = await _decide(db, RecordingPusher(db), now=stepped_back)(
+        _parent(family), family.child_id, eid, decision, IP
+    )
+    assert result.status == decision
+    assert (await _row(db, eid)).decided_at == CREATED
+    [cmd] = await _commands(db)
+    assert cmd.created_at == CREATED

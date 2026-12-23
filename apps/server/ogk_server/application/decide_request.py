@@ -91,6 +91,7 @@ class DecideRequest:
             row = await uow.requests.get_owned(child_id, request_id, actor)
             if row.status != "pending":
                 return self._repeat(row, decision)
+            now = max(now, row.created_at)  # a clock stepped back (NTP) must not break decided_after_created
             if now >= expires_at(row):
                 outcome = await self._expire(uow, actor, row, now)
             else:
