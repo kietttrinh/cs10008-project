@@ -16,7 +16,19 @@ from ogk_core.protocol.display_name import (
     validate_display_name,
 )
 
-ACCEPTED = ["Mẹ", "Bố mẹ", "Mum & Dad", "Đức", "Ông bà Năm", "Bà (ngoại)", "O'Neil", "Anh-Thư", "Mr. 2"]
+ACCEPTED = [
+    "Mẹ",
+    "Bố mẹ",
+    "Mum & Dad",
+    "Đức",
+    "Ông bà Năm",
+    "Bà (ngoại)",
+    "O'Neil",
+    "Anh-Thư",
+    "Mr. 2",
+    "Bố mẹ 4 bé",
+    "Ba 789",
+]
 
 
 @pytest.mark.parametrize("name", ACCEPTED)
@@ -98,6 +110,9 @@ def test_display_name_mixed_script_rejected() -> None:
         "Hệ thống OGK",
         "Bố mẹ (OGK)",
         "Thế Thông",  # accepted limit: "hethong" once the spaces are gone
+        "Sys7em",  # review #145: 4, 7, 8 and 9 read as letters too
+        "H3th0n9",
+        "5y5t3m",
     ],
 )
 def test_display_name_contains_reserved_rejected(name: str) -> None:

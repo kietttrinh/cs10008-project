@@ -310,3 +310,19 @@ async def test_signup_link_that_expires_while_waiting_for_the_write_lock_is_refu
     with pytest.raises(SignupLinkInvalid):
         await asyncio.wait_for(task, timeout=5)
     assert await _count(db, Parent) == 0
+
+
+@pytest.mark.parametrize(("typed", "stored"), [(" Mẹ ", "Mẹ"), ("Mẹ’s family", "Mẹ's family"), ("Lan\u00a0", "Lan")])
+async def test_signup_tidies_what_a_phone_keyboard_adds(
+    db: Database,
+    confirm: ConfirmSignup,
+    link,  # type: ignore[no-untyped-def]
+    field_cipher: AesGcmFieldCipher,
+    typed: str,
+    stored: str,
+) -> None:
+    """Review #145 nit: a trailing space and the iOS curly apostrophe were refused."""
+    await confirm(await link(), GOOD_PW, typed)
+    async with db.sessions() as s:
+        parent = (await s.scalars(select(Parent))).one()
+    assert field_cipher.decrypt(EncryptedColumn.PARENT_ACCOUNT_NAME, parent.id, parent.account_name_enc) == stored

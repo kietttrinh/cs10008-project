@@ -130,6 +130,13 @@ async def _address_free(u: UnitOfWork, email_hash: str, now: datetime) -> bool:
     return await u.signup_requests.count_for_email_since(email_hash, now - WINDOW) < MAILS_PER_ADDRESS_DAY
 
 
+def tidy_display_name(value: str) -> str:
+    """What a phone keyboard adds, undone before the strict rule (review #145): whitespace at both
+    ends, and the curly apostrophe of iOS smart punctuation (``’`` → ``'``). The stored name, which
+    the agent checks again (T-097), is always in the strict form."""
+    return value.strip().replace("\u2019", "'")
+
+
 class SignupLinkInvalid(Exception):
     """400 ``signup_link_invalid``: unknown, used, expired or malformed token, or the email got an account."""
 
@@ -161,7 +168,7 @@ class ConfirmSignup:
         if link is None or link.email_enc is None:
             raise SignupLinkInvalid
         email = self._cipher.decrypt(EncryptedColumn.SIGNUP_REQUEST_EMAIL, link.id, link.email_enc)
-        name = validate_display_name(account_name)  # DisplayNameError → 422
+        name = validate_display_name(tidy_display_name(account_name))  # DisplayNameError → 422
         check_new_password(password, email=email, display_name=name)  # PasswordRuleError → 422
         pw_hash = await self._passwords.hash(password)  # before the write lock (§3.3 step 8)
         return await self._create(digest, link, email, name, pw_hash)

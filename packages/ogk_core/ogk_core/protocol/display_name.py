@@ -24,7 +24,8 @@ MAX_MARKS_PER_LETTER = 2  # Vietnamese needs at most 2 ("ệ" = e + dot below + 
 VIETNAMESE_MARKS = frozenset("\u0300\u0301\u0302\u0303\u0306\u0309\u031b\u0323")
 PUNCTUATION = frozenset("&-'.()")
 RESERVED = ("ogk", "system", "hethong")
-_DIGIT_LOOKALIKES = str.maketrans({"0": "o", "1": "l", "3": "e", "5": "s"})
+# Digits that read as a letter of a reserved word ("Sys7em", "H3th0n9"); review #145 added 4, 7, 8, 9.
+_DIGIT_LOOKALIKES = str.maketrans({"0": "o", "1": "l", "3": "e", "4": "a", "5": "s", "7": "t", "8": "b", "9": "g"})
 _ASCII_LETTERS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
 _ASCII_DIGITS = frozenset("0123456789")
 
