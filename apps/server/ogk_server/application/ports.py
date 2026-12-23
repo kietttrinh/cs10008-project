@@ -350,6 +350,17 @@ class ParentRepo(Protocol):
         """How many children the account has (``system`` only): a count for the operator, nothing else."""
         ...
 
+    async def marked_without_active_device(self, limit: int, actor: Actor) -> list[uuid.UUID]:
+        """Phase 2 candidates (``system`` only): accounts marked for deletion with no active device, oldest first."""
+        ...
+
+    async def delete_marked(self, parent_id: uuid.UUID, actor: Actor) -> bool:
+        """Phase 2 (``system`` only): delete the account if it is still marked and has no active device.
+
+        The re-check is in the statement itself; ``ON DELETE CASCADE`` takes every row of the family.
+        """
+        ...
+
 
 class SessionRepo(Protocol):
     """Parent sessions, found by ``SHA256(session id)``: the hash is the credential."""

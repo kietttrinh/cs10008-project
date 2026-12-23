@@ -1,4 +1,4 @@
-"""Phase 1 of account deletion: ``RequestAccountDeletion`` and the login refusal (F5, spec T-046, T-085 §3.10).
+"""Two-phase account deletion: ``RequestAccountDeletion``, the login refusal, phase 2 (F5, spec T-046, T-085 §3.10).
 
 Owner: SV-Server · Task: T-046
 """
@@ -23,25 +23,31 @@ from ogk_server.application.login import (
     new_unknown_account_throttle,
 )
 from ogk_server.application.operator import DELETION_REQUESTED, DeletionStatus, RequestAccountDeletion
-from ogk_server.application.ports import EncryptedColumn
+from ogk_server.application.ports import Actor, EncryptedColumn, NotFound
+from ogk_server.application.retention import ACCOUNT_DELETED, STEPS, ApplyRetention
 from ogk_server.auth.passwords import PasswordService
 from ogk_server.auth.sessions import SessionIdService
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import (
     AuditLog,
+    Child,
+    ChildRequest,
+    DailyRollup,
     Device,
     DeviceProfile,
     DeviceRemoval,
     EnrollCode,
     Parent,
     ParentSession,
+    UsageEvent,
 )
 from ogk_server.infra.uow import SqlUnitOfWork
 from sqlalchemy import func, select, update
+from structlog.testing import capture_logs
 
 if TYPE_CHECKING:
-    from conftest import AddSibling, Family, Seed
+    from conftest import AddHistory, AddSibling, Family, Seed
 
 KEY = Ed25519PrivateKey.generate()
 EMAIL = "lan@ogk.example"
@@ -250,3 +256,87 @@ async def test_f5_existing_session_of_a_marked_account_is_refused(
     )
     with pytest.raises(NotAuthenticated):
         await current(sid)
+
+
+# --- phase 2: the retention step "accounts" --------------------------------------------------------
+
+
+async def _retention(db: Database, clock: FixedClock) -> dict[str, int]:
+    report = await ApplyRetention(SqlUnitOfWork(db.sessions, clock), clock)()
+    return dict(report.counts)
+
+
+async def _revoke_all(db: Database) -> None:
+    async with db.sessions() as session, session.begin():
+        await session.execute(update(Device).values(status="revoked"))
+
+
+async def test_f5_delete_account_phase_two_waits_for_an_active_device(
+    db: Database, clock: FixedClock, seed: Seed
+) -> None:
+    family = await seed()
+    await _request(db, clock, family, confirm=True)
+    assert (await _retention(db, clock))["accounts"] == 0
+    assert (await _count(db, Parent), await _count(db, Device)) == (1, 1)
+
+
+async def test_f5_delete_account_phase_two_cascade_and_audit(
+    db: Database, clock: FixedClock, seed: Seed, add_sibling: AddSibling, add_history: AddHistory
+) -> None:
+    """Every device revoked: the parent row goes, and with it, by cascade, every row of the family."""
+    family, other = await seed(), await seed()
+    await add_sibling(family)
+    await add_history(family, at=clock.wall(), events=3)
+    await add_history(other, at=clock.wall())
+    await _request(db, clock, family, confirm=True)
+    async with db.sessions() as session, session.begin():
+        await session.execute(update(Device).where(Device.parent_id == family.parent_id).values(status="revoked"))
+    assert (await _retention(db, clock))["accounts"] == 1
+    async with db.sessions() as session:
+        assert list(await session.scalars(select(Parent.id))) == [other.parent_id]
+        assert set(await session.scalars(select(Child.parent_id))) == {other.parent_id}
+        assert set(await session.scalars(select(UsageEvent.child_id))) == {other.child_id}
+        audit = (await session.scalars(select(AuditLog).order_by(AuditLog.seq))).all()
+    for table in (Device, DailyRollup, ChildRequest):
+        assert await _count(db, table) == 1  # the other family's only
+    assert await _count(db, DeviceRemoval) == 0  # the family's two removals went with its device
+    assert [a.action for a in audit] == [DELETION_REQUESTED, ACCOUNT_DELETED]
+    assert (audit[1].target, audit[1].actor_role, audit[1].new_value, audit[1].old_value) == (
+        f"parent:{family.parent_id}", "system", None, None,
+    )  # fmt: skip
+
+
+async def test_f5_delete_account_phase_two_needs_the_mark(db: Database, clock: FixedClock, seed: Seed) -> None:
+    """An account whose PCs were all revoked is not deleted unless the operator asked (phase 1)."""
+    await seed()
+    await _revoke_all(db)
+    assert (await _retention(db, clock))["accounts"] == 0
+    assert await _count(db, Parent) == 1
+
+
+async def test_f5_delete_account_phase_two_runs_before_the_audit_step() -> None:
+    names = [name for name, _ in STEPS]
+    assert names.index("accounts") == len(names) - 2 and names[-1] == "audit"
+
+
+async def test_f5_delete_account_phase_two_logs_no_pii(db: Database, clock: FixedClock, seed: Seed) -> None:
+    family = await seed()
+    email_hash = await _email_hash(db, family)
+    await _request(db, clock, family, confirm=True)
+    await _revoke_all(db)
+    with capture_logs() as logs:
+        await _retention(db, clock)
+    text = repr(logs)
+    assert logs and logs[-1]["accounts"] == 1
+    for secret in (EMAIL, email_hash, str(family.parent_id), str(family.child_id)):
+        assert secret not in text
+
+
+async def test_f5_delete_account_phase_two_repo_is_system_only(db: Database, clock: FixedClock, seed: Seed) -> None:
+    family = await seed()
+    for actor in (Actor.parent(family.parent_id), Actor.child_view(family.child_id)):
+        async with SqlUnitOfWork(db.sessions, clock) as uow:
+            with pytest.raises(NotFound):
+                await uow.parents.marked_without_active_device(10, actor)
+            with pytest.raises(NotFound):
+                await uow.parents.delete_marked(family.parent_id, actor)

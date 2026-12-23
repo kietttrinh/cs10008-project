@@ -19,11 +19,11 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, and_, case, delete, func, insert, literal, or_, select, update
+from sqlalchemy import CursorResult, and_, case, delete, exists, func, insert, literal, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ogk_server.application.ports import Actor, NotFound, ParentRecord, SessionRecord
-from ogk_server.infra.models import Child, Parent, ParentSession, UTCDateTime
+from ogk_server.infra.models import Child, Device, Parent, ParentSession, UTCDateTime
 
 _PARENT_COLUMNS = (
     Parent.id,
@@ -121,10 +121,29 @@ class SqlParentRepo:
             raise NotFound
         return int(await self._s.scalar(select(func.count()).where(Child.parent_id == parent_id)) or 0)
 
+    async def marked_without_active_device(self, limit: int, actor: Actor) -> list[uuid.UUID]:
+        if actor.role != "system":
+            raise NotFound
+        stmt = select(Parent.id).where(_deletable()).order_by(Parent.deletion_requested_at, Parent.id).limit(limit)
+        return list(await self._s.scalars(stmt))
+
+    async def delete_marked(self, parent_id: uuid.UUID, actor: Actor) -> bool:
+        if actor.role != "system":
+            raise NotFound
+        stmt = delete(Parent).where(Parent.id == parent_id, _deletable())
+        result = cast(CursorResult[Any], await self._s.execute(stmt.execution_options(synchronize_session=False)))
+        return result.rowcount == 1
+
     async def _clear_lock(self, parent_id: uuid.UUID) -> bool:
         stmt = update(Parent).where(Parent.id == parent_id).values(failed_logins=0, locked_until=None)
         result = cast(CursorResult[Any], await self._s.execute(stmt.execution_options(synchronize_session=False)))
         return result.rowcount == 1
+
+
+def _deletable() -> Any:
+    """Marked by phase 1 and no device left active: a revoked device never becomes active again."""
+    active = exists().where(Device.parent_id == Parent.id, Device.status == "active")
+    return and_(Parent.deletion_requested_at.is_not(None), ~active)
 
 
 class SqlSessionRepo:

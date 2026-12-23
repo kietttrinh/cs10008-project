@@ -31,6 +31,8 @@ PAUSE_SEC = 0.02
 HISTORY_KEEP = timedelta(days=90)  # events, daily totals, child requests, replaced policies (PRIVACY §1-3)
 COMMAND_KEEP = timedelta(days=30)  # PRIVACY §2, T-044 §3.4
 CODE_GRACE = timedelta(hours=24)  # an expired pairing code is kept one more day (D5)
+ACCOUNT_BATCH = 20  # accounts per transaction: each one cascades through its family's rows
+ACCOUNT_DELETED = "account.deleted"
 AUDIT_KEEP = timedelta(days=365)  # PRIVACY §4; the database trigger refuses rows younger than 364 days (D3)
 
 Step = Callable[[UnitOfWork, datetime, int], Awaitable[int]]
@@ -76,6 +78,20 @@ async def _enroll_codes(u: UnitOfWork, now: datetime, n: int) -> int:
     return await u.retention.delete_expired_codes(now - CODE_GRACE, n, _system())
 
 
+async def _accounts(u: UnitOfWork, now: datetime, n: int) -> int:
+    """Phase 2 of account deletion (T-085 §3.10): marked accounts whose PCs are all revoked.
+
+    ``delete_marked`` checks the mark and the devices again in its own statement. One ``account.deleted``
+    row per account, target ``parent:<id>``, no email and no name; audit rows about the family stay.
+    """
+    deleted = 0
+    for parent_id in await u.parents.marked_without_active_device(min(n, ACCOUNT_BATCH), _system()):
+        if await u.parents.delete_marked(parent_id, _system()):
+            await u.audit.append(_system(), None, ACCOUNT_DELETED, f"parent:{parent_id}")
+            deleted += 1
+    return deleted
+
+
 async def _audit(u: UnitOfWork, now: datetime, n: int) -> int:
     """Oldest rows first, then one chained anchor in the same transaction (D3): the chain stays verifiable."""
     pruned = await u.audit.prune_before(now - AUDIT_KEEP, n)
@@ -95,6 +111,7 @@ STEPS: tuple[tuple[str, Step], ...] = (
     ("sessions", _sessions),
     ("refresh_tokens", _refresh_tokens),
     ("enroll_codes", _enroll_codes),
+    ("accounts", _accounts),
     ("audit", _audit),  # last: never prunes what this round wrote
 )
 
