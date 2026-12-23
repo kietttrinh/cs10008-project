@@ -187,7 +187,7 @@ class ConfirmPasswordReset:
             await u.parents.set_pw_hash(parent_id, pw_hash)
             await u.parents.reset_failures(parent_id)  # the password lockout only; TOTP's stays (T-099)
             await u.sessions.delete_all_of(parent_id)
-            await u.enroll_codes.delete_unused_for_parent(parent_id)
+            await u.enroll_codes.delete_unused_of_parent(parent_id, Actor.system())
             await u.audit.append(Actor.parent(parent_id), ip, "parent.password_reset", f"parent:{parent_id}")
             await u.commit()
         return now

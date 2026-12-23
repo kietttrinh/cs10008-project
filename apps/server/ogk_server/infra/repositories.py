@@ -59,6 +59,7 @@ from ogk_server.infra.models import (
     DeviceProfile,
     DeviceRemoval,
     EnrollCode,
+    HistoryPurge,
     Parent,
     Policy,
     RefreshToken,
@@ -83,6 +84,14 @@ class SqlChildRepo:
         if row is None:
             raise NotFound  # 404, not 403: does not reveal that child_id exists
         return ChildRecord(id=row.id, parent_id=row.parent_id)
+
+    async def lock(self, child_id: uuid.UUID, actor: Actor) -> bool:
+        stmt = _lock_child_stmt(child_id)
+        if actor.role == "parent":
+            stmt = stmt.where(Child.parent_id == actor.id)
+        elif actor.role != "system":
+            raise NotFound
+        return (await self._s.scalar(stmt)) is not None
 
     async def names_of(self, child_id: uuid.UUID, actor: Actor) -> ChildNames:
         """Child and owner names (encrypted), for the audit page; one join, scoped like ``get_owned``."""
@@ -182,6 +191,14 @@ class SqlDeviceRepo:
         rows = await self._s.execute(select(Device.id, Device.status, Device.last_seen).order_by(Device.id))
         return [DeviceSummary(row.id, row.status, row.last_seen) for row in rows]
 
+    async def of_parent(self, parent_id: uuid.UUID, actor: Actor) -> list[DeviceSummary]:
+        if actor.role != "system":
+            raise NotFound
+        stmt = select(Device.id, Device.status, Device.last_seen).where(Device.parent_id == parent_id)
+        return [
+            DeviceSummary(row.id, row.status, row.last_seen) for row in await self._s.execute(stmt.order_by(Device.id))
+        ]
+
     async def idle_before(self, cutoff: datetime, limit: int) -> list[uuid.UUID]:
         stmt = _idle_stmt(cutoff).order_by(Device.id).limit(limit)
         return list((await self._s.scalars(stmt)).all())
@@ -209,6 +226,7 @@ class SqlDeviceRepo:
         """Every revoke path ends here: a status change does not cascade, so drop the join rows (T-094)."""
         await self._s.execute(delete(DeviceProfile).where(DeviceProfile.device_id == device_id))
         await self._s.execute(delete(DeviceRemoval).where(DeviceRemoval.device_id == device_id))
+        await self._s.execute(delete(HistoryPurge).where(HistoryPurge.device_id == device_id))  # T-046
         self.revoked.add(device_id)
 
     async def record_heartbeat(
@@ -249,6 +267,15 @@ def _idle_stmt(cutoff: datetime) -> Select[tuple[uuid.UUID]]:
     )
 
 
+def _lock_child_stmt(child_id: uuid.UUID) -> Select[tuple[uuid.UUID]]:
+    """``SELECT … FOR NO KEY UPDATE`` on PostgreSQL; SQLite drops the clause (its write transaction is exclusive).
+
+    Not ``FOR UPDATE``: that also blocks the ``FOR KEY SHARE`` of an FK check, so an upload holding its device
+    row and inserting ``usage_event`` would deadlock with a clear holding the child (review #150).
+    """
+    return select(Child.id).where(Child.id == child_id).with_for_update(key_share=True)
+
+
 def _lock_device_stmt(device_id: uuid.UUID) -> Select[tuple[uuid.UUID]]:
     """``SELECT … FOR UPDATE`` on PostgreSQL; SQLite drops the clause (its write transaction is exclusive)."""
     return select(Device.id).where(Device.id == device_id, Device.status == "active").with_for_update()
@@ -270,9 +297,11 @@ class SqlProfileRepo:
         return tuple(await self._s.scalars(stmt))
 
     async def unbind(self, device_id: uuid.UUID, child_id: uuid.UUID, actor: Actor) -> bool:
-        if actor.role != "parent":
+        owned = select(Device.id).where(Device.id == device_id, Device.status == "active")
+        if actor.role == "parent":
+            owned = owned.where(Device.parent_id == actor.id)
+        elif actor.role != "system":
             raise NotFound
-        owned = select(Device.id).where(Device.id == device_id, Device.status == "active", Device.parent_id == actor.id)
         stmt = delete(DeviceProfile).where(
             DeviceProfile.device_id == device_id, DeviceProfile.child_id == child_id, DeviceProfile.device_id.in_(owned)
         )
@@ -285,6 +314,30 @@ class SqlProfileRepo:
                 .where(DeviceProfile.device_id == device_id, DeviceProfile.child_id == child_id)
                 .values(last_policy_version=version)
             )
+
+    async def bindings_of_parent(self, parent_id: uuid.UUID, actor: Actor) -> list[tuple[uuid.UUID, uuid.UUID]]:
+        if actor.role != "system":
+            raise NotFound
+        stmt = (
+            select(DeviceProfile.device_id, DeviceProfile.child_id)
+            .join(Device, Device.id == DeviceProfile.device_id)
+            .where(Device.parent_id == parent_id, Device.status == "active")
+            .order_by(DeviceProfile.device_id, DeviceProfile.child_id)
+        )
+        return [(row.device_id, row.child_id) for row in await self._s.execute(stmt)]
+
+    async def devices_of(self, child_id: uuid.UUID, actor: Actor) -> tuple[uuid.UUID, ...]:
+        stmt = (
+            select(DeviceProfile.device_id)
+            .join(Device, Device.id == DeviceProfile.device_id)
+            .where(DeviceProfile.child_id == child_id, Device.status == "active")
+            .order_by(DeviceProfile.device_id)
+        )
+        if actor.role == "parent":
+            stmt = stmt.where(Device.parent_id == actor.id)
+        elif actor.role != "system":
+            raise NotFound
+        return tuple(await self._s.scalars(stmt))
 
 
 class SqlRemovalRepo:
@@ -398,10 +451,11 @@ class SqlEnrollCodeRepo:
         stmt = update(EnrollCode).where(EnrollCode.code_hash == code_hash, EnrollCode.used_at.is_(None))
         return await _changed_one(self._s, stmt.values(used_at=used_at))
 
-    async def delete_unused_for_parent(self, parent_id: uuid.UUID) -> int:
-        """T-085 password reset: a code issued before the reset must not pair a PC afterwards."""
-        children = select(Child.id).where(Child.parent_id == parent_id)
-        stmt = delete(EnrollCode).where(EnrollCode.used_at.is_(None), EnrollCode.child_id.in_(children))
+    async def delete_unused_of_parent(self, parent_id: uuid.UUID, actor: Actor) -> int:
+        if actor.role != "system":
+            raise NotFound
+        family = select(Child.id).where(Child.parent_id == parent_id)
+        stmt = delete(EnrollCode).where(EnrollCode.child_id.in_(family), EnrollCode.used_at.is_(None))
         result = cast(CursorResult[Any], await self._s.execute(stmt.execution_options(synchronize_session=False)))
         return result.rowcount
 

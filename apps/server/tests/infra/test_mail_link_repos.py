@@ -11,7 +11,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import pytest
-from ogk_server.application.ports import EmailTaken, NewParent
+from ogk_server.application.ports import Actor, EmailTaken, NewParent
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import EnrollCode, PasswordReset, SignupRequest
@@ -197,7 +197,7 @@ async def test_f5_parent_repo_add_and_email_taken(seed: Seed, uow: SqlUnitOfWork
             await u.parents.add(NewParent(uuid.uuid4(), "e2", email_hash, "n2", "h2", "vi"))
 
 
-async def test_f5_enroll_codes_delete_unused_for_parent(
+async def test_f5_enroll_codes_delete_unused_of_parent(
     db: Database, seed: Seed, uow: SqlUnitOfWork, clock: FixedClock
 ) -> None:
     mine, other = await seed(), await seed()
@@ -210,7 +210,7 @@ async def test_f5_enroll_codes_delete_unused_for_parent(
         await u.enroll_codes.mark_used(used, now)
         await u.commit()
     async with uow as u:
-        assert await u.enroll_codes.delete_unused_for_parent(mine.parent_id) == 2
+        assert await u.enroll_codes.delete_unused_of_parent(mine.parent_id, Actor.system()) == 2
         await u.commit()
     async with db.sessions() as s:
         left = (await s.execute(select(EnrollCode.child_id, EnrollCode.used_at))).all()

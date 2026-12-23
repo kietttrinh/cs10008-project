@@ -14,7 +14,7 @@ right or wrong, so the burst learns nothing; the failure that sets the lock answ
 Unknown email, wrong password and a role other than ``parent`` give the same ``InvalidCredentials``
 after the same Argon2 work, so status, body and timing do not reveal whether an account exists.
 
-Owner: SV-Server · Task: T-050
+Owner: SV-Server · Task: T-046, T-050
 """
 
 from __future__ import annotations
@@ -111,6 +111,8 @@ class PasswordLogin:
         if not ok:
             await self._record_failure(parent)  # 423 once the account is locked, this failure included
             raise InvalidCredentials
+        if parent.deletion_requested_at is not None:  # the operator is deleting it (T-046): a wrong password
+            raise InvalidCredentials
         if parent.totp_enabled:  # fail closed until T-099: never a session without the second factor
             log.warning("login_totp_not_supported", parent_id=str(parent.id))
             raise InvalidCredentials
@@ -186,7 +188,7 @@ class CurrentSession:
         if session.expires_at <= self._clock.wall():
             await self._delete(id_hash)
             raise NotAuthenticated
-        if parent is None or parent.role != "parent":
+        if parent is None or parent.role != "parent" or parent.deletion_requested_at is not None:
             raise NotAuthenticated
         return SessionContext(parent, session)
 

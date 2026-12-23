@@ -11,7 +11,7 @@ holds 32 raw bytes, is readable by its owner only (``chmod 600``) and is never c
 Mail (spec T-085 §3.16): ``OGK_SMTP_HOST`` turns mail on; the SMTP password lives in a file with
 the same checks as a key file. Registration needs mail, because the email is proven first (§3.4).
 
-Owner: SV-Server · Task: T-011, T-050, T-051, T-094, T-085
+Owner: SV-Server · Task: T-011, T-046, T-050, T-051, T-094, T-085
 """
 
 from __future__ import annotations
@@ -76,6 +76,8 @@ class Settings(BaseSettings):
     request_sweep_sec: int = Field(default=60, ge=0, le=3_600)
     # Seconds between idle-device rounds (F4.1, spec T-094 D4); 0 turns the worker off.
     idle_sweep_sec: int = Field(default=3600, ge=0, le=86_400)
+    # Seconds between retention rounds (F3.4, spec T-046); 0 turns the worker off.
+    retention_sec: int = Field(default=3600, ge=0, le=86_400)
     lookup_key_file: Path
     data_key_file: Path  # AES-256-GCM of the *_enc columns (spec T-051 D4)
     # The dashboard's origin, e.g. ``https://ogk.example``: the CSRF ``Origin`` check (T-050) and the

@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from ogk_core.crypto.signing import verify
 from ogk_core.domain.schedule import Schedule
 from ogk_core.protocol.messages import CommandBody, SignedEnvelope
+from ogk_server.application.history import ClearChildHistory
 from ogk_server.application.ports import Actor
 from ogk_server.application.profiles import UnbindProfile
 from ogk_server.infra.models import Command
@@ -268,4 +269,22 @@ async def test_f4_1_ws_replays_deprovision_first(
     assert first == removed.envelope
     assert (first.body["kind"], first.body["child_id"]) == ("deprovision", str(sibling))
     assert second.body["cmd_id"] == sent.json()["cmd_id"]
+    await ws.close()
+
+
+async def test_f3_4_ws_replays_purge_without_minting(
+    app: FastAPI, base_url: str, family: Family, clock: FixedClock
+) -> None:
+    """A clear-history request made while the PC had no socket: its ``purge`` on connect (T-046), never re-minted."""
+    state = app.state
+    clear = ClearChildHistory(SqlUnitOfWork(state.db.sessions, state.clock), state.command_signer, state.clock)
+    ((_, purge),) = (await clear(Actor.parent(family.parent_id), family.child_id, PARENT_IP)).envelopes
+    ws = await _open(base_url, app, family.device_id)
+    first = SignedEnvelope.model_validate_json(await asyncio.wait_for(ws.recv(), 3))
+    assert first == purge
+    await ws.close()
+    clock.advance(timedelta(minutes=5))  # expired: the replay sends nothing, the next heartbeat mints
+    ws = await _open(base_url, app, family.device_id)
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(ws.recv(), 0.3)
     await ws.close()

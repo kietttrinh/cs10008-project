@@ -4,7 +4,7 @@ Two new tables, nothing else changes. ``signup_request`` has no FK (the parent d
 ``password_reset`` is deleted with its parent. Only ``SHA-256(token)`` is stored.
 
 Revision ID: 5a40c2f49feb
-Revises: 7d3e5b19c0a4
+Revises: bf8f1c48f273
 Create Date: 2026-12-22 15:30:00
 
 Owner: SV-Server · Task: T-085
@@ -16,7 +16,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "5a40c2f49feb"  # pragma: allowlist secret (Alembic revision id, not a secret)
-down_revision: str | Sequence[str] | None = "7d3e5b19c0a4"  # pragma: allowlist secret
+down_revision: str | Sequence[str] | None = "bf8f1c48f273"  # pragma: allowlist secret
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

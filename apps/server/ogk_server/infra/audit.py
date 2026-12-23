@@ -6,22 +6,38 @@ tampering is detectable (F4.4, Integrity). ``row_content`` / ``row_hash`` are th
 definition of what is hashed: ``append`` and ``verify_chain()`` (T-047) both use them.
 Rows never hold usage data, passwords, e-mails or secrets (``models.AuditLog``).
 
-Owner: SV-Server · Task: T-011 (append), T-012 (exists_since), T-047 (verify_chain, API)
+1-year retention (T-046 D3): ``prune_before`` deletes the oldest rows and the caller appends an
+``audit.retention_pruned`` row holding the ``seq`` and ``hash`` of the last deleted one. The chain then
+starts at a row whose ``prev_hash`` is that hash: ``verify_chain`` and the page check accept it only
+then, so cutting rows from the start without the anchor is still ``bad_genesis``.
+
+Owner: SV-Server · Task: T-011 (append), T-012 (exists_since), T-046 (pruning), T-047 (verify_chain, API)
 """
 
 from __future__ import annotations
 
 import hashlib
+import itertools
 import uuid
 from datetime import UTC, datetime
 from typing import Any
 
 from ogk_core.domain.clock import Clock
 from ogk_core.protocol.canonical import jcs
-from sqlalchemy import select, text
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ogk_server.application.ports import Actor, AuditPage, AuditRow, ChainBreak, ChainReport, NotFound
+from ogk_server.application.ports import (
+    RETENTION_PRUNED,
+    RETENTION_TARGET,
+    Actor,
+    AuditPage,
+    AuditRow,
+    ChainBreak,
+    ChainReport,
+    NotFound,
+    PruneResult,
+)
 from ogk_server.infra.models import AUDIT_ACTOR_ROLES, AUDIT_TRIGGER_NAMES, AuditLog, Child, Device, DeviceProfile
 
 GENESIS_HASH = b"\0" * 32
@@ -76,9 +92,13 @@ def _content(
 
 
 class _ChainWalk:
-    """State of one ``verify_chain`` pass: the intact prefix seen so far and the first break."""
+    """State of one ``verify_chain`` pass: the intact prefix seen so far and the first break.
 
-    def __init__(self) -> None:
+    ``start``: the hash the first row must link to: 32 zero bytes, or the anchor of the last pruning.
+    """
+
+    def __init__(self, start: bytes = GENESIS_HASH) -> None:
+        self._start = start
         self._rows = 0
         self._first_seq: int | None = None
         self._last_seq: int | None = None
@@ -87,7 +107,7 @@ class _ChainWalk:
 
     def accept(self, row: AuditLog) -> bool:
         """Check ``row`` against the previous one; False (and the break is recorded) if it fails."""
-        expected_prev = GENESIS_HASH if self._last_hash is None else self._last_hash
+        expected_prev = self._start if self._last_hash is None else self._last_hash
         if row.prev_hash != expected_prev:
             self._broken = (row.seq, "bad_genesis" if self._last_hash is None else "link_broken")
             return False
@@ -164,7 +184,7 @@ class SqlAuditRepo:
         """
         if batch < 1:
             raise ValueError("batch must be at least 1")
-        walk = _ChainWalk()
+        walk = _ChainWalk(await self._start_hash())
         after: int | None = None  # no lower bound: a row forged with seq <= 0 is walked too (review #138 item 4)
         while True:
             stmt = select(AuditLog.seq).order_by(AuditLog.seq).limit(batch)
@@ -211,6 +231,45 @@ class SqlAuditRepo:
         """Drop loaded audit rows from the session: memory stays flat and nothing can flush them."""
         for obj in [o for o in self._s.identity_map.values() if isinstance(o, AuditLog)]:
             self._s.expunge(obj)
+
+    async def prune_before(self, ts: datetime, limit: int) -> PruneResult:
+        """Read the first ``limit`` rows by ``seq``, keep the prefix older than ``ts``, delete through its end.
+
+        The newest row always stays, whatever its age: the anchor appended next must chain to a row that
+        is still there, not to genesis (security review L1). It goes in the next round, after the anchor.
+        """
+        newest = select(func.max(AuditLog.seq)).scalar_subquery()
+        stmt = select(AuditLog.seq, AuditLog.ts, AuditLog.hash).where(AuditLog.seq < newest)
+        head = (await self._s.execute(stmt.order_by(AuditLog.seq).limit(limit))).all()
+        prefix = list(itertools.takewhile(lambda row: row.ts < ts, head))
+        if not prefix:
+            return PruneResult(0, None, None)
+        last = prefix[-1]
+        stmt = delete(AuditLog).where(AuditLog.seq <= last.seq).execution_options(synchronize_session=False)
+        await self._s.execute(stmt)
+        return PruneResult(len(prefix), last.seq, last.hash)
+
+    async def latest_prune(self) -> tuple[int, bytes] | None:
+        """Parsed from the anchor's ``new_value``; an anchor that does not parse counts as none (fail closed).
+
+        Filtered on ``target`` too, so the query walks ``ix_audit_log_target_seq`` (review #150).
+        """
+        anchors = (AuditLog.target == RETENTION_TARGET, AuditLog.action == RETENTION_PRUNED)
+        stmt = select(AuditLog.new_value).where(*anchors).order_by(AuditLog.seq.desc())
+        try:
+            value = await self._s.scalar(stmt.limit(1))
+            if value is None:
+                return None
+            seq, digest = value["through_seq"], bytes.fromhex(value["through_hash"])
+        except (*_UNREADABLE, KeyError):
+            return None
+        if not isinstance(seq, int) or isinstance(seq, bool) or len(digest) != len(GENESIS_HASH):
+            return None
+        return seq, digest
+
+    async def _start_hash(self) -> bytes:
+        anchor = await self.latest_prune()
+        return GENESIS_HASH if anchor is None else anchor[1]
 
     async def hash_of(self, seq: int) -> bytes | None:
         return await self._s.scalar(select(AuditLog.hash).where(AuditLog.seq == seq))
@@ -302,12 +361,16 @@ class SqlAuditRepo:
             after = select(AuditLog.prev_hash).where(AuditLog.seq > r.seq).order_by(AuditLog.seq).limit(1)
             columns += [before.scalar_subquery(), after.scalar_subquery()]
         found = (await self._s.execute(select(*columns))).one()
-        return all(self._linked(r, found[2 * i], found[2 * i + 1]) for i, r in enumerate(shown))
+        start = await self._start_hash()
+        return all(self._linked(r, found[2 * i], found[2 * i + 1], start) for i, r in enumerate(shown))
 
     @staticmethod
-    def _linked(row: AuditLog, before: bytes | None, after: bytes | None) -> bool:
-        """``before``/``after``: the neighbours' ``hash``/``prev_hash`` (``None``: no such row)."""
-        behind_ok = row.prev_hash == (GENESIS_HASH if before is None else before)
+    def _linked(row: AuditLog, before: bytes | None, after: bytes | None, start: bytes) -> bool:
+        """``before``/``after``: the neighbours' ``hash``/``prev_hash`` (``None``: no such row).
+
+        ``start``: what the first row links to (genesis, or the anchor of the last pruning, T-046).
+        """
+        behind_ok = row.prev_hash == (start if before is None else before)
         ahead_ok = after is None or after == row.hash  # the newest row has no successor yet
         return behind_ok and ahead_ok
 
