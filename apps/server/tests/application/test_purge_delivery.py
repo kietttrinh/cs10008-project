@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import base64
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -63,9 +63,11 @@ async def _clear(db: Database, clock: FixedClock, family: Family, child_id: uuid
     return next(envelope for device, envelope in result.envelopes if device == family.device_id)
 
 
-async def _deliver(db: Database, clock: FixedClock, family: Family) -> list[SignedEnvelope]:
+async def _deliver(
+    db: Database, clock: FixedClock, family: Family, previous_seen: datetime | None = None
+) -> list[SignedEnvelope]:
     async with SqlUnitOfWork(db.sessions, clock) as uow:
-        envelopes = await PurgeDelivery(SIGNER).for_heartbeat(uow, family.device_id, clock.wall())
+        envelopes = await PurgeDelivery(SIGNER).for_heartbeat(uow, family.device_id, clock.wall(), previous_seen)
         await uow.commit()
     return envelopes
 
@@ -222,3 +224,17 @@ async def test_f3_4_purge_revoke_deletes_the_rows(db: Database, clock: FixedCloc
         assert await uow.devices.revoke(family.device_id, Actor.system())
         await uow.commit()
     assert await _purges(db) == 0
+
+
+async def test_f3_4_unanswered_purge_is_reminted_at_once(db: Database, clock: FixedClock, seed: Seed) -> None:
+    """Net review I2: a lost ``done`` must not hold the upload gate for an hour. Unlike ``deprovision``,
+    an unanswered purge is minted again at the next heartbeat (a silent refusal costs ~12 frames/hour)."""
+    family = await seed()
+    first = await _clear(db, clock, family)
+    seen = clock.wall() + timedelta(minutes=1)  # a heartbeat inside the command's life delivered it
+    clock.advance(timedelta(minutes=6))
+    (second,) = await _deliver(db, clock, family, previous_seen=seen)
+    assert second.body["cmd_id"] != first.body["cmd_id"]
+    async with db.sessions() as session:
+        row = await session.scalar(select(HistoryPurge))
+    assert row is not None and row.rejected_at is None

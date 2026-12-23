@@ -10,7 +10,9 @@ is delivered (T-094 decisions D2, D3 and net review I1, shared by both kinds):
 - **D3:** after a ``rejected`` answer the next try waits ``ROW_RETRY``; an ``expired`` answer clears the
   command so the next heartbeat mints at once; a new agent version ends the wait (``RecordHeartbeat``).
 - **I1:** a command that expires unanswered although a heartbeat delivered it counts as a refusal; one
-  the PC never had is re-minted.
+  the PC never had is re-minted. ``purge`` opts out (``unanswered_waits=False``, T-046 net review I2):
+  its row also gates the child's uploads, so a lost ``done`` must not hold the gate for an hour; it
+  is re-minted at once (a PC that refuses silently costs about 12 frames an hour).
 
 Owner: SV-Server · Task: T-094, T-046
 """
@@ -72,10 +74,17 @@ class SignedRowRepo(Protocol):
 class SignedRowDelivery:
     """The commands of one ``kind`` a PC should receive now, in the repository's order."""
 
-    def __init__(self, kind: str, signer: CommandSigner, repo: Callable[[UnitOfWork], SignedRowRepo]) -> None:
+    def __init__(
+        self,
+        kind: str,
+        signer: CommandSigner,
+        repo: Callable[[UnitOfWork], SignedRowRepo],
+        unanswered_waits: bool = True,
+    ) -> None:
         self._kind = kind
         self._signer = signer
         self._repo = repo
+        self._unanswered_waits = unanswered_waits
 
     async def for_heartbeat(
         self, uow: UnitOfWork, device_id: uuid.UUID, now: datetime, previous_seen: datetime | None = None
@@ -94,7 +103,7 @@ class SignedRowDelivery:
             if current(row, now):
                 envelopes.append(self._sign(row))
                 continue
-            if row.last_cmd_id is not None and delivered(row, previous_seen):
+            if self._unanswered_waits and row.last_cmd_id is not None and delivered(row, previous_seen):
                 await repo.close(device_id, row.last_cmd_id, "rejected", UNANSWERED, now)
                 continue
             cmd_id = uuid.uuid4()

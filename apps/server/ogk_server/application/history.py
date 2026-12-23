@@ -47,10 +47,13 @@ async def open_purge(
 
 
 class PurgeDelivery(SignedRowDelivery):
-    """The ``purge`` commands a PC should receive now, oldest request first (rules in ``row_delivery``)."""
+    """The ``purge`` commands a PC should receive now, oldest request first (rules in ``row_delivery``).
+
+    An unanswered purge is minted again at once instead of waiting an hour (net review I2).
+    """
 
     def __init__(self, signer: CommandSigner) -> None:
-        super().__init__(PURGE, signer, lambda uow: uow.purges)
+        super().__init__(PURGE, signer, lambda uow: uow.purges, unanswered_waits=False)
 
 
 @dataclass(frozen=True)
