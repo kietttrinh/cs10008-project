@@ -1,6 +1,6 @@
 """Shared server fixtures: a migrated-schema SQLite file per test, a family seeder, a policy row.
 
-Owner: SV-Server · Task: T-011, T-012, T-051, T-094
+Owner: SV-Server · Task: T-011, T-012, T-046, T-051, T-094
 """
 
 from __future__ import annotations
@@ -19,7 +19,17 @@ from ogk_server.application.ports import EncryptedColumn
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import SCHEMA_REVISION, Database
 from ogk_server.infra.field_cipher import AesGcmFieldCipher
-from ogk_server.infra.models import Base, Child, Device, DeviceProfile, Parent, Policy
+from ogk_server.infra.models import (
+    Base,
+    Child,
+    ChildRequest,
+    DailyRollup,
+    Device,
+    DeviceProfile,
+    Parent,
+    Policy,
+    UsageEvent,
+)
 from sqlalchemy import Executable, text
 
 TEST_DATA_KEY = bytes(range(0x40, 0x60))  # 32 bytes; the API tests' settings write it to OGK_DATA_KEY_FILE
@@ -190,6 +200,50 @@ def add_policy(db: Database) -> AddPolicy:
                     expires_at=POLICY_ISSUED + timedelta(days=7),
                     created_by=uuid.uuid4(),
                 )
+            )
+
+    return _add
+
+
+AddHistory = Callable[..., Awaitable[None]]
+
+
+@pytest.fixture
+def add_history(db: Database) -> AddHistory:
+    """``await add_history(family, at=...)`` → ``events`` usage events, one rollup row and one request (T-046).
+
+    ``child_id``/``device_id`` default to the family's; each call uses a new subject, so calls never collide.
+    """
+
+    async def _add(
+        family: Family,
+        *,
+        at: datetime,
+        events: int = 1,
+        child_id: uuid.UUID | None = None,
+        device_id: uuid.UUID | None = None,
+    ) -> None:
+        cid, did = child_id or family.child_id, device_id or family.device_id
+        subject = f"a{uuid.uuid4().hex[:8]}.exe"
+        async with db.sessions() as session, session.begin():
+            for _ in range(events):
+                session.add(
+                    UsageEvent(
+                        eid=uuid.uuid4(),
+                        ts=at,
+                        device_id=did,
+                        child_id=cid,
+                        type="app_stop",
+                        subject=subject,
+                        duration_sec=60,
+                        policy_id=uuid.uuid4(),
+                    )
+                )
+            session.add(
+                DailyRollup(child_id=cid, day=at.date(), type="app_stop", subject=subject, total_sec=60, count=1)
+            )
+            session.add(
+                ChildRequest(eid=uuid.uuid4(), child_id=cid, device_id=did, kind="more_time", minutes=15, created_at=at)
             )
 
     return _add

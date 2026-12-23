@@ -20,6 +20,7 @@ from pydantic import (
     Field,
     SerializerFunctionWrapHandler,
     StrictInt,
+    ValidationInfo,
     field_validator,
     model_serializer,
     model_validator,
@@ -385,6 +386,9 @@ class TokenRefreshRequest(BaseModel):
 # ---------- urgent commands (F4.2, T-044) ----------
 COMMAND_KINDS = ("lock", "unlock", "add_minutes", "refresh_policy", "purge")
 """Kinds the server may create; the agent's registry and ``infra.models`` keep the same list (a test checks it)."""
+REQUEST_DECIDED = "request_decided"
+"""The parent's (or the expiry's) answer to a child request (NT3, T-048). Not in ``COMMAND_KINDS`` until the
+agent's registry knows it (spec T-048 D6): today's agent answers ``unknown_kind``."""
 DEPROVISION = "deprovision"
 """Erase one child from a PC (T-084 §3.10, T-094). Signed again at each delivery from ``device_removal``."""
 SYSTEM_COMMAND_KINDS = (DEPROVISION,)
@@ -393,11 +397,14 @@ MAX_COMMAND_MINUTES = 240
 MAX_ACTOR_DISPLAY = 64
 """Characters (not bytes) of ``actor_display``; the server cuts a longer session name to this (review #123)."""
 _MINUTES_REQUIRED = frozenset({"add_minutes"})
-_MINUTES_FORBIDDEN = frozenset({"lock", "refresh_policy", "purge", DEPROVISION})
+_MINUTES_FORBIDDEN = frozenset({"lock", "refresh_policy", "purge", REQUEST_DECIDED, DEPROVISION})
 # A parent's command is always for one child (T-084): without it a PC with several profiles cannot tell
 # whose screen to lock. `deprovision` names the one child to erase. Device-wide commands (`purge`) and
 # the nudge may still leave it out.
-_CHILD_REQUIRED = frozenset({"lock", "unlock", "add_minutes", DEPROVISION})
+_CHILD_REQUIRED = frozenset({"lock", "unlock", "add_minutes", REQUEST_DECIDED, DEPROVISION})
+# Which child request a command answers (T-048 D1): an approved `more_time` comes as `add_minutes`.
+_REQUEST_ID_ALLOWED = frozenset({"add_minutes", REQUEST_DECIDED})
+DECISION_CODE_PATTERN = r"^[a-z_]{1,32}$"
 # `[0-9]` instead of `\d`, which also matches digits of other scripts.
 _ISO_WITH_OFFSET = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?(Z|[+-][0-9]{2}:[0-9]{2})"
@@ -424,17 +431,24 @@ _CommandTime = Annotated[datetime, BeforeValidator(_iso_with_offset)]
 
 
 class CommandArgs(BaseModel):
-    """The only argument a command takes: ``minutes``. The key may be absent, never ``null``."""
+    """Command arguments. Each key may be absent, never ``null``; ``CommandBody`` says which kind takes which.
+
+    ``minutes`` (``add_minutes``, ``unlock``); ``request_id`` (the child request an ``add_minutes`` or a
+    ``request_decided`` answers, T-048); ``decision`` and ``reason_code`` (only ``request_decided``).
+    """
 
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     minutes: int | None = Field(default=None, ge=1, le=MAX_COMMAND_MINUTES)
+    request_id: _CanonicalUuid | None = None
+    decision: Literal["approved", "rejected"] | None = None
+    reason_code: Annotated[str, Field(pattern=DECISION_CODE_PATTERN)] | None = None
 
-    @field_validator("minutes", mode="before")
+    @field_validator("minutes", "request_id", "decision", "reason_code", mode="before")
     @classmethod
-    def _no_explicit_null(cls, value: object) -> object:
+    def _no_explicit_null(cls, value: object, info: ValidationInfo) -> object:
         if value is None:
-            raise ValueError("minutes_null")
+            raise ValueError(f"{info.field_name}_null")
         return value
 
 
@@ -474,7 +488,22 @@ class CommandBody(BaseModel):
             raise ValueError("minutes_not_allowed")
         if self.kind in _CHILD_REQUIRED and self.child_id is None:
             raise ValueError("child_id_required")
+        self._request_args_match_kind()
         return self
+
+    def _request_args_match_kind(self) -> None:
+        """T-048: ``request_id`` only where a request is answered; ``decision`` only in ``request_decided``."""
+        args = self.args
+        if self.kind == REQUEST_DECIDED:
+            if args.request_id is None:
+                raise ValueError("request_id_required")
+            if args.decision is None:
+                raise ValueError("decision_required")
+            return
+        if args.request_id is not None and self.kind not in _REQUEST_ID_ALLOWED:
+            raise ValueError("request_id_not_allowed")
+        if args.decision is not None or args.reason_code is not None:
+            raise ValueError("decision_not_allowed")
 
 
 class CommandAck(BaseModel):
@@ -484,3 +513,82 @@ class CommandAck(BaseModel):
 
     result: Literal["done", "rejected"]
     code: str = Field(pattern=r"^[a-z_]{0,32}$")
+
+
+# ---------- child requests (NT3, T-048) ----------
+REQUEST_KINDS = ("more_time", "wrong_block")
+REQUEST_REASONS = ("homework", "unfinished", "other")
+MAX_REQUEST_MINUTES = 240  # the CHECK of `child_request.minutes`; the agent itself sends at most 120 (T-100)
+REQUEST_SUBJECT_MAX = 253
+RequestKind = Literal["more_time", "wrong_block"]
+RequestReasonCode = Literal["homework", "unfinished", "other"]
+RequestStatus = Literal["pending", "approved", "rejected"]
+_REQUEST_HOST = re.compile(HOSTNAME_PATTERN, re.ASCII)
+# A bare executable name, as the agent's `strict_exe` (T-100): no path, space, stream or other extension.
+_REQUEST_EXE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.exe", re.ASCII | re.IGNORECASE)
+
+
+def is_request_subject(value: str) -> bool:
+    """A lower-case host name with at least one dot, or a bare ``name.exe``; never a URL or a sentence (NT2)."""
+    if not value.isascii() or not 0 < len(value) <= REQUEST_SUBJECT_MAX:
+        return False
+    if _REQUEST_EXE.fullmatch(value):
+        return True
+    return "." in value and _REQUEST_HOST.fullmatch(value) is not None
+
+
+class ChildRequestUpload(BaseModel):
+    """``POST /requests`` body (T-100 ``request_body``). A field that does not apply is left out, never ``null``.
+
+    ``device_id`` is not here: the server takes it from the access token.
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    eid: _CanonicalUuid
+    child_id: _CanonicalUuid
+    kind: RequestKind
+    subject: Annotated[str, Field(max_length=REQUEST_SUBJECT_MAX)] | None = None
+    minutes: Annotated[int, Field(ge=1, le=MAX_REQUEST_MINUTES)] | None = None
+    reason: RequestReasonCode | None = None
+
+    @field_validator("subject", "minutes", "reason", mode="before")
+    @classmethod
+    def _no_explicit_null(cls, value: object, info: ValidationInfo) -> object:
+        if value is None:
+            raise ValueError(f"{info.field_name}_null")
+        return value
+
+    @field_validator("subject")
+    @classmethod
+    def _host_or_exe(cls, value: str | None) -> str | None:
+        if value is not None and not is_request_subject(value):
+            raise ValueError("subject_not_host_or_exe")
+        return value
+
+    @model_validator(mode="after")
+    def _fields_match_kind(self) -> ChildRequestUpload:
+        if self.kind == "more_time":
+            if self.minutes is None or self.reason is None:
+                raise ValueError("minutes_and_reason_required")
+            if self.subject is not None:
+                raise ValueError("subject_not_allowed")
+        else:
+            if self.subject is None:
+                raise ValueError("subject_required")
+            if self.minutes is not None or self.reason is not None:
+                raise ValueError("minutes_and_reason_not_allowed")
+        return self
+
+
+class ChildRequestReply(BaseModel):
+    """The answer to ``POST /requests`` (T-100 ``_Reply``): the stored state; unset fields are left out."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: RequestStatus
+    minutes: int | None = Field(default=None, ge=1, le=MAX_REQUEST_MINUTES)
+    reason_code: Annotated[str, Field(pattern=DECISION_CODE_PATTERN)] | None = None
+
+    def wire(self) -> dict[str, Any]:
+        return self.model_dump(exclude_none=True)

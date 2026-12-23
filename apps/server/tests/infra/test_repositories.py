@@ -366,9 +366,17 @@ async def test_f4_1_unbind_checks_ownership_in_the_statement(db: Database, seed:
         assert await repo.unbind(family.device_id, family.child_id, Actor.parent(other.parent_id)) is False
         assert await repo.unbind(family.device_id, other.child_id, Actor.parent(family.parent_id)) is False
         with pytest.raises(NotFound):
-            await repo.unbind(family.device_id, family.child_id, Actor.system())
+            await repo.unbind(family.device_id, family.child_id, Actor.child_view(family.child_id))
         assert await repo.unbind(family.device_id, family.child_id, Actor.parent(family.parent_id)) is True
         assert await repo.unbind(family.device_id, family.child_id, Actor.parent(family.parent_id)) is False
+    assert await _bound(db, family.device_id) == ()
+
+
+async def test_f5_system_may_unbind_for_account_deletion(db: Database, seed: Seed) -> None:
+    """T-046 phase 1 unbinds every PC of a marked account as the system actor."""
+    family = await seed()
+    async with db.sessions() as session, session.begin():
+        assert await SqlProfileRepo(session).unbind(family.device_id, family.child_id, Actor.system()) is True
     assert await _bound(db, family.device_id) == ()
 
 
@@ -411,6 +419,51 @@ def test_f4_1_device_lock_is_for_update_on_postgresql() -> None:
     from sqlalchemy.dialects import postgresql
 
     assert "FOR UPDATE" in str(_lock_device_stmt(uuid.uuid4()).compile(dialect=postgresql.dialect()))
+
+
+async def test_f3_4_lock_child_for_history(db: Database, seed: Seed) -> None:
+    """Security review M1 (T-046): the clear and the rollup write serialise on the child row (PostgreSQL)."""
+    family, other = await seed(), await seed()
+    async with db.sessions() as session, session.begin():
+        repo = SqlChildRepo(session)
+        assert await repo.lock(family.child_id, Actor.parent(family.parent_id)) is True
+        assert await repo.lock(family.child_id, Actor.parent(other.parent_id)) is False
+        assert await repo.lock(family.child_id, Actor.system()) is True
+        assert await repo.lock(uuid.uuid4(), Actor.system()) is False
+        with pytest.raises(NotFound):
+            await repo.lock(family.child_id, Actor.child_view(family.child_id))
+
+
+def test_f3_4_child_lock_is_no_key_update_on_postgresql() -> None:
+    """Review #150: ``FOR NO KEY UPDATE`` still serialises a clear with a rollup, but not with the FK check.
+
+    An upload holds its device row, then inserts ``usage_event``, whose FK takes ``FOR KEY SHARE`` on the
+    child. ``FOR UPDATE`` would conflict with that while the clear, holding the child, waits for the device.
+    """
+    from ogk_server.infra.repositories import _lock_child_stmt
+    from sqlalchemy.dialects import postgresql
+
+    assert "FOR NO KEY UPDATE" in str(_lock_child_stmt(uuid.uuid4()).compile(dialect=postgresql.dialect()))
+
+
+async def test_f3_4_family_reads_take_an_actor(db: Database, seed: Seed) -> None:
+    """Security review L3 (anti-IDOR): T-046's family-wide reads are scoped by the caller."""
+    family, other = await seed(), await seed()
+    async with db.sessions() as session, session.begin():
+        profiles, codes = SqlProfileRepo(session), SqlEnrollCodeRepo(session)
+        assert await profiles.devices_of(family.child_id, Actor.parent(family.parent_id)) == (family.device_id,)
+        assert await profiles.devices_of(family.child_id, Actor.parent(other.parent_id)) == ()
+        assert await profiles.devices_of(family.child_id, Actor.system()) == (family.device_id,)
+        bindings = await profiles.bindings_of_parent(family.parent_id, Actor.system())
+        assert bindings == [(family.device_id, family.child_id)]
+        assert await codes.delete_unused_of_parent(family.parent_id, Actor.system()) == 0
+        for actor in (Actor.parent(family.parent_id), Actor.child_view(family.child_id)):
+            with pytest.raises(NotFound):
+                await profiles.bindings_of_parent(family.parent_id, actor)
+            with pytest.raises(NotFound):
+                await codes.delete_unused_of_parent(family.parent_id, actor)
+        with pytest.raises(NotFound):
+            await profiles.devices_of(family.child_id, Actor.child_view(family.child_id))
 
 
 async def test_f4_1_is_idle_rechecks_one_device(db: Database, seed: Seed) -> None:

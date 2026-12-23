@@ -1,22 +1,27 @@
 """RollUpUsage: recompute-and-replace of ``daily_rollup`` per child (spec T-041 §3.2).
 
-Owner: SV-Server · Task: T-041
+Owner: SV-Server · Task: T-041, T-046
 """
 
 from __future__ import annotations
 
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING
 
 import pytest
+from ogk_server.application.command_envelope import CommandSigner
+from ogk_server.application.history import ClearChildHistory
 from ogk_server.application.policy_edit import DEFAULT_TZ
 from ogk_server.application.ports import Actor
 from ogk_server.application.rollup import RollupReport, RollUpUsage
+from ogk_server.infra.audit import SqlAuditRepo
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import DailyRollup, UsageEvent
-from ogk_server.infra.repositories import SqlRollupRepo
+from ogk_server.infra.repositories import SqlChildRepo, SqlRollupRepo
+from ogk_server.infra.retention_repos import SqlHistoryRepo
 from ogk_server.infra.uow import SqlUnitOfWork
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -299,3 +304,110 @@ async def test_f3_2_rollup_does_not_hold_the_write_lock_while_reading(
         async with hold_write_lock():  # type: ignore[operator]
             found = await u.rollups.children_with_events(NOW - timedelta(days=3), Actor.system())
     assert found == [family.child_id]
+
+
+# --- T-046: "Delete all my child's data" against a stale rollup round (T-041 §8.3 item 1) ----------
+
+
+class _NoSigner:
+    kid = "srv-test"
+
+    def sign(self, body: dict[str, object]) -> bytes:
+        return b"s" * 64
+
+
+def _clear(db: Database, clock: FixedClock) -> ClearChildHistory:
+    return ClearChildHistory(SqlUnitOfWork(db.sessions, clock), CommandSigner(_NoSigner(), None), clock)  # type: ignore[arg-type]
+
+
+class _ClearAfterRead:
+    """A read unit of work whose ``exit``-th block end lets the parent clear the history (the race)."""
+
+    def __init__(self, inner: SqlUnitOfWork, clear: Callable[[], Awaitable[object]], exit: int) -> None:
+        self._inner, self._clear, self._left = inner, clear, exit
+
+    async def __aenter__(self) -> SqlUnitOfWork:
+        return await self._inner.__aenter__()
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self._inner.__aexit__(*exc)  # type: ignore[arg-type]
+        self._left -= 1
+        if self._left == 0:
+            await self._clear()
+
+
+async def test_f3_4_delete_then_rollup_leaves_zero(
+    db: Database, seed: Seed, roll_up: RollUpUsage, now_clock: FixedClock
+) -> None:
+    family = await seed()
+    await _event(db, family, NOW - timedelta(hours=1))
+    await roll_up(2)
+    assert await _rows(db, family.child_id) != {}
+    await _clear(db, now_clock)(Actor.parent(family.parent_id), family.child_id, None)
+    assert await _rows(db, family.child_id) == {}
+    await roll_up(2)
+    assert await _rows(db, family.child_id) == {}
+
+
+async def test_f3_4_stale_rollup_round_writes_nothing_after_delete(
+    db: Database, seed: Seed, now_clock: FixedClock
+) -> None:
+    """The round read An's events before the deletion committed; its write must not bring them back."""
+    family = await seed()
+    await _event(db, family, NOW - timedelta(hours=1))
+    clear = _clear(db, now_clock)
+    reader = _ClearAfterRead(
+        SqlUnitOfWork(db.read_sessions, now_clock, read_only=True),
+        lambda: clear(Actor.parent(family.parent_id), family.child_id, None),
+        exit=2,  # 1: the list of children, 2: this child's events
+    )
+    roll_up = RollUpUsage(SqlUnitOfWork(db.sessions, now_clock), now_clock, reader)  # type: ignore[arg-type]
+    report = await roll_up(2)
+    assert report.failed == 0
+    assert await _rows(db, family.child_id) == {}
+    now_clock.advance(timedelta(minutes=5))
+    await RollUpUsage(SqlUnitOfWork(db.sessions, now_clock), now_clock)(2)
+    assert await _rows(db, family.child_id) == {}
+
+
+def _spy(monkeypatch: pytest.MonkeyPatch, calls: list[str], cls: type, name: str) -> None:
+    original = getattr(cls, name)
+
+    async def spy(self: object, *args: object, **kwargs: object) -> object:
+        calls.append(name)
+        return await original(self, *args, **kwargs)
+
+    monkeypatch.setattr(cls, name, spy)
+
+
+async def test_f3_4_clear_and_rollup_lock_the_child_first(
+    db: Database, seed: Seed, roll_up: RollUpUsage, now_clock: FixedClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Security review M1: on PostgreSQL (READ COMMITTED) the rollup's check only sees a committed clear
+    if both transactions take the child row first; SQLite already serialises writers."""
+    family = await seed()
+    await _event(db, family, NOW - timedelta(hours=1))
+    calls: list[str] = []
+    _spy(monkeypatch, calls, SqlChildRepo, "lock")
+    _spy(monkeypatch, calls, SqlAuditRepo, "exists_since")
+    _spy(monkeypatch, calls, SqlHistoryRepo, "start_clear")
+    await roll_up(2)
+    assert calls == ["lock", "exists_since"]
+    calls.clear()
+    await _clear(db, now_clock)(Actor.parent(family.parent_id), family.child_id, None)
+    assert calls == ["lock", "start_clear"]
+
+
+async def test_f3_4_rollup_skips_a_child_whose_events_are_still_being_deleted(
+    db: Database, seed: Seed, roll_up: RollUpUsage, now_clock: FixedClock
+) -> None:
+    """Net review I1: the rollups are gone at once, the events in later batches; no round rebuilds them."""
+    from ogk_server.infra.models import Child
+    from sqlalchemy import update
+
+    family = await seed()
+    await _event(db, family, NOW - timedelta(hours=1))
+    async with db.sessions() as session, session.begin():
+        await session.execute(update(Child).values(history_clearing_since=NOW))
+    report = await roll_up(2)
+    assert report.failed == 0 and await _rows(db, family.child_id) == {}

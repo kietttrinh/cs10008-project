@@ -203,3 +203,62 @@ class ApplyPreset:
             if app_key(rule) not in have_apps:
                 apps.append(rule)
         return domains, apps, skipped
+
+
+@dataclass(frozen=True)
+class AllowSubject:
+    """An approved "blocked by mistake" report (NT3, spec T-048 D2): allow exactly that domain or app.
+
+    A host: the rule of that suffix becomes ``allow``, keeping its category (else the catalog's, else
+    ``uncategorized``). An ``.exe``: the by-name rule of that file name becomes ``allow`` (added if there is
+    none). A by-hash rule is never touched: it is the parent's choice for one exact file and keeps winning
+    on the PC (review #142, option B), so the by-name allow goes after every by-hash rule of that name:
+    without a hash yet the PC takes the first name match (review #142 round 2). A by-name allow also lets
+    a renamed file through; doc 04 records that risk. Allowing never touches the NT6 list. The usual
+    own-rule caps apply.
+    """
+
+    subject: str
+    source: PresetCatalog
+
+    def apply(self, body: JsonObject) -> JsonObject:
+        if self.subject.lower().endswith(".exe"):
+            return self._allow_app(body)
+        suffix = normalise_suffix(self.subject)
+        category = next((r["category"] for r in body["domains"] if domain_key(r) == suffix), None)
+        category = category or self._catalog_category("domain", suffix)
+        change = SetDomainRule(suffix, category, "allow", self.source.nt6, self.source.domain_keys)
+        return change.apply(body)
+
+    def _allow_app(self, body: JsonObject) -> JsonObject:
+        name = self.subject.casefold()
+        by_name = next(
+            (rule for rule in body["apps"] if not rule.get("sha256") and str(rule["name"]).casefold() == name), None
+        )
+        label = self.subject if by_name is None else by_name["name"]
+        category = self._catalog_category("app", name) if by_name is None else by_name["category"]
+        out = SetAppRule(None, label, category, "allow", self.source.app_keys).apply(body)
+        out["apps"] = _name_rule_after_hash_rules(out["apps"], name)
+        return out
+
+    def _catalog_category(self, kind: str, key: str) -> str:
+        entries = self.source.catalog.domains if kind == "domain" else self.source.catalog.apps
+        return next((entry.category for entry in entries if entry.key == key), "uncategorized")
+
+
+def _name_rule_after_hash_rules(apps: list[JsonObject], name: str) -> list[JsonObject]:
+    """Move the by-name rule of ``name`` behind the last by-hash rule of that name, if it stands before it.
+
+    The agent keeps the first name match while it waits for a hash (``Policy.evaluate_app``), and a by-hash
+    block also matches by name then; behind it, the allow cannot win over the parent's by-hash choice.
+    """
+
+    def same_name(rule: JsonObject) -> bool:
+        return str(rule["name"]).casefold() == name
+
+    at = next(i for i, rule in enumerate(apps) if not rule.get("sha256") and same_name(rule))
+    last_hash = max((i for i, rule in enumerate(apps) if rule.get("sha256") and same_name(rule)), default=-1)
+    if last_hash < at:
+        return apps
+    rest = apps[:at] + apps[at + 1 :]
+    return [*rest[:last_hash], apps[at], *rest[last_hash:]]  # the hash rule now sits at last_hash - 1

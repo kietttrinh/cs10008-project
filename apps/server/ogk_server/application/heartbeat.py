@@ -18,9 +18,10 @@ the agent a time from before the wait.
 
 ``pending_commands`` carries the device's unacknowledged, unexpired commands (at most ``MAX_PENDING``,
 oldest first), each rebuilt from its row so it is byte for byte the frame the WebSocket pushed (T-044).
-The signed ``deprovision`` of every open ``device_removal`` comes first (T-094, ``removals.py``).
+The signed ``deprovision`` of every open ``device_removal`` comes first (T-094, ``removals.py``), then the
+signed ``purge`` of every open ``history_purge`` (T-046, ``history.py``), then the stored commands.
 
-Owner: SV-Server · Task: T-012, T-044, T-094
+Owner: SV-Server · Task: T-012, T-044, T-046, T-094
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ from ogk_core.domain.clock import Clock
 from ogk_core.protocol.messages import CONTRACT_VERSION, Heartbeat, HeartbeatResponse, SignedEnvelope
 
 from ogk_server.application.command_envelope import CommandSigner
+from ogk_server.application.history import PurgeDelivery
 from ogk_server.application.ports import (
     Actor,
     DeviceHealth,
@@ -77,6 +79,7 @@ class RecordHeartbeat:
         self._bindings = bindings
         self._signer = signer
         self._removals = RemovalDelivery(signer)
+        self._purges = PurgeDelivery(signer)
 
     async def __call__(self, device: DeviceRecord, hb: Heartbeat) -> HeartbeatResponse:
         """``device`` comes from the verified token; ``hb.device_id`` must match it (anti-IDOR)."""
@@ -106,19 +109,23 @@ class RecordHeartbeat:
         previous: DeviceHealth | None,
         now: datetime,
     ) -> list[SignedEnvelope]:
-        """``deprovision`` first (T-094), then the stored commands of T-044, at most ``MAX_PENDING`` in all.
+        """``deprovision`` (T-094), then ``purge`` (T-046), then the stored commands of T-044, at most
+        ``MAX_PENDING`` in all.
 
-        A new agent version may now know ``deprovision``: the wait after its refusals ends (D3), and the
-        old version's silence about a delivered command is no refusal of the new one, so the expired
-        command is re-minted at once instead of starting a new wait (review #140).
+        A new agent version may now know ``deprovision`` or clear its outbox: the wait after its refusals
+        ends (D3), and the old version's silence about a delivered command is no refusal of the new one, so
+        the expired command is re-minted at once instead of starting a new wait (review #140).
         """
         upgraded = previous is not None and previous.agent_version != health.agent_version
         if upgraded:
             await uow.removals.clear_wait(device.id)
+            await uow.purges.clear_wait(device.id)
         seen = None if previous is None or upgraded else previous.last_seen
-        removals = (await self._removals.for_heartbeat(uow, device.id, now, seen))[:MAX_PENDING]
-        stored = await uow.commands.pending_for_device(device.id, now, MAX_PENDING - len(removals))
-        return [*removals, *(self._signer.sign(c) for c in stored)]
+        signed = await self._removals.for_heartbeat(uow, device.id, now, seen)
+        signed += await self._purges.for_heartbeat(uow, device.id, now, seen)
+        signed = signed[:MAX_PENDING]
+        stored = await uow.commands.pending_for_device(device.id, now, MAX_PENDING - len(signed))
+        return [*signed, *(self._signer.sign(c) for c in stored)]
 
     def _response(
         self,
