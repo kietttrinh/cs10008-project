@@ -1,6 +1,6 @@
 """Alembic migrations build exactly the schema described by ``ogk_server.infra.models``.
 
-Owner: SV-Server · Task: T-006, T-044, T-051, T-094
+Owner: SV-Server · Task: T-006, T-044, T-051, T-094, T-046
 """
 
 from __future__ import annotations
@@ -614,3 +614,72 @@ def test_f4_4_audit_triggers_render_valid_postgresql(monkeypatch: pytest.MonkeyP
     for statement in AUDIT_TRIGGERS_POSTGRESQL:  # the migration carries the same text as models.py
         assert statement in sql
     assert "CREATE INDEX ix_audit_log_target_seq ON audit_log (target, seq)" in sql
+
+
+# --- T-046: history_purge, parent.deletion_requested_at, relaxed audit DELETE trigger ------------
+
+T047_HEAD = "7e3a91c4d5b2"  # pragma: allowlist secret (Alembic revision id)
+
+
+def _audit_row(engine: Engine, age: str) -> None:
+    """One audit row written ``age`` ago by the database clock (``'-400 days'``)."""
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO audit_log (ts, actor_role, action, target, prev_hash, hash)"
+                " VALUES (datetime('now', :age), 'system', 'test', 'system:test', randomblob(32), randomblob(32))"
+            ),
+            {"age": age},
+        )
+
+
+def _delete_audit(engine: Engine, age: str) -> None:
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM audit_log WHERE ts < datetime('now', :age)"), {"age": age})
+
+
+def test_f3_4_migration_adds_purge_table_and_deletion_column(alembic_cfg: Config, engine: Engine) -> None:
+    command.upgrade(alembic_cfg, BEFORE_T094)
+    _seed_before_t094(engine)
+    command.upgrade(alembic_cfg, "head")
+    assert "history_purge" in _tables(engine)
+    assert _all(engine, "SELECT deletion_requested_at FROM parent") == [(None,), (None,)]
+    assert _all(engine, "SELECT count(*) FROM refresh_token") == [(1,)]  # the parent rebuild cascaded nothing
+    indexes = {i["name"] for i in inspect(engine).get_indexes("parent")}
+    assert "ix_parent_deletion_requested_at" in indexes
+
+
+def test_f4_4_migration_trigger_lets_only_old_rows_go(alembic_cfg: Config, engine: Engine) -> None:
+    command.upgrade(alembic_cfg, "head")
+    _audit_row(engine, "-400 days")
+    _audit_row(engine, "-363 days")
+    _delete_audit(engine, "-365 days")  # the old row goes
+    assert _all(engine, "SELECT count(*) FROM audit_log") == [(1,)]
+    with pytest.raises(Exception, match="append-only"):
+        _delete_audit(engine, "+1 day")  # a row younger than 364 days never goes
+    with pytest.raises(Exception, match="append-only"), engine.begin() as conn:
+        conn.execute(text("UPDATE audit_log SET action = 'x'"))  # no row is ever updated
+
+
+def test_f4_4_migration_downgrade_restores_the_strict_trigger(alembic_cfg: Config, engine: Engine) -> None:
+    command.upgrade(alembic_cfg, "head")
+    command.downgrade(alembic_cfg, T047_HEAD)
+    assert "history_purge" not in _tables(engine)
+    assert "deletion_requested_at" not in {c["name"] for c in inspect(engine).get_columns("parent")}
+    _audit_row(engine, "-400 days")
+    with pytest.raises(Exception, match="append-only"):
+        _delete_audit(engine, "-365 days")
+    assert _triggers(engine) == {"audit_log_no_update", "audit_log_no_delete"}
+
+
+def test_f4_4_relaxed_trigger_renders_valid_postgresql(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OGK_DATABASE_URL", "postgresql://ogk@localhost/ogk")
+    out = io.StringIO()
+    cfg = Config(str(SERVER_DIR / "alembic.ini"), output_buffer=out)
+    cfg.attributes["configure_logger"] = False
+    command.upgrade(cfg, f"{T047_HEAD}:head", sql=True)
+    sql = out.getvalue()
+    assert "DROP TRIGGER audit_log_no_delete ON audit_log" in sql
+    assert "FOR EACH ROW WHEN (OLD.ts >= now() - interval '364 days') EXECUTE FUNCTION" in sql
+    assert "WHERE deletion_requested_at IS NOT NULL" in sql
+    assert "CREATE TABLE history_purge" in sql

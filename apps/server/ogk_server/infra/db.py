@@ -32,7 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async
 
 from ogk_server.infra.models import enable_sqlite_foreign_keys
 
-SCHEMA_REVISION = "7e3a91c4d5b2"  # pragma: allowlist secret (Alembic revision id)
+SCHEMA_REVISION = "bf8f1c48f273"  # pragma: allowlist secret (Alembic revision id)
 """Alembic head this code expects; ``/readyz`` compares it with ``alembic_version`` (a test keeps it in sync)."""
 
 _READ_ONLY = "ogk_read_only"  # execution option set on the engine behind ``read_sessions``
