@@ -12,18 +12,30 @@ from __future__ import annotations
 
 import hmac
 import secrets
+from collections.abc import Collection
 from dataclasses import asdict
 from datetime import datetime
+from ipaddress import IPv4Address, IPv6Address, ip_address
 from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.datastructures import FormData
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from ogk_core.domain.schedule import Schedule
-from ogk_core.i18n.translator import Translator
+from ogk_core.i18n.translator import SUPPORTED, Translator
 
-from ogk_server.auth.presession import LOGIN, PreSessionCsrf
+from ogk_server.auth.presession import LOGIN, PRE_COOKIE, PreSessionCsrf
+from ogk_server.web.i18n import (
+    LANG_COOKIE,
+    LANG_COOKIE_MAX_AGE,
+    apply_i18n_headers,
+    current_next_url,
+    request_locale,
+    safe_next_url,
+    tr_for,
+)
 from ogk_server.web.viewmodels import (
     ChildSummaryVM,
     LayoutVM,
@@ -53,10 +65,6 @@ router = APIRouter(prefix="/web")
 pages = APIRouter()
 
 
-def _translator(lang: str | None) -> Translator:
-    return Translator(locale="en" if lang == "en" else "vi")
-
-
 def _csrf_token(request: Request) -> tuple[str, bool]:
     existing = request.cookies.get(_CSRF_COOKIE)
     if existing and len(existing) >= 16:
@@ -72,6 +80,36 @@ def _verify_csrf(request: Request, form_token: str = "") -> str:
     return cookie_token
 
 
+def _verify_any_web_csrf(request: Request, form_token: str = "") -> None:
+    """Accept either the demo CSRF cookie or T-050's pre-session login CSRF token."""
+    candidate = request.headers.get("X-CSRF-Token", "") or form_token
+    cookie_token = request.cookies.get(_CSRF_COOKIE, "")
+    if cookie_token and candidate and hmac.compare_digest(candidate, cookie_token):
+        return
+    presession: PreSessionCsrf | None = getattr(request.app.state, "presession", None)
+    if presession is not None and presession.verify(LOGIN, request.cookies.get(PRE_COOKIE), candidate) is not None:
+        return
+    raise HTTPException(status_code=403, detail="csrf_invalid")
+
+
+def _is_https(request: Request) -> bool:
+    if request.url.scheme == "https":
+        return True
+    if request.headers.get("x-forwarded-proto") != "https":
+        return False
+    peer = request.client.host if request.client else None
+    if not peer:
+        return False
+    try:
+        peer_ip = ip_address(peer.strip())
+    except ValueError:
+        return False
+    if isinstance(peer_ip, IPv6Address) and peer_ip.ipv4_mapped is not None:
+        peer_ip = peer_ip.ipv4_mapped
+    trusted: Collection[IPv4Address | IPv6Address] = getattr(request.app.state, "trusted_proxies", frozenset())
+    return peer_ip in trusted
+
+
 def _parse_locked_until(raw: str | None, tr: Translator) -> str | None:
     if not raw or len(raw) > 64:
         return None
@@ -85,7 +123,7 @@ def _parse_locked_until(raw: str | None, tr: Translator) -> str | None:
 def _demo_layout(tr: Translator, active_child_id: str) -> LayoutVM:
     today = load_child_today()
     child = ChildSummaryVM(id=today.child_id, name=today.name, age_preset="6-11")
-    loc = "en" if tr.locale == "en" else "vi"
+    loc: Literal["vi", "en"] = "en" if tr.locale == "en" else "vi"
     return LayoutVM(children=[child], active_child_id=active_child_id, locale=loc)
 
 
@@ -119,8 +157,8 @@ def _parse_budgets(form: FormData, base_budgets: dict[str, int | None]) -> dict[
 @pages.get("/login", response_class=HTMLResponse)
 async def login_page(request: Request, lang: str | None = None) -> HTMLResponse:
     """Render login.html with a fresh pre-session CSRF token and its cookie (never cached)."""
-    chosen_lang = lang or request.cookies.get("ogk_lang") or "vi"
-    tr = _translator(chosen_lang)
+    loc = request_locale(request, query_lang=lang)
+    tr = tr_for(loc)
     presession: PreSessionCsrf = request.app.state.presession
     cookie, token = presession.issue(LOGIN)
     vm = LoginVM(csrf_token=token)
@@ -132,10 +170,11 @@ async def login_page(request: Request, lang: str | None = None) -> HTMLResponse:
             "error_key": None,
             "t": tr.t,
             "fmt": tr,
-            "lang": tr.locale,
+            "lang": loc,
             "csrf_token": token,
+            "next_path": current_next_url(request),
             "login_action": "/api/v1/auth/login",
-            "next_url": f"/web/demo/schedule?lang={tr.locale}",
+            "next_url": "/web/demo/schedule",
             "use_api_login": True,
             "active_nav": "login",
             "hide_nav": True,
@@ -143,7 +182,36 @@ async def login_page(request: Request, lang: str | None = None) -> HTMLResponse:
         headers={"Cache-Control": "no-store"},
     )
     response.headers.append("set-cookie", PreSessionCsrf.cookie(cookie))
-    return response
+    return apply_i18n_headers(response, loc)
+
+
+@router.post("/prefs/locale", response_model=None)
+async def set_locale_pref(
+    request: Request,
+    locale: str = Form(..., max_length=16),
+    next_url: str = Form("/login", alias="next", max_length=512),
+    csrf_token: str = Form("", max_length=128),
+) -> RedirectResponse | JSONResponse:
+    """Switch dashboard language (F6.2): set ogk_lang cookie and preserve path + query string."""
+    _verify_any_web_csrf(request, csrf_token)
+    if locale not in SUPPORTED:
+        raise HTTPException(status_code=422, detail="invalid_locale")
+    # TODO(T-104/SV-Server): persist parent.locale and write audit entry when authenticated.
+    resp: RedirectResponse | JSONResponse
+    if request.headers.get("x-requested-with") == "fetch":
+        resp = JSONResponse({"locale": locale})
+    else:
+        resp = RedirectResponse(url=safe_next_url(next_url), status_code=303)
+    resp.set_cookie(
+        LANG_COOKIE,
+        locale,
+        max_age=LANG_COOKIE_MAX_AGE,
+        httponly=True,
+        samesite="lax",
+        path="/",
+        secure=_is_https(request),
+    )
+    return apply_i18n_headers(resp, locale)
 
 
 @router.get("/static/{filename:path}")
@@ -161,19 +229,20 @@ async def web_static(filename: str) -> FileResponse:
 
 @router.get("/demo/child-today")
 async def demo_child_today() -> JSONResponse:
-    # TODO(T-072): return TemplateResponse("child.html", {"vm": vm, "t": tr.t, "fmt": tr, "lang": loc})
+    # TODO(T-043): return TemplateResponse("child.html", {"vm": vm, "t": tr.t, "fmt": tr, "lang": loc})
     return JSONResponse(asdict(load_child_today()))
 
 
 @router.get("/demo/login", response_class=HTMLResponse)
 async def demo_login(
     request: Request,
-    lang: str = "vi",
+    lang: str | None = None,
     error: str | None = None,
     totp: int = 0,
     locked_until: str | None = None,
 ) -> HTMLResponse:
-    tr = _translator(lang)
+    loc = request_locale(request, query_lang=lang)
+    tr = tr_for(loc)
     token, is_new = _csrf_token(request)
     formatted_lock = _parse_locked_until(locked_until, tr)
     vm = LoginVM(error_code=error, locked_until=formatted_lock, require_totp=bool(totp), csrf_token=token)
@@ -186,10 +255,11 @@ async def demo_login(
             "error_key": error_key,
             "t": tr.t,
             "fmt": tr,
-            "lang": tr.locale,
+            "lang": loc,
             "csrf_token": token,
-            "login_action": f"/web/demo/login?lang={tr.locale}",
-            "next_url": f"/web/demo/schedule?lang={tr.locale}",
+            "next_path": current_next_url(request),
+            "login_action": "/web/demo/login",
+            "next_url": "/web/demo/schedule",
             "use_api_login": False,
             "active_nav": "login",
             "hide_nav": True,
@@ -197,7 +267,7 @@ async def demo_login(
     )
     if is_new:
         resp.set_cookie(_CSRF_COOKIE, token, httponly=True, samesite="lax")
-    return resp
+    return apply_i18n_headers(resp, loc)
 
 
 _DEMO_EMAIL = "parent@ogk.example"
@@ -206,15 +276,16 @@ _DEMO_EMAIL = "parent@ogk.example"
 @router.post("/demo/login", response_model=None)
 async def demo_login_post(
     request: Request,
-    lang: str = "vi",
+    lang: str | None = None,
     email: str = Form(..., max_length=254),
     password: str = Form(..., max_length=128),
     csrf_token: str = Form("", max_length=128),
 ) -> RedirectResponse | HTMLResponse:
     token = _verify_csrf(request, csrf_token)
-    tr = _translator(lang)
+    loc = request_locale(request, query_lang=lang)
+    tr = tr_for(loc)
     if email.strip().lower() != _DEMO_EMAIL or not password:
-        return templates.TemplateResponse(
+        resp = templates.TemplateResponse(
             request=request,
             name="login.html",
             status_code=401,
@@ -223,21 +294,25 @@ async def demo_login_post(
                 "error_key": "auth.error.invalid_credentials",
                 "t": tr.t,
                 "fmt": tr,
-                "lang": tr.locale,
+                "lang": loc,
                 "csrf_token": token,
-                "login_action": f"/web/demo/login?lang={tr.locale}",
-                "next_url": f"/web/demo/schedule?lang={tr.locale}",
+                "next_path": current_next_url(request),
+                "login_action": "/web/demo/login",
+                "next_url": "/web/demo/schedule",
                 "use_api_login": False,
                 "active_nav": "login",
                 "hide_nav": True,
             },
         )
-    return RedirectResponse(url=f"/web/demo/schedule?lang={tr.locale}", status_code=303)
+        return apply_i18n_headers(resp, loc)
+    target = f"/web/demo/schedule?lang={loc}" if lang in SUPPORTED else "/web/demo/schedule"
+    return RedirectResponse(url=target, status_code=303)
 
 
 @router.get("/demo/schedule", response_class=HTMLResponse)
-async def demo_schedule_get(request: Request, lang: str = "vi") -> HTMLResponse:
-    tr = _translator(lang)
+async def demo_schedule_get(request: Request, lang: str | None = None) -> HTMLResponse:
+    loc = request_locale(request, query_lang=lang)
+    tr = tr_for(loc)
     token, is_new = _csrf_token(request)
     vm = load_schedule()
     resp = templates.TemplateResponse(
@@ -249,20 +324,21 @@ async def demo_schedule_get(request: Request, lang: str = "vi") -> HTMLResponse:
             "grid": _schedule_matrix(vm),
             "t": tr.t,
             "fmt": tr,
-            "lang": tr.locale,
+            "lang": loc,
             "csrf_token": token,
+            "next_path": current_next_url(request),
             "active_nav": "schedule",
         },
     )
     if is_new:
         resp.set_cookie(_CSRF_COOKIE, token, httponly=True, samesite="lax")
-    return resp
+    return apply_i18n_headers(resp, loc)
 
 
 @router.post("/demo/schedule", response_class=HTMLResponse)
 async def demo_schedule_post(
     request: Request,
-    lang: str = "vi",
+    lang: str | None = None,
     quota_weekday_min: int = Form(...),
     quota_weekend_min: int = Form(...),
     weekday_b64: str = Form(..., max_length=64),
@@ -278,7 +354,8 @@ async def demo_schedule_post(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail="invalid_schedule") from exc
 
-    tr, base = _translator(lang), load_schedule()
+    loc = request_locale(request, query_lang=lang)
+    tr, base = tr_for(loc), load_schedule()
     budgets = _parse_budgets(await request.form(), base.category_budgets)
     vm = ScheduleVM(
         child_id=base.child_id,
@@ -290,7 +367,7 @@ async def demo_schedule_post(
         policy_version=base.policy_version + 1,
         category_budgets=budgets,
     )
-    return templates.TemplateResponse(
+    resp = templates.TemplateResponse(
         request=request,
         name="_schedule_grid.html",
         context={
@@ -299,7 +376,8 @@ async def demo_schedule_post(
             "partial_toast": ToastVM(level="success", message_key="dash.schedule.saved"),
             "t": tr.t,
             "fmt": tr,
-            "lang": tr.locale,
+            "lang": loc,
             "csrf_token": token,
         },
     )
+    return apply_i18n_headers(resp, loc)
