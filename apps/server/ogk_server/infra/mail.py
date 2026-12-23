@@ -15,10 +15,17 @@ link). Each message carries ``Date`` and ``Message-ID``, and EHLO sends the host
 ``OGK_PUBLIC_ORIGIN``, never the machine's own name (net-review of T-085).
 
 Review #145: the envelope is the checked ``OutgoingMail.to``, never a header parsed back; ``QUIT`` is
-best effort, so a failed ``QUIT`` neither resends an accepted mail nor hides the real error; AUTH uses
-one mechanism (PLAIN, else LOGIN), and a refused login pauses all sending for ``AUTH_PAUSE_SEC``
-with one ERROR log, so a revoked App Password does not cost failed logins all day; the TLS context
-never writes ``SSLKEYLOGFILE`` (a lab capture would otherwise show the App Password).
+best effort and follows an accepted mail only (a failed session is just closed), so a failed ``QUIT``
+neither resends an accepted mail nor hides the real error; AUTH uses one mechanism (PLAIN, else
+LOGIN), and a login refused with a 5xx pauses all sending for ``AUTH_PAUSE_SEC`` with one ERROR log
+(a 454 is temporary and follows the normal retries), so a revoked App Password does not cost failed
+logins all day; the TLS context never writes ``SSLKEYLOGFILE`` (a lab capture would otherwise show
+the App Password).
+
+Delivery is **at least once**: a ``250`` lost after the final dot (a disconnect, or a reply later than
+``SMTP_TIMEOUT_SEC`` where RFC 5321 §4.5.3.2.6 allows 10 minutes) looks like a temporary failure, so
+the same message (same ``Message-ID`` and link) can arrive up to four times. That is harmless: the
+link is single-use, and a mail client groups the copies by ``Message-ID``.
 
 Owner: SV-Server · Task: T-085
 """
@@ -140,8 +147,10 @@ def smtp_deliver(config: SmtpConfig, message: EmailMessage, recipient: str) -> N
         if config.username is not None and config.password is not None:
             authenticate(server, config.username, config.password)
         server.send_message(message, from_addr=config.sender, to_addrs=[recipient])
-    finally:
-        _quit(server)
+    except BaseException:
+        server.close()  # no QUIT: on a hung server it would wait another SMTP_TIMEOUT_SEC
+        raise
+    _quit(server)
 
 
 def authenticate(server: smtplib.SMTP, username: str, password: str) -> None:
@@ -161,7 +170,7 @@ def authenticate(server: smtplib.SMTP, username: str, password: str) -> None:
 
 
 def _quit(server: smtplib.SMTP) -> None:
-    """``QUIT`` without letting its failure count: the mail is accepted (or failed) by then."""
+    """``QUIT`` after an accepted mail, without letting its failure count (the mail is accepted)."""
     try:
         server.quit()
     except (smtplib.SMTPException, OSError):
@@ -218,7 +227,8 @@ class SmtpMailSender:
             try:
                 await anyio.to_thread.run_sync(self._transport, self._config, message, recipient)
             except smtplib.SMTPAuthenticationError as exc:
-                self._pause_after_refused_login(exc)
+                if exc.smtp_code >= 500:  # a 454 (RFC 4954 §6) is temporary: normal retries, no pause
+                    self._pause_after_refused_login(exc)
                 return exc
             except (smtplib.SMTPException, OSError) as exc:  # OSError covers timeouts and TLS errors
                 return exc

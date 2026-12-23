@@ -427,6 +427,7 @@ async def test_failed_quit_does_not_hide_a_permanent_error(clock: FixedClock, fa
         assert await sender.send(MAIL, None) is False
     assert len(fake_smtp.instances) == 1 and sleeper.delays == []
     assert [e["error_class"] for e in events if e["event"] == "link_mail_failed"] == ["SMTPAuthenticationError"]
+    assert "quit" not in fake_smtp.instances[0].calls
 
 
 def test_login_tries_one_mechanism_only(fake_smtp: type[FakeSmtp]) -> None:
@@ -465,6 +466,39 @@ async def test_refused_login_pauses_sending_with_one_error_log(clock: FixedClock
     clock.advance(timedelta(seconds=AUTH_PAUSE_SEC))
     assert await sender.send(MAIL, None) is False
     assert transport.attempts == 2 and AUTH_PAUSE_SEC == 900
+
+
+async def test_temporary_auth_reply_is_retried_without_a_pause(clock: FixedClock) -> None:
+    """Review #145 round 2, should-fix 1: ``SMTP.auth`` raises ``SMTPAuthenticationError`` for a 454 too
+    (RFC 4954 §6: temporary). It must follow the normal retries and must not pause sending."""
+    transport = FlakyAuthTransport(smtplib.SMTPAuthenticationError(454, b"4.7.0 try again later"), failures=1)
+    sender, sleeper = _sender(clock, transport)
+    with capture_logs() as events:
+        assert await sender.send(MAIL, None) is True
+    assert (transport.attempts, sleeper.delays) == (2, [RETRY_DELAYS_SEC[0]])
+    assert [e for e in events if e["log_level"] == "error"] == []
+    assert await sender.send(MAIL, None) is True  # no pause left behind
+
+
+def test_failed_session_is_closed_without_quit(fake_smtp: type[FakeSmtp]) -> None:
+    """Review #145 round 2, nit: on a failed (perhaps hung) session ``QUIT`` would wait another 10 s.
+    ``QUIT`` follows a successful send only; the socket is always closed."""
+    fake_smtp.auth_reply = 535
+    with pytest.raises(smtplib.SMTPAuthenticationError):
+        smtp_deliver(CONFIG, build_message(CONFIG.sender, MAIL, START), MAIL.to)
+    assert fake_smtp.instances[0].calls == ["starttls", "auth:PLAIN:ogk@example.test", "close"]
+
+
+class FlakyAuthTransport:
+    """Raises ``error`` for the first ``failures`` deliveries, then accepts."""
+
+    def __init__(self, error: Exception, failures: int) -> None:
+        self.error, self.failures, self.attempts = error, failures, 0
+
+    def __call__(self, config: SmtpConfig, message: EmailMessage, recipient: str) -> None:
+        self.attempts += 1
+        if self.attempts <= self.failures:
+            raise self.error
 
 
 def test_tls_context_ignores_sslkeylogfile(monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> None:
