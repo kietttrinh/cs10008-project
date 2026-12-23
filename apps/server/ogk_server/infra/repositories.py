@@ -308,7 +308,9 @@ class SqlProfileRepo:
                 .values(last_policy_version=version)
             )
 
-    async def bindings_of_parent(self, parent_id: uuid.UUID) -> list[tuple[uuid.UUID, uuid.UUID]]:
+    async def bindings_of_parent(self, parent_id: uuid.UUID, actor: Actor) -> list[tuple[uuid.UUID, uuid.UUID]]:
+        if actor.role != "system":
+            raise NotFound
         stmt = (
             select(DeviceProfile.device_id, DeviceProfile.child_id)
             .join(Device, Device.id == DeviceProfile.device_id)
@@ -317,13 +319,17 @@ class SqlProfileRepo:
         )
         return [(row.device_id, row.child_id) for row in await self._s.execute(stmt)]
 
-    async def devices_of(self, child_id: uuid.UUID) -> tuple[uuid.UUID, ...]:
+    async def devices_of(self, child_id: uuid.UUID, actor: Actor) -> tuple[uuid.UUID, ...]:
         stmt = (
             select(DeviceProfile.device_id)
             .join(Device, Device.id == DeviceProfile.device_id)
             .where(DeviceProfile.child_id == child_id, Device.status == "active")
             .order_by(DeviceProfile.device_id)
         )
+        if actor.role == "parent":
+            stmt = stmt.where(Device.parent_id == actor.id)
+        elif actor.role != "system":
+            raise NotFound
         return tuple(await self._s.scalars(stmt))
 
 
@@ -438,7 +444,9 @@ class SqlEnrollCodeRepo:
         stmt = update(EnrollCode).where(EnrollCode.code_hash == code_hash, EnrollCode.used_at.is_(None))
         return await _changed_one(self._s, stmt.values(used_at=used_at))
 
-    async def delete_unused_of_parent(self, parent_id: uuid.UUID) -> int:
+    async def delete_unused_of_parent(self, parent_id: uuid.UUID, actor: Actor) -> int:
+        if actor.role != "system":
+            raise NotFound
         family = select(Child.id).where(Child.parent_id == parent_id)
         stmt = delete(EnrollCode).where(EnrollCode.child_id.in_(family), EnrollCode.used_at.is_(None))
         result = cast(CursorResult[Any], await self._s.execute(stmt.execution_options(synchronize_session=False)))

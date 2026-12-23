@@ -579,18 +579,22 @@ class ProfileRepo(Protocol):
         """
         ...
 
-    async def bindings_of_parent(self, parent_id: uuid.UUID) -> list[tuple[uuid.UUID, uuid.UUID]]:
-        """``(device_id, child_id)`` of every binding of the family's active devices (account deletion, T-046)."""
+    async def bindings_of_parent(self, parent_id: uuid.UUID, actor: Actor) -> list[tuple[uuid.UUID, uuid.UUID]]:
+        """``(device_id, child_id)`` of every binding of the family's active devices (account deletion, T-046).
+
+        ``system`` only; any other role raises ``NotFound``.
+        """
         ...
 
     async def record_versions(self, device_id: uuid.UUID, versions: Mapping[uuid.UUID, int]) -> None:
         """Store each child's reported policy version on its binding; ids that are not bound are ignored."""
         ...
 
-    async def devices_of(self, child_id: uuid.UUID) -> tuple[uuid.UUID, ...]:
+    async def devices_of(self, child_id: uuid.UUID, actor: Actor) -> tuple[uuid.UUID, ...]:
         """The **active** devices the child is bound to, ordered by id (T-046: who must purge).
 
-        No actor: callers have already proved the child is theirs (``HistoryRepo.clear``) or act as system.
+        A parent sees only their own devices (empty for another family's child); ``system`` sees all;
+        any other role raises ``NotFound``.
         """
         ...
 
@@ -779,8 +783,11 @@ class EnrollCodeRepo(Protocol):
         """Atomic ``UPDATE … WHERE used_at IS NULL``: True for exactly one caller (single use)."""
         ...
 
-    async def delete_unused_of_parent(self, parent_id: uuid.UUID) -> int:
-        """The family's pairing codes not used yet (account deletion, T-046): nobody can pair a PC any more."""
+    async def delete_unused_of_parent(self, parent_id: uuid.UUID, actor: Actor) -> int:
+        """The family's pairing codes not used yet (account deletion, T-046): nobody can pair a PC any more.
+
+        ``system`` only; any other role raises ``NotFound``.
+        """
         ...
 
 

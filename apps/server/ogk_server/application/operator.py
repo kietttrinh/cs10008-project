@@ -159,8 +159,8 @@ class RequestAccountDeletion:
         system = Actor.system()
         marked = await u.parents.mark_for_deletion(parent_id, now, system)
         await u.sessions.delete_all_of(parent_id)
-        await u.enroll_codes.delete_unused_of_parent(parent_id)
-        for device_id, child_id in await u.profiles.bindings_of_parent(parent_id):
+        await u.enroll_codes.delete_unused_of_parent(parent_id, system)
+        for device_id, child_id in await u.profiles.bindings_of_parent(parent_id, system):
             await u.profiles.unbind(device_id, child_id, system)
             await remove_binding(u, self._signer, device_id, child_id, now)
         for device in await u.devices.of_parent(parent_id, system):

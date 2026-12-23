@@ -70,7 +70,7 @@ class ClearChildHistory:
         async with self._uow as uow:
             await uow.children.get_owned(child_id, actor)
             await uow.children.lock(child_id, actor)  # a concurrent rollup write waits, then sees the audit row
-            devices = await uow.profiles.devices_of(child_id)
+            devices = await uow.profiles.devices_of(child_id, actor)
             for device_id in devices:  # before the delete: an upload holding the lock commits first (PostgreSQL)
                 await uow.devices.lock_active(device_id)
             if not await uow.history.clear(child_id, actor):

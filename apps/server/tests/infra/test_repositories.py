@@ -441,6 +441,26 @@ def test_f3_4_child_lock_is_for_update_on_postgresql() -> None:
     assert "FOR UPDATE" in str(_lock_child_stmt(uuid.uuid4()).compile(dialect=postgresql.dialect()))
 
 
+async def test_f3_4_family_reads_take_an_actor(db: Database, seed: Seed) -> None:
+    """Security review L3 (anti-IDOR): T-046's family-wide reads are scoped by the caller."""
+    family, other = await seed(), await seed()
+    async with db.sessions() as session, session.begin():
+        profiles, codes = SqlProfileRepo(session), SqlEnrollCodeRepo(session)
+        assert await profiles.devices_of(family.child_id, Actor.parent(family.parent_id)) == (family.device_id,)
+        assert await profiles.devices_of(family.child_id, Actor.parent(other.parent_id)) == ()
+        assert await profiles.devices_of(family.child_id, Actor.system()) == (family.device_id,)
+        bindings = await profiles.bindings_of_parent(family.parent_id, Actor.system())
+        assert bindings == [(family.device_id, family.child_id)]
+        assert await codes.delete_unused_of_parent(family.parent_id, Actor.system()) == 0
+        for actor in (Actor.parent(family.parent_id), Actor.child_view(family.child_id)):
+            with pytest.raises(NotFound):
+                await profiles.bindings_of_parent(family.parent_id, actor)
+            with pytest.raises(NotFound):
+                await codes.delete_unused_of_parent(family.parent_id, actor)
+        with pytest.raises(NotFound):
+            await profiles.devices_of(family.child_id, Actor.child_view(family.child_id))
+
+
 async def test_f4_1_is_idle_rechecks_one_device(db: Database, seed: Seed) -> None:
     """After the lock the sweep asks again: a heartbeat or a binding since the first read keeps the PC."""
     family = await seed()
