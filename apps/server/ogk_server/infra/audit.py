@@ -24,7 +24,7 @@ from typing import Any
 
 from ogk_core.domain.clock import Clock
 from ogk_core.protocol.canonical import jcs
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ogk_server.application.ports import (
@@ -232,10 +232,14 @@ class SqlAuditRepo:
             self._s.expunge(obj)
 
     async def prune_before(self, ts: datetime, limit: int) -> PruneResult:
-        """Read the first ``limit`` rows by ``seq``, keep the prefix older than ``ts``, delete through its end."""
-        head = (
-            await self._s.execute(select(AuditLog.seq, AuditLog.ts, AuditLog.hash).order_by(AuditLog.seq).limit(limit))
-        ).all()
+        """Read the first ``limit`` rows by ``seq``, keep the prefix older than ``ts``, delete through its end.
+
+        The newest row always stays, whatever its age: the anchor appended next must chain to a row that
+        is still there, not to genesis (security review L1). It goes in the next round, after the anchor.
+        """
+        newest = select(func.max(AuditLog.seq)).scalar_subquery()
+        stmt = select(AuditLog.seq, AuditLog.ts, AuditLog.hash).where(AuditLog.seq < newest)
+        head = (await self._s.execute(stmt.order_by(AuditLog.seq).limit(limit))).all()
         prefix = list(itertools.takewhile(lambda row: row.ts < ts, head))
         if not prefix:
             return PruneResult(0, None, None)

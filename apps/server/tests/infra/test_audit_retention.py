@@ -93,6 +93,17 @@ async def test_f4_4_prune_stops_at_the_first_young_row(db: Database) -> None:
     assert (await _verify(db)).ok
 
 
+async def test_f4_4_prune_never_empties_the_table(db: Database) -> None:
+    """Security review L1: an anchor appended to an empty table would link to genesis instead of to the
+    pruned rows, and every later verify would report a false break. The newest row always stays."""
+    await _append(db, OLD, count=3)
+    assert await _prune(db) == 2
+    assert (await _verify(db)).ok
+    assert await _prune(db) == 1  # next round: the anchor follows it, so the last old row can go
+    report = await _verify(db)
+    assert (report.ok, report.rows) == (True, 2)  # two anchors
+
+
 async def test_f4_4_verify_pruned_start_with_a_wrong_prev_hash(db: Database, tamper_audit: TamperAudit) -> None:
     await _append(db, OLD, count=2)
     await _append(db, START, count=2)
@@ -132,18 +143,22 @@ async def test_f4_4_trigger_refuses_recent_delete(db: Database) -> None:
 
 async def test_f4_4_retention_step_refused_by_the_trigger_is_isolated(db: Database) -> None:
     """A server clock far ahead of the database's: the trigger refuses, the round logs and goes on."""
-    async with db.sessions() as session, session.begin():  # a row of "now" by the database clock
-        await session.execute(
-            text(
-                "INSERT INTO audit_log (ts, actor_role, action, target, prev_hash, hash)"
-                " VALUES (datetime('now'), 'system', 'test.row', 'system:test', :prev, :hash)"
-            ),
-            {"prev": GENESIS_HASH, "hash": uuid.uuid4().bytes * 2},
-        )
+    async with db.sessions() as session, session.begin():  # two rows of "now" by the database clock
+        prev = GENESIS_HASH
+        for _ in range(2):  # the newest row is never a candidate (L1): the first one is
+            digest = uuid.uuid4().bytes * 2
+            await session.execute(
+                text(
+                    "INSERT INTO audit_log (ts, actor_role, action, target, prev_hash, hash)"
+                    " VALUES (datetime('now'), 'system', 'test.row', 'system:test', :prev, :hash)"
+                ),
+                {"prev": prev, "hash": digest},
+            )
+            prev = digest  # prev_hash is unique
     with capture_logs() as logs:
         assert await _prune(db, at=datetime(2099, 1, 1, tzinfo=UTC)) == 0
     assert [e["code"] for e in logs if e["event"] == "retention_step_failed"] == ["audit"]
-    assert len(await _rows(db)) == 1
+    assert len(await _rows(db)) == 2
 
 
 async def test_f4_4_child_page_is_intact_after_pruning(db: Database, seed: Seed) -> None:
