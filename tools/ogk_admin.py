@@ -5,12 +5,13 @@ Run on the server host as the service user, with the server's ``OGK_*`` environm
     sudo -u ogk uv run python tools/ogk_admin.py list-devices
     sudo -u ogk uv run python tools/ogk_admin.py revoke-device <device-id>
     sudo -u ogk uv run python tools/ogk_admin.py unlock-parent      # then type the email
-    echo lan@example.test | sudo -u ogk uv run python tools/ogk_admin.py reset-limit
+    sudo -u ogk uv run python tools/ogk_admin.py reset-limit        # then type the email
     sudo -u ogk uv run python tools/ogk_admin.py verify-audit [--anchor SEQ:HASH]
 
 ``unlock-parent`` and ``reset-limit`` read the email from standard input, never from the command
 line: an argument would land in the sudo log, ``ps`` and the shell history (privacy review of
-T-050, spec T-085 D7). ``reset-limit`` lets one address get signup or reset mail again: it deletes
+T-050, spec T-085 D7). Type it at the prompt: ``echo <email> |`` would put it in the shell history
+too (review #145). ``reset-limit`` lets one address get signup or reset mail again: it deletes
 the used and expired link rows the per-address and per-account limits count, keeps a live link, and
 sends nothing.
 
