@@ -54,9 +54,13 @@ def find_nt6_allowlist(data_dir: Path | None = None) -> frozenset[str]:
 
 
 def find_public_suffixes(data_dir: Path) -> PublicSuffixes | None:
-    """Load the offline snapshot from the provisioned data folder or a checkout."""
+    """Load the offline snapshot: the provisioned data folder, then an installed (frozen) build, then a checkout.
+
+    Why the frozen folders: the installed service has no repository above it, so without them every PC that
+    ran the installer would silently record no `domain_query` rows (T-103).
+    """
     filename = "public_suffix_snapshot.dat"
-    for candidate in (data_dir / filename, *_checkout_files(filename)):
+    for candidate in (data_dir / filename, *_bundled_files(filename)):
         try:
             suffixes = PublicSuffixes.parse(candidate.read_text(encoding="utf-8-sig"))
             if suffixes.rules:
