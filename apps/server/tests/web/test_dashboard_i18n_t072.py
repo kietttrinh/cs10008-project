@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import re
 from datetime import UTC, datetime
+from pathlib import Path
 
 from fastapi.testclient import TestClient
 from ogk_server.auth.presession import PreSessionCsrf
 from ogk_server.main import app
 from ogk_server.web.i18n import request_locale, safe_next_url, tr_for
 from starlette.requests import Request
+
+WEB_DIR = Path(__file__).resolve().parents[2] / "ogk_server" / "web"
 
 
 class _TestClock:
@@ -88,6 +91,13 @@ def test_f6_2_locale_post_requires_csrf_and_validates_locale() -> None:
     no_csrf = client.post("/web/prefs/locale", data={"locale": "en", "next": "/web/demo/schedule"})
     assert no_csrf.status_code == 403
 
+    wrong_csrf = client.post(
+        "/web/prefs/locale",
+        headers={"X-CSRF-Token": "wrong-token"},
+        data={"locale": "en", "next": "/web/demo/schedule"},
+    )
+    assert wrong_csrf.status_code == 403
+
     bad_locale = client.post(
         "/web/prefs/locale",
         headers={"X-CSRF-Token": csrf},
@@ -154,3 +164,37 @@ def test_f6_1_lang_switch_asset_served() -> None:
     resp = client.get("/web/static/lang_switch.js")
     assert resp.status_code == 200
     assert "javascript" in resp.headers["content-type"]
+
+
+def test_f6_1_templates_no_safe_no_cdn_and_all_translated() -> None:
+    for path in sorted((WEB_DIR / "templates").glob("*.html")):
+        text = path.read_text(encoding="utf-8")
+        assert "|safe" not in text and "| safe" not in text, f"Forbidden |safe in {path.name}"
+        for bad in ("http://", "https://", "//cdn"):
+            assert bad not in text, f"External URL {bad!r} in {path.name}"
+    for path in sorted((WEB_DIR / "static").glob("*.js")):
+        text = path.read_text(encoding="utf-8")
+        for bad in ("http://", "https://", "//cdn"):
+            assert bad not in text, f"External URL {bad!r} in {path.name}"
+
+    client = TestClient(app)
+    page = client.get("/web/demo/schedule", headers={"Accept-Language": "en"})
+    assert 'aria-label="VI — Switch to Vietnamese"' in page.text
+    assert 'aria-label="EN — Switch to English"' in page.text
+
+
+def test_f6_2_locale_cookie_ignores_untrusted_forwarded_proto() -> None:
+    app.state.trusted_proxies = frozenset()
+    client = TestClient(app)
+    page = client.get("/web/demo/schedule")
+    csrf = _extract_csrf(page.text)
+
+    resp = client.post(
+        "/web/prefs/locale",
+        headers={"X-CSRF-Token": csrf, "X-Forwarded-Proto": "https"},
+        data={"locale": "en", "next": "/web/demo/schedule"},
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303
+    assert "ogk_lang=en" in resp.headers["set-cookie"]
+    assert "Secure" not in resp.headers["set-cookie"]

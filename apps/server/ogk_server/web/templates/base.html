@@ -34,7 +34,7 @@
           name="locale"
           value="vi"
           aria-pressed="{{ 'true' if lang == 'vi' else 'false' }}"
-          aria-label="{{ t('dash.lang.switch_vi') }}"
+          aria-label="{{ t('tray.lang_code.vi') }} — {{ t('dash.lang.switch_vi') }}"
         >{{ t('tray.lang_code.vi') }}</button>
         <button
           class="lang-pill"
@@ -42,7 +42,7 @@
           name="locale"
           value="en"
           aria-pressed="{{ 'true' if lang == 'en' else 'false' }}"
-          aria-label="{{ t('dash.lang.switch_en') }}"
+          aria-label="{{ t('tray.lang_code.en') }} — {{ t('dash.lang.switch_en') }}"
         >{{ t('tray.lang_code.en') }}</button>
       </form>
     </div>
