@@ -680,3 +680,18 @@ async def test_a_32_letter_vietnamese_name_sent_in_nfd_is_accepted(
     token = await _link_token(call, app, clock, mailer)
     response = await _confirm(call, app, clock, {"token": token, "password": GOOD_PW, "account_name": name})
     assert response.status_code == 201, response.text
+
+
+async def test_signup_cannot_preregister_victim_email(
+    call: Call, app: FastAPI, clock: FixedClock, db: Database, mailer: FakeMailSender
+) -> None:
+    """Spec §2.1: asking for a victim's address creates nothing; only the mailed token can."""
+    response = await _register(call, app, clock, {"email": "victim@example.test"})
+    assert response.status_code == 202
+    await _drain(app)
+    assert (await _count(db, Parent), await _count(db, ParentSession)) == (0, 0)
+    guess = await _confirm(call, app, clock, {"token": "A" * 43, "password": GOOD_PW, "account_name": "Lan"})
+    _assert_problem(guess, 400, "signup_link_invalid")
+    assert await _count(db, Parent) == 0
+    (mail,) = mailer.sent
+    assert mail.to == "victim@example.test"  # the link went to the victim's own mailbox
