@@ -51,6 +51,9 @@ ALLOWED_KEYS: frozenset[str] = frozenset(
         # Urgent commands (T-044): ``pushed`` is a boolean, ``closed`` a WebSocket close code.
         "closed",
         "pushed",
+        # Counts of one child-request expiry round (T-048): integers, never a request id or subject.
+        "expired",
+        "notices",
         # Unbinding a child (T-094): a boolean, whether the device has no child left; ``revoked`` an integer,
         # the idle PCs revoked in one round.
         "device_idle",

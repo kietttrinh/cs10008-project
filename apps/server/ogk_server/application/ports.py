@@ -32,6 +32,10 @@ class NotFound(Exception):
     """The row does not exist *or* this actor may not see it. Both are a 404 (04 §5.5)."""
 
 
+class RequestPending(Exception):
+    """``RequestRepo.add``: the child already has a pending ``more_time`` (one per child, spec T-048 D4)."""
+
+
 class VersionTaken(Exception):
     """``PolicyRepo.add``: another writer already stored this ``(child, version)`` (a lost race, T-020)."""
 
@@ -183,10 +187,48 @@ class NewCommand:
     child_id: uuid.UUID
     kind: str
     args: dict[str, Any]
-    created_by: uuid.UUID
+    created_by: uuid.UUID | None  # None: a system command (the expiry of a child request, T-048)
     actor_display_enc: str | None
     created_at: datetime
     not_after: datetime
+
+
+@dataclass(frozen=True)
+class NewRequest:
+    """A child request as the agent sent it (``POST /requests``); ``device_id`` comes from the token.
+
+    Owner: SV-Server · Task: T-048
+    """
+
+    eid: uuid.UUID
+    child_id: uuid.UUID
+    kind: str  # more_time | wrong_block
+    subject: str | None  # host or exe name, only for wrong_block
+    minutes: int | None  # only for more_time
+    reason: str | None  # only for more_time
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class StoredRequest:
+    """A ``child_request`` row as the T-048 use cases need it. ``subject`` is never logged (NT2).
+
+    Owner: SV-Server · Task: T-048
+    """
+
+    eid: uuid.UUID
+    child_id: uuid.UUID
+    device_id: uuid.UUID
+    kind: str
+    subject: str | None
+    minutes: int | None
+    reason: str | None
+    status: str  # pending | approved | rejected
+    created_at: datetime
+    decided_at: datetime | None
+    decision_code: str | None  # by_parent | expired; None while pending
+    cmd_id: uuid.UUID | None  # the command that carries the decision
+    notice_cmd_id: uuid.UUID | None  # the `not_delivered` follow-up, at most one
 
 
 @dataclass(frozen=True)
@@ -1010,6 +1052,48 @@ class CommandRepo(Protocol):
         ...
 
 
+class RequestRepo(Protocol):
+    """Child requests (NT3, T-048). A parent reaches a request only through its own child."""
+
+    async def add(self, device: DeviceRecord, request: NewRequest) -> tuple[bool, StoredRequest]:
+        """Insert for the authenticated ``device``: ``(True, row)``. If the ``eid`` exists: ``(False, stored row)``,
+        whatever device sent it; the caller compares device and payload (409, never the stored state).
+        ``RequestPending`` if the child already has a pending ``more_time``."""
+        ...
+
+    async def count_pending(self, child_id: uuid.UUID, kind: str) -> int: ...
+
+    async def pending_more_time(self, child_id: uuid.UUID) -> StoredRequest | None:
+        """The child's one pending ``more_time`` (the partial unique index allows no second), if any."""
+        ...
+
+    async def get_owned(self, child_id: uuid.UUID, request_id: uuid.UUID, actor: Actor) -> StoredRequest:
+        """The request if it is ``child_id``'s and ``actor`` is that child's parent; ``NotFound`` otherwise."""
+        ...
+
+    async def decide(
+        self, request_id: uuid.UUID, status: str, code: str, cmd_id: uuid.UUID | None, now: datetime
+    ) -> bool:
+        """One conditional ``UPDATE … WHERE status = 'pending'``: True if this call decided it (one winner)."""
+        ...
+
+    async def due_for_expiry(
+        self, actor: Actor, more_time_before: datetime, wrong_block_before: datetime, limit: int
+    ) -> list[StoredRequest]:
+        """Pending requests created at or before the cut-off of their kind (the same instant ``DecideRequest``
+        treats as expired), oldest first. ``system`` only."""
+        ...
+
+    async def undelivered_approvals(self, actor: Actor, before: datetime, limit: int) -> list[StoredRequest]:
+        """Approved requests whose command is still unacked with ``not_after < before``, no notice yet, and
+        an active PC: an ``add_minutes`` that never reached it (spec T-048 §2.3). ``system`` only."""
+        ...
+
+    async def mark_notice(self, request_id: uuid.UUID, cmd_id: uuid.UUID) -> bool:
+        """Set ``notice_cmd_id`` if it is still NULL; True if this call set it."""
+        ...
+
+
 class CommandPusher(Protocol):
     """Hands a signed command to the WebSocket of a connected device (``infra.ws_hub``, T-044).
 
@@ -1116,6 +1200,7 @@ class UnitOfWork(Protocol):
     refresh_tokens: RefreshTokenRepo
     policies: PolicyRepo
     commands: CommandRepo
+    requests: RequestRepo
     events: EventRepo
     rollups: RollupRepo
     reports: ReportRepo

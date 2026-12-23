@@ -39,6 +39,7 @@ from ogk_server.infra.repositories import (
     SqlRefreshTokenRepo,
     SqlRemovalRepo,
     SqlReportRepo,
+    SqlRequestRepo,
     SqlRollupRepo,
 )
 from ogk_server.infra.ws_hub import CLOSE_REVOKED, InMemoryCommandHub
@@ -56,6 +57,7 @@ _REPOS = (
     "refresh_tokens",
     "policies",
     "commands",
+    "requests",
     "events",
     "rollups",
     "reports",
@@ -78,6 +80,7 @@ class SqlUnitOfWork:
     refresh_tokens: SqlRefreshTokenRepo
     policies: SqlPolicyRepo
     commands: SqlCommandRepo
+    requests: SqlRequestRepo
     events: SqlEventRepo
     rollups: SqlRollupRepo
     reports: SqlReportRepo
@@ -120,6 +123,7 @@ class SqlUnitOfWork:
         self.refresh_tokens = SqlRefreshTokenRepo(self._session)
         self.policies = SqlPolicyRepo(self._session)
         self.commands = SqlCommandRepo(self._session)
+        self.requests = SqlRequestRepo(self._session)
         self.events = SqlEventRepo(self._session)
         self.rollups = SqlRollupRepo(self._session)
         self.reports = SqlReportRepo(self._session)

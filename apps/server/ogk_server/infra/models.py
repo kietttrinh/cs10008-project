@@ -84,7 +84,9 @@ EVENT_TYPES = (  # exactly the 9 types of the brief, section F3
 REQUEST_KINDS = ("more_time", "wrong_block")
 REQUEST_STATUSES = ("pending", "approved", "rejected")
 REQUEST_REASONS = ("homework", "unfinished", "other")
-COMMAND_KINDS = ("lock", "unlock", "add_minutes", "purge", "refresh_policy")  # 02 §4.5
+REQUEST_DECISION_CODES = ("by_parent", "expired")  # who or what ended the request (T-048)
+# 02 §4.5; `request_decided` (T-048) is stored before the agent's registry knows it (messages.REQUEST_DECIDED)
+COMMAND_KINDS = ("lock", "unlock", "add_minutes", "purge", "refresh_policy", "request_decided")
 COMMAND_STATUSES = ("pending", "acked", "expired")
 COMMAND_RESULTS = ("done", "rejected")  # what the agent answered in its ack
 AUDIT_ACTOR_ROLES = ("parent", "admin", "system")  # system = automatic worker
@@ -438,6 +440,11 @@ class ChildRequest(Base):
     status: Mapped[str] = mapped_column(String(10), nullable=False, default="pending", server_default="pending")
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=_utcnow)
     decided_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    decision_code: Mapped[str | None] = mapped_column(String(16))  # by_parent | expired; NULL while pending
+    # The command that carries the decision to the PC (T-048); NULL when there was no PC to send it to.
+    cmd_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("command.id", ondelete="SET NULL"))
+    # The one `not_delivered` follow-up of an approval whose `add_minutes` expired unacked (T-048 §2.3).
+    notice_cmd_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("command.id", ondelete="SET NULL"))
 
     __table_args__ = (
         CheckConstraint(_in("reason", REQUEST_REASONS), name="reason"),
@@ -459,6 +466,19 @@ class ChildRequest(Base):
             name="decided_consistent",
         ),
         CheckConstraint("decided_at IS NULL OR decided_at >= created_at", name="decided_after_created"),
+        CheckConstraint(
+            "(status = 'pending' AND decision_code IS NULL) OR (status <> 'pending'"
+            f" AND decision_code IS NOT NULL AND {_in('decision_code', REQUEST_DECISION_CODES)})",
+            name="decision_code_consistent",
+        ),
+        # One pending "more time" per child, whichever PC sent it (T-048 D4): one tap never grants twice.
+        Index(
+            "ux_child_request_one_pending_more_time",
+            "child_id",
+            unique=True,
+            postgresql_where=text("kind = 'more_time' AND status = 'pending'"),
+            sqlite_where=text("kind = 'more_time' AND status = 'pending'"),
+        ),
         Index("ix_child_request_child_id_status", "child_id", "status"),
         Index("ix_child_request_created_at", "created_at"),
     )
