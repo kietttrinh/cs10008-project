@@ -300,3 +300,20 @@ async def test_f5_reset_confirm_rejects_the_email_as_password(
     with pytest.raises(PasswordRuleError) as err:
         await confirm(token, email.upper(), IP)
     assert err.value.code == "password_same"
+
+
+async def test_reset_link_that_expires_while_waiting_for_the_write_lock_is_refused(
+    db: Database, confirm: ConfirmPasswordReset, family: Family, clock: FixedClock, hold_write_lock: HoldWriteLock
+) -> None:
+    """Review #145 round 2, nit: the reset twin of the signup test. The clock is read only once
+    ``begin()`` holds the write lock, so a link that expired during the wait is not claimed."""
+    before = (await _parent(db, family.parent_id)).pw_hash
+    token = await _link(db, clock, family.parent_id)
+    async with hold_write_lock():
+        task = asyncio.create_task(confirm(token, NEW_PW, IP))
+        await asyncio.sleep(0.3)  # hashed, now waiting for the lock
+        assert not task.done()
+        clock.advance(RESET_TTL + timedelta(seconds=1))
+    with pytest.raises(ResetLinkInvalid):
+        await asyncio.wait_for(task, timeout=5)
+    assert (await _parent(db, family.parent_id)).pw_hash == before
