@@ -634,7 +634,8 @@ async def test_nt5_notice_allowlist_applies_and_logs_counts_only(tmp_path: Path)
         await rig.refresh()
     assert [notice.action_code for notice in rig.module.snapshot()] == [TAMPER, UNBOUND]
     (line,) = [entry for entry in logs if entry["event"] == "server_notices_fetched"]
-    assert (line["kept"], line["dropped"]) == (2, 2)
+    (cut,) = [entry for entry in logs if entry["event"] == "server_notices_dropped"]
+    assert (line["count"], cut["count"]) == (2, 2)
     assert "policy.quota_updated" not in str(logs)
     assert CHILD not in str(logs)
 

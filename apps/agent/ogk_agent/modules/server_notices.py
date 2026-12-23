@@ -276,7 +276,10 @@ class ServerNotices(Module):
         self._fetched_at = self.ctx.clock.monotonic()
         self._failures = 0
         self._backoff_until = self._unbound_until = 0.0
-        log.info("server_notices_fetched", kept=len(notices), dropped=dropped)
+        # Only the allowed log keys (NT2): one count for what is shown, one for what the allowlist removed.
+        log.info("server_notices_fetched", count=len(notices))
+        if dropped:
+            log.warning("server_notices_dropped", count=dropped)
 
     def _apply_failure(self, error: Exception) -> None:
         failure = _classify(error)
@@ -294,4 +297,4 @@ class ServerNotices(Module):
             ceiling = min(_MAX_WAIT_SEC, _BACKOFF_BASE_SEC * 2 ** min(self._failures - 1, _MAX_EXPONENT))
             self._backoff_until = now + self._uniform(0, ceiling)  # "full jitter": anywhere from now to the ceiling
         # Only a code and the exception's class name are logged: a pydantic message would quote the input.
-        log.warning("server_notices_failed", code=failure.kind, error=type(error).__name__)
+        log.warning("server_notices_failed", code=failure.kind, error_type=type(error).__name__)
