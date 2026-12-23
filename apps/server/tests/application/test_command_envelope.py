@@ -1,6 +1,6 @@
 """CommandSigner: a stored command always signs to the same bytes, and the agent accepts them.
 
-Owner: SV-Server · Task: T-044, T-094
+Owner: SV-Server · Task: T-044, T-094, T-046
 """
 
 from __future__ import annotations
@@ -226,3 +226,26 @@ def test_f4_1_contract_agent_without_the_kind_reports_unknown_kind(tmp_path: Pat
     verdict = verifier.check(_signer().sign_removal(DEVICE, CHILD, uuid.uuid4(), NOW))
     assert isinstance(verdict, CommandRejected)
     assert (verdict.code, verdict.report) == ("unknown_kind", True)
+
+
+# ---- purge (T-046): re-signed from the history_purge row like deprovision -----------------------
+
+
+def test_f3_4_purge_body_signed_fields() -> None:
+    cmd_id = uuid.uuid4()
+    first = _signer().sign_row("purge", DEVICE, CHILD, cmd_id, NOW)
+    assert first.model_dump_json() == _signer().sign_row("purge", DEVICE, CHILD, cmd_id, NOW).model_dump_json()
+    assert first.body == {
+        "cmd_id": str(cmd_id),
+        "device_id": str(DEVICE),
+        "child_id": str(CHILD),
+        "kind": "purge",
+        "args": {},
+        "issued_at": "2026-12-19T10:00:00Z",
+        "not_after": "2026-12-19T10:05:00Z",
+    }  # no actor_display; 5 minutes, far under the agent's 24 h MAX_LIFETIME
+
+
+def test_f3_4_contract_agent_accepts_purge(tmp_path: Path) -> None:
+    verifier, _ = _agent_verifier(tmp_path)
+    assert isinstance(verifier.check(_signer().sign_row("purge", DEVICE, CHILD, uuid.uuid4(), NOW)), CommandAccepted)
