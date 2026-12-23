@@ -214,3 +214,12 @@ async def test_mail_outbox_close_cancels_pending_sends() -> None:
     sender.release.set()
     await asyncio.sleep(0)
     assert sender.sent == []
+
+
+def test_mail_quota_report_handed_back_after_a_failed_write() -> None:
+    """Review #145: a failed audit write must not silence the report until the count falls."""
+    quota = MailQuota("reset", limit=1)
+    assert quota.check(1) == (False, True)
+    quota.report_failed()
+    assert quota.check(1) == (False, True)
+    assert quota.check(1) == (False, False)

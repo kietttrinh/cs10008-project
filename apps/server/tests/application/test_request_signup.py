@@ -208,3 +208,55 @@ async def test_f5_signup_request_race_same_email(
     first, second = (_job(db, clock, hasher, field_cipher, mailer, texts) for _ in range(2))
     await asyncio.gather(first(EMAIL, "vi"), second(EMAIL, "vi"))
     assert len(await _rows(db)) == 1 and len(mailer.sent) == 1
+
+
+async def test_quota_filled_between_the_two_checks_is_reported(
+    db: Database,
+    clock: FixedClock,
+    hasher: EmailHasher,
+    field_cipher: AesGcmFieldCipher,
+    mailer: FakeMailSender,
+    texts: MailTexts,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review #145: ``_store`` ignored ``report_now``, so a quota first found full there was never audited."""
+    job = _job(db, clock, hasher, field_cipher, mailer, texts, quota=1)
+    await job("first@example.test", "vi")
+    quota: MailQuota = job._job._quota  # type: ignore[attr-defined]
+    real_check = quota.check
+    answers = iter([(True, False)])  # the read-only check still sees room (the other row is not visible yet)
+    monkeypatch.setattr(quota, "check", lambda sent: next(answers, None) or real_check(sent))
+    await job("second@example.test", "vi")
+    assert len(mailer.sent) == 1
+    async with db.sessions() as s:
+        actions = list(await s.scalars(select(AuditLog.action)))
+    assert actions == ["mail.quota_exhausted"]
+
+
+async def test_failed_quota_audit_is_reported_again(
+    db: Database,
+    clock: FixedClock,
+    hasher: EmailHasher,
+    field_cipher: AesGcmFieldCipher,
+    mailer: FakeMailSender,
+    texts: MailTexts,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review #145: the report was marked done before the audit commit, so a failed write silenced it."""
+    job = _job(db, clock, hasher, field_cipher, mailer, texts, quota=1)
+    await job("first@example.test", "vi")
+    real_commit = SqlUnitOfWork.commit
+    failures = iter([True])
+
+    async def flaky_commit(self: SqlUnitOfWork) -> None:
+        if next(failures, False):
+            raise RuntimeError("disk full")
+        await real_commit(self)
+
+    monkeypatch.setattr(SqlUnitOfWork, "commit", flaky_commit)
+    with pytest.raises(RuntimeError):
+        await job("second@example.test", "vi")
+    await job("third@example.test", "vi")
+    async with db.sessions() as s:
+        actions = list(await s.scalars(select(AuditLog.action)))
+    assert actions == ["mail.quota_exhausted"]

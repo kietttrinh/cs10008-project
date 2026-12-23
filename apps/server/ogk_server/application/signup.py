@@ -30,7 +30,7 @@ from ogk_core.protocol.display_name import validate_display_name
 from ogk_server.application.email_links import build_link, new_token, token_hash, well_formed_token
 from ogk_server.application.emails import normalise_email
 from ogk_server.application.login import SESSION_TTL, LoggedIn
-from ogk_server.application.mail_jobs import MailOutbox, MailQuota
+from ogk_server.application.mail_jobs import MailOutbox, MailQuota, report_exhausted
 from ogk_server.application.mail_messages import MailTexts
 from ogk_server.application.password_rules import check_new_password
 from ogk_server.application.ports import (
@@ -96,28 +96,29 @@ class RequestSignup:
             sent = await r.signup_requests.count_since(now - WINDOW)
         allowed, report = self._quota.check(sent)
         if report:
-            await self._report_quota()
+            await report_exhausted(self._quota, self._uow, "mail:signup")
         return allowed
 
     async def _store(self, email: str, email_hash: str, locale: str, digest: str) -> datetime | None:
-        """One write transaction: the same checks again, then the row. None if a check now fails."""
+        """One write transaction: the same checks again, then the row. None if a check now fails.
+
+        The quota can fill between the read-only check and this one: then this job reports it."""
         row_id = uuid.uuid4()
         async with self._uow as u:
             now = self._clock.wall()
             if not await _address_free(u, email_hash, now):
                 return None
-            if not self._quota.check(await u.signup_requests.count_since(now - WINDOW))[0]:
-                return None
-            email_enc = self._cipher.encrypt(EncryptedColumn.SIGNUP_REQUEST_EMAIL, row_id, email)
-            expires_at = now + SIGNUP_TTL
-            await u.signup_requests.add(row_id, email_hash, email_enc, locale, digest, now, expires_at)
-            await u.commit()
+            allowed, report = self._quota.check(await u.signup_requests.count_since(now - WINDOW))
+            if allowed:
+                email_enc = self._cipher.encrypt(EncryptedColumn.SIGNUP_REQUEST_EMAIL, row_id, email)
+                expires_at = now + SIGNUP_TTL
+                await u.signup_requests.add(row_id, email_hash, email_enc, locale, digest, now, expires_at)
+                await u.commit()
+        if not allowed:
+            if report:  # after the block: the audit row needs the write lock this one held
+                await report_exhausted(self._quota, self._uow, "mail:signup")
+            return None
         return expires_at
-
-    async def _report_quota(self) -> None:
-        async with self._uow as u:
-            await u.audit.append(Actor.system(), None, "mail.quota_exhausted", "mail:signup")
-            await u.commit()
 
 
 async def _address_free(u: UnitOfWork, email_hash: str, now: datetime) -> bool:

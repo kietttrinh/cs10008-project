@@ -13,8 +13,10 @@ later mail would tell an observer whether an earlier email had an account (sec-r
 100 mails wait; more are dropped with ``mail_outbox_full``.
 
 ``MailQuota``: a server-wide daily limit per flow (signup 50, reset 100), counted from the rows of
-the last 24 hours. Reaching it is reported once (WARNING + an audit row written by the caller),
-not again until the count falls below the limit. Logs never carry an address, a token or an IP.
+the last 24 hours. Reaching it is reported once (WARNING + an audit row, ``report_exhausted``),
+not again until the count falls below the limit. The report is claimed when the quota is first
+found full, and handed back if the audit write fails, so a lost write is retried by the next
+refusal instead of being silenced (review #145). Logs never carry an address, a token or an IP.
 
 Owner: SV-Server · Task: T-085
 """
@@ -27,7 +29,7 @@ from datetime import datetime
 
 import structlog
 
-from ogk_server.application.ports import MailPurpose, MailSender, OutgoingMail
+from ogk_server.application.ports import Actor, MailPurpose, MailSender, OutgoingMail, UnitOfWork
 
 QUEUE_MAX = 100
 OUTBOX_MAX = 100
@@ -125,3 +127,18 @@ class MailQuota:
         self._reported = True
         log.warning("mail_quota_exhausted", purpose=self._purpose)
         return False, True
+
+    def report_failed(self) -> None:
+        """The audit row was not written: the next refused request reports again."""
+        self._reported = False
+
+
+async def report_exhausted(quota: MailQuota, uow: UnitOfWork, target: str) -> None:
+    """Append ``mail.quota_exhausted`` (system actor, no IP); on failure hand the report back."""
+    try:
+        async with uow as u:
+            await u.audit.append(Actor.system(), None, "mail.quota_exhausted", target)
+            await u.commit()
+    except Exception:
+        quota.report_failed()
+        raise

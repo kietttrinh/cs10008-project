@@ -29,7 +29,7 @@ from ogk_core.domain.clock import Clock
 
 from ogk_server.application.email_links import build_link, new_token, token_hash, well_formed_token
 from ogk_server.application.emails import normalise_email
-from ogk_server.application.mail_jobs import MailOutbox, MailQuota
+from ogk_server.application.mail_jobs import MailOutbox, MailQuota, report_exhausted
 from ogk_server.application.mail_messages import MailTexts
 from ogk_server.application.password_rules import check_new_password
 from ogk_server.application.ports import (
@@ -95,26 +95,27 @@ class RequestPasswordReset:
             sent = await r.password_resets.count_since(now - WINDOW)
         allowed, report = self._quota.check(sent)
         if report:
-            await self._report_quota()
+            await report_exhausted(self._quota, self._uow, "mail:reset")
         return parent if allowed else None
 
     async def _store(self, parent_id: uuid.UUID, digest: str) -> datetime | None:
-        """One write transaction: the same checks again, then the row. None if a check now fails."""
+        """One write transaction: the same checks again, then the row. None if a check now fails.
+
+        The quota can fill between the read-only check and this one: then this job reports it."""
         async with self._uow as u:
             now = self._clock.wall()
             if not await _account_free(u, parent_id, now):
                 return None
-            if not self._quota.check(await u.password_resets.count_since(now - WINDOW))[0]:
-                return None
-            expires_at = now + RESET_TTL
-            await u.password_resets.add(parent_id, digest, now, expires_at)
-            await u.commit()
+            allowed, report = self._quota.check(await u.password_resets.count_since(now - WINDOW))
+            if allowed:
+                expires_at = now + RESET_TTL
+                await u.password_resets.add(parent_id, digest, now, expires_at)
+                await u.commit()
+        if not allowed:
+            if report:  # after the block: the audit row needs the write lock this one held
+                await report_exhausted(self._quota, self._uow, "mail:reset")
+            return None
         return expires_at
-
-    async def _report_quota(self) -> None:
-        async with self._uow as u:
-            await u.audit.append(Actor.system(), None, "mail.quota_exhausted", "mail:reset")
-            await u.commit()
 
 
 async def _account_free(u: UnitOfWork, parent_id: uuid.UUID, now: datetime) -> bool:
