@@ -9,10 +9,16 @@ or hung server cannot tie up the worker threads. Messages are built with ``Email
 A temporary failure (a 4xx reply, a disconnect, a timeout) is retried after about 1 s, 5 s and 25 s
 (±20 % jitter, so mails refused together do not retry together), but never past ``not_after`` (the
 token's expiry: a late link is useless), also checked once a session is free. A permanent failure
-(a 5xx reply such as a revoked App Password, no STARTTLS, a bad certificate) is not retried. A final
+(a 5xx reply such as a revoked App Password, no STARTTLS, a TLS error) is not retried. A final
 failure logs the purpose and the error class only, never the address or the body (which holds the
 link). Each message carries ``Date`` and ``Message-ID``, and EHLO sends the host of
 ``OGK_PUBLIC_ORIGIN``, never the machine's own name (net-review of T-085).
+
+Review #145: the envelope is the checked ``OutgoingMail.to``, never a header parsed back; ``QUIT`` is
+best effort, so a failed ``QUIT`` neither resends an accepted mail nor hides the real error; AUTH uses
+one mechanism (PLAIN, else LOGIN), and a refused login pauses all sending for ``AUTH_PAUSE_SEC``
+with one ERROR log, so a revoked App Password does not cost failed logins all day; the TLS context
+never writes ``SSLKEYLOGFILE`` (a lab capture would otherwise show the App Password).
 
 Owner: SV-Server · Task: T-085
 """
@@ -28,7 +34,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from email.message import EmailMessage
 from email.policy import SMTP as SMTP_POLICY
-from email.utils import format_datetime, getaddresses, make_msgid
+from email.utils import format_datetime, getaddresses
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -43,6 +49,7 @@ SMTP_TIMEOUT_SEC = 10
 MAX_SESSIONS = 2
 RETRY_DELAYS_SEC = (1, 5, 25)
 JITTER = 0.2  # each delay is scaled by a random factor in [0.8, 1.2]
+AUTH_PAUSE_SEC = 15 * 60  # after a refused login: no session at all for 15 minutes
 
 log = structlog.get_logger(__name__)
 
@@ -64,6 +71,10 @@ class LinkExpired(Exception):
     """The link of a waiting mail expired before a session was free: the mail is not sent."""
 
 
+class AuthPaused(Exception):
+    """The SMTP server refused our login less than ``AUTH_PAUSE_SEC`` ago: no session is opened."""
+
+
 def ehlo_name(public_origin: str) -> str:
     """The EHLO argument: the origin's host name, or an address literal (RFC 5321 §4.1.3)."""
     host = urlsplit(public_origin).hostname or "localhost"
@@ -78,29 +89,44 @@ def retry_jitter(delay: float) -> float:
     return delay * (1 - JITTER + 2 * JITTER * secrets.SystemRandom().random())
 
 
-Transport = Callable[[SmtpConfig, EmailMessage], None]
+Transport = Callable[[SmtpConfig, EmailMessage, str], None]  # (config, message, envelope recipient)
 Sleep = Callable[[float], Awaitable[None]]
 
 
 def build_message(sender: str, mail: OutgoingMail, now: datetime) -> EmailMessage:
     """A plain-text message; raises ``ValueError`` if a header value holds CR or LF, or if ``to`` is not
-    exactly one plain address (sec-review M1)."""
+    exactly one plain address, also once the header registry has parsed it (sec-review M1, review
+    #145 B1: an encoded word would decode to another address)."""
     if getaddresses([mail.to]) != [("", mail.to)]:
         raise ValueError("recipient must be one plain address")
     message = EmailMessage(policy=SMTP_POLICY)
     message["From"] = sender
     message["To"] = mail.to
+    if [address.addr_spec for address in message["To"].addresses] != [mail.to]:
+        raise ValueError("recipient must be one plain address")
     message["Subject"] = mail.subject
     message["Date"] = format_datetime(now)  # server clock (RFC 5322 requires Date)
-    message["Message-ID"] = make_msgid(domain=sender.rsplit("@", 1)[-1])  # never getfqdn()
+    message["Message-ID"] = message_id(sender)
     message["Auto-Submitted"] = "auto-generated"  # RFC 3834: no auto-replies to this mail
     message.set_content(mail.body)
     return message
 
 
-def smtp_deliver(config: SmtpConfig, message: EmailMessage) -> None:
-    """One SMTP session (blocking): connect, TLS, login when configured, send, quit."""
+def message_id(sender: str) -> str:
+    """``<random@sender domain>``: 128 random bits, no time, PID or host name (``make_msgid`` has both)."""
+    return f"<{secrets.token_hex(16)}@{sender.rsplit('@', 1)[-1]}>"
+
+
+def tls_context() -> ssl.SSLContext:
+    """Verified TLS (certificate and host name) that never writes session keys to ``SSLKEYLOGFILE``."""
     context = ssl.create_default_context()
+    context.keylog_filename = None  # type: ignore[assignment]  # set from SSLKEYLOGFILE by default
+    return context
+
+
+def smtp_deliver(config: SmtpConfig, message: EmailMessage, recipient: str) -> None:
+    """One SMTP session (blocking): connect, TLS, login when configured, send, then a best-effort quit."""
+    context = tls_context()
     server: smtplib.SMTP
     if config.security == "tls":
         server = smtplib.SMTP_SSL(
@@ -108,12 +134,40 @@ def smtp_deliver(config: SmtpConfig, message: EmailMessage) -> None:
         )
     else:
         server = smtplib.SMTP(config.host, config.port, timeout=SMTP_TIMEOUT_SEC, local_hostname=config.ehlo_name)
-    with server:
+    try:
         if config.security == "starttls":
             server.starttls(context=context)
         if config.username is not None and config.password is not None:
-            server.login(config.username, config.password)
-        server.send_message(message, to_addrs=[str(message["To"])])  # the envelope is never re-parsed
+            authenticate(server, config.username, config.password)
+        server.send_message(message, from_addr=config.sender, to_addrs=[recipient])
+    finally:
+        _quit(server)
+
+
+def authenticate(server: smtplib.SMTP, username: str, password: str) -> None:
+    """One AUTH attempt with one mechanism: ``SMTP.login`` would try PLAIN then LOGIN after a 535."""
+    server.ehlo_or_helo_if_needed()
+    if not server.has_extn("auth"):
+        raise smtplib.SMTPNotSupportedError("SMTP AUTH extension not supported by server.")
+    advertised = server.esmtp_features["auth"].upper().split()
+    if "PLAIN" in advertised:
+        mechanism, answer = "PLAIN", server.auth_plain
+    elif "LOGIN" in advertised:
+        mechanism, answer = "LOGIN", server.auth_login
+    else:
+        raise smtplib.SMTPNotSupportedError("server offers neither AUTH PLAIN nor AUTH LOGIN")
+    server.user, server.password = username, password
+    server.auth(mechanism, answer)  # raises SMTPAuthenticationError unless 235 (or 503)
+
+
+def _quit(server: smtplib.SMTP) -> None:
+    """``QUIT`` without letting its failure count: the mail is accepted (or failed) by then."""
+    try:
+        server.quit()
+    except (smtplib.SMTPException, OSError):
+        pass
+    finally:
+        server.close()
 
 
 class SmtpMailSender:
@@ -133,13 +187,16 @@ class SmtpMailSender:
         self._sleep = sleep
         self._jitter = jitter
         self._sessions = anyio.Semaphore(MAX_SESSIONS)
+        self._auth_paused_until: float | None = None  # monotonic time
 
     async def send(self, mail: OutgoingMail, not_after: datetime | None) -> bool:
+        if self._auth_paused():
+            return _failed(mail, AuthPaused())
         try:
             message = build_message(self._config.sender, mail, self._clock.wall())
         except ValueError as exc:
             return _failed(mail, exc)
-        error: Exception | None = await self._attempt(message, not_after)
+        error: Exception | None = await self._attempt(message, mail.to, not_after)
         for base in RETRY_DELAYS_SEC:
             if error is None:
                 return True
@@ -149,24 +206,43 @@ class SmtpMailSender:
             ):
                 break
             await self._sleep(delay)
-            error = await self._attempt(message, not_after)
+            error = await self._attempt(message, mail.to, not_after)
         return True if error is None else _failed(mail, error)
 
-    async def _attempt(self, message: EmailMessage, not_after: datetime | None) -> Exception | None:
+    async def _attempt(self, message: EmailMessage, recipient: str, not_after: datetime | None) -> Exception | None:
         async with self._sessions:
+            if self._auth_paused():
+                return AuthPaused()  # another session's login was refused while this one waited
             if not_after is not None and self._clock.wall() >= not_after:
                 return LinkExpired()  # waited for a session past the link's expiry
             try:
-                await anyio.to_thread.run_sync(self._transport, self._config, message)
+                await anyio.to_thread.run_sync(self._transport, self._config, message, recipient)
+            except smtplib.SMTPAuthenticationError as exc:
+                self._pause_after_refused_login(exc)
+                return exc
             except (smtplib.SMTPException, OSError) as exc:  # OSError covers timeouts and TLS errors
                 return exc
         return None
 
+    def _auth_paused(self) -> bool:
+        until = self._auth_paused_until
+        return until is not None and self._clock.monotonic() < until
+
+    def _pause_after_refused_login(self, error: smtplib.SMTPAuthenticationError) -> None:
+        """One ERROR per pause; every mail until then fails at once with ``AuthPaused``."""
+        if self._auth_paused():
+            return
+        self._auth_paused_until = self._clock.monotonic() + AUTH_PAUSE_SEC
+        log.error("smtp_auth_refused", smtp_code=error.smtp_code, pause_sec=AUTH_PAUSE_SEC)
+
 
 def _permanent(error: Exception) -> bool:
-    """A failure that a retry within a minute cannot fix: 5xx replies, no STARTTLS, a bad certificate."""
-    if isinstance(error, LinkExpired | smtplib.SMTPNotSupportedError | ssl.SSLCertVerificationError):
+    """A failure that a retry within a minute cannot fix: 5xx replies, no STARTTLS, a TLS error other
+    than the connection closing mid-handshake (a bad certificate, TLS on a STARTTLS port)."""
+    if isinstance(error, LinkExpired | AuthPaused | smtplib.SMTPNotSupportedError):
         return True
+    if isinstance(error, ssl.SSLError):
+        return not isinstance(error, ssl.SSLEOFError | ssl.SSLZeroReturnError)
     if isinstance(error, smtplib.SMTPRecipientsRefused):
         return all(code >= 500 for code, _ in error.recipients.values())
     return isinstance(error, smtplib.SMTPResponseException) and error.smtp_code >= 500
