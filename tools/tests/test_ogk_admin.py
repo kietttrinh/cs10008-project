@@ -17,7 +17,7 @@ from ogk_server.auth.email_lookup import EmailHasher
 from ogk_server.infra.audit import SqlAuditRepo
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
-from ogk_server.infra.models import AUDIT_TRIGGERS_SQLITE, AuditLog, Base, Child, Device, Parent
+from ogk_server.infra.models import AUDIT_TRIGGERS_SQLITE, AuditLog, Base, Child, Device, DeviceProfile, Parent
 from ogk_server.infra.uow import SqlUnitOfWork
 from pydantic import ValidationError
 from sqlalchemy import create_engine, select
@@ -313,3 +313,72 @@ def test_f4_4_cli_verify_anchor_pruned_by_retention(database: pathlib.Path, caps
     code, out = _verify_line(capsys, "--anchor", anchor)
     assert out.splitlines()[0].startswith("audit chain OK: 2 rows")  # today's row + the anchor row
     assert (code, out.splitlines()[-1]) == (0, f"anchor pruned by retention at seq {anchor.split(':')[0]}")
+
+
+# --- delete-account (T-046, T-085 §3.10 item 2) -------------------------------------------------
+
+
+def _bind(database: pathlib.Path) -> None:
+    """The fixture's PC serves the fixture's child, as a paired PC does."""
+    (device,) = _rows(database, Device)
+    (child,) = _rows(database, Child)
+    engine = create_engine(f"sqlite:///{database}")
+    with Session(engine) as session, session.begin():
+        session.add(DeviceProfile(device_id=device.id, child_id=child.id))
+    engine.dispose()
+
+
+def _delete(capsys: pytest.CaptureFixture[str], *argv: str, email: str = EMAIL) -> tuple[int, str]:
+    capsys.readouterr()
+    code = tool.main(["delete-account", *argv], stdin=io.StringIO(email + "\n"))
+    return code, capsys.readouterr().out
+
+
+def test_f5_cli_delete_account_dry_run(database: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _bind(database)
+    code, out = _delete(capsys)
+    assert code == 0
+    assert out.splitlines() == [
+        "account: 1 children, 1 devices, 1 still active",
+        "nothing changed: run again with --yes to delete this account",
+    ]
+    assert _rows(database, Parent)[0].deletion_requested_at is None
+
+
+def test_f5_cli_delete_account_phase_one(database: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _bind(database)
+    (device,) = _rows(database, Device)
+    code, out = _delete(capsys, "--yes")
+    assert code == 0
+    assert out.splitlines() == [
+        "account: 1 children, 1 devices, 1 still active",
+        "deletion requested: waiting for 1 devices to clean up",
+        f"waiting  {device.id}",
+    ]
+    assert _rows(database, Parent)[0].deletion_requested_at is not None
+    (audit,) = _rows(database, AuditLog)
+    assert (audit.action, audit.new_value) == (
+        "account.deletion_requested",
+        {"devices": 1, "via": "cli", "operator": "alice"},
+    )
+
+
+def test_f5_cli_delete_account_unknown_email(database: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert _delete(capsys, "--yes", email="nobody@ogk.example") == (0, "no account to delete\n")
+    assert _rows(database, AuditLog) == []
+
+
+def test_f5_cli_delete_account_takes_the_email_on_stdin(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        tool.main(["delete-account", EMAIL])  # no positional email: it would land in ps and the sudo log
+    assert tool.main(["delete-account"], stdin=io.StringIO("")) == 2
+
+
+def test_f5_delete_account_output_has_no_pii(database: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _bind(database)
+    _, dry = _delete(capsys)
+    _, done = _delete(capsys, "--yes")
+    _, again = _delete(capsys, "--yes")
+    out = dry + done + again
+    for secret in (EMAIL, "AN-PC", "An", "Mẹ", EmailHasher(LOOKUP_KEY).hash(EMAIL)):
+        assert secret not in out

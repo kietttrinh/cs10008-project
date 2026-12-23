@@ -180,6 +180,14 @@ class SqlDeviceRepo:
         rows = await self._s.execute(select(Device.id, Device.status, Device.last_seen).order_by(Device.id))
         return [DeviceSummary(row.id, row.status, row.last_seen) for row in rows]
 
+    async def of_parent(self, parent_id: uuid.UUID, actor: Actor) -> list[DeviceSummary]:
+        if actor.role != "system":
+            raise NotFound
+        stmt = select(Device.id, Device.status, Device.last_seen).where(Device.parent_id == parent_id)
+        return [
+            DeviceSummary(row.id, row.status, row.last_seen) for row in await self._s.execute(stmt.order_by(Device.id))
+        ]
+
     async def idle_before(self, cutoff: datetime, limit: int) -> list[uuid.UUID]:
         stmt = _idle_stmt(cutoff).order_by(Device.id).limit(limit)
         return list((await self._s.scalars(stmt)).all())
@@ -269,9 +277,11 @@ class SqlProfileRepo:
         return tuple(await self._s.scalars(stmt))
 
     async def unbind(self, device_id: uuid.UUID, child_id: uuid.UUID, actor: Actor) -> bool:
-        if actor.role != "parent":
+        owned = select(Device.id).where(Device.id == device_id, Device.status == "active")
+        if actor.role == "parent":
+            owned = owned.where(Device.parent_id == actor.id)
+        elif actor.role != "system":
             raise NotFound
-        owned = select(Device.id).where(Device.id == device_id, Device.status == "active", Device.parent_id == actor.id)
         stmt = delete(DeviceProfile).where(
             DeviceProfile.device_id == device_id, DeviceProfile.child_id == child_id, DeviceProfile.device_id.in_(owned)
         )
@@ -284,6 +294,15 @@ class SqlProfileRepo:
                 .where(DeviceProfile.device_id == device_id, DeviceProfile.child_id == child_id)
                 .values(last_policy_version=version)
             )
+
+    async def bindings_of_parent(self, parent_id: uuid.UUID) -> list[tuple[uuid.UUID, uuid.UUID]]:
+        stmt = (
+            select(DeviceProfile.device_id, DeviceProfile.child_id)
+            .join(Device, Device.id == DeviceProfile.device_id)
+            .where(Device.parent_id == parent_id, Device.status == "active")
+            .order_by(DeviceProfile.device_id, DeviceProfile.child_id)
+        )
+        return [(row.device_id, row.child_id) for row in await self._s.execute(stmt)]
 
     async def devices_of(self, child_id: uuid.UUID) -> tuple[uuid.UUID, ...]:
         stmt = (
@@ -405,6 +424,12 @@ class SqlEnrollCodeRepo:
         """Single use: of two concurrent callers only one matches ``used_at IS NULL`` (rowcount 1)."""
         stmt = update(EnrollCode).where(EnrollCode.code_hash == code_hash, EnrollCode.used_at.is_(None))
         return await _changed_one(self._s, stmt.values(used_at=used_at))
+
+    async def delete_unused_of_parent(self, parent_id: uuid.UUID) -> int:
+        family = select(Child.id).where(Child.parent_id == parent_id)
+        stmt = delete(EnrollCode).where(EnrollCode.child_id.in_(family), EnrollCode.used_at.is_(None))
+        result = cast(CursorResult[Any], await self._s.execute(stmt.execution_options(synchronize_session=False)))
+        return result.rowcount
 
 
 class SqlRefreshTokenRepo:

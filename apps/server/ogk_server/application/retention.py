@@ -6,7 +6,7 @@ between batches, so heartbeats and uploads can take SQLite's write lock in betwe
 step runs at most ``MAX_BATCHES`` batches per round; a step that still had a full batch makes the
 worker run the next round at once. ``now`` is the server's wall clock, read once per round (never the
 client's time). The order matters: the audit step runs last, so rows written by the round itself are
-never candidates. Logs carry counts only.
+never candidates. A round that deleted something logs one line of counts; a quiet round logs nothing.
 
 Owner: SV-Server · Task: T-046
 """
@@ -129,7 +129,8 @@ class ApplyRetention:
                 log.error("retention_step_failed", code=name)
                 counts[name], full = 0, False
             more = more or full
-        _log(counts)
+        if any(counts.values()):  # a quiet round logs nothing, like the idle sweep
+            _log(counts)
         return RetentionReport(counts, more)
 
     async def _run(self, step: Step, now: datetime) -> tuple[int, bool]:

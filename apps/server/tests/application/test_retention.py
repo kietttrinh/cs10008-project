@@ -248,3 +248,10 @@ async def test_f3_4_retention_repo_is_system_only(db: Database, clock: FixedCloc
                 await uow.retention.delete_events_before(clock.wall(), 10, actor)
             with pytest.raises(NotFound):
                 await uow.retention.delete_rollups_before(date(2030, 1, 1), 10, actor)
+
+
+async def test_f3_4_quiet_retention_round_logs_nothing(db: Database, clock: FixedClock) -> None:
+    with capture_logs() as logs:
+        report = await _apply(db, clock)()
+    assert not any(report.counts.values())
+    assert logs == []

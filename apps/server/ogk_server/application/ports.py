@@ -219,6 +219,7 @@ class ParentRecord:
     totp_enabled: bool  # always False before T-099; login refuses such an account (fail closed)
     failed_logins: int
     locked_until: datetime | None
+    deletion_requested_at: datetime | None = None  # phase 1 of account deletion (T-046): no login any more
 
 
 @dataclass(frozen=True)
@@ -339,6 +340,14 @@ class ParentRepo(Protocol):
 
     async def unlock(self, parent_id: uuid.UUID, actor: Actor) -> bool:
         """Operator CLI (``system`` only, else ``NotFound``): clear the failed-login lock and nothing else."""
+        ...
+
+    async def mark_for_deletion(self, parent_id: uuid.UUID, now: datetime, actor: Actor) -> bool:
+        """Phase 1 of account deletion (``system`` only): set ``deletion_requested_at`` if unset. True if set now."""
+        ...
+
+    async def count_children(self, parent_id: uuid.UUID, actor: Actor) -> int:
+        """How many children the account has (``system`` only): a count for the operator, nothing else."""
         ...
 
 
@@ -491,6 +500,10 @@ class DeviceRepo(Protocol):
         """Every device, for the operator CLI (``system`` only, else ``NotFound``)."""
         ...
 
+    async def of_parent(self, parent_id: uuid.UUID, actor: Actor) -> list[DeviceSummary]:
+        """Every device of one family, by id, for account deletion (``system`` only, else ``NotFound``)."""
+        ...
+
     async def idle_before(self, cutoff: datetime, limit: int) -> list[uuid.UUID]:
         """Active devices with no binding whose last heartbeat (or, never seen, latest removal) is at or before
         ``cutoff``: the idle timeout (T-094). At most ``limit``, by id."""
@@ -542,8 +555,13 @@ class ProfileRepo(Protocol):
     async def unbind(self, device_id: uuid.UUID, child_id: uuid.UUID, actor: Actor) -> bool:
         """Delete one binding of an active device the ``parent`` owns. False when no row matched.
 
-        Ownership is checked in the statement itself; any role but ``parent`` raises ``NotFound``.
+        Ownership is checked in the statement itself. ``system`` (account deletion, T-046) may unbind any
+        active device; any other role raises ``NotFound``.
         """
+        ...
+
+    async def bindings_of_parent(self, parent_id: uuid.UUID) -> list[tuple[uuid.UUID, uuid.UUID]]:
+        """``(device_id, child_id)`` of every binding of the family's active devices (account deletion, T-046)."""
         ...
 
     async def record_versions(self, device_id: uuid.UUID, versions: Mapping[uuid.UUID, int]) -> None:
@@ -740,6 +758,10 @@ class EnrollCodeRepo(Protocol):
 
     async def mark_used(self, code_hash: str, used_at: datetime) -> bool:
         """Atomic ``UPDATE … WHERE used_at IS NULL``: True for exactly one caller (single use)."""
+        ...
+
+    async def delete_unused_of_parent(self, parent_id: uuid.UUID) -> int:
+        """The family's pairing codes not used yet (account deletion, T-046): nobody can pair a PC any more."""
         ...
 
 

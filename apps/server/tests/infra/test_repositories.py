@@ -366,9 +366,17 @@ async def test_f4_1_unbind_checks_ownership_in_the_statement(db: Database, seed:
         assert await repo.unbind(family.device_id, family.child_id, Actor.parent(other.parent_id)) is False
         assert await repo.unbind(family.device_id, other.child_id, Actor.parent(family.parent_id)) is False
         with pytest.raises(NotFound):
-            await repo.unbind(family.device_id, family.child_id, Actor.system())
+            await repo.unbind(family.device_id, family.child_id, Actor.child_view(family.child_id))
         assert await repo.unbind(family.device_id, family.child_id, Actor.parent(family.parent_id)) is True
         assert await repo.unbind(family.device_id, family.child_id, Actor.parent(family.parent_id)) is False
+    assert await _bound(db, family.device_id) == ()
+
+
+async def test_f5_system_may_unbind_for_account_deletion(db: Database, seed: Seed) -> None:
+    """T-046 phase 1 unbinds every PC of a marked account as the system actor."""
+    family = await seed()
+    async with db.sessions() as session, session.begin():
+        assert await SqlProfileRepo(session).unbind(family.device_id, family.child_id, Actor.system()) is True
     assert await _bound(db, family.device_id) == ()
 
 
