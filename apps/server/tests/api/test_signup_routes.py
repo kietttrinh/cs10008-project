@@ -442,3 +442,15 @@ async def test_f5_busy_check_comes_after_csrf(
     body = {"token": "x", "password": GOOD_PW, "account_name": "Lan"}
     response = await call("POST", "/api/v1/auth/register/confirm", json=body, peer=PARENT_IP)
     _assert_problem(response, 403, "csrf_failed")
+
+
+async def test_busy_after_the_route_check_is_still_503(
+    call: Call, app: FastAPI, clock: FixedClock, mailer: FakeMailSender, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review #145: the queue can fill between the route's check and the hash; the service refuses too."""
+    token = await _link_token(call, app, clock, mailer)
+    answers = iter([False, True])  # the route sees a free queue, ``PasswordService`` a full one
+    monkeypatch.setattr(app.state.passwords, "busy", lambda: next(answers))
+    response = await _confirm(call, app, clock, {"token": token, "password": GOOD_PW, "account_name": "Lan"})
+    _assert_problem(response, 503, "server_busy")
+    assert response.headers["retry-after"] == "5"

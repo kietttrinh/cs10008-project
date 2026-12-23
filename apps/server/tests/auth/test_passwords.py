@@ -12,6 +12,7 @@ import time
 import anyio
 import pytest
 from argon2 import PasswordHasher
+from ogk_server.application.ports import HashingBusy
 from ogk_server.auth.passwords import ARGON2_LIMITER, BUSY_WAITING, PasswordService
 
 CHEAP = PasswordHasher(time_cost=1, memory_cost=8, parallelism=1)  # fast for tests
@@ -147,3 +148,31 @@ async def test_f5_busy_once_16_calls_wait_for_the_limiter() -> None:
     gate.set()
     await asyncio.gather(*running)
     assert service.busy() is False
+
+
+async def test_a_burst_never_queues_more_than_16() -> None:
+    """Review #145: ``busy()`` in the route is a soft cap; each call checks again right before it queues."""
+    gate = threading.Event()
+
+    class Blocking(PasswordHasher):
+        def hash(self, password: str | bytes, *, salt: bytes | None = None) -> str:
+            gate.wait(5)
+            return "h"
+
+    service = PasswordService(Blocking(time_cost=1, memory_cost=8, parallelism=1), anyio.CapacityLimiter(2))
+    burst = [asyncio.create_task(service.hash("x")) for _ in range(30)]  # all passed a route check together
+    await asyncio.sleep(0.05)
+    gate.set()
+    results = await asyncio.gather(*burst, return_exceptions=True)
+    refused = [r for r in results if isinstance(r, HashingBusy)]
+    assert len(refused) == 30 - 2 - BUSY_WAITING and results.count("h") == 2 + BUSY_WAITING
+
+
+@pytest.mark.parametrize("method", ["hash", "verify", "verify_dummy"])
+async def test_every_call_refuses_when_busy(
+    service: PasswordService, monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    monkeypatch.setattr(service, "busy", lambda: True)
+    args = ("stored", "pw") if method == "verify" else ("pw",)
+    with pytest.raises(HashingBusy):
+        await getattr(service, method)(*args)

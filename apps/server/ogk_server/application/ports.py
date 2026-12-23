@@ -469,6 +469,11 @@ class SessionRepo(Protocol):
     async def delete_expired_of(self, parent_id: uuid.UUID, now: datetime) -> int: ...
 
 
+class HashingBusy(Exception):
+    """503 ``server_busy``: too many Argon2 calls already wait (spec T-085 D6), raised by every
+    ``PasswordChecker`` / ``PasswordHasher`` method before it queues (review #145: a hard cap)."""
+
+
 class PasswordChecker(Protocol):
     """Argon2id verification off the event loop (``auth.passwords.PasswordService``)."""
 

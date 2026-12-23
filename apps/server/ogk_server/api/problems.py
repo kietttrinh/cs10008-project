@@ -38,7 +38,7 @@ from ogk_server.application.password_reset import ResetLinkInvalid
 from ogk_server.application.password_rules import PasswordRuleError
 from ogk_server.application.policy_changes import RuleLimitReached, RuleRejected
 from ogk_server.application.policy_sync import ChildIdRequired, NoPolicy
-from ogk_server.application.ports import FieldDecryptError, NotFound
+from ogk_server.application.ports import FieldDecryptError, HashingBusy, NotFound
 from ogk_server.application.publish_policy import PolicyConflict
 from ogk_server.application.signup import SignupLinkInvalid
 from ogk_server.application.tokens import InvalidRefresh
@@ -274,6 +274,7 @@ def install_problem_handlers(app: FastAPI) -> None:
     app.add_exception_handler(RuleLimitReached, _rule_limit)
     app.add_exception_handler(RateLimited, _rate_limited)
     app.add_exception_handler(ServerBusy, _server_busy)
+    app.add_exception_handler(HashingBusy, _server_busy)  # the hard cap inside PasswordService
     app.add_exception_handler(RequestValidationError, _validation)
     app.add_exception_handler(StarletteHTTPException, _http_error)
     app.add_exception_handler(Exception, _unexpected)
