@@ -624,7 +624,9 @@ async def test_f2_3_udp_socket_is_prepared_once_per_start() -> None:
     await srv.start()
     try:
         assert srv.udp is not None
-        assert tuner.filenos == [srv.udp.get_extra_info("socket").fileno()]
+        # One call per bind attempt: a port-0 start may retry, and the live socket is the one prepared last.
+        assert tuner.filenos[-1] == srv.udp.get_extra_info("socket").fileno()
+        assert len(tuner.filenos) <= DnsServer._PORT_ZERO_TRIES + DnsServer._RANDOM_PORT_TRIES
     finally:
         await srv.aclose()
 

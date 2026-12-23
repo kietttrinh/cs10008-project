@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 import pytest
 from ogk_server.application.policy_sync import ChildIdRequired, GetLatestPolicy, NoPolicy, PolicyNotModified
 from ogk_server.application.ports import DeviceRecord, PolicyRecord
-from ogk_server.application.profiles import SingleChildBindings
+from ogk_server.infra.bindings import SqlProfileBindings
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.repositories import SqlPolicyRepo
@@ -24,11 +24,11 @@ if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=i
 
 @pytest.fixture
 def get_latest(db: Database, clock: FixedClock) -> GetLatestPolicy:
-    return GetLatestPolicy(SqlUnitOfWork(db.read_sessions, clock, read_only=True), SingleChildBindings())
+    return GetLatestPolicy(SqlUnitOfWork(db.read_sessions, clock, read_only=True), SqlProfileBindings(db.read_sessions))
 
 
 def _device(family: Family) -> DeviceRecord:
-    return DeviceRecord(id=family.device_id, child_id=family.child_id, status="active")
+    return DeviceRecord(id=family.device_id, parent_id=family.parent_id, status="active")
 
 
 async def test_f4_6_latest_policy_of_the_device_child(

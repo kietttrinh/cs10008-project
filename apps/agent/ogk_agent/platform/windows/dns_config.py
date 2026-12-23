@@ -1,4 +1,7 @@
-"""Read and configure adapter DNS while leaving DNS policy to the caller."""
+"""Read and configure adapter DNS while leaving DNS policy to the caller.
+
+Owner: SV-Client · Tasks: T-031, T-060
+"""
 
 from __future__ import annotations
 
@@ -71,11 +74,30 @@ class WindowsDnsConfigurator(SystemDnsConfigurator):
     ) -> None:
         self._shell = PowerShell(runner)
         self._read_registry = read_registry
+        # Interface index to GUID from the latest adapters() call; replaced as a whole, never edited in place.
+        self._guids: dict[int, str] = {}
+
+    def _all_adapters(self) -> list[dict[str, Any]]:
+        """Every adapter row, connected, disconnected, or hidden (T-060)."""
+        return self._shell.rows(
+            "Get-NetAdapter",
+            "-IncludeHidden",
+            "|",
+            "Select-Object",
+            "InterfaceIndex,Name,Status,InterfaceGuid",
+        )
 
     def _up_adapters(self) -> list[dict[str, Any]]:
         """Use the adapter status so disconnected interfaces are left alone."""
-        rows = self._shell.rows("Get-NetAdapter", "|", "Select-Object", "InterfaceIndex,Name,Status,InterfaceGuid")
-        return [row for row in rows if row["Status"] == "Up"]
+        return [row for row in self._all_adapters() if row["Status"] == "Up"]
+
+    def adapter_guids(self) -> dict[int, str]:
+        """Interface index to adapter GUID (lower case, no braces) as of the latest `adapters()` call.
+
+        The GUID is what survives a rename or a new interface index, so the DNS backup stores it. It is read
+        from the same PowerShell answer as the adapter list: no extra command runs.
+        """
+        return dict(self._guids)
 
     def _family_settings(self, name: str) -> tuple[dict[int, tuple[str, ...]], dict[int, bool]]:
         """Index both lists by interface for a join that does not depend on their order."""
@@ -106,19 +128,30 @@ class WindowsDnsConfigurator(SystemDnsConfigurator):
         return servers, dhcp
 
     def adapters(self) -> list[AdapterDns]:
-        up = self._up_adapters()
-        if not up:
+        """Every adapter and family; `up` tells the connected ones apart, so callers change only those."""
+        rows = self._all_adapters()
+        if not rows:
+            self._guids = {}
             return []
         settings = [(family, *self._family_settings(name)) for family, name in _FAMILIES]
         result: list[AdapterDns] = []
-        for row in up:
+        guids: dict[int, str] = {}
+        for row in rows:
             index = checked_int(row["InterfaceIndex"], minimum=1)
+            raw_guid = row.get("InterfaceGuid")
+            guid = raw_guid.strip().strip("{}").lower() if isinstance(raw_guid, str) else ""
+            if guid:
+                guids[index] = guid
+            up = row["Status"] == "Up"
             for family, servers, dhcp in settings:
-                if index not in servers or index not in dhcp:
+                if index not in servers:
                     continue
                 # DHCP for the adapter IP can stay enabled after DNS has been set by hand.
-                static = self._read_registry(_interface_key(row["InterfaceGuid"], family), "NameServer")
-                result.append(AdapterDns(index, row["Name"], family, True, dhcp[index] and not static, servers[index]))
+                static = self._read_registry(_interface_key(guid, family), "NameServer") if guid else None
+                # Keep DNS rows even when Get-NetIPInterface has no row (e.g. hidden/not-present adapters).
+                is_dhcp = dhcp.get(index, not servers[index]) and not static
+                result.append(AdapterDns(index, row["Name"], family, up, is_dhcp, servers[index]))
+        self._guids = guids
         return result
 
     def set_servers(self, index: int, family: Family, servers: tuple[str, ...]) -> None:

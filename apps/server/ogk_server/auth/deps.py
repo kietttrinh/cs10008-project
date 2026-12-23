@@ -16,12 +16,13 @@ SHA-256 of the id → a session row that has not expired → an account with rol
 ``OGK_PUBLIC_ORIGIN``. A parent route cannot get the actor without passing CSRF (spec T-050 D5).
 Parent routes accept no Bearer token and agent routes no cookie (04 §6).
 
-Owner: SV-Server · Task: T-011, T-012, T-020, T-050
+Owner: SV-Server · Task: T-011, T-012, T-020, T-044, T-050
 """
 
 from __future__ import annotations
 
 import uuid
+from typing import Any
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -29,7 +30,7 @@ from fastapi.security.utils import get_authorization_scheme_param
 
 from ogk_server.api.limits import session_rate_limit
 from ogk_server.application.login import CurrentSession, NotAuthenticated, SessionContext
-from ogk_server.application.ports import Actor, DeviceRecord, FieldCipher, UnitOfWork
+from ogk_server.application.ports import Actor, DeviceRecord, FieldCipher, UnitOfWork, parent_display_name
 from ogk_server.auth.device_cache import DeviceStatusCache
 from ogk_server.auth.device_tokens import DeviceTokenService, InvalidAccessToken
 from ogk_server.auth.sessions import (
@@ -93,7 +94,7 @@ async def current_parent(
 ) -> Actor:
     """The logged-in parent as an ``Actor`` carrying the name the child sees as "set by" (NT4)."""
     cipher: FieldCipher = request.app.state.field_cipher
-    return Actor.parent(context.parent.id, display=cipher.decrypt(context.parent.account_name_enc))
+    return Actor.parent(context.parent.id, display=parent_display_name(cipher, context.parent))
 
 
 def verified_device_id(request: Request) -> uuid.UUID:
@@ -125,14 +126,24 @@ async def current_device(
         device_id = tokens.verify_access(credentials.credentials)
     except InvalidAccessToken:
         raise _unauthorized() from None
-    cache: DeviceStatusCache | None = getattr(request.app.state, "device_cache", None)
+    device = await active_device(request.app.state, device_id, uow)
+    if device is None:
+        raise _unauthorized()
+    return device
+
+
+async def active_device(state: Any, device_id: uuid.UUID, uow: UnitOfWork) -> DeviceRecord | None:
+    """The device if it is ``active``: from the 30 s cache, else the database (then cached).
+
+    Shared by ``current_device`` and the WebSocket handshake (T-044), so both refuse a revoked device
+    the same way and fill the same cache.
+    """
+    cache: DeviceStatusCache | None = getattr(state, "device_cache", None)
     if cache is not None and (cached := cache.get(device_id)) is not None:
         return cached
     epoch = cache.epoch if cache is not None else 0  # before the read: a revoke during it voids put()
     async with uow:
         device = await uow.devices.get_active(device_id)
-    if device is None:
-        raise _unauthorized()
-    if cache is not None:
+    if device is not None and cache is not None:
         cache.put(device, epoch)
     return device

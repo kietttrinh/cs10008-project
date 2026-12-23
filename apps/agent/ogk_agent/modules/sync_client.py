@@ -87,6 +87,13 @@ class EventsRefused(Exception):
     """
 
 
+class _BatchGone(Exception):
+    """The rows of the batch left the outbox (a purge) while a request was in flight; send nothing more.
+
+    Owner: SV-Client · Task: T-106
+    """
+
+
 class _EventBudgetExhausted(Exception):
     """The next event request belongs to the next heartbeat round (ten requests a round, spec T-102 AC6).
 
@@ -350,6 +357,8 @@ class SyncClient(Module):
                     answer = await self._post_event_batch(batch, spend_post)
             except _EventBudgetExhausted:
                 break
+            except _BatchGone:
+                continue  # the next batch is read from the outbox, which no longer holds those rows
             except TimeoutError:
                 if not budget.expired():
                     raise  # the request's own timeout: a network fault, as before
@@ -366,14 +375,23 @@ class SyncClient(Module):
         raw = EventBatch(events=batch).model_dump_json().encode("utf-8")
         use_gzip = self._flush.gzip_enabled and len(raw) > _GZIP_THRESHOLD
         content = gzip.compress(raw, compresslevel=6, mtime=0) if use_gzip else raw
-        answer = await self._api.post_events(content, gzip=use_gzip, before_post=spend_post)
+        eids = [event.eid for event in batch]
+
+        def before_post() -> None:
+            # Runs before every request of this batch: the first, the retry after a token refresh and the plain
+            # retry. The bytes above sit in memory, so a purge that ran meanwhile must stop them here.
+            if not self._outbox.holds_all(eids):
+                raise _BatchGone
+            spend_post()
+
+        answer = await self._api.post_events(content, gzip=use_gzip, before_post=before_post)
         if use_gzip and answer.status == 200:
             self._flush.gzip_confirmed = True
         elif use_gzip and not self._flush.gzip_confirmed and answer.status in {400, 415, 422}:
             # Save the boundary in case the plain retry has to wait for another round.
             self._flush.gzip_enabled = False
             self._flush.plain_retry_end = str(batch[-1].eid)
-            answer = await self._api.post_events(raw, gzip=False, before_post=spend_post)
+            answer = await self._api.post_events(raw, gzip=False, before_post=before_post)
         self._flush.plain_retry_end = None
         return answer
 

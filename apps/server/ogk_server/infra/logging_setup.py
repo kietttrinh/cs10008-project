@@ -7,7 +7,7 @@ the same, ``ogk_agent/service/logging_setup.py``). A test scans every ``log.<lev
 the server, so a new key forces a decision here. The default level is INFO: DEBUG lines such as
 one per heartbeat are not written unless asked for.
 
-Owner: SV-Server · Task: T-050
+Owner: SV-Server · Task: T-050, T-094
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ ALLOWED_KEYS: frozenset[str] = frozenset(
         "device_id",
         "parent_id",
         "child_id",
+        "cmd_id",
         # Fixed machine codes such as "invalid_refresh" (never a pairing code: those are not logged).
         "code",
         # Policy version, HTTP or row status: numbers or one value of a fixed enumeration.
@@ -38,9 +39,24 @@ ALLOWED_KEYS: frozenset[str] = frozenset(
         "skipped",
         "failed",
         "changed",
-        # Which kind of rule route ran ("domain", "app", "category", "safesearch", "preset"): a fixed
-        # enumeration, never the rule itself (T-032).
+        # Counts of one events batch (T-040): integers only, never an eid, subject or ts.
+        "accepted",
+        "duplicate",
+        "rejected",
+        "child_not_bound",
+        "ts_out_of_window",
+        # A fixed enumeration, never free text: which kind of rule route ran ("domain", "app", "category",
+        # "safesearch", "preset", T-032) or which urgent command was sent (T-044).
         "kind",
+        # Urgent commands (T-044): ``pushed`` is a boolean, ``closed`` a WebSocket close code.
+        "closed",
+        "pushed",
+        # Unbinding a child (T-094): a boolean, whether the device has no child left; ``revoked`` an integer,
+        # the idle PCs revoked in one round.
+        "device_idle",
+        "revoked",
+        # How many rows an audit page returned (T-047): an integer, never a row, an id or a value.
+        "rows",
     }
 )
 

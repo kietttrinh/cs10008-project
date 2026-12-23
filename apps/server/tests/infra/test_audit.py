@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -18,7 +19,8 @@ from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import AuditLog
 from ogk_server.infra.uow import SqlUnitOfWork
-from sqlalchemy import select, update
+from sqlalchemy import Executable, delete, select, text, update
+from sqlalchemy.exc import IntegrityError
 
 START = datetime(2026, 11, 29, 9, 15, 2, 123456, tzinfo=UTC)
 PARENT = Actor.parent(uuid.UUID("0192f0c4-0000-7000-8000-00000000000a"))
@@ -76,11 +78,15 @@ async def test_f4_4_stored_rows_recompute_to_their_hash(db: Database, clock: Fix
         assert row_hash(row.prev_hash, row_content(row)) == row.hash
 
 
-async def test_f4_4_editing_a_stored_row_breaks_the_chain(db: Database, clock: FixedClock) -> None:
-    """Integrity: someone with DB access rewrites who did what → detectable."""
+async def test_f4_4_editing_a_stored_row_breaks_the_chain(
+    db: Database, clock: FixedClock, tamper_audit: Callable[[Database, Executable], Awaitable[None]]
+) -> None:
+    """Integrity: someone with DB access rewrites who did what → detectable.
+
+    The append-only triggers (T-047) are dropped first: the chain is the second line of defence.
+    """
     await _append(db, clock)
-    async with db.sessions() as session, session.begin():
-        await session.execute(update(AuditLog).values(target="child:someone-else"))
+    await tamper_audit(db, update(AuditLog).values(target="child:someone-else"))
     (row,) = await _rows(db)
     assert row_hash(row.prev_hash, row_content(row)) != row.hash
 
@@ -149,3 +155,81 @@ async def test_f1_5_exists_since_ignores_older_rows(db: Database, clock: FixedCl
     assert not await _exists_since(
         db, clock, "device.clock_tamper_detected", "device:a", clock.wall() - timedelta(hours=1)
     )
+
+
+# --- append-only triggers (T-047, D1) ------------------------------------------------------------
+
+
+async def test_f4_4_audit_update_refused(db: Database, clock: FixedClock) -> None:
+    await _append(db, clock)
+    with pytest.raises(IntegrityError, match="audit_log is append-only"):
+        async with db.sessions() as session, session.begin():
+            await session.execute(update(AuditLog).values(target="child:someone-else"))
+    (row,) = await _rows(db)
+    assert row.target == "child:x"
+
+
+async def test_f4_4_audit_delete_refused(db: Database, clock: FixedClock) -> None:
+    await _append(db, clock)
+    with pytest.raises(IntegrityError, match="audit_log is append-only"):
+        async with db.sessions() as session, session.begin():
+            await session.execute(delete(AuditLog))
+    assert len(await _rows(db)) == 1
+
+
+async def test_f4_4_audit_raw_sql_refused(db: Database, clock: FixedClock) -> None:
+    """The same through plain SQL (what a stray statement or an injection would run)."""
+    await _append(db, clock)
+    for sql in ("UPDATE audit_log SET ip = NULL", "DELETE FROM audit_log WHERE seq = 1"):
+        with pytest.raises(IntegrityError, match="audit_log is append-only"):
+            async with db.sessions() as session, session.begin():
+                await session.execute(text(sql))
+    assert len(await _rows(db)) == 1
+
+
+async def test_f4_4_audit_insert_still_allowed(db: Database, clock: FixedClock) -> None:
+    await _append(db, clock)
+    await _append(db, clock, action="child.created")
+    assert [r.action for r in await _rows(db)] == ["consent_recorded", "child.created"]
+
+
+async def test_f4_4_audit_replace_refused(db: Database, clock: FixedClock) -> None:
+    """SQLite's ``INSERT OR REPLACE`` deletes the old row without a DELETE trigger unless recursive
+    triggers are on (security review of T-047). A conflict on any unique column must be refused: the
+    same ``seq``, or a new ``seq`` reusing the ``hash`` or the ``prev_hash`` (review #138 item 7)."""
+    await _append(db, clock)
+    (row,) = await _rows(db)
+    fresh = "X'" + "07" * 32 + "'"
+    for seq, prev_hash, hash_ in (
+        ("seq", "prev_hash", fresh),  # the same primary key
+        ("seq + 1", fresh, "hash"),  # a new row with the stored hash
+        ("seq + 1", "prev_hash", fresh),  # a new row with the stored prev_hash
+    ):
+        with pytest.raises(IntegrityError, match="audit_log is append-only"):
+            async with db.sessions() as session, session.begin():
+                await session.execute(
+                    text(
+                        "INSERT OR REPLACE INTO audit_log "
+                        "(seq, ts, actor_id, actor_role, action, target, prev_hash, hash) "
+                        f"SELECT {seq}, ts, actor_id, actor_role, 'FORGED', target, {prev_hash}, {hash_} "
+                        f"FROM audit_log WHERE seq = {row.seq}"
+                    )
+                )
+    (after,) = await _rows(db)
+    assert after.action == "consent_recorded"
+
+
+async def test_f4_4_audit_page_repo_hides_ip_from_child_view(db: Database, clock: FixedClock) -> None:
+    """Defence in depth: the repository itself never hands the parent's IP to the child's view."""
+    from ogk_server.infra.models import Child, Parent
+
+    pid, cid = uuid.uuid4(), uuid.uuid4()
+    async with db.sessions() as session, session.begin():
+        session.add(Parent(id=pid, email_enc="e", email_hash="h" * 64, pw_hash="x", account_name_enc="n"))
+        await session.flush()
+        session.add(Child(id=cid, parent_id=pid, display_name_enc="c", birth_year_enc="y"))
+    await _append(db, clock, target=f"child:{cid}")
+    async with db.sessions() as session:
+        repo = SqlAuditRepo(session, clock)
+        page = await repo.page_for_child(Actor.child_view(cid), cid)
+    assert [r.ip for r in page.rows] == [None]
