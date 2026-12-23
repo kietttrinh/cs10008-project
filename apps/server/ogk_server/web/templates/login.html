@@ -26,6 +26,7 @@
     data-err-account-locked="{{ t('auth.error.account_locked', minutes='{minutes}') }}"
     data-err-rate-limited="{{ t('auth.error.rate_limited', seconds='{seconds}') }}"
     data-err-csrf-failed="{{ t('auth.error.csrf_failed') }}"
+    data-err-server-busy="{{ t('auth.error.server_busy') }}"
     data-err-network="{{ t('dash.err.network') }}"
     {% else %}
     hx-post="{{ login_action }}"

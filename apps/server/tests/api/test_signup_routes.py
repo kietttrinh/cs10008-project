@@ -496,3 +496,12 @@ async def test_anonymous_pages_follow_lang_and_accept_language(
 async def test_login_page_follows_accept_language(call: Call) -> None:
     page = await call("GET", "/login", headers={"Accept-Language": "en"}, peer=PARENT_IP)
     assert '<html lang="en">' in page.text
+
+
+async def test_login_page_has_a_server_busy_message(call: Call) -> None:
+    """Review #145: login can answer 503 ``server_busy``; the page showed "Invalid email or password"."""
+    page = await call("GET", "/login?lang=en", peer=PARENT_IP)
+    assert 'data-err-server-busy="The server is busy. Please try again in a few seconds."' in page.text
+    script = (web_routes.STATIC_DIR / "login.js").read_text(encoding="utf-8")
+    assert 'code === "server_busy" || status === 503' in script
+    assert script.index("server_busy") < script.index("return ds.errInvalidCredentials")
