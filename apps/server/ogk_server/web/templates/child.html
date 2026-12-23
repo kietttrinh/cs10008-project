@@ -1,1 +1,38 @@
-{# child.html — Owner: SV-UI. All strings via t('key'); data from web/viewmodels.py. TODO: T-020/T-043/T-072 #}
+{# child.html — Owner: SV-UI · Task: T-043. Parent Today overview page (ChildTodayVM). #}
+{% extends 'base.html' %}
+{% block title %}{{ t('dash.reports.today_title', name=vm.name) }} · {{ t('app.name') }}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>{{ t('dash.reports.today_title', name=vm.name) }}</h1>
+  <div class="tab-bar" role="tablist" aria-label="{{ t('dash.nav.label') }}">
+    <a class="tab-pill" href="/web/demo/today" aria-current="page">{{ t('dash.reports.tab_today') }}</a>
+    <a class="tab-pill" href="/web/demo/report-week">{{ t('dash.reports.tab_week') }}</a>
+  </div>
+</div>
+
+<div class="date-strip-wrap">
+  <nav class="date-strip" aria-label="{{ t('dash.reports.pick_day') }}" data-date-strip>
+    {% for item in day_strip %}
+    <a
+      class="strip-pill"
+      href="{{ item.url }}"
+      data-report-nav
+      data-strip-value="{{ item.value }}"
+      {% if item.selected %}aria-current="true"{% endif %}
+    >
+      <span class="strip-top">{{ item.top_label }}</span>
+      <span class="strip-sub">{{ item.sub_label }}</span>
+    </a>
+    {% endfor %}
+  </nav>
+  <p class="muted retention-note">{{ t('dash.reports.retention_note') }}</p>
+</div>
+
+<div id="report-content">
+  {% include '_today.html' %}
+  {% include '_requests.html' %}
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="/web/static/reports_charts.js" defer></script>
+{% endblock %}

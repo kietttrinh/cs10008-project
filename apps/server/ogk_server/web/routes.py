@@ -13,7 +13,7 @@ from __future__ import annotations
 import hmac
 import secrets
 from dataclasses import asdict
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Literal
 
@@ -35,8 +35,18 @@ from ogk_server.web.i18n import (
     safe_next_url,
     tr_for,
 )
+from ogk_server.web.report_presenter import (
+    build_day_strip,
+    build_week_strip,
+    present_today,
+    present_week,
+    resolve_report_date,
+    resolve_week_start,
+    shift_week_to_start,
+)
 from ogk_server.web.viewmodels import (
     ChildSummaryVM,
+    ChildTodayVM,
     LayoutVM,
     LoginVM,
     ScheduleVM,
@@ -44,6 +54,7 @@ from ogk_server.web.viewmodels import (
     load_child_today,
     load_rules,
     load_schedule,
+    load_week,
 )
 
 WEB_DIR = Path(__file__).resolve().parent
@@ -417,6 +428,111 @@ async def demo_rules_post(
             "lang": loc,
             "csrf_token": token,
             "use_api_rules": False,
+        },
+    )
+    return apply_i18n_headers(resp, loc)
+
+
+@router.get("/demo/today", response_class=HTMLResponse)
+async def demo_today_get(request: Request, day: str | None = None, lang: str | None = None) -> HTMLResponse:
+    loc = request_locale(request, query_lang=lang)
+    tr = tr_for(loc)
+    token, is_new = _csrf_token(request)
+    vm = load_child_today()
+    chosen, _, max_day = resolve_report_date(day, date.today())
+    resp = templates.TemplateResponse(
+        request=request,
+        name="child.html",
+        context={
+            "vm": vm,
+            "display": present_today(vm, tr),
+            "day_strip": build_day_strip(chosen, max_day, tr),
+            "layout": _demo_layout(tr, vm.child_id),
+            "t": tr.t,
+            "fmt": tr,
+            "lang": loc,
+            "csrf_token": token,
+            "next_path": current_next_url(request),
+            "active_nav": "today",
+        },
+    )
+    if is_new:
+        resp.set_cookie(_CSRF_COOKIE, token, httponly=True, samesite="lax")
+    return apply_i18n_headers(resp, loc)
+
+
+@router.get("/demo/report-week", response_class=HTMLResponse)
+async def demo_report_week_get(
+    request: Request,
+    week: str | None = None,
+    lang: str | None = None,
+) -> HTMLResponse:
+    loc = request_locale(request, query_lang=lang)
+    tr = tr_for(loc)
+    token, is_new = _csrf_token(request)
+    today = load_child_today()
+    max_day = date.today()
+    start_sun, _ = resolve_week_start(week, max_day)
+    week_vm = shift_week_to_start(load_week(), start_sun)
+    resp = templates.TemplateResponse(
+        request=request,
+        name="report_week.html",
+        context={
+            "vm": week_vm,
+            "child_name": today.name,
+            "display": present_week(week_vm, tr),
+            "week_strip": build_week_strip(start_sun, max_day, tr),
+            "layout": _demo_layout(tr, today.child_id),
+            "t": tr.t,
+            "fmt": tr,
+            "lang": loc,
+            "csrf_token": token,
+            "next_path": current_next_url(request),
+            "active_nav": "today",
+        },
+    )
+    if is_new:
+        resp.set_cookie(_CSRF_COOKIE, token, httponly=True, samesite="lax")
+    return apply_i18n_headers(resp, loc)
+
+
+@router.post("/demo/requests/{request_id}", response_class=HTMLResponse)
+async def demo_request_decide(
+    request: Request,
+    request_id: str,
+    decision: str = Form(..., max_length=16),
+    csrf_token: str = Form("", max_length=128),
+    lang: str | None = None,
+) -> HTMLResponse:
+    token = _verify_csrf(request, csrf_token)
+    if decision not in ("approve", "reject"):
+        raise HTTPException(status_code=422, detail="invalid_decision")
+    loc = request_locale(request, query_lang=lang)
+    tr = tr_for(loc)
+    base = load_child_today()
+    remaining = [r for r in base.pending_requests if r.id != request_id]
+    updated = ChildTodayVM(
+        child_id=base.child_id,
+        name=base.name,
+        used_sec=base.used_sec,
+        quota_sec=base.quota_sec,
+        top_apps=base.top_apps,
+        top_domains=base.top_domains,
+        blocked_count=base.blocked_count,
+        pending_requests=remaining,
+        devices=base.devices,
+    )
+    toast_key = "dash.reports.req_approved_toast" if decision == "approve" else "dash.reports.req_rejected_toast"
+    resp = templates.TemplateResponse(
+        request=request,
+        name="_requests.html",
+        context={
+            "display": present_today(updated, tr),
+            "partial_toast": ToastVM(level="success", message_key=toast_key),
+            "t": tr.t,
+            "fmt": tr,
+            "lang": loc,
+            "csrf_token": token,
         },
     )
     return apply_i18n_headers(resp, loc)
