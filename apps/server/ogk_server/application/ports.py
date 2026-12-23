@@ -1065,6 +1065,7 @@ class PruneResult:
 
 
 RETENTION_PRUNED = "audit.retention_pruned"  # the chained anchor row the 1-year retention leaves (T-046 D3)
+RETENTION_TARGET = "system:audit"  # the anchor row's target: latest_prune reads it by index
 
 
 class AuditRepo(Protocol):

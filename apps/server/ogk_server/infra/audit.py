@@ -29,6 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ogk_server.application.ports import (
     RETENTION_PRUNED,
+    RETENTION_TARGET,
     Actor,
     AuditPage,
     AuditRow,
@@ -249,8 +250,12 @@ class SqlAuditRepo:
         return PruneResult(len(prefix), last.seq, last.hash)
 
     async def latest_prune(self) -> tuple[int, bytes] | None:
-        """Parsed from the anchor's ``new_value``; an anchor that does not parse counts as none (fail closed)."""
-        stmt = select(AuditLog.new_value).where(AuditLog.action == RETENTION_PRUNED).order_by(AuditLog.seq.desc())
+        """Parsed from the anchor's ``new_value``; an anchor that does not parse counts as none (fail closed).
+
+        Filtered on ``target`` too, so the query walks ``ix_audit_log_target_seq`` (review #150).
+        """
+        anchors = (AuditLog.target == RETENTION_TARGET, AuditLog.action == RETENTION_PRUNED)
+        stmt = select(AuditLog.new_value).where(*anchors).order_by(AuditLog.seq.desc())
         try:
             value = await self._s.scalar(stmt.limit(1))
             if value is None:
@@ -258,7 +263,7 @@ class SqlAuditRepo:
             seq, digest = value["through_seq"], bytes.fromhex(value["through_hash"])
         except (*_UNREADABLE, KeyError):
             return None
-        if not isinstance(seq, int) or len(digest) != len(GENESIS_HASH):
+        if not isinstance(seq, int) or isinstance(seq, bool) or len(digest) != len(GENESIS_HASH):
             return None
         return seq, digest
 

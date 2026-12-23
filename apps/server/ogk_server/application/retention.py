@@ -21,7 +21,7 @@ from datetime import datetime, timedelta
 import structlog
 from ogk_core.domain.clock import Clock
 
-from ogk_server.application.ports import RETENTION_PRUNED, Actor, UnitOfWork
+from ogk_server.application.ports import RETENTION_PRUNED, RETENTION_TARGET, Actor, UnitOfWork
 
 log = structlog.get_logger(__name__)
 
@@ -102,7 +102,7 @@ async def _audit(u: UnitOfWork, now: datetime, n: int) -> int:
     pruned = await u.audit.prune_before(now - AUDIT_KEEP, n)
     if pruned.rows and pruned.last_seq is not None and pruned.last_hash is not None:
         anchor = {"through_seq": pruned.last_seq, "through_hash": pruned.last_hash.hex(), "rows": pruned.rows}
-        await u.audit.append(_system(), None, RETENTION_PRUNED, "system:audit", new=anchor)
+        await u.audit.append(_system(), None, RETENTION_PRUNED, RETENTION_TARGET, new=anchor)
     return pruned.rows
 
 

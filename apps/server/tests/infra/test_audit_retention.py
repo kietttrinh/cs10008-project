@@ -130,6 +130,30 @@ async def test_f4_4_unreadable_anchor_counts_as_none(db: Database, tamper_audit:
     assert (await _verify(db)).reason == "bad_genesis"  # fail closed
 
 
+async def test_f4_4_latest_prune_reads_only_the_system_anchor(db: Database) -> None:
+    """Review #150: the query filters on ``target`` so it uses ``ix_audit_log_target_seq``, not a full scan."""
+    anchor = {"through_seq": 1, "through_hash": GENESIS_HASH.hex()}
+    async with db.sessions() as session, session.begin():
+        await SqlAuditRepo(session, FixedClock(START)).append(
+            Actor.system(), None, RETENTION_PRUNED, "child:x", new=anchor
+        )
+    async with db.sessions() as session:
+        assert await SqlAuditRepo(session, FixedClock(START)).latest_prune() is None
+
+
+async def test_f4_4_boolean_through_seq_counts_as_none(db: Database, tamper_audit: TamperAudit) -> None:
+    """Review #150: ``True`` is an ``int`` in Python; an anchor that says ``true`` is unreadable."""
+    await _append(db, OLD, count=2)
+    await _append(db, START)
+    await _prune(db)
+    async with db.sessions() as session:
+        value = (await session.scalars(select(AuditLog.new_value).where(AuditLog.action == RETENTION_PRUNED))).one()
+    stmt = update(AuditLog).where(AuditLog.action == RETENTION_PRUNED).values(new_value={**value, "through_seq": True})
+    await tamper_audit(db, stmt)
+    async with db.sessions() as session:
+        assert await SqlAuditRepo(session, FixedClock(START)).latest_prune() is None
+
+
 async def test_f4_4_trigger_refuses_recent_delete(db: Database) -> None:
     """The ``create_all`` path carries the relaxed trigger too: a row of today never goes, UPDATE never."""
     await _append(db, START)
