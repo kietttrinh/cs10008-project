@@ -47,7 +47,7 @@
 | T-043 | F3.2 | 5 | UI | Dashboard: biểu đồ Chart.js, top 10, số lần chặn, danh sách yêu cầu | T-041 |
 | T-044 | F4.2 | 5 | Server | WS hub, `POST /devices/{id}/commands`, ký lệnh, nudge `refresh_policy` | T-012 |
 | T-045 | F4.2 | 5 | Client | `CommandChannel` WS: verify lệnh (chữ ký, device_id, not_after, cmd_id), ack | T-044 |
-| T-046 | F3.4 | 5 | Server | Retention 90 ngày + `DELETE /children/{id}/data` + lệnh `purge` (Client xử lý purge trong T-045); lệnh CLI `ogk_admin delete-account --email` xóa hai bước: gỡ mọi hồ sơ trẻ khỏi các máy (máy dọn dữ liệu theo T-084 D10.2, không bao giờ khi gặp `401`), rồi mới xóa tài khoản khi mọi máy đã bị thu hồi (máy xác nhận, hoặc quá 30 ngày); xóa dòng `password_reset` sau 24 giờ (spec T-085 §3.10, §3.13) | T-040 |
+| T-046 | F3.4 | 5 | Server | Retention 90 ngày + `DELETE /children/{id}/data` + lệnh `purge` (Client xử lý purge trong T-045); lệnh CLI `ogk_admin delete-account [--yes]` (email nhập qua stdin, không đặt trên dòng lệnh; spec T-046 D6) xóa hai bước: gỡ mọi hồ sơ trẻ khỏi các máy (máy dọn dữ liệu theo T-084 D10.2, không bao giờ khi gặp `401`), rồi mới xóa tài khoản khi mọi máy đã bị thu hồi (máy xác nhận, hoặc quá 30 ngày); xóa dòng `password_reset` sau 24 giờ (spec T-085 §3.10, §3.13) | T-040 |
 | T-047 | F4.4,NT5 | 5 | Server+UI | Audit hash chain + API (Server); trang audit dashboard + tray "Bố mẹ đã thay đổi gì" (UI); lệnh CLI `ogk_admin verify-audit` (spec T-085 §3.10) | T-006 |
 | T-048 | NT3 | 5 | Server | Use case xin giờ / báo chặn nhầm: tạo, duyệt, từ chối → `override_granted` | T-044 |
 | T-049 | NT3 | 5 | UI | Hộp thoại xin giờ (tray) + nút Duyệt/Từ chối (dashboard) + hiển thị kết quả cho trẻ | T-048, T-015 |
