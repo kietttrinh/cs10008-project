@@ -43,6 +43,7 @@ from ogk_agent.service.gate import EnforcementGate
 from ogk_agent.service.resources import find_public_suffixes
 from ogk_agent.store.outbox import Outbox
 from ogk_agent.store.state_store import StateStore
+from ogk_core.domain.domain_matcher import SuffixTrie
 from ogk_core.domain.events import UsageEvent
 from ogk_core.domain.policy import DomainRule, Policy, Verdict, safe_default_policy
 from ogk_core.domain.registrable import registrable_domain
@@ -179,20 +180,21 @@ class _Datagrams:
 async def test_dns_reply_precedes_the_observer_and_survives_its_failure() -> None:
     transport = _Datagrams()
     request = DNSRecord.question(_SITE)
-    observed: list[tuple[str, str, bool, bool]] = []
+    observed: list[tuple[str, str, bool, bool, object | None]] = []
 
-    def fail(name: str, kind: str, blocked: bool, nt6: bool) -> None:
+    def fail(name: str, kind: str, blocked: bool, nt6: bool, ticket: object | None) -> None:
         assert transport.packets == [request.reply().pack()]
-        observed.append((name, kind, blocked, nt6))
+        observed.append((name, kind, blocked, nt6, ticket))
         raise ValueError(_SITE)
 
     pipeline = Pipeline([], _upstream)
+    pipeline.admit = lambda: 7  # the ticket travels from arrival to the observer unchanged
     pipeline.observer = fail
     with capture_logs() as logs:
         await DnsServer(pipeline)._handle_udp(
             cast(asyncio.DatagramTransport, transport), request.pack(), ("127.0.0.1", 53)
         )
-    assert observed == [(f"{_SITE}.", "A", False, False)]
+    assert observed == [(f"{_SITE}.", "A", False, False, 7)]
     assert logs == [{"event": "dns_usage_observe_failed", "log_level": "warning"}]
 
 
@@ -222,7 +224,7 @@ async def test_tcp_dns_reply_is_drained_before_observer_runs() -> None:
     reply = request.reply().pack()
     writer.write.assert_called_once_with(struct.pack("!H", len(reply)) + reply)
     assert order == ["write", "drain", "observe"]
-    observer.assert_called_once_with(f"{_SITE}.", "A", False, False)
+    observer.assert_called_once_with(f"{_SITE}.", "A", False, False, None)
 
 
 @pytest.mark.parametrize(
@@ -254,9 +256,63 @@ async def test_dns_observer_only_receives_ordinary_questions(
     (reply,) = transport.packets
     assert DNSRecord.parse(reply).header.rcode == rcode
     if ordinary:
-        observer.assert_called_once_with(f"{_SITE}.", "A", False, False)
+        observer.assert_called_once_with(f"{_SITE}.", "A", False, False, None)
     else:
         observer.assert_not_called()
+
+
+async def test_dns_observer_ignores_a_packet_that_is_itself_a_response() -> None:
+    """A packet with the response bit set is not a question, so it never makes site activity (T-103 review)."""
+    request = DNSRecord.question(_SITE)
+    request.header.qr = 1
+    observer = Mock()
+    pipeline = Pipeline([], _upstream)
+    pipeline.observer = observer
+    transport = _Datagrams()
+    await DnsServer(pipeline)._handle_udp(cast(asyncio.DatagramTransport, transport), request.pack(), ("127.0.0.1", 53))
+    observer.assert_not_called()
+
+
+async def test_dns_reply_survives_a_failing_admit_and_passes_no_ticket() -> None:
+    request = DNSRecord.question(_SITE)
+
+    def broken() -> object:
+        raise ValueError(_SITE)
+
+    observer = Mock()
+    pipeline = Pipeline([], _upstream)
+    pipeline.admit = broken
+    pipeline.observer = observer
+    transport = _Datagrams()
+    with capture_logs() as logs:
+        await DnsServer(pipeline)._handle_udp(
+            cast(asyncio.DatagramTransport, transport), request.pack(), ("127.0.0.1", 53)
+        )
+    assert transport.packets == [request.reply().pack()]
+    observer.assert_called_once_with(f"{_SITE}.", "A", False, False, None)  # no ticket: usage will not count it
+    assert logs == [{"event": "dns_usage_admit_failed", "log_level": "warning"}]
+
+
+async def test_dns_response_packet_is_refused_by_the_real_filter_chain(tmp_path: Path) -> None:
+    """A packet whose header says "I am a response" gets FORMERR before policy, cache or upstream (T-103 review)."""
+    rules = SuffixTrie()
+    rules.add("blocked.example", {"verdict": "block", "category": "games", "set_by": "parent"})
+    on_block, observer, upstream = Mock(), Mock(), Mock(side_effect=_upstream)
+    guard = DnsGuard(
+        EventBus(), EngineSetup(tmp_path / "policy.json").ctx, upstream=upstream, rules=rules, on_block=on_block
+    )
+    guard._pipeline.observer = observer
+    request = DNSRecord.question("blocked.example")
+    request.header.qr = 1
+    transport = _Datagrams()
+    await DnsServer(guard._pipeline)._handle_udp(
+        cast(asyncio.DatagramTransport, transport), request.pack(), ("127.0.0.1", 53)
+    )
+    (packet,) = transport.packets
+    assert DNSRecord.parse(packet).header.rcode == RCODE.FORMERR
+    on_block.assert_not_called()
+    upstream.assert_not_called()
+    observer.assert_not_called()
 
 
 async def test_dns_reply_survives_failure_while_preparing_observer_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -280,6 +336,21 @@ async def test_dns_reply_survives_failure_while_preparing_observer_metadata(monk
     assert logs == [{"event": "dns_usage_observe_failed", "log_level": "warning"}]
 
 
+class _HeldUpstream:
+    """An upstream that can keep one reply back, so a test decides what happens while a lookup is in flight."""
+
+    def __init__(self) -> None:
+        self.holding = False
+        self.arrived = asyncio.Event()  # set when a held lookup has reached the upstream
+        self.release = asyncio.Event()
+
+    async def __call__(self, context: Ctx) -> DNSRecord:
+        if self.holding:
+            self.arrived.set()
+            await self.release.wait()
+        return context.req.reply()
+
+
 @dataclass
 class _Wired:
     setup: EngineSetup
@@ -287,6 +358,7 @@ class _Wired:
     server: DnsServer
     recorder: EventRecorder
     purge: Callable[[], None]
+    upstream: _HeldUpstream
 
     def rows(self) -> list[UsageEvent]:
         reader = Outbox(self.setup.ctx.data_dir / "outbox.sqlite3")
@@ -299,6 +371,35 @@ class _Wired:
         request = DNSRecord.question(name, kind)
         transport = cast(asyncio.DatagramTransport, _Datagrams())
         await self.server._handle_udp(transport, request.pack(), ("127.0.0.1", 53))
+
+    async def held_query(self, name: str) -> tuple[asyncio.Task[None], _Datagrams]:
+        """Start a lookup and stop it at the upstream; `finish_held` lets the reply go out."""
+        self.upstream.holding = True
+        self.upstream.arrived.clear()
+        self.upstream.release.clear()
+        transport = _Datagrams()
+        request = DNSRecord.question(name)
+        task = asyncio.create_task(
+            self.server._handle_udp(cast(asyncio.DatagramTransport, transport), request.pack(), ("127.0.0.1", 53))
+        )
+        await self.upstream.arrived.wait()
+        return task, transport
+
+    def receive_datagram(self, name: str) -> _Datagrams:
+        """Deliver one datagram through the listener's receive callback; the handler task has NOT run yet."""
+        transport = _Datagrams()
+        protocol = DnsServer._Udp(self.server)
+        protocol.connection_made(cast(asyncio.DatagramTransport, transport))
+        protocol.datagram_received(DNSRecord.question(name).pack(), ("127.0.0.1", 53))
+        return transport
+
+    async def settle_datagrams(self) -> None:
+        await asyncio.gather(*list(self.server._udp_tasks))
+
+    async def finish_held(self, task: asyncio.Task[None]) -> None:
+        self.upstream.release.set()
+        await task
+        self.upstream.holding = False
 
     async def input(self, idle: int = 0) -> None:
         await self.setup.bus.publish(UserInput(idle))
@@ -320,7 +421,8 @@ async def wired(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterato
     gate = EnforcementGate()
     gate.attach(bus)
     meter = ScreenTimeMeter(bus, ctx, gate=gate, store=StateStore(tmp_path / "state.json"), standalone=False)
-    guard = DnsGuard(bus, ctx, upstream=_upstream, allowlist=("allow.example",))
+    upstream = _HeldUpstream()
+    guard = DnsGuard(bus, ctx, upstream=upstream, allowlist=("allow.example",))
     config = AgentConfig(
         device_id=str(_DEVICE), child_id=str(_CHILD), server_url="http://127.0.0.1:1", allow_insecure_dev=True
     )
@@ -346,7 +448,7 @@ async def wired(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterato
             await module.start()
             cleanup.push_async_callback(module.stop)
         await bus.publish(TrayConnected(1))
-        yield _Wired(setup, usage, DnsServer(guard._pipeline), recorder, captured[0])
+        yield _Wired(setup, usage, DnsServer(guard._pipeline), recorder, captured[0], upstream)
 
 
 def _capture_purge(monkeypatch: pytest.MonkeyPatch) -> list[Callable[[], None]]:
@@ -398,6 +500,158 @@ async def test_domain_query_gates(wired: _Wired) -> None:
     await wired.setup.bus.publish(TrayLost())
     await wired.input()
     await wired.query("tray-lost.example")
+    wired.setup.clock.advance(60)
+    await wired.usage.stop()
+    assert [(row.subject, row.duration_sec) for row in wired.rows()] == [(_SITE, 60)]
+
+
+async def test_f3_1_domain_query_lookup_received_while_locked_is_not_counted(wired: _Wired) -> None:
+    """A lookup that arrived on a locked screen stays unreported even if its slow answer returns after an unlock."""
+    wired.setup.ctx.trusted_time.sync(_START)
+    await wired.activate()
+    await wired.input()
+    await wired.setup.bus.publish(SessionChanged("lock", 1))
+    task, transport = await wired.held_query(_SITE)
+    await wired.setup.bus.publish(SessionChanged("unlock", 1))
+    await wired.input()  # the gate is open again by the time the reply goes out
+    await wired.finish_held(task)
+    wired.setup.clock.advance(60)
+    await wired.usage.stop()
+    assert wired.rows() == []
+    assert len(transport.packets) == 1  # the child still gets the answer
+
+
+async def test_f3_1_domain_query_lookup_locked_before_the_reply_is_not_counted(wired: _Wired) -> None:
+    """A lock that happens while the reply is in flight also stops the count."""
+    wired.setup.ctx.trusted_time.sync(_START)
+    await wired.activate()
+    await wired.input()
+    task, transport = await wired.held_query(_SITE)
+    await wired.setup.bus.publish(SessionChanged("lock", 1))
+    await wired.finish_held(task)
+    wired.setup.clock.advance(60)
+    await wired.usage.stop()
+    assert wired.rows() == []
+    assert len(transport.packets) == 1
+
+
+async def test_f3_1_domain_query_reply_after_purge_is_not_counted(wired: _Wired) -> None:
+    """A reply that was in flight during a purge must not bring the purged site back."""
+    wired.setup.ctx.trusted_time.sync(_START)
+    await wired.activate()
+    await wired.input()
+    task, transport = await wired.held_query(_SITE)
+    wired.purge()
+    await wired.finish_held(task)
+    wired.setup.clock.advance(60)
+    await wired.usage.stop()
+    assert wired.rows() == []
+    assert len(transport.packets) == 1
+
+
+async def test_f3_1_domain_query_datagram_received_while_locked_is_not_counted(wired: _Wired) -> None:
+    """The ticket is taken in the listener callback, so opening the gate before the task runs does not help."""
+    wired.setup.ctx.trusted_time.sync(_START)
+    await wired.activate()
+    transport = wired.receive_datagram(_SITE)  # no input yet: the gate is closed
+    await wired.input()  # opens before the handler task has had a turn
+    await wired.settle_datagrams()
+    wired.setup.clock.advance(60)
+    await wired.usage.stop()
+    assert wired.rows() == []
+    assert len(transport.packets) == 1
+
+
+async def test_f3_1_domain_query_datagram_received_open_counts_despite_a_lock_before_the_task(wired: _Wired) -> None:
+    wired.setup.ctx.trusted_time.sync(_START)
+    await wired.activate()
+    await wired.input()
+    wired.upstream.holding = True
+    transport = wired.receive_datagram(_SITE)  # received with the gate open
+    await wired.setup.bus.publish(SessionChanged("lock", 1))
+    await wired.upstream.arrived.wait()  # the handler task starts while the screen is locked
+    await wired.setup.bus.publish(SessionChanged("unlock", 1))
+    await wired.input()  # open again when the reply goes out
+    wired.upstream.release.set()
+    await wired.settle_datagrams()
+    wired.setup.clock.advance(60)
+    await wired.usage.stop()
+    assert [(row.subject, row.duration_sec) for row in wired.rows()] == [(_SITE, 60)]
+    assert len(transport.packets) == 1
+
+
+async def test_f3_1_domain_query_datagram_received_before_a_purge_is_not_counted(wired: _Wired) -> None:
+    wired.setup.ctx.trusted_time.sync(_START)
+    await wired.activate()
+    await wired.input()
+    transport = wired.receive_datagram(_SITE)
+    wired.purge()  # between receipt and the start of the handler task
+    await wired.settle_datagrams()
+    wired.setup.clock.advance(60)
+    await wired.usage.stop()
+    assert wired.rows() == []
+    assert len(transport.packets) == 1
+
+
+async def test_f3_1_domain_query_lookup_received_before_the_first_server_sync_is_not_counted(wired: _Wired) -> None:
+    await wired.activate()
+    await wired.input()
+    task, transport = await wired.held_query(_SITE)  # no server time yet
+    wired.setup.ctx.trusted_time.sync(_START)  # the clock meets the server while the lookup is in flight
+    await wired.finish_held(task)
+    wired.setup.clock.advance(60)
+    await wired.usage.stop()
+    assert wired.rows() == []
+    assert len(transport.packets) == 1
+
+
+@pytest.mark.parametrize(("purges", "ticket"), [(0, False), (1, True)])
+async def test_f3_1_domain_query_bool_ticket_never_matches_the_epoch(wired: _Wired, purges: int, ticket: bool) -> None:
+    """`False == 0` and `True == 1` in Python, so a bool must not pass for a purge epoch."""
+    wired.setup.ctx.trusted_time.sync(_START)
+    await wired.activate()
+    await wired.input()
+    for _ in range(purges):
+        wired.purge()
+    wired.usage.observe(_SITE, "A", False, False, ticket)
+    wired.setup.clock.advance(60)
+    await wired.usage.stop()
+    assert wired.rows() == []
+
+
+async def test_f3_1_domain_query_failing_admit_is_never_counted(wired: _Wired) -> None:
+    """With the production wiring, a broken admit callback means the lookup is answered but not counted."""
+    wired.setup.ctx.trusted_time.sync(_START)
+    await wired.activate()
+    await wired.input()
+
+    def broken() -> object:
+        raise ValueError(_SITE)
+
+    wired.server.p.admit = broken
+    await wired.query(_SITE)
+    wired.setup.clock.advance(60)
+    await wired.usage.stop()
+    assert wired.rows() == []
+
+
+async def test_f3_1_domain_query_lookup_after_purge_counts(wired: _Wired) -> None:
+    wired.setup.ctx.trusted_time.sync(_START)
+    await wired.activate()
+    await wired.input()
+    wired.purge()
+    await wired.query(_SITE)
+    wired.setup.clock.advance(60)
+    await wired.usage.stop()
+    assert [(row.subject, row.duration_sec) for row in wired.rows()] == [(_SITE, 60)]
+
+
+async def test_f3_1_domain_query_lookup_received_and_answered_unlocked_counts(wired: _Wired) -> None:
+    wired.setup.ctx.trusted_time.sync(_START)
+    await wired.activate()
+    await wired.input()
+    task, _ = await wired.held_query(_SITE)
+    await wired.finish_held(task)
     wired.setup.clock.advance(60)
     await wired.usage.stop()
     assert [(row.subject, row.duration_sec) for row in wired.rows()] == [(_SITE, 60)]

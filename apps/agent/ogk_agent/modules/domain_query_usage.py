@@ -45,6 +45,7 @@ class DomainQueryUsage(Module):
         self._suspended = False
         self._loaded = False
         self._reported_drops = 0
+        self._purge_epoch = 0  # grows on every local purge, so a lookup that began before one can be recognised
         bus.subscribe(PolicyActivated, self._on_policy)
         bus.subscribe(PowerEvent, self._on_power)
 
@@ -63,15 +64,32 @@ class DomainQueryUsage(Module):
             await asyncio.gather(task, return_exceptions=True)
         self._flush()
 
-    def observe(self, qname: str, qtype: str, blocked: bool, nt6: bool) -> None:
-        """Reduce an eligible query to its site before putting anything in the tally."""
+    def admit(self) -> int | None:
+        """Called when a lookup ARRIVES: a ticket (the purge epoch) if it may be counted, else `None`.
+
+        Why a ticket: the reply can leave much later than the query arrived. `observe` needs to know the state at
+        arrival (locked screen, purge) and not only the state at the moment the reply is sent.
+        """
+        if self._task is None or self._suspended or self._context is None or self._suffixes is None:
+            return None
+        if not self.ctx.trusted_time.has_server_time():
+            return None  # `observe` would also refuse until the clock has met the server; match it at arrival
+        return self._purge_epoch if self._gate.open() else None
+
+    def observe(self, qname: str, qtype: str, blocked: bool, nt6: bool, ticket: object | None = None) -> None:
+        """Reduce an eligible query to its site before putting anything in the tally.
+
+        The query counts only if it was admitted on arrival, no purge happened since, and the reporting gate is
+        still open now (a lock while the reply was in flight also stops it).
+        """
         context, suffixes = self._context, self._suffixes
         now = self._trusted_now()
         if now is None or blocked or nt6 or qtype not in {"A", "AAAA", "CNAME"}:
             return
         if self._task is None or self._suspended or context is None or suffixes is None:
             return
-        if not self._gate.open():
+        # `type(...) is int`: a bool equals 0 or 1 in Python and must never pass for an epoch.
+        if type(ticket) is not int or ticket != self._purge_epoch or not self._gate.open():
             return
         if qname.lower().removesuffix(".").endswith((".arpa", ".local")):
             return
@@ -83,6 +101,10 @@ class DomainQueryUsage(Module):
 
     def discard(self) -> None:
         """Delete in-flight and closed-but-unwritten rows during a local purge."""
+        self._purge_epoch += 1  # lookups still waiting for their reply must not bring the purged data back
+        self._drop_unwritten()
+
+    def _drop_unwritten(self) -> None:
         self._tally.discard()
         self._pending.clear()
 
@@ -118,8 +140,9 @@ class DomainQueryUsage(Module):
             return None
         now = trusted.now()
         if self._last_trusted is not None and now < self._last_trusted:
-            # Even rows that already closed can have future timestamps after a correction.
-            self.discard()
+            # Even rows that already closed can have future timestamps after a correction. This is not a purge:
+            # a lookup that arrived before the correction was made with a correct clock reading and may still count.
+            self._drop_unwritten()
         self._last_trusted = now
         return now
 

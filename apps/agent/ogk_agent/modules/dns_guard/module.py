@@ -34,6 +34,7 @@ from ogk_agent.modules.dns_guard.pipeline import (
     Next,
     Pipeline,
     PolicyFilter,
+    QueryAdmit,
     QueryObserver,
     SafeSearchFilter,
     ValidateFilter,
@@ -318,9 +319,13 @@ class DnsGuard(Module):
             self._policy.rules = rules
         self._cache.clear()  # also invalidates queries that are still waiting for the upstream
 
-    def set_query_observer(self, observer: QueryObserver) -> None:
-        """Connect reporting to both forwarding modes without adding a DNS filter."""
+    def set_query_observer(self, observer: QueryObserver, admit: QueryAdmit | None = None) -> None:
+        """Connect reporting to both forwarding modes without adding a DNS filter.
+
+        `admit` is called when a query arrives and its answer is handed back to `observer` after the reply is sent.
+        """
         self._pipeline.observer = observer
+        self._pipeline.admit = admit
 
     def flush_cache(self) -> None:
         """Forget every cached answer and invalidate queries still waiting for the upstream.

@@ -184,7 +184,7 @@ def _wire_domain_usage(guard: DnsGuard, recorder: EventRecorder, sessions: Sessi
     bus, ctx = recorder.bus, recorder.ctx
     gate = ReportingGate(bus, ctx.clock.monotonic, session_info=sessions)
     usage = DomainQueryUsage(bus, ctx, gate, recorder.record_domain_usage)
-    guard.set_query_observer(usage.observe)
+    guard.set_query_observer(usage.observe, usage.admit)
     return usage
 
 
