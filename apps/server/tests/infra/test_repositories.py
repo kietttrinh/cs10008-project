@@ -434,11 +434,16 @@ async def test_f3_4_lock_child_for_history(db: Database, seed: Seed) -> None:
             await repo.lock(family.child_id, Actor.child_view(family.child_id))
 
 
-def test_f3_4_child_lock_is_for_update_on_postgresql() -> None:
+def test_f3_4_child_lock_is_no_key_update_on_postgresql() -> None:
+    """Review #150: ``FOR NO KEY UPDATE`` still serialises a clear with a rollup, but not with the FK check.
+
+    An upload holds its device row, then inserts ``usage_event``, whose FK takes ``FOR KEY SHARE`` on the
+    child. ``FOR UPDATE`` would conflict with that while the clear, holding the child, waits for the device.
+    """
     from ogk_server.infra.repositories import _lock_child_stmt
     from sqlalchemy.dialects import postgresql
 
-    assert "FOR UPDATE" in str(_lock_child_stmt(uuid.uuid4()).compile(dialect=postgresql.dialect()))
+    assert "FOR NO KEY UPDATE" in str(_lock_child_stmt(uuid.uuid4()).compile(dialect=postgresql.dialect()))
 
 
 async def test_f3_4_family_reads_take_an_actor(db: Database, seed: Seed) -> None:

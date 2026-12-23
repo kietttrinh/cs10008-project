@@ -265,8 +265,12 @@ def _idle_stmt(cutoff: datetime) -> Select[tuple[uuid.UUID]]:
 
 
 def _lock_child_stmt(child_id: uuid.UUID) -> Select[tuple[uuid.UUID]]:
-    """``SELECT … FOR UPDATE`` on PostgreSQL; SQLite drops the clause (its write transaction is exclusive)."""
-    return select(Child.id).where(Child.id == child_id).with_for_update()
+    """``SELECT … FOR NO KEY UPDATE`` on PostgreSQL; SQLite drops the clause (its write transaction is exclusive).
+
+    Not ``FOR UPDATE``: that also blocks the ``FOR KEY SHARE`` of an FK check, so an upload holding its device
+    row and inserting ``usage_event`` would deadlock with a clear holding the child (review #150).
+    """
+    return select(Child.id).where(Child.id == child_id).with_for_update(key_share=True)
 
 
 def _lock_device_stmt(device_id: uuid.UUID) -> Select[tuple[uuid.UUID]]:
