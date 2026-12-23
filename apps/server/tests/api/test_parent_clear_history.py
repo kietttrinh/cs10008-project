@@ -138,3 +138,56 @@ async def test_f3_4_clear_push_failure_still_202(
     response = await _clear(call, login, family.child_id)
     assert (response.status_code, response.json()) == (202, {"devices": 1})
     assert await _count(db, HistoryPurge) == 1  # the heartbeat delivers it
+
+
+def _event(family: Family, clock: FixedClock) -> dict[str, Any]:
+    return {
+        "eid": str(uuid.uuid4()),
+        "ts": clock.wall().isoformat(),
+        "device_id": str(family.device_id),
+        "child_id": str(family.child_id),
+        "type": "app_start",
+        "subject": "notepad.exe",
+        "duration_sec": 0,
+        "policy_id": str(uuid.uuid4()),
+    }
+
+
+def _heartbeat(family: Family) -> dict[str, Any]:
+    return {
+        "device_id": str(family.device_id),
+        "agent_version": "0.3.1",
+        "policy_version": 0,
+        "state": "ACTIVE",
+        "used_today_sec": 0,
+        "budget_used": {},
+        "outbox_len": 0,
+        "mono_uptime_sec": 60,
+        "wall_clock_skew_sec": 0,
+        "flags": [],
+    }
+
+
+async def test_f3_4_clear_heartbeat_ack_reopens_uploads_end_to_end(
+    app: FastAPI, call: Call, family: Family, login: ParentLogin, clock: FixedClock, db: Database,
+    pusher: RecordingPusher,
+) -> None:  # fmt: skip
+    """Clear → uploads refused → the heartbeat carries the purge → ack ``done`` → uploads accepted again."""
+    assert (await _clear(call, login, family.child_id)).status_code == 202
+    bearer = {"Authorization": f"Bearer {app.state.tokens.issue_access(family.device_id)}"}
+    old = _event(family, clock)  # still in the PC's outbox
+    refused = await call("POST", "/api/v1/events:batch", json={"events": [old]}, headers=bearer)
+    assert (refused.status_code, refused.json()["rejected"]) == (200, [old["eid"]])
+    beat = await call("POST", "/api/v1/heartbeat", json=_heartbeat(family), headers=bearer)
+    (command,) = beat.json()["pending_commands"]
+    assert command == pusher.sent[0][1].model_dump(mode="json")  # the same bytes as the push
+    ack = {"result": "done", "code": ""}
+    acked = await call("POST", f"/api/v1/commands/{command['body']['cmd_id']}/ack", json=ack, headers=bearer)
+    assert acked.status_code == 204
+    assert await _count(db, HistoryPurge) == 0
+    new = _event(family, clock)
+    accepted = await call("POST", "/api/v1/events:batch", json={"events": [new]}, headers=bearer)
+    assert accepted.json()["accepted"] == [new["eid"]]
+    assert (await call("POST", "/api/v1/heartbeat", json=_heartbeat(family), headers=bearer)).json()[
+        "pending_commands"
+    ] == []

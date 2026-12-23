@@ -7,8 +7,11 @@ parent-change log that their history was deleted, NT5). The route pushes the ret
 the WebSocket after the commit; the heartbeat delivers them otherwise (``PurgeDelivery``).
 
 Until a PC acks its purge ``done``, uploads from that PC for that child are refused (``IngestEvents``),
-so the PC's old outbox cannot recreate the deleted data. The profile, policies, bindings, commands,
-pairing codes and every audit row stay: clearing history is not deleting the child (02 §5, T-084 D5).
+so the PC's old outbox cannot recreate the deleted data. Both lock the PC's device row first
+(``lock_active``, a no-op on SQLite, whose write transactions are serial): on PostgreSQL an upload
+either commits before the delete (and is deleted) or reads the purge row after it (and is refused).
+The profile, policies, bindings, commands, pairing codes and every audit row stay: clearing history
+is not deleting the child (02 §5, T-084 D5).
 
 Owner: SV-Server · Task: T-046
 """
@@ -65,12 +68,14 @@ class ClearChildHistory:
     async def __call__(self, actor: Actor, child_id: uuid.UUID, ip: str | None) -> ClearResult:
         """``NotFound`` (404) for a child that is not the parent's; nothing is deleted then."""
         async with self._uow as uow:
+            await uow.children.get_owned(child_id, actor)
+            devices = await uow.profiles.devices_of(child_id)
+            for device_id in devices:  # before the delete: an upload holding the lock commits first (PostgreSQL)
+                await uow.devices.lock_active(device_id)
             if not await uow.history.clear(child_id, actor):
                 raise NotFound
             now = self._clock.wall()
-            envelopes = []
-            for device_id in await uow.profiles.devices_of(child_id):
-                envelopes.append((device_id, await open_purge(uow, self._signer, device_id, child_id, now)))
+            envelopes = [(d, await open_purge(uow, self._signer, d, child_id, now)) for d in devices]
             new = {"devices": len(envelopes)}
             await uow.audit.append(actor, ip, HISTORY_DELETED, f"child:{child_id}", new=new)
             await uow.commit()
