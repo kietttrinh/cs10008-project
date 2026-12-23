@@ -12,7 +12,8 @@ is delivered (T-094 decisions D2, D3 and net review I1, shared by both kinds):
 - **I1:** a command that expires unanswered although a heartbeat delivered it counts as a refusal; one
   the PC never had is re-minted. ``purge`` opts out (``unanswered_waits=False``, T-046 net review I2):
   its row also gates the child's uploads, so a lost ``done`` must not hold the gate for an hour; it
-  is re-minted at once (a PC that refuses silently costs about 12 frames an hour).
+  is re-minted at once. The price: an agent that drops it without answering gets one on every heartbeat
+  (about 0.56 MB a day with the WebSocket up, 3.3 MB with it down; 03 §4.5).
 
 Owner: SV-Server · Task: T-094, T-046
 """
