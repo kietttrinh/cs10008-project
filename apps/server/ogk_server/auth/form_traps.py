@@ -33,7 +33,7 @@ class MailFormTraps:
         self._too_fast = 0
         self._last_warning: float | None = None
 
-    def tripped(self, *, honeypot: str, age: int) -> bool:
+    def tripped(self, *, honeypot: str, age: float) -> bool:
         if honeypot:
             self._honeypot += 1
         elif age < MIN_FORM_AGE_SEC:

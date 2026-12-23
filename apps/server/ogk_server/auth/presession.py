@@ -3,9 +3,10 @@
 Before login there is no session, hence no ``csrf_secret``. A page that holds an anonymous form
 (the login page here; T-085 adds four) sets the cookie ``__Host-ogk_pre`` = a random nonce and
 embeds ``token = b64url(issued) "." b64url(HMAC-SHA256(csrf_key, purpose|nonce|issued))``, where
-``issued`` is the server's **monotonic** time in whole seconds. The ``POST`` recomputes the HMAC
-from the cookie and its own purpose. A token of another form, older than one hour, or from the
-future is refused. ``csrf_key`` lives only in RAM: a restart expires the open pages (reload).
+``issued`` is the server's **monotonic** time in milliseconds (whole seconds let T-085's 2-second
+time trap open after about 1.1 s, review #145). The ``POST`` recomputes the HMAC from the cookie and
+its own purpose. A token of another form, older than one hour, or from the future is refused.
+``csrf_key`` lives only in RAM: a restart expires the open pages (reload).
 
 Owner: SV-Server · Task: T-050 (login), T-085 (the four signup and reset forms)
 """
@@ -45,6 +46,10 @@ def _unb64(text: str, length: int) -> bytes | None:
     return raw if len(raw) == length and _b64(raw) == text else None  # one spelling per value
 
 
+def _now_ms(clock: Clock) -> int:
+    return int(clock.monotonic() * 1000)
+
+
 class PreSessionCsrf:
     """Issues and checks pre-session tokens for a fixed set of form purposes."""
 
@@ -60,11 +65,11 @@ class PreSessionCsrf:
         """``(cookie_value, token)`` for a page holding the form of ``purpose``."""
         self._known(purpose)
         nonce = secrets.token_bytes(_NONCE_LEN)
-        issued = int(self._clock.monotonic()).to_bytes(_ISSUED_LEN, "big")
+        issued = _now_ms(self._clock).to_bytes(_ISSUED_LEN, "big")
         return _b64(nonce), f"{_b64(issued)}.{_b64(self._mac(purpose, nonce, issued))}"
 
-    def verify(self, purpose: str, cookie: str | None, token: str | None) -> int | None:
-        """Age of the token in seconds if it is valid for this form and cookie; None otherwise."""
+    def verify(self, purpose: str, cookie: str | None, token: str | None) -> float | None:
+        """Age of the token in seconds (millisecond steps) if it is valid for this form and cookie; else None."""
         self._known(purpose)
         if cookie is None or token is None or token.count(".") != 1:
             return None
@@ -74,8 +79,8 @@ class PreSessionCsrf:
             return None
         if not hmac.compare_digest(mac, self._mac(purpose, nonce, issued)):
             return None
-        age = int(self._clock.monotonic()) - int.from_bytes(issued, "big")
-        return age if 0 <= age <= PRE_TTL_SEC else None
+        age_ms = _now_ms(self._clock) - int.from_bytes(issued, "big")
+        return age_ms / 1000 if 0 <= age_ms <= PRE_TTL_SEC * 1000 else None
 
     @staticmethod
     def cookie(value: str) -> str:

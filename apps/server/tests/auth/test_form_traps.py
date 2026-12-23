@@ -63,3 +63,10 @@ def test_f5_mail_form_traps_quiet_when_nothing_is_trapped(clock: FixedClock) -> 
     with capture_logs() as events:
         traps.tripped(honeypot="", age=10)
     assert events == []
+
+
+def test_time_trap_counts_milliseconds(clock: FixedClock) -> None:
+    """T-085 review #145: 1.999 s is still too fast."""
+    traps = MailFormTraps(clock)
+    assert traps.tripped(honeypot="", age=1.999) is True
+    assert traps.tripped(honeypot="", age=2.0) is False
