@@ -90,3 +90,12 @@ def test_f5_forwarded_for_from_untrusted_peer_warns_once_without_the_address(
     assert logs[0]["log_level"] == "warning"
     assert "203.0.113" not in repr(logs)
     assert "198.51.100" not in repr(logs)
+
+
+def test_no_warning_when_uvicorn_already_resolved_the_peer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """T-085 review #145: with ``--proxy-headers`` the peer is the client, which is also the header's last hop."""
+    monkeypatch.setattr(client_ip, "_warned_untrusted", False)
+    with capture_logs() as logs:
+        assert real_client_ip("203.0.113.7", "203.0.113.7", CADDY) == "203.0.113.7"
+        assert real_client_ip("203.0.113.7", "10.9.9.9, 203.0.113.7", CADDY) == "203.0.113.7"
+    assert logs == []

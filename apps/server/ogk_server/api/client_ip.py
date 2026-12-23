@@ -11,7 +11,9 @@ The audit log keeps the exact address.
 
 A request whose ``X-Forwarded-For`` comes from a peer that is not trusted logs one WARNING
 ``forwarded_for_untrusted_peer`` per process (no address): behind a proxy missing from
-``OGK_TRUSTED_PROXIES`` every client shares the proxy's bucket (spec T-085 §3.8).
+``OGK_TRUSTED_PROXIES`` every client shares the proxy's bucket (spec T-085 §3.8). Not when the peer
+is itself one of the header's hops: Uvicorn's ``--proxy-headers`` has then already put the client's
+address in the peer, which is the correct deployment (review #145).
 
 Owner: SV-Server · Task: T-011, T-050, T-085
 """
@@ -54,7 +56,8 @@ def real_client_ip(peer: str | None, x_forwarded_for: str | None, trusted_proxie
     if not x_forwarded_for:
         return str(peer_ip)
     if peer_ip not in trusted_proxies:
-        _warn_untrusted_once()
+        if peer_ip not in {_parse(hop) for hop in x_forwarded_for.split(",")}:
+            _warn_untrusted_once()  # a proxy that OGK_TRUSTED_PROXIES does not list
         return str(peer_ip)
     for hop in reversed(x_forwarded_for.split(",")):
         address = _parse(hop)
