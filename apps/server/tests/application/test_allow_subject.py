@@ -9,6 +9,8 @@ import uuid
 from typing import Any
 
 import pytest
+from ogk_core.domain.policy import ProcessInfo, Verdict
+from ogk_core.domain.policy_parser import parse_policy_body
 from ogk_core.protocol.messages import PolicyBody
 from ogk_server.application import rule_changes
 from ogk_server.application.catalog import Catalog, CatalogEntry, Nt6List
@@ -58,6 +60,31 @@ def test_nt3_allow_app_changes_the_name_rule_never_a_hash_rule() -> None:
     other = {"sha256": None, "name": "chat.exe", "category": "social", "verdict": "block"}
     out = _valid(AllowSubject("game.exe", PRESETS).apply(_base(apps=[by_hash, by_name, other])))
     assert out["apps"] == [by_hash, {**by_name, "verdict": "allow"}, other]
+
+
+@pytest.mark.parametrize("agent_hash", [None, SHA])
+def test_nt3_allow_app_stays_behind_a_hash_block_of_the_same_name(agent_hash: str | None) -> None:
+    """Review #142 round 2: the by-name allow goes after every by-hash rule of that name.
+
+    Without a hash yet (file over the size limit, hash timeout) the PC takes the first name match, so a
+    by-name allow in front of a by-hash block would let the file run. Behind it, the hash block keeps
+    winning with or without the hash, as doc 04 says.
+    """
+    by_name = {"sha256": None, "name": "game.exe", "category": "games", "verdict": "block"}
+    by_hash = {"sha256": SHA, "name": "Game.exe", "category": "games", "verdict": "block"}
+    other = {"sha256": None, "name": "chat.exe", "category": "social", "verdict": "block"}
+    out = _valid(AllowSubject("game.exe", PRESETS).apply(_base(apps=[by_name, by_hash, other])))
+    assert out["apps"] == [by_hash, {**by_name, "verdict": "allow"}, other]
+    decision = parse_policy_body(out).evaluate_app(ProcessInfo("GAME.EXE", agent_hash))
+    assert decision.verdict is Verdict.BLOCK
+
+
+def test_nt3_allow_app_with_no_hash_rule_keeps_its_place() -> None:
+    by_name = {"sha256": None, "name": "game.exe", "category": "games", "verdict": "block"}
+    other_hash = {"sha256": SHA, "name": "chat.exe", "category": "social", "verdict": "block"}
+    out = AllowSubject("game.exe", PRESETS).apply(_base(apps=[by_name, other_hash]))
+    assert out["apps"] == [{**by_name, "verdict": "allow"}, other_hash]
+    assert parse_policy_body(out).evaluate_app(ProcessInfo("game.exe", None)).verdict is Verdict.ALLOW
 
 
 def test_nt3_allow_app_next_to_a_hash_block_adds_a_name_rule() -> None:

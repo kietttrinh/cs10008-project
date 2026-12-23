@@ -212,8 +212,10 @@ class AllowSubject:
     A host: the rule of that suffix becomes ``allow``, keeping its category (else the catalog's, else
     ``uncategorized``). An ``.exe``: the by-name rule of that file name becomes ``allow`` (added if there is
     none). A by-hash rule is never touched: it is the parent's choice for one exact file and keeps winning
-    on the PC (review #142, option B). A by-name allow also lets a renamed file through; doc 04 records
-    that risk. Allowing never touches the NT6 list. The usual own-rule caps apply.
+    on the PC (review #142, option B), so the by-name allow goes after every by-hash rule of that name:
+    without a hash yet the PC takes the first name match (review #142 round 2). A by-name allow also lets
+    a renamed file through; doc 04 records that risk. Allowing never touches the NT6 list. The usual
+    own-rule caps apply.
     """
 
     subject: str
@@ -235,8 +237,28 @@ class AllowSubject:
         )
         label = self.subject if by_name is None else by_name["name"]
         category = self._catalog_category("app", name) if by_name is None else by_name["category"]
-        return SetAppRule(None, label, category, "allow", self.source.app_keys).apply(body)
+        out = SetAppRule(None, label, category, "allow", self.source.app_keys).apply(body)
+        out["apps"] = _name_rule_after_hash_rules(out["apps"], name)
+        return out
 
     def _catalog_category(self, kind: str, key: str) -> str:
         entries = self.source.catalog.domains if kind == "domain" else self.source.catalog.apps
         return next((entry.category for entry in entries if entry.key == key), "uncategorized")
+
+
+def _name_rule_after_hash_rules(apps: list[JsonObject], name: str) -> list[JsonObject]:
+    """Move the by-name rule of ``name`` behind the last by-hash rule of that name, if it stands before it.
+
+    The agent keeps the first name match while it waits for a hash (``Policy.evaluate_app``), and a by-hash
+    block also matches by name then; behind it, the allow cannot win over the parent's by-hash choice.
+    """
+
+    def same_name(rule: JsonObject) -> bool:
+        return str(rule["name"]).casefold() == name
+
+    at = next(i for i, rule in enumerate(apps) if not rule.get("sha256") and same_name(rule))
+    last_hash = max((i for i, rule in enumerate(apps) if rule.get("sha256") and same_name(rule)), default=-1)
+    if last_hash < at:
+        return apps
+    rest = apps[:at] + apps[at + 1 :]
+    return [*rest[:last_hash], apps[at], *rest[last_hash:]]  # the hash rule now sits at last_hash - 1
