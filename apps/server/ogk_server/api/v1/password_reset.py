@@ -62,6 +62,7 @@ def _request_reset(request: Request) -> RequestPasswordReset:
         SqlUnitOfWork(s.db.sessions, s.clock),
         SqlUnitOfWork(s.db.read_sessions, s.clock, read_only=True),
         s.email_hasher,
+        s.field_cipher,
         s.mail_outbox,
         s.mail_texts,
         s.reset_quota,

@@ -5,8 +5,9 @@ handler only queued it and already answered 202. It looks everything up **read-o
 account with this email that login accepts, a live link, 20 links for this account in 24 hours, the
 server-wide quota), so an unknown email never takes the SQLite write lock. Then one write
 transaction repeats the checks and stores ``SHA-256(token)``; only then is the mail handed over, to
-the normalised address that was typed (same HMAC as the stored one, so ``email_enc`` is not
-decrypted), in the parent's locale, through the outbox (no SMTP wait in the job, sec-review L1).
+the account's stored address (``email_enc`` decrypted, never the typed spelling: the address mailed
+is the address of the account found, review #145 round 2), in the parent's locale, through the
+outbox (no SMTP wait in the job, sec-review L1).
 A live link is never replaced: anyone may know the email.
 
 ``ConfirmPasswordReset`` (``POST /auth/password-reset/confirm``): token shape → read-only lookup of
@@ -28,7 +29,6 @@ from datetime import datetime, timedelta
 from ogk_core.domain.clock import Clock
 
 from ogk_server.application.email_links import build_link, new_token, token_hash, well_formed_token
-from ogk_server.application.emails import normalise_email
 from ogk_server.application.mail_jobs import MailOutbox, MailQuota, report_exhausted
 from ogk_server.application.mail_messages import MailTexts
 from ogk_server.application.password_rules import check_new_password
@@ -58,6 +58,7 @@ class RequestPasswordReset:
         uow: UnitOfWork,
         reader: UnitOfWork,
         emails: EmailLookup,
+        cipher: FieldCipher,
         outbox: MailOutbox,
         texts: MailTexts,
         quota: MailQuota,
@@ -65,38 +66,41 @@ class RequestPasswordReset:
         public_origin: str,
     ) -> None:
         self._uow, self._reader = uow, reader
-        self._emails = emails
+        self._emails, self._cipher = emails, cipher
         self._outbox, self._texts, self._quota = outbox, texts, quota
         self._clock = clock
         self._origin = public_origin
 
     async def __call__(self, email: str) -> None:
-        email = normalise_email(email)
-        parent = await self._may_send(self._emails.hash(email))
-        if parent is None:
+        found = await self._may_send(self._emails.hash(email))
+        if found is None:
             return
+        parent, email_enc = found
         token, digest = new_token()
         expires_at = await self._store(parent.id, digest)
         if expires_at is None:
             return
         link = build_link(self._origin, RESET_PATH, token)
         minutes = int(RESET_TTL.total_seconds() // 60)
+        stored = self._cipher.decrypt(EncryptedColumn.PARENT_EMAIL, parent.id, email_enc)
         self._outbox.post(
-            self._texts.reset(email, parent.locale, link, minutes=minutes), expires_at
+            self._texts.reset(stored, parent.locale, link, minutes=minutes), expires_at
         )  # no SMTP wait (L1)
 
-    async def _may_send(self, email_hash: str) -> ParentRecord | None:
-        """Read-only: the account, if it may get a link now. Reports an exhausted quota once."""
+    async def _may_send(self, email_hash: str) -> tuple[ParentRecord, str] | None:
+        """Read-only: the account and its ``email_enc``, if it may get a link now. Reports an exhausted
+        quota once."""
         now = self._clock.wall()
         async with self._reader as r:
             parent = await r.parents.get_by_email_hash(email_hash)
             if parent is None or parent.role != "parent" or not await _account_free(r, parent.id, now):
                 return None
+            email_enc = await r.parents.get_email_enc(parent.id)
             sent = await r.password_resets.count_since(now - WINDOW)
         allowed, report = self._quota.check(sent)
         if report:
             await report_exhausted(self._quota, self._uow, "mail:reset")
-        return parent if allowed else None
+        return (parent, email_enc) if allowed and email_enc is not None else None
 
     async def _store(self, parent_id: uuid.UUID, digest: str) -> datetime | None:
         """One write transaction: the same checks again, then the row. None if a check now fails.
