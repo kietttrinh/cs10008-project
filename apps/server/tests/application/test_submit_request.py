@@ -18,8 +18,9 @@ from ogk_server.application.request_commands import MORE_TIME_TTL
 from ogk_server.application.requests import MAX_PENDING_REPORTS, RequestRefused, SubmitRequest
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
-from ogk_server.infra.models import ChildRequest, DeviceProfile
+from ogk_server.infra.models import ChildRequest, Command, DeviceProfile
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
+from ogk_server.infra.repositories import SqlRequestRepo
 from ogk_server.infra.uow import SqlUnitOfWork
 from ogk_server.settings import SigningKey
 from sqlalchemy import delete, func, select
@@ -175,6 +176,34 @@ async def test_nt3_stale_pending_more_time_is_expired_first(db: Database, seed: 
     [(device_id, envelope)] = pusher.sent
     assert device_id == family.device_id
     assert (envelope.body["kind"], envelope.body["args"]["request_id"]) == ("request_decided", old.eid)
+
+
+async def test_nt3_stale_more_time_decided_meanwhile_rolls_back(
+    db: Database, seed: Seed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Review #142 round 2: if the parent decides the stale request first, our expiry loses and rolls back.
+
+    No orphan "expired" ``request_decided`` is kept or pushed for a request the parent decided, and the
+    new request is not stored: 409 ``request_pending``, as ``DecideRequest`` and the sweep do.
+    """
+    family = await seed()
+    await _submit(db)(_device(family), _more_time(family.child_id))
+    real_decide = SqlRequestRepo.decide
+
+    async def parent_wins(repo: SqlRequestRepo, eid: uuid.UUID, *_rest: object) -> bool:
+        """The parent's approval commits just before our conditional UPDATE, which then matches no row."""
+        await real_decide(repo, eid, "approved", "by_parent", None, NOW + MORE_TIME_TTL)
+        return False
+
+    monkeypatch.setattr(SqlRequestRepo, "decide", parent_wins)
+    pusher = RecordingPusher()
+    with pytest.raises(RequestRefused) as refused:
+        await _submit(db, NOW + MORE_TIME_TTL, pusher)(_device(family), _more_time(family.child_id))
+    assert (refused.value.status, refused.value.code) == (409, "request_pending")
+    assert pusher.sent == []
+    assert len(await _rows(db)) == 1  # the new request is not stored either
+    async with db.read_sessions() as session:
+        assert await session.scalar(select(func.count()).select_from(Command)) == 0
 
 
 async def test_nt3_pending_wrong_block_cap(db: Database, seed: Seed) -> None:

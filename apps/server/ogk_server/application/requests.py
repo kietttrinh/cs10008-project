@@ -122,11 +122,13 @@ class SubmitRequest:
             if stale is None or now < expires_at(stale):
                 raise RequestRefused(409, "request_pending") from None
         done, command, served = await expire_request(uow, self._commands, stale, now)
+        if not done:  # the parent decided it first: leaving without commit drops our "expired" command
+            raise RequestRefused(409, "request_pending")
         try:
             created, row = await uow.requests.add(device, new)
         except RequestPending:  # someone else's request took the slot in between
             raise RequestRefused(409, "request_pending") from None
-        expired = (served.id, command) if done and command is not None and served is not None else None
+        expired = (served.id, command) if command is not None and served is not None else None
         return created, row, expired
 
     @staticmethod
