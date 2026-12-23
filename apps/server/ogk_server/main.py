@@ -9,7 +9,7 @@ schema revision this code expects (02 §9).
 Run: ``uv run uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000`` with the ``OGK_*``
 variables set (see ``settings.py``) and the schema migrated by Alembic.
 
-Owner: SV-Server · Task: T-001, T-011, T-012, T-020, T-041, T-050, T-094
+Owner: SV-Server · Task: T-001, T-011, T-012, T-020, T-041, T-046, T-050, T-094
 """
 
 from __future__ import annotations
@@ -38,6 +38,7 @@ from ogk_server.application.login import new_unknown_account_throttle
 from ogk_server.application.presets import PresetCatalog
 from ogk_server.application.removals import ExpireIdleDevices
 from ogk_server.application.renew_policies import RenewPolicies
+from ogk_server.application.retention import ApplyRetention
 from ogk_server.application.rollup import RollUpUsage
 from ogk_server.auth.device_cache import DeviceStatusCache
 from ogk_server.auth.device_tokens import DeviceTokenService
@@ -62,6 +63,7 @@ from ogk_server.web.routes import pages as web_pages
 from ogk_server.web.routes import router as web_router
 from ogk_server.workers.idle_devices import IdleDeviceWorker
 from ogk_server.workers.policy_renewal import PolicyRenewalWorker
+from ogk_server.workers.retention import RetentionWorker
 from ogk_server.workers.rollup import RollupWorker
 from ogk_server.workers.socket_sweeper import SocketSweeper
 
@@ -140,6 +142,7 @@ def _lifespan(settings: Settings | None, clock: Clock | None) -> Lifespan:
                 _start_renewal(app, current),
                 _start_rollup(app, current),
                 _start_idle_sweep(app, current),
+                _start_retention(app, current),
                 _start_sweeper(app),
             )
             workers = [t for t in started if t is not None]
@@ -252,6 +255,18 @@ def _start_idle_sweep(app: FastAPI, settings: Settings) -> asyncio.Task[None] | 
     state = app.state
     uow = SqlUnitOfWork(state.db.sessions, state.clock, device_cache=state.device_cache, command_hub=state.command_hub)
     return asyncio.create_task(IdleDeviceWorker(ExpireIdleDevices(uow, state.clock), settings.idle_sweep_sec).run())
+
+
+def _start_retention(app: FastAPI, settings: Settings) -> asyncio.Task[None] | None:
+    """Applies the retention periods of PRIVACY.md (T-046); ``OGK_RETENTION_SEC=0`` turns it off.
+
+    Its unit of work evicts revoked devices and closes their sockets on commit, like the idle sweep.
+    """
+    if settings.retention_sec == 0:
+        return None
+    state = app.state
+    uow = SqlUnitOfWork(state.db.sessions, state.clock, device_cache=state.device_cache, command_hub=state.command_hub)
+    return asyncio.create_task(RetentionWorker(ApplyRetention(uow, state.clock), settings.retention_sec).run())
 
 
 def _start_sweeper(app: FastAPI) -> asyncio.Task[None]:
