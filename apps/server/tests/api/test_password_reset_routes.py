@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from contextlib import contextmanager
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -25,12 +26,14 @@ from ogk_server.auth.passwords import PasswordService
 from ogk_server.auth.presession import LOGIN, RESET_CONFIRM, RESET_REQUEST, SIGNUP_REQUEST
 from ogk_server.infra.mail import FakeMailSender
 from ogk_server.infra.models import AuditLog, Parent, PasswordReset
+from ogk_server.infra.uow import SqlUnitOfWork
 from ogk_server.web import routes as web_routes
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
+from sqlalchemy.ext.asyncio import async_sessionmaker
 from structlog.testing import capture_logs
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Iterator
 
     import httpx
     from fastapi import FastAPI
@@ -148,10 +151,13 @@ async def _reset_rows(db: Database) -> int:
 async def test_f5_reset_request_sends_link(
     call: Call, app: FastAPI, clock: FixedClock, db: Database, mailer: FakeMailSender, account: uuid.UUID
 ) -> None:
-    response = await _request(call, app, clock, {"email": "Lan@OGK.example"})
-    assert (response.status_code, response.json()) == (202, {"status": "reset_requested"})
-    assert response.headers["cache-control"] == "no-store"
-    assert await _reset_rows(db) == 0 and mailer.sent == []  # the handler only queued
+    headers = _form(app, clock, RESET_REQUEST)
+    with no_database(app):  # holds the job back, so the checks below cannot race the worker
+        response = await _request(call, app, clock, {"email": "Lan@OGK.example"}, headers=headers)
+        assert (response.status_code, response.json()) == (202, {"status": "reset_requested"})
+        assert response.headers["cache-control"] == "no-store"
+        assert mailer.sent == []  # the handler only queued
+    assert await _reset_rows(db) == 0
     await _drain(app)
     (mail,) = mailer.sent
     assert (mail.to, mail.purpose, mail.subject) == (EMAIL, "reset", "OGK: reset your password")
@@ -340,3 +346,51 @@ async def test_f5_reset_page_issues_its_purpose_token(
     token = re.search(r'content="([^"]+)"', page.text)
     assert token
     assert app.state.presession.verify(purpose, cookie, token.group(1)) is not None
+
+
+# --- review #145: tests asked for ----------------------------------------------------------------
+
+
+@contextmanager
+def no_database(app: FastAPI) -> Iterator[None]:
+    """Any unit of work or session opened inside the block fails the test; jobs are held back."""
+
+    def refuse(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("the request handler touched the database")
+
+    jobs = app.state.mail_jobs
+    held: list[Any] = []
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(SqlUnitOfWork, "__aenter__", refuse)
+        patch.setattr(async_sessionmaker, "__call__", refuse)
+        patch.setattr(jobs, "submit", held.append)
+        yield
+    for job in held:
+        jobs.submit(job)
+
+
+@pytest.mark.parametrize(("email", "mails"), [(EMAIL, 1), ("nobody@ogk.example", 0)], ids=["known", "unknown"])
+async def test_reset_request_handler_does_no_database_work(
+    call: Call, app: FastAPI, clock: FixedClock, mailer: FakeMailSender, account: uuid.UUID, email: str, mails: int
+) -> None:
+    """Review #145: a known and an unknown email take the same path in the handler (§3.12)."""
+    headers = _form(app, clock, RESET_REQUEST)
+    with no_database(app):
+        response = await _request(call, app, clock, {"email": email}, headers=headers)
+    assert (response.status_code, response.json()) == (202, {"status": "reset_requested"})
+    await _drain(app)
+    assert len(mailer.sent) == mails
+
+
+async def test_reset_keeps_totp_so_a_password_alone_cannot_log_in(
+    call: Call, app: FastAPI, clock: FixedClock, db: Database, mailer: FakeMailSender, account: uuid.UUID
+) -> None:
+    """Review #145 (§3.11): a reset changes the password only; the second factor still guards the account."""
+    secret = app.state.field_cipher.encrypt(EncryptedColumn.PARENT_TOTP, account, "JBSWY3DPEHPK3PXP")
+    async with db.sessions() as session, session.begin():
+        await session.execute(update(Parent).where(Parent.id == account).values(totp_secret_enc=secret))
+    token = await _link_token(call, app, clock, mailer)
+    assert (await _confirm(call, app, clock, {"token": token, "new_password": NEW_PW})).status_code == 200
+    async with db.sessions() as session:
+        assert (await session.get_one(Parent, account)).totp_secret_enc == secret
+    _assert_problem(await _login(call, app, clock, NEW_PW), 401, "invalid_credentials")

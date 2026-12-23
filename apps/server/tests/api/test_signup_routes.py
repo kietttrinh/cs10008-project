@@ -10,11 +10,15 @@ Owner: SV-Server · Task: T-085
 
 from __future__ import annotations
 
+import asyncio
 import re
+import threading
 import uuid
+from contextlib import contextmanager
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
+import anyio
 import pytest
 from argon2 import PasswordHasher
 from jinja2 import ChoiceLoader, DictLoader
@@ -22,17 +26,20 @@ from ogk_server.api.problems import PROBLEM_JSON
 from ogk_server.application.mail_jobs import MailOutbox
 from ogk_server.application.ports import EncryptedColumn
 from ogk_server.auth.passwords import PasswordService
-from ogk_server.auth.presession import LOGIN, RESET_CONFIRM, SIGNUP_CONFIRM, SIGNUP_REQUEST
+from ogk_server.auth.presession import LOGIN, RESET_CONFIRM, RESET_REQUEST, SIGNUP_CONFIRM, SIGNUP_REQUEST
 from ogk_server.infra.mail import FakeMailSender
 from ogk_server.infra.models import AuditLog, Parent, ParentSession, SignupRequest
+from ogk_server.infra.uow import SqlUnitOfWork
 from ogk_server.web import routes as web_routes
 from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import async_sessionmaker
 from structlog.testing import capture_logs
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Iterator
 
     import httpx
+    from conftest import Family
     from fastapi import FastAPI
     from ogk_server.infra.clock import FixedClock
     from ogk_server.infra.db import Database
@@ -125,11 +132,13 @@ async def _count(db: Database, model: type[Any]) -> int:
 async def test_f5_register_answers_202_and_queues_one_link_mail(
     call: Call, app: FastAPI, clock: FixedClock, db: Database, mailer: FakeMailSender
 ) -> None:
-    response = await _register(call, app, clock, {"email": EMAIL, "locale": "en"})
-    assert response.status_code == 202, response.text
-    assert response.json() == {"status": "signup_requested"}
-    assert response.headers["cache-control"] == "no-store"
-    assert mailer.sent == []  # the handler only queues
+    headers = _form(app, clock, SIGNUP_REQUEST)
+    with no_database(app):  # holds the job back, so the checks below cannot race the worker
+        response = await _register(call, app, clock, {"email": EMAIL, "locale": "en"}, headers=headers)
+        assert response.status_code == 202, response.text
+        assert response.json() == {"status": "signup_requested"}
+        assert response.headers["cache-control"] == "no-store"
+        assert mailer.sent == []  # the handler only queues
     assert await _count(db, SignupRequest) == 0
     await _drain(app)
     assert [m.to for m in mailer.sent] == [EMAIL]
@@ -505,3 +514,146 @@ async def test_login_page_has_a_server_busy_message(call: Call) -> None:
     script = (web_routes.STATIC_DIR / "login.js").read_text(encoding="utf-8")
     assert 'code === "server_busy" || status === 503' in script
     assert script.index("server_busy") < script.index("return ds.errInvalidCredentials")
+
+
+# --- review #145: tests asked for ----------------------------------------------------------------
+
+
+@contextmanager
+def no_database(app: FastAPI) -> Iterator[None]:
+    """Any unit of work or session opened inside the block fails the test. Jobs submitted meanwhile
+    are held back and queued at the end, so only the request handler runs without a database."""
+
+    def refuse(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("the request handler touched the database")
+
+    jobs = app.state.mail_jobs
+    held: list[Any] = []
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(SqlUnitOfWork, "__aenter__", refuse)
+        patch.setattr(async_sessionmaker, "__call__", refuse)  # a session opened without a unit of work
+        patch.setattr(jobs, "submit", held.append)
+        yield
+    for job in held:
+        jobs.submit(job)
+
+
+async def test_no_database_guard_catches_both_kinds_of_access(app: FastAPI, clock: FixedClock, db: Database) -> None:
+    with no_database(app):
+        with pytest.raises(AssertionError, match="touched the database"):
+            async with SqlUnitOfWork(db.sessions, clock):
+                pass
+        with pytest.raises(AssertionError, match="touched the database"):
+            db.read_sessions()
+
+
+async def _add_parent(app: FastAPI, db: Database, email: str = EMAIL) -> None:
+    pid, cipher = uuid.uuid4(), app.state.field_cipher
+    async with db.sessions() as session, session.begin():
+        session.add(
+            Parent(
+                id=pid,
+                email_enc=cipher.encrypt(EncryptedColumn.PARENT_EMAIL, pid, email),
+                email_hash=app.state.email_hasher.hash(email),
+                pw_hash=CHEAP.hash(GOOD_PW),
+                account_name_enc=cipher.encrypt(EncryptedColumn.PARENT_ACCOUNT_NAME, pid, "Lan"),
+            )
+        )
+
+
+@pytest.mark.parametrize("case", ["new_email", "has_account", "honeypot", "too_fast"])
+async def test_register_handler_does_no_database_work(
+    call: Call, app: FastAPI, clock: FixedClock, db: Database, mailer: FakeMailSender, case: str
+) -> None:
+    """Review #145: every case takes the same path in the handler, which only queues (§3.3)."""
+    if case == "has_account":
+        await _add_parent(app, db)
+    body = {"email": EMAIL, **({"homepage": "x"} if case == "honeypot" else {})}
+    headers = _form(app, clock, SIGNUP_REQUEST, wait=1 if case == "too_fast" else 2)
+    with no_database(app):
+        response = await _register(call, app, clock, body, headers=headers)
+    assert (response.status_code, response.json()) == (202, {"status": "signup_requested"})
+    await _drain(app)  # the job may use the database
+    assert len(mailer.sent) == (1 if case == "new_email" else 0)
+
+
+async def test_signup_bucket_is_a_burst_of_10_then_one_every_6_minutes(
+    call: Call, app: FastAPI, clock: FixedClock, mailer: FakeMailSender
+) -> None:
+    """Review #145: the exact ``Retry-After``, the refill, and the other flows' buckets untouched."""
+    for _ in range(10):  # wait=0: the time trap answers 202 too, and the clock stands still
+        response = await _register(
+            call, app, clock, {"email": EMAIL}, headers=_form(app, clock, SIGNUP_REQUEST, wait=0)
+        )
+        assert response.status_code == 202
+    limited = await _register(call, app, clock, {"email": EMAIL}, headers=_form(app, clock, SIGNUP_REQUEST, wait=0))
+    _assert_problem(limited, 429, "rate_limited")
+    assert limited.headers["Retry-After"] == "360"
+    login = await _login(call, app, clock, "wrong password!")
+    _assert_problem(login, 401, "invalid_credentials")  # the login bucket is its own
+    reset = await call(
+        "POST",
+        "/api/v1/auth/password-reset/request",
+        json={"email": EMAIL},
+        headers=_form(app, clock, RESET_REQUEST),
+        peer=PARENT_IP,
+    )
+    assert reset.status_code == 202  # so is the reset bucket
+    clock.advance(timedelta(minutes=6))
+    assert (await _register(call, app, clock, {"email": EMAIL})).status_code == 202
+
+
+def _heartbeat(device_id: uuid.UUID) -> dict[str, Any]:
+    return {
+        "device_id": str(device_id),
+        "agent_version": "0.3.1",
+        "policy_version": 1,
+        "state": "ACTIVE",
+        "used_today_sec": 60,
+        "budget_used": {},
+        "outbox_len": 0,
+        "mono_uptime_sec": 120,
+        "wall_clock_skew_sec": 0,
+        "flags": [],
+    }
+
+
+async def test_health_and_heartbeat_answer_while_a_confirm_hashes(
+    call: Call, app: FastAPI, clock: FixedClock, mailer: FakeMailSender, family: Family
+) -> None:
+    """Review #145: through the real routes, Argon2 runs in a worker thread, off the event loop."""
+    token = await _link_token(call, app, clock, mailer)
+    entered, gate = threading.Event(), threading.Event()
+
+    class Blocking(PasswordHasher):
+        def hash(self, password: str | bytes, *, salt: bytes | None = None) -> str:
+            entered.set()
+            gate.wait(5)
+            return CHEAP.hash(password)
+
+    app.state.passwords = PasswordService(Blocking(time_cost=1, memory_cost=8, parallelism=1))
+    body = {"token": token, "password": GOOD_PW, "account_name": "Lan"}
+    confirm = asyncio.create_task(_confirm(call, app, clock, body))
+    try:
+        with anyio.fail_after(3):
+            assert await anyio.to_thread.run_sync(entered.wait, 3)
+            health = await call("GET", "/healthz")
+            bearer = {"Authorization": f"Bearer {app.state.tokens.issue_access(family.device_id)}"}
+            beat = await call("POST", "/api/v1/heartbeat", json=_heartbeat(family.device_id), headers=bearer)
+        assert (health.status_code, beat.status_code) == (200, 200), beat.text
+        assert not confirm.done()  # still hashing
+    finally:
+        gate.set()
+    assert (await confirm).status_code == 201
+
+
+async def test_password_spaces_are_kept_end_to_end(
+    call: Call, app: FastAPI, clock: FixedClock, mailer: FakeMailSender
+) -> None:
+    """Review #145 (§3.5): the password is used exactly as typed, never stripped."""
+    spaced = "  spaces at both ends  "  # test-only
+    token = await _link_token(call, app, clock, mailer)
+    confirmed = await _confirm(call, app, clock, {"token": token, "password": spaced, "account_name": "Lan"})
+    assert confirmed.status_code == 201, confirmed.text
+    assert (await _login(call, app, clock, spaced)).status_code == 200
+    _assert_problem(await _login(call, app, clock, spaced.strip()), 401, "invalid_credentials")
