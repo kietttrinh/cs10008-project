@@ -4,13 +4,15 @@
    account deletion sets it, phase 2 (the retention job) deletes the account once no device is active.
 2. ``history_purge``: one row per (device, child) whose PC must still clear that child's queued data;
    uploads of that child from that PC are refused while the row exists.
-3. The audit ``DELETE`` trigger is relaxed to rows younger than 364 days by the database clock (spec
+3. ``child.history_clearing_since`` (nullable): set while the server still deletes a cleared child's
+   events in batches (net review I1); the child's uploads are refused meanwhile.
+4. The audit ``DELETE`` trigger is relaxed to rows younger than 364 days by the database clock (spec
    T-046 D3): the retention job deletes at 365 days and leaves a chained ``audit.retention_pruned`` row.
    ``UPDATE`` and (PostgreSQL) ``TRUNCATE`` stay refused for every row.
 
 The trigger statements are copied from ``ogk_server.infra.models`` on purpose (revisions stay free of
 app imports); ``test_migrations.py`` compares this path with ``create_all``. The downgrade restores the
-strict trigger and drops the table and the column.
+strict trigger and drops the table and the columns.
 
 Revision ID: bf8f1c48f273
 Revises: 7e3a91c4d5b2
@@ -55,6 +57,8 @@ def upgrade() -> None:
         postgresql_where=sa.text("deletion_requested_at IS NOT NULL"),
         sqlite_where=sa.text("deletion_requested_at IS NOT NULL"),
     )
+    with op.batch_alter_table("child", schema=None) as batch_op:
+        batch_op.add_column(sa.Column("history_clearing_since", _UTC, nullable=True))
     op.create_table(
         "history_purge",
         sa.Column("device_id", sa.Uuid(), nullable=False),
@@ -80,6 +84,8 @@ def upgrade() -> None:
 def downgrade() -> None:
     _replace_delete_trigger(_STRICT)
     op.drop_table("history_purge")
+    with op.batch_alter_table("child", schema=None) as batch_op:
+        batch_op.drop_column("history_clearing_since")
     op.drop_index("ix_parent_deletion_requested_at", table_name="parent")
     with op.batch_alter_table("parent", schema=None) as batch_op:
         batch_op.drop_column("deletion_requested_at")

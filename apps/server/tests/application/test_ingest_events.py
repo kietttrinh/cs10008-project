@@ -28,7 +28,7 @@ from ogk_server.infra.event_quota import DailyEventQuota
 from ogk_server.infra.models import AuditLog, Child
 from ogk_server.infra.models import UsageEvent as UsageEventRow
 from ogk_server.infra.uow import SqlUnitOfWork
-from sqlalchemy import select
+from sqlalchemy import select, update
 from structlog.testing import capture_logs
 
 if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=importlib
@@ -453,3 +453,15 @@ async def test_f3_4_gate_checked_in_write_txn(db: Database, clock: FixedClock, f
     receipt = await ingest(_device(family), _batch(event))
     assert receipt.rejected == [event.eid]
     assert await _stored(db) == []
+
+
+async def test_f3_4_gate_rejects_while_the_server_still_deletes_events(
+    ingest: IngestEvents, db: Database, clock: FixedClock, family: Family
+) -> None:
+    """Net review I1: the server deletes the events in batches after the gate commits; until the last
+    batch, the child's uploads are refused even from a PC that already acked its purge."""
+    async with db.sessions() as session, session.begin():
+        await session.execute(update(Child).values(history_clearing_since=clock.wall()))
+    event = _event(family, clock=clock)
+    receipt = await ingest(_device(family), _batch(event))
+    assert receipt.rejected == [event.eid] and await _stored(db) == []

@@ -198,7 +198,7 @@ async def test_f3_4_retention_batches(db: Database, clock: FixedClock, seed: See
         for start in range(0, len(rows), 500):
             await session.execute(insert(UsageEvent), rows[start : start + 500])
     calls: list[int] = []
-    events: Step = STEPS[0][1]
+    events: Step = dict(STEPS)["events"]
 
     async def counted(u: SqlUnitOfWork, now: datetime, n: int) -> int:  # type: ignore[override]
         calls.append(n)

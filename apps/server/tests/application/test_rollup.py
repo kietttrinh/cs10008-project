@@ -390,9 +390,24 @@ async def test_f3_4_clear_and_rollup_lock_the_child_first(
     calls: list[str] = []
     _spy(monkeypatch, calls, SqlChildRepo, "lock")
     _spy(monkeypatch, calls, SqlAuditRepo, "exists_since")
-    _spy(monkeypatch, calls, SqlHistoryRepo, "clear")
+    _spy(monkeypatch, calls, SqlHistoryRepo, "start_clear")
     await roll_up(2)
     assert calls == ["lock", "exists_since"]
     calls.clear()
     await _clear(db, now_clock)(Actor.parent(family.parent_id), family.child_id, None)
-    assert calls == ["lock", "clear"]
+    assert calls == ["lock", "start_clear"]
+
+
+async def test_f3_4_rollup_skips_a_child_whose_events_are_still_being_deleted(
+    db: Database, seed: Seed, roll_up: RollUpUsage, now_clock: FixedClock
+) -> None:
+    """Net review I1: the rollups are gone at once, the events in later batches; no round rebuilds them."""
+    from ogk_server.infra.models import Child
+    from sqlalchemy import update
+
+    family = await seed()
+    await _event(db, family, NOW - timedelta(hours=1))
+    async with db.sessions() as session, session.begin():
+        await session.execute(update(Child).values(history_clearing_since=NOW))
+    report = await roll_up(2)
+    assert report.failed == 0 and await _rows(db, family.child_id) == {}

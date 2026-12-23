@@ -33,7 +33,7 @@ from ogk_server.api.problems import RateLimited
 from ogk_server.application.children import CreateChild
 from ogk_server.application.command_status import GetCommandStatus
 from ogk_server.application.enroll import IssueEnrollCode
-from ogk_server.application.history import ClearChildHistory
+from ogk_server.application.history import ClearChildHistory, ClearResult
 from ogk_server.application.policy_builder import PolicyBuilder
 from ogk_server.application.policy_edit import PolicyEdit
 from ogk_server.application.ports import Actor, UnitOfWork
@@ -306,15 +306,20 @@ async def clear_child_history(
     """The parent's "Delete all my child's data" (F3.4, T-046): 202 ``{devices}``, no request body.
 
     401 no session; 403 ``csrf_failed``; 404 not your child; 422 a malformed id; 429 too many requests.
-    The history is gone on the server when this answers; each PC clears its queue when its ``purge``
-    arrives (pushed now, otherwise at its next heartbeat), and its uploads for the child are refused until then.
+    The history is gone on the server when this answers (the events in short batches after the
+    purges are pushed; if the request dies midway, the retention job finishes them within the hour);
+    each PC clears its queue when its ``purge`` arrives (pushed now, otherwise at its next heartbeat),
+    and its uploads for the child are refused until then.
     """
-    result = await use_case(actor, child_id, ip)
-    for device_id, envelope in result.envelopes:
-        try:
-            request.app.state.command_pusher.push(device_id, envelope)
-        except Exception:
-            log.warning("history_purge_push_failed", device_id=str(device_id))
+
+    async def push(result: ClearResult) -> None:
+        for device_id, envelope in result.envelopes:
+            try:
+                request.app.state.command_pusher.push(device_id, envelope)
+            except Exception:
+                log.warning("history_purge_push_failed", device_id=str(device_id))
+
+    result = await use_case(actor, child_id, ip, on_committed=push)
     return ClearHistoryResponse(devices=result.devices)
 
 

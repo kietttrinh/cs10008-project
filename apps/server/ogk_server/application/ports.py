@@ -733,12 +733,22 @@ class PurgeRepo(Protocol):
 class HistoryRepo(Protocol):
     """A child's history: ``usage_event``, ``daily_rollup``, ``child_request`` (T-046)."""
 
-    async def clear(self, child_id: uuid.UUID, actor: Actor) -> bool:
-        """Delete every history row of the child if ``actor`` is its parent; False (nothing deleted) otherwise.
+    async def start_clear(self, child_id: uuid.UUID, now: datetime, actor: Actor) -> bool:
+        """Mark the child "clearing" and delete its rollups and requests if ``actor`` is its parent.
 
-        Ownership is checked in the transaction first (anti-IDOR, 04 §5.5); any other role is ``NotFound``.
+        False (nothing changed) otherwise. Ownership is checked in the transaction first (anti-IDOR,
+        04 §5.5); any other role is ``NotFound``. The events follow in batches (``delete_cleared_events``).
         The child's profile, policies, bindings, commands and pairing codes stay.
         """
+        ...
+
+    async def delete_cleared_events(self, limit: int, actor: Actor, child_id: uuid.UUID | None = None) -> int:
+        """``system`` only: delete up to ``limit`` events of children marked "clearing" (only ``child_id``'s
+        if given); a batch that finds fewer clears the mark, so the child's uploads are accepted again."""
+        ...
+
+    async def clearing_among(self, child_ids: set[uuid.UUID], actor: Actor) -> set[uuid.UUID]:
+        """``system`` only: which of ``child_ids`` still have events being deleted (ingest gate, rollup)."""
         ...
 
 

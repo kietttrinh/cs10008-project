@@ -201,6 +201,9 @@ class Child(Base):
     # characters. Purpose stated in PRIVACY.md; the 3–17 age rule is checked before the insert.
     birth_year_enc: Mapped[str] = mapped_column(String(64), nullable=False)
     age_preset: Mapped[str] = mapped_column(String(10), nullable=False, default="6-11", server_default="6-11")
+    # "Delete all my child's data" (T-046, net review I1): set when the request commits, cleared by the last
+    # batch that deletes the child's events. While set, the child's uploads are refused and no rollup is built.
+    history_clearing_since: Mapped[datetime | None] = mapped_column(UTCDateTime())
 
     __table_args__ = (CheckConstraint(_in("age_preset", AGE_PRESETS), name="age_preset"),)
 

@@ -11,7 +11,7 @@ import uuid
 from datetime import date, datetime
 from typing import Any, cast
 
-from sqlalchemy import ColumnElement, CursorResult, Select, delete, select, tuple_
+from sqlalchemy import ColumnElement, CursorResult, Select, delete, exists, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
@@ -28,24 +28,52 @@ from ogk_server.infra.models import (
     UsageEvent,
 )
 
-HISTORY_TABLES = (UsageEvent, DailyRollup, ChildRequest)  # "Delete all my child's data" (02 §5)
+HISTORY_TABLES = (DailyRollup, ChildRequest)  # deleted at once; ``usage_event`` follows in batches (I1)
 
 
 class SqlHistoryRepo:
     def __init__(self, session: AsyncSession) -> None:
         self._s = session
 
-    async def clear(self, child_id: uuid.UUID, actor: Actor) -> bool:
-        """Ownership first, in the statement (``child.parent_id = actor.id``); then one DELETE per table."""
+    async def start_clear(self, child_id: uuid.UUID, now: datetime, actor: Actor) -> bool:
+        """Ownership in the UPDATE itself (``child.parent_id = actor.id``); then one DELETE per small table."""
         if actor.role != "parent":
             raise NotFound  # the operator and the child's own view clear nothing (no admin bypass)
-        owned = select(Child.id).where(Child.id == child_id, Child.parent_id == actor.id)
-        if await self._s.scalar(owned) is None:
+        mark = (
+            update(Child)
+            .where(Child.id == child_id, Child.parent_id == actor.id)
+            .values(history_clearing_since=now)
+            .execution_options(synchronize_session=False)
+        )
+        if cast(CursorResult[Any], await self._s.execute(mark)).rowcount != 1:
             return False
         for table in HISTORY_TABLES:
             stmt = delete(table).where(table.child_id == child_id)
             await self._s.execute(stmt.execution_options(synchronize_session=False))
         return True
+
+    async def delete_cleared_events(self, limit: int, actor: Actor, child_id: uuid.UUID | None = None) -> int:
+        if actor.role != "system":
+            raise NotFound
+        clearing = select(Child.id).where(Child.history_clearing_since.is_not(None))
+        if child_id is not None:
+            clearing = clearing.where(Child.id == child_id)
+        batch = select(UsageEvent.eid).where(UsageEvent.child_id.in_(clearing)).limit(limit)
+        stmt = delete(UsageEvent).where(UsageEvent.eid.in_(batch)).execution_options(synchronize_session=False)
+        deleted = cast(CursorResult[Any], await self._s.execute(stmt)).rowcount
+        if deleted < limit:  # nothing left for these children: reopen their uploads
+            left = exists().where(UsageEvent.child_id == Child.id)
+            done = update(Child).where(Child.id.in_(clearing), ~left).values(history_clearing_since=None)
+            await self._s.execute(done.execution_options(synchronize_session=False))
+        return deleted
+
+    async def clearing_among(self, child_ids: set[uuid.UUID], actor: Actor) -> set[uuid.UUID]:
+        if actor.role != "system":
+            raise NotFound
+        if not child_ids:
+            return set()
+        stmt = select(Child.id).where(Child.id.in_(child_ids), Child.history_clearing_since.is_not(None))
+        return set(await self._s.scalars(stmt))
 
 
 class SqlRetentionRepo:

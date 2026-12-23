@@ -17,10 +17,12 @@ from ogk_core.protocol.messages import CommandBody, SignedEnvelope
 from ogk_server.application.command_envelope import CommandSigner
 from ogk_server.application.history import HISTORY_DELETED, ClearChildHistory
 from ogk_server.application.ports import Actor, EncryptedColumn, NotFound
+from ogk_server.application.retention import STEPS, ApplyRetention
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import (
     AuditLog,
+    Child,
     ChildRequest,
     DailyRollup,
     Device,
@@ -30,6 +32,7 @@ from ogk_server.infra.models import (
     Policy,
     UsageEvent,
 )
+from ogk_server.infra.retention_repos import SqlHistoryRepo
 from ogk_server.infra.uow import SqlUnitOfWork
 from sqlalchemy import func, select
 
@@ -59,8 +62,13 @@ class _NoCipher:
 SIGNER = CommandSigner(_Signer(), _NoCipher())
 
 
-def _clear(db: Database, clock: FixedClock) -> ClearChildHistory:
-    return ClearChildHistory(SqlUnitOfWork(db.sessions, clock), SIGNER, clock)
+def _clear(db: Database, clock: FixedClock, batch: int = 5_000) -> ClearChildHistory:
+    return ClearChildHistory(SqlUnitOfWork(db.sessions, clock), SIGNER, clock, batch=batch)
+
+
+async def _clearing(db: Database, child_id: uuid.UUID) -> object:
+    async with db.sessions() as session:
+        return await session.scalar(select(Child.history_clearing_since).where(Child.id == child_id))
 
 
 def _body(envelope: SignedEnvelope) -> CommandBody:
@@ -199,3 +207,87 @@ async def test_f3_4_clear_keeps_pairing_codes(db: Database, clock: FixedClock, s
         )
     await _clear(db, clock)(Actor.parent(family.parent_id), family.child_id, IP)
     assert await _count(db, EnrollCode) == 1
+
+
+# --- net review I1: the gate commits first, the events go in batches --------------------------------
+
+
+def _spy_batches(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    deleted: list[int] = []
+    original = SqlHistoryRepo.delete_cleared_events
+
+    async def spy(self: SqlHistoryRepo, limit: int, actor: Actor, child_id: uuid.UUID | None = None) -> int:
+        deleted.append(await original(self, limit, actor, child_id))
+        return deleted[-1]
+
+    monkeypatch.setattr(SqlHistoryRepo, "delete_cleared_events", spy)
+    return deleted
+
+
+async def test_f3_4_clear_deletes_events_in_batches(
+    db: Database, clock: FixedClock, seed: Seed, add_history: AddHistory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    family = await seed()
+    await add_history(family, at=clock.wall(), events=5)
+    deleted = _spy_batches(monkeypatch)
+    await _clear(db, clock, batch=2)(Actor.parent(family.parent_id), family.child_id, IP)
+    assert deleted == [2, 2, 1]  # one short write transaction each
+    assert await _count(db, UsageEvent, child_id=family.child_id) == 0
+    assert await _clearing(db, family.child_id) is None  # the last batch reopens the child's uploads
+
+
+async def test_f3_4_clear_pushes_before_the_events_go(
+    db: Database, clock: FixedClock, seed: Seed, add_history: AddHistory
+) -> None:
+    """The gate, the rollups, the requests and the audit row commit first; then the PCs are told."""
+    family = await seed()
+    await add_history(family, at=clock.wall(), events=3)
+    seen: list[tuple[int, int, int, object]] = []
+
+    async def on_committed(result: object) -> None:
+        seen.append(
+            (
+                await _count(db, UsageEvent, child_id=family.child_id),
+                await _count(db, DailyRollup, child_id=family.child_id),
+                await _count(db, HistoryPurge),
+                await _clearing(db, family.child_id),
+            )
+        )
+
+    await _clear(db, clock)(Actor.parent(family.parent_id), family.child_id, IP, on_committed=on_committed)
+    assert seen == [(3, 0, 1, clock.wall())]
+
+
+async def test_f3_4_interrupted_clear_is_finished_by_retention(
+    db: Database, clock: FixedClock, seed: Seed, add_history: AddHistory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    family = await seed()
+    await add_history(family, at=clock.wall(), events=3)
+    original = SqlHistoryRepo.delete_cleared_events
+
+    async def fail(self: SqlHistoryRepo, limit: int, actor: Actor, child_id: uuid.UUID | None = None) -> int:
+        raise RuntimeError("database went away")
+
+    monkeypatch.setattr(SqlHistoryRepo, "delete_cleared_events", fail)
+    result = await _clear(db, clock)(Actor.parent(family.parent_id), family.child_id, IP)
+    assert result.devices == 1  # the parent still gets 202: the gate and the audit row are committed
+    assert await _clearing(db, family.child_id) == clock.wall()
+    monkeypatch.setattr(SqlHistoryRepo, "delete_cleared_events", original)
+    report = await ApplyRetention(SqlUnitOfWork(db.sessions, clock), clock)()
+    assert report.counts["history"] == 3
+    assert await _count(db, UsageEvent, child_id=family.child_id) == 0
+    assert await _clearing(db, family.child_id) is None
+
+
+async def test_f3_4_retention_finishes_clears_first() -> None:
+    assert STEPS[0][0] == "history"
+
+
+async def test_f3_4_cleared_events_repo_is_system_only(db: Database, clock: FixedClock, seed: Seed) -> None:
+    family = await seed()
+    for actor in (Actor.parent(family.parent_id), Actor.child_view(family.child_id)):
+        async with SqlUnitOfWork(db.sessions, clock) as uow:
+            with pytest.raises(NotFound):
+                await uow.history.delete_cleared_events(10, actor)
+            with pytest.raises(NotFound):
+                await uow.history.clearing_among({family.child_id}, actor)

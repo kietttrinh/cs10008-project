@@ -60,6 +60,7 @@ ALLOWED_KEYS: frozenset[str] = frozenset(
         # T-046, integers only: PCs that must purge a child's queue, uploads refused while a purge is open,
         # and the rows each step of the retention round deleted (never a row, a subject or a time).
         "devices",
+        "history",
         "purge_pending",
         "events",
         "rollups",

@@ -42,6 +42,11 @@ def _system() -> Actor:
     return Actor.system()
 
 
+async def _history(u: UnitOfWork, now: datetime, n: int) -> int:
+    """Finish a "Delete all my child's data" whose request stopped before its last batch (net review I1)."""
+    return await u.history.delete_cleared_events(n, _system())
+
+
 async def _events(u: UnitOfWork, now: datetime, n: int) -> int:
     return await u.retention.delete_events_before(now - HISTORY_KEEP, n, _system())
 
@@ -105,6 +110,7 @@ async def _audit(u: UnitOfWork, now: datetime, n: int) -> int:
 STEP_BATCH: Mapping[str, int] = {"accounts": ACCOUNT_BATCH}
 
 STEPS: tuple[tuple[str, Step], ...] = (
+    ("history", _history),  # first: an interrupted clear blocks that child's uploads until it is done
     ("events", _events),
     ("rollups", _rollups),
     ("requests", _requests),
@@ -171,6 +177,7 @@ def _log(counts: Mapping[str, int]) -> None:
     """Explicit keys only: logging_setup's allowlist test scans every keyword of every log call."""
     log.info(
         "retention_round",
+        history=counts.get("history", 0),
         events=counts.get("events", 0),
         rollups=counts.get("rollups", 0),
         requests=counts.get("requests", 0),

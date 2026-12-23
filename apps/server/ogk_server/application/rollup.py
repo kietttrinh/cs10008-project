@@ -104,6 +104,8 @@ class RollUpUsage:
         async with self._uow as u:
             if not await u.children.lock(child_id, system):  # serialises with a clear (PostgreSQL)
                 return  # the child was deleted meanwhile
+            if await u.history.clearing_among({child_id}, system):
+                return  # its events are still being deleted in batches (T-046 net review I1)
             if await u.audit.exists_since(HISTORY_DELETED, f"child:{child_id}", read_started - DELETION_MARGIN):
                 return  # the history was deleted meanwhile: the next round recomputes from what is left
             await u.rollups.replace(child_id, first, last, totals, system)

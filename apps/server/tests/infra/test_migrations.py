@@ -647,6 +647,9 @@ def test_f3_4_migration_adds_purge_table_and_deletion_column(alembic_cfg: Config
     assert _all(engine, "SELECT count(*) FROM refresh_token") == [(1,)]  # the parent rebuild cascaded nothing
     indexes = {i["name"] for i in inspect(engine).get_indexes("parent")}
     assert "ix_parent_deletion_requested_at" in indexes
+    assert _all(engine, "SELECT history_clearing_since FROM child") == [(None,)] * len(
+        _all(engine, "SELECT id FROM child")
+    )
 
 
 def test_f4_4_migration_trigger_lets_only_old_rows_go(alembic_cfg: Config, engine: Engine) -> None:
@@ -666,6 +669,7 @@ def test_f4_4_migration_downgrade_restores_the_strict_trigger(alembic_cfg: Confi
     command.downgrade(alembic_cfg, T047_HEAD)
     assert "history_purge" not in _tables(engine)
     assert "deletion_requested_at" not in {c["name"] for c in inspect(engine).get_columns("parent")}
+    assert "history_clearing_since" not in {c["name"] for c in inspect(engine).get_columns("child")}
     _audit_row(engine, "-400 days")
     with pytest.raises(Exception, match="append-only"):
         _delete_audit(engine, "-365 days")

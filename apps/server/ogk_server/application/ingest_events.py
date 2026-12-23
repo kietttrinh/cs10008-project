@@ -121,7 +121,8 @@ class IngestEvents:
     async def _store(self, device: DeviceRecord, rows: list[EventRow]) -> tuple[set[uuid.UUID], set[uuid.UUID]]:
         """One write transaction; per bound child (≤ 3, T-084) one insert scoped to that child's view.
 
-        Returns ``(inserted, gated)``: ``gated`` are the eids of children whose purge on this device is open.
+        Returns ``(inserted, gated)``: ``gated`` are the eids of children whose purge on this device is open,
+        or whose events the server is still deleting after a clear.
         """
         by_child: dict[uuid.UUID, list[EventRow]] = {}
         for row in rows:
@@ -133,6 +134,7 @@ class IngestEvents:
         async with self._uow as uow:
             await uow.devices.lock_active(device.id)  # PostgreSQL: serialised with ClearChildHistory (T-046)
             purging = await uow.purges.open_children(device.id)
+            purging |= await uow.history.clearing_among(set(by_child), Actor.system())  # events still going (I1)
             for child_id, child_rows in by_child.items():
                 if child_id in purging:
                     gated.update(r.eid for r in child_rows)
