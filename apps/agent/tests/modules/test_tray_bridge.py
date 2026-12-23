@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
+from ogk_agent.ipc.tray_changes import ConsoleChangesSource
+from ogk_agent.ipc.tray_conversation import TrayConversation
 from ogk_agent.ipc.tray_link import TrayLink
 from ogk_agent.ipc.tray_presence import TrayPresence
 from ogk_agent.modules.base import AgentContext
@@ -41,11 +44,15 @@ from ogk_agent.service.bus_messages import (
 )
 from ogk_agent.service.event_bus import EventBus
 from ogk_agent.service.gate import EnforcementGate
+from ogk_agent.store.rule_changes import MAX_FILE_BYTES, RuleChangesRead, RuleChangeStore
 from ogk_core.domain.clock import TrustedTime
+from ogk_core.domain.policy import safe_default_policy
+from ogk_core.domain.rule_diff import RuleChange, RuleChangeCode, RuleChangeView, RulesSnapshot
 from ogk_core.domain.today_usage import TodayUsage, UsageRow
 from ogk_core.protocol import ipc
 from structlog.testing import capture_logs
 
+from apps.agent.tests.ipc.test_tray_changes import ScriptedStore, blocked
 from apps.agent.tests.service.test_dns_guard_policy_wiring import make_policy
 
 CHILD = 1
@@ -368,11 +375,10 @@ async def test_nt1_input_and_foreground_reports_reach_the_bus(h: Harness) -> Non
     assert await h.event() == ForegroundReported("game.exe")
 
 
-@pytest.mark.parametrize("query", [ipc.QueryView(view="rules"), ipc.QueryView(view="changes")])
-async def test_nt1_query_view_is_accepted_without_an_event_or_reply(h: Harness, query: ipc.QueryView) -> None:
+async def test_nt1_query_view_is_accepted_without_an_event_or_reply(h: Harness) -> None:
     client = await h.tray()
     with capture_logs() as logs:
-        client.client_send_message(query)
+        client.client_send_message(ipc.QueryView(view="rules"))
         client.client_send_message(ipc.InputActivity(idle_sec=2))
         assert await h.event() == UserInput(2)
     assert logs == []
@@ -859,3 +865,359 @@ async def test_t101_gate_closes_before_transport_close_finishes(h: Harness, monk
         assert await h.event() == TrayLost()
     finally:
         allow_close.set()
+
+
+# ------------------------------------------------------------------ the changes reply (T-098)
+
+_ISSUED_AT = datetime(2026, 4, 15, 19, 30, tzinfo=UTC)
+_QUERY_SEC = 5.0  # BridgeTimings.query_sec, the default the harness uses
+
+
+def change_row(version: int) -> RuleChange:
+    return RuleChange(
+        version=version,
+        ts=_ISSUED_AT.isoformat(),
+        actor_display=f"Parent {version}",
+        action_code=RuleChangeCode.APP_BLOCKED,
+        target="game.exe",
+        params={},
+    )
+
+
+def write_log(path: Path, versions: int) -> RuleChangeStore:
+    """A valid log on disk with one row per version 1..versions."""
+    store = RuleChangeStore(path)
+    snapshot = RulesSnapshot.from_policy(safe_default_policy(child_id="child", now=_ISSUED_AT))
+    store.commit(max(versions, 1), snapshot, tuple(change_row(version) for version in range(1, versions + 1)))
+    return store
+
+
+def audit_view(name: str, *, naive: bool = False) -> RuleChangeView:
+    stamp = _ISSUED_AT.replace(tzinfo=None) if naive else _ISSUED_AT
+    return {
+        "ts": stamp.isoformat(),
+        "actor_display": name,
+        "action_code": RuleChangeCode.APP_BLOCKED.value,
+        "target": "game.exe",
+        "params": {},
+    }
+
+
+def parents(report: ipc.ServiceToTray) -> list[str]:
+    assert isinstance(report, ipc.PolicyChanges)
+    return [item.actor_display for item in report.items]
+
+
+async def changes_harness(
+    tmp_path: Path, store: RuleChangeStore, *, policy_active: bool = False
+) -> AsyncIterator[Harness]:
+    harness = Harness(tmp_path, changes=(store, lambda: policy_active))
+    await harness.bridge.start()
+    try:
+        yield harness
+    finally:
+        await harness.bridge.stop()
+
+
+@pytest.fixture
+def finished_replies(monkeypatch: pytest.MonkeyPatch) -> asyncio.Queue[None]:
+    """One entry per finished changes task (answered, dropped or refused): the barrier for "no reply"."""
+    finished: asyncio.Queue[None] = asyncio.Queue()
+    original = TrayConversation._reply_changes
+
+    async def wrapper(self: TrayConversation, *args: Any) -> None:
+        try:
+            await original(self, *args)
+        finally:
+            finished.put_nowait(None)
+
+    monkeypatch.setattr(TrayConversation, "_reply_changes", wrapper)
+    return finished
+
+
+async def wait_until_idle(source: ConsoleChangesSource) -> None:
+    while source.busy:  # noqa: ASYNC110 - a worker thread's end is not an asyncio event, so poll
+        await asyncio.sleep(0.001)
+
+
+async def reply_task_finished(finished: asyncio.Queue[None]) -> None:
+    await asyncio.wait_for(finished.get(), 2.0)
+
+
+async def assert_nothing_queued(h: Harness, client: FakePipeConnection) -> None:
+    """The next message is the one the test publishes now, so nothing was queued before it."""
+    await h.bus.publish(QuotaWarning(1))
+    assert await client.next_message() == ipc.Warn(minutes_left=1)
+
+
+async def test_nt5_query_changes_answered_on_asking_link(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    async for h in changes_harness(tmp_path, write_log(tmp_path / "log.jsonl", 2)):
+        client = await h.tray()
+        other = h.open_pipe()  # connected, but not the owner of the console tray
+        other.client_send_message(ipc.QueryView(view="changes"))
+        await closed(other)
+
+        def refuse_broadcast(_presence: TrayPresence, _message: ipc.ServiceToTray) -> bool:
+            raise AssertionError("A query reply must go straight to the asking link")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(TrayPresence, "send", refuse_broadcast)
+            client.client_send_message(ipc.QueryView(view="changes"))
+            assert parents(await client.next_message()) == ["Parent 2", "Parent 1"]  # newest first
+        assert other.delivered.empty()
+
+
+async def test_nt5_missing_log_without_policy_gives_empty_reply(tmp_path: Path) -> None:
+    async for h in changes_harness(tmp_path, RuleChangeStore(tmp_path / "missing.jsonl"), policy_active=False):
+        client = await h.tray()
+        client.client_send_message(ipc.QueryView(view="changes"))
+        assert await client.next_message() == ipc.PolicyChanges(items=[])
+
+
+async def test_nt5_missing_log_with_active_policy_sends_no_reply(
+    tmp_path: Path, finished_replies: asyncio.Queue[None]
+) -> None:
+    async for h in changes_harness(tmp_path, RuleChangeStore(tmp_path / "missing.jsonl"), policy_active=True):
+        client = await h.tray()
+        with capture_logs() as logs:
+            client.client_send_message(ipc.QueryView(view="changes"))
+            await reply_task_finished(finished_replies)
+        assert logs == [{"event": "pipe_changes_unavailable", "log_level": "warning"}]
+        await assert_nothing_queued(h, client)
+
+
+async def test_nt5_unreadable_log_sends_no_reply(tmp_path: Path, finished_replies: asyncio.Queue[None]) -> None:
+    unreadable = tmp_path / "log.jsonl"
+    unreadable.mkdir()  # opening a directory as a file fails with an OSError, like a sharing violation
+    async for h in changes_harness(tmp_path, RuleChangeStore(unreadable)):
+        client = await h.tray()
+        with capture_logs() as logs:
+            client.client_send_message(ipc.QueryView(view="changes"))
+            await reply_task_finished(finished_replies)
+        assert logs == [
+            {"event": "pipe_changes_unavailable", "log_level": "warning", "error_type": "RuleChangesUnavailable"}
+        ]
+        await assert_nothing_queued(h, client)
+        assert not client.closed.is_set()  # the connection stays up
+
+
+async def test_nt5_unusable_header_sends_no_reply(tmp_path: Path, finished_replies: asyncio.Queue[None]) -> None:
+    damaged = tmp_path / "log.jsonl"
+    damaged.write_bytes(b"this is not a header\n")
+    async for h in changes_harness(tmp_path, RuleChangeStore(damaged)):
+        client = await h.tray()
+        with capture_logs() as logs:
+            client.client_send_message(ipc.QueryView(view="changes"))
+            await reply_task_finished(finished_replies)
+        assert [log["event"] for log in logs] == ["pipe_changes_unavailable"]
+        await assert_nothing_queued(h, client)
+
+
+async def test_nt5_all_rows_invalid_sends_no_reply(tmp_path: Path, finished_replies: asyncio.Queue[None]) -> None:
+    """Rows that the store accepts but the reply builder rejects must not become a false "no changes"."""
+    store = ScriptedStore(tmp_path, RuleChangesRead((audit_view("a", naive=True), audit_view("b", naive=True)), 1))
+    async for h in changes_harness(tmp_path, store):
+        client = await h.tray()
+        with capture_logs() as logs:
+            client.client_send_message(ipc.QueryView(view="changes"))
+            await reply_task_finished(finished_replies)
+        assert [log["event"] for log in logs] == ["pipe_changes_unavailable"]  # not "rows skipped" as well
+        await assert_nothing_queued(h, client)
+
+
+async def test_nt5_changes_recover_after_transient_oserror(
+    tmp_path: Path, finished_replies: asyncio.Queue[None]
+) -> None:
+    store = ScriptedStore(tmp_path, PermissionError("locked by a scanner"))
+    async for h in changes_harness(tmp_path, store):
+        client = await h.tray()
+        client.client_send_message(ipc.QueryView(view="changes"))
+        await reply_task_finished(finished_replies)  # the failed read is over
+        assert len(store.limits) == 1
+        store.outcome = RuleChangesRead((audit_view("Parent 1"),), 0)
+        h.clock.advance(_QUERY_SEC)  # the next query after the interval is admitted
+        client.client_send_message(ipc.QueryView(view="changes"))
+        assert parents(await client.next_message()) == ["Parent 1"]
+
+
+async def test_nt5_skipped_rows_are_logged_by_count_only(tmp_path: Path) -> None:
+    views = (audit_view("Parent A"), audit_view("Parent B", naive=True), audit_view("Parent C"))
+    async for h in changes_harness(tmp_path, ScriptedStore(tmp_path, RuleChangesRead(views, 2))):
+        client = await h.tray()
+        with capture_logs() as logs:
+            client.client_send_message(ipc.QueryView(view="changes"))
+            assert parents(await client.next_message()) == ["Parent A", "Parent C"]
+        assert logs == [{"event": "pipe_changes_rows_skipped", "log_level": "warning", "count": 3}]
+        assert "Parent" not in repr(logs) and "game.exe" not in repr(logs)
+
+
+async def test_nt1_today_query_does_not_suppress_changes_query(tmp_path: Path) -> None:
+    async for h in changes_harness(tmp_path, write_log(tmp_path / "log.jsonl", 1)):
+        client = await h.tray()
+        client.client_send_message(ipc.QueryView(view="today"))
+        client.client_send_message(ipc.QueryView(view="changes"))
+        assert isinstance(await client.next_message(), ipc.TodayReport)
+        assert parents(await client.next_message()) == ["Parent 1"]
+
+
+async def test_nt1_repeated_changes_query_is_rate_limited(
+    tmp_path: Path, finished_replies: asyncio.Queue[None]
+) -> None:
+    store = ScriptedStore(tmp_path, RuleChangesRead((audit_view("Parent 1"),), 0))
+    async for h in changes_harness(tmp_path, store):
+        client = await h.tray()
+        client.client_send_message(ipc.QueryView(view="changes"))
+        assert parents(await client.next_message()) == ["Parent 1"]
+        await reply_task_finished(finished_replies)
+        for _ in range(3):
+            client.client_send_message(ipc.QueryView(view="changes"))
+        client.client_send_message(ipc.InputActivity(idle_sec=0))
+        assert await h.event() == UserInput(0)
+        await assert_nothing_queued(h, client)
+        assert store.limits == [MAX_FILE_BYTES]  # one read only
+        h.clock.advance(_QUERY_SEC)
+        client.client_send_message(ipc.QueryView(view="changes"))
+        assert parents(await client.next_message()) == ["Parent 1"]
+
+
+async def test_nt1_failed_changes_attempt_still_counts(tmp_path: Path, finished_replies: asyncio.Queue[None]) -> None:
+    store = ScriptedStore(tmp_path, PermissionError("locked"))
+    async for h in changes_harness(tmp_path, store):
+        client = await h.tray()
+        client.client_send_message(ipc.QueryView(view="changes"))
+        await reply_task_finished(finished_replies)
+        for _ in range(5):
+            client.client_send_message(ipc.QueryView(view="changes"))
+        client.client_send_message(ipc.InputActivity(idle_sec=0))
+        assert await h.event() == UserInput(0)
+        assert len(store.limits) == 1  # a tray that keeps asking cannot make the service re-read in a loop
+
+
+async def test_nt1_rejected_changes_query_does_not_slide_the_limit(
+    tmp_path: Path, finished_replies: asyncio.Queue[None]
+) -> None:
+    store = ScriptedStore(tmp_path, RuleChangesRead((audit_view("Parent 1"),), 0))
+    async for h in changes_harness(tmp_path, store):
+        client = await h.tray()
+        client.client_send_message(ipc.QueryView(view="changes"))
+        await client.next_message()
+        await reply_task_finished(finished_replies)
+        h.clock.advance(_QUERY_SEC - 1)
+        client.client_send_message(ipc.QueryView(view="changes"))  # rejected: too early
+        client.client_send_message(ipc.InputActivity(idle_sec=0))
+        assert await h.event() == UserInput(0)
+        h.clock.advance(1)  # one full interval after the ADMITTED query
+        client.client_send_message(ipc.QueryView(view="changes"))
+        assert parents(await client.next_message()) == ["Parent 1"]
+        assert len(store.limits) == 2
+
+
+async def test_nt1_slow_changes_read_does_not_delay_input_reports(tmp_path: Path) -> None:
+    store = ScriptedStore(tmp_path, RuleChangesRead((audit_view("Parent 1"),), 0))
+    async for h in changes_harness(tmp_path, store):
+        client = await h.tray()
+        with blocked(store):
+            client.client_send_message(ipc.QueryView(view="changes"))
+            assert await asyncio.to_thread(store.entered.wait, 2.0)
+            client.client_send_message(ipc.InputActivity(idle_sec=3))
+            client.client_send_message(ipc.ForegroundApp(exe="game.exe"))
+            assert await h.event() == UserInput(3)  # published while the read is still blocked
+            assert await h.event() == ForegroundReported("game.exe")
+        assert parents(await client.next_message()) == ["Parent 1"]
+
+
+async def test_nt1_one_changes_read_in_flight_service_wide(
+    tmp_path: Path, finished_replies: asyncio.Queue[None]
+) -> None:
+    store = ScriptedStore(tmp_path, RuleChangesRead((audit_view("Parent 1"),), 0))
+    async for h in changes_harness(tmp_path, store):
+        source = h.bridge._changes
+        assert isinstance(source, ConsoleChangesSource)
+        first = await h.tray()
+        with blocked(store):
+            first.client_send_message(ipc.QueryView(view="changes"))
+            assert await asyncio.to_thread(store.entered.wait, 2.0)
+            first.client_close()
+            assert await h.event() == TrayLost()
+            second = await h.tray()  # a reconnect while the old worker still runs
+            second.client_send_message(ipc.QueryView(view="changes"))
+            await reply_task_finished(finished_replies)  # the cancelled first task
+            await reply_task_finished(finished_replies)  # the refused second one
+            assert len(store.limits) == 1
+            await assert_nothing_queued(h, second)
+        # A refused query did not move the connection's limit: the same tray may ask again at once.
+        await asyncio.to_thread(store.returned.wait, 2.0)  # the first worker has finished its read
+        await wait_until_idle(source)  # and the loop has seen it finish
+        second.client_send_message(ipc.QueryView(view="changes"))  # at once: the refused query did not count
+        assert parents(await asyncio.wait_for(second.next_message(), 5.0)) == ["Parent 1"]
+        assert len(store.limits) == 2
+
+
+async def test_nt1_changes_task_cancelled_on_close_worker_outlives_it(tmp_path: Path) -> None:
+    store = ScriptedStore(tmp_path, RuleChangesRead((audit_view("Parent 1"),), 0))
+    h = Harness(tmp_path, changes=(store, lambda: False))
+    await h.bridge.start()
+    source = h.bridge._changes
+    assert isinstance(source, ConsoleChangesSource)
+    with blocked(store):
+        client = await h.tray()
+        client.client_send_message(ipc.QueryView(view="changes"))
+        assert await asyncio.to_thread(store.entered.wait, 2.0)
+        await asyncio.wait_for(h.bridge.stop(), 2.0)  # closing does not wait for the blocked thread
+        assert [task for task in asyncio.all_tasks() if task.get_name() == "ogk-pipe-changes"] == []
+        assert source.busy  # the connection and its task are gone, but the worker is still inside its read
+    await asyncio.wait_for(wait_until_idle(source), 2.0)  # the flag clears only when the worker returned
+    assert not source.busy
+
+
+async def test_nt5_changes_reply_dropped_when_console_switches_mid_read(
+    tmp_path: Path, finished_replies: asyncio.Queue[None], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = ScriptedStore(tmp_path, RuleChangesRead((audit_view("Parent 1"),), 0))
+    offered: list[ipc.ServiceToTray] = []
+    real_offer = TrayLink.offer
+
+    def record_offer(link: TrayLink, message: ipc.ServiceToTray) -> bool:
+        if isinstance(message, ipc.PolicyChanges):
+            offered.append(message)
+        return real_offer(link, message)
+
+    monkeypatch.setattr(TrayLink, "offer", record_offer)
+    async for h in changes_harness(tmp_path, store):
+        client = await h.tray()
+        with blocked(store):
+            client.client_send_message(ipc.QueryView(view="changes"))
+            assert await asyncio.to_thread(store.entered.wait, 2.0)
+            h.sessions.set_active(OTHER)  # the console moves to another session during the read
+        await reply_task_finished(finished_replies)
+        assert offered == []  # the result was discarded: nothing was even queued for that link
+        assert client.delivered.empty()
+
+
+async def test_nt5_no_changes_replay_after_reconnect(tmp_path: Path) -> None:
+    log = tmp_path / "log.jsonl"
+    async for h in changes_harness(tmp_path, write_log(log, 1)):
+        first = await h.tray()
+        first.client_send_message(ipc.QueryView(view="changes"))
+        assert parents(await first.next_message()) == ["Parent 1"]
+        first.client_close()
+        assert await h.event() == TrayLost()
+        write_log(log, 2)  # the log changed while the tray was away
+        second = h.open_pipe()
+        assert await h.event() == TrayConnected(CHILD)
+        assert isinstance(await second.next_message(), ipc.StatusUpdate)
+        assert isinstance(await second.next_message(), ipc.TodayReport)
+        await assert_nothing_queued(h, second)  # nothing about changes until the new tray asks
+        second.client_send_message(ipc.QueryView(view="changes"))
+        assert parents(await second.next_message()) == ["Parent 2", "Parent 1"]  # a fresh read, not a replay
+
+
+async def test_nt5_changes_query_without_a_source_gets_no_reply_and_no_error(h: Harness) -> None:
+    client = await h.tray()
+    with capture_logs() as logs:
+        client.client_send_message(ipc.QueryView(view="changes"))
+        client.client_send_message(ipc.InputActivity(idle_sec=2))
+        assert await h.event() == UserInput(2)
+    assert logs == []
+    await assert_nothing_queued(h, client)
+    assert not client.closed.is_set()

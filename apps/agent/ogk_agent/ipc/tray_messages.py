@@ -8,9 +8,14 @@ Owner: SV-Client · Task: T-015, T-090
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import re
+from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
 from typing import Literal
 
+from ogk_core.domain.policy import HOSTNAME_PATTERN
+from ogk_core.domain.rule_diff import RuleChangeView, RuleParam
+from ogk_core.domain.schedule import MINUTES_PER_DAY
 from ogk_core.domain.today_usage import UsageRow
 from ogk_core.protocol import ipc
 
@@ -122,3 +127,136 @@ def today_report(rows: Sequence[UsageRow]) -> ipc.TodayReport:
     if len(ipc.frame(report)) - 4 > ipc.MAX_FRAME:
         raise ValueError("IPC message too large")
     return report
+
+
+def _is_int_in_range(value: RuleParam, low: int, high: int) -> bool:
+    # A boolean compares like 0 or 1 in Python, but it is not a number of minutes or slots.
+    return type(value) is int and low <= value <= high
+
+
+def _is_minutes(value: RuleParam) -> bool:
+    return _is_int_in_range(value, 0, MINUTES_PER_DAY)
+
+
+def _is_budget_minutes(value: RuleParam) -> bool:
+    return value is None or _is_minutes(value)
+
+
+_MAX_COUNTER = 2**31 - 1
+
+
+def _is_positive_int(value: RuleParam) -> bool:
+    # An upper bound too: a version or a count never needs more than 31 bits.
+    return type(value) is int and 0 < value <= _MAX_COUNTER
+
+
+_CATEGORY_PATTERN = re.compile(r"[a-z][a-z0-9_]{0,31}")
+_DOMAIN_TARGET = re.compile(HOSTNAME_PATTERN)
+_APP_TARGET = re.compile(r"[^/\\:\x00]+")
+_COMMAND_TARGET = re.compile(r"[^\x00-\x1f\x7f]+")  # no control characters, no line breaks
+
+# Each entry holds a target pattern (None clears the target) and checks for the allowed keys.
+_CHANGE_ALLOWLIST: dict[str, tuple[re.Pattern[str] | None, dict[str, Callable[[RuleParam], bool]]]] = {
+    "policy.first_applied": (None, {}),
+    "policy.quota_updated": (
+        None,
+        {"day_type": lambda value: value in ("weekday", "weekend"), "from_min": _is_minutes, "to_min": _is_minutes},
+    ),
+    "policy.schedule_updated": (
+        None,
+        {
+            "day": lambda value: _is_int_in_range(value, 0, 6),
+            "slots_opened": lambda value: _is_int_in_range(value, 0, 48),
+            "slots_closed": lambda value: _is_int_in_range(value, 0, 48),
+        },
+    ),
+    "policy.budget_updated": (
+        None,
+        {
+            "category": lambda value: isinstance(value, str) and _CATEGORY_PATTERN.fullmatch(value) is not None,
+            "from_min": _is_budget_minutes,
+            "to_min": _is_budget_minutes,
+        },
+    ),
+    "policy.domain_blocked": (_DOMAIN_TARGET, {}),
+    "policy.domain_unblocked": (_DOMAIN_TARGET, {}),
+    "policy.app_blocked": (_APP_TARGET, {}),
+    "policy.app_unblocked": (_APP_TARGET, {}),
+    "policy.category_blocked": (_CATEGORY_PATTERN, {}),
+    "policy.category_unblocked": (_CATEGORY_PATTERN, {}),
+    "policy.safesearch_updated": (
+        None,
+        {
+            "from_level": lambda value: value in ("off", "moderate", "strict"),
+            "to_level": lambda value: value in ("off", "moderate", "strict"),
+        },
+    ),
+    "policy.*": (
+        None,
+        {
+            "merged": lambda value: isinstance(value, bool),
+            "from_version": _is_positive_int,
+            "to_version": _is_positive_int,
+        },
+    ),
+    "command.unlock": (_COMMAND_TARGET, {"minutes": _is_minutes}),
+    "command.add_minutes": (_COMMAND_TARGET, {"minutes": _is_minutes}),
+    "command.*": (_COMMAND_TARGET, {"actor_assumed": lambda value: isinstance(value, bool)}),
+    "*": (None, {"count": _is_positive_int}),
+}
+
+
+def _changes_item(view: RuleChangeView) -> ipc.AuditItemView:
+    raw_ts = view.get("ts")
+    # The wire model also accepts Unix time. Check the stored text first so a number cannot become a date.
+    if not isinstance(raw_ts, str) or datetime.fromisoformat(raw_ts).utcoffset() is None:
+        raise ValueError("Expected an ISO timestamp with an offset")
+    try:
+        datetime.fromisoformat(raw_ts).astimezone(UTC)
+    except OverflowError:
+        # Year 1 with a positive offset has no UTC time; whoever sorts by instant later would crash.
+        raise ValueError("Timestamp has no UTC equivalent") from None
+    item = ipc.AuditItemView.model_validate(view)
+    family, _, _ = item.action_code.partition(".")
+    family_target, family_checks = _CHANGE_ALLOWLIST.get(f"{family}.*", (None, {}))
+    target_pattern, code_checks = _CHANGE_ALLOWLIST.get(item.action_code, (family_target, {}))
+    checks = family_checks | code_checks
+    # A collapsed change gives a total in place of individual subjects.
+    if not item.target:
+        checks |= _CHANGE_ALLOWLIST["*"][1]
+    raw_params = view.get("params", {})
+    params = {key: raw_params[key] for key, check in checks.items() if key in raw_params and check(raw_params[key])}
+    target = item.target
+    if target_pattern is None or not target.strip() or target_pattern.fullmatch(target) is None:
+        target = ""
+    return item.model_copy(update={"params": params, "target": target})
+
+
+_MAX_CHANGES = 100  # the tray shows at most this many items
+
+
+def changes_report(views: Sequence[RuleChangeView], *, total_rejected: int = 0) -> tuple[ipc.PolicyChanges, int]:
+    """Build one frame from newest-first views and add invalid views to the rejected count.
+
+    Rows are examined newest first until 100 valid ones are found, so older valid rows backfill rejected
+    ones and a huge log is never validated in full. The returned count covers the rows examined.
+    """
+    items: list[ipc.AuditItemView] = []
+    for view in views:
+        if len(items) >= _MAX_CHANGES:
+            break  # enough valid rows: the older ones are not examined, so they are not counted as rejected
+        try:
+            items.append(_changes_item(view))
+        except ValueError:
+            total_rejected += 1
+
+    # Removing only the oldest item each time keeps the longest prefix that fits.
+    report = ipc.PolicyChanges(items=items)
+    had_items = bool(items)
+    while items and len(report.model_dump_json().encode("utf-8")) > ipc.MAX_FRAME:
+        items.pop()
+        report = ipc.PolicyChanges(items=items)
+    if had_items and not items:
+        # Never an empty list here: it would tell the child "nothing changed" about a log that has rows.
+        raise ValueError("IPC message too large")
+    return report, total_rejected
