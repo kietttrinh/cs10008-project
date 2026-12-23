@@ -8,9 +8,10 @@ agent. A late ack of a command that has expired is still recorded: what the agen
 the lazy expiry.
 
 An id that matches no stored command may be a ``deprovision`` (T-094): it closes the device's removal
-instead, and the last ``done`` of an idle PC revokes it in the same transaction.
+instead, and the last ``done`` of an idle PC revokes it in the same transaction. Otherwise it may be a
+``purge`` (T-046): ``done`` deletes the ``history_purge`` row, which reopens the PC's uploads for that child.
 
-Owner: SV-Server · Task: T-044, T-094
+Owner: SV-Server · Task: T-044, T-046, T-094
 """
 
 from __future__ import annotations
@@ -43,6 +44,8 @@ class AckCommand:
                 changed = removal is not None
                 if removal is not None and removal.done_at is not None and await finished(uow, device.id):
                     retired = await retire_device(uow, device.id, DEPROVISIONED)
+                if removal is None:
+                    changed = await uow.purges.close(device.id, cmd_id, ack.result, ack.code, now) is not None
             await uow.commit()
         if changed:
             log.info("command_acked", cmd_id=str(cmd_id), code=ack.code, status=ack.result)

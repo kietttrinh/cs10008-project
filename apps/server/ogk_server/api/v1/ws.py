@@ -25,6 +25,7 @@ from fastapi import APIRouter, WebSocket
 from fastapi.security.utils import get_authorization_scheme_param
 
 from ogk_server.application.heartbeat import MAX_PENDING
+from ogk_server.application.history import PurgeDelivery
 from ogk_server.application.ports import DeviceRecord
 from ogk_server.application.removals import RemovalDelivery
 from ogk_server.auth.deps import active_device
@@ -87,9 +88,9 @@ async def _replay_pending(websocket: WebSocket, conn: AgentConnection) -> None:
     A command sent while the PC was between connections, or into a half-open socket, would otherwise wait
     for the next 55 s heartbeat. Registered first, read second: a command pushed in between is held by the
     connection, then sent once and in ``issued_at`` order with the replayed ones (review #123). Best effort.
-    Unexpired ``deprovision`` commands are picked first, so they count first against ``MAX_PENDING`` (T-094),
-    but are sent in that same ``issued_at`` order; this read-only transaction never mints one, the next
-    heartbeat does.
+    Unexpired ``deprovision`` (T-094) and then ``purge`` (T-046) commands are picked first, so they count
+    first against ``MAX_PENDING``, but are sent in that same ``issued_at`` order; this read-only transaction
+    never mints one, the next heartbeat does.
     """
     state = websocket.app.state
     frames: list[str] = []
@@ -97,9 +98,11 @@ async def _replay_pending(websocket: WebSocket, conn: AgentConnection) -> None:
         now = state.clock.wall()
         reader = SqlUnitOfWork(state.db.read_sessions, state.clock, read_only=True)
         async with reader as uow:
-            removals = (await RemovalDelivery(state.command_signer).for_replay(uow, conn.device_id, now))[:MAX_PENDING]
-            pending = await uow.commands.pending_for_device(conn.device_id, now, MAX_PENDING - len(removals))
-        envelopes = [*removals, *(state.command_signer.sign(record) for record in pending)]
+            signed = await RemovalDelivery(state.command_signer).for_replay(uow, conn.device_id, now)
+            signed += await PurgeDelivery(state.command_signer).for_replay(uow, conn.device_id, now)
+            signed = signed[:MAX_PENDING]
+            pending = await uow.commands.pending_for_device(conn.device_id, now, MAX_PENDING - len(signed))
+        envelopes = [*signed, *(state.command_signer.sign(record) for record in pending)]
         frames = [envelope.model_dump_json() for envelope in envelopes]
     except Exception:  # the heartbeat still carries them
         log.warning("agent_socket_replay_failed", device_id=str(conn.device_id))

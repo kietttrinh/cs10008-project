@@ -479,7 +479,7 @@ class DeviceRepo(Protocol):
     async def revoke_active_by_fingerprint(self, fingerprint_hash: str) -> uuid.UUID | None:
         """Reinstall on the same machine: revoke its active device, if any, and return its id.
 
-        Like every revoke it deletes the device's bindings and removal rows (T-084 D10.1: siblings are
+        Like every revoke it deletes the device's bindings, removal and purge rows (T-084 D10.1: siblings are
         not carried over to the new device).
 
         System action during pairing; the fingerprint is ``SHA256(MachineGuid || install_salt)``
@@ -512,8 +512,8 @@ class DeviceRepo(Protocol):
 
         ``system`` (operator CLI, pairing): any device; ``parent``: only their own devices
         (else False, nothing changes); other roles: ``NotFound``. A revoke deletes the device's
-        ``device_profile`` and ``device_removal`` rows in the same transaction (T-094), because a status
-        change does not trigger the cascade.
+        ``device_profile``, ``device_removal`` (T-094) and ``history_purge`` (T-046) rows in the same
+        transaction, because a status change does not trigger the cascade.
         """
         ...
 

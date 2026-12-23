@@ -35,8 +35,10 @@ async def remove_binding(
 ) -> SignedEnvelope:
     """Open the removal of an already deleted binding and mint its first command, in ``uow``'s transaction.
 
-    Shared by every unbinding path (the parent's route now; child and account deletion later, T-046).
+    Shared by every unbinding path (the parent's route, account deletion T-046). An open ``purge`` of the
+    pair goes: the ``deprovision`` erases everything of the child on that PC (T-046).
     """
+    await uow.purges.delete(device_id, child_id)
     await uow.removals.upsert(device_id, child_id, now)
     cmd_id = uuid.uuid4()
     await uow.removals.mint(device_id, child_id, None, cmd_id, now)

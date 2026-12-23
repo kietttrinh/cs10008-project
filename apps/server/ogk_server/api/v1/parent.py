@@ -303,7 +303,7 @@ async def clear_child_history(
     ip: str = Depends(client_ip),
     use_case: ClearChildHistory = Depends(get_clear_history),  # noqa: B008
 ) -> ClearHistoryResponse:
-    """ "Delete all my child's data" (F3.4, T-046): 202 ``{devices}``, no request body.
+    """The parent's "Delete all my child's data" (F3.4, T-046): 202 ``{devices}``, no request body.
 
     401 no session; 403 ``csrf_failed``; 404 not your child; 422 a malformed id; 429 too many requests.
     The history is gone on the server when this answers; each PC clears its queue when its ``purge``

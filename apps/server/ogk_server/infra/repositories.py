@@ -56,6 +56,7 @@ from ogk_server.infra.models import (
     DeviceProfile,
     DeviceRemoval,
     EnrollCode,
+    HistoryPurge,
     Parent,
     Policy,
     RefreshToken,
@@ -206,6 +207,7 @@ class SqlDeviceRepo:
         """Every revoke path ends here: a status change does not cascade, so drop the join rows (T-094)."""
         await self._s.execute(delete(DeviceProfile).where(DeviceProfile.device_id == device_id))
         await self._s.execute(delete(DeviceRemoval).where(DeviceRemoval.device_id == device_id))
+        await self._s.execute(delete(HistoryPurge).where(HistoryPurge.device_id == device_id))  # T-046
         self.revoked.add(device_id)
 
     async def record_heartbeat(
