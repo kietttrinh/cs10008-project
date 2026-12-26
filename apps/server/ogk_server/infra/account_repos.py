@@ -163,6 +163,12 @@ class SqlParentRepo:
         cleared = {"totp_secret_enc": None, "totp_enabled_at": None, "totp_last_step": None, "totp_locked_until": None}
         return await _rows_changed(self._s, stmt.values(**cleared, totp_failures=0)) == 1
 
+    async def set_locale(self, actor: Actor, locale: str) -> None:
+        if actor.role != "parent":
+            raise NotFound
+        stmt = update(Parent).where(Parent.id == actor.id).values(locale=locale)
+        await self._s.execute(stmt.execution_options(synchronize_session=False))
+
     async def set_pw_hash(self, parent_id: uuid.UUID, pw_hash: str) -> None:
         stmt = update(Parent).where(Parent.id == parent_id).values(pw_hash=pw_hash)
         await self._s.execute(stmt.execution_options(synchronize_session=False))

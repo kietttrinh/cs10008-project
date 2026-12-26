@@ -369,6 +369,18 @@ class ChildProfile:
     display_name_enc: str
 
 
+@dataclass(frozen=True)
+class ChildListRow:
+    """One child of the acting parent, for the dashboard header. The name is encrypted.
+
+    Owner: SV-Server · Task: T-104
+    """
+
+    id: uuid.UUID
+    display_name_enc: str
+    age_preset: str
+
+
 class ChildRepo(Protocol):
     async def get_owned(self, child_id: uuid.UUID, actor: Actor) -> ChildRecord:
         """The child if ``actor`` may see it; ``NotFound`` otherwise. There is no ``get`` without an actor."""
@@ -399,6 +411,10 @@ class ChildRepo(Protocol):
         """How many children ``actor`` has (parent only, else ``NotFound``)."""
         ...
 
+    async def list_of(self, actor: Actor) -> list[ChildListRow]:
+        """All children of ``actor`` in no useful order (parent only, else ``NotFound``)."""
+        ...
+
 
 class ParentRepo(Protocol):
     """Accounts. Login runs before there is an actor, so the login methods take the id it found."""
@@ -423,6 +439,10 @@ class ParentRepo(Protocol):
         ...
 
     async def reset_failures(self, parent_id: uuid.UUID) -> None: ...
+
+    async def set_locale(self, actor: Actor, locale: str) -> None:
+        """The dashboard language of the acting parent's own account (parent only, else ``NotFound``)."""
+        ...
 
     async def set_pw_hash(self, parent_id: uuid.UUID, pw_hash: str) -> None:
         """Replace the password hash (rehash at login; T-085 password reset)."""

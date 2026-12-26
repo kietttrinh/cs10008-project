@@ -73,6 +73,8 @@ from ogk_server.infra.rate_limit import TokenBucketLimiter
 from ogk_server.infra.uow import SqlUnitOfWork
 from ogk_server.infra.ws_hub import CLOSE_GOING_AWAY, InMemoryCommandHub
 from ogk_server.settings import DEFAULT_MAX_BODY_BYTES, Settings, load_server_keys
+from ogk_server.web.pages import router as dashboard_pages
+from ogk_server.web.routes import demo as web_demo
 from ogk_server.web.routes import pages as web_pages
 from ogk_server.web.routes import router as web_router
 from ogk_server.web.security_page import router as security_router
@@ -156,8 +158,12 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
     app.include_router(reset_request_router, prefix="/api/v1")
     app.include_router(reset_confirm_router, prefix="/api/v1")
     app.include_router(web_router)
+    app.state.demo_pages = dev
+    if dev:
+        app.include_router(web_demo)  # fixture pages that save nothing: never next to real accounts (T-104)
     app.include_router(web_pages)
     app.include_router(security_router)
+    app.include_router(dashboard_pages)
     return app
 
 

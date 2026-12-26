@@ -84,6 +84,11 @@ class ChildTodayVM:
     # False: no app_stop / domain_query row today, so the page says "no data yet" instead of 0 min (T-041).
     has_app_data: bool = True
     has_web_data: bool = True
+    # T-104. `day`: ISO local day shown. `max_day`: the child's local today, the right end of the day strip.
+    # `is_today` False: usage of a past day; quota, devices and commands describe now, so the page hides them.
+    day: str = ""
+    max_day: str = ""
+    is_today: bool = True
 
 
 @dataclass(frozen=True)
@@ -93,6 +98,7 @@ class WeekVM:
     seconds_per_day: list[int]
     seconds_per_category: dict[str, int]
     has_app_data: bool = True  # False: no app_stop row in the 7 days (T-041)
+    max_day: str = ""  # the child's local today: later days have not begun and do not count in the average (T-104)
 
 
 @dataclass(frozen=True)

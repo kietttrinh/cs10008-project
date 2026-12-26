@@ -5,8 +5,8 @@
 <div class="page-head">
   <h1>{{ t('dash.reports.week_title', name=child_name) }}</h1>
   <div class="tab-bar" role="tablist" aria-label="{{ t('dash.nav.label') }}">
-    <a class="tab-pill" href="/web/demo/today{{ lang_qs | default('') }}">{{ t('dash.reports.tab_today') }}</a>
-    <a class="tab-pill" href="/web/demo/report-week{{ lang_qs | default('') }}" aria-current="page">{{ t('dash.reports.tab_week') }}</a>
+    <a class="tab-pill" href="{{ urls.today }}{{ lang_qs | default('') }}">{{ t('dash.reports.tab_today') }}</a>
+    <a class="tab-pill" href="{{ urls.week }}{{ lang_qs | default('') }}" aria-current="page">{{ t('dash.reports.tab_week') }}</a>
   </div>
 </div>
 

@@ -170,3 +170,19 @@ async def test_f5_login_page_token_opens_the_code_step(call: Call, app: FastAPI,
     }
     response = await call("POST", "/api/v1/auth/login/code", json={"code": _code(clock)}, headers=headers)
     assert response.status_code == 200, response.text
+
+
+async def test_f5_login_page_keeps_next_during_the_code_step(call: Call, app: FastAPI, clock: FixedClock) -> None:
+    """The pages of T-104 redirect only a full session: a waiting ticket gets the code form, with ``next``."""
+    target = "/children/11111111-1111-1111-1111-111111111111/week"
+    ticket = await _password_step(call, app)
+    waiting = await call(
+        "GET", f"/login?next={target}", headers={"Cookie": f"__Host-ogk_mfa={ticket}; ogk_sid={ticket}"}
+    )
+    assert waiting.status_code == 200
+    assert 'action="/api/v1/auth/login/code"' in waiting.text and f'data-next-url="{target}"' in waiting.text
+
+    match = SID_SET.fullmatch((await _code_step(call, app, ticket, _code(clock))).headers.get_list("set-cookie")[0])
+    assert match
+    done = await call("GET", f"/login?next={target}", headers={"Cookie": f"ogk_sid={match.group(1)}"})
+    assert (done.status_code, done.headers["location"]) == (303, target)
