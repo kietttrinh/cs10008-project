@@ -11,12 +11,14 @@ from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from ogk_server.application.ports import RETENTION_PRUNED, Actor
+from ogk_server.application.ports import RETENTION_PRUNED, Actor, EncryptedColumn
 from ogk_server.application.retention import STEPS, ApplyRetention
 from ogk_server.auth.email_lookup import EmailHasher
 from ogk_server.infra.audit import SqlAuditRepo
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
+from ogk_server.infra.field_cipher import AesGcmFieldCipher
+from ogk_server.infra.mail import FakeMailSender
 from ogk_server.infra.models import (
     AUDIT_TRIGGERS_SQLITE,
     AuditLog,
@@ -25,7 +27,9 @@ from ogk_server.infra.models import (
     Device,
     DeviceProfile,
     Parent,
+    ParentSession,
     PasswordReset,
+    RecoveryCode,
     SignupRequest,
 )
 from ogk_server.infra.uow import SqlUnitOfWork
@@ -509,3 +513,73 @@ def test_f5_delete_account_output_has_no_pii(database: pathlib.Path, capsys: pyt
     out = dry + done + again
     for secret in (EMAIL, "AN-PC", "An", "Mẹ", EmailHasher(LOOKUP_KEY).hash(EMAIL)):
         assert secret not in out
+
+
+# --- disable-totp (T-099) -----------------------------------------------------------------------
+
+
+@pytest.fixture
+def totp_on(database: pathlib.Path) -> pathlib.Path:
+    """TOTP on and locked, a recovery code, a session and a pending second step."""
+    (parent,) = _rows(database, Parent)
+    cipher = AesGcmFieldCipher(pathlib.Path(os.environ["OGK_DATA_KEY_FILE"]).read_bytes())
+    later = datetime.now(UTC) + timedelta(minutes=5)
+    engine = create_engine(f"sqlite:///{database}")
+    with Session(engine) as session, session.begin():
+        row = session.get_one(Parent, parent.id)
+        row.email_enc = cipher.encrypt(EncryptedColumn.PARENT_EMAIL, parent.id, EMAIL)
+        row.totp_secret_enc = "sealed"  # pragma: allowlist secret (placeholder)
+        row.totp_enabled_at, row.totp_last_step, row.totp_locked_until = datetime.now(UTC), 5, later
+        session.add(RecoveryCode(code_hash="c" * 64, parent_id=parent.id))
+        for id_hash, pending in (("1" * 64, False), ("2" * 64, True)):
+            session.add(
+                ParentSession(
+                    id_hash=id_hash, parent_id=parent.id, expires_at=later, csrf_secret="x", mfa_pending=pending
+                )
+            )
+    engine.dispose()
+    return database
+
+
+def _disable(email: str = EMAIL) -> int:
+    return int(tool.main(["disable-totp"], stdin=io.StringIO(email + "\n")))
+
+
+@pytest.mark.parametrize("smtp", [True, False])
+def test_cli_disable_totp(
+    totp_on: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], smtp: bool
+) -> None:
+    mailer = FakeMailSender()
+    monkeypatch.setattr(tool, "smtp_sender", lambda *_: mailer if smtp else None)
+    (before,) = _rows(totp_on, Parent)
+    assert _disable() == 0
+    (after,) = _rows(totp_on, Parent)
+    assert (after.totp_secret_enc, after.totp_enabled_at, after.totp_last_step, after.totp_locked_until) == (None,) * 4
+    assert (after.pw_hash, after.failed_logins) == (before.pw_hash, 4)
+    assert _rows(totp_on, RecoveryCode) == [] and _rows(totp_on, ParentSession) == []
+    ((action, role, new),) = [(r.action, r.actor_role, r.new_value) for r in _rows(totp_on, AuditLog)]
+    assert (action, role, new) == ("account.totp_disabled", "system", {"via": "cli", "operator": "alice"})
+    assert [(m.to, m.purpose) for m in mailer.sent] == ([(EMAIL, "totp_disabled")] if smtp else [])
+    out = capsys.readouterr().out
+    assert ("NO mail was sent" in out) is not smtp
+    assert EMAIL not in out and after.email_hash not in out
+
+
+def test_cli_disable_totp_without_totp_changes_nothing(
+    database: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _disable() == 1
+    known = capsys.readouterr().out
+    assert _disable("nobody@ogk.example") == 1
+    assert capsys.readouterr().out == known
+    assert _rows(database, AuditLog) == []
+
+
+def test_cli_disable_totp_works_when_the_email_cannot_be_decrypted(
+    totp_on: pathlib.Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(tool, "smtp_sender", lambda *_: FakeMailSender())
+    path = pathlib.Path(os.environ["OGK_DATA_KEY_FILE"])
+    path.write_bytes(os.urandom(32))  # the old key is lost
+    assert _disable() == 0
+    assert "NO mail was sent" in capsys.readouterr().out

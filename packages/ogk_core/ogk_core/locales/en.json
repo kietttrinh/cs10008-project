@@ -260,6 +260,8 @@
   "mail.reset.body": "Someone (probably you) asked to reset your OGK password. Open this link in your phone's browser within {minutes} minutes; it works only once:\n{link}\nIf you did not ask for this, ignore this email; your password has not changed. OGK never asks for your password by email.",
   "mail.password_changed.subject": "OGK: your password was changed",
   "mail.password_changed.body": "Your OGK password was changed at {time}. If this was not you, contact your organization's OGK operator right away: {contact}.",
+  "mail.totp_disabled.subject": "OGK: two-step verification was turned off",
+  "mail.totp_disabled.body": "At your support request, your organization's OGK operator turned off two-step verification (the code from your authenticator app) for your account at {time}. You now log in with your password only; turn two-step verification on again in the settings. If you did not ask for this, contact them right away: {contact}.",
   "installer.consent.title": "Parent / Legal Guardian Consent",
   "installer.consent.body": "OGK is a transparent computer-time management app for children. The OGKService Windows service enforces rules only while the tray icon is present; with no tray icon, enforcement is suspended (NT1).\nAll collected data is documented in PRIVACY.md shipped in the installation folder.\nMachine-wide settings changed during installation: registers the OGKService Windows service (automatic start), points DNS to the local filter while the service runs, and enables HideFastUserSwitching.\nYou can uninstall at any time from Windows Apps & features; the uninstaller restores every setting OGK changed.",
   "installer.consent.confirm_prompt": "I am the parent or legal guardian of this child and I agree",

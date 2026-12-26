@@ -66,13 +66,13 @@ from ogk_server.infra.db import SCHEMA_REVISION, Database
 from ogk_server.infra.event_quota import DailyEventQuota
 from ogk_server.infra.field_cipher import AesGcmFieldCipher
 from ogk_server.infra.logging_setup import configure_logging
-from ogk_server.infra.mail import SmtpConfig, SmtpMailSender, ehlo_name
+from ogk_server.infra.mail import smtp_sender
 from ogk_server.infra.nudger import HubPolicyNudger
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.rate_limit import TokenBucketLimiter
 from ogk_server.infra.uow import SqlUnitOfWork
 from ogk_server.infra.ws_hub import CLOSE_GOING_AWAY, InMemoryCommandHub
-from ogk_server.settings import DEFAULT_MAX_BODY_BYTES, Settings, load_server_keys, load_smtp_password
+from ogk_server.settings import DEFAULT_MAX_BODY_BYTES, Settings, load_server_keys
 from ogk_server.web.routes import pages as web_pages
 from ogk_server.web.routes import router as web_router
 from ogk_server.web.security_page import router as security_router
@@ -245,7 +245,7 @@ def _wire_mail(state: State, settings: Settings, clock: Clock) -> None:
     state.registration_open = settings.registration_open
     if settings.registration == "open" and not settings.mail_enabled:
         log.warning("registration_closed_no_smtp")  # the email cannot be proven without mail (§3.4)
-    state.mailer = _smtp_sender(settings, clock)
+    state.mailer = smtp_sender(settings, clock)
     state.mail_outbox = None if state.mailer is None else MailOutbox(state.mailer)  # jobs never wait for SMTP
     state.mail_texts = MailTexts(settings.mail_timezone, settings.operator_contact or "")
     state.mail_jobs = MailJobQueue()
@@ -258,21 +258,6 @@ def _wire_mail(state: State, settings: Settings, clock: Clock) -> None:
     state.signup_confirm_limiter = TokenBucketLimiter(capacity=SIGNUP_CONFIRM_PER_MINUTE, period_sec=60, clock=clock)
     state.reset_request_limiter = TokenBucketLimiter(capacity=RESET_REQUEST_PER_MINUTE, period_sec=60, clock=clock)
     state.reset_confirm_limiter = TokenBucketLimiter(capacity=RESET_CONFIRM_PER_MINUTE, period_sec=60, clock=clock)
-
-
-def _smtp_sender(settings: Settings, clock: Clock) -> SmtpMailSender | None:
-    if settings.smtp_host is None or settings.smtp_from is None:
-        return None
-    config = SmtpConfig(
-        host=settings.smtp_host,
-        port=settings.smtp_port,
-        security=settings.smtp_security,
-        username=settings.smtp_username,
-        password=load_smtp_password(settings),  # mode-600 file, like the key files
-        sender=settings.smtp_from,
-        ehlo_name=ehlo_name(settings.public_origin),
-    )
-    return SmtpMailSender(config, clock)
 
 
 def _wire_limiters(state: State, clock: Clock) -> None:

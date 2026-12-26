@@ -645,7 +645,7 @@ class PasswordHasher(Protocol):
     async def hash(self, password: str) -> str: ...
 
 
-MailPurpose = Literal["signup", "reset", "password_changed"]
+MailPurpose = Literal["signup", "reset", "password_changed", "totp_disabled"]
 
 
 @dataclass(frozen=True)

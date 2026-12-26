@@ -6,16 +6,22 @@ Run on the server host as the service user, with the server's ``OGK_*`` environm
     sudo -u ogk uv run python tools/ogk_admin.py revoke-device <device-id>
     sudo -u ogk uv run python tools/ogk_admin.py unlock-parent      # then type the email
     sudo -u ogk uv run python tools/ogk_admin.py reset-limit        # then type the email
+    sudo -u ogk uv run python tools/ogk_admin.py disable-totp       # then type the email
     sudo -u ogk uv run python tools/ogk_admin.py verify-audit [--anchor SEQ:HASH:DATE]
     sudo -u ogk uv run python tools/ogk_admin.py delete-account [--yes]   # then type the email
 
-``unlock-parent``, ``reset-limit`` and ``delete-account`` read the parent's email from standard input,
+``unlock-parent``, ``reset-limit``, ``disable-totp`` and ``delete-account`` read the parent's email from standard input,
 never from the command line: an argument would land in the sudo log, ``ps`` and the shell history
 (privacy review of T-050, spec T-085 D7, spec T-046 D6). Type it at the prompt: ``echo <email> |``
 would put it in the shell history too (review #145).
 
 ``reset-limit`` lets one address get signup or reset mail again: it deletes the used and expired link
 rows the per-address and per-account limits count, keeps a live link, and sends nothing.
+
+``disable-totp`` is for a parent who lost both the authenticator and the recovery codes (T-099). Check
+who is asking first, in person or by calling a number the organization already holds, never by email
+alone. It turns two-step verification off, ends every session, keeps the password and mails the parent.
+An unknown email and an account without two-step verification print the same line (exit 1).
 
 ``delete-account`` without ``--yes`` only counts (children, devices, devices still active). With
 ``--yes`` it runs phase 1 (spec T-046, T-085 §3.10 item 2): the account can no longer log in, and every
@@ -35,9 +41,9 @@ instead of a mismatch; a ``seq:hash`` without it never is (T-046). A malformed a
 Every change is audited as actor ``system`` with ``via = "cli"`` and ``operator = $SUDO_USER``.
 Nothing printed or logged contains an email, an email or password hash, a token or a code; the only
 hashes printed are audit-chain row hashes from ``verify-audit``, which are integrity data, not secrets
-(review #138). A later task adds ``disable-totp`` (T-099).
+(review #138).
 
-Owner: SV-Server · Task: T-046, T-047, T-050, T-085
+Owner: SV-Server · Task: T-046, T-047, T-050, T-085, T-099
 """
 
 from __future__ import annotations
@@ -52,14 +58,17 @@ from datetime import date
 from typing import TextIO
 
 from ogk_server.application.command_envelope import CommandSigner
+from ogk_server.application.mail_messages import MailTexts
 from ogk_server.application.operator import (
     AuditAnchor,
     AuditVerification,
     DeletionStatus,
     ListDevices,
+    OperatorDisableTotp,
     RequestAccountDeletion,
     ResetMailLimits,
     RevokeDevice,
+    TotpDisabled,
     UnlockParent,
     VerifyAudit,
 )
@@ -67,6 +76,7 @@ from ogk_server.auth.email_lookup import EmailHasher
 from ogk_server.infra.clock import SystemClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.field_cipher import AesGcmFieldCipher
+from ogk_server.infra.mail import smtp_sender
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.uow import SqlUnitOfWork
 from ogk_server.settings import LOOKUP_KEY_LEN, Settings, load_raw_key, load_server_keys
@@ -99,10 +109,11 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
     verify = commands.add_parser("verify-audit", help="check the audit hash chain (prints counts and hashes only)")
     verify.add_argument("--anchor", type=_anchor, metavar="SEQ:HASH:DATE", help="the anchor noted from an earlier run")
     commands.add_parser("reset-limit", help="let one address get signup or reset mail again (email on stdin)")
+    commands.add_parser("disable-totp", help="turn off two-step verification of one account (email on stdin)")
     return parser.parse_args(argv)
 
 
-EMAIL_COMMANDS = frozenset({"unlock-parent", "reset-limit", "delete-account"})
+EMAIL_COMMANDS = frozenset({"unlock-parent", "reset-limit", "disable-totp", "delete-account"})
 NO_ACCOUNT = "no account to delete"
 
 
@@ -115,6 +126,13 @@ def _deletion_lines(status: DeletionStatus, confirmed: bool) -> list[str]:
         return [*lines, "nothing changed: run again with --yes to delete this account"]
     lines.append(f"deletion requested: waiting for {len(status.waiting)} devices to clean up")
     return [*lines, *(f"waiting  {device_id}" for device_id in status.waiting)]
+
+
+def _totp_lines(result: TotpDisabled) -> list[str]:
+    if not result.disabled:
+        return ["nothing changed: no account with two-step verification"]
+    mail = "the parent was told by mail" if result.mailed else "NO mail was sent: tell the parent yourself"
+    return ["two-step verification is off and every session has ended", mail]
 
 
 def _verification_lines(result: AuditVerification) -> list[str]:
@@ -166,6 +184,11 @@ async def _run(args: argparse.Namespace, settings: Settings, email: str = "") ->
         if args.command == "reset-limit":
             await ResetMailLimits(uow, emails, clock, sudo_user)(email)
             return ["done: this address can get signup or reset mail again once its live link, if any, expires"], 0
+        if args.command == "disable-totp":
+            texts = MailTexts(settings.mail_timezone, settings.operator_contact or "")
+            cipher, mailer = AesGcmFieldCipher(load_server_keys(settings).data), smtp_sender(settings, clock)
+            done = await OperatorDisableTotp(uow, emails, cipher, mailer, texts, clock, sudo_user)(email)
+            return _totp_lines(done), 0 if done.disabled else 1
         if args.command == "delete-account":
             signer = _command_signer(settings)
             status = await RequestAccountDeletion(uow, signer, emails, clock, sudo_user)(email, args.yes)
