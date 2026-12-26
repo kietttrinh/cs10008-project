@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Coroutine
-from datetime import date
+from datetime import date, tzinfo
 from typing import Any
 from urllib.parse import urlencode
 
@@ -25,6 +25,7 @@ from ogk_server.api.limits import limited_before_the_body, parent_ip_rate_limit
 from ogk_server.api.problems import RateLimited
 from ogk_server.application.login import NotAuthenticated, SessionContext
 from ogk_server.application.ports import Actor, NotFound, UnitOfWork
+from ogk_server.application.reports import zone_of
 from ogk_server.auth.deps import current_parent, current_session
 from ogk_server.infra.uow import get_read_uow
 from ogk_server.web.children import ListChildren
@@ -167,11 +168,21 @@ async def rules_page(
     return page.for_child("rules.html", vm.child_id, "rules", vm=vm, use_api_rules=True)
 
 
+async def child_zone(
+    child_id: uuid.UUID,
+    actor: Actor = Depends(current_parent),  # noqa: B008
+    uow: UnitOfWork = Depends(get_read_uow),  # noqa: B008
+) -> tzinfo:
+    """The time zone of the child's policy: the database holds UTC, the page shows the child's local time."""
+    return zone_of((await GetScheduleSettings(uow)(actor, child_id)).tz)
+
+
 @router.get("/children/{child_id}/today", response_class=HTMLResponse)
 async def today_page(
     child_id: uuid.UUID,
     request: Request,
     day: str | None = None,
+    zone: tzinfo = Depends(child_zone),  # noqa: B008
     page: Page = Depends(dashboard_page),  # noqa: B008
     actor: Actor = Depends(current_parent),  # noqa: B008
     uow: UnitOfWork = Depends(get_read_uow),  # noqa: B008
@@ -189,7 +200,7 @@ async def today_page(
         vm.child_id,
         "today",
         vm=vm,
-        display=present_today(vm, page.tr),
+        display=present_today(vm, page.tr, zone),
         day_strip=strip,
     )
 
@@ -226,10 +237,11 @@ async def week_page(
 @router.get("/children/{child_id}/requests-panel", response_class=HTMLResponse)
 async def requests_panel(
     child_id: uuid.UUID,
+    zone: tzinfo = Depends(child_zone),  # noqa: B008
     page: Page = Depends(dashboard_page),  # noqa: B008
     actor: Actor = Depends(current_parent),  # noqa: B008
     uow: UnitOfWork = Depends(get_read_uow),  # noqa: B008
 ) -> HTMLResponse:
     """The rendered list of pending requests alone; the script fetches it when its poll sees a change (NT3)."""
-    rows = request_rows(await ListPendingRequests(uow)(actor, child_id), page.tr)
+    rows = request_rows(await ListPendingRequests(uow)(actor, child_id), page.tr, zone)
     return page.render("_requests.html", child_id=str(child_id), display={"requests": rows})

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, tzinfo
 from typing import Any
 
 from ogk_core.i18n.translator import Translator
@@ -92,11 +92,13 @@ def _sec_to_min(seconds: int) -> int:
     return max(0, round(seconds / 60))
 
 
-def _format_iso_dt(raw: str, tr: Translator) -> str:
+def _format_iso_dt(raw: str, tr: Translator, zone: tzinfo | None = None) -> str:
+    """``raw`` in ``zone`` (the child's local time); without a zone, as written."""
     if not raw:
         return "—"
     try:
-        return tr.dt(datetime.fromisoformat(raw))
+        at = datetime.fromisoformat(raw)
+        return tr.dt(at.astimezone(zone) if zone is not None and at.tzinfo is not None else at)
     except (ValueError, OverflowError, OSError):
         return raw
 
@@ -130,20 +132,20 @@ def _usage_rows(items: list[UsageItem], tr: Translator) -> list[UsageRowView]:
     return rows
 
 
-def _device_rows(devices: list[DeviceVM], tr: Translator) -> list[DeviceRowView]:
+def _device_rows(devices: list[DeviceVM], tr: Translator, zone: tzinfo | None = None) -> list[DeviceRowView]:
     return [
         DeviceRowView(
             id=d.id,
             hostname=d.hostname or d.id,
             online=d.online,
-            last_seen_text=_format_iso_dt(d.last_seen, tr),
+            last_seen_text=_format_iso_dt(d.last_seen, tr, zone),
             policy_version=d.policy_version,
         )
         for d in devices
     ]
 
 
-def request_rows(requests: list[RequestVM], tr: Translator) -> list[RequestRowView]:
+def request_rows(requests: list[RequestVM], tr: Translator, zone: tzinfo | None = None) -> list[RequestRowView]:
     rows: list[RequestRowView] = []
     for req in requests:
         if req.kind == "more_time":
@@ -159,7 +161,7 @@ def request_rows(requests: list[RequestVM], tr: Translator) -> list[RequestRowVi
                 kind=req.kind,
                 summary_text=summary,
                 reason_text=reason,
-                created_text=_format_iso_dt(req.created_at, tr),
+                created_text=_format_iso_dt(req.created_at, tr, zone),
                 status=req.status,
             )
         )
@@ -279,7 +281,7 @@ def _day_labels(vm: ChildTodayVM, tr: Translator) -> dict[str, str]:
     }
 
 
-def present_today(vm: ChildTodayVM, tr: Translator) -> TodayDisplay:
+def present_today(vm: ChildTodayVM, tr: Translator, zone: tzinfo | None = None) -> TodayDisplay:
     """Build translated display fields for ``child.html`` / ``_today.html`` / ``_requests.html``."""
     used_min = _sec_to_min(vm.used_sec)
     quota_min = _sec_to_min(vm.quota_sec)
@@ -302,8 +304,8 @@ def present_today(vm: ChildTodayVM, tr: Translator) -> TodayDisplay:
         blocked_text=tr.number(vm.blocked_count),
         top_apps=_usage_rows(vm.top_apps, tr),
         top_domains=_usage_rows(vm.top_domains, tr),
-        devices=_device_rows(vm.devices, tr),
-        requests=request_rows(vm.pending_requests, tr),
+        devices=_device_rows(vm.devices, tr, zone),
+        requests=request_rows(vm.pending_requests, tr, zone),
     )
 
 

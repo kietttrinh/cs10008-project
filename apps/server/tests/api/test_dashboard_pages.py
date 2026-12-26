@@ -252,6 +252,11 @@ async def test_nt3_requests_panel_lists_pending(call: Call, db: Database, family
     assert f'data-request-ids="{eid}"' in panel.text
     assert "Asking for 15 extra min" in panel.text
     assert "<html" not in panel.text
+    today = await call("GET", f"{_path(family.child_id, 'today')}?lang=vi", headers=_cookie(login))
+    vi_panel = await call("GET", f"{url}?lang=vi", headers=_cookie(login))
+    for html in (today.text, vi_panel.text):  # stored 09:00 UTC, shown in the child's time zone
+        assert "16:00" in html
+        assert "09:00" not in html
     decided = await call(
         "POST", f"/api/v1/children/{family.child_id}/requests/{eid}/decision",
         headers=login.headers(), json={"decision": "approved"},
