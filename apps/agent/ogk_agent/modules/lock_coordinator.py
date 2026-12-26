@@ -338,6 +338,7 @@ class LockCoordinator(Module):
 
     def _mark_tray_connected(self, session_id: int) -> None:
         """Record the session so only its acknowledgements can change the lock."""
+        self._waiting_session = None
         self._session_id = session_id
         self._tray_connected = True
 
@@ -364,8 +365,9 @@ class LockCoordinator(Module):
     def _adopt_waiting_tray(self) -> None:
         """Accept the tray that said Hello before the lookup, if it is still the console one."""
         session = self._waiting_session
-        if session is not None and self._accepts_tray(session):
-            self._waiting_session = None
+        if session is not None and not self._is_console(session):
+            self._waiting_session = None  # it left the console; it says Hello again when back
+        elif session is not None and self._accepts_tray(session):
             self._mark_tray_connected(session)
             self._sync_overlay_on_connect(True)
 

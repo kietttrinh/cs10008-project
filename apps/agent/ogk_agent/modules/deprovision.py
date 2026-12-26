@@ -27,7 +27,7 @@ import structlog
 from ogk_agent.store.child_paths import ChildPaths, validate_child_id
 from ogk_agent.store.deprovision import DeprovisionScope, DeprovisionStore
 from ogk_agent.store.outbox import Outbox
-from ogk_agent.store.profiles import ProfileStore
+from ogk_agent.store.profiles import ProfileStore, ProfileStoreCorrupt
 from ogk_agent.store.rule_changes import RULE_CHANGES_FILENAME
 
 log = structlog.get_logger()
@@ -68,13 +68,14 @@ class Deprovisioner:
         outbox: Outbox,
         engine: DeprovisionEngine,
         meter: DeprovisionMeter,
-        clear_requests: Callable[[str], Awaitable[None]],
+        clear_requests: Callable[..., Awaitable[None]],
         now: Callable[[], datetime],
         refresh_profile: Callable[[], None] | None = None,
         on_last_profile_removed: Callable[[], Awaitable[None]] | None = None,
         mark_erased: Callable[[str], None] | None = None,
         discard_usage: Callable[[str], None] | None = None,
         legacy_child: str | None = None,
+        tray_session_of: Callable[[str], int | None] | None = None,
     ) -> None:
         self._data_dir = data_dir
         self._profiles = profiles
@@ -89,21 +90,47 @@ class Deprovisioner:
         self._mark_erased = mark_erased
         self._discard_usage = discard_usage
         self._legacy_child = legacy_child  # the child of the old root files, from config.toml
+        self._tray_session_of = tray_session_of  # asked before the child stops being accepted
+        self._trays: dict[str, int] = {}  # kept until the removal succeeds: a retry cannot ask again
         self._lock = asyncio.Lock()
 
     async def deprovision(self, child_id: str) -> None:
         """Remove `child_id` from this PC; idempotent if the child is already gone."""
         cid = validate_child_id(child_id)
         async with self._lock:
-            bound = self._profiles.children()
             pending = set(self._tombstone.list())
-            if cid not in bound and cid not in pending and cid not in self._engine.children():
-                log.info("deprovision_already_gone")
-                return
-            remaining = bound - {cid}
-            scope: DeprovisionScope = "device" if not remaining else "profile"
-            self._tombstone.add(cid, scope=scope, started_at=self._now())
-            await self._wipe_child(cid)
+            known = cid in self._engine.children()
+            self._remember_tray(cid)
+            # Written before the map is read: a damaged map must not stop the refusal.
+            self._add_tombstone(cid, "profile")
+            try:
+                bound = self._profiles.children()
+            except ProfileStoreCorrupt:
+                bound = None  # erase anyway; `unbind` then fails and the removal is retried
+            if bound is not None:
+                if cid not in bound and cid not in pending and not known:
+                    await self._finish_if_nobody_is_left()
+                    self._tombstone.clear(cid)
+                    log.info("deprovision_already_gone")
+                    return
+                if not bound - {cid}:
+                    self._add_tombstone(cid, "device")
+            await self._wipe_child(cid, self._trays.get(cid))
+            self._trays.pop(cid, None)
+
+    def _remember_tray(self, child_id: str) -> None:
+        session = None if self._tray_session_of is None else self._tray_session_of(child_id)
+        if session is not None:
+            self._trays[child_id] = session
+
+    def _add_tombstone(self, child_id: str, scope: DeprovisionScope) -> None:
+        self._tombstone.add(child_id, scope=scope, started_at=self._now())
+
+    async def _finish_if_nobody_is_left(self) -> None:
+        """Idempotent, so it runs again after a crash or a lost tombstone left Windows changed."""
+        if not self._profiles.children() and not self._engine.children():
+            if self._on_last_profile_removed is not None:
+                await self._on_last_profile_removed()
 
     async def resume_pending(self) -> None:
         """Finish any deprovisions left in `deprovision.json` after a crash or reboot."""
@@ -111,16 +138,20 @@ class Deprovisioner:
             for cid in self._tombstone.list():
                 await self._wipe_child(cid)
 
-    async def _wipe_child(self, child_id: str) -> None:
+    async def _wipe_child(self, child_id: str, session: int | None = None) -> None:
         if self._mark_erased is not None:
             self._mark_erased(child_id)
-        await self._engine.remove_child(child_id)
+        # The meter first: the engine announces "nobody", and the meter would save who leaves.
         self._meter.forget_child(child_id)
+        await self._engine.remove_child(child_id)
         if self._discard_usage is not None:
             self._discard_usage(child_id)  # before the outbox: no row may be written after it
         self._delete_files(child_id)
         self._outbox.clear_child(child_id)
-        await self._clear_requests(child_id)
+        if session is None:
+            await self._clear_requests(child_id)
+        else:
+            await self._clear_requests(child_id, session)
         self._profiles.unbind(child_id)
         self._profiles.ensure_exists()
         if self._refresh_profile is not None:
@@ -138,3 +169,7 @@ class Deprovisioner:
             targets += [self._data_dir / name for name in names]
         for target in targets:
             target.unlink(missing_ok=True)
+            # An interrupted save leaves a temporary copy of the same data beside it.
+            for pattern in (f"{target.name}.*.tmp", f".{target.name}-*.tmp"):
+                for leftover in target.parent.glob(pattern):
+                    leftover.unlink(missing_ok=True)

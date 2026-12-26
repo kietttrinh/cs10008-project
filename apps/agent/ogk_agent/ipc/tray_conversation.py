@@ -5,7 +5,7 @@ the first frame must be a `Hello` that names that same session; only then does t
 the gate. Afterwards every frame is checked against the whitelist and anything else is
 dropped with a code. The content of a bad frame is never logged.
 
-Owner: SV-Client · Task: T-015, T-090
+Owner: SV-Client · Task: T-015, T-090, T-098
 """
 
 from __future__ import annotations
@@ -17,7 +17,9 @@ import structlog
 from ogk_core.domain.clock import Clock
 from ogk_core.protocol import ipc
 
+from ogk_agent.ipc import tray_messages
 from ogk_agent.ipc.pipe_server import FrameEnd
+from ogk_agent.ipc.tray_changes import ChangesAnswer, ChangesBusy, ChangesSource
 from ogk_agent.ipc.tray_link import TrayLink
 from ogk_agent.ipc.tray_messages import bus_event, parse_tray
 from ogk_agent.ipc.tray_presence import TrayPresence
@@ -31,7 +33,7 @@ _MAX_DROP_LOGS = 10  # a client that sends rubbish in a loop must not fill the d
 class TrayConversation:
     """Serve one connection from the first byte until it closes.
 
-    Owner: SV-Client · Task: T-015, T-090
+    Owner: SV-Client · Task: T-015, T-090, T-098
     """
 
     def __init__(
@@ -46,6 +48,7 @@ class TrayConversation:
         query_min_interval_sec: float,
         clock: Clock,
         attribute: Callable[[object], object | None] | None = None,
+        answer_changes: ChangesSource | None = None,
     ) -> None:
         self._bus = bus
         self._presence = presence
@@ -56,7 +59,11 @@ class TrayConversation:
         self._query_min_interval = query_min_interval_sec
         self._clock = clock
         self._attribute = attribute  # says which child a report is for; None from it drops it
-        self._replied_at: float | None = None
+        self._answer_changes = answer_changes
+        # When each view's last query was ADMITTED. One entry per view, so a quick `today` query can never
+        # make the service ignore a `changes` query (and the other way round).
+        self._admitted_at: dict[str, float] = {}
+        self._changes_task: asyncio.Task[None] | None = None
         self._drops = 0
 
     async def run(self) -> None:
@@ -68,8 +75,14 @@ class TrayConversation:
         except Exception:  # an OS error on one connection must not become an unseen task error
             log.warning("pipe_connection_failed")
         finally:
+            changes = self._changes_task
+            if changes is not None:
+                changes.cancel()  # first, and without waiting: the gate below must close even if we are cancelled again
             await self._presence.release(self._link)  # publishes only if this link is the tray
             await self._link.close()
+            if changes is not None:
+                # Consume the task's outcome. The thread inside a read cannot be stopped; its late result is dropped.
+                await asyncio.gather(changes, return_exceptions=True)
 
     async def _greet(self) -> bool:
         session_id = self._link.session_id
@@ -107,7 +120,9 @@ class TrayConversation:
         if isinstance(message, ipc.QueryView):
             if message.view == "today":
                 self._reply_today()
-            return
+            elif message.view == "changes":
+                self._start_changes()
+            return  # "rules" is accepted and not answered (another task)
         session_id = self._link.session_id
         event = None if message is None or session_id is None else bus_event(message, session_id)
         if event is not None and self._attribute is not None:
@@ -117,15 +132,76 @@ class TrayConversation:
             return
         await self._bus.publish(event)
 
-    def _reply_today(self) -> None:
+    def _admit(self, view: str) -> bool:
+        """Say whether a query for `view` may be served now, and remember the time if it is.
+
+        Only an ADMITTED query moves the view's time. A rejected one does not, so a tray that polls is
+        served again one interval after its last served query, however often it asked in between.
+        """
         now = self._clock.monotonic()  # the injected clock, so tests move time without touching the event loop
-        if self._replied_at is not None and now - self._replied_at < self._query_min_interval:
-            return
+        last = self._admitted_at.get(view)
+        if last is not None and now - last < self._query_min_interval:
+            return False
+        self._admitted_at[view] = now
+        return True
+
+    def _reply_today(self) -> None:
         # Every attempt counts, even a failed one: a tray that keeps asking must not make the service rebuild
         # (and log) the report each time.
-        self._replied_at = now
-        # A reply belongs to this connection and must never be sent to a later owner.
-        self._answer_today(self._link.offer)
+        if self._admit("today"):
+            # A reply belongs to this connection and must never be sent to a later owner.
+            self._answer_today(self._link.offer)
+
+    def _start_changes(self) -> None:
+        """Start the reply to a `changes` query in the background; the listen loop must go on reading.
+
+        An `await` here would leave the tray's `InputActivity` and `ForegroundApp` frames unread while a
+        slow read waits for a file lock, so idle time and the foreground program would go stale (NT1).
+        """
+        source = self._answer_changes
+        task = self._changes_task
+        if source is None or (task is not None and not task.done()):
+            return  # no source: no reply. A reply is already on its way: this query is not admitted.
+        previous = self._admitted_at.get("changes")
+        if not self._admit("changes"):
+            return
+        self._changes_task = asyncio.create_task(self._reply_changes(source, previous), name="ogk-pipe-changes")
+
+    async def _reply_changes(self, source: ChangesSource, previous: float | None) -> None:
+        try:
+            answer = await source.read(self._link.session_id)
+        except ChangesBusy:
+            # Refused, not attempted: give the admission back, so the tray may ask again at once.
+            self._forget_admission("changes", previous)
+            return
+        except Exception as error:  # a broken source must not become an unseen task error
+            log.warning("pipe_changes_unavailable", error_type=type(error).__name__)
+            return
+        if answer is not None:
+            self._offer_changes(answer)
+
+    def _forget_admission(self, view: str, previous: float | None) -> None:
+        if previous is None:
+            self._admitted_at.pop(view, None)
+        else:
+            self._admitted_at[view] = previous
+
+    def _offer_changes(self, answer: ChangesAnswer) -> None:
+        try:
+            report, skipped = tray_messages.changes_report(answer.items, total_rejected=answer.rejected)
+        except ValueError:  # the newest row alone does not fit one frame
+            log.warning("pipe_changes_unavailable")
+            return
+        if not report.items and skipped > 0:
+            # Every row was rejected. An empty list would tell the child "nothing changed" about a log with rows.
+            log.warning("pipe_changes_unavailable")
+            return
+        if skipped > 0:
+            log.warning("pipe_changes_rows_skipped", count=skipped)  # a count only, never what the rows said
+        # No `await` between the check and `offer`: the console cannot switch in between. The read may
+        # have taken a while, and a reply must never reach a link that no longer is the tray.
+        if self._presence.owns(self._link):
+            self._link.offer(report)
 
     @staticmethod
     def _decode(frame: bytes | FrameEnd) -> ipc.TrayToService | None:

@@ -34,6 +34,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from ogk_core.domain.clock import Clock, TrustedTime
 from ogk_core.domain.offline import OfflinePolicyStrategy, get_strategy
 
+from ogk_agent.ipc.tray_changes import LogPicker
 from ogk_agent.modules.base import AgentContext, Module
 from ogk_agent.modules.dns_config import (
     BACKUP_FILENAME,
@@ -82,6 +83,7 @@ from ogk_agent.service.supervisor import Supervisor, SupervisorConfig
 from ogk_agent.service.tray_wiring import PipeServerFactory, build_tray_modules, windows_pipe_server
 from ogk_agent.store.pinned_keys import PinnedKeysError, load_pinned_keys
 from ogk_agent.store.policy_cache import PolicyCache
+from ogk_agent.store.rule_changes import RULE_CHANGES_FILENAME, RuleChangeStore
 from ogk_agent.store.state_store import StateStore
 
 log = structlog.get_logger()
@@ -294,8 +296,8 @@ def build_production_agent(
     if stand_in:
         early.insert(0, _make_dev_tray(bus, ctx, sessions, platform))
     elif platform == "win32":
-        current = identity_current if directory.paired else None
-        modules.extend(_windows_tray(bus, ctx, gate, sessions, meter, config, pipe_server, current))
+        at_console = _child_at_console(meter, identity_current) if directory.paired else None
+        modules.extend(_windows_tray(bus, ctx, gate, sessions, meter, config, pipe_server, directory, at_console))
     return Agent(bus, ctx, [*early, *modules, *connected])
 
 
@@ -346,8 +348,12 @@ def _windows_tray(
     meter: ScreenTimeMeter,
     config: AgentConfig,
     pipe_server: PipeServerFactory,
-    identity_current: Callable[[], bool] | None,
+    directory: ChildDirectory,
+    child_at_console: Callable[[], str | None] | None,
 ) -> list[Module]:
+    log_source: RuleChangeStore | LogPicker = RuleChangeStore(ctx.data_dir / RULE_CHANGES_FILENAME)
+    if child_at_console is not None:
+        log_source = _child_log(directory, child_at_console)
     return build_tray_modules(
         bus,
         ctx,
@@ -355,15 +361,36 @@ def _windows_tray(
         sessions=sessions,
         status=meter.snapshot,
         today=meter.today_rows,
+        changes=(log_source, _policy_active(meter)),
         lock_mode=config.lock_mode,
         server=pipe_server(),
-        child_at_console=None if identity_current is None else _child_at_console(meter, identity_current),
+        child_at_console=child_at_console,
     )
 
 
 def _child_at_console(meter: ScreenTimeMeter, identity_current: Callable[[], bool]) -> Callable[[], str | None]:
     """The child a tray report belongs to: none for a parent or while unresolved."""
     return lambda: meter.active_child if identity_current() else None
+
+
+def _child_log(directory: ChildDirectory, child_at_console: Callable[[], str | None]) -> LogPicker:
+    """The rule-change log of the child at the PC; none for a parent or while unresolved (T-084)."""
+
+    def pick() -> tuple[str, RuleChangeStore] | None:
+        child = child_at_console()
+        return None if child is None else (child, directory.rule_store(child))
+
+    return pick
+
+
+def _policy_active(meter: ScreenTimeMeter) -> Callable[[], bool]:
+    """Say whether a policy is active. A missing rule-change log is only "empty" while none is (T-098)."""
+
+    def active() -> bool:
+        version = meter.snapshot()["policy_version"]
+        return type(version) is int and version > 0
+
+    return active
 
 
 def _demo_sessions(sessions: SessionInfo) -> SessionInfo:
@@ -398,6 +425,8 @@ def _build_policy_modules(
     identity_current = directory.identity_check(resolver) if resolver is not None else _no_profiles
     gate.set_identity_check(identity_current)
     meter = _meter(bus, ctx, gate, sessions, startup.config, engine, directory, identity_current)
+    engine.set_child_filter(directory.accepts)
+    meter.set_child_filter(directory.accepts)
     # Start the meter before the engine so it receives the cached policy.
     modules: list[Module] = [meter]
     app_guard = _app_guard_module(bus, ctx, gate, sessions, platform)

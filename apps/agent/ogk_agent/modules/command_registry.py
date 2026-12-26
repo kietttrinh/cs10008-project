@@ -69,8 +69,11 @@ class BusCommand(Command):
         await self._bus.publish(CommandReceived(cmd_id, self._bus_kind, params, child_id=child_id))
 
 
+_UNLOCK_MINUTES = 15  # the meter's default for an `unlock` without a length
+
+
 class ScopedLockCommand(BusCommand):
-    """Acknowledge `lock` or `unlock` as a no-op when the target child is not active (T-084 §2).
+    """A `lock` for a child who is not active does nothing; an `unlock` edits his ledger (T-084 §3.8).
 
     Owner: SV-Client · Task: T-084
     """
@@ -81,12 +84,16 @@ class ScopedLockCommand(BusCommand):
         bus: EventBus,
         *,
         active_child: Callable[[], str | None],
+        absent: Callable[[str, int], Awaitable[None]] | None = None,
     ) -> None:
         super().__init__(kind, bus)
         self._active_child = active_child
+        self._absent = absent  # `unlock` changes the saved state of a child who is away
 
     async def execute(self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None) -> None:
         if child_id is not None and child_id != self._active_child():
+            if self._absent is not None:
+                await self._absent(child_id, args.minutes or _UNLOCK_MINUTES)
             return
         await super().execute(cmd_id, args, child_id=child_id)
 

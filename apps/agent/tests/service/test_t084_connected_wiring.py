@@ -77,6 +77,7 @@ class FakeMultiMeter:
     def __init__(self, active: str | None) -> None:
         self.active_child = active
         self.grants: list[tuple[str, str, int]] = []
+        self.unlocked: list[tuple[str, int]] = []
         self.cleared: list[str | None] = []
         self.forgotten: list[str] = []
         self.sink: Any = None
@@ -84,6 +85,9 @@ class FakeMultiMeter:
     async def grant_minutes(self, child_id: str, cmd_id: str, minutes: int) -> int:
         self.grants.append((child_id, cmd_id, minutes))
         return minutes
+
+    async def unlock_child(self, child_id: str, minutes: int) -> None:
+        self.unlocked.append((child_id, minutes))
 
     def clear_usage(self, child_id: str | None = None) -> None:
         self.cleared.append(child_id)

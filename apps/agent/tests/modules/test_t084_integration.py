@@ -13,6 +13,7 @@ import pytest
 from ogk_agent.modules.app_guard import AppGuard, FileHasher, SystemPathGuard
 from ogk_agent.modules.base import AgentContext
 from ogk_agent.modules.child_requests import ChildRequestService
+from ogk_agent.modules.deprovision import Deprovisioner
 from ogk_agent.modules.dns_guard.module import DnsGuard
 from ogk_agent.modules.event_recorder import EventRecorder
 from ogk_agent.modules.lock_coordinator import LockCoordinator
@@ -35,8 +36,10 @@ from ogk_agent.service.bus_messages import (
 )
 from ogk_agent.service.event_bus import EventBus
 from ogk_agent.service.gate import EnforcementGate
+from ogk_agent.store.deprovision import DeprovisionStore
 from ogk_agent.store.outbox import Outbox
 from ogk_agent.store.policy_cache import PolicyCache
+from ogk_agent.store.profiles import ProfileStore
 from ogk_agent.store.request_store import RequestStore
 from ogk_core.domain.clock import TrustedTime
 
@@ -360,3 +363,82 @@ async def test_one_bound_child_is_asked_only_when_behind(tmp_path: Path, outbox:
     assert asked == []
     await sync.refresh_policies()  # "no policy yet" is not a failed round
     assert asked == [str(SYNC_A)]
+
+
+async def test_a_server_without_the_map_does_not_pause_a_shared_pc_for_ever(tmp_path: Path, outbox: Outbox) -> None:
+    (tmp_path / "sync_state.json").write_text(
+        '{"had_multiple_profiles": true, "contract_v2_seen": true, "first_unauthorized_at": null}', encoding="utf-8"
+    )
+    outbox.add(_event(SYNC_A))
+    seen: list[tuple[str, bytes]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.path.rsplit("/", 1)[-1], request.content))
+        if request.url.path.endswith("heartbeat"):
+            return httpx.Response(200, json={"server_time": TIME.isoformat(), "latest_policy_version": 1})
+        return httpx.Response(200, json={"accepted": [], "duplicate": [], "rejected": []})
+
+    sync, _bus, _clock = _make_sync(tmp_path, _http_client(handler), outbox, status=two)
+    await sync.sync_once()
+    assert "events:batch" in [name for name, _ in seen]
+    await sync.sync_once()
+    assert b"policy_versions" not in [body for name, body in seen if name == "heartbeat"][-1]
+
+
+async def test_the_waiting_tray_is_forgotten_when_it_is_no_longer_the_console(tmp_path: Path) -> None:
+    bus, clock, confirmed = EventBus(), FakeClock(TIME), [False]
+    sessions = FakeSessionInfo(active=1)
+    gate = EnforcementGate(session_info=sessions)
+    gate.attach(bus)
+    gate.set_identity_check(lambda: confirmed[0])
+    ctx = AgentContext(clock, TrustedTime(clock), tmp_path)
+    coordinator = LockCoordinator(bus, ctx, presenter=FakeLockPresenter(), gate=gate, session_info=sessions)
+    await coordinator.start()
+    try:
+        await bus.publish(TrayConnected(1))
+        sessions.set_active(2)
+        await bus.publish(ActiveProfileChanged(CHILD_B, True))
+        assert coordinator._waiting_session is None
+        await bus.publish(TrayConnected(2))
+        assert coordinator._waiting_session == 2
+        confirmed[0] = True
+        await bus.publish(TrayConnected(2))  # accepted outright
+        assert coordinator._waiting_session is None
+    finally:
+        await coordinator.stop()
+
+
+async def test_the_meter_forgets_the_child_before_the_engine_announces_nobody(tmp_path: Path) -> None:
+    calls: list[str] = []
+
+    class Engine:
+        def children(self) -> frozenset[str]:
+            return frozenset({CHILD_A})
+
+        async def remove_child(self, _child_id: str) -> None:
+            calls.append("engine")
+
+    class Meter:
+        def forget_child(self, _child_id: str) -> None:
+            calls.append("meter")
+
+    outbox = Outbox(tmp_path / "outbox.db")
+
+    async def clear(_child_id: str) -> None:
+        return None
+
+    removal = Deprovisioner(
+        data_dir=tmp_path,
+        profiles=ProfileStore(tmp_path / "profiles.json"),
+        tombstone=DeprovisionStore(tmp_path / "deprovision.json"),
+        outbox=outbox,
+        engine=Engine(),
+        meter=Meter(),
+        clear_requests=clear,
+        now=lambda: TIME,
+    )
+    try:
+        await removal.deprovision(CHILD_A)
+    finally:
+        outbox.close()
+    assert calls == ["meter", "engine"]

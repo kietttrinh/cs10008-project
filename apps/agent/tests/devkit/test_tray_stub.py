@@ -5,6 +5,8 @@ Owner: SV-Client · Task: T-015
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
 from devkit import pipe_squat, tray_stub
 from ogk_agent.platform.fake.foreground import FakeForegroundReader
@@ -263,4 +265,68 @@ def test_nt5_stub_ask_today_flag_reaches_the_factory() -> None:
         raise KeyboardInterrupt
 
     assert tray_stub.main(["--ask-today"], platform="win32", build_stub=build, sleep=interrupt) == 0
+    assert seen == [True]
+
+
+def test_nt5_stub_asks_for_changes_on_connect_and_every_five_seconds() -> None:
+    client = FakePipeClient()
+    stub = tray_stub.TrayStub(
+        client,
+        FakeLocker(),
+        FakeForegroundReader("game.exe"),
+        session_id=3,
+        output=lambda _line: None,
+        ask_changes=True,
+    )
+    query = ipc.QueryView(view="changes")
+    assert stub.step(100.0)
+    assert client.sent_messages().count(query) == 1
+    assert stub.step(104.9)
+    assert client.sent_messages().count(query) == 1
+    assert stub.step(105.0)
+    assert client.sent_messages().count(query) == 2
+    stub.close()
+    assert stub.step(106.0)  # a new connection asks at once
+    assert client.sent_messages().count(query) == 3
+    assert ipc.QueryView(view="today") not in client.sent_messages()
+
+
+def test_nt5_stub_does_not_ask_for_changes_by_default() -> None:
+    rig = Rig()
+    rig.stub.step(100.0)
+    assert ipc.QueryView(view="changes") not in rig.client.sent_messages()
+
+
+def test_nt5_stub_prints_changes_count_and_codes_without_names() -> None:
+    rig = Rig()
+    stamp = datetime(2026, 4, 15, 19, 30, tzinfo=UTC)
+    items = [
+        ipc.AuditItemView(ts=stamp, actor_display="Secret Parent", action_code=code, target="private.example")
+        for code in ("policy.domain_blocked", "policy.quota_updated", "policy.first_applied")
+    ]
+    rig.receive(ipc.PolicyChanges(items=items), ipc.PolicyChanges(items=[]))
+    assert rig.stub.step(100.0)
+    assert rig.lines == [
+        "tray_stub: connected",
+        "tray_stub: received=changes items=3 first=policy.domain_blocked last=policy.first_applied",
+        "tray_stub: received=changes items=0",
+    ]
+    assert all("private.example" not in line and "Secret" not in line for line in rig.lines)
+
+
+def test_nt5_stub_ask_changes_flag_reaches_the_factory() -> None:
+    rig = Rig()
+    seen: list[bool] = []
+
+    def build(
+        _max_locks: int, _send_unlock: bool, *, allow_any_server: bool, ask_today: bool, ask_changes: bool
+    ) -> tray_stub.TrayStub:
+        assert not allow_any_server and not ask_today
+        seen.append(ask_changes)
+        return rig.stub
+
+    def interrupt(_seconds: float) -> None:
+        raise KeyboardInterrupt
+
+    assert tray_stub.main(["--ask-changes"], platform="win32", build_stub=build, sleep=interrupt) == 0
     assert seen == [True]

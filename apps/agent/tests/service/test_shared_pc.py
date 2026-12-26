@@ -257,5 +257,5 @@ async def test_a_damaged_profile_map_is_not_the_parent_and_counts_nobody(pc: Pc)
     async with pc.running():
         await eventually(lambda: bool(seen))
         assert seen == [ActiveProfileChanged(None, False)]
-        assert pc.engine.children() == frozenset({AN})
+        assert pc.engine.children() == frozenset()  # not even the config child: he may have been removed
         assert pc.meter.active_child is None

@@ -5,6 +5,7 @@ Owner: SV-Client · Task: T-084
 
 import asyncio
 import contextlib
+import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -27,21 +28,28 @@ from ogk_agent.platform.fake.session import FakeSessionInfo
 from ogk_agent.platform.ports import AdapterDns
 from ogk_agent.service import agent as agent_module
 from ogk_agent.service import connected_wiring
-from ogk_agent.service.bus_messages import ChildRequested, RequestAnswered, SessionChanged, TrayConnected
+from ogk_agent.service.bus_messages import (
+    ActiveProfileChanged,
+    ChildRequested,
+    RequestAnswered,
+    SessionChanged,
+    TrayConnected,
+    TrayLost,
+)
 from ogk_agent.service.profile_wiring import ChildDirectory
 from ogk_agent.store import deprovision as deprovision_store
 from ogk_agent.store.deprovision import DeprovisionStore
 from ogk_agent.store.pinned_keys import load_pinned_keys
 from ogk_agent.store.profiles import ProfileStore
 from ogk_agent.store.request_store import RequestStore, StoredRequest
-from ogk_agent.store.state_store import StateStore
+from ogk_agent.store.state_store import AgentState, StateStore
 
 from apps.agent.devkit.dev_server import DevServerState, create_app
 from apps.agent.devkit.make_dev_ca import generate_dev_ca
 from apps.agent.devkit.provision import provision_device
 from apps.agent.devkit.sign_policy import main as sign_policy
 from apps.agent.tests.service.test_connected_wiring import policy_body
-from apps.agent.tests.service.test_shared_pc import SIDS, SlowSessions, eventually
+from apps.agent.tests.service.test_shared_pc import PARENT_SID, SIDS, SlowSessions, eventually
 from apps.agent.tests.service.test_shared_pc_windows import monitor
 
 __all__ = ["monitor"]  # fixture
@@ -330,3 +338,211 @@ async def test_only_a_damaged_tombstone_is_deleted(rig: Rig, monkeypatch: pytest
     rig.build()
     async with rig.running():
         assert path.exists() is (damage == "held")
+
+
+async def synced(rig: Rig) -> None:
+    await rig.sit_down(AN, 1)
+    await eventually(lambda: rig.module(PolicyEngine).policy_versions() == {AN: 3, MINH: 2})
+
+
+def saved_state(rig: Rig, child: str) -> AgentState:
+    state = StateStore(rig.data_dir / "state" / f"{child}.json").load().state
+    assert state is not None
+    return state
+
+
+async def test_an_adapter_that_is_gone_does_not_block_the_removal(
+    rig: Rig, monitor: FakeProcessMonitor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig.state.publish_policy(policy_body(UUID(AN), 1))
+    rig.dns.add_adapter(AdapterDns(2, "USB", "ipv4", True, True, ("192.0.2.53",)))
+    rig.build("win32")
+    async with rig.running():
+        await eventually(lambda: all(a.servers == ("127.0.0.1",) for a in rig.dns.adapters()))
+        present = rig.dns.adapters
+        monkeypatch.setattr(rig.dns, "adapters", lambda: [a for a in present() if a.index == 1])
+        assert await deprovision(rig, AN) == ("done", "")
+        assert ("restore",) in rig.doh.calls
+        assert not (rig.data_dir / "deprovision.json").exists()
+
+
+async def test_the_firewall_is_restored_even_when_an_adapter_cannot_be(
+    rig: Rig, monitor: FakeProcessMonitor, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig.state.publish_policy(policy_body(UUID(AN), 1))
+    rig.build("win32")
+
+    def refuse(*_args: object) -> None:
+        raise OSError("refused")
+
+    async with rig.running():
+        await eventually(lambda: any(a.servers == ("127.0.0.1",) for a in rig.dns.adapters()))
+        monkeypatch.setattr(rig.dns, "reset_to_dhcp", refuse)
+        monkeypatch.setattr("ogk_agent.service.dns_tools.RESTORE_PAUSE_SEC", 0.0)
+        assert await deprovision(rig, AN) == ("rejected", "execution_failed")
+        assert ("restore",) in rig.doh.calls
+
+
+async def test_an_already_gone_answer_still_finishes_the_teardown(rig: Rig, monitor: FakeProcessMonitor) -> None:
+    (rig.data_dir / "profiles.json").write_text("{}", encoding="utf-8")  # erased, then the tombstone was damaged
+    rig.build("win32")
+    async with rig.running():
+        assert await deprovision(rig, AN) == ("done", "")
+        assert ("restore",) in rig.doh.calls
+
+
+async def test_unlock_lifts_the_lock_of_the_child_who_is_away(rig: Rig) -> None:
+    two_children(rig)
+    rig.build()
+    async with rig.running():
+        await synced(rig)
+        assert await rig.command("lock", AN) == ("done", "")
+        await rig.sit_down(MINH, 2)
+        assert saved_state(rig, AN).parent_lock_by is not None
+        assert await rig.command("unlock", AN) == ("done", "")
+        assert saved_state(rig, AN).parent_lock_by is None
+        assert saved_state(rig, AN).extra_minutes_today == 15  # as for the child at the PC
+
+
+async def test_a_child_who_signs_in_during_removal_is_not_written_back(rig: Rig) -> None:
+    two_children(rig)
+    rig.build()
+    async with rig.running():
+        await synced(rig)
+        DeprovisionStore(rig.data_dir / "deprovision.json").add(MINH, started_at=datetime.now(UTC))
+        state = rig.data_dir / "state" / f"{MINH}.json"
+        state.unlink(missing_ok=True)
+        await rig.agent.bus.publish(ActiveProfileChanged(MINH, True))  # a lookup that was in flight
+        assert rig.module(ScreenTimeMeter).active_child is None
+        assert rig.module(PolicyEngine).active_child is None
+        assert await rig.module(ScreenTimeMeter).grant_minutes(MINH, "late", 5) == 0
+        assert not state.exists()
+
+
+async def test_removing_the_child_at_the_pc_leaves_no_state_file(rig: Rig) -> None:
+    two_children(rig)
+    rig.build()
+    async with rig.running():
+        await synced(rig)
+        assert await deprovision(rig, AN) == ("done", "")
+        assert not (rig.data_dir / "state" / f"{AN}.json").exists()
+
+
+async def test_the_tray_of_a_removed_child_is_told_about_a_pending_request(rig: Rig) -> None:
+    two_children(rig)
+    rig.build()
+    answers: list[RequestAnswered] = []
+
+    async def record(event: RequestAnswered) -> None:
+        answers.append(event)
+
+    rig.agent.bus.subscribe(RequestAnswered, record)
+    async with rig.running():
+        await synced(rig)
+        await rig.agent.bus.publish(ChildRequested("more_time", "", 15, "homework", 1, child_id=AN))
+        await eventually(lambda: bool(answers))
+        assert answers[-1].status == "pending"
+        assert await deprovision(rig, AN) == ("done", "")
+        await eventually(lambda: answers[-1].status != "pending")
+        assert answers[-1].session_id == 1
+
+
+async def test_a_damaged_map_neither_blocks_the_erasure_nor_revives_the_config_child(rig: Rig) -> None:
+    two_children(rig)
+    rig.build()
+    async with rig.running():
+        await synced(rig)
+        (rig.data_dir / "profiles.json").write_text("{", encoding="utf-8")
+        assert (await deprovision(rig, MINH))[0] == "rejected"
+        assert (rig.data_dir / "deprovision.json").exists()
+        assert not (rig.data_dir / "policies" / f"{MINH}.json").exists()
+    rig.build()
+    assert rig.module(PolicyEngine).children() == frozenset()
+
+
+async def test_removal_deletes_what_an_interrupted_save_left_behind(rig: Rig) -> None:
+    two_children(rig)
+    left = [
+        rig.data_dir / "state" / f".{AN}.json-abc123.tmp",
+        rig.data_dir / "policies" / f"{AN}.json.{'a' * 32}.tmp",
+        rig.data_dir / "policies" / f"{AN}.floor.{'b' * 32}.tmp",
+        rig.data_dir / "rule_changes" / f"{AN}.jsonl.{'c' * 32}.tmp",
+        rig.data_dir / ".requests.json-zz.tmp",
+    ]
+    for path in left:
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("data of An", encoding="utf-8")
+    rig.build()
+    async with rig.running():
+        await rig.sit_down(MINH, 2)
+        assert await deprovision(rig, AN) == ("done", "")
+        assert [path.name for path in left if path.exists()] == []
+
+
+async def test_one_bound_child_is_reported_while_a_parent_is_at_the_pc(rig: Rig) -> None:
+    ProfileStore(rig.data_dir / "profiles.json").bind(SIDS[AN], AN)
+    rig.state.publish_policy(policy_body(UUID(AN), 3))
+    rig.build()
+    async with rig.running():
+        await rig.sit_down(AN, 1)
+        await eventually(lambda: rig.module(PolicyEngine).policy_versions() == {AN: 3})
+        rig.sessions.set_sid(PARENT_SID)
+        rig.sessions.set_active(3)
+        await rig.agent.bus.publish(SessionChanged("console_connect", 3))
+        await eventually(lambda: rig.module(ScreenTimeMeter).active_child is None)
+        sync = rig.module(SyncClient)
+        beat = json.loads(sync._heartbeat(sync._status(), include_map=False))
+        assert (beat["policy_version"], beat["state"], beat["used_today_sec"]) == (3, "IDLE", 0)
+
+
+@pytest.mark.parametrize(("present", "expected"), [(True, "gate_closed"), (False, "")])
+async def test_minutes_for_the_child_at_a_closed_gate_are_refused_as_such(
+    rig: Rig, present: bool, expected: str
+) -> None:
+    two_children(rig)
+    rig.build()
+    async with rig.running():
+        await synced(rig)
+        await rig.agent.bus.publish(TrayLost(1))
+        result = await rig.command("add_minutes", AN if present else MINH, 5)
+        assert result == (("rejected", expected) if present else ("done", ""))
+
+
+async def test_unlock_does_not_write_under_the_meter_that_is_switching(rig: Rig) -> None:
+    two_children(rig)
+    rig.build()
+    async with rig.running():
+        await synced(rig)
+        meter = rig.module(ScreenTimeMeter)
+        assert meter.active_child == AN
+        with pytest.raises(OSError, match="child_is_switching"):
+            await meter.unlock_child(AN, 15)
+
+
+async def test_a_retried_removal_still_tells_the_tray(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    two_children(rig)
+    rig.build()
+    answers: list[RequestAnswered] = []
+
+    async def record(event: RequestAnswered) -> None:
+        answers.append(event)
+
+    rig.agent.bus.subscribe(RequestAnswered, record)
+    real = Path.unlink
+    held = [True]
+
+    def unlink(self: Path, missing_ok: bool = False) -> None:
+        if held[0] and self.name == f"{AN}.json" and self.parent.name == "policies":
+            raise PermissionError("held by a scanner")
+        real(self, missing_ok=missing_ok)
+
+    async with rig.running():
+        await synced(rig)
+        await rig.agent.bus.publish(ChildRequested("more_time", "", 15, "homework", 1, child_id=AN))
+        await eventually(lambda: bool(answers))
+        monkeypatch.setattr(Path, "unlink", unlink)
+        assert await deprovision(rig, AN) == ("rejected", "execution_failed")
+        held[0] = False
+        assert await deprovision(rig, AN) == ("done", "")
+        await eventually(lambda: answers[-1].status != "pending")
+        assert answers[-1].session_id == 1

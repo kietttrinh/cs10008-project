@@ -618,7 +618,7 @@ Service gửi cho tray các thông điệp `StatusUpdate`, `Warn(minutes)`, `Sho
 - Gửi `Hello` làm khung đầu tiên trong vòng 5 giây kể từ khi service nhận kết nối (`BridgeTimings.hello_sec`). Dùng mã phiên Windows thực của tiến trình tray. Service đối chiếu mã này với phiên của tiến trình do Windows báo và với phiên console đang hoạt động.
 - Khi phiên chưa khóa, gửi ít nhất một thông điệp với khoảng cách giữa các lần gửi nhỏ hơn `BridgeTimings.silent_sec` (15 giây). Khi phiên của tray đang khóa, service không yêu cầu khung tin. Từ lúc mở khóa, tray có trọn 15 giây để gửi thông điệp tiếp theo.
 - Ở chế độ lớp phủ, hiện màn hình khóa toàn màn hình khi nhận `ShowLockScreen` (`lock_screen`). Chỉ gửi `LockScreenShown` (`lock_shown`) khi màn hình khóa đã hiện, kèm đúng `generation` của yêu cầu. `generation` là số thứ tự tăng dần do service gán cho mỗi lần thông báo khóa mới. Service chỉ ghi nhận xác nhận cho lần khóa hiện tại nếu số này và phiên của tray đều khớp. Khi nhận `ClearLockScreen` (`lock_clear`), gỡ lớp phủ có `generation` nhỏ hơn hoặc bằng giá trị trong thông điệp. Service dùng `0` khi chưa từng phát yêu cầu khóa.
-- Service chấp nhận `QueryView` và hiện chưa gửi phản hồi cho truy vấn này.
+- Service chấp nhận `QueryView`. Với `today` service trả `TodayReport` (T-090), với `changes` trả `PolicyChanges` dựng từ nhật ký thay đổi luật cục bộ (T-098), chỉ gửi cho kết nối đang hỏi, tối đa một lần cho mỗi loại view trong mỗi khoảng chờ. `rules` vẫn chưa có phản hồi. Nhật ký không đọc được thì không trả lời gì, không bao giờ trả danh sách rỗng.
 
 ### 4.11 Khởi chạy và giám sát tray (NT1)
 
