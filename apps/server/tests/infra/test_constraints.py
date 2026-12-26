@@ -32,8 +32,10 @@ from ogk_server.infra.models import (
     EnrollCode,
     Parent,
     ParentSession,
+    PasswordReset,
     Policy,
     RefreshToken,
+    SignupRequest,
     UsageEvent,
     enable_sqlite_foreign_keys,
 )
@@ -174,6 +176,18 @@ def _rollup(ctx: Ctx, **kw: Any) -> DailyRollup:
     return DailyRollup(**{**base, **kw})
 
 
+def _signup(ctx: Ctx, **kw: Any) -> SignupRequest:
+    base = {"email_hash": _h64(), "email_enc": "enc", "locale": "vi", "token_hash": _h64(), "created_at": NOW,
+            "expires_at": NOW + timedelta(minutes=15)}  # fmt: skip
+    return SignupRequest(**{**base, **kw})
+
+
+def _reset(ctx: Ctx, **kw: Any) -> PasswordReset:
+    base = {"parent_id": ctx.parent_id, "token_hash": _h64(), "created_at": NOW,
+            "expires_at": NOW + timedelta(minutes=5)}  # fmt: skip
+    return PasswordReset(**{**base, **kw})
+
+
 Factory = Callable[..., Base]
 EARLIER = NOW - timedelta(minutes=1)
 CASES: list[tuple[str, Factory, dict[str, Any], str]] = [
@@ -262,6 +276,22 @@ CASES: list[tuple[str, Factory, dict[str, Any], str]] = [
     # session / refresh_token
     ("session.id_hash length", _session, {"id_hash": "s" * 63}, "ck_session_id_hash_len"),
     ("refresh.token_hash length", _refresh, {"token_hash": "t" * 63}, "ck_refresh_token_token_hash_len"),
+    # signup_request / password_reset (T-085 §3.13, §3.18)
+    ("signup.email_hash length", _signup, {"email_hash": "a" * 63}, "ck_signup_request_email_hash_len"),
+    ("signup.token_hash length", _signup, {"token_hash": "t" * 63}, "ck_signup_request_token_hash_len"),
+    ("signup.locale", _signup, {"locale": "fr"}, "ck_signup_request_locale"),
+    ("signup.expires <= created", _signup, {"expires_at": NOW}, "ck_signup_request_expires_after_created"),
+    (
+        "signup.used before created",
+        _signup,
+        {"used_at": EARLIER, "email_enc": None},
+        "ck_signup_request_used_after_created",
+    ),
+    ("signup.used keeps the email", _signup, {"used_at": NOW}, "ck_signup_request_used_clears_email"),
+    ("reset.token_hash length", _reset, {"token_hash": "t" * 63}, "ck_password_reset_token_hash_len"),
+    ("reset.expires <= created", _reset, {"expires_at": NOW}, "ck_password_reset_expires_after_created"),
+    ("reset.used before created", _reset, {"used_at": EARLIER}, "ck_password_reset_used_after_created"),
+    ("reset.parent FK", _reset, {"parent_id": uuid.uuid4()}, "FOREIGN KEY"),
     # daily_rollup
     ("rollup.type", _rollup, {"type": "page_view"}, "ck_daily_rollup_type"),
     ("rollup.total_sec", _rollup, {"total_sec": -1}, "ck_daily_rollup_total_sec_nonneg"),
@@ -314,3 +344,17 @@ def test_audit_chain_cannot_fork(migrated_engine: Engine, ctx: Ctx) -> None:
 def test_policy_version_is_unique_per_child(migrated_engine: Engine, ctx: Ctx) -> None:
     with pytest.raises(IntegrityError, match=r"UNIQUE constraint failed: policy\.child_id, policy\.version"):
         _insert(migrated_engine, _policy(ctx, version=7), _policy(ctx, version=7))
+
+
+def test_f5_signup_and_reset_token_hashes_are_unique(migrated_engine: Engine, ctx: Ctx) -> None:
+    token = _h64()
+    with pytest.raises(IntegrityError, match=r"UNIQUE constraint failed: signup_request\.token_hash"):
+        _insert(migrated_engine, _signup(ctx, token_hash=token), _signup(ctx, token_hash=token))
+    with pytest.raises(IntegrityError, match=r"UNIQUE constraint failed: password_reset\.token_hash"):
+        _insert(migrated_engine, _reset(ctx, token_hash=token), _reset(ctx, token_hash=token))
+
+
+def test_f5_signup_rows_of_one_address_are_allowed(migrated_engine: Engine, ctx: Ctx) -> None:
+    """``email_hash`` is indexed, not unique: the per-address limit counts several rows (§3.18)."""
+    email_hash = _h64()
+    _insert(migrated_engine, _signup(ctx, email_hash=email_hash), _signup(ctx, email_hash=email_hash))
