@@ -461,6 +461,170 @@ def test_f1_4_grace_window_drag_moves_position(qapp, tmp_path):
     win.dismiss()
 
 
+def test_nt5_changes_tab_switches_inline_inside_popup_and_retranslates(qapp, tmp_path):
+    from datetime import UTC, datetime, timedelta, timezone
+
+    _tr, _prefs, app = _make(tmp_path, "vi")
+    app.changes_presenter._display_tz = timezone(timedelta(hours=7))
+    viewed: list[str] = []
+    app.open_view.connect(viewed.append)
+
+    # Before first PolicyChanges arrives, tab shows Loading... instead of a false "no changes"
+    app.toggle_popup()
+    assert app.popup.isVisible()
+    assert app.popup.stack.currentWidget() is app.popup.overview_page
+    overview_h = app.popup.sizeHint().height()
+    overview_y = app.popup.y()
+
+    app.popup.view_buttons["changes"].click()
+    cv = app.popup.changes_view
+    assert cv.empty_label.text() == "Đang tải…"
+    assert not cv.empty_label.isHidden()
+
+    # Receiving PolicyChanges while tab is already open refreshes and re-anchors popup
+    app.handle(
+        ipc.PolicyChanges(
+            items=[
+                ipc.AuditItemView(
+                    ts=datetime(2026, 4, 15, 12, 30, tzinfo=UTC),
+                    actor_display="Mẹ",
+                    action_code="policy.quota_updated",
+                    target="",
+                    params={"day_type": "weekday", "from_min": 60, "to_min": 90},
+                ),
+                ipc.AuditItemView(
+                    ts=datetime(2026, 4, 15, 12, 30, tzinfo=UTC),
+                    actor_display="Mẹ",
+                    action_code="policy.domain_blocked",
+                    target="example-game.test",
+                    params={},
+                ),
+                ipc.AuditItemView(
+                    ts=datetime(2026, 4, 15, 11, 0, tzinfo=UTC),
+                    actor_display="",
+                    action_code="policy.first_applied",
+                    target="",
+                    params={},
+                ),
+            ]
+        )
+    )
+    assert viewed == ["changes"]
+    assert app.popup.isVisible()
+    assert app.popup.stack.currentWidget() is cv
+    assert cv.title_label.text() == "Bố mẹ đã thay đổi gì"
+    assert cv.back_btn.text().endswith("Quay lại")
+    assert "100" in cv.local_note_label.text()
+    assert len(cv.row_widgets) == 2
+    assert cv.row_widgets[0].summary_label.text() == "2 thay đổi"
+    assert "Mẹ · 2026-04-15 19:30" in cv.row_widgets[0].meta_label.text()
+    assert cv.row_widgets[0].detail_panel.isHidden()
+    assert "Hệ thống · 2026-04-15 18:00" in cv.row_widgets[1].meta_label.text()
+
+    # Click to expand batch details inline (no new window)
+    cv.row_widgets[0].toggle_btn.click()
+    assert not cv.row_widgets[0].detail_panel.isHidden()
+    detail_texts = [lbl.text() for lbl in cv.row_widgets[0].detail_labels]
+    assert any("60 → 90 phút" in text for text in detail_texts)
+    assert any("example-game.test" in text for text in detail_texts)
+
+    # Live VI -> EN retranslation keeps expanded state and uniform timestamp format
+    app.switch("en")
+    assert app.popup.isVisible()
+    assert app.popup.stack.currentWidget() is cv
+    assert cv.title_label.text() == "What my parents changed"
+    assert cv.back_btn.text().endswith("Back")
+    assert cv.row_widgets[0].summary_label.text() == "2 changes"
+    assert "Mẹ · 2026-04-15 19:30" in cv.row_widgets[0].meta_label.text()
+    assert not cv.row_widgets[0].detail_panel.isHidden()
+    en_details = [lbl.text() for lbl in cv.row_widgets[0].detail_labels]
+    assert any("60 → 90 min" in text for text in en_details)
+    assert "System · 2026-04-15 18:00" in cv.row_widgets[1].meta_label.text()
+
+    # Prepending a new change at the top must keep the previously expanded card open
+    app.handle(
+        ipc.PolicyChanges(
+            items=[
+                ipc.AuditItemView(
+                    ts=datetime(2026, 4, 15, 13, 0, tzinfo=UTC),
+                    actor_display="Bố",
+                    action_code="command.add_minutes",
+                    target="",
+                    params={"minutes": 10},
+                ),
+                ipc.AuditItemView(
+                    ts=datetime(2026, 4, 15, 12, 30, tzinfo=UTC),
+                    actor_display="Mẹ",
+                    action_code="policy.quota_updated",
+                    target="",
+                    params={"day_type": "weekday", "from_min": 60, "to_min": 90},
+                ),
+                ipc.AuditItemView(
+                    ts=datetime(2026, 4, 15, 12, 30, tzinfo=UTC),
+                    actor_display="Mẹ",
+                    action_code="policy.domain_blocked",
+                    target="example-game.test",
+                    params={},
+                ),
+                ipc.AuditItemView(
+                    ts=datetime(2026, 4, 15, 11, 0, tzinfo=UTC),
+                    actor_display="",
+                    action_code="policy.first_applied",
+                    target="",
+                    params={},
+                ),
+            ]
+        )
+    )
+    assert len(cv.row_widgets) == 3
+    assert cv.row_widgets[0].detail_panel.isHidden()  # newly prepended card starts collapsed
+    assert not cv.row_widgets[1].detail_panel.isHidden()  # shifted card stays expanded!
+
+    # Click again to collapse
+    cv.row_widgets[1].toggle_btn.click()
+    assert cv.row_widgets[1].detail_panel.isHidden()
+
+    cv.back_btn.click()
+    assert app.popup.isVisible()
+    assert app.popup.stack.currentWidget() is app.popup.overview_page
+    assert app.popup.sizeHint().height() == overview_h
+    assert app.popup.y() == overview_y
+
+    app.popup.hide()
+    app.actions["changes"].trigger()
+    assert app.popup.isVisible()
+    assert app.popup.stack.currentWidget() is cv
+    app.popup.hide()
+
+
+def test_nt5_changes_view_plain_text_escapes_html(qapp, tmp_path):
+    from datetime import UTC, datetime
+
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QLabel
+
+    _tr, _prefs, app = _make(tmp_path, "en")
+    app.handle(
+        ipc.PolicyChanges(
+            items=[
+                ipc.AuditItemView(
+                    ts=datetime(2026, 4, 15, 19, 30, tzinfo=UTC),
+                    actor_display="<b>Mom</b>",
+                    action_code="policy.domain_blocked",
+                    target="<b>evil</b>.test",
+                    params={},
+                )
+            ]
+        )
+    )
+    cv = app.popup.changes_view
+    card = cv.row_widgets[0]
+    for lbl in cv.findChildren(QLabel):
+        assert lbl.textFormat() == Qt.TextFormat.PlainText
+    assert "<b>evil</b>.test" in card.summary_label.text()
+    assert "<b>Mom</b>" in card.meta_label.text()
+
+
 def test_nt3_request_dialog_opens_submits_and_shows_update(qapp, tmp_path):
     from PySide6.QtCore import QEvent, Qt
     from PySide6.QtGui import QKeyEvent
