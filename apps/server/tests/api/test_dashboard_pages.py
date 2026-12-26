@@ -18,9 +18,9 @@ from ogk_server.application.policy_edit import default_policy_body
 from ogk_server.application.ports import EncryptedColumn
 from ogk_server.infra.db import Database
 from ogk_server.infra.field_cipher import AesGcmFieldCipher
-from ogk_server.infra.models import Child, ChildRequest, DailyRollup
+from ogk_server.infra.models import AuditLog, Child, ChildRequest, DailyRollup, Parent
 from ogk_server.web.nav import safe_page_after_login
-from sqlalchemy import delete, update
+from sqlalchemy import delete, func, select, update
 
 if TYPE_CHECKING:
     from conftest import AddPolicy, AddSibling, Family, Seed
@@ -263,3 +263,39 @@ async def test_nt3_requests_panel_lists_pending(call: Call, db: Database, family
 async def test_f5_requests_panel_of_foreign_child_is_404(call: Call, seed: Seed, login: ParentLogin) -> None:
     other = await seed()
     assert (await call("GET", _path(other.child_id, "requests-panel"), headers=_cookie(login))).status_code == 404
+
+
+# ---------- language (F6.2, F6.3) ----------
+async def test_f6_2_locale_saved_for_logged_in_parent(
+    call: Call, db: Database, family: Family, login: ParentLogin
+) -> None:
+    target = f"{_path(family.child_id, 'today')}?day=2026-11-27"
+    switched = await call("POST", "/web/prefs/locale", headers=login.headers(), data={"locale": "en", "next": target})
+    assert (switched.status_code, switched.headers["location"]) == (303, target)
+    assert "ogk_lang=en" in switched.headers["set-cookie"]
+    async with db.read_sessions() as session:
+        assert await session.scalar(select(Parent.locale).where(Parent.id == family.parent_id)) == "en"
+        assert await session.scalar(select(func.count()).select_from(AuditLog)) == 0  # D7: a display preference
+
+
+async def test_f6_3_page_uses_parent_locale(call: Call, family: Family, login: ParentLogin) -> None:
+    """Another browser of the same parent, with its own cookie and Accept-Language, shows the account's language."""
+    await call("POST", "/web/prefs/locale", headers=login.headers(), data={"locale": "en"})
+    other = {"Cookie": f"{_cookie(login)['Cookie']}; ogk_lang=vi", "Accept-Language": "vi"}
+    page = await call("GET", _path(family.child_id, "schedule"), headers=other)
+    assert page.headers["content-language"] == "en"
+
+
+async def test_f6_2_locale_with_session_requires_session_csrf(
+    call: Call, db: Database, family: Family, login: ParentLogin
+) -> None:
+    body = {"locale": "en"}
+    for headers in (
+        login.headers(csrf=None),
+        login.headers(csrf="wrong"),
+        login.headers(origin="https://evil.example"),
+    ):
+        assert (await call("POST", "/web/prefs/locale", headers=headers, data=body)).status_code == 403
+    form_post = login.headers(csrf=None)  # the fallback without fetch sends the token as a form field
+    ok = await call("POST", "/web/prefs/locale", headers=form_post, data={**body, "csrf_token": login.csrf})
+    assert ok.status_code == 303

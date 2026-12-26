@@ -19,14 +19,19 @@ from ipaddress import IPv4Address, IPv6Address, ip_address
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, Form, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request
 from fastapi.datastructures import FormData
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from ogk_core.domain.schedule import Schedule
 from ogk_core.i18n.translator import SUPPORTED, Translator
 
+from ogk_server.application.locale import SetParentLocale
+from ogk_server.application.login import SessionContext
+from ogk_server.application.ports import Actor
+from ogk_server.auth.deps import check_csrf, optional_session
 from ogk_server.auth.presession import LOGIN, PRE_COOKIE, PreSessionCsrf
+from ogk_server.infra.uow import get_uow
 from ogk_server.web.demo_rules import apply_demo_rule_action
 from ogk_server.web.i18n import (
     LANG_COOKIE,
@@ -212,12 +217,21 @@ async def set_locale_pref(
     locale: str = Form(..., max_length=16),
     next_url: str = Form("/login", alias="next", max_length=512),
     csrf_token: str = Form("", max_length=128),
+    session: SessionContext | None = Depends(optional_session),  # noqa: B008
 ) -> RedirectResponse | JSONResponse:
-    """Switch dashboard language (F6.2): set ogk_lang cookie and preserve path + query string."""
-    _verify_any_web_csrf(request, csrf_token)
+    """Switch dashboard language (F6.2): set ogk_lang cookie and preserve path + query string.
+
+    Signed in, it needs the session's own CSRF token and ``Origin`` and also stores the choice on the
+    account (F6.3); the token of the login page is not enough to change an account.
+    """
+    if session is None:
+        _verify_any_web_csrf(request, csrf_token)
+    else:
+        check_csrf(request, session.session.csrf_secret, request.headers.get("X-CSRF-Token") or csrf_token)
     if locale not in SUPPORTED:
         raise HTTPException(status_code=422, detail="invalid_locale")
-    # TODO(T-104/SV-Server): persist parent.locale and write audit entry when authenticated.
+    if session is not None:
+        await SetParentLocale(get_uow(request))(Actor.parent(session.parent.id), session.parent.locale, locale)
     resp: RedirectResponse | JSONResponse
     if request.headers.get("x-requested-with") == "fetch":
         resp = JSONResponse({"locale": locale})

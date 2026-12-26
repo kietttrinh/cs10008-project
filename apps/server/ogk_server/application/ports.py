@@ -400,6 +400,10 @@ class ParentRepo(Protocol):
 
     async def reset_failures(self, parent_id: uuid.UUID) -> None: ...
 
+    async def set_locale(self, actor: Actor, locale: str) -> None:
+        """The dashboard language of the acting parent's own account (parent only, else ``NotFound``)."""
+        ...
+
     async def set_pw_hash(self, parent_id: uuid.UUID, pw_hash: str) -> None:
         """Replace the password hash (rehash at login; T-085 password reset)."""
         ...

@@ -96,6 +96,12 @@ class SqlParentRepo:
     async def reset_failures(self, parent_id: uuid.UUID) -> None:
         await self._clear_lock(parent_id)
 
+    async def set_locale(self, actor: Actor, locale: str) -> None:
+        if actor.role != "parent":
+            raise NotFound
+        stmt = update(Parent).where(Parent.id == actor.id).values(locale=locale)
+        await self._s.execute(stmt.execution_options(synchronize_session=False))
+
     async def set_pw_hash(self, parent_id: uuid.UUID, pw_hash: str) -> None:
         stmt = update(Parent).where(Parent.id == parent_id).values(pw_hash=pw_hash)
         await self._s.execute(stmt.execution_options(synchronize_session=False))
