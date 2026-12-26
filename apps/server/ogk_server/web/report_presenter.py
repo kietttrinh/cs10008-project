@@ -326,12 +326,14 @@ def present_week(vm: WeekVM, tr: Translator) -> WeekDisplay:
         mins = _sec_to_min(sec)
         cat_labels.append(label)
         cat_mins.append(mins)
-        cat_rows.append((label, tr.t("dash.reports.minutes_short", value=tr.number(mins))))
+        cat_rows.append((label, no_data or tr.t("dash.reports.minutes_short", value=tr.number(mins))))
 
-    day_rows = [
-        (lbl, tr.t("dash.reports.minutes_short", value=tr.number(mins)))
-        for lbl, mins in zip(day_labels, day_mins, strict=False)
-    ]
+    day_rows = []
+    for day, lbl, mins in zip(vm.days, day_labels, day_mins, strict=True):
+        text = no_data or tr.t("dash.reports.minutes_short", value=tr.number(mins))
+        if vm.max_day and day > vm.max_day:  # not begun: "0 min" would be a claim about a day to come
+            text = tr.t("dash.reports.no_data")
+        day_rows.append((lbl, text))
     days_payload: dict[str, Any] = {
         "kind": "bar",
         "labels": day_labels,

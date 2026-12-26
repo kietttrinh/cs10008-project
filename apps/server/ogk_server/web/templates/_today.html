@@ -1,22 +1,4 @@
 {# _today.html — Owner: SV-UI · Task: T-043. Today KPIs, devices, Top 10 apps & websites. #}
-<section class="kpi-grid">
-  <div class="card kpi-card">
-    <span class="muted">{{ display.used_label }}</span>
-    <strong class="kpi-value">{{ display.used_text }}</strong>
-    {% if display.is_today %}
-    <div class="progress-track" role="progressbar" aria-valuenow="{{ display.quota_pct }}" aria-valuemin="0" aria-valuemax="100">
-      <div class="progress-fill" style="width: {{ display.quota_pct }}%"></div>
-    </div>
-    <span class="muted">{{ display.quota_text }}</span>
-    {% endif %}
-  </div>
-
-  <div class="card kpi-card">
-    <span class="muted">{{ display.blocked_label }}</span>
-    <strong class="kpi-value">{{ display.blocked_text }}</strong>
-  </div>
-</section>
-
 {% if display.is_today %}
 <section class="card">
   <h2>{{ t('dash.reports.devices_section') }}</h2>
@@ -43,6 +25,24 @@
   {% endif %}
 </section>
 {% endif %}
+
+<section class="kpi-grid">
+  <div class="card kpi-card">
+    <span class="muted">{{ display.used_label }}</span>
+    <strong class="kpi-value">{{ display.used_text }}</strong>
+    {% if display.is_today %}
+    <div class="progress-track" role="progressbar" aria-valuenow="{{ display.quota_pct }}" aria-valuemin="0" aria-valuemax="100">
+      <div class="progress-fill" style="width: {{ display.quota_pct }}%"></div>
+    </div>
+    <span class="muted">{{ display.quota_text }}</span>
+    {% endif %}
+  </div>
+
+  <div class="card kpi-card">
+    <span class="muted">{{ display.blocked_label }}</span>
+    <strong class="kpi-value">{{ display.blocked_text }}</strong>
+  </div>
+</section>
 
 <section class="usage-columns">
   <div class="card">

@@ -28,8 +28,17 @@
   <p class="muted retention-note">{{ t('dash.reports.retention_note') }}</p>
 </div>
 
+{% if api_mode %}
+{# Outside the panel that the poll replaces, so a screen reader hears the change (T-104). #}
+<div role="status">
+  <a class="toast toast-info requests-jump" href="#requests-panel" data-requests-jump {% if not display.requests %}hidden{% endif %}>
+    {{- t('dash.requests.pending', count=display.requests | length) if display.requests else '' -}}
+  </a>
+</div>
+{% endif %}
 <div id="report-content">
   {% include '_today.html' %}
+  {% if api_mode %}<div role="status"><div data-requests-message hidden></div></div>{% endif %}
   {% include '_requests.html' %}
 </div>
 {% endblock %}

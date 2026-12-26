@@ -175,14 +175,22 @@ def _parse_budgets(form: FormData, base_budgets: dict[str, int | None]) -> dict[
     return updated
 
 
-@pages.get("/login", response_class=HTMLResponse)
+@pages.get("/login", response_model=None)
 async def login_page(
-    request: Request, lang: str | None = None, next_page: str | None = Query(None, alias="next")
-) -> HTMLResponse:
+    request: Request,
+    lang: str | None = None,
+    next_page: str | None = Query(None, alias="next"),
+    session: SessionContext | None = Depends(optional_session),  # noqa: B008
+) -> HTMLResponse | RedirectResponse:
     """Render login.html with a fresh pre-session CSRF token and its cookie (never cached).
 
     ``next`` is where a page without a session sent the browser from; only dashboard pages count.
+    A parent who is already signed in goes straight there: this form's token could not switch their language.
     """
+    if session is not None:
+        return RedirectResponse(
+            safe_page_after_login(next_page), status_code=303, headers={"Cache-Control": "no-store"}
+        )
     loc = request_locale(request, query_lang=lang)
     tr = tr_for(loc)
     presession: PreSessionCsrf = request.app.state.presession

@@ -105,7 +105,7 @@ def test_f3_2_week_report_page_renders_charts_and_table_vi_en() -> None:
     en = client.get("/web/demo/report-week?lang=en")
     assert en.status_code == 200
     assert en.headers["content-language"] == "en"
-    assert "7-day report — An" in en.text
+    assert "Weekly report — An" in en.text
     assert "Daily screen time (minutes)" in en.text
     assert "Time by category (minutes)" in en.text
 

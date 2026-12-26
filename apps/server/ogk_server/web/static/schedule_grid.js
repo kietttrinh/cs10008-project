@@ -47,6 +47,7 @@
         quota_min: { weekday: minutes("quota_weekday_min"), weekend: minutes("quota_weekend_min") },
         schedule: { weekday: form.elements.weekday_b64.value, weekend: form.elements.weekend_b64.value },
       }),
+      signal: AbortSignal.timeout(10000),
     });
     if (resp.status === 401) {
       window.location.reload(); // the page redirects to the login form and back

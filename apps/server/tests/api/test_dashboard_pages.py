@@ -227,14 +227,13 @@ async def test_f3_2_week_page_shows_chosen_week(call: Call, db: Database, family
     past = (await call("GET", f"{url}?week=2026-11-25&lang=en", headers=_cookie(login))).text
     assert "30 min" in past
     assert f'href="{url}?week=2026-11-22"' in past
-    assert "No data yet" in (await call("GET", f"{url}?lang=en", headers=_cookie(login))).text
+    assert "No data" in (await call("GET", f"{url}?lang=en", headers=_cookie(login))).text
 
 
 async def test_f4_2_today_page_has_command_buttons(call: Call, family: Family, login: ParentLogin) -> None:
     html = (await call("GET", f"{_path(family.child_id, 'today')}?lang=en", headers=_cookie(login))).text
     assert f'data-device-id="{family.device_id}"' in html
     assert re.findall(r'data-command="(\w+)"', html) == ["lock", "unlock", "add_minutes"]
-    assert html.count("Your child will see this change in the log.") >= 3  # NT5: said before each confirmation
 
 
 # ---------- requests (NT3) ----------
@@ -304,3 +303,31 @@ async def test_f6_2_locale_with_session_requires_session_csrf(
     form_post = login.headers(csrf=None)  # the fallback without fetch sends the token as a form field
     ok = await call("POST", "/web/prefs/locale", headers=form_post, data={**body, "csrf_token": login.csrf})
     assert ok.status_code == 303
+
+
+async def test_f6_2_locale_is_rate_limited_per_ip(call: Call) -> None:
+    """A made-up session cookie costs a database read, so the per-IP bucket is taken first (04 §5.2, S2)."""
+    junk = {"Cookie": "ogk_sid=made-up"}
+    for _ in range(300):
+        assert (await call("POST", "/web/prefs/locale", headers=junk, data={"locale": "en"})).status_code == 403
+    limited = await call("POST", "/web/prefs/locale", headers=junk, data={"locale": "en"})
+    assert limited.status_code == 429
+    assert int(limited.headers["retry-after"]) >= 1
+
+
+async def test_f5_login_with_live_session_opens_the_page(call: Call, family: Family, login: ParentLogin) -> None:
+    target = _path(family.child_id, "week")
+    page = await call("GET", "/login", headers=_cookie(login), params={"next": target})
+    assert (page.status_code, page.headers["location"]) == (303, target)
+    outside = await call("GET", "/login", headers=_cookie(login), params={"next": "https://evil.example/"})
+    assert outside.headers["location"] == "/"
+
+
+async def test_nt5_command_dialogs_name_the_pc_and_promise_no_log(
+    call: Call, family: Family, login: ParentLogin
+) -> None:
+    """The child cannot read commands in a log yet (T-108), so the dialog only says what the PC shows."""
+    html = (await call("GET", f"{_path(family.child_id, 'today')}?lang=en", headers=_cookie(login))).text
+    dialogs = re.findall(r'data-confirm="([^"]*)"', html)
+    assert len(dialogs) == 3
+    assert all("Your child will notice this on their PC." in text and "in the log" not in text for text in dialogs)

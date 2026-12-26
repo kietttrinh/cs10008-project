@@ -6,6 +6,7 @@
   {% if api_mode %}
   data-child-id="{{ child_id }}"
   data-request-ids="{{ display.requests | map(attribute='id') | join(',') }}"
+  data-pending-text="{{ t('dash.requests.pending', count=display.requests | length) if display.requests else '' }}"
   data-msg-approved="{{ t('dash.reports.req_approved_toast') }}"
   data-msg-rejected="{{ t('dash.reports.req_rejected_toast') }}"
   data-err-closed="{{ t('dash.requests.err_closed') }}"
@@ -15,11 +16,11 @@
   data-err-csrf="{{ t('auth.error.csrf_failed') }}"
   data-err-network="{{ t('dash.err.network') }}"
 >
-  <h2>{{ t('dash.reports.requests_section') }}</h2>
+  <h2 tabindex="-1">{{ t('dash.reports.requests_section') }}</h2>
   {% if partial_toast %}{% set toast = partial_toast %}{% include '_toast.html' %}{% endif %}
   <div class="toast toast-error" role="alert" data-requests-error hidden></div>
-  {% if api_mode %}<div class="toast" role="status" data-requests-message hidden></div>{% endif %}
   {% if display.requests %}
+  {% if api_mode %}<p class="muted">{{ t('dash.cmd.visible_to_child') }}</p>{% endif %}
   <div class="rule-list">
     {% for req in display.requests %}
     <div class="rule-row">

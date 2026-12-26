@@ -119,12 +119,16 @@ async def test_f3_2_week_page_week_param(db: Database, seed: Seed, week: GetWeek
 def test_f3_2_week_average_ignores_future_days() -> None:
     days = [f"2026-12-{n}" for n in range(20, 27)]
     vm = WeekVM("c", days, [3600, 1200, 0, 0, 0, 0, 0], {"games": 4800}, max_day="2026-12-21")
-    assert present_week(vm, Translator(locale="en")).avg_text == "40 min"  # 80 minutes over the 2 days begun
+    shown = present_week(vm, Translator(locale="en"))
+    assert shown.avg_text == "40 min"  # 80 minutes over the 2 days begun
+    assert [text for _, text in shown.day_rows] == ["60 min", "20 min"] + [
+        "No data"
+    ] * 5  # a day to come is not "0 min"
 
 
 def test_f3_2_no_data_is_not_zero() -> None:
     tr = Translator(locale="en")
     week_vm = WeekVM("c", ["2026-12-20"], [0], {"games": 0}, has_app_data=False)
-    assert present_week(week_vm, tr).total_text == "No data yet"
+    assert present_week(week_vm, tr).total_text == "No data"
     today_vm = ChildTodayVM("c", "An", 0, 3600, has_app_data=False)
-    assert present_today(today_vm, tr).used_text == "No data yet"
+    assert present_today(today_vm, tr).used_text == "No data"

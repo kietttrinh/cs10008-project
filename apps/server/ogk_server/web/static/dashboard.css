@@ -110,6 +110,10 @@ body {
   border-color: var(--primary);
 }
 
+[data-logout] { min-height: 44px; margin-left: 8px; padding: 4px 12px; }
+.requests-jump { display: block; font-weight: 600; }
+.requests-jump[hidden] { display: none; }
+
 .container {
   max-width: 1120px;
   margin: 0 auto;
@@ -213,7 +217,7 @@ input:focus {
   font-weight: 600;
   cursor: pointer;
   border: 1px solid transparent;
-  min-height: 40px;
+  min-height: 44px;
 }
 
 .btn-primary { background: var(--primary); color: #ffffff; }

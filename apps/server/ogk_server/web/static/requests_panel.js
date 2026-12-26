@@ -5,9 +5,14 @@
  */
 (() => {
   const POLL_MS = 3000;
+  const TIMEOUT_MS = 5000; // a stalled read (Wi-Fi to 4G) must not stop the loop
+  const WRITE_TIMEOUT_MS = 10000;
   let etag = "";
+  let etagIds = ""; // the request ids that `etag` describes
+  let notBefore = 0; // Retry-After of the last 429
   let timer = 0;
   let deciding = false;
+  let polling = false;
 
   const panel = () => document.querySelector('#requests-panel[data-api-mode="1"]');
   const childPath = () => encodeURIComponent(panel().dataset.childId || "");
@@ -18,7 +23,7 @@
   }
 
   function say(message, level) {
-    const box = panel() && panel().querySelector("[data-requests-message]");
+    const box = document.querySelector("[data-requests-message]");
     if (!box) return;
     box.className = `toast toast-${level}`;
     box.textContent = message;
@@ -26,38 +31,59 @@
   }
 
   async function refreshPanel() {
-    const resp = await fetch(`/children/${childPath()}/requests-panel`);
+    const resp = await fetch(`/children/${childPath()}/requests-panel`, { signal: AbortSignal.timeout(TIMEOUT_MS) });
     if (resp.redirected || !resp.ok) {
       if (resp.redirected) window.location.reload(); // the session ended: the page leads to the login form
       return;
     }
     const doc = new DOMParser().parseFromString(await resp.text(), "text/html");
     const incoming = doc.getElementById("requests-panel");
-    if (incoming && panel()) panel().replaceWith(incoming);
+    if (!incoming || !panel()) return;
+    const hadFocus = panel().contains(document.activeElement);
+    panel().replaceWith(incoming);
+    if (hadFocus) incoming.querySelector("h2").focus();
+  }
+
+  function showPending() {
+    const jump = document.querySelector("[data-requests-jump]");
+    const text = (panel() && panel().dataset.pendingText) || "";
+    if (!jump || jump.textContent.trim() === text) return;
+    jump.textContent = text;
+    jump.hidden = !text;
   }
 
   function schedule(delayMs) {
     window.clearTimeout(timer);
-    if (document.visibilityState === "visible") timer = window.setTimeout(poll, delayMs);
+    // One loop only: a round in flight schedules the next one itself.
+    if (document.visibilityState === "visible" && !polling) timer = window.setTimeout(poll, delayMs);
   }
 
   async function poll() {
     let next = POLL_MS;
+    polling = true;
     try {
-      const headers = etag ? { "If-None-Match": etag } : {};
-      const resp = await fetch(`/api/v1/children/${childPath()}/requests`, { headers });
+      // A 304 may only answer for the list on screen: after a failed panel load, or a day swap that brought
+      // an older panel, the ids differ and the full list is asked for again.
+      const known = etag && etagIds === panel().dataset.requestIds;
+      const headers = known ? { "If-None-Match": etag } : {};
+      const resp = await fetch(`/api/v1/children/${childPath()}/requests`, { headers, signal: AbortSignal.timeout(TIMEOUT_MS) });
       if (resp.status === 401) {
         window.location.reload();
         return;
       }
       if (resp.status === 429) next = 1000 * Math.max(3, Number(resp.headers.get("Retry-After")) || 3);
+      notBefore = resp.status === 429 ? Date.now() + next : 0;
       if (resp.status === 200 && !deciding) {
         const ids = (await resp.json()).items.map((item) => item.id).join(",");
         if (!deciding && ids !== panel().dataset.requestIds) await refreshPanel();
         etag = resp.headers.get("ETag") || "";
+        etagIds = ids;
       }
     } catch {
       /* offline for a moment: the next round tries again */
+    } finally {
+      polling = false;
+      showPending();
     }
     schedule(next);
   }
@@ -75,11 +101,13 @@
     panel().querySelectorAll("[data-decision]").forEach((el) => { el.disabled = true; });
     let message = "";
     let level = "error";
+    const hadFocus = document.activeElement === button || document.activeElement === document.body;
     try {
       const resp = await fetch(`/api/v1/children/${childPath()}/requests/${id}/decision`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf() },
         body: JSON.stringify({ decision }),
+        signal: AbortSignal.timeout(WRITE_TIMEOUT_MS),
       });
       if (resp.status === 401) {
         window.location.reload();
@@ -92,6 +120,7 @@
         message = errorText(resp.status, (await resp.json().catch(() => ({}))).code);
       }
       await refreshPanel();
+      showPending();
     } catch {
       message = message || panel().dataset.errNetwork || "";
     } finally {
@@ -99,6 +128,7 @@
       if (panel()) panel().querySelectorAll("[data-decision]").forEach((el) => { el.disabled = false; });
     }
     say(message, level);
+    if (hadFocus && panel()) panel().querySelector("h2").focus();
   }
 
   if (!panel()) return;
@@ -106,6 +136,6 @@
     const button = ev.target instanceof Element ? ev.target.closest("[data-decision]") : null;
     if (button && !deciding) decide(button);
   });
-  document.addEventListener("visibilitychange", () => schedule(0));
+  document.addEventListener("visibilitychange", () => schedule(Math.max(0, notBefore - Date.now())));
   schedule(POLL_MS);
 })();

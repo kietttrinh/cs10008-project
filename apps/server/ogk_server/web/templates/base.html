@@ -47,10 +47,10 @@
           aria-label="{{ t('tray.lang_code.en') }} — {{ t('dash.lang.switch_en') }}"
         >{{ t('tray.lang_code.en') }}</button>
       </form>
-      {% if signed_in %}
-      <button class="lang-pill" type="button" data-logout data-err-network="{{ t('dash.err.network') }}">{{ t('dash.nav.logout') }}</button>
-      {% endif %}
     </div>
+    {% if signed_in %}
+    <button class="lang-pill" type="button" data-logout data-err-network="{{ t('dash.err.network') }}">{{ t('dash.nav.logout') }}</button>
+    {% endif %}
     {% endif %}
   </header>
   <main class="container">
