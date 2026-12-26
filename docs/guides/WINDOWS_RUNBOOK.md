@@ -9,7 +9,7 @@ This is the step-by-step path for the demo: prepare the PC, start the **real** s
 | Packet captures with answer sheets | [`WIRESHARK_LABS.md`](WIRESHARK_LABS.md) (labs L1–L3, L8, L9) |
 | Tests of one module on a development branch | [`WINDOWS_TESTING.md`](WINDOWS_TESTING.md) |
 
-> **What was verified, and where.** The server steps, the parent's commands, pairing, a request answered while the child is away, and the two-children flow of section 7 were run over TLS on a development machine that is not Windows, with the Windows parts replaced by fakes. **Nothing in this file was run on Windows yet.** Write what you really see into section 11; do not copy the expected values.
+> **What was verified, and where.** The server steps, the parent's commands, pairing, a request answered while the child is away, and the two-children flow of section 7 (with T-110 in the server) were run over TLS on a development machine that is not Windows, with the Windows parts replaced by fakes. **Nothing in this file was run on Windows yet.** Write what you really see into section 11; do not copy the expected values.
 
 > **Own machines only.** Use the team's own test PC. Real children and other people's PCs are out of bounds. Machine names, addresses and passwords never go into this file.
 
@@ -41,7 +41,7 @@ The server and the service keep running whoever is signed in. `[parent]` and `[k
 | OGK's own lock screen instead of the Windows one (section 6.2) | T-080 and the T-060 packaging fix |
 | "What my parents changed" (section 6.7) | T-098 and T-077 |
 | The parent's pages with real data (section 6.10) | T-104 |
-| Several children (section 7) | T-084 and T-109 |
+| Several children (section 7) | T-084, T-109 and the server route of T-110 |
 
 Build from `main` after these are merged; `git log --oneline -40` shows what is in. Without a part, skip its step and write "not in this build" in section 11. An old build fails in ways that look like bugs.
 
@@ -368,64 +368,51 @@ Still only in the console: the pairing code, a program by its hash (6.5), the au
 
 **What it shows.** An and Minh share the PC, each with their own Windows account. Each has their own quota, sites and counters; the parent's account is not limited.
 
-**Why with the lab server.** The real server cannot add a second child to a PC yet (`POST /devices/{id}/profiles` is SV-Server's part of T-084). With the real server the wizard says so. `siblings_lab.py` runs the small lab server on the same address with the same certificate, so the wizard, the PC and the connection folder are used unchanged. It keeps everything in memory: if you stop it, pair again.
+**Needs** T-084, T-109 and the server route of T-110. The PC stays paired as in section 5; nothing is paired again.
 
-### 7.1 Start it and pair An
+### 7.1 Create Minh and Minh's rules
 
-`[parent]`, signed in as the parent. `stop-server` is the function of 6.8:
+`[parent]`:
 
 ```powershell
-stop-server
-function lab($action) { & C:\ogk\.venv\Scripts\python.exe apps\agent\devkit\siblings_lab.py $action --work C:\ogk-real @args }
-$run = '/c ""C:\ogk\.venv\Scripts\python.exe" apps\agent\devkit\siblings_lab.py run --work C:\ogk-real >> C:\ogk-real\lab.log 2>&1"'
-$action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument $run -WorkingDirectory "C:\ogk"
-Register-ScheduledTask "OGK lab server" -Action $action -User "SYSTEM" -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries) -Force | Out-Null
-Start-ScheduledTask "OGK lab server"; Start-Sleep 5
-lab code An
+ogk console create-child Minh 2016
+ogk console quota Minh 250 250
+ogk console domain Minh blocked-2.example games block
+ogk console quota An 300 300
+ogk console domain An blocked-1.example games block
 ```
 
-Run the wizard, choose **Pair this PC again**, account `kid`, folder `C:\ogk-real\connection`, and the code. Then give An some rules: `lab policy An 60 blocked-1.example`.
+### 7.2 Add Minh to this PC
 
-### 7.2 Add Minh
-
-1. `lab add-code Minh`
+1. `[parent]`, signed in as the parent: `ogk code Minh`
 2. Run the wizard, choose **Add a child to this PC**, account `minh`, and the code. There is no folder page: the PC knows its server.
-3. `lab policy Minh 90 blocked-2.example`
 
-**Expect** the finish page. Two traps to show: a code typed for the account `kid` is refused with "belongs to another child" before the code is used, and a code works once.
+**Expect** the finish page. Two traps to show: the account `kid` is refused with "belongs to another child" before the code is used, and a code works only once. "The server does not support adding a child yet" means that T-110 is not in the server that is running.
 
-**Inside.** The wizard does not call the server. Only the service may use the PC's secret, and a second user of it would look like a thief. So the wizard leaves a request in a folder that only administrators can open; the service reads it within 2 seconds, deletes it, makes the call and answers with a short code.
+**Inside.** The wizard does not call the server. Only the service may use the PC's secret, and a second user of it would look like a thief. So the wizard leaves a request in a folder that only administrators can open; the service reads it within 2 seconds, deletes it, makes the call and answers with a short code. On the server one transaction locks the PC's row, uses up the code, adds the child and writes the audit entry, so two calls at once cannot go over the limit of three children.
 
 ### 7.3 Each child has their own rules
 
-Wait up to a minute after the last `lab policy`. For each account sign in, open the `[parent]` window there ("Run as administrator") and compare:
+Wait up to a minute after adding Minh. For each account sign in, open the `[parent]` window there ("Run as administrator") and compare:
 
 | | `kid` (An) | `minh` (Minh) | the parent |
 |---|---|---|---|
-| `agent status` → `quota_sec` | 3600 | 5400 | no quota (a very large number) |
+| `agent status` → `quota_sec` | 18000 | 15000 | no quota (a very large number) |
 | `Resolve-DnsName blocked-1.example -Type A` | `0.0.0.0` | not blocked (the name does not exist) | not blocked |
 | `Resolve-DnsName blocked-2.example -Type A` | not blocked | `0.0.0.0` | not blocked |
 | `used_sec` | An's minutes | Minh's minutes | 0 |
 
-Go back to `kid`: the used time goes on from where An left. Then `lab send Minh lock` while `kid` is at the PC: `lab acks` says `done`, and An is **not** locked. A command names its child inside the signature.
+Go back to `kid`: the used time goes on from where An left. Then `ogk console send PC Minh lock` while `kid` is at the PC: the answer is `done`, and An is **not** locked. The next command is for An only: `ogk console send PC An add_minutes 15`. A command names its child inside the signature.
 
 **Inside.** Windows tells the service that the console changed. The service reads the account's SID, looks it up in `profiles.json` and closes the gate until the answer is certain. A few seconds without rules are better than another child's rules. The SID stays on the PC; the server knows only its own child id.
 
 ### 7.4 Remove Minh
 
-`lab remove Minh`. **Expect** within a minute, in `C:\ProgramData\OGK`: no file with Minh's id in `policies`, `state` and `rule_changes`, and `lab acks` with one more `done`. An's files are untouched, and the account `minh` has no rules any more.
+`ogk console unbind PC Minh`. **Expect** within a minute, usually at once, in `C:\ProgramData\OGK`: no file with Minh's id in `policies`, `state` and `rule_changes`. An's files are untouched, and the account `minh` has no rules any more. `ogk console audit Minh` shows who removed Minh and when. The id is in `C:\ogk-real\names.json`.
 
 **Inside.** The PC first writes down *what it is about to delete*. After a power cut it reads that note and finishes. It answers `done` only when everything is gone.
 
-### 7.5 Back to the real server
-
-```powershell
-Stop-ScheduledTask "OGK lab server"; Unregister-ScheduledTask "OGK lab server" -Confirm:$false
-Get-NetTCPConnection -LocalPort 8443 -State Listen -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force }
-Start-ScheduledTask "OGK demo server"; Start-Sleep 8; ogk code An
-```
-
-Run the wizard with "Pair this PC again". "Pair again" makes a new device, so other children have to be added again.
+**"Pair this PC again" and several children.** Pairing again makes a new device, and the server does not carry the other children over. The wizard then says how many children must be added again.
 
 **Questions.** *How do you know which child is there?* From the Windows account, read by the service; the child cannot claim to be someone else. *Why one version number per child?* The server counts each child's versions separately, so An's version 10 must not make Minh's version 2 look old. *Trap: is the data gone when the parent clicks "remove"?* Only when the PC was online and answered.
 
@@ -490,7 +477,6 @@ Install Wireshark with Npcap ([`WIRESHARK_LABS.md`](WIRESHARK_LABS.md) §0). On 
 
 ```powershell
 Stop-ScheduledTask "OGK demo server"; Unregister-ScheduledTask "OGK demo server" -Confirm:$false
-Unregister-ScheduledTask "OGK lab server" -Confirm:$false -ErrorAction SilentlyContinue
 Get-NetTCPConnection -LocalPort 8443 -State Listen -ErrorAction SilentlyContinue | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force }
 $ca = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 'C:\ogk-real\ca\ca.pem'
 Get-ChildItem Cert:\CurrentUser\Root | Where-Object Thumbprint -eq $ca.Thumbprint | Remove-Item

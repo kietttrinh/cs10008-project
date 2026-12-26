@@ -505,15 +505,14 @@ class DevServerState:
                 return
 
     def resolve_device(self, device_id: uuid.UUID | None) -> DeviceRecord:
-        """Find the target device for a dev command (defaults to the only device in use when omitted)."""
+        """Find the target device for a dev command (defaults to the sole device when omitted)."""
         if device_id is not None:
             record = self.devices.get(device_id)
             if record is None:
                 raise LookupError("device_not_found")
             return record
-        live = [device for device in self.devices.values() if not device.revoked]  # pairing again revokes the old one
-        if len(live) == 1:
-            return live[0]
+        if len(self.devices) == 1:
+            return next(iter(self.devices.values()))
         raise ValueError("device_id_required")
 
     def issue_command(
