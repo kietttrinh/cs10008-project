@@ -82,6 +82,10 @@ class PreSessionCsrf:
         age_ms = _now_ms(self._clock) - int.from_bytes(issued, "big")
         return age_ms / 1000 if 0 <= age_ms <= PRE_TTL_SEC * 1000 else None
 
+    def verify_any(self, cookie: str | None, token: str | None) -> bool:
+        """Whether the token is valid for any form of this app (the language switch is on every page)."""
+        return any(self.verify(purpose, cookie, token) is not None for purpose in self._purposes)
+
     @staticmethod
     def cookie(value: str) -> str:
         """``Set-Cookie`` value of the pre-session cookie (``__Host-``: Secure, Path=/, no Domain)."""

@@ -506,6 +506,31 @@ async def test_anonymous_pages_follow_lang_and_accept_language(
     assert page.text == f"<html lang={expected}>"
 
 
+@pytest.mark.parametrize("path", ["/register", "/complete-signup", "/forgot-password", "/reset-password"])
+async def test_language_switch_works_on_the_anonymous_pages(
+    call: Call, mailer: FakeMailSender, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    """T-072's VI/EN form in ``base.html`` sends the page's own token, whose purpose is not ``login``."""
+    names = ("register.html", "complete_signup.html", "forgot_password.html", "reset_password.html")
+    stubs = DictLoader(dict.fromkeys(names, "{{ csrf_token }} {{ next_path }}"))
+    monkeypatch.setattr(web_routes.templates.env, "loader", ChoiceLoader([stubs, web_routes.templates.env.loader]))
+    page = await call("GET", path, peer=PARENT_IP)
+    token, next_path = page.text.split()
+    assert next_path == path
+    assert page.headers["content-language"] == "vi"
+    cookie = page.headers["set-cookie"].split(";")[0]
+    form = {"locale": "en", "next": next_path}
+    switched = await call(
+        "POST", "/web/prefs/locale", data=form, headers={"X-CSRF-Token": token, "Cookie": cookie}, peer=PARENT_IP
+    )
+    assert switched.status_code == 303, switched.text
+    assert switched.headers["location"] == path
+    forged = await call(
+        "POST", "/web/prefs/locale", data=form, headers={"X-CSRF-Token": "x.y", "Cookie": cookie}, peer=PARENT_IP
+    )
+    assert forged.status_code == 403
+
+
 async def test_login_page_follows_accept_language(call: Call) -> None:
     page = await call("GET", "/login", headers={"Accept-Language": "en"}, peer=PARENT_IP)
     assert '<html lang="en">' in page.text
