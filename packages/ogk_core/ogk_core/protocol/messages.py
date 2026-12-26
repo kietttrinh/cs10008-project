@@ -369,6 +369,29 @@ class EnrollResponse(TokenPair):
         return base64.b64decode(self.server_pubkey, validate=True)
 
 
+class ProfileBindRequest(BaseModel):
+    """``POST /api/v1/devices/{did}/profiles``: a paired PC trades a pairing code for one more child (T-110).
+
+    Same code and same normalization as ``EnrollRequest``. No Windows account name or SID is sent: the
+    account → child map stays on the PC (T-084 §3.3). ``code`` is excluded from ``repr()``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    code: str = Field(max_length=16, repr=False)
+
+    @field_validator("code")
+    @classmethod
+    def _canonical_code(cls, value: str) -> str:
+        return normalize_enroll_code(value)
+
+
+class ProfileBindResponse(BaseModel):
+    """``201`` (bound now) or ``200`` (already bound); the agent then calls ``GET /policy?child_id=``."""
+
+    model_config = ConfigDict(extra="ignore")
+    child_id: uuid.UUID
+
+
 class TokenRefreshRequest(BaseModel):
     """``POST /api/v1/token/refresh`` — trade a refresh token for a new ``TokenPair`` (04 §5.3).
 

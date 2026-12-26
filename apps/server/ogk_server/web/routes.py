@@ -6,6 +6,15 @@ are wired (T-041 / T-020).
 ``GET /login`` (T-050 / T-025) issues the login form's pre-session CSRF token (purpose ``login``),
 sets the ``__Host-ogk_pre`` cookie it is bound to, and renders ``login.html`` with ``LoginVM`` and
 ``Cache-Control: no-store``.
+
+T-085 pages (``/register``, ``/complete-signup``; ``/forgot-password`` and ``/reset-password``):
+each issues the pre-session token of its form and renders ``AnonymousFormVM``. The templates are
+SV-UI's (T-096); until a template exists its page answers 404 (spec T-085 §0 D1). A link page
+gets ``Referrer-Policy: no-referrer`` too: its token travels in the URL fragment.
+
+Page language (``web.i18n.request_locale``, T-072): ``?lang=`` > the ``ogk_lang`` cookie > the browser's
+``Accept-Language`` > ``vi``, for ``/login`` and the four T-085 pages alike, so a page speaks the
+language its mail does (the mail follows ``Accept-Language`` unless the form sends ``locale``).
 """
 
 from __future__ import annotations
@@ -14,7 +23,7 @@ import hmac
 import secrets
 from collections.abc import Collection
 from dataclasses import asdict
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from ipaddress import IPv4Address, IPv6Address, ip_address
 from pathlib import Path
 from typing import Literal
@@ -23,10 +32,21 @@ from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.datastructures import FormData
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
+from jinja2 import TemplateNotFound
 from ogk_core.domain.schedule import Schedule
 from ogk_core.i18n.translator import SUPPORTED, Translator
 
-from ogk_server.auth.presession import LOGIN, PRE_COOKIE, PreSessionCsrf
+from ogk_server.application.password_reset import RESET_TTL
+from ogk_server.application.signup import SIGNUP_TTL
+from ogk_server.auth.presession import (
+    LOGIN,
+    PRE_COOKIE,
+    RESET_CONFIRM,
+    RESET_REQUEST,
+    SIGNUP_CONFIRM,
+    SIGNUP_REQUEST,
+    PreSessionCsrf,
+)
 from ogk_server.web.demo_rules import apply_demo_rule_action
 from ogk_server.web.i18n import (
     LANG_COOKIE,
@@ -47,6 +67,7 @@ from ogk_server.web.report_presenter import (
     shift_week_to_start,
 )
 from ogk_server.web.viewmodels import (
+    AnonymousFormVM,
     ChildSummaryVM,
     ChildTodayVM,
     LayoutVM,
@@ -94,13 +115,13 @@ def _verify_csrf(request: Request, form_token: str = "") -> str:
 
 
 def _verify_any_web_csrf(request: Request, form_token: str = "") -> None:
-    """Accept either the demo CSRF cookie or T-050's pre-session login CSRF token."""
+    """Accept either the demo CSRF cookie or the pre-session token of any anonymous form (T-050, T-085)."""
     candidate = request.headers.get("X-CSRF-Token", "") or form_token
     cookie_token = request.cookies.get(_CSRF_COOKIE, "")
     if cookie_token and candidate and hmac.compare_digest(candidate, cookie_token):
         return
     presession: PreSessionCsrf | None = getattr(request.app.state, "presession", None)
-    if presession is not None and presession.verify(LOGIN, request.cookies.get(PRE_COOKIE), candidate) is not None:
+    if presession is not None and presession.verify_any(request.cookies.get(PRE_COOKIE), candidate):
         return
     raise HTTPException(status_code=403, detail="csrf_invalid")
 
@@ -174,7 +195,12 @@ async def login_page(request: Request, lang: str | None = None) -> HTMLResponse:
     tr = tr_for(loc)
     presession: PreSessionCsrf = request.app.state.presession
     cookie, token = presession.issue(LOGIN)
-    vm = LoginVM(csrf_token=token)
+    state = request.app.state
+    vm = LoginVM(
+        csrf_token=token,
+        registration_open=getattr(state, "registration_open", False),
+        password_reset_available=getattr(state, "mail_enabled", False),
+    )
     response = templates.TemplateResponse(
         request=request,
         name="login.html",
@@ -225,6 +251,100 @@ async def set_locale_pref(
         secure=_is_https(request),
     )
     return apply_i18n_headers(resp, locale)
+
+
+_NO_STORE = {"Cache-Control": "no-store"}
+
+
+def _minutes(ttl: timedelta) -> int:
+    return int(ttl.total_seconds() // 60)
+
+
+_LINK_PAGE = {**_NO_STORE, "Referrer-Policy": "no-referrer"}
+
+
+def anonymous_form_page(
+    request: Request, *, purpose: str, template: str, enabled: bool, link_minutes: int, link_page: bool
+) -> HTMLResponse:
+    """A page holding one anonymous T-085 form: 404 when its flow is off or its template is missing."""
+    if not enabled:
+        raise HTTPException(status_code=404, detail="not_found")
+    try:
+        templates.env.get_template(template)
+    except TemplateNotFound:
+        raise HTTPException(status_code=404, detail="not_found") from None  # T-096 adds the template
+    loc = request_locale(request, query_lang=request.query_params.get("lang"))
+    tr = tr_for(loc)
+    presession: PreSessionCsrf = request.app.state.presession
+    cookie, token = presession.issue(purpose)
+    response = templates.TemplateResponse(
+        request=request,
+        name=template,
+        context={
+            "vm": AnonymousFormVM(csrf_token=token, link_minutes=link_minutes),
+            "t": tr.t,
+            "fmt": tr,
+            "lang": loc,
+            "csrf_token": token,
+            "next_path": current_next_url(request),
+            "hide_nav": True,
+        },
+        headers=_LINK_PAGE if link_page else _NO_STORE,
+    )
+    response.headers.append("set-cookie", PreSessionCsrf.cookie(cookie))
+    return apply_i18n_headers(response, loc)
+
+
+@pages.get("/register", response_class=HTMLResponse)
+async def register_page(request: Request) -> HTMLResponse:
+    """Step 1 of signup: the email and the hidden ``homepage`` field (spec T-085 §3.2)."""
+    return anonymous_form_page(
+        request,
+        purpose=SIGNUP_REQUEST,
+        template="register.html",
+        enabled=request.app.state.registration_open,
+        link_minutes=_minutes(SIGNUP_TTL),
+        link_page=False,
+    )
+
+
+@pages.get("/complete-signup", response_class=HTMLResponse)
+async def complete_signup_page(request: Request) -> HTMLResponse:
+    """Step 2 of signup: display name and password; the token is in the fragment (spec T-085 §3.15)."""
+    return anonymous_form_page(
+        request,
+        purpose=SIGNUP_CONFIRM,
+        template="complete_signup.html",
+        enabled=request.app.state.registration_open,
+        link_minutes=_minutes(SIGNUP_TTL),
+        link_page=True,
+    )
+
+
+@pages.get("/forgot-password", response_class=HTMLResponse)
+async def forgot_password_page(request: Request) -> HTMLResponse:
+    """Step 1 of a reset: the email and the hidden ``homepage`` field (spec T-085 §3.12)."""
+    return anonymous_form_page(
+        request,
+        purpose=RESET_REQUEST,
+        template="forgot_password.html",
+        enabled=request.app.state.mail_enabled,
+        link_minutes=_minutes(RESET_TTL),
+        link_page=False,
+    )
+
+
+@pages.get("/reset-password", response_class=HTMLResponse)
+async def reset_password_page(request: Request) -> HTMLResponse:
+    """Step 2 of a reset: the new password twice; the token is in the fragment (spec T-085 §3.15)."""
+    return anonymous_form_page(
+        request,
+        purpose=RESET_CONFIRM,
+        template="reset_password.html",
+        enabled=request.app.state.mail_enabled,
+        link_minutes=_minutes(RESET_TTL),
+        link_page=True,
+    )
 
 
 @router.get("/static/{filename:path}")

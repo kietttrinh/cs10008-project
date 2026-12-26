@@ -9,7 +9,7 @@ schema revision this code expects (02 §9).
 Run: ``uv run uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000`` with the ``OGK_*``
 variables set (see ``settings.py``) and the schema migrated by Alembic.
 
-Owner: SV-Server · Task: T-001, T-011, T-012, T-020, T-041, T-046, T-050, T-094
+Owner: SV-Server · Task: T-001, T-011, T-012, T-020, T-041, T-046, T-050, T-094, T-085
 """
 
 from __future__ import annotations
@@ -31,11 +31,18 @@ from ogk_server.api.v1.agent import router as agent_router
 from ogk_server.api.v1.auth import login_router as auth_login_router
 from ogk_server.api.v1.auth import router as auth_router
 from ogk_server.api.v1.parent import router as parent_router
+from ogk_server.api.v1.password_reset import confirm_router as reset_confirm_router
+from ogk_server.api.v1.password_reset import request_router as reset_request_router
 from ogk_server.api.v1.rules import router as rules_router
+from ogk_server.api.v1.signup import confirm_router as signup_confirm_router
+from ogk_server.api.v1.signup import request_router as signup_request_router
 from ogk_server.api.v1.ws import router as ws_router
 from ogk_server.application.command_envelope import CommandSigner
 from ogk_server.application.expire_requests import ExpireRequests
 from ogk_server.application.login import new_unknown_account_throttle
+from ogk_server.application.mail_jobs import MailJobQueue, MailOutbox, MailQuota
+from ogk_server.application.mail_messages import MailTexts
+from ogk_server.application.mail_rows import SweepMailRows
 from ogk_server.application.presets import PresetCatalog
 from ogk_server.application.removals import ExpireIdleDevices
 from ogk_server.application.renew_policies import RenewPolicies
@@ -44,8 +51,9 @@ from ogk_server.application.rollup import RollUpUsage
 from ogk_server.auth.device_cache import DeviceStatusCache
 from ogk_server.auth.device_tokens import DeviceTokenService
 from ogk_server.auth.email_lookup import EmailHasher
+from ogk_server.auth.form_traps import MailFormTraps
 from ogk_server.auth.passwords import PasswordService
-from ogk_server.auth.presession import PreSessionCsrf
+from ogk_server.auth.presession import ALL_PURPOSES, PreSessionCsrf
 from ogk_server.infra.bindings import SqlProfileBindings
 from ogk_server.infra.body_limit import BodySizeLimit
 from ogk_server.infra.catalog_loader import load_catalog, load_nt6
@@ -54,15 +62,17 @@ from ogk_server.infra.db import SCHEMA_REVISION, Database
 from ogk_server.infra.event_quota import DailyEventQuota
 from ogk_server.infra.field_cipher import AesGcmFieldCipher
 from ogk_server.infra.logging_setup import configure_logging
+from ogk_server.infra.mail import SmtpConfig, SmtpMailSender, ehlo_name
 from ogk_server.infra.nudger import HubPolicyNudger
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.rate_limit import TokenBucketLimiter
 from ogk_server.infra.uow import SqlUnitOfWork
 from ogk_server.infra.ws_hub import CLOSE_GOING_AWAY, InMemoryCommandHub
-from ogk_server.settings import DEFAULT_MAX_BODY_BYTES, Settings, load_server_keys
+from ogk_server.settings import DEFAULT_MAX_BODY_BYTES, Settings, load_server_keys, load_smtp_password
 from ogk_server.web.routes import pages as web_pages
 from ogk_server.web.routes import router as web_router
 from ogk_server.workers.idle_devices import IdleDeviceWorker
+from ogk_server.workers.mail_rows import MailRowSweeper
 from ogk_server.workers.policy_renewal import PolicyRenewalWorker
 from ogk_server.workers.request_expiry import RequestExpiryWorker
 from ogk_server.workers.retention import RetentionWorker
@@ -70,6 +80,7 @@ from ogk_server.workers.rollup import RollupWorker
 from ogk_server.workers.socket_sweeper import SocketSweeper
 
 ENROLL_PER_MINUTE = 5  # 04 §5.2
+BIND_PER_MINUTE = 5  # per device: pairing codes tried on a paired PC (spec T-110 D1)
 REFRESH_PER_MINUTE = 60  # spec T-011 §8: room for ~40 PCs behind one NAT refreshing at once
 HEARTBEAT_PER_MINUTE = 12  # spec T-012 §8 Q4: the agent retries every 10 s while its WebSocket is down
 HEARTBEAT_BURST = 6
@@ -88,6 +99,11 @@ EVENTS_BURST = 10
 LOGIN_PER_MINUTE = 10  # 04 §5.2, /auth/login only
 PARENT_IP_PER_MINUTE = 300  # parent API before authentication (spec T-050 Q6)
 SESSION_PER_MINUTE = 60  # parent API per session after authentication
+SIGNUP_CONFIRM_PER_MINUTE = 10
+RESET_REQUEST_PER_MINUTE = 5  # spec T-085 §2.2
+RESET_CONFIRM_PER_MINUTE = 10  # the /auth/* figure of 04 §5.2 (spec T-085 §3.8)
+
+log = structlog.get_logger(__name__)
 
 Lifespan = Callable[[FastAPI], AbstractAsyncContextManager[None]]
 
@@ -128,6 +144,10 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
     app.include_router(rules_router, prefix="/api/v1")
     app.include_router(auth_login_router, prefix="/api/v1")
     app.include_router(auth_router, prefix="/api/v1")
+    app.include_router(signup_request_router, prefix="/api/v1")
+    app.include_router(signup_confirm_router, prefix="/api/v1")
+    app.include_router(reset_request_router, prefix="/api/v1")
+    app.include_router(reset_confirm_router, prefix="/api/v1")
     app.include_router(web_router)
     app.include_router(web_pages)
     return app
@@ -149,6 +169,8 @@ def _lifespan(settings: Settings | None, clock: Clock | None) -> Lifespan:
                 _start_idle_sweep(app, current),
                 _start_retention(app, current),
                 _start_sweeper(app),
+                asyncio.create_task(app.state.mail_jobs.run()),  # one worker: mail jobs run one at a time
+                _start_mail_row_sweep(app),
             )
             workers = [t for t in started if t is not None]
             yield
@@ -156,6 +178,8 @@ def _lifespan(settings: Settings | None, clock: Clock | None) -> Lifespan:
             for worker in workers:
                 worker.cancel()
             await asyncio.gather(*workers, return_exceptions=True)
+            if getattr(app.state, "mail_outbox", None) is not None:
+                await app.state.mail_outbox.close()
             await _stop_sockets(app)
             if getattr(app.state, "db", None) is not None:
                 await app.state.db.dispose()
@@ -188,7 +212,7 @@ def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
     state.field_cipher = AesGcmFieldCipher(keys.data)  # the *_enc columns (04 §4.1, T-051)
     state.passwords = PasswordService()  # Argon2id in worker threads behind one shared limiter
     state.unknown_accounts = new_unknown_account_throttle(clock)  # emails without an account lock too
-    state.presession = PreSessionCsrf(clock)  # login form CSRF; its key lives in RAM only
+    state.presession = PreSessionCsrf(clock, ALL_PURPOSES)  # anonymous forms' CSRF; key in RAM only
     state.public_origin = settings.public_origin  # CSRF Origin check; never the request's Host (02 §9)
     # What agents pin to verify policies and commands: the *policy* key, never the token key.
     state.server_pubkey = base64.b64encode(keys.policy.private.public_key().public_bytes_raw()).decode()
@@ -202,11 +226,49 @@ def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
     state.trusted_proxies = settings.trusted_proxies
     state.max_body_bytes = settings.max_body_bytes
     _wire_limiters(state, clock)
+    _wire_mail(state, settings, clock)
+
+
+def _wire_mail(state: State, settings: Settings, clock: Clock) -> None:
+    """Signup and password reset by email (spec T-085): sender, queue, quotas, traps, buckets."""
+    state.mail_enabled = settings.mail_enabled
+    state.registration_open = settings.registration_open
+    if settings.registration == "open" and not settings.mail_enabled:
+        log.warning("registration_closed_no_smtp")  # the email cannot be proven without mail (§3.4)
+    state.mailer = _smtp_sender(settings, clock)
+    state.mail_outbox = None if state.mailer is None else MailOutbox(state.mailer)  # jobs never wait for SMTP
+    state.mail_texts = MailTexts(settings.mail_timezone, settings.operator_contact or "")
+    state.mail_jobs = MailJobQueue()
+    state.signup_quota = MailQuota("signup", settings.mail_quota_signup_day)
+    state.reset_quota = MailQuota("reset", settings.mail_quota_reset_day)
+    state.form_traps = MailFormTraps(clock)
+    state.signup_request_limiter = TokenBucketLimiter(  # a burst of N, then one every 3600/N s
+        capacity=settings.signup_per_ip_hour, period_sec=3600, clock=clock
+    )
+    state.signup_confirm_limiter = TokenBucketLimiter(capacity=SIGNUP_CONFIRM_PER_MINUTE, period_sec=60, clock=clock)
+    state.reset_request_limiter = TokenBucketLimiter(capacity=RESET_REQUEST_PER_MINUTE, period_sec=60, clock=clock)
+    state.reset_confirm_limiter = TokenBucketLimiter(capacity=RESET_CONFIRM_PER_MINUTE, period_sec=60, clock=clock)
+
+
+def _smtp_sender(settings: Settings, clock: Clock) -> SmtpMailSender | None:
+    if settings.smtp_host is None or settings.smtp_from is None:
+        return None
+    config = SmtpConfig(
+        host=settings.smtp_host,
+        port=settings.smtp_port,
+        security=settings.smtp_security,
+        username=settings.smtp_username,
+        password=load_smtp_password(settings),  # mode-600 file, like the key files
+        sender=settings.smtp_from,
+        ehlo_name=ehlo_name(settings.public_origin),
+    )
+    return SmtpMailSender(config, clock)
 
 
 def _wire_limiters(state: State, clock: Clock) -> None:
     """The in-RAM token buckets: per device for agents, per IP / session / email for the dashboard."""
     state.enroll_limiter = TokenBucketLimiter(capacity=ENROLL_PER_MINUTE, period_sec=60, clock=clock)
+    state.bind_limiter = TokenBucketLimiter(capacity=BIND_PER_MINUTE, period_sec=60, clock=clock)
     state.refresh_limiter = TokenBucketLimiter(capacity=REFRESH_PER_MINUTE, period_sec=60, clock=clock)
     state.heartbeat_limiter = TokenBucketLimiter(  # per device: 6 at once, then one every 5 s
         capacity=HEARTBEAT_BURST, period_sec=60 * HEARTBEAT_BURST / HEARTBEAT_PER_MINUTE, clock=clock
@@ -278,6 +340,13 @@ def _start_idle_sweep(app: FastAPI, settings: Settings) -> asyncio.Task[None] | 
     state = app.state
     uow = SqlUnitOfWork(state.db.sessions, state.clock, device_cache=state.device_cache, command_hub=state.command_hub)
     return asyncio.create_task(IdleDeviceWorker(ExpireIdleDevices(uow, state.clock), settings.idle_sweep_sec).run())
+
+
+def _start_mail_row_sweep(app: FastAPI) -> asyncio.Task[None]:
+    """Deletes signup and reset rows older than 24 hours, once an hour (T-085 D5)."""
+    state = app.state
+    sweep = SweepMailRows(SqlUnitOfWork(state.db.sessions, state.clock), state.clock)
+    return asyncio.create_task(MailRowSweeper(sweep).run())
 
 
 def _start_retention(app: FastAPI, settings: Settings) -> asyncio.Task[None] | None:
