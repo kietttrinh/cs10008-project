@@ -240,7 +240,7 @@ class Module(ABC):
 
 | Module | Subscribe | Publish |
 |--------|-----------|---------|
-| `ProfileResolver` (T-084) | `SessionChanged`, `PowerEvent` | `ActiveProfileChanged(child_id \| None)` |
+| `ProfileResolver` (T-084) | `SessionChanged`, `PowerEvent` | `ActiveProfileChanged(child_id \| None, resolved)` |
 | `PolicyEngine` | `PolicyReceived`, `ActiveProfileChanged` (kích hoạt policy đã xác minh và cache của trẻ đó; không cần có lưu lượng mạng) | `PolicyActivated` (chỉ cho trẻ đang hoạt động), `PolicyRejected` |
 | `ScreenTimeMeter` | `UserInput`, `SessionChanged`, `PowerEvent`, `CommandReceived`, `PolicyActivated`, `ActiveProfileChanged` | `QuotaWarning`, `LockRequested` |
 | `AppGuard` | `PolicyActivated`, `BudgetsChanged`, `BudgetExhausted`, `ForegroundReported`, `TrayConnected`, `ActiveProfileChanged` (+ tiến trình mới từ port `ProcessMonitor`) | `AppBlocked` |
@@ -249,6 +249,12 @@ class Module(ABC):
 | `SyncClient` | `UsageEvent` (→ outbox) | `PolicyReceived`, `CommandReceived` |
 | `CommandChannel` (WS) | — | `CommandReceived` |
 | `TrayBridge` (IPC) | `QuotaWarning`, `Blocked*`, `LockRequested` | `UserInput`, `ChildRequest` |
+
+`ActiveProfileChanged(child_id | None, resolved)` có ba kết quả (T-084) và chỉ được phát khi kết quả thay đổi:
+
+- có `child_id`, `resolved = true`: trẻ đó đang ngồi trước máy; áp dụng luật và bộ đếm của trẻ.
+- `None`, `resolved = true`: tài khoản đã xác nhận là không có ánh xạ (phụ huynh); không đếm, không chặn, không lọc và không yêu cầu tray.
+- `None`, `resolved = false`: chưa xác định (không có phiên console, tra cứu thất bại hoặc không trả lời, bản đồ hồ sơ bị hỏng); pass-through, hiện rõ trạng thái tạm dừng trong khi bộ phân giải thử lại. Không bao giờ được coi là phụ huynh.
 
 **Trạng thái theo từng trẻ (T-084).** `PolicyEngine` giữ một ô riêng cho mỗi trẻ (bộ xác minh, envelope đã cache, ngưỡng chống rollback, chính sách đang hoạt động): việc xác minh, tệp cache và ngưỡng chống rollback đều tính theo từng trẻ, nên An ở v10 và Minh ở v2 cùng tồn tại được, và một chính sách chỉ được kích hoạt (phát đi) khi trẻ của nó đang hoạt động. `ScreenTimeMeter` giữ một bộ đếm và một bộ ngân sách theo nhóm cho mỗi trẻ; khi rời một trẻ, nó lưu checkpoint các bộ đếm và hủy bộ hẹn giờ ân hạn của trẻ đó. `RuleChangeRecorder` giữ một nhật ký và một snapshot cho mỗi trẻ. Các sự kiện được gắn `child_id` tại thời điểm chúng được tạo ra. `TrayLost` mang theo id phiên của tray và `EnforcementGate` theo dõi tập các phiên tray đang kết nối, nên việc tray của một phiên nền đóng lại không làm dừng cưỡng chế của phiên đang hoạt động.
 
@@ -625,7 +631,7 @@ Tiền tố `/api/v1`. Lỗi trả theo **RFC 9457 Problem Details** (`applicati
  "alg": "Ed25519", "kid": "srv-2026-10", "sig": "base64(sign(JCS(body)))"}
 ```
 
-`decision` là `approved` (duyệt một `wrong_block`; chính luật mới đến cùng chính sách mới) hoặc `rejected`. `reason_code` là `by_parent`, `expired` (không ai trả lời kịp; lệnh hệ thống, không có `actor_display`) hoặc `not_delivered` (một `add_minutes` đã duyệt quá `not_after` + 2 phút mà chưa có ack; chỉ gửi một lần). Lệnh sống 12 giờ. `request_id` chỉ được có ở `add_minutes` và `request_decided`; `request_decided` bắt buộc có `child_id`, `request_id` và `decision`, không có `minutes`. Agent chưa biết loại lệnh này trả lời `unknown_kind` (T-100 bước 6).
+`decision` là `approved` (duyệt một `wrong_block`; chính luật mới đến cùng chính sách mới) hoặc `rejected`. `reason_code` là `by_parent`, `expired` (không ai trả lời kịp; lệnh hệ thống, không có `actor_display`) hoặc `not_delivered` (một `add_minutes` đã duyệt quá `not_after` + 2 phút mà chưa có ack; chỉ gửi một lần). Lệnh sống 12 giờ. `request_id` chỉ được có ở `add_minutes` và `request_decided`; `request_decided` bắt buộc có `child_id`, `request_id` và `decision`, không có `minutes`. Agent lưu quyết định trước khi gửi ack và gửi lại quyết định khi tray kết nối nếu cần. Với lệnh `add_minutes` gắn với yêu cầu, tray nhận số phút bộ đếm đã cấp. Nếu lệnh bị từ chối, tray nhận mã `not_applied`.
 
 Agent kiểm tra: chữ ký đúng, `device_id` của mình, `child_id` đã được gắn vào máy này (T-084), `not_after` chưa qua (chống replay), `cmd_id` chưa thực thi (idempotent) → thực thi cho trẻ đó → `POST /commands/{id}/ack`. "Đã được gắn" nghĩa là tập hồ sơ trên máy của agent, không bao giờ là map của server. `deprovision` là loại lệnh duy nhất được nhận cho một trẻ đang được gắn trên máy, đang có trong dấu xóa (tombstone) hoặc đã bị xóa xong (hai trường hợp sau trả `done`); mọi loại lệnh khác vẫn bị từ chối với trẻ chưa được gắn (spec T-084 §3.10).
 
@@ -729,9 +735,11 @@ sequenceDiagram
   W->>R: logon / logoff / lock / unlock / console connect / disconnect / resume
   R->>R: phiên console → WTSQueryUserToken → TokenUser SID → profiles.json
   alt có ánh xạ tới một trẻ
-    R->>B: ActiveProfileChanged(An)
-  else tài khoản phụ huynh (đã xác nhận không có ánh xạ) hoặc chưa xác định
-    R->>B: ActiveProfileChanged(None)
+    R->>B: ActiveProfileChanged(An, resolved=true)
+  else tài khoản phụ huynh (đã xác nhận không có ánh xạ)
+    R->>B: ActiveProfileChanged(None, resolved=true)
+  else chưa xác định
+    R->>B: ActiveProfileChanged(None, resolved=false)
   end
   B->>D: checkpoint trẻ cũ, nạp policy và bộ đếm của trẻ mới,<br/>đổi snapshot DNS, xóa và flush các cache
 ```

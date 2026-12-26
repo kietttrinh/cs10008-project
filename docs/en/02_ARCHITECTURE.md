@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: da958558e61796ab501fcfe9a90f4e1cd9251b96f1c47a385880e43c0a72cc43 — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: e48af258c0b96b717ca43f7077611997410bdb7c9dba41ba59cf81a6bd4250c6 — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -241,7 +241,7 @@ class Module(ABC):
 
 | Module | Subscribe | Publish |
 |--------|-----------|---------|
-| `ProfileResolver` (T-084) | `SessionChanged`, `PowerEvent` | `ActiveProfileChanged(child_id \| None)` |
+| `ProfileResolver` (T-084) | `SessionChanged`, `PowerEvent` | `ActiveProfileChanged(child_id \| None, resolved)` |
 | `PolicyEngine` | `PolicyReceived`, `ActiveProfileChanged` (activates that child's verified cached policy; no network traffic needed) | `PolicyActivated` (only for the active child), `PolicyRejected` |
 | `ScreenTimeMeter` | `UserInput`, `SessionChanged`, `PowerEvent`, `CommandReceived`, `PolicyActivated`, `ActiveProfileChanged` | `QuotaWarning`, `LockRequested` |
 | `AppGuard` | `PolicyActivated`, `BudgetsChanged`, `BudgetExhausted`, `ForegroundReported`, `TrayConnected`, `ActiveProfileChanged` (+ process starts from the `ProcessMonitor` port) | `AppBlocked` |
@@ -250,6 +250,12 @@ class Module(ABC):
 | `SyncClient` | `UsageEvent` (→ outbox) | `PolicyReceived`, `CommandReceived` |
 | `CommandChannel` (WS) | — | `CommandReceived` |
 | `TrayBridge` (IPC) | `QuotaWarning`, `Blocked*`, `LockRequested` | `UserInput`, `ChildRequest` |
+
+`ActiveProfileChanged(child_id | None, resolved)` has three outcomes (T-084), and it is published only when the outcome changes:
+
+- `child_id` set, `resolved = true`: that child is at the PC; their rules and counters apply.
+- `None`, `resolved = true`: a confirmed unmapped account (the parent); no counting, blocking or filtering, and no tray is required.
+- `None`, `resolved = false`: unknown (no console session, failed or unanswered lookup, damaged profile map); pass-through with a visible suspended state while the resolver retries. It is never treated as the parent.
 
 **Per-child state (T-084).** `PolicyEngine` keeps one slot per child (verifier, cached envelope, rollback floor, active policy): verification, the cache file and the anti-rollback floor are per child, so An at v10 and Minh at v2 coexist, and a policy is activated (published) only when its child is the active one. `ScreenTimeMeter` keeps one meter and one set of category budgets per child; on leaving a child it checkpoints the counters and cancels that child's grace timer. `RuleChangeRecorder` keeps one log and one snapshot per child. Events are tagged with the `child_id` captured at the moment they are produced. `TrayLost` carries the session id of the tray and `EnforcementGate` tracks the set of connected tray sessions, so the tray of a background session closing does not stop enforcement for the active one.
 
@@ -626,7 +632,7 @@ Prefix `/api/v1`. Errors follow **RFC 9457 Problem Details** (`application/probl
  "alg": "Ed25519", "kid": "srv-2026-10", "sig": "base64(sign(JCS(body)))"}
 ```
 
-`decision` is `approved` (an approved `wrong_block`; the rule itself arrives with the new policy) or `rejected`. `reason_code` is `by_parent`, `expired` (nobody answered in time; a system command without `actor_display`) or `not_delivered` (an approved `add_minutes` passed `not_after` + 2 minutes without an ack; sent once). The command lives 12 hours. `request_id` is allowed only on `add_minutes` and `request_decided`; `request_decided` needs `child_id`, `request_id` and `decision`, and takes no `minutes`. An agent that does not know the kind yet answers `unknown_kind` (T-100 step 6).
+`decision` is `approved` (an approved `wrong_block`; the rule itself arrives with the new policy) or `rejected`. `reason_code` is `by_parent`, `expired` (nobody answered in time; a system command without `actor_display`) or `not_delivered` (an approved `add_minutes` passed `not_after` + 2 minutes without an ack; sent once). The command lives 12 hours. `request_id` is allowed only on `add_minutes` and `request_decided`; `request_decided` needs `child_id`, `request_id` and `decision`, and takes no `minutes`. The agent stores the decision before acknowledging it and offers it on the next tray connection if needed. A linked `add_minutes` reports the minutes the meter granted. A refused grant reports `not_applied` to the tray.
 
 The agent checks: valid signature, its own `device_id`, a `child_id` that is bound to this PC (T-084), `not_after` not passed (anti-replay), `cmd_id` not yet executed (idempotent) → execute for that child → `POST /commands/{id}/ack`. "Bound" means the agent's local profile set, never the server's map. `deprovision` is the one kind accepted for a child that is locally bound, listed in the clean-up tombstone, or already gone (the last two answer `done`); every other kind is still refused for a child that is not bound (spec T-084 §3.10).
 
@@ -730,9 +736,11 @@ sequenceDiagram
   W->>R: logon / logoff / lock / unlock / console connect / disconnect / resume
   R->>R: console session → WTSQueryUserToken → TokenUser SID → profiles.json
   alt mapped child
-    R->>B: ActiveProfileChanged(An)
-  else parent account (confirmed unmapped) or unresolved
-    R->>B: ActiveProfileChanged(None)
+    R->>B: ActiveProfileChanged(An, resolved=true)
+  else parent account (confirmed unmapped)
+    R->>B: ActiveProfileChanged(None, resolved=true)
+  else unresolved
+    R->>B: ActiveProfileChanged(None, resolved=false)
   end
   B->>D: checkpoint the old child, load the new child's policy and counters,<br/>swap the DNS snapshot, clear and flush caches
 ```
