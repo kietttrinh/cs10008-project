@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
+from threading import Event
 from uuid import UUID, uuid4
 
 import httpx
@@ -19,6 +20,7 @@ from devkit import dev_server
 from devkit.dev_server import DevServerState, create_app
 from devkit.make_dev_ca import DevCaBundle, generate_dev_ca
 from devkit.provision import provision_device
+from ogk_agent.ipc.tray_messages import changes_report
 from ogk_agent.modules.child_requests import ChildRequestService
 from ogk_agent.modules.command_channel import CommandChannel
 from ogk_agent.modules.policy_engine import PolicyEngine
@@ -42,16 +44,21 @@ from ogk_agent.service.bus_messages import (
     RequestAnswered,
     TrayConnected,
     TrayLost,
+    UnlockGranted,
     UserInput,
 )
 from ogk_agent.store.outbox import Outbox
 from ogk_agent.store.request_store import RequestStore, StoredRequest
+from ogk_agent.store.rule_changes import RuleChangeStore
 from ogk_agent.store.state_store import MAX_EXTRA_MINUTES, StateStore
 from ogk_core.crypto.signing import sign
+from ogk_core.domain.clock import TrustedTime
 from ogk_core.domain.schedule import Schedule
+from ogk_core.i18n.translator import Translator
 from ogk_core.protocol import ipc
 from ogk_core.protocol.messages import SignedEnvelope
 from structlog.testing import capture_logs
+from tray.windows.changes_presenter import ChangesPresenter
 
 
 @pytest.fixture
@@ -76,7 +83,7 @@ async def running(agent: agent_module.Agent) -> AsyncIterator[None]:
 async def eventually(condition: Callable[[], bool]) -> None:
     async with asyncio.timeout(5):
         while not condition():  # noqa: ASYNC110 - the server exposes state rather than a notification
-            await asyncio.sleep(0.01)
+            await asyncio.sleep(0.04)
 
 
 async def test_identified_standalone_agent_records_events_and_closes_outbox(
@@ -247,7 +254,7 @@ async def enforcing(rig: Provisioned, *, budgets: list[dict[str, str | int]] | N
         # The loop then sleeps for 10 s, so it cannot upload or deliver anything behind a test's back.
         async with asyncio.timeout(5):
             while (await sync.health()).code != "ok":  # noqa: ASYNC110 - health is polled, nothing notifies
-                await asyncio.sleep(0.01)
+                await asyncio.sleep(0.04)
         yield
 
 
@@ -928,3 +935,232 @@ async def test_nt3_production_without_sync_answers_unavailable(production: Path,
         answer = await terminal_answer(answers)
         assert (answer.status, answer.reason_code) == ("rejected", "unavailable")
         assert not (production / "requests.json").exists()
+
+
+def signed_change(
+    rig: Provisioned, kind: str, args: dict[str, object], *, child_id: str | None = None
+) -> SignedEnvelope:
+    """Sign a command with a known time and actor for comparison with the tray reply.
+
+    Owner: SV-Client · Task: T-075
+    """
+    now = rig.agent.ctx.trusted_time.now()
+    return sign(
+        rig.state.signing_key,
+        {
+            "cmd_id": str(uuid4()),
+            "device_id": str(rig.device_id),
+            "child_id": child_id or str(rig.child_id),
+            "kind": kind,
+            "args": args,
+            "issued_at": (now - timedelta(minutes=2)).isoformat(),
+            "not_after": (now + timedelta(minutes=5)).isoformat(),
+            "actor_display": "Signed Parent",
+        },
+        rig.state.kid,
+    )
+
+
+def command_rows(store: RuleChangeStore) -> list[ipc.AuditItemView]:
+    """Read the same filtered reply used by the child's tray.
+
+    Owner: SV-Client · Task: T-075
+    """
+    reply, rejected = changes_report(store.read())
+    assert rejected == 0
+    return [row for row in reply.items if row.action_code.startswith("command.")]
+
+
+async def test_t075_signed_commands_render_with_actual_minutes(request_rig: RequestRig, production: Path) -> None:
+    """Exercise both direct commands and a grant linked to a request through real intake.
+
+    Owner: SV-Client · Task: T-075
+    """
+    rig, _, entry, _ = request_rig
+    store = RuleChangeStore(production / "rule_changes" / f"{rig.child_id}.jsonl")
+    async with enforcing(rig):
+        lock = signed_change(rig, "lock", {})
+        unlock = signed_change(rig, "unlock", {})
+        grant = signed_change(rig, "add_minutes", {"minutes": 12, "request_id": entry.eid})
+        for command in (lock, unlock):
+            assert await deliver(rig, command) == ("done", "")
+        meter_of(rig)._extra_minutes = MAX_EXTRA_MINUTES - 3
+        assert await deliver(rig, grant) == ("done", "")
+        await eventually(lambda: len(command_rows(store)) == 3)
+        channel = next(module for module in rig.agent.modules if isinstance(module, CommandChannel))
+        await channel.handle_envelope(grant)
+        assert await deliver(rig, signed_change(rig, "purge", {})) == ("done", "")
+    reply, rejected = changes_report(store.read())
+    assert rejected == 0
+    rows = command_rows(store)
+    assert [(row.action_code, row.params) for row in rows] == [
+        ("command.add_minutes", {"minutes": 3}),
+        ("command.unlock", {"minutes": 15}),
+        ("command.lock", {}),
+    ]
+    for row, command in zip(rows, (grant, unlock, lock), strict=True):
+        assert row.ts.isoformat() == command.body["issued_at"]
+        assert row.actor_display == "Signed Parent"
+        assert row.target == socket.gethostname()
+        assert str(command.body["cmd_id"]) not in reply.model_dump_json()
+    translator = Translator(locale="en")
+    decoded = ipc.parse_from_service(ipc.frame(reply)[4:])
+    assert isinstance(decoded, ipc.PolicyChanges)
+    view = ChangesPresenter(translator).update(decoded)
+    assert all(row.summary_text != translator.t("changes.action.unknown") for row in view.rows)
+
+
+async def test_t075_failed_enforcement_write_adds_no_command_row(
+    request_rig: RequestRig, production: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed ledger write must never be reported as a successful grant.
+
+    Owner: SV-Client · Task: T-075
+    """
+    rig, _, _, _ = request_rig
+    store = RuleChangeStore(production / "rule_changes" / f"{rig.child_id}.jsonl")
+
+    def fail(*_args: object) -> None:
+        raise OSError("ledger unavailable")
+
+    async with enforcing(rig):
+        before = meter_of(rig).snapshot()["remaining_sec"]
+        monkeypatch.setattr(StateStore, "save", fail)
+        assert await deliver(rig, signed_change(rig, "add_minutes", {"minutes": 7})) == ("rejected", "execution_failed")
+        assert meter_of(rig).snapshot()["remaining_sec"] == before
+    assert not command_rows(store)
+
+
+async def test_t075_a_lock_works_when_the_ledger_cannot_be_written(
+    request_rig: RequestRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A full disk must not take the lock away from the parent.
+
+    Owner: SV-Client · Task: T-075
+    """
+    rig, _, _, _ = request_rig
+
+    def fail(*_args: object) -> None:
+        raise OSError("ledger unavailable")
+
+    async with enforcing(rig):
+        monkeypatch.setattr(StateStore, "save", fail)
+        assert await deliver(rig, signed_change(rig, "lock", {})) == ("done", "")
+        assert meter_of(rig)._overrides.lock_by
+        assert await deliver(rig, signed_change(rig, "unlock", {})) == ("done", "")
+        assert not meter_of(rig)._overrides.lock_by
+
+
+async def test_t075_slow_failed_history_write_stays_off_the_command_path(
+    request_rig: RequestRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hold the history write until after the command has been acknowledged.
+
+    Owner: SV-Client · Task: T-075
+    """
+    rig, _, _, _ = request_rig
+    entered, release = Event(), Event()
+
+    def fail(_store: RuleChangeStore, raw: bytes) -> None:
+        assert b"Signed Parent" in raw
+        entered.set()
+        assert release.wait(5)
+        raise PermissionError("history unavailable")
+
+    async with enforcing(rig):
+        monkeypatch.setattr(RuleChangeStore, "_replace", fail)
+        with capture_logs() as logs:
+            try:
+                assert await deliver(rig, signed_change(rig, "add_minutes", {"minutes": 7})) == ("done", "")
+                await eventually(entered.is_set)
+            finally:
+                release.set()
+            await eventually(lambda: any(row["event"] == "rule_changes_store_failed" for row in logs))
+        assert [row for row in logs if row["event"] == "rule_changes_store_failed"] == [
+            {"event": "rule_changes_store_failed", "log_level": "warning"}
+        ]
+
+
+async def test_t075_refused_and_housekeeping_commands_leave_history_untouched(
+    request_rig: RequestRig, production: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pass refusals through verification and execution, then compare the saved file.
+
+    Owner: SV-Client · Task: T-075
+    """
+    rig, _, entry, _ = request_rig
+    path = production / "rule_changes" / f"{rig.child_id}.jsonl"
+    async with enforcing(rig):
+        await eventually(path.exists)
+        before = path.read_bytes()
+        channel = next(module for module in rig.agent.modules if isinstance(module, CommandChannel))
+        grant = signed_change(rig, "add_minutes", {"minutes": 7})
+        tampered = grant.model_copy(update={"body": grant.body | {"actor_display": "Altered"}})
+        with capture_logs() as logs:
+            await channel.handle_envelope(tampered)
+            with monkeypatch.context() as patch:
+                patch.setattr(TrustedTime, "has_server_time", lambda _clock: False)
+                await channel.handle_envelope(grant)
+        assert {row.get("code") for row in logs if row["event"] == "command_rejected"} == {
+            "bad_signature",
+            "time_unknown",
+        }
+        assert await deliver(rig, signed_request_command(rig, entry.eid, minutes=3, expired=True)) == (
+            "rejected",
+            "expired",
+        )
+        wrong_child = signed_change(rig, "lock", {}, child_id=str(uuid4()))
+        assert await deliver(rig, wrong_child) == ("rejected", "wrong_child")
+        meter_of(rig)._extra_minutes = MAX_EXTRA_MINUTES
+        assert await deliver(rig, grant) == ("rejected", "not_applied")
+        await rig.agent.bus.publish(TrayLost(1))
+        assert await deliver(rig, signed_change(rig, "lock", {})) == ("rejected", "gate_closed")
+        await rig.agent.bus.publish(TrayConnected(1))
+        engine = next(module for module in rig.agent.modules if isinstance(module, PolicyEngine))
+        engine.active_policy = None
+        assert await deliver(rig, signed_change(rig, "unlock", {})) == ("rejected", "no_policy")
+        assert await deliver(rig, signed_change(rig, "refresh_policy", {})) == ("done", "")
+    assert path.read_bytes() == before
+
+
+async def test_t075_unlock_at_cap_records_the_closed_slot_override(
+    production: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unlock can open a closed slot even when it cannot add daily minutes.
+
+    Owner: SV-Client · Task: T-075
+    """
+    async with provisioned(production, monkeypatch, loopback=False) as rig:
+        closed = Schedule.all_closed().to_b64()
+        policy = policy_body(rig.child_id, 1) | {"schedule": {"weekday": closed, "weekend": closed}}
+        rig.state.publish_policy(policy)
+        async with running(rig.agent):
+            await rig.agent.bus.publish(TrayConnected(1))
+            meter = meter_of(rig)
+            await eventually(lambda: meter.snapshot()["policy_version"] == 1)
+            meter._extra_minutes = MAX_EXTRA_MINUTES
+            assert await deliver(rig, signed_change(rig, "unlock", {"minutes": 19})) == ("done", "")
+            assert 18 * 60 < meter._overrides.schedule_sec <= 19 * 60
+        store = RuleChangeStore(production / "rule_changes" / f"{rig.child_id}.jsonl")
+        (row,) = command_rows(store)
+        assert row.params == {"minutes": 19}
+
+
+async def test_t075_unlock_at_cap_can_release_the_screen_without_adding_time(
+    request_rig: RequestRig, production: Path
+) -> None:
+    """An unlock in an open slot still asks the lock screen to close.
+
+    Owner: SV-Client · Task: T-075
+    """
+    rig, _, _, _ = request_rig
+    notices: asyncio.Queue[UnlockGranted] = asyncio.Queue()
+    rig.agent.bus.subscribe(UnlockGranted, notices.put)
+    async with enforcing(rig):
+        meter_of(rig)._extra_minutes = MAX_EXTRA_MINUTES
+        unlock = signed_change(rig, "unlock", {})
+        assert await deliver(rig, unlock) == ("done", "")
+        assert notices.get_nowait().cmd_id == unlock.body["cmd_id"]
+    store = RuleChangeStore(production / "rule_changes" / f"{rig.child_id}.jsonl")
+    (row,) = command_rows(store)
+    assert row.params == {"minutes": 0}
