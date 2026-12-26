@@ -74,33 +74,38 @@ class _PinnedSocket(ssl.SSLSocket):
             raise
 
 
-def make_tls_context(config: AgentConfig) -> ssl.SSLContext:
+def make_tls_context(config: AgentConfig, *, ca_pem: bytes | None = None) -> ssl.SSLContext:
     """Check the leaf pin before the client can write HTTP or WebSocket data."""
     if config.ca_file is None or not config.spki_pins:
         raise ConfigError("config_bad_value")
     # A fresh context has no system roots and does not read SSL_CERT_FILE.
     context = _PinnedContext(ssl.PROTOCOL_TLS_CLIENT)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
-    context.load_verify_locations(cafile=config.ca_file)
+    if ca_pem is None:
+        context.load_verify_locations(cafile=config.ca_file)
+    else:
+        # The SSL API needs ASCII text for PEM data. Escape non-ASCII bytes so
+        # OpenSSL can skip the surrounding text and still read the certificates.
+        context.load_verify_locations(cadata=ca_pem.decode("ascii", errors="backslashreplace"))
     context.pins = tuple(base64.b64decode(pin, validate=True) for pin in config.spki_pins)
     context.sslobject_class = _PinnedObject
     context.sslsocket_class = _PinnedSocket
     return context
 
 
-def make_client(config: AgentConfig, agent_version: str) -> httpx.AsyncClient:
+def make_client(config: AgentConfig, agent_version: str, *, ca_pem: bytes | None = None) -> httpx.AsyncClient:
     """Create a direct HTTP client for the configured server API."""
     if config.server_url is None:
         raise ConfigError("config_bad_value")
     origin = httpx.URL(config.server_url)
-    verify = make_tls_context(config) if origin.scheme == "https" else True
+    verify = make_tls_context(config, ca_pem=ca_pem) if origin.scheme == "https" else True
     return httpx.AsyncClient(
         base_url=origin.copy_with(path="/api/v1/", query=None, fragment=None),
         headers={"X-OGK-Agent": agent_version, "Accept-Encoding": "identity"},
         verify=verify,
         timeout=httpx.Timeout(connect=5, read=10, write=10, pool=5),
         limits=httpx.Limits(max_connections=2, max_keepalive_connections=1, keepalive_expiry=300),
-        http2=True,
+        http2=ca_pem is None,  # Pairing needs just one request on a fresh connection.
         trust_env=False,
         follow_redirects=False,
     )

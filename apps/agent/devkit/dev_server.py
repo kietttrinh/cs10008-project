@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import hmac
 import json
 import secrets
@@ -43,7 +44,17 @@ from fastapi import (
 from fastapi.responses import JSONResponse
 from ogk_core.crypto.signing import sign
 from ogk_core.domain.events import UsageEvent
-from ogk_core.protocol.messages import EventBatch, EventBatchReceipt, Heartbeat, HeartbeatResponse, SignedEnvelope
+from ogk_core.protocol.messages import (
+    CROCKFORD_ALPHABET,
+    ENROLL_CODE_LEN,
+    EnrollRequest,
+    EnrollResponse,
+    EventBatch,
+    EventBatchReceipt,
+    Heartbeat,
+    HeartbeatResponse,
+    SignedEnvelope,
+)
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 log = structlog.get_logger()
@@ -52,6 +63,7 @@ CommandKind = Literal["lock", "unlock", "add_minutes", "refresh_policy", "purge"
 _ACCESS_EXPIRES_SEC = 900
 _REFRESH_EXPIRES_SEC = 30 * 24 * 3600
 _COMMAND_TTL = timedelta(minutes=5)
+_ENROLL_TTL = timedelta(minutes=10)
 _MAX_INFLATED_BATCH = 512 * 1024
 _GZIP_WINDOW_BITS = 16 + zlib.MAX_WBITS
 
@@ -77,16 +89,16 @@ class TokenRefreshIn(BaseModel):
     """Refresh request carrying the current rotating refresh token."""
 
     model_config = ConfigDict(extra="forbid")
-    refresh_token: str = Field(min_length=1, max_length=512)
+    refresh_token: str = Field(min_length=1, max_length=512, repr=False)
 
 
 class TokenPairOut(BaseModel):
     """Rotated access and refresh tokens returned by `/api/v1/token/refresh`."""
 
     model_config = ConfigDict(extra="forbid")
-    access_token: str
+    access_token: str = Field(repr=False)
     access_expires_in: int
-    refresh_token: str
+    refresh_token: str = Field(repr=False)
     refresh_expires_in: int
 
 
@@ -135,9 +147,9 @@ class DeviceRecord:
     device_id: uuid.UUID
     child_id: uuid.UUID
     revoked: bool = False
-    access_tokens: set[str] = field(default_factory=set)
-    active_refresh_tokens: set[str] = field(default_factory=set)
-    used_refresh_tokens: set[str] = field(default_factory=set)
+    access_tokens: set[str] = field(default_factory=set, repr=False)
+    active_refresh_tokens: set[str] = field(default_factory=set, repr=False)
+    used_refresh_tokens: set[str] = field(default_factory=set, repr=False)
     pending_commands: dict[uuid.UUID, SignedEnvelope] = field(default_factory=dict)
 
 
@@ -196,6 +208,44 @@ def _matches_any(candidate: str, pool: set[str]) -> str | None:
     return matched
 
 
+@dataclass
+class _PairingCode:
+    """Track the code status by digest so the plaintext can be returned just once."""
+
+    child_id: uuid.UUID
+    expires_at: datetime
+    used: bool = False
+
+
+class DevEnrollCodeIn(BaseModel):
+    """Limit the development code issuer to a single child identifier."""
+
+    model_config = ConfigDict(extra="forbid")
+    child_id: uuid.UUID
+
+
+class DevEnrollCodeOut(BaseModel):
+    """Show the code once without including it in the model representation."""
+
+    code: str = Field(repr=False)
+    expires_at: datetime
+
+
+def _enroll_problem(status_code: int, code: str) -> JSONResponse:
+    """Match the production problem media type and stable result code."""
+    return JSONResponse(
+        status_code=status_code,
+        media_type="application/problem+json",
+        content={"type": "about:blank", "status": status_code, "code": code},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+def _code_digest(code: str) -> bytes:
+    """Key the local fixture dictionary by hash so a state inspection cannot reveal a code."""
+    return hashlib.sha256(code.encode("ascii")).digest()
+
+
 class DevServerState:
     """Holds all in-memory state for the development server.
 
@@ -213,12 +263,55 @@ class DevServerState:
         self.kid = kid
         self.admin_token = admin_token or secrets.token_urlsafe(32)
         self.devices: dict[uuid.UUID, DeviceRecord] = {}
+        self._pairing_codes: dict[bytes, _PairingCode] = {}
+        self._paired_fingerprints: dict[str, uuid.UUID] = {}
         self.policy_version: int = 0
         self.current_policy: SignedEnvelope | None = None
         self.seen_events: dict[uuid.UUID, UsageEvent] = {}
         self.acks: list[AckRecord] = []
         self.child_requests: list[dict[str, Any]] = []
         self.hub = WsHub()
+
+    def issue_enroll_code(self, child_id: uuid.UUID) -> DevEnrollCodeOut:
+        """Issue a new ten-minute code for a child in the local demo."""
+        while True:
+            code = "".join(secrets.choice(CROCKFORD_ALPHABET) for _ in range(ENROLL_CODE_LEN))
+            digest = _code_digest(code)
+            if digest not in self._pairing_codes:
+                break
+        expires_at = datetime.now(UTC) + _ENROLL_TTL
+        self._pairing_codes[digest] = _PairingCode(child_id, expires_at)
+        half = ENROLL_CODE_LEN // 2
+        return DevEnrollCodeOut(code=f"{code[:half]}-{code[half:]}", expires_at=expires_at)
+
+    def enroll(self, request: EnrollRequest) -> EnrollResponse | JSONResponse:
+        """Claim a code without yielding so concurrent calls cannot both use it."""
+        record = self._pairing_codes.get(_code_digest(request.code))
+        now = datetime.now(UTC)
+        if record is None:
+            return _enroll_problem(404, "enroll_code_not_found")
+        if record.used:
+            return _enroll_problem(409, "enroll_code_used")
+        if record.expires_at <= now:
+            return _enroll_problem(410, "enroll_code_expired")
+        device_id = uuid.uuid4()
+        access, refresh = self.register_device(device_id, record.child_id)
+        previous = self._paired_fingerprints.get(request.fingerprint_hash)
+        if previous is not None:
+            self.devices[previous].revoked = True
+        self._paired_fingerprints[request.fingerprint_hash] = device_id
+        record.used = True
+        return EnrollResponse(
+            device_id=device_id,
+            child_id=record.child_id,
+            server_time=now,
+            kid=self.kid,
+            server_pubkey=base64.b64encode(self.signing_key.public_key().public_bytes_raw()).decode("ascii"),
+            access_token=access,
+            access_expires_in=_ACCESS_EXPIRES_SEC,
+            refresh_token=refresh,
+            refresh_expires_in=_REFRESH_EXPIRES_SEC,
+        )
 
     def register_device(
         self,
@@ -548,9 +641,42 @@ def _register_request_auth_ws_routes(router: APIRouter, state: DevServerState) -
             state.hub.unregister(device.device_id, ws)
 
 
+def _register_enroll_route(router: APIRouter, state: DevServerState) -> None:
+    """Read the shared request without FastAPI echoing invalid input in validation errors."""
+
+    @router.post("/enroll", response_model=EnrollResponse, status_code=201)
+    async def enroll_device(request: Request, response: Response) -> EnrollResponse | JSONResponse:
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > 2048:
+                return _enroll_problem(422, "invalid_request")
+            raw.extend(chunk)
+        try:
+            body = EnrollRequest.model_validate_json(raw)
+        except ValidationError:
+            return _enroll_problem(422, "invalid_request")
+        response.headers["Cache-Control"] = "no-store"
+        return state.enroll(body)
+
+
+def _register_code_route(router: APIRouter, state: DevServerState) -> None:
+    """Require the existing development admin credential to issue a code."""
+
+    @router.post("/enroll-codes", response_model=DevEnrollCodeOut, status_code=201)
+    async def issue_code(
+        body: DevEnrollCodeIn,
+        response: Response,
+        x_dev_token: Annotated[str | None, Header(alias="X-Dev-Token")] = None,
+    ) -> DevEnrollCodeOut:
+        _require_admin(state, x_dev_token, None)
+        response.headers["Cache-Control"] = "no-store"
+        return state.issue_enroll_code(body.child_id)
+
+
 def _build_agent_router(state: DevServerState) -> APIRouter:
     """Build `/api/v1` routes matching the shared agent-server wire contract."""
     router = APIRouter(prefix="/api/v1")
+    _register_enroll_route(router, state)
     _register_sync_routes(router, state)
     _register_event_route(router, state)
     _register_ack_route(router, state)
@@ -628,6 +754,7 @@ def _register_dev_read_routes(router: APIRouter, state: DevServerState) -> None:
 def _build_dev_router(state: DevServerState) -> APIRouter:
     """Build development-only control routes protected by the random admin token."""
     router = APIRouter(prefix="/dev")
+    _register_code_route(router, state)
     _register_dev_write_routes(router, state)
     _register_dev_read_routes(router, state)
     return router

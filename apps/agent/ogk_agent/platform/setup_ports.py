@@ -110,6 +110,12 @@ class SetupHost(Protocol):
     def child_account_status(self, account_name: str) -> ChildAccountStatus:
         """Check whether `account_name` exists and is a Standard or Administrator account."""
 
+    def machine_guid(self) -> str:
+        """Read the stable local machine identifier for the salted pairing fingerprint."""
+
+    def account_sid(self, name: str) -> str:
+        """Resolve a checked local account for the on-disk profile map."""
+
     def inspect_path(self, path: Path) -> PathSecurity:
         """Inspect `path` without following reparse points (junctions or symlinks)."""
 
