@@ -68,6 +68,7 @@ class ConfirmPassword:
             raise AccountLocked(seconds_until(parent.locked_until, now))
         ok, _ = await self._passwords.verify(parent.pw_hash, password)  # Argon2 before any write lock
         if ok:
+            await self._clear_count(parent)
             return
         async with self._uow as u:
             now = self._clock.wall()
@@ -76,6 +77,17 @@ class ConfirmPassword:
         if locked_until is not None:
             raise AccountLocked(seconds_until(locked_until, now))
         raise WrongPassword
+
+    async def _clear_count(self, parent: ParentRecord) -> None:
+        """As at login: a lock set by parallel guesses while this one was verified still answers 423."""
+        async with self._uow as u:
+            await u.begin()
+            now = self._clock.wall()
+            current = await u.parents.get(Actor.parent(parent.id))
+            if current.locked_until is not None and current.locked_until > now:
+                raise AccountLocked(seconds_until(current.locked_until, now))
+            await u.parents.reset_failures(parent.id)
+            await u.commit()
 
 
 class StartTotpSetup:

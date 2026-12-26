@@ -146,6 +146,27 @@ async def test_f5_wrong_password_counts_like_a_failed_login(post: Post, db: Data
     _problem(await post("setup", {"password": RIGHT_PW}), 423, "account_locked")
 
 
+async def test_f5_right_password_restarts_the_count(post: Post, db: Database, pid: uuid.UUID) -> None:
+    for _ in range(4):
+        _problem(await post("setup", {"password": WRONG_PW}), 403, "wrong_password")
+    assert (await post("setup", {"password": RIGHT_PW})).status_code == 200
+    assert (await _parent(db, pid)).failed_logins == 0
+
+
+async def test_f5_right_password_verified_during_a_burst_is_still_locked_out(
+    app: FastAPI, post: Post, db: Database, clock: FixedClock
+) -> None:
+    class LockedMeanwhile(PasswordService):
+        async def verify(self, stored: str, password: str) -> tuple[bool, str | None]:
+            result = await super().verify(stored, password)
+            async with db.sessions() as session, session.begin():  # parallel wrong guesses set the lock
+                await session.execute(update(Parent).values(locked_until=clock.wall() + timedelta(minutes=15)))
+            return result
+
+    app.state.passwords = LockedMeanwhile(CHEAP)
+    _problem(await post("setup", {"password": RIGHT_PW}), 423, "account_locked")
+
+
 @pytest.mark.parametrize("kind", ["totp", "recovery"])
 async def test_f5_disable_clears_everything(
     db: Database, post: Post, clock: FixedClock, pid: uuid.UUID, open_session: Any, kind: str
@@ -179,7 +200,7 @@ async def test_f5_disable_and_renew_need_both_password_and_code(
     _problem(await post(action, {"password": WRONG_PW, "code": right}), 403, "wrong_password")
     _problem(await post(action, {"password": RIGHT_PW, "code": WRONG_CODE}), 403, "mfa_code_invalid")
     parent = await _parent(db, pid)
-    assert (parent.failed_logins, parent.totp_failures) == (1, 1)
+    assert (parent.failed_logins, parent.totp_failures) == (0, 1)  # the right password restarted its count
     assert parent.totp_secret_enc is not None
     for body in ({"password": RIGHT_PW}, {"code": right}, {"password": RIGHT_PW, "code": "12"}):
         _problem(await post(action, body), 422, "invalid_request")
