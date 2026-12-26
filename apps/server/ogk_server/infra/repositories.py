@@ -6,7 +6,7 @@ loaded at all; "not yours" and "does not exist" are the same ``NotFound`` (→ 4
 There is deliberately no ``get(child_id)`` without an actor: it cannot be forgotten.
 Repositories return plain records, never ORM rows, so use cases stay free of SQLAlchemy.
 
-Owner: SV-Server · Task: T-006, T-011, T-012, T-020, T-040, T-041, T-044, T-047, T-050, T-094
+Owner: SV-Server · Task: T-006, T-011, T-012, T-020, T-040, T-041, T-044, T-047, T-050, T-094, T-110
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from collections.abc import Mapping, Sequence
 from datetime import date, datetime
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, Select, and_, delete, exists, func, insert, select, update
+from sqlalchemy import CursorResult, Select, and_, delete, exists, func, insert, literal, select, update
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.engine import Dialect
 from sqlalchemy.exc import IntegrityError
@@ -65,6 +65,7 @@ from ogk_server.infra.models import (
     Policy,
     RefreshToken,
     UsageEvent,
+    UTCDateTime,
 )
 
 
@@ -302,6 +303,16 @@ class SqlProfileRepo:
             .order_by(DeviceProfile.child_id)
         )
         return tuple(await self._s.scalars(stmt))
+
+    async def bind(self, device_id: uuid.UUID, child_id: uuid.UUID, now: datetime) -> bool:
+        same_family = (
+            select(Device.id, Child.id, literal(now, UTCDateTime()))
+            .join(Child, Child.parent_id == Device.parent_id)
+            .where(Device.id == device_id, Device.status == "active", Child.id == child_id)
+        )
+        return await _changed_one(
+            self._s, insert(DeviceProfile).from_select(["device_id", "child_id", "created_at"], same_family)
+        )
 
     async def unbind(self, device_id: uuid.UUID, child_id: uuid.UUID, actor: Actor) -> bool:
         owned = select(Device.id).where(Device.id == device_id, Device.status == "active")

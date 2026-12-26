@@ -1,11 +1,11 @@
 """Agent API: /enroll, /token/refresh, /heartbeat, /policy (ETag), /events:batch (idempotent),
-/commands/{id}/ack, /requests.
+/commands/{id}/ack, /requests, /devices/{did}/profiles.
 
 Routes are thin: validate the body (Pydantic, ``extra="forbid"``), rate-limit, call one use case,
 return its message. Errors are raised by the use cases and rendered as problem+json
 (``api/problems.py``). Logs carry ids and outcomes only: never a code, a token or a header.
 
-Owner: SV-Server · Task: T-011, T-012, T-040, T-044, T-050
+Owner: SV-Server · Task: T-011, T-012, T-040, T-044, T-050, T-110
 """
 
 from __future__ import annotations
@@ -27,6 +27,8 @@ from ogk_core.protocol.messages import (
     EventBatchReceipt,
     Heartbeat,
     HeartbeatResponse,
+    ProfileBindRequest,
+    ProfileBindResponse,
     SignedEnvelope,
     TokenPair,
     TokenRefreshRequest,
@@ -44,6 +46,7 @@ from ogk_server.application.heartbeat import HeartbeatError, RecordHeartbeat
 from ogk_server.application.ingest_events import IngestEvents
 from ogk_server.application.policy_sync import GetLatestPolicy, PolicyNotModified
 from ogk_server.application.ports import DeviceRecord, UnitOfWork
+from ogk_server.application.profiles import BindProfile
 from ogk_server.application.requests import SubmitRequest
 from ogk_server.application.tokens import RefreshDeviceTokens
 from ogk_server.auth.deps import current_device, verified_device_id
@@ -311,9 +314,55 @@ async def child_request(
     return JSONResponse(result.reply.wire(), status_code=code, headers={"Cache-Control": "no-store"})
 
 
+async def bind_rate_limit(request: Request) -> None:
+    """5 codes per minute per device, before the body is read (spec T-110 D1). By device, not IP: the
+    caller is authenticated, and PCs behind one NAT must not block each other."""
+    wait = request.app.state.bind_limiter.acquire(str(verified_device_id(request)))
+    if wait:
+        raise RateLimited(retry_after=wait)
+
+
+bind_router = APIRouter(route_class=limited_before_the_body(bind_rate_limit))
+
+
+def get_bind_profile(request: Request, uow: UnitOfWork = Depends(get_uow)) -> BindProfile:  # noqa: B008
+    return BindProfile(uow, request.app.state.clock)
+
+
+@bind_router.post(
+    "/devices/{device_id}/profiles", status_code=status.HTTP_201_CREATED, response_model=ProfileBindResponse
+)
+async def bind_profile(
+    device_id: uuid.UUID,
+    body: ProfileBindRequest,
+    request: Request,
+    response: Response,
+    device: DeviceRecord = Depends(current_device),  # noqa: B008
+    ip: str = Depends(client_ip),
+    use_case: BindProfile = Depends(get_bind_profile),  # noqa: B008
+) -> ProfileBindResponse:
+    """Add a child to this paired PC with a parent's code (F4.1, T-110): 201, or 200 if already bound.
+
+    A retry with the same code after a lost answer is 200. Errors, all problem bodies: 401
+    ``invalid_token``; 404 ``not_found`` (the path is not this device), ``enroll_code_not_found`` (unknown,
+    or another family's); 409 ``enroll_code_used``, ``profile_limit`` + ``limit``, ``device_idle``; 410
+    ``enroll_code_expired``; 422; 429. Only 200/201 use up the code.
+    """
+    result = await use_case(device, device_id, body, ip)
+    try:
+        request.app.state.command_hub.remember_child(device.id, result.child_id)
+    except Exception:  # best effort: the heartbeat announces new policy versions anyway
+        log.warning("profile_bound_remember_failed", device_id=str(device.id))
+    if not result.created:
+        response.status_code = status.HTTP_200_OK
+    response.headers["Cache-Control"] = "no-store"
+    return ProfileBindResponse(child_id=result.child_id)
+
+
 router.include_router(enroll_router)
 router.include_router(refresh_router)
 router.include_router(heartbeat_router)
 router.include_router(ack_router)
 router.include_router(events_router)
 router.include_router(request_router)
+router.include_router(bind_router)

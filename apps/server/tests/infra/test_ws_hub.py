@@ -162,6 +162,18 @@ def _kinds(socket: FakeSocket) -> list[str]:
     return [SignedEnvelope.model_validate_json(frame).body["kind"] for frame in socket.sent]
 
 
+def test_f4_1_hub_remember_child_nudges_a_child_bound_while_connected() -> None:
+    """The children of a connection are fixed when it opens: a later bind must reach it (T-110)."""
+    hub, added = InMemoryCommandHub(), uuid.uuid4()
+    conn = _conn(FakeSocket())
+    hub.register(conn)
+    hub.remember_child(conn.device_id, added)
+    hub.remember_child(conn.device_id, added)  # a retried bind adds nothing twice
+    hub.remember_child(uuid.uuid4(), added)  # a device without a socket: nothing to do
+    assert hub.devices_of(added) == [conn.device_id]
+    assert conn.children.count(added) == 1
+
+
 async def test_f4_2_ws_push_during_replay_waits_for_older_pending() -> None:
     """Review #123 item 4: an unlock pushed while the pending lock is being read must not overtake it."""
     socket = FakeSocket()

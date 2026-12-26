@@ -82,6 +82,7 @@ from ogk_server.workers.rollup import RollupWorker
 from ogk_server.workers.socket_sweeper import SocketSweeper
 
 ENROLL_PER_MINUTE = 5  # 04 §5.2
+BIND_PER_MINUTE = 5  # per device: pairing codes tried on a paired PC (spec T-110 D1)
 REFRESH_PER_MINUTE = 60  # spec T-011 §8: room for ~40 PCs behind one NAT refreshing at once
 HEARTBEAT_PER_MINUTE = 12  # spec T-012 §8 Q4: the agent retries every 10 s while its WebSocket is down
 HEARTBEAT_BURST = 6
@@ -273,6 +274,7 @@ def _smtp_sender(settings: Settings, clock: Clock) -> SmtpMailSender | None:
 def _wire_limiters(state: State, clock: Clock) -> None:
     """The in-RAM token buckets: per device for agents, per IP / session / email for the dashboard."""
     state.enroll_limiter = TokenBucketLimiter(capacity=ENROLL_PER_MINUTE, period_sec=60, clock=clock)
+    state.bind_limiter = TokenBucketLimiter(capacity=BIND_PER_MINUTE, period_sec=60, clock=clock)
     state.refresh_limiter = TokenBucketLimiter(capacity=REFRESH_PER_MINUTE, period_sec=60, clock=clock)
     state.heartbeat_limiter = TokenBucketLimiter(  # per device: 6 at once, then one every 5 s
         capacity=HEARTBEAT_BURST, period_sec=60 * HEARTBEAT_BURST / HEARTBEAT_PER_MINUTE, clock=clock

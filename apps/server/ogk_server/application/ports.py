@@ -774,6 +774,14 @@ class ProfileRepo(Protocol):
         """The children bound to an **active** device, ordered by id; empty = idle or revoked."""
         ...
 
+    async def bind(self, device_id: uuid.UUID, child_id: uuid.UUID, now: datetime) -> bool:
+        """Insert one binding of an active device; False when child and device are not of one family (T-110).
+
+        The caller holds ``devices.lock_active`` and has checked the pairing code, the cap and that the
+        pair is not bound yet (a second insert would break the primary key).
+        """
+        ...
+
     async def unbind(self, device_id: uuid.UUID, child_id: uuid.UUID, actor: Actor) -> bool:
         """Delete one binding of an active device the ``parent`` owns. False when no row matched.
 
