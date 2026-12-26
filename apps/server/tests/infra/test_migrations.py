@@ -1,6 +1,6 @@
 """Alembic migrations build exactly the schema described by ``ogk_server.infra.models``.
 
-Owner: SV-Server · Task: T-006, T-044, T-051, T-094
+Owner: SV-Server · Task: T-006, T-044, T-051, T-094, T-046
 """
 
 from __future__ import annotations
@@ -22,7 +22,20 @@ from ogk_server.application.ports import EncryptedColumn, FieldDecryptError
 from ogk_server.infra.db import SCHEMA_REVISION
 from ogk_server.infra.field_cipher import AesGcmFieldCipher
 from ogk_server.infra.models import AUDIT_TRIGGERS_POSTGRESQL, Base
-from sqlalchemy import Engine, Integer, LargeBinary, String, Uuid, column, create_engine, inspect, table, text
+from sqlalchemy import (
+    Connection,
+    Engine,
+    Integer,
+    LargeBinary,
+    String,
+    Uuid,
+    column,
+    create_engine,
+    inspect,
+    table,
+    text,
+)
+from sqlalchemy.exc import IntegrityError
 
 SERVER_DIR = Path(__file__).resolve().parents[2]
 BEFORE_T044 = "2bdfe649c67d"  # pragma: allowlist secret (Alembic revision id: T-051, the one before T-044)
@@ -614,3 +627,185 @@ def test_f4_4_audit_triggers_render_valid_postgresql(monkeypatch: pytest.MonkeyP
     for statement in AUDIT_TRIGGERS_POSTGRESQL:  # the migration carries the same text as models.py
         assert statement in sql
     assert "CREATE INDEX ix_audit_log_target_seq ON audit_log (target, seq)" in sql
+
+
+# --- T-048: child request decisions (spec T-048 §3.1) ----------------------------------------
+BEFORE_T048 = "7e3a91c4d5b2"  # pragma: allowlist secret (Alembic revision id: T-047, the one before T-048)
+
+
+def _family(conn: Connection) -> dict[str, str]:
+    """One parent, one child, one device, as hex ids (how SQLAlchemy stores ``Uuid`` on SQLite)."""
+    ids = {name: uuid.uuid4().hex for name in ("parent", "child", "device")}
+    conn.execute(
+        text(
+            "INSERT INTO parent (id, email_enc, email_hash, account_name_enc, pw_hash)"
+            " VALUES (:parent, 'e', :h, 'n', 'p')"
+        ),
+        {**ids, "h": uuid.uuid4().hex * 2},
+    )
+    conn.execute(
+        text("INSERT INTO child (id, parent_id, display_name_enc, birth_year_enc) VALUES (:child, :parent, 'c', 'y')"),
+        ids,
+    )
+    conn.execute(
+        text(
+            "INSERT INTO device (id, parent_id, fingerprint_hash, agent_pubkey)"
+            " VALUES (:device, :parent, :h, zeroblob(32))"
+        ),
+        {**ids, "h": uuid.uuid4().hex * 2},
+    )
+    conn.execute(  # T-094: the PC serves the child through a binding, not a ``device.child_id``
+        text(
+            "INSERT INTO device_profile (device_id, child_id, created_at) VALUES (:device, :child, CURRENT_TIMESTAMP)"
+        ),
+        ids,
+    )
+    return ids
+
+
+def _request(conn: Connection, ids: dict[str, str], status: str = "pending", code: str | None = None) -> str:
+    eid = uuid.uuid4().hex
+    decided = None if status == "pending" else "2026-12-22 10:05:00"
+    conn.execute(
+        text(
+            "INSERT INTO child_request (eid, child_id, device_id, kind, minutes, reason, status, created_at,"
+            " decided_at, decision_code) VALUES (:eid, :child, :device, 'more_time', 15, 'homework', :status,"
+            " '2026-12-22 10:00:00', :decided, :code)"
+        ),
+        {**ids, "eid": eid, "status": status, "decided": decided, "code": code},
+    )
+    return eid
+
+
+def _command(conn: Connection, ids: dict[str, str], kind: str) -> None:
+    conn.execute(
+        text(
+            "INSERT INTO command (id, device_id, child_id, kind, args, created_at, not_after, status)"
+            " VALUES (:cmd, :device, :child, :kind, '{}', '2026-12-22 10:00:00', '2026-12-22 10:05:00', 'pending')"
+        ),
+        {**ids, "cmd": uuid.uuid4().hex, "kind": kind},
+    )
+
+
+def test_nt3_child_request_decision_columns(alembic_cfg: Config, engine: Engine) -> None:
+    command.upgrade(alembic_cfg, "head")
+    columns = {c["name"]: c["nullable"] for c in inspect(engine).get_columns("child_request")}
+    assert {k: columns[k] for k in ("decision_code", "cmd_id", "notice_cmd_id")} == dict.fromkeys(
+        ("decision_code", "cmd_id", "notice_cmd_id"), True
+    )
+    with engine.begin() as conn:
+        ids = _family(conn)
+        _request(conn, ids, "approved", "by_parent")
+        _request(conn, ids, "rejected", "expired")
+    for status, code in (("pending", "by_parent"), ("approved", None), ("rejected", "bored")):
+        with pytest.raises(IntegrityError), engine.begin() as conn:
+            _request(conn, ids, status, code)
+
+
+def test_nt3_one_pending_more_time_per_child_index(alembic_cfg: Config, engine: Engine) -> None:
+    """The partial unique index lets a child have one pending `more_time`, and any number of decided ones."""
+    command.upgrade(alembic_cfg, "head")
+    with engine.begin() as conn:
+        ids = _family(conn)
+        _request(conn, ids)
+        _request(conn, ids, "rejected", "expired")
+    with pytest.raises(IntegrityError), engine.begin() as conn:
+        _request(conn, ids)
+    with engine.begin() as conn:  # another child of the same family is not affected
+        other = _family(conn)
+        _request(conn, other)
+
+
+def test_nt3_command_kind_check_allows_request_decided(alembic_cfg: Config, engine: Engine) -> None:
+    command.upgrade(alembic_cfg, "head")
+    with engine.begin() as conn:
+        ids = _family(conn)
+        _command(conn, ids, "request_decided")
+    with pytest.raises(IntegrityError), engine.begin() as conn:
+        _command(conn, ids, "reboot_now")
+
+
+def test_nt3_downgrade_refuses_request_decided_rows(alembic_cfg: Config, engine: Engine) -> None:
+    """The old CHECK would reject the row: refuse instead of losing a pending decision."""
+    command.upgrade(alembic_cfg, "head")
+    with engine.begin() as conn:
+        _command(conn, _family(conn), "request_decided")
+    with pytest.raises(RuntimeError, match="request_decided"):
+        command.downgrade(alembic_cfg, BEFORE_T048)
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM command"))
+    command.downgrade(alembic_cfg, BEFORE_T048)
+    assert "decision_code" not in {c["name"] for c in inspect(engine).get_columns("child_request")}
+
+
+# --- T-046: history_purge, parent.deletion_requested_at, relaxed audit DELETE trigger ------------
+
+BEFORE_T046 = "7d3e5b19c0a4"  # pragma: allowlist secret (Alembic revision id: T-048, the one before T-046)
+
+
+def _audit_row(engine: Engine, age: str) -> None:
+    """One audit row written ``age`` ago by the database clock (``'-400 days'``)."""
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO audit_log (ts, actor_role, action, target, prev_hash, hash)"
+                " VALUES (datetime('now', :age), 'system', 'test', 'system:test', randomblob(32), randomblob(32))"
+            ),
+            {"age": age},
+        )
+
+
+def _delete_audit(engine: Engine, age: str) -> None:
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM audit_log WHERE ts < datetime('now', :age)"), {"age": age})
+
+
+def test_f3_4_migration_adds_purge_table_and_deletion_column(alembic_cfg: Config, engine: Engine) -> None:
+    command.upgrade(alembic_cfg, BEFORE_T094)
+    _seed_before_t094(engine)
+    command.upgrade(alembic_cfg, "head")
+    assert "history_purge" in _tables(engine)
+    assert _all(engine, "SELECT deletion_requested_at FROM parent") == [(None,), (None,)]
+    assert _all(engine, "SELECT count(*) FROM refresh_token") == [(1,)]  # the parent rebuild cascaded nothing
+    indexes = {i["name"] for i in inspect(engine).get_indexes("parent")}
+    assert "ix_parent_deletion_requested_at" in indexes
+    assert _all(engine, "SELECT history_clearing_since FROM child") == [(None,)] * len(
+        _all(engine, "SELECT id FROM child")
+    )
+
+
+def test_f4_4_migration_trigger_lets_only_old_rows_go(alembic_cfg: Config, engine: Engine) -> None:
+    command.upgrade(alembic_cfg, "head")
+    _audit_row(engine, "-400 days")
+    _audit_row(engine, "-363 days")
+    _delete_audit(engine, "-365 days")  # the old row goes
+    assert _all(engine, "SELECT count(*) FROM audit_log") == [(1,)]
+    with pytest.raises(Exception, match="append-only"):
+        _delete_audit(engine, "+1 day")  # a row younger than 364 days never goes
+    with pytest.raises(Exception, match="append-only"), engine.begin() as conn:
+        conn.execute(text("UPDATE audit_log SET action = 'x'"))  # no row is ever updated
+
+
+def test_f4_4_migration_downgrade_restores_the_strict_trigger(alembic_cfg: Config, engine: Engine) -> None:
+    command.upgrade(alembic_cfg, "head")
+    command.downgrade(alembic_cfg, BEFORE_T046)
+    assert "history_purge" not in _tables(engine)
+    assert "deletion_requested_at" not in {c["name"] for c in inspect(engine).get_columns("parent")}
+    assert "history_clearing_since" not in {c["name"] for c in inspect(engine).get_columns("child")}
+    _audit_row(engine, "-400 days")
+    with pytest.raises(Exception, match="append-only"):
+        _delete_audit(engine, "-365 days")
+    assert _triggers(engine) == {"audit_log_no_update", "audit_log_no_delete"}
+
+
+def test_f4_4_relaxed_trigger_renders_valid_postgresql(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OGK_DATABASE_URL", "postgresql://ogk@localhost/ogk")
+    out = io.StringIO()
+    cfg = Config(str(SERVER_DIR / "alembic.ini"), output_buffer=out)
+    cfg.attributes["configure_logger"] = False
+    command.upgrade(cfg, f"{BEFORE_T046}:head", sql=True)
+    sql = out.getvalue()
+    assert "DROP TRIGGER audit_log_no_delete ON audit_log" in sql
+    assert "FOR EACH ROW WHEN (OLD.ts >= now() - interval '364 days') EXECUTE FUNCTION" in sql
+    assert "WHERE deletion_requested_at IS NOT NULL" in sql
+    assert "CREATE TABLE history_purge" in sql

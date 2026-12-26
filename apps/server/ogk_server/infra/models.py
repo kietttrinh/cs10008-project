@@ -82,7 +82,9 @@ EVENT_TYPES = (  # exactly the 9 types of the brief, section F3
 REQUEST_KINDS = ("more_time", "wrong_block")
 REQUEST_STATUSES = ("pending", "approved", "rejected")
 REQUEST_REASONS = ("homework", "unfinished", "other")
-COMMAND_KINDS = ("lock", "unlock", "add_minutes", "purge", "refresh_policy")  # 02 §4.5
+REQUEST_DECISION_CODES = ("by_parent", "expired")  # who or what ended the request (T-048)
+# 02 §4.5; `request_decided` (T-048) is stored before the agent's registry knows it (messages.REQUEST_DECIDED)
+COMMAND_KINDS = ("lock", "unlock", "add_minutes", "purge", "refresh_policy", "request_decided")
 COMMAND_STATUSES = ("pending", "acked", "expired")
 COMMAND_RESULTS = ("done", "rejected")  # what the agent answered in its ack
 AUDIT_ACTOR_ROLES = ("parent", "admin", "system")  # system = automatic worker
@@ -168,12 +170,21 @@ class Parent(Base):
     failed_logins: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
     locked_until: Mapped[datetime | None] = mapped_column(UTCDateTime())
     role: Mapped[str] = mapped_column(String(10), nullable=False, default="parent", server_default="parent")
+    # Phase 1 of account deletion (T-046, T-085 §3.10 item 2): set by ``ogk_admin delete-account --yes``.
+    # A marked account cannot log in; the retention job deletes the row once every device is revoked.
+    deletion_requested_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
 
     __table_args__ = (
         CheckConstraint(_in("locale", LOCALES), name="locale"),
         CheckConstraint(_in("role", PARENT_ROLES), name="role"),
         CheckConstraint("failed_logins >= 0", name="failed_logins_nonneg"),
         CheckConstraint("length(email_hash) = 64", name="email_hash_len"),
+        Index(  # phase 2 scans only the marked accounts
+            "ix_parent_deletion_requested_at",
+            "deletion_requested_at",
+            postgresql_where=text("deletion_requested_at IS NOT NULL"),
+            sqlite_where=text("deletion_requested_at IS NOT NULL"),
+        ),
     )
 
 
@@ -192,6 +203,9 @@ class Child(Base):
     # characters. Purpose stated in PRIVACY.md; the 3–17 age rule is checked before the insert.
     birth_year_enc: Mapped[str] = mapped_column(String(64), nullable=False)
     age_preset: Mapped[str] = mapped_column(String(10), nullable=False, default="6-11", server_default="6-11")
+    # "Delete all my child's data" (T-046, net review I1): set when the request commits, cleared by the last
+    # batch that deletes the child's events. While set, the child's uploads are refused and no rollup is built.
+    history_clearing_since: Mapped[datetime | None] = mapped_column(UTCDateTime())
 
     __table_args__ = (CheckConstraint(_in("age_preset", AGE_PRESETS), name="age_preset"),)
 
@@ -278,6 +292,29 @@ class DeviceRemoval(Base):
     last_issued_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     rejected_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     done_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+    __table_args__ = (CheckConstraint("(last_cmd_id IS NULL) = (last_issued_at IS NULL)", name="last_cmd_consistent"),)
+
+
+# ---------------------------------------------------------------------------
+# HISTORY_PURGE (T-046): a PC that must still clear a child's queued data
+# ---------------------------------------------------------------------------
+class HistoryPurge(Base):
+    """Drives the signed ``purge`` after "Delete all my child's data" until the PC reports ``done``.
+
+    The row is deleted on ``done``, so "uploads of this child from this PC are refused" is "a row
+    exists" (the ingest gate). Unlike ``device_removal`` the child has a foreign key: deleting the child
+    unbinds it, and the ``deprovision`` erases more. Delivery as ``device_removal`` (T-094 D2, D3).
+    """
+
+    __tablename__ = "history_purge"
+
+    device_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("device.id", ondelete="CASCADE"), primary_key=True)
+    child_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("child.id", ondelete="CASCADE"), primary_key=True)
+    requested_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    last_cmd_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    last_issued_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    rejected_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
 
     __table_args__ = (CheckConstraint("(last_cmd_id IS NULL) = (last_issued_at IS NULL)", name="last_cmd_consistent"),)
 
@@ -386,6 +423,11 @@ class ChildRequest(Base):
     status: Mapped[str] = mapped_column(String(10), nullable=False, default="pending", server_default="pending")
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=_utcnow)
     decided_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    decision_code: Mapped[str | None] = mapped_column(String(16))  # by_parent | expired; NULL while pending
+    # The command that carries the decision to the PC (T-048); NULL when there was no PC to send it to.
+    cmd_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("command.id", ondelete="SET NULL"))
+    # The one `not_delivered` follow-up of an approval whose `add_minutes` expired unacked (T-048 §2.3).
+    notice_cmd_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("command.id", ondelete="SET NULL"))
 
     __table_args__ = (
         CheckConstraint(_in("reason", REQUEST_REASONS), name="reason"),
@@ -407,6 +449,19 @@ class ChildRequest(Base):
             name="decided_consistent",
         ),
         CheckConstraint("decided_at IS NULL OR decided_at >= created_at", name="decided_after_created"),
+        CheckConstraint(
+            "(status = 'pending' AND decision_code IS NULL) OR (status <> 'pending'"
+            f" AND decision_code IS NOT NULL AND {_in('decision_code', REQUEST_DECISION_CODES)})",
+            name="decision_code_consistent",
+        ),
+        # One pending "more time" per child, whichever PC sent it (T-048 D4): one tap never grants twice.
+        Index(
+            "ux_child_request_one_pending_more_time",
+            "child_id",
+            unique=True,
+            postgresql_where=text("kind = 'more_time' AND status = 'pending'"),
+            sqlite_where=text("kind = 'more_time' AND status = 'pending'"),
+        ),
         Index("ix_child_request_child_id_status", "child_id", "status"),
         Index("ix_child_request_created_at", "created_at"),
     )
@@ -462,8 +517,10 @@ class AuditLog(Base):
     hash = SHA256(prev_hash || JCS(row content)); the first row has prev_hash = 32 zero bytes.
     - No FK CASCADE: deleting a parent/child must NOT delete the log.
     - Never UPDATE/DELETE this table: two triggers refuse both with "audit_log is append-only" (T-047,
-      ``AUDIT_TRIGGERS_SQLITE`` / ``AUDIT_TRIGGERS_POSTGRESQL`` below; the Alembic revision carries a copy).
+      ``AUDIT_TRIGGERS_SQLITE`` / ``AUDIT_TRIGGERS_POSTGRESQL`` below; the Alembic revisions carry a copy).
       They stop bugs and SQL injection, not someone who can drop them: the hash chain covers that.
+      The one exception is the 1-year retention (T-046 D3): the DELETE trigger lets through rows older
+      than 364 days by the database clock, and the job leaves a chained ``audit.retention_pruned`` row.
     - old_value/new_value never contain usage data, passwords, emails or secrets.
     """
 
@@ -496,13 +553,16 @@ class AuditLog(Base):
     )
 
 
-# Append-only triggers (F4.4, T-047). The migration ``audit_log_append_only`` carries the same text
-# (revisions stay free of app imports); test_migrations compares the two paths.
+# Append-only triggers (F4.4, T-047). The migrations ``audit_log_append_only`` and ``retention_purge``
+# (T-046, the relaxed DELETE trigger) carry the same text (revisions stay free of app imports);
+# test_migrations compares the two paths. A row younger than 364 days by the database clock can never
+# be deleted; the retention job deletes at 365 days by the application clock (T-046 D3).
 AUDIT_APPEND_ONLY_MESSAGE = "audit_log is append-only"
 AUDIT_TRIGGERS_SQLITE = (
     "CREATE TRIGGER audit_log_no_update BEFORE UPDATE ON audit_log "
     "BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END",
     "CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log "
+    "WHEN OLD.ts >= datetime('now', '-364 days') "
     "BEGIN SELECT RAISE(ABORT, 'audit_log is append-only'); END",
 )
 AUDIT_TRIGGERS_POSTGRESQL = (
@@ -511,7 +571,7 @@ AUDIT_TRIGGERS_POSTGRESQL = (
     "CREATE TRIGGER audit_log_no_update BEFORE UPDATE ON audit_log "
     "FOR EACH ROW EXECUTE FUNCTION audit_log_refuse_change()",
     "CREATE TRIGGER audit_log_no_delete BEFORE DELETE ON audit_log "
-    "FOR EACH ROW EXECUTE FUNCTION audit_log_refuse_change()",
+    "FOR EACH ROW WHEN (OLD.ts >= now() - interval '364 days') EXECUTE FUNCTION audit_log_refuse_change()",
     "CREATE TRIGGER audit_log_no_truncate BEFORE TRUNCATE ON audit_log "
     "FOR EACH STATEMENT EXECUTE FUNCTION audit_log_refuse_change()",
 )

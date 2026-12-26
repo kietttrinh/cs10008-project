@@ -8,8 +8,8 @@
   {% if partial_toast %}{% set toast = partial_toast %}{% include '_toast.html' %}{% endif %}
   <form
     method="post"
-    action="/web/demo/schedule?lang={{ lang }}"
-    hx-post="/web/demo/schedule?lang={{ lang }}"
+    action="/web/demo/schedule"
+    hx-post="/web/demo/schedule"
     hx-target="#schedule-panel"
     hx-swap="outerHTML"
     hx-headers='{"X-CSRF-Token": "{{ csrf_token }}"}'

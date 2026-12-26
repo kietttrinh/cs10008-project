@@ -26,8 +26,17 @@ MAX_SUBJECT_LEN = 253
 PENDING_TTL_SEC = 120.0
 _BLOCKED_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp"})
 _FORBIDDEN_SUBJECT_CHARS = frozenset(":/?#@\\")
-_EXE_RE = re.compile(r"^[^\\/:*?\"<>|\s]+\.exe$")
-_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
+_EXE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*\.exe$", re.ASCII)
+_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$", re.ASCII)
+_REJECT_REASON_KEYS: dict[str, str] = {
+    "refused": "request.status.rejected_refused",
+    "expired": "request.status.rejected_expired",
+    "unsent": "request.status.rejected_unsent",
+    "not_blocked": "request.status.rejected_not_blocked",
+    "rate_limited": "request.status.rejected_rate_limited",
+    "unavailable": "request.status.rejected_unavailable",
+    "not_applied": "request.status.rejected_not_applied",
+}
 
 
 def sanitize_subject(raw: str) -> str:
@@ -37,21 +46,23 @@ def sanitize_subject(raw: str) -> str:
 
 
 def is_valid_subject(raw: str) -> bool:
-    """Accept only a bare hostname (e.g. study.example) or *.exe app name; reject URLs/free text."""
-    cleaned = sanitize_subject(raw).lower()
-    if not cleaned or len(cleaned) > MAX_SUBJECT_LEN:
+    """Accept only an ASCII bare hostname or strict_exe app name; reject URLs, paths, non-ASCII, free text."""
+    cleaned = sanitize_subject(raw)
+    if not cleaned or len(cleaned) > MAX_SUBJECT_LEN or not cleaned.isascii():
         return False
-    if any(ch.isspace() or ch in _FORBIDDEN_SUBJECT_CHARS for ch in cleaned):
+    lowered = cleaned.lower()
+    if any(ch.isspace() or ch in _FORBIDDEN_SUBJECT_CHARS for ch in lowered):
         return False
-    return bool(_EXE_RE.match(cleaned) or _HOST_RE.match(cleaned))
+    return bool(_EXE_RE.fullmatch(lowered) or _HOST_RE.fullmatch(lowered))
 
 
 def format_update_message(tr: Translator, msg: ipc.RequestUpdate) -> str:
-    """Translate a RequestUpdate into a calm VI/EN message; ignores reason_code in v1."""
+    """Translate a RequestUpdate into a calm VI/EN message with safe reason_code fallback."""
     if msg.status == "pending":
         return tr.t("request.status.pending")
     if msg.status == "rejected":
-        return tr.t("request.status.rejected")
+        key = _REJECT_REASON_KEYS.get(msg.reason_code, "request.status.rejected")
+        return tr.t(key)
     minutes = msg.minutes
     if isinstance(minutes, int) and not isinstance(minutes, bool) and minutes > 0:
         return tr.t("request.status.approved_minutes", count=minutes, formatted=tr.number(minutes))

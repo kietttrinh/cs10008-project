@@ -14,7 +14,6 @@ from pydantic import ValidationError
 from tray.desktop import DesktopMonitor, normalize_exe_name
 
 _VALID_VIEWS = frozenset({"today", "rules", "changes"})
-_VALID_REQUESTS = frozenset({"more_time", "wrong_block"})
 
 log = structlog.get_logger(__name__)
 
@@ -70,13 +69,3 @@ class LiveTrayController:
         """Confirm that the lock screen of `generation` is visible (T-079 / T-080)."""
         if generation >= 1:
             self._safe_send(ipc.LockScreenShown(generation=generation))
-
-    def on_request(self, kind: str, subject: str = "") -> None:
-        """Forward a child request click as ChildRequest."""
-        if kind not in _VALID_REQUESTS:
-            return
-        try:
-            req = ipc.ChildRequest(kind=cast(Literal["more_time", "wrong_block"], kind), subject=subject)
-        except ValidationError:
-            return
-        self._safe_send(req)

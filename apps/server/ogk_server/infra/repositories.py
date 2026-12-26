@@ -17,7 +17,7 @@ from collections.abc import Mapping, Sequence
 from datetime import date, datetime
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, Select, and_, delete, func, insert, select, update
+from sqlalchemy import CursorResult, Select, and_, delete, exists, func, insert, select, update
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.engine import Dialect
 from sqlalchemy.exc import IntegrityError
@@ -37,13 +37,16 @@ from ogk_server.application.ports import (
     EventRow,
     NewCommand,
     NewPolicy,
+    NewRequest,
     NotFound,
     PolicyRecord,
     RefreshTokenRecord,
     RemovalRecord,
     RenewablePolicy,
+    RequestPending,
     RequestRecord,
     RollupEvent,
+    StoredRequest,
     UsageTotal,
     VersionTaken,
 )
@@ -56,6 +59,7 @@ from ogk_server.infra.models import (
     DeviceProfile,
     DeviceRemoval,
     EnrollCode,
+    HistoryPurge,
     Parent,
     Policy,
     RefreshToken,
@@ -80,6 +84,14 @@ class SqlChildRepo:
         if row is None:
             raise NotFound  # 404, not 403: does not reveal that child_id exists
         return ChildRecord(id=row.id, parent_id=row.parent_id)
+
+    async def lock(self, child_id: uuid.UUID, actor: Actor) -> bool:
+        stmt = _lock_child_stmt(child_id)
+        if actor.role == "parent":
+            stmt = stmt.where(Child.parent_id == actor.id)
+        elif actor.role != "system":
+            raise NotFound
+        return (await self._s.scalar(stmt)) is not None
 
     async def names_of(self, child_id: uuid.UUID, actor: Actor) -> ChildNames:
         """Child and owner names (encrypted), for the audit page; one join, scoped like ``get_owned``."""
@@ -179,6 +191,14 @@ class SqlDeviceRepo:
         rows = await self._s.execute(select(Device.id, Device.status, Device.last_seen).order_by(Device.id))
         return [DeviceSummary(row.id, row.status, row.last_seen) for row in rows]
 
+    async def of_parent(self, parent_id: uuid.UUID, actor: Actor) -> list[DeviceSummary]:
+        if actor.role != "system":
+            raise NotFound
+        stmt = select(Device.id, Device.status, Device.last_seen).where(Device.parent_id == parent_id)
+        return [
+            DeviceSummary(row.id, row.status, row.last_seen) for row in await self._s.execute(stmt.order_by(Device.id))
+        ]
+
     async def idle_before(self, cutoff: datetime, limit: int) -> list[uuid.UUID]:
         stmt = _idle_stmt(cutoff).order_by(Device.id).limit(limit)
         return list((await self._s.scalars(stmt)).all())
@@ -206,6 +226,7 @@ class SqlDeviceRepo:
         """Every revoke path ends here: a status change does not cascade, so drop the join rows (T-094)."""
         await self._s.execute(delete(DeviceProfile).where(DeviceProfile.device_id == device_id))
         await self._s.execute(delete(DeviceRemoval).where(DeviceRemoval.device_id == device_id))
+        await self._s.execute(delete(HistoryPurge).where(HistoryPurge.device_id == device_id))  # T-046
         self.revoked.add(device_id)
 
     async def record_heartbeat(
@@ -246,6 +267,15 @@ def _idle_stmt(cutoff: datetime) -> Select[tuple[uuid.UUID]]:
     )
 
 
+def _lock_child_stmt(child_id: uuid.UUID) -> Select[tuple[uuid.UUID]]:
+    """``SELECT … FOR NO KEY UPDATE`` on PostgreSQL; SQLite drops the clause (its write transaction is exclusive).
+
+    Not ``FOR UPDATE``: that also blocks the ``FOR KEY SHARE`` of an FK check, so an upload holding its device
+    row and inserting ``usage_event`` would deadlock with a clear holding the child (review #150).
+    """
+    return select(Child.id).where(Child.id == child_id).with_for_update(key_share=True)
+
+
 def _lock_device_stmt(device_id: uuid.UUID) -> Select[tuple[uuid.UUID]]:
     """``SELECT … FOR UPDATE`` on PostgreSQL; SQLite drops the clause (its write transaction is exclusive)."""
     return select(Device.id).where(Device.id == device_id, Device.status == "active").with_for_update()
@@ -267,9 +297,11 @@ class SqlProfileRepo:
         return tuple(await self._s.scalars(stmt))
 
     async def unbind(self, device_id: uuid.UUID, child_id: uuid.UUID, actor: Actor) -> bool:
-        if actor.role != "parent":
+        owned = select(Device.id).where(Device.id == device_id, Device.status == "active")
+        if actor.role == "parent":
+            owned = owned.where(Device.parent_id == actor.id)
+        elif actor.role != "system":
             raise NotFound
-        owned = select(Device.id).where(Device.id == device_id, Device.status == "active", Device.parent_id == actor.id)
         stmt = delete(DeviceProfile).where(
             DeviceProfile.device_id == device_id, DeviceProfile.child_id == child_id, DeviceProfile.device_id.in_(owned)
         )
@@ -282,6 +314,30 @@ class SqlProfileRepo:
                 .where(DeviceProfile.device_id == device_id, DeviceProfile.child_id == child_id)
                 .values(last_policy_version=version)
             )
+
+    async def bindings_of_parent(self, parent_id: uuid.UUID, actor: Actor) -> list[tuple[uuid.UUID, uuid.UUID]]:
+        if actor.role != "system":
+            raise NotFound
+        stmt = (
+            select(DeviceProfile.device_id, DeviceProfile.child_id)
+            .join(Device, Device.id == DeviceProfile.device_id)
+            .where(Device.parent_id == parent_id, Device.status == "active")
+            .order_by(DeviceProfile.device_id, DeviceProfile.child_id)
+        )
+        return [(row.device_id, row.child_id) for row in await self._s.execute(stmt)]
+
+    async def devices_of(self, child_id: uuid.UUID, actor: Actor) -> tuple[uuid.UUID, ...]:
+        stmt = (
+            select(DeviceProfile.device_id)
+            .join(Device, Device.id == DeviceProfile.device_id)
+            .where(DeviceProfile.child_id == child_id, Device.status == "active")
+            .order_by(DeviceProfile.device_id)
+        )
+        if actor.role == "parent":
+            stmt = stmt.where(Device.parent_id == actor.id)
+        elif actor.role != "system":
+            raise NotFound
+        return tuple(await self._s.scalars(stmt))
 
 
 class SqlRemovalRepo:
@@ -394,6 +450,14 @@ class SqlEnrollCodeRepo:
         """Single use: of two concurrent callers only one matches ``used_at IS NULL`` (rowcount 1)."""
         stmt = update(EnrollCode).where(EnrollCode.code_hash == code_hash, EnrollCode.used_at.is_(None))
         return await _changed_one(self._s, stmt.values(used_at=used_at))
+
+    async def delete_unused_of_parent(self, parent_id: uuid.UUID, actor: Actor) -> int:
+        if actor.role != "system":
+            raise NotFound
+        family = select(Child.id).where(Child.parent_id == parent_id)
+        stmt = delete(EnrollCode).where(EnrollCode.child_id.in_(family), EnrollCode.used_at.is_(None))
+        result = cast(CursorResult[Any], await self._s.execute(stmt.execution_options(synchronize_session=False)))
+        return result.rowcount
 
 
 class SqlRefreshTokenRepo:
@@ -767,6 +831,138 @@ class SqlCommandRepo:
         if row is None:
             raise NotFound
         return _command_record(row)
+
+
+def _stored_request(row: ChildRequest) -> StoredRequest:
+    return StoredRequest(
+        eid=row.eid,
+        child_id=row.child_id,
+        device_id=row.device_id,
+        kind=row.kind,
+        subject=row.subject,
+        minutes=row.minutes,
+        reason=row.reason,
+        status=row.status,
+        created_at=row.created_at,
+        decided_at=row.decided_at,
+        decision_code=row.decision_code,
+        cmd_id=row.cmd_id,
+        notice_cmd_id=row.notice_cmd_id,
+    )
+
+
+class SqlRequestRepo:
+    """Child requests (NT3, T-048). Parents reach a row only through their own child; workers are ``system``."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._s = session
+
+    async def add(self, device: DeviceRecord, request: NewRequest) -> tuple[bool, StoredRequest]:
+        """Insert in a savepoint, so a collision leaves the outer transaction usable (PostgreSQL aborts it)."""
+        row = ChildRequest(
+            eid=request.eid,
+            child_id=request.child_id,
+            device_id=device.id,
+            kind=request.kind,
+            subject=request.subject,
+            minutes=request.minutes,
+            reason=request.reason,
+            created_at=request.created_at,
+        )
+        try:
+            async with self._s.begin_nested():
+                self._s.add(row)
+                await self._s.flush()
+        except IntegrityError:
+            stored = await self._s.get(ChildRequest, request.eid, populate_existing=True)
+            if stored is not None:
+                return False, _stored_request(stored)
+            if request.kind == "more_time" and await self.count_pending(request.child_id, "more_time"):
+                raise RequestPending from None
+            raise  # any other bad row
+        return True, _stored_request(row)
+
+    async def count_pending(self, child_id: uuid.UUID, kind: str) -> int:
+        stmt = select(func.count()).where(
+            ChildRequest.child_id == child_id, ChildRequest.kind == kind, ChildRequest.status == "pending"
+        )
+        return await self._s.scalar(stmt) or 0
+
+    async def pending_more_time(self, child_id: uuid.UUID) -> StoredRequest | None:
+        stmt = select(ChildRequest).where(
+            ChildRequest.child_id == child_id, ChildRequest.kind == "more_time", ChildRequest.status == "pending"
+        )
+        row = (await self._s.execute(stmt)).scalar_one_or_none()
+        return None if row is None else _stored_request(row)
+
+    async def get_owned(self, child_id: uuid.UUID, request_id: uuid.UUID, actor: Actor) -> StoredRequest:
+        if actor.role != "parent":
+            raise NotFound  # a child-view or the operator decides nothing (no admin bypass, T-050)
+        stmt = select(ChildRequest).where(
+            ChildRequest.eid == request_id,
+            ChildRequest.child_id == child_id,
+            ChildRequest.child_id.in_(select(Child.id).where(Child.parent_id == actor.id)),
+        )
+        row = (await self._s.execute(stmt)).scalar_one_or_none()
+        if row is None:
+            raise NotFound  # another family's, another child's, or unknown: the same 404
+        return _stored_request(row)
+
+    async def decide(
+        self, request_id: uuid.UUID, status: str, code: str, cmd_id: uuid.UUID | None, now: datetime
+    ) -> bool:
+        stmt = (
+            update(ChildRequest)
+            .where(ChildRequest.eid == request_id, ChildRequest.status == "pending")
+            .values(status=status, decision_code=code, cmd_id=cmd_id, decided_at=now)
+        )
+        return await _changed_one(self._s, stmt)
+
+    async def due_for_expiry(
+        self, actor: Actor, more_time_before: datetime, wrong_block_before: datetime, limit: int
+    ) -> list[StoredRequest]:
+        _system_only(actor)
+        stmt = (
+            select(ChildRequest)
+            .where(
+                ChildRequest.status == "pending",
+                ((ChildRequest.kind == "more_time") & (ChildRequest.created_at <= more_time_before))
+                | ((ChildRequest.kind == "wrong_block") & (ChildRequest.created_at <= wrong_block_before)),
+            )
+            .order_by(ChildRequest.created_at, ChildRequest.eid)
+            .limit(limit)
+        )
+        return [_stored_request(row) for row in (await self._s.execute(stmt)).scalars()]
+
+    async def undelivered_approvals(self, actor: Actor, before: datetime, limit: int) -> list[StoredRequest]:
+        _system_only(actor)
+        stmt = (
+            select(ChildRequest)
+            .join(Command, Command.id == ChildRequest.cmd_id)
+            .where(
+                ChildRequest.status == "approved",
+                ChildRequest.notice_cmd_id.is_(None),
+                Command.kind == "add_minutes",
+                Command.status == "pending",
+                Command.not_after < before,
+                Command.device_id.in_(select(Device.id).where(Device.status == "active")),
+                # the PC still serves the child (T-094): an unbound child is never rescanned (review #142)
+                exists().where(
+                    DeviceProfile.device_id == Command.device_id, DeviceProfile.child_id == ChildRequest.child_id
+                ),
+            )
+            .order_by(ChildRequest.decided_at, ChildRequest.eid)
+            .limit(limit)
+        )
+        return [_stored_request(row) for row in (await self._s.execute(stmt)).scalars()]
+
+    async def mark_notice(self, request_id: uuid.UUID, cmd_id: uuid.UUID) -> bool:
+        stmt = (
+            update(ChildRequest)
+            .where(ChildRequest.eid == request_id, ChildRequest.notice_cmd_id.is_(None))
+            .values(notice_cmd_id=cmd_id)
+        )
+        return await _changed_one(self._s, stmt)
 
 
 def _system_only(actor: Actor) -> None:

@@ -45,7 +45,6 @@ class TrayApp(QObject):
     """Thin Qt adapter: displays presenter output and emits signals; never decides. Owner: SV-UI · Task: T-016"""
 
     open_view = Signal(str)
-    child_request = Signal(str, str)
     child_request_submitted = Signal(object)
     lock_screen_shown = Signal(int)
 
@@ -111,8 +110,6 @@ class TrayApp(QObject):
     def _on_request_action(self, name: str) -> None:
         if name == "more_time" or name == "wrong_block":
             self.open_request(name)
-        else:
-            self.child_request.emit(name, "")
 
     def open_request(self, kind: RequestKind, subject: str = "") -> None:
         """Open RequestDialog for the child; requests leave the tray only via child_request_submitted."""

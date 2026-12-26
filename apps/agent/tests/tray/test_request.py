@@ -79,10 +79,11 @@ def test_nt3_request_presenter_rejects_urls_free_text_and_double_submit() -> Non
     tr = Translator(locale="en")
     p = RequestPresenter(tr)
 
-    # Bare domains and *.exe are accepted; URLs, paths, spaces, and sentences are rejected
+    # Bare domains and strict_exe names are accepted; URLs, paths, spaces, non-ASCII, and punctuation are rejected
     assert is_valid_subject("study.example") is True
     assert is_valid_subject("sub.school.edu.vn") is True
     assert is_valid_subject("calc.exe") is True
+    assert is_valid_subject("Minecraft_1.2-beta.EXE") is True
     for bad in (
         "",
         " \r\n\t\x00\x7f ",
@@ -92,6 +93,12 @@ def test_nt3_request_presenter_rejects_urls_free_text_and_double_submit() -> Non
         "user@study.example",
         "localhost",
         r"C:\Windows\notepad.exe",
+        "a,b.exe",
+        "a@b.exe",
+        ".hidden.exe",
+        "-flag.exe",
+        "tệp.exe",
+        "\u212a.exe",
     ):
         assert is_valid_subject(bad) is False, bad
 
@@ -204,6 +211,23 @@ def test_nt3_request_update_formatting_and_sanitization() -> None:
         if loc == "en":
             assert "1 minute!" in approved_1
             assert "15 minutes!" in approved_15
+        assert not tr.missing, (loc, tr.missing)
+
+
+def test_nt3_request_update_maps_reason_codes_with_safe_fallback() -> None:
+    codes = ("refused", "expired", "unsent", "not_blocked", "rate_limited", "unavailable", "not_applied")
+    for loc in ("vi", "en"):
+        tr = Translator(locale=loc)
+        fallback = format_update_message(tr, ipc.RequestUpdate(request_id="r0", status="rejected", reason_code=""))
+        unknown = format_update_message(
+            tr, ipc.RequestUpdate(request_id="r1", status="rejected", reason_code="future_unknown_code")
+        )
+        assert unknown == fallback
+        for code in codes:
+            msg = format_update_message(tr, ipc.RequestUpdate(request_id="r", status="rejected", reason_code=code))
+            assert msg and not msg.startswith("request."), (loc, code, msg)
+            if code != "refused":
+                assert msg != fallback, (loc, code, msg)
         assert not tr.missing, (loc, tr.missing)
 
 
