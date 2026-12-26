@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: da958558e61796ab501fcfe9a90f4e1cd9251b96f1c47a385880e43c0a72cc43 — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: 8ae1eb5ff512457519f5f830403b8ab3f23f45227df923ba4e641afe7b177227 — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -58,7 +58,7 @@ flowchart LR
 | Token | JWT | **PASETO v4.local** or JWT EdDSA (`pyjwt`) | — | Use JWT EdDSA for familiarity; `aud`, `exp`, `jti` mandatory |
 | Field encryption | AES-GCM | **AES-256-GCM** (`cryptography`) | — | AEAD: confidentiality and integrity together |
 | Rate limit | — | **Hand-written token bucket** in middleware (or `slowapi`) | Caddy rate-limit plugin | No Redis dependency |
-| TOTP | — | **pyotp** | — | F5 bonus |
+| TOTP | — | **pyotp**; QR code: **segno** (pure Python, drawn on the server) | — | F5 bonus |
 | HTTP client (agent) | requests | **httpx** (HTTP/2, keep-alive, pinning via `ssl.SSLContext`) | aiohttp | Async, HTTP/2, fine-grained timeouts |
 | WebSocket client | — | **websockets** ≥ 13 | — | Automatic ping/pong, backoff |
 | DNS | — | **dnslib** (parse/build) + asyncio UDP/TCP server | dnspython | dnslib is light and has RR structures ready for building responses |
@@ -356,6 +356,7 @@ erDiagram
   PARENT ||--o{ COMMAND : "sends"
   PARENT ||--o{ AUDIT_LOG : "performs"
   PARENT ||--o{ SESSION : "logs in"
+  PARENT ||--o{ RECOVERY_CODE : "has"
   DEVICE ||--o{ REFRESH_TOKEN : "owns"
   CHILD ||--o{ DAILY_ROLLUP : "aggregates"
 
@@ -366,7 +367,11 @@ erDiagram
     text email_hash "HMAC lookup"
     text account_name_enc "AES-GCM, name shown to the child (NT4)"
     text pw_hash "argon2id"
-    text totp_secret_enc
+    text totp_secret_enc "NULL = off"
+    ts totp_enabled_at
+    int totp_last_step
+    int totp_failures
+    ts totp_locked_until
     int failed_logins
     ts locked_until
     text role
@@ -480,6 +485,11 @@ erDiagram
     uuid parent_id FK
     ts expires_at
     text csrf_secret
+    bool mfa_pending "waits for the code, 5 min"
+  }
+  RECOVERY_CODE {
+    text code_hash PK "SHA-256, deleted once used"
+    uuid parent_id FK
   }
   REFRESH_TOKEN {
     text token_hash PK
@@ -522,7 +532,13 @@ Prefix `/api/v1`. Errors follow **RFC 9457 Problem Details** (`application/probl
 | Method | Path | Caller | Description | Status codes |
 |--------|------|--------|-------|--------|
 | GET | `/login` (web page, no `/api/v1` prefix) | Anonymous | Issues a pre-session CSRF token (purpose `login`), sets the `__Host-ogk_pre` cookie and returns the token in `LoginVM.csrf_token` for `<meta name="csrf-token">` (T-050; SV-UI builds the page in T-025, until then the route answers `LoginVM` as JSON) | 200 |
-| POST | `/auth/login` | Parent (no session yet) + pre-session CSRF + `Origin` | `{email, password}` → 200 `{}` + a 12-hour `ogk_sid` cookie. The 10/min/IP bucket, `Origin` and the login-page token are checked **before the body is read**. An unknown email, a wrong password and a non-`parent` account all get the same 401. 5 failures in a row → locked for 15 minutes; the 5th failure and every attempt during the lock answer 423, even with the right password (the lock is checked again in the statement that creates the session) (T-050; the TOTP second step: T-099) | 200 / 401 `invalid_credentials` / 403 `csrf_failed` / 422 / 423 `account_locked` (+ `Retry-After`) / 429 (10/min/IP) / 503 `server_busy` (+ `Retry-After: 5`, when 16 password hashes already wait, T-085) |
+| POST | `/auth/login` | Parent (no session yet) + pre-session CSRF + `Origin` | `{email, password}` → 200 `{}` + a 12-hour `ogk_sid` cookie. The 10/min/IP bucket, `Origin` and the login-page token are checked **before the body is read**. An unknown email, a wrong password and a non-`parent` account all get the same 401. 5 failures in a row → locked for 15 minutes; the 5th failure and every attempt during the lock answer 423, even with the right password (the lock is checked again in the statement that creates the session) (T-050). With TOTP on: 200 `{"mfa_required": true}` + the 5-minute `__Host-ogk_mfa` cookie and **no** `ogk_sid` (T-099) | 200 / 401 `invalid_credentials` / 403 `csrf_failed` / 422 / 423 `account_locked` (+ `Retry-After`) / 429 (10/min/IP) / 503 `server_busy` (+ `Retry-After: 5`, when 16 password hashes already wait, T-085) |
+| POST | `/auth/login/code` | Parent (waiting for the code) + pre-session CSRF (purpose `login-code`) + `Origin` | `{code}`: a 6-digit TOTP code or a 16-character recovery code → 200 `{}` + a **new** 12-hour `ogk_sid`, `__Host-ogk_mfa` cleared. Shares the login bucket; the bucket, `Origin` and the token are checked **before the body is read**. Codes of the current 30-second step ±1, each accepted once. 5 wrong codes in a row → this step is locked for 15 minutes, with its own counter (T-099) | 200 / 401 `mfa_code_invalid`, `mfa_session_expired` / 403 `csrf_failed` / 422 / 423 `account_locked` (+ `Retry-After`) / 429 |
+| POST | `/auth/totp/setup` | Parent + CSRF | `{password}` → `{secret, otpauth_uri, qr_path, qr_size}`; nothing is written to the database, the secret waits in RAM for 10 minutes, per session (T-099) | 200 / 401 / 403 `wrong_password` / 409 `totp_already_enabled` / 422 / 423 / 429 / 503 `server_busy` |
+| POST | `/auth/totp/enable` | Parent + CSRF | `{code}` → `{recovery_codes: [10 codes]}`, shown only now; turns TOTP on, ends every **other** session, audit `account.totp_enabled` (T-099) | 200 / 401 / 403 `mfa_code_invalid` / 409 `totp_setup_expired`, `totp_already_enabled` / 422 / 429 |
+| POST | `/auth/totp/disable` | Parent + CSRF | `{password, code}` → TOTP off, recovery codes deleted, every other session ended, audit `account.totp_disabled` (T-099) | 204 / 401 / 403 `wrong_password`, `mfa_code_invalid` / 409 `totp_not_enabled` / 422 / 423 / 429 / 503 `server_busy` |
+| POST | `/auth/totp/recovery-codes` | Parent + CSRF | `{password, code}` → `{recovery_codes: [10 codes]}`; the old set stops working, audit `account.recovery_codes_renewed` (T-099) | 200 / as for `disable` |
+| GET | `/security` (web page, no `/api/v1` prefix) | Parent | `SecurityVM`: whether TOTP is on, since when, how many recovery codes are left; JSON until SV-UI builds the page (T-099) | 200 / 401 |
 | GET | `/auth/session` | Parent | `{account_name, locale, csrf_token}`; the dashboard sends `csrf_token` back in `X-CSRF-Token` on every write (T-050) | 200 / 401 `not_authenticated` |
 | POST | `/auth/logout` | Parent + CSRF | Deletes the session server-side and clears the cookie (`Max-Age=0`) | 204 / 401 / 403 |
 | GET | `/register`, `/complete-signup` (web pages, no `/api/v1` prefix) | Anonymous | Email page (with a hidden trap field) and the page to choose the display name and password; set the pre-session CSRF cookie `__Host-ogk_pre`. The signup token is after `#` in the link, so it is never sent to the server (T-085) | 200 / 404 (registration closed or SMTP not configured) |

@@ -57,7 +57,7 @@ flowchart LR
 | Token | JWT | **PASETO v4.local** hoặc JWT EdDSA (`pyjwt`) | — | Dùng JWT EdDSA cho quen thuộc; `aud`, `exp`, `jti` bắt buộc |
 | Mã hóa trường | AES-GCM | **AES-256-GCM** (`cryptography`) | — | AEAD: vừa bảo mật vừa toàn vẹn |
 | Rate limit | — | **Token bucket tự viết** trong middleware (hoặc `slowapi`) | Caddy rate-limit plugin | Không phụ thuộc Redis |
-| TOTP | — | **pyotp** | — | Điểm cộng F5 |
+| TOTP | — | **pyotp**; mã QR: **segno** (Python thuần, vẽ ngay trên server) | — | Điểm cộng F5 |
 | HTTP client (agent) | requests | **httpx** (HTTP/2, keep-alive, pinning qua `ssl.SSLContext`) | aiohttp | Async, HTTP/2, timeout chi tiết |
 | WebSocket client | — | **websockets** ≥ 13 | — | Ping/pong tự động, backoff |
 | DNS | — | **dnslib** (parse/build) + asyncio UDP/TCP server | dnspython | dnslib nhẹ, có sẵn cấu trúc RR để dựng phản hồi |
@@ -355,6 +355,7 @@ erDiagram
   PARENT ||--o{ COMMAND : "gửi"
   PARENT ||--o{ AUDIT_LOG : "thực hiện"
   PARENT ||--o{ SESSION : "đăng nhập"
+  PARENT ||--o{ RECOVERY_CODE : "có"
   DEVICE ||--o{ REFRESH_TOKEN : "sở hữu"
   CHILD ||--o{ DAILY_ROLLUP : "tổng hợp"
 
@@ -365,7 +366,11 @@ erDiagram
     text email_hash "HMAC tra cứu"
     text account_name_enc "AES-GCM, tên hiển thị cho trẻ (NT4)"
     text pw_hash "argon2id"
-    text totp_secret_enc
+    text totp_secret_enc "NULL = tắt"
+    ts totp_enabled_at
+    int totp_last_step
+    int totp_failures
+    ts totp_locked_until
     int failed_logins
     ts locked_until
     text role
@@ -479,6 +484,11 @@ erDiagram
     uuid parent_id FK
     ts expires_at
     text csrf_secret
+    bool mfa_pending "chờ mã, 5 phút"
+  }
+  RECOVERY_CODE {
+    text code_hash PK "SHA-256, dùng xong thì xóa"
+    uuid parent_id FK
   }
   REFRESH_TOKEN {
     text token_hash PK
@@ -521,7 +531,13 @@ Tiền tố `/api/v1`. Lỗi trả theo **RFC 9457 Problem Details** (`applicati
 | Method | Path | Ai gọi | Mô tả | Mã trả |
 |--------|------|--------|-------|--------|
 | GET | `/login` (trang web, không có tiền tố `/api/v1`) | Ẩn danh | Phát token CSRF trước phiên (mục đích `login`), đặt cookie `__Host-ogk_pre` và trả token trong `LoginVM.csrf_token` cho `<meta name="csrf-token">` (T-050; SV-UI dựng trang ở T-025, trước đó route trả `LoginVM` dạng JSON) | 200 |
-| POST | `/auth/login` | Phụ huynh (chưa có phiên) + CSRF trước phiên + `Origin` | `{email, password}` → 200 `{}` + cookie `ogk_sid` 12 giờ. Bucket 10/phút/IP, `Origin` và token của trang đăng nhập được kiểm **trước khi đọc body**. Email không tồn tại, sai mật khẩu và tài khoản không phải `parent` trả cùng một 401. sai 5 lần liên tiếp → khóa 15 phút; lần sai thứ 5 và mọi lần thử trong lúc khóa trả 423, kể cả khi mật khẩu đúng (khóa được kiểm lại trong câu lệnh tạo phiên) (T-050; bước TOTP thứ hai: T-099) | 200 / 401 `invalid_credentials` / 403 `csrf_failed` / 422 / 423 `account_locked` (+ `Retry-After`) / 429 (10/phút/IP) / 503 `server_busy` (+ `Retry-After: 5`, khi đã có 16 lượt băm mật khẩu đang chờ, T-085) |
+| POST | `/auth/login` | Phụ huynh (chưa có phiên) + CSRF trước phiên + `Origin` | `{email, password}` → 200 `{}` + cookie `ogk_sid` 12 giờ. Bucket 10/phút/IP, `Origin` và token của trang đăng nhập được kiểm **trước khi đọc body**. Email không tồn tại, sai mật khẩu và tài khoản không phải `parent` trả cùng một 401. sai 5 lần liên tiếp → khóa 15 phút; lần sai thứ 5 và mọi lần thử trong lúc khóa trả 423, kể cả khi mật khẩu đúng (khóa được kiểm lại trong câu lệnh tạo phiên) (T-050). Tài khoản bật TOTP: 200 `{"mfa_required": true}` + cookie `__Host-ogk_mfa` 5 phút, **không** có `ogk_sid` (T-099) | 200 / 401 `invalid_credentials` / 403 `csrf_failed` / 422 / 423 `account_locked` (+ `Retry-After`) / 429 (10/phút/IP) / 503 `server_busy` (+ `Retry-After: 5`, khi đã có 16 lượt băm mật khẩu đang chờ, T-085) |
+| POST | `/auth/login/code` | Phụ huynh (đang chờ mã) + CSRF trước phiên (mục đích `login-code`) + `Origin` | `{code}`: 6 số TOTP hoặc một mã khôi phục 16 ký tự → 200 `{}` + `ogk_sid` **mới** 12 giờ, xóa `__Host-ogk_mfa`. Dùng chung bucket đăng nhập; bucket, `Origin` và token được kiểm **trước khi đọc body**. Mã của bước 30 giây hiện tại ±1, mỗi mã dùng một lần. Sai 5 lần liên tiếp → khóa bước này 15 phút bằng bộ đếm riêng (T-099) | 200 / 401 `mfa_code_invalid`, `mfa_session_expired` / 403 `csrf_failed` / 422 / 423 `account_locked` (+ `Retry-After`) / 429 |
+| POST | `/auth/totp/setup` | Phụ huynh + CSRF | `{password}` → `{secret, otpauth_uri, qr_path, qr_size}`; chưa ghi gì vào cơ sở dữ liệu, bí mật chờ trong RAM 10 phút theo phiên (T-099) | 200 / 401 / 403 `wrong_password` / 409 `totp_already_enabled` / 422 / 423 / 429 / 503 `server_busy` |
+| POST | `/auth/totp/enable` | Phụ huynh + CSRF | `{code}` → `{recovery_codes: [10 mã]}`, chỉ hiện lần này; bật TOTP, hủy mọi phiên **khác**, audit `account.totp_enabled` (T-099) | 200 / 401 / 403 `mfa_code_invalid` / 409 `totp_setup_expired`, `totp_already_enabled` / 422 / 429 |
+| POST | `/auth/totp/disable` | Phụ huynh + CSRF | `{password, code}` → tắt TOTP, xóa mã khôi phục, hủy mọi phiên khác, audit `account.totp_disabled` (T-099) | 204 / 401 / 403 `wrong_password`, `mfa_code_invalid` / 409 `totp_not_enabled` / 422 / 423 / 429 / 503 `server_busy` |
+| POST | `/auth/totp/recovery-codes` | Phụ huynh + CSRF | `{password, code}` → `{recovery_codes: [10 mã]}`; bộ cũ hết hiệu lực, audit `account.recovery_codes_renewed` (T-099) | 200 / như `disable` |
+| GET | `/security` (trang web, không có tiền tố `/api/v1`) | Phụ huynh | `SecurityVM`: TOTP có bật không, từ khi nào, còn bao nhiêu mã khôi phục; trả JSON cho tới khi SV-UI dựng trang (T-099) | 200 / 401 |
 | GET | `/auth/session` | Phụ huynh | `{account_name, locale, csrf_token}`; dashboard gửi `csrf_token` lại trong `X-CSRF-Token` ở mọi thao tác ghi (T-050) | 200 / 401 `not_authenticated` |
 | POST | `/auth/logout` | Phụ huynh + CSRF | Xóa phiên server-side và xóa cookie (`Max-Age=0`) | 204 / 401 / 403 |
 | GET | `/register`, `/complete-signup` (trang web, không có tiền tố `/api/v1`) | Ẩn danh | Trang nhập email (có ô bẫy ẩn) và trang chọn tên hiển thị + mật khẩu; đặt cookie CSRF trước phiên `__Host-ogk_pre`. Token đăng ký nằm sau `#` trong link nên không được gửi lên server (T-085) | 200 / 404 (đăng ký đã đóng hoặc chưa cấu hình SMTP) |
