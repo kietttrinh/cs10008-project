@@ -1,7 +1,7 @@
 """Dashboard routes. Owner: SV-Server (logic) · Template: SV-UI (Task: T-025).
 
-The /web/demo/* routes only use fixtures so SV-UI can build and test the UI before real use cases
-are wired (T-041 / T-020).
+The /web/demo/* routes only use fixtures so SV-UI can build and test the UI without a database. They
+are served only with ``OGK_ENV=dev`` (T-104): their "Saved" message saves nothing.
 
 ``GET /login`` (T-050 / T-025) issues the login form's pre-session CSRF token (purpose ``login``),
 sets the ``__Host-ogk_pre`` cookie it is bound to, and renders ``login.html`` with ``LoginVM`` and
@@ -75,6 +75,7 @@ _STATIC_MEDIA_TYPES: dict[str, str] = {
 }
 
 router = APIRouter(prefix="/web")
+demo = APIRouter(prefix="/web/demo")  # fixtures only: ``create_app`` serves it with OGK_ENV=dev alone (T-104)
 pages = APIRouter()
 
 
@@ -94,9 +95,10 @@ def _verify_csrf(request: Request, form_token: str = "") -> str:
 
 
 def _verify_any_web_csrf(request: Request, form_token: str = "") -> None:
-    """Accept either the demo CSRF cookie or T-050's pre-session login CSRF token."""
+    """Accept T-050's pre-session login token or, only where the demo pages are served, the demo cookie."""
     candidate = request.headers.get("X-CSRF-Token", "") or form_token
-    cookie_token = request.cookies.get(_CSRF_COOKIE, "")
+    demo_on = getattr(request.app.state, "demo_pages", False)
+    cookie_token = request.cookies.get(_CSRF_COOKIE, "") if demo_on else ""
     if cookie_token and candidate and hmac.compare_digest(candidate, cookie_token):
         return
     presession: PreSessionCsrf | None = getattr(request.app.state, "presession", None)
@@ -240,13 +242,13 @@ async def web_static(filename: str) -> FileResponse:
     return FileResponse(candidate, media_type=_STATIC_MEDIA_TYPES[candidate.suffix])
 
 
-@router.get("/demo/child-today")
+@demo.get("/child-today")
 async def demo_child_today() -> JSONResponse:
     # TODO(T-043): return TemplateResponse("child.html", {"vm": vm, "t": tr.t, "fmt": tr, "lang": loc})
     return JSONResponse(asdict(load_child_today()))
 
 
-@router.get("/demo/login", response_class=HTMLResponse)
+@demo.get("/login", response_class=HTMLResponse)
 async def demo_login(
     request: Request,
     lang: str | None = None,
@@ -286,7 +288,7 @@ async def demo_login(
 _DEMO_EMAIL = "parent@ogk.example"
 
 
-@router.post("/demo/login", response_model=None)
+@demo.post("/login", response_model=None)
 async def demo_login_post(
     request: Request,
     lang: str | None = None,
@@ -322,7 +324,7 @@ async def demo_login_post(
     return RedirectResponse(url=target, status_code=303)
 
 
-@router.get("/demo/schedule", response_class=HTMLResponse)
+@demo.get("/schedule", response_class=HTMLResponse)
 async def demo_schedule_get(request: Request, lang: str | None = None) -> HTMLResponse:
     loc = request_locale(request, query_lang=lang)
     tr = tr_for(loc)
@@ -348,7 +350,7 @@ async def demo_schedule_get(request: Request, lang: str | None = None) -> HTMLRe
     return apply_i18n_headers(resp, loc)
 
 
-@router.post("/demo/schedule", response_class=HTMLResponse)
+@demo.post("/schedule", response_class=HTMLResponse)
 async def demo_schedule_post(
     request: Request,
     lang: str | None = None,
@@ -396,7 +398,7 @@ async def demo_schedule_post(
     return apply_i18n_headers(resp, loc)
 
 
-@router.get("/demo/rules", response_class=HTMLResponse)
+@demo.get("/rules", response_class=HTMLResponse)
 async def demo_rules_get(request: Request, lang: str | None = None) -> HTMLResponse:
     loc = request_locale(request, query_lang=lang)
     tr = tr_for(loc)
@@ -422,7 +424,7 @@ async def demo_rules_get(request: Request, lang: str | None = None) -> HTMLRespo
     return apply_i18n_headers(resp, loc)
 
 
-@router.post("/demo/rules", response_class=HTMLResponse)
+@demo.post("/rules", response_class=HTMLResponse)
 async def demo_rules_post(
     request: Request,
     lang: str | None = None,
@@ -450,7 +452,7 @@ async def demo_rules_post(
     return apply_i18n_headers(resp, loc)
 
 
-@router.get("/demo/today", response_class=HTMLResponse)
+@demo.get("/today", response_class=HTMLResponse)
 async def demo_today_get(request: Request, day: str | None = None, lang: str | None = None) -> HTMLResponse:
     loc = request_locale(request, query_lang=lang)
     tr = tr_for(loc)
@@ -480,7 +482,7 @@ async def demo_today_get(request: Request, day: str | None = None, lang: str | N
     return apply_i18n_headers(resp, loc)
 
 
-@router.get("/demo/report-week", response_class=HTMLResponse)
+@demo.get("/report-week", response_class=HTMLResponse)
 async def demo_report_week_get(
     request: Request,
     week: str | None = None,
@@ -517,7 +519,7 @@ async def demo_report_week_get(
     return apply_i18n_headers(resp, loc)
 
 
-@router.post("/demo/requests/{request_id}", response_class=HTMLResponse)
+@demo.post("/requests/{request_id}", response_class=HTMLResponse)
 async def demo_request_decide(
     request: Request,
     request_id: str,
