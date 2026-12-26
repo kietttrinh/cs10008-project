@@ -153,6 +153,15 @@ class CurrentSessionAsConsole:
     def session_of_pid(self, pid: int) -> int | None:
         return self._real.session_of_pid(pid)
 
+    def active_console_sid(self) -> str | None:
+        """The real answer names the physical console's user, so use it only when that is us."""
+        if self._real.active_console_session() != self.active_console_session():
+            return None
+        return self._real.active_console_sid()
+
+    def user_session_count(self) -> int:
+        return self._real.user_session_count()
+
 
 class DevTrayStandIn:
     """Open the gate from a visible console and print operational codes for the tester."""

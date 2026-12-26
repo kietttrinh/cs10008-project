@@ -83,6 +83,28 @@ class PowerEvent:
     kind: Literal["suspend", "resume"]
 
 
+@dataclass(frozen=True, slots=True)
+class ActiveProfileChanged:
+    """Which child is at the console, published only when the answer changes (F4.1).
+
+    Three outcomes; a consumer must not merge the last two:
+
+    - `child_id` set, `resolved=True`: that child is at the PC; apply their rules and counters.
+    - `child_id=None`, `resolved=True`: a confirmed unmapped account (the parent). Do not count,
+      block, filter or ask for a tray.
+    - `child_id=None`, `resolved=False`: unknown (no console session, failed lookup, damaged
+      profile map). Pass through as well, but show a suspended state: a retry is running, and
+      this is not proof that the parent is there.
+
+    Locking the screen publishes nothing: the binding stays.
+
+    Owner: SV-Client · Task: T-084
+    """
+
+    child_id: str | None
+    resolved: bool
+
+
 # ---------------------------------------------------------------- tray (NT1 gate)
 
 

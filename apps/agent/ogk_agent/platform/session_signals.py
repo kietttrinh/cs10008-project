@@ -129,6 +129,23 @@ class SessionInfo(Protocol):
         """Session id a process runs in, or None when the process is gone."""
         ...
 
+    def active_console_sid(self) -> str | None:
+        """SID of the account at the console, or None when it could not be determined.
+
+        None is never "nobody is a child": no console session, a failed lookup and a session
+        in transition all answer None. The SID stays on this PC and is never logged.
+
+        Owner: SV-Client · Task: T-084
+        """
+        ...
+
+    def user_session_count(self) -> int:
+        """How many sessions have a logged-on user (0 when unknown), to notice a second one.
+
+        Owner: SV-Client · Task: T-084
+        """
+        ...
+
 
 class ActiveSessionFilter:
     """Lets a `SessionChanged` through only when it concerns the active console session.
