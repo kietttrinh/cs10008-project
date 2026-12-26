@@ -5,7 +5,13 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from ogk_agent.platform.session_signals import ActiveSessionFilter, SessionInfo
-from ogk_agent.service.bus_messages import PowerEvent, SessionChanged, TrayConnected, UserInput
+from ogk_agent.service.bus_messages import (
+    ActiveProfileChanged,
+    PowerEvent,
+    SessionChanged,
+    TrayConnected,
+    UserInput,
+)
 from ogk_agent.service.event_bus import EventBus
 from ogk_agent.service.gate import EnforcementGate
 
@@ -21,10 +27,13 @@ class ReportingGate:
         monotonic: Callable[[], float],
         *,
         session_info: SessionInfo | None = None,
+        identity_current: Callable[[], bool] | None = None,
     ) -> None:
         # Reuse the tray rules without changing the shared enforcement switch.
         self._tray = EnforcementGate(session_info)
         self._tray.attach(bus)
+        if identity_current is not None:  # T-084: not until we know whose session this is
+            self._tray.set_identity_check(identity_current)
         self._session_filter = ActiveSessionFilter(session_info) if session_info is not None else None
         self._monotonic = monotonic
         self._locked = False
@@ -33,6 +42,7 @@ class ReportingGate:
         bus.subscribe(UserInput, self._on_input)
         bus.subscribe(TrayConnected, self._clear_input)
         bus.subscribe(PowerEvent, self._clear_input)
+        bus.subscribe(ActiveProfileChanged, self._clear_input)  # T-084: the last child's input
 
     def open(self) -> bool:
         """An input sample only applies to the tray connection that supplied it."""
@@ -55,5 +65,5 @@ class ReportingGate:
         # A console attach alone does not prove the desktop is unlocked.
         self._input = None
 
-    async def _clear_input(self, _event: PowerEvent | TrayConnected) -> None:
+    async def _clear_input(self, _event: PowerEvent | TrayConnected | ActiveProfileChanged) -> None:
         self._input = None  # A replaced tray or a waking device needs a fresh sample.

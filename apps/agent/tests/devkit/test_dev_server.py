@@ -11,7 +11,7 @@ import tomllib
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import pytest
@@ -20,6 +20,7 @@ from devkit.make_dev_ca import generate_dev_ca
 from devkit.provision import DevFileSecretStore, provision_device
 from fastapi.testclient import TestClient
 from ogk_agent.modules.base import AgentContext
+from ogk_agent.modules.request_delivery import request_body
 from ogk_agent.modules.sync_client import HeartbeatStatus, SyncClient
 from ogk_agent.platform.fake.clock import FakeClock
 from ogk_agent.platform.fake.secrets import FakeSecretStore
@@ -27,6 +28,7 @@ from ogk_agent.service.event_bus import EventBus
 from ogk_agent.service.sync_api import SyncApi
 from ogk_agent.store.outbox import Outbox
 from ogk_agent.store.pinned_keys import load_pinned_keys
+from ogk_agent.store.request_store import StoredRequest
 from ogk_agent.store.tokens import TokenStore
 from ogk_core.crypto.signing import verify
 from ogk_core.domain.clock import TrustedTime
@@ -321,15 +323,114 @@ def test_f4_3_dev_policy_requires_strictly_increasing_version() -> None:
     assert lower.status_code == 409
 
 
-def test_f4_2_child_request_endpoint_returns_201() -> None:
-    _, client, _, _, access_token, _ = _make_server()
+def _stored_request(child_id: uuid.UUID, kind: Literal["more_time", "wrong_block"], **fields: Any) -> StoredRequest:
+    """A request as the agent keeps it; `request_body` turns it into the exact bytes the agent sends."""
+    return StoredRequest(
+        eid=str(uuid.uuid4()),
+        child_id=str(child_id),
+        kind=kind,
+        state="queued",
+        created_at=datetime.now(UTC),
+        **fields,
+    )
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"kind": "more_time", "minutes": 15, "reason": "homework"},
+        {"kind": "wrong_block", "subject": "games.example"},
+        {"kind": "wrong_block", "subject": "Game.exe"},
+    ],
+)
+def test_nt3_child_request_accepts_the_body_the_agent_really_sends(fields: dict[str, Any]) -> None:
+    state, client, _, child_id, access_token, _ = _make_server()
+    entry = _stored_request(child_id, **fields)
 
     resp = client.post(
         "/api/v1/requests",
-        json={"kind": "more_time", "subject": "games", "minutes": 15},
-        headers=_agent_headers(access_token),
+        content=request_body(entry),
+        headers={**_agent_headers(access_token), "Content-Type": "application/json"},
     )
+
     assert resp.status_code == 201
+    assert resp.json() == {"status": "pending"}
+    assert [r["eid"] for r in state.child_requests] == [entry.eid]
+
+
+def test_nt3_child_request_is_idempotent_by_eid() -> None:
+    state, client, _, child_id, access_token, _ = _make_server()
+    body = request_body(_stored_request(child_id, "more_time", minutes=10, reason="other"))
+    headers = {**_agent_headers(access_token), "Content-Type": "application/json"}
+
+    first = client.post("/api/v1/requests", content=body, headers=headers)
+    again = client.post("/api/v1/requests", content=body, headers=headers)
+
+    assert (first.status_code, again.status_code) == (201, 200)
+    assert again.json() == {"status": "pending"}
+    assert len(state.child_requests) == 1
+
+
+def test_nt3_child_request_with_a_known_eid_but_another_sender_or_payload_is_409() -> None:
+    state, client, _, child_id, access_token, _ = _make_server()
+    other_child = uuid.uuid4()
+    other_access, _ = state.register_device(uuid.uuid4(), other_child)
+    entry = _stored_request(child_id, "more_time", minutes=10, reason="other")
+    body = json.loads(request_body(entry))
+    assert client.post("/api/v1/requests", json=body, headers=_agent_headers(access_token)).status_code == 201
+
+    changed = client.post("/api/v1/requests", json={**body, "minutes": 30}, headers=_agent_headers(access_token))
+    stolen = client.post(
+        "/api/v1/requests", json={**body, "child_id": str(other_child)}, headers=_agent_headers(other_access)
+    )
+
+    for resp in (changed, stolen):
+        assert (resp.status_code, resp.json()["code"]) == (409, "eid_conflict")
+        assert resp.headers["content-type"] == "application/problem+json"
+    assert len(state.child_requests) == 1
+
+
+_DROP = "__drop__"  # in a mutation: remove this key from the body
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        {"minutes": 241},  # the server's own ceiling
+        {"extra": "x"},  # extra="forbid"
+        {"reason": None},  # an explicit null, never "left out"
+        {"subject": "games.example"},  # a more_time names nothing
+        {"kind": "wrong_block", "minutes": _DROP, "reason": _DROP, "subject": "https://x.example/p"},  # a URL
+        {"kind": "wrong_block", "minutes": _DROP, "reason": _DROP, "subject": "localhost"},  # no dot
+        {"kind": "wrong_block", "minutes": _DROP, "reason": _DROP},  # a report must name its subject
+        {"eid": "not-a-uuid"},
+    ],
+)
+def test_nt3_child_request_refuses_what_the_real_server_refuses(mutation: dict[str, Any]) -> None:
+    state, client, _, child_id, access_token, _ = _make_server()
+    body = json.loads(request_body(_stored_request(child_id, "more_time", minutes=15, reason="homework")))
+    body.update(mutation)
+    body = {key: value for key, value in body.items() if value != _DROP}
+
+    resp = client.post("/api/v1/requests", json=body, headers=_agent_headers(access_token))
+
+    assert resp.status_code == 422
+    assert state.child_requests == []
+
+
+def test_nt3_child_request_for_another_child_is_404() -> None:
+    state, client, _, _, access_token, _ = _make_server()
+    entry = _stored_request(uuid.uuid4(), "more_time", minutes=15, reason="homework")
+
+    resp = client.post(
+        "/api/v1/requests",
+        content=request_body(entry),
+        headers={**_agent_headers(access_token), "Content-Type": "application/json"},
+    )
+
+    assert resp.status_code == 404
+    assert resp.json()["code"] == "child_not_bound"
+    assert state.child_requests == []
 
 
 def test_f4_6_provision_writes_config_keys_and_registers_device(
@@ -535,3 +636,13 @@ async def test_t102_sync_with_dev_server_over_gzip(tmp_path: Path) -> None:
         assert encodings == ["gzip"]
     finally:
         outbox.close()
+
+
+def test_dev_command_can_target_one_bound_child() -> None:
+    state = DevServerState()
+    device, first, second = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    state.register_device(device, first)
+    state.devices[device].child_ids = [first, second]
+    assert state.issue_command(device, "lock", child_id=second).body["child_id"] == str(second)
+    with pytest.raises(LookupError):
+        state.issue_command(device, "lock", child_id=uuid.uuid4())

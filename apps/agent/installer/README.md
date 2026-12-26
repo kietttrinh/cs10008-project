@@ -31,11 +31,21 @@ The build runs these steps and stops at the first one that fails:
 ## What the wizard does
 
 1. **Consent** (the license page, Vietnamese then English). The accept option reads "I am the parent or legal guardian of this child and I agree". Declining changes nothing. A silent install (`/SILENT`, `/VERYSILENT`) is refused, because Inno skips this page in silent mode.
-2. **Child account**: the child's Windows account (required) and an optional provisioning folder (the output of `devkit/provision.py --for-installer`). The folder is a free-text box with a **Browse** button, not Inno's folder-picker page: that page refuses an empty value before the script can look at it, so the folder could not really be optional. Empty is accepted (an upgrade needs none); a non-empty value must be an existing folder. Trailing backslashes are all stripped before the path is quoted onto a command line.
-3. **Preflight, before any change**: the service folder is unpacked to a temporary folder and `ogk-service.exe setup preflight` runs from there (child account exists and is not an Administrator; no unsafe existing folders; no foreign loopback resolver; the provisioning folder is complete). Any refusal stops the wizard with the reason: **every non-zero result, a step that cannot be started, a capture that reports an error (`Output.Error`, even when the output says `RESULT ok`), and a missing or malformed `RESULT` line stop it with a non-empty message** (a generic text with the result code if the step printed nothing). An **upgrade** is any run where the service `OGKService` is registered, `C:\ProgramData\OGK\config.toml` exists, or the installed exe exists; then `setup stop` runs **from the staged exe** (the installed one may be missing or older) and stops the old service and tray.
-4. **Copy** into `C:\Program Files\OGK` (fixed folder; `/DIR` is refused so the tray path stays pinned).
-5. **Apply**: `setup apply` locks `C:\ProgramData\OGK`, provisions, registers the service (automatic start, recovery 5/5/30 s), saves and sets `HideFastUserSwitching`, starts the service and waits until it is healthy. On a **fresh install** a failure offers to roll back with the uninstaller. On an **upgrade** the uninstaller is never offered (it would delete the enrollment and backups); run the setup again. A failed apply makes `OGK-Setup.exe` exit with a **non-zero code** (20; 21 if the rollback uninstaller also failed, which is reported on screen too).
-6. **Finish**: the done text and how to uninstall.
+2. **Mode choice (installed PC only)**: when OGK is already installed (`OgkAlreadyInstalled`: service registered, `config.toml` exists, or installed exe exists), the wizard asks whether to **Update OGK** (default, skips the folder and pairing-code pages), **Pair this PC again** (shows the folder page and, for a connection folder, the pairing-code page; a developer can also choose a developer bundle here; an empty folder page is not accepted, because the old enrollment would be kept and the wizard would still say "done") or **Add a child to this PC** (account page and pairing-code page, no folder page). A fresh PC never sees this page.
+3. **Child account**: the child's Windows account (required, must be a Standard account).
+4. **Folder (optional on a fresh PC, required for "Pair this PC again", skipped on "Update OGK" and "Add a child")**: a free-text box with a **Browse** button (not Inno's folder-picker page, which rejects an empty value before `NextButtonClick` runs). Trailing backslashes are all stripped before the path is quoted onto a command line. The kind of folder is decided once, when the page is left, and that answer is used by the preflight and by the pairing or apply step: a `keys.json` that appears in the folder later cannot turn a pairing into a developer bundle. Two kinds of folder are accepted:
+   - **Connection folder** (`config.toml` with no `keys.json`): enters the pairing flow and shows the pairing-code page next.
+   - **Developer bundle** (`config.toml` and `keys.json`, output of `devkit/provision.py --for-installer`): keeps the existing `setup apply --bundle=...` path. With "Pair this PC again" the wizard adds `--reprovision`; without it `setup apply` keeps the installed enrollment and ignores the bundle.
+   - Empty is accepted on a fresh PC (no folder).
+5. **Pairing code (connection folder or added child)**: asks for the 8-character pairing code from the parent page and validates its syntax on the page (case-insensitive, surrounding spaces allowed, optional middle hyphen `XXXX-XXXX`, Crockford Base32 plus look-alikes `I`/`L`/`O`, rejecting `U` and anything else) before any file is copied.
+6. **Preflight, before any change**: the service folder is unpacked to a temporary folder and `ogk-service.exe setup preflight` runs from there (child account exists and is not an Administrator; no unsafe existing folders; no foreign loopback resolver; for a developer bundle, the bundle is complete; for a connection folder, `--connection=<folder>` runs the same check as `setup pair`, so a wrong folder is refused while the old service still runs and before a code is spent). Any refusal stops the wizard with the reason: **every non-zero result, a step that cannot be started, a capture that reports an error (`Output.Error`, even when the output says `RESULT ok`), and a missing or malformed `RESULT` line stop it with a non-empty message** (a generic text with the result code if the step printed nothing). On an **upgrade** (`OgkAlreadyInstalled`), `setup stop` runs **from the staged exe** (the installed one may be missing or older) and stops the old service and tray.
+7. **Copy** into `C:\Program Files\OGK` (fixed folder; `/DIR` is refused so the tray path stays pinned).
+8. **Pair or apply**:
+   - **Connection folder**: writes the account name and pairing code to two UTF-8 files in `{tmp}`, runs `ogk-service.exe setup pair --child=<file> --connection=<folder> --code-file=<file>` from the installed exe, and deletes both temporary files in a `finally` block (neither value is ever on a command line or in the setup log). On failure, a retry dialog shows the step's own bilingual text and lets the parent enter a new code and try again, or give up. It asks only for the results where trying again can help (`code_not_found`, `code_used`, `code_expired`, `code_malformed`, `too_many_tries`, `unreachable`, `server_error`, `outcome_unknown`); for every other one, such as `account_mapped`, `untrusted` or a service that does not start, the text is shown without asking. Whenever the step fails and the service is stopped, it gives the adapters their DNS settings back and locks `secrets` again, so the PC keeps its internet connection (exceptions: no Administrator rights, or a `ProgramData\OGK` folder that others can write to, whose saved settings are not trusted). When pairing again freed other children's accounts, the step succeeds with `children_released` and the wizard shows that message once. Giving up on a fresh install offers the rollback uninstaller; giving up on an upgrade shows the upgrade warning and never offers uninstall. Succeeding on a retry leaves `ApplyFailed` false and exits 0.
+   - **Add a child**: the files are updated as in an update and `setup apply` runs first, so the service that is asked is the new one and it is running. Then `ogk-service.exe setup add-child --child=<file> --code-file=<file>` runs in the same retry loop, with the same two temporary files. The step checks elevation, that the account is a Standard account that no child uses yet, that the PC is paired and that the service runs. It does **not** call the server and does not read the secrets: it writes one request file into `C:\ProgramData\OGK` (SYSTEM and Administrators only) and waits at most 45 s. The running service deletes the request, calls `POST /devices/{did}/profiles`, maps the account to the returned child and writes a result code; both files are removed. A PC set up with a developer bundle is refused (`pair_first`) until it is paired with a code. If the update worked and the child was not added, the wizard says exactly that and still exits with code 20.
+   - **Developer bundle or update**: runs `setup apply` as before (locks `C:\ProgramData\OGK`, provisions if needed, registers the service with automatic start and 5/5/30 s recovery, saves and sets `HideFastUserSwitching`, starts the service and waits until it is healthy). On a **fresh install** a failure offers to roll back with the uninstaller. On an **upgrade** the uninstaller is never offered (it would delete the enrollment and backups); run the setup again.
+   - A failed apply or gave-up pairing makes `OGK-Setup.exe` exit with a **non-zero code** (20; 21 if the rollback uninstaller also failed, which is reported on screen too).
+9. **Finish**: the done text and how to uninstall (or the failure notice if apply/pairing failed).
 
 The wizard **never runs `doh-apply`**. DoH hardening (firewall rules and browser policies) is a separate lab step in [`docs/guides/WINDOWS_DEMO.md`](../../../docs/guides/WINDOWS_DEMO.md); `setup remove` still undoes it, so a forgotten lab step is cleaned up at uninstall.
 
@@ -43,13 +53,44 @@ The wizard **never runs `doh-apply`**. DoH hardening (firewall rules and browser
 
 After the parent confirms, `setup remove --verify-host <name>` runs **before any file is deleted** (the name is the `VerifyHost` constant at the top of `ogk.iss`, default `example.com`; a lab whose resolver cannot resolve it must change it, or pass `/DVerifyHost=<name>` to ISCC): disable and stop the service, restore DNS by adapter GUID (disconnected adapters included), `doh-restore`, remove OGK firewall rules, restore policy values and `HideFastUserSwitching` only if unchanged, verify no adapter is on loopback, then delete the service and `ProgramData\OGK`. If it cannot start or exits non-zero, the uninstaller shows the message and stops; nothing is deleted and it can be run again. If the exe cannot run at all, use the **Manual recovery** section of `docs/guides/WINDOWS_DEMO.md`: stop and disable the service, restore from the saved state, verify, and delete `ProgramData\OGK` only after every check passes (keep the backups otherwise). The firewall rules it removes follow the same ownership rule as the product: an `OGK-hard-*` group, or an ungrouped rule named `OGK block ...`.
 
+## Connection folder (pairing with a code)
+
+A **connection folder** tells the wizard which OGK server to trust without containing any secret, refresh token, or device identity. It contains only `config.toml` and the server's CA certificate (no `keys.json` — that is how the wizard distinguishes it from a developer bundle).
+
+Example `config.toml` (only these three keys are allowed):
+
+```toml
+server_url = "https://192.168.56.1:8443"
+ca_file = "ca.pem"
+spki_pins = ["BASE64_SHA256_SPKI_PIN_FROM_PIN_TXT="]
+```
+
+How to make one from `apps/agent/devkit/make_dev_ca.py` output (`ca.pem` and `pin.txt`):
+
+```powershell
+# 1. Generate the dev CA and server certificate (writes ca.pem, server.pem, server.key, pin.txt)
+uv run python apps\agent\devkit\make_dev_ca.py --out dev-tls --host 192.168.56.1
+
+# 2. Create a connection folder with ca.pem and config.toml (using the single line from pin.txt)
+New-Item -ItemType Directory -Force -Path connection | Out-Null
+Copy-Item dev-tls\ca.pem connection\ca.pem
+$pin = (Get-Content dev-tls\pin.txt -Raw).Trim()
+@"
+server_url = "https://192.168.56.1:8443"
+ca_file = "ca.pem"
+spki_pins = ["$pin"]
+"@ | Set-Content -Encoding UTF8 connection\config.toml
+```
+
+Copy the `connection\` folder to the child's PC and select it on the wizard's folder page.
+
 ## Provisioning bundle handling
 
 `provision.py --for-installer` writes the refresh token as a plain `secrets\refresh_token` file on any OS, so a Windows dev machine can build the folder too. The bundle therefore holds a **plaintext token**: stage it in an administrator-only folder on the target (not a shared folder) and delete it right after a successful install; the demo guide has the commands and the row that checks it is gone (V15). The installed copy is sealed with DPAPI on the target.
 
 ## `ogk-service.exe setup` contract
 
-`setup texts --out <dir>` · `setup preflight --child <name> [--bundle <dir>]` · `setup stop` · `setup apply --child <name> [--bundle <dir>] [--reprovision]` · `setup remove [--verify-host <name>]`. Exit code 0 = done, 1 = refused or failed, 2 = usage. `setup remove` also takes `--verify-host <name>`. Standard output is UTF-8: the message lines (Vietnamese, then English), then a last line `RESULT <code>`.
+`setup texts --out <dir>` · `setup preflight --child <name> [--bundle <dir>] [--connection <dir>]` · `setup stop` · `setup apply --child <name> [--bundle <dir>] [--reprovision]` · `setup pair --child <account-file> --connection <dir> --code-file <code-file>` · `setup remove [--verify-host <name>]`. Exit code 0 = done, 1 = refused or failed, 2 = usage. `setup remove` also takes `--verify-host <name>`. Standard output is UTF-8: the message lines (Vietnamese, then English), then a last line `RESULT <code>`.
 
 ## Unit tests and what only the VM can prove
 

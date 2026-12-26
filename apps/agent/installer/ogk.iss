@@ -104,16 +104,25 @@ const
   STEP_NOT_RUN = -1;    // the exe could not be started, or its output could not be captured
   STEP_NO_RESULT = -2;  // it ran, but never printed a valid final "RESULT <code>" line
   // Exit codes of OGK-Setup.exe itself (see GetCustomSetupExitCode), so a script or the lab can tell what failed.
-  EXIT_APPLY_FAILED = 20;     // `setup apply` failed after the files were copied
+  EXIT_APPLY_FAILED = 20;     // `setup apply` or `setup pair` failed after the files were copied
   EXIT_ROLLBACK_FAILED = 21;  // ... and the rollback uninstall of a fresh install failed too
   SERVICE_NAME = 'OGKService';  // the Windows service; its registration marks an earlier install
+  // Allowed characters after uppercasing (Crockford Base32 plus look-alikes I, L, O; U is excluded),
+  // matching `ogk_core.protocol.messages.normalize_enroll_code`.
+  ENROLL_CODE_CHARS = '0123456789ABCDEFGHIJKLMNOPQRSTVWXYZ';  // pragma: allowlist secret (public alphabet)
 
 var
+  ModePage: TInputOptionWizardPage;  // installed PC only: Update OGK, Pair this PC again or Add a child
   ChildPage: TInputQueryWizardPage;  // asks for the child's Windows account name
-  BundlePage: TInputQueryWizardPage; // asks for the optional provisioning folder (free text, may stay empty)
-  IsUpgradeRun: Boolean;             // True when OGK was already installed when this run started
+  BundlePage: TInputQueryWizardPage; // asks for a connection folder or developer bundle (may stay empty)
+  CodePage: TInputQueryWizardPage;   // asks for the 8-character pairing code (connection folder only)
+  WasInstalled: Boolean;             // True when OGK was already installed when the wizard opened
+  IsUpgradeRun: Boolean;             // True when OGK was already installed when PrepareToInstall ran
   StageExe: String;                  // the staged ogk-service.exe used for the preflight
-  ApplyFailed: Boolean;              // True when `setup apply` failed, so the last page must not say "done"
+  ApplyFailed: Boolean;              // True when apply or pairing failed, so the last page must not say "done"
+  AddChildFailed: Boolean;           // True when OGK was updated and runs, but the child was not added
+  ConnectionChosen: Boolean;         // what the chosen folder was when its page was left (see IsConnectionFolder)
+  LastResultCode: String;            // the code of the last step's "RESULT <code>" line, '' when it had none
   RollbackFailed: Boolean;           // True when the rollback uninstaller of a fresh install did not finish
 
 // --- small helpers -----------------------------------------------------------------------------------------
@@ -141,6 +150,30 @@ begin
     end;
 end;
 
+// True when Raw has the exact syntax accepted by `normalize_enroll_code`: optional surrounding spaces,
+// any letter case, an optional hyphen after the 4th character, and 8 allowed Crockford characters.
+function IsValidEnrollCode(const Raw: String): Boolean;
+var
+  Code: String;
+  I: Integer;
+begin
+  Code := Uppercase(Trim(Raw));
+  if (Length(Code) = 9) and (Code[5] = '-') then
+    Delete(Code, 5, 1);
+  if Length(Code) <> 8 then
+  begin
+    Result := False;
+    Exit;
+  end;
+  for I := 1 to 8 do
+    if Pos(Code[I], ENROLL_CODE_CHARS) = 0 then
+    begin
+      Result := False;
+      Exit;
+    end;
+  Result := True;
+end;
+
 // The installed service exe (it exists only after a copy, or when OGK was installed before).
 function InstalledExe: String;
 begin
@@ -155,6 +188,24 @@ begin
   Result := FileExists(InstalledExe)
     or RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\' + SERVICE_NAME)
     or FileExists(ExpandConstant('{commonappdata}\OGK\config.toml'));
+end;
+
+// True on an already-installed PC when the parent keeps the default "Update OGK" choice (skips folder & code).
+function IsUpdateOnly: Boolean;
+begin
+  Result := WasInstalled and (ModePage.SelectedValueIndex = 0);
+end;
+
+// True when the parent chose "Pair this PC again" on an installed PC: the old enrollment must be replaced.
+function IsPairAgain: Boolean;
+begin
+  Result := WasInstalled and (ModePage.SelectedValueIndex = 1);
+end;
+
+// True when the parent adds another child to an installed PC: an account and a code, no folder.
+function IsAddChild: Boolean;
+begin
+  Result := WasInstalled and (ModePage.SelectedValueIndex = 2);
 end;
 
 // --- running one setup step --------------------------------------------------------------------------------
@@ -178,7 +229,10 @@ begin
     Line := Trim(Lines[Last]);
     Result := (Pos('RESULT ', Line) = 1) and (Trim(Copy(Line, 8, Length(Line))) <> '');
   end;
-  if not Result then
+  LastResultCode := '';
+  if Result then
+    LastResultCode := Trim(Copy(Line, 8, Length(Line)))
+  else
     Last := GetArrayLength(Lines);  // no RESULT line: show everything that was printed
   for I := 0 to Last - 1 do
   begin
@@ -237,22 +291,44 @@ begin
     Result := CustomMessage('UiStepFailedGeneric') + ' ' + IntToStr(Code);
 end;
 
-// The provisioning folder as the command line must carry it: no trailing slash (a slash before the closing quote
-// would escape the quote), except for a drive root such as E:\, which keeps "\." so it stays a real folder
-// ("E:" alone means the current folder of drive E).
+// The provisioning or connection folder as a command line must carry it: no trailing slash (a slash before
+// the closing quote would escape the quote), except for a drive root such as E:\, which keeps "\." so it stays
+// a real folder ("E:" alone means the current folder of drive E).  Empty during an update or an added child, even
+// if a folder was typed before the parent pressed Back and changed the choice.
 function BundleFolder: String;
 begin
+  if IsUpdateOnly or IsAddChild then
+  begin
+    Result := '';
+    Exit;
+  end;
   Result := TrimSlash(BundlePage.Values[0]);
   if (Length(Result) = 2) and (Result[2] = ':') then
     Result := Result + '\.';
 end;
 
-// The command-line part that names the child and (if given) the provisioning folder.  Both are validated on
-// their pages, so quoting them is enough.  The "=" form keeps a name that starts with "-" from being read as a flag.
+// Look at the disk: a connection folder has config.toml and no keys.json; a developer bundle has both.
+// Only the folder page calls this, once per choice.
+function HasConnectionFiles(const Folder: String): Boolean;
+begin
+  Result := FileExists(Folder + '\config.toml') and (not FileExists(Folder + '\keys.json'));
+end;
+
+// True when the chosen folder is a connection folder: pairing flow.  A developer bundle stays on `setup apply`.
+// It uses the answer saved by the folder page.  Looking again later would let a program of the child add keys.json
+// after the preflight and turn the pairing into a developer bundle that nobody checked.
+function IsConnectionFolder: Boolean;
+begin
+  Result := ConnectionChosen and (BundleFolder <> '');
+end;
+
+// The command-line part that names the child and (for a developer bundle) the provisioning folder, for both
+// `setup preflight` and `setup apply`.  A connection folder is not a bundle: preflight gets it as `--connection`.
+// The "=" form keeps names starting with "-" from being read as flags.
 function ChildArguments: String;
 begin
   Result := '--child="' + Trim(ChildPage.Values[0]) + '"';
-  if BundleFolder <> '' then
+  if (BundleFolder <> '') and (not IsConnectionFolder) then
     Result := Result + ' --bundle="' + BundleFolder + '"';
 end;
 
@@ -280,22 +356,32 @@ begin
     BundlePage.Values[0] := TrimSlash(Folder);
 end;
 
-// Build our two pages and name the consent radio buttons.  Nothing is changed on the PC here.
+// Build our wizard pages and name the consent radio buttons.  Nothing is changed on the PC here.
 procedure InitializeWizard;
 var
   BrowseButton: TNewButton;
 begin
+  WasInstalled := OgkAlreadyInstalled;
+
   // The license page is the consent page; its two radio buttons say what the parent agrees to.
   WizardForm.LicenseAcceptedRadio.Caption := CustomMessage('OgkConsentAccept');
   WizardForm.LicenseNotAcceptedRadio.Caption := CustomMessage('UiConsentDecline');
 
+  // Page 0 (installed PC only): Update OGK (default), Pair this PC again or Add a child.  Fresh PCs skip it.
+  ModePage := CreateInputOptionPage(wpLicense, CustomMessage('UiModeTitle'), CustomMessage('UiModeDescription'),
+    '', True, False);
+  ModePage.Add(CustomMessage('UiModeUpdate'));
+  ModePage.Add(CustomMessage('UiPairAgain'));
+  ModePage.Add(CustomMessage('UiAddChild'));
+  ModePage.SelectedValueIndex := 0;
+
   // Page 1: the child's Windows account (required).
-  ChildPage := CreateInputQueryPage(wpLicense, CustomMessage('UiChildTitle'), CustomMessage('UiChildDescription'), '');
+  ChildPage := CreateInputQueryPage(ModePage.ID, CustomMessage('UiChildTitle'), CustomMessage('UiChildDescription'), '');
   ChildPage.Add(CustomMessage('UiChildLabel'), False);
 
-  // Page 2: an optional folder made by the provisioning tool (config, keys, CA file, refresh token).  It is a plain
-  // text page, not Inno's folder-picker page: that one rejects an empty value before NextButtonClick runs, so the
-  // folder could not really be optional (an upgrade needs none).  NextButtonClick checks it instead.
+  // Page 2: an optional connection folder (config.toml without keys.json) or developer bundle (config.toml +
+  // keys.json).  It is a plain text page, not Inno's folder-picker page: that one rejects an empty value before
+  // NextButtonClick runs, so the folder could not really be optional.  NextButtonClick checks it instead.
   BundlePage := CreateInputQueryPage(ChildPage.ID, CustomMessage('UiBundleTitle'), CustomMessage('UiBundleDescription'),
     '');
   BundlePage.Add(CustomMessage('UiBundleLabel'), False);
@@ -307,6 +393,22 @@ begin
   BrowseButton.Width := WizardForm.NextButton.Width;
   BrowseButton.Height := WizardForm.NextButton.Height;
   BrowseButton.OnClick := @BrowseForBundle;
+
+  // Page 3 (connection folder or added child): the 8-character pairing code from the parent dashboard.
+  CodePage := CreateInputQueryPage(BundlePage.ID, CustomMessage('UiCodeTitle'), CustomMessage('UiCodeDescription'), '');
+  CodePage.Add(CustomMessage('UiCodeLabel'), False);
+end;
+
+// Skip pages that do not apply to the current PC or chosen mode.
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := False;
+  if PageID = ModePage.ID then
+    Result := not WasInstalled
+  else if PageID = BundlePage.ID then
+    Result := IsUpdateOnly or IsAddChild
+  else if PageID = CodePage.ID then
+    Result := IsUpdateOnly or (not IsAddChild and not IsConnectionFolder);
 end;
 
 // Check what the parent typed before letting the wizard move on.
@@ -333,10 +435,22 @@ begin
   else if CurPageID = BundlePage.ID then
   begin
     Bundle := BundleFolder;
-    // Empty is fine (no provisioning folder).  Otherwise it must be a real folder with no quote in its name.
-    if (Bundle <> '') and (ContainsAnyOf(Bundle, '"') or (Length(Bundle) < 4) or (not DirExists(Bundle))) then
+    // Empty is fine on a fresh PC (no folder), but pairing again without one would change nothing and still say
+    // "done".  Otherwise it must be a real folder with no quote in its name.
+    if ((Bundle = '') and IsPairAgain)
+      or ((Bundle <> '') and (ContainsAnyOf(Bundle, '"') or (Length(Bundle) < 4) or (not DirExists(Bundle)))) then
     begin
       MsgBox(CustomMessage('UiBundleMissing'), mbError, MB_OK);
+      Result := False;
+    end
+    else
+      ConnectionChosen := HasConnectionFiles(Bundle);
+  end
+  else if CurPageID = CodePage.ID then
+  begin
+    if not IsValidEnrollCode(CodePage.Values[0]) then
+    begin
+      MsgBox(CustomMessage('UiCodeMalformed'), mbError, MB_OK);
       Result := False;
     end;
   end;
@@ -365,7 +479,7 @@ end;
 // been changed yet.  Order: pinned folder check, unpack, preflight, and (upgrade only) stop the old service.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  StepText: String;
+  StepText, PreflightParams: String;
   Code: Integer;
 begin
   Result := '';
@@ -381,7 +495,11 @@ begin
     Result := CustomMessage('UiStageMissing');
     Exit;
   end;
-  Code := RunSetupStep(StageExe, 'setup preflight ' + ChildArguments, StepText);
+  PreflightParams := 'setup preflight ' + ChildArguments;
+  // A wrong connection folder is refused here, while the old service still runs and before a code is spent.
+  if IsConnectionFolder then
+    PreflightParams := PreflightParams + ' --connection="' + BundleFolder + '"';
+  Code := RunSetupStep(StageExe, PreflightParams, StepText);
   if Code <> 0 then
   begin
     Result := FailureMessage(Code, StepText);
@@ -399,20 +517,196 @@ end;
 
 // --- apply: runs after the files are copied ------------------------------------------------------------------
 
-// Run `setup apply` from the installed copy.  If it fails, show why.  A fresh install may be rolled back with the
-// uninstaller; an upgrade never is, because the uninstaller would delete the enrollment and the backups.  Either
-// way ApplyFailed makes the setup exit with a non-zero code (GetCustomSetupExitCode).
+// Run `setup pair`, or `setup add-child` for an added child, once.  Two temporary UTF-8 files in {tmp} carry the
+// account name and the code, so neither appears on a command line or in the setup log.  Both are deleted in
+// `finally`.
+function RunPairAttempt(const PairCode: String; var StepText: String): Integer;
+var
+  ChildFile, CodeFile, Params: String;
+begin
+  LastResultCode := '';  // an attempt that cannot even start must not be judged by the code of an earlier step
+  ChildFile := ExpandConstant('{tmp}\ogk-child.txt');
+  CodeFile := ExpandConstant('{tmp}\ogk-code.txt');
+  if IsAddChild then
+    Params := 'setup add-child --child="' + ChildFile + '" --code-file="' + CodeFile + '"'
+  else
+    Params := 'setup pair --child="' + ChildFile + '" --connection="' + BundleFolder + '" --code-file="' + CodeFile + '"';
+  try
+    if SaveStringToFile(ChildFile, Utf8Encode(Trim(ChildPage.Values[0])), False)
+      and SaveStringToFile(CodeFile, Utf8Encode(Trim(PairCode)), False) then
+      Result := RunSetupStep(ExpandConstant('{app}\ogk-service\ogk-service.exe'), Params, StepText)
+    else
+    begin
+      StepText := CustomMessage('UiStepNotRun');
+      Result := STEP_NOT_RUN;
+    end;
+  finally
+    DeleteFile(ChildFile);
+    DeleteFile(CodeFile);
+  end;
+end;
+
+// Show the pairing failure message and ask the parent for a new code (True = try again, False = give up).
+function PromptForRetryCode(const ErrorText: String; var NewCode: String): Boolean;
+var
+  Form: TSetupForm;
+  ErrorBox: TNewMemo;
+  PromptLabel: TNewStaticText;
+  CodeEdit: TNewEdit;
+  RetryButton, GiveUpButton: TNewButton;
+begin
+  Result := False;
+  // Inno Setup 6.6.0 changed this function: the size is now given here, unscaled, and is read-only afterwards.
+#if Ver >= EncodeVer(6, 6, 0)
+  Form := CreateCustomForm(460, 254, False, False);
+#else
+  Form := CreateCustomForm();
+  Form.ClientWidth := ScaleX(460);
+  Form.ClientHeight := ScaleY(254);
+#endif
+  try
+    Form.Caption := CustomMessage('UiCodeTitle');
+    Form.Position := poScreenCenter;
+
+    ErrorBox := TNewMemo.Create(Form);
+    ErrorBox.Parent := Form;
+    ErrorBox.Left := ScaleX(16);
+    ErrorBox.Top := ScaleY(12);
+    ErrorBox.Width := Form.ClientWidth - ScaleX(32);
+    ErrorBox.Height := ScaleY(112);
+    ErrorBox.ReadOnly := True;
+    ErrorBox.WordWrap := True;
+    ErrorBox.ScrollBars := ssVertical;
+    ErrorBox.Text := ErrorText;
+
+    PromptLabel := TNewStaticText.Create(Form);
+    PromptLabel.Parent := Form;
+    PromptLabel.Left := ScaleX(16);
+    PromptLabel.Top := ErrorBox.Top + ErrorBox.Height + ScaleY(10);
+    PromptLabel.Width := Form.ClientWidth - ScaleX(32);
+    PromptLabel.AutoSize := False;
+    PromptLabel.Height := ScaleY(38);
+    PromptLabel.WordWrap := True;
+    PromptLabel.Caption := CustomMessage('UiCodeLabel');
+
+    CodeEdit := TNewEdit.Create(Form);
+    CodeEdit.Parent := Form;
+    CodeEdit.Left := ScaleX(16);
+    CodeEdit.Top := PromptLabel.Top + PromptLabel.Height + ScaleY(6);
+    CodeEdit.Width := Form.ClientWidth - ScaleX(32);
+    CodeEdit.Text := '';
+
+    GiveUpButton := TNewButton.Create(Form);
+    GiveUpButton.Parent := Form;
+    GiveUpButton.Caption := CustomMessage('UiPairGiveUp');
+    GiveUpButton.Width := ScaleX(170);
+    GiveUpButton.Height := ScaleY(26);
+    GiveUpButton.Left := Form.ClientWidth - ScaleX(16) - GiveUpButton.Width;
+    GiveUpButton.Top := Form.ClientHeight - ScaleY(14) - GiveUpButton.Height;
+    GiveUpButton.Cancel := True;
+    GiveUpButton.ModalResult := mrCancel;
+
+    RetryButton := TNewButton.Create(Form);
+    RetryButton.Parent := Form;
+    RetryButton.Caption := CustomMessage('UiPairRetry');
+    RetryButton.Width := ScaleX(170);
+    RetryButton.Height := ScaleY(26);
+    RetryButton.Left := GiveUpButton.Left - ScaleX(8) - RetryButton.Width;
+    RetryButton.Top := GiveUpButton.Top;
+    RetryButton.Default := True;
+    RetryButton.ModalResult := mrOk;
+
+    Form.ActiveControl := CodeEdit;
+    if Form.ShowModal() = mrOk then
+    begin
+      NewCode := CodeEdit.Text;
+      Result := True;
+    end;
+  finally
+    Form.Free();
+  end;
+end;
+
+// True only for the results where trying again with a code can help.  For every other one (a bad folder, a wrong
+// certificate, a service that does not start, a step that did not run) the wizard shows the text and asks nothing.
+function NewCodeCanHelp(const ResultCode: String): Boolean;
+begin
+  Result := (ResultCode = 'code_not_found') or (ResultCode = 'code_used') or (ResultCode = 'code_expired')
+    or (ResultCode = 'code_malformed') or (ResultCode = 'too_many_tries') or (ResultCode = 'unreachable')
+    or (ResultCode = 'server_error') or (ResultCode = 'outcome_unknown');
+end;
+
+// Run `setup pair` or `setup add-child` in a retry loop: on failure, show the step's text and let the parent
+// enter a new code or give up.  Returns 0 when pairing succeeded (including after a retry), or the last failure code on give-up.
+function PairWithRetry(var StepText: String): Integer;
+var
+  CurrentCode, NextCode: String;
+begin
+  CurrentCode := CodePage.Values[0];
+  while True do
+  begin
+    Result := RunPairAttempt(CurrentCode, StepText);
+    if (Result = 0) or (not NewCodeCanHelp(LastResultCode)) then
+      Exit;
+    while True do
+    begin
+      if not PromptForRetryCode(FailureMessage(Result, StepText), NextCode) then
+        Exit;
+      if IsValidEnrollCode(NextCode) then
+      begin
+        CurrentCode := NextCode;
+        Break;
+      end;
+      MsgBox(CustomMessage('UiCodeMalformed'), mbError, MB_OK);
+    end;
+  end;
+end;
+
+// Run `setup pair` (connection folder), `setup apply` (developer bundle / update), or `setup apply` followed by
+// `setup add-child` (added child: the updated service must be running before it is asked) from the installed copy.
+// If it fails, show why.  A fresh install may be rolled back with the uninstaller; an upgrade never is, because
+// the uninstaller would delete the enrollment and the backups.  Either way ApplyFailed makes the setup exit with
+// a non-zero code (GetCustomSetupExitCode).
 procedure ApplyInstall;
 var
-  StepText: String;
+  StepText, ApplyParams: String;
   Code, UninstallCode: Integer;
   Uninstaller: String;
   Launched: Boolean;
 begin
-  Code := RunSetupStep(ExpandConstant('{app}\ogk-service\ogk-service.exe'), 'setup apply ' + ChildArguments, StepText);
+  if IsAddChild then
+  begin
+    Code := RunSetupStep(ExpandConstant('{app}\ogk-service\ogk-service.exe'), 'setup apply ' + ChildArguments, StepText);
+    if Code = 0 then
+    begin
+      Code := PairWithRetry(StepText);
+      AddChildFailed := (Code <> 0) and (LastResultCode <> 'service_not_running');
+    end;
+  end
+  else if IsConnectionFolder then
+    Code := PairWithRetry(StepText)
+  else
+  begin
+    ApplyParams := 'setup apply ' + ChildArguments;
+    // Without this flag `setup apply` keeps the installed enrollment and ignores the chosen bundle.
+    if IsPairAgain then
+      ApplyParams := ApplyParams + ' --reprovision';
+    Code := RunSetupStep(ExpandConstant('{app}\ogk-service\ogk-service.exe'), ApplyParams, StepText);
+  end;
   if Code = 0 then
+  begin
+    // Pairing again freed the other children's accounts: the parent must hear it now, the only time.
+    if LastResultCode = 'children_released' then
+      MsgBox(StepText, mbInformation, MB_OK);
     Exit;
+  end;
   ApplyFailed := True;  // whatever happens next, the finish page must not claim success
+  if AddChildFailed then
+  begin
+    // The update itself worked, so neither "the upgrade failed" nor a DNS repair applies.
+    MsgBox(FailureMessage(Code, StepText) + #13#10#13#10 + CustomMessage('UiAddChildFailed'), mbError, MB_OK);
+    Exit;
+  end;
   if IsUpgradeRun then
   begin
     MsgBox(FailureMessage(Code, StepText) + #13#10#13#10 + CustomMessage('UiApplyFailedUpgrade'), mbError, MB_OK);
@@ -457,7 +751,9 @@ procedure CurPageChanged(CurPageID: Integer);
 begin
   if CurPageID = wpFinished then
   begin
-    if ApplyFailed then
+    if AddChildFailed then
+      WizardForm.FinishedLabel.Caption := CustomMessage('UiAddChildFailed')
+    else if ApplyFailed then
       WizardForm.FinishedLabel.Caption := CustomMessage('UiFinishFailed')
     else
       WizardForm.FinishedLabel.Caption := CustomMessage('OgkDoneText');

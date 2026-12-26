@@ -5,14 +5,14 @@ accepts the tray's connection, turns its reports into bus events and turns the s
 decisions into messages. It decides nothing about rules: the tray can only report and ask,
 and no message from it can unlock, add time or change a rule.
 
-Owner: SV-Client · Task: T-015, T-090
+Owner: SV-Client · Task: T-015, T-090, T-084, T-098
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, replace
 from typing import Any
 
 import structlog
@@ -20,14 +20,18 @@ from ogk_core.protocol import ipc
 
 from ogk_agent.ipc import tray_messages
 from ogk_agent.ipc.pipe_server import PipeConnection, PipeNameTaken, PipeServer
+from ogk_agent.ipc.tray_changes import ChangesSource, ConsoleChangesSource, LogPicker
 from ogk_agent.ipc.tray_conversation import TrayConversation
 from ogk_agent.ipc.tray_link import TrayLink
 from ogk_agent.ipc.tray_presence import HelloAdmission, HelloCommit, TrayPresence
 from ogk_agent.ipc.tray_status import StatusFeed, StatusProvider, TodayFeed, TodayProvider
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
+from ogk_agent.modules.profile_scope import ProfileScope
 from ogk_agent.platform.session_signals import SessionInfo
 from ogk_agent.service.bus_messages import (
+    ActiveProfileChanged,
     AppBlocked,
+    ChildRequested,
     DomainBlocked,
     GraceStarted,
     LockRequested,
@@ -39,11 +43,16 @@ from ogk_agent.service.bus_messages import (
     UnlockGranted,
 )
 from ogk_agent.service.event_bus import EventBus
+from ogk_agent.store.rule_changes import RuleChangeStore
 
 log = structlog.get_logger()
 
 _QUEUE_SIZE = 256
 _NOTICES = (QuotaWarning, GraceStarted, LockRequested, AppBlocked, DomainBlocked)
+
+# The rule-change log (one file, or a way to pick the log of the child at the PC) and "is a policy
+# active?" (a missing log is only "empty" while none is).
+ChangesInputs = tuple[RuleChangeStore | LogPicker, Callable[[], bool]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,15 +95,21 @@ class TrayBridge(Module):
         sessions: SessionInfo,
         status: StatusProvider,
         today: TodayProvider,
+        changes: ChangesInputs | None = None,
         send_lock_now: bool,
         timings: BridgeTimings = BridgeTimings(),
         queue_size: int = _QUEUE_SIZE,
         admit_hello: HelloAdmission | None = None,
         commit_hello: HelloCommit | None = None,
+        child_at_console: Callable[[], str | None] | None = None,
     ) -> None:
         super().__init__(bus, ctx)
         self._server = server
         self._presence = TrayPresence(bus, sessions, admit_hello=admit_hello, commit_hello=commit_hello)
+        # The bridge owns the presence, so it builds the source. Without `changes` a changes query gets no reply.
+        self._changes: ChangesSource | None = None
+        if changes is not None:
+            self._changes = ConsoleChangesSource(changes[0], self._presence, changes[1])
         self._feed = StatusFeed(ctx.clock, status, self.send, interval_sec=timings.status_sec)
         self._today = TodayFeed(ctx.clock, today, self.send, interval_sec=timings.status_sec)
         self._send_lock_now = send_lock_now  # False in overlay mode: the coordinator shows the lock
@@ -103,6 +118,8 @@ class TrayBridge(Module):
         self._running = False
         self._failure: str | None = None
         self._rule_owner = ""  # who set the rules, for the grace message (NT4)
+        self._scope = ProfileScope()
+        self._child_at_console = child_at_console  # None: a PC without profiles, nothing to attribute
         self._loops: tuple[asyncio.Task[None], ...] = ()
         self._conversations: set[asyncio.Task[None]] = set()
         self._subscribe()
@@ -111,6 +128,7 @@ class TrayBridge(Module):
         # Once, here: the supervisor restarts this same object.
         for event_type in _NOTICES:
             self.bus.subscribe(event_type, self._on_notice)
+        self.bus.subscribe(ActiveProfileChanged, self._on_profile)
         self.bus.subscribe(PolicyActivated, self._on_policy)
         self.bus.subscribe(UnlockGranted, self._on_unlock)
         self.bus.subscribe(RequestAnswered, self._on_request_answered)
@@ -195,19 +213,38 @@ class TrayBridge(Module):
             answer_today=self._today.answer,
             query_min_interval_sec=self._timings.query_sec,
             clock=self.ctx.clock,
+            attribute=self._attribute,
+            answer_changes=self._changes,
         )
         task = asyncio.create_task(conversation.run(), name="ogk-pipe-client")
         self._conversations.add(task)
         task.add_done_callback(self._conversations.discard)
+
+    def _attribute(self, event: object) -> object | None:
+        """Stamp a request with the child of its session, or with none (T-084).
+
+        The conversation only dispatches reports of the console session, so the child at
+        the console is the child of the sender. A parent's (or an unknown account's)
+        request carries no child, so the request service answers it with a refusal.
+        """
+        if not isinstance(event, ChildRequested) or self._child_at_console is None:
+            return event
+        return replace(event, child_id=self._child_at_console())
 
     def _on_adopted(self) -> None:
         self._feed.push(force=True)
         self._today.push(force=True)
 
     async def _on_notice(self, event: Any) -> None:
+        if isinstance(event, AppBlocked | DomainBlocked) and self._is_another_childs(event.child_id):
+            return  # queued before a switch: the child now at the PC must not see it
         message = self._notice(event)
         if message is not None:
             self.send(message)
+
+    def _is_another_childs(self, child_id: str | None) -> bool:
+        current = self._child_at_console
+        return child_id is not None and current is not None and child_id != current()
 
     def _notice(self, event: object) -> ipc.ServiceToTray | None:
         match event:
@@ -239,7 +276,14 @@ class TrayBridge(Module):
         if self.send(tray_messages.request_update(event)):
             await self.bus.publish(RequestOffered(event.request_id, session))
 
+    async def _on_profile(self, event: ActiveProfileChanged) -> None:
+        if self._scope.switch(event):
+            self._rule_owner = ""  # the previous child's parent name must not explain anything
+
     async def _on_policy(self, event: PolicyActivated) -> None:
+        if not self._scope.accepts(event.policy.child_id):
+            return
+        self._scope.learn(event.policy.child_id)
         # Remembered even before start(): the cached policy is announced while modules start.
         self._rule_owner = event.policy.set_by_display
         self._feed.push(force=True)

@@ -1,6 +1,6 @@
-"""Keep two administrators (or an installer and an administrator) from changing the rules at once.
+"""Keep two administrators from changing the same installation state at once.
 
-The lock is an exclusive operating-system lock on `doh.lock` in the service data directory, which
+The lock is an exclusive operating-system lock on a file in the service data directory, which
 is already restricted to SYSTEM and Administrators. The operating system drops the lock when the
 process ends, so a crash cannot leave it stuck. The file is never deleted: two processes must
 always lock the same file.
@@ -48,13 +48,14 @@ def _unlock(descriptor: int) -> None:
 
 
 class FileWriterLock:
-    """Hold an exclusive lock on `doh.lock` for the length of one `with` block.
+    """Hold an exclusive lock on one setup or firewall operation for a `with` block.
 
     Owner: SV-Client · Task: T-083
     """
 
-    def __init__(self, data_dir: Path | None = None) -> None:
+    def __init__(self, data_dir: Path | None = None, *, filename: str = _LOCK_FILE) -> None:
         self._data_dir = data_dir  # no file work here: the folder is resolved when the lock is taken
+        self._filename = filename
 
     @contextmanager
     def acquire(self) -> Iterator[None]:
@@ -64,7 +65,7 @@ class FileWriterLock:
         """
         folder = self._data_dir if self._data_dir is not None else service_data_dir()
         folder.mkdir(parents=True, exist_ok=True)
-        descriptor = os.open(folder / _LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o600)
+        descriptor = os.open(folder / self._filename, os.O_RDWR | os.O_CREAT, 0o600)
         try:
             try:
                 _try_lock(descriptor)

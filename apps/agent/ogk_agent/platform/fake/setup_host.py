@@ -35,6 +35,8 @@ class FakeSetupHost:
         *,
         elevated: bool = True,
         accounts: dict[str, ChildAccountStatus] | None = None,
+        account_sids: dict[str, str] | None = None,
+        machine_guid: str = "fake-machine",
         service: ServiceInfo | None = None,
         path_security: dict[Path, PathSecurity] | None = None,
         hide_fast_user_switching: RegistryValue | None = None,
@@ -45,6 +47,8 @@ class FakeSetupHost:
     ) -> None:
         self.elevated = elevated
         self.accounts: dict[str, ChildAccountStatus] = dict(accounts or {})
+        self._account_sids = dict(account_sids or {})
+        self._machine_guid = machine_guid
         self.service = service or ServiceInfo(exists=False)
         self.path_security: dict[Path, PathSecurity] = dict(path_security or {})
         self.hide_fast_user_switching = hide_fast_user_switching or RegistryValue(exists=False)
@@ -72,9 +76,24 @@ class FakeSetupHost:
         return self.elevated
 
     def child_account_status(self, account_name: str) -> ChildAccountStatus:
-        self.calls.append(("child_account_status", account_name))
+        self.calls.append(("child_account_status",))
         self._check_fail("child_account_status")
         return self.accounts.get(account_name, "not_found")
+
+    def machine_guid(self) -> str:
+        """Return a stable identifier across fake setup runs."""
+        self.calls.append(("machine_guid",))
+        self._check_fail("machine_guid")
+        return self._machine_guid
+
+    def account_sid(self, name: str) -> str:
+        """Model local SID lookup without putting the name or SID in the call record."""
+        self.calls.append(("account_sid",))
+        self._check_fail("account_sid")
+        try:
+            return self._account_sids[name]
+        except KeyError:
+            raise SetupHostError("account_lookup_failed") from None
 
     def inspect_path(self, path: Path) -> PathSecurity:
         self.calls.append(("inspect_path", path))
