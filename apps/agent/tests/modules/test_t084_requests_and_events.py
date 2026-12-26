@@ -118,10 +118,15 @@ async def test_requests_start_drops_only_unbound_children(tmp_path: Path) -> Non
         await svc.stop()
 
 
-async def test_a_removed_child_hears_a_decision_that_never_reached_his_tray(tmp_path: Path) -> None:
-    """The server may refuse a request while the child is being removed: his tray must not wait for ever."""
+@pytest.mark.parametrize("decision, minutes, code", [("rejected", None, "by_parent"), ("approved", 15, "")])
+async def test_a_cleared_request_still_tells_the_decision_the_tray_never_heard(
+    tmp_path: Path, decision: str, minutes: int | None, code: str
+) -> None:
+    """A parent may decide while the child is being removed: the tray hears that answer, not "expired"."""
     store = RequestStore(tmp_path / "requests.json")
-    unheard = _stored(CHILD_A, state="decided", decision="rejected")
+    unheard = _stored(CHILD_A, state="decided", decision=decision).model_copy(
+        update={"decision_minutes": minutes, "reason_code": code}
+    )
     heard = _stored(CHILD_A, state="decided", decision="rejected").model_copy(update={"offered_at": TIME})
     store.save([unheard, heard])
     clock = FakeClock(TIME)
@@ -140,7 +145,8 @@ async def test_a_removed_child_hears_a_decision_that_never_reached_his_tray(tmp_
         api=FakeRequestApi(),
     )
     await svc.clear(CHILD_A, 1)
-    assert [(a.request_id, a.status, a.session_id) for a in answers] == [(unheard.eid, "rejected", 1)]
+    said = [(a.request_id, a.status, a.minutes, a.reason_code, a.session_id) for a in answers]
+    assert said == [(unheard.eid, decision, minutes, code, 1)]
     assert store.load() == []
 
 
