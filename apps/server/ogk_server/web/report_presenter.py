@@ -3,7 +3,7 @@
 Formats ``ChildTodayVM`` and ``WeekVM`` into template-ready display values and JSON chart payloads
 so Jinja templates remain logic-light and safe against zero quotas or malformed timestamps.
 
-Owner: SV-UI · Task: T-043
+Owner: SV-UI · Task: T-043, T-104
 """
 
 from __future__ import annotations
@@ -51,6 +51,12 @@ class RequestRowView:
 
 @dataclass(frozen=True)
 class TodayDisplay:
+    title: str
+    used_label: str
+    blocked_label: str
+    apps_label: str
+    domains_label: str
+    is_today: bool
     used_min: int
     quota_min: int
     quota_pct: int
@@ -203,6 +209,7 @@ def build_day_strip(
     tr: Translator,
     *,
     query_lang: str | None = None,
+    base_url: str = "/web/demo/today",
 ) -> list[DateStripItem]:
     """Build 90 scrollable daily items in chronological order (oldest left → newest right)."""
     suffix = f"&lang={query_lang}" if query_lang else ""
@@ -216,7 +223,7 @@ def build_day_strip(
                 top_label=tr.t(f"dash.day.{d.weekday()}"),
                 sub_label=f"{d.day:02d}/{d.month:02d}",
                 selected=(d == selected),
-                url=f"/web/demo/today?day={iso}{suffix}",
+                url=f"{base_url}?day={iso}{suffix}",
             )
         )
     return items
@@ -228,6 +235,7 @@ def build_week_strip(
     tr: Translator,
     *,
     query_lang: str | None = None,
+    base_url: str = "/web/demo/report-week",
 ) -> list[DateStripItem]:
     """Build scrollable Sunday–Saturday week items in chronological order (oldest left → newest right)."""
     min_day = max_day - timedelta(days=RETENTION_DAYS - 1)
@@ -243,13 +251,32 @@ def build_week_strip(
                 top_label=f"{sun_lbl} {cur_sun.day:02d}/{cur_sun.month:02d}",
                 sub_label=f"{sat_lbl} {cur_sat.day:02d}/{cur_sat.month:02d}",
                 selected=(cur_sun == selected_start),
-                url=f"/web/demo/report-week?week={iso}{suffix}",
+                url=f"{base_url}?week={iso}{suffix}",
             )
         )
         cur_sun -= timedelta(days=7)
         cur_sat -= timedelta(days=7)
     items.reverse()
     return items
+
+
+def _day_labels(vm: ChildTodayVM, tr: Translator) -> dict[str, str]:
+    """Title and headings: "today" wording for today, the date and neutral headings for a past day (T-104)."""
+    if vm.is_today:
+        return {
+            "title": tr.t("dash.reports.today_title", name=vm.name),
+            "used_label": tr.t("dash.reports.used_today"),
+            "blocked_label": tr.t("dash.reports.blocked_today"),
+            "apps_label": tr.t("dash.reports.top_apps"),
+            "domains_label": tr.t("dash.reports.top_domains"),
+        }
+    return {
+        "title": tr.t("dash.reports.day_title", date=_format_day_label(vm.day, tr), name=vm.name),
+        "used_label": tr.t("dash.reports.used_day"),
+        "blocked_label": tr.t("dash.reports.blocked_day"),
+        "apps_label": tr.t("dash.reports.top_apps_day"),
+        "domains_label": tr.t("dash.reports.top_domains_day"),
+    }
 
 
 def present_today(vm: ChildTodayVM, tr: Translator) -> TodayDisplay:
@@ -263,11 +290,14 @@ def present_today(vm: ChildTodayVM, tr: Translator) -> TodayDisplay:
         if vm.quota_sec > 0
         else tr.t("dash.reports.no_quota")
     )
+    minutes_text = tr.t("dash.reports.minutes_short", value=used_str)
     return TodayDisplay(
+        **_day_labels(vm, tr),
+        is_today=vm.is_today,
         used_min=used_min,
         quota_min=quota_min,
         quota_pct=pct,
-        used_text=tr.t("dash.reports.minutes_short", value=used_str),
+        used_text=minutes_text if vm.has_app_data else tr.t("dash.reports.no_data"),
         quota_text=quota_text,
         blocked_text=tr.number(vm.blocked_count),
         top_apps=_usage_rows(vm.top_apps, tr),
@@ -282,7 +312,9 @@ def present_week(vm: WeekVM, tr: Translator) -> WeekDisplay:
     day_labels = [_format_day_label(day, tr) for day in vm.days]
     day_mins = [_sec_to_min(sec) for sec in vm.seconds_per_day]
     total_min = sum(day_mins)
-    avg_min = round(total_min / len(day_mins)) if day_mins else 0
+    begun = sum(1 for day in vm.days if not vm.max_day or day <= vm.max_day)  # ISO dates sort as text
+    avg_min = round(total_min / begun) if begun else 0
+    no_data = None if vm.has_app_data else tr.t("dash.reports.no_data")
 
     cat_labels: list[str] = []
     cat_mins: list[int] = []
@@ -311,8 +343,8 @@ def present_week(vm: WeekVM, tr: Translator) -> WeekDisplay:
         "unit": tr.t("dash.reports.minutes_short", value="{v}"),
     }
     return WeekDisplay(
-        total_text=tr.t("dash.reports.minutes_short", value=tr.number(total_min)),
-        avg_text=tr.t("dash.reports.minutes_short", value=tr.number(avg_min)),
+        total_text=no_data or tr.t("dash.reports.minutes_short", value=tr.number(total_min)),
+        avg_text=no_data or tr.t("dash.reports.minutes_short", value=tr.number(avg_min)),
         days_chart_json=json.dumps(days_payload, ensure_ascii=False),
         categories_chart_json=json.dumps(cats_payload, ensure_ascii=False),
         day_rows=day_rows,
