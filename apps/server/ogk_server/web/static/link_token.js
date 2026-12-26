@@ -62,6 +62,14 @@
       return;
     }
 
+    document.addEventListener("ogk:lang-changed", (ev) => {
+      ev.preventDefault();
+      const next = new URL(window.location.href);
+      next.searchParams.delete("lang");
+      window.history.replaceState(null, "", `${next.pathname}${next.search}#t=${encodeURIComponent(token)}`);
+      window.location.reload(); // the new page reads the token and clears the fragment again
+    });
+
     form.addEventListener("submit", async (ev) => {
       ev.preventDefault();
       if (errBox) errBox.hidden = true;

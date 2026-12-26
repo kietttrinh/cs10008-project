@@ -109,10 +109,16 @@ def test_f5_link_token_js_clears_hash_and_never_stores_in_dom(monkeypatch: pytes
     client = _client(monkeypatch, reg_open=True, mail_on=True)
     link_js = client.get("/web/static/link_token.js")
     req_js = client.get("/web/static/auth_request.js")
+    lang_js = client.get("/web/static/lang_switch.js")
     assert link_js.status_code == 200
     assert req_js.status_code == 200
+    assert lang_js.status_code == 200
 
     assert "history.replaceState" in link_js.text
+    assert "ogk:lang-changed" in lang_js.text
+    assert "ogk:lang-changed" in link_js.text
+    assert "encodeURIComponent(token)" in link_js.text
+    assert "window.location.reload()" in link_js.text
     assert "X-CSRF-Token" in link_js.text
     assert "X-CSRF-Token" in req_js.text
     assert "localStorage" not in link_js.text
