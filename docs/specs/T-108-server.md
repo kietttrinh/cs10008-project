@@ -53,7 +53,7 @@ written as one query per target, like `page_for_child`, so each reads one index 
 - **Change to collected data?** No. Existing rows are read, nothing is written.
 
 ### 3.1 Documents
-VI + EN with `--fix-hash`: `02` §6 (route row; the `/audit` row's "child-view: planned"), `03` §10 (short budget), `04` §5.5 (device + child scope). `tasks/BACKLOG.md` row T-108: the answer is `ChildNoticesPage`, not `AuditPageVM`. `PRIVACY.md` is left to #147 (D2).
+VI + EN with `--fix-hash`: `02` §6 (route row; the `/audit` row's "child-view: planned"), `03` §10 (short budget), `04` §5.5 (device + child scope). `tasks/BACKLOG.md` row T-108: the answer is `ChildNoticesPage`, not `AuditPageVM`. `PRIVACY.md` §4: one paragraph on the route (D2, revised).
 
 ## 3b. UI strings (VI/EN)
 None. The server sends codes; the four tray strings are proposed in the Client spec §3b.
@@ -110,3 +110,4 @@ Residual: on a shared PC, both siblings see that PC's clock and quota notices. T
 - 2026-12-26: spec drafted from `main` `42759ae4` and the Client contract.
 - 2026-12-26: approved. Steps 1–5 done, test first. The model tests are the file of #147, byte for byte, so the two PRs merge without a conflict.
 - 2026-12-26: checklist of 04 §6 walked by hand on the diff, no finding; the `sec-review` and `net-review` agents have not run yet (before the PR). Open for the PR: CI runs `check_privacy.py --base`, which wants `PRIVACY.md` in any PR that changes `messages.py`, so D2 cannot stay as it is unless #147 merges first.
+- 2026-12-26: **D2 revised by the owner:** this PR edits `PRIVACY.md` §4 too (the route exists, no screen yet), because of that guard. #147 still updates it when the child can see the notices, so `CONSENT_VERSION` changes twice.
