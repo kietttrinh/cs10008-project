@@ -750,6 +750,39 @@ async def test_nt3_decision_before_the_store_is_loaded_is_rejected(
             assert await deliver(rig, command) == ("rejected", "execution_failed")
 
 
+async def test_nt3_minutes_before_the_store_is_loaded_add_nothing(
+    request_rig: RequestRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refused before the ledger moves: otherwise a grant sent again would give the time twice."""
+    rig, _store, entry, _answers = request_rig
+
+    def busy(_store: RequestStore) -> list[StoredRequest]:
+        raise PermissionError("in use")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(RequestStore, "load", busy)
+        async with enforcing(rig):
+            before = meter_of(rig).snapshot()["remaining_sec"]
+            grant = signed_request_command(rig, entry.eid, minutes=12)
+            assert await deliver(rig, grant) == ("rejected", "execution_failed")
+            assert meter_of(rig).snapshot()["remaining_sec"] == before
+
+
+@pytest.mark.parametrize("code", ["by_parent", "not_applied", "unsent", "expired"])
+async def test_nt3_minutes_for_a_closed_request_add_nothing(request_rig: RequestRig, code: str) -> None:
+    """The child was already told "no": minutes would come without an answer, and again with every repeat."""
+    rig, store, entry, _answers = request_rig
+    changes = {"state": "decided", "decision": "rejected", "reason_code": code, "decided_at": datetime.now(UTC)}
+    store.save([entry.model_copy(update=changes)])
+    async with enforcing(rig):
+        before = meter_of(rig).snapshot()["remaining_sec"]
+        for _ in range(2):
+            grant = signed_request_command(rig, entry.eid, minutes=12)
+            assert await deliver(rig, grant) == ("rejected", "not_applied")
+        assert meter_of(rig).snapshot()["remaining_sec"] == before
+        assert store.load()[0].reason_code == code
+
+
 async def test_nt2_purge_removes_the_childs_requests(request_rig: RequestRig, production: Path) -> None:
     rig, store, entry, answers = request_rig
     damaged = production / "requests.json.corrupt-1"

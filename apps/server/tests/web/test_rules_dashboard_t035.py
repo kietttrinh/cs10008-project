@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import re
 
+import pytest
 from fastapi.testclient import TestClient
-from ogk_server.main import app
+from ogk_server.main import create_app
+
+with pytest.MonkeyPatch.context() as _env:
+    _env.setenv("OGK_ENV", "dev")  # the demo routes exist only in dev (T-104)
+    app = create_app()
 
 
 def _extract_csrf(html: str) -> str:

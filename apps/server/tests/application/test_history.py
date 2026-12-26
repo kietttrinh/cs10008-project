@@ -91,7 +91,7 @@ async def _second_pc(db: Database, seed: Seed, family: Family) -> uuid.UUID:
         assert device is not None
         device.parent_id = family.parent_id
         await session.execute(DeviceProfile.__table__.delete().where(DeviceProfile.device_id == other.device_id))
-        session.add(DeviceProfile(device_id=other.device_id, child_id=family.child_id))
+        session.add(DeviceProfile(device_id=other.device_id, child_id=family.child_id, pc_number=2))
     return other.device_id
 
 
