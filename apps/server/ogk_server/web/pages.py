@@ -1,0 +1,235 @@
+"""The real dashboard pages: HTML behind the parent's session (spec T-104 §3.1).
+
+Every route here is a ``GET`` that writes nothing; the page's scripts call ``/api/v1`` for every
+change, so validation, CSRF and audit stay in one place. ``current_session`` gives the actor, the
+page language and the CSRF token of ``<meta name="csrf-token">``. A child that is not the parent's
+is the same 404 page as an unknown or malformed id (04 §5.5). Nothing is cacheable: a page holds a
+child's activity and the session's CSRF token.
+
+Owner: SV-Server · Task: T-104 · Templates: SV-UI
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Callable, Coroutine
+from datetime import date
+from typing import Any
+from urllib.parse import urlencode
+
+from fastapi import APIRouter, Depends, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import HTMLResponse, RedirectResponse
+
+from ogk_server.api.limits import limited_before_the_body, parent_ip_rate_limit
+from ogk_server.api.problems import RateLimited
+from ogk_server.application.login import NotAuthenticated, SessionContext
+from ogk_server.application.ports import Actor, NotFound, UnitOfWork
+from ogk_server.auth.deps import current_parent, current_session
+from ogk_server.infra.uow import get_read_uow
+from ogk_server.web.children import ListChildren
+from ogk_server.web.i18n import apply_i18n_headers, current_next_url, request_locale, tr_for
+from ogk_server.web.nav import HOME, Section, page_url, safe_page_after_login, urls_for
+from ogk_server.web.report_presenter import (
+    build_day_strip,
+    build_week_strip,
+    present_today,
+    present_week,
+    request_rows,
+)
+from ogk_server.web.reports import GetChildToday, GetWeekReport, ListPendingRequests
+from ogk_server.web.routes import schedule_matrix, templates
+from ogk_server.web.rules_page import GetRulesPage
+from ogk_server.web.schedule_settings import GetScheduleSettings
+from ogk_server.web.viewmodels import ChildSummaryVM, LayoutVM
+
+NO_STORE = {"Cache-Control": "no-store"}
+
+
+def _error_page(request: Request, status: int, key: str, retry_after: int | None = None) -> HTMLResponse:
+    """An error a person can read. It names nothing: no id, no child, no reason."""
+    loc = request_locale(request)
+    tr = tr_for(loc)
+    message = tr.t(key) if retry_after is None else tr.t(key, seconds=retry_after)
+    headers = NO_STORE if retry_after is None else {**NO_STORE, "Retry-After": str(retry_after)}
+    context = {"message": message, "t": tr.t, "fmt": tr, "lang": loc, "csrf_token": "", "hide_nav": True}
+    page = templates.TemplateResponse(
+        request=request, name="error.html", status_code=status, context=context, headers=headers
+    )
+    return apply_i18n_headers(page, loc)
+
+
+def _to_login(request: Request) -> RedirectResponse:
+    target = safe_page_after_login(current_next_url(request))
+    where = "/login" if target == HOME else f"/login?{urlencode({'next': target})}"
+    return RedirectResponse(where, status_code=303, headers=NO_STORE)
+
+
+class DashboardPageRoute(limited_before_the_body(parent_ip_rate_limit)):  # type: ignore[misc]
+    """Turns the known failures into pages; ``/api/v1`` keeps ``problem+json`` (spec T-104 §3.2)."""
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handler = super().get_route_handler()
+
+        async def page_handler(request: Request) -> Response:
+            try:
+                return await handler(request)
+            except NotAuthenticated:
+                return _to_login(request)
+            except (NotFound, RequestValidationError):  # a malformed id looks like an unknown one
+                return _error_page(request, 404, "dash.err.not_found")
+            except RateLimited as exc:
+                return _error_page(request, 429, "dash.err.too_many", exc.retry_after)
+
+        return page_handler
+
+
+router = APIRouter(route_class=DashboardPageRoute)
+
+
+class Page:
+    """What every page needs: the request, the session, the parent's children. One per request."""
+
+    def __init__(self, request: Request, session: SessionContext, children: list[ChildSummaryVM]) -> None:
+        self.request = request
+        self.children = children
+        self.locale = request_locale(
+            request, parent_locale=session.parent.locale, query_lang=request.query_params.get("lang")
+        )
+        self.tr = tr_for(self.locale)
+        self._csrf = session.session.csrf_secret
+
+    def name_of(self, child_id: str) -> str:
+        return next((child.name for child in self.children if child.id == child_id), "")
+
+    def for_child(self, template: str, child_id: str, section: Section, **context: Any) -> HTMLResponse:
+        """``template`` with the header (children, nav) of ``child_id``."""
+        urls = urls_for(child_id, section, [child.id for child in self.children])
+        layout = LayoutVM(self.children, child_id, "en" if self.locale == "en" else "vi")
+        active = "today" if section == "week" else section  # Week is a tab of Today
+        return self.render(template, urls=urls, layout=layout, child_id=child_id, active_nav=active, **context)
+
+    def render(self, template: str, **context: Any) -> HTMLResponse:
+        shell = {
+            "t": self.tr.t,
+            "fmt": self.tr,
+            "lang": self.locale,
+            "csrf_token": self._csrf,
+            "next_path": current_next_url(self.request),
+            "signed_in": True,
+            "api_mode": True,
+            "lang_qs": "",
+        }
+        page = templates.TemplateResponse(
+            request=self.request, name=template, context={**shell, **context}, headers=NO_STORE
+        )
+        return apply_i18n_headers(page, self.locale)
+
+
+async def dashboard_page(
+    request: Request,
+    session: SessionContext = Depends(current_session),  # noqa: B008
+    actor: Actor = Depends(current_parent),  # noqa: B008
+    uow: UnitOfWork = Depends(get_read_uow),  # noqa: B008
+) -> Page:
+    return Page(request, session, await ListChildren(uow, request.app.state.field_cipher)(actor))
+
+
+@router.get("/", response_model=None)
+async def home(page: Page = Depends(dashboard_page)) -> Response:  # noqa: B008
+    """The first child's day; a parent without a child sees an empty page (profiles are made in T-095)."""
+    if not page.children:
+        return page.render("no_children.html", hide_nav=True)
+    return RedirectResponse(page_url(page.children[0].id, "today"), status_code=303, headers=NO_STORE)
+
+
+@router.get("/children/{child_id}/schedule", response_class=HTMLResponse)
+async def schedule_page(
+    child_id: uuid.UUID,
+    page: Page = Depends(dashboard_page),  # noqa: B008
+    actor: Actor = Depends(current_parent),  # noqa: B008
+    uow: UnitOfWork = Depends(get_read_uow),  # noqa: B008
+) -> HTMLResponse:
+    """Quotas and the 7x48 grid of the latest policy; Save calls ``PUT …/policy`` (F1.1, F1.2)."""
+    vm = await GetScheduleSettings(uow)(actor, child_id)
+    return page.for_child("schedule.html", vm.child_id, "schedule", vm=vm, grid=schedule_matrix(vm))
+
+
+@router.get("/children/{child_id}/rules", response_class=HTMLResponse)
+async def rules_page(
+    child_id: uuid.UUID,
+    page: Page = Depends(dashboard_page),  # noqa: B008
+    actor: Actor = Depends(current_parent),  # noqa: B008
+    uow: UnitOfWork = Depends(get_read_uow),  # noqa: B008
+) -> HTMLResponse:
+    """Categories, sites, apps and SafeSearch; the forms call the T-032 routes (F2.1-F2.5)."""
+    vm = await GetRulesPage(uow)(actor, child_id)
+    return page.for_child("rules.html", vm.child_id, "rules", vm=vm, use_api_rules=True)
+
+
+@router.get("/children/{child_id}/today", response_class=HTMLResponse)
+async def today_page(
+    child_id: uuid.UUID,
+    request: Request,
+    day: str | None = None,
+    page: Page = Depends(dashboard_page),  # noqa: B008
+    actor: Actor = Depends(current_parent),  # noqa: B008
+    uow: UnitOfWork = Depends(get_read_uow),  # noqa: B008
+) -> HTMLResponse:
+    """One local day of the child, its pending requests and, for today, its PCs with their buttons (F3.2, F4.2)."""
+    vm = await GetChildToday(uow, request.app.state.field_cipher, request.app.state.clock)(actor, child_id, day)
+    strip = build_day_strip(
+        date.fromisoformat(vm.day),
+        date.fromisoformat(vm.max_day),
+        page.tr,
+        base_url=page_url(vm.child_id, "today"),
+    )
+    return page.for_child(
+        "child.html",
+        vm.child_id,
+        "today",
+        vm=vm,
+        display=present_today(vm, page.tr),
+        day_strip=strip,
+    )
+
+
+@router.get("/children/{child_id}/week", response_class=HTMLResponse)
+async def week_page(
+    child_id: uuid.UUID,
+    request: Request,
+    week: str = "",
+    page: Page = Depends(dashboard_page),  # noqa: B008
+    actor: Actor = Depends(current_parent),  # noqa: B008
+    uow: UnitOfWork = Depends(get_read_uow),  # noqa: B008
+) -> HTMLResponse:
+    """A Sunday-Saturday week of the child; the current one unless ``week`` holds a date of another (F3.2)."""
+    vm = await GetWeekReport(uow, request.app.state.clock)(actor, child_id, week)
+    strip = build_week_strip(
+        date.fromisoformat(vm.days[0]),
+        date.fromisoformat(vm.max_day),
+        page.tr,
+        base_url=page_url(vm.child_id, "week"),
+    )
+    name = page.name_of(vm.child_id)
+    return page.for_child(
+        "report_week.html",
+        vm.child_id,
+        "week",
+        vm=vm,
+        child_name=name,
+        display=present_week(vm, page.tr),
+        week_strip=strip,
+    )
+
+
+@router.get("/children/{child_id}/requests-panel", response_class=HTMLResponse)
+async def requests_panel(
+    child_id: uuid.UUID,
+    page: Page = Depends(dashboard_page),  # noqa: B008
+    actor: Actor = Depends(current_parent),  # noqa: B008
+    uow: UnitOfWork = Depends(get_read_uow),  # noqa: B008
+) -> HTMLResponse:
+    """The rendered list of pending requests alone; the script fetches it when its poll sees a change (NT3)."""
+    rows = request_rows(await ListPendingRequests(uow)(actor, child_id), page.tr)
+    return page.render("_requests.html", child_id=str(child_id), display={"requests": rows})

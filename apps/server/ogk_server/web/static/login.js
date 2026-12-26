@@ -52,7 +52,7 @@
           body: JSON.stringify({ email, password }),
         });
         if (resp.ok) {
-          window.location.assign(form.dataset.nextUrl || "/web/demo/schedule");
+          window.location.assign(form.dataset.nextUrl || "/");
           return;
         }
         let code = "";

@@ -469,6 +469,7 @@ input:focus {
   border-color: var(--primary);
 }
 
+.device-actions { display: flex; flex-direction: column; gap: 6px; flex-basis: 100%; }
 .kpi-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));

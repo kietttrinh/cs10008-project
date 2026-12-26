@@ -143,7 +143,7 @@ def _device_rows(devices: list[DeviceVM], tr: Translator) -> list[DeviceRowView]
     ]
 
 
-def _request_rows(requests: list[RequestVM], tr: Translator) -> list[RequestRowView]:
+def request_rows(requests: list[RequestVM], tr: Translator) -> list[RequestRowView]:
     rows: list[RequestRowView] = []
     for req in requests:
         if req.kind == "more_time":
@@ -303,7 +303,7 @@ def present_today(vm: ChildTodayVM, tr: Translator) -> TodayDisplay:
         top_apps=_usage_rows(vm.top_apps, tr),
         top_domains=_usage_rows(vm.top_domains, tr),
         devices=_device_rows(vm.devices, tr),
-        requests=_request_rows(vm.pending_requests, tr),
+        requests=request_rows(vm.pending_requests, tr),
     )
 
 

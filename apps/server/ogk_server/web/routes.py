@@ -19,7 +19,7 @@ from ipaddress import IPv4Address, IPv6Address, ip_address
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, Form, HTTPException, Request
+from fastapi import APIRouter, Form, HTTPException, Query, Request
 from fastapi.datastructures import FormData
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
@@ -37,6 +37,7 @@ from ogk_server.web.i18n import (
     safe_next_url,
     tr_for,
 )
+from ogk_server.web.nav import DEMO_URLS, safe_page_after_login
 from ogk_server.web.report_presenter import (
     build_day_strip,
     build_week_strip,
@@ -142,7 +143,7 @@ def _demo_layout(tr: Translator, active_child_id: str) -> LayoutVM:
     return LayoutVM(children=[child], active_child_id=active_child_id, locale=loc)
 
 
-def _schedule_matrix(vm: ScheduleVM) -> list[list[bool]]:
+def schedule_matrix(vm: ScheduleVM) -> list[list[bool]]:
     weekday = Schedule.from_b64(vm.weekday_b64)
     weekend = Schedule.from_b64(vm.weekend_b64)
     return [[(weekday if day < 5 else weekend).is_open(day, slot) for slot in range(48)] for day in range(7)]
@@ -170,8 +171,13 @@ def _parse_budgets(form: FormData, base_budgets: dict[str, int | None]) -> dict[
 
 
 @pages.get("/login", response_class=HTMLResponse)
-async def login_page(request: Request, lang: str | None = None) -> HTMLResponse:
-    """Render login.html with a fresh pre-session CSRF token and its cookie (never cached)."""
+async def login_page(
+    request: Request, lang: str | None = None, next_page: str | None = Query(None, alias="next")
+) -> HTMLResponse:
+    """Render login.html with a fresh pre-session CSRF token and its cookie (never cached).
+
+    ``next`` is where a page without a session sent the browser from; only dashboard pages count.
+    """
     loc = request_locale(request, query_lang=lang)
     tr = tr_for(loc)
     presession: PreSessionCsrf = request.app.state.presession
@@ -189,7 +195,7 @@ async def login_page(request: Request, lang: str | None = None) -> HTMLResponse:
             "csrf_token": token,
             "next_path": current_next_url(request),
             "login_action": "/api/v1/auth/login",
-            "next_url": "/web/demo/schedule",
+            "next_url": safe_page_after_login(next_page),
             "use_api_login": True,
             "active_nav": "login",
             "hide_nav": True,
@@ -336,12 +342,13 @@ async def demo_schedule_get(request: Request, lang: str | None = None) -> HTMLRe
         context={
             "vm": vm,
             "layout": _demo_layout(tr, vm.child_id),
-            "grid": _schedule_matrix(vm),
+            "grid": schedule_matrix(vm),
             "t": tr.t,
             "fmt": tr,
             "lang": loc,
             "csrf_token": token,
             "next_path": current_next_url(request),
+            "urls": DEMO_URLS,
             "active_nav": "schedule",
         },
     )
@@ -387,7 +394,8 @@ async def demo_schedule_post(
         name="_schedule_grid.html",
         context={
             "vm": vm,
-            "grid": _schedule_matrix(vm),
+            "grid": schedule_matrix(vm),
+            "urls": DEMO_URLS,
             "partial_toast": ToastVM(level="success", message_key="dash.schedule.saved"),
             "t": tr.t,
             "fmt": tr,
@@ -416,6 +424,7 @@ async def demo_rules_get(request: Request, lang: str | None = None) -> HTMLRespo
             "csrf_token": token,
             "next_path": current_next_url(request),
             "use_api_rules": False,
+            "urls": DEMO_URLS,
             "active_nav": "rules",
         },
     )
@@ -441,6 +450,7 @@ async def demo_rules_post(
         name="_rules.html",
         context={
             "vm": vm,
+            "urls": DEMO_URLS,
             "partial_toast": ToastVM(level="success", message_key="dash.rules.saved"),
             "t": tr.t,
             "fmt": tr,
@@ -474,6 +484,7 @@ async def demo_today_get(request: Request, day: str | None = None, lang: str | N
             "lang": loc,
             "csrf_token": token,
             "next_path": current_next_url(request),
+            "urls": DEMO_URLS,
             "active_nav": "today",
         },
     )
@@ -511,6 +522,7 @@ async def demo_report_week_get(
             "lang": loc,
             "csrf_token": token,
             "next_path": current_next_url(request),
+            "urls": DEMO_URLS,
             "active_nav": "today",
         },
     )
@@ -552,6 +564,7 @@ async def demo_request_decide(
         name="_requests.html",
         context={
             "display": present_today(updated, tr),
+            "urls": DEMO_URLS,
             "partial_toast": ToastVM(level="success", message_key=toast_key),
             "lang_qs": f"?lang={qlang}" if qlang else "",
             "t": tr.t,
