@@ -1,5 +1,5 @@
 /* OGK Dashboard Reports: self-hosted HiDPI Canvas charts + request action handler.
- * Owner: SV-UI · Task: T-043
+ * Owner: SV-UI · Task: T-043, T-104 (real pages: requests_panel.js decides requests)
  */
 (() => {
   const locale = document.documentElement.lang || "vi";
@@ -108,7 +108,7 @@
 
   function bindRequestForms() {
     const panel = document.getElementById("requests-panel");
-    if (!panel) return;
+    if (!panel || panel.dataset.apiMode === "1") return;
     panel.querySelectorAll("[data-request-form]").forEach((form) => {
       form.addEventListener("submit", async (ev) => {
         ev.preventDefault();
@@ -153,8 +153,8 @@
       if (!url) return;
       try {
         const resp = await fetch(url, { headers: { "X-Requested-With": "fetch" } });
-        if (!resp.ok) {
-          window.location.href = url;
+        if (!resp.ok || resp.redirected) {
+          window.location.href = url; // redirected: the session ended
           return;
         }
         const doc = new DOMParser().parseFromString(await resp.text(), "text/html");
@@ -162,6 +162,11 @@
         const current = document.getElementById("report-content");
         if (!incoming || !current) return;
         current.replaceWith(incoming);
+        const heading = document.querySelector("[data-report-title]");
+        const newHeading = doc.querySelector("[data-report-title]");
+        if (heading && newHeading) heading.textContent = newHeading.textContent;
+        document.title = doc.title;
+        window.history.replaceState(null, "", url); // the language switch and a reload keep the chosen day
         strip.querySelectorAll("[data-report-nav]").forEach((el) => el.removeAttribute("aria-current"));
         link.setAttribute("aria-current", "true");
         renderAllCharts();

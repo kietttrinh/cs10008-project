@@ -5,6 +5,7 @@ Owner: SV-Server · Task: T-011, T-012
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from typing import TYPE_CHECKING
 
@@ -18,6 +19,7 @@ from ogk_server.infra.db import Database
 from ogk_server.infra.models import AuditLog
 from ogk_server.infra.uow import SqlUnitOfWork, get_read_uow, get_uow
 from sqlalchemy import func, select
+from sqlalchemy.exc import OperationalError
 
 if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=importlib
     from conftest import Seed
@@ -259,3 +261,18 @@ async def test_f4_6_get_uow_evicts_from_the_app_cache(
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         await client.post("/revoke")
     assert cache.get(device.id) is None
+
+
+async def test_begin_takes_the_write_lock_before_any_statement(db: Database, clock: FixedClock) -> None:
+    """T-085 review #145: a use case reads the clock after ``begin()``, once the lock is held."""
+    first, second = SqlUnitOfWork(db.sessions, clock), SqlUnitOfWork(db.sessions, clock)
+    async with first:
+        await first.begin()
+        async with second:
+            with pytest.raises(OperationalError, match="locked"):
+                await asyncio.wait_for(second.begin(), timeout=10)  # waits the busy timeout, then gives up
+
+
+async def test_begin_outside_the_block_is_an_error(uow: SqlUnitOfWork) -> None:
+    with pytest.raises(RuntimeError, match="begin"):
+        await uow.begin()

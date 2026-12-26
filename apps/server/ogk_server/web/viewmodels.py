@@ -84,6 +84,11 @@ class ChildTodayVM:
     # False: no app_stop / domain_query row today, so the page says "no data yet" instead of 0 min (T-041).
     has_app_data: bool = True
     has_web_data: bool = True
+    # T-104. `day`: ISO local day shown. `max_day`: the child's local today, the right end of the day strip.
+    # `is_today` False: usage of a past day; quota, devices and commands describe now, so the page hides them.
+    day: str = ""
+    max_day: str = ""
+    is_today: bool = True
 
 
 @dataclass(frozen=True)
@@ -93,6 +98,7 @@ class WeekVM:
     seconds_per_day: list[int]
     seconds_per_category: dict[str, int]
     has_app_data: bool = True  # False: no app_stop row in the 7 days (T-041)
+    max_day: str = ""  # the child's local today: later days have not begun and do not count in the average (T-104)
 
 
 @dataclass(frozen=True)
@@ -171,6 +177,23 @@ class LoginVM:
     locked_until: str | None = None
     require_totp: bool = False  # True only from T-099 (second login step)
     csrf_token: str = ""  # pre-session token for <meta name="csrf-token"> → X-CSRF-Token of the login POST (T-050)
+    registration_open: bool = False  # show "Create an account" (T-085 §3.4: open and SMTP configured)
+    password_reset_available: bool = False  # show "Forgot your password?" (T-085: SMTP configured)
+
+
+@dataclass(frozen=True)
+class AnonymousFormVM:
+    """The four T-085 pages (register, complete signup, forgot and reset password); templates: T-096.
+
+    ``csrf_token`` goes into ``<meta name="csrf-token">`` and is sent back as ``X-CSRF-Token``;
+    ``link_minutes`` is the lifetime of the mailed link; the limits mirror the server's checks.
+    """
+
+    csrf_token: str
+    link_minutes: int = 15
+    password_min: int = 10
+    password_max: int = 128
+    name_max: int = 32
 
 
 @dataclass(frozen=True)

@@ -60,6 +60,16 @@ ALLOWED_KEYS: frozenset[str] = frozenset(
         "revoked",
         # How many rows an audit page returned (T-047): an integer, never a row, an id or a value.
         "rows",
+        # Mail flows (T-085): trap counters (integers), which flow ("signup", "reset", "password_changed")
+        # and the class name of an SMTP failure (e.g. "SMTPAuthenticationError"); never an address or a link.
+        "honeypot",
+        "too_fast",
+        "purpose",
+        "error_class",
+        # A refused SMTP login (review #145): the reply code (an integer such as 535) and how long all
+        # sending pauses, in seconds; never the user name or the server's message text.
+        "smtp_code",
+        "pause_sec",
         # T-046, integers only: PCs that must purge a child's queue, uploads refused while a purge is open,
         # and the rows each step of the retention round deleted (never a row, a subject or a time).
         "devices",

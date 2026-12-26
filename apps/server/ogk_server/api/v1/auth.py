@@ -20,7 +20,12 @@ from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
-from ogk_server.api.limits import limited_before_the_body, login_rate_limit, parent_ip_rate_limit
+from ogk_server.api.limits import (
+    limited_before_the_body,
+    login_rate_limit,
+    parent_ip_rate_limit,
+    refuse_when_busy,
+)
 from ogk_server.application.emails import EMAIL_MAX_BYTES, is_valid_email, normalise_email
 from ogk_server.application.login import Logout, PasswordLogin, SessionContext
 from ogk_server.application.ports import FieldCipher, UnitOfWork, parent_display_name
@@ -38,6 +43,9 @@ from ogk_server.infra.uow import get_read_uow, get_uow
 
 log = structlog.get_logger(__name__)
 PASSWORD_MAX = 128  # Argon2 hashes any length; the cap bounds the work and the body (spec T-050 §3)
+# A new password field (signup and reset confirms) only bounds the body: 10–128 characters is a rule
+# (422 ``password_length``), checked before the token, not a Pydantic limit (``invalid_request``).
+NEW_PASSWORD_FIELD_MAX = 1024
 NO_STORE = {"Cache-Control": "no-store"}  # a response that sets or reveals a credential is never cached
 
 
@@ -50,13 +58,14 @@ async def login_guard(request: Request) -> None:
     age = presession.verify(LOGIN, request.cookies.get(PRE_COOKIE), request.headers.get("x-csrf-token"))
     if not same_origin or age is None:
         raise CsrfFailed
+    refuse_when_busy(request)
 
 
 login_router = APIRouter(route_class=limited_before_the_body(login_guard))
 router = APIRouter(route_class=limited_before_the_body(parent_ip_rate_limit))
 
 
-def _email(value: str) -> str:
+def email_shape(value: str) -> str:
     """The T-085 §3.5 shape check on the normalised form; the use case normalises again to hash it."""
     if not is_valid_email(normalise_email(value)):
         raise ValueError("invalid email")
@@ -66,7 +75,7 @@ def _email(value: str) -> str:
 class LoginRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    email: Annotated[str, Field(min_length=3, max_length=EMAIL_MAX_BYTES), AfterValidator(_email)]
+    email: Annotated[str, Field(min_length=3, max_length=EMAIL_MAX_BYTES), AfterValidator(email_shape)]
     password: Annotated[str, Field(min_length=1, max_length=PASSWORD_MAX)]
 
 

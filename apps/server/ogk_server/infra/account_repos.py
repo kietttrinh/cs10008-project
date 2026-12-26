@@ -1,4 +1,4 @@
-"""SQLAlchemy adapters for parent accounts and dashboard sessions (spec T-050 §3).
+"""SQLAlchemy adapters for parent accounts, dashboard sessions and mail links (spec T-050 §3, T-085).
 
 Login runs before an actor exists, so the account is found by ``email_hash`` and the login
 writes take the id it found. Everything that must not race is one statement: the failure counter
@@ -10,7 +10,11 @@ past phase 1 of an account deletion (``deletion_requested_at IS NULL``, T-046).
 Writes run in the Unit of Work's ``BEGIN IMMEDIATE`` transaction, so no other writer runs between
 check and write.
 
-Owner: SV-Server · Task: T-046, T-050
+Mail links (T-085): ``signup_request`` and ``password_reset`` are found by ``SHA256(token)``; the
+claim is one conditional ``UPDATE`` (unused and not expired), so of two concurrent confirms only
+one wins. Quotas count rows in a sliding window (no counter table).
+
+Owner: SV-Server · Task: T-046, T-050, T-085
 """
 
 from __future__ import annotations
@@ -20,10 +24,20 @@ from datetime import datetime, timedelta
 from typing import Any, cast
 
 from sqlalchemy import CursorResult, and_, case, delete, exists, func, insert, literal, or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ogk_server.application.ports import Actor, NotFound, ParentRecord, SessionRecord
-from ogk_server.infra.models import Child, Device, Parent, ParentSession, UTCDateTime
+from ogk_server.application.ports import (
+    Actor,
+    EmailTaken,
+    NewParent,
+    NotFound,
+    ParentRecord,
+    ResetLinkRecord,
+    SessionRecord,
+    SignupLinkRecord,
+)
+from ogk_server.infra.models import Child, Device, Parent, ParentSession, PasswordReset, SignupRequest, UTCDateTime
 
 _PARENT_COLUMNS = (
     Parent.id,
@@ -96,6 +110,12 @@ class SqlParentRepo:
     async def reset_failures(self, parent_id: uuid.UUID) -> None:
         await self._clear_lock(parent_id)
 
+    async def set_locale(self, actor: Actor, locale: str) -> None:
+        if actor.role != "parent":
+            raise NotFound
+        stmt = update(Parent).where(Parent.id == actor.id).values(locale=locale)
+        await self._s.execute(stmt.execution_options(synchronize_session=False))
+
     async def set_pw_hash(self, parent_id: uuid.UUID, pw_hash: str) -> None:
         stmt = update(Parent).where(Parent.id == parent_id).values(pw_hash=pw_hash)
         await self._s.execute(stmt.execution_options(synchronize_session=False))
@@ -104,6 +124,25 @@ class SqlParentRepo:
         if actor.role != "system":
             raise NotFound
         return await self._clear_lock(parent_id)
+
+    async def add(self, parent: NewParent) -> None:
+        row = Parent(
+            id=parent.id,
+            email_enc=parent.email_enc,
+            email_hash=parent.email_hash,
+            account_name_enc=parent.account_name_enc,
+            pw_hash=parent.pw_hash,
+            locale=parent.locale,
+            role="parent",
+        )
+        self._s.add(row)
+        try:
+            await self._s.flush()
+        except IntegrityError:
+            raise EmailTaken from None  # the caller's transaction is rolled back when its block ends
+
+    async def get_email_enc(self, parent_id: uuid.UUID) -> str | None:
+        return await self._s.scalar(select(Parent.email_enc).where(Parent.id == parent_id))
 
     async def mark_for_deletion(self, parent_id: uuid.UUID, now: datetime, actor: Actor) -> bool:
         if actor.role != "system":
@@ -190,3 +229,127 @@ class SqlSessionRepo:
         stmt = delete(ParentSession).where(*where).execution_options(synchronize_session=False)
         result = cast(CursorResult[Any], await self._s.execute(stmt))
         return result.rowcount
+
+
+async def _count(session: AsyncSession, *where: Any) -> int:
+    return int(await session.scalar(select(func.count()).where(*where)) or 0)
+
+
+async def _exists(session: AsyncSession, *where: Any) -> bool:
+    return await session.scalar(select(literal(1)).where(*where).limit(1)) is not None
+
+
+async def _rows_changed(session: AsyncSession, stmt: Any) -> int:
+    result = cast(CursorResult[Any], await session.execute(stmt.execution_options(synchronize_session=False)))
+    return result.rowcount
+
+
+class SqlSignupRequestRepo:
+    """Implements ``SignupRequestRepo`` (T-085 §3.18)."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._s = session
+
+    @staticmethod
+    def _live(now: datetime) -> Any:
+        return and_(SignupRequest.used_at.is_(None), SignupRequest.expires_at > now)
+
+    async def has_live(self, email_hash: str, now: datetime) -> bool:
+        return await _exists(self._s, SignupRequest.email_hash == email_hash, self._live(now))
+
+    async def count_for_email_since(self, email_hash: str, since: datetime) -> int:
+        return await _count(self._s, SignupRequest.email_hash == email_hash, SignupRequest.created_at >= since)
+
+    async def count_since(self, since: datetime) -> int:
+        return await _count(self._s, SignupRequest.created_at >= since)
+
+    async def add(
+        self,
+        row_id: uuid.UUID,
+        email_hash: str,
+        email_enc: str,
+        locale: str,
+        token_hash: str,
+        created_at: datetime,
+        expires_at: datetime,
+    ) -> None:
+        self._s.add(
+            SignupRequest(
+                id=row_id,
+                email_hash=email_hash,
+                email_enc=email_enc,
+                locale=locale,
+                token_hash=token_hash,
+                created_at=created_at,
+                expires_at=expires_at,
+            )
+        )
+        await self._s.flush()
+
+    async def find_live(self, token_hash: str, now: datetime) -> SignupLinkRecord | None:
+        columns = (SignupRequest.id, SignupRequest.email_hash, SignupRequest.email_enc, SignupRequest.locale)
+        stmt = select(*columns, SignupRequest.expires_at).where(SignupRequest.token_hash == token_hash, self._live(now))
+        row = (await self._s.execute(stmt)).one_or_none()
+        return None if row is None else SignupLinkRecord(*row)
+
+    async def claim(self, token_hash: str, now: datetime) -> bool:
+        stmt = update(SignupRequest).where(SignupRequest.token_hash == token_hash, self._live(now))
+        return await _rows_changed(self._s, stmt.values(used_at=now, email_enc=None)) == 1
+
+    async def delete_spent_for_email(self, email_hash: str, now: datetime) -> int:
+        spent = or_(SignupRequest.used_at.is_not(None), SignupRequest.expires_at <= now)
+        return await _rows_changed(self._s, delete(SignupRequest).where(SignupRequest.email_hash == email_hash, spent))
+
+    async def delete_live_for_email(self, email_hash: str, now: datetime) -> int:
+        stmt = delete(SignupRequest).where(SignupRequest.email_hash == email_hash, self._live(now))
+        return await _rows_changed(self._s, stmt)
+
+    async def delete_created_before(self, cutoff: datetime) -> int:
+        return await _rows_changed(self._s, delete(SignupRequest).where(SignupRequest.created_at < cutoff))
+
+
+class SqlPasswordResetRepo:
+    """Implements ``PasswordResetRepo`` (T-085 §3.13)."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._s = session
+
+    @staticmethod
+    def _live(now: datetime) -> Any:
+        return and_(PasswordReset.used_at.is_(None), PasswordReset.expires_at > now)
+
+    async def has_live(self, parent_id: uuid.UUID, now: datetime) -> bool:
+        return await _exists(self._s, PasswordReset.parent_id == parent_id, self._live(now))
+
+    async def count_for_parent_since(self, parent_id: uuid.UUID, since: datetime) -> int:
+        return await _count(self._s, PasswordReset.parent_id == parent_id, PasswordReset.created_at >= since)
+
+    async def count_since(self, since: datetime) -> int:
+        return await _count(self._s, PasswordReset.created_at >= since)
+
+    async def add(self, parent_id: uuid.UUID, token_hash: str, created_at: datetime, expires_at: datetime) -> None:
+        row = PasswordReset(parent_id=parent_id, token_hash=token_hash, created_at=created_at, expires_at=expires_at)
+        self._s.add(row)
+        await self._s.flush()
+
+    async def find_live(self, token_hash: str, now: datetime) -> ResetLinkRecord | None:
+        stmt = select(PasswordReset.parent_id, PasswordReset.expires_at).where(
+            PasswordReset.token_hash == token_hash, self._live(now)
+        )
+        row = (await self._s.execute(stmt)).one_or_none()
+        return None if row is None else ResetLinkRecord(*row)
+
+    async def claim(self, token_hash: str, now: datetime) -> bool:
+        stmt = update(PasswordReset).where(PasswordReset.token_hash == token_hash, self._live(now))
+        return await _rows_changed(self._s, stmt.values(used_at=now)) == 1
+
+    async def delete_spent_for_parent(self, parent_id: uuid.UUID, now: datetime) -> int:
+        spent = or_(PasswordReset.used_at.is_not(None), PasswordReset.expires_at <= now)
+        return await _rows_changed(self._s, delete(PasswordReset).where(PasswordReset.parent_id == parent_id, spent))
+
+    async def delete_live_for_parent(self, parent_id: uuid.UUID, now: datetime) -> int:
+        stmt = delete(PasswordReset).where(PasswordReset.parent_id == parent_id, self._live(now))
+        return await _rows_changed(self._s, stmt)
+
+    async def delete_created_before(self, cutoff: datetime) -> int:
+        return await _rows_changed(self._s, delete(PasswordReset).where(PasswordReset.created_at < cutoff))
