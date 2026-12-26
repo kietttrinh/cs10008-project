@@ -9,7 +9,7 @@ adapters live in ``infra/``. Usage, as in 05 §3.2::
         ...
         await u.commit()  # leaving the block without commit rolls everything back
 
-Owner: SV-Server · Task: T-011, T-012, T-020, T-040, T-041, T-044, T-046, T-047, T-050, T-051
+Owner: SV-Server · Task: T-011, T-012, T-020, T-040, T-041, T-044, T-046, T-047, T-050, T-051, T-085
 """
 
 from __future__ import annotations
@@ -265,6 +265,41 @@ class ParentRecord:
 
 
 @dataclass(frozen=True)
+class NewParent:
+    """A parent row created by the signup confirm (T-085). ``*_enc`` already encrypted for ``id``."""
+
+    id: uuid.UUID
+    email_enc: str = field(repr=False)
+    email_hash: str
+    account_name_enc: str = field(repr=False)
+    pw_hash: str = field(repr=False)
+    locale: str
+
+
+class EmailTaken(Exception):
+    """``ParentRepo.add``: an account with this ``email_hash`` already exists (the UNIQUE guard)."""
+
+
+@dataclass(frozen=True)
+class SignupLinkRecord:
+    """A live signup link found by its token hash (T-085 §3.18)."""
+
+    id: uuid.UUID  # the AAD row id of email_enc
+    email_hash: str
+    email_enc: str | None = field(repr=False)
+    locale: str
+    expires_at: datetime
+
+
+@dataclass(frozen=True)
+class ResetLinkRecord:
+    """A live password reset link found by its token hash (T-085 §3.13)."""
+
+    parent_id: uuid.UUID
+    expires_at: datetime
+
+
+@dataclass(frozen=True)
 class SessionRecord:
     id_hash: str  # SHA-256 of the cookie's session id; the id itself is never stored
     parent_id: uuid.UUID
@@ -411,6 +446,77 @@ class ParentRepo(Protocol):
         """
         ...
 
+    async def add(self, parent: NewParent) -> None:
+        """Insert a new account (T-085 signup confirm); ``EmailTaken`` if the ``email_hash`` is used."""
+        ...
+
+    async def get_email_enc(self, parent_id: uuid.UUID) -> str | None:
+        """The encrypted email of an account found by a reset token (T-085); None if it is gone."""
+        ...
+
+
+class SignupRequestRepo(Protocol):
+    """Signup links (T-085 §3.18). Found by ``email_hash`` or by ``SHA256(token)``; no actor (no account yet)."""
+
+    async def has_live(self, email_hash: str, now: datetime) -> bool: ...
+
+    async def count_for_email_since(self, email_hash: str, since: datetime) -> int: ...
+
+    async def count_since(self, since: datetime) -> int: ...
+
+    async def add(
+        self,
+        row_id: uuid.UUID,
+        email_hash: str,
+        email_enc: str,
+        locale: str,
+        token_hash: str,
+        created_at: datetime,
+        expires_at: datetime,
+    ) -> None: ...
+
+    async def find_live(self, token_hash: str, now: datetime) -> SignupLinkRecord | None: ...
+
+    async def claim(self, token_hash: str, now: datetime) -> bool:
+        """Atomic ``UPDATE … SET used_at, email_enc = NULL WHERE unused AND not expired``: True for one caller."""
+        ...
+
+    async def delete_spent_for_email(self, email_hash: str, now: datetime) -> int:
+        """Used and expired rows of one address (operator ``reset-limit``); the live one stays."""
+        ...
+
+    async def delete_live_for_email(self, email_hash: str, now: datetime) -> int:
+        """The live link of one address (phase 1 of account deletion, T-046 D8); spent rows stay."""
+        ...
+
+    async def delete_created_before(self, cutoff: datetime) -> int: ...
+
+
+class PasswordResetRepo(Protocol):
+    """Password reset links (T-085 §3.13). Found by ``parent_id`` or by ``SHA256(token)``."""
+
+    async def has_live(self, parent_id: uuid.UUID, now: datetime) -> bool: ...
+
+    async def count_for_parent_since(self, parent_id: uuid.UUID, since: datetime) -> int: ...
+
+    async def count_since(self, since: datetime) -> int: ...
+
+    async def add(self, parent_id: uuid.UUID, token_hash: str, created_at: datetime, expires_at: datetime) -> None: ...
+
+    async def find_live(self, token_hash: str, now: datetime) -> ResetLinkRecord | None: ...
+
+    async def claim(self, token_hash: str, now: datetime) -> bool:
+        """Atomic ``UPDATE … SET used_at WHERE unused AND not expired``: True for exactly one caller."""
+        ...
+
+    async def delete_spent_for_parent(self, parent_id: uuid.UUID, now: datetime) -> int: ...
+
+    async def delete_live_for_parent(self, parent_id: uuid.UUID, now: datetime) -> int:
+        """The live link of one account (phase 1 of account deletion, T-046 D8); spent rows stay."""
+        ...
+
+    async def delete_created_before(self, cutoff: datetime) -> int: ...
+
 
 class SessionRepo(Protocol):
     """Parent sessions, found by ``SHA256(session id)``: the hash is the credential."""
@@ -441,6 +547,11 @@ class SessionRepo(Protocol):
     async def delete_expired_of(self, parent_id: uuid.UUID, now: datetime) -> int: ...
 
 
+class HashingBusy(Exception):
+    """503 ``server_busy``: too many Argon2 calls already wait (spec T-085 D6), raised by every
+    ``PasswordChecker`` / ``PasswordHasher`` method before it queues (review #145: a hard cap)."""
+
+
 class PasswordChecker(Protocol):
     """Argon2id verification off the event loop (``auth.passwords.PasswordService``)."""
 
@@ -459,6 +570,35 @@ class EmailLookup(Protocol):
     def hash(self, email: str) -> str: ...
 
 
+class PasswordHasher(Protocol):
+    """Argon2id hashing off the event loop (``auth.passwords.PasswordService``, spec T-085 §3.3 step 8)."""
+
+    async def hash(self, password: str) -> str: ...
+
+
+MailPurpose = Literal["signup", "reset", "password_changed"]
+
+
+@dataclass(frozen=True)
+class OutgoingMail:
+    """One plain-text mail (spec T-085 §3.16). ``body`` may hold a live link: never logged."""
+
+    to: str = field(repr=False)
+    subject: str
+    body: str = field(repr=False)
+    purpose: MailPurpose
+
+
+class MailSender(Protocol):
+    """``infra.mail.SmtpMailSender`` (tests: ``FakeMailSender``). Never raises.
+
+    ``not_after``: a link mail is not retried once its token has expired (§3.16).
+    Returns True when the SMTP server accepted the message.
+    """
+
+    async def send(self, mail: OutgoingMail, not_after: datetime | None) -> bool: ...
+
+
 class SessionIds(Protocol):
     """Session id and CSRF secret generation (``auth.sessions.SessionIdService``)."""
 
@@ -474,7 +614,7 @@ class SessionIds(Protocol):
 class EncryptedColumn(StrEnum):
     """Every encrypted column, as the ``table:column`` part of its AAD (04 §4.1). A closed list.
 
-    T-085 adds ``signup_request:email_enc``; the value never changes once rows use it.
+    The value never changes once rows use it.
     """
 
     PARENT_EMAIL = "parent:email_enc"
@@ -484,6 +624,7 @@ class EncryptedColumn(StrEnum):
     CHILD_BIRTH_YEAR = "child:birth_year_enc"
     DEVICE_HOSTNAME = "device:hostname_enc"
     COMMAND_ACTOR_DISPLAY = "command:actor_display_enc"  # T-044: the sender's name the child sees (NT4)
+    SIGNUP_REQUEST_EMAIL = "signup_request:email_enc"  # T-085: re-encrypted for the parent row at confirm
 
 
 class FieldDecryptError(Exception):
@@ -1262,6 +1403,8 @@ class UnitOfWork(Protocol):
     children: ChildRepo
     parents: ParentRepo
     sessions: SessionRepo
+    signup_requests: SignupRequestRepo
+    password_resets: PasswordResetRepo
     devices: DeviceRepo
     profiles: ProfileRepo
     removals: RemovalRepo
@@ -1283,5 +1426,10 @@ class UnitOfWork(Protocol):
     async def __aexit__(
         self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
     ) -> None: ...
+
+    async def begin(self) -> None:
+        """Start the transaction now (on SQLite: wait for the write lock), so a clock read right after
+        it is not older than the lock; otherwise the transaction starts with the first statement."""
+        ...
 
     async def commit(self) -> None: ...

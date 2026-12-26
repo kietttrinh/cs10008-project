@@ -40,6 +40,8 @@ from ogk_server.infra.models import (
     EnrollCode,
     Parent,
     ParentSession,
+    PasswordReset,
+    SignupRequest,
     UsageEvent,
 )
 from ogk_server.infra.uow import SqlUnitOfWork
@@ -157,6 +159,42 @@ async def test_f5_delete_account_two_phases(
         DELETION_REQUESTED, f"parent:{family.parent_id}", "system", None,
     )  # fmt: skip
     assert audit.new_value == {"devices": 1, "via": "cli", "operator": "alice"}
+
+
+async def _mail_links(db: Database, clock: FixedClock, parent_id: uuid.UUID, email_hash: str) -> None:
+    """For one account and its email: a live and a used reset link, a live and an expired signup link."""
+    now, later = clock.wall(), clock.wall() + timedelta(minutes=5)
+    async with db.sessions() as session, session.begin():
+        for used_at in (None, now):
+            token = uuid.uuid4().hex * 2
+            session.add(
+                PasswordReset(parent_id=parent_id, token_hash=token, created_at=now, expires_at=later, used_at=used_at)
+            )
+        for expires_at in (later, now):  # the second one has just expired
+            session.add(
+                SignupRequest(
+                    id=uuid.uuid4(), email_hash=email_hash, email_enc="x", locale="vi",
+                    token_hash=uuid.uuid4().hex * 2, created_at=now - timedelta(minutes=10), expires_at=expires_at,
+                )
+            )  # fmt: skip
+
+
+async def test_f5_delete_account_phase_one_deletes_live_mail_links(db: Database, clock: FixedClock, seed: Seed) -> None:
+    """T-046 D8, T-085 §3.10: only this email's live links go; spent rows wait for ``MailRowSweeper``."""
+    family, other = await seed(), await seed()
+    await _mail_links(db, clock, family.parent_id, await _email_hash(db, family))
+    await _mail_links(db, clock, other.parent_id, await _email_hash(db, other))
+    await _request(db, clock, family, confirm=False)
+    assert (await _count(db, PasswordReset), await _count(db, SignupRequest)) == (4, 4)  # a dry run deletes nothing
+    await _request(db, clock, family, confirm=True)
+    async with db.sessions() as session:
+        resets = (await session.scalars(select(PasswordReset))).all()
+        signups = (await session.scalars(select(SignupRequest))).all()
+    assert sorted(r.used_at is None for r in resets if r.parent_id == family.parent_id) == [False]
+    assert len([r for r in resets if r.parent_id == other.parent_id]) == 2
+    mine = await _email_hash(db, family)
+    assert [r.expires_at for r in signups if r.email_hash == mine] == [clock.wall()]
+    assert len([r for r in signups if r.email_hash != mine]) == 2
 
 
 async def test_f5_delete_account_again_reports_waiting_devices(db: Database, clock: FixedClock, seed: Seed) -> None:
