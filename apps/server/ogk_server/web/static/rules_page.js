@@ -79,6 +79,15 @@
   function bindRulesPanel() {
     const panel = document.getElementById("rules-panel");
     if (!panel) return;
+    if (panel.dataset.apiMode === "1" && sessionStorage.getItem("ogk-rules-saved")) {
+      sessionStorage.removeItem("ogk-rules-saved");
+      const banner = document.createElement("div");
+      banner.className = "toast toast-success";
+      banner.setAttribute("role", "status");
+      banner.setAttribute("data-rules-saved", "1");
+      banner.textContent = panel.dataset.msgSaved || "";
+      panel.prepend(banner);
+    }
 
     panel.querySelectorAll("[data-filter-list]").forEach((input) => {
       input.addEventListener("input", () => {
@@ -121,6 +130,7 @@
               showError(panel, errorText(panel, err.code || err.detail || "", resp.status));
               return;
             }
+            sessionStorage.setItem("ogk-rules-saved", "1"); // said after the reload, which shows the new version
             window.location.reload();
             return;
           }

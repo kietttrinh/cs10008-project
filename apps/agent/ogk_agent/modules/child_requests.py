@@ -464,23 +464,29 @@ class ChildRequestService(Module):
 
         Owner: SV-Client · Task: T-100
         """
-        if (self._child_id is not None or self._bound_children is not None) and not self._loaded:
-            raise OSError("requests_not_loaded")
+        self._require_loaded()
         outcome = await self._record_decision(eid, decision, minutes=minutes, reason_code=reason_code)
         if outcome == "failed":
             raise OSError("requests_write_failed")
         return outcome == "done"
 
     def accepts_minutes(self, eid: str) -> bool:
-        """Whether a grant may answer this request.
+        """Whether a grant may answer this request. Asked before any time is added.
 
         A request this PC no longer knows still accepts one: the parent signed it, and only the
-        display is lost. An approved request got its time already.
+        display is lost. A closed request does not: an approved one got its time already, and a
+        refused one could not record the new answer, so every repeat would add the time again.
+        Raises while the file has not been read, because then every request looks unknown.
 
         Owner: SV-Client · Task: T-100
         """
+        self._require_loaded()
         entry = self._entries.get(eid)
-        return entry is None or (entry.kind == "more_time" and entry.decision != "approved")
+        return entry is None or (entry.kind == "more_time" and entry.state != "decided")
+
+    def _require_loaded(self) -> None:
+        if (self._child_id is not None or self._bound_children is not None) and not self._loaded:
+            raise OSError("requests_not_loaded")
 
     def session_of(self, child_id: str) -> int | None:
         """The session of this child's tray, if it has one.
