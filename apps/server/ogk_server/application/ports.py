@@ -9,7 +9,8 @@ adapters live in ``infra/``. Usage, as in 05 §3.2::
         ...
         await u.commit()  # leaving the block without commit rolls everything back
 
-Owner: SV-Server · Task: T-011, T-012, T-020, T-040, T-041, T-044, T-046, T-047, T-050, T-051, T-085
+Owner: SV-Server · Task: T-011, T-012, T-020, T-040, T-041, T-044, T-046, T-047, T-050, T-051, T-085,
+T-099
 """
 
 from __future__ import annotations
@@ -258,10 +259,14 @@ class ParentRecord:
     locale: str
     account_name_enc: str
     pw_hash: str = field(repr=False)
-    totp_enabled: bool  # always False before T-099; login refuses such an account (fail closed)
+    totp_enabled: bool  # a secret is stored: login needs the second step (T-099)
     failed_logins: int
     locked_until: datetime | None
     deletion_requested_at: datetime | None = None  # phase 1 of account deletion (T-046): no login any more
+    totp_secret_enc: str | None = field(default=None, repr=False)
+    totp_enabled_at: datetime | None = None
+    totp_last_step: int | None = None  # the last time step used: a code is never accepted twice
+    totp_locked_until: datetime | None = None  # the second factor's own lock, apart from ``locked_until``
 
 
 @dataclass(frozen=True)
@@ -446,6 +451,26 @@ class ParentRepo(Protocol):
         """
         ...
 
+    async def enable_totp(self, parent_id: uuid.UUID, secret_enc: str, step: int, now: datetime) -> bool:
+        """Turn TOTP on (T-099) unless it already is; ``step`` is the one that confirmed the secret."""
+        ...
+
+    async def disable_totp(self, parent_id: uuid.UUID) -> bool:
+        """Clear the secret, dates, counter and lock; False if TOTP was off."""
+        ...
+
+    async def record_totp_failure(
+        self, parent_id: uuid.UUID, now: datetime, max_failures: int, lock_for: timedelta
+    ) -> datetime | None:
+        """``record_failure`` for the second factor's own counter and lock."""
+        ...
+
+    async def reset_totp_failures(self, parent_id: uuid.UUID) -> None: ...
+
+    async def use_totp_step(self, parent_id: uuid.UUID, step: int) -> bool:
+        """Mark the step as used; False if it, or a later one, already was (replay)."""
+        ...
+
     async def add(self, parent: NewParent) -> None:
         """Insert a new account (T-085 signup confirm); ``EmailTaken`` if the ``email_hash`` is used."""
         ...
@@ -530,13 +555,31 @@ class SessionRepo(Protocol):
         csrf_secret: str,
         *,
         now: datetime,
+        mfa_pending: bool = False,
     ) -> bool:
         """Insert the session only if ``parent.pw_hash`` still equals ``expected_pw_hash`` (compare-and-set,
         spec T-085 §3.14) and the account is not locked at ``now``: a password reset or a lock committed
-        after the verification blocks the login."""
+        after the verification blocks the login. A pending step (``mfa_pending``) needs TOTP on and a full
+        session needs it off, so a login in flight while TOTP is turned on cannot skip the code (T-099)."""
         ...
 
-    async def get(self, id_hash: str) -> SessionRecord | None: ...
+    async def get(self, id_hash: str) -> SessionRecord | None:
+        """A full session; a pending second step is not one and gives None (T-099)."""
+        ...
+
+    async def get_pending(self, id_hash: str, now: datetime) -> SessionRecord | None:
+        """A second step still waiting for its code, not expired."""
+        ...
+
+    async def promote(
+        self, id_hash: str, new_id_hash: str, csrf_secret: str, expires_at: datetime, *, now: datetime
+    ) -> bool:
+        """Turn a live pending step into a full session under a **new** id; False if it is gone."""
+        ...
+
+    async def delete_others_of(self, parent_id: uuid.UUID, keep_id_hash: str) -> int:
+        """Every session and pending step of the parent except one."""
+        ...
 
     async def delete(self, id_hash: str) -> None: ...
 
@@ -545,6 +588,32 @@ class SessionRepo(Protocol):
         ...
 
     async def delete_expired_of(self, parent_id: uuid.UUID, now: datetime) -> int: ...
+
+
+class RecoveryCodeRepo(Protocol):
+    """Recovery codes of the second factor (T-099), by ``SHA256(code)``. A used code is deleted."""
+
+    async def replace_all(self, parent_id: uuid.UUID, code_hashes: list[str]) -> None:
+        """Delete every code of the parent, then add these (an empty list only deletes)."""
+        ...
+
+    async def use(self, parent_id: uuid.UUID, code_hash: str) -> bool:
+        """Delete the code; True for exactly one caller."""
+        ...
+
+    async def count(self, parent_id: uuid.UUID) -> int: ...
+
+
+class TotpCodes(Protocol):
+    """RFC 6238 (``auth.totp.TotpService``)."""
+
+    def new_secret(self) -> str: ...
+
+    def uri(self, secret: str, label: str) -> str: ...
+
+    def matching_step(self, secret: str, code: str, now: datetime) -> int | None:
+        """The time step ``code`` belongs to, within one step of ``now``; None if it matches none."""
+        ...
 
 
 class HashingBusy(Exception):
@@ -1403,6 +1472,7 @@ class UnitOfWork(Protocol):
     children: ChildRepo
     parents: ParentRepo
     sessions: SessionRepo
+    recovery_codes: RecoveryCodeRepo
     signup_requests: SignupRequestRepo
     password_resets: PasswordResetRepo
     devices: DeviceRepo

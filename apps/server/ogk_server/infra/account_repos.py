@@ -14,7 +14,10 @@ Mail links (T-085): ``signup_request`` and ``password_reset`` are found by ``SHA
 claim is one conditional ``UPDATE`` (unused and not expired), so of two concurrent confirms only
 one wins. Quotas count rows in a sliding window (no counter table).
 
-Owner: SV-Server · Task: T-046, T-050, T-085
+Second factor (T-099): ``get`` never returns a pending step, so no route can take one for a session;
+the TOTP counter and lock are separate columns that a password reset and ``unlock`` leave alone.
+
+Owner: SV-Server · Task: T-046, T-050, T-085, T-099
 """
 
 from __future__ import annotations
@@ -37,7 +40,16 @@ from ogk_server.application.ports import (
     SessionRecord,
     SignupLinkRecord,
 )
-from ogk_server.infra.models import Child, Device, Parent, ParentSession, PasswordReset, SignupRequest, UTCDateTime
+from ogk_server.infra.models import (
+    Child,
+    Device,
+    Parent,
+    ParentSession,
+    PasswordReset,
+    RecoveryCode,
+    SignupRequest,
+    UTCDateTime,
+)
 
 _PARENT_COLUMNS = (
     Parent.id,
@@ -49,6 +61,9 @@ _PARENT_COLUMNS = (
     Parent.failed_logins,
     Parent.locked_until,
     Parent.deletion_requested_at,
+    Parent.totp_enabled_at,
+    Parent.totp_last_step,
+    Parent.totp_locked_until,
 )
 
 
@@ -63,6 +78,10 @@ def _parent(row: Any) -> ParentRecord:
         failed_logins=row.failed_logins,
         locked_until=row.locked_until,
         deletion_requested_at=row.deletion_requested_at,
+        totp_secret_enc=row.totp_secret_enc,
+        totp_enabled_at=row.totp_enabled_at,
+        totp_last_step=row.totp_last_step,
+        totp_locked_until=row.totp_locked_until,
     )
 
 
@@ -85,30 +104,64 @@ class SqlParentRepo:
     async def record_failure(
         self, parent_id: uuid.UUID, now: datetime, max_failures: int, lock_for: timedelta
     ) -> datetime | None:
+        counter = (Parent.failed_logins, Parent.locked_until)
+        return await self._count_failure(counter, parent_id, now, max_failures, lock_for)
+
+    async def record_totp_failure(
+        self, parent_id: uuid.UUID, now: datetime, max_failures: int, lock_for: timedelta
+    ) -> datetime | None:
+        counter = (Parent.totp_failures, Parent.totp_locked_until)
+        return await self._count_failure(counter, parent_id, now, max_failures, lock_for)
+
+    async def _count_failure(
+        self, counter: tuple[Any, Any], parent_id: uuid.UUID, now: datetime, max_failures: int, lock_for: timedelta
+    ) -> datetime | None:
         """Count one failure atomically; lock on the ``max_failures``-th (count back to 0); a locked row stays as is."""
-        locked = and_(Parent.locked_until.is_not(None), Parent.locked_until > now)
-        lock_expired = and_(Parent.locked_until.is_not(None), Parent.locked_until <= now)
-        count = case((lock_expired, 0), else_=Parent.failed_logins) + 1
+        failures, until = counter
+        locked = and_(until.is_not(None), until > now)
+        lock_expired = and_(until.is_not(None), until <= now)
+        count = case((lock_expired, 0), else_=failures) + 1
         locks_now = count >= max_failures
         stmt = (
             update(Parent)
             .where(Parent.id == parent_id)
             .values(  # while locked nothing changes: a burst can neither count nor extend the lock
-                failed_logins=case((locked, Parent.failed_logins), (locks_now, 0), else_=count),
-                locked_until=case(
-                    (locked, Parent.locked_until),
-                    (locks_now, literal(now + lock_for, UTCDateTime())),
-                    (lock_expired, None),
-                    else_=Parent.locked_until,
-                ),
+                {
+                    failures: case((locked, failures), (locks_now, 0), else_=count),
+                    until: case(
+                        (locked, until),
+                        (locks_now, literal(now + lock_for, UTCDateTime())),
+                        (lock_expired, None),
+                        else_=until,
+                    ),
+                }
             )
-            .returning(Parent.locked_until)
+            .returning(until)
         )
         locked_until = (await self._s.execute(stmt.execution_options(synchronize_session=False))).scalar_one_or_none()
         return locked_until if locked_until is not None and locked_until > now else None
 
     async def reset_failures(self, parent_id: uuid.UUID) -> None:
         await self._clear_lock(parent_id)
+
+    async def reset_totp_failures(self, parent_id: uuid.UUID) -> None:
+        stmt = update(Parent).where(Parent.id == parent_id).values(totp_failures=0, totp_locked_until=None)
+        await _rows_changed(self._s, stmt)
+
+    async def use_totp_step(self, parent_id: uuid.UUID, step: int) -> bool:
+        unused = or_(Parent.totp_last_step.is_(None), Parent.totp_last_step < step)
+        stmt = update(Parent).where(Parent.id == parent_id, unused).values(totp_last_step=step)
+        return await _rows_changed(self._s, stmt) == 1
+
+    async def enable_totp(self, parent_id: uuid.UUID, secret_enc: str, step: int, now: datetime) -> bool:
+        stmt = update(Parent).where(Parent.id == parent_id, Parent.totp_secret_enc.is_(None))
+        values = {"totp_secret_enc": secret_enc, "totp_enabled_at": now, "totp_last_step": step}
+        return await _rows_changed(self._s, stmt.values(**values, totp_failures=0, totp_locked_until=None)) == 1
+
+    async def disable_totp(self, parent_id: uuid.UUID) -> bool:
+        stmt = update(Parent).where(Parent.id == parent_id, Parent.totp_secret_enc.is_not(None))
+        cleared = {"totp_secret_enc": None, "totp_enabled_at": None, "totp_last_step": None, "totp_locked_until": None}
+        return await _rows_changed(self._s, stmt.values(**cleared, totp_failures=0)) == 1
 
     async def set_pw_hash(self, parent_id: uuid.UUID, pw_hash: str) -> None:
         stmt = update(Parent).where(Parent.id == parent_id).values(pw_hash=pw_hash)
@@ -194,21 +247,44 @@ class SqlSessionRepo:
         csrf_secret: str,
         *,
         now: datetime,
+        mfa_pending: bool = False,
     ) -> bool:
         unlocked = or_(Parent.locked_until.is_(None), Parent.locked_until <= now)
-        source = select(literal(id_hash), Parent.id, literal(expires_at, UTCDateTime()), literal(csrf_secret)).where(
+        source = select(
+            literal(id_hash), Parent.id, literal(expires_at, UTCDateTime()), literal(csrf_secret), literal(mfa_pending)
+        ).where(
             Parent.id == parent_id,
             Parent.pw_hash == expected_pw_hash,
             unlocked,
             Parent.deletion_requested_at.is_(None),  # phase 1 of account deletion committed meanwhile (T-046)
+            # TOTP turned on or off meanwhile (T-099): a full session never replaces a missing second step
+            Parent.totp_secret_enc.is_not(None) if mfa_pending else Parent.totp_secret_enc.is_(None),
         )
-        stmt = insert(ParentSession).from_select(["id_hash", "parent_id", "expires_at", "csrf_secret"], source)
+        columns = ["id_hash", "parent_id", "expires_at", "csrf_secret", "mfa_pending"]
+        stmt = insert(ParentSession).from_select(columns, source)
         result = cast(CursorResult[Any], await self._s.execute(stmt))
         return result.rowcount == 1
 
     async def get(self, id_hash: str) -> SessionRecord | None:
-        row = await self._s.get(ParentSession, id_hash)
-        return None if row is None else SessionRecord(row.id_hash, row.parent_id, row.expires_at, row.csrf_secret)
+        return await self._find(ParentSession.id_hash == id_hash, ParentSession.mfa_pending.is_(False))
+
+    async def get_pending(self, id_hash: str, now: datetime) -> SessionRecord | None:
+        return await self._find(*_live_pending(id_hash, now))
+
+    async def _find(self, *where: Any) -> SessionRecord | None:
+        columns = (ParentSession.id_hash, ParentSession.parent_id, ParentSession.expires_at, ParentSession.csrf_secret)
+        row = (await self._s.execute(select(*columns).where(*where))).one_or_none()
+        return None if row is None else SessionRecord(*row)
+
+    async def promote(
+        self, id_hash: str, new_id_hash: str, csrf_secret: str, expires_at: datetime, *, now: datetime
+    ) -> bool:
+        values = {"id_hash": new_id_hash, "csrf_secret": csrf_secret, "expires_at": expires_at, "mfa_pending": False}
+        stmt = update(ParentSession).where(*_live_pending(id_hash, now)).values(**values)
+        return await _rows_changed(self._s, stmt) == 1
+
+    async def delete_others_of(self, parent_id: uuid.UUID, keep_id_hash: str) -> int:
+        return await self._delete(ParentSession.parent_id == parent_id, ParentSession.id_hash != keep_id_hash)
 
     async def delete(self, id_hash: str) -> None:
         await self._delete(ParentSession.id_hash == id_hash)
@@ -223,6 +299,29 @@ class SqlSessionRepo:
         stmt = delete(ParentSession).where(*where).execution_options(synchronize_session=False)
         result = cast(CursorResult[Any], await self._s.execute(stmt))
         return result.rowcount
+
+
+def _live_pending(id_hash: str, now: datetime) -> tuple[Any, ...]:
+    return (ParentSession.id_hash == id_hash, ParentSession.mfa_pending.is_(True), ParentSession.expires_at > now)
+
+
+class SqlRecoveryCodeRepo:
+    """Implements ``RecoveryCodeRepo`` (T-099)."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._s = session
+
+    async def replace_all(self, parent_id: uuid.UUID, code_hashes: list[str]) -> None:
+        await _rows_changed(self._s, delete(RecoveryCode).where(RecoveryCode.parent_id == parent_id))
+        self._s.add_all([RecoveryCode(code_hash=code_hash, parent_id=parent_id) for code_hash in code_hashes])
+        await self._s.flush()
+
+    async def use(self, parent_id: uuid.UUID, code_hash: str) -> bool:
+        stmt = delete(RecoveryCode).where(RecoveryCode.parent_id == parent_id, RecoveryCode.code_hash == code_hash)
+        return await _rows_changed(self._s, stmt) == 1
+
+    async def count(self, parent_id: uuid.UUID) -> int:
+        return await _count(self._s, RecoveryCode.parent_id == parent_id)
 
 
 async def _count(session: AsyncSession, *where: Any) -> int:
