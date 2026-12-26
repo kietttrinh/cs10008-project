@@ -12,6 +12,7 @@ from ogk_server.auth.form_traps import MIN_FORM_AGE_SEC, MailFormTraps
 from ogk_server.auth.presession import (
     ALL_PURPOSES,
     LOGIN,
+    LOGIN_CODE,
     RESET_CONFIRM,
     RESET_REQUEST,
     SIGNUP_CONFIRM,
@@ -28,7 +29,7 @@ def clock() -> FixedClock:
 
 
 def test_f5_presession_knows_the_four_t085_purposes(clock: FixedClock) -> None:
-    assert ALL_PURPOSES == {LOGIN, SIGNUP_REQUEST, SIGNUP_CONFIRM, RESET_REQUEST, RESET_CONFIRM}
+    assert ALL_PURPOSES == {LOGIN, LOGIN_CODE, SIGNUP_REQUEST, SIGNUP_CONFIRM, RESET_REQUEST, RESET_CONFIRM}
     csrf = PreSessionCsrf(clock, ALL_PURPOSES)
     cookie, token = csrf.issue(SIGNUP_REQUEST)
     assert csrf.verify(SIGNUP_REQUEST, cookie, token) == 0

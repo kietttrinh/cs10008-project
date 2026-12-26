@@ -175,10 +175,19 @@ class AuditPageVM:
 class LoginVM:
     error_code: str | None = None
     locked_until: str | None = None
-    require_totp: bool = False  # True only from T-099 (second login step)
+    require_totp: bool = False  # the password was right, ask for the code only: POST /auth/login/code (T-099)
     csrf_token: str = ""  # pre-session token for <meta name="csrf-token"> → X-CSRF-Token of the login POST (T-050)
     registration_open: bool = False  # show "Create an account" (T-085 §3.4: open and SMTP configured)
     password_reset_available: bool = False  # show "Forgot your password?" (T-085: SMTP configured)
+
+
+@dataclass(frozen=True)
+class SecurityVM:
+    """Two-step verification on ``/security`` (T-099); template: SV-UI. Never a secret or a code."""
+
+    totp_enabled: bool = False
+    enabled_at: str | None = None  # ISO 8601, UTC; the page formats it with ``tr.dt()``
+    recovery_codes_left: int = 0
 
 
 @dataclass(frozen=True)
