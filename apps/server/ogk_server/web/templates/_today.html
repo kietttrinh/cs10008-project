@@ -1,20 +1,5 @@
 {# _today.html — Owner: SV-UI · Task: T-043. Today KPIs, devices, Top 10 apps & websites. #}
-<section class="kpi-grid">
-  <div class="card kpi-card">
-    <span class="muted">{{ t('dash.reports.used_today') }}</span>
-    <strong class="kpi-value">{{ display.used_text }}</strong>
-    <div class="progress-track" role="progressbar" aria-valuenow="{{ display.quota_pct }}" aria-valuemin="0" aria-valuemax="100">
-      <div class="progress-fill" style="width: {{ display.quota_pct }}%"></div>
-    </div>
-    <span class="muted">{{ display.quota_text }}</span>
-  </div>
-
-  <div class="card kpi-card">
-    <span class="muted">{{ t('dash.reports.blocked_today') }}</span>
-    <strong class="kpi-value">{{ display.blocked_text }}</strong>
-  </div>
-</section>
-
+{% if display.is_today %}
 <section class="card">
   <h2>{{ t('dash.reports.devices_section') }}</h2>
   {% if display.devices %}
@@ -31,6 +16,7 @@
         {% endif %}
       </div>
       <span class="muted">{{ t('dash.reports.device_last_seen', when=dev.last_seen_text) }}</span>
+      {% if api_mode %}{% include '_device_actions.html' %}{% endif %}
     </div>
     {% endfor %}
   </div>
@@ -38,10 +24,29 @@
   <p class="muted">{{ t('dash.reports.no_devices') }}</p>
   {% endif %}
 </section>
+{% endif %}
+
+<section class="kpi-grid">
+  <div class="card kpi-card">
+    <span class="muted">{{ display.used_label }}</span>
+    <strong class="kpi-value">{{ display.used_text }}</strong>
+    {% if display.is_today %}
+    <div class="progress-track" role="progressbar" aria-valuenow="{{ display.quota_pct }}" aria-valuemin="0" aria-valuemax="100">
+      <div class="progress-fill" style="width: {{ display.quota_pct }}%"></div>
+    </div>
+    <span class="muted">{{ display.quota_text }}</span>
+    {% endif %}
+  </div>
+
+  <div class="card kpi-card">
+    <span class="muted">{{ display.blocked_label }}</span>
+    <strong class="kpi-value">{{ display.blocked_text }}</strong>
+  </div>
+</section>
 
 <section class="usage-columns">
   <div class="card">
-    <h2>{{ t('dash.reports.top_apps') }}</h2>
+    <h2>{{ display.apps_label }}</h2>
     {% if display.top_apps %}
     <div class="usage-list">
       {% for item in display.top_apps %}
@@ -56,12 +61,12 @@
       {% endfor %}
     </div>
     {% else %}
-    <p class="muted">{{ t('dash.reports.empty_apps') }}</p>
+    <p class="muted">{{ t('dash.reports.empty_apps') if display.is_today else t('dash.reports.no_data') }}</p>
     {% endif %}
   </div>
 
   <div class="card">
-    <h2>{{ t('dash.reports.top_domains') }}</h2>
+    <h2>{{ display.domains_label }}</h2>
     {% if display.top_domains %}
     <div class="usage-list">
       {% for item in display.top_domains %}
@@ -76,7 +81,7 @@
       {% endfor %}
     </div>
     {% else %}
-    <p class="muted">{{ t('dash.reports.empty_domains') }}</p>
+    <p class="muted">{{ t('dash.reports.empty_domains') if display.is_today else t('dash.reports.no_data') }}</p>
     {% endif %}
   </div>
 </section>

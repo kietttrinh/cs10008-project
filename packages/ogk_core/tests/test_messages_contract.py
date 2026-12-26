@@ -3,6 +3,7 @@
 import base64
 import json
 import os
+import uuid
 
 import pytest
 from ogk_core.protocol import messages as m
@@ -119,6 +120,29 @@ def test_f4_5_enroll_request_never_shows_the_code_in_logs() -> None:
     req = m.EnrollRequest(**VALID)
     assert "K7QM" not in repr(req)
     assert "K7QM" not in str(req)
+
+
+# --- ProfileBindRequest / ProfileBindResponse (T-110) ----------------------------------------
+
+
+def test_f4_1_bind_request_normalizes_and_hides_the_code() -> None:
+    req = m.ProfileBindRequest(code=" k7qm-2xpa ")
+    assert req.model_dump() == {"code": "K7QM2XPA"}
+    assert "K7QM" not in repr(req)
+
+
+@pytest.mark.parametrize("bad", [{}, {"code": "K7QM2XPU"}, {"code": "K" * 17}, {"code": "K7QM2XPA", "child_id": "x"}])
+def test_f4_1_bind_request_rejects_bad_input(bad: dict[str, str]) -> None:
+    """An account name, a SID or a child id can never be smuggled in: only the code crosses the network."""
+    with pytest.raises(ValidationError):
+        m.ProfileBindRequest.model_validate(bad)
+
+
+def test_f4_1_bind_response_tolerates_a_newer_server() -> None:
+    child = uuid.uuid4()
+    assert m.ProfileBindResponse.model_validate({"child_id": str(child), "later": 1}).child_id == child
+    with pytest.raises(ValidationError):
+        m.ProfileBindResponse.model_validate({})
 
 
 # --- EnrollResponse --------------------------------------------------------------------------

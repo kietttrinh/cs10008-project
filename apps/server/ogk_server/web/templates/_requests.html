@@ -2,13 +2,25 @@
 <section
   id="requests-panel"
   class="card"
+  data-api-mode="{{ '1' if api_mode else '0' }}"
+  {% if api_mode %}
+  data-child-id="{{ child_id }}"
+  data-request-ids="{{ display.requests | map(attribute='id') | join(',') }}"
+  data-pending-text="{{ t('dash.requests.pending', count=display.requests | length) if display.requests else '' }}"
+  data-msg-approved="{{ t('dash.reports.req_approved_toast') }}"
+  data-msg-rejected="{{ t('dash.reports.req_rejected_toast') }}"
+  data-err-closed="{{ t('dash.requests.err_closed') }}"
+  data-err-device="{{ t('dash.requests.err_device') }}"
+  data-err-limit="{{ t('dash.rules.err_limit') }}"
+  {% endif %}
   data-err-csrf="{{ t('auth.error.csrf_failed') }}"
   data-err-network="{{ t('dash.err.network') }}"
 >
-  <h2>{{ t('dash.reports.requests_section') }}</h2>
+  <h2 tabindex="-1">{{ t('dash.reports.requests_section') }}</h2>
   {% if partial_toast %}{% set toast = partial_toast %}{% include '_toast.html' %}{% endif %}
   <div class="toast toast-error" role="alert" data-requests-error hidden></div>
   {% if display.requests %}
+  {% if api_mode %}<p class="muted">{{ t('dash.cmd.visible_to_child') }}</p>{% endif %}
   <div class="rule-list">
     {% for req in display.requests %}
     <div class="rule-row">
@@ -20,6 +32,10 @@
         <span class="muted">{{ req.created_text }}</span>
       </div>
       <div class="inline-controls">
+        {% if api_mode %}
+        <button class="btn btn-primary" type="button" data-decision="approved" data-request-id="{{ req.id }}">{{ t('dash.reports.req_approve') }}</button>
+        <button class="btn btn-secondary" type="button" data-decision="rejected" data-request-id="{{ req.id }}">{{ t('dash.reports.req_reject') }}</button>
+        {% else %}
         <form method="post" action="/web/demo/requests/{{ req.id }}{{ lang_qs | default('') }}" data-request-form>
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <input type="hidden" name="decision" value="approve">
@@ -30,6 +46,7 @@
           <input type="hidden" name="decision" value="reject">
           <button class="btn btn-secondary" type="submit">{{ t('dash.reports.req_reject') }}</button>
         </form>
+        {% endif %}
       </div>
     </div>
     {% endfor %}
