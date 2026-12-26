@@ -1,12 +1,12 @@
 {# child.html — Owner: SV-UI · Task: T-043. Parent Today overview page (ChildTodayVM). #}
 {% extends 'base.html' %}
-{% block title %}{{ t('dash.reports.today_title', name=vm.name) }} · {{ t('app.name') }}{% endblock %}
+{% block title %}{{ display.title }} · {{ t('app.name') }}{% endblock %}
 {% block content %}
 <div class="page-head">
-  <h1>{{ t('dash.reports.today_title', name=vm.name) }}</h1>
+  <h1 data-report-title>{{ display.title }}</h1>
   <div class="tab-bar" role="tablist" aria-label="{{ t('dash.nav.label') }}">
-    <a class="tab-pill" href="/web/demo/today{{ lang_qs | default('') }}" aria-current="page">{{ t('dash.reports.tab_today') }}</a>
-    <a class="tab-pill" href="/web/demo/report-week{{ lang_qs | default('') }}">{{ t('dash.reports.tab_week') }}</a>
+    <a class="tab-pill" href="{{ urls.today }}{{ lang_qs | default('') }}" aria-current="page">{{ t('dash.reports.tab_today') }}</a>
+    <a class="tab-pill" href="{{ urls.week }}{{ lang_qs | default('') }}">{{ t('dash.reports.tab_week') }}</a>
   </div>
 </div>
 
@@ -28,11 +28,24 @@
   <p class="muted retention-note">{{ t('dash.reports.retention_note') }}</p>
 </div>
 
+{% if api_mode %}
+{# Outside the panel that the poll replaces, so a screen reader hears the change (T-104). #}
+<div role="status">
+  <a class="toast toast-info requests-jump" href="#requests-panel" data-requests-jump {% if not display.requests %}hidden{% endif %}>
+    {{- t('dash.requests.pending', count=display.requests | length) if display.requests else '' -}}
+  </a>
+</div>
+{% endif %}
 <div id="report-content">
   {% include '_today.html' %}
+  {% if api_mode %}<div role="status"><div data-requests-message hidden></div></div>{% endif %}
   {% include '_requests.html' %}
 </div>
 {% endblock %}
 {% block scripts %}
 <script src="/web/static/reports_charts.js" defer></script>
+{% if api_mode %}
+<script src="/web/static/requests_panel.js" defer></script>
+<script src="/web/static/device_actions.js" defer></script>
+{% endif %}
 {% endblock %}

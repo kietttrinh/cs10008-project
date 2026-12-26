@@ -10,13 +10,15 @@ from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from ogk_core.i18n.translator import Translator
 from ogk_server.application.ports import Actor, NotFound
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import DailyRollup
 from ogk_server.infra.uow import SqlUnitOfWork
+from ogk_server.web.report_presenter import present_today, present_week
 from ogk_server.web.reports import GetWeekReport
-from ogk_server.web.viewmodels import load_week
+from ogk_server.web.viewmodels import ChildTodayVM, WeekVM, load_week
 
 if TYPE_CHECKING:
     from conftest import AddPolicy, Seed
@@ -99,3 +101,34 @@ async def test_f3_2_week_does_not_leak_another_child(db: Database, seed: Seed, w
     await _row(db, other.child_id, TODAY, "leak.exe", 77)
     vm = await week(Actor.parent(mine.parent_id), mine.child_id)
     assert vm.seconds_per_day == [0] * 7
+
+
+# ---------- a chosen week (T-104) ----------
+async def test_f3_2_week_page_week_param(db: Database, seed: Seed, week: GetWeekReport) -> None:
+    family = await seed()
+    actor = Actor.parent(family.parent_id)
+    await _row(db, family.child_id, date(2026, 12, 6), "a.exe", 60)  # the Sunday that opens the week
+    await _row(db, family.child_id, date(2026, 12, 13), "a.exe", 900)  # the next Sunday: outside
+    vm = await week(actor, family.child_id, "2026-12-09")
+    assert (vm.days[0], vm.days[-1]) == ("2026-12-06", "2026-12-12")
+    assert vm.seconds_per_day == [60, 0, 0, 0, 0, 0, 0]
+    assert vm.max_day == "2026-12-19"
+    assert (await week(actor, family.child_id, "junk")).days[0] == "2026-12-13"  # the current week
+
+
+def test_f3_2_week_average_ignores_future_days() -> None:
+    days = [f"2026-12-{n}" for n in range(20, 27)]
+    vm = WeekVM("c", days, [3600, 1200, 0, 0, 0, 0, 0], {"games": 4800}, max_day="2026-12-21")
+    shown = present_week(vm, Translator(locale="en"))
+    assert shown.avg_text == "40 min"  # 80 minutes over the 2 days begun
+    assert [text for _, text in shown.day_rows] == ["60 min", "20 min"] + [
+        "No data"
+    ] * 5  # a day to come is not "0 min"
+
+
+def test_f3_2_no_data_is_not_zero() -> None:
+    tr = Translator(locale="en")
+    week_vm = WeekVM("c", ["2026-12-20"], [0], {"games": 0}, has_app_data=False)
+    assert present_week(week_vm, tr).total_text == "No data"
+    today_vm = ChildTodayVM("c", "An", 0, 3600, has_app_data=False)
+    assert present_today(today_vm, tr).used_text == "No data"

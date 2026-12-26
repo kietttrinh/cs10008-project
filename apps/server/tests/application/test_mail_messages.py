@@ -43,6 +43,13 @@ def test_f5_password_changed_mail_has_time_zone_and_contact_but_no_link(texts: M
     assert "http" not in mail.body  # no link: it cannot be copied into a lookalike phishing mail
 
 
+def test_f5_totp_disabled_mail_has_time_and_contact_but_no_link(texts: MailTexts) -> None:
+    mail = texts.totp_disabled("lan@example.test", "vi", WHEN)
+    assert (mail.purpose, mail.subject) == ("totp_disabled", "OGK: đã tắt xác minh hai bước")
+    assert "14:05 12/12/2026 (UTC+07:00)" in mail.body and "0900 000 000" in mail.body
+    assert "http" not in mail.body
+
+
 def test_f5_unknown_locale_falls_back_to_vietnamese(texts: MailTexts) -> None:
     assert texts.reset("lan@example.test", "fr", LINK, minutes=5).subject == "OGK: đặt lại mật khẩu"
 
