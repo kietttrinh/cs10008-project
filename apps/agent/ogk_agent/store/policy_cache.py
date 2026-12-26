@@ -39,7 +39,17 @@ class PolicyCache:
 
     def __init__(self, path: Path) -> None:
         self._path = path
-        self._floor_path = path.with_name("policy.floor")
+        # Derive the floor file from the cache file name so siblings in one folder never share a floor,
+        # while the legacy single-child `policy.json` keeps using `policy.floor` (T-084).
+        self._floor_path = path.with_suffix(".floor")
+
+    @property
+    def floor_path(self) -> Path:
+        """Path to the rollback floor file paired with this cache.
+
+        Owner: SV-Client · Task: T-084
+        """
+        return self._floor_path
 
     def save(self, envelope: SignedEnvelope) -> None:
         """Keep the old envelope if the new one is too large to read back."""

@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 from ogk_agent.service.status import StatusWriter
-from ogk_agent.store.atomic import read_bytes_with_retry, replace_with_retry
+from ogk_agent.store.atomic import read_bytes_with_retry, replace_with_retry, write_bytes_atomic
 from ogk_agent.store.request_store import RequestStore
 from ogk_agent.store.state_store import AgentState, StateStore
 
@@ -136,3 +136,20 @@ def test_t100_request_store_load_survives_a_read_during_a_replace(
     _flaky_open(monkeypatch, tmp_path / "requests.json", failures=2)
     assert store.load() == []
     assert store.health_code == "ok"
+
+
+def test_write_bytes_atomic_writes_file_and_cleans_stale_temp_siblings(tmp_path: Path) -> None:
+    target = tmp_path / "data.json"
+    stale = tmp_path / f"data.json.{'a' * 32}.tmp"
+    other_file_tmp = tmp_path / f"other.json.{'b' * 32}.tmp"
+    non_hex_tmp = tmp_path / "data.json.nothex.tmp"
+    stale.write_bytes(b"old-temp")
+    other_file_tmp.write_bytes(b"other-temp")
+    non_hex_tmp.write_bytes(b"keep-temp")
+
+    write_bytes_atomic(target, b'{"ok": true}')
+
+    assert target.read_bytes() == b'{"ok": true}'
+    assert not stale.exists()
+    assert other_file_tmp.exists()
+    assert non_hex_tmp.exists()
