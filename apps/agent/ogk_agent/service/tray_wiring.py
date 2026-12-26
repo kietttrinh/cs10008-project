@@ -1,6 +1,6 @@
 """Build the modules that talk to the tray, in the order the NT1 gate and the lock need.
 
-Owner: SV-Client · Task: T-015, T-090
+Owner: SV-Client · Task: T-015, T-090, T-098
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from ogk_agent.ipc.pipe_server import PipeServer
 from ogk_agent.ipc.tray_status import StatusProvider, TodayProvider
 from ogk_agent.modules.base import AgentContext, Module
 from ogk_agent.modules.lock_coordinator import LockCoordinator
-from ogk_agent.modules.tray_bridge import BridgeTimings, TrayBridge
+from ogk_agent.modules.tray_bridge import BridgeTimings, ChangesInputs, TrayBridge
 from ogk_agent.modules.tray_launcher import UnavailableTrayLauncher
 from ogk_agent.modules.tray_supervisor import TraySupervisor
 from ogk_agent.platform.ports import TrayLauncher
@@ -41,21 +41,21 @@ def build_tray_modules(
     sessions: SessionInfo,
     status: StatusProvider,
     today: TodayProvider,
+    changes: ChangesInputs | None = None,
     lock_mode: Literal["windows", "overlay"],
     server: PipeServer,
+    child_at_console: Callable[[], str | None] | None = None,
 ) -> list[Module]:
     """Build the tray supervisor before the bridge, then start it after the pipe opens.
 
-    Owner: SV-Client · Task: T-101
+    `changes` (log and policy probe) lets the bridge answer the changes query; without it, no reply.
+
+    Owner: SV-Client · Task: T-101, T-098
     """
     supervisor = TraySupervisor(bus, ctx, launcher=_tray_launcher(), sessions=sessions)
     presenter = PipeLockPresenter()
     coordinator = (
-        LockCoordinator(
-            bus, ctx, presenter=presenter, request_tray=supervisor.request_recovery, gate=gate, session_info=sessions
-        )
-        if lock_mode == "overlay"
-        else None
+        _overlay_coordinator(bus, ctx, gate, sessions, supervisor, presenter) if lock_mode == "overlay" else None
     )
     bridge = TrayBridge(
         bus,
@@ -64,15 +64,31 @@ def build_tray_modules(
         sessions=sessions,
         status=status,
         today=today,
+        changes=changes,
         send_lock_now=lock_mode == "windows",
         timings=BridgeTimings(hello_sec=10),
         admit_hello=supervisor.admit_hello,
         commit_hello=supervisor.commit_hello,
+        child_at_console=child_at_console,
     )
     if coordinator is None:
         return [bridge, supervisor]
     presenter.bind(bridge.send)
     return [bridge, supervisor, coordinator]
+
+
+def _overlay_coordinator(
+    bus: EventBus,
+    ctx: AgentContext,
+    gate: EnforcementGate,
+    sessions: SessionInfo,
+    supervisor: TraySupervisor,
+    presenter: PipeLockPresenter,
+) -> LockCoordinator:
+    """The coordinator that shows the lock itself (overlay mode); the tray only draws what it is told."""
+    return LockCoordinator(
+        bus, ctx, presenter=presenter, request_tray=supervisor.request_recovery, gate=gate, session_info=sessions
+    )
 
 
 def _tray_launcher() -> TrayLauncher:

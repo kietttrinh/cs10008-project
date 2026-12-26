@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from ogk_core.protocol.messages import SignedEnvelope
 
-from ogk_agent.store.atomic import replace_with_retry
+from ogk_agent.store.atomic import read_bytes_with_retry, replace_with_retry
 
 MAX_CACHE_BYTES = 8 * 1024 * 1024
 _MAX_FLOOR_BYTES = 128  # The file only needs room for a single version number.
@@ -37,9 +37,22 @@ class PolicyCache:
     Owner: SV-Client · Task: T-010
     """
 
+    # True only for the fallback of a failed storage migration (`store/child_storage.py`).
+    floor_unknown = False
+
     def __init__(self, path: Path) -> None:
         self._path = path
-        self._floor_path = path.with_name("policy.floor")
+        # Derive the floor file from the cache file name so siblings in one folder never share a floor,
+        # while the legacy single-child `policy.json` keeps using `policy.floor` (T-084).
+        self._floor_path = path.with_suffix(".floor")
+
+    @property
+    def floor_path(self) -> Path:
+        """Path to the rollback floor file paired with this cache.
+
+        Owner: SV-Client · Task: T-084
+        """
+        return self._floor_path
 
     def save(self, envelope: SignedEnvelope) -> None:
         """Keep the old envelope if the new one is too large to read back."""
@@ -50,18 +63,41 @@ class PolicyCache:
 
     def save_floor(self, version: int) -> None:
         """Store the minimum accepted version separately so replacing the envelope leaves it intact."""
+        # The marker of `load_floor` is never stored and an unread floor is never lowered. Saying so
+        # lets the caller report it and try again, instead of believing the floor is on disk.
+        if version == _MAX_FLOOR_VERSION or self.floor_unreadable:
+            raise OSError("policy_floor_unreadable")
         clamped = min(max(version, 0), _MAX_FLOOR_VERSION)
         self._write(self._floor_path, json.dumps({"version": clamped}).encode("utf-8"))
 
+    @property
+    def floor_unreadable(self) -> bool:
+        """Held open right now: no policy can be judged until it can be read (T-084)."""
+        return self.read_floor() is None
+
     def load_floor(self) -> int:
-        """Use zero if the floor is missing or unreadable so older installations can start."""
+        """Zero for a missing or damaged floor; the highest version while it cannot be read."""
+        floor = self.read_floor()
+        return _MAX_FLOOR_VERSION if floor is None else floor
+
+    def read_floor(self) -> int | None:
+        """The stored floor, or None when the file is there but cannot be read.
+
+        Read it once per decision: a scanner may take or release the file between two reads.
+
+        Owner: SV-Client · Task: T-084
+        """
         try:
-            with self._floor_path.open("rb") as handle:
-                raw = handle.read(_MAX_FLOOR_BYTES + 1)
+            raw = read_bytes_with_retry(self._floor_path, limit=_MAX_FLOOR_BYTES)
+        except FileNotFoundError:
+            return 0
+        except OSError:
+            return None
+        try:
             if len(raw) > _MAX_FLOOR_BYTES:
                 return 0
             data = json.loads(raw)
-        except (OSError, ValueError, RecursionError):
+        except (ValueError, RecursionError):
             return 0
         if not isinstance(data, dict) or set(data) != {"version"} or type(data["version"]) is not int:
             return 0

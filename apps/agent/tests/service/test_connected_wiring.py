@@ -8,39 +8,48 @@ import socket
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
 import uvicorn
+from devkit import dev_server
 from devkit.dev_server import DevServerState, create_app
 from devkit.make_dev_ca import DevCaBundle, generate_dev_ca
 from devkit.provision import provision_device
+from ogk_agent.modules.child_requests import ChildRequestService
 from ogk_agent.modules.command_channel import CommandChannel
 from ogk_agent.modules.policy_engine import PolicyEngine
 from ogk_agent.modules.screen_time import ScreenTimeMeter
 from ogk_agent.modules.sync_client import SyncClient
+from ogk_agent.modules.tray_bridge import TrayBridge
 from ogk_agent.platform.fake.clock import FakeClock
 from ogk_agent.platform.fake.dns_config import FakeDnsConfigurator
+from ogk_agent.platform.fake.pipe import FakePipeConnection, FakePipeServer
 from ogk_agent.platform.fake.secrets import FakeSecretStore
 from ogk_agent.platform.fake.session import FakeSessionInfo
 from ogk_agent.platform.windows import secrets as windows_secrets
 from ogk_agent.service import agent as agent_module
 from ogk_agent.service.bus_messages import (
     AppBlocked,
+    ChildRequested,
     CommandReceived,
     ForegroundChanged,
     LockRequested,
     PolicyActivated,
+    RequestAnswered,
     TrayConnected,
     TrayLost,
     UserInput,
 )
 from ogk_agent.store.outbox import Outbox
-from ogk_agent.store.state_store import StateStore
+from ogk_agent.store.request_store import RequestStore, StoredRequest
+from ogk_agent.store.state_store import MAX_EXTRA_MINUTES, StateStore
+from ogk_core.crypto.signing import sign
 from ogk_core.domain.schedule import Schedule
+from ogk_core.protocol import ipc
 from ogk_core.protocol.messages import SignedEnvelope
 from structlog.testing import capture_logs
 
@@ -270,12 +279,33 @@ async def test_f4_2_signed_purge_empties_the_wired_outbox(production: Path, monk
         assert await ack_for(rig.state, purge) == ("done", "")
 
 
-async def test_nt2_purge_clears_ledger_keeps_counters(production: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    store = StateStore(production / "state.json")
-    clock = FakeClock(datetime.now(UTC))
+def one_hour_clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
+    """A PC clock and a lab server clock, both moved away from an hour edge by the same amount.
+
+    The agent takes its hours from the server, so moving the PC clock alone changes nothing.
+
+    Owner: SV-Client · Task: T-084
+    """
+    now = datetime.now(UTC)
+    start = away_from_hour_edge(now)
+    shift, real_now = start - now, datetime.now
+
+    class ServerTime(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:  # type: ignore[override]
+            return real_now(tz) + shift
+
+    monkeypatch.setattr(dev_server, "datetime", ServerTime)
+    clock = FakeClock(start)
     monkeypatch.setattr(agent_module, "SystemClock", lambda: clock)
+    return clock
+
+
+async def test_nt2_purge_clears_ledger_keeps_counters(production: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = one_hour_clock(monkeypatch)
     budgets: list[dict[str, str | int]] = [{"category": "games", "minutes": 45}]
     async with provisioned(production, monkeypatch, loopback=False) as rig, enforcing(rig, budgets=budgets):
+        store = StateStore(production / "state" / f"{rig.child_id}.json")
         channel = next(module for module in rig.agent.modules if isinstance(module, CommandChannel))
         meter = next(module for module in rig.agent.modules if isinstance(module, ScreenTimeMeter))
         await rig.agent.bus.publish(ForegroundChanged("game.exe", "games"))
@@ -325,8 +355,7 @@ def test_t103_away_from_hour_edge_keeps_thirty_seconds_in_one_bucket(minute: int
 async def test_f3_1_wired_meter_writes_app_stop_to_the_outbox(
     production: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    clock = FakeClock(away_from_hour_edge(datetime.now(UTC)))
-    monkeypatch.setattr(agent_module, "SystemClock", lambda: clock)
+    clock = one_hour_clock(monkeypatch)
     async with provisioned(production, monkeypatch, loopback=False) as rig, enforcing(rig):
         meter = next(module for module in rig.agent.modules if isinstance(module, ScreenTimeMeter))
         if not meter.ctx.trusted_time.has_server_time():
@@ -475,3 +504,394 @@ async def check_refusals(
         ("rejected", "gate_closed"),
         ("rejected", "no_policy"),
     ]
+
+
+def signed_request_command(
+    rig: Provisioned, request_id: str, *, minutes: int | None = None, expired: bool = False, approve: bool = False
+) -> SignedEnvelope:
+    """Use the provisioned key so the command passes through real verification.
+
+    Owner: SV-Client · Task: T-100
+    """
+    now = rig.agent.ctx.trusted_time.now()
+    kind = "request_decided" if minutes is None else "add_minutes"
+    args: dict[str, object] = {"request_id": request_id}
+    if minutes is None:
+        args.update(decision="approved" if approve else "rejected", reason_code="by_parent")
+    else:
+        args["minutes"] = minutes
+    deadline = now - timedelta(seconds=1) if expired else now + timedelta(minutes=5)
+    body = {
+        "cmd_id": str(uuid4()),
+        "device_id": str(rig.device_id),
+        "child_id": str(rig.child_id),
+        "kind": kind,
+        "args": args,
+        "issued_at": (now - timedelta(minutes=1)).isoformat(),
+        "not_after": deadline.isoformat(),
+    }
+    return sign(rig.state.signing_key, body, rig.state.kid)
+
+
+async def deliver(rig: Provisioned, envelope: SignedEnvelope) -> tuple[str, str]:
+    """Wait for the verified command to report its outcome to the server.
+
+    Owner: SV-Client · Task: T-100
+    """
+    channel = next(module for module in rig.agent.modules if isinstance(module, CommandChannel))
+    await channel.handle_envelope(envelope)
+    return await ack_for(rig.state, envelope)
+
+
+@pytest.fixture
+async def request_rig(
+    production: Path, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[tuple[Provisioned, RequestStore, StoredRequest, asyncio.Queue[RequestAnswered]]]:
+    """Seed the store so decision tests can start with a pending request.
+
+    Owner: SV-Client · Task: T-100
+    """
+    async with provisioned(production, monkeypatch, loopback=False) as rig:
+        store = RequestStore(production / "requests.json")
+        entry = StoredRequest(
+            eid=str(uuid4()),
+            child_id=str(rig.child_id),
+            kind="more_time",
+            minutes=15,
+            reason="homework",
+            state="sent",
+            created_at=datetime.now(UTC),
+        )
+        store.save([entry])
+        answers: asyncio.Queue[RequestAnswered] = asyncio.Queue()
+        rig.agent.bus.subscribe(RequestAnswered, answers.put)
+        yield rig, store, entry, answers
+
+
+RequestRig = tuple[Provisioned, RequestStore, StoredRequest, asyncio.Queue[RequestAnswered]]
+
+
+async def test_nt3_decision_reaches_tray(request_rig: RequestRig) -> None:
+    rig, store, entry, answers = request_rig
+    stored_at_offer: list[str] = []
+
+    async def read_disk(answer: RequestAnswered) -> None:
+        if answer.status != "pending":
+            stored_at_offer.append(store.load()[0].state)
+
+    rig.agent.bus.subscribe(RequestAnswered, read_disk)
+    async with enforcing(rig):
+        assert await deliver(rig, signed_request_command(rig, entry.eid)) == ("done", "")
+        answer = await terminal_answer(answers)
+        assert (answer.request_id, answer.status, answer.reason_code) == (entry.eid, "rejected", "by_parent")
+        assert stored_at_offer == ["decided"]
+
+
+async def test_nt3_request_decision_grants_nothing(request_rig: RequestRig) -> None:
+    rig, store, entry, _answers = request_rig
+    meter = next(module for module in rig.agent.modules if isinstance(module, ScreenTimeMeter))
+    async with enforcing(rig):
+        before = meter.snapshot()["remaining_sec"]
+        assert await deliver(rig, signed_request_command(rig, entry.eid, approve=True)) == ("done", "")
+        assert store.load()[0].state == "sent"
+        assert meter.snapshot()["remaining_sec"] == before
+        assert await deliver(rig, signed_request_command(rig, entry.eid, minutes=12)) == ("done", "")
+        assert store.load()[0].decision_minutes == 12
+        assert meter.snapshot()["remaining_sec"] == before + 12 * 60
+
+
+@pytest.mark.parametrize("refusal", ["gate_closed", "no_policy", "expired"])
+async def test_nt3_refused_add_minutes_is_not_shown_as_approved(request_rig: RequestRig, refusal: str) -> None:
+    rig, store, entry, answers = request_rig
+    context = running(rig.agent) if refusal == "no_policy" else enforcing(rig)
+    async with context:
+        if refusal == "gate_closed":
+            await rig.agent.bus.publish(TrayLost(1))
+        elif refusal == "no_policy":
+            engine = next(module for module in rig.agent.modules if isinstance(module, PolicyEngine))
+            engine.active_policy = None  # Suppress the fallback policy to exercise the refusal.
+            await rig.agent.bus.publish(TrayConnected(1))
+            rig.agent.ctx.trusted_time.sync(rig.agent.ctx.clock.wall())
+        grant = signed_request_command(rig, entry.eid, minutes=15, expired=refusal == "expired")
+        assert await deliver(rig, grant) == ("rejected", refusal)
+        stored = store.load()[0]
+        assert (stored.decision, stored.decision_minutes, stored.reason_code) == ("rejected", None, "not_applied")
+        if refusal == "gate_closed":
+            await rig.agent.bus.publish(TrayConnected(1))
+        answer = await terminal_answer(answers)
+        assert (answer.status, answer.reason_code) == ("rejected", "not_applied")
+
+
+async def terminal_answer(answers: asyncio.Queue[RequestAnswered]) -> RequestAnswered:
+    """Ignore pending replays while waiting for the first decision.
+
+    Owner: SV-Client · Task: T-100
+    """
+    async with asyncio.timeout(5):
+        while (answer := await answers.get()).status == "pending":
+            pass
+        return answer
+
+
+async def test_nt3_request_decided_is_accepted_without_a_tray(request_rig: RequestRig) -> None:
+    rig, store, entry, answers = request_rig
+    async with running(rig.agent):
+        rig.agent.ctx.trusted_time.sync(rig.agent.ctx.clock.wall())
+        assert await deliver(rig, signed_request_command(rig, entry.eid)) == ("done", "")
+        assert store.load()[0].state == "decided"
+        assert answers.empty()
+        await rig.agent.bus.publish(TrayConnected(1))
+        assert (await terminal_answer(answers)).request_id == entry.eid
+
+
+async def test_nt3_unknown_or_replayed_decision_is_ignored(request_rig: RequestRig) -> None:
+    rig, store, entry, answers = request_rig
+    async with enforcing(rig):
+        assert await deliver(rig, signed_request_command(rig, str(uuid4()))) == ("done", "")
+        command = signed_request_command(rig, entry.eid)
+        tampered = command.model_copy(update={"body": command.body | {"not_after": command.body["issued_at"]}})
+        channel = next(module for module in rig.agent.modules if isinstance(module, CommandChannel))
+        await channel.handle_envelope(tampered)
+        assert store.load()[0].state == "sent"
+        assert await deliver(rig, command) == ("done", "")
+        assert (await terminal_answer(answers)).request_id == entry.eid
+        await channel.handle_envelope(command)
+        assert answers.empty()
+        assert sum(ack.cmd_id == command.body["cmd_id"] for ack in rig.state.acks) == 1
+
+
+async def test_nt3_reissued_decision_is_idempotent(request_rig: RequestRig) -> None:
+    rig, store, entry, answers = request_rig
+    async with enforcing(rig):
+        assert await deliver(rig, signed_request_command(rig, entry.eid)) == ("done", "")
+        await terminal_answer(answers)
+        after_first = store.load()
+        assert await deliver(rig, signed_request_command(rig, entry.eid)) == ("done", "")
+        assert store.load() == after_first
+        assert answers.empty()
+
+
+async def test_nt3_failed_decision_write_is_acknowledged_as_rejected(
+    request_rig: RequestRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig, store, entry, _answers = request_rig
+
+    def disk_full(_store: RequestStore, _entries: list[StoredRequest]) -> None:
+        raise OSError("disk full")
+
+    async with enforcing(rig):
+        monkeypatch.setattr(RequestStore, "save", disk_full)
+        assert await deliver(rig, signed_request_command(rig, entry.eid)) == ("rejected", "execution_failed")
+        assert store.load()[0].state == "sent"
+
+
+def meter_of(rig: Provisioned) -> ScreenTimeMeter:
+    return next(module for module in rig.agent.modules if isinstance(module, ScreenTimeMeter))
+
+
+async def test_nt3_granted_minutes_are_on_disk_before_the_answer(request_rig: RequestRig, production: Path) -> None:
+    """A power cut right after the answer must not take back the time the child was promised."""
+    rig, _store, entry, _answers = request_rig
+    async with enforcing(rig):
+        assert await deliver(rig, signed_request_command(rig, entry.eid, minutes=12)) == ("done", "")
+        saved = StateStore(production / "state" / f"{rig.child_id}.json").load().state
+        assert saved is not None
+        assert saved.extra_minutes_today == 12
+
+
+async def test_nt3_one_request_gives_time_once(request_rig: RequestRig) -> None:
+    rig, store, entry, _answers = request_rig
+    async with enforcing(rig):
+        first, second = (signed_request_command(rig, entry.eid, minutes=12) for _ in range(2))
+        before = meter_of(rig).snapshot()["remaining_sec"]
+        await asyncio.gather(deliver(rig, first), deliver(rig, second))
+        assert meter_of(rig).snapshot()["remaining_sec"] == before + 12 * 60
+        assert store.load()[0].decision_minutes == 12
+
+
+async def test_nt3_grant_that_adds_nothing_is_refused_and_keeps_the_parent_lock(request_rig: RequestRig) -> None:
+    rig, store, entry, _answers = request_rig
+    async with enforcing(rig):
+        channel = next(module for module in rig.agent.modules if isinstance(module, CommandChannel))
+        meter = meter_of(rig)
+        meter._extra_minutes = MAX_EXTRA_MINUTES
+        await channel.handle_envelope(rig.state.issue_command(rig.device_id, "lock", None))
+        assert meter._overrides.lock_by is not None
+        assert await deliver(rig, signed_request_command(rig, entry.eid, minutes=12)) == ("rejected", "not_applied")
+        assert meter._overrides.lock_by is not None
+        assert store.load()[0].reason_code == "not_applied"
+
+
+async def test_nt3_minutes_never_answer_a_block_report(request_rig: RequestRig) -> None:
+    rig, store, entry, _answers = request_rig
+    report = entry.model_copy(update={"kind": "wrong_block", "subject": "site.example", "minutes": 0, "reason": None})
+    store.save([report])
+    async with enforcing(rig):
+        before = meter_of(rig).snapshot()["remaining_sec"]
+        assert await deliver(rig, signed_request_command(rig, entry.eid, minutes=12)) == ("rejected", "not_applied")
+        assert meter_of(rig).snapshot()["remaining_sec"] == before
+        assert store.load()[0].state == "sent"
+
+
+async def test_nt3_decision_before_the_store_is_loaded_is_rejected(
+    request_rig: RequestRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unread file is not an empty one: "done" would lose the decision for good."""
+    rig, _store, entry, _answers = request_rig
+
+    def busy(_store: RequestStore) -> list[StoredRequest]:
+        raise PermissionError("in use")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(RequestStore, "load", busy)
+        async with running(rig.agent):
+            rig.agent.ctx.trusted_time.sync(rig.agent.ctx.clock.wall())
+            command = signed_request_command(rig, entry.eid)
+            assert await deliver(rig, command) == ("rejected", "execution_failed")
+
+
+async def test_nt2_purge_removes_the_childs_requests(request_rig: RequestRig, production: Path) -> None:
+    rig, store, entry, answers = request_rig
+    damaged = production / "requests.json.corrupt-1"
+    damaged.write_text("old copy", encoding="utf-8")
+    async with enforcing(rig):
+        channel = next(module for module in rig.agent.modules if isinstance(module, CommandChannel))
+        purge = rig.state.issue_command(rig.device_id, "purge", None)
+        await channel.handle_envelope(purge)
+        assert await ack_for(rig.state, purge) == ("done", "")
+        assert store.load() == []
+        assert not damaged.exists()
+        answer = await terminal_answer(answers)  # the tray must stop waiting for it
+        assert (answer.request_id, answer.status, answer.reason_code) == (entry.eid, "rejected", "expired")
+
+
+async def test_nt2_purge_is_not_acknowledged_while_requests_remain(
+    request_rig: RequestRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig, store, _entry, _answers = request_rig
+
+    def disk_full(_store: RequestStore, _entries: list[StoredRequest]) -> None:
+        raise OSError("disk full")
+
+    async with enforcing(rig):
+        monkeypatch.setattr(RequestStore, "save", disk_full)
+        channel = next(module for module in rig.agent.modules if isinstance(module, CommandChannel))
+        purge = rig.state.issue_command(rig.device_id, "purge", None)
+        await channel.handle_envelope(purge)
+        assert await ack_for(rig.state, purge) == ("rejected", "execution_failed")
+        assert len(store.load()) == 1
+
+
+async def test_nt2_requests_of_another_child_are_dropped_at_start(request_rig: RequestRig) -> None:
+    """After the PC was given to another child, nothing of the first one may be sent or shown."""
+    rig, store, entry, answers = request_rig
+    store.save([entry.model_copy(update={"child_id": str(uuid4()), "state": "queued"})])
+    async with enforcing(rig):
+        assert store.load() == []
+        assert not rig.state.child_requests
+        assert answers.empty()
+
+
+async def test_nt3_heartbeat_command_is_finished_before_the_client_closes(
+    request_rig: RequestRig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The heartbeat may still bring a command after the channel stopped: shutdown waits for it."""
+    rig, store, entry, _answers = request_rig
+    entered = asyncio.Event()
+    real = ChildRequestService.decide
+
+    async def slow(self: ChildRequestService, *args: object, **kwargs: object) -> bool:
+        entered.set()
+        await asyncio.sleep(0.1)
+        return await real(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ChildRequestService, "decide", slow)
+    sync = next(module for module in rig.agent.modules if isinstance(module, SyncClient))
+    channel = next(module for module in rig.agent.modules if isinstance(module, CommandChannel))
+    async with enforcing(rig):
+        await channel.stop()
+        delivery = asyncio.create_task(sync._handle_command(signed_request_command(rig, entry.eid)))
+        await entered.wait()
+        await sync.stop()
+        assert store.load()[0].state == "decided"
+        await delivery
+
+
+async def next_request_update(client: FakePipeConnection) -> ipc.RequestUpdate:
+    """Skip status and usage frames while waiting for a request answer.
+
+    Owner: SV-Client · Task: T-100
+    """
+    async with asyncio.timeout(5):
+        while not isinstance(frame := await client.next_message(), ipc.RequestUpdate):
+            pass
+        return frame
+
+
+@asynccontextmanager
+async def request_tray(agent: agent_module.Agent) -> AsyncIterator[FakePipeConnection]:
+    """Use the real bridge with a fake pipe so the test runs without Windows.
+
+    Owner: SV-Client · Task: T-100
+    """
+    meter = next(module for module in agent.modules if isinstance(module, ScreenTimeMeter))
+    server = FakePipeServer()
+    bridge = TrayBridge(
+        agent.bus,
+        agent.ctx,
+        server=server,
+        sessions=FakeSessionInfo(active=1),
+        status=meter.snapshot,
+        today=meter.today_rows,
+        send_lock_now=True,
+    )
+    await bridge.start()
+    try:
+        client = server.connect(1)
+        client.client_send_message(ipc.Hello(session_id=1, tray_version="1"))
+        yield client
+    finally:
+        await bridge.stop()
+
+
+async def test_nt3_production_posts_a_tray_request_and_returns_the_signed_decision(
+    production: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with provisioned(production, monkeypatch, loopback=False) as rig, running(rig.agent):
+        async with request_tray(rig.agent) as client:
+            client.client_send_message(ipc.ChildRequest(kind="more_time", minutes=15, reason="homework"))
+            pending = await next_request_update(client)
+            assert pending.status == "pending"
+            await eventually(lambda: bool(rig.state.child_requests))
+            assert rig.state.child_requests == [
+                {
+                    "device_id": str(rig.device_id),
+                    "child_id": str(rig.child_id),
+                    "eid": pending.request_id,
+                    "kind": "more_time",
+                    "minutes": 15,
+                    "reason": "homework",
+                }
+            ]
+            rig.agent.ctx.trusted_time.sync(rig.agent.ctx.clock.wall())
+            assert await deliver(rig, signed_request_command(rig, pending.request_id)) == ("done", "")
+            update = await next_request_update(client)
+            assert (update.request_id, update.status, update.reason_code) == (
+                pending.request_id,
+                "rejected",
+                "by_parent",
+            )
+
+
+@pytest.mark.parametrize("has_child", [True, False])
+async def test_nt3_production_without_sync_answers_unavailable(production: Path, has_child: bool) -> None:
+    if has_child:
+        (production / "config.toml").write_text(f'child_id = "{uuid4()}"\n', encoding="utf-8")
+    agent = agent_module.build_production_agent(platform="darwin")
+    answers: asyncio.Queue[RequestAnswered] = asyncio.Queue()
+    agent.bus.subscribe(RequestAnswered, answers.put)
+    async with running(agent):
+        await agent.bus.publish(ChildRequested("more_time", "", 15, "homework", 1))
+        answer = await terminal_answer(answers)
+        assert (answer.status, answer.reason_code) == ("rejected", "unavailable")
+        assert not (production / "requests.json").exists()

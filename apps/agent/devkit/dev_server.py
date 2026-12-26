@@ -43,7 +43,20 @@ from fastapi import (
 from fastapi.responses import JSONResponse
 from ogk_core.crypto.signing import sign
 from ogk_core.domain.events import UsageEvent
-from ogk_core.protocol.messages import EventBatch, EventBatchReceipt, Heartbeat, HeartbeatResponse, SignedEnvelope
+from ogk_core.protocol.messages import (
+    CONTRACT_VERSION,
+    CROCKFORD_ALPHABET,
+    DEPROVISION,
+    ENROLL_CODE_LEN,
+    MAX_PROFILES_PER_DEVICE,
+    ChildRequestUpload,
+    EventBatch,
+    EventBatchReceipt,
+    Heartbeat,
+    HeartbeatResponse,
+    SignedEnvelope,
+    normalize_enroll_code,
+)
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 log = structlog.get_logger()
@@ -62,15 +75,6 @@ class CommandAckIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     result: Literal["done", "rejected"]
     code: str = Field(default="", max_length=64)
-
-
-class ChildRequestIn(BaseModel):
-    """Payload sent by the agent when the child asks for time or reports a wrong block."""
-
-    model_config = ConfigDict(extra="forbid")
-    kind: Literal["more_time", "wrong_block"]
-    subject: str = Field(min_length=1, max_length=253)
-    minutes: int = Field(default=0, ge=0, le=480)
 
 
 class TokenRefreshIn(BaseModel):
@@ -104,6 +108,7 @@ class DevCommandIn(BaseModel):
     kind: CommandKind
     minutes: int | None = Field(default=None, ge=1, le=480)
     device_id: uuid.UUID | None = None
+    child_id: uuid.UUID | None = None  # default: the device's first child
 
     @model_validator(mode="after")
     def _check_minutes_rule(self) -> DevCommandIn:
@@ -125,20 +130,60 @@ class AckRecord(BaseModel):
     acked_at: datetime
 
 
+class DevProfileCodeIn(BaseModel):
+    """Development-only request to issue a single-use profile binding code."""
+
+    model_config = ConfigDict(extra="forbid")
+    child_id: uuid.UUID
+
+
+class DevDeprovisionIn(BaseModel):
+    """Development-only request to unbind a child and queue a signed `deprovision`."""
+
+    model_config = ConfigDict(extra="forbid")
+    device_id: uuid.UUID | None = None
+    child_id: uuid.UUID
+
+
+class BindProfileIn(BaseModel):
+    """Payload for `POST /api/v1/devices/{did}/profiles` carrying a pairing code."""
+
+    model_config = ConfigDict(extra="forbid")
+    code: str = Field(max_length=16, repr=False)
+
+
+@dataclass
+class ProfileCodeRecord:
+    """In-memory single-use pairing code for adding a child profile to a device.
+
+    Owner: SV-Client · Task: T-084
+    """
+
+    child_id: uuid.UUID
+    expires_at: datetime
+    used_by_device: uuid.UUID | None = None
+
+
 @dataclass
 class DeviceRecord:
     """In-memory credentials and pending commands for one provisioned device.
 
-    Owner: SV-Client · Tasks: T-014, T-045
+    Owner: SV-Client · Tasks: T-014, T-045, T-084
     """
 
     device_id: uuid.UUID
     child_id: uuid.UUID
+    child_ids: list[uuid.UUID] = field(default_factory=list)
     revoked: bool = False
     access_tokens: set[str] = field(default_factory=set)
     active_refresh_tokens: set[str] = field(default_factory=set)
     used_refresh_tokens: set[str] = field(default_factory=set)
     pending_commands: dict[uuid.UUID, SignedEnvelope] = field(default_factory=dict)
+    removals: dict[uuid.UUID, set[uuid.UUID]] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not self.child_ids:
+            self.child_ids = [self.child_id]
 
 
 class WsHub:
@@ -215,6 +260,9 @@ class DevServerState:
         self.devices: dict[uuid.UUID, DeviceRecord] = {}
         self.policy_version: int = 0
         self.current_policy: SignedEnvelope | None = None
+        self.policies: dict[uuid.UUID, SignedEnvelope] = {}
+        self.policy_versions: dict[uuid.UUID, int] = {}
+        self.profile_codes: dict[str, ProfileCodeRecord] = {}
         self.seen_events: dict[uuid.UUID, UsageEvent] = {}
         self.acks: list[AckRecord] = []
         self.child_requests: list[dict[str, Any]] = []
@@ -286,15 +334,90 @@ class DevServerState:
         return None
 
     def publish_policy(self, body: dict[str, Any]) -> SignedEnvelope:
-        """Sign and publish a policy body whose integer `version` strictly increases."""
+        """Sign and publish a policy body whose integer `version` strictly increases per child."""
         raw_version = body.get("version")
-        if type(raw_version) is not int or raw_version <= self.policy_version:
+        raw_child = body.get("child_id")
+        child_uuid = _parse_optional_uuid(raw_child)
+        current = self.policy_versions.get(child_uuid, 0) if child_uuid is not None else self.policy_version
+        if type(raw_version) is not int or raw_version <= current:
             raise ValueError("policy_version_must_increase")
         envelope = sign(self.signing_key, body, self.kid)
+        if child_uuid is not None:
+            self.policy_versions[child_uuid] = raw_version
+            self.policies[child_uuid] = envelope
         self.policy_version = raw_version
         self.current_policy = envelope
         log.info("dev_policy_published", version=raw_version)
         return envelope
+
+    def issue_profile_code(self, child_id: uuid.UUID) -> tuple[str, datetime]:
+        """Generate a single-use Crockford pairing code for `child_id` (valid for 10 minutes)."""
+        raw = "".join(secrets.choice(CROCKFORD_ALPHABET) for _ in range(ENROLL_CODE_LEN))
+        expires_at = datetime.now(UTC) + timedelta(minutes=10)
+        self.profile_codes[raw] = ProfileCodeRecord(child_id=child_id, expires_at=expires_at)
+        return f"{raw[:4]}-{raw[4:]}", expires_at
+
+    def bind_profile(self, device: DeviceRecord, raw_code: str) -> tuple[uuid.UUID, bool]:
+        """Bind `device` to the code's child. Returns `(child_id, created)` or raises `HTTPException`."""
+        try:
+            code = normalize_enroll_code(raw_code)
+        except ValueError:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail="invalid_code") from None
+        record = self.profile_codes.get(code)
+        if record is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="unknown_code")
+        if record.used_by_device is not None:
+            if record.used_by_device == device.device_id and record.child_id in device.child_ids:
+                return record.child_id, False
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="enroll_code_used")
+        if datetime.now(UTC) >= record.expires_at:
+            raise HTTPException(status_code=status.HTTP_410_GONE, detail="enroll_code_expired")
+        if record.child_id in device.child_ids:
+            record.used_by_device = device.device_id
+            device.removals.pop(record.child_id, None)
+            return record.child_id, False
+        if len(device.child_ids) >= MAX_PROFILES_PER_DEVICE:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="profile_limit")
+        record.used_by_device = device.device_id
+        device.child_ids.append(record.child_id)
+        device.removals.pop(record.child_id, None)
+        return record.child_id, True
+
+    def queue_deprovision(self, device_id: uuid.UUID, child_id: uuid.UUID) -> DeviceRecord:
+        """Unbind `child_id` from `device_id` and queue a `deprovision` signed at delivery."""
+        device = self.resolve_device(device_id)
+        device.child_ids = [cid for cid in device.child_ids if cid != child_id]
+        device.removals.setdefault(child_id, set())
+        return device
+
+    def mint_deprovisions(self, device: DeviceRecord) -> list[SignedEnvelope]:
+        """Sign a fresh `deprovision` envelope (fresh `cmd_id`, 5 min TTL) for every open removal."""
+        now = datetime.now(UTC)
+        envelopes: list[SignedEnvelope] = []
+        for child_id, cmd_ids in device.removals.items():
+            cmd_id = uuid.uuid4()
+            body: dict[str, Any] = {
+                "cmd_id": str(cmd_id),
+                "device_id": str(device.device_id),
+                "child_id": str(child_id),
+                "kind": DEPROVISION,
+                "args": {},
+                "issued_at": now.isoformat(),
+                "not_after": (now + _COMMAND_TTL).isoformat(),
+            }
+            envelopes.append(sign(self.signing_key, body, self.kid))
+            cmd_ids.add(cmd_id)
+        return envelopes
+
+    def ack_deprovision(self, device: DeviceRecord, cmd_id: uuid.UUID, result: str) -> None:
+        """Close a pending removal on `done`, and revoke the device once idle and all removals are done."""
+        for child_id, cmd_ids in list(device.removals.items()):
+            if cmd_id in cmd_ids:
+                if result == "done":
+                    device.removals.pop(child_id, None)
+                    if not device.child_ids and not device.removals:
+                        device.revoked = True
+                return
 
     def resolve_device(self, device_id: uuid.UUID | None) -> DeviceRecord:
         """Find the target device for a dev command (defaults to the sole device when omitted)."""
@@ -312,16 +435,19 @@ class DevServerState:
         device_id: uuid.UUID,
         kind: CommandKind,
         minutes: int | None = None,
+        child_id: uuid.UUID | None = None,
     ) -> SignedEnvelope:
         """Sign a command envelope with a 5-minute TTL and queue it for the device."""
         device = self.resolve_device(device_id)
+        if child_id is not None and child_id != device.child_id and child_id not in device.child_ids:
+            raise LookupError("child_not_bound")
         now = datetime.now(UTC)
         cmd_id = uuid.uuid4()
         args = {"minutes": minutes} if minutes is not None and kind in ("add_minutes", "unlock") else {}
         body: dict[str, Any] = {
             "cmd_id": str(cmd_id),
             "device_id": str(device.device_id),
-            "child_id": str(device.child_id),  # required for lock/unlock/add_minutes (review #123)
+            "child_id": str(child_id or device.child_id),  # required for lock/unlock/add_minutes (review #123)
             "kind": kind,
             "args": args,
             "issued_at": now.isoformat(),
@@ -372,6 +498,13 @@ class DevServerState:
         return state
 
 
+def _problem(code_status: int, code: str) -> JSONResponse:
+    """An RFC 7807 answer like the real server's: the agent tells a refusal from a missing route by this type."""
+    return JSONResponse(
+        {"status": code_status, "code": code}, status_code=code_status, media_type="application/problem+json"
+    )
+
+
 def _require_device(state: DevServerState, auth_header: str | None) -> DeviceRecord:
     device = state.authenticate_access(auth_header)
     if device is None:
@@ -392,6 +525,43 @@ def _etag_matches(if_none_match: str | None, etag: str) -> bool:
     return etag in tags or "*" in tags
 
 
+def _parse_optional_uuid(value: object) -> uuid.UUID | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return uuid.UUID(value)
+    except ValueError:
+        return None
+
+
+def _child_policy_version(state: DevServerState, child_id: uuid.UUID) -> int:
+    if child_id in state.policy_versions:
+        return state.policy_versions[child_id]
+    return state.policy_version if not state.policy_versions else 0
+
+
+def _active_latest_version(state: DevServerState, device: DeviceRecord, body: Heartbeat) -> int:
+    if body.active_child_id is not None:
+        return _child_policy_version(state, body.active_child_id) if body.active_child_id in device.child_ids else 0
+    if "active_child_id" in body.model_fields_set:
+        return 0
+    if len(device.child_ids) == 1:
+        return _child_policy_version(state, device.child_ids[0])
+    return 0
+
+
+def _resolve_policy_child(device: DeviceRecord, child_id: uuid.UUID | None) -> uuid.UUID:
+    if child_id is not None:
+        if child_id not in device.child_ids:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="no_policy")
+        return child_id
+    if len(device.child_ids) > 1:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="child_id_required")
+    if not device.child_ids:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="no_policy")
+    return device.child_ids[0]
+
+
 def _register_sync_routes(router: APIRouter, state: DevServerState) -> None:
     """Register heartbeat and policy ETag routes on `/api/v1`."""
 
@@ -405,26 +575,35 @@ def _register_sync_routes(router: APIRouter, state: DevServerState) -> None:
         device = _require_device(state, authorization)
         if body.device_id != device.device_id:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="device_mismatch")
-        pending = [env.model_dump(mode="json") for env in device.pending_commands.values()]
+        deprovisions = state.mint_deprovisions(device)
+        pending = [env.model_dump(mode="json") for env in (*deprovisions, *device.pending_commands.values())]
+        versions = {cid: _child_policy_version(state, cid) for cid in device.child_ids}
+        include_map = body.policy_versions is not None or not device.child_ids
         return HeartbeatResponse(
             server_time=datetime.now(UTC),
-            latest_policy_version=state.policy_version,
+            latest_policy_version=_active_latest_version(state, device, body),
             pending_commands=pending,
             next_heartbeat_sec=55,
+            latest_policy_versions=versions if include_map else None,
+            contract=CONTRACT_VERSION,
         )
 
     @router.get("/policy")
     async def get_policy(
         authorization: Annotated[str | None, Header()] = None,
         if_none_match: Annotated[str | None, Header(alias="If-None-Match")] = None,
+        child_id: Annotated[uuid.UUID | None, Query()] = None,
     ) -> Response:
-        _require_device(state, authorization)
-        if state.current_policy is None:
+        device = _require_device(state, authorization)
+        target = _resolve_policy_child(device, child_id)
+        policy = state.policies.get(target) or (state.current_policy if not state.policies else None)
+        version = _child_policy_version(state, target)
+        if policy is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="no_policy")
-        etag = f'"v{state.policy_version}"'
+        etag = f'"{target}:v{version}"' if (child_id is not None or len(device.child_ids) > 1) else f'"v{version}"'
         if _etag_matches(if_none_match, etag):
             return Response(status_code=status.HTTP_304_NOT_MODIFIED, headers={"ETag": etag})
-        return JSONResponse(content=state.current_policy.model_dump(mode="json"), headers={"ETag": etag})
+        return JSONResponse(content=policy.model_dump(mode="json"), headers={"ETag": etag})
 
 
 async def _inflate_event_body(request: Request) -> bytes:
@@ -473,15 +652,19 @@ def _register_event_route(router: APIRouter, state: DevServerState) -> None:
         batch = await _read_event_batch(request)
         accepted: list[uuid.UUID] = []
         duplicate: list[uuid.UUID] = []
+        rejected: list[uuid.UUID] = []
         for event in batch.events:
-            if event.device_id != device.device_id or event.child_id != device.child_id:
+            if event.device_id != device.device_id:
                 raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="event_owner_mismatch")
+            if event.child_id not in device.child_ids:
+                rejected.append(event.eid)
+                continue
             if event.eid in state.seen_events:
                 duplicate.append(event.eid)
             else:
                 state.seen_events[event.eid] = event
                 accepted.append(event.eid)
-        return EventBatchReceipt(accepted=accepted, duplicate=duplicate)
+        return EventBatchReceipt(accepted=accepted, duplicate=duplicate, rejected=rejected)
 
 
 def _register_ack_route(router: APIRouter, state: DevServerState) -> None:
@@ -495,6 +678,7 @@ def _register_ack_route(router: APIRouter, state: DevServerState) -> None:
     ) -> Response:
         device = _require_device(state, authorization)
         device.pending_commands.pop(cmd_id, None)
+        state.ack_deprovision(device, cmd_id, body.result)
         state.acks.append(
             AckRecord(
                 cmd_id=str(cmd_id),
@@ -511,21 +695,27 @@ def _register_ack_route(router: APIRouter, state: DevServerState) -> None:
 def _register_request_auth_ws_routes(router: APIRouter, state: DevServerState) -> None:
     """Register child requests, refresh token rotation, and agent WebSocket routes."""
 
-    @router.post("/requests", status_code=status.HTTP_201_CREATED)
+    @router.post("/requests")
     async def create_request(
-        body: ChildRequestIn,
+        request: Request,
         authorization: Annotated[str | None, Header()] = None,
-    ) -> dict[str, str]:
+    ) -> JSONResponse:
         device = _require_device(state, authorization)
-        state.child_requests.append(
-            {
-                "device_id": str(device.device_id),
-                "child_id": str(device.child_id),
-                "kind": body.kind,
-                "minutes": body.minutes,
-            }
-        )
-        return {"status": "received"}
+        try:
+            body = ChildRequestUpload.model_validate_json(await request.body())
+        except ValidationError:
+            return _problem(status.HTTP_422_UNPROCESSABLE_CONTENT, "invalid_request")
+        if uuid.UUID(body.child_id) not in device.child_ids:
+            return _problem(status.HTTP_404_NOT_FOUND, "child_not_bound")
+        sent = {"device_id": str(device.device_id), **body.model_dump(exclude_none=True)}
+        known = next((item for item in state.child_requests if item["eid"] == body.eid), None)
+        if known is not None and known != sent:
+            # Another device or another payload must not learn that this id exists (the real server's rule).
+            return _problem(status.HTTP_409_CONFLICT, "eid_conflict")
+        if known is not None:
+            return JSONResponse({"status": "pending"}, status_code=status.HTTP_200_OK)  # a retry: the stored state
+        state.child_requests.append(sent)
+        return JSONResponse({"status": "pending"}, status_code=status.HTTP_201_CREATED)
 
     @router.post("/token/refresh", response_model=TokenPairOut)
     async def refresh_token(body: TokenRefreshIn) -> TokenPairOut:
@@ -548,6 +738,26 @@ def _register_request_auth_ws_routes(router: APIRouter, state: DevServerState) -
             state.hub.unregister(device.device_id, ws)
 
 
+def _register_profile_routes(router: APIRouter, state: DevServerState) -> None:
+    """Register multi-profile binding route on `/api/v1` (kept separate from `/enroll`).
+
+    Owner: SV-Client · Task: T-084
+    """
+
+    @router.post("/devices/{did}/profiles")
+    async def bind_device_profile(
+        did: uuid.UUID,
+        body: BindProfileIn,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> JSONResponse:
+        device = _require_device(state, authorization)
+        if did != device.device_id:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="device_not_found")
+        child_id, created = state.bind_profile(device, body.code)
+        code_status = status.HTTP_201_CREATED if created else status.HTTP_200_OK
+        return JSONResponse({"child_id": str(child_id)}, status_code=code_status)
+
+
 def _build_agent_router(state: DevServerState) -> APIRouter:
     """Build `/api/v1` routes matching the shared agent-server wire contract."""
     router = APIRouter(prefix="/api/v1")
@@ -555,6 +765,7 @@ def _build_agent_router(state: DevServerState) -> APIRouter:
     _register_event_route(router, state)
     _register_ack_route(router, state)
     _register_request_auth_ws_routes(router, state)
+    _register_profile_routes(router, state)
     return router
 
 
@@ -586,7 +797,10 @@ def _register_dev_write_routes(router: APIRouter, state: DevServerState) -> None
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-        envelope = state.issue_command(device.device_id, payload.kind, payload.minutes)
+        try:
+            envelope = state.issue_command(device.device_id, payload.kind, payload.minutes, payload.child_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         await state.hub.push(device.device_id, envelope.model_dump(mode="json"))
         return envelope
 
@@ -625,11 +839,45 @@ def _register_dev_read_routes(router: APIRouter, state: DevServerState) -> None:
         return {"acks": [ack.model_dump(mode="json") for ack in state.acks]}
 
 
+def _register_dev_profile_routes(router: APIRouter, state: DevServerState) -> None:
+    """Register `/dev/profile-codes` and `/dev/deprovision` helpers for multi-profile testing.
+
+    Owner: SV-Client · Task: T-084
+    """
+
+    @router.post("/profile-codes", status_code=status.HTTP_201_CREATED)
+    async def dev_issue_profile_code(
+        payload: DevProfileCodeIn,
+        x_dev_token: Annotated[str | None, Header(alias="X-Dev-Token")] = None,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict[str, str]:
+        _require_admin(state, x_dev_token, authorization)
+        code, expires_at = state.issue_profile_code(payload.child_id)
+        return {"code": code, "child_id": str(payload.child_id), "expires_at": expires_at.isoformat()}
+
+    @router.post("/deprovision")
+    async def dev_deprovision_child(
+        payload: DevDeprovisionIn,
+        x_dev_token: Annotated[str | None, Header(alias="X-Dev-Token")] = None,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict[str, str]:
+        _require_admin(state, x_dev_token, authorization)
+        try:
+            device = state.resolve_device(payload.device_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        state.queue_deprovision(device.device_id, payload.child_id)
+        return {"device_id": str(device.device_id), "child_id": str(payload.child_id)}
+
+
 def _build_dev_router(state: DevServerState) -> APIRouter:
     """Build development-only control routes protected by the random admin token."""
     router = APIRouter(prefix="/dev")
     _register_dev_write_routes(router, state)
     _register_dev_read_routes(router, state)
+    _register_dev_profile_routes(router, state)
     return router
 
 

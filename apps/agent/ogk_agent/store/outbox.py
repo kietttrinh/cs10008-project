@@ -17,6 +17,8 @@ import structlog
 from ogk_core.domain.events import UsageEvent
 from pydantic import ValidationError
 
+from ogk_agent.store.child_paths import validate_child_id
+
 _MAX_ROWS = 50_000
 _MAX_BATCH = 500
 _COMPACT_SKIP_ADDS = 100
@@ -166,11 +168,16 @@ class Outbox:
         self._delete(removed)
         return len(removed)
 
-    def batch(self, limit: int = _MAX_BATCH) -> list[UsageEvent]:
-        """Return up to 500 valid rows in ID order and retain them for retries."""
+    def batch(self, limit: int = _MAX_BATCH, *, exclude_children: Iterable[UUID | str] = ()) -> list[UsageEvent]:
+        """Return up to 500 valid rows in ID order and retain them for retries.
+
+        Rows whose `child_id` is in `exclude_children` are skipped without being marked offered,
+        so a paused child's queued rows never block a sibling's uploads (T-084 §3.10).
+        """
         limit = min(limit, _MAX_BATCH)
         if limit <= 0:
             return []
+        excluded = {str(cid).lower() for cid in exclude_children}
         result: list[UsageEvent] = []
         invalid: list[str] = []
         with self._db:
@@ -181,7 +188,7 @@ class Outbox:
                 event = self._decode(eid, body)
                 if event is None:
                     invalid.append(eid)
-                else:
+                elif str(event.child_id) not in excluded:
                     result.append(event)
                 if len(result) == limit:
                     break
@@ -231,6 +238,38 @@ class Outbox:
         with self._db:
             self._db.execute("DELETE FROM outbox")
         self._compact_skip = 0
+        self._purge_free_pages_and_quarantine()
+
+    def clear_child(self, child_id: UUID | str) -> int:
+        """Delete one child's rows (plus any unparseable rows) and scrub freed pages, WAL, and recovery copies.
+
+        Queries `body` directly instead of duplicating `child_id` in a separate column:
+        `clear_child` runs only on purge/deprovision and is immediately followed by `VACUUM`,
+        which rewrites the whole file anyway, while avoiding schema drift with `body`.
+        Rows whose `body` is not valid JSON are deleted as well because they can never be
+        uploaded and may belong to the child being erased. Quarantine archives (`*.corrupt-*`)
+        are also removed because a damaged database copy cannot be split per child, and
+        erasing the child's data wins over keeping a damaged copy.
+
+        Owner: SV-Client · Task: T-084
+        """
+        cid = validate_child_id(child_id)
+        with self._db:
+            cursor = self._db.execute(
+                """DELETE FROM outbox
+                WHERE CASE
+                    WHEN NOT json_valid(body) THEN 1
+                    ELSE lower(json_extract(body, '$.child_id')) = ?
+                END""",
+                (cid,),
+            )
+            deleted = cursor.rowcount
+        self._compact_skip = 0
+        self._purge_free_pages_and_quarantine()
+        return deleted
+
+    def _purge_free_pages_and_quarantine(self) -> None:
+        """Rebuild the database, truncate the WAL, and unlink recovery copies that may hold old rows."""
         # Rebuild the file to drop free pages left by deletes that did not overwrite them.
         self._db.execute("VACUUM")
         # A busy checkpoint does not raise. Deleted rows can survive in the WAL, so the purge is not done.
