@@ -146,7 +146,7 @@ async def test_f5_login_page_asks_for_the_code_only_while_a_step_waits(
         assert response.status_code == 200
         action = re.search(r'action="(/api/v1/auth/[^"]+)"', response.text)
         assert action
-        return 'name="totp_code"' in response.text, action.group(1)
+        return 'name="code"' in response.text, action.group(1)
 
     password, code = (False, "/api/v1/auth/login"), (True, "/api/v1/auth/login/code")
     assert await page("/login", "unknown") == password
