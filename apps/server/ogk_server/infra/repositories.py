@@ -36,6 +36,7 @@ from ogk_server.application.ports import (
     DeviceSummary,
     EnrollCodeRecord,
     EventRow,
+    FamilyBinding,
     NewCommand,
     NewPolicy,
     NewRequest,
@@ -301,10 +302,22 @@ async def _free_pc_number(session: AsyncSession, child_id: uuid.UUID) -> int:
 
 
 class SqlProfileRepo:
-    """``device_profile`` (T-084 §3.1). Owner: SV-Server · Task: T-094"""
+    """``device_profile`` (T-084 §3.1). Owner: SV-Server · Task: T-094, T-095"""
 
     def __init__(self, session: AsyncSession) -> None:
         self._s = session
+
+    async def list_of_family(self, actor: Actor) -> list[FamilyBinding]:
+        if actor.role != "parent":
+            raise NotFound
+        stmt = (
+            select(DeviceProfile.device_id, DeviceProfile.child_id, DeviceProfile.pc_number, Device.last_seen)
+            .join(Device, Device.id == DeviceProfile.device_id)
+            .where(Device.parent_id == actor.id, Device.status == "active")
+            .order_by(DeviceProfile.child_id, DeviceProfile.pc_number)
+        )
+        rows = await self._s.execute(stmt)
+        return [FamilyBinding(r.device_id, r.child_id, r.pc_number, r.last_seen) for r in rows]
 
     async def bound_children(self, device_id: uuid.UUID) -> tuple[uuid.UUID, ...]:
         stmt = (
@@ -372,10 +385,21 @@ class SqlProfileRepo:
 
 
 class SqlRemovalRepo:
-    """``device_removal`` (T-084 §3.10). Owner: SV-Server · Task: T-094"""
+    """``device_removal`` (T-084 §3.10). Owner: SV-Server · Task: T-094, T-095"""
 
     def __init__(self, session: AsyncSession) -> None:
         self._s = session
+
+    async def open_of_family(self, actor: Actor) -> list[RemovalRecord]:
+        if actor.role != "parent":
+            raise NotFound
+        stmt = (
+            select(DeviceRemoval)
+            .join(Device, Device.id == DeviceRemoval.device_id)
+            .where(Device.parent_id == actor.id, Device.status == "active", DeviceRemoval.done_at.is_(None))
+            .order_by(DeviceRemoval.created_at, DeviceRemoval.device_id, DeviceRemoval.child_id)
+        )
+        return [_removal_record(row) for row in await self._s.scalars(stmt)]
 
     async def upsert(self, device_id: uuid.UUID, child_id: uuid.UUID, now: datetime) -> None:
         reset = {"created_at": now, "last_cmd_id": None, "last_issued_at": None, "rejected_at": None, "done_at": None}
@@ -752,14 +776,19 @@ class SqlReportRepo:
         await self._owned(child_id, actor)
         stmt = (
             select(
-                Device.id, Device.hostname_enc, Device.last_seen, DeviceProfile.last_policy_version, Device.last_flags
+                Device.id,
+                Device.hostname_enc,
+                Device.last_seen,
+                DeviceProfile.last_policy_version,
+                Device.last_flags,
+                DeviceProfile.pc_number,
             )
             .join(DeviceProfile, DeviceProfile.device_id == Device.id)
             .where(DeviceProfile.child_id == child_id, Device.status == "active")
-            .order_by(Device.id)
+            .order_by(DeviceProfile.pc_number)
         )
         return [
-            DeviceRow(r.id, r.hostname_enc, r.last_seen, r.last_policy_version, tuple(r.last_flags or ()))
+            DeviceRow(r.id, r.hostname_enc, r.last_seen, r.last_policy_version, tuple(r.last_flags or ()), r.pc_number)
             for r in await self._s.execute(stmt)
         ]
 
