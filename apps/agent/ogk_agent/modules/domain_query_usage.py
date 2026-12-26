@@ -1,4 +1,4 @@
-"""Collect site activity without taking part in DNS decisions. Owner: SV-Client · Task: T-103."""
+"""Collect site activity without taking part in DNS decisions. Owner: SV-Client · Task: T-103, T-084."""
 
 from __future__ import annotations
 
@@ -12,8 +12,9 @@ from ogk_core.domain.registrable import PublicSuffixes, registrable_domain
 from ogk_core.domain.usage_buckets import BucketContext, ClosedBucket
 
 from ogk_agent.modules.base import AgentContext, Module
+from ogk_agent.modules.profile_scope import ProfileScope
 from ogk_agent.modules.reporting_gate import ReportingGate
-from ogk_agent.service.bus_messages import PolicyActivated, PowerEvent
+from ogk_agent.service.bus_messages import ActiveProfileChanged, PolicyActivated, PowerEvent
 from ogk_agent.service.event_bus import EventBus
 from ogk_agent.service.resources import find_public_suffixes
 
@@ -40,12 +41,14 @@ class DomainQueryUsage(Module):
         self._pending: list[ClosedBucket] = []
         self._last_trusted: datetime | None = None
         self._context: BucketContext | None = None
-        self._version = -1
+        self._versions: dict[str, int] = {}  # newest policy seen per child: they are unrelated
         self._task: asyncio.Task[None] | None = None
         self._suspended = False
         self._loaded = False
         self._reported_drops = 0
         self._purge_epoch = 0  # grows on every local purge, so a lookup that began before one can be recognised
+        self._scope = ProfileScope()
+        bus.subscribe(ActiveProfileChanged, self._on_profile)
         bus.subscribe(PolicyActivated, self._on_policy)
         bus.subscribe(PowerEvent, self._on_power)
 
@@ -99,10 +102,19 @@ class DomainQueryUsage(Module):
         # The timer writes rows outside the reply handler, even if this query closed a bucket.
         self._pending.extend(self._tally.observe(context, site, now))
 
-    def discard(self) -> None:
-        """Delete in-flight and closed-but-unwritten rows during a local purge."""
-        self._purge_epoch += 1  # lookups still waiting for their reply must not bring the purged data back
-        self._drop_unwritten()
+    def discard(self, child_id: str | None = None) -> None:
+        """Delete in-flight and closed-but-unwritten rows during a local purge.
+
+        With a `child_id`, only that child's rows go; a sibling's stay queued.
+        """
+        current = None if self._context is None else self._context.child_id
+        if child_id is None or child_id == current:
+            self._purge_epoch += 1  # lookups still waiting for their reply must not bring the data back
+        if child_id is None:
+            self._drop_unwritten()
+            return
+        self._tally.discard(child_id)
+        self._pending = [row for row in self._pending if row.context.child_id != child_id]
 
     def _drop_unwritten(self) -> None:
         self._tally.discard()
@@ -146,14 +158,25 @@ class DomainQueryUsage(Module):
         self._last_trusted = now
         return now
 
+    async def _on_profile(self, event: ActiveProfileChanged) -> None:
+        """Close the previous child's rows; a reply still in flight is counted for nobody."""
+        if not self._scope.switch(event):
+            return
+        self._flush()
+        self._context = None
+        self._purge_epoch += 1
+
     async def _on_policy(self, event: PolicyActivated) -> None:
         policy = event.policy
-        if policy.version < self._version:
+        if self._scope.told and not self._scope.accepts(policy.child_id):
+            return
+        self._scope.learn(policy.child_id)
+        if policy.version < self._versions.get(policy.child_id, -1):
             return
         # A revised policy can reuse its id. Flush on activation just as the screen-time meter does.
         self._flush()
         self._context = BucketContext(policy.child_id, policy.policy_id, policy.tz.key)
-        self._version = policy.version
+        self._versions[policy.child_id] = policy.version
 
     async def _on_power(self, event: PowerEvent) -> None:
         self._suspended = event.kind == "suspend"

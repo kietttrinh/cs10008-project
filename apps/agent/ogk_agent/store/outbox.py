@@ -168,11 +168,16 @@ class Outbox:
         self._delete(removed)
         return len(removed)
 
-    def batch(self, limit: int = _MAX_BATCH) -> list[UsageEvent]:
-        """Return up to 500 valid rows in ID order and retain them for retries."""
+    def batch(self, limit: int = _MAX_BATCH, *, exclude_children: Iterable[UUID | str] = ()) -> list[UsageEvent]:
+        """Return up to 500 valid rows in ID order and retain them for retries.
+
+        Rows whose `child_id` is in `exclude_children` are skipped without being marked offered,
+        so a paused child's queued rows never block a sibling's uploads (T-084 §3.10).
+        """
         limit = min(limit, _MAX_BATCH)
         if limit <= 0:
             return []
+        excluded = {str(cid).lower() for cid in exclude_children}
         result: list[UsageEvent] = []
         invalid: list[str] = []
         with self._db:
@@ -183,7 +188,7 @@ class Outbox:
                 event = self._decode(eid, body)
                 if event is None:
                     invalid.append(eid)
-                else:
+                elif str(event.child_id) not in excluded:
                     result.append(event)
                 if len(result) == limit:
                     break

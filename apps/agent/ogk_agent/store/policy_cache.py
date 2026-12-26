@@ -37,6 +37,10 @@ class PolicyCache:
     Owner: SV-Client · Task: T-010
     """
 
+    # True only for the fallback of a failed storage migration (`store/child_storage.py`).
+    floor_unknown = False
+    floor_unreadable = False  # held open right now: no policy can be judged until it can be read
+
     def __init__(self, path: Path) -> None:
         self._path = path
         # Derive the floor file from the cache file name so siblings in one folder never share a floor,

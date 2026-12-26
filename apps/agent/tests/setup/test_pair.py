@@ -22,6 +22,7 @@ from devkit.make_dev_ca import generate_dev_ca
 from fastapi import FastAPI
 from ogk_agent.modules.policy_engine import PolicyEngine
 from ogk_agent.platform.fake.secrets import FakeSecretStore
+from ogk_agent.platform.fake.session import FakeSessionInfo
 from ogk_agent.platform.fake.setup_host import FakeSetupHost
 from ogk_agent.platform.setup_ports import SetupHostError
 from ogk_agent.service import agent, connected_wiring
@@ -678,6 +679,10 @@ async def _pair_and_activate(root: Path, monkeypatch: pytest.MonkeyPatch, app: F
     assert result.result_code == "ok"
     monkeypatch.setattr(agent, "service_data_dir", lambda **_: pc.data)
     monkeypatch.setattr(agent, "configure_logging", lambda _: None)
+    sessions = FakeSessionInfo(active=1)
+    sessions.set_sid(_SID)  # the paired account is at the console, so its child's rules apply
+    context = agent._production_context
+    monkeypatch.setattr(agent, "_production_context", lambda *args: (*context(*args)[:3], sessions))
     runtime = await asyncio.to_thread(agent.build_production_agent, platform="darwin", secret_store=pc.secrets)
     await _assert_policy_activated(runtime, child)
 

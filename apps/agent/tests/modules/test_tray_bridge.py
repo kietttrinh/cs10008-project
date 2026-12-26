@@ -859,3 +859,19 @@ async def test_t101_gate_closes_before_transport_close_finishes(h: Harness, monk
         assert await h.event() == TrayLost()
     finally:
         allow_close.set()
+
+
+async def test_t084_a_queued_block_of_the_previous_child_is_not_shown(tmp_path: Path) -> None:
+    harness = Harness(tmp_path, child_at_console=lambda: "child-an")
+    await harness.bridge.start()
+    try:
+        client = await harness.tray()
+        for child, name in (("child-minh", "minh.test"), (None, "both.test"), ("child-an", "an.test")):
+            await harness.bus.publish(DomainBlocked(name, "games", "category", "Parent", child_id=child))
+        await harness.bus.publish(AppBlocked("minh.exe", "games", "app_rule", "Parent", child_id="child-minh"))
+        await harness.bus.publish(QuotaWarning(5))
+        shown = [await client.next_message() for _ in range(3)]
+        assert [m.decision.subject for m in shown[:2]] == ["both.test", "an.test"]  # type: ignore[union-attr]
+        assert isinstance(shown[2], ipc.Warn)
+    finally:
+        await harness.bridge.stop()

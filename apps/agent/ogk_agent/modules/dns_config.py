@@ -458,8 +458,11 @@ class DnsConfigModule(Module):
         interval_sec: float = 30.0,
         upstream_setter: Callable[[list[str]], None],
         wait_interval: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        nobody_bound: Callable[[], bool] | None = None,
     ) -> None:
         super().__init__(bus, ctx)
+        self._nobody_bound = nobody_bound  # True: the last child was removed, leave the adapters alone
+        self._changing = asyncio.Lock()  # a pass and a release must not write at the same time
         self.configurator = configurator
         self.backup = backup
         self.guard_health = guard_health
@@ -521,6 +524,22 @@ class DnsConfigModule(Module):
 
     async def reconcile_once(self) -> None:
         """Back up settings before any write and check the guard again after reading them."""
+        async with self._changing:
+            if self._nobody_bound is not None and self._nobody_bound():
+                self._drift = False
+                return
+            await self._reconcile()
+
+    async def release[T](self, restore: Callable[[], T]) -> T:
+        """Put the adapters back with `restore`, after any write already in flight.
+
+        Owner: SV-Client · Task: T-084
+        """
+        async with self._changing:
+            await self._wait_for_write()
+            return await asyncio.to_thread(restore)
+
+    async def _reconcile(self) -> None:
         await self._wait_for_write()
         if not (await self.guard_health()).ok:
             return

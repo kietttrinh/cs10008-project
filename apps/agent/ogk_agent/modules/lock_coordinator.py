@@ -14,7 +14,10 @@ Two rules keep the screen consistent with the state machine. Decisions are made 
 state lock and only queued there; one delivery path then talks to the presenter in that
 order, outside the lock. Every call to the outside world has a time limit.
 
-Owner: SV-Client · Task: T-079
+A lock belongs to one child: when another reaches the console (T-084) the overlay is
+cleared, and the meter asks again for whatever holds for the new child.
+
+Owner: SV-Client · Task: T-079, T-084
 """
 
 from __future__ import annotations
@@ -27,9 +30,11 @@ from enum import StrEnum
 import structlog
 
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
+from ogk_agent.modules.profile_scope import ProfileScope
 from ogk_agent.platform.ports import LockPresenter, LockScreenRequest
 from ogk_agent.platform.session_signals import SessionInfo
 from ogk_agent.service.bus_messages import (
+    ActiveProfileChanged,
     LockRequested,
     LockShown,
     SessionChanged,
@@ -178,6 +183,7 @@ class LockCoordinator(Module):
         self._subscribe()
 
     def _init_state(self) -> None:
+        self._scope = ProfileScope()
         self._lock = asyncio.Lock()
         self._running = False
         self._state = LockState.UNLOCKED
@@ -189,6 +195,7 @@ class LockCoordinator(Module):
         self._grant_filter: tuple[float, str, str] | None = None
         self._session_id: int | None = None
         self._tray_connected = False
+        self._waiting_session: int | None = None  # the console tray, until its child is known
         self._pending_clear_gen: int | None = None
         self._task: asyncio.Task[None] | None = None
 
@@ -209,6 +216,7 @@ class LockCoordinator(Module):
         self.bus.subscribe(TrayConnected, self._on_tray_connected)
         self.bus.subscribe(TrayLost, self._on_tray_lost)
         self.bus.subscribe(SessionChanged, self._on_session_changed)
+        self.bus.subscribe(ActiveProfileChanged, self._on_profile_changed)
 
     async def start(self) -> None:
         """Start accepting lock requests and start the 0.5 s background tick loop."""
@@ -322,6 +330,9 @@ class LockCoordinator(Module):
             accepted = self._accepts_tray(event.session_id)
             if accepted:
                 self._mark_tray_connected(event.session_id)
+            elif self._is_console(event.session_id):
+                # Only the account lookup is missing. The tray says Hello once, so keep it (T-084).
+                self._waiting_session = event.session_id
             self._sync_overlay_on_connect(accepted)
         await self._queue.drain()
 
@@ -345,9 +356,18 @@ class LockCoordinator(Module):
         """The gate's rule; its handler has already run. An open gate alone is not enough:
         it stays open for the child while a tray in another session is refused.
         """
-        if not self._gate.is_open:
-            return False
+        return self._gate.is_open and self._is_console(session_id)
+
+    def _is_console(self, session_id: int) -> bool:
         return self._session_info is None or session_id == self._session_info.active_console_session()
+
+    def _adopt_waiting_tray(self) -> None:
+        """Accept the tray that said Hello before the lookup, if it is still the console one."""
+        session = self._waiting_session
+        if session is not None and self._accepts_tray(session):
+            self._waiting_session = None
+            self._mark_tray_connected(session)
+            self._sync_overlay_on_connect(True)
 
     async def _on_tray_lost(self, event: TrayLost) -> None:
         """Drop the unavailable overlay and notify the tray supervisor.
@@ -355,6 +375,8 @@ class LockCoordinator(Module):
         Owner: SV-Client · Task: T-101
         """
         async with self._lock:
+            if event.session_id is None or event.session_id == self._waiting_session:
+                self._waiting_session = None
             if event.session_id is not None and event.session_id != self._session_id:
                 return
             self._session_id = None
@@ -368,11 +390,25 @@ class LockCoordinator(Module):
         if event.kind not in ("logoff", "console_disconnect"):
             return
         async with self._lock:
+            if event.session_id == self._waiting_session:
+                self._waiting_session = None
             if event.session_id != self._session_id:
                 return
             self._session_id = None
             self._tray_connected = False
             self._reset_to_unlocked()
+
+    async def _on_profile_changed(self, event: ActiveProfileChanged) -> None:
+        async with self._lock:
+            # A lock shown before the first answer belongs to the child that answer names.
+            first_child = not self._scope.told and event.child_id is not None
+            if self._scope.switch(event) and not first_child:
+                self._grant_filter = None
+                if self._current_request is not None:
+                    self._clear_and_unlock()
+            if event.resolved:
+                self._adopt_waiting_tray()
+        await self._queue.drain()
 
     async def tick(self) -> None:
         """Retry pending clears and check the age of the lock and its acknowledgement."""

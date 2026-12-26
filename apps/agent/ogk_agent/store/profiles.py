@@ -136,6 +136,14 @@ class ProfileStore:
         """
         return frozenset(self.load().values())
 
+    def ensure_exists(self) -> None:
+        """Write an empty map if there is none, so a removed single child cannot come back.
+
+        Owner: SV-Client · Task: T-084
+        """
+        if not self._path.exists():
+            write_bytes_atomic(self._path, b"{}")
+
     def bind(self, sid: str, child_id: str | UUID) -> None:
         """Bind `sid` to `child_id`, enforcing the per-device profile cap.
 

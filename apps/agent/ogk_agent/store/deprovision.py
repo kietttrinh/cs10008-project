@@ -36,6 +36,13 @@ class DeprovisionStoreCorrupt(Exception):
     """
 
 
+class DeprovisionStoreUnreadable(DeprovisionStoreCorrupt):
+    """The file is there but cannot be read right now: it must NOT be treated as damaged.
+
+    Owner: SV-Client · Task: T-084
+    """
+
+
 @dataclass(frozen=True, slots=True)
 class DeprovisionRecord:
     """Validated contents of `deprovision.json`.
@@ -115,8 +122,8 @@ class DeprovisionStore:
         except FileNotFoundError:
             return None
         except OSError:
-            log.warning("deprovision_corrupt")
-            raise DeprovisionStoreCorrupt("deprovision_corrupt") from None
+            log.warning("deprovision_unreadable")
+            raise DeprovisionStoreUnreadable("deprovision_corrupt") from None
         if len(raw) > MAX_DEPROVISION_BYTES:
             log.warning("deprovision_corrupt")
             raise DeprovisionStoreCorrupt("deprovision_corrupt")
