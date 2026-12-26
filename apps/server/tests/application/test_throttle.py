@@ -88,3 +88,14 @@ def test_f5_a_key_flood_cannot_evict_a_locked_email(clock: FixedClock) -> None:
         throttle.record_failure(f"random-{i}")
     assert throttle.locked_for("target") == 900
     assert len(throttle) == 3
+
+
+def test_forget_drops_the_count_and_the_lock(throttle: UnknownAccountThrottle) -> None:
+    """T-085 review #145: once the email has an account, the account's own counter takes over."""
+    for _ in range(5):
+        throttle.record_failure("a")
+    throttle.record_failure("b")
+    throttle.forget("a")
+    throttle.forget("missing")
+    assert throttle.locked_for("a") == 0 and len(throttle) == 1
+    assert throttle.record_failure("a") == 0  # a new count starts

@@ -8,7 +8,7 @@ block the repositories are removed, so they cannot be used outside a transaction
 T-012: a commit that revoked devices evicts them from the ``DeviceStatusCache`` right after it
 succeeds, so no use case can forget to, and a rolled-back revoke evicts nothing.
 
-Owner: SV-Server · Task: T-011, T-012, T-040, T-044, T-046, T-050, T-094
+Owner: SV-Server · Task: T-011, T-012, T-040, T-044, T-046, T-050, T-094, T-085
 """
 
 from __future__ import annotations
@@ -21,7 +21,12 @@ from ogk_core.domain.clock import Clock
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ogk_server.auth.device_cache import DeviceStatusCache
-from ogk_server.infra.account_repos import SqlParentRepo, SqlSessionRepo
+from ogk_server.infra.account_repos import (
+    SqlParentRepo,
+    SqlPasswordResetRepo,
+    SqlSessionRepo,
+    SqlSignupRequestRepo,
+)
 from ogk_server.infra.audit import SqlAuditRepo
 from ogk_server.infra.purge_repos import SqlPurgeRepo
 from ogk_server.infra.repositories import (
@@ -45,6 +50,8 @@ _REPOS = (
     "children",
     "parents",
     "sessions",
+    "signup_requests",
+    "password_resets",
     "devices",
     "profiles",
     "removals",
@@ -69,6 +76,8 @@ class SqlUnitOfWork:
     children: SqlChildRepo
     parents: SqlParentRepo
     sessions: SqlSessionRepo
+    signup_requests: SqlSignupRequestRepo
+    password_resets: SqlPasswordResetRepo
     devices: SqlDeviceRepo
     profiles: SqlProfileRepo
     removals: SqlRemovalRepo
@@ -113,6 +122,8 @@ class SqlUnitOfWork:
         self.children = SqlChildRepo(self._session)
         self.parents = SqlParentRepo(self._session)
         self.sessions = SqlSessionRepo(self._session)
+        self.signup_requests = SqlSignupRequestRepo(self._session)
+        self.password_resets = SqlPasswordResetRepo(self._session)
         self.devices = SqlDeviceRepo(self._session)
         self.profiles = SqlProfileRepo(self._session)
         self.removals = SqlRemovalRepo(self._session)
@@ -141,6 +152,12 @@ class SqlUnitOfWork:
                 await session.rollback()  # no-op after commit(); discards anything uncommitted
             finally:
                 await session.close()
+
+    async def begin(self) -> None:
+        """``BEGIN IMMEDIATE`` now (the ``begin`` event of ``infra.db``) instead of at the first statement."""
+        if self._session is None:
+            raise RuntimeError("begin() outside 'async with uow'")
+        await self._session.connection()
 
     async def commit(self) -> None:
         if self._session is None:
