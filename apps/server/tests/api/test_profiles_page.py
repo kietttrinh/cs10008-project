@@ -5,21 +5,28 @@ Owner: SV-Server · Task: T-095
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import uuid
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from ogk_server.infra import repositories
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import DeviceRemoval
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from conftest import AddSibling, Family, Seed
     from fastapi import FastAPI
 
     from .conftest import Call, OpenSession, ParentLogin
+
+    IssueCode = Callable[[Family], Awaitable[str]]
 
 
 @pytest.fixture
@@ -70,6 +77,12 @@ async def _new_code(call: Call, login: ParentLogin, child_id: str, consent: str)
     return str(answer.json()["code"])
 
 
+def _pairing(code: str, machine: str = "f") -> dict[str, str]:
+    """The body of ``POST /enroll``; ``machine`` is one hex digit, a different one for each PC."""
+    pubkey = base64.b64encode(b"k" * 32).decode()
+    return {"code": code, "agent_pubkey": pubkey, "fingerprint_hash": machine * 64}
+
+
 async def test_f4_1_open_removal_is_listed_until_done(
     call: Call, app: FastAPI, db: Database, login: ParentLogin
 ) -> None:
@@ -82,10 +95,7 @@ async def test_f4_1_open_removal_is_listed_until_done(
     assert pcs[child_id] == []
 
     code = await _new_code(call, login, child_id, page["consent_version"])
-    pairing = {
-        "code": code, "agent_pubkey": base64.b64encode(b"k" * 32).decode(), "fingerprint_hash": "f" * 64,
-    }  # fmt: skip
-    paired = await call("POST", "/api/v1/enroll", json=pairing)
+    paired = await call("POST", "/api/v1/enroll", json=_pairing(code))
     assert paired.status_code == 201
     device_id, token = paired.json()["device_id"], paired.json()["access_token"]
     (pc,) = {c["id"]: c["pcs"] for c in (await _profiles(call, login))["children"]}[child_id]
@@ -96,6 +106,7 @@ async def test_f4_1_open_removal_is_listed_until_done(
     page = await _profiles(call, login)
     assert {c["id"]: c["pcs"] for c in page["children"]}[child_id] == []
     (waiting,) = page["cleanups"]
+    assert set(waiting) == {"device_id", "child_name", "removed_at"}  # no command id, no child id
     assert (waiting["device_id"], waiting["child_name"]) == (device_id, "Bình")
 
     async with db.sessions() as session:
@@ -115,3 +126,39 @@ async def test_f4_1_open_removal_is_listed_until_done(
 async def test_f4_1_today_device_has_number(call: Call, family: Family, login: ParentLogin) -> None:
     report = await call("GET", f"/api/v1/children/{family.child_id}/report/today", headers=login.headers())
     assert [d["number"] for d in report.json()["devices"]] == [1]
+
+
+async def test_f4_1_concurrent_pairings_get_distinct_numbers(
+    call: Call, family: Family, issue_code: IssueCode, login: ParentLogin
+) -> None:
+    codes = [await issue_code(family) for _ in range(5)]
+    answers = await asyncio.gather(
+        *(
+            call("POST", "/api/v1/enroll", json=_pairing(code, machine), peer=f"203.0.113.{i}")
+            for i, (code, machine) in enumerate(zip(codes, "abcde", strict=True), start=1)
+        )
+    )
+    assert [a.status_code for a in answers] == [201] * 5
+    (child,) = (await _profiles(call, login))["children"]
+    assert [pc["number"] for pc in child["pcs"]] == [1, 2, 3, 4, 5, 6]  # 1 is the PC the family started with
+
+
+async def test_f4_1_number_clash_leaves_the_code_unused(
+    call: Call, family: Family, issue_code: IssueCode, login: ParentLogin, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two pairings that chose one number (possible on PostgreSQL): the loser changes nothing and can retry."""
+
+    async def taken(*_: object) -> int:
+        return 1
+
+    pairing = _pairing(await issue_code(family))
+    with monkeypatch.context() as patch:
+        patch.setattr(repositories, "_free_pc_number", taken)
+        with pytest.raises(IntegrityError):  # the test transport re-raises what a client sees as a 500
+            await call("POST", "/api/v1/enroll", json=pairing)
+    (child,) = (await _profiles(call, login))["children"]
+    assert [pc["device_id"] for pc in child["pcs"]] == [str(family.device_id)]
+
+    assert (await call("POST", "/api/v1/enroll", json=pairing)).status_code == 201
+    (child,) = (await _profiles(call, login))["children"]
+    assert [pc["number"] for pc in child["pcs"]] == [1, 2]
