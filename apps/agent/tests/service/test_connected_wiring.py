@@ -8,13 +8,14 @@ import socket
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from uuid import UUID, uuid4
 
 import httpx
 import pytest
 import uvicorn
+from devkit import dev_server
 from devkit.dev_server import DevServerState, create_app
 from devkit.make_dev_ca import DevCaBundle, generate_dev_ca
 from devkit.provision import provision_device
@@ -278,9 +279,30 @@ async def test_f4_2_signed_purge_empties_the_wired_outbox(production: Path, monk
         assert await ack_for(rig.state, purge) == ("done", "")
 
 
-async def test_nt2_purge_clears_ledger_keeps_counters(production: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    clock = FakeClock(datetime.now(UTC))
+def one_hour_clock(monkeypatch: pytest.MonkeyPatch) -> FakeClock:
+    """A PC clock and a lab server clock, both moved away from an hour edge by the same amount.
+
+    The agent takes its hours from the server, so moving the PC clock alone changes nothing.
+
+    Owner: SV-Client · Task: T-084
+    """
+    now = datetime.now(UTC)
+    start = away_from_hour_edge(now)
+    shift, real_now = start - now, datetime.now
+
+    class ServerTime(datetime):
+        @classmethod
+        def now(cls, tz: tzinfo | None = None) -> datetime:  # type: ignore[override]
+            return real_now(tz) + shift
+
+    monkeypatch.setattr(dev_server, "datetime", ServerTime)
+    clock = FakeClock(start)
     monkeypatch.setattr(agent_module, "SystemClock", lambda: clock)
+    return clock
+
+
+async def test_nt2_purge_clears_ledger_keeps_counters(production: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = one_hour_clock(monkeypatch)
     budgets: list[dict[str, str | int]] = [{"category": "games", "minutes": 45}]
     async with provisioned(production, monkeypatch, loopback=False) as rig, enforcing(rig, budgets=budgets):
         store = StateStore(production / "state" / f"{rig.child_id}.json")
@@ -333,8 +355,7 @@ def test_t103_away_from_hour_edge_keeps_thirty_seconds_in_one_bucket(minute: int
 async def test_f3_1_wired_meter_writes_app_stop_to_the_outbox(
     production: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    clock = FakeClock(away_from_hour_edge(datetime.now(UTC)))
-    monkeypatch.setattr(agent_module, "SystemClock", lambda: clock)
+    clock = one_hour_clock(monkeypatch)
     async with provisioned(production, monkeypatch, loopback=False) as rig, enforcing(rig):
         meter = next(module for module in rig.agent.modules if isinstance(module, ScreenTimeMeter))
         if not meter.ctx.trusted_time.has_server_time():
