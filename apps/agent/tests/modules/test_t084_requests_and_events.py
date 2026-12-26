@@ -118,6 +118,32 @@ async def test_requests_start_drops_only_unbound_children(tmp_path: Path) -> Non
         await svc.stop()
 
 
+async def test_a_removed_child_hears_a_decision_that_never_reached_his_tray(tmp_path: Path) -> None:
+    """The server may refuse a request while the child is being removed: his tray must not wait for ever."""
+    store = RequestStore(tmp_path / "requests.json")
+    unheard = _stored(CHILD_A, state="decided", decision="rejected")
+    heard = _stored(CHILD_A, state="decided", decision="rejected").model_copy(update={"offered_at": TIME})
+    store.save([unheard, heard])
+    clock = FakeClock(TIME)
+    bus, answers = EventBus(), list[RequestAnswered]()
+
+    async def on_answer(event: RequestAnswered) -> None:
+        answers.append(event)
+
+    bus.subscribe(RequestAnswered, on_answer)
+    svc = ChildRequestService(
+        bus,
+        AgentContext(clock, TrustedTime(clock), tmp_path),
+        store,
+        child_id=None,
+        bound_children=lambda: frozenset({CHILD_A, CHILD_B}),
+        api=FakeRequestApi(),
+    )
+    await svc.clear(CHILD_A, 1)
+    assert [(a.request_id, a.status, a.session_id) for a in answers] == [(unheard.eid, "rejected", 1)]
+    assert store.load() == []
+
+
 async def test_unmapped_session_request_refused_with_code(tmp_path: Path) -> None:
     store = RequestStore(tmp_path / "requests.json")
     clock = FakeClock(TIME)
