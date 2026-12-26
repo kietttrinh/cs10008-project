@@ -5,7 +5,7 @@ Clients (the agent, the tray's translations) switch on ``code`` and never parse 
 Validation errors list *where* the input is wrong (``loc``, ``type``, ``msg``) but never echo the
 input itself: it may be a pairing code or a token.
 
-Owner: SV-Server · Task: T-011, T-012, T-020, T-032, T-040, T-041, T-050, T-051, T-085
+Owner: SV-Server · Task: T-011, T-012, T-020, T-032, T-040, T-041, T-050, T-051, T-085, T-110
 """
 
 from __future__ import annotations
@@ -39,6 +39,7 @@ from ogk_server.application.password_rules import PasswordRuleError
 from ogk_server.application.policy_changes import RuleLimitReached, RuleRejected
 from ogk_server.application.policy_sync import ChildIdRequired, NoPolicy
 from ogk_server.application.ports import FieldDecryptError, HashingBusy, NotFound
+from ogk_server.application.profiles import DeviceIdle, ProfileLimitReached
 from ogk_server.application.publish_policy import PolicyConflict
 from ogk_server.application.requests import RequestRefused
 from ogk_server.application.signup import SignupLinkInvalid
@@ -47,7 +48,13 @@ from ogk_server.auth.sessions import CsrfFailed
 
 PROBLEM_JSON = "application/problem+json"
 _log = structlog.get_logger(__name__)
-_ENROLL_STATUS: dict[type[EnrollError], int] = {EnrollCodeNotFound: 404, EnrollCodeUsed: 409, EnrollCodeExpired: 410}
+_ENROLL_STATUS: dict[type[EnrollError], int] = {
+    EnrollCodeNotFound: 404,
+    EnrollCodeUsed: 409,
+    EnrollCodeExpired: 410,
+    DeviceIdle: 409,
+    ProfileLimitReached: 409,
+}
 _CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 
 
@@ -73,7 +80,8 @@ def problem(status: int, code: str, headers: dict[str, str] | None = None, **ext
 async def _enroll_error(_request: Request, exc: Exception) -> JSONResponse:
     if not isinstance(exc, EnrollError):  # a real check: asserts vanish under -O
         raise exc
-    return problem(_ENROLL_STATUS.get(type(exc), 400), exc.code)
+    extra = {"limit": exc.limit} if isinstance(exc, ProfileLimitReached) else {}
+    return problem(_ENROLL_STATUS.get(type(exc), 400), exc.code, **extra)
 
 
 async def _heartbeat_error(_request: Request, exc: Exception) -> JSONResponse:
