@@ -121,6 +121,7 @@ var
   StageExe: String;                  // the staged ogk-service.exe used for the preflight
   ApplyFailed: Boolean;              // True when apply or pairing failed, so the last page must not say "done"
   AddChildFailed: Boolean;           // True when OGK was updated and runs, but the child was not added
+  ConnectionChosen: Boolean;         // what the chosen folder was when its page was left (see IsConnectionFolder)
   LastResultCode: String;            // the code of the last step's "RESULT <code>" line, '' when it had none
   RollbackFailed: Boolean;           // True when the rollback uninstaller of a fresh install did not finish
 
@@ -193,6 +194,12 @@ end;
 function IsUpdateOnly: Boolean;
 begin
   Result := WasInstalled and (ModePage.SelectedValueIndex = 0);
+end;
+
+// True when the parent chose "Pair this PC again" on an installed PC: the old enrollment must be replaced.
+function IsPairAgain: Boolean;
+begin
+  Result := WasInstalled and (ModePage.SelectedValueIndex = 1);
 end;
 
 // True when the parent adds another child to an installed PC: an account and a code, no folder.
@@ -300,19 +307,24 @@ begin
     Result := Result + '\.';
 end;
 
-// True when the chosen folder is a connection folder (config.toml with no keys.json): pairing flow.
-// A folder with both config.toml and keys.json is a developer bundle and stays on the existing apply path.
-function IsConnectionFolder: Boolean;
-var
-  Folder: String;
+// Look at the disk: a connection folder has config.toml and no keys.json; a developer bundle has both.
+// Only the folder page calls this, once per choice.
+function HasConnectionFiles(const Folder: String): Boolean;
 begin
-  Folder := BundleFolder;
-  Result := (Folder <> '') and FileExists(Folder + '\config.toml') and (not FileExists(Folder + '\keys.json'));
+  Result := FileExists(Folder + '\config.toml') and (not FileExists(Folder + '\keys.json'));
 end;
 
-// The command-line part that names the child and (for a developer bundle) the provisioning folder.  Connection
-// folders omit `--bundle` so preflight does not require keys.json.  The "=" form keeps names starting with "-"
-// from being read as flags.
+// True when the chosen folder is a connection folder: pairing flow.  A developer bundle stays on `setup apply`.
+// It uses the answer saved by the folder page.  Looking again later would let a program of the child add keys.json
+// after the preflight and turn the pairing into a developer bundle that nobody checked.
+function IsConnectionFolder: Boolean;
+begin
+  Result := ConnectionChosen and (BundleFolder <> '');
+end;
+
+// The command-line part that names the child and (for a developer bundle) the provisioning folder, for both
+// `setup preflight` and `setup apply`.  A connection folder is not a bundle: preflight gets it as `--connection`.
+// The "=" form keeps names starting with "-" from being read as flags.
 function ChildArguments: String;
 begin
   Result := '--child="' + Trim(ChildPage.Values[0]) + '"';
@@ -423,12 +435,16 @@ begin
   else if CurPageID = BundlePage.ID then
   begin
     Bundle := BundleFolder;
-    // Empty is fine (no folder).  Otherwise it must be a real folder with no quote in its name.
-    if (Bundle <> '') and (ContainsAnyOf(Bundle, '"') or (Length(Bundle) < 4) or (not DirExists(Bundle))) then
+    // Empty is fine on a fresh PC (no folder), but pairing again without one would change nothing and still say
+    // "done".  Otherwise it must be a real folder with no quote in its name.
+    if ((Bundle = '') and IsPairAgain)
+      or ((Bundle <> '') and (ContainsAnyOf(Bundle, '"') or (Length(Bundle) < 4) or (not DirExists(Bundle)))) then
     begin
       MsgBox(CustomMessage('UiBundleMissing'), mbError, MB_OK);
       Result := False;
-    end;
+    end
+    else
+      ConnectionChosen := HasConnectionFiles(Bundle);
   end
   else if CurPageID = CodePage.ID then
   begin
@@ -463,7 +479,7 @@ end;
 // been changed yet.  Order: pinned folder check, unpack, preflight, and (upgrade only) stop the old service.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  StepText: String;
+  StepText, PreflightParams: String;
   Code: Integer;
 begin
   Result := '';
@@ -479,7 +495,11 @@ begin
     Result := CustomMessage('UiStageMissing');
     Exit;
   end;
-  Code := RunSetupStep(StageExe, 'setup preflight ' + ChildArguments, StepText);
+  PreflightParams := 'setup preflight ' + ChildArguments;
+  // A wrong connection folder is refused here, while the old service still runs and before a code is spent.
+  if IsConnectionFolder then
+    PreflightParams := PreflightParams + ' --connection="' + BundleFolder + '"';
+  Code := RunSetupStep(StageExe, PreflightParams, StepText);
   if Code <> 0 then
   begin
     Result := FailureMessage(Code, StepText);
@@ -504,6 +524,7 @@ function RunPairAttempt(const PairCode: String; var StepText: String): Integer;
 var
   ChildFile, CodeFile, Params: String;
 begin
+  LastResultCode := '';  // an attempt that cannot even start must not be judged by the code of an earlier step
   ChildFile := ExpandConstant('{tmp}\ogk-child.txt');
   CodeFile := ExpandConstant('{tmp}\ogk-code.txt');
   if IsAddChild then
@@ -606,11 +627,13 @@ begin
   end;
 end;
 
-// False for the refusals that another code cannot cure: the wizard then shows the text and asks for nothing.
+// True only for the results where trying again with a code can help.  For every other one (a bad folder, a wrong
+// certificate, a service that does not start, a step that did not run) the wizard shows the text and asks nothing.
 function NewCodeCanHelp(const ResultCode: String): Boolean;
 begin
-  Result := (ResultCode <> 'account_mapped') and (ResultCode <> 'profile_limit') and (ResultCode <> 'not_supported')
-    and (ResultCode <> 'pair_first') and (ResultCode <> 'service_not_running');
+  Result := (ResultCode = 'code_not_found') or (ResultCode = 'code_used') or (ResultCode = 'code_expired')
+    or (ResultCode = 'code_malformed') or (ResultCode = 'too_many_tries') or (ResultCode = 'unreachable')
+    or (ResultCode = 'server_error') or (ResultCode = 'outcome_unknown');
 end;
 
 // Run `setup pair` or `setup add-child` in a retry loop: on failure, show the step's text and let the parent
@@ -646,7 +669,7 @@ end;
 // a non-zero code (GetCustomSetupExitCode).
 procedure ApplyInstall;
 var
-  StepText: String;
+  StepText, ApplyParams: String;
   Code, UninstallCode: Integer;
   Uninstaller: String;
   Launched: Boolean;
@@ -663,7 +686,13 @@ begin
   else if IsConnectionFolder then
     Code := PairWithRetry(StepText)
   else
-    Code := RunSetupStep(ExpandConstant('{app}\ogk-service\ogk-service.exe'), 'setup apply ' + ChildArguments, StepText);
+  begin
+    ApplyParams := 'setup apply ' + ChildArguments;
+    // Without this flag `setup apply` keeps the installed enrollment and ignores the chosen bundle.
+    if IsPairAgain then
+      ApplyParams := ApplyParams + ' --reprovision';
+    Code := RunSetupStep(ExpandConstant('{app}\ogk-service\ogk-service.exe'), ApplyParams, StepText);
+  end;
   if Code = 0 then
   begin
     // Pairing again freed the other children's accounts: the parent must hear it now, the only time.

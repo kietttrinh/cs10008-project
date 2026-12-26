@@ -28,14 +28,13 @@ from ogk_agent.setup.bundle import (
     apply_bundle,
     mark_provisioning_pending,
     provisioning_child_matches,
-    provisioning_pending,
 )
 from ogk_agent.setup.connection import Connection, validate_connection_folder
 from ogk_agent.setup.enroll import EnrollmentError, EnrollOnce, enroll
 from ogk_agent.setup.identity import PairingIdentity, create_identity
-from ogk_agent.setup.result import StepResult
+from ogk_agent.setup.result import StepResult, path_is_safe
 from ogk_agent.setup.service_guard import service_conflict
-from ogk_agent.store.deprovision import DeprovisionStore, DeprovisionStoreCorrupt
+from ogk_agent.store.deprovision import DeprovisionStore, DeprovisionStoreCorrupt, DeprovisionStoreUnreadable
 from ogk_agent.store.outbox import Outbox
 from ogk_agent.store.profiles import ProfileLimitError, ProfileStore
 from ogk_agent.store.request_store import REQUESTS_FILENAME, RequestStore
@@ -118,15 +117,25 @@ def _children_without_account(before: dict[str, str], child_id: str, sid: str) -
     return len({child for account, child in before.items() if account != sid and child != child_id})
 
 
-def _finish_removals(data_dir: Path, legacy_child: str | None) -> None:
+def _ordered_removals(data_dir: Path) -> tuple[str, ...]:
+    """The children whose removal the parent ordered and the service had not finished.
+
+    A damaged list names nobody. A list that cannot be read right now may name somebody, so the step
+    stops and keeps the file: going on would delete it and leave that child's data on the PC.
+    """
+    try:
+        return DeprovisionStore(data_dir / "deprovision.json").list()
+    except DeprovisionStoreUnreadable:  # a subclass of the next one, so it must come first
+        raise BundleError("removal_list_unreadable") from None
+    except DeprovisionStoreCorrupt:
+        return ()
+
+
+def _finish_removals(data_dir: Path, pending: tuple[str, ...], legacy_child: str | None) -> None:
     """Delete the data of children whose removal the parent ordered and the service had not finished.
 
     The order came from the old device's server, so nobody would send it again after pairing.
     """
-    try:
-        pending = DeprovisionStore(data_dir / "deprovision.json").list()
-    except DeprovisionStoreCorrupt:
-        return  # it names nobody
     requests = RequestStore(data_dir / REQUESTS_FILENAME)
     for child_id in pending:
         delete_child_files(data_dir, child_id, legacy_child=legacy_child)
@@ -181,8 +190,11 @@ def _install_enrollment(
     child_id = str(response.child_id)
     if host.query_service(SERVICE_NAME).exists:
         host.stop_service(SERVICE_NAME)
+    # Read again: the service was still running during the call and may have added a removal. This comes
+    # before the marker, so a failure here leaves the old installation able to start.
+    removals = _ordered_removals(data_dir)
     mark_provisioning_pending(data_dir, child_id=response.child_id)
-    _finish_removals(data_dir, account.config.child_id)
+    _finish_removals(data_dir, removals, account.config.child_id)
     before = ProfileStore(data_dir / "profiles.json").load()
     _forget_old_device(data_dir)
     current_child = account.config.child_id
@@ -206,10 +218,20 @@ def _install_enrollment(
     return _children_without_account(before, child_id, account.sid)
 
 
-def _recover_after_failure(host: SetupHost, data_dir: Path, restore_dns: Callable[[], None] | None) -> None:
-    """Recover adapter settings and secret permissions without replacing the original error."""
+def recover_after_failure(host: SetupHost, data_dir: Path, restore_dns: Callable[[], None] | None) -> None:
+    """Give DNS back and lock the secrets again after a failed step, without replacing the original error.
+
+    The installer stops the service before pairing, so at any failure the adapters may still point to a
+    DNS proxy that does not run. While the service runs, the adapters are its business and stay as they are.
+    """
+    try:
+        # The saved DNS settings come from this folder: one that the child can write to is not trusted.
+        if not host.is_elevated() or not path_is_safe(host.inspect_path(data_dir)):
+            return
+    except Exception:
+        return
     with suppress(Exception):
-        if restore_dns is not None and provisioning_pending(data_dir):
+        if restore_dns is not None:
             service = host.query_service(SERVICE_NAME)
             if service.exists and service.state == "STOPPED":
                 restore_dns()
@@ -234,18 +256,15 @@ def _pair(
     host.harden_data_dir(data_dir)  # before the lock file: it must not create the folder with inherited rights
     with FileWriterLock(data_dir, filename="pair.lock").acquire():
         account = _checked_binding(host, child_account, data_dir)
-        try:
-            service = host.query_service(SERVICE_NAME)
-            if restore_dns is not None and service.exists and service.state == "STOPPED":
-                # One adapter that cannot be restored must not stop the repair: others may already work.
-                with suppress(Exception):
-                    restore_dns()
-            identity = create_identity(data_dir, host.machine_guid())
-            response = asyncio.run(enroll_once(connection, code, identity.fingerprint_hash, identity.public_key))
-            released = _install_enrollment(host, data_dir, secret_store, connection, identity, account, response)
-        except Exception:
-            _recover_after_failure(host, data_dir, restore_dns)
-            raise
+        _ordered_removals(data_dir)  # only a check: an unreadable list must stop the step before the code is spent
+        service = host.query_service(SERVICE_NAME)
+        if restore_dns is not None and service.exists and service.state == "STOPPED":
+            # One adapter that cannot be restored must not stop the repair: others may already work.
+            with suppress(Exception):
+                restore_dns()
+        identity = create_identity(data_dir, host.machine_guid())
+        response = asyncio.run(enroll_once(connection, code, identity.fingerprint_hash, identity.public_key))
+        released = _install_enrollment(host, data_dir, secret_store, connection, identity, account, response)
         result = start_applied_service(host, data_dir=data_dir, install_dir=install_dir)
         if released and result.exit_code == 0:
             return StepResult(0, "children_released", "installer.pair.children_released", {"count": released})
@@ -265,6 +284,26 @@ def run_pair(
     restore_dns: Callable[[], None] | None = None,
 ) -> StepResult:
     """Pair one standard account, consuming the transient code file on every exit path."""
+    result = _checked_pair(
+        host, child_account, install_dir, data_dir, connection_dir, code_file, secret_store, enroll_once, restore_dns
+    )
+    if result.exit_code != 0:  # the one place for every failure: before the call, after it, or at the start
+        recover_after_failure(host, data_dir, restore_dns)
+    return result
+
+
+def _checked_pair(
+    host: SetupHost,
+    child_account: str,
+    install_dir: Path,
+    data_dir: Path,
+    connection_dir: Path,
+    code_file: Path,
+    secret_store: SecretStore,
+    enroll_once: EnrollOnce,
+    restore_dns: Callable[[], None] | None,
+) -> StepResult:
+    """Check everything that can be checked, pair, and turn every error into its result code."""
     try:
         code = _read_code_file(code_file)
         if (result := _check_apply_preconditions(host, child_account, data_dir)) is not None:

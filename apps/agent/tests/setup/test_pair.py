@@ -21,20 +21,22 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from devkit.make_dev_ca import generate_dev_ca
 from fastapi import FastAPI
 from ogk_agent.modules.policy_engine import PolicyEngine
+from ogk_agent.platform.fake.dns_config import FakeDnsConfigurator
 from ogk_agent.platform.fake.secrets import FakeSecretStore
 from ogk_agent.platform.fake.session import FakeSessionInfo
 from ogk_agent.platform.fake.setup_host import FakeSetupHost
-from ogk_agent.platform.setup_ports import SetupHostError
+from ogk_agent.platform.setup_ports import SID_SYSTEM, PathSecurity, ServiceInfo, SetupHostError
 from ogk_agent.service import agent, connected_wiring
 from ogk_agent.service.bus_messages import PolicyActivated
 from ogk_agent.service.config import AgentConfig, load_config
 from ogk_agent.service.status import StatusWriter
 from ogk_agent.service.sync_tls import make_tls_context
-from ogk_agent.setup import bundle, enroll, pair
+from ogk_agent.setup import bundle, cli, enroll, pair
 from ogk_agent.setup.cli import run_setup_cli
 from ogk_agent.setup.connection import validate_connection_folder
 from ogk_agent.setup.result import StepResult
 from ogk_agent.setup.texts import bilingual_message
+from ogk_agent.store import deprovision
 from ogk_agent.store.child_paths import ChildPaths
 from ogk_agent.store.deprovision import DeprovisionStore
 from ogk_agent.store.pinned_keys import load_pinned_keys
@@ -958,3 +960,198 @@ def test_f4_1_profile_map_is_admin_only(tmp_path: Path, connection_dir: Path, mo
     monkeypatch.setattr(ProfileStore, "bind", record)
     assert pc.run(_response()).result_code == "ok"
     assert hardened_at_write == [True]
+
+
+def _stopped_pc(tmp_path: Path, connection_dir: Path) -> _Pairing:
+    """A paired PC after the wizard ran `setup stop`: the adapters still point to the stopped DNS proxy."""
+    pc = _Pairing(tmp_path, connection_dir)
+    _pair_running(pc, _response())
+    pc.host.stop_service("OGKService")
+    return pc
+
+
+@pytest.mark.parametrize("restore_fails", [False, True])
+@pytest.mark.parametrize(
+    "failure",
+    ["code_malformed", "child_not_found", "bundle_invalid_config", "lock_busy", "account_mapped", "acl_harden_failed"],
+)
+def test_f4_5_a_refusal_before_the_code_is_sent_gives_dns_back(
+    tmp_path: Path, connection_dir: Path, monkeypatch: pytest.MonkeyPatch, failure: str, restore_fails: bool
+) -> None:
+    """Nothing answers on 127.0.0.1 while the service is stopped, so every refusal must restore the adapters."""
+    pc = _stopped_pc(tmp_path, connection_dir)
+    previous, expected = pc.request, failure
+    if failure == "code_malformed":
+        monkeypatch.setattr(pair, "_read_code_file", _raise(enroll.EnrollmentError(failure)))
+    elif failure == "child_not_found":
+        pc.host.accounts.clear()
+    elif failure == "bundle_invalid_config":
+        (connection_dir / "config.toml").write_text("server_url = 1\n", encoding="utf-8")
+    elif failure == "lock_busy":
+        monkeypatch.setattr(pair.FileWriterLock, "acquire", _raise(OSError("busy")))
+        expected = "apply_error"
+    elif failure == "account_mapped":
+        profiles = ProfileStore(pc.data / "profiles.json")
+        (paired_child,) = profiles.children()
+        profiles.bind(_SIBLING_SID, paired_child)
+        profiles.bind(_SID, uuid4())
+    else:
+        pc.host.failures["harden_data_dir"] = failure
+    states: list[str | None] = []
+
+    def restore_dns() -> None:
+        states.append(pc.host.service.state)
+        if restore_fails:
+            raise OSError("private adapter name")
+
+    result = pc.run(_response(), restore_dns=restore_dns)
+    assert (result.exit_code, result.result_code) == (1, expected)
+    assert states == ["STOPPED"]
+    assert pc.request is previous
+    assert pc.data / "secrets" in pc.host.locked_dirs
+
+
+def _raise(error: Exception) -> Callable[..., None]:
+    def fail(*args: object, **kwargs: object) -> None:
+        raise error
+
+    return fail
+
+
+@pytest.mark.parametrize("step", ["read_hide_fast_user_switching", "install_or_update_service", "start_service"])
+def test_f4_5_a_service_that_cannot_start_gives_dns_back(tmp_path: Path, connection_dir: Path, step: str) -> None:
+    """The marker is already removed here, so it must not decide whether DNS is restored."""
+    pc = _Pairing(tmp_path, connection_dir)
+    _pair_running(pc, _response())
+    pc.host.failures[step] = "fixture_start_failed"
+    states: list[str | None] = []
+    result = pc.run(_response(), restore_dns=lambda: states.append(pc.host.service.state))
+    assert result.result_code == "fixture_start_failed"
+    assert not bundle.provisioning_pending(pc.data)
+    assert states == ["STOPPED"]
+    assert pc.data / "secrets" in pc.host.locked_dirs
+
+
+@pytest.mark.parametrize("state", ["STOPPED", "RUNNING", "START_PENDING"])
+def test_f4_5_an_unhealthy_service_gives_dns_back_only_when_it_stopped(
+    tmp_path: Path, connection_dir: Path, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    pc = _Pairing(tmp_path, connection_dir)
+    _pair_running(pc, _response())
+
+    def unhealthy(*args: object, **kwargs: object) -> StepResult:
+        pc.host.service = ServiceInfo(exists=True, bin_path=pc.host.service.bin_path, state=state)
+        return StepResult(1, "service_unhealthy", "installer.service_unhealthy")
+
+    monkeypatch.setattr(pair, "start_applied_service", unhealthy)
+    restored: list[bool] = []
+    result = pc.run(_response(), restore_dns=lambda: restored.append(True))
+    assert result.result_code == "service_unhealthy"
+    assert restored == ([True] if state == "STOPPED" else [])
+
+
+def test_f4_5_a_failed_marker_gives_dns_back(
+    tmp_path: Path, connection_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The service is already stopped when the marker is written, and there is no marker yet."""
+    pc = _Pairing(tmp_path, connection_dir)
+    _pair_running(pc, _response())
+    monkeypatch.setattr(pair, "mark_provisioning_pending", _raise(bundle.BundleError("fixture_disk_full")))
+    restored: list[bool] = []
+    result = pc.run(_response(), restore_dns=lambda: restored.append(True))
+    assert (result.result_code, restored) == ("fixture_disk_full", [True])
+
+
+def test_a_setup_without_administrator_rights_does_not_touch_dns(tmp_path: Path, connection_dir: Path) -> None:
+    pc = _stopped_pc(tmp_path, connection_dir)
+    pc.host.elevated = False
+    restored: list[bool] = []
+    result = pc.run(_response(), restore_dns=lambda: restored.append(True))
+    assert (result.result_code, restored) == ("not_elevated", [])
+
+
+def test_an_unsafe_data_folder_is_not_used_to_restore_dns(tmp_path: Path, connection_dir: Path) -> None:
+    """A child who can write there could put any DNS server into the saved settings."""
+    pc = _stopped_pc(tmp_path, connection_dir)
+    pc.host.path_security[pc.data] = PathSecurity(
+        exists=True, is_reparse=False, owner_sid=SID_SYSTEM, non_admin_writable=True
+    )
+    pc.host.locked_secrets_dirs.clear()
+    restored: list[bool] = []
+    result = pc.run(_response(), restore_dns=lambda: restored.append(True))
+    assert (result.result_code, restored) == ("unsafe_path", [])
+    assert pc.host.locked_secrets_dirs == []
+
+
+@pytest.mark.parametrize("contents", [None, b"\xff", b"  "], ids=["missing", "not-text", "empty"])
+def test_f4_5_an_unusable_account_file_gives_dns_back(
+    tmp_path: Path, connection_dir: Path, monkeypatch: pytest.MonkeyPatch, contents: bytes | None
+) -> None:
+    pc = _stopped_pc(tmp_path, connection_dir)
+    (pc.data / "dns_backup.json").write_text("[]", encoding="utf-8")
+    account = tmp_path / "account.txt"
+    if contents is not None:
+        account.write_bytes(contents)
+    pc.code_file.write_text(_CODE, encoding="utf-8")
+    states: list[str | None] = []
+    monkeypatch.setattr(cli, "restore_adapters", lambda *_: states.append(pc.host.service.state))
+    argv = ["pair", "--child", str(account), "--connection", str(connection_dir), "--code-file", str(pc.code_file)]
+    dns = FakeDnsConfigurator()
+    assert run_setup_cli(argv, host=pc.host, data_dir=pc.data, install_dir=pc.install, dns_configurator=dns) == 1
+    assert states == ["STOPPED"]
+    assert not pc.code_file.exists()
+
+
+def _removal_list(pc: _Pairing) -> bytes:
+    path = pc.data / "deprovision.json"
+    DeprovisionStore(path).add(uuid4(), started_at=datetime.now(UTC))
+    return path.read_bytes()
+
+
+def test_f4_5_an_unreadable_removal_list_stops_before_the_code_is_sent(
+    tmp_path: Path, connection_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The parent ordered a deletion: a list that is only locked for a moment must not be lost."""
+    pc = _Pairing(tmp_path, connection_dir)
+    original_config = _pair_running(pc, _response())
+    listed, previous = _removal_list(pc), pc.request
+    monkeypatch.setattr(deprovision, "read_bytes_with_retry", _raise(PermissionError("in use")))
+    assert pc.run(_response()).result_code == "removal_list_unreadable"
+    assert pc.request is previous
+    assert (pc.data / "deprovision.json").read_bytes() == listed
+    _assert_running_installation(pc, original_config)
+
+
+def test_f4_5_a_removal_list_that_becomes_unreadable_after_the_answer_is_kept(
+    tmp_path: Path, connection_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The running service may write the list during the call, so it is read again once the service stopped."""
+    pc = _Pairing(tmp_path, connection_dir)
+    original_config = _pair_running(pc, _response())
+    listed = _removal_list(pc)
+    restored: list[bool] = []
+
+    def lock_file() -> None:
+        monkeypatch.setattr(deprovision, "read_bytes_with_retry", _raise(PermissionError("in use")))
+
+    result = pc.run(_response(), before_response=lock_file, restore_dns=lambda: restored.append(True))
+    assert (result.result_code, restored) == ("removal_list_unreadable", [True])
+    assert (pc.data / "deprovision.json").read_bytes() == listed
+    # Nothing was replaced yet, so the old installation can still start.
+    assert (pc.data / "config.toml").read_bytes() == original_config
+    assert not bundle.provisioning_pending(pc.data)
+
+
+def test_f4_5_a_removal_ordered_during_the_call_is_finished(tmp_path: Path, connection_dir: Path) -> None:
+    pc, first, gone = _Pairing(tmp_path, connection_dir), _response(), str(uuid4())
+    _pair_running(pc, first)
+    ProfileStore(pc.data / "profiles.json").bind(_SIBLING_SID, gone)
+    state = ChildPaths.for_child(pc.data, gone).state
+    state.parent.mkdir(parents=True, exist_ok=True)
+    state.write_text("{}", encoding="utf-8")
+
+    def order_removal() -> None:
+        DeprovisionStore(pc.data / "deprovision.json").add(gone, started_at=datetime.now(UTC))
+
+    assert pc.run(first, before_response=order_removal).result_code == "ok"
+    assert not state.exists()
