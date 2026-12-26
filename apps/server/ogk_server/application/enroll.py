@@ -15,7 +15,7 @@ Issuing a code records who issued it and the label of the ``PRIVACY.md`` the ser
 transaction (spec T-050 §2, T-105). A request carrying any other label (a page built before
 ``PRIVACY.md`` changed) gets ``ConsentOutdated`` and no code.
 
-Owner: SV-Server · Task: T-011, T-050, T-094, T-105
+Owner: SV-Server · Task: T-011, T-050, T-094, T-105, T-110
 """
 
 from __future__ import annotations
@@ -87,6 +87,19 @@ class EnrollCodeExpired(EnrollError):
 def enroll_code_hash(canonical_code: str) -> str:
     """What the database holds. ``canonical_code`` is the output of ``normalize_enroll_code``."""
     return hashlib.sha256(canonical_code.encode()).hexdigest()
+
+
+def require_fresh(code: EnrollCodeRecord, now: datetime) -> None:
+    """410 from the very instant ``expires_at``; the caller has already answered a used code (409 first)."""
+    if code.expires_at <= now:
+        raise EnrollCodeExpired
+
+
+async def claim_code(uow: UnitOfWork, code: EnrollCodeRecord, now: datetime) -> None:
+    """Use up a fresh code; shared by ``/enroll`` and ``BindProfile`` (T-110)."""
+    require_fresh(code, now)
+    if not await uow.enroll_codes.mark_used(code.code_hash, now):
+        raise EnrollCodeUsed  # another request claimed it a moment ago
 
 
 class IssueEnrollCode:
@@ -163,8 +176,5 @@ class EnrollDevice:
             raise EnrollCodeNotFound
         if code.used_at is not None:
             raise EnrollCodeUsed
-        if code.expires_at <= now:
-            raise EnrollCodeExpired
-        if not await uow.enroll_codes.mark_used(code_hash, now):
-            raise EnrollCodeUsed  # another request claimed it a moment ago
+        await claim_code(uow, code, now)
         return code
