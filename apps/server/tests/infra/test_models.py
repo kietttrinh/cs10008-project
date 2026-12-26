@@ -56,7 +56,7 @@ def _device(s: Session) -> Device:
     dev = Device(parent_id=parent.id, fingerprint_hash="f" * 64, agent_pubkey=b"k" * 32)
     s.add(dev)
     s.flush()
-    s.add(DeviceProfile(device_id=dev.id, child_id=child.id))
+    s.add(DeviceProfile(device_id=dev.id, child_id=child.id, pc_number=1))
     s.flush()
     return dev
 
@@ -186,7 +186,7 @@ def _fill_child(s: Session, parent: Parent, tag: str) -> Child:
         dev = Device(parent_id=parent.id, fingerprint_hash=(f"{tag}{n}" + "f" * 64)[:64], agent_pubkey=b"k" * 32)
         s.add(dev)
         s.flush()
-        s.add(DeviceProfile(device_id=dev.id, child_id=child.id))
+        s.add(DeviceProfile(device_id=dev.id, child_id=child.id, pc_number=n + 1))
         s.add_all([
             UsageEvent(eid=uuid.uuid4(), ts=now, device_id=dev.id, child_id=child.id, type="app_start",
                        subject="notepad.exe", policy_id=policy.id),
@@ -252,7 +252,7 @@ def test_f4_1_two_children_one_shared_device(engine: Engine) -> None:
         s.add(minh)
         s.flush()
         s.add_all([
-            DeviceProfile(device_id=dev.id, child_id=minh.id),
+            DeviceProfile(device_id=dev.id, child_id=minh.id, pc_number=1),
             RefreshToken(token_hash="t" * 64, device_id=dev.id, family_id=uuid.uuid4(),
                          expires_at=datetime.now(UTC) + timedelta(days=30)),
         ])  # fmt: skip

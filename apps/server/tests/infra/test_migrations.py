@@ -531,7 +531,10 @@ def test_f4_1_migration_downgrade_restores_the_single_child(alembic_cfg: Config,
     command.upgrade(alembic_cfg, "head")
     with engine.begin() as conn:  # the revoked PC has no binding: give it one so the downgrade may run
         conn.execute(
-            text("INSERT INTO device_profile (device_id, child_id, created_at) VALUES (:d, :c, CURRENT_TIMESTAMP)"),
+            text(
+                "INSERT INTO device_profile (device_id, child_id, created_at, pc_number)"
+                " VALUES (:d, :c, CURRENT_TIMESTAMP, 2)"
+            ),
             {"d": D_AN_OLD, "c": C_AN},
         )
     command.downgrade(alembic_cfg, BEFORE_T094)
@@ -546,7 +549,7 @@ def test_f4_1_migration_downgrade_refuses_multi_binding(alembic_cfg: Config, eng
     command.upgrade(alembic_cfg, "head")  # the revoked PC has no binding
     with pytest.raises(RuntimeError, match="exactly one bound child"):
         command.downgrade(alembic_cfg, BEFORE_T094)
-    with engine.begin() as conn:  # and a shared PC: two bindings
+    with engine.begin() as conn:  # and a shared PC: two bindings (T-095 is already undone)
         conn.execute(text("UPDATE child SET parent_id = :p WHERE id = :c"), {"p": P_AN, "c": C_MINH})
         conn.execute(
             text("INSERT INTO device_profile (device_id, child_id, created_at) VALUES (:d, :c, CURRENT_TIMESTAMP)"),
@@ -656,7 +659,8 @@ def _family(conn: Connection) -> dict[str, str]:
     )
     conn.execute(  # T-094: the PC serves the child through a binding, not a ``device.child_id``
         text(
-            "INSERT INTO device_profile (device_id, child_id, created_at) VALUES (:device, :child, CURRENT_TIMESTAMP)"
+            "INSERT INTO device_profile (device_id, child_id, created_at, pc_number)"
+            " VALUES (:device, :child, CURRENT_TIMESTAMP, 1)"
         ),
         ids,
     )
@@ -845,3 +849,48 @@ def test_f5_totp_migration_keeps_rows_and_downgrade_drops_pending_steps(alembic_
     assert _all(engine, "SELECT id_hash FROM session") == [("1" * 64,)]  # never a session without the code
     assert _all(engine, "SELECT id FROM child") == [(cid,)]
     assert "recovery_code" not in _tables(engine)
+
+
+# --- T-095: the number of a child's PC ------------------------------------------------------------
+
+BEFORE_T095 = "c93e5d71a8b4"  # pragma: allowlist secret (Alembic revision id: T-099)
+
+
+def test_f4_1_migration_numbers_existing_bindings(alembic_cfg: Config, engine: Engine) -> None:
+    """1, 2, 3 per child in pairing order; two PCs paired in the same second get different numbers."""
+    command.upgrade(alembic_cfg, BEFORE_T095)
+    first, same_a, same_b = "f" * 32, "a" * 32, "b" * 32
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO parent (id, email_enc, email_hash, account_name_enc, pw_hash)"
+                " VALUES (:p, 'e', :h, 'n', 'x')"
+            ),
+            {"p": P_AN, "h": P_AN * 2},
+        )
+        for cid in (C_AN, C_MINH):
+            conn.execute(
+                text("INSERT INTO child (id, parent_id, display_name_enc, birth_year_enc) VALUES (:c, :p, 'c', 'y')"),
+                {"c": cid, "p": P_AN},
+            )
+        for did in (first, same_a, same_b):
+            conn.execute(
+                text(
+                    "INSERT INTO device (id, parent_id, fingerprint_hash, agent_pubkey)"
+                    " VALUES (:d, :p, :h, zeroblob(32))"
+                ),
+                {"d": did, "p": P_AN, "h": did * 2},
+            )
+        for did, cid, day in ((same_b, C_AN, 2), (same_a, C_AN, 2), (first, C_AN, 1), (same_b, C_MINH, 3)):
+            conn.execute(
+                text("INSERT INTO device_profile (device_id, child_id, created_at) VALUES (:d, :c, :at)"),
+                {"d": did, "c": cid, "at": f"2026-12-0{day} 08:00:00.000000"},
+            )
+    command.upgrade(alembic_cfg, "head")
+    rows = _all(engine, "SELECT device_id, child_id, pc_number FROM device_profile")
+    assert {(_hex(d), _hex(c)): n for d, c, n in rows} == {
+        (first, C_AN): 1, (same_a, C_AN): 2, (same_b, C_AN): 3, (same_b, C_MINH): 1,
+    }  # fmt: skip
+    command.downgrade(alembic_cfg, BEFORE_T095)
+    assert "pc_number" not in {c["name"] for c in inspect(engine).get_columns("device_profile")}
+    assert _all(engine, "SELECT count(*) FROM device_profile") == [(4,)]
