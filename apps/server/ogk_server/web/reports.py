@@ -4,7 +4,7 @@ They read only ``daily_rollup`` (plus requests, devices and the child's name), n
 so they stay fast with 90 days of history (F3.2). Live in ``web/`` like ``schedule_settings.py``:
 ``application`` may not import the view models (import-linter, 02 §3).
 
-Owner: SV-Server · Task: T-041
+Owner: SV-Server · Task: T-041, T-104
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ from ogk_server.application.ports import (
 )
 from ogk_server.application.reports import CATEGORIES, UNCATEGORIZED, CategoryIndex, local_day, top_n
 from ogk_server.application.requests import MAX_PENDING_REPORTS
+from ogk_server.web.report_presenter import resolve_report_date, week_bounds_sun_sat
 from ogk_server.web.viewmodels import ChildTodayVM, DeviceVM, RequestVM, UsageItem, WeekVM
 
 # Every request that can be pending at once: the report cap plus the one `more_time` (spec T-048 D4).
@@ -82,16 +83,20 @@ class GetChildToday:
         self._cipher = cipher
         self._clock = clock
 
-    async def __call__(self, actor: Actor, child_id: uuid.UUID) -> ChildTodayVM:
-        """``NotFound`` when ``actor`` does not own ``child_id`` (or there is no such child)."""
+    async def __call__(self, actor: Actor, child_id: uuid.UUID, day: str | None = None) -> ChildTodayVM:
+        """``NotFound`` when ``actor`` does not own ``child_id`` (or there is no such child).
+
+        ``day`` (``YYYY-MM-DD``) shows another local day, clamped to the 90 days kept; absent or not a
+        date: today. Requests and devices are always the current ones.
+        """
         now = self._clock.wall()
         async with self._uow as u:
             await u.children.get_owned(child_id, actor)
             policy = await u.policies.latest(child_id, actor)
             body = policy.body if policy else None
             tz = body.get("tz") if body and isinstance(body.get("tz"), str) else DEFAULT_TZ
-            day = local_day(now, tz)
-            totals = await u.reports.totals(child_id, day, day, frozenset({APP, WEB, *BLOCKS}), actor)
+            shown, _, today = resolve_report_date(day, local_day(now, tz))
+            totals = await u.reports.totals(child_id, shown, shown, frozenset({APP, WEB, *BLOCKS}), actor)
             requests = await u.reports.pending_requests(child_id, MAX_PENDING, actor)
             devices = await u.reports.devices(child_id, actor)
             profile = await u.reports.profile(child_id, actor)
@@ -102,7 +107,7 @@ class GetChildToday:
             child_id=str(child_id),
             name=self._cipher.decrypt(EncryptedColumn.CHILD_DISPLAY_NAME, child_id, profile.display_name_enc),
             used_sec=sum(apps.values()),
-            quota_sec=_quota_sec(body, day),
+            quota_sec=_quota_sec(body, shown),
             top_apps=[UsageItem(s, index.app(s), sec) for s, sec in top_n(apps)],
             top_domains=[UsageItem(s, index.domain(s), sec) for s, sec in top_n(webs)],
             blocked_count=sum(t.count for t in totals if t.type in BLOCKS),
@@ -110,6 +115,9 @@ class GetChildToday:
             devices=[_device_vm(d, self._cipher, now) for d in devices],
             has_app_data=bool(apps),
             has_web_data=bool(webs),
+            day=shown.isoformat(),
+            max_day=today.isoformat(),
+            is_today=shown == today,
         )
 
 
@@ -136,15 +144,20 @@ class GetWeekReport:
         self._uow = uow
         self._clock = clock
 
-    async def __call__(self, actor: Actor, child_id: uuid.UUID) -> WeekVM:
-        """``NotFound`` when ``actor`` does not own ``child_id`` (or there is no such child)."""
+    async def __call__(self, actor: Actor, child_id: uuid.UUID, week_of: str | None = None) -> WeekVM:
+        """``NotFound`` when ``actor`` does not own ``child_id`` (or there is no such child).
+
+        Without ``week_of``: the 7 local days ending today. With it: the Sunday-Saturday week holding
+        that date, clamped to the 90 days kept (text that is not a date means the current week).
+        """
         now = self._clock.wall()
         async with self._uow as u:
             await u.children.get_owned(child_id, actor)
             policy = await u.policies.latest(child_id, actor)
             body = policy.body if policy else None
             tz = body.get("tz") if body and isinstance(body.get("tz"), str) else DEFAULT_TZ
-            last = local_day(now, tz)
+            today = local_day(now, tz)
+            last = today if week_of is None else week_bounds_sun_sat(resolve_report_date(week_of, today)[0])[1]
             days = [last - timedelta(days=n) for n in range(WEEK_DAYS - 1, -1, -1)]
             totals = await u.reports.totals(child_id, days[0], last, frozenset({APP}), actor)
         index = CategoryIndex.from_body(body)
@@ -160,4 +173,5 @@ class GetWeekReport:
             seconds_per_day=[per_day[d] for d in days],
             seconds_per_category=per_category,
             has_app_data=bool(totals),
+            max_day=today.isoformat(),
         )

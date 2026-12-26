@@ -1,14 +1,19 @@
-"""Owner: SV-UI · Task: T-058 — Content negotiation & HTMX partial-swap HTTP lab verification (L20)."""
+"""Owner: SV-UI · Task: T-058 — Content negotiation & partial HTML swap HTTP lab verification (L21)."""
 
 from __future__ import annotations
 
 import json
 import re
 
+import pytest
 from fastapi.testclient import TestClient
 from ogk_core.i18n.translator import Translator
-from ogk_server.main import app
+from ogk_server.main import create_app
 from ogk_server.web.viewmodels import load_schedule
+
+with pytest.MonkeyPatch.context() as _env:
+    _env.setenv("OGK_ENV", "dev")  # /web/demo/* routes exist only in dev (T-104)
+    app = create_app()
 
 
 def _extract_csrf(html: str) -> str:
@@ -112,24 +117,24 @@ def test_f3_2_lab_htmx_partial_swap_and_csrf_rejection() -> None:
     no_csrf = client.post("/web/demo/schedule", data=base_sched_form, headers={"HX-Request": "true"})
     assert no_csrf.status_code == 403
 
-    # HTMX partial swap returns only the inner fragment (no document shell), strictly smaller than full GET
+    # Demo POST returns only the inner HTML fragment (HTMX-style swap via fetch; server ignores HX-Request)
     partial_sched = client.post(
-        "/web/demo/schedule",
+        "/web/demo/schedule?lang=vi",
         data={**base_sched_form, "csrf_token": csrf},
-        headers={"HX-Request": "true", "X-CSRF-Token": csrf},
+        headers={"X-CSRF-Token": csrf},
     )
     assert partial_sched.status_code == 200
     assert "<!DOCTYPE html>" not in partial_sched.text
     assert len(partial_sched.content) < len(full_sched.content)
 
-    # Same for Rules page partial swap
+    # Same for Rules demo page partial HTML swap
     full_rules = client.get("/web/demo/rules?lang=vi")
     assert full_rules.status_code == 200
     csrf_rules = _extract_csrf(full_rules.text)
     partial_rules = client.post(
-        "/web/demo/rules",
+        "/web/demo/rules?lang=vi",
         data={"rule_action": "safesearch", "level": "strict", "csrf_token": csrf_rules},
-        headers={"HX-Request": "true", "X-CSRF-Token": csrf_rules},
+        headers={"X-CSRF-Token": csrf_rules},
     )
     assert partial_rules.status_code == 200
     assert "<!DOCTYPE html>" not in partial_rules.text
