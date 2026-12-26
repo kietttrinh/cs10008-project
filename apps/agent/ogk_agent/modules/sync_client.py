@@ -151,6 +151,7 @@ class SyncClient(Module):
         self._etags: dict[str, str] = {}
         self._paused_children: set[str] = set()
         self._unmapped = 0
+        self._several_seen = False  # the server's map has named more than one child
         self._handing_over = False
         self._handing_over_child: str | None = None
         self._advertised = 0
@@ -330,6 +331,13 @@ class SyncClient(Module):
             self._had_multiple_profiles = True
             self._save_sync_state()
 
+    def _keep_the_map(self) -> None:
+        """The server binds several children here: keep asking for the map, whatever is undone."""
+        self._several_seen = True
+        if not self._had_multiple_profiles:
+            self._had_multiple_profiles = True
+            self._save_sync_state()
+
     def expect_more_children(self) -> Callable[[], None]:
         """Ask for the server's map from now on, before a second child is bound.
 
@@ -345,6 +353,8 @@ class SyncClient(Module):
         self._save_sync_state()
 
         def undo() -> None:
+            if self._several_seen:  # a heartbeat meanwhile proved there is more than one child
+                return
             self._had_multiple_profiles = False
             self._save_sync_state()
 
@@ -403,6 +413,8 @@ class SyncClient(Module):
             self._paused_children.clear()
             return
         server_bound = {str(cid).lower() for cid in heartbeat.latest_policy_versions}
+        if len(server_bound) > 1:
+            self._keep_the_map()
         local_children = set(status.policy_versions) if status.policy_versions is not None else set()
         self._paused_children = {cid.lower() for cid in local_children if cid.lower() not in server_bound}
         if status.policy_versions is not None:

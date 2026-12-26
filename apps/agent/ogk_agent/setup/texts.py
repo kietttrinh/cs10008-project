@@ -72,6 +72,7 @@ WIZARD_UI_MESSAGES: tuple[tuple[str, str], ...] = (
     ("UiModeUpdate", "installer.ui.mode_update"),
     ("UiPairAgain", "installer.ui.pair_again"),
     ("UiAddChild", "installer.ui.add_child"),
+    ("UiAddChildFailed", "installer.ui.add_child_failed"),
     ("UiCodeTitle", "installer.ui.code_title"),
     ("UiCodeDescription", "installer.ui.code_description"),
     ("UiCodeLabel", "installer.ui.code_label"),

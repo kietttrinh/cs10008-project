@@ -297,7 +297,10 @@ def build_production_agent(
         early.insert(0, _make_dev_tray(bus, ctx, sessions, platform))
     elif platform == "win32":
         at_console = _child_at_console(meter, identity_current) if directory.paired else None
-        modules.extend(_windows_tray(bus, ctx, gate, sessions, meter, config, pipe_server, directory, at_console))
+        log_source: RuleChangeStore | LogPicker = RuleChangeStore(ctx.data_dir / RULE_CHANGES_FILENAME)
+        if at_console is not None and resolver is not None:
+            log_source = _child_log(directory, at_console, session_child(directory, resolver))
+        modules.extend(_windows_tray(bus, ctx, gate, sessions, meter, config, pipe_server, log_source, at_console))
     return Agent(bus, ctx, [*early, *modules, *connected])
 
 
@@ -322,6 +325,7 @@ def _child_wiring(
         mark_erased=directory.mark_erased,
         identity_current=identity_current,
         session_child=session_child(directory, resolver),
+        settling=lambda: resolver.busy or not identity_current(),
         legacy_child=directory.config_child,
     )
 
@@ -348,12 +352,9 @@ def _windows_tray(
     meter: ScreenTimeMeter,
     config: AgentConfig,
     pipe_server: PipeServerFactory,
-    directory: ChildDirectory,
+    log_source: RuleChangeStore | LogPicker,
     child_at_console: Callable[[], str | None] | None,
 ) -> list[Module]:
-    log_source: RuleChangeStore | LogPicker = RuleChangeStore(ctx.data_dir / RULE_CHANGES_FILENAME)
-    if child_at_console is not None:
-        log_source = _child_log(directory, child_at_console)
     return build_tray_modules(
         bus,
         ctx,
@@ -373,12 +374,22 @@ def _child_at_console(meter: ScreenTimeMeter, identity_current: Callable[[], boo
     return lambda: meter.active_child if identity_current() else None
 
 
-def _child_log(directory: ChildDirectory, child_at_console: Callable[[], str | None]) -> LogPicker:
-    """The rule-change log of the child at the PC; none for a parent or while unresolved (T-084)."""
+def _child_log(
+    directory: ChildDirectory,
+    child_at_console: Callable[[], str | None],
+    child_of_session: Callable[[int], str | None],
+) -> LogPicker:
+    """The rule-change log of the child at the PC; none for a parent or while unresolved (T-084).
 
-    def pick() -> tuple[str, RuleChangeStore] | None:
+    On a shared PC the session that asks must itself be confirmed as that child: the console can
+    change between two questions, and one child must not see another child's rules.
+    """
+
+    def pick(session_id: int) -> tuple[str, RuleChangeStore] | None:
         child = child_at_console()
-        return None if child is None else (child, directory.rule_store(child))
+        if child is None or not (directory.legacy() or child_of_session(session_id) == child):
+            return None
+        return child, directory.rule_store(child)
 
     return pick
 

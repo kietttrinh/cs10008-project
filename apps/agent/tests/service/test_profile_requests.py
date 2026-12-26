@@ -133,7 +133,8 @@ async def test_a_request_binds_the_account_and_opens_the_child(tmp_path: Path, s
         (_problem(409, "enroll_code_used"), "code_used", True),
         (_problem(410, "enroll_code_expired"), "code_expired", True),
         (_problem(422, "invalid_request"), "code_malformed", True),
-        (_problem(409, "profile_limit"), "profile_limit", True),
+        (_problem(409, "device_idle"), "pair_first", True),
+        (_problem(409, "profile_limit"), "profile_limit", False),  # three children exist there
         (_problem(429, "rate_limited", **{"Retry-After": "9"}), "too_many_tries", True),
         (lambda _: httpx.Response(429, content=b"x" * 40_000), "too_many_tries", True),
         (lambda _: httpx.Response(500, content=b"x" * 40_000), "server_error", False),
@@ -276,3 +277,15 @@ async def test_no_request_means_no_network_and_the_loop_survives_a_fault(tmp_pat
         await service.module.stop()
         await service.module.stop()
     assert turns[0] == 2.0 and service.posts == []
+
+
+async def test_an_old_result_file_is_removed(tmp_path: Path) -> None:
+    service = _Service(tmp_path, _created)
+    result = tmp_path / RESULT_FILENAME
+    result.write_text("{}", encoding="utf-8")
+    await service.module.poll_once()
+    assert result.exists()  # setup may still be about to read it
+    stamp = time.time() - 121
+    os.utime(result, (stamp, stamp))
+    await service.module.poll_once()
+    assert not result.exists()

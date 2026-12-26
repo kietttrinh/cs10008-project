@@ -255,7 +255,8 @@ def test_a_floor_that_cannot_be_read_is_never_lowered(tmp_path: Path, monkeypatc
 
     monkeypatch.setattr(Path, "open", held)
     assert cache.floor_unreadable and cache.load_floor() > 1_000_000
-    cache.save_floor(2)
+    with pytest.raises(OSError, match="policy_floor_unreadable"):
+        cache.save_floor(2)
     busy[0] = False
     assert cache.load_floor() == 9
 
@@ -264,7 +265,8 @@ def test_the_marker_of_an_unreadable_floor_is_never_stored(tmp_path: Path, monke
     cache = PolicyCache(tmp_path / "policy.json")
     cache.save_floor(9)
     with monkeypatch.context() as held:
-        held.setattr(PolicyCache, "_read_floor", lambda _self: None)
+        held.setattr(PolicyCache, "read_floor", lambda _self: None)
         marker = cache.load_floor()
-    cache.save_floor(marker)  # asked while the file was held, saved after it was released
+    with pytest.raises(OSError, match="policy_floor_unreadable"):
+        cache.save_floor(marker)  # asked while the file was held, saved after it was released
     assert cache.load_floor() == 9

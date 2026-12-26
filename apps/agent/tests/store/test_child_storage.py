@@ -83,7 +83,8 @@ def test_a_floor_that_is_only_held_open_is_never_lowered_or_removed(
     cache = child_storage.migrate_storage(tmp_path, CHILD).policy
     assert cache.floor_unknown and cache.load() is None
     assert cache.load_floor() > 1_000_000  # no version is accepted while a floor cannot be read
-    cache.save_floor(2)
+    with pytest.raises(OSError, match="policy_floor_unreadable"):
+        cache.save_floor(2)  # never pretends that it was stored
     assert PolicyCache(tmp_path / "policy.json").load_floor() == 7
     assert PolicyCache(tmp_path / "policies" / f"{CHILD}.json").load_floor() == 3
     scanning[0] = False  # read again on the next use
@@ -103,5 +104,6 @@ def test_the_unreadable_floor_marker_is_never_written(tmp_path: Path, monkeypatc
         return read(path)
 
     monkeypatch.setattr(child_storage, "_read_floor_strict", once)
-    cache.save_floor(max(2, cache.load_floor()))  # held while asked, free again while saving
+    with pytest.raises(OSError, match="policy_floor_unreadable"):
+        cache.save_floor(max(2, cache.load_floor()))  # held while asked, free again while saving
     assert cache.load_floor() < 1000

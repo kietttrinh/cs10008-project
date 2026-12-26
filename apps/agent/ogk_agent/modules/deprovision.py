@@ -33,6 +33,24 @@ from ogk_agent.store.rule_changes import RULE_CHANGES_FILENAME
 log = structlog.get_logger()
 
 
+def delete_child_files(data_dir: Path, child_id: str, *, legacy_child: str | None) -> None:
+    """Delete one child's rules, counters and log. `legacy_child` is who the old root files belong to.
+
+    Owner: SV-Client · Task: T-084
+    """
+    paths = ChildPaths.for_child(data_dir, child_id)
+    targets = [paths.policy, paths.floor, paths.state, paths.rule_changes]
+    if child_id == legacy_child:  # left in the root if their migration failed
+        names = ("policy.json", "policy.floor", "state.json", RULE_CHANGES_FILENAME)
+        targets += [data_dir / name for name in names]
+    for target in targets:
+        target.unlink(missing_ok=True)
+        # An interrupted save leaves a temporary copy of the same data beside it.
+        for pattern in (f"{target.name}.*.tmp", f".{target.name}-*.tmp"):
+            for leftover in target.parent.glob(pattern):
+                leftover.unlink(missing_ok=True)
+
+
 class DeprovisionEngine(Protocol):
     """Minimal PolicyEngine interface needed during child removal.
 
@@ -146,30 +164,20 @@ class Deprovisioner:
         await self._engine.remove_child(child_id)
         if self._discard_usage is not None:
             self._discard_usage(child_id)  # before the outbox: no row may be written after it
-        self._delete_files(child_id)
+        delete_child_files(self._data_dir, child_id, legacy_child=self._legacy_child)
         self._outbox.clear_child(child_id)
         if session is None:
             await self._clear_requests(child_id)
         else:
             await self._clear_requests(child_id, session)
         self._profiles.unbind(child_id)
-        self._profiles.ensure_exists()
+        # A one-child PC has no map: a stray removal must not create one, or its child loses his rules.
+        nobody_left = not self._engine.children()
+        if nobody_left:
+            self._profiles.ensure_exists()
         if self._refresh_profile is not None:
             self._refresh_profile()
-        if not self._profiles.children() and self._on_last_profile_removed is not None:
+        if nobody_left and not self._profiles.children() and self._on_last_profile_removed is not None:
             await self._on_last_profile_removed()
         self._tombstone.clear(child_id)
         log.info("deprovision_completed")
-
-    def _delete_files(self, child_id: str) -> None:
-        paths = ChildPaths.for_child(self._data_dir, child_id)
-        targets = [paths.policy, paths.floor, paths.state, paths.rule_changes]
-        if child_id == self._legacy_child:  # left in the root if their migration failed
-            names = ("policy.json", "policy.floor", "state.json", RULE_CHANGES_FILENAME)
-            targets += [self._data_dir / name for name in names]
-        for target in targets:
-            target.unlink(missing_ok=True)
-            # An interrupted save leaves a temporary copy of the same data beside it.
-            for pattern in (f"{target.name}.*.tmp", f".{target.name}-*.tmp"):
-                for leftover in target.parent.glob(pattern):
-                    leftover.unlink(missing_ok=True)

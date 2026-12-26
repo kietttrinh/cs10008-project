@@ -26,7 +26,7 @@ from ogk_agent.service.logging_setup import drop_private_keys
 from ogk_agent.service.paths import resolve_service_data_dir
 from ogk_agent.setup.add_child import run_add_child
 from ogk_agent.setup.apply import run_apply
-from ogk_agent.setup.pair import run_pair
+from ogk_agent.setup.pair import recover_after_failure, run_pair
 from ogk_agent.setup.preflight import run_preflight
 from ogk_agent.setup.remove import DEFAULT_VERIFY_HOST, run_remove
 from ogk_agent.setup.result import StepResult, default_install_dir
@@ -51,6 +51,7 @@ def _build_parser() -> _SetupArgumentParser:
     p_pre = sub.add_parser("preflight", add_help=False)
     p_pre.add_argument("--child", required=True)
     p_pre.add_argument("--bundle", type=Path, default=None)
+    p_pre.add_argument("--connection", type=Path, default=None)
 
     sub.add_parser("stop", add_help=False)
 
@@ -166,6 +167,7 @@ def _dispatch_windows_step(
             install_dir=install_dir,
             data_dir=data_dir,
             bundle_dir=parsed.bundle,
+            connection_dir=parsed.connection,
         )
     if parsed.step == "stop":
         return run_stop(host=host, install_dir=install_dir)
@@ -209,6 +211,19 @@ def _pair_input_paths(argv: Sequence[str]) -> list[Path]:
     return paths
 
 
+def _read_account_file(path: Path) -> str | None:
+    """The account name, or None when the file is missing or does not hold one. The file is removed."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        with path.open("rb") as stream:
+            account = stream.read(1025).decode("utf-8-sig").strip()
+        path.unlink()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return account if account and len(account) <= 256 and account.isprintable() else None
+
+
 def _pair_cli(
     parsed: argparse.Namespace,
     *,
@@ -219,12 +234,16 @@ def _pair_cli(
     data_dir: Path,
 ) -> StepResult:
     """Pass the account by file so the process list never displays its name."""
-    if parsed.child.is_symlink() or not parsed.child.is_file():
-        return StepResult(1, "child_not_found", "installer.child_not_found")
-    with parsed.child.open("rb") as stream:
-        account = stream.read(1025).decode("utf-8-sig").strip()
-    parsed.child.unlink()
-    if not account or len(account) > 256 or not account.isprintable():
+
+    def restore_dns() -> None:
+        backup_path = data_dir / BACKUP_FILENAME
+        if backup_path.is_file():
+            restore_adapters(dns_configurator or _load_default_dns(), DnsBackup(backup_path))
+
+    account = _read_account_file(parsed.child)
+    if account is None:
+        if parsed.step == "pair":  # the wizard stopped the service before this step, as for every other refusal
+            recover_after_failure(host, data_dir, restore_dns)
         return StepResult(1, "child_not_found", "installer.child_not_found")
 
     if parsed.step == "add-child":
@@ -235,11 +254,6 @@ def _pair_cli(
             data_dir=data_dir,
             code_file=parsed.code_file,
         )
-
-    def restore_dns() -> None:
-        backup_path = data_dir / BACKUP_FILENAME
-        if backup_path.is_file():
-            restore_adapters(dns_configurator or _load_default_dns(), DnsBackup(backup_path))
 
     return run_pair(
         host=host,

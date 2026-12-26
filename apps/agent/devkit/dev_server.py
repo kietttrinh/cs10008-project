@@ -739,8 +739,8 @@ def _register_event_route(router: APIRouter, state: DevServerState) -> None:
         duplicate: list[uuid.UUID] = []
         rejected: list[uuid.UUID] = []
         for event in batch.events:
-            if event.device_id != device.device_id:
-                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="event_owner_mismatch")
+            # Like the real server, the token decides the device, whatever the body names: rows queued
+            # before the PC was paired again must not block the queue.
             if event.child_id not in device.child_ids:
                 rejected.append(event.eid)
                 continue

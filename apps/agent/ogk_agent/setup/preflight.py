@@ -2,7 +2,7 @@
 
 Checks elevation, child account group membership (including nested groups),
 existing `OGKService` image path, install/data folder security, pre-existing
-loopback resolvers, and optional provisioning bundle completeness.
+loopback resolvers, and the optional provisioning bundle or connection folder.
 Changes nothing on the machine.
 
 Owner: SV-Client · Task: T-060
@@ -25,6 +25,7 @@ from ogk_agent.platform.ports import SystemDnsConfigurator
 from ogk_agent.platform.setup_ports import SetupHost, SetupHostError
 from ogk_agent.service.identity import SERVICE_NAME
 from ogk_agent.setup.bundle import BundleError, validate_bundle
+from ogk_agent.setup.connection import validate_connection_folder
 from ogk_agent.setup.result import (
     SERVICE_SUBPATH,
     StepResult,
@@ -73,14 +74,26 @@ def _check_service_and_paths(
     return is_ogk_upgrade, None
 
 
-def _check_loopback_and_bundle(
+def _check_folder(bundle_dir: Path | None, connection_dir: Path | None, data_dir: Path) -> StepResult | None:
+    """Validate the chosen folder with the check that `apply` or `pair` makes later, when it is too late to say no."""
+    try:
+        if bundle_dir is not None:
+            validate_bundle(bundle_dir, data_dir=data_dir)
+        if connection_dir is not None:
+            validate_connection_folder(connection_dir)
+    except BundleError as exc:
+        log.warning("setup_preflight_failed", code=exc.code)
+        return StepResult(1, "bundle_invalid", "installer.bundle_invalid")
+    return None
+
+
+def _check_loopback(
     dns_configurator: SystemDnsConfigurator,
     *,
     data_dir: Path,
     is_ogk_upgrade: bool,
-    bundle_dir: Path | None,
 ) -> StepResult | None:
-    """Refuse any loopback resolver OGK did not write, per adapter, and validate the optional bundle."""
+    """Refuse any loopback resolver OGK did not write, per adapter."""
     adapters = dns_configurator.adapters()
     guids = adapter_guids_of(dns_configurator)
     saved = (DnsBackup(data_dir / BACKUP_FILENAME).load() or []) if is_ogk_upgrade else []
@@ -91,12 +104,6 @@ def _check_loopback_and_bundle(
         if not (backup_matches_adapter(saved, adapter, guids.get(adapter.index)) and is_ogk_loopback(adapter)):
             log.warning("setup_preflight_failed", code="loopback_conflict")
             return StepResult(1, "loopback_conflict", "installer.conflict", {"reason": "loopback_conflict"})
-    if bundle_dir is not None:
-        try:
-            validate_bundle(bundle_dir, data_dir=data_dir)
-        except BundleError as exc:
-            log.warning("setup_preflight_failed", code=exc.code)
-            return StepResult(1, "bundle_invalid", "installer.bundle_invalid")
     return None
 
 
@@ -108,6 +115,7 @@ def run_preflight(
     install_dir: Path,
     data_dir: Path,
     bundle_dir: Path | None = None,
+    connection_dir: Path | None = None,
 ) -> StepResult:
     """Run all Phase A preflight checks without modifying the machine.
 
@@ -122,14 +130,9 @@ def run_preflight(
         is_ogk_upgrade, err = _check_service_and_paths(host, install_dir=install_dir, data_dir=data_dir)
         if err is not None:
             return err
-        if (
-            err := _check_loopback_and_bundle(
-                dns_configurator,
-                data_dir=data_dir,
-                is_ogk_upgrade=is_ogk_upgrade,
-                bundle_dir=bundle_dir,
-            )
-        ) is not None:
+        if (err := _check_loopback(dns_configurator, data_dir=data_dir, is_ogk_upgrade=is_ogk_upgrade)) is not None:
+            return err
+        if (err := _check_folder(bundle_dir, connection_dir, data_dir)) is not None:
             return err
     except SetupHostError as exc:
         log.warning("setup_preflight_failed", code=exc.code)

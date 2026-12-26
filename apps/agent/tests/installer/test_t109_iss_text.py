@@ -2,7 +2,7 @@
 
 Inno Setup runs only on Windows, so these tests inspect the script text to verify
 the pairing flow rules: connection-folder detection, installed-PC mode choice,
-code-page validation matching `normalize_enroll_code`, preflight without `--bundle`,
+code-page validation matching `normalize_enroll_code`, the preflight of the folder,
 file-based `setup pair` invocation with `finally` cleanup, and the retry loop.
 
 Owner: SV-Client · Task: T-109
@@ -37,7 +37,7 @@ def _body(name: str) -> str:
 
 def test_t109_iss_connection_folder_is_config_without_keys() -> None:
     """A connection folder has config.toml and no keys.json; a developer bundle has both."""
-    body = _body("IsConnectionFolder")
+    body = _body("HasConnectionFiles")
     assert r"'\config.toml'" in body
     assert r"'\keys.json'" in body
     assert "not FileExists(" in body
@@ -92,12 +92,48 @@ def test_t109_iss_code_page_validates_like_normalize_enroll_code() -> None:
     assert "UiCodeMalformed" in next_click
 
 
-def test_t109_iss_preflight_omits_bundle_for_connection_folder() -> None:
-    """Connection folders run `setup preflight` without `--bundle` so preflight does not demand keys.json."""
+def test_t109_iss_preflight_checks_the_connection_folder() -> None:
+    """The folder is checked before the service is stopped and before files are copied; `apply` has no such flag."""
+    prepare = _body("PrepareToInstall")
+    connection = prepare.index(""" --connection="' + BundleFolder""")
+    assert prepare.index("if IsConnectionFolder then") < connection < prepare.index("RunSetupStep(StageExe, Preflight")
+    assert connection < prepare.index("setup stop")
     args_body = _body("ChildArguments")
-    assert "not IsConnectionFolder" in args_body
+    assert "not IsConnectionFolder" in args_body and "--connection" not in args_body
     # Update-only mode must also drop any folder typed before going Back.
     assert "IsUpdateOnly" in _body("BundleFolder")
+
+
+def test_t109_iss_the_kind_of_folder_is_decided_once() -> None:
+    """The disk is read when the page is left; a file added later cannot turn pairing into a developer bundle."""
+    code = "\n".join(_code_lines())
+    assert code.count("HasConnectionFiles(") == 2  # its declaration and one call
+    page = _body("NextButtonClick")
+    page = page[page.index("BundlePage.ID") : page.index("CodePage.ID")]
+    assert page.index("DirExists(Bundle)") < page.index("ConnectionChosen := HasConnectionFiles(Bundle)")
+    reader = _body("IsConnectionFolder")
+    assert "FileExists" not in reader
+    # The answer of an earlier choice must not count after Back and "Update" or "Add a child" (no folder there).
+    assert "ConnectionChosen and (BundleFolder <> '')" in reader
+
+
+def test_t109_iss_pair_again_needs_a_folder() -> None:
+    """With no folder `setup apply` would keep the old credentials and the wizard would say "done"."""
+    again = _body("IsPairAgain")
+    assert "WasInstalled" in again and "ModePage.SelectedValueIndex = 1" in again
+    page = _body("NextButtonClick")
+    page = page[page.index("BundlePage.ID") : page.index("CodePage.ID")]
+    assert "if ((Bundle = '') and IsPairAgain)" in page
+    assert "or ((Bundle <> '') and" in page  # a fresh PC may still leave it empty
+
+
+def test_t109_iss_pair_again_with_a_developer_bundle_replaces_the_enrollment() -> None:
+    """Without `--reprovision` the installed enrollment wins and the chosen bundle is ignored."""
+    apply = _body("ApplyInstall")
+    branch = apply[apply.index("else if IsConnectionFolder") : apply.index("if Code = 0 then\n  begin\n    if Last")]
+    assert re.search(r"if IsPairAgain then\s+ApplyParams := ApplyParams \+ ' --reprovision';", branch)
+    # `setup preflight` shares ChildArguments and does not know this flag.
+    assert "--reprovision" not in _body("ChildArguments") + _body("PrepareToInstall")
 
 
 def test_t109_iss_pair_step_passes_files_not_secrets_and_deletes_in_finally() -> None:
@@ -180,3 +216,54 @@ def test_t109_iss_add_child_passes_files_and_no_folder() -> None:
     line = next(line for line in pair.splitlines() if "setup add-child" in line)
     assert "--child=" in line and "--code-file=" in line and "--connection" not in line
     assert "PairCode" not in line and "ChildPage" not in line
+
+
+def test_t109_iss_a_child_not_added_is_not_reported_as_a_failed_upgrade() -> None:
+    """OGK is updated and running: say that, on the message and on the last page, and keep the exit code."""
+    apply = _body("ApplyInstall")
+    failed = apply[apply.index("ApplyFailed := True") :]
+    added = failed[: failed.index("if IsUpgradeRun then")]
+    assert "if AddChildFailed then" in added and "UiAddChildFailed" in added and "Exit;" in added
+    assert "UiApplyFailedUpgrade" not in added
+    branch = apply[apply.index("if IsAddChild then") : apply.index("else if IsConnectionFolder")]
+    assert branch.index("if Code = 0 then") < branch.index("AddChildFailed := (Code <> 0)")
+    # With a stopped service "updated and running" would be false: the upgrade advice applies then.
+    assert "AddChildFailed := (Code <> 0) and (LastResultCode <> 'service_not_running')" in branch
+    page = _body("CurPageChanged")
+    assert page.index("if AddChildFailed then") < page.index("UiAddChildFailed") < page.index("UiFinishFailed")
+    assert "EXIT_APPLY_FAILED" in _body("GetCustomSetupExitCode")
+
+
+def test_t109_iss_released_children_are_announced_once() -> None:
+    apply = _body("ApplyInstall")
+    success = apply[apply.index("if Code = 0 then\n  begin") : apply.index("ApplyFailed := True")]
+    assert "LastResultCode = 'children_released'" in success and "MsgBox(StepText" in success
+    assert apply.count("MsgBox(StepText") == 1
+    assert "LastResultCode :=" in _body("ReadStepOutput")
+
+
+_NEW_CODE_HELPS = {
+    "code_not_found",
+    "code_used",
+    "code_expired",
+    "code_malformed",
+    "too_many_tries",
+    "unreachable",
+    "server_error",
+    "outcome_unknown",
+}
+
+
+def test_t109_iss_a_new_code_is_asked_only_when_it_can_help() -> None:
+    """A list of what helps: an unknown failure (a bad folder, a failed service) must not ask for codes forever."""
+    body = _body("NewCodeCanHelp")
+    assert set(re.findall(r"ResultCode = '(\w+)'", body)) == _NEW_CODE_HELPS
+    assert "<>" not in body
+    retry = _body("PairWithRetry")
+    assert retry.index("NewCodeCanHelp(LastResultCode)") < retry.index("PromptForRetryCode")
+
+
+def test_t109_iss_a_step_that_did_not_run_has_no_old_result_code() -> None:
+    """Otherwise the code of the step before it would decide whether a new code is asked."""
+    attempt = _body("RunPairAttempt")
+    assert attempt.index("LastResultCode := ''") < attempt.index("SaveStringToFile")

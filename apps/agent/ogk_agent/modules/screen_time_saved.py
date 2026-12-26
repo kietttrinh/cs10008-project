@@ -25,6 +25,15 @@ def new_day_state(day: date, now: datetime) -> AgentState:
     )
 
 
+def after_absence(state: AgentState, away_sec: float) -> AgentState:
+    """Credit the time the PC ran without the child, as his return would do."""
+    return replace(
+        state,
+        mono_since_reset_sec=state.mono_since_reset_sec + away_sec,
+        schedule_override_sec=max(0, int(state.schedule_override_sec - away_sec)),
+    )
+
+
 def unlocked(state: AgentState, minutes: int, *, slot_closed: bool) -> AgentState:
     """What `unlock` does to the child at the PC: lift the lock, add time, open a closed slot.
 

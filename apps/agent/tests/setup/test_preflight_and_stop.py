@@ -5,6 +5,7 @@ Owner: SV-Client · Task: T-060
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Callable
 from pathlib import Path
 
@@ -14,6 +15,7 @@ from ogk_agent.platform.fake.dns_config import FakeDnsConfigurator
 from ogk_agent.platform.fake.setup_host import FakeSetupHost
 from ogk_agent.platform.ports import AdapterDns
 from ogk_agent.platform.setup_ports import SID_ADMINISTRATORS, SID_SYSTEM, PathSecurity, ServiceInfo
+from ogk_agent.setup.cli import run_setup_cli
 from ogk_agent.setup.preflight import run_preflight
 from ogk_agent.setup.result import SERVICE_SUBPATH
 from ogk_agent.setup.stop import run_stop
@@ -47,7 +49,7 @@ def test_t060_preflight_passes_for_clean_machine(tmp_path: Path, make_bundle: Ca
 
 
 def test_t109_preflight_passes_for_clean_machine_without_bundle(tmp_path: Path) -> None:
-    """Connection-folder installs run preflight without `--bundle` and must pass on a fresh PC."""
+    """An update or an added child runs preflight with no folder."""
     install_dir = tmp_path / "Program Files" / "OGK"
     data_dir = tmp_path / "ProgramData" / "OGK"
     host = FakeSetupHost(elevated=True, accounts={"kid": "standard"})
@@ -66,6 +68,44 @@ def test_t109_preflight_passes_for_clean_machine_without_bundle(tmp_path: Path) 
     assert result.result_code == "ok"
     assert not install_dir.exists()
     assert not data_dir.exists()
+
+
+_PIN = base64.b64encode(b"\x11" * 32).decode("ascii")
+_CONNECTION = f'server_url = "https://127.0.0.1"\nca_file = "ca.pem"\nspki_pins = ["{_PIN}"]\n'
+
+
+@pytest.mark.parametrize(
+    ("config", "with_ca", "expected"),
+    [
+        (_CONNECTION, True, "ok"),
+        (_CONNECTION, False, "bundle_invalid"),
+        (_CONNECTION.replace("https", "http"), True, "bundle_invalid"),
+        (_CONNECTION.replace(_PIN, "short"), True, "bundle_invalid"),
+        (_CONNECTION + "allow_proxy = true\n", True, "bundle_invalid"),
+        (None, True, "bundle_invalid"),
+    ],
+    ids=["valid", "no-ca", "http", "bad-pin", "extra-key", "no-config"],
+)
+def test_t109_preflight_checks_the_connection_folder(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], config: str | None, with_ca: bool, expected: str
+) -> None:
+    """A folder that cannot work is refused here, while the old service runs and nothing was copied."""
+    folder = tmp_path / "connection"
+    folder.mkdir()
+    if config is not None:
+        (folder / "config.toml").write_text(config, encoding="utf-8")
+    if with_ca:
+        (folder / "ca.pem").write_text("-----BEGIN CERTIFICATE-----\n", encoding="utf-8")
+    code = run_setup_cli(
+        ["preflight", "--child=kid", f"--connection={folder}"],
+        host=FakeSetupHost(elevated=True, accounts={"kid": "standard"}),
+        dns_configurator=FakeDnsConfigurator([_adapter(("192.168.1.1",))]),
+        install_dir=tmp_path / "pf",
+        data_dir=tmp_path / "pd",
+    )
+    assert capsys.readouterr().out.splitlines()[-1] == f"RESULT {expected}"
+    assert code == (0 if expected == "ok" else 1)
+    assert not (tmp_path / "pd").exists()
 
 
 def test_t060_preflight_refuses_non_elevated(tmp_path: Path) -> None:

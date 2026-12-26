@@ -114,6 +114,14 @@ class ProfileResolver(Module):
     def resolved(self) -> bool:
         return self._published is not None and self._published.resolved
 
+    @property
+    def busy(self) -> bool:
+        """A lookup is running, or its answer is still being handed to the other modules.
+
+        Owner: SV-Client · Task: T-084
+        """
+        return bool(self._tasks)
+
     def confirms(self, session: int | None) -> bool:
         """Whether the published answer was read for this console session.
 
