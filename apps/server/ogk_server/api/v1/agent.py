@@ -1,11 +1,11 @@
 """Agent API: /enroll, /token/refresh, /heartbeat, /policy (ETag), /events:batch (idempotent),
-/commands/{id}/ack, /requests, /devices/{did}/profiles.
+/commands/{id}/ack, /requests, /devices/{did}/profiles, /notices.
 
 Routes are thin: validate the body (Pydantic, ``extra="forbid"``), rate-limit, call one use case,
 return its message. Errors are raised by the use cases and rendered as problem+json
 (``api/problems.py``). Logs carry ids and outcomes only: never a code, a token or a header.
 
-Owner: SV-Server · Task: T-011, T-012, T-040, T-044, T-050, T-110
+Owner: SV-Server · Task: T-011, T-012, T-040, T-044, T-050, T-108, T-110
 """
 
 from __future__ import annotations
@@ -19,6 +19,8 @@ from fastapi import APIRouter, Depends, Query, Request, Response, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from ogk_core.protocol.messages import (
+    ChildNotice,
+    ChildNoticesPage,
     ChildRequestUpload,
     CommandAck,
     EnrollRequest,
@@ -33,7 +35,7 @@ from ogk_core.protocol.messages import (
     TokenPair,
     TokenRefreshRequest,
 )
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ogk_server.api.body import MAX_BATCH_BYTES, BodyRejected, read_json_body
 from ogk_server.api.client_ip import client_ip
@@ -41,6 +43,7 @@ from ogk_server.api.etag import if_none_match_hits, policy_etag
 from ogk_server.api.limits import limited_before_the_body, rate_limit
 from ogk_server.api.problems import RateLimited
 from ogk_server.application.ack_command import AckCommand
+from ogk_server.application.child_notices import GetChildNotices
 from ogk_server.application.enroll import EnrollDevice
 from ogk_server.application.heartbeat import HeartbeatError, RecordHeartbeat
 from ogk_server.application.ingest_events import IngestEvents
@@ -359,6 +362,49 @@ async def bind_profile(
     return ProfileBindResponse(child_id=result.child_id)
 
 
+async def notices_rate_limit(request: Request) -> None:
+    """3 at once, then one every 10 s per device (T-108 AC10), before the query is parsed or the database read."""
+    wait = request.app.state.notices_limiter.acquire(str(verified_device_id(request)))
+    if wait:
+        raise RateLimited(retry_after=wait)
+
+
+notices_router = APIRouter(route_class=limited_before_the_body(notices_rate_limit))
+
+
+class NoticesQuery(BaseModel):
+    """Lists only so that a repeated parameter is refused (422) instead of the last one winning."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    child_id: list[uuid.UUID] = Field(default=[], max_length=1)
+    limit: list[Annotated[int, Field(ge=1, le=50)]] = Field(default=[50], min_length=1, max_length=1)
+
+
+def get_child_notices(uow: UnitOfWork = Depends(get_read_uow)) -> GetChildNotices:  # noqa: B008
+    return GetChildNotices(uow)
+
+
+@notices_router.get("/notices", response_model=ChildNoticesPage)
+async def notices(
+    query: Annotated[NoticesQuery, Query()],
+    response: Response,
+    device: DeviceRecord = Depends(current_device),  # noqa: B008
+    use_case: GetChildNotices = Depends(get_child_notices),  # noqa: B008
+) -> ChildNoticesPage:
+    """The server's notices for a child bound to this PC (NT5, T-108): 200 + times and codes, newest first.
+
+    Errors, all problem bodies: 400 ``child_id_required`` (several children, none named); 401; 404
+    ``child_not_bound`` (one body whatever the reason); 422 (unknown, repeated or malformed parameter);
+    429. Logged at DEBUG with a count: never a code or the child.
+    """
+    child_id = query.child_id[0] if query.child_id else None
+    rows = await use_case(device, child_id, query.limit[0])
+    response.headers["Cache-Control"] = "no-store"
+    log.debug("notices_served", device_id=str(device.id), rows=len(rows))
+    return ChildNoticesPage(entries=[ChildNotice(ts=row.ts, action_code=row.action_code) for row in rows])
+
+
 router.include_router(enroll_router)
 router.include_router(refresh_router)
 router.include_router(heartbeat_router)
@@ -366,3 +412,4 @@ router.include_router(ack_router)
 router.include_router(events_router)
 router.include_router(request_router)
 router.include_router(bind_router)
+router.include_router(notices_router)
