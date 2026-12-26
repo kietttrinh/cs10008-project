@@ -25,6 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ogk_server.application.ports import (
     Actor,
+    ChildListRow,
     ChildNames,
     ChildProfile,
     ChildRecord,
@@ -136,6 +137,12 @@ class SqlChildRepo:
         if actor.role != "parent":
             raise NotFound
         return await self._s.scalar(select(func.count()).select_from(Child).where(Child.parent_id == actor.id)) or 0
+
+    async def list_of(self, actor: Actor) -> list[ChildListRow]:
+        if actor.role != "parent":
+            raise NotFound
+        stmt = select(Child.id, Child.display_name_enc, Child.age_preset).where(Child.parent_id == actor.id)
+        return [ChildListRow(r.id, r.display_name_enc, r.age_preset) for r in await self._s.execute(stmt)]
 
 
 class SqlDeviceRepo:

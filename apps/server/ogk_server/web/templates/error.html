@@ -1,0 +1,8 @@
+{# error.html — Owner: SV-UI · Task: T-104. A dashboard error (404, 429) a person can read. #}
+{% extends 'base.html' %}
+{% block content %}
+<section class="card auth-wrap">
+  <p role="alert">{{ message }}</p>
+  <a class="btn btn-primary" href="/">{{ t('dash.err.back_home') }}</a>
+</section>
+{% endblock %}

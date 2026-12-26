@@ -6,11 +6,16 @@ import re
 from datetime import UTC, datetime
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 from ogk_core.domain.schedule import Schedule
 from ogk_server.auth.presession import PreSessionCsrf
-from ogk_server.main import app
+from ogk_server.main import create_app
 from ogk_server.web.viewmodels import load_schedule
+
+with pytest.MonkeyPatch.context() as _env:
+    _env.setenv("OGK_ENV", "dev")  # the demo routes exist only in dev (T-104)
+    app = create_app()
 
 
 class _TestClock:

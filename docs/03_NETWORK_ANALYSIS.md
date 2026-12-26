@@ -789,7 +789,7 @@ Worker điền `daily_rollup` không gửi gì trên mạng khi cơ sở dữ li
 
 Nút "xin thêm giờ" hoặc "chặn nhầm" trên tray thành một `POST /api/v1/requests` từ agent trên kết nối HTTP/2 đang mở `[2-25]`, `[2-49]`. Body JSON 148 B với `more_time` (151–383 B với `wrong_block`). Frame HEADERS ≈ 320 B, vì thư viện h2 gửi `authorization` ở dạng never-indexed nên token thiết bị luôn đi nguyên văn. Tổng cộng ≈ 567 B mỗi yêu cầu trên Ethernet (hiệu suất payload ≈ 26 %), cộng một phản hồi 20 B. `eid` giúp gửi lại an toàn: bản đầu nhận 201, bản gửi lại sau khi mất phản hồi nhận 200 kèm trạng thái hiện tại, nên các lần thử lại của agent (backoff 2–60 s có jitter, tôn trọng `Retry-After`) không bao giờ tạo yêu cầu thứ hai `[3-86]`.
 
-Dashboard của phụ huynh hỏi `GET /children/{cid}/requests` mỗi 3 s khi trang đang hiển thị: ≈ 350 B mỗi chiều mỗi lần, ≈ 7 KB/phút. Route trả `no-store`, nên chỉ có 304 khi script của dashboard tự giữ `ETag` và tự gửi `If-None-Match` `[2-48]`; thường câu trả lời là danh sách rỗng (12 B), nên tag tiết kiệm được ít. Yêu cầu hiện ra ≤ 3 s + 2 RTT sau khi bấm (≈ 3,2 s trên 4G), trong mức 5 s của NT3; kết nối lạnh của agent cộng thêm 2 RTT (TCP + TLS 1.3, `[3-104]`). Mỗi lần hỏi tốn một token trong bucket phiên của phụ huynh (60/phút), nên nhiều tab mở cùng lúc có thể làm POST quyết định bị 429: dashboard chỉ hỏi khi trang đang hiển thị.
+Dashboard của phụ huynh hỏi `GET /children/{cid}/requests` mỗi 3 s khi trang đang hiển thị: ≈ 290 B cả hai chiều mỗi lần trả 304, ≈ 6 KB/phút (§10.11). Route trả `no-store`, nên 304 có được là do script của dashboard tự giữ `ETag` và tự gửi `If-None-Match` (T-104, §10.11) `[2-48]`; thường câu trả lời là danh sách rỗng (12 B), nên tag tiết kiệm được ít. Yêu cầu hiện ra ≤ 3 s + 2 RTT sau khi bấm (≈ 3,2 s trên 4G), trong mức 5 s của NT3; kết nối lạnh của agent cộng thêm 2 RTT (TCP + TLS 1.3, `[3-104]`). Mỗi lần hỏi tốn một token trong bucket phiên của phụ huynh (60/phút), nên nhiều tab mở cùng lúc có thể làm POST quyết định bị 429: dashboard chỉ hỏi khi trang đang hiển thị.
 
 Câu trả lời quay về dưới dạng lệnh có chữ ký trên WebSocket của agent, đẩy ngay sau commit `[4-64]`…`[4-68]`: 474 B với `add_minutes`, 481 B với `request_decided` của hệ thống, 513 B khi kèm tên phụ huynh, ≈ 597 B trên Ethernet. Từ lúc bấm tới tray ≈ 0,1–0,5 s. Khi socket đứt, lệnh chờ heartbeat kế tiếp (≤ 10 s + 1,5 RTT); socket nửa mở được phát hiện sau ≤ 45 s (ping 25 s + timeout 20 s). Cả hai trường hợp vượt 5 s nhưng vẫn nằm gọn trong thời hạn 5 phút của `add_minutes` và 12 giờ của `request_decided`. Duyệt một báo chặn nhầm còn xuất bản chính sách mới: lệnh nhắc `refresh_policy` giao nó trong < 1 s, heartbeat trong ≤ 60 s + 1,5 RTT (§10.2).
 
@@ -828,6 +828,26 @@ Agent gửi một `POST /devices/{did}/profiles` trên kết nối HTTP/2 đang 
 
 **Chi phí mỗi ngày.** Việc thêm trẻ chỉ xảy ra một lần. Trẻ thứ hai cộng 160 B vào mỗi request heartbeat và 110 B vào mỗi phản hồi (≈ 0,42 MB/ngày); trẻ thứ ba cộng 42 B mỗi chiều (≈ 0,13 MB/ngày), xem §10.3.
 
+### 10.11 Ngân sách trang dashboard (T-104)
+
+Trang dashboard là HTML dựng ở server, tải bằng `GET` trên một kết nối HTTP/2 `[2-49]`. Kích thước body đo trên ứng dụng thật với dữ liệu mẫu (10 ứng dụng × 7 ngày, 1 yêu cầu), gzip mức 6:
+
+| Trang | Thô | gzip |
+|---|---|---|
+| Hôm nay (90 ngày để chọn) | ≈ 37 KB | ≈ 4 KB |
+| Tuần | ≈ 10 KB | ≈ 2,1 KB |
+| Hạn mức & Lịch (lưới 7×48) | ≈ 130 KB | ≈ 5,2 KB |
+| Luật | ≈ 15 KB | ≈ 2,7 KB |
+| Panel yêu cầu (rỗng / 1 yêu cầu) | ≈ 0,9 / 1,7 KB | ≈ 0,5 / 0,8 KB |
+
+- **Nén quyết định độ trễ của trang Lịch:** bản thô ≈ 90 đoạn TCP, khoảng 4 RTT slow start; bản gzip 4 đoạn, vừa IW10, 1 RTT `[3-119]`…`[3-122]`. Ứng dụng không tự nén, nên cần bật `encode` ở Caddy (repo chưa có Caddyfile).
+- **Lưu lịch** gửi 211 B JSON và nhận 28 B, không tải lại trang: ≈ 600 B trên Ethernet kể cả ACK (tính theo tầng từ header HPACK đo được).
+- **Một lần hỏi trả 304** ≈ 290 B trên Ethernet cả hai chiều: header HPACK chỉ 18 B và 30 B vì hầu hết đã có trong bảng động. Một trang mở tốn tối đa 1 200 lần hỏi/giờ ≈ 350 KB/giờ; tab ẩn không gửi gì.
+- **Yêu cầu hiện ra** chậm nhất ≈ 3 s + 3 RTT sau khi server lưu (hỏi + tải panel), tức ≈ 3,3 s với RTT 100 ms (ước lượng), trong mức 5 s của NT3. Script chỉ gửi `If-None-Match` khi danh sách trên màn hình đúng là danh sách mà `ETag` mô tả; nếu không, một lần tải panel hỏng sẽ bị các 304 sau đó che mất `[2-48]`. Khi đó lần hỏi kế tiếp tải lại, nên chậm thêm một vòng (≈ 6 s, đo trên Firefox).
+- **Timeout:** đọc 5 s, ghi 10 s. Không có timeout, một kết nối chết khi điện thoại chuyển Wi-Fi sang 4G làm vòng hỏi dừng hẳn `[3-86]`. Lưu lịch và quyết định gửi lại được vì idempotent; "+15 phút" thì không, nên khi POST quá hạn trang nói "không rõ" thay vì "hãy thử lại".
+- **Lệnh:** sau 202, trang đọc trạng thái mỗi 2 s, tối đa 5 lần (≈ 195 B mỗi lần). "Máy đã nhận lệnh" hiện sau ≈ 2 s + 2 RTT khi WebSocket đang mở, dù máy thực hiện sau ≈ 0,1–0,5 s.
+- **Bucket phiên (60/phút):** một cửa sổ đang hiển thị dùng 20, hai cửa sổ 40; ba cửa sổ không còn chỗ cho thao tác. Một lệnh tốn 2–6.
+
 ## 11. Bài lab Wireshark
 
 > Chỉ thực hiện trên máy của nhóm trong phòng lab. Không bắt gói trên mạng của người khác.
@@ -853,6 +873,7 @@ Agent gửi một `POST /devices/{did}/profiles` trên kết nối HTTP/2 đang 
 | L17 Vòng đời một yêu cầu của trẻ (T-048, chỉ trong lab) | Loopback của server (Caddy → Uvicorn, HTTP/1.1 thường, không cần giải mã) | `tcp.port == 8000 && (http.request.uri contains "/requests" \|\| http.request.uri contains "/ack" \|\| http.request.uri contains "/heartbeat" \|\| websocket)` | (1) Bấm "xin thêm giờ", rồi gửi lại đúng body đó bằng `curl`: so sánh 201 với 200 và body của chúng. Từ POST tới lần hỏi đầu tiên trả 200 có yêu cầu đó mất bao lâu? Trình duyệt có bao giờ gửi `If-None-Match` không? (2) Bấm Duyệt: đo thời gian từ POST quyết định tới khung WebSocket; so độ dài khung với 474 B, xem các bit FIN, opcode và MASK; tìm POST ack. (3) Chặn WebSocket của agent (firewall cổng đó) rồi duyệt: lệnh tới trong `pending_commands` của heartbeat nào, sau bao lâu, có đạt ≤ 5 s không? Giải thích bằng NAT và nhịp 10 s. |
 | L18 Mail đăng ký qua SMTP (T-085, chỉ trong lab) | Loopback `lo` của server với Mailpit trên `127.0.0.1:1025`, `OGK_SMTP_SECURITY=none`, `OGK_SMTP_HOST=127.0.0.1`, `OGK_SMTP_PORT=1025` (Decode As → SMTP); sau đó card mạng của server với Gmail trên 587 và 465 | Bắt `tcp port 1025 or tcp port 8000` / `tcp port 587 or tcp port 465 or port 53`; hiển thị `smtp \|\| imf \|\| http \|\| tls.handshake.type in {1, 2} \|\| dns.qry.name == "smtp.gmail.com"` | (1) Liệt kê từng cặp lệnh/trả lời từ SYN tới `221`: bao nhiêu RTT, và vì sao không có lệnh pipelining dù server có PIPELINING? (2) Follow TCP stream: vì sao link EN hiện `#t=3D…` còn nội dung VI trông không đọc được; với bộ lọc `http` trên cổng 8000 (Caddy → Uvicorn), kiểm tra `GET /complete-signup` không mang token. (3) Gửi 3 mail qua 587, rồi qua 465: đếm SYN, số byte dạng rõ và tổng số byte (Statistics → Conversations); tên EHLO nào đã được gửi? **Không giải mã phiên Gmail:** nó mang App Password trong `AUTH PLAIN`. Server không bao giờ ghi khóa phiên SMTP vào `SSLKEYLOGFILE` (biến được export cho L5 và L15), nên TLS của nó vẫn được mã hóa kể cả khi server chạy từ shell đó. |
 | L19 Thêm trẻ vào máy đã ghép đôi (T-110, chỉ trong lab) | Loopback của server (Caddy → Uvicorn, HTTP/1.1 thường); thiết bị thử điều khiển bằng `curl`, không dùng agent đang chạy | `tcp.port == 8000 && (http.request.uri contains "/profiles" \|\| http.response_for.uri contains "/profiles" \|\| http.request.uri contains "/policy" \|\| websocket)` | (1) Gửi cùng một mã hai lần: so sánh 201 và 200; trường nào đóng vai trò số thứ tự? (2) Khi WebSocket đang mở, thêm trẻ rồi lưu một luật cho trẻ đó: từ `PUT` đến khung WebSocket mất bao lâu, khung dài bao nhiêu (≈ 396 B)? Lặp lại khi socket đã đóng. (3) Gửi 6 mã sai: request nào nhận 429, `Retry-After` là bao nhiêu, vì sao giới hạn theo thiết bị? |
+| L20 Dashboard khi để yên (T-104, chỉ trong lab) | Ethernet/Wi-Fi của phụ huynh, trình duyệt chạy với `SSLKEYLOGFILE` | `tcp.port == 443 && (http2.type in {0 1} \|\| tcp.flags.syn == 1)` | Mở trang Hôm nay 2 phút, gửi một yêu cầu của trẻ, rồi ẩn tab 30 s. (1) So lần hỏi thứ nhất với lần thứ ba: khối HEADERS dài bao nhiêu (dự kiến ≈ 18 B), 304 có frame DATA không? (2) Có bao nhiêu SYN trong lúc hỏi; mở kết nối mới cho mỗi lần hỏi thì tốn thêm gì (`[3-104]`, `[2-56]`)? (3) Từ lần hỏi trả 200 đến phản hồi `requests-panel` mất bao lâu, và khi tab ẩn có gói nào được gửi? |
 
 Quy trình, script sinh traffic và script kiểm capture cho lab L1–L3, L8, L9: `docs/guides/WIRESHARK_LABS.md`.
 

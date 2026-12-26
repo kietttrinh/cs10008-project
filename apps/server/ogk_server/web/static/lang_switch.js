@@ -42,6 +42,7 @@
         window.location.reload();
         return;
       }
+      if (resp.status === 429) return; // a native form post would replace the page with a raw error
       if (!resp.ok) {
         fallbackSubmit(submitter);
         return;
