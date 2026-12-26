@@ -21,8 +21,8 @@ from ogk_server.application.profiles import PROFILE_UNBOUND
 from ogk_server.infra.audit import SqlAuditRepo
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
-from ogk_server.infra.models import AuditLog, DeviceProfile
-from sqlalchemy import func, select, update
+from ogk_server.infra.models import AuditLog, Device, DeviceProfile
+from sqlalchemy import delete, func, select, update
 from structlog.testing import capture_logs
 
 if TYPE_CHECKING:
@@ -134,6 +134,29 @@ async def test_nt5_notices_of_a_child_not_bound_here_are_one_404(
     for answer in answers:
         _assert_problem(answer, 404, "child_not_bound")
     assert answers[0].content == answers[1].content
+
+
+async def test_nt5_notices_need_a_binding_not_just_the_same_family(
+    app: FastAPI, call: Call, db: Database, clock: FixedClock, bound: Family, add_sibling: AddSibling
+) -> None:
+    """A sibling who only uses another PC, and a child removed from a PC a sibling still uses: the same 404."""
+    async with db.sessions() as session, session.begin():
+        pc = Device(parent_id=bound.parent_id, fingerprint_hash=uuid.uuid4().hex * 2, agent_pubkey=b"k" * 32)
+        session.add(pc)
+        await session.flush()
+        second_pc = pc.id
+    elsewhere = await add_sibling(bound, second_pc)
+    await add_sibling(bound)  # stays on the first PC, so it is not idle
+    for child in (elsewhere, bound.child_id):
+        await _append(db, clock, Actor.system(), f"child:{child}", PROFILE_UNBOUND)
+    async with db.sessions() as session, session.begin():
+        pair = (DeviceProfile.device_id == bound.device_id, DeviceProfile.child_id == bound.child_id)
+        await session.execute(delete(DeviceProfile).where(*pair))
+    asked = (elsewhere, bound.child_id, uuid.uuid4())
+    answers = [await _get(call, app, bound.device_id, f"?child_id={child}") for child in asked]
+    for answer in answers:
+        _assert_problem(answer, 404, "child_not_bound")
+    assert len({answer.content for answer in answers}) == 1
 
 
 async def test_nt5_notices_name_the_child_on_a_shared_pc(
