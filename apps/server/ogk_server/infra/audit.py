@@ -335,7 +335,7 @@ class SqlAuditRepo:
     ) -> tuple[ChildNoticeRow, ...]:
         """The three codes are filtered in SQL, before ``LIMIT``: policy edits never push a notice out.
 
-        One query per target, like ``page_for_child``, so each walks ``ix_audit_log_target_seq``.
+        One query per target, like ``page_for_child``, so each reads only that target's index range.
         ``seq`` only orders the two lists and stays here: its gaps would show other families' activity.
         """
         if not 1 <= limit <= MAX_NOTICES:

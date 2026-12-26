@@ -44,7 +44,7 @@ WHERE (target = 'device:<authenticated PC>' AND action IN (clock_tamper, event_q
 ORDER BY seq DESC LIMIT n
 ```
 
-written as one query per target, like `page_for_child`, so each uses `ix_audit_log_target_seq`; the two short lists are merged by `seq` in Python. Only `seq`, `ts` and `action` are selected. No migration and no new index.
+written as one query per target, like `page_for_child`, so each reads one index range (`ix_audit_log_target_ts` for the PC, `ix_audit_log_target_seq` for the child); the two short lists are merged by `seq` in Python. Only `seq`, `ts` and `action` are selected. No migration and no new index.
 
 - **The three codes** are imported from the modules that write them, so a rename cannot silently empty the list.
 - **No integrity flag:** `chain_valid` stays on the parent's page. The child cannot act on it and the contract has no field for it.
@@ -109,3 +109,4 @@ Residual: on a shared PC, both siblings see that PC's clock and quota notices. T
 ## Progress log
 - 2026-12-26: spec drafted from `main` `42759ae4` and the Client contract.
 - 2026-12-26: approved. Steps 1–5 done, test first. The model tests are the file of #147, byte for byte, so the two PRs merge without a conflict.
+- 2026-12-26: checklist of 04 §6 walked by hand on the diff, no finding; the `sec-review` and `net-review` agents have not run yet (before the PR). Open for the PR: CI runs `check_privacy.py --base`, which wants `PRIVACY.md` in any PR that changes `messages.py`, so D2 cannot stay as it is unless #147 merges first.
