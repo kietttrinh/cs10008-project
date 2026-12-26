@@ -1,0 +1,25 @@
+{# _device_actions.html — Owner: SV-UI · Task: T-104. Lock / unlock / +15 minutes of one PC (F4.2, NT5). #}
+{% set note = t('dash.cmd.visible_to_child') %}
+<div
+  class="device-actions"
+  data-device-actions
+  data-device-id="{{ dev.id }}"
+  data-child-id="{{ vm.child_id }}"
+  data-msg-sending="{{ t('dash.cmd.sending') }}"
+  data-msg-done="{{ t('dash.cmd.done') }}"
+  data-msg-rejected="{{ t('dash.cmd.rejected') }}"
+  data-msg-offline="{{ t('dash.cmd.offline') }}"
+  data-msg-no-answer="{{ t('dash.cmd.no_answer') }}"
+  data-msg-unknown="{{ t('dash.cmd.unknown') }}"
+  data-err-too-many="{{ t('dash.err.too_many', seconds='{seconds}') }}"
+  data-err-csrf="{{ t('auth.error.csrf_failed') }}"
+  data-err-device="{{ t('dash.cmd.err_device') }}"
+  data-err-network="{{ t('dash.err.network') }}"
+>
+  <div class="inline-controls">
+    <button class="btn btn-primary" type="button" data-command="lock" data-confirm="{{ t('dash.confirm.lock', name=vm.name, pc=dev.hostname) }} {{ note }}">{{ t('dash.lock_now') }}</button>
+    <button class="btn btn-secondary" type="button" data-command="unlock" data-confirm="{{ t('dash.cmd.confirm_unlock', name=vm.name, pc=dev.hostname) }} {{ note }}">{{ t('dash.cmd.unlock') }}</button>
+    <button class="btn btn-secondary" type="button" data-command="add_minutes" data-minutes="15" data-confirm="{{ t('dash.cmd.confirm_add', name=vm.name, pc=dev.hostname) }} {{ note }}">{{ t('dash.add_15') }}</button>
+  </div>
+  <span class="muted" role="status" data-command-status></span>
+</div>

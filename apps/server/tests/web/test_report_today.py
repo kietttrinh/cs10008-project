@@ -241,3 +241,29 @@ async def test_nt3_pending_more_time_shown_after_20_reports(db: Database, seed: 
         )  # fmt: skip
     shown = (await today(Actor.parent(family.parent_id), family.child_id)).pending_requests
     assert str(asked) in [r.id for r in shown]
+
+
+# ---------- another day (T-104) ----------
+async def test_f3_2_today_page_day_param(db: Database, seed: Seed, add_policy: AddPolicy, today: GetChildToday) -> None:
+    family = await seed()
+    await add_policy(family.child_id, 1, body=BODY)
+    await _row(db, family.child_id, "app_stop", "minecraft.exe", 600)
+    await _row(db, family.child_id, "app_stop", "old.exe", 60, day=TODAY - timedelta(days=3))
+    actor = Actor.parent(family.parent_id)
+    past = await today(actor, family.child_id, "2026-12-16")
+    assert (past.used_sec, past.day, past.max_day, past.is_today) == (60, "2026-12-16", "2026-12-19", False)
+    for raw in (None, "", "not-a-date", "2027-01-01", "2026-12-19"):  # missing, bad and future text: today
+        vm = await today(actor, family.child_id, raw)
+        assert (vm.used_sec, vm.day, vm.is_today) == (600, "2026-12-19", True), raw
+    assert (await today(actor, family.child_id, "2020-01-01")).day == "2026-09-21"  # the oldest of the 90 days
+
+
+async def test_f3_2_today_page_uses_child_timezone(
+    db: Database, seed: Seed, add_policy: AddPolicy, today: GetChildToday, now_clock: FixedClock
+) -> None:
+    """18:00 UTC is already the next day for a child in Ho Chi Minh City."""
+    family = await seed()
+    await add_policy(family.child_id, 1, body=BODY)
+    now_clock.advance(timedelta(hours=15))
+    vm = await today(Actor.parent(family.parent_id), family.child_id)
+    assert (vm.day, vm.is_today) == ("2026-12-20", True)

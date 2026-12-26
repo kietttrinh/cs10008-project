@@ -22,7 +22,7 @@
   <section class="card">
     <h2>{{ t('dash.rules.preset_section') }}</h2>
     <div class="rules-top-grid">
-      <form method="post" action="/web/demo/rules" data-rule-form="preset" class="rule-box">
+      <form method="post" action="{{ urls.rules }}" data-rule-form="preset" class="rule-box">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" name="rule_action" value="preset">
         <input type="hidden" name="preset" value="6-11">
@@ -31,7 +31,7 @@
         <button class="btn btn-secondary" type="submit">{{ t('dash.rules.preset_6_11') }}</button>
       </form>
 
-      <form method="post" action="/web/demo/rules" data-rule-form="safesearch" class="rule-box">
+      <form method="post" action="{{ urls.rules }}" data-rule-form="safesearch" class="rule-box">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" name="rule_action" value="safesearch">
         <div class="field">
@@ -53,7 +53,7 @@
     <h2>{{ t('dash.rules.categories_section') }}</h2>
     <div class="rule-list">
       {% for item in vm.categories %}
-      <form method="post" action="/web/demo/rules" data-rule-form="category" class="rule-row">
+      <form method="post" action="{{ urls.rules }}" data-rule-form="category" class="rule-row">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <input type="hidden" name="rule_action" value="category">
         <input type="hidden" name="category" value="{{ item.category }}">
@@ -92,7 +92,7 @@
       >
     </div>
 
-    <form method="post" action="/web/demo/rules" data-rule-form="domain_add" class="rule-add-form">
+    <form method="post" action="{{ urls.rules }}" data-rule-form="domain_add" class="rule-add-form">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <input type="hidden" name="rule_action" value="domain_add">
       <input name="suffix" type="text" maxlength="253" required placeholder="{{ t('dash.rules.domain_placeholder') }}" aria-label="{{ t('dash.rules.domain_placeholder') }}">
@@ -118,7 +118,7 @@
           <span class="cat-badge">{{ t('category.' ~ dom.category) }}</span>
           <span class="verdict-badge verdict-{{ dom.verdict }}">{{ t('dash.verdict.' ~ dom.verdict) }}</span>
         </div>
-        <form method="post" action="/web/demo/rules" data-rule-form="domain_delete">
+        <form method="post" action="{{ urls.rules }}" data-rule-form="domain_delete">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <input type="hidden" name="rule_action" value="domain_delete">
           <input type="hidden" name="suffix" value="{{ dom.suffix }}">
@@ -144,7 +144,7 @@
       >
     </div>
 
-    <form method="post" action="/web/demo/rules" data-rule-form="app_add" class="rule-add-form">
+    <form method="post" action="{{ urls.rules }}" data-rule-form="app_add" class="rule-add-form">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <input type="hidden" name="rule_action" value="app_add">
       <input name="exe" type="text" maxlength="255" required placeholder="{{ t('dash.rules.app_placeholder') }}" aria-label="{{ t('dash.rules.app_placeholder') }}">
@@ -173,7 +173,7 @@
           <span class="cat-badge">{{ t('category.' ~ app_item.category) }}</span>
           <span class="verdict-badge verdict-{{ app_item.verdict }}">{{ t('dash.verdict.' ~ app_item.verdict) }}</span>
         </div>
-        <form method="post" action="/web/demo/rules" data-rule-form="app_delete">
+        <form method="post" action="{{ urls.rules }}" data-rule-form="app_delete">
           <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
           <input type="hidden" name="rule_action" value="app_delete">
           <input type="hidden" name="exe" value="{{ app_item.name }}">

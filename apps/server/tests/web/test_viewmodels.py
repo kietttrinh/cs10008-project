@@ -1,8 +1,9 @@
 """Contract B (server ↔ dashboard). Owner: SV-Server + SV-UI."""
 
+import pytest
 from fastapi.testclient import TestClient
 from ogk_core.domain.schedule import Schedule
-from ogk_server.main import app
+from ogk_server.main import create_app
 from ogk_server.web.viewmodels import (
     AuditPageVM,
     ChildSummaryVM,
@@ -65,8 +66,9 @@ def test_all_dashboard_fixtures_and_vms():
     assert today.pending_requests[0].subject is None
 
 
-def test_healthz_and_demo_route():
-    c = TestClient(app)
+def test_healthz_and_demo_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OGK_ENV", "dev")  # the demo routes exist only in dev (T-104)
+    c = TestClient(create_app())
     assert c.get("/healthz").json() == {"status": "ok"}
     assert c.get("/web/demo/child-today").json()["name"] == "An"
 

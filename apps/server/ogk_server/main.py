@@ -34,6 +34,8 @@ from ogk_server.api.v1.parent import router as parent_router
 from ogk_server.api.v1.password_reset import confirm_router as reset_confirm_router
 from ogk_server.api.v1.password_reset import request_router as reset_request_router
 from ogk_server.api.v1.rules import router as rules_router
+from ogk_server.api.v1.second_factor import code_router as login_code_router
+from ogk_server.api.v1.second_factor import router as totp_router
 from ogk_server.api.v1.signup import confirm_router as signup_confirm_router
 from ogk_server.api.v1.signup import request_router as signup_request_router
 from ogk_server.api.v1.ws import router as ws_router
@@ -48,12 +50,14 @@ from ogk_server.application.removals import ExpireIdleDevices
 from ogk_server.application.renew_policies import RenewPolicies
 from ogk_server.application.retention import ApplyRetention
 from ogk_server.application.rollup import RollUpUsage
+from ogk_server.application.totp_setups import TotpSetups
 from ogk_server.auth.device_cache import DeviceStatusCache
 from ogk_server.auth.device_tokens import DeviceTokenService
 from ogk_server.auth.email_lookup import EmailHasher
 from ogk_server.auth.form_traps import MailFormTraps
 from ogk_server.auth.passwords import PasswordService
 from ogk_server.auth.presession import ALL_PURPOSES, PreSessionCsrf
+from ogk_server.auth.totp import TotpService
 from ogk_server.infra.bindings import SqlProfileBindings
 from ogk_server.infra.body_limit import BodySizeLimit
 from ogk_server.infra.catalog_loader import load_catalog, load_nt6
@@ -62,15 +66,18 @@ from ogk_server.infra.db import SCHEMA_REVISION, Database
 from ogk_server.infra.event_quota import DailyEventQuota
 from ogk_server.infra.field_cipher import AesGcmFieldCipher
 from ogk_server.infra.logging_setup import configure_logging
-from ogk_server.infra.mail import SmtpConfig, SmtpMailSender, ehlo_name
+from ogk_server.infra.mail import smtp_sender
 from ogk_server.infra.nudger import HubPolicyNudger
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.rate_limit import TokenBucketLimiter
 from ogk_server.infra.uow import SqlUnitOfWork
 from ogk_server.infra.ws_hub import CLOSE_GOING_AWAY, InMemoryCommandHub
-from ogk_server.settings import DEFAULT_MAX_BODY_BYTES, Settings, load_server_keys, load_smtp_password
+from ogk_server.settings import DEFAULT_MAX_BODY_BYTES, Settings, load_server_keys
+from ogk_server.web.pages import router as dashboard_pages
+from ogk_server.web.routes import demo as web_demo
 from ogk_server.web.routes import pages as web_pages
 from ogk_server.web.routes import router as web_router
+from ogk_server.web.security_page import router as security_router
 from ogk_server.workers.idle_devices import IdleDeviceWorker
 from ogk_server.workers.mail_rows import MailRowSweeper
 from ogk_server.workers.policy_renewal import PolicyRenewalWorker
@@ -146,12 +153,19 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
     app.include_router(rules_router, prefix="/api/v1")
     app.include_router(auth_login_router, prefix="/api/v1")
     app.include_router(auth_router, prefix="/api/v1")
+    app.include_router(login_code_router, prefix="/api/v1")
+    app.include_router(totp_router, prefix="/api/v1")
     app.include_router(signup_request_router, prefix="/api/v1")
     app.include_router(signup_confirm_router, prefix="/api/v1")
     app.include_router(reset_request_router, prefix="/api/v1")
     app.include_router(reset_confirm_router, prefix="/api/v1")
     app.include_router(web_router)
+    app.state.demo_pages = dev
+    if dev:
+        app.include_router(web_demo)  # fixture pages that save nothing: never next to real accounts (T-104)
     app.include_router(web_pages)
+    app.include_router(security_router)
+    app.include_router(dashboard_pages)
     return app
 
 
@@ -213,6 +227,8 @@ def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
     state.email_hasher = EmailHasher(keys.lookup)
     state.field_cipher = AesGcmFieldCipher(keys.data)  # the *_enc columns (04 §4.1, T-051)
     state.passwords = PasswordService()  # Argon2id in worker threads behind one shared limiter
+    state.totp = TotpService()
+    state.totp_setups = TotpSetups(clock)  # unconfirmed secrets: RAM only, 10 minutes (T-099)
     state.unknown_accounts = new_unknown_account_throttle(clock)  # emails without an account lock too
     state.presession = PreSessionCsrf(clock, ALL_PURPOSES)  # anonymous forms' CSRF; key in RAM only
     state.public_origin = settings.public_origin  # CSRF Origin check; never the request's Host (02 §9)
@@ -237,7 +253,7 @@ def _wire_mail(state: State, settings: Settings, clock: Clock) -> None:
     state.registration_open = settings.registration_open
     if settings.registration == "open" and not settings.mail_enabled:
         log.warning("registration_closed_no_smtp")  # the email cannot be proven without mail (§3.4)
-    state.mailer = _smtp_sender(settings, clock)
+    state.mailer = smtp_sender(settings, clock)
     state.mail_outbox = None if state.mailer is None else MailOutbox(state.mailer)  # jobs never wait for SMTP
     state.mail_texts = MailTexts(settings.mail_timezone, settings.operator_contact or "")
     state.mail_jobs = MailJobQueue()
@@ -250,21 +266,6 @@ def _wire_mail(state: State, settings: Settings, clock: Clock) -> None:
     state.signup_confirm_limiter = TokenBucketLimiter(capacity=SIGNUP_CONFIRM_PER_MINUTE, period_sec=60, clock=clock)
     state.reset_request_limiter = TokenBucketLimiter(capacity=RESET_REQUEST_PER_MINUTE, period_sec=60, clock=clock)
     state.reset_confirm_limiter = TokenBucketLimiter(capacity=RESET_CONFIRM_PER_MINUTE, period_sec=60, clock=clock)
-
-
-def _smtp_sender(settings: Settings, clock: Clock) -> SmtpMailSender | None:
-    if settings.smtp_host is None or settings.smtp_from is None:
-        return None
-    config = SmtpConfig(
-        host=settings.smtp_host,
-        port=settings.smtp_port,
-        security=settings.smtp_security,
-        username=settings.smtp_username,
-        password=load_smtp_password(settings),  # mode-600 file, like the key files
-        sender=settings.smtp_from,
-        ehlo_name=ehlo_name(settings.public_origin),
-    )
-    return SmtpMailSender(config, clock)
 
 
 def _wire_limiters(state: State, clock: Clock) -> None:
