@@ -45,6 +45,7 @@ class DeviceVM:
     phase: DevicePhase | None = None  # None = unknown (server does not store device phase yet)
     policy_version: int | None = None  # None until the first heartbeat
     flags: list[str] = field(default_factory=list)
+    number: int = 0  # "An's PC 1": fixed while the PC is paired with this child (T-095)
 
 
 @dataclass(frozen=True)
@@ -203,6 +204,46 @@ class AnonymousFormVM:
     password_min: int = 10
     password_max: int = 128
     name_max: int = 32
+
+
+@dataclass(frozen=True)
+class PairedPcVM:
+    """One PC under one child; a shared PC is listed under each child, with that child's number (T-095)."""
+
+    device_id: str
+    number: int  # shown as "An's PC 1"; fixed while the PC is paired with this child
+    online: bool
+    last_seen: str  # ISO 8601; "" before the first heartbeat
+    only_child: bool  # True: removing this child leaves the PC without any, so OGK stops managing it
+
+
+@dataclass(frozen=True)
+class ChildProfileVM:
+    id: str
+    name: str
+    age_preset: str
+    pcs: list[PairedPcVM] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class PendingCleanupVM:
+    """A child removed from a PC that has not confirmed the clean-up. Never say "erased" (T-094)."""
+
+    device_id: str
+    child_name: str | None  # None: the child no longer exists
+    removed_at: str
+
+
+@dataclass(frozen=True)
+class ProfilesPageVM:
+    """The "Child profiles" page of the whole family (T-095)."""
+
+    children: list[ChildProfileVM]  # by name
+    cleanups: list[PendingCleanupVM]  # oldest first
+    birth_years: list[int]  # what ``POST /children`` accepts now, newest first
+    child_limit: int
+    consent_version: str  # send it back unchanged in ``POST /enroll-codes``
+    tz: str  # the zone to show the times in
 
 
 @dataclass(frozen=True)

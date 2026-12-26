@@ -6,7 +6,7 @@ loaded at all; "not yours" and "does not exist" are the same ``NotFound`` (→ 4
 There is deliberately no ``get(child_id)`` without an actor: it cannot be forgotten.
 Repositories return plain records, never ORM rows, so use cases stay free of SQLAlchemy.
 
-Owner: SV-Server · Task: T-006, T-011, T-012, T-020, T-040, T-041, T-044, T-047, T-050, T-094, T-110
+Owner: SV-Server · Task: T-006, T-011, T-012, T-020, T-040, T-041, T-044, T-047, T-050, T-094, T-095, T-110
 """
 
 from __future__ import annotations
@@ -36,6 +36,7 @@ from ogk_server.application.ports import (
     DeviceSummary,
     EnrollCodeRecord,
     EventRow,
+    FamilyBinding,
     NewCommand,
     NewPolicy,
     NewRequest,
@@ -176,7 +177,8 @@ class SqlDeviceRepo:
         device = Device(parent_id=parent_id, fingerprint_hash=fingerprint_hash, agent_pubkey=agent_pubkey)
         self._s.add(device)
         await self._s.flush()
-        self._s.add(DeviceProfile(device_id=device.id, child_id=child_id))
+        number = await _free_pc_number(self._s, child_id)
+        self._s.add(DeviceProfile(device_id=device.id, child_id=child_id, pc_number=number))
         await self._s.flush()
         return DeviceRecord(id=device.id, parent_id=device.parent_id, status=device.status)
 
@@ -289,11 +291,33 @@ def _lock_device_stmt(device_id: uuid.UUID) -> Select[tuple[uuid.UUID]]:
     return select(Device.id).where(Device.id == device_id, Device.status == "active").with_for_update()
 
 
+async def _free_pc_number(session: AsyncSession, child_id: uuid.UUID) -> int:
+    """The smallest number none of the child's PCs has (T-095 D3); a PC that left freed its own.
+
+    No lock on the child: ``ClearChildHistory`` locks the child before its devices, pairing the other way
+    round. SQLite writes are serial; elsewhere the unique constraint refuses the second of two pairings.
+    """
+    taken = set(await session.scalars(select(DeviceProfile.pc_number).where(DeviceProfile.child_id == child_id)))
+    return next(number for number in range(1, len(taken) + 2) if number not in taken)
+
+
 class SqlProfileRepo:
-    """``device_profile`` (T-084 §3.1). Owner: SV-Server · Task: T-094"""
+    """``device_profile`` (T-084 §3.1). Owner: SV-Server · Task: T-094, T-095"""
 
     def __init__(self, session: AsyncSession) -> None:
         self._s = session
+
+    async def list_of_family(self, actor: Actor) -> list[FamilyBinding]:
+        if actor.role != "parent":
+            raise NotFound
+        stmt = (
+            select(DeviceProfile.device_id, DeviceProfile.child_id, DeviceProfile.pc_number, Device.last_seen)
+            .join(Device, Device.id == DeviceProfile.device_id)
+            .where(Device.parent_id == actor.id, Device.status == "active")
+            .order_by(DeviceProfile.child_id, DeviceProfile.pc_number)
+        )
+        rows = await self._s.execute(stmt)
+        return [FamilyBinding(r.device_id, r.child_id, r.pc_number, r.last_seen) for r in rows]
 
     async def bound_children(self, device_id: uuid.UUID) -> tuple[uuid.UUID, ...]:
         stmt = (
@@ -305,13 +329,15 @@ class SqlProfileRepo:
         return tuple(await self._s.scalars(stmt))
 
     async def bind(self, device_id: uuid.UUID, child_id: uuid.UUID, now: datetime) -> bool:
+        number = await _free_pc_number(self._s, child_id)
         same_family = (
-            select(Device.id, Child.id, literal(now, UTCDateTime()))
+            select(Device.id, Child.id, literal(now, UTCDateTime()), literal(number))
             .join(Child, Child.parent_id == Device.parent_id)
             .where(Device.id == device_id, Device.status == "active", Child.id == child_id)
         )
         return await _changed_one(
-            self._s, insert(DeviceProfile).from_select(["device_id", "child_id", "created_at"], same_family)
+            self._s,
+            insert(DeviceProfile).from_select(["device_id", "child_id", "created_at", "pc_number"], same_family),
         )
 
     async def unbind(self, device_id: uuid.UUID, child_id: uuid.UUID, actor: Actor) -> bool:
@@ -359,10 +385,21 @@ class SqlProfileRepo:
 
 
 class SqlRemovalRepo:
-    """``device_removal`` (T-084 §3.10). Owner: SV-Server · Task: T-094"""
+    """``device_removal`` (T-084 §3.10). Owner: SV-Server · Task: T-094, T-095"""
 
     def __init__(self, session: AsyncSession) -> None:
         self._s = session
+
+    async def open_of_family(self, actor: Actor) -> list[RemovalRecord]:
+        if actor.role != "parent":
+            raise NotFound
+        stmt = (
+            select(DeviceRemoval)
+            .join(Device, Device.id == DeviceRemoval.device_id)
+            .where(Device.parent_id == actor.id, Device.status == "active", DeviceRemoval.done_at.is_(None))
+            .order_by(DeviceRemoval.created_at, DeviceRemoval.device_id, DeviceRemoval.child_id)
+        )
+        return [_removal_record(row) for row in await self._s.scalars(stmt)]
 
     async def upsert(self, device_id: uuid.UUID, child_id: uuid.UUID, now: datetime) -> None:
         reset = {"created_at": now, "last_cmd_id": None, "last_issued_at": None, "rejected_at": None, "done_at": None}
@@ -739,14 +776,19 @@ class SqlReportRepo:
         await self._owned(child_id, actor)
         stmt = (
             select(
-                Device.id, Device.hostname_enc, Device.last_seen, DeviceProfile.last_policy_version, Device.last_flags
+                Device.id,
+                Device.hostname_enc,
+                Device.last_seen,
+                DeviceProfile.last_policy_version,
+                Device.last_flags,
+                DeviceProfile.pc_number,
             )
             .join(DeviceProfile, DeviceProfile.device_id == Device.id)
             .where(DeviceProfile.child_id == child_id, Device.status == "active")
-            .order_by(Device.id)
+            .order_by(DeviceProfile.pc_number)
         )
         return [
-            DeviceRow(r.id, r.hostname_enc, r.last_seen, r.last_policy_version, tuple(r.last_flags or ()))
+            DeviceRow(r.id, r.hostname_enc, r.last_seen, r.last_policy_version, tuple(r.last_flags or ()), r.pc_number)
             for r in await self._s.execute(stmt)
         ]
 

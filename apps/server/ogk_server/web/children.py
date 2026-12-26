@@ -4,13 +4,28 @@ A read model, so it lives in ``web/`` like ``GetRulesPage`` and runs on the read
 Sorted by name here, not in SQL: the names are encrypted in the database. The two count fields of
 the view model stay 0, no template shows them.
 
-Owner: SV-Server · Task: T-104 · Contract B reviewer: SV-UI
+Owner: SV-Server · Task: T-095, T-104 · Contract B reviewer: SV-UI
 """
 
 from __future__ import annotations
 
-from ogk_server.application.ports import Actor, EncryptedColumn, FieldCipher, UnitOfWork
+from collections.abc import Iterable
+
+from ogk_server.application.ports import Actor, ChildListRow, EncryptedColumn, FieldCipher, UnitOfWork
 from ogk_server.web.viewmodels import ChildSummaryVM
+
+
+def child_summaries(rows: Iterable[ChildListRow], cipher: FieldCipher) -> list[ChildSummaryVM]:
+    """The names decrypted, sorted by name."""
+    children = [
+        ChildSummaryVM(
+            id=str(row.id),
+            name=cipher.decrypt(EncryptedColumn.CHILD_DISPLAY_NAME, row.id, row.display_name_enc),
+            age_preset=row.age_preset,
+        )
+        for row in rows
+    ]
+    return sorted(children, key=lambda child: (child.name.casefold(), child.id))
 
 
 class ListChildren:
@@ -22,12 +37,4 @@ class ListChildren:
         """Every child of the parent, by name; empty for a new account."""
         async with self._uow as uow:
             rows = await uow.children.list_of(actor)
-        children = [
-            ChildSummaryVM(
-                id=str(row.id),
-                name=self._cipher.decrypt(EncryptedColumn.CHILD_DISPLAY_NAME, row.id, row.display_name_enc),
-                age_preset=row.age_preset,
-            )
-            for row in rows
-        ]
-        return sorted(children, key=lambda child: (child.name.casefold(), child.id))
+        return child_summaries(rows, self._cipher)

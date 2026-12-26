@@ -3,7 +3,7 @@
 ``base.html`` never writes a page address itself: a demo link in a real page would lead a parent to
 fixtures (spec T-104 §2.1). ``safe_page_after_login`` is the allowlist for ``/login?next=``.
 
-Owner: SV-Server · Task: T-104
+Owner: SV-Server · Task: T-095, T-104
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from ogk_server.web.i18n import safe_next_url
 
 Section = Literal["today", "week", "schedule", "rules"]
 HOME = "/"
+PROFILES = "/children"  # the "Child profiles" page of the family (T-095)
 _PAGE = re.compile(r"/children/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/(today|week|schedule|rules)(\?.*)?")
 
 
@@ -57,4 +58,4 @@ def urls_for(child_id: str, section: Section, all_children: Iterable[str]) -> Na
 def safe_page_after_login(raw: str | None) -> str:
     """``raw`` if it is one of the dashboard's own pages, else the home page (no open redirect)."""
     target = safe_next_url(raw, fallback=HOME)
-    return target if _PAGE.fullmatch(target) else HOME
+    return target if target == PROFILES or _PAGE.fullmatch(target) else HOME

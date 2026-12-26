@@ -455,7 +455,7 @@ def _bind(database: pathlib.Path) -> None:
     (child,) = _rows(database, Child)
     engine = create_engine(f"sqlite:///{database}")
     with Session(engine) as session, session.begin():
-        session.add(DeviceProfile(device_id=device.id, child_id=child.id))
+        session.add(DeviceProfile(device_id=device.id, child_id=child.id, pc_number=1))
     engine.dispose()
 
 
