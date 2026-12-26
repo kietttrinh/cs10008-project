@@ -243,7 +243,7 @@ def build_production_agent(
     pipe_server: PipeServerFactory = windows_pipe_server,
     secret_store: SecretStore | None = None,
 ) -> Agent:
-    """Build the production modules around one bus and enforcement gate."""
+    """Start local request intake before the production tray and command modules."""
     platform = sys.platform if platform is None else platform
     stand_in = dev_tray and dev_tray_available()
     bus, ctx, gate, sessions = _production_context(platform, stand_in)
