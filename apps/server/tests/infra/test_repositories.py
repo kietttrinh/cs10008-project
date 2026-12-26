@@ -372,6 +372,21 @@ async def test_f4_1_unbind_checks_ownership_in_the_statement(db: Database, seed:
     assert await _bound(db, family.device_id) == ()
 
 
+async def test_f4_1_bind_only_within_the_family(db: Database, seed: Seed) -> None:
+    """The INSERT itself carries the same-family rule: another family's child or PC matches no row (T-110)."""
+    family, other, gone = await seed(), await seed(), await seed(device_status="revoked")
+    now = datetime(2026, 12, 26, 8, 0, tzinfo=UTC)
+    async with db.sessions() as session, session.begin():
+        repo = SqlProfileRepo(session)
+        assert await repo.bind(family.device_id, other.child_id, now) is False
+        assert await repo.bind(gone.device_id, gone.child_id, now) is False  # a revoked PC serves nobody
+        assert await repo.unbind(family.device_id, family.child_id, Actor.parent(family.parent_id)) is True
+        assert await repo.bind(family.device_id, family.child_id, now) is True
+        assert await repo.bound_children(family.device_id) == (family.child_id,)
+        row = await session.get(DeviceProfile, (family.device_id, family.child_id))
+        assert row is not None and (row.created_at, row.last_policy_version) == (now, None)
+
+
 async def test_f5_system_may_unbind_for_account_deletion(db: Database, seed: Seed) -> None:
     """T-046 phase 1 unbinds every PC of a marked account as the system actor."""
     family = await seed()

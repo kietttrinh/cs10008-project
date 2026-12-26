@@ -200,6 +200,12 @@ class InMemoryCommandHub:
         if conn is not None:
             conn.children = tuple(c for c in conn.children if c != child_id)
 
+    def remember_child(self, device_id: uuid.UUID, child_id: uuid.UUID) -> None:
+        """Add ``child_id`` to the device's live connection after a binding (T-110), so its nudges arrive."""
+        conn = self._by_device.get(device_id)
+        if conn is not None and child_id not in conn.children:
+            conn.children = (*conn.children, child_id)
+
     def connected_ids(self) -> list[uuid.UUID]:
         return [d for d, conn in self._by_device.items() if not conn.closing]
 
