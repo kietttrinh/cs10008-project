@@ -565,6 +565,28 @@ def test_cli_disable_totp(
     assert EMAIL not in out and after.email_hash not in out
 
 
+@pytest.mark.parametrize(
+    ("host", "mailed"), [("smtp.gmail.com", False), ("SMTP.Gmail.com.", False), ("mail.ogk.test", True)]
+)
+def test_cli_disable_totp_never_mails_through_gmail(
+    totp_on: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    host: str,
+    mailed: bool,
+) -> None:
+    """The team's only third-party exception is signup and password-reset mail (CLAUDE.md, PRIVACY §2)."""
+    mailer = FakeMailSender()
+    monkeypatch.setattr(tool, "smtp_sender", lambda *_: mailer)
+    monkeypatch.setenv("OGK_SMTP_HOST", host)
+    monkeypatch.setenv("OGK_SMTP_FROM", "ogk@ogk.test")
+    monkeypatch.setenv("OGK_OPERATOR_CONTACT", "0123")
+    assert _disable() == 0
+    assert _rows(totp_on, RecoveryCode) == []
+    assert bool(mailer.sent) is mailed
+    assert ("NO mail was sent" in capsys.readouterr().out) is not mailed
+
+
 def test_cli_disable_totp_without_totp_changes_nothing(
     database: pathlib.Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

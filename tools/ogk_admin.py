@@ -20,7 +20,10 @@ rows the per-address and per-account limits count, keeps a live link, and sends 
 
 ``disable-totp`` is for a parent who lost both the authenticator and the recovery codes (T-099). Check
 who is asking first, in person or by calling a number the organization already holds, never by email
-alone. It turns two-step verification off, ends every session, keeps the password and mails the parent.
+alone. If someone else may know the password, have the parent reset it **before** this command: it keeps
+the password, so that person could log in and turn it on again. It turns two-step verification off, ends
+every session and mails the parent, except through Gmail: the team's only third-party exception covers
+signup and password-reset mail (CLAUDE.md), so in the demo the operator tells the parent directly.
 An unknown email and an account without two-step verification print the same line (exit 1).
 
 ``delete-account`` without ``--yes`` only counts (children, devices, devices still active). With
@@ -109,7 +112,10 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
     verify = commands.add_parser("verify-audit", help="check the audit hash chain (prints counts and hashes only)")
     verify.add_argument("--anchor", type=_anchor, metavar="SEQ:HASH:DATE", help="the anchor noted from an earlier run")
     commands.add_parser("reset-limit", help="let one address get signup or reset mail again (email on stdin)")
-    commands.add_parser("disable-totp", help="turn off two-step verification of one account (email on stdin)")
+    commands.add_parser(
+        "disable-totp",
+        help="turn off two-step verification (email on stdin); have the parent reset a leaked password first",
+    )
     return parser.parse_args(argv)
 
 
@@ -126,6 +132,12 @@ def _deletion_lines(status: DeletionStatus, confirmed: bool) -> list[str]:
         return [*lines, "nothing changed: run again with --yes to delete this account"]
     lines.append(f"deletion requested: waiting for {len(status.waiting)} devices to clean up")
     return [*lines, *(f"waiting  {device_id}" for device_id in status.waiting)]
+
+
+def _is_gmail(host: str | None) -> bool:
+    """Google's SMTP servers: ``smtp.gmail.com``, ``smtp-relay.gmail.com`` and their other names."""
+    name = (host or "").lower().rstrip(".")
+    return name.endswith((".gmail.com", ".googlemail.com", ".google.com"))
 
 
 def _totp_lines(result: TotpDisabled) -> list[str]:
@@ -186,7 +198,8 @@ async def _run(args: argparse.Namespace, settings: Settings, email: str = "") ->
             return ["done: this address can get signup or reset mail again once its live link, if any, expires"], 0
         if args.command == "disable-totp":
             texts = MailTexts(settings.mail_timezone, settings.operator_contact or "")
-            cipher, mailer = AesGcmFieldCipher(load_server_keys(settings).data), smtp_sender(settings, clock)
+            cipher = AesGcmFieldCipher(load_server_keys(settings).data)
+            mailer = None if _is_gmail(settings.smtp_host) else smtp_sender(settings, clock)
             done = await OperatorDisableTotp(uow, emails, cipher, mailer, texts, clock, sudo_user)(email)
             return _totp_lines(done), 0 if done.disabled else 1
         if args.command == "delete-account":
