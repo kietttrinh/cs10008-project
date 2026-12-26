@@ -47,6 +47,8 @@
         fallbackSubmit(submitter);
         return;
       }
+      const changed = new CustomEvent("ogk:lang-changed", { cancelable: true });
+      if (!document.dispatchEvent(changed)) return; // a link page reloads itself, keeping its token
       const next = new URL(window.location.href);
       next.searchParams.delete("lang");
       window.location.replace(next.pathname + next.search + next.hash);

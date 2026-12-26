@@ -363,9 +363,9 @@ async def test_f5_confirm_logs_carry_no_email_name_or_token(
 # --- pages ---------------------------------------------------------------------------------------
 
 
-async def test_f5_signup_pages_are_404_until_their_templates_exist(call: Call, mailer: FakeMailSender) -> None:
-    assert (await call("GET", "/register", peer=PARENT_IP)).status_code == 404
-    assert (await call("GET", "/complete-signup", peer=PARENT_IP)).status_code == 404
+async def test_f5_signup_pages_render_once_templates_exist(call: Call, mailer: FakeMailSender) -> None:
+    assert (await call("GET", "/register", peer=PARENT_IP)).status_code == 200
+    assert (await call("GET", "/complete-signup", peer=PARENT_IP)).status_code == 200
 
 
 @pytest.fixture
