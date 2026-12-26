@@ -90,11 +90,14 @@ class EventRecorder(Module):
         *,
         device_id: str | UUID | None = None,
         child_id: str | UUID | None = None,
+        accepts: Callable[[str], bool] | None = None,
     ) -> None:
         super().__init__(bus, ctx)
         self._outbox = outbox
         self._device_id = _uuid(device_id)
         self._child_id = _uuid(child_id)
+        self._shared = child_id is None  # several children: a report nobody owns is not guessed
+        self._accepts = accepts
         self._policy_id: UUID | None = None
         self._domain_rules: tuple[DomainRule, ...] = ()
         self._app_rules: tuple[AppRule, ...] = ()
@@ -136,6 +139,8 @@ class EventRecorder(Module):
             self._apply_policy(event)
             return
         if not self._running:
+            return
+        if isinstance(event, ChildRequested) and self._shared and event.child_id is None:
             return
         child_id, policy_id = self._capture_context(event)
         match event:
@@ -226,6 +231,10 @@ class EventRecorder(Module):
         """Write site activity using the same batch transaction as foreground usage."""
         self._record_buckets(buckets, "domain_query")
 
+    def _erased(self, child_id: UUID) -> bool:
+        """Whether this child's data was (or is being) deleted from the PC."""
+        return self._accepts is not None and not self._accepts(str(child_id))
+
     def _record_buckets(self, buckets: Sequence[ClosedBucket], kind: EventType) -> None:
         if self._device_id is None:
             return
@@ -238,7 +247,7 @@ class EventRecorder(Module):
                 if kind == "domain_query"
                 else usage_subject(bucket.subject, allow_other=True)
             )
-            if child_id is None or subject is None or bucket.seconds <= 0:
+            if child_id is None or subject is None or bucket.seconds <= 0 or self._erased(child_id):
                 continue
             events.append(
                 UsageEvent(
@@ -289,7 +298,7 @@ class EventRecorder(Module):
             self._last_lock[child_id] = event.reason_code, event.set_by, now
 
     def _record(self, kind: EventType, subject: str, child_id: UUID | None, policy_id: UUID | None) -> bool:
-        if self._device_id is None or child_id is None or policy_id is None:
+        if self._device_id is None or child_id is None or policy_id is None or self._erased(child_id):
             return False
         now = self.ctx.trusted_time.now()
         self._outbox.add(

@@ -22,6 +22,7 @@ from uuid import UUID
 import httpx
 import structlog
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from ogk_core.domain.screen_time import Phase
 
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
 from ogk_agent.modules.child_requests import ChildRequestService, Decision
@@ -67,6 +68,7 @@ from ogk_agent.store.tokens import TokenStore
 log = structlog.get_logger()
 
 _COMMAND_DRAIN_S = 0.5  # the same wait as the command channel gives its commands at shutdown
+_RESUME_WAIT_S = 8.0  # under the Supervisor's start timeout
 
 
 class MultiChildEngine(Protocol):
@@ -126,6 +128,15 @@ class MultiChildWiring:
     tombstone: DeprovisionStore
     refresh_profile: Callable[[], None] | None = None
     on_last_profile_removed: Callable[[], Awaitable[None]] | None = None
+    bound_children: Callable[[], frozenset[str]] | None = None  # default: everyone in profiles.json
+    accepts: Callable[[str], bool] | None = None  # False while (or after) a child is removed
+    mark_erased: Callable[[str], None] | None = None
+    identity_current: Callable[[], bool] | None = None
+    session_child: Callable[[int], str | None] | None = None
+    legacy_child: str | None = None
+
+    def bound(self) -> frozenset[str]:
+        return (self.bound_children or self.profiles.children)()
 
 
 class ConnectedResources(Module):
@@ -148,6 +159,7 @@ class ConnectedResources(Module):
         super().__init__(bus, ctx)
         self.platform, self._outbox = platform, outbox
         self._deprovisioner = deprovisioner
+        self._resume: asyncio.Task[None] | None = None
         self._acl_code: str | None = None
         self.client: httpx.AsyncClient | None = None
         self.api: SyncApi | None = None
@@ -166,9 +178,21 @@ class ConnectedResources(Module):
                 # Local enforcement can start while later writes retry opening the queue.
                 log.warning("outbox_open_failed", code="outbox_unavailable")
         if self._deprovisioner is not None:
-            await self._deprovisioner.resume_pending()
+            # Waited for before enforcement starts, but a slow Windows clean-up must not exceed
+            # the Supervisor's start timeout; it then finishes on its own.
+            self._resume = asyncio.create_task(self._resume_removals(self._deprovisioner))
+            await asyncio.wait({self._resume}, timeout=_RESUME_WAIT_S)
+
+    async def _resume_removals(self, deprovisioner: Deprovisioner) -> None:
+        try:
+            await deprovisioner.resume_pending()
+        except Exception as error:  # the tombstone stays: the next delivery or start retries
+            log.warning("deprovision_resume_failed", error_type=type(error).__name__)
 
     async def stop(self) -> None:
+        if self._resume is not None:
+            self._resume.cancel()
+            await asyncio.gather(self._resume, return_exceptions=True)
         try:
             if self.api is not None:
                 await self.api.wait_for_refresh()
@@ -242,26 +266,31 @@ def build_connected_modules(
     dns_guard: DnsGuard | None = None,
     sessions: SessionInfo | None = None,
     multi: MultiChildWiring | None = None,
+    removal: MultiChildWiring | None = None,
 ) -> tuple[list[Module], list[Module]]:
     """Start resources first, then requests and recording, before policy, tray, and network commands.
+
+    `multi` is set on a shared PC. `removal` is set on every paired PC, so that a one-child PC
+    can be deprovisioned too.
 
     Owner: SV-Client · Task: T-100, T-084
     """
     device_id, child_id = config.device_id, config.child_id
+    removal = removal or multi
     if not device_id or (not child_id and multi is None):
-        return _unbound_modules(bus, ctx, child_id, platform, multi), []
+        return _unbound_modules(bus, ctx, child_id, platform, multi, removal), []
     outbox = Outbox(ctx.data_dir / "outbox.sqlite3", clock=ctx.clock.monotonic, open_immediately=False)
     resources = ConnectedResources(bus, ctx, platform=platform, outbox=outbox)
-    recorder = EventRecorder(bus, ctx, outbox, device_id=device_id, child_id=None if multi is not None else child_id)
-    meter.set_usage_sink(recorder.record_usage)  # closed hourly buckets become `app_stop` rows (T-103)
-    domain_usage = _wire_domain_usage(dns_guard, recorder, sessions) if dns_guard is not None else None
+    recorder = _make_recorder(bus, ctx, outbox, config, meter, multi, removal)
+    identity = removal.identity_current if removal is not None else None
+    domain_usage = _wire_domain_usage(dns_guard, recorder, sessions, identity) if dns_guard is not None else None
     early: list[Module] = [resources, recorder, *([domain_usage] if domain_usage is not None else [])]
     agent_version = _agent_version()
     tls_context = _connect_api(resources, config, keys, secrets, agent_version)
     api = resources.api
-    requests = _child_requests(bus, ctx, child_id, api, multi)
+    requests = _child_requests(bus, ctx, child_id, api, multi, removal)
     early.append(requests)
-    deprovisioner = _make_deprovisioner(ctx, outbox, requests, multi)
+    deprovisioner = _make_deprovisioner(ctx, outbox, requests, removal, domain_usage)
     resources._deprovisioner = deprovisioner
     if api is None:
         return early, []
@@ -271,11 +300,34 @@ def build_connected_modules(
     return early, [sync, channel]
 
 
+def _make_recorder(
+    bus: EventBus,
+    ctx: AgentContext,
+    outbox: Outbox,
+    config: AgentConfig,
+    meter: ScreenTimeMeter,
+    multi: MultiChildWiring | None,
+    removal: MultiChildWiring | None,
+) -> EventRecorder:
+    """On a shared PC the recorder has no child of its own: each event names one."""
+    recorder = EventRecorder(
+        bus,
+        ctx,
+        outbox,
+        device_id=config.device_id,
+        child_id=None if multi is not None else config.child_id,
+        accepts=removal.accepts if removal is not None else None,
+    )
+    meter.set_usage_sink(recorder.record_usage)  # closed hourly buckets become `app_stop` rows (T-103)
+    return recorder
+
+
 def _make_deprovisioner(
     ctx: AgentContext,
     outbox: Outbox,
     requests: ChildRequestService,
     multi: MultiChildWiring | None,
+    domain_usage: DomainQueryUsage | None,
 ) -> Deprovisioner | None:
     if multi is None:
         return None
@@ -290,11 +342,19 @@ def _make_deprovisioner(
         now=ctx.trusted_time.now,
         refresh_profile=multi.refresh_profile,
         on_last_profile_removed=multi.on_last_profile_removed,
+        mark_erased=multi.mark_erased,
+        discard_usage=domain_usage.discard if domain_usage is not None else None,
+        legacy_child=multi.legacy_child,
     )
 
 
 def _unbound_modules(
-    bus: EventBus, ctx: AgentContext, child_id: str | None, platform: str, multi: MultiChildWiring | None = None
+    bus: EventBus,
+    ctx: AgentContext,
+    child_id: str | None,
+    platform: str,
+    multi: MultiChildWiring | None = None,
+    removal: MultiChildWiring | None = None,
 ) -> list[Module]:
     """Answer local requests and keep the Windows secrets-folder health check.
 
@@ -303,7 +363,7 @@ def _unbound_modules(
     modules: list[Module] = []
     if platform == "win32":
         modules.append(ConnectedResources(bus, ctx, platform=platform, outbox=None))
-    modules.append(_child_requests(bus, ctx, child_id, api=None, multi=multi))
+    modules.append(_child_requests(bus, ctx, child_id, api=None, multi=multi, removal=removal))
     return modules
 
 
@@ -313,22 +373,27 @@ def _child_requests(
     child_id: str | None,
     api: SyncApi | None,
     multi: MultiChildWiring | None = None,
+    removal: MultiChildWiring | None = None,
 ) -> ChildRequestService:
     """Keep the request handler available even when the PC cannot send requests.
 
     Owner: SV-Client · Task: T-100, T-084
     """
+    accepts = removal.accepts if removal is not None else None
+    store = RequestStore(ctx.data_dir / "requests.json")
     if multi is not None:
         return ChildRequestService(
             bus,
             ctx,
-            RequestStore(ctx.data_dir / "requests.json"),
+            store,
             child_id=None,
-            bound_children=multi.profiles.children,
+            bound_children=multi.bound,
+            accepts=accepts,
+            session_child=multi.session_child,
             active_child=lambda: multi.engine.active_child,
             api=api,
         )
-    return ChildRequestService(bus, ctx, RequestStore(ctx.data_dir / "requests.json"), child_id=child_id, api=api)
+    return ChildRequestService(bus, ctx, store, child_id=child_id, accepts=accepts, api=api)
 
 
 def _connect_api(
@@ -354,10 +419,15 @@ def _connect_api(
     return tls_context
 
 
-def _wire_domain_usage(guard: DnsGuard, recorder: EventRecorder, sessions: SessionInfo | None) -> DomainQueryUsage:
+def _wire_domain_usage(
+    guard: DnsGuard,
+    recorder: EventRecorder,
+    sessions: SessionInfo | None,
+    identity_current: Callable[[], bool] | None = None,
+) -> DomainQueryUsage:
     # Reverse shutdown stops DNS first, then flushes the tally while the outbox is still open.
     bus, ctx = recorder.bus, recorder.ctx
-    gate = ReportingGate(bus, ctx.clock.monotonic, session_info=sessions)
+    gate = ReportingGate(bus, ctx.clock.monotonic, session_info=sessions, identity_current=identity_current)
     usage = DomainQueryUsage(bus, ctx, gate, recorder.record_domain_usage)
     guard.set_query_observer(usage.observe, usage.admit)
     return usage
@@ -381,7 +451,7 @@ def _make_intake(
     Owner: SV-Client · Task: T-100, T-084
     """
     assert config.device_id is not None  # Only an enrolled PC receives commands.
-    ctx = requests.ctx
+    ctx, shared = requests.ctx, multi is not None
     registry = _command_registry(meter, requests, outbox, domain_usage, multi, deprovisioner)
     seen = SeenCommands(ctx.data_dir / "seen_commands.json", ctx.trusted_time.now)
     verifier = CommandVerifier(
@@ -390,10 +460,9 @@ def _make_intake(
         trusted_time=ctx.trusted_time,
         seen=seen,
         knows_kind=registry.knows,
-        child_id=None if multi is not None else config.child_id,
-        bound_children=multi.profiles.children if multi is not None else None,
+        child_id=None if shared else config.child_id,
+        bound_children=multi.bound if multi is not None else None,
     )
-
     return CommandIntake(
         verifier=verifier,
         seen=seen,
@@ -402,6 +471,7 @@ def _make_intake(
         refusal=partial(_refusal, gate, engine),
         refusal_for_command=partial(_multi_refusal, gate, multi) if multi is not None else None,
         on_not_applied=requests.mark_not_applied,
+        belongs_to=requests.belongs_to if shared else None,
     )
 
 
@@ -446,6 +516,7 @@ def _command_registry(
     bus = requests.bus
     if multi is not None:
         return _multi_command_registry(bus, requests, outbox, domain_usage, multi, deprovisioner)
+    removal_commands = [] if deprovisioner is None else [DeprovisionCommand(deprovisioner.deprovision)]
 
     async def clear_local_data() -> None:
         outbox.clear()  # If clearing fails, leave the ledgers in place.
@@ -454,7 +525,8 @@ def _command_registry(
         meter.clear_usage()
         await requests.clear()  # last: nothing may run between the three steps above
 
-    return bus_registry(bus, clear_outbox=clear_local_data, direct=_request_commands(bus, meter, requests))
+    direct = [*_request_commands(bus, meter, requests), *removal_commands]
+    return bus_registry(bus, clear_outbox=clear_local_data, direct=direct)
 
 
 def _multi_command_registry(
@@ -473,9 +545,9 @@ def _multi_command_registry(
     async def clear_child_data(child_id: str | None) -> None:
         if child_id is None:
             raise CommandNotApplied("wrong_child")
-        outbox.clear_child(child_id)
         if domain_usage is not None:
-            domain_usage.discard()
+            domain_usage.discard(child_id)
+        outbox.clear_child(child_id)
         multi.meter.clear_usage(child_id)
         await requests.clear(child_id)
 
@@ -504,6 +576,8 @@ def _multi_request_commands(
 
     async def grant_minutes(child_id: str, cmd_id: str, minutes: int, eid: str | None) -> None:
         async with one_grant:
+            if eid is not None and not requests.belongs_to(eid, child_id):
+                raise CommandNotApplied("wrong_child")
             if eid is not None and not requests.accepts_minutes(eid):
                 raise CommandNotApplied("not_applied")
             granted = await multi.meter.grant_minutes(child_id, cmd_id, minutes)
@@ -514,7 +588,7 @@ def _multi_request_commands(
             if eid is not None:
                 await requests.decide(eid, "approved", minutes=granted)
 
-    return RequestDecidedCommand(decide), GrantMinutesCommand(grant_minutes)
+    return RequestDecidedCommand(decide, requests.belongs_to), GrantMinutesCommand(grant_minutes)
 
 
 def _request_commands(
@@ -578,14 +652,20 @@ def _heartbeat_status(
     meter: ScreenTimeMeter, engine: PolicyEngine, multi: MultiChildWiring | None = None
 ) -> HeartbeatStatus:
     snapshot = meter.snapshot()
-    visible = snapshot["gate_open"]
+    active = multi.engine.active_child if multi is not None else None
+    if multi is not None and multi.identity_current is not None and not multi.identity_current():
+        active = None  # whose numbers these are is not confirmed yet
+    # With nobody to count for, no tray is being waited for.
+    visible = snapshot["gate_open"] or (multi is not None and active is None)
     flags = frozenset(cast(list[str], snapshot["flags"])) | engine.flags()
     if not visible:
         flags |= {"tray_unavailable"}
     if multi is not None:
-        active = multi.engine.active_child
+        if active is None:
+            versions = multi.engine.policy_versions()
+            return HeartbeatStatus(Phase.IDLE.value, 0, {}, 0, flags, policy_versions=versions)
         versions = multi.engine.policy_versions()
-        active_ver = versions.get(active, 0) if active is not None else 0
+        active_ver = versions.get(active, 0)
         return HeartbeatStatus(
             cast(str, snapshot["phase"]) if visible else "SUSPENDED_NO_UI",
             min(86_400, cast(int, snapshot["used_sec"])),

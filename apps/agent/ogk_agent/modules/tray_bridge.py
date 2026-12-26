@@ -209,25 +209,30 @@ class TrayBridge(Module):
         task.add_done_callback(self._conversations.discard)
 
     def _attribute(self, event: object) -> object | None:
-        """Stamp a request with the child of its session; without one it is dropped (T-084).
+        """Stamp a request with the child of its session, or with none (T-084).
 
         The conversation only dispatches reports of the console session, so the child at
         the console is the child of the sender. A parent's (or an unknown account's)
-        request must never be filed under a child.
+        request carries no child, so the request service answers it with a refusal.
         """
         if not isinstance(event, ChildRequested) or self._child_at_console is None:
             return event
-        child = self._child_at_console()
-        return None if child is None else replace(event, child_id=child)
+        return replace(event, child_id=self._child_at_console())
 
     def _on_adopted(self) -> None:
         self._feed.push(force=True)
         self._today.push(force=True)
 
     async def _on_notice(self, event: Any) -> None:
+        if isinstance(event, AppBlocked | DomainBlocked) and self._is_another_childs(event.child_id):
+            return  # queued before a switch: the child now at the PC must not see it
         message = self._notice(event)
         if message is not None:
             self.send(message)
+
+    def _is_another_childs(self, child_id: str | None) -> bool:
+        current = self._child_at_console
+        return child_id is not None and current is not None and child_id != current()
 
     def _notice(self, event: object) -> ipc.ServiceToTray | None:
         match event:

@@ -27,10 +27,13 @@ class ReportingGate:
         monotonic: Callable[[], float],
         *,
         session_info: SessionInfo | None = None,
+        identity_current: Callable[[], bool] | None = None,
     ) -> None:
         # Reuse the tray rules without changing the shared enforcement switch.
         self._tray = EnforcementGate(session_info)
         self._tray.attach(bus)
+        if identity_current is not None:  # T-084: not until we know whose session this is
+            self._tray.set_identity_check(identity_current)
         self._session_filter = ActiveSessionFilter(session_info) if session_info is not None else None
         self._monotonic = monotonic
         self._locked = False

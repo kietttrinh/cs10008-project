@@ -12,30 +12,44 @@ Three kinds of PC:
 The file's existence decides, not its content: after the last child was removed the old
 `child_id` in config.toml must not come back to life.
 
+A child whose removal has started (tombstone) is no longer bound, for every reader, and
+stays refused for the rest of this run so a late event cannot write a row for him.
+
 Owner: SV-Client · Task: T-084
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import asyncio
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import cast
 
+import structlog
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+from ogk_agent.modules.dns_config import DnsConfigModule
 from ogk_agent.modules.dns_guard.pipeline import Verdict
 from ogk_agent.modules.event_recorder import make_dns_block_publisher
+from ogk_agent.modules.policy_verifier import PolicyVerifier, Verified
 from ogk_agent.modules.profile_resolver import ProfileResolver
+from ogk_agent.platform.ports import DohBlocker
 from ogk_agent.platform.session_signals import SessionInfo
 from ogk_agent.service.bus_messages import DomainBlocked
+from ogk_agent.service.dns_tools import dns_restore_report, doh_restore
 from ogk_agent.service.event_bus import EventBus
 from ogk_agent.store.child_storage import ChildStorage, child_storage, migrate_storage
-from ogk_agent.store.policy_cache import PolicyCache
+from ogk_agent.store.deprovision import DeprovisionStore, DeprovisionStoreCorrupt, DeprovisionStoreUnreadable
+from ogk_agent.store.policy_cache import PolicyCache, PolicyCacheCorrupt
 from ogk_agent.store.profiles import ProfileStore, ProfileStoreCorrupt
 from ogk_agent.store.rule_changes import RULE_CHANGES_FILENAME, RuleChangeStore
 from ogk_agent.store.state_store import StateStore
 
 # Stands for "whoever is at the console" while there is one child and no account binding.
 _ANY_ACCOUNT = "S-1-5-0"
+log = structlog.get_logger()
 
 
 class ChildDirectory:
@@ -44,13 +58,28 @@ class ChildDirectory:
     Owner: SV-Client · Task: T-084
     """
 
-    def __init__(self, data_dir: Path, config_child: str | None, sessions: SessionInfo) -> None:
+    def __init__(
+        self,
+        data_dir: Path,
+        config_child: str | None,
+        sessions: SessionInfo,
+        keys: Mapping[str, Ed25519PublicKey] | None = None,
+    ) -> None:
+        self._keys = dict(keys or {})  # to judge a policy file signed again into the root
         self._data_dir = data_dir
         self._config_child = config_child
         self._sessions = sessions
         self._path = data_dir / "profiles.json"
-        self._profiles = ProfileStore(self._path)
+        self.profiles = ProfileStore(self._path)
+        self.tombstone = DeprovisionStore(data_dir / "deprovision.json")
+        self._erased: set[str] = set()
+        self._pending: frozenset[str] = frozenset()
         self._storage: dict[str, ChildStorage] = {}
+
+    @property
+    def config_child(self) -> str | None:
+        """The child named in config.toml: the owner of the old root files."""
+        return self._config_child
 
     @property
     def paired(self) -> bool:
@@ -60,9 +89,63 @@ class ChildDirectory:
         """One child from config.toml and no account binding yet."""
         return self._config_child is not None and not self._path.exists()
 
+    def shared(self) -> bool:
+        """profiles.json exists: the connected modules must serve several children."""
+        return self._path.exists()
+
     def initial_child(self) -> str | None:
         """The child that counts before the resolver has answered."""
-        return self._config_child if self.legacy() else None
+        child = self._config_child if self.legacy() else None
+        return None if child is None or self.refused(child) else child
+
+    def pending_removal(self) -> frozenset[str]:
+        """Children in the tombstone. A damaged file is deleted: the server sends the command again.
+
+        A file that only cannot be read is kept, and the last answer stands until it can.
+        """
+        try:
+            self._pending = frozenset(self.tombstone.list())
+        except DeprovisionStoreUnreadable:
+            pass
+        except DeprovisionStoreCorrupt:
+            self.tombstone.clear()
+            self._pending = frozenset()
+        return self._pending
+
+    def mark_erased(self, child_id: str) -> None:
+        """Refuse this child until he is bound again, and forget where his files were."""
+        self._erased.add(child_id)
+        self._storage.pop(child_id, None)
+
+    def refused(self, child_id: str) -> bool:
+        """Whether nothing may be stored, applied or sent for this child."""
+        if child_id in self.pending_removal():
+            return True
+        if child_id not in self._erased:
+            return False
+        try:
+            if child_id in self.profiles.children():
+                self._erased.discard(child_id)  # bound again
+                return False
+        except ProfileStoreCorrupt:
+            pass
+        return True
+
+    def accepts(self, child_id: str) -> bool:
+        return not self.refused(child_id)
+
+    def strict_bound(self) -> frozenset[str]:
+        """The bound children of profiles.json; raises when the map cannot be read."""
+        return self.profiles.children() - self.pending_removal()
+
+    def nobody_bound(self) -> bool:
+        """The last profile was removed: the PC must not filter or point DNS at itself."""
+        if not self._path.exists():
+            return False
+        try:
+            return not self.profiles.children() - self.pending_removal()
+        except ProfileStoreCorrupt:
+            return False
 
     def bound(self) -> frozenset[str]:
         """Children whose rules this PC must keep up to date.
@@ -71,12 +154,13 @@ class ChildDirectory:
         reports "unresolved" rather than "parent".
         """
         own = frozenset({self._config_child} if self._config_child else ())
+        removed = self.pending_removal()
         if not self._path.exists():
-            return own
+            return own - removed
         try:
-            return self._profiles.children()
+            return self.profiles.children() - removed
         except ProfileStoreCorrupt:
-            return own
+            return own - removed
 
     def storage(self, child_id: str) -> ChildStorage:
         """The child's files; the first call moves the old single-child files of the config child."""
@@ -94,7 +178,24 @@ class ChildDirectory:
     def _open(self, child_id: str) -> ChildStorage:
         # Another child must never inherit the files left by the config child.
         own = child_id == self._config_child
-        return migrate_storage(self._data_dir, child_id) if own else child_storage(self._data_dir, child_id)
+        if not own:
+            return child_storage(self._data_dir, child_id)
+        return migrate_storage(self._data_dir, child_id, partial(self._newer_policy, child_id))
+
+    def _newer_policy(self, child_id: str, root: Path, copy: Path, floor: int) -> bool:
+        """Whether the root file is a signed policy above both the saved copy and the floor."""
+        verifier = PolicyVerifier(self._keys, child_id)
+
+        def version(path: Path) -> int:
+            try:
+                envelope = PolicyCache(path).load()
+            except PolicyCacheCorrupt:
+                return 0
+            result = None if envelope is None else verifier.check(envelope, 0)
+            return result.body["version"] if isinstance(result, Verified) else 0
+
+        found = version(root)
+        return found >= max(floor, 1) and found > version(copy)
 
     # -- SessionInfo and ProfileLookup, for the resolver -----------------------------
 
@@ -117,8 +218,10 @@ class ChildDirectory:
         if sid == _ANY_ACCOUNT:
             if not self.legacy():  # bound while we were asking: unknown, never "the parent"
                 raise LookupError("profile_map_changed")
-            return self._config_child
-        return self._profiles.child_of(sid)
+            child = self._config_child
+        else:
+            child = self.profiles.child_of(sid)
+        return None if child is None or self.refused(child) else child
 
     def identity_check(self, resolver: ProfileResolver) -> Callable[[], bool]:
         """True while the published child is the one of the current console session."""
@@ -148,6 +251,40 @@ def block_publisher(
     Owner: SV-Client · Task: T-084
     """
     return make_dns_block_publisher(cast(EventBus, _StampedBus(bus, attribution)))
+
+
+def session_child(directory: ChildDirectory, resolver: ProfileResolver) -> Callable[[int], str | None]:
+    """The child of a tray session, only once the account of that session was looked up.
+
+    Owner: SV-Client · Task: T-084
+    """
+
+    def child(session: int) -> str | None:
+        found = resolver.active_child if resolver.confirms(session) and resolver.resolved else None
+        return found if found is not None and directory.accepts(found) else None
+
+    return child
+
+
+def last_profile_teardown(dns: DnsConfigModule | None, blocker: DohBlocker | None) -> Callable[[], Awaitable[None]]:
+    """Undo what OGK changed in Windows when nobody is left to protect (T-084 §3.10).
+
+    Any failure raises, so the removal is not reported `done` and the next delivery retries.
+
+    Owner: SV-Client · Task: T-084
+    """
+
+    async def teardown() -> None:
+        if dns is not None:
+            report = await dns.release(lambda: dns_restore_report(dns.configurator, dns.backup))
+            if report.unmatched:
+                raise OSError("dns_backup_unmatched")
+        if blocker is not None:
+            await asyncio.to_thread(doh_restore, blocker)  # raises while OGK rules cannot be removed
+            if left := blocker.unrestored_policies:  # changed by someone else: left alone, as setup does
+                log.warning("browser_policies_not_restored", count=len(left))
+
+    return teardown
 
 
 def anonymous_files(data_dir: Path) -> tuple[PolicyCache, StateStore, RuleChangeStore]:

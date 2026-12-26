@@ -4,6 +4,7 @@ Owner: SV-Client · Task: T-084
 """
 
 from collections.abc import AsyncIterator
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -172,3 +173,20 @@ async def test_add_and_remove_child(shared: Shared) -> None:
     await shared.receive(AN, 50)
     assert shared.rejected[-1].code == "wrong_child"
     assert not (shared.root / f"{AN}.json").exists()
+
+
+async def test_the_new_child_is_judged_with_his_own_offline_mode(shared: Shared) -> None:
+    await shared.receive(AN, 1)
+    old = shared.clock.wall() - timedelta(days=60)
+    await shared.receive(MINH, 1, issued_at=old.isoformat(), expires_at=(old + timedelta(days=1)).isoformat())
+    seen: list[tuple[str, str, str]] = []
+
+    async def record(event: PolicyActivated) -> None:
+        engine = shared.engine
+        seen.append((event.policy.child_id, engine.offline_mode, engine.effective_rules().mode))
+
+    shared.bus.subscribe(PolicyActivated, record)
+    await shared.switch(AN)
+    await shared.switch(MINH)
+    await shared.switch(AN)
+    assert seen == [(AN, "normal", "normal"), (MINH, "degraded_safe", "degraded_safe"), (AN, "normal", "normal")]

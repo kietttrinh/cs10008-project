@@ -456,6 +456,8 @@ class AppGuard(Module):
         if self._scope.switch(event):
             self._policy, self._budgets = None, _ExhaustedBudgets()
             self._scan_needed = False
+        else:
+            self._request_scan()  # same child, new session: the gate was closed until now
 
     async def _on_policy(self, event: PolicyActivated) -> None:
         if not self._scope.accepts(event.policy.child_id):

@@ -1,7 +1,8 @@
 """Crash-safe per-child deprovisioning driven by verified `deprovision` commands (T-084 §3.10).
 
 Order of operations:
-1. Write the child ID into `deprovision.json` (tombstone) atomically.
+1. Write the child ID into `deprovision.json` (tombstone) atomically; from here nothing is
+   accepted for that child.
 2. Stop using the child in the policy engine and screen-time meter.
 3. Delete per-child files (policy, floor, state, rule log), outbox rows, requests, and SID mapping.
 4. Refresh the active profile resolver; if no bound child remains, run the last-profile hook.
@@ -27,6 +28,7 @@ from ogk_agent.store.child_paths import ChildPaths, validate_child_id
 from ogk_agent.store.deprovision import DeprovisionScope, DeprovisionStore
 from ogk_agent.store.outbox import Outbox
 from ogk_agent.store.profiles import ProfileStore
+from ogk_agent.store.rule_changes import RULE_CHANGES_FILENAME
 
 log = structlog.get_logger()
 
@@ -70,6 +72,9 @@ class Deprovisioner:
         now: Callable[[], datetime],
         refresh_profile: Callable[[], None] | None = None,
         on_last_profile_removed: Callable[[], Awaitable[None]] | None = None,
+        mark_erased: Callable[[str], None] | None = None,
+        discard_usage: Callable[[str], None] | None = None,
+        legacy_child: str | None = None,
     ) -> None:
         self._data_dir = data_dir
         self._profiles = profiles
@@ -81,6 +86,9 @@ class Deprovisioner:
         self._now = now
         self._refresh_profile = refresh_profile
         self._on_last_profile_removed = on_last_profile_removed
+        self._mark_erased = mark_erased
+        self._discard_usage = discard_usage
+        self._legacy_child = legacy_child  # the child of the old root files, from config.toml
         self._lock = asyncio.Lock()
 
     async def deprovision(self, child_id: str) -> None:
@@ -104,12 +112,17 @@ class Deprovisioner:
                 await self._wipe_child(cid)
 
     async def _wipe_child(self, child_id: str) -> None:
+        if self._mark_erased is not None:
+            self._mark_erased(child_id)
         await self._engine.remove_child(child_id)
         self._meter.forget_child(child_id)
+        if self._discard_usage is not None:
+            self._discard_usage(child_id)  # before the outbox: no row may be written after it
         self._delete_files(child_id)
         self._outbox.clear_child(child_id)
         await self._clear_requests(child_id)
         self._profiles.unbind(child_id)
+        self._profiles.ensure_exists()
         if self._refresh_profile is not None:
             self._refresh_profile()
         if not self._profiles.children() and self._on_last_profile_removed is not None:
@@ -119,5 +132,9 @@ class Deprovisioner:
 
     def _delete_files(self, child_id: str) -> None:
         paths = ChildPaths.for_child(self._data_dir, child_id)
-        for target in (paths.policy, paths.floor, paths.state, paths.rule_changes):
+        targets = [paths.policy, paths.floor, paths.state, paths.rule_changes]
+        if child_id == self._legacy_child:  # left in the root if their migration failed
+            names = ("policy.json", "policy.floor", "state.json", RULE_CHANGES_FILENAME)
+            targets += [self._data_dir / name for name in names]
+        for target in targets:
             target.unlink(missing_ok=True)

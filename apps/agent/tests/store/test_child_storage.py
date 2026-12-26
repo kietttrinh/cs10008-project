@@ -63,3 +63,45 @@ def test_a_damaged_floor_distrusts_the_saved_copy_until_the_server_answers(tmp_p
     assert not again.policy.floor_unknown
     assert again.policy.load_floor() == 9
     assert again.policy.load() == newer
+
+
+@pytest.mark.parametrize("held", ["policy.floor", f"{CHILD}.floor"])
+def test_a_floor_that_is_only_held_open_is_never_lowered_or_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, held: str
+) -> None:
+    legacy_files(tmp_path)
+    PolicyCache(tmp_path / "policies" / f"{CHILD}.json").save_floor(3)
+    read, scanning = upgrade._read_floor_strict, [True]
+
+    def scanner(path: Path) -> int | None:
+        if scanning[0] and path.name == held:
+            raise PermissionError("held by a scanner")
+        return read(path)
+
+    monkeypatch.setattr(upgrade, "_read_floor_strict", scanner)
+    monkeypatch.setattr(child_storage, "_read_floor_strict", scanner)
+    cache = child_storage.migrate_storage(tmp_path, CHILD).policy
+    assert cache.floor_unknown and cache.load() is None
+    assert cache.load_floor() > 1_000_000  # no version is accepted while a floor cannot be read
+    cache.save_floor(2)
+    assert PolicyCache(tmp_path / "policy.json").load_floor() == 7
+    assert PolicyCache(tmp_path / "policies" / f"{CHILD}.json").load_floor() == 3
+    scanning[0] = False  # read again on the next use
+    assert not cache.floor_unknown
+    assert cache.load_floor() == 7
+
+
+def test_the_unreadable_floor_marker_is_never_written(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    legacy_files(tmp_path, floor=b"not json")
+    cache = child_storage.migrate_storage(tmp_path, CHILD).policy
+    read, failures = upgrade._read_floor_strict, [True, True]
+
+    def once(path: Path) -> int | None:
+        if failures:
+            failures.pop()
+            raise PermissionError("held")
+        return read(path)
+
+    monkeypatch.setattr(child_storage, "_read_floor_strict", once)
+    cache.save_floor(max(2, cache.load_floor()))  # held while asked, free again while saving
+    assert cache.load_floor() < 1000

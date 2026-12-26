@@ -202,6 +202,7 @@ class ForegroundChanged:
 @dataclass(frozen=True, slots=True)
 class QuotaWarning:
     minutes_left: int
+    child_id: str | None = field(default=None, compare=False)  # whose time it is (T-084)
 
 
 @dataclass(frozen=True, slots=True)
@@ -216,6 +217,7 @@ class LockRequested:
 
     reason_code: Literal["quota_exhausted", "schedule_closed", "parent_lock", "degraded_night"]
     set_by: str
+    child_id: str | None = field(default=None, compare=False)  # whose lock it is (T-084)
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,6 +232,7 @@ class UnlockGranted:
 
     cmd_id: str
     source: Literal["command", "new_day"] = "command"
+    child_id: str | None = field(default=None, compare=False)  # whose lock was lifted (T-084)
 
 
 @dataclass(frozen=True, slots=True)
@@ -305,6 +308,7 @@ class CommandReceived:
     cmd_id: str
     kind: Literal["lock", "unlock", "add_minutes", "refresh_policy", "purge"]
     params: dict[str, Any]
+    child_id: str | None = field(default=None, compare=False)  # from the signed body (T-084)
 
 
 @dataclass(frozen=True, slots=True)

@@ -108,6 +108,7 @@ class DevCommandIn(BaseModel):
     kind: CommandKind
     minutes: int | None = Field(default=None, ge=1, le=480)
     device_id: uuid.UUID | None = None
+    child_id: uuid.UUID | None = None  # default: the device's first child
 
     @model_validator(mode="after")
     def _check_minutes_rule(self) -> DevCommandIn:
@@ -434,16 +435,19 @@ class DevServerState:
         device_id: uuid.UUID,
         kind: CommandKind,
         minutes: int | None = None,
+        child_id: uuid.UUID | None = None,
     ) -> SignedEnvelope:
         """Sign a command envelope with a 5-minute TTL and queue it for the device."""
         device = self.resolve_device(device_id)
+        if child_id is not None and child_id != device.child_id and child_id not in device.child_ids:
+            raise LookupError("child_not_bound")
         now = datetime.now(UTC)
         cmd_id = uuid.uuid4()
         args = {"minutes": minutes} if minutes is not None and kind in ("add_minutes", "unlock") else {}
         body: dict[str, Any] = {
             "cmd_id": str(cmd_id),
             "device_id": str(device.device_id),
-            "child_id": str(device.child_id),  # required for lock/unlock/add_minutes (review #123)
+            "child_id": str(child_id or device.child_id),  # required for lock/unlock/add_minutes (review #123)
             "kind": kind,
             "args": args,
             "issued_at": now.isoformat(),
@@ -793,7 +797,10 @@ def _register_dev_write_routes(router: APIRouter, state: DevServerState) -> None
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-        envelope = state.issue_command(device.device_id, payload.kind, payload.minutes)
+        try:
+            envelope = state.issue_command(device.device_id, payload.kind, payload.minutes, payload.child_id)
+        except LookupError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
         await state.hub.push(device.device_id, envelope.model_dump(mode="json"))
         return envelope
 

@@ -195,6 +195,7 @@ class LockCoordinator(Module):
         self._grant_filter: tuple[float, str, str] | None = None
         self._session_id: int | None = None
         self._tray_connected = False
+        self._waiting_session: int | None = None  # the console tray, until its child is known
         self._pending_clear_gen: int | None = None
         self._task: asyncio.Task[None] | None = None
 
@@ -329,6 +330,9 @@ class LockCoordinator(Module):
             accepted = self._accepts_tray(event.session_id)
             if accepted:
                 self._mark_tray_connected(event.session_id)
+            elif self._is_console(event.session_id):
+                # Only the account lookup is missing. The tray says Hello once, so keep it (T-084).
+                self._waiting_session = event.session_id
             self._sync_overlay_on_connect(accepted)
         await self._queue.drain()
 
@@ -352,9 +356,18 @@ class LockCoordinator(Module):
         """The gate's rule; its handler has already run. An open gate alone is not enough:
         it stays open for the child while a tray in another session is refused.
         """
-        if not self._gate.is_open:
-            return False
+        return self._gate.is_open and self._is_console(session_id)
+
+    def _is_console(self, session_id: int) -> bool:
         return self._session_info is None or session_id == self._session_info.active_console_session()
+
+    def _adopt_waiting_tray(self) -> None:
+        """Accept the tray that said Hello before the lookup, if it is still the console one."""
+        session = self._waiting_session
+        if session is not None and self._accepts_tray(session):
+            self._waiting_session = None
+            self._mark_tray_connected(session)
+            self._sync_overlay_on_connect(True)
 
     async def _on_tray_lost(self, event: TrayLost) -> None:
         """Drop the unavailable overlay and notify the tray supervisor.
@@ -362,6 +375,8 @@ class LockCoordinator(Module):
         Owner: SV-Client · Task: T-101
         """
         async with self._lock:
+            if event.session_id is None or event.session_id == self._waiting_session:
+                self._waiting_session = None
             if event.session_id is not None and event.session_id != self._session_id:
                 return
             self._session_id = None
@@ -375,6 +390,8 @@ class LockCoordinator(Module):
         if event.kind not in ("logoff", "console_disconnect"):
             return
         async with self._lock:
+            if event.session_id == self._waiting_session:
+                self._waiting_session = None
             if event.session_id != self._session_id:
                 return
             self._session_id = None
@@ -385,11 +402,12 @@ class LockCoordinator(Module):
         async with self._lock:
             # A lock shown before the first answer belongs to the child that answer names.
             first_child = not self._scope.told and event.child_id is not None
-            if not self._scope.switch(event) or first_child:
-                return
-            self._grant_filter = None
-            if self._current_request is not None:
-                self._clear_and_unlock()
+            if self._scope.switch(event) and not first_child:
+                self._grant_filter = None
+                if self._current_request is not None:
+                    self._clear_and_unlock()
+            if event.resolved:
+                self._adopt_waiting_tray()
         await self._queue.drain()
 
     async def tick(self) -> None:

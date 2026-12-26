@@ -432,3 +432,5 @@ class DnsGuard(Module):
         self._pipeline.enforcing = enforcing
         self._policy.rules = self._rules if enforcing else SuffixTrie()
         self._cache.clear()
+        if enforcing:
+            self._request_flush()  # Windows cached unfiltered answers while nothing was enforced

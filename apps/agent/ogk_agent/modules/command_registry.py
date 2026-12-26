@@ -65,8 +65,8 @@ class BusCommand(Command):
 
     async def execute(self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None) -> None:
         # An absent value stays absent: the meter reads a missing "minutes" as "use the default".
-        del child_id
-        await self._bus.publish(CommandReceived(cmd_id, self._bus_kind, args.model_dump(exclude_none=True)))
+        params = args.model_dump(exclude_none=True)
+        await self._bus.publish(CommandReceived(cmd_id, self._bus_kind, params, child_id=child_id))
 
 
 class ScopedLockCommand(BusCommand):
@@ -122,13 +122,16 @@ class RequestDecidedCommand(Command):
     Owner: SV-Client · Task: T-100
     """
 
-    def __init__(self, decide: DecideRequest) -> None:
+    def __init__(self, decide: DecideRequest, belongs_to: Callable[[str, str | None], bool] | None = None) -> None:
         super().__init__("request_decided")
         self._decide = decide
+        self._belongs_to = belongs_to
 
     async def execute(self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None) -> None:
-        del cmd_id, child_id
+        del cmd_id
         assert args.request_id is not None and args.decision is not None  # Already validated.
+        if self._belongs_to is not None and not self._belongs_to(args.request_id, child_id):
+            raise CommandNotApplied("wrong_child")
         await self._decide(args.request_id, args.decision, args.reason_code or "")
 
 

@@ -164,6 +164,9 @@ class SyncClient(Module):
         self._contract_v2_seen = saved.contract_v2_seen
         self._first_unauthorized_at = saved.first_unauthorized_at
         self._contract_fallback = False
+        # A PC that had several children waits for the server to say who is still bound.
+        self._awaiting_binding = saved.had_multiple_profiles
+        self._sent_map = False
 
     async def _on_status(self, event: StatusChanged) -> None:
         self._flags = event.flags
@@ -304,6 +307,9 @@ class SyncClient(Module):
         self._update_contract(heartbeat)
         await self.bus.publish(ServerContact(heartbeat.server_time))
 
+        # A map answer confirms the bindings; so does a round that could not ask for one.
+        if heartbeat.latest_policy_versions is not None or not self._sent_map:
+            self._awaiting_binding = False
         # Order of one round (T-084 §2): bindings, commands, policies, uploads.
         self._reconcile_bindings(status, heartbeat)
         await self._handle_commands(heartbeat.pending_commands)
@@ -323,7 +329,7 @@ class SyncClient(Module):
         return status.policy_versions is not None and self._had_multiple_profiles and self._contract_v2_seen
 
     async def _send_heartbeat(self, status: HeartbeatStatus) -> HeartbeatResponse:
-        send_map = self._use_profile_map(status)
+        send_map = self._sent_map = self._use_profile_map(status)
         try:
             code, raw = await self._api.request(
                 "POST",
@@ -346,6 +352,7 @@ class SyncClient(Module):
 
     async def _fallback_scalar_heartbeat(self, status: HeartbeatStatus) -> tuple[int, bytes]:
         """Fall back to scalar heartbeat after a 422 from an older server without erasing anything."""
+        self._sent_map = False
         self._contract_v2_seen = False
         self._contract_fallback = True
         self._code = "sync_blocked"
@@ -372,8 +379,13 @@ class SyncClient(Module):
 
     async def _sync_policies(self, status: HeartbeatStatus, heartbeat: HeartbeatResponse) -> Exception | None:
         """Fetch outdated policies: per child when the server sent a map, else scalar."""
-        if heartbeat.latest_policy_versions is not None and status.policy_versions is not None:
-            return await self._sync_child_policies(status.policy_versions, heartbeat.latest_policy_versions)
+        if self._awaiting_binding:
+            return None
+        if status.policy_versions is not None:
+            self._forget_removed(status.policy_versions)
+            if heartbeat.latest_policy_versions is not None:
+                return await self._sync_child_policies(status.policy_versions, heartbeat.latest_policy_versions)
+            return await self._fetch_behind(status.policy_versions, heartbeat.latest_policy_version)
         latest = heartbeat.latest_policy_version
         if latest > status.policy_version and latest > self._last_refused:
             try:
@@ -381,6 +393,50 @@ class SyncClient(Module):
             except Exception as exc:
                 return exc
         return None
+
+    def _forget_removed(self, local_versions: Mapping[str, int]) -> None:
+        """A removed child's refusals and validators must not outlive him."""
+        local = {cid.lower() for cid in local_versions}
+        for table in (self._last_refused_by_child, self._etags):
+            for cid in [cid for cid in table if cid not in local]:
+                del table[cid]
+
+    async def _fetch_behind(self, local_versions: Mapping[str, int], latest: int) -> Exception | None:
+        """A scalar round on a shared PC: the one number cannot say whose rules are newer."""
+        oldest = min(local_versions.values(), default=None)
+        # Several children: somebody with no rules yet is asked for too.
+        unknown = len(local_versions) > 1 and oldest == 0
+        if oldest is None or (latest <= oldest and not unknown):
+            return None
+        wanted = {
+            cid: version
+            for cid, version in local_versions.items()
+            if not (refused := self._last_refused_by_child.get(cid.lower(), 0)) or latest > refused
+        }
+        return await self._fetch_each(wanted, latest)
+
+    async def _fetch_each(self, local_versions: Mapping[str, int], advertised: int = 0) -> Exception | None:
+        """Ask for every child that is not paused; one failure does not stop the others."""
+        first_error: Exception | None = None
+        for cid in sorted(local_versions):
+            if cid.lower() in self._paused_children:
+                continue
+            try:
+                await self.fetch_policy(advertised, child_id=cid.lower())
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code != 404:  # 404: no rules for this child yet
+                    first_error = first_error or exc
+            except Exception as exc:
+                first_error = first_error or exc
+        return first_error
+
+    async def refresh_policies(self) -> None:
+        """Ask now for the newest policy of every child this PC serves."""
+        versions = self._status().policy_versions
+        if versions is None:
+            await self.fetch_policy()
+        elif not self._awaiting_binding and (error := await self._fetch_each(versions)) is not None:
+            raise error
 
     async def _sync_child_policies(
         self, local_versions: Mapping[str, int], server_versions: Mapping[UUID, int]
@@ -447,7 +503,7 @@ class SyncClient(Module):
             # A command during this fetch requests a second check for a newer policy.
             self._policy_requested.clear()
             try:
-                await self.fetch_policy()
+                await self.refresh_policies()
             except PinMismatch:
                 self._pin_mismatch = True
                 log.warning("policy_refresh_failed", code="tls_pin_mismatch")
@@ -497,7 +553,7 @@ class SyncClient(Module):
             self._etags[child_id] = f'"{child_id}:v{refreshed}"'
 
     async def _flush_events(self) -> None:
-        if self.ctx.clock.monotonic() < self._flush.not_before:
+        if self._awaiting_binding or self.ctx.clock.monotonic() < self._flush.not_before:
             return
         remaining = _EVENT_POSTS_PER_ROUND
 

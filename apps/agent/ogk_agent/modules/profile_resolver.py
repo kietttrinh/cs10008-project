@@ -218,6 +218,9 @@ class ProfileResolver(Module):
                 return _Answer(None, False, code)
             code = _MAP_UNAVAILABLE
             child_id = self._profiles.child_of(sid)
+            if self._sessions.active_console_session() != session:
+                # The user switched between the two questions: this SID may not be of this session.
+                return _Answer(None, False, _UNRESOLVED)
         except Exception as error:
             return _Answer(None, False, code, error_type=type(error).__name__)
         return _Answer(child_id, True, session=session)

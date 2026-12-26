@@ -462,7 +462,7 @@ class ScreenTimeMeter(Module):
         if reset and held_parent_lock:
             # A new day lifts the parent lock; the lock screen only clears on UnlockGranted.
             epoch = self._epoch
-            await self.bus.publish(UnlockGranted("new_day", source="new_day"))
+            await self.bus.publish(UnlockGranted("new_day", source="new_day", child_id=self._child))
             if epoch != self._epoch:
                 return reset, None  # another child: the caller stops here
         return reset, self._forced_lock(policy, local_now, rules)
@@ -668,7 +668,7 @@ class ScreenTimeMeter(Module):
                 return
             self._pending_warnings.discard(minutes)
             self._sent_warnings.add(minutes)
-            await self.bus.publish(QuotaWarning(minutes))
+            await self.bus.publish(QuotaWarning(minutes, child_id=self._child))
         if not self._can_lock() or revision != self._lock_revision:
             return
         if in_grace and not self._grace_sent:
@@ -683,7 +683,7 @@ class ScreenTimeMeter(Module):
         return self._started and self._gate.is_open and not self._suspended
 
     async def _request_periodic_lock(self, reason: TickLock, mono: float, set_by: str) -> None:
-        request = LockRequested(reason, set_by)
+        request = LockRequested(reason, set_by, child_id=self._child)
         generation = self._gate.generation
         if self._last_lock is not None:
             previous, sent_at, previous_generation = self._last_lock
@@ -828,11 +828,7 @@ class ScreenTimeMeter(Module):
         return self._snapshot(self._effective_rules())
 
     def _blank_snapshot(self) -> dict[str, object]:
-        """What is shown while nobody is counted: never the previous child's numbers.
-
-        With no child at all nothing waits for a tray, so the gate is reported open: a
-        closed one would be sent to the server as `tray_unavailable`.
-        """
+        """What is shown while nobody is counted: never the previous child's numbers."""
         return {
             "phase": Phase.IDLE.value,
             "used_sec": 0,
@@ -842,7 +838,7 @@ class ScreenTimeMeter(Module):
             "policy_version": 0,
             "last_policy_error": None,
             "offline_mode": None,
-            "gate_open": self._gate.is_open or not self._present,
+            "gate_open": self._gate.is_open,
             "budgets_left": {},
         }
 
@@ -954,7 +950,8 @@ class ScreenTimeMeter(Module):
         self._subject = event.exe_name
 
     async def _on_command(self, event: CommandReceived) -> None:
-        if self._policy is None:
+        # The child may have changed between the command's check and this handler.
+        if self._policy is None or not self._is_for_this_child(event.child_id):
             return
         if event.kind == "lock":
             await self._parent_lock_now(self._policy.set_by_display)
@@ -1008,7 +1005,7 @@ class ScreenTimeMeter(Module):
         # More time that lifts a parent lock must also clear the lock screen, so the lock
         # coordinator (T-079) is told the same way as for an unlock.
         if event.kind == "unlock" or lifted:
-            await self.bus.publish(UnlockGranted(event.cmd_id))
+            await self.bus.publish(UnlockGranted(event.cmd_id, child_id=self._child))
         return granted
 
     def _slot_closed_now(self) -> bool:

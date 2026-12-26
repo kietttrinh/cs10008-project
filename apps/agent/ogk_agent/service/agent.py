@@ -23,7 +23,7 @@ import sys
 import threading
 import time
 import tomllib
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path
@@ -53,7 +53,7 @@ from ogk_agent.modules.profile_resolver import ProfileResolver
 from ogk_agent.modules.profile_scope import ProfileScope
 from ogk_agent.modules.rule_changes import RuleChangeRecorder
 from ogk_agent.modules.screen_time import ScreenTimeMeter
-from ogk_agent.platform.ports import SecretStore, SystemDnsConfigurator
+from ogk_agent.platform.ports import DohBlocker, SecretStore, SystemDnsConfigurator
 from ogk_agent.platform.session_signals import SessionInfo
 from ogk_agent.platform.system_clock import SystemClock
 from ogk_agent.service.bus_messages import (
@@ -64,12 +64,18 @@ from ogk_agent.service.bus_messages import (
     TrayLost,
 )
 from ogk_agent.service.config import AgentConfig, ConfigError, is_dot_like_key, parse_config_lenient
-from ogk_agent.service.connected_wiring import build_connected_modules
+from ogk_agent.service.connected_wiring import MultiChildWiring, build_connected_modules
 from ogk_agent.service.event_bus import EventBus
 from ogk_agent.service.gate import EnforcementGate
 from ogk_agent.service.logging_setup import configure_logging
 from ogk_agent.service.paths import service_data_dir
-from ogk_agent.service.profile_wiring import ChildDirectory, anonymous_files, block_publisher
+from ogk_agent.service.profile_wiring import (
+    ChildDirectory,
+    anonymous_files,
+    block_publisher,
+    last_profile_teardown,
+    session_child,
+)
 from ogk_agent.service.resources import dev_tray_available, find_doh_endpoints, find_nt6_allowlist, server_url_host
 from ogk_agent.service.status import StatusWriter
 from ogk_agent.service.supervisor import Supervisor, SupervisorConfig
@@ -249,6 +255,7 @@ def build_production_agent(
     dns_configurator: SystemDnsConfigurator | None = None,
     pipe_server: PipeServerFactory = windows_pipe_server,
     secret_store: SecretStore | None = None,
+    doh_blocker: DohBlocker | None = None,
 ) -> Agent:
     """Start local request intake before the production tray and command modules."""
     platform = sys.platform if platform is None else platform
@@ -256,14 +263,19 @@ def build_production_agent(
     bus, ctx, gate, sessions = _production_context(platform, stand_in)
     startup, exempt_domains = _load_startup(ctx.data_dir), tuple(sorted(find_nt6_allowlist(ctx.data_dir)))
     config, keys = startup.config, _pinned_keys(ctx.data_dir)
-    directory = ChildDirectory(ctx.data_dir, config.child_id, sessions)
-    modules, meter, engine, identity_current = _build_policy_modules(
+    directory = ChildDirectory(ctx.data_dir, config.child_id, sessions, keys)
+    modules, meter, engine, identity_current, resolver = _build_policy_modules(
         bus, ctx, gate, sessions, exempt_domains, platform, startup, keys, directory
     )
-    guard = None
+    guard = dns_config = None
     if platform == "win32":
-        guard, dns_config = _build_dns_modules(bus, ctx, gate, exempt_domains, dns_configurator, startup)
+        guard, dns_config = _build_dns_modules(bus, ctx, gate, exempt_domains, dns_configurator, startup, directory)
         modules.extend((guard, dns_config))
+    removal = None
+    if resolver is not None:
+        blocker = doh_blocker if doh_blocker is not None else _doh_blocker(platform, ctx.data_dir)
+        teardown = last_profile_teardown(dns_config, blocker)
+        removal = _child_wiring(directory, engine, meter, resolver, identity_current, teardown)
     early, connected = build_connected_modules(
         bus,
         ctx,
@@ -276,6 +288,8 @@ def build_production_agent(
         secrets=secret_store,
         dns_guard=guard,
         sessions=sessions,
+        multi=removal if directory.shared() else None,
+        removal=removal,
     )
     if stand_in:
         early.insert(0, _make_dev_tray(bus, ctx, sessions, platform))
@@ -283,6 +297,31 @@ def build_production_agent(
         current = identity_current if directory.paired else None
         modules.extend(_windows_tray(bus, ctx, gate, sessions, meter, config, pipe_server, current))
     return Agent(bus, ctx, [*early, *modules, *connected])
+
+
+def _child_wiring(
+    directory: ChildDirectory,
+    engine: PolicyEngine,
+    meter: ScreenTimeMeter,
+    resolver: ProfileResolver,
+    identity_current: Callable[[], bool],
+    teardown: Callable[[], Awaitable[None]],
+) -> MultiChildWiring:
+    """What the connected modules need to serve, and to remove, the children of a paired PC."""
+    return MultiChildWiring(
+        engine=engine,
+        meter=meter,
+        profiles=directory.profiles,
+        tombstone=directory.tombstone,
+        refresh_profile=resolver.refresh,
+        on_last_profile_removed=teardown,
+        bound_children=directory.strict_bound,
+        accepts=directory.accepts,
+        mark_erased=directory.mark_erased,
+        identity_current=identity_current,
+        session_child=session_child(directory, resolver),
+        legacy_child=directory.config_child,
+    )
 
 
 def _production_context(platform: str, stand_in: bool) -> tuple[EventBus, AgentContext, EnforcementGate, SessionInfo]:
@@ -344,7 +383,7 @@ def _build_policy_modules(
     startup: _Startup,
     keys: dict[str, Ed25519PublicKey],
     directory: ChildDirectory,
-) -> tuple[list[Module], ScreenTimeMeter, PolicyEngine, Callable[[], bool]]:
+) -> tuple[list[Module], ScreenTimeMeter, PolicyEngine, Callable[[], bool], ProfileResolver | None]:
     """Build the modules that hold one child's rules and counters.
 
     Order rule on a switch (T-084): bus handlers run in subscription order, so everything
@@ -365,7 +404,7 @@ def _build_policy_modules(
     modules.extend((_rule_recorder(bus, ctx, directory), engine))
     if resolver is not None:
         modules.append(resolver)
-    return modules, meter, engine, identity_current
+    return modules, meter, engine, identity_current, resolver
 
 
 def _no_profiles() -> bool:
@@ -453,6 +492,7 @@ def _build_dns_modules(
     exempt_domains: Sequence[str],
     configurator: SystemDnsConfigurator | None,
     startup: _Startup,
+    directory: ChildDirectory | None = None,
 ) -> tuple[DnsGuard, DnsConfigModule]:
     if configurator is None:
         from ogk_agent.platform.windows.dns_config import WindowsDnsConfigurator
@@ -491,6 +531,7 @@ def _build_dns_modules(
         backup=backup,
         guard_health=guard.health,
         upstream_setter=set_upstreams,
+        nobody_bound=None if directory is None else directory.nobody_bound,
     )
     return guard, dns_config
 
@@ -822,6 +863,15 @@ def _pinned_keys(data_dir: Path) -> dict[str, Ed25519PublicKey]:
     except (PinnedKeysError, RecursionError):
         log.warning("pinned_keys_load_failed", code="pinned_keys_unavailable")
         return {}
+
+
+def _doh_blocker(platform: str, data_dir: Path) -> DohBlocker | None:
+    """The firewall and browser-policy blocker the last removal has to undo (Windows only)."""
+    if platform != "win32":
+        return None
+    from ogk_agent.platform.windows.firewall import WindowsDohBlocker
+
+    return WindowsDohBlocker(data_dir=data_dir)
 
 
 def _production_session_info(platform: str) -> SessionInfo:

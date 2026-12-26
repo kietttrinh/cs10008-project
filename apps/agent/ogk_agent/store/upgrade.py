@@ -12,6 +12,7 @@ Owner: SV-Client · Task: T-084
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
@@ -117,11 +118,19 @@ def _move_file_if_present(source: Path, destination: Path) -> bool:
     return True
 
 
-def upgrade_single_child_storage(data_dir: Path, child_id: str | UUID) -> UpgradeResult:
+def upgrade_single_child_storage(
+    data_dir: Path,
+    child_id: str | UUID,
+    *,
+    newer_policy: Callable[[Path, Path, int], bool] | None = None,
+) -> UpgradeResult:
     """Move single-child files in `data_dir` to per-child paths for `child_id`.
 
     The outbox database (`agent.db`) already carries `child_id` inside every row and does
     not need to be moved. Safe to call repeatedly and after an interruption at any step.
+
+    `newer_policy(root_file, child_file, floor)` says that a policy written to the root after
+    the migration (the developer's re-sign) is a signed, newer one and must replace the copy.
 
     Owner: SV-Client · Task: T-084
     """
@@ -131,6 +140,12 @@ def upgrade_single_child_storage(data_dir: Path, child_id: str | UUID) -> Upgrad
     floor_moved, floor_version = _migrate_floor(data_dir, paths.policy)
     if floor_moved:
         migrated.append("floor")
+
+    root = data_dir / "policy.json"
+    if newer_policy is not None and root.exists() and paths.policy.exists():
+        if newer_policy(root, paths.policy, floor_version):
+            replace_with_retry(root, paths.policy)
+            migrated.append("policy")
 
     file_steps = (
         ("policy", data_dir / "policy.json", paths.policy),

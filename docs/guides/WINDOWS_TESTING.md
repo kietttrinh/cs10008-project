@@ -877,7 +877,7 @@ What still needs hands:
 
 ### T-075 rule-change log
 
-The local rule-change log lives at `%LOCALAPPDATA%\OGK-demo\OGK\rule_changes.jsonl` during a demo run (`demo_run.ps1` sets `$env:ProgramData = "$env:LOCALAPPDATA\OGK-demo"`), and at `%ProgramData%\OGK\rule_changes.jsonl` for the installed Windows service.
+The local rule-change log lives at `%LOCALAPPDATA%\OGK-demo\OGK\rule_changes\<child_id>.jsonl` during a demo run (`demo_run.ps1` sets `$env:ProgramData = "$env:LOCALAPPDATA\OGK-demo"`), and at `%ProgramData%\OGK\rule_changes\<child_id>.jsonl` for the installed Windows service. The saved policy sits beside it at `policies\<child_id>.json`; the `policy.json` that the signer writes into the data folder is moved there when the agent starts.
 
 1. In an elevated PowerShell window from the repository root, start the demo (pass `-AnySession` when running over Remote Desktop) with a 30-minute quota so it does not lock while you inspect the log:
 
@@ -885,15 +885,15 @@ The local rule-change log lives at `%LOCALAPPDATA%\OGK-demo\OGK\rule_changes.jso
    .\apps\agent\devkit\demo_run.ps1 -AnySession -QuotaMinutes 30
    ```
 
-2. In a second PowerShell window from the repository root, inspect `rule_changes.jsonl`. Line 1 is the header (`{"v":1,"processed_version":1,"snapshot":{...}}`); line 2 is the initial `policy.first_applied` item for version 1:
+2. In a second PowerShell window from the repository root, inspect the child's log. Line 1 is the header (`{"v":1,"processed_version":1,"snapshot":{...}}`); line 2 is the initial `policy.first_applied` item for version 1:
 
    ```powershell
    $data = Join-Path $env:LOCALAPPDATA "OGK-demo\OGK"
-   $log = Join-Path $data "rule_changes.jsonl"
+   $log = (Get-ChildItem (Join-Path $data "rule_changes") -Filter *.jsonl | Select-Object -First 1).FullName
    Get-Content -LiteralPath $log
    ```
 
-3. Stop the demo in window 1 with Ctrl+C. Sign a second policy (`--version 2`; the version must be strictly greater than `processed_version`, and `--force` replaces `keys.json` because `demo_run.ps1` used an ephemeral development key) into the same `$data` folder with another weekday quota (`--quota-weekday 45`, keeping `--quota-weekend 30`), a new blocked domain (`--block-domain blocked-2.example`), and the same `ping.exe` block rule so only the quota and domains change:
+3. Stop the demo in window 1 with Ctrl+C. Sign a second policy (`--version 2`; the version must be strictly greater than `processed_version`, and `--force` replaces `keys.json` because `demo_run.ps1` used an ephemeral development key) into the same `$data` folder (at the next start the agent moves it over `policies\<child_id>.json`, because it is signed and newer) with another weekday quota (`--quota-weekday 45`, keeping `--quota-weekend 30`), a new blocked domain (`--block-domain blocked-2.example`), and the same `ping.exe` block rule so only the quota and domains change:
 
    ```powershell
    $hash = (Get-FileHash "$env:SystemRoot\System32\ping.exe" -Algorithm SHA256).Hash.ToLower()
@@ -920,7 +920,7 @@ The local rule-change log lives at `%LOCALAPPDATA%\OGK-demo\OGK\rule_changes.jso
 
 5. Stop the demo with Ctrl+C and start `.\apps\agent\devkit\demo_run.ps1 -AnySession -Resume` a second time. Run `Get-Content -LiteralPath $log` again and confirm that nothing new was appended (re-activating version 2 is a no-op because `policy.version <= processed_version`).
 
-6. Once an installation provisions the folder (the installer is not delivered yet, so this step is still open), check its permissions with `icacls` and confirm that write access belongs to `NT AUTHORITY\SYSTEM` and `BUILTIN\Administrators` while a Standard user account cannot modify or replace `rule_changes.jsonl`:
+6. Once an installation provisions the folder (the installer is not delivered yet, so this step is still open), check its permissions with `icacls` and confirm that write access belongs to `NT AUTHORITY\SYSTEM` and `BUILTIN\Administrators` while a Standard user account cannot modify or replace `rule_changes\<child_id>.jsonl`:
 
    ```powershell
    icacls "$env:ProgramData\OGK"

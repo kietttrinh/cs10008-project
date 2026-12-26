@@ -25,7 +25,6 @@ from ogk_agent.service.bus_messages import (
     GraceStarted,
     PolicyActivated,
     TrayLost,
-    UserInput,
 )
 from ogk_agent.service.event_bus import EventBus
 from ogk_agent.service.profile_wiring import block_publisher
@@ -199,7 +198,7 @@ async def test_reporting_follows_the_child_even_to_a_lower_policy_version(tmp_pa
     assert usage._context is None and usage.admit() is None
 
 
-async def test_a_request_carries_the_child_at_the_console_or_is_dropped(tmp_path: Path) -> None:
+async def test_a_request_carries_the_child_at_the_console_or_none(tmp_path: Path) -> None:
     active: list[str | None] = [AN]
     harness = Harness(tmp_path, child_at_console=lambda: active[0])
     await harness.bridge.start()
@@ -210,9 +209,9 @@ async def test_a_request_carries_the_child_at_the_console_or_is_dropped(tmp_path
         event = await harness.event()
         assert isinstance(event, ChildRequested) and event.child_id == AN
         active[0] = None  # a parent, or nobody known yet
-        client.client_send_message(request)
-        client.client_send_message(ipc.InputActivity(idle_sec=0))
-        assert await harness.event() == UserInput(0)
+        client.client_send_message(request)  # still delivered, so that it can be refused
+        event = await harness.event()
+        assert isinstance(event, ChildRequested) and event.child_id is None
     finally:
         await harness.bridge.stop()
 

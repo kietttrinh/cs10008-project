@@ -315,6 +315,10 @@ class PolicyEngine(Module):
             if slot is None:
                 await self._reject(self._refuse_unbound(event.envelope), None)
                 return
+            if slot.cache.floor_unreadable:
+                # Not a refusal: saying "rollback" would stop the sync client from asking again.
+                log.warning("policy_floor_unreadable")
+                return
             if not slot.accepts_source(event.source):
                 await self._reject(Rejected("rollback", None), slot)
                 return
@@ -362,8 +366,11 @@ class PolicyEngine(Module):
 
     async def _announce_activation(self, policy: Policy) -> None:
         log.info("policy_activated", version=policy.version)
+        # Judged first: a PolicyActivated handler must not see the previous child's mode.
+        mode = self._evaluate_offline()
         await self.bus.publish(PolicyActivated(policy))
-        await self.refresh_offline()
+        if mode is not None:
+            await self.bus.publish(OfflineModeChanged(mode))
 
     async def _on_server_contact(self, event: ServerContact) -> None:
         """Refresh enforcement when a heartbeat carries a newer server time."""
@@ -387,9 +394,15 @@ class PolicyEngine(Module):
 
     async def refresh_offline(self) -> None:
         """Update enforcement rules and tell subscribers only when the mode changes."""
+        mode = self._evaluate_offline()
+        if mode is not None:
+            await self.bus.publish(OfflineModeChanged(mode))
+
+    def _evaluate_offline(self) -> ModeName | None:
+        """Recompute the rules in force; return the mode only when it changed."""
         policy = self.active_policy
         if not self._running or policy is None:
-            return
+            return None
         try:
             trusted_now = self.ctx.trusted_time.now().astimezone(UTC)
             last_contact = None
@@ -407,9 +420,10 @@ class PolicyEngine(Module):
             mode = self._effective_rules.mode
             if mode != self.offline_mode:
                 self.offline_mode = mode
-                await self.bus.publish(OfflineModeChanged(mode))
+                return mode
         except Exception:
             log.error("policy_offline_refresh_failed")
+        return None
 
     def effective_rules(self) -> EffectiveRules:
         """Return the last computed rules so the meter can apply the same offline decision."""

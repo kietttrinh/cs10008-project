@@ -104,6 +104,7 @@ class ChildRequestService(Module):
         child_id: str | UUID | None,
         api: RequestApi | None,
         bound_children: Callable[[], frozenset[str]] | None = None,
+        accepts: Callable[[str], bool] | None = None,
         active_child: Callable[[], str | None] | None = None,
         session_child: Callable[[int], str | None] | None = None,
         new_id: Callable[[datetime], UUID] | None = None,
@@ -116,6 +117,7 @@ class ChildRequestService(Module):
         self._bound_children = bound_children
         self._active_child_fn = active_child
         self._session_child_fn = session_child
+        self._accepts_child = accepts  # False while a child's data is being deleted
         self._active_child_id: str | None = self._child_id
         self._new_id = new_id or UUID7Generator()
         self._timings = timings
@@ -123,7 +125,7 @@ class ChildRequestService(Module):
             api = None
         self._sender = RequestSender(api, attempt_sec=timings.attempt_sec) if api is not None else None
         self._schedule = RetrySchedule(ctx.clock, uniform)
-        self._blocked = BlockedSubjects(ctx.clock)
+        self._blocked_by: dict[str, BlockedSubjects] = {}  # recent blocks, per child
         self._entries: dict[str, StoredRequest] = {}
         self._loaded = False  # an unread file is not an empty one: see `decide`
         self._queue: deque[ChildRequested] = deque()  # bounded by hand, see `_on_requested`
@@ -175,9 +177,17 @@ class ChildRequestService(Module):
                 return self._session_children[session_id]
         return self._current_active_child()
 
+    def _blocked_for(self, child_id: str | None) -> BlockedSubjects:
+        """One ring per child: a sibling's blocks must not make a name reportable."""
+        key = (child_id or "").lower() if self._is_multi_child() else ""
+        return self._blocked_by.setdefault(key, BlockedSubjects(self.ctx.clock))
+
     def _session_for_child(self, child_id: str) -> int | None:
         if not self._is_multi_child():
             return self._tray_session if child_id == self._child_id else None
+        if self._session_child_fn is not None:  # asked live: the account may have changed
+            session = self._tray_session
+            return session if session is not None and self._child_for_session(session) == child_id else None
         for sid, mapped in self._session_children.items():
             if mapped == child_id:
                 return sid
@@ -191,8 +201,8 @@ class ChildRequestService(Module):
             return
         await self._cancel_tasks()
         if self._child_id is not None or self._bound_children is not None:
-            self._entries = {entry.eid: entry for entry in await asyncio.to_thread(self._store.load)}
-            self._loaded = True
+            async with self._write_lock:
+                await self._load_entries()
             await self._forget_other_children()
         log.info("child_requests_loaded", count=len(self._entries))
         self._tasks = (
@@ -202,12 +212,21 @@ class ChildRequestService(Module):
         self._wake.set()
         self._work.set()
 
+    async def _load_entries(self) -> None:
+        """Read the file. The caller holds the write lock."""
+        self._entries = {entry.eid: entry for entry in await asyncio.to_thread(self._store.load)}
+        self._loaded = True
+
     async def _forget_other_children(self) -> None:
         """Drop requests of children that are no longer bound to this PC (T-084 §2).
 
         Owner: SV-Client · Task: T-100, T-084
         """
-        allowed = self._allowed_children()
+        try:
+            allowed = self._allowed_children()
+        except Exception:  # a damaged profile map must not delete anybody's requests
+            log.warning("child_requests_filter_skipped", code="profile_map_unavailable")
+            return
         own = {eid: entry for eid, entry in self._entries.items() if entry.child_id in allowed}
         if len(own) == len(self._entries):
             return
@@ -250,6 +269,9 @@ class ChildRequestService(Module):
 
     async def _on_profile_changed(self, event: ActiveProfileChanged) -> None:
         self._active_child_id = event.child_id.lower() if event.child_id is not None else None
+        if self._session_child_fn is not None and self._tray_session is not None:
+            self._replay_session = self._tray_session  # the tray may have said Hello before we knew
+            self._work.set()
 
     async def _on_tray_connected(self, event: TrayConnected) -> None:
         # Its own slot, not the request queue: a flood of requests must not make the replay get lost.
@@ -288,13 +310,14 @@ class ChildRequestService(Module):
         self._wake.set()
 
     async def _on_policy(self, event: PolicyActivated) -> None:
-        self._blocked.set_rules(event.policy.domain_rules, event.policy.app_rules)
+        policy = event.policy
+        self._blocked_for(policy.child_id).set_rules(policy.domain_rules, policy.app_rules)
 
     async def _on_app_blocked(self, event: AppBlocked) -> None:
-        self._blocked.note(event.exe_name)
+        self._blocked_for(event.child_id or self._current_active_child()).note(event.exe_name)
 
     async def _on_domain_blocked(self, event: DomainBlocked) -> None:
-        self._blocked.note(event.domain)
+        self._blocked_for(event.child_id or self._current_active_child()).note(event.domain)
 
     # ------------------------------------------------------------ intake task
 
@@ -332,8 +355,9 @@ class ChildRequestService(Module):
         if self._sender is None:
             await self._reject(event, "unavailable")
             return
-        child_id = self._child_for_session(event.session_id)
-        if child_id is None or (self._bound_children is not None and child_id not in self._allowed_children()):
+        stamped = event.child_id.lower() if event.child_id and self._is_multi_child() else None
+        child_id = stamped or self._child_for_session(event.session_id)
+        if child_id is None or not self._still_bound(child_id):
             await self._reject(event, "unmapped_session")
             return
         if event.kind == "wrong_block":
@@ -348,7 +372,8 @@ class ChildRequestService(Module):
         subject = event.subject
         # Ask "is it an exe name?" first: "game.exe" is also shaped like a host name, but no real domain ends in .exe.
         is_exe = strict_exe(subject) is not None
-        canonical = self._blocked.match_exe(subject) if is_exe else self._blocked.match_host(subject)
+        blocked = self._blocked_for(child_id)
+        canonical = blocked.match_exe(subject) if is_exe else blocked.match_host(subject)
         if canonical is None:
             await self._reject(event, "not_blocked")
         elif not _reportable(canonical, is_exe=is_exe):
@@ -388,7 +413,11 @@ class ChildRequestService(Module):
             created_at=now,
             time_untrusted=not self.ctx.trusted_time.has_server_time(),
         )
-        outcome = await self._update(lambda draft: _add(draft, entry))
+        # Asked inside the write lock: a removal that has started must not get a new row.
+        outcome = await self._update(lambda draft: self._still_bound(child_id) and _add(draft, entry))
+        if outcome == "skipped" and not self._still_bound(child_id):
+            await self._reject(event, "unmapped_session")
+            return
         if outcome != "done":
             # "skipped": the file is full of requests nobody answered. "failed": the disk refused the write.
             await self._reject(event, "rate_limited" if outcome == "skipped" else "unavailable")
@@ -398,6 +427,22 @@ class ChildRequestService(Module):
         log.info("child_request_stored", kind=event.kind, count=len(self._entries))
         await self._publish(entry, event.session_id)  # only now: the request is on disk
         self._wake.set()
+
+    def _still_bound(self, child_id: str) -> bool:
+        if self._accepts_child is not None and not self._accepts_child(child_id):
+            return False
+        try:
+            return self._bound_children is None or child_id in self._allowed_children()
+        except Exception:  # the profile map cannot be read: refuse rather than guess
+            return False
+
+    def belongs_to(self, eid: str, child_id: str | None) -> bool:
+        """Whether a command for `child_id` may answer request `eid` (unknown ids: yes).
+
+        Owner: SV-Client · Task: T-084
+        """
+        entry = self._entries.get(eid)
+        return entry is None or child_id is None or entry.child_id == child_id.lower()
 
     def _pending_more_time(self, child_id: str) -> StoredRequest | None:
         return next(
@@ -443,19 +488,20 @@ class ChildRequestService(Module):
         Owner: SV-Client · Task: T-100, T-084
         """
         target = child_id.lower() if child_id is not None else None
-        if target is None:
-            waiting = [entry for entry in self._entries.values() if entry.state != "decided"]
-            kept: dict[str, StoredRequest] = {}
-            self._queue.clear()
-        else:
-            waiting = [
-                entry for entry in self._entries.values() if entry.child_id == target and entry.state != "decided"
-            ]
-            kept = {eid: entry for eid, entry in self._entries.items() if entry.child_id != target}
         async with self._write_lock:
+            if not self._loaded:  # a resumed removal runs before `start`
+                await self._load_entries()
+            gone = [e for e in self._entries.values() if target is None or e.child_id == target]
+            kept = {eid: entry for eid, entry in self._entries.items() if entry not in gone}
+            self._queue = deque(e for e in self._queue if target is not None and e.child_id != target)
             await asyncio.to_thread(self._store.save, list(kept.values()))
             await asyncio.to_thread(self._store.clear_damaged_copies)
             self._entries = kept
+        if target is None:
+            self._blocked_by.clear()
+        else:
+            self._blocked_by.pop(target, None)
+        waiting = [entry for entry in gone if entry.state != "decided"]
         for entry in waiting:
             self._schedule.forget(entry.eid)
             session = self._session_for_child(entry.child_id)

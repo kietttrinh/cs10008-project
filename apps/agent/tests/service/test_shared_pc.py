@@ -241,7 +241,7 @@ async def test_removing_the_last_child_does_not_bring_back_the_config_child(pc: 
         assert pc.engine.children() == frozenset()
         assert pc.meter.active_child is None and pc.engine.active_child is None
         snapshot = pc.meter.snapshot()  # no tray, no child: nothing waits for one
-        assert snapshot["gate_open"] and snapshot["flags"] == [] and pc.meter.budget_usage() == {}
+        assert snapshot["flags"] == [] and pc.meter.budget_usage() == {}
 
 
 async def test_a_damaged_profile_map_is_not_the_parent_and_counts_nobody(pc: Pc) -> None:

@@ -67,6 +67,7 @@ class CommandIntake:
         refusal_for_command: CommandRefusal | None = None,
         ack_timeout_s: float = _ACK_TIMEOUT_S,
         on_not_applied: NotApplied | None = None,
+        belongs_to: Callable[[str, str | None], bool] | None = None,
     ) -> None:
         self._verifier = verifier
         self._seen = seen
@@ -75,6 +76,7 @@ class CommandIntake:
         self._refusal = refusal
         self._refusal_for_command = refusal_for_command
         self._on_not_applied = on_not_applied
+        self._belongs_to = belongs_to  # a grant may only close a request of its own child
         self._ack_timeout_s = ack_timeout_s
         # Answers the server has not received yet. Memory only: a restart forgets them.
         self._unsent: dict[str, tuple[AckResult, str]] = {}
@@ -160,6 +162,7 @@ class CommandIntake:
             and reason in ("expired", "gate_closed", "no_policy")
             and command.kind == "add_minutes"
             and command.args.request_id is not None
+            and (self._belongs_to is None or self._belongs_to(command.args.request_id, command.child_id))
         ):
             try:
                 await self._on_not_applied(command.args.request_id)
