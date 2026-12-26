@@ -320,3 +320,51 @@ async def test_reset_mail_goes_to_the_stored_address(
     await _account(db, seed, hasher, field_cipher, email="typed@example.test", stored=EMAIL)
     await job("typed@example.test")
     assert [m.to for m in mailer.sent] == [EMAIL]
+
+
+async def _mark_for_deletion(db: Database, parent_id: uuid.UUID, clock: FixedClock) -> None:
+    async with db.sessions() as s, s.begin():
+        await s.execute(update(Parent).where(Parent.id == parent_id).values(deletion_requested_at=clock.wall()))
+
+
+async def test_f5_reset_request_skips_an_account_marked_for_deletion(
+    db: Database,
+    job: _Drained,
+    mailer: FakeMailSender,
+    clock: FixedClock,
+    seed: Seed,
+    hasher: EmailHasher,
+    field_cipher: AesGcmFieldCipher,
+    hold_write_lock: HoldWriteLock,
+) -> None:
+    """T-046 D8: no link, no row counted in the quota, and no write lock (like an unknown email)."""
+    await _mark_for_deletion(db, await _account(db, seed, hasher, field_cipher), clock)
+    async with hold_write_lock():
+        await asyncio.wait_for(job(EMAIL), timeout=2)
+    assert await _rows(db) == [] and mailer.sent == []
+
+
+async def test_f5_reset_request_rechecks_the_deletion_mark_in_the_write_transaction(
+    db: Database,
+    mailer: FakeMailSender,
+    texts: MailTexts,
+    clock: FixedClock,
+    seed: Seed,
+    hasher: EmailHasher,
+    field_cipher: AesGcmFieldCipher,
+) -> None:
+    """T-046 D8: phase 1 commits between the read-only check and the write transaction."""
+    parent_id = await _account(db, seed, hasher, field_cipher)
+
+    class MarkedMeanwhile(SqlUnitOfWork):
+        async def __aenter__(self) -> SqlUnitOfWork:
+            await _mark_for_deletion(db, parent_id, clock)
+            return await super().__aenter__()
+
+    outbox = MailOutbox(mailer)
+    reader = SqlUnitOfWork(db.read_sessions, clock, read_only=True)
+    writer = MarkedMeanwhile(db.sessions, clock)
+    quota = MailQuota("reset", 100)
+    await RequestPasswordReset(writer, reader, hasher, field_cipher, outbox, texts, quota, clock, ORIGIN)(EMAIL)
+    await outbox.drain()
+    assert await _rows(db) == [] and mailer.sent == []

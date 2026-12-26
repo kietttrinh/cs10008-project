@@ -10,6 +10,9 @@ is the address of the account found, review #145 round 2), in the parent's local
 outbox (no SMTP wait in the job, sec-review L1).
 A live link is never replaced: anyone may know the email.
 
+An account marked for deletion (``deletion_requested_at``, T-046 D8) gets no link and its links are
+refused, both before and inside the write transaction: phase 1 may commit in between.
+
 ``ConfirmPasswordReset`` (``POST /auth/password-reset/confirm``): token shape → read-only lookup of
 the link and its account → password rules against that account's email and display name →
 Argon2id (worker thread, shared limiter) → one write transaction that claims the token, replaces
@@ -93,7 +96,9 @@ class RequestPasswordReset:
         now = self._clock.wall()
         async with self._reader as r:
             parent = await r.parents.get_by_email_hash(email_hash)
-            if parent is None or parent.role != "parent" or not await _account_free(r, parent.id, now):
+            if parent is None or parent.role != "parent" or parent.deletion_requested_at is not None:
+                return None
+            if not await _account_free(r, parent.id, now):
                 return None
             email_enc = await r.parents.get_email_enc(parent.id)
             sent = await r.password_resets.count_since(now - WINDOW)
@@ -108,7 +113,7 @@ class RequestPasswordReset:
         The quota can fill between the read-only check and this one: then this job reports it."""
         async with self._uow as u:
             now = self._clock.wall()
-            if not await _account_free(u, parent_id, now):
+            if await _open_account(u, parent_id) is None or not await _account_free(u, parent_id, now):
                 return None
             allowed, report = self._quota.check(await u.password_resets.count_since(now - WINDOW))
             if allowed:
@@ -122,6 +127,15 @@ class RequestPasswordReset:
         return expires_at
 
 
+async def _open_account(u: UnitOfWork, parent_id: uuid.UUID) -> ParentRecord | None:
+    """The account, or None if it is gone or marked for deletion (T-046 D8)."""
+    try:
+        parent = await u.parents.get(Actor.parent(parent_id))  # the link stands for the parent
+    except NotFound:
+        return None
+    return parent if parent.deletion_requested_at is None else None
+
+
 async def _account_free(u: UnitOfWork, parent_id: uuid.UUID, now: datetime) -> bool:
     """No live link, fewer than 20 reset links in 24 hours."""
     if await u.password_resets.has_live(parent_id, now):
@@ -130,7 +144,8 @@ async def _account_free(u: UnitOfWork, parent_id: uuid.UUID, now: datetime) -> b
 
 
 class ResetLinkInvalid(Exception):
-    """400 ``reset_link_invalid``: unknown, used, expired or malformed token, or the account is gone."""
+    """400 ``reset_link_invalid``: unknown, used, expired or malformed token, or the account is gone
+    or marked for deletion."""
 
 
 class ConfirmPasswordReset:
@@ -169,10 +184,9 @@ class ConfirmPasswordReset:
             link = await r.password_resets.find_live(digest, self._clock.wall())
             if link is None:
                 raise ResetLinkInvalid
-            try:
-                parent = await r.parents.get(Actor.parent(link.parent_id))  # the link stands for the parent
-            except NotFound:
-                raise ResetLinkInvalid from None
+            parent = await _open_account(r, link.parent_id)
+            if parent is None:
+                raise ResetLinkInvalid
             email_enc = await r.parents.get_email_enc(parent.id)
         if email_enc is None:
             raise ResetLinkInvalid
@@ -182,6 +196,8 @@ class ConfirmPasswordReset:
         async with self._uow as u:
             await u.begin()  # wait for the write lock first: a link must not be claimed after it expired
             now = self._clock.wall()
+            if await _open_account(u, parent_id) is None:
+                raise ResetLinkInvalid  # phase 1 of an account deletion committed meanwhile
             if not await u.password_resets.claim(digest, now):
                 raise ResetLinkInvalid  # another confirm won, or the link expired meanwhile
             await u.parents.set_pw_hash(parent_id, pw_hash)

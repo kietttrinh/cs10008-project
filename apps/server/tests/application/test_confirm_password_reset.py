@@ -317,3 +317,58 @@ async def test_reset_link_that_expires_while_waiting_for_the_write_lock_is_refus
     with pytest.raises(ResetLinkInvalid):
         await asyncio.wait_for(task, timeout=5)
     assert (await _parent(db, family.parent_id)).pw_hash == before
+
+
+async def _mark_for_deletion(db: Database, parent_id: uuid.UUID, clock: FixedClock) -> None:
+    async with db.sessions() as s, s.begin():
+        await s.execute(update(Parent).where(Parent.id == parent_id).values(deletion_requested_at=clock.wall()))
+
+
+async def _assert_untouched(db: Database, before: Parent, outbox: MailOutbox, mailer: FakeMailSender) -> None:
+    after = await _parent(db, before.id)
+    assert (after.pw_hash, after.failed_logins) == (before.pw_hash, before.failed_logins)
+    assert await _count(db, AuditLog) == 0
+    assert await _count(db, PasswordReset, PasswordReset.used_at.is_not(None)) == 0  # the claim rolled back
+    await outbox.drain()
+    assert mailer.sent == []
+
+
+async def test_f5_reset_confirm_refuses_an_account_marked_for_deletion(
+    db: Database,
+    confirm: ConfirmPasswordReset,
+    family: Family,
+    clock: FixedClock,
+    passwords: SpyHasher,
+    outbox: MailOutbox,
+    mailer: FakeMailSender,
+) -> None:
+    """T-046 D8: a link issued before phase 1 is refused like any dead link, before Argon2 runs."""
+    token = await _link(db, clock, family.parent_id)
+    await _mark_for_deletion(db, family.parent_id, clock)
+    before = await _parent(db, family.parent_id)
+    with pytest.raises(ResetLinkInvalid):
+        await confirm(token, NEW_PW, IP)
+    assert passwords.calls == 0
+    await _assert_untouched(db, before, outbox, mailer)
+
+
+async def test_f5_reset_confirm_rechecks_the_deletion_mark_in_the_write_transaction(
+    db: Database,
+    family: Family,
+    clock: FixedClock,
+    field_cipher: AesGcmFieldCipher,
+    outbox: MailOutbox,
+    mailer: FakeMailSender,
+) -> None:
+    """T-046 D8: phase 1 commits while the new password is being hashed."""
+
+    class MarkedWhileHashing(SpyHasher):
+        async def hash(self, password: str) -> str:
+            await _mark_for_deletion(db, family.parent_id, clock)
+            return await super().hash(password)
+
+    token = await _link(db, clock, family.parent_id)
+    before = await _parent(db, family.parent_id)
+    with pytest.raises(ResetLinkInvalid):
+        await _confirm(db, clock, field_cipher, MarkedWhileHashing(), outbox)(token, NEW_PW, IP)
+    await _assert_untouched(db, before, outbox, mailer)

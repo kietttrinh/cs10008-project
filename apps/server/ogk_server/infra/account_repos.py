@@ -229,6 +229,10 @@ async def _count(session: AsyncSession, *where: Any) -> int:
     return int(await session.scalar(select(func.count()).where(*where)) or 0)
 
 
+async def _exists(session: AsyncSession, *where: Any) -> bool:
+    return await session.scalar(select(literal(1)).where(*where).limit(1)) is not None
+
+
 async def _rows_changed(session: AsyncSession, stmt: Any) -> int:
     result = cast(CursorResult[Any], await session.execute(stmt.execution_options(synchronize_session=False)))
     return result.rowcount
@@ -245,7 +249,7 @@ class SqlSignupRequestRepo:
         return and_(SignupRequest.used_at.is_(None), SignupRequest.expires_at > now)
 
     async def has_live(self, email_hash: str, now: datetime) -> bool:
-        return await _count(self._s, SignupRequest.email_hash == email_hash, self._live(now)) > 0
+        return await _exists(self._s, SignupRequest.email_hash == email_hash, self._live(now))
 
     async def count_for_email_since(self, email_hash: str, since: datetime) -> int:
         return await _count(self._s, SignupRequest.email_hash == email_hash, SignupRequest.created_at >= since)
@@ -290,6 +294,10 @@ class SqlSignupRequestRepo:
         spent = or_(SignupRequest.used_at.is_not(None), SignupRequest.expires_at <= now)
         return await _rows_changed(self._s, delete(SignupRequest).where(SignupRequest.email_hash == email_hash, spent))
 
+    async def delete_live_for_email(self, email_hash: str, now: datetime) -> int:
+        stmt = delete(SignupRequest).where(SignupRequest.email_hash == email_hash, self._live(now))
+        return await _rows_changed(self._s, stmt)
+
     async def delete_created_before(self, cutoff: datetime) -> int:
         return await _rows_changed(self._s, delete(SignupRequest).where(SignupRequest.created_at < cutoff))
 
@@ -305,7 +313,7 @@ class SqlPasswordResetRepo:
         return and_(PasswordReset.used_at.is_(None), PasswordReset.expires_at > now)
 
     async def has_live(self, parent_id: uuid.UUID, now: datetime) -> bool:
-        return await _count(self._s, PasswordReset.parent_id == parent_id, self._live(now)) > 0
+        return await _exists(self._s, PasswordReset.parent_id == parent_id, self._live(now))
 
     async def count_for_parent_since(self, parent_id: uuid.UUID, since: datetime) -> int:
         return await _count(self._s, PasswordReset.parent_id == parent_id, PasswordReset.created_at >= since)
@@ -332,6 +340,10 @@ class SqlPasswordResetRepo:
     async def delete_spent_for_parent(self, parent_id: uuid.UUID, now: datetime) -> int:
         spent = or_(PasswordReset.used_at.is_not(None), PasswordReset.expires_at <= now)
         return await _rows_changed(self._s, delete(PasswordReset).where(PasswordReset.parent_id == parent_id, spent))
+
+    async def delete_live_for_parent(self, parent_id: uuid.UUID, now: datetime) -> int:
+        stmt = delete(PasswordReset).where(PasswordReset.parent_id == parent_id, self._live(now))
+        return await _rows_changed(self._s, stmt)
 
     async def delete_created_before(self, cutoff: datetime) -> int:
         return await _rows_changed(self._s, delete(PasswordReset).where(PasswordReset.created_at < cutoff))

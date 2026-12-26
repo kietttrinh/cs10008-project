@@ -10,9 +10,9 @@ page lists ``child:`` and ``device:`` rows only (review #138). No command shows 
 
 ``delete-account`` (T-046, T-085 §3.10 item 2) works in two phases, so no PC is left half-removed and
 none has to guess from an ambiguous ``401`` (T-084 Rule 2). Phase 1 (``RequestAccountDeletion``) marks
-the account, ends its sessions and pairing codes and unbinds every child from every PC with a signed
-``deprovision``; phase 2 (``DeleteMarkedAccounts``, a step of the retention round) deletes the account
-once every one of its devices is revoked.
+the account, ends its sessions, pairing codes and live mail links and unbinds every child from every
+PC with a signed ``deprovision``; phase 2 (``DeleteMarkedAccounts``, a step of the retention round)
+deletes the account once every one of its devices is revoked.
 
 Owner: SV-Server · Task: T-046, T-047, T-050, T-085
 """
@@ -117,13 +117,13 @@ class DeletionStatus:
 class RequestAccountDeletion:
     """Phase 1 of ``delete-account``; with ``confirm=False`` a dry run that only counts (spec T-046 §2).
 
-    One write transaction: mark the account (login refused from now on), delete its sessions and unused
-    pairing codes, and unbind every child of the family from every PC through ``remove_binding`` (one
-    ``device_removal`` and one signed ``deprovision`` each), so each PC becomes idle, cleans up and is
-    revoked by its ``done`` acks. A PC already idle with nothing left to do is revoked at once. Audited
-    once, as ``account.deletion_requested``. Running it again changes nothing and reports the devices
-    that are still active. The CLI process cannot push over the server's WebSockets: each PC gets its
-    ``deprovision`` at its next heartbeat (about a minute).
+    One write transaction: mark the account (login refused from now on), delete its sessions, unused pairing
+    codes and live reset and signup links (T-085 §3.10), and unbind every child of the family from every PC
+    through ``remove_binding`` (one ``device_removal`` and one signed ``deprovision`` each), so each PC
+    becomes idle, cleans up and is revoked by its ``done`` acks. A PC already idle with nothing left to do
+    is revoked at once. Audited once, as ``account.deletion_requested``. Running it again changes nothing
+    and reports the devices that are still active. The CLI process cannot push over the server's WebSockets:
+    each PC gets its ``deprovision`` at its next heartbeat (about a minute).
     """
 
     def __init__(
@@ -138,12 +138,13 @@ class RequestAccountDeletion:
     async def __call__(self, email: str, confirm: bool) -> DeletionStatus:
         system = Actor.system()
         async with self._uow as u:
-            parent = await u.parents.get_by_email_hash(self._emails.hash(email))
+            email_hash = self._emails.hash(email)
+            parent = await u.parents.get_by_email_hash(email_hash)
             if parent is None:
                 return DeletionStatus(found=False)
             requested, marked = parent.deletion_requested_at is not None, False
             if confirm:
-                marked = await self._phase_one(u, parent.id)
+                marked = await self._phase_one(u, parent.id, email_hash)
                 requested = True
             status = await _status(u, parent.id, requested, marked)
             if confirm:
@@ -154,12 +155,14 @@ class RequestAccountDeletion:
                 await u.commit()
         return status
 
-    async def _phase_one(self, u: UnitOfWork, parent_id: uuid.UUID) -> bool:
+    async def _phase_one(self, u: UnitOfWork, parent_id: uuid.UUID, email_hash: str) -> bool:
         now = self._clock.wall()
         system = Actor.system()
         marked = await u.parents.mark_for_deletion(parent_id, now, system)
         await u.sessions.delete_all_of(parent_id)
         await u.enroll_codes.delete_unused_of_parent(parent_id, system)
+        await u.password_resets.delete_live_for_parent(parent_id, now)
+        await u.signup_requests.delete_live_for_email(email_hash, now)
         for device_id, child_id in await u.profiles.bindings_of_parent(parent_id, system):
             await u.profiles.unbind(device_id, child_id, system)
             await remove_binding(u, self._signer, device_id, child_id, now)
