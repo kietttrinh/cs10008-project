@@ -171,7 +171,7 @@ Run `dist\OGK-Setup.exe`. SmartScreen warns because the lab build is not signed:
 
 **Why the order matters.** The code works once, so the request is never repeated blindly: if the answer is lost, the wizard says that the result is unknown and asks for a new code. The settings file comes last, so a power cut in between leaves a PC that is plainly "not finished", never half paired.
 
-**Show that the certificate check is real** (optional, 2 minutes, good for the oral exam). Copy the connection folder, change one letter in the **middle** of the pin in the copy, get a new code, run the wizard again, choose "Pair this PC again" and give the copy. **Expect:** "The server's certificate does not match. Nothing was sent." Choose **Give up**, because the retry box takes only a new code and not another folder. OGK is stopped now. Run the wizard once more with "Pair this PC again", the **right** folder and the **same** code: it still works, which proves that it never left the PC.
+**Show that the certificate check is real** (optional, 2 minutes, good for the oral exam). Copy the connection folder, change one letter in the **middle** of the pin in the copy, get a new code, run the wizard again, choose "Pair this PC again" and give the copy. **Expect:** "The server's certificate does not match. Nothing was sent." The wizard asks for no new code, because a code cannot cure a wrong certificate, and ends with the text. OGK is stopped now, and the PC has its normal DNS back. Run the wizard once more with "Pair this PC again", the **right** folder and the **same** code: it still works, which proves that it never left the PC.
 
 ### 5.3 Check the installation
 
