@@ -5,7 +5,11 @@ Supervisor can start it, stop it, ask "are you really serving?" and hand it new 
 without a restart. While the guard is down the PC has no DNS at all (system DNS points
 at loopback): that is the intended fail-closed behaviour, never a silent fallback.
 
-Owner: SV-Client · Task: T-005
+On a shared PC (T-084) the rules follow the child at the console; with no child the guard
+only forwards. A query that started under the previous child is answered SERVFAIL, so the
+client asks again under the new rules.
+
+Owner: SV-Client · Task: T-005, T-084
 """
 
 from __future__ import annotations
@@ -17,7 +21,7 @@ import ipaddress
 from collections.abc import Callable, Sequence
 
 import structlog
-from dnslib import DNSRecord
+from dnslib import RCODE, DNSRecord
 from ogk_core.domain.domain_matcher import SuffixTrie
 from ogk_core.domain.policy import Policy
 
@@ -40,7 +44,8 @@ from ogk_agent.modules.dns_guard.pipeline import (
     ValidateFilter,
     Verdict,
 )
-from ogk_agent.service.bus_messages import BudgetsChanged, PolicyActivated
+from ogk_agent.modules.profile_scope import ProfileScope
+from ogk_agent.service.bus_messages import ActiveProfileChanged, BudgetsChanged, PolicyActivated
 from ogk_agent.service.event_bus import EventBus
 
 log = structlog.get_logger()
@@ -48,6 +53,7 @@ log = structlog.get_logger()
 # "IPv6 is not present on this PC" errnos. Anything else (above all EADDRINUSE) is a
 # real failure: another process on [::1]:53 would answer the child's IPv6 queries.
 _IPV6_ABSENT = (errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL)
+_FLUSH_RETRY_SEC = (1.0, 2.0, 4.0, 8.0, 30.0)  # the last one repeats until the flush works
 
 
 def _ignore_block(name: str, verdict: Verdict) -> None:
@@ -104,7 +110,21 @@ class _SwitchablePipeline(Pipeline):
     def __init__(self, common: list[DnsFilter], enforcement: list[DnsFilter], upstream: Next) -> None:
         super().__init__([*common, *enforcement], terminal=upstream)
         self.enforcing = True
+        self.profile_epoch = 0  # grows when another child (or none) reaches the console
         self._forwarder_filters = common
+
+    async def resolve(self, req: DNSRecord, *admission: object) -> tuple[DNSRecord, Ctx | None]:
+        """Discard a reply that was started under another child's rules.
+
+        The NT6 names are the same for everyone, so their replies are always delivered.
+        """
+        epoch = self.profile_epoch
+        reply, ctx = await super().resolve(req, *admission)
+        if epoch == self.profile_epoch or (ctx is not None and ctx.verdict.reason == "nt6"):
+            return reply, ctx
+        failed = req.reply()
+        failed.header.rcode = RCODE.SERVFAIL
+        return failed, None
 
     def _active_filters(self) -> list[DnsFilter]:
         return self.filters if self.enforcing else self._forwarder_filters
@@ -161,6 +181,8 @@ class DnsGuard(Module):
         extra_filters: Sequence[DnsFilter] = (),
         doh_hosts: Sequence[str] = (),
         listen: Sequence[tuple[str, int]] = (("127.0.0.1", 53), ("::1", 53)),
+        flush_resolver: Callable[[], None] | None = None,
+        flush_retry_delays: Sequence[float] = _FLUSH_RETRY_SEC,
     ) -> None:
         super().__init__(bus, ctx)
         _check_loopback(listen)
@@ -182,16 +204,50 @@ class DnsGuard(Module):
         self._current_policy: Policy | None = None
         self._applied_version = -1
         self._exhausted: frozenset[str] = frozenset()
+        self._scope = ProfileScope()
+        self._wanted = True  # what the NT1 gate asked for
+        self._passthrough = False  # no child at the console
+        self._flush_resolver = flush_resolver
+        self._flush_delays = tuple(flush_retry_delays)
+        self._flush_task: asyncio.Task[None] | None = None
+        self._flush_again = False
+        bus.subscribe(ActiveProfileChanged, self._on_profile)
         # The engine can publish the cached policy before the DNS listeners start.
         bus.subscribe(PolicyActivated, self._on_policy_activated)
         bus.subscribe(BudgetsChanged, self._on_budgets_changed)
 
+    @property
+    def attribution(self) -> tuple[str | None, str | None]:
+        """`(child_id, policy_id)` of the rules in force, for the block notice (T-084)."""
+        policy = self._current_policy
+        return (None, None) if policy is None else (policy.child_id, policy.policy_id)
+
+    async def _on_profile(self, event: ActiveProfileChanged) -> None:
+        """Drop everything of the previous child before the next policy arrives."""
+        if not self._scope.switch(event):
+            return
+        self._pipeline.profile_epoch += 1
+        self._current_policy, self._applied_version = None, -1
+        self._exhausted = frozenset()
+        self._passthrough = event.child_id is None
+        self.apply_rules(SuffixTrie())  # also clears the answer cache
+        self._update_enforcing()
+        self._request_flush()
+
     async def _on_policy_activated(self, event: PolicyActivated) -> None:
+        if not self._scope.accepts(event.policy.child_id):
+            return
+        self._scope.learn(event.policy.child_id)
         # A slow subscriber can delay an older activation until after a newer one.
         if event.policy.version >= self._applied_version:
+            first = self._current_policy is None and self._scope.epoch > 0
             self._apply_policy(event.policy)
+            if first:
+                self._request_flush()  # Windows may have cached an unfiltered answer in between
 
     async def _on_budgets_changed(self, event: BudgetsChanged) -> None:
+        if not self._scope.accepts(event.child_id):
+            return
         # Remember this even if the policy has not arrived yet.
         self._exhausted = event.exhausted
         if self._current_policy is not None:
@@ -206,6 +262,33 @@ class DnsGuard(Module):
         else:
             self._current_policy = policy
             self._applied_version = policy.version
+
+    def _request_flush(self) -> None:
+        """Ask for a resolver-cache flush without waiting; requests made meanwhile are merged."""
+        if self._flush_resolver is None:
+            return
+        self._flush_again = True
+        if self._flush_task is None or self._flush_task.done():
+            self._flush_task = asyncio.create_task(self._flush_until_done(), name="ogk-dns-flush")
+
+    async def _flush_until_done(self) -> None:
+        assert self._flush_resolver is not None
+        failures = 0
+        while self._flush_again:
+            self._flush_again = False
+            try:
+                await asyncio.to_thread(self._flush_resolver)
+            except Exception:
+                log.warning("dns_resolver_flush_failed")
+                await asyncio.sleep(self._flush_delays[min(failures, len(self._flush_delays) - 1)])
+                failures += 1
+                self._flush_again = True
+
+    async def _cancel_flush(self) -> None:
+        task, self._flush_task = self._flush_task, None
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def start(self) -> None:
         """Open every listener; if any required one fails, close what was opened and raise."""
@@ -241,6 +324,7 @@ class DnsGuard(Module):
         the others. The list is emptied only after they are closed, so a start() that
         waited for this stop() never finds a half-closed guard.
         """
+        await self._cancel_flush()
         async with self._lock:
             servers = list(self._servers)
             self._ipv6_unavailable = False
@@ -337,7 +421,12 @@ class DnsGuard(Module):
 
     def set_enforcing(self, enforcing: bool) -> None:
         """Keep DNS available while the tray is absent, and reuse the latest rules when it returns."""
+        self._wanted = enforcing
+        self._update_enforcing()
+
+    def _update_enforcing(self) -> None:
         # `extra_filters` is empty in production; if one is ever added it must also check `enforcing`.
+        enforcing = self._wanted and not self._passthrough
         if self._pipeline.enforcing == enforcing:
             return
         self._pipeline.enforcing = enforcing

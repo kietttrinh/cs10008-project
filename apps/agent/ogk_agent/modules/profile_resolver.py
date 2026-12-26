@@ -31,6 +31,7 @@ LOOKUP_TIMEOUT_SEC = 5.0
 MAX_LOOKUPS_IN_FLIGHT = 3  # a hung Windows call keeps its thread, so only this many may exist
 _UNRESOLVED = "profile_unresolved"
 _MAP_UNAVAILABLE = "profile_map_unavailable"
+_NOT_CONFIRMED = -1  # no real Windows session has a negative id
 
 
 class ProfileLookup(Protocol):
@@ -56,6 +57,7 @@ class _Answer:
     resolved: bool
     code: str = "ok"  # health code
     error_type: str | None = None  # class name only; exception text may hold a SID
+    session: int | None = None  # console session the account was read for
 
 
 class ProfileResolver(Module):
@@ -98,6 +100,7 @@ class ProfileResolver(Module):
         self._publishing = asyncio.Lock()
         self._published: ActiveProfileChanged | None = None  # None: nothing said yet
         self._code = _UNRESOLVED
+        self._confirmed: int | None = _NOT_CONFIRMED  # console session of the published answer
         # The bus has no unsubscribe, so subscribe once and ignore events while stopped.
         bus.subscribe(SessionChanged, self._on_session)
         bus.subscribe(PowerEvent, self._on_power)
@@ -110,6 +113,14 @@ class ProfileResolver(Module):
     @property
     def resolved(self) -> bool:
         return self._published is not None and self._published.resolved
+
+    def confirms(self, session: int | None) -> bool:
+        """Whether the published answer was read for this console session.
+
+        After a fast user switch the old answer stays published until the new lookup ends;
+        this is how the gate and the meter know not to use it for the new session.
+        """
+        return self._confirmed == session
 
     async def start(self) -> None:
         if not self._running:
@@ -125,6 +136,7 @@ class ProfileResolver(Module):
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         self._published, self._code, self._logged = None, _UNRESOLVED, None
+        self._confirmed = _NOT_CONFIRMED
         self._recount = self._concurrent = False
 
     async def health(self) -> HealthReport:
@@ -200,6 +212,7 @@ class ProfileResolver(Module):
         """Ask Windows and the map, and drop the SID before returning."""
         code = _UNRESOLVED
         try:
+            session = self._sessions.active_console_session()
             sid = self._sessions.active_console_sid()
             if not isinstance(sid, str) or not sid:
                 return _Answer(None, False, code)
@@ -207,7 +220,7 @@ class ProfileResolver(Module):
             child_id = self._profiles.child_of(sid)
         except Exception as error:
             return _Answer(None, False, code, error_type=type(error).__name__)
-        return _Answer(child_id, True)
+        return _Answer(child_id, True, session=session)
 
     def _count_soon(self) -> None:
         """One counting thread at most: a stalled one is left alone and counts again later."""
@@ -246,7 +259,11 @@ class ProfileResolver(Module):
             self._log_failure(answer)
             self._code = answer.code
             event = ActiveProfileChanged(answer.child_id, answer.resolved)
-            if event == self._published:
+            # Set before publishing: a consumer handling the event may ask `confirms` at once.
+            confirmed = answer.session if answer.resolved else _NOT_CONFIRMED
+            # The same child in a new session is news: DNS waits for it before it filters again.
+            moved, self._confirmed = confirmed != self._confirmed, confirmed
+            if event == self._published and not moved:
                 return
             self._published = event
             self._log_change(answer)

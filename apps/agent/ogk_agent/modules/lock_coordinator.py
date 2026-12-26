@@ -14,7 +14,10 @@ Two rules keep the screen consistent with the state machine. Decisions are made 
 state lock and only queued there; one delivery path then talks to the presenter in that
 order, outside the lock. Every call to the outside world has a time limit.
 
-Owner: SV-Client · Task: T-079
+A lock belongs to one child: when another reaches the console (T-084) the overlay is
+cleared, and the meter asks again for whatever holds for the new child.
+
+Owner: SV-Client · Task: T-079, T-084
 """
 
 from __future__ import annotations
@@ -27,9 +30,11 @@ from enum import StrEnum
 import structlog
 
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
+from ogk_agent.modules.profile_scope import ProfileScope
 from ogk_agent.platform.ports import LockPresenter, LockScreenRequest
 from ogk_agent.platform.session_signals import SessionInfo
 from ogk_agent.service.bus_messages import (
+    ActiveProfileChanged,
     LockRequested,
     LockShown,
     SessionChanged,
@@ -178,6 +183,7 @@ class LockCoordinator(Module):
         self._subscribe()
 
     def _init_state(self) -> None:
+        self._scope = ProfileScope()
         self._lock = asyncio.Lock()
         self._running = False
         self._state = LockState.UNLOCKED
@@ -209,6 +215,7 @@ class LockCoordinator(Module):
         self.bus.subscribe(TrayConnected, self._on_tray_connected)
         self.bus.subscribe(TrayLost, self._on_tray_lost)
         self.bus.subscribe(SessionChanged, self._on_session_changed)
+        self.bus.subscribe(ActiveProfileChanged, self._on_profile_changed)
 
     async def start(self) -> None:
         """Start accepting lock requests and start the 0.5 s background tick loop."""
@@ -373,6 +380,17 @@ class LockCoordinator(Module):
             self._session_id = None
             self._tray_connected = False
             self._reset_to_unlocked()
+
+    async def _on_profile_changed(self, event: ActiveProfileChanged) -> None:
+        async with self._lock:
+            # A lock shown before the first answer belongs to the child that answer names.
+            first_child = not self._scope.told and event.child_id is not None
+            if not self._scope.switch(event) or first_child:
+                return
+            self._grant_filter = None
+            if self._current_request is not None:
+                self._clear_and_unlock()
+        await self._queue.drain()
 
     async def tick(self) -> None:
         """Retry pending clears and check the age of the lock and its acknowledgement."""

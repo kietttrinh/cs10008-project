@@ -279,11 +279,11 @@ async def test_f4_2_signed_purge_empties_the_wired_outbox(production: Path, monk
 
 
 async def test_nt2_purge_clears_ledger_keeps_counters(production: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    store = StateStore(production / "state.json")
     clock = FakeClock(datetime.now(UTC))
     monkeypatch.setattr(agent_module, "SystemClock", lambda: clock)
     budgets: list[dict[str, str | int]] = [{"category": "games", "minutes": 45}]
     async with provisioned(production, monkeypatch, loopback=False) as rig, enforcing(rig, budgets=budgets):
+        store = StateStore(production / "state" / f"{rig.child_id}.json")
         channel = next(module for module in rig.agent.modules if isinstance(module, CommandChannel))
         meter = next(module for module in rig.agent.modules if isinstance(module, ScreenTimeMeter))
         await rig.agent.bus.publish(ForegroundChanged("game.exe", "games"))
@@ -673,7 +673,7 @@ async def test_nt3_granted_minutes_are_on_disk_before_the_answer(request_rig: Re
     rig, _store, entry, _answers = request_rig
     async with enforcing(rig):
         assert await deliver(rig, signed_request_command(rig, entry.eid, minutes=12)) == ("done", "")
-        saved = StateStore(production / "state.json").load().state
+        saved = StateStore(production / "state" / f"{rig.child_id}.json").load().state
         assert saved is not None
         assert saved.extra_minutes_today == 12
 

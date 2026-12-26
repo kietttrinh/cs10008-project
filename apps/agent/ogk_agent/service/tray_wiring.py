@@ -43,11 +43,9 @@ def build_tray_modules(
     today: TodayProvider,
     lock_mode: Literal["windows", "overlay"],
     server: PipeServer,
+    child_at_console: Callable[[], str | None] | None = None,
 ) -> list[Module]:
-    """Build the tray supervisor before the bridge, then start it after the pipe opens.
-
-    Owner: SV-Client · Task: T-101
-    """
+    """Build the supervisor before the bridge; start it after the pipe opens. Owner: SV-Client · Task: T-101"""
     supervisor = TraySupervisor(bus, ctx, launcher=_tray_launcher(), sessions=sessions)
     presenter = PipeLockPresenter()
     coordinator = (
@@ -68,6 +66,7 @@ def build_tray_modules(
         timings=BridgeTimings(hello_sec=10),
         admit_hello=supervisor.admit_hello,
         commit_hello=supervisor.commit_hello,
+        child_at_console=child_at_console,
     )
     if coordinator is None:
         return [bridge, supervisor]

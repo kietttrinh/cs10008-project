@@ -16,7 +16,7 @@ Owner: SV-Client · Task: T-010
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -49,6 +49,8 @@ class PolicyRejected:
 
     code: Literal["bad_signature", "unknown_kid", "rollback", "wrong_child", "malformed", "expired_cache"]
     version: int | None  # the version that was refused, when it could be read
+    # The bound child it was for; None when unknown. Not compared: it only scopes consumers.
+    child_id: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,6 +148,7 @@ class ChildRequested:
     minutes: int
     reason: RequestReason | None = None
     session_id: int | None = None
+    child_id: str | None = field(default=None, compare=False)  # the child at the console (T-084)
 
 
 @dataclass(frozen=True, slots=True)
@@ -257,6 +260,7 @@ class BudgetExhausted:
     """A category budget reached zero, so apps and domains of that category are blocked."""
 
     category: str
+    child_id: str | None = field(default=None, compare=False)  # whose budget (T-084)
 
 
 @dataclass(frozen=True, slots=True)
@@ -264,6 +268,7 @@ class BudgetsChanged:
     """The set of exhausted categories changed (DnsGuard rebuilds its rule trie from it)."""
 
     exhausted: frozenset[str]
+    child_id: str | None = field(default=None, compare=False)  # whose budgets (T-084)
 
 
 # ---------------------------------------------------------------- blocks and logging
@@ -275,6 +280,9 @@ class AppBlocked:
     category: str
     reason_code: str
     set_by: str
+    # Whose rules blocked it, so a queued event is not recorded under the next child (T-084).
+    child_id: str | None = field(default=None, compare=False)
+    policy_id: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,6 +291,8 @@ class DomainBlocked:
     category: str
     reason_code: str
     set_by: str
+    child_id: str | None = field(default=None, compare=False)  # as in AppBlocked
+    policy_id: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True, slots=True)

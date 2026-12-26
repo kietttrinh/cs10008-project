@@ -1,0 +1,37 @@
+"""Edit the saved counters of a child who is not at the PC right now.
+
+Pure functions on `AgentState`: the meter decides WHEN, these say WHAT changes.
+
+Owner: SV-Client · Task: T-084
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import date, datetime
+
+from ogk_agent.store.state_store import MAX_EXTRA_MINUTES, AgentState
+
+
+def new_day_state(day: date, now: datetime) -> AgentState:
+    """Nothing used, granted or locked yet on `day`."""
+    return AgentState(
+        version=1,
+        last_trusted_time=now,
+        day=day,
+        used_today_sec=0,
+        budgets_used={},
+        mono_since_reset_sec=0.0,
+    )
+
+
+def with_extra_minutes(state: AgentState, minutes: int) -> tuple[AgentState, int]:
+    """Add up to `minutes` within the daily cap and lift a parent lock, like a grant to the active child.
+
+    At the cap nothing changes at all: a refused grant must not lift a lock.
+    """
+    granted = min(minutes, MAX_EXTRA_MINUTES - state.extra_minutes_today)
+    if granted <= 0:
+        return state, 0
+    updated = replace(state, extra_minutes_today=state.extra_minutes_today + granted, parent_lock_by=None)
+    return updated, granted

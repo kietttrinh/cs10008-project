@@ -309,15 +309,18 @@ def production_cached_policy(tmp_path: Path, production_builder: FakeClock) -> N
 
 
 async def test_f4_4_production_records_cached_rules(tmp_path: Path, production_cached_policy: None) -> None:
+    from apps.agent.devkit.sign_policy import DEV_CHILD_ID
+
     agent = agent_module.build_production_agent()
     assert [module.name for module in agent.modules] == [
         "child_requests",
         "screen_time",
         "rule_changes",
         "policy_engine",
+        "profile_resolver",
     ]
     async with running_agent(agent):
-        header, item = (tmp_path / "rule_changes.jsonl").read_text(encoding="utf-8").splitlines()
+        header, item = (tmp_path / "rule_changes" / f"{DEV_CHILD_ID}.jsonl").read_text(encoding="utf-8").splitlines()
         assert json.loads(header)["processed_version"] == 7
         assert json.loads(item)["action_code"] == "policy.first_applied"
 
