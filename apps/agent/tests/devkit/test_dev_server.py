@@ -148,7 +148,78 @@ def test_f4_2_event_batch_deduplicates_by_eid() -> None:
 
     count_resp = client.get("/dev/events/count", headers=_admin_headers(state.admin_token))
     assert count_resp.status_code == 200
-    assert count_resp.json() == {"count": 3}
+    assert count_resp.json() == {"count": 3, "by_type": {"app_start": 3}}  # T-103: A17 and A18 tell the types apart
+
+
+def _upload(client: TestClient, token: str, events: list[dict[str, Any]]) -> None:
+    resp = client.post("/api/v1/events:batch", json={"events": events}, headers=_agent_headers(token))
+    assert resp.status_code == 200
+
+
+def _typed_event(device_id: uuid.UUID, child_id: uuid.UUID, kind: str, subject: str, eid: uuid.UUID) -> dict[str, Any]:
+    return {**_sample_event(device_id, child_id, eid), "type": kind, "subject": subject}
+
+
+def test_t103_events_count_of_an_empty_server_is_zero() -> None:
+    state, client, *_ = _make_server()
+    resp = client.get("/dev/events/count", headers=_admin_headers(state.admin_token))
+    assert resp.json() == {"count": 0, "by_type": {}}
+
+
+def test_t103_events_count_splits_by_type_and_ignores_a_resent_eid() -> None:
+    state, client, device_id, child_id, access_token, _ = _make_server()
+    resent = uuid.uuid4()
+    _upload(
+        client,
+        access_token,
+        [
+            _typed_event(device_id, child_id, "app_stop", "notepad.exe", resent),
+            _typed_event(device_id, child_id, "domain_query", "news.example", uuid.uuid4()),
+            _typed_event(device_id, child_id, "domain_query", "x.test", uuid.uuid4()),
+        ],
+    )
+    _upload(client, access_token, [_typed_event(device_id, child_id, "app_stop", "notepad.exe", resent)])
+    resp = client.get("/dev/events/count", headers=_admin_headers(state.admin_token))
+    assert resp.json() == {"count": 3, "by_type": {"app_stop": 1, "domain_query": 2}}
+
+
+@pytest.mark.parametrize(
+    ("suffix", "expected"),
+    [
+        ("example", {"count": 2, "by_type": {"domain_query": 2}}),
+        ("NOTEPAD.EXE", {"count": 1, "by_type": {"app_stop": 1}}),
+        ("nothing.invalid", {"count": 0, "by_type": {}}),
+        ("news.example", {"count": 1, "by_type": {"domain_query": 1}}),  # `dailynews.example` must not match
+    ],
+)
+def test_t103_events_count_can_be_scoped_to_a_subject_suffix(suffix: str, expected: dict[str, Any]) -> None:
+    state, client, device_id, child_id, access_token, _ = _make_server()
+    _upload(
+        client,
+        access_token,
+        [
+            _typed_event(device_id, child_id, "app_stop", "notepad.exe", uuid.uuid4()),
+            _typed_event(device_id, child_id, "domain_query", "news.example", uuid.uuid4()),
+            _typed_event(device_id, child_id, "domain_query", "x.test", uuid.uuid4()),
+            _typed_event(device_id, child_id, "domain_query", "dailynews.example", uuid.uuid4()),
+        ],
+    )
+    resp = client.get("/dev/events/count", params={"subject_suffix": suffix}, headers=_admin_headers(state.admin_token))
+    assert resp.json() == expected
+
+
+def test_t103_events_count_refuses_an_empty_suffix() -> None:
+    state, client, *_ = _make_server()
+    resp = client.get("/dev/events/count", params={"subject_suffix": ""}, headers=_admin_headers(state.admin_token))
+    assert resp.status_code == 422
+
+
+def test_t103_events_count_refuses_a_suffix_longer_than_a_hostname() -> None:
+    state, client, *_ = _make_server()
+    resp = client.get(
+        "/dev/events/count", params={"subject_suffix": "a" * 254}, headers=_admin_headers(state.admin_token)
+    )
+    assert resp.status_code == 422
 
 
 def test_f4_6_refresh_rotation_and_reuse_revokes_device() -> None:

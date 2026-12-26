@@ -58,6 +58,7 @@ def test_t060_service_data_files_land_where_the_code_looks() -> None:
     sources = [entry.rsplit(";", 1)[0].replace("\\", "/") for entry in data]
     assert any(source.endswith("data/doh_endpoints.csv") for source in sources)
     assert any(source.endswith("data/nt6_allowlist.json") for source in sources)
+    assert any(source.endswith("data/public_suffix_snapshot.dat") for source in sources)  # T-103 domain_query
     assert any(source.endswith("ogk_core/locales") for source in sources)
 
 

@@ -5,25 +5,34 @@ Run on the server host as the service user, with the server's ``OGK_*`` environm
     sudo -u ogk uv run python tools/ogk_admin.py list-devices
     sudo -u ogk uv run python tools/ogk_admin.py revoke-device <device-id>
     sudo -u ogk uv run python tools/ogk_admin.py unlock-parent      # then type the email
-    sudo -u ogk uv run python tools/ogk_admin.py verify-audit [--anchor SEQ:HASH]
+    sudo -u ogk uv run python tools/ogk_admin.py verify-audit [--anchor SEQ:HASH:DATE]
+    sudo -u ogk uv run python tools/ogk_admin.py delete-account [--yes]   # then type the email
 
-``unlock-parent`` reads the parent's email from standard input, never from the command line: an
-argument would land in the sudo log, ``ps`` and the shell history (privacy review of T-050).
+``unlock-parent`` and ``delete-account`` read the parent's email from standard input, never from the
+command line: an argument would land in the sudo log, ``ps`` and the shell history (privacy review of
+T-050, spec T-046 D6).
+
+``delete-account`` without ``--yes`` only counts (children, devices, devices still active). With
+``--yes`` it runs phase 1 (spec T-046, T-085 §3.10 item 2): the account can no longer log in, and every
+PC of the family gets a signed ``deprovision`` at its next heartbeat. The server's retention job deletes
+the account (phase 2) once every device is revoked; run the command again to see which device ids still
+wait. An unknown email and an account already deleted down to its last device print the same line.
 
 ``verify-audit`` walks the whole audit hash chain and prints only counts, sequence numbers and the
 last hash (never an action, target, value, IP or id): exit 0 intact, 1 broken or with an append-only
-trigger missing (it names the trigger). Note the printed
-``seq:hash`` somewhere **outside** this server (cron + a host or store the organization owns) and
-pass it as ``--anchor`` later: it also catches a rewritten or cut-off tail, which the chain alone
-cannot (spec T-047 D8). A malformed anchor is a usage error (exit 2).
+trigger missing (it names the trigger). Note the printed ``anchor to note: seq:hash:date`` somewhere
+**outside** this server (cron + a host or store the organization owns) and pass it as ``--anchor``
+later: it also catches a rewritten or cut-off tail, which the chain alone cannot (spec T-047 D8). The
+date (the server's UTC day) lets an anchor older than a year be reported as "pruned by retention"
+instead of a mismatch; a ``seq:hash`` without it never is (T-046). A malformed anchor is a usage error
+(exit 2).
 
 Every change is audited as actor ``system`` with ``via = "cli"`` and ``operator = $SUDO_USER``.
 Nothing printed or logged contains an email, an email or password hash, a token or a code; the only
 hashes printed are audit-chain row hashes from ``verify-audit``, which are integrity data, not secrets
-(review #138). Later tasks add
-``delete-account`` (T-046), ``reset-limit`` (T-085), ``disable-totp`` (T-099).
+(review #138). Later tasks add ``reset-limit`` (T-085), ``disable-totp`` (T-099).
 
-Owner: SV-Server · Task: T-047, T-050
+Owner: SV-Server · Task: T-046, T-047, T-050
 """
 
 from __future__ import annotations
@@ -34,24 +43,42 @@ import os
 import re
 import sys
 import uuid
+from datetime import date
 from typing import TextIO
 
-from ogk_server.application.operator import AuditVerification, ListDevices, RevokeDevice, UnlockParent, VerifyAudit
+from ogk_server.application.command_envelope import CommandSigner
+from ogk_server.application.operator import (
+    AuditAnchor,
+    AuditVerification,
+    DeletionStatus,
+    ListDevices,
+    RequestAccountDeletion,
+    RevokeDevice,
+    UnlockParent,
+    VerifyAudit,
+)
 from ogk_server.auth.email_lookup import EmailHasher
 from ogk_server.infra.clock import SystemClock
 from ogk_server.infra.db import Database
+from ogk_server.infra.field_cipher import AesGcmFieldCipher
+from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.uow import SqlUnitOfWork
-from ogk_server.settings import LOOKUP_KEY_LEN, Settings, load_raw_key
+from ogk_server.settings import LOOKUP_KEY_LEN, Settings, load_raw_key, load_server_keys
 
-_ANCHOR = re.compile(r"(\d{1,18}):([0-9a-fA-F]{64})")
+_ANCHOR = re.compile(r"(\d{1,18}):([0-9a-fA-F]{64})(?::(\d{4}-\d{2}-\d{2}))?")
+_ANCHOR_HELP = "expected SEQ:HASH[:DATE] (a sequence number, ':', 64 hex digits, optionally ':' and YYYY-MM-DD)"
 
 
-def _anchor(text: str) -> tuple[int, bytes]:
-    """``SEQ:HASH`` as printed by ``verify-audit``: a positive sequence number and 64 hex digits."""
+def _anchor(text: str) -> AuditAnchor:
+    """``SEQ:HASH:DATE`` as printed by ``verify-audit`` (``SEQ:HASH`` from older runs is accepted)."""
     found = _ANCHOR.fullmatch(text)
     if found is None or int(found[1]) < 1:
-        raise argparse.ArgumentTypeError("expected SEQ:HASH (a sequence number, ':', 64 hex digits)")
-    return int(found[1]), bytes.fromhex(found[2])
+        raise argparse.ArgumentTypeError(_ANCHOR_HELP)
+    try:
+        noted_on = date.fromisoformat(found[3]) if found[3] else None
+    except ValueError:
+        raise argparse.ArgumentTypeError(_ANCHOR_HELP) from None
+    return AuditAnchor(int(found[1]), bytes.fromhex(found[2]), noted_on)
 
 
 def _parse(argv: list[str] | None) -> argparse.Namespace:
@@ -61,9 +88,25 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
     revoke = commands.add_parser("revoke-device", help="revoke one device (it must pair again)")
     revoke.add_argument("device_id", type=uuid.UUID)
     commands.add_parser("unlock-parent", help="clear the failed-login lock of one account (email on stdin)")
+    delete = commands.add_parser("delete-account", help="delete one account in two phases (email on stdin)")
+    delete.add_argument("--yes", action="store_true", help="act; without it only count")
     verify = commands.add_parser("verify-audit", help="check the audit hash chain (prints counts and hashes only)")
-    verify.add_argument("--anchor", type=_anchor, metavar="SEQ:HASH", help="a seq:hash noted from an earlier run")
+    verify.add_argument("--anchor", type=_anchor, metavar="SEQ:HASH:DATE", help="the anchor noted from an earlier run")
     return parser.parse_args(argv)
+
+
+NO_ACCOUNT = "no account to delete"
+
+
+def _deletion_lines(status: DeletionStatus, confirmed: bool) -> list[str]:
+    """Counts and device ids only (T-085 §3.10 item 2): no host name, child, email or name."""
+    if status.nothing_to_do:
+        return [NO_ACCOUNT]
+    lines = [f"account: {status.children} children, {status.devices} devices, {len(status.waiting)} still active"]
+    if not confirmed and not status.requested:
+        return [*lines, "nothing changed: run again with --yes to delete this account"]
+    lines.append(f"deletion requested: waiting for {len(status.waiting)} devices to clean up")
+    return [*lines, *(f"waiting  {device_id}" for device_id in status.waiting)]
 
 
 def _verification_lines(result: AuditVerification) -> list[str]:
@@ -73,11 +116,14 @@ def _verification_lines(result: AuditVerification) -> list[str]:
     elif report.rows == 0:
         lines = ["audit chain OK: 0 rows"]
     else:
+        last_hash = report.last_hash.hex() if report.last_hash else ""
         lines = [
-            f"audit chain OK: {report.rows} rows, seq {report.first_seq}-{report.last_seq}, "
-            f"last hash {report.last_hash.hex() if report.last_hash else ''}"
+            f"audit chain OK: {report.rows} rows, seq {report.first_seq}-{report.last_seq}, last hash {last_hash}",
+            f"anchor to note: {report.last_seq}:{last_hash}:{result.today.isoformat() if result.today else ''}",
         ]
-    if result.anchor_ok is not None:
+    if result.anchor_pruned:
+        lines.append(f"anchor pruned by retention at seq {result.anchor_seq}")
+    elif result.anchor_ok is not None:
         lines.append(
             f"anchor OK at seq {result.anchor_seq}"
             if result.anchor_ok
@@ -98,7 +144,7 @@ async def _run(args: argparse.Namespace, settings: Settings, email: str = "") ->
             devices = await ListDevices(SqlUnitOfWork(db.read_sessions, clock, read_only=True))()
             return [f"{d.id}  {d.status}  {d.last_seen.isoformat() if d.last_seen else '-'}" for d in devices], 0
         if args.command == "verify-audit":
-            result = await VerifyAudit(SqlUnitOfWork(db.read_sessions, clock, read_only=True))(args.anchor)
+            result = await VerifyAudit(SqlUnitOfWork(db.read_sessions, clock, read_only=True), clock)(args.anchor)
             return _verification_lines(result), 0 if result.ok else 1
         uow = SqlUnitOfWork(db.sessions, clock)
         if args.command == "revoke-device":
@@ -109,10 +155,20 @@ async def _run(args: argparse.Namespace, settings: Settings, email: str = "") ->
                 else f"no active device {args.device_id}"
             ], 0
         emails = EmailHasher(load_raw_key(settings.lookup_key_file, LOOKUP_KEY_LEN))
+        if args.command == "delete-account":
+            signer = _command_signer(settings)
+            status = await RequestAccountDeletion(uow, signer, emails, clock, sudo_user)(email, args.yes)
+            return _deletion_lines(status, args.yes), 0
         await UnlockParent(uow, emails, sudo_user)(email)
         return ["done: if this account was locked, it is unlocked"], 0  # same line for an unknown email
     finally:
         await db.dispose()
+
+
+def _command_signer(settings: Settings) -> CommandSigner:
+    """The server's policy key signs the ``deprovision`` commands, as in the server (02 §9)."""
+    keys = load_server_keys(settings)
+    return CommandSigner(Ed25519PolicySigner(keys.policy), AesGcmFieldCipher(keys.data))
 
 
 def _read_email(stdin: TextIO) -> str:
@@ -124,7 +180,7 @@ def _read_email(stdin: TextIO) -> str:
 def main(argv: list[str] | None = None, stdin: TextIO | None = None) -> int:
     args = _parse(argv)
     email = ""
-    if args.command == "unlock-parent":
+    if args.command in ("unlock-parent", "delete-account"):
         email = _read_email(stdin or sys.stdin)
         if not email:
             print("ogk_admin: no email on standard input", file=sys.stderr)
