@@ -1,6 +1,6 @@
 /* OGK Parent Login controller (vanilla ES6, self-hosted, zero CDN).
  * Submits JSON {"email", "password"} to POST /api/v1/auth/login with X-CSRF-Token.
- * Owner: SV-UI · Task: T-025
+ * Owner: SV-UI · Task: T-025, T-085 (503 server_busy, review #145)
  */
 (() => {
   "use strict";
@@ -29,6 +29,9 @@
     }
     if (code === "csrf_failed" || status === 403) {
       return ds.errCsrfFailed || "";
+    }
+    if (code === "server_busy" || status === 503) {
+      return ds.errServerBusy || "";
     }
     return ds.errInvalidCredentials || "";
   }
