@@ -142,3 +142,24 @@ def test_t060_a_validated_bundle_never_prints_the_refresh_token(
 
     assert "secret-token-123" not in repr(validated)
     assert "secret-token-123" not in str(validated)
+
+
+def test_t109_setup_texts_emits_pairing_wizard_ui_messages(tmp_path: Path) -> None:
+    """T-109: `setup texts` emits the pairing wizard `Ui*` strings from both catalogs."""
+    _consent_path, messages_path = render_setup_texts(tmp_path / "out")
+    messages_text = messages_path.read_text(encoding="utf-8-sig")
+    expected_ui = (
+        "UiModeTitle",
+        "UiModeDescription",
+        "UiModeUpdate",
+        "UiPairAgain",
+        "UiAddChild",
+        "UiCodeTitle",
+        "UiCodeDescription",
+        "UiCodeLabel",
+        "UiCodeMalformed",
+        "UiPairRetry",
+        "UiPairGiveUp",
+    )
+    for name in expected_ui:
+        assert f"\n{name}=" in messages_text, f"missing {name} in messages.iss"

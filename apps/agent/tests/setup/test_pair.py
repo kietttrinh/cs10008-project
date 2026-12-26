@@ -480,7 +480,10 @@ def test_f4_1_mapped_account_is_refused_before_the_code_is_used(tmp_path: Path, 
     pc = _Pairing(tmp_path, connection_dir)
     original_config = _pair_running(pc, _response())
     previous_request = pc.request
-    ProfileStore(pc.data / "profiles.json").bind(_SID, uuid4())
+    profiles = ProfileStore(pc.data / "profiles.json")
+    for child in profiles.children():
+        profiles.unbind(child)
+    profiles.bind(_SID, uuid4())
     assert pc.run(_response()).result_code == "account_mapped"
     assert pc.request is previous_request
     assert not pc.code_file.exists()
