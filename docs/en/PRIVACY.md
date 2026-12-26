@@ -1,4 +1,4 @@
-<!-- source: PRIVACY.md sha256: 1ce7f010884c704af16968fbd317d70473feff199e9061439ada3ecd5c8faf94 — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: 219e51b8b2d2e30f8e5ecab07048c85759f49a028cbabc5a8b4efc06dcc406ce — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
@@ -130,6 +130,8 @@ The `command.issued` row is written when a parent taps Lock / Unlock / Add time 
 *(T-048)* The `request.approved` and `request.rejected` rows are written when a parent answers a child's request: the parent's account id and IP, the request kind, the request's `eid`, the device id, the command id, the minutes granted (for extra time) and, for an approved report, the new policy version; **not the domain or application** (the rule rows written at the same time hold the rule itself, as above). A request that expires writes no row, because nobody decided. Like every audit row they are kept 1 year (NT5); the child can see them but not the IP.
 
 *(T-094)* The `device.profile_unbound` row is written when a parent removes a child from a PC: its target is the child, it holds the parent's account id and IP, the device id and a yes/no flag `device_idle` (the PC has no child left); no usage data and no name. Like every audit row it is kept 1 year even after the child is deleted (NT5). The child is meant to see this row but not the IP; no tray screen shows it yet (T-108). The parent reads it through the audit API (T-047).
+
+*(T-110)* The `device.profile_bound` row is written when a PC adds a child with a parent's code: its target is the child, and it holds the parent's account id, the PC's IP and the device id; no usage data, no name.
 
 *(T-084, T-094)* The system revokes an idle PC, that is a PC with no child profile left, and writes one of two rows: `device.deprovisioned` when every signed `deprovision` command of that PC has the result `done`, or `device.idle_expired` when the PC has sent no heartbeat for 30 days (it also holds `idle_since_days: 30`). No heartbeat revokes a device. Each row holds only the device id and the time (no IP, no usage data), one row per device. Like every audit row it is kept 1 year, even after the device is removed; the parent can see it.
 
