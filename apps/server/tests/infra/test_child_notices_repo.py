@@ -69,7 +69,7 @@ async def _second_pc(db: Database, family: Family) -> uuid.UUID:
         pc = Device(parent_id=family.parent_id, fingerprint_hash=uuid.uuid4().hex * 2, agent_pubkey=b"k" * 32)
         session.add(pc)
         await session.flush()
-        session.add(DeviceProfile(device_id=pc.id, child_id=family.child_id, created_at=START))
+        session.add(DeviceProfile(device_id=pc.id, child_id=family.child_id, pc_number=2, created_at=START))
         return pc.id
 
 

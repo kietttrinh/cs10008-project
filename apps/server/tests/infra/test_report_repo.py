@@ -110,14 +110,14 @@ async def test_f3_2_devices_active_only_with_health_snapshot(db: Database, seed:
         )
     async with db.read_sessions() as session:
         rows = await SqlReportRepo(session).devices(family.child_id, Actor.parent(family.parent_id))
-    assert rows == [DeviceRow(family.device_id, None, seen, 7, ("dns_tamper", "clock_tamper"))]
+    assert rows == [DeviceRow(family.device_id, None, seen, 7, ("dns_tamper", "clock_tamper"), 1)]
 
 
 async def test_f3_2_device_never_seen_has_no_snapshot(db: Database, seed: Seed) -> None:
     family = await seed()
     async with db.read_sessions() as session:
         rows = await SqlReportRepo(session).devices(family.child_id, Actor.parent(family.parent_id))
-    assert rows == [DeviceRow(family.device_id, None, None, None, ())]
+    assert rows == [DeviceRow(family.device_id, None, None, None, (), 1)]
 
 
 async def test_f3_2_profile_is_the_display_name(db: Database, seed: Seed, field_cipher: AesGcmFieldCipher) -> None:

@@ -7,13 +7,14 @@ built by ``PolicyBuilder.first`` → audit ``child.created``. The age preset is 
 birth year and the **server's** year, never sent by the client. The audit row holds no name and
 no year (NT2): ``{age_preset, policy_version}`` only.
 
-Owner: SV-Server · Task: T-050, T-032, T-051
+Owner: SV-Server · Task: T-050, T-032, T-051, T-095
 """
 
 from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
+from datetime import date
 
 from ogk_core.domain.clock import Clock
 
@@ -55,6 +56,11 @@ def age_preset(age: int) -> str:
     return "custom"
 
 
+def accepted_birth_years(today: date) -> range:
+    """The birth years ``CreateChild`` accepts in the server's year, newest first."""
+    return range(today.year - MIN_AGE, today.year - MAX_AGE - 1, -1)
+
+
 class CreateChild:
     def __init__(
         self, uow: UnitOfWork, builder: PolicyBuilder, cipher: FieldCipher, clock: Clock, presets: PresetCatalog
@@ -69,10 +75,10 @@ class CreateChild:
         """Raises ``NotFound`` (not a parent), ``BirthYearOutOfRange``, ``ChildLimitReached``."""
         if actor.role != "parent":
             raise NotFound
-        age = self._clock.wall().year - birth_year
-        if not MIN_AGE <= age <= MAX_AGE:
+        now = self._clock.wall()
+        if birth_year not in accepted_birth_years(now.date()):
             raise BirthYearOutOfRange
-        preset = age_preset(age)
+        preset = age_preset(now.year - birth_year)
         async with self._uow as u:
             if await u.children.count_of(actor) >= MAX_CHILDREN:
                 raise ChildLimitReached
