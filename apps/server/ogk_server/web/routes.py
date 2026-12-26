@@ -40,6 +40,7 @@ from ogk_server.application.password_reset import RESET_TTL
 from ogk_server.application.signup import SIGNUP_TTL
 from ogk_server.auth.presession import (
     LOGIN,
+    LOGIN_CODE,
     PRE_COOKIE,
     RESET_CONFIRM,
     RESET_REQUEST,
@@ -47,6 +48,8 @@ from ogk_server.auth.presession import (
     SIGNUP_REQUEST,
     PreSessionCsrf,
 )
+from ogk_server.auth.sessions import MFA_COOKIE, hash_session_id
+from ogk_server.infra.uow import get_read_uow
 from ogk_server.web.demo_rules import apply_demo_rule_action
 from ogk_server.web.i18n import (
     LANG_COOKIE,
@@ -189,14 +192,20 @@ def _parse_budgets(form: FormData, base_budgets: dict[str, int | None]) -> dict[
 
 
 @pages.get("/login", response_class=HTMLResponse)
-async def login_page(request: Request, lang: str | None = None) -> HTMLResponse:
-    """Render login.html with a fresh pre-session CSRF token and its cookie (never cached)."""
+async def login_page(request: Request, lang: str | None = None, restart: int = 0) -> HTMLResponse:
+    """Render login.html with a fresh pre-session CSRF token and its cookie (never cached).
+
+    While a password step waits for its code (T-099), ``vm.require_totp`` is True and the token is for
+    ``POST /auth/login/code``; ``?restart=1`` ignores that step ("use another account").
+    """
     loc = request_locale(request, query_lang=lang)
     tr = tr_for(loc)
     presession: PreSessionCsrf = request.app.state.presession
-    cookie, token = presession.issue(LOGIN)
+    code_step = not restart and await _login_waits_for_code(request)
+    cookie, token = presession.issue(LOGIN_CODE if code_step else LOGIN)
     state = request.app.state
     vm = LoginVM(
+        require_totp=code_step,
         csrf_token=token,
         registration_open=getattr(state, "registration_open", False),
         password_reset_available=getattr(state, "mail_enabled", False),
@@ -212,7 +221,7 @@ async def login_page(request: Request, lang: str | None = None) -> HTMLResponse:
             "lang": loc,
             "csrf_token": token,
             "next_path": current_next_url(request),
-            "login_action": "/api/v1/auth/login",
+            "login_action": "/api/v1/auth/login/code" if code_step else "/api/v1/auth/login",
             "next_url": "/web/demo/schedule",
             "use_api_login": True,
             "active_nav": "login",
@@ -222,6 +231,15 @@ async def login_page(request: Request, lang: str | None = None) -> HTMLResponse:
     )
     response.headers.append("set-cookie", PreSessionCsrf.cookie(cookie))
     return apply_i18n_headers(response, loc)
+
+
+async def _login_waits_for_code(request: Request) -> bool:
+    """A live pending second step behind the browser's ``__Host-ogk_mfa`` cookie (read-only)."""
+    ticket = request.cookies.get(MFA_COOKIE)
+    if not ticket:
+        return False
+    async with get_read_uow(request) as uow:
+        return await uow.sessions.get_pending(hash_session_id(ticket), request.app.state.clock.wall()) is not None
 
 
 @router.post("/prefs/locale", response_model=None)

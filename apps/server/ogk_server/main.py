@@ -34,6 +34,7 @@ from ogk_server.api.v1.parent import router as parent_router
 from ogk_server.api.v1.password_reset import confirm_router as reset_confirm_router
 from ogk_server.api.v1.password_reset import request_router as reset_request_router
 from ogk_server.api.v1.rules import router as rules_router
+from ogk_server.api.v1.second_factor import code_router as login_code_router
 from ogk_server.api.v1.signup import confirm_router as signup_confirm_router
 from ogk_server.api.v1.signup import request_router as signup_request_router
 from ogk_server.api.v1.ws import router as ws_router
@@ -54,6 +55,7 @@ from ogk_server.auth.email_lookup import EmailHasher
 from ogk_server.auth.form_traps import MailFormTraps
 from ogk_server.auth.passwords import PasswordService
 from ogk_server.auth.presession import ALL_PURPOSES, PreSessionCsrf
+from ogk_server.auth.totp import TotpService
 from ogk_server.infra.bindings import SqlProfileBindings
 from ogk_server.infra.body_limit import BodySizeLimit
 from ogk_server.infra.catalog_loader import load_catalog, load_nt6
@@ -144,6 +146,7 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
     app.include_router(rules_router, prefix="/api/v1")
     app.include_router(auth_login_router, prefix="/api/v1")
     app.include_router(auth_router, prefix="/api/v1")
+    app.include_router(login_code_router, prefix="/api/v1")
     app.include_router(signup_request_router, prefix="/api/v1")
     app.include_router(signup_confirm_router, prefix="/api/v1")
     app.include_router(reset_request_router, prefix="/api/v1")
@@ -211,6 +214,7 @@ def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
     state.email_hasher = EmailHasher(keys.lookup)
     state.field_cipher = AesGcmFieldCipher(keys.data)  # the *_enc columns (04 §4.1, T-051)
     state.passwords = PasswordService()  # Argon2id in worker threads behind one shared limiter
+    state.totp = TotpService()
     state.unknown_accounts = new_unknown_account_throttle(clock)  # emails without an account lock too
     state.presession = PreSessionCsrf(clock, ALL_PURPOSES)  # anonymous forms' CSRF; key in RAM only
     state.public_origin = settings.public_origin  # CSRF Origin check; never the request's Host (02 §9)
