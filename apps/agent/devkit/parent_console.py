@@ -36,7 +36,7 @@ from ogk_core.domain.schedule import SLOT_MINUTES, Schedule
 DEMO_EMAIL = "demo-parent@ogk.example"
 PASSWORD_VARIABLE = "OGK_DEMO_PASSWORD"  # noqa: S105  # pragma: allowlist secret (the name of a variable)
 _ACK_WAIT_S = 10.0
-_POLL_S = 0.1
+_POLL_S = 0.25  # the server allows 60 requests a minute per session
 _CSRF_META = re.compile(r'<meta name="csrf-token" content="([^"]+)"')
 
 HELP = """Commands (a name given with --name works wherever an id is expected):
