@@ -8,7 +8,7 @@ real per-parent limit. Every request from that NAT still takes a token from the 
 a device on the same network sending more than 300/min delays a logged-in parent by
 ``Retry-After`` seconds (residual risk, spec T-050 R8). IPv6 clients count per ``/64``.
 
-Owner: SV-Server · Task: T-011, T-012, T-020, T-050
+Owner: SV-Server · Task: T-011, T-012, T-020, T-050, T-085
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from fastapi import Request, Response
 from fastapi.routing import APIRoute
 
 from ogk_server.api.client_ip import client_ip, rate_limit_key
-from ogk_server.api.problems import RateLimited
+from ogk_server.api.problems import RateLimited, ServerBusy
 from ogk_server.infra.rate_limit import TokenBucketLimiter
 
 
@@ -49,6 +49,12 @@ async def parent_ip_rate_limit(request: Request) -> None:
 async def session_rate_limit(request: Request, session_key: str) -> None:
     """60 parent-API requests per minute per session, after the session dependency found it."""
     _take(request.app.state.session_limiter, session_key)
+
+
+def refuse_when_busy(request: Request) -> None:
+    """503 ``server_busy`` before a route that hashes a password, when Argon2 already has a queue (D6)."""
+    if request.app.state.passwords.busy():
+        raise ServerBusy
 
 
 def limited_before_the_body(limit: Callable[[Request], Awaitable[None]]) -> type[APIRoute]:
