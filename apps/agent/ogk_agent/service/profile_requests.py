@@ -59,7 +59,8 @@ RESULT_CODES = frozenset(
      "profile_limit", "not_supported", "unreachable", "untrusted", "server_error", "outcome_unknown", "pair_first"}
 )  # fmt: skip
 # Answers that prove the server bound nothing.
-_NOTHING_BOUND = RESULT_CODES - {"ok", "server_error", "outcome_unknown"}
+# `profile_limit` is not one: it says the server already binds children this PC may not know.
+_NOTHING_BOUND = RESULT_CODES - {"ok", "server_error", "outcome_unknown", "profile_limit"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,6 +174,8 @@ def _refusal(reply: Reply) -> Outcome:
         return Outcome("not_supported")  # no such route: today's server says `not_found` in a problem body
     if reply.status == 409 and code == "profile_limit":
         return Outcome("profile_limit")
+    if reply.status == 409 and code == "device_idle":
+        return Outcome("pair_first")  # the server knows no child here any more: only a new pairing helps
     return Outcome(_PROBLEM_CODES.get(code or "", "server_error"))
 
 
@@ -236,9 +239,7 @@ class ProfileRequests(Module):
         Owner: SV-Client · Task: T-109
         """
         data_dir = self.ctx.data_dir
-        for temporary in data_dir.glob(f"{REQUEST_FILENAME}.*.tmp"):
-            if self._is_stale(temporary):
-                temporary.unlink(missing_ok=True)
+        self._drop_leftovers()
         request = self._take()
         if request is None:
             return
@@ -248,6 +249,13 @@ class ProfileRequests(Module):
             body["seconds"] = outcome.seconds
         write_bytes_atomic(data_dir / RESULT_FILENAME, json.dumps(body).encode("utf-8"))
         log.info("profile_request_done", code=outcome.code)
+
+    def _drop_leftovers(self) -> None:
+        """Delete what a stopped setup left: half-written requests and an answer nobody read."""
+        data_dir = self.ctx.data_dir
+        for path in (data_dir / RESULT_FILENAME, *data_dir.glob("add_child.*.tmp")):
+            if self._is_stale(path):
+                path.unlink(missing_ok=True)
 
     def _is_stale(self, path: Path) -> bool:
         """By modification time. A clock set back must not make an old file look new."""

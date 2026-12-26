@@ -254,6 +254,11 @@
   "installer.pair.account_mapped": "This account already belongs to another child.",
   "installer.pair.profile_limit": "This PC already has 3 children.",
   "installer.pair.not_supported": "The server does not support adding a child yet.",
+  "installer.pair.children_released": {
+    "one": "This PC is paired. {count} other child must be added again with \"Add a child to this PC\". Until then that child's account has no rules.",
+    "other": "This PC is paired. {count} other children must be added again with \"Add a child to this PC\". Until then their accounts have no rules."
+  },
+  "installer.ui.add_child_failed": "OGK is updated and running. The child was not added.",
   "installer.ui.child_title": "Child account",
   "installer.ui.child_description": "Enter the child's Windows account.",
   "installer.ui.child_label": "The child's Windows account name (a standard account, not an administrator):",

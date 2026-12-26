@@ -35,6 +35,8 @@ from ogk_agent.setup.cli import run_setup_cli
 from ogk_agent.setup.connection import validate_connection_folder
 from ogk_agent.setup.result import StepResult
 from ogk_agent.setup.texts import bilingual_message
+from ogk_agent.store.child_paths import ChildPaths
+from ogk_agent.store.deprovision import DeprovisionStore
 from ogk_agent.store.pinned_keys import load_pinned_keys
 from ogk_agent.store.profiles import ProfileStore
 from ogk_core.domain.schedule import Schedule
@@ -482,8 +484,8 @@ def test_f4_1_mapped_account_is_refused_before_the_code_is_used(tmp_path: Path, 
     original_config = _pair_running(pc, _response())
     previous_request = pc.request
     profiles = ProfileStore(pc.data / "profiles.json")
-    for child in profiles.children():
-        profiles.unbind(child)
+    (paired_child,) = profiles.children()
+    profiles.bind("S-1-5-21-1-2-3-2002", paired_child)  # the paired child stays, on another account
     profiles.bind(_SID, uuid4())
     assert pc.run(_response()).result_code == "account_mapped"
     assert pc.request is previous_request
@@ -861,5 +863,98 @@ def test_f4_1_pair_again_frees_the_accounts_of_the_other_children(tmp_path: Path
     assert pc.run(first).result_code == "ok"
     store = ProfileStore(pc.data / "profiles.json")
     store.bind("S-1-5-21-1-2-3-2002", uuid4())
-    assert pc.run(first).result_code == "ok"
+    assert pc.run(first).result_code == "children_released"
     assert store.children() == {str(first.child_id)}
+
+
+_SIBLING_SID = "S-1-5-21-1-2-3-2002"
+
+
+def test_f4_5_pair_again_for_the_child_left_after_the_first_was_removed(tmp_path: Path, connection_dir: Path) -> None:
+    """`config.toml` still names the removed child; that must not lock out the one who stayed."""
+    pc, first, second = _Pairing(tmp_path, connection_dir), _response(), _response()
+    assert pc.run(first).result_code == "ok"
+    store = ProfileStore(pc.data / "profiles.json")
+    store.bind(_SIBLING_SID, second.child_id)
+    store.unbind(first.child_id)  # what a removal of the first child leaves behind
+    pc.account = "sibling-fixture"
+    pc.host.accounts[pc.account] = "standard"
+    pc.host._account_sids[pc.account] = _SIBLING_SID
+    assert pc.run(second).result_code == "ok"
+    assert store.load() == {_SIBLING_SID: str(second.child_id)}
+
+
+def test_f4_1_pair_again_still_refuses_the_siblings_account(tmp_path: Path, connection_dir: Path) -> None:
+    pc, first = _Pairing(tmp_path, connection_dir), _response()
+    assert pc.run(first).result_code == "ok"
+    ProfileStore(pc.data / "profiles.json").bind(_SIBLING_SID, uuid4())
+    pc.account = "sibling-fixture"
+    pc.host.accounts[pc.account] = "standard"
+    pc.host._account_sids[pc.account] = _SIBLING_SID
+    assert pc.run(_response()).result_code == "account_mapped"
+
+
+@pytest.mark.parametrize("siblings", [1, 2])
+def test_f4_1_pair_again_says_how_many_children_must_be_added_again(
+    tmp_path: Path, connection_dir: Path, siblings: int
+) -> None:
+    pc, first = _Pairing(tmp_path, connection_dir), _response()
+    assert pc.run(first).result_code == "ok"
+    for number in range(siblings):
+        ProfileStore(pc.data / "profiles.json").bind(f"S-1-5-21-1-2-3-{3000 + number}", uuid4())
+    result = pc.run(first)
+    assert (result.exit_code, result.result_code) == (0, "children_released")
+    assert (result.message_key, result.params) == ("installer.pair.children_released", {"count": siblings})
+    vietnamese, english = bilingual_message(result.message_key, **result.params)
+    assert str(siblings) in vietnamese and str(siblings) in english
+    assert ("children" in english) is (siblings > 1)
+    assert pc.run(first).result_code == "ok"  # nobody is left to release
+
+
+def test_pair_again_drops_the_old_devices_removal_list_and_requests(tmp_path: Path, connection_dir: Path) -> None:
+    """A removal left by the old device would wipe the child that was just paired."""
+    pc, first = _Pairing(tmp_path, connection_dir), _response()
+    _pair_running(pc, first)
+    leftovers = ["deprovision.json", "add_child.request.json", "add_child.result.json"]
+    leftovers.append(f"add_child.request.json.{'a' * 32}.tmp")
+    for name in leftovers:
+        (pc.data / name).write_text("{}", encoding="utf-8")
+    assert pc.run(first.model_copy(update={"device_id": uuid4()})).result_code == "ok"
+    assert [name for name in leftovers if (pc.data / name).exists()] == []
+
+
+def test_f4_5_pair_again_finishes_a_removal_the_parent_ordered(tmp_path: Path, connection_dir: Path) -> None:
+    """The parent asked for this data to be deleted: a new pairing must not keep it (PRIVACY.md)."""
+    pc, first, gone = _Pairing(tmp_path, connection_dir), _response(), str(uuid4())
+    _pair_running(pc, first)
+    ProfileStore(pc.data / "profiles.json").bind("S-1-5-21-1-2-3-1099", gone)
+    paths = ChildPaths.for_child(pc.data, gone)
+    files = [paths.policy, paths.floor, paths.state, paths.rule_changes]
+    kept = ChildPaths.for_child(pc.data, str(first.child_id)).state
+    for file in (*files, kept):
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text("{}", encoding="utf-8")
+    DeprovisionStore(pc.data / "deprovision.json").add(gone, started_at=datetime.now(UTC))
+
+    result = pc.run(first.model_copy(update={"device_id": uuid4()}))
+
+    assert result.result_code == "ok"  # nobody asks the parent to add a removed child again
+    assert [file for file in files if file.exists()] == []
+    assert kept.exists()
+    assert ProfileStore(pc.data / "profiles.json").children() == {str(first.child_id)}
+    assert not (pc.data / "deprovision.json").exists()
+
+
+def test_f4_1_profile_map_is_admin_only(tmp_path: Path, connection_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The folder has its SYSTEM and Administrators rights before the map is written into it (T-109 §5)."""
+    pc = _Pairing(tmp_path, connection_dir)
+    hardened_at_write: list[bool] = []
+    bind = ProfileStore.bind
+
+    def record(self: ProfileStore, sid: str, child_id: str | UUID) -> None:
+        hardened_at_write.append(pc.data in pc.host.hardened_dirs)
+        bind(self, sid, child_id)
+
+    monkeypatch.setattr(ProfileStore, "bind", record)
+    assert pc.run(_response()).result_code == "ok"
+    assert hardened_at_write == [True]

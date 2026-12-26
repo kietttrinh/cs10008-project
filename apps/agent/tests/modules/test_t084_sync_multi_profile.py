@@ -529,3 +529,31 @@ async def test_no_account_identifier_leaves_the_pc(tmp_path: Path, outbox: Outbo
 
 async def _append(target: list[PolicyReceived], event: PolicyReceived) -> None:
     target.append(event)
+
+
+async def test_the_undo_keeps_the_map_once_the_server_showed_two_children(tmp_path: Path, outbox: Outbox) -> None:
+    """A refused "add a child" must not hide a second child the server already has (T-109)."""
+    sent_maps: list[bool] = []
+    undo: list[Callable[[], None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        sent_maps.append("policy_versions" in body)
+        answer: dict[str, object] = {"server_time": TIME.isoformat(), "latest_policy_version": 1, "contract": 2}
+        if "policy_versions" in body:
+            answer["latest_policy_versions"] = {str(CHILD_A): 1, str(CHILD_B): 1}
+            undo.pop()()  # the refusal arrives while this heartbeat is still in flight
+        return httpx.Response(200, json=answer)
+
+    def status() -> HeartbeatStatus:
+        return HeartbeatStatus("ACTIVE", 10, {}, 1, active_child_id=str(CHILD_A), policy_versions={str(CHILD_A): 1})
+
+    async with _http_client(handler) as client:
+        sync, _, _ = _make_sync(tmp_path, client, outbox, status=status)
+        await sync.sync_once()  # learns contract 2
+        undo.append(sync.expect_more_children())
+        await sync.sync_once()
+        undo.append(lambda: None)
+        await sync.sync_once()
+    assert sent_maps == [False, True, True]
+    assert SyncStateStore(tmp_path / "sync_state.json").load().had_multiple_profiles

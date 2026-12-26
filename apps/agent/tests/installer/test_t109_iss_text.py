@@ -13,6 +13,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
 from ogk_core.protocol.messages import CROCKFORD_ALPHABET
 
 ISS = Path(__file__).resolve().parents[2] / "installer" / "ogk.iss"
@@ -180,3 +181,36 @@ def test_t109_iss_add_child_passes_files_and_no_folder() -> None:
     line = next(line for line in pair.splitlines() if "setup add-child" in line)
     assert "--child=" in line and "--code-file=" in line and "--connection" not in line
     assert "PairCode" not in line and "ChildPage" not in line
+
+
+def test_t109_iss_a_child_not_added_is_not_reported_as_a_failed_upgrade() -> None:
+    """OGK is updated and running: say that, on the message and on the last page, and keep the exit code."""
+    apply = _body("ApplyInstall")
+    failed = apply[apply.index("ApplyFailed := True") :]
+    added = failed[: failed.index("if IsUpgradeRun then")]
+    assert "if AddChildFailed then" in added and "UiAddChildFailed" in added and "Exit;" in added
+    assert "UiApplyFailedUpgrade" not in added
+    branch = apply[apply.index("if IsAddChild then") : apply.index("else if IsConnectionFolder")]
+    assert branch.index("if Code = 0 then") < branch.index("AddChildFailed := (Code <> 0)")
+    # With a stopped service "updated and running" would be false: the upgrade advice applies then.
+    assert "AddChildFailed := (Code <> 0) and (LastResultCode <> 'service_not_running')" in branch
+    page = _body("CurPageChanged")
+    assert page.index("if AddChildFailed then") < page.index("UiAddChildFailed") < page.index("UiFinishFailed")
+    assert "EXIT_APPLY_FAILED" in _body("GetCustomSetupExitCode")
+
+
+def test_t109_iss_released_children_are_announced_once() -> None:
+    apply = _body("ApplyInstall")
+    success = apply[apply.index("if Code = 0 then\n  begin") : apply.index("ApplyFailed := True")]
+    assert "LastResultCode = 'children_released'" in success and "MsgBox(StepText" in success
+    assert apply.count("MsgBox(StepText") == 1
+    assert "LastResultCode :=" in _body("ReadStepOutput")
+
+
+@pytest.mark.parametrize(
+    "code", ["account_mapped", "profile_limit", "not_supported", "pair_first", "service_not_running"]
+)
+def test_t109_iss_no_new_code_is_asked_when_it_cannot_help(code: str) -> None:
+    assert f"'{code}'" in _body("NewCodeCanHelp")
+    retry = _body("PairWithRetry")
+    assert retry.index("NewCodeCanHelp(LastResultCode)") < retry.index("PromptForRetryCode")

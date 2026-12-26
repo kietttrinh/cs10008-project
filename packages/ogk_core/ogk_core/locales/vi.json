@@ -246,6 +246,10 @@
   "installer.pair.account_mapped": "Tài khoản này đã gắn với một trẻ khác.",
   "installer.pair.profile_limit": "Máy này đã có đủ 3 trẻ.",
   "installer.pair.not_supported": "Máy chủ chưa hỗ trợ thêm trẻ.",
+  "installer.pair.children_released": {
+    "other": "Máy đã được ghép nối. Cần thêm lại {count} trẻ khác bằng mục \"Thêm một trẻ vào máy này\". Cho đến lúc đó, tài khoản của các trẻ này không có quy tắc nào."
+  },
+  "installer.ui.add_child_failed": "OGK đã được cập nhật và đang chạy. Chưa thêm được trẻ.",
   "installer.ui.child_title": "Tài khoản của trẻ",
   "installer.ui.child_description": "Chọn tài khoản Windows của trẻ.",
   "installer.ui.child_label": "Tên tài khoản Windows của trẻ (phải là tài khoản thường, không phải quản trị viên):",

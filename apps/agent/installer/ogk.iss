@@ -120,6 +120,8 @@ var
   IsUpgradeRun: Boolean;             // True when OGK was already installed when PrepareToInstall ran
   StageExe: String;                  // the staged ogk-service.exe used for the preflight
   ApplyFailed: Boolean;              // True when apply or pairing failed, so the last page must not say "done"
+  AddChildFailed: Boolean;           // True when OGK was updated and runs, but the child was not added
+  LastResultCode: String;            // the code of the last step's "RESULT <code>" line, '' when it had none
   RollbackFailed: Boolean;           // True when the rollback uninstaller of a fresh install did not finish
 
 // --- small helpers -----------------------------------------------------------------------------------------
@@ -220,7 +222,10 @@ begin
     Line := Trim(Lines[Last]);
     Result := (Pos('RESULT ', Line) = 1) and (Trim(Copy(Line, 8, Length(Line))) <> '');
   end;
-  if not Result then
+  LastResultCode := '';
+  if Result then
+    LastResultCode := Trim(Copy(Line, 8, Length(Line)))
+  else
     Last := GetArrayLength(Lines);  // no RESULT line: show everything that was printed
   for I := 0 to Last - 1 do
   begin
@@ -601,6 +606,13 @@ begin
   end;
 end;
 
+// False for the refusals that another code cannot cure: the wizard then shows the text and asks for nothing.
+function NewCodeCanHelp(const ResultCode: String): Boolean;
+begin
+  Result := (ResultCode <> 'account_mapped') and (ResultCode <> 'profile_limit') and (ResultCode <> 'not_supported')
+    and (ResultCode <> 'pair_first') and (ResultCode <> 'service_not_running');
+end;
+
 // Run `setup pair` or `setup add-child` in a retry loop: on failure, show the step's text and let the parent
 // enter a new code or give up.  Returns 0 when pairing succeeded (including after a retry), or the last failure code on give-up.
 function PairWithRetry(var StepText: String): Integer;
@@ -611,7 +623,7 @@ begin
   while True do
   begin
     Result := RunPairAttempt(CurrentCode, StepText);
-    if Result = 0 then
+    if (Result = 0) or (not NewCodeCanHelp(LastResultCode)) then
       Exit;
     while True do
     begin
@@ -643,15 +655,29 @@ begin
   begin
     Code := RunSetupStep(ExpandConstant('{app}\ogk-service\ogk-service.exe'), 'setup apply ' + ChildArguments, StepText);
     if Code = 0 then
+    begin
       Code := PairWithRetry(StepText);
+      AddChildFailed := (Code <> 0) and (LastResultCode <> 'service_not_running');
+    end;
   end
   else if IsConnectionFolder then
     Code := PairWithRetry(StepText)
   else
     Code := RunSetupStep(ExpandConstant('{app}\ogk-service\ogk-service.exe'), 'setup apply ' + ChildArguments, StepText);
   if Code = 0 then
+  begin
+    // Pairing again freed the other children's accounts: the parent must hear it now, the only time.
+    if LastResultCode = 'children_released' then
+      MsgBox(StepText, mbInformation, MB_OK);
     Exit;
+  end;
   ApplyFailed := True;  // whatever happens next, the finish page must not claim success
+  if AddChildFailed then
+  begin
+    // The update itself worked, so neither "the upgrade failed" nor a DNS repair applies.
+    MsgBox(FailureMessage(Code, StepText) + #13#10#13#10 + CustomMessage('UiAddChildFailed'), mbError, MB_OK);
+    Exit;
+  end;
   if IsUpgradeRun then
   begin
     MsgBox(FailureMessage(Code, StepText) + #13#10#13#10 + CustomMessage('UiApplyFailedUpgrade'), mbError, MB_OK);
@@ -696,7 +722,9 @@ procedure CurPageChanged(CurPageID: Integer);
 begin
   if CurPageID = wpFinished then
   begin
-    if ApplyFailed then
+    if AddChildFailed then
+      WizardForm.FinishedLabel.Caption := CustomMessage('UiAddChildFailed')
+    else if ApplyFailed then
       WizardForm.FinishedLabel.Caption := CustomMessage('UiFinishFailed')
     else
       WizardForm.FinishedLabel.Caption := CustomMessage('OgkDoneText');
