@@ -1,9 +1,7 @@
 """CommandRegistry (Command pattern): one object per command kind, looked up by its wire name.
 
-Adding a kind means registering one more object; nothing has a switch over kinds. Every kind but
-one publishes `CommandReceived`, and the module that owns the effect (the meter, the policy
-sync) listens for the kinds it cares about. `purge` calls the outbox directly, because its
-acknowledgement must say whether the data is really gone.
+Commands usually publish on the bus. When acknowledgement depends on a handler's result,
+the registry calls that handler directly so its errors reach command intake.
 
 Owner: SV-Client · Task: T-045
 """
@@ -11,7 +9,7 @@ Owner: SV-Client · Task: T-045
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from typing import Literal, get_args
 
 from ogk_agent.modules.command_body import CommandArgs
@@ -20,6 +18,21 @@ from ogk_agent.service.event_bus import EventBus
 
 # The same names as `CommandReceived.kind`; a test fails if the two lists ever differ.
 CommandKind = Literal["lock", "unlock", "add_minutes", "refresh_policy", "purge"]
+RegistryKind = Literal[CommandKind, "request_decided"]
+DecideRequest = Callable[[str, Literal["approved", "rejected"], str], Awaitable[None]]
+ClearData = Callable[[], Awaitable[None] | None]
+ApplyRequestMinutes = Callable[[str, str, int], Awaitable[None]]
+
+
+class CommandNotApplied(Exception):
+    """The command was understood but changed nothing; the server must hear "rejected" with this code.
+
+    Owner: SV-Client · Task: T-100
+    """
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
 
 
 class Command(ABC):
@@ -28,8 +41,8 @@ class Command(ABC):
     Owner: SV-Client · Task: T-045
     """
 
-    def __init__(self, kind: CommandKind) -> None:
-        self.kind: CommandKind = kind
+    def __init__(self, kind: RegistryKind) -> None:
+        self.kind = kind
 
     @abstractmethod
     async def execute(self, cmd_id: str, args: CommandArgs) -> None:
@@ -45,28 +58,64 @@ class BusCommand(Command):
     def __init__(self, kind: CommandKind, bus: EventBus) -> None:
         super().__init__(kind)
         self._bus = bus
+        self._bus_kind = kind
 
     async def execute(self, cmd_id: str, args: CommandArgs) -> None:
         # An absent value stays absent: the meter reads a missing "minutes" as "use the default".
-        await self._bus.publish(CommandReceived(cmd_id, self.kind, args.model_dump(exclude_none=True)))
+        await self._bus.publish(CommandReceived(cmd_id, self._bus_kind, args.model_dump(exclude_none=True)))
 
 
 class PurgeCommand(Command):
-    """Delete the queued usage data and let a failure reach the caller.
+    """Delete the child's queued data and let a failure reach the caller.
 
     It does not go over the bus: the bus swallows handler errors, so the server would be told
-    "done" for data that is still on disk. `clear_outbox` is synchronous and returns only when
+    "done" for data that is still on disk. `clear_outbox` (plain or async) ends only when
     the data is gone.
 
     Owner: SV-Client · Task: T-045
     """
 
-    def __init__(self, clear_outbox: Callable[[], None]) -> None:
+    def __init__(self, clear_outbox: ClearData) -> None:
         super().__init__("purge")
         self._clear_outbox = clear_outbox
 
     async def execute(self, cmd_id: str, args: CommandArgs) -> None:
-        self._clear_outbox()
+        pending = self._clear_outbox()
+        if pending is not None:
+            await pending
+
+
+class RequestDecidedCommand(Command):
+    """Save a display decision directly so a failed write rejects the command.
+
+    Owner: SV-Client · Task: T-100
+    """
+
+    def __init__(self, decide: DecideRequest) -> None:
+        super().__init__("request_decided")
+        self._decide = decide
+
+    async def execute(self, cmd_id: str, args: CommandArgs) -> None:
+        assert args.request_id is not None and args.decision is not None  # Already validated.
+        await self._decide(args.request_id, args.decision, args.reason_code or "")
+
+
+class AddMinutesCommand(BusCommand):
+    """Wait for the actual grant when the minutes answer a child's request.
+
+    Owner: SV-Client · Task: T-100
+    """
+
+    def __init__(self, bus: EventBus, apply_request_minutes: ApplyRequestMinutes) -> None:
+        super().__init__("add_minutes", bus)
+        self._apply_request_minutes = apply_request_minutes
+
+    async def execute(self, cmd_id: str, args: CommandArgs) -> None:
+        if args.request_id is None:
+            await super().execute(cmd_id, args)
+        else:
+            assert args.minutes is not None  # Already validated.
+            await self._apply_request_minutes(cmd_id, args.request_id, args.minutes)
 
 
 class CommandRegistry:
@@ -89,10 +138,12 @@ class CommandRegistry:
         await self._commands[kind].execute(cmd_id, args)
 
 
-def bus_registry(bus: EventBus, *, clear_outbox: Callable[[], None]) -> CommandRegistry:
-    """Every wire kind: `purge` calls `clear_outbox`, each other kind publishes on `bus`.
+def bus_registry(bus: EventBus, *, clear_outbox: ClearData, direct: Iterable[Command] = ()) -> CommandRegistry:
+    """Keep bus commands as defaults and let production supply the handlers that need a result.
 
-    `clear_outbox` has no default, so the service cannot be wired with a purge that only publishes.
+    Owner: SV-Client · Task: T-100
     """
-    published = [BusCommand(kind, bus) for kind in get_args(CommandKind) if kind != "purge"]
-    return CommandRegistry([*published, PurgeCommand(clear_outbox)])
+    direct_commands = [PurgeCommand(clear_outbox), *direct]
+    direct_kinds = {command.kind for command in direct_commands}
+    published = [BusCommand(kind, bus) for kind in get_args(CommandKind) if kind not in direct_kinds]
+    return CommandRegistry([*published, *direct_commands])

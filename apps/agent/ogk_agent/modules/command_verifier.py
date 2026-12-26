@@ -65,6 +65,7 @@ class CommandRejected:
     code: CommandRejectCode
     cmd_id: str | None = None
     report: bool = False
+    expired_grant: CommandBody | None = None
 
 
 class CommandVerifier:
@@ -133,7 +134,10 @@ class CommandVerifier:
             return CommandRejected("time_unknown", body.cmd_id, report=False)
         now = self._time.now()
         if now >= body.not_after:
-            return CommandRejected("expired", body.cmd_id, report=not self._is_used(body))
+            unused = not self._is_used(body)
+            # A verified, unused grant may close its request as not applied even though it cannot run.
+            grant = body if unused and body.kind == "add_minutes" and body.args.request_id is not None else None
+            return CommandRejected("expired", body.cmd_id, report=unused, expired_grant=grant)
         # A very long lifetime would keep a captured command usable (and its id stored) for too long.
         if body.not_after - now > MAX_LIFETIME:
             return CommandRejected("malformed", body.cmd_id, report=True)

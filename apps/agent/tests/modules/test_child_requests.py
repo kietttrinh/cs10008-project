@@ -781,13 +781,14 @@ async def test_nt3_failed_write_of_a_decision_tells_nobody(make: Callable[..., H
     await h.bus.publish(MORE_TIME)
     await h.until(lambda: h.first_state() == "sent")
     broken.set()
-    assert not await h.service.decide(h.answers[0].request_id, "rejected", reason_code="declined")
+    with pytest.raises(OSError, match="requests_write_failed"):
+        await h.service.decide(h.answers[0].request_id, "rejected", reason_code="declined")
     assert [a.status for a in h.answers] == ["pending"]  # the tray was not told something the disk does not hold
     broken.clear()
     assert await h.service.decide(h.answers[0].request_id, "rejected", reason_code="declined")  # a later try works
 
 
-async def test_nt3_late_post_answer_never_undoes_a_decision(make: Callable[..., Harness]) -> None:
+async def test_nt3_decision_before_the_post_answer_is_kept(make: Callable[..., Harness]) -> None:
     gate = asyncio.Event()
 
     entered = asyncio.Event()
