@@ -6,11 +6,16 @@ import re
 from datetime import UTC, datetime
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 from ogk_core.domain.schedule import Schedule
 from ogk_server.auth.presession import PreSessionCsrf
-from ogk_server.main import app
+from ogk_server.main import create_app
 from ogk_server.web.viewmodels import load_schedule
+
+with pytest.MonkeyPatch.context() as _env:
+    _env.setenv("OGK_ENV", "dev")  # the demo routes exist only in dev (T-104)
+    app = create_app()
 
 
 class _TestClock:
@@ -75,17 +80,18 @@ def test_f1_1_login_page_renders_vi_en_totp_and_errors() -> None:
     vi = client.get("/web/demo/login?lang=vi")
     assert vi.status_code == 200
     assert "<h1>Đăng nhập</h1>" in vi.text
-    assert "Quên mật khẩu?" in vi.text and "Đăng ký" in vi.text
+    assert 'href="/forgot-password"' not in vi.text and 'href="/register"' not in vi.text
     assert 'name="email"' in vi.text and 'name="password"' in vi.text
-    assert 'name="totp_code"' not in vi.text
+    assert 'name="code"' not in vi.text
     csrf = _extract_csrf(vi.text)
 
     en = client.get("/web/demo/login?lang=en&error=invalid_credentials&totp=1&locked_until=2026-10-27T21:05:00%2B00:00")
     assert en.status_code == 200
-    assert "<h1>Sign in</h1>" in en.text
-    assert "Forgot password?" in en.text and "Sign up" in en.text
+    assert "<h1>Enter your verification code</h1>" in en.text
+    assert 'href="/forgot-password"' not in en.text and 'href="/register"' not in en.text
     assert "Invalid email or password." in en.text
-    assert 'name="totp_code"' in en.text
+    assert 'name="code"' in en.text
+    assert 'name="email"' not in en.text
     assert "Account temporarily locked until" in en.text and "PM" in en.text
 
     # Non-ISO locked_until spoofing attempt is silently ignored

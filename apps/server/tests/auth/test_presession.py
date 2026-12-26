@@ -70,7 +70,7 @@ def test_changing_issued_breaks_the_mac(csrf: PreSessionCsrf, clock: FixedClock)
     """``issued`` is covered by the HMAC: the client cannot make an old token look new."""
     cookie, token = csrf.issue(LOGIN)
     clock.advance(timedelta(hours=2))
-    now = base64.urlsafe_b64encode(int(clock.monotonic()).to_bytes(8, "big")).rstrip(b"=").decode()
+    now = base64.urlsafe_b64encode(int(clock.monotonic() * 1000).to_bytes(8, "big")).rstrip(b"=").decode()
     assert csrf.verify(LOGIN, cookie, f"{now}.{token.split('.')[1]}") is None
 
 
@@ -120,3 +120,12 @@ def test_repr_hides_the_key() -> None:
     key = b"\x01" * 32
     text = repr(PreSessionCsrf(FixedClock(datetime(2026, 1, 1, tzinfo=UTC)), key=key))
     assert key.hex() not in text and repr(key) not in text
+
+
+def test_age_has_millisecond_steps(clock: FixedClock) -> None:
+    """T-085 review #145: with whole seconds a page served at x.9 s looked 2 s old at (x+2).0 s."""
+    csrf = PreSessionCsrf(clock)
+    clock.advance(timedelta(milliseconds=900))
+    cookie, token = csrf.issue(LOGIN)
+    clock.advance(timedelta(milliseconds=1100))
+    assert csrf.verify(LOGIN, cookie, token) == 1.1

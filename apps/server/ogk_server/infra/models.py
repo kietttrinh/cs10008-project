@@ -24,6 +24,9 @@ Additions to the ERD (required by the docs but not drawn in the diagram)
 - ``policy.kid``: signing key id, so the agent picks the right key during key rotation (04 §5.4).
 - ``command.created_by``: who sent the command, so the child is told who decided (NT4).
 - ``parent.account_name_enc``: the parent's display name shown to the child for NT4 (never the email/id).
+- ``signup_request``, ``password_reset``: one-time mail links of parent signup and password reset
+  (spec T-085 §3.13, §3.18); only ``SHA-256(token)`` is stored, rows are deleted 24 h after creation.
+- ``recovery_code``: single-use codes for a parent who lost the authenticator (T-099); hashes only.
 """
 
 import uuid
@@ -167,6 +170,11 @@ class Parent(Base):
     account_name_enc: Mapped[str] = mapped_column(String(400), nullable=False)
     pw_hash: Mapped[str] = mapped_column(String(255), nullable=False)  # argon2id ≈ 97 characters
     totp_secret_enc: Mapped[str | None] = mapped_column(String(128))  # NULL = TOTP not enabled
+    totp_enabled_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    totp_last_step: Mapped[int | None] = mapped_column(Integer)  # unix time // 30 of the last code used (T-099)
+    # The second factor's own counter and lock: a password reset or unlock-parent never touches them (T-085 §3.14).
+    totp_failures: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
+    totp_locked_until: Mapped[datetime | None] = mapped_column(UTCDateTime())
     failed_logins: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
     locked_until: Mapped[datetime | None] = mapped_column(UTCDateTime())
     role: Mapped[str] = mapped_column(String(10), nullable=False, default="parent", server_default="parent")
@@ -337,6 +345,56 @@ class EnrollCode(Base):
         CheckConstraint("length(code_hash) = 64", name="code_hash_len"),
         CheckConstraint("expires_at > created_at", name="expires_after_created"),
         CheckConstraint("used_at IS NULL OR used_at >= created_at", name="used_after_created"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# SIGNUP_REQUEST, PASSWORD_RESET (T-085: one-time links sent by mail)
+# ---------------------------------------------------------------------------
+class SignupRequest(Base):
+    """A signup link (15 minutes, single use). No FK: the parent row does not exist yet (§3.18)."""
+
+    __tablename__ = "signup_request"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)  # AAD row id of email_enc
+    email_hash: Mapped[str] = mapped_column(String(64), nullable=False)  # HMAC, not unique: per-address limit
+    email_enc: Mapped[str | None] = mapped_column(String(400))  # set to NULL when the link is used
+    locale: Mapped[str] = mapped_column(String(2), nullable=False)
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)  # SHA-256(token)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+    __table_args__ = (
+        CheckConstraint("length(email_hash) = 64", name="email_hash_len"),
+        CheckConstraint("length(token_hash) = 64", name="token_hash_len"),
+        CheckConstraint(_in("locale", LOCALES), name="locale"),
+        CheckConstraint("expires_at > created_at", name="expires_after_created"),
+        CheckConstraint("used_at IS NULL OR used_at >= created_at", name="used_after_created"),
+        CheckConstraint("used_at IS NULL OR email_enc IS NULL", name="used_clears_email"),
+        Index("ix_signup_request_email_hash_created_at", "email_hash", "created_at"),  # per-address limit
+        Index("ix_signup_request_created_at", "created_at"),  # server-wide quota, 24-hour sweep
+    )
+
+
+class PasswordReset(Base):
+    """A password reset link (5 minutes, single use); deleted with its parent (§3.13)."""
+
+    __tablename__ = "password_reset"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    parent_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("parent.id", ondelete="CASCADE"), nullable=False)
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)  # SHA-256(token)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+
+    __table_args__ = (
+        CheckConstraint("length(token_hash) = 64", name="token_hash_len"),
+        CheckConstraint("expires_at > created_at", name="expires_after_created"),
+        CheckConstraint("used_at IS NULL OR used_at >= created_at", name="used_after_created"),
+        Index("ix_password_reset_parent_id_created_at", "parent_id", "created_at"),  # per-account limit
+        Index("ix_password_reset_created_at", "created_at"),  # server-wide quota, 24-hour sweep
     )
 
 
@@ -606,8 +664,26 @@ class ParentSession(Base):
         index=True,  # cleanup of expired sessions
     )
     csrf_secret: Mapped[str] = mapped_column(String(64), nullable=False)
+    # The password was right, the code is still missing (T-099): 5 minutes, opens no parent route.
+    mfa_pending: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
 
     __table_args__ = (CheckConstraint("length(id_hash) = 64", name="id_hash_len"),)
+
+
+# ---------------------------------------------------------------------------
+# RECOVERY_CODE (T-099: replaces the TOTP code once when the phone is lost)
+# ---------------------------------------------------------------------------
+class RecoveryCode(Base):
+    """SHA-256 of an 80-bit random code. A used code is deleted, so the row count is what is left."""
+
+    __tablename__ = "recovery_code"
+
+    code_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    parent_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("parent.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+
+    __table_args__ = (CheckConstraint("length(code_hash) = 64", name="code_hash_len"),)
 
 
 # ---------------------------------------------------------------------------

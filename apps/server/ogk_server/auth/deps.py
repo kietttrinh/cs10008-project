@@ -16,7 +16,7 @@ SHA-256 of the id → a session row that has not expired → an account with rol
 ``OGK_PUBLIC_ORIGIN``. A parent route cannot get the actor without passing CSRF (spec T-050 D5).
 Parent routes accept no Bearer token and agent routes no cookie (04 §6).
 
-Owner: SV-Server · Task: T-011, T-012, T-020, T-044, T-050
+Owner: SV-Server · Task: T-011, T-012, T-020, T-044, T-050, T-104
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.security.utils import get_authorization_scheme_param
 
-from ogk_server.api.limits import session_rate_limit
+from ogk_server.api.limits import parent_ip_rate_limit, session_rate_limit
 from ogk_server.application.login import CurrentSession, NotAuthenticated, SessionContext
 from ogk_server.application.ports import Actor, DeviceRecord, FieldCipher, UnitOfWork, parent_display_name
 from ogk_server.auth.device_cache import DeviceStatusCache
@@ -43,7 +43,15 @@ from ogk_server.auth.sessions import (
 )
 from ogk_server.infra.uow import get_read_uow, get_uow
 
-__all__ = ["NotAuthenticated", "current_device", "current_parent", "current_session", "verified_device_id"]
+__all__ = [
+    "NotAuthenticated",
+    "check_csrf",
+    "current_device",
+    "current_parent",
+    "current_session",
+    "optional_session",
+    "verified_device_id",
+]
 
 _bearer = HTTPBearer(auto_error=False)  # we raise our own uniform 401 instead of FastAPI's 403
 
@@ -75,16 +83,33 @@ async def current_session(
     context = await lookup(request.cookies.get(SESSION_COOKIE))
     await session_rate_limit(request, context.session.id_hash)
     if request.method not in SAFE_METHODS:
-        _check_csrf(request, context.session.csrf_secret)
+        check_csrf(request, context.session.csrf_secret, request.headers.get("x-csrf-token"))
     return context
 
 
-def _check_csrf(request: Request, csrf_secret: str) -> None:
-    """``Origin``/``Referer`` = ``OGK_PUBLIC_ORIGIN`` and ``X-CSRF-Token`` = the session's secret (04 §5.6)."""
+async def optional_session(request: Request) -> SessionContext | None:
+    """The session if the browser has a live one, for a route that also serves the login page.
+
+    It does **not** check CSRF: the route must call ``check_csrf`` before it changes the account.
+    """
+    sid = request.cookies.get(SESSION_COOKIE)
+    if not sid:
+        return None  # the login page: no database work at all
+    await parent_ip_rate_limit(request)  # any cookie value costs a lookup, so a flood stops here (04 §5.2)
+    try:
+        context = await get_current_session(request, get_uow(request), get_read_uow(request))(sid)
+    except NotAuthenticated:
+        return None
+    await session_rate_limit(request, context.session.id_hash)
+    return context
+
+
+def check_csrf(request: Request, csrf_secret: str, token: str | None) -> None:
+    """``Origin``/``Referer`` = ``OGK_PUBLIC_ORIGIN`` and ``token`` = the session's secret (04 §5.6)."""
     same_origin = origin_matches(
         request.headers.get("origin"), request.headers.get("referer"), request.app.state.public_origin
     )
-    if not same_origin or not csrf_matches(csrf_secret, request.headers.get("x-csrf-token")):
+    if not same_origin or not csrf_matches(csrf_secret, token):
         raise CsrfFailed
 
 

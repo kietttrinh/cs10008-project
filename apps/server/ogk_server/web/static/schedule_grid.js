@@ -1,6 +1,6 @@
 /* OGK 7x48 Schedule Grid controller (vanilla ES6, self-hosted, zero CDN).
  * Bit layout matches ogk_core.domain.schedule.Schedule: 42 bytes (336 bits), MSB-first per byte.
- * Owner: SV-UI · Task: T-025
+ * Owner: SV-UI · Task: T-025, T-104 (API mode)
  */
 (() => {
   "use strict";
@@ -34,6 +34,48 @@
     return btoa(bin);
   }
 
+  async function saveToApi(panel, form) {
+    // T-104: the real page. Its version moves on with every save, so a second save is not a conflict.
+    const saved = panel.querySelector("[data-inline-saved]");
+    if (saved) saved.remove();
+    const minutes = (name) => Number(form.elements[name].value);
+    const resp = await fetch(`/api/v1/children/${encodeURIComponent(panel.dataset.childId || "")}/policy`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken() },
+      body: JSON.stringify({
+        base_version: Number(panel.dataset.policyVersion || 0),
+        quota_min: { weekday: minutes("quota_weekday_min"), weekend: minutes("quota_weekend_min") },
+        schedule: { weekday: form.elements.weekday_b64.value, weekend: form.elements.weekend_b64.value },
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (resp.status === 401) {
+      window.location.reload(); // the page redirects to the login form and back
+      return;
+    }
+    if (!resp.ok) {
+      const wait = resp.headers.get("Retry-After") || "60";
+      const texts = {
+        403: panel.dataset.errCsrf,
+        409: panel.dataset.errConflict,
+        422: panel.dataset.errMsg,
+        429: (panel.dataset.errTooMany || "").replace("{seconds}", wait),
+      };
+      showInlineError(panel, texts[resp.status] || panel.dataset.errNetwork || "");
+      return;
+    }
+    panel.dataset.policyVersion = String((await resp.json()).version);
+    const error = panel.querySelector("[data-inline-error]");
+    if (error) error.remove();
+    const banner = document.createElement("div");
+    banner.className = "toast toast-success";
+    banner.setAttribute("role", "status");
+    banner.setAttribute("data-inline-saved", "1");
+    banner.textContent = panel.dataset.msgSaved || "";
+    panel.prepend(banner);
+    banner.scrollIntoView({ block: "nearest" });
+  }
+
   function showInlineError(panel, message) {
     let banner = panel.querySelector("[data-inline-error]");
     if (!banner) {
@@ -44,6 +86,7 @@
       panel.prepend(banner);
     }
     banner.textContent = message;
+    banner.scrollIntoView({ block: "nearest" });
   }
 
   function setRovingTab(cells, activeBtn) {
@@ -160,6 +203,18 @@
       form.addEventListener("submit", async (ev) => {
         ev.preventDefault();
         syncHidden();
+        if (panel.dataset.apiMode === "1") {
+          const submit = form.querySelector('button[type="submit"]');
+          if (submit) submit.disabled = true;
+          try {
+            await saveToApi(panel, form);
+          } catch {
+            showInlineError(panel, panel.dataset.errNetwork || "");
+          } finally {
+            if (submit) submit.disabled = false;
+          }
+          return;
+        }
         const url = form.getAttribute("hx-post") || form.getAttribute("action") || window.location.href;
         const body = new URLSearchParams(new FormData(form));
         try {

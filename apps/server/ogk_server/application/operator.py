@@ -4,17 +4,17 @@ There is no admin account (spec T-085 §3.10 item 2): the operator runs the CLI 
 the ``ogk`` system user (``sudo -u ogk``). Each change is audited with ``via = "cli"`` and the
 Linux user who ran ``sudo`` (``operator``); the sudo log is the authoritative record. The parent
 sees ``device.revoked`` on the child's audit page (NT5), without the ``operator`` name: the family
-learns that the organization acted, not which employee (T-047, option C). ``account.unlocked``
-(target ``parent:<id>``) is on no page yet: the audit page lists ``child:`` and ``device:`` rows only
-(review #138). No command shows children's data, emails or secrets.
+learns that the organization acted, not which employee (T-047, option C). ``account.unlocked`` and
+``account.mail_limits_reset`` (target ``parent:<id>`` or ``mail:signup``) are on no page yet: the audit
+page lists ``child:`` and ``device:`` rows only (review #138). No command shows children's data, emails or secrets.
 
 ``delete-account`` (T-046, T-085 §3.10 item 2) works in two phases, so no PC is left half-removed and
 none has to guess from an ambiguous ``401`` (T-084 Rule 2). Phase 1 (``RequestAccountDeletion``) marks
-the account, ends its sessions and pairing codes and unbinds every child from every PC with a signed
-``deprovision``; phase 2 (``DeleteMarkedAccounts``, a step of the retention round) deletes the account
-once every one of its devices is revoked.
+the account, ends its sessions, pairing codes and live mail links and unbinds every child from every
+PC with a signed ``deprovision``; phase 2 (``DeleteMarkedAccounts``, a step of the retention round)
+deletes the account once every one of its devices is revoked.
 
-Owner: SV-Server · Task: T-046, T-047, T-050
+Owner: SV-Server · Task: T-046, T-047, T-050, T-085
 """
 
 from __future__ import annotations
@@ -27,8 +27,20 @@ from datetime import date, timedelta
 from ogk_core.domain.clock import Clock
 
 from ogk_server.application.command_envelope import CommandSigner
-from ogk_server.application.ports import Actor, ChainReport, DeviceSummary, EmailLookup, UnitOfWork
+from ogk_server.application.mail_messages import MailTexts
+from ogk_server.application.ports import (
+    Actor,
+    ChainReport,
+    DeviceSummary,
+    EmailLookup,
+    EncryptedColumn,
+    FieldCipher,
+    FieldDecryptError,
+    MailSender,
+    UnitOfWork,
+)
 from ogk_server.application.removals import DEPROVISIONED, finished, remove_binding, retire_device
+from ogk_server.application.totp_settings import TOTP_DISABLED, clear_second_factor
 
 DELETION_REQUESTED = "account.deletion_requested"
 
@@ -98,6 +110,59 @@ class UnlockParent:
 
 
 @dataclass(frozen=True)
+class TotpDisabled:
+    disabled: bool  # False: unknown email or TOTP already off, and nothing was written
+    mailed: bool = False
+
+
+class OperatorDisableTotp:
+    """For a parent who lost both the phone and the recovery codes (spec T-085 §3.10 item 2, T-099).
+
+    Clears the second factor and ends every session and pending step; the password stays. The parent
+    gets a mail, so someone who did not ask for it learns at once. The mail comes after the commit and
+    its failure changes nothing: the operator is told. The operator checks who is asking first, never
+    by email alone.
+    """
+
+    def __init__(
+        self,
+        uow: UnitOfWork,
+        emails: EmailLookup,
+        cipher: FieldCipher,
+        mailer: MailSender | None,
+        texts: MailTexts,
+        clock: Clock,
+        sudo_user: str | None,
+    ) -> None:
+        self._uow = uow
+        self._emails = emails
+        self._cipher = cipher
+        self._mailer = mailer
+        self._texts = texts
+        self._clock = clock
+        self._note = operator_note(sudo_user)
+
+    async def __call__(self, email: str) -> TotpDisabled:
+        async with self._uow as u:
+            parent = await u.parents.get_by_email_hash(self._emails.hash(email))
+            if parent is None or not parent.totp_enabled:
+                return TotpDisabled(False)
+            await clear_second_factor(u, parent)
+            await u.sessions.delete_all_of(parent.id)
+            await u.audit.append(Actor.system(), None, TOTP_DISABLED, f"parent:{parent.id}", new=self._note)
+            email_enc = await u.parents.get_email_enc(parent.id)
+            now = self._clock.wall()
+            await u.commit()
+        if self._mailer is None or email_enc is None:
+            return TotpDisabled(True)
+        try:
+            stored = self._cipher.decrypt(EncryptedColumn.PARENT_EMAIL, parent.id, email_enc)
+        except FieldDecryptError:  # the data key was lost: the command must still work (spec T-099 §8)
+            return TotpDisabled(True)
+        return TotpDisabled(True, await self._mailer.send(self._texts.totp_disabled(stored, parent.locale, now), None))
+
+
+@dataclass(frozen=True)
 class DeletionStatus:
     """What ``delete-account`` may print: counts and device ids, never a name, a host name or an email."""
 
@@ -117,13 +182,13 @@ class DeletionStatus:
 class RequestAccountDeletion:
     """Phase 1 of ``delete-account``; with ``confirm=False`` a dry run that only counts (spec T-046 §2).
 
-    One write transaction: mark the account (login refused from now on), delete its sessions and unused
-    pairing codes, and unbind every child of the family from every PC through ``remove_binding`` (one
-    ``device_removal`` and one signed ``deprovision`` each), so each PC becomes idle, cleans up and is
-    revoked by its ``done`` acks. A PC already idle with nothing left to do is revoked at once. Audited
-    once, as ``account.deletion_requested``. Running it again changes nothing and reports the devices
-    that are still active. The CLI process cannot push over the server's WebSockets: each PC gets its
-    ``deprovision`` at its next heartbeat (about a minute).
+    One write transaction: mark the account (login refused from now on), delete its sessions, unused pairing
+    codes and live reset and signup links (T-085 §3.10), and unbind every child of the family from every PC
+    through ``remove_binding`` (one ``device_removal`` and one signed ``deprovision`` each), so each PC
+    becomes idle, cleans up and is revoked by its ``done`` acks. A PC already idle with nothing left to do
+    is revoked at once. Audited once, as ``account.deletion_requested``. Running it again changes nothing
+    and reports the devices that are still active. The CLI process cannot push over the server's WebSockets:
+    each PC gets its ``deprovision`` at its next heartbeat (about a minute).
     """
 
     def __init__(
@@ -138,12 +203,13 @@ class RequestAccountDeletion:
     async def __call__(self, email: str, confirm: bool) -> DeletionStatus:
         system = Actor.system()
         async with self._uow as u:
-            parent = await u.parents.get_by_email_hash(self._emails.hash(email))
+            email_hash = self._emails.hash(email)
+            parent = await u.parents.get_by_email_hash(email_hash)
             if parent is None:
                 return DeletionStatus(found=False)
             requested, marked = parent.deletion_requested_at is not None, False
             if confirm:
-                marked = await self._phase_one(u, parent.id)
+                marked = await self._phase_one(u, parent.id, email_hash)
                 requested = True
             status = await _status(u, parent.id, requested, marked)
             if confirm:
@@ -154,12 +220,14 @@ class RequestAccountDeletion:
                 await u.commit()
         return status
 
-    async def _phase_one(self, u: UnitOfWork, parent_id: uuid.UUID) -> bool:
+    async def _phase_one(self, u: UnitOfWork, parent_id: uuid.UUID, email_hash: str) -> bool:
         now = self._clock.wall()
         system = Actor.system()
         marked = await u.parents.mark_for_deletion(parent_id, now, system)
         await u.sessions.delete_all_of(parent_id)
         await u.enroll_codes.delete_unused_of_parent(parent_id, system)
+        await u.password_resets.delete_live_for_parent(parent_id, now)
+        await u.signup_requests.delete_live_for_email(email_hash, now)
         for device_id, child_id in await u.profiles.bindings_of_parent(parent_id, system):
             await u.profiles.unbind(device_id, child_id, system)
             await remove_binding(u, self._signer, device_id, child_id, now)
@@ -244,3 +312,33 @@ class VerifyAudit:
             return False
         pruned = await r.audit.latest_prune()
         return pruned is not None and anchor.seq <= pruned[0]
+
+
+class ResetMailLimits:
+    """Let one address get mail again: delete its used and expired link rows (spec T-085 §2.3, D7, D8).
+
+    With an account, its ``password_reset`` rows go (the per-account 20/day count); without one, the
+    address's ``signup_request`` rows (the 3/day count). A live link stays, and no link or mail is
+    made. One audit row either way (target ``parent:<id>`` or ``mail:signup``, never the email), and
+    the caller prints the same line, so the CLI does not confirm who has an account.
+    """
+
+    def __init__(self, uow: UnitOfWork, emails: EmailLookup, clock: Clock, sudo_user: str | None) -> None:
+        self._uow = uow
+        self._emails = emails
+        self._clock = clock
+        self._note = operator_note(sudo_user)
+
+    async def __call__(self, email: str) -> None:
+        email_hash = self._emails.hash(email)
+        async with self._uow as u:
+            now = self._clock.wall()
+            parent = await u.parents.get_by_email_hash(email_hash)
+            if parent is not None:
+                await u.password_resets.delete_spent_for_parent(parent.id, now)
+                target = f"parent:{parent.id}"
+            else:
+                await u.signup_requests.delete_spent_for_email(email_hash, now)
+                target = "mail:signup"
+            await u.audit.append(Actor.system(), None, "account.mail_limits_reset", target, new=self._note)
+            await u.commit()

@@ -10,21 +10,25 @@
 </head>
 <body>
   <header class="topbar">
-    <a class="brand" href="/web/demo/today">{{ t('app.name') }}</a>
+    <a class="brand" href="{{ urls.home if urls else '/' }}">{{ t('app.name') }}</a>
     {% if not hide_nav %}
     {% if layout and layout.children %}
     <div class="lang-switch" role="group" aria-label="{{ t('dash.nav.children') }}">
       {% for child in layout.children %}
-      <a class="lang-pill" href="/web/demo/today" {% if child.id == layout.active_child_id %}aria-current="true"{% endif %}>{{ child.name }}</a>
+      <a class="lang-pill" href="{{ urls.children.get(child.id, urls.today) }}" {% if child.id == layout.active_child_id %}aria-current="true"{% endif %}>{{ child.name }}</a>
       {% endfor %}
     </div>
     {% endif %}
     <nav class="nav-links" aria-label="{{ t('dash.nav.label') }}">
-      <a class="nav-link" href="/web/demo/today" {% if active_nav == 'today' %}aria-current="page"{% endif %}>{{ t('dash.nav.today') }}</a>
-      <a class="nav-link" href="/web/demo/schedule" {% if active_nav == 'schedule' %}aria-current="page"{% endif %}>{{ t('dash.nav.schedule') }}</a>
-      <a class="nav-link" href="/web/demo/rules" {% if active_nav == 'rules' %}aria-current="page"{% endif %}>{{ t('dash.nav.rules') }}</a>
+      <a class="nav-link" href="{{ urls.today }}" {% if active_nav == 'today' %}aria-current="page"{% endif %}>{{ t('dash.nav.today') }}</a>
+      <a class="nav-link" href="{{ urls.schedule }}" {% if active_nav == 'schedule' %}aria-current="page"{% endif %}>{{ t('dash.nav.schedule') }}</a>
+      <a class="nav-link" href="{{ urls.rules }}" {% if active_nav == 'rules' %}aria-current="page"{% endif %}>{{ t('dash.nav.rules') }}</a>
+      {% if urls and urls.security %}
+      <a class="nav-link" href="{{ urls.security }}" {% if active_nav == 'security' %}aria-current="page"{% endif %}>{{ t('dash.nav.security') }}</a>
+      {% endif %}
     </nav>
     {% endif %}
+    {% if csrf_token %}
     <div class="lang-switch topbar-lang" role="group" aria-label="{{ t('tray.menu.language') }}">
       <form class="lang-switch" method="post" action="/web/prefs/locale" data-lang-form>
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -47,12 +51,17 @@
         >{{ t('tray.lang_code.en') }}</button>
       </form>
     </div>
+    {% if signed_in %}
+    <button class="lang-pill" type="button" data-logout data-err-network="{{ t('dash.err.network') }}">{{ t('dash.nav.logout') }}</button>
+    {% endif %}
+    {% endif %}
   </header>
   <main class="container">
     <div id="toast-region">{% if toast %}{% include '_toast.html' %}{% endif %}</div>
     {% block content %}{% endblock %}
   </main>
   <script src="/web/static/lang_switch.js" defer></script>
+  {% if signed_in %}<script src="/web/static/logout.js" defer></script>{% endif %}
   {% block scripts %}{% endblock %}
 </body>
 </html>

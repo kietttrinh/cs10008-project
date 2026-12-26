@@ -8,12 +8,16 @@ confirm an email. A fourth key, the *data* key, encrypts the ``*_enc`` columns w
 (spec T-051); it must differ from the lookup key, so one leaked file never opens both. A key file
 holds 32 raw bytes, is readable by its owner only (``chmod 600``) and is never committed (04 §5.1).
 
-Owner: SV-Server · Task: T-011, T-046, T-050, T-051, T-094
+Mail (spec T-085 §3.16): ``OGK_SMTP_HOST`` turns mail on; the SMTP password lives in a file with
+the same checks as a key file. Registration needs mail, because the email is proven first (§3.4).
+
+Owner: SV-Server · Task: T-011, T-046, T-050, T-051, T-094, T-085
 """
 
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import os
 import stat
 from dataclasses import dataclass, field
@@ -21,12 +25,15 @@ from ipaddress import IPv4Address
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from ogk_core.protocol.messages import KID_PATTERN
-from pydantic import Field, IPvAnyAddress, field_validator
+from pydantic import Field, IPvAnyAddress, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
+
+from ogk_server.application.emails import is_valid_email
 
 ED25519_RAW_KEY_LEN = 32
 LOOKUP_KEY_LEN = 32  # HMAC-SHA256 key of the email lookup hash (spec T-050 D2)
@@ -34,6 +41,8 @@ DATA_KEY_LEN = 32  # AES-256-GCM key of the *_enc columns (spec T-051)
 DEFAULT_MAX_BODY_BYTES = 262_144  # the Caddy ``request_body max_size`` of 05 §3
 _LOCAL_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})  # plain http allowed: local development only
 _DEFAULT_PORTS = {"http": 80, "https": 443}
+SMTP_PASSWORD_MAX_BYTES = 1024
+OPERATOR_CONTACT_MAX = 200
 
 
 class KeyFileError(ValueError):
@@ -79,6 +88,29 @@ class Settings(BaseSettings):
     nt6_file: Path = DATA_DIR / "nt6_allowlist.json"
     log_level: Literal["DEBUG", "INFO", "WARNING"] = "INFO"
     max_body_bytes: int = Field(default=DEFAULT_MAX_BODY_BYTES, ge=1024, le=16 * 1024 * 1024)
+    # Parent signup and password reset by email (spec T-085 §3.4, §3.8, §3.16, §3.18).
+    registration: Literal["open", "closed"] = "open"
+    smtp_host: str | None = Field(default=None, min_length=1, max_length=253)
+    smtp_port: int = Field(default=587, ge=1, le=65_535)
+    smtp_security: Literal["starttls", "tls", "none"] = "starttls"
+    smtp_username: str | None = Field(default=None, min_length=1, max_length=254)
+    smtp_from: str | None = Field(default=None, max_length=254)
+    smtp_password_file: Path | None = None
+    operator_contact: str | None = Field(default=None, min_length=1, max_length=OPERATOR_CONTACT_MAX)
+    mail_timezone: str = "Asia/Ho_Chi_Minh"
+    mail_quota_signup_day: int = Field(default=50, ge=1, le=10_000)
+    mail_quota_reset_day: int = Field(default=100, ge=1, le=10_000)
+    signup_per_ip_hour: int = Field(default=10, ge=1, le=1_000)
+
+    @property
+    def mail_enabled(self) -> bool:
+        """Mail is configured: password reset works, and registration may (§3.4)."""
+        return self.smtp_host is not None
+
+    @property
+    def registration_open(self) -> bool:
+        """``open`` without SMTP behaves as ``closed``: the email could not be proven."""
+        return self.registration == "open" and self.mail_enabled
 
     @field_validator("database_url")
     @classmethod
@@ -99,6 +131,68 @@ class Settings(BaseSettings):
         if not value.startswith("https://") and host not in _LOCAL_HOSTS:
             raise ValueError("OGK_PUBLIC_ORIGIN must use https (plain http only for 127.0.0.1, ::1, localhost)")
         return value
+
+    @field_validator("smtp_from", "operator_contact")
+    @classmethod
+    def _one_line(cls, value: str | None) -> str | None:
+        """Printed into mail headers and bodies: no CR, LF or other control character."""
+        if value is not None and any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+            raise ValueError("must be a single line")
+        return value
+
+    @field_validator("smtp_from")
+    @classmethod
+    def _address(cls, value: str | None) -> str | None:
+        """The same shape as a parent's email: ``Name<x@y>`` would break the envelope and Message-ID."""
+        if value is not None and not is_valid_email(value):
+            raise ValueError("OGK_SMTP_FROM must be a plain lower-case address such as ogk@org.example")
+        return value
+
+    @field_validator("smtp_username")
+    @classmethod
+    def _ascii_username(cls, value: str | None) -> str | None:
+        """``smtplib`` encodes AUTH PLAIN/LOGIN as ASCII: a non-ASCII user would raise on every mail."""
+        if value is not None and not value.isascii():
+            raise ValueError("OGK_SMTP_USERNAME must be ASCII")
+        return value
+
+    @field_validator("mail_timezone")
+    @classmethod
+    def _timezone(cls, value: str) -> str:
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ValueError("OGK_MAIL_TIMEZONE must be an IANA time zone such as Asia/Ho_Chi_Minh") from None
+        return value
+
+    @model_validator(mode="after")
+    def _mail_complete(self) -> Settings:
+        """With SMTP: a sender, an operator contact, a password with a user name, TLS unless loopback."""
+        if self.smtp_host is None:
+            return self
+        if self.smtp_from is None or self.operator_contact is None:
+            raise ValueError("OGK_SMTP_FROM and OGK_OPERATOR_CONTACT are required when OGK_SMTP_HOST is set")
+        if (self.smtp_username is None) != (self.smtp_password_file is None):
+            raise ValueError("OGK_SMTP_USERNAME and OGK_SMTP_PASSWORD_FILE go together")
+        if self.smtp_security == "none" and not _loopback_ip(self.smtp_host):
+            raise ValueError("OGK_SMTP_SECURITY=none needs a literal loopback IP address as OGK_SMTP_HOST")
+        expected = _WELL_KNOWN_SMTP_PORTS.get(self.smtp_port)
+        if expected is not None and self.smtp_security != expected:
+            raise ValueError(f"OGK_SMTP_PORT={self.smtp_port} needs OGK_SMTP_SECURITY={expected}")
+        return self
+
+
+# Submission ports with a fixed TLS mode (RFC 8314 §3.3, RFC 6409): a mismatch only shows up as a
+# timeout or a TLS error on the first mail, so it is refused at startup (review #145).
+_WELL_KNOWN_SMTP_PORTS: dict[int, Literal["starttls", "tls"]] = {465: "tls", 587: "starttls"}
+
+
+def _loopback_ip(host: str) -> bool:
+    """A literal loopback address only: a name such as ``localhost`` could resolve elsewhere."""
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def canonical_origin(value: str) -> str | None:
@@ -151,7 +245,32 @@ def load_signing_key(path: Path) -> Ed25519PrivateKey:
 
 
 def load_raw_key(path: Path, length: int) -> bytes:
-    """Read a key file of exactly ``length`` raw bytes; on POSIX refuse a file others can read.
+    """Read a key file of exactly ``length`` raw bytes; on POSIX refuse a file others can read."""
+    raw = _read_owner_only(path, length + 1)  # one extra byte reveals a too-long file
+    if len(raw) != length:
+        raise KeyFileError(f"key file must hold exactly {length} raw bytes: {path}")
+    return raw
+
+
+def load_smtp_password(settings: Settings) -> str | None:
+    """The SMTP password (trailing newline removed), or None when no file is set (spec T-085 §3.16)."""
+    path = settings.smtp_password_file
+    if path is None:
+        return None
+    raw = _read_owner_only(path, SMTP_PASSWORD_MAX_BYTES + 1)
+    try:
+        password = raw.decode("utf-8").rstrip("\r\n")
+    except UnicodeDecodeError:
+        raise KeyFileError(f"SMTP password file must be UTF-8 text: {path}") from None
+    if not password or len(raw) > SMTP_PASSWORD_MAX_BYTES:
+        raise KeyFileError(f"SMTP password file must hold 1 to {SMTP_PASSWORD_MAX_BYTES} bytes: {path}")
+    if not password.isascii():  # smtplib encodes AUTH PLAIN/LOGIN as ASCII and would raise per mail
+        raise KeyFileError(f"SMTP password must be ASCII: {path}")
+    return password
+
+
+def _read_owner_only(path: Path, limit: int) -> bytes:
+    """At most ``limit`` bytes of a regular file that only its owner can read (POSIX).
 
     ``fstat`` on the open file (not ``stat`` on the path) so the checked file is the one read.
     Windows has no POSIX modes; protect the file with an ACL there (SYSTEM/Administrators only).
@@ -163,7 +282,7 @@ def load_raw_key(path: Path, length: int) -> bytes:
                 raise KeyFileError(f"key file is not a regular file: {path}")
             if os.name == "posix" and info.st_mode & 0o077:
                 raise KeyFileError(f"key file must be readable by its owner only (chmod 600): {path}")
-            raw = file.read(length + 1)  # one extra byte reveals a too-long file
+            return file.read(limit)
     except FileNotFoundError:
         raise KeyFileError(f"key file not found: {path}") from None
     except IsADirectoryError:
@@ -172,9 +291,6 @@ def load_raw_key(path: Path, length: int) -> bytes:
         if path.is_dir():  # Windows raises PermissionError, not IsADirectoryError, for a folder
             raise KeyFileError(f"key file is not a regular file: {path}") from None
         raise KeyFileError(f"key file cannot be read by the server user: {path}") from None
-    if len(raw) != length:
-        raise KeyFileError(f"key file must hold exactly {length} raw bytes: {path}")
-    return raw
 
 
 def load_server_keys(settings: Settings) -> ServerKeys:
