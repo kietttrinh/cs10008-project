@@ -21,6 +21,10 @@ from tray.windows.blocked_presenter import BlockedPresenter
 from tray.windows.blocked_window import BlockedWindow
 from tray.windows.grace_presenter import GracePresenter
 from tray.windows.grace_window import GraceWindow
+from tray.windows.lock_presenter import LockScreenPresenter
+from tray.windows.lock_window import LockScreenWindow
+from tray.windows.request_dialog import RequestDialog
+from tray.windows.request_presenter import RequestKind, RequestPresenter
 from tray.windows.today_presenter import TodayPresenter
 
 VIEW_ACTIONS = ("today", "rules", "changes")
@@ -41,7 +45,8 @@ class TrayApp(QObject):
     """Thin Qt adapter: displays presenter output and emits signals; never decides. Owner: SV-UI · Task: T-016"""
 
     open_view = Signal(str)
-    child_request = Signal(str, str)
+    child_request_submitted = Signal(object)
+    lock_screen_shown = Signal(int)
 
     def __init__(
         self,
@@ -64,14 +69,20 @@ class TrayApp(QObject):
         self.icon.setContextMenu(self.menu)
         self.popup = TrayPopup(
             on_view=self.open_view.emit,
-            on_request=lambda kind: self.child_request.emit(kind, ""),
+            on_request=self._on_request_action,
             on_switch_lang=self.switch,
             app_icon=tray_icon,
         )
         self.blocked_window = BlockedWindow(BlockedPresenter(tr))
-        self.blocked_window.wrong_block_clicked.connect(lambda subj: self.child_request.emit("wrong_block", subj))
+        self.blocked_window.wrong_block_clicked.connect(lambda subj: self.open_request("wrong_block", subj))
         self.grace_window = GraceWindow(GracePresenter(tr))
-        self.grace_window.more_time_clicked.connect(lambda: self.child_request.emit("more_time", ""))
+        self.grace_window.more_time_clicked.connect(lambda: self.open_request("more_time"))
+        self.request_dialog = RequestDialog(RequestPresenter(tr))
+        self.request_dialog.request_submitted.connect(self.child_request_submitted.emit)
+        self.lock_window = LockScreenWindow(LockScreenPresenter(tr))
+        self.lock_window.more_time_clicked.connect(lambda: self.open_request("more_time"))
+        self.lock_window.switch_lang_clicked.connect(self.switch)
+        self.lock_window.lock_shown.connect(self.lock_screen_shown.emit)
         self.icon.activated.connect(self._on_activated)
         tr.on_change(lambda _loc: self.retranslate())
         self.retranslate()
@@ -84,7 +95,7 @@ class TrayApp(QObject):
         self.menu.addSeparator()
         for name in REQUEST_ACTIONS:
             act = self.menu.addAction("")
-            act.triggered.connect(lambda _checked=False, n=name: self.child_request.emit(n, ""))
+            act.triggered.connect(lambda _checked=False, n=name: self._on_request_action(n))
             self.actions[name] = act
         self.menu.addSeparator()
         self.lang_menu = self.menu.addMenu("")
@@ -95,6 +106,23 @@ class TrayApp(QObject):
             self.lang_group.addAction(act)
             act.triggered.connect(lambda _checked=False, c=code: self.switch(c))
             self.lang_actions[code] = act
+
+    def _on_request_action(self, name: str) -> None:
+        if name == "more_time" or name == "wrong_block":
+            self.open_request(name)
+
+    def open_request(self, kind: RequestKind, subject: str = "") -> None:
+        """Open RequestDialog for the child; requests leave the tray only via child_request_submitted."""
+        self.request_dialog.open_request(kind, subject)
+
+    def on_disconnected(self) -> None:
+        """Release local pending lock and dismiss overlay lock when the service bridge disconnects."""
+        self.request_dialog.on_disconnected()
+        self.lock_window.on_disconnected()
+
+    def on_request_send_failed(self, kind: RequestKind) -> None:
+        """Show inline retryable error when a submitted ChildRequest fails to send."""
+        self.request_dialog.show_send_failed(kind)
 
     def _on_menu_view(self, name: str) -> None:
         if name == "today":
@@ -121,6 +149,8 @@ class TrayApp(QObject):
         self.blocked_window.retranslate()
         self.popup.refresh_today(self.today_presenter.snapshot())
         self.grace_window.retranslate()
+        self.request_dialog.retranslate()
+        self.lock_window.retranslate()
 
     def switch(self, code: str) -> None:
         self.tr.set_locale(code)
@@ -138,7 +168,13 @@ class TrayApp(QObject):
             self.icon.setToolTip(effect.tooltip)
         self.popup.refresh(self.presenter.popup_snapshot())
         if effect.toast is not None:
-            self.icon.showMessage(*effect.toast, self.icon.icon())
+            displayed_in_dialog = (
+                isinstance(msg, ipc.RequestUpdate)
+                and self.request_dialog.isVisible()
+                and msg.kind == self.request_dialog.presenter.kind
+            )
+            if not displayed_in_dialog:
+                self.icon.showMessage(*effect.toast, self.icon.icon())
         if effect.blocked is not None:
             self.blocked_window.open_decision(effect.blocked)
         if effect.grace is not None:
@@ -147,6 +183,13 @@ class TrayApp(QObject):
         if effect.close_grace:
             self.blocked_window.dismiss()
             self.grace_window.dismiss()
+        if effect.request_update is not None:
+            self.request_dialog.show_update(effect.request_update)
+            self.lock_window.show_request_update(effect.request_update)
+        if effect.show_lock_screen is not None:
+            self.lock_window.show_lock(effect.show_lock_screen)
+        if effect.clear_lock_screen is not None:
+            self.lock_window.clear_lock(effect.clear_lock_screen)
         if effect.lock_workstation and self._on_lock is not None:
             self._on_lock()
 
