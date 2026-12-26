@@ -191,6 +191,24 @@ def test_missing_or_corrupt_floor_loads_as_zero(tmp_path: Path, raw: bytes | Non
     assert PolicyCache(tmp_path / "policy.json").load_floor() == 0
 
 
+def test_policy_floor_is_per_child(tmp_path: Path) -> None:
+    """Two children in one folder must each keep their own rollback floor."""
+    policies = tmp_path / "policies"
+    an_id = "11111111-1111-4111-8111-111111111111"
+    minh_id = "22222222-2222-4222-8222-222222222222"
+    an_cache = PolicyCache(policies / f"{an_id}.json")
+    minh_cache = PolicyCache(policies / f"{minh_id}.json")
+
+    an_cache.save_floor(10)
+    minh_cache.save_floor(2)
+
+    assert an_cache.load_floor() == 10
+    assert minh_cache.load_floor() == 2
+    assert json.loads((policies / f"{an_id}.floor").read_bytes()) == {"version": 10}
+    assert json.loads((policies / f"{minh_id}.floor").read_bytes()) == {"version": 2}
+    assert not (policies / "policy.floor").exists()
+
+
 def test_replace_retries_a_transient_permission_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Windows answers "access denied" while another writer is replacing the same file: retry, then succeed."""
     cache = PolicyCache(tmp_path / "policy.json")
