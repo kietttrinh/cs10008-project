@@ -1,4 +1,4 @@
-<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: ac5eddcebc59dfddacec19b3b7ff6ed9128c9b1e99cc74e0ec9401b682a4dc8a — update this file whenever the source changes -->
+<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 46b3db512d81ecbdce0bd0f67e1ed59fca7dd5e5ad7d0991ef35ff5ed8bccf89 — update this file whenever the source changes -->
 # 03 — Analysing the project from a Computer Networks perspective
 
 > This is the **main grading focus** ("systems and network programming techniques"). Each OGK feature is dissected along the layered model, with real byte counts and references to the lecture slides of **Kurose & Ross, *Computer Networking: A Top-Down Approach*, v9.0** in the form `[Ch-slide]`, e.g. `[2-76]` = Chapter 2, slide 76.
@@ -831,11 +831,11 @@ The agent sends one `POST /devices/{did}/profiles` on its open HTTP/2 connection
 
 ### 10.11 The server's notices for the child (T-108)
 
-The agent sends `GET /notices` on its open HTTP/2 connection `[2-25]`, `[2-49]`. Measured response bodies: 14 B with nothing to report, 94 B with one notice, 256 B with three, 4 063 B at the maximum of 50. Even the maximum fits the initial window of 10 segments (≈ 14 KB, `[3-122]`), so the answer costs 1 RTT; a cold connection adds 2 RTT (TCP + TLS 1.3, `[3-104]`).
+The agent (its part: #143) sends `GET /notices` on its open HTTP/2 connection `[2-25]`, `[2-49]`. Measured response bodies: 14 B with nothing to report, 89–95 B with one notice, 252 B with one of each kind, at most 4 113 B with 50. On Ethernet, with one notice, the request is ≈ 416 B and the answer ≈ 228 B (TLS records measured, lower layers calculated). Even the maximum fits the initial window of 10 segments (≈ 14 KB, `[3-119]`…`[3-122]`), so the answer costs 1 RTT; a cold connection adds 2 RTT (TCP + TLS 1.3, `[3-104]`).
 
-**Frequency.** The agent asks once after it starts, then only when the child opens the tab and its copy is over 5 minutes old. There is no polling, so the cost is negligible next to 1 440 heartbeats a day.
+**Frequency.** The agent asks once after it starts, then only when the child opens the tab and its copy is over 5 minutes old. There is no polling: 10 calls a day cost ≈ 8 KB, under 0.5 % of the heartbeat traffic (≈ 1.7 MB).
 
-**Reliability.** The GET writes nothing, so a retry after a lost answer is safe. Over the limit, 429 carries `Retry-After` in seconds. There is no `ETag`: the answer is so small that a 304 would save almost nothing.
+**Reliability.** The GET writes nothing, so a retry after a lost answer is safe. Over the limit, 429 carries `Retry-After` in seconds. There is no `ETag`: the agent asks rarely and the answer is usually small, so a 304 would save little (at most ≈ 4 KB a call).
 
 ## 11. Wireshark labs
 

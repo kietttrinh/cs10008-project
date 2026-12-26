@@ -61,7 +61,7 @@ None. The server sends codes; the four tray strings are proposed in the Client s
 ## 4. Network analysis
 | Layer | Protocol | Size / frequency | Impact |
 |---|---|---|---|
-| Application | HTTPS `GET /api/v1/notices`, device Bearer | Response body ≈ 90 B per notice: usually < 1 KB, at most ≈ 4.5 KB (50 rows) | Background; not on the heartbeat, policy or command path |
+| Application | HTTPS `GET /api/v1/notices`, device Bearer | Response body ≈ 90 B per notice: usually < 1 KB, at most ≈ 4.1 KB (50 rows) | Background; not on the heartbeat, policy or command path |
 | Transport | TCP 443, TLS 1.3, the agent's kept-alive connection | Fits the initial window of 10 segments (≈ 14 KB) | 1 RTT warm; about 3 RTT cold (TCP, TLS, HTTP) |
 | Frequency | Client spec §2.2: once after start, then when the tab is opened and the copy is over 5 min old | No idle polling | Negligible next to 1 440 heartbeats a day |
 
@@ -111,3 +111,4 @@ Residual: on a shared PC, both siblings see that PC's clock and quota notices. T
 - 2026-12-26: approved. Steps 1–5 done, test first. The model tests are the file of #147, byte for byte, so the two PRs merge without a conflict.
 - 2026-12-26: checklist of 04 §6 walked by hand on the diff, no finding; the `sec-review` and `net-review` agents have not run yet (before the PR). Open for the PR: CI runs `check_privacy.py --base`, which wants `PRIVACY.md` in any PR that changes `messages.py`, so D2 cannot stay as it is unless #147 merges first.
 - 2026-12-26: **D2 revised by the owner:** this PR edits `PRIVACY.md` §4 too (the route exists, no screen yet), because of that guard. #147 still updates it when the child can see the notices, so `CONSENT_VERSION` changes twice.
+- 2026-12-26: security, privacy and network reviews run on `dd5a8be9`: no defect in the code. Fixed: AC7 now has tests for a sibling bound only to another PC and for a child removed from a PC still in use (they fail when the check is weakened to "same family"); 03 §10.11 sizes, slide reference and daily cost.

@@ -830,11 +830,11 @@ Agent gửi một `POST /devices/{did}/profiles` trên kết nối HTTP/2 đang 
 
 ### 10.11 Thông báo của server cho trẻ (T-108)
 
-Agent gửi `GET /notices` trên kết nối HTTP/2 đang mở `[2-25]`, `[2-49]`. Body phản hồi đo được: 14 B khi không có gì, 94 B với một thông báo, 256 B với ba, 4 063 B ở mức tối đa 50. Mức tối đa vẫn nằm gọn trong cửa sổ khởi đầu 10 segment (≈ 14 KB, `[3-122]`), nên câu trả lời chỉ tốn 1 RTT; kết nối lạnh cộng thêm 2 RTT (TCP + TLS 1.3, `[3-104]`).
+Agent (phần trên máy: #143) gửi `GET /notices` trên kết nối HTTP/2 đang mở `[2-25]`, `[2-49]`. Body phản hồi đo được: 14 B khi không có gì, 89–95 B với một thông báo, 252 B với mỗi loại một, tối đa 4 113 B với 50. Trên Ethernet, với một thông báo, request ≈ 416 B và phản hồi ≈ 228 B (TLS record đo thật, các tầng dưới tính toán). Mức tối đa vẫn nằm gọn trong cửa sổ khởi đầu 10 segment (≈ 14 KB, `[3-119]`…`[3-122]`), nên câu trả lời chỉ tốn 1 RTT; kết nối lạnh cộng thêm 2 RTT (TCP + TLS 1.3, `[3-104]`).
 
-**Tần suất.** Agent hỏi một lần sau khi khởi động, sau đó chỉ hỏi khi trẻ mở tab và bản đang giữ đã quá 5 phút. Không hỏi định kỳ, nên chi phí không đáng kể so với 1 440 heartbeat mỗi ngày.
+**Tần suất.** Agent hỏi một lần sau khi khởi động, sau đó chỉ hỏi khi trẻ mở tab và bản đang giữ đã quá 5 phút. Không hỏi định kỳ: 10 lần mỗi ngày tốn ≈ 8 KB, dưới 0,5 % lượng heartbeat (≈ 1,7 MB).
 
-**Độ tin cậy.** GET không ghi gì, nên mất phản hồi thì gửi lại an toàn. Nếu quá giới hạn, 429 kèm `Retry-After` tính bằng giây. Không có `ETag`: phản hồi nhỏ tới mức một 304 gần như không tiết kiệm được gì.
+**Độ tin cậy.** GET không ghi gì, nên mất phản hồi thì gửi lại an toàn. Nếu quá giới hạn, 429 kèm `Retry-After` tính bằng giây. Không có `ETag`: agent hỏi ít và phản hồi thường nhỏ, nên một 304 tiết kiệm không đáng kể (nhiều nhất ≈ 4 KB mỗi lần).
 
 ## 11. Bài lab Wireshark
 
