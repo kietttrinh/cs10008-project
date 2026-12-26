@@ -42,6 +42,8 @@ REQUIRED_KEYS: frozenset[str] = frozenset(
     }
 )
 
+OPTIONAL_KEYS: frozenset[str] = frozenset({"sync_blocked_since"})
+
 _CODE_RE = re.compile(r"^[a-z_]{1,32}$")
 _CATEGORY_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 _MAX_FLAGS = 16
@@ -94,7 +96,8 @@ def read_status(path: Path) -> dict[str, Any]:
         data = json.loads(raw.decode("utf-8"))
     except (ValueError, OverflowError, RecursionError) as exc:
         raise StatusUnavailable("status_malformed") from exc
-    if not isinstance(data, dict) or set(data.keys()) != (REQUIRED_KEYS | {"updated_at"}):
+    allowed_keys = REQUIRED_KEYS | OPTIONAL_KEYS | {"updated_at"}
+    if not isinstance(data, dict) or not REQUIRED_KEYS <= set(data.keys()) or not set(data.keys()) <= allowed_keys:
         raise StatusUnavailable("status_invalid_schema")
     updated_at = data.get("updated_at")
     if not isinstance(updated_at, str):
@@ -143,11 +146,16 @@ def format_status(status: Mapping[str, object]) -> str:
         ("budgets_left", budgets_text),
         ("updated_at", str(status.get("updated_at", ""))),
     ]
+    if "sync_blocked_since" in status and status["sync_blocked_since"] is not None:
+        rows.append(("sync_blocked_since", str(status["sync_blocked_since"])))
     return "\n".join(f"{label:<18}: {value}" for label, value in rows)
 
 
 def _validate_status_fields(status: Mapping[str, object]) -> dict[str, Any]:
-    if not isinstance(status, Mapping) or set(status.keys()) != REQUIRED_KEYS:
+    if not isinstance(status, Mapping):
+        raise ValueError("status_keys_mismatch")
+    keys = set(status.keys())
+    if not REQUIRED_KEYS <= keys or not keys <= (REQUIRED_KEYS | OPTIONAL_KEYS):
         raise ValueError("status_keys_mismatch")
 
     phase = status["phase"]
@@ -174,7 +182,7 @@ def _validate_status_fields(status: Mapping[str, object]) -> dict[str, Any]:
 
     budgets_left = _validate_budgets(status["budgets_left"])
 
-    return {
+    validated: dict[str, Any] = {
         "phase": phase,
         "used_sec": used_sec,
         "remaining_sec": remaining_sec,
@@ -186,6 +194,19 @@ def _validate_status_fields(status: Mapping[str, object]) -> dict[str, Any]:
         "gate_open": gate_open,
         "budgets_left": budgets_left,
     }
+    if "sync_blocked_since" in status:
+        validated["sync_blocked_since"] = _validate_optional_timestamp(status["sync_blocked_since"])
+    return validated
+
+
+def _validate_optional_timestamp(value: object) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return _normalise_timestamp(value)
+    if isinstance(value, str):
+        return _normalise_timestamp(datetime.fromisoformat(value))
+    raise ValueError("invalid_sync_blocked_since")
 
 
 def _require_non_negative_int(name: str, value: object) -> int:

@@ -12,6 +12,7 @@ import random
 import sqlite3
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from uuid import UUID
 
 import httpx
@@ -29,6 +30,7 @@ from ogk_agent.service.sync_tls import PinMismatch
 from ogk_agent.service.sync_tls import make_client as make_client
 from ogk_agent.store.outbox import Outbox
 from ogk_agent.store.policy_cache import MAX_CACHE_BYTES
+from ogk_agent.store.sync_state import SyncStateStore
 from ogk_agent.store.tokens import RefreshUncertain, Unauthorized
 
 log = structlog.get_logger()
@@ -43,13 +45,14 @@ _GZIP_THRESHOLD = 1024
 # urgent commands and policy delivery within 60 s (F4.2), so the uploads of one round stop after this long.
 _FLUSH_BUDGET_SEC = 20.0
 _WIRE_FLAGS = ("clock_tamper", "policy_expired", "tls_pin_mismatch", "tray_unavailable")
+_SYNC_BLOCKED_LONG_AFTER = timedelta(days=7)
 
 
 @dataclass(frozen=True, slots=True)
 class HeartbeatStatus:
     """Read usage and policy state together so one heartbeat describes one snapshot.
 
-    Owner: SV-Client · Task: T-014
+    Owner: SV-Client · Task: T-014, T-084
     """
 
     state: str
@@ -57,6 +60,8 @@ class HeartbeatStatus:
     budget_used: Mapping[str, int]
     policy_version: int
     flags: frozenset[str] = frozenset()
+    active_child_id: str | None = None
+    policy_versions: Mapping[str, int] | None = None
 
 
 @dataclass(slots=True)
@@ -141,14 +146,24 @@ class SyncClient(Module):
         self._flush = _FlushState()
         self._pin_mismatch = False
         self._flags: frozenset[str] = frozenset()
-        # The newest server policy version the engine refused. Memory only: after a restart the
-        # agent simply tries once more (no extra file to protect).
         self._last_refused = 0
-        # True only while a server policy is being handed to the engine (see fetch_policy).
+        self._last_refused_by_child: dict[str, int] = {}
+        self._etags: dict[str, str] = {}
+        self._paused_children: set[str] = set()
         self._handing_over = False
+        self._handing_over_child: str | None = None
         self._advertised = 0
+        self._init_sync_state(ctx)
         bus.subscribe(StatusChanged, self._on_status)
         bus.subscribe(PolicyRejected, self._on_policy_rejected)
+
+    def _init_sync_state(self, ctx: AgentContext) -> None:
+        self._state_store = SyncStateStore(ctx.data_dir / "sync_state.json")
+        saved = self._state_store.load()
+        self._had_multiple_profiles = saved.had_multiple_profiles
+        self._contract_v2_seen = saved.contract_v2_seen
+        self._first_unauthorized_at = saved.first_unauthorized_at
+        self._contract_fallback = False
 
     async def _on_status(self, event: StatusChanged) -> None:
         self._flags = event.flags
@@ -158,7 +173,51 @@ class SyncClient(Module):
         # engine may also reject its cache at any other time, and that says nothing about the server's version.
         if self._handing_over:
             version = self._advertised if event.version is None else event.version
-            self._last_refused = max(self._last_refused, version)
+            if self._handing_over_child is not None:
+                prev = self._last_refused_by_child.get(self._handing_over_child, 0)
+                self._last_refused_by_child[self._handing_over_child] = max(prev, version)
+            else:
+                self._last_refused = max(self._last_refused, version)
+
+    def sync_block_code(self) -> str | None:
+        """Return `sync_blocked` or `sync_blocked_long` when sync is blocked by 401 or 422 fallback.
+
+        Owner: SV-Client · Task: T-084
+        """
+        if self._first_unauthorized_at is not None:
+            elapsed = self.ctx.trusted_time.now() - self._first_unauthorized_at
+            return "sync_blocked_long" if elapsed >= _SYNC_BLOCKED_LONG_AFTER else "sync_blocked"
+        if self._contract_fallback:
+            return "sync_blocked"
+        return None
+
+    def sync_blocked_since(self) -> datetime | None:
+        """Trusted UTC timestamp of the first continuous 401, or None when sync is not blocked by 401.
+
+        Owner: SV-Client · Task: T-084
+        """
+        return self._first_unauthorized_at
+
+    def _save_sync_state(self) -> None:
+        try:
+            self._state_store.save(
+                had_multiple_profiles=self._had_multiple_profiles,
+                contract_v2_seen=self._contract_v2_seen,
+                first_unauthorized_at=self._first_unauthorized_at,
+            )
+        except OSError:
+            log.warning("sync_state_save_failed")
+
+    def _note_unauthorized(self) -> None:
+        if self._first_unauthorized_at is None:
+            self._first_unauthorized_at = self.ctx.trusted_time.now()
+            self._save_sync_state()
+        self._code = "sync_blocked_long" if self.sync_block_code() == "sync_blocked_long" else "sync_unauthorized"
+
+    def _clear_unauthorized(self) -> None:
+        if self._first_unauthorized_at is not None:
+            self._first_unauthorized_at = None
+            self._save_sync_state()
 
     async def start(self) -> None:
         """Start a background loop; the agent can run while the server is offline."""
@@ -187,7 +246,7 @@ class SyncClient(Module):
             return HealthReport(ok=False, code="sync_offline")
         if self._policy_task is None or self._policy_task.done():
             return HealthReport(ok=False, code="policy_refresh_stopped")
-        return HealthReport(ok=True, code=self._code)
+        return HealthReport(ok=True, code=self._code, detail=self.sync_block_code() or "")
 
     async def _run(self) -> None:
         failures = 0
@@ -199,7 +258,7 @@ class SyncClient(Module):
                 self._pin_mismatch = True
                 self._code = "tls_pin_mismatch"
             except Unauthorized:
-                self._code = "sync_unauthorized"
+                self._note_unauthorized()
             except RefreshUncertain:
                 self._code = "sync_token_uncertain"
             except EventsRefused:
@@ -214,7 +273,7 @@ class SyncClient(Module):
                 self._code = "sync_offline"
             else:
                 failures = 0
-                self._code = "ok"
+                self._code = "sync_blocked" if self._contract_fallback else "ok"
                 await self._wait_for_heartbeat(max(0, delay - (self.ctx.clock.monotonic() - started)))
                 continue
             failures += 1
@@ -232,33 +291,116 @@ class SyncClient(Module):
         await self._sleep(delay)
 
     async def sync_once(self) -> float:
-        """Run one sync round and return the suggested delay until the next heartbeat."""
+        """Run one sync round (bindings, commands, policies, uploads) and return next delay."""
         status = self._status()
-        code, raw = await self._api.request(
-            "POST", "/heartbeat", limit=_HEARTBEAT_REPLY_BYTES, content=self._heartbeat(status)
-        )
+        self._remember_multi_profile(status)
+        try:
+            heartbeat = await self._send_heartbeat(status)
+        except Unauthorized:
+            self._note_unauthorized()
+            raise
+        self._pin_mismatch = False
+        self._clear_unauthorized()
+        self._update_contract(heartbeat)
+        await self.bus.publish(ServerContact(heartbeat.server_time))
+
+        # Order of one round (T-084 §2): bindings, commands, policies, uploads.
+        self._reconcile_bindings(status, heartbeat)
+        await self._handle_commands(heartbeat.pending_commands)
+        after_commands = self._status() if heartbeat.pending_commands else status
+        policy_error = await self._sync_policies(after_commands, heartbeat)
+        await self._flush_events()
+        if policy_error is not None:
+            raise policy_error
+        return self._next_delay(heartbeat)
+
+    def _remember_multi_profile(self, status: HeartbeatStatus) -> None:
+        if status.policy_versions is not None and len(status.policy_versions) > 1 and not self._had_multiple_profiles:
+            self._had_multiple_profiles = True
+            self._save_sync_state()
+
+    def _use_profile_map(self, status: HeartbeatStatus) -> bool:
+        return status.policy_versions is not None and self._had_multiple_profiles and self._contract_v2_seen
+
+    async def _send_heartbeat(self, status: HeartbeatStatus) -> HeartbeatResponse:
+        send_map = self._use_profile_map(status)
+        try:
+            code, raw = await self._api.request(
+                "POST",
+                "/heartbeat",
+                limit=_HEARTBEAT_REPLY_BYTES,
+                content=self._heartbeat(status, include_map=send_map),
+            )
+        except httpx.HTTPStatusError as exc:
+            if not (send_map and exc.response.status_code == 422):
+                raise
+            code, raw = await self._fallback_scalar_heartbeat(status)
+        if code == 422 and send_map:
+            code, raw = await self._fallback_scalar_heartbeat(status)
         if code != 200:
             raise InvalidResponse("heartbeat_status")
         heartbeat = HeartbeatResponse.model_validate_json(raw)
         if heartbeat.server_time.utcoffset() is None:
             raise InvalidResponse("heartbeat_time")
-        self._pin_mismatch = False
-        await self.bus.publish(ServerContact(heartbeat.server_time))
+        return heartbeat
 
-        # Handle commands first so a policy fetch error cannot block urgent actions or event delivery.
-        await self._handle_commands(heartbeat.pending_commands)
-        policy_error: Exception | None = None
+    async def _fallback_scalar_heartbeat(self, status: HeartbeatStatus) -> tuple[int, bytes]:
+        """Fall back to scalar heartbeat after a 422 from an older server without erasing anything."""
+        self._contract_v2_seen = False
+        self._contract_fallback = True
+        self._code = "sync_blocked"
+        self._save_sync_state()
+        log.warning("heartbeat_contract_fallback", code="sync_blocked")
+        return await self._api.request(
+            "POST", "/heartbeat", limit=_HEARTBEAT_REPLY_BYTES, content=self._heartbeat(status, include_map=False)
+        )
+
+    def _update_contract(self, heartbeat: HeartbeatResponse) -> None:
+        if heartbeat.contract >= 2 and (not self._contract_v2_seen or self._contract_fallback):
+            self._contract_v2_seen = True
+            self._contract_fallback = False
+            self._save_sync_state()
+
+    def _reconcile_bindings(self, status: HeartbeatStatus, heartbeat: HeartbeatResponse) -> None:
+        """Pause sync for children missing from the server's map; never erase anything."""
+        if heartbeat.latest_policy_versions is None:
+            self._paused_children.clear()
+            return
+        server_bound = {str(cid).lower() for cid in heartbeat.latest_policy_versions}
+        local_children = set(status.policy_versions) if status.policy_versions is not None else set()
+        self._paused_children = {cid.lower() for cid in local_children if cid.lower() not in server_bound}
+
+    async def _sync_policies(self, status: HeartbeatStatus, heartbeat: HeartbeatResponse) -> Exception | None:
+        """Fetch outdated policies: per child when the server sent a map, else scalar."""
+        if heartbeat.latest_policy_versions is not None and status.policy_versions is not None:
+            return await self._sync_child_policies(status.policy_versions, heartbeat.latest_policy_versions)
         latest = heartbeat.latest_policy_version
-        # Skip a version the engine already refused: refetching it every minute fixes nothing.
         if latest > status.policy_version and latest > self._last_refused:
             try:
                 await self.fetch_policy(latest)
             except Exception as exc:
-                policy_error = exc
-        await self._flush_events()
-        if policy_error is not None:
-            raise policy_error
+                return exc
+        return None
 
+    async def _sync_child_policies(
+        self, local_versions: Mapping[str, int], server_versions: Mapping[UUID, int]
+    ) -> Exception | None:
+        first_error: Exception | None = None
+        server_by_str = {str(cid).lower(): ver for cid, ver in server_versions.items()}
+        for cid, current in sorted(local_versions.items()):
+            norm = cid.lower()
+            if norm in self._paused_children or norm not in server_by_str:
+                continue
+            latest = server_by_str[norm]
+            if latest > current and latest > self._last_refused_by_child.get(norm, 0):
+                try:
+                    await self.fetch_policy(latest, child_id=norm)
+                except Exception as exc:
+                    if first_error is None:
+                        first_error = exc
+        return first_error
+
+    def _next_delay(self, heartbeat: HeartbeatResponse) -> float:
         if self._command_down():
             return 10
         if "next_heartbeat_sec" in heartbeat.model_fields_set:
@@ -274,23 +416,25 @@ class SyncClient(Module):
                 continue
             await self._handle_command(envelope)
 
-    def _heartbeat(self, status: HeartbeatStatus) -> bytes:
+    def _heartbeat(self, status: HeartbeatStatus, *, include_map: bool = False) -> bytes:
         flags = self._flags | status.flags
         if self._pin_mismatch:
             flags |= {"tls_pin_mismatch"}
-        heartbeat = Heartbeat.model_validate(
-            {
-                "device_id": self._device_id,
-                "agent_version": self._agent_version,
-                "policy_version": status.policy_version,
-                "state": status.state,
-                "used_today_sec": status.used_today_sec,
-                "outbox_len": self._outbox.count(),
-                "mono_uptime_sec": max(0, int(self.ctx.clock.monotonic() - self._started_at)),
-                "wall_clock_skew_sec": int(self.ctx.trusted_time.skew_seconds()),
-                "flags": [flag for flag in _WIRE_FLAGS if flag in flags],
-            }
-        )
+        payload: dict[str, object] = {
+            "device_id": self._device_id,
+            "agent_version": self._agent_version,
+            "policy_version": status.policy_version,
+            "state": status.state,
+            "used_today_sec": status.used_today_sec,
+            "outbox_len": self._outbox.count(),
+            "mono_uptime_sec": max(0, int(self.ctx.clock.monotonic() - self._started_at)),
+            "wall_clock_skew_sec": int(self.ctx.trusted_time.skew_seconds()),
+            "flags": [flag for flag in _WIRE_FLAGS if flag in flags],
+        }
+        if include_map and status.policy_versions is not None:
+            payload["active_child_id"] = UUID(status.active_child_id) if status.active_child_id else None
+            payload["policy_versions"] = {UUID(cid): ver for cid, ver in status.policy_versions.items()}
+        heartbeat = Heartbeat.model_validate(payload)
         return _encode_heartbeat(heartbeat, status.budget_used)
 
     def request_policy_refresh(self) -> None:
@@ -312,31 +456,45 @@ class SyncClient(Module):
             except (httpx.HTTPError, InvalidResponse, ValidationError, OSError, Unauthorized, RefreshUncertain):
                 log.warning("policy_refresh_failed", code="sync_offline")
 
-    async def fetch_policy(self, advertised: int = 0) -> None:
+    async def fetch_policy(self, advertised: int = 0, *, child_id: str | None = None) -> None:
         """Check for a newer policy using the latest version after any other fetch.
 
         `advertised` is the version the heartbeat announced (0 when a command asked for a refresh).
+        When `child_id` is given, fetches `GET /policy?child_id=<cid>` with a per-child ETag.
         """
         async with self._policy_lock:
-            await self._fetch_policy(advertised)
+            await self._fetch_policy(advertised, child_id=child_id)
 
-    async def _fetch_policy(self, advertised: int) -> None:
+    async def _fetch_policy(self, advertised: int, *, child_id: str | None = None) -> None:
         """Ask for a policy newer than the one in force."""
-        version = self._status().policy_version
-        code, body = await self._api.request(
-            "GET", "/policy", limit=MAX_CACHE_BYTES, headers={"If-None-Match": f'"v{version}"'}
-        )
+        status = self._status()
+        if child_id is not None:
+            current = (status.policy_versions or {}).get(child_id, 0)
+            path = f"/policy?child_id={child_id}"
+            etag = self._etags.get(child_id) or f'"{child_id}:v{current}"'
+            if etag != f'"{child_id}:v{current}"':
+                etag = f'"{child_id}:v{current}"'
+        else:
+            path = "/policy"
+            etag = f'"v{status.policy_version}"'
+        code, body = await self._api.request("GET", path, limit=MAX_CACHE_BYTES, headers={"If-None-Match": etag})
         if code == 304:
+            if child_id is not None:
+                self._etags[child_id] = etag
             return
         if code != 200:
             raise InvalidResponse("policy_status")
         envelope = SignedEnvelope.model_validate_json(body)
         # publish() awaits the engine, so a refusal arrives inside this window and nowhere else.
-        self._advertised, self._handing_over = advertised, True
+        self._advertised, self._handing_over, self._handing_over_child = advertised, True, child_id
         try:
             await self.bus.publish(PolicyReceived(envelope, "server"))
         finally:
             self._handing_over = False
+            self._handing_over_child = None
+        if child_id is not None:
+            refreshed = (self._status().policy_versions or {}).get(child_id, 0)
+            self._etags[child_id] = f'"{child_id}:v{refreshed}"'
 
     async def _flush_events(self) -> None:
         if self.ctx.clock.monotonic() < self._flush.not_before:
@@ -401,7 +559,7 @@ class SyncClient(Module):
         return answer
 
     def _next_event_batch(self) -> list[UsageEvent]:
-        batch = self._outbox.batch(self._flush.limit)
+        batch = self._outbox.batch(self._flush.limit, exclude_children=self._paused_children)
         if not batch:
             return batch
         head = str(batch[0].eid)
@@ -413,7 +571,7 @@ class SyncClient(Module):
             self._flush.search_end = None
             if self._flush.limit < self._flush.size_limit:
                 self._flush.limit = self._flush.size_limit
-                batch = self._outbox.batch(self._flush.limit)
+                batch = self._outbox.batch(self._flush.limit, exclude_children=self._paused_children)
                 head = str(batch[0].eid)
         if plain_end is not None and head > plain_end:
             self._flush.plain_retry_end = None
