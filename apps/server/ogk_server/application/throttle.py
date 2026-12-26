@@ -5,9 +5,10 @@ with no account never locked, an attacker could tell "registered" from "not regi
 sending 6 attempts. This throttle gives unknown emails (and accounts that may not log in) the same
 behaviour, in RAM, keyed by ``email_hash``. Bounded like ``TokenBucketLimiter``: a flood of
 distinct emails evicts the oldest entries, unlocked ones first (a locked entry goes only when
-every entry is locked). Monotonic time; resets on restart (spec T-050 R4).
+every entry is locked). Monotonic time; resets on restart (spec T-050 R4). ``forget`` drops a key
+once its email gets an account (T-085 review #145): the account has its own counter from then on.
 
-Owner: SV-Server · Task: T-050
+Owner: SV-Server · Task: T-050, T-085
 """
 
 from __future__ import annotations
@@ -61,6 +62,10 @@ class UnknownAccountThrottle:
         self._entries[key] = entry  # most recently used last
         self._evict_if_full()
         return self.locked_for(key)
+
+    def forget(self, key: str) -> None:
+        """Drop ``key``'s count and lock: its email now has a usable account (signup confirmed)."""
+        self._entries.pop(key, None)
 
     def _evict_if_full(self) -> None:
         """Oldest unlocked entries go first: a flood of one-shot emails must not flush a lock."""
