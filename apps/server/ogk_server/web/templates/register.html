@@ -1,0 +1,43 @@
+{# register.html — Owner: SV-UI · Task: T-096. Parent signup step 1 (AnonymousFormVM). #}
+{% extends 'base.html' %}
+{% block title %}{{ t('auth.register.title') }} · {{ t('app.name') }}{% endblock %}
+{% block content %}
+<section class="card auth-wrap">
+  <h1>{{ t('auth.register.title') }}</h1>
+  <p class="muted">{{ t('auth.register.help', minutes=vm.link_minutes) }}</p>
+
+  <div class="toast toast-error" role="alert" data-auth-error hidden></div>
+  <div class="toast toast-success" role="status" aria-live="polite" data-auth-sent hidden>
+    {{ t('auth.register.sent', minutes=vm.link_minutes) }}
+  </div>
+
+  <form
+    method="post"
+    action="/api/v1/auth/register"
+    data-auth-request="signup"
+    data-locale="{{ lang }}"
+    data-err-email-invalid="{{ t('auth.register.error.email_invalid') }}"
+    data-err-expired="{{ t('auth.register.error.expired') }}"
+    data-err-rate-limited="{{ t('auth.error.rate_limited', seconds='{seconds}') }}"
+    data-err-server-busy="{{ t('auth.error.server_busy') }}"
+    data-err-network="{{ t('dash.err.network') }}"
+  >
+    <div class="field">
+      <label for="register-email">{{ t('auth.register.email') }}</label>
+      <input id="register-email" name="email" type="email" autocomplete="email" required maxlength="254">
+    </div>
+    <div class="hp-field" aria-hidden="true">
+      <label for="register-homepage">{{ t('auth.form.honeypot_label') }}</label>
+      <input id="register-homepage" name="homepage" type="text" tabindex="-1" autocomplete="off" maxlength="256">
+    </div>
+    <button class="btn btn-primary btn-full" type="submit">{{ t('auth.register.submit') }}</button>
+  </form>
+
+  <div class="auth-links">
+    <a class="auth-link" href="/login">{{ t('auth.register.have_account') }}</a>
+  </div>
+</section>
+{% endblock %}
+{% block scripts %}
+<script src="/web/static/auth_request.js" defer></script>
+{% endblock %}

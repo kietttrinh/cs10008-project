@@ -327,9 +327,9 @@ def page_templates(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(web_routes.templates.env, "loader", ChoiceLoader([stubs, web_routes.templates.env.loader]))
 
 
-async def test_f5_reset_pages_are_404_until_their_templates_exist(call: Call, mailer: FakeMailSender) -> None:
-    assert (await call("GET", "/forgot-password", peer=PARENT_IP)).status_code == 404
-    assert (await call("GET", "/reset-password", peer=PARENT_IP)).status_code == 404
+async def test_f5_reset_pages_render_once_templates_exist(call: Call, mailer: FakeMailSender) -> None:
+    assert (await call("GET", "/forgot-password", peer=PARENT_IP)).status_code == 200
+    assert (await call("GET", "/reset-password", peer=PARENT_IP)).status_code == 200
 
 
 @pytest.mark.parametrize(("path", "purpose"), [("/forgot-password", RESET_REQUEST), ("/reset-password", RESET_CONFIRM)])
