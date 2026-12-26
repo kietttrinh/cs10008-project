@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from ogk_core.i18n.translator import Translator
 from ogk_core.protocol import ipc
 
+from tray.windows.request_presenter import format_update_message
+
 NO_POLICY_QUOTA_SEC = 10**9
 
 MENU_KEYS: dict[str, str] = {
@@ -45,14 +47,17 @@ SEGMENT_META: tuple[tuple[str, str, str, str], ...] = (
 
 @dataclass(frozen=True)
 class TrayEffect:
-    """What the Qt layer must show. Owner: SV-UI · Task: T-016, T-023, T-035"""
+    """What the Qt layer must show. Owner: SV-UI · Task: T-016, T-023, T-035, T-049"""
 
     tooltip: str | None = None
     toast: tuple[str, str] | None = None
     blocked: ipc.ShowBlocked | None = None
     grace: ipc.GraceStart | None = None
     close_grace: bool = False
+    request_update: ipc.RequestUpdate | None = None
     lock_workstation: bool = False
+    show_lock_screen: ipc.ShowLockScreen | None = None
+    clear_lock_screen: ipc.ClearLockScreen | None = None
 
 
 @dataclass(frozen=True)
@@ -126,12 +131,15 @@ class TrayPresenter:
             return TrayEffect(close_grace=True, lock_workstation=True)
         if isinstance(msg, ipc.ShowLockScreen):
             self.phase = "LOCKED"
-            return TrayEffect(close_grace=True)
+            return TrayEffect(close_grace=True, show_lock_screen=msg)
         if isinstance(msg, ipc.ClearLockScreen):
             if self.phase == "LOCKED":
                 self.phase = "IDLE"
-            return TrayEffect(close_grace=True)
-        return None  # RequestUpdate: window comes in later tasks
+            return TrayEffect(close_grace=True, clear_lock_screen=msg)
+        if isinstance(msg, ipc.RequestUpdate):
+            toast = (self.tr.t("app.name"), format_update_message(self.tr, msg)) if msg.status != "pending" else None
+            return TrayEffect(toast=toast, request_update=msg)
+        return None
 
     def _on_status(self, msg: ipc.StatusUpdate) -> TrayEffect:
         was_grace = self.phase == "GRACE"
