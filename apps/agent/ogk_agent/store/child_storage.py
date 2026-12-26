@@ -71,24 +71,19 @@ class _HalfMigratedCache(PolicyCache):
         unreadable, damaged = self._read_floors()
         return unreadable or bool(damaged)
 
-    @property
-    def floor_unreadable(self) -> bool:  # type: ignore[override]
-        return self._read_floors()[0]
-
     def load(self) -> SignedEnvelope | None:
         if self.floor_unknown:
             return None
         return super().load() or self._legacy.load()
 
-    def load_floor(self) -> int:
+    def read_floor(self) -> int | None:
         unreadable, _damaged = self._read_floors()
-        # Unreadable counts as higher than every version: nothing is accepted, nothing is lowered.
-        return _MAX_FLOOR_VERSION if unreadable else self._readable_floor
+        return None if unreadable else self._readable_floor
 
     def save_floor(self, version: int) -> None:
         unreadable, damaged = self._read_floors()
         if unreadable or version >= _MAX_FLOOR_VERSION:  # the marker of `load_floor` is never stored
-            return
+            raise OSError("policy_floor_unreadable")
         super().save_floor(max(version, self._readable_floor))
         if self._legacy.floor_path in damaged:
             self._legacy.floor_path.unlink(missing_ok=True)

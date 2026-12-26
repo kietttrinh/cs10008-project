@@ -322,7 +322,10 @@ async def test_the_same_child_confirmed_again_is_scanned_again(tmp_path: Path) -
 class Held(PolicyCache):
     """A cache whose floor file a scanner is holding."""
 
-    floor_unreadable = True
+    held = True
+
+    def read_floor(self) -> int | None:
+        return None if Held.held else super().read_floor()
 
 
 class HeldShared(EngineShared):
@@ -332,14 +335,14 @@ class HeldShared(EngineShared):
 
 
 async def test_a_policy_refused_for_a_held_floor_is_fetched_again(tmp_path: Path) -> None:
-    Held.floor_unreadable = True
+    Held.held = True
     shared = HeldShared(tmp_path)
     await shared.engine.start()
     try:
         await shared.switch(AN)
         await shared.receive(AN, 7)
         assert shared.rejected == [] and shared.engine.policy_versions()[AN] == 0
-        Held.floor_unreadable = False
+        Held.held = False
         await shared.receive(AN, 7)
         assert shared.engine.policy_versions()[AN] == 7
     finally:

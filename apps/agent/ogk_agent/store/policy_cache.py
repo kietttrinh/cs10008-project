@@ -63,23 +63,30 @@ class PolicyCache:
 
     def save_floor(self, version: int) -> None:
         """Store the minimum accepted version separately so replacing the envelope leaves it intact."""
+        # The marker of `load_floor` is never stored and an unread floor is never lowered. Saying so
+        # lets the caller report it and try again, instead of believing the floor is on disk.
         if version == _MAX_FLOOR_VERSION or self.floor_unreadable:
-            return  # the marker of `load_floor` is never stored; an unread floor is never lowered
+            raise OSError("policy_floor_unreadable")
         clamped = min(max(version, 0), _MAX_FLOOR_VERSION)
         self._write(self._floor_path, json.dumps({"version": clamped}).encode("utf-8"))
 
     @property
     def floor_unreadable(self) -> bool:
         """Held open right now: no policy can be judged until it can be read (T-084)."""
-        return self._read_floor() is None
+        return self.read_floor() is None
 
     def load_floor(self) -> int:
         """Zero for a missing or damaged floor; the highest version while it cannot be read."""
-        floor = self._read_floor()
+        floor = self.read_floor()
         return _MAX_FLOOR_VERSION if floor is None else floor
 
-    def _read_floor(self) -> int | None:
-        """The stored floor, or None when the file is there but cannot be read."""
+    def read_floor(self) -> int | None:
+        """The stored floor, or None when the file is there but cannot be read.
+
+        Read it once per decision: a scanner may take or release the file between two reads.
+
+        Owner: SV-Client · Task: T-084
+        """
         try:
             raw = read_bytes_with_retry(self._floor_path, limit=_MAX_FLOOR_BYTES)
         except FileNotFoundError:

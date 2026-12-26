@@ -29,8 +29,8 @@ log = structlog.get_logger()
 READ_LIMIT = MAX_TRAY_LINES
 
 
-# Whose log to read now, as (child ID, log); None when no child is at the PC.
-LogPicker = Callable[[], tuple[str, RuleChangeStore] | None]
+# Whose log this session may read now, as (child ID, log); None when it is not a confirmed child's.
+LogPicker = Callable[[int], tuple[str, RuleChangeStore] | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,8 +68,9 @@ class ChangesSource(Protocol):
 class ConsoleChangesSource:
     """Read the log for the console session, one read at a time in the whole service.
 
-    With a `LogPicker` the child is asked for again after the read: if another account came to the
-    PC meanwhile, the rows are dropped, because one child must not see another child's rules.
+    With a `LogPicker` the child of the asking session is looked up before and after the read: if
+    another account came to the PC meanwhile, the rows are dropped, because one child must not see
+    another child's rules.
 
     A thread cannot be cancelled once it runs. If every query could start its own read, a locked file
     plus a tray that reconnects would pile up blocked threads, so only one read exists at a time.
@@ -93,11 +94,11 @@ class ConsoleChangesSource:
         return self._inflight is not None and not self._inflight.done()
 
     async def read(self, session_id: int | None) -> ChangesAnswer | None:
-        if not self._presence.is_console(session_id):
+        if session_id is None or not self._presence.is_console(session_id):
             return None  # not the console: no reply, not even an empty one
         if self.busy:
             raise ChangesBusy
-        picked = self._pick()
+        picked = self._pick(session_id)
         if picked is None:
             return None
         child, store = picked
@@ -113,13 +114,13 @@ class ConsoleChangesSource:
         except OSError as error:  # includes `RuleChangesUnavailable`
             log.warning("pipe_changes_unavailable", error_type=type(error).__name__)  # never the message
             return None
-        now = self._pick()
-        if now is None or now[0] != child:
+        now = self._pick(session_id)
+        if now is None or now[0] != child or not self._presence.is_console(session_id):
             return None  # another child (or a parent) is at the PC now
         return self._answer(result)
 
-    def _pick(self) -> tuple[str | None, RuleChangeStore] | None:
-        return (None, self._store) if isinstance(self._store, RuleChangeStore) else self._store()
+    def _pick(self, session_id: int) -> tuple[str | None, RuleChangeStore] | None:
+        return (None, self._store) if isinstance(self._store, RuleChangeStore) else self._store(session_id)
 
     def _finished(self, task: asyncio.Task[RuleChangesRead | None]) -> None:
         """Read the job's error, and let go of the finished job so its rows are not kept until the next query."""

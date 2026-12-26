@@ -404,3 +404,42 @@ async def test_purge_command_passes_child_id_to_clearer() -> None:
     cmd = PurgeCommand(lambda cid=None: cleared.append(cid))
     await cmd.execute(str(uuid4()), CommandArgs(), child_id=CHILD_A)
     assert cleared == [CHILD_A]
+
+
+async def test_a_stray_removal_left_by_a_crash_leaves_the_only_child_alone(tmp_path: Path) -> None:
+    """A PC paired for CHILD_A has no profiles.json; creating one would end its protection."""
+    clock = FakeClock(TIME)
+    trusted = TrustedTime(clock)
+    trusted.sync(TIME)
+    tombstone = DeprovisionStore(tmp_path / "deprovision.json")
+    tombstone.add(CHILD_GONE, scope="profile", started_at=TIME)
+    engine = FakeEngine({CHILD_A}, active=CHILD_A)
+    torn_down: list[bool] = []
+    outbox = Outbox(tmp_path / "outbox.db")
+
+    async def clear_requests(_cid: str) -> None:
+        return None
+
+    async def teardown() -> None:
+        torn_down.append(True)
+
+    removal = Deprovisioner(
+        data_dir=tmp_path,
+        profiles=ProfileStore(tmp_path / "profiles.json"),
+        tombstone=tombstone,
+        outbox=outbox,
+        engine=engine,
+        meter=FakeMeter(active=CHILD_A),
+        clear_requests=clear_requests,
+        now=trusted.now,
+        on_last_profile_removed=teardown,
+        legacy_child=CHILD_A,
+    )
+    try:
+        await removal.resume_pending()
+        assert torn_down == [] and not (tmp_path / "profiles.json").exists()
+        assert tombstone.list() == ()
+        await removal.deprovision(CHILD_A)  # the real removal still ends the protection
+        assert torn_down == [True] and (tmp_path / "profiles.json").exists()
+    finally:
+        outbox.close()

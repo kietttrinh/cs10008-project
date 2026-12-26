@@ -250,6 +250,7 @@ class PolicyEngine(Module):
             return
         self.add_child(child_id)  # the resolver reads the local map, which is the bound set
         slot = self._active = self._slots[child_id]
+        slot.retry_load()
         self.active_policy = slot.policy or self._fallback_policy()
         self.last_policy_error = slot.error
         if not self._running:
@@ -325,14 +326,15 @@ class PolicyEngine(Module):
             if slot is None:
                 await self._reject(self._refuse_unbound(event.envelope), None)
                 return
-            if slot.cache.floor_unreadable:
+            floor = slot.cache.read_floor()  # once: a second read could fail and look like a rollback
+            if floor is None:
                 # Not a refusal: saying "rollback" would stop the sync client from asking again.
                 log.warning("policy_floor_unreadable")
                 return
             if not slot.accepts_source(event.source):
                 await self._reject(Rejected("rollback", None), slot)
                 return
-            incoming = slot.check(event.envelope, slot.current_version())
+            incoming = slot.check(event.envelope, slot.current_version(floor))
             if isinstance(incoming, Rejected):
                 await self._reject(incoming, slot)
                 return
@@ -357,6 +359,7 @@ class PolicyEngine(Module):
         else:
             slot.remember_floor(incoming.version)
         slot.policy, slot.error, slot.rejection = incoming, None, None
+        slot.load_due = False  # the saved copy is not newer than this one
         if slot is not self._active:
             log.info("policy_stored_background", version=incoming.version)
             return
@@ -400,7 +403,40 @@ class PolicyEngine(Module):
         """Check for expiry even when no policy or heartbeat arrives."""
         while self._running:
             await asyncio.sleep(self._offline_check_interval_sec)
+            await self.retry_storage()
             await self.refresh_offline()
+
+    async def retry_storage(self) -> None:
+        """Finish what a held floor file stopped: storing a floor, or loading a saved policy.
+
+        Without it an offline PC would run on the default policy until the next restart.
+
+        Owner: SV-Client · Task: T-084
+        """
+        if not any(slot.load_due or slot.floor_due for slot in self._slots.values()):
+            return
+        async with self._update_lock:
+            token = _IN_UPDATE.set(True)
+            try:
+                for slot in list(self._slots.values()):
+                    slot.retry_floor()
+                    if slot.retry_load() and slot is self._active:
+                        await self._use_late_policy(slot)
+            except Exception:  # the ticker must go on
+                log.error("policy_storage_retry_failed")
+            finally:
+                _IN_UPDATE.reset(token)
+
+    async def _use_late_policy(self, slot: PolicySlot) -> None:
+        """Announce the policy that could be read at last.
+
+        A refused copy is not published here: the sync client could be waiting for this lock and
+        would take the refusal for one of the server's version.
+        """
+        self.last_policy_error = slot.error
+        if slot.policy is not None and self._running:
+            self.active_policy = slot.policy
+            await self._announce_activation(slot.policy)
 
     async def refresh_offline(self) -> None:
         """Update enforcement rules and tell subscribers only when the mode changes."""
