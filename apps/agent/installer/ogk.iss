@@ -77,6 +77,9 @@ Source: "{#DistDir}\ogk-service\*"; DestDir: "{tmp}\stage\ogk-service"; Flags: d
 Source: "{#DistDir}\ogk-service\*"; DestDir: "{app}\ogk-service"; Flags: recursesubdirs createallsubdirs ignoreversion
 ; The tray is optional (build.py continues without it if it did not build), so a missing folder is not an error.
 Source: "{#DistDir}\ogk-tray\*"; DestDir: "{app}\ogk-tray"; Flags: recursesubdirs createallsubdirs ignoreversion skipifsourcedoesntexist
+; The lock screen's always-allowed help sites (NT6).  The frozen tray looks four folders above its own module, which
+; is {app}\data and not a folder inside ogk-tray, so the file cannot travel in the tray's own bundle.
+Source: "..\..\..\data\nt6_allowlist.json"; DestDir: "{app}\data"; Flags: ignoreversion
 
 [UninstallDelete]
 ; After `setup remove` succeeded, take the whole folder away (the fixed path is guaranteed by PrepareToInstall).

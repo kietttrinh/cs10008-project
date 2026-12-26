@@ -303,3 +303,17 @@ def test_t060_iss_a_drive_root_is_a_valid_provisioning_folder() -> None:
     assert "'\\.'" in body
     for name in ("ChildArguments", "NextButtonClick"):
         assert "BundleFolder" in _body(name), name
+
+
+def test_nt6_the_help_list_is_installed_where_the_frozen_tray_looks() -> None:
+    """The lock screen reads `<4 folders above tray/windows>/data`; frozen, that is `{app}\\data`, not the tray folder.
+
+    Frozen layout: `{app}\\ogk-tray\\_internal\\tray\\windows\\lock_presenter.py`. Without this file the lock screen
+    still opens, but it offers only its two built-in help sites and not the family's school site.
+    """
+    files = TEXT.split("[Files]", 1)[1].split("[UninstallDelete]", 1)[0]
+    line = next(line for line in files.splitlines() if line.startswith("Source:") and "nt6_allowlist.json" in line)
+    assert 'DestDir: "{app}\\data"' in line
+    source = re.search(r'Source: "([^"]+)"', line)
+    assert source is not None
+    assert (ISS.parent / source.group(1).replace("\\", "/")).resolve().is_file()
