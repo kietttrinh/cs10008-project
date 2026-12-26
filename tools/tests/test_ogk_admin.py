@@ -1,4 +1,4 @@
-"""Tests for tools/ogk_admin.py (operator CLI). Owner: SV-Server · Task: T-046, T-050."""
+"""Tests for tools/ogk_admin.py (operator CLI). Owner: SV-Server · Task: T-046, T-050, T-085."""
 
 from __future__ import annotations
 
@@ -17,7 +17,17 @@ from ogk_server.auth.email_lookup import EmailHasher
 from ogk_server.infra.audit import SqlAuditRepo
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
-from ogk_server.infra.models import AUDIT_TRIGGERS_SQLITE, AuditLog, Base, Child, Device, DeviceProfile, Parent
+from ogk_server.infra.models import (
+    AUDIT_TRIGGERS_SQLITE,
+    AuditLog,
+    Base,
+    Child,
+    Device,
+    DeviceProfile,
+    Parent,
+    PasswordReset,
+    SignupRequest,
+)
 from ogk_server.infra.uow import SqlUnitOfWork
 from pydantic import ValidationError
 from sqlalchemy import create_engine, select
@@ -127,13 +137,22 @@ def test_cli_prints_no_secrets(database: pathlib.Path, capsys: pytest.CaptureFix
     tool.main(["list-devices"])
     tool.main(["unlock-parent"], stdin=io.StringIO(EMAIL + "\n"))
     tool.main(["revoke-device", str(device.id)])
+    tool.main(["reset-limit"], stdin=io.StringIO(EMAIL + "\n"))
     captured = capsys.readouterr()
     printed = captured.out + captured.err
     for secret in (EMAIL, parent.email_hash, parent.pw_hash, "AN-PC", "An", "Mẹ", str(parent.id)):
         assert secret not in printed
 
 
-BAD_ARGV = [[], ["revoke-device"], ["revoke-device", "nope"], ["unlock-parent", "--email", EMAIL], ["admin"]]
+BAD_ARGV = [
+    [],
+    ["revoke-device"],
+    ["revoke-device", "nope"],
+    ["unlock-parent", "--email", EMAIL],
+    ["reset-limit", "--email", EMAIL],
+    ["reset-limit", EMAIL],
+    ["admin"],
+]
 
 
 @pytest.mark.parametrize("argv", BAD_ARGV)
@@ -295,6 +314,67 @@ def test_f4_4_cli_verify_reports_a_dropped_trigger(database: pathlib.Path, capsy
     assert code == 1
     assert out.splitlines()[0].startswith("audit chain OK: 2 rows")
     assert out.splitlines()[-1] == "append-only triggers MISSING: audit_log_no_delete, audit_log_no_update"
+
+
+# --- reset-limit (T-085) -------------------------------------------------------------------------
+
+
+def _add(path: pathlib.Path, *rows: object) -> None:
+    engine = create_engine(f"sqlite:///{path}")
+    with Session(engine) as session, session.begin():
+        session.add_all(rows)
+    engine.dispose()
+
+
+def test_cli_reset_limit_clears_counters_keeps_live_link(
+    database: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (parent,) = _rows(database, Parent)
+    now = datetime.now(UTC)  # the CLI runs on the system clock
+    spent = [
+        PasswordReset(
+            parent_id=parent.id,
+            token_hash=f"{n:064x}",
+            created_at=now - timedelta(hours=2, minutes=n),
+            expires_at=now - timedelta(hours=1),
+        )
+        for n in range(20)
+    ]
+    live = PasswordReset(
+        parent_id=parent.id, token_hash="f" * 64, created_at=now, expires_at=now + timedelta(minutes=5)
+    )
+    _add(database, *spent, live)
+    assert tool.main(["reset-limit"], stdin=io.StringIO(EMAIL + "\n")) == 0
+    assert [r.token_hash for r in _rows(database, PasswordReset)] == ["f" * 64]
+    (row,) = _rows(database, AuditLog)
+    assert (row.action, row.target, row.new_value) == (
+        "account.mail_limits_reset",
+        f"parent:{parent.id}",
+        {"via": "cli", "operator": "alice"},
+    )
+
+
+def test_cli_reset_limit_signup_address(database: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:
+    email_hash = EmailHasher(LOOKUP_KEY).hash("new@ogk.example")
+    now = datetime.now(UTC)
+    old = now - timedelta(hours=2)
+    _add(
+        database,
+        SignupRequest(
+            email_hash=email_hash, locale="vi", token_hash="a" * 64, created_at=old, expires_at=now, used_at=old
+        ),
+    )
+    tool.main(["reset-limit"], stdin=io.StringIO(EMAIL + "\n"))
+    known = capsys.readouterr().out
+    assert tool.main(["reset-limit"], stdin=io.StringIO("New@ogk.example\n")) == 0
+    assert capsys.readouterr().out == known  # the same line: the CLI does not confirm an account
+    assert _rows(database, SignupRequest) == []
+    assert [r.target for r in _rows(database, AuditLog)] == [f"parent:{_rows(database, Parent)[0].id}", "mail:signup"]
+
+
+def test_cli_reset_limit_with_no_email_on_stdin_fails(database: pathlib.Path) -> None:
+    assert tool.main(["reset-limit"], stdin=io.StringIO("\n")) == 2
+    assert _rows(database, AuditLog) == []
 
 
 # --- verify-audit after the 1-year retention (T-046 D3) -----------------------------------------

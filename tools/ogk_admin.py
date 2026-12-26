@@ -5,12 +5,17 @@ Run on the server host as the service user, with the server's ``OGK_*`` environm
     sudo -u ogk uv run python tools/ogk_admin.py list-devices
     sudo -u ogk uv run python tools/ogk_admin.py revoke-device <device-id>
     sudo -u ogk uv run python tools/ogk_admin.py unlock-parent      # then type the email
+    sudo -u ogk uv run python tools/ogk_admin.py reset-limit        # then type the email
     sudo -u ogk uv run python tools/ogk_admin.py verify-audit [--anchor SEQ:HASH:DATE]
     sudo -u ogk uv run python tools/ogk_admin.py delete-account [--yes]   # then type the email
 
-``unlock-parent`` and ``delete-account`` read the parent's email from standard input, never from the
-command line: an argument would land in the sudo log, ``ps`` and the shell history (privacy review of
-T-050, spec T-046 D6).
+``unlock-parent``, ``reset-limit`` and ``delete-account`` read the parent's email from standard input,
+never from the command line: an argument would land in the sudo log, ``ps`` and the shell history
+(privacy review of T-050, spec T-085 D7, spec T-046 D6). Type it at the prompt: ``echo <email> |``
+would put it in the shell history too (review #145).
+
+``reset-limit`` lets one address get signup or reset mail again: it deletes the used and expired link
+rows the per-address and per-account limits count, keeps a live link, and sends nothing.
 
 ``delete-account`` without ``--yes`` only counts (children, devices, devices still active). With
 ``--yes`` it runs phase 1 (spec T-046, T-085 §3.10 item 2): the account can no longer log in, and every
@@ -30,9 +35,9 @@ instead of a mismatch; a ``seq:hash`` without it never is (T-046). A malformed a
 Every change is audited as actor ``system`` with ``via = "cli"`` and ``operator = $SUDO_USER``.
 Nothing printed or logged contains an email, an email or password hash, a token or a code; the only
 hashes printed are audit-chain row hashes from ``verify-audit``, which are integrity data, not secrets
-(review #138). Later tasks add ``reset-limit`` (T-085), ``disable-totp`` (T-099).
+(review #138). A later task adds ``disable-totp`` (T-099).
 
-Owner: SV-Server · Task: T-046, T-047, T-050
+Owner: SV-Server · Task: T-046, T-047, T-050, T-085
 """
 
 from __future__ import annotations
@@ -53,6 +58,7 @@ from ogk_server.application.operator import (
     DeletionStatus,
     ListDevices,
     RequestAccountDeletion,
+    ResetMailLimits,
     RevokeDevice,
     UnlockParent,
     VerifyAudit,
@@ -92,9 +98,11 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
     delete.add_argument("--yes", action="store_true", help="act; without it only count")
     verify = commands.add_parser("verify-audit", help="check the audit hash chain (prints counts and hashes only)")
     verify.add_argument("--anchor", type=_anchor, metavar="SEQ:HASH:DATE", help="the anchor noted from an earlier run")
+    commands.add_parser("reset-limit", help="let one address get signup or reset mail again (email on stdin)")
     return parser.parse_args(argv)
 
 
+EMAIL_COMMANDS = frozenset({"unlock-parent", "reset-limit", "delete-account"})
 NO_ACCOUNT = "no account to delete"
 
 
@@ -155,6 +163,9 @@ async def _run(args: argparse.Namespace, settings: Settings, email: str = "") ->
                 else f"no active device {args.device_id}"
             ], 0
         emails = EmailHasher(load_raw_key(settings.lookup_key_file, LOOKUP_KEY_LEN))
+        if args.command == "reset-limit":
+            await ResetMailLimits(uow, emails, clock, sudo_user)(email)
+            return ["done: this address can get signup or reset mail again once its live link, if any, expires"], 0
         if args.command == "delete-account":
             signer = _command_signer(settings)
             status = await RequestAccountDeletion(uow, signer, emails, clock, sudo_user)(email, args.yes)
@@ -180,7 +191,7 @@ def _read_email(stdin: TextIO) -> str:
 def main(argv: list[str] | None = None, stdin: TextIO | None = None) -> int:
     args = _parse(argv)
     email = ""
-    if args.command in ("unlock-parent", "delete-account"):
+    if args.command in EMAIL_COMMANDS:
         email = _read_email(stdin or sys.stdin)
         if not email:
             print("ogk_admin: no email on standard input", file=sys.stderr)

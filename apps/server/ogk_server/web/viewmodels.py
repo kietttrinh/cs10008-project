@@ -171,6 +171,23 @@ class LoginVM:
     locked_until: str | None = None
     require_totp: bool = False  # True only from T-099 (second login step)
     csrf_token: str = ""  # pre-session token for <meta name="csrf-token"> → X-CSRF-Token of the login POST (T-050)
+    registration_open: bool = False  # show "Create an account" (T-085 §3.4: open and SMTP configured)
+    password_reset_available: bool = False  # show "Forgot your password?" (T-085: SMTP configured)
+
+
+@dataclass(frozen=True)
+class AnonymousFormVM:
+    """The four T-085 pages (register, complete signup, forgot and reset password); templates: T-096.
+
+    ``csrf_token`` goes into ``<meta name="csrf-token">`` and is sent back as ``X-CSRF-Token``;
+    ``link_minutes`` is the lifetime of the mailed link; the limits mirror the server's checks.
+    """
+
+    csrf_token: str
+    link_minutes: int = 15
+    password_min: int = 10
+    password_max: int = 128
+    name_max: int = 32
 
 
 @dataclass(frozen=True)
