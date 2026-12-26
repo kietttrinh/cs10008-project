@@ -13,7 +13,6 @@ import argparse
 import base64
 import hmac
 import json
-import re
 import secrets
 import uuid
 import zlib
@@ -44,8 +43,14 @@ from fastapi import (
 from fastapi.responses import JSONResponse
 from ogk_core.crypto.signing import sign
 from ogk_core.domain.events import UsageEvent
-from ogk_core.domain.policy import HOSTNAME_PATTERN
-from ogk_core.protocol.messages import EventBatch, EventBatchReceipt, Heartbeat, HeartbeatResponse, SignedEnvelope
+from ogk_core.protocol.messages import (
+    ChildRequestUpload,
+    EventBatch,
+    EventBatchReceipt,
+    Heartbeat,
+    HeartbeatResponse,
+    SignedEnvelope,
+)
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 log = structlog.get_logger()
@@ -64,57 +69,6 @@ class CommandAckIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     result: Literal["done", "rejected"]
     code: str = Field(default="", max_length=64)
-
-
-_REQUEST_EXE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\.exe", re.ASCII | re.IGNORECASE)
-_REQUEST_HOST = re.compile(HOSTNAME_PATTERN, re.ASCII)
-_CANONICAL_UUID = r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-
-
-class ChildRequestIn(BaseModel):
-    """Payload of `POST /requests`, a stand-in for the server's `ChildRequestUpload` (T-048, spec T-100 §3.4).
-
-    The real server refuses extra keys, explicit nulls and a field that does not belong to the kind, so this
-    stand-in does too: a body the agent can send here is a body the real server accepts, and the other way
-    round. Keep it in step with `ogk_core.protocol.messages` once that module has the real model.
-
-    Owner: SV-Client · Tasks: T-100
-    """
-
-    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-
-    eid: Annotated[str, Field(pattern=_CANONICAL_UUID)]
-    child_id: Annotated[str, Field(pattern=_CANONICAL_UUID)]
-    kind: Literal["more_time", "wrong_block"]
-    subject: Annotated[str, Field(max_length=253)] | None = None
-    minutes: Annotated[int, Field(ge=1, le=240)] | None = None
-    reason: Literal["homework", "unfinished", "other"] | None = None
-
-    @model_validator(mode="before")
-    @classmethod
-    def _no_explicit_null(cls, data: Any) -> Any:
-        if isinstance(data, dict) and any(value is None for value in data.values()):
-            raise ValueError("explicit_null")
-        return data
-
-    @model_validator(mode="after")
-    def _fields_match_kind(self) -> ChildRequestIn:
-        if self.kind == "more_time":
-            if self.minutes is None or self.reason is None or self.subject is not None:
-                raise ValueError("more_time_fields")
-        elif self.subject is None or self.minutes is not None or self.reason is not None:
-            raise ValueError("wrong_block_fields")
-        elif not self._is_host_or_exe(self.subject):
-            raise ValueError("subject_not_host_or_exe")
-        return self
-
-    @staticmethod
-    def _is_host_or_exe(value: str) -> bool:
-        if not value.isascii() or not value:
-            return False
-        if _REQUEST_EXE.fullmatch(value):
-            return True
-        return "." in value and _REQUEST_HOST.fullmatch(value) is not None
 
 
 class TokenRefreshIn(BaseModel):
@@ -569,14 +523,19 @@ def _register_request_auth_ws_routes(router: APIRouter, state: DevServerState) -
     ) -> JSONResponse:
         device = _require_device(state, authorization)
         try:
-            body = ChildRequestIn.model_validate_json(await request.body())
+            body = ChildRequestUpload.model_validate_json(await request.body())
         except ValidationError:
             return _problem(status.HTTP_422_UNPROCESSABLE_CONTENT, "invalid_request")
         if body.child_id != str(device.child_id):
             return _problem(status.HTTP_404_NOT_FOUND, "child_not_bound")
-        if any(item["eid"] == body.eid for item in state.child_requests):
-            return JSONResponse({"status": "pending"}, status_code=status.HTTP_200_OK)  # same eid: the stored state
-        state.child_requests.append({"device_id": str(device.device_id), **body.model_dump(exclude_none=True)})
+        sent = {"device_id": str(device.device_id), **body.model_dump(exclude_none=True)}
+        known = next((item for item in state.child_requests if item["eid"] == body.eid), None)
+        if known is not None and known != sent:
+            # Another device or another payload must not learn that this id exists (the real server's rule).
+            return _problem(status.HTTP_409_CONFLICT, "eid_conflict")
+        if known is not None:
+            return JSONResponse({"status": "pending"}, status_code=status.HTTP_200_OK)  # a retry: the stored state
+        state.child_requests.append(sent)
         return JSONResponse({"status": "pending"}, status_code=status.HTTP_201_CREATED)
 
     @router.post("/token/refresh", response_model=TokenPairOut)
