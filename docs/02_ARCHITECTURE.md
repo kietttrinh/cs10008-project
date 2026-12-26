@@ -240,7 +240,7 @@ class Module(ABC):
 
 | Module | Subscribe | Publish |
 |--------|-----------|---------|
-| `ProfileResolver` (T-084) | `SessionChanged`, `PowerEvent` | `ActiveProfileChanged(child_id \| None)` |
+| `ProfileResolver` (T-084) | `SessionChanged`, `PowerEvent` | `ActiveProfileChanged(child_id \| None, resolved)` |
 | `PolicyEngine` | `PolicyReceived`, `ActiveProfileChanged` (kích hoạt policy đã xác minh và cache của trẻ đó; không cần có lưu lượng mạng) | `PolicyActivated` (chỉ cho trẻ đang hoạt động), `PolicyRejected` |
 | `ScreenTimeMeter` | `UserInput`, `SessionChanged`, `PowerEvent`, `CommandReceived`, `PolicyActivated`, `ActiveProfileChanged` | `QuotaWarning`, `LockRequested` |
 | `AppGuard` | `PolicyActivated`, `BudgetsChanged`, `BudgetExhausted`, `ForegroundReported`, `TrayConnected`, `ActiveProfileChanged` (+ tiến trình mới từ port `ProcessMonitor`) | `AppBlocked` |
@@ -249,6 +249,12 @@ class Module(ABC):
 | `SyncClient` | `UsageEvent` (→ outbox) | `PolicyReceived`, `CommandReceived` |
 | `CommandChannel` (WS) | — | `CommandReceived` |
 | `TrayBridge` (IPC) | `QuotaWarning`, `Blocked*`, `LockRequested` | `UserInput`, `ChildRequest` |
+
+`ActiveProfileChanged(child_id | None, resolved)` có ba kết quả (T-084) và chỉ được phát khi kết quả thay đổi:
+
+- có `child_id`, `resolved = true`: trẻ đó đang ngồi trước máy; áp dụng luật và bộ đếm của trẻ.
+- `None`, `resolved = true`: tài khoản đã xác nhận là không có ánh xạ (phụ huynh); không đếm, không chặn, không lọc và không yêu cầu tray.
+- `None`, `resolved = false`: chưa xác định (không có phiên console, tra cứu thất bại hoặc không trả lời, bản đồ hồ sơ bị hỏng); pass-through, hiện rõ trạng thái tạm dừng trong khi bộ phân giải thử lại. Không bao giờ được coi là phụ huynh.
 
 **Trạng thái theo từng trẻ (T-084).** `PolicyEngine` giữ một ô riêng cho mỗi trẻ (bộ xác minh, envelope đã cache, ngưỡng chống rollback, chính sách đang hoạt động): việc xác minh, tệp cache và ngưỡng chống rollback đều tính theo từng trẻ, nên An ở v10 và Minh ở v2 cùng tồn tại được, và một chính sách chỉ được kích hoạt (phát đi) khi trẻ của nó đang hoạt động. `ScreenTimeMeter` giữ một bộ đếm và một bộ ngân sách theo nhóm cho mỗi trẻ; khi rời một trẻ, nó lưu checkpoint các bộ đếm và hủy bộ hẹn giờ ân hạn của trẻ đó. `RuleChangeRecorder` giữ một nhật ký và một snapshot cho mỗi trẻ. Các sự kiện được gắn `child_id` tại thời điểm chúng được tạo ra. `TrayLost` mang theo id phiên của tray và `EnforcementGate` theo dõi tập các phiên tray đang kết nối, nên việc tray của một phiên nền đóng lại không làm dừng cưỡng chế của phiên đang hoạt động.
 
@@ -729,9 +735,11 @@ sequenceDiagram
   W->>R: logon / logoff / lock / unlock / console connect / disconnect / resume
   R->>R: phiên console → WTSQueryUserToken → TokenUser SID → profiles.json
   alt có ánh xạ tới một trẻ
-    R->>B: ActiveProfileChanged(An)
-  else tài khoản phụ huynh (đã xác nhận không có ánh xạ) hoặc chưa xác định
-    R->>B: ActiveProfileChanged(None)
+    R->>B: ActiveProfileChanged(An, resolved=true)
+  else tài khoản phụ huynh (đã xác nhận không có ánh xạ)
+    R->>B: ActiveProfileChanged(None, resolved=true)
+  else chưa xác định
+    R->>B: ActiveProfileChanged(None, resolved=false)
   end
   B->>D: checkpoint trẻ cũ, nạp policy và bộ đếm của trẻ mới,<br/>đổi snapshot DNS, xóa và flush các cache
 ```

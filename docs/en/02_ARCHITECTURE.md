@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: 8de633a469b5d222aea77cd35a807d335619eaacdd8353dc21b31973e6d517a5 — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: d3650553a2fbb21960587c7aec3ec53373c7ce20961e0fcc4d72ab8e9135c94b — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -241,7 +241,7 @@ class Module(ABC):
 
 | Module | Subscribe | Publish |
 |--------|-----------|---------|
-| `ProfileResolver` (T-084) | `SessionChanged`, `PowerEvent` | `ActiveProfileChanged(child_id \| None)` |
+| `ProfileResolver` (T-084) | `SessionChanged`, `PowerEvent` | `ActiveProfileChanged(child_id \| None, resolved)` |
 | `PolicyEngine` | `PolicyReceived`, `ActiveProfileChanged` (activates that child's verified cached policy; no network traffic needed) | `PolicyActivated` (only for the active child), `PolicyRejected` |
 | `ScreenTimeMeter` | `UserInput`, `SessionChanged`, `PowerEvent`, `CommandReceived`, `PolicyActivated`, `ActiveProfileChanged` | `QuotaWarning`, `LockRequested` |
 | `AppGuard` | `PolicyActivated`, `BudgetsChanged`, `BudgetExhausted`, `ForegroundReported`, `TrayConnected`, `ActiveProfileChanged` (+ process starts from the `ProcessMonitor` port) | `AppBlocked` |
@@ -250,6 +250,12 @@ class Module(ABC):
 | `SyncClient` | `UsageEvent` (→ outbox) | `PolicyReceived`, `CommandReceived` |
 | `CommandChannel` (WS) | — | `CommandReceived` |
 | `TrayBridge` (IPC) | `QuotaWarning`, `Blocked*`, `LockRequested` | `UserInput`, `ChildRequest` |
+
+`ActiveProfileChanged(child_id | None, resolved)` has three outcomes (T-084), and it is published only when the outcome changes:
+
+- `child_id` set, `resolved = true`: that child is at the PC; their rules and counters apply.
+- `None`, `resolved = true`: a confirmed unmapped account (the parent); no counting, blocking or filtering, and no tray is required.
+- `None`, `resolved = false`: unknown (no console session, failed or unanswered lookup, damaged profile map); pass-through with a visible suspended state while the resolver retries. It is never treated as the parent.
 
 **Per-child state (T-084).** `PolicyEngine` keeps one slot per child (verifier, cached envelope, rollback floor, active policy): verification, the cache file and the anti-rollback floor are per child, so An at v10 and Minh at v2 coexist, and a policy is activated (published) only when its child is the active one. `ScreenTimeMeter` keeps one meter and one set of category budgets per child; on leaving a child it checkpoints the counters and cancels that child's grace timer. `RuleChangeRecorder` keeps one log and one snapshot per child. Events are tagged with the `child_id` captured at the moment they are produced. `TrayLost` carries the session id of the tray and `EnforcementGate` tracks the set of connected tray sessions, so the tray of a background session closing does not stop enforcement for the active one.
 
@@ -730,9 +736,11 @@ sequenceDiagram
   W->>R: logon / logoff / lock / unlock / console connect / disconnect / resume
   R->>R: console session → WTSQueryUserToken → TokenUser SID → profiles.json
   alt mapped child
-    R->>B: ActiveProfileChanged(An)
-  else parent account (confirmed unmapped) or unresolved
-    R->>B: ActiveProfileChanged(None)
+    R->>B: ActiveProfileChanged(An, resolved=true)
+  else parent account (confirmed unmapped)
+    R->>B: ActiveProfileChanged(None, resolved=true)
+  else unresolved
+    R->>B: ActiveProfileChanged(None, resolved=false)
   end
   B->>D: checkpoint the old child, load the new child's policy and counters,<br/>swap the DNS snapshot, clear and flush caches
 ```
