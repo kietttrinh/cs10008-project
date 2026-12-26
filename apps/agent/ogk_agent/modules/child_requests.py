@@ -508,7 +508,8 @@ class ChildRequestService(Module):
             self._blocked_by.clear()
         else:
             self._blocked_by.pop(target, None)
-        waiting = [entry for entry in gone if entry.state != "decided"]
+        # A decision made while the child was being removed may not have reached his tray either.
+        waiting = [entry for entry in gone if entry.state != "decided" or entry.offered_at is None]
         for entry in waiting:
             self._schedule.forget(entry.eid)
             session = tray if tray is not None else self._session_for_child(entry.child_id)
