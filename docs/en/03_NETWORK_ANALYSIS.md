@@ -1,4 +1,4 @@
-<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: de505e9ef41f969a5610acbef980eee9ed385edf1fd470667910f00bff3fa0e2 — update this file whenever the source changes -->
+<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: ac5eddcebc59dfddacec19b3b7ff6ed9128c9b1e99cc74e0ec9401b682a4dc8a — update this file whenever the source changes -->
 # 03 — Analysing the project from a Computer Networks perspective
 
 > This is the **main grading focus** ("systems and network programming techniques"). Each OGK feature is dissected along the layered model, with real byte counts and references to the lecture slides of **Kurose & Ross, *Computer Networking: A Top-Down Approach*, v9.0** in the form `[Ch-slide]`, e.g. `[2-76]` = Chapter 2, slide 76.
@@ -828,6 +828,14 @@ The agent sends one `POST /devices/{did}/profiles` on its open HTTP/2 connection
 **Delivery.** After the commit the server adds the child to the PC's open WebSocket, so that child's policy changes normally arrive in < 1 s. With the socket down they wait for the next beat (≤ 10 s + 1.5 RTT); if a nudge is lost, ≈ 60 s + 1.5 RTT. This needs an agent that supports several profiles (T-084).
 
 **Daily cost.** The bind happens once. The second child adds 160 B to each heartbeat request and 110 B to each response (≈ 0.42 MB/day); the third adds 42 B each way (≈ 0.13 MB/day), see §10.3.
+
+### 10.11 The server's notices for the child (T-108)
+
+The agent sends `GET /notices` on its open HTTP/2 connection `[2-25]`, `[2-49]`. Measured response bodies: 14 B with nothing to report, 94 B with one notice, 256 B with three, 4 063 B at the maximum of 50. Even the maximum fits the initial window of 10 segments (≈ 14 KB, `[3-122]`), so the answer costs 1 RTT; a cold connection adds 2 RTT (TCP + TLS 1.3, `[3-104]`).
+
+**Frequency.** The agent asks once after it starts, then only when the child opens the tab and its copy is over 5 minutes old. There is no polling, so the cost is negligible next to 1 440 heartbeats a day.
+
+**Reliability.** The GET writes nothing, so a retry after a lost answer is safe. Over the limit, 429 carries `Retry-After` in seconds. There is no `ETag`: the answer is so small that a 304 would save almost nothing.
 
 ## 11. Wireshark labs
 

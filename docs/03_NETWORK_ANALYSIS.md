@@ -828,6 +828,14 @@ Agent gửi một `POST /devices/{did}/profiles` trên kết nối HTTP/2 đang 
 
 **Chi phí mỗi ngày.** Việc thêm trẻ chỉ xảy ra một lần. Trẻ thứ hai cộng 160 B vào mỗi request heartbeat và 110 B vào mỗi phản hồi (≈ 0,42 MB/ngày); trẻ thứ ba cộng 42 B mỗi chiều (≈ 0,13 MB/ngày), xem §10.3.
 
+### 10.11 Thông báo của server cho trẻ (T-108)
+
+Agent gửi `GET /notices` trên kết nối HTTP/2 đang mở `[2-25]`, `[2-49]`. Body phản hồi đo được: 14 B khi không có gì, 94 B với một thông báo, 256 B với ba, 4 063 B ở mức tối đa 50. Mức tối đa vẫn nằm gọn trong cửa sổ khởi đầu 10 segment (≈ 14 KB, `[3-122]`), nên câu trả lời chỉ tốn 1 RTT; kết nối lạnh cộng thêm 2 RTT (TCP + TLS 1.3, `[3-104]`).
+
+**Tần suất.** Agent hỏi một lần sau khi khởi động, sau đó chỉ hỏi khi trẻ mở tab và bản đang giữ đã quá 5 phút. Không hỏi định kỳ, nên chi phí không đáng kể so với 1 440 heartbeat mỗi ngày.
+
+**Độ tin cậy.** GET không ghi gì, nên mất phản hồi thì gửi lại an toàn. Nếu quá giới hạn, 429 kèm `Retry-After` tính bằng giây. Không có `ETag`: phản hồi nhỏ tới mức một 304 gần như không tiết kiệm được gì.
+
 ## 11. Bài lab Wireshark
 
 > Chỉ thực hiện trên máy của nhóm trong phòng lab. Không bắt gói trên mạng của người khác.

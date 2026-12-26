@@ -2,8 +2,8 @@
 
 - **Requirement ID:** NT5 (two-way transparency), F4.4 (audit log, "the child can view it")
 - **Owner:** SV-Server. **Contract change** (one additive agent route, two additive models in `packages/ogk_core/ogk_core/protocol/messages.py`): label `contract`, skill `ogk-protocol-change`, **SV-Client must review**. No SV-Client or SV-UI file is edited.
-- **Status:** Draft, waiting for approval
-- **Issue / Branch:** no server issue yet (#143 is the Client part) · `feat/T-108-child-notices-route` from `main` (`42759ae4`)
+- **Status:** Approved 2026-12-26 (D1–D3 as recommended)
+- **Issue / Branch:** no server issue yet (#143 is the Client part) · `feat/T-108-child-notices-route` from `main` (`d38cfd44`)
 - **Depends on (merged):** T-047 (audit log), T-094 (`device_profile`, `device.profile_unbound`), T-012 (`device.clock_tamper_detected`), T-040 (`device.event_quota_exceeded`), T-011 (device token).
 - **Contract source:** §3.1 of the Client spec `docs/specs/T-108.md` (PR #147, approved by SV-Client, not merged). This file has another name so that the two PRs do not add the same path.
 
@@ -82,7 +82,7 @@ Logs: device id and row count at DEBUG; never a code or a child id.
 Residual: on a shared PC, both siblings see that PC's clock and quota notices. They describe the PC, not who did it, and the Client wording says "this PC".
 
 ## 6. Test plan
-- Contract (`packages/ogk_core/tests/test_protocol_messages_notices.py`): round trip, unknown field ignored, `{}` and a `ts` without offset refused, 51 entries refused.
+- Contract (`packages/ogk_core/tests/test_protocol_child_notices.py`, the same file as in #147): round trip, unknown field ignored, `{}` and a `ts` without offset refused, 51 entries refused.
 - Repository (`tests/infra/test_child_notices_repo.py`): AC3–AC6, wrong actor → `NotFound`, order and limit across both targets.
 - Use case (`tests/application/test_child_notices.py`): AC7, AC8.
 - Route (`tests/api/test_agent_notices.py`): AC1, AC2, AC7–AC12 with real tokens; one test produces the clock notice through a real `POST /heartbeat`.
@@ -108,3 +108,4 @@ Residual: on a shared PC, both siblings see that PC's clock and quota notices. T
 
 ## Progress log
 - 2026-12-26: spec drafted from `main` `42759ae4` and the Client contract.
+- 2026-12-26: approved. Steps 1–5 done, test first. The model tests are the file of #147, byte for byte, so the two PRs merge without a conflict.
