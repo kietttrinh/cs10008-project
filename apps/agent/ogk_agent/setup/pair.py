@@ -89,6 +89,22 @@ def _archive_previous_child(data_dir: Path, child_id: str) -> None:
     ProfileStore(data_dir / "profiles.json").unbind(child_id)
 
 
+def _release_siblings(data_dir: Path, child_id: str) -> None:
+    """Free the accounts of the other children: the server does not carry them to the new device (T-084 D10.1).
+
+    Their queued events belong to the old device and can no longer be sent. The parent adds
+    each child again with a new code.
+    """
+    profiles = ProfileStore(data_dir / "profiles.json")
+    siblings = profiles.children() - {child_id}
+    if siblings and (data_dir / "outbox.sqlite3").is_file():
+        with closing(Outbox(data_dir / "outbox.sqlite3")) as outbox:
+            for sibling in siblings:
+                outbox.clear_child(sibling)
+    for sibling in siblings:
+        profiles.unbind(sibling)
+
+
 def _service_settings(config: AgentConfig) -> str:
     """Carry over local service options when replacing only the PC's enrollment."""
     settings: dict[str, object] = {
@@ -118,9 +134,12 @@ def _install_enrollment(
     if host.query_service(SERVICE_NAME).exists:
         host.stop_service(SERVICE_NAME)
     mark_provisioning_pending(data_dir, child_id=response.child_id)
+    # What the old pairing confirmed about its bindings says nothing about the new device.
+    (data_dir / "sync_state.json").unlink(missing_ok=True)
     current_child = account.config.child_id
     if current_child is not None and current_child != child_id:
         _archive_previous_child(data_dir, current_child)
+    _release_siblings(data_dir, child_id)
     config_text = connection.installed_config(data_dir)
     config_text += f'device_id = "{response.device_id}"\nchild_id = "{child_id}"\n'
     config_text += _service_settings(account.config)

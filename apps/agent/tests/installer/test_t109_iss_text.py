@@ -155,3 +155,28 @@ def test_the_retry_form_compiles_on_both_forms_of_create_custom_form() -> None:
     new, old = text.split("#if Ver >= EncodeVer(6, 6, 0)")[1].split("#endif")[0].split("#else")
     assert "CreateCustomForm(460, 254, False, False)" in new and "ClientWidth :=" not in new
     assert "CreateCustomForm();" in old and "Form.ClientWidth := ScaleX(460)" in old
+
+
+def test_t109_iss_installed_pc_has_a_third_choice_that_adds_a_child() -> None:
+    """Add a child: account and code pages, no folder page, and a preflight without a folder."""
+    assert "ModePage.Add(CustomMessage('UiAddChild'))" in _body("InitializeWizard")
+    add = _body("IsAddChild")
+    assert "WasInstalled" in add and "ModePage.SelectedValueIndex = 2" in add
+    skip = _body("ShouldSkipPage")
+    assert "IsUpdateOnly or IsAddChild" in skip
+    assert "IsUpdateOnly or (not IsAddChild and not IsConnectionFolder)" in skip
+    assert "IsUpdateOnly or IsAddChild" in _body("BundleFolder")
+
+
+def test_f4_1_add_child_needs_the_multi_profile_runtime() -> None:
+    """The new files are installed and the new service is started before it is asked for a second child."""
+    apply = _body("ApplyInstall")
+    branch = apply[apply.index("if IsAddChild then") :]
+    assert branch.index("setup apply") < branch.index("if Code = 0 then") < branch.index("PairWithRetry")
+
+
+def test_t109_iss_add_child_passes_files_and_no_folder() -> None:
+    pair = _body("RunPairAttempt")
+    line = next(line for line in pair.splitlines() if "setup add-child" in line)
+    assert "--child=" in line and "--code-file=" in line and "--connection" not in line
+    assert "PairCode" not in line and "ChildPage" not in line

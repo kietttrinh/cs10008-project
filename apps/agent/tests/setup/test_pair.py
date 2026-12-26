@@ -844,3 +844,22 @@ def test_a_developer_bundle_for_another_child_does_not_block_later_pairing(
     bundle.apply_bundle(developer, data_dir=pc.data, secret_store=pc.secrets)
     assert ProfileStore(pc.data / "profiles.json").children() == frozenset()
     assert pc.run(_response()).result_code == "ok"
+
+
+def test_pair_again_forgets_the_sync_flags_of_the_old_pairing(tmp_path: Path, connection_dir: Path) -> None:
+    """What the old server confirmed about its bindings says nothing about the new device."""
+    pc = _Pairing(tmp_path, connection_dir)
+    _pair_running(pc, _response())
+    (pc.data / "sync_state.json").write_text('{"had_multiple_profiles": true}', encoding="utf-8")
+    assert pc.run(_response()).result_code == "ok"
+    assert not (pc.data / "sync_state.json").exists()
+
+
+def test_f4_1_pair_again_frees_the_accounts_of_the_other_children(tmp_path: Path, connection_dir: Path) -> None:
+    """The server drops the sibling bindings of the old device, so the PC must be able to add them again."""
+    pc, first = _Pairing(tmp_path, connection_dir), _response()
+    assert pc.run(first).result_code == "ok"
+    store = ProfileStore(pc.data / "profiles.json")
+    store.bind("S-1-5-21-1-2-3-2002", uuid4())
+    assert pc.run(first).result_code == "ok"
+    assert store.children() == {str(first.child_id)}

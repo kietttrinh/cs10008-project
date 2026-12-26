@@ -56,6 +56,7 @@ from ogk_agent.service.bus_messages import CommandReceived
 from ogk_agent.service.config import AgentConfig, ConfigError
 from ogk_agent.service.event_bus import EventBus
 from ogk_agent.service.gate import EnforcementGate
+from ogk_agent.service.profile_requests import ProfileHooks, ProfileRequests
 from ogk_agent.service.sync_api import InvalidResponse, SyncApi
 from ogk_agent.service.sync_tls import make_client, make_tls_context
 from ogk_agent.store.deprovision import DeprovisionStore
@@ -297,7 +298,37 @@ def build_connected_modules(
     intake = _make_intake(config, keys, api, gate, engine, outbox, meter, requests, domain_usage, multi, deprovisioner)
     channel = _make_channel(bus, ctx, config, tls_context, agent_version, api, intake)
     sync = _make_sync(bus, ctx, outbox, api, device_id, agent_version, meter, engine, channel, intake, multi)
-    return early, [sync, channel]
+    return early, [sync, channel, *_profile_requests(bus, ctx, api, device_id, multi, sync)]
+
+
+def _profile_requests(
+    bus: EventBus,
+    ctx: AgentContext,
+    api: SyncApi,
+    device_id: str,
+    multi: MultiChildWiring | None,
+    sync: SyncClient,
+) -> list[Module]:
+    """Let an Administrator add a child while the service runs (`setup add-child`), on a PC paired by code.
+
+    Owner: SV-Client · Task: T-109
+    """
+
+    if multi is None:
+        return []
+
+    def refresh() -> None:
+        if multi.refresh_profile is not None:
+            multi.refresh_profile()
+        sync.request_policy_refresh()
+
+    hooks = ProfileHooks(
+        add_child=multi.engine.add_child,
+        removal_pending=multi.tombstone.list,
+        refresh=refresh,
+        expect_more=sync.expect_more_children,
+    )
+    return [ProfileRequests(bus, ctx, api=api, device_id=device_id, profiles=multi.profiles, hooks=hooks)]
 
 
 def _make_recorder(

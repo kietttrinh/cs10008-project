@@ -195,3 +195,17 @@ def test_dev_server_deprovision_signed_at_delivery_and_ack_clears_removal() -> N
         headers=agent,
     ).json()
     assert hb3["pending_commands"] == []
+
+
+def test_profile_refusals_are_problem_bodies_like_the_real_server() -> None:
+    """The agent reads the `code`; a 404 without one means the route does not exist (T-109)."""
+    state = DevServerState()
+    client = TestClient(create_app(state))
+    device_id = uuid.uuid4()
+    token, _ = state.register_device(device_id, uuid.uuid4())
+    path = f"/api/v1/devices/{device_id}/profiles"
+    unknown = client.post(path, json={"code": "0000-0000"}, headers=_agent_headers(token))
+    malformed = client.post(path, json={"code": "nope"}, headers=_agent_headers(token))
+    assert unknown.headers["content-type"] == malformed.headers["content-type"] == "application/problem+json"
+    assert (unknown.status_code, unknown.json()["code"]) == (404, "enroll_code_not_found")
+    assert (malformed.status_code, malformed.json()["code"]) == (422, "invalid_request")

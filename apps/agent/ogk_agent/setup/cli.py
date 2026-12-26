@@ -24,6 +24,7 @@ from ogk_agent.platform.ports import DohBlocker, SecretStore, SystemDnsConfigura
 from ogk_agent.platform.setup_ports import SetupHost
 from ogk_agent.service.logging_setup import drop_private_keys
 from ogk_agent.service.paths import resolve_service_data_dir
+from ogk_agent.setup.add_child import run_add_child
 from ogk_agent.setup.apply import run_apply
 from ogk_agent.setup.pair import run_pair
 from ogk_agent.setup.preflight import run_preflight
@@ -62,6 +63,10 @@ def _build_parser() -> _SetupArgumentParser:
     p_pair.add_argument("--child", required=True, type=Path, metavar="ACCOUNT_FILE")
     p_pair.add_argument("--connection", required=True, type=Path)
     p_pair.add_argument("--code-file", required=True, type=Path)
+
+    p_add = sub.add_parser("add-child", add_help=False, allow_abbrev=False)
+    p_add.add_argument("--child", required=True, type=Path, metavar="ACCOUNT_FILE")
+    p_add.add_argument("--code-file", required=True, type=Path)
 
     p_remove = sub.add_parser("remove", add_help=False)
     p_remove.add_argument("--verify-host", default=DEFAULT_VERIFY_HOST)
@@ -185,9 +190,13 @@ def _dispatch_windows_step(
     )
 
 
+# The steps that receive the account and the code in private files.
+_PRIVATE_FILE_STEPS = frozenset({"pair", "add-child"})
+
+
 def _pair_input_paths(argv: Sequence[str]) -> list[Path]:
     """Find private input files even if parsing or loading the Windows host fails."""
-    if not argv or argv[0] != "pair":
+    if not argv or argv[0] not in _PRIVATE_FILE_STEPS:
         return []
     paths = []
     for index, argument in enumerate(argv[1:], start=1):
@@ -217,6 +226,15 @@ def _pair_cli(
     parsed.child.unlink()
     if not account or len(account) > 256 or not account.isprintable():
         return StepResult(1, "child_not_found", "installer.child_not_found")
+
+    if parsed.step == "add-child":
+        return run_add_child(
+            host=host,
+            child_account=account,
+            install_dir=install_dir,
+            data_dir=data_dir,
+            code_file=parsed.code_file,
+        )
 
     def restore_dns() -> None:
         backup_path = data_dir / BACKUP_FILENAME
@@ -288,7 +306,7 @@ def run_setup_cli(
     """
     _reconfigure_utf8_streams()
     _configure_stderr_logging()
-    if argv and argv[0] == "pair":
+    if argv and argv[0] in _PRIVATE_FILE_STEPS:
         try:
             result = _run_pair_cli(
                 argv,

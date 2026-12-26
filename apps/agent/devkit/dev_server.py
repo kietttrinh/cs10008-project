@@ -855,6 +855,10 @@ def _register_code_route(router: APIRouter, state: DevServerState) -> None:
         return state.issue_enroll_code(body.child_id)
 
 
+# The same problem codes as `/enroll`, so the agent reads one vocabulary.
+_PROFILE_PROBLEMS = {"invalid_code": "invalid_request", "unknown_code": "enroll_code_not_found"}
+
+
 def _register_profile_routes(router: APIRouter, state: DevServerState) -> None:
     """Register multi-profile binding route on `/api/v1` (kept separate from `/enroll`).
 
@@ -869,8 +873,12 @@ def _register_profile_routes(router: APIRouter, state: DevServerState) -> None:
     ) -> JSONResponse:
         device = _require_device(state, authorization)
         if did != device.device_id:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="device_not_found")
-        child_id, created = state.bind_profile(device, body.code)
+            return _problem(status.HTTP_404_NOT_FOUND, "device_not_found")
+        try:
+            child_id, created = state.bind_profile(device, body.code)
+        except HTTPException as refused:
+            detail = str(refused.detail)
+            return _problem(refused.status_code, _PROFILE_PROBLEMS.get(detail, detail))
         code_status = status.HTTP_201_CREATED if created else status.HTTP_200_OK
         return JSONResponse({"child_id": str(child_id)}, status_code=code_status)
 

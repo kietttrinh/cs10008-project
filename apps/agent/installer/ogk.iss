@@ -112,7 +112,7 @@ const
   ENROLL_CODE_CHARS = '0123456789ABCDEFGHIJKLMNOPQRSTVWXYZ';  // pragma: allowlist secret (public alphabet)
 
 var
-  ModePage: TInputOptionWizardPage;  // shown only on an installed PC: Update OGK or Pair this PC again
+  ModePage: TInputOptionWizardPage;  // installed PC only: Update OGK, Pair this PC again or Add a child
   ChildPage: TInputQueryWizardPage;  // asks for the child's Windows account name
   BundlePage: TInputQueryWizardPage; // asks for a connection folder or developer bundle (may stay empty)
   CodePage: TInputQueryWizardPage;   // asks for the 8-character pairing code (connection folder only)
@@ -191,6 +191,12 @@ end;
 function IsUpdateOnly: Boolean;
 begin
   Result := WasInstalled and (ModePage.SelectedValueIndex = 0);
+end;
+
+// True when the parent adds another child to an installed PC: an account and a code, no folder.
+function IsAddChild: Boolean;
+begin
+  Result := WasInstalled and (ModePage.SelectedValueIndex = 2);
 end;
 
 // --- running one setup step --------------------------------------------------------------------------------
@@ -275,10 +281,11 @@ end;
 
 // The provisioning or connection folder as a command line must carry it: no trailing slash (a slash before
 // the closing quote would escape the quote), except for a drive root such as E:\, which keeps "\." so it stays
-// a real folder ("E:" alone means the current folder of drive E).  Empty during an update-only run.
+// a real folder ("E:" alone means the current folder of drive E).  Empty during an update or an added child, even
+// if a folder was typed before the parent pressed Back and changed the choice.
 function BundleFolder: String;
 begin
-  if IsUpdateOnly then
+  if IsUpdateOnly or IsAddChild then
   begin
     Result := '';
     Exit;
@@ -343,11 +350,12 @@ begin
   WizardForm.LicenseAcceptedRadio.Caption := CustomMessage('OgkConsentAccept');
   WizardForm.LicenseNotAcceptedRadio.Caption := CustomMessage('UiConsentDecline');
 
-  // Page 0 (installed PC only): Update OGK (default) or Pair this PC again.  Fresh PCs skip this page.
+  // Page 0 (installed PC only): Update OGK (default), Pair this PC again or Add a child.  Fresh PCs skip it.
   ModePage := CreateInputOptionPage(wpLicense, CustomMessage('UiModeTitle'), CustomMessage('UiModeDescription'),
     '', True, False);
   ModePage.Add(CustomMessage('UiModeUpdate'));
   ModePage.Add(CustomMessage('UiPairAgain'));
+  ModePage.Add(CustomMessage('UiAddChild'));
   ModePage.SelectedValueIndex := 0;
 
   // Page 1: the child's Windows account (required).
@@ -369,7 +377,7 @@ begin
   BrowseButton.Height := WizardForm.NextButton.Height;
   BrowseButton.OnClick := @BrowseForBundle;
 
-  // Page 3 (connection folder only): the 8-character pairing code from the parent dashboard.
+  // Page 3 (connection folder or added child): the 8-character pairing code from the parent dashboard.
   CodePage := CreateInputQueryPage(BundlePage.ID, CustomMessage('UiCodeTitle'), CustomMessage('UiCodeDescription'), '');
   CodePage.Add(CustomMessage('UiCodeLabel'), False);
 end;
@@ -381,9 +389,9 @@ begin
   if PageID = ModePage.ID then
     Result := not WasInstalled
   else if PageID = BundlePage.ID then
-    Result := IsUpdateOnly
+    Result := IsUpdateOnly or IsAddChild
   else if PageID = CodePage.ID then
-    Result := IsUpdateOnly or (not IsConnectionFolder);
+    Result := IsUpdateOnly or (not IsAddChild and not IsConnectionFolder);
 end;
 
 // Check what the parent typed before letting the wizard move on.
@@ -484,15 +492,19 @@ end;
 
 // --- apply: runs after the files are copied ------------------------------------------------------------------
 
-// Run `setup pair` once using two temporary UTF-8 files in {tmp} so neither the account name nor the code
-// appears on a command line or in the setup log.  Both files are deleted in `finally`.
+// Run `setup pair`, or `setup add-child` for an added child, once.  Two temporary UTF-8 files in {tmp} carry the
+// account name and the code, so neither appears on a command line or in the setup log.  Both are deleted in
+// `finally`.
 function RunPairAttempt(const PairCode: String; var StepText: String): Integer;
 var
   ChildFile, CodeFile, Params: String;
 begin
   ChildFile := ExpandConstant('{tmp}\ogk-child.txt');
   CodeFile := ExpandConstant('{tmp}\ogk-code.txt');
-  Params := 'setup pair --child="' + ChildFile + '" --connection="' + BundleFolder + '" --code-file="' + CodeFile + '"';
+  if IsAddChild then
+    Params := 'setup add-child --child="' + ChildFile + '" --code-file="' + CodeFile + '"'
+  else
+    Params := 'setup pair --child="' + ChildFile + '" --connection="' + BundleFolder + '" --code-file="' + CodeFile + '"';
   try
     if SaveStringToFile(ChildFile, Utf8Encode(Trim(ChildPage.Values[0])), False)
       and SaveStringToFile(CodeFile, Utf8Encode(Trim(PairCode)), False) then
@@ -589,8 +601,8 @@ begin
   end;
 end;
 
-// Run `setup pair` in a retry loop: on failure, show the step's text and let the parent enter a new code or
-// give up.  Returns 0 when pairing succeeded (including after a retry), or the last failure code on give-up.
+// Run `setup pair` or `setup add-child` in a retry loop: on failure, show the step's text and let the parent
+// enter a new code or give up.  Returns 0 when pairing succeeded (including after a retry), or the last failure code on give-up.
 function PairWithRetry(var StepText: String): Integer;
 var
   CurrentCode, NextCode: String;
@@ -615,7 +627,8 @@ begin
   end;
 end;
 
-// Run `setup pair` (connection folder) or `setup apply` (developer bundle / update) from the installed copy.
+// Run `setup pair` (connection folder), `setup apply` (developer bundle / update), or `setup apply` followed by
+// `setup add-child` (added child: the updated service must be running before it is asked) from the installed copy.
 // If it fails, show why.  A fresh install may be rolled back with the uninstaller; an upgrade never is, because
 // the uninstaller would delete the enrollment and the backups.  Either way ApplyFailed makes the setup exit with
 // a non-zero code (GetCustomSetupExitCode).
@@ -626,7 +639,13 @@ var
   Uninstaller: String;
   Launched: Boolean;
 begin
-  if IsConnectionFolder then
+  if IsAddChild then
+  begin
+    Code := RunSetupStep(ExpandConstant('{app}\ogk-service\ogk-service.exe'), 'setup apply ' + ChildArguments, StepText);
+    if Code = 0 then
+      Code := PairWithRetry(StepText);
+  end
+  else if IsConnectionFolder then
     Code := PairWithRetry(StepText)
   else
     Code := RunSetupStep(ExpandConstant('{app}\ogk-service\ogk-service.exe'), 'setup apply ' + ChildArguments, StepText);
