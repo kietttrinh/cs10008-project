@@ -809,3 +809,39 @@ def test_f4_4_relaxed_trigger_renders_valid_postgresql(monkeypatch: pytest.Monke
     assert "FOR EACH ROW WHEN (OLD.ts >= now() - interval '364 days') EXECUTE FUNCTION" in sql
     assert "WHERE deletion_requested_at IS NOT NULL" in sql
     assert "CREATE TABLE history_purge" in sql
+
+
+# --- T-099: two-step verification ---------------------------------------------------------------
+
+BEFORE_T099 = "5a40c2f49feb"  # pragma: allowlist secret (Alembic revision id)
+
+
+def test_f5_totp_migration_keeps_rows_and_downgrade_drops_pending_steps(alembic_cfg: Config, engine: Engine) -> None:
+    command.upgrade(alembic_cfg, BEFORE_T099)
+    pid, cid = uuid.uuid4().hex, uuid.uuid4().hex
+    session_row = "INSERT INTO session (id_hash, parent_id, expires_at, csrf_secret{0}) VALUES (:h, :p, :e, 'c'{1})"
+    expires = "2026-12-27 10:00:00.000000"
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "INSERT INTO parent (id, email_enc, email_hash, account_name_enc, pw_hash)"
+                " VALUES (:p, 'e', :h, 'n', 'x')"
+            ),
+            {"p": pid, "h": "a" * 64},
+        )
+        conn.execute(
+            text("INSERT INTO child (id, parent_id, display_name_enc, birth_year_enc) VALUES (:c, :p, 'n', 'y')"),
+            {"c": cid, "p": pid},
+        )
+        conn.execute(text(session_row.format("", "")), {"h": "1" * 64, "p": pid, "e": expires})
+    command.upgrade(alembic_cfg, "head")
+    assert _all(engine, "SELECT totp_enabled_at, totp_last_step, totp_failures, totp_locked_until FROM parent") == [
+        (None, None, 0, None)
+    ]
+    assert _all(engine, "SELECT mfa_pending FROM session") == [(0,)]
+    with engine.begin() as conn:
+        conn.execute(text(session_row.format(", mfa_pending", ", 1")), {"h": "2" * 64, "p": pid, "e": expires})
+    command.downgrade(alembic_cfg, BEFORE_T099)
+    assert _all(engine, "SELECT id_hash FROM session") == [("1" * 64,)]  # never a session without the code
+    assert _all(engine, "SELECT id FROM child") == [(cid,)]
+    assert "recovery_code" not in _tables(engine)
