@@ -1,4 +1,4 @@
-<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 67e1f0822b0f366c45428773bce8abab7664bb92c9c2f34d7d2a25af355be78b — update this file whenever the source changes -->
+<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 83b73ad1d858eb85fd05054831c145f068ef4b5663cd8b65f1b16f9e3bc5423b — update this file whenever the source changes -->
 # 03 — Analysing the project from a Computer Networks perspective
 
 > This is the **main grading focus** ("systems and network programming techniques"). Each OGK feature is dissected along the layered model, with real byte counts and references to the lecture slides of **Kurose & Ross, *Computer Networking: A Top-Down Approach*, v9.0** in the form `[Ch-slide]`, e.g. `[2-76]` = Chapter 2, slide 76.
@@ -867,6 +867,14 @@ A dashboard page is HTML rendered on the server and loaded with a `GET` on one H
 - **Timeouts:** 5 s for reads, 10 s for writes. Without one, a connection that dies when a phone moves from Wi-Fi to 4G stops the polling for good `[3-86]`. Saving and deciding are idempotent and can be repeated; "+15 minutes" is not, so when that POST times out the page says "not known" instead of "try again".
 - **Commands:** after the 202 the page reads the status every 2 s, at most 5 times (≈ 195 B each). "The PC has received the command" shows after ≈ 2 s + 2 RTT with the WebSocket up, although the PC acts after ≈ 0.1–0.5 s.
 - **Session bucket (60/min):** one visible window uses 20, two use 40; three leave no room for actions. One command costs 2–6.
+
+### 10.12 The server's notices for the child (T-108)
+
+The agent (its part: #143) sends `GET /notices` on its open HTTP/2 connection `[2-25]`, `[2-49]`. Measured response bodies: 14 B with nothing to report, 89–95 B with one notice, 252 B with one of each kind, at most 4 113 B with 50. On Ethernet, with one notice, the request is ≈ 416 B and the answer ≈ 228 B (TLS records measured, lower layers calculated). Even the maximum fits the initial window of 10 segments (≈ 14 KB, `[3-119]`…`[3-122]`), so the answer costs 1 RTT; a cold connection adds 2 RTT (TCP + TLS 1.3, `[3-104]`).
+
+**Frequency.** The agent asks once after it starts, then only when the child opens the tab and its copy is over 5 minutes old. There is no polling: 10 calls a day cost ≈ 8 KB, under 0.5 % of the heartbeat traffic (≈ 1.7 MB).
+
+**Reliability.** The GET writes nothing, so a retry after a lost answer is safe. Over the limit, 429 carries `Retry-After` in seconds. There is no `ETag`: the agent asks rarely and the answer is usually small, so a 304 would save little (at most ≈ 4 KB a call).
 
 ## 11. Wireshark labs
 
