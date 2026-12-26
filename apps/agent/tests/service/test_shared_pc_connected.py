@@ -388,6 +388,7 @@ async def test_an_already_gone_answer_still_finishes_the_teardown(rig: Rig, moni
     (rig.data_dir / "profiles.json").write_text("{}", encoding="utf-8")  # erased, then the tombstone was damaged
     rig.build("win32")
     async with rig.running():
+        await eventually(rig.agent.ctx.trusted_time.has_server_time)  # a command is judged by the server's time
         assert await deprovision(rig, AN) == ("done", "")
         assert ("restore",) in rig.doh.calls
 

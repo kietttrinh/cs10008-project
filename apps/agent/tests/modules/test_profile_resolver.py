@@ -28,6 +28,10 @@ SID_PARENT = "S-1-5-21-111-222-333-500"
 AN = "11111111-1111-4111-8111-111111111111"
 MINH = "22222222-2222-4222-8222-222222222222"
 
+# Longer than one step of the Windows loop clock (15.6 ms): a shorter timer fires in the same loop turn, and
+# `wait_idle` would then never find the resolver idle between two tries.
+RETRY = 0.04
+
 IS_AN = ActiveProfileChanged(AN, resolved=True)
 IS_MINH = ActiveProfileChanged(MINH, resolved=True)
 IS_PARENT = ActiveProfileChanged(None, resolved=True)
@@ -149,7 +153,7 @@ async def test_no_console_session_is_unresolved_not_parent(rig: Rig) -> None:
 
 
 async def test_a_failed_token_lookup_is_retried_until_it_works(tmp_path: Path) -> None:
-    rig = Rig(tmp_path, delays=(0.005, 0.01))
+    rig = Rig(tmp_path, delays=(RETRY, RETRY))
     rig.sessions.set_sid(None)
     await started(rig)
     await until(lambda: rig.sessions.lookups >= 4)  # the last delay repeats
@@ -267,7 +271,7 @@ async def test_stop_silences_and_start_publishes_once_again(rig: Rig) -> None:
 
 
 async def test_stop_cancels_the_retry(tmp_path: Path) -> None:
-    rig = Rig(tmp_path, delays=(0.005,))
+    rig = Rig(tmp_path, delays=(RETRY,))
     rig.sessions.set_sid(None)
     await started(rig)
     await rig.resolver.stop()
@@ -319,7 +323,7 @@ async def test_a_second_session_is_reported_although_the_child_stays(rig: Rig) -
 async def test_a_stalled_session_count_blocks_neither_the_answer_nor_the_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    rig, release, calls = Rig(tmp_path, delays=(0.005,)), threading.Event(), []
+    rig, release, calls = Rig(tmp_path, delays=(RETRY,)), threading.Event(), []
 
     def stalled() -> int:
         calls.append(1)
@@ -340,7 +344,7 @@ async def test_a_stalled_session_count_blocks_neither_the_answer_nor_the_retry(
 
 
 async def test_a_lookup_that_does_not_answer_is_unresolved_and_retried(tmp_path: Path) -> None:
-    rig = Rig(tmp_path, delays=(0.005,), timeout=0.05)
+    rig = Rig(tmp_path, delays=(RETRY,), timeout=0.05)
     await started(rig)
     release = threading.Event()
     try:
@@ -359,7 +363,7 @@ async def test_a_lookup_that_does_not_answer_is_unresolved_and_retried(tmp_path:
 
 
 async def test_hung_lookups_do_not_pile_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    rig, release, calls = Rig(tmp_path, delays=(0.005,), timeout=0.01), threading.Event(), []
+    rig, release, calls = Rig(tmp_path, delays=(RETRY,), timeout=RETRY), threading.Event(), []
 
     def hung() -> str:
         calls.append(1)
