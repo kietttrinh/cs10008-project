@@ -10,7 +10,8 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Iterable
-from typing import Literal, get_args
+from inspect import signature
+from typing import Literal, cast, get_args
 
 from ogk_agent.modules.command_body import CommandArgs
 from ogk_agent.service.bus_messages import CommandReceived
@@ -18,10 +19,12 @@ from ogk_agent.service.event_bus import EventBus
 
 # The same names as `CommandReceived.kind`; a test fails if the two lists ever differ.
 CommandKind = Literal["lock", "unlock", "add_minutes", "refresh_policy", "purge"]
-RegistryKind = Literal[CommandKind, "request_decided"]
+RegistryKind = Literal[CommandKind, "request_decided", "deprovision"]
 DecideRequest = Callable[[str, Literal["approved", "rejected"], str], Awaitable[None]]
-ClearData = Callable[[], Awaitable[None] | None]
+ClearData = Callable[[], Awaitable[None] | None] | Callable[[str | None], Awaitable[None] | None]
 ApplyRequestMinutes = Callable[[str, str, int], Awaitable[None]]
+DeprovisionChild = Callable[[str], Awaitable[None]]
+GrantChildMinutes = Callable[[str, str, int, str | None], Awaitable[None]]
 
 
 class CommandNotApplied(Exception):
@@ -45,7 +48,7 @@ class Command(ABC):
         self.kind = kind
 
     @abstractmethod
-    async def execute(self, cmd_id: str, args: CommandArgs) -> None:
+    async def execute(self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None) -> None:
         """Carry out a command that already passed verification."""
 
 
@@ -60,9 +63,32 @@ class BusCommand(Command):
         self._bus = bus
         self._bus_kind = kind
 
-    async def execute(self, cmd_id: str, args: CommandArgs) -> None:
+    async def execute(self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None) -> None:
         # An absent value stays absent: the meter reads a missing "minutes" as "use the default".
+        del child_id
         await self._bus.publish(CommandReceived(cmd_id, self._bus_kind, args.model_dump(exclude_none=True)))
+
+
+class ScopedLockCommand(BusCommand):
+    """Acknowledge `lock` or `unlock` as a no-op when the target child is not active (T-084 §2).
+
+    Owner: SV-Client · Task: T-084
+    """
+
+    def __init__(
+        self,
+        kind: Literal["lock", "unlock"],
+        bus: EventBus,
+        *,
+        active_child: Callable[[], str | None],
+    ) -> None:
+        super().__init__(kind, bus)
+        self._active_child = active_child
+
+    async def execute(self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None) -> None:
+        if child_id is not None and child_id != self._active_child():
+            return
+        await super().execute(cmd_id, args, child_id=child_id)
 
 
 class PurgeCommand(Command):
@@ -72,15 +98,20 @@ class PurgeCommand(Command):
     "done" for data that is still on disk. `clear_outbox` (plain or async) ends only when
     the data is gone.
 
-    Owner: SV-Client · Task: T-045
+    Owner: SV-Client · Task: T-045, T-084
     """
 
     def __init__(self, clear_outbox: ClearData) -> None:
         super().__init__("purge")
         self._clear_outbox = clear_outbox
+        self._takes_child = len(signature(clear_outbox).parameters) >= 1
 
-    async def execute(self, cmd_id: str, args: CommandArgs) -> None:
-        pending = self._clear_outbox()
+    async def execute(self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None) -> None:
+        del cmd_id, args
+        if self._takes_child:
+            pending = cast(Callable[[str | None], Awaitable[None] | None], self._clear_outbox)(child_id)
+        else:
+            pending = cast(Callable[[], Awaitable[None] | None], self._clear_outbox)()
         if pending is not None:
             await pending
 
@@ -95,9 +126,27 @@ class RequestDecidedCommand(Command):
         super().__init__("request_decided")
         self._decide = decide
 
-    async def execute(self, cmd_id: str, args: CommandArgs) -> None:
+    async def execute(self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None) -> None:
+        del cmd_id, child_id
         assert args.request_id is not None and args.decision is not None  # Already validated.
         await self._decide(args.request_id, args.decision, args.reason_code or "")
+
+
+class DeprovisionCommand(Command):
+    """Erase one child's local files, rows, requests, and mapping before answering `done` (T-084 §3.10).
+
+    Owner: SV-Client · Task: T-084
+    """
+
+    def __init__(self, deprovision: DeprovisionChild) -> None:
+        super().__init__("deprovision")
+        self._deprovision = deprovision
+
+    async def execute(self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None) -> None:
+        del cmd_id, args
+        if child_id is None:
+            raise CommandNotApplied("wrong_child")
+        await self._deprovision(child_id)
 
 
 class AddMinutesCommand(BusCommand):
@@ -110,12 +159,29 @@ class AddMinutesCommand(BusCommand):
         super().__init__("add_minutes", bus)
         self._apply_request_minutes = apply_request_minutes
 
-    async def execute(self, cmd_id: str, args: CommandArgs) -> None:
+    async def execute(self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None) -> None:
         if args.request_id is None:
-            await super().execute(cmd_id, args)
+            await super().execute(cmd_id, args, child_id=child_id)
         else:
             assert args.minutes is not None  # Already validated.
             await self._apply_request_minutes(cmd_id, args.request_id, args.minutes)
+
+
+class GrantMinutesCommand(Command):
+    """Credit extra minutes directly to the target child, even when another child is active (T-084 §2).
+
+    Owner: SV-Client · Task: T-084
+    """
+
+    def __init__(self, grant: GrantChildMinutes) -> None:
+        super().__init__("add_minutes")
+        self._grant = grant
+
+    async def execute(self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None) -> None:
+        if child_id is None:
+            raise CommandNotApplied("wrong_child")
+        assert args.minutes is not None  # Already validated.
+        await self._grant(child_id, cmd_id, args.minutes, args.request_id)
 
 
 class CommandRegistry:
@@ -134,8 +200,8 @@ class CommandRegistry:
     def knows(self, kind: str) -> bool:
         return kind in self._commands
 
-    async def execute(self, cmd_id: str, kind: str, args: CommandArgs) -> None:
-        await self._commands[kind].execute(cmd_id, args)
+    async def execute(self, cmd_id: str, kind: str, args: CommandArgs, *, child_id: str | None = None) -> None:
+        await self._commands[kind].execute(cmd_id, args, child_id=child_id)
 
 
 def bus_registry(bus: EventBus, *, clear_outbox: ClearData, direct: Iterable[Command] = ()) -> CommandRegistry:

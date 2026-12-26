@@ -36,6 +36,7 @@ _ACK_TIMEOUT_S = 10.0
 AckResult = Literal["done", "rejected"]
 Acknowledge = Callable[[str, AckResult, str], Awaitable[None]]
 Refusal = Callable[[str], str | None]
+CommandRefusal = Callable[[CommandBody], str | None]
 NotApplied = Callable[[str], Awaitable[None]]
 
 
@@ -63,6 +64,7 @@ class CommandIntake:
         registry: CommandRegistry,
         acknowledge: Acknowledge,
         refusal: Refusal = _never_refuse,
+        refusal_for_command: CommandRefusal | None = None,
         ack_timeout_s: float = _ACK_TIMEOUT_S,
         on_not_applied: NotApplied | None = None,
     ) -> None:
@@ -71,6 +73,7 @@ class CommandIntake:
         self._registry = registry
         self._acknowledge = acknowledge
         self._refusal = refusal
+        self._refusal_for_command = refusal_for_command
         self._on_not_applied = on_not_applied
         self._ack_timeout_s = ack_timeout_s
         # Answers the server has not received yet. Memory only: a restart forgets them.
@@ -148,7 +151,7 @@ class CommandIntake:
 
         Owner: SV-Client · Task: T-100
         """
-        reason = "expired" if expired or self._verifier.is_expired(command) else self._refusal_reason(command.kind)
+        reason = "expired" if expired or self._verifier.is_expired(command) else self._refusal_reason(command)
         if reason is None:
             await self._execute(command)
             return
@@ -166,17 +169,19 @@ class CommandIntake:
         log.warning("command_rejected", code=reason)
         self._schedule_ack(command.cmd_id, "rejected", reason)
 
-    def _refusal_reason(self, kind: str) -> str | None:
+    def _refusal_reason(self, command: CommandBody) -> str | None:
         """Ask the hook. If it fails, refuse: the id is already used and the server needs an answer."""
         try:
-            return self._refusal(kind)
+            if self._refusal_for_command is not None:
+                return self._refusal_for_command(command)
+            return self._refusal(command.kind)
         except Exception:  # must not reach the caller: it would end the sync loop
             log.error("command_failed", code="execution_failed")
             return "execution_failed"
 
     async def _execute(self, command: CommandBody) -> None:
         try:
-            await self._registry.execute(command.cmd_id, command.kind, command.args)
+            await self._registry.execute(command.cmd_id, command.kind, command.args, child_id=command.child_id)
         except CommandNotApplied as refusal:
             log.warning("command_rejected", code=refusal.code)
             self._schedule_ack(command.cmd_id, "rejected", refusal.code)
