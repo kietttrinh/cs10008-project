@@ -51,6 +51,7 @@ import structlog
 from ogk_core.domain.clock import Clock
 
 from ogk_server.application.ports import OutgoingMail
+from ogk_server.settings import Settings, load_smtp_password
 
 SMTP_TIMEOUT_SEC = 10
 MAX_SESSIONS = 2
@@ -244,6 +245,22 @@ class SmtpMailSender:
             return
         self._auth_paused_until = self._clock.monotonic() + AUTH_PAUSE_SEC
         log.error("smtp_auth_refused", smtp_code=error.smtp_code, pause_sec=AUTH_PAUSE_SEC)
+
+
+def smtp_sender(settings: Settings, clock: Clock) -> SmtpMailSender | None:
+    """The sender ``OGK_SMTP_*`` describes, for the server and the operator CLI; None without SMTP."""
+    if settings.smtp_host is None or settings.smtp_from is None:
+        return None
+    config = SmtpConfig(
+        host=settings.smtp_host,
+        port=settings.smtp_port,
+        security=settings.smtp_security,
+        username=settings.smtp_username,
+        password=load_smtp_password(settings),  # mode-600 file, like the key files
+        sender=settings.smtp_from,
+        ehlo_name=ehlo_name(settings.public_origin),
+    )
+    return SmtpMailSender(config, clock)
 
 
 def _permanent(error: Exception) -> bool:

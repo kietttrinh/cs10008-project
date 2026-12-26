@@ -393,7 +393,9 @@ async def test_reset_keeps_totp_so_a_password_alone_cannot_log_in(
     assert (await _confirm(call, app, clock, {"token": token, "new_password": NEW_PW})).status_code == 200
     async with db.sessions() as session:
         assert (await session.get_one(Parent, account)).totp_secret_enc == secret
-    _assert_problem(await _login(call, app, clock, NEW_PW), 401, "invalid_credentials")
+    response = await _login(call, app, clock, NEW_PW)
+    assert (response.status_code, response.json()) == (200, {"mfa_required": True})
+    assert "ogk_sid" not in response.headers["set-cookie"]
 
 
 @pytest.mark.parametrize("password", ["", SHORT_PW, "p" * 129, "p" * 1024])
