@@ -1,4 +1,4 @@
-<!-- source: PRIVACY.md sha256: 7e3f84265ff0716d480c2de4a67b479e95cc158bc453d92d62ca70fcd2ef00bd — update this file whenever the source changes -->
+<!-- source: PRIVACY.md sha256: f90913e5d3ca54a517e1a6f7cad9a946638a8a8338c769451a4de8958f82ef45 — update this file whenever the source changes -->
 # PRIVACY.md — What data OGK collects, why, for how long, and who can see it
 
 > Principle: **a field whose purpose cannot be explained must not exist.** Every change to these tables must be approved in a PR labelled `privacy` (the coding agent is configured to refuse adding fields without updating this file).
@@ -71,7 +71,7 @@ To enforce rate limits (04 §5.2), the server keeps **in RAM** (never written to
 
 The heartbeat (about once a minute) also sends `state`, `used_today_sec`, `budget_used`, `outbox_len`, `mono_uptime_sec` and `wall_clock_skew_sec`: the server validates them, then drops them; they are **not stored**. Daily usage is computed from events (§1). When the `clock_tamper` flag is newly raised, the server appends one audit row `device.clock_tamper_detected` (no clock skew, no IP; §4).
 
-The `ogk_lang` cookie (`vi`/`en`) only holds a language choice; the login page and the four signup/password-reset pages read it when present, and it is not used for tracking. No page sets it yet; without it, the page language follows `?lang=`, then the browser's `Accept-Language`.
+The `ogk_lang` cookie (`vi`/`en`, 1 year) only stores the language choice; it is not used for tracking. It is set only when the user presses the VI/EN button at the top of a page (T-072); the parent's web pages, including the login page and the four signup/password-reset pages, read it to choose the language. `?lang=` in the address takes priority over the cookie; without either, the page language follows the browser's `Accept-Language`.
 
 The `__Host-ogk_pre` cookie (a random value, 1 hour) is only used against CSRF on the pages used before login: the login page (T-050) and the four pages of T-085 (registration, finishing registration, forgot password, new password); it is deleted once login or registration succeeds. The time the page was served (used to stop bots that submit too fast) is inside the page's token and stored nowhere else. The session cookie `ogk_sid` (`HttpOnly; Secure; SameSite=Lax`, 12 hours) only holds a random session id. No cookie is used for tracking.
 

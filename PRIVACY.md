@@ -70,7 +70,7 @@
 
 Heartbeat (khoảng mỗi phút) còn gửi `state`, `used_today_sec`, `budget_used`, `outbox_len`, `mono_uptime_sec`, `wall_clock_skew_sec`: server chỉ kiểm tra rồi bỏ, **không lưu**. Thời gian dùng máy được tính từ sự kiện (§1). Khi cờ `clock_tamper` vừa bật, server ghi một dòng nhật ký kiểm toán `device.clock_tamper_detected` (không có độ lệch giờ, không có IP; §4).
 
-Cookie `ogk_lang` (`vi`/`en`) chỉ chứa lựa chọn ngôn ngữ; trang đăng nhập và bốn trang đăng ký/đặt lại mật khẩu đọc nó nếu có, và không dùng nó để theo dõi. Hiện chưa trang nào đặt cookie này; khi không có nó, ngôn ngữ trang theo `?lang=` rồi theo `Accept-Language` của trình duyệt.
+Cookie `ogk_lang` (`vi`/`en`, 1 năm) chỉ lưu lựa chọn ngôn ngữ; không dùng để theo dõi. Nó chỉ được đặt khi người dùng bấm nút VI/EN ở đầu trang (T-072); các trang web của phụ huynh, kể cả trang đăng nhập và bốn trang đăng ký/đặt lại mật khẩu, đọc nó để chọn ngôn ngữ. `?lang=` trên địa chỉ được ưu tiên hơn cookie; khi không có cả hai, ngôn ngữ trang theo `Accept-Language` của trình duyệt.
 
 Cookie `__Host-ogk_pre` (giá trị ngẫu nhiên, 1 giờ) chỉ dùng chống CSRF trên các trang khi chưa đăng nhập: trang đăng nhập (T-050) và bốn trang của T-085 (đăng ký, hoàn tất đăng ký, quên mật khẩu, đặt mật khẩu mới); nó bị xóa khi đăng nhập hoặc đăng ký xong. Thời điểm phát trang (dùng để chặn bot gửi form quá nhanh) nằm trong token của trang, không lưu ở đâu khác. Cookie phiên `ogk_sid` (`HttpOnly; Secure; SameSite=Lax`, 12 giờ) chỉ chứa một mã phiên ngẫu nhiên. Không cookie nào dùng để theo dõi.
 
