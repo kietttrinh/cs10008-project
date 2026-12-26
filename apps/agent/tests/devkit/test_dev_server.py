@@ -371,6 +371,25 @@ def test_nt3_child_request_is_idempotent_by_eid() -> None:
     assert len(state.child_requests) == 1
 
 
+def test_nt3_child_request_with_a_known_eid_but_another_sender_or_payload_is_409() -> None:
+    state, client, _, child_id, access_token, _ = _make_server()
+    other_child = uuid.uuid4()
+    other_access, _ = state.register_device(uuid.uuid4(), other_child)
+    entry = _stored_request(child_id, "more_time", minutes=10, reason="other")
+    body = json.loads(request_body(entry))
+    assert client.post("/api/v1/requests", json=body, headers=_agent_headers(access_token)).status_code == 201
+
+    changed = client.post("/api/v1/requests", json={**body, "minutes": 30}, headers=_agent_headers(access_token))
+    stolen = client.post(
+        "/api/v1/requests", json={**body, "child_id": str(other_child)}, headers=_agent_headers(other_access)
+    )
+
+    for resp in (changed, stolen):
+        assert (resp.status_code, resp.json()["code"]) == (409, "eid_conflict")
+        assert resp.headers["content-type"] == "application/problem+json"
+    assert len(state.child_requests) == 1
+
+
 _DROP = "__drop__"  # in a mutation: remove this key from the body
 
 
