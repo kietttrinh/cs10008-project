@@ -92,3 +92,36 @@ def test_rules_changes_and_query_roundtrip():
             set_by="Mẹ",
             updated_at="2026-10-27T19:42:00",  # missing timezone
         )
+
+
+def test_nt5_policy_changes_server_notices_defaults_to_ok() -> None:
+    assert ipc.PolicyChanges().server_notices == "ok"
+
+
+def test_nt5_policy_changes_old_message_without_the_field_still_parses() -> None:
+    changes = ipc.parse_from_service(b'{"type":"changes","items":[]}')
+
+    assert isinstance(changes, ipc.PolicyChanges)
+    assert changes.server_notices == "ok"
+    assert changes.items == []
+
+
+def test_nt5_policy_changes_unavailable_roundtrip() -> None:
+    changes = ipc.PolicyChanges(server_notices="unavailable")
+    raw = ipc.frame(changes)
+
+    assert ipc.read_length(raw[:4]) == len(raw) - 4
+    parsed = ipc.parse_from_service(raw[4:])
+    assert isinstance(parsed, ipc.PolicyChanges)
+    assert parsed.server_notices == "unavailable"
+    assert parsed == changes
+
+
+def test_nt5_policy_changes_rejects_unknown_server_notices_value() -> None:
+    with pytest.raises(ValidationError, match="literal_error"):
+        ipc.parse_from_service(b'{"type":"changes","items":[],"server_notices":"pending"}')
+
+
+def test_nt5_policy_changes_still_rejects_unknown_fields() -> None:
+    with pytest.raises(ValidationError, match="extra_forbidden"):
+        ipc.parse_from_service(b'{"type":"changes","items":[],"server_notices":"ok","seq":7}')
