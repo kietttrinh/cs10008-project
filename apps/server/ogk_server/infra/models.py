@@ -26,6 +26,7 @@ Additions to the ERD (required by the docs but not drawn in the diagram)
 - ``parent.account_name_enc``: the parent's display name shown to the child for NT4 (never the email/id).
 - ``signup_request``, ``password_reset``: one-time mail links of parent signup and password reset
   (spec T-085 §3.13, §3.18); only ``SHA-256(token)`` is stored, rows are deleted 24 h after creation.
+- ``recovery_code``: single-use codes for a parent who lost the authenticator (T-099); hashes only.
 """
 
 import uuid
@@ -169,6 +170,11 @@ class Parent(Base):
     account_name_enc: Mapped[str] = mapped_column(String(400), nullable=False)
     pw_hash: Mapped[str] = mapped_column(String(255), nullable=False)  # argon2id ≈ 97 characters
     totp_secret_enc: Mapped[str | None] = mapped_column(String(128))  # NULL = TOTP not enabled
+    totp_enabled_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    totp_last_step: Mapped[int | None] = mapped_column(Integer)  # unix time // 30 of the last code used (T-099)
+    # The second factor's own counter and lock: a password reset or unlock-parent never touches them (T-085 §3.14).
+    totp_failures: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
+    totp_locked_until: Mapped[datetime | None] = mapped_column(UTCDateTime())
     failed_logins: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
     locked_until: Mapped[datetime | None] = mapped_column(UTCDateTime())
     role: Mapped[str] = mapped_column(String(10), nullable=False, default="parent", server_default="parent")
@@ -658,8 +664,26 @@ class ParentSession(Base):
         index=True,  # cleanup of expired sessions
     )
     csrf_secret: Mapped[str] = mapped_column(String(64), nullable=False)
+    # The password was right, the code is still missing (T-099): 5 minutes, opens no parent route.
+    mfa_pending: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
 
     __table_args__ = (CheckConstraint("length(id_hash) = 64", name="id_hash_len"),)
+
+
+# ---------------------------------------------------------------------------
+# RECOVERY_CODE (T-099: replaces the TOTP code once when the phone is lost)
+# ---------------------------------------------------------------------------
+class RecoveryCode(Base):
+    """SHA-256 of an 80-bit random code. A used code is deleted, so the row count is what is left."""
+
+    __tablename__ = "recovery_code"
+
+    code_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    parent_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("parent.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+
+    __table_args__ = (CheckConstraint("length(code_hash) = 64", name="code_hash_len"),)
 
 
 # ---------------------------------------------------------------------------

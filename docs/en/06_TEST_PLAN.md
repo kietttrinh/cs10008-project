@@ -1,4 +1,4 @@
-<!-- source: docs/06_TEST_PLAN.md sha256: 26d74c94ddc509d11a659cf98360847f210836ab49a3d6784bfc37c5e0de9293 — update this file whenever the source changes -->
+<!-- source: docs/06_TEST_PLAN.md sha256: 8fed0eb580e69281f63ba138dbc968e4fe8944fb93034753efcd6132661ad150 — update this file whenever the source changes -->
 # 06 — Test plan and demo script
 
 ## 1. Test pyramid
@@ -90,6 +90,7 @@ The test script is `apps/agent/devkit/dns_suite.py` (a development tool, never p
 | S16 | Draining the mail quota and bots submitting forms | Script registering 60 different emails from several IPs; 10 signup requests for one address; submit a form with the hidden `homepage` field filled in; submit a form 1 s after the page loads; then request a password reset for a real account | Only 50 signup mails are sent, with one `mail.quota_exhausted` audit row; one address gets 1 mail (at most 3 a day); trapped submits → 202, no mail; the reset mail is still sent |
 | S17 | Another PC closes a removal (T-094) | PC B acks with `done` the `cmd_id` of a `deprovision` sent to PC A (`test_deprovision_ack_from_other_device_ignored`) | 204 (no oracle); A's removal stays open and A is not revoked |
 | S18 | Child requests abused (T-048) | With PC A's token, post a request for a child bound only to PC B; reuse PC B's `eid`; post 7 requests in a row; as parent A, list and decide a request of parent B's child; approve and expire one request at the same moment | 404 `child_not_bound`; 409 `eid_conflict`; 7th → 429; 404 for parent A; exactly one outcome reaches the PC |
+| S19 | Getting past the TOTP step (T-099) | With an account that has TOTP on and a known password: send the value of `__Host-ogk_mfa` as `ogk_sid`; reuse a TOTP code and a recovery code; type 5 wrong codes, then a right one; reset the password by email between the two steps; from an open session, turn TOTP off with the password only | 401 `not_authenticated`; 401 `mfa_code_invalid`; 423 for 15 minutes, even for the right code; 401 `mfa_session_expired` and the next login still asks for a code; 422, TOTP stays on |
 
 ## 5. Performance and resource measurement
 

@@ -4,7 +4,8 @@
 pre-session CSRF token and validation already ran in the route): lock check (account or
 unknown-email throttle) → read-only lookup by ``email_hash`` → Argon2 verify in a worker thread
 (dummy when there is no usable account) → failure: one atomic ``record_failure``; success: one
-write transaction that inserts the session only if ``pw_hash`` is unchanged (compare-and-set) and
+write transaction that inserts the session (with TOTP on: a pending step of 5 minutes that opens
+nothing until ``ConfirmLoginCode`` accepts a code, T-099) only if ``pw_hash`` is unchanged (compare-and-set) and
 the account is not locked, clears the counter, stores a rehash and drops expired sessions.
 
 The lock is read before Argon2 only to skip the work; it is enforced again in the write. Guesses
@@ -14,7 +15,7 @@ right or wrong, so the burst learns nothing; the failure that sets the lock answ
 Unknown email, wrong password and a role other than ``parent`` give the same ``InvalidCredentials``
 after the same Argon2 work, so status, body and timing do not reveal whether an account exists.
 
-Owner: SV-Server · Task: T-046, T-050
+Owner: SV-Server · Task: T-046, T-050, T-099
 """
 
 from __future__ import annotations
@@ -25,7 +26,6 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import NoReturn
 
-import structlog
 from ogk_core.domain.clock import Clock
 
 from ogk_server.application.ports import (
@@ -42,9 +42,8 @@ from ogk_server.application.throttle import UnknownAccountThrottle
 
 MAX_FAILURES = 5  # 04 §5.2
 LOCK_FOR = timedelta(minutes=15)
+MFA_TTL = timedelta(minutes=5)  # how long the code step waits (spec T-099 AC5)
 SESSION_TTL = timedelta(hours=12)  # absolute lifetime (03 §3.4), checked server-side
-
-log = structlog.get_logger(__name__)
 
 
 class InvalidCredentials(Exception):
@@ -69,7 +68,14 @@ class LoggedIn:
     csrf_secret: str = field(repr=False)
 
 
-LoginResult = LoggedIn  # T-099 adds ``MfaRequired`` for accounts with TOTP
+@dataclass(frozen=True)
+class MfaRequired:
+    """The password was right and TOTP is on: ``ticket`` goes into the pending cookie, never a session."""
+
+    ticket: str = field(repr=False)
+
+
+LoginResult = LoggedIn | MfaRequired
 
 
 def new_unknown_account_throttle(clock: Clock) -> UnknownAccountThrottle:
@@ -101,7 +107,7 @@ class PasswordLogin:
             parent = await r.parents.get_by_email_hash(email_hash)
         now = self._clock.wall()
         if parent is not None and parent.locked_until is not None and parent.locked_until > now:
-            raise AccountLocked(_seconds_until(parent.locked_until, now))
+            raise AccountLocked(seconds_until(parent.locked_until, now))
         if parent is None or parent.role != "parent":
             await self._passwords.verify_dummy(password)
             if wait := self._unknown.record_failure(email_hash):
@@ -113,10 +119,8 @@ class PasswordLogin:
             raise InvalidCredentials
         if parent.deletion_requested_at is not None:  # the operator is deleting it (T-046): a wrong password
             raise InvalidCredentials
-        if parent.totp_enabled:  # fail closed until T-099: never a session without the second factor
-            log.warning("login_totp_not_supported", parent_id=str(parent.id))
-            raise InvalidCredentials
-        return await self._open_session(parent, new_hash)
+        sid, csrf_secret = await self._open_session(parent, new_hash)
+        return MfaRequired(sid) if parent.totp_enabled else LoggedIn(sid, csrf_secret)
 
     async def _record_failure(self, parent: ParentRecord) -> None:
         async with self._uow as u:
@@ -124,15 +128,23 @@ class PasswordLogin:
             locked_until = await u.parents.record_failure(parent.id, now, MAX_FAILURES, LOCK_FOR)
             await u.commit()
         if locked_until is not None:  # set now, or by a parallel guess while this one was verified
-            raise AccountLocked(_seconds_until(locked_until, now))
+            raise AccountLocked(seconds_until(locked_until, now))
 
-    async def _open_session(self, parent: ParentRecord, new_hash: str | None) -> LoggedIn:
+    async def _open_session(self, parent: ParentRecord, new_hash: str | None) -> tuple[str, str]:
+        """A full session, or the pending second step when TOTP is on (same table, ``mfa_pending``)."""
         sid, id_hash = self._ids.new()  # always fresh: a cookie the browser sent is never adopted
         csrf_secret = self._ids.new_csrf_secret()
+        pending = parent.totp_enabled
         async with self._uow as u:
             now = self._clock.wall()
             added = await u.sessions.add_if_hash_matches(
-                parent.id, parent.pw_hash, id_hash, now + SESSION_TTL, csrf_secret, now=now
+                parent.id,
+                parent.pw_hash,
+                id_hash,
+                now + (MFA_TTL if pending else SESSION_TTL),
+                csrf_secret,
+                now=now,
+                mfa_pending=pending,
             )
             if not added:
                 await self._refuse(u, parent.id, now)
@@ -141,7 +153,7 @@ class PasswordLogin:
                 await u.parents.set_pw_hash(parent.id, new_hash)
             await u.sessions.delete_expired_of(parent.id, now)
             await u.commit()
-        return LoggedIn(sid, csrf_secret)
+        return sid, csrf_secret
 
     @staticmethod
     async def _refuse(u: UnitOfWork, parent_id: uuid.UUID, now: datetime) -> NoReturn:
@@ -149,11 +161,12 @@ class PasswordLogin:
         (423, as for a wrong guess, so a burst cannot tell right from wrong) or a password reset (401)."""
         current = await u.parents.get(Actor.parent(parent_id))
         if current.locked_until is not None and current.locked_until > now:
-            raise AccountLocked(_seconds_until(current.locked_until, now))
-        raise InvalidCredentials  # the password changed since it was verified (spec T-085 §3.14)
+            raise AccountLocked(seconds_until(current.locked_until, now))
+        # the password changed since it was verified (spec T-085 §3.14), or TOTP was turned on or off (T-099)
+        raise InvalidCredentials
 
 
-def _seconds_until(moment: datetime, now: datetime) -> int:
+def seconds_until(moment: datetime, now: datetime) -> int:
     return max(1, math.ceil((moment - now).total_seconds()))
 
 
