@@ -9,18 +9,16 @@ Owner: SV-Client · Task: T-084
 
 from __future__ import annotations
 
-import contextlib
 import json
-import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal
-from uuid import UUID, uuid4
+from uuid import UUID
 
 import structlog
 
-from ogk_agent.store.atomic import read_bytes_with_retry, replace_with_retry
+from ogk_agent.store.atomic import read_bytes_with_retry, write_bytes_atomic
 from ogk_agent.store.child_paths import validate_child_id
 
 MAX_DEPROVISION_BYTES = 16 * 1024
@@ -72,9 +70,19 @@ def _validate_started_at(value: object) -> datetime:
     return parsed
 
 
+def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """Reject JSON objects with repeated keys instead of silently keeping the last value."""
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate_key")
+        result[key] = value
+    return result
+
+
 def _parse_record(raw: bytes) -> DeprovisionRecord:
     """Decode and strictly validate `{child_ids, scope, started_at}`."""
-    data = json.loads(raw.decode("utf-8"))
+    data = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicate_keys)
     if not isinstance(data, dict) or set(data) != {"child_ids", "scope", "started_at"}:
         raise ValueError("invalid_shape")
     raw_ids = data["child_ids"]
@@ -86,22 +94,6 @@ def _parse_record(raw: bytes) -> DeprovisionRecord:
     scope = _validate_scope(data["scope"])
     started_at = _validate_started_at(data["started_at"])
     return DeprovisionRecord(child_ids=child_ids, scope=scope, started_at=started_at)
-
-
-def _write_atomic(path: Path, raw: bytes) -> None:
-    """Write via a sibling temp file + fsync + retryable replace so crashes keep the old file intact."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{uuid4().hex}.tmp")
-    try:
-        with tmp.open("wb") as handle:
-            handle.write(raw)
-            handle.flush()
-            os.fsync(handle.fileno())
-        replace_with_retry(tmp, path)
-    except BaseException:
-        with contextlib.suppress(OSError):
-            tmp.unlink(missing_ok=True)
-        raise
 
 
 class DeprovisionStore:
@@ -122,17 +114,17 @@ class DeprovisionStore:
             raw = read_bytes_with_retry(self._path, limit=MAX_DEPROVISION_BYTES)
         except FileNotFoundError:
             return None
-        except OSError as exc:
+        except OSError:
             log.warning("deprovision_corrupt")
-            raise DeprovisionStoreCorrupt("deprovision_corrupt") from exc
+            raise DeprovisionStoreCorrupt("deprovision_corrupt") from None
         if len(raw) > MAX_DEPROVISION_BYTES:
             log.warning("deprovision_corrupt")
             raise DeprovisionStoreCorrupt("deprovision_corrupt")
         try:
             return _parse_record(raw)
-        except (ValueError, RecursionError) as exc:
+        except (ValueError, RecursionError):
             log.warning("deprovision_corrupt")
-            raise DeprovisionStoreCorrupt("deprovision_corrupt") from exc
+            raise DeprovisionStoreCorrupt("deprovision_corrupt") from None
 
     def list(self) -> tuple[str, ...]:
         """Return the child IDs currently pending deprovision, or an empty tuple if none.
@@ -195,4 +187,4 @@ class DeprovisionStore:
             "scope": record.scope,
             "started_at": record.started_at.isoformat(),
         }
-        _write_atomic(self._path, json.dumps(payload).encode("utf-8"))
+        write_bytes_atomic(self._path, json.dumps(payload).encode("utf-8"))
