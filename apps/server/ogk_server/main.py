@@ -86,6 +86,8 @@ HEARTBEAT_PER_MINUTE = 12  # spec T-012 §8 Q4: the agent retries every 10 s whi
 HEARTBEAT_BURST = 6
 POLICY_PER_MINUTE = 6  # review T-012 sec #1: a download follows a heartbeat that said "newer"
 POLICY_BURST = 3
+NOTICES_PER_MINUTE = 6  # per device (T-108): the agent asks after a start and when the tab is opened
+NOTICES_BURST = 3
 COMMAND_BURST = 5  # per device: 5 at once, then one every 30 s (spec T-044 D7)
 COMMAND_REFILL_SEC = 30
 ACK_PER_MINUTE = 30  # per device (spec T-044 D7)
@@ -275,6 +277,9 @@ def _wire_limiters(state: State, clock: Clock) -> None:
     )
     state.policy_limiter = TokenBucketLimiter(  # per device: 3 at once, then one every 10 s
         capacity=POLICY_BURST, period_sec=60 * POLICY_BURST / POLICY_PER_MINUTE, clock=clock
+    )
+    state.notices_limiter = TokenBucketLimiter(  # per device: 3 at once, then one every 10 s
+        capacity=NOTICES_BURST, period_sec=60 * NOTICES_BURST / NOTICES_PER_MINUTE, clock=clock
     )
     state.ack_limiter = TokenBucketLimiter(  # per device: 10 at once, then one every 2 s
         capacity=ACK_BURST, period_sec=60 * ACK_BURST / ACK_PER_MINUTE, clock=clock

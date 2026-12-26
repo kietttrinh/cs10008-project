@@ -23,6 +23,7 @@ from ogk_core.protocol.display_name import DisplayNameError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ogk_server.api.body import BodyRejected
+from ogk_server.application.child_notices import ChildNotBound
 from ogk_server.application.children import BirthYearOutOfRange, ChildLimitReached
 from ogk_server.application.enroll import (
     ConsentOutdated,
@@ -98,6 +99,10 @@ async def _no_policy(_request: Request, _exc: Exception) -> JSONResponse:
 
 async def _child_id_required(_request: Request, _exc: Exception) -> JSONResponse:
     return problem(400, "child_id_required")
+
+
+async def _child_not_bound(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(404, ChildNotBound.code)  # one body for unknown, not owned and removed (T-108)
 
 
 async def _invalid_refresh(_request: Request, _exc: Exception) -> JSONResponse:
@@ -271,6 +276,7 @@ def install_problem_handlers(app: FastAPI) -> None:
     app.add_exception_handler(InvalidRefresh, _invalid_refresh)
     app.add_exception_handler(NoPolicy, _no_policy)
     app.add_exception_handler(ChildIdRequired, _child_id_required)
+    app.add_exception_handler(ChildNotBound, _child_not_bound)
     app.add_exception_handler(NotAuthenticated, _not_authenticated)
     app.add_exception_handler(CsrfFailed, _csrf_failed)
     app.add_exception_handler(SignupLinkInvalid, _signup_link_invalid)
