@@ -59,12 +59,14 @@ def test_f6_2_popup_retranslates_live_and_emits_signals(qapp, tmp_path):
     assert app.popup.headline_label.text() == "42 minutes left today"
     assert "Ask for more time" in app.popup.request_buttons["more_time"].text()
 
-    requests: list[tuple[str, str]] = []
+    submitted: list[object] = []
     views: list[str] = []
-    app.child_request.connect(lambda kind, subj: requests.append((kind, subj)))
+    app.child_request_submitted.connect(submitted.append)
     app.open_view.connect(views.append)
     app.popup.request_buttons["more_time"].click()
-    assert requests == [("more_time", "")] and not app.popup.isVisible()
+    assert app.request_dialog.isVisible() and not app.popup.isVisible()
+    assert submitted == []  # opening the dialog never sends a request before the child clicks Send
+    app.request_dialog.dismiss()
 
     app.toggle_popup()
     app.popup.view_buttons["rules"].click()
@@ -146,10 +148,14 @@ def test_nt4_blocked_window_opens_retranslates_and_emits_requests(qapp, tmp_path
     assert win.close_btn.text() == "Close"
     assert win.close_btn.accessibleName() == "Close"
 
-    requests: list[tuple[str, str]] = []
-    app.child_request.connect(lambda kind, subj: requests.append((kind, subj)))
+    submitted: list[object] = []
+    app.child_request_submitted.connect(submitted.append)
     win.wrong_block_btn.click()
-    assert requests == [("wrong_block", "example-game.test")] and not win.isVisible()
+    assert not win.isVisible()
+    assert app.request_dialog.isVisible()
+    assert app.request_dialog.subject_input.text() == "example-game.test"
+    assert submitted == []
+    app.request_dialog.dismiss()
 
 
 def test_nt4_blocked_window_close_hides_cleanly(qapp, tmp_path):
@@ -184,10 +190,11 @@ def test_nt4_blocked_window_close_hides_cleanly(qapp, tmp_path):
     qapp.sendEvent(win, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier))
     assert not win.isVisible()
 
-    # Empty subject (e.g. schedule/quota) hides wrong_block_btn and never emits empty subject.
+    # Empty subject (e.g. schedule/quota) hides wrong_block_btn and never emits a request.
     empty_subj = ipc.DecisionView(kind="quota", subject="", category="", reason_code="quota_exhausted", set_by="")
-    requests: list[tuple[str, str]] = []
-    app.child_request.connect(lambda kind, subj: requests.append((kind, subj)))
+    requests: list[object] = []
+    assert not hasattr(app, "child_request")
+    app.child_request_submitted.connect(requests.append)
     app.handle(ipc.ShowBlocked(decision=empty_subj))
     assert win.isVisible()
     assert win.wrong_block_btn.isHidden()
@@ -313,10 +320,12 @@ def test_f1_4_grace_window_opens_retranslates_and_dismisses(qapp, tmp_path):
     assert win.done_btn.text() == "I've saved my work"
     assert win.more_time_btn.text() == "Ask for more time"
 
-    requests: list[tuple[str, str]] = []
-    app.child_request.connect(lambda kind, subj: requests.append((kind, subj)))
+    submitted: list[object] = []
+    app.child_request_submitted.connect(submitted.append)
     win.more_time_btn.click()
-    assert requests == [("more_time", "")]
+    assert app.request_dialog.isVisible()
+    assert submitted == []
+    app.request_dialog.dismiss()
 
     app.handle(ipc.LockNow(decision=decision))
     assert not win.isVisible()
@@ -452,6 +461,147 @@ def test_f1_4_grace_window_drag_moves_position(qapp, tmp_path):
     win.dismiss()
 
 
+def test_nt3_request_dialog_opens_submits_and_shows_update(qapp, tmp_path):
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QKeyEvent
+
+    _tr, _prefs, app = _make(tmp_path, "vi")
+    submitted: list[ipc.ChildRequest] = []
+    app.child_request_submitted.connect(submitted.append)
+
+    app.toggle_popup()
+    app.popup.request_buttons["more_time"].click()
+    dlg = app.request_dialog
+    assert dlg.isVisible()
+    assert dlg.title_label.text() == "Xin thêm giờ"
+    assert dlg.send_btn.isEnabled()
+    assert dlg.cancel_btn.text() == "Hủy"
+
+    # Opening then pressing Esc must emit no request at all
+    qapp.sendEvent(dlg, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier))
+    assert not dlg.isVisible()
+    assert submitted == []
+
+    # Re-open and submit
+    app.open_request("more_time")
+    dlg.minute_buttons[30].click()
+    dlg.reason_buttons["unfinished"].click()
+    dlg.send_btn.click()
+    assert submitted == [ipc.ChildRequest(kind="more_time", minutes=30, reason="unfinished")]
+    assert not dlg.send_btn.isEnabled()
+    assert dlg.cancel_btn.text() == "Đóng"
+    assert not dlg.status_label.isHidden()
+    assert "Chờ bố mẹ duyệt" in dlg.status_label.text()
+
+    # Clicking Send again while disabled/submitted cannot double-submit
+    dlg.send_btn.click()
+    assert len(submitted) == 1
+
+    # Closing and re-opening more_time while still pending must keep it locked as pending
+    dlg.dismiss()
+    app.open_request("more_time")
+    assert dlg.isVisible()
+    assert not dlg.send_btn.isEnabled()
+    assert "Chờ bố mẹ duyệt" in dlg.status_label.text()
+
+    # Live VI -> EN retranslation preserves selection and pending state
+    app.switch("en")
+    assert dlg.isVisible()
+    assert dlg.title_label.text() == "Ask for more time"
+    assert dlg.cancel_btn.text() == "Close"
+    assert dlg.minute_buttons[30].isChecked()
+    assert dlg.reason_buttons["unfinished"].isChecked()
+    assert not dlg.send_btn.isEnabled()
+    assert "Waiting" in dlg.status_label.text()
+
+    # Kind-less update must NOT unlock more_time_pending
+    app.handle(ipc.RequestUpdate(request_id="r0", status="rejected", kind=None))
+    assert dlg.presenter.more_time_pending is True
+    assert not dlg.send_btn.isEnabled()
+
+    # Incoming approved RequestUpdate updates inline banner, unlocks send_btn, and suppresses duplicate toast
+    toasts: list[tuple[str, str]] = []
+    app.icon.showMessage = lambda title, body, *_args: toasts.append((title, body))  # type: ignore[method-assign]
+    app.handle(ipc.RequestUpdate(request_id="r1", status="approved", kind="more_time", minutes=30))
+    assert "+30 minutes!" in dlg.status_label.text()
+    assert dlg.presenter.more_time_pending is False
+    assert dlg.send_btn.isEnabled()
+    assert toasts == []  # suppressed while dialog is visible
+
+    # Esc dismisses the dialog; toast IS shown when dialog is closed
+    more_time_h = dlg.sizeHint().height()
+    qapp.sendEvent(dlg, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier))
+    assert not dlg.isVisible()
+    app.handle(ipc.RequestUpdate(request_id="r2", status="approved", kind="more_time", minutes=15))
+    assert len(toasts) == 1
+
+    # Bridge disconnect unlocks any pending more_time lock
+    app.open_request("more_time")
+    dlg.send_btn.click()
+    assert dlg.presenter.more_time_pending is True
+    app.on_disconnected()
+    assert dlg.presenter.more_time_pending is False
+    assert dlg.send_btn.isEnabled()
+
+    # Pipe send failure unlocks more_time and shows retryable error instead of locking
+    from tray.__main__ import LivePipeAdapter
+    from tray.bridge import NamedPipeBridge
+    from tray.desktop import FakeDesktopMonitor
+
+    disconnected_bridge = NamedPipeBridge(transport_factory=lambda: None, session_id=1)  # type: ignore[arg-type,return-value]
+    adapter = LivePipeAdapter(app, disconnected_bridge, FakeDesktopMonitor())
+    dlg.send_btn.click()
+    assert dlg.presenter.more_time_pending is False
+    assert dlg.send_btn.isEnabled()
+    assert "Cannot reach OGK" in dlg.status_label.text()
+    app.child_request_submitted.disconnect(adapter._on_request_submitted)
+    adapter.stop()
+    dlg.dismiss()
+
+    # wrong_block mode rejects URLs/free text, shrinks height cleanly, accepts domain, and resets input
+    app.open_request("wrong_block")
+    # While wrong_block is visible, an incoming more_time approval MUST still show a tray toast
+    app.handle(ipc.RequestUpdate(request_id="r3", status="approved", kind="more_time", minutes=20))
+    assert len(toasts) == 2
+    assert dlg.isVisible()
+    assert dlg.sizeHint().height() < more_time_h
+    assert dlg.height() == dlg.sizeHint().height()
+    assert not dlg.send_btn.isEnabled()
+    dlg.subject_input.setText("https://study.example/page?a=1")
+    assert not dlg.send_btn.isEnabled()
+    assert not dlg.subject_hint_label.isHidden()
+    dlg.subject_input.setText("study.example")
+    assert dlg.send_btn.isEnabled()
+    assert dlg.subject_hint_label.isHidden()
+    dlg.subject_input.returnPressed.emit()
+    assert submitted[-1] == ipc.ChildRequest(kind="wrong_block", subject="study.example", minutes=0, reason=None)
+    assert dlg.subject_input.text() == ""
+    assert not dlg.status_label.isHidden()
+    assert "study.example" in dlg.status_label.text()
+    assert dlg.cancel_btn.text() == "Close"
+    assert not dlg.send_btn.isEnabled()
+    assert dlg.height() >= dlg.card.height() + 16
+    assert dlg.height() >= dlg.sizeHint().height()
+    dlg.dismiss()
+
+
+def test_nt3_request_dialog_plain_text_escapes_html(qapp, tmp_path):
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QLabel
+
+    _tr, _prefs, app = _make(tmp_path, "en")
+    app.open_request("wrong_block", subject="<b>evil</b>.test")
+    app.handle(
+        ipc.RequestUpdate(request_id="r1", status="approved", kind="wrong_block", subject="<b>evil</b>.test\r\nspoof")
+    )
+    dlg = app.request_dialog
+    for lbl in dlg.findChildren(QLabel):
+        assert lbl.textFormat() == Qt.TextFormat.PlainText
+    assert "<b>evil</b>.test" in dlg.status_label.text()
+    assert "\n" not in dlg.status_label.text() and "\r" not in dlg.status_label.text()
+    dlg.dismiss()
+
+
 def test_f1_3_qt_lock_workstation_and_thread_safe_bridge_wiring(qapp, tmp_path):
     import threading
 
@@ -548,3 +698,97 @@ def test_nt4_blocked_window_dismissed_on_grace_and_lock(qapp, tmp_path):
     assert app.blocked_window.isVisible()
     app.handle(ipc.ShowLockScreen(generation=1, decision=quota_decision))
     assert not app.blocked_window.isVisible()
+    assert app.lock_window.isVisible()
+    app.lock_window.on_disconnected()
+
+
+def test_nt1_lock_window_show_ack_help_panel_ask_more_time_and_clear(qapp, tmp_path):
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QCloseEvent, QKeyEvent
+
+    _tr, _prefs, app = _make(tmp_path, "vi")
+    acks: list[int] = []
+    app.lock_screen_shown.connect(acks.append)
+    decision = ipc.DecisionView(
+        kind="quota",
+        subject="",
+        category="",
+        reason_code="quota_exhausted",
+        set_by="Mẹ",
+        minutes=60,
+    )
+
+    app.handle(ipc.ShowLockScreen(generation=3, decision=decision))
+    win = app.lock_window
+    assert win.isVisible()
+    assert acks == [3]
+    assert win.title_label.text() == "Máy tính đang tạm khóa"
+    assert "Mẹ" in win.reason_body_label.text()
+    assert "111" in win.emergency_body_label.text()
+    assert "113" in win.emergency_body_label.text()
+
+    # Esc and Alt+F4 (closeEvent) cannot dismiss while active
+    qapp.sendEvent(win, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier))
+    close_ev = QCloseEvent()
+    win.closeEvent(close_ev)
+    assert not close_ev.isAccepted()
+    assert win.isVisible()
+
+    # Inline NT6 help panel opens on chip click (no URL input / address bar) and closes cleanly
+    from PySide6.QtWidgets import QLineEdit
+
+    win._enable_web_view = False  # avoid spawning Chromium subprocess in offscreen CI tests
+    assert win.findChildren(QLineEdit) == []
+    assert win.help_panel.isHidden()
+    win.help_buttons["111.gov.vn"].click()
+    assert not win.help_panel.isHidden()
+    assert win.card.isHidden()
+    assert win.help_panel_title.text() == "111.gov.vn"
+    win.close_help_btn.click()
+    assert win.help_panel.isHidden()
+    assert not win.card.isHidden()
+
+    # Clicking "Ask for more time" opens RequestDialog (T-049) on top without unlocking
+    win.more_time_btn.click()
+    assert app.request_dialog.isVisible()
+    assert win.isVisible()
+    app.request_dialog.dismiss()
+
+    # Live VI -> EN switch via lock window button keeps lock active
+    win.lang_buttons["en"].click()
+    assert win.isVisible()
+    assert win.title_label.text() == "This computer is paused"
+    assert win.more_time_btn.text() == "Ask for more time"
+
+    # Stale clear ignored; matching clear dismisses
+    app.handle(ipc.ClearLockScreen(generation=2))
+    assert win.isVisible()
+    app.handle(ipc.ClearLockScreen(generation=3))
+    assert not win.isVisible()
+
+    # Pipe disconnect immediately dismisses an active lock (NT1)
+    app.handle(ipc.ShowLockScreen(generation=4, decision=decision))
+    assert win.isVisible()
+    app.on_disconnected()
+    assert not win.isVisible()
+
+
+def test_nt4_lock_window_plain_text_escapes_html(qapp, tmp_path):
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QLabel
+
+    _tr, _prefs, app = _make(tmp_path, "en")
+    decision = ipc.DecisionView(
+        kind="quota",
+        subject="",
+        category="",
+        reason_code="quota_exhausted",
+        set_by="<b>Mom</b>",
+        minutes=60,
+    )
+    app.handle(ipc.ShowLockScreen(generation=1, decision=decision))
+    win = app.lock_window
+    for lbl in win.findChildren(QLabel):
+        assert lbl.textFormat() == Qt.TextFormat.PlainText
+    assert "<b>Mom</b>" in win.reason_body_label.text()
+    win.on_disconnected()
