@@ -35,6 +35,7 @@ from ogk_server.api.v1.password_reset import confirm_router as reset_confirm_rou
 from ogk_server.api.v1.password_reset import request_router as reset_request_router
 from ogk_server.api.v1.rules import router as rules_router
 from ogk_server.api.v1.second_factor import code_router as login_code_router
+from ogk_server.api.v1.second_factor import router as totp_router
 from ogk_server.api.v1.signup import confirm_router as signup_confirm_router
 from ogk_server.api.v1.signup import request_router as signup_request_router
 from ogk_server.api.v1.ws import router as ws_router
@@ -49,6 +50,7 @@ from ogk_server.application.removals import ExpireIdleDevices
 from ogk_server.application.renew_policies import RenewPolicies
 from ogk_server.application.retention import ApplyRetention
 from ogk_server.application.rollup import RollUpUsage
+from ogk_server.application.totp_setups import TotpSetups
 from ogk_server.auth.device_cache import DeviceStatusCache
 from ogk_server.auth.device_tokens import DeviceTokenService
 from ogk_server.auth.email_lookup import EmailHasher
@@ -73,6 +75,7 @@ from ogk_server.infra.ws_hub import CLOSE_GOING_AWAY, InMemoryCommandHub
 from ogk_server.settings import DEFAULT_MAX_BODY_BYTES, Settings, load_server_keys, load_smtp_password
 from ogk_server.web.routes import pages as web_pages
 from ogk_server.web.routes import router as web_router
+from ogk_server.web.security_page import router as security_router
 from ogk_server.workers.idle_devices import IdleDeviceWorker
 from ogk_server.workers.mail_rows import MailRowSweeper
 from ogk_server.workers.policy_renewal import PolicyRenewalWorker
@@ -147,12 +150,14 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
     app.include_router(auth_login_router, prefix="/api/v1")
     app.include_router(auth_router, prefix="/api/v1")
     app.include_router(login_code_router, prefix="/api/v1")
+    app.include_router(totp_router, prefix="/api/v1")
     app.include_router(signup_request_router, prefix="/api/v1")
     app.include_router(signup_confirm_router, prefix="/api/v1")
     app.include_router(reset_request_router, prefix="/api/v1")
     app.include_router(reset_confirm_router, prefix="/api/v1")
     app.include_router(web_router)
     app.include_router(web_pages)
+    app.include_router(security_router)
     return app
 
 
@@ -215,6 +220,7 @@ def _wire(app: FastAPI, settings: Settings, clock: Clock) -> None:
     state.field_cipher = AesGcmFieldCipher(keys.data)  # the *_enc columns (04 §4.1, T-051)
     state.passwords = PasswordService()  # Argon2id in worker threads behind one shared limiter
     state.totp = TotpService()
+    state.totp_setups = TotpSetups(clock)  # unconfirmed secrets: RAM only, 10 minutes (T-099)
     state.unknown_accounts = new_unknown_account_throttle(clock)  # emails without an account lock too
     state.presession = PreSessionCsrf(clock, ALL_PURPOSES)  # anonymous forms' CSRF; key in RAM only
     state.public_origin = settings.public_origin  # CSRF Origin check; never the request's Host (02 §9)

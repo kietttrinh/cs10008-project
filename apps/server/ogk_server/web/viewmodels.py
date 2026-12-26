@@ -176,6 +176,15 @@ class LoginVM:
 
 
 @dataclass(frozen=True)
+class SecurityVM:
+    """Two-step verification on ``/security`` (T-099); template: SV-UI. Never a secret or a code."""
+
+    totp_enabled: bool = False
+    enabled_at: str | None = None  # ISO 8601, UTC; the page formats it with ``tr.dt()``
+    recovery_codes_left: int = 0
+
+
+@dataclass(frozen=True)
 class AnonymousFormVM:
     """The four T-085 pages (register, complete signup, forgot and reset password); templates: T-096.
 

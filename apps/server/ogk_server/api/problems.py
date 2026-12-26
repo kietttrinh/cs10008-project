@@ -46,6 +46,12 @@ from ogk_server.application.requests import RequestRefused
 from ogk_server.application.second_factor import MfaCodeInvalid
 from ogk_server.application.signup import SignupLinkInvalid
 from ogk_server.application.tokens import InvalidRefresh
+from ogk_server.application.totp_settings import (
+    TotpAlreadyEnabled,
+    TotpNotEnabled,
+    TotpSetupExpired,
+    WrongPassword,
+)
 from ogk_server.auth.sessions import CsrfFailed
 
 PROBLEM_JSON = "application/problem+json"
@@ -142,6 +148,22 @@ async def _login_code_invalid(_request: Request, _exc: Exception) -> JSONRespons
 
 async def _mfa_code_invalid(_request: Request, _exc: Exception) -> JSONResponse:
     return problem(403, "mfa_code_invalid")  # inside a session 401 would mean "logged out" (spec T-099 §3.2)
+
+
+async def _wrong_password(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(403, "wrong_password")
+
+
+async def _totp_already_enabled(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(409, "totp_already_enabled")
+
+
+async def _totp_not_enabled(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(409, "totp_not_enabled")
+
+
+async def _totp_setup_expired(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(409, "totp_setup_expired")
 
 
 async def _mfa_session_expired(_request: Request, _exc: Exception) -> JSONResponse:
@@ -296,6 +318,10 @@ def install_problem_handlers(app: FastAPI) -> None:
     app.add_exception_handler(LoginCodeInvalid, _login_code_invalid)
     app.add_exception_handler(MfaCodeInvalid, _mfa_code_invalid)
     app.add_exception_handler(MfaSessionExpired, _mfa_session_expired)
+    app.add_exception_handler(WrongPassword, _wrong_password)
+    app.add_exception_handler(TotpAlreadyEnabled, _totp_already_enabled)
+    app.add_exception_handler(TotpNotEnabled, _totp_not_enabled)
+    app.add_exception_handler(TotpSetupExpired, _totp_setup_expired)
     app.add_exception_handler(ChildLimitReached, _child_limit)
     app.add_exception_handler(BirthYearOutOfRange, _age_out_of_range)
     app.add_exception_handler(ConsentOutdated, _consent_outdated)
