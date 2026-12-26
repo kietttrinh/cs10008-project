@@ -154,14 +154,14 @@ async def test_each_answer_has_its_code_and_one_post(
         assert seconds in (9, 60)
 
 
-async def test_the_real_server_without_the_route_reads_as_not_supported(tmp_path: Path) -> None:
-    """Today's server answers an unknown route with a problem body too, so its code decides."""
+async def test_a_server_older_than_the_route_reads_as_not_supported(tmp_path: Path) -> None:
+    """The real server answers an unknown route with a problem body too, so its code decides."""
     db, app, _clock = _server(tmp_path)
     try:
         async with app.router.lifespan_context(app):
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="https://ogk.test") as client:
-                answer = await client.post(f"/api/v1/devices/{_DEVICE}/profiles", json={"code": _CODE})
+                answer = await client.post(f"/api/v1/devices/{_DEVICE}/no-such-route", json={"code": _CODE})
     finally:
         await db.dispose()
     service = _Service(tmp_path, lambda _: answer)
