@@ -508,12 +508,16 @@ class ChildRequestService(Module):
             self._blocked_by.clear()
         else:
             self._blocked_by.pop(target, None)
-        # A decision made while the child was being removed may not have reached his tray either.
-        waiting = [entry for entry in gone if entry.state != "decided" or entry.offered_at is None]
-        for entry in waiting:
+        for entry in gone:
+            if entry.state == "decided" and entry.offered_at is not None:
+                continue  # the tray heard this answer
             self._schedule.forget(entry.eid)
             session = tray if tray is not None else self._session_for_child(entry.child_id)
-            if session is not None:  # end the wait shown to that child only
+            if session is None:  # end the wait shown to that child only
+                continue
+            if entry.state == "decided":  # decided a moment ago: say the real answer, not "expired"
+                await self._publish(entry, session)
+            else:
                 await self.bus.publish(
                     RequestAnswered(entry.eid, "rejected", entry.kind, entry.subject, None, "expired", session)
                 )

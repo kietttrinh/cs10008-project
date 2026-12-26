@@ -161,7 +161,7 @@ async def test_a_failed_token_lookup_is_retried_until_it_works(tmp_path: Path) -
     rig.sessions.set_sid(SID_AN)
     await until(lambda: rig.seen == [UNKNOWN, IS_AN])
     done = rig.sessions.lookups
-    await asyncio.sleep(0.05)
+    await asyncio.sleep(4 * RETRY)
     assert rig.sessions.lookups == done  # no polling once resolved
     await rig.resolver.stop()
 
@@ -276,7 +276,7 @@ async def test_stop_cancels_the_retry(tmp_path: Path) -> None:
     await started(rig)
     await rig.resolver.stop()
     done = rig.sessions.lookups
-    await asyncio.sleep(0.05)
+    await asyncio.sleep(4 * RETRY)
     assert rig.sessions.lookups == done
 
 
@@ -374,10 +374,10 @@ async def test_hung_lookups_do_not_pile_up(tmp_path: Path, monkeypatch: pytest.M
     monkeypatch.setattr(rig.sessions, "active_console_sid", hung)
     try:
         await rig.resolver.start()
-        await asyncio.sleep(0.2)
+        await until(lambda: len(calls) == MAX_LOOKUPS_IN_FLIGHT)
         for _ in range(10):
             rig.resolver.refresh()
-        await asyncio.sleep(0.1)
+        await asyncio.sleep(4 * RETRY)  # room for the lookups that must not start
         assert len(calls) == MAX_LOOKUPS_IN_FLIGHT
         assert rig.seen == [UNKNOWN]
         monkeypatch.setattr(rig.sessions, "active_console_sid", healthy)
