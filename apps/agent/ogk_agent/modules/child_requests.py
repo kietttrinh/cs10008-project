@@ -100,7 +100,7 @@ class ChildRequestService(Module):
         ctx: AgentContext,
         store: RequestStore,
         *,
-        child_id: str | UUID,
+        child_id: str | UUID | None,
         api: RequestApi | None,
         new_id: Callable[[datetime], UUID] | None = None,
         uniform: Callable[[float, float], float] = random.uniform,
@@ -108,13 +108,16 @@ class ChildRequestService(Module):
     ) -> None:
         super().__init__(bus, ctx)
         self._store = store
-        self._child_id = str(UUID(str(child_id)))  # always the service's own binding, never the tray's
+        self._child_id = str(UUID(str(child_id))) if child_id is not None else None
         self._new_id = new_id or UUID7Generator()
         self._timings = timings
+        if self._child_id is None:
+            api = None
         self._sender = RequestSender(api, attempt_sec=timings.attempt_sec) if api is not None else None
         self._schedule = RetrySchedule(ctx.clock, uniform)
         self._blocked = BlockedSubjects(ctx.clock)
         self._entries: dict[str, StoredRequest] = {}
+        self._loaded = False  # an unread file is not an empty one: see `decide`
         self._queue: deque[ChildRequested] = deque()  # bounded by hand, see `_on_requested`
         self._replay_session: int | None = None  # a tray adoption waiting for its replay (never dropped)
         self._work = asyncio.Event()  # set when the intake task has something to do
@@ -139,7 +142,10 @@ class ChildRequestService(Module):
         if self._tasks and not any(task.done() for task in self._tasks):
             return
         await self._cancel_tasks()
-        self._entries = {entry.eid: entry for entry in await asyncio.to_thread(self._store.load)}
+        if self._child_id is not None:
+            self._entries = {entry.eid: entry for entry in await asyncio.to_thread(self._store.load)}
+            self._loaded = True
+            await self._forget_other_children()
         log.info("child_requests_loaded", count=len(self._entries))
         self._tasks = (
             asyncio.create_task(self._intake_loop(), name="ogk-request-intake"),
@@ -147,6 +153,18 @@ class ChildRequestService(Module):
         )
         self._wake.set()
         self._work.set()
+
+    async def _forget_other_children(self) -> None:
+        """Drop what a previously bound child left: it must not be sent or shown as this child's.
+
+        Owner: SV-Client · Task: T-100
+        """
+        own = {eid: entry for eid, entry in self._entries.items() if entry.child_id == self._child_id}
+        if len(own) == len(self._entries):
+            return
+        self._entries = own  # also when the write below fails
+        with contextlib.suppress(OSError):
+            await asyncio.to_thread(self._store.save, list(own.values()))
 
     async def stop(self) -> None:
         await self._cancel_tasks()
@@ -258,9 +276,15 @@ class ChildRequestService(Module):
         """A wrong-block report must name something blocked here, and it is kept under THAT name."""
         subject = event.subject
         # Ask "is it an exe name?" first: "game.exe" is also shaped like a host name, but no real domain ends in .exe.
-        canonical = self._blocked.match_exe(subject) if strict_exe(subject) else self._blocked.match_host(subject)
+        is_exe = strict_exe(subject) is not None
+        canonical = self._blocked.match_exe(subject) if is_exe else self._blocked.match_host(subject)
         if canonical is None:
             await self._reject(event, "not_blocked")
+        elif not _reportable(canonical, is_exe=is_exe):
+            # The matched rule name can be wider than what the server accepts (a one-label suffix such as
+            # "test" is a legal policy rule, but `POST /requests` needs a dotted host). Refuse it here, before
+            # it is stored and before it uses a rate-limit slot, instead of sending it for a 422 later.
+            await self._reject(event, "refused")
         elif (code := self._limit(canonical)) is not None:
             await self._reject(event, code)
         else:
@@ -280,6 +304,7 @@ class ChildRequestService(Module):
 
     async def _store_new(self, event: ChildRequested) -> None:
         now = self.ctx.trusted_time.now()
+        assert self._child_id is not None  # Only an enrolled child can reach this step.
         entry = StoredRequest(
             eid=str(self._new_id(now)),
             child_id=self._child_id,
@@ -308,14 +333,72 @@ class ChildRequestService(Module):
     # ------------------------------------------------------------ answers to the tray
 
     async def decide(self, eid: str, decision: Decision, *, minutes: int | None = None, reason_code: str = "") -> bool:
-        """Record the outcome of a stored request, then tell the tray. False when it cannot apply.
+        """Write a command's decision before it can be acknowledged.
 
-        An unknown id or a request that is already decided is ignored, so a repeated or invented
-        decision changes nothing. The decision is written BEFORE the tray hears it (memory changes
-        only after the write worked). When the write fails nobody is told, the request stays as it
-        was and waits before its next try, so a full disk does not make the agent resend it at every
-        poll. It never touches the time ledger.
+        False means the request needs no change. A write failure must reach command intake, and so
+        must a store that could not be read yet: the request may be in it.
+
+        Owner: SV-Client · Task: T-100
         """
+        if self._child_id is not None and not self._loaded:
+            raise OSError("requests_not_loaded")
+        outcome = await self._record_decision(eid, decision, minutes=minutes, reason_code=reason_code)
+        if outcome == "failed":
+            raise OSError("requests_write_failed")
+        return outcome == "done"
+
+    def accepts_minutes(self, eid: str) -> bool:
+        """Whether a grant may answer this request.
+
+        A request this PC no longer knows still accepts one: the parent signed it, and only the
+        display is lost. An approved request got its time already.
+
+        Owner: SV-Client · Task: T-100
+        """
+        entry = self._entries.get(eid)
+        return entry is None or (entry.kind == "more_time" and entry.decision != "approved")
+
+    async def clear(self) -> None:
+        """Forget every request of this child on disk, or raise (`purge`, NT2).
+
+        Owner: SV-Client · Task: T-100
+        """
+        waiting = [entry for entry in self._entries.values() if entry.state != "decided"]
+        self._queue.clear()
+        async with self._write_lock:
+            await asyncio.to_thread(self._store.save, [])
+            await asyncio.to_thread(self._store.clear_damaged_copies)
+            self._entries = {}
+        for entry in waiting:
+            self._schedule.forget(entry.eid)
+            if self._tray_session is not None:  # end the wait shown to the child
+                await self.bus.publish(
+                    RequestAnswered(
+                        entry.eid, "rejected", entry.kind, entry.subject, None, "expired", self._tray_session
+                    )
+                )
+
+    async def mark_not_applied(self, eid: str) -> None:
+        """Close a pending request when the meter could not add time.
+
+        Owner: SV-Client · Task: T-100
+        """
+        await self.decide(eid, "rejected", reason_code="not_applied")
+
+    async def _record_decision(
+        self, eid: str, decision: Decision, *, minutes: int | None = None, reason_code: str = ""
+    ) -> Outcome:
+        """Save before telling the tray, and back off delivery if the disk refuses.
+
+        Owner: SV-Client · Task: T-100
+        """
+
+        def can_decide(entry: StoredRequest) -> bool:
+            # A more-time approval can only come from a grant that added time.
+            return entry.state != "decided" and (
+                entry.kind != "more_time" or decision == "rejected" or (minutes is not None and minutes > 0)
+            )
+
         changes: dict[str, object] = {
             "state": "decided",
             "decision": decision,
@@ -324,15 +407,15 @@ class ChildRequestService(Module):
             "decided_at": self.ctx.trusted_time.now(),
             **self._untrusted_flag(),
         }
-        outcome = await self._update(lambda draft: _change(draft, eid, changes, when=lambda e: e.state != "decided"))
+        outcome = await self._update(lambda draft: _change(draft, eid, changes, when=can_decide))
         if outcome == "failed":
             self._schedule.failed(eid, DeliveryResult("retry"))
         if outcome != "done":
-            return False
+            return outcome
         self._schedule.forget(eid)
         log.info("child_request_decided", code=_safe_code(reason_code) or decision)
         await self._offer(self._entries[eid], self._tray_session)
-        return True
+        return "done"
 
     def _untrusted_flag(self) -> dict[str, object]:
         """`time_untrusted` for a timestamp taken before the server set the clock, else nothing."""
@@ -413,7 +496,7 @@ class ChildRequestService(Module):
         if current is None or current.state != "queued":
             return  # decided or dropped while the POST was in flight: a late answer never undoes that
         if result.outcome == "refused":
-            await self.decide(eid, "rejected", reason_code="refused")
+            await self._record_decision(eid, "rejected", reason_code="refused")
         elif result.outcome != "sent":
             self._schedule.failed(eid, result)
             log.warning("child_request_send_failed", code=result.outcome)
@@ -433,7 +516,9 @@ class ChildRequestService(Module):
         (spec 2.4, Q1 (e)), and finishing it now would make that later command impossible to match.
         """
         if result.decision == "rejected" or (result.decision == "approved" and entry.kind == "wrong_block"):
-            await self.decide(entry.eid, result.decision, minutes=result.minutes, reason_code=result.reason_code)
+            await self._record_decision(
+                entry.eid, result.decision, minutes=result.minutes, reason_code=result.reason_code
+            )
         elif result.decision is not None:
             log.info("child_request_approval_waits", code="awaits_command")
 
@@ -462,9 +547,9 @@ class ChildRequestService(Module):
         for entry in list(self._entries.values()):
             age = now - entry.created_at
             if entry.state == "queued" and age >= UNSENT_LIMIT:
-                await self.decide(entry.eid, "rejected", reason_code="unsent")
+                await self._record_decision(entry.eid, "rejected", reason_code="unsent")
             elif entry.state == "sent" and age >= SENT_LIMIT:
-                await self.decide(entry.eid, "rejected", reason_code="expired")
+                await self._record_decision(entry.eid, "rejected", reason_code="expired")
 
     async def _prune(self) -> None:
         if not self.ctx.trusted_time.has_server_time():
@@ -572,6 +657,15 @@ def _well_formed(event: ChildRequested) -> bool:
         return 1 <= event.minutes <= MAX_MORE_TIME_MIN and event.reason is not None and event.subject == ""
     clean = strict_host(event.subject) or strict_exe(event.subject)
     return event.minutes == 0 and event.reason is None and clean is not None
+
+
+def _reportable(subject: str, *, is_exe: bool) -> bool:
+    """True when the matched name passes the same strict check the child's own text passed.
+
+    The service stores and sends the RULE's name, not the typed text, so that name must also be
+    something the server's request contract accepts (a dotted host or a bare `name.exe`).
+    """
+    return (strict_exe(subject) if is_exe else strict_host(subject)) is not None
 
 
 def _forgettable(entry: StoredRequest, now: datetime) -> bool:

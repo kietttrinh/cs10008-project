@@ -130,6 +130,7 @@ def test_f4_6_windows_production_agent_starts_runtime_without_dev_tray(
     agent = service_framework._build_production_agent()
     assert [module.name for module in agent.modules] == [
         "connected_resources",  # outbox and recorder start first, T-014/T-053
+        "child_requests",  # delivers what the child asked for, T-100
         "screen_time",
         "app_guard",
         "rule_changes",

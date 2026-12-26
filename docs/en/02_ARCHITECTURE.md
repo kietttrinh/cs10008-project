@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: 8de633a469b5d222aea77cd35a807d335619eaacdd8353dc21b31973e6d517a5 — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: a1dce94f82f0c70bf08b04314770c8aa924db07484ab01a90046f62a3739da78 — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -626,7 +626,7 @@ Prefix `/api/v1`. Errors follow **RFC 9457 Problem Details** (`application/probl
  "alg": "Ed25519", "kid": "srv-2026-10", "sig": "base64(sign(JCS(body)))"}
 ```
 
-`decision` is `approved` (an approved `wrong_block`; the rule itself arrives with the new policy) or `rejected`. `reason_code` is `by_parent`, `expired` (nobody answered in time; a system command without `actor_display`) or `not_delivered` (an approved `add_minutes` passed `not_after` + 2 minutes without an ack; sent once). The command lives 12 hours. `request_id` is allowed only on `add_minutes` and `request_decided`; `request_decided` needs `child_id`, `request_id` and `decision`, and takes no `minutes`. An agent that does not know the kind yet answers `unknown_kind` (T-100 step 6).
+`decision` is `approved` (an approved `wrong_block`; the rule itself arrives with the new policy) or `rejected`. `reason_code` is `by_parent`, `expired` (nobody answered in time; a system command without `actor_display`) or `not_delivered` (an approved `add_minutes` passed `not_after` + 2 minutes without an ack; sent once). The command lives 12 hours. `request_id` is allowed only on `add_minutes` and `request_decided`; `request_decided` needs `child_id`, `request_id` and `decision`, and takes no `minutes`. The agent stores the decision before acknowledging it and offers it on the next tray connection if needed. A linked `add_minutes` reports the minutes the meter granted. A refused grant reports `not_applied` to the tray.
 
 The agent checks: valid signature, its own `device_id`, a `child_id` that is bound to this PC (T-084), `not_after` not passed (anti-replay), `cmd_id` not yet executed (idempotent) → execute for that child → `POST /commands/{id}/ack`. "Bound" means the agent's local profile set, never the server's map. `deprovision` is the one kind accepted for a child that is locally bound, listed in the clean-up tombstone, or already gone (the last two answer `done`); every other kind is still refused for a child that is not bound (spec T-084 §3.10).
 
