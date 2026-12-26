@@ -56,6 +56,9 @@ class PolicySlot:
 
     def load(self) -> None:
         """Re-verify the saved copy, refusing one older than the floor."""
+        if self.cache.floor_unreadable:
+            self.policy = None  # not a refusal: the server's copy is asked for once it can be read
+            return
         try:
             envelope = self.cache.load()
         except PolicyCacheCorrupt:

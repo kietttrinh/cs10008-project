@@ -25,6 +25,20 @@ def new_day_state(day: date, now: datetime) -> AgentState:
     )
 
 
+def unlocked(state: AgentState, minutes: int, *, slot_closed: bool) -> AgentState:
+    """What `unlock` does to the child at the PC: lift the lock, add time, open a closed slot.
+
+    Unlike a grant, the lock is lifted even at the daily cap.
+    """
+    granted = max(0, min(minutes, MAX_EXTRA_MINUTES - state.extra_minutes_today))
+    return replace(
+        state,
+        extra_minutes_today=state.extra_minutes_today + granted,
+        parent_lock_by=None,
+        schedule_override_sec=minutes * 60 if slot_closed else state.schedule_override_sec,
+    )
+
+
 def with_extra_minutes(state: AgentState, minutes: int) -> tuple[AgentState, int]:
     """Add up to `minutes` within the daily cap and lift a parent lock, like a grant to the active child.
 

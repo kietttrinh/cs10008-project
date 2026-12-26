@@ -115,7 +115,8 @@ class CommandVerifier:
             return CommandRejected("wrong_device")
         child_refusal = self._check_child(body)  # (3b) right child (local map, except deprovision)
         if child_refusal is not None:
-            return child_refusal
+            # A command that already ran stays a replay after its child has left the PC.
+            return CommandRejected("replay", body.cmd_id) if self._is_used(body) else child_refusal
         refusal = self._check_expiry(body)  # (4)
         if refusal is not None:
             return refusal

@@ -307,8 +307,12 @@ class SyncClient(Module):
         self._update_contract(heartbeat)
         await self.bus.publish(ServerContact(heartbeat.server_time))
 
-        # A map answer confirms the bindings; so does a round that could not ask for one.
-        if heartbeat.latest_policy_versions is not None or not self._sent_map:
+        # A map answer confirms the bindings; so does a round that could not ask for one,
+        # and a server that does not know the map (contract < 2).
+        old_server = self._sent_map and heartbeat.latest_policy_versions is None and heartbeat.contract < 2
+        if old_server:
+            self._forget_contract()
+        if heartbeat.latest_policy_versions is not None or not self._sent_map or old_server:
             self._awaiting_binding = False
         # Order of one round (T-084 §2): bindings, commands, policies, uploads.
         self._reconcile_bindings(status, heartbeat)
@@ -353,14 +357,18 @@ class SyncClient(Module):
     async def _fallback_scalar_heartbeat(self, status: HeartbeatStatus) -> tuple[int, bytes]:
         """Fall back to scalar heartbeat after a 422 from an older server without erasing anything."""
         self._sent_map = False
+        self._forget_contract()
+        return await self._api.request(
+            "POST", "/heartbeat", limit=_HEARTBEAT_REPLY_BYTES, content=self._heartbeat(status, include_map=False)
+        )
+
+    def _forget_contract(self) -> None:
+        """Send the scalar heartbeat until the server says contract 2 again."""
         self._contract_v2_seen = False
         self._contract_fallback = True
         self._code = "sync_blocked"
         self._save_sync_state()
         log.warning("heartbeat_contract_fallback", code="sync_blocked")
-        return await self._api.request(
-            "POST", "/heartbeat", limit=_HEARTBEAT_REPLY_BYTES, content=self._heartbeat(status, include_map=False)
-        )
 
     def _update_contract(self, heartbeat: HeartbeatResponse) -> None:
         if heartbeat.contract >= 2 and (not self._contract_v2_seen or self._contract_fallback):
@@ -479,7 +487,7 @@ class SyncClient(Module):
         payload: dict[str, object] = {
             "device_id": self._device_id,
             "agent_version": self._agent_version,
-            "policy_version": status.policy_version,
+            "policy_version": self._scalar_version(status, include_map),
             "state": status.state,
             "used_today_sec": status.used_today_sec,
             "outbox_len": self._outbox.count(),
@@ -492,6 +500,14 @@ class SyncClient(Module):
             payload["policy_versions"] = {UUID(cid): ver for cid, ver in status.policy_versions.items()}
         heartbeat = Heartbeat.model_validate(payload)
         return _encode_heartbeat(heartbeat, status.budget_used)
+
+    @staticmethod
+    def _scalar_version(status: HeartbeatStatus, include_map: bool) -> int:
+        """Today's heartbeat of a one-child PC names its policy whoever is at the console."""
+        versions = status.policy_versions
+        if include_map or status.active_child_id is not None or versions is None or len(versions) != 1:
+            return status.policy_version
+        return next(iter(versions.values()))
 
     def request_policy_refresh(self) -> None:
         """Ask the sync worker to fetch without holding up the next command."""

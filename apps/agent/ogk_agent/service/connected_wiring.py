@@ -104,6 +104,8 @@ class MultiChildMeter(Protocol):
 
     async def grant_minutes(self, child_id: str, cmd_id: str, minutes: int) -> int: ...
 
+    async def unlock_child(self, child_id: str, minutes: int) -> None: ...
+
     def clear_usage(self, child_id: str | None = None) -> None: ...
 
     def forget_child(self, child_id: str) -> None: ...
@@ -345,6 +347,7 @@ def _make_deprovisioner(
         mark_erased=multi.mark_erased,
         discard_usage=domain_usage.discard if domain_usage is not None else None,
         legacy_child=multi.legacy_child,
+        tray_session_of=requests.session_of,
     )
 
 
@@ -488,13 +491,13 @@ def _refusal(gate: EnforcementGate, engine: PolicyEngine, kind: str) -> str | No
 
 
 def _multi_refusal(gate: EnforcementGate, multi: MultiChildWiring, command: CommandBody) -> str | None:
-    """Multi-child refusal: inactive lock/unlock is a `done` no-op; `add_minutes` credits target child.
+    """A command for a child who is away needs no tray; one for the child at the PC does.
 
     Owner: SV-Client · Task: T-084
     """
-    if command.kind in ("refresh_policy", "purge", "request_decided", "deprovision", "add_minutes"):
+    if command.kind in ("refresh_policy", "purge", "request_decided", "deprovision"):
         return None
-    if command.kind in ("lock", "unlock") and command.child_id != multi.engine.active_child:
+    if command.kind in ("lock", "unlock", "add_minutes") and command.child_id != multi.engine.active_child:
         return None
     if not gate.is_open:
         return "gate_closed"
@@ -554,7 +557,9 @@ def _multi_command_registry(
     direct: list[Command] = [
         *_multi_request_commands(multi, requests),
         ScopedLockCommand("lock", bus, active_child=lambda: multi.engine.active_child),
-        ScopedLockCommand("unlock", bus, active_child=lambda: multi.engine.active_child),
+        ScopedLockCommand(
+            "unlock", bus, active_child=lambda: multi.engine.active_child, absent=multi.meter.unlock_child
+        ),
     ]
     if deprovisioner is not None:
         direct.append(DeprovisionCommand(deprovisioner.deprovision))

@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from ogk_core.protocol.messages import SignedEnvelope
 
-from ogk_agent.store.atomic import replace_with_retry
+from ogk_agent.store.atomic import read_bytes_with_retry, replace_with_retry
 
 MAX_CACHE_BYTES = 8 * 1024 * 1024
 _MAX_FLOOR_BYTES = 128  # The file only needs room for a single version number.
@@ -39,7 +39,6 @@ class PolicyCache:
 
     # True only for the fallback of a failed storage migration (`store/child_storage.py`).
     floor_unknown = False
-    floor_unreadable = False  # held open right now: no policy can be judged until it can be read
 
     def __init__(self, path: Path) -> None:
         self._path = path
@@ -64,18 +63,34 @@ class PolicyCache:
 
     def save_floor(self, version: int) -> None:
         """Store the minimum accepted version separately so replacing the envelope leaves it intact."""
+        if version == _MAX_FLOOR_VERSION or self.floor_unreadable:
+            return  # the marker of `load_floor` is never stored; an unread floor is never lowered
         clamped = min(max(version, 0), _MAX_FLOOR_VERSION)
         self._write(self._floor_path, json.dumps({"version": clamped}).encode("utf-8"))
 
+    @property
+    def floor_unreadable(self) -> bool:
+        """Held open right now: no policy can be judged until it can be read (T-084)."""
+        return self._read_floor() is None
+
     def load_floor(self) -> int:
-        """Use zero if the floor is missing or unreadable so older installations can start."""
+        """Zero for a missing or damaged floor; the highest version while it cannot be read."""
+        floor = self._read_floor()
+        return _MAX_FLOOR_VERSION if floor is None else floor
+
+    def _read_floor(self) -> int | None:
+        """The stored floor, or None when the file is there but cannot be read."""
         try:
-            with self._floor_path.open("rb") as handle:
-                raw = handle.read(_MAX_FLOOR_BYTES + 1)
+            raw = read_bytes_with_retry(self._floor_path, limit=_MAX_FLOOR_BYTES)
+        except FileNotFoundError:
+            return 0
+        except OSError:
+            return None
+        try:
             if len(raw) > _MAX_FLOOR_BYTES:
                 return 0
             data = json.loads(raw)
-        except (OSError, ValueError, RecursionError):
+        except (ValueError, RecursionError):
             return 0
         if not isinstance(data, dict) or set(data) != {"version"} or type(data["version"]) is not int:
             return 0

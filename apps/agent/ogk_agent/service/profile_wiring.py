@@ -160,7 +160,7 @@ class ChildDirectory:
         try:
             return self.profiles.children() - removed
         except ProfileStoreCorrupt:
-            return own - removed
+            return frozenset()  # a damaged map must not bring back the config child
 
     def storage(self, child_id: str) -> ChildStorage:
         """The child's files; the first call moves the old single-child files of the config child."""
@@ -270,19 +270,25 @@ def last_profile_teardown(dns: DnsConfigModule | None, blocker: DohBlocker | Non
     """Undo what OGK changed in Windows when nobody is left to protect (T-084 §3.10).
 
     Any failure raises, so the removal is not reported `done` and the next delivery retries.
+    A saved adapter that no longer exists is only logged: waiting for it would block for ever.
 
     Owner: SV-Client · Task: T-084
     """
 
-    async def teardown() -> None:
-        if dns is not None:
-            report = await dns.release(lambda: dns_restore_report(dns.configurator, dns.backup))
-            if report.unmatched:
-                raise OSError("dns_backup_unmatched")
+    async def restore_blocker() -> None:
         if blocker is not None:
             await asyncio.to_thread(doh_restore, blocker)  # raises while OGK rules cannot be removed
             if left := blocker.unrestored_policies:  # changed by someone else: left alone, as setup does
                 log.warning("browser_policies_not_restored", count=len(left))
+
+    async def teardown() -> None:
+        try:
+            if dns is not None:
+                report = await dns.release(lambda: dns_restore_report(dns.configurator, dns.backup))
+                if report.unmatched:
+                    log.warning("dns_backup_unmatched", count=report.unmatched)
+        finally:
+            await restore_blocker()  # the firewall and browsers do not wait for the adapters
 
     return teardown
 

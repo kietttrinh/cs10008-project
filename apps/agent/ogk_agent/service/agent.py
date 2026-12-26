@@ -396,6 +396,8 @@ def _build_policy_modules(
     identity_current = directory.identity_check(resolver) if resolver is not None else _no_profiles
     gate.set_identity_check(identity_current)
     meter = _meter(bus, ctx, gate, sessions, startup.config, engine, directory, identity_current)
+    engine.set_child_filter(directory.accepts)
+    meter.set_child_filter(directory.accepts)
     # Start the meter before the engine so it receives the cached policy.
     modules: list[Module] = [meter]
     app_guard = _app_guard_module(bus, ctx, gate, sessions, platform)

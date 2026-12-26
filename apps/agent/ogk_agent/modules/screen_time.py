@@ -27,7 +27,7 @@ from ogk_core.domain.usage_buckets import BucketContext, ClosedBucket, UsageBuck
 
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
 from ogk_agent.modules.screen_time_overrides import ParentOverrides
-from ogk_agent.modules.screen_time_saved import new_day_state, with_extra_minutes
+from ogk_agent.modules.screen_time_saved import new_day_state, unlocked, with_extra_minutes
 from ogk_agent.modules.subjects import usage_subject
 from ogk_agent.platform.session_signals import ActiveSessionFilter, SessionInfo
 from ogk_agent.service.bus_messages import (
@@ -107,6 +107,7 @@ class ScreenTimeMeter(Module):
         self._store, self._store_for = store, store_for
         self._child, self._present = child_id, store is not None
         self._policy_of, self._identity_current = policy_of, identity_current
+        self._accepts_child: Callable[[str], bool] | None = None
         self._parked_policy: Policy | None = None
         self._epoch = 0  # grows on every switch, so work that was waiting can notice it
         self._awake = 0.0  # seconds this meter has seen the PC awake
@@ -207,6 +208,8 @@ class ScreenTimeMeter(Module):
 
     def _enter(self, child_id: str | None) -> None:
         """Start from the new child's saved state; nothing of the previous one survives."""
+        if child_id is not None and self._refuses(child_id):
+            child_id = None  # he signed in while being removed
         kept = self._flags, self._usage_sink, self._lock_revision + 1
         self._epoch += 1
         self._child, self._present = child_id, child_id is not None
@@ -240,6 +243,41 @@ class ScreenTimeMeter(Module):
         self._overrides.count_down(away)
         self._left_at[self._child] = self._awake
 
+    def set_child_filter(self, accepts: Callable[[str], bool]) -> None:
+        """Never count or save for a child `accepts` refuses: his data is being deleted.
+
+        Owner: SV-Client · Task: T-084
+        """
+        self._accepts_child = accepts
+
+    def _refuses(self, child_id: str) -> bool:
+        return self._accepts_child is not None and not self._accepts_child(child_id)
+
+    async def unlock_child(self, child_id: str, minutes: int) -> None:
+        """`unlock` for a child who is not at the PC, applied to his saved state.
+
+        Owner: SV-Client · Task: T-084
+        """
+        if not self._started or self._store_for is None or self._refuses(child_id):
+            raise OSError("ledger_not_restored")
+        if child_id == self.active_child:
+            raise OSError("child_is_switching")  # counters in memory would undo this write
+        store = self._store_for(child_id)
+        loaded = store.load()
+        if loaded.corrupt:
+            raise OSError("ledger_not_restored")
+        state, fresh = self._state_for_today(child_id, loaded.state)
+        store.save(unlocked(state, minutes, slot_closed=self._slot_closed_for(child_id)))
+        if fresh:
+            self._left_at[child_id] = self._awake
+
+    def _slot_closed_for(self, child_id: str) -> bool:
+        policy = self._policy_of(child_id) if self._policy_of is not None else None
+        if policy is None:
+            return False
+        local_now = policy.local(self.ctx.trusted_time.now().astimezone(UTC))
+        return self._closed_slot(policy, local_now, NORMAL_RULES) is not None
+
     def forget_child(self, child_id: str) -> None:
         """Drop a child who was removed from this PC without writing his state back.
 
@@ -259,6 +297,8 @@ class ScreenTimeMeter(Module):
         if child_id == self.active_child:
             return await self.apply_request_minutes(cmd_id, minutes)
         if not self._started or self._store_for is None or type(minutes) is not int or not 1 <= minutes <= 240:
+            return 0
+        if self._refuses(child_id):
             return 0
         try:
             return self._grant_to_saved(child_id, minutes)

@@ -240,3 +240,31 @@ def test_replace_gives_up_and_cleans_up_on_a_permanent_permission_error(
     with pytest.raises(PermissionError):
         cache.save(_envelope(5))
     assert list(tmp_path.iterdir()) == []
+
+
+def test_a_floor_that_cannot_be_read_is_never_lowered(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cache = PolicyCache(tmp_path / "policy.json")
+    assert cache.load_floor() == 0 and not cache.floor_unreadable  # missing stays 0
+    cache.save_floor(9)
+    real, busy = Path.open, [True]
+
+    def held(self: Path, *args: object, **kwargs: object) -> object:
+        if busy[0] and self == cache.floor_path:
+            raise PermissionError("held by a scanner")
+        return real(self, *args, **kwargs)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(Path, "open", held)
+    assert cache.floor_unreadable and cache.load_floor() > 1_000_000
+    cache.save_floor(2)
+    busy[0] = False
+    assert cache.load_floor() == 9
+
+
+def test_the_marker_of_an_unreadable_floor_is_never_stored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cache = PolicyCache(tmp_path / "policy.json")
+    cache.save_floor(9)
+    with monkeypatch.context() as held:
+        held.setattr(PolicyCache, "_read_floor", lambda _self: None)
+        marker = cache.load_floor()
+    cache.save_floor(marker)  # asked while the file was held, saved after it was released
+    assert cache.load_floor() == 9

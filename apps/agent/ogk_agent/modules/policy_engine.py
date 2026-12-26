@@ -107,6 +107,7 @@ class PolicyEngine(Module):
         self.active_policy: Policy | None = None
         self.last_policy_error: str | None = None
         self.offline_mode: ModeName = "normal"
+        self._accepts_child: Callable[[str], bool] = lambda _child: True
         self._effective_rules = NORMAL_RULES
         self._slot_for = slot_for
         self._slots: dict[str | None, PolicySlot] = {}
@@ -148,12 +149,19 @@ class PolicyEngine(Module):
         slot = self._slots.get(child_id)
         return None if slot is None else slot.policy
 
+    def set_child_filter(self, accepts: Callable[[str], bool]) -> None:
+        """Never load or activate a child `accepts` refuses: his data is being deleted.
+
+        Owner: SV-Client · Task: T-084
+        """
+        self._accepts_child = accepts
+
     def add_child(self, child_id: str) -> None:
         """Bind a child and load its saved policy. Binding it twice changes nothing.
 
         Owner: SV-Client · Task: T-084
         """
-        if child_id in self._slots:
+        if child_id in self._slots or not self._accepts_child(child_id):
             return
         if self._slot_for is None:
             raise ValueError("no_slot_factory")
@@ -233,6 +241,8 @@ class PolicyEngine(Module):
                 _IN_UPDATE.reset(token)
 
     async def _switch(self, child_id: str | None) -> None:
+        if child_id is not None and not self._accepts_child(child_id):
+            child_id = None  # he signed in while being removed
         if child_id is not None and child_id == self.active_child:
             return
         if child_id is None:

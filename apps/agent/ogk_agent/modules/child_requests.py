@@ -482,7 +482,14 @@ class ChildRequestService(Module):
         entry = self._entries.get(eid)
         return entry is None or (entry.kind == "more_time" and entry.decision != "approved")
 
-    async def clear(self, child_id: str | None = None) -> None:
+    def session_of(self, child_id: str) -> int | None:
+        """The session of this child's tray, if it has one.
+
+        Owner: SV-Client · Task: T-084
+        """
+        return self._session_for_child(child_id.lower())
+
+    async def clear(self, child_id: str | None = None, tray: int | None = None) -> None:
         """Forget requests on disk (for one child when `child_id` is given, else all), or raise (`purge`, NT2).
 
         Owner: SV-Client · Task: T-100, T-084
@@ -504,7 +511,7 @@ class ChildRequestService(Module):
         waiting = [entry for entry in gone if entry.state != "decided"]
         for entry in waiting:
             self._schedule.forget(entry.eid)
-            session = self._session_for_child(entry.child_id)
+            session = tray if tray is not None else self._session_for_child(entry.child_id)
             if session is not None:  # end the wait shown to that child only
                 await self.bus.publish(
                     RequestAnswered(entry.eid, "rejected", entry.kind, entry.subject, None, "expired", session)
