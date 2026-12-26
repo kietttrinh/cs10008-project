@@ -3,7 +3,7 @@
 - **Requirement ID:** NT5 (two-way transparency), F4.4 (audit log, "the child can view it")
 - **Owner:** SV-Server. **Contract change** (one additive agent route, two additive models in `packages/ogk_core/ogk_core/protocol/messages.py`): label `contract`, skill `ogk-protocol-change`, **SV-Client must review**. No SV-Client or SV-UI file is edited.
 - **Status:** Approved 2026-12-26 (D1–D3 as recommended)
-- **Issue / Branch:** no server issue yet (#143 is the Client part) · `feat/T-108-child-notices-route` from `main` (`d38cfd44`)
+- **Issue / Branch:** #178 (#143 is the Client part) · `feat/T-108-child-notices-route` from `main` (`d38cfd44`)
 - **Depends on (merged):** T-047 (audit log), T-094 (`device_profile`, `device.profile_unbound`), T-012 (`device.clock_tamper_detected`), T-040 (`device.event_quota_exceeded`), T-011 (device token).
 - **Contract source:** §3.1 of the Client spec `docs/specs/T-108.md` (PR #147, approved by SV-Client, not merged). This file has another name so that the two PRs do not add the same path.
 
