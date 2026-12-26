@@ -301,8 +301,8 @@ Restart-Service OGKService
 3. `[kid]` Quan sát khay hệ thống.
 
 **Phải thấy:**
-- Sau bước 1, hộp thoại báo đang chờ duyệt: `"Đã gửi yêu cầu tới bố mẹ. Chờ bố mẹ duyệt nhé."` ("Request sent to your parents. Waiting for their answer.").
-- Sau bước 3, trẻ nhận thêm 30 phút và hiện thông báo phản hồi `"Bố mẹ đã đồng ý cộng thêm 30 phút!"` ("Your parents approved 30 extra minutes!").
+- Sau bước 1, hộp thoại báo đang chờ duyệt: `"Đã gửi yêu cầu tới bố mẹ. Chờ bố mẹ duyệt nhé."` ("Request sent to your parents. Waiting for a reply.").
+- Sau bước 3, trẻ nhận thêm 30 phút và hiện thông báo phản hồi `"Bố mẹ đã đồng ý cộng thêm 30 phút!"` ("Your parents approved +30 minutes!").
 
 **Trường hợp trẻ rời máy trước khi phụ huynh duyệt:** Lặp lại quy trình trên, nhưng sau khi gửi yêu cầu thì cho `kid` đăng xuất (Sign out), rồi duyệt yêu cầu từ chính phiên của phụ huynh. Số phút cộng thêm vẫn được ghi vào dữ liệu ngày hôm đó của trẻ, và khi `kid` đăng nhập lại, tray sẽ hiện thông báo đã được duyệt. Đúng trình tự này đã được chạy thử với máy chủ thật và máy khách giả lập: 30 phút đã được cộng và thông báo đã được chuyển tới trẻ.
 
@@ -390,9 +390,11 @@ ogk console app An notepad.exe $hash games block
 4. Đo tỷ lệ chặn (F2.3, dòng A07). `[parent]` in danh sách lệnh thêm luật rồi mở **một** phiên `ogk console` và dán các dòng đó vào:
 
    ```powershell
-   Get-Content data\test_domains.csv | Where-Object { $_ -match ',(simulated|social|games|entertainment),block' } | ForEach-Object { "domain An $(($_ -split ',')[0]) games block" }
+   Get-Content data\test_domains.csv | Where-Object { $_ -match ',(simulated|social|games),block' -and $_ -notmatch '^sub\.' } | ForEach-Object { "domain An $(($_ -split ',')[0]) games block" }
    ogk console
    ```
+
+   Lệnh này cố ý bỏ qua các dòng bắt đầu bằng `sub.`: các tên miền con đó phải bị chặn nhờ luật của tên miền cha, và đó chính là điều cần kiểm chứng.
 
    Sau đó, vẫn giữ `kid` ở màn hình chính, chạy bộ kiểm thử DNS: `& C:\ogk\.venv\Scripts\python.exe apps\agent\devkit\dns_suite.py --server 127.0.0.1`.
 5. Kiểm tra DoH (F2.6): `[parent]` chạy `agent doh-apply`, sau đó mở Firefox có bật DNS-over-HTTPS và thử vào `blocked-1.example` sẽ vẫn bị chặn. **Nhớ hoàn tác ngay sau khi thử xong:** chạy `agent doh-restore`. Các luật tường lửa này vẫn có tác dụng kể cả khi không có tray, nên không được để bật sau khi kiểm tra xong.
@@ -413,7 +415,7 @@ ogk console app An notepad.exe $hash games block
 1. `[kid]` Nhấp biểu tượng khay OGK, mở `"Hôm nay em đã dùng gì"` ("What I used today") và `"Bố mẹ đã thay đổi gì"` ("What my parents changed"). Thử đổi ngôn ngữ khay sang tiếng Anh rồi chuyển lại tiếng Việt.
 2. `[parent]` Chạy `ogk console report An` và `ogk console audit An`.
 
-**Phải thấy:** Trẻ thấy đúng các luật vừa đặt ở các bước trên kèm thời gian và tên người đặt. Phía phụ huynh cũng thấy cùng dữ kiện đó. Hãy chỉ rõ cho hội đồng thấy những gì **không hề tồn tại** trong dữ liệu: không có đường dẫn URL đầy đủ, không có tiêu đề cửa sổ, không có nội dung tin nhắn hay văn bản.
+**Phải thấy:** Trẻ thấy đúng các luật vừa đặt ở các bước trên (hạn mức, lịch, trang web, ứng dụng) kèm thời gian và tên người đặt. Phía phụ huynh cũng thấy cùng dữ kiện đó trong `audit`. Lệnh khóa, mở khóa và cộng phút (mục 6.3, 6.4) luôn có trong `audit` của phụ huynh, nhưng chỉ hiện ở phía trẻ khi bản build đã có phần bổ sung của T-075 (issue #186). Hãy chỉ rõ cho hội đồng thấy những gì **không hề tồn tại** trong dữ liệu: không có đường dẫn URL đầy đủ, không có tiêu đề cửa sổ, không có nội dung tin nhắn hay văn bản.
 
 ### 6.8 D5: hoạt động khi mất mạng và đồng bộ không trùng lặp (F4.6, xem thêm mục 8)
 
@@ -517,7 +519,7 @@ ogk console domain An blocked-1.example games block
 
 | Kiểm tra | `kid` (An) | `minh` (Minh) | phụ huynh |
 |---|---|---|---|
-| `agent status` → `quota_sec` | 18000 | 15000 | không giới hạn (một số rất lớn) |
+| `agent status` → `quota_sec` | 18000, cộng thêm 60 cho mỗi phút An đã được cộng hôm nay ở mục 6.3 và 6.4 | 15000 | không giới hạn (một số rất lớn) |
 | `Resolve-DnsName blocked-1.example -Type A` | `0.0.0.0` | không bị chặn (trả về NXDOMAIN vì tên miền không tồn tại) | không bị chặn |
 | `Resolve-DnsName blocked-2.example -Type A` | không bị chặn | `0.0.0.0` | không bị chặn |
 | `used_sec` | số giây của An | số giây của Minh | 0 |
@@ -591,7 +593,7 @@ Cài Wireshark kèm Npcap theo hướng dẫn ở [`WIRESHARK_LABS.md`](WIRESHAR
 | `policy_version` không tăng | máy chủ đã tắt, hoặc luật mới giống hệt luật cũ | kiểm tra máy chủ bằng lệnh `curl.exe` ở mục 3.2; nếu trả về `"changed": false` nghĩa là bạn đang xuất bản lại đúng bộ luật cũ |
 | Gặp `HTTP 429` trong console | quá 10 lần đăng nhập/phút, quá 60 yêu cầu/phút, hoặc gửi quá 5 lệnh khẩn cấp liên tiếp | chờ 1 phút; dùng chế độ dấu nhắc tương tác `ogk console` thay vì gọi từng lệnh rời |
 | `"Mã đã được dùng. Hãy tạo mã mới."` / `"Mã đã hết hạn. Hãy tạo mã mới."` ("The code was already used / has expired") | mã ghép nối chỉ sống 10 phút và chỉ dùng một lần | tạo mã mới bằng `ogk code An` |
-| `"Không rõ kết quả ghép nối. Hãy tạo mã mới rồi thử lại."` ("The result is unknown") | gói tin trả lời cho yêu cầu ghép nối bị mất trên đường truyền | tạo mã mới và ghép nối lại; máy chủ sẽ tự thay thế thiết bị chưa hoàn tất |
+| `"Không rõ kết quả ghép nối. Hãy tạo mã mới rồi thử lại."` ("The result is unknown. Create a new code and try again.") | gói tin trả lời cho yêu cầu ghép nối bị mất trên đường truyền | tạo mã mới và ghép nối lại; máy chủ sẽ tự thay thế thiết bị chưa hoàn tất |
 | `real_server.py` báo `"is already prepared"` | thư mục làm việc đã được khởi tạo trước đó | cứ dùng tiếp thư mục đó; chỉ xóa để tạo lại sau khi đã hủy ghép nối hoặc gỡ cài đặt |
 | Trình cài đặt từ chối vì DNS đang là `127.0.0.1` | có bộ phân giải DNS cục bộ khác, hoặc sót cấu hình từ lần cài OGK trước | chạy `agent dns-restore`, hoặc chỉnh lại card mạng về tự động lấy DNS |
 | Không cách nào hoạt động nữa | | làm theo mục "Manual recovery" trong [`WINDOWS_DEMO.md`](WINDOWS_DEMO.md) §6 |
