@@ -64,3 +64,8 @@ class LiveTrayController:
         if isinstance(req, ipc.ChildRequest):
             return self._safe_send(req)
         return False
+
+    def on_lock_shown(self, generation: int) -> None:
+        """Confirm that the lock screen of `generation` is visible (T-079 / T-080)."""
+        if generation >= 1:
+            self._safe_send(ipc.LockScreenShown(generation=generation))

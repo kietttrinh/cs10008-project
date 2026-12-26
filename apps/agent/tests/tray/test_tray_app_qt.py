@@ -698,3 +698,97 @@ def test_nt4_blocked_window_dismissed_on_grace_and_lock(qapp, tmp_path):
     assert app.blocked_window.isVisible()
     app.handle(ipc.ShowLockScreen(generation=1, decision=quota_decision))
     assert not app.blocked_window.isVisible()
+    assert app.lock_window.isVisible()
+    app.lock_window.on_disconnected()
+
+
+def test_nt1_lock_window_show_ack_help_panel_ask_more_time_and_clear(qapp, tmp_path):
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QCloseEvent, QKeyEvent
+
+    _tr, _prefs, app = _make(tmp_path, "vi")
+    acks: list[int] = []
+    app.lock_screen_shown.connect(acks.append)
+    decision = ipc.DecisionView(
+        kind="quota",
+        subject="",
+        category="",
+        reason_code="quota_exhausted",
+        set_by="Mẹ",
+        minutes=60,
+    )
+
+    app.handle(ipc.ShowLockScreen(generation=3, decision=decision))
+    win = app.lock_window
+    assert win.isVisible()
+    assert acks == [3]
+    assert win.title_label.text() == "Máy tính đang tạm khóa"
+    assert "Mẹ" in win.reason_body_label.text()
+    assert "111" in win.emergency_body_label.text()
+    assert "113" in win.emergency_body_label.text()
+
+    # Esc and Alt+F4 (closeEvent) cannot dismiss while active
+    qapp.sendEvent(win, QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier))
+    close_ev = QCloseEvent()
+    win.closeEvent(close_ev)
+    assert not close_ev.isAccepted()
+    assert win.isVisible()
+
+    # Inline NT6 help panel opens on chip click (no URL input / address bar) and closes cleanly
+    from PySide6.QtWidgets import QLineEdit
+
+    win._enable_web_view = False  # avoid spawning Chromium subprocess in offscreen CI tests
+    assert win.findChildren(QLineEdit) == []
+    assert win.help_panel.isHidden()
+    win.help_buttons["111.gov.vn"].click()
+    assert not win.help_panel.isHidden()
+    assert win.card.isHidden()
+    assert win.help_panel_title.text() == "111.gov.vn"
+    win.close_help_btn.click()
+    assert win.help_panel.isHidden()
+    assert not win.card.isHidden()
+
+    # Clicking "Ask for more time" opens RequestDialog (T-049) on top without unlocking
+    win.more_time_btn.click()
+    assert app.request_dialog.isVisible()
+    assert win.isVisible()
+    app.request_dialog.dismiss()
+
+    # Live VI -> EN switch via lock window button keeps lock active
+    win.lang_buttons["en"].click()
+    assert win.isVisible()
+    assert win.title_label.text() == "This computer is paused"
+    assert win.more_time_btn.text() == "Ask for more time"
+
+    # Stale clear ignored; matching clear dismisses
+    app.handle(ipc.ClearLockScreen(generation=2))
+    assert win.isVisible()
+    app.handle(ipc.ClearLockScreen(generation=3))
+    assert not win.isVisible()
+
+    # Pipe disconnect immediately dismisses an active lock (NT1)
+    app.handle(ipc.ShowLockScreen(generation=4, decision=decision))
+    assert win.isVisible()
+    app.on_disconnected()
+    assert not win.isVisible()
+
+
+def test_nt4_lock_window_plain_text_escapes_html(qapp, tmp_path):
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QLabel
+
+    _tr, _prefs, app = _make(tmp_path, "en")
+    decision = ipc.DecisionView(
+        kind="quota",
+        subject="",
+        category="",
+        reason_code="quota_exhausted",
+        set_by="<b>Mom</b>",
+        minutes=60,
+    )
+    app.handle(ipc.ShowLockScreen(generation=1, decision=decision))
+    win = app.lock_window
+    for lbl in win.findChildren(QLabel):
+        assert lbl.textFormat() == Qt.TextFormat.PlainText
+    assert "<b>Mom</b>" in win.reason_body_label.text()
+    win.on_disconnected()
