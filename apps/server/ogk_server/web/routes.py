@@ -1,7 +1,7 @@
 """Dashboard routes. Owner: SV-Server (logic) · Template: SV-UI (Task: T-025).
 
-The /web/demo/* routes only use fixtures so SV-UI can build and test the UI before real use cases
-are wired (T-041 / T-020).
+The /web/demo/* routes only use fixtures so SV-UI can build and test the UI without a database. They
+are served only with ``OGK_ENV=dev`` (T-104): their "Saved" message saves nothing.
 
 ``GET /login`` (T-050 / T-025) issues the login form's pre-session CSRF token (purpose ``login``),
 sets the ``__Host-ogk_pre`` cookie it is bound to, and renders ``login.html`` with ``LoginVM`` and
@@ -28,7 +28,7 @@ from ipaddress import IPv4Address, IPv6Address, ip_address
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, Form, HTTPException, Request
+from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request
 from fastapi.datastructures import FormData
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
@@ -36,10 +36,15 @@ from jinja2 import TemplateNotFound
 from ogk_core.domain.schedule import Schedule
 from ogk_core.i18n.translator import SUPPORTED, Translator
 
+from ogk_server.application.locale import SetParentLocale
+from ogk_server.application.login import SessionContext
 from ogk_server.application.password_reset import RESET_TTL
+from ogk_server.application.ports import Actor
 from ogk_server.application.signup import SIGNUP_TTL
+from ogk_server.auth.deps import check_csrf, optional_session
 from ogk_server.auth.presession import (
     LOGIN,
+    LOGIN_CODE,
     PRE_COOKIE,
     RESET_CONFIRM,
     RESET_REQUEST,
@@ -47,6 +52,8 @@ from ogk_server.auth.presession import (
     SIGNUP_REQUEST,
     PreSessionCsrf,
 )
+from ogk_server.auth.sessions import MFA_COOKIE, hash_session_id
+from ogk_server.infra.uow import get_read_uow, get_uow
 from ogk_server.web.demo_rules import apply_demo_rule_action
 from ogk_server.web.i18n import (
     LANG_COOKIE,
@@ -57,6 +64,7 @@ from ogk_server.web.i18n import (
     safe_next_url,
     tr_for,
 )
+from ogk_server.web.nav import DEMO_URLS, safe_page_after_login
 from ogk_server.web.report_presenter import (
     build_day_strip,
     build_week_strip,
@@ -96,6 +104,7 @@ _STATIC_MEDIA_TYPES: dict[str, str] = {
 }
 
 router = APIRouter(prefix="/web")
+demo = APIRouter(prefix="/web/demo")  # fixtures only: ``create_app`` serves it with OGK_ENV=dev alone (T-104)
 pages = APIRouter()
 
 
@@ -115,9 +124,11 @@ def _verify_csrf(request: Request, form_token: str = "") -> str:
 
 
 def _verify_any_web_csrf(request: Request, form_token: str = "") -> None:
-    """Accept either the demo CSRF cookie or the pre-session token of any anonymous form (T-050, T-085)."""
+    """Accept the pre-session token of any anonymous form (T-050, T-085) or, only where the demo pages are
+    served, the demo cookie."""
     candidate = request.headers.get("X-CSRF-Token", "") or form_token
-    cookie_token = request.cookies.get(_CSRF_COOKIE, "")
+    demo_on = getattr(request.app.state, "demo_pages", False)
+    cookie_token = request.cookies.get(_CSRF_COOKIE, "") if demo_on else ""
     if cookie_token and candidate and hmac.compare_digest(candidate, cookie_token):
         return
     presession: PreSessionCsrf | None = getattr(request.app.state, "presession", None)
@@ -161,7 +172,7 @@ def _demo_layout(tr: Translator, active_child_id: str) -> LayoutVM:
     return LayoutVM(children=[child], active_child_id=active_child_id, locale=loc)
 
 
-def _schedule_matrix(vm: ScheduleVM) -> list[list[bool]]:
+def schedule_matrix(vm: ScheduleVM) -> list[list[bool]]:
     weekday = Schedule.from_b64(vm.weekday_b64)
     weekend = Schedule.from_b64(vm.weekend_b64)
     return [[(weekday if day < 5 else weekend).is_open(day, slot) for slot in range(48)] for day in range(7)]
@@ -188,15 +199,34 @@ def _parse_budgets(form: FormData, base_budgets: dict[str, int | None]) -> dict[
     return updated
 
 
-@pages.get("/login", response_class=HTMLResponse)
-async def login_page(request: Request, lang: str | None = None) -> HTMLResponse:
-    """Render login.html with a fresh pre-session CSRF token and its cookie (never cached)."""
+@pages.get("/login", response_model=None)
+async def login_page(
+    request: Request,
+    lang: str | None = None,
+    restart: int = 0,
+    next_page: str | None = Query(None, alias="next"),
+    session: SessionContext | None = Depends(optional_session),  # noqa: B008
+) -> HTMLResponse | RedirectResponse:
+    """Render login.html with a fresh pre-session CSRF token and its cookie (never cached).
+
+    ``next`` is where a page without a session sent the browser from; only dashboard pages count.
+    A parent who is already signed in goes straight there: this form's token could not switch their language.
+
+    While a password step waits for its code (T-099), ``vm.require_totp`` is True and the token is for
+    ``POST /auth/login/code``; ``?restart=1`` ignores that step ("use another account").
+    """
+    if session is not None:
+        return RedirectResponse(
+            safe_page_after_login(next_page), status_code=303, headers={"Cache-Control": "no-store"}
+        )
     loc = request_locale(request, query_lang=lang)
     tr = tr_for(loc)
     presession: PreSessionCsrf = request.app.state.presession
-    cookie, token = presession.issue(LOGIN)
+    code_step = not restart and await _login_waits_for_code(request)
+    cookie, token = presession.issue(LOGIN_CODE if code_step else LOGIN)
     state = request.app.state
     vm = LoginVM(
+        require_totp=code_step,
         csrf_token=token,
         registration_open=getattr(state, "registration_open", False),
         password_reset_available=getattr(state, "mail_enabled", False),
@@ -212,8 +242,8 @@ async def login_page(request: Request, lang: str | None = None) -> HTMLResponse:
             "lang": loc,
             "csrf_token": token,
             "next_path": current_next_url(request),
-            "login_action": "/api/v1/auth/login",
-            "next_url": "/web/demo/schedule",
+            "login_action": "/api/v1/auth/login/code" if code_step else "/api/v1/auth/login",
+            "next_url": safe_page_after_login(next_page),
             "use_api_login": True,
             "active_nav": "login",
             "hide_nav": True,
@@ -224,18 +254,36 @@ async def login_page(request: Request, lang: str | None = None) -> HTMLResponse:
     return apply_i18n_headers(response, loc)
 
 
+async def _login_waits_for_code(request: Request) -> bool:
+    """A live pending second step behind the browser's ``__Host-ogk_mfa`` cookie (read-only)."""
+    ticket = request.cookies.get(MFA_COOKIE)
+    if not ticket:
+        return False
+    async with get_read_uow(request) as uow:
+        return await uow.sessions.get_pending(hash_session_id(ticket), request.app.state.clock.wall()) is not None
+
+
 @router.post("/prefs/locale", response_model=None)
 async def set_locale_pref(
     request: Request,
     locale: str = Form(..., max_length=16),
     next_url: str = Form("/login", alias="next", max_length=512),
     csrf_token: str = Form("", max_length=128),
+    session: SessionContext | None = Depends(optional_session),  # noqa: B008
 ) -> RedirectResponse | JSONResponse:
-    """Switch dashboard language (F6.2): set ogk_lang cookie and preserve path + query string."""
-    _verify_any_web_csrf(request, csrf_token)
+    """Switch dashboard language (F6.2): set ogk_lang cookie and preserve path + query string.
+
+    Signed in, it needs the session's own CSRF token and ``Origin`` and also stores the choice on the
+    account (F6.3); the token of the login page is not enough to change an account.
+    """
+    if session is None:
+        _verify_any_web_csrf(request, csrf_token)
+    else:
+        check_csrf(request, session.session.csrf_secret, request.headers.get("X-CSRF-Token") or csrf_token)
     if locale not in SUPPORTED:
         raise HTTPException(status_code=422, detail="invalid_locale")
-    # TODO(T-104/SV-Server): persist parent.locale and write audit entry when authenticated.
+    if session is not None:
+        await SetParentLocale(get_uow(request))(Actor.parent(session.parent.id), session.parent.locale, locale)
     resp: RedirectResponse | JSONResponse
     if request.headers.get("x-requested-with") == "fetch":
         resp = JSONResponse({"locale": locale})
@@ -360,13 +408,13 @@ async def web_static(filename: str) -> FileResponse:
     return FileResponse(candidate, media_type=_STATIC_MEDIA_TYPES[candidate.suffix])
 
 
-@router.get("/demo/child-today")
+@demo.get("/child-today")
 async def demo_child_today() -> JSONResponse:
     # TODO(T-043): return TemplateResponse("child.html", {"vm": vm, "t": tr.t, "fmt": tr, "lang": loc})
     return JSONResponse(asdict(load_child_today()))
 
 
-@router.get("/demo/login", response_class=HTMLResponse)
+@demo.get("/login", response_class=HTMLResponse)
 async def demo_login(
     request: Request,
     lang: str | None = None,
@@ -406,7 +454,7 @@ async def demo_login(
 _DEMO_EMAIL = "parent@ogk.example"
 
 
-@router.post("/demo/login", response_model=None)
+@demo.post("/login", response_model=None)
 async def demo_login_post(
     request: Request,
     lang: str | None = None,
@@ -442,7 +490,7 @@ async def demo_login_post(
     return RedirectResponse(url=target, status_code=303)
 
 
-@router.get("/demo/schedule", response_class=HTMLResponse)
+@demo.get("/schedule", response_class=HTMLResponse)
 async def demo_schedule_get(request: Request, lang: str | None = None) -> HTMLResponse:
     loc = request_locale(request, query_lang=lang)
     tr = tr_for(loc)
@@ -454,12 +502,13 @@ async def demo_schedule_get(request: Request, lang: str | None = None) -> HTMLRe
         context={
             "vm": vm,
             "layout": _demo_layout(tr, vm.child_id),
-            "grid": _schedule_matrix(vm),
+            "grid": schedule_matrix(vm),
             "t": tr.t,
             "fmt": tr,
             "lang": loc,
             "csrf_token": token,
             "next_path": current_next_url(request),
+            "urls": DEMO_URLS,
             "active_nav": "schedule",
         },
     )
@@ -468,7 +517,7 @@ async def demo_schedule_get(request: Request, lang: str | None = None) -> HTMLRe
     return apply_i18n_headers(resp, loc)
 
 
-@router.post("/demo/schedule", response_class=HTMLResponse)
+@demo.post("/schedule", response_class=HTMLResponse)
 async def demo_schedule_post(
     request: Request,
     lang: str | None = None,
@@ -505,7 +554,8 @@ async def demo_schedule_post(
         name="_schedule_grid.html",
         context={
             "vm": vm,
-            "grid": _schedule_matrix(vm),
+            "grid": schedule_matrix(vm),
+            "urls": DEMO_URLS,
             "partial_toast": ToastVM(level="success", message_key="dash.schedule.saved"),
             "t": tr.t,
             "fmt": tr,
@@ -516,7 +566,7 @@ async def demo_schedule_post(
     return apply_i18n_headers(resp, loc)
 
 
-@router.get("/demo/rules", response_class=HTMLResponse)
+@demo.get("/rules", response_class=HTMLResponse)
 async def demo_rules_get(request: Request, lang: str | None = None) -> HTMLResponse:
     loc = request_locale(request, query_lang=lang)
     tr = tr_for(loc)
@@ -534,6 +584,7 @@ async def demo_rules_get(request: Request, lang: str | None = None) -> HTMLRespo
             "csrf_token": token,
             "next_path": current_next_url(request),
             "use_api_rules": False,
+            "urls": DEMO_URLS,
             "active_nav": "rules",
         },
     )
@@ -542,7 +593,7 @@ async def demo_rules_get(request: Request, lang: str | None = None) -> HTMLRespo
     return apply_i18n_headers(resp, loc)
 
 
-@router.post("/demo/rules", response_class=HTMLResponse)
+@demo.post("/rules", response_class=HTMLResponse)
 async def demo_rules_post(
     request: Request,
     lang: str | None = None,
@@ -559,6 +610,7 @@ async def demo_rules_post(
         name="_rules.html",
         context={
             "vm": vm,
+            "urls": DEMO_URLS,
             "partial_toast": ToastVM(level="success", message_key="dash.rules.saved"),
             "t": tr.t,
             "fmt": tr,
@@ -570,7 +622,7 @@ async def demo_rules_post(
     return apply_i18n_headers(resp, loc)
 
 
-@router.get("/demo/today", response_class=HTMLResponse)
+@demo.get("/today", response_class=HTMLResponse)
 async def demo_today_get(request: Request, day: str | None = None, lang: str | None = None) -> HTMLResponse:
     loc = request_locale(request, query_lang=lang)
     tr = tr_for(loc)
@@ -592,6 +644,7 @@ async def demo_today_get(request: Request, day: str | None = None, lang: str | N
             "lang": loc,
             "csrf_token": token,
             "next_path": current_next_url(request),
+            "urls": DEMO_URLS,
             "active_nav": "today",
         },
     )
@@ -600,7 +653,7 @@ async def demo_today_get(request: Request, day: str | None = None, lang: str | N
     return apply_i18n_headers(resp, loc)
 
 
-@router.get("/demo/report-week", response_class=HTMLResponse)
+@demo.get("/report-week", response_class=HTMLResponse)
 async def demo_report_week_get(
     request: Request,
     week: str | None = None,
@@ -629,6 +682,7 @@ async def demo_report_week_get(
             "lang": loc,
             "csrf_token": token,
             "next_path": current_next_url(request),
+            "urls": DEMO_URLS,
             "active_nav": "today",
         },
     )
@@ -637,7 +691,7 @@ async def demo_report_week_get(
     return apply_i18n_headers(resp, loc)
 
 
-@router.post("/demo/requests/{request_id}", response_class=HTMLResponse)
+@demo.post("/requests/{request_id}", response_class=HTMLResponse)
 async def demo_request_decide(
     request: Request,
     request_id: str,
@@ -670,6 +724,7 @@ async def demo_request_decide(
         name="_requests.html",
         context={
             "display": present_today(updated, tr),
+            "urls": DEMO_URLS,
             "partial_toast": ToastVM(level="success", message_key=toast_key),
             "lang_qs": f"?lang={qlang}" if qlang else "",
             "t": tr.t,

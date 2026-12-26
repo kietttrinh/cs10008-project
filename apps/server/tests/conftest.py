@@ -141,7 +141,7 @@ def seed(db: Database, field_cipher: AesGcmFieldCipher) -> Seed:
             session.add(device)
             await session.flush()
             if device_status == "active":  # a revoked device serves nobody (T-094)
-                session.add(DeviceProfile(device_id=device.id, child_id=child.id))
+                session.add(DeviceProfile(device_id=device.id, child_id=child.id, pc_number=1))
             return Family(parent.id, child.id, device.id)
 
     return _seed
@@ -164,7 +164,7 @@ def add_sibling(db: Database, field_cipher: AesGcmFieldCipher) -> AddSibling:
             year_enc = field_cipher.encrypt(EncryptedColumn.CHILD_BIRTH_YEAR, cid, "2018")
             session.add(Child(id=cid, parent_id=family.parent_id, display_name_enc=name_enc, birth_year_enc=year_enc))
             await session.flush()
-            session.add(DeviceProfile(device_id=device_id or family.device_id, child_id=cid))
+            session.add(DeviceProfile(device_id=device_id or family.device_id, child_id=cid, pc_number=1))
         return cid
 
     return _add

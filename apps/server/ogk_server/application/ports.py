@@ -9,7 +9,8 @@ adapters live in ``infra/``. Usage, as in 05 §3.2::
         ...
         await u.commit()  # leaving the block without commit rolls everything back
 
-Owner: SV-Server · Task: T-011, T-012, T-020, T-040, T-041, T-044, T-046, T-047, T-050, T-051, T-085
+Owner: SV-Server · Task: T-011, T-012, T-020, T-040, T-041, T-044, T-046, T-047, T-050, T-051, T-085,
+T-099
 """
 
 from __future__ import annotations
@@ -258,10 +259,14 @@ class ParentRecord:
     locale: str
     account_name_enc: str
     pw_hash: str = field(repr=False)
-    totp_enabled: bool  # always False before T-099; login refuses such an account (fail closed)
+    totp_enabled: bool  # a secret is stored: login needs the second step (T-099)
     failed_logins: int
     locked_until: datetime | None
     deletion_requested_at: datetime | None = None  # phase 1 of account deletion (T-046): no login any more
+    totp_secret_enc: str | None = field(default=None, repr=False)
+    totp_enabled_at: datetime | None = None
+    totp_last_step: int | None = None  # the last time step used: a code is never accepted twice
+    totp_locked_until: datetime | None = None  # the second factor's own lock, apart from ``locked_until``
 
 
 @dataclass(frozen=True)
@@ -357,11 +362,24 @@ class DeviceRow:
     last_seen: datetime | None
     policy_version: int | None
     flags: tuple[str, ...]
+    pc_number: int = 0  # "An's PC 1" (T-095)
 
 
 @dataclass(frozen=True)
 class ChildProfile:
     display_name_enc: str
+
+
+@dataclass(frozen=True)
+class ChildListRow:
+    """One child of the acting parent, for the dashboard header. The name is encrypted.
+
+    Owner: SV-Server · Task: T-104
+    """
+
+    id: uuid.UUID
+    display_name_enc: str
+    age_preset: str
 
 
 class ChildRepo(Protocol):
@@ -394,6 +412,10 @@ class ChildRepo(Protocol):
         """How many children ``actor`` has (parent only, else ``NotFound``)."""
         ...
 
+    async def list_of(self, actor: Actor) -> list[ChildListRow]:
+        """All children of ``actor`` in no useful order (parent only, else ``NotFound``)."""
+        ...
+
 
 class ParentRepo(Protocol):
     """Accounts. Login runs before there is an actor, so the login methods take the id it found."""
@@ -418,6 +440,10 @@ class ParentRepo(Protocol):
         ...
 
     async def reset_failures(self, parent_id: uuid.UUID) -> None: ...
+
+    async def set_locale(self, actor: Actor, locale: str) -> None:
+        """The dashboard language of the acting parent's own account (parent only, else ``NotFound``)."""
+        ...
 
     async def set_pw_hash(self, parent_id: uuid.UUID, pw_hash: str) -> None:
         """Replace the password hash (rehash at login; T-085 password reset)."""
@@ -444,6 +470,26 @@ class ParentRepo(Protocol):
 
         The re-check is in the statement itself; ``ON DELETE CASCADE`` takes every row of the family.
         """
+        ...
+
+    async def enable_totp(self, parent_id: uuid.UUID, secret_enc: str, step: int, now: datetime) -> bool:
+        """Turn TOTP on (T-099) unless it already is; ``step`` is the one that confirmed the secret."""
+        ...
+
+    async def disable_totp(self, parent_id: uuid.UUID) -> bool:
+        """Clear the secret, dates, counter and lock; False if TOTP was off."""
+        ...
+
+    async def record_totp_failure(
+        self, parent_id: uuid.UUID, now: datetime, max_failures: int, lock_for: timedelta
+    ) -> datetime | None:
+        """``record_failure`` for the second factor's own counter and lock."""
+        ...
+
+    async def reset_totp_failures(self, parent_id: uuid.UUID) -> None: ...
+
+    async def use_totp_step(self, parent_id: uuid.UUID, step: int) -> bool:
+        """Mark the step as used; False if it, or a later one, already was (replay)."""
         ...
 
     async def add(self, parent: NewParent) -> None:
@@ -530,13 +576,31 @@ class SessionRepo(Protocol):
         csrf_secret: str,
         *,
         now: datetime,
+        mfa_pending: bool = False,
     ) -> bool:
         """Insert the session only if ``parent.pw_hash`` still equals ``expected_pw_hash`` (compare-and-set,
         spec T-085 §3.14) and the account is not locked at ``now``: a password reset or a lock committed
-        after the verification blocks the login."""
+        after the verification blocks the login. A pending step (``mfa_pending``) needs TOTP on and a full
+        session needs it off, so a login in flight while TOTP is turned on cannot skip the code (T-099)."""
         ...
 
-    async def get(self, id_hash: str) -> SessionRecord | None: ...
+    async def get(self, id_hash: str) -> SessionRecord | None:
+        """A full session; a pending second step is not one and gives None (T-099)."""
+        ...
+
+    async def get_pending(self, id_hash: str, now: datetime) -> SessionRecord | None:
+        """A second step still waiting for its code, not expired."""
+        ...
+
+    async def promote(
+        self, id_hash: str, new_id_hash: str, csrf_secret: str, expires_at: datetime, *, now: datetime
+    ) -> bool:
+        """Turn a live pending step into a full session under a **new** id; False if it is gone."""
+        ...
+
+    async def delete_others_of(self, parent_id: uuid.UUID, keep_id_hash: str) -> int:
+        """Every session and pending step of the parent except one."""
+        ...
 
     async def delete(self, id_hash: str) -> None: ...
 
@@ -545,6 +609,32 @@ class SessionRepo(Protocol):
         ...
 
     async def delete_expired_of(self, parent_id: uuid.UUID, now: datetime) -> int: ...
+
+
+class RecoveryCodeRepo(Protocol):
+    """Recovery codes of the second factor (T-099), by ``SHA256(code)``. A used code is deleted."""
+
+    async def replace_all(self, parent_id: uuid.UUID, code_hashes: list[str]) -> None:
+        """Delete every code of the parent, then add these (an empty list only deletes)."""
+        ...
+
+    async def use(self, parent_id: uuid.UUID, code_hash: str) -> bool:
+        """Delete the code; True for exactly one caller."""
+        ...
+
+    async def count(self, parent_id: uuid.UUID) -> int: ...
+
+
+class TotpCodes(Protocol):
+    """RFC 6238 (``auth.totp.TotpService``)."""
+
+    def new_secret(self) -> str: ...
+
+    def uri(self, secret: str, label: str) -> str: ...
+
+    def matching_step(self, secret: str, code: str, now: datetime) -> int | None:
+        """The time step ``code`` belongs to, within one step of ``now``; None if it matches none."""
+        ...
 
 
 class HashingBusy(Exception):
@@ -576,7 +666,7 @@ class PasswordHasher(Protocol):
     async def hash(self, password: str) -> str: ...
 
 
-MailPurpose = Literal["signup", "reset", "password_changed"]
+MailPurpose = Literal["signup", "reset", "password_changed", "totp_disabled"]
 
 
 @dataclass(frozen=True)
@@ -744,6 +834,19 @@ class DeviceRepo(Protocol):
         ...
 
 
+@dataclass(frozen=True)
+class FamilyBinding:
+    """One child on one active PC of the acting parent, for the "Child profiles" page.
+
+    Owner: SV-Server · Task: T-095
+    """
+
+    device_id: uuid.UUID
+    child_id: uuid.UUID
+    pc_number: int
+    last_seen: datetime | None
+
+
 class ProfileRepo(Protocol):
     """``device_profile``: which children a device serves (T-084 §3.1).
 
@@ -789,6 +892,10 @@ class ProfileRepo(Protocol):
         """
         ...
 
+    async def list_of_family(self, actor: Actor) -> list[FamilyBinding]:
+        """Every binding of the parent's **active** devices, by number (T-095). ``NotFound`` for other roles."""
+        ...
+
 
 @dataclass(frozen=True)
 class RemovalRecord:
@@ -810,8 +917,12 @@ class RemovalRepo(Protocol):
     """``device_removal``: drives the signed ``deprovision`` until the PC reports ``done`` (T-094).
 
     Written only by the server itself (unbind, ack, heartbeat): no actor, the callers already checked
-    who may touch the device.
+    who may touch the device. The one read for a person, ``open_of_family``, takes the actor.
     """
+
+    async def open_of_family(self, actor: Actor) -> list[RemovalRecord]:
+        """The open removals on the parent's **active** devices, oldest first (T-095). ``NotFound`` for other roles."""
+        ...
 
     async def upsert(self, device_id: uuid.UUID, child_id: uuid.UUID, now: datetime) -> None:
         """Open (or re-open) the removal of the pair: ``created_at = now``, every other column cleared."""
@@ -1167,6 +1278,14 @@ class AuditPage:
     chain_intact: bool
 
 
+@dataclass(frozen=True)
+class ChildNoticeRow:
+    """One notice the child may read (NT5, T-108): a time and a code, no other column of the audit row."""
+
+    ts: datetime  # timezone-aware, UTC
+    action_code: str
+
+
 class RollupRepo(Protocol):
     """Reads ``usage_event`` and rewrites ``daily_rollup`` (T-041). ``system`` only, else ``NotFound``."""
 
@@ -1359,6 +1478,17 @@ class AuditRepo(Protocol):
         """
         ...
 
+    async def notices_for_child(
+        self, actor: Actor, device_id: uuid.UUID, child_id: uuid.UUID, limit: int
+    ) -> tuple[ChildNoticeRow, ...]:
+        """The newest ``limit`` (1-50) notices this PC may show ``child_id``, in log order (NT5, T-108).
+
+        Clock and quota notices: rows of this PC only, from the time the child was bound to it.
+        ``device.profile_unbound``: every row about the child. ``NotFound`` unless ``actor`` is the
+        ``child-view`` of that child and the child is bound to the active device (04 §5.5).
+        """
+        ...
+
 
 class PolicySigner(Protocol):
     """Signs a policy body with the server's *policy* key; the use case never sees the private key."""
@@ -1403,6 +1533,7 @@ class UnitOfWork(Protocol):
     children: ChildRepo
     parents: ParentRepo
     sessions: SessionRepo
+    recovery_codes: RecoveryCodeRepo
     signup_requests: SignupRequestRepo
     password_resets: PasswordResetRepo
     devices: DeviceRepo

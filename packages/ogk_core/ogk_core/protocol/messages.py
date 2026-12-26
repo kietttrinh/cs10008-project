@@ -159,6 +159,23 @@ class HeartbeatResponse(BaseModel):
     contract: StrictInt = Field(default=1, ge=1)
 
 
+# ---------- child notices (NT5, T-108) ----------
+class ChildNotice(BaseModel):
+    """A notice's time and code. Read by the agent → ``extra="ignore"`` to discard added server fields."""
+
+    model_config = ConfigDict(extra="ignore")
+    ts: ServerTime
+    action_code: str = Field(min_length=1, max_length=64)
+
+
+class ChildNoticesPage(BaseModel):
+    """The server's list of notices. Read by the agent → ``extra="ignore"`` so new page fields can be skipped."""
+
+    model_config = ConfigDict(extra="ignore")
+    # Required on purpose: a "{}" body must be refused, not read as "the server recorded nothing".
+    entries: list[ChildNotice] = Field(max_length=50)
+
+
 # ---------- signed policy body (F4.3; T-010 model, shared since T-012) ----------
 # The server builds and signs it, the agent verifies then parses it (`domain.policy_parser`).
 # Every field is signed through JCS(body), so a new field needs `schema_version` 2 and a Client
