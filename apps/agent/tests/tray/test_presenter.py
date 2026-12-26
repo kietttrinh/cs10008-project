@@ -79,7 +79,7 @@ def test_f6_6_no_missing_keys():
 
 
 def test_other_messages_have_no_effect_yet():
-    msg = ipc.RequestUpdate(request_id="r1", status="approved", minutes=15)
+    msg = ipc.PolicyChanges(items=[])
     assert TrayPresenter(Translator()).handle(msg) is None
 
 
