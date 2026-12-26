@@ -24,6 +24,7 @@ from ogk_server.auth.device_cache import DeviceStatusCache
 from ogk_server.infra.account_repos import (
     SqlParentRepo,
     SqlPasswordResetRepo,
+    SqlRecoveryCodeRepo,
     SqlSessionRepo,
     SqlSignupRequestRepo,
 )
@@ -50,6 +51,7 @@ _REPOS = (
     "children",
     "parents",
     "sessions",
+    "recovery_codes",
     "signup_requests",
     "password_resets",
     "devices",
@@ -76,6 +78,7 @@ class SqlUnitOfWork:
     children: SqlChildRepo
     parents: SqlParentRepo
     sessions: SqlSessionRepo
+    recovery_codes: SqlRecoveryCodeRepo
     signup_requests: SqlSignupRequestRepo
     password_resets: SqlPasswordResetRepo
     devices: SqlDeviceRepo
@@ -122,6 +125,7 @@ class SqlUnitOfWork:
         self.children = SqlChildRepo(self._session)
         self.parents = SqlParentRepo(self._session)
         self.sessions = SqlSessionRepo(self._session)
+        self.recovery_codes = SqlRecoveryCodeRepo(self._session)
         self.signup_requests = SqlSignupRequestRepo(self._session)
         self.password_resets = SqlPasswordResetRepo(self._session)
         self.devices = SqlDeviceRepo(self._session)

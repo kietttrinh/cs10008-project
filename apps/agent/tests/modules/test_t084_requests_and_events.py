@@ -150,6 +150,21 @@ async def test_a_cleared_request_still_tells_the_decision_the_tray_never_heard(
     assert store.load() == []
 
 
+async def test_a_shared_pc_grants_no_minutes_before_its_requests_are_read(tmp_path: Path) -> None:
+    """With an unread file every request looks unknown, and an unknown one accepts minutes."""
+    clock = FakeClock(TIME)
+    svc = ChildRequestService(
+        EventBus(),
+        AgentContext(clock, TrustedTime(clock), tmp_path),
+        RequestStore(tmp_path / "requests.json"),
+        child_id=None,
+        bound_children=lambda: frozenset({CHILD_A, CHILD_B}),
+        api=FakeRequestApi(),
+    )
+    with pytest.raises(OSError, match="requests_not_loaded"):
+        svc.accepts_minutes(str(uuid4()))
+
+
 async def test_unmapped_session_request_refused_with_code(tmp_path: Path) -> None:
     store = RequestStore(tmp_path / "requests.json")
     clock = FakeClock(TIME)

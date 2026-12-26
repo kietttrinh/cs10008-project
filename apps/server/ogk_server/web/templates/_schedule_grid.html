@@ -1,6 +1,12 @@
 {# _schedule_grid.html — Owner: SV-UI · Task: T-025. Quota form + 7x48 schedule grid partial. #}
 <div
   id="schedule-panel"
+  data-api-mode="{{ '1' if api_mode else '0' }}"
+  data-child-id="{{ vm.child_id }}"
+  data-policy-version="{{ vm.policy_version }}"
+  data-err-conflict="{{ t('dash.schedule.err_conflict') }}"
+  data-err-too-many="{{ t('dash.err.too_many', seconds='{seconds}') }}"
+  data-msg-saved="{{ t('dash.schedule.saved') }}"
   data-err-msg="{{ t('dash.schedule.err_invalid') }}"
   data-err-csrf="{{ t('auth.error.csrf_failed') }}"
   data-err-network="{{ t('dash.err.network') }}"
@@ -8,11 +14,13 @@
   {% if partial_toast %}{% set toast = partial_toast %}{% include '_toast.html' %}{% endif %}
   <form
     method="post"
-    action="/web/demo/schedule"
-    hx-post="/web/demo/schedule"
+    action="{{ urls.schedule }}"
+    {% if not api_mode %}
+    hx-post="{{ urls.schedule }}"
     hx-target="#schedule-panel"
     hx-swap="outerHTML"
     hx-headers='{"X-CSRF-Token": "{{ csrf_token }}"}'
+    {% endif %}
     data-schedule-form
   >
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -38,7 +46,9 @@
         </div>
       </div>
 
-      {% if vm.category_budgets %}
+      {% if api_mode %}
+      <p class="muted"><a href="{{ urls.rules }}">{{ t('dash.schedule.budgets_in_rules') }}</a></p>
+      {% elif vm.category_budgets %}
       <h2>{{ t('dash.schedule.budgets_section') }}</h2>
       <div class="budgets-grid">
         {% for cat, mins in vm.category_budgets.items() %}

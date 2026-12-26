@@ -53,10 +53,16 @@
     <button class="btn btn-primary btn-full" type="submit">{{ t('dash.login.submit') }}</button>
   </form>
 
+  {% if vm.password_reset_available or vm.registration_open %}
   <div class="auth-links">
-    <a class="auth-link" href="#forgot-password" aria-disabled="true">{{ t('dash.login.forgot') }}</a>
-    <a class="auth-link" href="#register" aria-disabled="true">{{ t('dash.login.register') }}</a>
+    {% if vm.password_reset_available %}
+    <a class="auth-link" href="/forgot-password">{{ t('auth.reset.link') }}</a>
+    {% endif %}
+    {% if vm.registration_open %}
+    <a class="auth-link" href="/register">{{ t('auth.register.link') }}</a>
+    {% endif %}
   </div>
+  {% endif %}
 </section>
 {% endblock %}
 {% block scripts %}

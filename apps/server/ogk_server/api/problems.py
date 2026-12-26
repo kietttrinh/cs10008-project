@@ -5,7 +5,7 @@ Clients (the agent, the tray's translations) switch on ``code`` and never parse 
 Validation errors list *where* the input is wrong (``loc``, ``type``, ``msg``) but never echo the
 input itself: it may be a pairing code or a token.
 
-Owner: SV-Server · Task: T-011, T-012, T-020, T-032, T-040, T-041, T-050, T-051, T-085, T-110
+Owner: SV-Server · Task: T-011, T-012, T-020, T-032, T-040, T-041, T-050, T-051, T-085, T-099, T-110
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from ogk_core.protocol.display_name import DisplayNameError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ogk_server.api.body import BodyRejected
+from ogk_server.application.child_notices import ChildNotBound
 from ogk_server.application.children import BirthYearOutOfRange, ChildLimitReached
 from ogk_server.application.enroll import (
     ConsentOutdated,
@@ -34,6 +35,7 @@ from ogk_server.application.enroll import (
 from ogk_server.application.heartbeat import DeviceMismatch, DeviceNotActive, HeartbeatError
 from ogk_server.application.ingest_events import EventQuotaExceeded
 from ogk_server.application.login import AccountLocked, InvalidCredentials, NotAuthenticated
+from ogk_server.application.login_code import LoginCodeInvalid, MfaSessionExpired
 from ogk_server.application.password_reset import ResetLinkInvalid
 from ogk_server.application.password_rules import PasswordRuleError
 from ogk_server.application.policy_changes import RuleLimitReached, RuleRejected
@@ -42,8 +44,15 @@ from ogk_server.application.ports import FieldDecryptError, HashingBusy, NotFoun
 from ogk_server.application.profiles import DeviceIdle, ProfileLimitReached
 from ogk_server.application.publish_policy import PolicyConflict
 from ogk_server.application.requests import RequestRefused
+from ogk_server.application.second_factor import MfaCodeInvalid
 from ogk_server.application.signup import SignupLinkInvalid
 from ogk_server.application.tokens import InvalidRefresh
+from ogk_server.application.totp_settings import (
+    TotpAlreadyEnabled,
+    TotpNotEnabled,
+    TotpSetupExpired,
+    WrongPassword,
+)
 from ogk_server.auth.sessions import CsrfFailed
 
 PROBLEM_JSON = "application/problem+json"
@@ -100,6 +109,10 @@ async def _child_id_required(_request: Request, _exc: Exception) -> JSONResponse
     return problem(400, "child_id_required")
 
 
+async def _child_not_bound(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(404, ChildNotBound.code)  # one body for unknown, not owned and removed (T-108)
+
+
 async def _invalid_refresh(_request: Request, _exc: Exception) -> JSONResponse:
     return problem(401, "invalid_refresh")
 
@@ -132,6 +145,34 @@ async def _not_authenticated(_request: Request, _exc: Exception) -> JSONResponse
 
 async def _invalid_credentials(_request: Request, _exc: Exception) -> JSONResponse:
     return problem(401, "invalid_credentials")  # the same body for every reason (no account enumeration)
+
+
+async def _login_code_invalid(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(401, "mfa_code_invalid")
+
+
+async def _mfa_code_invalid(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(403, "mfa_code_invalid")  # inside a session 401 would mean "logged out" (spec T-099 §3.2)
+
+
+async def _wrong_password(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(403, "wrong_password")
+
+
+async def _totp_already_enabled(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(409, "totp_already_enabled")
+
+
+async def _totp_not_enabled(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(409, "totp_not_enabled")
+
+
+async def _totp_setup_expired(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(409, "totp_setup_expired")
+
+
+async def _mfa_session_expired(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(401, "mfa_session_expired")
 
 
 async def _account_locked(_request: Request, exc: Exception) -> JSONResponse:
@@ -271,6 +312,7 @@ def install_problem_handlers(app: FastAPI) -> None:
     app.add_exception_handler(InvalidRefresh, _invalid_refresh)
     app.add_exception_handler(NoPolicy, _no_policy)
     app.add_exception_handler(ChildIdRequired, _child_id_required)
+    app.add_exception_handler(ChildNotBound, _child_not_bound)
     app.add_exception_handler(NotAuthenticated, _not_authenticated)
     app.add_exception_handler(CsrfFailed, _csrf_failed)
     app.add_exception_handler(SignupLinkInvalid, _signup_link_invalid)
@@ -279,6 +321,13 @@ def install_problem_handlers(app: FastAPI) -> None:
     app.add_exception_handler(DisplayNameError, _display_name)
     app.add_exception_handler(InvalidCredentials, _invalid_credentials)
     app.add_exception_handler(AccountLocked, _account_locked)
+    app.add_exception_handler(LoginCodeInvalid, _login_code_invalid)
+    app.add_exception_handler(MfaCodeInvalid, _mfa_code_invalid)
+    app.add_exception_handler(MfaSessionExpired, _mfa_session_expired)
+    app.add_exception_handler(WrongPassword, _wrong_password)
+    app.add_exception_handler(TotpAlreadyEnabled, _totp_already_enabled)
+    app.add_exception_handler(TotpNotEnabled, _totp_not_enabled)
+    app.add_exception_handler(TotpSetupExpired, _totp_setup_expired)
     app.add_exception_handler(ChildLimitReached, _child_limit)
     app.add_exception_handler(BirthYearOutOfRange, _age_out_of_range)
     app.add_exception_handler(ConsentOutdated, _consent_outdated)
