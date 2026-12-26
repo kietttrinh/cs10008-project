@@ -171,7 +171,7 @@ def _refusal(reply: Reply) -> Outcome:
     if reply.status == 429:
         return Outcome("too_many_tries", _retry_seconds(reply.retry_after))
     if reply.status == 404 and code in (None, "not_found"):
-        return Outcome("not_supported")  # no such route: today's server says `not_found` in a problem body
+        return Outcome("not_supported")  # no such route: an older server says `not_found` in a problem body
     if reply.status == 409 and code == "profile_limit":
         return Outcome("profile_limit")
     if reply.status == 409 and code == "device_idle":
