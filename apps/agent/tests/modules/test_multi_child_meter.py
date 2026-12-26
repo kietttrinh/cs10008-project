@@ -30,7 +30,7 @@ from ogk_agent.service.bus_messages import (
 )
 from ogk_agent.service.event_bus import EventBus
 from ogk_agent.service.gate import EnforcementGate
-from ogk_agent.store.state_store import MAX_EXTRA_MINUTES, InMemoryStateStore
+from ogk_agent.store.state_store import MAX_EXTRA_MINUTES, InMemoryStateStore, LoadedState
 from ogk_core.domain.clock import TrustedTime
 from ogk_core.domain.policy import Policy
 from ogk_core.domain.schedule import Schedule
@@ -313,3 +313,92 @@ async def test_a_switch_while_stopped_is_remembered(shared: Shared) -> None:
     await shared.meter.start()
     assert shared.meter.active_child == MINH
     assert shared.meter.snapshot()["quota_sec"] == 120
+
+
+async def an_locked_out_by_the_schedule(shared: Shared) -> None:
+    """An used the PC, left, and Minh has been at it for an hour; An's slot is closed."""
+    closed = Schedule.all_closed()
+    shared.policies[AN] = replace(shared.policies[AN], schedule_weekday=closed, schedule_weekend=closed)
+    await shared.switch(AN)
+    await shared.use(100)
+    await shared.switch(MINH)
+    shared.clock.advance(3600)
+    await shared.meter.tick_once()
+
+
+async def test_an_unlock_given_while_away_is_whole_on_return(shared: Shared) -> None:
+    await an_locked_out_by_the_schedule(shared)
+    await shared.meter.unlock_child(AN, 15)
+    await shared.use(10)
+    await shared.switch(AN)
+    shared.events.clear()
+    await shared.use(880)  # 10 s of the 900 passed before he came back
+    assert shared.seen(LockRequested) == []
+    await shared.use(15)
+    assert [e.reason_code for e in shared.seen(LockRequested)][:1] == ["schedule_closed"]  # type: ignore[attr-defined]
+
+
+async def test_an_unlock_while_away_keeps_the_time_the_child_was_away(shared: Shared) -> None:
+    """The new day needs 20 hours of running time: the unlock must neither lose nor double the absence."""
+    await an_locked_out_by_the_schedule(shared)
+    before = shared.stores[AN].load().state
+    await shared.meter.unlock_child(AN, 15)
+    await shared.meter.unlock_child(AN, 15)
+    after = shared.stores[AN].load().state
+    assert before is not None and after is not None
+    assert after.mono_since_reset_sec - before.mono_since_reset_sec == pytest.approx(3600)
+
+
+async def test_an_unlock_in_an_open_slot_does_not_refresh_an_older_override(shared: Shared) -> None:
+    await an_locked_out_by_the_schedule(shared)
+    await shared.meter.unlock_child(AN, 15)
+    shared.clock.advance(600)
+    await shared.meter.tick_once()
+    shared.policies[AN] = shared.policy(AN, 30)  # the slot is open now
+    await shared.meter.unlock_child(AN, 15)
+    state = shared.stores[AN].load().state
+    assert state is not None and state.schedule_override_sec == 300
+
+
+async def test_minutes_for_a_child_who_is_leaving_count_once_and_lift_his_lock(shared: Shared) -> None:
+    """In memory and on disk at the same time: neither copy may add them again."""
+    await shared.switch(AN)
+    await shared.use(5)
+    await shared.bus.publish(CommandReceived("c1", "lock", {}))
+    shared.gate.close()  # his session is going away
+    shared.events.clear()
+    assert await shared.meter.grant_minutes(AN, "c2", 15) == 15
+    assert [event.cmd_id for event in shared.seen(UnlockGranted)] == ["c2"]  # type: ignore[attr-defined]
+    for child in (AN, MINH, AN):
+        await shared.switch(child)
+    snapshot = shared.meter.snapshot()
+    assert (snapshot["quota_sec"], snapshot["used_sec"]) == (45 * 60, 5)
+    state = shared.stores[AN].load().state
+    assert state is not None and state.extra_minutes_today == 15
+
+
+class HeldAfterGrant(InMemoryStateStore):
+    """A scanner takes the file as soon as it holds extra minutes."""
+
+    held = True
+
+    def load(self) -> LoadedState:
+        loaded = super().load()
+        granted = loaded.state is not None and loaded.state.extra_minutes_today > 0
+        return LoadedState(None, corrupt=True) if self.held and granted else loaded
+
+
+async def test_a_state_file_held_after_the_grant_does_not_take_the_day_away(shared: Shared) -> None:
+    """The parent is told "approved", so the child must not find his whole quota spent."""
+    store = shared.stores[AN] = HeldAfterGrant()
+    await shared.switch(AN)
+    await shared.use(5)
+    shared.gate.close()
+    assert await shared.meter.grant_minutes(AN, "c1", 15) == 15
+    snapshot = shared.meter.snapshot()
+    assert (snapshot["quota_sec"], snapshot["used_sec"]) == (45 * 60, 5)
+    await shared.switch(MINH)
+    store.held = False
+    await shared.switch(AN)
+    snapshot = shared.meter.snapshot()
+    assert (snapshot["quota_sec"], snapshot["used_sec"]) == (45 * 60, 5)

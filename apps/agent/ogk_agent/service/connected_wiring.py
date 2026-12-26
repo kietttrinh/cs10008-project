@@ -136,6 +136,7 @@ class MultiChildWiring:
     mark_erased: Callable[[str], None] | None = None
     identity_current: Callable[[], bool] | None = None
     session_child: Callable[[int], str | None] | None = None
+    settling: Callable[[], bool] | None = None  # True while it is being found out who is at the PC
     legacy_child: str | None = None
 
     def bound(self) -> frozenset[str]:
@@ -524,11 +525,18 @@ def _refusal(gate: EnforcementGate, engine: PolicyEngine, kind: str) -> str | No
 def _multi_refusal(gate: EnforcementGate, multi: MultiChildWiring, command: CommandBody) -> str | None:
     """A command for a child who is away needs no tray; one for the child at the PC does.
 
+    Minutes that arrive while a child signs out or in are kept: a refusal would close his request
+    for good. The meter leaves a child first and meets him first, so it says who is there.
+
     Owner: SV-Client · Task: T-084
     """
     if command.kind in ("refresh_policy", "purge", "request_decided", "deprovision"):
         return None
-    if command.kind in ("lock", "unlock", "add_minutes") and command.child_id != multi.engine.active_child:
+    if command.kind == "add_minutes":
+        settling = multi.settling is not None and multi.settling()
+        if settling or command.child_id != multi.meter.active_child:
+            return None
+    elif command.kind in ("lock", "unlock") and command.child_id != multi.engine.active_child:
         return None
     if not gate.is_open:
         return "gate_closed"

@@ -40,31 +40,37 @@ class PolicySlot:
     policy: Policy | None = None
     error: str | None = None
     rejection: Rejected | None = None  # a refused cache, reported when the child is next announced
-    write_failed: bool = False
+    envelope_unsaved: bool = False  # the policy in force is not the one on disk
+    floor_due: int = 0  # version of the saved policy whose floor could not be stored yet
+    load_due: bool = False  # the saved policy could not be judged because the floor was held
 
     @property
     def version(self) -> int:
         return 0 if self.policy is None else self.policy.version
 
-    def floor(self) -> int:
-        """The larger of the floor file and what this process already accepted."""
-        return max(self.floor_seen, self.cache.load_floor())
+    @property
+    def write_failed(self) -> bool:
+        return self.envelope_unsaved or self.floor_due > 0
 
-    def current_version(self) -> int:
-        """An incoming version must be above this one."""
-        return max(self.version, self.floor() - 1)
+    def current_version(self, floor: int) -> int:
+        """An incoming version must be above this one; `floor` is what the floor file says."""
+        return max(self.version, max(self.floor_seen, floor) - 1)
 
     def load(self) -> None:
         """Re-verify the saved copy, refusing one older than the floor."""
-        if self.cache.floor_unreadable:
-            self.policy = None  # not a refusal: the server's copy is asked for once it can be read
+        floor = self.cache.read_floor()
+        self.load_due = floor is None
+        if floor is None:
+            self.policy = None  # not a refusal: `retry_load` tries again once it can be read
             return
         try:
             envelope = self.cache.load()
         except PolicyCacheCorrupt:
             self._refuse_cache(Rejected("malformed", None))
             return
-        cached = None if envelope is None else self.check(envelope, self.floor() - 1)
+        if envelope is None:  # a half-migrated cache also says so when a floor was held just now
+            self.load_due = self.cache.read_floor() is None
+        cached = None if envelope is None else self.check(envelope, max(self.floor_seen, floor) - 1)
         if isinstance(cached, Rejected):
             self._refuse_cache(cached)
             return
@@ -73,6 +79,13 @@ class PolicySlot:
             # A policy placed on disk by hand or by the dev signer has no floor file yet:
             # write it now so a later older copy cannot roll the agent back.
             self.remember_floor(cached.version)
+
+    def retry_load(self) -> bool:
+        """Load again after a held floor; True when the floor could be read this time."""
+        if not self.load_due:
+            return False
+        self.load()
+        return not self.load_due
 
     def _refuse_cache(self, rejected: Rejected) -> None:
         self.policy, self.rejection, self.error = None, rejected, rejected.code
@@ -107,21 +120,34 @@ class PolicySlot:
         """Try to persist a verified policy while allowing enforcement if the disk is unavailable."""
         try:
             self.cache.save(envelope)
-            self.cache.save_floor(max(version, self.floor()))
         except OSError:
-            self.write_failed = True
+            # The floor stays too: above the older copy on disk it would refuse that copy after a restart.
+            self.envelope_unsaved = True
             log.warning("policy_cache_write_failed")
         else:
-            self.write_failed = False
+            self.envelope_unsaved = False
+            self._store_floor(version)
         self.floor_seen = max(self.floor_seen, version)
 
     def remember_floor(self, version: int) -> None:
         """Keep the floor in memory and try to persist it (a failed write only sets the flag)."""
         self.floor_seen = max(self.floor_seen, version)
-        if self.cache.load_floor() >= version:
-            return
+        floor = self.cache.read_floor()
+        if floor is None or floor < version:
+            self._store_floor(version)
+        else:
+            self.floor_due = 0
+
+    def retry_floor(self) -> None:
+        """Store a floor that could not be written when its policy was saved."""
+        if self.floor_due:
+            self.remember_floor(self.floor_due)
+
+    def _store_floor(self, version: int) -> None:
         try:
             self.cache.save_floor(version)
         except OSError:
-            self.write_failed = True
+            self.floor_due = version
             log.warning("policy_cache_write_failed")
+        else:
+            self.floor_due = 0

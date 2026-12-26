@@ -171,10 +171,13 @@ class Deprovisioner:
         else:
             await self._clear_requests(child_id, session)
         self._profiles.unbind(child_id)
-        self._profiles.ensure_exists()
+        # A one-child PC has no map: a stray removal must not create one, or its child loses his rules.
+        nobody_left = not self._engine.children()
+        if nobody_left:
+            self._profiles.ensure_exists()
         if self._refresh_profile is not None:
             self._refresh_profile()
-        if not self._profiles.children() and self._on_last_profile_removed is not None:
+        if nobody_left and not self._profiles.children() and self._on_last_profile_removed is not None:
             await self._on_last_profile_removed()
         self._tombstone.clear(child_id)
         log.info("deprovision_completed")

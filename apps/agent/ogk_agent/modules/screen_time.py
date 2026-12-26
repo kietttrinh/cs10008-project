@@ -27,7 +27,7 @@ from ogk_core.domain.usage_buckets import BucketContext, ClosedBucket, UsageBuck
 
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
 from ogk_agent.modules.screen_time_overrides import ParentOverrides
-from ogk_agent.modules.screen_time_saved import new_day_state, unlocked, with_extra_minutes
+from ogk_agent.modules.screen_time_saved import after_absence, new_day_state, unlocked, with_extra_minutes
 from ogk_agent.modules.subjects import usage_subject
 from ogk_agent.platform.session_signals import ActiveSessionFilter, SessionInfo
 from ogk_agent.service.bus_messages import (
@@ -53,7 +53,7 @@ from ogk_agent.service.bus_messages import (
 from ogk_agent.service.event_bus import EventBus
 from ogk_agent.service.gate import EnforcementGate
 from ogk_agent.service.status import StatusWriter
-from ogk_agent.store.state_store import MAX_EXTRA_MINUTES, AgentState, StateStoreLike
+from ogk_agent.store.state_store import MAX_EXTRA_MINUTES, AgentState, LoadedState, StateStoreLike
 
 log = structlog.get_logger()
 _NO_QUOTA = 10**9  # Far more seconds than can be used in one day.
@@ -231,13 +231,14 @@ class ScreenTimeMeter(Module):
             # A server may have set the clock back while this child was away.
             self._day_correction_due = self.ctx.trusted_time.has_server_time()
 
-    def _load_child(self) -> None:
+    def _load_child(self, saved: AgentState | None = None) -> None:
         """Restore the profile and credit the time the PC ran while this child was away.
 
         Without the credit an offline PC would never see the 20 hours a new day needs for
         a child who was rarely at it, and a timed unlock would wait for his return.
+        `saved` is what was just written, when the caller has it.
         """
-        self._restore()
+        self._restore(saved)
         away = max(0.0, self._awake - self._left_at.get(self._child, 0.0))
         self._mono_since_reset += away
         self._overrides.count_down(away)
@@ -267,9 +268,11 @@ class ScreenTimeMeter(Module):
         if loaded.corrupt:
             raise OSError("ledger_not_restored")
         state, fresh = self._state_for_today(child_id, loaded.state)
+        if not fresh:
+            # Settle the absence now: on his return it would be taken from the new override.
+            state = after_absence(state, max(0.0, self._awake - self._left_at.get(child_id, 0.0)))
         store.save(unlocked(state, minutes, slot_closed=self._slot_closed_for(child_id)))
-        if fresh:
-            self._left_at[child_id] = self._awake
+        self._left_at[child_id] = self._awake
 
     def _slot_closed_for(self, child_id: str) -> bool:
         policy = self._policy_of(child_id) if self._policy_of is not None else None
@@ -292,35 +295,60 @@ class ScreenTimeMeter(Module):
     async def grant_minutes(self, child_id: str, cmd_id: str, minutes: int) -> int:
         """Credit one child, active or not, and return the minutes accepted.
 
+        The caller refuses minutes for a child who sits at the PC without a tray (NT1), so a
+        closed gate here means that he is signing out or in.
+
         Owner: SV-Client · Task: T-084
         """
-        if child_id == self.active_child:
+        moving = child_id == self.active_child and (self._policy is None or not self._gate.is_open)
+        if child_id == self.active_child and not moving:
             return await self.apply_request_minutes(cmd_id, minutes)
         if not self._started or self._store_for is None or type(minutes) is not int or not 1 <= minutes <= 240:
             return 0
         if self._refuses(child_id):
             return 0
         try:
-            return self._grant_to_saved(child_id, minutes)
+            if moving:
+                return await self._grant_while_moving(child_id, cmd_id, minutes)
+            return self._grant_to_saved(child_id, minutes)[0]
         except Exception:
             log.warning("state_save_failed")
             return 0
 
-    def _grant_to_saved(self, child_id: str, minutes: int) -> int:
-        """No await between load and save, so a switch cannot slip in between them."""
+    async def _grant_while_moving(self, child_id: str, cmd_id: str, minutes: int) -> int:
+        """Credit the child whose session is leaving or arriving through his saved day.
+
+        The counters in memory are written out, credited on disk and taken over again, with no
+        await in between. Only the saved day is added to, so the minutes count once, and a day that
+        is due starts before the grant instead of wiping it. The file is not read back: if a scanner
+        held it just then, the approved child would find his quota spent.
+        """
+        if self._day_known and not self._try_save():
+            return 0
+        was_locked = self._overrides.lock_by is not None
+        granted, saved = self._grant_to_saved(child_id, minutes)
+        if granted:
+            self._load_child(saved)
+            self._outdate_lock_decisions()
+            if was_locked:
+                await self.bus.publish(UnlockGranted(cmd_id, child_id=child_id))
+        return granted
+
+    def _grant_to_saved(self, child_id: str, minutes: int) -> tuple[int, AgentState | None]:
+        """The minutes accepted and the state written; no await, so a switch cannot slip in between."""
         assert self._store_for is not None
         store = self._store_for(child_id)
         loaded = store.load()
         if loaded.corrupt:
-            return 0
+            return 0, None
         state, fresh = self._state_for_today(child_id, loaded.state)
         state, granted = with_extra_minutes(state, minutes)
         if not granted:
-            return 0
+            return 0, None
         store.save(state)
         if fresh:
             self._left_at[child_id] = self._awake
-        return granted
+        return granted, state
 
     def _state_for_today(self, child_id: str, state: AgentState | None) -> tuple[AgentState, bool]:
         """Do the day reset first, or the child's return would wipe what was just granted."""
@@ -374,9 +402,9 @@ class ScreenTimeMeter(Module):
         self._task = asyncio.create_task(self._run_ticks())
         await self._report_flags(self.ctx.trusted_time.tampered())
 
-    def _restore(self) -> None:
+    def _restore(self, saved: AgentState | None = None) -> None:
         assert self._store is not None  # only a present profile is restored
-        loaded = self._store.load()
+        loaded = self._store.load() if saved is None else LoadedState(saved, corrupt=False)
         flags = set()
         if loaded.corrupt:
             flags.add("state_corrupt")

@@ -8,7 +8,7 @@ import contextlib
 import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -16,6 +16,7 @@ import httpx
 import pytest
 from ogk_agent.modules.command_channel import CommandChannel
 from ogk_agent.modules.policy_engine import PolicyEngine
+from ogk_agent.modules.profile_resolver import ProfileResolver
 from ogk_agent.modules.screen_time import ScreenTimeMeter
 from ogk_agent.modules.sync_client import SyncClient
 from ogk_agent.platform.fake.clock import FakeClock
@@ -36,7 +37,7 @@ from ogk_agent.service.bus_messages import (
     TrayConnected,
     TrayLost,
 )
-from ogk_agent.service.profile_wiring import ChildDirectory
+from ogk_agent.service.profile_wiring import ChildDirectory, session_child
 from ogk_agent.store import deprovision as deprovision_store
 from ogk_agent.store.deprovision import DeprovisionStore
 from ogk_agent.store.pinned_keys import load_pinned_keys
@@ -503,6 +504,7 @@ async def test_minutes_for_the_child_at_a_closed_gate_are_refused_as_such(
     rig.build()
     async with rig.running():
         await synced(rig)
+        await rig.module(ProfileResolver).wait_idle()  # settled: this is NT1, not a sign-in
         await rig.agent.bus.publish(TrayLost(1))
         result = await rig.command("add_minutes", AN if present else MINH, 5)
         assert result == (("rejected", expected) if present else ("done", ""))
@@ -546,3 +548,97 @@ async def test_a_retried_removal_still_tells_the_tray(rig: Rig, monkeypatch: pyt
         assert await deprovision(rig, AN) == ("done", "")
         await eventually(lambda: answers[-1].status != "pending")
         assert answers[-1].session_id == 1
+
+
+def yesterday(rig: Rig, child: str) -> None:
+    """The child last used the PC the day before: his first tick today starts a new day."""
+    now = datetime.now(UTC)
+    state = AgentState(
+        version=1,
+        last_trusted_time=now - timedelta(days=1),
+        day=(now - timedelta(days=1)).date(),
+        used_today_sec=600,
+        budgets_used={},
+        mono_since_reset_sec=80_000.0,
+    )
+    StateStore(rig.data_dir / "state" / f"{child}.json").save(state)
+
+
+def quota(rig: Rig) -> object:
+    return rig.module(ScreenTimeMeter).snapshot()["quota_sec"]
+
+
+async def test_minutes_that_arrive_while_the_child_signs_out_are_kept_once(rig: Rig) -> None:
+    two_children(rig)
+    rig.build()
+    async with rig.running():
+        await synced(rig)
+        await rig.module(ProfileResolver).wait_idle()  # every module has heard who is there
+        rig.sessions.answer.clear()  # Windows is slow to say who is there now
+        await rig.agent.bus.publish(SessionChanged("logoff", 1))
+        assert await rig.command("add_minutes", AN, 15) == ("done", "")
+        rig.sessions.set_sid(None)
+        rig.sessions.answer.set()
+        await eventually(lambda: rig.module(PolicyEngine).active_child is None)
+        assert saved_state(rig, AN).extra_minutes_today == 15
+        await rig.sit_down(AN, 3)
+        await eventually(lambda: quota(rig) == 3600 + 15 * 60)
+        await rig.module(ScreenTimeMeter).tick_once()
+        assert quota(rig) == 3600 + 15 * 60
+
+
+async def test_minutes_for_the_child_who_just_left_are_kept_while_the_next_one_arrives(rig: Rig) -> None:
+    """The meter has let go of An, the engine has not yet, and Minh has no tray."""
+    two_children(rig)
+    rig.build()
+    results: list[tuple[str, str]] = []
+
+    async def between(event: ActiveProfileChanged) -> None:
+        if event.child_id == MINH and not results:
+            assert rig.module(PolicyEngine).active_child == AN
+            results.append(await rig.command("add_minutes", AN, 15))
+
+    rig.agent.bus.subscribe(ActiveProfileChanged, between)  # after the meter, before the engine
+    async with rig.running():
+        await synced(rig)
+        await rig.module(ProfileResolver).wait_idle()  # every module has heard who is there
+        await rig.sit_down(MINH, 2)
+        await eventually(lambda: bool(results))
+        assert results == [("done", "")]
+        assert saved_state(rig, AN).extra_minutes_today == 15
+
+
+async def test_minutes_that_arrive_while_the_child_signs_in_survive_his_new_day(rig: Rig) -> None:
+    two_children(rig)
+    yesterday(rig, AN)
+    rig.build()
+    results: list[tuple[str, str]] = []
+
+    async def between(event: ActiveProfileChanged) -> None:
+        if event.child_id == AN and not results:
+            assert rig.module(ScreenTimeMeter).active_child == AN
+            assert rig.module(PolicyEngine).active_child is None
+            results.append(await rig.command("add_minutes", AN, 15))
+
+    rig.agent.bus.subscribe(ActiveProfileChanged, between)
+    async with rig.running():
+        await synced(rig)
+        await rig.module(ProfileResolver).wait_idle()  # every module has heard who is there
+        assert results == [("done", "")]
+        await rig.module(ScreenTimeMeter).tick_once()
+        await eventually(lambda: quota(rig) == 3600 + 15 * 60)
+        assert rig.module(ScreenTimeMeter).snapshot()["used_sec"] == 0
+
+
+async def test_the_change_log_is_only_for_the_session_of_the_confirmed_child(rig: Rig) -> None:
+    two_children(rig)
+    rig.build()
+    async with rig.running():
+        await synced(rig)
+        await rig.module(ProfileResolver).wait_idle()  # every module has heard who is there
+        meter = rig.module(ScreenTimeMeter)
+        resolver = rig.module(ProfileResolver)
+        directory = ChildDirectory(rig.data_dir, AN, rig.sessions)
+        pick = agent_module._child_log(directory, lambda: meter.active_child, session_child(directory, resolver))
+        assert (picked := pick(1)) is not None and picked[0] == AN
+        assert pick(2) is None  # another session asks while An is still the confirmed child
