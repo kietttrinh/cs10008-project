@@ -1167,6 +1167,14 @@ class AuditPage:
     chain_intact: bool
 
 
+@dataclass(frozen=True)
+class ChildNoticeRow:
+    """One notice the child may read (NT5, T-108): a time and a code, no other column of the audit row."""
+
+    ts: datetime  # timezone-aware, UTC
+    action_code: str
+
+
 class RollupRepo(Protocol):
     """Reads ``usage_event`` and rewrites ``daily_rollup`` (T-041). ``system`` only, else ``NotFound``."""
 
@@ -1356,6 +1364,17 @@ class AuditRepo(Protocol):
 
         ``limit`` is 1–100. Only the child's own parent, or the ``child-view`` of that child, may read
         it: anyone else gets ``NotFound`` (04 §5.5). No admin branch (T-085 §3.10 item 2).
+        """
+        ...
+
+    async def notices_for_child(
+        self, actor: Actor, device_id: uuid.UUID, child_id: uuid.UUID, limit: int
+    ) -> tuple[ChildNoticeRow, ...]:
+        """The newest ``limit`` (1-50) notices this PC may show ``child_id``, in log order (NT5, T-108).
+
+        Clock and quota notices: rows of this PC only, from the time the child was bound to it.
+        ``device.profile_unbound``: every row about the child. ``NotFound`` unless ``actor`` is the
+        ``child-view`` of that child and the child is bound to the active device (04 §5.5).
         """
         ...
 

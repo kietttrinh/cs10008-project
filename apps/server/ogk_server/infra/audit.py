@@ -11,7 +11,8 @@ Rows never hold usage data, passwords, e-mails or secrets (``models.AuditLog``).
 starts at a row whose ``prev_hash`` is that hash: ``verify_chain`` and the page check accept it only
 then, so cutting rows from the start without the anchor is still ``bad_genesis``.
 
-Owner: SV-Server · Task: T-011 (append), T-012 (exists_since), T-046 (pruning), T-047 (verify_chain, API)
+Owner: SV-Server · Task: T-011 (append), T-012 (exists_since), T-046 (pruning), T-047 (verify_chain, API),
+T-108 (child notices)
 """
 
 from __future__ import annotations
@@ -27,6 +28,8 @@ from ogk_core.protocol.canonical import jcs
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ogk_server.application.heartbeat import CLOCK_TAMPER_AUDIT
+from ogk_server.application.ingest_events import EVENT_QUOTA_AUDIT
 from ogk_server.application.ports import (
     RETENTION_PRUNED,
     RETENTION_TARGET,
@@ -35,13 +38,17 @@ from ogk_server.application.ports import (
     AuditRow,
     ChainBreak,
     ChainReport,
+    ChildNoticeRow,
     NotFound,
     PruneResult,
 )
+from ogk_server.application.profiles import PROFILE_UNBOUND
 from ogk_server.infra.models import AUDIT_ACTOR_ROLES, AUDIT_TRIGGER_NAMES, AuditLog, Child, Device, DeviceProfile
 
 GENESIS_HASH = b"\0" * 32
 MAX_PAGE = 100  # rows per audit page (spec T-047 D4)
+MAX_NOTICES = 50  # = ``ChildNoticesPage.entries`` (T-108)
+DEVICE_NOTICES = (CLOCK_TAMPER_AUDIT, EVENT_QUOTA_AUDIT)  # imported from their writers: a rename cannot empty the list
 
 JsonObject = dict[str, Any]
 
@@ -322,6 +329,41 @@ class SqlAuditRepo:
         )
         self._forget_rows()
         return AuditPage(rows, has_more=len(seqs) > limit, chain_intact=intact)
+
+    async def notices_for_child(
+        self, actor: Actor, device_id: uuid.UUID, child_id: uuid.UUID, limit: int
+    ) -> tuple[ChildNoticeRow, ...]:
+        """The three codes are filtered in SQL, before ``LIMIT``: policy edits never push a notice out.
+
+        One query per target, like ``page_for_child``, so each walks ``ix_audit_log_target_seq``.
+        ``seq`` only orders the two lists and stays here: its gaps would show other families' activity.
+        """
+        if not 1 <= limit <= MAX_NOTICES:
+            raise ValueError(f"limit must be 1..{MAX_NOTICES}")
+        bound_at = await self._bound_at(actor, device_id, child_id)
+        this_pc = (AuditLog.target == f"device:{device_id}", AuditLog.action.in_(DEVICE_NOTICES))
+        about_child = (AuditLog.target == f"child:{child_id}", AuditLog.action == PROFILE_UNBOUND)
+        found: list[tuple[int, ChildNoticeRow]] = []
+        for conditions in ((*this_pc, AuditLog.ts >= bound_at), about_child):
+            stmt = select(AuditLog.seq, AuditLog.ts, AuditLog.action).where(*conditions)
+            rows = await self._s.execute(stmt.order_by(AuditLog.seq.desc()).limit(limit))
+            found.extend((row.seq, ChildNoticeRow(row.ts, row.action)) for row in rows)
+        found.sort(key=lambda item: item[0], reverse=True)
+        return tuple(notice for _, notice in found[:limit])
+
+    async def _bound_at(self, actor: Actor, device_id: uuid.UUID, child_id: uuid.UUID) -> datetime:
+        """When the child was bound to this active PC; ``NotFound`` if it is not, or for any other actor."""
+        if actor.role != "child-view" or actor.child_id != child_id:
+            raise NotFound
+        stmt = (
+            select(DeviceProfile.created_at)
+            .join(Device, Device.id == DeviceProfile.device_id)
+            .where(DeviceProfile.device_id == device_id, DeviceProfile.child_id == child_id, Device.status == "active")
+        )
+        bound_at = await self._s.scalar(stmt)
+        if bound_at is None:
+            raise NotFound
+        return bound_at
 
     async def _targets_of(self, actor: Actor, child_id: uuid.UUID) -> list[str]:
         """``child:<id>`` and the ``device:<d>`` targets ``actor`` may see; ``NotFound`` unless it may see the child.
