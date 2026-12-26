@@ -44,7 +44,7 @@ from ogk_agent.service.bus_messages import (
 )
 from ogk_agent.service.event_bus import EventBus
 from ogk_agent.service.gate import EnforcementGate
-from ogk_agent.store.rule_changes import MAX_FILE_BYTES, RuleChangesRead, RuleChangeStore
+from ogk_agent.store.rule_changes import MAX_TRAY_LINES, RuleChangesRead, RuleChangeStore
 from ogk_core.domain.clock import TrustedTime
 from ogk_core.domain.policy import safe_default_policy
 from ogk_core.domain.rule_diff import RuleChange, RuleChangeCode, RuleChangeView, RulesSnapshot
@@ -1074,7 +1074,7 @@ async def test_nt1_repeated_changes_query_is_rate_limited(
         client.client_send_message(ipc.InputActivity(idle_sec=0))
         assert await h.event() == UserInput(0)
         await assert_nothing_queued(h, client)
-        assert store.limits == [MAX_FILE_BYTES]  # one read only
+        assert store.limits == [MAX_TRAY_LINES]  # one read only
         h.clock.advance(_QUERY_SEC)
         client.client_send_message(ipc.QueryView(view="changes"))
         assert parents(await client.next_message()) == ["Parent 1"]

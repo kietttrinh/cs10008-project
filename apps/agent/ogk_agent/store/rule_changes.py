@@ -43,6 +43,9 @@ MAX_HEADER_BYTES = (
     + _HEADER_FIXED_BYTES
 )
 MAX_FILE_BYTES = MAX_HEADER_BYTES + MAX_ITEMS_BYTES
+# Lines a tray read may parse, newest first. Our own files hold at most MAX_ITEMS rows, but a file edited by hand can
+# hold millions of short junk lines within the byte limit, and only one tray read may run at a time.
+MAX_TRAY_LINES = 500
 
 log = structlog.get_logger()
 
@@ -102,7 +105,8 @@ class RuleChangeStore:
             log.warning("rule_changes_state_discarded")
             return None
 
-    def _load(self, keep: int | None = MAX_ITEMS) -> RuleChangeState | None:
+    def _load(self, keep: int | None = MAX_ITEMS, *, examine: int | None = None) -> RuleChangeState | None:
+        """Read the log. `keep` caps the valid rows returned; `examine` caps the newest lines parsed at all."""
         # Opening once keeps the missing-file check tied to the file we actually read.
         try:
             handle = self._path.open("rb")
@@ -123,7 +127,7 @@ class RuleChangeStore:
 
         items: list[RuleChange] = []
         corrupt_lines = 0
-        for line in lines:
+        for line in lines if examine is None else lines[-examine:]:
             try:
                 item = RuleChange.model_validate_json(line)
             except ValidationError:
@@ -155,7 +159,8 @@ class RuleChangeStore:
     def read_for_tray(self, limit: int = MAX_ITEMS) -> RuleChangesRead | None:
         """Return None for a missing file and raise when its history cannot be read."""
         try:
-            state = self._load(keep=None)  # no cap here: the builder caps AFTER validation
+            # No cap on valid rows: the builder caps AFTER its own validation. The parsing effort is capped.
+            state = self._load(keep=None, examine=MAX_TRAY_LINES)
         except RuleChangesUnavailable:
             raise
         except OSError:

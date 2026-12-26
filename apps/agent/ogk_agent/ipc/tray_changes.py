@@ -19,14 +19,14 @@ import structlog
 from ogk_core.domain.rule_diff import RuleChangeView
 
 from ogk_agent.ipc.tray_presence import TrayPresence
-from ogk_agent.store.rule_changes import MAX_FILE_BYTES, RuleChangesRead, RuleChangeStore
+from ogk_agent.store.rule_changes import MAX_TRAY_LINES, RuleChangesRead, RuleChangeStore
 
 log = structlog.get_logger()
 
 # The builder keeps at most 100 rows AFTER it dropped the invalid ones, so the read must not cut the list
 # first: our own commits keep at most 100 rows, but a file edited by hand can hold many more (all of them
-# bad, or the valid ones far back). The file is size-bounded, so its byte limit is more than any row count.
-READ_LIMIT = MAX_FILE_BYTES
+# bad, or the valid ones far back). The store parses at most this many of the newest lines.
+READ_LIMIT = MAX_TRAY_LINES
 
 
 @dataclass(frozen=True, slots=True)

@@ -31,7 +31,7 @@ from ogk_agent.service import agent as agent_module
 from ogk_agent.service.bus_messages import QuotaWarning
 from ogk_agent.service.event_bus import EventBus
 from ogk_agent.store.rule_changes import (
-    MAX_FILE_BYTES,
+    MAX_TRAY_LINES,
     RULE_CHANGES_FILENAME,
     RuleChangesRead,
     RuleChangeStore,
@@ -120,11 +120,15 @@ async def test_nt5_changes_source_answers_only_for_console_session(tmp_path: Pat
     assert await source.read(CHILD) == ChangesAnswer((_VIEW,), 0)
 
 
+ROWS_IN_ONE_REPLY = 100
+
+
 async def test_nt5_changes_source_asks_for_more_rows_than_the_reply_holds(tmp_path: Path) -> None:
     """The builder caps at 100 AFTER validation, so the read must leave room to backfill skipped rows."""
     store = ScriptedStore(tmp_path, RuleChangesRead((), 0))
     await make_source(store).read(CHILD)
-    assert store.limits == [MAX_FILE_BYTES]
+    assert store.limits == [MAX_TRAY_LINES]
+    assert MAX_TRAY_LINES > ROWS_IN_ONE_REPLY
 
 
 async def test_nt5_changes_hand_edited_log_with_300_invalid_newer_rows_still_shows_the_older_valid_one(

@@ -208,8 +208,8 @@ _CHANGE_ALLOWLIST: dict[str, tuple[re.Pattern[str] | None, dict[str, Callable[[R
 
 
 def _has_invisible_control(text: str) -> bool:
-    """True for control (Cc) and formatting (Cf: bidi marks, zero-width) characters."""
-    return any(unicodedata.category(char) in ("Cc", "Cf") for char in text)
+    """True for control (Cc), formatting (Cf: bidi marks, zero-width) and line/paragraph separator characters."""
+    return any(unicodedata.category(char) in ("Cc", "Cf", "Zl", "Zp") for char in text)
 
 
 def _changes_item(view: RuleChangeView) -> ipc.AuditItemView:
@@ -238,6 +238,8 @@ def _changes_item(view: RuleChangeView) -> ipc.AuditItemView:
     target = item.target
     if target_pattern is None or not target.strip() or target_pattern.fullmatch(target) is None:
         target = ""
+    elif _has_invisible_control(target):
+        target = ""  # a bidi override can make "calc<RLO>exe.scr" read as another program
     return item.model_copy(update={"params": params, "target": target})
 
 

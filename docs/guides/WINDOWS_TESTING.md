@@ -770,7 +770,7 @@ Paste back the test results, the `received=status` and `received=today` lines, t
 
 ### T-098 changes reply (`QueryView("changes")`)
 
-Run these steps at the VM's local console from the repository root. The stand-in plays the tray, so no UI code is needed.
+Run these steps at the VM's local console from the repository root. The service accepts a pipe client only when its program is the installed `C:\Program Files\OGK\ogk-tray\ogk-tray.exe` (T-101), so `python.exe tray_stub.py` is refused. Install a build whose tray has the "Changes" tab (T-077) and use that tab for steps 3 to 6: opening it sends the query. Where a step below names a `received=changes` line, look for the same rows in the tab.
 
 1. Run the unit and wiring tests.
 
@@ -780,27 +780,21 @@ Run these steps at the VM's local console from the repository root. The stand-in
 
 2. Follow T-015 step 2 to start the agent in elevated PowerShell without `--dev-tray`, with a signed policy active. Use `OGK-t098` in the test data folder name. Change the policy once more (for example the weekday quota) and let the agent apply it, so the log holds at least two entries.
 
-3. In a normal PowerShell in the child's console session, run the stand-in.
+3. In the child's console session, open the tray's "Changes" tab. Expect the newest change first. The service answers each view at most once per 5 seconds, so reopening the tab faster than that may show the previous rows.
 
-   ```powershell
-   .\.venv\Scripts\python.exe apps\agent\devkit\tray_stub.py --ask-changes
-   ```
-
-   Expect `received=changes items=<n> first=<code> last=<code>` right after the first `received=status`, with `first` the newest change. The stand-in asks again every 5 seconds; the service answers each view at most once per interval, so some asks get no line. Only codes are printed.
-
-4. Lock test. In elevated PowerShell, hold the log open without sharing while the stand-in keeps asking.
+4. Lock test. In elevated PowerShell, hold the log open without sharing and open the tab again.
 
    ```powershell
    $f = [System.IO.File]::Open("$data\rule_changes.jsonl", 'Open', 'Read', 'None')
    ```
 
-   Expect no `received=changes` line while the file is held (the service sends nothing instead of an empty list), the stand-in's input reports to continue, and the agent log to show `pipe_changes_unavailable`. Release it with `$f.Close()` and expect the next ask to be answered again.
+   Expect no new rows while the file is held (the service sends nothing instead of an empty list), the remaining time in the tray to keep updating, and the agent log to show `pipe_changes_unavailable`. Release it with `$f.Close()` and expect the next ask to be answered again.
 
 5. Missing-log test. Stop the agent, delete `$data\rule_changes.jsonl`, start the agent with the previously applied policy cached and ask again. Expect NO answer while a policy is active (the first commit failed or the file was lost), and an answer with `items=0` only on a fresh data folder before any policy was applied.
 
-6. Console switch. Sign in a second account at the console while the stand-in of the first runs. Expect the first stand-in to be disconnected and the second to be answered with the same machine-wide log (one child account per PC is the known limit until T-084; record this as expected, not as a failure).
+6. Console switch. Sign in a second account at the console while the tray of the first runs. Expect the first tray to be disconnected and the second to be answered with the same machine-wide log (one child account per PC is the known limit until T-084; record this as expected, not as a failure).
 
-Paste back the test results, the `received=changes` lines, and whether steps 4 to 6 behaved as described. Omit account names, session numbers and program names.
+Paste back the test results, the number of rows shown, and whether steps 4 to 6 behaved as described. Omit account names, session numbers and program names.
 
 ### T-103 `app_stop` events (hourly usage rows)
 

@@ -5,7 +5,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from ogk_agent.store.rule_changes import MAX_FILE_BYTES, MAX_HEADER_BYTES, RuleChangeStore, RuleChangesUnavailable
+from ogk_agent.store.rule_changes import (
+    MAX_FILE_BYTES,
+    MAX_HEADER_BYTES,
+    MAX_TRAY_LINES,
+    RuleChangeStore,
+    RuleChangesUnavailable,
+)
 from ogk_core.domain.policy import safe_default_policy
 from ogk_core.domain.rule_diff import RuleChange, RuleChangeCode, RulesSnapshot
 
@@ -127,3 +133,16 @@ def test_nt5_read_for_tray_leaves_read_contract_unchanged(log_path: Path) -> Non
     with pytest.raises(RuleChangesUnavailable):
         store.read_for_tray()
     assert store.read() == ()
+
+
+def test_nt5_a_padded_log_is_not_parsed_in_full(log_path: Path) -> None:
+    """The file may be 9 MB of junk lines. Only the newest ones are parsed, so one tray query stays cheap."""
+    _commit(log_path, (_row(1),))
+    with log_path.open("ab") as handle:
+        handle.write(b"\n" * 20_000 + _row(2).model_dump_json().encode("utf-8") + b"\n")
+    parse = RuleChange.model_validate_json
+    with patch.object(RuleChange, "model_validate_json", side_effect=parse) as parsed:
+        result = RuleChangeStore(log_path).read_for_tray(limit=MAX_FILE_BYTES)
+    assert result is not None
+    assert [item["target"] for item in result.items] == ["game.exe"]
+    assert parsed.call_count == MAX_TRAY_LINES

@@ -315,7 +315,9 @@ def test_nt5_changes_report_examines_at_most_500_rows() -> None:
     assert skipped == 500
 
 
-@pytest.mark.parametrize("name", ["Mom\u202eevil", "Mom\x00", "Mom\nCancel", "Mom\u200b"])
+@pytest.mark.parametrize(
+    "name", ["Mom\u202eevil", "Mom\x00", "Mom\nCancel", "Mom\u200b", "Mom\u2028Admin", "Mom\u2029"]
+)
 def test_nt5_changes_actor_display_with_control_or_bidi_characters_is_skipped(name: str) -> None:
     row = _audit_view(1)
     row["actor_display"] = name
@@ -324,8 +326,9 @@ def test_nt5_changes_actor_display_with_control_or_bidi_characters_is_skipped(na
     assert skipped == 1
 
 
-def test_nt5_changes_app_target_with_control_characters_is_cleared() -> None:
-    row = _audit_view(1, target="game\x07.exe")
+@pytest.mark.parametrize("target", ["game\x07.exe", "calc\u202eexe.scr", "game\x85.exe", "game\u2028.exe"])
+def test_nt5_changes_app_target_with_control_characters_is_cleared(target: str) -> None:
+    row = _audit_view(1, target=target)
     report, _ = tray_messages.changes_report([row])
     assert report.items[0].target == ""
 
