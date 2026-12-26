@@ -336,12 +336,41 @@ class WindowsSetupHost:
         except pywintypes.error as exc:
             if exc.winerror == _NERR_USER_NOT_FOUND:
                 return "not_found"
-            raise SetupHostError("account_lookup_failed") from exc
+            raise SetupHostError("account_lookup_failed") from None
         admin_sid = win32security.ConvertStringSidToSid(SID_ADMINISTRATORS)
         admin_group_name = str(win32security.LookupAccountSid(None, admin_sid)[0]).casefold()
         if any(str(g).casefold() == admin_group_name for g in groups):
             return "admin"
         return "standard"
+
+    def machine_guid(self) -> str:
+        """Use the 64-bit registry view so both builds identify the same Windows installation."""
+        winreg = self._mod("winreg")
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\Microsoft\Cryptography",
+                0,
+                winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
+            ) as key:
+                value, reg_type = winreg.QueryValueEx(key, "MachineGuid")
+        except OSError:
+            raise SetupHostError("machine_guid_unavailable") from None
+        if reg_type != winreg.REG_SZ or not isinstance(value, str) or not value.strip():
+            raise SetupHostError("machine_guid_unavailable")
+        return value
+
+    def account_sid(self, name: str) -> str:
+        """Look up the account on this PC so a same-named domain account cannot be selected."""
+        security = self._mod("win32security")
+        try:
+            computer = self._mod("win32api").GetComputerName()
+            sid, _, sid_type = security.LookupAccountName(None, f"{computer}\\{name}")
+            if sid_type != security.SidTypeUser:
+                raise SetupHostError("account_lookup_failed")
+            return str(security.ConvertSidToStringSid(sid))
+        except Exception:
+            raise SetupHostError("account_lookup_failed") from None
 
     def inspect_path(self, path: Path) -> PathSecurity:
         win32security = self._mod("win32security")

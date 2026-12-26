@@ -46,6 +46,28 @@ def test_t060_preflight_passes_for_clean_machine(tmp_path: Path, make_bundle: Ca
     assert not data_dir.exists()
 
 
+def test_t109_preflight_passes_for_clean_machine_without_bundle(tmp_path: Path) -> None:
+    """Connection-folder installs run preflight without `--bundle` and must pass on a fresh PC."""
+    install_dir = tmp_path / "Program Files" / "OGK"
+    data_dir = tmp_path / "ProgramData" / "OGK"
+    host = FakeSetupHost(elevated=True, accounts={"kid": "standard"})
+    dns = FakeDnsConfigurator([_adapter(("192.168.1.1",))])
+
+    result = run_preflight(
+        host=host,
+        dns_configurator=dns,
+        child_account="kid",
+        install_dir=install_dir,
+        data_dir=data_dir,
+        bundle_dir=None,
+    )
+
+    assert result.exit_code == 0
+    assert result.result_code == "ok"
+    assert not install_dir.exists()
+    assert not data_dir.exists()
+
+
 def test_t060_preflight_refuses_non_elevated(tmp_path: Path) -> None:
     host = FakeSetupHost(elevated=False, accounts={"kid": "standard"})
     result = run_preflight(

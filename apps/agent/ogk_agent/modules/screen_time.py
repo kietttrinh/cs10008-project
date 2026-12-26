@@ -1,6 +1,10 @@
 """Count active console time and turn policy limits into tray events.
 
-Owner: SV-Client · Task: T-021, T-024, T-090
+One meter serves every child of a shared PC (T-084): when `ActiveProfileChanged` names
+another child it saves the first child's counters, forgets his warnings, grace and pending
+lock, and restores the second child's. With no child it counts and locks nothing.
+
+Owner: SV-Client · Task: T-021, T-024, T-090, T-084
 """
 
 from __future__ import annotations
@@ -8,7 +12,8 @@ from __future__ import annotations
 import asyncio
 import re
 from collections.abc import Awaitable, Callable, Sequence
-from datetime import UTC, datetime, time, timedelta
+from dataclasses import replace
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Literal
 
 import structlog
@@ -22,9 +27,11 @@ from ogk_core.domain.usage_buckets import BucketContext, ClosedBucket, UsageBuck
 
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
 from ogk_agent.modules.screen_time_overrides import ParentOverrides
+from ogk_agent.modules.screen_time_saved import new_day_state, unlocked, with_extra_minutes
 from ogk_agent.modules.subjects import usage_subject
 from ogk_agent.platform.session_signals import ActiveSessionFilter, SessionInfo
 from ogk_agent.service.bus_messages import (
+    ActiveProfileChanged,
     BudgetExhausted,
     BudgetsChanged,
     ClockTamperDetected,
@@ -66,6 +73,10 @@ def _normal_rules() -> EffectiveRules:
     return NORMAL_RULES
 
 
+def _always_current() -> bool:
+    return True
+
+
 class ScreenTimeMeter(Module):
     """Keep one accounting day across policy changes, sleep and service restarts."""
 
@@ -77,7 +88,11 @@ class ScreenTimeMeter(Module):
         ctx: AgentContext,
         *,
         gate: EnforcementGate,
-        store: StateStoreLike,
+        store: StateStoreLike | None = None,
+        store_for: Callable[[str], StateStoreLike] | None = None,
+        child_id: str | None = None,
+        policy_of: Callable[[str], Policy | None] | None = None,
+        identity_current: Callable[[], bool] = _always_current,
         effective_rules: Callable[[], EffectiveRules] = _normal_rules,
         standalone: bool,
         session_info: SessionInfo | None = None,
@@ -87,7 +102,16 @@ class ScreenTimeMeter(Module):
         status_interval_sec: float = 5.0,
     ) -> None:
         super().__init__(bus, ctx)
-        self._gate, self._store, self._effective_rules = gate, store, effective_rules
+        self._gate, self._effective_rules = gate, effective_rules
+        # `store` is the profile that counts from the start (the only child, or an unpaired PC).
+        self._store, self._store_for = store, store_for
+        self._child, self._present = child_id, store is not None
+        self._policy_of, self._identity_current = policy_of, identity_current
+        self._accepts_child: Callable[[str], bool] | None = None
+        self._parked_policy: Policy | None = None
+        self._epoch = 0  # grows on every switch, so work that was waiting can notice it
+        self._awake = 0.0  # seconds this meter has seen the PC awake
+        self._left_at: dict[str | None, float] = {}  # `_awake` when a child's state was last written
         self._standalone = standalone
         self._session_filter = ActiveSessionFilter(session_info) if session_info is not None else None
         self._status_writer = status_writer
@@ -147,6 +171,176 @@ class ScreenTimeMeter(Module):
         self._listen(CommandReceived, self._on_command)
         self._listen(OfflineModeChanged, self._on_offline_mode)
         self._listen(ServerContact, self._on_server_contact)
+        # Heard even while stopped: a restart must not wake up with the previous child.
+        self.bus.subscribe(ActiveProfileChanged, self._on_profile)
+        self.bus.subscribe(PolicyActivated, self._park_policy)
+
+    # ------------------------------------------------------------ profiles (T-084)
+
+    @property
+    def active_child(self) -> str | None:
+        """The child being counted, or None.
+
+        Owner: SV-Client · Task: T-084
+        """
+        return self._child if self._present else None
+
+    def _counting(self) -> bool:
+        """There is a profile and it is confirmed to be the one at the console."""
+        return self._present and self._identity_current()
+
+    async def _on_profile(self, event: ActiveProfileChanged) -> None:
+        child = event.child_id
+        unchanged = self._present and child == self._child if child is not None else not self._present
+        if not unchanged:
+            self._leave()
+            self._enter(child)
+
+    def _leave(self) -> None:
+        """Checkpoint the child who is leaving: counters to his store, usage buckets closed."""
+        if not self._present:
+            return
+        if self._started:
+            self._advance_monotonic(self.ctx.clock.monotonic())
+            self._save()
+            self._flush_usage_buckets()
+        self._left_at[self._child] = self._awake
+
+    def _enter(self, child_id: str | None) -> None:
+        """Start from the new child's saved state; nothing of the previous one survives."""
+        if child_id is not None and self._refuses(child_id):
+            child_id = None  # he signed in while being removed
+        kept = self._flags, self._usage_sink, self._lock_revision + 1
+        self._epoch += 1
+        self._child, self._present = child_id, child_id is not None
+        self._store = None
+        self._init_accounting()
+        self._flags, self._usage_sink, self._lock_revision = kept
+        # Input and foreground app belong to the previous tray. The session lock state stays:
+        # it follows the console, and the new child's "unlock" may already have arrived.
+        self._input = self._category = self._subject = self._parked_policy = None
+        mono = self.ctx.clock.monotonic()
+        self._last_mono = self._last_save = self._last_status = mono
+        self._gate_closed_since = None if self._gate.is_open else mono
+        if child_id is None or self._store_for is None:
+            self._present = False
+            return
+        self._store = self._store_for(child_id)
+        if self._started:
+            self._load_child()
+            # A server may have set the clock back while this child was away.
+            self._day_correction_due = self.ctx.trusted_time.has_server_time()
+
+    def _load_child(self) -> None:
+        """Restore the profile and credit the time the PC ran while this child was away.
+
+        Without the credit an offline PC would never see the 20 hours a new day needs for
+        a child who was rarely at it, and a timed unlock would wait for his return.
+        """
+        self._restore()
+        away = max(0.0, self._awake - self._left_at.get(self._child, 0.0))
+        self._mono_since_reset += away
+        self._overrides.count_down(away)
+        self._left_at[self._child] = self._awake
+
+    def set_child_filter(self, accepts: Callable[[str], bool]) -> None:
+        """Never count or save for a child `accepts` refuses: his data is being deleted.
+
+        Owner: SV-Client · Task: T-084
+        """
+        self._accepts_child = accepts
+
+    def _refuses(self, child_id: str) -> bool:
+        return self._accepts_child is not None and not self._accepts_child(child_id)
+
+    async def unlock_child(self, child_id: str, minutes: int) -> None:
+        """`unlock` for a child who is not at the PC, applied to his saved state.
+
+        Owner: SV-Client · Task: T-084
+        """
+        if not self._started or self._store_for is None or self._refuses(child_id):
+            raise OSError("ledger_not_restored")
+        if child_id == self.active_child:
+            raise OSError("child_is_switching")  # counters in memory would undo this write
+        store = self._store_for(child_id)
+        loaded = store.load()
+        if loaded.corrupt:
+            raise OSError("ledger_not_restored")
+        state, fresh = self._state_for_today(child_id, loaded.state)
+        store.save(unlocked(state, minutes, slot_closed=self._slot_closed_for(child_id)))
+        if fresh:
+            self._left_at[child_id] = self._awake
+
+    def _slot_closed_for(self, child_id: str) -> bool:
+        policy = self._policy_of(child_id) if self._policy_of is not None else None
+        if policy is None:
+            return False
+        local_now = policy.local(self.ctx.trusted_time.now().astimezone(UTC))
+        return self._closed_slot(policy, local_now, NORMAL_RULES) is not None
+
+    def forget_child(self, child_id: str) -> None:
+        """Drop a child who was removed from this PC without writing his state back.
+
+        Owner: SV-Client · Task: T-084
+        """
+        self._left_at.pop(child_id, None)
+        if self._present and self._child == child_id:
+            self._buckets.discard()
+            self._present = False  # `_leave` must not save him later either
+            self._enter(None)
+
+    async def grant_minutes(self, child_id: str, cmd_id: str, minutes: int) -> int:
+        """Credit one child, active or not, and return the minutes accepted.
+
+        Owner: SV-Client · Task: T-084
+        """
+        if child_id == self.active_child:
+            return await self.apply_request_minutes(cmd_id, minutes)
+        if not self._started or self._store_for is None or type(minutes) is not int or not 1 <= minutes <= 240:
+            return 0
+        if self._refuses(child_id):
+            return 0
+        try:
+            return self._grant_to_saved(child_id, minutes)
+        except Exception:
+            log.warning("state_save_failed")
+            return 0
+
+    def _grant_to_saved(self, child_id: str, minutes: int) -> int:
+        """No await between load and save, so a switch cannot slip in between them."""
+        assert self._store_for is not None
+        store = self._store_for(child_id)
+        loaded = store.load()
+        if loaded.corrupt:
+            return 0
+        state, fresh = self._state_for_today(child_id, loaded.state)
+        state, granted = with_extra_minutes(state, minutes)
+        if not granted:
+            return 0
+        store.save(state)
+        if fresh:
+            self._left_at[child_id] = self._awake
+        return granted
+
+    def _state_for_today(self, child_id: str, state: AgentState | None) -> tuple[AgentState, bool]:
+        """Do the day reset first, or the child's return would wipe what was just granted."""
+        policy = self._policy_of(child_id) if self._policy_of is not None else None
+        now = self.ctx.trusted_time.now().astimezone(UTC)
+        local_now = policy.local(now) if policy is not None else now
+        if state is None:
+            return new_day_state(local_now.date(), now), True
+        mono = self.ctx.clock.monotonic()
+        waited = state.mono_since_reset_sec + max(0.0, self._awake - self._left_at.get(child_id, 0.0))
+        tampered = self.ctx.trusted_time.tampered()
+        reset, day = self._day_decision(state.day, local_now, tampered, mono, waited)
+        return (new_day_state(day, now), True) if reset else (state, False)
+
+    async def _park_policy(self, event: PolicyActivated) -> None:
+        if not self._started:
+            self._parked_policy = event.policy
+
+    def _is_for_this_child(self, child_id: str | None) -> bool:
+        return self._present and (self._child is None or child_id is None or child_id == self._child)
 
     def _listen[T](self, event_type: type[T], handle: Callable[[T], Awaitable[None]]) -> None:
         async def while_started(event: T) -> None:
@@ -162,7 +356,8 @@ class ScreenTimeMeter(Module):
         """Restore the counters before accepting input or starting the ticker."""
         if self._task is not None:
             return
-        self._restore()
+        if self._present:
+            self._load_child()
         # Session and power events may have arrived while stopped. Wait for fresh tray input.
         self._session_locked = self._suspended = False
         self._input = None
@@ -173,10 +368,14 @@ class ScreenTimeMeter(Module):
         self._grace_sent = False
         self._gate_closed_since = None if self._gate.is_open else self._last_mono
         self._started = True
+        parked, self._parked_policy = self._parked_policy, None
+        if parked is not None:
+            await self._on_policy(PolicyActivated(parked))
         self._task = asyncio.create_task(self._run_ticks())
         await self._report_flags(self.ctx.trusted_time.tampered())
 
     def _restore(self) -> None:
+        assert self._store is not None  # only a present profile is restored
         loaded = self._store.load()
         flags = set()
         if loaded.corrupt:
@@ -257,6 +456,10 @@ class ScreenTimeMeter(Module):
             return
         mono = self.ctx.clock.monotonic()
         elapsed = self._advance_monotonic(mono)
+        if not self._counting():
+            await self._idle_tick(mono)
+            return
+        epoch = self._epoch
         was_active = self._overrides.schedule_active
         self._overrides.count_down(elapsed)
         if was_active and not self._overrides.schedule_active:
@@ -267,40 +470,62 @@ class ScreenTimeMeter(Module):
         tampered = trusted.tampered()
         rules = self._effective_rules()
         policy = self._policy
-        if policy is not None:
-            local_now = policy.local(now)
-            held_parent_lock = self._overrides.lock_by is not None
-            reset = self._reset_day(local_now, tampered, mono)
-            if reset and held_parent_lock:
-                # A new day lifts the parent lock; the lock screen only clears on UnlockGranted.
-                await self.bus.publish(UnlockGranted("new_day", source="new_day"))
-            scheduled_lock = self._forced_lock(policy, local_now, rules)
-        else:
-            # Without a policy only a parent's lock is known; it must still hold (fail closed).
-            reset = False
-            scheduled_lock = "parent_lock" if self._overrides.lock_by is not None else None
+        reset, scheduled_lock = await self._day_and_lock(policy, now, tampered, mono, rules)
+        if epoch != self._epoch:
+            return
         blocked = self._session_locked or self._suspended or scheduled_lock is not None
         self._lock_revision += 1  # this decision outdates any older tick still waiting on a subscriber
         revision = self._lock_revision  # taken after the day reset and before the first await
         used_before = 0.0 if reset else self._meter.used
         output = self._tick_meter(self._idle_seconds(mono), blocked, rules, elapsed)
         await self._charge_budget(self._meter.used - used_before, reset)
+        if epoch != self._epoch:
+            return  # another child is at the PC now: nothing below belongs to him
         set_by = self._overrides.lock_by if scheduled_lock == "parent_lock" else None
         if policy is not None or set_by is not None:
             fallback = policy.set_by_display if policy is not None else ""
             await self._publish_enforcement(output, rules, scheduled_lock, mono, set_by or fallback, revision)
         await self._report_flags(tampered, self._tray_unavailable(mono))
-        if self._started:
+        if self._started and epoch == self._epoch:
             self._write_due_files(mono, now, rules)
+
+    async def _day_and_lock(
+        self, policy: Policy | None, now: datetime, tampered: bool, mono: float, rules: EffectiveRules
+    ) -> tuple[bool, str | None]:
+        """Apply a new day, then say which lock the policy or the parent forces now."""
+        if policy is None:
+            # Without a policy only a parent's lock is known; it must still hold (fail closed).
+            return False, "parent_lock" if self._overrides.lock_by is not None else None
+        local_now = policy.local(now)
+        held_parent_lock = self._overrides.lock_by is not None
+        reset = self._reset_day(local_now, tampered, mono)
+        if reset and held_parent_lock:
+            # A new day lifts the parent lock; the lock screen only clears on UnlockGranted.
+            epoch = self._epoch
+            await self.bus.publish(UnlockGranted("new_day", source="new_day", child_id=self._child))
+            if epoch != self._epoch:
+                return reset, None  # another child: the caller stops here
+        return reset, self._forced_lock(policy, local_now, rules)
+
+    async def _idle_tick(self, mono: float) -> None:
+        """Nobody to count: no lock, no warnings and no missing-tray alert."""
+        self._gate_closed_since = None
+        await self._report_flags(self.ctx.trusted_time.tampered())
+        if self._started:
+            self._write_due_files(mono, self.ctx.trusted_time.now().astimezone(UTC), self._effective_rules())
 
     def _advance_monotonic(self, mono: float) -> float:
         elapsed = max(0.0, mono - self._last_mono)
         self._last_mono = mono
         if not self._suspended:
             self._mono_since_reset += elapsed
+            self._awake += elapsed
         return elapsed
 
-    def _reset_day(self, local_now: datetime, tampered: bool, mono: float) -> bool:
+    def _day_decision(
+        self, saved: date, local_now: datetime, tampered: bool, mono: float, waited: float
+    ) -> tuple[bool, date]:
+        """(start a new day?, today) for the active child or for a saved one."""
         last_contact = self._last_contact_mono
         online = last_contact is not None and 0 <= mono - last_contact <= _CONTACT_VALID_SEC
         trusted_day = local_now.date()
@@ -311,15 +536,19 @@ class ScreenTimeMeter(Module):
             trusted_day = server_now.astimezone(local_now.tzinfo).date()
         decision = should_reset(
             DayInputs(
-                saved_day=self._day,
+                saved_day=saved,
                 trusted_day=trusted_day,
                 online_confirmed=online,
-                mono_since_reset_sec=self._mono_since_reset,
+                mono_since_reset_sec=waited,
                 standalone=self._standalone,
                 clock_tamper=tampered,
             )
         )
-        if not decision.reset:
+        return decision.reset, trusted_day
+
+    def _reset_day(self, local_now: datetime, tampered: bool, mono: float) -> bool:
+        reset, trusted_day = self._day_decision(self._day, local_now, tampered, mono, self._mono_since_reset)
+        if not reset:
             return False
         self._day = trusted_day
         self._mono_since_reset = 0.0
@@ -385,14 +614,15 @@ class ScreenTimeMeter(Module):
             log.warning("usage_ledger_charge_failed")
         self._charge_usage_buckets(delta)
         crossed = self._policy is not None and category is not None and self._budgets.charge(category, delta)
-        if reset:
-            await self.bus.publish(BudgetsChanged(frozenset()))
-        if crossed and category is not None:
-            await self.bus.publish(BudgetExhausted(category))
-        exhausted = self._budgets.exhausted() if reset or crossed else frozenset()
+        child, epoch = self.active_child, self._epoch
         # A zero-minute budget is already exhausted before any use on the new day.
-        if exhausted:
-            await self.bus.publish(BudgetsChanged(exhausted))
+        exhausted = self._budgets.exhausted() if reset or crossed else frozenset()
+        if reset:
+            await self.bus.publish(BudgetsChanged(frozenset(), child_id=child))
+        if crossed and category is not None and epoch == self._epoch:
+            await self.bus.publish(BudgetExhausted(category, child_id=child))
+        if exhausted and epoch == self._epoch:
+            await self.bus.publish(BudgetsChanged(exhausted, child_id=child))
 
     def set_usage_sink(self, sink: Callable[[Sequence[ClosedBucket]], None] | None) -> None:
         """Choose where closed hourly buckets go (the event recorder). `None` keeps events off."""
@@ -478,7 +708,7 @@ class ScreenTimeMeter(Module):
                 return
             self._pending_warnings.discard(minutes)
             self._sent_warnings.add(minutes)
-            await self.bus.publish(QuotaWarning(minutes))
+            await self.bus.publish(QuotaWarning(minutes, child_id=self._child))
         if not self._can_lock() or revision != self._lock_revision:
             return
         if in_grace and not self._grace_sent:
@@ -493,7 +723,7 @@ class ScreenTimeMeter(Module):
         return self._started and self._gate.is_open and not self._suspended
 
     async def _request_periodic_lock(self, reason: TickLock, mono: float, set_by: str) -> None:
-        request = LockRequested(reason, set_by)
+        request = LockRequested(reason, set_by, child_id=self._child)
         generation = self._gate.generation
         if self._last_lock is not None:
             previous, sent_at, previous_generation = self._last_lock
@@ -549,6 +779,8 @@ class ScreenTimeMeter(Module):
     def _try_save(self) -> bool:
         """Write the state file and say whether it worked; a failure is logged as a code and never raised."""
         self._last_save = self.ctx.clock.monotonic()
+        if not self._present or self._store is None:
+            return False
         try:
             self._store.save(
                 AgentState(
@@ -568,6 +800,7 @@ class ScreenTimeMeter(Module):
         except Exception:
             log.warning("state_save_failed")
             return False
+        self._left_at[self._child] = self._awake
         return True
 
     def _budgets_for_save(self) -> dict[str, int]:
@@ -580,7 +813,7 @@ class ScreenTimeMeter(Module):
 
     def budget_usage(self) -> dict[str, int]:
         """Return the number of seconds counted today for each budget."""
-        return self._budgets.snapshot()
+        return self._budgets.snapshot() if self._counting() else {}
 
     def today_rows(self) -> list[UsageRow]:
         """Return today's per-program rows for the tray's "what I used today" tab (display only).
@@ -589,6 +822,8 @@ class ScreenTimeMeter(Module):
         exactly the budget counter the child already sees; the rest adds up to the meter total. When the
         state file was unreadable the total is unknown (`used` is a marker), so no residual row is added.
         """
+        if not self._counting():
+            return []  # the tray may already belong to the next child
         limited: dict[str, int] = {}
         if self._policy is not None:
             limited = {
@@ -600,12 +835,16 @@ class ScreenTimeMeter(Module):
         total = None if self._loaded_corrupt or used >= _MAX_DAILY_SECONDS else used
         return self._usage.rows(limited, total)
 
-    def clear_usage(self) -> None:
+    def clear_usage(self, child_id: str | None = None) -> None:
         """Forget the per-program ledger (purge) but keep `used_today_sec` and the budgets.
 
-        Clearing history must not grant free time. The cleared ledger is saved at once, and if that save
-        fails this raises, so the signed purge command is not acknowledged while the old ledger is on disk.
+        `child_id` None means the active child. Clearing history must not grant free time. The
+        cleared ledger is saved at once, and if that save fails this raises, so the signed purge
+        command is not acknowledged while the old ledger is on disk.
         """
+        if child_id is not None and child_id != self.active_child:
+            self._clear_saved_usage(child_id)
+            return
         self._buckets.discard()  # a parent who deletes the data must not see open buckets reappear (T-103)
         if not self._restored:
             # Default counters would overwrite the real ones on disk and hand out free time.
@@ -614,11 +853,38 @@ class ScreenTimeMeter(Module):
         if not self._try_save():
             raise OSError("ledger_save_failed")
 
+    def _clear_saved_usage(self, child_id: str) -> None:
+        if self._store_for is None:
+            raise OSError("ledger_not_restored")
+        store = self._store_for(child_id)
+        loaded = store.load()
+        if loaded.corrupt:
+            raise OSError("ledger_not_restored")
+        if loaded.state is not None:
+            store.save(replace(loaded.state, usage_by_subject={}))
+
     def snapshot(self) -> dict[str, object]:
         """Return only the operational fields accepted by the status writer."""
         return self._snapshot(self._effective_rules())
 
+    def _blank_snapshot(self) -> dict[str, object]:
+        """What is shown while nobody is counted: never the previous child's numbers."""
+        return {
+            "phase": Phase.IDLE.value,
+            "used_sec": 0,
+            "remaining_sec": _NO_QUOTA,
+            "quota_sec": _NO_QUOTA,
+            "flags": sorted(self._flags - {"tray_unavailable"}),
+            "policy_version": 0,
+            "last_policy_error": None,
+            "offline_mode": None,
+            "gate_open": self._gate.is_open,
+            "budgets_left": {},
+        }
+
     def _snapshot(self, rules: EffectiveRules) -> dict[str, object]:
+        if not self._counting():
+            return self._blank_snapshot()
         policy = self._policy
         budgets_left: dict[str, int] = {}
         if policy is not None:
@@ -643,6 +909,9 @@ class ScreenTimeMeter(Module):
         }
 
     async def _on_policy(self, event: PolicyActivated) -> None:
+        if not self._is_for_this_child(event.policy.child_id):
+            return  # a late announcement of the child who just left
+        epoch = self._epoch
         self._flush_usage_buckets()  # seconds already counted keep the old policy id (and zone)
         policy = event.policy
         local_now = policy.local(self.ctx.trusted_time.now())
@@ -671,11 +940,14 @@ class ScreenTimeMeter(Module):
         if corrected:
             self._save()  # a module restart must not read the old, future day back
         exhausted = self._budgets.exhausted()
+        child = self.active_child
         await self._set_policy_error(None)
-        if exhausted != old_exhausted:
-            await self.bus.publish(BudgetsChanged(exhausted))
+        if exhausted != old_exhausted and epoch == self._epoch:
+            await self.bus.publish(BudgetsChanged(exhausted, child_id=child))
 
     async def _on_policy_rejected(self, event: PolicyRejected) -> None:
+        if not self._is_for_this_child(event.child_id):
+            return
         await self._set_policy_error(event.code)
 
     async def _set_policy_error(self, code: str | None) -> None:
@@ -718,7 +990,8 @@ class ScreenTimeMeter(Module):
         self._subject = event.exe_name
 
     async def _on_command(self, event: CommandReceived) -> None:
-        if self._policy is None:
+        # The child may have changed between the command's check and this handler.
+        if self._policy is None or not self._is_for_this_child(event.child_id):
             return
         if event.kind == "lock":
             await self._parent_lock_now(self._policy.set_by_display)
@@ -733,10 +1006,27 @@ class ScreenTimeMeter(Module):
         if self._can_lock():  # with the tray hidden it is sent by the first tick after it opens
             await self._request_periodic_lock("parent_lock", self.ctx.clock.monotonic(), set_by)
 
-    async def _grant_time(self, event: CommandReceived) -> None:
+    async def apply_request_minutes(self, cmd_id: str, minutes: int) -> int:
+        """Return the minutes the ledger accepted so the tray shows the actual grant.
+
+        At the daily cap nothing changes at all: a refused grant must not lift a parent lock.
+
+        Owner: SV-Client · Task: T-100
+        """
+        if not self._started or self._policy is None or not self._gate.is_open:
+            return 0
+        if self._extra_minutes >= MAX_EXTRA_MINUTES:
+            return 0
+        return await self._grant_time(CommandReceived(cmd_id, "add_minutes", {"minutes": minutes}))
+
+    async def _grant_time(self, event: CommandReceived) -> int:
+        """Share the grant rules between urgent commands and request approvals.
+
+        Owner: SV-Client · Task: T-100
+        """
         minutes = event.params.get("minutes", 15 if event.kind == "unlock" else None)
         if type(minutes) is not int or not 1 <= minutes <= 240:
-            return
+            return 0
         self._outdate_lock_decisions()
         granted = min(minutes, MAX_EXTRA_MINUTES - self._extra_minutes)
         if granted:
@@ -744,7 +1034,7 @@ class ScreenTimeMeter(Module):
             self._meter.add_minutes(granted)
         self._grace_sent = False
         lifted = self._overrides.clear_lock()  # extra time or an unlock means the parent relented
-        changed = lifted
+        changed = lifted or granted > 0  # saved now: a power cut must not take granted time back
         if event.kind == "unlock" and self._slot_closed_now():
             # Only a closed slot needs the override; one granted in an open slot would
             # wrongly skip the next closing.
@@ -755,7 +1045,8 @@ class ScreenTimeMeter(Module):
         # More time that lifts a parent lock must also clear the lock screen, so the lock
         # coordinator (T-079) is told the same way as for an unlock.
         if event.kind == "unlock" or lifted:
-            await self.bus.publish(UnlockGranted(event.cmd_id))
+            await self.bus.publish(UnlockGranted(event.cmd_id, child_id=self._child))
+        return granted
 
     def _slot_closed_now(self) -> bool:
         policy = self._policy

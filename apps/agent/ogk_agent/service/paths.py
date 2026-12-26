@@ -17,6 +17,8 @@ import tempfile
 from collections.abc import Mapping
 from pathlib import Path, PureWindowsPath
 
+PROVISION_PENDING_FILENAME = "provision.pending"
+
 
 def resolve_service_data_dir(*, platform: str = sys.platform, environ: Mapping[str, str] = os.environ) -> Path:
     """Return the agent's data folder path WITHOUT creating it on disk.

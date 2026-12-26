@@ -23,7 +23,7 @@ import sys
 import threading
 import time
 import tomllib
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path
@@ -34,6 +34,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from ogk_core.domain.clock import Clock, TrustedTime
 from ogk_core.domain.offline import OfflinePolicyStrategy, get_strategy
 
+from ogk_agent.ipc.tray_changes import LogPicker
 from ogk_agent.modules.base import AgentContext, Module
 from ogk_agent.modules.dns_config import (
     BACKUP_FILENAME,
@@ -47,21 +48,35 @@ from ogk_agent.modules.dns_guard.dot_policy import DotPolicyUpstream, FailClosed
 from ogk_agent.modules.dns_guard.dot_upstream import DotUpstream
 from ogk_agent.modules.dns_guard.module import DnsGuard
 from ogk_agent.modules.dns_guard.pipeline import UdpUpstream
-from ogk_agent.modules.event_recorder import make_dns_block_publisher
 from ogk_agent.modules.policy_engine import PolicyEngine
 from ogk_agent.modules.policy_verifier import PolicyVerifier
+from ogk_agent.modules.profile_resolver import ProfileResolver
+from ogk_agent.modules.profile_scope import ProfileScope
 from ogk_agent.modules.rule_changes import RuleChangeRecorder
 from ogk_agent.modules.screen_time import ScreenTimeMeter
-from ogk_agent.platform.ports import SecretStore, SystemDnsConfigurator
+from ogk_agent.platform.ports import DohBlocker, SecretStore, SystemDnsConfigurator
 from ogk_agent.platform.session_signals import SessionInfo
 from ogk_agent.platform.system_clock import SystemClock
-from ogk_agent.service.bus_messages import PolicyActivated, SessionChanged, TrayConnected, TrayLost
+from ogk_agent.service.bus_messages import (
+    ActiveProfileChanged,
+    PolicyActivated,
+    SessionChanged,
+    TrayConnected,
+    TrayLost,
+)
 from ogk_agent.service.config import AgentConfig, ConfigError, is_dot_like_key, parse_config_lenient
-from ogk_agent.service.connected_wiring import build_connected_modules
+from ogk_agent.service.connected_wiring import MultiChildWiring, build_connected_modules
 from ogk_agent.service.event_bus import EventBus
 from ogk_agent.service.gate import EnforcementGate
 from ogk_agent.service.logging_setup import configure_logging
-from ogk_agent.service.paths import service_data_dir
+from ogk_agent.service.paths import PROVISION_PENDING_FILENAME, service_data_dir
+from ogk_agent.service.profile_wiring import (
+    ChildDirectory,
+    anonymous_files,
+    block_publisher,
+    last_profile_teardown,
+    session_child,
+)
 from ogk_agent.service.resources import dev_tray_available, find_doh_endpoints, find_nt6_allowlist, server_url_host
 from ogk_agent.service.status import StatusWriter
 from ogk_agent.service.supervisor import Supervisor, SupervisorConfig
@@ -242,21 +257,27 @@ def build_production_agent(
     dns_configurator: SystemDnsConfigurator | None = None,
     pipe_server: PipeServerFactory = windows_pipe_server,
     secret_store: SecretStore | None = None,
+    doh_blocker: DohBlocker | None = None,
 ) -> Agent:
-    """Build the production modules around one bus and enforcement gate."""
+    """Start local request intake before the production tray and command modules."""
     platform = sys.platform if platform is None else platform
     stand_in = dev_tray and dev_tray_available()
     bus, ctx, gate, sessions = _production_context(platform, stand_in)
     startup, exempt_domains = _load_startup(ctx.data_dir), tuple(sorted(find_nt6_allowlist(ctx.data_dir)))
     config, keys = startup.config, _pinned_keys(ctx.data_dir)
-    verifier = PolicyVerifier(keys, config.child_id) if config.child_id and keys else None
-    modules, meter, engine = _build_policy_modules(
-        bus, ctx, gate, sessions, exempt_domains, platform, startup, verifier
+    directory = ChildDirectory(ctx.data_dir, config.child_id, sessions, keys)
+    modules, meter, engine, identity_current, resolver = _build_policy_modules(
+        bus, ctx, gate, sessions, exempt_domains, platform, startup, keys, directory
     )
-    guard = None
+    guard = dns_config = None
     if platform == "win32":
-        guard, dns_config = _build_dns_modules(bus, ctx, gate, exempt_domains, dns_configurator, startup)
+        guard, dns_config = _build_dns_modules(bus, ctx, gate, exempt_domains, dns_configurator, startup, directory)
         modules.extend((guard, dns_config))
+    removal = None
+    if resolver is not None:
+        blocker = doh_blocker if doh_blocker is not None else _doh_blocker(platform, ctx.data_dir)
+        teardown = last_profile_teardown(dns_config, blocker)
+        removal = _child_wiring(directory, engine, meter, resolver, identity_current, teardown)
     early, connected = build_connected_modules(
         bus,
         ctx,
@@ -269,16 +290,46 @@ def build_production_agent(
         secrets=secret_store,
         dns_guard=guard,
         sessions=sessions,
+        multi=removal if directory.shared() else None,
+        removal=removal,
     )
     if stand_in:
         early.insert(0, _make_dev_tray(bus, ctx, sessions, platform))
     elif platform == "win32":
-        modules.extend(_windows_tray(bus, ctx, gate, sessions, meter, config, pipe_server))
+        at_console = _child_at_console(meter, identity_current) if directory.paired else None
+        modules.extend(_windows_tray(bus, ctx, gate, sessions, meter, config, pipe_server, directory, at_console))
     return Agent(bus, ctx, [*early, *modules, *connected])
+
+
+def _child_wiring(
+    directory: ChildDirectory,
+    engine: PolicyEngine,
+    meter: ScreenTimeMeter,
+    resolver: ProfileResolver,
+    identity_current: Callable[[], bool],
+    teardown: Callable[[], Awaitable[None]],
+) -> MultiChildWiring:
+    """What the connected modules need to serve, and to remove, the children of a paired PC."""
+    return MultiChildWiring(
+        engine=engine,
+        meter=meter,
+        profiles=directory.profiles,
+        tombstone=directory.tombstone,
+        refresh_profile=resolver.refresh,
+        on_last_profile_removed=teardown,
+        bound_children=directory.strict_bound,
+        accepts=directory.accepts,
+        mark_erased=directory.mark_erased,
+        identity_current=identity_current,
+        session_child=session_child(directory, resolver),
+        legacy_child=directory.config_child,
+    )
 
 
 def _production_context(platform: str, stand_in: bool) -> tuple[EventBus, AgentContext, EnforcementGate, SessionInfo]:
     data_dir = service_data_dir(platform=platform)
+    if (data_dir / PROVISION_PENDING_FILENAME).exists():
+        raise RuntimeError("provision_incomplete")
     configure_logging(data_dir)
     sessions = _production_session_info(platform)
     if stand_in:
@@ -297,7 +348,12 @@ def _windows_tray(
     meter: ScreenTimeMeter,
     config: AgentConfig,
     pipe_server: PipeServerFactory,
+    directory: ChildDirectory,
+    child_at_console: Callable[[], str | None] | None,
 ) -> list[Module]:
+    log_source: RuleChangeStore | LogPicker = RuleChangeStore(ctx.data_dir / RULE_CHANGES_FILENAME)
+    if child_at_console is not None:
+        log_source = _child_log(directory, child_at_console)
     return build_tray_modules(
         bus,
         ctx,
@@ -305,9 +361,36 @@ def _windows_tray(
         sessions=sessions,
         status=meter.snapshot,
         today=meter.today_rows,
+        changes=(log_source, _policy_active(meter)),
         lock_mode=config.lock_mode,
         server=pipe_server(),
+        child_at_console=child_at_console,
     )
+
+
+def _child_at_console(meter: ScreenTimeMeter, identity_current: Callable[[], bool]) -> Callable[[], str | None]:
+    """The child a tray report belongs to: none for a parent or while unresolved."""
+    return lambda: meter.active_child if identity_current() else None
+
+
+def _child_log(directory: ChildDirectory, child_at_console: Callable[[], str | None]) -> LogPicker:
+    """The rule-change log of the child at the PC; none for a parent or while unresolved (T-084)."""
+
+    def pick() -> tuple[str, RuleChangeStore] | None:
+        child = child_at_console()
+        return None if child is None else (child, directory.rule_store(child))
+
+    return pick
+
+
+def _policy_active(meter: ScreenTimeMeter) -> Callable[[], bool]:
+    """Say whether a policy is active. A missing rule-change log is only "empty" while none is (T-098)."""
+
+    def active() -> bool:
+        version = meter.snapshot()["policy_version"]
+        return type(version) is int and version > 0
+
+    return active
 
 
 def _demo_sessions(sessions: SessionInfo) -> SessionInfo:
@@ -327,39 +410,110 @@ def _build_policy_modules(
     exempt_domains: Sequence[str],
     platform: str,
     startup: _Startup,
-    verifier: PolicyVerifier | None,
-) -> tuple[list[Module], ScreenTimeMeter, PolicyEngine]:
-    data_dir = ctx.data_dir
-    config, strategy = startup.config, startup.strategy
-    engine = PolicyEngine(
-        bus,
-        ctx,
-        verifier=verifier,
-        child_id=config.child_id,
-        cache=PolicyCache(data_dir / "policy.json"),
-        strategy=strategy,
-        standalone=config.standalone,
-        exempt_domains=exempt_domains,  # Exact server exemptions apply in DNS, not to whole policy rule suffixes.
-        fallback_block_suffixes=(),  # TODO(T-034): Load the fallback category catalog.
-    )
-    meter = ScreenTimeMeter(
-        bus,
-        ctx,
-        gate=gate,
-        store=StateStore(data_dir / "state.json"),
-        effective_rules=engine.effective_rules,
-        standalone=config.standalone,
-        session_info=sessions,
-        status_writer=StatusWriter(data_dir / "status.json"),
-    )
+    keys: dict[str, Ed25519PublicKey],
+    directory: ChildDirectory,
+) -> tuple[list[Module], ScreenTimeMeter, PolicyEngine, Callable[[], bool], ProfileResolver | None]:
+    """Build the modules that hold one child's rules and counters.
+
+    Order rule on a switch (T-084): bus handlers run in subscription order, so everything
+    that applies rules (meter, app guard, rule log, then DNS, recording and tray, built
+    later) drops the old child before the engine announces the new child's policy. The
+    engine therefore subscribes to the switch after them, and the resolver starts last.
+    """
+    engine = _policy_engine(bus, ctx, startup, exempt_domains, keys, directory)
+    resolver = ProfileResolver(bus, ctx, sessions=directory, profiles=directory) if directory.paired else None
+    identity_current = directory.identity_check(resolver) if resolver is not None else _no_profiles
+    gate.set_identity_check(identity_current)
+    meter = _meter(bus, ctx, gate, sessions, startup.config, engine, directory, identity_current)
+    engine.set_child_filter(directory.accepts)
+    meter.set_child_filter(directory.accepts)
     # Start the meter before the engine so it receives the cached policy.
     modules: list[Module] = [meter]
     app_guard = _app_guard_module(bus, ctx, gate, sessions, platform)
     if app_guard is not None:
         modules.append(app_guard)
-    recorder = RuleChangeRecorder(bus, ctx, store=RuleChangeStore(data_dir / RULE_CHANGES_FILENAME))
-    modules.extend((recorder, engine))
-    return modules, meter, engine
+    modules.extend((_rule_recorder(bus, ctx, directory), engine))
+    if resolver is not None:
+        modules.append(resolver)
+    return modules, meter, engine, identity_current, resolver
+
+
+def _no_profiles() -> bool:
+    """A PC that was never paired has one anonymous profile, always current."""
+    return True
+
+
+def _policy_engine(
+    bus: EventBus,
+    ctx: AgentContext,
+    startup: _Startup,
+    exempt_domains: Sequence[str],
+    keys: dict[str, Ed25519PublicKey],
+    directory: ChildDirectory,
+) -> PolicyEngine:
+    def verifier_for(child_id: str) -> PolicyVerifier | None:
+        return PolicyVerifier(keys, child_id) if keys else None
+
+    def slot_for(child_id: str) -> tuple[PolicyVerifier | None, PolicyCache]:
+        return verifier_for(child_id), directory.storage(child_id).policy
+
+    config = startup.config
+    child = directory.initial_child()
+    if child is not None:
+        cache: PolicyCache | None = directory.storage(child).policy
+    else:
+        cache = None if directory.paired else anonymous_files(ctx.data_dir)[0]
+    probe = config.child_id
+    return PolicyEngine(
+        bus,
+        ctx,
+        verifier=verifier_for(probe) if probe and child is not None else None,
+        child_id=child,
+        cache=cache,
+        slot_for=slot_for,
+        children=directory.bound(),
+        strategy=startup.strategy,
+        standalone=config.standalone,
+        exempt_domains=exempt_domains,  # Exact server exemptions apply in DNS, not to whole policy rule suffixes.
+        fallback_block_suffixes=(),  # TODO(T-034): Load the fallback category catalog.
+    )
+
+
+def _meter(
+    bus: EventBus,
+    ctx: AgentContext,
+    gate: EnforcementGate,
+    sessions: SessionInfo,
+    config: AgentConfig,
+    engine: PolicyEngine,
+    directory: ChildDirectory,
+    identity_current: Callable[[], bool],
+) -> ScreenTimeMeter:
+    child = directory.initial_child()
+    if child is not None:
+        store: StateStore | None = directory.state_store(child)
+    else:
+        store = None if directory.paired else anonymous_files(ctx.data_dir)[1]
+    return ScreenTimeMeter(
+        bus,
+        ctx,
+        gate=gate,
+        store=store,
+        store_for=directory.state_store,
+        child_id=child,
+        policy_of=engine.policy_of,
+        identity_current=identity_current,
+        effective_rules=engine.effective_rules,
+        standalone=config.standalone,
+        session_info=sessions,
+        status_writer=StatusWriter(ctx.data_dir / "status.json"),
+    )
+
+
+def _rule_recorder(bus: EventBus, ctx: AgentContext, directory: ChildDirectory) -> RuleChangeRecorder:
+    if not directory.paired:
+        return RuleChangeRecorder(bus, ctx, store=anonymous_files(ctx.data_dir)[2])
+    return RuleChangeRecorder(bus, ctx, store_for=directory.rule_store)
 
 
 def _build_dns_modules(
@@ -369,6 +523,7 @@ def _build_dns_modules(
     exempt_domains: Sequence[str],
     configurator: SystemDnsConfigurator | None,
     startup: _Startup,
+    directory: ChildDirectory | None = None,
 ) -> tuple[DnsGuard, DnsConfigModule]:
     if configurator is None:
         from ogk_agent.platform.windows.dns_config import WindowsDnsConfigurator
@@ -395,7 +550,8 @@ def _build_dns_modules(
         allowlist=exempt_domains,
         exact_hosts=exact_hosts,
         doh_hosts=doh_hosts,
-        on_block=make_dns_block_publisher(bus),
+        on_block=block_publisher(bus, lambda: guard.attribution),
+        flush_resolver=configurator.flush,
     )
     _bind_dns_gate(bus, gate, guard)
     set_upstreams = _upstream_setter(upstream, guard.flush_cache, servers)
@@ -406,6 +562,7 @@ def _build_dns_modules(
         backup=backup,
         guard_health=guard.health,
         upstream_setter=set_upstreams,
+        nobody_bound=None if directory is None else directory.nobody_bound,
     )
     return guard, dns_config
 
@@ -482,16 +639,21 @@ def _upstream_setter(
 def _bind_dns_gate(bus: EventBus, gate: EnforcementGate, guard: DnsGuard) -> None:
     """Follow the same tray and session signals as the shared gate."""
     policy_active = False
+    scope = ProfileScope()
     guard.set_enforcing(False)
 
     async def sync(event: object) -> None:
         nonlocal policy_active
-        if isinstance(event, PolicyActivated):
+        if isinstance(event, ActiveProfileChanged):
+            if scope.switch(event):
+                policy_active = False  # wait for the new child's rules
+        elif isinstance(event, PolicyActivated) and scope.accepts(event.policy.child_id):
+            scope.learn(event.policy.child_id)
             policy_active = True
         guard.set_enforcing(gate.is_open and policy_active)
 
     # The gate and guard register first, so the state and saved trie are ready here.
-    for event_type in (TrayConnected, TrayLost, SessionChanged, PolicyActivated):
+    for event_type in (TrayConnected, TrayLost, SessionChanged, PolicyActivated, ActiveProfileChanged):
         bus.subscribe(event_type, sync)
 
 
@@ -732,6 +894,15 @@ def _pinned_keys(data_dir: Path) -> dict[str, Ed25519PublicKey]:
     except (PinnedKeysError, RecursionError):
         log.warning("pinned_keys_load_failed", code="pinned_keys_unavailable")
         return {}
+
+
+def _doh_blocker(platform: str, data_dir: Path) -> DohBlocker | None:
+    """The firewall and browser-policy blocker the last removal has to undo (Windows only)."""
+    if platform != "win32":
+        return None
+    from ogk_agent.platform.windows.firewall import WindowsDohBlocker
+
+    return WindowsDohBlocker(data_dir=data_dir)
 
 
 def _production_session_info(platform: str) -> SessionInfo:
