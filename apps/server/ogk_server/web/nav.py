@@ -17,7 +17,9 @@ from ogk_server.web.i18n import safe_next_url
 
 Section = Literal["today", "week", "schedule", "rules"]
 HOME = "/"
-_PAGE = re.compile(r"/children/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/(today|week|schedule|rules)(\?.*)?")
+_PAGE = re.compile(
+    r"(/children/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/(today|week|schedule|rules)|/security)(\?.*)?"
+)
 
 
 @dataclass(frozen=True)
@@ -27,6 +29,7 @@ class NavUrls:
     schedule: str
     rules: str
     home: str = HOME
+    security: str = ""
     children: dict[str, str] = field(default_factory=dict)  # child id → the same section for that child
 
 
@@ -50,6 +53,7 @@ def urls_for(child_id: str, section: Section, all_children: Iterable[str]) -> Na
         week=page_url(child_id, "week"),
         schedule=page_url(child_id, "schedule"),
         rules=page_url(child_id, "rules"),
+        security="/security",
         children={other: page_url(other, section) for other in all_children},
     )
 

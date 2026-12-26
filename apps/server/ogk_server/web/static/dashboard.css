@@ -527,3 +527,74 @@ input:focus {
   color: #065f46;
   border: 1px solid #a7f3d0;
 }
+
+/* T-099: Two-step verification (/security) QR box and recovery codes grid. */
+.qr-box {
+  display: flex;
+  justify-content: center;
+  margin: 14px auto;
+  padding: 14px;
+  background: #ffffff;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  width: fit-content;
+}
+.qr-svg {
+  display: block;
+  width: 200px;
+  height: 200px;
+  shape-rendering: crispEdges;
+}
+.manual-key-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 0 12px;
+}
+.manual-key-code {
+  flex: 1 1 auto;
+  padding: 8px 10px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.9rem;
+  word-break: break-all;
+}
+.recovery-grid {
+  list-style: none;
+  margin: 12px 0 16px;
+  padding: 12px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.95rem;
+}
+.recovery-grid li {
+  padding: 4px 6px;
+  background: var(--surface);
+  border-radius: 6px;
+  text-align: center;
+  user-select: all;
+}
+@media (min-width: 520px) {
+  .recovery-grid {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}
+.security-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+.security-subform {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-soft);
+}

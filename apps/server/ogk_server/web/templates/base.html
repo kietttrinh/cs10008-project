@@ -23,6 +23,9 @@
       <a class="nav-link" href="{{ urls.today }}" {% if active_nav == 'today' %}aria-current="page"{% endif %}>{{ t('dash.nav.today') }}</a>
       <a class="nav-link" href="{{ urls.schedule }}" {% if active_nav == 'schedule' %}aria-current="page"{% endif %}>{{ t('dash.nav.schedule') }}</a>
       <a class="nav-link" href="{{ urls.rules }}" {% if active_nav == 'rules' %}aria-current="page"{% endif %}>{{ t('dash.nav.rules') }}</a>
+      {% if urls and urls.security %}
+      <a class="nav-link" href="{{ urls.security }}" {% if active_nav == 'security' %}aria-current="page"{% endif %}>{{ t('dash.nav.security') }}</a>
+      {% endif %}
     </nav>
     {% endif %}
     {% if csrf_token %}
