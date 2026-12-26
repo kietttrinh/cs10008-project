@@ -380,3 +380,25 @@ def test_clear_child_raises_busy_while_reader_keeps_wal(queue: Outbox, path: Pat
 def test_clear_child_rejects_invalid_child_id(queue: Outbox) -> None:
     with pytest.raises(ValueError, match="invalid_child_id"):
         queue.clear_child("not-a-uuid")
+
+
+def test_clear_child_deletes_invalid_json_rows_alongside_target_child(queue: Outbox, path: Path) -> None:
+    """Rows with invalid JSON cannot be uploaded and may belong to the erased child, so clear_child removes them."""
+    an_id = UUID("aaaaaaaa-1111-4111-8111-111111111111")
+    minh_id = UUID("bbbbbbbb-2222-4222-8222-222222222222")
+    an_row = event(1, child_id=an_id, subject="an.exe")
+    minh_row = event(2, child_id=minh_id, subject="minh.exe")
+    queue.add_many([an_row, minh_row])
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executemany(
+            "INSERT INTO outbox(eid, body, created_mono) VALUES (?, ?, 0)",
+            [
+                (str(UUID(int=3)), "not valid json"),
+                (str(UUID(int=4)), '{"child_id": "truncated'),
+            ],
+        )
+
+    deleted = queue.clear_child(an_id)
+    assert deleted == 3
+    assert queue.count() == 1
+    assert queue.batch() == [minh_row]

@@ -125,6 +125,10 @@ def test_add_validates_inputs(tmp_path: Path) -> None:
         json.dumps({"child_ids": [AN_ID], "scope": "profile", "started_at": "2026-12-20T10:00:00+07:00"}).encode(),
         json.dumps({"child_ids": [AN_ID], "scope": "profile", "started_at": 12345}).encode(),
         json.dumps({"child_ids": [AN_ID], "scope": "profile", "started_at": T0.isoformat(), "extra": 1}).encode(),
+        (
+            f'{{"child_ids": ["{AN_ID}"], "child_ids": ["{MINH_ID}"],'
+            f' "scope": "profile", "started_at": "{T0.isoformat()}"}}'
+        ).encode(),
         b" " * (MAX_DEPROVISION_BYTES + 1),
     ],
 )
@@ -132,7 +136,44 @@ def test_damaged_tombstone_raises_corrupt(tmp_path: Path, raw: bytes) -> None:
     path = tmp_path / "deprovision.json"
     path.write_bytes(raw)
     store = DeprovisionStore(path)
-    with pytest.raises(DeprovisionStoreCorrupt, match="deprovision_corrupt"):
+    with pytest.raises(DeprovisionStoreCorrupt, match="deprovision_corrupt") as exc_info:
         store.load()
-    with pytest.raises(DeprovisionStoreCorrupt, match="deprovision_corrupt"):
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__context__ is None or exc_info.value.__suppress_context__ is True
+    with pytest.raises(DeprovisionStoreCorrupt, match="deprovision_corrupt") as list_exc:
         store.list()
+    assert list_exc.value.__cause__ is None
+    assert list_exc.value.__context__ is None or list_exc.value.__suppress_context__ is True
+
+
+def test_unreadable_tombstone_raises_corrupt_from_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "deprovision.json"
+    path.write_text("{}", encoding="utf-8")
+
+    def denied(*_args: object, **_kwargs: object) -> bytes:
+        raise PermissionError(13, "Access is denied")
+
+    monkeypatch.setattr("ogk_agent.store.deprovision.read_bytes_with_retry", denied)
+    store = DeprovisionStore(path)
+    with pytest.raises(DeprovisionStoreCorrupt, match="deprovision_corrupt") as exc_info:
+        store.load()
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__suppress_context__ is True
+
+
+def test_write_removes_abandoned_temp_siblings_of_same_store(tmp_path: Path) -> None:
+    """Writing deprovision.json cleans abandoned `<name>.<hex>.tmp` siblings without touching other stores."""
+    path = tmp_path / "deprovision.json"
+    stale = tmp_path / f"deprovision.json.{'a' * 32}.tmp"
+    other_store_tmp = tmp_path / f"profiles.json.{'b' * 32}.tmp"
+    unrelated_tmp = tmp_path / "deprovision.json.notes.tmp"
+    stale.write_text("stale", encoding="utf-8")
+    other_store_tmp.write_text("other", encoding="utf-8")
+    unrelated_tmp.write_text("notes", encoding="utf-8")
+
+    store = DeprovisionStore(path)
+    store.add(AN_ID, scope="profile", started_at=T0)
+
+    assert not stale.exists()
+    assert other_store_tmp.exists()
+    assert unrelated_tmp.exists()

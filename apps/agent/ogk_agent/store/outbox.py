@@ -236,18 +236,26 @@ class Outbox:
         self._purge_free_pages_and_quarantine()
 
     def clear_child(self, child_id: UUID | str) -> int:
-        """Delete only one child's rows and scrub freed pages, WAL, and recovery copies.
+        """Delete one child's rows (plus any unparseable rows) and scrub freed pages, WAL, and recovery copies.
 
         Queries `body` directly instead of duplicating `child_id` in a separate column:
         `clear_child` runs only on purge/deprovision and is immediately followed by `VACUUM`,
         which rewrites the whole file anyway, while avoiding schema drift with `body`.
+        Rows whose `body` is not valid JSON are deleted as well because they can never be
+        uploaded and may belong to the child being erased. Quarantine archives (`*.corrupt-*`)
+        are also removed because a damaged database copy cannot be split per child, and
+        erasing the child's data wins over keeping a damaged copy.
 
         Owner: SV-Client · Task: T-084
         """
         cid = validate_child_id(child_id)
         with self._db:
             cursor = self._db.execute(
-                "DELETE FROM outbox WHERE json_valid(body) AND lower(json_extract(body, '$.child_id')) = ?",
+                """DELETE FROM outbox
+                WHERE CASE
+                    WHEN NOT json_valid(body) THEN 1
+                    ELSE lower(json_extract(body, '$.child_id')) = ?
+                END""",
                 (cid,),
             )
             deleted = cursor.rowcount

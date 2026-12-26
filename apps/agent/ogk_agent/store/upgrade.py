@@ -11,14 +11,29 @@ Owner: SV-Client · Task: T-084
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID
 
-from ogk_agent.store.atomic import replace_with_retry
+from ogk_agent.store.atomic import read_bytes_with_retry, replace_with_retry
 from ogk_agent.store.child_paths import child_paths
-from ogk_agent.store.policy_cache import PolicyCache
+from ogk_agent.store.policy_cache import _MAX_FLOOR_BYTES, _MAX_FLOOR_VERSION, PolicyCache
 from ogk_agent.store.rule_changes import RULE_CHANGES_FILENAME
+
+
+class FloorCorruptError(Exception):
+    """A rollback floor file exists on disk but is oversized, malformed, or out of range.
+
+    The migration stops before writing or deleting any file so the rollback floor is never
+    silently lowered to 0. If the legacy `policy.floor` is permanently damaged (for example
+    due to disk corruption), the caller stays fail-safe while offline and recovers on the
+    next online sync or parent re-enrollment by verifying a fresh server-signed policy,
+    saving its version to the per-child floor, and only then removing the damaged legacy
+    floor file.
+
+    Owner: SV-Client · Task: T-084
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,17 +47,58 @@ class UpgradeResult:
     floor_version: int
 
 
+def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """Reject JSON objects with repeated keys instead of silently keeping the last value."""
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate_key")
+        result[key] = value
+    return result
+
+
+def _read_floor_strict(path: Path) -> int | None:
+    """Read a rollback floor file strictly.
+
+    Returns `None` only when the file does not exist (`FileNotFoundError`). Transient
+    Windows "access denied" errors are retried via `read_bytes_with_retry`; persistent
+    `OSError`s propagate to the caller, and any malformed or oversized file raises
+    `FloorCorruptError` so migration never silently treats an unreadable floor as 0.
+    """
+    try:
+        raw = read_bytes_with_retry(path, limit=_MAX_FLOOR_BYTES)
+    except FileNotFoundError:
+        return None
+    if len(raw) > _MAX_FLOOR_BYTES:
+        raise FloorCorruptError("floor_corrupt")
+    try:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicate_keys)
+    except (ValueError, RecursionError):
+        raise FloorCorruptError("floor_corrupt") from None
+    if not isinstance(data, dict) or set(data) != {"version"} or type(data["version"]) is not int:
+        raise FloorCorruptError("floor_corrupt")
+    version = data["version"]
+    if not 0 <= version <= _MAX_FLOOR_VERSION:
+        raise FloorCorruptError("floor_corrupt")
+    return version
+
+
 def _migrate_floor(data_dir: Path, policy_dst: Path) -> tuple[bool, int]:
-    """Merge the legacy floor into the per-child floor without ever lowering it."""
+    """Merge the legacy floor into the per-child floor without ever lowering it.
+
+    Both floor files are read strictly before anything is written or deleted, so a
+    transient I/O error or damaged file stops the migration safely and lets the next
+    start try again.
+    """
     legacy_floor = data_dir / "policy.floor"
     target_cache = PolicyCache(policy_dst)
-    existing_version = target_cache.load_floor()
-    if not legacy_floor.exists():
-        return False, existing_version
+    existing_version = _read_floor_strict(target_cache.floor_path)
+    legacy_version = _read_floor_strict(legacy_floor)
+    if legacy_version is None:
+        return False, existing_version or 0
 
-    legacy_version = PolicyCache(data_dir / "policy.json").load_floor()
-    merged_version = max(existing_version, legacy_version)
-    if not target_cache.floor_path.exists() or merged_version > existing_version:
+    merged_version = max(existing_version or 0, legacy_version)
+    if existing_version is None or merged_version > existing_version:
         target_cache.save_floor(merged_version)
     legacy_floor.unlink(missing_ok=True)
     return True, merged_version

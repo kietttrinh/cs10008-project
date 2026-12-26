@@ -17,7 +17,7 @@ from ogk_agent.store.outbox import Outbox
 from ogk_agent.store.policy_cache import PolicyCache
 from ogk_agent.store.rule_changes import RULE_CHANGES_FILENAME, RuleChangeStore
 from ogk_agent.store.state_store import AgentState, StateStore
-from ogk_agent.store.upgrade import UpgradeResult, upgrade_single_child_storage
+from ogk_agent.store.upgrade import FloorCorruptError, UpgradeResult, upgrade_single_child_storage
 from ogk_core.domain.events import UsageEvent
 from ogk_core.domain.rule_diff import RuleChange, RuleChangeCode, RulesSnapshot
 from ogk_core.protocol.messages import SignedEnvelope
@@ -198,3 +198,163 @@ def test_upgrade_on_empty_directory_is_noop(tmp_path: Path) -> None:
     result = upgrade_single_child_storage(tmp_path, AN_ID)
     assert result == UpgradeResult(migrated=(), floor_version=0)
     assert list(tmp_path.iterdir()) == []
+
+
+def test_upgrade_retries_transient_error_on_legacy_floor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A brief Windows-style PermissionError reading the legacy floor is retried and preserves the real floor."""
+    _seed_legacy_dir(tmp_path, floor=9)
+    legacy_floor = tmp_path / "policy.floor"
+    real_open = Path.open
+    remaining_failures = {"count": 2}
+
+    def flaky_open(self: Path, *args: object, **kwargs: object):  # type: ignore[no-untyped-def]
+        if self == legacy_floor and remaining_failures["count"] > 0:
+            remaining_failures["count"] -= 1
+            raise PermissionError(13, "Access is denied")
+        return real_open(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "open", flaky_open)
+    monkeypatch.setattr("ogk_agent.store.atomic.time.sleep", lambda _s: None)
+
+    result = upgrade_single_child_storage(tmp_path, AN_ID)
+    assert result.floor_version == 9
+    assert PolicyCache(child_paths(tmp_path, AN_ID).policy).load_floor() == 9
+    assert not legacy_floor.exists()
+
+
+def test_upgrade_stops_on_persistent_error_on_legacy_floor_and_retries_later(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A persistent OSError on policy.floor aborts before writing 0 or deleting legacy files."""
+    _seed_legacy_dir(tmp_path, floor=9)
+    legacy_floor = tmp_path / "policy.floor"
+    paths = child_paths(tmp_path, AN_ID)
+    real_open = Path.open
+
+    def denied_open(self: Path, *args: object, **kwargs: object):  # type: ignore[no-untyped-def]
+        if self == legacy_floor:
+            raise PermissionError(13, "Access is denied")
+        return real_open(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "open", denied_open)
+    monkeypatch.setattr("ogk_agent.store.atomic.time.sleep", lambda _s: None)
+
+    with pytest.raises(PermissionError):
+        upgrade_single_child_storage(tmp_path, AN_ID)
+
+    # Nothing was written to the per-child folder and the legacy files are still intact.
+    assert not PolicyCache(paths.policy).floor_path.exists()
+    assert legacy_floor.exists()
+    assert (tmp_path / "policy.json").exists()
+
+    # Once the transient condition clears, the next start finishes migration with floor 9.
+    monkeypatch.undo()
+    result = upgrade_single_child_storage(tmp_path, AN_ID)
+    assert result.floor_version == 9
+    assert PolicyCache(paths.policy).load_floor() == 9
+    assert not legacy_floor.exists()
+
+
+def test_upgrade_does_not_lower_per_child_floor_on_error_while_resuming(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """While resuming, an unreadable per-child floor (12) must never be overwritten by the legacy floor (7)."""
+    _seed_legacy_dir(tmp_path, floor=7)
+    paths = child_paths(tmp_path, AN_ID)
+    target_cache = PolicyCache(paths.policy)
+    target_cache.save_floor(12)
+    real_open = Path.open
+
+    def denied_target_open(self: Path, *args: object, **kwargs: object):  # type: ignore[no-untyped-def]
+        if self == target_cache.floor_path:
+            raise PermissionError(13, "Access is denied")
+        return real_open(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "open", denied_target_open)
+    monkeypatch.setattr("ogk_agent.store.atomic.time.sleep", lambda _s: None)
+
+    with pytest.raises(PermissionError):
+        upgrade_single_child_storage(tmp_path, AN_ID)
+
+    # Restore normal I/O: per-child floor must still be 12 (not 7) and legacy floor must still exist.
+    monkeypatch.undo()
+    assert target_cache.load_floor() == 12
+    assert (tmp_path / "policy.floor").exists()
+
+    # Retrying after the error clears keeps 12 and removes the legacy floor.
+    result = upgrade_single_child_storage(tmp_path, AN_ID)
+    assert result.floor_version == 12
+    assert target_cache.load_floor() == 12
+    assert not (tmp_path / "policy.floor").exists()
+
+
+def test_upgrade_retries_transient_error_on_per_child_floor_while_resuming(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A brief error on the per-child floor (12) is retried so it is not lowered to the legacy floor (7)."""
+    _seed_legacy_dir(tmp_path, floor=7)
+    paths = child_paths(tmp_path, AN_ID)
+    target_cache = PolicyCache(paths.policy)
+    target_cache.save_floor(12)
+    real_open = Path.open
+    remaining_failures = {"count": 2}
+
+    def flaky_target_open(self: Path, *args: object, **kwargs: object):  # type: ignore[no-untyped-def]
+        if self == target_cache.floor_path and remaining_failures["count"] > 0:
+            remaining_failures["count"] -= 1
+            raise PermissionError(13, "Access is denied")
+        return real_open(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "open", flaky_target_open)
+    monkeypatch.setattr("ogk_agent.store.atomic.time.sleep", lambda _s: None)
+
+    result = upgrade_single_child_storage(tmp_path, AN_ID)
+    assert result.floor_version == 12
+    assert target_cache.load_floor() == 12
+    assert not (tmp_path / "policy.floor").exists()
+
+
+@pytest.mark.parametrize(
+    "damaged",
+    [
+        b"{not json",
+        b"\xff\xfe",
+        b"[]",
+        b'{"version": "7"}',
+        b'{"version": true}',
+        b'{"version": -1}',
+        b'{"version": 7, "version": 3}',
+        b'{"version": 7, "extra": 1}',
+        b" " * 200,
+    ],
+)
+def test_upgrade_stops_on_damaged_legacy_floor_without_writing_or_deleting(tmp_path: Path, damaged: bytes) -> None:
+    """A damaged legacy floor stops migration before anything is written or deleted."""
+    _seed_legacy_dir(tmp_path, floor=7)
+    legacy_floor = tmp_path / "policy.floor"
+    legacy_floor.write_bytes(damaged)
+    paths = child_paths(tmp_path, AN_ID)
+
+    with pytest.raises(FloorCorruptError):
+        upgrade_single_child_storage(tmp_path, AN_ID)
+
+    assert legacy_floor.read_bytes() == damaged
+    assert (tmp_path / "policy.json").exists()
+    assert not PolicyCache(paths.policy).floor_path.exists()
+    assert not paths.policy.exists()
+
+
+def test_upgrade_stops_on_damaged_per_child_floor_without_modifying_files(tmp_path: Path) -> None:
+    """A damaged per-child floor stops migration before overwriting it with the legacy floor."""
+    _seed_legacy_dir(tmp_path, floor=7)
+    paths = child_paths(tmp_path, AN_ID)
+    target_floor = PolicyCache(paths.policy).floor_path
+    target_floor.parent.mkdir(parents=True, exist_ok=True)
+    target_floor.write_bytes(b"{corrupt")
+
+    with pytest.raises(FloorCorruptError):
+        upgrade_single_child_storage(tmp_path, AN_ID)
+
+    assert target_floor.read_bytes() == b"{corrupt"
+    assert (tmp_path / "policy.floor").exists()
+    assert (tmp_path / "policy.json").exists()
