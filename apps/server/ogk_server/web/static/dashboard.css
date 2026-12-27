@@ -604,6 +604,36 @@ input:focus {
 }
 
 /* T-095: Child profiles page (/children). */
+.btn-danger {
+  background: #b91c1c;
+  color: #ffffff;
+  border-color: #b91c1c;
+}
+.btn-danger:hover {
+  background: #991b1b;
+  border-color: #991b1b;
+}
+.badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  background: var(--surface-muted);
+  color: var(--text-muted);
+  border: 1px solid var(--border-soft);
+}
+.badge-ok {
+  background: var(--success-bg);
+  color: var(--success-text);
+  border-color: #bbf7d0;
+}
+.badge-muted {
+  background: var(--surface-muted);
+  color: var(--text-muted);
+  border-color: var(--border-soft);
+}
 .intro-box p { margin: 0; font-size: 0.92rem; color: var(--text-muted); }
 .profile-card { display: flex; flex-direction: column; gap: 12px; }
 .profile-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }

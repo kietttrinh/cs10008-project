@@ -46,6 +46,7 @@
       banner.appendChild(a);
     }
     banner.hidden = false;
+    banner.scrollIntoView({ block: "center" });
   };
 
   const hideBanner = () => {

@@ -9,7 +9,7 @@
 <article class="card profile-card" data-child-card data-child-id="{{ child.id }}" data-child-name="{{ child.name }}">
   <div class="profile-head">
     <h2>{{ child.name }}</h2>
-    <span class="badge">{{ child.age_preset }}</span>
+    {% if child.age_preset != 'custom' %}<span class="badge">{{ child.age_preset }}</span>{% endif %}
   </div>
 
   {% if child.pcs %}

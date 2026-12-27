@@ -163,6 +163,18 @@ def test_f4_1_profiles_page_renders_children_cleanups_and_forms(monkeypatch: pyt
     assert "at most 1 child profiles" in at_limit_resp.text
     assert "Waiting for the PC to clean up" not in at_limit_resp.text
 
+    custom_vm = ProfilesPageVM(
+        children=[ChildProfileVM(id="55555555-5555-5555-5555-555555555555", name="Minh", age_preset="custom", pcs=[])],
+        cleanups=[],
+        birth_years=[2023],
+        child_limit=10,
+        consent_version="0000111122223333",
+        tz="Asia/Ho_Chi_Minh",
+    )
+    custom_resp = _client_with_profiles(monkeypatch, custom_vm, locale="vi").get(PROFILES)
+    assert custom_resp.status_code == 200
+    assert ">custom<" not in custom_resp.text
+
 
 def test_f4_1_profiles_list_panel_and_home_redirect(monkeypatch: pytest.MonkeyPatch) -> None:
     vm = _sample_vm(with_cleanups=False)
@@ -234,6 +246,7 @@ def test_f4_5_profiles_js_security_and_polling() -> None:
     assert "resp.redirected" in source
     assert "lastListHtml" in source
     assert "data-child-limit" in source
+    assert "scrollIntoView" in source
     assert "30000" in source  # 30-second timeout for delete-data
     assert "localStorage" not in source
     assert "sessionStorage" not in source
