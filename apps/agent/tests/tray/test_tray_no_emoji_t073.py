@@ -39,6 +39,9 @@ REQUIRED_ICONS = (
     "hourglass",
     "clipboard-list",
     "timer",
+    "sun",
+    "monitor",
+    "film",
 )
 
 
@@ -144,7 +147,14 @@ def test_f6_7_tray_theme_prefs_and_dropdown_menu(tmp_path: pathlib.Path) -> None
     assert prefs.load_theme() == "dark"
     assert tray.popup.theme_actions["dark"].isChecked()
     assert theme.DARK_PALETTE.SURFACE in tray.popup.styleSheet()
+    assert theme.DARK_PALETTE.SURFACE in tray.menu.styleSheet()
+    assert theme.DARK_PALETTE.SURFACE_ALT in tray.popup.today_view.styleSheet()
+    assert theme.DARK_PALETTE.SURFACE_ALT in tray.popup.rules_view.styleSheet()
+    assert theme.DARK_PALETTE.SURFACE_ALT in tray.popup.changes_view.styleSheet()
     assert theme.DARK_PALETTE.SURFACE in tray.grace_window.styleSheet()
+    assert theme.DARK_PALETTE.SURFACE in tray.blocked_window.styleSheet()
+    assert theme.DARK_PALETTE.SURFACE in tray.request_dialog.styleSheet()
+    assert theme.DARK_PALETTE.SURFACE in tray.lock_window.styleSheet()
 
     # Retranslate to EN updates dropdown labels without resetting theme choice
     tray.switch("en")

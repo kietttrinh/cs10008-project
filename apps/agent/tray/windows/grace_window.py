@@ -164,7 +164,7 @@ class GraceWindow(QWidget):
         self.icon_label = QLabel("", panel)
         self.icon_label.setObjectName("iconLabel")
         self.icon_label.setFixedSize(20, 20)
-        self.icon_label.setPixmap(icons.render_pixmap("hourglass", 20, theme.WARN_TEXT))
+        self.icon_label.setPixmap(icons.render_pixmap("hourglass", 20, theme.LIGHT_PALETTE.AMBER_ACCENT))
         self.title_label = QLabel("", panel)
         self.title_label.setObjectName("titleLabel")
         self.minimize_btn = QPushButton("▾", panel)
@@ -203,7 +203,7 @@ class GraceWindow(QWidget):
         row.setSpacing(6)
         self.compact_icon = QLabel("", panel)
         self.compact_icon.setFixedSize(16, 16)
-        self.compact_icon.setPixmap(icons.render_pixmap("hourglass", 16, theme.WARN_TEXT))
+        self.compact_icon.setPixmap(icons.render_pixmap("hourglass", 16, theme.LIGHT_PALETTE.AMBER_ACCENT))
         self.compact_label = QLabel("", panel)
         self.compact_label.setObjectName("compactLabel")
         self.expand_btn = QPushButton("▴", panel)
@@ -337,8 +337,8 @@ class GraceWindow(QWidget):
         """Apply Light or Dark warm palette to GraceWindow."""
         p = theme.palette(dark)
         self.setStyleSheet(_build_grace_stylesheet(p))
-        self.icon_label.setPixmap(icons.render_pixmap("hourglass", 20, p.WARN_TEXT))
-        self.compact_icon.setPixmap(icons.render_pixmap("hourglass", 16, p.WARN_TEXT))
+        self.icon_label.setPixmap(icons.render_pixmap("hourglass", 20, p.AMBER_ACCENT))
+        self.compact_icon.setPixmap(icons.render_pixmap("hourglass", 16, p.AMBER_ACCENT))
 
     def retranslate(self) -> None:
         """Update all texts in the active locale without resetting the countdown."""
