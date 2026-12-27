@@ -50,6 +50,9 @@ class RuleChangeCode(StrEnum):
     CATEGORY_BLOCKED = "policy.category_blocked"
     CATEGORY_UNBLOCKED = "policy.category_unblocked"
     SAFESEARCH_UPDATED = "policy.safesearch_updated"
+    COMMAND_LOCK = "command.lock"
+    COMMAND_UNLOCK = "command.unlock"
+    COMMAND_ADD_MINUTES = "command.add_minutes"
 
 
 class RuleChangeView(TypedDict):
@@ -75,9 +78,9 @@ class RuleChange(_StrictRecord):
     Owner: SV-Client · Task: T-075
     """
 
-    version: Annotated[int, Field(ge=1)]
+    version: Annotated[int, Field(ge=0)]
     ts: Annotated[str, Field(min_length=1, max_length=64)]
-    actor_display: Annotated[str, Field(min_length=1, max_length=MAX_ACTOR_LENGTH)]
+    actor_display: Annotated[str, Field(max_length=MAX_ACTOR_LENGTH)]
     action_code: RuleChangeCode
     target: Annotated[str, Field(max_length=MAX_TARGET_LENGTH)]
     params: dict[str, RuleParam]

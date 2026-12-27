@@ -94,6 +94,7 @@ class Deprovisioner:
         discard_usage: Callable[[str], None] | None = None,
         legacy_child: str | None = None,
         tray_session_of: Callable[[str], int | None] | None = None,
+        wait_for_rule_write: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self._data_dir = data_dir
         self._profiles = profiles
@@ -108,6 +109,7 @@ class Deprovisioner:
         self._mark_erased = mark_erased
         self._discard_usage = discard_usage
         self._legacy_child = legacy_child  # the child of the old root files, from config.toml
+        self._wait_for_rule_write = wait_for_rule_write
         self._tray_session_of = tray_session_of  # asked before the child stops being accepted
         self._trays: dict[str, int] = {}  # kept until the removal succeeds: a retry cannot ask again
         self._lock = asyncio.Lock()
@@ -164,6 +166,9 @@ class Deprovisioner:
         await self._engine.remove_child(child_id)
         if self._discard_usage is not None:
             self._discard_usage(child_id)  # before the outbox: no row may be written after it
+        if self._wait_for_rule_write is not None:
+            # The tombstone prevents new writes. Let any earlier write finish before deletion.
+            await self._wait_for_rule_write()
         delete_child_files(self._data_dir, child_id, legacy_child=self._legacy_child)
         self._outbox.clear_child(child_id)
         if session is None:

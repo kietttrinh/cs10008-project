@@ -292,6 +292,7 @@ def build_production_agent(
         sessions=sessions,
         multi=removal if directory.shared() else None,
         removal=removal,
+        rule_history=next(module for module in modules if isinstance(module, RuleChangeRecorder)),
     )
     if stand_in:
         early.insert(0, _make_dev_tray(bus, ctx, sessions, platform))
@@ -443,7 +444,7 @@ def _build_policy_modules(
     app_guard = _app_guard_module(bus, ctx, gate, sessions, platform)
     if app_guard is not None:
         modules.append(app_guard)
-    modules.extend((_rule_recorder(bus, ctx, directory), engine))
+    modules.extend((_rule_recorder(bus, ctx, directory, engine), engine))
     if resolver is not None:
         modules.append(resolver)
     return modules, meter, engine, identity_current, resolver
@@ -521,10 +522,18 @@ def _meter(
     )
 
 
-def _rule_recorder(bus: EventBus, ctx: AgentContext, directory: ChildDirectory) -> RuleChangeRecorder:
+def _rule_recorder(
+    bus: EventBus, ctx: AgentContext, directory: ChildDirectory, engine: PolicyEngine
+) -> RuleChangeRecorder:
+    """Keep the same history writer for policies, commands and the removal fence.
+
+    Owner: SV-Client · Task: T-075
+    """
     if not directory.paired:
         return RuleChangeRecorder(bus, ctx, store=anonymous_files(ctx.data_dir)[2])
-    return RuleChangeRecorder(bus, ctx, store_for=directory.rule_store)
+    return RuleChangeRecorder(
+        bus, ctx, store_for=directory.rule_store, accepts=directory.accepts, policy_of=engine.policy_of
+    )
 
 
 def _build_dns_modules(

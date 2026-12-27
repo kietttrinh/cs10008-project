@@ -200,6 +200,7 @@ _CHANGE_ALLOWLIST: dict[str, tuple[re.Pattern[str] | None, dict[str, Callable[[R
             "to_version": _is_positive_int,
         },
     ),
+    "command.lock": (_COMMAND_TARGET, {}),
     "command.unlock": (_COMMAND_TARGET, {"minutes": _is_minutes}),
     "command.add_minutes": (_COMMAND_TARGET, {"minutes": _is_minutes}),
     "command.*": (_COMMAND_TARGET, {"actor_assumed": lambda value: isinstance(value, bool)}),
