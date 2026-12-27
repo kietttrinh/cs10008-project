@@ -641,6 +641,11 @@ input:focus {
 .pc-info { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .pc-last-seen { font-size: 0.84rem; }
 .profile-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.profile-actions .btn,
+[data-add-child-form] button[type="submit"] {
+  min-width: 118px;
+  text-align: center;
+}
 .consent-box, .confirm-box {
   flex-basis: 100%;
   margin-top: 6px;
@@ -785,4 +790,77 @@ input:focus {
 .child-picker-item[aria-current="true"] {
   background: var(--primary);
   color: #ffffff;
+}
+
+/* T-113: Account dropdown menu on right of topbar + disabled Settings placeholder. */
+.account-menu {
+  position: relative;
+}
+.account-menu-btn {
+  list-style: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 170px;
+}
+.account-menu-btn::-webkit-details-marker { display: none; }
+.account-menu-icon { flex: 0 0 auto; }
+.account-menu-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.account-menu[open] .account-menu-btn {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+.account-menu-list {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 50;
+  min-width: 170px;
+  max-width: 240px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.12);
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.account-menu-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 0.9rem;
+  font-weight: 600;
+  text-decoration: none;
+  cursor: pointer;
+}
+.account-menu-item:hover { background: var(--surface-muted); }
+.account-menu-item[aria-current="page"] {
+  background: var(--primary);
+  color: #ffffff;
+}
+.account-menu-sep {
+  border: none;
+  border-top: 1px solid var(--border-soft);
+  margin: 4px 2px;
+}
+.account-menu-danger { color: #b91c1c; }
+.account-menu-danger:hover { background: var(--error-bg); color: #991b1b; }
+.settings-placeholder { opacity: 0.85; }
+.settings-placeholder h2 { margin-top: 0; }
+.settings-placeholder input:disabled,
+.settings-placeholder button:disabled {
+  cursor: not-allowed;
+  opacity: 0.65;
 }
