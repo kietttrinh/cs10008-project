@@ -1,11 +1,11 @@
 """Where the changes reply gets its rows: a small seam between the pipe and the rule-change log.
 
 `TrayConversation` asks a `ChangesSource` for the history of the session that is asking and
-never touches a file itself. Today there is one source, `ConsoleChangesSource`, which reads the
-one machine-wide log. Later tasks plug in other sources behind the same protocol: a per-child
-log (T-084) and a merge with the server's notices (T-108). The conversation does not change.
+never touches a file itself. Today there is one source, `ConsoleChangesSource`: it reads the log of
+the child at the PC (T-084), or the one log of a PC that was never paired. A merge with the
+server's notices (T-108) can plug in behind the same protocol. The conversation does not change.
 
-Owner: SV-Client · Task: T-098
+Owner: SV-Client · Task: T-098, T-084
 """
 
 from __future__ import annotations
@@ -27,6 +27,10 @@ log = structlog.get_logger()
 # first: our own commits keep at most 100 rows, but a file edited by hand can hold many more (all of them
 # bad, or the valid ones far back). The store parses at most this many of the newest lines.
 READ_LIMIT = MAX_TRAY_LINES
+
+
+# Whose log this session may read now, as (child ID, log); None when it is not a confirmed child's.
+LogPicker = Callable[[int], tuple[str, RuleChangeStore] | None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,7 +66,11 @@ class ChangesSource(Protocol):
 
 
 class ConsoleChangesSource:
-    """Read the machine-wide log for the console session, one read at a time in the whole service.
+    """Read the log for the console session, one read at a time in the whole service.
+
+    With a `LogPicker` the child of the asking session is looked up before and after the read: if
+    another account came to the PC meanwhile, the rows are dropped, because one child must not see
+    another child's rules.
 
     A thread cannot be cancelled once it runs. If every query could start its own read, a locked file
     plus a tray that reconnects would pile up blocked threads, so only one read exists at a time.
@@ -70,7 +78,9 @@ class ConsoleChangesSource:
     Owner: SV-Client · Task: T-098
     """
 
-    def __init__(self, store: RuleChangeStore, presence: TrayPresence, policy_active: Callable[[], bool]) -> None:
+    def __init__(
+        self, store: RuleChangeStore | LogPicker, presence: TrayPresence, policy_active: Callable[[], bool]
+    ) -> None:
         self._store = store
         self._presence = presence
         self._policy_active = policy_active
@@ -84,13 +94,17 @@ class ConsoleChangesSource:
         return self._inflight is not None and not self._inflight.done()
 
     async def read(self, session_id: int | None) -> ChangesAnswer | None:
-        if not self._presence.is_console(session_id):
+        if session_id is None or not self._presence.is_console(session_id):
             return None  # not the console: no reply, not even an empty one
         if self.busy:
             raise ChangesBusy
+        picked = self._pick(session_id)
+        if picked is None:
+            return None
+        child, store = picked
         # No `await` between the busy check above and this assignment, so two callers cannot both start.
         task = self._inflight = asyncio.create_task(
-            asyncio.to_thread(self._store.read_for_tray, READ_LIMIT), name="ogk-changes-read"
+            asyncio.to_thread(store.read_for_tray, READ_LIMIT), name="ogk-changes-read"
         )
         task.add_done_callback(self._finished)
         try:
@@ -100,7 +114,13 @@ class ConsoleChangesSource:
         except OSError as error:  # includes `RuleChangesUnavailable`
             log.warning("pipe_changes_unavailable", error_type=type(error).__name__)  # never the message
             return None
+        now = self._pick(session_id)
+        if now is None or now[0] != child or not self._presence.is_console(session_id):
+            return None  # another child (or a parent) is at the PC now
         return self._answer(result)
+
+    def _pick(self, session_id: int) -> tuple[str | None, RuleChangeStore] | None:
+        return (None, self._store) if isinstance(self._store, RuleChangeStore) else self._store(session_id)
 
     def _finished(self, task: asyncio.Task[RuleChangesRead | None]) -> None:
         """Read the job's error, and let go of the finished job so its rows are not kept until the next query."""

@@ -310,3 +310,95 @@ def test_t106_holds_all_tells_a_purged_or_partly_confirmed_batch_from_a_queued_o
         assert not box.holds_all(eids)
     finally:
         box.close()
+
+
+def test_purge_keeps_other_childs_rows(queue: Outbox) -> None:
+    """Purging one child removes only that child's rows and preserves sibling order and format."""
+    an_id = UUID("aaaaaaaa-1111-4111-8111-111111111111")
+    minh_id = UUID("bbbbbbbb-2222-4222-8222-222222222222")
+    rows = [
+        event(1, child_id=an_id, subject="an-app-1.exe"),
+        event(2, child_id=minh_id, subject="minh-app-1.exe"),
+        event(3, child_id=an_id, subject="an-app-2.exe"),
+        event(4, child_id=minh_id, subject="minh-app-2.exe"),
+    ]
+    queue.add_many(rows)
+    # Mark the first two rows offered to make sure offered rows for the target child are purged too.
+    assert queue.batch(2) == rows[:2]
+
+    deleted = queue.clear_child(an_id)
+    assert deleted == 2
+    assert queue.count() == 2
+    assert queue.batch() == [rows[1], rows[3]]
+
+
+def test_clear_child_erases_child_bytes_and_quarantine_files_from_disk(queue: Outbox, path: Path) -> None:
+    """Deleted child bytes must not linger on free pages, in the WAL, or in quarantine archives."""
+    an_id = UUID("aaaaaaaa-1111-4111-8111-111111111111")
+    minh_id = UUID("bbbbbbbb-2222-4222-8222-222222222222")
+    an_marker = "an-purge-marker-9z"
+    minh_marker = "minh-keep-marker-4k"
+    for number in range(1, 151):
+        queue.add(event(number, child_id=an_id, subject=f"{an_marker}.{'x' * 200}.test"))
+    minh_row = event(200, child_id=minh_id, subject=f"{minh_marker}.test")
+    queue.add(minh_row)
+
+    quarantined = path.with_name("outbox.db.corrupt-" + "a" * 32)
+    quarantined.write_bytes(b"damaged db that might hold an_id")
+    unrelated = path.with_name("outbox.db.corrupt-notes")
+    unrelated.write_text("notes", encoding="utf-8")
+
+    assert an_marker.encode() in stored_bytes(path)
+    queue.clear_child(str(an_id))
+
+    assert an_marker.encode() not in stored_bytes(path)
+    assert queue.batch() == [minh_row]
+    assert not quarantined.exists()
+    assert unrelated.exists()
+
+
+def test_clear_child_raises_busy_while_reader_keeps_wal(queue: Outbox, path: Path) -> None:
+    an_id = UUID("aaaaaaaa-1111-4111-8111-111111111111")
+    minh_id = UUID("bbbbbbbb-2222-4222-8222-222222222222")
+    queue.add_many([event(1, child_id=an_id), event(2, child_id=minh_id)])
+    quarantined = path.with_name("outbox.db.corrupt-" + "0" * 32)
+    quarantined.write_bytes(b"old rows")
+    queue._db.execute("PRAGMA busy_timeout = 0")
+    with closing(sqlite3.connect(path, isolation_level=None)) as reader:
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT COUNT(*) FROM outbox").fetchone() == (2,)
+        with pytest.raises(sqlite3.OperationalError, match=r"^outbox_checkpoint_busy$"):
+            queue.clear_child(an_id)
+        assert queue.count() == 1
+        assert quarantined.exists()
+    queue.clear_child(an_id)
+    assert path.with_name("outbox.db-wal").stat().st_size == 0
+    assert not quarantined.exists()
+    assert queue.batch() == [event(2, child_id=minh_id)]
+
+
+def test_clear_child_rejects_invalid_child_id(queue: Outbox) -> None:
+    with pytest.raises(ValueError, match="invalid_child_id"):
+        queue.clear_child("not-a-uuid")
+
+
+def test_clear_child_deletes_invalid_json_rows_alongside_target_child(queue: Outbox, path: Path) -> None:
+    """Rows with invalid JSON cannot be uploaded and may belong to the erased child, so clear_child removes them."""
+    an_id = UUID("aaaaaaaa-1111-4111-8111-111111111111")
+    minh_id = UUID("bbbbbbbb-2222-4222-8222-222222222222")
+    an_row = event(1, child_id=an_id, subject="an.exe")
+    minh_row = event(2, child_id=minh_id, subject="minh.exe")
+    queue.add_many([an_row, minh_row])
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executemany(
+            "INSERT INTO outbox(eid, body, created_mono) VALUES (?, ?, 0)",
+            [
+                (str(UUID(int=3)), "not valid json"),
+                (str(UUID(int=4)), '{"child_id": "truncated'),
+            ],
+        )
+
+    deleted = queue.clear_child(an_id)
+    assert deleted == 3
+    assert queue.count() == 1
+    assert queue.batch() == [minh_row]
