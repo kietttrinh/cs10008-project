@@ -17,6 +17,7 @@ from ogk_core.crypto.signing import sign, verify
 from ogk_core.protocol.messages import CommandBody, SignedEnvelope
 from ogk_server.application.command_envelope import CommandSigner
 from ogk_server.application.delete_child import CHILD_DELETED, DeleteChild
+from ogk_server.application.history import HISTORY_DELETED
 from ogk_server.application.ports import Actor, EncryptedColumn, NotFound
 from ogk_server.application.profiles import PROFILE_UNBOUND
 from ogk_server.application.removals import RemovalDelivery
@@ -189,6 +190,8 @@ async def test_f4_4_delete_child_is_audited_once(
     (row,) = await _audit(db, CHILD_DELETED)
     assert (row.actor_id, row.actor_role, row.ip) == (family.parent_id, "parent", IP)
     assert (row.target, row.old_value, row.new_value) == (f"child:{family.child_id}", None, {"devices": 1})
+    (cleared,) = await _audit(db, HISTORY_DELETED)  # on record before the events go; no purge is sent
+    assert (cleared.actor_id, cleared.ip, cleared.new_value) == (family.parent_id, IP, {"devices": 0})
     (unbound,) = await _audit(db, PROFILE_UNBOUND)  # each PC is on record even if the request stops midway
     assert unbound.new_value == {"device_id": str(family.device_id), "device_idle": True}
     async with SqlUnitOfWork(db.read_sessions, clock) as uow:
@@ -235,6 +238,7 @@ async def test_f4_1_delete_child_can_be_retried(
     assert (await _count(db, Child, family.child_id), await _count(db, DeviceProfile, family.child_id)) == (1, 0)
     assert await _count(db, EnrollCode, family.child_id) == 0  # nobody can pair the half-deleted child
     assert await _audit(db, CHILD_DELETED) == []
+    assert len(await _audit(db, HISTORY_DELETED)) == 1  # the interrupted deletion left a trace
     assert await delete_child(Actor.parent(family.parent_id), family.child_id, IP) == 0  # its PC left the first time
     assert (await _count(db, Child, family.child_id), await _count(db, UsageEvent, family.child_id)) == (0, 0)
     assert await _count(db, DeviceRemoval, family.child_id) == 1  # and still has to clean up
