@@ -45,6 +45,10 @@ from tray.windows.today_window import TodayView
 
 
 def _build_popup_stylesheet(p: theme.Palette) -> str:
+    dark = p is theme.DARK_PALETTE
+    study_bg, study_fg = ("#1F4A6D", "#93D2FA") if dark else (p.TONAL, p.PRIMARY_TEXT)
+    play_bg, play_fg = ("#523811", "#F5C77E") if dark else (p.WARN_BG, p.WARN_TEXT)
+    other_bg, other_fg = ("#253E54", "#CFE0EE") if dark else (p.NEUTRAL_TONAL, p.MUTED)
     return f"""
 QWidget {{ font-family: {theme.FONT_SANS}; }}
 QFrame#card {{
@@ -125,8 +129,8 @@ QLabel#headlineLabel {{
 }}
 QLabel#subtextLabel {{ font-size: 9pt; color: {p.MUTED}; }}
 QLabel#legendStudy {{
-    background-color: {p.TONAL};
-    color: {p.PRIMARY_TEXT};
+    background-color: {study_bg};
+    color: {study_fg};
     border: none;
     border-radius: 5px;
     padding: 3px 8px;
@@ -135,8 +139,8 @@ QLabel#legendStudy {{
     font-weight: 600;
 }}
 QLabel#legendPlay {{
-    background-color: {p.WARN_BG};
-    color: {p.WARN_TEXT};
+    background-color: {play_bg};
+    color: {play_fg};
     border: none;
     border-radius: 5px;
     padding: 3px 8px;
@@ -145,8 +149,8 @@ QLabel#legendPlay {{
     font-weight: 600;
 }}
 QLabel#legendOther {{
-    background-color: {p.NEUTRAL_TONAL};
-    color: {p.MUTED};
+    background-color: {other_bg};
+    color: {other_fg};
     border: none;
     border-radius: 5px;
     padding: 3px 8px;

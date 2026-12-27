@@ -24,6 +24,9 @@ _BACKDROP_COLOR = QColor(11, 22, 32, 195)
 
 
 def _build_blocked_stylesheet(p: theme.Palette) -> str:
+    dark = p is theme.DARK_PALETTE
+    pill_bg, pill_fg = ("#1F4A6D", "#BEE4FD") if dark else (p.TONAL, p.PRIMARY_TEXT)
+    body_bg, body_fg = (p.TONAL, "#F2F7FB") if dark else (p.SURFACE_ALT, p.INK)
     return f"""
 QWidget {{ font-family: {theme.FONT_SANS}; }}
 QFrame#card {{
@@ -34,8 +37,8 @@ QFrame#card {{
 QLabel#iconLabel {{ padding: 2px; }}
 QLabel#titleLabel {{ font-size: 13.5pt; font-weight: 700; color: {p.INK}; }}
 QLabel#categoryPill {{
-    background-color: {p.TONAL};
-    color: {p.PRIMARY_TEXT};
+    background-color: {pill_bg};
+    color: {pill_fg};
     border: none;
     border-radius: 5px;
     padding: 3px 10px;
@@ -44,8 +47,8 @@ QLabel#categoryPill {{
     font-weight: 600;
 }}
 QLabel#bodyLabel {{
-    background-color: {p.SURFACE_ALT};
-    color: {p.INK};
+    background-color: {body_bg};
+    color: {body_fg};
     border: none;
     border-radius: 6px;
     padding: 12px 14px;
