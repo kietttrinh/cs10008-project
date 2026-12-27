@@ -42,11 +42,11 @@ def _iso(at: datetime) -> str:
     return at.isoformat(timespec="seconds")
 
 
-def _quota_sec(body: Mapping[str, Any] | None, day: date) -> int:
-    """Today's quota in seconds from the policy body: the weekend value on Saturday/Sunday; 0 without a policy."""
+def _quota_sec(body: Mapping[str, Any] | None, day: date) -> int | None:
+    """Today's quota in seconds from the policy body: the weekend value on Saturday/Sunday; None without a policy."""
     quota = (body or {}).get("quota_min")
     minutes = quota.get("weekend" if day.weekday() >= 5 else "weekday") if isinstance(quota, Mapping) else None
-    return minutes * 60 if isinstance(minutes, int) else 0
+    return minutes * 60 if isinstance(minutes, int) else None
 
 
 def _request_vm(r: RequestRecord) -> RequestVM:

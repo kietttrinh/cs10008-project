@@ -171,7 +171,7 @@ class CommandRecord:
     actor_display_enc: str | None
     created_at: datetime
     not_after: datetime
-    status: str  # "pending" | "acked" | "expired" (``expired`` is only ever computed, see GetCommandStatus)
+    status: str  # "pending" | "acked" | "expired" (stored by an unbinding, else computed: GetCommandStatus)
     result: str | None  # "done" | "rejected", set with the ack
     code: str | None
     acked_at: datetime | None
@@ -1352,6 +1352,11 @@ class CommandRepo(Protocol):
 
     async def pending_for_device(self, device_id: uuid.UUID, now: datetime, limit: int) -> list[CommandRecord]:
         """``pending`` commands of the device with ``not_after > now``, oldest first, at most ``limit``."""
+        ...
+
+    async def expire_pending(self, device_id: uuid.UUID, child_id: uuid.UUID) -> int:
+        """End the child's ``pending`` commands on that PC (an unbinding, T-112): a new binding must not
+        deliver them. Returns the row count; a late ack still wins."""
         ...
 
     async def ack(self, cmd_id: uuid.UUID, device_id: uuid.UUID, result: str, code: str, now: datetime) -> bool:

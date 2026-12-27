@@ -897,6 +897,14 @@ class SqlCommandRepo:
         )
         return [_command_record(row) for row in (await self._s.execute(stmt)).scalars()]
 
+    async def expire_pending(self, device_id: uuid.UUID, child_id: uuid.UUID) -> int:
+        stmt = (
+            update(Command)
+            .where(Command.device_id == device_id, Command.child_id == child_id, Command.status == "pending")
+            .values(status="expired")
+        )
+        return cast(CursorResult[Any], await self._s.execute(stmt)).rowcount
+
     async def ack(self, cmd_id: uuid.UUID, device_id: uuid.UUID, result: str, code: str, now: datetime) -> bool:
         stmt = (
             update(Command)
@@ -1023,7 +1031,7 @@ class SqlRequestRepo:
                 ChildRequest.status == "approved",
                 ChildRequest.notice_cmd_id.is_(None),
                 Command.kind == "add_minutes",
-                Command.status == "pending",
+                Command.status != "acked",  # "pending", or "expired" by an unbinding (T-112)
                 Command.not_after < before,
                 Command.device_id.in_(select(Device.id).where(Device.status == "active")),
                 # the PC still serves the child (T-094): an unbound child is never rescanned (review #142)
