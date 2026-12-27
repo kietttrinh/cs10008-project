@@ -105,7 +105,7 @@
   --border: #2b4a63;
   --border-soft: #203a4f;
   --text: #e6f0f7;
-  --text-muted: #9ab4c8;
+  --text-muted: #b7cde0;
 
   --primary: #1d6fa5;
   --primary-hover: #247cb8;
@@ -383,6 +383,11 @@ input:focus, select:focus {
   outline: 2px solid var(--primary);
   outline-offset: 1px;
   background: var(--surface);
+}
+
+input::placeholder {
+  color: var(--text-muted);
+  opacity: 0.9;
 }
 
 .quota-grid {
@@ -937,6 +942,7 @@ input:focus, select:focus {
   margin-bottom: 12px;
 }
 .child-picker-title {
+  margin: 0;
   font-size: 0.88rem;
   font-weight: 600;
 }
