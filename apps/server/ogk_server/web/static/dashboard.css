@@ -666,6 +666,13 @@ input:focus {
   padding-top: 10px;
   border-top: 1px solid var(--border-soft);
 }
+.danger-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px 24px;
+}
 .danger-link {
   background: none;
   border: none;
@@ -676,6 +683,7 @@ input:focus {
   text-decoration: underline;
   cursor: pointer;
 }
+.danger-link-strong { font-weight: 700; }
 .danger-link:hover { color: #7f1d1d; }
 .cleanup-list { margin: 6px 0; padding-left: 18px; }
 .cleanup-list li { margin: 4px 0; }

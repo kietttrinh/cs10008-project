@@ -12,7 +12,7 @@ NT4/NT5). The route pushes the returned command over the WebSocket after the com
 delivers it otherwise. A PC left with no binding is **idle**: still active, it only waits for its
 clean-up (revoked when every removal is done).
 
-Owner: SV-Server · Task: T-094, T-110
+Owner: SV-Server · Task: T-094, T-110, T-111
 """
 
 from __future__ import annotations
@@ -128,6 +128,24 @@ class UnbindResult:
     device_idle: bool
 
 
+async def unbind_child(
+    uow: UnitOfWork, signer: CommandSigner, actor: Actor, device_id: uuid.UUID, child_id: uuid.UUID,
+    ip: str | None, now: datetime,
+) -> UnbindResult:  # fmt: skip
+    """Remove the child from one PC in ``uow``'s transaction: binding, removal row, first command, audit row.
+
+    ``NotFound`` when the PC is not the parent's, is revoked, or does not serve the child. Shared with
+    the deletion of the child (T-111).
+    """
+    if not await uow.profiles.unbind(device_id, child_id, actor):
+        raise NotFound
+    envelope = await remove_binding(uow, signer, device_id, child_id, now)
+    idle = not await uow.profiles.bound_children(device_id)
+    new = {"device_id": str(device_id), "device_idle": idle}
+    await uow.audit.append(actor, ip, PROFILE_UNBOUND, f"child:{child_id}", new=new)
+    return UnbindResult(envelope, idle)
+
+
 class UnbindProfile:
     def __init__(self, uow: UnitOfWork, signer: CommandSigner, clock: Clock) -> None:
         self._uow = uow
@@ -137,13 +155,7 @@ class UnbindProfile:
     async def __call__(self, actor: Actor, device_id: uuid.UUID, child_id: uuid.UUID, ip: str | None) -> UnbindResult:
         """``NotFound`` (404) for a device the parent does not own, a revoked one, or a child not bound to it."""
         async with self._uow as uow:
-            if not await uow.profiles.unbind(device_id, child_id, actor):
-                raise NotFound
-            now = self._clock.wall()
-            envelope = await remove_binding(uow, self._signer, device_id, child_id, now)
-            idle = not await uow.profiles.bound_children(device_id)
-            new = {"device_id": str(device_id), "device_idle": idle}
-            await uow.audit.append(actor, ip, PROFILE_UNBOUND, f"child:{child_id}", new=new)
+            result = await unbind_child(uow, self._signer, actor, device_id, child_id, ip, self._clock.wall())
             await uow.commit()
-        log.info("profile_unbound", device_id=str(device_id), child_id=str(child_id), device_idle=idle)
-        return UnbindResult(envelope, idle)
+        log.info("profile_unbound", device_id=str(device_id), child_id=str(child_id), device_idle=result.device_idle)
+        return result

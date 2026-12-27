@@ -143,6 +143,8 @@ def test_f4_1_profiles_page_renders_children_cleanups_and_forms(monkeypatch: pyt
     assert "pair-split" in vi_resp.text
     assert "data-add-child-form" in vi_resp.text
     assert "data-consent-box" in vi_resp.text
+    assert "data-delete-child-open" in vi_resp.text
+    assert "Xóa hồ sơ trẻ" in vi_resp.text
 
     en_resp = _client_with_profiles(monkeypatch, vm, locale="en").get(f"{PROFILES}?lang=en")
     assert en_resp.status_code == 200
@@ -150,6 +152,7 @@ def test_f4_1_profiles_page_renders_children_cleanups_and_forms(monkeypatch: pyt
     assert "An&#39;s PC 1" in en_resp.text or "An's PC 1" in en_resp.text
     assert "Waiting for the PC to clean up" in en_resp.text
     assert "Deleted profile" in en_resp.text
+    assert "Delete child profile" in en_resp.text
 
     at_limit_resp = _client_with_profiles(monkeypatch, _sample_vm(at_limit=True, with_cleanups=False), locale="en").get(
         PROFILES
@@ -224,6 +227,8 @@ def test_f4_5_profiles_js_security_and_polling() -> None:
     assert "child_limit" in source
     assert "ogk:lang-changed" in source
     assert "activePairs" in source
+    assert "data-delete-child-confirm-btn" in source
+    assert "delete-child-unfinished" in source
     assert "30000" in source  # 30-second timeout for delete-data
     assert "localStorage" not in source
     assert "sessionStorage" not in source

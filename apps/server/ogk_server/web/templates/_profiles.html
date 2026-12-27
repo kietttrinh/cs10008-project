@@ -85,7 +85,10 @@
   </div>
 
   <div class="profile-danger">
-    <button type="button" class="danger-link" data-delete-open>{{ t('dash.profiles.delete_data') }}</button>
+    <div class="danger-actions">
+      <button type="button" class="danger-link" data-delete-open>{{ t('dash.profiles.delete_data') }}</button>
+      <button type="button" class="danger-link danger-link-strong" data-delete-child-open>{{ t('dash.profiles.delete_child') }}</button>
+    </div>
     <div class="confirm-box" data-delete-confirm hidden>
       <p>{{ t('dash.profiles.confirm_delete_data', name=child.name) }}</p>
       <div class="inline-controls">
@@ -96,6 +99,19 @@
           data-child-id="{{ child.id }}"
           data-child-name="{{ child.name }}"
         >{{ t('dash.profiles.delete_data') }}</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-panel-cancel>{{ t('common.cancel') }}</button>
+      </div>
+    </div>
+    <div class="confirm-box" data-delete-child-confirm hidden>
+      <p>{{ t('dash.profiles.confirm_delete_child', name=child.name) }}</p>
+      <div class="inline-controls">
+        <button
+          type="button"
+          class="btn btn-danger btn-sm"
+          data-delete-child-confirm-btn
+          data-child-id="{{ child.id }}"
+          data-child-name="{{ child.name }}"
+        >{{ t('dash.profiles.delete_child') }}</button>
         <button type="button" class="btn btn-secondary btn-sm" data-panel-cancel>{{ t('common.cancel') }}</button>
       </div>
     </div>

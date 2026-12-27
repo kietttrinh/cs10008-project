@@ -440,7 +440,9 @@
       return;
     }
     if (target.hasAttribute("data-panel-cancel")) {
-      const box = target.closest("[data-consent-box], [data-remove-confirm], [data-delete-confirm]");
+      const box = target.closest(
+        "[data-consent-box], [data-remove-confirm], [data-delete-confirm], [data-delete-child-confirm]",
+      );
       if (box) {
         const card = box.closest("[data-child-card]");
         const childId = card?.getAttribute("data-child-id");
@@ -464,6 +466,16 @@
     if (target.hasAttribute("data-delete-open")) {
       const card = target.closest("[data-child-card]");
       const box = card?.querySelector("[data-delete-confirm]");
+      const other = card?.querySelector("[data-delete-child-confirm]");
+      if (other) other.hidden = true;
+      if (box) box.hidden = !box.hidden;
+      return;
+    }
+    if (target.hasAttribute("data-delete-child-open")) {
+      const card = target.closest("[data-child-card]");
+      const box = card?.querySelector("[data-delete-child-confirm]");
+      const other = card?.querySelector("[data-delete-confirm]");
+      if (other) other.hidden = true;
       if (box) box.hidden = !box.hidden;
       return;
     }
@@ -519,6 +531,48 @@
           const box = target.closest("[data-delete-confirm]");
           if (box) box.hidden = true;
           showBanner(msg("data-deleted", { name: childName }), "success");
+        }
+      } finally {
+        target.disabled = false;
+      }
+      return;
+    }
+    if (target.hasAttribute("data-delete-child-confirm-btn")) {
+      hideBanner();
+      const childId = target.getAttribute("data-child-id") || "";
+      const childName = target.getAttribute("data-child-name") || "";
+      target.disabled = true;
+      try {
+        const url = `/api/v1/children/${encodeURIComponent(childId)}`;
+        const resp = await fetchWithTimeout(
+          url,
+          { method: "DELETE", headers: { "X-CSRF-Token": csrfToken() } },
+          DELETE_TIMEOUT_MS,
+        );
+        if (resp.ok || resp.status === 404) {
+          closeChildCode(childId);
+          await refreshList();
+          showBanner(msg("child-deleted", { name: childName }), "success");
+          return;
+        }
+        if (resp.status === 401 || resp.status === 403 || resp.status === 429) {
+          await handleApiError(resp, "delete_child");
+          return;
+        }
+        await refreshList();
+        if (!findChildCard(childId)) {
+          closeChildCode(childId);
+          showBanner(msg("child-deleted", { name: childName }), "success");
+        } else {
+          showBanner(msg("delete-child-unfinished", { name: childName }), "error");
+        }
+      } catch {
+        await refreshList();
+        if (!findChildCard(childId)) {
+          closeChildCode(childId);
+          showBanner(msg("child-deleted", { name: childName }), "success");
+        } else {
+          showBanner(msg("delete-child-unfinished", { name: childName }), "error");
         }
       } finally {
         target.disabled = false;

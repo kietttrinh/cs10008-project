@@ -1,6 +1,6 @@
 """IngestEvents: accepted / duplicate / rejected receipt, device from the token, time window (T-040, F3.1).
 
-Owner: SV-Server · Task: T-040, T-046
+Owner: SV-Server · Task: T-040, T-046, T-111
 """
 
 from __future__ import annotations
@@ -25,14 +25,14 @@ from ogk_server.infra.bindings import SqlProfileBindings
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.event_quota import DailyEventQuota
-from ogk_server.infra.models import AuditLog, Child
+from ogk_server.infra.models import AuditLog, Child, DeviceProfile
 from ogk_server.infra.models import UsageEvent as UsageEventRow
 from ogk_server.infra.uow import SqlUnitOfWork
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from structlog.testing import capture_logs
 
 if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=importlib
-    from conftest import Family, Seed
+    from conftest import AddSibling, Family, Seed
 
 
 class _Bindings:
@@ -160,19 +160,16 @@ async def test_ingest_idle_device_rejects_everything(db: Database, clock: FixedC
     assert await _stored(db) == []
 
 
-async def test_ingest_stores_rows_of_two_bound_children(db: Database, clock: FixedClock, seed: Seed) -> None:
-    first = await seed()
-    second = await seed()
-    ingest = IngestEvents(
-        SqlUnitOfWork(db.sessions, clock), clock, _Bindings(first.child_id, second.child_id), DailyEventQuota()
-    )
-    # a device of `first` also bound to the second child (T-084 profiles); device_id must stay the token's
-    a, b = _event(first), _event(first, child_id=second.child_id)
-    receipt = await ingest(_device(first), _batch(a, b))
+async def test_ingest_stores_rows_of_two_bound_children(
+    ingest: IngestEvents, db: Database, family: Family, add_sibling: AddSibling
+) -> None:
+    sibling = await add_sibling(family)
+    a, b = _event(family), _event(family, child_id=sibling)
+    receipt = await ingest(_device(family), _batch(a, b))
     assert receipt.accepted == [a.eid, b.eid]
     assert {(r.child_id, r.device_id) for r in await _stored(db)} == {
-        (first.child_id, first.device_id),
-        (second.child_id, first.device_id),
+        (family.child_id, family.device_id),
+        (sibling, family.device_id),
     }
 
 
@@ -418,17 +415,12 @@ async def test_f3_4_gate_rejects_until_done(
 
 
 async def test_f3_4_gate_is_per_child_and_per_device(
-    db: Database, clock: FixedClock, family: Family, seed: Seed
+    ingest: IngestEvents, db: Database, clock: FixedClock, family: Family, seed: Seed, add_sibling: AddSibling
 ) -> None:
-    sibling = uuid.uuid4()
+    sibling = await add_sibling(family)
     other = await seed()
     await _open_purge(db, family.device_id, family.child_id, clock)
     await _open_purge(db, other.device_id, other.child_id, clock)
-    ingest = IngestEvents(
-        SqlUnitOfWork(db.sessions, clock), clock, _Bindings(family.child_id, sibling), DailyEventQuota()
-    )
-    async with db.sessions() as session, session.begin():  # the sibling must exist for the foreign key
-        session.add(Child(id=sibling, parent_id=family.parent_id, display_name_enc="x", birth_year_enc="y"))
     gated, free = _event(family, clock=clock), _event(family, clock=clock, child_id=sibling)
     receipt = await ingest(_device(family), _batch(gated, free))
     assert (receipt.accepted, receipt.rejected) == ([free.eid], [gated.eid])
@@ -465,3 +457,36 @@ async def test_f3_4_gate_rejects_while_the_server_still_deletes_events(
     event = _event(family, clock=clock)
     receipt = await ingest(_device(family), _batch(event))
     assert receipt.rejected == [event.eid] and await _stored(db) == []
+
+
+# --- T-111: the child leaves the PC between the binding read and the write -------------------------
+
+
+class _UnbindAfterRead:
+    """``ProfileBindings`` that lets a removal commit right after the binding read; ``erase`` deletes the child too."""
+
+    def __init__(self, db: Database, family: Family, erase: bool) -> None:
+        self._db, self._family, self._erase = db, family, erase
+
+    async def bound_children(self, device: DeviceRecord) -> tuple[uuid.UUID, ...]:
+        async with self._db.sessions() as session, session.begin():
+            await session.execute(delete(DeviceProfile).where(DeviceProfile.child_id == self._family.child_id))
+            if self._erase:
+                await session.execute(delete(Child).where(Child.id == self._family.child_id))
+        return (self._family.child_id,)
+
+
+@pytest.mark.parametrize("erase", [False, True])
+async def test_f4_1_upload_during_unbinding_is_rejected(
+    db: Database, clock: FixedClock, family: Family, erase: bool
+) -> None:
+    ingest = IngestEvents(
+        SqlUnitOfWork(db.sessions, clock), clock, _UnbindAfterRead(db, family, erase), DailyEventQuota()
+    )
+    event = _event(family)
+    with capture_logs() as logs:
+        receipt = await ingest(_device(family), _batch(event))
+    assert (receipt.accepted, receipt.duplicate, receipt.rejected) == ([], [], [event.eid])
+    assert await _stored(db) == []
+    (line,) = [entry for entry in logs if entry["event"] == "events_rejected"]
+    assert (line["child_not_bound"], line["purge_pending"]) == (1, 0)
