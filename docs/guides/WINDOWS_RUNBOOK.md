@@ -46,6 +46,7 @@ Máy chủ và service vẫn tiếp tục chạy dù ai đang đăng nhập. Nh�
 | Màn hình khóa riêng của OGK thay cho màn hình khóa Windows (mục 6.2) | T-080 và bản sửa đóng gói T-060 |
 | "Bố mẹ đã thay đổi gì" ("What my parents changed", mục 6.7) | T-098, T-077 và T-075 (lệnh khóa, mở khóa, cộng phút) |
 | Trang web phụ huynh dùng dữ liệu thật (mục 6.10) | T-104 |
+| Trang `"Hồ sơ trẻ"` (mục 6.10) | T-095 (phần giao diện) |
 | Nhiều trẻ dùng chung một máy (mục 7) | T-084, T-109 và đường dẫn phía máy chủ của T-110 |
 
 Tất cả các phần trên đã có trong `main`, nên hãy build từ `main` mới nhất; lệnh `git log --oneline -60` cho thấy các phần đã có trong mã nguồn. Nếu thiếu phần nào, hãy bỏ qua bước tương ứng và ghi "not in this build" vào mục 11. Chạy thử trên bản build cũ sẽ phát sinh lỗi rất dễ nhầm với lỗi chương trình.
@@ -468,8 +469,11 @@ Start-Process msedge https://127.0.0.1:8443/login
 | `"Hạn mức & Lịch"` ("Quota & Schedule") | số phút mỗi ngày và lưới lịch 7×48 ô, lưu thành một bản policy ký số mới |
 | `"Luật"` ("Rules") | danh sách trang web, ứng dụng theo tên, mức lọc SafeSearch |
 | `"Theo tuần"` ("By week") | biểu đồ thống kê sử dụng theo tuần |
+| `"Hồ sơ trẻ"` (cần T-095) | thêm hồ sơ trẻ, lấy mã ghép nối bằng nút `"Thêm máy"` rồi `"Đồng ý và tạo mã"`, gỡ trẻ khỏi một máy, xóa dữ liệu của trẻ, xóa hồ sơ trẻ. **Không bấm các nút gỡ hoặc xóa với An trước khi demo xong**: dữ liệu và hồ sơ đã xóa không khôi phục được |
 
-Các thao tác hiện vẫn chỉ thực hiện qua cửa sổ lệnh console: lấy mã ghép nối, chặn ứng dụng theo mã băm hash (mục 6.5), xem danh sách nhật ký kiểm toán (`audit`), xóa dữ liệu trẻ và xem độ trễ chính xác từng lệnh.
+Mã lấy trên trang web và mã lấy bằng `ogk code An` có tác dụng như nhau; với máy ghép nối lần đầu, trình cài đặt vẫn cần thêm thư mục kết nối (mục 5).
+
+Các thao tác hiện vẫn chỉ thực hiện qua cửa sổ lệnh console: chặn ứng dụng theo mã băm hash (mục 6.5), xem danh sách nhật ký kiểm toán (`audit`) và xem độ trễ chính xác từng lệnh.
 
 **Lưu ý:** Không bật xác thực hai bước cho tài khoản phụ huynh mẫu. `real_server.py console` chỉ đăng nhập bằng mật khẩu nên sẽ không dùng được nữa.
 
