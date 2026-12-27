@@ -12,13 +12,6 @@
   <header class="topbar">
     <a class="brand" href="{{ urls.home if urls else '/' }}">{{ t('app.name') }}</a>
     {% if not hide_nav %}
-    {% if layout and layout.children %}
-    <div class="lang-switch" role="group" aria-label="{{ t('dash.nav.children') }}">
-      {% for child in layout.children %}
-      <a class="lang-pill" href="{{ urls.children.get(child.id, urls.today) }}" {% if child.id == layout.active_child_id %}aria-current="true"{% endif %}>{{ child.name }}</a>
-      {% endfor %}
-    </div>
-    {% endif %}
     <nav class="nav-links" aria-label="{{ t('dash.nav.label') }}">
       {% if urls.today %}<a class="nav-link" href="{{ urls.today }}" {% if active_nav == 'today' %}aria-current="page"{% endif %}>{{ t('dash.nav.today') }}</a>{% endif %}
       {% if urls.schedule %}<a class="nav-link" href="{{ urls.schedule }}" {% if active_nav == 'schedule' %}aria-current="page"{% endif %}>{{ t('dash.nav.schedule') }}</a>{% endif %}
@@ -56,6 +49,23 @@
     {% endif %}
   </header>
   <main class="container">
+    {% if not hide_nav and layout and layout.children and layout.active_child_id %}
+    {% set active_child = (layout.children | selectattr('id', 'equalto', layout.active_child_id) | list | first) %}
+    <div class="child-picker-bar">
+      <span class="muted child-picker-title">{{ t('dash.nav.children') }}:</span>
+      <details class="child-picker">
+        <summary class="lang-pill child-picker-btn" aria-label="{{ t('dash.nav.children') }}">
+          <span class="child-picker-label">{{ active_child.name if active_child else t('dash.nav.children') }}</span>
+          <span class="child-picker-caret" aria-hidden="true">▾</span>
+        </summary>
+        <div class="child-picker-menu" role="list" aria-label="{{ t('dash.nav.children') }}">
+          {% for child in layout.children %}
+          <a class="child-picker-item" href="{{ urls.children.get(child.id, urls.today) }}" {% if child.id == layout.active_child_id %}aria-current="true"{% endif %}>{{ child.name }}</a>
+          {% endfor %}
+        </div>
+      </details>
+    </div>
+    {% endif %}
     <div id="toast-region">{% if toast %}{% include '_toast.html' %}{% endif %}</div>
     {% block content %}{% endblock %}
   </main>
