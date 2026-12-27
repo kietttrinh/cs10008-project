@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -192,19 +193,21 @@ class ChangesView(QWidget):
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(8)
+        root.setSpacing(6)
         self._build_header(root)
 
         self.local_note_label = QLabel("", self)
         self.local_note_label.setObjectName("localNote")
         self.local_note_label.setTextFormat(Qt.TextFormat.PlainText)
         self.local_note_label.setWordWrap(True)
+        self.local_note_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         root.addWidget(self.local_note_label)
 
         self.empty_label = QLabel("", self)
         self.empty_label.setObjectName("emptyLabel")
         self.empty_label.setTextFormat(Qt.TextFormat.PlainText)
         self.empty_label.setWordWrap(True)
+        self.empty_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         root.addWidget(self.empty_label)
 
         self._build_list(root)
@@ -228,8 +231,8 @@ class ChangesView(QWidget):
         self.scroll.setObjectName("changesScroll")
         self.scroll.setWidgetResizable(True)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.scroll.setMinimumHeight(250)
-        self.scroll.setMaximumHeight(280)
+        self.scroll.setMinimumHeight(260)
+        self.scroll.setMaximumHeight(360)
 
         self._content = QWidget(self.scroll)
         self._content.setObjectName("changesScrollContent")
@@ -239,7 +242,7 @@ class ChangesView(QWidget):
         self._rows_layout.addStretch()
 
         self.scroll.setWidget(self._content)
-        root.addWidget(self.scroll)
+        root.addWidget(self.scroll, 1)
 
     def _on_card_toggled(self, group_key: str, expanded: bool) -> None:
         if expanded:
