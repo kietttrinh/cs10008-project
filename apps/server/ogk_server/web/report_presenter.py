@@ -132,11 +132,17 @@ def _usage_rows(items: list[UsageItem], tr: Translator) -> list[UsageRowView]:
     return rows
 
 
-def _device_rows(devices: list[DeviceVM], tr: Translator, zone: tzinfo | None = None) -> list[DeviceRowView]:
+def _device_rows(
+    devices: list[DeviceVM], tr: Translator, zone: tzinfo | None = None, *, child_name: str = ""
+) -> list[DeviceRowView]:
     return [
         DeviceRowView(
             id=d.id,
-            hostname=d.hostname or d.id,
+            hostname=(
+                tr.t("dash.profiles.pc_name", number=d.number, name=child_name)
+                if d.number > 0 and child_name
+                else (d.hostname or d.id)
+            ),
             online=d.online,
             last_seen_text=_format_iso_dt(d.last_seen, tr, zone),
             policy_version=d.policy_version,
@@ -304,7 +310,7 @@ def present_today(vm: ChildTodayVM, tr: Translator, zone: tzinfo | None = None) 
         blocked_text=tr.number(vm.blocked_count),
         top_apps=_usage_rows(vm.top_apps, tr),
         top_domains=_usage_rows(vm.top_domains, tr),
-        devices=_device_rows(vm.devices, tr, zone),
+        devices=_device_rows(vm.devices, tr, zone, child_name=vm.name),
         requests=request_rows(vm.pending_requests, tr, zone),
     )
 

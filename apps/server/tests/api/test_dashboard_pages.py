@@ -110,7 +110,9 @@ async def test_f3_2_home_without_child_shows_empty_state(
 ) -> None:
     async with db.sessions() as session, session.begin():
         await session.execute(delete(Child).where(Child.id == family.child_id))
-    page = await call("GET", "/", headers=_cookie(login))
+    home = await call("GET", "/", headers=_cookie(login))
+    assert (home.status_code, home.headers["location"], home.headers["cache-control"]) == (303, "/children", "no-store")
+    page = await call("GET", home.headers["location"], headers=_cookie(login))
     assert page.status_code == 200
     assert "Chưa có hồ sơ trẻ nào." in page.text
     assert "data-logout" in page.text
