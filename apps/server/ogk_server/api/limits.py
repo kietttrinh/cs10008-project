@@ -52,7 +52,7 @@ async def session_rate_limit(request: Request, session_key: str) -> None:
 
 
 def change_password_rate_limit(request: Request, parent_id: str) -> None:
-    """10 password changes per hour per account, whatever the session: each one can cost a mail (T-113)."""
+    """10 password changes per hour per account, whatever the session: each one can cost a mail (T-114)."""
     _take(request.app.state.change_password_limiter, parent_id)
 
 

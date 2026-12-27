@@ -1,6 +1,6 @@
-"""``POST /auth/change-password`` over HTTP (spec T-113 §2, §3.1).
+"""``POST /auth/change-password`` over HTTP (spec T-114 §2, §3.1).
 
-Owner: SV-Server · Task: T-113
+Owner: SV-Server · Task: T-114
 """
 
 from __future__ import annotations

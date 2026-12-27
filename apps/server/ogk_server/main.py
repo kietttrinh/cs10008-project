@@ -109,7 +109,7 @@ EVENTS_BURST = 10
 LOGIN_PER_MINUTE = 10  # 04 §5.2, /auth/login only
 PARENT_IP_PER_MINUTE = 300  # parent API before authentication (spec T-050 Q6)
 SESSION_PER_MINUTE = 60  # parent API per session after authentication
-CHANGE_PASSWORD_PER_HOUR = 10  # per account, whatever the session: each change can cost a mail (T-113)
+CHANGE_PASSWORD_PER_HOUR = 10  # per account, whatever the session: each change can cost a mail (T-114)
 SIGNUP_CONFIRM_PER_MINUTE = 10
 RESET_REQUEST_PER_MINUTE = 5  # spec T-085 §2.2
 RESET_CONFIRM_PER_MINUTE = 10  # the /auth/* figure of 04 §5.2 (spec T-085 §3.8)
@@ -258,7 +258,7 @@ def _wire_mail(state: State, settings: Settings, clock: Clock) -> None:
         log.warning("registration_closed_no_smtp")  # the email cannot be proven without mail (§3.4)
     state.mailer = smtp_sender(settings, clock)
     state.mail_outbox = None if state.mailer is None else MailOutbox(state.mailer)  # jobs never wait for SMTP
-    # notices outside the signup and reset flows: never through Gmail (T-113 D1)
+    # notices outside the signup and reset flows: never through Gmail (T-114 D1)
     state.notice_outbox = None if is_gmail(settings.smtp_host) else state.mail_outbox
     state.mail_texts = MailTexts(settings.mail_timezone, settings.operator_contact or "")
     state.mail_jobs = MailJobQueue()

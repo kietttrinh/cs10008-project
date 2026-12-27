@@ -1,4 +1,4 @@
-"""A logged-in parent replaces the password (F5, spec T-113).
+"""A logged-in parent replaces the password (F5, spec T-114).
 
 Order: length of the new password → the current password (``ConfirmPassword``: the login's counter
 and lock) → the other rules, only then, so a stolen session cannot test guesses of the email with
@@ -9,7 +9,7 @@ session, deletes it) and that the stored hash is the one just verified (a second
 session). It ends every other session, pending second steps included, and deletes the unused pairing
 codes; a TOTP setup not confirmed yet is dropped. Enabled TOTP, recovery codes and device tokens stay.
 
-Owner: SV-Server · Task: T-113
+Owner: SV-Server · Task: T-114
 """
 
 from __future__ import annotations

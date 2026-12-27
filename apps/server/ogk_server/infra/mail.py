@@ -27,7 +27,7 @@ Delivery is **at least once**: a ``250`` lost after the final dot (a disconnect,
 the same message (same ``Message-ID`` and link) can arrive up to four times. That is harmless: the
 link is single-use, and a mail client groups the copies by ``Message-ID``.
 
-Owner: SV-Server · Task: T-085, T-113
+Owner: SV-Server · Task: T-085, T-114
 """
 
 from __future__ import annotations

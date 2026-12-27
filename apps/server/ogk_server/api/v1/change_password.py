@@ -1,4 +1,4 @@
-"""``POST /auth/change-password``: a logged-in parent replaces the password (F5, spec T-113 §3.1).
+"""``POST /auth/change-password``: a logged-in parent replaces the password (F5, spec T-114 §3.1).
 
 An ordinary parent route: the per-IP bucket before the body, then the session, its own bucket and
 CSRF (``current_session``). A wrong current password is 403, because 401 means "logged out" to the
@@ -7,7 +7,7 @@ The session that asked stays logged in with the same cookie; every other one end
 
 Logs carry the account id only: never a password or the email.
 
-Owner: SV-Server · Task: T-113
+Owner: SV-Server · Task: T-114
 """
 
 from __future__ import annotations

@@ -1,6 +1,6 @@
-"""``ChangePassword``: a logged-in parent replaces the password (spec T-113 §2).
+"""``ChangePassword``: a logged-in parent replaces the password (spec T-114 §2).
 
-Owner: SV-Server · Task: T-113
+Owner: SV-Server · Task: T-114
 """
 
 from __future__ import annotations
