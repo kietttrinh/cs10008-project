@@ -137,6 +137,26 @@ def _execute_apply_steps(
     _provision_if_needed(
         host, data_dir=data_dir, bundle_dir=bundle_dir, reprovision=reprovision, secret_store=secret_store
     )
+    return start_applied_service(
+        host,
+        install_dir=install_dir,
+        data_dir=data_dir,
+        health_timeout_sec=health_timeout_sec,
+        monotonic=monotonic,
+        sleep=sleep,
+    )
+
+
+def start_applied_service(
+    host: SetupHost,
+    *,
+    install_dir: Path,
+    data_dir: Path,
+    health_timeout_sec: float = DEFAULT_HEALTH_TIMEOUT_SEC,
+    monotonic: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> StepResult:
+    """Start the installed service and require it to publish a fresh health snapshot."""
     saved_registry = _read_hide_fast_user_switching(host)  # before the service exists: a bad type stops here
     display_name, description = service_texts()
     host.install_or_update_service(SERVICE_NAME, install_dir / SERVICE_SUBPATH, display_name, description)

@@ -3,11 +3,13 @@
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
+from uuid import uuid4
 
 import pytest
 from ogk_agent.store.rule_changes import (
     MAX_FILE_BYTES,
     MAX_HEADER_BYTES,
+    MAX_ITEMS_BYTES,
     MAX_TRAY_LINES,
     RuleChangeStore,
     RuleChangesUnavailable,
@@ -146,3 +148,48 @@ def test_nt5_a_padded_log_is_not_parsed_in_full(log_path: Path) -> None:
     assert result is not None
     assert [item["target"] for item in result.items] == ["game.exe"]
     assert parsed.call_count == MAX_TRAY_LINES
+
+
+def _command_row() -> RuleChange:
+    """A command has no policy version and can arrive before the first policy.
+
+    Owner: SV-Client · Task: T-075
+    """
+    return RuleChange.model_validate_json(
+        '{"version":0,"ts":"2026-04-15T19:30:00+00:00","actor_display":"Parent",'
+        '"action_code":"command.lock","target":"Family PC","params":{}}'
+    )
+
+
+def test_t075_command_before_first_policy_is_deduplicated_on_disk(log_path: Path) -> None:
+    row = _command_row()
+    cmd_id = str(uuid4())
+    RuleChangeStore(log_path).append_command(cmd_id, row)
+    reopened = RuleChangeStore(log_path)
+    state = reopened.load()
+    assert state is not None
+    assert state.processed_version == 0
+    assert state.snapshot is None
+    reopened.append_command(cmd_id, row)
+    assert reopened.read() == (row.as_view(),)
+    assert cmd_id not in str(reopened.read_for_tray())
+
+
+@pytest.mark.parametrize("oversize", [False, True])
+def test_t075_add_command_preserves_old_baseline_and_shares_both_bounds(log_path: Path, oversize: bool) -> None:
+    old = _row(2)
+    if oversize:
+        old = old.model_copy(update={"params": {"long_text": "x" * 1100}})
+    store = _commit(log_path, (old,) * 100)
+    header, *rows = log_path.read_bytes().splitlines(keepends=True)
+    # A file created before command history had only these three header fields.
+    log_path.write_bytes(header.replace(b',"last_cmd_ids":[]', b"") + b"".join(rows))
+    before = store.load()
+    assert before is not None
+    store.append_command(str(uuid4()), _command_row())
+    after = store.load()
+    assert after is not None
+    assert (after.processed_version, after.snapshot) == (before.processed_version, before.snapshot)
+    assert after.items[-1] == _command_row()
+    assert len(after.items) < 100 if oversize else len(after.items) == 100
+    assert sum(map(len, log_path.read_bytes().splitlines(keepends=True)[1:])) <= MAX_ITEMS_BYTES

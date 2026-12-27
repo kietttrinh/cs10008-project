@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Iterable
+from dataclasses import replace
 from inspect import signature
 from typing import Literal, cast, get_args
 
@@ -22,9 +23,8 @@ CommandKind = Literal["lock", "unlock", "add_minutes", "refresh_policy", "purge"
 RegistryKind = Literal[CommandKind, "request_decided", "deprovision"]
 DecideRequest = Callable[[str, Literal["approved", "rejected"], str], Awaitable[None]]
 ClearData = Callable[[], Awaitable[None] | None] | Callable[[str | None], Awaitable[None] | None]
-ApplyRequestMinutes = Callable[[str, str, int], Awaitable[None]]
 DeprovisionChild = Callable[[str], Awaitable[None]]
-GrantChildMinutes = Callable[[str, str, int, str | None], Awaitable[None]]
+GrantChildMinutes = Callable[[str, str, int, str | None], Awaitable[int]]
 
 
 class CommandNotApplied(Exception):
@@ -48,8 +48,13 @@ class Command(ABC):
         self.kind = kind
 
     @abstractmethod
-    async def execute(self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None) -> None:
-        """Carry out a command that already passed verification."""
+    async def execute(self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None) -> int | None:
+        """Execute a verified command and return minutes when there is a history item to record.
+
+        A lock returns zero because it has no duration. None means there is no history item.
+
+        Owner: SV-Client · Task: T-075
+        """
 
 
 class BusCommand(Command):
@@ -63,10 +68,11 @@ class BusCommand(Command):
         self._bus = bus
         self._bus_kind = kind
 
-    async def execute(self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None) -> None:
+    async def execute(self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None) -> int | None:
         # An absent value stays absent: the meter reads a missing "minutes" as "use the default".
         params = args.model_dump(exclude_none=True)
         await self._bus.publish(CommandReceived(cmd_id, self._bus_kind, params, child_id=child_id))
+        return None
 
 
 _UNLOCK_MINUTES = 15  # the meter's default for an `unlock` without a length
@@ -83,19 +89,29 @@ class ScopedLockCommand(BusCommand):
         kind: Literal["lock", "unlock"],
         bus: EventBus,
         *,
-        active_child: Callable[[], str | None],
-        absent: Callable[[str, int], Awaitable[None]] | None = None,
+        active_child: Callable[[], str | None] | None = None,
+        absent: Callable[[str, int], Awaitable[int | None]] | None = None,
+        apply: Callable[[CommandReceived], Awaitable[int | None]] | None = None,
     ) -> None:
         super().__init__(kind, bus)
         self._active_child = active_child
+        self._apply = apply
         self._absent = absent  # `unlock` changes the saved state of a child who is away
 
-    async def execute(self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None) -> None:
-        if child_id is not None and child_id != self._active_child():
+    async def execute(self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None) -> int | None:
+        if child_id is not None and self._active_child is not None and child_id != self._active_child():
             if self._absent is not None:
-                await self._absent(child_id, args.minutes or _UNLOCK_MINUTES)
-            return
+                return await self._absent(child_id, args.minutes or _UNLOCK_MINUTES)
+            # T-084 leaves an away child's lock alone, so there is no change to show.
+            return None
+        if self._apply is not None:
+            params = args.model_dump(exclude_none=True)
+            event = CommandReceived(cmd_id, self._bus_kind, params, child_id=child_id)
+            minutes = await self._apply(event)
+            await self._bus.publish(replace(event, already_applied=True))
+            return minutes
         await super().execute(cmd_id, args, child_id=child_id)
+        return None
 
 
 class PurgeCommand(Command):
@@ -159,24 +175,6 @@ class DeprovisionCommand(Command):
         await self._deprovision(child_id)
 
 
-class AddMinutesCommand(BusCommand):
-    """Wait for the actual grant when the minutes answer a child's request.
-
-    Owner: SV-Client · Task: T-100
-    """
-
-    def __init__(self, bus: EventBus, apply_request_minutes: ApplyRequestMinutes) -> None:
-        super().__init__("add_minutes", bus)
-        self._apply_request_minutes = apply_request_minutes
-
-    async def execute(self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None) -> None:
-        if args.request_id is None:
-            await super().execute(cmd_id, args, child_id=child_id)
-        else:
-            assert args.minutes is not None  # Already validated.
-            await self._apply_request_minutes(cmd_id, args.request_id, args.minutes)
-
-
 class GrantMinutesCommand(Command):
     """Credit extra minutes directly to the target child, even when another child is active (T-084 §2).
 
@@ -187,11 +185,11 @@ class GrantMinutesCommand(Command):
         super().__init__("add_minutes")
         self._grant = grant
 
-    async def execute(self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None) -> None:
+    async def execute(self, cmd_id: str, args: CommandArgs, *, child_id: str | None = None) -> int:
         if child_id is None:
             raise CommandNotApplied("wrong_child")
         assert args.minutes is not None  # Already validated.
-        await self._grant(child_id, cmd_id, args.minutes, args.request_id)
+        return await self._grant(child_id, cmd_id, args.minutes, args.request_id)
 
 
 class CommandRegistry:
@@ -210,8 +208,8 @@ class CommandRegistry:
     def knows(self, kind: str) -> bool:
         return kind in self._commands
 
-    async def execute(self, cmd_id: str, kind: str, args: CommandArgs, *, child_id: str | None = None) -> None:
-        await self._commands[kind].execute(cmd_id, args, child_id=child_id)
+    async def execute(self, cmd_id: str, kind: str, args: CommandArgs, *, child_id: str | None = None) -> int | None:
+        return await self._commands[kind].execute(cmd_id, args, child_id=child_id)
 
 
 def bus_registry(bus: EventBus, *, clear_outbox: ClearData, direct: Iterable[Command] = ()) -> CommandRegistry:
