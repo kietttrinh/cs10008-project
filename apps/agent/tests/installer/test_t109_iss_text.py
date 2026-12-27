@@ -37,10 +37,10 @@ def _body(name: str) -> str:
 
 def test_t109_iss_connection_folder_is_config_without_keys() -> None:
     """A connection folder has config.toml and no keys.json; a developer bundle has both."""
-    body = _body("HasConnectionFiles")
-    assert r"'\config.toml'" in body
-    assert r"'\keys.json'" in body
-    assert "not FileExists(" in body
+    assert r"FileExists(Folder + '\keys.json')" in _body("IsDeveloperBundle")
+    # `setup describe-connection` reads config.toml; only a folder it accepts becomes a connection folder.
+    leave = _body("LeaveFolderPage")
+    assert leave.index("DescribeFolder(") < leave.index("ConnectionChosen := True")
 
 
 def test_t109_iss_installed_pc_mode_page_has_update_default_and_pair_again() -> None:
@@ -107,10 +107,11 @@ def test_t109_iss_preflight_checks_the_connection_folder() -> None:
 def test_t109_iss_the_kind_of_folder_is_decided_once() -> None:
     """The disk is read when the page is left; a file added later cannot turn pairing into a developer bundle."""
     code = "\n".join(_code_lines())
-    assert code.count("HasConnectionFiles(") == 2  # its declaration and one call
-    page = _body("NextButtonClick")
-    page = page[page.index("BundlePage.ID") : page.index("CodePage.ID")]
-    assert page.index("DirExists(Bundle)") < page.index("ConnectionChosen := HasConnectionFiles(Bundle)")
+    assert code.count("ConnectionChosen := True") == 1
+    leave = _body("LeaveFolderPage")
+    assert leave.count("IsDeveloperBundle(") == 1
+    assert leave.index("ConnectionChosen := False") < leave.index("IsDeveloperBundle(")
+    assert leave.index("IsDeveloperBundle(") < leave.index("ConnectionChosen := True")
     reader = _body("IsConnectionFolder")
     assert "FileExists" not in reader
     # The answer of an earlier choice must not count after Back and "Update" or "Add a child" (no folder there).
@@ -121,10 +122,10 @@ def test_t109_iss_pair_again_needs_a_folder() -> None:
     """With no folder `setup apply` would keep the old credentials and the wizard would say "done"."""
     again = _body("IsPairAgain")
     assert "WasInstalled" in again and "ModePage.SelectedValueIndex = 1" in again
-    page = _body("NextButtonClick")
-    page = page[page.index("BundlePage.ID") : page.index("CodePage.ID")]
-    assert "if ((Bundle = '') and IsPairAgain)" in page
-    assert "or ((Bundle <> '') and" in page  # a fresh PC may still leave it empty
+    empty = _body("LeaveWithoutFolder")
+    refused, question = empty.split("UiBundleNeeded", 1)
+    assert "if IsPairAgain then" in refused and "IDYES" not in refused
+    assert "UiNoServerQuestion" in question  # a fresh PC may still leave it empty
 
 
 def test_t109_iss_pair_again_with_a_developer_bundle_replaces_the_enrollment() -> None:

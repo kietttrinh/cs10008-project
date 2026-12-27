@@ -24,7 +24,7 @@ def test_t060_cli_texts_outputs_bilingual_lines_and_result_ok(
     assert code == 0
     lines = [line for line in capsys.readouterr().out.splitlines() if line.strip()]
     assert lines[-1] == "RESULT ok"
-    assert (out_dir / "consent.txt").is_file()
+    assert (out_dir / "consent.rtf").is_file()
     assert (out_dir / "messages.iss").is_file()
 
 
@@ -124,7 +124,7 @@ def test_t060_service_main_dispatches_setup_subcommand(tmp_path: Path, capsys: p
     assert code == 0
     lines = [line for line in capsys.readouterr().out.splitlines() if line.strip()]
     assert lines[-1] == "RESULT ok"
-    assert (out_dir / "consent.txt").is_file()
+    assert (out_dir / "consent.rtf").is_file()
 
 
 def test_t060_cli_reconfigures_stdout_and_stderr_to_utf8_before_printing(

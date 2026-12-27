@@ -251,20 +251,19 @@ def test_t060_iss_bundle_folder_is_free_text_with_a_browse_button() -> None:
     code = "\n".join(_code_lines())
     assert "CreateInputDirPage" not in code
     assert "TInputDirWizardPage" not in code
-    init = _body("InitializeWizard")
-    assert "CreateInputQueryPage(ChildPage.ID" in init  # the bundle page is a plain text page
+    assert "CreateInputQueryPage(ChildPage.ID" in _body("InitializeWizard")  # the bundle page is a plain text page
     assert "BundlePage: TInputQueryWizardPage" in code
-    assert "TNewButton.Create" in init
-    assert "OnClick" in init
+    assert "BuildFolderPage;" in _body("InitializeWizard")
+    assert "BrowseButton.OnClick := @BrowseForBundle" in _body("BuildFolderPage")
     assert "BrowseForFolder" in _body("BrowseForBundle")
 
 
 def test_t060_iss_bundle_folder_may_be_empty_but_must_exist_when_given() -> None:
-    body = _body("NextButtonClick")
-    bundle = body[body.index("BundlePage.ID") :]
-    assert "<> ''" in bundle  # the empty value is allowed
-    assert "DirExists(Bundle)" in bundle
-    assert "UiBundleMissing" in bundle
+    assert "Result := LeaveFolderPage" in _body("NextButtonClick")
+    leave = _body("LeaveFolderPage")
+    assert "Result := LeaveWithoutFolder" in leave  # an empty box is a question, not a refusal
+    assert leave.index("if not IsUsableFolder(Folder)") < leave.index("UiBundleMissing")
+    assert "DirExists(Folder)" in _body("IsUsableFolder")
 
 
 def test_t060_iss_capture_error_is_a_failed_capture() -> None:
@@ -301,7 +300,7 @@ def test_t060_iss_a_drive_root_is_a_valid_provisioning_folder() -> None:
     """
     body = _body("BundleFolder")
     assert "'\\.'" in body
-    for name in ("ChildArguments", "NextButtonClick"):
+    for name in ("ChildArguments", "LeaveFolderPage"):
         assert "BundleFolder" in _body(name), name
 
 

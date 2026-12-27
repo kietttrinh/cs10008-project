@@ -115,8 +115,7 @@ winget install --id Git.Git; winget install --id astral-sh.uv; winget install --
 Tiếp theo, tải mã nguồn và kiểm tra bộ test. Mở một cửa sổ PowerShell **mới** (chạy với quyền Administrator) để Windows nhận được lệnh `git` và `uv` vừa cài:
 
 ```powershell
-$url = Read-Host "Address of the team's repository"
-git clone $url C:\ogk; Set-Location C:\ogk
+git clone https://github.com/kietttrinh/cs10008-project.git C:\ogk; Set-Location C:\ogk
 icacls C:\ogk /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" /grant:r "*S-1-5-32-544:(OI)(CI)F" | Out-Null
 uv sync --all-packages --extra build --extra tray
 uv run python tools/dev.py check
@@ -177,7 +176,7 @@ $action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument $run -WorkingDire
 $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
 Register-ScheduledTask "OGK demo server" -Action $action -Trigger (New-ScheduledTaskTrigger -AtStartup) -Settings $set -User "SYSTEM" -RunLevel Highest -Force | Out-Null
 Start-ScheduledTask "OGK demo server"; Start-Sleep 8
-curl.exe --ssl-no-revoke --cacert C:\ogk-real\ca\ca.pem https://127.0.0.1:8443/healthz
+curl.exe --ssl-no-revoke --cacert C:\ogk-real\ca\ca.pem https://localhost:8443/healthz
 ```
 
 **Phải thấy:** `{"status":"ok"}`.
@@ -186,7 +185,7 @@ curl.exe --ssl-no-revoke --cacert C:\ogk-real\ca\ca.pem https://127.0.0.1:8443/h
 
 **Nếu không được:** Xem nhật ký bằng lệnh `Get-Content C:\ogk-real\server.log -Tail 20`.
 - `curl: (7)`: không có tiến trình nào đang lắng nghe trên cổng 8443 (đọc file log để tìm nguyên nhân).
-- `curl: (60)`: dùng sai tệp `ca.pem`.
+- `curl: (60)`: nếu thông báo có `failed to match connection hostname (127.0.0.1)` thì bạn đã gõ `127.0.0.1` thay cho `localhost`: bản `curl.exe` có sẵn trên một số máy Windows chỉ so tên miền trong chứng chỉ, không so địa chỉ IP. Trường hợp khác là dùng sai tệp `ca.pem`. Chỉ lệnh `curl` này dùng `localhost`; trang web của phụ huynh vẫn phải mở bằng `https://127.0.0.1:8443`.
 - `curl: (35)` kèm thông báo về revocation: quên tham số `--ssl-no-revoke`.
 - `"address already in use"`: đã có một máy chủ khác đang giữ cổng 8443.
 
@@ -227,7 +226,7 @@ Get-Item dist\OGK-Setup.exe, dist\ogk-service\ogk-service.exe, dist\ogk-tray\ogk
 **Vì sao thiết kế như vậy:** PyInstaller đóng gói sẵn Python và thư viện phụ thuộc vào trong service và tray, nên máy của trẻ không cần cài Python. Inno Setup gom cả hai phần vào một trình cài đặt (wizard) thống nhất và tự đăng ký bộ gỡ cài đặt chuẩn trong Windows.
 
 **Nếu không được:**
-- Thấy thông báo `"Inno Setup 6.4 or newer was not found"`: cài Inno Setup 6.4 trở lên, hoặc truyền đường dẫn trực tiếp bằng `--iscc "<path>"`.
+- Thấy thông báo `"Inno Setup 6.4 or newer was not found"`: script đã tìm trong `Program Files` và trong thư mục cài theo tài khoản (`%LOCALAPPDATA%\Programs`, nơi winget hay cài vào). Hãy cài Inno Setup 6.4 trở lên, hoặc truyền đường dẫn trực tiếp bằng `--iscc "<path>"`.
 - Thiếu `ogk-tray.exe`: bộ cài vẫn đóng gói được, nhưng nếu không có tray thì OGK sẽ không thực thi bất kỳ luật nào (quy tắc minh bạch NT1). Hãy dừng lại và đọc kỹ nhật ký build để sửa.
 
 **Lưu ý quan trọng trước khi cài:** Hãy thực hiện ngay các bài kiểm tra đòi hỏi máy **chưa cài** OGK, vì sau khi cài sẽ không lặp lại được trong cùng trạng thái: các dòng V02, V08, V09, V10, V11 và V27 trong [`WINDOWS_DEMO.md`](WINDOWS_DEMO.md) §3.1. Mỗi bài chứng minh bộ cài chủ động từ chối *trước khi* thay đổi bất cứ gì trên máy. Hai bài V11 và V27 có bước tạo điều kiện lỗi riêng: nhớ hoàn tác các thiết lập đó trước khi sang mục 5.
@@ -250,10 +249,10 @@ Get-Item dist\OGK-Setup.exe, dist\ogk-service\ogk-service.exe, dist\ogk-tray\ogk
 
 **Làm:** Chạy `dist\OGK-Setup.exe`. Windows SmartScreen sẽ cảnh báo vì bản build phòng lab chưa có chữ ký số thương mại: chọn `"More info"`, sau đó chọn `"Run anyway"`.
 
-1. **Trang đồng ý (Consent).** Văn bản hiển thị bằng tiếng Việt rồi tiếng Anh. Hãy đọc tóm tắt cho hội đồng nghe: đây là nơi ghi nhận sự đồng ý của phụ huynh, và nêu rõ mọi biện pháp kiểm soát sẽ tạm dừng khi biểu tượng khay không hiển thị (NT1). Chọn đồng ý để tiếp tục.
-2. **Tài khoản của trẻ:** nhập `kid`.
-3. **Thư mục cấu hình:** chọn `C:\ogk-real\connection`.
-4. **Mã ghép nối:** cố tình nhập sai trước, ví dụ `AAAA-AAAA`, rồi cho chạy tiếp đến hết bước sao chép tệp.
+1. **Trang thỏa thuận của phụ huynh.** Gồm 9 mục, tiếng Việt trước, tiếng Anh sau. Nút `"Xem thông báo đầy đủ"` mở `PRIVACY.md`. Hãy tóm tắt cho hội đồng nghe: OGK thu thập gì, không bao giờ thu thập gì, giữ bao lâu, và không có biểu tượng khay thì không áp dụng luật (NT1). Không có lựa chọn nào được chọn sẵn; chọn đồng ý để tiếp tục.
+2. **Tài khoản của con:** chọn `kid` trong danh sách. Tài khoản quản trị hiện mờ kèm lý do. Nếu chưa có tài khoản, bấm `"Tạo tài khoản…"` để mở phần cài đặt của Windows, tạo xong quay lại bấm `"Tải lại danh sách"`.
+3. **Thư mục kết nối:** đây là thư mục để OGK *đọc* địa chỉ máy chủ, không phải nơi cài. Bộ cài tự điền `C:\ogk-real\connection` và hiện `https://127.0.0.1:8443`. Nếu ô còn trống, bấm `"Chọn thư mục…"` và chọn thư mục đó.
+4. **Mã ghép nối:** cố tình nhập sai trước, ví dụ `AAAA-AAAA`, rồi bấm tiếp. Trang tóm tắt cho biết chương trình nằm ở `C:\Program Files\OGK`, dữ liệu ở `C:\ProgramData\OGK`, tài khoản và máy chủ đã chọn. Bấm cài và chờ hết bước sao chép tệp.
 5. **Phải thấy** thông báo mã không đúng `"Mã không đúng. Hãy kiểm tra lại."` ("The code is not correct. Check it and try again.") kèm ô cho nhập lại mã mới. Lúc này nhập mã thật vừa tạo ở mục 5.1.
 6. Hoàn tất ở trang kết thúc.
 
@@ -595,7 +594,7 @@ ogk console domain An an-only.example games block
 
 **Làm:**
 1. `[parent]`, đăng nhập ở phiên phụ huynh: chạy `ogk code Minh`.
-2. Chạy lại `OGK-Setup.exe`, chọn `"Thêm một trẻ vào máy này"` ("Add a child to this PC"), nhập tài khoản `minh` và mã ghép nối vừa tạo. Bước này sẽ không có trang chọn thư mục cấu hình vì máy đã biết sẵn máy chủ của mình.
+2. Chạy lại `OGK-Setup.exe`, chọn `"Thêm một trẻ vào máy này"` ("Add a child to this PC"), chọn tài khoản `minh` và nhập mã ghép nối vừa tạo. Bước này sẽ không có trang chọn thư mục cấu hình vì máy đã biết sẵn máy chủ của mình.
 
 **Phải thấy:** Trang hoàn tất. Có hai tình huống bẫy rất hay để trình diễn thêm: nếu nhập nhầm tài khoản `kid` thì bộ cài từ chối ngay với thông báo `"Tài khoản này đã gắn với một trẻ khác."` ("This account already belongs to another child.") trước khi tiêu thụ mã; và mỗi mã chỉ dùng được một lần.
 

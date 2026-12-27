@@ -707,3 +707,37 @@ def test_t109_account_sid_prefers_the_local_account() -> None:
     )
     host = WindowsSetupHost(win32security=security, win32api=SimpleNamespace(GetComputerName=lambda: "PC"))
     assert host.account_sid("student") == "S-1-5-21-1-2-3-1001"
+
+
+def test_t116_list_accounts_reads_all_level_20_pages() -> None:
+    """Read the RID and disabled flag without asking for a SID.
+
+    Owner: SV-Client · Task: T-116
+    """
+    calls: list[tuple[object, ...]] = []
+
+    def enum_accounts(
+        server: str | None, level: int, account_filter: int, resume: int
+    ) -> tuple[list[dict[str, str | int]], int, int]:
+        """Return a page and its resume token like the Windows API.
+
+        Owner: SV-Client · Task: T-116
+        """
+        calls.append((server, level, account_filter, resume))
+        if resume == 0:
+            return [{"name": "kid", "full_name": "A Child", "flags": 512, "user_id": 1002}], 2, 42
+        return [{"name": "guest", "full_name": "", "flags": 514, "user_id": 501}], 2, 0
+
+    host = WindowsSetupHost(
+        win32net=SimpleNamespace(NetUserEnum=enum_accounts),
+        win32netcon=SimpleNamespace(FILTER_NORMAL_ACCOUNT=2, UF_ACCOUNTDISABLE=2),
+        pywintypes=_fake_pywintypes(),
+    )
+
+    rows = host.list_accounts()
+
+    assert calls == [(None, 20, 2, 0), (None, 20, 2, 42)]
+    assert [(row.name, row.full_name, row.rid, row.disabled) for row in rows] == [
+        ("kid", "A Child", 1002, False),
+        ("guest", "", 501, True),
+    ]

@@ -66,7 +66,7 @@ Use `<work>` for a scratch folder on the dev machine (for example `$env:TEMP\ogk
 Run `OGK-Setup.exe` (accept the administrator prompt). Walk the pages and record what you see:
 
 1. The consent page shows Vietnamese then English and the accept option "I am the parent or legal guardian of this child and I agree". Its text also tells the parent that **enforcement is suspended while the tray is absent** (NT1: no tray, no enforcement), which is the behaviour rows A13 and the no-tray rows check. Choose "I do not agree" and cancel once: nothing is changed (row **V02**).
-2. Run the setup again, accept, enter the child's Windows account name, choose the provisioning folder `C:\OGK-stage\bundle` (type it or use the Browse button; the box may be left empty, for example on an upgrade).
+2. Run the setup again, accept, pick the child's Windows account in the list, choose the provisioning folder `C:\OGK-stage\bundle` (type it or use the Browse button; the box may be left empty, for example on an upgrade).
 3. Wait for the finish page. Run the first-install checks of rows **V01**, **V03**, **V04**.
 4. **Delete the staged bundle** (it holds the plaintext token), then check row **V15**: `Remove-Item -Recurse -Force C:\OGK-stage`. Do this only after the install succeeded; if it failed, keep the folder for the retry and delete it as soon as a retry succeeds.
 

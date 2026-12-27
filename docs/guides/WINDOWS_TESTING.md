@@ -873,6 +873,28 @@ The agent writes one `domain_query` row per registrable domain (eTLD+1) per hour
 
 Paste back the test results, the `domain_query` row count, reserved `subject` and `duration_sec` for `news.example` before and after the lock check. Omit account names and session numbers.
 
+### T-116 setup wizard
+
+The wizard is Pascal Script and only runs on Windows, so these rows are checked by hand. Build with `uv run --no-sync python apps\agent\installer\build.py`, then start `dist\OGK-Setup.exe /LOG=C:\ogk-setup.log` as the parent. Accounts: `kid` (standard), the parent (administrator), and one disabled account made with `net user t116off * /add` and `net user t116off /active:no`. Take a screenshot of every page.
+
+| # | Do | Expect |
+|---|---|---|
+| W1 | Open the agreement page | Headings and bullets, Vietnamese letters correct, no raw RTF codes; nothing preselected; "Next" is off |
+| W2 | Click "Read the full notice" before agreeing | `PRIVACY.md` opens |
+| W3 | Go on to the account page | A "please wait" page, then a list with `kid`; the parent is grey with the reason; `t116off` and Guest are not listed |
+| W4 | "Create account…", add a standard account, "Refresh list" | A Windows account page opens; the new account appears; the earlier choice is kept |
+| W5 | Choose "Another account" and type `t116off`, then `Guest` | Refused before anything is copied |
+| W6 | Folder page with `C:\ogk-real\connection` present | The box is filled in and the server address is shown |
+| W7 | Type a folder without `config.toml` | Refused on this page |
+| W8 | Empty the box and click "Next" | A question; "No" is the default and goes back |
+| W9 | Summary page | Program folder, data folder, account and server address |
+| W10 | Press "Cancel" here | `sc.exe query OGKService` finds nothing; DNS is unchanged |
+| W11 | Install and pair, then run setup again: "Update", "Pair again", "Add a child" | `kid` can be picked in the first two and is grey in the third; the summary shows "Unchanged" for "Update" |
+| W12 | `Select-String` the log for the account names | Record what is found; the list step must not write them |
+| W13 | `icacls C:\ogk-real\connection /grant "Users:(OI)(CI)M"`, start setup on a fresh PC | The folder is not suggested; undo with `/remove Users` |
+
+Afterwards: `net user t116off /delete`, and delete the account made in W4.
+
 ### Scripted demo scenarios
 
 When testing over Remote Desktop, you can run `demo_run.ps1` in one window and let `apps/agent/devkit/demo_auto.py` drive the verification checks in a second window without manual typing or watching a stopwatch by hand. Every status sample and the final `NAME | PASS/FAIL | detail` table are printed to the console and appended to `%LOCALAPPDATA%\OGK-demo\OGK\auto_report.txt`.

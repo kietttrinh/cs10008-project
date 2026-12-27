@@ -8,13 +8,13 @@ Steps (each one only starts when the one before it worked):
   1. PyInstaller `onedir` build of `ogk-service`          -> dist\\ogk-service\\ogk-service.exe
   2. PRIVACY.md (Vietnamese) and docs\\en\\PRIVACY.md copied beside the exe
   3. PyInstaller build of the tray `ogk-tray` (optional)   -> dist\\ogk-tray\\ogk-tray.exe
-  4. `ogk-service.exe setup texts`                         -> build\\installer\\{consent.txt, messages.iss}
+  4. `ogk-service.exe setup texts`                         -> build\\installer\\{consent.rtf, messages.iss}
   5. Inno Setup 6.4 or newer (`ISCC.exe`) on ogk.iss       -> dist\\OGK-Setup.exe
 
 Why Python and not a script: the same file is unit-tested on any OS for its decisions (arguments, tool
 lookup, the refusal off Windows), and the build is reproducible because `uv.lock` pins every input.
 
-Owner: SV-Client · Task: T-060
+Owner: SV-Client · Task: T-060, T-116
 """
 
 from __future__ import annotations
@@ -110,7 +110,12 @@ def find_iscc(
     environ: Mapping[str, str],
     is_file: Callable[[PureWindowsPath], bool],
 ) -> PureWindowsPath:
-    """Find Inno Setup's command-line compiler: the flag, then the ISCC variable, then the default folders."""
+    """Find Inno Setup's command-line compiler: the flag, then the ISCC variable, then the default folders.
+
+    The per-user folder comes last: it is where winget installs Inno Setup without administrator rights.
+
+    Owner: SV-Client · Task: T-116
+    """
     candidates: list[PureWindowsPath] = []
     for given in (explicit, environ.get(ISCC_ENV)):
         if given:
@@ -118,6 +123,8 @@ def find_iscc(
     for variable in ("ProgramFiles(x86)", "ProgramFiles"):
         if environ.get(variable):
             candidates.append(PureWindowsPath(environ[variable]) / "Inno Setup 6" / "ISCC.exe")
+    if environ.get("LOCALAPPDATA"):
+        candidates.append(PureWindowsPath(environ["LOCALAPPDATA"]) / "Programs" / "Inno Setup 6" / "ISCC.exe")
     for candidate in candidates:
         if is_file(candidate):
             return candidate
@@ -188,7 +195,7 @@ def render_texts(repo: Path) -> None:
     exe = repo / "dist" / SERVICE_NAME / f"{SERVICE_NAME}.exe"
     out = repo / "build" / "installer"
     _run([str(exe), "setup", "texts", "--out", str(out)], cwd=repo, what="render the consent and wizard texts")
-    for name in ("consent.txt", "messages.iss"):
+    for name in ("consent.rtf", "messages.iss"):
         if not (out / name).is_file():
             raise BuildError(f"`setup texts` did not write {name}.")
 
@@ -214,7 +221,9 @@ def build_installer(repo: Path, iscc_flag: str | None, *, skip_tray: bool = Fals
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point: 0 = built, 1 = a step failed, 2 = not on Windows."""
     parser = argparse.ArgumentParser(description="Build dist\\OGK-Setup.exe (Windows only).")
-    parser.add_argument("--iscc", help="path to ISCC.exe (default: the ISCC variable, then Program Files)")
+    parser.add_argument(
+        "--iscc", help="path to ISCC.exe (default: the ISCC variable, Program Files, then the per-user Programs folder)"
+    )
     parser.add_argument("--skip-tray", action="store_true", help="do not freeze or package the tray")
     options = parser.parse_args(argv)
     try:

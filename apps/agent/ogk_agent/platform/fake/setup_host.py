@@ -16,6 +16,7 @@ from ogk_agent.platform.setup_ports import (
     EXPECTED_RECOVERY_RESET_SEC,
     REG_DWORD,
     SID_SYSTEM,
+    AccountRow,
     ChildAccountStatus,
     PathSecurity,
     RegistryValue,
@@ -35,6 +36,7 @@ class FakeSetupHost:
         *,
         elevated: bool = True,
         accounts: dict[str, ChildAccountStatus] | None = None,
+        account_rows: list[AccountRow] | None = None,
         account_sids: dict[str, str] | None = None,
         machine_guid: str = "fake-machine",
         service: ServiceInfo | None = None,
@@ -47,6 +49,7 @@ class FakeSetupHost:
     ) -> None:
         self.elevated = elevated
         self.accounts: dict[str, ChildAccountStatus] = dict(accounts or {})
+        self.account_rows = list(account_rows or [])
         self._account_sids = dict(account_sids or {})
         self._machine_guid = machine_guid
         self.service = service or ServiceInfo(exists=False)
@@ -79,6 +82,15 @@ class FakeSetupHost:
         self.calls.append(("child_account_status",))
         self._check_fail("child_account_status")
         return self.accounts.get(account_name, "not_found")
+
+    def list_accounts(self) -> list[AccountRow]:
+        """Return a fresh list so callers cannot change the fake's stored rows.
+
+        Owner: SV-Client · Task: T-116
+        """
+        self.calls.append(("list_accounts",))
+        self._check_fail("list_accounts")
+        return list(self.account_rows)
 
     def machine_guid(self) -> str:
         """Return a stable identifier across fake setup runs."""
