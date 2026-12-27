@@ -24,6 +24,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PY = sys.executable
 UV = shutil.which("uv")
+FILE_ARGS_MAX = 24_000  # characters of file names per command, well under the Windows limit
 results: list[tuple[str, str]] = []
 
 
@@ -33,6 +34,23 @@ def run(name: str, cmd: list[str], *, needs: list[str] | None = None, cwd: Path 
         return True
     print(f"\n> {name}: {' '.join(cmd)}", flush=True)
     code = subprocess.call(cmd, cwd=cwd)
+    results.append((name, "OK" if code == 0 else f"FAIL ({code})"))
+    return code == 0
+
+
+def run_on_files(name: str, cmd: list[str], files: list[str]) -> bool:
+    """Run ``cmd`` over every file, in batches: Windows refuses a command line over 32 767 characters."""
+    batches: list[list[str]] = [[]]
+    size = 0
+    for file in files:
+        if size + len(file) + 3 > FILE_ARGS_MAX:  # 3: a space and two quotes
+            batches.append([])
+            size = 0
+        batches[-1].append(file)
+        size += len(file) + 3
+    print(f"\n> {name}: {' '.join(cmd)} <{len(files)} files in {len(batches)} batches>", flush=True)
+    codes = [subprocess.call([*cmd, *batch], cwd=ROOT) for batch in batches]
+    code = next((c for c in codes if c), 0)  # a killed batch is negative: still a failure
     results.append((name, "OK" if code == 0 else f"FAIL ({code})"))
     return code == 0
 
@@ -112,7 +130,7 @@ def cmd_check(a: argparse.Namespace) -> int:
         for p in (ROOT / d).rglob("*.py")
         if ".venv" not in p.parts
     ]
-    run("guard: forbidden code", [PY, "tools/guards/scan_files.py", *files])
+    run_on_files("guard: forbidden code", [PY, "tools/guards/scan_files.py"], files)
     if shutil.which("ruff") or UV:
         run("ruff lint", uvrun("ruff", "check", ".") if UV else ["ruff", "check", "."], needs=["pyproject.toml"])
         run(
