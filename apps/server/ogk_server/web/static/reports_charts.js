@@ -4,7 +4,21 @@
 (() => {
   const locale = document.documentElement.lang || "vi";
   const numFmt = new Intl.NumberFormat(locale);
-  const PALETTE = ["#2563eb", "#0ea5e9", "#10b981", "#f59e0b", "#ef4444", "#64748b"];
+
+  function chartColors() {
+    const cs = getComputedStyle(document.documentElement);
+    const get = (name, fallback) => (cs.getPropertyValue(name) || "").trim() || fallback;
+    const primary = get("--primary", "#1d6fa5");
+    const sky = get("--sky", "#5cb3e6");
+    return {
+      primary,
+      text: get("--text", "#0f2d42"),
+      muted: get("--text-muted", "#4a687d"),
+      axis: get("--border-soft", "#d8e6f0"),
+      track: get("--tonal", "#dcebf5"),
+      palette: [primary, sky, "#15803d", "#d97706", "#b91c1c", "#4a687d"],
+    };
+  }
 
   function setupCanvas(canvas, height) {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -35,14 +49,15 @@
     const step = plotW / labels.length;
     const barW = Math.max(14, Math.min(36, step * 0.58));
 
-    ctx.strokeStyle = "#e2e8f0";
+    const c = chartColors();
+    ctx.strokeStyle = c.axis;
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(pad.left, pad.top + plotH);
     ctx.lineTo(width - pad.right, pad.top + plotH);
     ctx.stroke();
 
-    ctx.font = "11px 'Segoe UI', system-ui, sans-serif";
+    ctx.font = "11px 'IBM Plex Mono', monospace";
     ctx.textAlign = "center";
     labels.forEach((lbl, i) => {
       const val = Number(values[i] || 0);
@@ -50,12 +65,12 @@
       const x = pad.left + i * step + (step - barW) / 2;
       const y = pad.top + plotH - h;
 
-      ctx.fillStyle = "#2563eb";
+      ctx.fillStyle = c.primary;
       ctx.fillRect(x, y, barW, Math.max(2, h));
 
-      ctx.fillStyle = "#334155";
+      ctx.fillStyle = c.text;
       ctx.fillText(numFmt.format(val), x + barW / 2, y - 6);
-      ctx.fillStyle = "#64748b";
+      ctx.fillStyle = c.muted;
       ctx.fillText(String(lbl).slice(0, 9), x + barW / 2, height - 12);
     });
   }
@@ -67,28 +82,29 @@
     const setup = setupCanvas(canvas, Math.max(160, labels.length * rowH + 16));
     if (!setup || !labels.length) return;
     const { ctx, width } = setup;
+    const c = chartColors();
 
     const labelW = Math.min(130, Math.floor(width * 0.4));
     const valW = 48;
     const plotW = Math.max(60, width - labelW - valW - 16);
     const maxVal = Math.max(1, ...values);
 
-    ctx.font = "12px 'Segoe UI', system-ui, sans-serif";
+    ctx.font = "12px 'Be Vietnam Pro', 'Segoe UI', sans-serif";
     labels.forEach((lbl, i) => {
       const val = Number(values[i] || 0);
       const y = 10 + i * rowH;
       const barW = (val / maxVal) * plotW;
 
-      ctx.fillStyle = "#0f172a";
+      ctx.fillStyle = c.text;
       ctx.textAlign = "left";
       ctx.fillText(String(lbl).slice(0, 18), 4, y + 16);
 
-      ctx.fillStyle = "#e2e8f0";
+      ctx.fillStyle = c.track;
       ctx.fillRect(labelW, y + 5, plotW, 14);
-      ctx.fillStyle = PALETTE[i % PALETTE.length];
+      ctx.fillStyle = c.palette[i % c.palette.length];
       ctx.fillRect(labelW, y + 5, barW, 14);
 
-      ctx.fillStyle = "#334155";
+      ctx.fillStyle = c.muted;
       ctx.textAlign = "right";
       ctx.fillText(numFmt.format(val), width - 4, y + 16);
     });
@@ -181,4 +197,5 @@
   bindRequestForms();
   bindDateStrip();
   window.addEventListener("resize", renderAllCharts);
+  window.addEventListener("ogk:theme-changed", renderAllCharts);
 })();
