@@ -24,9 +24,11 @@ import structlog
 from ogk_core.domain.policy import AppRule, BudgetView, Decision, Policy, ProcessInfo, Verdict
 
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
+from ogk_agent.modules.profile_scope import ProfileScope
 from ogk_agent.platform.ports import FileOwnerReader, ProcessMonitor, ProcessStart
 from ogk_agent.platform.session_signals import SessionInfo
 from ogk_agent.service.bus_messages import (
+    ActiveProfileChanged,
     AppBlocked,
     BudgetExhausted,
     BudgetsChanged,
@@ -332,6 +334,7 @@ class AppGuard(Module):
         self._sessions = session_info
         self._policy: Policy | None = None
         self._budgets = _ExhaustedBudgets()
+        self._scope = ProfileScope()
         self._use_poll = False
         self._monitor: ProcessMonitor | None = None
         self._watcher: asyncio.Task[None] | None = None
@@ -345,6 +348,7 @@ class AppGuard(Module):
         self._lifecycle = asyncio.Lock()
         self._evaluation = asyncio.Lock()
         # The Supervisor restarts the same instance, so listeners are registered once.
+        bus.subscribe(ActiveProfileChanged, self._on_profile)
         bus.subscribe(PolicyActivated, self._on_policy)
         bus.subscribe(BudgetsChanged, self._on_budgets_changed)
         bus.subscribe(BudgetExhausted, self._on_budget_exhausted)
@@ -447,7 +451,18 @@ class AppGuard(Module):
             await asyncio.sleep(self._rescan_interval)
             self._request_scan()
 
+    async def _on_profile(self, event: ActiveProfileChanged) -> None:
+        """Another child (or none) is at the PC: the previous rules must not end anything."""
+        if self._scope.switch(event):
+            self._policy, self._budgets = None, _ExhaustedBudgets()
+            self._scan_needed = False
+        else:
+            self._request_scan()  # same child, new session: the gate was closed until now
+
     async def _on_policy(self, event: PolicyActivated) -> None:
+        if not self._scope.accepts(event.policy.child_id):
+            return
+        self._scope.learn(event.policy.child_id)
         self._policy = event.policy
         self._request_scan()
 
@@ -456,10 +471,14 @@ class AppGuard(Module):
         self._request_scan()
 
     async def _on_budgets_changed(self, event: BudgetsChanged) -> None:
+        if not self._scope.accepts(event.child_id):
+            return
         self._budgets = _ExhaustedBudgets(frozenset(event.exhausted))
         self._request_scan()
 
     async def _on_budget_exhausted(self, event: BudgetExhausted) -> None:
+        if not self._scope.accepts(event.child_id):
+            return
         self._budgets = _ExhaustedBudgets(self._budgets.exhausted | {event.category})
         self._request_scan()
 
@@ -568,7 +587,7 @@ class AppGuard(Module):
         self._termination = asyncio.get_running_loop().run_in_executor(
             None, monitor.terminate, start.pid, start.create_time
         )
-        report = asyncio.create_task(self._report_termination(self._termination, plan.decision, plan.subject))
+        report = asyncio.create_task(self._report_termination(self._termination, plan))
         self._track(report)
         await asyncio.shield(report)
         self._termination = None
@@ -578,7 +597,7 @@ class AppGuard(Module):
         self._reports.add(task)
         task.add_done_callback(self._reports.discard)
 
-    async def _report_termination(self, termination: asyncio.Future[bool], decision: Decision, subject: str) -> None:
+    async def _report_termination(self, termination: asyncio.Future[bool], plan: _Plan) -> None:
         """Report a confirmed exit even if shutdown cancelled the watcher that started it.
 
         The publish is a separate task: a slow subscriber (for example the tray pipe) must not
@@ -590,7 +609,15 @@ class AppGuard(Module):
             log.warning("app_terminate_failed")
             return
         if terminated:
-            event = AppBlocked(subject, decision.category, decision.reason_code, decision.set_by)
+            decision, policy = plan.decision, plan.policy  # the rules that ended it, not today's
+            event = AppBlocked(
+                plan.subject,
+                decision.category,
+                decision.reason_code,
+                decision.set_by,
+                child_id=policy.child_id,
+                policy_id=policy.policy_id,
+            )
             self._track(asyncio.create_task(self.bus.publish(event)))
 
     async def _on_foreground(self, event: ForegroundReported) -> None:
@@ -598,8 +625,10 @@ class AppGuard(Module):
         monitor, watcher = self._monitor, self._watcher
         if monitor is None or watcher is None:
             return
+        epoch = self._scope.epoch
         category = await self._foreground_category(monitor, event.exe_name)
-        if self._watcher is watcher:
+        # The category came from one child's rules: it must not be charged to the next child.
+        if self._watcher is watcher and epoch == self._scope.epoch:
             await self.bus.publish(ForegroundChanged(event.exe_name, category))
 
     async def _foreground_category(self, monitor: ProcessMonitor, name: str) -> str:

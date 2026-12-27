@@ -19,6 +19,7 @@ from ogk_agent.modules.base import AgentContext, HealthReport, Module
 from ogk_agent.modules.dns_guard.pipeline import Verdict
 from ogk_agent.modules.subjects import normalize_domain, sanitize_app_name, usage_subject
 from ogk_agent.service.bus_messages import (
+    ActiveProfileChanged,
     AppBlocked,
     ChildRequested,
     DomainBlocked,
@@ -89,19 +90,24 @@ class EventRecorder(Module):
         *,
         device_id: str | UUID | None = None,
         child_id: str | UUID | None = None,
+        accepts: Callable[[str], bool] | None = None,
     ) -> None:
         super().__init__(bus, ctx)
         self._outbox = outbox
         self._device_id = _uuid(device_id)
         self._child_id = _uuid(child_id)
+        self._shared = child_id is None  # several children: a report nobody owns is not guessed
+        self._accepts = accepts
         self._policy_id: UUID | None = None
         self._domain_rules: tuple[DomainRule, ...] = ()
         self._app_rules: tuple[AppRule, ...] = ()
+        self._policies: dict[UUID, tuple[UUID, tuple[DomainRule, ...], tuple[AppRule, ...]]] = {}
         self._new_id = UUID7Generator()
         self._running = False
-        self._recent: dict[tuple[EventType, str], float] = {}
-        self._last_lock: tuple[str, str, float] | None = None
+        self._recent: dict[tuple[UUID, EventType, str], float] = {}
+        self._last_lock: dict[UUID, tuple[str, str, float]] = {}
         for event_type in (
+            ActiveProfileChanged,
             AppBlocked,
             DomainBlocked,
             QuotaWarning,
@@ -125,38 +131,78 @@ class EventRecorder(Module):
         return HealthReport(ok=True, code=self._outbox.health_code)
 
     async def _on_event(self, event: object) -> None:
-        # Policy changes must apply even while collection is stopped.
+        # Policy and active-profile changes must apply even while collection is stopped.
+        if isinstance(event, ActiveProfileChanged):
+            self._apply_active_child(_uuid(event.child_id))
+            return
         if isinstance(event, PolicyActivated):
-            policy = event.policy
-            self._policy_id = _policy_uuid(policy.policy_id)
-            self._domain_rules = policy.domain_rules
-            self._app_rules = policy.app_rules
+            self._apply_policy(event)
             return
         if not self._running:
             return
+        if isinstance(event, ChildRequested) and self._shared and event.child_id is None:
+            return
+        child_id, policy_id = self._capture_context(event)
         match event:
             case AppBlocked(exe_name=name):
-                self._record_throttled("blocked_app", sanitize_app_name(name) or "unknown")
+                self._record_throttled("blocked_app", sanitize_app_name(name) or "unknown", child_id, policy_id)
             case DomainBlocked(domain=domain):
-                self._record_throttled("blocked_domain", normalize_domain(domain) or "unknown")
+                self._record_throttled("blocked_domain", normalize_domain(domain) or "unknown", child_id, policy_id)
             case QuotaWarning():
-                self._record("quota_warning", "quota")
+                self._record("quota_warning", "quota", child_id, policy_id)
             case LockRequested():
-                self._record_lock(event)
+                self._record_lock(event, child_id, policy_id)
             case UnlockGranted(source=source):
-                self._last_lock = None  # the lock episode ended either way
+                if child_id is not None:
+                    self._last_lock.pop(child_id, None)  # the lock episode ended either way
                 if source == "command":  # a new day lifts the lock without any parent decision
-                    self._record("override_granted", "override")
+                    self._record("override_granted", "override", child_id, policy_id)
             case ChildRequested():
-                self._record_throttled("unlock_request", self._request_subject(event))
+                self._record_throttled("unlock_request", self._request_subject(event, child_id), child_id, policy_id)
 
-    def _request_subject(self, event: ChildRequested) -> str:
+    def _apply_active_child(self, child_id: UUID | None) -> None:
+        self._child_id = child_id
+        cached = self._policies.get(child_id) if child_id is not None else None
+        if cached is not None:
+            self._policy_id, self._domain_rules, self._app_rules = cached
+        else:
+            self._policy_id, self._domain_rules, self._app_rules = None, (), ()
+
+    def _apply_policy(self, event: PolicyActivated) -> None:
+        policy = event.policy
+        pid = _policy_uuid(policy.policy_id)
+        cid = _uuid(policy.child_id)
+        if cid is not None:
+            self._policies[cid] = (pid, policy.domain_rules, policy.app_rules)
+        if cid is None or cid == self._child_id:
+            self._policy_id = pid
+            self._domain_rules = policy.domain_rules
+            self._app_rules = policy.app_rules
+
+    def _capture_context(self, event: object) -> tuple[UUID | None, UUID | None]:
+        """Freeze the child and policy active when `event` was captured (T-084 §2)."""
+        explicit_child = _uuid(getattr(event, "child_id", None))
+        child_id = explicit_child if explicit_child is not None else self._child_id
+        explicit_policy = getattr(event, "policy_id", None)
+        if explicit_policy is not None:
+            return child_id, _policy_uuid(explicit_policy)
+        if child_id is None:
+            return None, None
+        cached = self._policies.get(child_id)
+        if cached is not None:
+            return child_id, cached[0]
+        return child_id, self._policy_id if child_id == self._child_id else None
+
+    def _request_subject(self, event: ChildRequested, child_id: UUID | None = None) -> str:
         if event.kind == "more_time":
             return "more_time"
+        cached = self._policies.get(child_id) if child_id is not None else None
+        domain_rules = cached[1] if cached is not None else self._domain_rules
+        app_rules = cached[2] if cached is not None else self._app_rules
         domain = normalize_domain(event.subject)
         if domain is not None:
             domain_rule = max(
-                (rule for rule in self._domain_rules if rule.matches(domain)),
+                (rule for rule in domain_rules if rule.matches(domain)),
                 key=lambda rule: len(rule.suffix),
                 default=None,
             )
@@ -166,7 +212,7 @@ class EventRecorder(Module):
         app = sanitize_app_name(event.subject)
         if app is not None:
             proc = ProcessInfo(app, None)
-            app_rule = next((rule for rule in self._app_rules if rule.matches(proc)), None)
+            app_rule = next((rule for rule in app_rules if rule.matches(proc)), None)
             if app_rule is not None:
                 return sanitize_app_name(app_rule.exe_name) or "wrong_block"
         return "wrong_block"
@@ -185,6 +231,10 @@ class EventRecorder(Module):
         """Write site activity using the same batch transaction as foreground usage."""
         self._record_buckets(buckets, "domain_query")
 
+    def _erased(self, child_id: UUID) -> bool:
+        """Whether this child's data was (or is being) deleted from the PC."""
+        return self._accepts is not None and not self._accepts(str(child_id))
+
     def _record_buckets(self, buckets: Sequence[ClosedBucket], kind: EventType) -> None:
         if self._device_id is None:
             return
@@ -197,7 +247,7 @@ class EventRecorder(Module):
                 if kind == "domain_query"
                 else usage_subject(bucket.subject, allow_other=True)
             )
-            if child_id is None or subject is None or bucket.seconds <= 0:
+            if child_id is None or subject is None or bucket.seconds <= 0 or self._erased(child_id):
                 continue
             events.append(
                 UsageEvent(
@@ -216,7 +266,9 @@ class EventRecorder(Module):
         except sqlite3.Error:
             log.warning("outbox_write_failed")  # a code only: the error text could contain a program name
 
-    def _record_throttled(self, kind: EventType, subject: str) -> None:
+    def _record_throttled(self, kind: EventType, subject: str, child_id: UUID | None, policy_id: UUID | None) -> None:
+        if child_id is None:
+            return
         now = self.ctx.clock.monotonic()
         # The oldest entry is first. Expire old keys so the map only keeps recent events.
         while self._recent:
@@ -224,13 +276,15 @@ class EventRecorder(Module):
             if now - self._recent[oldest] < _REPEAT_LIMIT_SEC:
                 break
             del self._recent[oldest]
-        key = kind, subject.lower()
-        if key not in self._recent and self._record(kind, subject):
+        key = child_id, kind, subject.lower()
+        if key not in self._recent and self._record(kind, subject, child_id, policy_id):
             self._recent[key] = now
 
-    def _record_lock(self, event: LockRequested) -> None:
+    def _record_lock(self, event: LockRequested, child_id: UUID | None, policy_id: UUID | None) -> None:
+        if child_id is None:
+            return
         now = self.ctx.clock.monotonic()
-        previous = self._last_lock
+        previous = self._last_lock.get(child_id)
         if previous is not None:
             reason, setter, last_seen = previous
             if (reason, setter) == (event.reason_code, event.set_by):
@@ -238,13 +292,13 @@ class EventRecorder(Module):
                 if reason == "parent_lock":
                     return
                 if now - last_seen < _LOCK_IDLE_SEC:
-                    self._last_lock = reason, setter, now
+                    self._last_lock[child_id] = reason, setter, now
                     return
-        if self._record("locked", event.reason_code):
-            self._last_lock = event.reason_code, event.set_by, now
+        if self._record("locked", event.reason_code, child_id, policy_id):
+            self._last_lock[child_id] = event.reason_code, event.set_by, now
 
-    def _record(self, kind: EventType, subject: str) -> bool:
-        if self._device_id is None or self._child_id is None or self._policy_id is None:
+    def _record(self, kind: EventType, subject: str, child_id: UUID | None, policy_id: UUID | None) -> bool:
+        if self._device_id is None or child_id is None or policy_id is None or self._erased(child_id):
             return False
         now = self.ctx.trusted_time.now()
         self._outbox.add(
@@ -252,11 +306,11 @@ class EventRecorder(Module):
                 eid=self._new_id(now),
                 ts=now,
                 device_id=self._device_id,
-                child_id=self._child_id,
+                child_id=child_id,
                 type=kind,
                 subject=subject,
                 duration_sec=0,
-                policy_id=self._policy_id,
+                policy_id=policy_id,
             )
         )
         return True

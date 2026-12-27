@@ -639,6 +639,16 @@ async def test_t102_sync_with_dev_server_over_gzip(tmp_path: Path) -> None:
         outbox.close()
 
 
+def test_dev_command_can_target_one_bound_child() -> None:
+    state = DevServerState()
+    device, first, second = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    state.register_device(device, first)
+    state.devices[device].child_ids = [first, second]
+    assert state.issue_command(device, "lock", child_id=second).body["child_id"] == str(second)
+    with pytest.raises(LookupError):
+        state.issue_command(device, "lock", child_id=uuid.uuid4())
+
+
 def test_f1_1_provision_writes_the_lock_mode_only_when_asked(tmp_path: Path) -> None:
     """The bundle picks how a PC locks; by default nothing is written, so the service keeps its own default."""
     ca = generate_dev_ca(tmp_path / "ca")

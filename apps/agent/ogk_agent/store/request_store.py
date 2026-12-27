@@ -130,8 +130,9 @@ class RequestStore:
 
         Owner: SV-Client · Task: T-100
         """
-        for spare in self._path.parent.glob(f"{self._path.name}.corrupt-*"):
-            spare.unlink(missing_ok=True)
+        for pattern in (f"{self._path.name}.corrupt-*", f".{self._path.name}-*.tmp"):  # and half-written saves
+            for spare in self._path.parent.glob(pattern):
+                spare.unlink(missing_ok=True)
 
     def _quarantine(self) -> None:
         """Move the damaged file aside (kept for diagnosis) and forget the oldest spare copies."""

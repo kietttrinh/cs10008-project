@@ -47,6 +47,7 @@ class TrayConversation:
         answer_today: Callable[[Callable[[ipc.TodayReport], bool]], bool],
         query_min_interval_sec: float,
         clock: Clock,
+        attribute: Callable[[object], object | None] | None = None,
         answer_changes: ChangesSource | None = None,
     ) -> None:
         self._bus = bus
@@ -57,6 +58,7 @@ class TrayConversation:
         self._answer_today = answer_today
         self._query_min_interval = query_min_interval_sec
         self._clock = clock
+        self._attribute = attribute  # says which child a report is for; None from it drops it
         self._answer_changes = answer_changes
         # When each view's last query was ADMITTED. One entry per view, so a quick `today` query can never
         # make the service ignore a `changes` query (and the other way round).
@@ -123,6 +125,8 @@ class TrayConversation:
             return  # "rules" is accepted and not answered (another task)
         session_id = self._link.session_id
         event = None if message is None or session_id is None else bus_event(message, session_id)
+        if event is not None and self._attribute is not None:
+            event = self._attribute(event)
         if event is None:
             self._note_drop()
             return
