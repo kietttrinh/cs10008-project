@@ -93,9 +93,17 @@ router = APIRouter(route_class=DashboardPageRoute)
 class Page:
     """What every page needs: the request, the session, the parent's children. One per request."""
 
-    def __init__(self, request: Request, session: SessionContext, children: list[ChildSummaryVM]) -> None:
+    def __init__(
+        self,
+        request: Request,
+        session: SessionContext,
+        children: list[ChildSummaryVM],
+        *,
+        account_name: str = "",
+    ) -> None:
         self.request = request
         self.children = children
+        self.account_name = account_name
         self.locale = request_locale(
             request, parent_locale=session.parent.locale, query_lang=request.query_params.get("lang")
         )
@@ -120,6 +128,7 @@ class Page:
             "csrf_token": self._csrf,
             "next_path": current_next_url(self.request),
             "signed_in": True,
+            "account_name": self.account_name,
             "api_mode": True,
             "lang_qs": "",
         }
@@ -135,7 +144,12 @@ async def dashboard_page(
     actor: Actor = Depends(current_parent),  # noqa: B008
     uow: UnitOfWork = Depends(get_read_uow),  # noqa: B008
 ) -> Page:
-    return Page(request, session, await ListChildren(uow, request.app.state.field_cipher)(actor))
+    return Page(
+        request,
+        session,
+        await ListChildren(uow, request.app.state.field_cipher)(actor),
+        account_name=actor.display or "",
+    )
 
 
 def _fmt_local_dt(raw: str, tr: Translator, zone: tzinfo) -> str:
