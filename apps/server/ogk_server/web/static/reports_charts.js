@@ -10,13 +10,14 @@
     const get = (name, fallback) => (cs.getPropertyValue(name) || "").trim() || fallback;
     const primary = get("--primary", "#1d6fa5");
     const sky = get("--sky", "#5cb3e6");
+    const other = get("--chart-other", "#7c6fd6");
     return {
       primary,
       text: get("--text", "#0f2d42"),
       muted: get("--text-muted", "#4a687d"),
       axis: get("--border-soft", "#d8e6f0"),
       track: get("--tonal", "#dcebf5"),
-      palette: [primary, sky, "#15803d", "#d97706", "#b91c1c", "#4a687d"],
+      palette: [primary, sky, "#15803d", "#d97706", "#b91c1c", other],
     };
   }
 

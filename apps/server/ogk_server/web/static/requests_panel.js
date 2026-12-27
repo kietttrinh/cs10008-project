@@ -115,7 +115,7 @@
       }
       if (resp.ok) {
         message = (decision === "approved" ? panel().dataset.msgApproved : panel().dataset.msgRejected) || "";
-        level = "success";
+        level = decision === "approved" ? "success" : "error";
       } else {
         message = errorText(resp.status, (await resp.json().catch(() => ({}))).code);
       }

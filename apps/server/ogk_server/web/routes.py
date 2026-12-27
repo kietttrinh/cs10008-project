@@ -744,13 +744,14 @@ async def demo_request_decide(
         devices=base.devices,
     )
     toast_key = "dash.reports.req_approved_toast" if decision == "approve" else "dash.reports.req_rejected_toast"
+    toast_level = "success" if decision == "approve" else "error"
     resp = templates.TemplateResponse(
         request=request,
         name="_requests.html",
         context={
             "display": present_today(updated, tr),
             "urls": DEMO_URLS,
-            "partial_toast": ToastVM(level="success", message_key=toast_key),
+            "partial_toast": ToastVM(level=toast_level, message_key=toast_key),
             "lang_qs": f"?lang={qlang}" if qlang else "",
             "t": tr.t,
             "fmt": tr,

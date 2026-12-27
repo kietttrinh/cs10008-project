@@ -73,8 +73,9 @@
   --primary-hover: #165580;
   --primary-text: #165580;
   --sky: #5cb3e6;
+  --chart-other: #7c6fd6;
   --open-bg: #dcebf5;
-  --open-border: #1d6fa5;
+  --open-border: #165580;
   --closed-bg: #e6eef4;
   --closed-border: #bdd6e6;
 
@@ -110,8 +111,9 @@
   --primary-hover: #247cb8;
   --primary-text: #7ac7f2;
   --sky: #5cb3e6;
+  --chart-other: #9b8fe8;
   --open-bg: #1c354a;
-  --open-border: #5cb3e6;
+  --open-border: #7ac7f2;
   --closed-bg: #162a3b;
   --closed-border: #2b4a63;
 
@@ -426,7 +428,7 @@ input:focus, select:focus {
   border: 1px solid var(--border);
 }
 
-.swatch-open { background: var(--open-bg); border-color: var(--open-border); }
+.swatch-open { background: var(--open-bg); border: 2px solid var(--open-border); }
 .swatch-closed { background: var(--closed-bg); border-color: var(--closed-border); }
 
 .grid-scroll {
@@ -481,7 +483,7 @@ input:focus, select:focus {
 
 .sched-cell[aria-pressed="true"] {
   background: var(--open-bg);
-  border-color: var(--open-border);
+  border: 2px solid var(--open-border);
 }
 
 .sched-cell:focus-visible {

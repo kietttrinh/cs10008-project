@@ -209,6 +209,7 @@ def _phase_icon_colors(p: theme.Palette) -> dict[str, str]:
 _VIEW_ICONS = {"today": "chart-column", "rules": "scroll-text", "changes": "bell"}
 _REQ_ICONS = {"more_time": "clock", "wrong_block": "hand"}
 _SEGMENT_COLORS = {"study": theme.PRIMARY, "play": "#D97706", "other": theme.SKY}
+_SEGMENT_COLORS_DARK = {"study": theme.PRIMARY, "play": "#F0A94E", "other": theme.SKY}
 _LEGEND_NAMES = {"study": "legendStudy", "play": "legendPlay", "other": "legendOther"}
 
 
@@ -220,11 +221,13 @@ class SegmentedTimeBar(QWidget):
         self.segments: tuple[BarSegment, ...] = ()
         self.remaining_label = ""
         self._track_color = theme.LIGHT_PALETTE.TONAL
+        self._colors = _SEGMENT_COLORS
         self.setFixedHeight(12)
         self.setMouseTracking(True)
 
-    def set_track_color(self, color: str) -> None:
+    def set_track_color(self, color: str, *, dark: bool = False) -> None:
         self._track_color = color
+        self._colors = _SEGMENT_COLORS_DARK if dark else _SEGMENT_COLORS
         self.update()
 
     def set_segments(self, segments: tuple[BarSegment, ...], remaining_label: str = "") -> None:
@@ -272,7 +275,7 @@ class SegmentedTimeBar(QWidget):
         painter.fillRect(0, 0, w, h, QColor(self._track_color))
 
         for start, end, seg in self._segment_spans(float(w)):
-            painter.fillRect(QRectF(start, 0, end - start, h), QColor(_SEGMENT_COLORS.get(seg.kind, theme.MUTED)))
+            painter.fillRect(QRectF(start, 0, end - start, h), QColor(self._colors.get(seg.kind, theme.MUTED)))
         painter.end()
 
 
@@ -616,7 +619,7 @@ class TrayPopup(QWidget):
         p = theme.palette(dark)
         theme.apply_stylesheet(self, _build_popup_stylesheet(p))
         theme.apply_stylesheet(self.theme_menu, _build_popup_stylesheet(p))
-        self.time_bar.set_track_color(p.TONAL)
+        self.time_bar.set_track_color(p.TONAL, dark=dark)
         self.theme_btn.setIcon(icons.render_icon(_THEME_ICONS.get(mode, "monitor"), 14, p.PRIMARY_TEXT))
         for mode_key, act in self.theme_actions.items():
             act.setChecked(mode_key == mode)
