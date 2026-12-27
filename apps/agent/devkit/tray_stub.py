@@ -7,7 +7,7 @@ used until the real tray (T-022) exists and is never packaged.
 Run it in the CHILD's session, from the repository root, while the agent runs:
     .venv\Scripts\python.exe apps\agent\devkit\tray_stub.py
 
-Owner: SV-Client · Task: T-015, T-090
+Owner: SV-Client · Task: T-015, T-090, T-098
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ from pydantic import ValidationError
 
 _REPORT_SEC = 1.0
 _QUERY_SEC = 30.0
+_CHANGES_QUERY_SEC = 5.0  # the service answers one changes query per 5 s; asking faster would only be dropped
 _POLL_SEC = 0.2
 _UNLOCK_ATTEMPT = b'{"type":"unlock"}'  # not part of the contract: the service must drop it
 
@@ -41,7 +42,7 @@ class Desktop(Protocol):
 class TrayStub:
     """One client of the pipe, driven by `step`. It decides nothing about any rule.
 
-    Owner: SV-Client · Task: T-015, T-090
+    Owner: SV-Client · Task: T-015, T-090, T-098
     """
 
     def __init__(
@@ -55,6 +56,7 @@ class TrayStub:
         max_locks: int | None = 2,
         send_unlock: bool = False,
         ask_today: bool = False,
+        ask_changes: bool = False,
     ) -> None:
         self._client = client
         self._desktop = desktop
@@ -64,11 +66,13 @@ class TrayStub:
         self._max_locks = max_locks
         self._send_unlock = send_unlock
         self._ask_today = ask_today
+        self._ask_changes = ask_changes
         self._locks = 0
         self._connected = False
         self._buffer = bytearray()
         self._reported_at: float | None = None
         self._asked_at: float | None = None
+        self._changes_asked_at: float | None = None
 
     def step(self, now: float) -> bool:
         """Connect if needed, report when due and read. False without a working pipe."""
@@ -81,6 +85,11 @@ class TrayStub:
             if self._ask_today and (self._asked_at is None or now - self._asked_at >= _QUERY_SEC):
                 self._send(ipc.QueryView(view="today"))
                 self._asked_at = now
+            if self._ask_changes and (
+                self._changes_asked_at is None or now - self._changes_asked_at >= _CHANGES_QUERY_SEC
+            ):
+                self._send(ipc.QueryView(view="changes"))
+                self._changes_asked_at = now
             self._read()
         except OSError as error:
             code = str(error)
@@ -99,6 +108,7 @@ class TrayStub:
         self._buffer.clear()
         self._reported_at = None
         self._asked_at = None
+        self._changes_asked_at = None
         self._send(ipc.Hello(session_id=self._session_id, tray_version="stub"))
         self._connected = True
         self._print("connected")
@@ -145,6 +155,9 @@ class TrayStub:
             seconds = sum(item.seconds for item in message.items)
             self._print(f"received=today items={len(message.items)} seconds={seconds}")
             return
+        if isinstance(message, ipc.PolicyChanges):
+            self._print_changes(message)
+            return
         # Codes only: the app or site name in a decision is not printed.
         decision = getattr(message, "decision", None)
         reason = f" reason={decision.reason_code}" if decision is not None else ""
@@ -153,6 +166,14 @@ class TrayStub:
             self._lock()
         elif isinstance(message, ipc.ShowLockScreen):
             self._send(ipc.LockScreenShown(generation=message.generation))  # no window: a test ack
+
+    def _print_changes(self, message: ipc.PolicyChanges) -> None:
+        """Print how many items arrived and the codes of the newest and the oldest. No names, no targets."""
+        if not message.items:
+            self._print("received=changes items=0")
+            return
+        first, last = message.items[0].action_code, message.items[-1].action_code
+        self._print(f"received=changes items={len(message.items)} first={first} last={last}")
 
     def _lock(self) -> None:
         if self._desktop.sample_activity()[0] is None:
@@ -182,7 +203,12 @@ def run(stub: TrayStub, *, clock: Callable[[], float] = time.monotonic, sleep: C
 
 
 def _windows_stub(
-    max_locks: int, send_unlock: bool, *, allow_any_server: bool = False, ask_today: bool = False
+    max_locks: int,
+    send_unlock: bool,
+    *,
+    allow_any_server: bool = False,
+    ask_today: bool = False,
+    ask_changes: bool = False,
 ) -> TrayStub:
     from ogk_agent.platform.windows.foreground import WindowsForegroundReader
     from ogk_agent.platform.windows.lock import WindowsLocker
@@ -201,6 +227,7 @@ def _windows_stub(
         max_locks=max_locks or None,
         send_unlock=send_unlock,
         ask_today=ask_today,
+        ask_changes=ask_changes,
     )
 
 
@@ -218,6 +245,11 @@ def main(
         "--ask-today", action="store_true", help="ask for today's usage on connect and every 30 seconds"
     )
     parser.add_argument(
+        "--ask-changes",
+        action="store_true",
+        help="ask for the rule-change history on connect and every 5 seconds (prints counts and codes only)",
+    )
+    parser.add_argument(
         "--allow-any-server",
         action="store_true",
         help="dev only: accept a pipe owned by any user (for a service run from a normal console)",
@@ -231,7 +263,11 @@ def main(
         # Make it obvious in the console that anti-squatting server verification is off.
         print("tray_stub: warning=pipe_owner_check_disabled (dev only: accepts any pipe owner)", flush=True)
     factory = build_stub if build_stub is not None else _windows_stub
-    stub = factory(args.max_locks, args.send_unlock, allow_any_server=args.allow_any_server, ask_today=args.ask_today)
+    # Passed only when set, so a factory written before this flag existed keeps working.
+    extra = {"ask_changes": True} if args.ask_changes else {}
+    stub = factory(
+        args.max_locks, args.send_unlock, allow_any_server=args.allow_any_server, ask_today=args.ask_today, **extra
+    )
     return run(stub, sleep=sleep)
 
 
