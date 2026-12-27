@@ -14,16 +14,19 @@ import argparse
 import logging
 import sys
 from collections.abc import Sequence
+from contextlib import ExitStack, suppress
 from pathlib import Path
 
 import structlog
 
-from ogk_agent.modules.dns_config import BACKUP_FILENAME, DnsBackup
+from ogk_agent.modules.dns_config import BACKUP_FILENAME, DnsBackup, restore_adapters
 from ogk_agent.platform.ports import DohBlocker, SecretStore, SystemDnsConfigurator
 from ogk_agent.platform.setup_ports import SetupHost
 from ogk_agent.service.logging_setup import drop_private_keys
 from ogk_agent.service.paths import resolve_service_data_dir
+from ogk_agent.setup.add_child import run_add_child
 from ogk_agent.setup.apply import run_apply
+from ogk_agent.setup.pair import recover_after_failure, run_pair
 from ogk_agent.setup.preflight import run_preflight
 from ogk_agent.setup.remove import DEFAULT_VERIFY_HOST, run_remove
 from ogk_agent.setup.result import StepResult, default_install_dir
@@ -35,7 +38,7 @@ class _SetupArgumentParser(argparse.ArgumentParser):
     """Raise `ValueError` instead of exiting so `run_setup_cli` prints the RESULT contract."""
 
     def error(self, message: str) -> None:  # type: ignore[override]
-        raise ValueError(message)
+        raise ValueError("setup_usage")
 
 
 def _build_parser() -> _SetupArgumentParser:
@@ -48,6 +51,7 @@ def _build_parser() -> _SetupArgumentParser:
     p_pre = sub.add_parser("preflight", add_help=False)
     p_pre.add_argument("--child", required=True)
     p_pre.add_argument("--bundle", type=Path, default=None)
+    p_pre.add_argument("--connection", type=Path, default=None)
 
     sub.add_parser("stop", add_help=False)
 
@@ -55,6 +59,15 @@ def _build_parser() -> _SetupArgumentParser:
     p_apply.add_argument("--child", required=True)
     p_apply.add_argument("--bundle", type=Path, default=None)
     p_apply.add_argument("--reprovision", action="store_true")
+
+    p_pair = sub.add_parser("pair", add_help=False, allow_abbrev=False)
+    p_pair.add_argument("--child", required=True, type=Path, metavar="ACCOUNT_FILE")
+    p_pair.add_argument("--connection", required=True, type=Path)
+    p_pair.add_argument("--code-file", required=True, type=Path)
+
+    p_add = sub.add_parser("add-child", add_help=False, allow_abbrev=False)
+    p_add.add_argument("--child", required=True, type=Path, metavar="ACCOUNT_FILE")
+    p_add.add_argument("--code-file", required=True, type=Path)
 
     p_remove = sub.add_parser("remove", add_help=False)
     p_remove.add_argument("--verify-host", default=DEFAULT_VERIFY_HOST)
@@ -154,6 +167,7 @@ def _dispatch_windows_step(
             install_dir=install_dir,
             data_dir=data_dir,
             bundle_dir=parsed.bundle,
+            connection_dir=parsed.connection,
         )
     if parsed.step == "stop":
         return run_stop(host=host, install_dir=install_dir)
@@ -178,6 +192,117 @@ def _dispatch_windows_step(
     )
 
 
+# The steps that receive the account and the code in private files.
+_PRIVATE_FILE_STEPS = frozenset({"pair", "add-child"})
+
+
+def _pair_input_paths(argv: Sequence[str]) -> list[Path]:
+    """Find private input files even if parsing or loading the Windows host fails."""
+    if not argv or argv[0] not in _PRIVATE_FILE_STEPS:
+        return []
+    paths = []
+    for index, argument in enumerate(argv[1:], start=1):
+        flag, separator, value = argument.partition("=")
+        if flag in {"--child", "--code-file"}:
+            if not separator and index + 1 < len(argv):
+                value = argv[index + 1]
+            if value and (separator or not value.startswith("-")):
+                paths.append(Path(value))
+    return paths
+
+
+def _read_account_file(path: Path) -> str | None:
+    """The account name, or None when the file is missing or does not hold one. The file is removed."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        with path.open("rb") as stream:
+            account = stream.read(1025).decode("utf-8-sig").strip()
+        path.unlink()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return account if account and len(account) <= 256 and account.isprintable() else None
+
+
+def _pair_cli(
+    parsed: argparse.Namespace,
+    *,
+    host: SetupHost,
+    secret_store: SecretStore | None,
+    dns_configurator: SystemDnsConfigurator | None,
+    install_dir: Path,
+    data_dir: Path,
+) -> StepResult:
+    """Pass the account by file so the process list never displays its name."""
+
+    def restore_dns() -> None:
+        backup_path = data_dir / BACKUP_FILENAME
+        if backup_path.is_file():
+            restore_adapters(dns_configurator or _load_default_dns(), DnsBackup(backup_path))
+
+    account = _read_account_file(parsed.child)
+    if account is None:
+        if parsed.step == "pair":  # the wizard stopped the service before this step, as for every other refusal
+            recover_after_failure(host, data_dir, restore_dns)
+        return StepResult(1, "child_not_found", "installer.child_not_found")
+
+    if parsed.step == "add-child":
+        return run_add_child(
+            host=host,
+            child_account=account,
+            install_dir=install_dir,
+            data_dir=data_dir,
+            code_file=parsed.code_file,
+        )
+
+    return run_pair(
+        host=host,
+        child_account=account,
+        install_dir=install_dir,
+        data_dir=data_dir,
+        connection_dir=parsed.connection,
+        code_file=parsed.code_file,
+        secret_store=secret_store or _load_default_secrets(data_dir),
+        restore_dns=restore_dns,
+    )
+
+
+def _remove_pair_input(path: Path) -> None:
+    """Try to delete a temporary input without masking an error about that input."""
+    with suppress(OSError):
+        path.unlink(missing_ok=True)
+
+
+def _run_pair_cli(
+    argv: Sequence[str],
+    *,
+    platform: str,
+    host: SetupHost | None,
+    dns_configurator: SystemDnsConfigurator | None,
+    secret_store: SecretStore | None,
+    install_dir: Path | None,
+    data_dir: Path | None,
+) -> StepResult:
+    """Own both temporary files from invocation through dispatch, including early exits."""
+    with ExitStack() as cleanup:
+        for path in _pair_input_paths(argv):
+            cleanup.callback(_remove_pair_input, path)
+        try:
+            parsed = _build_parser().parse_args(list(argv))
+        except ValueError:
+            return StepResult(2, "usage", "installer.usage")
+        if platform != "win32" and host is None:
+            return StepResult(2, "windows_only", "installer.usage")
+        return _pair_cli(
+            parsed,
+            host=host if host is not None else _load_default_host(),
+            dns_configurator=dns_configurator,
+            secret_store=secret_store,
+            install_dir=install_dir if install_dir is not None else default_install_dir(),
+            data_dir=data_dir if data_dir is not None else resolve_service_data_dir(platform=platform),
+        )
+
+
 def run_setup_cli(
     argv: Sequence[str],
     *,
@@ -195,15 +320,44 @@ def run_setup_cli(
     """
     _reconfigure_utf8_streams()
     _configure_stderr_logging()
+    if argv and argv[0] in _PRIVATE_FILE_STEPS:
+        try:
+            result = _run_pair_cli(
+                argv,
+                platform=platform,
+                host=host,
+                dns_configurator=dns_configurator,
+                secret_store=secret_store,
+                install_dir=install_dir,
+                data_dir=data_dir,
+            )
+        except Exception:
+            result = StepResult(1, "apply_error", "installer.apply_failed", {"code": "apply_error"})
+        return _emit(result)
+    result = _run_legacy_cli(argv, platform, host, dns_configurator, doh_blocker, secret_store, install_dir, data_dir)
+    return _emit(result)
+
+
+def _run_legacy_cli(
+    argv: Sequence[str],
+    platform: str,
+    host: SetupHost | None,
+    dns_configurator: SystemDnsConfigurator | None,
+    doh_blocker: DohBlocker | None,
+    secret_store: SecretStore | None,
+    install_dir: Path | None,
+    data_dir: Path | None,
+) -> StepResult:
+    """Dispatch the existing bundle and maintenance commands."""
     try:
         parsed = _build_parser().parse_args(list(argv))
     except ValueError:
-        return _emit(StepResult(2, "usage", "installer.usage"))
+        return StepResult(2, "usage", "installer.usage")
     if parsed.step == "texts":
-        return _emit(_run_texts_step(parsed.out))
+        return _run_texts_step(parsed.out)
     if platform != "win32" and host is None:
-        return _emit(StepResult(2, "windows_only", "installer.usage"))
-    result = _dispatch_windows_step(
+        return StepResult(2, "windows_only", "installer.usage")
+    return _dispatch_windows_step(
         parsed,
         host=host if host is not None else _load_default_host(),
         dns_configurator=dns_configurator,
@@ -212,4 +366,3 @@ def run_setup_cli(
         install_dir=install_dir if install_dir is not None else default_install_dir(),
         data_dir=data_dir if data_dir is not None else resolve_service_data_dir(platform=platform),
     )
-    return _emit(result)

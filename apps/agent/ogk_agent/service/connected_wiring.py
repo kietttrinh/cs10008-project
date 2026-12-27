@@ -30,7 +30,6 @@ from ogk_agent.modules.command_body import CommandBody
 from ogk_agent.modules.command_channel import ChannelEndpoint, CommandChannel
 from ogk_agent.modules.command_intake import Acknowledge, AckResult, CommandIntake
 from ogk_agent.modules.command_registry import (
-    AddMinutesCommand,
     Command,
     CommandNotApplied,
     CommandRegistry,
@@ -47,6 +46,7 @@ from ogk_agent.modules.domain_query_usage import DomainQueryUsage
 from ogk_agent.modules.event_recorder import EventRecorder
 from ogk_agent.modules.policy_engine import PolicyEngine
 from ogk_agent.modules.reporting_gate import ReportingGate
+from ogk_agent.modules.rule_changes import RuleChangeRecorder
 from ogk_agent.modules.screen_time import ScreenTimeMeter
 from ogk_agent.modules.sync_client import HeartbeatStatus, SyncClient
 from ogk_agent.platform.fake.secrets import FakeSecretStore
@@ -56,6 +56,7 @@ from ogk_agent.service.bus_messages import CommandReceived
 from ogk_agent.service.config import AgentConfig, ConfigError
 from ogk_agent.service.event_bus import EventBus
 from ogk_agent.service.gate import EnforcementGate
+from ogk_agent.service.profile_requests import ProfileHooks, ProfileRequests
 from ogk_agent.service.sync_api import InvalidResponse, SyncApi
 from ogk_agent.service.sync_tls import make_client, make_tls_context
 from ogk_agent.store.deprovision import DeprovisionStore
@@ -104,7 +105,7 @@ class MultiChildMeter(Protocol):
 
     async def grant_minutes(self, child_id: str, cmd_id: str, minutes: int) -> int: ...
 
-    async def unlock_child(self, child_id: str, minutes: int) -> None: ...
+    async def unlock_child(self, child_id: str, minutes: int) -> int | None: ...
 
     def clear_usage(self, child_id: str | None = None) -> None: ...
 
@@ -270,6 +271,7 @@ def build_connected_modules(
     sessions: SessionInfo | None = None,
     multi: MultiChildWiring | None = None,
     removal: MultiChildWiring | None = None,
+    rule_history: RuleChangeRecorder | None = None,
 ) -> tuple[list[Module], list[Module]]:
     """Start resources first, then requests and recording, before policy, tray, and network commands.
 
@@ -293,14 +295,46 @@ def build_connected_modules(
     api = resources.api
     requests = _child_requests(bus, ctx, child_id, api, multi, removal)
     early.append(requests)
-    deprovisioner = _make_deprovisioner(ctx, outbox, requests, removal, domain_usage)
+    deprovisioner = _make_deprovisioner(ctx, outbox, requests, removal, domain_usage, rule_history)
     resources._deprovisioner = deprovisioner
     if api is None:
         return early, []
-    intake = _make_intake(config, keys, api, gate, engine, outbox, meter, requests, domain_usage, multi, deprovisioner)
+    intake = _make_intake(
+        config, keys, api, gate, engine, outbox, meter, requests, domain_usage, multi, deprovisioner, rule_history
+    )
     channel = _make_channel(bus, ctx, config, tls_context, agent_version, api, intake)
     sync = _make_sync(bus, ctx, outbox, api, device_id, agent_version, meter, engine, channel, intake, multi)
-    return early, [sync, channel]
+    return early, [sync, channel, *_profile_requests(bus, ctx, api, device_id, multi, sync)]
+
+
+def _profile_requests(
+    bus: EventBus,
+    ctx: AgentContext,
+    api: SyncApi,
+    device_id: str,
+    multi: MultiChildWiring | None,
+    sync: SyncClient,
+) -> list[Module]:
+    """Let an Administrator add a child while the service runs (`setup add-child`), on a PC paired by code.
+
+    Owner: SV-Client · Task: T-109
+    """
+
+    if multi is None:
+        return []
+
+    def refresh() -> None:
+        if multi.refresh_profile is not None:
+            multi.refresh_profile()
+        sync.request_policy_refresh()
+
+    hooks = ProfileHooks(
+        add_child=multi.engine.add_child,
+        removal_pending=multi.tombstone.list,
+        refresh=refresh,
+        expect_more=sync.expect_more_children,
+    )
+    return [ProfileRequests(bus, ctx, api=api, device_id=device_id, profiles=multi.profiles, hooks=hooks)]
 
 
 def _make_recorder(
@@ -331,6 +365,7 @@ def _make_deprovisioner(
     requests: ChildRequestService,
     multi: MultiChildWiring | None,
     domain_usage: DomainQueryUsage | None,
+    rule_history: RuleChangeRecorder | None,
 ) -> Deprovisioner | None:
     if multi is None:
         return None
@@ -349,6 +384,7 @@ def _make_deprovisioner(
         discard_usage=domain_usage.discard if domain_usage is not None else None,
         legacy_child=multi.legacy_child,
         tray_session_of=requests.session_of,
+        wait_for_rule_write=rule_history.wait_for_write if rule_history is not None else None,
     )
 
 
@@ -449,22 +485,22 @@ def _make_intake(
     domain_usage: DomainQueryUsage | None,
     multi: MultiChildWiring | None = None,
     deprovisioner: Deprovisioner | None = None,
+    rule_history: RuleChangeRecorder | None = None,
 ) -> CommandIntake:
     """Connect verified commands to the modules they affect.
 
     Owner: SV-Client · Task: T-100, T-084
     """
     assert config.device_id is not None  # Only an enrolled PC receives commands.
-    ctx, shared = requests.ctx, multi is not None
     registry = _command_registry(meter, requests, outbox, domain_usage, multi, deprovisioner)
-    seen = SeenCommands(ctx.data_dir / "seen_commands.json", ctx.trusted_time.now)
+    seen = SeenCommands(requests.ctx.data_dir / "seen_commands.json", requests.ctx.trusted_time.now)
     verifier = CommandVerifier(
         keys,
         device_id=config.device_id,
-        trusted_time=ctx.trusted_time,
+        trusted_time=requests.ctx.trusted_time,
         seen=seen,
         knows_kind=registry.knows,
-        child_id=None if shared else config.child_id,
+        child_id=config.child_id if multi is None else None,
         bound_children=multi.bound if multi is not None else None,
     )
     return CommandIntake(
@@ -475,7 +511,8 @@ def _make_intake(
         refusal=partial(_refusal, gate, engine),
         refusal_for_command=partial(_multi_refusal, gate, multi) if multi is not None else None,
         on_not_applied=requests.mark_not_applied,
-        belongs_to=requests.belongs_to if shared else None,
+        belongs_to=requests.belongs_to if multi is not None else None,
+        on_applied=rule_history.record_command if rule_history is not None else None,
     )
 
 
@@ -526,7 +563,7 @@ def _command_registry(
     """
     bus = requests.bus
     if multi is not None:
-        return _multi_command_registry(bus, requests, outbox, domain_usage, multi, deprovisioner)
+        return _multi_command_registry(bus, meter, requests, outbox, domain_usage, multi, deprovisioner)
     removal_commands = [] if deprovisioner is None else [DeprovisionCommand(deprovisioner.deprovision)]
 
     async def clear_local_data() -> None:
@@ -536,12 +573,16 @@ def _command_registry(
         meter.clear_usage()
         await requests.clear()  # last: nothing may run between the three steps above
 
-    direct = [*_request_commands(bus, meter, requests), *removal_commands]
+    async def grant(_child_id: str, cmd_id: str, minutes: int) -> int:
+        return await meter.apply_request_minutes(cmd_id, minutes)
+
+    direct = [*_request_commands(requests, grant, announce_on=bus), *_lock_commands(bus, meter), *removal_commands]
     return bus_registry(bus, clear_outbox=clear_local_data, direct=direct)
 
 
 def _multi_command_registry(
     bus: EventBus,
+    meter: ScreenTimeMeter,
     requests: ChildRequestService,
     outbox: Outbox,
     domain_usage: DomainQueryUsage | None,
@@ -563,71 +604,71 @@ def _multi_command_registry(
         await requests.clear(child_id)
 
     direct: list[Command] = [
-        *_multi_request_commands(multi, requests),
-        ScopedLockCommand("lock", bus, active_child=lambda: multi.engine.active_child),
-        ScopedLockCommand(
-            "unlock", bus, active_child=lambda: multi.engine.active_child, absent=multi.meter.unlock_child
-        ),
+        *_request_commands(requests, multi.meter.grant_minutes),
+        *_lock_commands(bus, meter, multi),
     ]
     if deprovisioner is not None:
         direct.append(DeprovisionCommand(deprovisioner.deprovision))
     return bus_registry(bus, clear_outbox=clear_child_data, direct=direct)
 
 
-def _multi_request_commands(
-    multi: MultiChildWiring, requests: ChildRequestService
-) -> tuple[RequestDecidedCommand, GrantMinutesCommand]:
-    """Use `meter.grant_minutes(child_id, ...)` for both direct and request-linked grants.
+def _lock_commands(
+    bus: EventBus, meter: ScreenTimeMeter, multi: MultiChildWiring | None = None
+) -> tuple[ScopedLockCommand, ScopedLockCommand]:
+    """Use the active meter or the away child's saved ledger, depending on who is at the PC.
 
-    Owner: SV-Client · Task: T-084
+    Owner: SV-Client · Task: T-075
+    """
+    active_child = None if multi is None else lambda: multi.engine.active_child
+    absent = None if multi is None else multi.meter.unlock_child
+
+    async def apply(event: CommandReceived) -> int | None:
+        return await meter.apply_lock_command(event)
+
+    return (
+        ScopedLockCommand("lock", bus, active_child=active_child, apply=apply),
+        ScopedLockCommand("unlock", bus, active_child=active_child, absent=absent, apply=apply),
+    )
+
+
+def _request_commands(
+    requests: ChildRequestService,
+    grant: Callable[[str, str, int], Awaitable[int]],
+    *,
+    announce_on: EventBus | None = None,
+) -> tuple[RequestDecidedCommand, GrantMinutesCommand]:
+    """Credit the ledger and save the request decision before reporting the granted minutes.
+
+    Owner: SV-Client · Task: T-075
     """
 
     async def decide(eid: str, decision: Decision, reason_code: str) -> None:
         await requests.decide(eid, decision, reason_code=reason_code)
 
-    one_grant = asyncio.Lock()
+    one_grant = asyncio.Lock()  # Only one grant for a request may pass the checks below.
 
-    async def grant_minutes(child_id: str, cmd_id: str, minutes: int, eid: str | None) -> None:
+    async def grant_minutes(child_id: str, cmd_id: str, minutes: int, eid: str | None) -> int:
         async with one_grant:
             if eid is not None and not requests.belongs_to(eid, child_id):
                 raise CommandNotApplied("wrong_child")
             if eid is not None and not requests.accepts_minutes(eid):
                 raise CommandNotApplied("not_applied")
-            granted = await multi.meter.grant_minutes(child_id, cmd_id, minutes)
+            granted = await grant(child_id, cmd_id, minutes)
             if granted <= 0:
                 if eid is not None:
                     await requests.mark_not_applied(eid)
                 raise CommandNotApplied("not_applied")
             if eid is not None:
                 await requests.decide(eid, "approved", minutes=granted)
+            elif announce_on is not None:
+                await announce_on.publish(
+                    CommandReceived(
+                        cmd_id, "add_minutes", {"minutes": minutes}, child_id=child_id, already_applied=True
+                    )
+                )
+            return granted
 
     return RequestDecidedCommand(decide, requests.belongs_to), GrantMinutesCommand(grant_minutes)
-
-
-def _request_commands(
-    bus: EventBus, meter: ScreenTimeMeter, requests: ChildRequestService
-) -> tuple[RequestDecidedCommand, AddMinutesCommand]:
-    """Wait for the work behind each request command before acknowledging it.
-
-    Owner: SV-Client · Task: T-100
-    """
-
-    async def decide(eid: str, decision: Decision, reason_code: str) -> None:
-        await requests.decide(eid, decision, reason_code=reason_code)
-
-    one_grant = asyncio.Lock()  # two grants for one request must not both pass the check below
-
-    async def apply_minutes(cmd_id: str, eid: str, minutes: int) -> None:
-        async with one_grant:
-            if not requests.accepts_minutes(eid):
-                raise CommandNotApplied("not_applied")
-            granted = await meter.apply_request_minutes(cmd_id, minutes)
-            if granted <= 0:
-                await requests.mark_not_applied(eid)
-                raise CommandNotApplied("not_applied")
-            await requests.decide(eid, "approved", minutes=granted)
-
-    return RequestDecidedCommand(decide), AddMinutesCommand(bus, apply_minutes)
 
 
 def _acknowledger(api: SyncApi) -> Acknowledge:

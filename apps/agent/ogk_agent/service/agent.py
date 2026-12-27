@@ -69,7 +69,7 @@ from ogk_agent.service.connected_wiring import MultiChildWiring, build_connected
 from ogk_agent.service.event_bus import EventBus
 from ogk_agent.service.gate import EnforcementGate
 from ogk_agent.service.logging_setup import configure_logging
-from ogk_agent.service.paths import service_data_dir
+from ogk_agent.service.paths import PROVISION_PENDING_FILENAME, service_data_dir
 from ogk_agent.service.profile_wiring import (
     ChildDirectory,
     anonymous_files,
@@ -292,6 +292,7 @@ def build_production_agent(
         sessions=sessions,
         multi=removal if directory.shared() else None,
         removal=removal,
+        rule_history=next(module for module in modules if isinstance(module, RuleChangeRecorder)),
     )
     if stand_in:
         early.insert(0, _make_dev_tray(bus, ctx, sessions, platform))
@@ -332,6 +333,8 @@ def _child_wiring(
 
 def _production_context(platform: str, stand_in: bool) -> tuple[EventBus, AgentContext, EnforcementGate, SessionInfo]:
     data_dir = service_data_dir(platform=platform)
+    if (data_dir / PROVISION_PENDING_FILENAME).exists():
+        raise RuntimeError("provision_incomplete")
     configure_logging(data_dir)
     sessions = _production_session_info(platform)
     if stand_in:
@@ -441,7 +444,7 @@ def _build_policy_modules(
     app_guard = _app_guard_module(bus, ctx, gate, sessions, platform)
     if app_guard is not None:
         modules.append(app_guard)
-    modules.extend((_rule_recorder(bus, ctx, directory), engine))
+    modules.extend((_rule_recorder(bus, ctx, directory, engine), engine))
     if resolver is not None:
         modules.append(resolver)
     return modules, meter, engine, identity_current, resolver
@@ -519,10 +522,18 @@ def _meter(
     )
 
 
-def _rule_recorder(bus: EventBus, ctx: AgentContext, directory: ChildDirectory) -> RuleChangeRecorder:
+def _rule_recorder(
+    bus: EventBus, ctx: AgentContext, directory: ChildDirectory, engine: PolicyEngine
+) -> RuleChangeRecorder:
+    """Keep the same history writer for policies, commands and the removal fence.
+
+    Owner: SV-Client · Task: T-075
+    """
     if not directory.paired:
         return RuleChangeRecorder(bus, ctx, store=anonymous_files(ctx.data_dir)[2])
-    return RuleChangeRecorder(bus, ctx, store_for=directory.rule_store)
+    return RuleChangeRecorder(
+        bus, ctx, store_for=directory.rule_store, accepts=directory.accepts, policy_of=engine.policy_of
+    )
 
 
 def _build_dns_modules(

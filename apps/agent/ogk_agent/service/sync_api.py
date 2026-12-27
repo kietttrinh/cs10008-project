@@ -7,8 +7,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from functools import partial
 
 import httpx
 from ogk_core.protocol.messages import TokenPair
@@ -38,6 +39,19 @@ class EventsAnswer:
 
     status: int
     body: bytes
+    retry_after: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class Reply:
+    """An answer whose refusal the caller reads itself: status, problem body and retry hint.
+
+    Owner: SV-Client · Task: T-109
+    """
+
+    status: int
+    body: bytes
+    content_type: str
     retry_after: str | None
 
 
@@ -71,6 +85,27 @@ class SyncApi:
         """Send one authenticated request, with at most one retry after a 401."""
         result = await self._request(method, path, limit=limit, content=content, headers=headers)
         return result.status, result.body
+
+    async def post_once(self, path: str, content: bytes, *, access: AccessToken, limit: int) -> Reply:
+        """Send one POST that must not be repeated and return 4xx/5xx answers as they are.
+
+        The only second attempt follows a 401: the server refuses the token before it reads
+        the body, so nothing was done. The caller gets `access` first, so that a failure to
+        sign in is known to have sent nothing.
+
+        Owner: SV-Client · Task: T-109
+        """
+        for attempt in range(2):
+            headers = httpx.Headers({"Authorization": f"Bearer {access.value}"})
+            read = partial(_read_reply, limit=limit)
+            answer = await self._send("POST", path, content=content, headers=headers, read=read)
+            if answer.status != 401:
+                break
+            if attempt == 0:
+                access = await self.access(rejected=access)
+        else:
+            raise Unauthorized("sync_unauthorized")
+        return answer
 
     async def post_events(
         self, content: bytes, *, gzip: bool, before_post: Callable[[], None] | None = None
@@ -109,7 +144,8 @@ class SyncApi:
             if before_send is not None:
                 before_send()
             fields["Authorization"] = f"Bearer {access.value}"
-            result = await self._send(method, path, limit=limit, content=content, headers=fields, events=events)
+            read = partial(_read_answer, limit=limit, events=events)
+            result = await self._send(method, path, content=content, headers=fields, read=read)
             if result.status != 401:
                 return result
             if attempt == 0:
@@ -119,7 +155,8 @@ class SyncApi:
     async def _refresh(self, secret: str) -> TokenPair:
         content = json.dumps({"refresh_token": secret}).encode("utf-8")
         try:
-            result = await self._send("POST", "/token/refresh", limit=_TOKEN_RESPONSE_LIMIT, content=content)
+            read = partial(_read_answer, limit=_TOKEN_RESPONSE_LIMIT, events=False)
+            result = await self._send("POST", "/token/refresh", content=content, read=read)
             if result.status == 401:
                 raise Unauthorized("sync_unauthorized")
             if result.status != 200:
@@ -135,16 +172,15 @@ class SyncApi:
         except (httpx.HTTPError, InvalidResponse, TimeoutError, ValidationError):
             raise RefreshUncertain("refresh_outcome_unknown") from None
 
-    async def _send(
+    async def _send[T](
         self,
         method: str,
         path: str,
         *,
-        limit: int,
+        read: Callable[[httpx.Response], Awaitable[T]],
         content: bytes | None = None,
         headers: httpx.Headers | None = None,
-        events: bool = False,
-    ) -> EventsAnswer:
+    ) -> T:
         fields = httpx.Headers(headers)
         fields["Accept-Encoding"] = "identity"
         if content is not None:
@@ -157,20 +193,35 @@ class SyncApi:
         async with asyncio.timeout(_RESPONSE_TIMEOUT):
             response = await self._client.send(request, stream=True, follow_redirects=False, auth=None)
             try:
-                status = response.status_code
-                if status == 401 or (status == 304 and not events):
-                    return EventsAnswer(status, b"", None)
-                if events and 200 < status < 400:
-                    raise InvalidResponse("events_status")
-                if not (events and 400 <= status < 500):
-                    response.raise_for_status()
-                if status in {413, 429}:
-                    # Only the status and Retry-After matter. A proxy's HTML page can be larger than the reply
-                    # limit; reading it would turn "split the batch" or "wait" into a false "offline".
-                    return EventsAnswer(status, b"", response.headers.get("Retry-After"))
-                return EventsAnswer(status, await _read_bounded(response, limit), response.headers.get("Retry-After"))
+                return await read(response)
             finally:
                 await response.aclose()
+
+
+async def _read_answer(response: httpx.Response, *, limit: int, events: bool) -> EventsAnswer:
+    status = response.status_code
+    if status == 401 or (status == 304 and not events):
+        return EventsAnswer(status, b"", None)
+    if events and 200 < status < 400:
+        raise InvalidResponse("events_status")
+    if not (events and 400 <= status < 500):
+        response.raise_for_status()
+    if status in {413, 429}:
+        # Only the status and Retry-After matter. A proxy's HTML page can be larger than the reply
+        # limit; reading it would turn "split the batch" or "wait" into a false "offline".
+        return EventsAnswer(status, b"", response.headers.get("Retry-After"))
+    return EventsAnswer(status, await _read_bounded(response, limit), response.headers.get("Retry-After"))
+
+
+async def _read_reply(response: httpx.Response, *, limit: int) -> Reply:
+    try:
+        body = await _read_bounded(response, limit)
+    except InvalidResponse:
+        if response.status_code < 300:
+            raise
+        body = b""  # the status of a refusal still counts when its page cannot be read
+    content_type = response.headers.get("Content-Type", "").partition(";")[0].strip().lower()
+    return Reply(response.status_code, body, content_type, response.headers.get("Retry-After"))
 
 
 async def _read_bounded(response: httpx.Response, limit: int) -> bytes:

@@ -309,6 +309,7 @@ class CommandReceived:
     kind: Literal["lock", "unlock", "add_minutes", "refresh_policy", "purge"]
     params: dict[str, Any]
     child_id: str | None = field(default=None, compare=False)  # from the signed body (T-084)
+    already_applied: bool = False  # Observers can hear about a direct command without applying it again.
 
 
 @dataclass(frozen=True, slots=True)

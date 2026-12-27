@@ -10,6 +10,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Event
 from uuid import UUID, uuid4
 
 import httpx
@@ -43,14 +44,15 @@ from ogk_agent.store.deprovision import DeprovisionStore
 from ogk_agent.store.pinned_keys import load_pinned_keys
 from ogk_agent.store.profiles import ProfileStore
 from ogk_agent.store.request_store import RequestStore, StoredRequest
+from ogk_agent.store.rule_changes import RuleChangeStore
 from ogk_agent.store.state_store import AgentState, StateStore
 
 from apps.agent.devkit.dev_server import DevServerState, create_app
 from apps.agent.devkit.make_dev_ca import generate_dev_ca
 from apps.agent.devkit.provision import provision_device
 from apps.agent.devkit.sign_policy import main as sign_policy
-from apps.agent.tests.service.test_connected_wiring import policy_body
-from apps.agent.tests.service.test_shared_pc import PARENT_SID, SIDS, SlowSessions, eventually
+from apps.agent.tests.service.test_connected_wiring import command_rows, eventually, policy_body
+from apps.agent.tests.service.test_shared_pc import PARENT_SID, SIDS, SlowSessions
 from apps.agent.tests.service.test_shared_pc_windows import monitor
 
 __all__ = ["monitor"]  # fixture
@@ -643,3 +645,82 @@ async def test_the_change_log_is_only_for_the_session_of_the_confirmed_child(rig
         pick = agent_module._child_log(directory, lambda: meter.active_child, session_child(directory, resolver))
         assert (picked := pick(1)) is not None and picked[0] == AN
         assert pick(2) is None  # another session asks while An is still the confirmed child
+
+
+async def test_t075_away_commands_survive_restart_and_purge_until_removal(rig: Rig) -> None:
+    """Only the away child's log gets the credit and unlock.
+
+    Owner: SV-Client · Task: T-075
+    """
+    two_children(rig)
+    rig.build()
+    path = rig.data_dir / "rule_changes" / f"{MINH}.jsonl"
+    minh = RuleChangeStore(path)
+    an = RuleChangeStore(rig.data_dir / "rule_changes" / f"{AN}.jsonl")
+    async with rig.running():
+        await synced(rig)
+        envelope = rig.state.issue_command(rig.device_id, "add_minutes", 15, child_id=UUID(MINH))
+        await rig.module(CommandChannel).handle_envelope(envelope)
+        assert await rig.ack(str(envelope.body["cmd_id"])) == ("done", "")
+        assert await rig.command("lock", MINH) == ("done", "")
+        assert await rig.command("unlock", MINH, 9) == ("done", "")
+    assert [(row.action_code, row.params["minutes"]) for row in command_rows(minh)] == [
+        ("command.unlock", 9),
+        ("command.add_minutes", 15),
+    ]
+    assert all(row.params["actor_assumed"] is True for row in command_rows(minh))
+    state = minh.load()
+    assert state is not None and state.processed_version == 0 and state.snapshot is None
+    assert not command_rows(an)
+    rig.build()
+    async with rig.running():
+        await synced(rig)
+        await rig.module(CommandChannel).handle_envelope(envelope)
+        await rig.sit_down(MINH, 2)
+        await eventually(lambda: any(row["action_code"] == "policy.first_applied" for row in minh.read()))
+        before = path.read_bytes()
+        assert await rig.command("purge", MINH) == ("done", "")
+        assert path.read_bytes() == before
+        assert len(command_rows(minh)) == 2
+        assert await deprovision(rig, MINH) == ("done", "")
+        await rig.module(CommandChannel).handle_envelope(envelope)
+    assert not path.exists()
+
+
+async def test_t075_removal_waits_for_an_in_flight_history_write(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A rename already in progress must finish before the child's files are erased.
+
+    Owner: SV-Client · Task: T-075
+    """
+    two_children(rig)
+    rig.build()
+    entered, release = Event(), Event()
+    writes: list[bytes] = []
+    replace = RuleChangeStore._replace
+    path = rig.data_dir / "rule_changes" / f"{MINH}.jsonl"
+
+    def held(store: RuleChangeStore, raw: bytes) -> None:
+        if b"command.add_minutes" in raw:
+            writes.append(raw)
+            entered.set()
+            assert release.wait(5)
+        replace(store, raw)
+
+    async with rig.running():
+        await synced(rig)
+        monkeypatch.setattr(RuleChangeStore, "_replace", held)
+        removal = None
+        try:
+            assert await rig.command("add_minutes", MINH, 5) == ("done", "")
+            await eventually(entered.is_set)
+            assert await rig.command("add_minutes", MINH, 3) == ("done", "")
+            removal = asyncio.create_task(deprovision(rig, MINH))
+            await eventually(lambda: MINH in DeprovisionStore(rig.data_dir / "deprovision.json").list())
+            assert not removal.done()
+        finally:
+            release.set()
+            if removal is not None:
+                assert await removal == ("done", "")
+    assert not path.exists()
+    assert len(writes) == 1  # The grant queued behind the in-progress write was fenced out.
+    assert not list(path.parent.glob(f"{path.name}.*.tmp"))

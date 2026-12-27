@@ -254,7 +254,7 @@ class ScreenTimeMeter(Module):
     def _refuses(self, child_id: str) -> bool:
         return self._accepts_child is not None and not self._accepts_child(child_id)
 
-    async def unlock_child(self, child_id: str, minutes: int) -> None:
+    async def unlock_child(self, child_id: str, minutes: int) -> int:
         """`unlock` for a child who is not at the PC, applied to his saved state.
 
         Owner: SV-Client · Task: T-084
@@ -271,8 +271,11 @@ class ScreenTimeMeter(Module):
         if not fresh:
             # Settle the absence now: on his return it would be taken from the new override.
             state = after_absence(state, max(0.0, self._awake - self._left_at.get(child_id, 0.0)))
-        store.save(unlocked(state, minutes, slot_closed=self._slot_closed_for(child_id)))
+        slot_closed = self._slot_closed_for(child_id)
+        updated = unlocked(state, minutes, slot_closed=slot_closed)
+        store.save(updated)
         self._left_at[child_id] = self._awake
+        return minutes if slot_closed else updated.extra_minutes_today - state.extra_minutes_today
 
     def _slot_closed_for(self, child_id: str) -> bool:
         policy = self._policy_of(child_id) if self._policy_of is not None else None
@@ -300,12 +303,12 @@ class ScreenTimeMeter(Module):
 
         Owner: SV-Client · Task: T-084
         """
+        if self._refuses(child_id):
+            return 0
         moving = child_id == self.active_child and (self._policy is None or not self._gate.is_open)
         if child_id == self.active_child and not moving:
             return await self.apply_request_minutes(cmd_id, minutes)
         if not self._started or self._store_for is None or type(minutes) is not int or not 1 <= minutes <= 240:
-            return 0
-        if self._refuses(child_id):
             return 0
         try:
             if moving:
@@ -1019,12 +1022,28 @@ class ScreenTimeMeter(Module):
 
     async def _on_command(self, event: CommandReceived) -> None:
         # The child may have changed between the command's check and this handler.
-        if self._policy is None or not self._is_for_this_child(event.child_id):
+        if event.already_applied or self._policy is None or not self._is_for_this_child(event.child_id):
             return
         if event.kind == "lock":
             await self._parent_lock_now(self._policy.set_by_display)
         elif event.kind in ("add_minutes", "unlock"):
             await self._grant_time(event)
+
+    async def apply_lock_command(self, event: CommandReceived) -> int | None:
+        """Apply a verified lock or unlock and report its effect.
+
+        Both work from memory when the disk fails: a parent's lock must not depend on a file.
+
+        Owner: SV-Client · Task: T-075
+        """
+        if not self._started or self._policy is None or not self._is_for_this_child(event.child_id):
+            return None
+        if event.child_id is not None and self._refuses(event.child_id):
+            return None
+        if event.kind == "lock":
+            await self._parent_lock_now(self._policy.set_by_display)
+            return 0
+        return await self._grant_time(event)
 
     async def _parent_lock_now(self, set_by: str) -> None:
         """Hold the lock until the parent lifts it, so the child cannot just unlock Windows."""
@@ -1043,38 +1062,40 @@ class ScreenTimeMeter(Module):
         """
         if not self._started or self._policy is None or not self._gate.is_open:
             return 0
-        if self._extra_minutes >= MAX_EXTRA_MINUTES:
+        if self._extra_minutes >= MAX_EXTRA_MINUTES or (self._child is not None and self._refuses(self._child)):
             return 0
-        return await self._grant_time(CommandReceived(cmd_id, "add_minutes", {"minutes": minutes}))
+        event = CommandReceived(cmd_id, "add_minutes", {"minutes": minutes})
+        return (await self._grant_time(event, require_save=True)) or 0
 
-    async def _grant_time(self, event: CommandReceived) -> int:
-        """Share the grant rules between urgent commands and request approvals.
+    async def _grant_time(self, event: CommandReceived, *, require_save: bool = False) -> int | None:
+        """Return the duration of a closed-slot override, or the minutes added to the daily quota.
 
-        Owner: SV-Client · Task: T-100
+        Owner: SV-Client · Task: T-075
         """
         minutes = event.params.get("minutes", 15 if event.kind == "unlock" else None)
         if type(minutes) is not int or not 1 <= minutes <= 240:
-            return 0
-        self._outdate_lock_decisions()
+            return None
+        previous = self._overrides.lock_by, self._overrides.schedule_sec
         granted = min(minutes, MAX_EXTRA_MINUTES - self._extra_minutes)
+        self._extra_minutes += granted
+        lifted = self._overrides.clear_lock()
+        opens_slot = event.kind == "unlock" and self._slot_closed_now()
+        if opens_slot:
+            # An override is for the closed slot now. It must not skip a later closing.
+            self._overrides.grant_schedule(minutes)
+        changed = lifted or granted > 0 or opens_slot
+        if changed and not self._try_save() and require_save:
+            self._extra_minutes -= granted
+            self._overrides.lock_by, self._overrides.schedule_sec = previous
+            raise OSError("state_save_failed")
+        self._outdate_lock_decisions()
         if granted:
-            self._extra_minutes += granted
             self._meter.add_minutes(granted)
         self._grace_sent = False
-        lifted = self._overrides.clear_lock()  # extra time or an unlock means the parent relented
-        changed = lifted or granted > 0  # saved now: a power cut must not take granted time back
-        if event.kind == "unlock" and self._slot_closed_now():
-            # Only a closed slot needs the override; one granted in an open slot would
-            # wrongly skip the next closing.
-            self._overrides.grant_schedule(minutes)
-            changed = True
-        if changed:
-            self._save()
-        # More time that lifts a parent lock must also clear the lock screen, so the lock
-        # coordinator (T-079) is told the same way as for an unlock.
+        # The lock screen can close even when the daily cap leaves no extra minutes to add.
         if event.kind == "unlock" or lifted:
             await self.bus.publish(UnlockGranted(event.cmd_id, child_id=self._child))
-        return granted
+        return minutes if opens_slot else granted
 
     def _slot_closed_now(self) -> bool:
         policy = self._policy
