@@ -5,13 +5,13 @@ accepts the tray's connection, turns its reports into bus events and turns the s
 decisions into messages. It decides nothing about rules: the tray can only report and ask,
 and no message from it can unlock, add time or change a rule.
 
-Owner: SV-Client · Task: T-015, T-090
+Owner: SV-Client · Task: T-015, T-090, T-098
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -20,6 +20,7 @@ from ogk_core.protocol import ipc
 
 from ogk_agent.ipc import tray_messages
 from ogk_agent.ipc.pipe_server import PipeConnection, PipeNameTaken, PipeServer
+from ogk_agent.ipc.tray_changes import ChangesSource, ConsoleChangesSource
 from ogk_agent.ipc.tray_conversation import TrayConversation
 from ogk_agent.ipc.tray_link import TrayLink
 from ogk_agent.ipc.tray_presence import HelloAdmission, HelloCommit, TrayPresence
@@ -39,11 +40,15 @@ from ogk_agent.service.bus_messages import (
     UnlockGranted,
 )
 from ogk_agent.service.event_bus import EventBus
+from ogk_agent.store.rule_changes import RuleChangeStore
 
 log = structlog.get_logger()
 
 _QUEUE_SIZE = 256
 _NOTICES = (QuotaWarning, GraceStarted, LockRequested, AppBlocked, DomainBlocked)
+
+# The rule-change log and "is a policy active?" (a missing log is only "empty" while none is).
+ChangesInputs = tuple[RuleChangeStore, Callable[[], bool]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +91,7 @@ class TrayBridge(Module):
         sessions: SessionInfo,
         status: StatusProvider,
         today: TodayProvider,
+        changes: ChangesInputs | None = None,
         send_lock_now: bool,
         timings: BridgeTimings = BridgeTimings(),
         queue_size: int = _QUEUE_SIZE,
@@ -95,6 +101,10 @@ class TrayBridge(Module):
         super().__init__(bus, ctx)
         self._server = server
         self._presence = TrayPresence(bus, sessions, admit_hello=admit_hello, commit_hello=commit_hello)
+        # The bridge owns the presence, so it builds the source. Without `changes` a changes query gets no reply.
+        self._changes: ChangesSource | None = None
+        if changes is not None:
+            self._changes = ConsoleChangesSource(changes[0], self._presence, changes[1])
         self._feed = StatusFeed(ctx.clock, status, self.send, interval_sec=timings.status_sec)
         self._today = TodayFeed(ctx.clock, today, self.send, interval_sec=timings.status_sec)
         self._send_lock_now = send_lock_now  # False in overlay mode: the coordinator shows the lock
@@ -195,6 +205,7 @@ class TrayBridge(Module):
             answer_today=self._today.answer,
             query_min_interval_sec=self._timings.query_sec,
             clock=self.ctx.clock,
+            answer_changes=self._changes,
         )
         task = asyncio.create_task(conversation.run(), name="ogk-pipe-client")
         self._conversations.add(task)

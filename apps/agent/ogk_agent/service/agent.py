@@ -305,9 +305,20 @@ def _windows_tray(
         sessions=sessions,
         status=meter.snapshot,
         today=meter.today_rows,
+        changes=(RuleChangeStore(ctx.data_dir / RULE_CHANGES_FILENAME), _policy_active(meter)),
         lock_mode=config.lock_mode,
         server=pipe_server(),
     )
+
+
+def _policy_active(meter: ScreenTimeMeter) -> Callable[[], bool]:
+    """Say whether a policy is active. A missing rule-change log is only "empty" while none is (T-098)."""
+
+    def active() -> bool:
+        version = meter.snapshot()["policy_version"]
+        return type(version) is int and version > 0
+
+    return active
 
 
 def _demo_sessions(sessions: SessionInfo) -> SessionInfo:
