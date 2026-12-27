@@ -30,6 +30,7 @@ from ogk_server.api.problems import install_problem_handlers, problem
 from ogk_server.api.v1.agent import router as agent_router
 from ogk_server.api.v1.auth import login_router as auth_login_router
 from ogk_server.api.v1.auth import router as auth_router
+from ogk_server.api.v1.change_password import router as change_password_router
 from ogk_server.api.v1.parent import router as parent_router
 from ogk_server.api.v1.password_reset import confirm_router as reset_confirm_router
 from ogk_server.api.v1.password_reset import request_router as reset_request_router
@@ -155,6 +156,7 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
     app.include_router(auth_router, prefix="/api/v1")
     app.include_router(login_code_router, prefix="/api/v1")
     app.include_router(totp_router, prefix="/api/v1")
+    app.include_router(change_password_router, prefix="/api/v1")
     app.include_router(signup_request_router, prefix="/api/v1")
     app.include_router(signup_confirm_router, prefix="/api/v1")
     app.include_router(reset_request_router, prefix="/api/v1")
