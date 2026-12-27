@@ -93,15 +93,20 @@ def test_f5_account_menu_on_signed_in_pages(monkeypatch: pytest.MonkeyPatch) -> 
     assert "Settings" in en_fallback.text
 
 
-def test_f5_settings_change_password_placeholder(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_f5_settings_change_password_form(monkeypatch: pytest.MonkeyPatch) -> None:
     vi = _signed_in_client(monkeypatch, locale="vi").get("/security?lang=vi")
     assert vi.status_code == 200
-    assert "data-change-pw-placeholder" in vi.text
+    assert "data-change-pw-root" in vi.text
+    assert 'data-url-change-pw="/api/v1/auth/change-password"' in vi.text
+    assert 'name="current_password"' in vi.text
+    assert 'name="new_password"' in vi.text
+    assert 'name="repeat_password"' in vi.text
     assert "Đổi mật khẩu" in vi.text
     assert "Mật khẩu hiện tại" in vi.text
     assert "Mật khẩu mới" in vi.text
     assert "Nhập lại mật khẩu mới" in vi.text
     assert "Xác minh hai bước" in vi.text
+    assert "disabled" not in vi.text.split("data-change-pw-root", 1)[1].split("</section>", 1)[0]
 
     en = _signed_in_client(monkeypatch, locale="en").get("/security?lang=en")
     assert en.status_code == 200
