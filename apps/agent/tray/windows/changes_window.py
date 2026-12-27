@@ -23,49 +23,55 @@ from PySide6.QtWidgets import (
 from tray import icons, theme
 from tray.windows.changes_presenter import ChangeGroup, ChangesSnapshot
 
-_CHANGES_STYLESHEET = f"""
+
+def _build_changes_stylesheet(p: theme.Palette) -> str:
+    return f"""
+QWidget {{ font-family: {theme.FONT_SANS}; }}
 QPushButton#backBtn {{
-    background-color: {theme.SURFACE_ALT};
-    color: {theme.INK};
-    border: 1px solid {theme.BORDER};
-    border-radius: 4px;
+    background-color: {p.TONAL};
+    color: {p.INK};
+    border: none;
+    border-radius: 6px;
     padding: 5px 10px;
     font-size: 9pt;
     font-weight: 600;
 }}
-QPushButton#backBtn:hover {{ background-color: {theme.ICE_BG}; border-color: {theme.SKY}; }}
-QLabel#changesTitle {{ font-size: 11pt; font-weight: 700; color: {theme.INK}; }}
-QLabel#localNote {{ font-size: 8.5pt; color: {theme.MUTED}; }}
-QLabel#emptyLabel {{ font-size: 9.5pt; color: {theme.MUTED}; padding: 6px 2px; }}
+QPushButton#backBtn:hover {{ background-color: {p.TONAL_HOVER}; }}
+QLabel#changesTitle {{ font-size: 11pt; font-weight: 700; color: {p.INK}; }}
+QLabel#localNote {{ font-size: 8.5pt; color: {p.MUTED}; }}
+QLabel#emptyLabel {{ font-size: 9.5pt; color: {p.MUTED}; padding: 6px 2px; }}
 QScrollArea#changesScroll {{ border: none; background: transparent; }}
 QWidget#changesScrollContent {{ background: transparent; }}
 QFrame#changeRow {{
-    background-color: {theme.SURFACE_ALT};
-    border: 1px solid {theme.BORDER_SOFT};
-    border-radius: 5px;
+    background-color: {p.SURFACE_ALT};
+    border: none;
+    border-radius: 7px;
 }}
-QFrame#changeRow:hover {{ border-color: {theme.SKY}; }}
+QFrame#changeRow:hover {{ background-color: {p.ICE_BG}; }}
 QLabel#changeIcon {{ padding-top: 1px; }}
-QLabel#changeSummary {{ font-size: 9.5pt; font-weight: 600; color: {theme.INK}; }}
-QLabel#changeMeta {{ font-family: {theme.FONT_MONO}; font-size: 8pt; color: {theme.MUTED}; }}
+QLabel#changeSummary {{ font-size: 9.5pt; font-weight: 600; color: {p.INK}; }}
+QLabel#changeMeta {{ font-family: {theme.FONT_MONO}; font-size: 8pt; color: {p.MUTED}; }}
 QPushButton#expandBtn {{
     background: transparent;
     border: none;
-    color: {theme.MUTED};
+    color: {p.MUTED};
     font-size: 10pt;
     font-weight: 700;
     padding: 2px 4px;
 }}
-QPushButton#expandBtn:hover {{ color: {theme.PRIMARY_DARK}; }}
+QPushButton#expandBtn:hover {{ color: {p.PRIMARY_TEXT}; }}
 QFrame#detailPanel {{
-    background-color: {theme.SURFACE};
-    border-top: 1px solid {theme.BORDER_SOFT};
-    border-bottom-left-radius: 4px;
-    border-bottom-right-radius: 4px;
+    background-color: {p.BG};
+    border: none;
+    border-bottom-left-radius: 7px;
+    border-bottom-right-radius: 7px;
 }}
-QLabel#detailItem {{ font-size: 9pt; color: {theme.INK}; }}
-QLabel#detailMeta {{ font-size: 8.5pt; color: {theme.MUTED}; }}
+QLabel#detailItem {{ font-size: 9pt; color: {p.INK}; }}
+QLabel#detailMeta {{ font-size: 8.5pt; color: {p.MUTED}; }}
 """
+
+
+_CHANGES_STYLESHEET = _build_changes_stylesheet(theme.LIGHT_PALETTE)
 
 
 class ChangeRowCard(QFrame):
@@ -79,6 +85,7 @@ class ChangeRowCard(QFrame):
         expand_label: str,
         collapse_label: str,
         on_toggle: Callable[[str, bool], None],
+        icon_color: str = theme.PRIMARY_DARK,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -87,6 +94,9 @@ class ChangeRowCard(QFrame):
         self._expand_label = expand_label
         self._collapse_label = collapse_label
         self._on_toggle = on_toggle
+        self._icon_color = icon_color
+        self._group_icon_name = group.icon_glyph
+        self._detail_icons: list[tuple[QLabel, str]] = []
         self.detail_labels: list[QLabel] = []
 
         self.setObjectName("changeRow")
@@ -109,7 +119,7 @@ class ChangeRowCard(QFrame):
         self.icon_label.setObjectName("changeIcon")
         self.icon_label.setTextFormat(Qt.TextFormat.PlainText)
         self.icon_label.setFixedSize(18, 18)
-        self.icon_label.setPixmap(icons.render_pixmap(group.icon_glyph, 16, theme.PRIMARY_DARK))
+        self.icon_label.setPixmap(icons.render_pixmap(group.icon_glyph, 16, self._icon_color))
         self.icon_label.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
         row.addWidget(self.icon_label)
 
@@ -163,7 +173,8 @@ class ChangeRowCard(QFrame):
                 ic = QLabel("", self.detail_panel)
                 ic.setTextFormat(Qt.TextFormat.PlainText)
                 ic.setFixedSize(14, 14)
-                ic.setPixmap(icons.render_pixmap(item.icon_glyph, 14, theme.PRIMARY_DARK))
+                ic.setPixmap(icons.render_pixmap(item.icon_glyph, 14, self._icon_color))
+                self._detail_icons.append((ic, item.icon_glyph))
                 lbl = QLabel(item.summary_text, self.detail_panel)
                 lbl.setObjectName("detailItem")
                 lbl.setTextFormat(Qt.TextFormat.PlainText)
@@ -204,6 +215,7 @@ class ChangesView(QWidget):
     def __init__(self, on_back: Callable[[], object], parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._on_back = on_back
+        self._dark = False
         self.setStyleSheet(_CHANGES_STYLESHEET)
         self.row_widgets: list[ChangeRowCard] = []
         self._expanded_keys: set[str] = set()
@@ -274,9 +286,21 @@ class ChangesView(QWidget):
             card.deleteLater()
         self.row_widgets.clear()
 
+    def apply_theme(self, dark: bool) -> None:
+        """Apply Light or Dark solid tonal palette to ChangesView."""
+        self._dark = dark
+        p = theme.palette(dark)
+        self.setStyleSheet(_build_changes_stylesheet(p))
+        for card in self.row_widgets:
+            card._icon_color = p.PRIMARY_TEXT
+            card.icon_label.setPixmap(icons.render_pixmap(card._group_icon_name, 16, p.PRIMARY_TEXT))
+            for lbl, icon_name in card._detail_icons:
+                lbl.setPixmap(icons.render_pixmap(icon_name, 14, p.PRIMARY_TEXT))
+
     def refresh(self, snap: ChangesSnapshot) -> None:
         """Render the latest translated ChangesSnapshot."""
         scroll_pos = self.scroll.verticalScrollBar().value()
+        p = theme.palette(self._dark)
         self.back_btn.setText(f"← {snap.back_label}")
         self.title_label.setText(snap.title)
         self.local_note_label.setText(snap.local_note)
@@ -295,6 +319,7 @@ class ChangesView(QWidget):
                 expand_label=snap.expand_label,
                 collapse_label=snap.collapse_label,
                 on_toggle=self._on_card_toggled,
+                icon_color=p.PRIMARY_TEXT,
                 parent=self._content,
             )
             self.row_widgets.append(card)

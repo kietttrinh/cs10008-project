@@ -24,89 +24,86 @@ from PySide6.QtWidgets import (
 from tray import icons, theme
 from tray.windows.lock_presenter import LockScreenPresenter, LockSnapshot, is_allowed_help_url
 
-_STYLESHEET = f"""
+
+def _build_lock_stylesheet(p: theme.Palette) -> str:
+    return f"""
+QWidget {{ font-family: {theme.FONT_SANS}; }}
 QWidget#lockBackdrop {{
-    background-color: {theme.BACKDROP_DARK};
-    font-family: {theme.FONT_SANS};
+    background-color: {p.BACKDROP_DARK};
 }}
 QFrame#lockCard {{
-    background-color: {theme.SURFACE};
-    border: 2px solid {theme.PRIMARY};
-    border-radius: 6px;
+    background-color: {p.SURFACE};
+    border: none;
+    border-radius: 8px;
 }}
 QFrame#helpSidebar {{
-    background-color: {theme.SURFACE};
-    border: 1px solid {theme.BORDER};
-    border-radius: 6px;
+    background-color: {p.SURFACE};
+    border: none;
+    border-radius: 8px;
 }}
 QScrollArea#helpScroll {{ border: none; background: transparent; }}
 QWidget#helpScrollContent {{ background: transparent; }}
-QLabel#brandBadge {{ font-size: 11pt; font-weight: 700; color: {theme.PRIMARY_DARK}; }}
+QLabel#brandBadge {{ font-size: 11pt; font-weight: 700; color: {p.PRIMARY_TEXT}; }}
 QPushButton#langPill {{
-    background-color: {theme.SURFACE_ALT};
-    color: {theme.MUTED};
-    border: 1px solid {theme.BORDER};
-    border-radius: 4px;
+    background-color: {p.SURFACE_ALT};
+    color: {p.MUTED};
+    border: none;
+    border-radius: 6px;
     padding: 4px 10px;
     min-height: 28px;
     font-family: {theme.FONT_MONO};
     font-size: 8.5pt;
     font-weight: 700;
 }}
+QPushButton#langPill:hover {{ background-color: {p.TONAL}; color: {p.INK}; }}
 QPushButton#langPill:checked {{
-    background-color: {theme.PRIMARY};
-    color: {theme.SURFACE};
-    border-color: {theme.PRIMARY};
+    background-color: {p.PRIMARY};
+    color: #FFFFFF;
 }}
-QPushButton#langPill:focus {{ border: 2px solid {theme.PRIMARY_DARK}; }}
-QLabel#lockTitle {{ font-size: 17pt; font-weight: 700; color: {theme.INK}; }}
+QPushButton#langPill:focus {{ border: 2px solid {p.PRIMARY_TEXT}; }}
+QLabel#lockTitle {{ font-size: 17pt; font-weight: 700; color: {p.INK}; }}
 QFrame#reasonBox {{
-    background-color: {theme.SURFACE_ALT};
-    border: 1px solid {theme.BORDER_SOFT};
-    border-radius: 5px;
+    background-color: {p.SURFACE_ALT};
+    border: none;
+    border-radius: 6px;
 }}
-QLabel#reasonTitle {{ font-size: 10.5pt; font-weight: 700; color: {theme.INK}; }}
-QLabel#reasonBody {{ font-size: 10pt; color: {theme.MUTED}; }}
+QLabel#reasonTitle {{ font-size: 10.5pt; font-weight: 700; color: {p.INK}; }}
+QLabel#reasonBody {{ font-size: 10pt; color: {p.MUTED}; }}
 QPushButton#moreTimeBtn {{
-    background-color: {theme.PRIMARY};
-    color: {theme.SURFACE};
-    border: 1px solid {theme.PRIMARY_DARK};
-    border-radius: 5px;
+    background-color: {p.PRIMARY};
+    color: #FFFFFF;
+    border: none;
+    border-radius: 6px;
     padding: 10px 18px;
     min-height: 42px;
     font-size: 10pt;
     font-weight: 700;
 }}
-QPushButton#moreTimeBtn:hover {{ background-color: {theme.PRIMARY_DARK}; }}
-QPushButton#moreTimeBtn:focus {{ border: 2px solid {theme.INK}; }}
+QPushButton#moreTimeBtn:hover {{ background-color: {p.PRIMARY_DARK}; }}
+QPushButton#moreTimeBtn:focus {{ border: 2px solid {p.INK}; }}
 QLabel#requestStatus {{
-    border-radius: 4px;
+    border: none;
+    border-radius: 6px;
     padding: 8px 12px;
     font-size: 9.5pt;
     font-weight: 600;
 }}
-QLabel#requestStatus[status="pending"] {{
-    background-color: {theme.ICE_BG}; color: {theme.PRIMARY_DARK}; border: 1px solid {theme.ICE_BORDER};
-}}
-QLabel#requestStatus[status="approved"] {{
-    background-color: {theme.SUCCESS_BG}; color: {theme.SUCCESS_TEXT}; border: 1px solid {theme.SUCCESS_BORDER};
-}}
-QLabel#requestStatus[status="rejected"] {{
-    background-color: {theme.WARN_BG}; color: {theme.WARN_TEXT}; border: 1px solid {theme.WARN_BORDER};
-}}
+QLabel#requestStatus[status="pending"] {{ background-color: {p.ICE_BG}; color: {p.PRIMARY_TEXT}; }}
+QLabel#requestStatus[status="approved"] {{ background-color: {p.SUCCESS_BG}; color: {p.SUCCESS_TEXT}; }}
+QLabel#requestStatus[status="rejected"] {{ background-color: {p.WARN_BG}; color: {p.WARN_TEXT}; }}
 QFrame#safetyBox {{
-    background-color: {theme.DANGER_BG};
-    border: 1px solid {theme.DANGER_BORDER};
-    border-radius: 5px;
+    background-color: {p.DANGER_BG};
+    border: none;
+    border-radius: 6px;
 }}
-QLabel#safetyHeading {{ font-size: 10pt; font-weight: 700; color: {theme.DANGER_TEXT}; }}
-QLabel#safetyBody {{ font-size: 9.5pt; font-weight: 600; color: #7F1D1D; }}
-QLabel#helpHeading {{ font-size: 10pt; font-weight: 700; color: {theme.INK}; }}
+QLabel#safetyHeading {{ font-size: 10pt; font-weight: 700; color: {p.DANGER_TEXT}; }}
+QLabel#safetyBody {{ font-size: 9.5pt; font-weight: 600; color: {p.DANGER_DEEP}; }}
+QLabel#helpHeading {{ font-size: 10pt; font-weight: 700; color: {p.INK}; }}
 QPushButton#helpChip {{
-    background-color: {theme.SURFACE_ALT};
-    color: {theme.PRIMARY_DARK};
-    border: 1px solid {theme.BORDER};
-    border-radius: 4px;
+    background-color: {p.SURFACE_ALT};
+    color: {p.PRIMARY_TEXT};
+    border: none;
+    border-radius: 6px;
     padding: 8px 10px;
     min-height: 38px;
     font-family: {theme.FONT_MONO};
@@ -114,38 +111,40 @@ QPushButton#helpChip {{
     font-weight: 600;
     text-align: left;
 }}
-QPushButton#helpChip:hover {{ background-color: {theme.ICE_BG}; border-color: {theme.SKY}; }}
+QPushButton#helpChip:hover {{ background-color: {p.TONAL}; }}
 QPushButton#helpChip:checked {{
-    background-color: {theme.PRIMARY};
-    color: {theme.SURFACE};
-    border-color: {theme.PRIMARY};
+    background-color: {p.PRIMARY};
+    color: #FFFFFF;
 }}
-QPushButton#helpChip:focus {{ border: 2px solid {theme.PRIMARY_DARK}; }}
+QPushButton#helpChip:focus {{ border: 2px solid {p.PRIMARY_TEXT}; }}
 QFrame#helpPanel {{
-    background-color: {theme.SURFACE};
-    border: 2px solid {theme.PRIMARY};
-    border-radius: 6px;
+    background-color: {p.SURFACE};
+    border: none;
+    border-radius: 8px;
 }}
 QLabel#helpPanelTitle {{
     font-family: {theme.FONT_MONO};
     font-size: 10.5pt;
     font-weight: 700;
-    color: {theme.PRIMARY_DARK};
+    color: {p.PRIMARY_TEXT};
 }}
-QLabel#helpPanelBody {{ font-size: 9.5pt; color: {theme.INK}; }}
+QLabel#helpPanelBody {{ font-size: 9.5pt; color: {p.INK}; }}
 QPushButton#closeHelpBtn {{
-    background-color: {theme.SURFACE_ALT};
-    color: {theme.INK};
-    border: 1px solid {theme.BORDER};
-    border-radius: 4px;
+    background-color: {p.TONAL};
+    color: {p.INK};
+    border: none;
+    border-radius: 6px;
     padding: 6px 14px;
     min-height: 34px;
     font-size: 9.5pt;
     font-weight: 600;
 }}
-QPushButton#closeHelpBtn:hover {{ background-color: {theme.ICE_BG}; }}
-QLabel#secondaryNotice {{ font-size: 13pt; font-weight: 600; color: {theme.BORDER}; }}
+QPushButton#closeHelpBtn:hover {{ background-color: {p.TONAL_HOVER}; }}
+QLabel#secondaryNotice {{ font-size: 13pt; font-weight: 600; color: {p.BORDER}; }}
 """
+
+
+_STYLESHEET = _build_lock_stylesheet(theme.LIGHT_PALETTE)
 
 _OVERLAY_FLAGS = Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
 
@@ -514,6 +513,14 @@ class LockScreenWindow(QWidget):
         """Dismiss immediately when the service pipe disconnects (NT1)."""
         self._apply(self.presenter.on_disconnected())
         self.dismiss()
+
+    def apply_theme(self, dark: bool) -> None:
+        """Apply Light or Dark solid tonal palette to LockScreenWindow."""
+        p = theme.palette(dark)
+        self.setStyleSheet(_build_lock_stylesheet(p))
+        self.brand_icon_label.setPixmap(icons.render_pixmap("shield", 18, p.PRIMARY_TEXT))
+        for btn in self.help_buttons.values():
+            btn.setIcon(icons.render_icon("globe", 15, p.PRIMARY_TEXT))
 
     def retranslate(self) -> None:
         self._apply(self.presenter.snapshot())

@@ -32,100 +32,92 @@ _MAX_CARD_WIDTH = 400
 _MIN_CARD_WIDTH = 260
 _TTL_POLL_MS = 1000
 
-_STYLESHEET = f"""
+
+def _build_request_stylesheet(p: theme.Palette) -> str:
+    return f"""
+QWidget {{ font-family: {theme.FONT_SANS}; }}
 QFrame#card {{
-    background-color: {theme.SURFACE};
-    border: 2px solid {theme.PRIMARY};
-    border-radius: 6px;
-    font-family: {theme.FONT_SANS};
+    background-color: {p.SURFACE};
+    border: 1px solid {p.BORDER_SOFT};
+    border-radius: 8px;
 }}
-QLabel#titleLabel {{ font-size: 13pt; font-weight: 700; color: {theme.INK}; }}
-QLabel#subtitleLabel {{ font-size: 9.5pt; color: {theme.MUTED}; }}
-QLabel#fieldLabel {{ font-size: 9.5pt; font-weight: 600; color: {theme.INK}; }}
-QLabel#hintLabel {{ font-size: 8.5pt; color: {theme.WARN_TEXT}; }}
+QLabel#titleLabel {{ font-size: 13pt; font-weight: 700; color: {p.INK}; }}
+QLabel#subtitleLabel {{ font-size: 9.5pt; color: {p.MUTED}; }}
+QLabel#fieldLabel {{ font-size: 9.5pt; font-weight: 600; color: {p.INK}; }}
+QLabel#hintLabel {{ font-size: 8.5pt; color: {p.WARN_TEXT}; }}
 QPushButton#chipBtn {{
-    background-color: {theme.SURFACE_ALT};
-    color: {theme.INK};
-    border: 1px solid {theme.BORDER};
-    border-radius: 4px;
+    background-color: {p.SURFACE_ALT};
+    color: {p.INK};
+    border: none;
+    border-radius: 6px;
     padding: 7px 10px;
     min-height: 38px;
     font-size: 9.5pt;
     font-weight: 600;
 }}
-QPushButton#chipBtn:hover {{ background-color: {theme.ICE_BG}; border-color: {theme.SKY}; }}
-QPushButton#chipBtn:focus {{ border: 2px solid {theme.PRIMARY_DARK}; }}
+QPushButton#chipBtn:hover {{ background-color: {p.TONAL}; }}
+QPushButton#chipBtn:focus {{ border: 2px solid {p.PRIMARY_TEXT}; }}
 QPushButton#chipBtn:checked {{
-    background-color: {theme.PRIMARY};
-    color: {theme.SURFACE};
-    border-color: {theme.PRIMARY};
+    background-color: {p.PRIMARY};
+    color: #FFFFFF;
 }}
-QPushButton#chipBtn:checked:focus {{ border: 2px solid {theme.INK}; }}
+QPushButton#chipBtn:checked:focus {{ border: 2px solid {p.INK}; }}
 QLineEdit#subjectInput {{
-    background-color: {theme.SURFACE_ALT};
-    color: {theme.INK};
-    border: 1px solid {theme.BORDER};
-    border-radius: 4px;
+    background-color: {p.SURFACE_ALT};
+    color: {p.INK};
+    border: 1px solid {p.BORDER};
+    border-radius: 6px;
     padding: 7px 10px;
     min-height: 24px;
     font-family: {theme.FONT_MONO};
     font-size: 9.5pt;
 }}
-QLineEdit#subjectInput:focus {{ border: 2px solid {theme.PRIMARY}; background-color: {theme.SURFACE}; }}
+QLineEdit#subjectInput:focus {{ border: 2px solid {p.PRIMARY}; background-color: {p.SURFACE}; }}
 QLabel#statusBanner {{
-    border-radius: 4px;
+    border: none;
+    border-radius: 6px;
     padding: 8px 10px;
     font-size: 9.5pt;
     font-weight: 600;
 }}
-QLabel#statusBanner[status="pending"] {{
-    background-color: {theme.ICE_BG}; color: {theme.PRIMARY_DARK}; border: 1px solid {theme.ICE_BORDER};
-}}
-QLabel#statusBanner[status="timeout"] {{
-    background-color: {theme.WARN_BG}; color: {theme.WARN_TEXT}; border: 1px solid {theme.WARN_BORDER};
-}}
-QLabel#statusBanner[status="error"] {{
-    background-color: {theme.DANGER_BG}; color: {theme.DANGER_TEXT}; border: 1px solid {theme.DANGER_BORDER};
-}}
-QLabel#statusBanner[status="sent"] {{
-    background-color: {theme.SUCCESS_BG}; color: {theme.SUCCESS_TEXT}; border: 1px solid {theme.SUCCESS_BORDER};
-}}
-QLabel#statusBanner[status="approved"] {{
-    background-color: {theme.SUCCESS_BG}; color: {theme.SUCCESS_TEXT}; border: 1px solid {theme.SUCCESS_BORDER};
-}}
-QLabel#statusBanner[status="rejected"] {{
-    background-color: {theme.WARN_BG}; color: {theme.WARN_TEXT}; border: 1px solid {theme.WARN_BORDER};
-}}
+QLabel#statusBanner[status="pending"] {{ background-color: {p.ICE_BG}; color: {p.PRIMARY_TEXT}; }}
+QLabel#statusBanner[status="timeout"] {{ background-color: {p.WARN_BG}; color: {p.WARN_TEXT}; }}
+QLabel#statusBanner[status="error"] {{ background-color: {p.DANGER_BG}; color: {p.DANGER_TEXT}; }}
+QLabel#statusBanner[status="sent"] {{ background-color: {p.SUCCESS_BG}; color: {p.SUCCESS_TEXT}; }}
+QLabel#statusBanner[status="approved"] {{ background-color: {p.SUCCESS_BG}; color: {p.SUCCESS_TEXT}; }}
+QLabel#statusBanner[status="rejected"] {{ background-color: {p.WARN_BG}; color: {p.WARN_TEXT}; }}
 QPushButton#sendBtn {{
-    background-color: {theme.PRIMARY};
-    color: {theme.SURFACE};
-    border: 1px solid {theme.PRIMARY_DARK};
-    border-radius: 5px;
+    background-color: {p.PRIMARY};
+    color: #FFFFFF;
+    border: none;
+    border-radius: 6px;
     padding: 9px 16px;
     font-size: 10pt;
     font-weight: 600;
     min-height: 38px;
 }}
-QPushButton#sendBtn:hover {{ background-color: {theme.PRIMARY_DARK}; }}
-QPushButton#sendBtn:focus {{ border: 2px solid {theme.INK}; }}
+QPushButton#sendBtn:hover {{ background-color: {p.PRIMARY_DARK}; }}
+QPushButton#sendBtn:focus {{ border: 2px solid {p.INK}; }}
 QPushButton#sendBtn:disabled {{
-    background-color: {theme.BORDER};
-    color: {theme.SURFACE};
-    border-color: {theme.BORDER};
+    background-color: {p.NEUTRAL_TONAL};
+    color: {p.MUTED};
 }}
 QPushButton#cancelBtn {{
-    background-color: {theme.SURFACE_ALT};
-    color: {theme.INK};
-    border: 1px solid {theme.BORDER};
-    border-radius: 5px;
+    background-color: {p.TONAL};
+    color: {p.INK};
+    border: none;
+    border-radius: 6px;
     padding: 9px 16px;
     font-size: 10pt;
     font-weight: 600;
     min-height: 38px;
 }}
-QPushButton#cancelBtn:hover {{ background-color: {theme.ICE_BG}; border-color: {theme.SKY}; }}
-QPushButton#cancelBtn:focus {{ border: 2px solid {theme.PRIMARY_DARK}; }}
+QPushButton#cancelBtn:hover {{ background-color: {p.TONAL_HOVER}; }}
+QPushButton#cancelBtn:focus {{ border: 2px solid {p.PRIMARY_TEXT}; }}
 """
+
+
+_STYLESHEET = _build_request_stylesheet(theme.LIGHT_PALETTE)
 
 
 class RequestDialog(QWidget):
@@ -136,7 +128,12 @@ class RequestDialog(QWidget):
     def __init__(self, presenter: RequestPresenter, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.presenter = presenter
-        self.setWindowFlags(Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
+        self.setWindowFlags(
+            Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.NoDropShadowWindowHint
+        )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setStyleSheet(_STYLESHEET)
         self.minute_buttons: dict[int, QPushButton] = {}
@@ -382,6 +379,10 @@ class RequestDialog(QWidget):
     def show_send_failed(self, kind: RequestKind) -> None:
         """Unlock and show an inline retryable error when the pipe send fails."""
         self._apply(self.presenter.mark_send_failed(kind))
+
+    def apply_theme(self, dark: bool) -> None:
+        """Apply Light or Dark solid tonal palette to RequestDialog."""
+        self.setStyleSheet(_build_request_stylesheet(theme.palette(dark)))
 
     def retranslate(self) -> None:
         self._apply(self.presenter.snapshot(), sync_input=False)

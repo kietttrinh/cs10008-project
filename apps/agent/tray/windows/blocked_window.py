@@ -22,56 +22,61 @@ from tray.windows.blocked_presenter import BlockedPresenter, BlockedSnapshot
 
 _BACKDROP_COLOR = QColor(11, 22, 32, 195)
 
-_STYLESHEET = f"""
+
+def _build_blocked_stylesheet(p: theme.Palette) -> str:
+    return f"""
+QWidget {{ font-family: {theme.FONT_SANS}; }}
 QFrame#card {{
-    background-color: {theme.SURFACE};
-    border: 2px solid {theme.PRIMARY};
-    border-radius: 6px;
-    font-family: {theme.FONT_SANS};
+    background-color: {p.SURFACE};
+    border: none;
+    border-radius: 8px;
 }}
 QLabel#iconLabel {{ padding: 2px; }}
-QLabel#titleLabel {{ font-size: 13.5pt; font-weight: 700; color: {theme.INK}; }}
+QLabel#titleLabel {{ font-size: 13.5pt; font-weight: 700; color: {p.INK}; }}
 QLabel#categoryPill {{
-    background-color: {theme.ICE_BG};
-    color: {theme.PRIMARY_DARK};
-    border: 1px solid {theme.ICE_BORDER};
-    border-radius: 4px;
+    background-color: {p.TONAL};
+    color: {p.PRIMARY_TEXT};
+    border: none;
+    border-radius: 5px;
     padding: 3px 10px;
     font-family: {theme.FONT_MONO};
     font-size: 9pt;
     font-weight: 600;
 }}
 QLabel#bodyLabel {{
-    background-color: {theme.SURFACE_ALT};
-    color: {theme.INK};
-    border: 1px solid {theme.BORDER_SOFT};
-    border-radius: 4px;
+    background-color: {p.SURFACE_ALT};
+    color: {p.INK};
+    border: none;
+    border-radius: 6px;
     padding: 12px 14px;
     font-size: 10pt;
 }}
 QPushButton#wrongBlockBtn {{
-    background-color: {theme.PRIMARY};
-    color: {theme.SURFACE};
-    border: 1px solid {theme.PRIMARY_DARK};
-    border-radius: 5px;
+    background-color: {p.PRIMARY};
+    color: #FFFFFF;
+    border: none;
+    border-radius: 6px;
     padding: 10px 16px;
     font-size: 10pt;
     font-weight: 600;
     min-height: 42px;
 }}
-QPushButton#wrongBlockBtn:hover {{ background-color: {theme.PRIMARY_DARK}; }}
+QPushButton#wrongBlockBtn:hover {{ background-color: {p.PRIMARY_DARK}; }}
 QPushButton#closeBtn {{
-    background-color: {theme.SURFACE_ALT};
-    color: {theme.INK};
-    border: 1px solid {theme.BORDER};
-    border-radius: 5px;
+    background-color: {p.TONAL};
+    color: {p.INK};
+    border: none;
+    border-radius: 6px;
     padding: 10px 16px;
     font-size: 10pt;
     font-weight: 600;
     min-height: 42px;
 }}
-QPushButton#closeBtn:hover {{ background-color: {theme.ICE_BG}; border-color: {theme.SKY}; }}
+QPushButton#closeBtn:hover {{ background-color: {p.TONAL_HOVER}; }}
 """
+
+
+_STYLESHEET = _build_blocked_stylesheet(theme.LIGHT_PALETTE)
 
 
 class BlockedWindow(QWidget):
@@ -82,7 +87,14 @@ class BlockedWindow(QWidget):
     def __init__(self, presenter: BlockedPresenter, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.presenter = presenter
-        self.setWindowFlags(Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
+        self._dark = False
+        self._last_icon_name = "globe"
+        self.setWindowFlags(
+            Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.NoDropShadowWindowHint
+        )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setStyleSheet(_STYLESHEET)
         self._build_ui()
@@ -151,7 +163,8 @@ class BlockedWindow(QWidget):
         layout.addWidget(self.close_btn)
 
     def _apply(self, snap: BlockedSnapshot) -> None:
-        self.icon_label.setPixmap(icons.render_pixmap(snap.icon_glyph, 24, theme.PRIMARY))
+        self._last_icon_name = snap.icon_glyph
+        self.icon_label.setPixmap(icons.render_pixmap(snap.icon_glyph, 24, theme.palette(self._dark).PRIMARY_TEXT))
         self.title_label.setText(snap.title)
         self.category_label.setText(snap.category_label)
         self.category_label.setVisible(bool(snap.category_label))
@@ -198,6 +211,13 @@ class BlockedWindow(QWidget):
             return
         self.wrong_block_clicked.emit(subject)
         self.dismiss()
+
+    def apply_theme(self, dark: bool) -> None:
+        """Apply Light or Dark solid tonal palette to BlockedWindow."""
+        self._dark = dark
+        p = theme.palette(dark)
+        self.setStyleSheet(_build_blocked_stylesheet(p))
+        self.icon_label.setPixmap(icons.render_pixmap(self._last_icon_name, 24, p.PRIMARY_TEXT))
 
     def retranslate(self) -> None:
         """Update all texts in the active locale while keeping the current decision."""

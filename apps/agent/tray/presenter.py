@@ -26,6 +26,10 @@ MENU_KEYS: dict[str, str] = {
     "lang_en": "lang.en",
     "lang_short_vi": "tray.lang_code.vi",
     "lang_short_en": "tray.lang_code.en",
+    "theme_menu": "tray.theme.menu",
+    "theme_light": "tray.theme.light",
+    "theme_dark": "tray.theme.dark",
+    "theme_system": "tray.theme.system",
 }
 
 PHASE_BADGES: dict[str, tuple[str, str]] = {

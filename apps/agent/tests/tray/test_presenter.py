@@ -54,6 +54,10 @@ def test_nt3_nt5_menu_labels_complete_and_translated():
         "lang_en",
         "lang_short_vi",
         "lang_short_en",
+        "theme_menu",
+        "theme_light",
+        "theme_dark",
+        "theme_system",
     }
     assert labels["more_time"] == "Xin thêm giờ"
     assert labels["lang_vi"] == "Tiếng Việt" and labels["lang_en"] == "English"

@@ -11,9 +11,10 @@ from pathlib import Path
 from ogk_core.i18n.translator import Translator
 from ogk_core.protocol import ipc
 from PySide6.QtCore import QObject, Signal
-from PySide6.QtGui import QAction, QActionGroup, QIcon
+from PySide6.QtGui import QAction, QActionGroup, QGuiApplication, QIcon
 from PySide6.QtWidgets import QApplication, QMenu, QStyle, QSystemTrayIcon
 
+from tray import theme
 from tray.popup import TrayPopup
 from tray.prefs import PrefsStore
 from tray.presenter import TrayPresenter
@@ -73,6 +74,7 @@ class TrayApp(QObject):
             on_view=self.open_view.emit,
             on_request=self._on_request_action,
             on_switch_lang=self.switch,
+            on_switch_theme=self.switch_theme,
             app_icon=tray_icon,
         )
         self.blocked_window = BlockedWindow(BlockedPresenter(tr))
@@ -86,6 +88,10 @@ class TrayApp(QObject):
         self.lock_window.switch_lang_clicked.connect(self.switch)
         self.lock_window.lock_shown.connect(self.lock_screen_shown.emit)
         self.icon.activated.connect(self._on_activated)
+        self._theme_mode = self.prefs.load_theme()
+        self._apply_active_theme()
+        if (hints := QGuiApplication.styleHints()) is not None:
+            hints.colorSchemeChanged.connect(lambda _s: self._on_system_theme_changed())
         tr.on_change(lambda _loc: self.retranslate())
         self.retranslate()
 
@@ -156,6 +162,26 @@ class TrayApp(QObject):
         self.grace_window.retranslate()
         self.request_dialog.retranslate()
         self.lock_window.retranslate()
+
+    def _apply_active_theme(self) -> None:
+        dark = theme.resolve_is_dark(self._theme_mode)
+        self.popup.apply_theme(self._theme_mode, dark)
+        self.blocked_window.apply_theme(dark)
+        self.grace_window.apply_theme(dark)
+        self.request_dialog.apply_theme(dark)
+        self.lock_window.apply_theme(dark)
+
+    def _on_system_theme_changed(self) -> None:
+        if self._theme_mode == "system":
+            self._apply_active_theme()
+
+    def switch_theme(self, mode: str) -> None:
+        """Persist and apply ``light``, ``dark``, or ``system`` across all tray windows."""
+        if mode not in ("light", "dark", "system"):
+            return
+        self._theme_mode = mode
+        self.prefs.save_theme(mode)
+        self._apply_active_theme()
 
     def switch(self, code: str) -> None:
         self.tr.set_locale(code)
