@@ -128,10 +128,15 @@ class AuditItemView(_Msg):
 
 class PolicyChanges(_Msg):
     """Signed policy diffs and verified commands, computed and stored locally;
-    the server audit_log is the official record (max 100 items)."""
+    the server audit_log is the official record (max 100 items).
+
+    For NT5, ``unavailable`` means the server could not be asked and no earlier answer is held.
+    An empty list with ``ok`` means the server was asked and recorded nothing.
+    """
 
     type: Literal["changes"] = "changes"
     items: list[AuditItemView] = Field(default_factory=list, max_length=100)
+    server_notices: Literal["ok", "unavailable"] = "ok"
 
 
 # ---------- tray → service ----------
