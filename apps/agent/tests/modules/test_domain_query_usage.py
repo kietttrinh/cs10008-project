@@ -7,7 +7,7 @@ import asyncio
 import re
 import socket
 import struct
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -19,7 +19,7 @@ from uuid import UUID
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from dnslib import CLASS, OPCODE, RCODE, DNSLabel, DNSRecord
-from ogk_agent.modules.command_registry import CommandRegistry
+from ogk_agent.modules.command_registry import Command, CommandRegistry
 from ogk_agent.modules.dns_guard import pipeline as dns_pipeline
 from ogk_agent.modules.dns_guard.module import DnsGuard
 from ogk_agent.modules.dns_guard.pipeline import Ctx, DnsServer, Pipeline
@@ -357,7 +357,7 @@ class _Wired:
     usage: DomainQueryUsage
     server: DnsServer
     recorder: EventRecorder
-    purge: Callable[[], None]
+    purge: Callable[[], Awaitable[None]]
     upstream: _HeldUpstream
 
     def rows(self) -> list[UsageEvent]:
@@ -440,7 +440,7 @@ async def wired(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterato
         secrets=None,
         dns_guard=guard,
     )
-    _, recorder, usage = early
+    _, recorder, usage, _requests = early
     assert isinstance(usage, DomainQueryUsage)
     assert isinstance(recorder, EventRecorder)
     async with AsyncExitStack() as cleanup:
@@ -451,14 +451,16 @@ async def wired(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterato
         yield _Wired(setup, usage, DnsServer(guard._pipeline), recorder, captured[0], upstream)
 
 
-def _capture_purge(monkeypatch: pytest.MonkeyPatch) -> list[Callable[[], None]]:
+def _capture_purge(monkeypatch: pytest.MonkeyPatch) -> list[Callable[[], Awaitable[None]]]:
     """Keep the real registry while exposing the same purge callback it receives."""
-    captured: list[Callable[[], None]] = []
+    captured: list[Callable[[], Awaitable[None]]] = []
     registry = connected_wiring.bus_registry
 
-    def capture(bus: EventBus, *, clear_outbox: Callable[[], None]) -> CommandRegistry:
+    def capture(
+        bus: EventBus, *, clear_outbox: Callable[[], Awaitable[None]], direct: tuple[Command, ...] = ()
+    ) -> CommandRegistry:
         captured.append(clear_outbox)
-        return registry(bus, clear_outbox=clear_outbox)
+        return registry(bus, clear_outbox=clear_outbox, direct=direct)
 
     monkeypatch.setattr(connected_wiring, "bus_registry", capture)
     return captured
@@ -541,7 +543,7 @@ async def test_f3_1_domain_query_reply_after_purge_is_not_counted(wired: _Wired)
     await wired.activate()
     await wired.input()
     task, transport = await wired.held_query(_SITE)
-    wired.purge()
+    await wired.purge()
     await wired.finish_held(task)
     wired.setup.clock.advance(60)
     await wired.usage.stop()
@@ -585,7 +587,7 @@ async def test_f3_1_domain_query_datagram_received_before_a_purge_is_not_counted
     await wired.activate()
     await wired.input()
     transport = wired.receive_datagram(_SITE)
-    wired.purge()  # between receipt and the start of the handler task
+    await wired.purge()  # between receipt and the start of the handler task
     await wired.settle_datagrams()
     wired.setup.clock.advance(60)
     await wired.usage.stop()
@@ -612,7 +614,7 @@ async def test_f3_1_domain_query_bool_ticket_never_matches_the_epoch(wired: _Wir
     await wired.activate()
     await wired.input()
     for _ in range(purges):
-        wired.purge()
+        await wired.purge()
     wired.usage.observe(_SITE, "A", False, False, ticket)
     wired.setup.clock.advance(60)
     await wired.usage.stop()
@@ -639,7 +641,7 @@ async def test_f3_1_domain_query_lookup_after_purge_counts(wired: _Wired) -> Non
     wired.setup.ctx.trusted_time.sync(_START)
     await wired.activate()
     await wired.input()
-    wired.purge()
+    await wired.purge()
     await wired.query(_SITE)
     wired.setup.clock.advance(60)
     await wired.usage.stop()
@@ -732,7 +734,7 @@ async def test_domain_query_purge_discards_open_activity(wired: _Wired) -> None:
     await wired.input()
     await wired.query(_SITE)
     wired.setup.clock.advance(60)
-    wired.purge()
+    await wired.purge()
     await wired.usage.stop()
     assert wired.rows() == []
 

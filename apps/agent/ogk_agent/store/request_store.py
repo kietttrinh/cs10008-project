@@ -125,6 +125,14 @@ class RequestStore:
         finally:
             temp_path.unlink(missing_ok=True)
 
+    def clear_damaged_copies(self) -> None:
+        """Delete the copies kept for diagnosis: they can still hold a child's requests (`purge`).
+
+        Owner: SV-Client · Task: T-100
+        """
+        for spare in self._path.parent.glob(f"{self._path.name}.corrupt-*"):
+            spare.unlink(missing_ok=True)
+
     def _quarantine(self) -> None:
         """Move the damaged file aside (kept for diagnosis) and forget the oldest spare copies."""
         self.health_code = "requests_corrupt_recovered"

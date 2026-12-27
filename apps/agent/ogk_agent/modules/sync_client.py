@@ -121,6 +121,7 @@ class SyncClient(Module):
         status: Callable[[], HeartbeatStatus],
         command_down: Callable[[], bool],
         handle_command: Callable[[SignedEnvelope], Awaitable[None]],
+        finish_commands: Callable[[], Awaitable[None]] | None = None,
         uniform: Callable[[float, float], float] = random.uniform,
         sleep: Callable[[float], Awaitable[object]] = asyncio.sleep,
     ) -> None:
@@ -130,6 +131,7 @@ class SyncClient(Module):
         self._status = status
         self._command_down = command_down
         self._handle_command = handle_command
+        self._finish_commands = finish_commands
         self._uniform, self._sleep, self._started_at = uniform, sleep, ctx.clock.monotonic()
         self._task: asyncio.Task[None] | None = None
         self._policy_task: asyncio.Task[None] | None = None
@@ -172,6 +174,9 @@ class SyncClient(Module):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        if self._finish_commands is not None:
+            # A heartbeat can bring a command after the channel drained its own; it must still finish.
+            await self._finish_commands()
         # Wait for any shielded refresh so closing the HTTP client cannot lose a new token.
         await self._api.wait_for_refresh()
         self._code = "sync_offline"
