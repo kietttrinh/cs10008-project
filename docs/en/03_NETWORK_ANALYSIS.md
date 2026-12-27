@@ -1,4 +1,4 @@
-<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 83b73ad1d858eb85fd05054831c145f068ef4b5663cd8b65f1b16f9e3bc5423b — update this file whenever the source changes -->
+<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 6190259b5fe7437ca4a0400d0afcaddbae9af18534065ab075b337a58177297a — update this file whenever the source changes -->
 # 03 — Analysing the project from a Computer Networks perspective
 
 > This is the **main grading focus** ("systems and network programming techniques"). Each OGK feature is dissected along the layered model, with real byte counts and references to the lecture slides of **Kurose & Ross, *Computer Networking: A Top-Down Approach*, v9.0** in the form `[Ch-slide]`, e.g. `[2-76]` = Chapter 2, slide 76.
@@ -112,9 +112,9 @@ Requests/responses have a start line, headers and a body `[2-26]`…`[2-30]`. OG
 | 423 `account_locked` | 5 wrong passwords in a row → locked for 15 minutes, per account or per unknown email; 5 wrong TOTP or recovery codes in a row lock the code step the same way, with their own counter (T-099); the 5th failure already answers 423 | Wait `Retry-After`; never retry automatically |
 | 401 `mfa_code_invalid` | The code step of a login: a wrong code or one already used (T-099) | Dashboard: show the error, type the next code |
 | 401 `mfa_session_expired` | The code step with nothing waiting: past 5 minutes, already used, or the password was just reset (T-099) | Dashboard: back to the password step |
-| 403 `wrong_password` / `mfa_code_invalid` | Logged in, and the password or code repeated to change TOTP is wrong; 403 because 401 means "logged out" (T-099) | Dashboard: show the error, keep the session |
+| 403 `wrong_password` / `mfa_code_invalid` | Logged in, and the password or code repeated to change TOTP, or the current password given to change the password, is wrong; 403 because 401 means "logged out" (T-099, T-113) | Dashboard: show the error, keep the session |
 | 400 `signup_link_invalid` / `reset_link_invalid` | A signup or reset link that is unknown, used, expired or malformed: one code for all of them (T-085) | Page: offer to ask for a new link; never retry |
-| 503 `server_busy` (+ `Retry-After: 5`) | Login, a signup/reset confirm, or a TOTP change that asks for the password again, while 16 password hashes already wait (T-085 D6, T-099) | Wait `Retry-After` plus jitter; do not retry on your own |
+| 503 `server_busy` (+ `Retry-After: 5`) | Login, a signup/reset confirm, a password change, or a TOTP change that asks for the password again, while 16 password hashes already wait (T-085 D6, T-099, T-113) | Wait `Retry-After` plus jitter; do not retry on your own |
 | 409 `child_limit` / `consent_outdated` | 10 children already / the parent agreed to an older privacy notice | Dashboard: show the message / show the notice again |
 | 409 `totp_already_enabled` / `totp_not_enabled` / `totp_setup_expired` | TOTP is already on / is off / no setup in this session in the last 10 minutes (T-099) | Dashboard: reload the security page / start the setup again; never resend by itself |
 | 409 `policy_conflict` (+ `current_version`) | `PUT /children/{cid}/policy` whose `base_version` is not the latest and whose settings differ from those in force: another tab saved first; or `POST /children/{cid}/preset` with a stale `base_version` (T-032) | Dashboard: reload the settings (a retry whose 200 was lost is not a conflict: it gets 200 `changed:false`) |

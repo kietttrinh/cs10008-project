@@ -1,4 +1,4 @@
-<!-- source: docs/02_ARCHITECTURE.md sha256: 4e76854421984ffb8755d52ed34d7cb8bd7a0d7cb74a5202913ae4784ef9a258 — update this file whenever the source changes -->
+<!-- source: docs/02_ARCHITECTURE.md sha256: 8eeb5f72e9dd5e5f4483c07c146d2d0322e2ec66e5049641fa4b980335cbb2fe — update this file whenever the source changes -->
 # 02 — Software architecture
 
 > This document answers **"how do we build it"**. Every major choice has an ADR in [`adr/`](adr/). Guiding principle: **Hexagonal Architecture (Ports & Adapters) + OOP + SOLID** so that we can (1) test all logic on Linux/CI without Windows, (2) swap modules (DB, UI, blocking mechanism) without touching business logic, (3) add features by *adding new classes* instead of *modifying old ones*.
@@ -551,6 +551,7 @@ Prefix `/api/v1`. Errors follow **RFC 9457 Problem Details** (`application/probl
 | POST | `/auth/totp/enable` | Parent + CSRF | `{code}` → `{recovery_codes: [10 codes]}`, shown only now; turns TOTP on, ends every **other** session, audit `account.totp_enabled` (T-099) | 200 / 401 / 403 `mfa_code_invalid` / 409 `totp_setup_expired`, `totp_already_enabled` / 422 / 429 |
 | POST | `/auth/totp/disable` | Parent + CSRF | `{password, code}` → TOTP off, recovery codes deleted, every other session ended, audit `account.totp_disabled` (T-099) | 204 / 401 / 403 `wrong_password`, `mfa_code_invalid` / 409 `totp_not_enabled` / 422 / 423 / 429 / 503 `server_busy` |
 | POST | `/auth/totp/recovery-codes` | Parent + CSRF | `{password, code}` → `{recovery_codes: [10 codes]}`; the old set stops working, audit `account.recovery_codes_renewed` (T-099) | 200 / as for `disable` |
+| POST | `/auth/change-password` | Parent + CSRF | `{current_password, new_password}` → replaces the password hash, keeps the current session, ends every **other** session and every unused pairing code, keeps TOTP and the device tokens, audit `account.password_changed`; sends the notice mail when SMTP is configured and is not Gmail (T-113) | 204 / 401 / 403 `wrong_password` / 422 `password_length`, `password_same` / 423 / 429 / 503 `server_busy` |
 | GET | `/security` (web page, no `/api/v1` prefix) | Parent | `SecurityVM`: whether TOTP is on, since when, how many recovery codes are left; JSON until SV-UI builds the page (T-099) | 200 / 401 |
 | GET | `/auth/session` | Parent | `{account_name, locale, csrf_token}`; the dashboard sends `csrf_token` back in `X-CSRF-Token` on every write (T-050) | 200 / 401 `not_authenticated` |
 | POST | `/auth/logout` | Parent + CSRF | Deletes the session server-side and clears the cookie (`Max-Age=0`) | 204 / 401 / 403 |
