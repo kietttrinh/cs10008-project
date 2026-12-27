@@ -1,0 +1,165 @@
+{# _profiles.html — Owner: SV-UI · Task: T-095. Partial panel refreshed by GET /children/list-panel. #}
+{% if not display.children %}
+<section class="card">
+  <p class="muted">{{ t('dash.home.no_children') }}</p>
+</section>
+{% endif %}
+
+{% for child in display.children %}
+<article class="card profile-card" data-child-card data-child-id="{{ child.id }}" data-child-name="{{ child.name }}">
+  <div class="profile-head">
+    <h2>{{ child.name }}</h2>
+    {% if child.age_preset != 'custom' %}<span class="badge">{{ child.age_preset }}</span>{% endif %}
+  </div>
+
+  {% if child.pcs %}
+  <div class="rule-list">
+    {% for pc in child.pcs %}
+    <div class="rule-row pc-row" data-device-id="{{ pc.device_id }}">
+      <div class="pc-info">
+        <span class="rule-subject">{{ pc.pc_name }}</span>
+        <span class="badge {{ 'badge-ok' if pc.online else 'badge-muted' }}">
+          {{ t('dash.reports.device_online') if pc.online else t('dash.reports.device_offline') }}
+        </span>
+        <span class="muted pc-last-seen">{{ t('dash.reports.device_last_seen', when=pc.last_seen_text) }}</span>
+      </div>
+      <button
+        type="button"
+        class="btn btn-secondary btn-sm"
+        data-remove-open
+        data-child-id="{{ child.id }}"
+        data-device-id="{{ pc.device_id }}"
+      >{{ t('dash.profiles.remove') }}</button>
+      <div class="confirm-box" data-remove-confirm hidden>
+        <p>
+          {{ t('dash.profiles.confirm_remove', name=child.name, pc=pc.pc_name) }}
+          {% if pc.only_child %}{{ t('dash.profiles.confirm_last') }}{% endif %}
+        </p>
+        <div class="inline-controls">
+          <button
+            type="button"
+            class="btn btn-danger btn-sm"
+            data-remove-confirm-btn
+            data-child-id="{{ child.id }}"
+            data-device-id="{{ pc.device_id }}"
+          >{{ t('dash.profiles.remove') }}</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-panel-cancel>{{ t('common.cancel') }}</button>
+        </div>
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+  {% else %}
+  <p class="muted">{{ t('dash.reports.no_devices') }}</p>
+  {% endif %}
+
+  <div class="profile-actions">
+    <button type="button" class="btn btn-primary btn-sm" data-consent-open>{{ t('dash.profiles.add_pc') }}</button>
+  </div>
+
+  <div class="consent-box pair-split" data-consent-box hidden>
+    <div class="pair-left">
+      <p>{{ t('dash.profiles.consent_short', name=child.name) }}</p>
+      <div class="inline-controls">
+        <button
+          type="button"
+          class="btn btn-primary btn-sm"
+          data-create-code
+          data-child-id="{{ child.id }}"
+          data-child-name="{{ child.name }}"
+        >{{ t('dash.profiles.create_code') }}</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-panel-cancel>{{ t('common.cancel') }}</button>
+      </div>
+    </div>
+    <div class="pair-right pairing-box" data-child-code-box hidden>
+      <h3 data-code-title></h3>
+      <div class="pairing-code" data-code-value></div>
+      <p class="muted" data-code-timer></p>
+      <p class="field-hint">{{ t('dash.profiles.code_hint') }}</p>
+      <div class="inline-controls">
+        <button type="button" class="btn btn-secondary btn-sm" data-copy-code data-child-id="{{ child.id }}">{{ t('dash.profiles.copy_code') }}</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-close-code data-child-id="{{ child.id }}">{{ t('common.close') }}</button>
+        <span class="muted" role="status" aria-live="polite" data-copy-status></span>
+      </div>
+    </div>
+  </div>
+
+  <div class="profile-danger">
+    <div class="danger-actions">
+      <button type="button" class="danger-link" data-delete-open>{{ t('dash.profiles.delete_data') }}</button>
+      <button type="button" class="danger-link danger-link-strong" data-delete-child-open>{{ t('dash.profiles.delete_child') }}</button>
+    </div>
+    <div class="confirm-box" data-delete-confirm hidden>
+      <p>{{ t('dash.profiles.confirm_delete_data', name=child.name) }}</p>
+      <div class="inline-controls">
+        <button
+          type="button"
+          class="btn btn-danger btn-sm"
+          data-delete-confirm-btn
+          data-child-id="{{ child.id }}"
+          data-child-name="{{ child.name }}"
+        >{{ t('dash.profiles.delete_data') }}</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-panel-cancel>{{ t('common.cancel') }}</button>
+      </div>
+    </div>
+    <div class="confirm-box" data-delete-child-confirm hidden>
+      <p>{{ t('dash.profiles.confirm_delete_child', name=child.name) }}</p>
+      <div class="inline-controls">
+        <button
+          type="button"
+          class="btn btn-danger btn-sm"
+          data-delete-child-confirm-btn
+          data-child-id="{{ child.id }}"
+          data-child-name="{{ child.name }}"
+        >{{ t('dash.profiles.delete_child') }}</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-panel-cancel>{{ t('common.cancel') }}</button>
+      </div>
+    </div>
+  </div>
+</article>
+{% endfor %}
+
+{% if display.cleanups %}
+<section class="card">
+  <h2>{{ t('dash.profiles.cleanup_section') }}</h2>
+  <ul class="cleanup-list">
+    {% for item in display.cleanups %}
+    <li>{{ item.row_text }}</li>
+    {% endfor %}
+  </ul>
+  <p class="field-hint">{{ t('dash.profiles.cleanup_hint') }}</p>
+</section>
+{% endif %}
+
+<section class="card" id="add-child-section">
+  <h2>{{ t('dash.profiles.add_child') }}</h2>
+  {% if display.at_limit %}
+  <p class="muted">{{ t('dash.profiles.err_limit', limit=vm.child_limit) }}</p>
+  {% else %}
+  <form class="stack" data-add-child-form novalidate>
+    <div class="field">
+      <label for="child-display-name">{{ t('dash.profiles.name') }}</label>
+      <input
+        id="child-display-name"
+        type="text"
+        name="display_name"
+        minlength="1"
+        maxlength="32"
+        required
+        autocomplete="off"
+      >
+    </div>
+    <div class="field">
+      <label for="child-birth-year">{{ t('dash.profiles.birth_year') }}</label>
+      <select id="child-birth-year" name="birth_year" required>
+        {% for yr in vm.birth_years %}
+        <option value="{{ yr }}">{{ yr }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <div>
+      <button type="submit" class="btn btn-primary">{{ t('dash.profiles.add_child') }}</button>
+    </div>
+  </form>
+  {% endif %}
+</section>

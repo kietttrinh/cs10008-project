@@ -5,6 +5,7 @@ Owner: SV-Server · Task: T-111
 
 from __future__ import annotations
 
+import re
 import uuid
 from typing import TYPE_CHECKING, Any
 
@@ -106,8 +107,8 @@ async def test_f4_1_delete_child_removes_the_profile(
     response = await _delete(call, login, family.child_id)
     assert (response.status_code, response.json()) == (202, {"devices": 1})
     page = await call("GET", "/children", headers=login.headers(), peer=PARENT_IP)
-    assert [child["id"] for child in page.json()["children"]] == [str(sibling)]
-    assert [cleanup["child_name"] for cleanup in page.json()["cleanups"]] == [None]
+    assert re.findall(r'data-child-card data-child-id="([^"]+)"', page.text) == [str(sibling)]
+    assert "Hồ sơ đã xóa, gỡ lúc" in page.text
     ((device_id, envelope),) = pusher.sent
     assert (device_id, envelope.body["kind"], envelope.body["child_id"]) == (
         family.device_id, "deprovision", str(family.child_id),
@@ -161,14 +162,18 @@ async def test_f4_1_delete_only_child_makes_the_pc_idle(
     assert acked.status_code == 204
     assert (await call("POST", "/api/v1/heartbeat", json=_heartbeat(family), headers=bearer)).status_code == 401
     page = await call("GET", "/children", headers=login.headers(), peer=PARENT_IP)
-    assert (page.json()["children"], page.json()["cleanups"]) == ([], [])
+    assert re.findall(r'data-child-card data-child-id="([^"]+)"', page.text) == []
+    assert "Đang chờ máy dọn dữ liệu" not in page.text
 
 
 async def test_f4_5_delete_child_voids_its_codes(
     app: FastAPI, call: Call, family: Family, login: ParentLogin, add_sibling: AddSibling, pusher: RecordingPusher
 ) -> None:
     await add_sibling(family)  # keeps the PC paired, so only the code can be the reason
-    consent = (await call("GET", "/children", headers=login.headers(), peer=PARENT_IP)).json()["consent_version"]
+    html = (await call("GET", "/children", headers=login.headers(), peer=PARENT_IP)).text
+    match = re.search(r'data-consent-version="([^"]+)"', html)
+    assert match is not None
+    consent = match.group(1)
     body = {"child_id": str(family.child_id), "consent_version": consent}
     issued = await call("POST", "/api/v1/enroll-codes", json=body, headers=login.headers(), peer=PARENT_IP)
     assert issued.status_code == 201, issued.text
@@ -185,8 +190,7 @@ async def test_f4_1_delete_child_frees_a_slot(
 ) -> None:
     for _ in range(MAX_CHILDREN - 1):
         await add_sibling(family)
-    page = await call("GET", "/children", headers=login.headers(), peer=PARENT_IP)
-    new = {"display_name": "An", "birth_year": page.json()["birth_years"][-1]}
+    new = {"display_name": "An", "birth_year": 2016}
     full = await call("POST", "/api/v1/children", json=new, headers=login.headers(), peer=PARENT_IP)
     _assert_problem(full, 409, "child_limit")
     assert (await _delete(call, login, family.child_id)).status_code == 202
