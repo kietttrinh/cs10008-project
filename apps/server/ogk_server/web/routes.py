@@ -52,7 +52,7 @@ from ogk_server.auth.presession import (
     SIGNUP_REQUEST,
     PreSessionCsrf,
 )
-from ogk_server.auth.sessions import MFA_COOKIE, hash_session_id
+from ogk_server.auth.sessions import MFA_COOKIE, CsrfFailed, hash_session_id
 from ogk_server.infra.uow import get_read_uow, get_uow
 from ogk_server.web.demo_rules import apply_demo_rule_action
 from ogk_server.web.i18n import (
@@ -135,6 +135,24 @@ def _verify_any_web_csrf(request: Request, form_token: str = "") -> None:
     if presession is not None and presession.verify_any(request.cookies.get(PRE_COOKIE), candidate):
         return
     raise HTTPException(status_code=403, detail="csrf_invalid")
+
+
+def _locale_goes_to_account(request: Request, session: SessionContext | None, form_token: str) -> bool:
+    """Check the language switch's CSRF token; True when it is the session's own, so the account may change.
+
+    An anonymous page (``/complete-signup``, ``/reset-password``...) can be open in a signed-in browser: its
+    token is good for the cookie only, under the same rule as when signed out. ``Origin`` is not part of that
+    rule: these pages are ``no-referrer``, so their form post without JavaScript sends ``Origin: null``.
+    """
+    if session is not None:
+        try:
+            check_csrf(request, session.session.csrf_secret, request.headers.get("X-CSRF-Token") or form_token)
+        except CsrfFailed:
+            pass  # not the session's token: it may still be the page's own
+        else:
+            return True
+    _verify_any_web_csrf(request, form_token)
+    return False
 
 
 def _is_https(request: Request) -> bool:
@@ -273,16 +291,13 @@ async def set_locale_pref(
 ) -> RedirectResponse | JSONResponse:
     """Switch dashboard language (F6.2): set ogk_lang cookie and preserve path + query string.
 
-    Signed in, it needs the session's own CSRF token and ``Origin`` and also stores the choice on the
-    account (F6.3); the token of the login page is not enough to change an account.
+    With the session's own CSRF token and ``Origin`` it also stores the choice on the account (F6.3); the
+    token of an anonymous page is not enough to change an account and sets the cookie only.
     """
-    if session is None:
-        _verify_any_web_csrf(request, csrf_token)
-    else:
-        check_csrf(request, session.session.csrf_secret, request.headers.get("X-CSRF-Token") or csrf_token)
+    to_account = _locale_goes_to_account(request, session, csrf_token)
     if locale not in SUPPORTED:
         raise HTTPException(status_code=422, detail="invalid_locale")
-    if session is not None:
+    if session is not None and to_account:
         await SetParentLocale(get_uow(request))(Actor.parent(session.parent.id), session.parent.locale, locale)
     resp: RedirectResponse | JSONResponse
     if request.headers.get("x-requested-with") == "fetch":
