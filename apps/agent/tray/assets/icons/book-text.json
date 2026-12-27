@@ -1,0 +1,18 @@
+{
+  "$schema": "../icon.schema.json",
+  "contributors": [
+    "danielbayley"
+  ],
+  "use-cases": [],
+  "tags": [
+    "$extends:book",
+    "$group:text",
+    "docs",
+    "wiki",
+    "knowledge base"
+  ],
+  "categories": [
+    "text",
+    "gaming"
+  ]
+}

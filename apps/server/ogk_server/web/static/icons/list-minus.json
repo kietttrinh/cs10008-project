@@ -1,0 +1,19 @@
+{
+  "$schema": "../icon.schema.json",
+  "contributors": [
+    "ericfennis",
+    "karsa-mistmere"
+  ],
+  "use-cases": [],
+  "tags": [
+    "$group:text",
+    "$group:minus",
+    "playlist",
+    "song",
+    "unqueue"
+  ],
+  "categories": [
+    "$extends:list",
+    "multimedia"
+  ]
+}

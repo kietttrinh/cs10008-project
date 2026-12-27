@@ -1,0 +1,29 @@
+{
+  "$schema": "../icon.schema.json",
+  "contributors": [
+    "danielbayley"
+  ],
+  "use-cases": [],
+  "tags": [
+    "railway",
+    "metro",
+    "subway",
+    "underground",
+    "high-speed",
+    "bullet",
+    "fast",
+    "track",
+    "line",
+    "station",
+    "transportation",
+    "vehicle",
+    "commute",
+    "travel",
+    "rail",
+    "liner",
+    "passenger"
+  ],
+  "categories": [
+    "transportation"
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "$schema": "../icon.schema.json",
+  "contributors": [
+    "guanboo-yang",
+    "karsa-mistmere"
+  ],
+  "use-cases": [],
+  "tags": [
+    "$group:text",
+    "$group:check",
+    "list",
+    "bom",
+    "checklist"
+  ],
+  "categories": [
+    "$extends:list"
+  ]
+}

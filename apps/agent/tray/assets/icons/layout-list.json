@@ -1,0 +1,22 @@
+{
+  "$schema": "../icon.schema.json",
+  "contributors": [
+    "ericfennis",
+    "danielbayley"
+  ],
+  "use-cases": [],
+  "tags": [
+    "$group:text",
+    "todo",
+    "tasks",
+    "items",
+    "pending",
+    "image",
+    "photo"
+  ],
+  "categories": [
+    "design",
+    "layout",
+    "text"
+  ]
+}

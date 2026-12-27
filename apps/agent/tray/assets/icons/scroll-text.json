@@ -1,0 +1,17 @@
+{
+  "$schema": "../icon.schema.json",
+  "contributors": [
+    "danielbayley",
+    "karsa-mistmere"
+  ],
+  "use-cases": [],
+  "tags": [
+    "$extends:scroll",
+    "$group:text",
+    "changelog",
+    "release notes"
+  ],
+  "categories": [
+    "$extends:scroll"
+  ]
+}

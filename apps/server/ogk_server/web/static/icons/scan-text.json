@@ -1,0 +1,19 @@
+{
+  "$schema": "../icon.schema.json",
+  "contributors": [
+    "danielbayley"
+  ],
+  "use-cases": [],
+  "tags": [
+    "$extends:scan",
+    "$group:text",
+    "recognition",
+    "read",
+    "translate",
+    "copy"
+  ],
+  "categories": [
+    "text",
+    "devices"
+  ]
+}
