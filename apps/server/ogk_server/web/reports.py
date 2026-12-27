@@ -4,7 +4,7 @@ They read only ``daily_rollup`` (plus requests, devices and the child's name), n
 so they stay fast with 90 days of history (F3.2). Live in ``web/`` like ``schedule_settings.py``:
 ``application`` may not import the view models (import-linter, 02 §3).
 
-Owner: SV-Server · Task: T-041, T-104
+Owner: SV-Server · Task: T-041, T-095, T-104
 """
 
 from __future__ import annotations
@@ -61,6 +61,10 @@ def _request_vm(r: RequestRecord) -> RequestVM:
     )
 
 
+def is_online(last_seen: datetime | None, now: datetime) -> bool:
+    return last_seen is not None and now - last_seen <= ONLINE_WINDOW
+
+
 def _device_vm(d: DeviceRow, cipher: FieldCipher, now: datetime) -> DeviceVM:
     seen = d.last_seen
     return DeviceVM(
@@ -68,10 +72,11 @@ def _device_vm(d: DeviceRow, cipher: FieldCipher, now: datetime) -> DeviceVM:
         hostname=""
         if d.hostname_enc is None
         else cipher.decrypt(EncryptedColumn.DEVICE_HOSTNAME, d.id, d.hostname_enc),
-        online=seen is not None and now - seen <= ONLINE_WINDOW,
+        online=is_online(seen, now),
         last_seen="" if seen is None else _iso(seen),
         policy_version=d.policy_version,
         flags=list(d.flags),
+        number=d.pc_number,
     )
 
 

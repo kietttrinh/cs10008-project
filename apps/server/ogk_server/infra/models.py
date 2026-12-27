@@ -273,9 +273,13 @@ class DeviceProfile(Base):
     created_at: Mapped[datetime] = mapped_column(UTCDateTime(), nullable=False, default=_utcnow)
     # The child's policy version the PC last reported (T-012 Q7): spot a PC stuck on an old policy.
     last_policy_version: Mapped[int | None] = mapped_column(Integer)
+    # "An's PC 1" on the dashboard: fixed while bound, the smallest free one for a new PC (T-095 D3).
+    pc_number: Mapped[int] = mapped_column(Integer, nullable=False)
 
     __table_args__ = (
         CheckConstraint("last_policy_version IS NULL OR last_policy_version >= 0", name="last_policy_version"),
+        CheckConstraint("pc_number >= 1", name="pc_number"),
+        UniqueConstraint("child_id", "pc_number"),
         Index("ix_device_profile_child_id", "child_id"),  # fan-out, purge, the child's device list
     )
 

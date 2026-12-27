@@ -362,6 +362,7 @@ class DeviceRow:
     last_seen: datetime | None
     policy_version: int | None
     flags: tuple[str, ...]
+    pc_number: int = 0  # "An's PC 1" (T-095)
 
 
 @dataclass(frozen=True)
@@ -833,6 +834,19 @@ class DeviceRepo(Protocol):
         ...
 
 
+@dataclass(frozen=True)
+class FamilyBinding:
+    """One child on one active PC of the acting parent, for the "Child profiles" page.
+
+    Owner: SV-Server · Task: T-095
+    """
+
+    device_id: uuid.UUID
+    child_id: uuid.UUID
+    pc_number: int
+    last_seen: datetime | None
+
+
 class ProfileRepo(Protocol):
     """``device_profile``: which children a device serves (T-084 §3.1).
 
@@ -878,6 +892,10 @@ class ProfileRepo(Protocol):
         """
         ...
 
+    async def list_of_family(self, actor: Actor) -> list[FamilyBinding]:
+        """Every binding of the parent's **active** devices, by number (T-095). ``NotFound`` for other roles."""
+        ...
+
 
 @dataclass(frozen=True)
 class RemovalRecord:
@@ -899,8 +917,12 @@ class RemovalRepo(Protocol):
     """``device_removal``: drives the signed ``deprovision`` until the PC reports ``done`` (T-094).
 
     Written only by the server itself (unbind, ack, heartbeat): no actor, the callers already checked
-    who may touch the device.
+    who may touch the device. The one read for a person, ``open_of_family``, takes the actor.
     """
+
+    async def open_of_family(self, actor: Actor) -> list[RemovalRecord]:
+        """The open removals on the parent's **active** devices, oldest first (T-095). ``NotFound`` for other roles."""
+        ...
 
     async def upsert(self, device_id: uuid.UUID, child_id: uuid.UUID, now: datetime) -> None:
         """Open (or re-open) the removal of the pair: ``created_at = now``, every other column cleared."""

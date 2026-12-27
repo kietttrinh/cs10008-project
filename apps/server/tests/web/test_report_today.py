@@ -150,7 +150,7 @@ async def test_f3_2_today_pending_requests_and_devices(db: Database, seed: Seed,
         RequestVM(str(eid), "more_time", None, 15, "homework", "2026-12-19T02:30:00+00:00", "pending")
     ]
     assert vm.devices == [
-        DeviceVM(str(family.device_id), "", True, "2026-12-19T02:58:00+00:00", None, 4, ["dns_tamper"])
+        DeviceVM(str(family.device_id), "", True, "2026-12-19T02:58:00+00:00", None, 4, ["dns_tamper"], 1)
     ]
 
 
