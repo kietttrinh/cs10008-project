@@ -230,7 +230,7 @@
   "dash.rules.apps_section": "App rules",
   "dash.rules.domain_placeholder": "e.g. study.example",
   "dash.rules.app_placeholder": "e.g. minecraft.exe",
-  "dash.rules.filter_placeholder": "Quick filter…",
+  "dash.rules.filter_placeholder": "Search…",
   "dash.rules.add": "Add rule",
   "dash.rules.remove": "Remove",
   "dash.rules.update": "Save",

@@ -224,7 +224,7 @@
   "dash.rules.apps_section": "Danh sách ứng dụng",
   "dash.rules.domain_placeholder": "vd: study.example",
   "dash.rules.app_placeholder": "vd: minecraft.exe",
-  "dash.rules.filter_placeholder": "Lọc nhanh…",
+  "dash.rules.filter_placeholder": "Tìm kiếm…",
   "dash.rules.add": "Thêm luật",
   "dash.rules.remove": "Xóa",
   "dash.rules.update": "Lưu",

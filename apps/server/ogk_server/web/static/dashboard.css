@@ -128,6 +128,7 @@
 }
 
 *, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
 
 body {
   margin: 0;
@@ -573,6 +574,8 @@ input:focus, select:focus {
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   font: inherit;
+  background: var(--surface-muted);
+  color: var(--text);
   min-width: 150px;
   width: auto;
 }
