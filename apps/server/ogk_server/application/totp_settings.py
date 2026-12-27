@@ -5,7 +5,7 @@ on with their own phone and lock the parent out. A wrong password counts like a 
 it off or renewing the codes also needs a code. Each write transaction first checks that the session
 still exists, so a password reset (which deletes every session) stops an action already in flight.
 
-Owner: SV-Server · Task: T-099
+Owner: SV-Server · Task: T-099, T-114
 """
 
 from __future__ import annotations
@@ -129,7 +129,7 @@ class EnableTotp:
             raise MfaCodeInvalid
         codes = new_recovery_codes()
         async with self._uow as u:
-            parent = await _live_parent(u, context)
+            parent = await live_parent(u, context)
             sealed = self._cipher.encrypt(EncryptedColumn.PARENT_TOTP, parent.id, secret)
             if not await u.parents.enable_totp(parent.id, sealed, step, self._clock.wall()):
                 raise TotpAlreadyEnabled
@@ -154,7 +154,7 @@ class DisableTotp:
             raise TotpNotEnabled
         await self._confirm(context.parent, password)
         async with self._uow as u:
-            parent = await _live_parent(u, context)
+            parent = await live_parent(u, context)
             if not parent.totp_enabled:
                 raise TotpNotEnabled
             await self._second_factor.check(u, parent, code)
@@ -178,7 +178,7 @@ class RenewRecoveryCodes:
         await self._confirm(context.parent, password)
         codes = new_recovery_codes()
         async with self._uow as u:
-            parent = await _live_parent(u, context)
+            parent = await live_parent(u, context)
             if not parent.totp_enabled:
                 raise TotpNotEnabled
             await self._second_factor.check(u, parent, code)
@@ -194,7 +194,7 @@ async def clear_second_factor(u: UnitOfWork, parent: ParentRecord) -> None:
     await u.recovery_codes.replace_all(parent.id, [])
 
 
-async def _live_parent(u: UnitOfWork, context: SessionContext) -> ParentRecord:
+async def live_parent(u: UnitOfWork, context: SessionContext) -> ParentRecord:
     """The account as this write transaction sees it, if the session was not ended meanwhile."""
     await u.begin()
     if await u.sessions.get(context.session.id_hash) is None:

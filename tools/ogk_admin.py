@@ -79,7 +79,7 @@ from ogk_server.auth.email_lookup import EmailHasher
 from ogk_server.infra.clock import SystemClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.field_cipher import AesGcmFieldCipher
-from ogk_server.infra.mail import smtp_sender
+from ogk_server.infra.mail import is_gmail, smtp_sender
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.uow import SqlUnitOfWork
 from ogk_server.settings import LOOKUP_KEY_LEN, Settings, load_raw_key, load_server_keys
@@ -132,12 +132,6 @@ def _deletion_lines(status: DeletionStatus, confirmed: bool) -> list[str]:
         return [*lines, "nothing changed: run again with --yes to delete this account"]
     lines.append(f"deletion requested: waiting for {len(status.waiting)} devices to clean up")
     return [*lines, *(f"waiting  {device_id}" for device_id in status.waiting)]
-
-
-def _is_gmail(host: str | None) -> bool:
-    """Google's SMTP servers: ``smtp.gmail.com``, ``smtp-relay.gmail.com`` and their other names."""
-    name = (host or "").lower().rstrip(".")
-    return name.endswith((".gmail.com", ".googlemail.com", ".google.com"))
 
 
 def _totp_lines(result: TotpDisabled) -> list[str]:
@@ -199,7 +193,7 @@ async def _run(args: argparse.Namespace, settings: Settings, email: str = "") ->
         if args.command == "disable-totp":
             texts = MailTexts(settings.mail_timezone, settings.operator_contact or "")
             cipher = AesGcmFieldCipher(load_server_keys(settings).data)
-            mailer = None if _is_gmail(settings.smtp_host) else smtp_sender(settings, clock)
+            mailer = None if is_gmail(settings.smtp_host) else smtp_sender(settings, clock)
             done = await OperatorDisableTotp(uow, emails, cipher, mailer, texts, clock, sudo_user)(email)
             return _totp_lines(done), 0 if done.disabled else 1
         if args.command == "delete-account":
