@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from tray import theme
 from tray.windows.request_presenter import (
     MAX_SUBJECT_LEN,
     MINUTE_PRESETS,
@@ -31,82 +32,99 @@ _MAX_CARD_WIDTH = 400
 _MIN_CARD_WIDTH = 260
 _TTL_POLL_MS = 1000
 
-_STYLESHEET = """
-QFrame#card {
-    background-color: #FFFFFF;
-    border: 2px solid #2563EB;
-    border-radius: 16px;
-    font-family: "Segoe UI", sans-serif;
-}
-QLabel#titleLabel { font-size: 13.5pt; font-weight: 700; color: #0F172A; }
-QLabel#subtitleLabel { font-size: 9.5pt; color: #475569; }
-QLabel#fieldLabel { font-size: 9.5pt; font-weight: 600; color: #1E293B; }
-QLabel#hintLabel { font-size: 8.5pt; color: #B45309; }
-QPushButton#chipBtn {
-    background-color: #F1F5F9;
-    color: #0F172A;
-    border: 1px solid #CBD5E1;
-    border-radius: 9px;
-    padding: 8px 10px;
-    min-height: 40px;
+_STYLESHEET = f"""
+QFrame#card {{
+    background-color: {theme.SURFACE};
+    border: 2px solid {theme.PRIMARY};
+    border-radius: 6px;
+    font-family: {theme.FONT_SANS};
+}}
+QLabel#titleLabel {{ font-size: 13pt; font-weight: 700; color: {theme.INK}; }}
+QLabel#subtitleLabel {{ font-size: 9.5pt; color: {theme.MUTED}; }}
+QLabel#fieldLabel {{ font-size: 9.5pt; font-weight: 600; color: {theme.INK}; }}
+QLabel#hintLabel {{ font-size: 8.5pt; color: {theme.WARN_TEXT}; }}
+QPushButton#chipBtn {{
+    background-color: {theme.SURFACE_ALT};
+    color: {theme.INK};
+    border: 1px solid {theme.BORDER};
+    border-radius: 4px;
+    padding: 7px 10px;
+    min-height: 38px;
     font-size: 9.5pt;
     font-weight: 600;
-}
-QPushButton#chipBtn:hover { background-color: #E2E8F0; }
-QPushButton#chipBtn:focus { border: 2px solid #1D4ED8; }
-QPushButton#chipBtn:checked {
-    background-color: #2563EB;
-    color: #FFFFFF;
-    border-color: #2563EB;
-}
-QPushButton#chipBtn:checked:focus { border: 2px solid #1E3A8A; }
-QLineEdit#subjectInput {
-    background-color: #F8FAFC;
-    color: #0F172A;
-    border: 1px solid #CBD5E1;
-    border-radius: 9px;
-    padding: 8px 10px;
+}}
+QPushButton#chipBtn:hover {{ background-color: {theme.ICE_BG}; border-color: {theme.SKY}; }}
+QPushButton#chipBtn:focus {{ border: 2px solid {theme.PRIMARY_DARK}; }}
+QPushButton#chipBtn:checked {{
+    background-color: {theme.PRIMARY};
+    color: {theme.SURFACE};
+    border-color: {theme.PRIMARY};
+}}
+QPushButton#chipBtn:checked:focus {{ border: 2px solid {theme.INK}; }}
+QLineEdit#subjectInput {{
+    background-color: {theme.SURFACE_ALT};
+    color: {theme.INK};
+    border: 1px solid {theme.BORDER};
+    border-radius: 4px;
+    padding: 7px 10px;
     min-height: 24px;
-    font-size: 10pt;
-}
-QLineEdit#subjectInput:focus { border: 2px solid #2563EB; background-color: #FFFFFF; }
-QLabel#statusBanner {
-    border-radius: 9px;
+    font-family: {theme.FONT_MONO};
+    font-size: 9.5pt;
+}}
+QLineEdit#subjectInput:focus {{ border: 2px solid {theme.PRIMARY}; background-color: {theme.SURFACE}; }}
+QLabel#statusBanner {{
+    border-radius: 4px;
     padding: 8px 10px;
     font-size: 9.5pt;
     font-weight: 600;
-}
-QLabel#statusBanner[status="pending"] { background-color: #EFF6FF; color: #1E40AF; border: 1px solid #BFDBFE; }
-QLabel#statusBanner[status="timeout"] { background-color: #FEF3C7; color: #92400E; border: 1px solid #FDE68A; }
-QLabel#statusBanner[status="error"] { background-color: #FEE2E2; color: #991B1B; border: 1px solid #FECACA; }
-QLabel#statusBanner[status="sent"] { background-color: #DCFCE7; color: #166534; border: 1px solid #86EFAC; }
-QLabel#statusBanner[status="approved"] { background-color: #DCFCE7; color: #166534; border: 1px solid #86EFAC; }
-QLabel#statusBanner[status="rejected"] { background-color: #FEF3C7; color: #92400E; border: 1px solid #FDE68A; }
-QPushButton#sendBtn {
-    background-color: #2563EB;
-    color: #FFFFFF;
-    border: 2px solid transparent;
-    border-radius: 10px;
-    padding: 10px 16px;
+}}
+QLabel#statusBanner[status="pending"] {{
+    background-color: {theme.ICE_BG}; color: {theme.PRIMARY_DARK}; border: 1px solid {theme.ICE_BORDER};
+}}
+QLabel#statusBanner[status="timeout"] {{
+    background-color: {theme.WARN_BG}; color: {theme.WARN_TEXT}; border: 1px solid {theme.WARN_BORDER};
+}}
+QLabel#statusBanner[status="error"] {{
+    background-color: {theme.DANGER_BG}; color: {theme.DANGER_TEXT}; border: 1px solid {theme.DANGER_BORDER};
+}}
+QLabel#statusBanner[status="sent"] {{
+    background-color: {theme.SUCCESS_BG}; color: {theme.SUCCESS_TEXT}; border: 1px solid {theme.SUCCESS_BORDER};
+}}
+QLabel#statusBanner[status="approved"] {{
+    background-color: {theme.SUCCESS_BG}; color: {theme.SUCCESS_TEXT}; border: 1px solid {theme.SUCCESS_BORDER};
+}}
+QLabel#statusBanner[status="rejected"] {{
+    background-color: {theme.WARN_BG}; color: {theme.WARN_TEXT}; border: 1px solid {theme.WARN_BORDER};
+}}
+QPushButton#sendBtn {{
+    background-color: {theme.PRIMARY};
+    color: {theme.SURFACE};
+    border: 1px solid {theme.PRIMARY_DARK};
+    border-radius: 5px;
+    padding: 9px 16px;
     font-size: 10pt;
     font-weight: 600;
-    min-height: 40px;
-}
-QPushButton#sendBtn:hover { background-color: #1D4ED8; }
-QPushButton#sendBtn:focus { border: 2px solid #1E3A8A; }
-QPushButton#sendBtn:disabled { background-color: #94A3B8; color: #F8FAFC; }
-QPushButton#cancelBtn {
-    background-color: #E2E8F0;
-    color: #0F172A;
-    border: 1px solid #CBD5E1;
-    border-radius: 10px;
-    padding: 10px 16px;
+    min-height: 38px;
+}}
+QPushButton#sendBtn:hover {{ background-color: {theme.PRIMARY_DARK}; }}
+QPushButton#sendBtn:focus {{ border: 2px solid {theme.INK}; }}
+QPushButton#sendBtn:disabled {{
+    background-color: {theme.BORDER};
+    color: {theme.SURFACE};
+    border-color: {theme.BORDER};
+}}
+QPushButton#cancelBtn {{
+    background-color: {theme.SURFACE_ALT};
+    color: {theme.INK};
+    border: 1px solid {theme.BORDER};
+    border-radius: 5px;
+    padding: 9px 16px;
     font-size: 10pt;
     font-weight: 600;
-    min-height: 40px;
-}
-QPushButton#cancelBtn:hover { background-color: #CBD5E1; }
-QPushButton#cancelBtn:focus { border: 2px solid #1D4ED8; }
+    min-height: 38px;
+}}
+QPushButton#cancelBtn:hover {{ background-color: {theme.ICE_BG}; border-color: {theme.SKY}; }}
+QPushButton#cancelBtn:focus {{ border: 2px solid {theme.PRIMARY_DARK}; }}
 """
 
 

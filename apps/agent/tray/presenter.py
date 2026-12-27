@@ -29,19 +29,19 @@ MENU_KEYS: dict[str, str] = {
 }
 
 PHASE_BADGES: dict[str, tuple[str, str]] = {
-    "IDLE": ("🌙", "tray.phase.idle"),
-    "ACTIVE": ("🟢", "tray.phase.active"),
-    "WARNING": ("⏳", "tray.phase.warning"),
-    "GRACE": ("💾", "tray.phase.grace"),
-    "LOCKED": ("🔒", "tray.phase.locked"),
-    "SUSPENDED_NO_UI": ("⏸", "tray.phase.suspended_no_ui"),
+    "IDLE": ("moon", "tray.phase.idle"),
+    "ACTIVE": ("circle-dot", "tray.phase.active"),
+    "WARNING": ("hourglass", "tray.phase.warning"),
+    "GRACE": ("save", "tray.phase.grace"),
+    "LOCKED": ("lock", "tray.phase.locked"),
+    "SUSPENDED_NO_UI": ("pause", "tray.phase.suspended_no_ui"),
 }
 
 PLAY_CATEGORIES = frozenset({"games", "entertainment", "social"})
 SEGMENT_META: tuple[tuple[str, str, str, str], ...] = (
-    ("study", "📚", "tray.segment.study", "tray.segment.study_limit"),
-    ("play", "🎮", "tray.segment.play", "tray.segment.play_limit"),
-    ("other", "🌐", "tray.segment.other", "tray.segment.other_limit"),
+    ("study", "book-open", "tray.segment.study", "tray.segment.study_limit"),
+    ("play", "gamepad-2", "tray.segment.play", "tray.segment.play_limit"),
+    ("other", "globe", "tray.segment.other", "tray.segment.other_limit"),
 )
 
 
@@ -62,18 +62,19 @@ class TrayEffect:
 
 @dataclass(frozen=True)
 class BarSegment:
-    """One slice of the daily time breakdown bar. Owner: SV-UI · Task: T-016"""
+    """One slice of the daily time breakdown bar. Owner: SV-UI · Task: T-016, T-073"""
 
     kind: str
     label: str
     minutes: int
     limit_minutes: int | None
     permille: int
+    icon_name: str = ""
 
 
 @dataclass(frozen=True)
 class PopupSnapshot:
-    """Immutable view state for the left-click flyout popup. Owner: SV-UI · Task: T-016"""
+    """Immutable view state for the left-click flyout popup. Owner: SV-UI · Task: T-016, T-073"""
 
     app_name: str
     phase: str
@@ -86,6 +87,7 @@ class PopupSnapshot:
     segments: tuple[BarSegment, ...] = ()
     remaining_label: str = ""
     budget_labels: tuple[str, ...] = ()
+    phase_icon: str = "circle-dot"
 
 
 class TrayPresenter:
@@ -177,12 +179,19 @@ class TrayPresenter:
             return ()
         bar_total = max(self.quota_sec, cat_sum + self.remaining_sec, 1) if self._has_real_policy() else cat_sum
         out: list[BarSegment] = []
-        for (kind, emoji, key, _limit_key), sec in zip(SEGMENT_META, secs, strict=True):
+        for (kind, icon_name, key, _limit_key), sec in zip(SEGMENT_META, secs, strict=True):
             mins = round(sec / 60)
             text = self.tr.t(key, minutes=mins)
             permille = min(1000, round(sec * 1000 / bar_total)) if sec > 0 else 0
             out.append(
-                BarSegment(kind=kind, label=f"{emoji} {text}", minutes=mins, limit_minutes=None, permille=permille)
+                BarSegment(
+                    kind=kind,
+                    label=text,
+                    minutes=mins,
+                    limit_minutes=None,
+                    permille=permille,
+                    icon_name=icon_name,
+                )
             )
         return tuple(out)
 
@@ -190,12 +199,12 @@ class TrayPresenter:
         if not self._has_real_policy():
             return ()
         return tuple(
-            f"⏱ {self.tr.t('tray.budget_left', category=self.tr.t(f'category.{cat}'), minutes=math.ceil(sec / 60))}"
+            self.tr.t("tray.budget_left", category=self.tr.t(f"category.{cat}"), minutes=math.ceil(sec / 60))
             for cat, sec in self.budgets.items()
         )
 
     def popup_snapshot(self) -> PopupSnapshot:
-        emoji, key = PHASE_BADGES.get(self.phase, PHASE_BADGES["IDLE"])
+        icon_name, key = PHASE_BADGES.get(self.phase, PHASE_BADGES["IDLE"])
         has_policy = self._has_real_policy()
         remaining_min = math.ceil(self.remaining_sec / 60) if has_policy else 0
         quota_min = self.quota_sec // 60 if has_policy else 0
@@ -212,13 +221,14 @@ class TrayPresenter:
         return PopupSnapshot(
             app_name=self.tr.t("app.name"),
             phase=self.phase,
-            phase_badge=f"{emoji} {self.tr.t(key)}",
+            phase_badge=self.tr.t(key),
             headline=self.tooltip(),
             subtext=subtext,
             remaining_pct=pct,
             locale=self.tr.locale,
             labels=self.menu_labels(),
             segments=self._build_segments(),
-            remaining_label=f"⚪ {self.tr.t('tray.segment.remaining', minutes=remaining_min)}" if has_policy else "",
+            remaining_label=self.tr.t("tray.segment.remaining", minutes=remaining_min) if has_policy else "",
             budget_labels=self._build_budget_labels(),
+            phase_icon=icon_name,
         )

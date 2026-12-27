@@ -29,20 +29,20 @@ _KNOWN_DAY_TYPES = frozenset({"weekday", "weekend"})
 _KNOWN_SAFESEARCH = frozenset({"strict", "moderate", "off"})
 
 _ACTION_ICONS: dict[str, str] = {
-    "policy.first_applied": "✨",
-    "policy.quota_updated": "⏱",
-    "policy.schedule_updated": "🗓",
-    "policy.budget_updated": "🎯",
-    "policy.domain_blocked": "🌐",
-    "policy.domain_unblocked": "✅",
-    "policy.app_blocked": "🧩",
-    "policy.app_unblocked": "✅",
-    "policy.category_blocked": "📂",
-    "policy.category_unblocked": "✅",
-    "policy.safesearch_updated": "🔍",
-    "command.add_minutes": "⏰",
-    "command.lock": "🔒",
-    "command.unlock": "🔓",
+    "policy.first_applied": "sparkles",
+    "policy.quota_updated": "timer",
+    "policy.schedule_updated": "calendar",
+    "policy.budget_updated": "target",
+    "policy.domain_blocked": "globe",
+    "policy.domain_unblocked": "circle-check",
+    "policy.app_blocked": "puzzle",
+    "policy.app_unblocked": "circle-check",
+    "policy.category_blocked": "folder",
+    "policy.category_unblocked": "circle-check",
+    "policy.safesearch_updated": "search",
+    "command.add_minutes": "clock",
+    "command.lock": "lock",
+    "command.unlock": "lock-open",
 }
 
 _SIMPLE_ACTIONS: dict[str, str] = {
@@ -267,7 +267,7 @@ class ChangesPresenter:
                 groups.append(
                     ChangeGroup(
                         group_key=key,
-                        icon_glyph="📋",
+                        icon_glyph="clipboard-list",
                         title_text=self.tr.t("changes.group.title", count=len(group_rows)),
                         actor_text=first.actor_text,
                         time_text=first.time_text,
@@ -284,7 +284,7 @@ class ChangesPresenter:
             local_ts = self._to_local(item.ts)
             time_text = self.tr.dt(local_ts, fmt=_TIME_FORMAT)
             row = ChangeRow(
-                icon_glyph=_ACTION_ICONS.get(item.action_code, "🔔"),
+                icon_glyph=_ACTION_ICONS.get(item.action_code, "bell"),
                 summary_text=self._format_summary(item),
                 actor_text=item.actor_display or self.tr.t("changes.actor.system"),
                 time_text=time_text,

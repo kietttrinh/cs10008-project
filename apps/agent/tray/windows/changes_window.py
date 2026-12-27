@@ -15,54 +15,56 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
+from tray import icons, theme
 from tray.windows.changes_presenter import ChangeGroup, ChangesSnapshot
 
-_CHANGES_STYLESHEET = """
-QPushButton#backBtn {
-    background-color: #F1F5F9;
-    color: #0F172A;
-    border: 1px solid #CBD5E1;
-    border-radius: 8px;
+_CHANGES_STYLESHEET = f"""
+QPushButton#backBtn {{
+    background-color: {theme.SURFACE_ALT};
+    color: {theme.INK};
+    border: 1px solid {theme.BORDER};
+    border-radius: 4px;
     padding: 5px 10px;
-    font-size: 9.5pt;
+    font-size: 9pt;
     font-weight: 600;
-}
-QPushButton#backBtn:hover { background-color: #E2E8F0; }
-QLabel#changesTitle { font-size: 11.5pt; font-weight: 700; color: #0F172A; }
-QLabel#localNote { font-size: 8.5pt; color: #64748B; }
-QLabel#emptyLabel { font-size: 9.5pt; color: #64748B; padding: 6px 2px; }
-QScrollArea#changesScroll { border: none; background: transparent; }
-QWidget#changesScrollContent { background: transparent; }
-QFrame#changeRow {
-    background-color: #F8FAFC;
-    border: 1px solid #E2E8F0;
-    border-radius: 9px;
-}
-QFrame#changeRow:hover { border-color: #94A3B8; }
-QLabel#changeIcon { font-size: 13pt; }
-QLabel#changeSummary { font-size: 9.5pt; font-weight: 600; color: #0F172A; }
-QLabel#changeMeta { font-size: 8.5pt; color: #64748B; }
-QPushButton#expandBtn {
+}}
+QPushButton#backBtn:hover {{ background-color: {theme.ICE_BG}; border-color: {theme.SKY}; }}
+QLabel#changesTitle {{ font-size: 11pt; font-weight: 700; color: {theme.INK}; }}
+QLabel#localNote {{ font-size: 8.5pt; color: {theme.MUTED}; }}
+QLabel#emptyLabel {{ font-size: 9.5pt; color: {theme.MUTED}; padding: 6px 2px; }}
+QScrollArea#changesScroll {{ border: none; background: transparent; }}
+QWidget#changesScrollContent {{ background: transparent; }}
+QFrame#changeRow {{
+    background-color: {theme.SURFACE_ALT};
+    border: 1px solid {theme.BORDER_SOFT};
+    border-radius: 5px;
+}}
+QFrame#changeRow:hover {{ border-color: {theme.SKY}; }}
+QLabel#changeIcon {{ padding-top: 1px; }}
+QLabel#changeSummary {{ font-size: 9.5pt; font-weight: 600; color: {theme.INK}; }}
+QLabel#changeMeta {{ font-family: {theme.FONT_MONO}; font-size: 8pt; color: {theme.MUTED}; }}
+QPushButton#expandBtn {{
     background: transparent;
     border: none;
-    color: #475569;
+    color: {theme.MUTED};
     font-size: 10pt;
     font-weight: 700;
     padding: 2px 4px;
-}
-QPushButton#expandBtn:hover { color: #0F172A; }
-QFrame#detailPanel {
-    background-color: #FFFFFF;
-    border-top: 1px solid #E2E8F0;
-    border-bottom-left-radius: 8px;
-    border-bottom-right-radius: 8px;
-}
-QLabel#detailItem { font-size: 9pt; color: #1E293B; }
-QLabel#detailMeta { font-size: 8.5pt; color: #64748B; }
+}}
+QPushButton#expandBtn:hover {{ color: {theme.PRIMARY_DARK}; }}
+QFrame#detailPanel {{
+    background-color: {theme.SURFACE};
+    border-top: 1px solid {theme.BORDER_SOFT};
+    border-bottom-left-radius: 4px;
+    border-bottom-right-radius: 4px;
+}}
+QLabel#detailItem {{ font-size: 9pt; color: {theme.INK}; }}
+QLabel#detailMeta {{ font-size: 8.5pt; color: {theme.MUTED}; }}
 """
 
 
@@ -103,9 +105,11 @@ class ChangeRowCard(QFrame):
         row.setContentsMargins(10, 8, 8, 8)
         row.setSpacing(8)
 
-        self.icon_label = QLabel(group.icon_glyph, header)
+        self.icon_label = QLabel("", header)
         self.icon_label.setObjectName("changeIcon")
         self.icon_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.icon_label.setFixedSize(18, 18)
+        self.icon_label.setPixmap(icons.render_pixmap(group.icon_glyph, 16, theme.PRIMARY_DARK))
         self.icon_label.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignHCenter)
         row.addWidget(self.icon_label)
 
@@ -153,7 +157,21 @@ class ChangeRowCard(QFrame):
 
         if len(group.items) > 1:
             for item in group.items:
-                self._add_detail_label(col, f"{item.icon_glyph} {item.summary_text}", "detailItem")
+                item_row = QHBoxLayout()
+                item_row.setContentsMargins(0, 0, 0, 0)
+                item_row.setSpacing(6)
+                ic = QLabel("", self.detail_panel)
+                ic.setTextFormat(Qt.TextFormat.PlainText)
+                ic.setFixedSize(14, 14)
+                ic.setPixmap(icons.render_pixmap(item.icon_glyph, 14, theme.PRIMARY_DARK))
+                lbl = QLabel(item.summary_text, self.detail_panel)
+                lbl.setObjectName("detailItem")
+                lbl.setTextFormat(Qt.TextFormat.PlainText)
+                lbl.setWordWrap(True)
+                item_row.addWidget(ic, 0, Qt.AlignmentFlag.AlignTop)
+                item_row.addWidget(lbl, 1)
+                col.addLayout(item_row)
+                self.detail_labels.append(lbl)
                 for line in item.detail_lines:
                     self._add_detail_label(col, f"   {line}", "detailMeta")
 
@@ -192,19 +210,21 @@ class ChangesView(QWidget):
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(8)
+        root.setSpacing(6)
         self._build_header(root)
 
         self.local_note_label = QLabel("", self)
         self.local_note_label.setObjectName("localNote")
         self.local_note_label.setTextFormat(Qt.TextFormat.PlainText)
         self.local_note_label.setWordWrap(True)
+        self.local_note_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         root.addWidget(self.local_note_label)
 
         self.empty_label = QLabel("", self)
         self.empty_label.setObjectName("emptyLabel")
         self.empty_label.setTextFormat(Qt.TextFormat.PlainText)
         self.empty_label.setWordWrap(True)
+        self.empty_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
         root.addWidget(self.empty_label)
 
         self._build_list(root)
@@ -228,8 +248,8 @@ class ChangesView(QWidget):
         self.scroll.setObjectName("changesScroll")
         self.scroll.setWidgetResizable(True)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.scroll.setMinimumHeight(250)
-        self.scroll.setMaximumHeight(280)
+        self.scroll.setMinimumHeight(260)
+        self.scroll.setMaximumHeight(360)
 
         self._content = QWidget(self.scroll)
         self._content.setObjectName("changesScrollContent")
@@ -239,7 +259,7 @@ class ChangesView(QWidget):
         self._rows_layout.addStretch()
 
         self.scroll.setWidget(self._content)
-        root.addWidget(self.scroll)
+        root.addWidget(self.scroll, 1)
 
     def _on_card_toggled(self, group_key: str, expanded: bool) -> None:
         if expanded:

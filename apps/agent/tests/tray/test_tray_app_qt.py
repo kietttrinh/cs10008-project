@@ -86,7 +86,7 @@ def test_f3_3_popup_renders_segmented_bar_and_legend(qapp, tmp_path):
     app.handle(ipc.StatusUpdate(phase="ACTIVE", remaining_sec=660, quota_sec=5400, budgets={"games": 900}))
     app.toggle_popup()
     assert app.popup.time_bar.isHidden()
-    assert app.popup.budgets_label.text() == "⏱ Trò chơi: còn 15p"
+    assert app.popup.budgets_label.text() == "Trò chơi: còn 15p"
     app.popup.hide()
 
     app.handle(
@@ -100,21 +100,21 @@ def test_f3_3_popup_renders_segmented_bar_and_legend(qapp, tmp_path):
     )
     app.toggle_popup()
     assert not app.popup.time_bar.isHidden()
-    assert app.popup.segment_labels["study"].text() == "📚 Học tập: 40p"
-    assert app.popup.segment_labels["play"].text() == "🎮 Chơi: 30p"
-    assert app.popup.segment_labels["other"].text() == "🌐 Khác: 9p"
+    assert app.popup.segment_labels["study"].text() == "Học tập: 40p"
+    assert app.popup.segment_labels["play"].text() == "Chơi: 30p"
+    assert app.popup.segment_labels["other"].text() == "Khác: 9p"
     assert not app.popup.time_bar.grab().isNull()
 
     w = float(app.popup.time_bar.width())
-    assert app.popup.time_bar.tooltip_at(w * 0.1) == "📚 Học tập: 40p"
-    assert app.popup.time_bar.tooltip_at(w * 0.6) == "🎮 Chơi: 30p"
-    assert app.popup.time_bar.tooltip_at(w * 0.83) == "🌐 Khác: 9p"
-    assert app.popup.time_bar.tooltip_at(w * 0.95) == "⚪ Còn lại: 11p"
+    assert app.popup.time_bar.tooltip_at(w * 0.1) == "Học tập: 40p"
+    assert app.popup.time_bar.tooltip_at(w * 0.6) == "Chơi: 30p"
+    assert app.popup.time_bar.tooltip_at(w * 0.83) == "Khác: 9p"
+    assert app.popup.time_bar.tooltip_at(w * 0.95) == "Còn lại: 11p"
 
     app.switch("en")
-    assert app.popup.segment_labels["play"].text() == "🎮 Play: 30m"
-    assert app.popup.budgets_label.text() == "⏱ Games: 15m left"
-    assert app.popup.time_bar.tooltip_at(w * 0.6) == "🎮 Play: 30m"
+    assert app.popup.segment_labels["play"].text() == "Play: 30m"
+    assert app.popup.budgets_label.text() == "Games: 15m left"
+    assert app.popup.time_bar.tooltip_at(w * 0.6) == "Play: 30m"
     app.popup.hide()
 
 

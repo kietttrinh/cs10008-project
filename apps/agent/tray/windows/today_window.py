@@ -19,55 +19,67 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from tray import icons, theme
 from tray.windows.today_presenter import ALL_CATEGORIES, TodayCategoryRow, TodaySnapshot
 
-_TODAY_STYLESHEET = """
-QPushButton#backBtn {
-    background-color: #F1F5F9;
-    color: #0F172A;
-    border: 1px solid #CBD5E1;
-    border-radius: 8px;
+_TODAY_STYLESHEET = f"""
+QPushButton#backBtn {{
+    background-color: {theme.SURFACE_ALT};
+    color: {theme.INK};
+    border: 1px solid {theme.BORDER};
+    border-radius: 4px;
     padding: 5px 10px;
-    font-size: 9.5pt;
+    font-size: 9pt;
     font-weight: 600;
-}
-QPushButton#backBtn:hover { background-color: #E2E8F0; }
-QLabel#todayTitle { font-size: 11.5pt; font-weight: 700; color: #0F172A; }
-QFrame#summaryCard {
-    background-color: #F8FAFC;
-    border: 1px solid #E2E8F0;
-    border-radius: 10px;
-}
-QLabel#summaryText { font-size: 10.5pt; font-weight: 700; color: #0F172A; }
-QLabel#remainingText { font-size: 9pt; color: #475569; }
-QLabel#emptyLabel { font-size: 9.5pt; color: #64748B; padding: 4px 2px; }
-QScrollArea#catScroll { border: none; background: transparent; }
-QWidget#catScrollContent { background: transparent; }
-QFrame#catRow {
-    background-color: #F8FAFC;
-    border: 1px solid #E2E8F0;
-    border-radius: 9px;
-}
-QLabel#catIcon { font-size: 13pt; }
-QLabel#catName { font-size: 9.5pt; font-weight: 700; color: #0F172A; }
-QLabel#catNote {
-    background-color: #DCFCE7;
-    color: #166534;
-    border-radius: 6px;
+}}
+QPushButton#backBtn:hover {{ background-color: {theme.ICE_BG}; border-color: {theme.SKY}; }}
+QLabel#todayTitle {{ font-size: 11pt; font-weight: 700; color: {theme.INK}; }}
+QFrame#summaryCard {{
+    background-color: {theme.SURFACE_ALT};
+    border: 1px solid {theme.BORDER_SOFT};
+    border-radius: 5px;
+}}
+QLabel#summaryText {{
+    font-family: {theme.FONT_MONO};
+    font-size: 10pt;
+    font-weight: 700;
+    color: {theme.INK};
+}}
+QLabel#remainingText {{ font-size: 9pt; color: {theme.MUTED}; }}
+QLabel#emptyLabel {{ font-size: 9.5pt; color: {theme.MUTED}; padding: 4px 2px; }}
+QScrollArea#catScroll {{ border: none; background: transparent; }}
+QWidget#catScrollContent {{ background: transparent; }}
+QFrame#catRow {{
+    background-color: {theme.SURFACE_ALT};
+    border: 1px solid {theme.BORDER_SOFT};
+    border-radius: 5px;
+}}
+QLabel#catIcon {{ padding: 0; }}
+QLabel#catName {{ font-size: 9.5pt; font-weight: 700; color: {theme.INK}; }}
+QLabel#catNote {{
+    background-color: {theme.SUCCESS_BG};
+    color: {theme.SUCCESS_TEXT};
+    border: 1px solid {theme.SUCCESS_BORDER};
+    border-radius: 4px;
     padding: 1px 6px;
     font-size: 8pt;
     font-weight: 600;
-}
-QLabel#catUsage { font-size: 8.5pt; font-weight: 600; color: #334155; }
-QLabel#catSubjects { font-size: 8.5pt; color: #64748B; }
-QProgressBar#todayBar {
-    background-color: #E2E8F0;
+}}
+QLabel#catUsage {{
+    font-family: {theme.FONT_MONO};
+    font-size: 8.5pt;
+    font-weight: 600;
+    color: {theme.PRIMARY_DARK};
+}}
+QLabel#catSubjects {{ font-size: 8.5pt; color: {theme.MUTED}; }}
+QProgressBar#todayBar {{
+    background-color: {theme.BORDER_SOFT};
     border: none;
-    border-radius: 3px;
+    border-radius: 2px;
     min-height: 6px;
     max-height: 6px;
-}
-QProgressBar#todayBar::chunk { background-color: #2563EB; border-radius: 3px; }
+}}
+QProgressBar#todayBar::chunk {{ background-color: {theme.PRIMARY}; border-radius: 2px; }}
 """
 
 
@@ -85,6 +97,7 @@ class TodayRowCard(QFrame):
         top.setSpacing(6)
         self.icon_label = QLabel("", self)
         self.icon_label.setObjectName("catIcon")
+        self.icon_label.setFixedSize(16, 16)
         self.name_label = QLabel("", self)
         self.name_label.setObjectName("catName")
         self.name_label.setTextFormat(Qt.TextFormat.PlainText)
@@ -114,7 +127,7 @@ class TodayRowCard(QFrame):
         col.addWidget(self.bar)
 
     def apply(self, row: TodayCategoryRow) -> None:
-        self.icon_label.setText(row.icon_glyph)
+        self.icon_label.setPixmap(icons.render_pixmap(row.icon_glyph, 16, theme.PRIMARY_DARK))
         self.name_label.setText(row.label)
         self.note_label.setText(row.note_text)
         self.note_label.setVisible(bool(row.note_text))
@@ -187,7 +200,7 @@ class TodayView(QWidget):
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         scroll.setMinimumHeight(250)
-        scroll.setMaximumHeight(280)
+        scroll.setMaximumHeight(320)
 
         content = QWidget(scroll)
         content.setObjectName("catScrollContent")
@@ -202,7 +215,7 @@ class TodayView(QWidget):
         self._rows_layout.addStretch()
 
         scroll.setWidget(content)
-        root.addWidget(scroll)
+        root.addWidget(scroll, 1)
 
     def refresh(self, snap: TodaySnapshot) -> None:
         """Render the latest translated TodaySnapshot."""

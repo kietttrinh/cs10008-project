@@ -32,88 +32,128 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from tray import icons, theme
 from tray.presenter import BarSegment, PopupSnapshot
 from tray.windows.changes_presenter import ChangesSnapshot
 from tray.windows.changes_window import ChangesView
 from tray.windows.today_presenter import TodaySnapshot
 from tray.windows.today_window import TodayView
 
-_STYLESHEET = """
-QFrame#card {
-    background-color: #FFFFFF;
-    border: 1px solid #CBD5E1;
-    border-radius: 14px;
-    font-family: "Segoe UI", sans-serif;
-}
-QLabel#titleLabel { font-size: 13pt; font-weight: 700; color: #0F172A; }
-QLabel#phasePill {
-    background-color: #EFF6FF;
-    color: #1E40AF;
-    border-radius: 10px;
-    padding: 3px 10px;
-    font-size: 9pt;
-    font-weight: 600;
-}
-QPushButton#langPill {
-    background-color: #F1F5F9;
-    color: #475569;
-    border: 1px solid #CBD5E1;
-    border-radius: 8px;
-    padding: 3px 8px;
-    font-size: 9pt;
-    font-weight: 600;
-}
-QPushButton#langPill:checked { background-color: #2563EB; color: #FFFFFF; border-color: #2563EB; }
-QFrame#heroCard { background-color: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 10px; }
-QLabel#headlineLabel { font-size: 14pt; font-weight: 700; color: #0F172A; }
-QLabel#subtextLabel { font-size: 9.5pt; color: #475569; }
-QLabel#legendStudy {
-    background-color: #DBEAFE; color: #1E40AF; border-radius: 7px; padding: 2px 7px; font-size: 8.5pt; font-weight: 600;
-}
-QLabel#legendPlay {
-    background-color: #FEF3C7; color: #92400E; border-radius: 7px; padding: 2px 7px; font-size: 8.5pt; font-weight: 600;
-}
-QLabel#legendOther {
-    background-color: #EDE9FE; color: #5B21B6; border-radius: 7px; padding: 2px 7px; font-size: 8.5pt; font-weight: 600;
-}
-QPushButton#primaryBtn {
-    background-color: #2563EB;
-    color: #FFFFFF;
-    border: none;
-    border-radius: 9px;
-    padding: 8px 12px;
-    font-size: 10pt;
-    font-weight: 600;
-    text-align: left;
-}
-QPushButton#primaryBtn:hover { background-color: #1D4ED8; }
-QPushButton#secondaryBtn {
-    background-color: #F1F5F9;
-    color: #0F172A;
-    border: 1px solid #E2E8F0;
-    border-radius: 9px;
-    padding: 8px 12px;
-    font-size: 10pt;
-    font-weight: 600;
-    text-align: left;
-}
-QPushButton#secondaryBtn:hover { background-color: #E2E8F0; }
-QPushButton#navRow {
+_STYLESHEET = f"""
+QFrame#card {{
+    background-color: {theme.SURFACE};
+    border: 1px solid {theme.BORDER};
+    border-radius: 6px;
+    font-family: {theme.FONT_SANS};
+}}
+QLabel#titleLabel {{ font-size: 13pt; font-weight: 700; color: {theme.INK}; }}
+QFrame#phaseBadgeBox {{
+    background-color: {theme.ICE_BG};
+    border: 1px solid {theme.ICE_BORDER};
+    border-radius: 4px;
+}}
+QLabel#phasePill {{
     background-color: transparent;
-    color: #1E293B;
-    border: none;
-    border-radius: 8px;
-    padding: 8px 10px;
-    font-size: 10pt;
+    color: {theme.PRIMARY_DARK};
+    font-size: 8.5pt;
+    font-weight: 600;
+}}
+QPushButton#langPill {{
+    background-color: {theme.SURFACE_ALT};
+    color: {theme.MUTED};
+    border: 1px solid {theme.BORDER};
+    border-radius: 4px;
+    padding: 3px 8px;
+    font-family: {theme.FONT_MONO};
+    font-size: 8.5pt;
+    font-weight: 700;
+}}
+QPushButton#langPill:checked {{
+    background-color: {theme.PRIMARY};
+    color: {theme.SURFACE};
+    border-color: {theme.PRIMARY};
+}}
+QFrame#heroCard {{
+    background-color: {theme.SURFACE_ALT};
+    border: 1px solid {theme.BORDER_SOFT};
+    border-radius: 5px;
+}}
+QLabel#headlineLabel {{
+    font-family: {theme.FONT_MONO};
+    font-size: 13pt;
+    font-weight: 700;
+    color: {theme.INK};
+}}
+QLabel#subtextLabel {{ font-size: 9pt; color: {theme.MUTED}; }}
+QLabel#legendStudy {{
+    background-color: {theme.ICE_BG};
+    color: {theme.PRIMARY_DARK};
+    border: 1px solid {theme.ICE_BORDER};
+    border-radius: 4px;
+    padding: 2px 6px;
+    font-family: {theme.FONT_MONO};
+    font-size: 8pt;
+    font-weight: 600;
+}}
+QLabel#legendPlay {{
+    background-color: {theme.WARN_BG};
+    color: {theme.WARN_TEXT};
+    border: 1px solid {theme.WARN_BORDER};
+    border-radius: 4px;
+    padding: 2px 6px;
+    font-family: {theme.FONT_MONO};
+    font-size: 8pt;
+    font-weight: 600;
+}}
+QLabel#legendOther {{
+    background-color: {theme.SURFACE};
+    color: {theme.MUTED};
+    border: 1px solid {theme.BORDER};
+    border-radius: 4px;
+    padding: 2px 6px;
+    font-family: {theme.FONT_MONO};
+    font-size: 8pt;
+    font-weight: 600;
+}}
+QPushButton#primaryBtn {{
+    background-color: {theme.PRIMARY};
+    color: {theme.SURFACE};
+    border: 1px solid {theme.PRIMARY_DARK};
+    border-radius: 5px;
+    padding: 8px 12px;
+    font-size: 9.5pt;
+    font-weight: 600;
     text-align: left;
-}
-QPushButton#navRow:hover { background-color: #F1F5F9; }
-QFrame#divider { background-color: #E2E8F0; max-height: 1px; }
+}}
+QPushButton#primaryBtn:hover {{ background-color: {theme.PRIMARY_DARK}; }}
+QPushButton#secondaryBtn {{
+    background-color: {theme.SURFACE_ALT};
+    color: {theme.INK};
+    border: 1px solid {theme.BORDER};
+    border-radius: 5px;
+    padding: 8px 12px;
+    font-size: 9.5pt;
+    font-weight: 600;
+    text-align: left;
+}}
+QPushButton#secondaryBtn:hover {{ background-color: {theme.ICE_BG}; border-color: {theme.SKY}; }}
+QPushButton#navRow {{
+    background-color: transparent;
+    color: {theme.INK};
+    border: 1px solid transparent;
+    border-radius: 4px;
+    padding: 7px 10px;
+    font-size: 9.5pt;
+    font-weight: 500;
+    text-align: left;
+}}
+QPushButton#navRow:hover {{ background-color: {theme.SURFACE_ALT}; border-color: {theme.BORDER_SOFT}; }}
+QFrame#divider {{ background-color: {theme.BORDER_SOFT}; max-height: 1px; }}
 """
 
-_VIEW_ICONS = {"today": "📊", "rules": "📜", "changes": "🔔"}
-_REQ_ICONS = {"more_time": "⏰", "wrong_block": "🙋"}
-_SEGMENT_COLORS = {"study": "#2563EB", "play": "#F59E0B", "other": "#8B5CF6"}
+_VIEW_ICONS = {"today": "chart-column", "rules": "scroll-text", "changes": "bell"}
+_REQ_ICONS = {"more_time": "clock", "wrong_block": "hand"}
+_SEGMENT_COLORS = {"study": theme.PRIMARY, "play": "#D97706", "other": theme.SKY}
 _LEGEND_NAMES = {"study": "legendStudy", "play": "legendPlay", "other": "legendOther"}
 
 
@@ -167,12 +207,12 @@ class SegmentedTimeBar(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         clip = QPainterPath()
-        clip.addRoundedRect(QRectF(0, 0, w, h), h / 2, h / 2)
+        clip.addRoundedRect(QRectF(0, 0, w, h), 3.0, 3.0)
         painter.setClipPath(clip)
-        painter.fillRect(0, 0, w, h, QColor("#E2E8F0"))
+        painter.fillRect(0, 0, w, h, QColor(theme.BORDER_SOFT))
 
         for start, end, seg in self._segment_spans(float(w)):
-            painter.fillRect(QRectF(start, 0, end - start, h), QColor(_SEGMENT_COLORS.get(seg.kind, "#64748B")))
+            painter.fillRect(QRectF(start, 0, end - start, h), QColor(_SEGMENT_COLORS.get(seg.kind, theme.MUTED)))
         painter.end()
 
 
@@ -250,16 +290,31 @@ class TrayPopup(QWidget):
     def _build_header(self) -> QHBoxLayout:
         row = QHBoxLayout()
         row.setSpacing(8)
-        if self._app_icon is not None:
-            icon_lbl = QLabel(self.card)
-            icon_lbl.setPixmap(self._app_icon.pixmap(22, 22))
-            row.addWidget(icon_lbl)
+        self.icon_label = QLabel(self.card)
+        pm = (
+            self._app_icon.pixmap(22, 22)
+            if self._app_icon is not None
+            else icons.render_pixmap("shield", 20, theme.PRIMARY)
+        )
+        self.icon_label.setPixmap(pm)
+        row.addWidget(self.icon_label)
         self.title_label = QLabel("", self.card)
         self.title_label.setObjectName("titleLabel")
-        self.phase_label = QLabel(self.card)
-        self.phase_label.setObjectName("phasePill")
         row.addWidget(self.title_label)
-        row.addWidget(self.phase_label)
+
+        badge_box = QFrame(self.card)
+        badge_box.setObjectName("phaseBadgeBox")
+        badge_row = QHBoxLayout(badge_box)
+        badge_row.setContentsMargins(7, 2, 8, 2)
+        badge_row.setSpacing(5)
+        self.phase_icon_label = QLabel(badge_box)
+        self.phase_icon_label.setFixedSize(13, 13)
+        self.phase_label = QLabel(badge_box)
+        self.phase_label.setObjectName("phasePill")
+        badge_row.addWidget(self.phase_icon_label)
+        badge_row.addWidget(self.phase_label)
+        row.addWidget(badge_box)
+
         row.addStretch()
         for code in ("vi", "en"):
             btn = QPushButton("", self.card)
@@ -306,10 +361,15 @@ class TrayPopup(QWidget):
     def _build_actions(self) -> QVBoxLayout:
         col = QVBoxLayout()
         col.setSpacing(6)
-        for name, obj in (("more_time", "primaryBtn"), ("wrong_block", "secondaryBtn")):
+        for name, obj, icon_color in (
+            ("more_time", "primaryBtn", theme.SURFACE),
+            ("wrong_block", "secondaryBtn", theme.PRIMARY_DARK),
+        ):
             btn = QPushButton(self.card)
             btn.setObjectName(obj)
-            btn.setMinimumHeight(42)
+            btn.setIcon(icons.render_icon(_REQ_ICONS[name], 16, icon_color))
+            btn.setIconSize(QSize(16, 16))
+            btn.setMinimumHeight(40)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _c=False, n=name: self._trigger_request(n))
             self.request_buttons[name] = btn
@@ -322,7 +382,9 @@ class TrayPopup(QWidget):
         for name in ("today", "rules", "changes"):
             btn = QPushButton(self.card)
             btn.setObjectName("navRow")
-            btn.setMinimumHeight(40)
+            btn.setIcon(icons.render_icon(_VIEW_ICONS[name], 16, theme.PRIMARY_DARK))
+            btn.setIconSize(QSize(16, 16))
+            btn.setMinimumHeight(38)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _c=False, n=name: self._trigger_view(n))
             self.view_buttons[name] = btn
@@ -394,7 +456,8 @@ class TrayPopup(QWidget):
                 self._place_near(self._last_icon_rect)
 
     def refresh(self, snap: PopupSnapshot) -> None:
-        self.title_label.setText(snap.app_name if self._app_icon is not None else f"🛡️ {snap.app_name}")
+        self.title_label.setText(snap.app_name)
+        self.phase_icon_label.setPixmap(icons.render_pixmap(snap.phase_icon, 13, theme.PRIMARY_DARK))
         self.phase_label.setText(snap.phase_badge)
         self.headline_label.setText(snap.headline)
         self.subtext_label.setText(snap.subtext)
@@ -409,9 +472,9 @@ class TrayPopup(QWidget):
         self.budgets_label.setText(" · ".join(snap.budget_labels))
         self.budgets_label.setVisible(bool(snap.budget_labels))
         for name, btn in self.request_buttons.items():
-            btn.setText(f"{_REQ_ICONS[name]}  {snap.labels[name]}")
+            btn.setText(f" {snap.labels[name]}")
         for name, btn in self.view_buttons.items():
-            btn.setText(f"{_VIEW_ICONS[name]}  {snap.labels[name]}")
+            btn.setText(f" {snap.labels[name]}")
         for code, btn in self.lang_buttons.items():
             btn.setText(snap.labels[f"lang_short_{code}"])
             btn.setChecked(code == snap.locale)

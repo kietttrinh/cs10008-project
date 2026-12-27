@@ -19,73 +19,85 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from tray import icons, theme
 from tray.windows.grace_presenter import GracePresenter, GraceSnapshot
 
-_STYLESHEET = """
-QFrame#card {
-    background-color: #FFFFFF;
-    border: 2px solid #F59E0B;
-    border-radius: 14px;
-    font-family: "Segoe UI", sans-serif;
-}
-QLabel#iconLabel { font-size: 16pt; }
-QLabel#titleLabel { font-size: 13pt; font-weight: 700; color: #0F172A; }
-QLabel#bodyLabel { font-size: 11.5pt; font-weight: 700; color: #B45309; }
-QLabel#compactLabel { font-size: 12pt; font-weight: 700; color: #B45309; padding: 2px 6px; }
-QLabel#reasonLabel {
-    background-color: #FFFBEB;
-    color: #475569;
-    border: 1px solid #FDE68A;
-    border-radius: 8px;
-    padding: 8px 10px;
-    font-size: 9.5pt;
-}
-QProgressBar#countdownBar {
-    background-color: #E2E8F0;
-    border: none;
-    border-radius: 5px;
-    min-height: 10px;
-    max-height: 10px;
-}
-QProgressBar#countdownBar::chunk {
-    background-color: #F59E0B;
-    border-radius: 5px;
-}
-QPushButton#toggleBtn {
-    background-color: #FEF3C7;
-    color: #92400E;
-    border: 1px solid #FDE68A;
-    border-radius: 8px;
+_STYLESHEET = f"""
+QFrame#card {{
+    background-color: {theme.SURFACE};
+    border: 2px solid #D97706;
+    border-radius: 6px;
+    font-family: {theme.FONT_SANS};
+}}
+QLabel#iconLabel {{ padding: 0; }}
+QLabel#titleLabel {{ font-size: 12.5pt; font-weight: 700; color: {theme.INK}; }}
+QLabel#bodyLabel {{
+    font-family: {theme.FONT_MONO};
     font-size: 11pt;
     font-weight: 700;
-    min-width: 30px;
-    max-width: 30px;
-    min-height: 30px;
-    max-height: 30px;
-}
-QPushButton#toggleBtn:hover { background-color: #FDE68A; }
-QPushButton#doneBtn {
-    background-color: #2563EB;
-    color: #FFFFFF;
+    color: {theme.WARN_TEXT};
+}}
+QLabel#compactLabel {{
+    font-family: {theme.FONT_MONO};
+    font-size: 11.5pt;
+    font-weight: 700;
+    color: {theme.WARN_TEXT};
+    padding: 2px 4px;
+}}
+QLabel#reasonLabel {{
+    background-color: {theme.WARN_BG};
+    color: {theme.INK};
+    border: 1px solid {theme.WARN_BORDER};
+    border-radius: 4px;
+    padding: 8px 10px;
+    font-size: 9pt;
+}}
+QProgressBar#countdownBar {{
+    background-color: {theme.BORDER_SOFT};
     border: none;
-    border-radius: 9px;
-    padding: 10px 14px;
-    font-size: 10pt;
+    border-radius: 3px;
+    min-height: 8px;
+    max-height: 8px;
+}}
+QProgressBar#countdownBar::chunk {{
+    background-color: #D97706;
+    border-radius: 3px;
+}}
+QPushButton#toggleBtn {{
+    background-color: {theme.WARN_BG};
+    color: {theme.WARN_TEXT};
+    border: 1px solid {theme.WARN_BORDER};
+    border-radius: 4px;
+    font-size: 10.5pt;
+    font-weight: 700;
+    min-width: 28px;
+    max-width: 28px;
+    min-height: 28px;
+    max-height: 28px;
+}}
+QPushButton#toggleBtn:hover {{ background-color: {theme.WARN_BORDER}; }}
+QPushButton#doneBtn {{
+    background-color: {theme.PRIMARY};
+    color: {theme.SURFACE};
+    border: 1px solid {theme.PRIMARY_DARK};
+    border-radius: 5px;
+    padding: 9px 14px;
+    font-size: 9.5pt;
     font-weight: 600;
-    min-height: 42px;
-}
-QPushButton#doneBtn:hover { background-color: #1D4ED8; }
-QPushButton#moreTimeBtn {
-    background-color: #F1F5F9;
-    color: #0F172A;
-    border: 1px solid #CBD5E1;
-    border-radius: 9px;
-    padding: 10px 14px;
-    font-size: 10pt;
+    min-height: 40px;
+}}
+QPushButton#doneBtn:hover {{ background-color: {theme.PRIMARY_DARK}; }}
+QPushButton#moreTimeBtn {{
+    background-color: {theme.SURFACE_ALT};
+    color: {theme.INK};
+    border: 1px solid {theme.BORDER};
+    border-radius: 5px;
+    padding: 9px 14px;
+    font-size: 9.5pt;
     font-weight: 600;
-    min-height: 42px;
-}
-QPushButton#moreTimeBtn:hover { background-color: #E2E8F0; }
+    min-height: 40px;
+}}
+QPushButton#moreTimeBtn:hover {{ background-color: {theme.ICE_BG}; border-color: {theme.SKY}; }}
 """
 
 
@@ -139,8 +151,10 @@ class GraceWindow(QWidget):
 
         header = QHBoxLayout()
         header.setSpacing(8)
-        icon_lbl = QLabel("⏳", panel)
+        icon_lbl = QLabel("", panel)
         icon_lbl.setObjectName("iconLabel")
+        icon_lbl.setFixedSize(20, 20)
+        icon_lbl.setPixmap(icons.render_pixmap("hourglass", 20, theme.WARN_TEXT))
         self.title_label = QLabel("", panel)
         self.title_label.setObjectName("titleLabel")
         self.minimize_btn = QPushButton("▾", panel)
@@ -176,13 +190,17 @@ class GraceWindow(QWidget):
         panel = QWidget(parent)
         row = QHBoxLayout(panel)
         row.setContentsMargins(4, 0, 2, 0)
-        row.setSpacing(8)
+        row.setSpacing(6)
+        compact_icon = QLabel("", panel)
+        compact_icon.setFixedSize(16, 16)
+        compact_icon.setPixmap(icons.render_pixmap("hourglass", 16, theme.WARN_TEXT))
         self.compact_label = QLabel("", panel)
         self.compact_label.setObjectName("compactLabel")
         self.expand_btn = QPushButton("▴", panel)
         self.expand_btn.setObjectName("toggleBtn")
         self.expand_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.expand_btn.clicked.connect(lambda: self.set_minimized(False))
+        row.addWidget(compact_icon)
         row.addWidget(self.compact_label)
         row.addWidget(self.expand_btn)
         return panel

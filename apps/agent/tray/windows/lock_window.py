@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from ogk_core.protocol import ipc
-from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtCore import QSize, Qt, QUrl, Signal
 from PySide6.QtGui import QCloseEvent, QGuiApplication, QKeyEvent, QScreen
 from PySide6.QtWidgets import (
     QFrame,
@@ -21,108 +21,130 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from tray import icons, theme
 from tray.windows.lock_presenter import LockScreenPresenter, LockSnapshot, is_allowed_help_url
 
-_STYLESHEET = """
-QWidget#lockBackdrop {
-    background-color: #0F172A;
-    font-family: "Segoe UI", sans-serif;
-}
-QFrame#lockCard {
-    background-color: #FFFFFF;
-    border: 2px solid #2563EB;
-    border-radius: 18px;
-}
-QFrame#helpSidebar {
-    background-color: #FFFFFF;
-    border: 1px solid #CBD5E1;
-    border-radius: 16px;
-}
-QScrollArea#helpScroll { border: none; background: transparent; }
-QWidget#helpScrollContent { background: transparent; }
-QLabel#brandBadge { font-size: 11pt; font-weight: 700; color: #1E40AF; }
-QPushButton#langPill {
-    background-color: #F1F5F9;
-    color: #334155;
-    border: 1px solid #CBD5E1;
-    border-radius: 8px;
+_STYLESHEET = f"""
+QWidget#lockBackdrop {{
+    background-color: {theme.BACKDROP_DARK};
+    font-family: {theme.FONT_SANS};
+}}
+QFrame#lockCard {{
+    background-color: {theme.SURFACE};
+    border: 2px solid {theme.PRIMARY};
+    border-radius: 6px;
+}}
+QFrame#helpSidebar {{
+    background-color: {theme.SURFACE};
+    border: 1px solid {theme.BORDER};
+    border-radius: 6px;
+}}
+QScrollArea#helpScroll {{ border: none; background: transparent; }}
+QWidget#helpScrollContent {{ background: transparent; }}
+QLabel#brandBadge {{ font-size: 11pt; font-weight: 700; color: {theme.PRIMARY_DARK}; }}
+QPushButton#langPill {{
+    background-color: {theme.SURFACE_ALT};
+    color: {theme.MUTED};
+    border: 1px solid {theme.BORDER};
+    border-radius: 4px;
     padding: 4px 10px;
-    min-height: 30px;
-    font-size: 9pt;
+    min-height: 28px;
+    font-family: {theme.FONT_MONO};
+    font-size: 8.5pt;
     font-weight: 700;
-}
-QPushButton#langPill:checked { background-color: #2563EB; color: #FFFFFF; border-color: #2563EB; }
-QPushButton#langPill:focus { border: 2px solid #1E3A8A; }
-QLabel#lockTitle { font-size: 18pt; font-weight: 700; color: #0F172A; }
-QFrame#reasonBox {
-    background-color: #F8FAFC;
-    border: 1px solid #E2E8F0;
-    border-radius: 12px;
-}
-QLabel#reasonTitle { font-size: 11pt; font-weight: 700; color: #0F172A; }
-QLabel#reasonBody { font-size: 10pt; color: #334155; }
-QPushButton#moreTimeBtn {
-    background-color: #2563EB;
-    color: #FFFFFF;
-    border: 2px solid transparent;
-    border-radius: 11px;
-    padding: 11px 18px;
-    min-height: 44px;
-    font-size: 10.5pt;
+}}
+QPushButton#langPill:checked {{
+    background-color: {theme.PRIMARY};
+    color: {theme.SURFACE};
+    border-color: {theme.PRIMARY};
+}}
+QPushButton#langPill:focus {{ border: 2px solid {theme.PRIMARY_DARK}; }}
+QLabel#lockTitle {{ font-size: 17pt; font-weight: 700; color: {theme.INK}; }}
+QFrame#reasonBox {{
+    background-color: {theme.SURFACE_ALT};
+    border: 1px solid {theme.BORDER_SOFT};
+    border-radius: 5px;
+}}
+QLabel#reasonTitle {{ font-size: 10.5pt; font-weight: 700; color: {theme.INK}; }}
+QLabel#reasonBody {{ font-size: 10pt; color: {theme.MUTED}; }}
+QPushButton#moreTimeBtn {{
+    background-color: {theme.PRIMARY};
+    color: {theme.SURFACE};
+    border: 1px solid {theme.PRIMARY_DARK};
+    border-radius: 5px;
+    padding: 10px 18px;
+    min-height: 42px;
+    font-size: 10pt;
     font-weight: 700;
-}
-QPushButton#moreTimeBtn:hover { background-color: #1D4ED8; }
-QPushButton#moreTimeBtn:focus { border: 2px solid #1E3A8A; }
-QLabel#requestStatus {
-    border-radius: 10px;
+}}
+QPushButton#moreTimeBtn:hover {{ background-color: {theme.PRIMARY_DARK}; }}
+QPushButton#moreTimeBtn:focus {{ border: 2px solid {theme.INK}; }}
+QLabel#requestStatus {{
+    border-radius: 4px;
     padding: 8px 12px;
     font-size: 9.5pt;
     font-weight: 600;
-}
-QLabel#requestStatus[status="pending"] { background-color: #EFF6FF; color: #1E40AF; border: 1px solid #BFDBFE; }
-QLabel#requestStatus[status="approved"] { background-color: #DCFCE7; color: #166534; border: 1px solid #86EFAC; }
-QLabel#requestStatus[status="rejected"] { background-color: #FEF3C7; color: #92400E; border: 1px solid #FDE68A; }
-QFrame#safetyBox {
-    background-color: #FEF2F2;
-    border: 1px solid #FECACA;
-    border-radius: 12px;
-}
-QLabel#safetyHeading { font-size: 10pt; font-weight: 700; color: #991B1B; }
-QLabel#safetyBody { font-size: 9.5pt; font-weight: 600; color: #7F1D1D; }
-QLabel#helpHeading { font-size: 10pt; font-weight: 700; color: #0F172A; }
-QPushButton#helpChip {
-    background-color: #F8FAFC;
-    color: #1E40AF;
-    border: 1px solid #BFDBFE;
-    border-radius: 9px;
-    padding: 8px 12px;
-    min-height: 40px;
-    font-size: 9.5pt;
+}}
+QLabel#requestStatus[status="pending"] {{
+    background-color: {theme.ICE_BG}; color: {theme.PRIMARY_DARK}; border: 1px solid {theme.ICE_BORDER};
+}}
+QLabel#requestStatus[status="approved"] {{
+    background-color: {theme.SUCCESS_BG}; color: {theme.SUCCESS_TEXT}; border: 1px solid {theme.SUCCESS_BORDER};
+}}
+QLabel#requestStatus[status="rejected"] {{
+    background-color: {theme.WARN_BG}; color: {theme.WARN_TEXT}; border: 1px solid {theme.WARN_BORDER};
+}}
+QFrame#safetyBox {{
+    background-color: {theme.DANGER_BG};
+    border: 1px solid {theme.DANGER_BORDER};
+    border-radius: 5px;
+}}
+QLabel#safetyHeading {{ font-size: 10pt; font-weight: 700; color: {theme.DANGER_TEXT}; }}
+QLabel#safetyBody {{ font-size: 9.5pt; font-weight: 600; color: #7F1D1D; }}
+QLabel#helpHeading {{ font-size: 10pt; font-weight: 700; color: {theme.INK}; }}
+QPushButton#helpChip {{
+    background-color: {theme.SURFACE_ALT};
+    color: {theme.PRIMARY_DARK};
+    border: 1px solid {theme.BORDER};
+    border-radius: 4px;
+    padding: 8px 10px;
+    min-height: 38px;
+    font-family: {theme.FONT_MONO};
+    font-size: 9pt;
     font-weight: 600;
     text-align: left;
-}
-QPushButton#helpChip:hover { background-color: #EFF6FF; }
-QPushButton#helpChip:checked { background-color: #2563EB; color: #FFFFFF; border-color: #2563EB; }
-QPushButton#helpChip:focus { border: 2px solid #1D4ED8; }
-QFrame#helpPanel {
-    background-color: #FFFFFF;
-    border: 2px solid #2563EB;
-    border-radius: 16px;
-}
-QLabel#helpPanelTitle { font-size: 10.5pt; font-weight: 700; color: #1E3A8A; }
-QLabel#helpPanelBody { font-size: 9.5pt; color: #1E293B; }
-QPushButton#closeHelpBtn {
-    background-color: #F1F5F9;
-    color: #0F172A;
-    border: 1px solid #CBD5E1;
-    border-radius: 8px;
+}}
+QPushButton#helpChip:hover {{ background-color: {theme.ICE_BG}; border-color: {theme.SKY}; }}
+QPushButton#helpChip:checked {{
+    background-color: {theme.PRIMARY};
+    color: {theme.SURFACE};
+    border-color: {theme.PRIMARY};
+}}
+QPushButton#helpChip:focus {{ border: 2px solid {theme.PRIMARY_DARK}; }}
+QFrame#helpPanel {{
+    background-color: {theme.SURFACE};
+    border: 2px solid {theme.PRIMARY};
+    border-radius: 6px;
+}}
+QLabel#helpPanelTitle {{
+    font-family: {theme.FONT_MONO};
+    font-size: 10.5pt;
+    font-weight: 700;
+    color: {theme.PRIMARY_DARK};
+}}
+QLabel#helpPanelBody {{ font-size: 9.5pt; color: {theme.INK}; }}
+QPushButton#closeHelpBtn {{
+    background-color: {theme.SURFACE_ALT};
+    color: {theme.INK};
+    border: 1px solid {theme.BORDER};
+    border-radius: 4px;
     padding: 6px 14px;
-    min-height: 36px;
+    min-height: 34px;
     font-size: 9.5pt;
     font-weight: 600;
-}
-QPushButton#closeHelpBtn:hover { background-color: #E2E8F0; }
-QLabel#secondaryNotice { font-size: 13pt; font-weight: 600; color: #CBD5E1; }
+}}
+QPushButton#closeHelpBtn:hover {{ background-color: {theme.ICE_BG}; }}
+QLabel#secondaryNotice {{ font-size: 13pt; font-weight: 600; color: {theme.BORDER}; }}
 """
 
 _OVERLAY_FLAGS = Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
@@ -266,8 +288,13 @@ class LockScreenWindow(QWidget):
 
     def _build_header(self, parent: QWidget) -> QHBoxLayout:
         row = QHBoxLayout()
-        row.setSpacing(8)
+        row.setSpacing(6)
+        self.brand_icon_label = QLabel("", parent)
+        self.brand_icon_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.brand_icon_label.setFixedSize(18, 18)
+        self.brand_icon_label.setPixmap(icons.render_pixmap("shield", 18, theme.PRIMARY))
         self.brand_label = _plain_label("brandBadge", parent, wrap=False)
+        row.addWidget(self.brand_icon_label)
         row.addWidget(self.brand_label)
         row.addStretch()
         for code in ("vi", "en"):
@@ -340,8 +367,10 @@ class LockScreenWindow(QWidget):
                 widget.deleteLater()
         self.help_buttons.clear()
         for idx, domain in enumerate(domains):
-            btn = QPushButton(f"🌐  {domain}", self._help_scroll_content)
+            btn = QPushButton(f" {domain}", self._help_scroll_content)
             btn.setObjectName("helpChip")
+            btn.setIcon(icons.render_icon("globe", 15, theme.PRIMARY))
+            btn.setIconSize(QSize(15, 15))
             btn.setCheckable(True)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _c=False, d=domain: self._open_help(d))
@@ -411,7 +440,7 @@ class LockScreenWindow(QWidget):
 
     def _apply(self, snap: LockSnapshot) -> None:
         self._rebuild_help_buttons(snap.help_domains)
-        self.brand_label.setText(f"🛡️ {snap.app_name}")
+        self.brand_label.setText(snap.app_name)
         self.title_label.setText(snap.title)
         self.reason_title_label.setText(snap.reason_title)
         self.reason_title_label.setVisible(bool(snap.reason_title))

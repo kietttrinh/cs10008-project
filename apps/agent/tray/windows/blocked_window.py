@@ -17,58 +17,60 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from tray import icons, theme
 from tray.windows.blocked_presenter import BlockedPresenter, BlockedSnapshot
 
-_BACKDROP_COLOR = QColor(15, 23, 42, 185)
+_BACKDROP_COLOR = QColor(11, 22, 32, 195)
 
-_STYLESHEET = """
-QFrame#card {
-    background-color: #FFFFFF;
-    border: 2px solid #2563EB;
-    border-radius: 16px;
-    font-family: "Segoe UI", sans-serif;
-}
-QLabel#iconLabel { font-size: 20pt; }
-QLabel#titleLabel { font-size: 14pt; font-weight: 700; color: #0F172A; }
-QLabel#categoryPill {
-    background-color: #EFF6FF;
-    color: #1E40AF;
-    border: 1px solid #BFDBFE;
-    border-radius: 10px;
-    padding: 4px 12px;
-    font-size: 9.5pt;
+_STYLESHEET = f"""
+QFrame#card {{
+    background-color: {theme.SURFACE};
+    border: 2px solid {theme.PRIMARY};
+    border-radius: 6px;
+    font-family: {theme.FONT_SANS};
+}}
+QLabel#iconLabel {{ padding: 2px; }}
+QLabel#titleLabel {{ font-size: 13.5pt; font-weight: 700; color: {theme.INK}; }}
+QLabel#categoryPill {{
+    background-color: {theme.ICE_BG};
+    color: {theme.PRIMARY_DARK};
+    border: 1px solid {theme.ICE_BORDER};
+    border-radius: 4px;
+    padding: 3px 10px;
+    font-family: {theme.FONT_MONO};
+    font-size: 9pt;
     font-weight: 600;
-}
-QLabel#bodyLabel {
-    background-color: #F8FAFC;
-    color: #334155;
-    border: 1px solid #E2E8F0;
-    border-radius: 10px;
+}}
+QLabel#bodyLabel {{
+    background-color: {theme.SURFACE_ALT};
+    color: {theme.INK};
+    border: 1px solid {theme.BORDER_SOFT};
+    border-radius: 4px;
     padding: 12px 14px;
-    font-size: 10.5pt;
-}
-QPushButton#wrongBlockBtn {
-    background-color: #2563EB;
-    color: #FFFFFF;
-    border: none;
-    border-radius: 10px;
-    padding: 11px 16px;
-    font-size: 10.5pt;
+    font-size: 10pt;
+}}
+QPushButton#wrongBlockBtn {{
+    background-color: {theme.PRIMARY};
+    color: {theme.SURFACE};
+    border: 1px solid {theme.PRIMARY_DARK};
+    border-radius: 5px;
+    padding: 10px 16px;
+    font-size: 10pt;
     font-weight: 600;
-    min-height: 44px;
-}
-QPushButton#wrongBlockBtn:hover { background-color: #1D4ED8; }
-QPushButton#closeBtn {
-    background-color: #E2E8F0;
-    color: #0F172A;
-    border: 1px solid #CBD5E1;
-    border-radius: 10px;
-    padding: 11px 16px;
-    font-size: 10.5pt;
+    min-height: 42px;
+}}
+QPushButton#wrongBlockBtn:hover {{ background-color: {theme.PRIMARY_DARK}; }}
+QPushButton#closeBtn {{
+    background-color: {theme.SURFACE_ALT};
+    color: {theme.INK};
+    border: 1px solid {theme.BORDER};
+    border-radius: 5px;
+    padding: 10px 16px;
+    font-size: 10pt;
     font-weight: 600;
-    min-height: 44px;
-}
-QPushButton#closeBtn:hover { background-color: #CBD5E1; }
+    min-height: 42px;
+}}
+QPushButton#closeBtn:hover {{ background-color: {theme.ICE_BG}; border-color: {theme.SKY}; }}
 """
 
 
@@ -106,8 +108,10 @@ class BlockedWindow(QWidget):
     def _build_header(self, card: QFrame, layout: QVBoxLayout) -> None:
         header = QHBoxLayout()
         header.setSpacing(10)
-        self.icon_label = QLabel("🌐", card)
+        self.icon_label = QLabel("", card)
         self.icon_label.setObjectName("iconLabel")
+        self.icon_label.setFixedSize(28, 28)
+        self.icon_label.setPixmap(icons.render_pixmap("globe", 24, theme.PRIMARY))
         self.title_label = QLabel("", card)
         self.title_label.setObjectName("titleLabel")
         self.title_label.setTextFormat(Qt.TextFormat.PlainText)
@@ -147,7 +151,7 @@ class BlockedWindow(QWidget):
         layout.addWidget(self.close_btn)
 
     def _apply(self, snap: BlockedSnapshot) -> None:
-        self.icon_label.setText(snap.icon_glyph)
+        self.icon_label.setPixmap(icons.render_pixmap(snap.icon_glyph, 24, theme.PRIMARY))
         self.title_label.setText(snap.title)
         self.category_label.setText(snap.category_label)
         self.category_label.setVisible(bool(snap.category_label))

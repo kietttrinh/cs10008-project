@@ -18,6 +18,7 @@ from ogk_core.protocol import ipc
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
+from tray import theme
 from tray.app import TrayApp, load_tray_icon
 from tray.bridge import NamedPipeBridge
 from tray.desktop import DesktopMonitor, FakeDesktopMonitor, WindowsDesktopMonitor
@@ -129,6 +130,7 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGINT, signal.SIG_DFL)  # Ctrl+C stops the tray
     _set_windows_app_id()
     app = QApplication([sys.argv[0], *qt_args])
+    theme.load_tray_fonts()
     app.setApplicationName("OGK")
     app.setApplicationDisplayName("OGK")
     app.setWindowIcon(load_tray_icon())
