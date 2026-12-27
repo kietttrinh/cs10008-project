@@ -33,8 +33,10 @@ import structlog
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from ogk_core.domain.clock import Clock, TrustedTime
 from ogk_core.domain.offline import OfflinePolicyStrategy, get_strategy
+from ogk_core.domain.policy import Policy
 
 from ogk_agent.ipc.tray_changes import LogPicker
+from ogk_agent.ipc.tray_conversation import RulesSource
 from ogk_agent.modules.base import AgentContext, Module
 from ogk_agent.modules.dns_config import (
     BACKUP_FILENAME,
@@ -300,8 +302,14 @@ def build_production_agent(
         at_console = _child_at_console(meter, identity_current) if directory.paired else None
         log_source: RuleChangeStore | LogPicker = RuleChangeStore(ctx.data_dir / RULE_CHANGES_FILENAME)
         if at_console is not None and resolver is not None:
-            log_source = _child_log(directory, at_console, session_child(directory, resolver))
-        modules.extend(_windows_tray(bus, ctx, gate, sessions, meter, config, pipe_server, log_source, at_console))
+            confirmed = _confirmed_child(directory, at_console, _settled_child(directory, resolver))
+            log_source = _child_log(directory, confirmed)
+            rules = _parent_rules(lambda session: engine.policy_of(child) if (child := confirmed(session)) else None)
+        else:
+            rules = _parent_rules(lambda _session: engine.active_policy)
+        modules.extend(
+            _windows_tray(bus, ctx, gate, sessions, meter, config, pipe_server, log_source, at_console, rules)
+        )
     return Agent(bus, ctx, [*early, *modules, *connected])
 
 
@@ -355,6 +363,7 @@ def _windows_tray(
     pipe_server: PipeServerFactory,
     log_source: RuleChangeStore | LogPicker,
     child_at_console: Callable[[], str | None] | None,
+    rules: RulesSource,
 ) -> list[Module]:
     return build_tray_modules(
         bus,
@@ -364,6 +373,7 @@ def _windows_tray(
         status=meter.snapshot,
         today=meter.today_rows,
         changes=(log_source, _policy_active(meter)),
+        rules=rules,
         lock_mode=config.lock_mode,
         server=pipe_server(),
         child_at_console=child_at_console,
@@ -375,24 +385,54 @@ def _child_at_console(meter: ScreenTimeMeter, identity_current: Callable[[], boo
     return lambda: meter.active_child if identity_current() else None
 
 
-def _child_log(
+def _settled_child(directory: ChildDirectory, resolver: ProfileResolver) -> Callable[[int], str | None]:
+    """The child of a session, but nobody while the account is looked up again.
+
+    A new binding starts a lookup, and the previous answer stays published until it ends. Without
+    this check the account that has just lost a child could still read that child's rules (T-115).
+    """
+    child_of = session_child(directory, resolver)
+    return lambda session_id: None if resolver.busy else child_of(session_id)
+
+
+def _confirmed_child(
     directory: ChildDirectory,
     child_at_console: Callable[[], str | None],
     child_of_session: Callable[[int], str | None],
-) -> LogPicker:
-    """The rule-change log of the child at the PC; none for a parent or while unresolved (T-084).
+) -> Callable[[int], str | None]:
+    """The child who may see their own rules in this session; none for a parent or while unresolved (T-084).
 
     On a shared PC the session that asks must itself be confirmed as that child: the console can
     change between two questions, and one child must not see another child's rules.
     """
 
-    def pick(session_id: int) -> tuple[str, RuleChangeStore] | None:
+    def confirmed(session_id: int) -> str | None:
         child = child_at_console()
         if child is None or not (directory.legacy() or child_of_session(session_id) == child):
             return None
-        return child, directory.rule_store(child)
+        return child
+
+    return confirmed
+
+
+def _child_log(directory: ChildDirectory, confirmed: Callable[[int], str | None]) -> LogPicker:
+    """The rule-change log of the confirmed child of a session (T-098)."""
+
+    def pick(session_id: int) -> tuple[str, RuleChangeStore] | None:
+        child = confirmed(session_id)
+        return None if child is None else (child, directory.rule_store(child))
 
     return pick
+
+
+def _parent_rules(policy_for: RulesSource) -> RulesSource:
+    """Only rules a parent set: version 0 is the built-in default, so it is not shown (T-115)."""
+
+    def rules(session_id: int) -> Policy | None:
+        policy = policy_for(session_id)
+        return policy if policy is not None and policy.version > 0 else None
+
+    return rules
 
 
 def _policy_active(meter: ScreenTimeMeter) -> Callable[[], bool]:

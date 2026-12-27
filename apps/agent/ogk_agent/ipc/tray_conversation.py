@@ -5,7 +5,7 @@ the first frame must be a `Hello` that names that same session; only then does t
 the gate. Afterwards every frame is checked against the whitelist and anything else is
 dropped with a code. The content of a bad frame is never logged.
 
-Owner: SV-Client · Task: T-015, T-090, T-098
+Owner: SV-Client · Task: T-015, T-090, T-098, T-115
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from collections.abc import Callable
 
 import structlog
 from ogk_core.domain.clock import Clock
+from ogk_core.domain.policy import Policy
 from ogk_core.protocol import ipc
 
 from ogk_agent.ipc import tray_messages
@@ -23,9 +24,13 @@ from ogk_agent.ipc.tray_changes import ChangesAnswer, ChangesBusy, ChangesSource
 from ogk_agent.ipc.tray_link import TrayLink
 from ogk_agent.ipc.tray_messages import bus_event, parse_tray
 from ogk_agent.ipc.tray_presence import TrayPresence
+from ogk_agent.ipc.tray_rules import rules_summary
 from ogk_agent.service.event_bus import EventBus
 
 log = structlog.get_logger()
+
+# The signed policy of the child in this session, or None when no parent's rules may be shown there.
+RulesSource = Callable[[int], Policy | None]
 
 _MAX_DROP_LOGS = 10  # a client that sends rubbish in a loop must not fill the disk
 
@@ -49,6 +54,7 @@ class TrayConversation:
         clock: Clock,
         attribute: Callable[[object], object | None] | None = None,
         answer_changes: ChangesSource | None = None,
+        rules: RulesSource | None = None,
     ) -> None:
         self._bus = bus
         self._presence = presence
@@ -60,6 +66,7 @@ class TrayConversation:
         self._clock = clock
         self._attribute = attribute  # says which child a report is for; None from it drops it
         self._answer_changes = answer_changes
+        self._rules = rules
         # When each view's last query was ADMITTED. One entry per view, so a quick `today` query can never
         # make the service ignore a `changes` query (and the other way round).
         self._admitted_at: dict[str, float] = {}
@@ -122,7 +129,9 @@ class TrayConversation:
                 self._reply_today()
             elif message.view == "changes":
                 self._start_changes()
-            return  # "rules" is accepted and not answered (another task)
+            else:
+                self._reply_rules()
+            return
         session_id = self._link.session_id
         event = None if message is None or session_id is None else bus_event(message, session_id)
         if event is not None and self._attribute is not None:
@@ -151,6 +160,20 @@ class TrayConversation:
         if self._admit("today"):
             # A reply belongs to this connection and must never be sent to a later owner.
             self._answer_today(self._link.offer)
+
+    def _reply_rules(self) -> None:
+        """Answer from the policy in memory. No `await`, so the console cannot switch on the way."""
+        session_id = self._link.session_id
+        if self._rules is None or session_id is None or not self._admit("rules"):
+            return
+        try:
+            policy = self._rules(session_id)
+            report = None if policy is None else rules_summary(policy)
+        except Exception as error:  # a strange policy must not cost the child the whole connection
+            log.warning("pipe_rules_unavailable", error_type=type(error).__name__)  # never the message
+            return
+        if report is not None:
+            self._link.offer(report)
 
     def _start_changes(self) -> None:
         """Start the reply to a `changes` query in the background; the listen loop must go on reading.

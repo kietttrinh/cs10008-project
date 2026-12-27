@@ -92,3 +92,25 @@ def test_rules_changes_and_query_roundtrip():
             set_by="Mẹ",
             updated_at="2026-10-27T19:42:00",  # missing timezone
         )
+
+
+def test_nt5_rules_summary_lists_are_optional_and_bounded():
+    """Owner: SV-Client + SV-UI · Task: T-115"""
+    base = {
+        "quota_weekday_min": 90,
+        "quota_weekend_min": 150,
+        "weekday_b64": "AA/////w" * 7,
+        "weekend_b64": "AA/////w" * 7,
+        "set_by": "Mẹ",
+        "updated_at": "2026-10-27T19:42:00+07:00",
+    }
+    old = ipc.RulesSummary(**base)  # the message as it was before the lists
+    assert (old.apps, old.sites, old.apps_hidden, old.sites_hidden) == ([], [], 0, 0)
+    row = ipc.RuleItemView(subject="blocked-1.example", category="games", verdict="block")
+    full = ipc.RulesSummary(**base, apps=[row] * 100, sites=[row] * 200, sites_hidden=7)
+    assert ipc.parse_from_service(ipc.frame(full)[4:]) == full
+    for bad in ({"apps": [row] * 101}, {"sites": [row] * 201}, {"sites_hidden": -1}):
+        with pytest.raises(ValidationError):
+            ipc.RulesSummary(**base, **bad)
+    with pytest.raises(ValidationError):
+        ipc.RuleItemView(subject="x.example", category="games", verdict="maybe")

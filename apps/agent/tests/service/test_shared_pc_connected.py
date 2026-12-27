@@ -20,6 +20,7 @@ from ogk_agent.modules.policy_engine import PolicyEngine
 from ogk_agent.modules.profile_resolver import ProfileResolver
 from ogk_agent.modules.screen_time import ScreenTimeMeter
 from ogk_agent.modules.sync_client import SyncClient
+from ogk_agent.modules.tray_bridge import TrayBridge
 from ogk_agent.platform.fake.clock import FakeClock
 from ogk_agent.platform.fake.dns_config import FakeDnsConfigurator
 from ogk_agent.platform.fake.firewall import FakeDohBlocker
@@ -642,9 +643,64 @@ async def test_the_change_log_is_only_for_the_session_of_the_confirmed_child(rig
         meter = rig.module(ScreenTimeMeter)
         resolver = rig.module(ProfileResolver)
         directory = ChildDirectory(rig.data_dir, AN, rig.sessions)
-        pick = agent_module._child_log(directory, lambda: meter.active_child, session_child(directory, resolver))
+        child_of = session_child(directory, resolver)
+        confirmed = agent_module._confirmed_child(directory, lambda: meter.active_child, child_of)
+        pick = agent_module._child_log(directory, confirmed)
         assert (picked := pick(1)) is not None and picked[0] == AN
         assert pick(2) is None  # another session asks while An is still the confirmed child
+
+
+async def test_nt5_rules_are_only_for_the_session_of_the_confirmed_child(rig: Rig) -> None:
+    """Owner: SV-Client · Task: T-115"""
+    two_children(rig)
+    rig.build("win32")
+    async with rig.running():
+        await synced(rig)
+        await rig.module(ProfileResolver).wait_idle()
+        rules = rig.module(TrayBridge)._rules
+        assert rules is not None
+        assert (mine := rules(1)) is not None and (mine.child_id, mine.version) == (AN, 3)
+        assert rules(2) is None  # another session asks while An is still the confirmed child
+        await rig.sit_down(MINH, 2)
+        await rig.module(ProfileResolver).wait_idle()
+        assert (other := rules(2)) is not None and (other.child_id, other.version) == (MINH, 2)
+        assert rules(1) is None
+        rig.sessions.answer.clear()  # Windows is slow to say who signs in next
+        rig.sessions.set_sid("S-1-5-21-9-9-9-500")  # a parent sits down
+        rig.sessions.set_active(3)
+        await rig.agent.bus.publish(SessionChanged("console_connect", 3))
+        assert rules(3) is None  # not looked up yet
+        rig.sessions.answer.set()
+        await rig.module(ProfileResolver).wait_idle()
+        assert rules(3) is None and rules(2) is None
+
+
+async def test_nt5_rules_wait_while_a_new_account_binding_is_looked_up(rig: Rig) -> None:
+    """An moves to another Windows account: the old account must not read the rules in between.
+
+    Owner: SV-Client · Task: T-115
+    """
+    two_children(rig)
+    rig.build("win32")
+    async with rig.running():
+        await synced(rig)
+        resolver = rig.module(ProfileResolver)
+        await resolver.wait_idle()
+        rules = rig.module(TrayBridge)._rules
+        assert rules is not None and rules(1) is not None
+        rig.sessions.answer.clear()  # hold the new lookup open
+        profiles = ProfileStore(rig.data_dir / "profiles.json")
+        profiles.unbind(AN)
+        profiles.bind("S-1-5-21-9-9-9-700", AN)
+        resolver.refresh()  # what the service does after every change of the map
+        assert rules(1) is None
+        rig.sessions.answer.set()
+        await resolver.wait_idle()
+        assert rules(1) is None  # the account is nobody's now
+        rig.sessions.set_sid("S-1-5-21-9-9-9-700")
+        resolver.refresh()
+        await resolver.wait_idle()
+        assert (mine := rules(1)) is not None and mine.child_id == AN
 
 
 async def test_t075_away_commands_survive_restart_and_purge_until_removal(rig: Rig) -> None:

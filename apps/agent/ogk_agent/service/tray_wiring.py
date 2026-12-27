@@ -1,6 +1,6 @@
 """Build the modules that talk to the tray, in the order the NT1 gate and the lock need.
 
-Owner: SV-Client · Task: T-015, T-090, T-098
+Owner: SV-Client · Task: T-015, T-090, T-098, T-115
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ from typing import Literal
 
 from ogk_agent.ipc.pipe_lock_presenter import PipeLockPresenter
 from ogk_agent.ipc.pipe_server import PipeServer
+from ogk_agent.ipc.tray_conversation import RulesSource
 from ogk_agent.ipc.tray_status import StatusProvider, TodayProvider
 from ogk_agent.modules.base import AgentContext, Module
 from ogk_agent.modules.lock_coordinator import LockCoordinator
@@ -42,6 +43,7 @@ def build_tray_modules(
     status: StatusProvider,
     today: TodayProvider,
     changes: ChangesInputs | None = None,
+    rules: RulesSource | None = None,
     lock_mode: Literal["windows", "overlay"],
     server: PipeServer,
     child_at_console: Callable[[], str | None] | None = None,
@@ -49,6 +51,7 @@ def build_tray_modules(
     """Build the tray supervisor before the bridge, then start it after the pipe opens.
 
     `changes` (log and policy probe) lets the bridge answer the changes query; without it, no reply.
+    `rules` finds the policy for the rules query in the same way.
 
     Owner: SV-Client · Task: T-101, T-098
     """
@@ -65,6 +68,7 @@ def build_tray_modules(
         status=status,
         today=today,
         changes=changes,
+        rules=rules,
         send_lock_now=lock_mode == "windows",
         timings=BridgeTimings(hello_sec=10),
         admit_hello=supervisor.admit_hello,
