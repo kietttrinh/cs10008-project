@@ -19,6 +19,7 @@
 
   // childId -> { childId, childName, knownDevices: Set<string>, deadline, code, expired }
   const activePairs = new Map();
+  let lastListHtml = null;
   let tickTimer = null;
   let pollTimer = null;
 
@@ -164,16 +165,20 @@
     }
   };
 
-  const refreshList = async (timeoutMs = DEFAULT_TIMEOUT_MS) => {
+  const refreshList = async (timeoutMs = DEFAULT_TIMEOUT_MS, { onlyIfChanged = false } = {}) => {
     if (!listEl) return false;
     try {
       const resp = await fetchWithTimeout("/children/list-panel", { method: "GET" }, timeoutMs);
-      if (resp.status === 401) {
+      if (resp.redirected || resp.status === 401) {
         window.location.reload();
         return false;
       }
       if (!resp.ok) return false;
       const html = await resp.text();
+      if (onlyIfChanged && lastListHtml !== null && html === lastListHtml) {
+        return true;
+      }
+      lastListHtml = html;
       const doc = new DOMParser().parseFromString(html, "text/html");
       listEl.replaceChildren(...doc.body.childNodes);
       restoreActiveCodes();
@@ -185,7 +190,7 @@
 
   const pollOnce = async () => {
     if (!hasLivePair() || document.hidden) return;
-    const ok = await refreshList(POLL_MS);
+    const ok = await refreshList(POLL_MS, { onlyIfChanged: true });
     if (!ok) return;
     for (const [childId, pair] of Array.from(activePairs.entries())) {
       if (pair.expired) continue;
@@ -220,10 +225,11 @@
   const applyLanguageSwap = async () => {
     try {
       const resp = await fetchWithTimeout("/children", { method: "GET" }, DEFAULT_TIMEOUT_MS);
-      if (!resp.ok) {
+      if (resp.redirected || !resp.ok) {
         window.location.reload();
         return;
       }
+      lastListHtml = null;
       const doc = new DOMParser().parseFromString(await resp.text(), "text/html");
       document.documentElement.lang = doc.documentElement.lang || document.documentElement.lang;
       document.title = doc.title || document.title;
@@ -313,7 +319,8 @@
       return;
     }
     if (resp.status === 409 && code === "child_limit") {
-      showBanner(msg("err-limit", { limit: body.limit || "" }), "error");
+      const limit = body.limit || root.getAttribute("data-child-limit") || "10";
+      showBanner(msg("err-limit", { limit }), "error");
       await refreshList();
       return;
     }
@@ -458,7 +465,7 @@
       return;
     }
     if (target.hasAttribute("data-remove-open")) {
-      const row = target.closest("[data-device-id]");
+      const row = target.closest(".pc-row");
       const box = row?.querySelector("[data-remove-confirm]");
       if (box) box.hidden = !box.hidden;
       return;

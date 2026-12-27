@@ -136,6 +136,7 @@ def test_f4_1_profiles_page_renders_children_cleanups_and_forms(monkeypatch: pyt
     assert "15:00" in vi_resp.text  # 08:00 UTC converted to Asia/Ho_Chi_Minh (+07:00)
     assert "Hồ sơ đã xóa" in vi_resp.text
     assert 'data-consent-version="0000111122223333"' in vi_resp.text
+    assert 'data-child-limit="10"' in vi_resp.text
     assert 'id="profiles-intro"' in vi_resp.text
     assert 'id="profiles-list"' in vi_resp.text
     assert vi_resp.text.index('id="profiles-intro"') < vi_resp.text.index('id="profiles-list"')
@@ -229,6 +230,10 @@ def test_f4_5_profiles_js_security_and_polling() -> None:
     assert "activePairs" in source
     assert "data-delete-child-confirm-btn" in source
     assert "delete-child-unfinished" in source
+    assert 'target.closest(".pc-row")' in source
+    assert "resp.redirected" in source
+    assert "lastListHtml" in source
+    assert "data-child-limit" in source
     assert "30000" in source  # 30-second timeout for delete-data
     assert "localStorage" not in source
     assert "sessionStorage" not in source
