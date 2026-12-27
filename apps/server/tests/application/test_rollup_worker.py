@@ -1,6 +1,6 @@
-"""RollupWorker: window cadence (90 days until caught up, 7 days hourly, 2 days otherwise) and survival.
+"""RollupWorker: window cadence (90 days until caught up, 8 dates hourly, 2 days otherwise) and survival.
 
-Owner: SV-Server · Task: T-041
+Owner: SV-Server · Task: T-041, T-112
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from structlog.testing import capture_logs
 
 
 def test_f3_2_window_cadence() -> None:
-    assert [window_days(n) for n in range(1, 26)] == [90] + [2] * 10 + [7] + [2] * 11 + [7, 2]
+    assert [window_days(n) for n in range(1, 26)] == [90] + [2] * 10 + [8] + [2] * 11 + [8, 2]
     assert [window_days(n, caught_up=False) for n in (1, 2, 12)] == [90, 90, 90]
 
 
@@ -39,7 +39,7 @@ async def test_f3_2_worker_runs_each_round_with_its_window() -> None:
         return RollupReport(children=1, failed=0)
 
     assert await _run(roll_up, 14) == [45] + [300] * 13
-    assert seen == [90] + [2] * 10 + [7, 2]
+    assert seen == [90] + [2] * 10 + [8, 2]
 
 
 async def test_f3_2_worker_survives_a_failed_round() -> None:
@@ -85,11 +85,11 @@ def test_f3_2_first_round_waits_for_the_agents_back_from_backoff() -> None:
     assert 30 <= STARTUP_DELAY_SEC <= 60
 
 
-def test_f3_2_seven_day_round_is_about_hourly_whatever_the_interval() -> None:
+def test_f3_2_week_round_is_about_hourly_whatever_the_interval() -> None:
     assert RollupWorker(_never, 300)._week_every == 12
     assert RollupWorker(_never, 10)._week_every == 360  # a demo at 10 s still folds a week once an hour
     assert RollupWorker(_never, 3600)._week_every == 1
-    assert [window_days(n, 1) for n in (1, 2, 3)] == [90, 7, 7]
+    assert [window_days(n, 1) for n in (1, 2, 3)] == [90, 8, 8]
 
 
 async def _never(days: int) -> RollupReport:
