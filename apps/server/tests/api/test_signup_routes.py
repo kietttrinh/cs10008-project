@@ -46,6 +46,8 @@ if TYPE_CHECKING:
     from ogk_server.infra.db import Database
     from ogk_server.settings import Settings
 
+    from .conftest import OpenSession
+
     Call = Callable[..., Awaitable[httpx.Response]]
 
 PARENT_IP = "198.51.100.40"
@@ -529,6 +531,33 @@ async def test_language_switch_works_on_the_anonymous_pages(
         "POST", "/web/prefs/locale", data=form, headers={"X-CSRF-Token": "x.y", "Cookie": cookie}, peer=PARENT_IP
     )
     assert forged.status_code == 403
+
+
+@pytest.mark.parametrize("path", ["/register", "/complete-signup", "/forgot-password", "/reset-password"])
+async def test_f6_2_locale_on_anonymous_page_while_signed_in(
+    call: Call, db: Database, mailer: FakeMailSender, family: Family, open_session: OpenSession, path: str
+) -> None:
+    """The page's own token sets this browser's cookie; it must not change the signed-in account."""
+    login = await open_session(family.parent_id)
+    page = await call("GET", path, headers=login.headers(csrf=None, origin=None))
+    found = re.search(r'name="csrf-token" content="([^"]+)"', page.text)
+    assert found is not None
+    headers = login.headers(csrf=found[1])
+    headers["Cookie"] += "; " + page.headers["set-cookie"].split(";")[0]
+    body = {"locale": "en", "next": path}
+
+    no_pre_cookie = login.headers(csrf=found[1])
+    assert (await call("POST", "/web/prefs/locale", headers=no_pre_cookie, data=body)).status_code == 403
+
+    for origin in (PUBLIC_ORIGIN, "null"):  # "null": the form post without fetch, from a no-referrer page
+        sent = {**headers, "Origin": origin}
+        switched = await call("POST", "/web/prefs/locale", headers=sent, data=body)
+        assert (switched.status_code, switched.headers.get("location")) == (303, path)
+        assert "ogk_lang=en" in switched.headers["set-cookie"]
+    shown = await call("GET", path, headers={"Cookie": f"{headers['Cookie']}; ogk_lang=en"})
+    assert shown.headers["content-language"] == "en"
+    async with db.read_sessions() as session:
+        assert await session.scalar(select(Parent.locale).where(Parent.id == family.parent_id)) == "vi"
 
 
 async def test_login_page_follows_accept_language(call: Call) -> None:
