@@ -1,6 +1,6 @@
 """Unbinding a child and delivering its signed ``deprovision`` (T-094, T-084 §3.10, decisions D2/D3).
 
-Owner: SV-Server · Task: T-094
+Owner: SV-Server · Task: T-094, T-112
 """
 
 from __future__ import annotations
@@ -17,6 +17,7 @@ from ogk_core.crypto.signing import sign, verify
 from ogk_core.protocol.messages import CommandAck, CommandBody, Heartbeat, SignedEnvelope
 from ogk_server.application.ack_command import AckCommand
 from ogk_server.application.command_envelope import CommandSigner
+from ogk_server.application.command_status import GetCommandStatus
 from ogk_server.application.heartbeat import RecordHeartbeat
 from ogk_server.application.ports import Actor, DeviceRecord, EncryptedColumn, NewCommand, NotFound
 from ogk_server.application.profiles import UnbindProfile
@@ -114,6 +115,70 @@ async def test_f4_1_unbind_records_removal_and_returns_the_command(
         "parent",
     )
     assert row.new_value == {"device_id": str(family.device_id), "device_idle": False}
+
+
+async def _queue(
+    db: Database, clock: FixedClock, family: Family, child_id: uuid.UUID, device_id: uuid.UUID
+) -> uuid.UUID:
+    """A pending "lock" for the child on that PC."""
+    now = clock.wall()
+    lock = NewCommand(uuid.uuid4(), child_id, "lock", {}, family.parent_id, None, now, now + timedelta(minutes=5))
+    async with SqlUnitOfWork(db.sessions, clock) as uow:
+        await uow.commands.add(DeviceRecord(device_id, family.parent_id, "active"), lock)
+        await uow.commit()
+    return lock.id
+
+
+async def _pending(db: Database, clock: FixedClock, device_id: uuid.UUID) -> list[uuid.UUID]:
+    async with SqlUnitOfWork(db.read_sessions, clock, read_only=True) as uow:
+        return [c.id for c in await uow.commands.pending_for_device(device_id, clock.wall(), 20)]
+
+
+async def _rebind(db: Database, clock: FixedClock, device_id: uuid.UUID, child_id: uuid.UUID) -> None:
+    async with SqlUnitOfWork(db.sessions, clock) as uow:
+        assert await uow.profiles.bind(device_id, child_id, clock.wall())
+        await uow.commit()
+
+
+async def test_f4_1_unbinding_ends_the_queued_commands(db: Database, clock: FixedClock, seed: Seed) -> None:
+    family = await seed()
+    cmd_id = await _queue(db, clock, family, family.child_id, family.device_id)
+    assert await _pending(db, clock, family.device_id) == [cmd_id]
+    await _unbind(db, clock)(Actor.parent(family.parent_id), family.device_id, family.child_id, IP)
+    assert len(await _replay(db, clock, family.device_id)) == 1  # the deprovision is still delivered
+    await _rebind(db, clock, family.device_id, family.child_id)
+    assert await _pending(db, clock, family.device_id) == []
+
+
+async def test_f4_1_unbinding_keeps_other_commands(
+    db: Database, clock: FixedClock, seed: Seed, add_sibling: AddSibling
+) -> None:
+    family = await seed()
+    sibling = await add_sibling(family)
+    other_pc = uuid.uuid4()
+    async with db.sessions() as session, session.begin():
+        first = await session.get_one(Device, family.device_id)
+        columns = {c.key: getattr(first, c.key) for c in Device.__table__.columns}
+        session.add(Device(**{**columns, "id": other_pc, "fingerprint_hash": "f" * 64}))
+    await _rebind(db, clock, other_pc, family.child_id)
+    of_sibling = await _queue(db, clock, family, sibling, family.device_id)
+    on_other_pc = await _queue(db, clock, family, family.child_id, other_pc)
+    await _unbind(db, clock)(Actor.parent(family.parent_id), family.device_id, family.child_id, IP)
+    assert await _pending(db, clock, family.device_id) == [of_sibling]
+    assert await _pending(db, clock, other_pc) == [on_other_pc]
+
+
+async def test_f4_1_ended_command_accepts_a_late_ack(db: Database, clock: FixedClock, seed: Seed) -> None:
+    family = await seed()
+    cmd_id = await _queue(db, clock, family, family.child_id, family.device_id)
+    await _unbind(db, clock)(Actor.parent(family.parent_id), family.device_id, family.child_id, IP)
+    device = DeviceRecord(family.device_id, family.parent_id, "active")
+    status = GetCommandStatus(SqlUnitOfWork(db.read_sessions, clock, read_only=True), clock)
+    actor = Actor.parent(family.parent_id)
+    assert (await status(actor, family.device_id, cmd_id)).command.status == "expired"
+    ack = CommandAck(result="done", code="ok")
+    await AckCommand(SqlUnitOfWork(db.sessions, clock), clock)(device, cmd_id, ack)
+    assert (await status(actor, family.device_id, cmd_id)).command.status == "acked"
 
 
 async def test_f4_1_last_unbind_makes_device_idle(db: Database, clock: FixedClock, seed: Seed) -> None:

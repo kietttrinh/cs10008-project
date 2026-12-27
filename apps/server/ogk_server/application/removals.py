@@ -6,7 +6,7 @@ delivers it. The delivery rules D2 (same bytes until ``not_after``, then one con
 after a refusal, none after ``expired``, a new agent version ends the wait) and net review I1 live in
 ``row_delivery``, shared with the ``purge`` of T-046.
 
-Owner: SV-Server · Task: T-094, T-046
+Owner: SV-Server · Task: T-094, T-046, T-112
 """
 
 from __future__ import annotations
@@ -36,8 +36,10 @@ async def remove_binding(
     """Open the removal of an already deleted binding and mint its first command, in ``uow``'s transaction.
 
     Shared by every unbinding path (the parent's route, account deletion T-046). An open ``purge`` of the
-    pair goes: the ``deprovision`` erases everything of the child on that PC (T-046).
+    pair goes: the ``deprovision`` erases everything of the child on that PC (T-046). The child's queued
+    commands end too, so binding the child again cannot revive an old "lock" (T-112).
     """
+    await uow.commands.expire_pending(device_id, child_id)
     await uow.purges.delete(device_id, child_id)
     await uow.removals.upsert(device_id, child_id, now)
     cmd_id = uuid.uuid4()
