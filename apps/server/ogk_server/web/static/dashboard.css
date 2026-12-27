@@ -527,3 +527,80 @@ input:focus {
   color: #065f46;
   border: 1px solid #a7f3d0;
 }
+
+/* T-095: Child profiles page (/children). */
+.intro-box p { margin: 0; font-size: 0.92rem; color: var(--text-muted); }
+.profile-card { display: flex; flex-direction: column; gap: 12px; }
+.profile-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.profile-head h2 { margin: 0; }
+.pc-info { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.pc-last-seen { font-size: 0.84rem; }
+.profile-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.consent-box, .confirm-box {
+  flex-basis: 100%;
+  margin-top: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.consent-box[hidden], .confirm-box[hidden], .pair-split[hidden], .pairing-box[hidden] { display: none; }
+.consent-box p, .confirm-box p { margin: 0; font-size: 0.92rem; }
+.pair-split {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 12px;
+  align-items: start;
+}
+.pair-left { display: flex; flex-direction: column; gap: 10px; }
+.pair-right {
+  padding: 10px 12px;
+  border: 1px solid var(--primary);
+  border-radius: 9px;
+  background: var(--bg);
+}
+@media (min-width: 640px) {
+  .pair-split:has(.pair-right:not([hidden])) {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+}
+.pairing-box {
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+.pairing-box h3 { margin: 0; font-size: 1rem; }
+.pairing-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 1.5rem;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+  padding: 8px 14px;
+  border-radius: 10px;
+  background: var(--surface-muted);
+  color: var(--text);
+  user-select: all;
+}
+.profile-danger {
+  margin-top: 4px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-soft);
+}
+.danger-link {
+  background: none;
+  border: none;
+  padding: 0;
+  color: #b91c1c;
+  font: inherit;
+  font-size: 0.86rem;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.danger-link:hover { color: #7f1d1d; }
+.cleanup-list { margin: 6px 0; padding-left: 18px; }
+.cleanup-list li { margin: 4px 0; }

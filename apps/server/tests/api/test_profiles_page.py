@@ -7,8 +7,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import re
 import uuid
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -34,11 +35,21 @@ async def login(family: Family, open_session: OpenSession) -> ParentLogin:
     return await open_session(family.parent_id)
 
 
-async def _profiles(call: Call, login: ParentLogin) -> dict[str, Any]:
-    page = await call("GET", "/children", headers=login.headers(csrf=None, origin=None))
+async def _profiles_html(call: Call, login: ParentLogin, path: str = "/children") -> str:
+    page = await call("GET", path, headers=login.headers(csrf=None, origin=None))
     assert (page.status_code, page.headers["cache-control"]) == (200, "no-store")
-    body: dict[str, Any] = page.json()
-    return body
+    assert page.headers["content-type"].startswith("text/html")
+    return page.text
+
+
+def _consent_version(html: str) -> str:
+    match = re.search(r'data-consent-version="([^"]+)"', html)
+    assert match is not None
+    return match.group(1)
+
+
+def _birth_years(html: str) -> list[int]:
+    return [int(y) for y in re.findall(r'<option value="(\d{4})">', html)]
 
 
 async def test_f5_profiles_page_needs_session(call: Call) -> None:
@@ -53,21 +64,20 @@ async def test_f4_1_profiles_lists_only_own_family(
     call: Call, seed: Seed, family: Family, add_sibling: AddSibling, login: ParentLogin
 ) -> None:
     sibling, other = await add_sibling(family), await seed()
-    page = await _profiles(call, login)
-    assert [c["id"] for c in page["children"]] == [str(family.child_id), str(sibling)]
-    assert str(other.child_id) not in str(page)
-    assert str(other.device_id) not in str(page)
+    html = await _profiles_html(call, login)
+    assert re.findall(r'data-child-card data-child-id="([^"]+)"', html) == [str(family.child_id), str(sibling)]
+    assert str(other.child_id) not in html
+    assert str(other.device_id) not in html
 
 
 async def test_f4_5_profiles_never_contain_a_secret(call: Call, family: Family, login: ParentLogin) -> None:
-    """Exactly these fields: no pairing code, fingerprint, key or CSRF token can slip in unnoticed."""
-    code = await _new_code(call, login, str(family.child_id), (await _profiles(call, login))["consent_version"])
-    page = await _profiles(call, login)
-    assert set(page) == {"children", "cleanups", "birth_years", "child_limit", "consent_version", "tz"}
-    assert set(page["children"][0]) == {"id", "name", "age_preset", "pcs"}
-    assert set(page["children"][0]["pcs"][0]) == {"device_id", "number", "online", "last_seen", "only_child"}
-    assert code not in str(page)
-    assert login.csrf not in str(page)
+    """No pairing code, fingerprint, key or session id can slip into the rendered HTML."""
+    initial = await _profiles_html(call, login)
+    code = await _new_code(call, login, str(family.child_id), _consent_version(initial))
+    html = await _profiles_html(call, login)
+    assert code not in html
+    assert login.sid not in html
+    assert f'data-device-id="{family.device_id}"' in html
 
 
 async def _new_code(call: Call, login: ParentLogin, child_id: str, consent: str) -> str:
@@ -87,27 +97,27 @@ async def test_f4_1_open_removal_is_listed_until_done(
     call: Call, app: FastAPI, db: Database, login: ParentLogin
 ) -> None:
     """Add a child → code → pair → listed → remove → waiting for clean-up → the PC confirms → gone."""
-    page = await _profiles(call, login)
-    child = {"display_name": "Bình", "birth_year": page["birth_years"][-1]}
+    initial = await _profiles_html(call, login)
+    child = {"display_name": "Bình", "birth_year": _birth_years(initial)[-1]}
     created = await call("POST", "/api/v1/children", json=child, headers=login.headers())
     child_id = created.json()["child_id"]
-    pcs = {c["id"]: c["pcs"] for c in (await _profiles(call, login))["children"]}
-    assert pcs[child_id] == []
+    panel = await _profiles_html(call, login, "/children/list-panel")
+    assert f'data-child-id="{child_id}"' in panel
 
-    code = await _new_code(call, login, child_id, page["consent_version"])
+    code = await _new_code(call, login, child_id, _consent_version(initial))
     paired = await call("POST", "/api/v1/enroll", json=_pairing(code))
     assert paired.status_code == 201
     device_id, token = paired.json()["device_id"], paired.json()["access_token"]
-    (pc,) = {c["id"]: c["pcs"] for c in (await _profiles(call, login))["children"]}[child_id]
-    assert (pc["device_id"], pc["number"], pc["only_child"]) == (device_id, 1, True)
+    html = await _profiles_html(call, login)
+    assert f'data-device-id="{device_id}"' in html
+    assert "Máy 1 của Bình" in html
 
     gone = await call("DELETE", f"/api/v1/devices/{device_id}/profiles/{child_id}", headers=login.headers())
     assert gone.status_code == 204
-    page = await _profiles(call, login)
-    assert {c["id"]: c["pcs"] for c in page["children"]}[child_id] == []
-    (waiting,) = page["cleanups"]
-    assert set(waiting) == {"device_id", "child_name", "removed_at"}  # no command id, no child id
-    assert (waiting["device_id"], waiting["child_name"]) == (device_id, "Bình")
+    html = await _profiles_html(call, login)
+    assert f'data-device-id="{device_id}"' not in html
+    assert "Đang chờ máy dọn dữ liệu" in html
+    assert "Bình, gỡ lúc" in html
 
     async with db.sessions() as session:
         cmd_id = await session.scalar(
@@ -120,7 +130,7 @@ async def test_f4_1_open_removal_is_listed_until_done(
         headers={"Authorization": f"Bearer {token}"},
     )
     assert ack.status_code == 204
-    assert (await _profiles(call, login))["cleanups"] == []
+    assert "Đang chờ máy dọn dữ liệu" not in await _profiles_html(call, login)
 
 
 async def test_f4_1_today_device_has_number(call: Call, family: Family, login: ParentLogin) -> None:
@@ -139,8 +149,9 @@ async def test_f4_1_concurrent_pairings_get_distinct_numbers(
         )
     )
     assert [a.status_code for a in answers] == [201] * 5
-    (child,) = (await _profiles(call, login))["children"]
-    assert [pc["number"] for pc in child["pcs"]] == [1, 2, 3, 4, 5, 6]  # 1 is the PC the family started with
+    html = await _profiles_html(call, login)
+    for num in range(1, 7):
+        assert f"Máy {num} của " in html
 
 
 async def test_f4_1_number_clash_leaves_the_code_unused(
@@ -156,9 +167,10 @@ async def test_f4_1_number_clash_leaves_the_code_unused(
         patch.setattr(repositories, "_free_pc_number", taken)
         with pytest.raises(IntegrityError):  # the test transport re-raises what a client sees as a 500
             await call("POST", "/api/v1/enroll", json=pairing)
-    (child,) = (await _profiles(call, login))["children"]
-    assert [pc["device_id"] for pc in child["pcs"]] == [str(family.device_id)]
+    html = await _profiles_html(call, login)
+    assert re.findall(r'class="rule-row pc-row" data-device-id="([^"]+)"', html) == [str(family.device_id)]
 
     assert (await call("POST", "/api/v1/enroll", json=pairing)).status_code == 201
-    (child,) = (await _profiles(call, login))["children"]
-    assert [pc["number"] for pc in child["pcs"]] == [1, 2]
+    html = await _profiles_html(call, login)
+    assert "Máy 1 của " in html
+    assert "Máy 2 của " in html

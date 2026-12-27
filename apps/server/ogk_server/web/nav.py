@@ -28,6 +28,7 @@ class NavUrls:
     schedule: str
     rules: str
     home: str = HOME
+    profiles: str = ""
     children: dict[str, str] = field(default_factory=dict)  # child id → the same section for that child
 
 
@@ -51,6 +52,7 @@ def urls_for(child_id: str, section: Section, all_children: Iterable[str]) -> Na
         week=page_url(child_id, "week"),
         schedule=page_url(child_id, "schedule"),
         rules=page_url(child_id, "rules"),
+        profiles=PROFILES,
         children={other: page_url(other, section) for other in all_children},
     )
 

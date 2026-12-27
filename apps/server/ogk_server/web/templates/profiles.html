@@ -1,0 +1,47 @@
+{# profiles.html — Owner: SV-UI · Task: T-095. Parent Dashboard 'Child profiles' page (ProfilesPageVM). #}
+{% extends 'base.html' %}
+{% block title %}{{ t('dash.nav.profiles') }} · {{ t('app.name') }}{% endblock %}
+{% block content %}
+<section
+  id="profiles-app"
+  class="stack"
+  data-profiles-root
+  data-consent-version="{{ vm.consent_version }}"
+  data-msg-created="{{ t('dash.profiles.created', name='{name}') }}"
+  data-msg-set-limits="{{ t('dash.profiles.set_limits') }}"
+  data-msg-err-limit="{{ t('dash.profiles.err_limit', limit='{limit}') }}"
+  data-msg-err-invalid="{{ t('dash.profiles.err_invalid') }}"
+  data-msg-err-consent="{{ t('dash.profiles.err_consent') }}"
+  data-msg-unknown="{{ t('dash.profiles.unknown') }}"
+  data-msg-code-for="{{ t('dash.profiles.code_for', name='{name}') }}"
+  data-msg-code-left="{{ t('dash.profiles.code_left', time='{time}') }}"
+  data-msg-code-expired="{{ t('dash.profiles.code_expired') }}"
+  data-msg-paired="{{ t('dash.profiles.paired', name='{name}') }}"
+  data-msg-removed="{{ t('dash.profiles.removed') }}"
+  data-msg-data-deleted="{{ t('dash.profiles.data_deleted', name='{name}') }}"
+  data-msg-copy-code="{{ t('dash.profiles.copy_code') }}"
+  data-msg-copied="{{ t('dash.profiles.copied') }}"
+  data-msg-err-network="{{ t('dash.err.network') }}"
+  data-msg-err-csrf="{{ t('auth.error.csrf_failed') }}"
+  data-msg-err-too-many="{{ t('dash.err.too_many', seconds='{seconds}') }}"
+>
+  <div class="page-head">
+    <h1 data-profiles-heading>{{ t('dash.nav.profiles') }}</h1>
+  </div>
+
+  <section id="profiles-intro" class="card intro-box">
+    <p>{{ t('dash.profiles.consent_intro') }}</p>
+  </section>
+
+  <div role="status" aria-live="polite">
+    <div class="toast" data-profiles-banner hidden></div>
+  </div>
+
+  <div id="profiles-list" class="stack">
+    {% include '_profiles.html' %}
+  </div>
+</section>
+{% endblock %}
+{% block scripts %}
+<script src="/web/static/profiles_page.js" defer></script>
+{% endblock %}
