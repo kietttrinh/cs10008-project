@@ -630,6 +630,7 @@ class TrayPopup(QWidget):
         for name, btn in self.view_buttons.items():
             btn.setIcon(icons.render_icon(_VIEW_ICONS[name], 16, p.PRIMARY_TEXT))
         self.today_view.apply_theme(dark)
+        self.rules_view.apply_theme(dark)
         self.changes_view.apply_theme(dark)
 
     def refresh(self, snap: PopupSnapshot) -> None:
