@@ -2,7 +2,8 @@
 
 An ordinary parent route: the per-IP bucket before the body, then the session, its own bucket and
 CSRF (``current_session``). A wrong current password is 403, because 401 means "logged out" to the
-dashboard (T-099). The session that asked stays logged in with the same cookie; every other one ends.
+dashboard (T-099). At most 10 attempts an hour per account, because each change can cost a mail.
+The session that asked stays logged in with the same cookie; every other one ends.
 
 Logs carry the account id only: never a password or the email.
 
@@ -16,7 +17,7 @@ from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from ogk_server.api.client_ip import client_ip
-from ogk_server.api.limits import limited_before_the_body, parent_ip_rate_limit
+from ogk_server.api.limits import change_password_rate_limit, limited_before_the_body, parent_ip_rate_limit
 from ogk_server.api.v1.auth import NEW_PASSWORD_FIELD_MAX, NO_STORE, PASSWORD_MAX
 from ogk_server.api.v1.second_factor import get_confirm_password
 from ogk_server.application.change_password import ChangePassword
@@ -44,7 +45,9 @@ def get_change_password(
     confirm: ConfirmPassword = Depends(get_confirm_password),  # noqa: B008
 ) -> ChangePassword:
     s = request.app.state
-    return ChangePassword(uow, reader, confirm, s.field_cipher, s.passwords, s.notice_outbox, s.mail_texts, s.clock)
+    return ChangePassword(
+        uow, reader, confirm, s.field_cipher, s.passwords, s.notice_outbox, s.mail_texts, s.totp_setups, s.clock
+    )
 
 
 @router.post("/auth/change-password", status_code=204)
@@ -55,6 +58,7 @@ async def change_password(
     use_case: ChangePassword = Depends(get_change_password),  # noqa: B008
 ) -> Response:
     """204; 401; 403 ``wrong_password`` / ``csrf_failed``; 422 with a rule code; 423; 429; 503."""
+    change_password_rate_limit(request, str(context.parent.id))
     await use_case(context, body.current_password, body.new_password, await client_ip(request))
     log.info("parent_password_changed", parent_id=str(context.parent.id))
     return Response(status_code=204, headers=NO_STORE)

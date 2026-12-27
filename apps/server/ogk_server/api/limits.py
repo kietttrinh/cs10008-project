@@ -51,6 +51,11 @@ async def session_rate_limit(request: Request, session_key: str) -> None:
     _take(request.app.state.session_limiter, session_key)
 
 
+def change_password_rate_limit(request: Request, parent_id: str) -> None:
+    """10 password changes per hour per account, whatever the session: each one can cost a mail (T-113)."""
+    _take(request.app.state.change_password_limiter, parent_id)
+
+
 def refuse_when_busy(request: Request) -> None:
     """503 ``server_busy`` before a route that hashes a password, when Argon2 already has a queue (D6)."""
     if request.app.state.passwords.busy():

@@ -19,6 +19,7 @@ from ogk_server.application.mail_messages import MailTexts
 from ogk_server.application.password_rules import PasswordRuleError
 from ogk_server.application.ports import Actor, EncryptedColumn
 from ogk_server.application.totp_settings import ConfirmPassword, WrongPassword
+from ogk_server.application.totp_setups import TotpSetups
 from ogk_server.auth.passwords import PasswordService
 from ogk_server.auth.sessions import new_csrf_secret, new_session_id
 from ogk_server.infra.clock import FixedClock
@@ -96,6 +97,7 @@ def build(
             passwords,
             notices,
             MailTexts("Asia/Ho_Chi_Minh", "help@org.example"),
+            TotpSetups(clock),
             clock,
         )
 

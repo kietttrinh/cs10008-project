@@ -109,6 +109,7 @@ EVENTS_BURST = 10
 LOGIN_PER_MINUTE = 10  # 04 §5.2, /auth/login only
 PARENT_IP_PER_MINUTE = 300  # parent API before authentication (spec T-050 Q6)
 SESSION_PER_MINUTE = 60  # parent API per session after authentication
+CHANGE_PASSWORD_PER_HOUR = 10  # per account, whatever the session: each change can cost a mail (T-113)
 SIGNUP_CONFIRM_PER_MINUTE = 10
 RESET_REQUEST_PER_MINUTE = 5  # spec T-085 §2.2
 RESET_CONFIRM_PER_MINUTE = 10  # the /auth/* figure of 04 §5.2 (spec T-085 §3.8)
@@ -305,6 +306,7 @@ def _wire_limiters(state: State, clock: Clock) -> None:
     state.login_limiter = TokenBucketLimiter(capacity=LOGIN_PER_MINUTE, period_sec=60, clock=clock)
     state.parent_ip_limiter = TokenBucketLimiter(capacity=PARENT_IP_PER_MINUTE, period_sec=60, clock=clock)
     state.session_limiter = TokenBucketLimiter(capacity=SESSION_PER_MINUTE, period_sec=60, clock=clock)
+    state.change_password_limiter = TokenBucketLimiter(capacity=CHANGE_PASSWORD_PER_HOUR, period_sec=3600, clock=clock)
 
 
 def _start_renewal(app: FastAPI, settings: Settings) -> asyncio.Task[None] | None:

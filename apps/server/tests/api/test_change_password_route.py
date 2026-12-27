@@ -6,6 +6,7 @@ Owner: SV-Server · Task: T-113
 from __future__ import annotations
 
 import uuid
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -26,6 +27,7 @@ if TYPE_CHECKING:
     import httpx
     from conftest import Family
     from fastapi import FastAPI
+    from ogk_server.infra.clock import FixedClock
 
     Call = Callable[..., Awaitable[httpx.Response]]
     Post = Callable[..., Awaitable[httpx.Response]]
@@ -165,3 +167,32 @@ async def test_f5_change_password_route_when_argon2_is_busy(
     response = await post(_body())
     _problem(response, 503, "server_busy")
     assert "retry-after" in response.headers
+
+
+async def test_f5_change_password_mail_is_limited_per_account(
+    app: FastAPI, call: Call, open_session: Any, pid: uuid.UUID, clock: FixedClock
+) -> None:
+    """Ten attempts an hour per account, whatever the session: the notice has no other quota."""
+    mailer = FakeMailSender()
+    app.state.notice_outbox = MailOutbox(mailer)
+    login, current = await open_session(pid), OLD_PW
+    for i in range(10):
+        new = f"{NEW_PW} {i}"
+        assert (await call("POST", ROUTE, json=_body(current, new), headers=login.headers())).status_code == 204
+        login, current = await open_session(pid), new
+    refused = await call("POST", ROUTE, json=_body(current, NEW_PW), headers=login.headers())
+    _problem(refused, 429, "rate_limited")
+    assert int(refused.headers["retry-after"]) == 360
+    await app.state.notice_outbox.drain()
+    assert len(mailer.sent) == 10
+    clock.advance(timedelta(minutes=6))
+    assert (await call("POST", ROUTE, json=_body(current, NEW_PW), headers=login.headers())).status_code == 204
+
+
+async def test_f5_change_password_drops_a_pending_totp_setup(call: Call, post: Post, login: Any) -> None:
+    """A setup started with the old password cannot be finished after the change."""
+    setup = await call("POST", "/api/v1/auth/totp/setup", json={"password": OLD_PW}, headers=login.headers())
+    assert setup.status_code == 200
+    assert (await post(_body())).status_code == 204
+    enable = await call("POST", "/api/v1/auth/totp/enable", json={"code": "123456"}, headers=login.headers())
+    _problem(enable, 409, "totp_setup_expired")

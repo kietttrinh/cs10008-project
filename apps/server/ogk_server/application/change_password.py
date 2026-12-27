@@ -7,7 +7,7 @@ and lock) → the other rules, only then, so a stolen session cannot test guesse
 The transaction checks again that the session still exists (a reset, or a change from another
 session, deletes it) and that the stored hash is the one just verified (a second change from the same
 session). It ends every other session, pending second steps included, and deletes the unused pairing
-codes. TOTP, recovery codes and device tokens stay.
+codes; a TOTP setup not confirmed yet is dropped. Enabled TOTP, recovery codes and device tokens stay.
 
 Owner: SV-Server · Task: T-113
 """
@@ -33,6 +33,7 @@ from ogk_server.application.ports import (
     parent_display_name,
 )
 from ogk_server.application.totp_settings import ConfirmPassword, WrongPassword, live_parent
+from ogk_server.application.totp_setups import TotpSetups
 
 AUDIT_ACTION = "account.password_changed"
 
@@ -49,12 +50,14 @@ class ChangePassword:
         passwords: PasswordHasher,
         notices: MailOutbox | None,
         texts: MailTexts,
+        setups: TotpSetups,
         clock: Clock,
     ) -> None:
         self._uow, self._reader = uow, reader
         self._confirm = confirm
         self._cipher, self._passwords = cipher, passwords
         self._notices, self._texts = notices, texts
+        self._setups = setups
         self._clock = clock
 
     async def __call__(self, context: SessionContext, current: str, new: str, ip: str | None) -> None:
@@ -65,6 +68,7 @@ class ChangePassword:
         check_new_password(new, email=email, display_name=parent_display_name(self._cipher, parent))
         pw_hash = await self._passwords.hash(new)  # before the write lock
         changed_at = await self._replace(context, pw_hash, ip)
+        self._setups.drop(context.session.id_hash)  # a TOTP setup proven with the old password only
         if self._notices is not None:
             self._notices.post(self._texts.password_changed(email, parent.locale, changed_at), None)
 
