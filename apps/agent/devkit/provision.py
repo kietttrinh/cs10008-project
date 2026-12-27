@@ -27,6 +27,7 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal, get_args
 
 from ogk_agent.platform.ports import SecretStore, check_secret_name
 from ogk_agent.store.pinned_keys import dump_public_key
@@ -34,6 +35,7 @@ from ogk_agent.store.pinned_keys import dump_public_key
 from devkit.dev_server import DevServerState
 
 _REFRESH_KEY = "refresh_token"
+LockMode = Literal["windows", "overlay"]  # the values `service/config.py` accepts
 
 
 class DevFileSecretStore:
@@ -86,6 +88,7 @@ def _format_config_toml(
     child_id: uuid.UUID,
     ca_file: Path,
     spki_pins: Sequence[str],
+    lock_mode: LockMode | None = None,
 ) -> str:
     """Render `config.toml` using JSON string escaping (valid TOML basic strings)."""
     pins_toml = ", ".join(json.dumps(pin) for pin in spki_pins)
@@ -96,6 +99,8 @@ def _format_config_toml(
         f"ca_file = {json.dumps(str(ca_file.absolute()))}",
         f"spki_pins = [{pins_toml}]",
     ]
+    if lock_mode is not None:
+        lines.append(f"lock_mode = {json.dumps(lock_mode)}")
     return "\n".join(lines) + "\n"
 
 
@@ -115,6 +120,7 @@ def provision_device(
     device_id: uuid.UUID | None = None,
     child_id: uuid.UUID | None = None,
     secret_store: SecretStore | None = None,
+    lock_mode: LockMode | None = None,
 ) -> ProvisionResult:
     """Create agent config, pinned keys, and refresh secret, and register the device."""
     state = DevServerState.load_from_file(state_file) if state_file.exists() else DevServerState()
@@ -125,7 +131,12 @@ def provision_device(
     data_dir.mkdir(parents=True, exist_ok=True)
     config_path, keys_path = data_dir / "config.toml", data_dir / "keys.json"
     toml_text = _format_config_toml(
-        server_url=server_url, device_id=resolved_device, child_id=resolved_child, ca_file=ca_file, spki_pins=spki_pins
+        server_url=server_url,
+        device_id=resolved_device,
+        child_id=resolved_child,
+        ca_file=ca_file,
+        spki_pins=spki_pins,
+        lock_mode=lock_mode,
     )
     config_path.write_text(toml_text, encoding="utf-8")
     _write_pinned_keys(keys_path, state)
@@ -152,6 +163,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--pin-file", required=True, type=Path, help="Path to pin.txt from make_dev_ca.py.")
     parser.add_argument("--device-id", type=uuid.UUID, default=None, help="Optional fixed device UUID.")
     parser.add_argument("--child-id", type=uuid.UUID, default=None, help="Optional fixed child UUID.")
+    parser.add_argument(
+        "--lock-mode",
+        choices=get_args(LockMode),
+        default=None,
+        help=(
+            "How this PC locks: `windows` (the default when omitted) locks the Windows session; `overlay` shows the "
+            "OGK lock screen and needs a tray that has it, otherwise the PC would not lock at all."
+        ),
+    )
     parser.add_argument(
         "--for-installer",
         action="store_true",
@@ -203,6 +223,7 @@ def main(argv: Sequence[str] | None = None, *, platform: str = sys.platform) -> 
         device_id=args.device_id,
         child_id=args.child_id,
         secret_store=store,
+        lock_mode=args.lock_mode,
     )
     if args.for_installer:
         _copy_ca_into_bundle(args.ca_file, args.data_dir)

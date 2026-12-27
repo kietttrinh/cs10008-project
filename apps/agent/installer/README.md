@@ -22,7 +22,7 @@ The build runs these steps and stops at the first one that fails:
 
 1. PyInstaller `onedir` of `ogk-service` → `dist\ogk-service\ogk-service.exe`. It adds the hidden import `win32timezone`, Babel and `tzdata` data (Windows has no time-zone or locale database), the package metadata, `data\doh_endpoints.csv` and `data\nt6_allowlist.json` under `_internal\data`, and the two locale catalogs under `_internal\ogk_core\locales`, where `service/resources.py` and `ogk_core.i18n` look for them.
 2. `PRIVACY.md` and `docs\en\PRIVACY.md` are copied beside the exe, so the consent text can point at files that exist.
-3. The tray (`apps/agent/tray`) is frozen as `dist\ogk-tray\ogk-tray.exe` with the `asInvoker` manifest. **If it does not build, the build says so and continues**; the installer then has no tray and the demo marks the tray rows open. `--skip-tray` forces that.
+3. The tray (`apps/agent/tray`) is frozen as `dist\ogk-tray\ogk-tray.exe` with the `asInvoker` manifest. **If it does not build, the build says so and continues**; the installer then has no tray and the demo marks the tray rows open. `--skip-tray` forces that. The lock screen's help sites are installed separately as `{app}\data\nt6_allowlist.json`, because the frozen tray looks there.
 4. The frozen `ogk-service.exe setup texts --out build\installer` writes `consent.txt` and `messages.iss` from the catalogs. This also proves that the frozen Babel and catalog data work.
 5. `ISCC.exe` compiles `ogk.iss` → `dist\OGK-Setup.exe`.
 
