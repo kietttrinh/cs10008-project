@@ -61,7 +61,105 @@
     return ds.errNetwork || "";
   }
 
+  function cpwErrorMessage(root, status, code, retryAfter) {
+    const ds = root.dataset;
+    if (code === "wrong_password") return ds.errWrongPassword || "";
+    if (code === "csrf_failed") return ds.errCsrfFailed || "";
+    if (code === "password_length") return ds.errPwLength || "";
+    if (code === "password_same") return ds.errPwSame || "";
+    if (code === "account_locked" || status === 423) {
+      const mins = Math.max(1, Math.ceil((retryAfter || 60) / 60));
+      return (ds.errAccountLocked || "").replace("{minutes}", String(mins));
+    }
+    if (code === "rate_limited" || status === 429) {
+      const secs = Math.max(1, retryAfter || 60);
+      return (ds.errRateLimited || "").replace("{seconds}", String(secs));
+    }
+    if (code === "server_busy" || status === 503) return ds.errServerBusy || "";
+    if (status === 403) return ds.errCsrfFailed || "";
+    return ds.errNetwork || "";
+  }
+
+  function initChangePassword() {
+    const root = document.querySelector("[data-change-pw-root]");
+    if (!root) return;
+    const form = root.querySelector("[data-cpw-form]");
+    const errBox = root.querySelector("[data-cpw-error]");
+    const noticeBox = root.querySelector("[data-cpw-notice]");
+    if (!form) return;
+
+    function showErr(msg) {
+      if (noticeBox) noticeBox.hidden = true;
+      if (!errBox) return;
+      errBox.textContent = msg;
+      errBox.hidden = false;
+    }
+
+    function showOk(msg) {
+      if (errBox) errBox.hidden = true;
+      if (!noticeBox) return;
+      noticeBox.textContent = msg;
+      noticeBox.hidden = false;
+    }
+
+    form.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      if (errBox) errBox.hidden = true;
+      if (noticeBox) noticeBox.hidden = true;
+      const curEl = form.elements.current_password;
+      const newEl = form.elements.new_password;
+      const repEl = form.elements.repeat_password;
+      const currentPassword = curEl ? curEl.value : "";
+      const newPassword = newEl ? newEl.value : "";
+      const repeatPassword = repEl ? repEl.value : "";
+      if (newPassword !== repeatPassword) {
+        showErr(root.dataset.errPwMismatch || "");
+        if (repEl) repEl.focus();
+        return;
+      }
+      const btn = form.querySelector('button[type="submit"]');
+      if (btn) btn.disabled = true;
+      try {
+        const resp = await fetch(root.dataset.urlChangePw || "/api/v1/auth/change-password", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken() },
+          body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+        });
+        if (resp.status === 401) {
+          window.location.reload();
+          return;
+        }
+        if (resp.ok) {
+          if (curEl) curEl.value = "";
+          if (newEl) newEl.value = "";
+          if (repEl) repEl.value = "";
+          showOk(root.dataset.doneText || "");
+          return;
+        }
+        let data = null;
+        try {
+          data = await resp.json();
+        } catch (_err) {
+          data = null;
+        }
+        const code = data && typeof data.code === "string" ? data.code : "";
+        const retryHeader = Number.parseInt(resp.headers.get("Retry-After") || "0", 10);
+        const retryAfter = Number.isFinite(retryHeader) && retryHeader > 0 ? retryHeader : 0;
+        showErr(cpwErrorMessage(root, resp.status, code, retryAfter));
+        if (code === "wrong_password" && curEl) {
+          curEl.value = "";
+          curEl.focus();
+        }
+      } catch (_err) {
+        showErr(root.dataset.errNetwork || "");
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+  }
+
   document.addEventListener("DOMContentLoaded", () => {
+    initChangePassword();
     const root = document.querySelector("[data-security-root]");
     if (!root) return;
 

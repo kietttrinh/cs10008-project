@@ -85,6 +85,8 @@
   "dash.nav.account": "Tài khoản",
   "dash.nav.settings": "Cài đặt",
   "dash.settings.change_pw_title": "Đổi mật khẩu",
+  "dash.settings.change_pw_hint": "Khi đổi mật khẩu, các thiết bị khác đang đăng nhập và mã ghép nối chưa dùng sẽ bị hủy. Phiên hiện tại vẫn giữ đăng nhập.",
+  "dash.settings.change_pw_done": "Đã đổi mật khẩu. Các phiên đăng nhập khác đã được đăng xuất.",
   "dash.settings.change_pw_coming_soon": "Tính năng đổi mật khẩu trực tiếp chưa khả dụng. Nếu cần đặt lại mật khẩu, bạn có thể dùng mục \"Quên mật khẩu?\" ở trang đăng nhập.",
   "dash.settings.current_pw_label": "Mật khẩu hiện tại",
   "dash.settings.new_pw_label": "Mật khẩu mới",
