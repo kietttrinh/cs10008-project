@@ -136,3 +136,45 @@ async def test_nt1_gate_closes_only_when_the_tray_session_leaves() -> None:
     assert gate.is_open is True
     await bus.publish(SessionChanged("logoff", 1))  # the tray's own session is gone
     assert gate.is_open is False
+
+
+async def test_background_tray_closing_does_not_close_the_gate() -> None:
+    """T-084: the gate holds a set of trays; only the console session's tray decides."""
+    from ogk_agent.platform.fake.session import FakeSessionInfo
+
+    bus = EventBus()
+    sessions = FakeSessionInfo(active=1)
+    gate = EnforcementGate(session_info=sessions)
+    gate.attach(bus)
+    await bus.publish(TrayConnected(1))
+    await bus.publish(TrayConnected(2))
+    await bus.publish(TrayLost(2))
+    assert gate.is_open
+
+
+async def test_tray_of_a_background_session_opens_the_gate_when_it_reaches_the_console() -> None:
+    from ogk_agent.platform.fake.session import FakeSessionInfo
+
+    bus = EventBus()
+    sessions = FakeSessionInfo(active=1)
+    gate = EnforcementGate(session_info=sessions)
+    gate.attach(bus)
+    await bus.publish(TrayConnected(2))
+    assert not gate.is_open
+    sessions.set_active(2)
+    assert gate.is_open
+
+
+async def test_gate_stays_closed_until_the_console_identity_is_confirmed() -> None:
+    """T-084: between a console switch and the profile answer nobody may be enforced on."""
+    from ogk_agent.platform.fake.session import FakeSessionInfo
+
+    bus = EventBus()
+    gate = EnforcementGate(session_info=FakeSessionInfo(active=1))
+    gate.attach(bus)
+    confirmed = False
+    gate.set_identity_check(lambda: confirmed)
+    await bus.publish(TrayConnected(1))
+    assert not gate.is_open
+    confirmed = True
+    assert gate.is_open

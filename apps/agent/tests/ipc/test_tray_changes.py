@@ -419,3 +419,76 @@ async def test_nt5_production_agent_with_active_policy_but_no_log_sends_no_reply
     with capture_logs() as logs:
         assert await ask_production_agent(production_server, monkeypatch, policy_version=7) is None
     assert {"event": "pipe_changes_unavailable", "log_level": "warning"} in logs
+
+
+# ------------------------------------------------------------------ several children (T-084)
+
+
+def picking_source(at_pc: list[str | None], stores: dict[str, ScriptedStore]) -> ConsoleChangesSource:
+    """A source whose child at the PC is `at_pc[0]`, so a test can change it during a read."""
+
+    def pick(_session: int) -> tuple[str, RuleChangeStore] | None:
+        child = at_pc[0]
+        return None if child is None else (child, stores[child])
+
+    presence = TrayPresence(EventBus(), FakeSessionInfo(active=CHILD))
+    return ConsoleChangesSource(pick, presence, lambda: True)
+
+
+async def test_t084_each_child_reads_only_their_own_log(tmp_path: Path) -> None:
+    an, minh = (ScriptedStore(tmp_path, RuleChangesRead((_VIEW,), rejected)) for rejected in (0, 1))
+    at_pc: list[str | None] = ["an"]
+    source = picking_source(at_pc, {"an": an, "minh": minh})
+    assert await source.read(CHILD) == ChangesAnswer((_VIEW,), 0)
+    at_pc[0] = "minh"
+    assert await source.read(CHILD) == ChangesAnswer((_VIEW,), 1)
+    at_pc[0] = None  # the parent, or an account that is still being looked up
+    assert await source.read(CHILD) is None
+    assert (len(an.limits), len(minh.limits)) == (1, 1)
+
+
+async def test_t084_rows_are_dropped_when_another_child_arrives_during_the_read(tmp_path: Path) -> None:
+    an = ScriptedStore(tmp_path, RuleChangesRead((_VIEW,), 0))
+    at_pc: list[str | None] = ["an"]
+    source = picking_source(at_pc, {"an": an})
+    with blocked(an):
+        reading = asyncio.create_task(source.read(CHILD))
+        await worker_entered(an)
+        at_pc[0] = None
+    assert await reading is None
+
+
+class FlippingSessions(FakeSessionInfo):
+    """Fast user switches between two questions: each question about the console takes the next answer."""
+
+    def __init__(self, *answers: int) -> None:
+        super().__init__(active=answers[-1])
+        self._answers = list(answers)
+
+    def active_console_session(self) -> int | None:
+        return self._answers.pop(0) if self._answers else super().active_console_session()
+
+
+async def test_t084_a_session_never_gets_the_log_of_the_child_of_another_session(tmp_path: Path) -> None:
+    """Minh's tray (OTHER) asks while the console flips back to An, who is the confirmed child."""
+    an = ScriptedStore(tmp_path, RuleChangesRead((_VIEW,), 0))
+    asked: list[int] = []
+
+    def pick(session: int) -> tuple[str, RuleChangeStore] | None:
+        asked.append(session)
+        return ("an", an) if session == CHILD else None
+
+    presence = TrayPresence(EventBus(), FlippingSessions(OTHER, CHILD))
+    assert await ConsoleChangesSource(pick, presence, lambda: True).read(OTHER) is None
+    assert asked == [OTHER] and an.limits == []
+
+
+async def test_t084_rows_are_dropped_when_the_session_leaves_the_console_during_the_read(tmp_path: Path) -> None:
+    an = ScriptedStore(tmp_path, RuleChangesRead((_VIEW,), 0))
+    sessions = FakeSessionInfo(active=CHILD)
+    source = ConsoleChangesSource(lambda _session: ("an", an), TrayPresence(EventBus(), sessions), lambda: True)
+    with blocked(an):
+        reading = asyncio.create_task(source.read(CHILD))
+        await worker_entered(an)
+        sessions.set_active(OTHER)
+    assert await reading is None

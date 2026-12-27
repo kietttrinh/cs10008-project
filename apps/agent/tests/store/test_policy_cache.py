@@ -191,6 +191,24 @@ def test_missing_or_corrupt_floor_loads_as_zero(tmp_path: Path, raw: bytes | Non
     assert PolicyCache(tmp_path / "policy.json").load_floor() == 0
 
 
+def test_policy_floor_is_per_child(tmp_path: Path) -> None:
+    """Two children in one folder must each keep their own rollback floor."""
+    policies = tmp_path / "policies"
+    an_id = "11111111-1111-4111-8111-111111111111"
+    minh_id = "22222222-2222-4222-8222-222222222222"
+    an_cache = PolicyCache(policies / f"{an_id}.json")
+    minh_cache = PolicyCache(policies / f"{minh_id}.json")
+
+    an_cache.save_floor(10)
+    minh_cache.save_floor(2)
+
+    assert an_cache.load_floor() == 10
+    assert minh_cache.load_floor() == 2
+    assert json.loads((policies / f"{an_id}.floor").read_bytes()) == {"version": 10}
+    assert json.loads((policies / f"{minh_id}.floor").read_bytes()) == {"version": 2}
+    assert not (policies / "policy.floor").exists()
+
+
 def test_replace_retries_a_transient_permission_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Windows answers "access denied" while another writer is replacing the same file: retry, then succeed."""
     cache = PolicyCache(tmp_path / "policy.json")
@@ -222,3 +240,33 @@ def test_replace_gives_up_and_cleans_up_on_a_permanent_permission_error(
     with pytest.raises(PermissionError):
         cache.save(_envelope(5))
     assert list(tmp_path.iterdir()) == []
+
+
+def test_a_floor_that_cannot_be_read_is_never_lowered(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cache = PolicyCache(tmp_path / "policy.json")
+    assert cache.load_floor() == 0 and not cache.floor_unreadable  # missing stays 0
+    cache.save_floor(9)
+    real, busy = Path.open, [True]
+
+    def held(self: Path, *args: object, **kwargs: object) -> object:
+        if busy[0] and self == cache.floor_path:
+            raise PermissionError("held by a scanner")
+        return real(self, *args, **kwargs)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(Path, "open", held)
+    assert cache.floor_unreadable and cache.load_floor() > 1_000_000
+    with pytest.raises(OSError, match="policy_floor_unreadable"):
+        cache.save_floor(2)
+    busy[0] = False
+    assert cache.load_floor() == 9
+
+
+def test_the_marker_of_an_unreadable_floor_is_never_stored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cache = PolicyCache(tmp_path / "policy.json")
+    cache.save_floor(9)
+    with monkeypatch.context() as held:
+        held.setattr(PolicyCache, "read_floor", lambda _self: None)
+        marker = cache.load_floor()
+    with pytest.raises(OSError, match="policy_floor_unreadable"):
+        cache.save_floor(marker)  # asked while the file was held, saved after it was released
+    assert cache.load_floor() == 9

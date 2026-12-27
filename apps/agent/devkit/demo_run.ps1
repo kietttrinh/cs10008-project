@@ -68,7 +68,8 @@ $root = Join-Path $env:LOCALAPPDATA 'OGK-demo'
 $data = Join-Path $root 'OGK'
 $copy = Join-Path $env:TEMP 'game.exe'
 if ($Resume) {
-    if (-not (Test-Path (Join-Path $data 'policy.json'))) { throw 'Nothing to resume: run the script once without -Resume first.' }
+    # config.toml, not policy.json: the agent moves the policy to policies\<child>.json on its first run.
+    if (-not (Test-Path (Join-Path $data 'config.toml'))) { throw 'Nothing to resume: run the script once without -Resume first.' }
 }
 else {
     if (Test-Path $root) { Remove-Item -Recurse -Force $root }
