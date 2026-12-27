@@ -1,0 +1,432 @@
+<!DOCTYPE html>
+<!-- OGK standalone error page (pure HTML/CSS/JS, zero external assets). Owner: SV-UI · Task: T-073 -->
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>404 · OGK</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --font-sans: "Be Vietnam Pro", "Segoe UI", system-ui, -apple-system, sans-serif;
+      --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --bg: #f4f7f9;
+      --surface: #ffffff;
+      --surface-muted: #eef5fa;
+      --tonal: #dcebf5;
+      --tonal-hover: #cbe2f2;
+      --border-soft: #d8e6f0;
+      --text: #0f2d42;
+      --text-muted: #4a687d;
+      --primary: #1d6fa5;
+      --primary-hover: #165580;
+      --primary-text: #165580;
+      --error-bg: #fee2e2;
+      --error-text: #b91c1c;
+      --warn-bg: #fef3c7;
+      --warn-text: #92400e;
+      --radius: 8px;
+      --radius-sm: 6px;
+    }
+
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #0b1620;
+      --surface: #10202e;
+      --surface-muted: #162a3b;
+      --tonal: #1c354a;
+      --tonal-hover: #24445e;
+      --border-soft: #203a4f;
+      --text: #e6f0f7;
+      --text-muted: #9ab4c8;
+      --primary: #1d6fa5;
+      --primary-hover: #247cb8;
+      --primary-text: #7ac7f2;
+      --error-bg: #3b1717;
+      --error-text: #fca5a5;
+      --warn-bg: #38260b;
+      --warn-text: #e2b06a;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: var(--font-sans);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 16px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border-soft);
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 700;
+      font-size: 1.05rem;
+      color: var(--text);
+      text-decoration: none;
+    }
+
+    .brand svg { color: var(--primary); flex-shrink: 0; }
+
+    .tools {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 34px;
+      padding: 5px 10px;
+      border: none;
+      border-radius: var(--radius-sm);
+      background: var(--surface-muted);
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+      font-size: 0.82rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .pill:hover { background: var(--tonal); color: var(--text); }
+    .pill[aria-pressed="true"] { background: var(--primary); color: #ffffff; }
+    .pill:focus-visible, .btn:focus-visible {
+      outline: 2px solid var(--primary);
+      outline-offset: 2px;
+    }
+
+    .main {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px 14px;
+    }
+
+    .card {
+      width: 100%;
+      max-width: 460px;
+      background: var(--surface);
+      border: 1px solid var(--border-soft);
+      border-radius: var(--radius);
+      padding: 24px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .code-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .code-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 4px 12px;
+      border-radius: var(--radius-sm);
+      font-family: var(--font-mono);
+      font-size: 1.25rem;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      background: var(--error-bg);
+      color: var(--error-text);
+    }
+
+    .code-badge[data-tone="warn"] {
+      background: var(--warn-bg);
+      color: var(--warn-text);
+    }
+
+    .code-tag {
+      font-family: var(--font-mono);
+      font-size: 0.82rem;
+      font-weight: 600;
+      color: var(--text-muted);
+      text-transform: uppercase;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 1.3rem;
+      font-weight: 700;
+      line-height: 1.3;
+    }
+
+    .desc {
+      margin: 0;
+      color: var(--text-muted);
+      font-size: 0.94rem;
+    }
+
+    .detail-box {
+      padding: 10px 12px;
+      border-radius: var(--radius-sm);
+      background: var(--surface-muted);
+      font-family: var(--font-mono);
+      font-size: 0.84rem;
+      color: var(--text);
+      word-break: break-word;
+    }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 4px;
+    }
+
+    .btn {
+      flex: 1 1 140px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 44px;
+      padding: 9px 14px;
+      border: none;
+      border-radius: var(--radius-sm);
+      font-family: inherit;
+      font-size: 0.92rem;
+      font-weight: 600;
+      text-decoration: none;
+      cursor: pointer;
+    }
+
+    .btn-primary { background: var(--primary); color: #ffffff; }
+    .btn-primary:hover { background: var(--primary-hover); }
+    .btn-secondary { background: var(--tonal); color: var(--text); }
+    .btn-secondary:hover { background: var(--tonal-hover); }
+
+    .meta {
+      margin: 0;
+      padding-top: 10px;
+      border-top: 1px solid var(--border-soft);
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      color: var(--text-muted);
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/">
+      <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"></path>
+      </svg>
+      <span>OGK</span>
+    </a>
+    <div class="tools">
+      <button class="pill" type="button" id="theme-toggle" aria-label="Theme">
+        <svg id="icon-light" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" hidden>
+          <circle cx="12" cy="12" r="4"></circle>
+          <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+        </svg>
+        <svg id="icon-dark" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" hidden>
+          <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
+        </svg>
+      </button>
+      <button class="pill" type="button" data-lang="vi" aria-pressed="true">VI</button>
+      <button class="pill" type="button" data-lang="en" aria-pressed="false">EN</button>
+    </div>
+  </header>
+
+  <main class="main">
+    <section class="card" role="alert" aria-live="polite">
+      <div class="code-row">
+        <span class="code-badge" id="err-code">404</span>
+        <span class="code-tag" id="err-tag">NOT FOUND</span>
+      </div>
+      <h1 id="err-title">Không tìm thấy trang</h1>
+      <p class="desc" id="err-desc">Đường dẫn bạn mở không tồn tại hoặc đã bị thay đổi.</p>
+      <div class="detail-box" id="err-detail" hidden></div>
+      <div class="actions">
+        <a class="btn btn-primary" id="btn-home" href="/">Về trang chủ</a>
+        <button class="btn btn-secondary" id="btn-back" type="button">Quay lại</button>
+      </div>
+      <p class="meta" id="err-meta"></p>
+    </section>
+  </main>
+
+  <script>
+    (() => {
+      const ERRORS = {
+        400: {
+          tag: "BAD REQUEST",
+          tone: "warn",
+          vi: ["Yêu cầu không hợp lệ", "Dữ liệu gửi lên không đúng định dạng. Vui lòng kiểm tra lại và thử lại."],
+          en: ["Bad request", "The request could not be understood. Please check your input and try again."],
+        },
+        401: {
+          tag: "UNAUTHORIZED",
+          tone: "warn",
+          vi: ["Cần đăng nhập", "Phiên làm việc đã hết hạn hoặc bạn chưa đăng nhập."],
+          en: ["Sign in required", "Your session has expired or you are not signed in."],
+        },
+        403: {
+          tag: "FORBIDDEN",
+          tone: "error",
+          vi: ["Không có quyền truy cập", "Bạn không được phép mở trang này hoặc mã bảo mật đã hết hạn."],
+          en: ["Access denied", "You do not have permission to view this page, or the security token expired."],
+        },
+        404: {
+          tag: "NOT FOUND",
+          tone: "warn",
+          vi: ["Không tìm thấy trang", "Đường dẫn bạn mở không tồn tại hoặc đã bị xóa."],
+          en: ["Page not found", "The page you requested does not exist or has been removed."],
+        },
+        429: {
+          tag: "TOO MANY REQUESTS",
+          tone: "warn",
+          vi: ["Thao tác quá nhanh", "Bạn đã gửi quá nhiều yêu cầu trong thời gian ngắn. Hãy đợi một lát rồi thử lại."],
+          en: ["Too many requests", "You have sent too many requests in a short time. Please wait a moment and try again."],
+        },
+        500: {
+          tag: "INTERNAL SERVER ERROR",
+          tone: "error",
+          vi: ["Lỗi máy chủ", "Hệ thống gặp sự cố bất ngờ. Vui lòng thử lại sau ít phút."],
+          en: ["Server error", "Something went wrong on the server. Please try again in a few moments."],
+        },
+        502: {
+          tag: "BAD GATEWAY",
+          tone: "error",
+          vi: ["Không kết nối được dịch vụ", "Máy chủ tạm thời không phản hồi. Vui lòng thử tải lại trang."],
+          en: ["Service unreachable", "The server is temporarily unreachable. Please reload the page shortly."],
+        },
+        503: {
+          tag: "SERVICE UNAVAILABLE",
+          tone: "error",
+          vi: ["Dịch vụ tạm ngưng", "Hệ thống đang bảo trì hoặc quá tải. Vui lòng quay lại sau ít phút."],
+          en: ["Service unavailable", "The service is temporarily unavailable or under maintenance. Please try again soon."],
+        },
+      };
+
+      const UI = {
+        vi: {
+          home: "Về trang chủ",
+          back: "Quay lại",
+          genericTitle: "Đã xảy ra lỗi",
+          genericDesc: "Không thể hoàn tất yêu cầu vào lúc này. Vui lòng thử lại sau.",
+          pathLabel: "Đường dẫn",
+          refLabel: "Mã tham chiếu",
+        },
+        en: {
+          home: "Go home",
+          back: "Go back",
+          genericTitle: "Something went wrong",
+          genericDesc: "The request could not be completed right now. Please try again later.",
+          pathLabel: "Path",
+          refLabel: "Ref",
+        },
+      };
+
+      const root = document.documentElement;
+      const params = new URLSearchParams(window.location.search);
+
+      function parseCode() {
+        const raw = (params.get("code") || window.location.hash.replace(/^#/, "") || "404").trim();
+        return /^[1-5][0-9]{2}$/.test(raw) ? raw : "404";
+      }
+
+      function readTheme() {
+        try {
+          const saved = localStorage.getItem("ogk_theme");
+          if (saved === "light" || saved === "dark") return saved;
+        } catch {}
+        return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      }
+
+      function applyTheme(mode) {
+        root.dataset.theme = mode;
+        const lightIcon = document.getElementById("icon-light");
+        const darkIcon = document.getElementById("icon-dark");
+        if (mode === "dark") {
+          darkIcon.removeAttribute("hidden");
+          lightIcon.setAttribute("hidden", "");
+        } else {
+          lightIcon.removeAttribute("hidden");
+          darkIcon.setAttribute("hidden", "");
+        }
+      }
+
+      let currentTheme = readTheme();
+      applyTheme(currentTheme);
+
+      let currentLang = params.get("lang") === "en" ? "en" : (params.get("lang") === "vi" ? "vi" : (navigator.language || "vi").toLowerCase().startsWith("en") ? "en" : "vi");
+      const code = parseCode();
+      const detail = (params.get("detail") || "").trim().slice(0, 200);
+      const ref = (params.get("ref") || "").trim().slice(0, 64);
+
+      function render() {
+        root.lang = currentLang;
+        const dict = UI[currentLang];
+        const info = ERRORS[code];
+        const title = info ? info[currentLang][0] : dict.genericTitle;
+        const desc = info ? info[currentLang][1] : dict.genericDesc;
+
+        document.title = `${code} · OGK`;
+        const badge = document.getElementById("err-code");
+        badge.textContent = code;
+        badge.dataset.tone = info ? info.tone : "error";
+        document.getElementById("err-tag").textContent = info ? info.tag : "ERROR";
+        document.getElementById("err-title").textContent = title;
+        document.getElementById("err-desc").textContent = desc;
+
+        const detailBox = document.getElementById("err-detail");
+        detailBox.textContent = detail;
+        detailBox.hidden = !detail;
+
+        document.getElementById("btn-home").textContent = dict.home;
+        document.getElementById("btn-back").textContent = dict.back;
+
+        const metaParts = [`${dict.pathLabel}: ${window.location.pathname}`];
+        if (ref) metaParts.push(`${dict.refLabel}: ${ref}`);
+        document.getElementById("err-meta").textContent = metaParts.join(" · ");
+
+        document.querySelectorAll("[data-lang]").forEach((btn) => {
+          btn.setAttribute("aria-pressed", btn.dataset.lang === currentLang ? "true" : "false");
+        });
+      }
+
+      document.getElementById("theme-toggle").addEventListener("click", () => {
+        currentTheme = currentTheme === "dark" ? "light" : "dark";
+        try { localStorage.setItem("ogk_theme", currentTheme); } catch {}
+        applyTheme(currentTheme);
+      });
+
+      document.querySelectorAll("[data-lang]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          currentLang = btn.dataset.lang === "en" ? "en" : "vi";
+          render();
+        });
+      });
+
+      document.getElementById("btn-back").addEventListener("click", () => {
+        if (window.history.length > 1) window.history.back();
+        else window.location.assign("/");
+      });
+
+      render();
+    })();
+  </script>
+</body>
+</html>
