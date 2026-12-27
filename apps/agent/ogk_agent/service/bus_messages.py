@@ -16,7 +16,7 @@ Owner: SV-Client · Task: T-010
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -49,6 +49,8 @@ class PolicyRejected:
 
     code: Literal["bad_signature", "unknown_kid", "rollback", "wrong_child", "malformed", "expired_cache"]
     version: int | None  # the version that was refused, when it could be read
+    # The bound child it was for; None when unknown. Not compared: it only scopes consumers.
+    child_id: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +83,28 @@ class PowerEvent:
     """PBT_APMSUSPEND / PBT_APMRESUMEAUTOMATIC."""
 
     kind: Literal["suspend", "resume"]
+
+
+@dataclass(frozen=True, slots=True)
+class ActiveProfileChanged:
+    """Which child is at the console, published only when the answer changes (F4.1).
+
+    Three outcomes; a consumer must not merge the last two:
+
+    - `child_id` set, `resolved=True`: that child is at the PC; apply their rules and counters.
+    - `child_id=None`, `resolved=True`: a confirmed unmapped account (the parent). Do not count,
+      block, filter or ask for a tray.
+    - `child_id=None`, `resolved=False`: unknown (no console session, failed lookup, damaged
+      profile map). Pass through as well, but show a suspended state: a retry is running, and
+      this is not proof that the parent is there.
+
+    Locking the screen publishes nothing: the binding stays.
+
+    Owner: SV-Client · Task: T-084
+    """
+
+    child_id: str | None
+    resolved: bool
 
 
 # ---------------------------------------------------------------- tray (NT1 gate)
@@ -124,6 +148,7 @@ class ChildRequested:
     minutes: int
     reason: RequestReason | None = None
     session_id: int | None = None
+    child_id: str | None = field(default=None, compare=False)  # the child at the console (T-084)
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,6 +202,7 @@ class ForegroundChanged:
 @dataclass(frozen=True, slots=True)
 class QuotaWarning:
     minutes_left: int
+    child_id: str | None = field(default=None, compare=False)  # whose time it is (T-084)
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,6 +217,7 @@ class LockRequested:
 
     reason_code: Literal["quota_exhausted", "schedule_closed", "parent_lock", "degraded_night"]
     set_by: str
+    child_id: str | None = field(default=None, compare=False)  # whose lock it is (T-084)
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,6 +232,7 @@ class UnlockGranted:
 
     cmd_id: str
     source: Literal["command", "new_day"] = "command"
+    child_id: str | None = field(default=None, compare=False)  # whose lock was lifted (T-084)
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,6 +263,7 @@ class BudgetExhausted:
     """A category budget reached zero, so apps and domains of that category are blocked."""
 
     category: str
+    child_id: str | None = field(default=None, compare=False)  # whose budget (T-084)
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,6 +271,7 @@ class BudgetsChanged:
     """The set of exhausted categories changed (DnsGuard rebuilds its rule trie from it)."""
 
     exhausted: frozenset[str]
+    child_id: str | None = field(default=None, compare=False)  # whose budgets (T-084)
 
 
 # ---------------------------------------------------------------- blocks and logging
@@ -253,6 +283,9 @@ class AppBlocked:
     category: str
     reason_code: str
     set_by: str
+    # Whose rules blocked it, so a queued event is not recorded under the next child (T-084).
+    child_id: str | None = field(default=None, compare=False)
+    policy_id: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -261,6 +294,8 @@ class DomainBlocked:
     category: str
     reason_code: str
     set_by: str
+    child_id: str | None = field(default=None, compare=False)  # as in AppBlocked
+    policy_id: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,6 +308,7 @@ class CommandReceived:
     cmd_id: str
     kind: Literal["lock", "unlock", "add_minutes", "refresh_policy", "purge"]
     params: dict[str, Any]
+    child_id: str | None = field(default=None, compare=False)  # from the signed body (T-084)
 
 
 @dataclass(frozen=True, slots=True)

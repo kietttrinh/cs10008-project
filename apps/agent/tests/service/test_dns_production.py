@@ -33,10 +33,11 @@ def guard_of(agent: agent_module.Agent) -> DnsGuard:
 @pytest.mark.parametrize("platform", ["darwin", "linux", "win32"])
 def test_production_dns_module_order(platform: str, configure_builder: None) -> None:
     agent = agent_module.build_production_agent(platform=platform, dns_configurator=FakeDnsConfigurator())
-    expected = ["screen_time", "rule_changes", "policy_engine"]
+    expected = ["child_requests", "screen_time", "rule_changes", "policy_engine"]
     if platform == "win32":
         expected = [
             "connected_resources",
+            "child_requests",
             "screen_time",
             "app_guard",
             "rule_changes",

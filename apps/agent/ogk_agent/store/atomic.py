@@ -12,9 +12,14 @@ Owner: SV-Client · Task: T-010
 
 from __future__ import annotations
 
+import contextlib
 import os
+import re
 import time
 from pathlib import Path
+from uuid import uuid4
+
+_TEMP_HEX_RE = re.compile(r"[0-9a-f]{32}")
 
 
 def replace_with_retry(source: Path, destination: Path, *, attempts: int = 8, pause_s: float = 0.02) -> None:
@@ -53,3 +58,39 @@ def read_bytes_with_retry(path: Path, *, limit: int, attempts: int = 8, pause_s:
                 raise
             time.sleep(pause_s * (attempt + 1))
     raise AssertionError("unreachable")  # pragma: no cover - the loop returns or raises
+
+
+def _remove_stale_temps(path: Path) -> None:
+    """Remove abandoned `<name>.<hex>.tmp` siblings left behind by an earlier crash."""
+    prefix = f"{path.name}."
+    for item in path.parent.iterdir():
+        name = item.name
+        if not (name.startswith(prefix) and name.endswith(".tmp")):
+            continue
+        token = name.removeprefix(prefix).removesuffix(".tmp")
+        if _TEMP_HEX_RE.fullmatch(token):
+            with contextlib.suppress(OSError):
+                item.unlink(missing_ok=True)
+
+
+def write_bytes_atomic(path: Path, raw: bytes) -> None:
+    """Write `raw` to `path` via a sibling temp file, fsync, and retryable replace.
+
+    Removes any abandoned `<name>.<hex>.tmp` siblings of `path` before writing so a file
+    left behind after a power cut cannot keep stale data (such as an unbound SID) on disk.
+
+    Owner: SV-Client · Task: T-084
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _remove_stale_temps(path)
+    tmp = path.with_name(f"{path.name}.{uuid4().hex}.tmp")
+    try:
+        with tmp.open("wb") as handle:
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+        replace_with_retry(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise

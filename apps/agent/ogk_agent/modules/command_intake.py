@@ -22,7 +22,7 @@ import structlog
 from ogk_core.protocol.messages import SignedEnvelope
 
 from ogk_agent.modules.command_body import CommandBody
-from ogk_agent.modules.command_registry import CommandRegistry
+from ogk_agent.modules.command_registry import CommandNotApplied, CommandRegistry
 from ogk_agent.modules.command_verifier import CommandRejected, CommandVerifier
 from ogk_agent.store.seen_commands import SeenCommands, SeenCommandsError
 
@@ -36,6 +36,8 @@ _ACK_TIMEOUT_S = 10.0
 AckResult = Literal["done", "rejected"]
 Acknowledge = Callable[[str, AckResult, str], Awaitable[None]]
 Refusal = Callable[[str], str | None]
+CommandRefusal = Callable[[CommandBody], str | None]
+NotApplied = Callable[[str], Awaitable[None]]
 
 
 def _never_refuse(_kind: str) -> str | None:
@@ -62,13 +64,19 @@ class CommandIntake:
         registry: CommandRegistry,
         acknowledge: Acknowledge,
         refusal: Refusal = _never_refuse,
+        refusal_for_command: CommandRefusal | None = None,
         ack_timeout_s: float = _ACK_TIMEOUT_S,
+        on_not_applied: NotApplied | None = None,
+        belongs_to: Callable[[str, str | None], bool] | None = None,
     ) -> None:
         self._verifier = verifier
         self._seen = seen
         self._registry = registry
         self._acknowledge = acknowledge
         self._refusal = refusal
+        self._refusal_for_command = refusal_for_command
+        self._on_not_applied = on_not_applied
+        self._belongs_to = belongs_to  # a grant may only close a request of its own child
         self._ack_timeout_s = ack_timeout_s
         # Answers the server has not received yet. Memory only: a restart forgets them.
         self._unsent: dict[str, tuple[AckResult, str]] = {}
@@ -86,7 +94,10 @@ class CommandIntake:
             return
         verdict = self._verifier.check(envelope)
         if isinstance(verdict, CommandRejected):
-            self._refuse(verdict)
+            if verdict.expired_grant is not None and self._on_not_applied is not None:
+                await self._accept(verdict.expired_grant, expired=True)
+            else:
+                self._refuse(verdict)
         else:
             # No `await` between the check above and the record in `_accept`: otherwise a
             # second delivery of the same command could pass the check in the gap.
@@ -124,41 +135,60 @@ class CommandIntake:
         elif verdict.report:
             self._schedule_ack(verdict.cmd_id, "rejected", verdict.code)
 
-    async def _accept(self, command: CommandBody) -> None:
+    async def _accept(self, command: CommandBody, *, expired: bool = False) -> None:
         try:
             self._seen.record(command.cmd_id, command.not_after)
         except SeenCommandsError as exc:
             # Not run and not acknowledged, so the server offers it again later.
             log.error("command_not_recorded", code=exc.code)
             return
-        if self._verifier.is_expired(command):
-            # Writing the id to disk may take long enough that the deadline passed.
-            log.warning("command_rejected", code="expired")
-            self._schedule_ack(command.cmd_id, "rejected", "expired")
-            return
-        reason = self._refusal_reason(command.kind)
-        if reason is not None:
-            # The id still counts as used; report why the command could not take effect.
-            log.warning("command_rejected", code=reason)
-            self._schedule_ack(command.cmd_id, "rejected", reason)
-            return
-        task = asyncio.create_task(self._execute(command))
+        task = asyncio.create_task(self._run_command(command, expired=expired))
         self._running.add(task)
         task.add_done_callback(self._running.discard)
         # The id is used up now. Cancelling the delivery must not stop the command half way.
         await asyncio.shield(task)
 
-    def _refusal_reason(self, kind: str) -> str | None:
+    async def _run_command(self, command: CommandBody, *, expired: bool) -> None:
+        """Check again at execution time and report a refusal after recording its outcome.
+
+        Owner: SV-Client · Task: T-100
+        """
+        reason = "expired" if expired or self._verifier.is_expired(command) else self._refusal_reason(command)
+        if reason is None:
+            await self._execute(command)
+            return
+        if (
+            self._on_not_applied is not None
+            and reason in ("expired", "gate_closed", "no_policy")
+            and command.kind == "add_minutes"
+            and command.args.request_id is not None
+            and (self._belongs_to is None or self._belongs_to(command.args.request_id, command.child_id))
+        ):
+            try:
+                await self._on_not_applied(command.args.request_id)
+            except Exception as exc:
+                log.error("command_failed", error_type=type(exc).__name__)
+                reason = "execution_failed"
+        log.warning("command_rejected", code=reason)
+        self._schedule_ack(command.cmd_id, "rejected", reason)
+
+    def _refusal_reason(self, command: CommandBody) -> str | None:
         """Ask the hook. If it fails, refuse: the id is already used and the server needs an answer."""
         try:
-            return self._refusal(kind)
+            if self._refusal_for_command is not None:
+                return self._refusal_for_command(command)
+            return self._refusal(command.kind)
         except Exception:  # must not reach the caller: it would end the sync loop
             log.error("command_failed", code="execution_failed")
             return "execution_failed"
 
     async def _execute(self, command: CommandBody) -> None:
         try:
-            await self._registry.execute(command.cmd_id, command.kind, command.args)
+            await self._registry.execute(command.cmd_id, command.kind, command.args, child_id=command.child_id)
+        except CommandNotApplied as refusal:
+            log.warning("command_rejected", code=refusal.code)
+            self._schedule_ack(command.cmd_id, "rejected", refusal.code)
+            return
         except Exception as exc:
             log.error("command_failed", error_type=type(exc).__name__)
             self._schedule_ack(command.cmd_id, "rejected", "execution_failed")

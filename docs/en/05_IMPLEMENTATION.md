@@ -1,4 +1,4 @@
-<!-- source: docs/05_IMPLEMENTATION.md sha256: 79a94a283f2e340091b4fcf734234c6ec41197dc323952bbcc5c7c8de8d39822 — update this file whenever the source changes -->
+<!-- source: docs/05_IMPLEMENTATION.md sha256: 1125b7511ab4d709c26f8598773295a7c2528ad8cf500b17b5357825c1c6b16f — update this file whenever the source changes -->
 # 05 — Detailed implementation guide
 
 > From a blank machine to the demo. Each step has concrete commands, skeleton code and a "Definition of Done". The core has been moved into `packages/` and `apps/` and **its tests already pass** (the originals are still kept in [`reference/`](../../reference/)) (pytest, Linux) for the core: domain (schedule, time counting, clock-tamper protection), DnsGuard (UDP+TCP, pipeline, SafeSearch, cache) and server (idempotent ingest, anti-IDOR, command signing, WebSocket). The parts that call Windows APIs (service, WMI, DPAPI, firewall, tray) are skeletons that **must be tried out on Windows** during implementation.
@@ -625,7 +625,7 @@ To create the pipe with an ACL using pywin32, call `win32pipe.CreateNamedPipe(r"
 - Send `Hello` as the first frame within 5 seconds of the service accepting the connection (`BridgeTimings.hello_sec`). Use the tray process's actual Windows session ID. The service checks that it matches both the process session reported by Windows and the active console session.
 - While the session is unlocked, send at least one message at intervals shorter than `BridgeTimings.silent_sec` (15 seconds). The service requires no frames while the tray's session is locked. From the moment the session unlocks, the tray has a full 15 seconds to send its next message.
 - In overlay mode, show the full-screen lock when `ShowLockScreen` (`lock_screen`) arrives. Send `LockScreenShown` (`lock_shown`) only once the lock screen is visible, with the same `generation` as the request. The service assigns an increasing `generation` to each new lock announcement. It confirms the current lock only when both the number and the tray's session match. On `ClearLockScreen` (`lock_clear`), dismiss an overlay whose `generation` is at or below the value in the message. The service uses `0` when it has never issued a lock request.
-- The service accepts `QueryView` and currently sends no reply to it.
+- The service accepts `QueryView`. It answers `today` with `TodayReport` (T-090) and `changes` with `PolicyChanges` built from the local rule-change log (T-098), to the asking connection only, at most once per view per interval. `rules` still gets no reply. An unreadable log gets no reply at all, never an empty list.
 
 ### 4.11 Launching and supervising the tray (NT1)
 

@@ -204,7 +204,7 @@ async def profiles_page(
     urls = (
         urls_for(page.children[0].id, "today", [c.id for c in page.children])
         if page.children
-        else NavUrls(today="", week="", schedule="", rules="", profiles=PROFILES)
+        else NavUrls(today="", week="", schedule="", rules="", profiles=PROFILES, security="/security")
     )
     layout = LayoutVM(page.children, "", "en" if page.locale == "en" else "vi")
     return page.render(

@@ -82,15 +82,16 @@ def test_f1_1_login_page_renders_vi_en_totp_and_errors() -> None:
     assert "<h1>Đăng nhập</h1>" in vi.text
     assert 'href="/forgot-password"' not in vi.text and 'href="/register"' not in vi.text
     assert 'name="email"' in vi.text and 'name="password"' in vi.text
-    assert 'name="totp_code"' not in vi.text
+    assert 'name="code"' not in vi.text
     csrf = _extract_csrf(vi.text)
 
     en = client.get("/web/demo/login?lang=en&error=invalid_credentials&totp=1&locked_until=2026-10-27T21:05:00%2B00:00")
     assert en.status_code == 200
-    assert "<h1>Sign in</h1>" in en.text
+    assert "<h1>Enter your verification code</h1>" in en.text
     assert 'href="/forgot-password"' not in en.text and 'href="/register"' not in en.text
     assert "Invalid email or password." in en.text
-    assert 'name="totp_code"' in en.text
+    assert 'name="code"' in en.text
+    assert 'name="email"' not in en.text
     assert "Account temporarily locked until" in en.text and "PM" in en.text
 
     # Non-ISO locked_until spoofing attempt is silently ignored

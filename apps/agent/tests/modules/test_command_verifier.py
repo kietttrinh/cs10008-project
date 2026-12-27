@@ -304,3 +304,9 @@ def test_f4_2_hostile_signed_values_never_crash(
 ) -> None:
     rig = Rig(tmp_path_factory.mktemp("fuzz"))
     assert isinstance(rig.check(rig.body(**{field: value})), (CommandAccepted, CommandRejected))
+
+
+def test_t084_an_executed_command_is_a_replay_after_its_child_left(rig: Rig) -> None:
+    rig.seen.record(CMD, rig.now() + timedelta(minutes=5))
+    rig.verifier._bound_children = frozenset  # the child was removed since
+    assert rig.check() == CommandRejected("replay", cmd_id=CMD, report=False)

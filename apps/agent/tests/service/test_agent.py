@@ -309,10 +309,18 @@ def production_cached_policy(tmp_path: Path, production_builder: FakeClock) -> N
 
 
 async def test_f4_4_production_records_cached_rules(tmp_path: Path, production_cached_policy: None) -> None:
+    from apps.agent.devkit.sign_policy import DEV_CHILD_ID
+
     agent = agent_module.build_production_agent()
-    assert [module.name for module in agent.modules] == ["screen_time", "rule_changes", "policy_engine"]
+    assert [module.name for module in agent.modules] == [
+        "child_requests",
+        "screen_time",
+        "rule_changes",
+        "policy_engine",
+        "profile_resolver",
+    ]
     async with running_agent(agent):
-        header, item = (tmp_path / "rule_changes.jsonl").read_text(encoding="utf-8").splitlines()
+        header, item = (tmp_path / "rule_changes" / f"{DEV_CHILD_ID}.jsonl").read_text(encoding="utf-8").splitlines()
         assert json.loads(header)["processed_version"] == 7
         assert json.loads(item)["action_code"] == "policy.first_applied"
 
@@ -323,8 +331,7 @@ async def test_production_runs_signed_policy_and_stops_counting_when_locked(
     production_cached_policy: None,
 ) -> None:
     agent = agent_module.build_production_agent()
-    meter = agent.modules[0]
-    assert isinstance(meter, ScreenTimeMeter)
+    meter = next(module for module in agent.modules if isinstance(module, ScreenTimeMeter))
     locks: list[LockRequested] = []
     activated: list[PolicyActivated] = []
     agent.bus.subscribe(LockRequested, record_into(locks))
@@ -392,8 +399,7 @@ async def test_production_falls_back_to_safe_policy(
         for name in ("keys.json", "policy.json"):
             (tmp_path / name).write_text("{", encoding="utf-8")
     agent = agent_module.build_production_agent()
-    meter = agent.modules[0]
-    assert isinstance(meter, ScreenTimeMeter)
+    meter = next(module for module in agent.modules if isinstance(module, ScreenTimeMeter))
     activated: list[PolicyActivated] = []
     agent.bus.subscribe(PolicyActivated, record_into(activated))
     async with running_agent(agent):
@@ -417,7 +423,13 @@ async def test_production_dev_tray_starts_before_the_engine(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     agent = agent_module.build_production_agent(dev_tray=True)
-    assert [module.name for module in agent.modules] == ["dev_tray", "screen_time", "rule_changes", "policy_engine"]
+    assert [module.name for module in agent.modules] == [
+        "dev_tray",
+        "child_requests",
+        "screen_time",
+        "rule_changes",
+        "policy_engine",
+    ]
     seen: list[object] = []
     agent.bus.subscribe(TrayConnected, record_into(seen))
     agent.bus.subscribe(PolicyActivated, record_into(seen))
@@ -458,7 +470,7 @@ async def test_production_dev_tray_over_remote_desktop_needs_the_demo_switch(
     assert "OGK_DEV_ANY_SESSION is set" in capsys.readouterr().out
     # The switch alone (no dev tray, as under the service) changes nothing.
     agent = agent_module.build_production_agent(dev_tray=False)
-    assert next(module.name for module in agent.modules) == "screen_time"
+    assert all(module.name != "dev_tray" for module in agent.modules)
     assert "OGK_DEV_ANY_SESSION" not in capsys.readouterr().out
 
 
@@ -501,6 +513,7 @@ async def test_production_agent_places_app_guard_between_meter_and_engine(
     monkeypatch.setattr(agent_module, "_app_guard_module", lambda bus, ctx, gate, sessions, platform: marker)
     agent = agent_module.build_production_agent()
     assert [type(module).__name__ for module in agent.modules] == [
+        "ChildRequestService",
         "ScreenTimeMeter",
         "_Marker",
         "RuleChangeRecorder",

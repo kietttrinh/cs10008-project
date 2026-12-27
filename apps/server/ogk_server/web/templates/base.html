@@ -24,6 +24,7 @@
       {% if urls.schedule %}<a class="nav-link" href="{{ urls.schedule }}" {% if active_nav == 'schedule' %}aria-current="page"{% endif %}>{{ t('dash.nav.schedule') }}</a>{% endif %}
       {% if urls.rules %}<a class="nav-link" href="{{ urls.rules }}" {% if active_nav == 'rules' %}aria-current="page"{% endif %}>{{ t('dash.nav.rules') }}</a>{% endif %}
       {% if urls.profiles %}<a class="nav-link" href="{{ urls.profiles }}" {% if active_nav == 'profiles' %}aria-current="page"{% endif %}>{{ t('dash.nav.profiles') }}</a>{% endif %}
+      {% if urls.security %}<a class="nav-link" href="{{ urls.security }}" {% if active_nav == 'security' %}aria-current="page"{% endif %}>{{ t('dash.nav.security') }}</a>{% endif %}
     </nav>
     {% endif %}
     {% if csrf_token %}

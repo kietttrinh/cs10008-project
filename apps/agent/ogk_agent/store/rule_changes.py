@@ -43,8 +43,23 @@ MAX_HEADER_BYTES = (
     + _HEADER_FIXED_BYTES
 )
 MAX_FILE_BYTES = MAX_HEADER_BYTES + MAX_ITEMS_BYTES
+# Lines a tray read may parse, newest first. Our own files hold at most MAX_ITEMS rows, but a file edited by hand can
+# hold millions of short junk lines within the byte limit, and only one tray read may run at a time.
+MAX_TRAY_LINES = 500
 
 log = structlog.get_logger()
+
+
+class RuleChangesUnavailable(OSError):
+    """Treat unusable stored data as a read failure so callers can retry both the same way."""
+
+
+@dataclass(frozen=True, slots=True)
+class RuleChangesRead:
+    """Carry newest-first rows and the count of damaged lines from the same read."""
+
+    items: tuple[RuleChangeView, ...]
+    corrupt_lines: int
 
 
 class _Header(BaseModel):
@@ -83,26 +98,36 @@ class RuleChangeStore:
         Owner: SV-Client · Task: T-075
         """
         try:
-            with self._path.open("rb") as handle:
-                raw = handle.read(MAX_FILE_BYTES + 1)
-            if len(raw) > MAX_FILE_BYTES:
-                log.warning("rule_changes_state_discarded")
-                return None
-            # JSON escapes embedded line feeds. Split bytes so a Unicode line separator in a name is safe.
-            header_line, *lines = raw.removesuffix(b"\n").split(b"\n")
-            if len(header_line) + 1 > MAX_HEADER_BYTES:
-                log.warning("rule_changes_state_discarded")
-                return None
-            header = _Header.model_validate_json(header_line)
+            return self._load()
         except FileNotFoundError:
             return None
-        except ValidationError:
+        except RuleChangesUnavailable:
             log.warning("rule_changes_state_discarded")
             return None
 
+    def _load(self, keep: int | None = MAX_ITEMS, *, examine: int | None = None) -> RuleChangeState | None:
+        """Read the log. `keep` caps the valid rows returned; `examine` caps the newest lines parsed at all."""
+        # Opening once keeps the missing-file check tied to the file we actually read.
+        try:
+            handle = self._path.open("rb")
+        except FileNotFoundError:
+            return None
+        with handle:
+            raw = handle.read(MAX_FILE_BYTES + 1)
+        if len(raw) > MAX_FILE_BYTES:
+            raise RuleChangesUnavailable("rule_changes_state_discarded")
+        # JSON escapes embedded line feeds. Split bytes so a Unicode line separator in a name is safe.
+        header_line, *lines = raw.removesuffix(b"\n").split(b"\n")
+        if len(header_line) + 1 > MAX_HEADER_BYTES:
+            raise RuleChangesUnavailable("rule_changes_state_discarded")
+        try:
+            header = _Header.model_validate_json(header_line)
+        except ValidationError:
+            raise RuleChangesUnavailable("rule_changes_state_discarded") from None
+
         items: list[RuleChange] = []
         corrupt_lines = 0
-        for line in lines:
+        for line in lines if examine is None else lines[-examine:]:
             try:
                 item = RuleChange.model_validate_json(line)
             except ValidationError:
@@ -112,7 +137,8 @@ class RuleChangeStore:
                 corrupt_lines += 1
                 continue
             items.append(item)
-        return RuleChangeState(header.processed_version, header.snapshot, tuple(items[-MAX_ITEMS:]), corrupt_lines)
+        kept = items if keep is None else items[-keep:]
+        return RuleChangeState(header.processed_version, header.snapshot, tuple(kept), corrupt_lines)
 
     def read(self, limit: int = MAX_ITEMS) -> tuple[RuleChangeView, ...]:
         """Return the newest audit items first, capped at the tray's limit.
@@ -129,6 +155,22 @@ class RuleChangeStore:
         if state is None:
             return ()
         return tuple(item.as_view() for item in reversed(state.items[-limit:]))
+
+    def read_for_tray(self, limit: int = MAX_ITEMS) -> RuleChangesRead | None:
+        """Return None for a missing file and raise when its history cannot be read."""
+        try:
+            # No cap on valid rows: the builder caps AFTER its own validation. The parsing effort is capped.
+            state = self._load(keep=None, examine=MAX_TRAY_LINES)
+        except RuleChangesUnavailable:
+            raise
+        except OSError:
+            raise RuleChangesUnavailable("rule_changes_read_failed") from None
+        if state is None:
+            return None
+        if state.corrupt_lines and not state.items:
+            raise RuleChangesUnavailable("rule_changes_all_rows_invalid")
+        items = tuple(item.as_view() for item in reversed(state.items[-limit:])) if limit > 0 else ()
+        return RuleChangesRead(items, state.corrupt_lines)
 
     def commit(self, processed_version: int, snapshot: RulesSnapshot, items: tuple[RuleChange, ...]) -> None:
         """Commit the new baseline and as much recent history as fits in the item budget.

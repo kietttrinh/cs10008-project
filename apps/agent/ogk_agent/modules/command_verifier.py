@@ -65,6 +65,7 @@ class CommandRejected:
     code: CommandRejectCode
     cmd_id: str | None = None
     report: bool = False
+    expired_grant: CommandBody | None = None
 
 
 class CommandVerifier:
@@ -82,10 +83,12 @@ class CommandVerifier:
         seen: SeenCommands,
         knows_kind: Callable[[str], bool],
         child_id: str | None = None,
+        bound_children: Callable[[], frozenset[str]] | None = None,
     ) -> None:
         self._pinned = pinned
         self._device_id = device_id.lower()
         self._child_id = child_id.lower() if child_id else None
+        self._bound_children = bound_children
         self._time = trusted_time
         self._seen = seen
         self._knows_kind = knows_kind
@@ -110,9 +113,10 @@ class CommandVerifier:
             return CommandRejected("malformed")
         if not hmac.compare_digest(body.device_id.encode(), self._device_id.encode()):  # (3) right device
             return CommandRejected("wrong_device")
-        if body.child_id is not None and self._child_id is not None:  # (3b) right child
-            if not hmac.compare_digest(body.child_id.encode(), self._child_id.encode()):
-                return CommandRejected("wrong_child", body.cmd_id, report=True)
+        child_refusal = self._check_child(body)  # (3b) right child (local map, except deprovision)
+        if child_refusal is not None:
+            # A command that already ran stays a replay after its child has left the PC.
+            return CommandRejected("replay", body.cmd_id) if self._is_used(body) else child_refusal
         refusal = self._check_expiry(body)  # (4)
         if refusal is not None:
             return refusal
@@ -121,6 +125,22 @@ class CommandVerifier:
         if not self._knows_kind(body.kind):  # (6) kind
             return CommandRejected("unknown_kind", body.cmd_id, report=True)
         return CommandAccepted(body)
+
+    def _check_child(self, body: CommandBody) -> CommandRejected | None:
+        """Check `child_id` against the local profile map; `deprovision` is exempt (T-084 §3.10)."""
+        if body.kind == "deprovision":
+            return None
+        if self._bound_children is not None:
+            if body.child_id is None:
+                return CommandRejected("wrong_child", body.cmd_id, report=True)
+            bound = {cid.lower() for cid in self._bound_children()}
+            if not any(hmac.compare_digest(body.child_id.encode(), cid.encode()) for cid in bound):
+                return CommandRejected("wrong_child", body.cmd_id, report=True)
+            return None
+        if body.child_id is not None and self._child_id is not None:
+            if not hmac.compare_digest(body.child_id.encode(), self._child_id.encode()):
+                return CommandRejected("wrong_child", body.cmd_id, report=True)
+        return None
 
     def is_expired(self, body: CommandBody) -> bool:
         """True once trusted time has reached `not_after` (re-checked right before publishing)."""
@@ -133,7 +153,10 @@ class CommandVerifier:
             return CommandRejected("time_unknown", body.cmd_id, report=False)
         now = self._time.now()
         if now >= body.not_after:
-            return CommandRejected("expired", body.cmd_id, report=not self._is_used(body))
+            unused = not self._is_used(body)
+            # A verified, unused grant may close its request as not applied even though it cannot run.
+            grant = body if unused and body.kind == "add_minutes" and body.args.request_id is not None else None
+            return CommandRejected("expired", body.cmd_id, report=unused, expired_grant=grant)
         # A very long lifetime would keep a captured command usable (and its id stored) for too long.
         if body.not_after - now > MAX_LIFETIME:
             return CommandRejected("malformed", body.cmd_id, report=True)
