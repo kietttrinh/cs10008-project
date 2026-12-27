@@ -18,6 +18,7 @@ import pytest
 from devkit.dev_server import DevServerState, create_app
 from devkit.make_dev_ca import generate_dev_ca
 from devkit.provision import DevFileSecretStore, provision_device
+from devkit.provision import main as provision_main
 from fastapi.testclient import TestClient
 from ogk_agent.modules.base import AgentContext
 from ogk_agent.modules.request_delivery import request_body
@@ -646,3 +647,17 @@ def test_dev_command_can_target_one_bound_child() -> None:
     assert state.issue_command(device, "lock", child_id=second).body["child_id"] == str(second)
     with pytest.raises(LookupError):
         state.issue_command(device, "lock", child_id=uuid.uuid4())
+
+
+def test_f1_1_provision_writes_the_lock_mode_only_when_asked(tmp_path: Path) -> None:
+    """The bundle picks how a PC locks; by default nothing is written, so the service keeps its own default."""
+    ca = generate_dev_ca(tmp_path / "ca")
+    common = ["--state", str(tmp_path / "s.json"), "--ca-file", str(ca.ca_pem), "--pin-file", str(ca.pin_txt)]
+
+    assert provision_main(["--data-dir", str(tmp_path / "a"), *common, "--for-installer"]) == 0
+    assert (
+        provision_main(["--data-dir", str(tmp_path / "b"), *common, "--for-installer", "--lock-mode", "overlay"]) == 0
+    )
+
+    assert "lock_mode" not in tomllib.loads((tmp_path / "a" / "config.toml").read_text(encoding="utf-8"))
+    assert tomllib.loads((tmp_path / "b" / "config.toml").read_text(encoding="utf-8"))["lock_mode"] == "overlay"
