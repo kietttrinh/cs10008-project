@@ -375,7 +375,7 @@ async def test_nt1_input_and_foreground_reports_reach_the_bus(h: Harness) -> Non
     assert await h.event() == ForegroundReported("game.exe")
 
 
-async def test_nt1_query_view_is_accepted_without_an_event_or_reply(h: Harness) -> None:
+async def test_nt1_rules_query_without_a_source_gets_no_event_or_reply(h: Harness) -> None:
     client = await h.tray()
     with capture_logs() as logs:
         client.client_send_message(ipc.QueryView(view="rules"))

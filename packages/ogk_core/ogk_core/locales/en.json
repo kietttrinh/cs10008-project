@@ -94,6 +94,8 @@
   "dash.nav.account": "Account",
   "dash.nav.settings": "Settings",
   "dash.settings.change_pw_title": "Change password",
+  "dash.settings.change_pw_hint": "Changing your password signs out your other devices and cancels unused pairing codes. This browser stays signed in.",
+  "dash.settings.change_pw_done": "Your password was changed. All other sessions have been signed out.",
   "dash.settings.change_pw_coming_soon": "Changing your password while signed in is not available yet. To reset it, use \"Forgot your password?\" on the sign-in page.",
   "dash.settings.current_pw_label": "Current password",
   "dash.settings.new_pw_label": "New password",
