@@ -1,12 +1,12 @@
 """Aggregates ``daily_rollup`` every ``OGK_ROLLUP_SEC`` seconds (5 minutes by default, F3.2).
 
 Window of each round (spec T-041 §3.3): after a start the rounds cover 90 days (a server that was
-down catches up) until one ends with no failure, then 7 days about once an hour (every 12th round at
+down catches up) until one ends with no failure, then 8 dates about once an hour (every 12th round at
 300 s; a PC that was offline for up to a week), and 2 days in the other rounds. The first round waits
 ``STARTUP_DELAY_SEC`` so it does not meet the agents that come back from backoff after a restart. The
 loop never dies of a failure; only cancellation (server shutdown) ends it.
 
-Owner: SV-Server · Task: T-041
+Owner: SV-Server · Task: T-041, T-112
 """
 
 from __future__ import annotations
@@ -23,20 +23,20 @@ log = structlog.get_logger(__name__)
 Sleep = Callable[[float], Awaitable[None]]
 
 STARTUP_DAYS = 90
-WEEK_DAYS = 7
+HOURLY_DAYS = 8  # an event up to 7 days old can touch 8 local dates, today included (T-112)
 DEFAULT_DAYS = 2
 WEEK_EVERY = 12  # rounds at the default 300 s = 1 hour; the worker derives it from its interval
 STARTUP_DELAY_SEC = 45.0  # agents retry within about 30-60 s of a server restart (backoff)
 
 
 def window_days(round_no: int, week_every: int = WEEK_EVERY, caught_up: bool = True) -> int:
-    """Days the ``round_no``-th round (1, 2, 3, …) recomputes; the 7-day round comes every ``week_every`` rounds.
+    """Days the ``round_no``-th round (1, 2, 3, …) recomputes; the 8-date round comes every ``week_every`` rounds.
 
     Until a round has caught up (``caught_up`` False, always so for round 1) every round covers 90 days.
     """
     if round_no == 1 or not caught_up:
         return STARTUP_DAYS
-    return WEEK_DAYS if round_no % week_every == 0 else DEFAULT_DAYS
+    return HOURLY_DAYS if round_no % week_every == 0 else DEFAULT_DAYS
 
 
 class RollupWorker:

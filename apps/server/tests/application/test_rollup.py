@@ -1,6 +1,6 @@
 """RollUpUsage: recompute-and-replace of ``daily_rollup`` per child (spec T-041 §3.2).
 
-Owner: SV-Server · Task: T-041, T-046
+Owner: SV-Server · Task: T-041, T-046, T-112
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from ogk_server.infra.models import DailyRollup, UsageEvent
 from ogk_server.infra.repositories import SqlChildRepo, SqlRollupRepo
 from ogk_server.infra.retention_repos import SqlHistoryRepo
 from ogk_server.infra.uow import SqlUnitOfWork
+from ogk_server.workers.rollup import window_days
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from structlog.testing import capture_logs
@@ -80,6 +81,17 @@ async def test_f3_2_rollup_day_boundary_uses_the_policy_tz(
         (date(2026, 12, 18), "app_stop", "a.exe"): (10, 1),
         (date(2026, 12, 19), "app_stop", "a.exe"): (20, 1),
     }
+
+
+async def test_f3_2_event_almost_seven_days_old_is_rolled_up(
+    db: Database, seed: Seed, add_policy: AddPolicy, roll_up: RollUpUsage
+) -> None:
+    """At 10:00 an event 6 days 23 hours old is from the eighth local date; the hourly round must reach it."""
+    family = await seed()
+    await add_policy(family.child_id, 1, body={"tz": "Asia/Ho_Chi_Minh"})
+    await _event(db, family, NOW - timedelta(days=6, hours=23), sec=40)
+    await roll_up(window_days(12))
+    assert await _rows(db, family.child_id) == {(date(2026, 12, 12), "app_stop", "a.exe"): (40, 1)}
 
 
 @pytest.mark.parametrize(
