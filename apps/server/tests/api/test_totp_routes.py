@@ -230,15 +230,21 @@ async def test_f5_totp_routes_need_a_session_and_csrf(call: Call, post: Post, ac
 
 
 async def test_f5_security_view_model(call: Call, post: Post, clock: FixedClock, login: Any) -> None:
-    async def view() -> dict[str, Any]:
-        response = await call("GET", "/security", headers=login.headers())
+    async def page() -> str:
+        response = await call("GET", "/security?lang=en", headers=login.headers())
         assert (response.status_code, response.headers["cache-control"]) == (200, "no-store")
-        return dict(response.json())
+        return response.text
 
-    assert await view() == {"totp_enabled": False, "enabled_at": None, "recovery_codes_left": 0}
-    enabled_at = clock.wall().isoformat()
+    off_html = await page()
+    assert 'data-security-state="off"' in off_html
+    assert "Off. Anyone who knows your password can get in." in off_html
     _, codes = await _enable(post, clock)
-    assert await view() == {"totp_enabled": True, "enabled_at": enabled_at, "recovery_codes_left": 10}
+    on_html = await page()
+    assert 'data-security-state="on"' in on_html
+    assert "10 recovery codes left." in on_html
     await post("disable", {"password": WRONG_PW, "code": codes[0]})
-    assert (await view())["recovery_codes_left"] == 10  # the password is checked before a code is used
-    _problem(await call("GET", "/security"), 401, "not_authenticated")
+    still_on = await page()
+    assert "10 recovery codes left." in still_on  # the password is checked before a code is used
+    anon = await call("GET", "/security")
+    assert anon.status_code == 303
+    assert anon.headers["location"] == "/login?next=%2Fsecurity"
