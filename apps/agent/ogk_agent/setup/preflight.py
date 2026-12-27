@@ -102,7 +102,7 @@ def _check_service_and_paths(
     for target in (install_dir, data_dir):
         if not path_is_safe(host.inspect_path(target)):
             log.warning("setup_preflight_failed", code="unsafe_path")
-            return is_ogk_upgrade, StepResult(1, "unsafe_path", "installer.unsafe_path")
+            return is_ogk_upgrade, StepResult(1, "unsafe_path", "installer.unsafe_path", {"path": str(target)})
     return is_ogk_upgrade, None
 
 

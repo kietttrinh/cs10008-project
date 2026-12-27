@@ -1,5 +1,7 @@
 """CLI dispatcher and output contract for `ogk-service.exe setup <step>` (spec §0b).
 
+`--lang vi|en` before the step picks one language for the messages; without it both are printed.
+
 Output contract (read by the Inno Setup wizard via `ExecAndCaptureOutput`):
 - Lines before the last line: catalog message in Vietnamese, then English.
   A successful connection preview prints the server address instead.
@@ -16,6 +18,7 @@ import logging
 import sys
 from collections.abc import Sequence
 from contextlib import ExitStack, suppress
+from contextvars import ContextVar
 from pathlib import Path
 
 import structlog
@@ -44,6 +47,10 @@ class _SetupArgumentParser(argparse.ArgumentParser):
         raise ValueError("setup_usage")
 
 
+# The language the parent chose in the wizard; None prints both.
+_language: ContextVar[str | None] = ContextVar("setup_language", default=None)
+
+
 def _build_parser() -> _SetupArgumentParser:
     parser = _SetupArgumentParser(prog="ogk-service setup", add_help=False)
     sub = parser.add_subparsers(dest="step", required=True)
@@ -52,6 +59,7 @@ def _build_parser() -> _SetupArgumentParser:
 
     p_texts = sub.add_parser("texts", add_help=False)
     p_texts.add_argument("--out", required=True, type=Path)
+    p_texts.add_argument("--notices", required=True, type=Path)
 
     p_pre = sub.add_parser("preflight", add_help=False)
     p_pre.add_argument("--child", required=True)
@@ -126,10 +134,10 @@ def _configure_stderr_logging() -> None:
     )
 
 
-def _run_texts_step(out_dir: Path) -> StepResult:
-    """Render `consent.rtf` and `messages.iss` into `out_dir`."""
+def _run_texts_step(out_dir: Path, notices: Path) -> StepResult:
+    """Render the agreements and `messages.iss` into `out_dir`."""
     try:
-        render_setup_texts(out_dir)
+        render_setup_texts(out_dir, notices)
     except Exception:
         return StepResult(1, "texts_failed", "installer.apply_failed", {"code": "texts_failed"})
     return StepResult(0, "ok", "installer.preflight_ok")
@@ -140,7 +148,12 @@ def _emit(result: StepResult, *, address: str | None = None) -> int:
 
     Owner: SV-Client · Task: T-116
     """
-    lines = [address] if address is not None else bilingual_message(result.message_key, **result.params)
+    if address is not None:
+        lines = [address]
+    else:
+        language = _language.get()
+        both = dict(zip(("vi", "en"), bilingual_message(result.message_key, **result.params), strict=True))
+        lines = [both[language]] if language in both else list(both.values())
     for line in lines:
         print(line)
     print(f"RESULT {result.result_code}")
@@ -342,6 +355,11 @@ def run_setup_cli(
     """
     _reconfigure_utf8_streams()
     _configure_stderr_logging()
+    # Taken off first, so the steps below see the same arguments with and without it.
+    _language.set(None)
+    if len(argv) >= 2 and argv[0] == "--lang":
+        _language.set(argv[1])
+        argv = argv[2:]
     if argv and argv[0] in _PRIVATE_FILE_STEPS:
         try:
             result = _run_pair_cli(
@@ -378,7 +396,7 @@ def _run_step_cli(
     except ValueError:
         return _emit(StepResult(2, "usage", "installer.usage"))
     if parsed.step == "texts":
-        return _emit(_run_texts_step(parsed.out))
+        return _emit(_run_texts_step(parsed.out, parsed.notices))
     if platform != "win32" and host is None:
         return _emit(StepResult(2, "windows_only", "installer.usage"))
     host = host if host is not None else _load_default_host()

@@ -108,9 +108,10 @@ def test_t116_build_checks_for_the_rtf_agreement(tmp_path: Path, monkeypatch: py
     (out / "messages.iss").write_text("", encoding="utf-8")
     monkeypatch.setattr(build, "_run", lambda *_args, **_kwargs: None)
 
-    with pytest.raises(build.BuildError, match=r"consent\.rtf"):
+    with pytest.raises(build.BuildError, match=r"consent_vi\.rtf"):
         build.render_texts(tmp_path)
-    (out / "consent.rtf").write_text("", encoding="utf-8")
+    for locale in ("vi", "en"):
+        (out / f"consent_{locale}.rtf").write_text("", encoding="utf-8")
     build.render_texts(tmp_path)
 
 

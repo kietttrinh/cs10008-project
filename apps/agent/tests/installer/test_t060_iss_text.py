@@ -126,8 +126,10 @@ def test_t060_iss_files_cover_both_programs_and_the_payload() -> None:
 
 def _own_and_generated_messages(tmp_path: Path) -> tuple[set[str], set[str]]:
     own = set(re.findall(r"^(\w+)=", TEXT.split("[CustomMessages]", 1)[1].split("[Code]", 1)[0], re.M))
-    _, generated_file = render_setup_texts(tmp_path)
-    generated = set(re.findall(r"^(\w+)=", generated_file.read_text(encoding="utf-8-sig"), re.M))
+    render_setup_texts(tmp_path, ISS.parents[3])
+    custom = (tmp_path / "messages.iss").read_text(encoding="utf-8-sig").split("[Messages]", 1)[0]
+    generated, english = (set(re.findall(rf"^{locale}\.(\w+)=", custom, re.M)) for locale in ("vi", "en"))
+    assert generated == english
     return own, generated
 
 

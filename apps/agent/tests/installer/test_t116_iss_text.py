@@ -27,11 +27,25 @@ def _body(name: str) -> str:
     return match.group(0)
 
 
+# --- language ---------------------------------------------------------------------------------------------------
+
+
+def test_t116_language_is_asked_first_and_passed_to_every_step() -> None:
+    code = _code()
+    assert "ShowLanguageDialog=yes" in code
+    assert re.findall(r'^Name: "(\w+)"; MessagesFile', code, re.M) == ["vi", "en"]
+    step = _body("RunSetupStep")
+    assert "'setup --lang ' + CustomMessage('OgkLanguage') + Copy(Params, 6, Length(Params))" in step
+    assert code.count("ExecAndCaptureOutput(") == 1  # no step is started another way
+    assert all(params.startswith("setup ") for params in re.findall(r"'(setup[^']*)'", code))
+
+
 # --- agreement page ----------------------------------------------------------------------------------------------
 
 
 def test_t116_agreement_is_the_formatted_file_with_its_own_title() -> None:
-    assert r"LicenseFile={#BuildDir}\consent.rtf" in _code()
+    for locale in ("vi", "en"):
+        assert rf'LicenseFile: "{{#BuildDir}}\consent_{locale}.rtf"' in _code()
     page = _body("CurPageChanged")
     # Setup writes "License Agreement" again every time it shows the page, so the title is replaced there.
     assert "PageNameLabel.Caption := CustomMessage('UiAgreementTitle')" in page
@@ -47,14 +61,10 @@ def test_t116_neither_answer_is_preselected() -> None:
     assert "LicenseNotAcceptedRadio.TabStop := True" in build
 
 
-def test_t116_full_notice_opens_before_agreeing_and_unpacks_one_file() -> None:
-    assert "OnClick := @OpenFullNotice" in _body("BuildAgreementPage")
-    notice = _body("OpenFullNotice")
-    assert r"ExtractTemporaryFiles('{tmp}\stage\ogk-service\PRIVACY.md')" in notice
-    assert "notepad.exe" in notice
-    assert re.search(r"\btry\b.*ExtractTemporaryFiles.*\bexcept\b", notice, re.S)
-    # Notepad gets a copy: a file it keeps open must not block the full unpacking later.
-    assert "SaveStringToFile(CopyName" in notice
+def test_t116_agreement_page_has_no_extra_button() -> None:
+    """The whole notice is in the box, so nothing has to be opened from this page."""
+    assert "AddPageButton" not in _body("BuildAgreementPage")
+    assert "notepad" not in _code().lower()
 
 
 # --- unpacking ---------------------------------------------------------------------------------------------------
@@ -88,7 +98,7 @@ def test_t116_admin_is_always_blocked_and_mapped_only_when_adding_a_child() -> N
     blocked = _body("BlockedReason")
     assert "= 'admin'" in blocked and "UiAccountAdmin" in blocked
     assert "(State = 'mapped') and IsAddChild" in blocked and "UiAccountMapped" in blocked
-    assert "Reason = ''" in _body("FillAccountList")
+    assert "BlockedReason(AccountStates[I]) = ''" in _body("FillAccountList")
 
 
 def test_t116_only_a_single_pickable_account_is_preselected() -> None:
@@ -100,8 +110,13 @@ def test_t116_only_a_single_pickable_account_is_preselected() -> None:
 def test_t116_a_name_can_be_typed_when_the_list_does_not_help() -> None:
     fill = _body("FillAccountList")
     assert "UiAccountOther" in fill and "UiAccountUnreadable" in fill and "UiAccountEmpty" in fill
-    assert "AccountEdit.Enabled := OtherAccountChosen" in _body("AccountRowClicked")
-    assert "UiAccountSteps" in _body("BuildAccountPage")
+    assert "AccountEdit.Visible := OtherAccountChosen" in _body("AccountRowClicked")
+
+
+def test_t116_rows_show_only_the_name_and_the_help_is_behind_a_button() -> None:
+    assert "AddRadioButton(AccountNames[I], ''" in _body("FillAccountList")
+    assert "HelpButton.OnClick := @ShowAccountHelp" in _body("BuildAccountPage")
+    assert "MsgBox(CustomMessage('UiAccountHelp')" in _body("ShowAccountHelp")
 
 
 def test_t116_every_use_of_the_child_goes_through_one_function() -> None:

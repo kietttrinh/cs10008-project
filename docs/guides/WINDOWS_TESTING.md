@@ -879,11 +879,12 @@ The wizard is Pascal Script and only runs on Windows, so these rows are checked 
 
 | # | Do | Expect |
 |---|---|---|
+| W0 | Start setup, look at the first window, then run the wizard once in each language | It asks for the language; after that every page, button and refusal is in that language only |
 | W1 | Open the agreement page | Headings and bullets, Vietnamese letters correct, no raw RTF codes; nothing preselected; "Next" is off |
-| W2 | Click "Read the full notice" before agreeing | `PRIVACY.md` opens |
-| W3 | Go on to the account page | A "please wait" page, then a list with `kid`; the parent is grey with the reason; `t116off` and Guest are not listed |
+| W2 | Scroll the box to the end | After the agreement comes the full notice in the same language; no Markdown signs; no button under the box |
+| W3 | Go on to the account page | A "please wait" page, then a list with names only; the parent is grey; the "?" button explains why; `t116off` and Guest are not listed |
 | W4 | "Create account…", add a standard account, "Refresh list" | A Windows account page opens; the new account appears; the earlier choice is kept |
-| W5 | Choose "Another account" and type `t116off`, then `Guest` | Refused before anything is copied |
+| W5 | Choose "Another account" (the box for the name appears, and goes away for any other row) and type `t116off`, then `Guest` | Refused before anything is copied |
 | W6 | Folder page with `C:\ogk-real\connection` present | The box is filled in and the server address is shown |
 | W7 | Type a folder without `config.toml` | Refused on this page |
 | W8 | Empty the box and click "Next" | A question; "No" is the default and goes back |

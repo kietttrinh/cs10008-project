@@ -14,17 +14,20 @@ from ogk_agent.platform.fake.firewall import FakeDohBlocker
 from ogk_agent.platform.fake.secrets import FakeSecretStore
 from ogk_agent.platform.fake.setup_host import FakeSetupHost
 from ogk_agent.setup.cli import run_setup_cli
+from ogk_agent.setup.texts import bilingual_message
+
+REPO = Path(__file__).resolve().parents[4]  # holds PRIVACY.md, which `setup texts` renders
 
 
 def test_t060_cli_texts_outputs_bilingual_lines_and_result_ok(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     out_dir = tmp_path / "texts"
-    code = run_setup_cli(["texts", "--out", str(out_dir)], platform="darwin")
+    code = run_setup_cli(["texts", "--out", str(out_dir), "--notices", str(REPO)], platform="darwin")
     assert code == 0
     lines = [line for line in capsys.readouterr().out.splitlines() if line.strip()]
     assert lines[-1] == "RESULT ok"
-    assert (out_dir / "consent.rtf").is_file()
+    assert (out_dir / "consent_vi.rtf").is_file()
     assert (out_dir / "messages.iss").is_file()
 
 
@@ -120,11 +123,13 @@ def test_t060_service_main_dispatches_setup_subcommand(tmp_path: Path, capsys: p
     from ogk_agent.service.__main__ import main as service_main
 
     out_dir = tmp_path / "wired_texts"
-    code = service_main(["ogk-service", "setup", "texts", "--out", str(out_dir)], platform="darwin")
+    code = service_main(
+        ["ogk-service", "setup", "texts", "--out", str(out_dir), "--notices", str(REPO)], platform="darwin"
+    )
     assert code == 0
     lines = [line for line in capsys.readouterr().out.splitlines() if line.strip()]
     assert lines[-1] == "RESULT ok"
-    assert (out_dir / "consent.rtf").is_file()
+    assert (out_dir / "consent_vi.rtf").is_file()
 
 
 def test_t060_cli_reconfigures_stdout_and_stderr_to_utf8_before_printing(
@@ -247,3 +252,17 @@ def test_t060_cli_logging_keeps_only_allowed_keys(capsys: pytest.CaptureFixture[
     assert "setup_probe" in err
     assert "code" in err
     assert "secret" not in err
+
+
+@pytest.mark.parametrize(("lang", "shown"), [("vi", [0]), ("en", [1]), ("xx", [0, 1])])
+@pytest.mark.parametrize("step", ["nope", "pair"])
+def test_t116_cli_prints_the_language_the_parent_chose(
+    capsys: pytest.CaptureFixture[str], step: str, lang: str, shown: list[int]
+) -> None:
+    """The choice holds for one call only; an unknown language falls back to both."""
+    usage = bilingual_message("installer.usage")
+
+    assert run_setup_cli(["--lang", lang, step], platform="win32") == 2
+    assert capsys.readouterr().out.splitlines() == [*(usage[index] for index in shown), "RESULT usage"]
+    assert run_setup_cli([step], platform="win32") == 2
+    assert capsys.readouterr().out.splitlines() == [*usage, "RESULT usage"]

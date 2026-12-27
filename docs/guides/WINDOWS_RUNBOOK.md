@@ -247,14 +247,16 @@ Get-Item dist\OGK-Setup.exe, dist\ogk-service\ogk-service.exe, dist\ogk-tray\ogk
 
 **Mục đích:** Cài đặt OGK, ghi nhận sự đồng ý của phụ huynh, kiểm chứng xử lý mã sai và ghép nối an toàn máy tính với tài khoản của An.
 
-**Làm:** Chạy `dist\OGK-Setup.exe`. Windows SmartScreen sẽ cảnh báo vì bản build phòng lab chưa có chữ ký số thương mại: chọn `"More info"`, sau đó chọn `"Run anyway"`.
+**Làm:** Chạy `dist\OGK-Setup.exe`. Windows SmartScreen sẽ cảnh báo vì bản build phòng lab chưa có chữ ký số thương mại: chọn `"More info"`, sau đó chọn `"Run anyway"`. Cửa sổ đầu tiên hỏi ngôn ngữ: chọn `Tiếng Việt`.
 
-1. **Trang thỏa thuận của phụ huynh.** Gồm 9 mục, tiếng Việt trước, tiếng Anh sau. Nút `"Xem thông báo đầy đủ"` mở `PRIVACY.md`. Hãy tóm tắt cho hội đồng nghe: OGK thu thập gì, không bao giờ thu thập gì, giữ bao lâu, và không có biểu tượng khay thì không áp dụng luật (NT1). Không có lựa chọn nào được chọn sẵn; chọn đồng ý để tiếp tục.
-2. **Tài khoản của con:** chọn `kid` trong danh sách. Tài khoản quản trị hiện mờ kèm lý do. Nếu chưa có tài khoản, bấm `"Tạo tài khoản…"` để mở phần cài đặt của Windows, tạo xong quay lại bấm `"Tải lại danh sách"`.
+1. **Trang thỏa thuận của phụ huynh.** Gồm 9 mục. Cuộn tiếp trong chính ô đó là toàn văn thông báo riêng tư (`PRIVACY.md`). Hãy tóm tắt cho hội đồng nghe: OGK thu thập gì, không bao giờ thu thập gì, giữ bao lâu, và không có biểu tượng khay thì không áp dụng luật (NT1). Không có lựa chọn nào được chọn sẵn; chọn đồng ý để tiếp tục.
+2. **Tài khoản của con:** chọn `kid` trong danh sách. Tài khoản quản trị hiện mờ, không chọn được; nút `?` ở góc giải thích lý do. Nếu chưa có tài khoản, bấm `"Tạo tài khoản…"` để mở phần cài đặt của Windows, tạo xong quay lại bấm `"Tải lại danh sách"`.
 3. **Thư mục kết nối:** đây là thư mục để OGK *đọc* địa chỉ máy chủ, không phải nơi cài. Bộ cài tự điền `C:\ogk-real\connection` và hiện `https://127.0.0.1:8443`. Nếu ô còn trống, bấm `"Chọn thư mục…"` và chọn thư mục đó.
 4. **Mã ghép nối:** cố tình nhập sai trước, ví dụ `AAAA-AAAA`, rồi bấm tiếp. Trang tóm tắt cho biết chương trình nằm ở `C:\Program Files\OGK`, dữ liệu ở `C:\ProgramData\OGK`, tài khoản và máy chủ đã chọn. Bấm cài và chờ hết bước sao chép tệp.
 5. **Phải thấy** thông báo mã không đúng `"Mã không đúng. Hãy kiểm tra lại."` ("The code is not correct. Check it and try again.") kèm ô cho nhập lại mã mới. Lúc này nhập mã thật vừa tạo ở mục 5.1.
 6. Hoàn tất ở trang kết thúc.
+
+**Nếu bộ cài báo thư mục "đã có sẵn và không an toàn":** Trên máy còn thư mục `C:\ProgramData\OGK` của một lần chạy thử, do tài khoản thường tạo ra. Bộ cài từ chối vì trẻ có thể đã đặt sẵn tệp trong đó. Chỉ khi `Get-Service OGKService` báo không có service, hãy mở PowerShell bằng quyền quản trị, chạy `Rename-Item C:\ProgramData\OGK OGK.old`, rồi chạy lại bộ cài.
 
 **Bên trong (điều gì xảy ra theo đúng thứ tự):** Bản `ogk-service.exe` vừa chép vào máy mở kết nối TLS tới máy chủ, kiểm tra chứng chỉ theo `ca.pem` **đồng thời** đối chiếu khóa công khai (SPKI) của máy chủ với `pin`. Chỉ khi cả hai đều khớp, nó mới gửi mã ghép nối lên máy chủ. Máy chủ trả về mã thiết bị (`device_id`), refresh token và khóa công khai dùng để kiểm tra policy. Công cụ cài đặt niêm phong các bí mật này bằng **DPAPI** (`Data Protection API`, cơ chế mã hóa có sẵn của Windows gắn khóa giải mã với tài khoản hệ thống nên tài khoản thường như `kid` không đọc được), ghi tệp `config.toml` **sau cùng**, rồi mới khởi động service.
 

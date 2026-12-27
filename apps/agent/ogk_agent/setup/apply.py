@@ -116,7 +116,7 @@ def _check_apply_preconditions(host: SetupHost, child_account: str, data_dir: Pa
     if account_state == "admin":
         return StepResult(1, "child_is_admin", "installer.child_is_admin")
     if not path_is_safe(host.inspect_path(data_dir)):
-        return StepResult(1, "unsafe_path", "installer.unsafe_path")
+        return StepResult(1, "unsafe_path", "installer.unsafe_path", {"path": str(data_dir)})
     return None
 
 

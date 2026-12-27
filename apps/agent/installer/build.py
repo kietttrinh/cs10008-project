@@ -8,7 +8,7 @@ Steps (each one only starts when the one before it worked):
   1. PyInstaller `onedir` build of `ogk-service`          -> dist\\ogk-service\\ogk-service.exe
   2. PRIVACY.md (Vietnamese) and docs\\en\\PRIVACY.md copied beside the exe
   3. PyInstaller build of the tray `ogk-tray` (optional)   -> dist\\ogk-tray\\ogk-tray.exe
-  4. `ogk-service.exe setup texts`                         -> build\\installer\\{consent.rtf, messages.iss}
+  4. `ogk-service.exe setup texts`                         -> build\\installer\\{consent_*.rtf, messages.iss}
   5. Inno Setup 6.4 or newer (`ISCC.exe`) on ogk.iss       -> dist\\OGK-Setup.exe
 
 Why Python and not a script: the same file is unit-tested on any OS for its decisions (arguments, tool
@@ -194,8 +194,9 @@ def render_texts(repo: Path) -> None:
     """Run the FROZEN exe, which also proves that Babel and the catalogs were bundled correctly."""
     exe = repo / "dist" / SERVICE_NAME / f"{SERVICE_NAME}.exe"
     out = repo / "build" / "installer"
-    _run([str(exe), "setup", "texts", "--out", str(out)], cwd=repo, what="render the consent and wizard texts")
-    for name in ("consent.rtf", "messages.iss"):
+    command = [str(exe), "setup", "texts", "--out", str(out), "--notices", str(repo)]
+    _run(command, cwd=repo, what="render the consent and wizard texts")
+    for name in ("consent_vi.rtf", "consent_en.rtf", "messages.iss"):
         if not (out / name).is_file():
             raise BuildError(f"`setup texts` did not write {name}.")
 

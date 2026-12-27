@@ -7,7 +7,7 @@
 ; hardening: that is a separate lab step described in docs/guides/WINDOWS_DEMO.md.
 ;
 ; How to build it: `uv run --no-sync python apps\agent\installer\build.py` (it freezes the programs, renders
-; consent.rtf and messages.iss with `setup texts`, then calls ISCC.exe on this file).
+; the agreements and messages.iss with `setup texts`, then calls ISCC.exe on this file).
 
 ; ExecAndCaptureOutput (used below to read what each setup step says) first appeared in Inno Setup 6.4.0.
 #if Ver < EncodeVer(6, 4, 0)
@@ -50,9 +50,8 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 ; Windows 10 or newer.
 MinVersion=10.0
-; The license page IS the guardian agreement page.  `setup texts` writes the formatted text from the VI and EN
-; catalogs; the file must start with "{\rtf1", or Setup would show the formatting codes as plain text.
-LicenseFile={#BuildDir}\consent.rtf
+; The parent picks the language first, also when Windows has a matching one.
+ShowLanguageDialog=yes
 OutputDir={#DistDir}
 OutputBaseFilename=OGK-Setup
 Compression=lzma2
@@ -65,8 +64,18 @@ UninstallDisplayName=OGK
 UninstallDisplayIcon={app}\ogk-service\ogk-service.exe
 
 [Languages]
-; Inno has no official Vietnamese file; the wizard chrome is English, every OGK page is Vietnamese + English.
-Name: "english"; MessagesFile: "compiler:Default.isl"
+; The first window asks for the language; every page after it shows only that one.  Vietnamese comes first, so it is
+; the default when Windows uses another language.  Inno has no official Vietnamese file: both entries start from the
+; English one, and messages.iss replaces the texts a parent meets.
+; The license page IS the guardian agreement page.  `setup texts` writes one formatted text per language; the file
+; must start with "{\rtf1", or Setup would show the formatting codes as plain text.
+Name: "vi"; MessagesFile: "compiler:Default.isl"; LicenseFile: "{#BuildDir}\consent_vi.rtf"
+Name: "en"; MessagesFile: "compiler:Default.isl"; LicenseFile: "{#BuildDir}\consent_en.rtf"
+
+[LangOptions]
+; How Vietnamese is written in the language window (<nnnn> is a Unicode character), and its Windows language id.
+vi.LanguageName=Ti<1EBF>ng Vi<1EC7>t
+vi.LanguageID=$042A
 
 [Files]
 ; The preflight payload comes FIRST on purpose.  Setup compresses all files as one solid stream in this order, and
@@ -90,8 +99,8 @@ Type: filesandordirs; Name: "{app}"
 ; Every wizard text (the `Ui*` names: page titles, labels, refusals, the failure texts) comes from the VI and EN
 ; catalogs: `setup texts` writes them into the generated messages.iss below, so a wording change is made once, in
 ; the catalogs.  That includes the silent-install refusal: the include is compiled in before any Pascal code, such
-; as InitializeSetup, can run.  No text is written by hand here.  Inno's own wizard chrome (Next, Cancel, the
-; Browse button, ...) comes from Default.isl.
+; as InitializeSetup, can run.  No text is written by hand here.  The include also has a [Messages] part for
+; Inno's own buttons and pages.
 
 ; The texts generated from the catalogs at build time (consent accept line, done texts, service name, every Ui*
 ; wizard text).  Without this line CustomMessage('OgkConsentAccept') would fail on the first page.
@@ -122,7 +131,6 @@ var
   ChildPage: TInputOptionWizardPage; // lists the Windows accounts of this PC; the last row is "another account"
   AccountEdit: TNewEdit;             // the name typed for "another account"
   AccountNames: TArrayOfString;      // one entry per listed account, in the order of the rows
-  AccountFullNames: TArrayOfString;  // the full name of each one, '' when Windows has none
   AccountStates: TArrayOfString;     // 'standard', 'admin' or 'mapped' (already used for a child)
   BundlePage: TInputQueryWizardPage; // asks for a connection folder or developer bundle (may stay empty)
   FolderStatus: TNewStaticText;      // under the folder box: the server address, or what is wrong
@@ -270,12 +278,15 @@ var
   Output: TExecOutput;
   ExitCode: Integer;
   Launched: Boolean;
+  StepParams: String;
 begin
+  // Every step starts with "setup "; the language goes right after it, so its messages match the wizard.
+  StepParams := 'setup --lang ' + CustomMessage('OgkLanguage') + Copy(Params, 6, Length(Params));
   StepText := '';
   LastResultCode := '';  // the code of an earlier step must not explain this one
   ExitCode := 0;
   try
-    Launched := ExecAndCaptureOutput(ExePath, Params, ExtractFileDir(ExePath), SW_HIDE, ewWaitUntilTerminated,
+    Launched := ExecAndCaptureOutput(ExePath, StepParams, ExtractFileDir(ExePath), SW_HIDE, ewWaitUntilTerminated,
       ExitCode, Output);
   except
     Launched := False;  // a missing exe or a capture failure may raise instead of returning False
@@ -357,16 +368,6 @@ begin
   end;
 end;
 
-// Put the Vietnamese and the English half of a short message on one line, where a page has no room for more.
-function OnOneLine(const Text: String): String;
-var
-  Line: String;
-begin
-  Line := Text;
-  StringChangeEx(Line, #13#10#13#10, ' / ', True);
-  Result := Line;
-end;
-
 // --- the accounts of this PC -------------------------------------------------------------------------------
 
 // Take the text before the next tab off the front of Line.
@@ -397,7 +398,6 @@ var
 begin
   Result := False;
   SetArrayLength(AccountNames, 0);
-  SetArrayLength(AccountFullNames, 0);
   SetArrayLength(AccountStates, 0);
   if not Staged then
     Exit;
@@ -417,10 +417,9 @@ begin
     if Line <> '' then
     begin
       SetArrayLength(AccountNames, Count + 1);
-      SetArrayLength(AccountFullNames, Count + 1);
       SetArrayLength(AccountStates, Count + 1);
       AccountNames[Count] := NextField(Line);
-      AccountFullNames[Count] := NextField(Line);
+      NextField(Line);  // the full name, not shown
       AccountStates[Count] := NextField(Line);
       Count := Count + 1;
     end;
@@ -483,18 +482,31 @@ begin
     Result := LastPickable;
 end;
 
-// A name can be typed only for "another account", so a leftover text never looks like the choice.
+// The box for a typed name is on the page only for "another account"; otherwise the list takes its place.
 procedure AccountRowClicked(Sender: TObject);
+var
+  ListBottom: Integer;
 begin
-  AccountEdit.Enabled := OtherAccountChosen;
+  AccountEdit.Visible := OtherAccountChosen;
+  if AccountEdit.Visible then
+    ListBottom := AccountEdit.Top - ScaleY(6)
+  else
+    ListBottom := AccountEdit.Top + AccountEdit.Height;
+  ChildPage.CheckListBox.Height := ListBottom - ChildPage.CheckListBox.Top;
+end;
+
+// The "?" button: how to create an account, and why a name can be grey.
+procedure ShowAccountHelp(Sender: TObject);
+begin
+  MsgBox(CustomMessage('UiAccountHelp'), mbInformation, MB_OK);
 end;
 
 // Read the accounts and rebuild the rows.  It runs on every visit, because "Add a child" blocks other rows than
 // "Update" does, and for the "Refresh list" button.
 procedure FillAccountList;
 var
-  Keep, RowText, Reason: String;
-  KeepTyped, ListRead, AnyPickable: Boolean;
+  Keep: String;
+  KeepTyped, ListRead, AnyPickable, Pickable: Boolean;
   I, Chosen: Integer;
 begin
   Keep := SelectedChild;
@@ -507,25 +519,20 @@ begin
   ChildPage.CheckListBox.Items.Clear;
   for I := 0 to GetArrayLength(AccountNames) - 1 do
   begin
-    RowText := AccountNames[I];
-    if (AccountFullNames[I] <> '') and (CompareText(AccountFullNames[I], RowText) <> 0) then
-      RowText := AccountFullNames[I] + ' (' + RowText + ')';
-    Reason := BlockedReason(AccountStates[I]);
-    if Reason = '' then
-      AnyPickable := True
-    else
-      RowText := RowText + ' - ' + Reason;  // in the caption, which wraps; the right-hand text of a row does not
-    ChildPage.CheckListBox.AddRadioButton(RowText, '', 0, I = Chosen, Reason = '', nil);
+    // Only the account name; a grey one is explained by the "?" button.
+    Pickable := BlockedReason(AccountStates[I]) = '';
+    AnyPickable := AnyPickable or Pickable;
+    ChildPage.CheckListBox.AddRadioButton(AccountNames[I], '', 0, I = Chosen, Pickable, nil);
   end;
   ChildPage.CheckListBox.AddRadioButton(CustomMessage('UiAccountOther'), '', 0,
     Chosen = GetArrayLength(AccountNames), True, nil);
   AccountRowClicked(nil);
   if not ListRead then
-    ChildPage.SubCaptionLabel.Caption := OnOneLine(CustomMessage('UiAccountUnreadable'))
+    ChildPage.SubCaptionLabel.Caption := CustomMessage('UiAccountUnreadable')
   else if not AnyPickable then
-    ChildPage.SubCaptionLabel.Caption := OnOneLine(CustomMessage('UiAccountEmpty'))
+    ChildPage.SubCaptionLabel.Caption := CustomMessage('UiAccountEmpty')
   else
-    ChildPage.SubCaptionLabel.Caption := OnOneLine(CustomMessage('UiChildLabel'));
+    ChildPage.SubCaptionLabel.Caption := CustomMessage('UiChildLabel');
 end;
 
 // The "Refresh list" button.  If the program could not be unpacked before, this is a new try.
@@ -536,8 +543,8 @@ begin
 end;
 
 // The "Create account..." button: open the Windows page for other users.  Settings belongs to the signed-in user,
-// so it is opened as the user who started Setup.  Windows does not say whether a page really appeared, which is why
-// the three steps are always written on our page.  netplwiz is the older window for the same job.
+// so it is opened as the user who started Setup.  Windows does not say whether a page really appeared; the "?"
+// button has the steps.  netplwiz is the older window for the same job.
 procedure OpenAccountsPage(Sender: TObject);
 var
   Opened: Boolean;
@@ -723,7 +730,7 @@ var
   Folder: String;
 begin
   Folder := TrimSlash(BundlePage.Values[0]);
-  if BrowseForFolder(OnOneLine(CustomMessage('UiBundleLabel')), Folder, False) then
+  if BrowseForFolder(CustomMessage('UiBundleLabel'), Folder, False) then
   begin
     BundlePage.Values[0] := TrimSlash(Folder);
     EnsureStaged;
@@ -807,32 +814,6 @@ begin
   end;
 end;
 
-// The "Read the full notice" button: open PRIVACY.md in Notepad before the parent agrees.  Only this one file is
-// unpacked.  Notepad gets a copy, so a file it keeps open cannot block the full unpacking later.
-procedure OpenFullNotice(Sender: TObject);
-var
-  NoticeFile, CopyName: String;
-  Content: AnsiString;
-  Opened: Boolean;
-  ErrorCode: Integer;
-begin
-  NoticeFile := ExpandConstant('{tmp}\stage\ogk-service\PRIVACY.md');
-  CopyName := ExpandConstant('{tmp}\OGK-PRIVACY.txt');
-  Opened := False;
-  try
-    if not FileExists(NoticeFile) then
-      ExtractTemporaryFiles('{tmp}\stage\ogk-service\PRIVACY.md');
-    // The bytes are copied as they are, so the UTF-8 text stays intact.
-    if LoadStringFromFile(NoticeFile, Content) then
-      if FileExists(CopyName) or SaveStringToFile(CopyName, Content, False) then
-        Opened := Exec(ExpandConstant('{win}\notepad.exe'), '"' + CopyName + '"', '', SW_SHOWNORMAL, ewNoWait, ErrorCode);
-  except
-    Opened := False;
-  end;
-  if not Opened then
-    MsgBox(CustomMessage('UiStageMissing'), mbError, MB_OK);
-end;
-
 // A button on one of our pages.  Setup makes the wizard larger AFTER InitializeWizard, so positions are given for
 // the small size (417 x 237) and the anchors say which edges a control follows.
 function AddPageButton(AParent: TWinControl; const Text: String; ALeft, ATop, AWidth: Integer): TNewButton;
@@ -843,11 +824,9 @@ begin
   Result.SetBounds(ALeft, ATop, AWidth, WizardForm.NextButton.Height);
 end;
 
-// The license page becomes the agreement page: our button, our answers, and more room for the text.
+// The license page becomes the agreement page: our answers, and more room for the text.  The box holds everything,
+// the short agreement and the full privacy notice, so there is nothing else to open.
 procedure BuildAgreementPage;
-var
-  NoticeButton: TNewButton;
-  ButtonTop: Integer;
 begin
   WizardForm.LicenseAcceptedRadio.Caption := CustomMessage('OgkConsentAccept');
   WizardForm.LicenseNotAcceptedRadio.Caption := CustomMessage('UiConsentDecline');
@@ -858,55 +837,38 @@ begin
   // This line speaks of a "License Agreement"; the page header (CurPageChanged) says what the page is.
   WizardForm.LicenseLabel1.Visible := False;
   WizardForm.IncTopDecHeight(WizardForm.LicenseMemo, -WizardForm.LicenseMemo.Top);
-  // The button gets its own row between the text and the answers, so no caption is cut.
-  ButtonTop := WizardForm.LicenseAcceptedRadio.Top - ScaleY(6) - WizardForm.NextButton.Height;
-  WizardForm.LicenseMemo.Height := ButtonTop - ScaleY(6) - WizardForm.LicenseMemo.Top;
-  NoticeButton := AddPageButton(WizardForm.LicensePage, CustomMessage('UiFullNotice'), 0, ButtonTop, ScaleX(290));
-  NoticeButton.Anchors := [akLeft, akBottom];
-  NoticeButton.OnClick := @OpenFullNotice;
 end;
 
-// The account page, from top to bottom: a line that says what to do, the list, the box for a typed name, two
-// buttons and the steps.  Only the list grows with the window.  The steps are a scrolling box, so a long
-// translation cannot run out of the page.
+// The account page, from top to bottom: a line that says what to do with the "?" button at its right end, the list,
+// the box for a typed name (only for "another account") and two buttons.  Only the list grows with the window.
 procedure BuildAccountPage;
 var
-  Steps: TNewMemo;
-  CreateButton, RefreshButton: TNewButton;
-  ButtonTop: Integer;
-  StepsText: String;
+  HelpButton, CreateButton, RefreshButton: TNewButton;
+  ButtonTop, ListTop: Integer;
 begin
+  HelpButton := AddPageButton(ChildPage.Surface, '?', ChildPage.SurfaceWidth - ScaleX(25), 0, ScaleX(25));
+  HelpButton.Anchors := [akTop, akRight];
+  HelpButton.OnClick := @ShowAccountHelp;
   ChildPage.SubCaptionLabel.AutoSize := False;
-  ChildPage.SubCaptionLabel.Height := ScaleY(42);  // three lines
+  ChildPage.SubCaptionLabel.SetBounds(0, 0, HelpButton.Left - ScaleX(8), ScaleY(28));  // two lines
 
-  Steps := TNewMemo.Create(WizardForm);
-  Steps.Parent := ChildPage.Surface;
-  Steps.SetBounds(0, ChildPage.SurfaceHeight - ScaleY(84), ChildPage.SurfaceWidth, ScaleY(84));
-  Steps.Anchors := [akLeft, akRight, akBottom];
-  Steps.ReadOnly := True;
-  Steps.WordWrap := True;
-  Steps.ScrollBars := ssVertical;
-  Steps.TabStop := False;
-  StepsText := CustomMessage('UiAccountSteps');
-  StringChangeEx(StepsText, #13#10#13#10, #13#10, True);  // without the empty line all six lines are visible
-  Steps.Text := StepsText;
-
-  ButtonTop := Steps.Top - ScaleY(6) - WizardForm.NextButton.Height;
-  CreateButton := AddPageButton(ChildPage.Surface, CustomMessage('UiAccountCreate'), 0, ButtonTop, ScaleX(204));
+  ButtonTop := ChildPage.SurfaceHeight - WizardForm.NextButton.Height;
+  CreateButton := AddPageButton(ChildPage.Surface, CustomMessage('UiAccountCreate'), 0, ButtonTop, ScaleX(130));
   CreateButton.Anchors := [akLeft, akBottom];
   CreateButton.OnClick := @OpenAccountsPage;
-  RefreshButton := AddPageButton(ChildPage.Surface, CustomMessage('UiAccountRefresh'), ScaleX(212), ButtonTop, ScaleX(204));
+  RefreshButton := AddPageButton(ChildPage.Surface, CustomMessage('UiAccountRefresh'), ScaleX(138), ButtonTop, ScaleX(130));
   RefreshButton.Anchors := [akLeft, akBottom];
   RefreshButton.OnClick := @RefreshAccounts;
 
   AccountEdit := TNewEdit.Create(WizardForm);
   AccountEdit.Parent := ChildPage.Surface;
-  AccountEdit.SetBounds(0, ButtonTop - ScaleY(6) - AccountEdit.Height, ChildPage.SurfaceWidth, AccountEdit.Height);
+  AccountEdit.SetBounds(0, ButtonTop - ScaleY(8) - AccountEdit.Height, ChildPage.SurfaceWidth, AccountEdit.Height);
   AccountEdit.Anchors := [akLeft, akRight, akBottom];
-  AccountEdit.Enabled := False;
 
-  ChildPage.CheckListBox.SetBounds(0, ScaleY(44), ChildPage.SurfaceWidth, AccountEdit.Top - ScaleY(48));
+  ListTop := ScaleY(32);
+  ChildPage.CheckListBox.SetBounds(0, ListTop, ChildPage.SurfaceWidth, AccountEdit.Top - ListTop);
   ChildPage.CheckListBox.OnClickCheck := @AccountRowClicked;
+  AccountRowClicked(nil);
 end;
 
 // The folder page: under the box of the plain text page come our button and a text with the result.
@@ -917,7 +879,7 @@ var
 begin
   BundlePage.Edits[0].OnChange := @FolderEdited;
   BrowseButton := AddPageButton(BundlePage.Surface, CustomMessage('UiBundleBrowse'), BundlePage.Edits[0].Left,
-    BundlePage.Edits[0].Top + BundlePage.Edits[0].Height + ScaleY(8), ScaleX(204));
+    BundlePage.Edits[0].Top + BundlePage.Edits[0].Height + ScaleY(8), ScaleX(130));
   BrowseButton.OnClick := @BrowseForBundle;
 
   StatusTop := BrowseButton.Top + BrowseButton.Height + ScaleY(8);
@@ -949,7 +911,7 @@ begin
   // Page 1: the child's Windows account (required).  A scrolling list of radio buttons; FillAccountList adds the
   // rows when the page is shown.
   ChildPage := CreateInputOptionPage(ModePage.ID, CustomMessage('UiChildTitle'), CustomMessage('UiChildDescription'),
-    OnOneLine(CustomMessage('UiChildLabel')), True, True);
+    CustomMessage('UiChildLabel'), True, True);
   BuildAccountPage;
 
   // Page 2: an optional connection folder (config.toml without keys.json) or developer bundle (config.toml +
