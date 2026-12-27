@@ -1,7 +1,8 @@
-{# security.html — Owner: SV-UI · Task: T-099. Parent two-step verification (SecurityVM). #}
+{# security.html — Owner: SV-UI · Task: T-099, T-113. Parent settings: 2FA (SecurityVM) + Change password placeholder. #}
 {% extends 'base.html' %}
-{% block title %}{{ t('dash.security.title') }} · {{ t('app.name') }}{% endblock %}
+{% block title %}{{ t('dash.nav.settings') }} · {{ t('app.name') }}{% endblock %}
 {% block content %}
+<div class="stack">
 <section
   class="card auth-wrap"
   data-security-root
@@ -147,6 +148,27 @@
     </form>
   </div>
 </section>
+
+<section class="card auth-wrap settings-placeholder" data-change-pw-placeholder>
+  <h2>{{ t('dash.settings.change_pw_title') }}</h2>
+  <p class="muted">{{ t('dash.settings.change_pw_coming_soon') }}</p>
+  <form class="stack" aria-disabled="true">
+    <div class="field">
+      <label for="settings-cur-pw">{{ t('dash.settings.current_pw_label') }}</label>
+      <input id="settings-cur-pw" type="password" autocomplete="current-password" disabled>
+    </div>
+    <div class="field">
+      <label for="settings-new-pw">{{ t('dash.settings.new_pw_label') }}</label>
+      <input id="settings-new-pw" type="password" autocomplete="new-password" disabled>
+    </div>
+    <div class="field">
+      <label for="settings-rep-pw">{{ t('dash.settings.repeat_pw_label') }}</label>
+      <input id="settings-rep-pw" type="password" autocomplete="new-password" disabled>
+    </div>
+    <button class="btn btn-secondary btn-full" type="button" disabled>{{ t('dash.settings.change_pw_submit') }}</button>
+  </form>
+</section>
+</div>
 {% endblock %}
 {% block scripts %}
 <script src="/web/static/security.js" defer></script>
