@@ -956,3 +956,95 @@ def test_nt4_lock_window_plain_text_escapes_html(qapp, tmp_path):
         assert lbl.textFormat() == Qt.TextFormat.PlainText
     assert "<b>Mom</b>" in win.reason_body_label.text()
     win.on_disconnected()
+
+
+def test_nt5_rules_view_opens_retranslates_and_handles_summary(qapp, tmp_path):
+    from datetime import UTC, datetime
+
+    from ogk_core.domain.schedule import Schedule
+
+    _tr, _prefs, app = _make(tmp_path, "vi")
+    views: list[str] = []
+    app.open_view.connect(views.append)
+
+    # Opening before any RulesSummary arrives shows Loading and emits QueryView("rules")
+    app.toggle_popup()
+    app.popup.view_buttons["rules"].click()
+    assert app.popup.isVisible()
+    assert app.popup.stack.currentWidget() is app.popup.rules_view
+    assert views == ["rules"]
+    assert not app.popup.rules_view.empty_label.isHidden()
+    assert app.popup.rules_view.empty_label.text() == _tr.t("common.loading")
+
+    # Timeout before reply switches cleanly to calm waiting text
+    app._on_rules_wait_timeout()
+    assert app.popup.rules_view.empty_label.text() == _tr.t("rules.waiting")
+
+    # Incoming RulesSummary populates all sections and hides empty label
+    wd = Schedule.all_closed().with_range(0, 7 * 60, 21 * 60, True).to_b64()
+    we = Schedule.all_open().to_b64()
+    app.handle(
+        ipc.RulesSummary(
+            quota_weekday_min=90,
+            quota_weekend_min=150,
+            weekday_b64=wd,
+            weekend_b64=we,
+            category_budgets={"games": 45},
+            category_verdicts={"education": "allow", "games": "limit", "adult": "block"},
+            safesearch="strict",
+            set_by="Mẹ",
+            updated_at=datetime(2026, 4, 15, 12, 30, tzinfo=UTC),
+            sites=[ipc.RuleItemView(subject="example-game.test", category="games", verdict="block")],
+            apps=[ipc.RuleItemView(subject="minecraft.exe", category="games", verdict="limit")],
+            sites_hidden=2,
+            apps_hidden=1,
+        )
+    )
+    rv = app.popup.rules_view
+    assert rv.empty_label.isHidden()
+    assert not rv.scroll.isHidden()
+    assert len(rv.section_widgets) == 6
+    assert "Mẹ" in rv.meta_label.text()
+
+    # Live VI -> EN retranslation updates header and sections without re-querying
+    app.switch("en")
+    assert rv.title_label.text() == "My parents' rules"
+    assert rv.back_btn.text() == "← Back"
+    assert views == ["rules"]
+
+    # Back returns to overview; right-click menu opens rules inline too
+    rv.back_btn.click()
+    assert app.popup.stack.currentWidget() is app.popup.overview_page
+    app.popup.hide()
+    app.actions["rules"].trigger()
+    assert app.popup.isVisible()
+    assert app.popup.stack.currentWidget() is rv
+    assert views == ["rules", "rules"]
+    app.popup.hide()
+
+
+def test_nt5_rules_view_plain_text_escapes_html(qapp, tmp_path):
+    from datetime import UTC, datetime
+
+    from ogk_core.domain.schedule import Schedule
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QLabel
+
+    _tr, _prefs, app = _make(tmp_path, "en")
+    app.handle(
+        ipc.RulesSummary(
+            quota_weekday_min=60,
+            quota_weekend_min=120,
+            weekday_b64=Schedule.all_open().to_b64(),
+            weekend_b64=Schedule.all_open().to_b64(),
+            category_verdicts={"games": "block"},
+            safesearch="strict",
+            set_by="<b>Mom</b>",
+            updated_at=datetime(2026, 4, 15, 12, 30, tzinfo=UTC),
+            sites=[ipc.RuleItemView(subject="<b>evil</b>.test", category="games", verdict="block")],
+        )
+    )
+    rv = app.popup.rules_view
+    for lbl in rv.findChildren(QLabel):
+        assert lbl.textFormat() == Qt.TextFormat.PlainText
+    assert "<b>Mom</b>" in rv.meta_label.text()

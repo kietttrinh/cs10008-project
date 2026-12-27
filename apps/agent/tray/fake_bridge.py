@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from datetime import UTC, datetime
 
+from ogk_core.domain.schedule import Schedule
 from ogk_core.protocol import ipc
 
 
@@ -21,6 +22,32 @@ def demo_script() -> Iterator[ipc._Msg]:
             ipc.TodayItem(subject="minecraft.exe", category="games", seconds=1800),
             ipc.TodayItem(subject="msedge.exe", category="uncategorized", seconds=540),
         ]
+    )
+    weekday_sched = Schedule.all_closed()
+    for day in range(5):
+        weekday_sched = weekday_sched.with_range(day, 7 * 60, 21 * 60, True)
+    weekend_sched = Schedule.all_closed()
+    for day in (5, 6):
+        weekend_sched = weekend_sched.with_range(day, 8 * 60, 22 * 60, True)
+    yield ipc.RulesSummary(
+        quota_weekday_min=90,
+        quota_weekend_min=150,
+        weekday_b64=weekday_sched.to_b64(),
+        weekend_b64=weekend_sched.to_b64(),
+        category_budgets={"games": 45, "education": None},
+        category_verdicts={"education": "allow", "games": "limit", "adult": "block"},
+        safesearch="strict",
+        set_by="Mẹ",
+        updated_at=datetime(2026, 4, 15, 12, 30, tzinfo=UTC),
+        sites=[
+            ipc.RuleItemView(subject="example-game.test", category="games", verdict="block"),
+            ipc.RuleItemView(subject="study.example", category="education", verdict="allow"),
+        ],
+        apps=[
+            ipc.RuleItemView(subject="minecraft.exe", category="games", verdict="limit"),
+        ],
+        sites_hidden=2,
+        apps_hidden=0,
     )
     yield ipc.PolicyChanges(
         items=[

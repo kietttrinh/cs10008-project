@@ -10,7 +10,7 @@ from pathlib import Path
 
 from ogk_core.i18n.translator import Translator
 from ogk_core.protocol import ipc
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QGuiApplication, QIcon
 from PySide6.QtWidgets import QApplication, QMenu, QStyle, QSystemTrayIcon
 
@@ -27,12 +27,14 @@ from tray.windows.lock_presenter import LockScreenPresenter
 from tray.windows.lock_window import LockScreenWindow
 from tray.windows.request_dialog import RequestDialog
 from tray.windows.request_presenter import RequestKind, RequestPresenter
+from tray.windows.rules_presenter import RulesPresenter
 from tray.windows.today_presenter import TodayPresenter
 
 VIEW_ACTIONS = ("today", "rules", "changes")
 REQUEST_ACTIONS = ("more_time", "wrong_block")
 LANGS = ("vi", "en")
 LOGO_PATH = Path(__file__).resolve().parent / "assets" / "ogk.png"
+RULES_WAIT_TIMEOUT_MS = 6000
 
 
 def load_tray_icon() -> QIcon:
@@ -62,7 +64,12 @@ class TrayApp(QObject):
         self.tr, self.presenter, self.prefs = tr, presenter, prefs
         self._on_lock = on_lock
         self.today_presenter = TodayPresenter(tr)
+        self.rules_presenter = RulesPresenter(tr)
         self.changes_presenter = ChangesPresenter(tr)
+        self._rules_wait_timer = QTimer(self)
+        self._rules_wait_timer.setSingleShot(True)
+        self._rules_wait_timer.setInterval(RULES_WAIT_TIMEOUT_MS)
+        self._rules_wait_timer.timeout.connect(self._on_rules_wait_timeout)
         tray_icon = load_tray_icon()
         self.icon = QSystemTrayIcon(tray_icon, self)
         self.menu = QMenu()
@@ -71,7 +78,7 @@ class TrayApp(QObject):
         self._build_menu()
         self.icon.setContextMenu(self.menu)
         self.popup = TrayPopup(
-            on_view=self.open_view.emit,
+            on_view=self._emit_open_view,
             on_request=self._on_request_action,
             on_switch_lang=self.switch,
             on_switch_theme=self.switch_theme,
@@ -132,12 +139,23 @@ class TrayApp(QObject):
         """Show inline retryable error when a submitted ChildRequest fails to send."""
         self.request_dialog.show_send_failed(kind)
 
+    def _emit_open_view(self, name: str) -> None:
+        if name == "rules" and not self.rules_presenter.loaded:
+            self._rules_wait_timer.start()
+        self.open_view.emit(name)
+
+    def _on_rules_wait_timeout(self) -> None:
+        if not self.rules_presenter.loaded:
+            self.popup.refresh_rules(self.rules_presenter.mark_wait_timeout())
+
     def _on_menu_view(self, name: str) -> None:
         if name == "today":
             self.popup.show_today_near(self.icon.geometry())
+        elif name == "rules":
+            self.popup.show_rules_near(self.icon.geometry())
         elif name == "changes":
             self.popup.show_changes_near(self.icon.geometry())
-        self.open_view.emit(name)
+        self._emit_open_view(name)
 
     def _on_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
@@ -158,6 +176,7 @@ class TrayApp(QObject):
         self.popup.refresh(self.presenter.popup_snapshot())
         self.blocked_window.retranslate()
         self.popup.refresh_today(self.today_presenter.snapshot())
+        self.popup.refresh_rules(self.rules_presenter.snapshot())
         self.popup.refresh_changes(self.changes_presenter.snapshot())
         self.grace_window.retranslate()
         self.request_dialog.retranslate()
@@ -192,6 +211,9 @@ class TrayApp(QObject):
             self.popup.refresh_today(self.today_presenter.update_status(msg))
         elif isinstance(msg, ipc.TodayReport):
             self.popup.refresh_today(self.today_presenter.update_report(msg))
+        elif isinstance(msg, ipc.RulesSummary):
+            self._rules_wait_timer.stop()
+            self.popup.refresh_rules(self.rules_presenter.update(msg))
         elif isinstance(msg, ipc.PolicyChanges):
             self.popup.refresh_changes(self.changes_presenter.update(msg))
         effect = self.presenter.handle(msg)
