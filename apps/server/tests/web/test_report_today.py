@@ -100,12 +100,21 @@ async def test_f3_2_today_blocked_count_and_no_data_flags(
     assert (vm.has_app_data, vm.has_web_data) == (False, False)  # "no data yet", not 0 minutes
 
 
-async def test_f3_2_today_without_policy_quota_zero_default_tz(db: Database, seed: Seed, today: GetChildToday) -> None:
+async def test_f3_2_today_without_policy_has_no_quota(db: Database, seed: Seed, today: GetChildToday) -> None:
     family = await seed()
     await _row(db, family.child_id, "app_stop", "unknown.exe", 30)
     vm = await today(Actor.parent(family.parent_id), family.child_id)
-    assert vm.quota_sec == 0
+    assert vm.quota_sec is None
     assert vm.top_apps == [UsageItem("unknown.exe", "uncategorized", 30)]
+
+
+async def test_f1_1_zero_quota_is_not_unlimited(
+    db: Database, seed: Seed, add_policy: AddPolicy, today: GetChildToday
+) -> None:
+    family = await seed()
+    await add_policy(family.child_id, 1, body={**BODY, "quota_min": {"weekday": 90, "weekend": 0}})
+    vm = await today(Actor.parent(family.parent_id), family.child_id)
+    assert vm.quota_sec == 0  # Saturday: a saved 0, not "no policy"
 
 
 async def test_f3_2_today_uses_the_policy_tz_for_the_day(

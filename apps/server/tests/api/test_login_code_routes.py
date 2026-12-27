@@ -1,6 +1,6 @@
 """Two-step login over HTTP: ``/auth/login`` → ``GET /login`` → ``/auth/login/code`` (spec T-099 §2.2).
 
-Owner: SV-Server · Task: T-099
+Owner: SV-Server · Task: T-099, T-112
 """
 
 from __future__ import annotations
@@ -16,8 +16,10 @@ from argon2 import PasswordHasher
 from ogk_server.application.ports import EncryptedColumn
 from ogk_server.auth.passwords import PasswordService
 from ogk_server.auth.presession import LOGIN, LOGIN_CODE, PRE_COOKIE
+from ogk_server.infra.account_repos import SqlSessionRepo
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import Parent
+from ogk_server.infra.rate_limit import TokenBucketLimiter
 from sqlalchemy import update
 from structlog.testing import capture_logs
 
@@ -101,6 +103,45 @@ async def test_f5_two_step_login_end_to_end(call: Call, app: FastAPI, clock: Fix
     assert session.status_code == 200
     assert _code(clock) not in str(logs) and ticket not in str(logs)
     _problem(await _code_step(call, app, ticket, _code(clock)), 401, "mfa_session_expired")
+
+
+async def test_f5_login_with_junk_mfa_cookie_is_rate_limited(
+    call: Call, app: FastAPI, clock: FixedClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app.state.parent_ip_limiter = TokenBucketLimiter(2, 60, clock)
+    lookups = 0
+    real = SqlSessionRepo.get_pending
+
+    async def counted(self: SqlSessionRepo, *args: Any) -> Any:
+        nonlocal lookups
+        lookups += 1
+        return await real(self, *args)
+
+    monkeypatch.setattr(SqlSessionRepo, "get_pending", counted)
+    junk = {"Cookie": "__Host-ogk_mfa=junk"}
+    assert [(await call("GET", "/login", headers=junk)).status_code for _ in range(2)] == [200, 200]
+    refused = await call("GET", "/login", headers=junk)
+    assert refused.status_code == 429 and int(refused.headers["retry-after"]) > 0
+    assert lookups == 2  # refused before the database
+
+
+@pytest.mark.parametrize(
+    ("path", "cookie", "taken"),
+    [
+        ("/login", "", 0),
+        ("/login", "__Host-ogk_mfa=junk", 1),
+        ("/login", "ogk_sid=junk", 1),
+        ("/login", "ogk_sid=junk; __Host-ogk_mfa=junk", 1),
+        ("/login?restart=1", "__Host-ogk_mfa=junk", 0),
+    ],
+)
+async def test_f5_login_takes_one_token_per_lookup(
+    call: Call, app: FastAPI, clock: FixedClock, path: str, cookie: str, taken: int
+) -> None:
+    app.state.parent_ip_limiter = TokenBucketLimiter(1, 60, clock)
+    headers = {"Cookie": cookie} if cookie else {}
+    assert (await call("GET", path, headers=headers)).status_code == 200
+    assert (await call("GET", path, headers=headers)).status_code == (429 if taken else 200)
 
 
 async def test_f5_wrong_codes_then_423(call: Call, app: FastAPI, clock: FixedClock) -> None:

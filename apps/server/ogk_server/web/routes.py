@@ -36,6 +36,7 @@ from jinja2 import TemplateNotFound
 from ogk_core.domain.schedule import Schedule
 from ogk_core.i18n.translator import SUPPORTED, Translator
 
+from ogk_server.api.limits import parent_ip_rate_limit
 from ogk_server.application.locale import SetParentLocale
 from ogk_server.application.login import SessionContext
 from ogk_server.application.password_reset import RESET_TTL
@@ -52,7 +53,7 @@ from ogk_server.auth.presession import (
     SIGNUP_REQUEST,
     PreSessionCsrf,
 )
-from ogk_server.auth.sessions import MFA_COOKIE, CsrfFailed, hash_session_id
+from ogk_server.auth.sessions import MFA_COOKIE, SESSION_COOKIE, CsrfFailed, hash_session_id
 from ogk_server.infra.uow import get_read_uow, get_uow
 from ogk_server.web.demo_rules import apply_demo_rule_action
 from ogk_server.web.i18n import (
@@ -273,10 +274,16 @@ async def login_page(
 
 
 async def _login_waits_for_code(request: Request) -> bool:
-    """A live pending second step behind the browser's ``__Host-ogk_mfa`` cookie (read-only)."""
+    """A live pending second step behind the browser's ``__Host-ogk_mfa`` cookie (read-only).
+
+    Any cookie value costs a lookup, so the per-IP bucket comes first (04 §5.6, T-112). With a session
+    cookie ``optional_session`` has already taken this request's token.
+    """
     ticket = request.cookies.get(MFA_COOKIE)
     if not ticket:
         return False
+    if not request.cookies.get(SESSION_COOKIE):
+        await parent_ip_rate_limit(request)
     async with get_read_uow(request) as uow:
         return await uow.sessions.get_pending(hash_session_id(ticket), request.app.state.clock.wall()) is not None
 

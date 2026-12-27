@@ -76,7 +76,7 @@ class ChildTodayVM:
     child_id: str
     name: str
     used_sec: int
-    quota_sec: int
+    quota_sec: int | None  # None: no policy yet; 0: the parent allows no time today (T-112)
     top_apps: list[UsageItem] = field(default_factory=list)
     top_domains: list[UsageItem] = field(default_factory=list)
     blocked_count: int = 0
