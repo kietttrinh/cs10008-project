@@ -11,7 +11,6 @@ from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import pytest
-import structlog
 from argon2 import PasswordHasher
 from ogk_server.application.login import (
     AccountLocked,
@@ -19,6 +18,7 @@ from ogk_server.application.login import (
     InvalidCredentials,
     LoggedIn,
     Logout,
+    MfaRequired,
     NotAuthenticated,
     PasswordLogin,
     new_unknown_account_throttle,
@@ -267,12 +267,34 @@ async def test_reset_blocks_inflight_login_session(
     assert await _sessions(db) == []
 
 
-async def test_f5_totp_account_is_refused_until_t099(db: Database, login: PasswordLogin, parent_id: uuid.UUID) -> None:
-    await _set(db, parent_id, totp_secret_enc="set-by-t099")
-    with structlog.testing.capture_logs() as logs, pytest.raises(InvalidCredentials):
-        await login(EMAIL, RIGHT_PW)
+async def test_f5_totp_account_gets_a_pending_step_not_a_session(
+    db: Database, login: PasswordLogin, current: CurrentSession, clock: FixedClock, parent_id: uuid.UUID
+) -> None:
+    await _set(db, parent_id, totp_secret_enc="sealed", totp_failures=3, failed_logins=2)
+    result = await login(EMAIL, RIGHT_PW)
+    assert isinstance(result, MfaRequired)
+    assert result.ticket not in repr(result)
+    (row,) = await _sessions(db)
+    assert row.mfa_pending
+    assert row.expires_at == clock.wall() + timedelta(minutes=5)
+    with pytest.raises(NotAuthenticated):
+        await current(result.ticket)
+    parent = await _parent(db, parent_id)
+    assert (parent.failed_logins, parent.totp_failures) == (0, 3)  # the password never clears the TOTP counter
+
+
+async def test_f5_totp_turned_on_while_a_login_is_in_flight(
+    db: Database, clock: FixedClock, throttle: UnknownAccountThrottle, parent_id: uuid.UUID
+) -> None:
+    class EnableDuringVerify(PasswordService):
+        async def verify(self, stored: str, password: str) -> tuple[bool, str | None]:
+            result = await super().verify(stored, password)
+            await _set(db, parent_id, totp_secret_enc="sealed")
+            return result
+
+    with pytest.raises(InvalidCredentials):
+        await _login(db, clock, EnableDuringVerify(HASHER), throttle)(EMAIL, RIGHT_PW)
     assert await _sessions(db) == []
-    assert logs == [{"event": "login_totp_not_supported", "parent_id": str(parent_id), "log_level": "warning"}]
 
 
 # --- CurrentSession / Logout -----------------------------------------------------------------

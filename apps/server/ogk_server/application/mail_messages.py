@@ -5,7 +5,7 @@ always ``OGK_PUBLIC_ORIGIN`` (built by the caller). The "password changed" mail 
 cannot be copied into a lookalike phishing mail, and gives the time with its offset and the
 operator's contact. No child data and no IP address in any mail.
 
-Owner: SV-Server · Task: T-085
+Owner: SV-Server · Task: T-085, T-099
 """
 
 from __future__ import annotations
@@ -36,6 +36,10 @@ class MailTexts:
 
     def password_changed(self, to: str, locale: str, when: datetime) -> OutgoingMail:
         return self._mail(to, locale, "password_changed", time=self._time(when), contact=self._contact)
+
+    def totp_disabled(self, to: str, locale: str, when: datetime) -> OutgoingMail:
+        """The operator turned the second step off (T-099); no link, like ``password_changed``."""
+        return self._mail(to, locale, "totp_disabled", time=self._time(when), contact=self._contact)
 
     def _mail(self, to: str, locale: str, purpose: MailPurpose, **params: object) -> OutgoingMail:
         subject = self._tr.t(f"mail.{purpose}.subject", locale=locale)
