@@ -3,7 +3,8 @@ the daily and weekly report (F3.2), the audit log (F4.4).
 
 ``PUT /children/{child_id}/policy`` (T-020), ``POST /children`` and ``POST /enroll-codes`` (T-050),
 ``DELETE /devices/{device_id}/profiles/{child_id}`` (T-094), ``GET /children/{child_id}/report/today`` and
-``/report/week`` (T-041), ``GET /children/{child_id}/audit`` (T-047), ``DELETE /children/{child_id}/data`` (T-046).
+``/report/week`` (T-041), ``GET /children/{child_id}/audit`` (T-047), ``DELETE /children/{child_id}/data`` (T-046),
+``DELETE /children/{child_id}`` (T-111).
 
 Routes are thin: validate the body (Pydantic, ``extra="forbid"``, strict), rate-limit per IP before
 the body is read (300/min), call one use case, return its result. The parent comes from
@@ -11,7 +12,7 @@ the body is read (300/min), call one use case, return its result. The parent com
 client address is audited, never taken from the body. Logs carry ids and outcomes only: never the
 rules, the grids or the parent's name.
 
-Owner: SV-Server · Task: T-020, T-041, T-044, T-046, T-047, T-050, T-094
+Owner: SV-Server · Task: T-020, T-041, T-044, T-046, T-047, T-050, T-094, T-111
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ from ogk_server.api.problems import RateLimited
 from ogk_server.application.children import CreateChild
 from ogk_server.application.command_status import GetCommandStatus
 from ogk_server.application.decide_request import DecideRequest
+from ogk_server.application.delete_child import DeleteChild, Detached
 from ogk_server.application.enroll import IssueEnrollCode
 from ogk_server.application.history import ClearChildHistory, ClearResult
 from ogk_server.application.policy_builder import PolicyBuilder
@@ -327,6 +329,40 @@ async def clear_child_history(
 
     result = await use_case(actor, child_id, ip, on_committed=push)
     return ClearHistoryResponse(devices=result.devices)
+
+
+class DeleteChildResponse(BaseModel):
+    """How many PCs the child was removed from; each still has to clean up (server-only model, T-111)."""
+
+    devices: int
+
+
+def get_delete_child(request: Request, uow: UnitOfWork = Depends(get_uow)) -> DeleteChild:  # noqa: B008
+    state = request.app.state
+    return DeleteChild(uow, state.command_signer, state.clock)
+
+
+@router.delete("/children/{child_id}", status_code=202, response_model=DeleteChildResponse)
+async def delete_child(
+    child_id: uuid.UUID,
+    request: Request,
+    actor: Actor = Depends(current_parent),  # noqa: B008
+    ip: str = Depends(client_ip),
+    use_case: DeleteChild = Depends(get_delete_child),  # noqa: B008
+) -> DeleteChildResponse:
+    """Delete a child's profile for good (F4.1, T-111): 202 ``{devices}``, no request body.
+
+    401 no session; 403 ``csrf_failed``; 404 not your child (also: already deleted); 422 a malformed id; 429
+    too many requests. When this answers, the profile, rules and history are gone from the server; each PC
+    erases its copy when its ``deprovision`` arrives (pushed now, otherwise at its next heartbeat). A failure
+    midway leaves the child listed without PCs: sending the same request again finishes it.
+    """
+
+    def push(detached: Detached) -> None:
+        for device_id, envelope in detached:
+            _deliver_unbind(request, device_id, child_id, envelope)
+
+    return DeleteChildResponse(devices=await use_case(actor, child_id, ip, push))
 
 
 def get_command_status(request: Request, uow: UnitOfWork = Depends(get_read_uow)) -> GetCommandStatus:  # noqa: B008

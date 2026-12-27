@@ -20,7 +20,7 @@ either commits before the delete (and is deleted) or reads the purge row after i
 The profile, policies, bindings, commands, pairing codes and every audit row stay: clearing history
 is not deleting the child (02 §5, T-084 D5).
 
-Owner: SV-Server · Task: T-046
+Owner: SV-Server · Task: T-046, T-111
 """
 
 from __future__ import annotations
@@ -54,6 +54,21 @@ async def open_purge(
     cmd_id = uuid.uuid4()
     await uow.purges.mint(device_id, child_id, None, cmd_id, now)
     return signer.sign_row(PURGE, device_id, child_id, cmd_id, now)
+
+
+async def delete_marked_events(uow: UnitOfWork, child_id: uuid.UUID, batch: int) -> None:
+    """Delete the events of a child marked "clearing", one short transaction per batch.
+
+    Ends when a batch comes back short; the mark refuses new uploads meanwhile, so the loop ends.
+    Shared by "Delete all my child's data" and the deletion of the child (T-111).
+    """
+    while True:
+        async with uow as u:
+            deleted = await u.history.delete_cleared_events(batch, Actor.system(), child_id)
+            await u.commit()
+        if deleted < batch:
+            return
+        await asyncio.sleep(PAUSE_SEC)
 
 
 class PurgeDelivery(SignedRowDelivery):
@@ -114,14 +129,7 @@ class ClearChildHistory:
         return ClearResult(tuple(envelopes), len(envelopes))
 
     async def _delete_events(self, child_id: uuid.UUID) -> None:
-        """Batches until one comes back short; the gate holds new uploads, so the loop ends."""
         try:
-            while True:
-                async with self._uow as uow:
-                    deleted = await uow.history.delete_cleared_events(self._batch, Actor.system(), child_id)
-                    await uow.commit()
-                if deleted < self._batch:
-                    return
-                await asyncio.sleep(PAUSE_SEC)
+            await delete_marked_events(self._uow, child_id, self._batch)
         except Exception:  # not CancelledError: the retention job finishes it; the parent still gets 202
             log.error("child_history_clear_deferred", child_id=str(child_id))

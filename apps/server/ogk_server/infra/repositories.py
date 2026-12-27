@@ -6,7 +6,8 @@ loaded at all; "not yours" and "does not exist" are the same ``NotFound`` (→ 4
 There is deliberately no ``get(child_id)`` without an actor: it cannot be forgotten.
 Repositories return plain records, never ORM rows, so use cases stay free of SQLAlchemy.
 
-Owner: SV-Server · Task: T-006, T-011, T-012, T-020, T-040, T-041, T-044, T-047, T-050, T-094, T-095, T-110
+Owner: SV-Server · Task: T-006, T-011, T-012, T-020, T-040, T-041, T-044, T-047, T-050, T-094, T-095, T-110,
+T-111
 """
 
 from __future__ import annotations
@@ -144,6 +145,11 @@ class SqlChildRepo:
             raise NotFound
         stmt = select(Child.id, Child.display_name_enc, Child.age_preset).where(Child.parent_id == actor.id)
         return [ChildListRow(r.id, r.display_name_enc, r.age_preset) for r in await self._s.execute(stmt)]
+
+    async def delete(self, child_id: uuid.UUID, actor: Actor) -> bool:
+        if actor.role != "parent":
+            raise NotFound  # the operator deletes whole accounts, never one child
+        return await _deleted(self._s, delete(Child).where(Child.id == child_id, Child.parent_id == actor.id)) == 1
 
 
 class SqlDeviceRepo:
@@ -510,9 +516,17 @@ class SqlEnrollCodeRepo:
         if actor.role != "system":
             raise NotFound
         family = select(Child.id).where(Child.parent_id == parent_id)
-        stmt = delete(EnrollCode).where(EnrollCode.child_id.in_(family), EnrollCode.used_at.is_(None))
-        result = cast(CursorResult[Any], await self._s.execute(stmt.execution_options(synchronize_session=False)))
-        return result.rowcount
+        return await _deleted(
+            self._s, delete(EnrollCode).where(EnrollCode.child_id.in_(family), EnrollCode.used_at.is_(None))
+        )
+
+    async def delete_unused_of_child(self, child_id: uuid.UUID, actor: Actor) -> int:
+        if actor.role != "parent":
+            raise NotFound
+        owned = select(Child.id).where(Child.id == child_id, Child.parent_id == actor.id)
+        return await _deleted(
+            self._s, delete(EnrollCode).where(EnrollCode.child_id.in_(owned), EnrollCode.used_at.is_(None))
+        )
 
 
 class SqlRefreshTokenRepo:
@@ -820,6 +834,12 @@ async def _changed_one(session: AsyncSession, stmt: Any) -> bool:
     """Run an UPDATE (ORM objects in the session are refreshed) and say whether one row changed."""
     result = cast(CursorResult[Any], await session.execute(stmt.execution_options(synchronize_session="fetch")))
     return result.rowcount == 1
+
+
+async def _deleted(session: AsyncSession, stmt: Any) -> int:
+    """Run a DELETE without syncing ORM objects (the use case holds none) and return the row count."""
+    result = cast(CursorResult[Any], await session.execute(stmt.execution_options(synchronize_session=False)))
+    return result.rowcount
 
 
 def _command_record(row: Command) -> CommandRecord:

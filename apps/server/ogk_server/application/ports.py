@@ -416,6 +416,13 @@ class ChildRepo(Protocol):
         """All children of ``actor`` in no useful order (parent only, else ``NotFound``)."""
         ...
 
+    async def delete(self, child_id: uuid.UUID, actor: Actor) -> bool:
+        """Delete the child and, by cascade, every row about it (T-111). False if it is not ``actor``'s.
+
+        Parent only, else ``NotFound``. ``device_removal`` and ``audit_log`` rows stay: they hold no foreign key.
+        """
+        ...
+
 
 class ParentRepo(Protocol):
     """Accounts. Login runs before there is an actor, so the login methods take the id it found."""
@@ -1100,6 +1107,10 @@ class EnrollCodeRepo(Protocol):
 
         ``system`` only; any other role raises ``NotFound``.
         """
+        ...
+
+    async def delete_unused_of_child(self, child_id: uuid.UUID, actor: Actor) -> int:
+        """The same for one child of the ``parent`` (T-111); any other role raises ``NotFound``."""
         ...
 
 
