@@ -1,10 +1,10 @@
-{# login.html — Owner: SV-UI · Task: T-025. Parent login view (LoginVM). #}
+{# login.html — Owner: SV-UI · Task: T-025, T-096, T-099. Parent login view (LoginVM). #}
 {% extends 'base.html' %}
-{% block title %}{{ t('dash.login.title') }} · {{ t('app.name') }}{% endblock %}
+{% block title %}{{ t('dash.login.code_title') if vm.require_totp else t('dash.login.title') }} · {{ t('app.name') }}{% endblock %}
 {% block content %}
 <section class="card auth-wrap">
-  <h1>{{ t('dash.login.title') }}</h1>
-  <p class="muted">{{ t('dash.login.subtitle') }}</p>
+  <h1>{{ t('dash.login.code_title') if vm.require_totp else t('dash.login.title') }}</h1>
+  <p class="muted">{{ t('dash.login.code_hint') if vm.require_totp else t('dash.login.subtitle') }}</p>
 
   {% if vm.locked_until %}
   <div class="toast toast-warning" role="alert">
@@ -21,8 +21,11 @@
     action="{{ login_action }}"
     {% if use_api_login %}
     data-api-login="1"
+    data-login-step="{{ 'code' if vm.require_totp else 'password' }}"
     data-next-url="{{ next_url }}"
     data-err-invalid-credentials="{{ t('auth.error.invalid_credentials') }}"
+    data-err-mfa-code-invalid="{{ t('auth.error.mfa_code_invalid') }}"
+    data-err-mfa-session-expired="{{ t('auth.error.mfa_session_expired') }}"
     data-err-account-locked="{{ t('auth.error.account_locked', minutes='{minutes}') }}"
     data-err-rate-limited="{{ t('auth.error.rate_limited', seconds='{seconds}') }}"
     data-err-csrf-failed="{{ t('auth.error.csrf_failed') }}"
@@ -36,6 +39,21 @@
     {% if not use_api_login %}
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     {% endif %}
+    {% if vm.require_totp %}
+    <div class="field">
+      <label for="login-code">{{ t('dash.login.code_label') }}</label>
+      <input
+        id="login-code"
+        name="code"
+        type="text"
+        autocomplete="one-time-code"
+        autocapitalize="characters"
+        spellcheck="false"
+        required
+        maxlength="24"
+      >
+    </div>
+    {% else %}
     <div class="field">
       <label for="login-email">{{ t('dash.login.email') }}</label>
       <input id="login-email" name="email" type="email" autocomplete="username" required maxlength="254">
@@ -44,16 +62,15 @@
       <label for="login-password">{{ t('dash.login.auth_field') }}</label>
       <input id="login-password" name="password" type="password" autocomplete="current-password" required maxlength="128">
     </div>
-    {% if vm.require_totp %}
-    <div class="field">
-      <label for="login-totp">{{ t('dash.login.totp') }}</label>
-      <input id="login-totp" name="totp_code" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required>
-    </div>
     {% endif %}
     <button class="btn btn-primary btn-full" type="submit">{{ t('dash.login.submit') }}</button>
   </form>
 
-  {% if vm.password_reset_available or vm.registration_open %}
+  {% if vm.require_totp %}
+  <div class="auth-links">
+    <a class="auth-link" href="/login?restart=1">{{ t('dash.login.other_account') }}</a>
+  </div>
+  {% elif vm.password_reset_available or vm.registration_open %}
   <div class="auth-links">
     {% if vm.password_reset_available %}
     <a class="auth-link" href="/forgot-password">{{ t('auth.reset.link') }}</a>
