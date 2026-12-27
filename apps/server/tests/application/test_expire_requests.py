@@ -1,6 +1,6 @@
 """ExpireRequests and RequestExpiryWorker: unanswered requests end, an undelivered approval is told once.
 
-Owner: SV-Server · Task: T-048
+Owner: SV-Server · Task: T-048, T-112
 """
 
 from __future__ import annotations
@@ -198,6 +198,22 @@ async def test_nt3_skipped_notices_do_not_keep_the_worker_busy(db: Database, see
     await _unbind(db, family)
     report = await _expire(db, RecordingPusher(), batch=1)()
     assert report == ExpiryReport(expired=0, notices=0, more=False)
+
+
+async def test_nt3_approval_ended_by_unbinding_still_sends_not_delivered_after_rebind(db: Database, seed: Seed) -> None:
+    """Unbinding stores ``expired`` on the grant (T-112); the child is still told once it is bound again."""
+    family = await seed()
+    await _undelivered_approval(db, family)
+    await _unbind(db, family)
+    async with SqlUnitOfWork(db.sessions, FixedClock(NOW)) as uow:
+        assert await uow.commands.expire_pending(family.device_id, family.child_id) == 1
+        await uow.commit()
+    assert (await _expire(db, RecordingPusher())()).notices == 0  # the PC does not serve the child
+    async with SqlUnitOfWork(db.sessions, FixedClock(NOW)) as uow:
+        assert await uow.profiles.bind(family.device_id, family.child_id, NOW)
+        await uow.commit()
+    assert (await _expire(db, RecordingPusher())()).notices == 1
+    assert (await _expire(db, RecordingPusher())()).notices == 0
 
 
 # ---- worker ------------------------------------------------------------------------------------

@@ -23,7 +23,7 @@ log = structlog.get_logger(__name__)
 Sleep = Callable[[float], Awaitable[None]]
 
 STARTUP_DAYS = 90
-HOURLY_DAYS = 8  # an event up to 7 days old can touch 8 local dates, today included (T-112)
+HOURLY_DAYS = 8  # an event 7 days old touches 8 local dates; a midnight before the round is not covered (T-112)
 DEFAULT_DAYS = 2
 WEEK_EVERY = 12  # rounds at the default 300 s = 1 hour; the worker derives it from its interval
 STARTUP_DELAY_SEC = 45.0  # agents retry within about 30-60 s of a server restart (backoff)

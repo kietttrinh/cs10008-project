@@ -1011,7 +1011,7 @@ class SqlRequestRepo:
                 ChildRequest.status == "approved",
                 ChildRequest.notice_cmd_id.is_(None),
                 Command.kind == "add_minutes",
-                Command.status == "pending",
+                Command.status != "acked",  # "pending", or "expired" by an unbinding (T-112)
                 Command.not_after < before,
                 Command.device_id.in_(select(Device.id).where(Device.status == "active")),
                 # the PC still serves the child (T-094): an unbound child is never rescanned (review #142)
