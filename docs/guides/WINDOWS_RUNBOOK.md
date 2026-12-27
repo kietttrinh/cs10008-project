@@ -44,11 +44,11 @@ Máy chủ và service vẫn tiếp tục chạy dù ai đang đăng nhập. Nh�
 | Ghép nối bằng mã (mục 5) | T-109 |
 | "Xin thêm giờ" ("Ask for more time", mục 6.3) | T-100 (phía service) **và** T-049 (hộp thoại phía trẻ gửi số phút và lý do) |
 | Màn hình khóa riêng của OGK thay cho màn hình khóa Windows (mục 6.2) | T-080 và bản sửa đóng gói T-060 |
-| "Bố mẹ đã thay đổi gì" ("What my parents changed", mục 6.7) | T-098 và T-077 |
+| "Bố mẹ đã thay đổi gì" ("What my parents changed", mục 6.7) | T-098, T-077 và T-075 (lệnh khóa, mở khóa, cộng phút) |
 | Trang web phụ huynh dùng dữ liệu thật (mục 6.10) | T-104 |
 | Nhiều trẻ dùng chung một máy (mục 7) | T-084, T-109 và đường dẫn phía máy chủ của T-110 |
 
-Hiện tại T-049, T-077, T-080, T-104 và T-110 đã được gộp vào `main`; còn T-060 (đóng gói), T-084, T-098, T-100 và T-109 đi kèm nhánh này. Hãy build từ `main` sau khi tất cả các phần trên đã được gộp; lệnh `git log --oneline -60` cho thấy các phần đã có trong mã nguồn. Nếu thiếu phần nào, hãy bỏ qua bước tương ứng và ghi "not in this build" vào mục 11. Chạy thử trên bản build cũ sẽ phát sinh lỗi rất dễ nhầm với lỗi chương trình.
+Tất cả các phần trên đã có trong `main`, nên hãy build từ `main` mới nhất; lệnh `git log --oneline -60` cho thấy các phần đã có trong mã nguồn. Nếu thiếu phần nào, hãy bỏ qua bước tương ứng và ghi "not in this build" vào mục 11. Chạy thử trên bản build cũ sẽ phát sinh lỗi rất dễ nhầm với lỗi chương trình.
 
 ## 2. Chuẩn bị máy tính (làm một lần, 15 phút)
 
@@ -415,7 +415,7 @@ ogk console app An notepad.exe $hash games block
 1. `[kid]` Nhấp biểu tượng khay OGK, mở `"Hôm nay em đã dùng gì"` ("What I used today") và `"Bố mẹ đã thay đổi gì"` ("What my parents changed"). Thử đổi ngôn ngữ khay sang tiếng Anh rồi chuyển lại tiếng Việt.
 2. `[parent]` Chạy `ogk console report An` và `ogk console audit An`.
 
-**Phải thấy:** Trẻ thấy đúng các luật vừa đặt ở các bước trên (hạn mức, lịch, trang web, ứng dụng) kèm thời gian và tên người đặt. Phía phụ huynh cũng thấy cùng dữ kiện đó trong `audit`. Lệnh khóa, mở khóa và cộng phút (mục 6.3, 6.4) luôn có trong `audit` của phụ huynh, nhưng chỉ hiện ở phía trẻ khi bản build đã có phần bổ sung của T-075 (issue #186). Hãy chỉ rõ cho hội đồng thấy những gì **không hề tồn tại** trong dữ liệu: không có đường dẫn URL đầy đủ, không có tiêu đề cửa sổ, không có nội dung tin nhắn hay văn bản.
+**Phải thấy:** Trẻ thấy đúng các luật vừa đặt ở các bước trên (hạn mức, lịch, trang web, ứng dụng) kèm thời gian và tên người đặt. Phía phụ huynh cũng thấy cùng dữ kiện đó trong `audit`. Lệnh khóa, mở khóa và cộng phút (mục 6.3, 6.4) cũng hiện ở cả hai phía. Hãy chỉ rõ cho hội đồng thấy những gì **không hề tồn tại** trong dữ liệu: không có đường dẫn URL đầy đủ, không có tiêu đề cửa sổ, không có nội dung tin nhắn hay văn bản.
 
 ### 6.8 D5: hoạt động khi mất mạng và đồng bộ không trùng lặp (F4.6, xem thêm mục 8)
 
