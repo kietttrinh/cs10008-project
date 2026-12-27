@@ -32,13 +32,28 @@ def _extract_csrf(html: str) -> str:
     return match.group(1)
 
 
-def test_f3_2_report_presenter_handles_zero_quota_and_bad_ts() -> None:
+@pytest.mark.parametrize(
+    ("used_sec", "quota_sec", "pct", "text"),
+    [
+        (600, 0, 100, "10 / 0 min"),
+        (0, 0, 0, "0 / 0 min"),
+        (600, None, 0, "No daily limit set"),
+        (600, 1200, 50, "10 / 20 min"),
+    ],
+)
+def test_f1_1_zero_quota_bar(used_sec: int, quota_sec: int | None, pct: int, text: str) -> None:
+    """A quota of 0 is the strictest limit: any use fills the bar (T-112 D1)."""
+    disp = present_today(ChildTodayVM("c1", "An", used_sec, quota_sec), Translator(locale="en"))
+    assert (disp.quota_pct, disp.quota_text) == (pct, text)
+
+
+def test_f3_2_report_presenter_handles_no_quota_and_bad_ts() -> None:
     tr = Translator(locale="en")
     vm = ChildTodayVM(
         child_id="c1",
         name="An",
         used_sec=600,
-        quota_sec=0,
+        quota_sec=None,
         blocked_count=0,
         pending_requests=[
             RequestVM(

@@ -1,8 +1,9 @@
 """``GetCommandStatus`` use case: what happened to a command, for the parent's dashboard (spec T-044 D6).
 
 Read only. The device must be one the parent owns and the command one of that device (``NotFound``
-otherwise, a 404). ``expired`` is computed here: no job rewrites old rows, so a ``pending`` command
-whose ``not_after`` has passed is reported as ``expired`` (the PC never ran it, or its ack is lost).
+otherwise, a 404). An unbinding stores ``expired`` (T-112); otherwise it is computed here, because no job
+rewrites old rows: a ``pending`` command whose ``not_after`` has passed is reported as ``expired`` (the PC
+never ran it, or its ack is lost).
 A late ack still turns the row into ``acked`` (``AckCommand``), so the real outcome wins.
 
 Owner: SV-Server · Task: T-044

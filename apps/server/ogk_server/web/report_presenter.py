@@ -58,7 +58,7 @@ class TodayDisplay:
     domains_label: str
     is_today: bool
     used_min: int
-    quota_min: int
+    quota_min: int | None  # None: no policy yet
     quota_pct: int
     used_text: str
     quota_text: str
@@ -287,23 +287,25 @@ def _day_labels(vm: ChildTodayVM, tr: Translator) -> dict[str, str]:
     }
 
 
+def _quota_bar(used_sec: int, quota_sec: int | None, tr: Translator) -> tuple[int, str]:
+    """Bar percentage and text. ``None`` is "no limit"; with a quota of 0 any use fills the bar (T-112)."""
+    if quota_sec is None:
+        return 0, tr.t("dash.reports.no_quota")
+    pct = min(100, round(used_sec * 100 / quota_sec)) if quota_sec > 0 else 100 * (used_sec > 0)
+    used, quota = tr.number(_sec_to_min(used_sec)), tr.number(_sec_to_min(quota_sec))
+    return pct, tr.t("dash.reports.quota_of", used=used, quota=quota)
+
+
 def present_today(vm: ChildTodayVM, tr: Translator, zone: tzinfo | None = None) -> TodayDisplay:
     """Build translated display fields for ``child.html`` / ``_today.html`` / ``_requests.html``."""
     used_min = _sec_to_min(vm.used_sec)
-    quota_min = _sec_to_min(vm.quota_sec)
-    pct = min(100, round(vm.used_sec * 100 / vm.quota_sec)) if vm.quota_sec > 0 else 0
-    used_str = tr.number(used_min)
-    quota_text = (
-        tr.t("dash.reports.quota_of", used=used_str, quota=tr.number(quota_min))
-        if vm.quota_sec > 0
-        else tr.t("dash.reports.no_quota")
-    )
-    minutes_text = tr.t("dash.reports.minutes_short", value=used_str)
+    pct, quota_text = _quota_bar(vm.used_sec, vm.quota_sec, tr)
+    minutes_text = tr.t("dash.reports.minutes_short", value=tr.number(used_min))
     return TodayDisplay(
         **_day_labels(vm, tr),
         is_today=vm.is_today,
         used_min=used_min,
-        quota_min=quota_min,
+        quota_min=None if vm.quota_sec is None else _sec_to_min(vm.quota_sec),
         quota_pct=pct,
         used_text=minutes_text if vm.has_app_data else tr.t("dash.reports.no_data"),
         quota_text=quota_text,
