@@ -89,6 +89,15 @@ def outbox(tmp_path: Path) -> Iterator[Outbox]:
         box.close()
 
 
+async def _wait_for_saved(store: RequestStore, count: int) -> None:
+    """Wait until `count` requests are on disk. The service saves in the background, and a busy disk is slow."""
+    for _ in range(500):  # at least 5 seconds
+        if len(store.load()) == count:
+            return
+        await asyncio.sleep(0.01)
+    pytest.fail(f"{count} saved requests expected, {len(store.load())} found")
+
+
 async def test_requests_start_drops_only_unbound_children(tmp_path: Path) -> None:
     store = RequestStore(tmp_path / "requests.json")
     req_a = _stored(CHILD_A)
@@ -229,8 +238,7 @@ async def test_sibling_tray_never_sees_other_child_answers_and_scoped_clear(tmp_
         await bus.publish(ActiveProfileChanged(CHILD_A, resolved=True))
         await bus.publish(TrayConnected(session_id=1))
         await bus.publish(ChildRequested("more_time", "", 15, "homework", session_id=1))
-        await asyncio.sleep(0.05)
-        assert len(store.load()) == 1
+        await _wait_for_saved(store, 1)
         eid_a = store.load()[0].eid
 
         # Switch to CHILD_B in session 2 -> replay must NOT show CHILD_A's request to session 2!
@@ -242,8 +250,7 @@ async def test_sibling_tray_never_sees_other_child_answers_and_scoped_clear(tmp_
 
         # CHILD_B can also file a more_time request (not blocked by CHILD_A's pending request)
         await bus.publish(ChildRequested("more_time", "", 20, "homework", session_id=2))
-        await asyncio.sleep(0.05)
-        assert len(store.load()) == 2
+        await _wait_for_saved(store, 2)
 
         # Parent decides CHILD_A's request while CHILD_B is at the console -> session 2 must NOT see it!
         answers.clear()
