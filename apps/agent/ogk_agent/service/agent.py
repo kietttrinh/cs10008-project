@@ -302,7 +302,7 @@ def build_production_agent(
         at_console = _child_at_console(meter, identity_current) if directory.paired else None
         log_source: RuleChangeStore | LogPicker = RuleChangeStore(ctx.data_dir / RULE_CHANGES_FILENAME)
         if at_console is not None and resolver is not None:
-            confirmed = _confirmed_child(directory, at_console, session_child(directory, resolver))
+            confirmed = _confirmed_child(directory, at_console, _settled_child(directory, resolver))
             log_source = _child_log(directory, confirmed)
             rules = _parent_rules(lambda session: engine.policy_of(child) if (child := confirmed(session)) else None)
         else:
@@ -383,6 +383,16 @@ def _windows_tray(
 def _child_at_console(meter: ScreenTimeMeter, identity_current: Callable[[], bool]) -> Callable[[], str | None]:
     """The child a tray report belongs to: none for a parent or while unresolved."""
     return lambda: meter.active_child if identity_current() else None
+
+
+def _settled_child(directory: ChildDirectory, resolver: ProfileResolver) -> Callable[[int], str | None]:
+    """The child of a session, but nobody while the account is looked up again.
+
+    A new binding starts a lookup, and the previous answer stays published until it ends. Without
+    this check the account that has just lost a child could still read that child's rules (T-115).
+    """
+    child_of = session_child(directory, resolver)
+    return lambda session_id: None if resolver.busy else child_of(session_id)
 
 
 def _confirmed_child(
