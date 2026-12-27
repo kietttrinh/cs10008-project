@@ -66,7 +66,7 @@ from ogk_server.infra.db import SCHEMA_REVISION, Database
 from ogk_server.infra.event_quota import DailyEventQuota
 from ogk_server.infra.field_cipher import AesGcmFieldCipher
 from ogk_server.infra.logging_setup import configure_logging
-from ogk_server.infra.mail import smtp_sender
+from ogk_server.infra.mail import is_gmail, smtp_sender
 from ogk_server.infra.nudger import HubPolicyNudger
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.rate_limit import TokenBucketLimiter
@@ -255,6 +255,8 @@ def _wire_mail(state: State, settings: Settings, clock: Clock) -> None:
         log.warning("registration_closed_no_smtp")  # the email cannot be proven without mail (§3.4)
     state.mailer = smtp_sender(settings, clock)
     state.mail_outbox = None if state.mailer is None else MailOutbox(state.mailer)  # jobs never wait for SMTP
+    # notices outside the signup and reset flows: never through Gmail (T-113 D1)
+    state.notice_outbox = None if is_gmail(settings.smtp_host) else state.mail_outbox
     state.mail_texts = MailTexts(settings.mail_timezone, settings.operator_contact or "")
     state.mail_jobs = MailJobQueue()
     state.signup_quota = MailQuota("signup", settings.mail_quota_signup_day)

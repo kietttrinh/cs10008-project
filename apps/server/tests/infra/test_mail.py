@@ -32,6 +32,7 @@ from ogk_server.infra.mail import (
     SmtpMailSender,
     build_message,
     ehlo_name,
+    is_gmail,
     retry_jitter,
     smtp_deliver,
     tls_context,
@@ -541,3 +542,18 @@ def test_message_id_has_no_pid_or_time() -> None:
     """Nit: ``make_msgid`` puts the PID and a timestamp in ``Message-ID``."""
     local = build_message("ogk@example.test", MAIL, START)["Message-ID"][1:].split("@")[0]
     assert re.fullmatch(r"[0-9a-f]{32}", local)
+
+
+@pytest.mark.parametrize(
+    ("host", "gmail"),
+    [
+        ("smtp.gmail.com", True),
+        ("SMTP.Gmail.com.", True),
+        ("smtp-relay.gmail.com", True),
+        ("mail.ogk.test", False),
+        ("notgmail.com", False),
+        (None, False),
+    ],
+)
+def test_f5_is_gmail(host: str | None, gmail: bool) -> None:
+    assert is_gmail(host) is gmail

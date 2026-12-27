@@ -59,3 +59,13 @@ async def test_f2_4_server_does_not_start_with_a_broken_catalog(settings: Settin
     with pytest.raises(CatalogError, match="line 2"):
         async with app.router.lifespan_context(app):
             pass
+
+
+@pytest.mark.parametrize(("host", "notices"), [("mail.ogk.test", True), ("smtp.gmail.com", False), (None, False)])
+async def test_f5_notice_mail_never_goes_through_gmail(settings: Settings, host: str | None, notices: bool) -> None:
+    """The team's only third-party exception is signup and password-reset mail (CLAUDE.md, PRIVACY section 2)."""
+    mail = {"smtp_host": host, "smtp_from": "ogk@ogk.test", "operator_contact": "0123"} if host else {}
+    app = create_app(settings.model_copy(update=mail))
+    async with app.router.lifespan_context(app):
+        assert (app.state.mail_outbox is not None) is (host is not None)
+        assert (app.state.notice_outbox is not None) is notices

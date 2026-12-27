@@ -27,7 +27,7 @@ Delivery is **at least once**: a ``250`` lost after the final dot (a disconnect,
 the same message (same ``Message-ID`` and link) can arrive up to four times. That is harmless: the
 link is single-use, and a mail client groups the copies by ``Message-ID``.
 
-Owner: SV-Server · Task: T-085
+Owner: SV-Server · Task: T-085, T-113
 """
 
 from __future__ import annotations
@@ -261,6 +261,15 @@ def smtp_sender(settings: Settings, clock: Clock) -> SmtpMailSender | None:
         ehlo_name=ehlo_name(settings.public_origin),
     )
     return SmtpMailSender(config, clock)
+
+
+def is_gmail(host: str | None) -> bool:
+    """Google's SMTP servers: ``smtp.gmail.com``, ``smtp-relay.gmail.com`` and their other names.
+
+    The team's only third-party exception covers signup and password-reset mail: no other mail may
+    go through these (CLAUDE.md, PRIVACY section 2)."""
+    name = (host or "").lower().rstrip(".")
+    return name.endswith((".gmail.com", ".googlemail.com", ".google.com"))
 
 
 def _permanent(error: Exception) -> bool:
