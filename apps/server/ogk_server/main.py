@@ -30,6 +30,7 @@ from ogk_server.api.problems import install_problem_handlers, problem
 from ogk_server.api.v1.agent import router as agent_router
 from ogk_server.api.v1.auth import login_router as auth_login_router
 from ogk_server.api.v1.auth import router as auth_router
+from ogk_server.api.v1.change_password import router as change_password_router
 from ogk_server.api.v1.parent import router as parent_router
 from ogk_server.api.v1.password_reset import confirm_router as reset_confirm_router
 from ogk_server.api.v1.password_reset import request_router as reset_request_router
@@ -66,7 +67,7 @@ from ogk_server.infra.db import SCHEMA_REVISION, Database
 from ogk_server.infra.event_quota import DailyEventQuota
 from ogk_server.infra.field_cipher import AesGcmFieldCipher
 from ogk_server.infra.logging_setup import configure_logging
-from ogk_server.infra.mail import smtp_sender
+from ogk_server.infra.mail import is_gmail, smtp_sender
 from ogk_server.infra.nudger import HubPolicyNudger
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.rate_limit import TokenBucketLimiter
@@ -108,6 +109,7 @@ EVENTS_BURST = 10
 LOGIN_PER_MINUTE = 10  # 04 §5.2, /auth/login only
 PARENT_IP_PER_MINUTE = 300  # parent API before authentication (spec T-050 Q6)
 SESSION_PER_MINUTE = 60  # parent API per session after authentication
+CHANGE_PASSWORD_PER_HOUR = 10  # per account, whatever the session: each change can cost a mail (T-114)
 SIGNUP_CONFIRM_PER_MINUTE = 10
 RESET_REQUEST_PER_MINUTE = 5  # spec T-085 §2.2
 RESET_CONFIRM_PER_MINUTE = 10  # the /auth/* figure of 04 §5.2 (spec T-085 §3.8)
@@ -155,6 +157,7 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
     app.include_router(auth_router, prefix="/api/v1")
     app.include_router(login_code_router, prefix="/api/v1")
     app.include_router(totp_router, prefix="/api/v1")
+    app.include_router(change_password_router, prefix="/api/v1")
     app.include_router(signup_request_router, prefix="/api/v1")
     app.include_router(signup_confirm_router, prefix="/api/v1")
     app.include_router(reset_request_router, prefix="/api/v1")
@@ -255,6 +258,8 @@ def _wire_mail(state: State, settings: Settings, clock: Clock) -> None:
         log.warning("registration_closed_no_smtp")  # the email cannot be proven without mail (§3.4)
     state.mailer = smtp_sender(settings, clock)
     state.mail_outbox = None if state.mailer is None else MailOutbox(state.mailer)  # jobs never wait for SMTP
+    # notices outside the signup and reset flows: never through Gmail (T-114 D1)
+    state.notice_outbox = None if is_gmail(settings.smtp_host) else state.mail_outbox
     state.mail_texts = MailTexts(settings.mail_timezone, settings.operator_contact or "")
     state.mail_jobs = MailJobQueue()
     state.signup_quota = MailQuota("signup", settings.mail_quota_signup_day)
@@ -301,6 +306,7 @@ def _wire_limiters(state: State, clock: Clock) -> None:
     state.login_limiter = TokenBucketLimiter(capacity=LOGIN_PER_MINUTE, period_sec=60, clock=clock)
     state.parent_ip_limiter = TokenBucketLimiter(capacity=PARENT_IP_PER_MINUTE, period_sec=60, clock=clock)
     state.session_limiter = TokenBucketLimiter(capacity=SESSION_PER_MINUTE, period_sec=60, clock=clock)
+    state.change_password_limiter = TokenBucketLimiter(capacity=CHANGE_PASSWORD_PER_HOUR, period_sec=3600, clock=clock)
 
 
 def _start_renewal(app: FastAPI, settings: Settings) -> asyncio.Task[None] | None:
