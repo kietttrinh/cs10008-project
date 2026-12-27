@@ -19,7 +19,7 @@ from ogk_server.application.ports import UnitOfWork
 from ogk_server.application.reports import zone_of
 from ogk_server.auth.deps import current_session
 from ogk_server.infra.uow import get_read_uow
-from ogk_server.web.nav import NavUrls, urls_for
+from ogk_server.web.nav import PROFILES, NavUrls, urls_for
 from ogk_server.web.pages import DashboardPageRoute, Page, dashboard_page
 from ogk_server.web.viewmodels import LayoutVM, SecurityVM
 
@@ -63,7 +63,7 @@ async def security_page(
         urls = urls_for(first_id, "today", [child.id for child in page.children])
         layout = LayoutVM(page.children, None, "en" if page.locale == "en" else "vi")
     else:
-        urls = NavUrls(today="/", week="/", schedule="/", rules="/", security="/security")
+        urls = NavUrls(today="", week="", schedule="", rules="", profiles=PROFILES, security="/security")
         layout = LayoutVM([], None, "en" if page.locale == "en" else "vi")
     return page.render(
         "security.html",

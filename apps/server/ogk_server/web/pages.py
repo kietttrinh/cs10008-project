@@ -13,14 +13,14 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Coroutine
-from dataclasses import asdict
-from datetime import date, tzinfo
+from datetime import date, datetime, tzinfo
 from typing import Any
 from urllib.parse import urlencode
 
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
+from ogk_core.i18n.translator import Translator
 
 from ogk_server.api.limits import limited_before_the_body, parent_ip_rate_limit
 from ogk_server.api.problems import RateLimited
@@ -31,7 +31,7 @@ from ogk_server.auth.deps import current_parent, current_session
 from ogk_server.infra.uow import get_read_uow
 from ogk_server.web.children import ListChildren
 from ogk_server.web.i18n import apply_i18n_headers, current_next_url, request_locale, tr_for
-from ogk_server.web.nav import HOME, PROFILES, Section, page_url, safe_page_after_login, urls_for
+from ogk_server.web.nav import HOME, PROFILES, NavUrls, Section, page_url, safe_page_after_login, urls_for
 from ogk_server.web.profiles_page import GetChildProfiles
 from ogk_server.web.report_presenter import (
     build_day_strip,
@@ -44,7 +44,7 @@ from ogk_server.web.reports import GetChildToday, GetWeekReport, ListPendingRequ
 from ogk_server.web.routes import schedule_matrix, templates
 from ogk_server.web.rules_page import GetRulesPage
 from ogk_server.web.schedule_settings import GetScheduleSettings
-from ogk_server.web.viewmodels import ChildSummaryVM, LayoutVM
+from ogk_server.web.viewmodels import ChildSummaryVM, LayoutVM, ProfilesPageVM
 
 NO_STORE = {"Cache-Control": "no-store"}
 
@@ -138,24 +138,95 @@ async def dashboard_page(
     return Page(request, session, await ListChildren(uow, request.app.state.field_cipher)(actor))
 
 
+def _fmt_local_dt(raw: str, tr: Translator, zone: tzinfo) -> str:
+    if not raw:
+        return "—"
+    try:
+        at = datetime.fromisoformat(raw)
+        return tr.dt(at.astimezone(zone) if at.tzinfo is not None else at)
+    except (ValueError, OverflowError, OSError):
+        return raw
+
+
+def _present_profiles(vm: ProfilesPageVM, tr: Translator) -> dict[str, Any]:
+    """Format ``ProfilesPageVM`` timestamps in ``vm.tz`` and numbered PC names for ``_profiles.html``."""
+    zone = zone_of(vm.tz)
+    children = [
+        {
+            "id": child.id,
+            "name": child.name,
+            "age_preset": child.age_preset,
+            "pcs": [
+                {
+                    "device_id": pc.device_id,
+                    "number": pc.number,
+                    "pc_name": tr.t("dash.profiles.pc_name", number=pc.number, name=child.name),
+                    "online": pc.online,
+                    "last_seen_text": _fmt_local_dt(pc.last_seen, tr, zone),
+                    "only_child": pc.only_child,
+                }
+                for pc in child.pcs
+            ],
+        }
+        for child in vm.children
+    ]
+    cleanups = [
+        {
+            "device_id": item.device_id,
+            "row_text": (
+                tr.t("dash.profiles.cleanup_row", name=item.child_name, when=_fmt_local_dt(item.removed_at, tr, zone))
+                if item.child_name
+                else tr.t("dash.profiles.cleanup_row_deleted", when=_fmt_local_dt(item.removed_at, tr, zone))
+            ),
+        }
+        for item in vm.cleanups
+    ]
+    return {"children": children, "cleanups": cleanups, "at_limit": len(vm.children) >= vm.child_limit}
+
+
 @router.get("/", response_model=None)
 async def home(page: Page = Depends(dashboard_page)) -> Response:  # noqa: B008
-    """The first child's day; a parent without a child sees an empty page (profiles are made in T-095)."""
+    """The first child's day; a parent without a child lands on the Child Profiles page (T-095)."""
     if not page.children:
-        return page.render("no_children.html", hide_nav=True)
+        return RedirectResponse(PROFILES, status_code=303, headers=NO_STORE)
     return RedirectResponse(page_url(page.children[0].id, "today"), status_code=303, headers=NO_STORE)
 
 
-@router.get(PROFILES)
+@router.get(PROFILES, response_class=HTMLResponse)
 async def profiles_page(
     request: Request,
+    page: Page = Depends(dashboard_page),  # noqa: B008
     actor: Actor = Depends(current_parent),  # noqa: B008
     uow: UnitOfWork = Depends(get_read_uow),  # noqa: B008
-) -> JSONResponse:
-    """The family's children, their PCs and the PCs still cleaning up (F4.1): ``ProfilesPageVM`` as JSON."""
-    # TODO(SV-UI): render profiles.html with this view model (T-095, second PR)
+) -> HTMLResponse:
+    """The family's children, their PCs and the PCs still cleaning up (F4.1, T-095)."""
     vm = await GetChildProfiles(uow, request.app.state.field_cipher, request.app.state.clock)(actor)
-    return JSONResponse(asdict(vm), headers=NO_STORE)
+    urls = (
+        urls_for(page.children[0].id, "today", [c.id for c in page.children])
+        if page.children
+        else NavUrls(today="", week="", schedule="", rules="", profiles=PROFILES, security="/security")
+    )
+    layout = LayoutVM(page.children, "", "en" if page.locale == "en" else "vi")
+    return page.render(
+        "profiles.html",
+        urls=urls,
+        layout=layout,
+        active_nav="profiles",
+        vm=vm,
+        display=_present_profiles(vm, page.tr),
+    )
+
+
+@router.get(f"{PROFILES}/list-panel", response_class=HTMLResponse)
+async def profiles_list_panel(
+    request: Request,
+    page: Page = Depends(dashboard_page),  # noqa: B008
+    actor: Actor = Depends(current_parent),  # noqa: B008
+    uow: UnitOfWork = Depends(get_read_uow),  # noqa: B008
+) -> HTMLResponse:
+    """Rendered children + pending clean-ups panel alone for live refresh & pairing poll (T-095)."""
+    vm = await GetChildProfiles(uow, request.app.state.field_cipher, request.app.state.clock)(actor)
+    return page.render("_profiles.html", vm=vm, display=_present_profiles(vm, page.tr))
 
 
 @router.get("/children/{child_id}/schedule", response_class=HTMLResponse)
