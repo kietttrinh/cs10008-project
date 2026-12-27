@@ -43,7 +43,14 @@ from fastapi import (
 from fastapi.responses import JSONResponse
 from ogk_core.crypto.signing import sign
 from ogk_core.domain.events import UsageEvent
-from ogk_core.protocol.messages import EventBatch, EventBatchReceipt, Heartbeat, HeartbeatResponse, SignedEnvelope
+from ogk_core.protocol.messages import (
+    ChildRequestUpload,
+    EventBatch,
+    EventBatchReceipt,
+    Heartbeat,
+    HeartbeatResponse,
+    SignedEnvelope,
+)
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 log = structlog.get_logger()
@@ -62,15 +69,6 @@ class CommandAckIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     result: Literal["done", "rejected"]
     code: str = Field(default="", max_length=64)
-
-
-class ChildRequestIn(BaseModel):
-    """Payload sent by the agent when the child asks for time or reports a wrong block."""
-
-    model_config = ConfigDict(extra="forbid")
-    kind: Literal["more_time", "wrong_block"]
-    subject: str = Field(min_length=1, max_length=253)
-    minutes: int = Field(default=0, ge=0, le=480)
 
 
 class TokenRefreshIn(BaseModel):
@@ -372,6 +370,13 @@ class DevServerState:
         return state
 
 
+def _problem(code_status: int, code: str) -> JSONResponse:
+    """An RFC 7807 answer like the real server's: the agent tells a refusal from a missing route by this type."""
+    return JSONResponse(
+        {"status": code_status, "code": code}, status_code=code_status, media_type="application/problem+json"
+    )
+
+
 def _require_device(state: DevServerState, auth_header: str | None) -> DeviceRecord:
     device = state.authenticate_access(auth_header)
     if device is None:
@@ -511,21 +516,27 @@ def _register_ack_route(router: APIRouter, state: DevServerState) -> None:
 def _register_request_auth_ws_routes(router: APIRouter, state: DevServerState) -> None:
     """Register child requests, refresh token rotation, and agent WebSocket routes."""
 
-    @router.post("/requests", status_code=status.HTTP_201_CREATED)
+    @router.post("/requests")
     async def create_request(
-        body: ChildRequestIn,
+        request: Request,
         authorization: Annotated[str | None, Header()] = None,
-    ) -> dict[str, str]:
+    ) -> JSONResponse:
         device = _require_device(state, authorization)
-        state.child_requests.append(
-            {
-                "device_id": str(device.device_id),
-                "child_id": str(device.child_id),
-                "kind": body.kind,
-                "minutes": body.minutes,
-            }
-        )
-        return {"status": "received"}
+        try:
+            body = ChildRequestUpload.model_validate_json(await request.body())
+        except ValidationError:
+            return _problem(status.HTTP_422_UNPROCESSABLE_CONTENT, "invalid_request")
+        if body.child_id != str(device.child_id):
+            return _problem(status.HTTP_404_NOT_FOUND, "child_not_bound")
+        sent = {"device_id": str(device.device_id), **body.model_dump(exclude_none=True)}
+        known = next((item for item in state.child_requests if item["eid"] == body.eid), None)
+        if known is not None and known != sent:
+            # Another device or another payload must not learn that this id exists (the real server's rule).
+            return _problem(status.HTTP_409_CONFLICT, "eid_conflict")
+        if known is not None:
+            return JSONResponse({"status": "pending"}, status_code=status.HTTP_200_OK)  # a retry: the stored state
+        state.child_requests.append(sent)
+        return JSONResponse({"status": "pending"}, status_code=status.HTTP_201_CREATED)
 
     @router.post("/token/refresh", response_model=TokenPairOut)
     async def refresh_token(body: TokenRefreshIn) -> TokenPairOut:

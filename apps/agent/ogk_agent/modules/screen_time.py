@@ -733,10 +733,27 @@ class ScreenTimeMeter(Module):
         if self._can_lock():  # with the tray hidden it is sent by the first tick after it opens
             await self._request_periodic_lock("parent_lock", self.ctx.clock.monotonic(), set_by)
 
-    async def _grant_time(self, event: CommandReceived) -> None:
+    async def apply_request_minutes(self, cmd_id: str, minutes: int) -> int:
+        """Return the minutes the ledger accepted so the tray shows the actual grant.
+
+        At the daily cap nothing changes at all: a refused grant must not lift a parent lock.
+
+        Owner: SV-Client · Task: T-100
+        """
+        if not self._started or self._policy is None or not self._gate.is_open:
+            return 0
+        if self._extra_minutes >= MAX_EXTRA_MINUTES:
+            return 0
+        return await self._grant_time(CommandReceived(cmd_id, "add_minutes", {"minutes": minutes}))
+
+    async def _grant_time(self, event: CommandReceived) -> int:
+        """Share the grant rules between urgent commands and request approvals.
+
+        Owner: SV-Client · Task: T-100
+        """
         minutes = event.params.get("minutes", 15 if event.kind == "unlock" else None)
         if type(minutes) is not int or not 1 <= minutes <= 240:
-            return
+            return 0
         self._outdate_lock_decisions()
         granted = min(minutes, MAX_EXTRA_MINUTES - self._extra_minutes)
         if granted:
@@ -744,7 +761,7 @@ class ScreenTimeMeter(Module):
             self._meter.add_minutes(granted)
         self._grace_sent = False
         lifted = self._overrides.clear_lock()  # extra time or an unlock means the parent relented
-        changed = lifted
+        changed = lifted or granted > 0  # saved now: a power cut must not take granted time back
         if event.kind == "unlock" and self._slot_closed_now():
             # Only a closed slot needs the override; one granted in an open slot would
             # wrongly skip the next closing.
@@ -756,6 +773,7 @@ class ScreenTimeMeter(Module):
         # coordinator (T-079) is told the same way as for an unlock.
         if event.kind == "unlock" or lifted:
             await self.bus.publish(UnlockGranted(event.cmd_id))
+        return granted
 
     def _slot_closed_now(self) -> bool:
         policy = self._policy

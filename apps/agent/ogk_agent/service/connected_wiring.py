@@ -5,9 +5,11 @@ Owner: SV-Client · Task: T-053
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 import ssl
+from functools import partial
 from importlib import import_module
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -20,9 +22,16 @@ import structlog
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
+from ogk_agent.modules.child_requests import ChildRequestService, Decision
 from ogk_agent.modules.command_channel import ChannelEndpoint, CommandChannel
-from ogk_agent.modules.command_intake import AckResult, CommandIntake
-from ogk_agent.modules.command_registry import bus_registry
+from ogk_agent.modules.command_intake import Acknowledge, AckResult, CommandIntake
+from ogk_agent.modules.command_registry import (
+    AddMinutesCommand,
+    CommandNotApplied,
+    CommandRegistry,
+    RequestDecidedCommand,
+    bus_registry,
+)
 from ogk_agent.modules.command_verifier import CommandVerifier
 from ogk_agent.modules.dns_guard.module import DnsGuard
 from ogk_agent.modules.domain_query_usage import DomainQueryUsage
@@ -41,10 +50,13 @@ from ogk_agent.service.gate import EnforcementGate
 from ogk_agent.service.sync_api import InvalidResponse, SyncApi
 from ogk_agent.service.sync_tls import make_client, make_tls_context
 from ogk_agent.store.outbox import Outbox
+from ogk_agent.store.request_store import RequestStore
 from ogk_agent.store.seen_commands import SeenCommands
 from ogk_agent.store.tokens import TokenStore
 
 log = structlog.get_logger()
+
+_COMMAND_DRAIN_S = 0.5  # the same wait as the command channel gives its commands at shutdown
 
 
 class ConnectedResources(Module):
@@ -57,13 +69,13 @@ class ConnectedResources(Module):
 
     def __init__(self, bus: EventBus, ctx: AgentContext, *, platform: str, outbox: Outbox | None) -> None:
         super().__init__(bus, ctx)
-        self._platform, self._outbox = platform, outbox
+        self.platform, self._outbox = platform, outbox
         self._acl_code: str | None = None
         self.client: httpx.AsyncClient | None = None
         self.api: SyncApi | None = None
 
     async def start(self) -> None:
-        if self._platform == "win32":
+        if self.platform == "win32":
             from ogk_agent.platform.windows.secrets import check_secrets_folder_acl
 
             self._acl_code = check_secrets_folder_acl(self.ctx.data_dir / "secrets")
@@ -150,33 +162,73 @@ def build_connected_modules(
     dns_guard: DnsGuard | None = None,
     sessions: SessionInfo | None = None,
 ) -> tuple[list[Module], list[Module]]:
-    """Place the recorder before policy activation and network users after enforcement."""
+    """Start resources first, then requests and recording, before policy, tray, and network commands.
+
+    Owner: SV-Client · Task: T-100
+    """
     device_id, child_id = config.device_id, config.child_id
     if not device_id or not child_id:
-        return ([ConnectedResources(bus, ctx, platform=platform, outbox=None)] if platform == "win32" else []), []
+        return _unbound_modules(bus, ctx, child_id, platform), []
     outbox = Outbox(ctx.data_dir / "outbox.sqlite3", clock=ctx.clock.monotonic, open_immediately=False)
     resources = ConnectedResources(bus, ctx, platform=platform, outbox=outbox)
     recorder = EventRecorder(bus, ctx, outbox, device_id=device_id, child_id=child_id)
     meter.set_usage_sink(recorder.record_usage)  # closed hourly buckets become `app_stop` rows (T-103)
     domain_usage = _wire_domain_usage(dns_guard, recorder, sessions) if dns_guard is not None else None
-    early: list[Module] = [resources, recorder, *([domain_usage] if domain_usage is not None else [])]
-    if not config.server_url or not keys:
-        return early, []
+    early = [resources, recorder, *([domain_usage] if domain_usage is not None else [])]
     agent_version = _agent_version()
+    tls_context = _connect_api(resources, config, keys, secrets, agent_version)
+    api = resources.api
+    requests = _child_requests(bus, ctx, child_id, api)
+    early.append(requests)
+    if api is None:
+        return early, []
+    intake = _make_intake(config, keys, api, gate, engine, outbox, meter, requests, domain_usage)
+    channel = _make_channel(bus, ctx, config, tls_context, agent_version, api, intake)
+    sync = _make_sync(bus, ctx, outbox, api, device_id, agent_version, meter, engine, channel, intake)
+    return early, [sync, channel]  # Reverse shutdown stops commands before they can reach a stopped sync client.
+
+
+def _unbound_modules(bus: EventBus, ctx: AgentContext, child_id: str | None, platform: str) -> list[Module]:
+    """Answer local requests and keep the Windows secrets-folder health check.
+
+    Owner: SV-Client · Task: T-100
+    """
+    modules: list[Module] = []
+    if platform == "win32":
+        modules.append(ConnectedResources(bus, ctx, platform=platform, outbox=None))
+    modules.append(_child_requests(bus, ctx, child_id, api=None))
+    return modules
+
+
+def _child_requests(bus: EventBus, ctx: AgentContext, child_id: str | None, api: SyncApi | None) -> ChildRequestService:
+    """Keep the request handler available even when the PC cannot send requests.
+
+    Owner: SV-Client · Task: T-100
+    """
+    return ChildRequestService(bus, ctx, RequestStore(ctx.data_dir / "requests.json"), child_id=child_id, api=api)
+
+
+def _connect_api(
+    resources: ConnectedResources,
+    config: AgentConfig,
+    keys: dict[str, Ed25519PublicKey],
+    secrets: SecretStore | None,
+    agent_version: str,
+) -> ssl.SSLContext | None:
+    """Let sync, commands and child requests share the same authenticated client.
+
+    Owner: SV-Client · Task: T-100
+    """
+    if not config.server_url or not keys:
+        return None
     try:
         client, tls_context = make_transport(config, agent_version)
     except (ConfigError, OSError, httpx.InvalidURL):
         log.warning("sync_setup_failed", code="sync_tls_unavailable")
-        return early, []
-    store = secrets if secrets is not None else _secret_store(ctx.data_dir / "secrets", platform)
-    api = SyncApi(client, TokenStore(store))
-    resources.client, resources.api = client, api
-    intake = _make_intake(
-        bus, ctx, device_id, keys, api, gate, engine, outbox, meter=meter, child_id=child_id, domain_usage=domain_usage
-    )
-    channel = _make_channel(bus, ctx, config, tls_context, agent_version, api, intake)
-    sync = _make_sync(bus, ctx, outbox, api, device_id, agent_version, meter, engine, channel, intake)
-    return early, [sync, channel]  # Reverse shutdown stops commands before they can reach a stopped sync client.
+        return None
+    store = secrets if secrets is not None else _secret_store(resources.ctx.data_dir / "secrets", resources.platform)
+    resources.client, resources.api = client, SyncApi(client, TokenStore(store))
+    return tls_context
 
 
 def _wire_domain_usage(guard: DnsGuard, recorder: EventRecorder, sessions: SessionInfo | None) -> DomainQueryUsage:
@@ -189,42 +241,105 @@ def _wire_domain_usage(guard: DnsGuard, recorder: EventRecorder, sessions: Sessi
 
 
 def _make_intake(
-    bus: EventBus,
-    ctx: AgentContext,
-    device_id: str,
+    config: AgentConfig,
     keys: dict[str, Ed25519PublicKey],
     api: SyncApi,
     gate: EnforcementGate,
     engine: PolicyEngine,
     outbox: Outbox,
-    *,
     meter: ScreenTimeMeter,
-    child_id: str | None = None,
-    domain_usage: DomainQueryUsage | None = None,
+    requests: ChildRequestService,
+    domain_usage: DomainQueryUsage | None,
 ) -> CommandIntake:
-    def clear_local_data() -> None:
+    """Connect verified commands to the modules they affect.
+
+    Owner: SV-Client · Task: T-100
+    """
+    assert config.device_id is not None  # Only an enrolled PC receives commands.
+    ctx = requests.ctx
+    registry = _command_registry(meter, requests, outbox, domain_usage)
+    seen = SeenCommands(ctx.data_dir / "seen_commands.json", ctx.trusted_time.now)
+    verifier = CommandVerifier(
+        keys,
+        device_id=config.device_id,
+        trusted_time=ctx.trusted_time,
+        seen=seen,
+        knows_kind=registry.knows,
+        child_id=config.child_id,
+    )
+
+    return CommandIntake(
+        verifier=verifier,
+        seen=seen,
+        registry=registry,
+        acknowledge=_acknowledger(api),
+        refusal=partial(_refusal, gate, engine),
+        on_not_applied=requests.mark_not_applied,
+    )
+
+
+def _refusal(gate: EnforcementGate, engine: PolicyEngine, kind: str) -> str | None:
+    """Allow housekeeping and request decisions while the tray is away.
+
+    Owner: SV-Client · Task: T-100
+    """
+    if kind in ("refresh_policy", "purge", "request_decided"):
+        return None
+    if not gate.is_open:
+        return "gate_closed"
+    return "no_policy" if engine.active_policy is None else None
+
+
+def _command_registry(
+    meter: ScreenTimeMeter, requests: ChildRequestService, outbox: Outbox, domain_usage: DomainQueryUsage | None
+) -> CommandRegistry:
+    """Give the registry the handlers that must finish before an acknowledgement.
+
+    Owner: SV-Client · Task: T-100
+    """
+
+    async def clear_local_data() -> None:
         outbox.clear()  # If clearing fails, leave the ledgers in place.
         if domain_usage is not None:
             domain_usage.discard()
         meter.clear_usage()
+        await requests.clear()  # last: nothing may run between the three steps above
 
-    registry = bus_registry(bus, clear_outbox=clear_local_data)
-    seen = SeenCommands(ctx.data_dir / "seen_commands.json", ctx.trusted_time.now)
-    verifier = CommandVerifier(
-        keys,
-        device_id=device_id,
-        trusted_time=ctx.trusted_time,
-        seen=seen,
-        knows_kind=registry.knows,
-        child_id=child_id,
-    )
+    bus = requests.bus
+    return bus_registry(bus, clear_outbox=clear_local_data, direct=_request_commands(bus, meter, requests))
 
-    def refusal(kind: str) -> str | None:
-        if kind in ("refresh_policy", "purge"):  # These commands must also work before enforcement starts.
-            return None
-        if not gate.is_open:
-            return "gate_closed"
-        return "no_policy" if engine.active_policy is None else None
+
+def _request_commands(
+    bus: EventBus, meter: ScreenTimeMeter, requests: ChildRequestService
+) -> tuple[RequestDecidedCommand, AddMinutesCommand]:
+    """Wait for the work behind each request command before acknowledging it.
+
+    Owner: SV-Client · Task: T-100
+    """
+
+    async def decide(eid: str, decision: Decision, reason_code: str) -> None:
+        await requests.decide(eid, decision, reason_code=reason_code)
+
+    one_grant = asyncio.Lock()  # two grants for one request must not both pass the check below
+
+    async def apply_minutes(cmd_id: str, eid: str, minutes: int) -> None:
+        async with one_grant:
+            if not requests.accepts_minutes(eid):
+                raise CommandNotApplied("not_applied")
+            granted = await meter.apply_request_minutes(cmd_id, minutes)
+            if granted <= 0:
+                await requests.mark_not_applied(eid)
+                raise CommandNotApplied("not_applied")
+            await requests.decide(eid, "approved", minutes=granted)
+
+    return RequestDecidedCommand(decide), AddMinutesCommand(bus, apply_minutes)
+
+
+def _acknowledger(api: SyncApi) -> Acknowledge:
+    """Use the authenticated client for the command acknowledgement.
+
+    Owner: SV-Client · Task: T-100
+    """
 
     async def acknowledge(cmd_id: str, result: AckResult, code: str) -> None:
         body = json.dumps({"result": result, "code": code}).encode("utf-8")
@@ -232,7 +347,7 @@ def _make_intake(
         if not 200 <= status < 300:
             raise InvalidResponse("command_ack_status")
 
-    return CommandIntake(verifier=verifier, seen=seen, registry=registry, acknowledge=acknowledge, refusal=refusal)
+    return acknowledge
 
 
 def _make_channel(
@@ -288,6 +403,7 @@ def _make_sync(
         status=lambda: _heartbeat_status(meter, engine),
         command_down=lambda: not channel.is_connected,
         handle_command=intake.handle,
+        finish_commands=partial(intake.drain, _COMMAND_DRAIN_S),
     )
 
     async def refresh(event: CommandReceived) -> None:
