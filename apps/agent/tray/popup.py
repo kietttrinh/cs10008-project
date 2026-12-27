@@ -614,8 +614,8 @@ class TrayPopup(QWidget):
         self._theme_mode = mode
         self._dark = dark
         p = theme.palette(dark)
-        self.setStyleSheet(_build_popup_stylesheet(p))
-        self.theme_menu.setStyleSheet(_build_popup_stylesheet(p))
+        theme.apply_stylesheet(self, _build_popup_stylesheet(p))
+        theme.apply_stylesheet(self.theme_menu, _build_popup_stylesheet(p))
         self.time_bar.set_track_color(p.TONAL)
         self.theme_btn.setIcon(icons.render_icon(_THEME_ICONS.get(mode, "monitor"), 14, p.PRIMARY_TEXT))
         for mode_key, act in self.theme_actions.items():

@@ -105,7 +105,7 @@ DARK_PALETTE = Palette(
     SUCCESS_TEXT="#6EE7A0",
     SUCCESS_BORDER="#1E5238",
     WARN_BG="#38260B",
-    WARN_TEXT="#FCD34D",
+    WARN_TEXT="#E2B06A",
     WARN_BORDER="#4F3610",
     DANGER_BG="#3B1717",
     DANGER_TEXT="#FCA5A5",
@@ -182,6 +182,22 @@ _BUNDLED_FONT_FILES = (
 )
 
 _FONTS_LOADED = False
+
+
+def apply_stylesheet(widget: object, qss: str) -> None:
+    """Apply ``qss`` and re-polish ``widget`` and all QWidget descendants (even while hidden)."""
+    from PySide6.QtWidgets import QWidget
+
+    if not isinstance(widget, QWidget):
+        return
+    widget.setStyleSheet(qss)
+    style = widget.style()
+    if style is None:
+        return
+    for child in (widget, *widget.findChildren(QWidget)):
+        style.unpolish(child)
+        style.polish(child)
+        child.update()
 
 
 def load_tray_fonts() -> None:

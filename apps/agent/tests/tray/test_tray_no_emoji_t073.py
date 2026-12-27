@@ -162,3 +162,46 @@ def test_f6_7_tray_theme_prefs_and_dropdown_menu(tmp_path: pathlib.Path) -> None
     assert tray.popup.theme_actions["dark"].text() == "Dark"
     assert tray.popup.theme_actions["system"].text() == "System"
     assert tray.popup.theme_actions["dark"].isChecked()
+
+    # Lock screen exposes the same 3-way theme menu and wider center card
+    assert list(tray.lock_window.theme_actions.keys()) == ["light", "dark", "system"]
+    assert tray.lock_window.theme_actions["dark"].isChecked()
+    assert tray.lock_window.card.minimumWidth() >= 520
+    tray.lock_window.theme_actions["light"].trigger()
+    assert prefs.load_theme() == "light"
+    assert tray.popup.theme_actions["light"].isChecked()
+
+
+def test_f6_7_hidden_subwindows_render_dark_pixels_when_shown(tmp_path: pathlib.Path) -> None:
+    pytest.importorskip("PySide6")
+    from ogk_core.i18n.translator import Translator
+    from ogk_core.protocol import ipc
+    from PySide6.QtWidgets import QApplication
+    from tray import theme
+    from tray.app import TrayApp
+    from tray.fake_bridge import demo_script
+    from tray.prefs import PrefsStore
+    from tray.presenter import TrayPresenter
+
+    app = QApplication.instance() or QApplication([])
+    assert app is not None
+    prefs = PrefsStore(tmp_path / "prefs.json")
+    prefs.save_theme("dark")
+    tr = Translator(locale="vi")
+    tray = TrayApp(tr, TrayPresenter(tr), prefs)
+
+    for msg in demo_script():
+        if isinstance(msg, ipc.GraceStart):
+            tray.grace_window.start(msg)
+        elif isinstance(msg, ipc.ShowBlocked):
+            tray.blocked_window.open_decision(msg)
+    tray.request_dialog.open_request("more_time")
+    app.processEvents()
+
+    dark_surface = theme.DARK_PALETTE.SURFACE.lower()
+    for widget in (tray.grace_window, tray.blocked_window.card, tray.request_dialog.card):
+        img = widget.grab().toImage()
+        assert img.pixelColor(10, 10).name().lower() == dark_surface
+    tray.grace_window.dismiss()
+    tray.blocked_window.dismiss()
+    tray.request_dialog.dismiss()

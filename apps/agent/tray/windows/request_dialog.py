@@ -382,7 +382,7 @@ class RequestDialog(QWidget):
 
     def apply_theme(self, dark: bool) -> None:
         """Apply Light or Dark solid tonal palette to RequestDialog."""
-        self.setStyleSheet(_build_request_stylesheet(theme.palette(dark)))
+        theme.apply_stylesheet(self, _build_request_stylesheet(theme.palette(dark)))
 
     def retranslate(self) -> None:
         self._apply(self.presenter.snapshot(), sync_input=False)

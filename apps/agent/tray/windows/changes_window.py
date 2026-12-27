@@ -290,7 +290,7 @@ class ChangesView(QWidget):
         """Apply Light or Dark solid tonal palette to ChangesView."""
         self._dark = dark
         p = theme.palette(dark)
-        self.setStyleSheet(_build_changes_stylesheet(p))
+        theme.apply_stylesheet(self, _build_changes_stylesheet(p))
         for card in self.row_widgets:
             card._icon_color = p.PRIMARY_TEXT
             card.icon_label.setPixmap(icons.render_pixmap(card._group_icon_name, 16, p.PRIMARY_TEXT))

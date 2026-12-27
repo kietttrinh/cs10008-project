@@ -232,7 +232,7 @@ class RulesView(QWidget):
         """Apply Light or Dark solid tonal palette to RulesView and its category icons."""
         self._dark = dark
         p = theme.palette(dark)
-        self.setStyleSheet(_build_rules_stylesheet(p))
+        theme.apply_stylesheet(self, _build_rules_stylesheet(p))
         for lbl, icon_name in self._category_icons:
             lbl.setPixmap(icons.render_pixmap(icon_name, 14, p.PRIMARY_TEXT))
 

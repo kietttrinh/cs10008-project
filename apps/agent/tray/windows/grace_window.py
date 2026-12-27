@@ -336,7 +336,7 @@ class GraceWindow(QWidget):
     def apply_theme(self, dark: bool) -> None:
         """Apply Light or Dark warm palette to GraceWindow."""
         p = theme.palette(dark)
-        self.setStyleSheet(_build_grace_stylesheet(p))
+        theme.apply_stylesheet(self, _build_grace_stylesheet(p))
         self.icon_label.setPixmap(icons.render_pixmap("hourglass", 20, p.AMBER_ACCENT))
         self.compact_icon.setPixmap(icons.render_pixmap("hourglass", 16, p.AMBER_ACCENT))
 

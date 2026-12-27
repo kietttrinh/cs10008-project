@@ -229,7 +229,7 @@ class TodayView(QWidget):
         """Apply Light or Dark solid tonal palette to TodayView."""
         self._dark = dark
         p = theme.palette(dark)
-        self.setStyleSheet(_build_today_stylesheet(p))
+        theme.apply_stylesheet(self, _build_today_stylesheet(p))
         for card in self.row_widgets.values():
             if icon_name := getattr(card, "_last_icon_name", ""):
                 card.icon_label.setPixmap(icons.render_pixmap(icon_name, 16, p.PRIMARY_TEXT))

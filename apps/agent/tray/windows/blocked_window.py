@@ -28,7 +28,7 @@ def _build_blocked_stylesheet(p: theme.Palette) -> str:
 QWidget {{ font-family: {theme.FONT_SANS}; }}
 QFrame#card {{
     background-color: {p.SURFACE};
-    border: none;
+    border: 1px solid {p.BORDER_SOFT};
     border-radius: 8px;
 }}
 QLabel#iconLabel {{ padding: 2px; }}
@@ -216,7 +216,7 @@ class BlockedWindow(QWidget):
         """Apply Light or Dark solid tonal palette to BlockedWindow."""
         self._dark = dark
         p = theme.palette(dark)
-        self.setStyleSheet(_build_blocked_stylesheet(p))
+        theme.apply_stylesheet(self, _build_blocked_stylesheet(p))
         self.icon_label.setPixmap(icons.render_pixmap(self._last_icon_name, 24, p.PRIMARY_TEXT))
 
     def retranslate(self) -> None:

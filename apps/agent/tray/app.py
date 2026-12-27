@@ -37,6 +37,33 @@ LOGO_PATH = Path(__file__).resolve().parent / "assets" / "ogk.png"
 RULES_WAIT_TIMEOUT_MS = 6000
 
 
+def _build_context_menu_stylesheet(p: theme.Palette) -> str:
+    return f"""
+QMenu {{
+    background-color: {p.SURFACE};
+    color: {p.INK};
+    border: 1px solid {p.BORDER_SOFT};
+    border-radius: 6px;
+    padding: 4px;
+    font-family: {theme.FONT_SANS};
+    font-size: 9pt;
+}}
+QMenu::item {{
+    padding: 6px 14px;
+    border-radius: 4px;
+}}
+QMenu::item:selected {{
+    background-color: {p.TONAL};
+    color: {p.INK};
+}}
+QMenu::separator {{
+    height: 1px;
+    background-color: {p.BORDER_SOFT};
+    margin: 4px 6px;
+}}
+"""
+
+
 def load_tray_icon() -> QIcon:
     if LOGO_PATH.is_file():
         icon = QIcon(str(LOGO_PATH))
@@ -93,6 +120,7 @@ class TrayApp(QObject):
         self.lock_window = LockScreenWindow(LockScreenPresenter(tr))
         self.lock_window.more_time_clicked.connect(lambda: self.open_request("more_time"))
         self.lock_window.switch_lang_clicked.connect(self.switch)
+        self.lock_window.switch_theme_clicked.connect(self.switch_theme)
         self.lock_window.lock_shown.connect(self.lock_screen_shown.emit)
         self.icon.activated.connect(self._on_activated)
         self._theme_mode = self.prefs.load_theme()
@@ -184,11 +212,14 @@ class TrayApp(QObject):
 
     def _apply_active_theme(self) -> None:
         dark = theme.resolve_is_dark(self._theme_mode)
+        menu_qss = _build_context_menu_stylesheet(theme.palette(dark))
+        self.menu.setStyleSheet(menu_qss)
+        self.lang_menu.setStyleSheet(menu_qss)
         self.popup.apply_theme(self._theme_mode, dark)
         self.blocked_window.apply_theme(dark)
         self.grace_window.apply_theme(dark)
         self.request_dialog.apply_theme(dark)
-        self.lock_window.apply_theme(dark)
+        self.lock_window.apply_theme(dark, self._theme_mode)
 
     def _on_system_theme_changed(self) -> None:
         if self._theme_mode == "system":

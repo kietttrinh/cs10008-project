@@ -8,12 +8,13 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from ogk_core.protocol import ipc
-from PySide6.QtCore import QSize, Qt, QUrl, Signal
-from PySide6.QtGui import QCloseEvent, QGuiApplication, QKeyEvent, QScreen
+from PySide6.QtCore import QPoint, QSize, Qt, QUrl, Signal
+from PySide6.QtGui import QActionGroup, QCloseEvent, QGuiApplication, QKeyEvent, QScreen
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -44,6 +45,34 @@ QFrame#helpSidebar {{
 QScrollArea#helpScroll {{ border: none; background: transparent; }}
 QWidget#helpScrollContent {{ background: transparent; }}
 QLabel#brandBadge {{ font-size: 11pt; font-weight: 700; color: {p.PRIMARY_TEXT}; }}
+QPushButton#themeBtn {{
+    background-color: {p.SURFACE_ALT};
+    border: none;
+    border-radius: 6px;
+    padding: 4px;
+    min-width: 28px;
+    max-width: 28px;
+    min-height: 28px;
+}}
+QPushButton#themeBtn:hover {{ background-color: {p.TONAL}; }}
+QPushButton#themeBtn:focus {{ border: 2px solid {p.PRIMARY_TEXT}; }}
+QMenu#themeMenu {{
+    background-color: {p.SURFACE};
+    color: {p.INK};
+    border: 1px solid {p.BORDER_SOFT};
+    border-radius: 6px;
+    padding: 4px;
+    font-family: {theme.FONT_SANS};
+    font-size: 9pt;
+}}
+QMenu#themeMenu::item {{
+    padding: 6px 12px;
+    border-radius: 4px;
+}}
+QMenu#themeMenu::item:selected {{
+    background-color: {p.TONAL};
+    color: {p.INK};
+}}
 QPushButton#langPill {{
     background-color: {p.SURFACE_ALT};
     color: {p.MUTED};
@@ -145,6 +174,7 @@ QLabel#secondaryNotice {{ font-size: 13pt; font-weight: 600; color: {p.BORDER}; 
 
 
 _STYLESHEET = _build_lock_stylesheet(theme.LIGHT_PALETTE)
+_THEME_ICONS = {"light": "sun", "dark": "moon", "system": "monitor"}
 
 _OVERLAY_FLAGS = Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
 
@@ -184,12 +214,12 @@ def _create_restricted_web_view(parent: QWidget, allowed_fn: Callable[[], tuple[
 class _SecondaryLockCover(QWidget):
     """Calm dark cover for secondary monitors while primary LockScreenWindow is active."""
 
-    def __init__(self, notice: str, screen: QScreen, active_fn: Callable[[], bool]) -> None:
+    def __init__(self, notice: str, screen: QScreen, active_fn: Callable[[], bool], *, dark: bool = False) -> None:
         super().__init__(None)
         self._active_fn = active_fn
         self.setObjectName("lockBackdrop")
         self.setWindowFlags(_OVERLAY_FLAGS)
-        self.setStyleSheet(_STYLESHEET)
+        self.setStyleSheet(_build_lock_stylesheet(theme.palette(dark)))
         lay = QVBoxLayout(self)
         lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.notice_label = _plain_label("secondaryNotice", self)
@@ -197,6 +227,9 @@ class _SecondaryLockCover(QWidget):
         self.notice_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.addWidget(self.notice_label)
         self.setGeometry(screen.geometry())
+
+    def apply_theme(self, dark: bool) -> None:
+        theme.apply_stylesheet(self, _build_lock_stylesheet(theme.palette(dark)))
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._active_fn():
@@ -219,6 +252,7 @@ class LockScreenWindow(QWidget):
 
     more_time_clicked = Signal()
     switch_lang_clicked = Signal(str)
+    switch_theme_clicked = Signal(str)
     lock_shown = Signal(int)
 
     def __init__(
@@ -230,6 +264,8 @@ class LockScreenWindow(QWidget):
     ) -> None:
         super().__init__(parent)
         self.presenter = presenter
+        self._dark = False
+        self._theme_mode = "system"
         self._enable_web_view = enable_web_view
         self.setObjectName("lockBackdrop")
         self.setWindowFlags(_OVERLAY_FLAGS)
@@ -262,8 +298,8 @@ class LockScreenWindow(QWidget):
     def _build_lock_card(self) -> QFrame:
         card = QFrame(self)
         card.setObjectName("lockCard")
-        card.setMaximumWidth(560)
-        card.setMinimumWidth(380)
+        card.setMaximumWidth(680)
+        card.setMinimumWidth(520)
 
         col = QVBoxLayout(card)
         col.setContentsMargins(24, 20, 24, 20)
@@ -296,6 +332,25 @@ class LockScreenWindow(QWidget):
         row.addWidget(self.brand_icon_label)
         row.addWidget(self.brand_label)
         row.addStretch()
+        self.theme_menu = QMenu(self)
+        self.theme_menu.setObjectName("themeMenu")
+        self.theme_group = QActionGroup(self.theme_menu)
+        self.theme_actions = {}
+        for mode in ("light", "dark", "system"):
+            act = self.theme_menu.addAction("")
+            act.setCheckable(True)
+            self.theme_group.addAction(act)
+            act.triggered.connect(lambda _c=False, m=mode: self._on_theme_selected(m))
+            self.theme_actions[mode] = act
+
+        self.theme_btn = QPushButton("", parent)
+        self.theme_btn.setObjectName("themeBtn")
+        self.theme_btn.setIcon(icons.render_icon(_THEME_ICONS[self._theme_mode], 14, theme.PRIMARY_DARK))
+        self.theme_btn.setIconSize(QSize(14, 14))
+        self.theme_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.theme_btn.clicked.connect(self._open_theme_menu)
+        row.addWidget(self.theme_btn)
+
         for code in ("vi", "en"):
             btn = QPushButton("", parent)
             btn.setObjectName("langPill")
@@ -365,10 +420,11 @@ class LockScreenWindow(QWidget):
             if item is not None and (widget := item.widget()) is not None:
                 widget.deleteLater()
         self.help_buttons.clear()
+        p = theme.palette(self._dark)
         for idx, domain in enumerate(domains):
             btn = QPushButton(f" {domain}", self._help_scroll_content)
             btn.setObjectName("helpChip")
-            btn.setIcon(icons.render_icon("globe", 15, theme.PRIMARY))
+            btn.setIcon(icons.render_icon("globe", 15, p.PRIMARY_TEXT))
             btn.setIconSize(QSize(15, 15))
             btn.setCheckable(True)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -462,6 +518,17 @@ class LockScreenWindow(QWidget):
         self.lang_buttons["vi"].setChecked(snap.locale == "vi")
         self.lang_buttons["en"].setText(snap.lang_en_label)
         self.lang_buttons["en"].setChecked(snap.locale == "en")
+        if snap.theme_menu_label:
+            self.theme_btn.setToolTip(snap.theme_menu_label)
+            self.theme_btn.setAccessibleName(snap.theme_menu_label)
+        for mode_key, label in (
+            ("light", snap.theme_light_label),
+            ("dark", snap.theme_dark_label),
+            ("system", snap.theme_system_label),
+        ):
+            if label:
+                self.theme_actions[mode_key].setText(label)
+            self.theme_actions[mode_key].setChecked(mode_key == self._theme_mode)
         for cover in self._secondary_covers:
             cover.notice_label.setText(snap.secondary_notice)
 
@@ -479,7 +546,7 @@ class LockScreenWindow(QWidget):
         for scr in QGuiApplication.screens():
             if primary is not None and scr is primary:
                 continue
-            cover = _SecondaryLockCover(notice, scr, lambda: self.presenter.active)
+            cover = _SecondaryLockCover(notice, scr, lambda: self.presenter.active, dark=self._dark)
             cover.show()
             cover.raise_()
             self._secondary_covers.append(cover)
@@ -514,13 +581,31 @@ class LockScreenWindow(QWidget):
         self._apply(self.presenter.on_disconnected())
         self.dismiss()
 
-    def apply_theme(self, dark: bool) -> None:
+    def _open_theme_menu(self) -> None:
+        self.theme_menu.exec(self.theme_btn.mapToGlobal(QPoint(0, self.theme_btn.height() + 2)))
+
+    def _on_theme_selected(self, mode: str) -> None:
+        self.apply_theme(theme.resolve_is_dark(mode), mode)
+        self.switch_theme_clicked.emit(mode)
+
+    def apply_theme(self, dark: bool, mode: str | None = None) -> None:
         """Apply Light or Dark solid tonal palette to LockScreenWindow."""
+        self._dark = dark
+        if mode in ("light", "dark", "system"):
+            self._theme_mode = mode
         p = theme.palette(dark)
-        self.setStyleSheet(_build_lock_stylesheet(p))
+        qss = _build_lock_stylesheet(p)
+        theme.apply_stylesheet(self, qss)
+        theme.apply_stylesheet(self.theme_menu, qss)
         self.brand_icon_label.setPixmap(icons.render_pixmap("shield", 18, p.PRIMARY_TEXT))
+        self.theme_btn.setIcon(icons.render_icon(_THEME_ICONS.get(self._theme_mode, "monitor"), 14, p.PRIMARY_TEXT))
+        for mode_key, act in self.theme_actions.items():
+            act.setChecked(mode_key == self._theme_mode)
+            act.setIcon(icons.render_icon(_THEME_ICONS[mode_key], 14, p.PRIMARY_TEXT))
         for btn in self.help_buttons.values():
             btn.setIcon(icons.render_icon("globe", 15, p.PRIMARY_TEXT))
+        for cover in self._secondary_covers:
+            cover.apply_theme(dark)
 
     def retranslate(self) -> None:
         self._apply(self.presenter.snapshot())
