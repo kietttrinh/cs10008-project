@@ -585,6 +585,10 @@ input:focus {
 @media (min-width: 520px) {
   .recovery-grid {
     grid-template-columns: repeat(2, 1fr);
+    font-size: 0.8rem;
+  }
+  .recovery-grid li {
+    white-space: nowrap;
   }
 }
 .security-actions {
