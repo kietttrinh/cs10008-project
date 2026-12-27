@@ -9,9 +9,49 @@ Tài liệu này hướng dẫn từng bước để chạy buổi demo: chuẩn
 | Các bài bắt gói tin kèm đáp án giải thích | [`WIRESHARK_LABS.md`](WIRESHARK_LABS.md) (các bài L1-L3, L8, L9) |
 | Kiểm thử riêng từng module trên nhánh phát triển | [`WINDOWS_TESTING.md`](WINDOWS_TESTING.md) |
 
-> **Đã kiểm chứng những gì, và ở đâu.** Các bước chạy máy chủ, lệnh của phụ huynh, ghép nối, xử lý yêu cầu khi trẻ rời máy và luồng nhiều trẻ của mục 7 (có T-110 trên máy chủ) đã được chạy thử qua TLS trên một máy phát triển không phải Windows, với các thành phần đặc thù của Windows được thay bằng bản giả lập (fake). **Chưa có bước nào trong tài liệu này được chạy thử trên Windows.** Hãy ghi đúng kết quả bạn quan sát được vào mục 11; tuyệt đối không chép lại giá trị kỳ vọng.
+> **Đã kiểm chứng những gì, và ở đâu.** Các bước chạy máy chủ, lệnh của phụ huynh, ghép nối, xử lý yêu cầu khi trẻ rời máy và luồng nhiều trẻ của mục 7 (có T-110 trên máy chủ) đã được chạy thử qua TLS trên một máy phát triển không phải Windows, với các thành phần đặc thù của Windows được thay bằng bản giả lập (fake). Ngày 2026-12-27, các mục 5.2, 5.3, 6.1 đến 6.4, 6.8, 6.10, 6.11 và 7 được chạy lại theo cách đó trên `main`. **Chưa có bước nào trong tài liệu này được chạy thử trên Windows.** Hãy ghi đúng kết quả bạn quan sát được vào mục 11; tuyệt đối không chép lại giá trị kỳ vọng.
 
 > **Chỉ dùng máy của nhóm.** Chỉ thực hiện trên máy thử nghiệm của nhóm. Không cài lên máy của trẻ thật hay máy của người khác. Không ghi tên máy thật, địa chỉ thật hay mật khẩu vào tài liệu này.
+
+## 0. Cài gì, trên máy nào
+
+**Chỉ cần đúng một máy tính Windows 10/11.** Máy chủ, chương trình OGK, trang web của phụ huynh và tài khoản của trẻ đều nằm trên máy đó. "Máy của phụ huynh" và "máy của trẻ" trong bản demo này là **hai tài khoản Windows trên cùng một máy**, không phải hai máy.
+
+| Thiết bị | Cần không? | Cài hoặc làm gì trên đó |
+|---|---|---|
+| **Máy Windows demo** | **bắt buộc** | tất cả: Git, uv, Inno Setup, mã nguồn, máy chủ, `OGK-Setup.exe`, trình duyệt, Wireshark |
+| Máy lập trình (Mac, Linux hoặc Windows khác) | không | không cài gì cho buổi demo. Không đóng gói bộ cài trên Mac hay Linux được: PyInstaller chỉ tạo tệp `.exe` khi chạy trên Windows |
+| Điện thoại hoặc máy thứ hai của phụ huynh | không dùng được | máy chủ demo chỉ lắng nghe ở `127.0.0.1`, nên thiết bị khác không kết nối tới được. Trang web của phụ huynh mở ngay trên máy Windows demo |
+
+Trên máy Windows đó, mỗi phần nằm ở đâu và ai dùng:
+
+| Phần | Nằm ở | Cài ở mục | Ai dùng |
+|---|---|---|---|
+| Git, uv, Inno Setup | cả máy hoặc tài khoản phụ huynh | 2 | phụ huynh (chỉ để dựng demo) |
+| Mã nguồn | `C:\ogk` | 2 | phụ huynh |
+| Máy chủ, cơ sở dữ liệu và khóa bí mật | `C:\ogk-real`, chạy bằng tác vụ "OGK demo server" | 3 | chạy nền; tài khoản trẻ không đọc được |
+| OGK (`OGKService` và biểu tượng khay) | `C:\Program Files\OGK`, dữ liệu ở `C:\ProgramData\OGK` | 4 (đóng gói), 5 (cài) | cài **một lần** từ tài khoản phụ huynh; áp luật cho `kid` và `minh` |
+| Chứng chỉ để mở trang web | tài khoản phụ huynh | 6.10 | phụ huynh |
+| Wireshark | cả máy | 8 | phụ huynh |
+
+**Không cài gì trong tài khoản `kid` và `minh`.** Biểu tượng OGK tự hiện khi trẻ đăng nhập.
+
+**Mỗi mục làm ở tài khoản nào.** "Đang đăng nhập" là tài khoản đang ngồi ở màn hình; "Cửa sổ quản trị" là PowerShell mở bằng "Run as administrator".
+
+| Mục | Đang đăng nhập | Thao tác ở |
+|---|---|---|
+| 2. Chuẩn bị máy | phụ huynh | cửa sổ quản trị (đăng nhập `kid` và `minh` mỗi tài khoản một lần rồi quay lại) |
+| 3. Máy chủ | phụ huynh | cửa sổ quản trị |
+| 4. Đóng gói | phụ huynh | cửa sổ quản trị |
+| 5.1, 5.2 Mã ghép nối, cài đặt | phụ huynh | cửa sổ quản trị, trình cài đặt |
+| 5.3 Kiểm tra | **`kid`** | cửa sổ quản trị mở trong phiên `kid` |
+| 6.1 đến 6.9 Kịch bản demo | **`kid`** | `[kid]`: màn hình của trẻ; `[parent]`: cửa sổ quản trị mở trong phiên `kid` |
+| 6.10 Trang web | phụ huynh | trình duyệt Edge |
+| 6.11 Xóa dữ liệu | **`kid`** | cửa sổ quản trị mở trong phiên `kid` (làm sau cùng, sau cả mục 7 và 8) |
+| 7.1, 7.2, 7.4 Thêm và gỡ Minh | phụ huynh | cửa sổ quản trị, trình cài đặt |
+| 7.3 So sánh luật | lần lượt `kid`, `minh`, phụ huynh | cửa sổ quản trị mở trong từng phiên |
+| 8. Wireshark | **`kid`** | Wireshark mở bằng "Run as administrator" trong phiên `kid` |
+| 10. Khôi phục | phụ huynh | Settings và cửa sổ quản trị |
 
 ## 1. Bức tranh tổng thể
 
@@ -30,7 +70,7 @@ Tài liệu này hướng dẫn từng bước để chạy buổi demo: chuẩn
 
 Máy chủ và service vẫn tiếp tục chạy dù ai đang đăng nhập. Nhãn `[parent]` và `[kid]` trước mỗi bước cho biết bạn cần thao tác ở đâu:
 
-- **`[parent]`** là một cửa sổ PowerShell được mở bằng **Run as administrator**. Ở các mục từ 2 đến 5, bạn đăng nhập bằng tài khoản phụ huynh. **Từ mục 6 trở đi, hãy giữ nguyên phiên đăng nhập `kid`** và mở cửa sổ này ngay trong phiên đó: nhấp chuột phải vào PowerShell, chọn "Run as administrator", rồi nhập mật khẩu của tài khoản phụ huynh.
+- **`[parent]`** là một cửa sổ PowerShell được mở bằng **Run as administrator**. Ở các mục từ 2 đến 5, bạn đăng nhập bằng tài khoản phụ huynh. **Từ mục 5.3 trở đi, hãy giữ nguyên phiên đăng nhập `kid`** (trừ các mục 6.10, 7 và 10, xem bảng ở mục 0) và mở cửa sổ này ngay trong phiên đó: nhấp chuột phải vào PowerShell, chọn "Run as administrator", rồi nhập mật khẩu của tài khoản phụ huynh.
 - **`[kid]`** là mọi thao tác thực hiện ngoài cửa sổ quản trị đó: biểu tượng khay hệ thống (tray), trình duyệt, hoặc một cửa sổ PowerShell thường.
 
 **Vì sao cửa sổ phụ huynh lại mở ngay trong phiên của trẻ.** OGK áp dụng luật cho tài khoản *đang trực tiếp ngồi ở màn hình (console)*. Nếu bạn đăng xuất (Sign out) khỏi `kid` để đăng nhập vào tài khoản phụ huynh, lúc đó không có trẻ nào đang ngồi máy: lệnh `agent status` sẽ không có policy (chính sách), lệnh `lock` không khóa gì và bộ lọc cũng không chặn gì. Hành vi này là đúng thiết kế (phụ huynh không bao giờ bị giới hạn), nhưng trong buổi demo sẽ dễ bị nhầm là lỗi. Mở một cửa sổ bằng "Run as administrator" không làm thay đổi người đang ngồi ở màn hình. Một đoạn lệnh đang chạy trong cửa sổ đó vẫn tiếp tục chạy kể cả khi màn hình đã bị khóa. Nhớ đóng cửa sổ này khi xong việc để `kid` không dùng được.
@@ -52,6 +92,8 @@ Máy chủ và service vẫn tiếp tục chạy dù ai đang đăng nhập. Nh�
 Tất cả các phần trên đã có trong `main`, nên hãy build từ `main` mới nhất; lệnh `git log --oneline -60` cho thấy các phần đã có trong mã nguồn. Nếu thiếu phần nào, hãy bỏ qua bước tương ứng và ghi "not in this build" vào mục 11. Chạy thử trên bản build cũ sẽ phát sinh lỗi rất dễ nhầm với lỗi chương trình.
 
 ## 2. Chuẩn bị máy tính (làm một lần, 15 phút)
+
+> **Ở đâu:** máy Windows demo, đăng nhập tài khoản **phụ huynh**, cửa sổ PowerShell quản trị.
 
 **Mục đích:** Tạo điểm khôi phục an toàn, lưu lại cấu hình DNS ban đầu để đối chiếu lúc gỡ cài đặt, tạo tài khoản chuẩn (Standard) cho trẻ và cài sẵn các công cụ cần thiết.
 
@@ -87,6 +129,8 @@ uv run python tools/dev.py check
 **Vì sao cần lệnh `icacls`:** Tác vụ định kỳ chạy dưới quyền `SYSTEM` sẽ thực thi mã nguồn trực tiếp từ thư mục `C:\ogk`. Mặc định trên Windows, thư mục mới tạo ngay dưới ổ `C:\` cho phép mọi người dùng đã đăng nhập ghi thêm tệp; nếu không khóa quyền bằng `icacls` (chỉ cấp quyền cho `SYSTEM` có SID `S-1-5-18` và nhóm `Administrators` có SID `S-1-5-32-544`), tài khoản `kid` có thể chèn hoặc sửa mã chạy dưới quyền `SYSTEM`.
 
 ## 3. Khởi động máy chủ thật (5 phút)
+
+> **Ở đâu:** máy Windows demo, đăng nhập tài khoản **phụ huynh**, cửa sổ PowerShell quản trị. Máy chủ chạy trên **chính máy này**, không phải máy khác.
 
 ### 3.1 Chuẩn bị thư mục làm việc
 
@@ -167,6 +211,8 @@ Sau đó mở toàn bộ khung giờ trong tuần bằng lệnh: `ogk console qu
 
 ## 4. Đóng gói bộ cài (10 phút)
 
+> **Ở đâu:** máy Windows demo, đăng nhập tài khoản **phụ huynh**, cửa sổ PowerShell quản trị. Bước này không làm trên Mac hay Linux được.
+
 **Mục đích:** Đóng gói `ogk-service` và `ogk-tray` thành tệp thực thi độc lập rồi gom vào một bộ cài `OGK-Setup.exe` chuẩn Windows.
 
 **Làm** (`[parent]`):
@@ -190,11 +236,15 @@ Get-Item dist\OGK-Setup.exe, dist\ogk-service\ogk-service.exe, dist\ogk-tray\ogk
 
 ### 5.1 Lấy mã ghép nối
 
+> **Ở đâu:** máy Windows demo, đăng nhập tài khoản **phụ huynh**, cửa sổ PowerShell quản trị.
+
 **Làm** (`[parent]`): chạy `ogk code An`
 
 **Phải thấy:** `Pairing code: XXXX-XXXX (child …, valid 10 minutes, single use)` (mã gồm 8 ký tự, hiệu lực 10 phút, chỉ dùng một lần).
 
 ### 5.2 Chạy trình cài đặt (wizard)
+
+> **Ở đâu:** máy Windows demo, đăng nhập tài khoản **phụ huynh**, chạy trình cài đặt. Không chạy trong phiên `kid`.
 
 **Mục đích:** Cài đặt OGK, ghi nhận sự đồng ý của phụ huynh, kiểm chứng xử lý mã sai và ghép nối an toàn máy tính với tài khoản của An.
 
@@ -218,6 +268,8 @@ Get-Item dist\OGK-Setup.exe, dist\ogk-service\ogk-service.exe, dist\ogk-tray\ogk
 4. Chạy lại trình cài đặt một lần nữa, chọn `"Ghép nối lại máy này"`, trỏ về thư mục **đúng** (`C:\ogk-real\connection`) và nhập **chính mã vừa rồi**: ghép nối vẫn thành công, chứng minh ở lần lỗi trước mã chưa hề rời khỏi máy.
 
 ### 5.3 Kiểm tra sau khi cài đặt
+
+> **Ở đâu:** máy Windows demo, chuyển sang đăng nhập **`kid`**, rồi mở cửa sổ quản trị trong phiên đó.
 
 **Làm:** Đăng xuất (Sign out) khỏi tài khoản phụ huynh, đăng nhập vào tài khoản **`kid`**, quan sát xem biểu tượng OGK đã hiện ở khay hệ thống (tray) chưa, sau đó mở cửa sổ `[parent]` ngay trong phiên này ("Run as administrator"). Gõ lại 3 dòng đầu của mục 3.3 để tạo hàm `ogk` và `agent`, rồi kiểm tra bảng sau:
 
@@ -244,6 +296,8 @@ Các mục từ 6.1 đến 6.8 đi theo đúng kịch bản demo trong `docs/en/
 
 ### 6.1 D1: hạn mức thời gian, cảnh báo và thời gian lưu bài (F1.1, F1.4)
 
+> **Ở đâu:** máy Windows demo, đang đăng nhập `kid`. `[parent]` là cửa sổ quản trị mở ngay trong phiên này.
+
 **Mục đích:** Chứng minh OGK đếm thời gian sử dụng thực tế, hiện cảnh báo đúng mốc, cho 60 giây lưu bài (grace period) rồi mới khóa máy, và mở lại được sau khi tăng hạn mức.
 
 **Làm** (`[parent]`, chạy gộp trong một lần để lệnh mở khóa tự chạy sẵn trước khi màn hình bị khóa):
@@ -260,10 +314,10 @@ Thao tác trên máy (di chuyển chuột để máy không rơi vào trạng th
 
 Nếu muốn quan sát từng mốc cảnh báo hiện riêng rẽ, hãy đặt hạn mức bằng *số phút đã dùng + 12* phút.
 
-**Bên trong:** Máy chủ chuẩn hóa policy phiên bản *n* qua JCS rồi ký số bằng Ed25519. Service nhận biết có bản mới (qua tin đẩy trên kết nối **WebSocket** đang mở, hoặc chậm nhất ở lần **heartbeat** định kỳ mỗi 60 giây), tải policy về, xác minh chữ ký và số phiên bản lớn hơn bản hiện tại rồi mới áp dụng. Thời gian dùng máy được đếm bằng **monotonic clock** (đồng hồ đơn điệu chỉ tăng đều theo thời gian thực đã trôi qua, không ai chỉnh lùi được).
+**Bên trong:** Máy chủ chuẩn hóa policy phiên bản *n* qua JCS rồi ký số bằng Ed25519. Service nhận biết có bản mới (qua tin đẩy trên kết nối **WebSocket** đang mở, hoặc chậm nhất ở lần **heartbeat** định kỳ mỗi 60 giây), tải policy về, xác minh chữ ký và số phiên bản lớn hơn bản hiện tại rồi mới áp dụng. Lần đổi luật đầu tiên tới máy trong khoảng 1 giây; các lần đổi tiếp theo trong vòng 15 giây được máy chủ gộp lại và báo một lần khi hết 15 giây. Vì vậy khi demo, hãy chờ ít nhất 15 giây giữa hai lần đổi luật nếu muốn thấy luật có hiệu lực ngay. Yêu cầu F4.2 cho policy là ≤ 60 giây; chỉ **lệnh khẩn cấp** ở mục 6.4 mới phải dưới 5 giây. Thời gian dùng máy được đếm bằng **monotonic clock** (đồng hồ đơn điệu chỉ tăng đều theo thời gian thực đã trôi qua, không ai chỉnh lùi được).
 
 **Vì sao thiết kế như vậy:**
-- **WebSocket** là kết nối hai chiều chạy bền vững trên nền TCP, giúp máy chủ báo tin cập nhật ngay lập tức thay vì phải đợi tới chu kỳ heartbeat.
+- **WebSocket** là kết nối hai chiều chạy bền vững trên nền TCP, giúp máy chủ báo tin có luật mới mà không phải đợi tới chu kỳ heartbeat.
 - **Heartbeat** là tín hiệu điểm danh định kỳ mỗi 60 giây mà máy gửi lên máy chủ để báo trạng thái và đồng bộ khi WebSocket tạm gián đoạn.
 
 **Câu hỏi vấn đáp:**
@@ -271,6 +325,8 @@ Nếu muốn quan sát từng mốc cảnh báo hiện riêng rẽ, hãy đặt 
 - *Vì sao thời gian không thao tác (idle) không bị tính vào hạn mức?* Đề bài yêu cầu đo thời gian sử dụng thực tế: khi màn hình đã khóa hoặc không có thao tác bàn phím/chuột quá 5 phút, bộ đếm sẽ dừng (dòng A03).
 
 ### 6.2 Khóa theo lịch và màn hình khóa (F1.2)
+
+> **Ở đâu:** máy Windows demo, đang đăng nhập `kid`. `[parent]` là cửa sổ quản trị mở ngay trong phiên này.
 
 **Mục đích:** Chứng minh khóa ngay khi rơi vào khung giờ nghỉ theo lịch hàng tuần, và giới thiệu màn hình khóa riêng của OGK.
 
@@ -280,7 +336,7 @@ Nếu muốn quan sát từng mốc cảnh báo hiện riêng rẽ, hãy đặt 
 ogk console quota An 300 300 close-now; Start-Sleep 30; ogk console quota An 300 300
 ```
 
-**Phải thấy:** Máy khóa trong vòng 5 giây kể từ khi policy mới tới máy (dòng A02). Khi bước vào khung giờ đóng trên lịch mới, máy khóa ngay mà không có 60 giây lưu bài vì đây là giờ nghỉ đã định sẵn, không phải vừa dùng cạn hạn mức.
+**Phải thấy:** Máy khóa trong vòng 5 giây kể từ khi policy mới tới máy (dòng A02); nếu vừa đổi luật chưa quá 15 giây trước đó thì phải chờ thêm phần còn lại của 15 giây (mục 6.1). Khi bước vào khung giờ đóng trên lịch mới, máy khóa ngay mà không có 60 giây lưu bài vì đây là giờ nghỉ đã định sẵn, không phải vừa dùng cạn hạn mức.
 
 **Bên trong và lựa chọn màn hình khóa:** Mặc định OGK dùng chính màn hình khóa của Windows (`lock_mode = "windows"`). Chỉ khi bản build có **T-080**, OGK mới có màn hình khóa riêng (`overlay`) hiển thị thêm các số điện thoại khẩn cấp (`111`, `113`, `114`, `115`) và các trang hỗ trợ thiết yếu (NT6). Nếu bản build không có T-080 thì tuyệt đối giữ nguyên cấu hình mặc định, nếu đổi sang `overlay` máy sẽ không khóa được. Khi đã có T-080, chuyển sang màn hình khóa riêng bằng lệnh:
 
@@ -293,6 +349,8 @@ Restart-Service OGKService
 **Lưu ý:** Dòng `lock_mode = ...` đã tồn tại sẵn trong `config.toml` sau khi ghép nối nên lệnh trên sẽ thay thế trực tiếp dòng đó. Nếu tự thêm một dòng `lock_mode` thứ hai, tệp TOML sẽ sai cú pháp và service không khởi động được.
 
 ### 6.3 Trẻ xin thêm giờ, phụ huynh phản hồi (NT3)
+
+> **Ở đâu:** máy Windows demo, đang đăng nhập `kid`. `[parent]` là cửa sổ quản trị mở ngay trong phiên này.
 
 **Mục đích:** Chứng minh cơ chế trao đổi minh bạch hai chiều giữa trẻ và phụ huynh, kể cả khi trẻ rời máy trước lúc phụ huynh duyệt.
 
@@ -312,6 +370,8 @@ Restart-Service OGKService
 **Vì sao thiết kế như vậy:** Kiểm tra chữ ký, hạn dùng và danh sách `cmd_id` đã dùng giúp chống tấn công phát lại (replay attack): kẻ xấu có bắt được gói tin lệnh cộng giờ rồi gửi lại nhiều lần cũng không cộng thêm phút lần thứ hai.
 
 ### 6.4 Lệnh khẩn cấp dưới 5 giây (F4.2)
+
+> **Ở đâu:** máy Windows demo, đang đăng nhập `kid`. `[parent]` là cửa sổ quản trị mở ngay trong phiên này.
 
 **Mục đích:** Chứng minh phụ huynh có thể cộng giờ, khóa hoặc mở khóa máy từ xa với độ trễ dưới 5 giây qua đường truyền thật.
 
@@ -338,6 +398,8 @@ ogk console send PC An lock; Start-Sleep 20; ogk console send PC An unlock
 **Vì sao thiết kế như vậy (tại sao không chờ heartbeat?):** Heartbeat chỉ gửi mỗi 60 giây, nên độ trễ trung bình sẽ là 30 giây, không đạt ngưỡng dưới 5 giây của F4.2. WebSocket là kết nối TCP do chính máy khách chủ động mở ra và giữ sẵn, nhờ đó máy chủ đẩy lệnh xuống ngay lập tức kể cả khi máy trẻ nằm sau NAT (router gia đình).
 
 ### 6.5 D1 và D2: chỉnh lùi đồng hồ và đổi tên ứng dụng
+
+> **Ở đâu:** máy Windows demo, đang đăng nhập `kid`. `[parent]` là cửa sổ quản trị mở ngay trong phiên này.
 
 **Phần 1: Chống chỉnh lùi đồng hồ (F1.5)**
 
@@ -376,6 +438,8 @@ ogk console app An notepad.exe $hash games block
 
 ### 6.6 D3: bộ lọc web, SafeSearch và chặn DoH (F2.3, F2.5, F2.6)
 
+> **Ở đâu:** máy Windows demo, đang đăng nhập `kid`. `[parent]` là cửa sổ quản trị mở ngay trong phiên này.
+
 **Mục đích:** Chứng minh bộ lọc DNS chặn đúng tên miền và tên miền con (subdomain), ép bật SafeSearch, đạt tỷ lệ chặn tối thiểu 95% mà không chặn nhầm trang giáo dục, và chặn được DNS-over-HTTPS (DoH).
 
 **Làm:**
@@ -410,6 +474,8 @@ ogk console app An notepad.exe $hash games block
 
 ### 6.7 D4: tính minh bạch với trẻ và đa ngôn ngữ (NT2, NT5, F6)
 
+> **Ở đâu:** máy Windows demo, đang đăng nhập `kid`. `[parent]` là cửa sổ quản trị mở ngay trong phiên này.
+
 **Mục đích:** Chứng minh trẻ luôn thấy rõ mình đã dùng gì và phụ huynh đã thay đổi những luật nào, hệ thống không thu thập dữ liệu nhạy cảm, và giao diện hỗ trợ chuyển đổi Việt/Anh.
 
 **Làm:**
@@ -419,6 +485,8 @@ ogk console app An notepad.exe $hash games block
 **Phải thấy:** Trẻ thấy đúng các luật vừa đặt ở các bước trên (hạn mức, lịch, trang web, ứng dụng) kèm thời gian và tên người đặt. Phía phụ huynh cũng thấy cùng dữ kiện đó trong `audit`. Lệnh khóa, mở khóa và cộng phút (mục 6.3, 6.4) cũng hiện ở cả hai phía. Hãy chỉ rõ cho hội đồng thấy những gì **không hề tồn tại** trong dữ liệu: không có đường dẫn URL đầy đủ, không có tiêu đề cửa sổ, không có nội dung tin nhắn hay văn bản.
 
 ### 6.8 D5: hoạt động khi mất mạng và đồng bộ không trùng lặp (F4.6, xem thêm mục 8)
+
+> **Ở đâu:** máy Windows demo, đang đăng nhập `kid`. `[parent]` là cửa sổ quản trị mở ngay trong phiên này.
 
 **Mục đích:** Chứng minh khi máy chủ không liên lạc được, luật vẫn tiếp tục có hiệu lực, và khi có mạng lại các sự kiện sử dụng ngoại tuyến chỉ được cộng đúng một lần.
 
@@ -431,13 +499,21 @@ stop-server; Start-Sleep 600; Start-ScheduledTask "OGK demo server"
 
 Hàm `stop-server` chủ động dừng cả tiến trình Python vì tiến trình này đôi khi vẫn chạy tiếp sau khi dừng tác vụ định kỳ.
 
-**Phải thấy:** Trong suốt 10 phút máy chủ tắt, các luật vẫn có hiệu lực bình thường (thử truy cập một trang đang bị chặn để chứng minh). Sau khi máy chủ bật lại, chờ 6 phút rồi chạy `ogk console report An`: tổng thời gian sử dụng trong lúc ngoại tuyến xuất hiện đầy đủ và chỉ được tính **đúng một lần**.
+**Phải thấy:** Trong suốt 10 phút máy chủ tắt, các luật vẫn có hiệu lực bình thường (thử truy cập một trang đang bị chặn để chứng minh). Sau khi máy chủ bật lại, làm tiếp ba bước:
+
+1. Chờ 1 phút để máy kết nối lại, rồi ghi lại `used_sec` trong `agent status` và đổi hạn mức một chút: `ogk console quota An 299 299`. Đổi luật khiến máy chốt và gửi ngay phần thời gian đang gom.
+2. Chờ thêm 6 phút: máy gửi dữ liệu trong khoảng 1 phút, máy chủ cộng tổng 5 phút một lần.
+3. Chạy `ogk console report An`: `used_sec` xấp xỉ số vừa ghi ở bước 1 (có thể lệch vài giây), tức là thời gian lúc ngoại tuyến đã có đủ và chỉ được tính **đúng một lần**.
+
+**Nếu số trên máy chủ chưa tăng:** không phải lỗi. Máy gom thời gian dùng theo từng giờ tròn (09:00 đến 10:00, …) rồi mới gửi, để báo cáo không chứa dòng thời gian chi tiết từng phút của trẻ. Nếu không đổi luật, số trên báo cáo và trên trang web chỉ tăng sau khi hết giờ. `agent status` mới là số tức thời.
 
 **Bên trong:** Mỗi sự kiện đều mang một mã định danh duy nhất (`eid`). Nếu phản hồi từ máy chủ bị mất trên mạng, máy trẻ sẽ gửi lại lô sự kiện đó, và máy chủ sẽ bỏ qua mọi `eid` đã lưu trước đó.
 
 **Vì sao thiết kế như vậy:** Kết hợp cơ chế gửi *ít nhất một lần* (at-least-once delivery) ở phía máy khách với lưu trữ **idempotent** (tính lũy đẳng: xử lý cùng một dữ liệu lặp lại nhiều lần vẫn cho đúng một kết quả như chạy một lần) ở phía máy chủ giúp không bị mất dữ liệu khi rớt mạng mà cũng không bao giờ đếm trùng phút sử dụng.
 
 ### 6.9 Không có biểu tượng khay thì không kiểm soát (NT1)
+
+> **Ở đâu:** máy Windows demo, đang đăng nhập `kid`. `[parent]` là cửa sổ quản trị mở ngay trong phiên này.
 
 **Mục đích:** Chứng minh tính minh bạch là điều kiện bắt buộc để thực thi luật, không phải yếu tố trang trí.
 
@@ -448,6 +524,8 @@ Hàm `stop-server` chủ động dừng cả tiến trình Python vì tiến tr�
 **Vì sao thiết kế như vậy:** Một chương trình theo dõi chạy ngầm không hiển thị sẽ vi phạm nguyên tắc đầu tiên của đề bài (NT1). Vì vậy service chỉ mở "cửa kiểm soát" (`gate_open`) khi xác nhận được biểu tượng khay đang hiện diện trong phiên của trẻ.
 
 ### 6.10 Trang web của phụ huynh (cần T-104)
+
+> **Ở đâu:** máy Windows demo, đăng xuất `kid`, đăng nhập tài khoản **phụ huynh**, trình duyệt Edge.
 
 **Mục đích:** Trình diễn giao diện web thật dành cho phụ huynh trên trình duyệt với đầy đủ dữ liệu từ máy chủ.
 
@@ -465,7 +543,7 @@ Start-Process msedge https://127.0.0.1:8443/login
 
 | Trang | Hiển thị hoặc thao tác |
 |---|---|
-| `"Hôm nay"` ("Today") | thời gian đã dùng, nhóm ứng dụng và trang web dùng nhiều nhất, trạng thái máy tính, các yêu cầu đang chờ kèm nút `"Duyệt"` ("Approve") và `"Từ chối"` ("Decline"), cùng các nút `"Khóa ngay"` ("Lock now"), `"Mở khóa"` ("Unlock"), `"Cộng 15 phút"` ("Add 15 minutes") |
+| `"Hôm nay"` ("Today") | thời gian đã dùng (cập nhật theo từng giờ, xem mục 6.8), nhóm ứng dụng và trang web dùng nhiều nhất, trạng thái máy tính, các yêu cầu đang chờ kèm nút `"Duyệt"` ("Approve") và `"Từ chối"` ("Decline"), cùng các nút `"Khóa ngay"` ("Lock now"), `"Mở khóa"` ("Unlock"), `"Cộng 15 phút"` ("Add 15 minutes") |
 | `"Hạn mức & Lịch"` ("Quota & Schedule") | số phút mỗi ngày và lưới lịch 7×48 ô, lưu thành một bản policy ký số mới |
 | `"Luật"` ("Rules") | danh sách trang web, ứng dụng theo tên, mức lọc SafeSearch |
 | `"Theo tuần"` ("By week") | biểu đồ thống kê sử dụng theo tuần |
@@ -475,9 +553,13 @@ Mã lấy trên trang web và mã lấy bằng `ogk code An` có tác dụng nh�
 
 Các thao tác hiện vẫn chỉ thực hiện qua cửa sổ lệnh console: chặn ứng dụng theo mã băm hash (mục 6.5), xem danh sách nhật ký kiểm toán (`audit`) và xem độ trễ chính xác từng lệnh.
 
+Nút đăng xuất và trang `"Cài đặt"` (xác thực hai bước) nằm trong menu tài khoản ở góc trên bên phải.
+
 **Lưu ý:** Không bật xác thực hai bước cho tài khoản phụ huynh mẫu. `real_server.py console` chỉ đăng nhập bằng mật khẩu nên sẽ không dùng được nữa.
 
 ### 6.11 Xóa toàn bộ dữ liệu của trẻ (NT2). Làm bước này cuối cùng
+
+> **Ở đâu:** máy Windows demo, đang đăng nhập `kid`. `[parent]` là cửa sổ quản trị mở ngay trong phiên này.
 
 **Mục đích:** Chứng minh phụ huynh có thể xóa sạch lịch sử hoạt động của trẻ trên cả máy chủ lẫn máy trẻ, mà không tạo kẽ hở đặt lại hạn mức ngày.
 
@@ -493,17 +575,23 @@ Các thao tác hiện vẫn chỉ thực hiện qua cửa sổ lệnh console: c
 
 ### 7.1 Tạo hồ sơ cho Minh và đặt luật cho Minh
 
+> **Ở đâu:** máy Windows demo, đăng nhập tài khoản **phụ huynh**, cửa sổ quản trị.
+
 **Làm** (`[parent]`):
 
 ```powershell
 ogk console create-child Minh 2016
 ogk console quota Minh 250 250
-ogk console domain Minh blocked-2.example games block
+ogk console domain Minh minh-only.example games block
 ogk console quota An 300 300
-ogk console domain An blocked-1.example games block
+ogk console domain An an-only.example games block
 ```
 
+**Vì sao dùng hai tên miền mới:** hồ sơ tạo bằng `create-child` nhận ngay bộ luật mẫu theo độ tuổi, trong đó đã chặn sẵn `blocked-1.example` và `blocked-2.example`. Dùng hai tên đó thì không chứng minh được luật của hai trẻ khác nhau.
+
 ### 7.2 Thêm Minh vào máy này
+
+> **Ở đâu:** máy Windows demo, đăng nhập tài khoản **phụ huynh**, cửa sổ quản trị và trình cài đặt.
 
 **Làm:**
 1. `[parent]`, đăng nhập ở phiên phụ huynh: chạy `ogk code Minh`.
@@ -517,15 +605,17 @@ ogk console domain An blocked-1.example games block
 
 ### 7.3 Mỗi trẻ có bộ luật riêng
 
+> **Ở đâu:** máy Windows demo, lần lượt đăng nhập `kid`, `minh` và phụ huynh.
+
 **Mục đích:** Đối chiếu trực tiếp để thấy bộ luật và bộ đếm của An, Minh và phụ huynh hoàn toàn tách biệt.
 
-**Làm:** Chờ tối đa 1 phút sau khi thêm Minh để service đồng bộ policy của Minh. Lần lượt đăng nhập vào từng tài khoản, mở cửa sổ `[parent]` ngay trong phiên đó ("Run as administrator") và so sánh theo bảng:
+**Làm:** Chờ tối đa 1 phút sau khi thêm Minh để service đồng bộ policy của Minh. Với máy có hai trẻ, mỗi lần đổi luật cũng nên chờ tối đa 1 phút, vì máy hỏi luật của cả hai trẻ và có thể chạm giới hạn tần suất của máy chủ. Lần lượt đăng nhập vào từng tài khoản, mở cửa sổ `[parent]` ngay trong phiên đó ("Run as administrator") và so sánh theo bảng:
 
 | Kiểm tra | `kid` (An) | `minh` (Minh) | phụ huynh |
 |---|---|---|---|
 | `agent status` → `quota_sec` | 18000, cộng thêm 60 cho mỗi phút An đã được cộng hôm nay ở mục 6.3 và 6.4 | 15000 | không giới hạn (một số rất lớn) |
-| `Resolve-DnsName blocked-1.example -Type A` | `0.0.0.0` | không bị chặn (trả về NXDOMAIN vì tên miền không tồn tại) | không bị chặn |
-| `Resolve-DnsName blocked-2.example -Type A` | không bị chặn | `0.0.0.0` | không bị chặn |
+| `Resolve-DnsName an-only.example -Type A` | `0.0.0.0` | không bị chặn (trả về NXDOMAIN vì tên miền không tồn tại) | không bị chặn |
+| `Resolve-DnsName minh-only.example -Type A` | không bị chặn | `0.0.0.0` | không bị chặn |
 | `used_sec` | số giây của An | số giây của Minh | 0 |
 
 Đăng nhập lại vào `kid`: thấy thời gian đã dùng tiếp tục đếm nối tiếp từ chỗ An vừa dừng. Sau đó chạy `ogk console send PC Minh lock` trong lúc `kid` đang ngồi máy: kết quả trả về `done`, nhưng máy của An **không** bị khóa. Lệnh tiếp theo `ogk console send PC An add_minutes 15` cũng chỉ cộng phút cho riêng An. Mỗi lệnh đều ghi rõ mã của trẻ được tác động ngay bên trong phần dữ liệu được ký số.
@@ -535,6 +625,8 @@ ogk console domain An blocked-1.example games block
 **Vì sao thiết kế như vậy:** Chấp nhận vài giây không áp luật còn an toàn và công bằng hơn là áp nhầm luật của trẻ này sang trẻ khác. Ngoài ra, SID chỉ lưu cục bộ trên máy; máy chủ chỉ biết mã trẻ (`child_id`) do chính nó cấp, không biết tên tài khoản Windows.
 
 ### 7.4 Gỡ Minh khỏi máy
+
+> **Ở đâu:** máy Windows demo, đăng nhập tài khoản **phụ huynh**, cửa sổ quản trị.
 
 **Làm** (`[parent]`): chạy `ogk console unbind PC Minh`.
 
@@ -550,6 +642,8 @@ ogk console domain An blocked-1.example games block
 - *Câu hỏi bẫy: Dữ liệu của trẻ trên máy có biến mất ngay lúc phụ huynh bấm gỡ không?* Chỉ khi máy đang trực tuyến, nhận được lệnh gỡ có chữ ký và gửi xác nhận về; nếu máy đang tắt thì dữ liệu sẽ bị xóa ngay khi máy kết nối lại.
 
 ## 8. Những gì cần trình diễn trong Wireshark và cách giải thích
+
+> **Ở đâu:** máy Windows demo, đang đăng nhập `kid`; mở Wireshark bằng "Run as administrator".
 
 Cài Wireshark kèm Npcap theo hướng dẫn ở [`WIRESHARK_LABS.md`](WIRESHARK_LABS.md) §0. Khi chạy tất cả trên một máy tính, lưu lượng tới máy chủ đi qua **giao diện loopback** (`Adapter for loopback traffic capture`).
 
@@ -603,6 +697,8 @@ Cài Wireshark kèm Npcap theo hướng dẫn ở [`WIRESHARK_LABS.md`](WIRESHAR
 | Không cách nào hoạt động nữa | | làm theo mục "Manual recovery" trong [`WINDOWS_DEMO.md`](WINDOWS_DEMO.md) §6 |
 
 ## 10. Khôi phục máy về trạng thái ban đầu
+
+> **Ở đâu:** máy Windows demo, đăng nhập tài khoản **phụ huynh**, Settings và cửa sổ PowerShell quản trị.
 
 **Mục đích:** Gỡ sạch OGK, chứng minh DNS và các thiết lập hệ thống đã trở về nguyên trạng, đồng thời dọn sạch máy chủ thử nghiệm và các tài khoản demo.
 
