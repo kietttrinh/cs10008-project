@@ -321,9 +321,15 @@ async def test_f4_4_concurrent_activations_write_off_loop_in_order(
     threads: list[int] = []
     original = store.commit
 
-    def record_thread(version: int, snapshot: RulesSnapshot, items: tuple[RuleChange, ...]) -> None:
+    def record_thread(
+        version: int,
+        snapshot: RulesSnapshot | None,
+        items: tuple[RuleChange, ...],
+        *,
+        last_cmd_ids: tuple[str, ...] = (),
+    ) -> None:
         threads.append(get_ident())
-        original(version, snapshot, items)
+        original(version, snapshot, items, last_cmd_ids=last_cmd_ids)
 
     monkeypatch.setattr(store, "commit", record_thread)
     activations = [PolicyActivated(parse_policy_body(engine.envelope(i).body)) for i in (1, 2, 1)]

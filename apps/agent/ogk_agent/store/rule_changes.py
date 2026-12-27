@@ -35,7 +35,7 @@ MAX_ITEMS_BYTES = 64 * 1024
 _DOMAIN_ENTRY_BYTES = 300
 _APP_ENTRY_BYTES = 255 * 6 + 170
 _CATEGORY_ENTRY_BYTES = 64
-_HEADER_FIXED_BYTES = 16 * 1024  # quotas, schedule, budgets and the header keys
+_HEADER_FIXED_BYTES = 16 * 1024  # quotas, schedule, budgets, header keys and recent command IDs
 MAX_HEADER_BYTES = (
     MAX_DOMAIN_RULES * _DOMAIN_ENTRY_BYTES
     + MAX_APP_RULES * _APP_ENTRY_BYTES
@@ -66,8 +66,9 @@ class _Header(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
     v: Annotated[int, Field(ge=1, le=1)]
-    processed_version: Annotated[int, Field(ge=1)]
-    snapshot: RulesSnapshot
+    processed_version: Annotated[int, Field(ge=0)]
+    snapshot: RulesSnapshot | None
+    last_cmd_ids: Annotated[tuple[Annotated[str, Field(max_length=36)], ...], Field(max_length=MAX_ITEMS)] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,9 +79,10 @@ class RuleChangeState:
     """
 
     processed_version: int
-    snapshot: RulesSnapshot
+    snapshot: RulesSnapshot | None
     items: tuple[RuleChange, ...]
     corrupt_lines: int
+    last_cmd_ids: tuple[str, ...]
 
 
 class RuleChangeStore:
@@ -125,6 +127,9 @@ class RuleChangeStore:
         except ValidationError:
             raise RuleChangesUnavailable("rule_changes_state_discarded") from None
 
+        if (header.snapshot is None) != (header.processed_version == 0):
+            raise RuleChangesUnavailable("rule_changes_state_discarded")
+
         items: list[RuleChange] = []
         corrupt_lines = 0
         for line in lines if examine is None else lines[-examine:]:
@@ -133,12 +138,20 @@ class RuleChangeStore:
             except ValidationError:
                 corrupt_lines += 1
                 continue
-            if item.version > header.processed_version:
+            if not self._valid_version(item, header.processed_version):
                 corrupt_lines += 1
                 continue
             items.append(item)
         kept = items if keep is None else items[-keep:]
-        return RuleChangeState(header.processed_version, header.snapshot, tuple(kept), corrupt_lines)
+        return RuleChangeState(
+            header.processed_version, header.snapshot, tuple(kept), corrupt_lines, header.last_cmd_ids
+        )
+
+    @staticmethod
+    def _valid_version(item: RuleChange, processed_version: int) -> bool:
+        if item.action_code.startswith("command."):
+            return item.version == 0  # A command never creates a policy version.
+        return 0 < item.version <= processed_version and bool(item.actor_display)
 
     def read(self, limit: int = MAX_ITEMS) -> tuple[RuleChangeView, ...]:
         """Return the newest audit items first, capped at the tray's limit.
@@ -172,12 +185,37 @@ class RuleChangeStore:
         items = tuple(item.as_view() for item in reversed(state.items[-limit:])) if limit > 0 else ()
         return RuleChangesRead(items, state.corrupt_lines)
 
-    def commit(self, processed_version: int, snapshot: RulesSnapshot, items: tuple[RuleChange, ...]) -> None:
+    def append_command(self, cmd_id: str, item: RuleChange) -> None:
+        """Save the command and its replay marker in the same replacement.
+
+        Owner: SV-Client · Task: T-075
+        """
+        state = self.load()
+        if state is None:
+            self.commit(0, None, (item,), last_cmd_ids=(cmd_id,))
+        elif cmd_id not in state.last_cmd_ids:
+            self.commit(
+                state.processed_version,
+                state.snapshot,
+                (*state.items, item),
+                last_cmd_ids=(*state.last_cmd_ids, cmd_id)[-MAX_ITEMS:],
+            )
+
+    def commit(
+        self,
+        processed_version: int,
+        snapshot: RulesSnapshot | None,
+        items: tuple[RuleChange, ...],
+        *,
+        last_cmd_ids: tuple[str, ...] = (),
+    ) -> None:
         """Commit the new baseline and as much recent history as fits in the item budget.
 
         Owner: SV-Client · Task: T-075
         """
-        header = self._line(_Header(v=1, processed_version=processed_version, snapshot=snapshot))
+        header = self._line(
+            _Header(v=1, processed_version=processed_version, snapshot=snapshot, last_cmd_ids=last_cmd_ids)
+        )
         if len(header) > MAX_HEADER_BYTES:
             # Dropping rules would make the next policy comparison give the wrong results.
             raise ValueError("rule_changes_snapshot_too_large")

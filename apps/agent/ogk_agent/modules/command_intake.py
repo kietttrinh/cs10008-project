@@ -68,6 +68,7 @@ class CommandIntake:
         ack_timeout_s: float = _ACK_TIMEOUT_S,
         on_not_applied: NotApplied | None = None,
         belongs_to: Callable[[str, str | None], bool] | None = None,
+        on_applied: Callable[[CommandBody, int], None] | None = None,
     ) -> None:
         self._verifier = verifier
         self._seen = seen
@@ -76,6 +77,7 @@ class CommandIntake:
         self._refusal = refusal
         self._refusal_for_command = refusal_for_command
         self._on_not_applied = on_not_applied
+        self._on_applied = on_applied
         self._belongs_to = belongs_to  # a grant may only close a request of its own child
         self._ack_timeout_s = ack_timeout_s
         # Answers the server has not received yet. Memory only: a restart forgets them.
@@ -184,7 +186,9 @@ class CommandIntake:
 
     async def _execute(self, command: CommandBody) -> None:
         try:
-            await self._registry.execute(command.cmd_id, command.kind, command.args, child_id=command.child_id)
+            minutes = await self._registry.execute(
+                command.cmd_id, command.kind, command.args, child_id=command.child_id
+            )
         except CommandNotApplied as refusal:
             log.warning("command_rejected", code=refusal.code)
             self._schedule_ack(command.cmd_id, "rejected", refusal.code)
@@ -195,6 +199,8 @@ class CommandIntake:
             return
         log.info("command_executed", kind=command.kind)
         self._schedule_ack(command.cmd_id, "done", "")
+        if minutes is not None and self._on_applied is not None:
+            self._on_applied(command, minutes)
 
     def _schedule_ack(self, cmd_id: str, result: AckResult, code: str) -> None:
         """Send an acknowledgement in the background so a slow server cannot delay the next command."""
