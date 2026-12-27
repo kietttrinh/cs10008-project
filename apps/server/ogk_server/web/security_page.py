@@ -14,7 +14,9 @@ from fastapi import APIRouter, Depends
 from fastapi.responses import HTMLResponse
 
 from ogk_server.application.login import SessionContext
+from ogk_server.application.policy_edit import DEFAULT_TZ
 from ogk_server.application.ports import UnitOfWork
+from ogk_server.application.reports import zone_of
 from ogk_server.auth.deps import current_session
 from ogk_server.infra.uow import get_read_uow
 from ogk_server.web.nav import NavUrls, urls_for
@@ -43,7 +45,10 @@ def _format_enabled_at(raw: str | None, page: Page) -> str:
     if not raw:
         return ""
     try:
-        return page.tr.dt(datetime.fromisoformat(raw))
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(zone_of(DEFAULT_TZ))
+        return page.tr.dt(dt)
     except ValueError:
         return raw
 

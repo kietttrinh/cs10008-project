@@ -140,6 +140,7 @@ def test_f5_security_page_renders_off_and_on_states_and_nav(monkeypatch: pytest.
     assert on_en.status_code == 200
     assert on_en.headers.get("cache-control") == "no-store"
     assert "8 recovery codes left." in on_en.text or "Còn 8 mã khôi phục." in on_en.text
+    assert "19:00" in on_en.text  # 12:00 UTC converted to Asia/Ho_Chi_Minh (+07:00)
     assert "/api/v1/auth/totp/recovery-codes" in on_en.text
     assert "/api/v1/auth/totp/disable" in on_en.text
     assert 'data-security-state="on"' in on_en.text
@@ -169,10 +170,12 @@ def test_f5_security_js_error_mapping_and_assets() -> None:
         "csrf_failed",
         "totp_setup_expired",
         "totp_already_enabled",
+        "totp_not_enabled",
         "account_locked",
         "rate_limited",
     ):
         assert code in sec_js.text, code
+    assert "clearSetupDom" in sec_js.text
     assert "otpauth://totp/" in sec_js.text
     assert 'setAttribute("d"' in sec_js.text or "setAttribute('d'" in sec_js.text
 

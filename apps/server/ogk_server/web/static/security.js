@@ -107,6 +107,21 @@
       if (noticeBox) noticeBox.hidden = true;
     }
 
+    function clearSetupDom() {
+      rawSecret = "";
+      if (manualKeyEl) manualKeyEl.textContent = "";
+      if (qrPath) qrPath.setAttribute("d", "");
+      if (openAppLink) {
+        openAppLink.setAttribute("href", "#");
+        openAppLink.hidden = true;
+      }
+    }
+
+    function setSubmitting(form, busy) {
+      const btn = form ? form.querySelector('button[type="submit"]') : null;
+      if (btn) btn.disabled = busy;
+    }
+
     function renderRecoveryCodes(codes) {
       lastCodes = Array.isArray(codes) ? codes.map(String) : [];
       if (!recoveryList) return;
@@ -140,12 +155,12 @@
     }
 
     function handleFailure(res, form) {
-      if (res.status === 401 || res.code === "totp_already_enabled") {
+      if (res.status === 401 || res.code === "totp_already_enabled" || res.code === "totp_not_enabled") {
         window.location.reload();
         return;
       }
       if (res.code === "totp_setup_expired") {
-        rawSecret = "";
+        clearSetupDom();
         showPanel("off");
         showError(errorMessage(root, res.status, res.code, res.retryAfter));
         return;
@@ -162,6 +177,7 @@
       setupForm.addEventListener("submit", async (ev) => {
         ev.preventDefault();
         clearMessages();
+        setSubmitting(setupForm, true);
         const password = setupForm.elements.password ? setupForm.elements.password.value : "";
         try {
           const res = await postJson(root.dataset.urlSetup || "/api/v1/auth/totp/setup", { password });
@@ -191,6 +207,8 @@
           showPanel("qr");
         } catch (_err) {
           showError(root.dataset.errNetwork || "");
+        } finally {
+          setSubmitting(setupForm, false);
         }
       });
     }
@@ -200,6 +218,7 @@
       enableForm.addEventListener("submit", async (ev) => {
         ev.preventDefault();
         clearMessages();
+        setSubmitting(enableForm, true);
         const code = (enableForm.elements.code ? enableForm.elements.code.value : "").trim();
         try {
           const res = await postJson(root.dataset.urlEnable || "/api/v1/auth/totp/enable", { code });
@@ -207,11 +226,13 @@
             handleFailure(res, enableForm);
             return;
           }
-          rawSecret = "";
+          clearSetupDom();
           if (enableForm.elements.code) enableForm.elements.code.value = "";
           renderRecoveryCodes(res.data.recovery_codes);
         } catch (_err) {
           showError(root.dataset.errNetwork || "");
+        } finally {
+          setSubmitting(enableForm, false);
         }
       });
     }
@@ -219,7 +240,7 @@
     const cancelSetupBtn = root.querySelector("[data-cancel-setup]");
     if (cancelSetupBtn) {
       cancelSetupBtn.addEventListener("click", () => {
-        rawSecret = "";
+        clearSetupDom();
         clearMessages();
         showPanel("off");
       });
@@ -280,6 +301,7 @@
       subforms.renew.addEventListener("submit", async (ev) => {
         ev.preventDefault();
         clearMessages();
+        setSubmitting(subforms.renew, true);
         const password = subforms.renew.elements.password ? subforms.renew.elements.password.value : "";
         const code = (subforms.renew.elements.code ? subforms.renew.elements.code.value : "").trim();
         try {
@@ -288,9 +310,13 @@
             handleFailure(res, subforms.renew);
             return;
           }
+          if (subforms.renew.elements.password) subforms.renew.elements.password.value = "";
+          if (subforms.renew.elements.code) subforms.renew.elements.code.value = "";
           renderRecoveryCodes(res.data.recovery_codes);
         } catch (_err) {
           showError(root.dataset.errNetwork || "");
+        } finally {
+          setSubmitting(subforms.renew, false);
         }
       });
     }
@@ -299,6 +325,7 @@
       subforms.disable.addEventListener("submit", async (ev) => {
         ev.preventDefault();
         clearMessages();
+        setSubmitting(subforms.disable, true);
         const password = subforms.disable.elements.password ? subforms.disable.elements.password.value : "";
         const code = (subforms.disable.elements.code ? subforms.disable.elements.code.value : "").trim();
         try {
@@ -307,9 +334,13 @@
             handleFailure(res, subforms.disable);
             return;
           }
+          if (subforms.disable.elements.password) subforms.disable.elements.password.value = "";
+          if (subforms.disable.elements.code) subforms.disable.elements.code.value = "";
           window.location.reload();
         } catch (_err) {
           showError(root.dataset.errNetwork || "");
+        } finally {
+          setSubmitting(subforms.disable, false);
         }
       });
     }

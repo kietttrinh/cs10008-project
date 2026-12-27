@@ -57,6 +57,8 @@
     form.addEventListener("submit", async (ev) => {
       ev.preventDefault();
       clearError(form);
+      const submitBtn = form.querySelector('button[type="submit"]');
+      if (submitBtn) submitBtn.disabled = true;
       const action = form.getAttribute("action") || (step === "code" ? "/api/v1/auth/login/code" : "/api/v1/auth/login");
       const payload =
         step === "code"
@@ -107,6 +109,8 @@
         }
       } catch (_err) {
         showError(form, form.dataset.errNetwork || "");
+      } finally {
+        if (submitBtn) submitBtn.disabled = false;
       }
     });
   });
