@@ -5,7 +5,7 @@ accepts the tray's connection, turns its reports into bus events and turns the s
 decisions into messages. It decides nothing about rules: the tray can only report and ask,
 and no message from it can unlock, add time or change a rule.
 
-Owner: SV-Client · Task: T-015, T-090, T-084, T-098
+Owner: SV-Client · Task: T-015, T-090, T-084, T-098, T-115
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ from ogk_core.protocol import ipc
 from ogk_agent.ipc import tray_messages
 from ogk_agent.ipc.pipe_server import PipeConnection, PipeNameTaken, PipeServer
 from ogk_agent.ipc.tray_changes import ChangesSource, ConsoleChangesSource, LogPicker
-from ogk_agent.ipc.tray_conversation import TrayConversation
+from ogk_agent.ipc.tray_conversation import RulesSource, TrayConversation
 from ogk_agent.ipc.tray_link import TrayLink
 from ogk_agent.ipc.tray_presence import HelloAdmission, HelloCommit, TrayPresence
 from ogk_agent.ipc.tray_status import StatusFeed, StatusProvider, TodayFeed, TodayProvider
@@ -96,6 +96,7 @@ class TrayBridge(Module):
         status: StatusProvider,
         today: TodayProvider,
         changes: ChangesInputs | None = None,
+        rules: RulesSource | None = None,
         send_lock_now: bool,
         timings: BridgeTimings = BridgeTimings(),
         queue_size: int = _QUEUE_SIZE,
@@ -110,6 +111,7 @@ class TrayBridge(Module):
         self._changes: ChangesSource | None = None
         if changes is not None:
             self._changes = ConsoleChangesSource(changes[0], self._presence, changes[1])
+        self._rules = rules  # without it a rules query gets no reply
         self._feed = StatusFeed(ctx.clock, status, self.send, interval_sec=timings.status_sec)
         self._today = TodayFeed(ctx.clock, today, self.send, interval_sec=timings.status_sec)
         self._send_lock_now = send_lock_now  # False in overlay mode: the coordinator shows the lock
@@ -215,6 +217,7 @@ class TrayBridge(Module):
             clock=self.ctx.clock,
             attribute=self._attribute,
             answer_changes=self._changes,
+            rules=self._rules,
         )
         task = asyncio.create_task(conversation.run(), name="ogk-pipe-client")
         self._conversations.add(task)

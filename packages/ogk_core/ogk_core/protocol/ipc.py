@@ -101,7 +101,21 @@ class RequestUpdate(_Msg):
     reason_code: str = Field(default="", max_length=64)
 
 
+class RuleItemView(_Msg):
+    """One website or app rule. `block` already includes a limited rule whose whole category is blocked."""
+
+    subject: str = Field(max_length=255)  # site name or exe name, never a URL or a path
+    category: str = Field(max_length=32)
+    verdict: Literal["allow", "block", "limit"]
+
+
 class RulesSummary(_Msg):
+    """The rules in force for the child at the PC, from the signed policy.
+
+    `apps_hidden` and `sites_hidden` count the rules that are not listed: names in the `adult`
+    category (never sent to a child) and rows that do not fit the message.
+    """
+
     type: Literal["rules"] = "rules"
     quota_weekday_min: int = Field(ge=0, le=1440)
     quota_weekend_min: int = Field(ge=0, le=1440)
@@ -116,6 +130,10 @@ class RulesSummary(_Msg):
     safesearch: Literal["strict", "moderate", "off"] = "strict"
     set_by: str = Field(max_length=64)
     updated_at: AwareDatetime
+    apps: list[RuleItemView] = Field(default_factory=list, max_length=100)
+    sites: list[RuleItemView] = Field(default_factory=list, max_length=200)
+    apps_hidden: int = Field(default=0, ge=0)
+    sites_hidden: int = Field(default=0, ge=0)
 
 
 class AuditItemView(_Msg):
