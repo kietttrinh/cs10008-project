@@ -26,17 +26,20 @@ import json
 import os
 import re
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePath, PureWindowsPath
+from uuid import UUID
 
 from ogk_agent.platform.ports import SecretStore, SecretStoreError
 from ogk_agent.service.config import ConfigError, parse_config_lenient
+from ogk_agent.service.paths import PROVISION_PENDING_FILENAME as PROVISION_PENDING_FILENAME
 from ogk_agent.store.atomic import replace_with_retry
 from ogk_agent.store.pinned_keys import PinnedKeysError, load_pinned_keys
+from ogk_agent.store.profiles import ProfileStore
 
 _REFRESH_KEY = "refresh_token"
 RESERVED_CA_FILENAME = "ogk-ca.pem"
-PROVISION_PENDING_FILENAME = "provision.pending"
 _MAX_TOKEN_BYTES = 4096
 _CA_LINE_RE = re.compile(r"^ca_file\s*=.*$", re.MULTILINE)
 
@@ -64,10 +67,10 @@ class ValidatedBundle:
     Owner: SV-Client · Task: T-060
     """
 
-    config_text: str
+    config_text: str = field(repr=False)
     keys_path: Path
     ca_path: Path | None
-    refresh_token: bytes = field(repr=False)  # a secret: never in a repr, a traceback or a test report
+    refresh_token: bytes = field(repr=False)
 
 
 def provisioning_pending(data_dir: Path) -> bool:
@@ -215,36 +218,93 @@ def _write_atomic(destination: Path, data: bytes) -> None:
         raise
 
 
-def apply_bundle(bundle: ValidatedBundle, *, data_dir: Path, secret_store: SecretStore) -> None:
-    """Install keys and CA, seal the refresh token, then write the validated config LAST and atomically.
+@dataclass(frozen=True, slots=True, repr=False)
+class EnrollmentBundle:
+    """Carry returned credentials and the local account binding until they can be installed together.
 
-    A `provision.pending` marker is written first and removed last: if the run is cut anywhere in between, the
-    next `setup apply` sees the marker and provisions again (also for an update that was started with
-    `--reprovision`, where the old config would otherwise look complete).
+    Owner: SV-Client · Task: T-109
+    """
 
-    The caller must have already hardened `data_dir` before calling this function,
-    and must lock `data_dir / "secrets"` to SYSTEM-only afterwards.
+    config_text: str
+    keys: bytes
+    ca_pem: bytes
+    refresh_token: bytes
+    agent_private_key: bytes
+    sid: str
+    child_id: str
 
-    Owner: SV-Client · Task: T-060
+
+def mark_provisioning_pending(data_dir: Path, *, child_id: UUID | None = None) -> None:
+    """Block startup and, once the server answers, identify the child whose files may be staged."""
+    contents = b"provisioning in progress\n" if child_id is None else _pending_child_line(str(child_id))
+    _write_atomic(data_dir / PROVISION_PENDING_FILENAME, contents)
+
+
+def _pending_child_line(child_id: str) -> bytes:
+    """Use only a child ID to match a partially installed map during repair."""
+    return f"child_id = {child_id}\n".encode("ascii")
+
+
+def provisioning_child_matches(data_dir: Path, child_id: str) -> bool:
+    """Distinguish a staged binding from an unrelated mapping on a working installation."""
+    expected = _pending_child_line(child_id)
+    try:
+        with (data_dir / PROVISION_PENDING_FILENAME).open("rb") as stream:
+            return stream.read(len(expected) + 1) == expected
+    except FileNotFoundError:
+        return False
+
+
+def _install_credentials(bundle: ValidatedBundle | EnrollmentBundle, data_dir: Path, secret_store: SecretStore) -> None:
+    """Write the trust files and seal credentials before publishing the installed identity."""
+    if isinstance(bundle, EnrollmentBundle):
+        ca_pem, keys = bundle.ca_pem, bundle.keys
+    else:
+        ca_pem = bundle.ca_path.read_bytes() if bundle.ca_path is not None else None
+        keys = bundle.keys_path.read_bytes()
+    if ca_pem is not None:
+        _write_atomic(data_dir / RESERVED_CA_FILENAME, ca_pem)
+    _write_atomic(data_dir / "keys.json", keys)
+    try:
+        secret_store.save(_REFRESH_KEY, bundle.refresh_token)
+        if isinstance(bundle, EnrollmentBundle):
+            secret_store.save("agent_private_key", bundle.agent_private_key)
+            # A new token family cannot inherit uncertainty about the previous token.
+            secret_store.delete("refresh_uncertain")
+    except SecretStoreError:
+        raise BundleError("bundle_seal_failed") from None
+
+
+def apply_bundle(
+    bundle: ValidatedBundle | EnrollmentBundle,
+    *,
+    data_dir: Path,
+    secret_store: SecretStore,
+    lock_secrets_dir: Callable[[Path], None] | None = None,
+) -> None:
+    """Install the whole bundle before making it available to the service.
+
+    The caller hardens the data directory first. Pairing locks the sealed files before
+    publishing config. The existing developer bundle caller may still lock them afterwards.
+
+    Owner: SV-Client · Task: T-109
     """
     secrets_dir = data_dir / "secrets"
     secrets_dir.mkdir(parents=True, exist_ok=True)
     marker = data_dir / PROVISION_PENDING_FILENAME
-    _write_atomic(marker, b"provisioning in progress\n")
-
-    if bundle.ca_path is not None:
-        # A fixed reserved filename: a bundle CA can never overwrite a backup file.
-        _write_atomic(data_dir / RESERVED_CA_FILENAME, bundle.ca_path.read_bytes())
-    _write_atomic(data_dir / "keys.json", bundle.keys_path.read_bytes())
-    try:
-        secret_store.save(_REFRESH_KEY, bundle.refresh_token)
-    except SecretStoreError as exc:
-        raise BundleError("bundle_seal_failed") from exc
-
-    # Ensure no plaintext token file remains in `data_dir` or `data_dir/secrets`.
-    for leftover in (data_dir / "refresh_token", secrets_dir / "refresh_token"):
+    if not provisioning_pending(data_dir):
+        mark_provisioning_pending(data_dir)
+    _install_credentials(bundle, data_dir, secret_store)
+    for leftover in (data_dir / _REFRESH_KEY, secrets_dir / _REFRESH_KEY):
         leftover.unlink(missing_ok=True)
-
-    # `config.toml` LAST: until it is replaced, the old state (or a fresh install) is retried on the next run.
+    profiles = ProfileStore(data_dir / "profiles.json")
+    if isinstance(bundle, EnrollmentBundle):
+        profiles.bind(bundle.sid, bundle.child_id)
+    else:
+        # A developer bundle names no Windows account. A binding to another child would refuse every later pairing.
+        for stale in profiles.children() - {str(tomllib.loads(bundle.config_text).get("child_id", "")).lower()}:
+            profiles.unbind(stale)
+    if lock_secrets_dir is not None:
+        lock_secrets_dir(secrets_dir)
     _write_atomic(data_dir / "config.toml", bundle.config_text.encode("utf-8"))
-    marker.unlink(missing_ok=True)
+    marker.unlink()

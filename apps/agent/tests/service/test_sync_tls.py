@@ -207,3 +207,37 @@ async def test_http_client_may_use_http2_while_the_websocket_context_stays_http1
             assert writer.get_extra_info("ssl_object").selected_alpn_protocol() == "http/1.1"
         finally:
             writer.close()
+
+
+def test_in_memory_ca_accepts_non_ascii_text_before_the_certificate(tmp_path: Path) -> None:
+    """A certificate loads the same way from the saved file and from its bytes."""
+    bundle = generate_dev_ca(tmp_path / "server")
+    ca_pem = "Chứng chỉ máy chủ\n".encode() + bundle.ca_pem.read_bytes()
+    bundle.ca_pem.write_bytes(ca_pem)
+    config = AgentConfig(server_url="https://127.0.0.1", ca_file=str(bundle.ca_pem), spki_pins=[bundle.pin])
+    saved = make_tls_context(config).get_ca_certs(binary_form=True)
+    assert saved and make_tls_context(config, ca_pem=ca_pem).get_ca_certs(binary_form=True) == saved
+
+
+@pytest.mark.parametrize("wrong_ca", [False, True], ids=["pin", "ca"])
+async def test_f4_5_wrong_pin_sends_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wrong_ca: bool) -> None:
+    """Check TLS on the actual enrollment connection before any HTTP is sent."""
+    from ogk_agent.setup.connection import validate_connection_folder
+    from ogk_agent.setup.enroll import EnrollmentError, enroll
+
+    bundle = generate_dev_ca(tmp_path / "server")
+    wrong = generate_dev_ca(tmp_path / "wrong")
+    trust = wrong if wrong_ca else bundle
+    pin = bundle.pin if wrong_ca else wrong.pin
+    async with tls_peer(bundle, monkeypatch, loopback=False) as (port, received):
+        (trust.ca_pem.parent / "config.toml").write_text(
+            f'server_url = "https://127.0.0.1:{port}"\nca_file = "ca.pem"\nspki_pins = ["{pin}"]\n',
+            encoding="utf-8",
+        )
+        connection = validate_connection_folder(trust.ca_pem.parent)
+        with pytest.raises(EnrollmentError, match=r"^untrusted$"):
+            await enroll(connection, "K7QM-2XPA", "a" * 64, bundle.pin)
+        if wrong_ca:
+            assert not received.done()
+        else:
+            assert await asyncio.wait_for(received, 5) == b""

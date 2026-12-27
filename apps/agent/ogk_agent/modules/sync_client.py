@@ -150,6 +150,8 @@ class SyncClient(Module):
         self._last_refused_by_child: dict[str, int] = {}
         self._etags: dict[str, str] = {}
         self._paused_children: set[str] = set()
+        self._unmapped = 0
+        self._several_seen = False  # the server's map has named more than one child
         self._handing_over = False
         self._handing_over_child: str | None = None
         self._advertised = 0
@@ -329,6 +331,35 @@ class SyncClient(Module):
             self._had_multiple_profiles = True
             self._save_sync_state()
 
+    def _keep_the_map(self) -> None:
+        """The server binds several children here: keep asking for the map, whatever is undone."""
+        self._several_seen = True
+        if not self._had_multiple_profiles:
+            self._had_multiple_profiles = True
+            self._save_sync_state()
+
+    def expect_more_children(self) -> Callable[[], None]:
+        """Ask for the server's map from now on, before a second child is bound.
+
+        If the PC stops right after the server bound him, the map is then what keeps the
+        first child's updates coming and shows the binding this PC does not have. The
+        returned function takes it back when the server bound nobody.
+
+        Owner: SV-Client · Task: T-109
+        """
+        if self._had_multiple_profiles:
+            return lambda: None
+        self._had_multiple_profiles = True
+        self._save_sync_state()
+
+        def undo() -> None:
+            if self._several_seen:  # a heartbeat meanwhile proved there is more than one child
+                return
+            self._had_multiple_profiles = False
+            self._save_sync_state()
+
+        return undo
+
     def _use_profile_map(self, status: HeartbeatStatus) -> bool:
         return status.policy_versions is not None and self._had_multiple_profiles and self._contract_v2_seen
 
@@ -382,8 +413,22 @@ class SyncClient(Module):
             self._paused_children.clear()
             return
         server_bound = {str(cid).lower() for cid in heartbeat.latest_policy_versions}
+        if len(server_bound) > 1:
+            self._keep_the_map()
         local_children = set(status.policy_versions) if status.policy_versions is not None else set()
         self._paused_children = {cid.lower() for cid in local_children if cid.lower() not in server_bound}
+        if status.policy_versions is not None:
+            self._report_unmapped(server_bound - {cid.lower() for cid in local_children})
+
+    def _report_unmapped(self, unmapped: set[str]) -> None:
+        """Say once how many children the server binds to this PC that no account here has.
+
+        Nothing is enforced for them; adding the child again on this PC repairs it.
+        """
+        if len(unmapped) != self._unmapped:
+            self._unmapped = len(unmapped)
+            if unmapped:
+                log.warning("sync_child_not_mapped", count=self._unmapped)
 
     async def _sync_policies(self, status: HeartbeatStatus, heartbeat: HeartbeatResponse) -> Exception | None:
         """Fetch outdated policies: per child when the server sent a map, else scalar."""
