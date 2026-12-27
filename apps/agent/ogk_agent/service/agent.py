@@ -69,7 +69,7 @@ from ogk_agent.service.connected_wiring import MultiChildWiring, build_connected
 from ogk_agent.service.event_bus import EventBus
 from ogk_agent.service.gate import EnforcementGate
 from ogk_agent.service.logging_setup import configure_logging
-from ogk_agent.service.paths import service_data_dir
+from ogk_agent.service.paths import PROVISION_PENDING_FILENAME, service_data_dir
 from ogk_agent.service.profile_wiring import (
     ChildDirectory,
     anonymous_files,
@@ -332,6 +332,8 @@ def _child_wiring(
 
 def _production_context(platform: str, stand_in: bool) -> tuple[EventBus, AgentContext, EnforcementGate, SessionInfo]:
     data_dir = service_data_dir(platform=platform)
+    if (data_dir / PROVISION_PENDING_FILENAME).exists():
+        raise RuntimeError("provision_incomplete")
     configure_logging(data_dir)
     sessions = _production_session_info(platform)
     if stand_in:

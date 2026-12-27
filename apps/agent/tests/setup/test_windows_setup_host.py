@@ -668,3 +668,42 @@ def test_t060_delete_service_goes_on_to_wait_when_the_service_is_already_marked_
 
     host.delete_service("OGKService", timeout_sec=5.0)  # must not raise
     assert query_errors == []
+
+
+def test_t109_machine_guid_reads_the_native_registry_view() -> None:
+    """A 32-bit installer must read the same Windows identifier as a 64-bit installer."""
+    from contextlib import nullcontext
+
+    def open_key(hive: int, key: str, reserved: int, access: int) -> Any:
+        assert (hive, key, reserved, access) == (1, r"SOFTWARE\Microsoft\Cryptography", 0, 0x20119)
+        return nullcontext("fixture-key")
+
+    def query(key: str, value: str) -> tuple[str, int]:
+        assert (key, value) == ("fixture-key", "MachineGuid")
+        return "fixture-machine", 1
+
+    registry = SimpleNamespace(
+        OpenKey=open_key,
+        QueryValueEx=query,
+        KEY_READ=0x20019,
+        KEY_WOW64_64KEY=0x0100,
+        HKEY_LOCAL_MACHINE=1,
+        REG_SZ=1,
+    )
+    assert WindowsSetupHost(winreg_mod=registry).machine_guid() == "fixture-machine"
+
+
+def test_t109_account_sid_prefers_the_local_account() -> None:
+    """The domain cannot supply the SID used to bind a checked Windows account."""
+
+    def lookup(server: object, name: str) -> tuple[object, str, int]:
+        assert server is None and name == "PC\\student"
+        return object(), "PC", 1
+
+    security = SimpleNamespace(
+        LookupAccountName=lookup,
+        ConvertSidToStringSid=lambda _: "S-1-5-21-1-2-3-1001",
+        SidTypeUser=1,
+    )
+    host = WindowsSetupHost(win32security=security, win32api=SimpleNamespace(GetComputerName=lambda: "PC"))
+    assert host.account_sid("student") == "S-1-5-21-1-2-3-1001"
