@@ -207,3 +207,14 @@ def test_t116_pairing_code_is_forgotten_when_the_choice_changes() -> None:
     assert "SelectedChild + '|' + BundleFolder" in forget
     changed = code[code.index("procedure CurPageChanged(") :]
     assert changed.index("ForgetOldCode;") < changed.index("wpFinished")
+
+
+# --- high-DPI screens --------------------------------------------------------------------------------------------
+
+
+def test_t116_radio_buttons_get_room_that_grows_with_the_screen_scale() -> None:
+    """Seen on the Windows PC: the left edge of every radio button was cut off."""
+    assert "List.Offset := ScaleX(8)" in _body("MakeRoomForRadioButtons")
+    init = _body("InitializeWizard")
+    for page in ("ModePage", "ChildPage"):
+        assert f"MakeRoomForRadioButtons({page}.CheckListBox)" in init

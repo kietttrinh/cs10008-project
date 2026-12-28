@@ -892,6 +892,13 @@ begin
   FolderStatus.Anchors := [akLeft, akTop, akRight, akBottom];
 end;
 
+// Inno keeps room for a radio button of the old fixed size, but Windows draws a larger one on a high-DPI screen
+// and its left edge is cut off.  Offset is the space around the button, in pixels that Inno does not scale.
+procedure MakeRoomForRadioButtons(List: TNewCheckListBox);
+begin
+  List.Offset := ScaleX(8);
+end;
+
 // Build our wizard pages.  Nothing is changed on the PC here.
 procedure InitializeWizard;
 begin
@@ -907,12 +914,14 @@ begin
   ModePage.Add(CustomMessage('UiPairAgain'));
   ModePage.Add(CustomMessage('UiAddChild'));
   ModePage.SelectedValueIndex := 0;
+  MakeRoomForRadioButtons(ModePage.CheckListBox);
 
   // Page 1: the child's Windows account (required).  A scrolling list of radio buttons; FillAccountList adds the
   // rows when the page is shown.
   ChildPage := CreateInputOptionPage(ModePage.ID, CustomMessage('UiChildTitle'), CustomMessage('UiChildDescription'),
     CustomMessage('UiChildLabel'), True, True);
   BuildAccountPage;
+  MakeRoomForRadioButtons(ChildPage.CheckListBox);
 
   // Page 2: an optional connection folder (config.toml without keys.json) or developer bundle (config.toml +
   // keys.json).  It is a plain text page, not Inno's folder-picker page: that one rejects an empty value before
