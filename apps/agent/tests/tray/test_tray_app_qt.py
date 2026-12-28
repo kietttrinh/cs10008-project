@@ -1048,3 +1048,111 @@ def test_nt5_rules_view_plain_text_escapes_html(qapp, tmp_path):
     for lbl in rv.findChildren(QLabel):
         assert lbl.textFormat() == Qt.TextFormat.PlainText
     assert "<b>Mom</b>" in rv.meta_label.text()
+
+
+class _SilentBridge:
+    """A bridge whose service never answers; it only records what the adapter asks for."""
+
+    def __init__(self) -> None:
+        self.sent: list[ipc.TrayToService] = []
+        self.disconnects = 0
+
+    def send(self, msg: ipc.TrayToService) -> None:
+        self.sent.append(msg)
+
+    def stop(self) -> None:
+        pass
+
+    def request_disconnect(self) -> None:
+        self.disconnects += 1
+
+
+def _quota_lock(generation: int = 1) -> ipc.ShowLockScreen:
+    decision = ipc.DecisionView(kind="quota", subject="", category="", reason_code="quota_exhausted", set_by="Mom")
+    return ipc.ShowLockScreen(generation=generation, decision=decision)
+
+
+def _locked_adapter(qapp, tmp_path, on_lock=None):
+    from tray.__main__ import LivePipeAdapter
+    from tray.desktop import FakeDesktopMonitor
+
+    tr = Translator(locale="en")
+    app = TrayApp(tr, TrayPresenter(tr), PrefsStore(tmp_path / "prefs.json"), on_lock=on_lock)
+    bridge = _SilentBridge()
+    desktop = FakeDesktopMonitor(idle_sec=4, fg_exe="notepad.exe")
+    adapter = LivePipeAdapter(app, bridge, desktop)  # type: ignore[arg-type]
+    adapter.connected.emit()
+    adapter.message_received.emit(_quota_lock())
+    qapp.processEvents()
+    assert app.lock_active and app.lock_window.isVisible()
+    return app, bridge, adapter
+
+
+def test_nt1_watchdog_releases_lock_when_service_is_silent(qapp, tmp_path):
+    app, bridge, adapter = _locked_adapter(qapp, tmp_path)
+    for _ in range(14):
+        adapter._on_tick()
+    assert app.lock_active and bridge.disconnects == 0
+    bridge.sent.clear()
+
+    adapter._on_tick()
+    assert not app.lock_active and not app.lock_window.isVisible()
+    assert bridge.disconnects == 1
+    assert bridge.sent == []
+    assert not adapter.report_timer.isActive()
+    adapter.stop()
+
+
+def test_nt1_queued_lock_is_ignored_after_release(qapp, tmp_path):
+    from tray.desktop import FakeDesktopMonitor
+
+    desktop = FakeDesktopMonitor()
+    app, _bridge, adapter = _locked_adapter(qapp, tmp_path, on_lock=desktop.lock)
+    for _ in range(14):
+        adapter._on_tick()
+    # Both frames wait in the Qt queue when the 15th tick releases the lock.
+    adapter.message_received.emit(_quota_lock(2))
+    adapter.message_received.emit(ipc.LockNow(decision=_quota_lock().decision))
+    adapter._on_tick()
+    qapp.processEvents()
+    assert not app.lock_active and not app.lock_window.isVisible()
+    assert desktop.lock_calls == 0
+
+    adapter.connected.emit()
+    adapter.message_received.emit(_quota_lock(1))
+    qapp.processEvents()
+    assert app.lock_active and app.lock_window.isVisible()
+    assert adapter.report_timer.isActive()
+    for _ in range(14):
+        adapter._on_tick()
+    assert app.lock_active  # the new connection starts with a fresh count
+    adapter.stop()
+    app.on_disconnected()
+
+
+def test_nt1_regular_status_frames_keep_the_lock(qapp, tmp_path):
+    app, bridge, adapter = _locked_adapter(qapp, tmp_path)
+    for tick in range(1, 61):
+        adapter._on_tick()
+        if tick % 6 == 0:
+            adapter.message_received.emit(ipc.StatusUpdate(phase="LOCKED", remaining_sec=0, quota_sec=3600))
+            qapp.processEvents()
+    assert app.lock_active and bridge.disconnects == 0
+    adapter.stop()
+    app.on_disconnected()
+
+
+def test_nt1_disconnect_is_requested_even_when_the_dismissal_raises(qapp, tmp_path, monkeypatch):
+    app, bridge, adapter = _locked_adapter(qapp, tmp_path)
+
+    def broken() -> None:
+        raise RuntimeError("window already gone")
+
+    monkeypatch.setattr(app, "on_disconnected", broken)
+    for _ in range(14):
+        adapter._on_tick()
+    with pytest.raises(RuntimeError):
+        adapter._on_tick()
+    assert bridge.disconnects == 1
+    adapter.stop()
+    app.lock_window.on_disconnected()

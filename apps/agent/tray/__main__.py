@@ -23,7 +23,7 @@ from tray.app import TrayApp, load_tray_icon
 from tray.bridge import NamedPipeBridge
 from tray.desktop import DesktopMonitor, FakeDesktopMonitor, WindowsDesktopMonitor
 from tray.fake_bridge import demo_script
-from tray.live import LiveTrayController
+from tray.live import LiveTrayController, ServiceWatchdog
 from tray.prefs import PrefsStore, default_prefs_path, initial_locale
 from tray.presenter import TrayPresenter
 
@@ -51,12 +51,14 @@ class LivePipeAdapter(QObject):
         self._tray = tray
         self.bridge = bridge
         self.controller = LiveTrayController(bridge, desktop)
+        self.watchdog = ServiceWatchdog()
+        self._abandoned = False  # True from a watchdog release until the next connection
         self._thread: threading.Thread | None = None
         self.report_timer = QTimer(self)
         self.report_timer.setInterval(REPORT_INTERVAL_MS)
-        self.report_timer.timeout.connect(self.controller.report_once)
+        self.report_timer.timeout.connect(self._on_tick)
 
-        self.message_received.connect(tray.handle, Qt.ConnectionType.QueuedConnection)
+        self.message_received.connect(self._on_message, Qt.ConnectionType.QueuedConnection)
         self.connected.connect(self._on_connected, Qt.ConnectionType.QueuedConnection)
         self.disconnected.connect(self.report_timer.stop, Qt.ConnectionType.QueuedConnection)
         self.disconnected.connect(tray.on_disconnected, Qt.ConnectionType.QueuedConnection)
@@ -69,8 +71,32 @@ class LivePipeAdapter(QObject):
             self._tray.on_request_send_failed(req.kind)
 
     def _on_connected(self) -> None:
+        self._abandoned = False
+        self.watchdog.reset()
         self.controller.report_once()
         self.report_timer.start()
+
+    def _on_message(self, msg: object) -> None:
+        # Frames of an abandoned connection may still be queued; they must not lock again.
+        if self._abandoned:
+            return
+        self.watchdog.frame_received()
+        self._tray.handle(msg)
+
+    def _on_tick(self) -> None:
+        if self.watchdog.tick(self._tray.lock_active):
+            self._release_silent_lock()
+            return
+        self.controller.report_once()
+
+    def _release_silent_lock(self) -> None:
+        """NT1: a service that stopped talking must not leave the child behind a lock."""
+        self.report_timer.stop()
+        self._abandoned = True
+        # Disconnect first: if closing the window raises, the request is already made.
+        self.bridge.request_disconnect()
+        log.warning("tray.service_silent")
+        self._tray.on_disconnected()
 
     def start(self) -> None:
         self._thread = threading.Thread(
