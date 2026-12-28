@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 from dnslib import QTYPE, RCODE, DNSRecord
+from ogk_agent.modules.base import HealthReport
 from ogk_agent.modules.dns_config import DnsConfigModule
 from ogk_agent.modules.dns_guard.module import DnsGuard
 from ogk_agent.modules.dns_guard.pipeline import UdpUpstream
@@ -24,6 +25,10 @@ def configure_builder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(agent_module, "service_data_dir", lambda **_: tmp_path)
     monkeypatch.setattr(agent_module, "_production_session_info", lambda _platform: FakeSessionInfo(active=1))
     monkeypatch.setattr(agent_module, "configure_logging", lambda _path: None)
+
+
+async def guard_is_healthy() -> HealthReport:
+    return HealthReport(True)
 
 
 def guard_of(agent: agent_module.Agent) -> DnsGuard:
@@ -95,6 +100,8 @@ async def test_production_dns_uses_dhcp_and_updates_upstream(configure_builder: 
     module = next(module for module in agent.modules if isinstance(module, DnsConfigModule))
     upstream = guard._pipeline.terminal
     assert isinstance(upstream, UdpUpstream)
+    assert upstream.servers == []  # Windows has not been asked yet (T-116).
+    module.upstream_setter(module.read_upstreams())
     assert upstream.servers == [("192.0.2.53", 53)]
     fake.upstreams = []
     await module.reconcile_once()
@@ -119,6 +126,9 @@ async def test_f2_3_first_upstream_after_a_restart_is_the_hand_set_dns_from_the_
     on_loopback = AdapterDns(2, "Wi-Fi", "ipv4", True, False, ("127.0.0.1",))
     fake = FakeDnsConfigurator([on_loopback], upstreams=["192.0.2.53"], gateways=["192.0.2.1"])
     agent = agent_module.build_production_agent(platform="win32", dns_configurator=fake)
+    module = next(module for module in agent.modules if isinstance(module, DnsConfigModule))
+    module.guard_health = guard_is_healthy
+    await module.reconcile_once()  # the first background pass
     upstream = guard_of(agent)._pipeline.terminal
     assert isinstance(upstream, UdpUpstream)
     assert upstream.servers == [("198.51.100.53", 53)]
@@ -139,3 +149,10 @@ async def test_f2_6_production_guard_blocks_the_provisioned_doh_hosts(
     assert await pipeline_answer(guard, "resolver.test") == BLOCK[0]
     assert await pipeline_answer(guard, "www.resolver.test") == BLOCK[0]
     assert await pipeline_answer(guard, "other.test") == ALLOW[0]
+
+
+async def test_f2_3_building_the_agent_never_asks_windows_for_dns_settings(configure_builder: None) -> None:
+    """T-116: on a slow PC those PowerShell calls took 38 s, longer than the service may take to start."""
+    fake = FakeDnsConfigurator(upstreams=["192.0.2.53"])
+    agent_module.build_production_agent(platform="win32", dns_configurator=fake)
+    assert fake.calls == []

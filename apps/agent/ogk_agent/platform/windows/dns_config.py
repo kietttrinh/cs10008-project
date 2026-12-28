@@ -6,6 +6,7 @@ Owner: SV-Client · Tasks: T-031, T-060
 from __future__ import annotations
 
 import re
+import threading
 from collections.abc import Callable
 from ipaddress import IPv4Address, IPv6Address
 from typing import Any, Literal
@@ -74,8 +75,9 @@ class WindowsDnsConfigurator(SystemDnsConfigurator):
     ) -> None:
         self._shell = PowerShell(runner)
         self._read_registry = read_registry
-        # Interface index to GUID from the latest adapters() call; replaced as a whole, never edited in place.
-        self._guids: dict[int, str] = {}
+        # Interface index to GUID from this thread's latest adapters() call. Per thread, because a restore and
+        # the background read may run at once, and each must match the GUIDs of its own adapter list (T-116).
+        self._latest = threading.local()
 
     def _all_adapters(self) -> list[dict[str, Any]]:
         """Every adapter row, connected, disconnected, or hidden (T-060)."""
@@ -92,12 +94,12 @@ class WindowsDnsConfigurator(SystemDnsConfigurator):
         return [row for row in self._all_adapters() if row["Status"] == "Up"]
 
     def adapter_guids(self) -> dict[int, str]:
-        """Interface index to adapter GUID (lower case, no braces) as of the latest `adapters()` call.
+        """Interface index to adapter GUID (lower case, no braces) as of this thread's latest `adapters()` call.
 
         The GUID is what survives a rename or a new interface index, so the DNS backup stores it. It is read
         from the same PowerShell answer as the adapter list: no extra command runs.
         """
-        return dict(self._guids)
+        return dict(getattr(self._latest, "guids", {}))
 
     def _family_settings(self, name: str) -> tuple[dict[int, tuple[str, ...]], dict[int, bool]]:
         """Index both lists by interface for a join that does not depend on their order."""
@@ -131,7 +133,7 @@ class WindowsDnsConfigurator(SystemDnsConfigurator):
         """Every adapter and family; `up` tells the connected ones apart, so callers change only those."""
         rows = self._all_adapters()
         if not rows:
-            self._guids = {}
+            self._latest.guids = {}
             return []
         settings = [(family, *self._family_settings(name)) for family, name in _FAMILIES]
         result: list[AdapterDns] = []
@@ -151,7 +153,7 @@ class WindowsDnsConfigurator(SystemDnsConfigurator):
                 # Keep DNS rows even when Get-NetIPInterface has no row (e.g. hidden/not-present adapters).
                 is_dhcp = dhcp.get(index, not servers[index]) and not static
                 result.append(AdapterDns(index, row["Name"], family, up, is_dhcp, servers[index]))
-        self._guids = guids
+        self._latest.guids = guids
         return result
 
     def set_servers(self, index: int, family: Family, servers: tuple[str, ...]) -> None:

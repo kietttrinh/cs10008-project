@@ -18,7 +18,6 @@ import asyncio
 import codecs
 import contextlib
 import os
-import subprocess
 import sys
 import threading
 import time
@@ -42,9 +41,6 @@ from ogk_agent.modules.dns_config import (
     BACKUP_FILENAME,
     DnsBackup,
     DnsConfigModule,
-    adapter_guids_of,
-    select_upstreams,
-    static_upstreams,
 )
 from ogk_agent.modules.dns_guard.dot_policy import DotPolicyUpstream, FailClosedUpstream, canonical_addresses
 from ogk_agent.modules.dns_guard.dot_upstream import DotUpstream
@@ -590,16 +586,10 @@ def _build_dns_modules(
 
         configurator = WindowsDnsConfigurator()
     backup = DnsBackup(ctx.data_dir / BACKUP_FILENAME)
-    try:
-        # Same order as the adapter pass: hand-set DNS first, so a restart never falls back to DHCP.
-        adapters = configurator.adapters()
-        static = static_upstreams(backup.load() or [], adapters, adapter_guids_of(configurator))
-        servers = select_upstreams(configurator, static=static)
-    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-        # The first adapter pass can retry discovery. Until then, forwarding returns SERVFAIL.
-        log.warning("dns_upstream_discovery_failed")
-        servers = []
-    upstream = _dns_upstream(ctx, (startup.dot_config, startup.dot_error), servers)
+    # Do not ask Windows for its resolvers here. That is six or seven PowerShell calls, about 38 s on a slow
+    # PC, and the service must report RUNNING within START_DEADLINE_S (T-116). The first adapter pass finds
+    # them in the background, before it points any adapter at the guard; until then the guard answers SERVFAIL.
+    upstream = _dns_upstream(ctx, (startup.dot_config, startup.dot_error), [])
 
     doh_hosts = [endpoint.host for endpoint in find_doh_endpoints(ctx.data_dir)]
     exact_hosts = [startup.server_host] if startup.server_host else []  # the OGK server: this exact name only
@@ -614,7 +604,7 @@ def _build_dns_modules(
         flush_resolver=configurator.flush,
     )
     _bind_dns_gate(bus, gate, guard)
-    set_upstreams = _upstream_setter(upstream, guard.flush_cache, servers)
+    set_upstreams = _upstream_setter(upstream, guard.flush_cache)
     dns_config = DnsConfigModule(
         bus,
         ctx,

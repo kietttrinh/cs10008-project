@@ -1,5 +1,7 @@
 """T-060: the Windows DNS reader reports disconnected adapters and their GUIDs, without extra PowerShell calls."""
 
+from concurrent.futures import ThreadPoolExecutor
+
 from ogk_agent.platform.ports import AdapterDns
 from ogk_agent.platform.windows.dns_config import WindowsDnsConfigurator
 
@@ -78,3 +80,15 @@ def test_t060_windows_adapters_include_hidden_and_keep_dns_without_ip_interface(
     assert 12 in by_idx and by_idx[12].servers == ("127.0.0.1",)
     assert by_idx[12].up is False
     assert by_idx[12].dhcp is False
+
+
+def test_t116_a_read_in_another_thread_does_not_replace_the_guids_of_this_one() -> None:
+    """A restore must match adapters with the GUIDs of its own list while the background pass also reads."""
+    runner = FakeRunner(TWO_ADAPTERS, IPV4, IPV4_DHCP, "[]", "[]", "[]")
+    config = WindowsDnsConfigurator(runner, read_registry=lambda _path, _name: None)
+    config.adapters()
+    mine = config.adapter_guids()
+    with ThreadPoolExecutor(1) as pool:
+        assert pool.submit(config.adapters).result() == []
+    assert mine
+    assert config.adapter_guids() == mine

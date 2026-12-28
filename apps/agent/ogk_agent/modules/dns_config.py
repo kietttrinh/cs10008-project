@@ -475,6 +475,7 @@ class DnsConfigModule(Module):
         # is a PowerShell call of several seconds, far more than the Supervisor's health timeout.
         self._drift = False
         self._first_pass = asyncio.Event()
+        self._upstreams_known = False  # the guard starts with no resolver to forward to (T-116)
 
     async def start(self) -> None:
         """Start the loop and return at once; the first pass runs in the background.
@@ -524,6 +525,13 @@ class DnsConfigModule(Module):
 
     async def reconcile_once(self) -> None:
         """Back up settings before any write and check the guard again after reading them."""
+        if not self._upstreams_known and self._nobody_bound is not None and self._nobody_bound():
+            # An adapter can still point at the guard until the last removal has been undone, so it
+            # must be able to forward. Read outside the lock: `release` must not wait for this.
+            try:
+                self._use_upstreams(await asyncio.to_thread(self.read_upstreams))
+            except Exception:  # nothing is written here, so a failed read only means: ask again next pass
+                log.warning("dns_upstream_discovery_failed")
         async with self._changing:
             if self._nobody_bound is not None and self._nobody_bound():
                 self._drift = False
@@ -548,6 +556,8 @@ class DnsConfigModule(Module):
         except DnsBackupError as exc:
             log.error("dns_backup_failed", code=str(exc))
             raise
+        # Before any write: once an adapter points at the guard, the guard must know where to forward (T-116).
+        self._use_upstreams(servers)
         if not (await self.guard_health()).ok:
             return
         if changes:
@@ -555,8 +565,20 @@ class DnsConfigModule(Module):
             self._write_task = asyncio.create_task(asyncio.to_thread(self._apply, changes))
             await self._wait_for_write()
         self._drift = False
+
+    def _use_upstreams(self, servers: list[str]) -> None:
         self.upstream_setter(servers)
+        self._upstreams_known = bool(servers)  # none found (no network yet): ask again next pass
         log.info("dns_upstreams", count=len(servers))
+
+    def read_upstreams(self) -> list[str]:
+        """Find the resolvers to forward to without changing anything. Slow on Windows: call it in a thread.
+
+        Owner: SV-Client · Task: T-116
+        """
+        adapters = self.configurator.adapters()
+        static = static_upstreams(self.backup.load() or [], adapters, adapter_guids_of(self.configurator))
+        return select_upstreams(self.configurator, static=static)
 
     async def _wait_for_write(self) -> None:
         """Let an in-flight write finish before another pass changes the same adapters."""

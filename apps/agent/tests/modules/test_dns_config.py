@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from threading import Barrier
+from typing import Any
 
 import pytest
 from ogk_agent.modules import dns_config
@@ -33,6 +34,7 @@ def module_for(
     health: HealthReport = HEALTHY,
     set_upstream: Callable[[list[str]], None] = lambda _servers: None,
     wait_interval: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    nobody_bound: Callable[[], bool] | None = None,
 ) -> DnsConfigModule:
     async def guard_health() -> HealthReport:
         return health
@@ -45,6 +47,7 @@ def module_for(
         guard_health=guard_health,
         upstream_setter=set_upstream,
         wait_interval=wait_interval,
+        nobody_bound=nobody_bound,
     )
 
 
@@ -513,3 +516,43 @@ async def test_f2_3_scoped_link_local_and_ipv4_with_a_zone(tmp_path: Path) -> No
     module = module_for(tmp_path, fake, set_upstream=upstream.append)
     await module.reconcile_once()
     assert upstream[-1] == ["fe80::53%12"]  # a scoped IPv6 literal is fine; an IPv4 literal has no zone
+
+
+async def test_f2_3_upstreams_are_known_before_any_adapter_points_at_the_guard(tmp_path: Path) -> None:
+    """T-116: the guard starts without upstreams, so pointing the PC at it first would cut every lookup."""
+    seen: list[str] = []
+
+    class Recording(FakeDnsConfigurator):
+        def set_servers(self, index: int, family: Any, servers: tuple[str, ...]) -> None:
+            seen.append("write")
+            super().set_servers(index, family, servers)
+
+    fake = Recording([AdapterDns(1, "Ethernet", "ipv4", True, True, ("192.0.2.53",))], upstreams=["192.0.2.53"])
+    module = module_for(tmp_path, fake, set_upstream=lambda servers: seen.append(",".join(servers)))
+    await module.reconcile_once()
+    assert seen == ["192.0.2.53", "write"]
+
+
+async def test_f4_5_upstreams_are_read_once_even_when_no_child_is_bound(tmp_path: Path) -> None:
+    """T-116: adapters may still point here while the last removal is being undone; keep forwarding, write nothing."""
+    fake = FakeDnsConfigurator(
+        [AdapterDns(1, "Ethernet", "ipv4", True, False, ("127.0.0.1",))], upstreams=["192.0.2.53"]
+    )
+    seen: list[list[str]] = []
+    module = module_for(tmp_path, fake, set_upstream=seen.append, nobody_bound=lambda: True)
+    await module.reconcile_once()
+    await module.reconcile_once()
+    assert seen == [["192.0.2.53"]]
+    assert fake.calls.count(("adapters",)) == 1
+    assert not any(call[0] == "set_servers" for call in fake.calls)
+
+
+async def test_f4_5_no_child_and_no_network_yet_asks_again_next_pass(tmp_path: Path) -> None:
+    """T-116: an empty answer at boot must not count as known, or the guard would never forward."""
+    fake = FakeDnsConfigurator()
+    seen: list[list[str]] = []
+    module = module_for(tmp_path, fake, set_upstream=seen.append, nobody_bound=lambda: True)
+    await module.reconcile_once()
+    fake.upstreams = ["192.0.2.53"]
+    await module.reconcile_once()
+    assert seen == [[], ["192.0.2.53"]]

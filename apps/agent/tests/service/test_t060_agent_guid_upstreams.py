@@ -30,7 +30,7 @@ def test_t060_agent_passes_adapter_guids_to_static_upstreams(tmp_path: Path) -> 
     renamed = AdapterDns(index=7, alias="Ethernet 2", family="ipv4", up=True, dhcp=False, servers=("127.0.0.1",))
     configurator = FakeDnsConfigurator([renamed], guids={7: guid})
 
-    guard, _dns_config = _build_dns_modules(
+    guard, dns_config = _build_dns_modules(
         EventBus(),
         make_ctx(tmp_path),
         EnforcementGate(),
@@ -44,4 +44,5 @@ def test_t060_agent_passes_adapter_guids_to_static_upstreams(tmp_path: Path) -> 
             server_host=None,
         ),
     )
+    dns_config.upstream_setter(dns_config.read_upstreams())  # what the first adapter pass does
     assert ("9.9.9.9", 53) in guard._upstream.servers

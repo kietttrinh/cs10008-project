@@ -118,6 +118,8 @@ def build(tmp_path: Path, config_text: str | None, *, upstreams: list[str] | Non
     configs = [m for m in agent.modules if isinstance(m, DnsConfigModule)]
     assert len(guards) == 1
     assert len(configs) == 1
+    # The first adapter pass does this in the background (T-116); no listener runs here, so do it by hand.
+    configs[0].upstream_setter(configs[0].read_upstreams())
     return guards[0], configs[0]
 
 
