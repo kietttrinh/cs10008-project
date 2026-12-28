@@ -376,7 +376,10 @@ async def ask_production_agent(
     try:
         client = server.connect(CHILD)
         client.client_send_message(ipc.Hello(session_id=CHILD, tray_version="1"))
-        assert isinstance(await client.next_message(), ipc.StatusUpdate)
+        first_frame = await client.next_message()
+        if first_frame == ipc.ClearLockScreen(generation=0):
+            first_frame = await client.next_message()
+        assert isinstance(first_frame, ipc.StatusUpdate)
         assert isinstance(await client.next_message(), ipc.TodayReport)
         client.client_send_message(ipc.QueryView(view="changes"))
         await asyncio.wait_for(finished.get(), _WAIT_SEC)

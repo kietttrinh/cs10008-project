@@ -168,8 +168,8 @@ def build_parser() -> argparse.ArgumentParser:
         choices=get_args(LockMode),
         default=None,
         help=(
-            "How this PC locks: `windows` (the default when omitted) locks the Windows session; `overlay` shows the "
-            "OGK lock screen and needs a tray that has it, otherwise the PC would not lock at all."
+            "How this PC locks: `overlay` shows the OGK lock screen and is used when this option is omitted. "
+            "Choose `windows` to use the Windows lock screen as a manual backup."
         ),
     )
     parser.add_argument(

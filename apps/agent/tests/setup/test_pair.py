@@ -252,7 +252,9 @@ def _assert_running_installation(pc: _Pairing, original_config: bytes) -> None:
 def test_f4_5_pairing_writes_a_complete_enrollment(tmp_path: Path, connection_dir: Path) -> None:
     pc, reply = _Pairing(tmp_path, connection_dir), _response()
     assert pc.run(reply).result_code == "ok"
-    config = load_config(pc.data / "config.toml")
+    config_path = pc.data / "config.toml"
+    assert 'lock_mode = "overlay"' in config_path.read_text(encoding="utf-8").splitlines()
+    config = load_config(config_path)
     assert (config.device_id, config.child_id) == (str(reply.device_id), str(reply.child_id))
     assert Path(str(config.ca_file)).read_bytes() == (connection_dir / "ca.pem").read_bytes()
     assert list(load_pinned_keys(pc.data / "keys.json")) == [reply.kid]
@@ -732,17 +734,20 @@ def test_pair_again_keeps_existing_service_settings(tmp_path: Path, connection_d
     pc, reply = _Pairing(tmp_path, connection_dir), _response()
     assert pc.run(reply).result_code == "ok"
     config_path = pc.data / "config.toml"
-    text = config_path.read_text(encoding="utf-8")
+    original = config_path.read_text(encoding="utf-8")
+    text = original.replace('lock_mode = "overlay"', 'lock_mode = "windows"')
+    assert text != original
+    assert 'lock_mode = "windows"' in text.splitlines()
     for key, old, new in (
         ("language", "vi", "en"),
-        ("lock_mode", "windows", "overlay"),
         ("dot_mode", "off", "opportunistic"),
     ):
         text = text.replace(f'{key} = "{old}"', f'{key} = "{new}"')
     config_path.write_text(text, encoding="utf-8")
     assert pc.run(reply.model_copy(update={"device_id": uuid4()})).result_code == "ok"
     config = load_config(config_path)
-    assert (config.language, config.lock_mode, config.dot_mode) == ("en", "overlay", "opportunistic")
+    assert (config.language, config.lock_mode, config.dot_mode) == ("en", "windows", "opportunistic")
+    assert 'lock_mode = "windows"' in config_path.read_text(encoding="utf-8").splitlines()
 
 
 async def test_enrollment_rejects_a_manually_constructed_plain_http_connection(
