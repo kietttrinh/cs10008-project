@@ -1,8 +1,18 @@
-{# error.html — Owner: SV-UI · Task: T-104. A dashboard error (404, 429) a person can read. #}
+{# error.html — Owner: SV-UI · Task: T-104, T-073 (design), T-118. An error a person can read. #}
 {% extends 'base.html' %}
+{% block title %}{{ status }} · {{ t('app.name') }}{% endblock %}
 {% block content %}
-<section class="card auth-wrap">
-  <p role="alert">{{ message }}</p>
-  <a class="btn btn-primary" href="/">{{ t('dash.err.back_home') }}</a>
+<section class="card error-card" role="alert">
+  <div class="error-code-row">
+    <span class="error-code" data-tone="{{ tone }}">{{ status }}</span>
+    <span class="error-tag" lang="en">{{ reason }}</span>
+  </div>
+  <h1>{{ title }}</h1>
+  <p class="error-desc">{{ message }}</p>
+  <div class="error-actions">
+    <a class="btn btn-primary" href="/">{{ t('dash.err.back_home') }}</a>
+    <button class="btn btn-secondary" type="button" data-go-back hidden>{{ t('dash.err.go_back') }}</button>
+  </div>
 </section>
 {% endblock %}
+{% block scripts %}<script src="/web/static/error_page.js" defer></script>{% endblock %}

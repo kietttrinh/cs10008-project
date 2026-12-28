@@ -6,7 +6,7 @@ page language and the CSRF token of ``<meta name="csrf-token">``. A child that i
 is the same 404 page as an unknown or malformed id (04 §5.5). Nothing is cacheable: a page holds a
 child's activity and the session's CSRF token.
 
-Owner: SV-Server · Task: T-095, T-104 · Templates: SV-UI
+Owner: SV-Server · Task: T-095, T-104, T-118 · Templates: SV-UI
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ from ogk_server.application.reports import zone_of
 from ogk_server.auth.deps import current_parent, current_session
 from ogk_server.infra.uow import get_read_uow
 from ogk_server.web.children import ListChildren
+from ogk_server.web.error_pages import error_page
 from ogk_server.web.i18n import apply_i18n_headers, current_next_url, request_locale, tr_for
 from ogk_server.web.nav import HOME, PROFILES, NavUrls, Section, page_url, safe_page_after_login, urls_for
 from ogk_server.web.profiles_page import GetChildProfiles
@@ -47,19 +48,6 @@ from ogk_server.web.schedule_settings import GetScheduleSettings
 from ogk_server.web.viewmodels import ChildSummaryVM, LayoutVM, ProfilesPageVM
 
 NO_STORE = {"Cache-Control": "no-store"}
-
-
-def _error_page(request: Request, status: int, key: str, retry_after: int | None = None) -> HTMLResponse:
-    """An error a person can read. It names nothing: no id, no child, no reason."""
-    loc = request_locale(request)
-    tr = tr_for(loc)
-    message = tr.t(key) if retry_after is None else tr.t(key, seconds=retry_after)
-    headers = NO_STORE if retry_after is None else {**NO_STORE, "Retry-After": str(retry_after)}
-    context = {"message": message, "t": tr.t, "fmt": tr, "lang": loc, "csrf_token": "", "hide_nav": True}
-    page = templates.TemplateResponse(
-        request=request, name="error.html", status_code=status, context=context, headers=headers
-    )
-    return apply_i18n_headers(page, loc)
 
 
 def _to_login(request: Request) -> RedirectResponse:
@@ -80,9 +68,9 @@ class DashboardPageRoute(limited_before_the_body(parent_ip_rate_limit)):  # type
             except NotAuthenticated:
                 return _to_login(request)
             except (NotFound, RequestValidationError):  # a malformed id looks like an unknown one
-                return _error_page(request, 404, "dash.err.not_found")
+                return error_page(request, 404)
             except RateLimited as exc:
-                return _error_page(request, 429, "dash.err.too_many", exc.retry_after)
+                return error_page(request, 429, exc.retry_after)
 
         return page_handler
 
