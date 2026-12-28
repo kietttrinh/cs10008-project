@@ -422,6 +422,8 @@ Ngồi ở `kid` mà bấm **Khóa ngay** cho Minh thì máy của An **không**
 
 **Phải thấy:** lịch sử cũ trong báo cáo của An biến mất (hoạt động mới vẫn được ghi tiếp). `used_sec` trong ngày trên máy không quay về 0; nếu không, xóa dữ liệu sẽ thành cách xin lại hạn mức mới.
 
+**Vẫn còn, đúng thiết kế:** hồ sơ, luật, máy đã ghép và mục **Bố mẹ đã thay đổi gì** trên khay. Mục đó ghi việc bố mẹ đổi luật (NT5), không phải hoạt động của trẻ. Nó chỉ bị xóa khi gỡ trẻ khỏi máy, xóa hồ sơ trẻ hoặc gỡ OGK.
+
 ## 5. Thứ tự demo gợi ý
 
 | Phần | Bài | Điểm cần nói |
