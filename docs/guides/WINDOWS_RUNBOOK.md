@@ -374,16 +374,24 @@ Phải in ra `restored=` kèm số luật đã xóa. Sau đó đóng hẳn rồi
 
 ### T12. Chỉnh lùi đồng hồ (F1.5)
 
-**Điều kiện:** chứng chỉ của máy chủ đã được cấp hơn 4 giờ. Nếu mới hơn, lùi đồng hồ sẽ làm chứng chỉ "chưa có hiệu lực". Trên máy ảo, tắt đồng bộ giờ của VMware Tools trong lúc thử.
+**Điều kiện:** chứng chỉ của máy chủ đã được cấp hơn 4 giờ. Nếu mới hơn, lùi đồng hồ sẽ làm chứng chỉ "chưa có hiệu lực". Trên máy ảo VMware, máy thật có thể tự sửa lại giờ sau chưa đầy một phút; tắt việc đó trong lúc thử (dòng đầu).
 
 **Làm:** [QT] chạy từng dòng:
 
 ```powershell
+& "C:\Program Files\VMware\VMware Tools\VMwareToolboxCmd.exe" timesync disable
 C:\ogk-test\o s
 Set-Date (Get-Date).AddHours(-3)
 Start-Sleep 15
 C:\ogk-test\o s
+Get-Date
+```
+
+**Trả giờ lại:** nhìn kết quả `Get-Date` trước. Nếu giờ vẫn chậm 3 tiếng thì chạy hai dòng dưới; nếu giờ đã tự đúng thì bỏ dòng đầu, vì cộng thêm sẽ làm đồng hồ nhanh 3 tiếng.
+
+```powershell
 Set-Date (Get-Date).AddHours(3)
+& "C:\Program Files\VMware\VMware Tools\VMwareToolboxCmd.exe" timesync enable
 ```
 
 **Phải thấy:** `remaining_sec` không tăng; `flags` có `clock_tamper` ở lần xem thứ hai. Chỉnh giờ đúng lại thì cờ tự hết sau lần đồng bộ thành công.
