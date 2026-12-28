@@ -796,9 +796,9 @@ Run these steps at the VM's local console from the repository root. The service 
 
 Paste back the test results, the number of rows shown, and whether steps 4 to 6 behaved as described. Omit account names, session numbers and program names.
 
-### T-103 `app_stop` events (hourly usage rows)
+### T-103 `app_stop` events (usage rows)
 
-The agent writes one `app_stop` row per program per hour (see 03 §5.9). The production bucket is 3 600 s and cannot be changed, so these steps check the unit and wiring tests and then look at the rows after a graceful stop. Use a fresh test data folder.
+The agent writes one `app_stop` row per program every 5 minutes of use; `ts` is the start of the hour (see 03 §5.9). The interval cannot be changed, so these steps check the unit and wiring tests and then look at the rows after a graceful stop. Use a fresh test data folder.
 
 1. Run the unit, agent and wiring tests.
 
@@ -815,7 +815,7 @@ The agent writes one `app_stop` row per program per hour (see 03 §5.9). The pro
    & .\.venv\Scripts\python.exe -c "import sqlite3,json,sys; rows=[json.loads(b) for (b,) in sqlite3.connect(sys.argv[1]).execute('select body from outbox')]; mine=[r['duration_sec'] for r in rows if r['type']=='app_stop' and r['subject']=='notepad.exe']; print(len(mine), sum(mine))" $db
    ```
 
-   The command prints two numbers: how many `notepad.exe` rows there are and their total seconds (it never prints another program name). Expect one row whose seconds are about the time you used the program (the row's `ts` is the start of the hour, in UTC).
+   The command prints two numbers: how many `notepad.exe` rows there are and their total seconds (it never prints another program name). Expect one row whose seconds are about the time you used the program. A 5-minute flush inside those two minutes splits it: then there are two rows, or one shorter row if the first was already uploaded; repeat the step (the row's `ts` is the start of the hour, in UTC).
 
 4. Start the agent again, use the program for a minute, then run the purge command from the dashboard or the dev server. Expect no `app_stop` row for that minute in the outbox afterwards.
 

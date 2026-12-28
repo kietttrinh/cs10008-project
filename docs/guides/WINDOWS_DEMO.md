@@ -259,7 +259,7 @@ Use this only if the uninstaller cannot finish (the files were damaged or quaran
 - An antivirus that quarantines the installed exe has no repair path: use Manual recovery.
 - The DoH lab step is for a disposable lab VM only; its rules outlive the tray and must be undone before the VM is used for anything else.
 - The parent's own Administrator session is enforced if it is the console user (see the isolation note in section 1).
-- Usage rows (`app_stop`, `domain_query`) are estimates written once an hour or at a graceful stop; the lab server only counts them, per event type, and can scope the count by subject suffix (rows A17 and A18). The per-program and per-site totals are checked with the real server and the parent report.
+- Usage rows (`app_stop`, `domain_query`) are estimates written every 5 minutes (`app_stop`), once an hour (`domain_query`), or at a graceful stop; the lab server only counts them, per event type, and can scope the count by subject suffix (rows A17 and A18). The per-program and per-site totals are checked with the real server and the parent report.
 - The lab build is unsigned, so SmartScreen may warn; Windows Home may ignore `HideFastUserSwitching` (record the edition).
 - Unlisted executables and DoT/DoH to unlisted resolvers (T-081/T-082 limits); a local Administrator can remove everything (by design).
 

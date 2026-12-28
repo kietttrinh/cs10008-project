@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -294,6 +295,75 @@ async def test_f3_1_bucket_closes_by_itself_at_the_end_of_the_hour(runtime: Runt
     await runtime.use("a.exe", 60)
     await runtime.tick(3600, idle=301)  # an hour later with nobody at the PC: the closed bucket still goes out
     assert [seconds_by_subject(flush) for flush in runtime.flushes] == [{"a.exe": 60}]
+
+
+async def test_f3_1_open_seconds_leave_every_five_minutes(runtime: Runtime) -> None:
+    """The parent's page must not wait for the end of the hour; `ts` stays the start of the hour."""
+    await runtime.boot()
+    await runtime.activate()
+    await runtime.use("minecraft.exe", 59, 5)
+    assert runtime.rows == []  # 295 s: not due yet
+    await runtime.tick(5)
+    await runtime.use("minecraft.exe", 60, 5)
+    row = ClosedBucket(BucketContext("child", "policy", HCM), "minecraft.exe", START, 300)
+    assert runtime.flushes == [[row], [row]]
+
+
+async def test_f3_1_early_flush_reports_the_last_use_of_an_idle_child(runtime: Runtime) -> None:
+    await runtime.boot()
+    await runtime.activate()
+    await runtime.use("minecraft.exe", 2, 5)
+    for _ in range(60):
+        await runtime.tick(5, idle=301)
+    assert seconds_by_subject(runtime.rows) == {"minecraft.exe": 10}
+    assert len(runtime.flushes) == 1  # nothing open: no empty flush
+
+
+async def test_f3_1_early_flushes_lose_no_fraction_of_a_second(runtime: Runtime) -> None:
+    module = await runtime.boot()
+    await runtime.activate()
+    await runtime.use("minecraft.exe", 220, 2.75)  # due after 302.5 s, then again after 605 s
+    await module.stop()
+    assert [row.seconds for row in runtime.rows] == [302, 303]  # the half second moved to the second row
+
+
+async def test_f1_3_early_flush_runs_after_the_lock_and_the_state_file(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A slow disk may delay the report, never the lock."""
+    order: list[str] = []
+    module = await runtime.boot()
+    await runtime.activate()
+    publish, write = module._publish_enforcement, module._write_due_files
+
+    async def publishing(*args: Any) -> None:
+        order.append("enforce")
+        await publish(*args)
+
+    def writing(*args: Any) -> None:
+        order.append("state")
+        write(*args)
+
+    await runtime.use("minecraft.exe", 59, 5)
+    monkeypatch.setattr(module, "_publish_enforcement", publishing)
+    monkeypatch.setattr(module, "_write_due_files", writing)
+    module.set_usage_sink(lambda _rows: order.append("report"))
+    await runtime.tick(5)
+    assert order == ["enforce", "state", "report"]
+
+
+async def test_f3_1_early_flush_never_crosses_local_midnight(tmp_path: Path) -> None:
+    midnight = datetime(2026, 12, 19, 18, 15, tzinfo=UTC)  # 00:00 in Kathmandu: not on a UTC hour
+    runtime = Runtime(tmp_path, start=midnight - timedelta(seconds=150))
+    module = await runtime.boot()
+    await runtime.activate(tz="Asia/Kathmandu")
+    await runtime.use("minecraft.exe", 60, 5)
+    assert [(row.start, row.seconds) for row in runtime.rows] == [
+        (midnight - timedelta(minutes=15), 150),
+        (midnight, 150),
+    ]
+    await module.stop()
+    runtime.bus.close()
 
 
 async def test_f3_1_context_frozen_at_charge_time(runtime: Runtime) -> None:

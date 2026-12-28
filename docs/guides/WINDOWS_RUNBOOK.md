@@ -346,15 +346,15 @@ Luật thêm trên web khớp theo **tên tệp**, nên đổi tên tệp sẽ n
 2. Ngắt mạng máy Windows: rút dây, tắt Wi-Fi, hoặc bỏ **Connect Network Adapter** trong VMware. Dùng máy 5 phút.
 3. Trong lúc mất mạng: `nslookup test-a.example. 127.0.0.1`.
 4. Nối mạng lại. Gõ `nslookup wikipedia.org. 127.0.0.1` vài giây một lần, bấm giờ tới khi có địa chỉ.
-5. Sau 1 phút, [Web] đổi hạn mức thành `299` để máy chốt phần thời gian đang gom. Chờ khoảng 6 phút, tải lại **Hôm nay**.
+5. Sau 1 phút, [Web] đổi hạn mức thành `299` để máy chốt số ngay, rồi [QT] `C:\ogk-test\o s`, ghi `used_sec`. Khóa màn hình `kid` để số ngừng tăng. Chờ khoảng 7 phút, tải lại **Hôm nay**.
 
-**Phải thấy:** lúc mất mạng, tên bị chặn vẫn trả về `0.0.0.0` và `used_sec` vẫn tăng. Nối lại **cùng một mạng** thì `wikipedia.org` có địa chỉ trong khoảng 10 giây kể từ khi Windows có IP. Trên web, thời gian ngoại tuyến được cộng **đúng một lần**: số mới xấp xỉ `used_sec` lúc đổi hạn mức.
+**Phải thấy:** lúc mất mạng, tên bị chặn vẫn trả về `0.0.0.0` và `used_sec` vẫn tăng. Nối lại **cùng một mạng** thì `wikipedia.org` có địa chỉ trong khoảng 10 giây kể từ khi Windows có IP. Trên web, thời gian ngoại tuyến được cộng **đúng một lần**: số trên web xấp xỉ `used_sec` vừa ghi, lệch không quá 1 phút.
 
 Nếu chuyển sang **mạng khác**, OGK phải đọc lại toàn bộ card mạng, trên máy chậm có thể mất hơn nửa phút. Hãy ghi riêng trường hợp này.
 
 **Nếu sai:** nếu có mạng mà tên miền không phân giải được, chụp kết quả `C:\ogk-test\o d` **trước khi** chạy cứu hộ.
 
-**Web chậm hơn khay là đúng thiết kế.** Khay đọc số ngay trên máy. Web chỉ nhận phần đã chốt: máy chốt vào đầu mỗi giờ (hoặc khi luật đổi, đổi trẻ, dừng dịch vụ), rồi máy chủ tổng hợp 5 phút một lần. Vì vậy web có thể chậm hơn một giờ. Hạn mức và khóa máy luôn tính theo số trên máy, không theo số trên web.
+**Web chậm hơn khay là đúng thiết kế.** Khay đọc số ngay trên máy. Web chỉ nhận phần đã chốt: máy chốt thời gian ứng dụng 5 phút một lần, gửi trong vòng 1 phút, rồi máy chủ tổng hợp 5 phút một lần. Vì vậy web chậm hơn tối đa khoảng 11 phút (lâu hơn khi mất mạng). Danh sách **trang web** chỉ gửi mỗi giờ một lần. Muốn thấy sớm thì đổi một luật: máy chốt ngay cả hai. Hạn mức và khóa máy luôn tính theo số trên máy, không theo số trên web.
 
 ### T9. Trình duyệt dùng DNS mã hóa (F2.6)
 

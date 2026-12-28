@@ -59,6 +59,8 @@ log = structlog.get_logger()
 _NO_QUOTA = 10**9  # Far more seconds than can be used in one day.
 _MAX_DAILY_SECONDS = 86_400
 _CONTACT_VALID_SEC = 600
+# Open usage seconds leave the PC this often, so the parent's page trails the tray by minutes, not an hour (T-103).
+_USAGE_FLUSH_SEC = 300.0
 _CATEGORY_CODE = re.compile(r"[a-z][a-z0-9_]{0,31}")
 _STATUS_CODE = re.compile(r"[a-z_]{1,32}")
 _NIGHT_SCHEDULE = night_schedule()
@@ -149,6 +151,7 @@ class ScreenTimeMeter(Module):
         # emptied into the recorder through `_usage_sink`; nothing here is read by any decision either.
         self._buckets = UsageBuckets()
         self._usage_sink: Callable[[Sequence[ClosedBucket]], None] | None = None
+        self._last_usage_flush = self.ctx.clock.monotonic()
         self._loaded_corrupt = False  # True: `used` is a "quota spent" marker, not real use
         self._restored = False  # True once `_restore` has loaded the state file
         self._mono_since_reset = 0.0
@@ -519,6 +522,10 @@ class ScreenTimeMeter(Module):
         await self._report_flags(tampered, self._tray_unavailable(mono))
         if self._started and epoch == self._epoch:
             self._write_due_files(mono, now, rules)
+            # Last, so that the lock is decided and queued before this disk write. A row still carries the
+            # start of its bucket, so several rows of one hour simply add up on the server.
+            if mono - self._last_usage_flush >= _USAGE_FLUSH_SEC:
+                self._flush_usage_buckets()
 
     async def _day_and_lock(
         self, policy: Policy | None, now: datetime, tampered: bool, mono: float, rules: EffectiveRules
@@ -678,7 +685,8 @@ class ScreenTimeMeter(Module):
         self._emit_usage(closed)
 
     def _flush_usage_buckets(self) -> None:
-        """Close every open bucket now (stop, suspend, a new policy)."""
+        """Close every open bucket now (every five minutes, stop, suspend, a new policy)."""
+        self._last_usage_flush = self.ctx.clock.monotonic()  # first: a failing flush must not run on every tick
         try:
             closed = self._buckets.flush_all()
         except Exception:
