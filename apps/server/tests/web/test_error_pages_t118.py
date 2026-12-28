@@ -30,6 +30,7 @@ def app() -> FastAPI:
     errors: dict[str, Exception] = {
         "400": HTTPException(400, "bad_thing"),
         "401": NotAuthenticated(),
+        "token": HTTPException(401, "invalid_token", headers={"WWW-Authenticate": "Bearer"}),
         "403": CsrfFailed(),
         "404": NotFound(),
         "418": HTTPException(418, "teapot"),
@@ -94,6 +95,12 @@ async def test_f6_2_wrong_method_is_a_page_and_keeps_allow(app: FastAPI) -> None
     response = await _call(app, "/number/1", method="POST")
     assert response.status_code == 405 and response.headers["allow"] == "GET"
     assert "Yêu cầu không hợp lệ" in response.text
+
+
+async def test_f6_2_page_keeps_the_auth_challenge(app: FastAPI) -> None:
+    response = await _call(app, "/raise/token")
+    assert response.status_code == 401 and response.headers["www-authenticate"] == "Bearer"
+    assert "Cần đăng nhập" in response.text
 
 
 async def test_f6_2_rate_limit_page_says_how_long(app: FastAPI) -> None:
