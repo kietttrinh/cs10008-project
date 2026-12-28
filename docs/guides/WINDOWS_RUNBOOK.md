@@ -224,15 +224,37 @@ Windows SmartScreen cảnh báo vì bộ cài chưa có chữ ký thương mại
 
 > **Ở đâu:** `kid` ngồi máy Windows. **[Web]** là trang phụ huynh trên điện thoại. **[Kid]** là màn hình của trẻ. **[QT]** là cửa sổ quản trị mở trong phiên `kid`.
 
-Trước khi bắt đầu, **[Web]** **Hạn mức & Lịch**: đặt cả hai ô thành `300`, bấm **Mở cả tuần**, **Lưu thay đổi**.
+### Vào trang nào trên web?
+
+Mở `https://MAY-CHU`, đăng nhập. Bốn mục nằm trên **thanh trên cùng**. Tên con đang xem nằm ngay dưới thanh đó: nếu có nhiều con, chọn đúng con trước. Nút **VI / EN** ở góc phải đổi ngôn ngữ.
+
+| Cần làm | Bấm mục (VI / EN) | Tìm phần (VI / EN) | Bấm nút (VI / EN) |
+|---|---|---|---|
+| Đổi số phút mỗi ngày | **Hạn mức & Lịch** / Quota & Schedule | **Hạn mức thời gian mỗi ngày** / Daily time limit | **Lưu thay đổi** / Save changes, ở **cuối trang** |
+| Đổi giờ được dùng | **Hạn mức & Lịch** / Quota & Schedule | **Lịch khung giờ dùng máy** / Allowed hours grid | chạm ô, rồi **Lưu thay đổi** / Save changes |
+| Khóa, mở khóa, cộng 15 phút | **Hôm nay** / Today | dòng tên máy trong **Thiết bị của con** / Child's devices | **Khóa ngay** / Lock now, **Mở khóa** / Unlock, **Cộng 15 phút** / Add 15 minutes |
+| Duyệt yêu cầu của con | **Hôm nay** / Today | **Yêu cầu từ con** / Requests from child | **Duyệt** / Approve, **Từ chối** / Decline |
+| Chặn trang web | **Luật** / Rules | **Danh sách trang web** / Website rules | **Thêm luật** / Add rule |
+| Chặn ứng dụng | **Luật** / Rules | **Danh sách ứng dụng** / App rules | **Thêm luật** / Add rule |
+| Thêm máy, lấy mã | **Hồ sơ trẻ** / Child profiles | tên của con | **Thêm máy** / Add a device |
+
+**Trước khi bắt đầu:** vào **Hạn mức & Lịch**, đặt cả hai ô phút thành `300`, bấm **Mở cả tuần** (Open all week), kéo xuống cuối trang bấm **Lưu thay đổi**.
+
+**Số phút còn lại = hạn mức + phút được cộng hôm nay − phút đã dùng.** Mỗi lần **Cộng 15 phút** hoặc **Mở khóa** là thêm 15 phút, và phút cộng giữ tới hết ngày. Vì vậy đặt hạn mức `4` không có nghĩa là còn 4 phút. Qua 0 giờ, cả phút đã dùng và phút được cộng đều về 0.
 
 **Sau mỗi lần đổi luật, chờ luật tới máy rồi mới thử.** Trang **Luật** ghi `Chính sách phiên bản v…`; [QT] `C:\ogk-test\o s` phải hiện đúng số đó ở `policy_version`. Thường mất vài giây, tối đa 1 phút. Máy chủ gộp các thay đổi cách nhau dưới 15 giây thành một lần báo. `o s` đọc số liệu được ghi 5 giây một lần, nên chờ 5 giây rồi hãy xem.
 
 ### T1. Hạn mức, cảnh báo và 60 giây lưu bài (F1.1, F1.4)
 
-**Làm:** [QT] `C:\ogk-test\o s`, lấy `remaining_sec` chia 60. [Web] số phút mới = số đang đặt (`300`) − số phút còn lại + `3`; điền vào cả hai ô, lưu. [QT] xem lại: `remaining_sec` phải còn khoảng 180. [Kid] tiếp tục di chuyển chuột.
+**Làm:**
 
-Ví dụ: đang đặt 300, còn 290 phút thì điền `13`. Cách tính này vẫn đúng khi hôm nay trẻ đã được cộng phút. Nếu ra số âm, trẻ còn quá nhiều phút được cộng; hãy làm bài này vào hôm khác.
+1. [Kid] Bấm biểu tượng OGK, đọc số phút **còn lại**. (Hoặc [QT] `C:\ogk-test\o s`, lấy `remaining_sec` chia 60.)
+2. [Web] **Hạn mức & Lịch** → **Hạn mức thời gian mỗi ngày**. Đọc số đang đặt ở ô của hôm nay: **Ngày thường** cho Thứ 2 – Thứ 6, **Cuối tuần** cho Thứ 7 – Chủ nhật.
+3. Tính: số mới = số đang đặt − số phút còn lại + `3`. Ví dụ đang đặt 300, còn 290 phút thì số mới là `13`.
+4. Điền số mới vào ô đó, kéo xuống cuối trang, bấm **Lưu thay đổi**. Phải thấy `"Đã lưu hạn mức và lịch dùng máy."`
+5. [Kid] Chờ tối đa 1 phút: OGK phải báo còn khoảng 3 phút. Tiếp tục di chuyển chuột, vì OGK chỉ đếm khi có người dùng máy.
+
+Nếu số mới ra **âm**, hôm nay trẻ đã được cộng quá nhiều phút. Hãy dùng máy tới khi hết số phút đó, hoặc làm bài này vào ngày khác.
 
 **Phải thấy:** cảnh báo `"Còn … phút nữa là hết giờ hôm nay."`; khi hết giờ hiện thẻ `"Lưu bài nhé!"` đếm ngược 60 giây; rồi máy khóa, sai số trong khoảng 5 giây.
 
@@ -248,7 +270,12 @@ Ví dụ: đang đặt 300, còn 290 phút thì điền `13`. Cách tính này v
 
 ### T3. Khóa theo lịch (F1.2)
 
-**Làm:** [Web] **Hạn mức & Lịch**: ở hàng của hôm nay, chạm ô nửa giờ hiện tại và ô kế tiếp để chuyển thành **Giờ nghỉ**, lưu.
+**Làm:**
+
+1. [Web] **Hạn mức & Lịch**, kéo xuống bảng **Lịch khung giờ dùng máy**.
+2. Tìm **hàng** của hôm nay và **cột** của giờ hiện tại. Mỗi giờ có hai ô: ô trái là phút 00–29, ô phải là phút 30–59. Ví dụ 20:40 là ô phải của cột `20`.
+3. Chạm ô đó và ô kế tiếp để cả hai chuyển sang màu **Giờ nghỉ** (Blocked).
+4. Kéo xuống cuối trang, bấm **Lưu thay đổi**.
 
 **Phải thấy:** máy khóa trong 5 giây kể từ khi nhận luật mới, không có 60 giây lưu bài. Đăng nhập lại thì bị khóa tiếp.
 
