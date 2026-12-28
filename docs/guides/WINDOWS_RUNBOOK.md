@@ -695,6 +695,7 @@ Cài Wireshark kèm Npcap theo hướng dẫn ở [`WIRESHARK_LABS.md`](WIRESHAR
 | `kid` cứ đăng nhập vào lại bị khóa ngay | hết giờ trong ngày, đang trong giờ nghỉ theo lịch, hoặc phụ huynh đang bật khóa | dùng lối thoát khẩn cấp ở đầu mục 6 |
 | `rejected gate_closed` | trẻ đang ngồi máy nhưng không có tray đang chạy (như dòng 1 và mục 6.4) | đăng nhập vào `kid`; kiểm tra biểu tượng tray và `Get-Process ogk-tray` |
 | Mất Internet sau khi dừng service | các card mạng vẫn đang trỏ DNS về bộ lọc cục bộ của OGK (cơ chế fail-closed có chủ đích) | chạy `Start-Service OGKService`, hoặc chạy `agent dns-restore` |
+| Máy luôn ngoại tuyến, `agent.log` lặp `sync_token_uncertain`, `server.log` lặp `401 Unauthorized` | câu trả lời của một lần đổi token bị mất (ví dụ máy ngủ hoặc quá tải đúng lúc đó); token chỉ dùng được một lần nên máy không dám gửi lại | tạo mã mới bằng `ogk code An`, chạy lại bộ cài, chọn `"Ghép nối lại máy này"`. Không để máy ngủ trong buổi demo |
 | `certificate is not yet valid` | chứng chỉ được tạo khi đồng hồ máy đang chạy nhanh | chỉnh giờ cho đúng; chờ tới giờ chứng chỉ bắt đầu có hiệu lực, hoặc tạo lại thư mục làm việc (mục 3.1) rồi ghép nối lại |
 | `flags : clock_tamper` | đồng hồ máy lệch hơn 2 phút so với máy chủ | chỉnh giờ cho đúng rồi chạy `Restart-Service OGKService` |
 | `policy_version` không tăng | máy chủ đã tắt, hoặc luật mới giống hệt luật cũ | kiểm tra máy chủ bằng lệnh `curl.exe` ở mục 3.2; nếu trả về `"changed": false` nghĩa là bạn đang xuất bản lại đúng bộ luật cũ |

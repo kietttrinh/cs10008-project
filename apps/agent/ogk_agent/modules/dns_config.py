@@ -595,14 +595,19 @@ class DnsConfigModule(Module):
         await self._wait_for_write()
 
     async def health(self) -> HealthReport:
-        """Report what the last pass found, without touching the operating system."""
+        """Report what the last pass found, without touching the operating system.
+
+        A failed pass is reported but does not count as a broken module: the loop tries again by itself. If it did
+        count, the Supervisor would restart the module, still see the old result long before the new, slow pass
+        could end, and stop it again, for hours (T-116).
+        """
         if self._loop_task is not None and self._loop_task.done():
             if not self._loop_task.cancelled():
                 error = self._loop_task.exception()
                 if isinstance(error, DnsBackupError):
                     return HealthReport(False, str(error))
             return HealthReport(False, "dns_config_failed")
-        return HealthReport(False, "adapter_drift") if self._drift else HealthReport(True)
+        return HealthReport(True, "adapter_drift") if self._drift else HealthReport(True)
 
     async def reconcile_once(self) -> None:
         """Back up settings before any write and check the guard again after reading them."""

@@ -1791,3 +1791,20 @@ async def test_t102_slow_uploads_stop_at_the_round_time_budget(
     assert loop.time() - started < 0.4
     assert slow.posts < 5
     assert outbox.count() >= 5 - slow.posts  # an interrupted request leaves its row queued for a resend
+
+
+async def test_f4_1_a_slow_token_refresh_gets_more_time_than_other_requests() -> None:
+    """Seen on the Windows PC: a busy server answered late, the PC gave up and had to be paired again."""
+    read_limit: dict[str, float] = {}
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        read_limit[request.url.path] = request.extensions["timeout"]["read"]
+        return token_response() if request.url.path.endswith("/token/refresh") else httpx.Response(200, content=b"{}")
+
+    async with httpx.AsyncClient(
+        base_url="https://server.example.test/api/v1/",
+        transport=httpx.MockTransport(respond),
+        timeout=httpx.Timeout(10),
+    ) as client:
+        await api(client).request("GET", "/policy", limit=100)
+    assert read_limit == {"/api/v1/token/refresh": 60, "/api/v1/policy": 10}

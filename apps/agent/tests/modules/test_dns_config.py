@@ -761,3 +761,39 @@ def test_f2_3_quick_upstreams_skip_placeholders_and_own_addresses(tmp_path: Path
     shared = ConnectedDns("aaaa", static=(), dhcp=("192.0.2.10", "192.0.2.53"))
     assert quick_upstreams(QuickFake([shared]), saved, ["192.0.2.10"]) == ["192.0.2.53"]
     assert quick_upstreams(FakeDnsConfigurator(), saved, ["192.0.2.10"]) == []  # cannot answer quickly
+
+
+async def test_f2_3_a_failed_pass_is_reported_but_does_not_restart_the_module(tmp_path: Path) -> None:
+    """Seen on the Windows PC: one failed pass, then the Supervisor restarted the module for two hours.
+
+    It checked the health right after each restart, long before the new slow pass could end, still saw the old
+    failure and stopped the module again. The loop retries by itself, so a failed pass is no reason to restart.
+    """
+
+    class FailsOnce(FakeDnsConfigurator):
+        failed = False
+
+        def adapters(self) -> list[AdapterDns]:
+            if not self.failed:
+                self.failed = True
+                raise TimeoutError
+            return super().adapters()
+
+    next_pass = asyncio.Event()
+
+    async def wait_interval(_seconds: float) -> None:
+        await next_pass.wait()
+        next_pass.clear()
+
+    fake = FailsOnce([DHCP])
+    module = module_for(tmp_path, fake, wait_interval=wait_interval)
+    await module.start()
+    try:
+        await module.wait_first_pass()
+        assert await module.health() == HealthReport(True, "adapter_drift")
+        next_pass.set()
+        await until(lambda: any(call[0] == "set_servers" for call in fake.calls))
+        await until(lambda: not module._drift)
+        assert await module.health() == HealthReport(True)
+    finally:
+        await module.stop()
