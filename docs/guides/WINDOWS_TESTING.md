@@ -894,6 +894,7 @@ The wizard is Pascal Script and only runs on Windows, so these rows are checked 
 | W12 | `Select-String` the log for the account names | Record what is found; the list step must not write them |
 | W13 | `icacls C:\ogk-real\connection /grant "Users:(OI)(CI)M"`, start setup on a fresh PC | The folder is not suggested; undo with `/remove Users` |
 | W14 | Install on a slow PC (each PowerShell call takes 4 s or more), then `Get-Service OGKService` and `Get-Content C:\ProgramData\OGK\logs\agent.log -Tail 20` | `Running` within 25 s; `dns_upstreams` appears in the log later, once the background read has finished (about 40 s) |
+| W15 | In a VMware guest with NAT networking, after `dns_upstreams` is in the log: `nslookup example.com 127.0.0.1` | At least one address, not only the name. The VMware DNS proxy misplaces the EDNS record; the agent asks it again without EDNS |
 
 Afterwards: `net user t116off /delete`, and delete the account made in W4.
 

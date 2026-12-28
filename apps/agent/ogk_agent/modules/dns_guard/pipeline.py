@@ -377,6 +377,12 @@ class UdpUpstream:
         query.add_ar(EDNS0(udp_len=1232))
         return query
 
+    @staticmethod
+    def _without_edns(query: DNSRecord) -> DNSRecord:
+        """The same question and flags under a fresh ID, without the OPT record."""
+        header = DNSHeader(id=secrets.randbits(16), rd=query.header.rd, cd=query.header.cd)
+        return DNSRecord(header, q=query.q)
+
     async def _try_once(
         self, host: str, port: int, q: DNSRecord, attempt: int, listed: Callable[[str], bool]
     ) -> DNSRecord | None:
@@ -399,6 +405,10 @@ class UdpUpstream:
                 r = await self._tcp(host, port, q, listed)
                 if not listed(host) or not self._matches_query(r, q):
                     return None
+            if q.ar and any(rr.rtype == QTYPE.OPT for rr in r.rr):
+                # The DNS proxy of VMware's NAT copies our OPT record into the answers, which pushes the last real
+                # answer out of the message: a name would resolve to nothing (T-116). Ask it once more without EDNS.
+                return await self._try_once(host, port, self._without_edns(q), attempt, listed)
             return r
         except (OSError, EOFError, DNSError, ValueError):
             # Network, timeout, short TCP read, or a packet the parser cannot read (dnslib raises UnicodeDecodeError,
