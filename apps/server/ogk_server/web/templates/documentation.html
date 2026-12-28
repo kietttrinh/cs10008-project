@@ -1,0 +1,146 @@
+{# documentation.html — Owner: SV-UI · Task: T-073. Documentation, structured expandable guides, and relative download links. #}
+{% extends 'base.html' %}
+{% block title %}{{ t('dash.docs.title') }} · {{ t('app.name') }}{% endblock %}
+{% block content %}
+<div class="page-head">
+  <div>
+    <h1>{{ t('dash.docs.title') }}</h1>
+    <p class="muted">{{ t('dash.docs.subtitle') }}</p>
+  </div>
+  {% if not csrf_token %}
+  <div class="lang-switch" role="group" aria-label="{{ t('tray.menu.language') }}">
+    <a class="lang-pill" href="/documentation?lang=vi" {% if lang == 'vi' %}aria-current="true"{% endif %}>{{ t('tray.lang_code.vi') }}</a>
+    <a class="lang-pill" href="/documentation?lang=en" {% if lang == 'en' %}aria-current="true"{% endif %}>{{ t('tray.lang_code.en') }}</a>
+  </div>
+  {% endif %}
+</div>
+
+<nav class="card docs-toc" aria-label="{{ t('dash.docs.toc_label') }}">
+  <a class="tab-pill" href="#intro">{{ t('dash.docs.toc_intro') }}</a>
+  <a class="tab-pill" href="#guide">{{ t('dash.docs.toc_guide') }}</a>
+  <a class="tab-pill" href="#guide-parent">{{ t('dash.docs.toc_parent') }}</a>
+  <a class="tab-pill" href="#guide-tray">{{ t('dash.docs.toc_tray') }}</a>
+  <a class="tab-pill" href="#download">{{ t('dash.docs.toc_download') }}</a>
+</nav>
+
+<section id="intro" class="card">
+  <h2>{{ t('dash.docs.intro_heading') }}</h2>
+  <p class="muted">{{ t('dash.docs.intro_body') }}</p>
+</section>
+
+<section id="guide" class="card">
+  <h2>{{ t('dash.docs.guide_heading') }}</h2>
+
+  <div id="guide-parent" class="docs-group">
+    <h3>{{ t('dash.docs.parent_heading') }}</h3>
+    <details id="parent-account" class="docs-item">
+      <summary>{{ t('dash.docs.parent_account_title') }}</summary>
+      <p class="muted">{{ t('dash.docs.parent_account_body') }}</p>
+    </details>
+    <details id="parent-today" class="docs-item">
+      <summary>{{ t('dash.docs.parent_today_title') }}</summary>
+      <p class="muted">{{ t('dash.docs.parent_today_body') }}</p>
+    </details>
+    <details id="parent-profiles" class="docs-item">
+      <summary>{{ t('dash.docs.parent_profiles_title') }}</summary>
+      <p class="muted">{{ t('dash.docs.parent_profiles_body') }}</p>
+    </details>
+    <details id="parent-schedule" class="docs-item">
+      <summary>{{ t('dash.docs.parent_schedule_title') }}</summary>
+      <p class="muted">{{ t('dash.docs.parent_schedule_body') }}</p>
+    </details>
+    <details id="parent-rules" class="docs-item">
+      <summary>{{ t('dash.docs.parent_rules_title') }}</summary>
+      <p class="muted">{{ t('dash.docs.parent_rules_body') }}</p>
+    </details>
+  </div>
+
+  <div id="guide-tray" class="docs-group">
+    <h3>{{ t('dash.docs.tray_heading') }}</h3>
+    <details id="tray-install" class="docs-item">
+      <summary>{{ t('dash.docs.tray_install_title') }}</summary>
+      <p class="muted">{{ t('dash.docs.tray_install_body') }}</p>
+    </details>
+    <details id="tray-popup" class="docs-item">
+      <summary>{{ t('dash.docs.tray_popup_title') }}</summary>
+      <p class="muted">{{ t('dash.docs.tray_popup_body') }}</p>
+    </details>
+    <details id="tray-today" class="docs-item">
+      <summary>{{ t('dash.docs.tray_today_title') }}</summary>
+      <p class="muted">{{ t('dash.docs.tray_today_body') }}</p>
+    </details>
+    <details id="tray-rules" class="docs-item">
+      <summary>{{ t('dash.docs.tray_rules_title') }}</summary>
+      <p class="muted">{{ t('dash.docs.tray_rules_body') }}</p>
+    </details>
+    <details id="tray-changes" class="docs-item">
+      <summary>{{ t('dash.docs.tray_changes_title') }}</summary>
+      <p class="muted">{{ t('dash.docs.tray_changes_body') }}</p>
+    </details>
+    <details id="tray-blocked" class="docs-item">
+      <summary>{{ t('dash.docs.tray_blocked_title') }}</summary>
+      <p class="muted">{{ t('dash.docs.tray_blocked_body') }}</p>
+    </details>
+    <details id="tray-grace" class="docs-item">
+      <summary>{{ t('dash.docs.tray_grace_title') }}</summary>
+      <p class="muted">{{ t('dash.docs.tray_grace_body') }}</p>
+    </details>
+    <details id="tray-request" class="docs-item">
+      <summary>{{ t('dash.docs.tray_request_title') }}</summary>
+      <p class="muted">{{ t('dash.docs.tray_request_body') }}</p>
+    </details>
+    <details id="tray-lock" class="docs-item">
+      <summary>{{ t('dash.docs.tray_lock_title') }}</summary>
+      <p class="muted">{{ t('dash.docs.tray_lock_body') }}</p>
+    </details>
+  </div>
+</section>
+
+<section id="download" class="card">
+  <h2>{{ t('dash.docs.download_heading') }}</h2>
+  <p class="muted">{{ t('dash.docs.download_desc') }}</p>
+  <div class="inline-controls">
+    <a class="btn btn-primary" href="/download/OGK.zip" download="OGK.zip">{{ t('dash.docs.download_btn') }}</a>
+    <button
+      class="btn btn-secondary"
+      type="button"
+      data-checksum-open
+      data-checksum-url="/download/OGK.zip.sha256"
+    >{{ t('dash.docs.sha256_btn') }}</button>
+  </div>
+  <p class="field-hint">{{ t('dash.docs.download_note') }}</p>
+</section>
+
+<dialog class="card checksum-dialog" data-checksum-dialog aria-labelledby="checksum-dialog-title">
+  <h2 id="checksum-dialog-title">{{ t('dash.docs.sha256_label') }}</h2>
+  <p
+    class="muted"
+    data-checksum-status
+    data-label-loading="{{ t('dash.docs.sha256_loading') }}"
+    data-label-unavailable="{{ t('dash.docs.sha256_unavailable') }}"
+  >{{ t('dash.docs.sha256_loading') }}</p>
+  <code class="manual-key-code checksum-code" data-checksum-value hidden></code>
+  <div class="actions-row">
+    <button
+      class="btn btn-primary"
+      type="button"
+      data-checksum-copy
+      data-label-copy="{{ t('dash.docs.copy_btn') }}"
+      data-label-copied="{{ t('dash.docs.copied_btn') }}"
+      hidden
+    >{{ t('dash.docs.copy_btn') }}</button>
+    <button class="btn btn-secondary" type="button" data-checksum-close>{{ t('common.close') }}</button>
+  </div>
+</dialog>
+
+<div class="actions-row">
+  {% if signed_in %}
+  <a class="btn btn-secondary" href="/">{{ t('dash.docs.back_home') }}</a>
+  {% else %}
+  <a class="btn btn-secondary" href="/login">{{ t('dash.docs.back_login') }}</a>
+  {% endif %}
+</div>
+{% endblock %}
+{% block scripts %}
+<script src="/web/static/docs_checksum.js" defer></script>
+{% endblock %}

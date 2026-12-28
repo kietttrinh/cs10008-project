@@ -419,6 +419,47 @@ async def reset_password_page(request: Request) -> HTMLResponse:
     )
 
 
+@pages.get("/documentation", response_class=HTMLResponse)
+async def documentation_page(
+    request: Request,
+    lang: str | None = Query(None, max_length=16),
+    session: SessionContext | None = Depends(optional_session),  # noqa: B008
+) -> HTMLResponse:
+    """Public Documentation & relative installer download page (Owner: SV-UI)."""
+    chosen = lang if lang in SUPPORTED else None
+    loc = request_locale(
+        request,
+        query_lang=chosen,
+        parent_locale=session.parent.locale if session is not None else None,
+    )
+    tr = tr_for(loc)
+    response = templates.TemplateResponse(
+        request=request,
+        name="documentation.html",
+        context={
+            "lang": loc,
+            "t": tr.t,
+            "hide_nav": True,
+            "urls": None,
+            "csrf_token": "",
+            "signed_in": session is not None,
+            "active_nav": "docs",
+        },
+    )
+    response = apply_i18n_headers(response, loc)
+    if chosen is not None:
+        response.set_cookie(
+            LANG_COOKIE,
+            chosen,
+            max_age=LANG_COOKIE_MAX_AGE,
+            httponly=True,
+            samesite="lax",
+            path="/",
+            secure=_is_https(request),
+        )
+    return response
+
+
 @router.get("/static/{filename:path}")
 async def web_static(filename: str) -> FileResponse:
     """Serve self-hosted CSS/JS assets strictly confined to STATIC_DIR."""

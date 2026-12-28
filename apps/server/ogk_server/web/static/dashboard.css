@@ -1078,3 +1078,72 @@ input::placeholder {
   cursor: not-allowed;
   opacity: 0.65;
 }
+
+/* Documentation page (/documentation). */
+.docs-toc {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 12px 14px;
+}
+.docs-group {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-soft);
+}
+.docs-group h3 {
+  margin: 0 0 10px;
+  font-size: 1rem;
+  font-weight: 700;
+  color: var(--primary-text);
+}
+.docs-item {
+  margin-bottom: 8px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-muted);
+}
+.docs-item summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  font-size: 0.94rem;
+  font-weight: 700;
+  color: var(--text);
+  cursor: pointer;
+  border-radius: var(--radius-sm);
+}
+.docs-item summary::-webkit-details-marker { display: none; }
+.docs-item summary::after {
+  content: "▸";
+  font-size: 0.9rem;
+  color: var(--primary-text);
+  flex-shrink: 0;
+}
+.docs-item[open] summary::after { content: "▾"; }
+.docs-item summary:hover { background: var(--tonal); }
+.docs-item summary:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 1px;
+}
+.docs-item p {
+  margin: 0;
+  padding: 0 12px 12px;
+}
+.checksum-dialog {
+  width: min(92vw, 480px);
+  border: 1px solid var(--border-soft);
+  margin: auto;
+  color: var(--text);
+}
+.checksum-dialog::backdrop {
+  background: rgba(7, 14, 20, 0.65);
+}
+.checksum-dialog h2 { margin-top: 0; }
+.checksum-code {
+  display: block;
+  margin-bottom: 14px;
+  user-select: all;
+}
