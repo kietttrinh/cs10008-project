@@ -446,7 +446,18 @@ async def documentation_page(
             "active_nav": "docs",
         },
     )
-    return apply_i18n_headers(response, loc)
+    response = apply_i18n_headers(response, loc)
+    if chosen is not None:
+        response.set_cookie(
+            LANG_COOKIE,
+            chosen,
+            max_age=LANG_COOKIE_MAX_AGE,
+            httponly=True,
+            samesite="lax",
+            path="/",
+            secure=_is_https(request),
+        )
+    return response
 
 
 @router.get("/static/{filename:path}")

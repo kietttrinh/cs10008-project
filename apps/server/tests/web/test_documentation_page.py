@@ -64,6 +64,7 @@ def test_documentation_page_renders_relative_download_link_vi_en(monkeypatch: py
 
     en = client.get("/documentation?lang=en")
     assert en.status_code == 200
+    assert en.cookies.get("ogk_lang") == "en"
     assert 'href="/download/OGK.zip"' in en.text
     assert 'data-checksum-url="/download/OGK.zip.sha256"' in en.text
     assert "Documentation &amp; Download" in en.text or "Documentation & Download" in en.text
