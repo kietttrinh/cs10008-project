@@ -9,7 +9,7 @@ schema revision this code expects (02 §9).
 Run: ``uv run uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000`` with the ``OGK_*``
 variables set (see ``settings.py``) and the schema migrated by Alembic.
 
-Owner: SV-Server · Task: T-001, T-011, T-012, T-020, T-041, T-046, T-050, T-094, T-085
+Owner: SV-Server · Task: T-001, T-011, T-012, T-020, T-041, T-046, T-050, T-094, T-085, T-118
 """
 
 from __future__ import annotations
@@ -74,6 +74,7 @@ from ogk_server.infra.rate_limit import TokenBucketLimiter
 from ogk_server.infra.uow import SqlUnitOfWork
 from ogk_server.infra.ws_hub import CLOSE_GOING_AWAY, InMemoryCommandHub
 from ogk_server.settings import DEFAULT_MAX_BODY_BYTES, Settings, load_server_keys
+from ogk_server.web.error_pages import install_error_pages
 from ogk_server.web.pages import router as dashboard_pages
 from ogk_server.web.routes import demo as web_demo
 from ogk_server.web.routes import pages as web_pages
@@ -135,6 +136,7 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
         lifespan=_lifespan(settings, clock),
     )
     install_problem_handlers(app)
+    install_error_pages(app)  # a browser gets a page instead of problem+json (T-118)
     app.add_middleware(
         BodySizeLimit,
         max_bytes=lambda: getattr(app.state, "max_body_bytes", DEFAULT_MAX_BODY_BYTES),
