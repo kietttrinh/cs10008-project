@@ -122,7 +122,7 @@ if errorlevel 1 (
   exit /b 1
 )
 ipconfig /flushdns
-nslookup example.com
+nslookup wikipedia.org.
 '@ | Set-Content -Encoding ascii C:\ogk-test\o.cmd
 ```
 
@@ -131,7 +131,7 @@ nslookup example.com
 | `C:\ogk-test\o s` | xem trạng thái (đã dùng, còn lại, phiên bản luật, cờ báo) |
 | `C:\ogk-test\o l` | xem 40 dòng log cuối |
 | `C:\ogk-test\o d` | chỉ xem các dòng về DNS, module, đồng bộ và luật |
-| `C:\ogk-test\o r` | cứu hộ: dừng OGK, trả DNS về như cũ, rồi thử `example.com` (phải thấy địa chỉ IP) |
+| `C:\ogk-test\o r` | cứu hộ: dừng OGK, trả DNS về như cũ, rồi thử `wikipedia.org` (phải thấy địa chỉ IP) |
 | `C:\ogk-test\o g` | chạy lại OGK |
 
 ### 2.4 Tự build bộ cài (chỉ khi cần bản mới hơn)
@@ -213,8 +213,10 @@ Windows SmartScreen cảnh báo vì bộ cài chưa có chữ ký thương mại
 | Gõ | Phải thấy |
 |---|---|
 | `C:\ogk-test\o s` | `gate_open : yes`, `policy_version` từ 1 trở lên trong vòng 1 phút, `last_policy_error : none`, `flags : none` |
-| `nslookup example.com` | server là `127.0.0.1` hoặc `::1`, và có địa chỉ IP |
+| `nslookup wikipedia.org.` | server là `127.0.0.1` hoặc `::1`, và có địa chỉ IP |
 | `icacls C:\ProgramData\OGK` | chỉ có `SYSTEM` và `Administrators` |
+
+**Gõ `nslookup` phải có dấu chấm ở cuối tên.** Thiếu dấu chấm, Windows có thể tự ghép thêm đuôi của mạng (ví dụ `wikipedia.org.localdomain`) và bạn sẽ xem nhầm câu trả lời của tên khác. Cũng đừng dùng `example.com` để thử: có nhà mạng trả lời riêng tên này bằng địa chỉ của router.
 
 **Luôn ngồi ở `kid` khi test.** OGK áp luật cho người đang ngồi trước màn hình. Ở tài khoản quản trị, `policy_version` là 0 và không gì bị chặn: đó là đúng thiết kế.
 
@@ -265,16 +267,16 @@ Ví dụ: đang đặt 300, còn 290 phút thì điền `13`. Cách tính này v
 **Làm:** [Web] **Luật** → **Danh sách trang web**: thêm `test-a.example`, nhóm **Trò chơi**, **Chặn**. [Kid] mở PowerShell thường:
 
 ```powershell
-nslookup test-a.example
-nslookup sub.test-a.example
-nslookup wikipedia.org
+nslookup test-a.example.
+nslookup sub.test-a.example.
+nslookup wikipedia.org.
 ```
 
 **Phải thấy:** hai tên đầu trả về `0.0.0.0` (và `::`); `wikipedia.org` có địa chỉ thật. [Web] bấm **Xóa** luật đó: sau tối đa khoảng 1 phút, `test-a.example` báo `Non-existent domain` vì tên này vốn không tồn tại.
 
 ### T6. Tìm kiếm an toàn (F2.5)
 
-**Làm:** [Kid] `nslookup www.google.com`, rồi mở Google và tìm một từ bất kỳ.
+**Làm:** [Kid] `nslookup www.google.com.`, rồi mở Google và tìm một từ bất kỳ.
 
 **Phải thấy:** tên `forcesafesearch.google.com`, và Google báo SafeSearch đang bật.
 
@@ -299,11 +301,11 @@ Luật thêm trên web khớp theo **tên tệp**, nên đổi tên tệp sẽ n
 
 1. [Web] thêm lại luật chặn `test-a.example`, chờ luật tới máy. Ghi số phút ở **Đã dùng hôm nay**. [QT] `C:\ogk-test\o s`, ghi `used_sec`.
 2. Ngắt mạng máy Windows: rút dây, tắt Wi-Fi, hoặc bỏ **Connect Network Adapter** trong VMware. Dùng máy 5 phút.
-3. Trong lúc mất mạng: `nslookup test-a.example 127.0.0.1`.
-4. Nối mạng lại. Gõ `nslookup example.com 127.0.0.1` vài giây một lần, bấm giờ tới khi có địa chỉ.
+3. Trong lúc mất mạng: `nslookup test-a.example. 127.0.0.1`.
+4. Nối mạng lại. Gõ `nslookup wikipedia.org. 127.0.0.1` vài giây một lần, bấm giờ tới khi có địa chỉ.
 5. Sau 1 phút, [Web] đổi hạn mức thành `299` để máy chốt phần thời gian đang gom. Chờ khoảng 6 phút, tải lại **Hôm nay**.
 
-**Phải thấy:** lúc mất mạng, tên bị chặn vẫn trả về `0.0.0.0` và `used_sec` vẫn tăng. Nối lại **cùng một mạng** thì `example.com` có địa chỉ trong khoảng 10 giây kể từ khi Windows có IP. Trên web, thời gian ngoại tuyến được cộng **đúng một lần**: số mới xấp xỉ `used_sec` lúc đổi hạn mức.
+**Phải thấy:** lúc mất mạng, tên bị chặn vẫn trả về `0.0.0.0` và `used_sec` vẫn tăng. Nối lại **cùng một mạng** thì `wikipedia.org` có địa chỉ trong khoảng 10 giây kể từ khi Windows có IP. Trên web, thời gian ngoại tuyến được cộng **đúng một lần**: số mới xấp xỉ `used_sec` lúc đổi hạn mức.
 
 Nếu chuyển sang **mạng khác**, OGK phải đọc lại toàn bộ card mạng, trên máy chậm có thể mất hơn nửa phút. Hãy ghi riêng trường hợp này.
 
@@ -315,7 +317,7 @@ Nếu chuyển sang **mạng khác**, OGK phải đọc lại toàn bộ card m�
 
 **Làm:** [QT] `& "C:\Program Files\OGK\ogk-service\ogk-service.exe" doh-apply`. [Kid] đóng hẳn rồi mở lại Firefox, vào Settings, tìm `DNS over HTTPS`.
 
-**Phải thấy:** DNS over HTTPS đang tắt và không bật lại được. `nslookup dns.google` trả về `0.0.0.0`. Nếu có mã nguồn ở `C:\ogk`, chạy thêm ở [QT] và phải thấy mọi dòng `PASS`:
+**Phải thấy:** DNS over HTTPS đang tắt và không bật lại được. `nslookup dns.google.` trả về `0.0.0.0`. Nếu có mã nguồn ở `C:\ogk`, chạy thêm ở [QT] và phải thấy mọi dòng `PASS`:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File C:\ogk\apps\agent\devkit\doh_check.ps1
@@ -366,8 +368,8 @@ Set-Date (Get-Date).AddHours(3)
 | Kiểm tra | ngồi ở `kid` | ngồi ở `minh` | ngồi ở tài khoản quản trị |
 |---|---|---|---|
 | `quota_sec` trong `o s` | 18000, cộng 60 cho mỗi phút An được cộng hôm nay | 15000 | một số rất lớn |
-| `nslookup test-a.example` | `0.0.0.0` | không bị chặn | không bị chặn |
-| `nslookup test-m.example` | không bị chặn | `0.0.0.0` | không bị chặn |
+| `nslookup test-a.example.` | `0.0.0.0` | không bị chặn | không bị chặn |
+| `nslookup test-m.example.` | không bị chặn | `0.0.0.0` | không bị chặn |
 
 Ngồi ở `kid` mà bấm **Khóa ngay** cho Minh thì máy của An **không** bị khóa. Cuối bài, [Web] **Hồ sơ trẻ** → Minh → **Gỡ máy**: An không bị ảnh hưởng.
 
@@ -439,7 +441,7 @@ Dịch vụ OGK mở kết nối từ lúc khởi động. Muốn thấy bước
 
 | Hiện tượng | Kiểm tra | Cách xử lý |
 |---|---|---|
-| Không vào được web nào; Edge báo `DNS_PROBE_FINISHED_BAD_CONFIG` | `ping 8.8.8.8`, `nslookup example.com 127.0.0.1` | ping được mà nslookup lỗi: lỗi DNS, xem hai dòng dưới. Cả hai đều lỗi: kiểm tra `ipconfig`, card mạng và VMware trước |
+| Không vào được web nào; Edge báo `DNS_PROBE_FINISHED_BAD_CONFIG` | `ping 8.8.8.8`, `nslookup wikipedia.org. 127.0.0.1` | ping được mà nslookup lỗi: lỗi DNS, xem hai dòng dưới. Cả hai đều lỗi: kiểm tra `ipconfig`, card mạng và VMware trước |
 | `nslookup` báo `Server failed` | `o d`: có `dns_quick_upstreams` hoặc `dns_upstreams` với `count` lớn hơn 0 không? | chưa có thì chờ 1 phút; vẫn không có thì lưu log rồi `o r` |
 | `nslookup` báo hết thời gian chờ hoặc `No response` | `Get-Service OGKService` | dịch vụ đã dừng: `o g`, hoặc `o r` nếu muốn bỏ lọc |
 | Web khác vào được, riêng máy trong web báo **Ngoại tuyến** | `o d`: tìm `sync_failed`, `sync_token_uncertain` | `sync_token_uncertain` lặp lại: tạo mã mới, chạy bộ cài, **Ghép nối lại máy này** |
@@ -459,7 +461,7 @@ Dịch vụ OGK mở kết nối từ lúc khởi động. Muốn thấy bước
 > **Ở đâu:** tài khoản **quản trị**, khi máy đang có mạng.
 
 1. Settings → Apps → OGK → **Uninstall**.
-2. Kiểm tra: `Get-DnsClientServerAddress` không còn `127.0.0.1` hay `::1`; `nslookup example.com` có địa chỉ; `sc.exe query OGKService` báo 1060.
+2. Kiểm tra: `Get-DnsClientServerAddress` không còn `127.0.0.1` hay `::1`; `nslookup wikipedia.org.` có địa chỉ; `sc.exe query OGKService` báo 1060.
 3. [Web] **Hồ sơ trẻ** → **Gỡ máy**, hoặc **Xóa hồ sơ trẻ** nếu không dùng nữa. Gỡ OGK trên máy không xóa dữ liệu trên máy chủ.
 4. Xóa thư mục tạm: `Remove-Item -Recurse C:\ogk-test`. Chỉ xóa những tài khoản bạn đã tạo cho lần test này, ví dụ `net user minh /delete`.
 
