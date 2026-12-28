@@ -166,7 +166,7 @@ async def test_f5_reset_confirm_replaces_password(
     ]
     await outbox.drain()
     (mail,) = mailer.sent
-    assert (mail.purpose, mail.subject) == ("password_changed", "OGK: mật khẩu đã được đổi")
+    assert (mail.purpose, mail.subject) == ("password_changed", "[OGK] Mật khẩu tài khoản đã được thay đổi")
     assert mail.to.endswith("@example.test")
     assert "http" not in mail.body and "help@org.example" in mail.body  # no link; the operator contact
 
