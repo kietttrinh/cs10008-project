@@ -359,6 +359,18 @@ class AdapterDns:
     servers: tuple[str, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class ConnectedDns:
+    """The resolvers one connected adapter has on record, found without a slow question to Windows.
+
+    Owner: SV-Client · Task: T-116
+    """
+
+    guid: str  # adapter GUID, lower case, no braces
+    static: tuple[str, ...]  # typed by hand (never our own loopback)
+    dhcp: tuple[str, ...]  # given by the router
+
+
 class SystemDnsConfigurator(Protocol):
     """Reads and writes the DNS client settings of the machine. No policy inside."""
 

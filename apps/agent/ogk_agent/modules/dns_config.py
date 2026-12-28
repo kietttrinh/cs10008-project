@@ -1,6 +1,6 @@
 """Keep Windows adapters on the local DNS proxy and preserve their original settings.
 
-Owner: SV-Client · Tasks: T-031, T-060
+Owner: SV-Client · Tasks: T-031, T-060, T-116
 """
 
 from __future__ import annotations
@@ -19,12 +19,13 @@ import structlog
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from ogk_agent.modules.base import AgentContext, HealthReport, Module
-from ogk_agent.platform.ports import AdapterDns, SystemDnsConfigurator
+from ogk_agent.platform.ports import AdapterDns, ConnectedDns, SystemDnsConfigurator
 from ogk_agent.service.event_bus import EventBus
 from ogk_agent.store.atomic import replace_with_retry
 
 log = structlog.get_logger()
 BACKUP_FILENAME = "dns_backup.json"
+QUICK_RETRY_S = 2.0  # right after boot the network may have no address yet: ask the Registry again
 _LOOPBACK = {"ipv4": ("127.0.0.1",), "ipv6": ("::1",)}
 # What Windows lists as the IPv6 resolvers of an adapter that has none configured (deprecated site-local addresses).
 _WINDOWS_DEFAULT_V6 = frozenset(
@@ -114,6 +115,17 @@ class SupportsAdapterGuids(Protocol):
 
     def adapter_guids(self) -> dict[int, str]:
         """Interface index to GUID, as of the latest `adapters()` call."""
+
+
+@runtime_checkable
+class SupportsQuickDns(Protocol):
+    """A configurator that can name the resolvers of the connected adapters at once (the Windows one).
+
+    Owner: SV-Client · Task: T-116
+    """
+
+    def connected_dns(self, own_addresses: Sequence[str]) -> list[ConnectedDns]:
+        """The connected adapters: those that hold one of `own_addresses`."""
 
 
 def adapter_guids_of(configurator: object) -> dict[int, str]:
@@ -373,6 +385,18 @@ def _local_addresses() -> list[str]:
     ]
 
 
+def _connected_addresses() -> list[str]:
+    """Addresses of the interfaces that are up: Windows still lists the fixed address of an unplugged card."""
+    up = {name for name, stats in psutil.net_if_stats().items() if stats.isup}
+    return [
+        address.address
+        for name, addresses in psutil.net_if_addrs().items()
+        if name in up
+        for address in addresses
+        if address.family in (socket.AF_INET, socket.AF_INET6)
+    ]
+
+
 def _remote_addresses(values: Iterable[str], own_addresses: Iterable[str]) -> list[str]:
     seen = {_ip(value) for value in own_addresses}
     servers = []
@@ -442,6 +466,33 @@ def select_upstreams(
     )
 
 
+def quick_upstreams(
+    configurator: object, saved: Sequence[_SavedAdapter], own_addresses: Sequence[str] | None = None
+) -> list[str]:
+    """Resolvers to use until the full read has finished, or [] to wait for it.
+
+    Same order as `select_upstreams`: typed by hand first, then DHCP. OGK has replaced a hand-typed server by its
+    own address on the adapter, so the backup holds it. If one of those belongs to an adapter that cannot be
+    recognised here, wait: a parent who chose a filtering DNS must never get the router's DNS instead.
+
+    Owner: SV-Client · Task: T-116
+    """
+    if not isinstance(configurator, SupportsQuickDns):
+        return []
+    local = list(own_addresses) if own_addresses is not None else _local_addresses()
+    connected = configurator.connected_dns(own_addresses if own_addresses is not None else _connected_addresses())
+    static = [server for adapter in connected for server in adapter.static]
+    guids = {normalize_guid(adapter.guid) for adapter in connected}
+    for entry in saved:
+        typed = [server for server in entry.servers if not entry.dhcp and not _is_placeholder(server)]
+        if typed and normalize_guid(entry.interface_guid or "") not in guids:
+            return []
+        static.extend(typed)
+    static = [server for server in static if _usable_static(server)]
+    dhcp = [server for adapter in connected for server in adapter.dhcp]
+    return _remote_addresses(static, local) or _remote_addresses(dhcp, local)
+
+
 class DnsConfigModule(Module):
     """Recheck live adapter settings because new adapters may appear at any time."""
 
@@ -470,12 +521,14 @@ class DnsConfigModule(Module):
         self._interval_sec = interval_sec
         self._wait_interval = wait_interval
         self._loop_task: asyncio.Task[None] | None = None
+        self._quick_task: asyncio.Task[None] | None = None
         self._write_task: asyncio.Task[None] | None = None
         # What the last pass learned. `health()` only reads this: asking Windows for the adapters
         # is a PowerShell call of several seconds, far more than the Supervisor's health timeout.
         self._drift = False
         self._first_pass = asyncio.Event()
         self._upstreams_known = False  # the guard starts with no resolver to forward to (T-116)
+        self._full_reads = 0  # lets the quick read see that a full read ended while it was running
 
     async def start(self) -> None:
         """Start the loop and return at once; the first pass runs in the background.
@@ -487,6 +540,33 @@ class DnsConfigModule(Module):
         if self._loop_task is not None:
             raise RuntimeError("dns_config_already_started")
         self._loop_task = asyncio.create_task(self._run(), name="dns-config")
+        if isinstance(self.configurator, SupportsQuickDns):
+            self._quick_task = asyncio.create_task(self._quick_start(), name="dns-config-quick")
+
+    async def _quick_start(self) -> None:
+        """Let the guard forward within moments of a restart, while the full read is still running (T-116).
+
+        After a restart the adapters still point at the guard, so until it knows a resolver no name on the PC
+        resolves. This only hands over resolvers and changes nothing on the PC; the full read then decides.
+        """
+        while not self._upstreams_known:
+            full_reads = self._full_reads
+            try:
+                servers = await asyncio.to_thread(self._read_quick)
+            except OSError:  # a key can vanish while Windows brings the network up: ask again
+                servers = []
+            except Exception:  # for example an unsafe backup file, which the full read reports
+                log.warning("dns_quick_upstreams_failed")
+                return
+            # A full read that ended meanwhile is newer than this answer, even when it found nothing.
+            if servers and full_reads == self._full_reads:
+                self.upstream_setter(servers)
+                log.info("dns_quick_upstreams", count=len(servers))
+                return
+            await asyncio.sleep(QUICK_RETRY_S)
+
+    def _read_quick(self) -> list[str]:
+        return quick_upstreams(self.configurator, self.backup.load() or [])
 
     async def wait_first_pass(self) -> None:
         """Wait until the first adapter pass has finished (tests and diagnostics)."""
@@ -507,10 +587,11 @@ class DnsConfigModule(Module):
 
     async def stop(self) -> None:
         """Stop checking without restoring DNS, so a stopped guard fails closed."""
-        if self._loop_task is not None:
-            self._loop_task.cancel()
-            await asyncio.gather(self._loop_task, return_exceptions=True)
-            self._loop_task = None
+        tasks = [task for task in (self._quick_task, self._loop_task) if task is not None]
+        for task in tasks:  # both before the first await, or the loop could start a new write meanwhile
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._quick_task = self._loop_task = None
         await self._wait_for_write()
 
     async def health(self) -> HealthReport:
@@ -567,6 +648,7 @@ class DnsConfigModule(Module):
         self._drift = False
 
     def _use_upstreams(self, servers: list[str]) -> None:
+        self._full_reads += 1
         self.upstream_setter(servers)
         self._upstreams_known = bool(servers)  # none found (no network yet): ask again next pass
         log.info("dns_upstreams", count=len(servers))

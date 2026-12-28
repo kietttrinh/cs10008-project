@@ -2,20 +2,29 @@
 
 import asyncio
 import json
+import socket
 import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from threading import Barrier
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from ogk_agent.modules import dns_config
 from ogk_agent.modules.base import HealthReport
-from ogk_agent.modules.dns_config import DnsBackup, DnsBackupError, DnsConfigModule, restore_adapters, select_upstreams
+from ogk_agent.modules.dns_config import (
+    DnsBackup,
+    DnsBackupError,
+    DnsConfigModule,
+    quick_upstreams,
+    restore_adapters,
+    select_upstreams,
+)
 from ogk_agent.platform.fake.dns_config import FakeDnsConfigurator
-from ogk_agent.platform.ports import AdapterDns
+from ogk_agent.platform.ports import AdapterDns, ConnectedDns
 from ogk_agent.service.event_bus import EventBus
 
 from apps.agent.tests.service.test_dns_guard_module import make_ctx
@@ -556,3 +565,199 @@ async def test_f4_5_no_child_and_no_network_yet_asks_again_next_pass(tmp_path: P
     fake.upstreams = ["192.0.2.53"]
     await module.reconcile_once()
     assert seen == [[], ["192.0.2.53"]]
+
+
+# --- T-116: resolvers from the Registry while the first full read is still running --------------------------------
+
+
+class QuickFake(FakeDnsConfigurator):
+    """A fake that can also answer the quick question, like the Windows one."""
+
+    def __init__(self, *answers: list[ConnectedDns], **kwargs: Any) -> None:
+        super().__init__([AdapterDns(1, "Ethernet", "ipv4", True, True, LOOPBACK)], **kwargs)
+        self.answers = list(answers)
+        self.asked = 0
+        self.release_full_read = threading.Event()
+
+    def connected_dns(self, own_addresses: Sequence[str]) -> list[ConnectedDns]:
+        self.asked += 1
+        return self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+
+    def adapters(self) -> list[AdapterDns]:
+        self.release_full_read.wait(5)  # stands for the slow PowerShell calls
+        return super().adapters()
+
+
+ETHERNET = ConnectedDns("aaaa", static=(), dhcp=("192.0.2.53",))
+
+
+def write_backup(path: Path, *entries: dict[str, Any]) -> list[Any]:
+    file = path / "dns_backup.json"
+    base = {"index": 1, "alias": "LAN", "family": "ipv4", "dhcp": True, "servers": []}
+    file.write_text(json.dumps([{**base, **entry} for entry in entries]), encoding="utf-8")
+    return DnsBackup(file).load() or []
+
+
+async def until(condition: Callable[[], bool]) -> None:
+    async with asyncio.timeout(3):
+        while not condition():  # noqa: ASYNC110 (the condition is plain data, there is no event)
+            await asyncio.sleep(0.01)
+
+
+async def test_f2_3_restart_forwards_before_the_slow_read_ends(tmp_path: Path) -> None:
+    """Seen on the Windows PC: after each restart no name resolved until PowerShell had answered."""
+    fake = QuickFake([ETHERNET], upstreams=["198.51.100.53"])
+    seen: list[list[str]] = []
+    module = module_for(tmp_path, fake, set_upstream=seen.append)
+    await module.start()
+    try:
+        await until(lambda: bool(seen))
+        assert seen == [["192.0.2.53"]]
+        assert not any(call[0] == "set_servers" for call in fake.calls)  # the quick answer never changes the PC
+        fake.release_full_read.set()
+        await module.wait_first_pass()
+        assert seen[-1] == ["198.51.100.53"]  # the full read has the last word
+    finally:
+        fake.release_full_read.set()
+        await module.stop()
+
+
+async def test_f2_3_quick_read_asks_again_until_the_network_is_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(dns_config, "QUICK_RETRY_S", 0.01)
+    fake = QuickFake([], [], [ETHERNET])
+    seen: list[list[str]] = []
+    module = module_for(tmp_path, fake, set_upstream=seen.append)
+    await module.start()
+    try:
+        await until(lambda: bool(seen))
+        assert seen == [["192.0.2.53"]]
+        assert fake.asked == 3
+    finally:
+        fake.release_full_read.set()
+        await module.stop()
+
+
+async def test_f2_3_a_late_quick_answer_does_not_replace_the_full_one(tmp_path: Path) -> None:
+    late = threading.Event()
+
+    class Late(QuickFake):
+        def connected_dns(self, own_addresses: Sequence[str]) -> list[ConnectedDns]:
+            late.wait(5)
+            return super().connected_dns(own_addresses)
+
+    fake = Late([ETHERNET], upstreams=["198.51.100.53"])
+    fake.release_full_read.set()
+    seen: list[list[str]] = []
+    module = module_for(tmp_path, fake, set_upstream=seen.append)
+    await module.start()
+    try:
+        await module.wait_first_pass()
+        late.set()
+        await until(lambda: fake.asked == 1)
+        await asyncio.sleep(0.05)
+        assert seen == [["198.51.100.53"]]
+    finally:
+        late.set()
+        await module.stop()
+
+
+async def test_f2_3_a_late_quick_answer_does_not_replace_an_empty_full_one(tmp_path: Path) -> None:
+    """The network went away during the quick read: its answer is older than "no resolver"."""
+    late = threading.Event()
+
+    class Late(QuickFake):
+        def connected_dns(self, own_addresses: Sequence[str]) -> list[ConnectedDns]:
+            late.wait(5)
+            return super().connected_dns(own_addresses)
+
+    fake = Late([ETHERNET])
+    fake.release_full_read.set()
+    seen: list[list[str]] = []
+    module = module_for(tmp_path, fake, set_upstream=seen.append)
+    await module.start()
+    try:
+        await module.wait_first_pass()
+        late.set()
+        await until(lambda: fake.asked == 1)
+        await asyncio.sleep(0.05)
+        assert seen == [[]]
+    finally:
+        late.set()
+        await module.stop()
+
+
+async def test_f2_3_stop_cancels_the_loop_before_waiting_for_the_quick_read(tmp_path: Path) -> None:
+    module = module_for(tmp_path, QuickFake([]))
+    loop_was_cancelled: list[bool] = []
+    never = asyncio.Event()
+
+    async def quick() -> None:
+        try:
+            await never.wait()
+        finally:
+            assert module._loop_task is not None
+            loop_was_cancelled.append(module._loop_task.cancelling() > 0)
+
+    module._loop_task = asyncio.create_task(never.wait())  # type: ignore[assignment,arg-type]
+    module._quick_task = asyncio.create_task(quick())
+    await asyncio.sleep(0)
+    await module.stop()
+    assert loop_was_cancelled == [True]
+
+
+def test_f2_3_an_unplugged_card_does_not_count_as_connected(monkeypatch: pytest.MonkeyPatch) -> None:
+    address = {"up": "192.0.2.10", "unplugged": "198.51.100.10"}
+    monkeypatch.setattr(
+        dns_config.psutil,
+        "net_if_addrs",
+        lambda: {name: [SimpleNamespace(family=socket.AF_INET, address=ip)] for name, ip in address.items()},
+    )
+    monkeypatch.setattr(
+        dns_config.psutil, "net_if_stats", lambda: {name: SimpleNamespace(isup=name == "up") for name in address}
+    )
+    assert dns_config._connected_addresses() == ["192.0.2.10"]
+
+
+async def test_f2_3_a_failed_quick_read_leaves_the_full_read_alone(tmp_path: Path) -> None:
+    class Broken(QuickFake):
+        def connected_dns(self, own_addresses: Sequence[str]) -> list[ConnectedDns]:
+            raise PermissionError
+
+    fake = Broken([], upstreams=["198.51.100.53"])
+    fake.release_full_read.set()
+    seen: list[list[str]] = []
+    module = module_for(tmp_path, fake, set_upstream=seen.append)
+    await module.start()
+    try:
+        await module.wait_first_pass()
+        assert seen == [["198.51.100.53"]]
+        assert (await module.health()).ok
+    finally:
+        await module.stop()
+
+
+def test_f2_3_quick_upstreams_prefer_a_server_typed_by_hand(tmp_path: Path) -> None:
+    """A parent who chose a filtering DNS must not get the router's DNS instead, not even for a minute."""
+    saved = write_backup(tmp_path, {"dhcp": False, "servers": ["203.0.113.53"], "interface_guid": "{AAAA}"})
+    assert quick_upstreams(QuickFake([ETHERNET]), saved, ["192.0.2.10"]) == ["203.0.113.53"]
+    typed_now = ConnectedDns("aaaa", static=("203.0.113.99",), dhcp=("192.0.2.53",))
+    assert quick_upstreams(QuickFake([typed_now]), saved, ["192.0.2.10"]) == ["203.0.113.99", "203.0.113.53"]
+
+
+@pytest.mark.parametrize("guid", [None, "bbbb"])
+def test_f2_3_quick_upstreams_wait_when_a_typed_server_has_no_known_adapter(tmp_path: Path, guid: str | None) -> None:
+    saved = write_backup(tmp_path, {"dhcp": False, "servers": ["203.0.113.53"], "interface_guid": guid})
+    assert quick_upstreams(QuickFake([ETHERNET]), saved, ["192.0.2.10"]) == []
+
+
+def test_f2_3_quick_upstreams_skip_placeholders_and_own_addresses(tmp_path: Path) -> None:
+    saved = write_backup(
+        tmp_path,
+        {"dhcp": False, "servers": ["fec0:0:0:ffff::1"], "family": "ipv6", "interface_guid": "cccc"},
+        {"dhcp": False, "servers": ["127.0.0.1"], "interface_guid": "dddd"},
+    )
+    shared = ConnectedDns("aaaa", static=(), dhcp=("192.0.2.10", "192.0.2.53"))
+    assert quick_upstreams(QuickFake([shared]), saved, ["192.0.2.10"]) == ["192.0.2.53"]
+    assert quick_upstreams(FakeDnsConfigurator(), saved, ["192.0.2.10"]) == []  # cannot answer quickly

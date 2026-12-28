@@ -139,6 +139,8 @@ uv run python tools/dev.py check
 
 ```powershell
 Set-Location C:\ogk
+Set-TimeZone -Id "SE Asia Standard Time"
+Get-Date   # phải đúng cả ngày lẫn giờ, nếu sai hãy chỉnh lại trước khi chạy tiếp
 New-Item -ItemType Directory C:\ogk-real | Out-Null
 icacls C:\ogk-real /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" /grant:r "*S-1-5-32-544:(OI)(CI)F"
 uv run python apps/agent/devkit/real_server.py prepare --work C:\ogk-real
@@ -163,6 +165,10 @@ uv run python apps/agent/devkit/real_server.py prepare --work C:\ogk-real
 - **JCS (JSON Canonicalization Scheme, RFC 8785):** quy tắc chuẩn hóa dữ liệu JSON thành một chuỗi byte duy nhất (sắp xếp khóa, bỏ khoảng trắng thừa). Trước khi ký số policy hay command bằng thuật toán Ed25519, máy chủ chuẩn hóa nội dung qua JCS để phía agent luôn xác minh chữ ký trên đúng chuỗi byte đó.
 
 **Vì sao thiết kế như vậy:** Lệnh `icacls` được chạy trước khi sinh khóa vì `C:\ogk-real` chứa khóa bí mật và mật khẩu của phụ huynh mẫu. Sau lệnh này, chỉ `SYSTEM` và `Administrators` mới đọc được; tài khoản `kid` không truy cập được.
+
+**Vì sao phải đúng giờ trước:** Chứng chỉ máy chủ chỉ có hiệu lực từ lúc nó được tạo. Nếu đồng hồ đang chạy nhanh hơn 5 phút khi chạy `prepare`, sau này đồng hồ được chỉnh về đúng thì mọi kết nối báo lỗi `certificate is not yet valid`.
+
+**Đừng mở `C:\ogk-real` bằng File Explorer.** Nếu bấm `"Continue"` ở hộp thoại hỏi quyền, Windows cấp thêm quyền vĩnh viễn cho riêng tài khoản của bạn, và bộ cài sẽ không tự gợi ý thư mục kết nối nữa. Hãy xem bằng PowerShell quản trị: `dir C:\ogk-real`.
 
 ### 3.2 Chạy máy chủ để không bị tắt khi "Sign out"
 
@@ -251,7 +257,7 @@ Get-Item dist\OGK-Setup.exe, dist\ogk-service\ogk-service.exe, dist\ogk-tray\ogk
 
 1. **Trang thỏa thuận của phụ huynh.** Gồm 9 mục. Cuộn tiếp trong chính ô đó là toàn văn thông báo riêng tư (`PRIVACY.md`). Hãy tóm tắt cho hội đồng nghe: OGK thu thập gì, không bao giờ thu thập gì, giữ bao lâu, và không có biểu tượng khay thì không áp dụng luật (NT1). Không có lựa chọn nào được chọn sẵn; chọn đồng ý để tiếp tục.
 2. **Tài khoản của con:** chọn `kid` trong danh sách. Tài khoản quản trị hiện mờ, không chọn được; nút `?` ở góc giải thích lý do. Nếu chưa có tài khoản, bấm `"Tạo tài khoản…"` để mở phần cài đặt của Windows, tạo xong quay lại bấm `"Tải lại danh sách"`.
-3. **Thư mục kết nối:** đây là thư mục để OGK *đọc* địa chỉ máy chủ, không phải nơi cài. Bộ cài tự điền `C:\ogk-real\connection` và hiện `https://127.0.0.1:8443`. Nếu ô còn trống, bấm `"Chọn thư mục…"` và chọn thư mục đó.
+3. **Thư mục kết nối:** đây là thư mục để OGK *đọc* địa chỉ máy chủ, không phải nơi cài. Bộ cài tự điền `C:\ogk-real\connection` và hiện `https://127.0.0.1:8443`. Nếu ô còn trống, bấm `"Chọn thư mục…"` và chọn thư mục đó: bộ cài chỉ tự điền khi ngoài `Administrators` và `SYSTEM` không ai ghi được vào thư mục. Để lần sau nó tự điền, chạy `icacls C:\ogk-real /remove:g (whoami) /T` rồi mở lại bộ cài.
 4. **Mã ghép nối:** cố tình nhập sai trước, ví dụ `AAAA-AAAA`, rồi bấm tiếp. Trang tóm tắt cho biết chương trình nằm ở `C:\Program Files\OGK`, dữ liệu ở `C:\ProgramData\OGK`, tài khoản và máy chủ đã chọn. Bấm cài và chờ hết bước sao chép tệp.
 5. **Phải thấy** thông báo mã không đúng `"Mã không đúng. Hãy kiểm tra lại."` ("The code is not correct. Check it and try again.") kèm ô cho nhập lại mã mới. Lúc này nhập mã thật vừa tạo ở mục 5.1.
 6. Hoàn tất ở trang kết thúc.
@@ -689,6 +695,8 @@ Cài Wireshark kèm Npcap theo hướng dẫn ở [`WIRESHARK_LABS.md`](WIRESHAR
 | `kid` cứ đăng nhập vào lại bị khóa ngay | hết giờ trong ngày, đang trong giờ nghỉ theo lịch, hoặc phụ huynh đang bật khóa | dùng lối thoát khẩn cấp ở đầu mục 6 |
 | `rejected gate_closed` | trẻ đang ngồi máy nhưng không có tray đang chạy (như dòng 1 và mục 6.4) | đăng nhập vào `kid`; kiểm tra biểu tượng tray và `Get-Process ogk-tray` |
 | Mất Internet sau khi dừng service | các card mạng vẫn đang trỏ DNS về bộ lọc cục bộ của OGK (cơ chế fail-closed có chủ đích) | chạy `Start-Service OGKService`, hoặc chạy `agent dns-restore` |
+| `certificate is not yet valid` | chứng chỉ được tạo khi đồng hồ máy đang chạy nhanh | chỉnh giờ cho đúng; chờ tới giờ chứng chỉ bắt đầu có hiệu lực, hoặc tạo lại thư mục làm việc (mục 3.1) rồi ghép nối lại |
+| `flags : clock_tamper` | đồng hồ máy lệch hơn 2 phút so với máy chủ | chỉnh giờ cho đúng rồi chạy `Restart-Service OGKService` |
 | `policy_version` không tăng | máy chủ đã tắt, hoặc luật mới giống hệt luật cũ | kiểm tra máy chủ bằng lệnh `curl.exe` ở mục 3.2; nếu trả về `"changed": false` nghĩa là bạn đang xuất bản lại đúng bộ luật cũ |
 | Gặp `HTTP 429` trong console | quá 10 lần đăng nhập/phút, quá 60 yêu cầu/phút, hoặc gửi quá 5 lệnh khẩn cấp liên tiếp | chờ 1 phút; dùng chế độ dấu nhắc tương tác `ogk console` thay vì gọi từng lệnh rời |
 | `"Mã đã được dùng. Hãy tạo mã mới."` / `"Mã đã hết hạn. Hãy tạo mã mới."` ("The code was already used / has expired") | mã ghép nối chỉ sống 10 phút và chỉ dùng một lần | tạo mã mới bằng `ogk code An` |

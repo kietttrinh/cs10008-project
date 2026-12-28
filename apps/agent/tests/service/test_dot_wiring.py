@@ -901,3 +901,12 @@ async def test_t064_resolver_list_spelling_differences_do_not_count_as_a_change(
     module.upstream_setter(["2001:DB8:0:0:0:0:0:53"])  # same address, written differently
     module.upstream_setter(["2001:db8::53", "2001:db8::53"])  # a repeated entry
     assert guard._cache.generation == generation
+
+
+def test_t116_plain_dns_drops_cached_answers_when_the_resolvers_change() -> None:
+    """An answer of the first, provisional resolver must not outlive the switch to a filtering one."""
+    flushed: list[bool] = []
+    set_upstreams = agent_module._upstream_setter(UdpUpstream([]), lambda: flushed.append(True))
+    for servers in (["192.0.2.53"], ["192.0.2.53"], ["203.0.113.53"]):
+        set_upstreams(servers)
+    assert len(flushed) == 2
