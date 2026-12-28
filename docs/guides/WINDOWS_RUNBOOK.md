@@ -303,22 +303,38 @@ nslookup wikipedia.org.
 
 ### T6. Tìm kiếm an toàn (F2.5)
 
-**Làm:** [Kid] `nslookup www.google.com.`, rồi mở Google và tìm một từ bất kỳ.
+**Làm:**
 
-**Phải thấy:** tên `forcesafesearch.google.com`, và Google báo SafeSearch đang bật.
+1. [Web] **Luật** → **Cấu hình nhanh & SafeSearch**: mức lọc là **Nghiêm ngặt**.
+2. [Kid] `nslookup www.google.com.` (phải có `www.`).
+3. [Kid] Đóng hẳn trình duyệt, mở lại, vào `https://www.google.com/safesearch`.
+
+**Phải thấy:** ở bước 2 có tên `forcesafesearch.google.com`; ở bước 3 SafeSearch đang bật và không tắt được.
+
+**Không phải lỗi:** `nslookup google.com.` vẫn ra địa chỉ thường. Tên đó chỉ chuyển hướng sang `www.google.com`, nơi trang tìm kiếm thật sự chạy. Trang kết quả cũng không nhất thiết có chữ SafeSearch, nên hãy xem ở trang của bước 3.
 
 ### T7. Chặn ứng dụng (F2.1, F2.2, NT4)
 
-**Làm:** [Web] **Luật** → **Danh sách ứng dụng**: thêm `game.exe`, nhóm **Trò chơi**, **Chặn**. [Kid] trong PowerShell thường, tạo một "trò chơi" giả từ `PING.EXE` rồi chạy:
+**Làm:**
+
+1. [Web] **Luật** → **Danh sách ứng dụng**: nhập `msedge.exe`, nhóm **Trò chơi**, **Chặn**, bấm **Thêm luật**. Chờ `policy_version` tăng.
+2. [Kid] Mở Microsoft Edge.
+
+**Phải thấy:** Edge bị đóng ngay sau khi mở; cửa sổ của OGK cho biết ứng dụng nào, vì sao và **ai** đặt luật.
+
+**Mở lại:** [Web] bấm **Xóa** ở luật đó.
+
+**Thử với một chương trình khác:** thêm luật `game.exe`, rồi [Kid] mở PowerShell **thường** (tiêu đề không có chữ `Administrator`):
 
 ```powershell
+Set-Location $HOME
 copy C:\Windows\System32\PING.EXE game.exe
 .\game.exe -n 60 127.0.0.1
 ```
 
-**Phải thấy:** lệnh bị dừng trong khoảng 1 giây thay vì chạy 60 giây; cửa sổ cho biết ứng dụng nào, vì sao và **ai** đặt luật.
+Lệnh phải bị dừng trong khoảng 1 giây thay vì chạy 60 giây.
 
-**Nếu sai:** đừng thử bằng chương trình nằm trong `C:\Windows`. OGK cố ý không đóng tệp hệ thống của Windows, kể cả khi có luật.
+**Đừng làm trong cửa sổ quản trị.** Cửa sổ đó mở sẵn ở `C:\WINDOWS\system32`, nên bản sao nằm trong thư mục Windows và thuộc về quản trị viên. OGK cố ý không đóng tệp như vậy, kể cả khi có luật. Nếu lỡ làm, xóa bằng `Remove-Item C:\Windows\System32\game.exe`.
 
 Luật thêm trên web khớp theo **tên tệp**, nên đổi tên tệp sẽ né được. Luật theo mã băm (vẫn chặn khi đổi tên) thêm bằng dòng lệnh, xem phụ lục A.
 
@@ -338,7 +354,7 @@ Nếu chuyển sang **mạng khác**, OGK phải đọc lại toàn bộ card m�
 
 **Nếu sai:** nếu có mạng mà tên miền không phân giải được, chụp kết quả `C:\ogk-test\o d` **trước khi** chạy cứu hộ.
 
-**Lưu ý:** máy gom thời gian theo giờ tròn rồi mới gửi, nên số trên web chậm hơn `used_sec`. Đó không phải lỗi.
+**Web chậm hơn khay là đúng thiết kế.** Khay đọc số ngay trên máy. Web chỉ nhận phần đã chốt: máy chốt vào đầu mỗi giờ (hoặc khi luật đổi, đổi trẻ, dừng dịch vụ), rồi máy chủ tổng hợp 5 phút một lần. Vì vậy web có thể chậm hơn một giờ. Hạn mức và khóa máy luôn tính theo số trên máy, không theo số trên web.
 
 ### T9. Trình duyệt dùng DNS mã hóa (F2.6)
 
