@@ -1,4 +1,4 @@
-<!-- source: docs/05_IMPLEMENTATION.md sha256: 725bd176aaec3fea8763c08ef051a5ff0fc5ae735d70992463dcd0813942f638 — update this file whenever the source changes -->
+<!-- source: docs/05_IMPLEMENTATION.md sha256: c25e8053f88a10d2a9818da20747549c6657a2164e24aadc60b4aa869ffa1d82 — update this file whenever the source changes -->
 # 05 — Detailed implementation guide
 
 > From a blank machine to the demo. Each step has concrete commands, skeleton code and a "Definition of Done". The core has been moved into `packages/` and `apps/` and **its tests already pass** (the originals are still kept in [`reference/`](../../reference/)) (pytest, Linux) for the core: domain (schedule, time counting, clock-tamper protection), DnsGuard (UDP+TCP, pipeline, SafeSearch, cache) and server (idempotent ingest, anti-IDOR, command signing, WebSocket). The parts that call Windows APIs (service, WMI, DPAPI, firewall, tray) are skeletons that **must be tried out on Windows** during implementation.
@@ -676,6 +676,8 @@ Plan per role (Client / Server / UI) and end-of-week demo milestones: [`10_ASSIG
 The whole workflow (issue → branch → PR → review → squash merge → release, 3 machines, conflict handling) is in [`09_TEAM_WORKFLOW.md`](09_TEAM_WORKFLOW.md). Summary: never commit directly to `main`; `feat/T-xxx-…` branches created from issues; Conventional Commits with IDs; small PRs with `Closes #N`; CI `python tools/dev.py check` on ubuntu + windows; 1 CODEOWNER approval; tag `v0.<week>.0` at the end of every week.
 
 ## 7. Server operations
+
+> Full command-by-command guides, followed on a real VPS: [`SERVER_DEPLOY.md`](../guides/SERVER_DEPLOY.md) (server) and [`RELEASE_INSTALLER.md`](../guides/RELEASE_INSTALLER.md) (installer). Where they differ, follow the guides; the text below is a summary.
 
 ```bash
 # systemd unit
