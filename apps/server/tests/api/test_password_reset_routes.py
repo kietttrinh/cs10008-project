@@ -160,7 +160,7 @@ async def test_f5_reset_request_sends_link(
     # No row count here: leaving the block queues the job and the worker may already run it.
     await _drain(app)
     (mail,) = mailer.sent
-    assert (mail.to, mail.purpose, mail.subject) == (EMAIL, "reset", "OGK: reset your password")
+    assert (mail.to, mail.purpose, mail.subject) == (EMAIL, "reset", "[OGK] Password reset request")
     assert LINK.search(mail.body)
     assert await _reset_rows(db) == 1
 

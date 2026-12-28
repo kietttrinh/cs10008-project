@@ -149,7 +149,7 @@ async def test_f5_reset_request_sends_link(
     )
     assert RESET_TTL == timedelta(minutes=5)
     (mail,) = mailer.sent
-    assert (mail.to, mail.purpose, mail.subject) == (EMAIL, "reset", "OGK: reset your password")  # parent's locale
+    assert (mail.to, mail.purpose, mail.subject) == (EMAIL, "reset", "[OGK] Password reset request")  # parent's locale
     link = next(word for word in mail.body.split() if word.startswith(ORIGIN))
     assert link.startswith(f"{ORIGIN}/reset-password#t=")
     assert token_hash(link.split("#t=")[1]) == row.token_hash
