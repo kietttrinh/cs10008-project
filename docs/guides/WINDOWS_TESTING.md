@@ -648,9 +648,9 @@ From the repository root on Windows, run the coordinator tests with the fake pre
 uv run pytest apps/agent/tests/modules/test_lock_coordinator.py -q
 ```
 
-The tests cover state transitions, acknowledgement and unlock races, and the enforcement gate. The coordinator runs in `lock_mode = "overlay"`. T-101 owns relaunch and give-up in both modes.
+The tests cover state transitions, acknowledgement and unlock races, and the enforcement gate. The coordinator runs in `lock_mode = "overlay"` (the default since T-119). T-101 owns relaunch and give-up in both modes.
 
-Once the real tray window is available, use a Windows VM with a Standard child account. Check that the real window appears, terminate the tray and verify that it relaunches and restores the overlay, press Ctrl+Alt+Del while the overlay is up, and verify that approving more time clears the overlay within 5 seconds. These checks require the integrated build.
+Once the real tray window is available, use a Windows VM with a Standard child account. Check that the real window appears, terminate the tray and verify that it relaunches and restores the overlay, press Ctrl+Alt+Del while the overlay is up, and verify that approving more time clears the overlay within 5 seconds. These checks require the integrated build; see also the **T-119** checklist below.
 
 ### T-015 named pipe and tray stand-in
 
@@ -665,7 +665,7 @@ Use the VM's local console (not Remote Desktop: the pipe accepts only the consol
    uv run pytest apps/agent/tests/platform/test_windows_pipe_real.py -q
    ```
 
-2. In an **elevated** PowerShell in the child's console session, prepare a separate data folder with a three-minute quota and one blocked program, then start the agent **without** `--dev-tray`.
+2. In an **elevated** PowerShell in the child's console session, prepare a separate data folder with a three-minute quota and one blocked program (setting `lock_mode = "windows"` explicitly so step 3 exercises `LockNow`), then start the agent **without** `--dev-tray`.
 
    ```powershell
    $env:ProgramData = Join-Path $env:LOCALAPPDATA "OGK-t015"
@@ -675,7 +675,7 @@ Use the VM's local console (not Remote Desktop: the pipe accepts only the consol
    $hash = (Get-FileHash $ping -Algorithm SHA256).Hash.ToLower()
    .\.venv\Scripts\python.exe apps\agent\devkit\sign_policy.py --now --version 1 --quota-weekday 3 --quota-weekend 3 --block-app "ping.exe:$hash" --force --out "$data"
    $child = (Get-Content -Raw (Join-Path $data "policy.json") | ConvertFrom-Json).body.child_id
-   "child_id = `"$child`"" | Set-Content -Encoding ascii (Join-Path $data "config.toml")
+   "child_id = `"$child`"", 'lock_mode = "windows"' | Set-Content -Encoding ascii (Join-Path $data "config.toml")
    .\.venv\Scripts\python.exe -m ogk_agent.service debug
    ```
 
@@ -693,7 +693,7 @@ Use the VM's local console (not Remote Desktop: the pipe accepts only the consol
 
 7. Other session (needs a second local account): with no stand-in running, switch user without signing the child out and run the stand-in from the child's background session (for example from a scheduled task or a delayed start). Expect no `connected` state to last and `pipe_session_refused` in `agent.log`.
 
-8. Overlay mode: add `lock_mode = "overlay"` on a new line of `config.toml`, sign the policy again with `--version 2`, and restart both. Expect `received=lock_screen` instead of `received=lock`; the stand-in only acknowledges, so nothing is drawn or locked. Use the T-101 checklist to verify replacement after loss of the tray.
+8. Overlay mode (default): change the existing `lock_mode = "windows"` line in `config.toml` to `lock_mode = "overlay"` (do not add a second `lock_mode` line), sign the policy again with `--version 2`, and restart both. Expect `received=lock_screen` instead of `received=lock`; the stand-in only acknowledges, so nothing is drawn or locked. Use the T-101 checklist to verify replacement after loss of the tray.
 
 9. Clean shutdown: with the stand-in connected, press Ctrl+C in the agent window. It must exit within a few seconds with no `python.exe` of the agent left, and the stand-in prints `disconnected`. Repeat steps 3 and 9 with the installed service (T-013 scripts) so that the pipe is created by SYSTEM. Finish with `.\.venv\Scripts\python.exe -m ogk_agent.service dns-restore` (same `$env:ProgramData`) and remove the test folder and `game.exe`.
 
@@ -995,6 +995,52 @@ Check that `$data\secrets\refresh_token.bin` exists and a Standard account canno
 ```powershell
 .\.venv\Scripts\python.exe -m ogk_agent.service dns-restore
 ```
+
+### T-119 Default OGK lock screen and service-stall watchdog
+
+**Environment:** Windows 11, installed build (`OGK-Setup.exe`), Standard child account on the local console. None of these checks have been run on Windows yet; record the actual observations in the table below before marking the PR ready.
+
+1. **New pairing, quota ends.**
+   - **Steps:** Pair a PC that has not been paired before (confirm `Select-String 'lock_mode' C:\ProgramData\OGK\config.toml` shows `lock_mode = "overlay"`). Sign in as the Standard child account, set a short quota (or let the quota run out, with a second monitor attached if available), and wait through the 60 s grace period.
+   - **Expected:** The OGK full-screen lock covers every monitor and shows the lock reason, who set the rule, "Ask for more time", emergency numbers (`111`, `113`, `114`, `115`), and the help sites.
+
+2. **Ask for more time, parent approves.**
+   - **Steps:** While the OGK lock screen from check 1 is visible, click "Ask for more time" and submit a request. Approve the request from the parent side (dashboard or `ogk console decide`).
+   - **Expected:** The OGK lock screen closes by itself without typing a Windows password.
+
+3. **Service suspended during a lock (watchdog release and recovery).**
+   - **Steps:** Prepare an elevated tool beforehand (for example a timed PowerShell script using Sysinternals `pssuspend` or a second elevated session) so it can act while the lock covers the desktop. Trigger a lock, then suspend `ogk-service.exe` for 30 s and resume it afterwards while the lock still holds.
+   - **Expected:** While `ogk-service.exe` is suspended, the OGK lock screen closes after about 15 s. After `ogk-service.exe` is resumed, the supervisor replaces the tray and the OGK lock screen returns without any parent action.
+
+4. **Service stopped during a lock.**
+   - **Steps:** Trigger a lock, then stop `OGKService` (e.g. from a pre-armed elevated command `Stop-Service OGKService`).
+   - **Expected:** The OGK lock screen closes at once. Restart `OGKService` afterwards.
+
+5. **Sleep and wake during a lock.**
+   - **Steps:** Trigger a lock, put the PC to sleep, wait briefly, and wake it while the lock still holds.
+   - **Expected:** The OGK lock screen stays visible, or returns within seconds after wake.
+
+6. **Manual backup (`windows` mode) and return to `overlay`.**
+   - **Steps:** As Administrator, run the PowerShell block from `docs/specs/T-119.md` §3.3 (also in `docs/guides/WINDOWS_RUNBOOK.md` §6.2) with `$line = 'lock_mode = "windows"'`, verify `Select-String 'lock_mode' C:\ProgramData\OGK\config.toml` prints a single line with `"windows"`, and restart `OGKService`. Trigger a lock. Afterwards, run the same block with `$line = 'lock_mode = "overlay"'` and trigger a lock again.
+   - **Expected:** In `windows` mode, the Windows lock screen appears. After returning to `overlay`, the OGK full-screen lock appears again.
+
+7. **Escape keys and monitor hot-plug during the lock.**
+   - **Steps:** While the OGK lock screen is visible, test `Ctrl+Alt+Del`, then test `Alt+Tab`, the Windows key, `Win+Ctrl+D`, and connecting an external monitor (if available).
+   - **Expected:** `Ctrl+Alt+Del` always works. Record the exact observed behaviour for `Alt+Tab`, the Windows key, `Win+Ctrl+D`, and connecting a monitor.
+
+**Results (Windows 11, installed build, Standard account):**
+
+- Windows build (`winver`): `________________` · Commit (`git log --oneline -1`): `________________` · Date / Tester: `________________`
+
+| # | Check | Observed result | Pass / Fail |
+|---|---|---|---|
+| 1 | New pairing, quota ends (all monitors, reason, 111/113/114/115, help sites) | | |
+| 2 | Ask for more time, parent approves (lock closes) | | |
+| 3 | Suspend `ogk-service.exe` 30 s (closes ~15 s), resume (lock returns) | | |
+| 4 | Stop `OGKService` during lock (closes at once) | | |
+| 5 | Sleep and wake during lock (stays or returns within seconds) | | |
+| 6 | Switch to `windows` backup, then return to `overlay` | | |
+| 7 | `Ctrl+Alt+Del` works; record `Alt+Tab`, Win key, `Win+Ctrl+D`, hot-plug monitor | | |
 
 ## 5. Known traps
 
