@@ -26,12 +26,12 @@ ALL_CATEGORIES: tuple[str, ...] = (
 _KNOWN_CATEGORIES = frozenset(ALL_CATEGORIES)
 
 _CATEGORY_ICONS: dict[str, str] = {
-    "education": "📚",
-    "entertainment": "🎬",
-    "social": "💬",
-    "games": "🎮",
-    "adult": "ℹ️",
-    "uncategorized": "🌐",
+    "education": "book-open",
+    "entertainment": "film",
+    "social": "message-circle",
+    "games": "gamepad-2",
+    "adult": "info",
+    "uncategorized": "globe",
 }
 
 

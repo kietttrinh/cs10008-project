@@ -6,11 +6,16 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="csrf-token" content="{{ csrf_token }}">
   <title>{% block title %}{{ t('app.name') }}{% endblock %}</title>
+  <link rel="icon" type="image/png" href="/web/static/ogk.png">
+  <script src="/web/static/theme_toggle.js"></script>
   <link rel="stylesheet" href="/web/static/dashboard.css">
 </head>
 <body>
   <header class="topbar">
-    <a class="brand" href="{{ urls.home if urls else '/' }}">{{ t('app.name') }}</a>
+    <a class="brand" href="{{ urls.home if urls else '/' }}">
+      <img class="brand-logo" src="/web/static/ogk.png" alt="" width="24" height="24">
+      <span>{{ t('app.name') }}</span>
+    </a>
     {% if not hide_nav %}
     <nav class="nav-links" aria-label="{{ t('dash.nav.label') }}">
       {% if urls.today %}<a class="nav-link" href="{{ urls.today }}" {% if active_nav == 'today' %}aria-current="page"{% endif %}>{{ t('dash.nav.today') }}</a>{% endif %}
@@ -19,49 +24,72 @@
       {% if urls.profiles %}<a class="nav-link" href="{{ urls.profiles }}" {% if active_nav == 'profiles' %}aria-current="page"{% endif %}>{{ t('dash.nav.profiles') }}</a>{% endif %}
     </nav>
     {% endif %}
-    {% if csrf_token %}
-    <div class="lang-switch topbar-lang" role="group" aria-label="{{ t('tray.menu.language') }}">
-      <form class="lang-switch" method="post" action="/web/prefs/locale" data-lang-form>
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <input type="hidden" name="next" value="{{ next_path | default('/login') }}">
-        <button
-          class="lang-pill"
-          type="submit"
-          name="locale"
-          value="vi"
-          aria-pressed="{{ 'true' if lang == 'vi' else 'false' }}"
-          aria-label="{{ t('tray.lang_code.vi') }} — {{ t('dash.lang.switch_vi') }}"
-        >{{ t('tray.lang_code.vi') }}</button>
-        <button
-          class="lang-pill"
-          type="submit"
-          name="locale"
-          value="en"
-          aria-pressed="{{ 'true' if lang == 'en' else 'false' }}"
-          aria-label="{{ t('tray.lang_code.en') }} — {{ t('dash.lang.switch_en') }}"
-        >{{ t('tray.lang_code.en') }}</button>
-      </form>
-    </div>
-    {% if signed_in %}
-    <details class="account-menu">
-      <summary class="lang-pill account-menu-btn" aria-label="{{ account_name or t('dash.nav.account') }}">
-        <svg class="account-menu-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <circle cx="12" cy="8" r="4"></circle>
-          <path d="M4 20c0-4 3.6-7 8-7s8 3 8 7"></path>
-        </svg>
-        <span class="account-menu-label">{{ account_name or t('dash.nav.account') }}</span>
-        <span class="child-picker-caret" aria-hidden="true">▾</span>
-      </summary>
-      <div class="account-menu-list" role="menu" aria-label="{{ t('dash.nav.account') }}">
-        {% if urls and urls.security %}
-        <a class="account-menu-item" role="menuitem" href="{{ urls.security }}" {% if active_nav == 'security' %}aria-current="page"{% endif %}>{{ t('dash.nav.settings') }}</a>
-        <hr class="account-menu-sep">
-        {% endif %}
-        <button class="account-menu-item account-menu-danger" role="menuitem" type="button" data-logout data-err-network="{{ t('dash.err.network') }}">{{ t('dash.nav.logout') }}</button>
+    <div class="topbar-tools">
+      <details class="theme-menu" data-theme-menu>
+        <summary class="lang-pill theme-menu-btn" aria-label="{{ t('tray.theme.menu') }}" title="{{ t('tray.theme.menu') }}">
+          <svg class="theme-icon" data-theme-icon="light" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" hidden>
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+          </svg>
+          <svg class="theme-icon" data-theme-icon="dark" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" hidden>
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"></path>
+          </svg>
+          <svg class="theme-icon" data-theme-icon="system" viewBox="0 0 24 24" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect width="20" height="14" x="2" y="3" rx="2"></rect>
+            <line x1="8" x2="16" y1="21" y2="21"></line>
+            <line x1="12" x2="12" y1="17" y2="21"></line>
+          </svg>
+        </summary>
+        <div class="theme-menu-list" role="menu" aria-label="{{ t('tray.theme.menu') }}">
+          <button class="theme-menu-item" role="menuitemradio" type="button" data-theme-choice="light" aria-checked="false">{{ t('tray.theme.light') }}</button>
+          <button class="theme-menu-item" role="menuitemradio" type="button" data-theme-choice="dark" aria-checked="false">{{ t('tray.theme.dark') }}</button>
+          <button class="theme-menu-item" role="menuitemradio" type="button" data-theme-choice="system" aria-checked="true">{{ t('tray.theme.system') }}</button>
+        </div>
+      </details>
+      {% if csrf_token %}
+      <div class="lang-switch" role="group" aria-label="{{ t('tray.menu.language') }}">
+        <form class="lang-switch" method="post" action="/web/prefs/locale" data-lang-form>
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="next" value="{{ next_path | default('/login') }}">
+          <button
+            class="lang-pill"
+            type="submit"
+            name="locale"
+            value="vi"
+            aria-pressed="{{ 'true' if lang == 'vi' else 'false' }}"
+            aria-label="{{ t('tray.lang_code.vi') }} — {{ t('dash.lang.switch_vi') }}"
+          >{{ t('tray.lang_code.vi') }}</button>
+          <button
+            class="lang-pill"
+            type="submit"
+            name="locale"
+            value="en"
+            aria-pressed="{{ 'true' if lang == 'en' else 'false' }}"
+            aria-label="{{ t('tray.lang_code.en') }} — {{ t('dash.lang.switch_en') }}"
+          >{{ t('tray.lang_code.en') }}</button>
+        </form>
       </div>
-    </details>
-    {% endif %}
-    {% endif %}
+      {% if signed_in %}
+      <details class="account-menu">
+        <summary class="lang-pill account-menu-btn" aria-label="{{ account_name or t('dash.nav.account') }}">
+          <svg class="account-menu-icon" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="8" r="4"></circle>
+            <path d="M4 20c0-4 3.6-7 8-7s8 3 8 7"></path>
+          </svg>
+          <span class="account-menu-label">{{ account_name or t('dash.nav.account') }}</span>
+          <span class="child-picker-caret" aria-hidden="true">▾</span>
+        </summary>
+        <div class="account-menu-list" role="menu" aria-label="{{ t('dash.nav.account') }}">
+          {% if urls and urls.security %}
+          <a class="account-menu-item" role="menuitem" href="{{ urls.security }}" {% if active_nav == 'security' %}aria-current="page"{% endif %}>{{ t('dash.nav.settings') }}</a>
+          <hr class="account-menu-sep">
+          {% endif %}
+          <button class="account-menu-item account-menu-danger" role="menuitem" type="button" data-logout data-err-network="{{ t('dash.err.network') }}">{{ t('dash.nav.logout') }}</button>
+        </div>
+      </details>
+      {% endif %}
+      {% endif %}
+    </div>
   </header>
   <main class="container">
     {% if not hide_nav and layout and layout.children and layout.active_child_id %}

@@ -8,12 +8,13 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from ogk_core.protocol import ipc
-from PySide6.QtCore import Qt, QUrl, Signal
-from PySide6.QtGui import QCloseEvent, QGuiApplication, QKeyEvent, QScreen
+from PySide6.QtCore import QPoint, QSize, Qt, QUrl, Signal
+from PySide6.QtGui import QActionGroup, QCloseEvent, QGuiApplication, QKeyEvent, QScreen
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -21,109 +22,159 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from tray import icons, theme
 from tray.windows.lock_presenter import LockScreenPresenter, LockSnapshot, is_allowed_help_url
 
-_STYLESHEET = """
-QWidget#lockBackdrop {
-    background-color: #0F172A;
-    font-family: "Segoe UI", sans-serif;
-}
-QFrame#lockCard {
-    background-color: #FFFFFF;
-    border: 2px solid #2563EB;
-    border-radius: 18px;
-}
-QFrame#helpSidebar {
-    background-color: #FFFFFF;
-    border: 1px solid #CBD5E1;
-    border-radius: 16px;
-}
-QScrollArea#helpScroll { border: none; background: transparent; }
-QWidget#helpScrollContent { background: transparent; }
-QLabel#brandBadge { font-size: 11pt; font-weight: 700; color: #1E40AF; }
-QPushButton#langPill {
-    background-color: #F1F5F9;
-    color: #334155;
-    border: 1px solid #CBD5E1;
+
+def _build_lock_stylesheet(p: theme.Palette) -> str:
+    return f"""
+QWidget {{ font-family: {theme.FONT_SANS}; }}
+QWidget#lockBackdrop {{
+    background-color: {p.BACKDROP_DARK};
+}}
+QFrame#lockCard {{
+    background-color: {p.SURFACE};
+    border: none;
     border-radius: 8px;
-    padding: 4px 10px;
-    min-height: 30px;
+}}
+QFrame#helpSidebar {{
+    background-color: {p.SURFACE};
+    border: none;
+    border-radius: 8px;
+}}
+QScrollArea#helpScroll {{ border: none; background: transparent; }}
+QWidget#helpScrollContent {{ background: transparent; }}
+QLabel#brandBadge {{ font-size: 11pt; font-weight: 700; color: {p.PRIMARY_TEXT}; }}
+QPushButton#themeBtn {{
+    background-color: {p.SURFACE_ALT};
+    border: none;
+    border-radius: 6px;
+    padding: 4px;
+    min-width: 28px;
+    max-width: 28px;
+    min-height: 28px;
+}}
+QPushButton#themeBtn:hover {{ background-color: {p.TONAL}; }}
+QPushButton#themeBtn:focus {{ border: 2px solid {p.PRIMARY_TEXT}; }}
+QMenu#themeMenu {{
+    background-color: {p.SURFACE};
+    color: {p.INK};
+    border: 1px solid {p.BORDER_SOFT};
+    border-radius: 6px;
+    padding: 4px;
+    font-family: {theme.FONT_SANS};
     font-size: 9pt;
+}}
+QMenu#themeMenu::item {{
+    padding: 6px 12px;
+    border-radius: 4px;
+}}
+QMenu#themeMenu::item:selected {{
+    background-color: {p.TONAL};
+    color: {p.INK};
+}}
+QPushButton#langPill {{
+    background-color: {p.SURFACE_ALT};
+    color: {p.MUTED};
+    border: none;
+    border-radius: 6px;
+    padding: 4px 10px;
+    min-height: 28px;
+    font-family: {theme.FONT_MONO};
+    font-size: 8.5pt;
     font-weight: 700;
-}
-QPushButton#langPill:checked { background-color: #2563EB; color: #FFFFFF; border-color: #2563EB; }
-QPushButton#langPill:focus { border: 2px solid #1E3A8A; }
-QLabel#lockTitle { font-size: 18pt; font-weight: 700; color: #0F172A; }
-QFrame#reasonBox {
-    background-color: #F8FAFC;
-    border: 1px solid #E2E8F0;
-    border-radius: 12px;
-}
-QLabel#reasonTitle { font-size: 11pt; font-weight: 700; color: #0F172A; }
-QLabel#reasonBody { font-size: 10pt; color: #334155; }
-QPushButton#moreTimeBtn {
-    background-color: #2563EB;
+}}
+QPushButton#langPill:hover {{ background-color: {p.TONAL}; color: {p.INK}; }}
+QPushButton#langPill:checked {{
+    background-color: {p.PRIMARY};
     color: #FFFFFF;
-    border: 2px solid transparent;
-    border-radius: 11px;
-    padding: 11px 18px;
-    min-height: 44px;
-    font-size: 10.5pt;
+}}
+QPushButton#langPill:focus {{ border: 2px solid {p.PRIMARY_TEXT}; }}
+QLabel#lockTitle {{ font-size: 17pt; font-weight: 700; color: {p.INK}; }}
+QFrame#reasonBox {{
+    background-color: {p.SURFACE_ALT};
+    border: none;
+    border-radius: 6px;
+}}
+QLabel#reasonTitle {{ font-size: 10.5pt; font-weight: 700; color: {p.INK}; }}
+QLabel#reasonBody {{ font-size: 10pt; color: {p.MUTED}; }}
+QPushButton#moreTimeBtn {{
+    background-color: {p.PRIMARY};
+    color: #FFFFFF;
+    border: none;
+    border-radius: 6px;
+    padding: 10px 18px;
+    min-height: 42px;
+    font-size: 10pt;
     font-weight: 700;
-}
-QPushButton#moreTimeBtn:hover { background-color: #1D4ED8; }
-QPushButton#moreTimeBtn:focus { border: 2px solid #1E3A8A; }
-QLabel#requestStatus {
-    border-radius: 10px;
+}}
+QPushButton#moreTimeBtn:hover {{ background-color: {p.PRIMARY_DARK}; }}
+QPushButton#moreTimeBtn:focus {{ border: 2px solid {p.INK}; }}
+QLabel#requestStatus {{
+    border: none;
+    border-radius: 6px;
     padding: 8px 12px;
     font-size: 9.5pt;
     font-weight: 600;
-}
-QLabel#requestStatus[status="pending"] { background-color: #EFF6FF; color: #1E40AF; border: 1px solid #BFDBFE; }
-QLabel#requestStatus[status="approved"] { background-color: #DCFCE7; color: #166534; border: 1px solid #86EFAC; }
-QLabel#requestStatus[status="rejected"] { background-color: #FEF3C7; color: #92400E; border: 1px solid #FDE68A; }
-QFrame#safetyBox {
-    background-color: #FEF2F2;
-    border: 1px solid #FECACA;
-    border-radius: 12px;
-}
-QLabel#safetyHeading { font-size: 10pt; font-weight: 700; color: #991B1B; }
-QLabel#safetyBody { font-size: 9.5pt; font-weight: 600; color: #7F1D1D; }
-QLabel#helpHeading { font-size: 10pt; font-weight: 700; color: #0F172A; }
-QPushButton#helpChip {
-    background-color: #F8FAFC;
-    color: #1E40AF;
-    border: 1px solid #BFDBFE;
-    border-radius: 9px;
-    padding: 8px 12px;
-    min-height: 40px;
-    font-size: 9.5pt;
+}}
+QLabel#requestStatus[status="pending"] {{ background-color: {p.ICE_BG}; color: {p.PRIMARY_TEXT}; }}
+QLabel#requestStatus[status="approved"] {{ background-color: {p.SUCCESS_BG}; color: {p.SUCCESS_TEXT}; }}
+QLabel#requestStatus[status="rejected"] {{ background-color: {p.WARN_BG}; color: {p.WARN_TEXT}; }}
+QFrame#safetyBox {{
+    background-color: {p.DANGER_BG};
+    border: none;
+    border-radius: 6px;
+}}
+QLabel#safetyHeading {{ font-size: 10pt; font-weight: 700; color: {p.DANGER_TEXT}; }}
+QLabel#safetyBody {{ font-size: 9.5pt; font-weight: 600; color: {p.DANGER_DEEP}; }}
+QLabel#helpHeading {{ font-size: 10pt; font-weight: 700; color: {p.INK}; }}
+QPushButton#helpChip {{
+    background-color: {p.SURFACE_ALT};
+    color: {p.PRIMARY_TEXT};
+    border: none;
+    border-radius: 6px;
+    padding: 8px 10px;
+    min-height: 38px;
+    font-family: {theme.FONT_MONO};
+    font-size: 9pt;
     font-weight: 600;
     text-align: left;
-}
-QPushButton#helpChip:hover { background-color: #EFF6FF; }
-QPushButton#helpChip:checked { background-color: #2563EB; color: #FFFFFF; border-color: #2563EB; }
-QPushButton#helpChip:focus { border: 2px solid #1D4ED8; }
-QFrame#helpPanel {
-    background-color: #FFFFFF;
-    border: 2px solid #2563EB;
-    border-radius: 16px;
-}
-QLabel#helpPanelTitle { font-size: 10.5pt; font-weight: 700; color: #1E3A8A; }
-QLabel#helpPanelBody { font-size: 9.5pt; color: #1E293B; }
-QPushButton#closeHelpBtn {
-    background-color: #F1F5F9;
-    color: #0F172A;
-    border: 1px solid #CBD5E1;
+}}
+QPushButton#helpChip:hover {{ background-color: {p.TONAL}; }}
+QPushButton#helpChip:checked {{
+    background-color: {p.PRIMARY};
+    color: #FFFFFF;
+}}
+QPushButton#helpChip:focus {{ border: 2px solid {p.PRIMARY_TEXT}; }}
+QFrame#helpPanel {{
+    background-color: {p.SURFACE};
+    border: none;
     border-radius: 8px;
+}}
+QLabel#helpPanelTitle {{
+    font-family: {theme.FONT_MONO};
+    font-size: 10.5pt;
+    font-weight: 700;
+    color: {p.PRIMARY_TEXT};
+}}
+QLabel#helpPanelBody {{ font-size: 9.5pt; color: {p.INK}; }}
+QPushButton#closeHelpBtn {{
+    background-color: {p.TONAL};
+    color: {p.INK};
+    border: none;
+    border-radius: 6px;
     padding: 6px 14px;
-    min-height: 36px;
+    min-height: 34px;
     font-size: 9.5pt;
     font-weight: 600;
-}
-QPushButton#closeHelpBtn:hover { background-color: #E2E8F0; }
-QLabel#secondaryNotice { font-size: 13pt; font-weight: 600; color: #CBD5E1; }
+}}
+QPushButton#closeHelpBtn:hover {{ background-color: {p.TONAL_HOVER}; }}
+QLabel#secondaryNotice {{ font-size: 13pt; font-weight: 600; color: {p.BORDER}; }}
 """
+
+
+_STYLESHEET = _build_lock_stylesheet(theme.LIGHT_PALETTE)
+_THEME_ICONS = {"light": "sun", "dark": "moon", "system": "monitor"}
 
 _OVERLAY_FLAGS = Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
 
@@ -163,12 +214,12 @@ def _create_restricted_web_view(parent: QWidget, allowed_fn: Callable[[], tuple[
 class _SecondaryLockCover(QWidget):
     """Calm dark cover for secondary monitors while primary LockScreenWindow is active."""
 
-    def __init__(self, notice: str, screen: QScreen, active_fn: Callable[[], bool]) -> None:
+    def __init__(self, notice: str, screen: QScreen, active_fn: Callable[[], bool], *, dark: bool = False) -> None:
         super().__init__(None)
         self._active_fn = active_fn
         self.setObjectName("lockBackdrop")
         self.setWindowFlags(_OVERLAY_FLAGS)
-        self.setStyleSheet(_STYLESHEET)
+        self.setStyleSheet(_build_lock_stylesheet(theme.palette(dark)))
         lay = QVBoxLayout(self)
         lay.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.notice_label = _plain_label("secondaryNotice", self)
@@ -176,6 +227,9 @@ class _SecondaryLockCover(QWidget):
         self.notice_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.addWidget(self.notice_label)
         self.setGeometry(screen.geometry())
+
+    def apply_theme(self, dark: bool) -> None:
+        theme.apply_stylesheet(self, _build_lock_stylesheet(theme.palette(dark)))
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._active_fn():
@@ -198,6 +252,7 @@ class LockScreenWindow(QWidget):
 
     more_time_clicked = Signal()
     switch_lang_clicked = Signal(str)
+    switch_theme_clicked = Signal(str)
     lock_shown = Signal(int)
 
     def __init__(
@@ -209,6 +264,8 @@ class LockScreenWindow(QWidget):
     ) -> None:
         super().__init__(parent)
         self.presenter = presenter
+        self._dark = False
+        self._theme_mode = "system"
         self._enable_web_view = enable_web_view
         self.setObjectName("lockBackdrop")
         self.setWindowFlags(_OVERLAY_FLAGS)
@@ -241,8 +298,8 @@ class LockScreenWindow(QWidget):
     def _build_lock_card(self) -> QFrame:
         card = QFrame(self)
         card.setObjectName("lockCard")
-        card.setMaximumWidth(560)
-        card.setMinimumWidth(380)
+        card.setMaximumWidth(680)
+        card.setMinimumWidth(520)
 
         col = QVBoxLayout(card)
         col.setContentsMargins(24, 20, 24, 20)
@@ -266,10 +323,34 @@ class LockScreenWindow(QWidget):
 
     def _build_header(self, parent: QWidget) -> QHBoxLayout:
         row = QHBoxLayout()
-        row.setSpacing(8)
+        row.setSpacing(6)
+        self.brand_icon_label = QLabel("", parent)
+        self.brand_icon_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.brand_icon_label.setFixedSize(18, 18)
+        self.brand_icon_label.setPixmap(icons.render_pixmap("shield", 18, theme.PRIMARY))
         self.brand_label = _plain_label("brandBadge", parent, wrap=False)
+        row.addWidget(self.brand_icon_label)
         row.addWidget(self.brand_label)
         row.addStretch()
+        self.theme_menu = QMenu(self)
+        self.theme_menu.setObjectName("themeMenu")
+        self.theme_group = QActionGroup(self.theme_menu)
+        self.theme_actions = {}
+        for mode in ("light", "dark", "system"):
+            act = self.theme_menu.addAction("")
+            act.setCheckable(True)
+            self.theme_group.addAction(act)
+            act.triggered.connect(lambda _c=False, m=mode: self._on_theme_selected(m))
+            self.theme_actions[mode] = act
+
+        self.theme_btn = QPushButton("", parent)
+        self.theme_btn.setObjectName("themeBtn")
+        self.theme_btn.setIcon(icons.render_icon(_THEME_ICONS[self._theme_mode], 14, theme.PRIMARY_DARK))
+        self.theme_btn.setIconSize(QSize(14, 14))
+        self.theme_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.theme_btn.clicked.connect(self._open_theme_menu)
+        row.addWidget(self.theme_btn)
+
         for code in ("vi", "en"):
             btn = QPushButton("", parent)
             btn.setObjectName("langPill")
@@ -339,9 +420,12 @@ class LockScreenWindow(QWidget):
             if item is not None and (widget := item.widget()) is not None:
                 widget.deleteLater()
         self.help_buttons.clear()
+        p = theme.palette(self._dark)
         for idx, domain in enumerate(domains):
-            btn = QPushButton(f"🌐  {domain}", self._help_scroll_content)
+            btn = QPushButton(f" {domain}", self._help_scroll_content)
             btn.setObjectName("helpChip")
+            btn.setIcon(icons.render_icon("globe", 15, p.PRIMARY_TEXT))
+            btn.setIconSize(QSize(15, 15))
             btn.setCheckable(True)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _c=False, d=domain: self._open_help(d))
@@ -411,7 +495,7 @@ class LockScreenWindow(QWidget):
 
     def _apply(self, snap: LockSnapshot) -> None:
         self._rebuild_help_buttons(snap.help_domains)
-        self.brand_label.setText(f"🛡️ {snap.app_name}")
+        self.brand_label.setText(snap.app_name)
         self.title_label.setText(snap.title)
         self.reason_title_label.setText(snap.reason_title)
         self.reason_title_label.setVisible(bool(snap.reason_title))
@@ -434,6 +518,17 @@ class LockScreenWindow(QWidget):
         self.lang_buttons["vi"].setChecked(snap.locale == "vi")
         self.lang_buttons["en"].setText(snap.lang_en_label)
         self.lang_buttons["en"].setChecked(snap.locale == "en")
+        if snap.theme_menu_label:
+            self.theme_btn.setToolTip(snap.theme_menu_label)
+            self.theme_btn.setAccessibleName(snap.theme_menu_label)
+        for mode_key, label in (
+            ("light", snap.theme_light_label),
+            ("dark", snap.theme_dark_label),
+            ("system", snap.theme_system_label),
+        ):
+            if label:
+                self.theme_actions[mode_key].setText(label)
+            self.theme_actions[mode_key].setChecked(mode_key == self._theme_mode)
         for cover in self._secondary_covers:
             cover.notice_label.setText(snap.secondary_notice)
 
@@ -451,7 +546,7 @@ class LockScreenWindow(QWidget):
         for scr in QGuiApplication.screens():
             if primary is not None and scr is primary:
                 continue
-            cover = _SecondaryLockCover(notice, scr, lambda: self.presenter.active)
+            cover = _SecondaryLockCover(notice, scr, lambda: self.presenter.active, dark=self._dark)
             cover.show()
             cover.raise_()
             self._secondary_covers.append(cover)
@@ -485,6 +580,32 @@ class LockScreenWindow(QWidget):
         """Dismiss immediately when the service pipe disconnects (NT1)."""
         self._apply(self.presenter.on_disconnected())
         self.dismiss()
+
+    def _open_theme_menu(self) -> None:
+        self.theme_menu.exec(self.theme_btn.mapToGlobal(QPoint(0, self.theme_btn.height() + 2)))
+
+    def _on_theme_selected(self, mode: str) -> None:
+        self.apply_theme(theme.resolve_is_dark(mode), mode)
+        self.switch_theme_clicked.emit(mode)
+
+    def apply_theme(self, dark: bool, mode: str | None = None) -> None:
+        """Apply Light or Dark solid tonal palette to LockScreenWindow."""
+        self._dark = dark
+        if mode in ("light", "dark", "system"):
+            self._theme_mode = mode
+        p = theme.palette(dark)
+        qss = _build_lock_stylesheet(p)
+        theme.apply_stylesheet(self, qss)
+        theme.apply_stylesheet(self.theme_menu, qss)
+        self.brand_icon_label.setPixmap(icons.render_pixmap("shield", 18, p.PRIMARY_TEXT))
+        self.theme_btn.setIcon(icons.render_icon(_THEME_ICONS.get(self._theme_mode, "monitor"), 14, p.PRIMARY_TEXT))
+        for mode_key, act in self.theme_actions.items():
+            act.setChecked(mode_key == self._theme_mode)
+            act.setIcon(icons.render_icon(_THEME_ICONS[mode_key], 14, p.PRIMARY_TEXT))
+        for btn in self.help_buttons.values():
+            btn.setIcon(icons.render_icon("globe", 15, p.PRIMARY_TEXT))
+        for cover in self._secondary_covers:
+            cover.apply_theme(dark)
 
     def retranslate(self) -> None:
         self._apply(self.presenter.snapshot())

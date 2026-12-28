@@ -54,6 +54,10 @@ def test_nt3_nt5_menu_labels_complete_and_translated():
         "lang_en",
         "lang_short_vi",
         "lang_short_en",
+        "theme_menu",
+        "theme_light",
+        "theme_dark",
+        "theme_system",
     }
     assert labels["more_time"] == "Xin thêm giờ"
     assert labels["lang_vi"] == "Tiếng Việt" and labels["lang_en"] == "English"
@@ -85,8 +89,8 @@ def test_other_messages_have_no_effect_yet():
 
 def test_nt1_popup_snapshot_before_and_after_status():
     for loc, expected_used, expected_badge in (
-        ("vi", "Đã dùng 48 / 90 phút hôm nay", "🟢 Đang dùng máy"),
-        ("en", "Used 48 of 90 minutes today", "🟢 Ready to use"),
+        ("vi", "Đã dùng 48 / 90 phút hôm nay", "Đang dùng máy"),
+        ("en", "Used 48 of 90 minutes today", "Ready to use"),
     ):
         tr = Translator(locale=loc)
         p = TrayPresenter(tr)
@@ -104,6 +108,7 @@ def test_nt1_popup_snapshot_before_and_after_status():
         p.handle(_status(42 * 60, quota_sec=90 * 60))
         snap = p.popup_snapshot()
         assert snap.phase_badge == expected_badge
+        assert snap.phase_icon == "circle-dot"
         assert snap.subtext == expected_used
         assert snap.remaining_pct == 47
         assert not tr.missing, (loc, tr.missing)
@@ -116,7 +121,7 @@ def test_f3_3_popup_segments_split_study_play_other():
     # Breakdown stays hidden until TodayReport arrives; budgets are shown as received.
     before_today = p.popup_snapshot()
     assert before_today.segments == ()
-    assert before_today.budget_labels == ("⏱ Trò chơi: còn 15p",)
+    assert before_today.budget_labels == ("Trò chơi: còn 15p",)
 
     p.handle(
         ipc.TodayReport(
@@ -133,14 +138,14 @@ def test_f3_3_popup_segments_split_study_play_other():
         ("play", 30, None, 333),
         ("other", 9, None, 100),
     ]
-    assert snap.segments[0].label == "📚 Học tập: 40p"
-    assert snap.segments[1].label == "🎮 Chơi: 30p"
-    assert snap.remaining_label == "⚪ Còn lại: 11p"
+    assert snap.segments[0].label == "Học tập: 40p"
+    assert snap.segments[1].label == "Chơi: 30p"
+    assert snap.remaining_label == "Còn lại: 11p"
 
     tr.set_locale("en")
     en_snap = p.popup_snapshot()
-    assert en_snap.segments[0].label == "📚 Study: 40m"
-    assert en_snap.segments[1].label == "🎮 Play: 30m"
-    assert en_snap.budget_labels == ("⏱ Games: 15m left",)
-    assert en_snap.remaining_label == "⚪ Remaining: 11m"
+    assert en_snap.segments[0].label == "Study: 40m"
+    assert en_snap.segments[1].label == "Play: 30m"
+    assert en_snap.budget_labels == ("Games: 15m left",)
+    assert en_snap.remaining_label == "Remaining: 11m"
     assert not tr.missing

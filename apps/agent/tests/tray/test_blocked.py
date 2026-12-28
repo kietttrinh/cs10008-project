@@ -38,7 +38,7 @@ def test_f6_4_blocked_presenter_renders_domain_and_app_vi_en() -> None:
     presenter = BlockedPresenter(tr)
 
     dom_vi = presenter.show(_domain_blocked())
-    assert dom_vi.icon_glyph == "🌐"
+    assert dom_vi.icon_glyph == "globe"
     assert dom_vi.title == "Trang example-game.test bị chặn"
     assert dom_vi.category_label == "Trò chơi"
     assert "Trò chơi" in dom_vi.body and "Mẹ" in dom_vi.body
@@ -55,7 +55,7 @@ def test_f6_4_blocked_presenter_renders_domain_and_app_vi_en() -> None:
     assert not tr.missing
 
     app_en = presenter.show(_app_blocked())
-    assert app_en.icon_glyph == "🧩"
+    assert app_en.icon_glyph == "puzzle"
     assert app_en.title == "minecraft.exe is paused"
     assert app_en.wrong_block_label == "I think this app was blocked by mistake"
     assert "45" in app_en.body and "Bố" in app_en.body
@@ -88,11 +88,11 @@ def test_f6_4_blocked_presenter_renders_schedule_and_quota_vi_en() -> None:
         tr = Translator(locale=loc)
         p = BlockedPresenter(tr)
         s_snap = p.show(sched_msg)
-        assert s_snap.icon_glyph == "🕒"
+        assert s_snap.icon_glyph == "clock"
         assert s_snap.title == exp_sched
         assert s_snap.category_label == ""
         q_snap = p.show(quota_msg)
-        assert q_snap.icon_glyph == "⏳"
+        assert q_snap.icon_glyph == "hourglass"
         assert q_snap.title == exp_quota
         assert q_snap.category_label == ""
         assert not q_snap.can_appeal

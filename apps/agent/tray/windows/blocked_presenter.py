@@ -16,10 +16,10 @@ DEFAULT_DEDUPE_SEC = 5.0
 _MAX_RECENT_KEYS = 64
 
 _KIND_ICONS: dict[str, str] = {
-    "domain": "🌐",
-    "app": "🧩",
-    "quota": "⏳",
-    "schedule": "🕒",
+    "domain": "globe",
+    "app": "puzzle",
+    "quota": "hourglass",
+    "schedule": "clock",
 }
 
 
@@ -81,7 +81,7 @@ class BlockedPresenter:
         """Build a freshly translated snapshot in the active locale."""
         if self.decision is None:
             return BlockedSnapshot(
-                icon_glyph="🌐",
+                icon_glyph="globe",
                 title="",
                 category_label="",
                 body="",
@@ -93,7 +93,7 @@ class BlockedPresenter:
         title, body = render_decision(self.tr, d.model_dump())
         wrong_key = "blocked.app.wrong_block" if d.kind == "app" else "tray.menu.wrong_block"
         return BlockedSnapshot(
-            icon_glyph=_KIND_ICONS.get(d.kind, "🌐"),
+            icon_glyph=_KIND_ICONS.get(d.kind, "globe"),
             title=title,
             category_label=self.tr.t(f"category.{d.category}") if d.category else "",
             body=body,

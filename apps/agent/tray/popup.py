@@ -8,8 +8,9 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 
-from PySide6.QtCore import QRect, QRectF, QSize, Qt
+from PySide6.QtCore import QPoint, QRect, QRectF, QSize, Qt
 from PySide6.QtGui import (
+    QActionGroup,
     QColor,
     QCursor,
     QGuiApplication,
@@ -25,6 +26,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QPushButton,
     QStackedWidget,
     QToolTip,
@@ -32,6 +34,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from tray import icons, theme
 from tray.presenter import BarSegment, PopupSnapshot
 from tray.windows.changes_presenter import ChangesSnapshot
 from tray.windows.changes_window import ChangesView
@@ -40,82 +43,177 @@ from tray.windows.rules_window import RulesView
 from tray.windows.today_presenter import TodaySnapshot
 from tray.windows.today_window import TodayView
 
-_STYLESHEET = """
-QFrame#card {
-    background-color: #FFFFFF;
-    border: 1px solid #CBD5E1;
-    border-radius: 14px;
-    font-family: "Segoe UI", sans-serif;
-}
-QLabel#titleLabel { font-size: 13pt; font-weight: 700; color: #0F172A; }
-QLabel#phasePill {
-    background-color: #EFF6FF;
-    color: #1E40AF;
-    border-radius: 10px;
-    padding: 3px 10px;
-    font-size: 9pt;
-    font-weight: 600;
-}
-QPushButton#langPill {
-    background-color: #F1F5F9;
-    color: #475569;
-    border: 1px solid #CBD5E1;
+
+def _build_popup_stylesheet(p: theme.Palette) -> str:
+    dark = p is theme.DARK_PALETTE
+    study_bg, study_fg = ("#1F4A6D", "#93D2FA") if dark else (p.TONAL, p.PRIMARY_TEXT)
+    play_bg, play_fg = ("#523811", "#F5C77E") if dark else (p.WARN_BG, p.WARN_TEXT)
+    other_bg, other_fg = ("#253E54", "#CFE0EE") if dark else (p.NEUTRAL_TONAL, p.MUTED)
+    return f"""
+QWidget {{ font-family: {theme.FONT_SANS}; }}
+QFrame#card {{
+    background-color: {p.SURFACE};
+    border: 1px solid {p.BORDER_SOFT};
     border-radius: 8px;
-    padding: 3px 8px;
-    font-size: 9pt;
+}}
+QLabel#titleLabel {{ font-size: 13pt; font-weight: 700; color: {p.INK}; }}
+QFrame#phaseBadgeBox {{
+    background-color: {p.NEUTRAL_TONAL};
+    border: none;
+    border-radius: 6px;
+}}
+QFrame#phaseBadgeBox[phase="ACTIVE"] {{ background-color: {p.SUCCESS_BG}; }}
+QFrame#phaseBadgeBox[phase="WARNING"], QFrame#phaseBadgeBox[phase="GRACE"] {{ background-color: {p.WARN_BG}; }}
+QFrame#phaseBadgeBox[phase="LOCKED"] {{ background-color: {p.DANGER_BG}; }}
+QLabel#phasePill {{
+    background-color: transparent;
+    color: {p.MUTED};
+    font-size: 8.5pt;
     font-weight: 600;
-}
-QPushButton#langPill:checked { background-color: #2563EB; color: #FFFFFF; border-color: #2563EB; }
-QFrame#heroCard { background-color: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 10px; }
-QLabel#headlineLabel { font-size: 14pt; font-weight: 700; color: #0F172A; }
-QLabel#subtextLabel { font-size: 9.5pt; color: #475569; }
-QLabel#legendStudy {
-    background-color: #DBEAFE; color: #1E40AF; border-radius: 7px; padding: 2px 7px; font-size: 8.5pt; font-weight: 600;
-}
-QLabel#legendPlay {
-    background-color: #FEF3C7; color: #92400E; border-radius: 7px; padding: 2px 7px; font-size: 8.5pt; font-weight: 600;
-}
-QLabel#legendOther {
-    background-color: #EDE9FE; color: #5B21B6; border-radius: 7px; padding: 2px 7px; font-size: 8.5pt; font-weight: 600;
-}
-QPushButton#primaryBtn {
-    background-color: #2563EB;
+}}
+QLabel#phasePill[phase="ACTIVE"] {{ color: {p.SUCCESS_TEXT}; }}
+QLabel#phasePill[phase="WARNING"], QLabel#phasePill[phase="GRACE"] {{ color: {p.WARN_TEXT}; }}
+QLabel#phasePill[phase="LOCKED"] {{ color: {p.DANGER_TEXT}; }}
+QPushButton#themeBtn {{
+    background-color: {p.SURFACE_ALT};
+    border: none;
+    border-radius: 6px;
+    padding: 4px;
+    min-width: 26px;
+    max-width: 26px;
+    min-height: 24px;
+}}
+QPushButton#themeBtn:hover {{ background-color: {p.TONAL}; }}
+QMenu#themeMenu {{
+    background-color: {p.SURFACE};
+    color: {p.INK};
+    border: 1px solid {p.BORDER_SOFT};
+    border-radius: 6px;
+    padding: 4px;
+    font-family: {theme.FONT_SANS};
+    font-size: 9pt;
+}}
+QMenu#themeMenu::item {{
+    padding: 6px 12px;
+    border-radius: 4px;
+}}
+QMenu#themeMenu::item:selected {{
+    background-color: {p.TONAL};
+    color: {p.INK};
+}}
+QPushButton#langPill {{
+    background-color: {p.SURFACE_ALT};
+    color: {p.MUTED};
+    border: none;
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-family: {theme.FONT_MONO};
+    font-size: 8.5pt;
+    font-weight: 700;
+}}
+QPushButton#langPill:hover {{ background-color: {p.TONAL}; color: {p.INK}; }}
+QPushButton#langPill:checked {{
+    background-color: {p.PRIMARY};
+    color: #FFFFFF;
+}}
+QFrame#heroCard {{
+    background-color: {p.SURFACE_ALT};
+    border: none;
+    border-radius: 8px;
+}}
+QLabel#headlineLabel {{
+    font-family: {theme.FONT_MONO};
+    font-size: 13pt;
+    font-weight: 700;
+    color: {p.INK};
+}}
+QLabel#subtextLabel {{ font-size: 9pt; color: {p.MUTED}; }}
+QLabel#legendStudy {{
+    background-color: {study_bg};
+    color: {study_fg};
+    border: none;
+    border-radius: 5px;
+    padding: 3px 8px;
+    font-family: {theme.FONT_MONO};
+    font-size: 8pt;
+    font-weight: 600;
+}}
+QLabel#legendPlay {{
+    background-color: {play_bg};
+    color: {play_fg};
+    border: none;
+    border-radius: 5px;
+    padding: 3px 8px;
+    font-family: {theme.FONT_MONO};
+    font-size: 8pt;
+    font-weight: 600;
+}}
+QLabel#legendOther {{
+    background-color: {other_bg};
+    color: {other_fg};
+    border: none;
+    border-radius: 5px;
+    padding: 3px 8px;
+    font-family: {theme.FONT_MONO};
+    font-size: 8pt;
+    font-weight: 600;
+}}
+QPushButton#primaryBtn {{
+    background-color: {p.PRIMARY};
     color: #FFFFFF;
     border: none;
-    border-radius: 9px;
-    padding: 8px 12px;
-    font-size: 10pt;
+    border-radius: 6px;
+    padding: 9px 12px;
+    font-size: 9.5pt;
     font-weight: 600;
     text-align: left;
-}
-QPushButton#primaryBtn:hover { background-color: #1D4ED8; }
-QPushButton#secondaryBtn {
-    background-color: #F1F5F9;
-    color: #0F172A;
-    border: 1px solid #E2E8F0;
-    border-radius: 9px;
-    padding: 8px 12px;
-    font-size: 10pt;
-    font-weight: 600;
-    text-align: left;
-}
-QPushButton#secondaryBtn:hover { background-color: #E2E8F0; }
-QPushButton#navRow {
-    background-color: transparent;
-    color: #1E293B;
+}}
+QPushButton#primaryBtn:hover {{ background-color: {p.PRIMARY_DARK}; }}
+QPushButton#secondaryBtn {{
+    background-color: {p.TONAL};
+    color: {p.INK};
     border: none;
-    border-radius: 8px;
-    padding: 8px 10px;
-    font-size: 10pt;
+    border-radius: 6px;
+    padding: 9px 12px;
+    font-size: 9.5pt;
+    font-weight: 600;
     text-align: left;
-}
-QPushButton#navRow:hover { background-color: #F1F5F9; }
-QFrame#divider { background-color: #E2E8F0; max-height: 1px; }
+}}
+QPushButton#secondaryBtn:hover {{ background-color: {p.TONAL_HOVER}; }}
+QPushButton#navRow {{
+    background-color: transparent;
+    color: {p.INK};
+    border: none;
+    border-radius: 6px;
+    padding: 7px 10px;
+    font-size: 9.5pt;
+    font-weight: 500;
+    text-align: left;
+}}
+QPushButton#navRow:hover {{ background-color: {p.SURFACE_ALT}; }}
+QFrame#divider {{ background-color: {p.SURFACE_ALT}; max-height: 1px; }}
 """
 
-_VIEW_ICONS = {"today": "📊", "rules": "📜", "changes": "🔔"}
-_REQ_ICONS = {"more_time": "⏰", "wrong_block": "🙋"}
-_SEGMENT_COLORS = {"study": "#2563EB", "play": "#F59E0B", "other": "#8B5CF6"}
+
+_STYLESHEET = _build_popup_stylesheet(theme.LIGHT_PALETTE)
+_THEME_ICONS = {"light": "sun", "dark": "moon", "system": "monitor"}
+
+
+def _phase_icon_colors(p: theme.Palette) -> dict[str, str]:
+    return {
+        "IDLE": p.MUTED,
+        "ACTIVE": p.SUCCESS_TEXT,
+        "WARNING": p.WARN_TEXT,
+        "GRACE": p.WARN_TEXT,
+        "LOCKED": p.DANGER_TEXT,
+        "SUSPENDED_NO_UI": p.MUTED,
+    }
+
+
+_VIEW_ICONS = {"today": "chart-column", "rules": "scroll-text", "changes": "bell"}
+_REQ_ICONS = {"more_time": "clock", "wrong_block": "hand"}
+_SEGMENT_COLORS = {"study": theme.PRIMARY, "play": "#D97706", "other": theme.SKY}
+_SEGMENT_COLORS_DARK = {"study": theme.PRIMARY, "play": "#F0A94E", "other": theme.SKY}
 _LEGEND_NAMES = {"study": "legendStudy", "play": "legendPlay", "other": "legendOther"}
 
 
@@ -126,8 +224,15 @@ class SegmentedTimeBar(QWidget):
         super().__init__(parent)
         self.segments: tuple[BarSegment, ...] = ()
         self.remaining_label = ""
+        self._track_color = theme.LIGHT_PALETTE.TONAL
+        self._colors = _SEGMENT_COLORS
         self.setFixedHeight(12)
         self.setMouseTracking(True)
+
+    def set_track_color(self, color: str, *, dark: bool = False) -> None:
+        self._track_color = color
+        self._colors = _SEGMENT_COLORS_DARK if dark else _SEGMENT_COLORS
+        self.update()
 
     def set_segments(self, segments: tuple[BarSegment, ...], remaining_label: str = "") -> None:
         self.segments = segments
@@ -169,13 +274,50 @@ class SegmentedTimeBar(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         clip = QPainterPath()
-        clip.addRoundedRect(QRectF(0, 0, w, h), h / 2, h / 2)
+        clip.addRoundedRect(QRectF(0, 0, w, h), 3.0, 3.0)
         painter.setClipPath(clip)
-        painter.fillRect(0, 0, w, h, QColor("#E2E8F0"))
+        painter.fillRect(0, 0, w, h, QColor(self._track_color))
 
         for start, end, seg in self._segment_spans(float(w)):
-            painter.fillRect(QRectF(start, 0, end - start, h), QColor(_SEGMENT_COLORS.get(seg.kind, "#64748B")))
+            painter.fillRect(QRectF(start, 0, end - start, h), QColor(self._colors.get(seg.kind, theme.MUTED)))
         painter.end()
+
+
+def _compute_popup_pos(
+    full: QRect,
+    avail: QRect,
+    icon_rect: QRect,
+    size: QSize,
+    cursor_pos: QPoint | None = None,
+) -> QPoint:
+    """Place the flyout beside whichever screen edge holds the taskbar (bottom/top/left/right)."""
+    w, h = size.width(), size.height()
+    pad_x, pad_y = 12, 8
+    has_icon = icon_rect.width() > 0 and icon_rect.height() > 0
+    anchor = icon_rect.center() if has_icon else (cursor_pos if cursor_pos and full.contains(cursor_pos) else None)
+
+    if avail.top() > full.top():
+        edge = "top"
+    elif avail.bottom() < full.bottom():
+        edge = "bottom"
+    elif avail.left() > full.left():
+        edge = "left"
+    elif avail.right() < full.right():
+        edge = "right"
+    elif anchor is not None and anchor.y() <= avail.top() + max(48, avail.height() // 4):
+        edge = "top"
+    else:
+        edge = "bottom"
+
+    if edge in ("left", "right"):
+        raw_y = anchor.y() - h // 2 if anchor is not None else avail.bottom() - h - pad_y
+        y = max(avail.top() + pad_y, min(raw_y, avail.bottom() - h - pad_y))
+        x = avail.left() + pad_x if edge == "left" else avail.right() - w - pad_x
+        return QPoint(x, y)
+    raw_x = anchor.x() - w // 2 if anchor is not None else avail.right() - w - pad_x
+    x = max(avail.left() + pad_x, min(raw_x, avail.right() - w - pad_x))
+    y = avail.top() + pad_y if edge == "top" else avail.bottom() - h - pad_y
+    return QPoint(x, y)
 
 
 class _AutoSizingStack(QStackedWidget):
@@ -198,11 +340,17 @@ class TrayPopup(QWidget):
         on_view: Callable[[str], object],
         on_request: Callable[[str], object],
         on_switch_lang: Callable[[str], object],
+        on_switch_theme: Callable[[str], object] | None = None,
         app_icon: QIcon | None = None,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._on_view, self._on_request, self._on_switch_lang = on_view, on_request, on_switch_lang
+        self._on_switch_theme = on_switch_theme or (lambda _m: None)
+        self._dark = False
+        self._theme_mode = "system"
+        self._last_phase = "IDLE"
+        self._last_phase_icon = "moon"
         self._app_icon = app_icon if app_icon is not None and not app_icon.isNull() else None
         self._closed_mono = -1.0
         self._last_icon_rect: QRect | None = None
@@ -254,17 +402,51 @@ class TrayPopup(QWidget):
     def _build_header(self) -> QHBoxLayout:
         row = QHBoxLayout()
         row.setSpacing(8)
-        if self._app_icon is not None:
-            icon_lbl = QLabel(self.card)
-            icon_lbl.setPixmap(self._app_icon.pixmap(22, 22))
-            row.addWidget(icon_lbl)
+        self.icon_label = QLabel(self.card)
+        pm = (
+            self._app_icon.pixmap(22, 22)
+            if self._app_icon is not None
+            else icons.render_pixmap("shield", 20, theme.PRIMARY)
+        )
+        self.icon_label.setPixmap(pm)
+        row.addWidget(self.icon_label)
         self.title_label = QLabel("", self.card)
         self.title_label.setObjectName("titleLabel")
-        self.phase_label = QLabel(self.card)
-        self.phase_label.setObjectName("phasePill")
         row.addWidget(self.title_label)
-        row.addWidget(self.phase_label)
+
+        self.phase_badge_box = QFrame(self.card)
+        self.phase_badge_box.setObjectName("phaseBadgeBox")
+        badge_row = QHBoxLayout(self.phase_badge_box)
+        badge_row.setContentsMargins(7, 2, 8, 2)
+        badge_row.setSpacing(5)
+        self.phase_icon_label = QLabel(self.phase_badge_box)
+        self.phase_icon_label.setFixedSize(13, 13)
+        self.phase_label = QLabel(self.phase_badge_box)
+        self.phase_label.setObjectName("phasePill")
+        badge_row.addWidget(self.phase_icon_label)
+        badge_row.addWidget(self.phase_label)
+        row.addWidget(self.phase_badge_box)
+
         row.addStretch()
+        self.theme_menu = QMenu(self)
+        self.theme_menu.setObjectName("themeMenu")
+        self.theme_group = QActionGroup(self.theme_menu)
+        self.theme_actions = {}
+        for mode in ("light", "dark", "system"):
+            act = self.theme_menu.addAction("")
+            act.setCheckable(True)
+            self.theme_group.addAction(act)
+            act.triggered.connect(lambda _c=False, m=mode: self._on_switch_theme(m))
+            self.theme_actions[mode] = act
+
+        self.theme_btn = QPushButton("", self.card)
+        self.theme_btn.setObjectName("themeBtn")
+        self.theme_btn.setIcon(icons.render_icon(_THEME_ICONS[self._theme_mode], 14, theme.PRIMARY_DARK))
+        self.theme_btn.setIconSize(QSize(14, 14))
+        self.theme_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.theme_btn.clicked.connect(self._open_theme_menu)
+        row.addWidget(self.theme_btn)
+
         for code in ("vi", "en"):
             btn = QPushButton("", self.card)
             btn.setObjectName("langPill")
@@ -274,6 +456,9 @@ class TrayPopup(QWidget):
             self.lang_buttons[code] = btn
             row.addWidget(btn)
         return row
+
+    def _open_theme_menu(self) -> None:
+        self.theme_menu.exec(self.theme_btn.mapToGlobal(QPoint(0, self.theme_btn.height() + 2)))
 
     def _build_time_card(self) -> QFrame:
         box = QFrame(self.card)
@@ -310,10 +495,15 @@ class TrayPopup(QWidget):
     def _build_actions(self) -> QVBoxLayout:
         col = QVBoxLayout()
         col.setSpacing(6)
-        for name, obj in (("more_time", "primaryBtn"), ("wrong_block", "secondaryBtn")):
+        for name, obj, icon_color in (
+            ("more_time", "primaryBtn", theme.SURFACE),
+            ("wrong_block", "secondaryBtn", theme.PRIMARY_DARK),
+        ):
             btn = QPushButton(self.card)
             btn.setObjectName(obj)
-            btn.setMinimumHeight(42)
+            btn.setIcon(icons.render_icon(_REQ_ICONS[name], 16, icon_color))
+            btn.setIconSize(QSize(16, 16))
+            btn.setMinimumHeight(40)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _c=False, n=name: self._trigger_request(n))
             self.request_buttons[name] = btn
@@ -326,7 +516,9 @@ class TrayPopup(QWidget):
         for name in ("today", "rules", "changes"):
             btn = QPushButton(self.card)
             btn.setObjectName("navRow")
-            btn.setMinimumHeight(40)
+            btn.setIcon(icons.render_icon(_VIEW_ICONS[name], 16, theme.PRIMARY_DARK))
+            btn.setIconSize(QSize(16, 16))
+            btn.setMinimumHeight(38)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.clicked.connect(lambda _c=False, n=name: self._trigger_view(n))
             self.view_buttons[name] = btn
@@ -424,9 +616,50 @@ class TrayPopup(QWidget):
             if self.isVisible() and self._last_icon_rect is not None:
                 self._place_near(self._last_icon_rect)
 
+    def apply_theme(self, mode: str, dark: bool) -> None:
+        """Apply Light or Dark solid tonal palette across popup, menus, icons, and inline tabs."""
+        self._theme_mode = mode
+        self._dark = dark
+        p = theme.palette(dark)
+        theme.apply_stylesheet(self, _build_popup_stylesheet(p))
+        theme.apply_stylesheet(self.theme_menu, _build_popup_stylesheet(p))
+        self.time_bar.set_track_color(p.TONAL, dark=dark)
+        self.theme_btn.setIcon(icons.render_icon(_THEME_ICONS.get(mode, "monitor"), 14, p.PRIMARY_TEXT))
+        for mode_key, act in self.theme_actions.items():
+            act.setChecked(mode_key == mode)
+            act.setIcon(icons.render_icon(_THEME_ICONS[mode_key], 14, p.PRIMARY_TEXT))
+        if self._app_icon is None:
+            self.icon_label.setPixmap(icons.render_pixmap("shield", 20, p.PRIMARY_TEXT))
+        icon_color = _phase_icon_colors(p).get(self._last_phase, p.MUTED)
+        self.phase_icon_label.setPixmap(icons.render_pixmap(self._last_phase_icon, 13, icon_color))
+        self.request_buttons["more_time"].setIcon(icons.render_icon(_REQ_ICONS["more_time"], 16, "#FFFFFF"))
+        self.request_buttons["wrong_block"].setIcon(icons.render_icon(_REQ_ICONS["wrong_block"], 16, p.PRIMARY_TEXT))
+        for name, btn in self.view_buttons.items():
+            btn.setIcon(icons.render_icon(_VIEW_ICONS[name], 16, p.PRIMARY_TEXT))
+        self.today_view.apply_theme(dark)
+        self.rules_view.apply_theme(dark)
+        self.changes_view.apply_theme(dark)
+
     def refresh(self, snap: PopupSnapshot) -> None:
-        self.title_label.setText(snap.app_name if self._app_icon is not None else f"🛡️ {snap.app_name}")
+        p = theme.palette(self._dark)
+        self._last_phase = snap.phase
+        self._last_phase_icon = snap.phase_icon
+        self.title_label.setText(snap.app_name)
+        icon_color = _phase_icon_colors(p).get(snap.phase, p.MUTED)
+        self.phase_icon_label.setPixmap(icons.render_pixmap(snap.phase_icon, 13, icon_color))
         self.phase_label.setText(snap.phase_badge)
+        for widget in (self.phase_badge_box, self.phase_label):
+            if widget.property("phase") != snap.phase:
+                widget.setProperty("phase", snap.phase)
+                widget.style().unpolish(widget)
+                widget.style().polish(widget)
+        if "theme_menu" in snap.labels:
+            self.theme_btn.setToolTip(snap.labels["theme_menu"])
+            self.theme_btn.setAccessibleName(snap.labels["theme_menu"])
+        for mode_key, act in self.theme_actions.items():
+            if (lbl_key := f"theme_{mode_key}") in snap.labels:
+                act.setText(snap.labels[lbl_key])
+            act.setChecked(mode_key == self._theme_mode)
         self.headline_label.setText(snap.headline)
         self.subtext_label.setText(snap.subtext)
         has_segments = bool(snap.segments)
@@ -440,9 +673,9 @@ class TrayPopup(QWidget):
         self.budgets_label.setText(" · ".join(snap.budget_labels))
         self.budgets_label.setVisible(bool(snap.budget_labels))
         for name, btn in self.request_buttons.items():
-            btn.setText(f"{_REQ_ICONS[name]}  {snap.labels[name]}")
+            btn.setText(f" {snap.labels[name]}")
         for name, btn in self.view_buttons.items():
-            btn.setText(f"{_VIEW_ICONS[name]}  {snap.labels[name]}")
+            btn.setText(f" {snap.labels[name]}")
         for code, btn in self.lang_buttons.items():
             btn.setText(snap.labels[f"lang_short_{code}"])
             btn.setChecked(code == snap.locale)
@@ -477,13 +710,11 @@ class TrayPopup(QWidget):
         )
         if screen is None:
             return
-        avail = screen.availableGeometry()
-        w, h = self.sizeHint().width(), self.sizeHint().height()
-        anchor_x = icon_rect.center().x() - w // 2 if icon_rect.width() > 0 else avail.right() - w - 12
-        x = max(avail.left() + 12, min(anchor_x, avail.right() - w - 12))
-        y = (
-            avail.top() + 8
-            if icon_rect.height() > 0 and icon_rect.bottom() <= avail.top() + 8
-            else avail.bottom() - h - 8
+        pos = _compute_popup_pos(
+            full=screen.geometry(),
+            avail=screen.availableGeometry(),
+            icon_rect=icon_rect,
+            size=self.sizeHint(),
+            cursor_pos=QCursor.pos(),
         )
-        self.move(x, y)
+        self.move(pos)
