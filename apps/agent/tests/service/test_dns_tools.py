@@ -335,6 +335,42 @@ def test_t083_a_failed_apply_says_no_protection_was_removed_and_to_run_it_again(
     assert "secret" not in captured.err and "192.0.2.53" not in captured.err  # NT2: no path, address or raw text
 
 
+@pytest.mark.parametrize("reason", ["doh_apply_timeout", "doh_stage_mismatch", "PowerShell exited with code 1"])
+def test_f2_6_a_failed_apply_prints_the_reason_when_it_is_a_fixed_text(
+    reason: str, program_data: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class Blocker(FakeDohBlocker):
+        def apply(self, endpoints: object, *, allow_proxy: bool = False) -> None:
+            raise RuntimeError(reason)
+
+    assert run_doh_apply(doh_blocker=Blocker(), load_doh_endpoints=lambda _d: FIVE_ENDPOINTS) == 1
+    first, second = capsys.readouterr().err.splitlines()
+    assert first == f"doh_apply_failed reason={reason}"
+    assert second == 'no protection was removed; run "doh-apply" again'
+
+
+def test_f2_6_the_general_code_is_not_repeated_as_its_own_reason(
+    program_data: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class Blocker(FakeDohBlocker):
+        def apply(self, endpoints: object, *, allow_proxy: bool = False) -> None:
+            raise RuntimeError("doh_apply_failed")
+
+    assert run_doh_apply(doh_blocker=Blocker(), load_doh_endpoints=lambda _d: FIVE_ENDPOINTS) == 1
+    assert capsys.readouterr().err.splitlines()[0] == "doh_apply_failed"
+
+
+def test_f2_6_ctrl_c_during_apply_prints_a_message_and_no_traceback(
+    program_data: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class Blocker(FakeDohBlocker):
+        def apply(self, endpoints: object, *, allow_proxy: bool = False) -> None:
+            raise KeyboardInterrupt
+
+    assert run_doh_apply(doh_blocker=Blocker(), load_doh_endpoints=lambda _d: FIVE_ENDPOINTS) == 130
+    assert capsys.readouterr().err == 'doh_apply_interrupted\nrun "doh-apply" again, or "doh-restore" to undo it\n'
+
+
 class _BusyBlocker(FakeDohBlocker):
     """Another `doh-apply` or `doh-restore` holds the writer lock."""
 

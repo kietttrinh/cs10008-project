@@ -344,6 +344,8 @@ Nếu chuyển sang **mạng khác**, OGK phải đọc lại toàn bộ card m�
 
 **Làm:** [QT] `& "C:\Program Files\OGK\ogk-service\ogk-service.exe" doh-apply`. [Kid] đóng hẳn rồi mở lại Firefox, vào Settings, tìm `DNS over HTTPS`.
 
+Trên máy ảo chậm, lệnh có thể mất vài phút. Chờ tới khi in ra `rules=… policies=13`, **đừng bấm Ctrl+C** và đừng chạy lệnh kiểm tra trong lúc chờ. Nếu báo `doh_apply_failed`, chụp cả phần `reason=…` rồi chạy lại.
+
 **Phải thấy:** DNS over HTTPS đang tắt và không bật lại được. `nslookup dns.google.` trả về `0.0.0.0`. Nếu có mã nguồn ở `C:\ogk`, chạy thêm ở [QT] và phải thấy mọi dòng `PASS`:
 
 ```powershell

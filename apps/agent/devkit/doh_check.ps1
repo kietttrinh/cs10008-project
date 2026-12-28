@@ -129,8 +129,9 @@ $ffLockedOk = ($null -ne $ffKey) -and ($ffKey.Locked -eq 1)
 Record-Result -Condition ($ffEnabledOk -and $ffLockedOk) -Description 'Firefox policy HKLM:\SOFTWARE\Policies\Mozilla\Firefox\DNSOverHTTPS has Enabled=0 and Locked=1'
 
 # 4. Windows Defender Firewall rules blocking DoH endpoints.
-$fwRules = @(Get-NetFirewallRule -DisplayName 'OGK block DoH*' -ErrorAction SilentlyContinue)
-Record-Result -Condition ($fwRules.Count -gt 0) -Description 'Firewall rule count for Get-NetFirewallRule -DisplayName "OGK block DoH*" is greater than 0'
+# Only enabled rules block anything: `doh-apply` creates its rules disabled and enables them at the end.
+$fwRules = @(Get-NetFirewallRule -DisplayName 'OGK block DoH*' -ErrorAction SilentlyContinue | Where-Object { $_.Enabled -eq 'True' })
+Record-Result -Condition ($fwRules.Count -gt 0) -Description 'Enabled firewall rules named "OGK block DoH*": more than 0'
 
 # 5. Live DoH probe with curl.exe: must fail (non-zero exit code) within 8 seconds, and fail if curl.exe is missing.
 $curlCmd = Get-Command -Name 'curl.exe' -ErrorAction SilentlyContinue

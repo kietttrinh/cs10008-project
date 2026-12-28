@@ -22,6 +22,7 @@ Owner: SV-Client · Task: T-013
 
 from __future__ import annotations
 
+import re
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -188,6 +189,16 @@ def _dot_server_for_apply(config: AgentConfig, dot_error: str | None) -> str | N
     return None
 
 
+def _safe_reason(exc: Exception) -> str:
+    """Name the cause only if it is one of our fixed texts: other messages can hold paths or addresses.
+
+    Owner: SV-Client · Task: T-116
+    """
+    text = str(exc)
+    fixed = re.fullmatch(r"doh_(?!apply_failed$)[a-z_]{1,40}|PowerShell exited with code -?[0-9]{1,10}", text)
+    return f" reason={text}" if fixed else ""
+
+
 def _run_doh_apply(platform: str, blocker: DohBlocker | None, load_endpoints: EndpointLoader | None) -> int:
     """Load the endpoint list and proxy setting before touching the machine.
 
@@ -204,6 +215,8 @@ def _run_doh_apply(platform: str, blocker: DohBlocker | None, load_endpoints: En
         except ConfigError as exc:  # nothing was changed yet, so there is nothing to restore
             print(_config_code(exc), file=sys.stderr)
             return 1
+        if sys.stdout.isatty():  # a person is watching, and nothing else is printed until the end
+            print("setting the firewall rules; this can take a few minutes, please wait")
         status = doh_apply(
             blocker or _load_doh_blocker(platform),
             endpoints,
@@ -216,9 +229,12 @@ def _run_doh_apply(platform: str, blocker: DohBlocker | None, load_endpoints: En
     except DohBackupError as exc:  # a fixed code, and nothing was changed from the damaged file
         print(_backup_code(exc), file=sys.stderr)
         return 1
-    except Exception:  # Command errors can include paths or addresses in their messages.
+    except KeyboardInterrupt:
+        print('doh_apply_interrupted\nrun "doh-apply" again, or "doh-restore" to undo it', file=sys.stderr)
+        return 130
+    except Exception as exc:
         # Rules are only removed after the new set is verified and enabled, so restoring would only remove protection.
-        print('doh_apply_failed\nno protection was removed; run "doh-apply" again', file=sys.stderr)
+        print(f'doh_apply_failed{_safe_reason(exc)}\nno protection was removed; run "doh-apply" again', file=sys.stderr)
         return 1
     if status is None:  # the apply finished; only the report failed
         print("doh_applied")
