@@ -78,6 +78,11 @@
     {% if vm.registration_open %}
     <a class="btn btn-secondary btn-full" href="/register">{{ t('auth.register.link') }}</a>
     {% endif %}
+    <a class="auth-link" href="/documentation">{{ t('dash.nav.docs') }}</a>
+  </div>
+  {% else %}
+  <div class="auth-links">
+    <a class="auth-link" href="/documentation">{{ t('dash.nav.docs') }}</a>
   </div>
   {% endif %}
 </section>
