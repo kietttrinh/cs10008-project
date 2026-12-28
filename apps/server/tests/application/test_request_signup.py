@@ -119,7 +119,7 @@ async def test_f5_signup_request_sends_link(
         None,
     )
     (mail,) = mailer.sent
-    assert (mail.to, mail.purpose, mail.subject) == (EMAIL, "signup", "OGK: hoàn tất đăng ký")
+    assert (mail.to, mail.purpose, mail.subject) == (EMAIL, "signup", "[OGK] Hoàn tất đăng ký tài khoản")
     link = next(word for word in mail.body.split() if word.startswith(ORIGIN))
     assert link.startswith(f"{ORIGIN}/complete-signup#t=")
     assert token_hash(link.split("#t=")[1]) == row.token_hash  # the mail has the token, the row its hash
