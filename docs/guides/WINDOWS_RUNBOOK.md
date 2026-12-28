@@ -350,7 +350,13 @@ Nếu chuyển sang **mạng khác**, OGK phải đọc lại toàn bộ card m�
 powershell -ExecutionPolicy Bypass -File C:\ogk\apps\agent\devkit\doh_check.ps1
 ```
 
-**Hoàn tác ngay sau khi thử:** chạy lại lệnh đầu với `doh-restore`. Các luật tường lửa này có tác dụng cả khi không có biểu tượng khay, nên không được để lại.
+**Hoàn tác ngay sau khi thử:** [QT]
+
+```powershell
+& "C:\Program Files\OGK\ogk-service\ogk-service.exe" doh-restore
+```
+
+Phải in ra `restored=` kèm số luật đã xóa. Sau đó đóng hẳn rồi mở lại trình duyệt. Lệnh này không gỡ OGK và không đổi DNS của máy. Các luật tường lửa này có tác dụng cả khi không có biểu tượng khay, nên không được để lại.
 
 ### T10. Không có biểu tượng khay thì không kiểm soát (NT1)
 
