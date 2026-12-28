@@ -23,12 +23,12 @@ ALL_CATEGORIES: tuple[str, ...] = (
 )
 
 _CATEGORY_ICONS: dict[str, str] = {
-    "education": "📚",
-    "entertainment": "🎬",
-    "social": "💬",
-    "games": "🎮",
-    "adult": "ℹ️",
-    "uncategorized": "🌐",
+    "education": "book-open",
+    "entertainment": "clapperboard",
+    "social": "message-circle",
+    "games": "gamepad-2",
+    "adult": "info",
+    "uncategorized": "globe",
 }
 
 

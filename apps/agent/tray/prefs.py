@@ -16,6 +16,8 @@ import structlog
 from ogk_core.i18n.translator import DEFAULT, SUPPORTED
 
 log = structlog.get_logger(__name__)
+THEME_MODES = ("light", "dark", "system")
+DEFAULT_THEME = "system"
 
 
 def default_prefs_path() -> Path:
@@ -24,7 +26,7 @@ def default_prefs_path() -> Path:
 
 
 class PrefsStore:
-    """Reads/writes the child's own preferences file. Owner: SV-UI · Task: T-016"""
+    """Reads/writes the child's own preferences file. Owner: SV-UI · Task: T-016, T-073"""
 
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -36,13 +38,7 @@ class PrefsStore:
             return {}
         return data if isinstance(data, dict) else {}
 
-    def load_locale(self) -> str | None:
-        loc = self._read().get("locale")
-        return loc if isinstance(loc, str) and loc in SUPPORTED else None
-
-    def save_locale(self, code: str) -> None:
-        data = self._read()
-        data["locale"] = code
+    def _save_data(self, data: dict[str, object]) -> None:
         tmp_path: Path | None = None
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -61,6 +57,26 @@ class PrefsStore:
             log.warning("prefs.save_failed", error_type=type(exc).__name__)
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
+
+    def load_locale(self) -> str | None:
+        loc = self._read().get("locale")
+        return loc if isinstance(loc, str) and loc in SUPPORTED else None
+
+    def save_locale(self, code: str) -> None:
+        data = self._read()
+        data["locale"] = code
+        self._save_data(data)
+
+    def load_theme(self) -> str:
+        mode = self._read().get("theme")
+        return mode if isinstance(mode, str) and mode in THEME_MODES else DEFAULT_THEME
+
+    def save_theme(self, mode: str) -> None:
+        if mode not in THEME_MODES:
+            return
+        data = self._read()
+        data["theme"] = mode
+        self._save_data(data)
 
 
 def windows_ui_language() -> str | None:

@@ -88,6 +88,10 @@ class LockSnapshot:
     lang_vi_label: str
     lang_en_label: str
     locale: str
+    theme_menu_label: str = ""
+    theme_light_label: str = ""
+    theme_dark_label: str = ""
+    theme_system_label: str = ""
 
 
 class LockScreenPresenter:
@@ -217,4 +221,8 @@ class LockScreenPresenter:
             lang_vi_label=self.tr.t("tray.lang_code.vi"),
             lang_en_label=self.tr.t("tray.lang_code.en"),
             locale=self.tr.locale,
+            theme_menu_label=self.tr.t("tray.theme.menu"),
+            theme_light_label=self.tr.t("tray.theme.light"),
+            theme_dark_label=self.tr.t("tray.theme.dark"),
+            theme_system_label=self.tr.t("tray.theme.system"),
         )

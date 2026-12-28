@@ -1,6 +1,6 @@
 """'My parents' rules' inline tab view — calm NT5/NT4 read-only summary inside TrayPopup.
 
-Owner: SV-UI · Task: T-115
+Owner: SV-UI · Task: T-115, T-073
 """
 
 from __future__ import annotations
@@ -19,42 +19,51 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from tray import icons, theme
 from tray.windows.rules_presenter import CategoryRuleRow, ItemRuleRow, RulesSnapshot, ScheduleDayRow
 
-_RULES_STYLESHEET = """
-QPushButton#backBtn {
-    background-color: #F1F5F9;
-    color: #0F172A;
-    border: 1px solid #CBD5E1;
-    border-radius: 8px;
-    padding: 5px 10px;
-    font-size: 9.5pt;
-    font-weight: 600;
-}
-QPushButton#backBtn:hover { background-color: #E2E8F0; }
-QLabel#rulesTitle { font-size: 11.5pt; font-weight: 700; color: #0F172A; }
-QLabel#rulesMeta { font-size: 8.5pt; color: #64748B; }
-QLabel#emptyLabel { font-size: 9.5pt; color: #64748B; padding: 6px 2px; }
-QScrollArea#rulesScroll { border: none; background: transparent; }
-QWidget#rulesScrollContent { background: transparent; }
-QFrame#rulesSection {
-    background-color: #F8FAFC;
-    border: 1px solid #E2E8F0;
-    border-radius: 9px;
-}
-QLabel#sectionHeading { font-size: 9.5pt; font-weight: 700; color: #0F172A; }
-QLabel#ruleText { font-size: 9pt; color: #1E293B; }
-QLabel#ruleMuted { font-size: 8.5pt; color: #64748B; }
-QLabel#verdictBadge {
+
+def _build_rules_stylesheet(p: theme.Palette) -> str:
+    return f"""
+QWidget {{ font-family: {theme.FONT_SANS}; }}
+QPushButton#backBtn {{
+    background-color: {p.TONAL};
+    color: {p.INK};
+    border: none;
     border-radius: 6px;
-    padding: 1px 7px;
+    padding: 5px 10px;
+    font-size: 9pt;
+    font-weight: 600;
+}}
+QPushButton#backBtn:hover {{ background-color: {p.TONAL_HOVER}; }}
+QLabel#rulesTitle {{ font-size: 11pt; font-weight: 700; color: {p.INK}; }}
+QLabel#rulesMeta {{ font-size: 8.5pt; color: {p.MUTED}; }}
+QLabel#emptyLabel {{ font-size: 9.5pt; color: {p.MUTED}; padding: 6px 2px; }}
+QScrollArea#rulesScroll {{ border: none; background: transparent; }}
+QWidget#rulesScrollContent {{ background: transparent; }}
+QFrame#rulesSection {{
+    background-color: {p.SURFACE_ALT};
+    border: none;
+    border-radius: 7px;
+}}
+QLabel#sectionHeading {{ font-size: 9.5pt; font-weight: 700; color: {p.INK}; }}
+QLabel#ruleText {{ font-size: 9pt; color: {p.INK}; }}
+QLabel#ruleMono {{ font-family: {theme.FONT_MONO}; font-size: 8.5pt; color: {p.INK}; }}
+QLabel#ruleMuted {{ font-size: 8.5pt; color: {p.MUTED}; }}
+QLabel#verdictBadge {{
+    border: none;
+    border-radius: 5px;
+    padding: 2px 7px;
     font-size: 8pt;
     font-weight: 600;
-}
-QLabel#verdictBadge[verdict="allow"] { background-color: #DCFCE7; color: #166534; }
-QLabel#verdictBadge[verdict="limit"] { background-color: #FEF3C7; color: #92400E; }
-QLabel#verdictBadge[verdict="block"] { background-color: #FEE2E2; color: #991B1B; }
+}}
+QLabel#verdictBadge[verdict="allow"] {{ background-color: {p.SUCCESS_BG}; color: {p.SUCCESS_TEXT}; }}
+QLabel#verdictBadge[verdict="limit"] {{ background-color: {p.WARN_BG}; color: {p.WARN_TEXT}; }}
+QLabel#verdictBadge[verdict="block"] {{ background-color: {p.DANGER_BG}; color: {p.DANGER_TEXT}; }}
 """
+
+
+_RULES_STYLESHEET = _build_rules_stylesheet(theme.LIGHT_PALETTE)
 
 
 def _plain(text: str, obj_name: str, parent: QWidget, *, wrap: bool = True) -> QLabel:
@@ -91,21 +100,38 @@ def _build_quota_section(snap: RulesSnapshot, parent: QWidget) -> QFrame:
 def _build_schedule_section(heading: str, rows: tuple[ScheduleDayRow, ...], parent: QWidget) -> QFrame:
     box, col = _make_section(heading, parent)
     for row in rows:
-        col.addWidget(_plain(f"{row.day_label}: {row.hours_text}", "ruleText", box))
+        line = QHBoxLayout()
+        line.setSpacing(8)
+        line.addWidget(_plain(row.day_label, "ruleText", box, wrap=False))
+        line.addStretch()
+        line.addWidget(_plain(row.hours_text, "ruleMono", box, wrap=False))
+        col.addLayout(line)
     return box
 
 
-def _build_categories_section(heading: str, rows: tuple[CategoryRuleRow, ...], parent: QWidget) -> QFrame:
+def _build_categories_section(
+    heading: str,
+    rows: tuple[CategoryRuleRow, ...],
+    icon_color: str,
+    icon_refs: list[tuple[QLabel, str]],
+    parent: QWidget,
+) -> QFrame:
     box, col = _make_section(heading, parent)
     for row in rows:
         line = QHBoxLayout()
         line.setSpacing(6)
-        line.addWidget(_plain(f"{row.icon_glyph} {row.label}", "ruleText", box, wrap=False))
+        ic = QLabel("", box)
+        ic.setTextFormat(Qt.TextFormat.PlainText)
+        ic.setFixedSize(16, 16)
+        ic.setPixmap(icons.render_pixmap(row.icon_glyph, 14, icon_color))
+        icon_refs.append((ic, row.icon_glyph))
+        line.addWidget(ic)
+        line.addWidget(_plain(row.label, "ruleText", box, wrap=False))
         line.addStretch()
         line.addWidget(_verdict_badge(row.verdict_code, row.verdict_label, box))
         col.addLayout(line)
         if row.verdict_code != "block":
-            col.addWidget(_plain(f"   {row.budget_text}", "ruleMuted", box))
+            col.addWidget(_plain(f"     {row.budget_text}", "ruleMuted", box))
     return box
 
 
@@ -129,7 +155,7 @@ def _build_items_section(
     for row in rows:
         line = QHBoxLayout()
         line.setSpacing(6)
-        line.addWidget(_plain(row.subject, "ruleText", box), 1)
+        line.addWidget(_plain(row.subject, "ruleMono", box), 1)
         line.addWidget(_verdict_badge(row.verdict_code, row.verdict_label, box))
         col.addLayout(line)
         col.addWidget(_plain(row.category_label, "ruleMuted", box))
@@ -139,11 +165,13 @@ def _build_items_section(
 
 
 class RulesView(QWidget):
-    """Inline 'My parents' rules' tab inside TrayPopup. Owner: SV-UI · Task: T-115"""
+    """Inline 'My parents' rules' tab inside TrayPopup. Owner: SV-UI · Task: T-115, T-073"""
 
     def __init__(self, on_back: Callable[[], object], parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._on_back = on_back
+        self._dark = False
+        self._category_icons: list[tuple[QLabel, str]] = []
         self.setStyleSheet(_RULES_STYLESHEET)
         self.section_widgets: list[QFrame] = []
 
@@ -186,22 +214,32 @@ class RulesView(QWidget):
         self._content.setObjectName("rulesScrollContent")
         self._sections_layout = QVBoxLayout(self._content)
         self._sections_layout.setContentsMargins(0, 0, 2, 0)
-        self._sections_layout.setSpacing(8)
+        self._sections_layout.setSpacing(6)
         self._sections_layout.addStretch()
 
         self.scroll.setWidget(self._content)
         root.addWidget(self.scroll, 1)
 
     def _clear_sections(self) -> None:
+        self._category_icons.clear()
         for box in self.section_widgets:
             self._sections_layout.removeWidget(box)
             box.setParent(None)
             box.deleteLater()
         self.section_widgets.clear()
 
+    def apply_theme(self, dark: bool) -> None:
+        """Apply Light or Dark solid tonal palette to RulesView and its category icons."""
+        self._dark = dark
+        p = theme.palette(dark)
+        theme.apply_stylesheet(self, _build_rules_stylesheet(p))
+        for lbl, icon_name in self._category_icons:
+            lbl.setPixmap(icons.render_pixmap(icon_name, 14, p.PRIMARY_TEXT))
+
     def refresh(self, snap: RulesSnapshot) -> None:
         """Render the latest translated RulesSnapshot."""
         scroll_pos = self.scroll.verticalScrollBar().value()
+        p = theme.palette(self._dark)
         self.back_btn.setText(f"← {snap.back_label}")
         self.title_label.setText(snap.title)
         self.meta_label.setText(snap.meta_text)
@@ -215,7 +253,15 @@ class RulesView(QWidget):
             sections: list[QFrame] = [_build_quota_section(snap, self._content)]
             if snap.schedule_rows:
                 sections.append(_build_schedule_section(snap.schedule_heading, snap.schedule_rows, self._content))
-            sections.append(_build_categories_section(snap.categories_heading, snap.category_rows, self._content))
+            sections.append(
+                _build_categories_section(
+                    snap.categories_heading,
+                    snap.category_rows,
+                    p.PRIMARY_TEXT,
+                    self._category_icons,
+                    self._content,
+                )
+            )
             sections.append(_build_safesearch_section(snap.safesearch_heading, snap.safesearch_value, self._content))
             sections.append(
                 _build_items_section(

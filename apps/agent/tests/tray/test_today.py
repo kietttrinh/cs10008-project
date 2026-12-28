@@ -85,7 +85,7 @@ def test_f3_3_status_only_budget_rounding_exhausted_and_unknown_budget_key() -> 
     rows = {row.category: row for row in snap.rows}
     assert rows["games"].usage_text == "1 min left"
     assert not rows["games"].show_bar
-    assert rows["adult"].icon_glyph == "ℹ️"
+    assert rows["adult"].icon_glyph == "info"
     assert rows["adult"].usage_text == "0 min left"
     assert rows["adult"].progress_pct == 100 and rows["adult"].show_bar
     assert rows["adult"].subjects_text == ""

@@ -89,7 +89,7 @@ class GracePresenter:
             reason=self._render_reason(),
             done_label=self.tr.t("grace.done"),
             more_time_label=self.tr.t("tray.menu.more_time"),
-            compact_countdown=f"⏳ {self.tr.t('grace.compact_seconds', seconds=self.remaining_sec)}",
+            compact_countdown=self.tr.t("grace.compact_seconds", seconds=self.remaining_sec),
             minimize_tip=self.tr.t("grace.minimize"),
             expand_tip=self.tr.t("grace.expand"),
             remaining_sec=self.remaining_sec,
