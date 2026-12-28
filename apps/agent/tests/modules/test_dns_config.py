@@ -738,6 +738,107 @@ async def test_f2_3_a_failed_quick_read_leaves_the_full_read_alone(tmp_path: Pat
         await module.stop()
 
 
+async def test_f2_3_names_resolve_again_soon_after_the_network_comes_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Seen on the Windows VM: the network dropped for a moment and no name resolved until the next slow read."""
+    monkeypatch.setattr(dns_config, "QUICK_RETRY_S", 0.01)
+    monkeypatch.setattr(dns_config, "QUICK_WATCH_S", 0.01)
+    next_pass = asyncio.Event()
+
+    async def wait_interval(_seconds: float) -> None:
+        await next_pass.wait()
+        next_pass.clear()
+
+    fake = QuickFake([ETHERNET], upstreams=["192.0.2.53"])
+    fake.release_full_read.set()
+    seen: list[list[str]] = []
+    module = module_for(tmp_path, fake, set_upstream=seen.append, wait_interval=wait_interval)
+    await module.start()
+    try:
+        await module.wait_first_pass()
+        await asyncio.sleep(0.05)  # the quick read has settled too
+        fake.answers, fake.upstreams = [[]], []  # the network is gone: the next full read finds no resolver
+        next_pass.set()
+        await until(lambda: seen[-1] == [])
+        fake.answers = [[ETHERNET]]  # it is back, and the next full read is still far away
+        await until(lambda: seen[-1] == ["192.0.2.53"])
+    finally:
+        await module.stop()
+
+
+async def test_f2_3_a_new_network_starts_a_full_read_at_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The quick read never replaces resolvers by itself: it cannot know every server a parent typed by hand."""
+    monkeypatch.setattr(dns_config, "QUICK_WATCH_S", 0.01)
+
+    async def wait_interval(_seconds: float) -> None:
+        await asyncio.Event().wait()  # the next pass never comes by itself
+
+    fake = QuickFake([ETHERNET], upstreams=["198.51.100.53"])
+    fake.release_full_read.set()
+    seen: list[list[str]] = []
+    module = module_for(tmp_path, fake, set_upstream=seen.append, wait_interval=wait_interval)
+    await module.start()
+    try:
+        await module.wait_first_pass()
+        asked = fake.asked
+        await until(lambda: fake.asked > asked + 2)
+        count = len(seen)
+        assert seen[-1] == ["198.51.100.53"]  # nothing changed, so the full answer stays
+        fake.upstreams = ["198.51.100.99"]
+        fake.answers = [[ConnectedDns("bbbb", static=(), dhcp=("203.0.113.53",))]]
+        await until(lambda: seen[-1] == ["198.51.100.99"])
+        asked = fake.asked
+        await until(lambda: fake.asked > asked + 2)
+        assert len(seen) == count + 1  # one full read for one change, and no quick answer in between
+    finally:
+        await module.stop()
+
+
+async def test_f2_3_an_empty_full_read_from_before_the_network_came_back_is_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The full read takes many seconds: the network can come back while it is still running."""
+    monkeypatch.setattr(dns_config, "QUICK_RETRY_S", 0.01)
+    fake = QuickFake([], [], [ETHERNET])  # `upstreams` is empty: this full read finds nothing
+    seen: list[list[str]] = []
+    module = module_for(tmp_path, fake, set_upstream=seen.append)
+    await module.start()
+    try:
+        await until(lambda: bool(seen))
+        fake.release_full_read.set()
+        await module.wait_first_pass()
+        assert seen == [["192.0.2.53"]]
+    finally:
+        fake.release_full_read.set()
+        await module.stop()
+
+
+async def test_f2_3_a_backup_file_in_use_does_not_end_the_quick_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(dns_config, "QUICK_RETRY_S", 0.01)
+    fake = QuickFake([ETHERNET])
+    seen: list[list[str]] = []
+    module = module_for(tmp_path, fake, set_upstream=seen.append)
+    real_load, tries = module.backup.load, 0
+
+    def load() -> Any:
+        nonlocal tries
+        tries += 1
+        if tries < 3:
+            raise DnsBackupError("dns_backup_unreadable") from PermissionError()
+        return real_load()
+
+    monkeypatch.setattr(module.backup, "load", load)
+    await module.start()
+    try:
+        await until(lambda: seen == [["192.0.2.53"]])
+    finally:
+        fake.release_full_read.set()
+        await module.stop()
+
+
 def test_f2_3_quick_upstreams_prefer_a_server_typed_by_hand(tmp_path: Path) -> None:
     """A parent who chose a filtering DNS must not get the router's DNS instead, not even for a minute."""
     saved = write_backup(tmp_path, {"dhcp": False, "servers": ["203.0.113.53"], "interface_guid": "{AAAA}"})

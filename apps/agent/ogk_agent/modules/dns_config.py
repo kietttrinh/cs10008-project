@@ -26,6 +26,7 @@ from ogk_agent.store.atomic import replace_with_retry
 log = structlog.get_logger()
 BACKUP_FILENAME = "dns_backup.json"
 QUICK_RETRY_S = 2.0  # right after boot the network may have no address yet: ask the Registry again
+QUICK_WATCH_S = 5.0  # afterwards: how soon a new or returning network is noticed (the full read takes far longer)
 _LOOPBACK = {"ipv4": ("127.0.0.1",), "ipv6": ("::1",)}
 # What Windows lists as the IPv6 resolvers of an adapter that has none configured (deprecated site-local addresses).
 _WINDOWS_DEFAULT_V6 = frozenset(
@@ -528,7 +529,10 @@ class DnsConfigModule(Module):
         self._drift = False
         self._first_pass = asyncio.Event()
         self._upstreams_known = False  # the guard starts with no resolver to forward to (T-116)
+        self._handed: list[str] = []  # what the guard forwards to now
         self._full_reads = 0  # lets the quick read see that a full read ended while it was running
+        self._quick_answers = 0  # lets a full read see that the quick read helped out while it was running
+        self._recheck = asyncio.Event()  # the network looks different: do the next full read now
 
     async def start(self) -> None:
         """Start the loop and return at once; the first pass runs in the background.
@@ -541,29 +545,37 @@ class DnsConfigModule(Module):
             raise RuntimeError("dns_config_already_started")
         self._loop_task = asyncio.create_task(self._run(), name="dns-config")
         if isinstance(self.configurator, SupportsQuickDns):
-            self._quick_task = asyncio.create_task(self._quick_start(), name="dns-config-quick")
+            self._quick_task = asyncio.create_task(self._watch_quick(), name="dns-config-quick")
 
-    async def _quick_start(self) -> None:
-        """Let the guard forward within moments of a restart, while the full read is still running (T-116).
+    async def _watch_quick(self) -> None:
+        """Keep the guard able to forward between two full reads, which are slow and far apart (T-116).
 
         After a restart the adapters still point at the guard, so until it knows a resolver no name on the PC
-        resolves. This only hands over resolvers and changes nothing on the PC; the full read then decides.
+        resolves. The same happens when the network drops for a moment. This hands over resolvers only while the
+        guard has none, and changes nothing on the PC. When the answer changes (another network), it only asks for
+        a full read at once: that one also knows which servers a parent typed by hand.
         """
-        while not self._upstreams_known:
+        last: list[str] = []
+        while True:
             full_reads = self._full_reads
             try:
                 servers = await asyncio.to_thread(self._read_quick)
             except OSError:  # a key can vanish while Windows brings the network up: ask again
                 servers = []
-            except Exception:  # for example an unsafe backup file, which the full read reports
-                log.warning("dns_quick_upstreams_failed")
-                return
+            except Exception as exc:
+                if not isinstance(exc.__cause__, OSError):  # an unsafe backup file, which the full read reports
+                    log.warning("dns_quick_upstreams_failed")
+                    return
+                servers = []  # the backup is being replaced or scanned right now: ask again
+            if servers and last and servers != last:
+                self._recheck.set()
+            last = servers or last
             # A full read that ended meanwhile is newer than this answer, even when it found nothing.
-            if servers and full_reads == self._full_reads:
-                self.upstream_setter(servers)
+            if servers and not self._handed and full_reads == self._full_reads:
+                self._quick_answers += 1
+                self._hand_over(servers)
                 log.info("dns_quick_upstreams", count=len(servers))
-                return
-            await asyncio.sleep(QUICK_RETRY_S)
+            await asyncio.sleep(QUICK_WATCH_S if self._handed else QUICK_RETRY_S)
 
     def _read_quick(self) -> list[str]:
         return quick_upstreams(self.configurator, self.backup.load() or [])
@@ -583,7 +595,21 @@ class DnsConfigModule(Module):
                 self._drift = True
                 log.warning("dns_reconcile_failed")
             self._first_pass.set()
-            await self._wait_interval(self._interval_sec)
+            await self._wait_for_next_pass()
+
+    async def _wait_for_next_pass(self) -> None:
+        """Wait for the interval, or less when the quick read has seen another network."""
+        waits = [
+            asyncio.ensure_future(self._wait_interval(self._interval_sec)),
+            asyncio.ensure_future(self._recheck.wait()),
+        ]
+        try:
+            await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for wait in waits:
+                wait.cancel()
+            await asyncio.gather(*waits, return_exceptions=True)
+        self._recheck.clear()
 
     async def stop(self) -> None:
         """Stop checking without restoring DNS, so a stopped guard fails closed."""
@@ -615,7 +641,8 @@ class DnsConfigModule(Module):
             # An adapter can still point at the guard until the last removal has been undone, so it
             # must be able to forward. Read outside the lock: `release` must not wait for this.
             try:
-                self._use_upstreams(await asyncio.to_thread(self.read_upstreams))
+                quick_answers = self._quick_answers
+                self._use_upstreams(await asyncio.to_thread(self.read_upstreams), quick_answers)
             except Exception:  # nothing is written here, so a failed read only means: ask again next pass
                 log.warning("dns_upstream_discovery_failed")
         async with self._changing:
@@ -637,13 +664,14 @@ class DnsConfigModule(Module):
         await self._wait_for_write()
         if not (await self.guard_health()).ok:
             return
+        quick_answers = self._quick_answers
         try:
             changes, servers = await asyncio.to_thread(self._prepare)
         except DnsBackupError as exc:
             log.error("dns_backup_failed", code=str(exc))
             raise
         # Before any write: once an adapter points at the guard, the guard must know where to forward (T-116).
-        self._use_upstreams(servers)
+        self._use_upstreams(servers, quick_answers)
         if not (await self.guard_health()).ok:
             return
         if changes:
@@ -652,10 +680,17 @@ class DnsConfigModule(Module):
             await self._wait_for_write()
         self._drift = False
 
-    def _use_upstreams(self, servers: list[str]) -> None:
-        self._full_reads += 1
+    def _hand_over(self, servers: list[str]) -> None:
+        self._handed = servers
         self.upstream_setter(servers)
+
+    def _use_upstreams(self, servers: list[str], quick_answers: int) -> None:
+        """Hand over what a full read found. `quick_answers` is the count from before that read began."""
+        self._full_reads += 1
         self._upstreams_known = bool(servers)  # none found (no network yet): ask again next pass
+        if servers or quick_answers == self._quick_answers:
+            self._hand_over(servers)
+        # Otherwise the read began while the network was away, and the quick read has found it since: keep that.
         log.info("dns_upstreams", count=len(servers))
 
     def read_upstreams(self) -> list[str]:

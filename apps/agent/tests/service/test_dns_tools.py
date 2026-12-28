@@ -5,7 +5,7 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
-from ogk_agent.modules.dns_config import DnsBackup
+from ogk_agent.modules.dns_config import DnsBackup, DnsBackupError
 from ogk_agent.platform.fake.diagnose import FakePortOwnerProbe
 from ogk_agent.platform.fake.dns_config import FakeDnsConfigurator
 from ogk_agent.platform.fake.firewall import FakeDohBlocker
@@ -626,3 +626,33 @@ def test_t082_startup_does_not_load_the_firewall_blocker(monkeypatch: pytest.Mon
     service = FakeServiceEntry()
     assert entry.main(["ogk-service"], platform="win32", load_entry=lambda: service) == 0
     assert service.calls == [("run_under_scm",)]
+
+
+def test_f2_3_dns_restore_without_administrator_rights_says_what_to_do(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Seen on the Windows PC: only a code was printed, so nobody knew that the window was the problem (T-116)."""
+
+    def denied(_path: Path) -> bytes:
+        raise PermissionError("C:\\secret\\path")
+
+    monkeypatch.setattr(Path, "read_bytes", denied)
+    code = entry.main(
+        ["ogk-service", "dns-restore"],
+        platform="win32",
+        dns_configurator=FakeDnsConfigurator(),
+        dns_backup=DnsBackup(tmp_path / "dns_backup.json"),
+    )
+    err = capsys.readouterr().err
+    assert code == 1
+    assert err.startswith("dns_backup_unreadable\n")
+    assert "Run as administrator" in err
+    assert "secret" not in err
+
+
+def test_f2_3_a_file_in_use_is_not_reported_as_missing_rights() -> None:
+    in_use = PermissionError()
+    in_use.winerror = 32  # type: ignore[attr-defined, unused-ignore]
+    error = DnsBackupError("dns_backup_unreadable")
+    error.__cause__ = in_use
+    assert entry._backup_code(error) == "dns_backup_unreadable"

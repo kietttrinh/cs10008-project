@@ -897,6 +897,7 @@ The wizard is Pascal Script and only runs on Windows, so these rows are checked 
 | W15 | In a VMware guest with NAT networking, after `dns_upstreams` is in the log: `nslookup example.com 127.0.0.1` | At least one address, not only the name. The VMware DNS proxy misplaces the EDNS record; the agent asks it again without EDNS |
 | W16 | Display scale 150% or 200%, run setup on a PC that has OGK, then look at the first page and the account page | Every radio button is a full circle; nothing is cut off on the left |
 | W17 | On a connected PC where OGK has already pointed the adapters at itself: `Restart-Service OGKService; Start-Sleep 5; nslookup example.com 127.0.0.1`, then `Get-Content C:\ProgramData\OGK\logs\agent.log -Tail 20`. Repeat with a restart of the PC | An address at once; `dns_quick_upstreams` is in the log before `dns_upstreams`. After a cold boot it may take a few seconds more, until the network has an address |
+| W18 | With `kid` at the console and `dns_upstreams` in the log: disconnect the network for 2 minutes, connect it to the same network again, then `nslookup example.com 127.0.0.1` every few seconds. Repeat by suspending and resuming the VM | An address within about 10 s of Windows having an IP address; `dns_quick_upstreams` appears again in the log if the guard had lost its resolvers |
 
 Afterwards: `net user t116off /delete`, and delete the account made in W4.
 

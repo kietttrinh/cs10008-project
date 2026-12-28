@@ -64,6 +64,8 @@ USE_DEV_SCRIPTS = (
     "Remove-OgkService.ps1 (elevated PowerShell). pywin32's own 'install' registers "
     "pythonservice.exe, which fails with error 1053 inside a uv virtual environment."
 )
+ERROR_SHARING_VIOLATION = 32  # Windows: another program has the file open
+NOT_ELEVATED = 'access denied: open PowerShell with "Run as administrator" and run the command again'
 # The way out that needs no OGK code, so a machine is never left without DNS.
 MANUAL_DNS_FIX = (
     "manual fix, for each adapter shown by 'netsh interface ip show dnsservers':\n"
@@ -151,9 +153,15 @@ _BACKUP_CODES = frozenset(
 
 
 def _backup_code(error: Exception) -> str:
-    """Print only a known fixed code: an error message could carry a path from a wrapped I/O failure."""
+    """Print only a known fixed code: an error message could carry a path from a wrapped I/O failure.
+
+    One cause gets a hint, because the code alone does not lead to it: only administrators may read the backups.
+    """
     text = str(error)
-    return text if text in _BACKUP_CODES else "backup_error"
+    code = text if text in _BACKUP_CODES else "backup_error"
+    cause = error.__cause__
+    in_use = getattr(cause, "winerror", None) == ERROR_SHARING_VIOLATION  # also a PermissionError in Python
+    return f"{code}\n{NOT_ELEVATED}" if isinstance(cause, PermissionError) and not in_use else code
 
 
 def _config_code(error: ConfigError) -> str:
