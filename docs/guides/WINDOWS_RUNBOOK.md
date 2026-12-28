@@ -340,17 +340,20 @@ ogk console quota An 300 300 close-now; Start-Sleep 30; ogk console quota An 300
 
 **Phải thấy:** Màn hình khóa toàn màn hình của OGK hiện lên trong vòng 5 giây kể từ khi policy mới tới máy (dòng A02); nếu vừa đổi luật chưa quá 15 giây trước đó thì phải chờ thêm phần còn lại của 15 giây (mục 6.1). Khi bước vào khung giờ đóng trên lịch mới, máy khóa ngay mà không có 60 giây lưu bài vì đây là giờ nghỉ đã định sẵn, không phải vừa dùng cạn hạn mức. Sau 30 giây, khi khung giờ mở lại, màn hình khóa tự đóng mà không cần nhập mật khẩu Windows.
 
-**Bên trong và chế độ dự phòng màn hình khóa Windows:** Mặc định OGK dùng màn hình khóa toàn màn hình riêng (`lock_mode = "overlay"`), hiển thị lý do khóa, người đặt luật, nút "Xin thêm giờ", các số điện thoại khẩn cấp (`111`, `113`, `114`, `115`) và các trang hỗ trợ thiết yếu (NT6). Vì phiên Windows của trẻ vẫn đang đăng nhập, màn hình khóa tự đóng khi được cộng giờ hoặc mở khóa. Nếu màn hình khóa OGK gặp trục trặc trên một máy, quản trị viên có thể chuyển thủ công sang màn hình khóa của Windows (`lock_mode = "windows"`, không hiển thị các thông tin trên; cả hai chế độ đều cần tray đang chạy). Chạy trong PowerShell quản trị trên máy trẻ:
+**Bên trong và chế độ dự phòng màn hình khóa Windows:** Mặc định OGK dùng màn hình khóa toàn màn hình riêng (`lock_mode = "overlay"`), hiển thị lý do khóa, người đặt luật, nút "Xin thêm giờ", các số điện thoại khẩn cấp (`111`, `113`, `114`, `115`) và các trang hỗ trợ thiết yếu (NT6). Vì phiên Windows của trẻ vẫn đang đăng nhập, màn hình khóa tự đóng khi lý do khóa không còn: hết hạn mức thì cộng giờ là mở, còn đang trong giờ nghỉ theo lịch thì phải dùng lệnh mở khóa hoặc chờ khung giờ mở lại. Nếu màn hình khóa OGK gặp trục trặc trên một máy, quản trị viên có thể chuyển thủ công sang màn hình khóa của Windows (`lock_mode = "windows"`, không hiển thị các thông tin trên; cả hai chế độ đều cần tray đang chạy). Chạy trong PowerShell quản trị trên máy trẻ:
 
 ```powershell
 $line = 'lock_mode = "windows"'
-$file = 'C:\ProgramData\OGK\config.toml'
-$text = [IO.File]::ReadAllText($file)
-$rule = '(?m)^[ \t]*lock_mode[ \t]*=[^\r\n]*'
-if ($text -match $rule) { $text = $text -replace $rule, $line } else { $text = "$line`r`n$text" }
-[IO.File]::WriteAllText($file, $text)    # UTF-8 without BOM, which the service requires
-Select-String 'lock_mode' $file          # must print exactly one line, with the new value
-Restart-Service OGKService
+& {
+  $ErrorActionPreference = 'Stop'          # stop at the first error, so a failed read never empties the file
+  $file = 'C:\ProgramData\OGK\config.toml'
+  $text = [IO.File]::ReadAllText($file)
+  $rule = '(?m)^[ \t]*"?lock_mode"?[ \t]*=[^\r\n]*'
+  if ($text -match $rule) { $text = $text -replace $rule, $line } else { $text = "$line`r`n$text" }
+  [IO.File]::WriteAllText($file, $text)    # UTF-8 without BOM, which the service requires
+  Select-String '^\s*"?lock_mode"?\s*=' $file  # must print exactly one line, with the new value
+  Restart-Service OGKService
+}
 ```
 
 Để quay lại màn hình khóa mặc định của OGK (hoặc chuyển một máy đã ghép nối trước T-119 từ `windows` sang `overlay`), thay dòng đầu tiên thành `$line = 'lock_mode = "overlay"'` rồi chạy lại đúng đoạn lệnh trên. Tài khoản Standard của trẻ không sửa được tệp `config.toml`.
@@ -362,7 +365,7 @@ Restart-Service OGKService
 **Mục đích:** Chứng minh cơ chế trao đổi minh bạch hai chiều giữa trẻ và phụ huynh, kể cả khi trẻ rời máy trước lúc phụ huynh duyệt.
 
 **Làm:**
-1. `[kid]` Nhấp vào biểu tượng khay OGK, chọn `"Xin thêm giờ"` ("Ask for more time"), chọn 30 phút và một lý do, rồi bấm gửi. Trong buổi demo một máy này, hãy gửi khi vẫn còn thời gian sử dụng để cửa sổ `[parent]` không bị màn hình khóa của OGK che khuất. Ở tình huống dùng thật với màn hình khóa mặc định của OGK, trẻ vẫn bấm được nút `"Xin thêm giờ"` ngay trên màn hình khóa và màn hình khóa sẽ tự đóng khi phụ huynh duyệt mà không cần nhập mật khẩu Windows (chỉ ở chế độ dự phòng `windows` mới không có nút này trên màn hình khóa).
+1. `[kid]` Nhấp vào biểu tượng khay OGK, chọn `"Xin thêm giờ"` ("Ask for more time"), chọn 30 phút và một lý do, rồi bấm gửi. Trong buổi demo một máy này, hãy gửi khi vẫn còn thời gian sử dụng để cửa sổ `[parent]` không bị màn hình khóa của OGK che khuất. Ở tình huống dùng thật với màn hình khóa mặc định của OGK, trẻ vẫn bấm được nút `"Xin thêm giờ"` ngay trên màn hình khóa và nếu máy khóa vì hết hạn mức thì màn hình khóa sẽ tự đóng khi phụ huynh duyệt, không cần nhập mật khẩu Windows (chỉ ở chế độ dự phòng `windows` mới không có nút này trên màn hình khóa).
 2. `[parent]` Chạy `ogk console requests An` để lấy mã `id` của yêu cầu đang chờ. Sau đó chạy `ogk console decide An <id> approved` với đúng `id` vừa xem.
 3. `[kid]` Quan sát khay hệ thống.
 

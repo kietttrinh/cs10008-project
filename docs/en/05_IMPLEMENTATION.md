@@ -1,4 +1,4 @@
-<!-- source: docs/05_IMPLEMENTATION.md sha256: 52ebd4e6b36ccdc796234a7651694ccf5824573e9155e426488f3037ebda957a — update this file whenever the source changes -->
+<!-- source: docs/05_IMPLEMENTATION.md sha256: 83cc60a72415462297408422267a5aee77715b6f2354f0c99188847530d1a1bf — update this file whenever the source changes -->
 # 05 — Detailed implementation guide
 
 > From a blank machine to the demo. Each step has concrete commands, skeleton code and a "Definition of Done". The core has been moved into `packages/` and `apps/` and **its tests already pass** (the originals are still kept in [`reference/`](../../reference/)) (pytest, Linux) for the core: domain (schedule, time counting, clock-tamper protection), DnsGuard (UDP+TCP, pipeline, SafeSearch, cache) and server (idempotent ingest, anti-IDOR, command signing, WebSocket). The parts that call Windows APIs (service, WMI, DPAPI, firewall, tray) are skeletons that **must be tried out on Windows** during implementation.
@@ -641,7 +641,7 @@ The gate opens on an accepted `Hello`. A closed gate suspends enforcement (`SUSP
 
 - `QSystemTrayIcon` with the tooltip "42 minutes left today"; menu: *What I used today*, *My parents' rules*, *What my parents changed*, *Ask for more time*, *I think this site was blocked by mistake*.
 - Warnings: `showMessage()` toast; in the last minute: a small always-on-top window in the right corner with a countdown and an "I've saved my work" button.
-- Locking: by default (`lock_mode = "overlay"`), the service sends `ShowLockScreen` and the tray shows the full-screen OGK lock screen and replies with `LockScreenShown`; the tray removes the lock screen after 15 s without a frame from the service. In `lock_mode = "windows"`, the tray calls `ctypes.windll.user32.LockWorkStation()` and the lock repeats while it holds (if the child unlocks during the locked period, the service emits `LockRequested` again immediately, ≤ 1 s).
+- Locking: by default (`lock_mode = "overlay"`), the service sends `ShowLockScreen` and the tray shows the full-screen OGK lock screen and replies with `LockScreenShown`; the tray removes the lock screen after 15 s without a frame from the service, and shows it again once the service recovers if the lock still holds. In `lock_mode = "windows"`, the tray calls `ctypes.windll.user32.LockWorkStation()` and the lock repeats while it holds (if the child unlocks during the locked period, the service emits `LockRequested` again immediately, ≤ 1 s).
 - Idle measurement: `GetLastInputInfo` every 5 s → send `InputActivity`.
 - Child-friendly language: short, positive sentences ("You studied for 45 minutes today, great job!"), illustrative icons for the 6 categories.
 

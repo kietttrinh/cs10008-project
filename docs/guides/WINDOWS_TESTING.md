@@ -695,7 +695,7 @@ Use the VM's local console (not Remote Desktop: the pipe accepts only the consol
 
 8. Overlay mode (default): change the existing `lock_mode = "windows"` line in `config.toml` to `lock_mode = "overlay"` (do not add a second `lock_mode` line), sign the policy again with `--version 2`, and restart both. Expect `received=lock_screen` instead of `received=lock`; the stand-in only acknowledges, so nothing is drawn or locked. Use the T-101 checklist to verify replacement after loss of the tray.
 
-9. Clean shutdown: with the stand-in connected, press Ctrl+C in the agent window. It must exit within a few seconds with no `python.exe` of the agent left, and the stand-in prints `disconnected`. Repeat steps 3 and 9 with the installed service (T-013 scripts) so that the pipe is created by SYSTEM. Finish with `.\.venv\Scripts\python.exe -m ogk_agent.service dns-restore` (same `$env:ProgramData`) and remove the test folder and `game.exe`.
+9. Clean shutdown: with the stand-in connected, press Ctrl+C in the agent window. It must exit within a few seconds with no `python.exe` of the agent left, and the stand-in prints `disconnected`. Repeat steps 3 and 9 with the installed service (T-013 scripts) so that the pipe is created by SYSTEM; first set `lock_mode = "windows"` in `C:\ProgramData\OGK\config.toml` (runbook section 6.2), otherwise step 3 receives `lock_screen` instead of `lock`. Finish with `.\.venv\Scripts\python.exe -m ogk_agent.service dns-restore` (same `$env:ProgramData`) and remove the test folder and `game.exe`.
 
 Paste back: the test results, the stand-in output and the codes found in `agent.log`. Do not paste account names or session numbers.
 
@@ -998,31 +998,58 @@ Check that `$data\secrets\refresh_token.bin` exists and a Standard account canno
 
 ### T-119 Default OGK lock screen and service-stall watchdog
 
-**Environment:** Windows 11, installed build (`OGK-Setup.exe`), Standard child account on the local console. None of these checks have been run on Windows yet; record the actual observations in the table below before marking the PR ready.
+**Environment:** Windows 11, installed build (`OGK-Setup.exe`), Standard child account on the local console. None of these checks have been run on Windows yet. The lock covers every window of the child's session, so **start the command that unlocks before each lock** (runbook section 6), or unlock from a second device. Record the actual observations in the table below before marking the PR ready.
 
 1. **New pairing, quota ends.**
    - **Steps:** Pair a PC that has not been paired before (confirm `Select-String 'lock_mode' C:\ProgramData\OGK\config.toml` shows `lock_mode = "overlay"`). Sign in as the Standard child account, set a short quota (or let the quota run out, with a second monitor attached if available), and wait through the 60 s grace period.
    - **Expected:** The OGK full-screen lock covers every monitor and shows the lock reason, who set the rule, "Ask for more time", emergency numbers (`111`, `113`, `114`, `115`), and the help sites.
 
 2. **Ask for more time, parent approves.**
-   - **Steps:** While the OGK lock screen from check 1 is visible, click "Ask for more time" and submit a request. Approve the request from the parent side (dashboard or `ogk console decide`).
+   - **Steps:** While the OGK lock screen from check 1 is visible, click "Ask for more time" and submit a request. Approve it from a second device (the parent's dashboard on a phone or another computer), because the lock covers the console on this PC.
    - **Expected:** The OGK lock screen closes by itself without typing a Windows password.
 
 3. **Service suspended during a lock (watchdog release and recovery).**
-   - **Steps:** Prepare an elevated tool beforehand (for example a timed PowerShell script using Sysinternals `pssuspend` or a second elevated session) so it can act while the lock covers the desktop. Trigger a lock, then suspend `ogk-service.exe` for 30 s and resume it afterwards while the lock still holds.
-   - **Expected:** While `ogk-service.exe` is suspended, the OGK lock screen closes after about 15 s. After `ogk-service.exe` is resumed, the supervisor replaces the tray and the OGK lock screen returns without any parent action.
+   - **Steps:** In an elevated PowerShell with the runbook's `ogk` function loaded, paste both blocks. Windows has no suspend command, so the first block borrows two undocumented system calls; use it only on the test PC. The script locks, suspends the service for 30 s, resumes it, and opens the schedule again.
+
+     ```powershell
+     $api = '[DllImport("ntdll.dll")] public static extern int NtSuspendProcess(IntPtr h);' +
+            '[DllImport("ntdll.dll")] public static extern int NtResumeProcess(IntPtr h);'
+     Add-Type -Namespace Ogk -Name Nt -MemberDefinition $api
+     ```
+
+     ```powershell
+     & {
+       $ErrorActionPreference = 'Stop'
+       [Diagnostics.Process]::EnterDebugMode()
+       $id = (Get-CimInstance Win32_Service -Filter "Name='OGKService'").ProcessId
+       if (-not $id) { throw 'OGKService is not running' }
+       $h = (Get-Process -Id $id).Handle
+       ogk console quota An 300 300 close-now
+       try {
+         Start-Sleep 25
+         try { "suspend: $([Ogk.Nt]::NtSuspendProcess($h))"; Get-Date; Start-Sleep 30 }
+         finally { "resume: $([Ogk.Nt]::NtResumeProcess($h))"; Get-Date }
+         Start-Sleep 40
+       } finally { ogk console quota An 300 300 }
+     }
+     ```
+   - **Expected:** Both codes are 0. The lock closes 9 to 15 s after the suspend (the count starts at the last status, which can be up to 6 s old). After the resume, a new tray starts and the lock returns without any parent action, then closes when the schedule opens.
 
 4. **Service stopped during a lock.**
-   - **Steps:** Trigger a lock, then stop `OGKService` (e.g. from a pre-armed elevated command `Stop-Service OGKService`).
-   - **Expected:** The OGK lock screen closes at once. Restart `OGKService` afterwards.
+   - **Steps:** Paste as one line in the elevated PowerShell:
+
+     ```powershell
+     ogk console quota An 300 300 close-now; Start-Sleep 25; Stop-Service OGKService; Get-Date; Start-Sleep 15; Start-Service OGKService; Start-Sleep 30; ogk console quota An 300 300
+     ```
+   - **Expected:** The lock closes at once when the service stops. It returns after the service starts and closes when the schedule opens.
 
 5. **Sleep and wake during a lock.**
-   - **Steps:** Trigger a lock, put the PC to sleep, wait briefly, and wake it while the lock still holds.
-   - **Expected:** The OGK lock screen stays visible, or returns within seconds after wake.
+   - **Steps:** Trigger a lock, press Ctrl+Alt+Del and choose Power > Sleep. Wait one minute, then wake the PC. If Windows asks for sign-in, sign in.
+   - **Expected:** The lock is still visible, or returns within seconds.
 
 6. **Manual backup (`windows` mode) and return to `overlay`.**
-   - **Steps:** As Administrator, run the PowerShell block from `docs/specs/T-119.md` §3.3 (also in `docs/guides/WINDOWS_RUNBOOK.md` §6.2) with `$line = 'lock_mode = "windows"'`, verify `Select-String 'lock_mode' C:\ProgramData\OGK\config.toml` prints a single line with `"windows"`, and restart `OGKService`. Trigger a lock. Afterwards, run the same block with `$line = 'lock_mode = "overlay"'` and trigger a lock again.
-   - **Expected:** In `windows` mode, the Windows lock screen appears. After returning to `overlay`, the OGK full-screen lock appears again.
+   - **Steps:** As Administrator, run the PowerShell block from `docs/specs/T-119.md` §3.3 (also in `docs/guides/WINDOWS_RUNBOOK.md` §6.2) with `$line = 'lock_mode = "windows"'`, verify `Select-String 'lock_mode' C:\ProgramData\OGK\config.toml` prints a single line with `"windows"`, and restart `OGKService`. Start a timed unlock, then trigger a lock. Then run the installer again, choose to update OGK, and check that the line still says `"windows"`. Afterwards, run the same block with `$line = 'lock_mode = "overlay"'` and trigger a lock again.
+   - **Expected:** In `windows` mode, the Windows lock screen appears. The update keeps the choice. After returning to `overlay`, the OGK full-screen lock appears again.
 
 7. **Escape keys and monitor hot-plug during the lock.**
    - **Steps:** While the OGK lock screen is visible, test `Ctrl+Alt+Del`, then test `Alt+Tab`, the Windows key, `Win+Ctrl+D`, and connecting an external monitor (if available).
@@ -1036,7 +1063,7 @@ Check that `$data\secrets\refresh_token.bin` exists and a Standard account canno
 |---|---|---|---|
 | 1 | New pairing, quota ends (all monitors, reason, 111/113/114/115, help sites) | | |
 | 2 | Ask for more time, parent approves (lock closes) | | |
-| 3 | Suspend `ogk-service.exe` 30 s (closes ~15 s), resume (lock returns) | | |
+| 3 | Suspend `ogk-service.exe` 30 s (closes in 9 to 15 s), resume (lock returns) | | |
 | 4 | Stop `OGKService` during lock (closes at once) | | |
 | 5 | Sleep and wake during lock (stays or returns within seconds) | | |
 | 6 | Switch to `windows` backup, then return to `overlay` | | |

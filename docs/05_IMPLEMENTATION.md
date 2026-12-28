@@ -634,7 +634,7 @@ Cổng thực thi mở khi nhận `Hello` hợp lệ. Khi cổng đóng, việc 
 
 - `QSystemTrayIcon` với tooltip "Còn 42 phút hôm nay"; menu: *Hôm nay em đã dùng gì*, *Luật của bố mẹ*, *Bố mẹ đã thay đổi gì*, *Xin thêm giờ*, *Con nghĩ trang bị chặn nhầm*.
 - Cảnh báo: toast `showMessage()`; 1 phút cuối: cửa sổ nhỏ góc phải luôn-trên-cùng có đếm ngược và nút "Em lưu bài xong rồi".
-- Khóa: mặc định (`lock_mode = "overlay"`), service gửi `ShowLockScreen`, tray hiện màn hình khóa toàn màn hình của OGK và trả lời `LockScreenShown`; tray tự gỡ màn hình khóa sau 15 s nếu không nhận được khung tin nào từ service. Ở chế độ `lock_mode = "windows"`, tray gọi `ctypes.windll.user32.LockWorkStation()` và tiếp tục khóa lại chừng nào lệnh khóa còn hiệu lực (nếu trẻ mở khóa trong thời gian bị khóa, service phát `LockRequested` lại ngay, ≤ 1 s).
+- Khóa: mặc định (`lock_mode = "overlay"`), service gửi `ShowLockScreen`, tray hiện màn hình khóa toàn màn hình của OGK và trả lời `LockScreenShown`; tray tự gỡ màn hình khóa sau 15 s nếu không nhận được khung tin nào từ service, và khóa lại khi service hồi phục nếu lệnh khóa còn hiệu lực. Ở chế độ `lock_mode = "windows"`, tray gọi `ctypes.windll.user32.LockWorkStation()` và tiếp tục khóa lại chừng nào lệnh khóa còn hiệu lực (nếu trẻ mở khóa trong thời gian bị khóa, service phát `LockRequested` lại ngay, ≤ 1 s).
 - Đo idle: `GetLastInputInfo` mỗi 5 s → gửi `InputActivity`.
 - Ngôn ngữ trẻ em: câu ngắn, tích cực ("Hôm nay em đã học 45 phút, giỏi quá!"), icon minh họa cho 6 nhóm.
 
