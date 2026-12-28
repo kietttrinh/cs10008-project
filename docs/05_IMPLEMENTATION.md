@@ -670,6 +670,8 @@ Toàn bộ quy trình (issue → nhánh → PR → review → squash merge → r
 
 ## 7. Vận hành server
 
+> Hướng dẫn đầy đủ từng lệnh, đã chạy trên một VPS thật: [`SERVER_DEPLOY.md`](guides/SERVER_DEPLOY.md) (server) và [`RELEASE_INSTALLER.md`](guides/RELEASE_INSTALLER.md) (bộ cài). Khi hai nơi khác nhau, làm theo hướng dẫn đó; phần dưới là bản tóm tắt.
+
 ```bash
 # systemd unit
 sudo tee /etc/systemd/system/ogk.service >/dev/null <<'EOF'
