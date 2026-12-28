@@ -84,6 +84,7 @@ class LivePipeAdapter(QObject):
         self._tray.handle(msg)
 
     def _on_tick(self) -> None:
+        """Once a second: release a lock whose service went silent, otherwise report activity."""
         if self.watchdog.tick(self._tray.lock_active):
             self._release_silent_lock()
             return

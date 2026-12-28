@@ -1084,22 +1084,36 @@ def _locked_adapter(qapp, tmp_path, on_lock=None):
     adapter.connected.emit()
     adapter.message_received.emit(_quota_lock())
     qapp.processEvents()
+    # The tests call _on_tick themselves; on a slow machine the real 1 s timer would add extra ticks.
+    adapter.report_timer.stop()
     assert app.lock_active and app.lock_window.isVisible()
     return app, bridge, adapter
 
 
 def test_nt1_watchdog_releases_lock_when_service_is_silent(qapp, tmp_path):
     app, bridge, adapter = _locked_adapter(qapp, tmp_path)
+    # Through the timer's own signal: this also proves that the timer drives the watchdog.
     for _ in range(14):
-        adapter._on_tick()
+        adapter.report_timer.timeout.emit()
     assert app.lock_active and bridge.disconnects == 0
     bridge.sent.clear()
 
-    adapter._on_tick()
+    adapter.report_timer.timeout.emit()
     assert not app.lock_active and not app.lock_window.isVisible()
     assert bridge.disconnects == 1
     assert bridge.sent == []
     assert not adapter.report_timer.isActive()
+    adapter.stop()
+
+
+def test_nt1_silence_without_a_lock_does_not_disconnect(qapp, tmp_path):
+    app, bridge, adapter = _locked_adapter(qapp, tmp_path)
+    adapter.message_received.emit(ipc.ClearLockScreen(generation=1))
+    qapp.processEvents()
+    assert not app.lock_active
+    for _ in range(20):
+        adapter.report_timer.timeout.emit()
+    assert bridge.disconnects == 0
     adapter.stop()
 
 
