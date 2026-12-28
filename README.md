@@ -92,6 +92,8 @@ Còn lại là các file khung `TODO(T-xxx)` theo `tasks/BACKLOG.md`.
 | 8 | [`docs/08_I18N.md`](docs/08_I18N.md) | Song ngữ VI/EN |
 | 9 | [`docs/09_TEAM_WORKFLOW.md`](docs/09_TEAM_WORKFLOW.md) | GitHub flow, làm việc 3 máy |
 | 10 | [`docs/10_ASSIGNMENTS.md`](docs/10_ASSIGNMENTS.md) | **Phân công Client / Server / UI** |
+| — | [`docs/guides/SERVER_DEPLOY.md`](docs/guides/SERVER_DEPLOY.md) | Chạy server trên máy mình, và triển khai lên VPS từng lệnh (tiếng Anh) |
+| — | [`docs/guides/RELEASE_INSTALLER.md`](docs/guides/RELEASE_INSTALLER.md) | Đóng gói `OGK-Setup.exe`, phát hành `OGK.zip`, cài lên máy của trẻ (tiếng Anh) |
 | — | [`GUIDE.md`](GUIDE.md) | Cách dùng Claude Code trong dự án |
 | — | [`PRIVACY.md`](PRIVACY.md) | Dữ liệu thu thập, mục đích, thời hạn, ai xem (bắt buộc nộp) |
 
