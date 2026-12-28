@@ -179,16 +179,6 @@
       font-size: 0.94rem;
     }
 
-    .detail-box {
-      padding: 10px 12px;
-      border-radius: var(--radius-sm);
-      background: var(--surface-muted);
-      font-family: var(--font-mono);
-      font-size: 0.84rem;
-      color: var(--text);
-      word-break: break-word;
-    }
-
     .actions {
       display: flex;
       flex-wrap: wrap;
@@ -258,7 +248,6 @@
       </div>
       <h1 id="err-title">Không tìm thấy trang</h1>
       <p class="desc" id="err-desc">Đường dẫn bạn mở không tồn tại hoặc đã bị thay đổi.</p>
-      <div class="detail-box" id="err-detail" hidden></div>
       <div class="actions">
         <a class="btn btn-primary" id="btn-home" href="/">Về trang chủ</a>
         <button class="btn btn-secondary" id="btn-back" type="button">Quay lại</button>
@@ -373,8 +362,8 @@
 
       let currentLang = params.get("lang") === "en" ? "en" : (params.get("lang") === "vi" ? "vi" : (navigator.language || "vi").toLowerCase().startsWith("en") ? "en" : "vi");
       const code = parseCode();
-      const detail = (params.get("detail") || "").trim().slice(0, 200);
-      const ref = (params.get("ref") || "").trim().slice(0, 64);
+      const rawRef = (params.get("ref") || "").trim();
+      const ref = /^[A-Za-z0-9_-]{1,32}$/.test(rawRef) ? rawRef : "";
 
       function render() {
         root.lang = currentLang;
@@ -390,10 +379,6 @@
         document.getElementById("err-tag").textContent = info ? info.tag : "ERROR";
         document.getElementById("err-title").textContent = title;
         document.getElementById("err-desc").textContent = desc;
-
-        const detailBox = document.getElementById("err-detail");
-        detailBox.textContent = detail;
-        detailBox.hidden = !detail;
 
         document.getElementById("btn-home").textContent = dict.home;
         document.getElementById("btn-back").textContent = dict.back;
