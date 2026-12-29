@@ -1,6 +1,6 @@
 """``GetChildProfiles`` → ``ProfilesPageVM`` and the ``/login?next=`` allowlist (spec T-095 §2).
 
-Owner: SV-Server · Task: T-095
+Owner: SV-Server · Task: T-095, T-123
 """
 
 from __future__ import annotations
@@ -89,10 +89,11 @@ async def test_f4_1_birth_years_match_api_range(
     years = (await profiles(Actor.parent(uuid.uuid4()))).birth_years
     assert (years[0], years[-1], len(years)) == (2023, 2009, 15)  # ages 3 to 17 in 2026
     assert accepted_birth_years(date(2027, 1, 1))[0] == 2024
+    assert (await profiles(Actor.parent(uuid.uuid4()))).child_consent_max_birth_year == 2019  # 7 in 2026
     create = CreateChild(SqlUnitOfWork(db.sessions, clock), None, field_cipher, clock, None)  # type: ignore[arg-type]
     for refused in (years[0] + 1, years[-1] - 1):
         with pytest.raises(BirthYearOutOfRange):
-            await create(Actor.parent(uuid.uuid4()), "An", refused, None)
+            await create(Actor.parent(uuid.uuid4()), "An", refused, None, child_consent=True)
 
 
 def test_f5_login_next_accepts_profiles_only_exactly() -> None:

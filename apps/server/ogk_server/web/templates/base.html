@@ -21,6 +21,7 @@
       {% if urls.today %}<a class="nav-link" href="{{ urls.today }}" {% if active_nav == 'today' %}aria-current="page"{% endif %}>{{ t('dash.nav.today') }}</a>{% endif %}
       {% if urls.schedule %}<a class="nav-link" href="{{ urls.schedule }}" {% if active_nav == 'schedule' %}aria-current="page"{% endif %}>{{ t('dash.nav.schedule') }}</a>{% endif %}
       {% if urls.rules %}<a class="nav-link" href="{{ urls.rules }}" {% if active_nav == 'rules' %}aria-current="page"{% endif %}>{{ t('dash.nav.rules') }}</a>{% endif %}
+      {% if urls.audit %}<a class="nav-link" href="{{ urls.audit }}" {% if active_nav == 'audit' %}aria-current="page"{% endif %}>{{ t('dash.nav.audit') }}</a>{% endif %}
       {% if urls.profiles %}<a class="nav-link" href="{{ urls.profiles }}" {% if active_nav == 'profiles' %}aria-current="page"{% endif %}>{{ t('dash.nav.profiles') }}</a>{% endif %}
       <a class="nav-link" href="/documentation" {% if active_nav == 'docs' %}aria-current="page"{% endif %}>{{ t('dash.nav.docs') }}</a>
     </nav>

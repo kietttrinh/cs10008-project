@@ -16,7 +16,7 @@ refused before hashing and leaves the token unused, so the parent can correct it
 the email's entry in the unknown-account throttle is dropped: wrong logins sent before the account
 existed must not leave it answering 423 (review #145).
 
-Owner: SV-Server · Task: T-085
+Owner: SV-Server · Task: T-085, T-123
 """
 
 from __future__ import annotations
@@ -186,7 +186,11 @@ class ConfirmSignup:
                 await u.parents.add(self._new_parent(parent_id, link, email, name, pw_hash))
             except EmailTaken:
                 raise SignupLinkInvalid from None  # leaving the block rolls the claim back too
-            await u.audit.append(Actor.parent(parent_id), None, "parent.registered", f"parent:{parent_id}")
+            # A link exists only because ``POST /auth/register`` was sent with the consent (T-123).
+            consent = {"consent_accepted": True}
+            await u.audit.append(
+                Actor.parent(parent_id), None, "parent.registered", f"parent:{parent_id}", None, consent
+            )
             expires_at = now + SESSION_TTL
             await u.sessions.add_if_hash_matches(parent_id, pw_hash, id_hash, expires_at, csrf_secret, now=now)
             await u.commit()

@@ -121,6 +121,7 @@ def _sample_vm(*, at_limit: bool = False, with_cleanups: bool = True) -> Profile
         birth_years=[2020, 2019, 2018],
         child_limit=1 if at_limit else 10,
         consent_version="0000111122223333",
+        child_consent_max_birth_year=2019,
         tz="Asia/Ho_Chi_Minh",
     )
 
@@ -169,6 +170,7 @@ def test_f4_1_profiles_page_renders_children_cleanups_and_forms(monkeypatch: pyt
         birth_years=[2023],
         child_limit=10,
         consent_version="0000111122223333",
+        child_consent_max_birth_year=2019,
         tz="Asia/Ho_Chi_Minh",
     )
     custom_resp = _client_with_profiles(monkeypatch, custom_vm, locale="vi").get(PROFILES)
@@ -191,6 +193,7 @@ def test_f4_1_profiles_list_panel_and_home_redirect(monkeypatch: pytest.MonkeyPa
         birth_years=[2020],
         child_limit=10,
         consent_version="0000111122223333",
+        child_consent_max_birth_year=2019,
         tz="Asia/Ho_Chi_Minh",
     )
     empty_client = _client_with_profiles(monkeypatch, empty_vm, children_summary=[], locale="vi")

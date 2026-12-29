@@ -106,7 +106,8 @@ def issue_code(db: Database, clock: FixedClock) -> Callable[[Family], Awaitable[
 
     async def _issue(family: Family) -> str:
         use_case = IssueEnrollCode(SqlUnitOfWork(db.sessions, clock), clock)
-        return (await use_case(Actor.parent(family.parent_id), family.child_id, CONSENT_VERSION, None)).code
+        parent = Actor.parent(family.parent_id)
+        return (await use_case(parent, family.child_id, CONSENT_VERSION, None, child_consent=True)).code
 
     return _issue
 

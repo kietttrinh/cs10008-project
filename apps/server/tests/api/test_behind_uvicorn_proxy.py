@@ -86,7 +86,7 @@ async def test_behind_caddy_the_audited_ip_is_the_agents(
     post: Post, db: Database, clock: FixedClock, family: Family
 ) -> None:
     issued = await IssueEnrollCode(SqlUnitOfWork(db.sessions, clock), clock)(
-        Actor.parent(family.parent_id), family.child_id, CONSENT_VERSION, None
+        Actor.parent(family.parent_id), family.child_id, CONSENT_VERSION, None, child_consent=True
     )
     code = issued.code
     assert (await post(CADDY, f"198.51.100.1, {AGENT}", _body(code))).status_code == 201

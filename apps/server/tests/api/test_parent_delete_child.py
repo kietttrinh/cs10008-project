@@ -174,7 +174,7 @@ async def test_f4_5_delete_child_voids_its_codes(
     match = re.search(r'data-consent-version="([^"]+)"', html)
     assert match is not None
     consent = match.group(1)
-    body = {"child_id": str(family.child_id), "consent_version": consent}
+    body = {"child_id": str(family.child_id), "consent_version": consent, "child_consent_confirmed": True}
     issued = await call("POST", "/api/v1/enroll-codes", json=body, headers=login.headers(), peer=PARENT_IP)
     assert issued.status_code == 201, issued.text
     assert (await _delete(call, login, family.child_id)).status_code == 202
@@ -190,7 +190,7 @@ async def test_f4_1_delete_child_frees_a_slot(
 ) -> None:
     for _ in range(MAX_CHILDREN - 1):
         await add_sibling(family)
-    new = {"display_name": "An", "birth_year": 2016}
+    new = {"display_name": "An", "birth_year": 2016, "child_consent_confirmed": True}
     full = await call("POST", "/api/v1/children", json=new, headers=login.headers(), peer=PARENT_IP)
     _assert_problem(full, 409, "child_limit")
     assert (await _delete(call, login, family.child_id)).status_code == 202

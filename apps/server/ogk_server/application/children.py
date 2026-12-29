@@ -5,9 +5,10 @@ parent's children (at most 10) → insert the child (``parent_id`` from the acto
 birth year encrypted through ``FieldCipher`` for the id chosen here, spec T-051 D1) → policy v1
 built by ``PolicyBuilder.first`` → audit ``child.created``. The age preset is derived from the
 birth year and the **server's** year, never sent by the client. The audit row holds no name and
-no year (NT2): ``{age_preset, policy_version}`` only.
+no year (NT2): ``{age_preset, policy_version}`` only, plus ``child_consent_confirmed`` for a child
+aged 7 or older, whose own consent the parent must confirm (Decree 13/2023 Art. 20(2), T-123).
 
-Owner: SV-Server · Task: T-050, T-032, T-051, T-095
+Owner: SV-Server · Task: T-050, T-032, T-051, T-095, T-123
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from ogk_server.application.rule_changes import ApplyPreset, Chain
 
 MAX_CHILDREN = 10  # per parent account (spec T-050 Q6)
 MIN_AGE, MAX_AGE = 3, 17  # accepted ages, from the birth year and the server's year
+CHILD_CONSENT_AGE = 7  # from this age the child must agree too (Decree 13/2023 Art. 20(2))
 CHILD_CREATED = "child.created"
 
 
@@ -39,6 +41,12 @@ class ChildLimitReached(Exception):
 
 class BirthYearOutOfRange(Exception):
     """422: the birth year gives an age outside ``MIN_AGE``–``MAX_AGE`` in the server's year."""
+
+
+class ChildConsentRequired(Exception):
+    """422: the parent did not confirm that the child was told about OGK and agrees. Nothing written."""
+
+    code = "child_consent_required"
 
 
 @dataclass(frozen=True)
@@ -61,6 +69,16 @@ def accepted_birth_years(today: date) -> range:
     return range(today.year - MIN_AGE, today.year - MAX_AGE - 1, -1)
 
 
+def child_consent_max_birth_year(today: date) -> int:
+    """A child born in this year or earlier needs its own consent, in the server's year."""
+    return today.year - CHILD_CONSENT_AGE
+
+
+def needs_child_consent(birth_year: int, today: date) -> bool:
+    """Only the year is stored, so a child who turns 7 later this year already counts (the stricter side)."""
+    return birth_year <= child_consent_max_birth_year(today)
+
+
 class CreateChild:
     def __init__(
         self, uow: UnitOfWork, builder: PolicyBuilder, cipher: FieldCipher, clock: Clock, presets: PresetCatalog
@@ -71,13 +89,19 @@ class CreateChild:
         self._clock = clock
         self._presets = presets
 
-    async def __call__(self, actor: Actor, display_name: str, birth_year: int, ip: str | None) -> CreatedChild:
-        """Raises ``NotFound`` (not a parent), ``BirthYearOutOfRange``, ``ChildLimitReached``."""
+    async def __call__(
+        self, actor: Actor, display_name: str, birth_year: int, ip: str | None, *, child_consent: bool
+    ) -> CreatedChild:
+        """Raises ``NotFound`` (not a parent), ``BirthYearOutOfRange``, ``ChildConsentRequired``,
+        ``ChildLimitReached``."""
         if actor.role != "parent":
             raise NotFound
         now = self._clock.wall()
         if birth_year not in accepted_birth_years(now.date()):
             raise BirthYearOutOfRange
+        asks_child = needs_child_consent(birth_year, now.date())
+        if asks_child and not child_consent:
+            raise ChildConsentRequired
         preset = age_preset(now.year - birth_year)
         async with self._uow as u:
             if await u.children.count_of(actor) >= MAX_CHILDREN:
@@ -90,6 +114,8 @@ class CreateChild:
             policy = self._builder.first(actor, child, FIRST_EDIT if applied is None else Chain((FIRST_EDIT, applied)))
             await u.policies.add(actor, child, policy)
             new = {"age_preset": preset, "policy_version": policy.version}
+            if asks_child:
+                new["child_consent_confirmed"] = True
             await u.audit.append(actor, ip, CHILD_CREATED, f"child:{child.id}", None, new)
             if applied is not None:  # one summary row: the catalog's rules are not listed one by one
                 summary = applied.audit_summary(FIRST_EDIT.apply(default_policy_body(child.id)))

@@ -3,7 +3,7 @@
 ``base.html`` never writes a page address itself: a demo link in a real page would lead a parent to
 fixtures (spec T-104 §2.1). ``safe_page_after_login`` is the allowlist for ``/login?next=``.
 
-Owner: SV-Server · Task: T-095, T-104
+Owner: SV-Server · Task: T-095, T-104, T-123
 """
 
 from __future__ import annotations
@@ -15,11 +15,11 @@ from typing import Literal
 
 from ogk_server.web.i18n import safe_next_url
 
-Section = Literal["today", "week", "schedule", "rules"]
+Section = Literal["today", "week", "schedule", "rules", "audit"]
 HOME = "/"
 PROFILES = "/children"  # the "Child profiles" page of the family (T-095)
 _PAGE = re.compile(
-    r"(/children/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/(today|week|schedule|rules)|/security)(\?.*)?"
+    r"(/children/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/(today|week|schedule|rules|audit)|/security)(\?.*)?"
 )
 
 
@@ -32,6 +32,7 @@ class NavUrls:
     home: str = HOME
     profiles: str = ""
     security: str = ""
+    audit: str = ""  # empty on the demo pages: they have no log
     children: dict[str, str] = field(default_factory=dict)  # child id → the same section for that child
 
 
@@ -57,6 +58,7 @@ def urls_for(child_id: str, section: Section, all_children: Iterable[str]) -> Na
         rules=page_url(child_id, "rules"),
         profiles=PROFILES,
         security="/security",
+        audit=page_url(child_id, "audit"),
         children={other: page_url(other, section) for other in all_children},
     )
 

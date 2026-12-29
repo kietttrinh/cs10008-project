@@ -208,7 +208,7 @@ async def issue(database_url: str, child_id: uuid.UUID | None) -> tuple[str, uui
             parent_id = found
         clock = SystemClock()
         use_case = IssueEnrollCode(SqlUnitOfWork(db.sessions, clock), clock)
-        issued = await use_case(Actor.parent(parent_id), child_id, CONSENT_VERSION, None)
+        issued = await use_case(Actor.parent(parent_id), child_id, CONSENT_VERSION, None, child_consent=True)
         return issued.code, child_id
     finally:
         await db.dispose()

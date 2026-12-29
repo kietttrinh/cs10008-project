@@ -1,6 +1,6 @@
 """The two family-wide reads of the "Child profiles" page (spec T-095 §3.3).
 
-Owner: SV-Server · Task: T-095
+Owner: SV-Server · Task: T-095, T-123
 """
 
 from __future__ import annotations
@@ -25,17 +25,21 @@ async def test_f4_1_family_bindings_own_active_pcs_only(db: Database, seed: Seed
     mine, _other = await seed(), await seed()
     sibling = await add_sibling(mine)
     async with db.sessions() as session, session.begin():
-        await session.execute(update(Device).where(Device.id == mine.device_id).values(last_seen=T0))
+        await session.execute(
+            update(Device).where(Device.id == mine.device_id).values(last_seen=T0, last_flags=["clock_tamper"])
+        )
         extra = await SqlDeviceRepo(session).add(mine.parent_id, mine.child_id, "e" * 64, b"k" * 32)
         gone = await SqlDeviceRepo(session).add(mine.parent_id, mine.child_id, "d" * 64, b"k" * 32)
         assert await SqlDeviceRepo(session).revoke(gone.id, Actor.system())
     async with db.sessions() as session:
         rows = await SqlProfileRepo(session).list_of_family(Actor.parent(mine.parent_id))
     assert [r for r in rows if r.child_id == mine.child_id] == [
-        FamilyBinding(mine.device_id, mine.child_id, 1, T0),
+        FamilyBinding(mine.device_id, mine.child_id, 1, T0, ("clock_tamper",)),
         FamilyBinding(extra.id, mine.child_id, 2, None),
     ]
-    assert [r for r in rows if r.child_id != mine.child_id] == [FamilyBinding(mine.device_id, sibling, 1, T0)]
+    assert [r for r in rows if r.child_id != mine.child_id] == [
+        FamilyBinding(mine.device_id, sibling, 1, T0, ("clock_tamper",))
+    ]
 
 
 async def test_f4_1_family_removals_open_on_own_active_pcs(db: Database, seed: Seed, add_sibling: AddSibling) -> None:

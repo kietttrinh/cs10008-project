@@ -1,4 +1,4 @@
-// profiles_page.js — Owner: SV-UI · Task: T-095.
+// profiles_page.js — Owner: SV-UI · Task: T-095, T-123.
 // Live controller for /children: add child, per-child split consent + pairing code
 // (supports multiple children simultaneously, max 1 active code per child),
 // clock-skew-free countdown (performance.now), visibility-aware 5 s panel poll,
@@ -329,6 +329,10 @@
       showBanner(msg("err-consent"), "error");
       return;
     }
+    if (resp.status === 422 && code === "child_consent_required") {
+      showBanner(msg("err-child-consent"), "error");
+      return;
+    }
     if (resp.status === 422) {
       showBanner(msg("err-invalid"), "error");
       return;
@@ -399,18 +403,23 @@
     if (copied && statusEl) statusEl.textContent = msg("copied");
   };
 
+  // The server's year decides from which birth year the child's own consent is asked, not this device's clock.
+  const needsChildConsent = (select) => {
+    const birthYear = Number.parseInt(select?.value || "", 10);
+    const maxYear = Number.parseInt(select?.getAttribute("data-consent-max-year") || "", 10);
+    return birthYear <= maxYear; // false when either is not a number
+  };
+
   const syncChildConsentVisibility = () => {
     const select = root.querySelector("[data-birth-year-select]");
     const wrap = root.querySelector("[data-child-consent-wrap]");
     const box = root.querySelector("[data-child-consent-7plus]");
     if (!select || !wrap) return;
-    const birthYear = Number.parseInt(select.value || "", 10);
-    const refYear = new Date().getFullYear();
-    const needsChildConsent = Number.isFinite(birthYear) && refYear - birthYear >= 7;
-    wrap.hidden = !needsChildConsent;
+    const asksChild = needsChildConsent(select);
+    wrap.hidden = !asksChild;
     if (box) {
-      box.required = needsChildConsent;
-      if (!needsChildConsent) box.checked = false;
+      box.required = asksChild;
+      if (!asksChild) box.checked = false;
     }
   };
 
@@ -434,17 +443,20 @@
       showBanner(msg("err-invalid"), "error");
       return;
     }
-    if (new Date().getFullYear() - birthYear >= 7 && consentBox && !consentBox.checked) {
+    const asksChild = needsChildConsent(yearInput);
+    if (asksChild && !consentBox?.checked) {
       showBanner(msg("err-child-consent"), "error");
-      consentBox.focus();
+      consentBox?.focus();
       return;
     }
+    const payload = { display_name: displayName, birth_year: birthYear };
+    if (asksChild) payload.child_consent_confirmed = true;
     if (btn) btn.disabled = true;
     try {
       const res = await apiCall(
         "POST",
         "/api/v1/children",
-        { display_name: displayName, birth_year: birthYear },
+        payload,
         DEFAULT_TIMEOUT_MS,
         "add_child",
       );
@@ -516,9 +528,9 @@
     if (target.hasAttribute("data-create-code")) {
       hideBanner();
       const consentBox = target.closest("[data-consent-box]")?.querySelector("[data-pair-child-consent]");
-      if (consentBox && !consentBox.checked) {
+      if (!consentBox?.checked) {
         showBanner(msg("err-child-consent"), "error");
-        consentBox.focus();
+        consentBox?.focus();
         return;
       }
       const childId = target.getAttribute("data-child-id") || "";
@@ -529,7 +541,7 @@
         const res = await apiCall(
           "POST",
           "/api/v1/enroll-codes",
-          { child_id: childId, consent_version: consentVersion },
+          { child_id: childId, consent_version: consentVersion, child_consent_confirmed: true },
           DEFAULT_TIMEOUT_MS,
           "enroll_code",
         );
