@@ -514,6 +514,7 @@
   "changes.action.unknown": "Updated a rule.",
   "lock.title": "This computer is paused",
   "lock.set_by": "Rule set by {set_by}.",
+  "lock.locked_by": "Locked by: {set_by}.",
   "lock.ask_more_time": "Ask for more time",
   "lock.emergency.heading": "Emergency & child help (always available)",
   "lock.emergency.body": "National Child Protection Hotline: 111 · Police: 113 · Fire: 114 · Ambulance: 115",

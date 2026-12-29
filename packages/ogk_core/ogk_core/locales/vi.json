@@ -495,6 +495,7 @@
   "changes.action.unknown": "Đã cập nhật luật.",
   "lock.title": "Máy tính đang tạm khóa",
   "lock.set_by": "Luật do {set_by} đặt.",
+  "lock.locked_by": "Người khóa máy: {set_by}.",
   "lock.ask_more_time": "Xin thêm giờ",
   "lock.emergency.heading": "Số khẩn cấp & hỗ trợ trẻ em (luôn hiển thị)",
   "lock.emergency.body": "Tổng đài Quốc gia bảo vệ trẻ em: 111 · Công an: 113 · Cứu hỏa: 114 · Cấp cứu: 115",
