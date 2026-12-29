@@ -220,6 +220,34 @@ Windows SmartScreen cảnh báo vì bộ cài chưa có chữ ký thương mại
 
 **Luôn ngồi ở `kid` khi test.** OGK áp luật cho người đang ngồi trước màn hình. Ở tài khoản quản trị, `policy_version` là 0 và không gì bị chặn: đó là đúng thiết kế.
 
+### 3.4 Chọn màn hình khóa (T-119)
+
+Mặc định OGK dùng màn hình khóa riêng (`lock_mode = "overlay"`): có lý do khóa, người đặt luật, nút xin thêm giờ và các số khẩn cấp. Phiên Windows của `kid` vẫn đăng nhập, nên khi được mở khóa, màn hình này tự đóng và không hỏi mật khẩu Windows.
+
+**Máy đã ghép nối từ bản cũ vẫn giữ `"windows"`**, kể cả sau khi cập nhật hoặc ghép nối lại. Kiểm tra trong cửa sổ quản trị:
+
+```powershell
+Select-String 'lock_mode' C:\ProgramData\OGK\config.toml
+```
+
+**Phải thấy:** `lock_mode = "overlay"`. Nếu là `"windows"`, chạy đoạn sau (dán lệnh được ở tài khoản quản trị):
+
+```powershell
+$line = 'lock_mode = "overlay"'
+& {
+  $ErrorActionPreference = 'Stop'          # stop at the first error, so a failed read never empties the file
+  $file = 'C:\ProgramData\OGK\config.toml'
+  $text = [IO.File]::ReadAllText($file)
+  $rule = '(?m)^[ \t]*"?lock_mode"?[ \t]*=[^\r\n]*'
+  if ($text -match $rule) { $text = $text -replace $rule, $line } else { $text = "$line`r`n$text" }
+  [IO.File]::WriteAllText($file, $text)    # UTF-8 without BOM, which the service requires
+  Select-String '^\s*"?lock_mode"?\s*=' $file  # must print exactly one line, with the new value
+  Restart-Service OGKService
+}
+```
+
+**Dự phòng:** nếu màn hình khóa của OGK gặp trục trặc trên một máy, đổi dòng đầu thành `$line = 'lock_mode = "windows"'` rồi chạy lại. Khi đó OGK dùng màn hình khóa của Windows: không có các thông tin trên, và sau khi mở khóa `kid` phải đăng nhập lại. Cả hai cách đều cần biểu tượng khay đang chạy.
+
 ## 4. Các bài test
 
 > **Ở đâu:** `kid` ngồi máy Windows. **[Web]** là trang phụ huynh trên điện thoại. **[Kid]** là màn hình của trẻ. **[QT]** là cửa sổ quản trị mở trong phiên `kid`.
@@ -256,15 +284,19 @@ Mở `https://MAY-CHU`, đăng nhập. Bốn mục nằm trên **thanh trên cù
 
 Nếu số mới ra **âm**, hôm nay trẻ đã được cộng quá nhiều phút. Hãy dùng máy tới khi hết số phút đó, hoặc làm bài này vào ngày khác.
 
-**Phải thấy:** cảnh báo `"Còn … phút nữa là hết giờ hôm nay."`; khi hết giờ hiện thẻ `"Lưu bài nhé!"` đếm ngược 60 giây; rồi máy khóa, sai số trong khoảng 5 giây.
+**Phải thấy:** cảnh báo `"Còn … phút nữa là hết giờ hôm nay."`; khi hết giờ hiện thẻ `"Lưu bài nhé!"` đếm ngược 60 giây; rồi màn hình khóa của OGK che kín màn hình, sai số trong khoảng 5 giây. Trên đó có lý do, người đặt luật, nút **Xin thêm giờ** và các số `111`, `113`, `114`, `115`.
 
-**Mở lại:** [Web] đặt hạn mức về `300`, lưu, rồi đăng nhập lại.
+**Mở lại:** [Web] đặt hạn mức về `300`, lưu. Màn hình khóa tự đóng khi luật mới tới máy.
+
+**Nếu sai:** hiện màn hình khóa của Windows là máy còn ở chế độ `"windows"` (mục 3.4).
+
+Trong lúc bị khóa, cửa sổ [QT] cũng bị che. Hãy mở khóa từ điện thoại rồi mới xem `o s`.
 
 ### T2. Lệnh khẩn cấp dưới 5 giây (F4.2)
 
 **Làm:** [Web] **Hôm nay** → **Cộng 15 phút**; sau đó **Khóa ngay**; đợi 10 giây rồi **Mở khóa**. Bấm giờ từ lúc xác nhận tới lúc máy khóa.
 
-**Phải thấy:** web báo `"Máy của con đã nhận lệnh."`; máy khóa trong 5 giây; sau **Mở khóa**, `kid` đăng nhập lại được và các cửa sổ còn nguyên. **Mở khóa** cũng cộng thêm 15 phút cho hôm nay, đó là đúng thiết kế.
+**Phải thấy:** web báo `"Máy của con đã nhận lệnh."`; máy khóa trong 5 giây; sau **Mở khóa**, màn hình khóa tự đóng, không hỏi mật khẩu Windows, và các cửa sổ còn nguyên. **Mở khóa** cũng cộng thêm 15 phút cho hôm nay, đó là đúng thiết kế.
 
 **Nếu sai:** `"Máy chưa kết nối…"` là máy đang ngoại tuyến (mục 8). `"Máy của con đã từ chối lệnh."` thường là biểu tượng khay không chạy, hoặc đã cộng hết mức tối đa trong ngày.
 
@@ -277,7 +309,7 @@ Nếu số mới ra **âm**, hôm nay trẻ đã được cộng quá nhiều ph
 3. Chạm ô đó và ô kế tiếp để cả hai chuyển sang màu **Giờ nghỉ** (Blocked).
 4. Kéo xuống cuối trang, bấm **Lưu thay đổi**.
 
-**Phải thấy:** máy khóa trong 5 giây kể từ khi nhận luật mới, không có 60 giây lưu bài. Đăng nhập lại thì bị khóa tiếp.
+**Phải thấy:** màn hình khóa của OGK hiện trong 5 giây kể từ khi nhận luật mới, không có 60 giây lưu bài, và ở nguyên đó cho tới khi mở lại.
 
 **Mở lại:** [Web] **Mở cả tuần** → **Lưu thay đổi**.
 
@@ -288,6 +320,8 @@ Nếu số mới ra **âm**, hôm nay trẻ đã được cộng quá nhiều ph
 **Làm:** [Kid] biểu tượng OGK → **Xin thêm giờ**, chọn 30 phút và lý do, gửi. [Web] **Hôm nay** → **Yêu cầu từ con** → **Duyệt**. Làm lại lần nữa và bấm **Từ chối**.
 
 **Phải thấy:** trẻ thấy đang chờ duyệt, rồi `"Bố mẹ đã đồng ý cộng thêm 30 phút!"`; lần sau thấy lời từ chối. Yêu cầu quá 30 phút không trả lời thì tự hết hạn.
+
+Trẻ cũng xin được ngay trên màn hình khóa. Nếu máy khóa vì hết hạn mức, màn hình khóa tự đóng khi bố mẹ duyệt.
 
 ### T5. Chặn trang web và trang con (F2.3)
 

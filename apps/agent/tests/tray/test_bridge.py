@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 import pytest
 from ogk_core.protocol import ipc
 from pydantic import ValidationError
+from tray import bridge as bridge_module
 from tray.bridge import (
     PIPE_CLIENT_ACCESS,
     TRUSTED_PIPE_OWNER_SIDS,
@@ -452,3 +453,139 @@ def test_nt1_bridge_callback_exception_does_not_kill_loop() -> None:
 
     bridge.run_loop(on_message=flaky_message, on_connect=bad_connect)
     assert seen == [10, 5]
+
+
+class _FakeWin32Pipe:
+    """PeekNamedPipe over an in-memory buffer: no data means "keep waiting", as on a hung service."""
+
+    def __init__(self, data: bytes) -> None:
+        self.buf = bytearray(data)
+        self.waiting = threading.Event()
+
+    def PeekNamedPipe(self, _handle: object, _size: int) -> tuple[bytes, int, int]:
+        if not self.buf:
+            self.waiting.set()
+        return b"", len(self.buf), 0
+
+    def ReadFile(self, _handle: object, size: int) -> tuple[int, bytes]:
+        chunk = bytes(self.buf[:size])
+        del self.buf[:size]
+        return 0, chunk
+
+    def WriteFile(self, _handle: object, data: bytes) -> tuple[int, int]:
+        return 0, len(data)
+
+
+class _PollingTransport(WindowsNamedPipeTransport):
+    """The real read/poll code on a fake Win32 API, so it also runs on macOS and Linux."""
+
+    def __init__(
+        self, fake: _FakeWin32Pipe, *, stop_event: threading.Event, disconnect_event: threading.Event | None = None
+    ) -> None:
+        self._win32file = self._win32pipe = fake
+        self._pywintypes = type("_Errors", (), {"error": RuntimeError})
+        self._stop, self._disconnect, self._poll_interval = stop_event, disconnect_event, 0.01
+        self._handle: object | None = object()
+        self.closed_on: int | None = None
+
+    def close(self) -> None:
+        self.closed_on = threading.get_ident()
+        self._handle = None
+
+
+def test_nt1_bridge_request_disconnect_ends_the_session_on_the_reader_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pipes = [_FakeWin32Pipe(ipc.frame(ipc.Warn(minutes_left=10))), _FakeWin32Pipe(ipc.frame(ipc.Warn(minutes_left=5)))]
+    opened: list[_PollingTransport] = []
+
+    def open_pipe(**events: threading.Event) -> _PollingTransport:
+        opened.append(_PollingTransport(pipes[len(opened)], **events))
+        return opened[-1]
+
+    monkeypatch.setattr(bridge_module, "WindowsNamedPipeTransport", open_pipe)
+    bridge = NamedPipeBridge(session_id=1, sleep_fn=lambda _sec: None)
+    bridge.request_disconnect()  # no session is open yet: this must not end the first one
+    events: list[str] = []
+    received: list[int] = []
+    second = threading.Event()
+
+    def on_message(msg: ipc.ServiceToTray) -> None:
+        assert isinstance(msg, ipc.Warn)
+        received.append(msg.minutes_left)
+        if msg.minutes_left == 5:
+            second.set()
+
+    reader = threading.Thread(
+        target=bridge.run_loop,
+        kwargs={"on_message": on_message, "on_disconnect": lambda: events.append("disconnect")},
+        daemon=True,
+    )
+    reader.start()
+    try:
+        assert pipes[0].waiting.wait(timeout=2)
+        bridge.request_disconnect()
+        assert second.wait(timeout=2)
+        assert pipes[1].waiting.wait(timeout=2)
+        assert opened[0].closed_on == reader.ident
+        assert events == ["disconnect"]
+        assert received == [10, 5]
+        assert opened[1].closed_on is None  # the request did not leak into the next session
+    finally:
+        bridge.stop()
+        reader.join(timeout=2)
+    assert not reader.is_alive()
+
+
+def test_nt1_bridge_request_disconnect_drops_frames_still_being_read() -> None:
+    class _RequestDuringRead(_FakeTransport):
+        """Ask for the disconnect while the body of the second frame is being read."""
+
+        reads = 0
+
+        def read_exact(self, n: int) -> bytes:
+            self.reads += 1
+            if self.reads == 4:  # header and body of frame 1, header and body of frame 2
+                bridge.request_disconnect()
+            return super().read_exact(n)
+
+    frames = ipc.frame(ipc.Warn(minutes_left=10)) + ipc.frame(ipc.Warn(minutes_left=5))
+    transports = [_RequestDuringRead(frames), _FakeTransport(ipc.frame(ipc.Warn(minutes_left=1)))]
+    opened: list[_FakeTransport] = []
+    received: list[int] = []
+
+    def factory() -> PipeTransport:
+        opened.append(transports[len(opened)])
+        return opened[-1]
+
+    bridge = NamedPipeBridge(transport_factory=factory, session_id=1, sleep_fn=lambda _sec: None)
+
+    def on_message(msg: ipc.ServiceToTray) -> None:
+        assert isinstance(msg, ipc.Warn)
+        received.append(msg.minutes_left)
+        if msg.minutes_left != 10:
+            bridge.stop()
+
+    bridge.run_loop(on_message=on_message)
+    assert received == [10, 1]
+    assert transports[0].closed
+
+
+def test_nt1_bridge_request_disconnect_never_waits_for_a_blocked_write() -> None:
+    bridge = NamedPipeBridge(transport_factory=_FakeTransport, session_id=1)
+    bridge.connect()
+    with bridge._write_lock:  # a write that is blocked holds this lock
+        caller = threading.Thread(target=bridge.request_disconnect, daemon=True)
+        caller.start()
+        caller.join(timeout=1)
+        assert not caller.is_alive()
+
+
+def test_nt1_bridge_invalid_frame_does_not_reach_on_message() -> None:
+    body = b'{"type":"warn","minutes_left":5,"unexpected":"x"}'
+    valid = ipc.Warn(minutes_left=3)
+    transport = _FakeTransport(struct.pack("!I", len(body)) + body + ipc.frame(valid))
+    received: list[ipc.ServiceToTray] = []
+    bridge = NamedPipeBridge(transport_factory=lambda: transport, session_id=1, sleep_fn=lambda _s: bridge.stop())
+    bridge.run_loop(on_message=received.append)
+    assert received == [valid]  # the bad frame is skipped, the session goes on

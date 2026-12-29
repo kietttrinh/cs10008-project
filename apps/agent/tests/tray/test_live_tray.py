@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import sys
+import time
 
 import pytest
 import structlog.testing
 from ogk_core.i18n.translator import Translator
 from ogk_core.protocol import ipc
 from tray.desktop import FakeDesktopMonitor, WindowsDesktopMonitor, tick_delta_ms
-from tray.live import LiveTrayController
+from tray.live import LiveTrayController, ServiceWatchdog
 from tray.presenter import TrayPresenter
 
 
@@ -162,3 +163,39 @@ def test_f1_3_windows_desktop_monitor_smoke() -> None:
     assert idle is None or idle >= 0
     fg = mon.foreground_exe()
     assert fg is None or (fg.endswith(".exe") and "\\" not in fg and "/" not in fg)
+
+
+def test_nt1_watchdog_fires_at_tick_15_and_only_once() -> None:
+    dog = ServiceWatchdog()
+    assert [dog.tick(True) for _ in range(14)] == [False] * 14
+    assert dog.tick(True) is True
+    assert [dog.tick(True) for _ in range(30)] == [False] * 30
+
+
+def test_nt1_watchdog_any_frame_resets_the_count() -> None:
+    dog = ServiceWatchdog()
+    for _ in range(14):
+        dog.tick(True)
+    dog.frame_received()
+    assert [dog.tick(True) for _ in range(14)] == [False] * 14
+    assert dog.tick(True) is True
+
+
+def test_nt1_watchdog_does_not_count_without_a_lock() -> None:
+    dog = ServiceWatchdog()
+    assert not any(dog.tick(False) for _ in range(40))
+    for _ in range(14):
+        dog.tick(True)
+    assert dog.tick(False) is False  # the lock was cleared: the count starts again
+    assert [dog.tick(True) for _ in range(14)] == [False] * 14
+
+
+def test_f1_1_watchdog_counts_ticks_not_elapsed_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A PC that slept for an hour: the clocks jump, but no timer tick was delivered.
+    dog = ServiceWatchdog()
+    for name in ("monotonic", "time", "perf_counter"):
+        monkeypatch.setattr(time, name, lambda: 0.0)
+    assert dog.tick(True) is False
+    for name in ("monotonic", "time", "perf_counter"):
+        monkeypatch.setattr(time, name, lambda: 3600.0)
+    assert dog.tick(True) is False
