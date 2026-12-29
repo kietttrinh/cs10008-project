@@ -14,6 +14,9 @@
         {% if dev.policy_version is not none %}
         <span class="cat-badge">v{{ dev.policy_version }}</span>
         {% endif %}
+        {% for flag in dev.flags %}
+        <span class="badge badge-warn" data-device-flag="{{ flag }}">{{ t('dash.device.flag.' ~ flag) }}</span>
+        {% endfor %}
       </div>
       <span class="muted">{{ t('dash.reports.device_last_seen', when=dev.last_seen_text) }}</span>
       {% if api_mode %}{% include '_device_actions.html' %}{% endif %}

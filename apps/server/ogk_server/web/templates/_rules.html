@@ -8,6 +8,9 @@
   data-err-conflict="{{ t('dash.rules.err_conflict') }}"
   data-err-limit="{{ t('dash.rules.err_limit') }}"
   data-err-invalid="{{ t('dash.rules.err_invalid') }}"
+  data-err-app-exe="{{ t('dash.rules.err_app_exe') }}"
+  data-err-app-too-large="{{ t('dash.rules.err_app_too_large') }}"
+  data-msg-app-hashing="{{ t('dash.rules.app_hashing') }}"
   data-err-csrf="{{ t('auth.error.csrf_failed') }}"
   data-err-network="{{ t('dash.err.network') }}"
   data-msg-saved="{{ t('dash.rules.saved') }}"
@@ -147,7 +150,13 @@
     <form method="post" action="{{ urls.rules }}" data-rule-form="app_add" class="rule-add-form">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <input type="hidden" name="rule_action" value="app_add">
+      <input type="hidden" name="sha256" value="">
       <input name="exe" type="text" maxlength="255" required placeholder="{{ t('dash.rules.app_placeholder') }}" aria-label="{{ t('dash.rules.app_placeholder') }}">
+      <div class="app-picker-field">
+        <input type="file" accept=".exe" data-app-file-picker hidden>
+        <button class="btn btn-secondary" type="button" data-app-pick-btn>{{ t('dash.rules.app_choose_btn') }}</button>
+        <span class="muted" role="status" data-app-pick-status></span>
+      </div>
       <select name="category" aria-label="{{ t('dash.rules.categories_section') }}">
         {% for cat in ('education', 'entertainment', 'social', 'games', 'adult', 'uncategorized') %}
         <option value="{{ cat }}">{{ t('category.' ~ cat) }}</option>
@@ -159,6 +168,10 @@
         {% endfor %}
       </select>
       <button class="btn btn-primary" type="submit">{{ t('dash.rules.add') }}</button>
+      <label class="checkbox-label app-exact" data-app-exact-wrap hidden>
+        <input type="checkbox" data-app-exact>
+        <span>{{ t('dash.rules.app_exact') }}</span>
+      </label>
     </form>
 
     {% if vm.apps %}

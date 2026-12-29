@@ -21,6 +21,7 @@
   <a class="tab-pill" href="#guide-parent">{{ t('dash.docs.toc_parent') }}</a>
   <a class="tab-pill" href="#guide-tray">{{ t('dash.docs.toc_tray') }}</a>
   <a class="tab-pill" href="#download">{{ t('dash.docs.toc_download') }}</a>
+  <a class="tab-pill" href="#privacy">{{ t('dash.docs.toc_privacy') }}</a>
 </nav>
 
 <section id="intro" class="card">
@@ -109,6 +110,12 @@
     >{{ t('dash.docs.sha256_btn') }}</button>
   </div>
   <p class="field-hint">{{ t('dash.docs.download_note') }}</p>
+</section>
+
+<section id="privacy" class="card">
+  <h2>{{ t('dash.docs.privacy_heading') }}</h2>
+  <p class="muted">{{ t('dash.docs.privacy_body') }}</p>
+  <p class="muted">{{ t('dash.docs.license_body') }}</p>
 </section>
 
 <dialog class="card checksum-dialog" data-checksum-dialog aria-labelledby="checksum-dialog-title">

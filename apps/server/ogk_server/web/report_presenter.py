@@ -15,7 +15,13 @@ from typing import Any
 
 from ogk_core.i18n.translator import Translator
 
-from ogk_server.web.viewmodels import ChildTodayVM, DeviceVM, RequestVM, UsageItem, WeekVM
+from ogk_server.web.viewmodels import (
+    ChildTodayVM,
+    DeviceVM,
+    RequestVM,
+    UsageItem,
+    WeekVM,
+)
 
 RETENTION_DAYS = 90
 
@@ -30,6 +36,9 @@ class UsageRowView:
     percent: int
 
 
+_KNOWN_DEVICE_FLAGS = ("clock_tamper", "tray_unavailable")
+
+
 @dataclass(frozen=True)
 class DeviceRowView:
     id: str
@@ -37,6 +46,7 @@ class DeviceRowView:
     online: bool
     last_seen_text: str
     policy_version: int | None
+    flags: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -146,6 +156,7 @@ def _device_rows(
             online=d.online,
             last_seen_text=_format_iso_dt(d.last_seen, tr, zone),
             policy_version=d.policy_version,
+            flags=tuple(flag for flag in _KNOWN_DEVICE_FLAGS if flag in d.flags),
         )
         for d in devices
     ]

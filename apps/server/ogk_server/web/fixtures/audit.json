@@ -19,33 +19,33 @@
       "ts": "2026-10-26T20:10:00+07:00",
       "actor_display": "Mẹ",
       "actor_role": "parent",
-      "action_code": "command.add_minutes",
+      "action_code": "command.issued",
       "target": "Laptop của An",
       "ip": "192.168.1.25",
       "old_summary": {},
-      "new_summary": {"minutes": 15}
+      "new_summary": {"kind": "add_minutes", "minutes": 15}
     },
     {
       "seq": 10,
       "ts": "2026-10-26T19:30:00+07:00",
       "actor_display": "Bố",
       "actor_role": "parent",
-      "action_code": "command.unlock",
+      "action_code": "command.issued",
       "target": "Laptop của An",
       "ip": "192.168.1.28",
       "old_summary": {},
-      "new_summary": {"minutes": 30}
+      "new_summary": {"kind": "unlock", "minutes": 30}
     },
     {
       "seq": 9,
       "ts": "2026-10-25T21:30:00+07:00",
       "actor_display": "Bố",
       "actor_role": "parent",
-      "action_code": "command.lock",
+      "action_code": "command.issued",
       "target": "Laptop của An",
       "ip": "192.168.1.28",
       "old_summary": {},
-      "new_summary": {}
+      "new_summary": {"kind": "lock"}
     },
     {
       "seq": 8,

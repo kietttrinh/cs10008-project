@@ -38,9 +38,25 @@
     const errBox = form.parentElement.querySelector("[data-auth-error]");
     const sentBox = form.parentElement.querySelector("[data-auth-sent]");
 
+    const consent = form.elements.consent;
+    const consentSubmit = form.querySelector("[data-consent-submit]");
+    if (consent && consentSubmit) {
+      const syncSubmit = () => {
+        consentSubmit.disabled = !consent.checked;
+      };
+      consent.addEventListener("change", syncSubmit);
+      window.addEventListener("pageshow", syncSubmit); // the browser may restore the tick on Back or reload
+      syncSubmit();
+    }
+
     form.addEventListener("submit", async (ev) => {
       ev.preventDefault();
       if (errBox) errBox.hidden = true;
+      if (consent && !consent.checked) {
+        showBox(errBox, form.dataset.errConsentRequired || "");
+        consent.focus();
+        return;
+      }
       const email = (form.elements.email ? form.elements.email.value : "").trim();
       const homepage = form.elements.homepage ? form.elements.homepage.value : "";
       const payload = { email, homepage };
