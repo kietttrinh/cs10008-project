@@ -5,12 +5,14 @@ Owner: SV-Server · Task: T-125
 
 from __future__ import annotations
 
+import asyncio
 import json
 import tracemalloc
 import uuid
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
+import httpx
 import pytest
 from ogk_server.application.export_child import ExportChild
 from ogk_server.application.ports import Actor, EncryptedColumn, NotFound
@@ -22,7 +24,6 @@ from sqlalchemy import delete, func, insert, select, text, update
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
-    import httpx
     from conftest import AddHistory, AddPolicy, AddSibling, Family, OpenSession, ParentLogin, Seed
     from fastapi import FastAPI
 
@@ -222,3 +223,29 @@ async def test_f3_4_export_of_200_000_events_keeps_memory_flat(app: FastAPI, db:
     tracemalloc.stop()
     assert (lines, tail) == (200_000, ',\n"complete": true}\n')
     assert size > 20_000_000 and peak < 8_000_000, (size, peak)
+
+
+async def test_f3_4_export_cut_off_frees_the_slot(
+    app: FastAPI, base_url: str, db: Database, family: Family, login: ParentLogin
+) -> None:
+    """The browser closes a running download on a real connection: the next one is not refused as "busy"."""
+    rows = [
+        {
+            "eid": uuid.uuid4(), "ts": app.state.clock.wall() - timedelta(seconds=i), "device_id": family.device_id,
+            "child_id": family.child_id, "type": "app_stop", "subject": "x" * 250, "duration_sec": 60,
+            "policy_id": family.child_id,
+        }
+        for i in range(30_000)
+    ]  # fmt: skip
+    async with db.sessions() as session, session.begin():
+        await session.execute(insert(UsageEvent), rows)
+    origin = base_url.split("/api/")[0].replace("ws://", "http://")
+    async with httpx.AsyncClient(base_url=origin) as client:
+        async with client.stream("GET", _path(family.child_id), headers=login.headers()) as response:
+            assert response.status_code == 200
+            assert app.state.running_exports == {str(family.parent_id)}
+        for _ in range(100):
+            if not app.state.running_exports:
+                break
+            await asyncio.sleep(0.05)
+    assert app.state.running_exports == set()
