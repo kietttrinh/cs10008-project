@@ -8,7 +8,7 @@ worker run the next round at once. ``now`` is the server's wall clock, read once
 client's time). The order matters: the audit step runs last, so rows written by the round itself are
 never candidates. A round that deleted something logs one line of counts; a quiet round logs nothing.
 
-Owner: SV-Server · Task: T-046
+Owner: SV-Server · Task: T-046, T-124
 """
 
 from __future__ import annotations
@@ -151,8 +151,8 @@ class ApplyRetention:
         for name, step in self._steps:
             try:
                 counts[name], full = await self._run(step, now, min(self._batch, STEP_BATCH.get(name, self._batch)))
-            except Exception:  # not CancelledError; one failing step (a refused audit delete) must not stop the rest
-                log.error("retention_step_failed", code=name)
+            except Exception as exc:  # not CancelledError; one failing step (a refused audit delete) stops no other
+                log.error("retention_step_failed", code=name, error_class=type(exc).__name__)
                 counts[name], full = 0, False
             more = more or full
         if any(counts.values()):  # a quiet round logs nothing, like the idle sweep
