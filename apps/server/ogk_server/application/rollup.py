@@ -9,7 +9,7 @@ back (T-041 §8.3 item 1, T-046): inside the write transaction it looks for a ``
 audit row since ``read started − DELETION_MARGIN`` and, if there is one, writes nothing for that child.
 The margin covers a deletion whose audit ``ts`` is from before the read but whose commit came after it.
 
-Owner: SV-Server · Task: T-041, T-046
+Owner: SV-Server · Task: T-041, T-046, T-124
 """
 
 from __future__ import annotations
@@ -83,8 +83,8 @@ class RollUpUsage:
         for child_id in children:
             try:
                 await self._one(child_id, now, days)
-            except Exception:  # not CancelledError; one family's problem must not stop the others
-                log.error("rollup_child_failed", child_id=str(child_id))
+            except Exception as exc:  # not CancelledError; one family's problem must not stop the others
+                log.error("rollup_child_failed", child_id=str(child_id), error_class=type(exc).__name__)
                 failed += 1
             await asyncio.sleep(PAUSE_SEC)
         return RollupReport(children=len(children), failed=failed)

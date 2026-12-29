@@ -39,7 +39,7 @@ ignore = ["RUF001", "RUF002", "RUF003", "S101"]   # cho phép chữ tiếng Vi�
 
 [tool.mypy]
 strict = true
-files = ["packages/ogk_core/ogk_core"]
+files = ["packages/ogk_core/ogk_core", "apps/server/ogk_server"]  # the agent: a follow-up task (T-124 Q2)
 plugins = ["pydantic.mypy"]
 
 [tool.pytest.ini_options]

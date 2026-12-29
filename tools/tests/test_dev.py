@@ -1,6 +1,6 @@
-"""``tools/dev.py``: a long file list never makes a command line Windows refuses (WinError 206).
+"""``tools/dev.py``: a long file list never makes a command line Windows refuses (WinError 206); what ``setup`` installs.
 
-Owner: SV-Server · Task: T-114
+Owner: SV-Server · Task: T-114, T-124
 """
 
 from __future__ import annotations
@@ -42,3 +42,24 @@ def test_run_on_files_scans_every_file_in_short_commands(
     assert all(cmd[:2] == ["python", "scan.py"] for cmd in calls)
     assert all(len(subprocess.list2cmdline(cmd)) < WINDOWS_LIMIT for cmd in calls)
     assert dev.results == [("guard", "OK" if bad_call is None else "FAIL (-9)")]  # one line in the summary
+
+
+@pytest.mark.parametrize(
+    ("argv", "ci", "tray"),
+    [(["setup"], None, False), (["setup", "--tray"], None, True), (["setup"], "true", True)],
+)
+def test_f6_setup_installs_qt_in_ci_or_when_asked(
+    dev: ModuleType, monkeypatch: pytest.MonkeyPatch, argv: list[str], ci: str | None, tray: bool
+) -> None:
+    """T-124: CI runs the tray tests; a developer does not download Qt unless they want it."""
+    calls: list[list[str]] = []
+    monkeypatch.setattr(dev.subprocess, "call", lambda cmd, **_: calls.append(cmd) or 0)
+    monkeypatch.setattr(dev, "UV", "uv")
+    monkeypatch.setattr(dev.sys, "argv", ["dev.py", *argv])
+    if ci is None:
+        monkeypatch.delenv("CI", raising=False)
+    else:
+        monkeypatch.setenv("CI", ci)
+    assert dev.main() == 0
+    sync = next(cmd for cmd in calls if cmd[1] == "sync")
+    assert sync == ["uv", "sync", "--all-packages", "--dev", *(["--extra", "tray"] if tray else [])]

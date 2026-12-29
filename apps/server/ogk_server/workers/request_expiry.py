@@ -4,7 +4,7 @@ The first round waits one interval: right after a start the agents come back fro
 expiry costs nothing because a decision also checks the expiry itself. A full batch runs the next round
 at once. The loop never dies of a failure; only cancellation (server shutdown) ends it.
 
-Owner: SV-Server · Task: T-048
+Owner: SV-Server · Task: T-048, T-124
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ class RequestExpiryWorker:
             more = False
             try:
                 more = (await self._expire()).more
-            except Exception:  # not CancelledError: that is a BaseException and ends the loop
-                log.error("request_expiry_round_failed")
+            except Exception as exc:  # not CancelledError: that is a BaseException and ends the loop
+                log.error("request_expiry_round_failed", error_class=type(exc).__name__)
             if not more:
                 await self._sleep(self._interval)

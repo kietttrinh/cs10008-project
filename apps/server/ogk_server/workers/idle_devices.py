@@ -3,7 +3,7 @@
 The same loop as ``PolicyRenewalWorker``: a failing round logs one line and the next round tries again;
 a full batch runs the next round at once. Only cancellation (server shutdown) ends it.
 
-Owner: SV-Server · Task: T-094
+Owner: SV-Server · Task: T-094, T-124
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ class IdleDeviceWorker:
             more = False
             try:
                 more = await self._expire() >= IDLE_BATCH
-            except Exception:  # not CancelledError: that is a BaseException and ends the loop
-                log.error("idle_devices_round_failed")
+            except Exception as exc:  # not CancelledError: that is a BaseException and ends the loop
+                log.error("idle_devices_round_failed", error_class=type(exc).__name__)
             if not more:
                 await self._sleep(self._interval)

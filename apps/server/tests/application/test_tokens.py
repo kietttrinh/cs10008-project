@@ -268,7 +268,7 @@ async def test_s7_losing_the_mark_used_race_is_treated_as_reuse(clock: FixedCloc
 
 # --- the write lock is only taken for a token that may be rotated (review PR #50 #4) ----------
 
-NOT_BLOCKED_SEC = 2.0  # well under the 5 s SQLite busy timeout
+NOT_BLOCKED_SEC = 2.0  # well under the 10 s SQLite busy timeout
 
 
 async def test_f4_5_unknown_refresh_token_does_not_wait_for_the_write_lock(

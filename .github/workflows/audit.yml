@@ -1,0 +1,23 @@
+name: Dependency audit
+# Known vulnerabilities in the locked versions (T-124). A red result is a warning to act on, not a required check:
+# a new advisory can appear at any time and must not block every open PR.
+on:
+  pull_request:
+  push: { branches: [main] }
+  schedule:
+    - cron: "17 3 * * 1"   # Monday 03:17 UTC
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: audit (pip-audit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with: { enable-cache: true }
+      - name: Export the locked third-party versions
+        run: uv export --locked --quiet --all-packages --all-extras --no-emit-workspace --output-file requirements-audit.txt
+      - name: Compare them with the advisory database (sends package names and versions only)
+        run: uvx pip-audit==2.10.1 --disable-pip --require-hashes -r requirements-audit.txt

@@ -36,6 +36,7 @@ from ogk_server.auth.sessions import (
     CsrfFailed,
     SessionIdService,
     clear_session_cookie,
+    expire_old_session_cookie,
     mfa_cookie,
     origin_matches,
     session_cookie,
@@ -122,6 +123,7 @@ def logged_in(result: LoggedIn) -> JSONResponse:
     response = JSONResponse({}, headers=NO_STORE)
     response.headers.append("set-cookie", session_cookie(result.sid))
     response.headers.append("set-cookie", PreSessionCsrf.clear_cookie())  # the login form is spent
+    response.headers.append("set-cookie", expire_old_session_cookie())
     log.info("parent_logged_in")
     return response
 
@@ -150,4 +152,6 @@ async def logout(
 ) -> Response:
     """204: the session row is deleted server-side and the cookie cleared."""
     await use_case(request.cookies[SESSION_COOKIE])
-    return Response(status_code=204, headers={"set-cookie": clear_session_cookie(), **NO_STORE})
+    response = Response(status_code=204, headers={"set-cookie": clear_session_cookie(), **NO_STORE})
+    response.headers.append("set-cookie", expire_old_session_cookie())
+    return response

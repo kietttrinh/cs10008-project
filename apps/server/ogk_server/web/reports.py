@@ -80,6 +80,12 @@ def _device_vm(d: DeviceRow, cipher: FieldCipher, now: datetime) -> DeviceVM:
     )
 
 
+def _zone_name(body: Mapping[str, Any] | None) -> str:
+    """The policy's time zone name; the default without a policy or with something that is not text."""
+    zone = body.get("tz") if body else None
+    return zone if isinstance(zone, str) else DEFAULT_TZ
+
+
 class GetChildToday:
     """The parent's "today" page of one child, from ``daily_rollup`` only (never the raw events)."""
 
@@ -99,7 +105,7 @@ class GetChildToday:
             await u.children.get_owned(child_id, actor)
             policy = await u.policies.latest(child_id, actor)
             body = policy.body if policy else None
-            tz = body.get("tz") if body and isinstance(body.get("tz"), str) else DEFAULT_TZ
+            tz = _zone_name(body)
             shown, _, today = resolve_report_date(day, local_day(now, tz))
             totals = await u.reports.totals(child_id, shown, shown, frozenset({APP, WEB, *BLOCKS}), actor)
             requests = await u.reports.pending_requests(child_id, MAX_PENDING, actor)
@@ -160,7 +166,7 @@ class GetWeekReport:
             await u.children.get_owned(child_id, actor)
             policy = await u.policies.latest(child_id, actor)
             body = policy.body if policy else None
-            tz = body.get("tz") if body and isinstance(body.get("tz"), str) else DEFAULT_TZ
+            tz = _zone_name(body)
             today = local_day(now, tz)
             last = today if week_of is None else week_bounds_sun_sat(resolve_report_date(week_of, today)[0])[1]
             days = [last - timedelta(days=n) for n in range(WEEK_DAYS - 1, -1, -1)]

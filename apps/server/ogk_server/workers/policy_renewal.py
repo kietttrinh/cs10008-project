@@ -3,7 +3,7 @@
 The loop never dies of a failure: a database that is briefly unavailable logs one line and the next
 round tries again. Only cancellation (server shutdown) ends it.
 
-Owner: SV-Server · Task: T-020
+Owner: SV-Server · Task: T-020, T-124
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ class PolicyRenewalWorker:
             more = False
             try:
                 more = (await self._renew()).more
-            except Exception:  # not CancelledError: that is a BaseException and ends the loop
-                log.error("policy_renewal_round_failed")
+            except Exception as exc:  # not CancelledError: that is a BaseException and ends the loop
+                log.error("policy_renewal_round_failed", error_class=type(exc).__name__)
             if not more:  # a full batch means more children are due: go on without waiting
                 await self._sleep(self._interval)

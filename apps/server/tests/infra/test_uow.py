@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import pytest
@@ -18,7 +18,7 @@ from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import AuditLog
 from ogk_server.infra.uow import SqlUnitOfWork, get_read_uow, get_uow
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 from sqlalchemy.exc import OperationalError
 
 if TYPE_CHECKING:  # conftest is not importable at runtime under --import-mode=importlib
@@ -265,6 +265,11 @@ async def test_f4_6_get_uow_evicts_from_the_app_cache(
 
 async def test_begin_takes_the_write_lock_before_any_statement(db: Database, clock: FixedClock) -> None:
     """T-085 review #145: a use case reads the clock after ``begin()``, once the lock is held."""
+
+    @event.listens_for(db.engine.sync_engine, "connect")
+    def _short_wait(connection: Any, _record: Any) -> None:  # the real 10 s would only make this test slow
+        connection.execute("PRAGMA busy_timeout = 200")
+
     first, second = SqlUnitOfWork(db.sessions, clock), SqlUnitOfWork(db.sessions, clock)
     async with first:
         await first.begin()

@@ -386,8 +386,8 @@ async def command_status(
     return CommandStatusResponse(
         cmd_id=record.id,
         kind=record.kind,
-        status=record.status,  # type: ignore[arg-type]
-        result=record.result,  # type: ignore[arg-type]
+        status=record.status,
+        result=record.result,
         code=record.code,
         created_at=_rfc3339(record.created_at),
         acked_at=None if record.acked_at is None else _rfc3339(record.acked_at),
