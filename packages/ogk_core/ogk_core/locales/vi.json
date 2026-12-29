@@ -3,7 +3,7 @@
   "tray.tooltip.remaining": {
     "other": "Còn {count} phút hôm nay"
   },
-  "tray.menu.today": "Hôm nay em đã dùng gì",
+  "tray.menu.today": "Hôm nay con đã dùng gì",
   "tray.menu.rules": "Luật của bố mẹ",
   "tray.menu.changes": "Bố mẹ đã thay đổi gì",
   "tray.menu.more_time": "Xin thêm giờ",
@@ -40,7 +40,7 @@
   "grace.body": {
     "other": "Máy sẽ khóa sau {count} giây."
   },
-  "grace.done": "Em lưu bài xong rồi",
+  "grace.done": "Con lưu bài xong rồi",
   "grace.minimize": "Thu gọn",
   "grace.expand": "Mở rộng",
   "grace.compact_seconds": "{seconds}s",
@@ -60,7 +60,7 @@
     "other": "Nhóm {category} đã dùng hết {count} phút hôm nay. Luật do {set_by} đặt."
   },
   "reason.budget_exhausted_no_minutes": "Nhóm {category} đã hết thời gian hôm nay. Luật do {set_by} đặt.",
-  "reason.quota_exhausted": "Bạn đã dùng hết thời gian cho phép hôm nay.",
+  "reason.quota_exhausted": "Con đã dùng hết thời gian cho phép hôm nay.",
   "reason.parent_lock": "Bố mẹ đang tạm khóa máy lúc này.",
   "reason.degraded_night": "Đang trong khung giờ nghỉ ban đêm (chưa tải được luật mới).",
   "reason.schedule_closed": "Bây giờ là giờ nghỉ theo lịch. Luật do {set_by} đặt.",
@@ -208,7 +208,7 @@
   "auth.reset.confirm.submit": "Đổi mật khẩu",
   "auth.reset.confirm.done": "Đã đổi mật khẩu. Hãy đăng nhập bằng mật khẩu mới.",
   "auth.reset.error.no_token": "Không tìm thấy mã đặt lại trong link. Hãy mở link trong email bằng trình duyệt của điện thoại (Chrome, Safari), không mở trong ứng dụng email.",
-  "rule.set_by.fallback": "Bố mẹ của bạn",
+  "rule.set_by.fallback": "Bố mẹ",
   "dash.schedule.title": "Hạn mức & Lịch hàng tuần",
   "dash.schedule.quota_section": "Hạn mức thời gian mỗi ngày",
   "dash.schedule.quota_weekday": "Ngày thường (Thứ 2 – Thứ 6)",
@@ -623,7 +623,7 @@
   "dash.docs.tray_blocked_title": "Cửa sổ lý do chặn (Blocked)",
   "dash.docs.tray_blocked_body": "Tự động bật lên khi một ứng dụng hoặc trang web bị chặn, nêu rõ tên mục bị chặn, nhóm danh mục, lý do và người đặt luật (NT4). Có nút \"Con nghĩ trang/app này bị chặn nhầm\" để gửi yêu cầu kiểm tra cho bố mẹ.",
   "dash.docs.tray_grace_title": "Cửa sổ ân hạn 60 giây (Grace)",
-  "dash.docs.tray_grace_body": "Xuất hiện khi sắp hết giờ dùng máy hoặc sắp tới giờ khóa theo lịch. Thẻ đếm ngược 60 giây có thể kéo di chuyển hoặc thu gọn, giúp trẻ kịp lưu bài trước khi khóa kèm nút \"Em lưu bài xong rồi\" và \"Xin thêm giờ\".",
+  "dash.docs.tray_grace_body": "Xuất hiện khi sắp hết giờ dùng máy hoặc sắp tới giờ khóa theo lịch. Thẻ đếm ngược 60 giây có thể kéo di chuyển hoặc thu gọn, giúp trẻ kịp lưu bài trước khi khóa kèm nút \"Con lưu bài xong rồi\" (thu thẻ thành đồng hồ đếm ngược nhỏ, máy vẫn khóa khi hết giờ) và \"Xin thêm giờ\".",
   "dash.docs.tray_request_title": "Hộp thoại xin thêm giờ / báo chặn nhầm",
   "dash.docs.tray_request_body": "Cho phép trẻ gửi yêu cầu trực tiếp tới phụ huynh bằng các lựa chọn thời lượng và lý do có sẵn (hoặc nhập tên miền/ứng dụng nghi chặn nhầm). Trạng thái chờ, duyệt hoặc từ chối sẽ được cập nhật ngay trên hộp thoại và thông báo khay.",
   "dash.docs.tray_lock_title": "Màn hình khóa toàn màn hình",

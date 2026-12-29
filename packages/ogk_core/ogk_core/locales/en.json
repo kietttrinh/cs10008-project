@@ -651,7 +651,7 @@
   "dash.docs.tray_blocked_title": "Blocked notice window",
   "dash.docs.tray_blocked_body": "Appears automatically when an app or website is blocked, clearly showing the subject, category, reason, and who set the rule (NT4). Includes a button to report a suspected wrong block to parents.",
   "dash.docs.tray_grace_title": "60-second grace countdown",
-  "dash.docs.tray_grace_body": "Appears right before screen time runs out or a scheduled lock begins. This draggable, collapsible 60-second countdown gives the child time to save their work, with \"I've saved my work\" and \"Ask for more time\" actions.",
+  "dash.docs.tray_grace_body": "Appears right before screen time runs out or a scheduled lock begins. This draggable, collapsible 60-second countdown gives the child time to save their work, with \"I've saved my work\" (folds the card into a small countdown; the PC still locks when it ends) and \"Ask for more time\" actions.",
   "dash.docs.tray_request_title": "Ask for more time / Wrong block dialog",
   "dash.docs.tray_request_body": "Lets the child send structured requests to parents with preset durations and reasons (or submit a domain/app suspected of being blocked by mistake). Pending, approved, and declined states update live in the dialog and tray notifications.",
   "dash.docs.tray_lock_title": "Full-screen lock screen",

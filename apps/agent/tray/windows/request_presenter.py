@@ -1,6 +1,6 @@
 """RequestPresenter: pure-Python NT3 child request builder and RequestUpdate formatter.
 
-Owner: SV-UI · Task: T-049
+Owner: SV-UI · Task: T-049, T-127
 """
 
 from __future__ import annotations
@@ -23,7 +23,9 @@ REASONS: tuple[ipc.RequestReason, ...] = ("homework", "unfinished", "other")
 MIN_MINUTES = 1
 MAX_MINUTES = 120
 MAX_SUBJECT_LEN = 253
-PENDING_TTL_SEC = 120.0
+ACK_TTL_SEC = 120.0  # the service has not confirmed the request: it may be lost, so let the child retry
+# Confirmed: the server keeps a more_time request 30 minutes; plus 2 for its one-minute worker and the delivery.
+PENDING_TTL_SEC = 32 * 60.0
 _BLOCKED_UNICODE_CATS = frozenset({"Cc", "Cf", "Zl", "Zp"})
 _FORBIDDEN_SUBJECT_CHARS = frozenset(":/?#@\\")
 _EXE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*\.exe$", re.ASCII)
@@ -105,10 +107,12 @@ class RequestPresenter:
         tr: Translator,
         *,
         clock: Callable[[], float] = time.monotonic,
+        ack_ttl_sec: float = ACK_TTL_SEC,
         pending_ttl_sec: float = PENDING_TTL_SEC,
     ) -> None:
         self.tr = tr
         self._clock = clock
+        self._ack_ttl_sec = ack_ttl_sec
         self._pending_ttl_sec = pending_ttl_sec
         self.kind: RequestKind = "more_time"
         self.minutes: int = MINUTE_PRESETS[0]
@@ -134,7 +138,8 @@ class RequestPresenter:
     def _refresh_pending_expiry(self) -> bool:
         if not self.more_time_pending or self._pending_since is None:
             return False
-        if (self._clock() - self._pending_since) >= self._pending_ttl_sec:
+        limit = self._pending_ttl_sec if self._pending_request_id else self._ack_ttl_sec
+        if (self._clock() - self._pending_since) >= limit:
             self._clear_pending(timed_out=True)
             return True
         return False
