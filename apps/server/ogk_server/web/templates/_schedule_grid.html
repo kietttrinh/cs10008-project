@@ -15,12 +15,6 @@
   <form
     method="post"
     action="{{ urls.schedule }}"
-    {% if not api_mode %}
-    hx-post="{{ urls.schedule }}"
-    hx-target="#schedule-panel"
-    hx-swap="outerHTML"
-    hx-headers='{"X-CSRF-Token": "{{ csrf_token }}"}'
-    {% endif %}
     data-schedule-form
   >
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">

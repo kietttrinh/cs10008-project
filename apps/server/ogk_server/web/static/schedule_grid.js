@@ -199,7 +199,7 @@
       });
     });
 
-    if (form && typeof window.htmx === "undefined") {
+    if (form) {
       form.addEventListener("submit", async (ev) => {
         ev.preventDefault();
         syncHidden();
@@ -215,7 +215,7 @@
           }
           return;
         }
-        const url = form.getAttribute("hx-post") || form.getAttribute("action") || window.location.href;
+        const url = form.getAttribute("action") || window.location.href;
         const body = new URLSearchParams(new FormData(form));
         try {
           const resp = await fetch(url, {
@@ -237,15 +237,6 @@
       });
     }
   }
-
-  document.addEventListener("htmx:configRequest", (ev) => {
-    const token = csrfToken();
-    if (token) ev.detail.headers["X-CSRF-Token"] = token;
-  });
-
-  document.addEventListener("htmx:afterSwap", () => {
-    bindSchedulePanel(document.getElementById("schedule-panel"));
-  });
 
   document.addEventListener("DOMContentLoaded", () => {
     bindSchedulePanel(document.getElementById("schedule-panel"));
