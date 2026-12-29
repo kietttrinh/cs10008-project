@@ -25,6 +25,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from ogk_core.domain.clock import Clock
 from starlette.datastructures import State
+from starlette.types import ASGIApp
 
 from ogk_server.api.problems import install_problem_handlers, problem
 from ogk_server.api.v1.agent import router as agent_router
@@ -72,6 +73,7 @@ from ogk_server.infra.nudger import HubPolicyNudger
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.rate_limit import TokenBucketLimiter
 from ogk_server.infra.readiness import ReadinessProbe
+from ogk_server.infra.security_headers import SecurityHeaders
 from ogk_server.infra.uow import SqlUnitOfWork
 from ogk_server.infra.ws_hub import CLOSE_GOING_AWAY, InMemoryCommandHub
 from ogk_server.settings import DEFAULT_MAX_BODY_BYTES, Settings, load_server_keys
@@ -121,6 +123,16 @@ log = structlog.get_logger(__name__)
 Lifespan = Callable[[FastAPI], AbstractAsyncContextManager[None]]
 
 
+class _Server(FastAPI):
+    """``add_middleware`` runs inside Starlette's 500 handler; the security headers must be outside it (T-124)."""
+
+    def build_middleware_stack(self) -> ASGIApp:
+        return SecurityHeaders(
+            super().build_middleware_stack(),
+            https=lambda: str(getattr(self.state, "public_origin", "")).startswith("https://"),
+        )
+
+
 def create_app(settings: Settings | None = None, *, clock: Clock | None = None) -> FastAPI:
     """``settings``/``clock`` are for tests; by default ``Settings()`` and the system clock at startup.
 
@@ -129,7 +141,7 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
     FastAPI's pages load Swagger UI / ReDoc from a public CDN (forbidden list #3).
     """
     dev = os.environ.get("OGK_ENV") == "dev"
-    app = FastAPI(
+    app = _Server(
         title="OGK server",
         docs_url=None,
         redoc_url=None,
