@@ -135,5 +135,11 @@ async def test_f4_4_menu_links_to_the_audit_page_of_the_child(
 def test_f5_login_next_accepts_the_audit_page() -> None:
     good = _path(uuid.uuid4(), "?before_seq=8")
     assert safe_page_after_login(good) == good
-    refused = (f"{_path(uuid.uuid4())}/x", f"//evil.example{good}", f"https://evil.example{good}")
+    refused = (
+        f"{_path(uuid.uuid4())}/x",
+        f"{_path(uuid.uuid4())}\n",
+        f"//evil.example{good}",
+        f"/%2f/evil.example{good}",
+        f"https://evil.example{good}",
+    )
     assert [safe_page_after_login(raw) for raw in refused] == ["/"] * len(refused)

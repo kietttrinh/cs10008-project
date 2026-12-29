@@ -130,7 +130,8 @@ async def test_f4_5_child_consent_is_checked_by_the_server(
     _assert_problem(
         await _issue(call, login, {**body, "child_consent_confirmed": False}), 422, "child_consent_required"
     )
-    _assert_problem(await _issue(call, login, {**body, "child_consent_confirmed": "true"}), 422, "invalid_request")
+    for odd in ("true", 1, None):
+        _assert_problem(await _issue(call, login, {**body, "child_consent_confirmed": odd}), 422, "invalid_request")
     foreign = {**body, "child_id": str((await seed()).child_id)}
     _assert_problem(await call("POST", PATH, json=foreign, headers=login.headers(), peer=PARENT_IP), 404, "not_found")
     assert await _codes(db) == 0
