@@ -89,7 +89,7 @@ def problem(status: int, code: str, headers: dict[str, str] | None = None, **ext
 async def _enroll_error(_request: Request, exc: Exception) -> JSONResponse:
     if not isinstance(exc, EnrollError):  # a real check: asserts vanish under -O
         raise exc
-    extra = {"limit": exc.limit} if isinstance(exc, ProfileLimitReached) else {}
+    extra: dict[str, Any] = {"limit": exc.limit} if isinstance(exc, ProfileLimitReached) else {}
     return problem(_ENROLL_STATUS.get(type(exc), 400), exc.code, **extra)
 
 

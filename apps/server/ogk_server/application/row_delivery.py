@@ -21,7 +21,7 @@ Owner: SV-Server · Task: T-094, T-046
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
 from typing import Protocol
 
@@ -56,7 +56,7 @@ class SignedRow(Protocol):
 class SignedRowRepo(Protocol):
     """The three repository methods delivery needs (``RemovalRepo``, ``PurgeRepo``)."""
 
-    async def open_for_device(self, device_id: uuid.UUID) -> list[SignedRow]: ...  # pragma: no cover
+    async def open_for_device(self, device_id: uuid.UUID) -> Sequence[SignedRow]: ...  # pragma: no cover
 
     async def mint(
         self,

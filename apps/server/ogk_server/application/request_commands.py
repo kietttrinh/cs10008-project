@@ -53,12 +53,12 @@ class DecisionCommands:
 
     def grant(self, actor: Actor, row: StoredRequest, now: datetime) -> NewCommand:
         """The approved ``more_time``: exactly the minutes asked (D5)."""
-        args = {"minutes": row.minutes, "request_id": str(row.eid)}
+        args: dict[str, object] = {"minutes": row.minutes, "request_id": str(row.eid)}
         return self._new(actor, row, "add_minutes", args, now, COMMAND_LIFETIME)
 
     def decided(self, actor: Actor | None, row: StoredRequest, decision: str, code: str, now: datetime) -> NewCommand:
         """``request_decided``; ``actor=None`` is the system (expiry, not delivered): no sender name."""
-        args = {"request_id": str(row.eid), "decision": decision, "reason_code": code}
+        args: dict[str, object] = {"request_id": str(row.eid), "decision": decision, "reason_code": code}
         return self._new(actor, row, REQUEST_DECIDED, args, now, REQUEST_DECISION_LIFETIME)
 
     def _new(

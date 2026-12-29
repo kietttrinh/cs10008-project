@@ -140,7 +140,7 @@ def cmd_check(a: argparse.Namespace) -> int:
             uvrun("ruff", "format", "--check", ".") if UV else ["ruff", "format", "--check", "."],
             needs=["pyproject.toml"],
         )
-    run("mypy core", uvrun("mypy"), needs=["packages/ogk_core"])  # scope comes from [tool.mypy] files
+    run("mypy core + server", uvrun("mypy"), needs=["packages/ogk_core"])  # scope comes from [tool.mypy] files
     run("import contracts", uvrun("lint-imports"), needs=["packages/ogk_core"])
     if (ROOT / "apps/server/migrations").exists():
         run("alembic 1 head", uvrun("python", "tools/guards/check_alembic_heads.py"))

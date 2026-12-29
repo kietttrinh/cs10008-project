@@ -268,7 +268,7 @@ class SqlDeviceRepo:
         return DeviceHealth(row.agent_version, frozenset(row.last_flags or ()), last_seen=row.last_seen)
 
 
-def _idle_stmt(cutoff: datetime) -> Select[tuple[uuid.UUID]]:
+def _idle_stmt(cutoff: datetime) -> Select[uuid.UUID]:
     """Active, no binding, silent since ``cutoff`` (never seen: counted from the latest removal)."""
     latest = (
         select(DeviceRemoval.device_id, func.max(DeviceRemoval.created_at).label("at"))
@@ -283,7 +283,7 @@ def _idle_stmt(cutoff: datetime) -> Select[tuple[uuid.UUID]]:
     )
 
 
-def _lock_child_stmt(child_id: uuid.UUID) -> Select[tuple[uuid.UUID]]:
+def _lock_child_stmt(child_id: uuid.UUID) -> Select[uuid.UUID]:
     """``SELECT … FOR NO KEY UPDATE`` on PostgreSQL; SQLite drops the clause (its write transaction is exclusive).
 
     Not ``FOR UPDATE``: that also blocks the ``FOR KEY SHARE`` of an FK check, so an upload holding its device
@@ -292,7 +292,7 @@ def _lock_child_stmt(child_id: uuid.UUID) -> Select[tuple[uuid.UUID]]:
     return select(Child.id).where(Child.id == child_id).with_for_update(key_share=True)
 
 
-def _lock_device_stmt(device_id: uuid.UUID) -> Select[tuple[uuid.UUID]]:
+def _lock_device_stmt(device_id: uuid.UUID) -> Select[uuid.UUID]:
     """``SELECT … FOR UPDATE`` on PostgreSQL; SQLite drops the clause (its write transaction is exclusive)."""
     return select(Device.id).where(Device.id == device_id, Device.status == "active").with_for_update()
 
@@ -773,7 +773,7 @@ class SqlReportRepo:
             DailyRollup.day <= last,
             DailyRollup.type.in_(sorted(types)),
         )
-        return [UsageTotal(r.day, r.type, r.subject, r.total_sec, r.count) for r in await self._s.execute(stmt)]
+        return [UsageTotal(*row) for row in await self._s.execute(stmt)]
 
     async def pending_requests(self, child_id: uuid.UUID, limit: int, actor: Actor) -> list[RequestRecord]:
         await self._owned(child_id, actor)

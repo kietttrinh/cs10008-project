@@ -645,9 +645,9 @@ AUDIT_TRIGGER_NAMES = {
 }
 
 for _stmt in AUDIT_TRIGGERS_SQLITE:
-    event.listen(AuditLog.__table__, "after_create", DDL(_stmt).execute_if(dialect="sqlite"))
+    event.listen(AuditLog.__table__, "after_create", DDL(_stmt).execute_if(dialect="sqlite"))  # type: ignore[no-untyped-call]  # SQLAlchemy leaves DDL() untyped
 for _stmt in AUDIT_TRIGGERS_POSTGRESQL:
-    event.listen(AuditLog.__table__, "after_create", DDL(_stmt).execute_if(dialect="postgresql"))
+    event.listen(AuditLog.__table__, "after_create", DDL(_stmt).execute_if(dialect="postgresql"))  # type: ignore[no-untyped-call]
 
 
 # ---------------------------------------------------------------------------

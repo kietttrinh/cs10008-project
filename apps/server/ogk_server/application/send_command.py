@@ -116,7 +116,7 @@ class SendCommand:
             if command.child_id not in await uow.profiles.bound_children(device.id):  # in the write transaction
                 raise NotFound  # a child of this parent, but not served by this PC (or someone else's child)
             await uow.commands.add(device, command)
-            new = {"kind": command.kind, "device_id": str(device.id), "cmd_id": str(command.id)}
+            new: dict[str, str | int] = {"kind": command.kind, "device_id": str(device.id), "cmd_id": str(command.id)}
             if minutes is not None:
                 new["minutes"] = minutes
             await uow.audit.append(actor, ip, AUDIT_ACTION, f"child:{command.child_id}", None, new)
