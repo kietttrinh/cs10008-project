@@ -13,9 +13,10 @@ and the conditional ``mark_used`` lets exactly one of them win.
 Issuing a code records who issued it and the label of the ``PRIVACY.md`` the server runs with
 (``CONSENT_VERSION``, first 16 hex of its SHA-256): audit ``device.enroll_code_issued`` in the same
 transaction (spec T-050 §2, T-105). A request carrying any other label (a page built before
-``PRIVACY.md`` changed) gets ``ConsentOutdated`` and no code.
+``PRIVACY.md`` changed) gets ``ConsentOutdated`` and no code. The parent also confirms that a child
+aged 7 or older agrees (T-123); the question is conditional, so it is asked and recorded for every age.
 
-Owner: SV-Server · Task: T-011, T-050, T-094, T-105, T-110
+Owner: SV-Server · Task: T-011, T-050, T-094, T-105, T-110, T-123
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ from pathlib import Path
 from ogk_core.domain.clock import Clock
 from ogk_core.protocol.messages import CROCKFORD_ALPHABET, ENROLL_CODE_LEN, EnrollRequest, EnrollResponse
 
+from ogk_server.application.children import ChildConsentRequired
 from ogk_server.application.ports import Actor, EnrollCodeRecord, NotFound, TokenIssuer, UnitOfWork
 from ogk_server.application.tokens import issue_token_pair
 
@@ -109,7 +111,9 @@ class IssueEnrollCode:
         self._uow = uow
         self._clock = clock
 
-    async def __call__(self, actor: Actor, child_id: uuid.UUID, consent_version: str, ip: str | None) -> IssuedCode:
+    async def __call__(
+        self, actor: Actor, child_id: uuid.UUID, consent_version: str, ip: str | None, *, child_consent: bool
+    ) -> IssuedCode:
         """The code to show the parent, ``XXXX-XXXX``. ``NotFound`` if the actor may not pair this child."""
         if actor.role != "parent":
             raise NotFound  # only a parent can consent: not the child's view, not the system
@@ -118,6 +122,8 @@ class IssueEnrollCode:
         code = "".join(secrets.choice(CROCKFORD_ALPHABET) for _ in range(ENROLL_CODE_LEN))
         async with self._uow as uow:
             child = await uow.children.get_owned(child_id, actor)
+            if not child_consent:  # after the ownership check: another family's child stays a 404
+                raise ChildConsentRequired
             now = self._clock.wall()
             expires_at = now + ENROLL_CODE_TTL
             await uow.enroll_codes.add(enroll_code_hash(code), child.id, now, expires_at)
@@ -126,7 +132,11 @@ class IssueEnrollCode:
                 ip,
                 "device.enroll_code_issued",
                 f"child:{child.id}",
-                new={"expires_at": expires_at.isoformat(), "consent_version": consent_version},
+                new={
+                    "expires_at": expires_at.isoformat(),
+                    "consent_version": consent_version,
+                    "child_consent_confirmed": True,
+                },
             )
             await uow.commit()
         half = ENROLL_CODE_LEN // 2

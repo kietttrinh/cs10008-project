@@ -162,7 +162,7 @@
     </div>
     <div class="field">
       <label for="child-birth-year">{{ t('dash.profiles.birth_year') }}</label>
-      <select id="child-birth-year" name="birth_year" required data-birth-year-select>
+      <select id="child-birth-year" name="birth_year" required data-birth-year-select data-consent-max-year="{{ vm.child_consent_max_birth_year }}">
         {% for yr in vm.birth_years %}
         <option value="{{ yr }}">{{ yr }}</option>
         {% endfor %}

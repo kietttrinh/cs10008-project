@@ -5,7 +5,7 @@ pre-session token of the form's purpose, honeypot and time trap, one queued job 
 every email, the confirm's 201 + session, its 400/422 codes, no PII in the logs, the pages (404 until
 T-096 adds their templates) and the login page's flags.
 
-Owner: SV-Server · Task: T-085
+Owner: SV-Server · Task: T-085, T-123
 """
 
 from __future__ import annotations
@@ -101,8 +101,10 @@ def _form(app: FastAPI, clock: FixedClock, purpose: str, *, wait: float = 2) -> 
 
 
 async def _register(call: Call, app: FastAPI, clock: FixedClock, body: dict[str, Any], **kw: Any) -> httpx.Response:
+    """Sends the consent of the register page unless ``body`` says otherwise."""
     headers = kw.pop("headers", None) or _form(app, clock, SIGNUP_REQUEST)
-    return await call("POST", "/api/v1/auth/register", json=body, headers=headers, peer=kw.pop("peer", PARENT_IP))
+    sent = {"consent_accepted": True, **body}
+    return await call("POST", "/api/v1/auth/register", json=sent, headers=headers, peer=kw.pop("peer", PARENT_IP))
 
 
 async def _link_token(call: Call, app: FastAPI, clock: FixedClock, mailer: FakeMailSender) -> str:
@@ -190,12 +192,29 @@ async def test_f5_register_traps_answer_202_and_queue_nothing(
         {"email": EMAIL, "locale": "fr"},
         {"email": EMAIL, "admin": True},
         {"email": 5},
+        {"email": EMAIL, "consent_accepted": False},  # T-123: only a real ``true`` is a consent
+        {"email": EMAIL, "consent_accepted": "true"},
+        {"email": EMAIL, "consent_accepted": 1},
+        {"email": EMAIL, "consent_accepted": None},
     ],
 )
 async def test_f5_register_bad_body_is_422(
     call: Call, app: FastAPI, clock: FixedClock, mailer: FakeMailSender, body: dict[str, Any]
 ) -> None:
     assert (await _register(call, app, clock, body)).status_code == 422
+
+
+async def test_f5_register_without_the_consent_sends_no_mail(
+    call: Call, app: FastAPI, clock: FixedClock, mailer: FakeMailSender, db: Database
+) -> None:
+    """T-123: the browser's check can be skipped, the server's cannot."""
+    headers = _form(app, clock, SIGNUP_REQUEST)
+    refused = await call("POST", "/api/v1/auth/register", json={"email": EMAIL}, headers=headers, peer=PARENT_IP)
+    _assert_problem(refused, 422, "invalid_request")
+    await _drain(app)
+    assert mailer.sent == []
+    async with db.sessions() as session:
+        assert await session.scalar(select(func.count()).select_from(SignupRequest)) == 0
 
 
 async def test_f5_register_bucket_is_10_per_hour_per_ip_before_the_body(

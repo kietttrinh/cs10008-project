@@ -24,7 +24,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ogk_server.api.body import BodyRejected
 from ogk_server.application.child_notices import ChildNotBound
-from ogk_server.application.children import BirthYearOutOfRange, ChildLimitReached
+from ogk_server.application.children import BirthYearOutOfRange, ChildConsentRequired, ChildLimitReached
 from ogk_server.application.enroll import (
     ConsentOutdated,
     EnrollCodeExpired,
@@ -200,6 +200,10 @@ async def _age_out_of_range(_request: Request, _exc: Exception) -> JSONResponse:
     return problem(422, "invalid_request", errors=[{"loc": ["body", "birth_year"], "type": "age_out_of_range"}])
 
 
+async def _child_consent_required(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(422, ChildConsentRequired.code)
+
+
 async def _consent_outdated(_request: Request, _exc: Exception) -> JSONResponse:
     return problem(409, "consent_outdated")  # the page was built for an older PRIVACY.md: reload it
 
@@ -330,6 +334,7 @@ def install_problem_handlers(app: FastAPI) -> None:
     app.add_exception_handler(TotpSetupExpired, _totp_setup_expired)
     app.add_exception_handler(ChildLimitReached, _child_limit)
     app.add_exception_handler(BirthYearOutOfRange, _age_out_of_range)
+    app.add_exception_handler(ChildConsentRequired, _child_consent_required)
     app.add_exception_handler(ConsentOutdated, _consent_outdated)
     app.add_exception_handler(NotFound, _not_found)
     app.add_exception_handler(FieldDecryptError, _field_decrypt_failed)

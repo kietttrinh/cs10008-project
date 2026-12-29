@@ -7,7 +7,7 @@ of the form's purpose. The request handler then checks the honeypot and the 2-se
 trapped request all get the same 202 after the same work. The confirm runs ``ConfirmSignup`` and
 answers 201 with a new session cookie. Logs carry outcome codes only.
 
-Owner: SV-Server · Task: T-085
+Owner: SV-Server · Task: T-085, T-123
 """
 
 from __future__ import annotations
@@ -80,10 +80,18 @@ confirm_router = APIRouter(
 )
 
 
+def _accepted(value: bool) -> bool:
+    """Only ``true``. Not ``Literal[True]``: that also takes the number 1."""
+    if not value:
+        raise ValueError("consent required")
+    return value
+
+
 class SignupRequestIn(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     email: Annotated[str, Field(min_length=3, max_length=EMAIL_MAX_BYTES), AfterValidator(email_shape)]
+    consent_accepted: Annotated[bool, AfterValidator(_accepted)]  # Terms of Use and Privacy Terms (T-123)
     locale: Literal["vi", "en"] | None = None
     homepage: str = Field(default="", max_length=HONEYPOT_MAX)
 

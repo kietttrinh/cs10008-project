@@ -1,6 +1,6 @@
 """``POST /api/v1/enroll-codes`` over HTTP (F4.5; spec T-050 §2 "Pairing code").
 
-Owner: SV-Server · Task: T-050
+Owner: SV-Server · Task: T-050, T-123
 """
 
 from __future__ import annotations
@@ -39,7 +39,9 @@ async def login(family: Family, open_session: OpenSession) -> ParentLogin:
 
 
 async def _issue(call: Call, login: ParentLogin, body: dict[str, Any], **headers: Any) -> httpx.Response:
-    return await call("POST", PATH, json=body, headers=login.headers(**headers), peer=PARENT_IP)
+    """Sends the child's consent unless ``body`` says otherwise."""
+    sent = {"child_consent_confirmed": True, **body}
+    return await call("POST", PATH, json=sent, headers=login.headers(**headers), peer=PARENT_IP)
 
 
 async def _codes(db: Database) -> int:
@@ -116,6 +118,23 @@ async def test_f4_5_outdated_consent_is_409(
 )
 async def test_f4_5_enroll_code_bad_input_is_422(call: Call, login: ParentLogin, body: dict[str, Any]) -> None:
     _assert_problem(await _issue(call, login, body), 422, "invalid_request")
+
+
+async def test_f4_5_child_consent_is_checked_by_the_server(
+    call: Call, family: Family, login: ParentLogin, seed: Seed, db: Database
+) -> None:
+    """T-123: no code without a real ``true``; another family's child is still 404 (no ownership leak)."""
+    body = {"child_id": str(family.child_id), "consent_version": CONSENT_VERSION}
+    missing = await call("POST", PATH, json=body, headers=login.headers(), peer=PARENT_IP)
+    _assert_problem(missing, 422, "child_consent_required")
+    _assert_problem(
+        await _issue(call, login, {**body, "child_consent_confirmed": False}), 422, "child_consent_required"
+    )
+    for odd in ("true", 1, None):
+        _assert_problem(await _issue(call, login, {**body, "child_consent_confirmed": odd}), 422, "invalid_request")
+    foreign = {**body, "child_id": str((await seed()).child_id)}
+    _assert_problem(await call("POST", PATH, json=foreign, headers=login.headers(), peer=PARENT_IP), 404, "not_found")
+    assert await _codes(db) == 0
 
 
 async def test_f4_5_enroll_code_needs_a_session_and_csrf(

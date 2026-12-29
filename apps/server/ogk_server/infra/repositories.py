@@ -317,13 +317,21 @@ class SqlProfileRepo:
         if actor.role != "parent":
             raise NotFound
         stmt = (
-            select(DeviceProfile.device_id, DeviceProfile.child_id, DeviceProfile.pc_number, Device.last_seen)
+            select(
+                DeviceProfile.device_id,
+                DeviceProfile.child_id,
+                DeviceProfile.pc_number,
+                Device.last_seen,
+                Device.last_flags,
+            )
             .join(Device, Device.id == DeviceProfile.device_id)
             .where(Device.parent_id == actor.id, Device.status == "active")
             .order_by(DeviceProfile.child_id, DeviceProfile.pc_number)
         )
         rows = await self._s.execute(stmt)
-        return [FamilyBinding(r.device_id, r.child_id, r.pc_number, r.last_seen) for r in rows]
+        return [
+            FamilyBinding(r.device_id, r.child_id, r.pc_number, r.last_seen, tuple(r.last_flags or ())) for r in rows
+        ]
 
     async def bound_children(self, device_id: uuid.UUID) -> tuple[uuid.UUID, ...]:
         stmt = (
