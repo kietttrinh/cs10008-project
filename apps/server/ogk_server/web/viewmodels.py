@@ -215,6 +215,7 @@ class PairedPcVM:
     online: bool
     last_seen: str  # ISO 8601; "" before the first heartbeat
     only_child: bool  # True: removing this child leaves the PC without any, so OGK stops managing it
+    flags: list[str] = field(default_factory=list)  # warnings of the last heartbeat, like ``DeviceVM.flags`` (T-123)
 
 
 @dataclass(frozen=True)
@@ -241,6 +242,7 @@ class ProfilesPageVM:
     children: list[ChildProfileVM]  # by name
     cleanups: list[PendingCleanupVM]  # oldest first
     birth_years: list[int]  # what ``POST /children`` accepts now, newest first
+    child_consent_max_birth_year: int  # born then or earlier: ask for the child's own consent (T-123)
     child_limit: int
     consent_version: str  # send it back unchanged in ``POST /enroll-codes``
     tz: str  # the zone to show the times in

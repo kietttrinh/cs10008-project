@@ -186,7 +186,11 @@ class LockScreenPresenter:
         """Build a freshly translated snapshot in the active locale."""
         if self.decision is not None:
             reason_title, reason_body = render_decision(self.tr, self.decision.model_dump())
-            if self.decision.set_by and self.decision.set_by not in reason_body:
+            if self.decision.reason_code == "parent_lock":
+                # A parent locked the PC by hand: that person set no rule. Always say who it was (NT4, T-122).
+                set_by = self.decision.set_by.strip() or self.tr.t("rule.set_by.fallback")
+                reason_body = f"{reason_body} {self.tr.t('lock.locked_by', set_by=set_by)}"
+            elif self.decision.set_by and self.decision.set_by not in reason_body:
                 reason_body = f"{reason_body} {self.tr.t('lock.set_by', set_by=self.decision.set_by)}"
         else:
             reason_title, reason_body = "", ""

@@ -19,9 +19,8 @@ from ogk_server.application.ports import UnitOfWork
 from ogk_server.application.reports import zone_of
 from ogk_server.auth.deps import current_session
 from ogk_server.infra.uow import get_read_uow
-from ogk_server.web.nav import PROFILES, NavUrls, urls_for
 from ogk_server.web.pages import DashboardPageRoute, Page, dashboard_page
-from ogk_server.web.viewmodels import LayoutVM, SecurityVM
+from ogk_server.web.viewmodels import SecurityVM
 
 router = APIRouter(route_class=DashboardPageRoute)
 
@@ -58,18 +57,4 @@ async def security_page(
     page: Page = Depends(dashboard_page),  # noqa: B008
     vm: SecurityVM = Depends(get_security_vm),  # noqa: B008
 ) -> HTMLResponse:
-    if page.children:
-        first_id = page.children[0].id
-        urls = urls_for(first_id, "today", [child.id for child in page.children])
-        layout = LayoutVM(page.children, None, "en" if page.locale == "en" else "vi")
-    else:
-        urls = NavUrls(today="", week="", schedule="", rules="", profiles=PROFILES, security="/security")
-        layout = LayoutVM([], None, "en" if page.locale == "en" else "vi")
-    return page.render(
-        "security.html",
-        vm=vm,
-        enabled_date=_format_enabled_at(vm.enabled_at, page),
-        urls=urls,
-        layout=layout,
-        active_nav="security",
-    )
+    return page.for_family("security.html", "security", vm=vm, enabled_date=_format_enabled_at(vm.enabled_at, page))

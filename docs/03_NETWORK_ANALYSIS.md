@@ -105,7 +105,7 @@ Request/response có dòng khởi đầu, header, body `[2-26]`…`[2-30]`. OGK 
 | 404 / 409 / 410 (ghép đôi) | Mã không tồn tại / đã dùng / hết hạn (`enroll_code_not_found` / `enroll_code_used` / `enroll_code_expired`) | Hiện thông báo cho phụ huynh |
 | 409 `profile_limit` (+ `limit`) / `device_idle` | Thêm trẻ vào máy đã ghép đôi: máy đã có 3 trẻ / máy không còn trẻ nào (T-110). Mã chưa bị dùng | Hiện thông báo, không tự thử lại. `device_idle`: ghép đôi lại máy |
 | 404 `no_policy` | `GET /policy` khi trẻ chưa có policy | Không xảy ra nếu agent làm theo heartbeat (`latest_policy_version: 0` thì không tải) |
-| 401 `not_authenticated` | API phụ huynh khi không có `ogk_sid`, hoặc `ogk_sid` không tồn tại hay đã hết hạn | Dashboard: chuyển tới trang đăng nhập |
+| 401 `not_authenticated` | API phụ huynh khi không có `__Host-ogk_sid`, hoặc `__Host-ogk_sid` không tồn tại hay đã hết hạn | Dashboard: chuyển tới trang đăng nhập |
 | 401 `invalid_credentials` | Đăng nhập sai mật khẩu, email không tồn tại hoặc tài khoản không phải phụ huynh (cùng body, cùng thời gian Argon2) | Dashboard: hiện lỗi |
 | 403 `csrf_failed` | Thao tác ghi của phụ huynh thiếu `X-CSRF-Token` đúng, hoặc `Origin` ≠ `OGK_PUBLIC_ORIGIN` | Dashboard: tải lại trang |
 | 423 `account_locked` | Sai mật khẩu 5 lần liên tiếp → khóa 15 phút, theo tài khoản hoặc theo email không tồn tại; sai mã TOTP hoặc mã khôi phục 5 lần liên tiếp cũng khóa bước mã như vậy, với bộ đếm riêng (T-099); lần sai thứ 5 đã trả 423 | Chờ `Retry-After`; không bao giờ tự thử lại |
@@ -148,21 +148,24 @@ Kết hợp với `policy_version` trong heartbeat, agent gần như **không ba
 HTTP không lưu trạng thái; cookie tạo "phiên" `[2-32]`…`[2-35]`. Dashboard OGK dùng cookie phiên **chỉ để xác thực**, không theo dõi (khác hẳn cookie bên thứ ba quảng cáo ở `[2-36]`…`[2-40]` — liên hệ GDPR `[2-41]`):
 
 ```
-Set-Cookie: ogk_sid=<256-bit ngẫu nhiên>; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=43200
+Set-Cookie: __Host-ogk_sid=<256-bit ngẫu nhiên>; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=43200
 ```
 
 | Thuộc tính | Chống gì |
 |-----------|---------|
+| Tiền tố `__Host-` (T-124) | Trình duyệt chỉ nhận cookie này khi có `Secure`, `Path=/`, không có `Domain` và đến qua kênh an toàn → subdomain khác hoặc HTTP thường không cài được phiên giả |
 | `HttpOnly` | JavaScript (XSS) không đọc được cookie |
 | `Secure` | Không bao giờ gửi qua HTTP thường |
 | `SameSite=Lax` | Trình duyệt không gửi cookie trong POST từ site khác → giảm CSRF (vẫn dùng thêm CSRF token) |
 | `Max-Age=43200` | 12 giờ; server cũng lưu `expires_at` và hủy khi logout |
 
+Tên cũ `ogk_sid` (trước T-124) không còn được đọc; khi đăng nhập, đăng ký xong hoặc đăng xuất, server gửi thêm `Set-Cookie: ogk_sid=; …; Max-Age=0` để trình duyệt xóa nó.
+
 Server chỉ lưu **băm** của session id → lộ DB cũng không chiếm được phiên.
 
-Trước khi đăng nhập chưa có phiên (T-050): `GET /login` đặt cookie `__Host-ogk_pre` (nonce ngẫu nhiên, `Secure; HttpOnly; SameSite=Strict; Path=/`, `Max-Age=3600`), và trang gửi một token gắn với cookie đó trong `X-CSRF-Token`; `POST` còn phải có `Origin` = `OGK_PUBLIC_ORIGIN`. Cả hai được kiểm trước khi đọc body. Đăng nhập luôn phát một `ogk_sid` **mới** (cookie trình duyệt đã có không bao giờ được dùng lại, nên không có session fixation) và xóa `__Host-ogk_pre`. Sau khi đăng nhập, `GET /api/v1/auth/session` trả cho dashboard token CSRF dùng cho mọi thao tác ghi.
+Trước khi đăng nhập chưa có phiên (T-050): `GET /login` đặt cookie `__Host-ogk_pre` (nonce ngẫu nhiên, `Secure; HttpOnly; SameSite=Strict; Path=/`, `Max-Age=3600`), và trang gửi một token gắn với cookie đó trong `X-CSRF-Token`; `POST` còn phải có `Origin` = `OGK_PUBLIC_ORIGIN`. Cả hai được kiểm trước khi đọc body. Đăng nhập luôn phát một `__Host-ogk_sid` **mới** (cookie trình duyệt đã có không bao giờ được dùng lại, nên không có session fixation) và xóa `__Host-ogk_pre`. Sau khi đăng nhập, `GET /api/v1/auth/session` trả cho dashboard token CSRF dùng cho mọi thao tác ghi.
 
-Khi tài khoản bật TOTP (T-099), HTTP không trạng thái `[2-32]`…`[2-35]` nên bước "đã đúng mật khẩu, còn thiếu mã" cũng cần một cookie: `__Host-ogk_mfa` (`Secure; HttpOnly; SameSite=Strict; Path=/`, `Max-Age=300`). Tiền tố `__Host-` buộc cookie phải có `Secure`, `Path=/` và không có `Domain`, nên một subdomain không ghi đè được nó. Đây không phải phiên: gửi giá trị đó trong `ogk_sid` vẫn nhận 401. Nhập đúng mã thì server phát `ogk_sid` với id **mới** và xóa cookie chờ.
+Khi tài khoản bật TOTP (T-099), HTTP không trạng thái `[2-32]`…`[2-35]` nên bước "đã đúng mật khẩu, còn thiếu mã" cũng cần một cookie: `__Host-ogk_mfa` (`Secure; HttpOnly; SameSite=Strict; Path=/`, `Max-Age=300`). Tiền tố `__Host-` buộc cookie phải có `Secure`, `Path=/` và không có `Domain`, nên một subdomain không ghi đè được nó. Đây không phải phiên: gửi giá trị đó trong `__Host-ogk_sid` vẫn nhận 401. Nhập đúng mã thì server phát `__Host-ogk_sid` với id **mới** và xóa cookie chờ.
 
 ### 3.4b Đa ngôn ngữ dưới góc độ HTTP (content negotiation)
 
@@ -875,6 +878,18 @@ Agent (phần trên máy: #143) gửi `GET /notices` trên kết nối HTTP/2 đ
 
 **Độ tin cậy.** GET không ghi gì, nên mất phản hồi thì gửi lại an toàn. Nếu quá giới hạn, 429 kèm `Retry-After` tính bằng giây. Không có `ETag`: agent hỏi ít và phản hồi thường nhỏ, nên một 304 tiết kiệm không đáng kể (nhiều nhất ≈ 4 KB mỗi lần).
 
+### 10.13 Xóa tài khoản và tải dữ liệu của trẻ (T-125)
+
+**Tải dữ liệu** (`GET /children/{cid}/export`) là phản hồi lớn nhất của API. Mỗi sự kiện chiếm khoảng 150–160 B JSON trước khi nén (đo được 159 B khi `ts` có micro giây), nên 200 000 sự kiện là khoảng 30 MB. Trong test với 200 000 sự kiện, bộ nhớ Python dùng để tạo file luôn dưới 8 MB (không tính bộ đệm của socket).
+
+- **Không biết trước độ dài.** Server gửi khi còn đang đọc cơ sở dữ liệu, nên không có `Content-Length`: HTTP/1.1 giữa Uvicorn và Caddy dùng `Transfer-Encoding: chunked`; HTTP/2 giữa Caddy và trình duyệt dùng các frame DATA, frame cuối có `END_STREAM` `[2-49]`. Nếu trình duyệt dùng HTTP/3 (§3.5) thì cũng là frame DATA, nhưng điểm kết thúc là lúc stream QUIC đóng. Trình duyệt vì vậy không hiện được phần trăm.
+- **Biết file có đủ không.** Khóa cuối là `"complete": true`. Kết nối đứt giữa chừng thì JSON chưa đóng ngoặc, nên không đọc được: file thiếu không thể bị nhầm là đủ. Không tải tiếp được từ giữa (`Range`); phải tải lại từ đầu.
+- **Máy khách chậm.** Flow control đi qua hai chặng: cửa sổ nhận của trình duyệt đầy (TCP, và HTTP/2 theo stream và theo kết nối) thì Caddy ngừng đọc, cửa sổ TCP trên loopback đầy theo, và server ngừng đọc trang kế tiếp `[3-93]`…`[3-98]`. Việc này chỉ xảy ra khi các bộ đệm socket đã đầy: đo trực tiếp với Uvicorn, server dừng sau khoảng 2–3 MB, nên file nhỏ hơn mức đó được đọc hết ngay. Mỗi trang 1 000 dòng là một transaction đọc ngắn, nên một lượt tải chậm không giữ snapshot của SQLite và không chặn heartbeat hay upload. Máy khách không nhận thêm dữ liệu trong 120 s thì bị ngắt, để trả lại lượt tải.
+- **Thời gian.** 200 000 sự kiện (≈ 32 MB) không nén qua đường 10 Mbps mất ≈ 27 s (tính), khi đó băng thông quyết định. Caddyfile của nhóm bật `encode zstd gzip`: JSON lặp lại tên khóa nên gzip còn khoảng 1/11 (đo trên dữ liệu giả), ≈ 2,3 s trên cùng đường truyền (tính). Khi đó server mới là chỗ chậm: tạo file được ≈ 4,6 MB/s (đo trên loopback, máy đang bận), tức ≈ 7 s cho 32 MB. Cả hai trường hợp, RTT không đáng kể.
+- **Giới hạn:** 5 lượt mỗi giờ và 1 lượt cùng lúc cho mỗi tài khoản; lượt thứ hai cùng lúc nhận 429 kèm `Retry-After: 60`.
+
+**Xóa tài khoản** (`POST /auth/delete-account`) gửi body khoảng 40–60 B (đo 43 B, thêm mã TOTP là 59 B) và nhận 202 không body, 1 RTT cộng thời gian kiểm mật khẩu Argon2id. Server trả lời ngay khi tài khoản đã đóng; việc xóa dữ liệu chạy sau đó, nên thời gian chờ không phụ thuộc vào số sự kiện. 202 nghĩa là "đã nhận, chưa xong" `[2-26]`…`[2-30]`. Mỗi cặp (trẻ, máy) có một lệnh `deprovision` có chữ ký: qua WebSocket nếu máy đang kết nối, nếu không thì ở heartbeat kế tiếp, tới 30 ngày. Mất phản hồi 202 rồi gửi lại thì nhận 401, vì phiên đã bị xóa: trang nên hiểu 401 sau một lần gửi quá hạn là tài khoản có thể đã được xóa.
+
 ## 11. Bài lab Wireshark
 
 > Chỉ thực hiện trên máy của nhóm trong phòng lab. Không bắt gói trên mạng của người khác.
@@ -902,7 +917,7 @@ Agent (phần trên máy: #143) gửi `GET /notices` trên kết nối HTTP/2 đ
 | L19 Thêm trẻ vào máy đã ghép đôi (T-110, chỉ trong lab) | Loopback của server (Caddy → Uvicorn, HTTP/1.1 thường); thiết bị thử điều khiển bằng `curl`, không dùng agent đang chạy | `tcp.port == 8000 && (http.request.uri contains "/profiles" \|\| http.response_for.uri contains "/profiles" \|\| http.request.uri contains "/policy" \|\| websocket)` | (1) Gửi cùng một mã hai lần: so sánh 201 và 200; trường nào đóng vai trò số thứ tự? (2) Khi WebSocket đang mở, thêm trẻ rồi lưu một luật cho trẻ đó: từ `PUT` đến khung WebSocket mất bao lâu, khung dài bao nhiêu (≈ 396 B)? Lặp lại khi socket đã đóng. (3) Gửi 6 mã sai: request nào nhận 429, `Retry-After` là bao nhiêu, vì sao giới hạn theo thiết bị? |
 | L20 Dashboard khi để yên (T-104, chỉ trong lab) | Ethernet/Wi-Fi của phụ huynh, trình duyệt chạy với `SSLKEYLOGFILE` | `tcp.port == 443 && (http2.type in {0 1} \|\| tcp.flags.syn == 1)` | Mở trang Hôm nay 2 phút, gửi một yêu cầu của trẻ, rồi ẩn tab 30 s. (1) So lần hỏi thứ nhất với lần thứ ba: khối HEADERS dài bao nhiêu (dự kiến ≈ 18 B), 304 có frame DATA không? (2) Có bao nhiêu SYN trong lúc hỏi; mở kết nối mới cho mỗi lần hỏi thì tốn thêm gì (`[3-104]`, `[2-56]`)? (3) Từ lần hỏi trả 200 đến phản hồi `requests-panel` mất bao lâu, và khi tab ẩn có gói nào được gửi? |
 | L21 Content negotiation & đổi một phần HTML (T-058, chỉ trong lab) | Loopback của server (`127.0.0.1:8000`, chạy với `OGK_ENV=dev`, HTTP/1.1 thuần, không cần giải mã) | `tcp.port == 8000 && http && (http.request.uri contains "/web/" \|\| http.response)` | (1) Gửi `GET /web/demo/schedule` với `Accept-Language: en-US,en;q=0.9,vi;q=0.8`, rồi `vi,en;q=0.5`, rồi `fr-FR,fr;q=0.9`: kiểm tra `Content-Language` (`en`/`vi`/`vi`) và `Vary: Accept-Language, Cookie`. (2) Lấy cookie + `csrf_token` từ `GET`, gửi `POST /web/prefs/locale` kèm `X-CSRF-Token` đặt `locale=en`: tìm `Set-Cookie: ogk_lang=en; HttpOnly; SameSite=Lax`, sau đó gửi `GET` với `Accept-Language: vi` nhưng kèm cookie đó (cookie thắng) và thử `?lang=vi` (ghi đè 1 request). (3) So sánh `Content-Length` trên trang demo (`?lang=vi`): `GET /web/demo/rules` (18 449 B, có `<!DOCTYPE html>`) với `POST /web/demo/rules` kèm `X-CSRF-Token` (16 507 B, chỉ mảnh HTML — tiết kiệm ≈ 10,5%; bản EN là 17 670 B / 15 793 B; server không phụ thuộc `HX-Request`); bỏ `X-CSRF-Token` để kiểm 403. So sánh với cách lưu JSON API trên dashboard thật (§3.4b, §10.10). Lệnh `curl` đầy đủ: `docs/specs/T-058.md`; kiểm chứng tự động: `pytest apps/server/tests/web/test_network_lab_t058.py`. |
-| L22 Đăng nhập hai bước (T-099, chỉ trong lab) | Loopback của server (Caddy → Uvicorn, HTTP/1.1 không mã hóa), tài khoản demo đã bật TOTP; câu (3) bắt trên card LAN của server, điện thoại ở cùng mạng. Khi trang đăng nhập chưa có bước mã, gửi request bằng `curl` | `tcp.port == 8000 && (http.request.uri contains "/auth/" \|\| http.request.uri contains "/login" \|\| http.response_for.uri contains "/auth/" \|\| http.response_for.uri contains "/login")`; câu (3): `eth.addr == <MAC điện thoại>` | (1) Đăng nhập một lần: tìm hai `POST` và lần tải lại `/login` ở giữa. Mỗi phản hồi đặt hoặc xóa cookie nào, và `Max-Age` bao nhiêu? So `http.time` của hai `POST`: vì sao bước mã nhanh hơn nhiều? (2) Gửi lại nguyên request mã vừa thành công, kể cả cookie cũ: nhận mã lỗi gì? Làm lại bước mật khẩu rồi gửi đúng mã đó trong vòng 30 s: lần này nhận lỗi gì, vì sao khác? Đặt giá trị `__Host-ogk_mfa` vào `ogk_sid` rồi gọi `GET /api/v1/auth/session`: nhận gì? (3) Đăng nhập khi điện thoại đang dùng Wi-Fi: nó có gửi gói tin nào tới địa chỉ IP của server không? Làm lại ở chế độ máy bay: mã còn đúng không? Giải thích bằng RFC 6238. |
+| L22 Đăng nhập hai bước (T-099, chỉ trong lab) | Loopback của server (Caddy → Uvicorn, HTTP/1.1 không mã hóa), tài khoản demo đã bật TOTP; câu (3) bắt trên card LAN của server, điện thoại ở cùng mạng. Khi trang đăng nhập chưa có bước mã, gửi request bằng `curl` | `tcp.port == 8000 && (http.request.uri contains "/auth/" \|\| http.request.uri contains "/login" \|\| http.response_for.uri contains "/auth/" \|\| http.response_for.uri contains "/login")`; câu (3): `eth.addr == <MAC điện thoại>` | (1) Đăng nhập một lần: tìm hai `POST` và lần tải lại `/login` ở giữa. Mỗi phản hồi đặt hoặc xóa cookie nào, và `Max-Age` bao nhiêu? So `http.time` của hai `POST`: vì sao bước mã nhanh hơn nhiều? (2) Gửi lại nguyên request mã vừa thành công, kể cả cookie cũ: nhận mã lỗi gì? Làm lại bước mật khẩu rồi gửi đúng mã đó trong vòng 30 s: lần này nhận lỗi gì, vì sao khác? Đặt giá trị `__Host-ogk_mfa` vào `__Host-ogk_sid` rồi gọi `GET /api/v1/auth/session`: nhận gì? (3) Đăng nhập khi điện thoại đang dùng Wi-Fi: nó có gửi gói tin nào tới địa chỉ IP của server không? Làm lại ở chế độ máy bay: mã còn đúng không? Giải thích bằng RFC 6238. |
 
 Quy trình, script sinh traffic và script kiểm capture cho lab L1–L3, L8, L9: `docs/guides/WIRESHARK_LABS.md`.
 
@@ -934,6 +949,7 @@ if settings.dev and (path := os.getenv("SSLKEYLOGFILE")):
 | F3.2 Báo cáo phụ huynh | 7 + 4 | Hai GET HTTP/2, JSON, `no-store`, IW10; tổng hợp phía server (không qua mạng) | `[2-25]`, `[2-42]`…`[2-52]`, `[3-119]`…`[3-122]`, `[1-47]`…`[1-49]` |
 | NT3 Yêu cầu của trẻ | 7 + 4 | `POST` idempotent theo `eid` (201/200), polling có ETag, đẩy WS có chữ ký với heartbeat dự phòng, vòng quét hết hạn | `[2-25]`, `[2-48]`, `[2-49]`, `[3-86]`, `[3-104]`, `[4-64]`…`[4-68]` |
 | F5 Mail đăng ký / đặt lại mật khẩu | 7 + 4 | SMTP submission + STARTTLS (đẩy, server là client), mỗi mail một phiên, gửi lại có jitter; trả 202 trước khi có mail; 503 `server_busy` | `[2-58]`…`[2-67]`, `[2-56]`, `[2-26]`…`[2-30]`, `[3-86]`, `[3-104]`, `[3-106]` |
+| F3.4 Xóa tài khoản / tải dữ liệu của trẻ | 7 + 4 | `POST` trả 202 rồi mới xóa; file JSON lớn gửi theo luồng, không `Content-Length` (chunked, frame DATA), flow control khi máy khách chậm | `[2-26]`…`[2-30]`, `[2-49]`, `[3-93]`…`[3-98]` |
 | Mạng lab | 3 + 2 | DHCP, ARP, subnet, IPv6 | `[4-44]`…`[4-57]`, `[4-70]`, `[6-44]`…`[6-47]` |
 | Wi-Fi | 2 + 1 | CSMA/CA, association | `[7-59]`…`[7-74]`, `[7-100]` |
 | Quản lý | 7 | heartbeat/metrics ~ SNMP | `[5-107]`…`[5-109]` |

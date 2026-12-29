@@ -54,7 +54,7 @@ async def test_f5_db_file_has_no_clear_text(
     app: FastAPI, call: Call, db: Database, open_session: OpenSession, settings: Settings
 ) -> None:
     login = await open_session(await _parent(app, db))
-    body = {"display_name": CHILD_NAME, "birth_year": BIRTH_YEAR}
+    body = {"display_name": CHILD_NAME, "birth_year": BIRTH_YEAR, "child_consent_confirmed": True}
     response = await call("POST", "/api/v1/children", json=body, headers=login.headers(), peer="198.51.100.60")
     assert response.status_code == 201, response.text
     raw = _file_bytes(settings)

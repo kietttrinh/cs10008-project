@@ -1,4 +1,4 @@
-<!-- source: docs/05_IMPLEMENTATION.md sha256: 83cc60a72415462297408422267a5aee77715b6f2354f0c99188847530d1a1bf — update this file whenever the source changes -->
+<!-- source: docs/05_IMPLEMENTATION.md sha256: 3844bfbbd49e081c68213f4b16924b357bfde4242c5c94a7ce5efe85062a9137 — update this file whenever the source changes -->
 # 05 — Detailed implementation guide
 
 > From a blank machine to the demo. Each step has concrete commands, skeleton code and a "Definition of Done". The core has been moved into `packages/` and `apps/` and **its tests already pass** (the originals are still kept in [`reference/`](../../reference/)) (pytest, Linux) for the core: domain (schedule, time counting, clock-tamper protection), DnsGuard (UDP+TCP, pipeline, SafeSearch, cache) and server (idempotent ingest, anti-IDOR, command signing, WebSocket). The parts that call Windows APIs (service, WMI, DPAPI, firewall, tray) are skeletons that **must be tried out on Windows** during implementation.
@@ -70,7 +70,7 @@ uv add --package ogk-core pydantic cryptography tldextract babel
 uv add --package ogk-server fastapi "uvicorn[standard]" "sqlalchemy[asyncio]" aiosqlite alembic \
        argon2-cffi pyjwt pyotp jinja2 pydantic-settings structlog python-multipart
 uv add --package ogk-agent httpx[http2] websockets dnslib psutil structlog pydantic-settings
-uv add --package ogk-agent "pywin32; sys_platform == 'win32'" "PySide6; sys_platform == 'win32'" "wmi; sys_platform == 'win32'"
+uv add --package ogk-agent "pywin32; sys_platform == 'win32'" "PySide6-Essentials; sys_platform == 'win32'" "wmi; sys_platform == 'win32'"
 uv add --dev pytest pytest-asyncio hypothesis respx dnspython ruff mypy import-linter pre-commit detect-secrets
 ```
 

@@ -7,7 +7,7 @@ of the form's purpose. The request handler then checks the honeypot and the 2-se
 trapped request all get the same 202 after the same work. The confirm runs ``ConfirmSignup`` and
 answers 201 with a new session cookie. Logs carry outcome codes only.
 
-Owner: SV-Server · Task: T-085
+Owner: SV-Server · Task: T-085, T-123
 """
 
 from __future__ import annotations
@@ -28,7 +28,13 @@ from ogk_server.application.password_rules import check_password_length
 from ogk_server.application.signup import ConfirmSignup, RequestSignup
 from ogk_server.auth.form_traps import MailFormTraps
 from ogk_server.auth.presession import PRE_COOKIE, SIGNUP_CONFIRM, SIGNUP_REQUEST, PreSessionCsrf
-from ogk_server.auth.sessions import CsrfFailed, SessionIdService, origin_matches, session_cookie
+from ogk_server.auth.sessions import (
+    CsrfFailed,
+    SessionIdService,
+    expire_old_session_cookie,
+    origin_matches,
+    session_cookie,
+)
 from ogk_server.infra.uow import SqlUnitOfWork
 
 log = structlog.get_logger(__name__)
@@ -74,10 +80,18 @@ confirm_router = APIRouter(
 )
 
 
+def _accepted(value: bool) -> bool:
+    """Only ``true``. Not ``Literal[True]``: that also takes the number 1."""
+    if not value:
+        raise ValueError("consent required")
+    return value
+
+
 class SignupRequestIn(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     email: Annotated[str, Field(min_length=3, max_length=EMAIL_MAX_BYTES), AfterValidator(email_shape)]
+    consent_accepted: Annotated[bool, AfterValidator(_accepted)]  # Terms of Use and Privacy Terms (T-123)
     locale: Literal["vi", "en"] | None = None
     homepage: str = Field(default="", max_length=HONEYPOT_MAX)
 
@@ -135,5 +149,6 @@ async def confirm_signup(body: SignupConfirmIn, request: Request) -> JSONRespons
     response = JSONResponse({}, status_code=201, headers=NO_STORE)
     response.headers.append("set-cookie", session_cookie(result.sid))
     response.headers.append("set-cookie", PreSessionCsrf.clear_cookie())  # the form is spent
+    response.headers.append("set-cookie", expire_old_session_cookie())
     log.info("parent_registered")
     return response

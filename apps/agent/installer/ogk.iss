@@ -85,11 +85,15 @@ vi.LanguageID=$042A
 Source: "{#DistDir}\ogk-service\*"; DestDir: "{tmp}\stage\ogk-service"; Flags: dontcopy recursesubdirs createallsubdirs
 ; The installed copy.  Inno rolls back a failed copy, and the setup steps run afterwards.
 Source: "{#DistDir}\ogk-service\*"; DestDir: "{app}\ogk-service"; Flags: recursesubdirs createallsubdirs ignoreversion
-; The tray is optional (build.py continues without it if it did not build), so a missing folder is not an error.
+; build.py stops when the tray does not build.  Only its --skip-tray flag leaves the folder out, so a missing folder
+; is not an error here.
 Source: "{#DistDir}\ogk-tray\*"; DestDir: "{app}\ogk-tray"; Flags: recursesubdirs createallsubdirs ignoreversion skipifsourcedoesntexist
 ; The lock screen's always-allowed help sites (NT6).  The frozen tray looks four folders above its own module, which
 ; is {app}\data and not a folder inside ogk-tray, so the file cannot travel in the tray's own bundle.
 Source: "..\..\..\data\nt6_allowlist.json"; DestDir: "{app}\data"; Flags: ignoreversion
+; The third-party licence texts and OGK's own licence must travel with every copy (T-122).  A missing file stops ISCC.
+Source: "..\..\..\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion
+Source: "..\..\..\LICENSE"; DestDir: "{app}\licenses"; DestName: "OGK-LICENSE.txt"; Flags: ignoreversion
 
 [UninstallDelete]
 ; After `setup remove` succeeded, take the whole folder away (the fixed path is guaranteed by PrepareToInstall).

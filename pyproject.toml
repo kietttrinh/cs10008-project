@@ -2,6 +2,7 @@
 name = "ogk"
 version = "0.1.0"
 description = "OGK — hỗ trợ quản lý việc dùng máy tính của trẻ em (đồ án Mạng máy tính)"
+license = { text = "MIT" }
 requires-python = ">=3.12"
 dependencies = []
 
@@ -38,7 +39,7 @@ ignore = ["RUF001", "RUF002", "RUF003", "S101"]   # cho phép chữ tiếng Vi�
 
 [tool.mypy]
 strict = true
-files = ["packages/ogk_core/ogk_core"]
+files = ["packages/ogk_core/ogk_core", "apps/server/ogk_server"]  # the agent: a follow-up task (T-124 Q2)
 plugins = ["pydantic.mypy"]
 
 [tool.pytest.ini_options]

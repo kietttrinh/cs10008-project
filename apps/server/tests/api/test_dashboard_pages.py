@@ -1,6 +1,6 @@
 """The real dashboard pages: session, ownership, no demo links, content from the database (spec T-104 §2).
 
-Owner: SV-Server · Task: T-104
+Owner: SV-Server · Task: T-104, T-123
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 
     from .conftest import Call, OpenSession, ParentLogin
 
-SECTIONS = ("today", "week", "schedule", "rules")
+SECTIONS = ("today", "week", "schedule", "rules", "audit")
 
 
 def _cookie(login: ParentLogin) -> dict[str, str]:
@@ -309,7 +309,7 @@ async def test_f6_2_locale_with_session_requires_session_csrf(
 
 async def test_f6_2_locale_is_rate_limited_per_ip(call: Call) -> None:
     """A made-up session cookie costs a database read, so the per-IP bucket is taken first (04 §5.2, S2)."""
-    junk = {"Cookie": "ogk_sid=made-up"}
+    junk = {"Cookie": "__Host-ogk_sid=made-up"}
     for _ in range(300):
         assert (await call("POST", "/web/prefs/locale", headers=junk, data={"locale": "en"})).status_code == 403
     limited = await call("POST", "/web/prefs/locale", headers=junk, data={"locale": "en"})

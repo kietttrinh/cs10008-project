@@ -17,7 +17,7 @@ one wins. Quotas count rows in a sliding window (no counter table).
 Second factor (T-099): ``get`` never returns a pending step, so no route can take one for a session;
 the TOTP counter and lock are separate columns that a password reset and ``unlock`` leave alone.
 
-Owner: SV-Server · Task: T-046, T-050, T-085, T-099
+Owner: SV-Server · Task: T-046, T-050, T-085, T-099, T-125
 """
 
 from __future__ import annotations
@@ -50,6 +50,8 @@ from ogk_server.infra.models import (
     SignupRequest,
     UTCDateTime,
 )
+
+ERASED = "erased"  # ``pw_hash`` of an erased account (T-125): not an Argon2 hash, so no password matches it
 
 _PARENT_COLUMNS = (
     Parent.id,
@@ -226,6 +228,38 @@ class SqlParentRepo:
         result = cast(CursorResult[Any], await self._s.execute(stmt.execution_options(synchronize_session=False)))
         return result.rowcount == 1
 
+    async def get_email_hash(self, parent_id: uuid.UUID, actor: Actor) -> str | None:
+        if actor.role != "system":
+            raise NotFound
+        return await self._s.scalar(select(Parent.email_hash).where(Parent.id == parent_id))
+
+    async def next_to_erase(self, actor: Actor) -> uuid.UUID | None:
+        """A child or a password hash written by a request still running at the scrub is found again here."""
+        if actor.role != "system":
+            raise NotFound
+        has_child = exists().where(Child.parent_id == Parent.id)
+        stmt = select(Parent.id).where(
+            Parent.deletion_requested_at.is_not(None), or_(Parent.pw_hash != ERASED, has_child)
+        )
+        return await self._s.scalar(stmt.order_by(Parent.deletion_requested_at, Parent.id).limit(1))
+
+    async def erase_marked(self, parent_id: uuid.UUID, email_hash: str, actor: Actor) -> bool:
+        if actor.role != "system":
+            raise NotFound
+        stmt = update(Parent).where(
+            Parent.id == parent_id,
+            Parent.deletion_requested_at.is_not(None),
+            Parent.pw_hash != ERASED,
+            ~exists().where(Child.parent_id == Parent.id),
+        )
+        blank = {"email_enc": "", "account_name_enc": "", "pw_hash": ERASED, "email_hash": email_hash}
+        totp = {"totp_secret_enc": None, "totp_enabled_at": None, "totp_last_step": None, "totp_locked_until": None}
+        counters = {"totp_failures": 0, "failed_logins": 0, "locked_until": None}
+        if await _rows_changed(self._s, stmt.values(**blank, **totp, **counters)) != 1:
+            return False
+        await _rows_changed(self._s, update(Device).where(Device.parent_id == parent_id).values(hostname_enc=None))
+        return True
+
     async def _clear_lock(self, parent_id: uuid.UUID) -> bool:
         stmt = update(Parent).where(Parent.id == parent_id).values(failed_logins=0, locked_until=None)
         result = cast(CursorResult[Any], await self._s.execute(stmt.execution_options(synchronize_session=False)))
@@ -233,9 +267,9 @@ class SqlParentRepo:
 
 
 def _deletable() -> Any:
-    """Marked by phase 1 and no device left active: a revoked device never becomes active again."""
+    """Marked, erased (T-125) and no device left active: a revoked device never becomes active again."""
     active = exists().where(Device.parent_id == Parent.id, Device.status == "active")
-    return and_(Parent.deletion_requested_at.is_not(None), ~active)
+    return and_(Parent.deletion_requested_at.is_not(None), Parent.pw_hash == ERASED, ~active)
 
 
 class SqlSessionRepo:
@@ -403,6 +437,10 @@ class SqlSignupRequestRepo:
         stmt = delete(SignupRequest).where(SignupRequest.email_hash == email_hash, self._live(now))
         return await _rows_changed(self._s, stmt)
 
+    async def forget_email(self, email_hash: str) -> int:
+        stmt = update(SignupRequest).where(SignupRequest.email_hash == email_hash, SignupRequest.email_enc.is_not(None))
+        return await _rows_changed(self._s, stmt.values(email_enc=None))
+
     async def delete_created_before(self, cutoff: datetime) -> int:
         return await _rows_changed(self._s, delete(SignupRequest).where(SignupRequest.created_at < cutoff))
 
@@ -449,6 +487,9 @@ class SqlPasswordResetRepo:
     async def delete_live_for_parent(self, parent_id: uuid.UUID, now: datetime) -> int:
         stmt = delete(PasswordReset).where(PasswordReset.parent_id == parent_id, self._live(now))
         return await _rows_changed(self._s, stmt)
+
+    async def delete_all_for_parent(self, parent_id: uuid.UUID) -> int:
+        return await _rows_changed(self._s, delete(PasswordReset).where(PasswordReset.parent_id == parent_id))
 
     async def delete_created_before(self, cutoff: datetime) -> int:
         return await _rows_changed(self._s, delete(PasswordReset).where(PasswordReset.created_at < cutoff))

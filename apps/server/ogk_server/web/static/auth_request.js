@@ -1,6 +1,6 @@
 /* OGK anonymous email-request form controller (/register and /forgot-password).
  * Self-hosted vanilla ES6, zero CDN. Submits JSON with X-CSRF-Token and shows neutral 202 notice.
- * Owner: SV-UI · Task: T-096
+ * Owner: SV-UI · Task: T-096, T-123
  */
 (() => {
   "use strict";
@@ -38,12 +38,29 @@
     const errBox = form.parentElement.querySelector("[data-auth-error]");
     const sentBox = form.parentElement.querySelector("[data-auth-sent]");
 
+    const consent = form.elements.consent;
+    const consentSubmit = form.querySelector("[data-consent-submit]");
+    if (consent && consentSubmit) {
+      const syncSubmit = () => {
+        consentSubmit.disabled = !consent.checked;
+      };
+      consent.addEventListener("change", syncSubmit);
+      window.addEventListener("pageshow", syncSubmit); // the browser may restore the tick on Back or reload
+      syncSubmit();
+    }
+
     form.addEventListener("submit", async (ev) => {
       ev.preventDefault();
       if (errBox) errBox.hidden = true;
+      if (consent && !consent.checked) {
+        showBox(errBox, form.dataset.errConsentRequired || "");
+        consent.focus();
+        return;
+      }
       const email = (form.elements.email ? form.elements.email.value : "").trim();
       const homepage = form.elements.homepage ? form.elements.homepage.value : "";
       const payload = { email, homepage };
+      if (consent) payload.consent_accepted = true; // /register only: the box is ticked, checked above
       if (form.dataset.authRequest === "signup" && form.dataset.locale) {
         payload.locale = form.dataset.locale;
       }

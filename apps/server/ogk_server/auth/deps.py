@@ -8,7 +8,7 @@ A device seen in the last 30 s is answered from ``DeviceStatusCache`` (04 §5.3,
 heartbeat does not read the ``device`` table; a revoke evicts it on commit, so revocation still
 takes effect on the next request.
 
-``current_parent`` is the parent counterpart (T-050, 04 §5.1, §5.6): the ``ogk_sid`` cookie → the
+``current_parent`` is the parent counterpart (T-050, 04 §5.1, §5.6): the ``__Host-ogk_sid`` cookie → the
 SHA-256 of the id → a session row that has not expired → an account with role ``parent`` →
 ``Actor.parent(id, display=<account name>)``. The same dependency takes a token from the
 **per-session** bucket (60/min) and, on any method other than GET/HEAD/OPTIONS, checks

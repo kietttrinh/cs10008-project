@@ -19,6 +19,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from ogk_core.protocol.messages import CROCKFORD_ALPHABET, EnrollRequest, EnrollResponse, normalize_enroll_code
+from ogk_server.application.children import ChildConsentRequired
 from ogk_server.application.enroll import (
     CONSENT_VERSION,
     ConsentOutdated,
@@ -54,7 +55,7 @@ def issue(db: Database, clock: FixedClock) -> Issue:
     use_case = IssueEnrollCode(SqlUnitOfWork(db.sessions, clock), clock)
 
     async def _issue(actor: Actor, child_id: uuid.UUID) -> str:
-        return (await use_case(actor, child_id, CONSENT_VERSION, IP)).code
+        return (await use_case(actor, child_id, CONSENT_VERSION, IP, child_consent=True)).code
 
     return _issue
 
@@ -108,7 +109,7 @@ async def test_f4_5_enroll_code_issued_is_audited_with_actor_and_consent(
     """Repudiation (spec T-050 §5): who issued the code, from where, and which notice they accepted."""
     family = await seed()
     use_case = IssueEnrollCode(SqlUnitOfWork(db.sessions, clock), clock)
-    issued = await use_case(Actor.parent(family.parent_id), family.child_id, CONSENT_VERSION, IP)
+    issued = await use_case(Actor.parent(family.parent_id), family.child_id, CONSENT_VERSION, IP, child_consent=True)
     assert issued.expires_at == clock.wall() + timedelta(minutes=10)
     assert issued.code not in repr(issued)
     (row,) = await _audit(db)
@@ -119,7 +120,11 @@ async def test_f4_5_enroll_code_issued_is_audited_with_actor_and_consent(
         IP,
         f"child:{family.child_id}",
     )
-    assert row.new_value == {"expires_at": issued.expires_at.isoformat(), "consent_version": CONSENT_VERSION}
+    assert row.new_value == {
+        "expires_at": issued.expires_at.isoformat(),
+        "consent_version": CONSENT_VERSION,
+        "child_consent_confirmed": True,
+    }
     code = issued.code.replace("-", "")
     assert all(code not in str(value) for value in (row.new_value, row.old_value, row.target))
 
@@ -129,7 +134,20 @@ async def test_f4_5_outdated_consent_gives_no_code(db: Database, clock: FixedClo
     family = await seed()
     use_case = IssueEnrollCode(SqlUnitOfWork(db.sessions, clock), clock)
     with pytest.raises(ConsentOutdated):
-        await use_case(Actor.parent(family.parent_id), family.child_id, version, IP)
+        await use_case(Actor.parent(family.parent_id), family.child_id, version, IP, child_consent=True)
+    assert await _codes(db) == [] and await _audit(db) == []
+
+
+async def test_f4_5_no_code_without_the_childs_consent(db: Database, clock: FixedClock, seed: Seed) -> None:
+    """T-123: refused for a child of any age, but another family's child stays "not found"."""
+    family, other = await seed(), await seed()
+    use_case = IssueEnrollCode(SqlUnitOfWork(db.sessions, clock), clock)
+    with pytest.raises(ChildConsentRequired):
+        await use_case(Actor.parent(family.parent_id), family.child_id, CONSENT_VERSION, IP, child_consent=False)
+    with pytest.raises(NotFound):
+        await use_case(Actor.parent(other.parent_id), family.child_id, CONSENT_VERSION, IP, child_consent=False)
+    with pytest.raises(ConsentOutdated):
+        await use_case(Actor.parent(family.parent_id), family.child_id, "old", IP, child_consent=False)
     assert await _codes(db) == [] and await _audit(db) == []
 
 

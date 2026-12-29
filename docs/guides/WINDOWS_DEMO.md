@@ -10,7 +10,7 @@ Related guides: [`WINDOWS_TESTING.md`](WINDOWS_TESTING.md) (how to prepare a tes
 
 | Name | What it is | Needs |
 |---|---|---|
-| **Dev machine** | The computer that builds the installer and runs the Python tools (`sign_policy`, `dev_server`, `dns_suite`, `latency_run`, `demo_auto`) | Windows 10/11 for the build; any OS for the tools; the repository with `uv sync --all-packages --extra build --extra tray` |
+| **Dev machine** | The computer that builds the installer and runs the Python tools (`sign_policy`, `dev_server`, `dns_suite`, `latency_run`, `demo_auto`) | Windows 10/11 for the build; any OS for the tools; the repository with `uv sync --locked --all-packages --extra build --extra tray` |
 | **Target VM** | A clean Windows 10/11 x64 VM, **no Python**, snapshot "clean" taken before anything else | Two accounts: the parent (Administrator) and the child (**Standard** account). A network the dev machine can reach |
 | **Lab VM** | A Windows VM with Python (see `WINDOWS_TESTING.md` §1), used only where a row says so | The repository and `uv`; Wireshark with Npcap for the capture rows |
 
@@ -27,7 +27,7 @@ Rules for every run:
 ### 2.1 Build (dev machine, Windows)
 
 ```powershell
-uv sync --all-packages --extra build --extra tray
+uv sync --locked --all-packages --extra build --extra tray
 uv run --no-sync python apps\agent\installer\build.py
 ```
 

@@ -12,7 +12,7 @@ the body is read (300/min), call one use case, return its result. The parent com
 client address is audited, never taken from the body. Logs carry ids and outcomes only: never the
 rules, the grids or the parent's name.
 
-Owner: SV-Server · Task: T-020, T-041, T-044, T-046, T-047, T-050, T-094, T-111
+Owner: SV-Server · Task: T-020, T-041, T-044, T-046, T-047, T-050, T-094, T-111, T-123
 """
 
 from __future__ import annotations
@@ -114,6 +114,7 @@ class CreateChildRequest(_Strict):
 
     display_name: Annotated[str, Field(min_length=1, max_length=4 * DISPLAY_NAME_MAX), AfterValidator(_display_name)]
     birth_year: Annotated[int, Field(ge=1900, le=2200)]  # the age check (3-17) uses the server's year
+    child_consent_confirmed: bool = False  # required from age 7: 422 ``child_consent_required`` (T-123)
 
 
 class CreateChildResponse(BaseModel):
@@ -124,6 +125,7 @@ class CreateChildResponse(BaseModel):
 class EnrollCodeRequest(_Strict):
     child_id: Annotated[uuid.UUID, Field(strict=False)]  # a JSON string, parsed as a UUID
     consent_version: Annotated[str, Field(min_length=1, max_length=32)]  # label of the current PRIVACY.md (T-105)
+    child_consent_confirmed: bool = False  # required: 422 ``child_consent_required`` (T-123)
 
 
 class EnrollCodeResponse(BaseModel):
@@ -275,11 +277,11 @@ async def unbind_profile(
     delivers anyway.
     """
     result = await use_case(actor, device_id, child_id, ip)
-    _deliver_unbind(request, device_id, child_id, result.envelope)
+    deliver_unbind(request, device_id, child_id, result.envelope)
     return Response(status_code=204)
 
 
-def _deliver_unbind(request: Request, device_id: uuid.UUID, child_id: uuid.UUID, envelope: SignedEnvelope) -> None:
+def deliver_unbind(request: Request, device_id: uuid.UUID, child_id: uuid.UUID, envelope: SignedEnvelope) -> None:
     """Push the ``deprovision`` and stop policy nudges for the child on the live socket. Never raises."""
     state = request.app.state
     try:
@@ -360,7 +362,7 @@ async def delete_child(
 
     def push(detached: Detached) -> None:
         for device_id, envelope in detached:
-            _deliver_unbind(request, device_id, child_id, envelope)
+            deliver_unbind(request, device_id, child_id, envelope)
 
     return DeleteChildResponse(devices=await use_case(actor, child_id, ip, push))
 
@@ -384,8 +386,8 @@ async def command_status(
     return CommandStatusResponse(
         cmd_id=record.id,
         kind=record.kind,
-        status=record.status,  # type: ignore[arg-type]
-        result=record.result,  # type: ignore[arg-type]
+        status=record.status,
+        result=record.result,
         code=record.code,
         created_at=_rfc3339(record.created_at),
         acked_at=None if record.acked_at is None else _rfc3339(record.acked_at),
@@ -409,8 +411,8 @@ async def create_child(
     ip: str = Depends(client_ip),
     use_case: CreateChild = Depends(get_create_child),  # noqa: B008
 ) -> CreateChildResponse:
-    """201 ``{child_id, age_preset}`` with policy v1 signed; 409 ``child_limit``; 422 (age outside 3-17 too)."""
-    created = await use_case(actor, body.display_name, body.birth_year, ip)
+    """201 ``{child_id, age_preset}`` with policy v1 signed; 409 ``child_limit``; 422 (age, child's consent)."""
+    created = await use_case(actor, body.display_name, body.birth_year, ip, child_consent=body.child_consent_confirmed)
     log.info("child_created", child_id=str(created.child_id))
     return CreateChildResponse(child_id=created.child_id, age_preset=created.age_preset)
 
@@ -423,8 +425,8 @@ async def issue_enroll_code(
     ip: str = Depends(client_ip),
     use_case: IssueEnrollCode = Depends(get_issue_enroll_code),  # noqa: B008
 ) -> EnrollCodeResponse:
-    """201 ``{code, expires_at}``; 404 not your child; 409 ``consent_outdated``. Audited with the consent."""
-    issued = await use_case(actor, body.child_id, body.consent_version, ip)
+    """201 ``{code, expires_at}``; 404 not your child; 409 ``consent_outdated``; 422 ``child_consent_required``."""
+    issued = await use_case(actor, body.child_id, body.consent_version, ip, child_consent=body.child_consent_confirmed)
     response.headers["Cache-Control"] = "no-store"  # a pairing code is a credential for 10 minutes
     log.info("enroll_code_issued", child_id=str(body.child_id))
     return EnrollCodeResponse(code=issued.code, expires_at=_rfc3339(issued.expires_at))

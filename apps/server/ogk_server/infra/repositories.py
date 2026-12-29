@@ -151,6 +151,21 @@ class SqlChildRepo:
             raise NotFound  # the operator deletes whole accounts, never one child
         return await _deleted(self._s, delete(Child).where(Child.id == child_id, Child.parent_id == actor.id)) == 1
 
+    async def first_of_marked(self, parent_id: uuid.UUID, actor: Actor) -> uuid.UUID | None:
+        _system_only(actor)
+        stmt = select(Child.id).where(Child.parent_id == parent_id, Child.parent_id.in_(_marked_accounts()))
+        return await self._s.scalar(stmt.order_by(Child.id).limit(1))
+
+    async def delete_of_marked(self, child_id: uuid.UUID, actor: Actor) -> bool:
+        _system_only(actor)
+        stmt = delete(Child).where(Child.id == child_id, Child.parent_id.in_(_marked_accounts()))
+        return await _deleted(self._s, stmt) == 1
+
+
+def _marked_accounts() -> Select[uuid.UUID]:
+    """Accounts whose deletion was requested (T-125): the only ones ``system`` may delete children of."""
+    return select(Parent.id).where(Parent.deletion_requested_at.is_not(None))
+
 
 class SqlDeviceRepo:
     def __init__(self, session: AsyncSession) -> None:
@@ -268,7 +283,7 @@ class SqlDeviceRepo:
         return DeviceHealth(row.agent_version, frozenset(row.last_flags or ()), last_seen=row.last_seen)
 
 
-def _idle_stmt(cutoff: datetime) -> Select[tuple[uuid.UUID]]:
+def _idle_stmt(cutoff: datetime) -> Select[uuid.UUID]:
     """Active, no binding, silent since ``cutoff`` (never seen: counted from the latest removal)."""
     latest = (
         select(DeviceRemoval.device_id, func.max(DeviceRemoval.created_at).label("at"))
@@ -283,7 +298,7 @@ def _idle_stmt(cutoff: datetime) -> Select[tuple[uuid.UUID]]:
     )
 
 
-def _lock_child_stmt(child_id: uuid.UUID) -> Select[tuple[uuid.UUID]]:
+def _lock_child_stmt(child_id: uuid.UUID) -> Select[uuid.UUID]:
     """``SELECT … FOR NO KEY UPDATE`` on PostgreSQL; SQLite drops the clause (its write transaction is exclusive).
 
     Not ``FOR UPDATE``: that also blocks the ``FOR KEY SHARE`` of an FK check, so an upload holding its device
@@ -292,7 +307,7 @@ def _lock_child_stmt(child_id: uuid.UUID) -> Select[tuple[uuid.UUID]]:
     return select(Child.id).where(Child.id == child_id).with_for_update(key_share=True)
 
 
-def _lock_device_stmt(device_id: uuid.UUID) -> Select[tuple[uuid.UUID]]:
+def _lock_device_stmt(device_id: uuid.UUID) -> Select[uuid.UUID]:
     """``SELECT … FOR UPDATE`` on PostgreSQL; SQLite drops the clause (its write transaction is exclusive)."""
     return select(Device.id).where(Device.id == device_id, Device.status == "active").with_for_update()
 
@@ -317,13 +332,21 @@ class SqlProfileRepo:
         if actor.role != "parent":
             raise NotFound
         stmt = (
-            select(DeviceProfile.device_id, DeviceProfile.child_id, DeviceProfile.pc_number, Device.last_seen)
+            select(
+                DeviceProfile.device_id,
+                DeviceProfile.child_id,
+                DeviceProfile.pc_number,
+                Device.last_seen,
+                Device.last_flags,
+            )
             .join(Device, Device.id == DeviceProfile.device_id)
             .where(Device.parent_id == actor.id, Device.status == "active")
             .order_by(DeviceProfile.child_id, DeviceProfile.pc_number)
         )
         rows = await self._s.execute(stmt)
-        return [FamilyBinding(r.device_id, r.child_id, r.pc_number, r.last_seen) for r in rows]
+        return [
+            FamilyBinding(r.device_id, r.child_id, r.pc_number, r.last_seen, tuple(r.last_flags or ())) for r in rows
+        ]
 
     async def bound_children(self, device_id: uuid.UUID) -> tuple[uuid.UUID, ...]:
         stmt = (
@@ -773,7 +796,7 @@ class SqlReportRepo:
             DailyRollup.day <= last,
             DailyRollup.type.in_(sorted(types)),
         )
-        return [UsageTotal(r.day, r.type, r.subject, r.total_sec, r.count) for r in await self._s.execute(stmt)]
+        return [UsageTotal(*row) for row in await self._s.execute(stmt)]
 
     async def pending_requests(self, child_id: uuid.UUID, limit: int, actor: Actor) -> list[RequestRecord]:
         await self._owned(child_id, actor)
@@ -921,7 +944,7 @@ class SqlCommandRepo:
         return _command_record(row)
 
 
-def _stored_request(row: ChildRequest) -> StoredRequest:
+def stored_request(row: ChildRequest) -> StoredRequest:
     return StoredRequest(
         eid=row.eid,
         child_id=row.child_id,
@@ -964,11 +987,11 @@ class SqlRequestRepo:
         except IntegrityError:
             stored = await self._s.get(ChildRequest, request.eid, populate_existing=True)
             if stored is not None:
-                return False, _stored_request(stored)
+                return False, stored_request(stored)
             if request.kind == "more_time" and await self.count_pending(request.child_id, "more_time"):
                 raise RequestPending from None
             raise  # any other bad row
-        return True, _stored_request(row)
+        return True, stored_request(row)
 
     async def count_pending(self, child_id: uuid.UUID, kind: str) -> int:
         stmt = select(func.count()).where(
@@ -981,7 +1004,7 @@ class SqlRequestRepo:
             ChildRequest.child_id == child_id, ChildRequest.kind == "more_time", ChildRequest.status == "pending"
         )
         row = (await self._s.execute(stmt)).scalar_one_or_none()
-        return None if row is None else _stored_request(row)
+        return None if row is None else stored_request(row)
 
     async def get_owned(self, child_id: uuid.UUID, request_id: uuid.UUID, actor: Actor) -> StoredRequest:
         if actor.role != "parent":
@@ -994,7 +1017,7 @@ class SqlRequestRepo:
         row = (await self._s.execute(stmt)).scalar_one_or_none()
         if row is None:
             raise NotFound  # another family's, another child's, or unknown: the same 404
-        return _stored_request(row)
+        return stored_request(row)
 
     async def decide(
         self, request_id: uuid.UUID, status: str, code: str, cmd_id: uuid.UUID | None, now: datetime
@@ -1020,7 +1043,7 @@ class SqlRequestRepo:
             .order_by(ChildRequest.created_at, ChildRequest.eid)
             .limit(limit)
         )
-        return [_stored_request(row) for row in (await self._s.execute(stmt)).scalars()]
+        return [stored_request(row) for row in (await self._s.execute(stmt)).scalars()]
 
     async def undelivered_approvals(self, actor: Actor, before: datetime, limit: int) -> list[StoredRequest]:
         _system_only(actor)
@@ -1042,7 +1065,7 @@ class SqlRequestRepo:
             .order_by(ChildRequest.decided_at, ChildRequest.eid)
             .limit(limit)
         )
-        return [_stored_request(row) for row in (await self._s.execute(stmt)).scalars()]
+        return [stored_request(row) for row in (await self._s.execute(stmt)).scalars()]
 
     async def mark_notice(self, request_id: uuid.UUID, cmd_id: uuid.UUID) -> bool:
         stmt = (

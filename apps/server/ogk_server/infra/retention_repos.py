@@ -11,9 +11,9 @@ import uuid
 from datetime import date, datetime
 from typing import Any, cast
 
-from sqlalchemy import ColumnElement, CursorResult, Select, delete, exists, select, tuple_, update
+from sqlalchemy import ColumnElement, CursorResult, Select, Table, delete, exists, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased
+from sqlalchemy.orm import InstrumentedAttribute, aliased
 
 from ogk_server.application.ports import Actor, NotFound
 from ogk_server.infra.models import (
@@ -23,6 +23,7 @@ from ogk_server.infra.models import (
     DailyRollup,
     DeviceRemoval,
     EnrollCode,
+    Parent,
     ParentSession,
     Policy,
     UsageEvent,
@@ -52,6 +53,17 @@ class SqlHistoryRepo:
             await self._s.execute(stmt.execution_options(synchronize_session=False))
         return True
 
+    async def start_clear_of_marked(self, parent_id: uuid.UUID, now: datetime, actor: Actor) -> None:
+        if actor.role != "system":
+            raise NotFound
+        marked = select(Parent.id).where(Parent.id == parent_id, Parent.deletion_requested_at.is_not(None))
+        family = select(Child.id).where(Child.parent_id.in_(marked))
+        mark = update(Child).where(Child.id.in_(family), Child.history_clearing_since.is_(None))
+        await self._s.execute(mark.values(history_clearing_since=now).execution_options(synchronize_session=False))
+        for table in HISTORY_TABLES:
+            stmt = delete(table).where(table.child_id.in_(family))
+            await self._s.execute(stmt.execution_options(synchronize_session=False))
+
     async def delete_cleared_events(self, limit: int, actor: Actor, child_id: uuid.UUID | None = None) -> int:
         if actor.role != "system":
             raise NotFound
@@ -74,6 +86,9 @@ class SqlHistoryRepo:
             return set()
         stmt = select(Child.id).where(Child.id.in_(child_ids), Child.history_clearing_since.is_not(None))
         return set(await self._s.scalars(stmt))
+
+
+_Key = ColumnElement[Any] | InstrumentedAttribute[Any]
 
 
 class SqlRetentionRepo:
@@ -117,11 +132,11 @@ class SqlRetentionRepo:
         rows = select(EnrollCode.code_hash).where(EnrollCode.expires_at < before)
         return await self._batch(EnrollCode.code_hash, rows, limit, actor)
 
-    async def _batch(self, key: ColumnElement[Any], rows: Select[Any], limit: int, actor: Actor) -> int:
+    async def _batch(self, key: _Key, rows: Select[*tuple[Any, ...]], limit: int, actor: Actor) -> int:
         """Delete the first ``limit`` rows of ``rows`` (matched on ``key``); the system actor only."""
         if actor.role != "system":
             raise NotFound  # no request path may run a retention delete
-        table = rows.get_final_froms()[0]
+        table = cast(Table, rows.get_final_froms()[0])  # every caller selects from one mapped table
         stmt = delete(table).where(key.in_(rows.limit(limit)))
         result = cast(CursorResult[Any], await self._s.execute(stmt.execution_options(synchronize_session=False)))
         return result.rowcount

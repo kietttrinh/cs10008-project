@@ -153,7 +153,7 @@ Mỗi lần build (thay `main` bằng nhánh cần test nếu nhánh đó chưa 
 
 ```powershell
 Set-Location C:\ogk; git fetch; git switch main; git pull; git log -1 --oneline
-uv sync --all-packages --extra build --extra tray
+uv sync --locked --all-packages --extra build --extra tray
 uv run --no-sync python apps\agent\installer\build.py
 Copy-Item dist\OGK-Setup.exe C:\ogk-test\ -Force
 ```
@@ -170,7 +170,7 @@ Nếu đưa bản mới lên máy chủ, hãy tạo lại cả `OGK.zip` lẫn `
 
 1. **Đăng nhập**, hoặc bấm **Chưa có tài khoản? Tạo tài khoản** và mở link nhận qua email.
 2. Trang **Hồ sơ trẻ** → **Thêm con**: tên `An`, chọn năm sinh.
-3. Ở thẻ của An: **Thêm máy** → **Đồng ý và tạo mã**.
+3. Ở thẻ của An: **Thêm máy** → đánh dấu ô xác nhận con đã đồng ý → **Đồng ý và tạo mã**. Khi thêm con từ 7 tuổi, trang cũng hỏi ô này.
 
 **Phải thấy:** mã 8 ký tự và đồng hồ đếm ngược 10 phút. Mã chỉ dùng một lần.
 

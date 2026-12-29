@@ -24,7 +24,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from ogk_server.api.body import BodyRejected
 from ogk_server.application.child_notices import ChildNotBound
-from ogk_server.application.children import BirthYearOutOfRange, ChildLimitReached
+from ogk_server.application.children import BirthYearOutOfRange, ChildConsentRequired, ChildLimitReached
 from ogk_server.application.enroll import (
     ConsentOutdated,
     EnrollCodeExpired,
@@ -89,7 +89,7 @@ def problem(status: int, code: str, headers: dict[str, str] | None = None, **ext
 async def _enroll_error(_request: Request, exc: Exception) -> JSONResponse:
     if not isinstance(exc, EnrollError):  # a real check: asserts vanish under -O
         raise exc
-    extra = {"limit": exc.limit} if isinstance(exc, ProfileLimitReached) else {}
+    extra: dict[str, Any] = {"limit": exc.limit} if isinstance(exc, ProfileLimitReached) else {}
     return problem(_ENROLL_STATUS.get(type(exc), 400), exc.code, **extra)
 
 
@@ -198,6 +198,10 @@ async def _child_limit(_request: Request, _exc: Exception) -> JSONResponse:
 async def _age_out_of_range(_request: Request, _exc: Exception) -> JSONResponse:
     """The age check needs the server's year, so it runs in the use case; same shape as other 422s."""
     return problem(422, "invalid_request", errors=[{"loc": ["body", "birth_year"], "type": "age_out_of_range"}])
+
+
+async def _child_consent_required(_request: Request, _exc: Exception) -> JSONResponse:
+    return problem(422, ChildConsentRequired.code)
 
 
 async def _consent_outdated(_request: Request, _exc: Exception) -> JSONResponse:
@@ -330,6 +334,7 @@ def install_problem_handlers(app: FastAPI) -> None:
     app.add_exception_handler(TotpSetupExpired, _totp_setup_expired)
     app.add_exception_handler(ChildLimitReached, _child_limit)
     app.add_exception_handler(BirthYearOutOfRange, _age_out_of_range)
+    app.add_exception_handler(ChildConsentRequired, _child_consent_required)
     app.add_exception_handler(ConsentOutdated, _consent_outdated)
     app.add_exception_handler(NotFound, _not_found)
     app.add_exception_handler(FieldDecryptError, _field_decrypt_failed)

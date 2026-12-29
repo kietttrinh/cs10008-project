@@ -69,7 +69,7 @@ uv add --package ogk-core pydantic cryptography tldextract babel
 uv add --package ogk-server fastapi "uvicorn[standard]" "sqlalchemy[asyncio]" aiosqlite alembic \
        argon2-cffi pyjwt pyotp jinja2 pydantic-settings structlog python-multipart
 uv add --package ogk-agent httpx[http2] websockets dnslib psutil structlog pydantic-settings
-uv add --package ogk-agent "pywin32; sys_platform == 'win32'" "PySide6; sys_platform == 'win32'" "wmi; sys_platform == 'win32'"
+uv add --package ogk-agent "pywin32; sys_platform == 'win32'" "PySide6-Essentials; sys_platform == 'win32'" "wmi; sys_platform == 'win32'"
 uv add --dev pytest pytest-asyncio hypothesis respx dnspython ruff mypy import-linter pre-commit detect-secrets
 ```
 

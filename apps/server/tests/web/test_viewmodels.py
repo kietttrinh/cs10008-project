@@ -48,7 +48,8 @@ def test_all_dashboard_fixtures_and_vms():
 
     audit = load_audit()
     assert audit.chain_valid and audit.entries[0].action_code == "policy.quota_updated"
-    assert {e.action_code for e in audit.entries} >= {"command.add_minutes", "command.unlock", "command.lock"}
+    commands = [e for e in audit.entries if e.action_code == "command.issued"]  # the real code (T-044 D9)
+    assert {e.new_summary["kind"] for e in commands} == {"add_minutes", "unlock", "lock"}
     assert audit.entries[-1].actor_display is None and audit.entries[-1].new_summary == {}
     assert audit.next_before_seq is None  # the fixture is the last page (T-047 D4)
 

@@ -1,4 +1,4 @@
-// profiles_page.js — Owner: SV-UI · Task: T-095.
+// profiles_page.js — Owner: SV-UI · Task: T-095, T-123.
 // Live controller for /children: add child, per-child split consent + pairing code
 // (supports multiple children simultaneously, max 1 active code per child),
 // clock-skew-free countdown (performance.now), visibility-aware 5 s panel poll,
@@ -110,7 +110,61 @@
     if (codeTimer) codeTimer.textContent = msg("code-left", { time: formatMmSs(left) });
   };
 
+  let exporting = false; // the server allows one download at a time per account
+
+  const syncExportLinks = () => {
+    for (const link of root.querySelectorAll("[data-export]")) {
+      if (exporting) link.setAttribute("aria-disabled", "true");
+      else link.removeAttribute("aria-disabled");
+    }
+  };
+
+  const saveBlob = (blob, name) => {
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(blob);
+    link.download = name;
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+  };
+
+  // No timeout: a slow connection may need minutes. blob() fails when the stream is cut, so only a whole file is saved.
+  const downloadExport = async (url, childName) => {
+    const resp = await fetch(url, { credentials: "same-origin" });
+    if (resp.status === 401 || resp.status === 429) {
+      await handleApiError(resp, "export");
+      return;
+    }
+    if (!resp.ok) {
+      if (resp.status === 404) await refreshList();
+      showBanner(msg("export-failed", { name: childName }), "error");
+      return;
+    }
+    const named = /filename="([^"]+)"/.exec(resp.headers.get("Content-Disposition") || "");
+    saveBlob(await resp.blob(), named ? named[1] : "ogk-export.json");
+    showBanner(msg("export-done", { name: childName }), "success");
+  };
+
+  root.addEventListener("click", async (ev) => {
+    const link = ev.target.closest("[data-export]");
+    if (!link) return;
+    ev.preventDefault();
+    if (exporting) return;
+    const childName = link.getAttribute("data-child-name") || "";
+    exporting = true;
+    syncExportLinks();
+    showBanner(msg("export-running", { name: childName }), "success");
+    try {
+      await downloadExport(link.href, childName);
+    } catch {
+      showBanner(msg("export-failed", { name: childName }), "error");
+    } finally {
+      exporting = false;
+      syncExportLinks();
+    }
+  });
+
   const restoreActiveCodes = () => {
+    syncExportLinks();
     for (const pair of activePairs.values()) {
       renderChildCode(pair);
     }
@@ -329,6 +383,10 @@
       showBanner(msg("err-consent"), "error");
       return;
     }
+    if (resp.status === 422 && code === "child_consent_required") {
+      showBanner(msg("err-child-consent"), "error");
+      return;
+    }
     if (resp.status === 422) {
       showBanner(msg("err-invalid"), "error");
       return;
@@ -399,6 +457,31 @@
     if (copied && statusEl) statusEl.textContent = msg("copied");
   };
 
+  // The server's year decides from which birth year the child's own consent is asked, not this device's clock.
+  const needsChildConsent = (select) => {
+    const birthYear = Number.parseInt(select?.value || "", 10);
+    const maxYear = Number.parseInt(select?.getAttribute("data-consent-max-year") || "", 10);
+    return birthYear <= maxYear; // false when either is not a number
+  };
+
+  const syncChildConsentVisibility = () => {
+    const select = root.querySelector("[data-birth-year-select]");
+    const wrap = root.querySelector("[data-child-consent-wrap]");
+    const box = root.querySelector("[data-child-consent-7plus]");
+    if (!select || !wrap) return;
+    const asksChild = needsChildConsent(select);
+    wrap.hidden = !asksChild;
+    if (box) {
+      box.required = asksChild;
+      if (!asksChild) box.checked = false;
+    }
+  };
+
+  root.addEventListener("change", (ev) => {
+    if (ev.target.matches("[data-birth-year-select]")) syncChildConsentVisibility();
+  });
+  syncChildConsentVisibility();
+
   root.addEventListener("submit", async (ev) => {
     const form = ev.target.closest("[data-add-child-form]");
     if (!form) return;
@@ -407,18 +490,27 @@
     const btn = form.querySelector('button[type="submit"]');
     const nameInput = form.querySelector('input[name="display_name"]');
     const yearInput = form.querySelector('select[name="birth_year"]');
+    const consentBox = form.querySelector("[data-child-consent-7plus]");
     const displayName = (nameInput?.value || "").trim();
     const birthYear = Number.parseInt(yearInput?.value || "", 10);
     if (!displayName || displayName.length > 32 || !Number.isFinite(birthYear)) {
       showBanner(msg("err-invalid"), "error");
       return;
     }
+    const asksChild = needsChildConsent(yearInput);
+    if (asksChild && !consentBox?.checked) {
+      showBanner(msg("err-child-consent"), "error");
+      consentBox?.focus();
+      return;
+    }
+    const payload = { display_name: displayName, birth_year: birthYear };
+    if (asksChild) payload.child_consent_confirmed = true;
     if (btn) btn.disabled = true;
     try {
       const res = await apiCall(
         "POST",
         "/api/v1/children",
-        { display_name: displayName, birth_year: birthYear },
+        payload,
         DEFAULT_TIMEOUT_MS,
         "add_child",
       );
@@ -489,6 +581,12 @@
     }
     if (target.hasAttribute("data-create-code")) {
       hideBanner();
+      const consentBox = target.closest("[data-consent-box]")?.querySelector("[data-pair-child-consent]");
+      if (!consentBox?.checked) {
+        showBanner(msg("err-child-consent"), "error");
+        consentBox?.focus();
+        return;
+      }
       const childId = target.getAttribute("data-child-id") || "";
       const childName = target.getAttribute("data-child-name") || "";
       const consentVersion = root.getAttribute("data-consent-version") || "";
@@ -497,7 +595,7 @@
         const res = await apiCall(
           "POST",
           "/api/v1/enroll-codes",
-          { child_id: childId, consent_version: consentVersion },
+          { child_id: childId, consent_version: consentVersion, child_consent_confirmed: true },
           DEFAULT_TIMEOUT_MS,
           "enroll_code",
         );

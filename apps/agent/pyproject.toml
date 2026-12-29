@@ -2,6 +2,7 @@
 name = "ogk-agent"
 version = "0.1.0"
 description = "Child-PC agent: ogk_agent = service (SV-Client), tray = tray UI (SV-UI)"
+license = { text = "MIT" }
 requires-python = ">=3.12"
 dependencies = [
   "ogk-core",
@@ -16,7 +17,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-tray = ["PySide6>=6.7"]
+tray = ["PySide6-Essentials>=6.7"]  # not `PySide6`: that one also installs Qt WebEngine (Chromium)
 build = ["pyinstaller>=6.10"]
 
 [build-system]

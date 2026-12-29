@@ -6,7 +6,7 @@ cannot be used to hijack a session. Each session has its own ``csrf_secret`` (sy
 here, in one place, so the attributes cannot drift between login and logout. Pure functions: no
 database, no FastAPI.
 
-Owner: SV-Server · Task: T-050, T-099
+Owner: SV-Server · Task: T-050, T-099, T-124
 """
 
 from __future__ import annotations
@@ -19,7 +19,8 @@ from urllib.parse import urlsplit
 from ogk_server.application.login import MFA_TTL, SESSION_TTL
 from ogk_server.settings import canonical_origin
 
-SESSION_COOKIE = "ogk_sid"
+SESSION_COOKIE = "__Host-ogk_sid"  # the browser refuses this name from another subdomain or over http
+_OLD_SESSION_COOKIE = "ogk_sid"  # the name before T-124: only ever expired, never read
 MFA_COOKIE = "__Host-ogk_mfa"  # the pending second step of a login (T-099); never accepted as a session
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})  # every other method must pass the CSRF check
 _SESSION_ATTRS = "Path=/; HttpOnly; Secure; SameSite=Lax"
@@ -71,6 +72,11 @@ def session_cookie(sid: str) -> str:
 def clear_session_cookie() -> str:
     """``Set-Cookie`` value that makes the browser drop the session cookie (logout)."""
     return f"{SESSION_COOKIE}=; {_SESSION_ATTRS}; Max-Age=0"
+
+
+def expire_old_session_cookie() -> str:
+    """Sent with every login and logout: a browser from before T-124 forgets its dead ``ogk_sid``."""
+    return f"{_OLD_SESSION_COOKIE}=; {_SESSION_ATTRS}; Max-Age=0"
 
 
 def mfa_cookie(ticket: str) -> str:

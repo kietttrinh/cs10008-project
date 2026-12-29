@@ -178,8 +178,9 @@ class Parent(Base):
     failed_logins: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
     locked_until: Mapped[datetime | None] = mapped_column(UTCDateTime())
     role: Mapped[str] = mapped_column(String(10), nullable=False, default="parent", server_default="parent")
-    # Phase 1 of account deletion (T-046, T-085 §3.10 item 2): set by ``ogk_admin delete-account --yes``.
-    # A marked account cannot log in; the retention job deletes the row once every device is revoked.
+    # Phase 1 of account deletion (T-046, T-085 §3.10 item 2): set when the parent or the
+    # operator deletes the account. It cannot log in; its data is erased at once (T-125: ``pw_hash`` = "erased"),
+    # and the retention job deletes the row once every device is revoked.
     deletion_requested_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
 
     __table_args__ = (
@@ -645,9 +646,9 @@ AUDIT_TRIGGER_NAMES = {
 }
 
 for _stmt in AUDIT_TRIGGERS_SQLITE:
-    event.listen(AuditLog.__table__, "after_create", DDL(_stmt).execute_if(dialect="sqlite"))
+    event.listen(AuditLog.__table__, "after_create", DDL(_stmt).execute_if(dialect="sqlite"))  # type: ignore[no-untyped-call]  # SQLAlchemy leaves DDL() untyped
 for _stmt in AUDIT_TRIGGERS_POSTGRESQL:
-    event.listen(AuditLog.__table__, "after_create", DDL(_stmt).execute_if(dialect="postgresql"))
+    event.listen(AuditLog.__table__, "after_create", DDL(_stmt).execute_if(dialect="postgresql"))  # type: ignore[no-untyped-call]
 
 
 # ---------------------------------------------------------------------------
@@ -752,4 +753,8 @@ def enable_sqlite_foreign_keys(engine: Engine) -> None:
         # INSERT OR REPLACE deletes the old row only through the DELETE trigger when this is on, so the
         # audit_log append-only trigger also stops a replace (security review of T-047)
         cur.execute("PRAGMA recursive_triggers=ON")
+        # Written out so a driver or build default cannot change them (T-124). FULL, not NORMAL: the agent
+        # drops an upload once it is confirmed, so a commit lost in a power cut would be lost for good.
+        cur.execute("PRAGMA busy_timeout=10000")
+        cur.execute("PRAGMA synchronous=FULL")
         cur.close()

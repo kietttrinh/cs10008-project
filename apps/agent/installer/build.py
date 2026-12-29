@@ -1,25 +1,31 @@
 """Build the OGK installer on Windows: freeze the service and tray, render the texts, run Inno Setup.
 
-Run it on a Windows machine, from the repository root, after `uv sync --all-packages --extra build --extra tray`:
+Run it on a Windows machine, from the repository root, after
+`uv sync --locked --all-packages --extra build --extra tray`:
 
     uv run --no-sync python apps\\agent\\installer\\build.py [--iscc C:\\path\\to\\ISCC.exe] [--skip-tray]
 
 Steps (each one only starts when the one before it worked):
   1. PyInstaller `onedir` build of `ogk-service`          -> dist\\ogk-service\\ogk-service.exe
   2. PRIVACY.md (Vietnamese) and docs\\en\\PRIVACY.md copied beside the exe
-  3. PyInstaller build of the tray `ogk-tray` (optional)   -> dist\\ogk-tray\\ogk-tray.exe
+  3. PyInstaller build of the tray `ogk-tray`              -> dist\\ogk-tray\\ogk-tray.exe
   4. `ogk-service.exe setup texts`                         -> build\\installer\\{consent_*.rtf, messages.iss}
   5. Inno Setup 6.4 or newer (`ISCC.exe`) on ogk.iss       -> dist\\OGK-Setup.exe
+  6. SHA-256 of the installer                              -> dist\\OGK-Setup.exe.sha256
+
+A tray that does not build fails the whole build: without its icon OGK enforces nothing (NT1). Only `--skip-tray`
+builds an installer without it. The licence files are checked before the first step.
 
 Why Python and not a script: the same file is unit-tested on any OS for its decisions (arguments, tool
 lookup, the refusal off Windows), and the build is reproducible because `uv.lock` pins every input.
 
-Owner: SV-Client · Task: T-060, T-116
+Owner: SV-Client · Task: T-060, T-116, T-122
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import shutil
 import subprocess
@@ -50,6 +56,15 @@ DYNAMIC_HIDDEN_IMPORTS = (
     "win32security",
     "win32service",
     "winreg",
+)
+# What `ogk.iss` puts in {app}\\licenses, besides OGK's own LICENSE. A unit test compares it with the folder.
+LICENSE_FILES = (
+    "Apache-2.0.txt",
+    "GPL-3.0.txt",
+    "LGPL-3.0.txt",
+    "MPL-2.0.txt",
+    "PyInstaller-COPYING.txt",
+    "THIRD_PARTY_LICENSES.txt",
 )
 MIN_INNO = "6.4"
 ISCC_ENV = "ISCC"
@@ -179,15 +194,40 @@ def stage_privacy(repo: Path) -> None:
     shutil.copyfile(repo / "docs" / "en" / "PRIVACY.md", target / "docs" / "en" / "PRIVACY.md")
 
 
-def build_tray(repo: Path) -> bool:
-    """Freeze the tray; on any failure say so and carry on (the package installs without it)."""
+def check_licenses(repo: Path) -> None:
+    """Refuse to build when a licence text that must travel with the installer is missing.
+
+    Owner: SV-Client · Task: T-122
+    """
+    needed = [repo / "LICENSE", *(repo / "licenses" / name for name in LICENSE_FILES)]
+    if missing := [path.name for path in needed if not path.is_file()]:
+        raise BuildError(f"Licence files are missing: {', '.join(missing)}. The installer must contain them.")
+
+
+def check_tray_bundle(folder: Path) -> None:
+    """Refuse a tray that carries Qt WebEngine (Chromium): OGK's licence notice says that it is not included.
+
+    It gets in when the environment still has the full `PySide6` package from before T-121.
+
+    Owner: SV-Client · Task: T-122
+    """
+    if any("webengine" in path.name.casefold() for path in folder.rglob("*")):
+        raise BuildError(
+            "The frozen tray contains Qt WebEngine. Run `uv sync --locked --all-packages --extra build --extra tray`, "
+            "then build again."
+        )
+
+
+def build_tray(repo: Path) -> None:
+    """Freeze the tray from a clean folder; a failure stops the build and leaves no half-built tray."""
+    folder = repo / "dist" / TRAY_NAME
+    shutil.rmtree(folder, ignore_errors=True)
     try:
         _run(_pyinstaller(TRAY_NAME, tray_pyinstaller_args(repo), repo), cwd=repo, what="freeze the tray")
-    except BuildError as exc:
-        shutil.rmtree(repo / "dist" / TRAY_NAME, ignore_errors=True)  # never ship half a tray
-        print(f"NOTE: the tray was not built, the installer will not contain it: {exc}")
-        return False
-    return True
+        check_tray_bundle(folder)
+    except BuildError:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
 
 
 def render_texts(repo: Path) -> None:
@@ -201,8 +241,24 @@ def render_texts(repo: Path) -> None:
             raise BuildError(f"`setup texts` did not write {name}.")
 
 
+def write_checksum(setup: Path) -> Path:
+    """Write the SHA-256 beside the installer, in the `sha256sum` format.
+
+    Owner: SV-Client · Task: T-122
+    """
+    with setup.open("rb") as file:
+        digest = hashlib.file_digest(file, "sha256").hexdigest()
+    target = setup.with_name(f"{setup.name}.sha256")
+    target.write_bytes(f"{digest}  {setup.name}\n".encode())
+    return target
+
+
 def build_installer(repo: Path, iscc_flag: str | None, *, skip_tray: bool = False) -> Path:
     """Run every step in order and return the path of `OGK-Setup.exe`."""
+    setup = repo / "dist" / "OGK-Setup.exe"
+    for old in (setup, setup.with_name(f"{setup.name}.sha256")):
+        old.unlink(missing_ok=True)  # a failed build must not leave an older installer that looks new
+    check_licenses(repo)
     iscc = find_iscc(iscc_flag, os.environ, lambda path: Path(path).is_file())  # fail early, before the long freeze
     _run(_pyinstaller(SERVICE_NAME, service_pyinstaller_args(repo), repo), cwd=repo, what="freeze the service")
     stage_privacy(repo)
@@ -213,9 +269,9 @@ def build_installer(repo: Path, iscc_flag: str | None, *, skip_tray: bool = Fals
         build_tray(repo)
     render_texts(repo)
     _run(iscc_args(iscc, repo), cwd=repo, what="compile the installer")
-    setup = repo / "dist" / "OGK-Setup.exe"
     if not setup.is_file():
         raise BuildError("ISCC finished but dist\\OGK-Setup.exe is missing.")
+    write_checksum(setup)
     return setup
 
 

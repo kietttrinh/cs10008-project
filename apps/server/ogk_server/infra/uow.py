@@ -8,18 +8,42 @@ block the repositories are removed, so they cannot be used outside a transaction
 T-012: a commit that revoked devices evicts them from the ``DeviceStatusCache`` right after it
 succeeds, so no use case can forget to, and a rolled-back revoke evicts nothing.
 
-Owner: SV-Server · Task: T-011, T-012, T-040, T-044, T-046, T-050, T-094, T-085
+Owner: SV-Server · Task: T-011, T-012, T-040, T-044, T-046, T-050, T-094, T-085, T-125
 """
 
 from __future__ import annotations
 
 from types import TracebackType
-from typing import Self
+from typing import Self, cast
 
 from fastapi import Request
 from ogk_core.domain.clock import Clock
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from ogk_server.application.ports import (
+    AuditRepo,
+    ChildRepo,
+    CommandRepo,
+    DeviceRepo,
+    EnrollCodeRepo,
+    EventRepo,
+    ExportRepo,
+    HistoryRepo,
+    ParentRepo,
+    PasswordResetRepo,
+    PolicyRepo,
+    ProfileRepo,
+    PurgeRepo,
+    RecoveryCodeRepo,
+    RefreshTokenRepo,
+    RemovalRepo,
+    ReportRepo,
+    RequestRepo,
+    RetentionRepo,
+    RollupRepo,
+    SessionRepo,
+    SignupRequestRepo,
+)
 from ogk_server.auth.device_cache import DeviceStatusCache
 from ogk_server.infra.account_repos import (
     SqlParentRepo,
@@ -29,6 +53,7 @@ from ogk_server.infra.account_repos import (
     SqlSignupRequestRepo,
 )
 from ogk_server.infra.audit import SqlAuditRepo
+from ogk_server.infra.export_repos import SqlExportRepo
 from ogk_server.infra.purge_repos import SqlPurgeRepo
 from ogk_server.infra.repositories import (
     SqlChildRepo,
@@ -68,6 +93,7 @@ _REPOS = (
     "events",
     "rollups",
     "reports",
+    "exports",
     "audit",
 )
 
@@ -75,27 +101,28 @@ _REPOS = (
 class SqlUnitOfWork:
     """Implements ``application.ports.UnitOfWork``. One instance per request; not re-entrant."""
 
-    children: SqlChildRepo
-    parents: SqlParentRepo
-    sessions: SqlSessionRepo
-    recovery_codes: SqlRecoveryCodeRepo
-    signup_requests: SqlSignupRequestRepo
-    password_resets: SqlPasswordResetRepo
-    devices: SqlDeviceRepo
-    profiles: SqlProfileRepo
-    removals: SqlRemovalRepo
-    purges: SqlPurgeRepo
-    history: SqlHistoryRepo
-    retention: SqlRetentionRepo
-    enroll_codes: SqlEnrollCodeRepo
-    refresh_tokens: SqlRefreshTokenRepo
-    policies: SqlPolicyRepo
-    commands: SqlCommandRepo
-    requests: SqlRequestRepo
-    events: SqlEventRepo
-    rollups: SqlRollupRepo
-    reports: SqlReportRepo
-    audit: SqlAuditRepo
+    children: ChildRepo
+    parents: ParentRepo
+    sessions: SessionRepo
+    recovery_codes: RecoveryCodeRepo
+    signup_requests: SignupRequestRepo
+    password_resets: PasswordResetRepo
+    devices: DeviceRepo
+    profiles: ProfileRepo
+    removals: RemovalRepo
+    purges: PurgeRepo
+    history: HistoryRepo
+    retention: RetentionRepo
+    enroll_codes: EnrollCodeRepo
+    refresh_tokens: RefreshTokenRepo
+    policies: PolicyRepo
+    commands: CommandRepo
+    requests: RequestRepo
+    events: EventRepo
+    rollups: RollupRepo
+    reports: ReportRepo
+    exports: ExportRepo
+    audit: AuditRepo
 
     def __init__(
         self,
@@ -142,6 +169,7 @@ class SqlUnitOfWork:
         self.events = SqlEventRepo(self._session)
         self.rollups = SqlRollupRepo(self._session)
         self.reports = SqlReportRepo(self._session)
+        self.exports = SqlExportRepo(self._session)
         self.audit = SqlAuditRepo(self._session, self._clock)
         return self
 
@@ -169,11 +197,12 @@ class SqlUnitOfWork:
         if self.read_only:
             raise RuntimeError("commit() on a read-only unit of work")
         await self._session.commit()
-        if self._device_cache is not None and self.devices.revoked:
-            self._device_cache.evict(self.devices.revoked)
-        if self._command_hub is not None and self.devices.revoked:
-            self._command_hub.close_many(self.devices.revoked, CLOSE_REVOKED)  # queues the close, never waits
-        self.devices.revoked.clear()  # a later commit in the same block evicts only its own revokes
+        revoked = cast(SqlDeviceRepo, self.devices).revoked  # what this adapter adds to the port
+        if self._device_cache is not None and revoked:
+            self._device_cache.evict(revoked)
+        if self._command_hub is not None and revoked:
+            self._command_hub.close_many(revoked, CLOSE_REVOKED)  # queues the close, never waits
+        revoked.clear()  # a later commit in the same block evicts only its own revokes
 
 
 def get_uow(request: Request) -> SqlUnitOfWork:

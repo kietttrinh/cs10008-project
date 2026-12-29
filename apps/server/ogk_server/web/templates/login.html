@@ -31,9 +31,6 @@
     data-err-csrf-failed="{{ t('auth.error.csrf_failed') }}"
     data-err-server-busy="{{ t('auth.error.server_busy') }}"
     data-err-network="{{ t('dash.err.network') }}"
-    {% else %}
-    hx-post="{{ login_action }}"
-    hx-headers='{"X-CSRF-Token": "{{ csrf_token }}"}'
     {% endif %}
   >
     {% if not use_api_login %}

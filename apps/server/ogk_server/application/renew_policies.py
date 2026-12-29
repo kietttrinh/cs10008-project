@@ -11,7 +11,7 @@ It runs on the server per child, whether or not any PC is online. A PC that was 
 higher ``latest_policy_version`` at its next heartbeat and downloads the renewed policy. Nothing is
 audited as a rule change: the rules, ``set_by`` and ``created_by`` are the parent's, unchanged.
 
-Owner: SV-Server · Task: T-020
+Owner: SV-Server · Task: T-020, T-124
 """
 
 from __future__ import annotations
@@ -68,9 +68,14 @@ class RenewPolicies:
                     renewed += 1
                 else:
                     skipped += 1
-            except Exception:  # one bad child must not stop the others; the log carries ids, never the body
+            except Exception as exc:  # one bad child must not stop the others; the log carries ids, never the body
                 failed += 1
-                log.error("policy_renewal_failed", child_id=str(item.child.id), version=item.version)
+                log.error(
+                    "policy_renewal_failed",
+                    child_id=str(item.child.id),
+                    version=item.version,
+                    error_class=type(exc).__name__,
+                )
         if due:
             log.info("policy_renewal_done", renewed=renewed, skipped=skipped, failed=failed)
         return RenewalReport(renewed, skipped, failed, more=len(due) == BATCH and renewed + skipped > 0)

@@ -10,7 +10,7 @@ adapters live in ``infra/``. Usage, as in 05 §3.2::
         await u.commit()  # leaving the block without commit rolls everything back
 
 Owner: SV-Server · Task: T-011, T-012, T-020, T-040, T-041, T-044, T-046, T-047, T-050, T-051, T-085,
-T-099
+T-099, T-125
 """
 
 from __future__ import annotations
@@ -423,6 +423,14 @@ class ChildRepo(Protocol):
         """
         ...
 
+    async def first_of_marked(self, parent_id: uuid.UUID, actor: Actor) -> uuid.UUID | None:
+        """A child of an account marked for deletion, None when none is left (``system`` only, T-125)."""
+        ...
+
+    async def delete_of_marked(self, child_id: uuid.UUID, actor: Actor) -> bool:
+        """``delete`` for ``system``: only a child whose account is marked for deletion (T-125)."""
+        ...
+
 
 class ParentRepo(Protocol):
     """Accounts. Login runs before there is an actor, so the login methods take the id it found."""
@@ -469,11 +477,27 @@ class ParentRepo(Protocol):
         ...
 
     async def marked_without_active_device(self, limit: int, actor: Actor) -> list[uuid.UUID]:
-        """Phase 2 candidates (``system`` only): accounts marked for deletion with no active device, oldest first."""
+        """Phase 2 candidates (``system`` only): marked and erased accounts with no active device, oldest first."""
+        ...
+
+    async def get_email_hash(self, parent_id: uuid.UUID, actor: Actor) -> str | None:
+        """The lookup key of the account's email, to end its live signup link (``system`` only, T-125)."""
+        ...
+
+    async def next_to_erase(self, actor: Actor) -> uuid.UUID | None:
+        """The oldest account marked for deletion that still holds personal data (``system`` only, T-125)."""
+        ...
+
+    async def erase_marked(self, parent_id: uuid.UUID, email_hash: str, actor: Actor) -> bool:
+        """Empty every personal column of a marked account without children, and its PCs' host names (T-125).
+
+        ``email_hash`` is a random value: the column is unique and the old email becomes free. False if the
+        account is not marked, still has a child or is already erased. ``system`` only.
+        """
         ...
 
     async def delete_marked(self, parent_id: uuid.UUID, actor: Actor) -> bool:
-        """Phase 2 (``system`` only): delete the account if it is still marked and has no active device.
+        """Phase 2 (``system`` only): delete the account if it is marked, erased and has no active device.
 
         The re-check is in the statement itself; ``ON DELETE CASCADE`` takes every row of the family.
         """
@@ -542,6 +566,10 @@ class SignupRequestRepo(Protocol):
         """The live link of one address (phase 1 of account deletion, T-046 D8); spent rows stay."""
         ...
 
+    async def forget_email(self, email_hash: str) -> int:
+        """Blank the address in the rows left (T-125): an expired link keeps it. The rows stay for the mail limits."""
+        ...
+
     async def delete_created_before(self, cutoff: datetime) -> int: ...
 
 
@@ -566,6 +594,10 @@ class PasswordResetRepo(Protocol):
 
     async def delete_live_for_parent(self, parent_id: uuid.UUID, now: datetime) -> int:
         """The live link of one account (phase 1 of account deletion, T-046 D8); spent rows stay."""
+        ...
+
+    async def delete_all_for_parent(self, parent_id: uuid.UUID) -> int:
+        """Every link of one account (its erasure, T-125)."""
         ...
 
     async def delete_created_before(self, cutoff: datetime) -> int: ...
@@ -673,7 +705,7 @@ class PasswordHasher(Protocol):
     async def hash(self, password: str) -> str: ...
 
 
-MailPurpose = Literal["signup", "reset", "password_changed", "totp_disabled"]
+MailPurpose = Literal["signup", "reset", "password_changed", "totp_disabled", "account_deleted"]
 
 
 @dataclass(frozen=True)
@@ -845,13 +877,14 @@ class DeviceRepo(Protocol):
 class FamilyBinding:
     """One child on one active PC of the acting parent, for the "Child profiles" page.
 
-    Owner: SV-Server · Task: T-095
+    Owner: SV-Server · Task: T-095, T-123
     """
 
     device_id: uuid.UUID
     child_id: uuid.UUID
     pc_number: int
     last_seen: datetime | None
+    flags: tuple[str, ...] = ()  # of the last heartbeat
 
 
 class ProfileRepo(Protocol):
@@ -1054,6 +1087,10 @@ class HistoryRepo(Protocol):
     async def delete_cleared_events(self, limit: int, actor: Actor, child_id: uuid.UUID | None = None) -> int:
         """``system`` only: delete up to ``limit`` events of children marked "clearing" (only ``child_id``'s
         if given); a batch that finds fewer clears the mark, so the child's uploads are accepted again."""
+        ...
+
+    async def start_clear_of_marked(self, parent_id: uuid.UUID, now: datetime, actor: Actor) -> None:
+        """``start_clear`` for every child of an account marked for deletion (``system`` only, T-125)."""
         ...
 
     async def clearing_among(self, child_ids: set[uuid.UUID], actor: Actor) -> set[uuid.UUID]:
@@ -1342,6 +1379,78 @@ class ReportRepo(Protocol):
     async def profile(self, child_id: uuid.UUID, actor: Actor) -> ChildProfile: ...
 
 
+@dataclass(frozen=True)
+class ExportProfile:
+    """The child's own columns, still encrypted (``CHILD_DISPLAY_NAME``, ``CHILD_BIRTH_YEAR``)."""
+
+    name_enc: str
+    birth_year_enc: str
+    age_preset: str
+
+
+@dataclass(frozen=True)
+class ExportDevice:
+    """An active PC the child is bound to. ``device_id`` only maps events to ``pc_number``: it is not exported."""
+
+    device_id: uuid.UUID
+    pc_number: int
+    bound_since: datetime
+    last_seen: datetime | None
+    agent_version: str | None
+    flags: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ExportCommand:
+    kind: str
+    created_at: datetime
+    not_after: datetime
+    status: str
+    result: str | None
+    code: str | None
+
+
+@dataclass(frozen=True)
+class ExportEvent:
+    """One usage event; ``eid`` and ``device_id`` are for paging and the PC number, not exported."""
+
+    eid: uuid.UUID
+    ts: datetime
+    device_id: uuid.UUID
+    type: str
+    subject: str
+    duration_sec: int
+    policy_id: uuid.UUID
+
+
+class ExportRepo(Protocol):
+    """Reads for the parent's export of one child (T-125). ``NotFound`` unless ``actor`` is the child's parent.
+
+    ``*_page``: at most ``limit`` rows after the row ``after`` (``None``: from the start), in a fixed order.
+    Each call checks the owner again, so an export stops when the child is deleted meanwhile.
+    """
+
+    async def profile(self, child_id: uuid.UUID, actor: Actor) -> ExportProfile: ...
+
+    async def devices(self, child_id: uuid.UUID, actor: Actor) -> list[ExportDevice]: ...
+
+    async def policy_versions(self, child_id: uuid.UUID, actor: Actor) -> list[tuple[int, datetime]]:
+        """``(version, issued_at)`` of every stored policy, oldest first."""
+        ...
+
+    async def requests(self, child_id: uuid.UUID, actor: Actor) -> list[StoredRequest]: ...
+
+    async def commands(self, child_id: uuid.UUID, actor: Actor) -> list[ExportCommand]: ...
+
+    async def totals_page(
+        self, child_id: uuid.UUID, after: UsageTotal | None, limit: int, actor: Actor
+    ) -> list[UsageTotal]: ...
+
+    async def events_page(
+        self, child_id: uuid.UUID, after: ExportEvent | None, limit: int, actor: Actor
+    ) -> list[ExportEvent]: ...
+
+
 class CommandRepo(Protocol):
     """Urgent commands. Every read is bound to a device the caller already authenticated or owns."""
 
@@ -1566,6 +1675,7 @@ class UnitOfWork(Protocol):
     events: EventRepo
     rollups: RollupRepo
     reports: ReportRepo
+    exports: ExportRepo
     audit: AuditRepo
 
     async def __aenter__(self) -> Self: ...
