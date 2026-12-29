@@ -110,6 +110,15 @@ class Page:
         active = "today" if section == "week" else section  # Week is a tab of Today
         return self.render(template, urls=urls, layout=layout, child_id=child_id, active_nav=active, **context)
 
+    def for_family(self, template: str, active_nav: str, **context: Any) -> HTMLResponse:
+        """``template`` with a nav to the first child's pages and no child picked (T-126)."""
+        if self.children:
+            urls = urls_for(self.children[0].id, "today", [child.id for child in self.children])
+        else:
+            urls = NavUrls(today="", week="", schedule="", rules="", profiles=PROFILES, security="/security")
+        layout = LayoutVM(self.children, None, "en" if self.locale == "en" else "vi")
+        return self.render(template, urls=urls, layout=layout, active_nav=active_nav, **context)
+
     def render(self, template: str, **context: Any) -> HTMLResponse:
         shell = {
             "t": self.tr.t,
@@ -206,20 +215,7 @@ async def profiles_page(
 ) -> HTMLResponse:
     """The family's children, their PCs and the PCs still cleaning up (F4.1, T-095)."""
     vm = await GetChildProfiles(uow, request.app.state.field_cipher, request.app.state.clock)(actor)
-    urls = (
-        urls_for(page.children[0].id, "today", [c.id for c in page.children])
-        if page.children
-        else NavUrls(today="", week="", schedule="", rules="", profiles=PROFILES, security="/security")
-    )
-    layout = LayoutVM(page.children, "", "en" if page.locale == "en" else "vi")
-    return page.render(
-        "profiles.html",
-        urls=urls,
-        layout=layout,
-        active_nav="profiles",
-        vm=vm,
-        display=_present_profiles(vm, page.tr),
-    )
+    return page.for_family("profiles.html", "profiles", vm=vm, display=_present_profiles(vm, page.tr))
 
 
 @router.get(f"{PROFILES}/list-panel", response_class=HTMLResponse)
