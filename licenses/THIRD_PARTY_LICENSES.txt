@@ -3,8 +3,9 @@ OGK — Third-Party Open-Source Software Notices
 
 OGK itself is licensed under the MIT License (see LICENSE in the repository root).
 OGK distributes or depends on the following third-party open-source components.
-Full texts of the copyleft and notice-requiring licenses are shipped alongside
-this file in the `licenses/` directory (and installed to `{app}\licenses\` on Windows).
+Full texts of the copyleft and notice-requiring licenses are next to this file in
+the `licenses/` directory. Any copy of OGK given to someone else, the Windows installer
+included, must contain this whole directory.
 
 Note on Qt WebEngine / Chromium
 -------------------------------
@@ -41,6 +42,7 @@ The NT6 emergency help panel in the lock screen uses native Qt Widgets only.
 - cryptography (Apache-2.0 OR BSD-3-Clause) — https://cryptography.io/
 - tzdata (Apache-2.0) — https://github.com/python/tzdata
 - structlog (Apache-2.0 OR MIT) — https://www.structlog.org/
+- python-multipart (Apache-2.0) — https://github.com/Kludex/python-multipart
 
 5. Self-Hosted UI Assets
 ------------------------
@@ -50,8 +52,8 @@ The NT6 emergency help panel in the lock screen uses native Qt Widgets only.
 
 6. Other Permissive Python Dependencies (MIT / BSD / PSF-2.0)
 -------------------------------------------------------------
-- FastAPI, Starlette, Pydantic, pydantic-settings, SQLAlchemy, Alembic, aiosqlite,
+- FastAPI, Pydantic, pydantic-settings, SQLAlchemy, Alembic, aiosqlite,
   argon2-cffi, PyJWT, PyOTP, wmi (MIT)
-- Uvicorn, Jinja2, Babel, httpx, httpcore, websockets, psutil, dnslib, segno,
-  python-multipart (BSD-3-Clause / BSD-2-Clause)
+- Starlette, Uvicorn, Jinja2, Babel, httpx, httpcore, websockets, psutil, dnslib,
+  segno (BSD-3-Clause / BSD-2-Clause)
 - pywin32 (PSF-2.0)

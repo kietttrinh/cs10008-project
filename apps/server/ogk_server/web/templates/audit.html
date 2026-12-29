@@ -1,5 +1,5 @@
 {# audit.html — Owner: SV-UI · Task: T-121. Parent audit & change log page.
-   Context: vm = AuditPageVM, rows = report_presenter.present_audit(vm, tr). #}
+   Context: vm = AuditPageVM, rows = audit_presenter.present_audit(vm, tr). #}
 {% extends 'base.html' %}
 {% block title %}{{ t('dash.audit.title') }} · {{ t('app.name') }}{% endblock %}
 {% block content %}
@@ -32,16 +32,14 @@
         <tr data-audit-seq="{{ entry.seq }}">
           <td>{{ row.time_text }}</td>
           <td>{{ entry.actor_display if entry.actor_display else t('dash.audit.actor_system') }}</td>
-          <td><span class="cat-badge">{{ entry.action_code }}</span></td>
+          <td><span class="cat-badge">{{ row.action_text }}</span></td>
           <td>{{ entry.target or '—' }}</td>
           <td class="muted">
-            {% if entry.new_summary %}
-              {% for k, v in entry.new_summary.items() %}
-              <span class="audit-kv">{{ k }}={{ v }}</span>
-              {% endfor %}
+            {% for detail in row.details %}
+            <div>{{ detail.label }}: {{ detail.text }}</div>
             {% else %}
-              —
-            {% endif %}
+            —
+            {% endfor %}
           </td>
           <td class="mono">{{ entry.ip or '—' }}</td>
         </tr>

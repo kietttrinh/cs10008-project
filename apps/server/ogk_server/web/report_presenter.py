@@ -16,8 +16,6 @@ from typing import Any
 from ogk_core.i18n.translator import Translator
 
 from ogk_server.web.viewmodels import (
-    AuditEntryVM,
-    AuditPageVM,
     ChildTodayVM,
     DeviceVM,
     RequestVM,
@@ -113,17 +111,6 @@ def _format_iso_dt(raw: str, tr: Translator, zone: tzinfo | None = None) -> str:
         return tr.dt(at.astimezone(zone) if zone is not None and at.tzinfo is not None else at)
     except (ValueError, OverflowError, OSError):
         return raw
-
-
-@dataclass(frozen=True)
-class AuditRowView:
-    time_text: str
-    entry: AuditEntryVM
-
-
-def present_audit(vm: AuditPageVM, tr: Translator) -> list[AuditRowView]:
-    """Rows of ``audit.html`` (F6.5); ``entry.ts`` already carries the child's local offset."""
-    return [AuditRowView(_format_iso_dt(entry.ts, tr), entry) for entry in vm.entries]
 
 
 def _format_day_label(raw_iso: str, tr: Translator) -> str:

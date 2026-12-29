@@ -1223,12 +1223,6 @@ input::placeholder {
   color: var(--text-muted);
   white-space: nowrap;
 }
-.audit-kv {
-  display: inline-block;
-  margin-right: 6px;
-  font-family: var(--font-mono);
-  font-size: 0.82rem;
-}
 .mono { font-family: var(--font-mono); font-size: 0.84rem; }
 .app-picker-field {
   display: flex;

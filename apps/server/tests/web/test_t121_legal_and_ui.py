@@ -15,7 +15,8 @@ from types import SimpleNamespace
 import pytest
 from jinja2 import Environment, FileSystemLoader
 from ogk_core.i18n.translator import Translator
-from ogk_server.web.report_presenter import present_audit, present_today
+from ogk_server.web.audit_presenter import present_audit
+from ogk_server.web.report_presenter import present_today
 from ogk_server.web.viewmodels import (
     AnonymousFormVM,
     AuditPageVM,
@@ -199,8 +200,7 @@ def test_t121_audit_html_renders_fixture_and_pagination(locale: str) -> None:
     html = env.get_template("audit.html").render(vm=vm_with_more, rows=present_audit(vm_with_more, tr))
     assert html_lib.escape(tr.t("dash.audit.title")) in html
     assert tr.t("dash.audit.chain_ok") in html
-    assert "policy.quota_updated" in html
-    assert "device.clock_tamper_detected" in html
+    assert html_lib.escape(tr.t("dash.audit.action.device_clock_tamper_detected")) in html
     assert tr.t("dash.audit.actor_system") in html
     assert "?before_seq=8" in html
     # F6.5: the local time in the reader's format, never the raw ISO text.
@@ -269,3 +269,14 @@ def test_t121_rules_exact_version_refuses_files_the_agent_never_hashes(locale: s
 def test_t121_child_consent_text_is_true_for_younger_children_too(locale: str, start: str) -> None:
     # The pairing step shows it for every child, so a parent of a 5-year-old must be able to tick it honestly.
     assert Translator(locale=locale).t("dash.profiles.child_consent_7plus").startswith(start)
+
+
+def test_nt6_lock_help_text_is_true_for_every_help_site() -> None:
+    # The same sentence is shown for 111, the ministry, the school and OGK's own server (review of PR 227).
+    assert (
+        Translator(locale="vi")
+        .t("lock.help.panel_body", domain="ogk.lan")
+        .startswith("OGK không bao giờ chặn ogk.lan.")
+    )
+    assert Translator(locale="en").t("lock.help.panel_body", domain="ogk.lan").startswith("OGK never blocks ogk.lan.")
+    assert "sites accessible" not in Translator(locale="en").t("dash.docs.tray_lock_body")
