@@ -56,6 +56,11 @@ def change_password_rate_limit(request: Request, parent_id: str) -> None:
     _take(request.app.state.change_password_limiter, parent_id)
 
 
+def delete_account_rate_limit(request: Request, parent_id: str) -> None:
+    """5 attempts to delete the account per hour per account, whatever the session (T-125)."""
+    _take(request.app.state.delete_account_limiter, parent_id)
+
+
 def refuse_when_busy(request: Request) -> None:
     """503 ``server_busy`` before a route that hashes a password, when Argon2 already has a queue (D6)."""
     if request.app.state.passwords.busy():

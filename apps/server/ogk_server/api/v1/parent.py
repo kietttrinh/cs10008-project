@@ -277,11 +277,11 @@ async def unbind_profile(
     delivers anyway.
     """
     result = await use_case(actor, device_id, child_id, ip)
-    _deliver_unbind(request, device_id, child_id, result.envelope)
+    deliver_unbind(request, device_id, child_id, result.envelope)
     return Response(status_code=204)
 
 
-def _deliver_unbind(request: Request, device_id: uuid.UUID, child_id: uuid.UUID, envelope: SignedEnvelope) -> None:
+def deliver_unbind(request: Request, device_id: uuid.UUID, child_id: uuid.UUID, envelope: SignedEnvelope) -> None:
     """Push the ``deprovision`` and stop policy nudges for the child on the live socket. Never raises."""
     state = request.app.state
     try:
@@ -362,7 +362,7 @@ async def delete_child(
 
     def push(detached: Detached) -> None:
         for device_id, envelope in detached:
-            _deliver_unbind(request, device_id, child_id, envelope)
+            deliver_unbind(request, device_id, child_id, envelope)
 
     return DeleteChildResponse(devices=await use_case(actor, child_id, ip, push))
 
