@@ -245,7 +245,7 @@ class DeviceSummary:
 class EnrollCodeRecord:
     code_hash: str  # SHA-256 hex of the canonical 8-character code; the code itself is never stored
     child_id: uuid.UUID
-    parent_id: uuid.UUID  # the parent who issued it: whose consent pairing records (Decree 13/2023)
+    parent_id: uuid.UUID  # the parent who issued it: whose consent pairing records (Law 91/2025/QH15)
     expires_at: datetime
     used_at: datetime | None
 
@@ -380,6 +380,7 @@ class ChildListRow:
     id: uuid.UUID
     display_name_enc: str
     age_preset: str
+    pending_requests: int = 0  # waiting for the parent's answer (NT3, T-127)
 
 
 class ChildRepo(Protocol):

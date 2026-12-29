@@ -95,7 +95,7 @@ async def test_f4_5_parent_cannot_issue_a_code_for_another_family(db: Database, 
 
 
 async def test_f4_5_only_a_parent_can_consent_to_pairing(db: Database, issue: Issue, seed: Seed) -> None:
-    """A code is the parent's consent (Decree 13/2023): the child's own view may not create one."""
+    """A code is the parent's consent (Law 91/2025/QH15): the child's own view may not create one."""
     family = await seed()
     for actor in (Actor.child_view(family.child_id), Actor.system()):
         with pytest.raises(NotFound):
@@ -327,7 +327,7 @@ async def test_f4_5_reenroll_same_fingerprint_revokes_old_device(
 async def test_f4_5_consent_recorded_in_audit_chain(
     db: Database, clock: FixedClock, tokens: DeviceTokenService, family: Family, code: str
 ) -> None:
-    """Decree 13/2023: whose consent, from which IP, when, for which child — linked into the chain."""
+    """Decree 356/2025 Art. 6(2): whose consent, from which IP, when, for which child — linked into the chain."""
     async with SqlUnitOfWork(db.sessions, clock) as uow:
         await uow.audit.append(Actor.system(), None, "earlier_event", "test")
         await uow.commit()

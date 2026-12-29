@@ -132,7 +132,7 @@ def test_nt3_request_presenter_rejects_urls_free_text_and_double_submit() -> Non
 def test_nt3_request_presenter_pending_ttl_disconnect_and_request_id_matching() -> None:
     now = [100.0]
     tr = Translator(locale="en")
-    p = RequestPresenter(tr, clock=lambda: now[0], pending_ttl_sec=60.0)
+    p = RequestPresenter(tr, clock=lambda: now[0], ack_ttl_sec=60.0)
 
     # 1) Submit more_time -> pending lock with TTL
     p.open("more_time")
@@ -275,3 +275,38 @@ def test_nt3_tray_presenter_handles_request_update_toast() -> None:
     assert eff_rejected is not None
     assert eff_rejected.toast == ("OGK", "Your parents did not approve this request right now.")
     assert not tr.missing
+
+
+def test_nt3_more_time_waits_as_long_as_the_server_keeps_it() -> None:
+    """T-127: 2 minutes for the service to confirm, then the server's 30 minutes plus 2 for its worker."""
+    now = [0.0]
+    p = RequestPresenter(Translator(locale="vi"), clock=lambda: now[0])
+    p.open("more_time")
+    p.submit()
+    now[0] = 5.0
+    p.apply_update(ipc.RequestUpdate(request_id="r1", status="pending", kind="more_time"))
+    now[0] = 240.0  # minute 4: the form used to say "send again" by now
+    assert p.check_timeout() is None
+    assert p.open("more_time").can_send is False
+    answered = p.apply_update(ipc.RequestUpdate(request_id="r1", status="approved", kind="more_time", minutes=15))
+    assert (answered.status_kind, answered.can_send) == ("approved", True)
+
+    p.open("more_time")
+    p.submit()
+    p.apply_update(ipc.RequestUpdate(request_id="r2", status="pending", kind="more_time"))
+    now[0] = 240.0 + 32 * 60 - 1
+    assert p.check_timeout() is None
+    now[0] += 2.0
+    timed_out = p.check_timeout()
+    assert timed_out is not None and timed_out.status_kind == "timeout" and timed_out.can_send is True
+
+
+def test_nt3_unconfirmed_more_time_unlocks_after_two_minutes() -> None:
+    now = [0.0]
+    p = RequestPresenter(Translator(locale="vi"), clock=lambda: now[0])
+    p.open("more_time")
+    p.submit()
+    now[0] = 119.0
+    assert p.check_timeout() is None
+    now[0] = 121.0
+    assert p.check_timeout() is not None

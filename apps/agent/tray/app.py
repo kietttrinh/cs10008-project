@@ -1,6 +1,6 @@
 """TrayApp: QSystemTrayIcon, left-click Toolbox flyout, right-click menu, runtime retranslate. See docs/08 §4.
 
-Owner: SV-UI · Task: T-016, T-070, T-071
+Owner: SV-UI · Task: T-016, T-070, T-071, T-127
 """
 
 from __future__ import annotations
@@ -114,6 +114,8 @@ class TrayApp(QObject):
         self.blocked_window = BlockedWindow(BlockedPresenter(tr))
         self.blocked_window.wrong_block_clicked.connect(lambda subj: self.open_request("wrong_block", subj))
         self.grace_window = GraceWindow(GracePresenter(tr))
+        # Display only: the service is told nothing and still locks when the 60 s are over (T-127).
+        self.grace_window.done_clicked.connect(lambda: self.grace_window.set_minimized(True))
         self.grace_window.more_time_clicked.connect(lambda: self.open_request("more_time"))
         self.request_dialog = RequestDialog(RequestPresenter(tr))
         self.request_dialog.request_submitted.connect(self.child_request_submitted.emit)

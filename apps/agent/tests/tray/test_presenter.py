@@ -67,7 +67,7 @@ def test_nt3_nt5_menu_labels_complete_and_translated():
 def test_f6_2_labels_change_after_set_locale():
     tr = Translator(locale="vi")
     p = TrayPresenter(tr)
-    assert p.menu_labels()["today"] == "Hôm nay em đã dùng gì"
+    assert p.menu_labels()["today"] == "Hôm nay con đã dùng gì"
     tr.set_locale("en")
     assert p.menu_labels()["today"] == "What I used today"
 

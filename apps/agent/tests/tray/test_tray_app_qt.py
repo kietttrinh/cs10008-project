@@ -26,7 +26,7 @@ def _make(tmp_path, loc="vi"):
 
 def test_f6_2_retranslate_updates_menu_without_restart(qapp, tmp_path):
     _tr, prefs, app = _make(tmp_path)
-    assert app.actions["today"].text() == "Hôm nay em đã dùng gì"
+    assert app.actions["today"].text() == "Hôm nay con đã dùng gì"
     app.switch("en")
     assert app.actions["today"].text() == "What I used today"
     assert app.lang_actions["en"].isChecked() and prefs.load_locale() == "en"
@@ -248,7 +248,7 @@ def test_f3_3_today_tab_switches_inline_inside_popup_and_retranslates(qapp, tmp_
     assert app.popup.stack.currentWidget() is app.popup.today_view
 
     tv = app.popup.today_view
-    assert tv.title_label.text() == "Hôm nay em đã dùng gì"
+    assert tv.title_label.text() == "Hôm nay con đã dùng gì"
     assert tv.summary_label.text() == "Đã dùng 52 / 90 phút hôm nay"
     assert tv.total_bar.value() == 58
     assert tv.row_widgets["adult"].isHidden()
@@ -333,7 +333,7 @@ def test_f1_4_grace_window_opens_retranslates_and_dismisses(qapp, tmp_path):
     assert app.presenter.phase == "LOCKED"
 
 
-def test_f1_4_done_button_hides_without_unlocking(qapp, tmp_path):
+def test_f1_4_done_button_folds_the_card_and_keeps_counting(qapp, tmp_path):
     _tr, _prefs, app = _make(tmp_path, "en")
     decision = ipc.DecisionView(
         kind="quota",
@@ -347,9 +347,23 @@ def test_f1_4_done_button_hides_without_unlocking(qapp, tmp_path):
     assert app.grace_window.isVisible()
     assert app.presenter.phase == "GRACE"
 
-    app.grace_window.done_btn.click()
-    assert not app.grace_window.isVisible()
+    win = app.grace_window
+    submitted: list[object] = []
+    app.child_request_submitted.connect(submitted.append)
+    win.done_btn.click()
+    assert win.isVisible()  # T-127 Q1: the countdown never disappears (NT5)
+    assert win.compact_panel.isVisible() and not win.expanded_panel.isVisible()
+    assert win.timer.isActive()
     assert app.presenter.phase == "GRACE"
+    assert submitted == []  # the service is told nothing and still locks after 60 s
+
+    win.presenter._clock = lambda base=win.presenter._deadline: base - 20.0
+    win._on_tick()
+    assert "20" in win.compact_label.text()
+    win.expand_btn.click()
+    assert win.expanded_panel.isVisible()
+    app.handle(ipc.LockNow(decision=decision))
+    assert not win.isVisible()
 
 
 def test_f1_4_grace_window_stays_visible_on_deactivate(qapp, tmp_path):

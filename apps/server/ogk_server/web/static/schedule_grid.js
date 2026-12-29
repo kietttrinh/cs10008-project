@@ -1,9 +1,12 @@
 /* OGK 7x48 Schedule Grid controller (vanilla ES6, self-hosted, zero CDN).
  * Bit layout matches ogk_core.domain.schedule.Schedule: 42 bytes (336 bits), MSB-first per byte.
- * Owner: SV-UI · Task: T-025, T-104 (API mode)
+ * Owner: SV-UI · Task: T-025, T-104 (API mode), T-127 (one day at a time on a phone)
  */
 (() => {
   "use strict";
+
+  const PHONE = window.matchMedia("(max-width: 760px)"); // the breakpoint of dashboard.css
+  const PHONE_COLUMNS = 4;
 
   let painting = false;
   let paintValue = true;
@@ -105,6 +108,39 @@
     }
   }
 
+  // Phone layout: one day at a time. Only what is visible changes; all 336 cells stay in the page and are saved.
+  function showDay(panel, cells, day) {
+    panel.querySelectorAll("[data-day-row]").forEach((row) => {
+      row.classList.toggle("is-shown", Number(row.dataset.dayRow) === day);
+    });
+    panel.querySelectorAll("[data-day-pick]").forEach((btn) => {
+      btn.setAttribute("aria-pressed", Number(btn.dataset.dayPick) === day ? "true" : "false");
+    });
+    const active = cells.find((c) => c.getAttribute("tabindex") === "0");
+    if (!active || Number(active.dataset.day) !== day) {
+      setRovingTab(cells, cells.find((c) => Number(c.dataset.day) === day)); // a hidden cell cannot take Tab
+    }
+  }
+
+  function bindDayPicks(panel, cells) {
+    panel.querySelectorAll("[data-day-pick]").forEach((btn) => {
+      btn.addEventListener("click", () => showDay(panel, cells, Number(btn.dataset.dayPick)));
+    });
+    PHONE.addEventListener("change", () => {
+      const active = cells.find((c) => c.getAttribute("tabindex") === "0");
+      if (active) showDay(panel, cells, Number(active.dataset.day));
+    });
+  }
+
+  function moveVertically(panel, cells, day, slot, step) {
+    if (!PHONE.matches) {
+      moveFocus(panel, cells, day + step, slot);
+      return;
+    }
+    const next = slot + step * PHONE_COLUMNS;
+    if (next >= 0 && next < 48) moveFocus(panel, cells, day, next);
+  }
+
   function bindSchedulePanel(panel) {
     if (!panel || panel.dataset.bound === "1") return;
     panel.dataset.bound = "1";
@@ -124,6 +160,8 @@
     const setCell = (btn, open) => {
       btn.setAttribute("aria-pressed", open ? "true" : "false");
     };
+
+    bindDayPicks(panel, cells);
 
     let lastPointer = "";
 
@@ -165,10 +203,10 @@
           moveFocus(panel, cells, day, slot - 1);
         } else if (ev.key === "ArrowDown") {
           ev.preventDefault();
-          moveFocus(panel, cells, day + 1, slot);
+          moveVertically(panel, cells, day, slot, 1);
         } else if (ev.key === "ArrowUp") {
           ev.preventDefault();
-          moveFocus(panel, cells, day - 1, slot);
+          moveVertically(panel, cells, day, slot, -1);
         }
       });
     }

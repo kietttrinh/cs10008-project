@@ -147,7 +147,7 @@ async def test_f4_1_create_child_is_audited_without_name_or_year(create: CreateC
 async def test_f4_1_child_of_7_or_older_needs_its_own_consent(
     create: CreateChild, seed: Seed, db: Database, age: int
 ) -> None:
-    """Decree 13/2023 Art. 20(2), T-123: refused before anything is written."""
+    """OGK's own rule for a child of 7 or older, T-123: refused before anything is written."""
     family = await seed()
     with pytest.raises(ChildConsentRequired):
         await create(Actor.parent(family.parent_id, display="Mẹ"), "Bình", YEAR - age, IP, child_consent=False)

@@ -104,7 +104,7 @@ async def test_f4_1_bind_second_child(db: Database, family: Family, minh: uuid.U
 
 
 async def test_f4_1_bind_is_audited(db: Database, family: Family, minh: uuid.UUID, issue: Issue, bind: Bind) -> None:
-    """NT4 and Decree 13/2023: whose consent, from which IP, which child on which PC; never the code."""
+    """NT4 and Decree 356/2025 Art. 6(2): whose consent, from which IP, which child on which PC; never the code."""
     code = await issue(family, minh)
     await bind(family, code)
     issued, consent, bound = await _audit(db)

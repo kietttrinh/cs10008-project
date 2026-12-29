@@ -418,7 +418,7 @@ Phải in ra `restored=` kèm số luật đã xóa. Sau đó đóng hẳn rồi
 
 ### T11. Minh bạch với trẻ và hai ngôn ngữ (NT2, NT5, F6)
 
-**Làm:** [Kid] mở lần lượt **Hôm nay em đã dùng gì**, **Luật của bố mẹ**, **Bố mẹ đã thay đổi gì**; đổi ngôn ngữ sang English rồi đổi lại. [Web] mở **Hôm nay** và **Theo tuần**.
+**Làm:** [Kid] mở lần lượt **Hôm nay con đã dùng gì**, **Luật của bố mẹ**, **Bố mẹ đã thay đổi gì**; đổi ngôn ngữ sang English rồi đổi lại. [Web] mở **Hôm nay** và **Theo tuần**.
 
 **Phải thấy:** trẻ thấy các luật vừa đặt, kèm thời gian và người đặt; các lần khóa, mở khóa và cộng phút cũng có mặt. Trên web chỉ có tên ứng dụng và tên miền: không có URL đầy đủ, tiêu đề cửa sổ hay nội dung.
 

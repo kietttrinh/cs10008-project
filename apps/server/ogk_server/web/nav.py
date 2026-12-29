@@ -3,7 +3,7 @@
 ``base.html`` never writes a page address itself: a demo link in a real page would lead a parent to
 fixtures (spec T-104 §2.1). ``safe_page_after_login`` is the allowlist for ``/login?next=``.
 
-Owner: SV-Server · Task: T-095, T-104, T-123
+Owner: SV-Server · Task: T-095, T-104, T-123, T-127
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ class NavUrls:
     profiles: str = ""
     security: str = ""
     audit: str = ""  # empty on the demo pages: they have no log
+    picker: str = ""  # the child picker alone, refreshed by child_picker.js; empty on the demo pages (T-127)
     children: dict[str, str] = field(default_factory=dict)  # child id → the same section for that child
 
 
@@ -59,6 +60,7 @@ def urls_for(child_id: str, section: Section, all_children: Iterable[str]) -> Na
         profiles=PROFILES,
         security="/security",
         audit=page_url(child_id, "audit"),
+        picker=f"/children/{child_id}/picker?section={section}",
         children={other: page_url(other, section) for other in all_children},
     )
 

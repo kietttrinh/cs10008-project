@@ -1,4 +1,4 @@
-"""CONSENT_VERSION is computed from PRIVACY.md (Decree 13/2023; spec T-050 §3, T-105).
+"""CONSENT_VERSION is computed from PRIVACY.md (Decree 356/2025 Art. 6; spec T-050 §3, T-105).
 
 The pairing consent names one exact text of PRIVACY.md. The label is derived from the file, so a
 PR that edits PRIVACY.md changes it without touching any code, and it cannot drift from the text
