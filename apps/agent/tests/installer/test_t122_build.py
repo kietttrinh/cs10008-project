@@ -2,7 +2,7 @@
 
 Every external tool is replaced: no PyInstaller and no Inno Setup run here.
 
-Owner: SV-Client · Task: T-122
+Owner: SV-Client · Task: T-122, T-129
 """
 
 import hashlib
@@ -29,6 +29,7 @@ def _load() -> ModuleType:
 
 
 build = _load()
+TRAY_FILES = build.TRAY_FILES
 
 
 class Tools:
@@ -38,7 +39,7 @@ class Tools:
         self.repo = repo
         self.steps: list[str] = []
         self.tray_fails = False
-        self.tray_files = ("ogk-tray.exe",)
+        self.tray_files = ("ogk-tray.exe", *TRAY_FILES)
         self.stale_seen = False
 
     def run(self, args: Sequence[str], *, cwd: Path, what: str) -> None:
@@ -69,6 +70,7 @@ def tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Tools:
     monkeypatch.setattr(build, "find_iscc", lambda *_: PureWindowsPath("C:/ISCC.exe"))
     monkeypatch.setattr(build, "stage_privacy", lambda _repo: None)
     monkeypatch.setattr(build, "render_texts", lambda _repo: None)
+    monkeypatch.setattr(build, "_qt_package_file", lambda: "PySide6/__init__.py")
     monkeypatch.setattr(build, "_run", fake.run)
     return fake
 
@@ -96,7 +98,7 @@ def test_f6_old_tray_folder_is_deleted_before_the_freeze(tools: Tools) -> None:
 
 @pytest.mark.parametrize("name", ["Qt6WebEngineCore.dll", "QtWebEngineProcess.exe", "qtwebengine_resources.pak"])
 def test_f6_a_tray_with_webengine_is_refused(tools: Tools, capsys: pytest.CaptureFixture[str], name: str) -> None:
-    tools.tray_files = ("ogk-tray.exe", name)
+    tools.tray_files = ("ogk-tray.exe", *TRAY_FILES, name)
     assert build.main([]) == 1
     assert "compile the installer" not in tools.steps
     assert not (tools.repo / "dist" / "ogk-tray").exists()
@@ -131,3 +133,46 @@ def test_f6_a_failed_build_leaves_no_old_installer(tools: Tools) -> None:
     tools.tray_fails = True
     assert build.main([]) == 1
     assert not list((tools.repo / "dist").glob("OGK-Setup.exe*"))
+
+
+def test_f6_a_broken_qt_package_stops_before_the_freeze(
+    tools: Tools, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """T-129: removing the old `PySide6` package deletes the `__init__.py` it shares with PySide6-Essentials."""
+    monkeypatch.setattr(build, "_qt_package_file", lambda: None)
+    assert build.main([]) == 1
+    assert tools.steps == []
+    assert "--reinstall-package pyside6-essentials" in capsys.readouterr().err
+    assert build.main(["--skip-tray"]) == 0  # needs no Qt
+
+
+def test_f6_qt_package_without_init_is_seen_as_broken(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The real lookup, with the folder that is left after the shared file was deleted."""
+    package = tmp_path / "PySide6"
+    package.mkdir()
+    monkeypatch.setattr(sys, "path", [str(tmp_path)])
+    monkeypatch.delitem(sys.modules, "PySide6", raising=False)
+    assert build._qt_package_file() is None
+    (package / "__init__.py").touch()
+    importlib.invalidate_caches()
+    assert build._qt_package_file() == str(package / "__init__.py")
+
+
+@pytest.mark.parametrize("missing", TRAY_FILES)
+def test_f6_a_tray_without_its_qt_files_is_refused(
+    tools: Tools, capsys: pytest.CaptureFixture[str], missing: str
+) -> None:
+    tools.tray_files = ("ogk-tray.exe", *(name for name in TRAY_FILES if name != missing))
+    assert build.main([]) == 1
+    assert "compile the installer" not in tools.steps
+    assert not (tools.repo / "dist" / "ogk-tray").exists()
+    assert missing in capsys.readouterr().err
+
+
+def test_f6_old_pyinstaller_results_of_the_tray_are_deleted(tools: Tools) -> None:
+    """After Qt was repaired, a cached analysis must not bring the broken bundle back."""
+    old = tools.repo / "build" / "pyinstaller" / "ogk-tray" / "ogk-tray" / "Analysis-00.toc"
+    old.parent.mkdir(parents=True)
+    old.touch()
+    assert build.main([]) == 0
+    assert not old.exists()

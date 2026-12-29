@@ -106,7 +106,8 @@ The script also writes `dist\OGK-Setup.exe.sha256`. The receiver compares it wit
 | `git` or `uv` is not recognized | Open a new PowerShell window |
 | `Inno Setup 6.4 or newer was not found` | Install it again, or add `--iscc "<path to ISCC.exe>"` |
 | `freeze the tray failed` | Run the `uv sync` line again, with `--extra tray`, then build again |
-| `The frozen tray contains Qt WebEngine` | The environment still has the old `PySide6` package. Run the `uv sync` line again, then build again |
+| `The frozen tray contains Qt WebEngine` | The environment still has the old `PySide6` package. Run the `uv sync` line that the message shows, then build again |
+| `PySide6 is missing or damaged`, `The frozen tray cannot start` | Run the `uv sync` line that the message shows (it reinstalls Qt), then build again |
 | `Licence files are missing` | Restore the named files: `git restore LICENSE licenses` |
 | Defender removes a file | Read the entry in Protection History; do not switch Defender off |
 

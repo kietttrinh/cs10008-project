@@ -19,13 +19,14 @@ builds an installer without it. The licence files are checked before the first s
 Why Python and not a script: the same file is unit-tested on any OS for its decisions (arguments, tool
 lookup, the refusal off Windows), and the build is reproducible because `uv.lock` pins every input.
 
-Owner: SV-Client · Task: T-060, T-116, T-122
+Owner: SV-Client · Task: T-060, T-116, T-122, T-129
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import os
 import shutil
 import subprocess
@@ -35,6 +36,20 @@ from pathlib import Path, PurePath, PureWindowsPath
 
 SERVICE_NAME = "ogk-service"
 TRAY_NAME = "ogk-tray"
+# Without these the tray cannot start, and OGK then enforces nothing (NT1).
+TRAY_FILES = (
+    "QtCore.pyd",
+    "Qt6Core.dll",
+    "Qt6Gui.dll",
+    "Qt6Widgets.dll",
+    "pyside6.abi3.dll",
+    "shiboken6.abi3.dll",
+    "qwindows.dll",  # the platform plugin: no window opens without it
+)
+QT_REPAIR = (
+    "Run `uv sync --locked --all-packages --extra build --extra tray --reinstall-package pyside6-essentials "
+    "--reinstall-package shiboken6`, then build again."
+)
 INSTALLER_DIR = Path(__file__).resolve().parent
 REPO_ROOT = INSTALLER_DIR.parents[2]
 # `--add-data` joins source and destination with ";" on Windows, the only system this build runs on.
@@ -204,24 +219,44 @@ def check_licenses(repo: Path) -> None:
         raise BuildError(f"Licence files are missing: {', '.join(missing)}. The installer must contain them.")
 
 
-def check_tray_bundle(folder: Path) -> None:
-    """Refuse a tray that carries Qt WebEngine (Chromium): OGK's licence notice says that it is not included.
+def _qt_package_file() -> str | None:
+    """Path of `PySide6/__init__.py`, or None when Qt is not installed or that file is missing."""
+    spec = importlib.util.find_spec("PySide6")
+    return None if spec is None else spec.origin
 
-    It gets in when the environment still has the full `PySide6` package from before T-121.
+
+def check_qt_package() -> None:
+    """Refuse to freeze the tray from a damaged Qt package.
+
+    `PySide6` and `PySide6-Essentials` share `PySide6/__init__.py`, so removing the first (T-121) deletes it. On
+    Windows that file makes `shiboken6.abi3.dll` findable; without it the build passes but the tray cannot start.
+
+    Owner: SV-Client · Task: T-129
+    """
+    if _qt_package_file() is None:
+        raise BuildError(f"PySide6 is missing or damaged (no `__init__.py`). {QT_REPAIR}")
+
+
+def check_tray_bundle(folder: Path) -> None:
+    """Refuse a tray without its Qt files, or with Qt WebEngine (Chromium), which the licence notice excludes.
+
+    WebEngine gets in when the environment still has the full `PySide6` package from before T-121.
 
     Owner: SV-Client · Task: T-122
     """
-    if any("webengine" in path.name.casefold() for path in folder.rglob("*")):
-        raise BuildError(
-            "The frozen tray contains Qt WebEngine. Run `uv sync --locked --all-packages --extra build --extra tray`, "
-            "then build again."
-        )
+    names = {path.name.casefold() for path in folder.rglob("*")}
+    if missing := [name for name in TRAY_FILES if name.casefold() not in names]:
+        raise BuildError(f"The frozen tray cannot start, files are missing: {', '.join(missing)}. {QT_REPAIR}")
+    if any("webengine" in name for name in names):
+        raise BuildError(f"The frozen tray contains Qt WebEngine. {QT_REPAIR}")
 
 
 def build_tray(repo: Path) -> None:
     """Freeze the tray from a clean folder; a failure stops the build and leaves no half-built tray."""
     folder = repo / "dist" / TRAY_NAME
     shutil.rmtree(folder, ignore_errors=True)
+    # PyInstaller's saved analysis of the tray might not notice that Qt was repaired in between.
+    shutil.rmtree(repo / "build" / "pyinstaller" / TRAY_NAME, ignore_errors=True)
     try:
         _run(_pyinstaller(TRAY_NAME, tray_pyinstaller_args(repo), repo), cwd=repo, what="freeze the tray")
         check_tray_bundle(folder)
@@ -259,6 +294,8 @@ def build_installer(repo: Path, iscc_flag: str | None, *, skip_tray: bool = Fals
     for old in (setup, setup.with_name(f"{setup.name}.sha256")):
         old.unlink(missing_ok=True)  # a failed build must not leave an older installer that looks new
     check_licenses(repo)
+    if not skip_tray:
+        check_qt_package()
     iscc = find_iscc(iscc_flag, os.environ, lambda path: Path(path).is_file())  # fail early, before the long freeze
     _run(_pyinstaller(SERVICE_NAME, service_pyinstaller_args(repo), repo), cwd=repo, what="freeze the service")
     stage_privacy(repo)
