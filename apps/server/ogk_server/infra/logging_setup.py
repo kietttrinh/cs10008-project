@@ -84,6 +84,7 @@ ALLOWED_KEYS: frozenset[str] = frozenset(
         "sessions",
         "refresh_tokens",
         "enroll_codes",
+        "erase_accounts",
         "accounts",
         "audit",
     }

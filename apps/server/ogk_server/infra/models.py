@@ -178,8 +178,9 @@ class Parent(Base):
     failed_logins: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
     locked_until: Mapped[datetime | None] = mapped_column(UTCDateTime())
     role: Mapped[str] = mapped_column(String(10), nullable=False, default="parent", server_default="parent")
-    # Phase 1 of account deletion (T-046, T-085 §3.10 item 2): set by ``ogk_admin delete-account --yes``.
-    # A marked account cannot log in; the retention job deletes the row once every device is revoked.
+    # Phase 1 of account deletion (T-046, T-085 §3.10 item 2): set when the parent or the
+    # operator deletes the account. It cannot log in; its data is erased at once (T-125: ``pw_hash`` = "erased"),
+    # and the retention job deletes the row once every device is revoked.
     deletion_requested_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
 
     __table_args__ = (

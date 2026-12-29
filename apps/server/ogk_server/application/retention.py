@@ -8,7 +8,7 @@ worker run the next round at once. ``now`` is the server's wall clock, read once
 client's time). The order matters: the audit step runs last, so rows written by the round itself are
 never candidates. A round that deleted something logs one line of counts; a quiet round logs nothing.
 
-Owner: SV-Server · Task: T-046
+Owner: SV-Server · Task: T-046, T-125
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ from datetime import datetime, timedelta
 import structlog
 from ogk_core.domain.clock import Clock
 
+from ogk_server.application.account_erasure import erase_step
 from ogk_server.application.ports import RETENTION_PRUNED, RETENTION_TARGET, Actor, UnitOfWork
 
 log = structlog.get_logger(__name__)
@@ -83,8 +84,21 @@ async def _enroll_codes(u: UnitOfWork, now: datetime, n: int) -> int:
     return await u.retention.delete_expired_codes(now - CODE_GRACE, n, _system())
 
 
+async def _erase_accounts(u: UnitOfWork, now: datetime, n: int) -> int:
+    """Finish the erasure of a closed account whose request or CLI run stopped midway (T-125).
+
+    Returns 1 per transaction used, 0 when no account is left to erase; each deletes at most
+    ``RETENTION_BATCH`` events.
+    """
+    parent_id = await u.parents.next_to_erase(_system())
+    if parent_id is None:
+        return 0
+    await erase_step(u, parent_id, now, RETENTION_BATCH)
+    return 1
+
+
 async def _accounts(u: UnitOfWork, now: datetime, n: int) -> int:
-    """Phase 2 of account deletion (T-085 §3.10): marked accounts whose PCs are all revoked.
+    """Phase 2 of account deletion (T-085 §3.10): erased accounts whose PCs are all revoked.
 
     ``delete_marked`` checks the mark and the devices again in its own statement. One ``account.deleted``
     row per account, target ``parent:<id>``, no email and no name; audit rows about the family stay.
@@ -107,7 +121,7 @@ async def _audit(u: UnitOfWork, now: datetime, n: int) -> int:
 
 
 # A smaller batch for a step whose one row cascades through many (MAX_BATCHES still bounds a round).
-STEP_BATCH: Mapping[str, int] = {"accounts": ACCOUNT_BATCH}
+STEP_BATCH: Mapping[str, int] = {"erase_accounts": ACCOUNT_BATCH, "accounts": ACCOUNT_BATCH}
 
 STEPS: tuple[tuple[str, Step], ...] = (
     ("history", _history),  # first: an interrupted clear blocks that child's uploads until it is done
@@ -120,6 +134,7 @@ STEPS: tuple[tuple[str, Step], ...] = (
     ("sessions", _sessions),
     ("refresh_tokens", _refresh_tokens),
     ("enroll_codes", _enroll_codes),
+    ("erase_accounts", _erase_accounts),  # before "accounts": only an erased account is deleted
     ("accounts", _accounts),
     ("audit", _audit),  # last: never prunes what this round wrote
 )
@@ -187,6 +202,7 @@ def _log(counts: Mapping[str, int]) -> None:
         sessions=counts.get("sessions", 0),
         refresh_tokens=counts.get("refresh_tokens", 0),
         enroll_codes=counts.get("enroll_codes", 0),
+        erase_accounts=counts.get("erase_accounts", 0),
         accounts=counts.get("accounts", 0),
         audit=counts.get("audit", 0),
     )

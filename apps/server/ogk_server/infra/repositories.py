@@ -151,6 +151,21 @@ class SqlChildRepo:
             raise NotFound  # the operator deletes whole accounts, never one child
         return await _deleted(self._s, delete(Child).where(Child.id == child_id, Child.parent_id == actor.id)) == 1
 
+    async def first_of_marked(self, parent_id: uuid.UUID, actor: Actor) -> uuid.UUID | None:
+        _system_only(actor)
+        stmt = select(Child.id).where(Child.parent_id == parent_id, Child.parent_id.in_(_marked_accounts()))
+        return await self._s.scalar(stmt.order_by(Child.id).limit(1))
+
+    async def delete_of_marked(self, child_id: uuid.UUID, actor: Actor) -> bool:
+        _system_only(actor)
+        stmt = delete(Child).where(Child.id == child_id, Child.parent_id.in_(_marked_accounts()))
+        return await _deleted(self._s, stmt) == 1
+
+
+def _marked_accounts() -> Select[tuple[uuid.UUID]]:
+    """Accounts whose deletion was requested (T-125): the only ones ``system`` may delete children of."""
+    return select(Parent.id).where(Parent.deletion_requested_at.is_not(None))
+
 
 class SqlDeviceRepo:
     def __init__(self, session: AsyncSession) -> None:

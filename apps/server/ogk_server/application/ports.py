@@ -423,6 +423,14 @@ class ChildRepo(Protocol):
         """
         ...
 
+    async def first_of_marked(self, parent_id: uuid.UUID, actor: Actor) -> uuid.UUID | None:
+        """A child of an account marked for deletion, None when none is left (``system`` only, T-125)."""
+        ...
+
+    async def delete_of_marked(self, child_id: uuid.UUID, actor: Actor) -> bool:
+        """``delete`` for ``system``: only a child whose account is marked for deletion (T-125)."""
+        ...
+
 
 class ParentRepo(Protocol):
     """Accounts. Login runs before there is an actor, so the login methods take the id it found."""
@@ -469,11 +477,27 @@ class ParentRepo(Protocol):
         ...
 
     async def marked_without_active_device(self, limit: int, actor: Actor) -> list[uuid.UUID]:
-        """Phase 2 candidates (``system`` only): accounts marked for deletion with no active device, oldest first."""
+        """Phase 2 candidates (``system`` only): marked and erased accounts with no active device, oldest first."""
+        ...
+
+    async def get_email_hash(self, parent_id: uuid.UUID, actor: Actor) -> str | None:
+        """The lookup key of the account's email, to end its live signup link (``system`` only, T-125)."""
+        ...
+
+    async def next_to_erase(self, actor: Actor) -> uuid.UUID | None:
+        """The oldest account marked for deletion that still holds personal data (``system`` only, T-125)."""
+        ...
+
+    async def erase_marked(self, parent_id: uuid.UUID, email_hash: str, actor: Actor) -> bool:
+        """Empty every personal column of a marked account without children, and its PCs' host names (T-125).
+
+        ``email_hash`` is a random value: the column is unique and the old email becomes free. False if the
+        account is not marked, still has a child or is already erased. ``system`` only.
+        """
         ...
 
     async def delete_marked(self, parent_id: uuid.UUID, actor: Actor) -> bool:
-        """Phase 2 (``system`` only): delete the account if it is still marked and has no active device.
+        """Phase 2 (``system`` only): delete the account if it is marked, erased and has no active device.
 
         The re-check is in the statement itself; ``ON DELETE CASCADE`` takes every row of the family.
         """
@@ -566,6 +590,10 @@ class PasswordResetRepo(Protocol):
 
     async def delete_live_for_parent(self, parent_id: uuid.UUID, now: datetime) -> int:
         """The live link of one account (phase 1 of account deletion, T-046 D8); spent rows stay."""
+        ...
+
+    async def delete_all_for_parent(self, parent_id: uuid.UUID) -> int:
+        """Every link of one account (its erasure, T-125)."""
         ...
 
     async def delete_created_before(self, cutoff: datetime) -> int: ...
@@ -673,7 +701,7 @@ class PasswordHasher(Protocol):
     async def hash(self, password: str) -> str: ...
 
 
-MailPurpose = Literal["signup", "reset", "password_changed", "totp_disabled"]
+MailPurpose = Literal["signup", "reset", "password_changed", "totp_disabled", "account_deleted"]
 
 
 @dataclass(frozen=True)
@@ -1055,6 +1083,10 @@ class HistoryRepo(Protocol):
     async def delete_cleared_events(self, limit: int, actor: Actor, child_id: uuid.UUID | None = None) -> int:
         """``system`` only: delete up to ``limit`` events of children marked "clearing" (only ``child_id``'s
         if given); a batch that finds fewer clears the mark, so the child's uploads are accepted again."""
+        ...
+
+    async def start_clear_of_marked(self, parent_id: uuid.UUID, now: datetime, actor: Actor) -> None:
+        """``start_clear`` for every child of an account marked for deletion (``system`` only, T-125)."""
         ...
 
     async def clearing_among(self, child_ids: set[uuid.UUID], actor: Actor) -> set[uuid.UUID]:
