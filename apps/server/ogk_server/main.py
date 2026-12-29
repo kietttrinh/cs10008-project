@@ -3,13 +3,13 @@
 Nothing is read at import time (``import ogk_server.main`` needs no environment): the lifespan
 loads ``Settings`` and both keys, then puts the services on ``app.state`` for the dependencies
 (``get_uow``, ``current_device``, the routes). A missing or unsafe key file stops the startup.
-``/healthz`` = the process is alive; ``/readyz`` = keys loaded and the database answers at the
-schema revision this code expects (02 §9).
+``/healthz`` = the process is alive; ``/readyz`` = keys loaded, the database at the schema
+revision this code expects and writable, and every started worker alive (``infra/readiness.py``, 02 §9).
 
 Run: ``uv run uvicorn ogk_server.main:app --host 127.0.0.1 --port 8000`` with the ``OGK_*``
 variables set (see ``settings.py``) and the schema migrated by Alembic.
 
-Owner: SV-Server · Task: T-001, T-011, T-012, T-020, T-041, T-046, T-050, T-094, T-085, T-118
+Owner: SV-Server · Task: T-001, T-011, T-012, T-020, T-041, T-046, T-050, T-094, T-085, T-118, T-124
 """
 
 from __future__ import annotations
@@ -63,7 +63,7 @@ from ogk_server.infra.bindings import SqlProfileBindings
 from ogk_server.infra.body_limit import BodySizeLimit
 from ogk_server.infra.catalog_loader import load_catalog, load_nt6
 from ogk_server.infra.clock import SystemClock
-from ogk_server.infra.db import SCHEMA_REVISION, Database
+from ogk_server.infra.db import Database
 from ogk_server.infra.event_quota import DailyEventQuota
 from ogk_server.infra.field_cipher import AesGcmFieldCipher
 from ogk_server.infra.logging_setup import configure_logging
@@ -71,6 +71,7 @@ from ogk_server.infra.mail import is_gmail, smtp_sender
 from ogk_server.infra.nudger import HubPolicyNudger
 from ogk_server.infra.policy_signer import Ed25519PolicySigner
 from ogk_server.infra.rate_limit import TokenBucketLimiter
+from ogk_server.infra.readiness import ReadinessProbe
 from ogk_server.infra.uow import SqlUnitOfWork
 from ogk_server.infra.ws_hub import CLOSE_GOING_AWAY, InMemoryCommandHub
 from ogk_server.settings import DEFAULT_MAX_BODY_BYTES, Settings, load_server_keys
@@ -180,25 +181,27 @@ def _lifespan(settings: Settings | None, clock: Clock | None) -> Lifespan:
         current = settings if settings is not None else Settings()
         previous = structlog.get_config()
         configure_logging(current.log_level)  # JSON, allowlisted keys, INFO by default
-        workers: list[asyncio.Task[None]] = []
+        workers: dict[str, asyncio.Task[None]] = {}
         try:
             _wire(app, current, clock if clock is not None else SystemClock())
-            started = (
-                _start_renewal(app, current),
-                _start_rollup(app, current),
-                _start_request_expiry(app, current),
-                _start_idle_sweep(app, current),
-                _start_retention(app, current),
-                _start_sweeper(app),
-                asyncio.create_task(app.state.mail_jobs.run()),  # one worker: mail jobs run one at a time
-                _start_mail_row_sweep(app),
-            )
-            workers = [t for t in started if t is not None]
+            started = {
+                "policy_renewal": _start_renewal(app, current),
+                "rollup": _start_rollup(app, current),
+                "request_expiry": _start_request_expiry(app, current),
+                "idle_devices": _start_idle_sweep(app, current),
+                "retention": _start_retention(app, current),
+                "socket_sweeper": _start_sweeper(app),
+                "mail_jobs": asyncio.create_task(app.state.mail_jobs.run()),  # one worker: jobs run one at a time
+                "mail_rows": _start_mail_row_sweep(app),
+            }
+            workers = {name: task for name, task in started.items() if task is not None}  # None: switched off
+            app.state.workers = workers
+            app.state.readiness = ReadinessProbe(app.state.db, app.state.clock, workers)
             yield
         finally:
-            for worker in workers:
+            for worker in workers.values():
                 worker.cancel()
-            await asyncio.gather(*workers, return_exceptions=True)
+            await asyncio.gather(*workers.values(), return_exceptions=True)
             if getattr(app.state, "mail_outbox", None) is not None:
                 await app.state.mail_outbox.close()
             await _stop_sockets(app)
@@ -386,14 +389,8 @@ def _start_sweeper(app: FastAPI) -> asyncio.Task[None]:
 
 
 async def _readiness(request: Request) -> dict[str, str] | JSONResponse:
-    database: Database | None = getattr(request.app.state, "db", None)
-    if database is None or getattr(request.app.state, "tokens", None) is None:
-        return problem(503, "not_ready")
-    try:
-        revision = await database.schema_revision()
-    except Exception:  # any database failure (no alembic_version table included) means "not ready"
-        return problem(503, "not_ready")
-    if revision != SCHEMA_REVISION:  # `alembic upgrade head` not run (or the code is older than the DB)
+    probe: ReadinessProbe | None = getattr(request.app.state, "readiness", None)  # None before the startup
+    if probe is None or not await probe.ready():
         return problem(503, "not_ready")
     return {"status": "ready"}
 

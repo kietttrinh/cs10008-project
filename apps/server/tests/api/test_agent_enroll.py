@@ -244,6 +244,23 @@ async def test_readyz_is_503_on_an_older_schema(app: FastAPI, db: Database) -> N
     _assert_problem(await _get(app, "/readyz"), 503, "not_ready")
 
 
+async def test_f6_readyz_body_is_fixed_when_a_worker_has_stopped(app: FastAPI) -> None:
+    """The answer is public: it never says which part failed (T-124)."""
+    app.state.workers["rollup"].cancel()
+    await asyncio.wait({app.state.workers["rollup"]})
+    response = await _get(app, "/readyz")
+    _assert_problem(response, 503, "not_ready")
+    assert "rollup" not in response.text
+
+
+async def test_f6_readyz_when_optional_workers_are_off(settings: Settings, clock: FixedClock) -> None:
+    names = ("policy_renewal_sec", "rollup_sec", "request_sweep_sec", "idle_sweep_sec", "retention_sec")
+    app = create_app(settings.model_copy(update=dict.fromkeys(names, 0)), clock=clock)
+    async with app.router.lifespan_context(app):
+        assert set(app.state.workers) == {"socket_sweeper", "mail_jobs", "mail_rows"}
+        assert (await _get(app, "/readyz")).status_code == 200
+
+
 async def test_readyz_is_503_before_startup(settings: Settings) -> None:
     """02 §9: not ready until the keys are loaded and the database answers."""
     _assert_problem(await _get(create_app(settings), "/readyz"), 503, "not_ready")
