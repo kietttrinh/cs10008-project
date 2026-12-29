@@ -525,6 +525,40 @@ input::placeholder {
   outline-offset: 1px;
 }
 
+/* T-127: a phone shows one day at a time, 12 rows of 4 half-hour cells. PHONE in schedule_grid.js is this width. */
+.day-picks { display: none; }
+@media (max-width: 760px) {
+  .day-picks {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(44px, 1fr));
+    gap: 6px;
+    margin-bottom: 10px;
+  }
+  .day-picks .btn { padding: 9px 4px; }
+  .day-picks .btn[aria-pressed="true"] { background: var(--primary); color: #ffffff; }
+  .preset-bar .btn { min-height: 44px; }
+  .grid-scroll { overflow-x: visible; }
+  .sched-table, .sched-table tbody { display: block; width: 100%; }
+  .sched-table thead, .sched-table tbody tr { display: none; }
+  .sched-table tbody tr.is-shown {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 6px;
+  }
+  .sched-table tbody th.day-col { position: static; grid-column: 1 / -1; padding: 2px; }
+  .sched-table td { display: block; padding: 0; }
+  .sched-cell {
+    width: 100%;
+    min-width: 44px;
+    height: 44px;
+    color: var(--text);
+    font-family: var(--font-mono);
+    font-size: 0.82rem;
+    touch-action: manipulation;
+  }
+  .sched-cell::before { content: attr(data-time); }
+}
+
 .transparency-note {
   background: var(--info-bg);
   color: var(--info-text);
@@ -987,16 +1021,45 @@ input::placeholder {
   gap: 2px;
 }
 .child-picker-item {
-  display: block;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 44px;
   padding: 7px 10px;
   border-radius: var(--radius-sm);
   text-decoration: none;
   color: var(--text);
   font-size: 0.9rem;
   font-weight: 600;
+}
+.child-picker-name {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+/* Read by a screen reader only. */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+/* T-127: how many requests wait for the parent's answer. */
+.picker-badge {
+  flex: none;
+  min-width: 20px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  font-size: 0.75rem;
+  font-weight: 700;
+  line-height: 1.4;
+  text-align: center;
 }
 .child-picker-item:hover { background: var(--surface-muted); }
 .child-picker-item[aria-current="true"] {
@@ -1256,8 +1319,8 @@ input::placeholder {
 .legal-dialog::backdrop { background: rgba(7, 14, 20, 0.65); }
 .legal-dialog h2 { margin: 0; }
 
-/* T-126: "Delete account" dialog on /security. */
-.delete-dialog {
+/* T-126: "Delete account" dialog on /security. T-127: the confirm dialog of every page. */
+.delete-dialog, .confirm-dialog {
   width: min(92vw, 480px);
   max-height: 90vh;
   margin: auto;
@@ -1265,8 +1328,9 @@ input::placeholder {
   border: 1px solid var(--border-soft);
   color: var(--text);
 }
-.delete-dialog::backdrop { background: rgba(7, 14, 20, 0.65); }
-.delete-dialog h2 { margin-top: 0; }
+.delete-dialog::backdrop, .confirm-dialog::backdrop { background: rgba(7, 14, 20, 0.65); }
+.delete-dialog h2, .confirm-dialog h2 { margin-top: 0; }
+.confirm-dialog p { margin: 0 0 16px; line-height: 1.5; overflow-wrap: anywhere; }
 .delete-dialog p { margin: 0 0 10px; line-height: 1.5; }
 .legal-body { overflow-y: auto; min-height: 0; padding-right: 12px; line-height: 1.55; }
 .legal-body h3 { margin: 14px 0 4px; font-size: 1rem; }

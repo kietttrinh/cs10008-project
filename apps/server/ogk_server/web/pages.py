@@ -6,7 +6,7 @@ page language and the CSRF token of ``<meta name="csrf-token">``. A child that i
 is the same 404 page as an unknown or malformed id (04 §5.5). Nothing is cacheable: a page holds a
 child's activity and the session's CSRF token.
 
-Owner: SV-Server · Task: T-095, T-104, T-118, T-123 · Templates: SV-UI
+Owner: SV-Server · Task: T-095, T-104, T-118, T-123, T-127 · Templates: SV-UI
 """
 
 from __future__ import annotations
@@ -345,3 +345,16 @@ async def requests_panel(
     """The rendered list of pending requests alone; the script fetches it when its poll sees a change (NT3)."""
     rows = request_rows(await ListPendingRequests(uow)(actor, child_id), page.tr, zone)
     return page.render("_requests.html", child_id=str(child_id), display={"requests": rows})
+
+
+@router.get("/children/{child_id}/picker", response_class=HTMLResponse)
+async def child_picker(
+    child_id: uuid.UUID,
+    section: Section,
+    page: Page = Depends(dashboard_page),  # noqa: B008
+) -> HTMLResponse:
+    """The child picker alone, with who is waiting for an answer; its script asks again now and then (T-127)."""
+    current = str(child_id)
+    if all(child.id != current for child in page.children):
+        raise NotFound
+    return page.for_child("_child_picker.html", current, section)

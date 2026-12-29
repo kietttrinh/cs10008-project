@@ -57,7 +57,7 @@ async def test_nt3_list_children_counts_only_pending_requests_of_each_own_child(
     rows = [
         (mine, sibling, "more_time", "pending"),
         (mine, sibling, "wrong_block", "pending"),
-        (mine, mine.child_id, "wrong_block", "rejected"),
+        (mine, mine.child_id, "more_time", "rejected"),
         (other, other.child_id, "more_time", "pending"),
     ]
     async with db.sessions() as session, session.begin():
@@ -65,8 +65,10 @@ async def test_nt3_list_children_counts_only_pending_requests_of_each_own_child(
             session.add(
                 ChildRequest(
                     eid=uuid.uuid4(), child_id=child_id, device_id=family.device_id, kind=kind, status=status,
-                    subject="game.example" if kind == "wrong_block" else "",
-                    minutes=15 if kind == "more_time" else 0,
+                    subject="game.example" if kind == "wrong_block" else None,
+                    minutes=15 if kind == "more_time" else None,
+                    decided_at=None if status == "pending" else datetime(2026, 11, 29, 9, 1, tzinfo=UTC),
+                    decision_code=None if status == "pending" else "by_parent",
                     created_at=datetime(2026, 11, 29, 9, 0, tzinfo=UTC),
                 )
             )  # fmt: skip

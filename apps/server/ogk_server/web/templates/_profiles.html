@@ -1,4 +1,4 @@
-{# _profiles.html — Owner: SV-UI · Task: T-095, T-126. Partial panel refreshed by GET /children/list-panel. #}
+{# _profiles.html — Owner: SV-UI · Task: T-095, T-126, T-127. Partial panel refreshed by GET /children/list-panel. #}
 {% if not display.children %}
 <section class="card">
   <p class="muted">{{ t('dash.home.no_children') }}</p>
@@ -75,6 +75,7 @@
   <div class="consent-box pair-split" data-consent-box hidden>
     <div class="pair-left">
       <p>{{ t('dash.profiles.consent_short', name=child.name) }}</p>
+      <p>{{ t('dash.profiles.sensitive_note') }}</p>
       <label class="checkbox-label consent-check-field">
         <input type="checkbox" data-pair-child-consent>
         <span>{{ t('dash.profiles.child_consent_7plus') }}</span>

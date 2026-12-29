@@ -77,7 +77,11 @@
     "other": "{count} yêu cầu đang chờ"
   },
   "dash.confirm.visible_to_child": "Con sẽ thấy thay đổi này trong nhật ký.",
+  "dash.confirm.title": "Xác nhận",
   "dash.confirm.lock": "Khóa máy {pc} của {name} ngay?",
+  "dash.nav.pending_requests": {
+    "other": "{count} yêu cầu đang chờ"
+  },
   "dash.nav.children": "Danh sách con",
   "dash.nav.label": "Điều hướng bảng điều khiển",
   "dash.nav.today": "Hôm nay",
@@ -217,7 +221,8 @@
   "dash.schedule.budgets_section": "Giới hạn theo nhóm (tùy chọn)",
   "dash.schedule.budget_unlimited": "Không giới hạn",
   "dash.schedule.grid_section": "Lịch khung giờ dùng máy (7×48)",
-  "dash.schedule.grid_hint": "Kéo chuột hoặc chạm để mở/khóa từng khung 30 phút.",
+  "dash.schedule.grid_hint": "Kéo chuột hoặc chạm để mở/khóa từng khung 30 phút. Trên điện thoại, chọn ngày trước.",
+  "dash.schedule.pick_day": "Chọn ngày",
   "dash.schedule.legend_open": "Được dùng",
   "dash.schedule.legend_closed": "Giờ nghỉ",
   "dash.schedule.preset_night": "Khóa đêm 22:00–06:00",
@@ -642,11 +647,12 @@
   "dash.docs.back_home": "Về bảng điều khiển",
   "dash.docs.toc_privacy": "4. Quyền riêng tư & Giấy phép",
   "dash.docs.privacy_heading": "4. Chính sách quyền riêng tư & Giấy phép",
-  "dash.docs.privacy_body": "OGK tuân thủ Nghị định 13/2023/NĐ-CP về bảo vệ dữ liệu cá nhân: chỉ thu thập các trường tối thiểu được công khai trong PRIVACY.md (không lưu URL đầy đủ, tiêu đề cửa sổ, phím gõ, ảnh chụp màn hình hay nội dung tin nhắn). Việc xử lý dữ liệu của trẻ cần sự đồng ý của cha mẹ/người giám hộ và sự đồng ý của trẻ từ đủ 7 tuổi (Điều 20(2) NĐ 13/2023). Dữ liệu được lưu trên máy chủ của gia đình/tổ chức vận hành và không gửi cho bên thứ ba (ngoại trừ thư xác minh qua Gmail trong bản demo học phần).",
+  "dash.docs.privacy_body": "OGK được thiết kế theo Luật Bảo vệ dữ liệu cá nhân 91/2025/QH15 và Nghị định 356/2025/NĐ-CP: chỉ thu thập các trường tối thiểu được công khai trong PRIVACY.md (không lưu URL đầy đủ, tiêu đề cửa sổ, phím gõ, ảnh chụp màn hình hay nội dung tin nhắn). Dữ liệu dùng máy của trẻ là dữ liệu cá nhân nhạy cảm. Việc xử lý cần sự đồng ý của cha mẹ/người giám hộ; OGK còn yêu cầu sự đồng ý của trẻ từ đủ 7 tuổi, đây là quy tắc riêng của OGK. Dữ liệu được lưu trên máy chủ của gia đình/tổ chức vận hành và không gửi cho bên thứ ba (ngoại trừ thư xác minh qua Gmail trong bản demo học phần).",
   "dash.docs.license_body": "OGK được phát hành theo giấy phép MIT (xem tệp LICENSE). Các thành phần mã nguồn mở bên thứ ba (Qt/PySide6 theo LGPLv3, Mozilla Public Suffix List theo MPL-2.0, cryptography/tzdata/structlog theo Apache-2.0, v.v.) và đường dẫn mã nguồn Qt/PySide6 được liệt kê đầy đủ trong thư mục licenses/ (THIRD_PARTY_LICENSES.txt). OGK không sử dụng hay phân phối PySide6_WebEngine / Chromium.",
   "auth.register.consent_label": "Tôi đã đọc và đồng ý với",
   "auth.register.error.consent_required": "Vui lòng đồng ý với Điều khoản sử dụng và Điều khoản riêng tư trước khi đăng ký.",
-  "dash.profiles.child_consent_7plus": "Nếu trẻ từ đủ 7 tuổi, tôi xác nhận con đã được giải thích về OGK và đồng ý (Điều 20(2) Nghị định 13/2023).",
+  "dash.profiles.child_consent_7plus": "Nếu trẻ từ đủ 7 tuổi, tôi xác nhận con đã được giải thích về OGK và đồng ý. Dữ liệu dùng máy của con là dữ liệu cá nhân nhạy cảm.",
+  "dash.profiles.sensitive_note": "Dữ liệu dùng máy của con là dữ liệu cá nhân nhạy cảm theo Nghị định 356/2025/NĐ-CP.",
   "dash.profiles.err_child_consent_7plus": "Vui lòng đánh dấu ô xác nhận về sự đồng ý của trẻ trước khi tiếp tục.",
   "dash.device.flag.clock_tamper": "Cảnh báo: đồng hồ máy bị chỉnh",
   "dash.device.flag.tray_unavailable": "Cảnh báo: khay hệ thống đã đóng",
@@ -762,5 +768,5 @@
   "legal.privacy.s7_title": "Bên thứ ba",
   "legal.privacy.s7_body": "Dữ liệu của con không được gửi cho bên thứ ba. Ngoại lệ duy nhất: trong bản demo, thư đăng ký và đặt lại mật khẩu gửi tới email của bạn đi qua Gmail, và không chứa dữ liệu của con.",
   "legal.privacy.s8_title": "Quyền của bạn và của con",
-  "legal.privacy.s8_body": "Bạn có thể xem dữ liệu, xóa lịch sử, xóa hồ sơ của con hoặc gỡ máy trên bảng điều khiển. Dữ liệu của trẻ được xử lý khi có sự đồng ý của cha mẹ hoặc người giám hộ, và của chính trẻ nếu từ đủ 7 tuổi (Nghị định 13/2023/NĐ-CP)."
+  "legal.privacy.s8_body": "Bạn có thể xem dữ liệu, xóa lịch sử, xóa hồ sơ của con hoặc gỡ máy trên bảng điều khiển. Dữ liệu của trẻ được xử lý khi có sự đồng ý của cha mẹ hoặc người giám hộ, theo Luật Bảo vệ dữ liệu cá nhân 91/2025/QH15 và Nghị định 356/2025/NĐ-CP. OGK còn yêu cầu sự đồng ý của chính trẻ nếu từ đủ 7 tuổi (quy tắc riêng của OGK). Dữ liệu dùng máy của con là dữ liệu cá nhân nhạy cảm."
 }

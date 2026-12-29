@@ -1,0 +1,30 @@
+{# _child_picker.html — Owner: SV-UI · Task: T-127. Child picker with the number of requests waiting (NT3).
+   Also returned alone by GET /children/{id}/picker for child_picker.js. #}
+{% macro badge(count, name) %}
+{% if count %}
+<span class="picker-badge" data-pending="{{ name }}">
+  <span aria-hidden="true">{{ count }}</span>
+  <span class="visually-hidden">{{ t('dash.nav.pending_requests', count=count) }}</span>
+</span>
+{% endif %}
+{% endmacro %}
+{% set active_child = (layout.children | selectattr('id', 'equalto', layout.active_child_id) | list | first) %}
+<div class="child-picker-bar" data-child-picker{% if urls.picker %} data-picker-url="{{ urls.picker }}"{% endif %}>
+  <span class="muted child-picker-title">{{ t('dash.nav.children') }}:</span>
+  <details class="child-picker">
+    <summary class="lang-pill child-picker-btn">
+      <span class="visually-hidden">{{ t('dash.nav.children') }}:</span>
+      <span class="child-picker-label">{{ active_child.name if active_child else t('dash.nav.children') }}</span>
+      {{ badge(layout.children | sum(attribute='pending_request_count'), 'total') }}
+      <span class="child-picker-caret" aria-hidden="true">▾</span>
+    </summary>
+    <div class="child-picker-menu">
+      {% for child in layout.children %}
+      <a class="child-picker-item" href="{{ urls.children.get(child.id, urls.today) }}" {% if child.id == layout.active_child_id %}aria-current="true"{% endif %}>
+        <span class="child-picker-name">{{ child.name }}</span>
+        {{ badge(child.pending_request_count, child.id) }}
+      </a>
+      {% endfor %}
+    </div>
+  </details>
+</div>

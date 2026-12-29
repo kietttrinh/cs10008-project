@@ -1,6 +1,6 @@
 /* OGK Dashboard "Lock now" / "Unlock" / "+15 minutes" of one PC (F4.2, spec T-104 §3.9).
  * Says "received" only after the PC's signed-command acknowledgement, never on the 202 alone.
- * Owner: SV-UI · Task: T-104
+ * Owner: SV-UI · Task: T-104, T-127
  */
 (() => {
   const POLL_MS = 2000;
@@ -58,7 +58,7 @@
   document.addEventListener("click", async (ev) => {
     const button = ev.target instanceof Element ? ev.target.closest("[data-command]") : null;
     const row = button ? button.closest("[data-device-actions]") : null;
-    if (!row || !window.confirm(button.dataset.confirm || "")) return;
+    if (!row || !(await window.ogkConfirm(button.dataset.confirm || "", button.textContent.trim()))) return;
     const status = row.querySelector("[data-command-status]");
     const buttons = row.querySelectorAll("[data-command]");
     buttons.forEach((el) => { el.disabled = true; });

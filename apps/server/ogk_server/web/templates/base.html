@@ -1,4 +1,4 @@
-{# base.html — Owner: SV-UI · Task: T-025. All strings via t('key'); autoescaped; zero CDN. #}
+{# base.html — Owner: SV-UI · Task: T-025, T-127. All strings via t('key'); autoescaped; zero CDN. #}
 <!DOCTYPE html>
 <html lang="{{ lang }}">
 <head>
@@ -95,27 +95,27 @@
   </header>
   <main class="container">
     {% if not hide_nav and layout and layout.children and layout.active_child_id %}
-    {% set active_child = (layout.children | selectattr('id', 'equalto', layout.active_child_id) | list | first) %}
-    <div class="child-picker-bar">
-      <span class="muted child-picker-title">{{ t('dash.nav.children') }}:</span>
-      <details class="child-picker">
-        <summary class="lang-pill child-picker-btn" aria-label="{{ t('dash.nav.children') }}">
-          <span class="child-picker-label">{{ active_child.name if active_child else t('dash.nav.children') }}</span>
-          <span class="child-picker-caret" aria-hidden="true">▾</span>
-        </summary>
-        <div class="child-picker-menu" role="list" aria-label="{{ t('dash.nav.children') }}">
-          {% for child in layout.children %}
-          <a class="child-picker-item" href="{{ urls.children.get(child.id, urls.today) }}" {% if child.id == layout.active_child_id %}aria-current="true"{% endif %}>{{ child.name }}</a>
-          {% endfor %}
-        </div>
-      </details>
-    </div>
+    {% include '_child_picker.html' %}
     {% endif %}
     <div id="toast-region">{% if toast %}{% include '_toast.html' %}{% endif %}</div>
     {% block content %}{% endblock %}
   </main>
+  {% if signed_in %}
+  <dialog class="card confirm-dialog" data-confirm-dialog aria-labelledby="confirm-dialog-title" aria-describedby="confirm-dialog-text">
+    <h2 id="confirm-dialog-title">{{ t('dash.confirm.title') }}</h2>
+    <p id="confirm-dialog-text" data-confirm-text></p>
+    <form class="actions-row" method="dialog">
+      <button class="btn btn-secondary" type="submit" value="">{{ t('common.cancel') }}</button>
+      <button class="btn btn-primary" type="submit" value="ok" data-confirm-ok></button>
+    </form>
+  </dialog>
+  {% endif %}
   <script src="/web/static/lang_switch.js" defer></script>
-  {% if signed_in %}<script src="/web/static/logout.js" defer></script>{% endif %}
+  {% if signed_in %}
+  <script src="/web/static/confirm_dialog.js" defer></script>
+  <script src="/web/static/logout.js" defer></script>
+  {% endif %}
+  {% if urls and urls.picker %}<script src="/web/static/child_picker.js" defer></script>{% endif %}
   {% block scripts %}{% endblock %}
 </body>
 </html>

@@ -143,8 +143,15 @@ class SqlChildRepo:
     async def list_of(self, actor: Actor) -> list[ChildListRow]:
         if actor.role != "parent":
             raise NotFound
-        stmt = select(Child.id, Child.display_name_enc, Child.age_preset).where(Child.parent_id == actor.id)
-        return [ChildListRow(r.id, r.display_name_enc, r.age_preset) for r in await self._s.execute(stmt)]
+        waiting = (  # one index lookup per child of the parent (ix_child_request_child_id_status)
+            select(func.count())
+            .where(ChildRequest.child_id == Child.id, ChildRequest.status == "pending")
+            .correlate(Child)
+            .scalar_subquery()
+            .label("waiting")
+        )
+        stmt = select(Child.id, Child.display_name_enc, Child.age_preset, waiting).where(Child.parent_id == actor.id)
+        return [ChildListRow(r.id, r.display_name_enc, r.age_preset, r.waiting) for r in await self._s.execute(stmt)]
 
     async def delete(self, child_id: uuid.UUID, actor: Actor) -> bool:
         if actor.role != "parent":

@@ -6,9 +6,10 @@ birth year encrypted through ``FieldCipher`` for the id chosen here, spec T-051 
 built by ``PolicyBuilder.first`` → audit ``child.created``. The age preset is derived from the
 birth year and the **server's** year, never sent by the client. The audit row holds no name and
 no year (NT2): ``{age_preset, policy_version}`` only, plus ``child_consent_confirmed`` for a child
-aged 7 or older, whose own consent the parent must confirm (Decree 13/2023 Art. 20(2), T-123).
+aged 7 or older, whose own consent the parent must confirm (T-123; OGK's own rule,
+stricter than Law 91/2025/QH15 Art. 24(2)).
 
-Owner: SV-Server · Task: T-050, T-032, T-051, T-095, T-123
+Owner: SV-Server · Task: T-050, T-032, T-051, T-095, T-123, T-127
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ from ogk_server.application.rule_changes import ApplyPreset, Chain
 
 MAX_CHILDREN = 10  # per parent account (spec T-050 Q6)
 MIN_AGE, MAX_AGE = 3, 17  # accepted ages, from the birth year and the server's year
-CHILD_CONSENT_AGE = 7  # from this age the child must agree too (Decree 13/2023 Art. 20(2))
+CHILD_CONSENT_AGE = 7  # from this age the child must agree too (OGK's own rule, T-127)
 CHILD_CREATED = "child.created"
 
 
