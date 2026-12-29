@@ -12,7 +12,6 @@ Owner: SV-Server · Task: T-050
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
 
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
@@ -71,7 +70,7 @@ async def _read_up_to(receive: Receive, limit: int) -> list[Message] | None:
 def _replay(messages: list[Message], receive: Receive) -> Receive:
     pending = list(messages)
 
-    async def replayed() -> dict[str, Any]:
+    async def replayed() -> Message:
         return pending.pop(0) if pending else await receive()
 
     return replayed

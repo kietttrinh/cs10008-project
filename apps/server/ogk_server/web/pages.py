@@ -62,7 +62,7 @@ class DashboardPageRoute(limited_before_the_body(parent_ip_rate_limit)):  # type
     """Turns the known failures into pages; ``/api/v1`` keeps ``problem+json`` (spec T-104 §3.2)."""
 
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
-        handler = super().get_route_handler()
+        handler: Callable[[Request], Coroutine[Any, Any, Response]] = super().get_route_handler()
 
         async def page_handler(request: Request) -> Response:
             try:

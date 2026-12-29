@@ -105,7 +105,7 @@ class SqlExportRepo:
             last = tuple_(literal(after.day, Date()), literal(after.type), literal(after.subject))
             stmt = stmt.where(tuple_(t.day, t.type, t.subject) > last)
         rows = await self._s.execute(stmt.order_by(t.day, t.type, t.subject).limit(limit))
-        return [UsageTotal(r.day, r.type, r.subject, r.total_sec, r.count) for r in rows]
+        return [UsageTotal(*row) for row in rows]
 
     async def events_page(
         self, child_id: uuid.UUID, after: ExportEvent | None, limit: int, actor: Actor

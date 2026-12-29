@@ -449,8 +449,18 @@ curl -s http://127.0.0.1:8000/healthz; echo      # {"status":"ok"}
 curl -s http://127.0.0.1:8000/readyz; echo       # {"status":"ready"}
 ```
 
-`healthz` means the process is alive. `readyz` also checks the database and its schema version. `not_ready` usually means
-step 5.5 was skipped. For any other failure: `sudo journalctl -u ogk -n 50 --no-pager`.
+`healthz` means the process is alive. `readyz` also checks the schema version, that the database can be written,
+and that no background worker has stopped. The answer never says which one failed; the log does:
+`sudo journalctl -u ogk -n 50 --no-pager`.
+
+| Log line | Meaning |
+|---|---|
+| `schema_mismatch`, `database_not_readable` | Step 5.5 was skipped, or the database file is missing or damaged |
+| `database_not_writable` | Wrong owner or mode of `/var/lib/ogk`, or a read-only disk |
+| `worker_stopped` | The worker named in `code` died: restart the server and keep the log |
+
+The database check is repeated every 10 seconds at most, so wait that long after a repair. A **full disk** does not show here:
+look for `error_class` in the log lines of the background jobs.
 
 | Option | Reason |
 |---|---|
@@ -516,7 +526,7 @@ sudo systemctl reload caddy
 | `issuer acme` with one `dir` | Only Let's Encrypt. Another authority would not be in the agent's `ca.pem` |
 | `reuse_private_keys` | The certificate changes at renewal, the key and so the pin do not |
 | `max_size 256KiB` | The same limit as the server (262,144 bytes) |
-| `header` | Blocks foreign scripts, framing and MIME guessing. All pages load only local files |
+| `header` | Blocks foreign scripts, framing and MIME guessing. All pages load only local files. The app sends the same values; this block replaces them, so each header arrives once, and also covers the error page while the app is down |
 | `127.0.0.1`, not `localhost` | `localhost` may become `::1`, which is not a trusted proxy; all users would then share one rate limit |
 | `stream_close_delay` | Reloading Caddy does not cut every PC's WebSocket at once |
 
@@ -679,6 +689,9 @@ curl -s http://127.0.0.1:8000/readyz; echo
 - Stop first: a migration needs the write lock. PCs keep applying their last signed rules and send their events later.
 - To go back: stop, `sudo git checkout <old commit>`, the same `sudo uv sync` line
   again, then restore `before-update.db` as in 10.3 **without** its `alembic` line.
+- **Once, when updating to the version with T-124** (the session cookie gets a new name): every parent must sign in again. Before
+  `sudo systemctl start ogk`, also delete the old sessions, because a parent can no longer log them out:
+  `sudo -u ogk sqlite3 /var/lib/ogk/ogk.db "DELETE FROM session"`
 - Do not update just before the demo.
 - If the update also changes the agent, build and publish the installer again.
 
@@ -751,7 +764,7 @@ encrypted, which is the point to show.
 | `key file must be readable by its owner only` | Mode too open | `sudo sh -c 'chmod 600 /etc/ogk/keys/*'` |
 | `key file cannot be read by the server user` | Wrong owner | `sudo chown -R ogk:ogk /etc/ogk/keys` |
 | `OGK_PUBLIC_ORIGIN must be a canonical origin` | `/` at the end or capitals | Fix `/etc/ogk/env`, restart |
-| `readyz` says `not_ready` | No migration | Step 5.5, restart |
+| `readyz` says `not_ready` | Usually no migration; the log names the reason | Table in section 6; step 5.5, restart |
 | 502 in the browser | Server is down | `sudo journalctl -u ogk -n 50` |
 | 403 `csrf_failed` | Browser address differs from `OGK_PUBLIC_ORIGIN`, or an old page | Correct address, reload |
 | `/register` gives 404 | No SMTP settings, or registration closed | Step 5.3 |

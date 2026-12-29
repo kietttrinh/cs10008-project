@@ -13,6 +13,7 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Any
 
 import structlog
 from ogk_core.domain.clock import Clock
@@ -43,7 +44,7 @@ class RequestRefused(Exception):
         super().__init__(code)
         self.status = http_status
         self.code = code
-        self.extra = extra
+        self.extra: dict[str, Any] = extra
 
 
 @dataclass(frozen=True)

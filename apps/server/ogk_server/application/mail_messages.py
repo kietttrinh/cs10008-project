@@ -11,6 +11,7 @@ Owner: SV-Server · Task: T-085, T-099, T-125
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Any
 from zoneinfo import ZoneInfo
 
 from ogk_core.i18n.translator import Translator
@@ -45,7 +46,7 @@ class MailTexts:
         """The parent asked to delete the account (T-125); no link, like ``password_changed``."""
         return self._mail(to, locale, "account_deleted", time=self._time(when), contact=self._contact)
 
-    def _mail(self, to: str, locale: str, purpose: MailPurpose, **params: object) -> OutgoingMail:
+    def _mail(self, to: str, locale: str, purpose: MailPurpose, **params: Any) -> OutgoingMail:
         subject = self._tr.t(f"mail.{purpose}.subject", locale=locale)
         body = self._tr.t(f"mail.{purpose}.body", locale=locale, **params)
         return OutgoingMail(to=to, subject=subject, body=body, purpose=purpose)

@@ -6,7 +6,7 @@ down catches up) until one ends with no failure, then 8 dates about once an hour
 ``STARTUP_DELAY_SEC`` so it does not meet the agents that come back from backoff after a restart. The
 loop never dies of a failure; only cancellation (server shutdown) ends it.
 
-Owner: SV-Server · Task: T-041, T-112
+Owner: SV-Server · Task: T-041, T-112, T-124
 """
 
 from __future__ import annotations
@@ -66,7 +66,7 @@ class RollupWorker:
         """One round; True when every child was rolled up (children that failed were logged by id)."""
         try:
             report = await self._roll_up(days)
-        except Exception:  # not CancelledError: that is a BaseException and ends the loop
-            log.error("rollup_round_failed")
+        except Exception as exc:  # not CancelledError: that is a BaseException and ends the loop
+            log.error("rollup_round_failed", error_class=type(exc).__name__)
             return False
         return report.failed == 0

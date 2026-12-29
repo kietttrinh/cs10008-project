@@ -646,9 +646,9 @@ AUDIT_TRIGGER_NAMES = {
 }
 
 for _stmt in AUDIT_TRIGGERS_SQLITE:
-    event.listen(AuditLog.__table__, "after_create", DDL(_stmt).execute_if(dialect="sqlite"))
+    event.listen(AuditLog.__table__, "after_create", DDL(_stmt).execute_if(dialect="sqlite"))  # type: ignore[no-untyped-call]  # SQLAlchemy leaves DDL() untyped
 for _stmt in AUDIT_TRIGGERS_POSTGRESQL:
-    event.listen(AuditLog.__table__, "after_create", DDL(_stmt).execute_if(dialect="postgresql"))
+    event.listen(AuditLog.__table__, "after_create", DDL(_stmt).execute_if(dialect="postgresql"))  # type: ignore[no-untyped-call]
 
 
 # ---------------------------------------------------------------------------
@@ -753,4 +753,8 @@ def enable_sqlite_foreign_keys(engine: Engine) -> None:
         # INSERT OR REPLACE deletes the old row only through the DELETE trigger when this is on, so the
         # audit_log append-only trigger also stops a replace (security review of T-047)
         cur.execute("PRAGMA recursive_triggers=ON")
+        # Written out so a driver or build default cannot change them (T-124). FULL, not NORMAL: the agent
+        # drops an upload once it is confirmed, so a commit lost in a power cut would be lost for good.
+        cur.execute("PRAGMA busy_timeout=10000")
+        cur.execute("PRAGMA synchronous=FULL")
         cur.close()

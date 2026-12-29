@@ -228,7 +228,7 @@ Synchronizer token: mỗi phiên có `csrf_secret`; template nhúng `<meta name=
 
 **Trước khi đăng nhập** chưa có phiên. Form đăng nhập (T-050) dùng token trước phiên với `purpose` `login`, phát bởi trang `/login`; `POST /auth/login` kiểm token và `Origin` trước khi đọc body, và khi thành công thì xóa cookie `__Host-ogk_pre` và phát phiên mới với `csrf_secret` riêng (cookie phiên trình duyệt gửi lên không bao giờ được dùng lại, chống session fixation). Đăng ký và quên mật khẩu (T-085): bốn trang `/register`, `/complete-signup`, `/forgot-password`, `/reset-password` đặt cookie `__Host-ogk_pre` (nonce ngẫu nhiên; `Secure; HttpOnly; SameSite=Strict; Path=/`, 1 giờ) và nhúng token `issued.HMAC-SHA256(csrf_key, purpose|nonce|issued)`, trong đó `issued` là thời điểm phát trang theo đồng hồ monotonic của server và `purpose` là tên form (token của form này không dùng được cho form khác). POST tính lại và so bằng `hmac.compare_digest`, từ chối token quá 3600 s, kèm phép kiểm `Origin`/`Referer`: `Origin` phải đúng bằng `OGK_PUBLIC_ORIGIN`, cũng là giá trị dùng để dựng link trong mail. Hai form gửi mail dùng `issued` làm bẫy thời gian (gửi sớm hơn 2 giây thì bỏ qua im lặng). `csrf_key` sinh lúc khởi động và chỉ nằm trong RAM (restart làm các trang đang mở hết hạn). Sau khi đăng ký, phiên mới có `csrf_secret` riêng.
 
-### 5.7 Header bảo mật (Caddy)
+### 5.7 Header bảo mật (app và Caddy)
 
 ```caddy
 header {
@@ -240,6 +240,10 @@ header {
   -Server
 }
 ```
+
+App cũng tự gửi các header này trên mọi phản hồi HTTP, kể cả trang lỗi 500 (T-124, `infra/security_headers.py`), và thêm `X-Frame-Options: DENY` cho trình duyệt không hiểu `frame-ancestors`; nhờ vậy cấu hình Caddy sai cũng không làm mất bảo vệ. Khối `header` của Caddy ghi đè giá trị của app, nên mỗi header chỉ tới trình duyệt một lần; một test so hai nơi. HSTS chỉ được gửi khi `OGK_PUBLIC_ORIGIN` là https. Khối của Caddy vẫn cần cho trang lỗi Caddy trả khi app tắt.
+
+**Cookie phiên** tên `__Host-ogk_sid` (T-124): trình duyệt từ chối cookie tên này nếu nó đến từ subdomain khác hoặc qua HTTP thường, nên không ai cài được phiên của mình vào máy phụ huynh.
 
 Tự host HTMX/Alpine/Chart.js (không dùng CDN) → khớp CSP và nguyên tắc "không gửi dữ liệu tới bên thứ ba" (CDN cũng thấy IP và Referer của phụ huynh).
 
