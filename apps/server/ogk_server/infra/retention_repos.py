@@ -23,6 +23,7 @@ from ogk_server.infra.models import (
     DailyRollup,
     DeviceRemoval,
     EnrollCode,
+    Parent,
     ParentSession,
     Policy,
     UsageEvent,
@@ -51,6 +52,17 @@ class SqlHistoryRepo:
             stmt = delete(table).where(table.child_id == child_id)
             await self._s.execute(stmt.execution_options(synchronize_session=False))
         return True
+
+    async def start_clear_of_marked(self, parent_id: uuid.UUID, now: datetime, actor: Actor) -> None:
+        if actor.role != "system":
+            raise NotFound
+        marked = select(Parent.id).where(Parent.id == parent_id, Parent.deletion_requested_at.is_not(None))
+        family = select(Child.id).where(Child.parent_id.in_(marked))
+        mark = update(Child).where(Child.id.in_(family), Child.history_clearing_since.is_(None))
+        await self._s.execute(mark.values(history_clearing_since=now).execution_options(synchronize_session=False))
+        for table in HISTORY_TABLES:
+            stmt = delete(table).where(table.child_id.in_(family))
+            await self._s.execute(stmt.execution_options(synchronize_session=False))
 
     async def delete_cleared_events(self, limit: int, actor: Actor, child_id: uuid.UUID | None = None) -> int:
         if actor.role != "system":

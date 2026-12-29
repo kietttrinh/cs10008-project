@@ -1,4 +1,4 @@
-<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 93c14fb5fba23e450723eacf889b78d25003db75524507366cc68cdb6cc49833 — update this file whenever the source changes -->
+<!-- source: docs/03_NETWORK_ANALYSIS.md sha256: 489682fd055f90555543bc51163a59f29c50ff2f5505843cbaa5f61c04e88aca — update this file whenever the source changes -->
 # 03 — Analysing the project from a Computer Networks perspective
 
 > This is the **main grading focus** ("systems and network programming techniques"). Each OGK feature is dissected along the layered model, with real byte counts and references to the lecture slides of **Kurose & Ross, *Computer Networking: A Top-Down Approach*, v9.0** in the form `[Ch-slide]`, e.g. `[2-76]` = Chapter 2, slide 76.
@@ -879,6 +879,18 @@ The agent (its part: #143) sends `GET /notices` on its open HTTP/2 connection `[
 
 **Reliability.** The GET writes nothing, so a retry after a lost answer is safe. Over the limit, 429 carries `Retry-After` in seconds. There is no `ETag`: the agent asks rarely and the answer is usually small, so a 304 would save little (at most ≈ 4 KB a call).
 
+### 10.13 Deleting an account and downloading a child's data (T-125)
+
+**The download** (`GET /children/{cid}/export`) is the largest response of the API. An event takes about 150–160 B of JSON before compression (159 B measured with microseconds in `ts`), so 200 000 events are about 30 MB. In a test with 200 000 events, the Python memory used to produce the file stays below 8 MB (socket buffers not included).
+
+- **The length is not known in advance.** The server sends while it still reads the database, so there is no `Content-Length`: HTTP/1.1 between Uvicorn and Caddy uses `Transfer-Encoding: chunked`; HTTP/2 between Caddy and the browser uses DATA frames, the last one with `END_STREAM` `[2-49]`. If the browser uses HTTP/3 (§3.5), there are DATA frames too, but the end is the closing of the QUIC stream. So the browser cannot show a percentage.
+- **Knowing that a file is whole.** The last key is `"complete": true`. If the connection breaks midway, the JSON is not closed and cannot be parsed, so a partial file never passes as a whole one. A download cannot be resumed (`Range`); it starts again.
+- **A slow client.** Flow control works over two hops: when the browser's receive window is full (TCP, and HTTP/2 per stream and per connection), Caddy stops reading, the TCP window on the loopback fills too, and the server stops reading the next page `[3-93]`…`[3-98]`. This happens only once the socket buffers are full: measured directly against Uvicorn, the server stops after about 2–3 MB, so a smaller file is read in full at once. Each page of 1 000 rows is its own short read transaction, so a slow download holds no SQLite snapshot and does not block heartbeats or uploads. A client that takes no data for 120 s is cut off, which gives the slot back.
+- **Time.** 200 000 events (≈ 32 MB) uncompressed over a 10 Mbps link take ≈ 27 s (calculated); bandwidth decides then. The team's Caddyfile has `encode zstd gzip` on: the JSON repeats its keys, so gzip leaves about 1/11 (measured on synthetic data), ≈ 2.3 s on the same link (calculated). The server is then the slow part: it produces ≈ 4.6 MB/s (measured on loopback, on a busy machine), so ≈ 7 s for 32 MB. In both cases the RTT hardly matters.
+- **Limits:** 5 an hour and 1 at a time per account; a second one at the same time gets 429 with `Retry-After: 60`.
+
+**Deleting the account** (`POST /auth/delete-account`) sends a body of about 40–60 B (43 B measured, 59 B with a TOTP code) and gets a 202 without a body: 1 RTT plus the Argon2id password check. The server answers as soon as the account is closed and erases the data afterwards, so the wait does not depend on the number of events. 202 means "accepted, not finished" `[2-26]`…`[2-30]`. Each (child, PC) pair gets one signed `deprovision`: over the WebSocket if the PC is connected, otherwise at its next heartbeat, for up to 30 days. If the 202 is lost and the request is sent again, the answer is 401, because the session is gone: after a timed-out attempt a page should read a 401 as "the account may already be deleted".
+
 ## 11. Wireshark labs
 
 > Only perform these on the team's own machines in the lab. Do not capture packets on other people's networks.
@@ -938,6 +950,7 @@ if settings.dev and (path := os.getenv("SSLKEYLOGFILE")):
 | F3.2 Parent report | 7 + 4 | Two HTTP/2 GETs, JSON, `no-store`, IW10; server-side rollup (no network traffic) | `[2-25]`, `[2-42]`…`[2-52]`, `[3-119]`…`[3-122]`, `[1-47]`…`[1-49]` |
 | NT3 Child requests | 7 + 4 | `POST` idempotent by `eid` (201/200), polling with ETag, signed WS push with heartbeat fallback, expiry sweep | `[2-25]`, `[2-48]`, `[2-49]`, `[3-86]`, `[3-104]`, `[4-64]`…`[4-68]` |
 | F5 Signup / password reset mail | 7 + 4 | SMTP submission + STARTTLS (push, server is the client), one session per mail, retries with jitter; 202 before any mail; 503 `server_busy` | `[2-58]`…`[2-67]`, `[2-56]`, `[2-26]`…`[2-30]`, `[3-86]`, `[3-104]`, `[3-106]` |
+| F3.4 Account deletion / child data download | 7 + 4 | `POST` answers 202 and erases afterwards; a large JSON file streamed without `Content-Length` (chunked, DATA frames), flow control with a slow client | `[2-26]`…`[2-30]`, `[2-49]`, `[3-93]`…`[3-98]` |
 | Lab network | 3 + 2 | DHCP, ARP, subnet, IPv6 | `[4-44]`…`[4-57]`, `[4-70]`, `[6-44]`…`[6-47]` |
 | Wi-Fi | 2 + 1 | CSMA/CA, association | `[7-59]`…`[7-74]`, `[7-100]` |
 | Management | 7 | heartbeat/metrics ~ SNMP | `[5-107]`…`[5-109]` |

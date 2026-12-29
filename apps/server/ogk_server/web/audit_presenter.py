@@ -24,6 +24,7 @@ ACTION_KEYS: Mapping[str, str] = {
     code: f"dash.audit.action.{code.replace('.', '_')}"
     for code in (
         "child.created",
+        "child.data_exported",
         "child.deleted",
         "child.history_deleted",
         "command.issued",

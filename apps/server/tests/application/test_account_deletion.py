@@ -1,6 +1,6 @@
 """Two-phase account deletion: ``RequestAccountDeletion``, the login refusal, phase 2 (F5, spec T-046, T-085 §3.10).
 
-Owner: SV-Server · Task: T-046
+Owner: SV-Server · Task: T-046, T-125
 """
 
 from __future__ import annotations
@@ -14,6 +14,8 @@ import pytest
 from argon2 import PasswordHasher
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from ogk_core.crypto.signing import sign
+from ogk_server.application.account_deletion import DELETION_REQUESTED, EraseAccount, close_account
+from ogk_server.application.account_erasure import DATA_ERASED, erase_step
 from ogk_server.application.command_envelope import CommandSigner
 from ogk_server.application.login import (
     CurrentSession,
@@ -22,15 +24,17 @@ from ogk_server.application.login import (
     PasswordLogin,
     new_unknown_account_throttle,
 )
-from ogk_server.application.operator import DELETION_REQUESTED, DeletionStatus, RequestAccountDeletion
+from ogk_server.application.operator import DeletionStatus, RequestAccountDeletion
 from ogk_server.application.ports import Actor, EncryptedColumn, NotFound
 from ogk_server.application.retention import ACCOUNT_DELETED, STEPS, ApplyRetention
 from ogk_server.auth.passwords import PasswordService
 from ogk_server.auth.sessions import SessionIdService
+from ogk_server.infra.account_repos import ERASED
 from ogk_server.infra.clock import FixedClock
 from ogk_server.infra.db import Database
 from ogk_server.infra.models import (
     AuditLog,
+    Base,
     Child,
     ChildRequest,
     DailyRollup,
@@ -41,6 +45,8 @@ from ogk_server.infra.models import (
     Parent,
     ParentSession,
     PasswordReset,
+    Policy,
+    RecoveryCode,
     SignupRequest,
     UsageEvent,
 )
@@ -49,7 +55,7 @@ from sqlalchemy import func, select, update
 from structlog.testing import capture_logs
 
 if TYPE_CHECKING:
-    from conftest import AddHistory, AddSibling, Family, Seed
+    from conftest import AddHistory, AddPolicy, AddSibling, Family, Seed
 
 KEY = Ed25519PrivateKey.generate()
 EMAIL = "lan@ogk.example"
@@ -98,6 +104,18 @@ async def _request(
     return await use_case(email, confirm)
 
 
+async def _close(db: Database, clock: FixedClock, family: Family) -> None:
+    """Step 1 alone, as if the server had stopped right after it."""
+    async with SqlUnitOfWork(db.sessions, clock) as uow:
+        await close_account(uow, SIGNER, family.parent_id, clock.wall(), Actor.system(), None)
+        await uow.commit()
+
+
+async def _actions(db: Database) -> list[str]:
+    async with db.sessions() as session:
+        return list(await session.scalars(select(AuditLog.action).order_by(AuditLog.seq)))
+
+
 async def _count(db: Database, table: type) -> int:
     async with db.sessions() as session:
         return int(await session.scalar(select(func.count()).select_from(table)) or 0)
@@ -141,7 +159,7 @@ async def test_f5_delete_account_dry_run_changes_nothing(
 async def test_f5_delete_account_two_phases(
     db: Database, clock: FixedClock, seed: Seed, add_sibling: AddSibling
 ) -> None:
-    """Phase 1: one transaction marks, ends sessions and unused codes, unbinds each child with a deprovision."""
+    """Marks, ends sessions and codes, unbinds each child with a deprovision, then erases the data (T-125)."""
     family = await seed()
     sibling = await add_sibling(family)
     await _session(db, family, clock)
@@ -152,9 +170,10 @@ async def test_f5_delete_account_two_phases(
     async with db.sessions() as session:
         assert await session.scalar(select(Parent.deletion_requested_at)) == clock.wall()
         removals = {(r.child_id, r.last_cmd_id is not None) for r in await session.scalars(select(DeviceRemoval))}
-        (audit,) = (await session.scalars(select(AuditLog))).all()
+        audit, erased = (await session.scalars(select(AuditLog).order_by(AuditLog.seq))).all()
     assert removals == {(family.child_id, True), (sibling, True)}
-    assert (await _count(db, ParentSession), await _count(db, DeviceProfile), await _count(db, EnrollCode)) == (0, 0, 1)
+    assert (await _count(db, ParentSession), await _count(db, DeviceProfile), await _count(db, EnrollCode)) == (0, 0, 0)
+    assert (status.erased, erased.action, erased.target) == (True, DATA_ERASED, f"parent:{family.parent_id}")
     assert (audit.action, audit.target, audit.actor_role, audit.ip) == (
         DELETION_REQUESTED, f"parent:{family.parent_id}", "system", None,
     )  # fmt: skip
@@ -180,9 +199,10 @@ async def _mail_links(db: Database, clock: FixedClock, parent_id: uuid.UUID, ema
 
 
 async def test_f5_delete_account_phase_one_deletes_live_mail_links(db: Database, clock: FixedClock, seed: Seed) -> None:
-    """T-046 D8, T-085 §3.10: only this email's live links go; spent rows wait for ``MailRowSweeper``."""
+    """T-046 D8, T-085 §3.10, T-125: the account's reset links and the email's live signup link go."""
     family, other = await seed(), await seed()
-    await _mail_links(db, clock, family.parent_id, await _email_hash(db, family))
+    mine = await _email_hash(db, family)
+    await _mail_links(db, clock, family.parent_id, mine)
     await _mail_links(db, clock, other.parent_id, await _email_hash(db, other))
     await _request(db, clock, family, confirm=False)
     assert (await _count(db, PasswordReset), await _count(db, SignupRequest)) == (4, 4)  # a dry run deletes nothing
@@ -190,19 +210,22 @@ async def test_f5_delete_account_phase_one_deletes_live_mail_links(db: Database,
     async with db.sessions() as session:
         resets = (await session.scalars(select(PasswordReset))).all()
         signups = (await session.scalars(select(SignupRequest))).all()
-    assert sorted(r.used_at is None for r in resets if r.parent_id == family.parent_id) == [False]
+    assert [r for r in resets if r.parent_id == family.parent_id] == []
     assert len([r for r in resets if r.parent_id == other.parent_id]) == 2
-    mine = await _email_hash(db, family)
     assert [r.expires_at for r in signups if r.email_hash == mine] == [clock.wall()]
-    assert len([r for r in signups if r.email_hash != mine]) == 2
+    assert [r.email_enc for r in signups if r.email_hash == mine] == [None]  # an expired link forgets the address
+    assert [r.email_enc for r in signups if r.email_hash != mine] == ["x", "x"]
 
 
-async def test_f5_delete_account_again_reports_waiting_devices(db: Database, clock: FixedClock, seed: Seed) -> None:
+async def test_f5_delete_account_again_goes_on_with_a_stopped_erasure(
+    db: Database, clock: FixedClock, seed: Seed
+) -> None:
     family = await seed()
-    await _request(db, clock, family, confirm=True)
+    await _close(db, clock, family)
     again = await _request(db, clock, family, confirm=True)
     assert (again.marked_now, again.waiting, again.nothing_to_do) == (False, (family.device_id,), False)
-    assert await _count(db, AuditLog) == 1  # audited once
+    assert again.erased
+    assert await _actions(db) == [DELETION_REQUESTED, DATA_ERASED]  # each audited once
 
 
 async def test_f5_delete_account_unknown_and_finished_print_the_same(
@@ -338,8 +361,8 @@ async def test_f5_delete_account_phase_two_cascade_and_audit(
     for table in (Device, DailyRollup, ChildRequest):
         assert await _count(db, table) == 1  # the other family's only
     assert await _count(db, DeviceRemoval) == 0  # the family's two removals went with its device
-    assert [a.action for a in audit] == [DELETION_REQUESTED, ACCOUNT_DELETED]
-    assert (audit[1].target, audit[1].actor_role, audit[1].new_value, audit[1].old_value) == (
+    assert [a.action for a in audit] == [DELETION_REQUESTED, DATA_ERASED, ACCOUNT_DELETED]
+    assert (audit[2].target, audit[2].actor_role, audit[2].new_value, audit[2].old_value) == (
         f"parent:{family.parent_id}", "system", None, None,
     )  # fmt: skip
 
@@ -400,3 +423,139 @@ async def test_f5_delete_account_phase_two_one_account_per_transaction(
     monkeypatch.setattr(SqlParentRepo, "marked_without_active_device", spy)
     assert (await _retention(db, clock))["accounts"] == 2
     assert limits == [1, 1, 1]  # two accounts, then an empty batch
+
+
+# --- the erasure (T-125) ---------------------------------------------------------------------------
+
+
+async def _dump(db: Database) -> str:
+    """Every value of every table as text, to look for leftovers."""
+    async with db.sessions() as session:
+        rows = [(await session.execute(select(table))).all() for table in Base.metadata.sorted_tables]
+    return repr(rows)
+
+
+async def _full_account(db: Database, clock: FixedClock, family: Family) -> list[str]:
+    """Personal values in every place the account has them; returns what must not be found afterwards."""
+    async with db.sessions() as session, session.begin():
+        session.add(RecoveryCode(code_hash="d" * 64, parent_id=family.parent_id))
+        parent = await session.get_one(Parent, family.parent_id)
+        parent.totp_secret_enc, parent.totp_enabled_at, parent.totp_last_step = "TOTP-SEALED", clock.wall(), 77
+        device = await session.get_one(Device, family.device_id)
+        device.hostname_enc = "HOST-SEALED"
+        child = await session.get_one(Child, family.child_id)
+        return [
+            parent.email_enc, parent.email_hash, parent.account_name_enc, "TOTP-SEALED", "HOST-SEALED",
+            child.display_name_enc, child.birth_year_enc, "d" * 64,
+        ]  # fmt: skip
+
+
+async def test_f3_4_erasure_leaves_no_personal_data(
+    db: Database, clock: FixedClock, seed: Seed, add_sibling: AddSibling, add_history: AddHistory, add_policy: AddPolicy
+) -> None:
+    family, other = await seed(), await seed()
+    sibling = await add_sibling(family)
+    for child_id in (family.child_id, sibling):
+        await add_history(family, at=clock.wall(), events=7, child_id=child_id)
+        await add_policy(child_id, 1)
+    await add_history(other, at=clock.wall(), events=2)
+    await _session(db, family, clock)
+    await _mail_links(db, clock, family.parent_id, "e" * 64)
+    secrets_ = await _full_account(db, clock, family)
+    before = await _dump(db)
+    assert all(secret in before for secret in secrets_)  # the search itself works
+    await _close(db, clock, family)
+    assert await EraseAccount(SqlUnitOfWork(db.sessions, clock), clock, batch=3)(family.parent_id)
+    after = await _dump(db)
+    assert [secret for secret in secrets_ if secret in after] == []
+    for table, rows in ((Policy, 0), (RecoveryCode, 0), (ParentSession, 0), (PasswordReset, 0), (EnrollCode, 0)):
+        assert await _count(db, table) == rows
+    async with db.sessions() as session:  # the other family keeps everything
+        assert list(await session.scalars(select(Child.id))) == [other.child_id]
+        assert set(await session.scalars(select(UsageEvent.child_id))) == {other.child_id}
+        assert (await session.get_one(Parent, other.parent_id)).pw_hash == "x"
+        # the PC that has not answered yet keeps its row and one open removal per child
+        removals = set(await session.scalars(select(DeviceRemoval.child_id)))
+    assert removals == {family.child_id, sibling}
+    assert [await _count(db, t) for t in (UsageEvent, DailyRollup, ChildRequest)] == [2, 1, 1]
+
+
+async def test_f3_4_erasure_resumes_after_a_stop(
+    db: Database, clock: FixedClock, seed: Seed, add_history: AddHistory
+) -> None:
+    """The server stops after any number of steps: the next retention round finishes, whatever was done."""
+    for steps in range(4):
+        family = await seed()
+        await add_history(family, at=clock.wall(), events=5)
+        await _close(db, clock, family)
+        for _ in range(steps):
+            async with SqlUnitOfWork(db.sessions, clock) as uow:
+                await erase_step(uow, family.parent_id, clock.wall(), 2)
+                await uow.commit()
+        await _retention(db, clock)
+        async with db.sessions() as session:
+            assert (await session.get_one(Parent, family.parent_id)).pw_hash == ERASED
+    assert (await _count(db, Child), await _count(db, UsageEvent)) == (0, 0)
+    assert (await _actions(db)).count(DATA_ERASED) == 4
+
+
+async def test_f3_4_erasure_failure_is_left_to_the_hourly_job(
+    db: Database, clock: FixedClock, seed: Seed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    family = await seed()
+    await _close(db, clock, family)
+
+    async def broken(*_args: object) -> bool:
+        raise OSError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("ogk_server.application.account_deletion.erase_step", broken)
+        assert await EraseAccount(SqlUnitOfWork(db.sessions, clock), clock)(family.parent_id) is False
+    assert await _count(db, Child) == 1
+    await _retention(db, clock)
+    assert await _count(db, Child) == 0
+
+
+async def test_f3_4_erasure_catches_a_child_created_while_closing(
+    db: Database, clock: FixedClock, seed: Seed, add_sibling: AddSibling
+) -> None:
+    """A request already past its session check can still write after the scrub: the job finds it."""
+    family = await seed()
+    await _request(db, clock, family, confirm=True)
+    late = await add_sibling(family)
+    await _retention(db, clock)
+    assert (await _count(db, Child), await _count(db, DeviceProfile)) == (0, 0)
+    async with db.sessions() as session:
+        assert late in set(await session.scalars(select(DeviceRemoval.child_id)))
+
+
+async def test_f3_4_erasure_touches_only_a_marked_account(
+    db: Database, clock: FixedClock, seed: Seed, add_history: AddHistory
+) -> None:
+    family = await seed()
+    await add_history(family, at=clock.wall())
+    before = await _dump(db)
+    assert await EraseAccount(SqlUnitOfWork(db.sessions, clock), clock)(family.parent_id)
+    async with SqlUnitOfWork(db.sessions, clock) as uow:
+        system = Actor.system()
+        assert await uow.parents.next_to_erase(system) is None
+        assert not await uow.children.delete_of_marked(family.child_id, system)
+        await uow.history.start_clear_of_marked(family.parent_id, clock.wall(), system)
+        await uow.commit()
+    assert await _dump(db) == before
+
+
+async def test_f3_4_erasure_repo_is_system_only(db: Database, clock: FixedClock, seed: Seed) -> None:
+    family = await seed()
+    for actor in (Actor.parent(family.parent_id), Actor.child_view(family.child_id)):
+        async with SqlUnitOfWork(db.sessions, clock) as uow:
+            for call in (
+                uow.parents.get_email_hash(family.parent_id, actor),
+                uow.parents.next_to_erase(actor),
+                uow.parents.erase_marked(family.parent_id, "0" * 64, actor),
+                uow.children.first_of_marked(family.parent_id, actor),
+                uow.children.delete_of_marked(family.child_id, actor),
+                uow.history.start_clear_of_marked(family.parent_id, clock.wall(), actor),
+            ):
+                with pytest.raises(NotFound):
+                    await call
