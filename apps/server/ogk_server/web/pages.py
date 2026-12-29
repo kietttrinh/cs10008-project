@@ -6,7 +6,7 @@ page language and the CSRF token of ``<meta name="csrf-token">``. A child that i
 is the same 404 page as an unknown or malformed id (04 §5.5). Nothing is cacheable: a page holds a
 child's activity and the session's CSRF token.
 
-Owner: SV-Server · Task: T-095, T-104, T-118 · Templates: SV-UI
+Owner: SV-Server · Task: T-095, T-104, T-118, T-123 · Templates: SV-UI
 """
 
 from __future__ import annotations
@@ -14,10 +14,10 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable, Coroutine
 from datetime import date, datetime, tzinfo
-from typing import Any
+from typing import Annotated, Any
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, RedirectResponse
 from ogk_core.i18n.translator import Translator
@@ -29,6 +29,8 @@ from ogk_server.application.ports import Actor, NotFound, UnitOfWork
 from ogk_server.application.reports import zone_of
 from ogk_server.auth.deps import current_parent, current_session
 from ogk_server.infra.uow import get_read_uow
+from ogk_server.web.audit_page import GetAuditPage
+from ogk_server.web.audit_presenter import present_audit
 from ogk_server.web.children import ListChildren
 from ogk_server.web.error_pages import error_page
 from ogk_server.web.i18n import apply_i18n_headers, current_next_url, request_locale, tr_for
@@ -254,6 +256,20 @@ async def rules_page(
     """Categories, sites, apps and SafeSearch; the forms call the T-032 routes (F2.1-F2.5)."""
     vm = await GetRulesPage(uow)(actor, child_id)
     return page.for_child("rules.html", vm.child_id, "rules", vm=vm, use_api_rules=True)
+
+
+@router.get("/children/{child_id}/audit", response_class=HTMLResponse)
+async def audit_page(
+    child_id: uuid.UUID,
+    request: Request,
+    before_seq: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None,
+    page: Page = Depends(dashboard_page),  # noqa: B008
+    actor: Actor = Depends(current_parent),  # noqa: B008
+    uow: UnitOfWork = Depends(get_read_uow),  # noqa: B008
+) -> HTMLResponse:
+    """The change log about the child, newest first, 50 rows; ``before_seq`` opens older ones (F4.4, T-123)."""
+    vm = await GetAuditPage(uow, request.app.state.field_cipher)(actor, child_id, before_seq)
+    return page.for_child("audit.html", vm.child_id, "audit", vm=vm, rows=present_audit(vm, page.tr))
 
 
 async def child_zone(

@@ -1,6 +1,6 @@
 """The real dashboard pages: session, ownership, no demo links, content from the database (spec T-104 §2).
 
-Owner: SV-Server · Task: T-104
+Owner: SV-Server · Task: T-104, T-123
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ if TYPE_CHECKING:
 
     from .conftest import Call, OpenSession, ParentLogin
 
-SECTIONS = ("today", "week", "schedule", "rules")
+SECTIONS = ("today", "week", "schedule", "rules", "audit")
 
 
 def _cookie(login: ParentLogin) -> dict[str, str]:
