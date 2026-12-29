@@ -110,7 +110,61 @@
     if (codeTimer) codeTimer.textContent = msg("code-left", { time: formatMmSs(left) });
   };
 
+  let exporting = false; // the server allows one download at a time per account
+
+  const syncExportLinks = () => {
+    for (const link of root.querySelectorAll("[data-export]")) {
+      if (exporting) link.setAttribute("aria-disabled", "true");
+      else link.removeAttribute("aria-disabled");
+    }
+  };
+
+  const saveBlob = (blob, name) => {
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(blob);
+    link.download = name;
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(link.href), 60000);
+  };
+
+  // No timeout: a slow connection may need minutes. blob() fails when the stream is cut, so only a whole file is saved.
+  const downloadExport = async (url, childName) => {
+    const resp = await fetch(url, { credentials: "same-origin" });
+    if (resp.status === 401 || resp.status === 429) {
+      await handleApiError(resp, "export");
+      return;
+    }
+    if (!resp.ok) {
+      if (resp.status === 404) await refreshList();
+      showBanner(msg("export-failed", { name: childName }), "error");
+      return;
+    }
+    const named = /filename="([^"]+)"/.exec(resp.headers.get("Content-Disposition") || "");
+    saveBlob(await resp.blob(), named ? named[1] : "ogk-export.json");
+    showBanner(msg("export-done", { name: childName }), "success");
+  };
+
+  root.addEventListener("click", async (ev) => {
+    const link = ev.target.closest("[data-export]");
+    if (!link) return;
+    ev.preventDefault();
+    if (exporting) return;
+    const childName = link.getAttribute("data-child-name") || "";
+    exporting = true;
+    syncExportLinks();
+    showBanner(msg("export-running", { name: childName }), "success");
+    try {
+      await downloadExport(link.href, childName);
+    } catch {
+      showBanner(msg("export-failed", { name: childName }), "error");
+    } finally {
+      exporting = false;
+      syncExportLinks();
+    }
+  });
+
   const restoreActiveCodes = () => {
+    syncExportLinks();
     for (const pair of activePairs.values()) {
       renderChildCode(pair);
     }
