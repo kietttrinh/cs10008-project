@@ -8,7 +8,7 @@ is one transaction, so related writes (e.g. device + tokens + audit) land togeth
 Two kinds of session (spec T-011 §8):
 
 - ``sessions`` (write): SQLite transactions start with ``BEGIN IMMEDIATE``, so the write lock is
-  taken when the transaction begins and concurrent writers queue up (``timeout`` = 5 s busy wait)
+  taken when the transaction begins and concurrent writers queue up (``busy_timeout`` = 10 s)
   instead of two of them reading the same state and then colliding on write (a forked audit
   chain, or a 500 where a clean 409/401 is due). Fits the single-instance SQLite of 02 §1.
 - ``read_sessions`` (read): a plain deferred ``BEGIN`` with ``PRAGMA query_only``. Under WAL any
@@ -20,7 +20,7 @@ Two kinds of session (spec T-011 §8):
 server log with its traceback, shows the SQL but never the bound values (a child's events, emails,
 names, tokens, hashes).
 
-Owner: SV-Server · Task: T-011, T-040, T-050
+Owner: SV-Server · Task: T-011, T-040, T-050, T-124
 """
 
 from __future__ import annotations
