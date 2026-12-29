@@ -1,6 +1,6 @@
 """``GET /children`` on the real app: session, ownership, and the life of a pairing (spec T-095 §2).
 
-Owner: SV-Server · Task: T-095
+Owner: SV-Server · Task: T-095, T-123
 """
 
 from __future__ import annotations
@@ -15,8 +15,8 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from ogk_server.infra import repositories
 from ogk_server.infra.db import Database
-from ogk_server.infra.models import DeviceRemoval
-from sqlalchemy import select
+from ogk_server.infra.models import Device, DeviceRemoval
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
 if TYPE_CHECKING:
@@ -131,6 +131,19 @@ async def test_f4_1_open_removal_is_listed_until_done(
     )
     assert ack.status_code == 204
     assert "Đang chờ máy dọn dữ liệu" not in await _profiles_html(call, login)
+
+
+@pytest.mark.parametrize("path", ["/children", "/children/list-panel"])
+async def test_nt5_pc_warnings_of_the_last_heartbeat_are_shown(
+    call: Call, db: Database, family: Family, login: ParentLogin, path: str
+) -> None:
+    """T-123: the stored flags reach the real page; a PC without a heartbeat and other flags show nothing."""
+    assert "data-device-flag" not in await _profiles_html(call, login, path)
+    async with db.sessions() as session, session.begin():
+        flags = ["clock_tamper", "dns_tamper", "tray_unavailable"]
+        await session.execute(update(Device).where(Device.id == family.device_id).values(last_flags=flags))
+    html = await _profiles_html(call, login, path)
+    assert re.findall(r'data-device-flag="(\w+)"', html) == ["clock_tamper", "tray_unavailable"]
 
 
 async def test_f4_1_today_device_has_number(call: Call, family: Family, login: ParentLogin) -> None:

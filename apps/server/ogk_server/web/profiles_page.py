@@ -4,7 +4,7 @@ A read model on the read-only unit of work, like ``GetRulesPage``: three queries
 each limited to the actor's own rows. It also carries what the page's forms must send back or offer:
 the consent label, the accepted birth years and the child limit.
 
-Owner: SV-Server · Task: T-095 · Contract B reviewer: SV-UI
+Owner: SV-Server · Task: T-095, T-123 · Contract B reviewer: SV-UI
 """
 
 from __future__ import annotations
@@ -48,6 +48,7 @@ class GetChildProfiles:
                     online=is_online(b.last_seen, now),
                     last_seen="" if b.last_seen is None else b.last_seen.isoformat(timespec="seconds"),
                     only_child=children_on[b.device_id] == 1,
+                    flags=list(b.flags),
                 )
             )
         return ProfilesPageVM(

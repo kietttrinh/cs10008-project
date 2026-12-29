@@ -215,6 +215,7 @@ class PairedPcVM:
     online: bool
     last_seen: str  # ISO 8601; "" before the first heartbeat
     only_child: bool  # True: removing this child leaves the PC without any, so OGK stops managing it
+    flags: list[str] = field(default_factory=list)  # warnings of the last heartbeat, like ``DeviceVM.flags`` (T-123)
 
 
 @dataclass(frozen=True)

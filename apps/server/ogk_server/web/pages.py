@@ -166,6 +166,7 @@ def _present_profiles(vm: ProfilesPageVM, tr: Translator) -> dict[str, Any]:
                     "online": pc.online,
                     "last_seen_text": _fmt_local_dt(pc.last_seen, tr, zone),
                     "only_child": pc.only_child,
+                    "flags": pc.flags,
                 }
                 for pc in child.pcs
             ],

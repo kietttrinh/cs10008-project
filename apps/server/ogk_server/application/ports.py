@@ -845,13 +845,14 @@ class DeviceRepo(Protocol):
 class FamilyBinding:
     """One child on one active PC of the acting parent, for the "Child profiles" page.
 
-    Owner: SV-Server · Task: T-095
+    Owner: SV-Server · Task: T-095, T-123
     """
 
     device_id: uuid.UUID
     child_id: uuid.UUID
     pc_number: int
     last_seen: datetime | None
+    flags: tuple[str, ...] = ()  # of the last heartbeat
 
 
 class ProfileRepo(Protocol):
