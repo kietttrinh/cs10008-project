@@ -1231,7 +1231,7 @@ input::placeholder {
   min-width: 0;
   flex: 1 1 220px;
 }
-.btn:disabled { opacity: 0.55; cursor: not-allowed; }
+.btn:disabled, .btn[aria-disabled="true"] { opacity: 0.55; cursor: not-allowed; }
 .checkbox-label span label { display: inline; font-weight: inherit; }
 .app-exact { flex: 1 1 100%; }
 .app-exact[hidden] { display: none; }
@@ -1255,6 +1255,19 @@ input::placeholder {
 .legal-dialog[open] { display: flex; flex-direction: column; gap: 12px; }
 .legal-dialog::backdrop { background: rgba(7, 14, 20, 0.65); }
 .legal-dialog h2 { margin: 0; }
+
+/* T-126: "Delete account" dialog on /security. */
+.delete-dialog {
+  width: min(92vw, 480px);
+  max-height: 90vh;
+  margin: auto;
+  overflow-y: auto;
+  border: 1px solid var(--border-soft);
+  color: var(--text);
+}
+.delete-dialog::backdrop { background: rgba(7, 14, 20, 0.65); }
+.delete-dialog h2 { margin-top: 0; }
+.delete-dialog p { margin: 0; line-height: 1.5; }
 .legal-body { overflow-y: auto; min-height: 0; padding-right: 12px; line-height: 1.55; }
 .legal-body h3 { margin: 14px 0 4px; font-size: 1rem; }
 .legal-body p { margin: 0; }
