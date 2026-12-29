@@ -1,6 +1,6 @@
 /* OGK anonymous email-request form controller (/register and /forgot-password).
  * Self-hosted vanilla ES6, zero CDN. Submits JSON with X-CSRF-Token and shows neutral 202 notice.
- * Owner: SV-UI · Task: T-096
+ * Owner: SV-UI · Task: T-096, T-123
  */
 (() => {
   "use strict";
@@ -60,6 +60,7 @@
       const email = (form.elements.email ? form.elements.email.value : "").trim();
       const homepage = form.elements.homepage ? form.elements.homepage.value : "";
       const payload = { email, homepage };
+      if (consent) payload.consent_accepted = true; // /register only: the box is ticked, checked above
       if (form.dataset.authRequest === "signup" && form.dataset.locale) {
         payload.locale = form.dataset.locale;
       }

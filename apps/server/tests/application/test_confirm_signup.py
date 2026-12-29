@@ -144,6 +144,7 @@ async def test_f5_signup_confirm_creates_parent_and_session(
         f"parent:{parent.id}",
         None,  # no IP of a new parent in the permanent, hash-chained log
     )
+    assert audit.new_value == {"consent_accepted": True}  # T-123: ``/auth/register`` refused a request without it
 
 
 async def test_f5_signup_token_single_use(db: Database, confirm: ConfirmSignup, link) -> None:  # type: ignore[no-untyped-def]
