@@ -8,7 +8,7 @@ block the repositories are removed, so they cannot be used outside a transaction
 T-012: a commit that revoked devices evicts them from the ``DeviceStatusCache`` right after it
 succeeds, so no use case can forget to, and a rolled-back revoke evicts nothing.
 
-Owner: SV-Server · Task: T-011, T-012, T-040, T-044, T-046, T-050, T-094, T-085
+Owner: SV-Server · Task: T-011, T-012, T-040, T-044, T-046, T-050, T-094, T-085, T-125
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ from ogk_server.application.ports import (
     DeviceRepo,
     EnrollCodeRepo,
     EventRepo,
+    ExportRepo,
     HistoryRepo,
     ParentRepo,
     PasswordResetRepo,
@@ -52,6 +53,7 @@ from ogk_server.infra.account_repos import (
     SqlSignupRequestRepo,
 )
 from ogk_server.infra.audit import SqlAuditRepo
+from ogk_server.infra.export_repos import SqlExportRepo
 from ogk_server.infra.purge_repos import SqlPurgeRepo
 from ogk_server.infra.repositories import (
     SqlChildRepo,
@@ -91,6 +93,7 @@ _REPOS = (
     "events",
     "rollups",
     "reports",
+    "exports",
     "audit",
 )
 
@@ -118,6 +121,7 @@ class SqlUnitOfWork:
     events: EventRepo
     rollups: RollupRepo
     reports: ReportRepo
+    exports: ExportRepo
     audit: AuditRepo
 
     def __init__(
@@ -165,6 +169,7 @@ class SqlUnitOfWork:
         self.events = SqlEventRepo(self._session)
         self.rollups = SqlRollupRepo(self._session)
         self.reports = SqlReportRepo(self._session)
+        self.exports = SqlExportRepo(self._session)
         self.audit = SqlAuditRepo(self._session, self._clock)
         return self
 

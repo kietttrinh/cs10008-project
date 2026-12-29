@@ -8,13 +8,11 @@ learns that the organization acted, not which employee (T-047, option C). ``acco
 ``account.mail_limits_reset`` (target ``parent:<id>`` or ``mail:signup``) are on no page yet: the audit
 page lists ``child:`` and ``device:`` rows only (review #138). No command shows children's data, emails or secrets.
 
-``delete-account`` (T-046, T-085 §3.10 item 2) works in two phases, so no PC is left half-removed and
-none has to guess from an ambiguous ``401`` (T-084 Rule 2). Phase 1 (``RequestAccountDeletion``) marks
-the account, ends its sessions, pairing codes and live mail links and unbinds every child from every
-PC with a signed ``deprovision``; phase 2 (``DeleteMarkedAccounts``, a step of the retention round)
-deletes the account once every one of its devices is revoked.
+``delete-account`` (T-046, T-085 §3.10 item 2) runs the steps of ``account_deletion``, like the parent's
+own request (T-125): close the account, erase the family's data, and leave a record of ids only until
+every PC has cleaned up, so none has to guess from an ambiguous ``401`` (T-084 Rule 2).
 
-Owner: SV-Server · Task: T-046, T-047, T-050, T-085
+Owner: SV-Server · Task: T-046, T-047, T-050, T-085, T-125
 """
 
 from __future__ import annotations
@@ -26,6 +24,7 @@ from datetime import date, timedelta
 
 from ogk_core.domain.clock import Clock
 
+from ogk_server.application.account_deletion import EraseAccount, close_account
 from ogk_server.application.command_envelope import CommandSigner
 from ogk_server.application.mail_messages import MailTexts
 from ogk_server.application.ports import (
@@ -39,10 +38,7 @@ from ogk_server.application.ports import (
     MailSender,
     UnitOfWork,
 )
-from ogk_server.application.removals import DEPROVISIONED, finished, remove_binding, retire_device
 from ogk_server.application.totp_settings import TOTP_DISABLED, clear_second_factor
-
-DELETION_REQUESTED = "account.deletion_requested"
 
 _LINUX_USER = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 
@@ -171,7 +167,8 @@ class DeletionStatus:
     devices: int = 0  # every device of the family, revoked ones included
     waiting: tuple[uuid.UUID, ...] = ()  # devices still active: phase 2 waits for them
     requested: bool = False  # the account is marked for deletion (by this call or an earlier one)
-    marked_now: bool = False  # this call ran phase 1 for the first time
+    marked_now: bool = False  # this call closed the account
+    erased: bool = False  # the family's data is gone; False after ``confirm``: the hourly job finishes it
 
     @property
     def nothing_to_do(self) -> bool:
@@ -180,69 +177,49 @@ class DeletionStatus:
 
 
 class RequestAccountDeletion:
-    """Phase 1 of ``delete-account``; with ``confirm=False`` a dry run that only counts (spec T-046 §2).
+    """``delete-account``; with ``confirm=False`` a dry run that only counts (spec T-046 §2, T-125 §3 A).
 
-    One write transaction: mark the account (login refused from now on), delete its sessions, unused pairing
-    codes and live reset and signup links (T-085 §3.10), and unbind every child of the family from every PC
-    through ``remove_binding`` (one ``device_removal`` and one signed ``deprovision`` each), so each PC
-    becomes idle, cleans up and is revoked by its ``done`` acks. A PC already idle with nothing left to do
-    is revoked at once. Audited once, as ``account.deletion_requested``. Running it again changes nothing
-    and reports the devices that are still active. The CLI process cannot push over the server's WebSockets:
-    each PC gets its ``deprovision`` at its next heartbeat (about a minute).
+    The same steps as the parent's own request: ``close_account`` in one transaction, audited once, then
+    ``EraseAccount``. After the erasure the email finds no account any more, so the first run is the one that
+    names the devices still active (``list-devices`` shows their state later). Run again after an erasure that
+    stopped midway it goes on; the server's hourly job does so too. The CLI process cannot push over the
+    server's WebSockets: each PC gets its ``deprovision`` at its next heartbeat (about a minute).
     """
 
     def __init__(
-        self, uow: UnitOfWork, signer: CommandSigner, emails: EmailLookup, clock: Clock, sudo_user: str | None
+        self,
+        uow: UnitOfWork,
+        signer: CommandSigner,
+        emails: EmailLookup,
+        clock: Clock,
+        sudo_user: str | None,
+        erase: EraseAccount | None = None,
     ) -> None:
         self._uow = uow
         self._signer = signer
         self._emails = emails
         self._clock = clock
         self._note = operator_note(sudo_user)
+        self._erase = erase or EraseAccount(uow, clock)
 
     async def __call__(self, email: str, confirm: bool) -> DeletionStatus:
         system = Actor.system()
         async with self._uow as u:
-            email_hash = self._emails.hash(email)
-            parent = await u.parents.get_by_email_hash(email_hash)
+            parent = await u.parents.get_by_email_hash(self._emails.hash(email))
             if parent is None:
                 return DeletionStatus(found=False)
             requested, marked = parent.deletion_requested_at is not None, False
+            children = await u.parents.count_children(parent.id, system)
             if confirm:
-                marked = await self._phase_one(u, parent.id, email_hash)
+                now = self._clock.wall()
+                marked = (await close_account(u, self._signer, parent.id, now, system, None, self._note)).marked_now
                 requested = True
-            status = await _status(u, parent.id, requested, marked)
+            devices = await u.devices.of_parent(parent.id, system)
             if confirm:
-                if marked:
-                    target = f"parent:{parent.id}"
-                    new = {"devices": len(status.waiting), **self._note}
-                    await u.audit.append(system, None, DELETION_REQUESTED, target, new=new)
                 await u.commit()
-        return status
-
-    async def _phase_one(self, u: UnitOfWork, parent_id: uuid.UUID, email_hash: str) -> bool:
-        now = self._clock.wall()
-        system = Actor.system()
-        marked = await u.parents.mark_for_deletion(parent_id, now, system)
-        await u.sessions.delete_all_of(parent_id)
-        await u.enroll_codes.delete_unused_of_parent(parent_id, system)
-        await u.password_resets.delete_live_for_parent(parent_id, now)
-        await u.signup_requests.delete_live_for_email(email_hash, now)
-        for device_id, child_id in await u.profiles.bindings_of_parent(parent_id, system):
-            await u.profiles.unbind(device_id, child_id, system)
-            await remove_binding(u, self._signer, device_id, child_id, now)
-        for device in await u.devices.of_parent(parent_id, system):
-            if device.status == "active" and await finished(u, device.id):
-                await retire_device(u, device.id, DEPROVISIONED)
-        return marked
-
-
-async def _status(u: UnitOfWork, parent_id: uuid.UUID, requested: bool, marked: bool) -> DeletionStatus:
-    system = Actor.system()
-    devices = await u.devices.of_parent(parent_id, system)
-    waiting = tuple(d.id for d in devices if d.status == "active")
-    children = await u.parents.count_children(parent_id, system)
-    return DeletionStatus(True, children, len(devices), waiting, requested, marked)
+        waiting = tuple(d.id for d in devices if d.status == "active")
+        erased = await self._erase(parent.id) if confirm else False
+        return DeletionStatus(True, children, len(devices), waiting, requested, marked, erased)
 
 
 # The trigger lets a row be deleted only once it is older than 364 days (T-046 D3): an anchor noted more

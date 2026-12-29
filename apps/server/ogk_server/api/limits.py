@@ -8,7 +8,7 @@ real per-parent limit. Every request from that NAT still takes a token from the 
 a device on the same network sending more than 300/min delays a logged-in parent by
 ``Retry-After`` seconds (residual risk, spec T-050 R8). IPv6 clients count per ``/64``.
 
-Owner: SV-Server · Task: T-011, T-012, T-020, T-050, T-085
+Owner: SV-Server · Task: T-011, T-012, T-020, T-050, T-085, T-125
 """
 
 from __future__ import annotations
@@ -54,6 +54,31 @@ async def session_rate_limit(request: Request, session_key: str) -> None:
 def change_password_rate_limit(request: Request, parent_id: str) -> None:
     """10 password changes per hour per account, whatever the session: each one can cost a mail (T-114)."""
     _take(request.app.state.change_password_limiter, parent_id)
+
+
+def delete_account_rate_limit(request: Request, parent_id: str) -> None:
+    """5 attempts to delete the account per hour per account, whatever the session (T-125)."""
+    _take(request.app.state.delete_account_limiter, parent_id)
+
+
+EXPORT_BUSY_RETRY_SEC = 60  # another download of the same account is running
+
+
+def export_slot(request: Request, parent_id: str) -> None:
+    """5 exports per hour and 1 at a time per account (T-125); ``release_export_slot`` ends it.
+
+    ``running_exports`` is a set in RAM (one Uvicorn worker, 02 §1). A second download at the same time
+    is refused before it uses up one of the five.
+    """
+    running: set[str] = request.app.state.running_exports
+    if parent_id in running:
+        raise RateLimited(retry_after=EXPORT_BUSY_RETRY_SEC)
+    _take(request.app.state.export_limiter, parent_id)
+    running.add(parent_id)
+
+
+def release_export_slot(request: Request, parent_id: str) -> None:
+    request.app.state.running_exports.discard(parent_id)
 
 
 def refuse_when_busy(request: Request) -> None:

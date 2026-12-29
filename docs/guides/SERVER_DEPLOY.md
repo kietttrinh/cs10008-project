@@ -732,7 +732,7 @@ Form: `ogk-run .venv/bin/python tools/ogk_admin.py <command>`. Type an email onl
 | `unlock-parent` | Clears the lock after too many wrong passwords |
 | `reset-limit` | Lets one address receive signup or reset mail again |
 | `disable-totp` | For a parent who lost the phone and the codes. Check the person face to face or by a phone number you already have, never by email alone. If someone else may know the password, the parent resets it **first** |
-| `delete-account` | Shows counts; add `--yes` to delete |
+| `delete-account` | Shows counts; add `--yes` to delete. It cannot be undone and sends no mail: tell the parent yourself. Note the device ids it prints, because a second run finds no account; `list-devices` then shows whether those PCs have cleaned up. Parents can also delete their own account (T-125) |
 | `verify-audit` | Checks the hash chain; copy the `anchor to note` line to a place outside the VPS |
 
 ---

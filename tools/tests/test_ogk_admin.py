@@ -484,14 +484,18 @@ def test_f5_cli_delete_account_phase_one(database: pathlib.Path, capsys: pytest.
     assert out.splitlines() == [
         "account: 1 children, 1 devices, 1 still active",
         "deletion requested: waiting for 1 devices to clean up",
+        "the family's data is erased",
         f"waiting  {device.id}",
     ]
     assert _rows(database, Parent)[0].deletion_requested_at is not None
-    (audit,) = _rows(database, AuditLog)
+    audit, erased = _rows(database, AuditLog)
     assert (audit.action, audit.new_value) == (
         "account.deletion_requested",
         {"devices": 1, "via": "cli", "operator": "alice"},
     )
+    assert erased.action == "account.data_erased"
+    assert _rows(database, Child) == []
+    assert _delete(capsys, "--yes") == (0, "no account to delete\n")  # the email finds nothing any more
 
 
 def test_f5_cli_delete_account_unknown_email(database: pathlib.Path, capsys: pytest.CaptureFixture[str]) -> None:

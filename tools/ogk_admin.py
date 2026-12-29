@@ -27,10 +27,12 @@ signup and password-reset mail (CLAUDE.md), so in the demo the operator tells th
 An unknown email and an account without two-step verification print the same line (exit 1).
 
 ``delete-account`` without ``--yes`` only counts (children, devices, devices still active). With
-``--yes`` it runs phase 1 (spec T-046, T-085 §3.10 item 2): the account can no longer log in, and every
-PC of the family gets a signed ``deprovision`` at its next heartbeat. The server's retention job deletes
-the account (phase 2) once every device is revoked; run the command again to see which device ids still
-wait. An unknown email and an account already deleted down to its last device print the same line.
+``--yes`` it closes the account and erases the family's data, the same steps as the parent's own request
+(spec T-125): the account can no longer log in, and every PC of the family gets a signed ``deprovision`` at
+its next heartbeat. The server's hourly job deletes the record of ids that is left once every device is
+revoked. **Note the device ids it prints**: after the erasure the email finds no account, so a second run
+prints the same line as for an unknown email; ``list-devices`` shows the state of those ids. No mail is
+sent: tell the parent yourself.
 
 ``verify-audit`` walks the whole audit hash chain and prints only counts, sequence numbers and the
 last hash (never an action, target, value, IP or id): exit 0 intact, 1 broken or with an append-only
@@ -46,7 +48,7 @@ Nothing printed or logged contains an email, an email or password hash, a token 
 hashes printed are audit-chain row hashes from ``verify-audit``, which are integrity data, not secrets
 (review #138).
 
-Owner: SV-Server · Task: T-046, T-047, T-050, T-085, T-099
+Owner: SV-Server · Task: T-046, T-047, T-050, T-085, T-099, T-125
 """
 
 from __future__ import annotations
@@ -107,7 +109,7 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
     revoke = commands.add_parser("revoke-device", help="revoke one device (it must pair again)")
     revoke.add_argument("device_id", type=uuid.UUID)
     commands.add_parser("unlock-parent", help="clear the failed-login lock of one account (email on stdin)")
-    delete = commands.add_parser("delete-account", help="delete one account in two phases (email on stdin)")
+    delete = commands.add_parser("delete-account", help="delete one account and its data (email on stdin)")
     delete.add_argument("--yes", action="store_true", help="act; without it only count")
     verify = commands.add_parser("verify-audit", help="check the audit hash chain (prints counts and hashes only)")
     verify.add_argument("--anchor", type=_anchor, metavar="SEQ:HASH:DATE", help="the anchor noted from an earlier run")
@@ -131,6 +133,9 @@ def _deletion_lines(status: DeletionStatus, confirmed: bool) -> list[str]:
     if not confirmed and not status.requested:
         return [*lines, "nothing changed: run again with --yes to delete this account"]
     lines.append(f"deletion requested: waiting for {len(status.waiting)} devices to clean up")
+    if confirmed:
+        done = "the family's data is erased" if status.erased else "NOT erased yet: the server finishes within the hour"
+        lines.append(done)
     return [*lines, *(f"waiting  {device_id}" for device_id in status.waiting)]
 
 
