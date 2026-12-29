@@ -1,4 +1,4 @@
-<!-- source: docs/01_PDD.md sha256: 9e2430504dbf19dd29480f2e33523ec929469c0ee39837484eeec973d2bd3f36 — update this file whenever the source changes -->
+<!-- source: docs/01_PDD.md sha256: ad00654ffd9226b1d641745e6d67402b22e9bb7762749c57aae1e5278619fa3b — update this file whenever the source changes -->
 # 01 — Product Design Document (PDD)
 
 **Product:** OGK (Oversight-Guided Kids) — an application that helps manage children's computer use
@@ -13,7 +13,7 @@
 
 Parents need a tool that helps their children use the computer within limits (time, age-appropriate content), but popular "parental control" software often:
 
-- **Monitors covertly** (hidden processes, screenshots, keyloggers) → violates the child's privacy and the Personal Data Protection Law 91/2025/QH15 (collecting a child's data needs consent; the legal representative acts for the child, Article 24; data tracking online behaviour is sensitive, Decree 356/2025/NĐ-CP Article 4).
+- **Monitors covertly** (hidden processes, screenshots, keyloggers) → violates the child's privacy and the Personal Data Protection Law 91/2025/QH15 (data may be collected only after consent, Article 11; the legal representative acts for the child, Article 24; data tracking online behaviour is sensitive, Decree 356/2025/NĐ-CP Article 4).
 - **Sends data to a third-party cloud** → loss of control over the data.
 - **Blocks "silently"** (fakes a network error) → the child doesn't understand, looks for workarounds, and loses trust.
 

@@ -12,7 +12,7 @@
 
 Phụ huynh cần một công cụ giúp con dùng máy tính có giới hạn (thời gian, nội dung phù hợp lứa tuổi), nhưng các phần mềm "parental control" phổ biến thường:
 
-- **Theo dõi lén** (ẩn tiến trình, chụp màn hình, keylogger) → vi phạm quyền riêng tư của trẻ, trái Luật Bảo vệ dữ liệu cá nhân 91/2025/QH15 (thu thập dữ liệu của trẻ cần sự đồng ý; người đại diện theo pháp luật thay mặt trẻ, Điều 24; dữ liệu theo dõi hành vi trên mạng là dữ liệu nhạy cảm, Điều 4 Nghị định 356/2025/NĐ-CP).
+- **Theo dõi lén** (ẩn tiến trình, chụp màn hình, keylogger) → vi phạm quyền riêng tư của trẻ, trái Luật Bảo vệ dữ liệu cá nhân 91/2025/QH15 (thu thập dữ liệu phải được đồng ý trước, Điều 11; người đại diện theo pháp luật thay mặt trẻ, Điều 24; dữ liệu theo dõi hành vi trên mạng là dữ liệu nhạy cảm, Điều 4 Nghị định 356/2025/NĐ-CP).
 - **Gửi dữ liệu lên cloud bên thứ ba** → mất kiểm soát dữ liệu.
 - **Chặn "im lặng"** (giả lỗi mạng) → trẻ không hiểu, tìm cách lách, mất lòng tin.
 
