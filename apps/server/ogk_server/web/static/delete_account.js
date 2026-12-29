@@ -121,7 +121,8 @@
     if (busy) ev.preventDefault(); // Esc while the server decides
   });
   dialog.addEventListener("close", () => {
-    if (closed) window.location.replace("/login");
+    if (busy) dialog.showModal(); // a browser lets a repeated Esc through: the parent must see the answer
+    else if (closed) window.location.replace("/login");
     else reset();
   });
 })();
