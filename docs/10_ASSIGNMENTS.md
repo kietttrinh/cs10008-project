@@ -71,7 +71,7 @@ packages/ogk_core/ogk_core/
 
 apps/agent/tray/            Ứng dụng khay cho trẻ (PySide6)
 ├── app.py                  Icon, tooltip, menu, đổi ngôn ngữ
-├── windows/                Ân hạn, lý do chặn, "Hôm nay em…", xin giờ, "Bố mẹ đã thay đổi gì"
+├── windows/                Ân hạn, lý do chặn, "Hôm nay con…", xin giờ, "Bố mẹ đã thay đổi gì"
 ├── bridge.py               Client named pipe (Client duyệt)
 ├── fake_bridge.py          Kịch bản thông điệp giả để làm tray trước    ✅
 └── assets/                 Icon, hình minh họa 6 nhóm
@@ -127,7 +127,7 @@ GitHub tự yêu cầu đúng người review theo `.github/CODEOWNERS`; nhãn `
 ### SV-UI
 
 1. **Song ngữ:** giữ `vi.json`/`en.json` đồng bộ, đọc lại giọng văn cho trẻ, `check_i18n.py` xanh.
-2. **Tray:** icon luôn hiện, tooltip "Còn X phút", menu; toast 10/5/1 phút; cửa sổ ân hạn 60 s; cửa sổ lý do chặn (cái gì, vì sao, ai đặt, em làm được gì); "Hôm nay em đã dùng gì"; "Bố mẹ đã thay đổi gì"; xin giờ và báo chặn nhầm; đổi ngôn ngữ khi đang chạy.
+2. **Tray:** icon luôn hiện, tooltip "Còn X phút", menu; toast 10/5/1 phút; cửa sổ ân hạn 60 s; cửa sổ lý do chặn (cái gì, vì sao, ai đặt, em làm được gì); "Hôm nay con đã dùng gì"; "Bố mẹ đã thay đổi gì"; xin giờ và báo chặn nhầm; đổi ngôn ngữ khi đang chạy.
 3. **Phía tray của IPC:** `bridge.py`; đo idle, báo tên exe đang mở, gọi `LockWorkStation` khi service yêu cầu.
 4. **Dashboard:** đăng nhập, thêm trẻ/thiết bị, form quota, **lưới lịch 7×48**, danh sách app/miền, nút Khóa ngay/Cộng 15 phút, duyệt yêu cầu, biểu đồ, audit, xóa dữ liệu, nút VI/EN. Ưu tiên màn hình 360 px.
 5. **Dữ liệu:** `categories.csv` (≥ 200 mục), `test_domains.csv` (60 miền, không dùng miền người lớn thật).
@@ -163,7 +163,7 @@ SV-Client ──cần API──────▶ SV-Server    giải bằng: proto
 | 2 | Service host, Supervisor, SyncClient, outbox; pipe phía service | Ghép đôi, token, heartbeat, policy ký | Tray khung với FakeServiceBridge; tích hợp i18n; `bridge.py` | **Ghép đôi + heartbeat** trên VM |
 | 3 | Sự kiện phiên, idle, chống chỉnh đồng hồ | PublishPolicy, API quota/lịch | Dashboard: đăng nhập, quota, **lưới 7×48**; tray: toast, ân hạn, khóa; đổi ngôn ngữ | **F1**: quota 3 phút khóa đúng |
 | 4 | AppGuard, DnsGuard trên Windows, cấu hình DNS, SafeSearch | Phân loại, API danh sách app/miền | Cửa sổ lý do chặn; trang danh sách app/miền; `categories.csv`, `test_domains.csv` | **F2**: đổi tên exe vẫn bắt được; chặn ≥ 95% |
-| 5 | CommandChannel, purge | Ingest, rollup, báo cáo, WS hub, lệnh, audit, retention, yêu cầu của trẻ | Biểu đồ, Khóa/Cộng giờ, xin giờ trọn vòng, "Hôm nay em…", trang audit | **Lệnh ≤ 5 s**; xin giờ đi trọn vòng |
+| 5 | CommandChannel, purge | Ingest, rollup, báo cáo, WS hub, lệnh, audit, retention, yêu cầu của trẻ | Biểu đồ, Khóa/Cộng giờ, xin giờ trọn vòng, "Hôm nay con…", trang audit | **Lệnh ≤ 5 s**; xin giờ đi trọn vòng |
 | 6 | DoH, DPAPI, ghim chứng chỉ, ngân sách nhóm, offline; lab DNS/ARP | Argon2, rate limit, CSRF, TOTP, AES-GCM, `Accept-Language`; lab TLS/WS | Bản EN đầy đủ, nút VI/EN, UX + accessibility; lab content negotiation | **F5 + F6**; pen-test nội bộ |
 | 7 | Installer, gỡ sạch, đo CPU/RAM | Pen-test S1–S12, backup, đo độ trễ | Chạy test plan, ảnh VI/EN, quay demo D1–D5, slide | Nộp bài |
 

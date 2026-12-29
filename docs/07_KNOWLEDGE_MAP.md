@@ -106,4 +106,4 @@ mindmap
 - RFC 9110/9113 (HTTP semantics / HTTP/2), RFC 6455 (WebSocket), RFC 8446 (TLS 1.3), RFC 8785 (JCS), RFC 9457 (Problem Details), RFC 9562 (UUIDv7), RFC 2606/6761 (miền dành riêng thử nghiệm).
 - OWASP ASVS 4.0, OWASP Password Storage Cheat Sheet.
 - Microsoft Docs: Services (Session 0 isolation), `WTSRegisterSessionNotification`, `Win32_ProcessStartTrace`, Windows Filtering Platform, `Set-DnsClientServerAddress`, `CryptProtectData` (DPAPI).
-- Nghị định 13/2023/NĐ-CP về bảo vệ dữ liệu cá nhân.
+- Luật Bảo vệ dữ liệu cá nhân số 91/2025/QH15 và Nghị định 356/2025/NĐ-CP (hiệu lực từ 01/01/2026).

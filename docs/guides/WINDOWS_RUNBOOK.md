@@ -489,7 +489,7 @@ ogk console app An notepad.exe $hash games block
 **Mục đích:** Chứng minh trẻ luôn thấy rõ mình đã dùng gì và phụ huynh đã thay đổi những luật nào, hệ thống không thu thập dữ liệu nhạy cảm, và giao diện hỗ trợ chuyển đổi Việt/Anh.
 
 **Làm:**
-1. `[kid]` Nhấp biểu tượng khay OGK, mở `"Hôm nay em đã dùng gì"` ("What I used today") và `"Bố mẹ đã thay đổi gì"` ("What my parents changed"). Thử đổi ngôn ngữ khay sang tiếng Anh rồi chuyển lại tiếng Việt.
+1. `[kid]` Nhấp biểu tượng khay OGK, mở `"Hôm nay con đã dùng gì"` ("What I used today") và `"Bố mẹ đã thay đổi gì"` ("What my parents changed"). Thử đổi ngôn ngữ khay sang tiếng Anh rồi chuyển lại tiếng Việt.
 2. `[parent]` Chạy `ogk console report An` và `ogk console audit An`.
 
 **Phải thấy:** Trẻ thấy đúng các luật vừa đặt ở các bước trên (hạn mức, lịch, trang web, ứng dụng) kèm thời gian và tên người đặt. Phía phụ huynh cũng thấy cùng dữ kiện đó trong `audit`. Lệnh khóa, mở khóa và cộng phút (mục 6.3, 6.4) cũng hiện ở cả hai phía. Hãy chỉ rõ cho hội đồng thấy những gì **không hề tồn tại** trong dữ liệu: không có đường dẫn URL đầy đủ, không có tiêu đề cửa sổ, không có nội dung tin nhắn hay văn bản.
